@@ -97,52 +97,49 @@ fn land_checks_saves_and_installs_under_one_lock() {
     let newest = Mutex::new(3);
     let dir = Path::new("never-written");
     let mut saved = false;
-    let stale = land(&newest, 2, Some(dir), &square(), picture(), &own, |_, _| {
-        saved = true;
-        Ok(())
-    });
+    let stale = land(
+        &newest,
+        2,
+        Some(dir),
+        &square(),
+        picture(),
+        |_, _| {
+            saved = true;
+            Ok(())
+        },
+        |_| panic!("a stale read installs nothing"),
+    );
     assert!(stale.is_none());
     assert!(!saved, "a stale read saves nothing");
     assert_eq!(held(&own), Some(old), "a stale read installs nothing");
-    let (number, slot) = (&newest, &own);
-    let (landed, seen) = std::thread::scope(|scope| {
-        let mut waiter = None;
-        let landed = land(
-            &newest,
-            3,
-            Some(dir),
-            &square(),
-            picture(),
-            &own,
-            |at, kept| {
-                // From inside the save: the number's lock is held, and the
-                // slot still holds the old pick.
-                assert!(matches!(newest.try_lock(), Err(TryLockError::WouldBlock)));
-                assert_eq!(held(&own), Some(old));
-                assert_eq!(at, dir);
-                assert_eq!(kept, &square());
-                // An act on the row that waits for the lock meanwhile finds
-                // the install done once it has it. The save returns only
-                // once the waiter runs, so it is at the lock by the release.
-                let (started, running) = mpsc::channel();
-                waiter = Some(scope.spawn(move || {
-                    let _ = started.send(());
-                    let _number = number.lock().unwrap_or_else(PoisonError::into_inner);
-                    held(slot)
-                }));
-                let _ = running.recv();
-                Ok(())
-            },
-        );
-        (
-            landed,
-            waiter.map(|waiter| waiter.join().expect("the waiter")),
-        )
-    });
+    let mut installed = false;
+    let landed = land(
+        &newest,
+        3,
+        Some(dir),
+        &square(),
+        picture(),
+        |at, kept| {
+            // From inside the save: the number's lock is held, and the
+            // slot still holds the old pick.
+            assert!(matches!(newest.try_lock(), Err(TryLockError::WouldBlock)));
+            assert_eq!(held(&own), Some(old));
+            assert_eq!(at, dir);
+            assert_eq!(kept, &square());
+            Ok(())
+        },
+        |picture| {
+            // From inside the install: the lock is still held, so no act
+            // on the row can come between the save and the install.
+            assert!(matches!(newest.try_lock(), Err(TryLockError::WouldBlock)));
+            installed = true;
+            own.install(picture)
+        },
+    );
     let pick = landed.expect("the newest lands").expect("saved");
+    assert!(installed);
     assert_ne!(pick, old);
     assert_eq!(held(&own), Some(pick));
-    assert_eq!(seen, Some(Some(pick)), "installed under the lock");
     assert!(newest.try_lock().is_ok(), "the lock is let go");
 }
 
@@ -151,9 +148,15 @@ fn with_no_directory_land_refuses_and_installs_nothing() {
     let own = OwnCovers::default();
     let old = own.install(picture());
     let newest = Mutex::new(1);
-    let landed = land(&newest, 1, None, &square(), picture(), &own, |_, _| {
-        panic!("nothing is saved without a directory")
-    });
+    let landed = land(
+        &newest,
+        1,
+        None,
+        &square(),
+        picture(),
+        |_, _| panic!("nothing is saved without a directory"),
+        |picture| own.install(picture),
+    );
     assert!(matches!(landed, Some(Err(_))));
     assert_eq!(held(&own), Some(old));
 }
@@ -168,8 +171,8 @@ fn a_failed_save_installs_nothing() {
         Some(Path::new("x")),
         &square(),
         picture(),
-        &own,
         |_, _| Err(io::Error::other("full")),
+        |picture| own.install(picture),
     );
     assert!(matches!(landed, Some(Err(_))));
     assert_eq!(held(&own), None);

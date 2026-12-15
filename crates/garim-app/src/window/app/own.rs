@@ -69,8 +69,8 @@ fn read_and_land(reading: Reading, n: u64, path: &Path) {
                 dir,
                 &square,
                 picture,
-                &reading.own,
                 own_cover::save,
+                |picture| reading.own.install(picture),
             );
             landed.map(|landed| landed.map_err(not_kept))
         }
@@ -147,11 +147,13 @@ fn refused(kind: Refused) -> Refused {
 }
 
 /// Lands a read picture: under `newest`'s lock, while `n` is still the
-/// newest pick, `save`s `square` into `dir` (the product passes
-/// `own_cover::save`) and then installs `picture` in `own`. The check, the
-/// save and the install run under that one lock, which every later act on
-/// the row takes to bump the number, so an older read can never save or
-/// install after a newer act, and the copy and the slot cannot disagree.
+/// newest pick, `save`s `square` into `dir` and then `install`s `picture`.
+/// The product passes `own_cover::save` and the slot's install; the two
+/// are parameters so that a test can look from inside each that the lock
+/// is held. The check, the save and the install run under that one lock,
+/// which every later act on the row takes to bump the number, so an older
+/// read can never save or install after a newer act, and a removal cannot
+/// come between the save and the install and see its picture come back.
 ///
 /// `None` when `n` is no longer the newest (nothing saved or installed).
 /// `Some(Err)` when there is no settings directory or the save fails:
@@ -162,8 +164,8 @@ pub(super) fn land(
     dir: Option<&Path>,
     square: &Square,
     picture: OwnPicture,
-    own: &OwnCovers,
     save: impl FnOnce(&Path, &Square) -> io::Result<()>,
+    install: impl FnOnce(OwnPicture) -> OwnPick,
 ) -> Option<io::Result<OwnPick>> {
     let current = newest.lock().unwrap_or_else(PoisonError::into_inner);
     if *current != n {
@@ -175,7 +177,7 @@ pub(super) fn land(
     if let Err(error) = save(dir, square) {
         return Some(Err(error));
     }
-    let pick = own.install(picture);
+    let pick = install(picture);
     drop(current);
     Some(Ok(pick))
 }
