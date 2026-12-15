@@ -104,26 +104,45 @@ fn land_checks_saves_and_installs_under_one_lock() {
     assert!(stale.is_none());
     assert!(!saved, "a stale read saves nothing");
     assert_eq!(held(&own), Some(old), "a stale read installs nothing");
-    let landed = land(
-        &newest,
-        3,
-        Some(dir),
-        &square(),
-        picture(),
-        &own,
-        |at, kept| {
-            // From inside the save: the number's lock is held, and the slot
-            // still holds the old pick.
-            assert!(matches!(newest.try_lock(), Err(TryLockError::WouldBlock)));
-            assert_eq!(held(&own), Some(old));
-            assert_eq!(at, dir);
-            assert_eq!(kept, &square());
-            Ok(())
-        },
-    );
+    let (number, slot) = (&newest, &own);
+    let (landed, seen) = std::thread::scope(|scope| {
+        let mut waiter = None;
+        let landed = land(
+            &newest,
+            3,
+            Some(dir),
+            &square(),
+            picture(),
+            &own,
+            |at, kept| {
+                // From inside the save: the number's lock is held, and the
+                // slot still holds the old pick.
+                assert!(matches!(newest.try_lock(), Err(TryLockError::WouldBlock)));
+                assert_eq!(held(&own), Some(old));
+                assert_eq!(at, dir);
+                assert_eq!(kept, &square());
+                // An act on the row that waits for the lock meanwhile finds
+                // the install done once it has it. The save returns only
+                // once the waiter runs, so it is at the lock by the release.
+                let (started, running) = mpsc::channel();
+                waiter = Some(scope.spawn(move || {
+                    let _ = started.send(());
+                    let _number = number.lock().unwrap_or_else(PoisonError::into_inner);
+                    held(slot)
+                }));
+                let _ = running.recv();
+                Ok(())
+            },
+        );
+        (
+            landed,
+            waiter.map(|waiter| waiter.join().expect("the waiter")),
+        )
+    });
     let pick = landed.expect("the newest lands").expect("saved");
     assert_ne!(pick, old);
     assert_eq!(held(&own), Some(pick));
+    assert_eq!(seen, Some(Some(pick)), "installed under the lock");
     assert!(newest.try_lock().is_ok(), "the lock is let go");
 }
 

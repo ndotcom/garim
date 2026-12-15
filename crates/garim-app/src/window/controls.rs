@@ -377,10 +377,6 @@ pub(crate) struct OwnRow {
     /// Whether the system has a file panel: only then is the link that
     /// adds or changes the picture shown.
     pub(crate) panel: bool,
-    /// Whether 지우기 (first) and the add/change link (second) draw the
-    /// focus ring while focused: false while one holds a focus the caller
-    /// gave it after an act made with the pointer.
-    pub(crate) rings: [bool; 2],
 }
 
 /// What one of the own picture's links asked for.
@@ -1139,7 +1135,6 @@ fn emoji(
     choice: EmojiChoice,
     (pictures, own): (&mut EmojiPictures, &OwnRow),
 ) -> (Option<EmojiChoice>, Option<OwnAsk>) {
-    let palette = tokens::palette(ui.ctx().theme());
     let label = strings.label("controls-emoji");
     let stored = matches!(choice, EmojiChoice::Own(_));
     let with_own = stored || own.tile.is_some();
@@ -1154,15 +1149,33 @@ fn emoji(
     let area = label_row(ui, slot, &label, with_own || own.panel);
     // Before the group, so the links come first in the keyboard order.
     let asked = own_links(ui, strings, slot, (own, with_own));
-    let items = row_items(area, &names);
+    let id = Id::unique("garim-controls-emoji");
+    let picked = emoji_group(ui, (id, area, &label), (&names, chosen), (pictures, own));
+    // The own choice stored and nothing held: the picture cannot be found.
+    if with_own && own.tile.is_none() {
+        describe_missing(ui, item_id(id, OWN_INDEX), &strings.label(OWN_MISSING_ID));
+    }
+    (picked.map(emoji_choice), asked)
+}
+
+/// The emoji tiles' radio group `id` in `area`, named `label`: one tile
+/// per name, `chosen` marked, the own tile drawn from `own`'s picture (or
+/// empty with none held). The index chosen in this pass, if any.
+fn emoji_group(
+    ui: &mut Ui,
+    (id, area, label): (Id, Rect, &str),
+    (names, chosen): (&[String], usize),
+    (pictures, own): (&mut EmojiPictures, &OwnRow),
+) -> Option<usize> {
+    let palette = tokens::palette(ui.ctx().theme());
+    let items = row_items(area, names);
     let own_texture = pictures.own_texture(ui.ctx(), own.tile.as_ref());
     let textures = pictures.textures(ui.ctx());
-    let id = Id::unique("garim-controls-emoji");
-    let picked = group(
+    group(
         ui,
         id,
         row_rect(&items),
-        &label,
+        label,
         &items,
         chosen,
         |painter, index, item, look| {
@@ -1172,16 +1185,15 @@ fn emoji(
             let empty = index == OWN_INDEX && texture.is_none();
             emoji_tile(painter, item.rect, (texture, empty), look, palette);
         },
-    );
-    // The own choice stored and nothing held: the picture cannot be found.
-    if with_own && own.tile.is_none() {
-        let missing = strings.label(OWN_MISSING_ID);
-        ui.ctx()
-            .accesskit_node_builder(item_id(id, OWN_INDEX), |node| {
-                node.set_description(missing.as_str());
-            });
-    }
-    (picked.map(emoji_choice), asked)
+    )
+}
+
+/// Gives the own tile's node `tile` the sentence `missing` as its
+/// accessible description: the own choice is stored and no picture held.
+fn describe_missing(ui: &Ui, tile: Id, missing: &str) {
+    ui.ctx().accesskit_node_builder(tile, |node| {
+        node.set_description(missing);
+    });
 }
 
 /// One emoji tile in `rect`: its picture, or with `empty` the neutral fill
@@ -1260,7 +1272,9 @@ fn own_links(
             continue;
         };
         let (response, activated) = link_node(ui, id, rect, name);
-        paint_link(ui, rect, (text, false), Some(&response), own.rings[at]);
+        // The ring follows the focus: the window gives these links focus
+        // only after keyboard use.
+        paint_link(ui, rect, (text, false), Some(&response), true);
         if activated {
             asked = asked.or(Some(ask));
         }

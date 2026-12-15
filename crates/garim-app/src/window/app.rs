@@ -755,14 +755,15 @@ pub(crate) struct Desktop {
     /// Hands an address to the system's handler ([`platform::open`]).
     pub(crate) open: Box<dyn Fn(Address)>,
     /// Opens the system's file panel for the user's own picture
-    /// ([`platform::pick_picture`]), on `parent` when given, waiting on a
-    /// thread started through the given spawn function; the answer goes to
-    /// the `done` it is handed, exactly once.
+    /// ([`platform::pick_picture`]), on `parent` when given, with the file
+    /// type named as given, waiting on a thread started through the given
+    /// spawn function; the answer goes to the `done` it is handed, exactly
+    /// once.
     pub(crate) pick_picture: PickPicture,
 }
 
 /// [`Desktop::pick_picture`]'s type.
-pub(crate) type PickPicture = Box<dyn Fn(Option<&eframe::Frame>, SpawnFn<'_>, PickDone)>;
+pub(crate) type PickPicture = Box<dyn Fn(Option<&eframe::Frame>, &str, SpawnFn<'_>, PickDone)>;
 
 /// Opens the window and the tray and runs them until Garim quits. Takes the
 /// settled start environment, which only `platform::settle_start_environment`
@@ -817,13 +818,10 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
                 let _ = opened.send(());
                 wake();
             }));
-            let filter = parts.strings.label(OWN_FILTER_ID);
             let desktop = Desktop {
                 system: platform::SYSTEM,
                 open: Box::new(platform::open),
-                pick_picture: Box::new(move |parent, spawn, done| {
-                    platform::pick_picture(parent, &filter, spawn, done);
-                }),
+                pick_picture: Box::new(platform::pick_picture),
             };
             let language = StartLanguage {
                 running: parts.strings.locale(),
@@ -2397,7 +2395,6 @@ impl App {
         OwnRow {
             tile: self.own.tile(),
             panel: platform::file_panel(self.system),
-            rings: [true; 2],
         }
     }
 
@@ -2432,7 +2429,9 @@ impl App {
             let _ = sender.send(answer);
             wake();
         });
-        (self.pick_picture)(parent, &self.spawn, done);
+        // Read when the panel is asked, from the strings the window shows.
+        let filter = self.strings.label(OWN_FILTER_ID);
+        (self.pick_picture)(parent, &filter, &self.spawn, done);
     }
 
     /// Bumps the number of the newest act on the own picture's row, under
@@ -2455,7 +2454,8 @@ impl App {
 
     /// Takes the panel's answers (a path starts a read) and the reading
     /// threads' results at `now`; a result that is not the newest act's is
-    /// dropped.
+    /// dropped, but one that landed still has its settings sent: its
+    /// picture is installed and saved, and the newer act may land nothing.
     fn drain_own(&mut self, now: Instant) {
         while let Ok(answer) = self.panel_answers.1.try_recv() {
             self.panel_open = false;
@@ -2470,6 +2470,8 @@ impl App {
                 .unwrap_or_else(PoisonError::into_inner);
             if n == newest {
                 self.take_landed(outcome, now);
+            } else if outcome.is_ok() {
+                self.send_settings();
             }
         }
     }
@@ -2510,8 +2512,10 @@ impl App {
 
     /// 지우기 at `now`: under the newest number's lock (so a read under
     /// way lands nothing, and one landing finishes first) the copy is
-    /// removed and the slot cleared; the choice becomes the row's first
-    /// emoji and is sent. A copy that cannot be removed is warned of by its
+    /// removed and the slot cleared; the own choice becomes the row's first
+    /// emoji (a bundled choice stays, as GNOME's Background panel keeps the
+    /// current background when another custom picture is removed), and the
+    /// settings are sent. A copy that cannot be removed is warned of by its
     /// kind and said; the slot and the choice change all the same. Done by
     /// keyboard, the focus goes to the add link that remains.
     fn remove_own(&mut self, ctx: &egui::Context, by_keyboard: bool, now: Instant) {
@@ -2530,10 +2534,10 @@ impl App {
             tracing::warn!(?kind, "the own picture's copy could not be removed");
             OwnNote::NotRemoved
         });
-        let next = UserSettings {
-            emoji: EmojiChoice::Grinning,
-            ..self.saved.user
-        };
+        let mut next = self.saved.user;
+        if matches!(next.emoji, EmojiChoice::Own(_)) {
+            next.emoji = EmojiChoice::Grinning;
+        }
         if !self.choose(next, now) {
             self.send_settings();
         }

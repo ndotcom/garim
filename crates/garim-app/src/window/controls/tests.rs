@@ -2476,11 +2476,7 @@ fn own_tile(pick: u32, side: u32) -> Tile {
 }
 
 fn own_row(tile: Option<Tile>, panel: bool) -> OwnRow {
-    OwnRow {
-        tile,
-        panel,
-        rings: [true, true],
-    }
+    OwnRow { tile, panel }
 }
 
 fn with_emoji(emoji: EmojiChoice) -> UserSettings {

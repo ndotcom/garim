@@ -156,7 +156,7 @@ fn recording(system: System) -> (Desktop, Asked) {
     let open = Box::new(move |address| sink.borrow_mut().push(address));
     // No test opens the real panel; one that asks for it gives its own.
     let pick_picture = Box::new(
-        |_: Option<&eframe::Frame>, _: SpawnFn<'_>, done: PickDone| {
+        |_: Option<&eframe::Frame>, _: &str, _: SpawnFn<'_>, done: PickDone| {
             done(None);
         },
     );
@@ -21662,7 +21662,7 @@ type Panels = Rc<RefCell<Vec<PickDone>>>;
 fn panels_on(app: &mut App) -> Panels {
     let panels = Panels::default();
     let sink = Rc::clone(&panels);
-    app.pick_picture = Box::new(move |parent, _, done| {
+    app.pick_picture = Box::new(move |parent, _, _, done| {
         assert!(parent.is_none());
         sink.borrow_mut().push(done);
     });
@@ -21832,6 +21832,29 @@ fn a_pick_request_asks_the_panel_once_at_the_end_of_the_pass() {
 }
 
 #[test]
+fn the_panel_is_given_the_filter_name_of_the_strings_shown_when_it_is_asked() {
+    let mut rig = own_rig();
+    let names = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&names);
+    rig.app.pick_picture = Box::new(move |_, filter, _, done| {
+        sink.borrow_mut().push(filter.to_owned());
+        done(None);
+    });
+    let ask = |rig: &mut OwnRig| {
+        rig.app.panel_wanted = true;
+        rig.app.ask_panel(None);
+        rig.app.drain_own(Instant::now());
+    };
+    ask(&mut rig);
+    rig.app.strings = Strings::for_system(Locale::Ko, System::Macos);
+    ask(&mut rig);
+    let korean = rig.app.strings.label(OWN_FILTER_ID);
+    let english = Strings::for_system(Locale::En, System::Macos).label(OWN_FILTER_ID);
+    assert_ne!(korean, english, "premise: the two names differ");
+    assert_eq!(*names.borrow(), [english, korean]);
+}
+
+#[test]
 fn a_second_press_while_the_panel_is_open_asks_nothing() {
     let mut rig = own_rig();
     rig.pass_with(Vec::new());
@@ -21971,6 +21994,34 @@ fn a_refusal_of_the_windows_own_is_warned_once() {
     assert!(rig.told.borrow().is_empty());
 }
 
+/// What `run` logs on this thread at every level, TRACE included, as
+/// `tracing_subscriber::fmt` lines without colour. A subscriber of its own
+/// for this thread, since `test_log`'s shared one keeps INFO and above.
+fn traced(run: impl FnOnce()) -> String {
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+    impl io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            kept.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let lines = Lines::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, run);
+    let kept = lines.0.lock().unwrap_or_else(PoisonError::into_inner);
+    String::from_utf8_lossy(&kept).into_owned()
+}
+
 #[test]
 fn no_log_line_holds_the_picked_path() {
     let mut rig = own_rig();
@@ -21982,11 +22033,13 @@ fn no_log_line_holds_the_picked_path() {
         pictures.join("secret-holiday.png"),
     )
     .expect("named");
-    let text = crate::test_log::captured(|| {
+    let text = traced(|| {
+        tracing::trace!("the lowest level reaches the capture");
         rig.pick("secret-holiday/secret-holiday.png");
         rig.pick("secret-holiday/missing-holiday.png");
         rig.pick("secret-holiday");
     });
+    assert!(text.contains("lowest level"), "TRACE is captured: {text}");
     assert!(held_pick(&rig.app).is_some(), "the good pick landed");
     assert!(text.contains(" WARN "), "the refusals were logged: {text}");
     assert!(!text.contains("holiday"), "{text}");
@@ -22044,6 +22097,34 @@ fn a_newer_pick_that_lands_first_leaves_the_older_nothing() {
         "the older installed nothing"
     );
     assert_eq!(rig.told.borrow().len(), 1);
+}
+
+#[test]
+fn a_landed_pick_superseded_by_a_refused_newer_pick_is_still_sent() {
+    let mut rig = own_rig();
+    rig.app.saved.user.emoji = EmojiChoice::Own(OwnPick::STORED);
+    rig.app.spawn = joinable;
+    let (open, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    rig.app.read_own = Arc::new(move |path| {
+        if path.ends_with("b.png") {
+            return Err(own_cover::Refused::TooLarge);
+        }
+        let _ = gate.lock().map(|gate| gate.recv_timeout(GUARD));
+        Ok((own_square(), own_picture()))
+    });
+    rig.pick("a.png");
+    let _ = open.send(());
+    assert!(!join_readers());
+    // a.png has landed (saved and installed); its result waits untaken
+    // while b.png's answer arrives and supersedes it, then is refused.
+    rig.pick("b.png");
+    assert!(!join_readers());
+    rig.app.drain_own(Instant::now());
+    let held = held_pick(&rig.app);
+    assert!(held.is_some(), "a.png is held");
+    let last = rig.told.borrow().last().map(|sent| sent.render.emoji);
+    assert_eq!(last, held.map(EmojiChoice::Own), "the pipeline has a.png");
 }
 
 /// Gives `app` a wake that the test can wait on; set before the picks, so
@@ -22126,7 +22207,7 @@ fn a_panel_waiter_that_cannot_start_clears_the_open_panel() {
     let mut rig = own_rig();
     // What `platform::pick_picture` does when its waiting thread cannot
     // start: `done` answers "nothing chosen" at once.
-    rig.app.pick_picture = Box::new(|_, _, done| done(None));
+    rig.app.pick_picture = Box::new(|_, _, _, done| done(None));
     rig.pass_with(Vec::new());
     rig.click_link("controls-own-add");
     rig.app.drain_own(Instant::now());
@@ -22241,6 +22322,19 @@ fn remove_puts_the_first_emoji_deletes_the_copy_clears_the_slot_and_sends_settin
 }
 
 #[test]
+fn remove_with_a_bundled_choice_keeps_the_choice() {
+    let mut rig = own_rig();
+    rig.pick("picked.png");
+    choose_tile(&mut rig.app, EmojiChoice::Joy);
+    let told = rig.told.borrow().len();
+    rig.app.remove_own(&rig.ctx, false, Instant::now());
+    assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Joy);
+    assert!(!rig.copy().exists());
+    assert_eq!(held_pick(&rig.app), None);
+    assert_eq!(rig.told.borrow().len(), told + 1, "the settings are sent");
+}
+
+#[test]
 fn a_failed_remove_is_warned_and_said() {
     let mut rig = own_rig();
     rig.pick("picked.png");
@@ -22307,6 +22401,19 @@ fn remove_moves_focus_to_the_add_link() {
     let add = rig.app.strings.label("controls-own-add");
     let focused = tree.focus.as_ref().and_then(|node| node.label());
     assert_eq!(focused, Some(add.as_str()));
+}
+
+#[test]
+fn a_pointer_remove_moves_no_focus() {
+    let mut rig = own_rig();
+    rig.pick("picked.png");
+    rig.pass_with(Vec::new());
+    rig.click_link("controls-own-remove-name");
+    assert_eq!(held_pick(&rig.app), None, "removed");
+    let tree = rig.pass_with(Vec::new());
+    let add = rig.app.strings.label("controls-own-add");
+    let focused = tree.focus.as_ref().and_then(|node| node.label());
+    assert_ne!(focused, Some(add.as_str()));
 }
 
 #[test]
