@@ -255,18 +255,22 @@ of the other three segments switches covering on again with that style.
 **내 그림으로 가리기** (ADR-0030; ADR-0015's amendment of 2026-12-15; the
 maintainer's answers of that day). Under 이모지 the user may cover with a
 picture of their own.
-- **The controls.** Beside the row's label, links, not tiles: 내 그림
-  고르기 alone while no picture is held; 지우기 and 바꾸기 while one is
-  (바꾸기 is shown whenever 지우기 is). No chevron. Keyboard order: 지우기,
+- **The controls.** Beside the row's label, links, not tiles: 지우기 and
+  바꾸기 while a picture is held, and also while 내 그림 is the stored
+  choice and none is held (the missing state); 내 그림 고르기 alone when
+  neither holds (바꾸기 is shown whenever 지우기 is). No chevron. Keyboard order: 지우기,
   then the add or change link, then the tiles. The links are outside the
   row's radio group, so that an arrow key never opens a panel (WCAG 3.2.1
   and 3.2.2; GNOME's Background panel keeps "Add Picture…" outside its
-  grid). They are shown only on a system that has an open panel (macOS
-  and Windows; ADR-0010).
+  grid). The add or change link is shown only on a system that has an open
+  panel (macOS and Windows; ADR-0010); 지우기 is shown on every system
+  under its condition. After 지우기 by keyboard the focus goes to the add
+  link where there is one; a pointer 지우기 moves no focus.
 - **The seventh tile**, 내 그림, is an ordinary choice of the group. It
   shows the picture as the cover uses it (cropped to a square around its
   centre); it is shown only while a picture is held, or, empty, while
-  내 그림 is the stored choice and none is held. On a system without a
+  내 그림 is the stored choice and none is held (the empty tile carries
+  the missing sentence as its accessible description). On a system without a
   panel it is shown under the same condition and can be removed, not
   changed.
 - **고르기 / 바꾸기** asks the system's open panel for one PNG or JPEG;
@@ -279,9 +283,11 @@ picture of their own.
   choice stays.
 - **What the strip says**, only under 이모지, on the covered row and with
   nobody in the picture, yielding to a background note and never above a
-  warning: a refused pick, by its kind ("15MB보다 큰 그림은 쓸 수 없어요",
+  warning: a refused pick, by its kind, which stands until the next act
+  on the row (a pick, 지우기, a tile choice) or a change of style ("15MB보다 큰 그림은 쓸 수 없어요",
   "한 변이 4096픽셀보다 긴 그림은 쓸 수 없어요", "이 파일은 PNG나 JPEG
-  그림으로 읽을 수 없어요", "이 그림에는 그릴 부분이 없어요", "내 그림을
+  그림으로 읽을 수 없어요" (for a file that cannot be read and for one that
+  is not a PNG or JPEG alike), "이 그림에는 그릴 부분이 없어요", "내 그림을
   저장하지 못해서 쓰지 않았어요"); "내 그림 파일을 지우지 못했어요";
   "내 그림을 찾을 수 없어요. 다시 골라 주세요" while 내 그림 is chosen and
   none is held (the face is blurred meanwhile); and "내 그림이 얼굴을 다
@@ -290,7 +296,9 @@ picture of their own.
   choose (the maintainer, 2026-12-15: no hint about transparent files).
 - A picture with no transparency of its own covers as an opaque square;
   Garim removes no background (ADR-0030).
-(The strings are drafts; wording to be reviewed by the maintainer.)
+(Two sentences are the maintainer's own and final: "내 그림을 찾을 수 없어요.
+다시 골라 주세요" and "내 그림이 얼굴을 다 가리지 못해요". The other strings
+and all the English are drafts; wording to be reviewed by the maintainer.)
 
 The style 얼굴 전체 was removed (maintainer, 2026-12-11; ADR-0015's
 amendment of that day). A settings file that still says `whole-face`
