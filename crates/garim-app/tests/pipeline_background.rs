@@ -908,18 +908,108 @@ fn background_draws_no_matte_output_when_multiclass_model_errors_or_times_out() 
         }
         .start();
         assert!(is_neutral(&harness.next()));
-        let mut n = 1;
-        while harness.status_now().background != BackgroundState::NotAnswering {
-            assert!(n < 40, "{background:?}: never not answering");
-            let sent = step(&mut harness, n);
-            drawn(&harness, n, &sent);
-            n += 1;
-        }
-        assert!(harness.status_now().background_waiting);
-        assert!(harness.segmenter.segmenter_kinds() == [SegmenterKind::Landscape]);
-        harness.segmenter.release();
-        harness.finish();
+        not_answering_then_waiting(&mut harness, 1, background);
     }
+}
+
+/// The hung-run half of
+/// `background_draws_no_matte_output_when_multiclass_model_errors_or_times_out`
+/// in the order that failed on a slow runner: the preparation returns only
+/// after frame 3 was stepped, and each frame is stepped only once the
+/// segmenter has taken the one before it. The test proves it ran that
+/// order: the first frame the multiclass model was run on (the frame its
+/// held run is on, the switch frame) is frame 4 or later, and that frame's
+/// own send had a usable matte, the landscape model's of the frame before.
+#[test]
+fn background_draws_no_matte_output_when_multiclass_model_errors_or_times_out_also_when_the_preparation_is_late()
+ {
+    for background in [BackgroundEffect::Blur, BackgroundEffect::Picture] {
+        let mut harness = Setup {
+            segment: script(|_| SegmentStep::Probabilities(1.0)),
+            multiclass_segment: Some(script(|_| SegmentStep::Hold)),
+            ..setup(background).preparation(script(|_| PrepareStep::Hold))
+        }
+        .start();
+        assert!(is_neutral(&harness.next()));
+        let sent = step(&mut harness, 1);
+        drawn_and_covered(&harness, 1, &sent, background);
+        harness.preparation.wait_held(1);
+        // Whether each frame's own send had a usable matte, by number.
+        let mut with_matte = [false; 16];
+        // Frame 1 builds the landscape segmenter; its runs start at 2.
+        let mut n = 2;
+        let switch = loop {
+            assert!(n < 10, "{background:?}: never switched");
+            if n == 4 {
+                harness.preparation.release();
+                harness.preparation.wait_calls(1);
+            }
+            let sent = step(&mut harness, n);
+            drawn_and_covered(&harness, n, &sent, background);
+            with_matte[n as usize] = status_of_last_sent(&harness).matte_available;
+            // The segmenter took frame `n`: the landscape model ran it, or
+            // the multiclass model's run on it is held (recorded before
+            // the frame counts as taken).
+            harness.segmenter.wait_frame(n);
+            n += 1;
+            if let Some(held) = harness.segmenter.held_frame() {
+                break held;
+            }
+        };
+        assert!(
+            with_matte[switch as usize],
+            "{background:?}: the switch frame {switch} was drawn without a matte"
+        );
+        assert!(switch >= 4, "{background:?}: switched at frame {switch}");
+        not_answering_then_waiting(&mut harness, n, background);
+    }
+}
+
+/// `sent`, frame `n`, is drawn: not neutral, and either drawn as having no
+/// matte or composed with one; and face A is covered (a bare camera frame
+/// is neither).
+fn drawn_and_covered(harness: &Harness, n: u32, sent: &Sent, background: BackgroundEffect) {
+    let with_matte = status_of_last_sent(harness).matte_available;
+    let drawn = no_matte_output(sent, n, background) || with_matte;
+    assert!(drawn && !is_neutral(sent), "{background:?} {n}");
+    assert_eq!(bare_pixels(sent, n, face_a()), 0, "{background:?} {n}");
+}
+
+/// Steps frames from `n` on, each drawn, until the hung multiclass run
+/// reads not answering; then the waiting flag, within one more frame; and
+/// only the landscape model was built. Ends the harness.
+///
+/// One more frame may be needed: the two fields follow capture time by two
+/// rules. The inference thread declares `NotAnswering` when the hung run's
+/// age is AT LEAST the hold bound (`past_bound` in
+/// `src/pipeline/inference.rs`); the output thread sets
+/// `background_waiting` when the time since the last frame with a matte is
+/// MORE than it (`note_matte` in `src/pipeline/output.rs`). When the switch frame was composed
+/// with the previous frame's matte (a preparation that returned late), the
+/// two clocks stand at the same frame and the flag follows one frame after
+/// `NotAnswering`.
+fn not_answering_then_waiting(harness: &mut Harness, mut n: u32, background: BackgroundEffect) {
+    while harness.status_now().background != BackgroundState::NotAnswering {
+        assert!(n < 40, "{background:?}: never not answering");
+        let sent = step(harness, n);
+        drawn_and_covered(harness, n, &sent, background);
+        n += 1;
+    }
+    // `n` already names the next frame.
+    if !harness.status_now().background_waiting {
+        let sent = step(harness, n);
+        drawn_and_covered(harness, n, &sent, background);
+    }
+    let status = harness.status_now();
+    assert_eq!(
+        status.background,
+        BackgroundState::NotAnswering,
+        "{background:?}"
+    );
+    assert!(status.background_waiting, "{background:?}");
+    assert!(harness.segmenter.segmenter_kinds() == [SegmenterKind::Landscape]);
+    harness.segmenter.release();
+    harness.finish();
 }
 
 /// Under [`SHORT_WAIT`]: frames from 1 until the status reads running,
