@@ -708,9 +708,11 @@ fn a_decoder_that_panics_is_not_a_picture() {
 /// x86-64 with AVX2 the pinned `zune-jpeg` 0.5.15 panics on it (a
 /// component's stride computed from a running maximum of the sampling
 /// factors, `idct/avx2.rs:246`), which is red without the guard. On
-/// aarch64 (the development Mac) the decoder takes another IDCT path and
-/// does not panic on it, so there the test only pins that `read` returns
-/// a refusal or a picture of the reader's shape.
+/// aarch64 (an Apple M-series Mac, 2026-12-15) it panics too, in the
+/// scalar path (`idct/scalar.rs:37`, "range end index 8 out of range for
+/// slice of length 0"). Another build of the decoder might return a
+/// garbled picture instead, so the test allows a refusal or a picture of
+/// the reader's shape, and requires the refusal under x86-64 with AVX2.
 #[test]
 fn the_fuzz_found_jpeg_is_refused_without_a_panic() {
     let result = read_bytes(&fixture("fuzz-idct-stride.jpg"));
