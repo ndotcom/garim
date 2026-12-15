@@ -99,8 +99,8 @@ Chosen: **1, (a), (i)**.
   (`NotAPicture`): the two decoders are not Garim's, and CI's fuzz run
   of 2026-12-15 found that the pinned `zune-jpeg` 0.5.15 panics on a
   hostile JPEG (a component's stride is computed from a running
-  maximum of the sampling factors; on every architecture, in its
-  scalar and its AVX2 transforms). Each call into a decoder therefore
+  maximum of the sampling factors; seen on x86-64 in its AVX2
+  transform and on aarch64 in its scalar one). Each call into a decoder therefore
   runs inside `catch_unwind`, for a picked file and for the stored
   copy; Garim's own code after the decode stays outside, so a bug of
   Garim's is not hidden. ClamAV's Rust image code guards its decoders
@@ -113,7 +113,8 @@ Chosen: **1, (a), (i)**.
   pixel. The pin stays at 0.5.15: upstream's fix (commit 81582c09 of
   2026-04-13; its issue #409 lists further panics) is only in release
   candidates of 0.5.16; the pin is looked at again when that version
-  is released (then also its minimum Rust version and its CMYK path). The reader has a fuzz target.
+  is released (then also its minimum Rust version and its CMYK path).
+  The reader has a fuzz target.
 - **The copy.** `own-cover.png` in the configuration directory, Garim's
   own pixels (no metadata of the original survives, as Signal Desktop
   re-encodes every attachment), written through a sibling file that is
