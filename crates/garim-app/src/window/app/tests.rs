@@ -20313,10 +20313,10 @@ fn check_centre(clock: &mut Clocked, app: &mut App) -> Pos2 {
     bounds(button).center()
 }
 
-/// Scrolls Settings, in small steps, until 버전's row lies under `at`
-/// within the list's view; panics after 400 passes.
-fn version_row_under(clock: &mut Clocked, app: &mut App, at: Pos2) {
-    let name = app.strings.label(info_view::VERSION_ID);
+/// Scrolls Settings, in small steps, until the row named by the message
+/// `id` lies under `at` within the list's view; panics after 400 passes.
+fn row_under(clock: &mut Clocked, app: &mut App, id: &str, at: Pos2) {
+    let name = app.strings.label(id);
     let visible = |y: f32, height: f32| y > tokens::size::TOPBAR && y < height;
     for _ in 0..400 {
         let tree = clock.pass(app, Vec::new());
@@ -20337,7 +20337,7 @@ fn version_row_under(clock: &mut Clocked, app: &mut App, at: Pos2) {
         }
         clock.pass(app, wheel_at(at, -6.0));
     }
-    panic!("the version row never came under {at:?}");
+    panic!("{name} never came under {at:?}");
 }
 
 /// The mouse wheel at `at`, `points` up.
@@ -20393,7 +20393,7 @@ fn a_double_click_on_an_info_row_opens_its_screen_and_presses_nothing_on_it() {
     let (mut app, script) = guarded_rig(&mut clock);
     let button = check_centre(&mut clock, &mut app);
     app.set_screen(&clock.ctx, Screen::Settings);
-    version_row_under(&mut clock, &mut app, button);
+    row_under(&mut clock, &mut app, info_view::VERSION_ID, button);
     clock.pass(&mut app, vec![Event::PointerMoved(button)]);
     clock.pass(&mut app, vec![primary(button, true)]);
     let start = clock.time;
@@ -20516,9 +20516,9 @@ fn a_double_click_on_the_version_row_lands_on_no_control_at_the_real_size() {
     assert_eq!(script.asks(), 0);
 }
 
-/// The same for 오픈소스 라이선스's row: the screen it opens holds only
-/// text, so the second click lands on no control; it stays open, asks for
-/// nothing and focuses nothing.
+/// The same for 오픈소스 라이선스's row: at the window's real size the
+/// second click lands below the screen's one link, on no control; it stays
+/// open, asks for nothing and focuses nothing.
 #[test]
 fn a_double_click_on_the_licence_row_opens_its_screen_and_asks_nothing() {
     let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
@@ -20902,14 +20902,21 @@ fn back_from_the_full_text_returns_to_the_licence_screen_where_it_was() {
     };
     let first = top_of(&mut app);
     frame(&ctx, wheel(-60.0), |ui| app.both(ui));
-    let mut before = top_of(&mut app);
-    for _ in 0..30 {
+    // The wheel's scroll eases out by less than a point a pass at its end,
+    // so two equal readings do not yet mean it has stopped: ten do.
+    let (mut before, mut same) = (top_of(&mut app), 0);
+    for _ in 0..200 {
         let now = top_of(&mut app);
         if now == before {
-            break;
+            same += 1;
+            if same == 10 {
+                break;
+            }
+        } else {
+            (before, same) = (now, 0);
         }
-        before = now;
     }
+    assert_eq!(same, 10, "premise: the list never came to rest");
     assert!(before < first - 1.0, "premise: the wheel scrolled nothing");
     let tree = pass_of(&ctx, &mut app);
     let link = app.strings.label("licences-full-text-link");
@@ -20919,7 +20926,11 @@ fn back_from_the_full_text_returns_to_the_licence_screen_where_it_was() {
     pass_of(&ctx, &mut app);
     press(&ctx, &mut app, "window-back");
     assert_eq!(app.screen, Screen::Licences);
-    assert!((top_of(&mut app) - before).abs() < 0.5, "the offset moved");
+    let after = top_of(&mut app);
+    assert!(
+        (after - before).abs() < 0.5,
+        "the offset moved: {before} to {after}"
+    );
 }
 
 /// Escape on the full text, nothing focused, goes back to 오픈소스
@@ -21116,39 +21127,30 @@ fn an_arrow_on_the_link_never_loses_the_focus() {
 /// text: the pointer guard filters the link's action.
 #[test]
 fn a_double_click_on_the_licence_row_does_not_open_the_full_text() {
-    let link = |app: &App| app.strings.label("licences-full-text-link");
-    // The link's place on 오픈소스 라이선스 does not depend on the window's
-    // height; the row's at Settings' end moves with it. So a window is
-    // chosen in which the row, at Settings' end, lies over the link.
-    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    // At the window's real size Settings' row, at its end, lies below the
+    // link; a window shorter than the product allows lets Settings be
+    // scrolled until the row lies over the link, whose place does not
+    // depend on the window's height.
+    let mut clock = Clocked::new(300.0);
     let (mut app, _) = guarded_rig(&mut clock);
+    let link = app.strings.label("licences-full-text-link");
     app.set_screen(&clock.ctx, Screen::Licences);
     clock.pass(&mut app, Vec::new());
     let tree = clock.pass(&mut app, Vec::new());
-    let on_link = bounds_of(&tree, Role::Link, &link(&app)).center();
+    let at = bounds_of(&tree, Role::Link, &link).center();
+    assert!(at.y < clock.height, "premise: the link is out of view");
     app.set_screen(&clock.ctx, Screen::Settings);
-    let row = settings_at_its_end(&mut clock, &mut app, info_view::LICENCES_ID);
-    let height = tokens::WINDOW_HEIGHT - (row.y - on_link.y);
-    let mut clock = Clocked::new(height);
-    let (mut app, _) = guarded_rig(&mut clock);
-    app.set_screen(&clock.ctx, Screen::Settings);
-    let at = settings_at_its_end(&mut clock, &mut app, info_view::LICENCES_ID);
-    app.set_screen(&clock.ctx, Screen::Licences);
-    clock.pass(&mut app, Vec::new());
-    let tree = clock.pass(&mut app, Vec::new());
-    let rect = bounds_of(&tree, Role::Link, &link(&app));
-    assert!(
-        rect.contains(at),
-        "premise: {at:?} is not on the link {rect:?}"
-    );
-    app.set_screen(&clock.ctx, Screen::Settings);
-    let again = settings_at_its_end(&mut clock, &mut app, info_view::LICENCES_ID);
-    assert_eq!(again, at, "the list moved");
+    row_under(&mut clock, &mut app, info_view::LICENCES_ID, at);
     double_click_at(&mut clock, &mut app, at, Screen::Licences);
     assert_eq!(
         app.screen,
         Screen::Licences,
         "the second click opened the text"
+    );
+    let tree = clock.pass(&mut app, Vec::new());
+    assert!(
+        bounds_of(&tree, Role::Link, &link).contains(at),
+        "premise: the second click was not on the link"
     );
 }
 
