@@ -1364,7 +1364,10 @@ the macOS bundle's line. 문제 진단 is not in 0.1.0.
    had, and the focus to the link after a keyboard open and a keyboard
    Back.
 
-**Back, and where the focus goes.** Back from one of the three screens
+**Back, and where the focus goes.** Four screens open from Settings'
+last group (가림을 만든 이유, 만든이, 버전, 오픈소스 라이선스) and one
+opens from a screen (the full text, from 오픈소스 라이선스). Back or
+Escape on one of the four
 returns to Settings at the scroll position it had. The focus returns to
 the row that opened the screen, with its ring, only when the screen was
 opened WITHOUT the pointer (Enter, Space or an accessibility action on
@@ -1376,6 +1379,12 @@ focused, as after any pointer use. This differs from the picker's return
 being left only when the focus was inside it; in this toolkit a click
 focuses nothing, so that condition is "opened by keyboard"; the ring
 follows the last input, as the picker's rule already says.)
+Back or Escape on the full text returns to 오픈소스 라이선스 at the scroll
+position it had, and the focus goes to the link GPL 전문 보기 under the
+same condition (opened without the pointer and left without it); a
+further Back then follows the rule above with how 오픈소스 라이선스
+itself had been opened. Hiding the window, and the tray's Help or
+Settings, forget both.
 
 **A screen of text taller than its view** has nothing Tab can reach in
 its body, so, when its content is taller than its view (the story always
