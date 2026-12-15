@@ -95,7 +95,26 @@ Chosen: **1, (a), (i)**.
   becomes a fully opaque picture, and only the transparency a PNG
   carries is kept. A JPEG is decoded to RGB and Garim sets every pixel
   opaque itself (the decoder's own path from CMYK to RGBA leaves alpha
-  unset in the pinned version). The reader has a fuzz target.
+  unset in the pinned version). A decoder's PANIC is a refusal too
+  (`NotAPicture`): the two decoders are not Garim's, and CI's fuzz run
+  of 2026-12-15 found that the pinned `zune-jpeg` 0.5.15 panics on a
+  hostile JPEG (a component's stride is computed from a running
+  maximum of the sampling factors; seen on x86-64 in its AVX2
+  transform and on aarch64 in its scalar one). Each call into a decoder therefore
+  runs inside `catch_unwind`, for a picked file and for the stored
+  copy; Garim's own code after the decode stays outside, so a bug of
+  Garim's is not hidden. ClamAV's Rust image code guards its decoders
+  the same way ("attempt to catch panics in case the decoders
+  encounter unexpected issues", `libclamav_rust/src/fuzzy_hash.rs`),
+  and so does the repository for inference. What the default panic
+  hook then writes to the log is a place in the decoder's source and,
+  for an index panic, buffer lengths that follow from the picture's
+  dimensions; never the file's path, name or byte size, and never a
+  pixel. The pin stays at 0.5.15: upstream's fix (commit 81582c09 of
+  2026-04-13; its issue #409 lists further panics) is only in release
+  candidates of 0.5.16; the pin is looked at again when that version
+  is released (then also its minimum Rust version and its CMYK path).
+  The reader has a fuzz target.
 - **The copy.** `own-cover.png` in the configuration directory, Garim's
   own pixels (no metadata of the original survives, as Signal Desktop
   re-encodes every attachment), written through a sibling file that is
