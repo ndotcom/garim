@@ -17,6 +17,7 @@ GPL-3.0-or-later, as the repository.
 | `fuzz/seeds/windows_frames_header/*` | an 8-byte section length, then a frames header: valid; running with a frame published; each identity field changed; two fields changed at once; a changed field with a short section; cut to 0, 1 and 63 bytes; a section one byte short |
 | `fuzz/seeds/windows_frames_header.verdicts` | the expected result of the header check for each of those seeds, asserted by `the_seed_verdicts_hold` |
 | `fuzz/seeds/own_cover/{baseline,progressive,cmyk}.jpg` | copies of the own-picture reader's JPEG fixtures (`crates/garim-app/tests/fixtures/own_cover/`, below), the same bytes and hashes |
+| `fuzz/seeds/own_cover/fuzz-idct-stride.jpg` | a copy of `crates/garim-app/tests/fixtures/own_cover/fuzz-idct-stride.jpg` (below), the same bytes and hash |
 | `fuzz/seeds/own_cover/{rgba,grey,palette-trns,wide-header}.png` | tiny PNGs for the same reader (ADR-0030), written on 2026-12-15 with Python 3.15.0's standard library (`zlib`, `struct`) by the script below: 2x2 RGBA, 2x2 grey, 2x2 palette with `tRNS`, and a 4097x1 RGBA header with no image data |
 | `fuzz/seeds/windows_readers_table/*` | a scan time, a last scan time, whether that scan came after a gap, and 32 remembered records, then a readers table: empty; full at first sight; zero tokens with heartbeats; moving heartbeats; still past the timeout; after a gap; a second gap in a row; a clock that went back; a wrong magic; a table one byte short |
 
@@ -132,3 +133,4 @@ jpegtran -copy none -outfile cmyk.jpg cmyk-with-profile.jpg
 | `crates/garim-app/tests/fixtures/own_cover/baseline.jpg` | baseline, 743 bytes | `4c0ffbbdc0f43f57d1fb18b74eff1a15ea4968545a1e5af31bca473e97f03981` |
 | `crates/garim-app/tests/fixtures/own_cover/progressive.jpg` | progressive, 585 bytes | `14c90c5ebcb1e205037dcf33cbeba92b7575be598929e0302685cb4d03ef9ada` |
 | `crates/garim-app/tests/fixtures/own_cover/cmyk.jpg` | CMYK, 806 bytes | `95e60659c21726103c499998e509bed349d60a7d3a659e9ccf7c3545b54ddfb5` |
+| `crates/garim-app/tests/fixtures/own_cover/fuzz-idct-stride.jpg` | 583 bytes; found by CI's fuzz run 49443856708 on 2026-12-15, a mutation of the synthetic `cmyk.jpg` (no picture of anything); it makes zune-jpeg 0.5.15 panic on x86-64 with AVX2 (`idct/avx2.rs:246`) and on aarch64 (`idct/scalar.rs:37`). Copied as found, never opened in a viewer | `21678b4d29efc8e5dbdef74f528060736971d173ec621bbcdb2177240ea730d3` |

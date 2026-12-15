@@ -694,3 +694,39 @@ fn a_huge_side_is_refused_without_arithmetic() {
     assert!(Square::new(u32::MAX, Vec::new()).is_none());
     assert!(Square::new(65_536, Vec::new()).is_none());
 }
+
+/// A panic inside a decoder is a refusal, not a crash. The test's own
+/// panic message ("decoder") appears in the test output through the
+/// default hook; that is expected.
+#[test]
+fn a_decoder_that_panics_is_not_a_picture() {
+    let result = decoded(|| -> Result<(), Refused> { panic!("decoder") });
+    assert_eq!(result, Err(Refused::NotAPicture));
+}
+
+/// The input CI's fuzz run found (`tests/fixtures/SOURCES.md`): on
+/// x86-64 with AVX2 the pinned `zune-jpeg` 0.5.15 panics on it (a
+/// component's stride computed from a running maximum of the sampling
+/// factors, `idct/avx2.rs:246`), which is red without the guard. On
+/// aarch64 (an Apple M-series Mac, 2026-12-15) it panics too, in the
+/// scalar path (`idct/scalar.rs:37`, "range end index 8 out of range for
+/// slice of length 0"). Another build of the decoder might return a
+/// garbled picture instead, so the test allows a refusal or a picture of
+/// the reader's shape, and requires the refusal under x86-64 with AVX2.
+#[test]
+fn the_fuzz_found_jpeg_is_refused_without_a_panic() {
+    let result = read_bytes(&fixture("fuzz-idct-stride.jpg"));
+    match &result {
+        Err(kind) => assert_eq!(*kind, Refused::NotAPicture),
+        Ok(square) => {
+            let side = square.side();
+            assert!((1..=512).contains(&side), "{side}");
+            let pixels = side as usize;
+            assert_eq!(square.rgba().len(), pixels * pixels * 4);
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        assert_eq!(result.map(|it| it.side()), Err(Refused::NotAPicture));
+    }
+}
