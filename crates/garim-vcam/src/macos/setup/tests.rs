@@ -4686,3 +4686,644 @@ proptest::proptest! {
         walk(start, &picks);
     }
 }
+
+// --- how long the set-up takes to say "not listed" ---------------------------
+
+const NS: Duration = Duration::from_nanos(1);
+/// A read's delay where a test does not choose one: just inside its bound.
+const D: Duration = READ_BOUND.saturating_sub(NS);
+/// A short read, for tests whose point is not the read's delay.
+const QUICK: Duration = Duration::from_millis(250);
+/// When the launch read answers, with the copy on, and the launch's
+/// activation is submitted.
+const LAUNCH_READ: Duration = Duration::from_secs(1);
+/// When the launch's activation answers: inside its cap.
+const T_C: Duration = Duration::from_secs(2);
+/// Several times the value, for runs that must say nothing.
+const LONG: Duration = Duration::from_secs(150);
+/// The reader watch's own period.
+const LOOK: Duration = Bounds::PRODUCT.look;
+
+/// A read's answer as a test scripts it, from the read's count (0 is the
+/// launch read) and the instant it was submitted: after how long, and the
+/// entries.
+type ReadScript = Box<dyn FnMut(usize, Duration) -> (Duration, Vec<Entry>)>;
+
+/// Drives a `Machine` on a virtual clock as the shell runs it on its queue.
+/// Every `Effect::After` is delivered at its due instant, none dropped: the
+/// shell has no cancel, and the machine's guards ignore stale ids
+/// (`Timer::Burst` carries none and must arrive). Events due at one instant
+/// are delivered in the order they were scheduled. Every submitted read is
+/// answered by the script; activations are answered by events the test
+/// schedules. Every submit is accepted and every timer scheduled, so no
+/// effect raises an event that would have to be stepped at once. The state
+/// is recorded after each delivered event, as the shell publishes once per
+/// handled event.
+struct Run {
+    machine: Machine,
+    now: Duration,
+    /// (due, sequence, event): timers, looks and answers alike.
+    queue: Vec<(Duration, u64, Event)>,
+    seq: u64,
+    script: ReadScript,
+    /// (instant submitted, id) of each read.
+    reads: Vec<(Duration, u64)>,
+    activations: Vec<u64>,
+    /// (instant armed, timer, due) of each timer.
+    armed: Vec<(Duration, Timer, Duration)>,
+    /// (instant, event, state after it) of each delivered event.
+    steps: Vec<(Duration, Event, DriverSetup)>,
+}
+
+impl Run {
+    fn new(script: impl FnMut(usize, Duration) -> (Duration, Vec<Entry>) + 'static) -> Run {
+        Run {
+            machine: Machine::new(Bounds::PRODUCT),
+            now: Duration::ZERO,
+            queue: Vec::new(),
+            seq: 0,
+            script: Box::new(script),
+            reads: Vec::new(),
+            activations: Vec::new(),
+            armed: Vec::new(),
+            steps: Vec::new(),
+        }
+    }
+
+    fn at(&mut self, due: Duration, event: Event) {
+        self.seq += 1;
+        self.queue.push((due, self.seq, event));
+    }
+
+    /// A look that says "not listed" at `first` and every `every` after it,
+    /// up to `until`.
+    fn looks(&mut self, first: Duration, every: Duration, until: Duration) {
+        let mut at = first;
+        while at <= until {
+            self.at(at, Event::Listed(false));
+            at += every;
+        }
+    }
+
+    /// Delivers everything due at or before `until`, by (due, sequence).
+    fn advance_to(&mut self, until: Duration) {
+        while let Some(next) = self.next_due(until) {
+            let (due, _, event) = self.queue.swap_remove(next);
+            self.now = due;
+            for effect in self.machine.step(event.clone()) {
+                self.carry_out(effect);
+            }
+            self.steps.push((due, event, self.state()));
+        }
+        self.now = until;
+    }
+
+    fn next_due(&self, until: Duration) -> Option<usize> {
+        let due = self.queue.iter().enumerate();
+        due.filter(|(_, (at, _, _))| *at <= until)
+            .min_by_key(|(_, (at, seq, _))| (*at, *seq))
+            .map(|(index, _)| index)
+    }
+
+    fn carry_out(&mut self, effect: Effect) {
+        match effect {
+            Effect::SubmitRead(id) => {
+                let (delay, entries) = (self.script)(self.reads.len(), self.now);
+                self.reads.push((self.now, id));
+                self.at(self.now + delay, Event::Found { id, entries });
+            }
+            Effect::SubmitActivation(id) => self.activations.push(id),
+            Effect::After(timer, delay) => {
+                self.armed.push((self.now, timer, self.now + delay));
+                self.at(self.now + delay, Event::Timer(timer));
+            }
+            Effect::Release(_) | Effect::LaunchEnded | Effect::Observe => {}
+        }
+    }
+
+    /// Through the product's snapshot and fold.
+    fn state(&self) -> DriverSetup {
+        self.machine.snapshot().state
+    }
+
+    /// The state after the last event delivered at or before `at`.
+    fn state_at(&self, at: Duration) -> DriverSetup {
+        let before = self.steps.iter().rev().find(|(t, _, _)| *t <= at);
+        before.expect("an event was delivered by then").2
+    }
+
+    /// The instant of the first step that resulted in `state`.
+    fn first(&self, state: DriverSetup) -> Option<Duration> {
+        let step = self.steps.iter().find(|(_, _, s)| *s == state);
+        step.map(|(at, _, _)| *at)
+    }
+
+    fn read_instants(&self) -> Vec<Duration> {
+        self.reads.iter().map(|(at, _)| *at).collect()
+    }
+}
+
+/// A `Run` from `Start` at 0 whose launch read answers at `LAUNCH_READ` with
+/// the copy on, and whose later reads `rest` answers; it stands at
+/// `LAUNCH_READ`. The id of the launch's activation.
+fn launched_run(
+    mut rest: impl FnMut(usize, Duration) -> (Duration, Vec<Entry>) + 'static,
+) -> (Run, u64) {
+    let mut run = Run::new(move |nth, at| {
+        if nth == 0 {
+            (LAUNCH_READ, vec![ON])
+        } else {
+            rest(nth, at)
+        }
+    });
+    run.at(Duration::ZERO, Event::Start { installed: true });
+    run.advance_to(LAUNCH_READ);
+    let activation = one(run.activations.clone());
+    (run, activation)
+}
+
+/// Runs to `first_look` plus the value; the instant of the first "not
+/// listed" verdict, if it was said by then.
+fn verdict_within(run: &mut Run, first_look: Duration) -> Option<Duration> {
+    run.advance_to(first_look + NOT_LISTED_VERDICT_WITHIN);
+    run.first(DriverSetup::ApprovedNotVisible)
+        .filter(|said| said.saturating_sub(first_look) <= NOT_LISTED_VERDICT_WITHIN)
+}
+
+/// The entries a read shows.
+fn copy(on: bool) -> Vec<Entry> {
+    vec![if on { ON } else { OFF }]
+}
+
+#[test]
+fn the_run_delivers_timers_in_due_order_and_ties_in_scheduling_order() {
+    let s = Duration::from_secs;
+    let mut run = Run::new(|_, _| (D, copy(true)));
+    // Not started: the machine ignores these, and the order is the Run's.
+    for (due, n) in [(s(3), 1), (s(1), 2), (s(2), 3), (s(1), 4), (s(4), 5)] {
+        run.at(due, Event::Timer(Timer::Stayed(n)));
+    }
+    run.advance_to(s(3));
+    let delivered: Vec<(Duration, Event)> = run
+        .steps
+        .iter()
+        .map(|(at, event, _)| (*at, event.clone()))
+        .collect();
+    let stayed = |n| Event::Timer(Timer::Stayed(n));
+    assert_eq!(
+        delivered,
+        [
+            (s(1), stayed(2)),
+            (s(1), stayed(4)),
+            (s(2), stayed(3)),
+            (s(3), stayed(1)),
+        ]
+    );
+    assert_eq!(run.now, s(3));
+    assert_eq!(run.queue.len(), 1, "the one due later waits");
+}
+
+#[test]
+fn the_run_delivers_a_superseded_timer_and_the_machine_ignores_it() {
+    let s = Duration::from_secs;
+    let (mut run, activation) = launched_run(|_, _| (QUICK, copy(true)));
+    run.at(T_C, completed(activation));
+    for (at, listed) in [(s(20), true), (s(21), false), (s(22), true), (s(23), false)] {
+        run.at(at, Event::Listed(listed));
+    }
+    run.advance_to(s(60));
+    let settles: Vec<(Timer, Duration)> = run
+        .armed
+        .iter()
+        .filter(|(_, timer, _)| matches!(timer, Timer::Settle(_)))
+        .map(|&(_, timer, due)| (timer, due))
+        .collect();
+    let [(first, first_due), (_, second_due)] = settles[..] else {
+        panic!("two episodes: {settles:?}");
+    };
+    assert_eq!((first_due, second_due), (s(21) + SETTLE, s(23) + SETTLE));
+    let superseded = run
+        .steps
+        .iter()
+        .find(|(at, event, _)| *at == first_due && *event == Event::Timer(first))
+        .expect("the superseded timer is delivered");
+    assert_eq!(superseded.2, DriverSetup::Unknown, "and ignored");
+    assert_eq!(run.first(DriverSetup::ApprovedNotVisible), Some(second_due));
+    let delivered = run
+        .steps
+        .iter()
+        .filter(|(_, e, _)| matches!(e, Event::Timer(_)));
+    let due = run.armed.iter().filter(|(_, _, due)| *due <= s(60));
+    assert_eq!(
+        delivered.count(),
+        due.count(),
+        "every timer due is delivered"
+    );
+}
+
+/// The Run of `a_fresh_read_after_the_episode_began_lets_settle_say_restart`'s
+/// and `switched_off_while_running_is_awaiting_approval_not_restart`'s
+/// steps: the launch, a listing at 20 s lost at 21 s, the read that loss
+/// asks, and the settle. Reads submitted from 21 s on show `then`. The
+/// states after the launch, the loss, the read and the settle.
+fn driven_like_launched_then_unlisted(then: bool) -> Vec<DriverSetup> {
+    let s = Duration::from_secs;
+    let (mut run, activation) = launched_run(move |_, at| (QUICK, copy(at < s(21) || then)));
+    run.at(T_C, completed(activation));
+    run.at(s(20), Event::Listed(true));
+    run.at(s(21), Event::Listed(false));
+    run.advance_to(s(40));
+    assert!(run.read_instants().contains(&s(21)), "the loss asks a read");
+    assert!(
+        run.armed.iter().any(|&(at, timer, due)| at == s(21)
+            && matches!(timer, Timer::Settle(_))
+            && due == s(21) + SETTLE),
+        "the loss begins the episode"
+    );
+    [s(19), s(21), s(21) + QUICK, s(21) + SETTLE]
+        .map(|at| run.state_at(at))
+        .to_vec()
+}
+
+#[test]
+fn the_run_reproduces_a_fresh_read_after_the_episode_began_lets_settle_say_restart() {
+    let mut machine = launched(&[ON]);
+    let mut by_hand = vec![machine.face().0];
+    let (episode, read) = unlisted(&mut machine);
+    by_hand.push(machine.face().0);
+    machine.step(found(read, &[ON]));
+    by_hand.push(machine.face().0);
+    machine.step(Event::Timer(Timer::Settle(episode)));
+    by_hand.push(machine.face().0);
+    assert_eq!(by_hand.last(), Some(&DriverSetup::ApprovedNotVisible));
+    assert_eq!(driven_like_launched_then_unlisted(true), by_hand);
+}
+
+#[test]
+fn the_run_reproduces_switched_off_while_running_is_awaiting_approval_not_restart() {
+    let mut machine = launched(&[ON]);
+    let mut by_hand = vec![machine.face().0];
+    let (episode, read) = unlisted(&mut machine);
+    by_hand.push(machine.face().0);
+    machine.step(found(read, &[OFF]));
+    by_hand.push(machine.face().0);
+    machine.step(Event::Timer(Timer::Settle(episode)));
+    by_hand.push(machine.face().0);
+    assert_eq!(by_hand.last(), Some(&DriverSetup::AwaitingApproval));
+    assert_eq!(driven_like_launched_then_unlisted(false), by_hand);
+}
+
+/// Case (a) at its worst: the launch completes at `T_C`, the first look
+/// answers at `T_C`, and later looks fall at `T_C + HALF + k * LOOK`, off
+/// the instants of the timers and the reads' answers; reads submitted
+/// before `T_C + SETTLE` show the copy off and later ones on; every read
+/// answers `D` after it was submitted.
+fn late_on_run() -> Run {
+    let (mut run, activation) = launched_run(|_, at| (D, copy(at >= T_C + SETTLE)));
+    run.at(T_C, completed(activation));
+    run.at(T_C, Event::Listed(false));
+    run.looks(T_C + HALF, LOOK, T_C + LONG);
+    run
+}
+
+/// Half a second: looks at this phase tie with no timer or read's answer.
+const HALF: Duration = Duration::from_millis(500);
+
+/// The timeline of the design, instant by instant, written by hand from
+/// the machine's code and not from the constant.
+#[test]
+fn a_copy_read_off_until_the_confirming_read_is_said_not_listed_one_settle_after_it_reads_on() {
+    let mut run = late_on_run();
+    let activation = one(run.activations.clone());
+    run.advance_to(T_C);
+    assert!(run.machine.completed_here);
+    assert_eq!(run.machine.confirming, Some(activation));
+    for (timer, due) in [
+        (Timer::Burst(1), T_C + Duration::from_secs(1)),
+        (Timer::Burst(2), T_C + Duration::from_secs(2)),
+        (Timer::Confirm(activation), T_C + SETTLE),
+    ] {
+        assert!(run.armed.contains(&(T_C, timer, due)), "{timer:?}");
+    }
+    assert_eq!(run.state(), DriverSetup::Unknown);
+
+    run.advance_to(T_C + D);
+    assert_eq!(run.machine.read, Read::Entries(copy(false)), "read 1 off");
+    assert!(run.machine.read_alive.is_some(), "read 2 in flight");
+    assert_eq!(run.state(), DriverSetup::Unknown);
+
+    run.advance_to(T_C + 2 * D);
+    assert_eq!(run.machine.read, Read::Entries(copy(false)), "read 2 off");
+    assert_eq!(run.machine.read_alive, None, "no read in flight");
+    assert_eq!(run.state(), DriverSetup::Unknown);
+
+    run.advance_to(T_C + SETTLE);
+    assert!(
+        run.machine.read_alive.is_some(),
+        "read 3, the confirming one"
+    );
+    assert_eq!(run.state(), DriverSetup::Unknown);
+
+    let on_at = T_C + SETTLE + D;
+    run.advance_to(on_at);
+    assert!(run.machine.read.switched_on(), "read 3 on");
+    let episode = run.machine.episode;
+    assert!(
+        run.armed
+            .contains(&(on_at, Timer::Settle(episode), on_at + SETTLE)),
+        "the episode begins in the step of the 'on' answer"
+    );
+    assert_ne!(run.machine.fresh_for, Some(episode));
+    assert_eq!(run.state(), DriverSetup::Unknown);
+
+    // The looks fall at T_C + 0.5 s + 5 s * k: the next after the "on"
+    // answer.
+    let next_look = T_C + Duration::from_millis(20_500);
+    run.advance_to(next_look + D);
+    assert_eq!(run.machine.fresh_for, Some(episode), "the fresh read");
+    assert_eq!(run.state(), DriverSetup::Unknown);
+
+    let verdict = T_C + SETTLE + D + SETTLE;
+    run.advance_to(verdict);
+    let said = run
+        .steps
+        .iter()
+        .position(|(_, _, s)| *s == DriverSetup::ApprovedNotVisible)
+        .expect("said");
+    assert_eq!(run.steps[said].0, verdict);
+    assert_eq!(run.steps[said - 1].2, DriverSetup::Unknown);
+    assert_eq!(
+        run.read_instants(),
+        [Duration::ZERO, T_C, T_C + D, T_C + SETTLE, next_look]
+    );
+}
+
+/// The one test that fails when the constant is larger than the machine
+/// needs: the late-on timeline's verdict, counted from its first look, lies
+/// within 1 µs below the constant (reads answer strictly before their
+/// bound, so the constant is a supremum). The `…_comes_within_its_bound_…`
+/// tests pass on a padded constant and must not be taken for this one.
+#[test]
+fn the_not_listed_verdict_within_is_the_late_on_timeline() {
+    let mut run = late_on_run();
+    run.advance_to(T_C + LONG);
+    let said = run.first(DriverSetup::ApprovedNotVisible).expect("said") - T_C;
+    let below = NOT_LISTED_VERDICT_WITHIN.saturating_sub(Duration::from_micros(1));
+    assert!(
+        below < said && said <= NOT_LISTED_VERDICT_WITHIN,
+        "said {said:?} after the first look; the constant is {NOT_LISTED_VERDICT_WITHIN:?}"
+    );
+}
+
+#[test]
+fn the_not_listed_verdict_comes_within_its_bound_when_the_launch_completed_and_the_copy_reads_on_at_once()
+ {
+    let (mut run, activation) = launched_run(|_, _| (D, copy(true)));
+    run.at(T_C, completed(activation));
+    run.looks(T_C, LOOK, T_C + LONG);
+    assert!(verdict_within(&mut run, T_C).is_some(), "{:?}", run.steps);
+}
+
+#[test]
+fn the_not_listed_verdict_comes_within_its_bound_when_the_episode_begins_with_the_read() {
+    let (mut run, activation) = launched_run(|nth, _| (QUICK, copy(nth != 1)));
+    run.at(T_C, completed(activation));
+    let first_look = T_C + Duration::from_millis(500);
+    run.looks(first_look, LOOK, T_C + LONG);
+    let said = verdict_within(&mut run, first_look);
+    // Read 1 (at the completion) shows the copy off; read 2, asked by the
+    // first burst step, shows it on.
+    let on_at = T_C + BURST[0] + QUICK;
+    assert!(
+        run.armed
+            .iter()
+            .any(|&(at, timer, _)| at == on_at && matches!(timer, Timer::Settle(_))),
+        "the episode begins with read 2's answer, after a look"
+    );
+    assert!(said.is_some(), "{:?}", run.steps);
+}
+
+#[test]
+fn the_not_listed_verdict_comes_within_its_bound_after_this_runs_replacement() {
+    let (mut run, activation) = launched_run(|_, _| (D, copy(true)));
+    run.at(T_C - QUICK, Event::Replacing { id: activation });
+    run.at(T_C, completed(activation));
+    run.looks(T_C, LOOK, T_C + LONG);
+    assert!(verdict_within(&mut run, T_C).is_some(), "{:?}", run.steps);
+}
+
+#[test]
+fn the_not_listed_verdict_comes_within_its_bound_after_a_replacement_garim_cancelled() {
+    let (mut run, activation) = launched_run(|_, _| (D, copy(true)));
+    run.at(T_C, Event::ReplacementCancelled { id: activation });
+    let ours = cancelled(
+        activation,
+        OSSystemExtensionErrorCode::RequestCanceled.0,
+        true,
+    );
+    run.at(T_C + QUICK, ours);
+    run.looks(T_C, LOOK, T_C + LONG);
+    assert!(verdict_within(&mut run, T_C).is_some(), "{:?}", run.steps);
+}
+
+#[test]
+fn the_not_listed_verdict_comes_within_its_bound_after_the_requests_cap() {
+    let (mut run, _) = launched_run(|_, _| (D, copy(true)));
+    // The cap was armed before the looks were scheduled, so the first look
+    // comes after the step that ended the launch.
+    let capped = LAUNCH_READ + REQUEST_CAP;
+    run.looks(capped, LOOK, capped + LONG);
+    assert!(
+        verdict_within(&mut run, capped).is_some(),
+        "{:?}",
+        run.steps
+    );
+}
+
+/// Which read first shows the copy on in the loop below.
+#[derive(Clone, Copy, Debug)]
+enum OnFromRead {
+    First,
+    Second,
+    Confirming,
+}
+
+#[test]
+fn the_not_listed_verdict_comes_within_its_bound_for_every_first_look_and_read_delay() {
+    let s = Duration::from_secs;
+    // Read 1's delay decides the burst chain, so it takes every value; the
+    // later reads take the extremes and the burst's edges, which keeps the
+    // loop near a second (all seven for all four reads took 6.4 s).
+    let delays = [Duration::ZERO, s(1), BURST[1] - NS, s(2), s(3), s(4), D];
+    let later = [Duration::ZERO, s(1), BURST[1] - NS, D];
+    let half = Duration::from_millis(500);
+    let first_looks: Vec<Duration> = std::iter::once(Duration::ZERO)
+        .chain((0..=SETTLE.as_secs()).map(|n| s(n) + half))
+        .collect();
+    let ons = [
+        OnFromRead::First,
+        OnFromRead::Second,
+        OnFromRead::Confirming,
+    ];
+    for every in [LOOK, SETTLE - READ_BOUND] {
+        for on_from in ons {
+            for &first in &first_looks {
+                for d1 in delays {
+                    for d2 in later {
+                        for d3 in later {
+                            for d4 in later {
+                                let chosen = [d1, d2, d3, d4];
+                                let (mut run, activation) = launched_run(move |nth, at| {
+                                    let delay = chosen.get(nth - 1).copied().unwrap_or(D);
+                                    let on = match on_from {
+                                        OnFromRead::First => true,
+                                        OnFromRead::Second => nth >= 2,
+                                        OnFromRead::Confirming => at >= T_C + SETTLE,
+                                    };
+                                    (delay, copy(on))
+                                });
+                                run.at(T_C, completed(activation));
+                                let first_look = T_C + first;
+                                let until = first_look + NOT_LISTED_VERDICT_WITHIN;
+                                run.looks(first_look, every, until);
+                                assert!(
+                                    verdict_within(&mut run, first_look).is_some(),
+                                    "looks every {every:?} from T_C + {first:?}, {on_from:?}, \
+                                     delays {chosen:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `LONG` is several times the value.
+fn assert_long_enough() {
+    assert!(LONG >= 4 * NOT_LISTED_VERDICT_WITHIN);
+}
+
+#[test]
+fn a_launch_ended_by_needs_approval_is_not_said_not_listed_while_it_waits() {
+    assert_long_enough();
+    let (mut run, activation) = launched_run(|_, _| (D, copy(true)));
+    run.at(T_C, Event::NeedsApproval { id: activation });
+    run.looks(T_C, LOOK, T_C + LONG);
+    run.advance_to(T_C + LONG);
+    assert_eq!(run.first(DriverSetup::ApprovedNotVisible), None);
+    let after = run.steps.iter().filter(|(at, _, _)| *at >= T_C);
+    assert!(
+        after
+            .into_iter()
+            .all(|(_, _, s)| *s == DriverSetup::AwaitingApproval)
+    );
+}
+
+#[test]
+fn a_read_that_turns_off_again_starts_the_settle_again() {
+    let s = Duration::from_secs;
+    let off_from = T_C + s(10);
+    let on_again = T_C + s(30);
+    let (mut run, activation) =
+        launched_run(move |_, at| (QUICK, copy(at < off_from || at >= on_again)));
+    run.at(T_C, completed(activation));
+    run.at(off_from, Event::Refresh);
+    run.at(on_again, Event::Refresh);
+    run.looks(T_C, LOOK, T_C + LONG);
+    run.advance_to(T_C + LONG);
+    assert_eq!(
+        run.state_at(off_from + QUICK),
+        DriverSetup::AwaitingApproval
+    );
+    // Counted from the read that showed the copy on again, not the first look.
+    assert_eq!(
+        run.first(DriverSetup::ApprovedNotVisible),
+        Some(on_again + QUICK + SETTLE)
+    );
+}
+
+/// Case (a) with every read after the launch's showing `entries`: the
+/// confirming read does not show the copy on.
+fn never_on_after_the_completion(entries: &'static [Entry]) -> Run {
+    assert_long_enough();
+    let (mut run, activation) = launched_run(move |_, _| (D, entries.to_vec()));
+    run.at(T_C, completed(activation));
+    run.looks(T_C, LOOK, T_C + LONG);
+    run.advance_to(T_C + LONG);
+    assert_eq!(run.first(DriverSetup::ApprovedNotVisible), None);
+    assert_eq!(
+        run.read_instants().last(),
+        Some(&(T_C + SETTLE)),
+        "no read is asked after the confirming one"
+    );
+    run
+}
+
+/// Holds only with no read asked from outside (a refresh, a reported change).
+#[test]
+fn a_confirming_read_that_reads_off_leaves_awaiting_approval_and_no_verdict() {
+    let run = never_on_after_the_completion(&[OFF]);
+    assert_eq!(run.state(), DriverSetup::AwaitingApproval);
+}
+
+/// Holds only with no read asked from outside (a refresh, a reported change).
+#[test]
+fn a_confirming_read_that_reads_off_leaves_not_requested_and_no_verdict() {
+    let run = never_on_after_the_completion(&[]);
+    assert_eq!(run.state(), DriverSetup::NotRequested);
+}
+
+#[test]
+fn a_confirming_read_that_misses_its_bound_is_said_later_than_the_value() {
+    let confirming = T_C + SETTLE;
+    // Its answer comes after its bound, never tied with it.
+    let late = READ_BOUND + Duration::from_millis(500);
+    let (mut run, activation) = launched_run(move |_, at| {
+        let delay = if at == confirming { late } else { D };
+        (delay, copy(at >= confirming))
+    });
+    run.at(T_C, completed(activation));
+    // Off the tie with the confirming read's bound at `T_C + 20 s`.
+    let first_look = T_C + HALF;
+    run.looks(first_look, LOOK, T_C + LONG);
+    run.advance_to(T_C + LONG);
+    let said = run
+        .first(DriverSetup::ApprovedNotVisible)
+        .expect("said, later");
+    assert!(
+        said - first_look > NOT_LISTED_VERDICT_WITHIN,
+        "said at {said:?}"
+    );
+}
+
+#[test]
+fn a_refresh_in_flight_at_the_confirm_puts_the_confirming_read_off_and_the_verdict_comes_later_than_the_value()
+ {
+    let refresh = T_C + Duration::from_secs(11);
+    let (mut run, activation) = launched_run(move |_, at| (D, copy(at > refresh)));
+    run.at(T_C, completed(activation));
+    run.at(refresh, Event::Refresh);
+    let first_look = T_C + HALF;
+    run.looks(first_look, LOOK, T_C + LONG);
+    run.advance_to(T_C + LONG);
+    // The refresh's read, still in flight at `Timer::Confirm`, answers at
+    // `refresh + D`; the confirming read is submitted then.
+    assert!(
+        run.read_instants().contains(&(refresh + D)),
+        "{:?}",
+        run.read_instants()
+    );
+    let said = run
+        .first(DriverSetup::ApprovedNotVisible)
+        .expect("said, later");
+    assert!(said - T_C > NOT_LISTED_VERDICT_WITHIN, "said at {said:?}");
+}
+
+#[test]
+fn the_public_doc_quotes_the_settle_time_less_a_reads_bound() {
+    // The doc of `NOT_LISTED_VERDICT_WITHIN` in the shared `setup.rs` quotes
+    // this number ("no stretch of 10 s"); change it with this test.
+    assert_eq!(SETTLE - READ_BOUND, Duration::from_secs(10));
+}

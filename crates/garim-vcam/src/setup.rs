@@ -331,6 +331,51 @@ pub const LAUNCH_STEP_LIMIT: Duration = crate::macos::setup::LAUNCH_STEP_LIMIT;
 #[cfg(not(target_os = "macos"))]
 pub const LAUNCH_STEP_LIMIT: Duration = Duration::ZERO;
 
+/// The longest the set-up takes to first say
+/// [`DriverSetup::ApprovedNotVisible`], counted from the answer of the
+/// reader watch's first look that says "not listed", when all of these
+/// hold:
+///
+/// 1. The launch step ended by its own flag before the watch was made
+///    ([`DriverSetupHandle::wait_launch_step`] returned `true`), in one of
+///    three ways: this run's request completed (with or without a
+///    replacement); this run's replacement was cancelled by Garim itself
+///    because the versions are equal; or the request reached its cap.
+/// 2. Reads: every read answers strictly before its bound. For a completed
+///    request: a read submitted at or after the completion, and no later
+///    than one settle time after it, shows the copy switched on, and no
+///    read submitted after that one shows it off (the launch's own read,
+///    made before the completion, does not count). For a cancelled
+///    replacement and for the cap: every read submitted after the launch's
+///    own read shows the copy switched on.
+/// 3. Looks: every look says "not listed", and no stretch of 10 s (the
+///    settle time less a read's bound) passes without a look.
+/// 4. The set-up's queue delivers its timers on time: any lateness of that
+///    queue adds to the value one for one.
+///
+/// Not covered, each named: the time before the first look's answer; a
+/// launch step that ended by "needs approval", "after restart" or a
+/// failure; a read that fails or does not answer before its bound; no read
+/// showing the copy on by one settle time after the completion; a read
+/// that shows the copy off after one showed it on; a camera listed and then
+/// lost; a read asked from outside (a refresh of the window, a change the
+/// system reports), which can put the set-up's own read off and bring the
+/// verdict later than this value; no look ever made; a second request by
+/// this run.
+///
+/// Not enforced by any timer: it is what the set-up's timers add up to.
+#[cfg(target_os = "macos")]
+pub const NOT_LISTED_VERDICT_WITHIN: Option<Duration> =
+    Some(crate::macos::setup::NOT_LISTED_VERDICT_WITHIN);
+
+/// `None`: this system has no set-up step, and the set-up never says
+/// [`DriverSetup::ApprovedNotVisible`], so there is nothing to wait for (a
+/// caller's hold for it is zero). It does not mean "no bound". On macOS
+/// this is the longest the set-up takes to say it, counted from the reader
+/// watch's first look that says "not listed".
+#[cfg(not(target_os = "macos"))]
+pub const NOT_LISTED_VERDICT_WITHIN: Option<Duration> = None;
+
 #[cfg(any(test, feature = "fake"))]
 use fake::FakeState;
 #[cfg(any(test, feature = "fake"))]
@@ -516,6 +561,7 @@ mod tests {
         assert!(setup.launch_step_ended());
         assert!(setup.wait_launch_step());
         assert_eq!(LAUNCH_STEP_LIMIT, Duration::ZERO);
+        assert_eq!(NOT_LISTED_VERDICT_WITHIN, None);
     }
 
     #[cfg(not(target_os = "macos"))]

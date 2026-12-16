@@ -73,6 +73,83 @@ pub(super) const SETTLE: Duration = Duration::from_secs(15);
 pub(crate) const LAUNCH_STEP_LIMIT: Duration =
     Duration::from_secs(READ_BOUND.as_secs() + REQUEST_CAP.as_secs() + 1);
 
+/// The longest the set-up takes, counted from the answer of the reader
+/// watch's first look (the first `Listed(false)` the set-up is given; the
+/// app owns the time up to it), to first say
+/// [`DriverSetup::ApprovedNotVisible`], when all of these hold:
+///
+/// 1. The launch step ended in one of three ways: (a) this run's request
+///    completed (with or without a replacement); (b) this run's replacement
+///    was cancelled by Garim itself because the versions are equal
+///    (developer mode on); (c) the request reached its cap.
+/// 2. Reads: every read answers before its bound (strictly). For (a): a
+///    read submitted at or after the completion, and no later than
+///    [`SETTLE`] after it, shows the copy switched on, and no read submitted
+///    after that one shows it off (the launch's own read, made before the
+///    completion, does not count: it always shows the copy on). For (b) and
+///    (c): every read submitted after the launch's own read shows the copy
+///    switched on.
+/// 3. Looks: every look says "not listed", and no stretch of
+///    `SETTLE - READ_BOUND` passes without a look (the watch's backstop
+///    period is shorter: the first `const` assertion below).
+/// 4. The reader watch was made after the launch step ended by its own
+///    flag, which the caller can see: `wait_launch_step()` returned `true`
+///    (then the first look's answer reaches the set-up after the step that
+///    ended the launch; a watch made after the wait's clock gave up can look
+///    before the completion, by an amount nothing bounds).
+/// 5. The value assumes the set-up's queue delivers its timers on time: any
+///    lateness of that queue adds to it one for one (a caller's margin
+///    covers that; nothing here can).
+///
+/// The worst case inside these is (a) with reads showing the copy off until
+/// the confirming read (`Timer::Confirm`, completion + `SETTLE`): that read
+/// answers "on" just before completion + `SETTLE` + [`READ_BOUND`], the
+/// settle episode begins there, and the verdict is said `SETTLE` later.
+/// Since under 4 the first look's answer is never before the step that
+/// ended the launch, that is within the value counted from the first look's
+/// answer too. A first look later than the completion only shortens what
+/// remains.
+///
+/// Not covered, each named:
+///
+/// - the time before the first look's answer (the launch step, bounded by
+///   [`LAUNCH_STEP_LIMIT`] from the making of the driver object, and the
+///   caller's own delay until the watch is made and looks);
+/// - a launch step ended by "needs approval", "after restart" or a failure;
+/// - a read that does not answer before its bound, or fails: a retry
+///   follows and the verdict, if it comes, comes later than this value;
+///   repeated failures end in `Failed(StateUnreadable)`;
+/// - for (a), no read showing the copy on by completion + `SETTLE`: the
+///   state becomes `AwaitingApproval` (an entry is known that is not being
+///   removed) or `NotRequested` (none is) and the set-up asks no later
+///   read of its own: no verdict; a read asked from outside (a refresh of
+///   the window, a change the system reports) can bring one, later than
+///   this value;
+/// - a read asked from outside that is still in flight when the confirming
+///   read is due: it can put the confirming read off and bring the verdict
+///   later than this value;
+/// - a read that shows the copy off after one showed it on, and a camera
+///   listed and then lost: each starts the settle again; not bounded;
+/// - a watch made before the launch step ended by its own flag (condition
+///   4), and a late set-up queue (condition 5);
+/// - no look ever made: the state stays `Unknown`;
+/// - a second request by this run (the button).
+///
+/// Not enforced by any timer: it is what the machine's timers add up to,
+/// held by tests (`the_not_listed_verdict_within_is_the_late_on_timeline`
+/// and the `the_not_listed_verdict_comes_within_its_bound_*` tests).
+pub(crate) const NOT_LISTED_VERDICT_WITHIN: Duration =
+    Duration::from_secs(SETTLE.as_secs() + READ_BOUND.as_secs() + SETTLE.as_secs());
+
+// The bound needs a look inside every stretch of `SETTLE - READ_BOUND`: the
+// fresh read is asked by a look and must answer before the settle passes.
+const _: () =
+    assert!(super::device::BACKSTOP.as_nanos() + READ_BOUND.as_nanos() <= SETTLE.as_nanos());
+// The burst's reads have ended when the confirming read is due: the last
+// burst step plus two reads' bounds (a read in flight at `Timer::Confirm`
+// would delay the confirming read).
+const _: () = assert!(BURST[1].as_nanos() + 2 * READ_BOUND.as_nanos() <= SETTLE.as_nanos());
+
 /// The gap between reads of a failing chain; after the third failure in a
 /// row the camera system may start without knowing the extension's state.
 /// The count is sing-box's (three tries, `SystemExtension.swift` lines
