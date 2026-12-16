@@ -17,7 +17,9 @@
 //! with Garim Camera already set up and listed and the camera system free to
 //! open, so it reads "Step 2 of 2"), `checking` (the camera
 //! extension's state is not known yet), `install`, `switch-on`,
-//! `restart-garim`, `restart-mac`, `move` (not run from
+//! `restart-garim`, `still-missing` (the same state in a process that
+//! Garim's restart started: the screen's first step on macOS 15 and later;
+//! its second step is not offered), `restart-mac`, `move` (not run from
 //! `/Applications`), `blocked` (a policy forbids it), `failed`, `finding`
 //! (the extension came into place and Garim is finding the camera) and
 //! `unreadable` (the extension's state could not be read). No
@@ -157,7 +159,7 @@ use support::{
 const FRAME: Duration = Duration::from_millis(33);
 
 const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
-    [--setup access | checking | install | switch-on | restart-garim | restart-mac | move | blocked | failed | finding | unreadable] \
+    [--setup access | checking | install | switch-on | restart-garim | still-missing | restart-mac | move | blocked | failed | finding | unreadable] \
     [--language en | ko] [--update idle | checking | uptodate | newer | failed] \
     [--background none | blur | image] [--model present | missing] \
     [--screen main | settings | settings-end | picker | story | maker | version | licences | licence-text | help | language | language-row | camera | camera-row] \
@@ -411,6 +413,7 @@ enum Screen {
     Install,
     SwitchOn,
     RestartGarim,
+    StillMissing,
     RestartMac,
     Move,
     Blocked,
@@ -722,6 +725,7 @@ fn screen_named(name: &str) -> Option<Screen> {
         "install" => Screen::Install,
         "switch-on" => Screen::SwitchOn,
         "restart-garim" => Screen::RestartGarim,
+        "still-missing" => Screen::StillMissing,
         "restart-mac" => Screen::RestartMac,
         "move" => Screen::Move,
         "blocked" => Screen::Blocked,
@@ -742,7 +746,7 @@ fn driver_state(screen: Screen) -> Option<(DriverSetup, Option<bool>)> {
         Screen::Checking => return None,
         Screen::Install => DriverSetup::NotRequested,
         Screen::SwitchOn => DriverSetup::AwaitingApproval,
-        Screen::RestartGarim => DriverSetup::ApprovedNotVisible,
+        Screen::RestartGarim | Screen::StillMissing => DriverSetup::ApprovedNotVisible,
         Screen::RestartMac => DriverSetup::AfterRestart,
         Screen::Move => DriverSetup::Failed(SetupFailure::NotInstalledBundle),
         Screen::Blocked => DriverSetup::Failed(SetupFailure::BlockedByPolicy),
@@ -767,6 +771,14 @@ fn fake_driver(screen: Screen) -> garim_vcam::DriverSetupHandle {
     }
     control.set_may_open(screen == Screen::Access);
     handle
+}
+
+/// Whether the window runs as a process that Garim's restart started:
+/// only for `still-missing`, which is screen 3's state seen by such a
+/// process. Its first step only; the second follows a switch-off the
+/// window itself reads, which no fixed fake gives.
+fn runs_as_successor(setup: Option<Screen>) -> bool {
+    setup == Some(Screen::StillMissing)
 }
 
 /// The window's camera access and driver setup seams for `setup`: granted
@@ -888,7 +900,11 @@ fn main() -> ExitCode {
         driver,
         updates,
         // A development window never restarts itself.
-        restart: garim_app::window::RestartSeam::never(),
+        restart: if runs_as_successor(setup) {
+            garim_app::window::RestartSeam::never_as_successor()
+        } else {
+            garim_app::window::RestartSeam::never()
+        },
         event_loop_hook: None,
     };
     match garim_app::window::run(&settled, parts) {
@@ -1055,6 +1071,7 @@ mod tests {
             ("install", Screen::Install),
             ("switch-on", Screen::SwitchOn),
             ("restart-garim", Screen::RestartGarim),
+            ("still-missing", Screen::StillMissing),
             ("restart-mac", Screen::RestartMac),
             ("move", Screen::Move),
             ("blocked", Screen::Blocked),
@@ -1079,6 +1096,11 @@ mod tests {
                 Screen::Checking => {
                     assert_eq!(driver_state(screen), None, "{name}");
                 }
+                // Screen 3's state, in a process started by a restart.
+                Screen::StillMissing => {
+                    let restart = driver_state(Screen::RestartGarim);
+                    assert_eq!(driver_state(screen), restart, "{name}");
+                }
                 _ => {
                     let (state, listed) = driver_state(screen).unwrap();
                     assert_eq!(listed, Some(false), "{name}");
@@ -1088,6 +1110,18 @@ mod tests {
             }
         }
         assert_eq!(states.len(), 9);
+    }
+
+    /// Only `--setup still-missing` runs as a process a restart started.
+    #[test]
+    fn only_the_still_missing_screen_runs_as_a_successor() {
+        assert!(!runs_as_successor(None));
+        for name in ["checking", "install", "restart-garim", "restart-mac"] {
+            let setup = parsed(&["--setup", name]).unwrap().setup;
+            assert!(!runs_as_successor(setup), "{name}");
+        }
+        let setup = parsed(&["--setup", "still-missing"]).unwrap().setup;
+        assert!(runs_as_successor(setup));
     }
 
     #[test]

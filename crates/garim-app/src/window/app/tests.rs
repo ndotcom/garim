@@ -15585,13 +15585,34 @@ fn help_shows_its_sections_in_order_in_each_language() {
         for (index, section) in help_view::SECTIONS.iter().enumerate() {
             let next = tops.get(index + 1).copied().unwrap_or(f32::INFINITY);
             let mut below = tops[index];
-            for id in section.paragraphs {
+            let shown = section
+                .paragraphs
+                .iter()
+                .filter(|id| help_view::shown_on(id, System::Windows));
+            for id in shown {
                 let text = app.strings.label(id);
                 let node = showing(&tree, &text).unwrap_or_else(|| panic!("{locale:?} {id}"));
                 let top = bounds(node).top();
                 assert!(below < top && top < next, "{locale:?} {id}");
                 below = top;
             }
+        }
+    }
+}
+
+/// "Garim Camera is not in the list" has three paragraphs on macOS, the
+/// last two about Garim Camera's switch and a restart of the Mac, which
+/// are macOS's, and one elsewhere.
+#[test]
+fn the_missing_section_shows_its_mac_paragraphs_only_on_macos() {
+    let mac_only = ["help-missing-2", "help-missing-3"];
+    for system in SYSTEMS {
+        let (ctx, mut app) = on_help(system, Locale::En);
+        let tree = pass_of(&ctx, &mut app);
+        let shown = |id: &str| showing(&tree, &app.strings.label(id)).is_some();
+        assert!(shown("help-missing-1"), "{system:?}");
+        for id in mac_only {
+            assert_eq!(shown(id), system == System::Macos, "{system:?} {id}");
         }
     }
 }
@@ -17283,23 +17304,330 @@ fn a_result_is_acted_on_after_the_state_left_and_a_failure_then_shows_the_main_v
 /// A successor sees screen 4 and never restarts, whatever the facts.
 #[test]
 fn a_successor_shows_still_missing_and_launches_nothing() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    for ms in [0, 1_000, 2_000] {
+        rig.drawn(ms);
+        assert_eq!(rig.step(), STILL_MISSING);
+    }
+    rig.reach_step_two(3_000);
+    assert_eq!(rig.script.reads(), 0, "nothing in front is asked");
+    assert_eq!(rig.script.releases(), 0);
+    assert_eq!(rig.script.launches(), 0);
+    rig.press(QUIT_GARIM, 4_000);
+    assert!(rig.app.quitting);
+}
+
+/// The examples' successor seam is `never()`'s but for the flag: the same
+/// inert answers, nothing released, launched or read as clear.
+#[test]
+fn never_as_successor_differs_from_never_only_in_the_flag() {
+    let (mut never, mut successor) = (RestartSeam::never(), RestartSeam::never_as_successor());
+    assert!(!never.successor);
+    assert!(successor.successor);
+    for seam in [&mut never, &mut successor] {
+        assert_eq!((seam.frontmost)(), Frontmost::Unknown);
+        assert!(!(seam.release)());
+        assert_eq!((seam.retake)(), Retake::Taken);
+        assert_eq!((seam.result)(), None);
+        assert!(!(seam.reduce_motion)());
+        (seam.launch)(true, Arc::new(|| panic!("a wake")));
+        assert_eq!((seam.result)(), None, "a launch answered");
+    }
+}
+
+const STILL_MISSING: Option<SetupStep> = Some(SetupStep::Driver(DriverStep::StillMissing));
+const STILL_MISSING_TITLE: &str = "setup-still-missing-title";
+const REOPEN_TITLE: &str = "setup-reopen-title";
+
+/// A successor in the restart state on System Settings' `layout`, with no
+/// reader known (the tray's Quit is allowed).
+fn still_missing_on(layout: SettingsLayout) -> Restarting {
     let mut rig = restarting_on(
         themed(),
         app(System::Macos),
         DriverSetup::ApprovedNotVisible,
         true,
     );
-    for ms in [0, 1_000, 2_000] {
-        rig.drawn(ms);
-        assert_eq!(
-            rig.step(),
-            Some(SetupStep::Driver(DriverStep::StillMissing))
+    rig.app.layout = layout;
+    rig
+}
+
+impl Restarting {
+    /// From `ms`, drawn passes 100 ms apart: step 1 of the still-missing
+    /// screen, the extension read switched off, the checking frame, and
+    /// the restart state again, which is step 2.
+    fn reach_step_two(&mut self, ms: u64) {
+        self.drawn(ms);
+        assert_eq!(self.step(), STILL_MISSING, "the premise");
+        assert_eq!(self.app.still_missing(), StillMissingStep::FixFirst);
+        self.driver.set(DriverSetup::AwaitingApproval, UNLISTED);
+        self.drawn(ms + 100);
+        self.driver.set(DriverSetup::Unknown, None);
+        self.drawn(ms + 200);
+        assert_eq!(self.step(), WAITING, "the premise: checking");
+        self.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+        self.drawn(ms + 300);
+        assert_eq!(self.step(), STILL_MISSING);
+        assert_eq!(self.app.still_missing(), StillMissingStep::Reopen);
+    }
+
+    /// The headline a drawn pass at `ms` shows.
+    fn headline(&mut self, ms: u64) -> Option<String> {
+        let tree = self.drawn_tree(ms);
+        tree.of_role(Role::Heading)
+            .and_then(Node::label)
+            .map(str::to_owned)
+    }
+
+    /// The string of `id`.
+    fn label(&self, id: &str) -> String {
+        self.app.strings.label(id)
+    }
+}
+
+/// Step 1's button opens the camera extensions' page, once, and nothing
+/// else in the press's pass: no quit, no refusal (a reader is known, which
+/// would refuse a quit), no request of the driver, nothing armed.
+#[test]
+fn a_press_on_step_one_opens_the_camera_extensions_page_and_nothing_else() {
+    let mut rig = restarting_read(true);
+    rig.app.layout = SettingsLayout::SequoiaOrLater;
+    let asked = opener_on(&mut rig.app);
+    rig.drawn(0);
+    assert_eq!(rig.step(), STILL_MISSING, "the premise");
+    let (requests, refreshes) = (rig.driver.requests(), rig.driver.refreshes());
+    rig.press(OPEN_SETTINGS, 100);
+    assert_eq!(*asked.borrow(), [Address::CameraExtensionSettings]);
+    assert!(!rig.app.quitting);
+    assert!(rig.app.refusal.is_none());
+    assert_eq!(rig.driver.requests(), requests, "a request");
+    assert_eq!(rig.driver.refreshes(), refreshes, "a refresh");
+    assert_eq!(rig.app.open_after_request, None, "an open armed");
+    assert_eq!(rig.app.still_missing(), StillMissingStep::FixFirst);
+}
+
+/// Step 2 shows once Garim read the extension switched off after step 1
+/// was drawn, and the restart state came back.
+#[test]
+fn step_two_shows_after_the_extension_was_seen_off_and_the_screen_returned() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    assert_eq!(rig.headline(0), Some(rig.label(STILL_MISSING_TITLE)));
+    rig.reach_step_two(100);
+    assert_eq!(rig.headline(500), Some(rig.label(REOPEN_TITLE)));
+    let tree = rig.drawn_tree(600);
+    assert!(tree.named(&rig.label(QUIT_GARIM)).is_some());
+    assert!(tree.named(&rig.label(OPEN_SETTINGS)).is_none());
+}
+
+/// A press of step 1's button and the window's focus lost and regained
+/// (the user back from System Settings) do not move the screen on.
+#[test]
+fn a_press_and_a_regained_focus_alone_keep_step_one() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    opener_on(&mut rig.app);
+    rig.drawn(0);
+    rig.press(OPEN_SETTINGS, 100);
+    rig.drawn_as(200, Some(true), Some(false));
+    rig.drawn_as(300, Some(true), Some(true));
+    rig.drawn(400);
+    assert_eq!(rig.step(), STILL_MISSING);
+    assert_eq!(rig.app.still_missing(), StillMissingStep::FixFirst);
+    assert_eq!(rig.headline(500), Some(rig.label(STILL_MISSING_TITLE)));
+}
+
+/// A switch-off read only on logic-only passes counts as one read on a
+/// drawn pass does.
+#[test]
+fn an_off_seen_only_on_a_logic_pass_counts() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    rig.drawn(0);
+    rig.driver.set(DriverSetup::AwaitingApproval, UNLISTED);
+    rig.logic(100, Some(true));
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    rig.logic(200, Some(true));
+    assert_eq!(rig.headline(300), Some(rig.label(REOPEN_TITLE)));
+}
+
+/// A driver whose state cannot be read is not a switch-off.
+#[test]
+fn an_unreadable_driver_by_itself_keeps_step_one() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    rig.drawn(0);
+    let unreadable = DriverSetup::Failed(SetupFailure::StateUnreadable);
+    rig.driver.set(unreadable, UNLISTED);
+    rig.drawn(100);
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    rig.drawn(200);
+    assert_eq!(rig.app.still_missing(), StillMissingStep::FixFirst);
+    assert_eq!(rig.headline(300), Some(rig.label(STILL_MISSING_TITLE)));
+}
+
+/// The frame's log word follows the step: the change to step 2 is one
+/// more line, and its headline is a new polite heading.
+#[test]
+fn the_change_to_step_two_is_logged_once_and_its_headline_is_a_new_polite_heading() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    let lines = frame_lines(|| {
+        rig.reach_step_two(0);
+        for ms in [400, 500, 600] {
+            rig.drawn(ms);
+        }
+    });
+    let names = [
+        "still-missing",
+        "switch-on",
+        "checking",
+        "still-missing-reopen",
+    ];
+    assert_eq!(lines.len(), names.len(), "{lines:?}");
+    for (line, name) in lines.iter().zip(names) {
+        assert!(
+            line.contains(&format!("frame=\"{name}\"")),
+            "{name}: {lines:?}"
         );
     }
-    assert_eq!(rig.script.reads(), 0, "nothing in front is asked");
-    assert_eq!(rig.script.releases(), 0);
-    rig.press(QUIT_GARIM, 3_000);
+    let tree = rig.drawn_tree(700);
+    let heading = tree.of_role(Role::Heading).expect("a headline");
+    assert_eq!(heading.label(), Some(rig.label(REOPEN_TITLE).as_str()));
+    assert_eq!(heading.live(), Some(Live::Polite));
+}
+
+/// A switch-off read while step 1 was never drawn (the window hidden) is
+/// not counted.
+#[test]
+fn an_off_seen_before_step_one_was_drawn_keeps_step_one() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    rig.logic(0, Some(false));
+    assert_eq!(rig.step(), STILL_MISSING, "the premise");
+    rig.driver.set(DriverSetup::AwaitingApproval, UNLISTED);
+    rig.logic(100, Some(false));
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    rig.logic(200, Some(false));
+    assert_eq!(rig.headline(300), Some(rig.label(STILL_MISSING_TITLE)));
+}
+
+/// The install screen (the camera removed in System Settings) is not a
+/// switch-off.
+#[test]
+fn an_off_read_as_the_install_screen_keeps_step_one() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    rig.drawn(0);
+    rig.driver.set(DriverSetup::NotRequested, UNLISTED);
+    rig.drawn(100);
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    assert_eq!(rig.headline(200), Some(rig.label(STILL_MISSING_TITLE)));
+}
+
+/// On macOS 14 the screen is step 2 from the start: its button quits.
+#[test]
+fn on_macos_14_a_press_on_the_screen_quits() {
+    let mut rig = still_missing_on(SettingsLayout::Sonoma);
+    let asked = opener_on(&mut rig.app);
+    rig.drawn(0);
+    assert_eq!(rig.step(), STILL_MISSING, "the premise");
+    rig.press(QUIT_GARIM, 100);
     assert!(rig.app.quitting);
+    assert!(asked.borrow().is_empty());
+}
+
+#[test]
+fn on_macos_14_the_frame_is_logged_as_the_second_step() {
+    let mut rig = still_missing_on(SettingsLayout::Sonoma);
+    let lines = frame_lines(|| {
+        rig.drawn(0);
+        rig.drawn(100);
+    });
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("frame=\"still-missing-reopen\""),
+        "{lines:?}"
+    );
+}
+
+/// Hiding the window and showing it again keeps step 2.
+#[test]
+fn hiding_and_showing_the_window_keeps_step_two() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    rig.reach_step_two(0);
+    rig.app.hide(&rig.ctx);
+    rig.logic(400, Some(false));
+    rig.logic(500, Some(false));
+    rig.app.show_window(&rig.ctx);
+    assert_eq!(rig.headline(600), Some(rig.label(REOPEN_TITLE)));
+}
+
+/// A read that finds Garim Camera listed clears the mark whatever the
+/// guide shows next (here camera access, still pending): a later
+/// still-missing screen in the same process is step 1 again.
+#[test]
+fn the_cycle_that_ends_with_the_camera_listed_clears_the_mark() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    rig.app.access = CameraAccess {
+        status: Box::new(|| Access::Pending),
+        request: Box::new(|| {}),
+        set_wake: Box::new(drop),
+    };
+    rig.reach_step_two(0);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    rig.drawn(400);
+    assert_eq!(rig.step(), Some(SetupStep::CameraAccess), "the premise");
+    assert_eq!(rig.app.still_missing(), StillMissingStep::FixFirst);
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    assert_eq!(rig.headline(500), Some(rig.label(STILL_MISSING_TITLE)));
+}
+
+/// A process that Garim's restart did not start never shows step 1, so a
+/// switch-off it reads marks nothing.
+#[test]
+fn a_process_that_is_not_a_successor_never_marks() {
+    let mut rig = restarting();
+    rig.app.layout = SettingsLayout::SequoiaOrLater;
+    rig.script.front.set(Frontmost::Busy);
+    rig.drawn(0);
+    assert_eq!(rig.step(), SCREEN_3, "the premise");
+    rig.driver.set(DriverSetup::AwaitingApproval, UNLISTED);
+    rig.drawn(100);
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    rig.drawn(200);
+    assert_eq!(rig.step(), SCREEN_3);
+    assert!(!rig.app.seen_off);
+}
+
+/// Step 2's button is the tray's Quit: with no reader known it quits.
+#[test]
+fn a_press_on_step_two_quits_as_the_trays_quit_does() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    let asked = opener_on(&mut rig.app);
+    rig.reach_step_two(0);
+    rig.press(QUIT_GARIM, 400);
+    assert!(rig.app.quitting);
+    assert!(rig.app.refusal.is_none());
+    assert!(asked.borrow().is_empty());
+}
+
+/// The one warning of a restarted Garim that still does not list Garim
+/// Camera: fixed text, no field, once per process, on logic-only passes
+/// of a hidden window too.
+#[test]
+fn the_restarted_garims_line_is_logged_once_with_no_field() {
+    const LINE: &str = "a restarted Garim still does not list Garim Camera";
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    let text = crate::test_log::captured(|| {
+        for ms in [0, 100, 200] {
+            rig.logic(ms, Some(false));
+        }
+        rig.driver.set(DriverSetup::Unknown, None);
+        rig.logic(300, Some(false));
+        rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+        for ms in [400, 500] {
+            rig.logic(ms, Some(false));
+        }
+    });
+    assert_eq!(rig.step(), STILL_MISSING, "the premise");
+    let lines: Vec<&str> = text.lines().filter(|line| line.contains(LINE)).collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines[0].contains(" WARN "), "{lines:?}");
+    assert!(lines[0].trim_end().ends_with(LINE), "a field: {lines:?}");
 }
 
 impl Restarting {
@@ -17524,41 +17852,46 @@ fn a_failure_after_a_close_request_shows_a_window_that_draws() {
     assert!(tree.texts().contains(&title), "screen 5 is drawn");
 }
 
-/// "가림 종료" on screens 4 and 5 is the tray's Quit: refused while an
-/// application reads Garim Camera, with the refusal dialog.
+/// "가림 종료" on screens 4 (at its second step) and 5 is the tray's Quit:
+/// refused while an application reads Garim Camera, with the refusal
+/// dialog.
 #[test]
 fn quit_on_the_restart_failure_screens_is_refused_while_a_reader_is_known() {
     for successor in [true, false] {
         let mut rig = restarting_read(successor);
-        if !successor {
+        rig.app.layout = SettingsLayout::SequoiaOrLater;
+        if successor {
+            rig.reach_step_two(0);
+        } else {
             rig.app.attempt = Attempt::Failed;
         }
-        rig.drawn(0);
+        rig.drawn(400);
         let expected = if successor {
             DriverStep::StillMissing
         } else {
             DriverStep::RestartFailed
         };
         assert_eq!(rig.step(), Some(SetupStep::Driver(expected)));
-        rig.press(QUIT_GARIM, 100);
+        rig.press(QUIT_GARIM, 500);
         assert!(!rig.app.quitting, "{expected:?}");
         assert!(rig.app.refusal.is_some(), "{expected:?}");
     }
 }
 
-/// Nothing is pressed under the refused Quit's dialog on screens 4 and 5.
+/// Nothing is pressed under the refused Quit's dialog on screens 4 (at its
+/// second step) and 5.
 #[test]
 fn quit_on_the_restart_failure_screens_is_ignored_under_the_refusal_dialog() {
     for successor in [true, false] {
-        let mut rig = restarting_on(
-            themed(),
-            app(System::Macos),
-            DriverSetup::ApprovedNotVisible,
-            successor,
-        );
-        if !successor {
+        let mut rig = if successor {
+            let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+            rig.reach_step_two(0);
+            rig
+        } else {
+            let mut rig = restarting();
             rig.app.attempt = Attempt::Failed;
-        }
+            rig
+        };
         let at = centre_of(&rig.ctx, &mut rig.app, QUIT_GARIM);
         let button = |pressed| Event::PointerButton {
             pos: at,

@@ -153,7 +153,9 @@ use crate::window::select;
 use crate::window::settings_view::{
     self, CameraSection, InfoRow, SettingsOutput, StartLanguage, settings_view,
 };
-use crate::window::setup_view::{Ring, SetupOutput, Waiting, setup_view, waiting_frame};
+use crate::window::setup_view::{
+    Ring, SetupOutput, StillMissingStep, Waiting, setup_view, still_missing_step, waiting_frame,
+};
 use crate::window::tray::{Shown, TRAY_POLL, TrayEvent, TrayHandle, TrayState};
 
 /// How often a shown window asks for a pass when nothing else wakes it:
@@ -551,6 +553,18 @@ impl RestartSeam {
             launch: Box::new(|_, _| {}),
             result: Box::new(|| None),
             reduce_motion: Box::new(|| false),
+        }
+    }
+
+    /// [`RestartSeam::never`] for a process started by a Garim that
+    /// restarted itself, for examples and tests: the same inert calls, so
+    /// in the restart state the window shows the screen of a restarted
+    /// Garim that still does not list Garim Camera and restarts nothing.
+    /// Holds no lock and reads no marker. Never fails.
+    pub fn never_as_successor() -> RestartSeam {
+        RestartSeam {
+            successor: true,
+            ..RestartSeam::never()
         }
     }
 
@@ -1761,6 +1775,18 @@ struct App {
     /// The name of the setup frame last logged ([`frame_name`]); `None`
     /// before the first.
     frame_logged: Option<&'static str>,
+    /// The first step of the still-missing screen was drawn; cleared with
+    /// [`App::seen_off`].
+    step_one_drawn: bool,
+    /// After the first step of the still-missing screen was drawn, a read
+    /// of the driver found the extension switched off: that screen is at
+    /// its second step ([`still_missing_step`]). Cleared by a read that
+    /// finds Garim Camera listed ([`App::note_switch_off`]); a hidden
+    /// window and the other screens keep it.
+    seen_off: bool,
+    /// The one warning that a restarted Garim still does not list Garim
+    /// Camera was logged in this process ([`App::log_frame`]).
+    still_missing_logged: bool,
 }
 
 /// The keeper's list of cameras as the window last read it, and the
@@ -1925,6 +1951,9 @@ impl App {
             told_reader_starts: None,
             waiting_since: None,
             frame_logged: None,
+            step_one_drawn: false,
+            seen_off: false,
+            still_missing_logged: false,
         }
     }
 
@@ -2631,7 +2660,8 @@ impl App {
 
     /// What a pass reads at its start at `now` for the setup view: whether
     /// the previous pass showed a setup kind (`after_step`), the access
-    /// ([`App::read_access`]) and the driver's facts ([`App::read_driver`]).
+    /// ([`App::read_access`]) and the driver's facts ([`App::read_driver`],
+    /// then [`App::note_switch_off`]).
     /// A remembered "open System Settings" is forgotten on a pass whose
     /// setup is none of the screens that lead to it (install, try again,
     /// still off), and on the first pass past [`OPEN_AFTER_REQUEST_LIMIT`]
@@ -2641,6 +2671,7 @@ impl App {
         self.read_access();
         self.after_step = shown_before;
         self.read_driver(now);
+        self.note_switch_off();
         let leads_to_open = matches!(
             self.setup(),
             Some(SetupStep::Driver(
@@ -2653,6 +2684,31 @@ impl App {
         if !leads_to_open || expired {
             self.open_after_request = None;
         }
+    }
+
+    /// Moves the still-missing screen's step by the driver's facts as this
+    /// pass read them, drawn or logic-only: a read that finds the
+    /// extension switched off (the driver's `AwaitingApproval`, the guide's
+    /// still-off screen) after the first step was drawn marks the second
+    /// step; a read that finds Garim Camera listed clears the mark,
+    /// whatever the guide shows next. The step moves only on an observed
+    /// state, never on a press or a regained focus: the apps that guide a
+    /// user through System Settings move on when they read the changed
+    /// state (Rectangle polls `AXIsProcessTrusted`, AltTab re-reads on the
+    /// system's access notice, VTubeLeaf asks for the extension's status).
+    fn note_switch_off(&mut self) {
+        if self.driver_now.listed == Some(true) {
+            self.seen_off = false;
+            self.step_one_drawn = false;
+        } else if self.step_one_drawn && self.driver_now.state == DriverSetup::AwaitingApproval {
+            self.seen_off = true;
+        }
+    }
+
+    /// The still-missing screen's step now ([`still_missing_step`]): the
+    /// view, its button and the log all read this.
+    fn still_missing(&self) -> StillMissingStep {
+        still_missing_step(self.layout, self.seen_off)
     }
 
     /// Reads the system's camera access when it may have changed: on the
@@ -3316,7 +3372,20 @@ impl App {
         let progress = view_model::setup_progress(step, self.driver_now);
         let shown = (step, progress, self.layout);
         let waiting = self.waiting(ui.ctx(), step, now);
-        let (bar, step_output) = paint_setup(ui, self.system, &self.strings, shown, waiting);
+        let still_missing = self.still_missing();
+        if step == SetupStep::Driver(DriverStep::StillMissing)
+            && still_missing == StillMissingStep::FixFirst
+        {
+            self.step_one_drawn = true;
+        }
+        let (bar, step_output) = paint_setup(
+            ui,
+            self.system,
+            &self.strings,
+            shown,
+            still_missing,
+            waiting,
+        );
         if bar.close_clicked {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
@@ -3362,7 +3431,9 @@ impl App {
     /// switch's pane; the unreadable screen's try again asks the driver
     /// only for a new read of the extension's state; restart Garim and
     /// move to Applications quit as the tray's Quit does (refused only
-    /// while an application is known to read Garim Camera).
+    /// while an application is known to read Garim Camera); the
+    /// still-missing screen opens the switch's pane at its first step and
+    /// quits at its second ([`App::still_missing`]).
     fn take_step_button(&mut self, ctx: &egui::Context, step: SetupStep, now: Instant) {
         match step {
             SetupStep::CameraAccess => {
@@ -3387,11 +3458,11 @@ impl App {
                     self.quit_from_tray(ctx, now);
                 }
             }
-            SetupStep::Driver(
-                DriverStep::MoveToApplications
-                | DriverStep::StillMissing
-                | DriverStep::RestartFailed,
-            ) => {
+            SetupStep::Driver(DriverStep::StillMissing) => match self.still_missing() {
+                StillMissingStep::FixFirst => (self.open)(Address::CameraExtensionSettings),
+                StillMissingStep::Reopen => self.quit_from_tray(ctx, now),
+            },
+            SetupStep::Driver(DriverStep::MoveToApplications | DriverStep::RestartFailed) => {
                 self.quit_from_tray(ctx, now);
             }
             SetupStep::Checking
@@ -3977,11 +4048,18 @@ impl App {
     /// `setup`, differs from the last logged (the first of a run
     /// included), with its fixed name; nothing while it stays. For the
     /// release rehearsal's rows: which frames a run went through, and when.
+    /// The first still-missing frame of the process also gives one warning
+    /// with fixed text and no field: the driver cannot say it, since it
+    /// does not know that this Garim was started by Garim's restart.
     fn log_frame(&mut self, setup: Option<SetupStep>) {
-        let frame = frame_name(setup);
+        let frame = frame_name(setup, self.still_missing());
         if self.frame_logged != Some(frame) {
             tracing::info!(frame, "setup: the window's frame changed");
             self.frame_logged = Some(frame);
+        }
+        let still_missing = setup == Some(SetupStep::Driver(DriverStep::StillMissing));
+        if still_missing && !std::mem::replace(&mut self.still_missing_logged, true) {
+            tracing::warn!("a restarted Garim still does not list Garim Camera");
         }
     }
 
@@ -4460,9 +4538,10 @@ fn day_fraction() -> f64 {
 }
 
 /// The fixed word the log gives the setup frame `setup`: one per step,
-/// `none` for the main view. The restart's waiting frame is the checking
-/// frame and has its name.
-fn frame_name(setup: Option<SetupStep>) -> &'static str {
+/// `none` for the main view; the still-missing screen one per step of
+/// `still_missing`, which no other screen reads. The restart's waiting
+/// frame is the checking frame and has its name.
+fn frame_name(setup: Option<SetupStep>, still_missing: StillMissingStep) -> &'static str {
     use DriverStep as S;
     let Some(step) = setup else { return "none" };
     match step {
@@ -4472,7 +4551,10 @@ fn frame_name(setup: Option<SetupStep>) -> &'static str {
             S::Install => "install",
             S::SwitchOn => "switch-on",
             S::RestartGarim => "restart",
-            S::StillMissing => "still-missing",
+            S::StillMissing => match still_missing {
+                StillMissingStep::FixFirst => "still-missing",
+                StillMissingStep::Reopen => "still-missing-reopen",
+            },
             S::RestartFailed => "restart-failed",
             S::RestartMac => "restart-mac",
             S::MoveToApplications => "move",
@@ -4488,13 +4570,15 @@ fn frame_name(setup: Option<SetupStep>) -> &'static str {
 /// and in System Settings' `layout`: the frame, the main screen's top bar,
 /// the resize zones, and the block on the layer's background, 16 points in
 /// at the sides, with the step's view filling it down to the window's
-/// bottom, `waiting` its sentence and ring on a waiting frame. Returns what
-/// the user did in the bar and in the step.
+/// bottom, the still-missing screen at `still_missing`, `waiting` its
+/// sentence and ring on a waiting frame. Returns what the user did in the
+/// bar and in the step.
 pub(super) fn paint_setup(
     ui: &mut Ui,
     system: System,
     strings: &Strings,
     (step, progress, layout): (SetupStep, Option<(u8, u8)>, SettingsLayout),
+    still_missing: StillMissingStep,
     waiting: Waiting,
 ) -> (BarOutput, SetupOutput) {
     chrome::frame(ui, system);
@@ -4508,7 +4592,7 @@ pub(super) fn paint_setup(
         .corner_radius(chrome::block_corners(system))
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
-            setup_view(ui, step, progress, layout, strings, waiting)
+            setup_view(ui, step, progress, layout, still_missing, strings, waiting)
         })
         .inner;
     (bar, output)

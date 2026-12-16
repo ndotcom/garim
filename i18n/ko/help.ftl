@@ -15,6 +15,11 @@ help-choose-2 = 브라우저에서 하는 회의라면, 사이트나 브라우�
 help-missing-title = 목록에 Garim Camera가 없어요
 # draft (help): not yet confirmed by the maintainer
 help-missing-1 = 회의 앱을 완전히 껐다가 다시 열어 주세요.
+# The next two are shown on macOS only.
+# draft (help): not yet confirmed by the maintainer
+help-missing-2 = 그래도 없으면 가림을 종료하고 다시 열어 주세요. macOS 15 이상에서는 그 전에 시스템 설정에서 Garim Camera를 껐다가 다시 켜 주세요. 끄는 동안에는 다른 앱에서도 Garim Camera를 쓸 수 없어요.
+# draft (help): not yet confirmed by the maintainer
+help-missing-3 = 그래도 안 되면 Mac을 다시 시작해 주세요. 그래도 해결되지 않으면 시스템 설정에서 Garim Camera를 지우고 Mac을 다시 시작한 다음, 가림을 열어 Garim Camera를 다시 설치해 주세요.
 # draft (help): not yet confirmed by the maintainer
 help-grey-title = 상대방에게 회색 화면만 보여요
 # draft (help): not yet confirmed by the maintainer
