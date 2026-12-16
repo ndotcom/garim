@@ -2172,6 +2172,16 @@ fn the_image_job_hands_over_the_bundle() -> Result<(), Box<dyn std::error::Error
             ),
             "does not upload the bundle's archive exactly once",
         ),
+        // A second upload of the same archive under another name, kept
+        // longer.
+        (
+            good.replacen(
+                "          retention-days: 1\n",
+                "          retention-days: 1\n      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2\n        with:\n          name: kept\n          path: ${{ runner.temp }}/dmg/*-unsigned-bundle*.zip\n          if-no-files-found: error\n          retention-days: 90\n",
+                1,
+            ),
+            "does not upload the bundle's archive exactly once",
+        ),
     ];
     assert_cases(
         |w| image_hand_over_problems(w, &job_name),
@@ -4239,10 +4249,15 @@ fn the_update_key_is_named_once() -> Result<(), Box<dyn std::error::Error>> {
         "          draft: true\n          token: ${{ secrets.X }}\n",
     );
     let traced = "jobs:\n  x:\n    steps:\n      - run: set -x\n";
+    // A shell that traces, at job level or on a step.
+    let shell = "jobs:\n  x:\n    defaults:\n      run:\n        shell: bash -x {0}\n    steps:\n      - run: true\n";
+    let step_shell = "jobs:\n  x:\n    steps:\n      - shell: bash -ex {0}\n        run: true\n";
     for (second, expected) in [
         (other.to_owned(), twice),
         (release, twice),
         (traced.to_owned(), "traces the script"),
+        (shell.to_owned(), "traces the script"),
+        (step_shell.to_owned(), "traces the script"),
     ] {
         let problems = update_key_problems(&good, &[good.clone(), second]);
         assert!(
@@ -5468,7 +5483,7 @@ const SIGNING_SECRETS: [(&str, &str); 7] = [
 /// list (`codesign` builds the chain from it). Every `security` call that
 /// could print the identity discards its output and fails with a fixed
 /// sentence; the search list's paths are read, not printed.
-const KEYCHAIN_SCRIPT: [&str; 16] = [
+const KEYCHAIN_SCRIPT: [&str; 17] = [
     "set -euo pipefail",
     r#"keychain="$RUNNER_TEMP/developer-id.keychain-db""#,
     "password=$(openssl rand -hex 24)",
@@ -5481,9 +5496,12 @@ const KEYCHAIN_SCRIPT: [&str; 16] = [
     r#"security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$DEVELOPER_ID_P12_PASSWORD" -f pkcs12 -x -T /usr/bin/codesign >/dev/null 2>&1 || { rm -f "$RUNNER_TEMP/cert.p12"; echo "::error::the Developer ID certificate could not be imported"; exit 1; }"#,
     r#"rm -f "$RUNNER_TEMP/cert.p12""#,
     r#"security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null 2>&1 || { echo "::error::the key's partition list could not be set"; exit 1; }"#,
-    // Without `mapfile`, which the system's bash 3.2 lacks.
+    // Read first, so a failed read stops the step (inside `<( )` it would
+    // not); the paths are kept, never printed. Without `mapfile`, which
+    // the system's bash 3.2 lacks.
+    r#"listed="$(security list-keychains -d user)" || { echo "::error::the user's keychain search list could not be read"; exit 1; }"#,
     "searched=()",
-    r#"while IFS= read -r path; do searched+=("$path"); done < <(security list-keychains -d user | sed -e 's/^ *"//' -e 's/"$//')"#,
+    r#"while IFS= read -r path; do path=${path#*\"}; path=${path%\"}; if [[ -n $path ]]; then searched+=("$path"); fi; done <<< "$listed""#,
     // `${a[@]+…}`: an empty array under `set -u` is an error in bash 3.2.
     r#"security list-keychains -d user -s "$keychain" ${searched[@]+"${searched[@]}"} >/dev/null 2>&1 || { echo "::error::the temporary keychain could not be put on the search list"; exit 1; }"#,
     r#"echo "the temporary keychain holds the Developer ID certificate""#,
@@ -5940,8 +5958,57 @@ fn the_macos_signing_job_runs_exactly_these_steps() -> Result<(), Box<dyn std::e
             edit("          pin=f16cd3c5", "          pin=e16cd3c5"),
             "the step `- name: Make sure the Developer ID intermediate is present` is not",
         ),
+        // A job-level key after the step list: a shell that traces every
+        // script of the job.
+        (
+            edit(
+                &format!("          {}\n          fi\n", CLEAN_UP_SCRIPT[3]),
+                &format!(
+                    "          {}\n          fi\n    defaults:\n      run:\n        shell: bash -x {{0}}\n",
+                    CLEAN_UP_SCRIPT[3]
+                ),
+            ),
+            "the job `sign`'s keys are",
+        ),
+        (
+            edit(
+                &format!("          {}\n          fi\n", CLEAN_UP_SCRIPT[3]),
+                &format!(
+                    "          {}\n          fi\n    continue-on-error: true\n",
+                    CLEAN_UP_SCRIPT[3]
+                ),
+            ),
+            "the job `sign`'s keys are",
+        ),
     ];
     assert_cases(check, std::slice::from_ref(&good), &failing);
+    Ok(())
+}
+
+/// `release.yml` sets no top-level `defaults:`: a default shell there (for
+/// example one that traces) would reach every job's scripts unseen by the
+/// steps' pins.
+#[test]
+fn the_release_workflow_has_no_top_level_defaults() -> Result<(), Box<dyn std::error::Error>> {
+    let good = release_text()?.replace("\r\n", "\n");
+    assert_eq!(top_level_defaults_problems(&good), Vec::<String>::new());
+    assert_cases(
+        top_level_defaults_problems,
+        std::slice::from_ref(&good),
+        &[
+            (
+                good.replace(
+                    "\njobs:\n",
+                    "\ndefaults:\n  run:\n    shell: bash -x {0}\n\njobs:\n",
+                ),
+                "release.yml has a top-level `defaults:`",
+            ),
+            (
+                good.replace("\njobs:\n", "\n\"defaults\": {}\n\njobs:\n"),
+                "release.yml has a top-level `defaults:`",
+            ),
+        ],
+    );
     Ok(())
 }
 
