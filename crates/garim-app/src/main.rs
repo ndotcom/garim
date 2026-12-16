@@ -211,6 +211,7 @@ fn open_window(
         forced_theme: None,
         start: garim_app::window::StartScreen::Main,
         own_refused: None,
+        install_shown: garim_app::updater::InstallShown::Nothing,
     };
     // Resolved before `run` takes the strings, in the language the window
     // would have used: the message that says it could not be opened.
@@ -1509,6 +1510,7 @@ mod tests {
                 "start:garim_app::window::StartScreen::Main,",
                 "forced_theme:None,",
                 "own_refused:None,",
+                "install_shown:garim_app::updater::InstallShown::Nothing,",
             ] {
                 let count = body.matches(pinned).count();
                 assert_eq!(count, 1, "{ending:?}: {pinned}: {body}");

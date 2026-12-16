@@ -64,6 +64,45 @@ about-update-failed = Could not check
 # draft (ADR-0026): not yet confirmed by the maintainer
 about-update-releases = Open the releases page
 
+# The install of a newer version (ADR-0029): one line at a time in the
+# result line's place, and the button under it. Each line names the version
+# after a colon, as an argument shown as given. The "-automatic" lines are
+# shown only while Garim installs by itself; keep each line whole.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-now = Install now
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-not-this-mac = A new version is available: { $version }. Garim cannot install it on this Mac.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-not-applications = A new version is available: { $version }. It can be installed only while Garim is in the Applications folder.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-camera-off = A new version is available: { $version }. It can be installed once Garim Camera is turned on.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-cannot-change = A new version is available: { $version }. Garim cannot be changed where it is.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-not-this-copy = A new version is available: { $version }. This copy of Garim cannot install new versions.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-offered = A new version is available: { $version }. Press Install now to download and install it.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-downloading = Downloading the new version: { $version }
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-ready-automatic = The new version is downloaded: { $version }. When Garim's window is closed and no app is using the camera, Garim tries to install it.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-ready = The new version is downloaded: { $version }. Press Install now to install it.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-ready-held = The new version is downloaded: { $version }. It cannot be installed while an app is using the camera.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-installing = Installing: { $version }
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-failed-again-automatic = Could not install: { $version }. When Garim is restarted, Garim tries again.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-failed-again = Could not install: { $version }. After Garim is restarted, it can be installed again.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-failed-by-hand = Could not install: { $version }. Please download it from the releases page.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-fetch-failed-again = Could not download the new version: { $version }. Garim tries again later.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-fetch-failed-by-hand = Could not download the new version: { $version }. Please download it from the releases page.
+
 # The licences row (ui-spec 7.1). Its value, the licence's SPDX id, comes
 # from the crate's manifest and is not translated.
 # draft (licences row): not yet confirmed by the maintainer

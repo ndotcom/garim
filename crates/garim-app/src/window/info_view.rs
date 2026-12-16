@@ -27,13 +27,17 @@
 //!   is live (not for the result a visit to 버전 began with). Its
 //!   button only reports a press ([`AboutAction::CheckForUpdates`]); the
 //!   view never asks for a check itself, and reports no press while a
-//!   check runs. Its sentence says who asks ([`UpdateNote`]), as plain
-//!   text: no icon, badge or warning colour. At every size the window can
-//!   have the whole block is in view without scrolling. Only in a window
-//!   smaller than its minimum (a window manager that ignores the minimum
-//!   size) does a keyboard focus on the button bring into view as much of
-//!   the block from the button to its last line as the view holds, the
-//!   button kept in view.
+//!   check, a download or an install runs. Its install button, 지금 설치,
+//!   only reports a press too ([`AboutAction::InstallNow`]); the view
+//!   never begins a download or an install itself, and reports no press
+//!   while a check or an install runs. One line shows what the check found
+//!   or the install's state, never both. Its sentence says who asks
+//!   ([`UpdateNote`]), as plain text: no icon, badge or warning colour.
+//!   At every size the window can have the whole block is in view without
+//!   scrolling. Only in a window smaller than its minimum (a window
+//!   manager that ignores the minimum size) does a keyboard focus on
+//!   either button bring into view as much of the block from 지금 확인 to
+//!   its last line as the view holds, the focused button kept in view.
 //! - A screen whose scroll area holds no Tab stop and whose text is taller
 //!   than its view (가림을 만든 이유; 만든이 on Linux; 오픈소스 라이선스,
 //!   drawn by `licences_view` through [`screen`]) makes the area one
@@ -55,7 +59,7 @@ use crate::i18n::Strings;
 use crate::platform::{Address, System};
 use crate::theme::fonts;
 use crate::theme::tokens::{self, TextToken, radius, size, space};
-use crate::updater::Version;
+use crate::updater::{InstallNotHere, InstallRetry, InstallShown, Version};
 use crate::window::group::{bring_into_view, focus_ring, pressed};
 use crate::window::icons::{self, Icon};
 use crate::window::settings_view::{self, BODY_END, RING_INSET, warning_strip};
@@ -90,10 +94,56 @@ pub(crate) const ABOUT_IDS: &[&str] = &[
     crate::i18n::UPDATE_NEWER_ID,
     UPDATE_FAILED_ID,
     UPDATE_RELEASES_ID,
+    INSTALL_NOW_ID,
+    INSTALL_LINE_IDS[0],
+    INSTALL_LINE_IDS[1],
+    INSTALL_LINE_IDS[2],
+    INSTALL_LINE_IDS[3],
+    INSTALL_LINE_IDS[4],
+    INSTALL_LINE_IDS[5],
+    INSTALL_LINE_IDS[6],
+    INSTALL_LINE_IDS[7],
+    INSTALL_LINE_IDS[8],
+    INSTALL_LINE_IDS[9],
+    INSTALL_LINE_IDS[10],
+    INSTALL_LINE_IDS[11],
+    INSTALL_LINE_IDS[12],
+    INSTALL_LINE_IDS[13],
+    INSTALL_LINE_IDS[14],
+    INSTALL_LINE_IDS[15],
     LICENCES_ID,
     LICENCES_NOTE_ID,
     COPYRIGHT_ID,
 ];
+
+/// The button 지금 설치.
+const INSTALL_NOW_ID: &str = "about-install-now";
+
+/// The install's lines, each taking `$version` alone, for the tests that
+/// hold the files and [`install_line_id`] to the same list.
+#[cfg(test)]
+pub(crate) const INSTALL_LINE_IDS: [&str; 16] = [
+    "about-install-not-this-mac",
+    "about-install-not-applications",
+    "about-install-camera-off",
+    "about-install-cannot-change",
+    "about-install-not-this-copy",
+    "about-install-offered",
+    "about-install-downloading",
+    "about-install-ready-automatic",
+    "about-install-ready",
+    "about-install-ready-held",
+    "about-install-installing",
+    "about-install-failed-again-automatic",
+    "about-install-failed-again",
+    "about-install-failed-by-hand",
+    "about-install-fetch-failed-again",
+    "about-install-fetch-failed-by-hand",
+];
+
+/// The widget ids of 지금 확인 and 지금 설치.
+const CHECK_BUTTON: &str = "garim-about-update-check";
+const INSTALL_BUTTON: &str = "garim-about-update-install";
 
 const UPDATE_CHECK_ID: &str = "about-update-check";
 const UPDATE_SENTENCE_ID: &str = "about-update-sentence";
@@ -112,8 +162,10 @@ const UPDATE_RELEASES_ID: &str = "about-update-releases";
 pub(crate) enum AboutAction {
     /// An address row was activated: hand this address to the system.
     Open(Address),
-    /// 지금 확인 was pressed while no check runs.
+    /// 지금 확인 was pressed while no check, download or install runs.
     CheckForUpdates,
+    /// 지금 설치 was pressed while it is enabled.
+    InstallNow,
     /// The link to the licence's full text was activated, by the primary
     /// pointer button when `by_pointer` (otherwise Enter, Space or an
     /// accessibility action).
@@ -154,11 +206,23 @@ pub(crate) struct ResultShown {
     pub(crate) presses: u64,
     /// How many checks have ended in this run.
     pub(crate) finished: u64,
-    /// Whether the result line's node is live: false for the result the
-    /// visit to 버전 began with, true for any other.
+    /// Whether the check's line is live: with no install state, false for
+    /// the result the visit to 버전 began with, true for any other; under
+    /// an install state, whether the checking line came from a press made
+    /// during the visit (a scheduled check there is not announced).
     pub(crate) live: bool,
     /// What the sentence under the button says about who asks.
     pub(crate) note: UpdateNote,
+    /// What is shown of a newer version's install; `Nothing` for none.
+    pub(crate) install: InstallShown,
+    /// How many presses of 지금 설치 the window has handled.
+    pub(crate) install_presses: u64,
+    /// How many times the install's state has changed in this run.
+    pub(crate) install_changes: u64,
+    /// Whether an install state's line is announced: false while the
+    /// state, `install_changes`, `install_presses` and `presses` are as
+    /// the visit began, true once any of them moved.
+    pub(crate) install_live: bool,
 }
 
 /// What 버전 says about who asks for a check (ADR-0029): information, no
@@ -480,8 +544,9 @@ fn address_rows(ui: &mut Ui, strings: &Strings, system: System) -> Option<AboutA
 /// a strip at the top that stays put, then the plain row 버전 with this
 /// build's version, or, when `update` is given (see [`ResultShown`]), the
 /// update check's rows in its place. Returns what was asked in this pass: a
-/// press of 지금 확인 (never while the look is `Checking`) or the releases
-/// page (never on Linux). Never fails.
+/// press of 지금 확인 (never while the look is `Checking` or a download or
+/// an install runs), a press of 지금 설치 (never while it is disabled) or
+/// the releases page (never on Linux). Never fails.
 pub(crate) fn version(
     ui: &mut Ui,
     strings: &Strings,
@@ -507,21 +572,90 @@ pub(crate) fn version(
 /// The version row with 지금 확인 at its end, the sentence under it (also
 /// the button's description; which sentence, `shown.note` says), for
 /// [`UpdateNote::NotByItself`] a plain line under the sentence drawn as it
-/// is, the result line ([`result_line`]), and with
-/// a newer version the releases page's row (a link on macOS and Windows,
-/// plain text on Linux).
-/// The block, from the button to its last line, is brought into view when
-/// the keyboard gives the button the focus ([`block_into_view`]). What was
-/// asked: the press of the button (never while checking), or the releases
-/// page.
+/// is, the one status line ([`status`]), 지금 설치 on a row of its own
+/// where the install's state has it ([`install_enabled`]), and the
+/// releases page's row where [`releases_shown`] says (a link on macOS and
+/// Windows, plain text on Linux).
+/// The block is brought into view when the keyboard gives either button
+/// the focus ([`block_into_view`]); a focus on 지금 설치 when it is no
+/// longer drawn moves to 지금 확인. What was asked: a press of an enabled
+/// button, or the releases page.
 fn update_rows(
     ui: &mut Ui,
     strings: &Strings,
     system: System,
     shown: &ResultShown,
 ) -> Option<AboutAction> {
-    let look = &shown.look;
-    let enabled = *look != UpdateLook::Checking;
+    // Read before anything is drawn: the focus of the last pass.
+    let install_id = Id::unique(INSTALL_BUTTON);
+    let install_focused = ui.ctx().memory(|memory| memory.has_focus(install_id));
+    let check_enabled = shown.look != UpdateLook::Checking && !busy(shown.install);
+    let (check, sentence) = check_rows(ui, strings, shown, check_enabled);
+    let mut asked = None;
+    if let Some((response, _)) = &check
+        && check_enabled
+        && pressed(ui, response)
+    {
+        asked = Some(AboutAction::CheckForUpdates);
+    }
+    let line = status(strings, shown);
+    if let Some(line) = &line {
+        status_line(ui, line);
+    }
+    let description = line.map_or(sentence, |line| line.text);
+    let install = install_row(ui, strings, shown, &description);
+    if let Some((response, _, true)) = &install
+        && pressed(ui, response)
+    {
+        asked = Some(AboutAction::InstallNow);
+    }
+    if releases_shown(shown) && releases_row(ui, strings, system) {
+        asked = Some(AboutAction::Open(Address::Releases));
+    }
+    if install.is_none() && install_focused {
+        let check_id = Id::unique(CHECK_BUTTON);
+        ui.ctx().memory_mut(|memory| memory.request_focus(check_id));
+    }
+    bring_block_into_view(ui, check, install);
+    asked
+}
+
+/// When the keyboard gave 지금 확인 the focus in this pass, the block from
+/// it down ([`block_into_view`]); when it gave 지금 설치 the focus, the
+/// same block where the view holds it all, otherwise the least scroll that
+/// shows 지금 설치 (a block cut at the view's height would leave the
+/// button out: the scroll area pads what it is asked to show).
+fn bring_block_into_view(
+    ui: &Ui,
+    check: Option<(Response, bool)>,
+    install: Option<(Response, bool, bool)>,
+) {
+    let Some((check, check_by_keyboard)) = check else {
+        return;
+    };
+    let top = check.rect.top();
+    if check_by_keyboard {
+        block_into_view(ui, top);
+    } else if let Some((install, true, _)) = install {
+        if ui.cursor().min.y - top <= ui.clip_rect().height() {
+            block_into_view(ui, top);
+        } else {
+            bring_into_view(ui, install.rect);
+        }
+    }
+}
+
+/// The version row with 지금 확인 at its end, enabled or not, then the
+/// sentence and, for [`UpdateNote::NotByItself`], the line under it. The
+/// button's response and whether the keyboard gave it the focus in this
+/// pass (always given: the row's content is always laid out), and the
+/// sentence.
+fn check_rows(
+    ui: &mut Ui,
+    strings: &Strings,
+    shown: &ResultShown,
+    enabled: bool,
+) -> (Option<(Response, bool)>, String) {
     let sentence_id = match shown.note {
         UpdateNote::Pressed | UpdateNote::NotByItself => UPDATE_SENTENCE_ID,
         UpdateNote::Automatic => UPDATE_SENTENCE_AUTOMATIC_ID,
@@ -532,7 +666,7 @@ fn update_rows(
     // version and the button are.
     row_of_height(ui, &strings.label(VERSION_ID), size::BUTTON_SMALL, |ui| {
         // Laid out right to left: the button stands at the row's end.
-        button = Some(weak_button(ui, &name, &sentence, enabled));
+        button = Some(weak_button(ui, CHECK_BUTTON, &name, &sentence, enabled));
         plain(ui, VERSION);
     });
     padded(ui, ROW, |ui| {
@@ -545,29 +679,77 @@ fn update_rows(
             text(ui, &line, &tokens::T3_REGULAR, true);
         });
     }
-    let mut asked = None;
-    if let Some((response, _)) = &button
-        && enabled
-        && pressed(ui, response)
-    {
-        asked = Some(AboutAction::CheckForUpdates);
-    }
-    result_line(ui, strings, shown);
-    if releases_row(ui, strings, system, look) {
-        asked = Some(AboutAction::Open(Address::Releases));
-    }
-    if let Some((response, true)) = button {
-        block_into_view(ui, response.rect.top());
-    }
-    asked
+    (button, sentence)
 }
 
-/// With a newer version, the releases page's row: a link on macOS and
-/// Windows, plain text on Linux. Whether the link was activated.
-fn releases_row(ui: &mut Ui, strings: &Strings, system: System, look: &UpdateLook) -> bool {
-    if !matches!(look, UpdateLook::Newer { .. }) {
-        return false;
+/// 지금 설치 at the end of a plain row of its own, with no label: the only
+/// node there is the button, named by its text and described by the
+/// status line as shown. Drawn only where [`install_enabled`] gives it;
+/// its response, whether the keyboard gave it the focus in this pass, and
+/// whether it is enabled.
+fn install_row(
+    ui: &mut Ui,
+    strings: &Strings,
+    shown: &ResultShown,
+    description: &str,
+) -> Option<(Response, bool, bool)> {
+    let enabled = install_enabled(shown)?;
+    let name = strings.label(INSTALL_NOW_ID);
+    let mut button = None;
+    padded(ui, ROW, |ui| {
+        let height = size::BUTTON_SMALL;
+        let layout = Layout::right_to_left(Align::Center);
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), height), layout, |ui| {
+            ui.set_min_height(height);
+            button = Some(weak_button(ui, INSTALL_BUTTON, &name, description, enabled));
+        });
+    });
+    button.map(|(response, from_keyboard)| (response, from_keyboard, enabled))
+}
+
+/// Whether 지금 설치 is drawn for `shown`, and if so whether it is enabled:
+/// enabled while a version is offered or ready and no check runs, drawn
+/// disabled while it installs, not drawn otherwise.
+fn install_enabled(shown: &ResultShown) -> Option<bool> {
+    match shown.install {
+        InstallShown::Offered(_) | InstallShown::Ready(_) | InstallShown::ReadyHeld(_) => {
+            Some(shown.look != UpdateLook::Checking)
+        }
+        InstallShown::Installing(_) => Some(false),
+        _ => None,
     }
+}
+
+/// Whether a download or an install runs: its line wins over a check's,
+/// and 지금 확인 is disabled.
+fn busy(install: InstallShown) -> bool {
+    matches!(
+        install,
+        InstallShown::Downloading(_) | InstallShown::Installing(_)
+    )
+}
+
+/// Whether the releases page's row stands under the line: with no install
+/// state, for a newer version found; under a state, wherever the user
+/// might fetch the version by hand (not while it is fetched, ready or
+/// installed).
+fn releases_shown(shown: &ResultShown) -> bool {
+    match shown.install {
+        InstallShown::Nothing => matches!(shown.look, UpdateLook::Newer { .. }),
+        InstallShown::NotHere(..)
+        | InstallShown::Offered(_)
+        | InstallShown::Failed(..)
+        | InstallShown::FetchFailed(..) => true,
+        InstallShown::Downloading(_)
+        | InstallShown::Ready(_)
+        | InstallShown::ReadyHeld(_)
+        | InstallShown::Installing(_) => false,
+    }
+}
+
+/// The releases page's row: a link on macOS and Windows, plain text on
+/// Linux. Whether the link was activated.
+fn releases_row(ui: &mut Ui, strings: &Strings, system: System) -> bool {
     let name = strings.label(UPDATE_RELEASES_ID);
     if system == System::Linux {
         row(ui, &name, |ui| plain(ui, RELEASES_SHOWN));
@@ -579,7 +761,7 @@ fn releases_row(ui: &mut Ui, strings: &Strings, system: System, look: &UpdateLoo
 
 /// Brings the update block into view from `top` to the end of what was
 /// laid out so far, as much of it as the view holds from `top` down, so
-/// the focused button at `top` is never scrolled away. At every size the
+/// what stands at `top` is never scrolled away. At every size the
 /// window can have the block is already in view and this scrolls nothing;
 /// it matters only in a window smaller than the minimum (a window manager
 /// that ignores the minimum size).
@@ -598,9 +780,15 @@ fn block_into_view(ui: &Ui, top: f32) {
 /// `fg-disabled` and its node says so, but it keeps its sense: egui would
 /// drop the focus of a disabled widget, and the keyboard user who pressed
 /// it would lose their place (W3C APG, "Focusability of disabled
-/// controls"). Its response, and whether the keyboard gave it the focus in
-/// this pass.
-fn weak_button(ui: &mut Ui, name: &str, description: &str, enabled: bool) -> (Response, bool) {
+/// controls"). Its widget id is `id`. Its response, and whether the
+/// keyboard gave it the focus in this pass.
+fn weak_button(
+    ui: &mut Ui,
+    id: &str,
+    name: &str,
+    description: &str,
+    enabled: bool,
+) -> (Response, bool) {
     let palette = tokens::palette(ui.ctx().theme());
     let colour = if enabled {
         palette.fg_neutral
@@ -618,7 +806,7 @@ fn weak_button(ui: &mut Ui, name: &str, description: &str, enabled: bool) -> (Re
     let mut outer = label.size() + 2.0 * padding;
     outer.y = outer.y.max(size::BUTTON_SMALL);
     let (rect, _) = ui.allocate_exact_size(outer, Sense::hover());
-    let response = ui.interact(rect, Id::unique("garim-about-update-check"), Sense::click());
+    let response = ui.interact(rect, Id::unique(id), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, name));
     ui.ctx()
         .accesskit_node_builder(response.id, |node| node.set_description(description));
@@ -635,22 +823,76 @@ fn weak_button(ui: &mut Ui, name: &str, description: &str, enabled: bool) -> (Re
     (response, from_keyboard)
 }
 
-/// The result line of `shown`'s look, `t4-regular`, padded as a row: a
-/// node of its own per look, per count of presses and per count of checks
-/// ended (its id names all three), so every change of look, and the same
-/// result after another press or another check, removes one node and adds
-/// another. A node's live setting never changes during its life: when
-/// `shown.live` it is polite, so screen readers announce it while the
-/// focus stays on the button; otherwise (the result the visit to 버전
-/// began with) it carries no live property at all, as macOS announces a
-/// node added with a label unless it is live-off, and announces a change
-/// of a node's live setting too. A node without a live property takes its
-/// nearest live ancestor's, so the line is not live only while no node
-/// above it is: no ancestor of the result line may be given a live
+/// What the one status line shows in a pass: its text, its node's id and
+/// its node's live setting (`None`: no live property at all).
+struct Status {
+    text: String,
+    id: Id,
+    live: Option<Live>,
+}
+
+/// The one status line of `shown`, by the first rule that holds: a
+/// download's or an install's line (a check that runs meanwhile does not
+/// replace it); the checking line; any other install state's line; the
+/// check's result. Chromium's and Firefox's About pages keep one such slot
+/// for both, never two stacked messages. Nothing for `Idle` with no state.
+///
+/// Every node's id names what makes it new, so a change removes one node
+/// and adds another, and a node's live setting never changes during its
+/// life. An install state's node is named by the state, the count of its
+/// changes, the presses of 지금 설치 and of 지금 확인: polite when
+/// `shown.install_live`, otherwise live-off, as macOS announces a node
+/// added with a label unless it is live-off. The checking line under a
+/// state is polite only when `shown.live` (a press made in the visit),
+/// otherwise live-off, under an id of its own.
+fn status(strings: &Strings, shown: &ResultShown) -> Option<Status> {
+    let checking = shown.look == UpdateLook::Checking;
+    let standing = shown.install != InstallShown::Nothing;
+    if busy(shown.install) || (standing && !checking) {
+        return install_status(strings, shown);
+    }
+    if standing {
+        let key = ("checking-under-install", shown.presses, shown.finished);
+        return Some(Status {
+            text: strings.label(UPDATE_CHECKING_ID),
+            id: Id::unique(("garim-update-result", key)),
+            live: Some(if shown.live { Live::Polite } else { Live::Off }),
+        });
+    }
+    look_status(strings, shown)
+}
+
+/// The line of the install's state, named and announced as [`status`]
+/// says.
+fn install_status(strings: &Strings, shown: &ResultShown) -> Option<Status> {
+    let (id, version) = install_line_id(shown.install, shown.note)?;
+    let key = (
+        shown.install,
+        shown.install_changes,
+        shown.install_presses,
+        shown.presses,
+    );
+    Some(Status {
+        text: strings.install_line(id, &version),
+        id: Id::unique(("garim-install-result", key)),
+        live: Some(if shown.install_live {
+            Live::Polite
+        } else {
+            Live::Off
+        }),
+    })
+}
+
+/// The check's result line: a node of its own per look, per count of
+/// presses and per count of checks ended. When `shown.live` it is polite,
+/// so screen readers announce it while the focus stays on the button;
+/// otherwise (the result the visit to 버전 began with) it carries no live
+/// property at all. A node without a live property takes its nearest live
+/// ancestor's, so no ancestor of the status line may be given a live
 /// property. Nothing for `Idle`.
-fn result_line(ui: &mut Ui, strings: &Strings, shown: &ResultShown) {
-    let (key, line) = match &shown.look {
-        UpdateLook::Idle => return,
+fn look_status(strings: &Strings, shown: &ResultShown) -> Option<Status> {
+    let (key, text) = match &shown.look {
+        UpdateLook::Idle => return None,
         UpdateLook::Checking => ("checking", strings.label(UPDATE_CHECKING_ID)),
         UpdateLook::UpToDate => ("latest", strings.label(UPDATE_LATEST_ID)),
         UpdateLook::Newer { version, released } => {
@@ -658,22 +900,76 @@ fn result_line(ui: &mut Ui, strings: &Strings, shown: &ResultShown) {
         }
         UpdateLook::Failed => ("failed", strings.label(UPDATE_FAILED_ID)),
     };
+    Some(Status {
+        text,
+        id: Id::unique(("garim-update-result", key, shown.presses, shown.finished)),
+        live: shown.live.then_some(Live::Polite),
+    })
+}
+
+/// The message of `install`'s line under `note`, and the version it names;
+/// `None` for no state. The lines that say Garim installs or tries by
+/// itself are used only under [`UpdateNote::Automatic`]: nothing installs
+/// unattended under the other notes.
+fn install_line_id(install: InstallShown, note: UpdateNote) -> Option<(&'static str, Version)> {
+    let automatic = note == UpdateNote::Automatic;
+    let either = |yes, no| if automatic { yes } else { no };
+    Some(match install {
+        InstallShown::Nothing => return None,
+        InstallShown::NotHere(reason, version) => (not_here_id(reason), version),
+        InstallShown::Offered(version) => ("about-install-offered", version),
+        InstallShown::Downloading(version) => ("about-install-downloading", version),
+        InstallShown::Ready(version) => (
+            either("about-install-ready-automatic", "about-install-ready"),
+            version,
+        ),
+        InstallShown::ReadyHeld(version) => ("about-install-ready-held", version),
+        InstallShown::Installing(version) => ("about-install-installing", version),
+        InstallShown::Failed(InstallRetry::Again, version) => (
+            either(
+                "about-install-failed-again-automatic",
+                "about-install-failed-again",
+            ),
+            version,
+        ),
+        InstallShown::Failed(InstallRetry::ByHand, version) => {
+            ("about-install-failed-by-hand", version)
+        }
+        InstallShown::FetchFailed(InstallRetry::Again, version) => {
+            ("about-install-fetch-failed-again", version)
+        }
+        InstallShown::FetchFailed(InstallRetry::ByHand, version) => {
+            ("about-install-fetch-failed-by-hand", version)
+        }
+    })
+}
+
+/// The message that says why this copy cannot install a newer version.
+fn not_here_id(reason: InstallNotHere) -> &'static str {
+    match reason {
+        InstallNotHere::NotThisMac => "about-install-not-this-mac",
+        InstallNotHere::NotInApplications => "about-install-not-applications",
+        InstallNotHere::CameraOff => "about-install-camera-off",
+        InstallNotHere::CannotChange => "about-install-cannot-change",
+        InstallNotHere::NotThisCopy => "about-install-not-this-copy",
+    }
+}
+
+/// `status`, `t4-regular`, padded as a row, its node a label with the
+/// status's id and live setting.
+fn status_line(ui: &mut Ui, status: &Status) {
     padded(ui, ROW, |ui| {
         let width = ui.available_width();
         let wrap = TextWrapMode::Wrap;
-        let galley = settings_view::text(ui, &line, &tokens::T4_REGULAR, width, wrap, false);
+        let galley = settings_view::text(ui, &status.text, &tokens::T4_REGULAR, width, wrap, false);
         let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
         ui.painter()
             .galley(rect.left_top(), galley, Color32::PLACEHOLDER);
-        let response = ui.interact(
-            rect,
-            Id::unique(("garim-update-result", key, shown.presses, shown.finished)),
-            Sense::hover(),
-        );
-        response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &line));
-        if shown.live {
+        let response = ui.interact(rect, status.id, Sense::hover());
+        response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &status.text));
+        if let Some(live) = status.live {
             ui.ctx()
-                .accesskit_node_builder(response.id, |node| node.set_live(Live::Polite));
+                .accesskit_node_builder(response.id, |node| node.set_live(live));
         }
     });
 }
@@ -1009,6 +1305,10 @@ mod tests {
             finished: 0,
             live: false,
             note: UpdateNote::Pressed,
+            install: InstallShown::Nothing,
+            install_presses: 0,
+            install_changes: 0,
+            install_live: false,
         };
         let clip = std::cell::Cell::new(egui::Rect::NOTHING);
         let mut draw = |ui: &mut Ui| {
@@ -1031,6 +1331,52 @@ mod tests {
             assert!(
                 clip.get().expand(0.5).contains_rect(rect),
                 "{text}: {rect:?}"
+            );
+        }
+    }
+
+    /// 지금 설치 below the view, reached by Tab past 지금 확인, is brought
+    /// into view, and the status line above it with it.
+    #[test]
+    fn the_install_button_reached_by_tab_brings_the_block_into_view() {
+        let ctx = themed();
+        let strings = Strings::for_system(Locale::En, System::Macos);
+        let version = Version::parse("0.2.0").expect("a version");
+        let shown = ResultShown {
+            look: UpdateLook::Idle,
+            presses: 0,
+            finished: 0,
+            live: false,
+            note: UpdateNote::Pressed,
+            install: InstallShown::Ready(version),
+            install_presses: 0,
+            install_changes: 1,
+            install_live: false,
+        };
+        let clip = std::cell::Cell::new(egui::Rect::NOTHING);
+        let mut draw = |ui: &mut Ui| {
+            update_rows(ui, &strings, System::Macos, &shown);
+        };
+        let install = strings.label(INSTALL_NOW_ID);
+        let line = strings.install_line("about-install-ready", &version);
+        let tree = under_a_filler(&ctx, Vec::new(), &clip, &mut draw);
+        let before = rect_showing(&tree, &install);
+        assert!(
+            !clip.get().contains_rect(before),
+            "premise: {before:?} in view"
+        );
+        // The first Tab reaches 지금 확인, the second 지금 설치.
+        under_a_filler(&ctx, key(egui::Key::Tab), &clip, &mut draw);
+        under_a_filler(&ctx, key(egui::Key::Tab), &clip, &mut draw);
+        let tree = under_a_filler(&ctx, Vec::new(), &clip, &mut draw);
+        let focused = tree.focus.as_ref().and_then(|node| node.label());
+        assert_eq!(focused, Some(install.as_str()));
+        for text in [&install, &line] {
+            let rect = rect_showing(&tree, text);
+            assert!(
+                clip.get().expand(0.5).contains_rect(rect),
+                "{text}: {rect:?} not in {:?}",
+                clip.get()
             );
         }
     }
