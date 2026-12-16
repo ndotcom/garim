@@ -1406,6 +1406,70 @@ by the maintainer.
    release that changes the extension says so in its notes, with the
    cures in their order and the last resort.
 
+### Amendment, 2026-12-16 (second): the disk image and the update file are signed and notarised in the tag's run
+
+Entered by the coordinator as this ADR's owner, on the maintainer's word
+where one is quoted; wording to be reviewed by the maintainer.
+
+Section 4 fixed who signs the MANIFEST. This fixes who signs the
+application. Until now the signed, notarised image and the update file
+were made on the maintainer's Mac and attached by hand, so a release
+needed that Mac. Asked whether it must, the maintainer chose signing in
+GitHub's CI with secrets and no approval per run (2026-12-15: "나로 해").
+
+1. **How.** The release workflow builds an unsigned bundle in one job
+   and signs it in another that builds nothing: the bundle's archive is
+   handed over with its SHA-256, compared before any secret is in a
+   step's environment and again by the release script before it looks
+   for the identity. The signing job runs for a `v*` tag only, in a
+   second environment, `developer-id` (tag rule `v*`, administrator
+   bypass off, no required reviewer), with a read-only token, a
+   temporary keychain and seven secrets (the Developer ID identity and
+   its export password, the two provisioning profiles, an App Store
+   Connect API key with its identifiers). A third job, which holds a
+   write token and no environment, attaches the four files to the draft.
+   No job holds both an environment and a write token; convention tests
+   pin every step of the three jobs verbatim.
+2. **What this changes, said plainly.** A GitHub log-in with admin
+   rights on the repository is now enough to produce a signed, notarised
+   Garim; before, the Mac's keychain was needed as well. What stands
+   between: who may create `v*` tags (repository admins, by the tag
+   ruleset) and the environment's tag rule. The sessions that work on
+   this repository use the maintainer's `gh` log-in; they create a tag
+   only on the maintainer's word, which is a rule, not a barrier.
+3. **An exposure the maintainer accepted (2026-12-15: "괜찮아").** The
+   archives travel between jobs as workflow artifacts kept for one day;
+   the repository is public, so for that day anyone signed in to GitHub
+   can download the signed, notarised image from the run's page, before
+   the maintainer has looked at it and whether or not the draft is
+   published. "A draft only the maintainer sees" no longer describes a
+   tag's run exactly. Removing the artifacts in the attaching job would
+   need a second write permission there, and signing and attaching in
+   one job would put the environment and a write token together; both
+   were rejected.
+4. **Considered.** *Signing stays on the Mac:* a release needs that
+   Mac. *A required reviewer on the environment:* the maintainer chose
+   no approval per run. *An Apple ID with an app-specific password for
+   the notary service:* an API key is narrower and can be revoked alone.
+   *A self-hosted runner on the Mac:* not allowed here. Precedents, read
+   at the projects' own workflow files: the keychain's mechanics are
+   GitHub's own guide ("Installing an Apple certificate on macOS
+   runners"); for the notary credential Ghostty uses an API key and OBS
+   and WezTerm an Apple ID with an app-specific password (they disagree;
+   Garim takes the key); OBS, Ghostty and WezTerm keep their secrets as
+   plain repository secrets and none uses an environment, of which
+   GitHub says that any user with write access can read them through a
+   workflow: Garim departs from them with an environment limited to
+   `v*` tags and a signing job that builds nothing.
+5. **Not verified until the first tag's run that uses it** (the next
+   rehearsal): that the seven values are right and the notary key's role
+   is enough; whether the hosted image holds Apple's Developer ID
+   intermediate certificate (the job fetches it from Apple and compares
+   a pinned SHA-256 if not); whether an archive downloaded inside a job
+   carries a quarantine attribute; what a hosted runner's environment
+   sets that the release script refuses. The one-run form on the
+   maintainer's Mac stays as the fallback.
+
 ## Pros and Cons of the Options
 
 ### 1. Check and tell only (A)
