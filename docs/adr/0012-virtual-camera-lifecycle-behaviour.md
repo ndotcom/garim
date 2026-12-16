@@ -884,22 +884,33 @@ The wording is to be reviewed by the maintainer.
   and still shows the old version when the new device is listed makes that run
   hold to the bound; what the system does to a capped request when the button
   submits a new one is not measured (the fact is false while either is
-  outstanding). Always false where there is no camera extension. Precedents,
-  read at the commits named: Windscribe Desktop (`aef38065`,
-  `systemextensions_mac.mm`: the bundled `CFBundleVersion` read from its own
-  bundle and compared with the enabled entry's; no trust in an answer taken
-  while an activation is in flight; a re-query after every terminal callback);
-  DuckDuckGo (`26a6860f`, `SystemExtensionManager.swift`: "already active"
-  only for an enabled copy, not awaiting and not uninstalling, of equal
-  versions; a failed properties request is unknown); sing-box for Apple
-  (`142bbdc7`, `SystemExtension.swift`: both version strings compared). Where
-  Garim differs: DuckDuckGo treats a waiting entry beside an enabled one as
-  stale because it decides whether to submit an activation; Garim asks whether
-  the listed device can be replaced without a request of this run, and the
-  user's approval of a waiting copy does exactly that. Windscribe puts no
-  time-out on an activation; Garim keeps its cap for the launch step and the
-  guide, but the cap no longer ends the request. The two looks rest on an
-  ordering argument from the code; no precedent was searched for them.
+  outstanding); the condition about a look that listed the camera beside a
+  switched-on copy of other versions sees only a read that has answered: a
+  look that lists the old device while the launch read is still pending is not
+  recorded; the fact still does not turn true in such a run by the measured
+  order (a process that saw the old device never lists the replaced one,
+  ADR-0029 R4, four of four), but that condition is not what prevents it
+  there. Always false where there is no camera extension. Also always false in
+  a Garim that does not run from an installed bundle: the bundled versions are
+  taken only from the bundle the installed-bundle check accepted, so a
+  development run outside `/Applications` that reaches `Approved` through an
+  installed extension has it false. An update start happens only from an
+  installed bundle, so R5's hold does not meet this. Precedents, read at the
+  commits named: Windscribe Desktop (`aef38065`, `systemextensions_mac.mm`:
+  the bundled `CFBundleVersion` read from its own bundle and compared with the
+  enabled entry's; no trust in an answer taken while an activation is in
+  flight; a re-query after every terminal callback); DuckDuckGo (`26a6860f`,
+  `SystemExtensionManager.swift`: "already active" only for an enabled copy,
+  not awaiting and not uninstalling, of equal versions; a failed properties
+  request is unknown); sing-box for Apple (`142bbdc7`,
+  `SystemExtension.swift`: both version strings compared). Where Garim
+  differs: DuckDuckGo treats a waiting entry beside an enabled one as stale
+  because it decides whether to submit an activation; Garim asks whether the
+  listed device can be replaced without a request of this run, and the user's
+  approval of a waiting copy does exactly that. Windscribe puts no time-out on
+  an activation; Garim keeps its cap for the launch step and the guide, but
+  the cap no longer ends the request. The two looks rest on an ordering
+  argument from the code; no precedent was searched for them.
 - **The fold's rules for an approval.** `Finding` has its own bound in
   the driver, twice the settle (30 s; its ordinary longest is the settle
   path, about 25 s: the first look, the settle, and the confirming read
