@@ -155,6 +155,20 @@ EOF
 # CFBundleShortVersionString, 0.0.1.
 workspace=$tmp/Cargo.toml
 printf '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "0.0.1"\nedition = "2024"\n' >"$workspace"
+# The extension's own VERSION file (CameraExtension/VERSION's form), at the
+# repository's extension version: sign.sh --host checks with the
+# repository's file, so the fixture extension carries that version. It must
+# differ from the workspace's 0.0.1, as a real one does.
+ext_v=$("$scripts/extension-version.sh" "$scripts/../CameraExtension/VERSION") || {
+    echo "FAIL the repository's $scripts/../CameraExtension/VERSION cannot be read; no case is run"
+    exit 1
+}
+[[ $ext_v != 0.0.1 ]] || {
+    echo "FAIL the repository's extension version is the fixture workspace version 0.0.1; no case is run"
+    exit 1
+}
+extension_version=$tmp/VERSION
+printf 'version = %s\ninputs = %s\n' "$ext_v" "$(printf 'a%.0s' {1..64})" >"$extension_version"
 # Three copies of the manifest, each without one entry: the landmark's,
 # the segmenter's or the multiclass segmenter's.
 no_landmark_manifest=$tmp/no-landmark-MANIFEST.toml
@@ -182,6 +196,8 @@ extension_src=$tmp/parts/$extension_name.systemextension
 mkdir -p "$extension_src/Contents/MacOS"
 cp "$bin/main" "$extension_src/Contents/MacOS/$extension_name"
 write_plist "$extension_src/Contents/Info.plist" "$extension_name" "$extension_name" 1
+# A development bundle's extension: the host's build number and its own version.
+plutil -replace CFBundleShortVersionString -string "$ext_v" "$extension_src/Contents/Info.plist"
 # The built extension carries CMakeLists.txt's development sentence, which
 # bundle-host.sh replaces in the host bundle's copy; read here by lines,
 # a carriage return dropped.
@@ -1029,7 +1045,7 @@ for number in 1.2.3.4 1a ''; do
 done
 
 fresh the_workspace_version_matching_both_plists_passes
-run_check --workspace-manifest "$workspace"
+run_check --workspace-manifest "$workspace" --extension-version "$extension_version"
 verdict the_workspace_version_matching_both_plists_passes 0 '!check-bundle: version:' '!check-bundle: note: version:'
 
 fresh a_host_short_version_other_than_the_workspace_fails
@@ -1039,11 +1055,11 @@ verdict a_host_short_version_other_than_the_workspace_fails 1 \
     "check-bundle: version: Contents/Info.plist's CFBundleShortVersionString '0.0.2' is not the workspace version 0.0.1" \
     '!systemextension/Contents/Info.plist'
 
-fresh an_extension_short_version_other_than_the_workspace_fails
+fresh an_extension_short_version_other_than_its_own_version_fails
 plutil -replace CFBundleShortVersionString -string 0.0.2 "$ext/Contents/Info.plist"
-run_check --workspace-manifest "$workspace"
-verdict an_extension_short_version_other_than_the_workspace_fails 1 \
-    "check-bundle: version: Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/Info.plist's CFBundleShortVersionString '0.0.2'" \
+run_check --workspace-manifest "$workspace" --extension-version "$extension_version"
+verdict an_extension_short_version_other_than_its_own_version_fails 1 \
+    "check-bundle: version: Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/Info.plist's CFBundleShortVersionString '0.0.2' is not the extension's version $ext_v" \
     "!version: Contents/Info.plist's"
 
 fresh an_unusable_workspace_version_fails_the_version_rule
@@ -1076,11 +1092,11 @@ run_check --workspace-manifest
 verdict a_workspace_manifest_option_without_a_value_is_bad_usage 64 '!check-bundle: '
 
 fresh release_without_a_workspace_manifest_is_bad_usage
-run_check --release
+run_check --release --extension-version "$extension_version"
 verdict release_without_a_workspace_manifest_is_bad_usage 64 '!check-bundle: '
 
 fresh release_with_minimum_report_is_bad_usage
-run_check --workspace-manifest "$workspace" --release --minimum report
+run_check --workspace-manifest "$workspace" --release --extension-version "$extension_version" --minimum report
 verdict release_with_minimum_report_is_bad_usage 64 '!check-bundle: '
 
 # check-bundle.sh finds workspace-version.sh beside itself; a copy of the
@@ -1093,15 +1109,101 @@ out=$("$tmp/lone-check/check-bundle.sh" "$app" --manifest "$manifest" --workspac
 verdict a_missing_workspace_version_script_fails_the_version_rule 1 'check-bundle: version: ' \
     'workspace-version.sh'
 
-# A release bundle's CFBundleVersion is the version string itself.
+# A release bundle's CFBundleVersion is the version string itself: the
+# workspace's for the host, the extension's own for the extension.
+# release_form: $app in the form release.sh builds (Config/Version.cmake
+# with GARIM_RELEASE ON).
+release_form() {
+    plutil -replace CFBundleVersion -string 0.0.1 "$app/Contents/Info.plist"
+    plutil -replace CFBundleVersion -string "$ext_v" "$ext/Contents/Info.plist"
+}
 fresh a_release_needs_cfbundleversion_to_be_the_version
-run_check --workspace-manifest "$workspace" --release
+run_check --workspace-manifest "$workspace" --release --extension-version "$extension_version"
 verdict "a_release_needs_cfbundleversion_to_be_the_version (1 fails)" 1 \
     "check-bundle: version: Contents/Info.plist's CFBundleVersion is not the workspace version 0.0.1 (a release bundle)" \
-    "check-bundle: version: Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/Info.plist's CFBundleVersion"
-set_build_number 0.0.1
-run_check --workspace-manifest "$workspace" --release
+    "check-bundle: version: Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/Info.plist's CFBundleVersion is not the extension's version $ext_v (a release bundle)"
+release_form
+run_check --workspace-manifest "$workspace" --release --extension-version "$extension_version"
 verdict "a_release_needs_cfbundleversion_to_be_the_version (0.0.1 passes)" 0 '!check-bundle: version:'
+
+# ---- cases: check-bundle.sh, the extension's own version -------------------
+
+ext_rel=Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/Info.plist
+fresh a_release_bundle_whose_extension_carries_its_own_version_passes
+release_form
+run_check --workspace-manifest "$workspace" --extension-version "$extension_version" --release
+verdict "a_release_bundle_whose_extension_carries_its_own_version_passes (--release)" 0 \
+    '!check-bundle: plist:' '!check-bundle: version:' '!check-bundle: note: plist:' '!check-bundle: note: version:'
+run_check --workspace-manifest "$workspace" --extension-version "$extension_version"
+verdict "a_release_bundle_whose_extension_carries_its_own_version_passes (without --release)" 0 \
+    '!check-bundle: plist:' '!check-bundle: version:' '!check-bundle: note: plist:' '!check-bundle: note: version:'
+
+fresh a_release_bundle_whose_extension_carries_the_hosts_version_fails
+release_form
+plutil -replace CFBundleVersion -string 0.0.1 "$ext/Contents/Info.plist"
+plutil -replace CFBundleShortVersionString -string 0.0.1 "$ext/Contents/Info.plist"
+run_check --workspace-manifest "$workspace" --extension-version "$extension_version"
+verdict a_release_bundle_whose_extension_carries_the_hosts_version_fails 1 \
+    "check-bundle: plist: $ext_rel's CFBundleVersion is not the extension's version $ext_v" \
+    "check-bundle: version: $ext_rel's CFBundleShortVersionString '0.0.1' is not the extension's version $ext_v"
+
+fresh release_without_an_extension_version_is_bad_usage
+release_form
+run_check --workspace-manifest "$workspace" --release
+verdict release_without_an_extension_version_is_bad_usage 64 '!check-bundle: '
+
+fresh a_development_bundle_whose_extension_carries_the_build_number_passes
+run_check --workspace-manifest "$workspace" --extension-version "$extension_version"
+verdict a_development_bundle_whose_extension_carries_the_build_number_passes 0 \
+    '!check-bundle: plist:' '!check-bundle: version:' '!check-bundle: note: plist:' '!check-bundle: note: version:'
+
+fresh a_development_bundle_whose_extension_carries_its_version_as_build_number_fails
+plutil -replace CFBundleVersion -string "$ext_v" "$ext/Contents/Info.plist"
+run_check --workspace-manifest "$workspace" --extension-version "$extension_version"
+verdict a_development_bundle_whose_extension_carries_its_version_as_build_number_fails 1 \
+    "check-bundle: plist: $ext_rel's CFBundleVersion differs from the host's (1)"
+
+fresh without_the_option_the_extension_version_is_noted_not_compared
+release_form
+plutil -replace CFBundleVersion -string 9.9.9 "$ext/Contents/Info.plist"
+plutil -replace CFBundleShortVersionString -string 9.9.9 "$ext/Contents/Info.plist"
+run_check --workspace-manifest "$workspace"
+verdict without_the_option_the_extension_version_is_noted_not_compared 0 \
+    "check-bundle: note: plist: the extension's CFBundleVersion is not compared in a release bundle (no --extension-version)" \
+    "check-bundle: note: version: the extension's CFBundleShortVersionString is not compared (no --extension-version)" \
+    '!check-bundle: plist:' '!check-bundle: version:'
+
+# The extension's CFBundleVersion is a build number in every form, also
+# when nothing compares it with a version.
+for bad in '' 1.x 1.2.3.4 missing; do
+    fresh "a_release_bundle_without_the_option_and_a_bad_extension_build_number_fails_${bad:-empty}"
+    release_form
+    if [[ $bad == missing ]]; then
+        plutil -remove CFBundleVersion "$ext/Contents/Info.plist"
+        shown=''
+    else
+        plutil -replace CFBundleVersion -string "$bad" "$ext/Contents/Info.plist"
+        shown=$bad
+    fi
+    run_check --workspace-manifest "$workspace"
+    verdict "a_release_bundle_without_the_option_and_a_bad_extension_build_number_fails (${bad:-empty})" 1 \
+        "check-bundle: plist: $ext_rel's CFBundleVersion '$shown' is not one to three integers separated by periods"
+done
+
+for place in "$tmp/absent-VERSION" "$tmp"; do
+    fresh "an_extension_version_that_is_not_a_file_is_bad_usage_$(basename "$place")"
+    run_check --extension-version "$place"
+    verdict "an_extension_version_that_is_not_a_file_is_bad_usage ($(basename "$place"))" 64 '!check-bundle: '
+done
+fresh an_extension_version_option_without_a_value_is_bad_usage
+run_check --extension-version
+verdict an_extension_version_option_without_a_value_is_bad_usage 64 '!check-bundle: '
+
+fresh an_unusable_extension_version_file_fails_the_version_rule
+printf 'version = %s\n' "$ext_v" >"$tmp/unusable-VERSION"
+run_check --extension-version "$tmp/unusable-VERSION"
+verdict an_unusable_extension_version_file_fails_the_version_rule 1 \
+    'check-bundle: version: extension-version: ' 'unusable-VERSION'
 
 # ---- cases: check-bundle.sh, the developer team (ADR-0029) ----------------
 
@@ -1193,16 +1295,16 @@ verdict an_unreadable_file_makes_the_attributes_unreadable 1 \
 # that only what a case breaks fails a release check.
 release_copy() {
     fresh "$1"
-    set_build_number 0.0.1
+    release_form
 }
 licenses_of() { echo "$app/Contents/Resources/licenses"; }
 
 release_copy a_release_check_requires_the_licence_page
-run_check --workspace-manifest "$workspace" --release
+run_check --workspace-manifest "$workspace" --release --extension-version "$extension_version"
 verdict "a_release_check_requires_the_licence_page (present passes)" 0 '!check-bundle: licences:' \
     '!check-bundle: note: licence files'
 rm "$(licenses_of)/THIRD_PARTY_LICENSES.html"
-run_check --workspace-manifest "$workspace" --release
+run_check --workspace-manifest "$workspace" --release --extension-version "$extension_version"
 verdict a_release_check_requires_the_licence_page 1 \
     'check-bundle: licences: Contents/Resources/licenses/THIRD_PARTY_LICENSES.html is missing (a release bundle carries it)'
 
@@ -1524,7 +1626,7 @@ verdict a_stapled_ticket_at_contents_coderesources_passes 0 '!check-bundle: layo
 # SOURCE.txt: one line, "<repository URL> <tag v<version> or full commit id>".
 release_copy a_release_check_requires_source_txt
 rm "$(licenses_of)/SOURCE.txt"
-run_check --workspace-manifest "$workspace" --release
+run_check --workspace-manifest "$workspace" --release --extension-version "$extension_version"
 verdict a_release_check_requires_source_txt 1 \
     'check-bundle: licences: Contents/Resources/licenses/SOURCE.txt is missing (a release bundle carries it)'
 
@@ -1539,7 +1641,7 @@ source_case() {
     release_copy "$1"
     # shellcheck disable=SC2059 # the content is the case's format
     printf "$3" >"$(licenses_of)/SOURCE.txt"
-    run_check --workspace-manifest "$workspace" --release
+    run_check --workspace-manifest "$workspace" --release --extension-version "$extension_version"
     if [[ $2 == 0 ]]; then
         verdict "$1" 0 '!check-bundle: licences:'
     else

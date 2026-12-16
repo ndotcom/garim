@@ -143,11 +143,13 @@ cp "$runtime_dir/LICENSE" "$runtime_dir/ThirdPartyNotices.txt" "$licenses/onnxru
 (cd "$repository" && bash scripts/package_asset_licences.sh "$licenses")
 ditto "$extension" "$contents/Library/SystemExtensions/$(basename "$extension")"
 
+# extension-inputs: begin
 # The extension's usage text, set in this bundle's own copy: the build's
 # extension, which the development tool's bundle embeds too, keeps its
 # development sentence.
 embedded=$contents/Library/SystemExtensions/$(basename "$extension")
 plutil -replace NSSystemExtensionUsageDescription -string "$extension_text" "$embedded/Contents/Info.plist"
+# extension-inputs: end
 
 # The camera usage description, from the fluent files: one InfoPlist.strings
 # per language, and the English text in the plist. usage-string.sh refuses

@@ -13,6 +13,7 @@ if(NOT CMAKE_GENERATOR STREQUAL "Xcode")
 endif()
 
 include(Config/Version.cmake)
+# extension-inputs: begin
 
 # Swift 5 language mode, as OBS's extension (SWIFT_VERSION 5.0); Swift 6
 # strict concurrency is a separate change. Set as the Xcode setting,
@@ -63,6 +64,7 @@ set_target_properties(CameraExtension PROPERTIES
   OUTPUT_NAME ${GARIM_EXTENSION_ID}
   MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/CameraExtension/Info.plist.in
   XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER ${GARIM_EXTENSION_ID})
+# extension-inputs: end
 
 add_executable(Garim MACOSX_BUNDLE
   ContainerApp/main.swift
