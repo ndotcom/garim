@@ -801,7 +801,11 @@ The wording is to be reviewed by the maintainer.
 - **Replacing an installed copy.** The replacement callback answers
   "replace" when the version strings differ and "cancel" when they are
   equal, so two builds of one version do not replace each other; a fix
-  needs a new version.
+  needs a new version. [Changed 2026-12-16: see the amendment
+  'equal versions keep the installed copy'. With System Extension
+  developer mode off the system does not ask when they are equal, so
+  "cancel" is answered only with that mode on; and the version meant
+  is the extension's own.]
 - **Record.** The measurement's record is the macOS lane's hands-on note
   of 2026-12-08.
 
@@ -1033,3 +1037,79 @@ Where this paragraph and "Decided" above differ, this paragraph says what main d
 - Measured on the development Mac, main at 823d384, started by Launch Services, the update from 0.0.2 three times: the first look 0.055 to 0.131 s after "completed" and not finding the camera; the verdict 5.305 to 5.319 s after "completed" (expected above: 5.1 to 5.6 s); the restart asked for 1 ms after the verdict and the new Garim holding the lock 0.16 to 0.27 s later; two processes for under half a second (the process list was sampled every 0.25 s); from the old Garim's start to the new one holding the lock about 7.4 to 8.5 s; the new one alone and alive about 50 s later; never a second restart; no WARN and no ERROR in the first Garim's log. An ordinary start, three times: the camera found at the first look, no restart. Against it stand the six rows of the unfixed 0.0.2 on the same Mac (15.5 to 15.9 s to the state the reopen screen shows, and no restart).
 - Not shown by those rows: the restarted Garim's own log lines (a Garim started by the restart writes its standard error nowhere; it is shown by the process count and by a fresh start afterwards finding the camera); the window itself (no session can see Garim's window on that Mac); the camera's part of a restart (a Garim started by Launch Services has no camera grant there); a first approval; a reader left on the old Garim Camera across an update (the new Garim can open its feed on the old device before the replacement takes it away: reachable by the code, never measured).
 - A further stated limit: at the slowest listing measured (4 to 5 s after "completed", once, with the system's camera service kept busy) the verdict can come just before the listing; the result is one needless restart, whose successor lists the camera.
+
+## Amendment, 2026-12-16: equal versions keep the installed copy; a replaced copy that macOS does not start
+
+Entered by the coordinator as this ADR's owner; self-approved under the
+maintainer's delegation of 2026-12-02 where it is the coordinator's own,
+and on the maintainer's word where one is quoted; wording to be reviewed
+by the maintainer.
+
+**Replacing an installed copy.** Garim's rule is unchanged: the two
+version strings differ, replace; equal, keep. What changes is how often
+they differ: in release bundles, only when a release carries an
+extension version different from the installed copy's (ADR-0019's
+amendment of this day); development builds still replace at every
+build. "A fix needs a new version" means the extension's version.
+
+Apple's reference says the delegate is asked when CFBundleVersion or
+CFBundleShortVersionString differ, and, with System Extension developer
+mode on, always; it says nothing of what the system does when they are
+equal. Measured on 2026-12-16 on the development Mac (Apple M1, macOS
+26.6.2; System Extension developer mode off; System Integrity Protection
+in a custom state; one Mac; no restart of the Mac between), with two
+notarised bundles from one toolchain whose extensions differ by one log
+word and have equal version strings: the system did not ask the
+delegate, staged nothing and kept the installed copy (its own log:
+"activateDecision found existing entry of same version"); a newer host,
+started by hand once by Launch Services (`open -n`), found the camera at
+its first look and did not restart; after the maintainer switched the
+extension off and on once in System Settings, the system started the
+kept copy again, not the bundle's, and one more start of the newer host
+found it. An automatic update start was not measured. The rows owed
+before 0.1.0, and what cannot be measured here, are listed in ADR-0019's
+amendment of this day.
+
+**A replaced copy that macOS does not start.** On 2026-12-15, on a
+second Mac of the same macOS and the same settings, the 0.0.4
+rehearsal's extension replaced an earlier one without a prompt, the
+system listed it as activated and enabled, and its process was not
+started: no Garim Camera. Garim waited, restarted itself once, and
+ended on its last set-up screen. The maintainer switched Garim Camera
+off and on in System Settings and then quit and opened Garim; that
+cured it, without a restart of the Mac. On the development Mac that
+afternoon the 0.0.4 extension replaced 0.0.0 and was replaced by it
+again; both times it was started. The cause is not known, and the
+second Mac's log held no line of the system's extension daemon for that
+hour when it was read a day later.
+
+The same state is reported by others. OBS issue 10381 (open since March
+2024; a contributor: "caused by the extension updating successfully, but
+macOS failing to start the updated version", with the advice to log out
+and in; reports there on macOS 14 and on 26.6, one of them cured when
+the reporter wrote "Removed OBS Virtual Camera. Enabled OBS Virtual
+Camera."). Apple Developer Forums thread 702066 (macOS 12.3; a launch
+error in that case; no reply from Apple) and thread 756234 (14.5 and
+26.3.1; Apple's engineer asks for a bug report). An OBS forum thread
+(196433; macOS 27.0), where nothing short of removing the extension in
+System Settings, restarting the Mac and installing again helped. So the
+cures differ by machine: the switch, logging out and in, a restart of
+the Mac, and in one report only removal, a restart and a new install.
+
+Garim cannot start the extension and does not do the cure itself: a
+deactivation request raises an authorisation prompt the app cannot
+avoid (Touch ID in the report of Developer Forums thread 756369; Apple's
+engineer there: it cannot be avoided) and may need a restart (Apple's
+reference for `deactivationRequest`); no host that was read deactivates
+and activates by itself. So: the driver's states stay as they are ("a
+copy is switched on and this process does not list the camera" is all
+it can know, whatever the reason); the last set-up screen, which told
+the user to quit and open Garim, tells what helps instead, in the order:
+switch Garim Camera off and on; quit and open Garim; restart the Mac;
+and the help page carries the last resort, removal, a restart and a new
+install
+(`docs/ui-spec.md`). A diagnostic for the next occurrence is taken at
+once and before the cure (the system's log of its extension daemon and
+of the launch service around the replacement); a day later it may be
+gone.
+
