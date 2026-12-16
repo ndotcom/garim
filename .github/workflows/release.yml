@@ -441,7 +441,7 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null 2>&1 || { echo "::error::the key's partition list could not be set"; exit 1; }
           searched=()
           while IFS= read -r path; do searched+=("$path"); done < <(security list-keychains -d user | sed -e 's/^ *"//' -e 's/"$//')
-          security list-keychains -d user -s "$keychain" "${searched[@]}" >/dev/null 2>&1 || { echo "::error::the temporary keychain could not be put on the search list"; exit 1; }
+          security list-keychains -d user -s "$keychain" ${searched[@]+"${searched[@]}"} >/dev/null 2>&1 || { echo "::error::the temporary keychain could not be put on the search list"; exit 1; }
           echo "the temporary keychain holds the Developer ID certificate"
       # Apple's Developer ID intermediate (G2) where the runner's image lacks
       # it: the published file, taken only with its pinned SHA-256 (DER: the

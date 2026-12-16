@@ -5484,7 +5484,8 @@ const KEYCHAIN_SCRIPT: [&str; 16] = [
     // Without `mapfile`, which the system's bash 3.2 lacks.
     "searched=()",
     r#"while IFS= read -r path; do searched+=("$path"); done < <(security list-keychains -d user | sed -e 's/^ *"//' -e 's/"$//')"#,
-    r#"security list-keychains -d user -s "$keychain" "${searched[@]}" >/dev/null 2>&1 || { echo "::error::the temporary keychain could not be put on the search list"; exit 1; }"#,
+    // `${a[@]+…}`: an empty array under `set -u` is an error in bash 3.2.
+    r#"security list-keychains -d user -s "$keychain" ${searched[@]+"${searched[@]}"} >/dev/null 2>&1 || { echo "::error::the temporary keychain could not be put on the search list"; exit 1; }"#,
     r#"echo "the temporary keychain holds the Developer ID certificate""#,
 ];
 
@@ -5950,7 +5951,7 @@ fn release_call_problems(workflow: &str) -> Vec<String> {
     let calls: Vec<&str> = workflow
         .lines()
         .filter(|l| is_code(l) && code_of(l).contains("gh release"))
-        .map(|l| code_of(l))
+        .map(code_of)
         .collect();
     if calls == [ATTACH_SCRIPT[7]] {
         Vec::new()
