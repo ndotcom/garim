@@ -12,10 +12,10 @@ use minisign_verify::PublicKey;
 use ureq::http::Uri;
 
 use super::fixtures::{GOOD, OTHER_KEY, OTHER_TEST_KEY, TEST_KEY};
-use crate::updater::manifest::{ReadError, read};
+use crate::updater::manifest::{Payload, PayloadError, ReadError, Verdict, read};
 use crate::updater::{
-    Asked, Automatic, FailureKind, Get, KEYS, QUIET_LOG_TARGETS, Reply, SelfOff, SelfVerdict, Team,
-    Trigger, UpdateHandle, UpdateState, Version, may_check, product_keys,
+    Asked, Automatic, FailureKind, Found, Get, KEYS, QUIET_LOG_TARGETS, Reply, SelfOff,
+    SelfVerdict, Team, Trigger, UpdateHandle, UpdateState, Version, may_check, product_keys,
 };
 
 /// Replies with `body` as a 200, after `gate` lets it go when there is one.
@@ -883,6 +883,244 @@ fn a_wake_that_panics_stops_neither_the_check_nor_the_next_press() {
         assert!(matches!(woken.recv().unwrap(), UpdateState::Newer { .. }));
     }
     assert_eq!(made.load(Ordering::SeqCst), 2);
+}
+
+/// A file as a verified table gives it.
+fn a_file(name: &str) -> Result<Payload, PayloadError> {
+    Ok(Payload::File {
+        file: name.to_owned(),
+        size: 7,
+        sha256: "0".repeat(64),
+    })
+}
+
+/// What a check that found `version` with `file` keeps.
+fn found(version: &str, file: Result<Payload, PayloadError>) -> Found {
+    Found {
+        version: Version::parse(version).unwrap(),
+        released: "2026-12-08".to_owned(),
+        file,
+    }
+}
+
+/// A verified "newer" that found `version` with `file`.
+fn newer(version: &str, file: Result<Payload, PayloadError>) -> Result<Verdict, FailureKind> {
+    let Found {
+        version,
+        released,
+        file,
+    } = found(version, file);
+    Ok(Verdict::Newer {
+        version,
+        released,
+        file,
+    })
+}
+
+fn newer_state(version: &str) -> UpdateState {
+    UpdateState::Newer {
+        version: Version::parse(version).unwrap(),
+        released: "2026-12-08".to_owned(),
+    }
+}
+
+const EVERY_FAILURE: [FailureKind; 12] = [
+    FailureKind::Connect,
+    FailureKind::Tls,
+    FailureKind::Timeout,
+    FailureKind::Status,
+    FailureKind::Redirect,
+    FailureKind::TooLong,
+    FailureKind::Malformed,
+    FailureKind::Signature,
+    FailureKind::Format,
+    FailureKind::TooOldToRead,
+    FailureKind::Panicked,
+    FailureKind::Spawn,
+];
+
+#[test]
+fn a_newer_check_keeps_the_version_and_its_file() {
+    let handle = answering(GOOD, "0.1.0");
+    assert_eq!(handle.found(), (UpdateState::Idle, 0, None));
+    handle.shared.finish(newer("0.2.0", a_file("a.zip")));
+    assert_eq!(
+        handle.found(),
+        (
+            newer_state("0.2.0"),
+            1,
+            Some(found("0.2.0", a_file("a.zip")))
+        )
+    );
+}
+
+#[test]
+fn a_newer_check_with_a_bad_or_too_large_table_keeps_it() {
+    for file in [
+        Err(PayloadError::NotATable),
+        Err(PayloadError::File),
+        Err(PayloadError::Size),
+        Err(PayloadError::Sha256),
+        Ok(Payload::TooLarge),
+    ] {
+        let handle = answering(GOOD, "0.1.0");
+        handle.shared.finish(newer("0.2.0", file.clone()));
+        assert_eq!(
+            handle.found().2,
+            Some(found("0.2.0", file.clone())),
+            "{file:?}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_check_leaves_what_was_kept() {
+    for kind in EVERY_FAILURE {
+        let handle = answering(GOOD, "0.1.0");
+        handle.shared.finish(newer("0.2.0", a_file("a.zip")));
+        handle.shared.finish(Err(kind));
+        assert_eq!(
+            handle.found(),
+            (
+                UpdateState::Failed(kind),
+                2,
+                Some(found("0.2.0", a_file("a.zip")))
+            ),
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn a_verified_up_to_date_clears_it() {
+    let handle = answering(GOOD, "0.1.0");
+    handle.shared.finish(newer("0.2.0", a_file("a.zip")));
+    handle.shared.finish(Ok(Verdict::UpToDate));
+    assert_eq!(handle.found(), (UpdateState::UpToDate, 2, None));
+}
+
+#[test]
+fn a_lower_newer_version_replaces_it() {
+    let handle = answering(GOOD, "0.1.0");
+    handle.shared.finish(newer("0.3.0", a_file("b.zip")));
+    handle.shared.finish(newer("0.2.0", a_file("a.zip")));
+    assert_eq!(
+        handle.found(),
+        (
+            newer_state("0.2.0"),
+            2,
+            Some(found("0.2.0", a_file("a.zip")))
+        )
+    );
+}
+
+#[test]
+fn a_newer_version_without_a_file_replaces_one_with_a_file() {
+    let handle = answering(GOOD, "0.1.0");
+    handle.shared.finish(newer("0.2.0", a_file("a.zip")));
+    handle.shared.finish(newer("0.3.0", Ok(Payload::None)));
+    assert_eq!(handle.found().2, Some(found("0.3.0", Ok(Payload::None))));
+}
+
+/// What a check of the signed fixture from 0.1.0 keeps: 0.1.1 with no file.
+fn the_fixtures_find() -> Found {
+    found("0.1.1", Ok(Payload::None))
+}
+
+#[test]
+fn a_check_that_finds_the_fixture_keeps_it_with_no_file() {
+    let (handle, made) = handle_with(
+        keys(),
+        || {
+            Box::new(Answer {
+                body: GOOD,
+                gate: None,
+            })
+        },
+        spawn_thread,
+    );
+    let woken = snapshots_on_wake(&handle);
+    assert_eq!(handle.check(Trigger::Press, true), Asked::Started);
+    assert_eq!(woken.recv().unwrap(), (UpdateState::Checking, 0));
+    assert_eq!(woken.recv().unwrap().1, 1);
+    assert_eq!(
+        handle.found(),
+        (newer_state("0.1.1"), 1, Some(the_fixtures_find()))
+    );
+    assert_eq!(made.load(Ordering::SeqCst), 1);
+}
+
+/// Fails to connect once `gate` lets it go.
+struct Refuses {
+    gate: Arc<Mutex<Receiver<()>>>,
+}
+
+impl Get for Refuses {
+    fn get(&mut self, _uri: &Uri, _remaining: Duration) -> Result<Reply, FailureKind> {
+        self.gate.lock().unwrap().recv().unwrap();
+        Err(FailureKind::Connect)
+    }
+}
+
+#[test]
+fn a_later_failed_check_leaves_what_the_handle_kept() {
+    let (release, gate) = channel();
+    let gate = Arc::new(Mutex::new(gate));
+    let asked = AtomicUsize::new(0);
+    let (handle, made) = handle_with(
+        keys(),
+        move || -> Box<dyn Get> {
+            if asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                Box::new(Answer {
+                    body: GOOD,
+                    gate: None,
+                })
+            } else {
+                Box::new(Refuses {
+                    gate: Arc::clone(&gate),
+                })
+            }
+        },
+        spawn_thread,
+    );
+    let woken = snapshots_on_wake(&handle);
+    handle.check(Trigger::Press, true);
+    assert_eq!(woken.recv().unwrap(), (UpdateState::Checking, 0));
+    assert_eq!(woken.recv().unwrap().1, 1);
+
+    assert_eq!(handle.check(Trigger::Press, true), Asked::Started);
+    assert_eq!(
+        handle.found(),
+        (UpdateState::Checking, 1, Some(the_fixtures_find()))
+    );
+    release.send(()).unwrap();
+    assert_eq!(woken.recv().unwrap(), (UpdateState::Checking, 1));
+    assert_eq!(woken.recv().unwrap().1, 2);
+    assert_eq!(
+        handle.found(),
+        (
+            UpdateState::Failed(FailureKind::Connect),
+            2,
+            Some(the_fixtures_find())
+        )
+    );
+    assert_eq!(made.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_spawn_failure_leaves_what_was_kept() {
+    let (handle, made) = handle_with(keys(), || Box::new(Panics), cannot_spawn);
+    handle.shared.finish(newer("0.2.0", a_file("a.zip")));
+    assert_eq!(handle.check(Trigger::Press, true), Asked::Started);
+    assert_eq!(
+        handle.found(),
+        (
+            UpdateState::Failed(FailureKind::Spawn),
+            2,
+            Some(found("0.2.0", a_file("a.zip")))
+        )
+    );
+    assert_eq!(made.load(Ordering::SeqCst), 0);
 }
 
 #[test]

@@ -333,24 +333,31 @@ pub enum InstallRetry {
     ByHand,
 }
 
-impl From<Verdict> for UpdateState {
-    fn from(verdict: Verdict) -> Self {
-        match verdict {
-            Verdict::UpToDate => UpdateState::UpToDate,
-            Verdict::Newer { version, released } => UpdateState::Newer { version, released },
-        }
-    }
+/// What the last verified check found: a version above the running one and
+/// what its manifest offers this Mac. In memory only, never written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Found {
+    /// The newer release's version.
+    pub(crate) version: Version,
+    /// Its release date, as written.
+    pub(crate) released: String,
+    /// The macOS table as read, or why it was not.
+    pub(crate) file: Result<manifest::Payload, manifest::PayloadError>,
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 type MakeGet = Box<dyn Fn() -> Box<dyn Get> + Send + Sync>;
 type Spawn = fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
 
-/// The state and how many checks have ended in this run, kept under one
-/// lock so that no reader sees one changed without the other.
+/// The state, how many checks have ended in this run and what the last
+/// verified check found, kept under one lock so that no reader sees one
+/// changed without the others.
 struct Run {
     state: UpdateState,
     finished: u64,
+    /// Set by a verified "newer", cleared by a verified "up to date", left
+    /// by a failed check: a network error does not unsay a found version.
+    found: Option<Found>,
 }
 
 struct Shared {
@@ -366,12 +373,34 @@ struct Shared {
 }
 
 impl Shared {
-    /// Stores a check's final `state` and counts the check as ended, under
-    /// the one lock, then wakes.
-    fn finish(&self, state: UpdateState) {
+    /// Stores a check's final state and what it found, both from `checked`,
+    /// and counts the check as ended, under the one lock, then wakes.
+    fn finish(&self, checked: Result<Verdict, FailureKind>) {
         {
             let mut run = lock(&self.run);
-            run.state = state;
+            run.state = match checked {
+                Ok(Verdict::Newer {
+                    version,
+                    released,
+                    file,
+                }) => {
+                    let state = UpdateState::Newer {
+                        version,
+                        released: released.clone(),
+                    };
+                    run.found = Some(Found {
+                        version,
+                        released,
+                        file,
+                    });
+                    state
+                }
+                Ok(Verdict::UpToDate) => {
+                    run.found = None;
+                    UpdateState::UpToDate
+                }
+                Err(kind) => UpdateState::Failed(kind),
+            };
             run.finished = run.finished.wrapping_add(1);
         }
         self.wake();
@@ -442,7 +471,11 @@ impl UpdateHandle {
             UpdateState::Idle
         };
         let shared = Shared {
-            run: Mutex::new(Run { state, finished: 0 }),
+            run: Mutex::new(Run {
+                state,
+                finished: 0,
+                found: None,
+            }),
             wake: Mutex::new(None),
             keys,
             running: running.to_owned(),
@@ -472,6 +505,15 @@ impl UpdateHandle {
         (run.state.clone(), run.finished)
     }
 
+    /// [`UpdateHandle::snapshot`] with what the last verified check found,
+    /// all three read under one lock. A check that starts or fails leaves
+    /// the found version; only a verified answer replaces or clears it.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by the download's slice"))]
+    pub(crate) fn found(&self) -> (UpdateState, u64, Option<Found>) {
+        let run = lock(&self.shared.run);
+        (run.state.clone(), run.finished, run.found.clone())
+    }
+
     /// Starts one check on a thread of its own and returns at once.
     /// `setting_on` is the user's setting 자동 업데이트 as it stands at this
     /// ask; the handle keeps no copy of it. Does nothing, and says why,
@@ -499,14 +541,14 @@ impl UpdateHandle {
         self.shared.wake();
         let shared = Arc::clone(&self.shared);
         let job = Box::new(move || {
-            let state = run_check(&shared);
-            tracing::info!(outcome = outcome(&state), "update check finished");
-            shared.finish(state);
+            let checked = run_check(&shared);
+            tracing::info!(outcome = outcome(&checked), "update check finished");
+            shared.finish(checked);
         });
         if (self.shared.spawn)(job).is_err() {
-            let state = UpdateState::Failed(FailureKind::Spawn);
-            tracing::info!(outcome = outcome(&state), "update check finished");
-            self.shared.finish(state);
+            let checked = Err(FailureKind::Spawn);
+            tracing::info!(outcome = outcome(&checked), "update check finished");
+            self.shared.finish(checked);
         }
         Asked::Started
     }
@@ -529,7 +571,7 @@ impl UpdateHandle {
 }
 
 /// One check on the current thread, a panic in it caught.
-fn run_check(shared: &Shared) -> UpdateState {
+fn run_check(shared: &Shared) -> Result<Verdict, FailureKind> {
     let deadline = Instant::now() + CHECK_BUDGET;
     let checked = panic::catch_unwind(AssertUnwindSafe(|| {
         let mut get = (shared.make_get)();
@@ -541,23 +583,16 @@ fn run_check(shared: &Shared) -> UpdateState {
             &Instant::now,
         )
     }));
-    match checked {
-        Ok(Ok(verdict)) => verdict.into(),
-        Ok(Err(kind)) => UpdateState::Failed(kind),
-        Err(_) => UpdateState::Failed(FailureKind::Panicked),
-    }
+    checked.unwrap_or(Err(FailureKind::Panicked))
 }
 
 /// What the log says of a finished check: the outcome or the kind only,
 /// as a fixed word (the app's log lines format no value's text).
-fn outcome(state: &UpdateState) -> &'static str {
-    match state {
-        UpdateState::Unavailable => "unavailable",
-        UpdateState::Idle => "idle",
-        UpdateState::Checking => "checking",
-        UpdateState::UpToDate => "up to date",
-        UpdateState::Newer { .. } => "newer release",
-        UpdateState::Failed(kind) => match kind {
+fn outcome(checked: &Result<Verdict, FailureKind>) -> &'static str {
+    match checked {
+        Ok(Verdict::UpToDate) => "up to date",
+        Ok(Verdict::Newer { .. }) => "newer release",
+        Err(kind) => match kind {
             FailureKind::Connect => "failed: connect",
             FailureKind::Tls => "failed: tls",
             FailureKind::Timeout => "failed: timeout",
