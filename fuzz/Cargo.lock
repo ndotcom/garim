@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "garim-core"
-version = "0.0.0"
+version = "0.0.5"
 dependencies = [
  "thiserror",
  "tracing",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "garim-fuzz"
-version = "0.0.0"
+version = "0.0.5"
 dependencies = [
  "garim-render",
  "garim-vcam",
@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "garim-render"
-version = "0.0.0"
+version = "0.0.5"
 dependencies = [
  "garim-core",
  "thiserror",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "garim-vcam"
-version = "0.0.0"
+version = "0.0.5"
 dependencies = [
  "block2",
  "dirs",
