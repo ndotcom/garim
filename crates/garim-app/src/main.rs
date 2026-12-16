@@ -211,7 +211,7 @@ fn open_window(
         forced_theme: None,
         start: garim_app::window::StartScreen::Main,
         own_refused: None,
-        install_shown: garim_app::updater::InstallShown::Nothing,
+        install_shown: None,
     };
     // Resolved before `run` takes the strings, in the language the window
     // would have used: the message that says it could not be opened.
@@ -1032,6 +1032,9 @@ mod tests {
         // `io::ErrorKind` (fieldless) of the open panel's waiting thread
         // that could not start; never the picked path.
         ("platform/mod.rs", "kind=?err.kind()", 1),
+        // `Option<bool>`: whether the update directory lies on the
+        // installed bundle's volume; never a path.
+        ("platform/mod.rs", "same_volume=?place.same_volume", 1),
         // `Answer`: fieldless.
         ("platform/linux.rs", "?answer", 1),
         // `Option<bool>` twice.
@@ -1504,13 +1507,14 @@ mod tests {
             );
             let handed = "whole_frame_picture:source.has_whole_frame_picture(),has_segmenter,";
             assert_eq!(body.matches(handed).count(), 1, "{ending:?}: {body}");
-            // The product opens on the main screen in the system's theme:
-            // only the development example sets these otherwise.
+            // The product opens on the main screen in the system's theme,
+            // and its install state follows the checks: only the
+            // development example sets these otherwise.
             for pinned in [
                 "start:garim_app::window::StartScreen::Main,",
                 "forced_theme:None,",
                 "own_refused:None,",
-                "install_shown:garim_app::updater::InstallShown::Nothing,",
+                "install_shown:None,",
             ] {
                 let count = body.matches(pinned).count();
                 assert_eq!(count, 1, "{ending:?}: {pinned}: {body}");

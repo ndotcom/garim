@@ -27,6 +27,9 @@ use std::time::{Duration, Instant};
 use minisign_verify::PublicKey;
 use ureq::http::Uri;
 
+/// What 버전 shows of a found version's install; the window reads the
+/// conditions through these names only.
+pub(crate) use conditions::{Host, Place, shown as state_shown};
 /// The signed file name's rule, for the sweep of the update directory
 /// (`platform`), which takes it as a parameter.
 pub(crate) use manifest::is_file_name as is_update_file_name;
@@ -34,10 +37,6 @@ use manifest::{ReadError, Verdict};
 pub use self_check::{SelfCheck, SelfOff, SelfVerdict, Team};
 pub use version::Version;
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
-)]
 pub(crate) mod conditions;
 #[cfg_attr(
     not(test),
@@ -348,6 +347,40 @@ pub(crate) struct Found {
     pub(crate) file: Result<manifest::Payload, manifest::PayloadError>,
 }
 
+impl Found {
+    /// `None` when the version has a file for this Mac; else why not, as a
+    /// fixed word for the log: never the table's text.
+    pub(crate) fn no_file(&self) -> Option<&'static str> {
+        match self.file {
+            Ok(manifest::Payload::File { .. }) => None,
+            Ok(manifest::Payload::None) => Some("none"),
+            Ok(manifest::Payload::TooLarge) => Some("too large"),
+            Err(_) => Some("malformed"),
+        }
+    }
+
+    /// For the window's tests, which cannot name the manifest's types: a
+    /// find of `version` with a file for this Mac when `file`, else with no
+    /// macOS table.
+    #[cfg(test)]
+    pub(crate) fn scripted(version: Version, file: bool) -> Found {
+        let payload = if file {
+            manifest::Payload::File {
+                file: format!("Garim-{version}-macos-arm64.zip"),
+                size: 7,
+                sha256: "0".repeat(64),
+            }
+        } else {
+            manifest::Payload::None
+        };
+        Found {
+            version,
+            released: "2026-12-31".to_owned(),
+            file: Ok(payload),
+        }
+    }
+}
+
 type Wake = Arc<dyn Fn() + Send + Sync>;
 type MakeGet = Box<dyn Fn() -> Box<dyn Get> + Send + Sync>;
 type Spawn = fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
@@ -514,7 +547,6 @@ impl UpdateHandle {
     /// [`UpdateHandle::snapshot`] with what the last verified check found,
     /// all three read under one lock. A check that starts or fails leaves
     /// the found version; only a verified answer replaces or clears it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by the download's slice"))]
     pub(crate) fn found(&self) -> (UpdateState, u64, Option<Found>) {
         let run = lock(&self.shared.run);
         (run.state.clone(), run.finished, run.found.clone())

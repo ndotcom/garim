@@ -951,8 +951,10 @@ fn main() -> ExitCode {
         access,
         driver,
         updates,
-        // `--install`'s state, set once: nothing here changes it.
-        install_shown: install,
+        // `--install`'s state, planted so that it is shown as given:
+        // nothing here changes it, and these seams carry no found version
+        // the window could compute from.
+        install_shown: Some(install),
         // A development window never restarts itself.
         restart: if runs_as_successor(setup) {
             garim_app::window::RestartSeam::never_as_successor()
