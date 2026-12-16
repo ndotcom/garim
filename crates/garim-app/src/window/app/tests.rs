@@ -6983,10 +6983,9 @@ const ABOUT_KOREAN: [(&str, &str); 7] = [
 
 /// Each of [`ABOUT_KOREAN`]'s messages is drawn on one of the information
 /// screens or in Settings, in English and Korean, and its Korean is
-/// ui-spec 7.1's; 만든이 paints its three addresses. The story's text is
-/// the README's ([`the_story_is_the_readmes_three_paragraphs`]).
+/// ui-spec 7.1's; 만든이 shows and paints its three addresses.
 #[test]
-fn the_info_screens_show_the_story_the_author_and_the_addresses() {
+fn the_info_screens_show_the_author_and_the_addresses() {
     for (system, locale) in [
         (System::Macos, Locale::En),
         (System::Macos, Locale::Ko),
@@ -7079,10 +7078,11 @@ fn the_story_is_the_readmes_three_paragraphs() {
         assert_eq!(paragraphs.len(), 3, "{locale:?}");
         let strings = Strings::for_system(locale, System::Macos);
         let title = strings.label(settings_view::STORY_ID);
-        for facts in [covered_facts(), bare.clone()] {
+        for (facts, warned) in [(covered_facts(), false), (bare.clone(), true)] {
             let warning = window_view(&facts)
                 .bare_output_warning()
                 .map(|message| strings.text(message));
+            assert_eq!(warning.is_some(), warned, "{locale:?}: the warning");
             let tree = sub_tree(&strings, Screen::Story, &facts);
             let texts = body_texts(&tree, warning.as_deref());
             assert_eq!(texts, paragraphs, "{locale:?} warned {}", warning.is_some());
@@ -7146,8 +7146,9 @@ fn the_maker_screen_shows_the_name_the_nickname_the_line_and_three_addresses() {
     }
 }
 
-/// Messages of `about.ftl`, a frozen list: each must be drawn somewhere.
-const TODAYS_ABOUT: [&str; 18] = [
+/// A frozen list of `about.ftl` messages, each of which must be drawn
+/// somewhere.
+const DRAWN_ABOUT: [&str; 18] = [
     "about-author",
     "about-author-name",
     "about-author-line",
@@ -7168,8 +7169,8 @@ const TODAYS_ABOUT: [&str; 18] = [
     "about-copyright",
 ];
 
-/// The texts of today's About that must not change, a frozen list: the
-/// message, its Korean and its English.
+/// A frozen list of messages whose Korean and English must not change:
+/// the message, its Korean and its English.
 const FROZEN_TEXTS: [(&str, &str, &str); 6] = [
     (
         "about-author-line",
@@ -7237,7 +7238,7 @@ fn every_info_tree(system: System, locale: Locale) -> Vec<Tree> {
     trees
 }
 
-/// Each message of [`TODAYS_ABOUT`] is carried by a node of one of the
+/// Each message of [`DRAWN_ABOUT`] is carried by a node of one of the
 /// three screens or of Settings, in some state, in English and Korean, on
 /// every system (the automatic sentence and the line under it only on
 /// macOS, the only system that draws them); the texts that must not
@@ -7256,7 +7257,7 @@ fn every_listed_about_message_is_drawn_on_an_info_screen_or_in_settings() {
             let trees = every_info_tree(system, locale);
             let drawn = |text: &str| trees.iter().any(|tree| showing(tree, text).is_some());
             let strings = Strings::for_system(locale, system);
-            for id in TODAYS_ABOUT {
+            for id in DRAWN_ABOUT {
                 if system != System::Macos && macos_only.contains(&id) {
                     continue;
                 }
