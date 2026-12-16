@@ -147,6 +147,8 @@ fn background_follows_cover_policy_when_model_returns_nothing() {
             // No matte yet: frame 1's input was only built. (Frame 2 may
             // or may not find its own run's matte stored when composed.)
             assert!(picture_alone(&sent, PICTURE_PIXEL), "{n}");
+            // The build takes the waiting input unrun: frame 2 after it.
+            harness.segmenter.wait_built(1);
         } else if n >= 3 {
             assert!(face_covered(&sent), "{n}");
             assert!(filled(&sent, rect(0, 0, 24), PICTURE), "{n}");
@@ -194,6 +196,10 @@ fn background_draws_no_matte_output_when_model_errors_or_times_out() {
         for n in 1..=15 {
             let sent = step(&mut harness, n);
             assert!(no_matte_output(&sent, n, background), "{background:?} {n}");
+            if n == 1 {
+                // The build takes the waiting input unrun: frame 2 after it.
+                harness.segmenter.wait_built(1);
+            }
             if n == 2 {
                 harness.segmenter.wait_held(1);
             }
@@ -296,6 +302,10 @@ fn a_matte_thread_panic_is_a_segmenter_fault() {
     for n in 1..=3 {
         let sent = step(&mut harness, n);
         assert!(!is_neutral(&sent), "{n}");
+        if n == 1 {
+            // The build takes the waiting input unrun: frame 2 after it.
+            harness.segmenter.wait_built(1);
+        }
     }
     harness.segmenter.wait_frame(3);
     let sent = step(&mut harness, 4);
@@ -727,6 +737,10 @@ fn the_status_matches_the_output_without_a_matte() {
         if n >= 2 && released_in_time(n) {
             harness.segmenter.release();
         }
+        if n == 1 {
+            // The build takes the waiting input unrun: frame 2 after it.
+            harness.segmenter.wait_built(1);
+        }
     }
 }
 
@@ -827,6 +841,8 @@ fn background_follows_cover_policy_when_multiclass_model_returns_nothing() {
     assert!(is_neutral(&harness.next()));
     let first = step_after_run(&mut harness, 1);
     assert!(picture_alone(&first, PICTURE_PIXEL), "the build frame");
+    // The build takes the waiting input unrun: frame 2 after it.
+    harness.segmenter.wait_built(1);
     let mut after = 0;
     for n in 2..=30 {
         if n >= 3 {
@@ -934,6 +950,8 @@ fn background_draws_no_matte_output_when_multiclass_model_errors_or_times_out_al
         let sent = step(&mut harness, 1);
         drawn_and_covered(&harness, 1, &sent, background);
         harness.preparation.wait_held(1);
+        // The build takes the waiting input unrun: frame 2 after it.
+        harness.segmenter.wait_built(1);
         // Whether each frame's own send had a usable matte, by number.
         let mut with_matte = [false; 16];
         // Frame 1 builds the landscape segmenter; its runs start at 2.
@@ -1471,6 +1489,11 @@ fn the_first_matte_comes_as_without_a_multiclass_model_and_one_preparation_is_as
         if n != 2 {
             assert_eq!(a.bytes, b.bytes, "{n}");
         }
+        if n == 1 {
+            // The build takes the waiting input unrun: frame 2 after it.
+            with.segmenter.wait_built(1);
+            without.segmenter.wait_built(1);
+        }
     }
     with.preparation.wait_held(1);
     assert_eq!(with.preparation.builds(), 1, "one preparation asked");
@@ -1526,6 +1549,8 @@ fn switch_frames(release: Option<u32>) -> (Option<Sent>, Sent) {
     if release.is_some() {
         harness.preparation.wait_held(1);
     }
+    // The build takes the waiting input unrun: frame 2 after it.
+    harness.segmenter.wait_built(1);
     let mut previous = None;
     for n in 2..=30 {
         // Frame 1's input was only built; from frame 2 on each is run.
@@ -1931,6 +1956,8 @@ fn a_preparation_returning_after_the_stop_is_dropped_while_the_slot_is_open() {
     assert!(is_neutral(&harness.next()));
     step(&mut harness, 1);
     harness.preparation.wait_held(1);
+    // The build takes the waiting input unrun: frame 2 after it.
+    harness.segmenter.wait_built(1);
     harness.deliver(2, 200);
     harness.segmenter.wait_held(1);
     // Stops the loop without releasing the hung run: the slot stays open.
@@ -1999,6 +2026,8 @@ fn the_model_returns_nothing_during_a_preparation_follows_the_cover_policy() {
     let first = step_after_run(&mut harness, 1);
     assert!(picture_alone(&first, PICTURE_PIXEL), "the build frame");
     harness.preparation.wait_held(1);
+    // The build takes the waiting input unrun: frame 2 after it.
+    harness.segmenter.wait_built(1);
     for n in 2..=8 {
         if n >= 3 {
             harness.segmenter.wait_frame(n - 1);

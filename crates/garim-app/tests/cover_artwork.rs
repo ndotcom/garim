@@ -922,7 +922,12 @@ impl FreezeLoop {
             }
             self.harness.detector.release();
         }
-        self.harness.next_composed()
+        let sent = self.harness.next_composed();
+        if self.ordered && n == 1 {
+            // The build takes the waiting input unrun: frame 2 after it.
+            self.harness.segmenter.wait_built(1);
+        }
+        sent
     }
 }
 
