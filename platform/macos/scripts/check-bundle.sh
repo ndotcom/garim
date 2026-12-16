@@ -32,14 +32,24 @@
 #                 executable Garim; LSMinimumSystemVersion a version without
 #                 leading zeros; CFBundleVersion one to three integers
 #                 separated by periods; the host's and each extension's plist
-#                 parse, hold no unexpanded $( and have the same CFBundleVersion;
+#                 parse and hold no unexpanded $(. Each extension's
+#                 CFBundleVersion is one to three integers separated by
+#                 periods, and: in a development bundle the host's; in a
+#                 release bundle (the host's CFBundleVersion is its
+#                 CFBundleShortVersionString) the extension's own version
+#                 with --extension-version, and not compared (a note) without;
 #                 the host's LSApplicationCategoryType is public.app-category.video
 #                 and its NSHumanReadableCopyright not empty; its
 #                 CFBundleIconFile is Garim
-#   version       with --workspace-manifest: CFBundleShortVersionString of the
-#                 host and the extension is the workspace version
-#                 (scripts/workspace-version.sh); with --release also their
-#                 CFBundleVersion
+#   version       with --workspace-manifest: the host's
+#                 CFBundleShortVersionString is the workspace version
+#                 (scripts/workspace-version.sh), with --release also its
+#                 CFBundleVersion. With --extension-version: each extension's
+#                 CFBundleShortVersionString is the extension's own version
+#                 (scripts/extension-version.sh), with --release also its
+#                 CFBundleVersion; without, not compared (a note). An
+#                 extension's strings are never the workspace version's
+#                 business (ADR-0019, amendment of 2026-12-16).
 #   usage         the host's plist's only *UsageDescription key is
 #                 NSCameraUsageDescription, not empty; Contents/Resources
 #                 holds exactly en.lproj and ko.lproj and no InfoPlist.*;
@@ -74,8 +84,10 @@
 #                 marks); only names are read, never a value
 #
 # usage: check-bundle.sh <Garim.app> --manifest <models/MANIFEST.toml>
-#            [--workspace-manifest <Cargo.toml>] [--i18n <the repository's i18n>]
-#            [--release] [--minimum report] [--developer-team required]
+#            [--workspace-manifest <Cargo.toml>] [--extension-version <CameraExtension/VERSION>]
+#            [--i18n <the repository's i18n>] [--release] [--minimum report]
+#            [--developer-team required]
+# --release requires --workspace-manifest and --extension-version.
 # A model's NOTICE is required when the manifest's directory holds <model>/NOTICE.
 #
 # Every rule runs, also when a file cannot be read; each violation is one
@@ -85,7 +97,7 @@
 # The script only reads: it runs nothing of the bundle and changes nothing.
 # Tools: plutil, lipo, otool, od, shasum, find, awk, grep, xattr (macOS and its
 # command-line tools); with --workspace-manifest also workspace-version.sh,
-# and with --i18n usage-string.sh (iconv, tr, head, wc), both beside this
+# with --extension-version extension-version.sh, and with --i18n usage-string.sh (iconv, tr, head, wc), both beside this
 # script. Tests: scripts/tests/check-bundle-test.sh. Written for the bash
 # 3.2 that macOS ships.
 
@@ -140,11 +152,11 @@ BUILD_NUMBER='^[0-9]+(\.[0-9]+){0,2}$'
 scripts=$(cd "$(dirname "$0")" && pwd)
 
 usage() {
-    echo "usage: $0 <Garim.app> --manifest <models/MANIFEST.toml> [--workspace-manifest <Cargo.toml>] [--i18n <dir>] [--release] [--minimum report] [--developer-team required]" >&2
+    echo "usage: $0 <Garim.app> --manifest <models/MANIFEST.toml> [--workspace-manifest <Cargo.toml>] [--extension-version <CameraExtension/VERSION>] [--i18n <dir>] [--release] [--minimum report] [--developer-team required]" >&2
     exit 64
 }
 
-app="" manifest="" workspace_manifest="" i18n="" release=0 minimum_mode=enforce developer_team_required=0
+app="" manifest="" workspace_manifest="" extension_file="" i18n="" release=0 minimum_mode=enforce developer_team_required=0
 while [[ $# -gt 0 ]]; do
     case $1 in
     --manifest)
@@ -155,6 +167,12 @@ while [[ $# -gt 0 ]]; do
     --workspace-manifest)
         [[ $# -ge 2 ]] || usage
         workspace_manifest=$2
+        shift 2
+        ;;
+    # The camera extension's own VERSION file.
+    --extension-version)
+        [[ $# -ge 2 ]] || usage
+        extension_file=$2
         shift 2
         ;;
     # The repository's i18n directory, whose en/macos-extension.ftl holds
@@ -197,10 +215,11 @@ done
 [[ -n $app && -d $app ]] || usage
 [[ -n $manifest && -f $manifest ]] || usage
 [[ -z $workspace_manifest || -f $workspace_manifest ]] || usage
+[[ -z $extension_file || -f $extension_file ]] || usage
 [[ -z $i18n || -d $i18n ]] || usage
 # A release check compares with the workspace version and reports nothing
 # it would otherwise fail on.
-((release == 0)) || [[ -n $workspace_manifest && $minimum_mode == enforce ]] || usage
+((release == 0)) || [[ -n $workspace_manifest && -n $extension_file && $minimum_mode == enforce ]] || usage
 
 contents=$app/Contents
 runtime=$contents/Frameworks/libonnxruntime.dylib
@@ -379,8 +398,15 @@ rule_model_once() {
 # shellcheck disable=SC2317 # called by name through each_with_hash
 model_copy() { [[ $1 == "$2" ]] || fail model-once "$(rel "$1") has the $3 model's SHA-256"; }
 
+# The extension's own version, read once: empty without --extension-version
+# or when the file is refused (rule_version reports that).
+extension_version=""
+if [[ -n $extension_file ]]; then
+    extension_version=$("$scripts/extension-version.sh" "$extension_file" 2>/dev/null) || extension_version=""
+fi
+
 rule_plist() {
-    local minimum version plist xml
+    local minimum version plist xml release_form=0
     if ! plist_parses "$host_plist"; then
         fail plist "Contents/Info.plist is missing or cannot be read"
     fi
@@ -398,6 +424,12 @@ rule_plist() {
     # Garim is the one value HostApp/Info.plist.in writes; macOS would also
     # resolve Garim.icns, but the check pins the template's form.
     [[ $(plist_value "$host_plist" CFBundleIconFile) == Garim ]] || fail plist "CFBundleIconFile is not Garim"
+    # A release bundle (Config/Version.cmake with GARIM_RELEASE ON) is told
+    # by its host: CFBundleVersion is the version string itself.
+    [[ -z $version || $version != "$(plist_value "$host_plist" CFBundleShortVersionString)" ]] || release_form=1
+    if ((release_form)) && [[ -z $extension_file && ${#EXTENSIONS[@]} -gt 0 ]]; then
+        note "plist: the extension's CFBundleVersion is not compared in a release bundle (no --extension-version)"
+    fi
     for plist in "$host_plist" ${EXTENSIONS[@]+"${EXTENSIONS[@]/%//Contents/Info.plist}"}; do
         if ! plist_parses "$plist"; then
             fail plist "$(rel "$plist") is missing or cannot be read"
@@ -409,20 +441,45 @@ rule_plist() {
         if grep -qF '$(' <<<"$xml"; then
             fail plist "$(rel "$plist") holds an unexpanded \$(...)"
         fi
-        [[ $(plist_value "$plist" CFBundleVersion) == "$version" ]] ||
-            fail plist "$(rel "$plist")'s CFBundleVersion differs from the host's ($version)"
+        [[ $plist != "$host_plist" ]] || continue
+        # A build number in every form, also where nothing compares it.
+        [[ $(plist_value "$plist" CFBundleVersion) =~ $BUILD_NUMBER ]] ||
+            fail plist "$(rel "$plist")'s CFBundleVersion '$(plist_value "$plist" CFBundleVersion)' is not one to three integers separated by periods"
+        if ((!release_form)); then
+            [[ $(plist_value "$plist" CFBundleVersion) == "$version" ]] ||
+                fail plist "$(rel "$plist")'s CFBundleVersion differs from the host's ($version)"
+        elif [[ -n $extension_version ]]; then
+            [[ $(plist_value "$plist" CFBundleVersion) == "$extension_version" ]] ||
+                fail plist "$(rel "$plist")'s CFBundleVersion is not the extension's version $extension_version"
+        fi
     done
 }
 
 rule_version() {
-    local want plist
+    rule_version_of_the_host
+    rule_version_of_the_extensions
+}
+rule_version_of_the_host() {
+    local want
     if [[ -z $workspace_manifest ]]; then note "version: not compared with the workspace (no --workspace-manifest)"; return; fi
     if ! want=$("$scripts/workspace-version.sh" "$workspace_manifest" 2>&1); then fail version "$want"; return; fi
-    for plist in "$host_plist" ${EXTENSIONS[@]+"${EXTENSIONS[@]/%//Contents/Info.plist}"}; do
+    [[ $(plist_value "$host_plist" CFBundleShortVersionString) == "$want" ]] ||
+        fail version "$(rel "$host_plist")'s CFBundleShortVersionString '$(plist_value "$host_plist" CFBundleShortVersionString)' is not the workspace version $want"
+    ((release == 0)) || [[ $(plist_value "$host_plist" CFBundleVersion) == "$want" ]] ||
+        fail version "$(rel "$host_plist")'s CFBundleVersion is not the workspace version $want (a release bundle)"
+}
+rule_version_of_the_extensions() {
+    local want plist
+    if [[ -z $extension_file ]]; then
+        note "version: the extension's CFBundleShortVersionString is not compared (no --extension-version)"
+        return
+    fi
+    if ! want=$("$scripts/extension-version.sh" "$extension_file" 2>&1); then fail version "$want"; return; fi
+    for plist in ${EXTENSIONS[@]+"${EXTENSIONS[@]/%//Contents/Info.plist}"}; do
         [[ $(plist_value "$plist" CFBundleShortVersionString) == "$want" ]] ||
-            fail version "$(rel "$plist")'s CFBundleShortVersionString '$(plist_value "$plist" CFBundleShortVersionString)' is not the workspace version $want"
+            fail version "$(rel "$plist")'s CFBundleShortVersionString '$(plist_value "$plist" CFBundleShortVersionString)' is not the extension's version $want"
         ((release == 0)) || [[ $(plist_value "$plist" CFBundleVersion) == "$want" ]] ||
-            fail version "$(rel "$plist")'s CFBundleVersion is not the workspace version $want (a release bundle)"
+            fail version "$(rel "$plist")'s CFBundleVersion is not the extension's version $want (a release bundle)"
     done
 }
 

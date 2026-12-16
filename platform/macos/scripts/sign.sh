@@ -130,7 +130,7 @@ fail() {
 check_bundle() {
     local status=0
     "$root/scripts/check-bundle.sh" "$app" --manifest "$root/../../models/MANIFEST.toml" \
-        --i18n "$root/../../i18n" \
+        --i18n "$root/../../i18n" --extension-version "$root/CameraExtension/VERSION" \
         ${minimum:+--minimum "$minimum"} || status=$?
     case $status in
     0) ;;

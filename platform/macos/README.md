@@ -19,6 +19,7 @@ build for macOS 12.3 and have not been run below 14.
 | Path | What |
 | --- | --- |
 | `CMakeLists.txt`, `Config/Version.cmake` | generates the Xcode project; no `.xcodeproj` is committed |
+| `CameraExtension/VERSION` | the camera extension's own version and the digest of what is built into it (see "The extension's own version") |
 | `CameraExtension/` | the system extension: provider, device, source and sink streams; the `TestPicture` library (the neutral picture, the frame policy, buffer acceptance, the sink rules, and the spike's pictures and block code for the tool's feeder; a static library so XCTest can host it) |
 | `ContainerApp/` | `Garim.app`, a command-line tool in an app bundle; `Feeder.swift` holds the measurement modes |
 | `Tests/` | XCTest for the `TestPicture` library |
@@ -45,7 +46,62 @@ xcrun swift-format lint --strict --recursive .
 
 The build number becomes `CFBundleVersion` of both bundles (default: seconds
 since the epoch), so each signed build is newer than the installed one and
-macOS replaces it.
+macOS replaces it. `Config/Version.cmake` refuses a build number equal to
+the workspace version or to the extension's version: such a development
+bundle, or its extension, would read as a release's.
+
+## The extension's own version
+
+The camera extension carries a version of its own, not the app's
+(ADR-0019 and ADR-0012, amendments of 2026-12-16). macOS replaces an
+installed extension only when the bundle's version identifiers differ from
+the installed copy's; equal, it keeps the installed copy. Each replacement
+ends the running extension, so a release that does not change the
+extension leaves the installed one alone.
+
+`CameraExtension/VERSION` holds exactly two lines:
+
+```
+version = 1.0.0
+inputs = <64 lower-case hex digits>
+```
+
+`inputs` is what `scripts/extension-inputs.sh <repository root>` prints:
+a SHA-256 over every Swift file CMake compiles into the extension, its
+`Info.plist.in` and entitlements, `i18n/en/macos-extension.ftl`,
+`scripts/usage-string.sh`, the parts of `CMakeLists.txt` and
+`scripts/bundle-host.sh` between their `# extension-inputs: begin` and
+`# extension-inputs: end` lines, the lines of `bundle-host.sh` that pick
+the extension's usage text (its `extension_text=` assignment), and the
+deployment target of
+`scripts/release.sh` (which `scripts/build.sh` repeats). Outside the
+marked part of `CMakeLists.txt` the extension's targets (`CameraExtension`,
+`TestPicture`) appear only as a path or in the few mentions the script
+lists, no `CMAKE_XCODE_ATTRIBUTE_` is set, and nowhere is
+`set_source_files_properties` used; whole-line comments are free. The
+digest does not see the toolchain, `Config/Version.cmake`, the lines of
+`CMakeLists.txt` before the marked part, `release.sh`'s other build flags
+or what `sign.sh` changes at signing (the script's header lists them):
+raise the version by hand for those.
+
+When any of these changes, raise `version` (x.y.z, compared field by field
+as numbers) and set `inputs` to the new digest; the version may also be
+raised by hand at any time (for a new toolchain or signature, which the
+digest does not see), and is never lowered or reused.
+`scripts/tests/extension-version-test.sh` fails when the digest is not the
+file's, and, against `GARIM_EXTENSION_BASE` (a git revision, the pull
+request's base in CI, where the test fails without one), when `inputs` changed and
+`version` did not, or `version` went down. `release.sh` refuses to build
+when the digest is not the file's.
+
+| | host short | host `CFBundleVersion` | extension short | extension `CFBundleVersion` |
+| --- | --- | --- | --- | --- |
+| release form (`GARIM_RELEASE` ON, `release.sh`) | workspace version | workspace version | extension's version | extension's version |
+| development form (`build.sh`) | workspace version | build number | extension's version | build number |
+
+`check-bundle.sh --extension-version <VERSION file>` holds the extension's
+strings to that file (`--release` requires it); without it they are not
+compared, and a note says so.
 
 ## The host bundle
 
@@ -420,7 +476,8 @@ while one of its output names is in `--out`. A checksum file is never
 written by hand.
 
 Two builds of one version carry one `CFBundleVersion` and do not replace
-each other on a Mac, so a fix is always a new version.
+each other on a Mac, so a fix is always a new version; a fix of the camera
+extension is a new extension version (see "The extension's own version").
 
 To install an image's app, the installed `/Applications/Garim.app` is
 moved out first, and the new one is copied into the empty place; it is

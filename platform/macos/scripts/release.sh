@@ -274,6 +274,20 @@ cd "$repository"
 check_checkout
 ((unsigned)) || check_ignored
 version=$("$scripts/workspace-version.sh" "$repository/Cargo.toml") || fail "no usable workspace version in Cargo.toml"
+# The camera extension's own version (ADR-0019, amendment of 2026-12-16),
+# and the digest of what is built into it, which must be the one its
+# VERSION file records: a changed input with the version left alone would
+# ship a changed extension that an installed copy of the same version keeps
+# out.
+extension_file=$repository/platform/macos/CameraExtension/VERSION
+extension_version=$("$scripts/extension-version.sh" "$extension_file") ||
+    fail "no usable extension version in platform/macos/CameraExtension/VERSION"
+recorded_inputs=$("$scripts/extension-version.sh" --inputs "$extension_file") ||
+    fail "no usable extension version in platform/macos/CameraExtension/VERSION"
+extension_inputs=$("$scripts/extension-inputs.sh" "$repository") ||
+    fail "the camera extension's inputs could not be read"
+[[ $extension_inputs == "$recorded_inputs" ]] ||
+    fail "the camera extension's inputs changed without its version: see platform/macos/CameraExtension/VERSION"
 head=$(git rev-parse HEAD)
 tagged=$(git rev-parse -q --verify "refs/tags/v$version^{commit}" || true)
 at_tag=0
@@ -412,25 +426,28 @@ if ((!unsigned)); then
 fi
 
 # check_the_bundle <Garim.app>: check-bundle.sh, with the repository's i18n
-# directory (the extension's usage text is the fluent text), with
-# --developer-team required when signed and with --release at the tag.
-# Off the tag the plain check only notes a missing page or SOURCE.txt and
-# does not compare CFBundleVersion with the version, so this does.
+# directory (the extension's usage text is the fluent text) and the
+# extension's VERSION file, with --developer-team required when signed and
+# with --release at the tag. Off the tag the plain check only notes a
+# missing page or SOURCE.txt and does not compare the host's
+# CFBundleVersion with the version, so this does, and the extension's with
+# the extension's version.
 check_the_bundle() {
     local licenses=$1/Contents/Resources/licenses plist
     "$scripts/check-bundle.sh" "$1" --manifest "$repository/models/MANIFEST.toml" \
         --workspace-manifest "$repository/Cargo.toml" --i18n "$repository/i18n" \
-        ${team_check[@]+"${team_check[@]}"} ${release_check[@]+"${release_check[@]}"}
+        --extension-version "$extension_file" ${team_check[@]+"${team_check[@]}"} ${release_check[@]+"${release_check[@]}"}
     ((!at_tag)) || return 0
     [[ -f $licenses/THIRD_PARTY_LICENSES.html && -s $licenses/THIRD_PARTY_LICENSES.html ]] ||
         fail "the bundle carries no licence page (Contents/Resources/licenses/THIRD_PARTY_LICENSES.html)"
     [[ -f $licenses/SOURCE.txt && -s $licenses/SOURCE.txt ]] ||
         fail "the bundle does not say where its source is (Contents/Resources/licenses/SOURCE.txt)"
-    for plist in "$1/Contents/Info.plist" \
-        "$1/Contents/Library/SystemExtensions/me.netwalk.garim.camera-extension.systemextension/Contents/Info.plist"; do
-        [[ $(plutil -extract CFBundleVersion raw -o - "$plist" 2>/dev/null) == "$version" ]] ||
-            fail "${plist#"$1/"}'s CFBundleVersion is not $version"
-    done
+    plist=$1/Contents/Info.plist
+    [[ $(plutil -extract CFBundleVersion raw -o - "$plist" 2>/dev/null) == "$version" ]] ||
+        fail "${plist#"$1/"}'s CFBundleVersion is not $version"
+    plist=$1/Contents/Library/SystemExtensions/me.netwalk.garim.camera-extension.systemextension/Contents/Info.plist
+    [[ $(plutil -extract CFBundleVersion raw -o - "$plist" 2>/dev/null) == "$extension_version" ]] ||
+        fail "${plist#"$1/"}'s CFBundleVersion is not $extension_version"
 }
 
 # make_update_file: the update file of ADR-0029, $work/$zip_name, a zip of

@@ -4,16 +4,19 @@
 # Tests for release.sh on fixture repositories, with stand-ins only.
 #
 # Each fixture repository holds a Cargo.toml at its version, a
-# models/MANIFEST.toml, a scripts/fetch_onnxruntime.py, and real copies of
-# release.sh, notarize.sh, make-dmg.sh, lib-identity.sh, workspace-version.sh
-# and fetch-licence-page.sh, beside recording stand-ins for sign.sh and
+# models/MANIFEST.toml, a scripts/fetch_onnxruntime.py, a small camera
+# extension tree (the inputs extension-inputs.sh reads, and a VERSION file
+# at 1.0.0 with their digest), and real copies of release.sh, notarize.sh,
+# make-dmg.sh, lib-identity.sh, workspace-version.sh, extension-version.sh,
+# extension-inputs.sh and fetch-licence-page.sh, beside recording stand-ins for sign.sh and
 # check-bundle.sh (two repositories have the real check-bundle.sh instead).
 # It is committed and tagged as the case needs.
 #
 # First on PATH are stand-ins for security, codesign, xcrun, spctl, hdiutil
 # (an image is a tar of the -srcfolder; attaching unpacks it), cargo,
 # python3, cmake, xcodebuild (which copies a small fixture Garim.app that
-# the real check-bundle.sh accepts, gives it the workspace version, and
+# the real check-bundle.sh accepts, gives the host the workspace version and
+# the extension the version of the repository's VERSION file, and
 # writes the licence page and SOURCE.txt from cmake's arguments) and gh
 # (one run whose artifact is a fixture page). Every stand-in records its arguments
 # with printf %q. HOME is a fixture directory that holds the profiles.
@@ -97,6 +100,9 @@ plutil -insert CFBundleIconFile -string Garim "$contents/Info.plist"
 mkdir -p "$contents/Resources"
 echo 'not an icon: a fixture for release-test.sh' >"$contents/Resources/Garim.icns"
 write_plist "$ext/Contents/Info.plist" "$extension_name" "$extension_name"
+# The extension's own version, the fixture repositories' VERSION file's.
+plutil -replace CFBundleShortVersionString -string 1.0.0 "$ext/Contents/Info.plist"
+plutil -replace CFBundleVersion -string 1.0.0 "$ext/Contents/Info.plist"
 plutil -insert NSSystemExtensionUsageDescription -string 'Fixture extension text.' "$ext/Contents/Info.plist"
 cp "$bin/main" "$contents/MacOS/Garim"
 cp "$bin/main" "$ext/Contents/MacOS/$extension_name"
@@ -195,10 +201,12 @@ stub cmake '[[ ${STUB_FAILS:-} != cmake ]] || exit 1
 for ((i = 1; i < $#; i++)); do [[ ${!i} != -B ]] || { j=$((i + 1)); build=${!j}; }; done
 mkdir -p "$build"
 printf "%s\n" "$@" >"$build/cmake-args"'
-# The xcodebuild stand-in copies the fixture bundle, gives both plists the
-# workspace version of the repository cmake was pointed at (CFBundleVersion
-# $STUB_BUILD_NUMBER when set), and writes the page and SOURCE.txt cmake
-# was given.
+# The xcodebuild stand-in copies the fixture bundle, gives the host's plist
+# the workspace version of the repository cmake was pointed at and the
+# extension's the version of its VERSION file (as Config/Version.cmake does
+# with GARIM_RELEASE ON; the workspace version instead when
+# $STUB_EXTENSION_AS_HOST is set; CFBundleVersion $STUB_BUILD_NUMBER when
+# set), and writes the page and SOURCE.txt cmake was given.
 stub xcodebuild 'while [[ $# -gt 0 ]]; do [[ $1 != -project ]] || project=$2; shift; done
 build=$(dirname "$project")
 app=$build/HostBundle/Garim.app
@@ -209,9 +217,13 @@ page=$(sed -n "s/^-DGARIM_THIRD_PARTY_LICENCES=//p" "$build/cmake-args")
 source=$(sed -n "s/^-DGARIM_SOURCE=//p" "$build/cmake-args")
 macos=$(grep -A1 "^-S$" "$build/cmake-args" | tail -1)
 version=$("$macos/scripts/workspace-version.sh" "$macos/../../Cargo.toml")
-for plist in "$app/Contents/Info.plist" "$app/Contents/Library/SystemExtensions/"*/Contents/Info.plist; do
-    plutil -replace CFBundleShortVersionString -string "$version" "$plist"
-    plutil -replace CFBundleVersion -string "${STUB_BUILD_NUMBER:-$version}" "$plist"
+extension_version=$("$macos/scripts/extension-version.sh" "$macos/CameraExtension/VERSION")
+[[ -z ${STUB_EXTENSION_AS_HOST:-} ]] || extension_version=$version
+plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "${STUB_BUILD_NUMBER:-$version}" "$app/Contents/Info.plist"
+for plist in "$app/Contents/Library/SystemExtensions/"*/Contents/Info.plist; do
+    plutil -replace CFBundleShortVersionString -string "$extension_version" "$plist"
+    plutil -replace CFBundleVersion -string "${STUB_BUILD_NUMBER:-$extension_version}" "$plist"
 done
 [[ -n ${STUB_NO_PAGE:-} ]] || cp "$page" "$licenses/THIRD_PARTY_LICENSES.html"
 [[ -n ${STUB_NO_SOURCE:-} ]] || printf "%s\n" "$source" >"$licenses/SOURCE.txt"'
@@ -263,7 +275,29 @@ n=$(($(grep -c "^entry $label " "$STUB_SIDE") + 1))
 form=$(plutil -extract GarimDeveloperTeam xml1 -o - "$bundle/Contents/Info.plist" 2>/dev/null | tr "\n" "|")
 echo "entry $label $n: ${form:-none}" >>"$STUB_SIDE"'
 
+# extension_tree <repository>: the inputs extension-inputs.sh reads (a
+# fixture CMakeLists.txt, two Swift files and the rest), except release.sh
+# and the fluent file, which make_repo writes, and usage-string.sh where the
+# real one was copied in.
+extension_tree() {
+    local m=$1/platform/macos
+    mkdir -p "$m/CameraExtension"
+    printf '%s\n' 'include(Config/Version.cmake)' '# extension-inputs: begin' \
+        'add_library(TestPicture STATIC' '  CameraExtension/Library.swift)' \
+        'add_executable(CameraExtension' '  CameraExtension/main.swift)' '# extension-inputs: end' \
+        'add_dependencies(Garim CameraExtension)' >"$m/CMakeLists.txt"
+    echo 'let library = 1' >"$m/CameraExtension/Library.swift"
+    echo 'let provider = 1' >"$m/CameraExtension/main.swift"
+    echo '<plist/>' >"$m/CameraExtension/Info.plist.in"
+    echo '<plist/>' >"$m/CameraExtension/CameraExtension.entitlements"
+    printf '%s\n' '#!/usr/bin/env bash' 'extension_text=$(usage-string.sh --message extension-usage-description)' \
+        '# extension-inputs: begin' 'plutil -replace X' '# extension-inputs: end' >"$m/scripts/bundle-host.sh"
+    printf '%s\n' "cmake \\" '    -DCMAKE_OSX_DEPLOYMENT_TARGET=12.3' >"$m/scripts/build.sh"
+    [[ -e $m/scripts/usage-string.sh ]] || echo '# fixture' >"$m/scripts/usage-string.sh"
+}
+
 # make_repo <dir> <version> <tag: at | annotated | before | other | none> <check: stub | real>
+#           [stale: a Swift file changed after the VERSION file was written]
 make_repo() {
     local repo=$1 macos=$1/platform/macos/scripts
     mkdir -p "$macos" "$repo/models" "$repo/scripts"
@@ -275,7 +309,8 @@ make_repo() {
     echo 'extension-usage-description = Fixture extension text.' >"$repo/i18n/en/macos-extension.ftl"
     echo '# fixture' >"$repo/scripts/fetch_onnxruntime.py"
     cp "$scripts/release.sh" "$scripts/notarize.sh" "$scripts/make-dmg.sh" "$scripts/lib-identity.sh" \
-        "$scripts/lib-update-entry.sh" "$scripts/workspace-version.sh" "$scripts/fetch-licence-page.sh" "$macos/"
+        "$scripts/lib-update-entry.sh" "$scripts/workspace-version.sh" "$scripts/fetch-licence-page.sh" \
+        "$scripts/extension-version.sh" "$scripts/extension-inputs.sh" "$macos/"
     # sign.sh records the bundle's GarimDeveloperTeam entry; it can replace
     # the entry with another team, or give a file of the app an attribute.
     # The leading --host and --keychain <file> are recorded and then passed
@@ -302,6 +337,10 @@ echo \"page: \$(grep -o 'the tag run page' \"\$1/Contents/Resources/licenses/THI
 [[ -z \${STUB_SIGNAL_ON:-} || \$1 != *\"\$STUB_SIGNAL_ON\"* ]] || kill \"-\$STUB_SIGNAL\" \$PPID
 [[ -z \${STUB_CHECK_FAILS_ON:-} || \$1 != *\"\$STUB_CHECK_FAILS_ON\"* ]]" "$macos/check-bundle.sh"
     fi
+    extension_tree "$repo"
+    printf 'version = 1.0.0\ninputs = %s\n' "$("$macos/extension-inputs.sh" "$repo")" \
+        >"$repo/platform/macos/CameraExtension/VERSION"
+    [[ ${5:-} != stale ]] || echo 'let more = 2' >>"$repo/platform/macos/CameraExtension/main.swift"
     git -C "$repo" init -q
     git -C "$repo" add -A
     commit "$repo"
@@ -323,15 +362,21 @@ make_repo "$tmp/repo-zero" 0.0.0 none stub
 make_repo "$tmp/repo-real" 0.1.0 before real
 make_repo "$tmp/repo-real-at" 0.1.0 at real
 make_repo "$tmp/repo-annotated" 0.1.0 annotated stub
+make_repo "$tmp/repo-stale-at" 0.1.0 at stub stale
+make_repo "$tmp/repo-stale-before" 0.1.0 before stub stale
 # A git that fails `status` and is the real one otherwise.
 real_git=$(command -v git)
 mkdir "$tmp/failing-git"
 printf '#!/bin/bash\nfor a; do [[ $a != status ]] || { echo "git: fixture failure" >&2; exit 128; }; done\nexec "%s" "$@"\n' \
     "$real_git" >"$tmp/failing-git/git"
 chmod +x "$tmp/failing-git/git"
-# A shasum that always fails.
+# A shasum that fails on what release.sh hashes itself (a file on its
+# standard input). extension-inputs.sh, which pipes its stream into it at
+# step 1, is handed to the real one, so that the run reaches the step it
+# names.
 mkdir "$tmp/failing-shasum"
-printf '#!/bin/bash\necho "shasum: fixture failure" >&2\nexit 1\n' >"$tmp/failing-shasum/shasum"
+printf '#!/bin/bash\n[[ ! -p /dev/stdin ]] || exec "%s" "$@"\necho "shasum: fixture failure" >&2\nexit 1\n' \
+    "$(command -v shasum)" >"$tmp/failing-shasum/shasum"
 chmod +x "$tmp/failing-shasum/shasum"
 
 # run_release <case> <repo> [arguments...]: release.sh with the stand-ins and
@@ -371,7 +416,7 @@ run_release() {
         STUB_SIGNAL="${STUB_SIGNAL:-TERM}" STUB_SIGNAL_AT_ATTACH="${STUB_SIGNAL_AT_ATTACH:-}" \
         STUB_IGNORE_TERM="${STUB_IGNORE_TERM:-}" \
         STUB_NOTARY_STATUS="${STUB_NOTARY_STATUS:-}" STUB_FAILS="${STUB_FAILS:-}" \
-        STUB_BUILD_NUMBER="${STUB_BUILD_NUMBER:-}" STUB_APPEAR="${STUB_APPEAR:-}" GH_PAGE="$gh_page" \
+        STUB_BUILD_NUMBER="${STUB_BUILD_NUMBER:-}" STUB_EXTENSION_AS_HOST="${STUB_EXTENSION_AS_HOST:-}" STUB_APPEAR="${STUB_APPEAR:-}" GH_PAGE="$gh_page" \
         STUB_REWRITE_TEAM="${STUB_REWRITE_TEAM:-}" STUB_XATTR="${STUB_XATTR:-}" STUB_MV_AT="${STUB_MV_AT:-}" \
         STUB_REQUIREMENT_FAILS_ON="${STUB_REQUIREMENT_FAILS_ON:-}" STUB_MV_ACTION="${STUB_MV_ACTION:-}" \
         ${extra_env[@]+"${extra_env[@]}"} ${runner[@]+"${runner[@]}"} \
@@ -939,6 +984,13 @@ ok=0
     left_clean && ok=1
 report an_unsigned_image_off_the_tag_with_another_build_number_fails $ok "status $status"
 
+STUB_EXTENSION_AS_HOST=1 run_release extension-as-host "$tmp/repo-before" "${unsigned[@]}"
+ok=0
+[[ $status == 1 &&
+    $output == *"me.netwalk.garim.camera-extension.systemextension/Contents/Info.plist's CFBundleVersion is not 1.0.0"* &&
+    $output != *"Contents/Info.plist's CFBundleVersion is not 0.1.0"* && -z $(ls -A "$out_dir") ]] && left_clean && ok=1
+report an_unsigned_image_off_the_tag_whose_extension_carries_the_workspace_version_fails $ok "status $status"
+
 run_release zero "$tmp/repo-zero" "${unsigned[@]}"
 head=$(git -C "$tmp/repo-zero" rev-parse HEAD)
 ok=0
@@ -956,7 +1008,8 @@ if [[ $status == 0 ]]; then
     cp -R "$fixture_app" "$commit_app"
     cp "$page" "$commit_app/Contents/Resources/licenses/"
     printf '%s %s\n' "$url" "$(git -C "$tmp/repo-real" rev-parse HEAD)" >"$commit_app/Contents/Resources/licenses/SOURCE.txt"
-    check=(--manifest "$tmp/repo-real/models/MANIFEST.toml" --workspace-manifest "$tmp/repo-real/Cargo.toml")
+    check=(--manifest "$tmp/repo-real/models/MANIFEST.toml" --workspace-manifest "$tmp/repo-real/Cargo.toml"
+        --extension-version "$tmp/repo-real/platform/macos/CameraExtension/VERSION")
     plain=0 release=0
     "$scripts/check-bundle.sh" "$commit_app" "${check[@]}" >/dev/null 2>&1 || plain=$?
     release_out=$("$scripts/check-bundle.sh" "$commit_app" "${check[@]}" --release 2>&1) || release=$?
@@ -1001,6 +1054,11 @@ refused a_failing_git_status_is_refused 1 "git status failed" "$tmp/repo" "${sig
 extra_path=""
 refused no_tag_at_head_is_refused 1 "HEAD is not the commit of the tag v0.1.0" "$tmp/repo-before" "${signed[@]}"
 refused a_tag_other_than_the_version_is_refused 1 "HEAD is not the commit of the tag v0.1.0" "$tmp/repo-other" "${signed[@]}"
+stale="the camera extension's inputs changed without its version: see platform/macos/CameraExtension/VERSION"
+refused a_stale_extension_version_is_refused_signed 1 "$stale" "$tmp/repo-stale-at" "${signed[@]}"
+refused a_stale_extension_version_is_refused_unsigned_at_the_tag 1 "$stale" "$tmp/repo-stale-at" "${unsigned[@]}"
+refused a_stale_extension_version_is_refused_unsigned_off_the_tag 1 "$stale" "$tmp/repo-stale-before" \
+    "${unsigned[@]}"
 refused version_0_0_0_is_refused_when_signing 1 "version 0.0.0 is not released" "$tmp/repo-zero" "${signed[@]}"
 refused a_release_takes_no_licence_page_option 64 "--third-party-licences is for --unsigned" "$tmp/repo" \
     "${signed[@]}" --third-party-licences "$page"
