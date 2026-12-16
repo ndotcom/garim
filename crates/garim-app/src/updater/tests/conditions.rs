@@ -8,7 +8,9 @@ use std::time::Duration;
 use garim_vcam::ReaderCount;
 
 use crate::keeper::Phase;
-use crate::updater::conditions::{Asked, Blocked, Place, Snapshot, standing};
+use crate::updater::conditions::{Asked, Blocked, Host, Place, Snapshot, lasting, shown, standing};
+use crate::updater::manifest::{Payload, PayloadError};
+use crate::updater::{Found, InstallNotHere, InstallShown, SelfOff, SelfVerdict, Team, Version};
 use crate::view_model::loop_alive;
 
 const FRESH_FOR: Duration = Duration::from_secs(6);
@@ -96,8 +98,20 @@ fn a_setting_that_is_off_blocks_only_the_unattended() {
 }
 
 #[test]
-fn no_extension_blocks_only_the_unattended() {
-    blocks_only_the_unattended(|s| s.extension_on = false, Blocked::NoExtension);
+fn no_extension_blocks_both() {
+    blocks_both(|s| s.extension_on = false, Blocked::NoExtension);
+}
+
+/// ADR-0029's amendment of 2026-12-15, item 1: a press needs a
+/// switched-on extension too.
+#[test]
+fn a_press_without_a_switched_on_extension_is_blocked() {
+    let mut snapshot = holding();
+    snapshot.extension_on = false;
+    assert_eq!(
+        standing(Asked::Pressed, &snapshot),
+        Err(Blocked::NoExtension)
+    );
 }
 
 #[test]
@@ -129,15 +143,16 @@ fn no_verified_zip_blocks_both() {
 }
 
 /// Without a switched-on extension the macOS watch answers an unknown
-/// count, so a press is refused by the count, not by the extension.
+/// count; the extension, asked before the count, is the reason reported to
+/// both.
 #[test]
-fn a_press_without_an_extension_is_refused_by_the_unknown_count_it_comes_with() {
+fn a_press_without_an_extension_is_refused_by_the_extension_before_its_unknown_count() {
     let mut snapshot = holding();
     snapshot.extension_on = false;
     snapshot.readers = (ReaderCount::Unknown, Some(Duration::ZERO));
     assert_eq!(
         both(&snapshot),
-        (Err(Blocked::NoExtension), Err(Blocked::Readers))
+        (Err(Blocked::NoExtension), Err(Blocked::NoExtension))
     );
 }
 
@@ -199,12 +214,12 @@ fn the_first_failing_condition_is_the_one_reported() {
     snapshot.extension_on = false;
     assert_eq!(
         both(&snapshot),
-        (Err(Blocked::NoExtension), Err(Blocked::Setup))
+        (Err(Blocked::NoExtension), Err(Blocked::NoExtension))
     );
     snapshot.setting_on = false;
     assert_eq!(
         both(&snapshot),
-        (Err(Blocked::SettingOff), Err(Blocked::Setup))
+        (Err(Blocked::SettingOff), Err(Blocked::NoExtension))
     );
     snapshot.place.writable = false;
     snapshot.place.same_volume = None;
@@ -238,7 +253,7 @@ fn table(s: &Snapshot) -> [(bool, Blocked, bool); 12] {
         ),
         (s.place.writable, Blocked::NotWritable, true),
         (s.setting_on, Blocked::SettingOff, false),
-        (s.extension_on, Blocked::NoExtension, false),
+        (s.extension_on, Blocked::NoExtension, true),
         (s.setup_at_rest, Blocked::Setup, true),
         (s.no_loop, Blocked::Loop, true),
         (count_ok, Blocked::Readers, true),
@@ -297,8 +312,8 @@ fn every_combination_gives_the_first_failing_row_of_the_table() {
         }
     }
     // Unattended: one combination of the ten bits, two counts, one
-    // volume; pressed: three free bits (setting, extension, window) too.
-    assert_eq!(passed, 2 + 2 * 8);
+    // volume; pressed: two free bits (setting, window) too.
+    assert_eq!(passed, 2 + 2 * 4);
 }
 
 /// The caller's `no_loop` is `!loop_alive(phase)`: only the idle phase has
@@ -312,5 +327,330 @@ fn only_the_idle_phase_is_no_loop() {
         (Phase::Stopping, false),
     ] {
         assert_eq!(!loop_alive(phase), no_loop, "{phase:?}");
+    }
+}
+
+/// Every place: in Applications or not, each volume answer, writable or not.
+fn every_place() -> Vec<Place> {
+    let mut places = Vec::new();
+    for in_applications in [true, false] {
+        for same_volume in [Some(true), Some(false), None] {
+            for writable in [true, false] {
+                places.push(Place {
+                    in_applications,
+                    same_volume,
+                    writable,
+                });
+            }
+        }
+    }
+    places
+}
+
+#[test]
+fn lasting_is_the_first_five_rows_of_standing() {
+    for offered in [true, false] {
+        for passed in [true, false] {
+            for place in every_place() {
+                let mut snapshot = holding();
+                snapshot.offered = offered;
+                snapshot.passed = passed;
+                snapshot.place = place;
+                let lasts = lasting(offered, passed, Some(&place));
+                assert_eq!(both(&snapshot), (lasts, lasts), "{snapshot:?}");
+            }
+        }
+    }
+}
+
+/// `Ok` without a place says only that the first two rows held.
+#[test]
+fn lasting_without_a_place_asks_only_the_first_two_rows() {
+    assert_eq!(lasting(true, true, None), Ok(()));
+    assert_eq!(lasting(true, false, None), Err(Blocked::NotPassed));
+    for passed in [true, false] {
+        assert_eq!(lasting(false, passed, None), Err(Blocked::NotOffered));
+    }
+}
+
+fn version(text: &str) -> Version {
+    Version::parse(text).unwrap()
+}
+
+/// A verified find of `text` with `file` as the macOS table.
+fn find_with(text: &str, file: Result<Payload, PayloadError>) -> Found {
+    Found {
+        version: version(text),
+        released: "2026-12-08".to_owned(),
+        file,
+    }
+}
+
+/// A verified find of `text` with a file for this Mac.
+fn find(text: &str) -> Found {
+    find_with(
+        text,
+        Ok(Payload::File {
+            file: "Garim.zip".to_owned(),
+            size: 7,
+            sha256: "0".repeat(64),
+        }),
+    )
+}
+
+fn passed() -> SelfVerdict {
+    SelfVerdict::Passed {
+        team: Team::parse("ABCDE12345").unwrap(),
+    }
+}
+
+fn failed() -> SelfVerdict {
+    SelfVerdict::Off(SelfOff::Bundle(1))
+}
+
+/// A place in Applications on the bundle's volume, writable or not.
+fn place(same_volume: Option<bool>, writable: bool) -> Place {
+    Place {
+        in_applications: true,
+        same_volume,
+        writable,
+    }
+}
+
+/// What a Mac offered updates shows of 0.2.0 with a passed check at start.
+fn shown_here(place: Option<&Place>) -> InstallShown {
+    shown(Some(&find("0.2.0")), Host::MacOffered, &passed(), place)
+}
+
+#[test]
+fn nothing_found_shows_nothing() {
+    for host in [Host::Other, Host::MacNotOffered, Host::MacOffered] {
+        for verdict in [SelfVerdict::Pending, passed(), failed()] {
+            let other = place(Some(false), true);
+            for place in [None, Some(&other)] {
+                assert_eq!(
+                    shown(None, host, &verdict, place),
+                    InstallShown::Nothing,
+                    "{host:?} {verdict:?} {place:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn another_system_shows_no_install_state() {
+    let other = place(Some(false), false);
+    for verdict in [SelfVerdict::Pending, passed(), failed()] {
+        for place in [None, Some(&other)] {
+            assert_eq!(
+                shown(Some(&find("0.2.0")), Host::Other, &verdict, place),
+                InstallShown::Nothing
+            );
+        }
+    }
+}
+
+#[test]
+fn a_found_version_without_a_file_shows_nothing() {
+    let other = place(Some(false), false);
+    for file in [
+        Ok(Payload::None),
+        Ok(Payload::TooLarge),
+        Err(PayloadError::Size),
+    ] {
+        let found = find_with("0.2.0", file);
+        for host in [Host::MacNotOffered, Host::MacOffered] {
+            for verdict in [passed(), failed()] {
+                assert_eq!(
+                    shown(Some(&found), host, &verdict, Some(&other)),
+                    InstallShown::Nothing,
+                    "{found:?} {host:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_intel_mac_with_a_found_version_is_not_this_mac() {
+    let other = place(Some(false), false);
+    for verdict in [passed(), failed()] {
+        for place in [None, Some(&other)] {
+            assert_eq!(
+                shown(Some(&find("0.2.0")), Host::MacNotOffered, &verdict, place),
+                InstallShown::NotHere(InstallNotHere::NotThisMac, version("0.2.0"))
+            );
+        }
+    }
+}
+
+#[test]
+fn an_intel_mac_names_not_this_mac_while_the_check_at_start_is_pending() {
+    assert_eq!(
+        shown(
+            Some(&find("0.2.0")),
+            Host::MacNotOffered,
+            &SelfVerdict::Pending,
+            None
+        ),
+        InstallShown::NotHere(InstallNotHere::NotThisMac, version("0.2.0"))
+    );
+}
+
+#[test]
+fn a_pending_check_at_start_shows_nothing() {
+    let other = place(Some(false), false);
+    for place in [None, Some(&other)] {
+        assert_eq!(
+            shown(
+                Some(&find("0.2.0")),
+                Host::MacOffered,
+                &SelfVerdict::Pending,
+                place
+            ),
+            InstallShown::Nothing
+        );
+    }
+}
+
+#[test]
+fn a_known_failed_check_at_start_names_not_this_copy_before_the_place_is_read() {
+    let not_this_copy = InstallShown::NotHere(InstallNotHere::NotThisCopy, version("0.2.0"));
+    assert_eq!(
+        shown(Some(&find("0.2.0")), Host::MacOffered, &failed(), None),
+        not_this_copy
+    );
+    for place in every_place() {
+        assert_eq!(
+            shown(
+                Some(&find("0.2.0")),
+                Host::MacOffered,
+                &failed(),
+                Some(&place)
+            ),
+            not_this_copy,
+            "{place:?}"
+        );
+    }
+}
+
+#[test]
+fn a_place_not_read_shows_nothing() {
+    assert_eq!(shown_here(None), InstallShown::Nothing);
+}
+
+#[test]
+fn another_volume_names_cannot_change() {
+    for writable in [true, false] {
+        assert_eq!(
+            shown_here(Some(&place(Some(false), writable))),
+            InstallShown::NotHere(InstallNotHere::CannotChange, version("0.2.0"))
+        );
+    }
+}
+
+#[test]
+fn an_unread_volume_names_no_reason() {
+    assert_eq!(shown_here(Some(&place(None, true))), InstallShown::Nothing);
+}
+
+/// Whether the system's answer about writing can be trusted in the signed
+/// host is not known, so "not writable" alone names no reason.
+#[test]
+fn not_writable_names_no_reason_until_it_is_measured() {
+    for volume in [Some(true), None] {
+        assert_eq!(
+            shown_here(Some(&place(volume, false))),
+            InstallShown::Nothing,
+            "{volume:?}"
+        );
+    }
+}
+
+/// The outside-Applications reason promises an install once Garim is
+/// moved, which this slice cannot honour.
+#[test]
+fn not_in_applications_names_no_place_reason_in_this_slice() {
+    let outside: Vec<Place> = every_place()
+        .into_iter()
+        .filter(|place| !place.in_applications)
+        .collect();
+    assert_eq!(outside.len(), 6);
+    for place in outside {
+        assert_eq!(shown_here(Some(&place)), InstallShown::Nothing, "{place:?}");
+    }
+}
+
+/// The two inputs whose outcome is withheld here: a place where every
+/// lasting condition holds (it would be an offer or "camera off") and one
+/// outside Applications.
+#[test]
+fn what_would_be_offered_is_nothing_in_this_slice() {
+    let holds = place(Some(true), true);
+    assert_eq!(lasting(true, true, Some(&holds)), Ok(()));
+    assert_eq!(shown_here(Some(&holds)), InstallShown::Nothing);
+    let outside = Place {
+        in_applications: false,
+        ..holds
+    };
+    assert_eq!(
+        lasting(true, true, Some(&outside)),
+        Err(Blocked::NotInApplications)
+    );
+    assert_eq!(shown_here(Some(&outside)), InstallShown::Nothing);
+}
+
+#[test]
+fn the_state_names_the_found_version() {
+    let other = place(Some(false), true);
+    for text in ["0.2.0", "1.10.3"] {
+        assert_eq!(
+            shown(Some(&find(text)), Host::MacOffered, &passed(), Some(&other)),
+            InstallShown::NotHere(InstallNotHere::CannotChange, version(text))
+        );
+        assert_eq!(
+            shown(Some(&find(text)), Host::MacOffered, &failed(), None),
+            InstallShown::NotHere(InstallNotHere::NotThisCopy, version(text))
+        );
+        assert_eq!(
+            shown(Some(&find(text)), Host::MacNotOffered, &passed(), None),
+            InstallShown::NotHere(InstallNotHere::NotThisMac, version(text))
+        );
+    }
+}
+
+/// The place's table, cell by cell: what `lasting` answers and what is
+/// shown for the same input, side by side.
+#[test]
+fn every_cell_of_the_place_follows_lasting() {
+    use Blocked::{NotInApplications, NotWritable, OtherVolume};
+    let cannot = InstallShown::NotHere(InstallNotHere::CannotChange, version("0.2.0"));
+    let nothing = InstallShown::Nothing;
+    let cells = [
+        ((true, Some(true), true), Ok(()), nothing),
+        ((true, Some(true), false), Err(NotWritable), nothing),
+        ((true, Some(false), true), Err(OtherVolume), cannot),
+        ((true, Some(false), false), Err(OtherVolume), cannot),
+        ((true, None, true), Err(OtherVolume), nothing),
+        ((true, None, false), Err(OtherVolume), nothing),
+        ((false, Some(true), true), Err(NotInApplications), nothing),
+        ((false, Some(true), false), Err(NotInApplications), nothing),
+        ((false, Some(false), true), Err(NotInApplications), nothing),
+        ((false, Some(false), false), Err(NotInApplications), nothing),
+        ((false, None, true), Err(NotInApplications), nothing),
+        ((false, None, false), Err(NotInApplications), nothing),
+    ];
+    for ((in_applications, same_volume, writable), lasts, state) in cells {
+        let place = Place {
+            in_applications,
+            same_volume,
+            writable,
+        };
+        assert_eq!(
+            (lasting(true, true, Some(&place)), shown_here(Some(&place))),
+            (lasts, state),
+            "{place:?}"
+        );
     }
 }
