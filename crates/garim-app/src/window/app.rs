@@ -126,8 +126,8 @@ use crate::keeper::{
 };
 use crate::own_cover;
 use crate::platform::{
-    self, Address, Frontmost, Launch, LockWatch, NoTray, PickDone, ReopenHook, RestartMarker,
-    SettingsLayout, Settled, SpawnFn, System, TrayLabels,
+    self, Address, Frontmost, Launch, LockWatch, MeasureHidden, NoTray, PickDone, ReopenHook,
+    RestartMarker, SettingsLayout, Settled, SpawnFn, System, TrayLabels,
 };
 use crate::settings::{self, AutoUpdate, FaceLost, UserSettings};
 use crate::source::AccessHandle;
@@ -904,6 +904,37 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             // Last, so the screen is entered with every seam in place, as
             // a user's click would find them.
             app.open_on(&cc.egui_ctx, start);
+            // MEASUREMENT (branch measure/hidden-start, never merged). A
+            // viewport command sent here, outside a pass, waits in the root
+            // viewport's queue for the first pass's output (egui 0.37
+            // `context.rs`: `send_viewport_cmd_to` pushes, only `end_pass`
+            // and `run_logic` take).
+            app.measure.mode = platform::measure_hidden();
+            if app.measure.mode.is_some() {
+                // MEASUREMENT (branch measure/hidden-start, never merged; a
+                // sleep on the main thread is acceptable only here): the
+                // measuring tool's capture can attach only once the process
+                // exists and is listed, so holding the creator delays the
+                // window's first show until the capture runs, without
+                // changing how that show happens.
+                let began = Instant::now();
+                std::thread::sleep(platform::measure_hidden_hold());
+                let held_ms = began.elapsed().as_secs_f64() * 1000.0;
+                tracing::info!(held_ms, "measure: hidden: the creator was held");
+            }
+            match app.measure.mode {
+                Some(MeasureHidden::Clear) => {
+                    let changed = platform::window_alpha(0.0);
+                    tracing::info!(changed, "measure: hidden: the window was made clear");
+                    app.hidden = true;
+                    app.set_window_visible(&cc.egui_ctx, false);
+                }
+                Some(MeasureHidden::Faint(_)) => {
+                    let changed = platform::window_alpha(0.1);
+                    tracing::info!(changed, "measure: hidden: the window was made faint");
+                }
+                Some(MeasureHidden::Delay(_)) | None => {}
+            }
             Ok(Box::new(app))
         }),
     )
@@ -1634,6 +1665,9 @@ struct App {
     /// Dock reopen on macOS (ui-spec 4.3), so Garim takes the system's
     /// reopen event itself ([`platform::on_reopen`]).
     hidden: bool,
+    // MEASUREMENT (branch measure/hidden-start, never merged)
+    /// The measurement start's state; inert with no mode.
+    measure: MeasureState,
     /// A quit is going ahead (the tray's Quit, or a close that went ahead):
     /// the close request it causes must not hide, and nothing shows the
     /// window again.
@@ -1996,6 +2030,8 @@ impl App {
             own_answer: None,
             has_segmenter: false,
             hidden: false,
+            // MEASUREMENT (branch measure/hidden-start, never merged)
+            measure: MeasureState::default(),
             quitting: false,
             exit_wait: EXIT_WAIT,
             ui_ran: false,
@@ -2804,6 +2840,8 @@ impl App {
     fn on_logic(&mut self, ctx: &egui::Context, now: Instant) {
         // First, so "alive, then not shown" is the order within a pass.
         self.keeper.alive(now);
+        // MEASUREMENT (branch measure/hidden-start, never merged)
+        self.measure_logic(ctx, now);
         self.read_updates();
         if self.install_follows {
             self.pass_install();
@@ -3336,6 +3374,12 @@ impl App {
     /// same unseen facts `logic` uses, so the next `logic` may tell it again
     /// (an unchanged view is not passed on) and no poll is skipped.
     fn on_ui(&mut self, ui: &mut Ui, now: (Instant, SystemTime)) {
+        // MEASUREMENT (branch measure/hidden-start, never merged): the first
+        // drawn pass starts the hold of `delay` and `faint`.
+        if let (Some(hold), None) = (self.measure.hold(), self.measure.shown_at) {
+            self.measure.shown_at = Some(now.0);
+            ui.ctx().request_repaint_after(hold);
+        }
         let reported = ui.ctx().input(|input| input.viewport().visible());
         // While launching the window is out of sight and the lock is
         // released: no preview's pass may ask for the camera.
@@ -4139,8 +4183,66 @@ impl App {
     /// for about a fifth of a second. The property is set now;
     /// eframe applies the command after this pass's paint.
     fn set_window_visible(&self, ctx: &egui::Context, visible: bool) {
+        // MEASUREMENT (branch measure/hidden-start, never merged)
+        if visible && self.measure.mode.is_some() {
+            platform::window_alpha(1.0);
+        }
         (self.animate_window)(visible);
         ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
+    }
+
+    // MEASUREMENT (branch measure/hidden-start, never merged)
+    /// A logic pass of a measurement start: the first one is logged; under
+    /// `delay` and `faint` the window is hidden in the first pass at or after
+    /// its first drawn pass plus the hold; passes while hidden are counted.
+    fn measure_logic(&mut self, ctx: &egui::Context, now: Instant) {
+        if self.measure.mode.is_none() {
+            return;
+        }
+        if !self.measure.first_logic_logged {
+            self.measure.first_logic_logged = true;
+            tracing::info!("measure: hidden: first logic pass");
+        }
+        if let (Some(hold), Some(at), false) = (
+            self.measure.hold(),
+            self.measure.shown_at,
+            self.measure.control_hidden,
+        ) {
+            let due = at + hold;
+            if now >= due {
+                self.measure.control_hidden = true;
+                let shown_for_ms = now.duration_since(at).as_secs_f64() * 1000.0;
+                tracing::info!(shown_for_ms, "measure: hidden: control hidden");
+                self.hidden = true;
+                self.set_window_visible(ctx, false);
+            } else {
+                ctx.request_repaint_after(due - now);
+            }
+        }
+        self.count_hidden_passes(now);
+    }
+
+    // MEASUREMENT (branch measure/hidden-start, never merged)
+    /// Logs the wall time of every 50 logic passes while the window is
+    /// hidden.
+    fn count_hidden_passes(&mut self, now: Instant) {
+        let measure = &mut self.measure;
+        if !self.hidden {
+            measure.passes_since = None;
+            return;
+        }
+        let Some(since) = measure.passes_since else {
+            measure.passes_since = Some(now);
+            measure.passes = 0;
+            return;
+        };
+        measure.passes += 1;
+        if measure.passes == 50 {
+            let over_ms = now.duration_since(since).as_secs_f64() * 1000.0;
+            tracing::info!(passes = 50, over_ms, "measure: hidden: logic passes");
+            measure.passes_since = Some(now);
+            measure.passes = 0;
+        }
     }
 
     /// Handles the tray's events in order. A quit that goes ahead ends the
@@ -4842,6 +4944,36 @@ pub(super) fn paint_setup(
         })
         .inner;
     (bar, output)
+}
+
+// MEASUREMENT (branch measure/hidden-start, never merged)
+/// The state of a measurement start ([`platform::measure_hidden`]); with no
+/// mode nothing reads the rest.
+#[derive(Default)]
+struct MeasureState {
+    /// The mode, set by [`run`]'s creator.
+    mode: Option<MeasureHidden>,
+    /// The first logic pass was logged.
+    first_logic_logged: bool,
+    /// The first drawn pass, which starts the hold of `delay` and `faint`.
+    shown_at: Option<Instant>,
+    /// The hold ended and the window was hidden.
+    control_hidden: bool,
+    /// Where the current count of hidden logic passes began.
+    passes_since: Option<Instant>,
+    /// Hidden logic passes since `passes_since`.
+    passes: u32,
+}
+
+// MEASUREMENT (branch measure/hidden-start, never merged)
+impl MeasureState {
+    /// The hold of `delay` and `faint`; `None` otherwise.
+    fn hold(&self) -> Option<Duration> {
+        match self.mode {
+            Some(MeasureHidden::Delay(hold) | MeasureHidden::Faint(hold)) => Some(hold),
+            Some(MeasureHidden::Clear) | None => None,
+        }
+    }
 }
 
 impl eframe::App for App {

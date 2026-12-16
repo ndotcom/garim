@@ -1227,13 +1227,96 @@ pub(crate) fn launch_installed_bundle(
 /// event loop with winit's activation at launch off, so it opens behind;
 /// `None` otherwise and on other systems.
 pub fn event_loop_hook(marker: RestartMarker) -> Option<eframe::EventLoopBuilderHook> {
-    if !marker.successor || marker.activate {
+    // MEASUREMENT (branch measure/hidden-start, never merged): a measurement
+    // start always gets the `back` hook, whatever the marker says.
+    let measuring = measure_hidden().is_some();
+    if !measuring && (!marker.successor || marker.activate) {
         return None;
     }
     #[cfg(target_os = "macos")]
     return Some(macos::event_loop_hook());
     #[cfg(not(target_os = "macos"))]
     None
+}
+
+// MEASUREMENT (branch measure/hidden-start, never merged)
+/// How a measurement start hides the window, from the environment variable
+/// `GARIM_MEASURE_HIDDEN`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MeasureHidden {
+    /// `clear`: the window is made fully transparent and hidden from the
+    /// app's creator.
+    Clear,
+    /// `delay:<ms>`: the window opens as usual and is hidden `<ms>` after
+    /// its first drawn pass.
+    Delay(Duration),
+    /// `faint:<ms>`: the window is made 10 % opaque from the creator, then
+    /// as [`MeasureHidden::Delay`].
+    Faint(Duration),
+}
+
+// MEASUREMENT (branch measure/hidden-start, never merged)
+/// The measurement mode, read from `GARIM_MEASURE_HIDDEN` once per process;
+/// `None` when the variable is unset, and when its value is not understood
+/// (one info line). A mode is logged once, at the first call.
+pub fn measure_hidden() -> Option<MeasureHidden> {
+    static MODE: OnceLock<Option<MeasureHidden>> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var_os("GARIM_MEASURE_HIDDEN")?;
+        let mode = measure_hidden_of(value.to_str());
+        match mode {
+            Some(mode) => tracing::info!(mode = ?mode, "measure: hidden"),
+            None => tracing::info!("measure: hidden: not understood"),
+        }
+        mode
+    })
+}
+
+// MEASUREMENT (branch measure/hidden-start, never merged)
+/// How long a measurement start holds the app's creator, from
+/// `GARIM_MEASURE_HIDDEN_HOLD_MS` (decimal milliseconds), read once per
+/// process: zero when unset or not understood, at most five seconds.
+pub fn measure_hidden_hold() -> Duration {
+    static HOLD: OnceLock<Duration> = OnceLock::new();
+    *HOLD.get_or_init(|| {
+        std::env::var("GARIM_MEASURE_HIDDEN_HOLD_MS")
+            .ok()
+            .and_then(|ms| ms.parse::<f64>().ok())
+            .and_then(|ms| Duration::try_from_secs_f64(ms / 1000.0).ok())
+            .unwrap_or_default()
+            .min(Duration::from_secs(5))
+    })
+}
+
+// MEASUREMENT (branch measure/hidden-start, never merged)
+/// The mode a value of `GARIM_MEASURE_HIDDEN` stands for: `clear`,
+/// `delay:<ms>` or `faint:<ms>`, `<ms>` a decimal number of milliseconds.
+fn measure_hidden_of(value: Option<&str>) -> Option<MeasureHidden> {
+    let value = value?;
+    if value == "clear" {
+        return Some(MeasureHidden::Clear);
+    }
+    let (kind, ms) = value.split_once(':')?;
+    let after = Duration::try_from_secs_f64(ms.parse::<f64>().ok()? / 1000.0).ok()?;
+    match kind {
+        "delay" => Some(MeasureHidden::Delay(after)),
+        "faint" => Some(MeasureHidden::Faint(after)),
+        _ => None,
+    }
+}
+
+// MEASUREMENT (branch measure/hidden-start, never merged)
+/// Sets the opacity of the application's titled windows to `alpha` (0 clear,
+/// 1 opaque) and returns how many it set: macOS; elsewhere nothing, 0. Call
+/// it on the main thread; off it nothing is set.
+pub fn window_alpha(alpha: f64) -> usize {
+    #[cfg(target_os = "macos")]
+    return macos::window_alpha(alpha);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = alpha;
+        0
+    }
 }
 
 /// Whether the user asked the system to reduce motion (macOS); `false`

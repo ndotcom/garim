@@ -250,6 +250,26 @@ pub(super) fn window_animation(on: bool) {
     }
 }
 
+// MEASUREMENT (branch measure/hidden-start, never merged)
+/// Sets `alphaValue` to `alpha` on every titled window of the application
+/// (the same filter as [`window_animation`], without its condition on the
+/// animation behaviour) and returns how many it set. Off the main thread it
+/// sets nothing and returns 0.
+pub(super) fn window_alpha(alpha: f64) -> usize {
+    let Some(mtm) = MainThreadMarker::new() else {
+        tracing::info!("measure: hidden: alpha not set: not on the main thread");
+        return 0;
+    };
+    let mut changed = 0;
+    for window in NSApplication::sharedApplication(mtm).windows().iter() {
+        if window.styleMask().contains(NSWindowStyleMask::Titled) {
+            window.setAlphaValue(alpha);
+            changed += 1;
+        }
+    }
+    changed
+}
+
 /// The frontmost application, by its bundle identifier.
 pub(super) fn frontmost() -> Frontmost {
     let bundle = NSWorkspace::sharedWorkspace()
