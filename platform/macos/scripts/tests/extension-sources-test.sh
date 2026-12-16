@@ -69,7 +69,10 @@ listed_sources() {
         echo "CMakeLists.txt: '$start_line' appears $starts times, wanted once" >&2
         return 1
     fi
-    while IFS= read -r line; do
+    # Read from the file itself: a writer feeding this loop through a pipe
+    # would be left writing after the break below.
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
         if ((!found)); then
             [[ $line == "$start_line" ]] && found=1
             continue
@@ -99,7 +102,7 @@ listed_sources() {
             fi
         done
         ((!closed)) || break
-    done < <(lines_of "$root/CMakeLists.txt")
+    done <"$root/CMakeLists.txt"
     if ((!closed)); then
         echo "CMakeLists.txt: the CameraExtension source list is not closed" >&2
         return 1
@@ -271,6 +274,16 @@ to_crlf "$target/CameraExtension/main.swift"
 run_check "$target"
 verdict crlf_hit_is_found_and_printed_without_the_cr 1 'CameraExtension/main.swift:3: let x = pid' \
     "!$(printf '\r')"
+
+# About 200 comment lines of about 1 KB after the list, more than a pipe's
+# buffer, read with SIGPIPE ignored as a CI runner may: a reader that stops
+# at the list's end must leave no writer printing "write error" lines.
+fresh a_reader_that_stops_early_leaves_no_broken_pipe
+filler=$(printf '%01000d' 0)
+for ((i = 0; i < 200; i++)); do printf '# filler %s %s\n' "$i" "$filler"; done >>"$target/CMakeLists.txt"
+status=0
+out=$( (trap '' PIPE; check_target "$target") 2>&1 ) || status=$?
+verdict a_reader_that_stops_early_leaves_no_broken_pipe 0 '!write error'
 
 fresh a_missing_list_fails
 printf 'add_library(TestPicture STATIC\n  CameraExtension/Library.swift)\n' >"$target/CMakeLists.txt"

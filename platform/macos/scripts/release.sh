@@ -310,7 +310,8 @@ check_rust_environment() {
     echo "release.sh: Cargo configuration outside the checkout that cargo reads:${found:- none}"
     # A directory override beats rust-toolchain.toml; the line says which won.
     if command -v rustup >/dev/null; then
-        toolchain=$(rustup show active-toolchain 2>&1 | head -n 1) || toolchain="(rustup failed)"
+        toolchain=$(rustup show active-toolchain 2>&1) || toolchain="(rustup failed)"
+        toolchain=${toolchain%%$'\n'*}
         echo "release.sh: Rust toolchain: ${toolchain//"$HOME"/$tilde}"
     fi
 }
