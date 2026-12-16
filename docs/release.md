@@ -265,10 +265,12 @@ first rehearsal.)
 
 - No release is published between the merge of the automatic update
   check (the setting 자동 업데이트, on by default) and the merge of the
-  install (ADR-0029's install slices): a release in between would ship
-  a switch named for updating that only checks, against the
-  maintainer's scope for 0.1.0 (ADR-0029, "The maintainer's word",
-  item 2). A tag whose release stays a draft (a signing rehearsal) is
+  install (ADR-0029's install slices; the hold ends with the last of
+  them, G9e, the unattended install): a release in between would ship
+  a switch named for updating that only checks, and from the slice that
+  downloads (G9b) on, a 버전 screen that speaks of installing and a
+  button whose press installs nothing yet, against the maintainer's
+  scope for 0.1.0 (ADR-0029, "The maintainer's word", item 2). A tag whose release stays a draft (a signing rehearsal) is
   allowed in that time. This sentence read "no tag is cut" until
   2026-12-16; `v0.0.4` was cut against it on 2026-12-15 as a draft that
   was never published, and the maintainer approved the present wording
