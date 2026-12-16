@@ -5880,9 +5880,10 @@ fn the_macos_signing_job_runs_exactly_these_steps() -> Result<(), Box<dyn std::e
             keychain,
         ),
         (
+            // The import would print the identity's name.
             edit(
-                KEYCHAIN_SCRIPT[10],
-                &KEYCHAIN_SCRIPT[10].replace(" >/dev/null 2>&1", ""),
+                KEYCHAIN_SCRIPT[9],
+                &KEYCHAIN_SCRIPT[9].replace(" >/dev/null 2>&1", ""),
             ),
             keychain,
         ),
@@ -6007,7 +6008,9 @@ fn the_attach_job_runs_exactly_these_steps() -> Result<(), Box<dyn std::error::E
             "the job `attach`'s job-level lines are",
         ),
         (
-            format!("{good}      - run: true\n"),
+            // `attach` is the file's last job; the text has no final line
+            // break.
+            format!("{good}\n      - run: true\n"),
             "`attach` has 5 steps, not 4",
         ),
         (
