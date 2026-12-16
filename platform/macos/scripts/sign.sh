@@ -6,8 +6,8 @@
 # the extension's Mach service name, and signs inside-out with the hardened
 # runtime and a secure timestamp. Runs on the maintainer's Mac only.
 #
-# usage: scripts/sign.sh <Garim.app> <app profile> <extension profile>
-#        scripts/sign.sh --host <Garim.app> <app profile> <extension profile> [--minimum report]
+# usage: scripts/sign.sh [--keychain <file>] <Garim.app> <app profile> <extension profile>
+#        scripts/sign.sh --host [--keychain <file>] <Garim.app> <app profile> <extension profile> [--minimum report]
 #
 # Without --host it signs the tool bundle of scripts/build.sh: the
 # extension, then the app, with ContainerApp/ContainerApp.entitlements.
@@ -25,7 +25,12 @@
 # models is refused without --host, and one with neither with --host.
 #
 # The identity is the one "Developer ID Application" identity in the
-# keychain; the team identifier is read from it. Neither is written to a
+# keychain; the team identifier is read from it. --keychain names the
+# keychain file to search and sign from (a signing job's own keychain)
+# instead of the user's search list: an absolute path to a regular file, so
+# that security and codesign cannot find another file of that name, given
+# to them as it is. --host and --keychain come before the bundle, in either
+# order, each once. Neither is written to a
 # file under the repository, and the output shows them as <TEAM> and <NAME>.
 # Temporary files live in a directory under $TMPDIR, removed on exit.
 # Exit status: 64 bad usage or the wrong bundle; 1 the bundle fails its
@@ -35,21 +40,44 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 <Garim.app> <app profile> <extension profile>" >&2
-    echo "       $0 --host <Garim.app> <app profile> <extension profile> [--minimum report]" >&2
+    echo "usage: $0 [--keychain <file>] <Garim.app> <app profile> <extension profile>" >&2
+    echo "       $0 --host [--keychain <file>] <Garim.app> <app profile> <extension profile> [--minimum report]" >&2
     exit 64
 }
 
 host=0
 minimum=""
-if [[ ${1:-} == --host ]]; then
-    host=1
-    shift
-fi
+# Read by find_identity (lib-identity.sh) as well.
+keychain=""
+while [[ ${1:-} == --host || ${1:-} == --keychain ]]; do
+    if [[ $1 == --host ]]; then
+        ((!host)) || usage
+        host=1
+        shift
+    else
+        [[ -z $keychain && $# -ge 2 && -n $2 ]] || usage
+        keychain=$2
+        shift 2
+    fi
+done
 if ((host)) && [[ $# -eq 5 && $4 == --minimum && $5 == report ]]; then
     minimum=report
 elif [[ $# -ne 3 ]]; then
     usage
+fi
+# An option among the bundle and the profiles is a mistake, not a path.
+[[ $1 != --* && $2 != --* && $3 != --* ]] || usage
+keychain_option=()
+if [[ -n $keychain ]]; then
+    if [[ $keychain != /* ]]; then
+        echo "sign.sh: --keychain: not an absolute path: $keychain" >&2
+        exit 64
+    fi
+    if [[ ! -f $keychain ]]; then
+        echo "sign.sh: --keychain: not a regular file: $keychain" >&2
+        exit 64
+    fi
+    keychain_option=(--keychain "$keychain")
 fi
 app=${1%/}
 app_profile=$2
@@ -215,7 +243,8 @@ entitlements "$app_entitlements" "$app_id" "$tmp/app.entitlements"
 # --- Sign, inside-out, no --deep ----------------------------------------------
 
 sign() {
-    codesign --force --options runtime --timestamp --entitlements "$2" --sign "$identity" "$1" 2>&1 | redact ||
+    codesign --force --options runtime --timestamp --entitlements "$2" --sign "$identity" \
+        ${keychain_option[@]+"${keychain_option[@]}"} "$1" 2>&1 | redact ||
         fail "codesign of $1 failed"
 }
 
@@ -229,7 +258,8 @@ sign() {
 # identity and flags gives the same code hash, so sign a freshly assembled
 # bundle.
 if ((host)); then
-    codesign --force --options runtime --timestamp --sign "$identity" "$library" 2>&1 | redact ||
+    codesign --force --options runtime --timestamp --sign "$identity" \
+        ${keychain_option[@]+"${keychain_option[@]}"} "$library" 2>&1 | redact ||
         fail "codesign of $library failed"
 fi
 

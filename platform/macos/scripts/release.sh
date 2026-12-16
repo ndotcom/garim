@@ -26,7 +26,13 @@
 #
 # usage: scripts/release.sh --unsigned --third-party-licences <file> --out <dir>
 #        scripts/release.sh --app-profile <file> --extension-profile <file>
-#            --notary-profile <name> --out <dir>
+#            --notary-profile <name> [--keychain <file>] --out <dir>
+#
+# --keychain names the keychain file that holds the signing identity and the
+# notary profile when it is not the user's search list (a signing job's own
+# keychain); it is resolved (links included), must lie outside the checkout,
+# and is passed on by that path to find-identity, sign.sh, both notarize.sh
+# runs and the image's signing, and to nothing else.
 #
 # What it does depends on one fact, read before anything is built: whether
 # HEAD is exactly the commit of the tag v<workspace version>.
@@ -90,7 +96,8 @@ set -Eeuo pipefail
 scripts=$(cd "$(dirname "$0")" && pwd -P)
 repository=$(cd "$scripts/../../.." && pwd -P)
 # find_identity sets identity, name and team; this script reads identity.
-identity=""
+# It searches $keychain (--keychain) when that is not empty.
+identity="" keychain=""
 # shellcheck source=lib-identity.sh disable=SC1091
 source "$scripts/lib-identity.sh"
 # The developer team in the host's Info.plist and the update requirement.
@@ -99,7 +106,7 @@ source "$scripts/lib-update-entry.sh"
 
 usage() {
     echo "usage: $0 --unsigned --third-party-licences <file> --out <dir>" >&2
-    echo "       $0 --app-profile <file> --extension-profile <file> --notary-profile <name> --out <dir>" >&2
+    echo "       $0 --app-profile <file> --extension-profile <file> --notary-profile <name> [--keychain <file>] --out <dir>" >&2
     echo "  leaves the image in <dir>; the signed form also the update file (.zip) and a .sha256 beside each" >&2
     exit 64
 }
@@ -132,7 +139,7 @@ step="1 (refusals)"
 trap '[[ $BASH_SUBSHELL -gt 0 ]] || echo "release.sh: step $step failed" >&2; exit 1' ERR
 
 parse_arguments() {
-    unsigned=0 page="" app_profile="" extension_profile="" notary_profile="" out=""
+    unsigned=0 page="" app_profile="" extension_profile="" notary_profile="" out="" keychain=""
     while [[ $# -gt 0 ]]; do
         case $1 in
         --unsigned)
@@ -140,7 +147,7 @@ parse_arguments() {
             shift
             continue
             ;;
-        --third-party-licences | --app-profile | --extension-profile | --notary-profile | --out)
+        --third-party-licences | --app-profile | --extension-profile | --notary-profile | --keychain | --out)
             [[ $# -ge 2 && -n $2 ]] || usage
             ;;
         *) usage ;;
@@ -150,6 +157,7 @@ parse_arguments() {
         --app-profile) app_profile=$2 ;;
         --extension-profile) extension_profile=$2 ;;
         --notary-profile) notary_profile=$2 ;;
+        --keychain) keychain=$2 ;;
         --out) out=$2 ;;
         esac
         shift 2
@@ -163,6 +171,7 @@ check_arguments() {
     ! inside_checkout "${TMPDIR:-/tmp}" || refuse "TMPDIR lies inside the checkout: ${TMPDIR:-/tmp}"
     if ((unsigned)); then
         [[ -z $app_profile$extension_profile$notary_profile ]] || refuse "--unsigned takes no profile"
+        [[ -z $keychain ]] || refuse "--keychain is for the signed form"
         [[ -n $page ]] || usage
         regular_file --third-party-licences "$page"
         page=$(readlink -f "$page")
@@ -175,6 +184,13 @@ check_arguments() {
         regular_file --extension-profile "$extension_profile"
         app_profile=$(absolute "$app_profile")
         extension_profile=$(absolute "$extension_profile")
+        if [[ -n $keychain ]]; then
+            regular_file --keychain "$keychain"
+            # Resolved through a link as well, so that a link from outside
+            # to a file inside the checkout is refused below.
+            keychain=$(readlink -f "$keychain")
+            ! inside_checkout "$(dirname "$keychain")" || refuse "--keychain lies inside the checkout: $keychain"
+        fi
     fi
     [[ -d $out ]] || refuse "--out: no such directory: $out"
     ! inside_checkout "$out" || refuse "--out lies inside the checkout: $out"
@@ -302,6 +318,9 @@ fi
 # demands it.
 team_check=()
 ((unsigned)) || team_check=(--developer-team required)
+# --keychain, passed on to the commands that use a key (steps 6, 7, 9, 10).
+keychain_option=()
+[[ -z $keychain ]] || keychain_option=(--keychain "$keychain")
 if ((!unsigned)); then
     echo "release.sh: signed release of v$version (HEAD is at its tag)"
 elif ((at_tag)); then
@@ -514,9 +533,10 @@ check_the_bundle "$app"
 image=$work/$image_name
 if ((!unsigned)); then
     step="6 (sign the app)"
-    "$scripts/sign.sh" --host "$app" "$work/profiles/app.provisionprofile" "$work/profiles/extension.provisionprofile"
+    "$scripts/sign.sh" --host ${keychain_option[@]+"${keychain_option[@]}"} "$app" \
+        "$work/profiles/app.provisionprofile" "$work/profiles/extension.provisionprofile"
     step="7 (notarise the app)"
-    "$scripts/notarize.sh" "$app" "$notary_profile"
+    "$scripts/notarize.sh" "$app" "$notary_profile" ${keychain_option[@]+"${keychain_option[@]}"}
     step="7 (make the update file)"
     make_update_file
 fi
@@ -524,10 +544,11 @@ step="8 (make the image)"
 "$scripts/make-dmg.sh" "$app" "$image" "$volume"
 if ((!unsigned)); then
     step="9 (sign the image)"
-    codesign --sign "$identity" --timestamp -i me.netwalk.garim.dmg "$image" 2>&1 | redact
+    codesign --sign "$identity" ${keychain_option[@]+"${keychain_option[@]}"} --timestamp \
+        -i me.netwalk.garim.dmg "$image" 2>&1 | redact
     codesign --verify --strict --verbose=2 "$image" 2>&1 | redact
     step="10 (notarise the image)"
-    "$scripts/notarize.sh" "$image" "$notary_profile"
+    "$scripts/notarize.sh" "$image" "$notary_profile" ${keychain_option[@]+"${keychain_option[@]}"}
 fi
 
 # ---- step 11: the image as a user receives it ----------------------------------
