@@ -15525,10 +15525,12 @@ fn tray_help_from_version_then_back_goes_to_main() {
     app.set_screen(&ctx, Screen::Version);
     pass_of(&ctx, &mut app);
     assert!(app.update_at_entry.is_some(), "no visit began");
+    assert!(app.install_at_entry.is_some(), "no visit began");
     record.borrow_mut().queued.push(TrayEvent::Help);
     pass_of(&ctx, &mut app);
     assert_eq!(app.screen, Screen::Help);
     assert!(app.update_at_entry.is_none());
+    assert!(app.install_at_entry.is_none());
     press(&ctx, &mut app, "window-back");
     assert_eq!(app.screen, Screen::Main);
 }
@@ -18826,6 +18828,7 @@ struct Arrival {
     back: Option<Screen>,
     left_main: bool,
     entry_value_set: bool,
+    install_entry_set: bool,
 }
 
 fn arrival(app: &App) -> Arrival {
@@ -18834,6 +18837,7 @@ fn arrival(app: &App) -> Arrival {
         back: app.back_target(),
         left_main: app.left_main,
         entry_value_set: app.update_at_entry.is_some(),
+        install_entry_set: app.install_at_entry.is_some(),
     }
 }
 
@@ -19162,6 +19166,10 @@ fn open_on_shows_the_named_screen() {
     pass_of(&ctx, &mut version);
     assert!(
         version.update_at_entry.is_some(),
+        "버전's visit did not begin"
+    );
+    assert!(
+        version.install_at_entry.is_some(),
         "버전's visit did not begin"
     );
 }
@@ -22025,6 +22033,30 @@ fn install_now_counts_one_press_and_begins_nothing() {
     }
 }
 
+/// 지금 설치 is described by the status line as it is shown, which 지금
+/// 확인 is not: under `Ready` the ready line (지금 확인 keeps the
+/// sentence); under `Offered` while a check runs, the checking line.
+#[test]
+fn the_install_buttons_description_is_the_status_line_as_shown() {
+    let version = newer_version();
+    let note = UpdateNote::Pressed;
+    let ready = InstallShown::Ready(version);
+    let (ctx, mut app, _) = version_under(Locale::En, newer(), ready, note);
+    let tree = pass_of(&ctx, &mut app);
+    let line = install_text(&app, ready, note);
+    let install = install_button(&tree, &app).expect("지금 설치 drawn");
+    assert_eq!(install.description(), Some(line.as_str()));
+    let sentence = app.strings.label("about-update-sentence");
+    let (_, check) = check_button(&tree, &app);
+    assert_eq!(check.description(), Some(sentence.as_str()));
+    let offered = InstallShown::Offered(version);
+    let (ctx, mut app, _) = version_under(Locale::En, UpdateState::Checking, offered, note);
+    let tree = pass_of(&ctx, &mut app);
+    let checking = app.strings.label("about-update-checking");
+    let install = install_button(&tree, &app).expect("지금 설치 drawn");
+    assert_eq!(install.description(), Some(checking.as_str()));
+}
+
 /// The lines that say Garim installs or tries by itself are shown only
 /// under the automatic note; the other two notes show the other line.
 #[test]
@@ -22216,6 +22248,29 @@ fn leaving_and_returning_under_the_same_state_is_not_live() {
     let tree = pass_of(&ctx, &mut app);
     assert_eq!(one_line(&tree, &line).1, Some(Live::Off));
     assert_eq!(polite(&tree), [app.strings.label(info_view::VERSION_ID)]);
+}
+
+/// Hiding the window ends 버전's visit for the install's line as leaving
+/// the screen does: a state that came during the visit is, once the window
+/// is shown again on 버전, part of the page and live-off.
+#[test]
+fn hiding_the_window_ends_the_install_keys_visit() {
+    let version = newer_version();
+    let note = UpdateNote::Pressed;
+    let (ctx, mut app, _) =
+        version_under(Locale::En, newer(), InstallShown::Offered(version), note);
+    let state = InstallShown::Downloading(version);
+    app.set_install_shown(state);
+    let line = install_text(&app, state, note);
+    assert_eq!(
+        one_line(&pass_of(&ctx, &mut app), &line).1,
+        Some(Live::Polite)
+    );
+    app.hide(&ctx);
+    app.show_window(&ctx);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Version);
+    assert_eq!(one_line(&tree, &line).1, Some(Live::Off));
 }
 
 /// A visit that began with no state and an idle look: a newer version and

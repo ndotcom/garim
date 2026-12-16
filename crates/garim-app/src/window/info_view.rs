@@ -208,8 +208,9 @@ pub(crate) struct ResultShown {
     pub(crate) finished: u64,
     /// Whether the check's line is live: with no install state, false for
     /// the result the visit to 버전 began with, true for any other; under
-    /// an install state, whether the checking line came from a press made
-    /// during the visit (a scheduled check there is not announced).
+    /// an install state, true once 지금 확인 was pressed during the visit,
+    /// so a scheduled check after such a press is announced too, and false
+    /// before any press (a scheduled check then is not announced).
     pub(crate) live: bool,
     /// What the sentence under the button says about who asks.
     pub(crate) note: UpdateNote,
@@ -843,8 +844,9 @@ struct Status {
 /// changes, the presses of 지금 설치 and of 지금 확인: polite when
 /// `shown.install_live`, otherwise live-off, as macOS announces a node
 /// added with a label unless it is live-off. The checking line under a
-/// state is polite only when `shown.live` (a press made in the visit),
-/// otherwise live-off, under an id of its own.
+/// state, under an id of its own, is polite when `shown.live`: once 지금
+/// 확인 was pressed during the visit, so a scheduled check after such a
+/// press is announced too; before any press it is live-off.
 fn status(strings: &Strings, shown: &ResultShown) -> Option<Status> {
     let checking = shown.look == UpdateLook::Checking;
     let standing = shown.install != InstallShown::Nothing;
@@ -1244,10 +1246,21 @@ mod tests {
         clip: &std::cell::Cell<egui::Rect>,
         draw: &mut dyn FnMut(&mut Ui),
     ) -> Tree {
+        under_a_filler_in(AREA, ctx, events, clip, draw)
+    }
+
+    /// [`under_a_filler`] in a scroll area `area` tall.
+    fn under_a_filler_in(
+        area: f32,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        clip: &std::cell::Cell<egui::Rect>,
+        draw: &mut dyn FnMut(&mut Ui),
+    ) -> Tree {
         frame(ctx, events, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("garim-test-filler")
-                .max_height(AREA)
+                .max_height(area)
                 .auto_shrink([false; 2])
                 .animated(false)
                 .show(ui, |ui| {
@@ -1335,10 +1348,42 @@ mod tests {
         }
     }
 
-    /// 지금 설치 below the view, reached by Tab past 지금 확인, is brought
-    /// into view, and the status line above it with it.
+    /// The checking line under an install state is a node of its own, not
+    /// the checking line of no state: with the same presses and checks
+    /// ended, a state set while a check runs removes the one node and adds
+    /// the other, so its live setting is never changed on a living node.
     #[test]
-    fn the_install_button_reached_by_tab_brings_the_block_into_view() {
+    fn the_checking_node_under_a_state_has_an_id_of_its_own() {
+        let strings = Strings::for_system(Locale::En, System::Macos);
+        let version = Version::parse("0.2.0").expect("a version");
+        let mut shown = ResultShown {
+            look: UpdateLook::Checking,
+            presses: 1,
+            finished: 1,
+            live: false,
+            note: UpdateNote::Pressed,
+            install: InstallShown::Nothing,
+            install_presses: 0,
+            install_changes: 0,
+            install_live: false,
+        };
+        let plain = status(&strings, &shown).expect("the checking line");
+        shown.install = InstallShown::Offered(version);
+        let under = status(&strings, &shown).expect("the checking line");
+        let checking = strings.label(UPDATE_CHECKING_ID);
+        assert_eq!(
+            (plain.text.as_str(), under.text.as_str()),
+            (checking.as_str(), checking.as_str())
+        );
+        assert_ne!(plain.id, under.id);
+    }
+
+    /// The update block under `Ready`, below the view of a scroll area
+    /// `area` tall, after Tab past 지금 확인 to 지금 설치: the tree of the
+    /// pass after, the area's view, and the block's height as the block
+    /// itself measures it (from 지금 확인's top to the end of what it laid
+    /// out).
+    fn install_reached_by_tab(area: f32) -> (Tree, egui::Rect, f32) {
         let ctx = themed();
         let strings = Strings::for_system(Locale::En, System::Macos);
         let version = Version::parse("0.2.0").expect("a version");
@@ -1354,30 +1399,63 @@ mod tests {
             install_live: false,
         };
         let clip = std::cell::Cell::new(egui::Rect::NOTHING);
+        let end = std::cell::Cell::new(0.0);
         let mut draw = |ui: &mut Ui| {
             update_rows(ui, &strings, System::Macos, &shown);
+            end.set(ui.cursor().min.y);
         };
         let install = strings.label(INSTALL_NOW_ID);
-        let line = strings.install_line("about-install-ready", &version);
-        let tree = under_a_filler(&ctx, Vec::new(), &clip, &mut draw);
+        let tree = under_a_filler_in(area, &ctx, Vec::new(), &clip, &mut draw);
         let before = rect_showing(&tree, &install);
         assert!(
             !clip.get().contains_rect(before),
             "premise: {before:?} in view"
         );
         // The first Tab reaches 지금 확인, the second 지금 설치.
-        under_a_filler(&ctx, key(egui::Key::Tab), &clip, &mut draw);
-        under_a_filler(&ctx, key(egui::Key::Tab), &clip, &mut draw);
-        let tree = under_a_filler(&ctx, Vec::new(), &clip, &mut draw);
+        under_a_filler_in(area, &ctx, key(egui::Key::Tab), &clip, &mut draw);
+        under_a_filler_in(area, &ctx, key(egui::Key::Tab), &clip, &mut draw);
+        let tree = under_a_filler_in(area, &ctx, Vec::new(), &clip, &mut draw);
         let focused = tree.focus.as_ref().and_then(|node| node.label());
         assert_eq!(focused, Some(install.as_str()));
-        for text in [&install, &line] {
+        let top = rect_showing(&tree, &strings.label(UPDATE_CHECK_ID)).top();
+        (tree, clip.get(), end.get() - top)
+    }
+
+    /// 지금 설치 below the view, reached by Tab past 지금 확인, in a view
+    /// that holds the whole block: the whole block is brought into view,
+    /// 지금 확인 and the status line with the button.
+    #[test]
+    fn the_install_button_reached_by_tab_brings_the_whole_block_into_view_where_it_fits() {
+        let (tree, clip, block) = install_reached_by_tab(400.0);
+        assert!(block <= clip.height(), "premise: {block} > {clip:?}");
+        let strings = Strings::for_system(Locale::En, System::Macos);
+        let version = Version::parse("0.2.0").expect("a version");
+        let texts = [
+            strings.label(UPDATE_CHECK_ID),
+            strings.install_line("about-install-ready", &version),
+            strings.label(INSTALL_NOW_ID),
+        ];
+        for text in &texts {
             let rect = rect_showing(&tree, text);
             assert!(
-                clip.get().expand(0.5).contains_rect(rect),
-                "{text}: {rect:?} not in {:?}",
-                clip.get()
+                clip.expand(0.5).contains_rect(rect),
+                "{text}: {rect:?} not in {clip:?}"
             );
         }
+    }
+
+    /// 지금 설치 reached by Tab in a view shorter than the block: the button
+    /// is shown, though the block cut at the view's height would leave it
+    /// out.
+    #[test]
+    fn the_install_button_reached_by_tab_is_shown_where_the_block_is_taller_than_the_view() {
+        let (tree, clip, block) = install_reached_by_tab(80.0);
+        assert!(block > clip.height(), "premise: {block} fits {clip:?}");
+        let install = Strings::for_system(Locale::En, System::Macos).label(INSTALL_NOW_ID);
+        let rect = rect_showing(&tree, &install);
+        assert!(
+            clip.expand(0.5).contains_rect(rect),
+            "{rect:?} not in {clip:?}"
+        );
     }
 }

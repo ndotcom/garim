@@ -3698,8 +3698,9 @@ impl App {
         };
         let entry = *self.update_at_entry.get_or_insert(key);
         let (install_live, checks_moved) = self.install_at_visit();
-        // Under an install state the checking line is announced only for a
-        // press made in this visit: a scheduled check there says nothing.
+        // Under an install state the checking line is announced once 지금
+        // 확인 was pressed during this visit, so a scheduled check after such
+        // a press is announced too; before any press it says nothing.
         let live = match self.install_shown {
             InstallShown::Nothing => key != entry,
             _ => checks_moved,
