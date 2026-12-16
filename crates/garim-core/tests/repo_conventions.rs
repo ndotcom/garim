@@ -2017,6 +2017,170 @@ fn the_image_job_skips_no_step() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The image step's script: form B of `release.sh` (the unsigned image and
+/// the bundle's archive for the signing job), after unsetting the one
+/// variable this workflow sets that form B's `check_rust_environment`
+/// refuses (the top-level `CARGO_INCREMENTAL`; `CARGO_TERM_COLOR` is
+/// allowed, and the job sets none of its own). An `env:` entry cannot
+/// unset a variable.
+const IMAGE_SCRIPT: [&str; 3] = [
+    "unset CARGO_INCREMENTAL",
+    r#"mkdir "$RUNNER_TEMP/dmg""#,
+    r#"platform/macos/scripts/release.sh --unsigned --for-signing --third-party-licences "$RUNNER_TEMP/THIRD_PARTY_LICENSES.html" --out "$RUNNER_TEMP/dmg""#,
+];
+
+/// The step right after it, `id: bundle`: the one archive form B left, its
+/// SHA-256 as the step's output `sha256` (which the job hands on as
+/// [`BUNDLE_OUTPUT`]; another job cannot write a job's output).
+const BUNDLE_HASH_SCRIPT: [&str; 10] = [
+    "set -euo pipefail",
+    "shopt -s nullglob",
+    r#"archives=("$RUNNER_TEMP"/dmg/*-unsigned-bundle*.zip)"#,
+    "if [[ ${#archives[@]} != 1 ]]; then",
+    r#"echo "::error::${#archives[@]} unsigned bundle archives in $RUNNER_TEMP/dmg, not one""#,
+    "exit 1",
+    "fi",
+    r#"sha256=$(shasum -a 256 "${archives[0]}" | cut -d ' ' -f 1)"#,
+    r#"echo "${archives[0]##*/}: sha256 $sha256""#,
+    r#"echo "sha256=$sha256" >> "$GITHUB_OUTPUT""#,
+];
+
+/// The image job's one output: the archive's SHA-256, which the hand-over
+/// and the signing job compare the downloaded archive with.
+const BUNDLE_OUTPUT: &str = "bundle_sha256: ${{ steps.bundle.outputs.sha256 }}";
+
+/// The upload of the bundle's archive: its lines after its `- uses:`
+/// line. Kept for a day (the smallest GitHub allows): the signing job
+/// takes it minutes later, and the archive is public while it is kept.
+const BUNDLE_UPLOAD: [&str; 5] = [
+    "with:",
+    "name: garim-macos-arm64-unsigned-bundle",
+    "path: ${{ runner.temp }}/dmg/*-unsigned-bundle*.zip",
+    "if-no-files-found: error",
+    "retention-days: 1",
+];
+
+/// What is wrong with how the image job (named `job_name`) hands the
+/// bundle to the signing job: its `outputs:` not exactly
+/// [`BUNDLE_OUTPUT`]; the step `the unsigned disk image` not
+/// [`IMAGE_SCRIPT`]; the step right after it not `id: bundle` with
+/// [`BUNDLE_HASH_SCRIPT`]; or not exactly one upload whose lines are
+/// [`BUNDLE_UPLOAD`].
+fn image_hand_over_problems(workflow: &str, job_name: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let jobs = named_jobs(&lines, job_name);
+    let [(at, job)] = jobs[..] else {
+        return vec![format!(
+            "{} jobs are named `{job_name}`, not one",
+            jobs.len()
+        )];
+    };
+    let mut problems = Vec::new();
+    let outputs = child(job, at + 2, "outputs:").map_or_else(Vec::new, step_code);
+    if outputs != ["outputs:", BUNDLE_OUTPUT] {
+        problems.push(format!(
+            "the image job's outputs are {outputs:?}, not [`{BUNDLE_OUTPUT}`]"
+        ));
+    }
+    let steps = job_steps(job, at);
+    let image = steps
+        .iter()
+        .position(|s| step_code(s)[0] == "- name: the unsigned disk image");
+    match image {
+        Some(i) if run_script(steps[i]) == IMAGE_SCRIPT => {}
+        _ => problems.push(format!(
+            "the step `the unsigned disk image` is not one with the script {IMAGE_SCRIPT:?}"
+        )),
+    }
+    let bundle = image.and_then(|i| steps.get(i + 1));
+    let hashes = bundle.is_some_and(|s| {
+        step_code(s)[0] == "- id: bundle"
+            && step_other_lines(s).is_empty()
+            && run_script(s) == BUNDLE_HASH_SCRIPT
+    });
+    if !hashes {
+        problems.push(format!(
+            "the step after the image's is not `- id: bundle` with the script {BUNDLE_HASH_SCRIPT:?}"
+        ));
+    }
+    let mut wanted = BUNDLE_UPLOAD.to_vec();
+    wanted.sort_unstable();
+    let uploads: Vec<&&[&str]> = steps
+        .iter()
+        .filter(|s| uses(s, "actions/upload-artifact") && step_with(s).contains(&BUNDLE_UPLOAD[1]))
+        .collect();
+    let once = matches!(uploads[..], [upload]
+        if step_code(upload)[0].starts_with("- uses: actions/upload-artifact@")
+            && step_other_lines(upload) == wanted);
+    if !once {
+        problems.push(format!(
+            "the image job does not upload the bundle's archive exactly once as {BUNDLE_UPLOAD:?}"
+        ));
+    }
+    problems
+}
+
+/// The image job builds what the signing job signs (form B, with its
+/// refusals of stray Cargo variables and ignored files) and hands it on:
+/// the archive as an artifact for a day, its SHA-256 as the job's output.
+#[test]
+fn the_image_job_hands_over_the_bundle() -> Result<(), Box<dyn std::error::Error>> {
+    let job_name = image_job_name()?;
+    let workflow = release_text()?;
+    let problems = image_hand_over_problems(&workflow, &job_name);
+    assert!(problems.is_empty(), "release.yml: {problems:?}");
+
+    let good = workflow.replace("\r\n", "\n");
+    let line = |l: &str| format!("          {l}\n");
+    let failing = [
+        (
+            good.replace(&line("unset CARGO_INCREMENTAL"), ""),
+            "the step `the unsigned disk image` is not one",
+        ),
+        (
+            good.replace(" --for-signing", ""),
+            "the step `the unsigned disk image` is not one",
+        ),
+        (
+            good.replace(&line(BUNDLE_HASH_SCRIPT[3]), ""),
+            "the step after the image's is not `- id: bundle`",
+        ),
+        (
+            good.replace(
+                "      - id: bundle\n",
+                "      - id: bundle\n        if: false\n",
+            ),
+            "the step after the image's is not `- id: bundle`",
+        ),
+        (
+            good.replace(
+                BUNDLE_OUTPUT,
+                "bundle_sha256: ${{ steps.other.outputs.sha256 }}",
+            ),
+            "the image job's outputs are",
+        ),
+        (
+            // The bundle's upload is the file's first `retention-days`.
+            good.replacen("          retention-days: 1\n", "", 1),
+            "does not upload the bundle's archive exactly once",
+        ),
+        (
+            good.replace(
+                "name: garim-macos-arm64-unsigned-bundle",
+                "name: garim-macos-arm64-bundle",
+            ),
+            "does not upload the bundle's archive exactly once",
+        ),
+    ];
+    assert_cases(
+        |w| image_hand_over_problems(w, &job_name),
+        std::slice::from_ref(&good),
+        &failing,
+    );
+    Ok(())
+}
+
 /// What is wrong with where the generate lines sit: the plain one once in
 /// the job with key `build` and once in the job with key `windows-setup`,
 /// the `$RUNNER_TEMP` one once in the job named `job_name`.
