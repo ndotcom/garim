@@ -263,11 +263,24 @@ first rehearsal.)
 
 ## Before a tag
 
-- No tag is cut between the merge of the automatic update check (the
-  setting 자동 업데이트, on by default) and the merge of the install
-  (ADR-0029's install slice): a release in between would ship a switch
-  named for updating that only checks, against the maintainer's scope
-  for 0.1.0 (ADR-0029, "The maintainer's word", item 2).
+- No release is published between the merge of the automatic update
+  check (the setting 자동 업데이트, on by default) and the merge of the
+  install (ADR-0029's install slices): a release in between would ship
+  a switch named for updating that only checks, against the
+  maintainer's scope for 0.1.0 (ADR-0029, "The maintainer's word",
+  item 2). A tag whose release stays a draft (a signing rehearsal) is
+  allowed in that time. This sentence read "no tag is cut" until
+  2026-12-16; `v0.0.4` was cut against it on 2026-12-15 as a draft that
+  was never published, and the maintainer approved the present wording
+  on 2026-12-16 ("응").
+- The automatic update's rehearsal (ADR-0029, R-1) is a gate before the
+  0.1.0 tag, not before the install slices merge: it needs two
+  PUBLISHED rehearsal releases that already hold the whole updater (the
+  first with it, the second to be updated to), each published on the
+  maintainer's word, and the rows ADR-0029 and ADR-0019 owe are read on
+  them. Before an install slice merges: its red teams and reviews, the
+  tests against a stand-in release host and directory, and the whole
+  run.
 - No tag is cut until the licence of the default background photographs
   that are compiled into the binary has been read at its source: the
   archived Unsplash licence page of 2017-05-02
