@@ -439,6 +439,21 @@ accepted the_bundle_host_lines_that_place_the_extension_pass \
          >>"$m/scripts/bundle-host.sh"'
 accepted a_whole_line_comment_naming_the_bundled_extension_passes \
     'echo "  # \$embedded and \${embedded} under SystemExtensions/" >>"$m/scripts/bundle-host.sh"'
+refused a_swift_path_outside_the_block_fails \
+    'echo "set(EXTRA CameraExtension/Extra.swift)" >>"$m/CMakeLists.txt"' \
+    'CMakeLists.txt:30:'
+refused a_later_osx_setting_outside_the_block_fails \
+    'echo "set(CMAKE_OSX_ARCHITECTURES x86_64)" >>"$m/CMakeLists.txt"' \
+    'CMakeLists.txt:30:'
+refused compile_definitions_outside_the_block_fail \
+    'echo "add_compile_definitions(FOO)" >>"$m/CMakeLists.txt"' \
+    'CMakeLists.txt:30:'
+refused compile_options_outside_the_block_fail \
+    'echo "add_compile_options(-Onone)" >>"$m/CMakeLists.txt"' \
+    'CMakeLists.txt:30:'
+refused the_allowed_ditto_line_with_more_on_it_fails \
+    'echo "ditto \"\$extension\" \"\$contents/Library/SystemExtensions/\$(basename \"\$extension\")\"; plutil -replace X -string y \"\$embedded/Contents/Info.plist\"" >>"$m/scripts/bundle-host.sh"' \
+    'bundle-host.sh:9:'
 refused a_missing_listed_source_fails 'rm "$m/CameraExtension/Stream.swift"' \
     'CameraExtension/Stream.swift is listed but does not exist'
 if [[ $(id -u) -eq 0 ]]; then

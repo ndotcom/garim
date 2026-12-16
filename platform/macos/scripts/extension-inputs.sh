@@ -43,9 +43,12 @@
 #     only directly followed by / (a path given to another target; a Swift
 #     file compiled into the extension is in the lists, inside the block)
 #     or inside one of the exact mentions of OUTSIDE_MENTIONS below.
-#   - Outside the block no CMAKE_XCODE_ATTRIBUTE_ and no CMAKE_<...>FLAGS
+#   - Outside the block no CMAKE_XCODE_ATTRIBUTE_, no CMAKE_<...>FLAGS, no
+#     CMAKE_OSX_, no add_compile_definitions and no add_compile_options
 #     (a later set or append would change the block's settings or the
-#     compiler's and linker's flags for every target).
+#     compiler's and linker's flags for every target), and no
+#     CameraExtension/<name>.swift path (a source list kept in a variable
+#     outside and used inside would add a source the digest never reads).
 #   - Nowhere set_source_files_properties (it could change how an extension
 #     source compiles from anywhere), and nowhere include( or
 #     add_subdirectory( (a file pulled in is never read by the digest),
@@ -72,8 +75,10 @@
 # then ${t}Extension), which none of the rules above can read; a build
 # step on another target that writes into the extension through
 # $<TARGET_BUNDLE_DIR:CameraExtension>; a bracket comment followed by code
-# on one line; and a line of bundle-host.sh that reaches the bundled
-# extension by a path built without those words.
+# on one line; a .swift path inside the block held in a generator
+# expression; a line of bundle-host.sh that reaches the bundled extension
+# by a path built without those words; and a line of bundle-host.sh that
+# writes into the built extension before it is copied.
 #
 # usage: extension-inputs.sh <repository root>
 # Exit 0 with the 64 lower-case hex digits on stdout and nothing else; 1
@@ -244,12 +249,14 @@ check_cmake_rules() {
         fi
         [[ $line != *CMAKE_XCODE_ATTRIBUTE_* ]] ||
             fail "$cmake_file:$number: CMAKE_XCODE_ATTRIBUTE_ outside the marked block would override the extension's setting"
-        [[ ! $line =~ CMAKE_[A-Za-z_]*FLAGS ]] ||
-            fail "$cmake_file:$number: ${BASH_REMATCH[0]} outside the marked block would change the extension's compiler or linker flags"
+        [[ ! $line =~ CMAKE_[A-Za-z_]*FLAGS|CMAKE_OSX_|add_compile_definitions|add_compile_options ]] ||
+            fail "$cmake_file:$number: ${BASH_REMATCH[0]} outside the marked block would change how the extension is built"
         rest=$line
         for mention in "${OUTSIDE_MENTIONS[@]}"; do rest=${rest//"$mention"/ }; done
         [[ ! $rest =~ (^|[^A-Za-z0-9_])$targets([^A-Za-z0-9_/]|$) ]] ||
             fail "$cmake_file:$number: ${BASH_REMATCH[2]} outside the marked block, other than as a path or an allowed mention: $line"
+        [[ ! $line =~ CameraExtension/[^[:space:]\)\"]*\.swift ]] ||
+            fail "$cmake_file:$number: ${BASH_REMATCH[0]} outside the marked block: a source the digest would not read"
     done < <(lines_of "$root/$cmake_file")
     listed=$(grep -c . <<<"$sources")
     [[ $swift -eq $listed ]] ||
