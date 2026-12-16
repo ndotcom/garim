@@ -7,7 +7,9 @@
 //! called with a trigger [`may_check`] allows, and only after the key list
 //! holds keys. A press always may; the schedule only where the system
 //! offers the automatic check, while the user's setting is on and the
-//! check at start has passed. Nothing about a check is stored. A
+//! check at start has passed. Nothing about a check is written anywhere;
+//! the last verified answer (its version, its date and the signed macOS
+//! file's name, size and hash) is kept in memory for the run only. A
 //! check sends one GET of a fixed address (no version, no id), the same
 //! for a press and the schedule, and follows
 //! redirects only to GitHub's hosts; the file is verified with a
@@ -334,7 +336,8 @@ pub enum InstallRetry {
 }
 
 /// What the last verified check found: a version above the running one and
-/// what its manifest offers this Mac. In memory only, never written.
+/// what the manifest's macOS table offers, kept on every system. In memory
+/// only, never written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Found {
     /// The newer release's version.
@@ -356,7 +359,10 @@ struct Run {
     state: UpdateState,
     finished: u64,
     /// Set by a verified "newer", cleared by a verified "up to date", left
-    /// by a failed check: a network error does not unsay a found version.
+    /// as it was by every failed check, a verified manifest this version
+    /// cannot read (`Format`, `TooOldToRead`) included: a failed check is
+    /// not a verified answer about what exists, so it neither sets nor
+    /// unsays a found version.
     found: Option<Found>,
 }
 

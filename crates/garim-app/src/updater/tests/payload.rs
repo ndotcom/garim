@@ -339,14 +339,17 @@ fn newer(file: Result<Payload, PayloadError>) -> Result<Verdict, ReadError> {
     })
 }
 
-/// The version and the date of a verdict, without its file.
-fn version_and_date(verdict: Result<Verdict, ReadError>) -> Option<(Version, String)> {
-    match verdict {
-        Ok(Verdict::Newer {
+/// A read without the newer verdict's file: `Ok(Some)` the version and the
+/// date of a newer release, `Ok(None)` up to date, `Err` the kind.
+fn without_file(
+    verdict: Result<Verdict, ReadError>,
+) -> Result<Option<(Version, String)>, ReadError> {
+    verdict.map(|verdict| match verdict {
+        Verdict::Newer {
             version, released, ..
-        }) => Some((version, released)),
-        _ => None,
-    }
+        } => Some((version, released)),
+        Verdict::UpToDate => None,
+    })
 }
 
 #[test]
@@ -358,12 +361,7 @@ fn the_table_does_not_change_the_verdict() {
             parse_verified(with.as_bytes(), running),
             parse_verified(without.as_bytes(), running),
         );
-        assert_eq!(with.is_ok(), without.is_ok(), "{running}");
-        assert_eq!(
-            version_and_date(with),
-            version_and_date(without),
-            "{running}"
-        );
+        assert_eq!(without_file(with), without_file(without), "{running}");
     }
 }
 

@@ -15,7 +15,8 @@ use super::fixtures::{GOOD, OTHER_KEY, OTHER_TEST_KEY, TEST_KEY};
 use crate::updater::manifest::{Payload, PayloadError, ReadError, Verdict, read};
 use crate::updater::{
     Asked, Automatic, FailureKind, Found, Get, KEYS, QUIET_LOG_TARGETS, Reply, SelfOff,
-    SelfVerdict, Team, Trigger, UpdateHandle, UpdateState, Version, may_check, product_keys,
+    SelfVerdict, Team, Trigger, UpdateHandle, UpdateState, Version, may_check, outcome,
+    product_keys,
 };
 
 /// Replies with `body` as a 200, after `gate` lets it go when there is one.
@@ -938,6 +939,61 @@ const EVERY_FAILURE: [FailureKind; 12] = [
     FailureKind::Panicked,
     FailureKind::Spawn,
 ];
+
+/// Each kind's place in [`EVERY_FAILURE`]. The match has no wildcard arm,
+/// so a new kind does not compile until it is placed, and the test below
+/// then fails until the list holds it.
+fn place_in_every_failure(kind: FailureKind) -> usize {
+    match kind {
+        FailureKind::Connect => 0,
+        FailureKind::Tls => 1,
+        FailureKind::Timeout => 2,
+        FailureKind::Status => 3,
+        FailureKind::Redirect => 4,
+        FailureKind::TooLong => 5,
+        FailureKind::Malformed => 6,
+        FailureKind::Signature => 7,
+        FailureKind::Format => 8,
+        FailureKind::TooOldToRead => 9,
+        FailureKind::Panicked => 10,
+        FailureKind::Spawn => 11,
+    }
+}
+
+#[test]
+fn every_failure_lists_each_kind_once() {
+    for (at, kind) in EVERY_FAILURE.into_iter().enumerate() {
+        assert_eq!(place_in_every_failure(kind), at, "{kind:?}");
+    }
+}
+
+#[test]
+fn a_finished_check_logs_a_fixed_word_for_each_outcome() {
+    assert_eq!(outcome(&Ok(Verdict::UpToDate)), "up to date");
+    assert_eq!(outcome(&newer("0.2.0", a_file("a.zip"))), "newer release");
+    assert_eq!(outcome(&newer("0.2.0", Ok(Payload::None))), "newer release");
+    let words: Vec<&str> = EVERY_FAILURE
+        .into_iter()
+        .map(|kind| outcome(&Err(kind)))
+        .collect();
+    assert_eq!(
+        words,
+        [
+            "failed: connect",
+            "failed: tls",
+            "failed: timeout",
+            "failed: status",
+            "failed: redirect",
+            "failed: too long",
+            "failed: malformed",
+            "failed: signature",
+            "failed: format",
+            "failed: too old to read",
+            "failed: panicked",
+            "failed: spawn",
+        ]
+    );
+}
 
 #[test]
 fn a_newer_check_keeps_the_version_and_its_file() {

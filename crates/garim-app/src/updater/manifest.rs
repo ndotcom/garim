@@ -119,7 +119,9 @@ pub(crate) fn verify<'a>(body: &'a [u8], keys: &[PublicKey]) -> Result<&'a [u8],
 /// ignored) with `format` the integer 1, `version` and `min_reader` as
 /// [`Version`]s, and `released` a `YYYY-MM-DD` string. A running
 /// `x.y.z-anything` counts as `x.y.z` against `min_reader` and as below
-/// `x.y.z` against `version`; build metadata `+…` is dropped first.
+/// `x.y.z` against `version`; build metadata `+…` is dropped first. A
+/// newer verdict carries [`macos_payload`] of the same text, read after the
+/// comparison.
 pub(crate) fn parse_verified(manifest: &[u8], running: &str) -> Result<Verdict, ReadError> {
     let text = std::str::from_utf8(manifest).map_err(|_| ReadError::Malformed)?;
     let table: toml::Table = text.parse().map_err(|_| ReadError::Malformed)?;
