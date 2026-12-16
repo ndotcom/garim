@@ -294,6 +294,7 @@ mod plan;
 mod rows;
 mod stands;
 mod tag;
+mod temporal;
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -2305,8 +2306,13 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), Failure> {
         .map(|time| time.saturating_sub(start))
         .collect();
     let frames = paths.len();
+    // MEASUREMENT ONLY: the matte's temporal step, with --background.
+    if options.background.is_some() {
+        temporal::start();
+    }
     let measured = measure(&options, (paths, offsets), export_dir, segmenter)?;
     out.write_all(report(&options, frames, &measured).as_bytes())?;
+    out.write_all(temporal::finish().as_bytes())?;
     // A stage that stopped the run is its cause, before a stall it led to.
     match (measured.readings.stopped_by, measured.feed.lockstep_end) {
         (Some(error), _) => Err(Failure::Stopped(error)),

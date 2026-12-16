@@ -633,6 +633,10 @@ impl MatteStore {
                 .max_by_key(|(_, slot)| slot.stamp().map(FrameStamp::sequence))?;
             out.get_mut(size)?.copy_from(slot).then_some(size)
         });
+        // MEASUREMENT ONLY: the frame and the matte offered for it.
+        if let Some(hook) = measure::age_hook() {
+            hook(frame, found.and_then(|size| out.get(size)?.stamp()));
+        }
         for (size, matte) in out.iter_mut().enumerate() {
             if found != Some(size) && matte.stamp().is_some() {
                 matte.clear();
@@ -670,6 +674,13 @@ const SMOOTHSTEP_HIGH: f32 = 0.50;
 /// The smoothstep's bounds for `kind`'s weights. The multiclass kind's are
 /// to be fixed by measurement over the clips before a slice that runs it
 /// merges (the design's §6); until then they are the landscape kind's.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "measurement branch: replaced by the measured rule"
+    )
+)]
 pub(super) fn smoothstep_bounds(kind: SegmenterKind) -> (f32, f32) {
     match kind {
         SegmenterKind::Landscape | SegmenterKind::Multiclass => (SMOOTHSTEP_LOW, SMOOTHSTEP_HIGH),
@@ -718,6 +729,13 @@ pub(super) fn smoothing(previous: Option<FrameStamp>, input: FrameStamp) -> Smoo
 /// for `Unchanged` (no matte this input). The caller hands slices of one
 /// kind's length: a debug build asserts it; a release build walks unequal
 /// slices to the shorter, never a panic.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "measurement branch: replaced by the measured rule"
+    )
+)]
 pub(super) fn smooth(step: Smoothing, probabilities: &[f32], state: &mut [f32]) -> bool {
     debug_assert_eq!(probabilities.len(), state.len());
     let pairs = state.iter_mut().zip(probabilities);
@@ -1024,6 +1042,161 @@ impl<S: Segment> Taken<'_, S> {
     }
 }
 
+/// MEASUREMENT ONLY (branch `measure/matte-temporal`, never merged): the
+/// temporal rule and the smoothstep's bounds chosen by two environment
+/// variables read once, and two hooks through which `replay_measure`
+/// reads each matte step's raw probabilities and alpha and each composed
+/// frame's matte. Hooks are plain function pointers set once before the
+/// loop starts; calling one allocates nothing here.
+#[expect(missing_docs, reason = "measurement branch, never merged")]
+pub mod measure {
+    use std::sync::OnceLock;
+    use std::time::Duration;
+
+    use garim_core::FrameStamp;
+    use garim_vision::SegmenterKind;
+
+    /// The temporal rule (`GARIM_MEASURE_MATTE_TEMPORAL`).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Rule {
+        /// `ema:k`: `s = (1 - w) p + w s_prev`, `w = k^(dt / T)`; today's
+        /// is `ema:0.75`. Held as the exponent that turns today's
+        /// `0.75^(dt / T)` into `k^(dt / T)`.
+        Ema { kept: f32, exponent: f32 },
+        /// `none`: `s = p`.
+        None,
+        /// `uncertain:r`: MediaPipe's `SegmentationSmoothingCalculator`,
+        /// `s = p + (s_prev - p) u(p) r`, per run (no time weighting).
+        Uncertain(f32),
+    }
+
+    /// The rule and the smoothstep's bounds of this process.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Config {
+        pub rule: Rule,
+        pub bounds: (f32, f32),
+    }
+
+    /// `ema:0.75` and `(0.10, 0.50)`: today's.
+    const TODAY: Config = Config {
+        rule: Rule::Ema {
+            kept: 0.75,
+            exponent: 1.0,
+        },
+        bounds: (0.10, 0.50),
+    };
+
+    /// Parses the two variables' values (`None`: unset). An unparsable
+    /// value is today's, and `config_words` says which was taken.
+    pub fn parse(temporal: Option<&str>, bounds: Option<&str>) -> Config {
+        let rule = match temporal.map(|word| word.split_once(':').unwrap_or((word, ""))) {
+            Some(("none", _)) => Rule::None,
+            Some(("ema", k)) => match k.parse::<f32>() {
+                Ok(kept) if kept > 0.0 && kept < 1.0 => Rule::Ema {
+                    kept,
+                    exponent: (f64::from(kept).ln() / 0.75f64.ln()) as f32,
+                },
+                _ => TODAY.rule,
+            },
+            Some(("uncertain", r)) => match r.parse::<f32>() {
+                Ok(ratio) if (0.0..=1.0).contains(&ratio) => Rule::Uncertain(ratio),
+                _ => TODAY.rule,
+            },
+            _ => TODAY.rule,
+        };
+        let bounds = bounds
+            .and_then(|word| word.split_once(','))
+            .and_then(|(low, high)| Some((low.trim().parse().ok()?, high.trim().parse().ok()?)))
+            .filter(|&(low, high): &(f32, f32)| low < high)
+            .unwrap_or(TODAY.bounds);
+        Config { rule, bounds }
+    }
+
+    /// This process's configuration, read from the environment once.
+    pub fn config() -> Config {
+        static CONFIG: OnceLock<Config> = OnceLock::new();
+        *CONFIG.get_or_init(|| {
+            let read = |name| std::env::var(name).ok();
+            let temporal = read("GARIM_MEASURE_MATTE_TEMPORAL");
+            let bounds = read("GARIM_MEASURE_MATTE_SMOOTHSTEP");
+            parse(temporal.as_deref(), bounds.as_deref())
+        })
+    }
+
+    /// MediaPipe's uncertainty of a probability: `1 - (1 - e(p))^2` with
+    /// `e` the binary entropy in bits, so 1 at p = 0.5 and 0 at 0 and 1
+    /// (the proto: "a pixel is uncertain if its value is close to the
+    /// middle"; the calculator's comment writes `H = 1 + (p log p + ...)
+    /// / log 2`, which is `1 - e`, and its polynomial is 1 at 0.5).
+    pub fn uncertainty(p: f32) -> f32 {
+        if p <= 0.0 || p >= 1.0 || p.is_nan() {
+            return 0.0;
+        }
+        let entropy = -(p * p.ln() + (1.0 - p) * (1.0 - p).ln()) / std::f32::consts::LN_2;
+        (1.0 - (1.0 - entropy) * (1.0 - entropy)).clamp(0.0, 1.0)
+    }
+
+    /// One matte step, as the hook sees it.
+    pub struct Step<'a> {
+        pub stamp: FrameStamp,
+        pub kind: SegmenterKind,
+        /// Today's step for this input: `None` a reset, `Some(w)` a blend
+        /// keeping `w = 0.75^(dt / T)` of the state.
+        pub today: Option<f32>,
+        /// The model's probabilities of this run, the kind's length.
+        pub probabilities: &'a [f32],
+        /// The matte made from them, the kind's length.
+        pub alpha: &'a [u8],
+        /// The smoothing and the smoothstep, not the model's run.
+        pub took: Duration,
+    }
+
+    pub type StepHook = fn(&Step<'_>);
+    /// The frame composed and the matte offered for it (`None`: none).
+    pub type AgeHook = fn(FrameStamp, Option<FrameStamp>);
+
+    static STEP: OnceLock<StepHook> = OnceLock::new();
+    static AGE: OnceLock<AgeHook> = OnceLock::new();
+
+    /// Sets both hooks once, before any loop starts; a second call is
+    /// ignored.
+    pub fn set_hooks(step: StepHook, age: AgeHook) {
+        let _ = STEP.set(step);
+        let _ = AGE.set(age);
+    }
+
+    pub(super) fn step_hook() -> Option<StepHook> {
+        STEP.get().copied()
+    }
+
+    pub(super) fn age_hook() -> Option<AgeHook> {
+        AGE.get().copied()
+    }
+}
+
+/// `smooth` under the measured rule: `step` is today's (its weight is
+/// today's `0.75^(dt / T)`); a reset and `Unchanged` are as today's.
+fn smooth_measured(
+    step: Smoothing,
+    rule: measure::Rule,
+    probabilities: &[f32],
+    state: &mut [f32],
+) -> bool {
+    let pairs = state.iter_mut().zip(probabilities);
+    match (step, rule) {
+        (Smoothing::Unchanged, _) => return false,
+        (Smoothing::Reset, _) | (_, measure::Rule::None) => pairs.for_each(|(s, &p)| *s = p),
+        (Smoothing::Blend(kept), measure::Rule::Ema { exponent, .. }) => {
+            let kept = kept.powf(exponent);
+            pairs.for_each(|(s, &p)| *s = (1.0 - kept) * p + kept * *s);
+        }
+        (Smoothing::Blend(_), measure::Rule::Uncertain(ratio)) => {
+            pairs.for_each(|(s, &p)| *s = p + (*s - p) * measure::uncertainty(p) * ratio);
+        }
+    }
+    true
+}
+
 /// After a run of a segmenter of `kind`: smooths the kind's part of the
 /// probabilities into the kind's part of the state and, unless the gap was
 /// zero, writes the kind's matte and stores it (a `put` the store refuses
@@ -1040,9 +1213,25 @@ fn smooth_and_store(
     let step = smoothing(previous, stamp);
     let length = kind.len();
     let state = &mut buffers.state[..length];
-    if smooth(step, &buffers.probabilities[..length], state) {
+    let config = measure::config();
+    let began = std::time::Instant::now();
+    if smooth_measured(step, config.rule, &buffers.probabilities[..length], state) {
         let work = &mut buffers.work[kind_index(kind)];
-        matte_alpha(state, work.alpha_mut(), smoothstep_bounds(kind));
+        matte_alpha(state, work.alpha_mut(), config.bounds);
+        let took = began.elapsed();
+        if let Some(hook) = measure::step_hook() {
+            hook(&measure::Step {
+                stamp,
+                kind,
+                today: match step {
+                    Smoothing::Blend(kept) => Some(kept),
+                    _ => None,
+                },
+                probabilities: &buffers.probabilities[..length],
+                alpha: &work.alpha()[..length],
+                took,
+            });
+        }
         work.commit(stamp);
         store.put(work, store_count);
     }
