@@ -182,6 +182,15 @@ fn open_window(
     // the update directory"); on a thread of its own, so the window does
     // not wait for it.
     garim_app::platform::clear_update_leftovers();
+    // MEASUREMENT (branch measure/hidden-start, never merged): a measurement
+    // start makes no update check. The scratch build shares the user's
+    // settings, and none of its many starts may be able to ask the network.
+    let update_seam = if garim_app::platform::measure_hidden().is_some() {
+        tracing::info!("measure: hidden: no update check in this start");
+        garim_app::window::UpdateSeam::unavailable()
+    } else {
+        garim_app::window::UpdateSeam::of(updates)
+    };
     let parts = garim_app::window::Parts {
         strings: i18n::Strings::new(locale),
         system_languages,
@@ -192,7 +201,8 @@ fn open_window(
         // Taken before the source moves into the keeper.
         access: garim_app::window::CameraAccess::of(source.access_handle()),
         driver: garim_app::window::DriverSetupSeam::of(source.driver_setup()),
-        updates: garim_app::window::UpdateSeam::of(updates),
+        // MEASUREMENT (branch measure/hidden-start, never merged)
+        updates: update_seam,
         // The window releases and retakes the lock through it when Garim
         // restarts itself.
         restart: garim_app::window::RestartSeam::of(lock, marker),

@@ -910,7 +910,10 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             // `context.rs`: `send_viewport_cmd_to` pushes, only `end_pass`
             // and `run_logic` take).
             app.measure.mode = platform::measure_hidden();
-            if app.measure.mode.is_some() {
+            if let Some(mode) = app.measure.mode {
+                // MEASUREMENT (branch measure/hidden-start, never merged):
+                // logged again here, where logging is surely set up.
+                tracing::info!(mode = ?mode, "measure: hidden: mode at the creator");
                 // MEASUREMENT (branch measure/hidden-start, never merged; a
                 // sleep on the main thread is acceptable only here): the
                 // measuring tool's capture can attach only once the process
