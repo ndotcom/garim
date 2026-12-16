@@ -418,7 +418,10 @@ design's; note, D3):
   replaced the extension and then died; the user's own Quit of the old
   Garim, or its crash, in the seconds the successor is still trying the
   lock.
-- **R5. The chain ends, and nothing sits unseen.** An update start is
+- **R5. The chain ends, and nothing sits unseen.** [Changed 2026-12-16:
+  see the amendment 'an update that leaves the extension alone': the
+  chain below runs only when the update start replaced the extension,
+  and its last frame is another.] An update start is
   blind to Garim Camera once (measured on the development Mac: six of
   six) and restarts itself once with NO WINDOW. A start with no window
   does not exist in Garim today (every start opens its window, and a
@@ -1332,6 +1335,76 @@ entry; no download or install begins before a start's sweep has ended;
 a download is stopped before a restart releases the lock. The sweep
 never lists or touches the update directory's siblings (another
 directory of Garim's, the CoreML cache of ADR-0028, lies beside it).
+
+### Amendment, 2026-12-15: no pressed install without a switched-on camera extension; one line in About
+
+Entered by the coordinator as this ADR's owner, on two questions from
+the UI lane's design of what About shows of an install (slice G8);
+self-approved under the maintainer's delegation of 2026-12-02 and
+reported to them; wording to be reviewed by the maintainer.
+
+1. **Section 7, the camera extension (the paragraph "An update whose
+   camera extension would need the user's approval").** Its last clause
+   said that without a switched-on extension About "waits for a press".
+   It does not: a press installs under the same conditions as an
+   unattended install in this respect. While no switched-on camera
+   extension of Garim's own exists, About offers no install button; it
+   says that a newer version exists and that it can be installed once
+   Garim Camera is switched on (`about-install-camera-off`). Why: the
+   reason of that paragraph holds for a press as well. An install that
+   replaces the app while its extension is not switched on leaves the
+   new extension waiting for the user's approval in System Settings, at
+   a moment the user did not choose and from a start that shows only a
+   window; the set-up screen already leads the user through that
+   approval, and after it the update installs as any other. This makes
+   the pressed install stricter, never looser. The switch off
+   (section 10) changes nothing here: a press offers the install only
+   when the extension is switched on.
+2. **Section 8, what About shows.** "About shows this run's last check,
+   its result and the version found" stays, and an install's states
+   (offered, downloading, ready, installing, failed, not possible on
+   this copy) are shown in the SAME one line under the version, not in
+   a second one: the first state that applies is shown, an install's
+   state before the check's result. One line has one announcement for
+   assistive technology and cannot contradict itself (a second line
+   could say "up to date" beside "installing"). The exact order and
+   texts are `docs/ui-spec.md` 7.1's.
+
+### Amendment, 2026-12-16: an update that leaves the extension alone; the blind chain's last frame
+
+Entered by the coordinator as this ADR's owner; self-approved under the
+maintainer's delegation of 2026-12-02 where it is the coordinator's own,
+and on the maintainer's word where one is quoted; wording to be reviewed
+by the maintainer.
+
+1. **R5 and the extension's own version.** An update start replaces the
+   camera extension only when the extension's version differs from the
+   installed one's (ADR-0019's and ADR-0012's amendments of this day).
+   Between releases it only rises; the updater installs only newer
+   versions, so an older extension comes back only when a user puts an
+   older Garim in by hand, and only if that Garim's extension version
+   differs. When the version does not differ the start is EXPECTED not
+   to be blind and not to restart: measured once, for a manual start of
+   a newer host over a kept extension, on one Mac (2026-12-16: the
+   camera found at the first look, no restart). That an automatic update
+   start behaves the same, and that an open reader keeps its picture
+   across such an update, are owed by rehearsal rows.
+2. **An update that changes the extension is installed unattended like
+   any other.** Asked whether such an update should install only on a
+   press, the maintainer answered "자동업데이트가 낫지 않을까"
+   (2026-12-16), read by the coordinator as: decision B stands whole.
+3. **R5's last frame.** When an update start did replace the extension
+   and the restarted Garim still does not list the camera, it shows its
+   window as R5 says, and the frame it shows is the last set-up screen
+   as ADR-0012's amendment of this day changes it (switch Garim Camera
+   off and on; quit and open Garim; restart the Mac), not the earlier
+   "open Garim again". This is one of two cases in which an unattended
+   update ends with a window the user did not ask for (the other: R4's
+   failed undo); without it a user would learn that the camera is gone
+   inside a call. The fault behind it (macOS not starting a replaced
+   camera extension) is a stated limit of the automatic update; a
+   release that changes the extension says so in its notes, with the
+   cures in their order and the last resort.
 
 ## Pros and Cons of the Options
 

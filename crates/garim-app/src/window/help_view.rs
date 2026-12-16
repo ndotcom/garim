@@ -24,6 +24,7 @@ use egui::accesskit::Role;
 use egui::{Event, Id, Key, Rect, Sense, Ui, UiBuilder, vec2};
 
 use crate::i18n::Strings;
+use crate::platform::System;
 use crate::theme::tokens::{self, radius};
 use crate::window::group::{focus_ring, keyboard_mark, pointer_acted_in};
 use crate::window::info_view::{ROW, header, padded, text};
@@ -62,7 +63,7 @@ pub(crate) const SECTIONS: [Section; 9] = [
     },
     Section {
         heading: "help-missing-title",
-        paragraphs: &["help-missing-1"],
+        paragraphs: &["help-missing-1", "help-missing-2", "help-missing-3"],
     },
     Section {
         heading: "help-grey-title",
@@ -94,6 +95,16 @@ pub(crate) const SECTIONS: [Section; 9] = [
     },
 ];
 
+/// The paragraphs shown on macOS only: Garim Camera's switch in System
+/// Settings, a restart of the Mac and a new install of the camera
+/// extension are macOS's.
+const MACOS_ONLY: [&str; 2] = ["help-missing-2", "help-missing-3"];
+
+/// Whether the paragraph `id` of [`SECTIONS`] is shown on `system`.
+pub(crate) fn shown_on(id: &str, system: System) -> bool {
+    system == System::Macos || !MACOS_ONLY.contains(&id)
+}
+
 /// The identifiers of `help.ftl`, for the tests that hold the files and
 /// the code to the same list.
 #[cfg(test)]
@@ -104,6 +115,8 @@ pub(crate) const HELP_IDS: &[&str] = &[
     "help-choose-2",
     "help-missing-title",
     "help-missing-1",
+    "help-missing-2",
+    "help-missing-3",
     "help-grey-title",
     "help-grey-1",
     "help-grey-2",
@@ -127,9 +140,9 @@ pub(crate) const HELP_IDS: &[&str] = &[
 ];
 
 /// Draws the Help body into `ui`: `warning`, when given, as a strip at the
-/// top that stays put, then the page in its scrolling region. Asks for
-/// nothing and never fails.
-pub(crate) fn help_view(ui: &mut Ui, strings: &Strings, warning: Option<&str>) {
+/// top that stays put, then the page for `system` in its scrolling region.
+/// Asks for nothing and never fails.
+pub(crate) fn help_view(ui: &mut Ui, strings: &Strings, system: System, warning: Option<&str>) {
     if let Some(text) = warning {
         warning_strip(ui, text);
     }
@@ -156,7 +169,7 @@ pub(crate) fn help_view(ui: &mut Ui, strings: &Strings, warning: Option<&str>) {
                     let delta = scroll.delta(ui.clip_rect().height());
                     ui.scroll_with_delta(vec2(0.0, delta));
                 }
-                page(ui, strings);
+                page(ui, strings, system);
             });
         scroll.is_some()
     });
@@ -170,13 +183,14 @@ pub(crate) fn help_view(ui: &mut Ui, strings: &Strings, warning: Option<&str>) {
 }
 
 /// The sections of [`SECTIONS`], top to bottom: each heading as the
-/// information screens' headers, each paragraph as their paragraphs.
-fn page(ui: &mut Ui, strings: &Strings) {
+/// information screens' headers, each paragraph shown on `system`
+/// ([`shown_on`]) as their paragraphs.
+fn page(ui: &mut Ui, strings: &Strings, system: System) {
     // The rows carry their own padding, as on the information screens.
     ui.spacing_mut().item_spacing.y = 0.0;
     for section in &SECTIONS {
         header(ui, &strings.label(section.heading));
-        for id in section.paragraphs {
+        for id in section.paragraphs.iter().filter(|id| shown_on(id, system)) {
             padded(ui, ROW, |ui| {
                 text(ui, &strings.label(id), &tokens::T5_REGULAR, false);
             });

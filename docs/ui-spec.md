@@ -729,7 +729,9 @@ under the maintainer's delegation; wording to be reviewed by them):
   | Not installed yet | "이제 마스크를 직접 쓰지 않아도 돼요" · macOS 15 and later: "먼저 Garim Camera를 설치해 주세요. 시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." · macOS 14 (a draft): "먼저 Garim Camera를 설치해 주세요. 시스템 설정의 개인정보 보호 및 보안 > 보안에서 Garim Camera를 허용하면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." | 시스템 설정 열기 |
   | Installed, switched off or awaiting approval | "Garim Camera가 아직 꺼져 있어요" · 15 and later: "시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 켜 주세요." · 14: "시스템 설정의 개인정보 보호 및 보안 > 보안에서 허용해 주세요." | 시스템 설정 열기 |
   | Switched on, but this Garim cannot see the camera, and Garim may not restart itself just now | "가림을 다시 시작해 주세요" · "Garim Camera는 켜졌어요. 가림을 다시 시작하면 돼요." | 다시 시작 |
-  | A Garim that restarted itself and still cannot see the camera | "가림을 다시 시작해 주세요" · "다시 시작했지만 Garim Camera를 아직 찾지 못했어요. 가림을 종료한 뒤 다시 열어 주세요." | 가림 종료 |
+  | A Garim that restarted itself and still cannot see the camera, macOS 15 and later, first | "Garim Camera를 아직 찾지 못했어요" · "가림을 다시 시작했어요. 시스템 설정에서 Garim Camera를 껐다가 다시 켜 주세요." | 시스템 설정 열기 |
+  | The same, once this Garim has seen Garim Camera switched off, and whenever the screen returns after that | "가림을 종료한 뒤 다시 열어 주세요" · "그래도 Garim Camera를 찾지 못하면 Mac을 다시 시작해 주세요." | 가림 종료 |
+  | The same on macOS 14 (not measured on 14) | "Garim Camera를 아직 찾지 못했어요" · "가림을 종료한 뒤 다시 열어 주세요. 그래도 찾지 못하면 Mac을 다시 시작해 주세요." | 가림 종료 |
   | The restart could not be made | "가림을 다시 시작해 주세요" · "가림을 다시 시작하지 못했어요. 가림을 종료한 뒤 다시 열어 주세요." | 가림 종료 |
   | Completes after a restart of the Mac | "Mac을 다시 시작해 주세요" · "다시 시작하면 Garim Camera 설치가 끝나요." | none |
   | Garim does not run from the Applications folder | "가림을 응용 프로그램 폴더로 옮겨 주세요" · "옮긴 뒤 가림을 다시 열면 Garim Camera를 설치할 수 있어요." | 가림 종료 |
@@ -741,9 +743,38 @@ under the maintainer's delegation; wording to be reviewed by them):
   The four strings of the last two rows are drafts for the maintainer's
   wording pass.
 
+  The three rows of a Garim that restarted itself and still cannot see
+  the camera (entered by the coordinator on 2026-12-16; ADR-0012's
+  amendment of that day; every string a draft for the maintainer's
+  wording pass). This state is what a user meets when macOS has not
+  started a replaced camera extension, a fault of the system that Garim
+  cannot cure, and also whenever the camera stays unlisted for another
+  reason: the words claim no cause. Quitting and opening Garim alone,
+  which this screen asked for until then, does not help in that case.
+  So the user is led through what does, one sentence and one action at
+  a time (section 1): first to switch Garim Camera off and on, the
+  button opening System Settings at the extension's switch; while it is
+  off the guide shows the still-off screen, and when it is on again and
+  this Garim still cannot see the camera, the second row, which asks to
+  quit and open Garim and names the Mac's restart as what is left. The
+  second row is shown only after this Garim has SEEN the extension
+  switched off, never because the button was pressed or the window came
+  back to the front (the hosts read for this advance on an observed
+  state, none on a press). On macOS 14 the settings page offers no such
+  switch as far as is known (not measured on 14), so the screen starts
+  at the second step under the first headline. Help's section "목록에
+  Garim Camera가 없어요" carries the same cure in two paragraphs, on
+  macOS only, and the last resort beyond the Mac's restart: remove Garim
+  Camera in System Settings, restart the Mac, open Garim and install
+  Garim Camera again (one public report needed that; whether System
+  Settings offers the removal is not measured here). Switching Garim
+  Camera off takes it from every app that is using it, and Help says so.
+
   The screens "restart the Mac", "an administrator has blocked it" and
   "finding" have no button; every other screen has one. 시스템 설정 열기 is one
-  label on both the install screen and the still-off screen: on the
+  label on the install screen, the still-off screen and the first of
+  the three rows above (where, as on the still-off screen, it opens
+  System Settings at once): on the
   install screen the button asks the system to install Garim Camera,
   and the window opens System Settings when the system reports that
   approval is awaited (about a tenth of a second later); on the
@@ -1528,6 +1559,48 @@ fixed value as the camera select's guard in 7.)
   already there when the screen is opened is part of the page and is not
   announced; one that arrives while it is open is announced politely.
   No "last checked" time is kept or shown. While no update key is compiled in, none of this is drawn.
+- **What the line shows of an install (ADR-0029, sections 7 and 8 and
+  the amendment of 2026-12-15; entered by the coordinator on
+  2026-12-16; every sentence below is a draft for the maintainer's
+  wording pass, ids `about-install-*`).** The same ONE line, and one
+  announcement, also carries an install's state. What it shows, the
+  first rule that applies: (1) while a new version is being fetched or
+  installed, that state's line, and a check that runs meanwhile does
+  not replace it; (2) while a check runs, the checking line; (3) a
+  standing install state's line; (4) otherwise the check's result as
+  above. Under the line, on a row of its own at the trailing end, one
+  button 지금 설치 ("Install now") for the two states that can be
+  pressed; 지금 확인 is disabled while a check runs and while a version
+  is fetched or installed. Nothing of this is reachable in the product
+  until the slice that connects the install (G9). The lines, each
+  ending in the version after a colon where the sentence would need a
+  particle on it:
+  - Not possible here, no button: "새 버전이 나왔어요: <x.y.z>. 이
+    Mac에서는 가림이 설치할 수 없어요."; "… 응용 프로그램 폴더에 있을
+    때만 설치할 수 있어요."; "… Garim Camera를 켜면 설치할 수 있어요."
+    (no install button without a switched-on camera extension, also for
+    a press); "… 이 위치의 가림은 바꿀 수 없어요."; "… 이 가림은 새
+    버전을 설치할 수 없어요.".
+  - Offered, with the button (automatic update off, the extension
+    switched on): "새 버전이 나왔어요: <x.y.z>. 지금 설치를 누르면
+    받아서 설치해요.".
+  - Fetching: "새 버전을 받고 있어요: <x.y.z>".
+  - Ready: with automatic update on, no button, "새 버전을 받았어요:
+    <x.y.z>. 가림 창을 닫아 두고 카메라를 쓰는 앱이 없으면 가림이
+    설치를 시도해요."; otherwise with the button, "… 지금 설치를 누르면
+    설치해요."; after a press refused because an app is using the
+    camera, "… 카메라를 쓰는 앱이 있어서 지금은 설치할 수 없어요.".
+  - Installing: "설치하고 있어요: <x.y.z>".
+  - Not installed: "설치하지 못했어요: <x.y.z>. 가림을 다시 시작하면
+    가림이 다시 시도해요." (automatic), "… 가림을 다시 시작한 뒤에 다시
+    설치할 수 있어요.", or, with the releases row, "… 릴리스 페이지에서
+    받아 주세요.".
+  - Not fetched: "새 버전을 받지 못했어요: <x.y.z>. 나중에 가림이 다시
+    시도해요.", or, with the releases row, "… 릴리스 페이지에서 받아
+    주세요.".
+  The release's date is left out of these lines. A pressed check that
+  fails under a standing install state leaves that state's line (the
+  failure is not shown beside it: one line cannot say both).
   Precedents (read by the UI lane for its design): the checking line
   and a result with no last-checked time: Sparkle, WinSparkle, KeePassXC
   and VS Code (they show the result only for the moment; Garim keeps it

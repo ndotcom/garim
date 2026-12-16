@@ -12,6 +12,10 @@
 //! - Nothing takes the keyboard focus by itself; the button is the one
 //!   focusable control, and its focus ring shows only while it has the
 //!   focus (egui gives none on a click).
+//! - The still-missing screen (a restarted Garim still does not list Garim
+//!   Camera) has two steps, each with one button: switch Garim Camera off
+//!   and on in System Settings, then, once Garim saw it switched off, quit
+//!   and open again; on macOS 14 only the second ([`still_missing_step`]).
 //! - The button acts once per click and once per first press of Enter or
 //!   Space, never on a held key's repeats ([`pressed`]).
 //! - The ring of the waiting frames is drawn with the painter, has no
@@ -56,7 +60,11 @@ const SWITCH_ON_BODY_14_ID: &str = "setup-switch-on-body-14";
 const RESTART_GARIM_TITLE_ID: &str = "setup-restart-garim-title";
 const RESTART_GARIM_BODY_ID: &str = "setup-restart-garim-body";
 const RESTART_ID: &str = "setup-restart";
+const STILL_MISSING_TITLE_ID: &str = "setup-still-missing-title";
 const STILL_MISSING_BODY_ID: &str = "setup-still-missing-body";
+const REOPEN_TITLE_ID: &str = "setup-reopen-title";
+const REOPEN_BODY_ID: &str = "setup-reopen-body";
+const REOPEN_BODY_14_ID: &str = "setup-reopen-body-14";
 const RESTART_FAILED_BODY_ID: &str = "setup-restart-failed-body";
 const QUIT_ID: &str = "setup-quit";
 const RESTART_MAC_TITLE_ID: &str = "setup-restart-mac-title";
@@ -96,7 +104,11 @@ pub(crate) const SETUP_IDS: &[&str] = &[
     RESTART_GARIM_TITLE_ID,
     RESTART_GARIM_BODY_ID,
     RESTART_ID,
+    STILL_MISSING_TITLE_ID,
     STILL_MISSING_BODY_ID,
+    REOPEN_TITLE_ID,
+    REOPEN_BODY_ID,
+    REOPEN_BODY_14_ID,
     RESTART_FAILED_BODY_ID,
     QUIT_ID,
     RESTART_MAC_TITLE_ID,
@@ -178,6 +190,32 @@ pub(crate) fn ring_angle(ring: Ring) -> f32 {
     (turns * std::f64::consts::TAU) as f32
 }
 
+/// Which of its two steps the still-missing screen (a restarted Garim
+/// still does not list Garim Camera) shows: each says one act.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StillMissingStep {
+    /// Switch Garim Camera off and on again in System Settings; its button
+    /// opens the switch's pane.
+    FixFirst,
+    /// Quit Garim and open it again, then a restart of the Mac; its button
+    /// quits.
+    Reopen,
+}
+
+/// The still-missing screen's step in System Settings' `layout`, once
+/// Garim has `seen_off` the extension switched off after the first step
+/// was drawn: the switch first, on macOS 15 and later only (nobody has
+/// measured whether macOS 14's page can switch an approved camera
+/// extension off and on); quit and open again after a seen switch-off, and
+/// on macOS 14 from the start. The one place that decides it: the view,
+/// the button and the log all read its answer.
+pub(super) fn still_missing_step(layout: SettingsLayout, seen_off: bool) -> StillMissingStep {
+    match (layout, seen_off) {
+        (SettingsLayout::SequoiaOrLater, false) => StillMissingStep::FixFirst,
+        _ => StillMissingStep::Reopen,
+    }
+}
+
 /// The side of the mask's square place, whose width the glyph's 16 units
 /// span (7.5 points per unit); the glyph's centre is the place's centre.
 const MASK: f32 = 120.0;
@@ -201,9 +239,14 @@ struct Content {
 
 /// The content of `step`, with the sentence of System Settings' `settings`
 /// layout where the path to the switch differs (ui-spec 4.1, the Garim
-/// Camera step), and on the checking frame the update's sentence while
-/// `replacing`.
-fn content(step: SetupStep, settings: SettingsLayout, replacing: bool) -> Content {
+/// Camera step), on the checking frame the update's sentence while
+/// `replacing`, and on the still-missing screen `still_missing`'s.
+fn content(
+    step: SetupStep,
+    settings: SettingsLayout,
+    replacing: bool,
+    still_missing: StillMissingStep,
+) -> Content {
     use DriverStep as S;
     let by_layout = |newer, sonoma| match settings {
         SettingsLayout::Sonoma => sonoma,
@@ -243,7 +286,10 @@ fn content(step: SetupStep, settings: SettingsLayout, replacing: bool) -> Conten
                 RESTART_GARIM_BODY_ID,
                 Some(RESTART_ID),
             ),
-            S::StillMissing => screen(RESTART_GARIM_TITLE_ID, STILL_MISSING_BODY_ID, Some(QUIT_ID)),
+            S::StillMissing => {
+                let (title, body, button) = still_missing_ids(still_missing, settings);
+                screen(title, body, Some(button))
+            }
             S::RestartFailed => screen(
                 RESTART_GARIM_TITLE_ID,
                 RESTART_FAILED_BODY_ID,
@@ -259,6 +305,28 @@ fn content(step: SetupStep, settings: SettingsLayout, replacing: bool) -> Conten
     }
 }
 
+/// The still-missing screen's headline, sentence and button at `step` in
+/// `settings`' layout. On macOS 14 the screen starts at the second step:
+/// its headline states the fact and its sentence carries both acts.
+fn still_missing_ids(
+    step: StillMissingStep,
+    settings: SettingsLayout,
+) -> (&'static str, &'static str, &'static str) {
+    match (step, settings) {
+        (StillMissingStep::FixFirst, _) => (
+            STILL_MISSING_TITLE_ID,
+            STILL_MISSING_BODY_ID,
+            OPEN_SETTINGS_ID,
+        ),
+        (StillMissingStep::Reopen, SettingsLayout::SequoiaOrLater) => {
+            (REOPEN_TITLE_ID, REOPEN_BODY_ID, QUIT_ID)
+        }
+        (StillMissingStep::Reopen, SettingsLayout::Sonoma) => {
+            (STILL_MISSING_TITLE_ID, REOPEN_BODY_14_ID, QUIT_ID)
+        }
+    }
+}
+
 /// Draws `step` into `ui`, whose whole rect is the block under the top bar
 /// less its side margins: from the top, 24 points down, the progress bar
 /// and the step label when `progress` is given, then the mask (in the
@@ -266,20 +334,22 @@ fn content(step: SetupStep, settings: SettingsLayout, replacing: bool) -> Conten
 /// jump between screens), the headline and the sentence
 /// centred as one column, and the step's button, if it has one, the
 /// block's width at its bottom, 16 points up. Where the path in System
-/// Settings differs, the sentence is `settings`'. On the checking and the
-/// finding frames `waiting` gives the checking sentence and the ring, one
-/// gap below the sentence. Never fails.
+/// Settings differs, the sentence is `settings`'. The still-missing screen
+/// shows `still_missing` ([`still_missing_step`]); every other screen
+/// ignores it. On the checking and the finding frames `waiting` gives the
+/// checking sentence and the ring, one gap below the sentence. Never fails.
 pub(crate) fn setup_view(
     ui: &mut Ui,
     step: SetupStep,
     progress: Option<(u8, u8)>,
     settings: SettingsLayout,
+    still_missing: StillMissingStep,
     strings: &Strings,
     waiting: Waiting,
 ) -> SetupOutput {
     let palette = tokens::palette(ui.ctx().theme());
     let area = ui.max_rect();
-    let content = content(step, settings, waiting.replacing);
+    let content = content(step, settings, waiting.replacing, still_missing);
     let top = match progress {
         Some(progress) => progress_bar(ui, area, progress, strings, palette) + space::X6,
         None => area.top() + space::X6,
@@ -629,7 +699,24 @@ mod tests {
     fn showing_with(
         ui: &mut Ui,
         strings: &Strings,
+        shown: (SetupStep, Option<(u8, u8)>, SettingsLayout),
+        waiting: Waiting,
+    ) -> SetupOutput {
+        showing_as(ui, strings, shown, first_shown(shown.2), waiting)
+    }
+
+    /// The still-missing screen's step every helper shows unless a test
+    /// names one: what a successor shows before any switch-off was seen.
+    fn first_shown(layout: SettingsLayout) -> StillMissingStep {
+        still_missing_step(layout, false)
+    }
+
+    /// [`showing_with`] with the still-missing screen at `still_missing`.
+    fn showing_as(
+        ui: &mut Ui,
+        strings: &Strings,
         (step, progress, layout): (SetupStep, Option<(u8, u8)>, SettingsLayout),
+        still_missing: StillMissingStep,
         waiting: Waiting,
     ) -> SetupOutput {
         let full = ui.max_rect();
@@ -638,7 +725,7 @@ mod tests {
             pos2(full.right() - space::X4, full.bottom()),
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-            setup_view(ui, step, progress, layout, strings, waiting)
+            setup_view(ui, step, progress, layout, still_missing, strings, waiting)
         })
         .inner
     }
@@ -889,13 +976,107 @@ mod tests {
         );
     }
 
+    const STILL_MISSING: SetupStep = SetupStep::Driver(DriverStep::StillMissing);
+
+    /// The still-missing screen in `layout` at `still_missing` draws
+    /// `title` as its heading, `body` as its sentence and `button` as its
+    /// one focusable control.
+    fn assert_still_missing(
+        layout: SettingsLayout,
+        still_missing: StillMissingStep,
+        [title, body, button]: [&str; 3],
+    ) {
+        let strings = english();
+        let tree = frame(&themed(), Vec::new(), |ui| {
+            let shown = (STILL_MISSING, Some((1, 2)), layout);
+            showing_as(ui, &strings, shown, still_missing, Waiting::default());
+        });
+        let case = format!("{layout:?} {still_missing:?}");
+        let heading = tree.of_role(Role::Heading).expect("a heading");
+        assert_eq!(
+            heading.label(),
+            Some(strings.label(title).as_str()),
+            "{case}"
+        );
+        assert_eq!(heading.live(), Some(Live::Polite), "{case}");
+        assert_eq!(node(&tree, &strings, body).role(), Role::Label, "{case}");
+        let names: Vec<_> = focusable(&tree).iter().filter_map(|n| n.label()).collect();
+        assert_eq!(names, [strings.label(button).as_str()], "{case}");
+        assert_eq!(node(&tree, &strings, button).role(), Role::Button, "{case}");
+    }
+
+    /// Before a switch-off was seen, on macOS 15 and later: the fact, the
+    /// switch, and System Settings' button.
     #[test]
-    fn still_missing_shows_the_restart_headline_its_sentence_and_quit() {
-        assert_screen(
-            DriverStep::StillMissing,
-            RESTART_GARIM_TITLE_ID,
-            STILL_MISSING_BODY_ID,
-            Some(QUIT_ID),
+    fn still_missing_first_shows_the_fact_the_switch_and_open_settings() {
+        assert_eq!(
+            still_missing_step(SettingsLayout::SequoiaOrLater, false),
+            StillMissingStep::FixFirst
+        );
+        assert_still_missing(
+            SettingsLayout::SequoiaOrLater,
+            StillMissingStep::FixFirst,
+            [
+                STILL_MISSING_TITLE_ID,
+                STILL_MISSING_BODY_ID,
+                OPEN_SETTINGS_ID,
+            ],
+        );
+    }
+
+    /// After a switch-off was seen, on macOS 15 and later: quit and open
+    /// again, a Mac restart if that fails, and the quit button.
+    #[test]
+    fn still_missing_after_a_seen_off_shows_reopen_and_quit() {
+        assert_eq!(
+            still_missing_step(SettingsLayout::SequoiaOrLater, true),
+            StillMissingStep::Reopen
+        );
+        assert_still_missing(
+            SettingsLayout::SequoiaOrLater,
+            StillMissingStep::Reopen,
+            [REOPEN_TITLE_ID, REOPEN_BODY_ID, QUIT_ID],
+        );
+    }
+
+    /// On macOS 14 the switch is never asked for: the screen is the second
+    /// step from the start, under the fact's headline, with one sentence.
+    #[test]
+    fn on_macos_14_the_screen_starts_at_the_second_step() {
+        for seen_off in [false, true] {
+            let step = still_missing_step(SettingsLayout::Sonoma, seen_off);
+            assert_eq!(step, StillMissingStep::Reopen, "{seen_off}");
+        }
+        assert_still_missing(
+            SettingsLayout::Sonoma,
+            StillMissingStep::Reopen,
+            [STILL_MISSING_TITLE_ID, REOPEN_BODY_14_ID, QUIT_ID],
+        );
+        let strings = english();
+        let tree = frame(&themed(), Vec::new(), |ui| {
+            let shown = (STILL_MISSING, Some((1, 2)), SettingsLayout::Sonoma);
+            showing_as(
+                ui,
+                &strings,
+                shown,
+                StillMissingStep::Reopen,
+                Waiting::default(),
+            );
+        });
+        let texts = tree.texts();
+        for id in [REOPEN_TITLE_ID, REOPEN_BODY_ID, STILL_MISSING_BODY_ID] {
+            assert!(!texts.contains(&strings.label(id)), "{id}");
+        }
+    }
+
+    /// The two steps' headlines differ, so the change between them is
+    /// announced by the headline's live region as any screen change is.
+    #[test]
+    fn the_two_steps_have_different_headlines() {
+        let strings = english();
+        assert_ne!(
+            strings.label(STILL_MISSING_TITLE_ID),
+            strings.label(REOPEN_TITLE_ID)
         );
     }
 
@@ -1227,11 +1408,12 @@ mod tests {
                     RESTART_GARIM_BODY_ID,
                     Some(RESTART_ID),
                 ),
+                // As shown before any switch-off was seen ([`first_shown`]).
                 (
                     DriverStep::StillMissing,
-                    RESTART_GARIM_TITLE_ID,
-                    STILL_MISSING_BODY_ID,
-                    Some(QUIT_ID),
+                    STILL_MISSING_TITLE_ID,
+                    pick(STILL_MISSING_BODY_ID, REOPEN_BODY_14_ID),
+                    Some(pick(OPEN_SETTINGS_ID, QUIT_ID)),
                 ),
                 (
                     DriverStep::RestartFailed,
@@ -1295,42 +1477,73 @@ mod tests {
         for system in [System::Macos, System::Windows, System::Linux] {
             for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
                 let strings = Strings::for_system(locale, system);
-                for (step, progress, layout, [title, body, button]) in every_screen() {
-                    // As the window paints it: the frame, the bar, the block.
-                    let tree = frame(&themed(), Vec::new(), |ui| {
-                        crate::window::app::paint_setup(
-                            ui,
-                            system,
-                            &strings,
-                            (step, progress, layout),
-                            ringing(step),
-                        );
-                    });
-                    let case = format!("{locale:?} {system:?} {step:?} {progress:?} {layout:?}");
-                    let bottom = match button {
-                        Some(id) => {
-                            let button = bounds(node(&tree, &strings, id));
-                            assert!(screen.contains_rect(button), "{case}: {button:?}");
-                            assert!(button.top() >= size::TOPBAR, "{case}");
-                            // The label on one row inside the button.
-                            let label = painted_texts(&tree, &strings.label(id));
-                            assert_eq!(label.len(), 1, "{case}");
-                            assert_eq!(label[0].galley.rows.len(), 1, "{case}");
-                            assert!(label[0].galley.size().x <= button.width(), "{case}");
-                            button.top()
-                        }
-                        None => screen.bottom(),
-                    };
-                    for id in [title, body].into_iter().flatten() {
-                        let text = bounds(node(&tree, &strings, id));
-                        assert!(screen.contains_rect(text), "{case} {id}: {text:?}");
-                        assert!(text.top() >= size::TOPBAR, "{case} {id}");
-                        assert!(text.bottom() <= bottom, "{case} {id}");
-                    }
-                    assert_ring_fits(&tree, step, bottom, &case);
+                for screen in every_screen() {
+                    assert_fits(&strings, screen, first_shown(screen.2));
                 }
             }
         }
+    }
+
+    /// The second step on macOS 15 and later, which [`every_screen`] does
+    /// not hold, fits as every other screen does.
+    #[test]
+    fn the_second_step_fits_the_window_in_every_locale() {
+        let layout = SettingsLayout::SequoiaOrLater;
+        let ids = [Some(REOPEN_TITLE_ID), Some(REOPEN_BODY_ID), Some(QUIT_ID)];
+        for system in [System::Macos, System::Windows, System::Linux] {
+            for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+                let strings = Strings::for_system(locale, system);
+                let screen = (STILL_MISSING, Some((1, 2)), layout, ids);
+                assert_fits(&strings, screen, StillMissingStep::Reopen);
+            }
+        }
+    }
+
+    /// `screen` painted as the window paints it (the frame, the bar, the
+    /// block), the still-missing screen at `still_missing`: its button, if
+    /// any, inside the window below the bar with its label on one row; its
+    /// headline and sentence inside the window, below the bar and above
+    /// the button; its ring, if any, as [`assert_ring_fits`] says.
+    fn assert_fits(strings: &Strings, screen: Screen, still_missing: StillMissingStep) {
+        let window =
+            Rect::from_min_size(Pos2::ZERO, vec2(size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT));
+        let system = strings.system();
+        let (step, progress, layout, [title, body, button]) = screen;
+        let tree = frame(&themed(), Vec::new(), |ui| {
+            let shown = (step, progress, layout);
+            crate::window::app::paint_setup(
+                ui,
+                system,
+                strings,
+                shown,
+                still_missing,
+                ringing(step),
+            );
+        });
+        let locale = strings.locale();
+        let case =
+            format!("{locale:?} {system:?} {step:?} {progress:?} {layout:?} {still_missing:?}");
+        let bottom = match button {
+            Some(id) => {
+                let button = bounds(node(&tree, strings, id));
+                assert!(window.contains_rect(button), "{case}: {button:?}");
+                assert!(button.top() >= size::TOPBAR, "{case}");
+                // The label on one row inside the button.
+                let label = painted_texts(&tree, &strings.label(id));
+                assert_eq!(label.len(), 1, "{case}");
+                assert_eq!(label[0].galley.rows.len(), 1, "{case}");
+                assert!(label[0].galley.size().x <= button.width(), "{case}");
+                button.top()
+            }
+            None => window.bottom(),
+        };
+        for id in [title, body].into_iter().flatten() {
+            let text = bounds(node(&tree, strings, id));
+            assert!(window.contains_rect(text), "{case} {id}: {text:?}");
+            assert!(text.top() >= size::TOPBAR, "{case} {id}");
+            assert!(text.bottom() <= bottom, "{case} {id}");
+        }
+        assert_ring_fits(&tree, step, bottom, &case);
     }
 
     /// What the fit tests give the view: a turning ring on the waiting
@@ -1604,6 +1817,7 @@ mod tests {
                             system,
                             &strings,
                             (step, progress, layout),
+                            first_shown(layout),
                             ringing(step),
                         );
                     });

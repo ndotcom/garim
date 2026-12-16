@@ -279,6 +279,60 @@ pub enum UpdateState {
     Failed(FailureKind),
 }
 
+/// What 버전 shows of a newer version's install (ADR-0029): whether it may
+/// be installed here, its download, its install and how either failed.
+/// Each state names the version it is about. A view's value only: nothing
+/// here downloads or installs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InstallShown {
+    /// Nothing about an install: 버전 shows the check's result alone.
+    Nothing,
+    /// A newer version exists that this copy cannot install, and why.
+    NotHere(InstallNotHere, Version),
+    /// A newer version exists; a press of 지금 설치 downloads and installs
+    /// it.
+    Offered(Version),
+    /// The newer version is being downloaded.
+    Downloading(Version),
+    /// The newer version is downloaded and verified, waiting to be
+    /// installed.
+    Ready(Version),
+    /// A press of 지금 설치 was refused because an app reads the camera.
+    ReadyHeld(Version),
+    /// The install runs.
+    Installing(Version),
+    /// The install did not succeed; what the user can do about it.
+    Failed(InstallRetry, Version),
+    /// The download did not succeed; what the user can do about it.
+    FetchFailed(InstallRetry, Version),
+}
+
+/// Why a newer version cannot be installed by this copy, as 버전 words it:
+/// by what the user can do, not by the condition's own name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InstallNotHere {
+    /// This Mac is not one Garim installs on.
+    NotThisMac,
+    /// Garim is not in the Applications folder.
+    NotInApplications,
+    /// Garim Camera is not switched on.
+    CameraOff,
+    /// Garim's place cannot be changed (another volume, or not writable).
+    CannotChange,
+    /// This copy may not update itself (its check at start said no).
+    NotThisCopy,
+}
+
+/// After a failed download or install: whether Garim tries again by
+/// itself or later, or the user fetches the version by hand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InstallRetry {
+    /// Tried again: by Garim, or by a press after a restart.
+    Again,
+    /// Not tried again: the releases page is the way.
+    ByHand,
+}
+
 impl From<Verdict> for UpdateState {
     fn from(verdict: Verdict) -> Self {
         match verdict {

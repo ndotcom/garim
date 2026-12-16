@@ -134,7 +134,7 @@ use crate::source::AccessHandle;
 use crate::theme::tokens::{size, space};
 use crate::theme::{self, tokens};
 use crate::updater::schedule::{CheckSchedule, Gaps};
-use crate::updater::{Asked, SelfVerdict, Trigger, UpdateHandle, UpdateState};
+use crate::updater::{Asked, InstallShown, SelfVerdict, Trigger, UpdateHandle, UpdateState};
 use crate::view_model::tray::{CloseAction, TrayPresence, close_action, quit_allowed, tray_view};
 use crate::view_model::{
     self, Attempt, CameraItems, DriverFacts, DriverStep, Facts, Liveness, OwnFailure, OwnNote,
@@ -153,7 +153,9 @@ use crate::window::select;
 use crate::window::settings_view::{
     self, CameraSection, InfoRow, SettingsOutput, StartLanguage, settings_view,
 };
-use crate::window::setup_view::{Ring, SetupOutput, Waiting, setup_view, waiting_frame};
+use crate::window::setup_view::{
+    Ring, SetupOutput, StillMissingStep, Waiting, setup_view, still_missing_step, waiting_frame,
+};
 use crate::window::tray::{Shown, TRAY_POLL, TrayEvent, TrayHandle, TrayState};
 
 /// How often a shown window asks for a pass when nothing else wakes it:
@@ -362,6 +364,10 @@ pub struct Parts {
     /// product's handle ([`UpdateSeam::of`]), [`UpdateSeam::unavailable`],
     /// or an example's [`UpdateSeam::answering`].
     pub updates: UpdateSeam,
+    /// What 버전 shows of a newer version's install at start (ADR-0029).
+    /// The product passes [`InstallShown::Nothing`]; the development
+    /// example names another state to show its line.
+    pub install_shown: InstallShown,
     /// How Garim restarts itself when it cannot see Garim Camera: over the
     /// one-instance lock ([`RestartSeam::of`]), or [`RestartSeam::never`].
     pub restart: RestartSeam,
@@ -551,6 +557,18 @@ impl RestartSeam {
             launch: Box::new(|_, _| {}),
             result: Box::new(|| None),
             reduce_motion: Box::new(|| false),
+        }
+    }
+
+    /// [`RestartSeam::never`] for a process started by a Garim that
+    /// restarted itself, for examples and tests: the same inert calls, so
+    /// in the restart state the window shows the screen of a restarted
+    /// Garim that still does not list Garim Camera and restarts nothing.
+    /// Holds no lock and reads no marker. Never fails.
+    pub fn never_as_successor() -> RestartSeam {
+        RestartSeam {
+            successor: true,
+            ..RestartSeam::never()
         }
     }
 
@@ -747,6 +765,19 @@ struct ResultKey {
     finished: u64,
 }
 
+/// What names an install state's line on 버전: the state, how many times
+/// it changed, and the presses of 지금 설치 and of 지금 확인 handled. All
+/// but the state only rise, so a state that comes back, a press that
+/// leaves the state as it was, and a pressed check under a state each give
+/// a key the visit has not had.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InstallKey {
+    shown: InstallShown,
+    changes: u64,
+    presses: u64,
+    checks: u64,
+}
+
 /// What the window asks of the system it runs on: which system it is, for
 /// layout and wording, and the opener of an address. A seam, so the
 /// window's tests record what would be opened instead of opening it.
@@ -854,6 +885,7 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             // The check's state is read on every drawn pass of 버전 and
             // every logic pass: its wake only asks for one.
             app.take_updates(parts.updates, Arc::from(waker(&cc.egui_ctx)));
+            app.set_install_shown(parts.install_shown);
             app.opened_again = opened_again;
             app.reopen_hook = reopen_hook;
             app.restart_seam = parts.restart;
@@ -1706,6 +1738,17 @@ struct App {
     /// line's node carries it, so the same result after another press is a
     /// new node, which screen readers announce again.
     update_presses: u64,
+    /// What 버전 shows of a newer version's install ([`App::set_install_shown`]).
+    install_shown: InstallShown,
+    /// How many times [`App::install_shown`] changed: a state that comes
+    /// back is a new line, announced again.
+    install_changes: u64,
+    /// How many presses of 지금 설치 the window has handled.
+    install_presses: u64,
+    /// The install key of the visit's first drawn pass of 버전, kept
+    /// beside [`App::update_at_entry`] and cleared at the same places; a
+    /// state's line with this key is not announced, any other is.
+    install_at_entry: Option<InstallKey>,
     /// When the automatic update check is due (ADR-0029, section 6): one
     /// for the run, made by [`App::take_updates`] only where the system
     /// offers the check and the seam can check at all; `None` elsewhere.
@@ -1761,6 +1804,18 @@ struct App {
     /// The name of the setup frame last logged ([`frame_name`]); `None`
     /// before the first.
     frame_logged: Option<&'static str>,
+    /// The first step of the still-missing screen was drawn; cleared with
+    /// [`App::seen_off`].
+    step_one_drawn: bool,
+    /// After the first step of the still-missing screen was drawn, a read
+    /// of the driver found the extension switched off: that screen is at
+    /// its second step ([`still_missing_step`]). Cleared by a read that
+    /// finds Garim Camera listed ([`App::note_switch_off`]); a hidden
+    /// window and the other screens keep it.
+    seen_off: bool,
+    /// The one warning that a restarted Garim still does not list Garim
+    /// Camera was logged in this process ([`App::log_frame`]).
+    still_missing_logged: bool,
 }
 
 /// The keeper's list of cameras as the window last read it, and the
@@ -1907,6 +1962,10 @@ impl App {
             updates: UpdateSeam::unavailable(),
             update_at_entry: None,
             update_presses: 0,
+            install_shown: InstallShown::Nothing,
+            install_changes: 0,
+            install_presses: 0,
+            install_at_entry: None,
             schedule: None,
             clocks: None,
             finished_seen: 0,
@@ -1925,6 +1984,9 @@ impl App {
             told_reader_starts: None,
             waiting_since: None,
             frame_logged: None,
+            step_one_drawn: false,
+            seen_off: false,
+            still_missing_logged: false,
         }
     }
 
@@ -2015,6 +2077,7 @@ impl App {
         }
         if self.screen == Screen::Version && next != Screen::Version {
             self.update_at_entry = None;
+            self.install_at_entry = None;
         }
         if next != Screen::Settings {
             self.confirm = None;
@@ -2631,7 +2694,8 @@ impl App {
 
     /// What a pass reads at its start at `now` for the setup view: whether
     /// the previous pass showed a setup kind (`after_step`), the access
-    /// ([`App::read_access`]) and the driver's facts ([`App::read_driver`]).
+    /// ([`App::read_access`]) and the driver's facts ([`App::read_driver`],
+    /// then [`App::note_switch_off`]).
     /// A remembered "open System Settings" is forgotten on a pass whose
     /// setup is none of the screens that lead to it (install, try again,
     /// still off), and on the first pass past [`OPEN_AFTER_REQUEST_LIMIT`]
@@ -2641,6 +2705,7 @@ impl App {
         self.read_access();
         self.after_step = shown_before;
         self.read_driver(now);
+        self.note_switch_off();
         let leads_to_open = matches!(
             self.setup(),
             Some(SetupStep::Driver(
@@ -2653,6 +2718,36 @@ impl App {
         if !leads_to_open || expired {
             self.open_after_request = None;
         }
+    }
+
+    /// Moves the still-missing screen's step by the driver's facts as this
+    /// pass read them, drawn or logic-only: a read that finds the
+    /// extension switched off (the driver's `AwaitingApproval`, the guide's
+    /// still-off screen) after the first step was drawn marks the second
+    /// step; a read that finds Garim Camera listed clears the mark,
+    /// whatever the guide shows next. The step moves only on a state of the
+    /// extension Garim observed, never on a press or on the window
+    /// regaining focus: neither says the user switched anything. The mark
+    /// needs step 1 drawn first because only a user who was shown step 1
+    /// was asked to switch the camera off; a switch-off read before that
+    /// says nothing about the advice.
+    fn note_switch_off(&mut self) {
+        if self.driver_now.listed == Some(true) {
+            self.seen_off = false;
+            self.step_one_drawn = false;
+        } else if self.driver_now.state == DriverSetup::NotRequested {
+            // The camera was removed: the still-off screen that follows is
+            // the new install's own approval, not the user switching off.
+            self.step_one_drawn = false;
+        } else if self.step_one_drawn && self.driver_now.state == DriverSetup::AwaitingApproval {
+            self.seen_off = true;
+        }
+    }
+
+    /// The still-missing screen's step now ([`still_missing_step`]): the
+    /// view, its button and the log all read this.
+    fn still_missing(&self) -> StillMissingStep {
+        still_missing_step(self.layout, self.seen_off)
     }
 
     /// Reads the system's camera access when it may have changed: on the
@@ -3316,7 +3411,20 @@ impl App {
         let progress = view_model::setup_progress(step, self.driver_now);
         let shown = (step, progress, self.layout);
         let waiting = self.waiting(ui.ctx(), step, now);
-        let (bar, step_output) = paint_setup(ui, self.system, &self.strings, shown, waiting);
+        let still_missing = self.still_missing();
+        if step == SetupStep::Driver(DriverStep::StillMissing)
+            && still_missing == StillMissingStep::FixFirst
+        {
+            self.step_one_drawn = true;
+        }
+        let (bar, step_output) = paint_setup(
+            ui,
+            self.system,
+            &self.strings,
+            shown,
+            still_missing,
+            waiting,
+        );
         if bar.close_clicked {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
@@ -3362,7 +3470,9 @@ impl App {
     /// switch's pane; the unreadable screen's try again asks the driver
     /// only for a new read of the extension's state; restart Garim and
     /// move to Applications quit as the tray's Quit does (refused only
-    /// while an application is known to read Garim Camera).
+    /// while an application is known to read Garim Camera); the
+    /// still-missing screen opens the switch's pane at its first step and
+    /// quits at its second ([`App::still_missing`]).
     fn take_step_button(&mut self, ctx: &egui::Context, step: SetupStep, now: Instant) {
         match step {
             SetupStep::CameraAccess => {
@@ -3387,11 +3497,11 @@ impl App {
                     self.quit_from_tray(ctx, now);
                 }
             }
-            SetupStep::Driver(
-                DriverStep::MoveToApplications
-                | DriverStep::StillMissing
-                | DriverStep::RestartFailed,
-            ) => {
+            SetupStep::Driver(DriverStep::StillMissing) => match self.still_missing() {
+                StillMissingStep::FixFirst => (self.open)(Address::CameraExtensionSettings),
+                StillMissingStep::Reopen => self.quit_from_tray(ctx, now),
+            },
+            SetupStep::Driver(DriverStep::MoveToApplications | DriverStep::RestartFailed) => {
                 self.quit_from_tray(ctx, now);
             }
             SetupStep::Checking
@@ -3582,7 +3692,8 @@ impl App {
 
     /// Takes what was asked on 만든이, 버전 or 오픈소스 라이선스: an address
     /// goes to the opener; a press of 지금 확인 is counted and asks for one
-    /// check; the link to the licence's full text opens it, recording how
+    /// check; a press of 지금 설치 goes to [`App::ask_install`]; the link to
+    /// the licence's full text opens it, recording how
     /// (the second level of [`App::go_back`]'s return) and, when by the
     /// pointer, arming the guard as a row of Settings does. Taken before
     /// the bar's Back in the same pass, so a press in the pass that goes
@@ -3597,6 +3708,7 @@ impl App {
                 self.update_presses = self.update_presses.wrapping_add(1);
                 (self.updates.ask_update)(Trigger::Press, self.auto_on());
             }
+            AboutAction::InstallNow => self.ask_install(),
             AboutAction::OpenLicenceText { by_pointer } => {
                 self.set_screen(ctx, Screen::LicenceText);
                 // After `set_screen`, which clears both.
@@ -3661,13 +3773,57 @@ impl App {
             finished,
         };
         let entry = *self.update_at_entry.get_or_insert(key);
+        let (install_live, checks_moved) = self.install_at_visit();
+        // Under an install state the checking line is announced once 지금
+        // 확인 was pressed during this visit, so a scheduled check after such
+        // a press is announced too; before any press it says nothing.
+        let live = match self.install_shown {
+            InstallShown::Nothing => key != entry,
+            _ => checks_moved,
+        };
         Some(ResultShown {
             look,
             presses: self.update_presses,
             finished,
-            live: key != entry,
+            live,
             note: self.update_note(),
+            install: self.install_shown,
+            install_presses: self.install_presses,
+            install_changes: self.install_changes,
+            install_live,
         })
+    }
+
+    /// The install key of this pass of 버전, computed on every pass whatever
+    /// the line shows and kept at the visit's first: whether it moved off
+    /// that first key (a state's line is then announced), and whether the
+    /// presses of 지금 확인 moved since the visit began.
+    fn install_at_visit(&mut self) -> (bool, bool) {
+        let key = InstallKey {
+            shown: self.install_shown,
+            changes: self.install_changes,
+            presses: self.install_presses,
+            checks: self.update_presses,
+        };
+        let entry = *self.install_at_entry.get_or_insert(key);
+        (key != entry, key.checks != entry.checks)
+    }
+
+    /// Sets what 버전 shows of a newer version's install; a value that
+    /// differs from the one shown counts as a change, so its line is a new
+    /// node.
+    fn set_install_shown(&mut self, shown: InstallShown) {
+        if shown != self.install_shown {
+            self.install_shown = shown;
+            self.install_changes = self.install_changes.wrapping_add(1);
+        }
+    }
+
+    /// The place a press of 지금 설치 is handled: it is counted, so the
+    /// line it answers is announced again, and begins nothing yet.
+    fn ask_install(&mut self) {
+        self.install_presses = self.install_presses.wrapping_add(1);
+        // TODO(ADR-0029): begins the download or the install
     }
 
     /// What 버전 says about who asks: only a press where the automatic
@@ -3796,6 +3952,7 @@ impl App {
         self.guarded_press = false;
         self.open_after_request = None;
         self.update_at_entry = None;
+        self.install_at_entry = None;
         self.set_window_visible(ctx, false);
         self.preview.idle(&self.keeper, Some(false));
         self.saved.flush();
@@ -3977,11 +4134,18 @@ impl App {
     /// `setup`, differs from the last logged (the first of a run
     /// included), with its fixed name; nothing while it stays. For the
     /// release rehearsal's rows: which frames a run went through, and when.
+    /// The first still-missing frame of the process also gives one warning
+    /// with fixed text and no field: the driver cannot say it, since it
+    /// does not know that this Garim was started by Garim's restart.
     fn log_frame(&mut self, setup: Option<SetupStep>) {
-        let frame = frame_name(setup);
+        let frame = frame_name(setup, self.still_missing());
         if self.frame_logged != Some(frame) {
             tracing::info!(frame, "setup: the window's frame changed");
             self.frame_logged = Some(frame);
+        }
+        let still_missing = setup == Some(SetupStep::Driver(DriverStep::StillMissing));
+        if still_missing && !std::mem::replace(&mut self.still_missing_logged, true) {
+            tracing::warn!("a restarted Garim still does not list Garim Camera");
         }
     }
 
@@ -4434,7 +4598,7 @@ fn paint_sub(
                 }
                 // Help returns nothing: it opens no address and asks nothing.
                 Screen::Help => {
-                    help_view(ui, strings, warning.as_deref());
+                    help_view(ui, strings, system, warning.as_deref());
                     (SettingsOutput::default(), None)
                 }
                 Screen::Main | Screen::Picker => (SettingsOutput::default(), None),
@@ -4460,9 +4624,10 @@ fn day_fraction() -> f64 {
 }
 
 /// The fixed word the log gives the setup frame `setup`: one per step,
-/// `none` for the main view. The restart's waiting frame is the checking
-/// frame and has its name.
-fn frame_name(setup: Option<SetupStep>) -> &'static str {
+/// `none` for the main view; the still-missing screen one per step of
+/// `still_missing`, which no other screen reads. The restart's waiting
+/// frame is the checking frame and has its name.
+fn frame_name(setup: Option<SetupStep>, still_missing: StillMissingStep) -> &'static str {
     use DriverStep as S;
     let Some(step) = setup else { return "none" };
     match step {
@@ -4472,7 +4637,10 @@ fn frame_name(setup: Option<SetupStep>) -> &'static str {
             S::Install => "install",
             S::SwitchOn => "switch-on",
             S::RestartGarim => "restart",
-            S::StillMissing => "still-missing",
+            S::StillMissing => match still_missing {
+                StillMissingStep::FixFirst => "still-missing",
+                StillMissingStep::Reopen => "still-missing-reopen",
+            },
             S::RestartFailed => "restart-failed",
             S::RestartMac => "restart-mac",
             S::MoveToApplications => "move",
@@ -4488,13 +4656,15 @@ fn frame_name(setup: Option<SetupStep>) -> &'static str {
 /// and in System Settings' `layout`: the frame, the main screen's top bar,
 /// the resize zones, and the block on the layer's background, 16 points in
 /// at the sides, with the step's view filling it down to the window's
-/// bottom, `waiting` its sentence and ring on a waiting frame. Returns what
-/// the user did in the bar and in the step.
+/// bottom, the still-missing screen at `still_missing`, `waiting` its
+/// sentence and ring on a waiting frame. Returns what the user did in the
+/// bar and in the step.
 pub(super) fn paint_setup(
     ui: &mut Ui,
     system: System,
     strings: &Strings,
     (step, progress, layout): (SetupStep, Option<(u8, u8)>, SettingsLayout),
+    still_missing: StillMissingStep,
     waiting: Waiting,
 ) -> (BarOutput, SetupOutput) {
     chrome::frame(ui, system);
@@ -4508,7 +4678,7 @@ pub(super) fn paint_setup(
         .corner_radius(chrome::block_corners(system))
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
-            setup_view(ui, step, progress, layout, strings, waiting)
+            setup_view(ui, step, progress, layout, still_missing, strings, waiting)
         })
         .inner;
     (bar, output)

@@ -17,7 +17,9 @@
 //! with Garim Camera already set up and listed and the camera system free to
 //! open, so it reads "Step 2 of 2"), `checking` (the camera
 //! extension's state is not known yet), `install`, `switch-on`,
-//! `restart-garim`, `restart-mac`, `move` (not run from
+//! `restart-garim`, `still-missing` (the same state in a process that
+//! Garim's restart started: the screen's first step on macOS 15 and later;
+//! its second step is not offered), `restart-mac`, `move` (not run from
 //! `/Applications`), `blocked` (a policy forbids it), `failed`, `finding`
 //! (the extension came into place and Garim is finding the camera) and
 //! `unreadable` (the extension's state could not be read). No
@@ -28,7 +30,17 @@
 //! the product shows only once a key is compiled in, over a seam that
 //! answers without a network (`UpdateSeam::answering`): `idle`, `checking`
 //! (shown at once), and `uptodate`, `newer` (0.2.0, released 2026-12-31)
-//! and `failed` (shown after a click on the row's button).
+//! and `failed` (shown after a click on the row's button). `--install
+//! <state>` (with `--update` only) has 버전 show that state of a newer
+//! version's install, about 0.2.0: `nothing`, `not-this-mac`,
+//! `not-applications`, `camera-off`, `cannot-change`, `not-this-copy`,
+//! `offered`, `downloading`, `ready`, `ready-held`, `installing`,
+//! `failed-again`, `failed-by-hand`, `fetch-failed-again` or
+//! `fetch-failed-by-hand`. Nothing is downloaded or installed, and a press
+//! of 지금 설치 changes nothing. Where a state has two lines, the window
+//! chooses as the product does: on macOS the line that says Garim tries by
+//! itself while Settings' 자동 업데이트 is on (the default), the other once
+//! it is turned off there; on Windows and Linux always the other.
 //! `--background none | blur | image` sets the stored background effect
 //! (default `none`), and `--model present | missing` decides whether the
 //! window is told the background model is usable (default `missing`).
@@ -139,7 +151,9 @@ use garim_app::pipeline::{MaskGate as _, MaskReady};
 use garim_app::platform::{self, StartEnvironment};
 use garim_app::settings::{ALL_MASK_SHAPES, UserSettings};
 use garim_app::source::Source;
-use garim_app::updater::{FailureKind, UpdateState};
+use garim_app::updater::{
+    FailureKind, InstallNotHere, InstallRetry, InstallShown, UpdateState, Version,
+};
 use garim_app::view_model::OwnFailure;
 use garim_app::window::{CameraAccess, DriverSetupSeam, StartScreen, UpdateSeam};
 use garim_capture::fake::FakeCapture;
@@ -157,8 +171,9 @@ use support::{
 const FRAME: Duration = Duration::from_millis(33);
 
 const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
-    [--setup access | checking | install | switch-on | restart-garim | restart-mac | move | blocked | failed | finding | unreadable] \
+    [--setup access | checking | install | switch-on | restart-garim | still-missing | restart-mac | move | blocked | failed | finding | unreadable] \
     [--language en | ko] [--update idle | checking | uptodate | newer | failed] \
+    [--install nothing | not-this-mac | not-applications | camera-off | cannot-change | not-this-copy | offered | downloading | ready | ready-held | installing | failed-again | failed-by-hand | fetch-failed-again | fetch-failed-by-hand] \
     [--background none | blur | image] [--model present | missing] \
     [--screen main | settings | settings-end | picker | story | maker | version | licences | licence-text | help | language | language-row | camera | camera-row] \
     [--theme light | dark] [--face square | generated] [--mask-shape first | second] \
@@ -411,6 +426,7 @@ enum Screen {
     Install,
     SwitchOn,
     RestartGarim,
+    StillMissing,
     RestartMac,
     Move,
     Blocked,
@@ -519,6 +535,8 @@ struct Options {
     /// What the update check answers; `None` draws no row, as the product
     /// without a key.
     update: Option<Answer>,
+    /// What 버전 shows of an install; nothing without `--install`.
+    install: InstallShown,
     model: Model,
     /// The screen the window opens on.
     start: StartScreen,
@@ -535,9 +553,12 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
     let (mut style, mut setup, mut language, mut update) = (None, None, None, None);
     let (mut background, mut model) = (None, None);
     let (mut start, mut theme, mut face, mut mask_shape) = (None, None, None, None);
-    let (mut cameras, mut own) = (None, None);
+    let (mut cameras, mut own, mut install) = (None, None, None);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
+            "--install" if install.is_none() => {
+                install = Some(install_named(&arguments.next()?)?);
+            }
             "--own" if own.is_none() => {
                 own = Some(match arguments.next()?.as_str() {
                     "held" => OwnMode::Held,
@@ -589,7 +610,9 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
                 });
             }
             "--setup" | "--language" | "--update" | "--background" | "--model" | "--screen"
-            | "--theme" | "--face" | "--mask-shape" | "--cameras" | "--own" => return None,
+            | "--theme" | "--face" | "--mask-shape" | "--cameras" | "--own" | "--install" => {
+                return None;
+            }
             _ if style.is_none() => style = Some(argument),
             _ => return None,
         }
@@ -625,6 +648,10 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
     if own.is_some() && user.style != CoverStyle::Emoji {
         return None;
     }
+    // An install's line stands in the update row, drawn only over a check.
+    if install.is_some() && update.is_none() {
+        return None;
+    }
     let emoji = if own.is_some() {
         EmojiChoice::Own(OwnPick::STORED)
     } else {
@@ -641,6 +668,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
         },
         setup,
         update,
+        install: install.unwrap_or(InstallShown::Nothing),
         model,
         start,
         theme,
@@ -700,6 +728,32 @@ fn answer_named(name: &str) -> Option<Answer> {
     })
 }
 
+/// What 버전 shows of an install for `--install`'s value, about
+/// [`NEWER`]'s version; `None` for any other value, or if that version
+/// does not parse, a fault of this example.
+fn install_named(name: &str) -> Option<InstallShown> {
+    let version = Version::parse(NEWER.0)?;
+    let not_here = |reason| InstallShown::NotHere(reason, version);
+    Some(match name {
+        "nothing" => InstallShown::Nothing,
+        "not-this-mac" => not_here(InstallNotHere::NotThisMac),
+        "not-applications" => not_here(InstallNotHere::NotInApplications),
+        "camera-off" => not_here(InstallNotHere::CameraOff),
+        "cannot-change" => not_here(InstallNotHere::CannotChange),
+        "not-this-copy" => not_here(InstallNotHere::NotThisCopy),
+        "offered" => InstallShown::Offered(version),
+        "downloading" => InstallShown::Downloading(version),
+        "ready" => InstallShown::Ready(version),
+        "ready-held" => InstallShown::ReadyHeld(version),
+        "installing" => InstallShown::Installing(version),
+        "failed-again" => InstallShown::Failed(InstallRetry::Again, version),
+        "failed-by-hand" => InstallShown::Failed(InstallRetry::ByHand, version),
+        "fetch-failed-again" => InstallShown::FetchFailed(InstallRetry::Again, version),
+        "fetch-failed-by-hand" => InstallShown::FetchFailed(InstallRetry::ByHand, version),
+        _ => return None,
+    })
+}
+
 /// The window's update seam for `answer`: unavailable (no row) without
 /// one. `None` only if [`NEWER`]'s version does not parse, a fault of
 /// this example that `main` reports as a usage error.
@@ -722,6 +776,7 @@ fn screen_named(name: &str) -> Option<Screen> {
         "install" => Screen::Install,
         "switch-on" => Screen::SwitchOn,
         "restart-garim" => Screen::RestartGarim,
+        "still-missing" => Screen::StillMissing,
         "restart-mac" => Screen::RestartMac,
         "move" => Screen::Move,
         "blocked" => Screen::Blocked,
@@ -742,7 +797,7 @@ fn driver_state(screen: Screen) -> Option<(DriverSetup, Option<bool>)> {
         Screen::Checking => return None,
         Screen::Install => DriverSetup::NotRequested,
         Screen::SwitchOn => DriverSetup::AwaitingApproval,
-        Screen::RestartGarim => DriverSetup::ApprovedNotVisible,
+        Screen::RestartGarim | Screen::StillMissing => DriverSetup::ApprovedNotVisible,
         Screen::RestartMac => DriverSetup::AfterRestart,
         Screen::Move => DriverSetup::Failed(SetupFailure::NotInstalledBundle),
         Screen::Blocked => DriverSetup::Failed(SetupFailure::BlockedByPolicy),
@@ -767,6 +822,14 @@ fn fake_driver(screen: Screen) -> garim_vcam::DriverSetupHandle {
     }
     control.set_may_open(screen == Screen::Access);
     handle
+}
+
+/// Whether the window runs as a process that Garim's restart started:
+/// only for `still-missing`, which is screen 3's state seen by such a
+/// process. Its first step only; the second follows a switch-off the
+/// window itself reads, which no fixed fake gives.
+fn runs_as_successor(setup: Option<Screen>) -> bool {
+    setup == Some(Screen::StillMissing)
 }
 
 /// The window's camera access and driver setup seams for `setup`: granted
@@ -803,6 +866,7 @@ fn main() -> ExitCode {
             face,
             cameras,
             own,
+            install,
             ..
         },
     ) = match parsed {
@@ -887,8 +951,14 @@ fn main() -> ExitCode {
         access,
         driver,
         updates,
+        // `--install`'s state, set once: nothing here changes it.
+        install_shown: install,
         // A development window never restarts itself.
-        restart: garim_app::window::RestartSeam::never(),
+        restart: if runs_as_successor(setup) {
+            garim_app::window::RestartSeam::never_as_successor()
+        } else {
+            garim_app::window::RestartSeam::never()
+        },
         event_loop_hook: None,
     };
     match garim_app::window::run(&settled, parts) {
@@ -1055,6 +1125,7 @@ mod tests {
             ("install", Screen::Install),
             ("switch-on", Screen::SwitchOn),
             ("restart-garim", Screen::RestartGarim),
+            ("still-missing", Screen::StillMissing),
             ("restart-mac", Screen::RestartMac),
             ("move", Screen::Move),
             ("blocked", Screen::Blocked),
@@ -1079,6 +1150,11 @@ mod tests {
                 Screen::Checking => {
                     assert_eq!(driver_state(screen), None, "{name}");
                 }
+                // Screen 3's state, in a process started by a restart.
+                Screen::StillMissing => {
+                    let restart = driver_state(Screen::RestartGarim);
+                    assert_eq!(driver_state(screen), restart, "{name}");
+                }
                 _ => {
                     let (state, listed) = driver_state(screen).unwrap();
                     assert_eq!(listed, Some(false), "{name}");
@@ -1088,6 +1164,18 @@ mod tests {
             }
         }
         assert_eq!(states.len(), 9);
+    }
+
+    /// Only `--setup still-missing` runs as a process a restart started.
+    #[test]
+    fn only_the_still_missing_screen_runs_as_a_successor() {
+        assert!(!runs_as_successor(None));
+        for name in ["checking", "install", "restart-garim", "restart-mac"] {
+            let setup = parsed(&["--setup", name]).unwrap().setup;
+            assert!(!runs_as_successor(setup), "{name}");
+        }
+        let setup = parsed(&["--setup", "still-missing"]).unwrap().setup;
+        assert!(runs_as_successor(setup));
     }
 
     #[test]
@@ -1483,6 +1571,68 @@ mod tests {
             &["--update"],
             &["--update", "idle", "--update", "failed"],
             &["--update=idle"],
+        ];
+        for arguments in refused {
+            assert_eq!(parsed(arguments), None, "{arguments:?}");
+        }
+    }
+
+    /// `--install` names each of the fifteen states, all about the demo's
+    /// newer version, only beside `--update`; without it nothing is shown.
+    #[test]
+    fn the_install_option_names_each_state_and_needs_the_update_row() {
+        let version = Version::parse(NEWER.0).unwrap();
+        let not_here = |reason| InstallShown::NotHere(reason, version);
+        let names = [
+            ("nothing", InstallShown::Nothing),
+            ("not-this-mac", not_here(InstallNotHere::NotThisMac)),
+            (
+                "not-applications",
+                not_here(InstallNotHere::NotInApplications),
+            ),
+            ("camera-off", not_here(InstallNotHere::CameraOff)),
+            ("cannot-change", not_here(InstallNotHere::CannotChange)),
+            ("not-this-copy", not_here(InstallNotHere::NotThisCopy)),
+            ("offered", InstallShown::Offered(version)),
+            ("downloading", InstallShown::Downloading(version)),
+            ("ready", InstallShown::Ready(version)),
+            ("ready-held", InstallShown::ReadyHeld(version)),
+            ("installing", InstallShown::Installing(version)),
+            (
+                "failed-again",
+                InstallShown::Failed(InstallRetry::Again, version),
+            ),
+            (
+                "failed-by-hand",
+                InstallShown::Failed(InstallRetry::ByHand, version),
+            ),
+            (
+                "fetch-failed-again",
+                InstallShown::FetchFailed(InstallRetry::Again, version),
+            ),
+            (
+                "fetch-failed-by-hand",
+                InstallShown::FetchFailed(InstallRetry::ByHand, version),
+            ),
+        ];
+        assert_eq!(parsed(&[]).unwrap().install, InstallShown::Nothing);
+        for (name, shown) in names {
+            let options = parsed(&["--update", "newer", "--install", name]).unwrap();
+            assert_eq!(options.install, shown, "{name}");
+        }
+        let refused: [&[&str]; 5] = [
+            &["--install", "offered"],
+            &["--update", "newer", "--install", "later"],
+            &["--update", "newer", "--install"],
+            &[
+                "--update",
+                "newer",
+                "--install",
+                "ready",
+                "--install",
+                "ready",
+            ],
+            &["--update", "newer", "--install=ready"],
         ];
         for arguments in refused {
             assert_eq!(parsed(arguments), None, "{arguments:?}");

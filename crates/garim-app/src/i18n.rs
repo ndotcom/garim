@@ -254,6 +254,14 @@ impl Strings {
         self.format_with(UPDATE_NEWER_ID, &[("version", &version), ("date", date)])
     }
 
+    /// One of 버전's install lines, `id`, with `version` as `$version`; it
+    /// enters only as that argument and is shown as given. Falls back as
+    /// [`Strings::text`] does.
+    pub(crate) fn install_line(&self, id: &str, version: &Version) -> String {
+        let version = version.to_string();
+        self.format_with(id, &[("version", &version)])
+    }
+
     /// The licence screen's sentence that Garim's own licence text comes
     /// with it, with `address`, where the licence can also be read, as
     /// `$address`; it enters only as that argument and is shown as given.
@@ -426,7 +434,7 @@ mod tests {
     use crate::window::chrome::WINDOW_IDS;
     use crate::window::controls::CONTROLS_IDS;
     use crate::window::help_view::HELP_IDS;
-    use crate::window::info_view::ABOUT_IDS;
+    use crate::window::info_view::{ABOUT_IDS, INSTALL_LINE_IDS};
     use crate::window::settings_view::{SETTINGS_IDS, SETTINGS_NAME_IDS};
     use crate::window::setup_view::SETUP_IDS;
     use proptest::prelude::*;
@@ -477,6 +485,11 @@ mod tests {
         id == UPDATE_NEWER_ID
     }
 
+    /// 버전's install lines: `$version` alone.
+    fn takes_version_alone(id: &str) -> bool {
+        INSTALL_LINE_IDS.contains(&id)
+    }
+
     /// The address the tests format into the licence notice's second
     /// sentence.
     const ADDRESS: &str = "https://example.org/licences/";
@@ -493,6 +506,8 @@ mod tests {
             &[("name", CAMERA_NAME)]
         } else if takes_version(id) {
             &[("version", VERSION), ("date", DATE)]
+        } else if takes_version_alone(id) {
+            &[("version", VERSION)]
         } else if takes_address(id) {
             &[("address", ADDRESS)]
         } else {
@@ -754,11 +769,13 @@ mod tests {
                 assert_eq!(with.contains(CAMERA_NAME), takes_name(id), "{name} {id}");
                 let dated = with.contains(VERSION) && with.contains(DATE);
                 assert_eq!(dated, takes_version(id), "{name} {id}");
+                let versioned = with.contains(VERSION) && !with.contains(DATE);
+                assert_eq!(versioned, takes_version_alone(id), "{name} {id}");
                 let addressed = with.contains(ADDRESS);
                 assert_eq!(addressed, takes_address(id), "{name} {id}");
                 let (_, errors) = format_raw(source, id, None, Some("linux"));
                 let takes = takes_app(id) || takes_name(id) || takes_version(id);
-                let takes = takes || takes_address(id);
+                let takes = takes || takes_version_alone(id) || takes_address(id);
                 assert_eq!(errors > 0, takes, "{name} {id}");
             }
         }
@@ -1660,9 +1677,9 @@ mod tests {
     }
 
     /// The Korean `about.ftl` messages that are not the maintainer's own text:
-    /// the update check's (ADR-0026's and ADR-0029's draft wording) and the
-    /// licences row's name and sentence.
-    const KO_ABOUT_DRAFTS: [&str; 11] = [
+    /// the update check's and the install's (ADR-0026's and ADR-0029's draft
+    /// wording) and the licences row's name and sentence.
+    const KO_ABOUT_DRAFTS: [&str; 28] = [
         "about-update-check",
         "about-update-sentence",
         "about-update-sentence-automatic",
@@ -1672,9 +1689,115 @@ mod tests {
         UPDATE_NEWER_ID,
         "about-update-failed",
         "about-update-releases",
+        "about-install-now",
+        "about-install-not-this-mac",
+        "about-install-not-applications",
+        "about-install-camera-off",
+        "about-install-cannot-change",
+        "about-install-not-this-copy",
+        "about-install-offered",
+        "about-install-downloading",
+        "about-install-ready-automatic",
+        "about-install-ready",
+        "about-install-ready-held",
+        "about-install-installing",
+        "about-install-failed-again-automatic",
+        "about-install-failed-again",
+        "about-install-failed-by-hand",
+        "about-install-fetch-failed-again",
+        "about-install-fetch-failed-by-hand",
         "about-licences",
         "about-licences-note",
     ];
+
+    /// 버전's install strings, section by section as the window's design
+    /// gives the Korean, each a draft in both languages with its ADR's mark,
+    /// read from the files as checked out (LF) and with CRLF line ends.
+    #[test]
+    fn the_install_strings_are_the_designs_and_drafts() {
+        let korean = [
+            ("about-install-now", "지금 설치"),
+            (
+                "about-install-not-this-mac",
+                "새 버전이 나왔어요: 0.2.0. 이 Mac에서는 가림이 설치할 수 없어요.",
+            ),
+            (
+                "about-install-not-applications",
+                "새 버전이 나왔어요: 0.2.0. 응용 프로그램 폴더에 있을 때만 설치할 수 있어요.",
+            ),
+            (
+                "about-install-camera-off",
+                "새 버전이 나왔어요: 0.2.0. Garim Camera를 켜면 설치할 수 있어요.",
+            ),
+            (
+                "about-install-cannot-change",
+                "새 버전이 나왔어요: 0.2.0. 이 위치의 가림은 바꿀 수 없어요.",
+            ),
+            (
+                "about-install-not-this-copy",
+                "새 버전이 나왔어요: 0.2.0. 이 가림은 새 버전을 설치할 수 없어요.",
+            ),
+            (
+                "about-install-offered",
+                "새 버전이 나왔어요: 0.2.0. 지금 설치를 누르면 받아서 설치해요.",
+            ),
+            ("about-install-downloading", "새 버전을 받고 있어요: 0.2.0"),
+            (
+                "about-install-ready-automatic",
+                "새 버전을 받았어요: 0.2.0. 가림 창을 닫아 두고 카메라를 쓰는 앱이 없으면 가림이 설치를 시도해요.",
+            ),
+            (
+                "about-install-ready",
+                "새 버전을 받았어요: 0.2.0. 지금 설치를 누르면 설치해요.",
+            ),
+            (
+                "about-install-ready-held",
+                "새 버전을 받았어요: 0.2.0. 카메라를 쓰는 앱이 있어서 지금은 설치할 수 없어요.",
+            ),
+            ("about-install-installing", "설치하고 있어요: 0.2.0"),
+            (
+                "about-install-failed-again-automatic",
+                "설치하지 못했어요: 0.2.0. 가림을 다시 시작하면 가림이 다시 시도해요.",
+            ),
+            (
+                "about-install-failed-again",
+                "설치하지 못했어요: 0.2.0. 가림을 다시 시작한 뒤에 다시 설치할 수 있어요.",
+            ),
+            (
+                "about-install-failed-by-hand",
+                "설치하지 못했어요: 0.2.0. 릴리스 페이지에서 받아 주세요.",
+            ),
+            (
+                "about-install-fetch-failed-again",
+                "새 버전을 받지 못했어요: 0.2.0. 나중에 가림이 다시 시도해요.",
+            ),
+            (
+                "about-install-fetch-failed-by-hand",
+                "새 버전을 받지 못했어요: 0.2.0. 릴리스 페이지에서 받아 주세요.",
+            ),
+        ];
+        let strings = Strings::new(Locale::Ko);
+        for (id, text) in korean {
+            assert_eq!(strings.format_with(id, argument(id)), text, "{id}");
+            for source in [EN_ABOUT, KO_ABOUT] {
+                let crlf = source.replace("\r\n", "\n").replace('\n', "\r\n");
+                assert!(marked_install_draft(source, id), "{id}");
+                assert!(marked_install_draft(&crlf, id), "{id} CRLF");
+            }
+        }
+        assert_eq!(korean.len(), INSTALL_LINE_IDS.len() + 1);
+    }
+
+    /// Whether the line before `id`'s entry in `source` is ADR-0029's draft
+    /// mark, the text read by lines whatever their ends.
+    fn marked_install_draft(source: &str, id: &str) -> bool {
+        let normalised = source.replace("\r\n", "\n");
+        let lines: Vec<&str> = normalised.lines().collect();
+        let at = lines.iter().position(|line| scanned_id(line) == Some(id));
+        let at = at.unwrap_or_else(|| panic!("{id} missing"));
+        let mark = "# draft (ADR-0029): not yet confirmed by the maintainer";
+        at > 0 && lines[at - 1] == mark
+    }
 
     /// A Korean `about.ftl` message carries a draft mark exactly when its id is
     /// in [`KO_ABOUT_DRAFTS`]: the rest is ui-spec 7.1's Korean, the
@@ -1891,7 +2014,7 @@ mod tests {
         assert_eq!(listed, HELP_IDS.iter().copied().collect());
     }
 
-    const HELP_TEXT: [(&str, &str, &str); 26] = [
+    const HELP_TEXT: [(&str, &str, &str); 28] = [
         ("help-title", "도움말", "Help"),
         (
             "help-choose-title",
@@ -1917,6 +2040,16 @@ mod tests {
             "help-missing-1",
             "회의 앱을 완전히 껐다가 다시 열어 주세요.",
             "Quit the meeting app completely and open it again.",
+        ),
+        (
+            "help-missing-2",
+            "그래도 없으면 가림을 종료하고 다시 열어 주세요. macOS 15 이상에서는 그 전에 시스템 설정에서 Garim Camera를 껐다가 다시 켜 주세요. 끄는 동안에는 다른 앱에서도 Garim Camera를 쓸 수 없어요.",
+            "If it is still missing, quit Garim and open it again. On macOS 15 and later, first turn Garim Camera off and on again in System Settings. While it is off, no app can use Garim Camera.",
+        ),
+        (
+            "help-missing-3",
+            "그래도 안 되면 Mac을 다시 시작해 주세요. 그래도 해결되지 않으면 시스템 설정에서 Garim Camera를 지우고 Mac을 다시 시작한 다음, 가림을 열어 Garim Camera를 다시 설치해 주세요.",
+            "If that doesn't help, restart your Mac. If it still isn't solved, remove Garim Camera in System Settings, restart your Mac, then open Garim to install Garim Camera again.",
         ),
         (
             "help-grey-title",
@@ -2471,9 +2604,9 @@ mod tests {
     }
 
     /// The setup ids whose Korean the maintainer approved: the first five on
-    /// 2026-12-09, the restart's four and the waiting frame's two on
+    /// 2026-12-09, three of the restart's and the waiting frame's two on
     /// 2026-12-10.
-    const SETUP_KOREAN_APPROVED: [&str; 11] = [
+    const SETUP_KOREAN_APPROVED: [&str; 10] = [
         "setup-access-title",
         "setup-access-body",
         "setup-access-button",
@@ -2483,7 +2616,6 @@ mod tests {
         "setup-install-body-15",
         "setup-restart-garim-body",
         "setup-restart",
-        "setup-still-missing-body",
         "setup-restart-failed-body",
     ];
 
@@ -2504,7 +2636,7 @@ mod tests {
 
     /// The progress, the checking frame and the Garim Camera step's
     /// strings: id, English, Korean.
-    const SETUP_GARIM_CAMERA_TEXTS: [(&str, &str, &str); 32] = [
+    const SETUP_GARIM_CAMERA_TEXTS: [(&str, &str, &str); 36] = [
         ("setup-step-1", "Step 1", "1단계"),
         ("setup-step-2", "Step 2", "2단계"),
         ("setup-progress-1", "Step 1 of 2", "2단계 중 1단계"),
@@ -2566,9 +2698,29 @@ mod tests {
         ),
         ("setup-restart", "Restart", "다시 시작"),
         (
+            "setup-still-missing-title",
+            "Garim still can't find Garim Camera",
+            "Garim Camera를 아직 찾지 못했어요",
+        ),
+        (
             "setup-still-missing-body",
-            "Garim restarted but still cannot find Garim Camera. Quit Garim and open it again.",
-            "다시 시작했지만 Garim Camera를 아직 찾지 못했어요. 가림을 종료한 뒤 다시 열어 주세요.",
+            "Garim restarted. Turn Garim Camera off and on again in System Settings.",
+            "가림을 다시 시작했어요. 시스템 설정에서 Garim Camera를 껐다가 다시 켜 주세요.",
+        ),
+        (
+            "setup-reopen-title",
+            "Quit Garim and open it again",
+            "가림을 종료한 뒤 다시 열어 주세요",
+        ),
+        (
+            "setup-reopen-body",
+            "If Garim Camera is still not found, restart your Mac.",
+            "그래도 Garim Camera를 찾지 못하면 Mac을 다시 시작해 주세요.",
+        ),
+        (
+            "setup-reopen-body-14",
+            "Quit Garim and open it again. If it is still not found, restart your Mac.",
+            "가림을 종료한 뒤 다시 열어 주세요. 그래도 찾지 못하면 Mac을 다시 시작해 주세요.",
         ),
         (
             "setup-restart-failed-body",
