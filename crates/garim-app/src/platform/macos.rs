@@ -403,10 +403,6 @@ pub(super) fn system_version() -> [u32; 3] {
 /// `isWritableFileAtPath:`, which answers for the real user and group ids,
 /// asked inside an autorelease pool (the default manager may be used from
 /// any thread). A path that is not UTF-8 is `false`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
-)]
 pub(super) fn user_may_write(path: &std::path::Path) -> bool {
     let Some(text) = path.to_str() else {
         return false;

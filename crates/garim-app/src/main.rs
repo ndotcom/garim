@@ -117,6 +117,13 @@ fn open_window(
     use garim_app::i18n;
     use garim_app::keeper::CameraChoice;
     use garim_app::settings::{self, UserSettings};
+    // The measurement of the branch `measure/install-place` (never merged)
+    // runs first in this function, on this thread, before the driver
+    // setup's queue and the check at start read the bundle, and before the
+    // sweep's thread, which deletes `<update dir>/old` by name. `false`:
+    // something is, or may be, in `old/Garim.app`, and the sweep must not
+    // run.
+    let sweep = garim_app::platform::measure_place_and_swap();
     // Read here, after the lock step: nothing before it may touch AppKit
     // or Launch Services (see `take_instance_lock`).
     let marker = garim_app::platform::restart_marker();
@@ -181,7 +188,9 @@ fn open_window(
     // camera (ADR-0029, "Amendment, 2026-12-14 (fourth): which start sweeps
     // the update directory"); on a thread of its own, so the window does
     // not wait for it.
-    garim_app::platform::clear_update_leftovers();
+    if sweep {
+        garim_app::platform::clear_update_leftovers();
+    }
     let parts = garim_app::window::Parts {
         strings: i18n::Strings::new(locale),
         system_languages,

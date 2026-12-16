@@ -843,6 +843,117 @@ fn sweep_and_log(dir: &Path) {
     }
 }
 
+/// A measurement for the branch `measure/install-place`, which is never
+/// merged. On macOS it logs what [`install_place`] reads for this process,
+/// and whether the user may write `/Applications` and the bundle, as
+/// fields only (no path). Then, only when `GARIM_MEASURE_SWAP` is `1` and
+/// the program runs from `/Applications/Garim.app`, it renames the
+/// installed bundle to `<update dir>/old/Garim.app` and at once back,
+/// logging whether each rename worked. Runs on the calling thread; writes
+/// nothing but the update directory and its `old`, removes nothing.
+/// Returns `false` when the sweep must not run: something is, or may be,
+/// in `<update dir>/old/Garim.app` (it was already occupied, so nobody has
+/// looked at what is there, or the rename back failed and the installed
+/// bundle lies there); the sweep would delete it. On every other system:
+/// nothing, `true`.
+pub fn measure_place_and_swap() -> bool {
+    #[cfg(target_os = "macos")]
+    return measure_place_and_swap_macos();
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// [`measure_place_and_swap`]'s reads and log line, then the swap when asked.
+#[cfg(target_os = "macos")]
+fn measure_place_and_swap_macos() -> bool {
+    let Ok(exe) = std::env::current_exe().and_then(std::fs::canonicalize) else {
+        tracing::info!("measure: no executable path");
+        return true;
+    };
+    let Some(dir) = update_dir::update_dir() else {
+        tracing::info!("measure: no update directory");
+        return true;
+    };
+    let place = install_place(&exe, &dir);
+    let bundle = Path::new(INSTALLED_BUNDLE);
+    tracing::info!(
+        in_applications = place.in_applications,
+        same_volume = ?place.same_volume,
+        writable = place.writable,
+        writable_applications = user_may_write(Path::new(APPLICATIONS)),
+        writable_bundle = user_may_write(bundle),
+        "measure: install place"
+    );
+    if !std::env::var_os("GARIM_MEASURE_SWAP").is_some_and(|value| value == "1") {
+        tracing::info!(reason = "not asked", "measure: swap skipped");
+        return true;
+    }
+    if !place.in_applications {
+        tracing::info!(reason = "not in applications", "measure: swap skipped");
+        return true;
+    }
+    measure_swap(bundle, &dir)
+}
+
+/// Renames `bundle` into `<dir>/old/Garim.app` and straight back; `false`
+/// when `old/Garim.app` was already occupied or the rename back failed.
+#[cfg(target_os = "macos")]
+fn measure_swap(bundle: &Path, dir: &Path) -> bool {
+    use std::os::unix::fs::DirBuilderExt as _;
+    if let Err(error) = make_private_dir(dir) {
+        tracing::info!(
+            kind = ?error.kind(),
+            os = ?error.raw_os_error(),
+            "measure: update directory not made"
+        );
+        return true;
+    }
+    // Made as `update_swap::swap` makes it (0700); an `old` left by an
+    // earlier run is used when it is a real directory, not a link.
+    let old = dir.join("old");
+    if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(&old) {
+        let real_dir = std::fs::symlink_metadata(&old).is_ok_and(|meta| meta.is_dir());
+        if error.kind() != io::ErrorKind::AlreadyExists || !real_dir {
+            tracing::info!(
+                kind = ?error.kind(),
+                os = ?error.raw_os_error(),
+                "measure: old not made"
+            );
+            return true;
+        }
+    }
+    let parked = old.join("Garim.app");
+    if std::fs::symlink_metadata(&parked).is_ok() {
+        tracing::info!("measure: old is occupied");
+        return false;
+    }
+    if let Err(error) = std::fs::rename(bundle, &parked) {
+        tracing::info!(
+            kind = ?error.kind(),
+            os = ?error.raw_os_error(),
+            "measure: first rename failed"
+        );
+        return true;
+    }
+    tracing::info!("measure: first rename ok");
+    match std::fs::rename(&parked, bundle) {
+        Ok(()) => {
+            tracing::info!("measure: rename back ok");
+            true
+        }
+        Err(error) => {
+            tracing::error!(
+                kind = ?error.kind(),
+                os = ?error.raw_os_error(),
+                "measure: RENAME BACK FAILED: the installed bundle is in the update directory's old folder; restore it by hand before any Garim is started from Applications"
+            );
+            false
+        }
+    }
+}
+
 /// Tells the user, where the system has a way and somebody can see it,
 /// that the window could not be opened: on Windows one message box with
 /// `title` and `text`, shown only when this process's window station is
@@ -1497,7 +1608,7 @@ pub(crate) fn in_applications(exe: &Path) -> bool {
 /// every system but Unix.
 #[cfg(unix)]
 #[cfg_attr(
-    not(test),
+    all(not(target_os = "macos"), not(test)),
     expect(dead_code, reason = "read by the update's install, which is not built")
 )]
 pub(crate) fn same_volume(a: &Path, b: &Path) -> Option<bool> {
@@ -1524,7 +1635,7 @@ pub(crate) fn same_volume(a: &Path, b: &Path) -> Option<bool> {
 /// the install's own rename is still the test. `false` for a path that is
 /// missing or not UTF-8, and on every system but macOS.
 #[cfg_attr(
-    not(test),
+    all(not(target_os = "macos"), not(test)),
     expect(dead_code, reason = "read by the update's install, which is not built")
 )]
 pub(crate) fn user_may_write(path: &Path) -> bool {
@@ -1546,7 +1657,10 @@ pub(crate) fn user_may_write(path: &Path) -> bool {
 /// system; call it off the main thread. Tests read [`place_for`] on
 /// scratch directories instead, so a host without an installed Garim
 /// still tells a wrong implementation apart.
-#[expect(dead_code, reason = "read by the update's install, which is not built")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    expect(dead_code, reason = "read by the update's install, which is not built")
+)]
 pub(crate) fn install_place(exe: &Path, update_dir: &Path) -> crate::updater::conditions::Place {
     place_for(
         Path::new(INSTALLED_BUNDLE),
@@ -1558,7 +1672,7 @@ pub(crate) fn install_place(exe: &Path, update_dir: &Path) -> crate::updater::co
 
 /// The folder the installed bundle lies in.
 #[cfg_attr(
-    not(test),
+    all(not(target_os = "macos"), not(test)),
     expect(dead_code, reason = "read by the update's install, which is not built")
 )]
 const APPLICATIONS: &str = "/Applications";
@@ -1566,7 +1680,7 @@ const APPLICATIONS: &str = "/Applications";
 /// [`install_place`] for a `bundle` in `applications`, so tests can give
 /// both as scratch directories; `in_applications` is read from `exe` alone.
 #[cfg_attr(
-    not(test),
+    all(not(target_os = "macos"), not(test)),
     expect(dead_code, reason = "read by the update's install, which is not built")
 )]
 fn place_for(
@@ -1584,7 +1698,7 @@ fn place_for(
 
 /// `path` or its nearest ancestor that exists; `None` when none does.
 #[cfg_attr(
-    not(test),
+    all(not(target_os = "macos"), not(test)),
     expect(dead_code, reason = "read by the update's install, which is not built")
 )]
 fn nearest_existing(path: &Path) -> Option<&Path> {
