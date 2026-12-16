@@ -4370,7 +4370,9 @@ fn the_frame_on_which_the_landmarker_build_fails_is_neutral() {
     assert_eq!(harness.landmarker.builds(), 1);
     // The build runs before the detector, and the frame goes no further.
     assert_eq!(harness.detector.calls(), 0);
-    let status = harness.wait_status(|status| status.sent == 2);
+    // The pair is handed over before the state is written, so `sent` can be seen first.
+    let status = harness
+        .wait_status(|status| status.sent == 2 && status.inference == InferenceState::Running);
     assert_eq!(status.inference, InferenceState::Running);
 }
 
@@ -4410,7 +4412,9 @@ fn an_unavailable_landmarker_blurs_every_face_and_is_neutral_only_on_the_failing
     harness.next();
     for n in 1..=LAST {
         let sent = harness.send(n, time_of(n));
-        let status = harness.wait_status(|status| status.sent == u64::from(n) + 1);
+        let status = harness.wait_status(|status| {
+            status.sent == u64::from(n) + 1 && status.inference == InferenceState::Running
+        });
         assert_eq!(status.inference, InferenceState::Running, "frame {n}");
         if n == 1 {
             assert!(is_neutral(&sent), "the failing frame: {sent:?}");
