@@ -665,3 +665,34 @@ fn schedule_backstop(queue: DispatchRetained<DispatchQueue>, watch: Arc<Watch>) 
         tracing::warn!("the reader-count backstop could not be scheduled");
     }
 }
+
+/// Contract item 2 with the camera extension (the value's form is pinned in
+/// `tests.rs`): the reader count's selector, scope and element are those
+/// `DeviceSource.swift` names its property by, `4cc_<selector>_<scope>_
+/// <element>` (Apple's WWDC22 session 10022); the element is read as the
+/// decimal number in the name, as Apple's sample names it (`0000`). The
+/// read itself (`read_readers`) needs the installed extension's device and
+/// is not pinned here.
+#[cfg(test)]
+mod contract_tests {
+    use super::super::tests::{DEVICE_SOURCE, contract_line};
+    use super::{READER_COUNT, address};
+
+    #[test]
+    fn contract_the_reader_count_address_is_the_extensions() {
+        let line = contract_line(DEVICE_SOURCE, "CMIOExtensionProperty(rawValue: \"4cc_");
+        let (_, name) = line.split_once('"').unwrap();
+        let (name, _) = name.split_once('"').unwrap();
+        let parts: Vec<&str> = name.split('_').collect();
+        let [prefix, selector, scope, element] = parts[..] else {
+            panic!("not 4cc_<selector>_<scope>_<element>: {name:?}");
+        };
+        assert_eq!(prefix, "4cc");
+        let code = |text: &str| u32::from_be_bytes(text.as_bytes().try_into().unwrap());
+        assert_eq!(READER_COUNT, code(selector));
+        let address = address(READER_COUNT);
+        assert_eq!(address.mSelector, code(selector));
+        assert_eq!(address.mScope, code(scope));
+        assert_eq!(address.mElement, element.parse::<u32>().unwrap());
+    }
+}

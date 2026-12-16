@@ -587,15 +587,19 @@ fn the_sample_matches_the_streams_plain_format() {
     assert!(matches);
 }
 
+/// With `contract_the_presentation_time_is_host_clock_nanoseconds`, tells a
+/// wrong `sink::host_now` from a wrong clock wired in `SinkCamera::new`.
 #[test]
 fn the_presentation_time_is_host_time_at_enqueue() {
     let mut camera = SinkCamera::with_test_queue(queue(4), Output::new().unwrap(), sink::host_now);
-    let before = host_now();
+    let before = system_host_nanos();
     assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
-    let after = host_now();
-    // SAFETY: a live sample.
-    let stamp = sink::nanos_of(unsafe { dequeue(&camera).presentation_time_stamp() });
-    assert!((before..=after).contains(&stamp));
+    let after = system_host_nanos();
+    let stamp = stamp_of(&dequeue(&camera));
+    assert!(
+        (before..=after).contains(&stamp),
+        "{before} {stamp} {after}"
+    );
 }
 
 // --- what is not sent -----------------------------------------------------
@@ -2292,4 +2296,411 @@ fn a_read_queued_behind_a_look_waits_for_it() {
     );
     assert_eq!(reads.load(Ordering::Acquire), 1, "read once, after it");
     assert!(watch.shared.last_look().is_some());
+}
+
+// --- the contract with the camera extension's sources ----------------------
+//
+// An installed extension is kept across app updates while its version does
+// not change (ADR-0019, amendment of 2026-12-16), so a newer host must keep
+// to what an older extension expects. The extension's half of each item is
+// read from its Swift sources here; a change of those sources raises the
+// extension's version, and these tests catch a change of the host's half.
+// The Swift is read by lines and each value from the one line that holds a
+// fixed marker, so a change of the Swift's shape fails loudly.
+
+const CAMERA_IDENTITY: &str =
+    include_str!("../../../../platform/macos/CameraExtension/CameraIdentity.swift");
+pub(super) const DEVICE_SOURCE: &str =
+    include_str!("../../../../platform/macos/CameraExtension/DeviceSource.swift");
+const FRAME_POLICY: &str =
+    include_str!("../../../../platform/macos/CameraExtension/FramePolicy.swift");
+const STREAM_SOURCE: &str =
+    include_str!("../../../../platform/macos/CameraExtension/StreamSource.swift");
+const SINK_STREAM_SOURCE: &str =
+    include_str!("../../../../platform/macos/CameraExtension/SinkStreamSource.swift");
+const HOST_DEVICE: &str = include_str!("device.rs");
+const HOST_MOD: &str = include_str!("mod.rs");
+
+/// The one line of `source` that holds `marker`, trimmed; panics unless
+/// exactly one does and it is code, not a `//` comment. `lines` takes LF
+/// and CRLF alike.
+pub(super) fn contract_line<'s>(source: &'s str, marker: &str) -> &'s str {
+    let found: Vec<&str> = source
+        .lines()
+        .filter(|line| line.contains(marker))
+        .collect();
+    assert_eq!(found.len(), 1, "lines holding {marker:?}: {found:?}");
+    let line = found[0].trim();
+    assert!(
+        !line.starts_with("//"),
+        "a comment holds {marker:?}: {line:?}"
+    );
+    line
+}
+
+/// The integer after the last `=` of `line`, Swift's `_` separators
+/// removed; panics unless the rest of the line is plain decimal digits.
+fn contract_number(line: &str) -> u64 {
+    let (_, value) = line.rsplit_once('=').unwrap();
+    let digits = value.trim().replace('_', "");
+    assert!(
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()),
+        "not plain decimal: {line:?}"
+    );
+    digits.parse().unwrap()
+}
+
+#[test]
+fn contract_lines_are_read_alike_from_lf_and_crlf_text() {
+    let lf = "enum A {\n    public static let width = 1_280\n}\n";
+    let crlf = lf.replace('\n', "\r\n");
+    for text in [lf, crlf.as_str()] {
+        let line = contract_line(text, "static let width");
+        assert_eq!(line, "public static let width = 1_280");
+        assert_eq!(contract_number(line), 1280);
+    }
+}
+
+#[test]
+#[should_panic(expected = "lines holding")]
+fn a_contract_marker_on_two_lines_fails() {
+    contract_line("let width = 1\nlet width = 2\n", "let width");
+}
+
+#[test]
+#[should_panic(expected = "a comment holds")]
+fn a_contract_marker_only_in_a_comment_fails() {
+    contract_line("    // static let width = 1280\n", "static let width");
+}
+
+#[test]
+#[should_panic(expected = "not plain decimal")]
+fn a_contract_number_in_hex_fails() {
+    contract_number("static let width = 0x500");
+}
+
+#[test]
+#[should_panic(expected = "not plain decimal")]
+fn a_contract_number_with_a_trailing_comment_fails() {
+    contract_number("static let width = 1280 // pixels");
+}
+
+/// The device id as `CameraIdentity.swift` spells it: the two lines of
+/// eight `0x..` bytes after `deviceID = UUID(`.
+fn swift_device_id() -> String {
+    contract_line(CAMERA_IDENTITY, "static let deviceID = UUID(");
+    let bytes: Vec<String> = CAMERA_IDENTITY
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("0x"))
+        .flat_map(|line| line.split(','))
+        .map(str::trim)
+        .filter(|byte| !byte.is_empty())
+        .map(|byte| {
+            let digits = byte.strip_prefix("0x").unwrap();
+            assert_eq!(digits.len(), 2, "{byte:?}");
+            u8::from_str_radix(digits, 16).unwrap();
+            digits.to_ascii_uppercase()
+        })
+        .collect();
+    assert_eq!(bytes.len(), 16);
+    [
+        &bytes[..4],
+        &bytes[4..6],
+        &bytes[6..8],
+        &bytes[8..10],
+        &bytes[10..],
+    ]
+    .map(|group| group.concat())
+    .join("-")
+}
+
+/// Contract item 1: the host finds the device by the UID the extension
+/// publishes (the device id as a UUID string).
+#[test]
+fn contract_the_device_uid_is_the_extensions_device_id() {
+    assert_eq!(super::GARIM_CAMERA_UID, swift_device_id());
+}
+
+/// Contract item 2, the value's form (the selector, scope and element are
+/// pinned in `device.rs`, where the selector is private): the extension
+/// publishes the reader count as a string, `String(count)` of an `Int`,
+/// which is plain decimal; the host reads such a string as that count.
+#[test]
+fn contract_the_reader_count_is_decimal_text() {
+    assert_eq!(
+        contract_line(STREAM_SOURCE, "let text = "),
+        "let text = String(count)"
+    );
+    contract_line(STREAM_SOURCE, "DeviceSource.readOnly(text)");
+    assert_eq!(
+        contract_line(STREAM_SOURCE, "var clientCount = "),
+        "var clientCount = \"0\""
+    );
+    contract_line(DEVICE_SOURCE, "Self.readOnly(snapshot.clientCount)");
+    contract_line(DEVICE_SOURCE, "static func readOnly(_ value: String)");
+    contract_line(
+        DEVICE_SOURCE,
+        "CMIOExtensionPropertyState(value: value as NSString",
+    );
+    let string = |count: u32| {
+        Some(CFRetained::<CFType>::from(CFString::from_str(
+            &count.to_string(),
+        )))
+    };
+    for count in [0, 1, 2, 9, 10, 4_294_967_295] {
+        assert_eq!(readers_from(string(count)), ReaderCount::Known(count));
+    }
+}
+
+/// The size `BufferCheck` accepts, from `FramePolicy.swift`.
+fn extension_frame_size() -> (usize, usize) {
+    let size = |marker| usize::try_from(contract_number(contract_line(FRAME_POLICY, marker)));
+    (
+        size("static let width = ").unwrap(),
+        size("static let height = ").unwrap(),
+    )
+}
+
+/// Contract item 3: the sink's frame. The extension takes only buffers of
+/// `BufferCheck`'s size and BGRA, and its stream is that size too.
+#[test]
+fn contract_the_frame_size_and_format_are_the_extensions() {
+    assert_eq!(extension_frame_size(), (WIDTH, HEIGHT));
+    let size = |marker| usize::try_from(contract_number(contract_line(STREAM_SOURCE, marker)));
+    assert_eq!(size("static let width: Int32 = ").unwrap(), WIDTH);
+    assert_eq!(size("static let height: Int32 = ").unwrap(), HEIGHT);
+    assert!(
+        contract_line(FRAME_POLICY, "pixelFormat == ")
+            .contains("pixelFormat == kCVPixelFormatType_32BGRA ")
+    );
+    assert!(
+        contract_line(STREAM_SOURCE, "codecType: ")
+            .contains("codecType: kCVPixelFormatType_32BGRA,")
+    );
+    let output = Output::new().unwrap();
+    let buffer = output.take_buffer().unwrap();
+    assert_eq!(CVPixelBufferGetWidth(&buffer), WIDTH);
+    assert_eq!(CVPixelBufferGetHeight(&buffer), HEIGHT);
+    assert_eq!(
+        CVPixelBufferGetPixelFormatType(&buffer),
+        kCVPixelFormatType_32BGRA
+    );
+}
+
+/// The camera the product builds (`SinkCamera::new`: its pool, its sample
+/// description and its clock), fed over a queue the test makes and
+/// consumes; nothing is looked up.
+fn product_camera() -> SinkCamera {
+    let mut camera = SinkCamera::new().unwrap();
+    camera.feed = Some(Feed {
+        queue: queue(4),
+        watch: Arc::new(Watch::new(camera.signals.clone(), None)),
+        listening: None,
+        stream: None,
+    });
+    camera
+}
+
+/// A valid, numeric `CMTime` in nanoseconds, from its own value and
+/// timescale; panics on any other.
+fn numeric_nanos(time: objc2_core_media::CMTime) -> u64 {
+    use objc2_core_media::CMTimeFlags;
+    // `CMTime` is packed: its fields are copied out, never borrowed.
+    let (flags, value, timescale) = (time.flags, time.value, time.timescale);
+    assert!(flags.contains(CMTimeFlags::Valid), "not valid");
+    assert!(
+        !flags.intersects(CMTimeFlags::ImpliedValueFlagsMask),
+        "not numeric"
+    );
+    assert!(timescale > 0, "timescale {timescale}");
+    u64::try_from(i128::from(value) * 1_000_000_000 / i128::from(timescale)).unwrap()
+}
+
+/// Now on the system's host clock, read without `sink`'s helpers: the
+/// clock the extension judges a sample's age by.
+fn system_host_nanos() -> u64 {
+    // SAFETY: the call has no precondition; the system's singleton host
+    // clock.
+    let clock = unsafe { CMClock::host_time_clock() };
+    // SAFETY: a live clock.
+    numeric_nanos(unsafe { clock.time() })
+}
+
+/// A sample's presentation time in nanoseconds, from its own fields.
+fn stamp_of(sample: &CMSampleBuffer) -> u64 {
+    // SAFETY: a live sample.
+    numeric_nanos(unsafe { sample.presentation_time_stamp() })
+}
+
+unsafe extern "C" {
+    /// Core Video's own (`CVPixelBufferIOSurface.h`); declared here because
+    /// the binding's needs an `objc2-core-video` feature this crate does
+    /// not enable. Returns the backing surface, not retained, or null.
+    fn CVPixelBufferGetIOSurface(buffer: *const CVPixelBuffer) -> *const c_void;
+}
+
+/// A plain description as the extension makes its stream's: BGRA of the
+/// given size, no extensions.
+fn plain_description(
+    width: i32,
+    height: i32,
+) -> CFRetained<objc2_core_media::CMVideoFormatDescription> {
+    let mut made: *const objc2_core_media::CMVideoFormatDescription = ptr::null();
+    // SAFETY: no extensions are passed and `made` is a writable local.
+    let status = unsafe {
+        objc2_core_media::CMVideoFormatDescriptionCreate(
+            None,
+            kCVPixelFormatType_32BGRA,
+            width,
+            height,
+            None,
+            NonNull::from(&mut made),
+        )
+    };
+    assert_eq!(status, 0);
+    // SAFETY: a +1 description, owned here once.
+    unsafe { CFRetained::from_raw(NonNull::new(made.cast_mut()).unwrap()) }
+}
+
+/// Contract item 4: what the extension tests of an incoming buffer
+/// (`BufferCheck.accepts`, run by the sink's `take`) holds for the buffer
+/// the host sends: 1280x720 BGRA, backed by an IOSurface, and matching a
+/// plain BGRA description of the stream's size as the extension builds it
+/// (`extensions: nil`). What this cannot prove: the system's own
+/// `CMVideoFormatDescriptionMatchesImageBuffer` is run here on this Mac's
+/// macOS, not inside the extension's process on the user's; and a buffer
+/// that crosses the sink queue arrives as the extension's framework hands
+/// it over, which no test without the installed extension sees.
+#[test]
+fn contract_the_sent_buffer_passes_the_extensions_check() {
+    assert_eq!(
+        contract_line(FRAME_POLICY, "pixelFormat == "),
+        "&& pixelFormat == kCVPixelFormatType_32BGRA && hasIOSurface"
+    );
+    contract_line(
+        FRAME_POLICY,
+        "hasIOSurface: CVPixelBufferGetIOSurface(buffer) != nil)",
+    );
+    contract_line(
+        FRAME_POLICY,
+        "&& CMVideoFormatDescriptionMatchesImageBuffer(streamFormat, imageBuffer: buffer)",
+    );
+    contract_line(
+        STREAM_SOURCE,
+        "width: Self.width, height: Self.height, extensions: nil,",
+    );
+    contract_line(
+        SINK_STREAM_SOURCE,
+        "BufferCheck.accepts(buffer, streamFormat:",
+    );
+    let mut camera = product_camera();
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    let image = image_of(&dequeue(&camera));
+    let (width, height) = extension_frame_size();
+    assert_eq!(CVPixelBufferGetWidth(&image), width);
+    assert_eq!(CVPixelBufferGetHeight(&image), height);
+    assert_eq!(
+        CVPixelBufferGetPixelFormatType(&image),
+        kCVPixelFormatType_32BGRA
+    );
+    // SAFETY: a live buffer; the surface is only compared with null.
+    let surface = unsafe { CVPixelBufferGetIOSurface(&raw const *image) };
+    assert!(!surface.is_null(), "the sent buffer has no IOSurface");
+    let stream_format = plain_description(
+        i32::try_from(width).unwrap(),
+        i32::try_from(height).unwrap(),
+    );
+    // SAFETY: both objects are live.
+    let matches = unsafe { CMVideoFormatDescriptionMatchesImageBuffer(&stream_format, &image) };
+    assert!(matches);
+}
+
+/// Contract item 5: the host feeds the stream whose Core Media I/O
+/// direction is 0, output; that is the extension's `.sink` stream, and the
+/// stream applications read is `.source`. The host's 0 is a literal in
+/// `find_sink`, so its line is pinned as text, and so is the one line by
+/// which a feed is opened through it.
+#[test]
+fn contract_the_sink_is_found_by_its_direction() {
+    contract_line(SINK_STREAM_SOURCE, "direction: .sink,");
+    contract_line(STREAM_SOURCE, "direction: .source,");
+    assert_eq!(
+        contract_line(HOST_DEVICE, "kCMIOStreamPropertyDirection) =="),
+        ".find(|&stream| read_u32(stream, kCMIOStreamPropertyDirection) == Some(0))"
+    );
+    assert_eq!(
+        contract_line(HOST_MOD, "device::find_sink("),
+        "let sink = device::find_sink(device).ok_or(Refused::Absent)?;"
+    );
+}
+
+/// Contract item 6, as source text: the extension reads a sample's
+/// presentation time in nanoseconds whatever its timescale
+/// (`HostTime.nanoseconds`) and judges its age against now on the system's
+/// host clock, its streams on the host-time clock; the host builds its
+/// camera with `sink::host_now` as the clock it stamps samples by. That the
+/// product's stamp is host time at the send is proved by
+/// `contract_the_presentation_time_is_host_clock_nanoseconds` and
+/// `contract_a_resend_is_stamped_now`, which read the system's clock.
+#[test]
+fn contract_the_extension_judges_a_frame_by_its_host_clock() {
+    contract_line(
+        SINK_STREAM_SOURCE,
+        "let presented = HostTime.nanoseconds(CMSampleBufferGetPresentationTimeStamp(sample))",
+    );
+    contract_line(
+        SINK_STREAM_SOURCE,
+        "hostNow: HostTime.nanoseconds(CMClockGetTime(CMClockGetHostTimeClock()))",
+    );
+    contract_line(SINK_STREAM_SOURCE, "clockType: .hostTime,");
+    contract_line(FRAME_POLICY, "time.convertScale(1_000_000_000,");
+    assert_eq!(
+        contract_line(HOST_MOD, "SinkCamera::build(GARIM_CAMERA_UID"),
+        "SinkCamera::build(GARIM_CAMERA_UID.to_owned(), Output::new()?, sink::host_now)"
+    );
+}
+
+/// Contract item 6: the presentation time. The extension judges a sample's
+/// age against now on the system's host clock (its lines are pinned by
+/// `contract_the_extension_judges_a_frame_by_its_host_clock`); the camera
+/// that `SinkCamera::new` builds must stamp each sample with now on that
+/// clock. The bracket and the stamp are read here without the host's own
+/// helpers. On a machine that has not slept since it started this does not
+/// tell the continuous clock from the host clock.
+#[test]
+fn contract_the_presentation_time_is_host_clock_nanoseconds() {
+    let mut camera = product_camera();
+    let before = system_host_nanos();
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    let after = system_host_nanos();
+    let stamp = stamp_of(&dequeue(&camera));
+    assert!(
+        (before..=after).contains(&stamp),
+        "{before} {stamp} {after}"
+    );
+}
+
+/// Contract item 6, a frame sent again: the extension keeps a sample only
+/// while its presentation time is younger than its time-out, so a resend
+/// is stamped with now, not with the first send's time. A clock that did
+/// not move across the frame's copy is not told apart.
+#[test]
+fn contract_a_resend_is_stamped_now() {
+    let mut camera = product_camera();
+    let before = system_host_nanos();
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    let between = system_host_nanos();
+    assert_eq!(camera.resend(), Ok(SendOutcome::Sent));
+    let after = system_host_nanos();
+    let first = stamp_of(&dequeue(&camera));
+    let again = stamp_of(&dequeue(&camera));
+    assert!(
+        (before..=between).contains(&first),
+        "{before} {first} {between}"
+    );
+    assert!(
+        (between..=after).contains(&again),
+        "{between} {again} {after}"
+    );
 }

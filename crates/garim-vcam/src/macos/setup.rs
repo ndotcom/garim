@@ -1425,7 +1425,10 @@ impl Machine {
 /// means no failure line is written: our own cancel and a superseded
 /// request (`failure_of` gives `None`) are ordinary ends, at every launch
 /// with System Extension developer mode on, and have their INFO line from
-/// `activation_end_text`.
+/// `activation_end_text`. With developer mode off the system does not ask
+/// the replacement delegate when the installed copy's version identifiers
+/// equal the bundle's and keeps the installed copy, so no cancel is made and
+/// neither line is written (ADR-0012, amendment of 2026-12-16).
 fn failure_log(failure: Option<SetupFailure>) -> tracing::Level {
     if failure.is_some() {
         tracing::Level::WARN
