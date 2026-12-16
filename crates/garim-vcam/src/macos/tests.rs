@@ -587,15 +587,19 @@ fn the_sample_matches_the_streams_plain_format() {
     assert!(matches);
 }
 
+/// With `contract_the_presentation_time_is_host_clock_nanoseconds`, tells a
+/// wrong `sink::host_now` from a wrong clock wired in `SinkCamera::new`.
 #[test]
 fn the_presentation_time_is_host_time_at_enqueue() {
     let mut camera = SinkCamera::with_test_queue(queue(4), Output::new().unwrap(), sink::host_now);
-    let before = host_now();
+    let before = system_host_nanos();
     assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
-    let after = host_now();
-    // SAFETY: a live sample.
-    let stamp = sink::nanos_of(unsafe { dequeue(&camera).presentation_time_stamp() });
-    assert!((before..=after).contains(&stamp));
+    let after = system_host_nanos();
+    let stamp = stamp_of(&dequeue(&camera));
+    assert!(
+        (before..=after).contains(&stamp),
+        "{before} {stamp} {after}"
+    );
 }
 
 // --- what is not sent -----------------------------------------------------
@@ -2498,6 +2502,37 @@ fn product_camera() -> SinkCamera {
     camera
 }
 
+/// A valid, numeric `CMTime` in nanoseconds, from its own value and
+/// timescale; panics on any other.
+fn numeric_nanos(time: objc2_core_media::CMTime) -> u64 {
+    use objc2_core_media::CMTimeFlags;
+    // `CMTime` is packed: its fields are copied out, never borrowed.
+    let (flags, value, timescale) = (time.flags, time.value, time.timescale);
+    assert!(flags.contains(CMTimeFlags::Valid), "not valid");
+    assert!(
+        !flags.intersects(CMTimeFlags::ImpliedValueFlagsMask),
+        "not numeric"
+    );
+    assert!(timescale > 0, "timescale {timescale}");
+    u64::try_from(i128::from(value) * 1_000_000_000 / i128::from(timescale)).unwrap()
+}
+
+/// Now on the system's host clock, read without `sink`'s helpers: the
+/// clock the extension judges a sample's age by.
+fn system_host_nanos() -> u64 {
+    // SAFETY: the call has no precondition; the system's singleton host
+    // clock.
+    let clock = unsafe { CMClock::host_time_clock() };
+    // SAFETY: a live clock.
+    numeric_nanos(unsafe { clock.time() })
+}
+
+/// A sample's presentation time in nanoseconds, from its own fields.
+fn stamp_of(sample: &CMSampleBuffer) -> u64 {
+    // SAFETY: a live sample.
+    numeric_nanos(unsafe { sample.presentation_time_stamp() })
+}
+
 unsafe extern "C" {
     /// Core Video's own (`CVPixelBufferIOSurface.h`); declared here because
     /// the binding's needs an `objc2-core-video` feature this crate does
@@ -2604,10 +2639,10 @@ fn contract_the_sink_is_found_by_its_direction() {
 /// presentation time in nanoseconds whatever its timescale
 /// (`HostTime.nanoseconds`) and judges its age against now on the system's
 /// host clock, its streams on the host-time clock; the host builds its
-/// camera with `sink::host_now` as the clock it stamps samples by. What
-/// this does NOT prove: that the product's stamp is host time at the send.
-/// That needs a clock reading in a test, which the project's testing rule
-/// does not allow today.
+/// camera with `sink::host_now` as the clock it stamps samples by. That the
+/// product's stamp is host time at the send is proved by
+/// `contract_the_presentation_time_is_host_clock_nanoseconds` and
+/// `contract_a_resend_is_stamped_now`, which read the system's clock.
 #[test]
 fn contract_the_extension_judges_a_frame_by_its_host_clock() {
     contract_line(
@@ -2623,5 +2658,49 @@ fn contract_the_extension_judges_a_frame_by_its_host_clock() {
     assert_eq!(
         contract_line(HOST_MOD, "SinkCamera::build(GARIM_CAMERA_UID"),
         "SinkCamera::build(GARIM_CAMERA_UID.to_owned(), Output::new()?, sink::host_now)"
+    );
+}
+
+/// Contract item 6: the presentation time. The extension judges a sample's
+/// age against now on the system's host clock (its lines are pinned by
+/// `contract_the_extension_judges_a_frame_by_its_host_clock`); the camera
+/// that `SinkCamera::new` builds must stamp each sample with now on that
+/// clock. The bracket and the stamp are read here without the host's own
+/// helpers. On a machine that has not slept since it started this does not
+/// tell the continuous clock from the host clock.
+#[test]
+fn contract_the_presentation_time_is_host_clock_nanoseconds() {
+    let mut camera = product_camera();
+    let before = system_host_nanos();
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    let after = system_host_nanos();
+    let stamp = stamp_of(&dequeue(&camera));
+    assert!(
+        (before..=after).contains(&stamp),
+        "{before} {stamp} {after}"
+    );
+}
+
+/// Contract item 6, a frame sent again: the extension keeps a sample only
+/// while its presentation time is younger than its time-out, so a resend
+/// is stamped with now, not with the first send's time. A clock that did
+/// not move across the frame's copy is not told apart.
+#[test]
+fn contract_a_resend_is_stamped_now() {
+    let mut camera = product_camera();
+    let before = system_host_nanos();
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    let between = system_host_nanos();
+    assert_eq!(camera.resend(), Ok(SendOutcome::Sent));
+    let after = system_host_nanos();
+    let first = stamp_of(&dequeue(&camera));
+    let again = stamp_of(&dequeue(&camera));
+    assert!(
+        (before..=between).contains(&first),
+        "{before} {first} {between}"
+    );
+    assert!(
+        (between..=after).contains(&again),
+        "{between} {again} {after}"
     );
 }
