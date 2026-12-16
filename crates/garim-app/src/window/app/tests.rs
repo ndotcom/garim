@@ -23259,8 +23259,10 @@ fn a_refusal_of_the_windows_own_is_warned_once() {
 }
 
 /// What `run` logs on this thread at every level, TRACE included, as
-/// `tracing_subscriber::fmt` lines without colour. A subscriber of its own
-/// for this thread, since `test_log`'s shared one keeps INFO and above.
+/// `tracing_subscriber::fmt` lines without colour and without a time, so
+/// that no assertion on the text can depend on the clock. A subscriber of
+/// its own for this thread, since `test_log`'s shared one keeps INFO and
+/// above.
 fn traced(run: impl FnOnce()) -> String {
     #[derive(Clone, Default)]
     struct Lines(Arc<Mutex<Vec<u8>>>);
@@ -23277,6 +23279,7 @@ fn traced(run: impl FnOnce()) -> String {
     let lines = Lines::default();
     let writer = lines.clone();
     let subscriber = tracing_subscriber::fmt()
+        .without_time()
         .with_ansi(false)
         .with_max_level(tracing::Level::TRACE)
         .with_writer(move || writer.clone())
@@ -23284,6 +23287,13 @@ fn traced(run: impl FnOnce()) -> String {
     tracing::subscriber::with_default(subscriber, run);
     let kept = lines.0.lock().unwrap_or_else(PoisonError::into_inner);
     String::from_utf8_lossy(&kept).into_owned()
+}
+
+#[test]
+fn a_traced_line_carries_no_time() {
+    let text = traced(|| tracing::info!("a line"));
+    let line = text.lines().next().expect(&text);
+    assert_eq!(line.split_whitespace().next(), Some("INFO"), "{text}");
 }
 
 #[test]

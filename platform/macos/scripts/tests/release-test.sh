@@ -590,6 +590,28 @@ ok=0
     ok=1
 report the_active_toolchain_is_printed_with_home_as_a_tilde $ok
 
+# A rustup that prints its first line and then about 1 MB, more than a
+# pipe holds: it models a program that ignores SIGPIPE and fails when a
+# write fails (rustup, a Rust program, gets EPIPE whatever the shell's
+# signals), so a reader that stops after the first line makes it exit 1.
+# Its own directory: the shared stand-in serves the other cases.
+mkdir "$tmp/long-rustup"
+printf '%s\n' '#!/bin/bash' 'trap "" PIPE' '[[ $* == "show active-toolchain" ]] || exit 1' \
+    'echo "stable-aarch64-apple-darwin (overridden by $HOME/elsewhere)" || exit 1' \
+    'filler=$(printf "%01000d" 0)' \
+    'for ((i = 0; i < 1000; i++)); do echo "$filler" || exit 1; done 2>/dev/null' \
+    >"$tmp/long-rustup/rustup"
+chmod +x "$tmp/long-rustup/rustup"
+extra_path=$tmp/long-rustup
+run_release long-rustup "$tmp/repo" "${signed[@]}"
+extra_path=""
+# The first line, and none of the stand-in's later lines.
+ok=0
+filler=$(printf '%01000d' 0)
+[[ $output == *$'\n'"release.sh: Rust toolchain: stable-aarch64-apple-darwin (overridden by ~/elsewhere)"$'\n'* &&
+    $(grep -cxF -- "$filler" <<<"$output" || true) == 0 ]] && ok=1
+report the_toolchain_line_is_rustups_first_line $ok "$(grep 'Rust toolchain' <<<"$output" || true)"
+
 # The entry's XML form as plutil prints it, joined as the stand-ins record it.
 entry_form="<?xml version=\"1.0\" encoding=\"UTF-8\"?>|<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">|<plist version=\"1.0\">|<string>$fixture_team</string>|</plist>|"
 ok=0
