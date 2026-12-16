@@ -632,6 +632,9 @@ struct ProbeState {
     /// The frame number of the first scripted segmenter run that was
     /// held, recorded before that frame counts as seen.
     held_frame: Option<u32>,
+    /// Scripted panics that are about to happen
+    /// (`PrepareStep::HoldThenPanic`).
+    panics: u64,
 }
 
 impl Probe {
@@ -820,6 +823,29 @@ impl Probe {
         assert!(!wait.timed_out(), "a held stage was never released");
     }
 
+    /// [`Probe::hold`] with no time limit: the scripted PREPARATION's hold.
+    /// A held preparation's subject is often "it never returns", and the
+    /// guard's panic would END the preparation, which the product answers
+    /// (its mark cleared, a later loop asks again) and so changes what the
+    /// test observes once the test runs longer than the guard. Nothing is
+    /// left parked: the test releases it, or the harness's drop does
+    /// (`release_all`, also on an unwinding test). What is given up: a
+    /// regression in which a stop WAITS for a held preparation now fails at
+    /// nextest's slow-test limit, not after the guard. The other stages'
+    /// holds keep the guard.
+    fn hold_until_released(&self) {
+        let mut state = self.lock();
+        let index = state.holds;
+        state.holds += 1;
+        self.changed.notify_all();
+        while state.releases <= index {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
     /// Lets the oldest unreleased hold go on.
     pub fn release(&self) {
         self.change(|state| state.releases += 1);
@@ -867,6 +893,15 @@ impl Probe {
         self.change(|state| {
             state.held_frame.get_or_insert(n);
         });
+    }
+
+    /// Waits until `panics` scripted panics were reached (each counted
+    /// right before it is raised). The count comes before the unwind, and
+    /// so before whatever the product does on it (a preparation's in-flight
+    /// guard clearing the source's mark): a caller waits for that effect by
+    /// frames (a later loop's switch), not by this count.
+    pub fn wait_panics(&self, panics: u64) {
+        self.wait(|state| state.panics >= panics);
     }
 
     /// Waits until `holds` holds were entered.
@@ -2547,9 +2582,12 @@ pub enum PrepareStep {
     /// The preparation fails.
     Fail,
     Panic,
-    /// Wait until released (one of the preparation probe's holds), then a
-    /// segmenter.
+    /// Wait until released (one of the preparation probe's holds), with no
+    /// time limit ([`Probe::hold_until_released`]), then a segmenter.
     Hold,
+    /// Wait until released as `Hold` does, then panic (counted on the
+    /// preparation's probe first, [`Probe::wait_panics`]).
+    HoldThenPanic,
 }
 
 /// The scripted preparation: each call is counted on `probe` (its builds,
@@ -2577,7 +2615,12 @@ pub fn preparation_factory(
             PrepareStep::Ready => {}
             PrepareStep::Fail => return Err(SEGMENT_FATAL),
             PrepareStep::Panic => panic!("scripted preparation panic"),
-            PrepareStep::Hold => probe.hold(),
+            PrepareStep::Hold => probe.hold_until_released(),
+            PrepareStep::HoldThenPanic => {
+                probe.hold_until_released();
+                probe.change(|state| state.panics += 1);
+                panic!("scripted preparation panic after its hold");
+            }
         }
         // Counted alive where its drop counts it down: the runs' probe.
         runs.change(|state| state.alive += 1);
