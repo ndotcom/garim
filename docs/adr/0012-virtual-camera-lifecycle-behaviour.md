@@ -128,6 +128,69 @@ Lane tests: `the_host_quits_after_the_last_reader_unless_user_started`,
 measurements. The accepting change also edits ADR-0010, ui-spec 6, 7, 9
 and 10 and the drivers' host-absence rules.
 
+### Amendment, 2026-12-16: equal versions keep the installed copy; a replaced copy that macOS does not start
+
+Entered by the coordinator as this ADR's owner; self-approved under the
+maintainer's delegation of 2026-12-02 where it is the coordinator's own,
+and on the maintainer's word where one is quoted; wording to be reviewed
+by the maintainer.
+
+**Replacing an installed copy.** Garim's rule is unchanged: the two
+version strings differ, replace; equal, keep. What changes is how often
+they differ: only when the extension's own version differs from the
+installed one's (ADR-0019's amendment of this day). "A fix needs a new
+version" means the extension's version.
+
+Measured on 2026-12-16 on the development Mac (Apple M1, macOS 26.6.2;
+System Extension developer mode off; System Integrity Protection in a
+custom state; one Mac; no restart of the Mac between), with two
+notarised bundles from one toolchain whose extensions differ by one log
+word and have equal version strings: the system does not ask the
+delegate, stages nothing and keeps the installed copy (its own log:
+"activateDecision found existing entry of same version"); the newer
+host finds the camera at its first look and does not restart; after the
+extension was switched off and on in System Settings the system started
+the kept copy again, not the bundle's. Apple's reference says only that
+the delegate is asked when the version identifiers differ. Not measured,
+and owed as rehearsal rows before 0.1.0: a restart of the Mac with a
+kept copy; a second Mac; a Mac with System Integrity Protection fully
+on (both Macs on which Garim's extension was ever measured have the
+same custom state); macOS 14 and 15.
+
+**A replaced copy that macOS does not start.** On 2026-12-15, on a
+second Mac of the same macOS and the same settings, the 0.0.4
+rehearsal's extension replaced an earlier one without a prompt, the
+system listed it as activated and enabled, and its process was not
+started: no Garim Camera. Garim waited, restarted itself once, and
+ended on its last set-up screen. Switching Garim Camera off and on in
+System Settings and then quitting and opening Garim cured it; the Mac
+was not restarted. The same replacement passed twice on the development
+Mac that hour. The cause is not known, and that Mac's log held no line
+of the system's extension daemon for the hour when it was read a day
+later. The same state is reported by others: OBS issue 10381 (open
+since March 2024; a contributor: "caused by the extension updating
+successfully, but macOS failing to start the updated version"; reports
+there on macOS 14 and on 26.6), Apple Developer Forums threads 702066
+(12.3) and 756234 (14.5 and 26.3.1; Apple's engineer asks for a bug
+report), and an OBS forum thread (196433; macOS 27.0), where nothing
+short of removing the extension in System Settings, restarting the Mac
+and installing again helped. The cures differ by machine: the switch
+(the maintainer; a reporter in the OBS issue), logging out and in (the
+OBS contributor's advice), a restart of the Mac.
+
+Garim cannot start the extension and cannot do the cure: a deactivation
+request asks for the user's password or Touch ID and may need a restart
+(Apple's reference; Developer Forums thread 756369), and no host that
+was read does it by itself. So: the driver's states stay as they are
+("a copy is switched on and this process does not list the camera" is
+all it can know); the last set-up screen, which told the user to quit
+and open Garim, tells what helps instead, in the order: switch Garim
+Camera off and on; quit and open Garim; restart the Mac; and the help
+page carries the last resort (`docs/ui-spec.md`). A diagnostic for the
+next occurrence must be taken at once and before the cure (the system's
+log of the extension daemon and of the launch service around the
+replacement).
+
 ## Pros and Cons of the Options
 
 - **(a)** Camo started its application when its camera was opened (2020).

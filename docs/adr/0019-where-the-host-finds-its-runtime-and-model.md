@@ -222,6 +222,41 @@ Accepted with ADR-0028's amendment of 2026-12-14 (maintainer, 2026-12-14; "응 �
 
 "(Note, 2026-12-14: this does not hold for RVM's released weights, whose training data's agreement limits models trained on it to non-commercial use; ADR-0028, amendment of 2026-12-14. GPL-3.0 weights without such a limit can still be bundled.)"
 
+### Amendment, 2026-12-16: the camera extension carries a version of its own
+
+Entered by the coordinator as this ADR's owner; self-approved under the
+maintainer's delegation of 2026-12-02 where it is the coordinator's own,
+and on the maintainer's word where one is quoted; wording to be reviewed
+by the maintainer.
+
+The maintainer's word: "응" (2026-12-16), to the proposal that the camera
+extension gets a version of its own, raised only when its contents
+change, the measurement first.
+
+The camera extension carries a version of its own, kept in
+`platform/macos/CameraExtension/VERSION`, not the app's. In a release
+bundle both of the extension's version strings are that version; the
+host's are the workspace version. A development build keeps today's
+form: the extension's bundle version is the build number, so every
+development build replaces the installed copy. The extension's version
+is raised when anything built into the extension changes (a test holds
+it, and the release script checks it again before any build) and may be
+raised at any time; it is never lowered or reused. The file also records
+the expiry of the provisioning profile the current version was released
+with, because an installed copy now outlives the release that brought
+it: a release is refused when that date is nearer than five years, and
+then the version is raised with a newer profile. A renewed certificate
+by itself raises nothing (Apple's Developer ID page: software signed
+while the certificate was valid keeps running after it expires).
+
+Why: the system replaces an installed camera extension whenever the
+version strings differ, and until now they differed at every release
+although the extension's sources had not changed since v0.0.1. Each
+replacement stops the camera for whoever is using it, makes Garim
+restart itself once, and exposes the user to a fault of macOS in which
+a replaced camera extension is not started (ADR-0012's amendment of this
+day). The licence is not touched.
+
 ## More Information
 
 Relates to ADR-0003, ADR-0007, ADR-0009, ADR-0018 (proposed). Sources:

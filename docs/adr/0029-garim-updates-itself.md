@@ -1333,6 +1333,39 @@ a download is stopped before a restart releases the lock. The sweep
 never lists or touches the update directory's siblings (another
 directory of Garim's, the CoreML cache of ADR-0028, lies beside it).
 
+### Amendment, 2026-12-16: an update that leaves the extension alone; the blind chain's last frame
+
+Entered by the coordinator as this ADR's owner; self-approved under the
+maintainer's delegation of 2026-12-02 where it is the coordinator's own,
+and on the maintainer's word where one is quoted; wording to be reviewed
+by the maintainer.
+
+1. **R5 and the extension's own version.** An update start replaces the
+   camera extension only when the extension's version differs from the
+   installed one's (ADR-0019's and ADR-0012's amendments of this day;
+   it only rises between releases, and a downgrade of the app puts the
+   older extension back). When it does not differ the start is EXPECTED
+   not to be blind and not to restart: measured once, for a manual
+   start of a newer host over a kept extension, on one Mac (2026-12-16:
+   the camera found at the first look, no restart). That an automatic
+   update start behaves the same, and that an open reader keeps its
+   picture across such an update, are owed by rehearsal rows.
+2. **An update that changes the extension is installed unattended like
+   any other.** Asked whether such an update should install only on a
+   press, the maintainer answered "자동업데이트가 낫지 않을까"
+   (2026-12-16), read by the coordinator as: decision B stands whole.
+3. **R5's last frame.** When an update start did replace the extension
+   and the restarted Garim still does not list the camera, it shows its
+   window as R5 says, and the frame it shows is the last set-up screen
+   as ADR-0012's amendment of this day changes it (switch Garim Camera
+   off and on; quit and open Garim; restart the Mac), not the earlier
+   "open Garim again". This is the one case in which an unattended
+   update ends with a window the user did not ask for: without it a
+   user would learn that the camera is gone inside a call. The fault
+   behind it (macOS not starting a replaced camera extension) is a
+   stated limit of the automatic update; a release that changes the
+   extension says so in its notes, with the cure.
+
 ## Pros and Cons of the Options
 
 ### 1. Check and tell only (A)

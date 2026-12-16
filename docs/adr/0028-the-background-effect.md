@@ -937,6 +937,23 @@ designed. The sentences they correct are left above as accepted.
     does. A pick that fails in any way puts the choice back to the
     picture in use with one warning.
 
+### Amendment, 2026-12-16: a preparation that fails after its loop has stopped
+
+Entered by the coordinator as this ADR's owner; self-approved under the
+maintainer's delegation of 2026-12-02 where it is the coordinator's own,
+and on the maintainer's word where one is quoted; wording to be reviewed
+by the maintainer.
+
+"A preparation that fails falls back to the landscape model for the
+process" holds for a preparation whose loop is still running: only a
+running loop's inference thread stores the fall-back. A preparation
+that fails after its loop has stopped (a leftover thread) is dropped
+with its loop's state, and a later loop of the same source asks once
+more. This is deliberate: a leftover thread touches only its own loop's
+state and never writes what the whole process reads. It costs at most
+one more bounded preparation per later loop. Pinned by a test of
+`garim-app`'s pipeline (#791).
+
 ## Pros and Cons of the Options
 
 ### 1. No background effect
