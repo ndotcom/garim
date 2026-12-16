@@ -3212,22 +3212,43 @@ const UPDATE_KEY_READS: [&str; 2] = [
 const VERIFY_LINE: &str = r#""$MINISIGN" -V -H -p crates/garim-app/src/updater/keys/garim-update-1.pub -m check.toml -x check.minisig"#;
 
 /// The `sign` job's steps, in order: each step's first line (`uses:` by
-/// the action's name alone), and for the three scripts every code line
-/// after `run: |`, comments dropped and indentation trimmed. A script must
-/// equal its list, so no spelling of a skip, a trace or a leak can be
-/// added to it.
-const SIGN_STEPS: [(&str, &[&str]); 5] = [
-    ("- uses: actions/checkout@", &[]),
+/// the action's name alone), for the three scripts every code line after
+/// `run: |`, comments dropped and indentation trimmed, and each step's
+/// other lines. A script must equal its list, so no spelling of a skip, a
+/// trace or a leak can be added to it.
+const SIGN_STEPS: [StepSpec; 5] = [
+    (
+        "- uses: actions/checkout@",
+        &[],
+        &["with:", "persist-credentials: false"],
+    ),
     (
         "- name: the update key is in the repository",
         &KEY_CHECK_SCRIPT,
+        &[],
     ),
-    ("- name: minisign 2.0.0", &MINISIGN_SCRIPT),
+    ("- name: minisign 2.0.0", &MINISIGN_SCRIPT, &[]),
     (
         "- name: write, sign and check garim-update.txt",
         &SIGN_SCRIPT,
+        &[
+            "env:",
+            UPDATE_KEY_ENV,
+            "FILE_NAME: ${{ needs.check.outputs.name }}",
+            "FILE_SIZE: ${{ needs.check.outputs.size }}",
+            "FILE_SHA256: ${{ needs.check.outputs.sha256 }}",
+        ],
     ),
-    ("- uses: actions/upload-artifact@", &[]),
+    (
+        "- uses: actions/upload-artifact@",
+        &[],
+        &[
+            "with:",
+            "name: update-manifest",
+            "path: garim-update.txt",
+            "if-no-files-found: error",
+        ],
+    ),
 ];
 
 const KEY_CHECK_SCRIPT: [&str; 2] = [
@@ -4190,10 +4211,18 @@ fn sign_job_problems(workflow: &str) -> Vec<String> {
     problems
 }
 
+/// A step as a steps constant gives it: the start of its first line, its
+/// script (the code lines of a `run: |` block, or a one-line `run:`'s
+/// value), and its other lines as [`step_other_lines`] gives them.
+type StepSpec<'a> = (&'a str, &'a [&'a str], &'a [&'a str]);
+
 /// Whether the steps of the job `job` are `expected` ([`SIGN_STEPS`],
-/// [`CHECK_STEPS`], [`UPLOAD_STEPS`]): as many, in order, each opening
-/// with its line and each script exactly its list.
-fn steps_problems(job: &str, steps: &[&[&str]], expected: &[(&str, &[&str])]) -> Vec<String> {
+/// [`CHECK_STEPS`], [`UPLOAD_STEPS`], [`HAND_OVER_STEPS`],
+/// [`MACOS_SIGN_STEPS`], [`ATTACH_STEPS`]): as many, in order, each opening
+/// with its line, each script exactly its list, and each step's other
+/// lines (`env:` and its entries, `id:`, `if:`, `with:` and its entries,
+/// a `uses:` cut after its `@`) exactly its third list, in any order.
+fn steps_problems(job: &str, steps: &[&[&str]], expected: &[StepSpec]) -> Vec<String> {
     if steps.len() != expected.len() {
         return vec![format!(
             "`{job}` has {} steps, not {}",
@@ -4202,24 +4231,57 @@ fn steps_problems(job: &str, steps: &[&[&str]], expected: &[(&str, &[&str])]) ->
         )];
     }
     let mut problems = Vec::new();
-    for (step, &(first, script)) in steps.iter().zip(expected) {
-        let code: Vec<&str> = step
-            .iter()
-            .filter(|l| is_code(l))
-            .map(|l| code_of(l))
-            .collect();
-        let found = code
-            .iter()
-            .position(|c| *c == "run: |")
-            .map_or(&[][..], |at| &code[at + 1..]);
-        if !code[0].starts_with(first) || found != script {
+    for (step, &(first, script, other)) in steps.iter().zip(expected) {
+        let first_line = step_code(step)[0];
+        let mut wanted: Vec<&str> = other.to_vec();
+        wanted.sort_unstable();
+        if !first_line.starts_with(first)
+            || run_script(step) != script
+            || step_other_lines(step) != wanted
+        {
             problems.push(format!(
-                "the step `{}` is not `{first}` with the script {script:?}",
-                code[0]
+                "the step `{first_line}` is not `{first}` with the script {script:?} and the other lines {wanted:?}"
             ));
         }
     }
     problems
+}
+
+/// A step's script: the code lines under its `run: |`, trimmed, comments
+/// dropped, or the value of a one-line `run:`; empty without `run:`.
+fn run_script<'a>(step: &[&'a str]) -> Vec<&'a str> {
+    let run = &step[run_range(step)];
+    let Some(first) = run.first() else {
+        return Vec::new();
+    };
+    let key = code_of(first);
+    let key = key.strip_prefix("- ").unwrap_or(key);
+    if key == "run: |" {
+        step_code(&run[1..])
+    } else {
+        vec![key.strip_prefix("run:").unwrap_or_default().trim()]
+    }
+}
+
+/// A step's code lines but its first line and its `run:` value, trimmed,
+/// a `uses:` line cut after its `@` (so a pin update changes nothing, as
+/// [`publish_step_lines`] does), sorted.
+fn step_other_lines<'a>(step: &[&'a str]) -> Vec<&'a str> {
+    let run = run_range(step);
+    let mut lines: Vec<&str> = step
+        .iter()
+        .enumerate()
+        .filter(|&(i, l)| i > 0 && !run.contains(&i) && is_code(l))
+        .map(|(_, l)| {
+            let code = code_of(l);
+            match (code.starts_with("uses:"), code.find('@')) {
+                (true, Some(pin)) => &code[..=pin],
+                _ => code,
+            }
+        })
+        .collect();
+    lines.sort_unstable();
+    lines
 }
 
 /// The checks of [`sign_job_problems`] that one step decides.
@@ -4318,6 +4380,29 @@ fn the_sign_job_skips_no_step() -> Result<(), Box<dyn std::error::Error>> {
         (
             good.replace("  upload:\n", "      - run: true\n  upload:\n"),
             "`sign` has 6 steps, not 5",
+        ),
+        // A step's other lines are pinned too: an `env:` entry, an `id:`
+        // or a `with:` entry added to a step is a change.
+        (
+            good.replace(
+                "      - name: the update key is in the repository\n",
+                "      - name: the update key is in the repository\n        env:\n          X: ${{ github.token }}\n",
+            ),
+            "the step `- name: the update key is in the repository` is not",
+        ),
+        (
+            good.replace(
+                "      - name: minisign 2.0.0\n",
+                "      - name: minisign 2.0.0\n        id: minisign\n",
+            ),
+            "the step `- name: minisign 2.0.0` is not",
+        ),
+        (
+            good.replace(
+                "          path: garim-update.txt\n",
+                "          path: garim-update.txt\n          retention-days: 90\n",
+            ),
+            "the step `- uses: actions/upload-artifact@",
         ),
         (
             good.replace("persist-credentials: false", "fetch-depth: 1"),
@@ -4830,17 +4915,33 @@ const SIGN_EXPRESSION_LINES: [(&str, usize); 14] = [
 ];
 
 /// `check`'s steps, as [`SIGN_STEPS`] gives `sign`'s.
-const CHECK_STEPS: [(&str, &[&str]); 4] = [
+const CHECK_STEPS: [StepSpec; 4] = [
     (
         "- name: dispatched on a tag",
         DISPATCH_REF_CODE.split_at(2).1,
+        &[],
     ),
-    ("- uses: actions/checkout@", &[]),
+    (
+        "- uses: actions/checkout@",
+        &[],
+        &["with:", "persist-credentials: false"],
+    ),
     (
         "- name: the tag is the workspace's version",
         DISPATCH_GUARD_CODE.split_at(3).1,
+        &["id: version"],
     ),
-    ("- name: the draft and its update file", CHECK_DRAFT_SCRIPT),
+    (
+        "- name: the draft and its update file",
+        CHECK_DRAFT_SCRIPT,
+        &[
+            "id: draft",
+            "env:",
+            "GH_TOKEN: ${{ github.token }}",
+            "VERSION: ${{ steps.version.outputs.version }}",
+            INPUT_ENV,
+        ],
+    ),
 ];
 
 /// The draft step's script: the input checked, exactly one release with
@@ -4909,11 +5010,23 @@ const CHECK_DRAFT_SCRIPT: &[&str] = &[
 ];
 
 /// `upload`'s steps, as [`SIGN_STEPS`] gives `sign`'s.
-const UPLOAD_STEPS: [(&str, &[&str]); 2] = [
-    ("- uses: actions/download-artifact@", &[]),
+const UPLOAD_STEPS: [StepSpec; 2] = [
+    (
+        "- uses: actions/download-artifact@",
+        &[],
+        &["with:", "name: update-manifest", "path: artifacts"],
+    ),
     (
         "- name: attach garim-update.txt to the draft",
         UPLOAD_SCRIPT,
+        &[
+            "env:",
+            "GH_TOKEN: ${{ github.token }}",
+            "RELEASE_ID: ${{ needs.check.outputs.release_id }}",
+            "FILE_NAME: ${{ needs.check.outputs.name }}",
+            "FILE_SIZE: ${{ needs.check.outputs.size }}",
+            "FILE_SHA256: ${{ needs.check.outputs.sha256 }}",
+        ],
     ),
 ];
 
@@ -5284,18 +5397,24 @@ fn whole_words(text: &str, word: &str) -> usize {
 
 /// A step's `run:` value: its `run:` line and every deeper line under it.
 fn run_value<'b, 'a>(step: &'b [&'a str]) -> &'b [&'a str] {
+    &step[run_range(step)]
+}
+
+/// Where in `step` its `run:` value lies ([`run_value`]); empty without
+/// `run:`.
+fn run_range(step: &[&str]) -> std::ops::Range<usize> {
     let key_indent = indent(step[0]) + 2;
     let Some(at) = step.iter().position(|l| {
         let code = code_of(l);
         code.starts_with("- run:") || (code.starts_with("run:") && indent(l) == key_indent)
     }) else {
-        return &[];
+        return 0..0;
     };
     let end = step[at + 1..]
         .iter()
         .position(|l| is_code(l) && indent(l) <= key_indent)
         .map_or(step.len(), |p| at + 1 + p);
-    &step[at..end]
+    at..end
 }
 
 /// What in the signing workflow could let an expression reach a shell:
