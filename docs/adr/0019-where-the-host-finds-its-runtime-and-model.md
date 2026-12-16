@@ -292,8 +292,8 @@ the installed copy's, the system asks Garim and Garim answers "replace"
 (ADR-0012). From v0.0.1 to v0.0.4 they differed at every release,
 although the extension's sources did not change (one comment in its
 build file aside). Each replacement ends the running extension's process
-(a reader across a replacement, measured on 2026-12-11 and recorded in
-ADR-0029: grey within 0.19 s, disconnected 14 ms after the request
+(a reader across a replacement, measured on the development Mac on
+2026-12-11 and recorded in ADR-0029: grey within 0.19 s, disconnected 14 ms after the request
 completed), makes Garim restart itself once, and exposes the user to a
 fault of macOS in which a replaced camera extension is not started
 (ADR-0012's amendment of this day).
@@ -320,8 +320,9 @@ attributes; the sink's direction; the clock of the presentation time;
 the cadence against the extension's placeholder time-out. A change to
 any of them is a change of the extension and raises its version. A
 protocol number exchanged between host and extension was considered and
-not taken: everything the contract holds lives in the extension's
-sources, so the version already says it.
+not taken: the extension's half of every item lives in its sources and
+the seven tests tie the host's half to it, so the extension's version,
+guarded by those tests, says what a protocol number would.
 
 **The profile an installed copy carries.** An installed copy now
 outlives the release that brought it, with the provisioning profile it
@@ -331,7 +332,8 @@ date is nearer than five years (then the version is raised with a newer
 profile); and the signing step refuses when the recorded date is later
 than the expiry of the profile it is signing with (after a renewal the
 recorded date is the older profile's until the version is raised). The
-five years are Garim's own number; no precedent for a margin was found.
+five years are Garim's own number: none of the sources named in this
+amendment states a margin, and no search beyond them was made.
 A renewed certificate by itself raises nothing. Basis, and its limit:
 Apple's Developer ID page says, for apps, that an app signed while the
 certificate was valid keeps running after the certificate expires, and
@@ -341,9 +343,9 @@ stated.
 
 **Considered, with the precedent.**
 
-- *The extension's version follows the app's (as until now).* OBS does
-  this and replaces at every update; its issue 10381 is the fault this
-  amendment makes rare. Not taken.
+- *The extension's version follows the app's (as until now).* OBS's
+  code always answers "replace" and compares no versions; its issue
+  10381 is the fault this amendment makes rare. Not taken.
 - *The extension has its own version (taken).* VTubeLeaf
   (`moonrailgun/vtubeleaf`, commit 2e42e872, "fix(camera): preserve
   extension versions and guide recovery") pins the extension's
@@ -353,16 +355,22 @@ stated.
 - *The host deactivates and activates the extension by itself when it is
   not started.* Not possible without an authorisation prompt (ADR-0012's
   amendment of this day).
-- *A button with which the user reinstalls the extension.* Other virtual
-  cameras have one; it treats the fault after it happened and needs the
+- *A button with which the user reinstalls the extension.* VCam has one
+  ("Reinstall"); it treats the fault after it happened and needs the
   same prompt. Not taken for 0.1.0; the last set-up screen's steps and
   the help page cover the cure.
 
 **Owed as rehearsal rows before 0.1.0.** The first release of this form
 over an installed 0.0.x (one replacement, to `1.0.0`); an update that
 leaves the extension's version alone, with a restart of the Mac after
-it; an update that raises it; a second Mac; whether notarisation accepts
-a bundle whose extension's version is older than the app's. Not
-measurable here and stated as limits: a Mac with System Integrity
-Protection fully on; macOS 12.3 to 15.
+it; an update that raises it; a second Mac; a Mac or a guest with System
+Integrity Protection fully on; whether Apple's notary service remarks on
+a bundle whose extension's version differs from the app's (not known;
+the first rehearsal of this form shows it). On the row with System
+Integrity Protection fully on: both Macs measured so far have the same
+custom state, no macOS guest exists in this project, and the maintainer,
+asked on 2026-12-16, offered no such Mac; the row stays owed, and a
+release without it would depart from the design and say so as a limit,
+which is the maintainer's to accept at that release. Stated as limits,
+not rows: macOS 12.3 to 15 (no such machine is used here).
 

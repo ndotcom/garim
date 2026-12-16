@@ -1087,14 +1087,14 @@ The same state is reported by others. OBS issue 10381 (open since March
 2024; a contributor: "caused by the extension updating successfully, but
 macOS failing to start the updated version", with the advice to log out
 and in; reports there on macOS 14 and on 26.6, one of them cured when
-the reporter "removed and enabled" the camera in Login Items &
-Extensions). Apple Developer Forums thread 702066 (macOS 12.3; a launch
+the reporter wrote "Removed OBS Virtual Camera. Enabled OBS Virtual
+Camera."). Apple Developer Forums thread 702066 (macOS 12.3; a launch
 error in that case; no reply from Apple) and thread 756234 (14.5 and
 26.3.1; Apple's engineer asks for a bug report). An OBS forum thread
 (196433; macOS 27.0), where nothing short of removing the extension in
 System Settings, restarting the Mac and installing again helped. So the
 cures differ by machine: the switch, logging out and in, a restart of
-the Mac, and in one report only removal and a new install.
+the Mac, and in one report only removal, a restart and a new install.
 
 Garim cannot start the extension and does not do the cure itself: a
 deactivation request raises an authorisation prompt the app cannot
@@ -1106,7 +1106,8 @@ copy is switched on and this process does not list the camera" is all
 it can know, whatever the reason); the last set-up screen, which told
 the user to quit and open Garim, tells what helps instead, in the order:
 switch Garim Camera off and on; quit and open Garim; restart the Mac;
-and the help page carries the last resort, removal and a new install
+and the help page carries the last resort, removal, a restart and a new
+install
 (`docs/ui-spec.md`). A diagnostic for the next occurrence is taken at
 once and before the cure (the system's log of its extension daemon and
 of the launch service around the replacement); a day later it may be
