@@ -111,6 +111,12 @@ guess, or by picking the first thing that works.
   `crates/garim-core/benches/BUDGETS.md`; a change that regresses a budget
   does not merge without a decision.
 - Tests are deterministic: no sleeps, no real camera, no network, no clock.
+  One exception (maintainer, 2026-12-16: "승인", to this sentence as it
+  was shown to them): where the thing under test is that a value IS the
+  system's time, a test may read the clock by ordered reads only
+  (before ≤ value ≤ after); it never sleeps and never bounds the time
+  that passed. A clock reading used only to make a temporary name, on
+  which no assertion rests, is allowed too.
   Flaky tests are fixed or deleted the same day, never retried into green.
 
 ## How often to build and test (maintainer, 2026-12-15)
