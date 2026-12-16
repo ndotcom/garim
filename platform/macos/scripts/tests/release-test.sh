@@ -148,10 +148,14 @@ stub() {
     printf '#!/bin/bash\n# release-test.sh'"'"'s stand-in for %s.\n%s\n%s\n' "$1" "$record" "$2" >"$tmp/stubs/$1"
     chmod +x "$tmp/stubs/$1"
 }
-stub security 'if [[ $* == "find-identity -v -p codesigning" ]]; then
+# security answers find-identity with or without a keychain file after its
+# arguments; the look without -v lists nothing.
+stub security 'if [[ ($# -eq 4 || $# -eq 5) && "$1 $2 $3 $4" == "find-identity -v -p codesigning" ]]; then
     for ((i = 0; i < ${STUB_IDENTITIES:-1}; i++)); do
         printf "  %d) %s \"Developer ID Application: Example Name (%s)\"\n" $((i + 1)) "$STUB_IDENTITY" "$STUB_TEAM"
     done
+elif [[ ($# -eq 3 || $# -eq 4) && "$1 $2 $3" == "find-identity -p codesigning" ]]; then
+    echo "     0 identities found"
 else exit 1; fi'
 # The codesign stand-in prints what the real one prints on signing and
 # verifying: the identity's name and hash (release.sh must redact them).
@@ -179,7 +183,8 @@ stub xcrun 'case "$1 $2" in
 "stapler validate") ;;
 *) exit 1 ;;
 esac'
-stub spctl ':'
+# spctl answers as for a notarised file, naming its origin (redacted).
+stub spctl 'printf "%s: accepted\nsource=Notarized Developer ID\norigin=Developer ID Application: Example Name (%s)\n" "${!#}" "$STUB_TEAM" >&2'
 # rustup answers as a directory override would, naming a path under HOME.
 stub rustup '[[ $* == "show active-toolchain" ]] || exit 1
 echo "stable-aarch64-apple-darwin (overridden by $HOME/elsewhere)"'
@@ -273,12 +278,17 @@ make_repo() {
         "$scripts/lib-update-entry.sh" "$scripts/workspace-version.sh" "$scripts/fetch-licence-page.sh" "$macos/"
     # sign.sh records the bundle's GarimDeveloperTeam entry; it can replace
     # the entry with another team, or give a file of the app an attribute.
-    recording_script sign.sh 'printf "profiles: %s %s, regular files: %s\n" "$([[ -L $3 ]] && echo link)" \
-        "$([[ -L $4 ]] && echo link)" "$(find "$(dirname "$3")" -type f | wc -l | tr -d " ")" >>"$STUB_SIDE"
-bundle=$2
+    # The leading --host and --keychain <file> are recorded and then passed
+    # over.
+    recording_script sign.sh 'while [[ $1 == --host || $1 == --keychain ]]; do
+    if [[ $1 == --keychain ]]; then shift 2; else shift; fi
+done
+printf "profiles: %s %s, regular files: %s\n" "$([[ -L $2 ]] && echo link)" \
+        "$([[ -L $3 ]] && echo link)" "$(find "$(dirname "$2")" -type f | wc -l | tr -d " ")" >>"$STUB_SIDE"
+bundle=$1
 '"$entry_record"'
-[[ -z $STUB_REWRITE_TEAM ]] || plutil -replace GarimDeveloperTeam -string "$STUB_REWRITE_TEAM" "$2/Contents/Info.plist"
-[[ -z $STUB_XATTR ]] || xattr -w "$STUB_XATTR" "0081;00000000;Safari;" "$2/Contents/Resources/Garim.icns"' \
+[[ -z $STUB_REWRITE_TEAM ]] || plutil -replace GarimDeveloperTeam -string "$STUB_REWRITE_TEAM" "$1/Contents/Info.plist"
+[[ -z $STUB_XATTR ]] || xattr -w "$STUB_XATTR" "0081;00000000;Safari;" "$1/Contents/Resources/Garim.icns"' \
         "$macos/sign.sh"
     if [[ $4 == real ]]; then
         cp "$scripts/check-bundle.sh" "$scripts/usage-string.sh" "$macos/"
@@ -370,7 +380,8 @@ run_release() {
         -e "s#$tmp/rtmp/garim-dmg\.[A-Za-z0-9]*#<STAGE>#g" \
         -e "s#$tmp/rtmp/garim-notarize\.[A-Za-z0-9]*#<NTMP>#g" \
         -e "s#$tmp/rtmp/garim-page\.[A-Za-z0-9]*#<PAGEDL>#g" \
-        -e "s#$head#<SHA>#g" -e "s#$fixture_identity#<IDENTITY>#g" -e "s#$fixture_team#<TEAM>#g" -e "s#$tmp#<TMP>#g" "$log")
+        -e "s#$head#<SHA>#g" -e "s#$fixture_identity#<IDENTITY>#g" -e "s#$fixture_team#<TEAM>#g" \
+        -e "s#$keychain#<KEYCHAIN>#g" -e "s#$tmp#<TMP>#g" "$log")
     side=$(cat "$log.side")
 }
 # The page the gh stand-in hands over as the tag's run's artifact.
@@ -379,6 +390,9 @@ printf '<html><body><p>%s</p><p>the tag run page</p></body></html>\n' "$page_mar
 signed=(--app-profile "$tmp/home/profiles/app.provisionprofile"
     --extension-profile "$tmp/home/profiles/extension.provisionprofile" --notary-profile fixture-notary)
 unsigned=(--unsigned --third-party-licences "$page")
+# A keychain file outside the checkout for --keychain; no stand-in opens it.
+keychain=$tmp/home/signing.keychain-db
+printf 'fixture keychain\n' >"$keychain"
 # left_clean: no work directory, no attached volume.
 left_clean() { [[ -z $(ls -A "$tmp/rtmp") && ! -e $tmp/state/attached ]]; }
 # lines <prefix>: the transcript's lines that start with <prefix>.
@@ -473,6 +487,20 @@ ok=0
 [[ -n $signed_side ]] && ! grep -q '^out=[1-9]' <<<"$signed_side" && release_in_out Garim-0.1.0-macos-arm64.dmg &&
     left_clean && ok=1
 report the_image_reaches_out_only_after_every_check $ok
+
+# With --keychain, each command that uses a key names the keychain and no
+# other command changes: the golden file with the keychain added to the
+# identity's look, sign.sh, both submissions and the image's signing.
+run_release keychain "$tmp/repo" "${signed[@]}" --keychain "$keychain"
+expected=$(tr -d '\r' <"$scripts/tests/release-signed-commands.golden" | sed \
+    -e 's#^security find-identity -v -p codesigning$#& <KEYCHAIN>#' \
+    -e 's#^sign\.sh --host #&--keychain <KEYCHAIN> #' \
+    -e 's#^\(xcrun notarytool submit .* --keychain-profile fixture-notary\) #\1 --keychain <KEYCHAIN> #' \
+    -e 's#^codesign --sign <IDENTITY> #&--keychain <KEYCHAIN> #')
+ok=0
+[[ $status == 0 && $(grep -c '<KEYCHAIN>' <<<"$expected") == 5 && $transcript == "$expected" ]] && ok=1
+report a_keychain_reaches_every_command_that_uses_a_key $ok \
+    "status $status; diff: $(diff <(printf '%s\n' "$expected") <(printf '%s\n' "$transcript") || true)"
 
 # The checksum file is the text-mode line of `shasum -a 256`: the digest, two
 # spaces, the image's name; one line with its newline (wc -l counts it).
@@ -1028,8 +1056,23 @@ refused a_notary_profile_name_starting_with_a_dash_is_refused 64 "not a usable n
 refused unsigned_with_a_profile_is_refused 64 "--unsigned takes no profile" "$tmp/repo" \
     "${unsigned[@]}" --app-profile "$tmp/home/profiles/app.provisionprofile"
 refused an_unknown_option_is_bad_usage 64 "usage:" "$tmp/repo" "${signed[@]}" --frobnicate
+refused unsigned_with_a_keychain_is_refused 64 "--keychain is for the signed form" "$tmp/repo" \
+    "${unsigned[@]}" --keychain "$keychain"
+refused a_keychain_that_is_no_file_is_refused 64 "--keychain: not a regular non-empty file" "$tmp/repo" \
+    "${signed[@]}" --keychain "$tmp/home/missing.keychain-db"
+refused a_keychain_inside_the_checkout_is_refused 64 "--keychain lies inside the checkout" "$tmp/repo" \
+    "${signed[@]}" --keychain "$tmp/repo/Cargo.toml"
+ln -s "$tmp/repo/Cargo.toml" "$tmp/home/linked.keychain-db"
+refused a_keychain_linked_into_the_checkout_is_refused 64 "--keychain lies inside the checkout" "$tmp/repo" \
+    "${signed[@]}" --keychain "$tmp/home/linked.keychain-db"
+rm "$tmp/home/linked.keychain-db"
 STUB_IDENTITIES=2 refused two_identities_are_refused_before_building 1 \
     "expected one Developer ID Application identity in the keychain, found 2" "$tmp/repo" "${signed[@]}"
+# The look without -v is only for a count of none.
+ok=0
+grep -qx 'security find-identity -v -p codesigning' <<<"$transcript" &&
+    ! grep -q '^security find-identity -p codesigning' <<<"$transcript" && ok=1
+report two_identities_make_no_second_look $ok "$(lines security)"
 STUB_IDENTITIES=0 refused no_identity_is_refused_before_building 1 \
     "expected one Developer ID Application identity in the keychain, found 0" "$tmp/repo" "${signed[@]}"
 

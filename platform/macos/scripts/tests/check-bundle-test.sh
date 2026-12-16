@@ -2069,8 +2069,11 @@ verdict "the_refusals_name_the_message_asked_for (twice)" 1 "$named appears more
 # Every run of sign.sh below has $stubs first on PATH, so it never reaches
 # the real keychain, a real profile's signature or a signing identity.
 # The stand-ins append their name and arguments to $SIGN_STUB_LOG. The
-# `security` one answers find-identity with one made-up Developer ID
-# identity whose hash is the SHA-1 of a made-up certificate, and "decodes"
+# `security` one answers find-identity (with or without a keychain file
+# after it) with one made-up Developer ID identity whose hash is the SHA-1
+# of a made-up certificate; with SIGN_STUB_INVALID=listed it lists none as
+# valid and that one as present but not valid, with SIGN_STUB_INVALID=none
+# none at all; and it "decodes"
 # a fixture profile by printing it: the fixture profiles are the decoded
 # plists, listing that certificate. The `codesign` one signs nothing: it
 # remembers the entitlements each path was "signed" with and answers the
@@ -2087,9 +2090,21 @@ cat >"$stubs/security" <<'EOF'
 #!/bin/bash
 # check-bundle-test.sh's stand-in for security(1): reads no keychain.
 { printf security; printf ' %s' "$@"; echo; } >>"$SIGN_STUB_LOG"
-if [[ $# -eq 4 && $* == "find-identity -v -p codesigning" ]]; then
-    printf '  1) %s "Developer ID Application: Example Name (%s)"\n' "$SIGN_STUB_IDENTITY" "$SIGN_STUB_TEAM"
-    echo '     1 valid identities found'
+if [[ ($# -eq 4 || $# -eq 5) && "$1 $2 $3 $4" == "find-identity -v -p codesigning" ]]; then
+    if [[ -z $SIGN_STUB_INVALID ]]; then
+        printf '  1) %s "Developer ID Application: Example Name (%s)"\n' "$SIGN_STUB_IDENTITY" "$SIGN_STUB_TEAM"
+        echo '     1 valid identities found'
+    else
+        echo '     0 valid identities found'
+    fi
+elif [[ ($# -eq 3 || $# -eq 4) && "$1 $2 $3" == "find-identity -p codesigning" ]]; then
+    if [[ $SIGN_STUB_INVALID == listed ]]; then
+        printf '  1) %s "Developer ID Application: Example Name (%s)" (CSSMERR_TP_NOT_TRUSTED)\n' \
+            "$SIGN_STUB_IDENTITY" "$SIGN_STUB_TEAM"
+        echo '     1 identities found'
+    else
+        echo '     0 identities found'
+    fi
 elif [[ $# -eq 4 && "$1 $2 $3" == "cms -D -i" ]]; then
     cat "$4"
 else
@@ -2172,19 +2187,24 @@ tool_extension_plist=$tool/Contents/Library/SystemExtensions/$extension_name.sys
 plutil -insert CMIOExtension -dictionary "$tool_extension_plist"
 plutil -insert CMIOExtension.CMIOExtensionMachServiceName -string fixture "$tool_extension_plist"
 
-# run_sign <case> [arguments...]: sign.sh with the stand-ins first on PATH;
+# A keychain file for --keychain; the stand-ins never open it.
+keychain=$tmp/signing.keychain-db
+printf 'fixture keychain\n' >"$keychain"
+
+# run_sign <case> [arguments...]: sign.sh with the stand-ins first on PATH,
+# run in $SIGN_RUN_IN when that is set;
 # $out is its output, $transcript what the stand-ins were asked, with the
-# temporary paths and the made-up identity replaced by names.
+# keychain, the temporary paths and the made-up identity replaced by names.
 run_sign() {
     local log=$tmp/stub-logs/$1
     shift
     mkdir -p "$tmp/stub-logs"
     : >"$log"
     status=0
-    out=$(PATH="$stubs:$PATH" TMPDIR=$tmp/signtmp SIGN_STUB_LOG=$log SIGN_STUB_STATE=$tmp/stub-state \
+    out=$(cd "${SIGN_RUN_IN:-.}" && PATH="$stubs:$PATH" TMPDIR=$tmp/signtmp SIGN_STUB_LOG=$log SIGN_STUB_STATE=$tmp/stub-state \
         SIGN_STUB_TEAM=$fixture_team SIGN_STUB_IDENTITY=$fixture_identity SIGN_STUB_BREAK=${SIGN_STUB_BREAK:-} \
-        "$scripts/sign.sh" "$@" 2>&1) || status=$?
-    transcript=$(sed -e "s#$tmp#<TMP>#g" -e 's#garim-sign\.[A-Za-z0-9]*#garim-sign.<RANDOM>#g' \
+        SIGN_STUB_INVALID=${SIGN_STUB_INVALID:-} "$scripts/sign.sh" "$@" 2>&1) || status=$?
+    transcript=$(sed -e "s#$keychain#<KEYCHAIN>#g" -e "s#$tmp#<TMP>#g" -e 's#garim-sign\.[A-Za-z0-9]*#garim-sign.<RANDOM>#g' \
         -e "s#$fixture_identity#<IDENTITY>#g" "$log")
 }
 
@@ -2283,8 +2303,9 @@ run_sign none
 no_identity_was_read
 verdict no_arguments_is_usage 64 'usage:' '--host'
 
-# The grammar: --host only first, --minimum report only last and only with
-# --host. Each row has real bundles and profiles, so only the order refuses.
+# The grammar: --host and --keychain <file> only before the bundle, each
+# once, --minimum report only last and only with --host. Each row has real
+# bundles and profiles, so only the order refuses.
 grammar_case() {
     local name=$1
     shift
@@ -2299,6 +2320,28 @@ grammar_case the_minimum_option_needs_the_host_option "$tool" "${profiles[@]}" -
 grammar_case the_minimum_option_is_accepted_only_last --host "$host_app" --minimum report "${profiles[@]}"
 grammar_case the_minimum_option_needs_its_value --host "$host_app" "${profiles[@]}" --minimum
 grammar_case the_minimum_option_takes_only_report --host "$host_app" "${profiles[@]}" --minimum x
+grammar_case the_keychain_option_needs_its_value --keychain
+grammar_case the_keychain_option_is_given_once --keychain "$keychain" --keychain "$keychain" "$tool" "${profiles[@]}"
+grammar_case the_keychain_option_after_the_bundle_is_usage "$tool" --keychain "$keychain" x
+grammar_case the_keychain_option_last_is_usage --host "$host_app" "${profiles[@]}" --keychain
+grammar_case the_keychain_option_in_place_of_a_profile_is_usage "$tool" --keychain "$keychain"
+grammar_case the_keychain_option_leaves_three_arguments --host --keychain "$keychain" "$host_app"
+
+# The keychain is used as given, so it must name a regular file by an
+# absolute path; refused before the bundle is looked at.
+for given in "$tmp/no-such.keychain-db" "$tmp"; do
+    run_sign none --host --keychain "$given" "$host_app" "${profiles[@]}"
+    no_identity_was_read
+    verdict "a_keychain_that_is_no_file_is_refused ($given)" 64 "sign.sh: --keychain: not a regular file: $given" \
+        "!$host_line"
+done
+# Refused as relative even where a regular file of that name lies in the
+# directory sign.sh runs in.
+mkdir "$tmp/relative-keychain"
+printf 'fixture keychain\n' >"$tmp/relative-keychain/signing.keychain-db"
+SIGN_RUN_IN=$tmp/relative-keychain run_sign none --host --keychain signing.keychain-db "$host_app" "${profiles[@]}"
+no_identity_was_read
+verdict a_relative_keychain_is_refused 64 'sign.sh: --keychain: not an absolute path: signing.keychain-db' "!$host_line"
 
 # ---- cases: sign.sh, which bundle (a guard before any identity) -----------
 
@@ -2404,6 +2447,46 @@ matches_golden "$scripts/tests/sign-host-commands.golden"
 first_line_is "$host_line"
 verdict the_host_path_runs_the_designed_commands 0 "signed: $app" com.apple.security.device.camera \
     "${no_rule_fails[@]}"
+
+# host_keychain_case <case> <words before the bundle...>: the host path with
+# a keychain runs the commands of sign-host-commands.golden, with the
+# keychain after find-identity's arguments and after --sign <IDENTITY> in
+# the three signing lines, and nothing else changed.
+host_keychain_case() {
+    local name=$1 expected
+    shift
+    host_copy "$name"
+    run_sign "$name" "$@" "$app" "${profiles[@]}"
+    after_run "$app"
+    expected=$(sed -e "s#/the_host_path_runs_the_designed_commands/#/$name/#g" \
+        -e 's#^security find-identity -v -p codesigning$#& <KEYCHAIN>#' \
+        -e 's# --sign <IDENTITY> # --sign <IDENTITY> --keychain <KEYCHAIN> #' \
+        "$scripts/tests/sign-host-commands.golden")
+    [[ $(grep -c '<KEYCHAIN>' <<<"$expected") -eq 4 ]] || { status=999; out="the golden file no longer has the four lines"; }
+    if ! diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$transcript") >"$tmp/golden.diff"; then
+        status=999
+        out=$(cat "$tmp/golden.diff")
+    fi
+    first_line_is "$host_line"
+    verdict "$name" 0 "signed: $app" "${no_rule_fails[@]}"
+}
+host_keychain_case the_host_path_with_a_keychain_runs_the_designed_commands --host --keychain "$keychain"
+host_keychain_case the_keychain_option_may_come_before_the_host_option --keychain "$keychain" --host
+
+# The identity is present but not valid (an incomplete chain, or expired):
+# named so, without the listing; the second look takes the keychain too.
+copy_bundle an_identity_that_is_not_valid_is_named_so "$tool"
+SIGN_STUB_INVALID=listed run_sign invalid --keychain "$keychain" "$app" "${profiles[@]}"
+[[ $transcript == *"security find-identity -p codesigning <KEYCHAIN>"* ]] || status=999
+verdict an_identity_that_is_not_valid_is_named_so 1 \
+    'found a Developer ID Application identity that is not valid: its certificate chain is incomplete (the Developer ID intermediate certificate is missing) or it has expired' \
+    '!Example Name' '!ABCDE12345' "!$fixture_identity" '!expected one'
+
+copy_bundle no_identity_at_all_keeps_its_sentence "$tool"
+SIGN_STUB_INVALID=none run_sign no-identity "$app" "${profiles[@]}"
+grep -qx 'security find-identity -p codesigning' <<<"$transcript" || status=999
+verdict no_identity_at_all_keeps_its_sentence 1 \
+    'expected one Developer ID Application identity in the keychain, found 0' '!not valid'
 
 # The check runs again on the signed bundle: the stand-in for codesign puts
 # a second file into Contents/MacOS when it "signs" the app.

@@ -10,7 +10,7 @@ xcodebuild -project <WORK>/build/GarimCamera.xcodeproj -target GarimHostBundle -
 check-bundle.sh <WORK>/build/HostBundle/Garim.app --manifest <TMP>/repo/models/MANIFEST.toml --workspace-manifest <TMP>/repo/Cargo.toml --i18n <TMP>/repo/i18n --developer-team required --release
 sign.sh --host <WORK>/build/HostBundle/Garim.app <WORK>/profiles/app.provisionprofile <WORK>/profiles/extension.provisionprofile
 codesign -d --verbose=2 <WORK>/build/HostBundle/Garim.app
-xcrun notarytool submit <NTMP>/Garim.zip --keychain-profile fixture-notary --wait --output-format plist
+xcrun notarytool submit <NTMP>/Garim.zip --keychain-profile fixture-notary --wait --timeout 30m --output-format plist
 xcrun stapler staple <WORK>/build/HostBundle/Garim.app
 xcrun stapler validate <WORK>/build/HostBundle/Garim.app
 spctl -a -vv -t exec <WORK>/build/HostBundle/Garim.app
@@ -21,7 +21,7 @@ hdiutil verify <STAGE>/image.dmg
 codesign --sign <IDENTITY> --timestamp -i me.netwalk.garim.dmg <WORK>/Garim-0.1.0-macos-arm64.dmg
 codesign --verify --strict --verbose=2 <WORK>/Garim-0.1.0-macos-arm64.dmg
 codesign -d --verbose=2 <WORK>/Garim-0.1.0-macos-arm64.dmg
-xcrun notarytool submit <WORK>/Garim-0.1.0-macos-arm64.dmg --keychain-profile fixture-notary --wait --output-format plist
+xcrun notarytool submit <WORK>/Garim-0.1.0-macos-arm64.dmg --keychain-profile fixture-notary --wait --timeout 30m --output-format plist
 xcrun stapler staple <WORK>/Garim-0.1.0-macos-arm64.dmg
 xcrun stapler validate <WORK>/Garim-0.1.0-macos-arm64.dmg
 spctl -a -vv -t open --context context:primary-signature <WORK>/Garim-0.1.0-macos-arm64.dmg
