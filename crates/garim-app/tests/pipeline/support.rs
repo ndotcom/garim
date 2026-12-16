@@ -626,6 +626,9 @@ struct ProbeState {
     /// Bit `n` set once frame `n` (below 64) reached the stage.
     seen: u64,
     builds: u64,
+    /// The matte thread's factory's finished builds (a prepared segmenter
+    /// is not counted).
+    built: u64,
     alive: u64,
     holds: u64,
     releases: u64,
@@ -912,6 +915,18 @@ impl Probe {
     /// Waits until exactly `alive` of the stage's models are alive.
     pub fn wait_alive(&self, alive: u64) {
         self.wait(|state| state.alive == alive);
+    }
+
+    /// Waits until at least `built` builds of the matte thread's factory
+    /// (the scripted one, or one given to `Setup::start_with_segmenter`)
+    /// have finished (held or failed builds do not count, nor does a
+    /// prepared segmenter). What it is for: the matte thread's
+    /// build takes whichever input is waiting and does not run it, so a
+    /// test delivers the frame after its first effect frame only once the
+    /// build is done; otherwise that next frame may be the one built on,
+    /// and a wait for its run never ends.
+    pub fn wait_built(&self, built: u64) {
+        self.wait(|state| state.built >= built);
     }
 }
 
@@ -1923,7 +1938,11 @@ impl Setup {
         let counted = Arc::clone(&probe);
         let make_segmenter = move || {
             counted.change(|state| state.builds += 1);
-            built()
+            let made = built();
+            if made.is_ok() {
+                counted.change(|state| state.built += 1);
+            }
+            made
         };
         let choice = self.choice();
         let preparing: Arc<Preparing> = self.preparing.clone().unwrap_or_default();
@@ -2810,7 +2829,10 @@ pub fn segmenter_factory(
                 panic!("scripted segmenter build panic after its hold");
             }
         }
-        probe.change(|state| state.alive += 1);
+        probe.change(|state| {
+            state.alive += 1;
+            state.built += 1;
+        });
         Ok(ScriptedSegmenter {
             script: Arc::clone(script),
             probe: Arc::clone(&probe),

@@ -2017,6 +2017,189 @@ fn the_image_job_skips_no_step() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The image step's script: form B of `release.sh` (the unsigned image and
+/// the bundle's archive for the signing job), after unsetting the one
+/// variable this workflow sets that form B's `check_rust_environment`
+/// refuses (the top-level `CARGO_INCREMENTAL`; `CARGO_TERM_COLOR` is
+/// allowed, and the job sets none of its own). An `env:` entry cannot
+/// unset a variable.
+const IMAGE_SCRIPT: [&str; 3] = [
+    "unset CARGO_INCREMENTAL",
+    r#"mkdir "$RUNNER_TEMP/dmg""#,
+    r#"platform/macos/scripts/release.sh --unsigned --for-signing --third-party-licences "$RUNNER_TEMP/THIRD_PARTY_LICENSES.html" --out "$RUNNER_TEMP/dmg""#,
+];
+
+/// The step right after it, `id: bundle`: the one archive form B left, its
+/// SHA-256 as the step's output `sha256` (which the job hands on as
+/// [`BUNDLE_OUTPUT`]; another job cannot write a job's output).
+const BUNDLE_HASH_SCRIPT: [&str; 10] = [
+    "set -euo pipefail",
+    "shopt -s nullglob",
+    r#"archives=("$RUNNER_TEMP"/dmg/*-unsigned-bundle*.zip)"#,
+    "if [[ ${#archives[@]} != 1 ]]; then",
+    r#"echo "::error::${#archives[@]} unsigned bundle archives in $RUNNER_TEMP/dmg, not one""#,
+    "exit 1",
+    "fi",
+    r#"sha256=$(shasum -a 256 "${archives[0]}" | cut -d ' ' -f 1)"#,
+    r#"echo "${archives[0]##*/}: sha256 $sha256""#,
+    r#"echo "sha256=$sha256" >> "$GITHUB_OUTPUT""#,
+];
+
+/// The image job's one output: the archive's SHA-256, which the hand-over
+/// and the signing job compare the downloaded archive with.
+const BUNDLE_OUTPUT: &str = "bundle_sha256: ${{ steps.bundle.outputs.sha256 }}";
+
+/// The upload of the bundle's archive: its lines after its `- uses:`
+/// line. Kept for a day (the smallest GitHub allows): the signing job
+/// takes it minutes later, and the archive is public while it is kept.
+const BUNDLE_UPLOAD: [&str; 5] = [
+    "with:",
+    "name: garim-macos-arm64-unsigned-bundle",
+    "path: ${{ runner.temp }}/dmg/*-unsigned-bundle*.zip",
+    "if-no-files-found: error",
+    "retention-days: 1",
+];
+
+/// What is wrong with how the image job (named `job_name`) hands the
+/// bundle to the signing job: its `outputs:` not exactly
+/// [`BUNDLE_OUTPUT`]; the step `the unsigned disk image` not
+/// [`IMAGE_SCRIPT`]; the step right after it not `id: bundle` with
+/// [`BUNDLE_HASH_SCRIPT`]; or not exactly one upload of the archive (by
+/// its artifact's name or its path), whose lines are [`BUNDLE_UPLOAD`].
+fn image_hand_over_problems(workflow: &str, job_name: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let jobs = named_jobs(&lines, job_name);
+    let [(at, job)] = jobs[..] else {
+        return vec![format!(
+            "{} jobs are named `{job_name}`, not one",
+            jobs.len()
+        )];
+    };
+    let mut problems = Vec::new();
+    let outputs = child(job, at + 2, "outputs:").map_or_else(Vec::new, step_code);
+    if outputs != ["outputs:", BUNDLE_OUTPUT] {
+        problems.push(format!(
+            "the image job's outputs are {outputs:?}, not [`{BUNDLE_OUTPUT}`]"
+        ));
+    }
+    let steps = job_steps(job, at);
+    let image = steps
+        .iter()
+        .position(|s| step_code(s)[0] == "- name: the unsigned disk image");
+    match image {
+        Some(i) if run_script(steps[i]) == IMAGE_SCRIPT => {}
+        _ => problems.push(format!(
+            "the step `the unsigned disk image` is not one with the script {IMAGE_SCRIPT:?}"
+        )),
+    }
+    let bundle = image.and_then(|i| steps.get(i + 1));
+    let hashes = bundle.is_some_and(|s| {
+        step_code(s)[0] == "- id: bundle"
+            && step_other_lines(s).is_empty()
+            && run_script(s) == BUNDLE_HASH_SCRIPT
+    });
+    if !hashes {
+        problems.push(format!(
+            "the step after the image's is not `- id: bundle` with the script {BUNDLE_HASH_SCRIPT:?}"
+        ));
+    }
+    let mut wanted = BUNDLE_UPLOAD.to_vec();
+    wanted.sort_unstable();
+    let uploads: Vec<&&[&str]> = steps
+        .iter()
+        .filter(|s| {
+            // By its name, or by what it uploads: a second copy of the
+            // archive under another name counts.
+            let with = step_with(s);
+            uses(s, "actions/upload-artifact")
+                && (with.contains(&BUNDLE_UPLOAD[1])
+                    || with
+                        .iter()
+                        .any(|w| w.starts_with("path:") && w.contains("unsigned-bundle")))
+        })
+        .collect();
+    let once = matches!(uploads[..], [upload]
+        if step_code(upload)[0].starts_with("- uses: actions/upload-artifact@")
+            && step_other_lines(upload) == wanted);
+    if !once {
+        problems.push(format!(
+            "the image job does not upload the bundle's archive exactly once as {BUNDLE_UPLOAD:?}"
+        ));
+    }
+    problems
+}
+
+/// The image job builds what the signing job signs (form B, with its
+/// refusals of stray Cargo variables and ignored files) and hands it on:
+/// the archive as an artifact for a day, its SHA-256 as the job's output.
+#[test]
+fn the_image_job_hands_over_the_bundle() -> Result<(), Box<dyn std::error::Error>> {
+    let job_name = image_job_name()?;
+    let workflow = release_text()?;
+    let problems = image_hand_over_problems(&workflow, &job_name);
+    assert!(problems.is_empty(), "release.yml: {problems:?}");
+
+    let good = workflow.replace("\r\n", "\n");
+    let line = |l: &str| format!("          {l}\n");
+    let failing = [
+        (
+            good.replace(&line("unset CARGO_INCREMENTAL"), ""),
+            "the step `the unsigned disk image` is not one",
+        ),
+        (
+            good.replace(" --for-signing", ""),
+            "the step `the unsigned disk image` is not one",
+        ),
+        (
+            good.replace(&line(BUNDLE_HASH_SCRIPT[3]), ""),
+            "the step after the image's is not `- id: bundle`",
+        ),
+        (
+            good.replace(
+                "      - id: bundle\n",
+                "      - id: bundle\n        if: false\n",
+            ),
+            "the step after the image's is not `- id: bundle`",
+        ),
+        (
+            good.replace(
+                BUNDLE_OUTPUT,
+                "bundle_sha256: ${{ steps.other.outputs.sha256 }}",
+            ),
+            "the image job's outputs are",
+        ),
+        (
+            // The bundle's upload is the file's first `retention-days`.
+            good.replacen("          retention-days: 1\n", "", 1),
+            "does not upload the bundle's archive exactly once",
+        ),
+        (
+            good.replace(
+                "name: garim-macos-arm64-unsigned-bundle",
+                "name: garim-macos-arm64-bundle",
+            ),
+            "does not upload the bundle's archive exactly once",
+        ),
+        // A second upload of the same archive under another name, kept
+        // longer.
+        (
+            good.replacen(
+                "          retention-days: 1\n",
+                "          retention-days: 1\n      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2\n        with:\n          name: kept\n          path: ${{ runner.temp }}/dmg/*-unsigned-bundle*.zip\n          if-no-files-found: error\n          retention-days: 90\n",
+                1,
+            ),
+            "does not upload the bundle's archive exactly once",
+        ),
+    ];
+    assert_cases(
+        |w| image_hand_over_problems(w, &job_name),
+        std::slice::from_ref(&good),
+        &failing,
+    );
+    Ok(())
+}
+
 /// What is wrong with where the generate lines sit: the plain one once in
 /// the job with key `build` and once in the job with key `windows-setup`,
 /// the `$RUNNER_TEMP` one once in the job named `job_name`.
@@ -2342,15 +2525,71 @@ fn permission_problems(workflow: &str, writers: &[&str]) -> Vec<String> {
     problems
 }
 
+/// The jobs of `release.yml` besides the releasing one that may write:
+/// `attach`, which attaches the signed files to the draft and holds no
+/// credential.
+const RELEASE_WRITERS: [&str; 1] = ["attach"];
+
+/// The keys of the jobs of `workflow` whose own `permissions` grant more
+/// than [`reads_only`] accepts, in order.
+fn writing_jobs(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    workflow_jobs(&lines)
+        .into_iter()
+        .filter(|(at, job)| {
+            blocks_at(&job[1..], at + 2)
+                .into_iter()
+                .filter(|b| code_of(b[0]).starts_with("permissions:"))
+                .flat_map(|b| b.iter().filter(|l| is_code(l)).map(|l| code_of(l)))
+                .any(|g| !reads_only(g))
+        })
+        .map(|(_, job)| job_key(job).to_owned())
+        .collect()
+}
+
 /// The token every job gets reads only; the job that makes the draft
-/// release is the one that may write, in this and every other workflow,
-/// and in the signing workflow the two jobs that hold no key
-/// ([`SIGN_WRITERS`]).
+/// release may write, and in `release.yml` the job that attaches the
+/// signed files ([`RELEASE_WRITERS`]); in the signing workflow the two jobs
+/// that hold no key ([`SIGN_WRITERS`]). No job that names an environment
+/// may write.
 #[test]
 fn only_the_releasing_job_may_write() -> Result<(), Box<dyn std::error::Error>> {
     let workflow = repo_lines(".github/workflows/release.yml")?.join("\n");
-    let problems = permission_problems(&workflow, &[]);
+    let problems = permission_problems(&workflow, &RELEASE_WRITERS);
     assert!(problems.is_empty(), "release.yml: {problems:?}");
+    assert_eq!(
+        writing_jobs(&workflow),
+        ["publish", "attach"],
+        "release.yml"
+    );
+    assert_eq!(
+        key_and_write_problems("release.yml", &workflow),
+        Vec::<String>::new()
+    );
+    let attach = format!(
+        "permissions:\n  contents: read\n{}  attach:\n    needs: [publish, sign]\n    {PUBLISH_IF}\n    permissions:\n      contents: write\n    steps:\n      - run: true\n",
+        release_fixture()
+    );
+    assert_cases(
+        |w| permission_problems(w, &RELEASE_WRITERS),
+        std::slice::from_ref(&attach),
+        &[(
+            attach.replace(
+                "      contents: write\n    steps:\n      - run: true\n",
+                "      contents: write\n      id-token: write\n    steps:\n      - run: true\n",
+            ),
+            "the job `attach:` may write",
+        )],
+    );
+    assert_cases(
+        |w| key_and_write_problems("release.yml", w),
+        std::slice::from_ref(&attach),
+        &[(
+            attach.replace("  attach:\n", "  attach:\n    environment: developer-id\n"),
+            "release.yml: the job `attach` names an environment and may write",
+        )],
+    );
 
     let file = |top: &str, build: &str| {
         format!(
@@ -3191,6 +3430,27 @@ fn a_wrong_tag_builds_nothing() -> Result<(), Box<dyn std::error::Error>> {
         ),
     ];
     assert_cases(tag_guard_problems, &passing, &failing);
+
+    // The signing jobs: the hand-over runs on every run after the image;
+    // the signing job and the attach run only on a tag's push.
+    let signing = format!(
+        "  hand-over:\n    needs: macos-dmg\n    steps:\n      - run: true\n  sign:\n    needs: [macos-dmg, hand-over]\n    {PUBLISH_IF}\n    steps:\n      - run: true\n  attach:\n    needs: [publish, sign]\n    {PUBLISH_IF}\n    steps:\n      - run: true\n"
+    );
+    let with = |jobs: &str| format!("{}{jobs}", ok(needs));
+    assert_cases(
+        tag_guard_problems,
+        &[with(&signing)],
+        &[
+            (
+                with(&signing.replacen(&format!("    {PUBLISH_IF}\n"), "    if: always()\n", 1)),
+                "the job `sign` has the job-level `if: always()`",
+            ),
+            (
+                with(&signing.replace("    needs: macos-dmg\n", "")),
+                "the job `hand-over` does not reach tag",
+            ),
+        ],
+    );
     Ok(())
 }
 
@@ -3198,7 +3458,8 @@ fn a_wrong_tag_builds_nothing() -> Result<(), Box<dyn std::error::Error>> {
 /// in (ADR-0026), named literally in the workflow.
 const UPDATE_KEY_FILE: &str = "crates/garim-app/src/updater/keys/garim-update-1.pub";
 
-/// The one line in all workflows that names a secret.
+/// The one line in all workflows that names the update key (the signing
+/// job of `release.yml` names its seven credentials, [`SIGNING_SECRETS`]).
 const UPDATE_KEY_ENV: &str = "GARIM_UPDATE_KEY: ${{ secrets.GARIM_UPDATE_KEY }}";
 
 /// The two script lines that may read the key's variable: the check that
@@ -3212,22 +3473,43 @@ const UPDATE_KEY_READS: [&str; 2] = [
 const VERIFY_LINE: &str = r#""$MINISIGN" -V -H -p crates/garim-app/src/updater/keys/garim-update-1.pub -m check.toml -x check.minisig"#;
 
 /// The `sign` job's steps, in order: each step's first line (`uses:` by
-/// the action's name alone), and for the three scripts every code line
-/// after `run: |`, comments dropped and indentation trimmed. A script must
-/// equal its list, so no spelling of a skip, a trace or a leak can be
-/// added to it.
-const SIGN_STEPS: [(&str, &[&str]); 5] = [
-    ("- uses: actions/checkout@", &[]),
+/// the action's name alone), for the three scripts every code line after
+/// `run: |`, comments dropped and indentation trimmed, and each step's
+/// other lines. A script must equal its list, so no spelling of a skip, a
+/// trace or a leak can be added to it.
+const SIGN_STEPS: [StepSpec; 5] = [
+    (
+        "- uses: actions/checkout@",
+        &[],
+        &["with:", "persist-credentials: false"],
+    ),
     (
         "- name: the update key is in the repository",
         &KEY_CHECK_SCRIPT,
+        &[],
     ),
-    ("- name: minisign 2.0.0", &MINISIGN_SCRIPT),
+    ("- name: minisign 2.0.0", &MINISIGN_SCRIPT, &[]),
     (
         "- name: write, sign and check garim-update.txt",
         &SIGN_SCRIPT,
+        &[
+            "env:",
+            UPDATE_KEY_ENV,
+            "FILE_NAME: ${{ needs.check.outputs.name }}",
+            "FILE_SIZE: ${{ needs.check.outputs.size }}",
+            "FILE_SHA256: ${{ needs.check.outputs.sha256 }}",
+        ],
     ),
-    ("- uses: actions/upload-artifact@", &[]),
+    (
+        "- uses: actions/upload-artifact@",
+        &[],
+        &[
+            "with:",
+            "name: update-manifest",
+            "path: garim-update.txt",
+            "if-no-files-found: error",
+        ],
+    ),
 ];
 
 const KEY_CHECK_SCRIPT: [&str; 2] = [
@@ -3302,7 +3584,20 @@ fn workflow_files() -> Result<Vec<(String, String)>, Box<dyn std::error::Error>>
         let text = repo_lines(&format!(".github/workflows/{name}"))?.join("\n");
         files.push((name, text));
     }
+    files.sort();
     Ok(files)
+}
+
+/// The workflow files come in their names' order, whatever order the
+/// directory lists them in, so a check that compares what it found in them
+/// as a list does not depend on the file system.
+#[test]
+fn the_workflow_files_are_read_in_order() -> Result<(), Box<dyn std::error::Error>> {
+    let names: Vec<String> = workflow_files()?.into_iter().map(|(n, _)| n).collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted);
+    Ok(())
 }
 
 /// Whether `used` (a `uses:` value) is `owner/repo@<40 hex> # v…`.
@@ -3375,14 +3670,23 @@ fn every_release_action_is_pinned_by_commit() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-/// The job-level `environment` keys of every job in `files` (name, text):
-/// exactly one may exist, `environment: release` in sign-update.yml's
-/// `sign` (the environment holds the update key, ADR-0026).
+/// The job-level environments each workflow file may name, as
+/// `<job>: <key line>`: the update key's `release` in sign-update.yml's
+/// `sign` (ADR-0026), and the Developer ID identity's `developer-id` in
+/// release.yml's `sign` (ADR-0029). Any other file names none.
+const ENVIRONMENTS: [(&str, &[&str]); 2] = [
+    ("release.yml", &["sign: environment: developer-id"]),
+    ("sign-update.yml", &["sign: environment: release"]),
+];
+
+/// The job-level `environment` keys of every job in each of `files`
+/// (name, text), when they are not that file's [`ENVIRONMENTS`] entry.
 fn environment_problems(files: &[(String, String)]) -> Vec<String> {
-    let mut found = Vec::new();
+    let mut problems = Vec::new();
     for (file, text) in files {
         let lines = workflow_lines(text);
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut found = Vec::new();
         for (at, job) in workflow_jobs(&lines) {
             for key in keys_at(job, at + 2) {
                 // A quoted key is the same key to YAML.
@@ -3390,18 +3694,21 @@ fn environment_problems(files: &[(String, String)]) -> Vec<String> {
                     .trim_start_matches(['"', '\''])
                     .starts_with("environment")
                 {
-                    found.push(format!("{file}: {}: {key}", job_key(job)));
+                    found.push(format!("{}: {key}", job_key(job)));
                 }
             }
         }
+        let expected = ENVIRONMENTS
+            .iter()
+            .find(|(name, _)| name == file)
+            .map_or(&[][..], |(_, jobs)| *jobs);
+        if found != expected {
+            problems.push(format!(
+                "{file}: the job-level environments are {found:?}, not {expected:?}"
+            ));
+        }
     }
-    if found == ["sign-update.yml: sign: environment: release"] {
-        Vec::new()
-    } else {
-        vec![format!(
-            "the job-level environments are {found:?}, not only `environment: release` in `sign`"
-        )]
-    }
+    problems
 }
 
 /// A release workflow that passes every check on the `publish` job; the
@@ -3566,8 +3873,10 @@ jobs:
     )
 }
 
-/// One environment holds the update key, and one job names it: a second
-/// job naming it, in any workflow, would be given the key too.
+/// Each environment is named by one job: `release` (the update key) by
+/// sign-update.yml's `sign`, `developer-id` (the Developer ID identity) by
+/// release.yml's `sign`; a second job naming one, in any workflow, would be
+/// given what it holds too.
 #[test]
 fn only_the_sign_job_names_an_environment() -> Result<(), Box<dyn std::error::Error>> {
     let problems = environment_problems(&workflow_files()?);
@@ -3594,7 +3903,7 @@ fn only_the_sign_job_names_an_environment() -> Result<(), Box<dyn std::error::Er
                 upload_needs,
                 &format!("    environment: release\n{upload_needs}"),
             ),
-            "sign-update.yml: upload: environment: release",
+            "\"upload: environment: release\"",
         ),
         (good.replace("    environment: release\n", ""), "are []"),
         (
@@ -3607,7 +3916,7 @@ fn only_the_sign_job_names_an_environment() -> Result<(), Box<dyn std::error::Er
                 &format!("    \"environment\": release\n{upload_needs}"),
             ),
             // As `{:?}` prints it.
-            r#"sign-update.yml: upload: \"environment\": release"#,
+            r#"sign-update.yml: the job-level environments are ["sign: environment: release", "upload: \"environment\": release"]"#,
         ),
     ];
     assert_cases(
@@ -3623,8 +3932,47 @@ fn only_the_sign_job_names_an_environment() -> Result<(), Box<dyn std::error::Er
     assert!(
         problems
             .iter()
-            .any(|p| p.contains("release.yml: publish: environment: release")),
+            .any(|p| p.starts_with("release.yml:")
+                && p.contains("\"publish: environment: release\"")),
         "{problems:?}"
+    );
+
+    // release.yml's `sign` names `developer-id`, and nothing else there
+    // names an environment.
+    let signing = format!(
+        "{}  sign:\n    needs: macos-dmg\n    {PUBLISH_IF}\n    environment: developer-id\n    steps:\n      - run: true\n",
+        release_fixture()
+    );
+    let release_file = |w: &str| ("release.yml".to_owned(), w.to_owned());
+    assert_cases(
+        |w| environment_problems(&[sign_file(&good), release_file(w)]),
+        std::slice::from_ref(&signing),
+        &[
+            (
+                release_fixture(),
+                "release.yml: the job-level environments are []",
+            ),
+            (
+                signing.replace("developer-id", "release"),
+                "release.yml: the job-level environments are [\"sign: environment: release\"]",
+            ),
+            (
+                signing.replace(
+                    "    needs: macos-dmg\n    if:",
+                    "    environment: developer-id\n    needs: macos-dmg\n    if:",
+                ),
+                "publish: environment: developer-id",
+            ),
+        ],
+    );
+    // Another workflow file names none.
+    assert_cases(
+        |w| environment_problems(&[("other.yml".to_owned(), w.to_owned())]),
+        &["jobs:\n  a:\n    steps:\n      - run: true\n".to_owned()],
+        &[(
+            signing.clone(),
+            "other.yml: the job-level environments are [\"sign: environment: developer-id\"], not []",
+        )],
     );
     Ok(())
 }
@@ -3641,21 +3989,38 @@ fn key_step<'b, 'a>(lines: &'b [&'a str]) -> Option<&'b [&'a str]> {
 /// What could let the update key reach anything but the signing step's
 /// key file: the token `secrets` anywhere in `all` (every workflow file,
 /// `sign_update` among them; comments included, any case: expressions
-/// ignore case) other than once, on [`UPDATE_KEY_ENV`] in a step `env:`
-/// of `sign_update`'s `sign`; a job-level `uses:` in any file; a script
-/// line that reads the key other than [`UPDATE_KEY_READS`]; tracing
-/// (`set -x`); or a key file written before `umask 077` and the `trap`
-/// that removes it, or outside `$RUNNER_TEMP`.
+/// ignore case), outside the seven lines of [`SIGNING_SECRETS`] (each at
+/// most once; where they stand is [`secret_reach_problems`]'), other than
+/// once, on [`UPDATE_KEY_ENV`] in a step `env:` of `sign_update`'s `sign`;
+/// a job-level `uses:` in any file; a script line that reads the key other
+/// than [`UPDATE_KEY_READS`]; tracing (`set -x`); or a key file written
+/// before `umask 077` and the `trap` that removes it, or outside
+/// `$RUNNER_TEMP`.
 fn update_key_problems(sign_update: &str, all: &[String]) -> Vec<String> {
     let mut problems = Vec::new();
+    let signing = |l: &str| SIGNING_SECRETS.iter().any(|(s, _)| l.trim() == *s);
     let count: usize = all
         .iter()
-        .map(|t| t.to_lowercase().matches("secrets").count())
+        .flat_map(|t| t.lines())
+        .filter(|l| !signing(l))
+        .map(|l| l.to_lowercase().matches("secrets").count())
         .sum();
     if count != 1 {
         problems.push(format!(
             "the token `secrets` occurs {count} times in the workflows, not once"
         ));
+    }
+    for (line, _) in SIGNING_SECRETS {
+        let found = all
+            .iter()
+            .flat_map(|t| t.lines())
+            .filter(|l| l.trim() == line)
+            .count();
+        if found > 1 {
+            problems.push(format!(
+                "the line `{line}` occurs {found} times in the workflows, not at most once"
+            ));
+        }
     }
     for text in all {
         problems.extend(key_line_problems(text));
@@ -3710,12 +4075,13 @@ fn key_line_problems(workflow: &str) -> Vec<String> {
         {
             problems.push(format!("the line `{code}` reads the update key"));
         }
+        let words: Vec<&str> = code.split_whitespace().collect();
+        let short_x = |w: &str| w.starts_with('-') && !w.starts_with("--") && w.contains('x');
         let traces = code.contains("xtrace")
-            || code
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .windows(2)
-                .any(|w| w[0] == "set" && w[1].starts_with('-') && w[1].contains('x'));
+            || words.windows(2).any(|w| w[0] == "set" && short_x(w[1]))
+            // A shell that traces: `shell: bash -x {0}`, `- shell: bash -ex {0}`.
+            || (code.strip_prefix("- ").unwrap_or(code).starts_with("shell:")
+                && words.iter().copied().any(short_x));
         if traces {
             problems.push(format!("the line `{code}` traces the script"));
         }
@@ -3893,10 +4259,15 @@ fn the_update_key_is_named_once() -> Result<(), Box<dyn std::error::Error>> {
         "          draft: true\n          token: ${{ secrets.X }}\n",
     );
     let traced = "jobs:\n  x:\n    steps:\n      - run: set -x\n";
+    // A shell that traces, at job level or on a step.
+    let shell = "jobs:\n  x:\n    defaults:\n      run:\n        shell: bash -x {0}\n    steps:\n      - run: true\n";
+    let step_shell = "jobs:\n  x:\n    steps:\n      - shell: bash -ex {0}\n        run: true\n";
     for (second, expected) in [
         (other.to_owned(), twice),
         (release, twice),
         (traced.to_owned(), "traces the script"),
+        (shell.to_owned(), "traces the script"),
+        (step_shell.to_owned(), "traces the script"),
     ] {
         let problems = update_key_problems(&good, &[good.clone(), second]);
         assert!(
@@ -3904,6 +4275,38 @@ fn the_update_key_is_named_once() -> Result<(), Box<dyn std::error::Error>> {
             "{problems:?}"
         );
     }
+
+    // The signing job's seven lines are the other names the workflows may
+    // hold, each once.
+    let signing_env: String = SIGNING_SECRETS
+        .iter()
+        .map(|(line, _)| format!("          {line}\n"))
+        .collect();
+    let release = format!(
+        "{}  sign:\n    steps:\n      - name: x\n        env:\n{signing_env}        run: true\n",
+        release_fixture()
+    );
+    assert_eq!(
+        update_key_problems(&good, &[good.clone(), release.clone()]),
+        Vec::<String>::new()
+    );
+    let again = release.replace(
+        &format!("          {}\n", SIGNING_SECRETS[0].0),
+        &format!("          {0}\n          {0}\n", SIGNING_SECRETS[0].0),
+    );
+    let problems = update_key_problems(&good, &[good.clone(), again]);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("occurs 2 times in the workflows, not at most once")),
+        "{problems:?}"
+    );
+    let commented = release.replace(
+        &format!("          {}\n", SIGNING_SECRETS[0].0),
+        &format!("          {} # a note\n", SIGNING_SECRETS[0].0),
+    );
+    let problems = update_key_problems(&good, &[good.clone(), commented]);
+    assert!(problems.iter().any(|p| p.contains(twice)), "{problems:?}");
     Ok(())
 }
 
@@ -4124,10 +4527,18 @@ fn sign_job_problems(workflow: &str) -> Vec<String> {
     problems
 }
 
+/// A step as a steps constant gives it: the start of its first line, its
+/// script (the code lines of a `run: |` block, or a one-line `run:`'s
+/// value), and its other lines as [`step_other_lines`] gives them.
+type StepSpec<'a> = (&'a str, &'a [&'a str], &'a [&'a str]);
+
 /// Whether the steps of the job `job` are `expected` ([`SIGN_STEPS`],
-/// [`CHECK_STEPS`], [`UPLOAD_STEPS`]): as many, in order, each opening
-/// with its line and each script exactly its list.
-fn steps_problems(job: &str, steps: &[&[&str]], expected: &[(&str, &[&str])]) -> Vec<String> {
+/// [`CHECK_STEPS`], [`UPLOAD_STEPS`], [`HAND_OVER_STEPS`],
+/// [`MACOS_SIGN_STEPS`], [`ATTACH_STEPS`]): as many, in order, each opening
+/// with its line, each script exactly its list, and each step's other
+/// lines (`env:` and its entries, `id:`, `if:`, `with:` and its entries,
+/// a `uses:` cut after its `@`) exactly its third list, in any order.
+fn steps_problems(job: &str, steps: &[&[&str]], expected: &[StepSpec]) -> Vec<String> {
     if steps.len() != expected.len() {
         return vec![format!(
             "`{job}` has {} steps, not {}",
@@ -4136,24 +4547,57 @@ fn steps_problems(job: &str, steps: &[&[&str]], expected: &[(&str, &[&str])]) ->
         )];
     }
     let mut problems = Vec::new();
-    for (step, &(first, script)) in steps.iter().zip(expected) {
-        let code: Vec<&str> = step
-            .iter()
-            .filter(|l| is_code(l))
-            .map(|l| code_of(l))
-            .collect();
-        let found = code
-            .iter()
-            .position(|c| *c == "run: |")
-            .map_or(&[][..], |at| &code[at + 1..]);
-        if !code[0].starts_with(first) || found != script {
+    for (step, &(first, script, other)) in steps.iter().zip(expected) {
+        let first_line = step_code(step)[0];
+        let mut wanted: Vec<&str> = other.to_vec();
+        wanted.sort_unstable();
+        if !first_line.starts_with(first)
+            || run_script(step) != script
+            || step_other_lines(step) != wanted
+        {
             problems.push(format!(
-                "the step `{}` is not `{first}` with the script {script:?}",
-                code[0]
+                "the step `{first_line}` is not `{first}` with the script {script:?} and the other lines {wanted:?}"
             ));
         }
     }
     problems
+}
+
+/// A step's script: the code lines under its `run: |`, trimmed, comments
+/// dropped, or the value of a one-line `run:`; empty without `run:`.
+fn run_script<'a>(step: &[&'a str]) -> Vec<&'a str> {
+    let run = &step[run_range(step)];
+    let Some(first) = run.first() else {
+        return Vec::new();
+    };
+    let key = code_of(first);
+    let key = key.strip_prefix("- ").unwrap_or(key);
+    if key == "run: |" {
+        step_code(&run[1..])
+    } else {
+        vec![key.strip_prefix("run:").unwrap_or_default().trim()]
+    }
+}
+
+/// A step's code lines but its first line and its `run:` value, trimmed,
+/// a `uses:` line cut after its `@` (so a pin update changes nothing, as
+/// [`publish_step_lines`] does), sorted.
+fn step_other_lines<'a>(step: &[&'a str]) -> Vec<&'a str> {
+    let run = run_range(step);
+    let mut lines: Vec<&str> = step
+        .iter()
+        .enumerate()
+        .filter(|&(i, l)| i > 0 && !run.contains(&i) && is_code(l))
+        .map(|(_, l)| {
+            let code = code_of(l);
+            match (code.starts_with("uses:"), code.find('@')) {
+                (true, Some(pin)) => &code[..=pin],
+                _ => code,
+            }
+        })
+        .collect();
+    lines.sort_unstable();
+    lines
 }
 
 /// The checks of [`sign_job_problems`] that one step decides.
@@ -4252,6 +4696,29 @@ fn the_sign_job_skips_no_step() -> Result<(), Box<dyn std::error::Error>> {
         (
             good.replace("  upload:\n", "      - run: true\n  upload:\n"),
             "`sign` has 6 steps, not 5",
+        ),
+        // A step's other lines are pinned too: an `env:` entry, an `id:`
+        // or a `with:` entry added to a step is a change.
+        (
+            good.replace(
+                "      - name: the update key is in the repository\n",
+                "      - name: the update key is in the repository\n        env:\n          X: ${{ github.token }}\n",
+            ),
+            "the step `- name: the update key is in the repository` is not",
+        ),
+        (
+            good.replace(
+                "      - name: minisign 2.0.0\n",
+                "      - name: minisign 2.0.0\n        id: minisign\n",
+            ),
+            "the step `- name: minisign 2.0.0` is not",
+        ),
+        (
+            good.replace(
+                "          path: garim-update.txt\n",
+                "          path: garim-update.txt\n          retention-days: 90\n",
+            ),
+            "the step `- uses: actions/upload-artifact@",
         ),
         (
             good.replace("persist-credentials: false", "fetch-depth: 1"),
@@ -4518,8 +4985,8 @@ fn publish_steps_are_exactly_these() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// The `with:` of the release step: a draft, never published by the run,
-/// holding no file (the files are attached by hand, the manifest by
-/// sign-update.yml).
+/// holding no file when it is made (the signed files are attached by
+/// `attach`, the manifest by sign-update.yml).
 const RELEASE_WITH: [&str; 2] = ["draft: true", "generate_release_notes: true"];
 
 /// What could let `publish` make something other than an empty draft: its
@@ -4544,9 +5011,10 @@ fn release_step_problems(workflow: &str) -> Vec<String> {
     }
 }
 
-/// A tag's run makes a draft that holds no file; the files and the
-/// signed manifest are attached to it afterwards, and a person publishes
-/// it.
+/// A tag's run makes a draft that holds no file when it is made; `attach`
+/// then adds the signed image, the update file and their checksum files
+/// ([`ATTACH_STEPS`]), sign-update.yml the signed manifest, and a person
+/// publishes it.
 #[test]
 fn the_release_step_makes_a_draft() -> Result<(), Box<dyn std::error::Error>> {
     let release = repo_lines(".github/workflows/release.yml")?.join("\n");
@@ -4764,17 +5232,33 @@ const SIGN_EXPRESSION_LINES: [(&str, usize); 14] = [
 ];
 
 /// `check`'s steps, as [`SIGN_STEPS`] gives `sign`'s.
-const CHECK_STEPS: [(&str, &[&str]); 4] = [
+const CHECK_STEPS: [StepSpec; 4] = [
     (
         "- name: dispatched on a tag",
         DISPATCH_REF_CODE.split_at(2).1,
+        &[],
     ),
-    ("- uses: actions/checkout@", &[]),
+    (
+        "- uses: actions/checkout@",
+        &[],
+        &["with:", "persist-credentials: false"],
+    ),
     (
         "- name: the tag is the workspace's version",
         DISPATCH_GUARD_CODE.split_at(3).1,
+        &["id: version"],
     ),
-    ("- name: the draft and its update file", CHECK_DRAFT_SCRIPT),
+    (
+        "- name: the draft and its update file",
+        CHECK_DRAFT_SCRIPT,
+        &[
+            "id: draft",
+            "env:",
+            "GH_TOKEN: ${{ github.token }}",
+            "VERSION: ${{ steps.version.outputs.version }}",
+            INPUT_ENV,
+        ],
+    ),
 ];
 
 /// The draft step's script: the input checked, exactly one release with
@@ -4843,11 +5327,23 @@ const CHECK_DRAFT_SCRIPT: &[&str] = &[
 ];
 
 /// `upload`'s steps, as [`SIGN_STEPS`] gives `sign`'s.
-const UPLOAD_STEPS: [(&str, &[&str]); 2] = [
-    ("- uses: actions/download-artifact@", &[]),
+const UPLOAD_STEPS: [StepSpec; 2] = [
+    (
+        "- uses: actions/download-artifact@",
+        &[],
+        &["with:", "name: update-manifest", "path: artifacts"],
+    ),
     (
         "- name: attach garim-update.txt to the draft",
         UPLOAD_SCRIPT,
+        &[
+            "env:",
+            "GH_TOKEN: ${{ github.token }}",
+            "RELEASE_ID: ${{ needs.check.outputs.release_id }}",
+            "FILE_NAME: ${{ needs.check.outputs.name }}",
+            "FILE_SIZE: ${{ needs.check.outputs.size }}",
+            "FILE_SHA256: ${{ needs.check.outputs.sha256 }}",
+        ],
     ),
 ];
 
@@ -4884,6 +5380,965 @@ const UPLOAD_SCRIPT: &[&str] = &[
     "fi",
     r#"echo "garim-update.txt attached to the draft of $GITHUB_REF_NAME: sha256 $(sha256sum artifacts/garim-update.txt | cut -d ' ' -f 1)""#,
 ];
+
+/// The Xcode every macOS job of `release.yml` selects: the one script line
+/// of its step, the same in `macos-dmg`, `hand-over` and `sign`.
+const XCODE_LINE: &str = "sudo xcode-select --switch /Applications/Xcode_26.5.app";
+
+/// The archive's hash compared with the image job's output, in
+/// `hand-over` and `sign` alike, before anything else touches it (and in
+/// `sign` before any step names a credential).
+const HASH_STEP_SCRIPT: [&str; 17] = [
+    "set -euo pipefail",
+    "shopt -s nullglob",
+    r#"archives=("$RUNNER_TEMP"/in/*.zip)"#,
+    "if [[ ${#archives[@]} != 1 ]]; then",
+    r#"echo "::error::${#archives[@]} archives were downloaded, not one""#,
+    "exit 1",
+    "fi",
+    "if [[ ! $BUNDLE_SHA256 =~ ^[0-9a-f]{64}$ ]]; then",
+    r#"echo "::error::the image job's bundle_sha256 is not 64 lower-case hex digits""#,
+    "exit 1",
+    "fi",
+    r#"sha256=$(shasum -a 256 "${archives[0]}" | cut -d ' ' -f 1)"#,
+    r#"if [[ $sha256 != "$BUNDLE_SHA256" ]]; then"#,
+    r#"echo "::error::the downloaded archive has the SHA-256 $sha256, not the image job's $BUNDLE_SHA256""#,
+    "exit 1",
+    "fi",
+    r#"echo "${archives[0]##*/}: sha256 $sha256, as the image job made it""#,
+];
+
+/// The image job's output as a step's `env:` entry.
+const BUNDLE_SHA256_ENV: &str = "BUNDLE_SHA256: ${{ needs.macos-dmg.outputs.bundle_sha256 }}";
+
+/// `hand-over`'s steps: the secret-free head of `sign`, run on every run
+/// (a manual run from a branch proves the hand-over before any tag).
+const HAND_OVER_STEPS: [StepSpec; 4] = [
+    (
+        "- name: Check out",
+        &[],
+        &[
+            "uses: actions/checkout@",
+            "with:",
+            "persist-credentials: false",
+        ],
+    ),
+    ("- name: Select Xcode", &[XCODE_LINE], &[]),
+    (
+        "- name: Download the unsigned bundle",
+        &[],
+        &[
+            "uses: actions/download-artifact@",
+            "with:",
+            "name: garim-macos-arm64-unsigned-bundle",
+            "path: ${{ runner.temp }}/in",
+        ],
+    ),
+    (
+        "- name: Compare the bundle's hash",
+        &HASH_STEP_SCRIPT,
+        &["env:", BUNDLE_SHA256_ENV],
+    ),
+];
+
+/// `hand-over`'s job-level code lines, in order, to its `steps:`.
+const HAND_OVER_JOB_LINES: [&str; 8] = [
+    "hand-over:",
+    "name: the bundle's hand-over",
+    "needs: macos-dmg",
+    "runs-on: macos-26",
+    "timeout-minutes: 10",
+    "permissions:",
+    "contents: read",
+    "steps:",
+];
+
+/// The seven credentials the signing job reads (entered by the maintainer
+/// into the environment `developer-id`), each as the one `env:` line that
+/// names it, with the step that holds it.
+const SIGNING_SECRETS: [(&str, &str); 7] = [
+    (
+        "DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}",
+        "- name: Make the temporary keychain",
+    ),
+    (
+        "DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}",
+        "- name: Make the temporary keychain",
+    ),
+    (
+        "APP_PROFILE_BASE64: ${{ secrets.APP_PROFILE_BASE64 }}",
+        "- name: Write the profiles and the notary key",
+    ),
+    (
+        "EXTENSION_PROFILE_BASE64: ${{ secrets.EXTENSION_PROFILE_BASE64 }}",
+        "- name: Write the profiles and the notary key",
+    ),
+    (
+        "NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}",
+        "- name: Write the profiles and the notary key",
+    ),
+    (
+        "NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}",
+        "- name: Write the profiles and the notary key",
+    ),
+    (
+        "NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}",
+        "- name: Write the profiles and the notary key",
+    ),
+];
+
+/// The temporary keychain: made with a password made here (masked, never
+/// written down), the certificate imported non-exportable for `codesign`
+/// alone, its `.p12` removed at once, and the keychain put on the search
+/// list (`codesign` builds the chain from it). Every `security` call that
+/// could print the identity discards its output and fails with a fixed
+/// sentence; the search list's paths are read, not printed.
+const KEYCHAIN_SCRIPT: [&str; 17] = [
+    "set -euo pipefail",
+    r#"keychain="$RUNNER_TEMP/developer-id.keychain-db""#,
+    "password=$(openssl rand -hex 24)",
+    r#"echo "::add-mask::$password""#,
+    r#"security create-keychain -p "$password" "$keychain" >/dev/null 2>&1 || { echo "::error::the temporary keychain could not be made"; exit 1; }"#,
+    r#"security set-keychain-settings -lut 21600 "$keychain" >/dev/null 2>&1 || { echo "::error::the temporary keychain's settings could not be set"; exit 1; }"#,
+    r#"security unlock-keychain -p "$password" "$keychain" >/dev/null 2>&1 || { echo "::error::the temporary keychain could not be unlocked"; exit 1; }"#,
+    "umask 077",
+    r#"printf '%s' "$DEVELOPER_ID_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12" || { rm -f "$RUNNER_TEMP/cert.p12"; echo "::error::the certificate's value is not base64"; exit 1; }"#,
+    r#"security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$DEVELOPER_ID_P12_PASSWORD" -f pkcs12 -x -T /usr/bin/codesign >/dev/null 2>&1 || { rm -f "$RUNNER_TEMP/cert.p12"; echo "::error::the Developer ID certificate could not be imported"; exit 1; }"#,
+    r#"rm -f "$RUNNER_TEMP/cert.p12""#,
+    r#"security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null 2>&1 || { echo "::error::the key's partition list could not be set"; exit 1; }"#,
+    // Read first, so a failed read stops the step (inside `<( )` it would
+    // not); the paths are kept, never printed. Without `mapfile`, which
+    // the system's bash 3.2 lacks.
+    r#"listed="$(security list-keychains -d user)" || { echo "::error::the user's keychain search list could not be read"; exit 1; }"#,
+    "searched=()",
+    r#"while IFS= read -r path; do path=${path#*\"}; path=${path%\"}; if [[ -n $path ]]; then searched+=("$path"); fi; done <<< "$listed""#,
+    // `${a[@]+…}`: an empty array under `set -u` is an error in bash 3.2.
+    r#"security list-keychains -d user -s "$keychain" ${searched[@]+"${searched[@]}"} >/dev/null 2>&1 || { echo "::error::the temporary keychain could not be put on the search list"; exit 1; }"#,
+    r#"echo "the temporary keychain holds the Developer ID certificate""#,
+];
+
+/// The Developer ID intermediate (G2): used where the runner's image has it
+/// (its SHA-256 fingerprint among those `security` lists, none printed),
+/// else Apple's published file, fetched as sign-update.yml fetches its tool
+/// and taken only with the pinned SHA-256 (DER: the file's own hash; read
+/// from Apple's file on 2026-12-16 and equal to the fingerprint the macOS
+/// lane read from an installed signature), imported into the temporary
+/// keychain.
+const INTERMEDIATE_SCRIPT: [&str; 16] = [
+    "set -euo pipefail",
+    r#"keychain="$RUNNER_TEMP/developer-id.keychain-db""#,
+    "pin=f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a",
+    r#"found="$(security find-certificate -a -Z -c "Developer ID Certification Authority" 2>/dev/null || true)""#,
+    r#"hashes=$(printf '%s\n' "$found" | sed -n 's/^SHA-256 hash: //p' | tr 'A-F' 'a-f')"#,
+    r#"if grep -qx "$pin" <<< "$hashes"; then"#,
+    r#"echo "the Developer ID intermediate is on the search list""#,
+    "exit 0",
+    "fi",
+    r#"curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer"#,
+    r#"if [[ $(shasum -a 256 "$RUNNER_TEMP/DeveloperIDG2CA.cer" | cut -d ' ' -f 1) != "$pin" ]]; then"#,
+    r#"echo "::error::Apple's Developer ID intermediate does not have the pinned SHA-256""#,
+    "exit 1",
+    "fi",
+    r#"security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$keychain" >/dev/null 2>&1 || { echo "::error::the Developer ID intermediate could not be imported"; exit 1; }"#,
+    r#"echo "the Developer ID intermediate was imported from Apple's published file""#,
+];
+
+/// The two profiles written to files, and the notary credential stored in
+/// the temporary keychain under the profile name `garim-notary`, its `.p8`
+/// removed at once.
+const PROFILES_SCRIPT: [&str; 8] = [
+    "set -euo pipefail",
+    "umask 077",
+    r#"printf '%s' "$APP_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/app.provisionprofile" || { echo "::error::the app's profile is not base64"; exit 1; }"#,
+    r#"printf '%s' "$EXTENSION_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/extension.provisionprofile" || { echo "::error::the extension's profile is not base64"; exit 1; }"#,
+    r#"printf '%s\n' "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8""#,
+    r#"xcrun notarytool store-credentials garim-notary --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --keychain "$RUNNER_TEMP/developer-id.keychain-db" >/dev/null 2>&1 || { rm -f "$RUNNER_TEMP/notary.p8"; echo "::error::the notary credential could not be stored"; exit 1; }"#,
+    r#"rm -f "$RUNNER_TEMP/notary.p8""#,
+    r#"echo "the profiles are written and the notary credential is stored""#,
+];
+
+/// Form C of `release.sh` on the one downloaded archive: no credential in
+/// the step's environment; the key is reachable only through the keychain.
+const SIGN_BUNDLE_SCRIPT: [&str; 10] = [
+    "set -euo pipefail",
+    "shopt -s nullglob",
+    r#"archives=("$RUNNER_TEMP"/in/*.zip)"#,
+    "if [[ ${#archives[@]} != 1 ]]; then",
+    r#"echo "::error::${#archives[@]} archives were downloaded, not one""#,
+    "exit 1",
+    "fi",
+    "archive=${archives[0]}",
+    r#"mkdir "$RUNNER_TEMP/signed""#,
+    r#"platform/macos/scripts/release.sh --sign-bundle "$archive" --bundle-sha256 "$BUNDLE_SHA256" --app-profile "$RUNNER_TEMP/app.provisionprofile" --extension-profile "$RUNNER_TEMP/extension.provisionprofile" --notary-profile garim-notary --keychain "$RUNNER_TEMP/developer-id.keychain-db" --out "$RUNNER_TEMP/signed""#,
+];
+
+/// The update archive's SHA-256, read from the `.sha256` file form C wrote
+/// beside it, as the job's output `zip_sha256` (the value sign-update.yml
+/// is started with).
+const RECORD_SCRIPT: [&str; 14] = [
+    "set -euo pipefail",
+    "shopt -s nullglob",
+    r#"sums=("$RUNNER_TEMP"/signed/*.zip.sha256)"#,
+    "if [[ ${#sums[@]} != 1 ]]; then",
+    r#"echo "::error::${#sums[@]} update archive checksum files in $RUNNER_TEMP/signed, not one""#,
+    "exit 1",
+    "fi",
+    r#"zip_sha256=$(cut -d ' ' -f 1 < "${sums[0]}")"#,
+    "if [[ ! $zip_sha256 =~ ^[0-9a-f]{64}$ ]]; then",
+    r#"echo "::error::${sums[0]##*/} does not start with 64 lower-case hex digits""#,
+    "exit 1",
+    "fi",
+    r#"echo "${sums[0]##*/}: $zip_sha256""#,
+    r#"echo "zip_sha256=$zip_sha256" >> "$GITHUB_OUTPUT""#,
+];
+
+/// The clean-up, run whatever happened before it: the key files removed,
+/// the temporary keychain deleted where it exists.
+const CLEAN_UP_SCRIPT: [&str; 5] = [
+    "set -euo pipefail",
+    r#"rm -f "$RUNNER_TEMP/app.provisionprofile" "$RUNNER_TEMP/extension.provisionprofile" "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/notary.p8""#,
+    r#"if [[ -e "$RUNNER_TEMP/developer-id.keychain-db" ]]; then"#,
+    r#"security delete-keychain "$RUNNER_TEMP/developer-id.keychain-db" >/dev/null 2>&1 || { echo "::error::the temporary keychain could not be deleted"; exit 1; }"#,
+    "fi",
+];
+
+/// `sign`'s steps, in order: `hand-over`'s four, then the keychain, the
+/// intermediate, the profiles and the notary credential, form C, the
+/// update archive's hash, the upload (kept for a day), and the clean-up,
+/// the only step that may be skipped by a condition (it runs always).
+const MACOS_SIGN_STEPS: [StepSpec; 11] = [
+    HAND_OVER_STEPS[0],
+    HAND_OVER_STEPS[1],
+    HAND_OVER_STEPS[2],
+    HAND_OVER_STEPS[3],
+    (
+        "- name: Make the temporary keychain",
+        &KEYCHAIN_SCRIPT,
+        &["env:", SIGNING_SECRETS[0].0, SIGNING_SECRETS[1].0],
+    ),
+    (
+        "- name: Make sure the Developer ID intermediate is present",
+        &INTERMEDIATE_SCRIPT,
+        &[],
+    ),
+    (
+        "- name: Write the profiles and the notary key",
+        &PROFILES_SCRIPT,
+        &[
+            "env:",
+            SIGNING_SECRETS[2].0,
+            SIGNING_SECRETS[3].0,
+            SIGNING_SECRETS[4].0,
+            SIGNING_SECRETS[5].0,
+            SIGNING_SECRETS[6].0,
+        ],
+    ),
+    (
+        "- name: Sign, notarise and staple",
+        &SIGN_BUNDLE_SCRIPT,
+        &["env:", BUNDLE_SHA256_ENV],
+    ),
+    (
+        "- name: Record the update archive's hash",
+        &RECORD_SCRIPT,
+        &["id: sign"],
+    ),
+    (
+        "- name: Upload the signed image",
+        &[],
+        &[
+            "uses: actions/upload-artifact@",
+            "with:",
+            "name: garim-macos-arm64-signed",
+            "path: ${{ runner.temp }}/signed/*",
+            "if-no-files-found: error",
+            "retention-days: 1",
+        ],
+    ),
+    (
+        "- name: Remove the keychain and the key files",
+        &CLEAN_UP_SCRIPT,
+        &["if: always()"],
+    ),
+];
+
+/// `sign`'s job-level code lines, in order, to its `steps:`: only on a
+/// tag's push ([`PUBLISH_IF`]), after the hand-over, in the environment
+/// `developer-id`, reading only, 80 minutes (two notarisation waits of at
+/// most 30 minutes each, and the rest).
+const MACOS_SIGN_JOB_LINES: [&str; 12] = [
+    "sign:",
+    "name: macOS sign and notarise",
+    "needs: [macos-dmg, hand-over]",
+    PUBLISH_IF,
+    "runs-on: macos-26",
+    "timeout-minutes: 80",
+    "environment: developer-id",
+    "permissions:",
+    "contents: read",
+    "outputs:",
+    "zip_sha256: ${{ steps.sign.outputs.zip_sha256 }}",
+    "steps:",
+];
+
+/// `attach`'s draft check: exactly one release with the tag, and a draft
+/// (it never attaches to a published release).
+const FIND_DRAFT_SCRIPT: [&str; 13] = [
+    "set -euo pipefail",
+    r#"releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100")"#,
+    r#"tagged=$(jq -c --arg tag "$GITHUB_REF_NAME" '[.[] | select(.tag_name == $tag)]' <<< "$releases")"#,
+    r#"count=$(jq length <<< "$tagged")"#,
+    "if [[ $count != 1 ]]; then",
+    r#"echo "::error::$count releases carry the tag $GITHUB_REF_NAME, not one (docs/release.md: two drafts for one tag)""#,
+    "exit 1",
+    "fi",
+    r#"if [[ $(jq -r '.[0].draft' <<< "$tagged") != true ]]; then"#,
+    r#"echo "::error::the release of $GITHUB_REF_NAME is not a draft""#,
+    "exit 1",
+    "fi",
+    r#"echo "the draft of $GITHUB_REF_NAME is the one release with the tag""#,
+];
+
+/// `attach`'s upload: the four signed files, without `--clobber` (a second
+/// attach fails where it is seen).
+const ATTACH_SCRIPT: [&str; 8] = [
+    "set -euo pipefail",
+    "shopt -s nullglob",
+    "files=(signed/*)",
+    "if [[ ${#files[@]} != 4 ]]; then",
+    r#"echo "::error::${#files[@]} signed files were downloaded, not four""#,
+    "exit 1",
+    "fi",
+    r#"gh release upload --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "${files[@]}""#,
+];
+
+/// `attach`'s read-back: still one release with the tag, a draft, holding
+/// exactly the four files, each uploaded.
+const READ_BACK_SCRIPT: [&str; 9] = [
+    "set -euo pipefail",
+    r#"releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100")"#,
+    r#"tagged=$(jq -c --arg tag "$GITHUB_REF_NAME" '[.[] | select(.tag_name == $tag)]' <<< "$releases")"#,
+    r#"names=$(printf '%s\n' signed/* | sed 's|^signed/||' | jq -R . | jq -sc sort)"#,
+    r#"if [[ $(jq --argjson names "$names" 'length == 1 and .[0].draft == true and ([.[0].assets[] | select(.state == "uploaded") | .name] | sort) == $names' <<< "$tagged") != true ]]; then"#,
+    r#"echo "::error::after the upload the draft of $GITHUB_REF_NAME does not hold exactly the four signed files, uploaded; look at the tag's releases before anything is published""#,
+    "exit 1",
+    "fi",
+    r#"echo "the four signed files are attached to the draft of $GITHUB_REF_NAME""#,
+];
+
+/// The token's line in each step of `attach` that calls GitHub.
+const GH_TOKEN_ENV: &str = "GH_TOKEN: ${{ github.token }}";
+
+/// `attach`'s steps: the download, the draft check, the upload, the
+/// read-back. No `gh release edit`, no publishing call, no other action.
+const ATTACH_STEPS: [StepSpec; 4] = [
+    (
+        "- name: Download the signed image",
+        &[],
+        &[
+            "uses: actions/download-artifact@",
+            "with:",
+            "name: garim-macos-arm64-signed",
+            "path: signed",
+        ],
+    ),
+    (
+        "- name: Find the draft",
+        &FIND_DRAFT_SCRIPT,
+        &["env:", GH_TOKEN_ENV],
+    ),
+    (
+        "- name: Attach the files",
+        &ATTACH_SCRIPT,
+        &["env:", GH_TOKEN_ENV],
+    ),
+    (
+        "- name: Read the release back",
+        &READ_BACK_SCRIPT,
+        &["env:", GH_TOKEN_ENV],
+    ),
+];
+
+/// `attach`'s job-level code lines, in order, to its `steps:`: after the
+/// draft and the signed files, only on a tag's push, the one job of
+/// `release.yml` besides `publish` that may write, and only contents.
+const ATTACH_JOB_LINES: [&str; 9] = [
+    "attach:",
+    "name: attach the signed files",
+    "needs: [publish, sign]",
+    PUBLISH_IF,
+    "runs-on: ubuntu-24.04",
+    "timeout-minutes: 10",
+    "permissions:",
+    "contents: write",
+    "steps:",
+];
+
+/// What is wrong with the job `key` of `workflow`: its job-level code lines
+/// (to its `steps:`) not `job_lines`, or its steps not `steps`
+/// ([`steps_problems`]).
+fn pinned_job_problems(
+    workflow: &str,
+    key: &str,
+    job_lines: &[&str],
+    steps: &[StepSpec],
+) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((at, job)) = job_by_key(&lines, key) else {
+        return vec![format!("no job has the key `{key}`")];
+    };
+    let mut problems = Vec::new();
+    let head: Vec<&str> = step_code(job)
+        .into_iter()
+        .take_while(|c| *c != "steps:")
+        .chain(std::iter::once("steps:"))
+        .collect();
+    if head != job_lines {
+        problems.push(format!(
+            "the job `{key}`'s job-level lines are {head:?}, not {job_lines:?}"
+        ));
+    }
+    // A key after the step list (`defaults:`, `continue-on-error:`) would
+    // escape the comparison above.
+    let keys = keys_at(job, at + 2);
+    if keys.last() != Some(&"steps:") {
+        problems.push(format!(
+            "the job `{key}`'s keys are {keys:?}: `steps:` is not the last"
+        ));
+    }
+    problems.extend(steps_problems(key, &job_steps(job, at), steps));
+    problems
+}
+
+/// What is wrong with `workflow`'s top level: a `defaults:` key (quoted
+/// or not), whose shell would reach every job's scripts.
+fn top_level_defaults_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let defaults = blocks_at(&lines, 0).into_iter().any(|b| {
+        code_of(b[0])
+            .trim_start_matches(['"', '\''])
+            .starts_with("defaults")
+    });
+    if defaults {
+        vec!["release.yml has a top-level `defaults:`".to_owned()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// `workflow` with `from` replaced by `to` inside the job `key` alone (from
+/// its key line to the next line at the jobs' indentation that is not a
+/// comment); unchanged when no job has that key.
+fn replace_in_job(workflow: &str, key: &str, from: &str, to: &str) -> String {
+    let Some(start) = workflow.find(&format!("\n  {key}:\n")).map(|p| p + 1) else {
+        return workflow.to_owned();
+    };
+    let body = start + key.len() + 4;
+    let end = workflow[body..]
+        .match_indices('\n')
+        .map(|(i, _)| body + i + 1)
+        .find(|&i| {
+            let rest = &workflow[i..];
+            rest.starts_with("  ") && !rest.starts_with("   ") && !rest[2..].starts_with('#')
+        })
+        .unwrap_or(workflow.len());
+    format!(
+        "{}{}{}",
+        &workflow[..start],
+        workflow[start..end].replace(from, to),
+        &workflow[end..]
+    )
+}
+
+/// `hand-over` is exactly its four steps, none with a credential: the
+/// checkout without credentials, the Xcode, the download and the hash.
+#[test]
+fn the_hand_over_job_runs_exactly_these_steps() -> Result<(), Box<dyn std::error::Error>> {
+    let good = release_text()?.replace("\r\n", "\n");
+    let check =
+        |w: &str| pinned_job_problems(w, "hand-over", &HAND_OVER_JOB_LINES, &HAND_OVER_STEPS);
+    assert_eq!(check(&good), Vec::<String>::new(), "release.yml");
+
+    let edit = |from: &str, to: &str| replace_in_job(&good, "hand-over", from, to);
+    let hash = "the step `- name: Compare the bundle's hash` is not";
+    let failing = [
+        (
+            edit(
+                "      - name: Compare the bundle's hash\n",
+                "      - run: true\n      - name: Compare the bundle's hash\n",
+            ),
+            "`hand-over` has 5 steps, not 4",
+        ),
+        (
+            edit(&format!("          {}\n", HASH_STEP_SCRIPT[12]), ""),
+            hash,
+        ),
+        (
+            edit(
+                &format!("          {BUNDLE_SHA256_ENV}\n"),
+                &format!("          {BUNDLE_SHA256_ENV}\n          X: ${{{{ github.token }}}}\n"),
+            ),
+            hash,
+        ),
+        (
+            edit("persist-credentials: false", "persist-credentials: true"),
+            "the step `- name: Check out` is not",
+        ),
+        (
+            edit(XCODE_LINE, &XCODE_LINE.replace("26.5", "26.4")),
+            "the step `- name: Select Xcode` is not",
+        ),
+        (
+            edit(
+                "    timeout-minutes: 10\n",
+                "    timeout-minutes: 10\n    environment: developer-id\n",
+            ),
+            "the job `hand-over`'s job-level lines are",
+        ),
+    ];
+    assert_cases(check, std::slice::from_ref(&good), &failing);
+    Ok(())
+}
+
+/// `sign` is exactly its eleven steps: every line of every script pinned,
+/// so no print of the identity, no trace, no write of the job's
+/// environment and no skipped step can be added to it.
+#[test]
+fn the_macos_signing_job_runs_exactly_these_steps() -> Result<(), Box<dyn std::error::Error>> {
+    let good = release_text()?.replace("\r\n", "\n");
+    let check = |w: &str| pinned_job_problems(w, "sign", &MACOS_SIGN_JOB_LINES, &MACOS_SIGN_STEPS);
+    assert_eq!(check(&good), Vec::<String>::new(), "release.yml");
+
+    let edit = |from: &str, to: &str| replace_in_job(&good, "sign", from, to);
+    let line = |l: &str| format!("          {l}\n");
+    let keychain = "the step `- name: Make the temporary keychain` is not";
+    let failing = [
+        (
+            edit(
+                " --keychain \"$RUNNER_TEMP/developer-id.keychain-db\" --out",
+                " --out",
+            ),
+            "the step `- name: Sign, notarise and staple` is not",
+        ),
+        (
+            edit(
+                &line(KEYCHAIN_SCRIPT[11]),
+                &format!(
+                    "{}{}",
+                    line(KEYCHAIN_SCRIPT[11]),
+                    line("security find-identity -v -p codesigning")
+                ),
+            ),
+            keychain,
+        ),
+        (
+            // The import would print the identity's name.
+            edit(
+                KEYCHAIN_SCRIPT[9],
+                &KEYCHAIN_SCRIPT[9].replace(" >/dev/null 2>&1", ""),
+            ),
+            keychain,
+        ),
+        (
+            edit(
+                &line(KEYCHAIN_SCRIPT[1]),
+                &format!("{}{}", line(KEYCHAIN_SCRIPT[1]), line("set -x")),
+            ),
+            keychain,
+        ),
+        (edit(&line("umask 077"), ""), keychain),
+        (
+            edit(
+                &line(RECORD_SCRIPT[13]),
+                &format!(
+                    "{}{}",
+                    line(RECORD_SCRIPT[13]),
+                    line(r#"echo "X=1" >> "$GITHUB_ENV""#)
+                ),
+            ),
+            "the step `- name: Record the update archive's hash` is not",
+        ),
+        (
+            edit("        if: always()\n", ""),
+            "the step `- name: Remove the keychain and the key files` is not",
+        ),
+        (
+            edit(
+                "      - name: Sign, notarise and staple\n",
+                "      - name: Sign, notarise and staple\n        continue-on-error: true\n",
+            ),
+            "the step `- name: Sign, notarise and staple` is not",
+        ),
+        (
+            edit(
+                "          retention-days: 1\n",
+                "          retention-days: 90\n",
+            ),
+            "the step `- name: Upload the signed image` is not",
+        ),
+        (
+            edit(
+                "    environment: developer-id\n",
+                "    environment: release\n",
+            ),
+            "the job `sign`'s job-level lines are",
+        ),
+        (
+            edit("    timeout-minutes: 80\n", "    timeout-minutes: 600\n"),
+            "the job `sign`'s job-level lines are",
+        ),
+        (
+            edit("          pin=f16cd3c5", "          pin=e16cd3c5"),
+            "the step `- name: Make sure the Developer ID intermediate is present` is not",
+        ),
+        // A job-level key after the step list: a shell that traces every
+        // script of the job.
+        (
+            edit(
+                &format!("          {}\n          fi\n", CLEAN_UP_SCRIPT[3]),
+                &format!(
+                    "          {}\n          fi\n    defaults:\n      run:\n        shell: bash -x {{0}}\n",
+                    CLEAN_UP_SCRIPT[3]
+                ),
+            ),
+            "the job `sign`'s keys are",
+        ),
+        (
+            edit(
+                &format!("          {}\n          fi\n", CLEAN_UP_SCRIPT[3]),
+                &format!(
+                    "          {}\n          fi\n    continue-on-error: true\n",
+                    CLEAN_UP_SCRIPT[3]
+                ),
+            ),
+            "the job `sign`'s keys are",
+        ),
+    ];
+    assert_cases(check, std::slice::from_ref(&good), &failing);
+    Ok(())
+}
+
+/// `release.yml` sets no top-level `defaults:`: a default shell there (for
+/// example one that traces) would reach every job's scripts unseen by the
+/// steps' pins.
+#[test]
+fn the_release_workflow_has_no_top_level_defaults() -> Result<(), Box<dyn std::error::Error>> {
+    let good = release_text()?.replace("\r\n", "\n");
+    assert_eq!(top_level_defaults_problems(&good), Vec::<String>::new());
+    assert_cases(
+        top_level_defaults_problems,
+        std::slice::from_ref(&good),
+        &[
+            (
+                good.replace(
+                    "\njobs:\n",
+                    "\ndefaults:\n  run:\n    shell: bash -x {0}\n\njobs:\n",
+                ),
+                "release.yml has a top-level `defaults:`",
+            ),
+            (
+                good.replace("\njobs:\n", "\n\"defaults\": {}\n\njobs:\n"),
+                "release.yml has a top-level `defaults:`",
+            ),
+        ],
+    );
+    Ok(())
+}
+
+/// The lines of `workflow` that call `gh release`, trimmed: only
+/// `attach`'s upload, once.
+fn release_call_problems(workflow: &str) -> Vec<String> {
+    let calls: Vec<&str> = workflow
+        .lines()
+        .filter(|l| is_code(l) && code_of(l).contains("gh release"))
+        .map(code_of)
+        .collect();
+    if calls == [ATTACH_SCRIPT[7]] {
+        Vec::new()
+    } else {
+        vec![format!(
+            "the lines that call `gh release` are {calls:?}, not only [`{}`]",
+            ATTACH_SCRIPT[7]
+        )]
+    }
+}
+
+/// `attach` is exactly its four steps (download, the draft check, the
+/// upload, the read-back) and the only job of `release.yml` that calls
+/// `gh release`: the draft gets exactly the signed files, by this job
+/// alone, and stays a draft.
+#[test]
+fn the_attach_job_runs_exactly_these_steps() -> Result<(), Box<dyn std::error::Error>> {
+    let good = release_text()?.replace("\r\n", "\n");
+    let check = |w: &str| {
+        let mut problems = pinned_job_problems(w, "attach", &ATTACH_JOB_LINES, &ATTACH_STEPS);
+        problems.extend(release_call_problems(w));
+        problems
+    };
+    assert_eq!(check(&good), Vec::<String>::new(), "release.yml");
+
+    let edit = |from: &str, to: &str| replace_in_job(&good, "attach", from, to);
+    let upload = ATTACH_SCRIPT[7];
+    let failing = [
+        (
+            edit(upload, &format!("{upload} --clobber")),
+            "the step `- name: Attach the files` is not",
+        ),
+        (
+            edit(
+                &format!("          {upload}\n"),
+                &format!(
+                    "          {upload}\n          gh release edit --repo \"$GITHUB_REPOSITORY\" \"$GITHUB_REF_NAME\" --draft=false\n"
+                ),
+            ),
+            "the step `- name: Attach the files` is not",
+        ),
+        (
+            edit(&format!("          {}\n", FIND_DRAFT_SCRIPT[8]), ""),
+            "the step `- name: Find the draft` is not",
+        ),
+        (
+            edit(
+                "      contents: write\n",
+                "      contents: write\n      id-token: write\n",
+            ),
+            "the job `attach`'s job-level lines are",
+        ),
+        (
+            edit("    needs: [publish, sign]\n", "    needs: [publish]\n"),
+            "the job `attach`'s job-level lines are",
+        ),
+        (
+            // `attach` is the file's last job; the text has no final line
+            // break.
+            format!("{good}\n      - run: true\n"),
+            "`attach` has 5 steps, not 4",
+        ),
+        (
+            replace_in_job(
+                &good,
+                "publish",
+                "          generate_release_notes: true\n",
+                &format!("          generate_release_notes: true\n      - run: {upload}\n"),
+            ),
+            "the lines that call `gh release` are",
+        ),
+    ];
+    assert_cases(check, std::slice::from_ref(&good), &failing);
+    Ok(())
+}
+
+/// What is wrong with the order in `sign`: the hash step not before every
+/// step that names a credential, or naming one itself.
+fn hash_before_key_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((at, job)) = job_by_key(&lines, "sign") else {
+        return vec!["no job has the key `sign`".to_owned()];
+    };
+    let steps = job_steps(job, at);
+    let names_one = |s: &[&str]| s.iter().any(|l| l.to_lowercase().contains("secrets"));
+    let hash = steps
+        .iter()
+        .position(|s| step_code(s)[0] == HAND_OVER_STEPS[3].0);
+    let key = steps.iter().position(|s| names_one(s));
+    match (hash, key) {
+        (Some(h), Some(k)) if h < k => Vec::new(),
+        _ => vec![format!(
+            "in `sign` the hash step (step {hash:?}) does not come before the first step that names a credential (step {key:?})"
+        )],
+    }
+}
+
+/// In `sign` the downloaded archive is compared with the image job's
+/// output before any step holds a credential: a wrong archive fails while
+/// no credential is in any step's environment.
+#[test]
+fn the_hash_is_checked_before_the_key() -> Result<(), Box<dyn std::error::Error>> {
+    let good = release_text()?.replace("\r\n", "\n");
+    assert_eq!(hash_before_key_problems(&good), Vec::<String>::new());
+
+    let edit = |from: &str, to: &str| replace_in_job(&good, "sign", from, to);
+    let hash_step = format!("      {}\n", HAND_OVER_STEPS[3].0);
+    let late = "does not come before the first step that names a credential";
+    let failing = [
+        (
+            edit(
+                &hash_step,
+                &format!(
+                    "      - name: early\n        env:\n          {}\n        run: true\n{hash_step}",
+                    SIGNING_SECRETS[0].0
+                ),
+            ),
+            late,
+        ),
+        (
+            // The hash step itself names a credential.
+            edit(
+                &format!("{hash_step}        env:\n"),
+                &format!(
+                    "{hash_step}        env:\n          {}\n",
+                    SIGNING_SECRETS[0].0
+                ),
+            ),
+            late,
+        ),
+        (edit(&hash_step, "      - name: Compare\n"), late),
+    ];
+    assert_cases(
+        hash_before_key_problems,
+        std::slice::from_ref(&good),
+        &failing,
+    );
+    Ok(())
+}
+
+/// What is wrong with where `release.yml` names credentials: the token
+/// `secrets` (any case, comments included) anywhere but on the seven lines
+/// of [`SIGNING_SECRETS`], or one of them not in the `env:` of exactly its
+/// own step of `sign`.
+fn secret_reach_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut problems = Vec::new();
+    let total: usize = lines
+        .iter()
+        .map(|l| l.to_lowercase().matches("secrets").count())
+        .sum();
+    if total != SIGNING_SECRETS.len() {
+        problems.push(format!(
+            "the token `secrets` occurs {total} times in release.yml, not {}",
+            SIGNING_SECRETS.len()
+        ));
+    }
+    let Some((at, job)) = job_by_key(&lines, "sign") else {
+        problems.push("no job has the key `sign`".to_owned());
+        return problems;
+    };
+    let steps = job_steps(job, at);
+    for (line, step) in SIGNING_SECRETS {
+        let holders: Vec<&str> = steps
+            .iter()
+            .filter(|s| {
+                child(s, indent(s[0]) + 2, "env:")
+                    .is_some_and(|env| env[1..].iter().any(|l| code_of(l) == line))
+            })
+            .map(|s| step_code(s)[0])
+            .collect();
+        if holders != [step] {
+            problems.push(format!(
+                "`{line}` is in the `env:` of {holders:?}, not of [`{step}`]"
+            ));
+        }
+    }
+    problems
+}
+
+/// The seven credentials reach two steps of `sign` and no other: the
+/// certificate and its password the keychain's step, the profiles and the
+/// notary credential the step that writes them. The signing step, which
+/// runs the scripts, holds none.
+#[test]
+fn the_secrets_reach_two_steps_only() -> Result<(), Box<dyn std::error::Error>> {
+    let good = release_text()?.replace("\r\n", "\n");
+    assert_eq!(secret_reach_problems(&good), Vec::<String>::new());
+
+    let notary_id = SIGNING_SECRETS[5].0;
+    let failing = [
+        (
+            replace_in_job(
+                &good,
+                "sign",
+                "      - name: Sign, notarise and staple\n        env:\n",
+                &format!(
+                    "      - name: Sign, notarise and staple\n        env:\n          {notary_id}\n"
+                ),
+            ),
+            "`NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}` is in the `env:` of [\"- name: Write the profiles and the notary key\", \"- name: Sign, notarise and staple\"]",
+        ),
+        (
+            good.replace(&format!("          {notary_id}\n"), ""),
+            "the token `secrets` occurs 6 times",
+        ),
+        (
+            replace_in_job(
+                &good,
+                "attach",
+                "          GH_TOKEN: ${{ github.token }}\n",
+                "          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n",
+            ),
+            "occurs 10 times",
+        ),
+        (
+            good.replace("\njobs:\n", "\n# no secrets here\njobs:\n"),
+            "occurs 8 times",
+        ),
+    ];
+    assert_cases(secret_reach_problems, std::slice::from_ref(&good), &failing);
+    Ok(())
+}
+
+/// What is wrong with the Xcode the macOS jobs of `release.yml` select:
+/// in each of `macos-dmg`, `hand-over` and `sign`, not exactly one line
+/// that names `xcode-select`, whose script is [`XCODE_LINE`].
+fn xcode_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut problems = Vec::new();
+    for key in ["macos-dmg", "hand-over", "sign"] {
+        let Some((_, job)) = job_by_key(&lines, key) else {
+            problems.push(format!("no job has the key `{key}`"));
+            continue;
+        };
+        let selects: Vec<&str> = step_code(job)
+            .into_iter()
+            .filter(|c| c.contains("xcode-select"))
+            .collect();
+        let once = matches!(selects[..], [select]
+            if select.strip_prefix("- ").unwrap_or(select).strip_prefix("run: ") == Some(XCODE_LINE));
+        if !once {
+            problems.push(format!(
+                "the job `{key}` selects Xcode with {selects:?}, not once with `{XCODE_LINE}`"
+            ));
+        }
+    }
+    problems
+}
+
+/// The job that builds what is signed, the hand-over and the signing job
+/// select the same Xcode.
+#[test]
+fn every_macos_job_selects_the_same_xcode() -> Result<(), Box<dyn std::error::Error>> {
+    let good = release_text()?.replace("\r\n", "\n");
+    assert_eq!(xcode_problems(&good), Vec::<String>::new());
+    let older = XCODE_LINE.replace("26.5", "26.4");
+    assert_cases(
+        xcode_problems,
+        std::slice::from_ref(&good),
+        &[
+            (
+                replace_in_job(&good, "macos-dmg", XCODE_LINE, &older),
+                "the job `macos-dmg` selects Xcode with",
+            ),
+            (
+                replace_in_job(&good, "sign", XCODE_LINE, &older),
+                "the job `sign` selects Xcode with",
+            ),
+            (
+                replace_in_job(
+                    &good,
+                    "hand-over",
+                    &format!("        run: {XCODE_LINE}\n"),
+                    &format!("        run: {XCODE_LINE}\n      - run: sudo xcode-select --reset\n"),
+                ),
+                "the job `hand-over` selects Xcode with",
+            ),
+        ],
+    );
+    Ok(())
+}
 
 /// A step's code lines, trimmed, comments dropped.
 fn step_code<'a>(step: &[&'a str]) -> Vec<&'a str> {
@@ -5218,18 +6673,24 @@ fn whole_words(text: &str, word: &str) -> usize {
 
 /// A step's `run:` value: its `run:` line and every deeper line under it.
 fn run_value<'b, 'a>(step: &'b [&'a str]) -> &'b [&'a str] {
+    &step[run_range(step)]
+}
+
+/// Where in `step` its `run:` value lies ([`run_value`]); empty without
+/// `run:`.
+fn run_range(step: &[&str]) -> std::ops::Range<usize> {
     let key_indent = indent(step[0]) + 2;
     let Some(at) = step.iter().position(|l| {
         let code = code_of(l);
         code.starts_with("- run:") || (code.starts_with("run:") && indent(l) == key_indent)
     }) else {
-        return &[];
+        return 0..0;
     };
     let end = step[at + 1..]
         .iter()
         .position(|l| is_code(l) && indent(l) <= key_indent)
         .map_or(step.len(), |p| at + 1 + p);
-    &step[at..end]
+    at..end
 }
 
 /// What in the signing workflow could let an expression reach a shell:
