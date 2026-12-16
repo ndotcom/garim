@@ -1,16 +1,16 @@
 # Release skeleton: tag v* -> check that the tag is the workspace's version
 # -> build the Linux archives, the Windows setup programs and the unsigned
-# macOS image -> make a draft GitHub Release with generated notes and no
-# file.
-# The macOS disk image is signed, notarised and attached to that draft
-# afterwards, on the maintainer's Mac, from this run's unsigned image and
-# licence page (ADR-0003, platform/macos/README.md "Release"), together
-# with the update file (a zip of the app) and both checksum files; the
-# update manifest is then signed and attached by the hand-started workflow
-# sign-update.yml (ADR-0029, section 4). The Linux
+# macOS image with the bundle to sign -> hand the bundle over -> make a
+# draft GitHub Release with generated notes and no file -> sign, notarise
+# and staple the macOS image and the update file (a zip of the app) in the
+# job `sign` -> attach the two and their checksum files to the draft in
+# the job `attach` (ADR-0003, ADR-0029; platform/macos/README.md
+# "Release"). The update manifest is then signed and attached by the
+# hand-started workflow sign-update.yml (ADR-0029, section 4). The Linux
 # archives and the Windows setup programs are built on every run as
 # checks and uploaded as workflow artifacts; they are not attached to the
-# draft. A manual run builds and uploads artifacts and never publishes.
+# draft. A manual run builds, hands the bundle over and uploads artifacts;
+# it never signs and never publishes.
 # Everything marked TODO is intentionally unfinished.
 #
 # Why not cargo-dist: it targets CLI tarballs/installers and does not produce
@@ -21,7 +21,11 @@
 #   - nothing for the update key: sign-update.yml's job `sign` alone reads
 #     it (ADR-0029, section 4; a test in garim-core's repo_conventions.rs
 #     holds it there)
-#   - nothing for macOS: it is signed and notarised on the maintainer's Mac
+#   - for macOS, seven credentials in the job `sign` alone, from the
+#     environment `developer-id` (the Developer ID certificate and its
+#     password, the app's and the extension's provisioning profiles, and
+#     the notary key with its id and issuer; a test in garim-core's
+#     repo_conventions.rs holds each in its one step)
 #   - nothing for Windows: the setup programs are not Authenticode-signed;
 #     if that changes, a signing job of its own downloads the artifact
 #     (never inside `windows-setup`), documented in docs/release.md first
@@ -32,7 +36,8 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-# Read-only for every job; publish alone writes (its own permissions).
+# Read-only for every job; `publish` and `attach` alone write (their own
+# permissions).
 permissions:
   contents: read
 
@@ -74,9 +79,9 @@ jobs:
         include:
           - { os: ubuntu-24.04,     target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-          # No macOS row: macOS ships as the disk image of the job below,
-          # signed on the maintainer's Mac (ADR-0003); no macOS archive is
-          # published.
+          # No macOS row: macOS ships as the disk image that the job `sign`
+          # signs from the bundle `macos-dmg` builds (ADR-0003); no macOS
+          # archive is published.
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -225,9 +230,10 @@ jobs:
           path: ${{ runner.temp }}/garim-installer/release/garim-*-windows-*-setup.exe
           if-no-files-found: error
 
-  # The UNSIGNED macOS disk image and the licence page of this commit. The
-  # signed image is made on the maintainer's Mac (ADR-0003), which fetches
-  # the page from this job by the job's and the artifact's names
+  # The UNSIGNED macOS disk image, the bundle that the job `sign` signs,
+  # and the licence page of this commit. The local one-run signed form on
+  # the maintainer's Mac remains as a fallback; it fetches the page from
+  # this job by the job's and the artifact's names
   # (platform/macos/scripts/fetch-licence-page.sh: keep the two in step; a
   # test in garim-core's repo_conventions.rs ties them).
   macos-dmg:
@@ -258,8 +264,10 @@ jobs:
       # The image (macos-26) and Xcode are pinned as ci.yml's macOS job pins
       # them, as OBS pins them (obsproject/obs-studio,
       # .github/workflows/build-project.yaml: runs-on macos-26, Xcode 26.5).
-      # Signed builds are made on the maintainer's Mac with a newer Xcode, so
-      # the code must build clean on both; this proves 26.5 only.
+      # This Xcode 26.5 build is the one the job `sign` signs; `hand-over`
+      # and `sign` select the same Xcode (a test ties the three lines). The
+      # local fallback on the maintainer's Mac builds with its own, newer
+      # Xcode, so the code must build clean on both.
       # The Rust build in release.sh runs after this switch and links with
       # this Xcode.
       - run: sudo xcode-select --switch /Applications/Xcode_26.5.app
@@ -371,7 +379,11 @@ jobs:
   # their `env:`; the key is non-exportable in a temporary keychain that
   # the last step deletes whatever happened. No step prints the identity:
   # every `security` and `notarytool store-credentials` call discards its
-  # output and fails with a fixed sentence. 80 minutes: the scripts give
+  # output and fails with a fixed sentence, except the two reads whose
+  # output is needed (`list-keychains`: keychain paths; `find-certificate
+  # -Z`: fingerprints), which are captured and never printed. Each script
+  # sets `set -euo pipefail`: the default shell is `bash -e {0}`, without
+  # pipefail. 80 minutes: the scripts give
   # each of the two notarisation waits at most 30 (Apple: most within 5,
   # 98 percent within 15), and the rest took under 4 on the development
   # Mac.
@@ -439,8 +451,9 @@ jobs:
           security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$DEVELOPER_ID_P12_PASSWORD" -f pkcs12 -x -T /usr/bin/codesign >/dev/null 2>&1 || { rm -f "$RUNNER_TEMP/cert.p12"; echo "::error::the Developer ID certificate could not be imported"; exit 1; }
           rm -f "$RUNNER_TEMP/cert.p12"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null 2>&1 || { echo "::error::the key's partition list could not be set"; exit 1; }
+          listed="$(security list-keychains -d user)" || { echo "::error::the user's keychain search list could not be read"; exit 1; }
           searched=()
-          while IFS= read -r path; do searched+=("$path"); done < <(security list-keychains -d user | sed -e 's/^ *"//' -e 's/"$//')
+          while IFS= read -r path; do path=${path#*\"}; path=${path%\"}; if [[ -n $path ]]; then searched+=("$path"); fi; done <<< "$listed"
           security list-keychains -d user -s "$keychain" ${searched[@]+"${searched[@]}"} >/dev/null 2>&1 || { echo "::error::the temporary keychain could not be put on the search list"; exit 1; }
           echo "the temporary keychain holds the Developer ID certificate"
       # Apple's Developer ID intermediate (G2) where the runner's image lacks
@@ -536,9 +549,10 @@ jobs:
           fi
 
   # The draft waits for the macOS image's build (the platform being
-  # released); a red Linux or Windows check does not hold it back. It holds
-  # no file: the image, the update file and their checksum files are
-  # attached by hand, garim-update.txt by sign-update.yml.
+  # released); a red Linux or Windows check does not hold it back. It is
+  # made holding no file: the signed image, the update file and their
+  # checksum files are attached by the job `attach`, garim-update.txt by
+  # sign-update.yml.
   publish:
     needs: macos-dmg
     # Only a tag's push may create a release; a manual run builds and

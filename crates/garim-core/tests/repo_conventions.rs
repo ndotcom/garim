@@ -2064,8 +2064,8 @@ const BUNDLE_UPLOAD: [&str; 5] = [
 /// bundle to the signing job: its `outputs:` not exactly
 /// [`BUNDLE_OUTPUT`]; the step `the unsigned disk image` not
 /// [`IMAGE_SCRIPT`]; the step right after it not `id: bundle` with
-/// [`BUNDLE_HASH_SCRIPT`]; or not exactly one upload whose lines are
-/// [`BUNDLE_UPLOAD`].
+/// [`BUNDLE_HASH_SCRIPT`]; or not exactly one upload of the archive (by
+/// its artifact's name or its path), whose lines are [`BUNDLE_UPLOAD`].
 fn image_hand_over_problems(workflow: &str, job_name: &str) -> Vec<String> {
     let lines = workflow_lines(workflow);
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
@@ -2108,7 +2108,16 @@ fn image_hand_over_problems(workflow: &str, job_name: &str) -> Vec<String> {
     wanted.sort_unstable();
     let uploads: Vec<&&[&str]> = steps
         .iter()
-        .filter(|s| uses(s, "actions/upload-artifact") && step_with(s).contains(&BUNDLE_UPLOAD[1]))
+        .filter(|s| {
+            // By its name, or by what it uploads: a second copy of the
+            // archive under another name counts.
+            let with = step_with(s);
+            uses(s, "actions/upload-artifact")
+                && (with.contains(&BUNDLE_UPLOAD[1])
+                    || with
+                        .iter()
+                        .any(|w| w.starts_with("path:") && w.contains("unsigned-bundle")))
+        })
         .collect();
     let once = matches!(uploads[..], [upload]
         if step_code(upload)[0].starts_with("- uses: actions/upload-artifact@")
@@ -4066,12 +4075,13 @@ fn key_line_problems(workflow: &str) -> Vec<String> {
         {
             problems.push(format!("the line `{code}` reads the update key"));
         }
+        let words: Vec<&str> = code.split_whitespace().collect();
+        let short_x = |w: &str| w.starts_with('-') && !w.starts_with("--") && w.contains('x');
         let traces = code.contains("xtrace")
-            || code
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .windows(2)
-                .any(|w| w[0] == "set" && w[1].starts_with('-') && w[1].contains('x'));
+            || words.windows(2).any(|w| w[0] == "set" && short_x(w[1]))
+            // A shell that traces: `shell: bash -x {0}`, `- shell: bash -ex {0}`.
+            || (code.strip_prefix("- ").unwrap_or(code).starts_with("shell:")
+                && words.iter().copied().any(short_x));
         if traces {
             problems.push(format!("the line `{code}` traces the script"));
         }
@@ -5789,8 +5799,33 @@ fn pinned_job_problems(
             "the job `{key}`'s job-level lines are {head:?}, not {job_lines:?}"
         ));
     }
+    // A key after the step list (`defaults:`, `continue-on-error:`) would
+    // escape the comparison above.
+    let keys = keys_at(job, at + 2);
+    if keys.last() != Some(&"steps:") {
+        problems.push(format!(
+            "the job `{key}`'s keys are {keys:?}: `steps:` is not the last"
+        ));
+    }
     problems.extend(steps_problems(key, &job_steps(job, at), steps));
     problems
+}
+
+/// What is wrong with `workflow`'s top level: a `defaults:` key (quoted
+/// or not), whose shell would reach every job's scripts.
+fn top_level_defaults_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let defaults = blocks_at(&lines, 0).into_iter().any(|b| {
+        code_of(b[0])
+            .trim_start_matches(['"', '\''])
+            .starts_with("defaults")
+    });
+    if defaults {
+        vec!["release.yml has a top-level `defaults:`".to_owned()]
+    } else {
+        Vec::new()
+    }
 }
 
 /// `workflow` with `from` replaced by `to` inside the job `key` alone (from
