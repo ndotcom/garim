@@ -372,21 +372,54 @@ image is a new version. The signed image is made here:
    (in `CARGO_HOME` or a directory above the clone) changes the build, and
    is moved away before a release unless it is meant to.
 
+Building and signing can also be two runs, so that the run that holds the
+signing key builds nothing. `release.sh` has four forms:
+
+| Form | Command line | Builds | Signs | Leaves in `--out` |
+| --- | --- | --- | --- | --- |
+| A | `--unsigned --third-party-licences <file> --out <dir>` | yes | no | the unsigned image |
+| B | `--unsigned --for-signing --third-party-licences <file> --out <dir>` | yes | no | the unsigned image and `Garim-<version>-macos-arm64-unsigned-bundle.zip` (off the tag `…-unsigned-bundle-<first 12 of the commit>.zip`) |
+| C | `--sign-bundle <archive> --bundle-sha256 <hex> --app-profile <file> --extension-profile <file> --notary-profile <name> [--keychain <file>] --out <dir>` | no | yes | what D leaves |
+| D | `--app-profile <file> --extension-profile <file> --notary-profile <name> [--keychain <file>] --out <dir>` | yes | yes | the signed image, the update file and their two `.sha256` files |
+
+B refuses ignored paths and the Cargo and Rust variables as D does, packs
+the checked, unsigned bundle with `ditto -c -k --keepParent --norsrc
+--noextattr --noqtn`, and prints the archive's name, size and SHA-256
+after the image's. C takes such an archive and the SHA-256 B printed: it
+refuses what D refuses of the checkout, the tag and `--out`, copies the
+archive into its work directory, requires the copy's SHA-256 to be the one
+given, only then looks for the identity, unpacks the copy (refusing an
+entry outside `Garim.app`, an entry that is not a plain file or directory
+(a link among them), AppleDouble or `__MACOSX` entries, a quarantine
+attribute and a bundle already signed), and from there runs as D does: the
+developer team, the check, signing, the update file and the image. An
+archive file that itself carries `com.apple.quarantine` (as one downloaded
+with a browser does) is refused: measured on macOS 26.6.2 on 2026-12-16, the
+copy keeps the attribute even with `cp -X`, and `ditto -x` puts it on
+every file it unpacks. It
+signs, on this Mac, a bundle whose origin the caller vouches for: the hash
+only shows the file was not damaged on the way; what ties a bundle to a
+build is the hash the BUILD job published. Its stderr says so first and
+last. D, the one-run form, packs and unpacks the bundle between building
+and signing, as B packs and C unpacks, so the bundle signed is the
+unpacked archive's in every signed form; it leaves no archive in `--out`.
+
 `release.sh` refuses a HEAD that is not the commit of the tag
 `v<workspace version>`, and 0.0.0. It takes the licence page from the
 release workflow's run of the tag's push (`fetch-licence-page.sh`: the run
 chosen by the tag's commit and ref, and only if its macOS job succeeded).
 It builds in a temporary directory of its own; the bundle's `SOURCE.txt`
-names this repository and the tag (GPL-3.0 section 6). It writes the
-signing identity's team into the host's `Info.plist` as
-`GarimDeveloperTeam` (`lib-update-entry.sh`): an installed Garim builds
-from that entry the requirement an update must satisfy (ADR-0029), and a
-bundle without it never updates itself. It checks the unsigned bundle
-with `check-bundle.sh --release --developer-team required` (`--release`
-is passed at the tag only, the developer team in the signed form alone),
-given the repository's `i18n` directory so that the extension's usage
-text must be the fluent text (the directory is given in all three forms,
-signed or not), signs it, notarises and staples the app, and makes the update file
+names this repository and the tag (GPL-3.0 section 6). It checks the
+built bundle with `check-bundle.sh --release` (`--release` is passed at
+the tag only), given the repository's `i18n` directory so that the
+extension's usage text must be the fluent text (the directory is given in
+every form, signed or not), and packs and unpacks it (above). Into the
+unpacked bundle it writes the signing identity's team, in the host's
+`Info.plist` as `GarimDeveloperTeam` (`lib-update-entry.sh`): an installed
+Garim builds from that entry the requirement an update must satisfy
+(ADR-0029), and a bundle without it never updates itself. It checks that
+bundle again with `--developer-team required` (the developer team is the
+signed forms' alone), signs it, notarises and staples the app, and makes the update file
 `Garim-<version>-macos-arm64.zip` from the stapled app with
 `ditto -c -k --keepParent` (refused if the app carries
 `com.apple.quarantine`, which `ditto` would keep in the zip). It unpacks
