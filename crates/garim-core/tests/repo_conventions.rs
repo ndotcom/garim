@@ -3302,7 +3302,20 @@ fn workflow_files() -> Result<Vec<(String, String)>, Box<dyn std::error::Error>>
         let text = repo_lines(&format!(".github/workflows/{name}"))?.join("\n");
         files.push((name, text));
     }
+    files.sort();
     Ok(files)
+}
+
+/// The workflow files come in their names' order, whatever order the
+/// directory lists them in, so a check that compares what it found in them
+/// as a list does not depend on the file system.
+#[test]
+fn the_workflow_files_are_read_in_order() -> Result<(), Box<dyn std::error::Error>> {
+    let names: Vec<String> = workflow_files()?.into_iter().map(|(n, _)| n).collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted);
+    Ok(())
 }
 
 /// Whether `used` (a `uses:` value) is `owner/repo@<40 hex> # v…`.
@@ -3375,14 +3388,23 @@ fn every_release_action_is_pinned_by_commit() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-/// The job-level `environment` keys of every job in `files` (name, text):
-/// exactly one may exist, `environment: release` in sign-update.yml's
-/// `sign` (the environment holds the update key, ADR-0026).
+/// The job-level environments each workflow file may name, as
+/// `<job>: <key line>`: the update key's `release` in sign-update.yml's
+/// `sign` (ADR-0026), and the Developer ID identity's `developer-id` in
+/// release.yml's `sign` (ADR-0029). Any other file names none.
+const ENVIRONMENTS: [(&str, &[&str]); 2] = [
+    ("release.yml", &["sign: environment: developer-id"]),
+    ("sign-update.yml", &["sign: environment: release"]),
+];
+
+/// The job-level `environment` keys of every job in each of `files`
+/// (name, text), when they are not that file's [`ENVIRONMENTS`] entry.
 fn environment_problems(files: &[(String, String)]) -> Vec<String> {
-    let mut found = Vec::new();
+    let mut problems = Vec::new();
     for (file, text) in files {
         let lines = workflow_lines(text);
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut found = Vec::new();
         for (at, job) in workflow_jobs(&lines) {
             for key in keys_at(job, at + 2) {
                 // A quoted key is the same key to YAML.
@@ -3390,18 +3412,21 @@ fn environment_problems(files: &[(String, String)]) -> Vec<String> {
                     .trim_start_matches(['"', '\''])
                     .starts_with("environment")
                 {
-                    found.push(format!("{file}: {}: {key}", job_key(job)));
+                    found.push(format!("{}: {key}", job_key(job)));
                 }
             }
         }
+        let expected = ENVIRONMENTS
+            .iter()
+            .find(|(name, _)| name == file)
+            .map_or(&[][..], |(_, jobs)| *jobs);
+        if found != expected {
+            problems.push(format!(
+                "{file}: the job-level environments are {found:?}, not {expected:?}"
+            ));
+        }
     }
-    if found == ["sign-update.yml: sign: environment: release"] {
-        Vec::new()
-    } else {
-        vec![format!(
-            "the job-level environments are {found:?}, not only `environment: release` in `sign`"
-        )]
-    }
+    problems
 }
 
 /// A release workflow that passes every check on the `publish` job; the
@@ -3566,8 +3591,10 @@ jobs:
     )
 }
 
-/// One environment holds the update key, and one job names it: a second
-/// job naming it, in any workflow, would be given the key too.
+/// Each environment is named by one job: `release` (the update key) by
+/// sign-update.yml's `sign`, `developer-id` (the Developer ID identity) by
+/// release.yml's `sign`; a second job naming one, in any workflow, would be
+/// given what it holds too.
 #[test]
 fn only_the_sign_job_names_an_environment() -> Result<(), Box<dyn std::error::Error>> {
     let problems = environment_problems(&workflow_files()?);
@@ -3594,7 +3621,7 @@ fn only_the_sign_job_names_an_environment() -> Result<(), Box<dyn std::error::Er
                 upload_needs,
                 &format!("    environment: release\n{upload_needs}"),
             ),
-            "sign-update.yml: upload: environment: release",
+            "\"upload: environment: release\"",
         ),
         (good.replace("    environment: release\n", ""), "are []"),
         (
@@ -3607,7 +3634,7 @@ fn only_the_sign_job_names_an_environment() -> Result<(), Box<dyn std::error::Er
                 &format!("    \"environment\": release\n{upload_needs}"),
             ),
             // As `{:?}` prints it.
-            r#"sign-update.yml: upload: \"environment\": release"#,
+            r#"sign-update.yml: the job-level environments are ["sign: environment: release", "upload: \"environment\": release"]"#,
         ),
     ];
     assert_cases(
@@ -3623,8 +3650,47 @@ fn only_the_sign_job_names_an_environment() -> Result<(), Box<dyn std::error::Er
     assert!(
         problems
             .iter()
-            .any(|p| p.contains("release.yml: publish: environment: release")),
+            .any(|p| p.starts_with("release.yml:")
+                && p.contains("\"publish: environment: release\"")),
         "{problems:?}"
+    );
+
+    // release.yml's `sign` names `developer-id`, and nothing else there
+    // names an environment.
+    let signing = format!(
+        "{}  sign:\n    needs: macos-dmg\n    {PUBLISH_IF}\n    environment: developer-id\n    steps:\n      - run: true\n",
+        release_fixture()
+    );
+    let release_file = |w: &str| ("release.yml".to_owned(), w.to_owned());
+    assert_cases(
+        |w| environment_problems(&[sign_file(&good), release_file(w)]),
+        std::slice::from_ref(&signing),
+        &[
+            (
+                release_fixture(),
+                "release.yml: the job-level environments are []",
+            ),
+            (
+                signing.replace("developer-id", "release"),
+                "release.yml: the job-level environments are [\"sign: environment: release\"]",
+            ),
+            (
+                signing.replace(
+                    "    needs: macos-dmg\n    if:",
+                    "    environment: developer-id\n    needs: macos-dmg\n    if:",
+                ),
+                "publish: environment: developer-id",
+            ),
+        ],
+    );
+    // Another workflow file names none.
+    assert_cases(
+        |w| environment_problems(&[("other.yml".to_owned(), w.to_owned())]),
+        &["jobs:\n  a:\n    steps:\n      - run: true\n".to_owned()],
+        &[(
+            signing.clone(),
+            "other.yml: the job-level environments are [\"sign: environment: developer-id\"], not []",
+        )],
     );
     Ok(())
 }
