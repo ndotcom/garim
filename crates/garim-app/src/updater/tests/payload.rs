@@ -5,8 +5,10 @@
 use proptest::prelude::*;
 
 use crate::updater::manifest::{
-    MAX_FILE_NAME, MAX_PAYLOAD, Payload, PayloadError, macos_payload, parse_verified,
+    MAX_FILE_NAME, MAX_PAYLOAD, Payload, PayloadError, ReadError, Verdict, macos_payload,
+    parse_verified,
 };
+use crate::updater::version::Version;
 
 const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -327,16 +329,152 @@ fn a_duplicate_key_is_the_documents_error() {
     assert_eq!(macos_payload(text.as_bytes()), Err(PayloadError::NotToml));
 }
 
+/// `body`'s verdict for a running 0.1.0: newer, 0.1.1 of `body`'s date,
+/// with `file`.
+fn newer(file: Result<Payload, PayloadError>) -> Result<Verdict, ReadError> {
+    Ok(Verdict::Newer {
+        version: Version::parse("0.1.1").unwrap(),
+        released: "2026-12-08".to_owned(),
+        file,
+    })
+}
+
+/// A read without the newer verdict's file: `Ok(Some)` the version and the
+/// date of a newer release, `Ok(None)` up to date, `Err` the kind.
+fn without_file(
+    verdict: Result<Verdict, ReadError>,
+) -> Result<Option<(Version, String)>, ReadError> {
+    verdict.map(|verdict| match verdict {
+        Verdict::Newer {
+            version, released, ..
+        } => Some((version, released)),
+        Verdict::UpToDate => None,
+    })
+}
+
 #[test]
 fn the_table_does_not_change_the_verdict() {
     let with = body(&table("\"a.zip\"", "1", &format!("\"{HASH}\"")));
     let without = body("");
     for running in ["0.1.0", "0.1.1", "0.2.0"] {
-        assert_eq!(
+        let (with, without) = (
             parse_verified(with.as_bytes(), running),
             parse_verified(without.as_bytes(), running),
-            "{running}"
         );
+        assert_eq!(without_file(with), without_file(without), "{running}");
+    }
+}
+
+#[test]
+fn a_newer_manifest_with_a_macos_table_carries_its_file() {
+    let text = body(&table(
+        "\"Garim-0.1.1-macos-arm64.zip\"",
+        "12345678",
+        &format!("\"{HASH}\""),
+    ));
+    assert_eq!(
+        parse_verified(text.as_bytes(), "0.1.0"),
+        newer(Ok(file("Garim-0.1.1-macos-arm64.zip", 12_345_678)))
+    );
+}
+
+#[test]
+fn a_newer_manifest_without_a_table_carries_none() {
+    assert_eq!(
+        parse_verified(body("").as_bytes(), "0.1.0"),
+        newer(Ok(Payload::None))
+    );
+}
+
+#[test]
+fn a_bad_macos_table_keeps_newer_with_its_kind() {
+    // `NotToml` cannot come from a text `parse_verified` accepted.
+    let hash = format!("\"{HASH}\"");
+    let cases = [
+        ("platforms = 1\n".to_owned(), PayloadError::NotATable),
+        (table("\"a\"", "1", &hash), PayloadError::File),
+        (table("\"a.zip\"", "0", &hash), PayloadError::Size),
+        (table("\"a.zip\"", "1", "\"x\""), PayloadError::Sha256),
+    ];
+    for (table, kind) in cases {
+        assert_eq!(
+            parse_verified(body(&table).as_bytes(), "0.1.0"),
+            newer(Err(kind)),
+            "{table}"
+        );
+    }
+}
+
+#[test]
+fn a_file_over_the_bound_is_too_large_not_an_error() {
+    let text = body(&table(
+        "\"a.zip\"",
+        &(MAX_PAYLOAD + 1).to_string(),
+        &format!("\"{HASH}\""),
+    ));
+    assert_eq!(
+        parse_verified(text.as_bytes(), "0.1.0"),
+        newer(Ok(Payload::TooLarge))
+    );
+}
+
+#[test]
+fn a_bad_table_under_up_to_date_is_up_to_date() {
+    for table in ["platforms = 1\n".to_owned(), table("\"a\"", "0", "\"x\"")] {
+        let text = body(&table);
+        for running in ["0.1.1", "0.2.0"] {
+            assert_eq!(
+                parse_verified(text.as_bytes(), running),
+                Ok(Verdict::UpToDate),
+                "{running} {table}"
+            );
+        }
+    }
+}
+
+/// The three tracked seeds with a macOS table, as their texts: a good
+/// table, one above the bound and one with a bad hash.
+fn seed_texts() -> [(&'static str, String, Result<Payload, PayloadError>); 3] {
+    let hash = format!("\"{HASH}\"");
+    let name = "Garim-0.1.1-macos-arm64.zip";
+    [
+        (
+            "macos-table-good",
+            body(&table(&format!("\"{name}\""), "12345678", &hash)),
+            Ok(file(name, 12_345_678)),
+        ),
+        (
+            "macos-table-too-large",
+            body(&table(
+                &format!("\"{name}\""),
+                &(MAX_PAYLOAD + 1).to_string(),
+                &hash,
+            )),
+            Ok(Payload::TooLarge),
+        ),
+        (
+            "macos-table-malformed",
+            body(&table(&format!("\"{name}\""), "12345678", "\"not-a-hash\"")),
+            Err(PayloadError::Sha256),
+        ),
+    ]
+}
+
+#[test]
+fn the_fuzz_seeds_with_a_macos_table_are_newer_with_their_file() {
+    let seeds =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/update_manifest");
+    for (name, text, file) in seed_texts() {
+        assert_eq!(
+            parse_verified(text.as_bytes(), "0.1.0"),
+            newer(file),
+            "{name}"
+        );
+        // A Windows checkout may hold the file with CRLF.
+        let seed = std::fs::read_to_string(seeds.join(name))
+            .unwrap()
+            .replace("\r\n", "\n");
+        assert_eq!(seed, text, "{name}");
     }
 }
 
