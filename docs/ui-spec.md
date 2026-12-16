@@ -729,7 +729,9 @@ under the maintainer's delegation; wording to be reviewed by them):
   | Not installed yet | "이제 마스크를 직접 쓰지 않아도 돼요" · macOS 15 and later: "먼저 Garim Camera를 설치해 주세요. 시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." · macOS 14 (a draft): "먼저 Garim Camera를 설치해 주세요. 시스템 설정의 개인정보 보호 및 보안 > 보안에서 Garim Camera를 허용하면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." | 시스템 설정 열기 |
   | Installed, switched off or awaiting approval | "Garim Camera가 아직 꺼져 있어요" · 15 and later: "시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 켜 주세요." · 14: "시스템 설정의 개인정보 보호 및 보안 > 보안에서 허용해 주세요." | 시스템 설정 열기 |
   | Switched on, but this Garim cannot see the camera, and Garim may not restart itself just now | "가림을 다시 시작해 주세요" · "Garim Camera는 켜졌어요. 가림을 다시 시작하면 돼요." | 다시 시작 |
-  | A Garim that restarted itself and still cannot see the camera | "가림을 다시 시작해 주세요" · "다시 시작했지만 Garim Camera를 아직 찾지 못했어요. 가림을 종료한 뒤 다시 열어 주세요." | 가림 종료 |
+  | A Garim that restarted itself and still cannot see the camera, macOS 15 and later, first | "Garim Camera를 아직 찾지 못했어요" · "가림을 다시 시작했어요. 시스템 설정에서 Garim Camera를 껐다가 다시 켜 주세요." | 시스템 설정 열기 |
+  | The same, once this Garim has seen Garim Camera switched off, and whenever the screen returns after that | "가림을 종료한 뒤 다시 열어 주세요" · "그래도 Garim Camera를 찾지 못하면 Mac을 다시 시작해 주세요." | 가림 종료 |
+  | The same on macOS 14 (not measured on 14) | "Garim Camera를 아직 찾지 못했어요" · "가림을 종료한 뒤 다시 열어 주세요. 그래도 찾지 못하면 Mac을 다시 시작해 주세요." | 가림 종료 |
   | The restart could not be made | "가림을 다시 시작해 주세요" · "가림을 다시 시작하지 못했어요. 가림을 종료한 뒤 다시 열어 주세요." | 가림 종료 |
   | Completes after a restart of the Mac | "Mac을 다시 시작해 주세요" · "다시 시작하면 Garim Camera 설치가 끝나요." | none |
   | Garim does not run from the Applications folder | "가림을 응용 프로그램 폴더로 옮겨 주세요" · "옮긴 뒤 가림을 다시 열면 Garim Camera를 설치할 수 있어요." | 가림 종료 |
@@ -741,9 +743,38 @@ under the maintainer's delegation; wording to be reviewed by them):
   The four strings of the last two rows are drafts for the maintainer's
   wording pass.
 
+  The three rows of a Garim that restarted itself and still cannot see
+  the camera (entered by the coordinator on 2026-12-16; ADR-0012's
+  amendment of that day; every string a draft for the maintainer's
+  wording pass). This state is what a user meets when macOS has not
+  started a replaced camera extension, a fault of the system that Garim
+  cannot cure, and also whenever the camera stays unlisted for another
+  reason: the words claim no cause. Quitting and opening Garim alone,
+  which this screen asked for until then, does not help in that case.
+  So the user is led through what does, one sentence and one action at
+  a time (section 1): first to switch Garim Camera off and on, the
+  button opening System Settings at the extension's switch; while it is
+  off the guide shows the still-off screen, and when it is on again and
+  this Garim still cannot see the camera, the second row, which asks to
+  quit and open Garim and names the Mac's restart as what is left. The
+  second row is shown only after this Garim has SEEN the extension
+  switched off, never because the button was pressed or the window came
+  back to the front (the hosts read for this advance on an observed
+  state, none on a press). On macOS 14 the settings page offers no such
+  switch as far as is known (not measured on 14), so the screen starts
+  at the second step under the first headline. Help's section "목록에
+  Garim Camera가 없어요" carries the same cure in two paragraphs, on
+  macOS only, and the last resort beyond the Mac's restart: remove Garim
+  Camera in System Settings, restart the Mac, open Garim and install
+  Garim Camera again (one public report needed that; whether System
+  Settings offers the removal is not measured here). Switching Garim
+  Camera off takes it from every app that is using it, and Help says so.
+
   The screens "restart the Mac", "an administrator has blocked it" and
   "finding" have no button; every other screen has one. 시스템 설정 열기 is one
-  label on both the install screen and the still-off screen: on the
+  label on the install screen, the still-off screen and the first of
+  the three rows above (where, as on the still-off screen, it opens
+  System Settings at once): on the
   install screen the button asks the system to install Garim Camera,
   and the window opens System Settings when the system reports that
   approval is awaited (about a tenth of a second later); on the
