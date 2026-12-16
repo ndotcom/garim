@@ -134,7 +134,10 @@ use crate::source::AccessHandle;
 use crate::theme::tokens::{size, space};
 use crate::theme::{self, tokens};
 use crate::updater::schedule::{CheckSchedule, Gaps};
-use crate::updater::{Asked, InstallShown, SelfVerdict, Trigger, UpdateHandle, UpdateState};
+use crate::updater::{
+    Asked, Found, Host, InstallShown, Place, SelfVerdict, Trigger, UpdateHandle, UpdateState,
+    state_shown,
+};
 use crate::view_model::tray::{CloseAction, TrayPresence, close_action, quit_allowed, tray_view};
 use crate::view_model::{
     self, Attempt, CameraItems, DriverFacts, DriverStep, Facts, Liveness, OwnFailure, OwnNote,
@@ -364,10 +367,11 @@ pub struct Parts {
     /// product's handle ([`UpdateSeam::of`]), [`UpdateSeam::unavailable`],
     /// or an example's [`UpdateSeam::answering`].
     pub updates: UpdateSeam,
-    /// What 버전 shows of a newer version's install at start (ADR-0029).
-    /// The product passes [`InstallShown::Nothing`]; the development
-    /// example names another state to show its line.
-    pub install_shown: InstallShown,
+    /// What 버전 shows of a newer version's install (ADR-0029): `None`, as
+    /// the product passes, computes it from the checks on every logic
+    /// pass; `Some(state)`, as the development example passes, shows that
+    /// state as given and never computes one.
+    pub install_shown: Option<InstallShown>,
     /// How Garim restarts itself when it cannot see Garim Camera: over the
     /// one-instance lock ([`RestartSeam::of`]), or [`RestartSeam::never`].
     pub restart: RestartSeam,
@@ -623,10 +627,11 @@ impl RestartSeam {
 /// pass (`App::pass_schedule`, ADR-0029); nothing else (a drawn pass, the
 /// focus, the wake, the start) asks.
 pub struct UpdateSeam {
-    /// The check's state now and how many checks have ended in this run
-    /// (only a final answer counts; `Checking` does not), read together in
-    /// one call: a short lock and a clone, once per drawn pass of 버전.
-    pub(crate) snapshot: Box<dyn Fn() -> (UpdateState, u64)>,
+    /// The check's state now, how many checks have ended in this run (only
+    /// a final answer counts; `Checking` does not) and what the last
+    /// verified check found, read together in one call: a short lock and a
+    /// clone, once per logic pass.
+    pub(crate) snapshot: Box<dyn Fn() -> (UpdateState, u64, Option<Found>)>,
     /// Asks for one check with the trigger given and the user's setting
     /// 자동 업데이트 as it stands, and says what became of the ask.
     pub(crate) ask_update: Box<dyn Fn(Trigger, bool) -> Asked>,
@@ -646,15 +651,15 @@ impl UpdateSeam {
     /// nothing. Never fails.
     pub fn unavailable() -> UpdateSeam {
         UpdateSeam {
-            snapshot: Box::new(|| (UpdateState::Unavailable, 0)),
+            snapshot: Box::new(|| (UpdateState::Unavailable, 0, None)),
             ask_update: Box::new(|_, _| Asked::Unavailable),
             verdict: Box::new(SelfVerdict::default),
             set_wake: Box::new(drop),
         }
     }
 
-    /// Over the product's handle: reads its snapshot
-    /// ([`UpdateHandle::snapshot`]), forwards an ask to
+    /// Over the product's handle: reads its state with what it found
+    /// (`UpdateHandle::found`), forwards an ask to
     /// [`UpdateHandle::check`] (whose gate refuses what may not start, and
     /// which refuses while a check runs or when no key decoded), reads the
     /// verdict from the handle's own holder ([`UpdateHandle::self_check`])
@@ -662,7 +667,7 @@ impl UpdateSeam {
     pub fn of(handle: UpdateHandle) -> UpdateSeam {
         let (asker, waker, holder) = (handle.clone(), handle.clone(), handle.self_check());
         UpdateSeam {
-            snapshot: Box::new(move || handle.snapshot()),
+            snapshot: Box::new(move || handle.found()),
             ask_update: Box::new(move |trigger, setting_on| asker.check(trigger, setting_on)),
             verdict: Box::new(move || holder.verdict()),
             set_wake: Box::new(move |wake| waker.set_wake(wake)),
@@ -709,7 +714,10 @@ impl UpdateSeam {
         let (shown, given, kept) = (Rc::clone(&now), Rc::clone(&wake), wake);
         let ends = u64::from(answer != UpdateState::Checking);
         UpdateSeam {
-            snapshot: Box::new(move || shown.borrow().clone()),
+            snapshot: Box::new(move || {
+                let (state, finished) = shown.borrow().clone();
+                (state, finished, None)
+            }),
             ask_update: Box::new(move |trigger, _| {
                 // These seams never check by themselves: only a press.
                 if !trigger.is_press() {
@@ -882,10 +890,13 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             // The driver's facts are read on every pass: its wake only
             // asks for one.
             (app.driver.set_wake)(Arc::from(waker(&cc.egui_ctx)));
-            // The check's state is read on every drawn pass of 버전 and
-            // every logic pass: its wake only asks for one.
+            // The check's state is read once in every logic pass: its wake
+            // only asks for one.
             app.take_updates(parts.updates, Arc::from(waker(&cc.egui_ctx)));
-            app.set_install_shown(parts.install_shown);
+            match parts.install_shown {
+                Some(state) => app.set_install_shown(state),
+                None => app.install_follows = true,
+            }
             app.opened_again = opened_again;
             app.reopen_hook = reopen_hook;
             app.restart_seam = parts.restart;
@@ -1032,6 +1043,41 @@ fn spawn_pick_thread(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
         .name("garim-picture".to_owned())
         .spawn(job)
         .map(drop)
+}
+
+/// Starts the thread that reads where this copy is installed.
+fn spawn_place_thread(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("garim-install-place".to_owned())
+        .spawn(job)
+        .map(drop)
+}
+
+/// How the place of this copy is read ([`platform::place_of_this_copy`]
+/// in the product; a test's own otherwise).
+type ReadPlace = Arc<dyn Fn() -> Option<Place> + Send + Sync>;
+
+/// The place of this copy, as the window knows it: asked for at most once
+/// per run.
+enum PlaceRead {
+    /// Not asked yet.
+    NotAsked,
+    /// Its thread runs; the answer comes through the channel.
+    Reading(mpsc::Receiver<Option<Place>>),
+    Read(Place),
+    /// Its thread could not start, the reader answered nothing, or the
+    /// thread ended without an answer: nothing is asked again in this run.
+    Unread,
+}
+
+/// The place's thread: reads and sends the answer. The wake's guard is
+/// declared before the sender is rebound, so the sender drops first: the
+/// woken pass finds the channel closed, after an answer or after a reader
+/// that panicked, and never waits on a channel nothing will fill.
+fn place_job(read: ReadPlace, sender: mpsc::Sender<Option<Place>>, wake: Wake) {
+    let _ended = WakeOnDrop(wake);
+    let sender = sender;
+    let _ = sender.send(read());
 }
 
 /// What the pick worker hands back for one picture.
@@ -1749,6 +1795,28 @@ struct App {
     /// beside [`App::update_at_entry`] and cleared at the same places; a
     /// state's line with this key is not announced, any other is.
     install_at_entry: Option<InstallKey>,
+    /// This logic pass's one read of the check's state, count and find
+    /// ([`App::read_updates`]); the schedule, the row and the install state
+    /// all use it.
+    seen: (UpdateState, u64, Option<Found>),
+    /// This logic pass's one read of the check at start's verdict.
+    verdict_seen: SelfVerdict,
+    /// The install state is computed from the checks on every logic pass
+    /// ([`App::pass_install`]); set by [`run`] when the parts plant none.
+    install_follows: bool,
+    /// Which machine this is for the update, fixed in [`App::new`].
+    host: Host,
+    /// Where this copy is installed, read once per run.
+    place: PlaceRead,
+    /// How the place is read; [`platform::place_of_this_copy`] unless a
+    /// test replaces it.
+    read_place: ReadPlace,
+    /// How the place's thread is started; [`spawn_place_thread`] unless a
+    /// test replaces it.
+    place_spawn: Spawn,
+    /// The found version whose missing file was last logged, so each is
+    /// logged once.
+    no_file_logged: Option<crate::updater::Version>,
     /// When the automatic update check is due (ADR-0029, section 6): one
     /// for the run, made by [`App::take_updates`] only where the system
     /// offers the check and the seam can check at all; `None` elsewhere.
@@ -1890,6 +1958,11 @@ impl App {
             whole_frame_picture,
         ));
         let ready = whole_frame_picture.then(|| saved.user.background_picture.id());
+        let host = match system {
+            System::Macos if platform::update_offered(system) => Host::MacOffered,
+            System::Macos => Host::MacNotOffered,
+            System::Windows | System::Linux => Host::Other,
+        };
         App {
             keeper,
             preview,
@@ -1966,6 +2039,14 @@ impl App {
             install_changes: 0,
             install_presses: 0,
             install_at_entry: None,
+            seen: (UpdateState::Unavailable, 0, None),
+            verdict_seen: SelfVerdict::Pending,
+            install_follows: false,
+            host,
+            place: PlaceRead::NotAsked,
+            read_place: Arc::new(platform::place_of_this_copy),
+            place_spawn: spawn_place_thread,
+            no_file_logged: None,
             schedule: None,
             clocks: None,
             finished_seen: 0,
@@ -2008,11 +2089,84 @@ impl App {
     /// asked). The checks already ended are counted as seen.
     fn take_updates(&mut self, updates: UpdateSeam, wake: Wake) {
         (updates.set_wake)(wake);
-        let (state, finished) = (updates.snapshot)();
-        self.finished_seen = finished;
-        let checks = state != UpdateState::Unavailable;
+        self.seen = (updates.snapshot)();
+        self.verdict_seen = (updates.verdict)();
+        self.finished_seen = self.seen.1;
+        let checks = self.seen.0 != UpdateState::Unavailable;
         self.schedule = (platform::auto_update(self.system) && checks).then(CheckSchedule::new);
         self.updates = updates;
+    }
+
+    /// This pass's one read of the check and of the verdict, which the
+    /// schedule, the row, its note and the install state use: once per
+    /// logic pass, at its top.
+    fn read_updates(&mut self) {
+        self.seen = (self.updates.snapshot)();
+        self.verdict_seen = (self.updates.verdict)();
+    }
+
+    /// What 버전 shows of a found version's install (ADR-0029), from this
+    /// pass's reads: (1) the place is asked for once, where updates are
+    /// offered and the check at start has passed, so that it is known
+    /// before a find; (2) the state is computed; (3) a found version with
+    /// no file for this Mac is logged once, by kind.
+    fn pass_install(&mut self) {
+        self.pass_place();
+        let place = match &self.place {
+            PlaceRead::Read(place) => Some(place),
+            PlaceRead::NotAsked | PlaceRead::Reading(_) | PlaceRead::Unread => None,
+        };
+        let shown = state_shown(self.seen.2.as_ref(), self.host, &self.verdict_seen, place);
+        self.set_install_shown(shown);
+        self.log_missing_file();
+    }
+
+    /// One step of the place's read per pass: start its thread, or take
+    /// its answer when it came. Never blocks.
+    fn pass_place(&mut self) {
+        let next = match &self.place {
+            PlaceRead::NotAsked => {
+                let passed = matches!(self.verdict_seen, SelfVerdict::Passed { .. });
+                if self.host != Host::MacOffered || !passed {
+                    return;
+                }
+                let (sender, receiver) = mpsc::channel();
+                // The window's wake: given to the picker's threads too.
+                let (read, wake) = (Arc::clone(&self.read_place), Arc::clone(&self.pick_wake));
+                match (self.place_spawn)(Box::new(move || place_job(read, sender, wake))) {
+                    Ok(()) => PlaceRead::Reading(receiver),
+                    Err(_) => {
+                        tracing::warn!("the install place could not be read: no thread");
+                        PlaceRead::Unread
+                    }
+                }
+            }
+            PlaceRead::Reading(receiver) => match receiver.try_recv() {
+                Ok(Some(place)) => PlaceRead::Read(place),
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => PlaceRead::Unread,
+                Err(mpsc::TryRecvError::Empty) => return,
+            },
+            PlaceRead::Read(_) | PlaceRead::Unread => return,
+        };
+        self.place = next;
+    }
+
+    /// Logs once per found version, where updates are offered, that it has
+    /// no file this Mac can install: the kind only, never the version.
+    fn log_missing_file(&mut self) {
+        if self.host != Host::MacOffered {
+            return;
+        }
+        let Some(found) = &self.seen.2 else {
+            return;
+        };
+        let Some(kind) = found.no_file() else {
+            return;
+        };
+        if self.no_file_logged != Some(found.version) {
+            tracing::info!(kind, "the newer version has no file this Mac can install");
+            self.no_file_logged = Some(found.version);
+        }
     }
 
     /// Whether the automatic check is in effect: offered on this system and
@@ -2022,7 +2176,9 @@ impl App {
     }
 
     /// The one place a scheduled check is asked for, once per logic pass at
-    /// `now`. The schedule counts every pass, the setting on or off, so time
+    /// `now`, from that pass's read ([`App::read_updates`]): an ask made
+    /// here shows `Checking` from the next pass, which the check's wake
+    /// asks for at once. The schedule counts every pass, the setting on or off, so time
     /// spent off counts and an overdue check is asked in the first pass
     /// after the setting is turned on (as Sparkle and WinSparkle do; ADR-0029).
     /// A check that ended while the day's check is due takes it, whoever
@@ -2039,11 +2195,11 @@ impl App {
                 wall: now.1.duration_since(before.1).unwrap_or_default(),
             },
         };
-        let (_, finished) = (self.updates.snapshot)();
+        let finished = self.seen.1;
         let ended = finished != self.finished_seen;
         self.finished_seen = finished;
         let on = self.auto_on();
-        let passed = matches!((self.updates.verdict)(), SelfVerdict::Passed { .. });
+        let passed = matches!(self.verdict_seen, SelfVerdict::Passed { .. });
         let Some(schedule) = self.schedule.as_mut() else {
             return;
         };
@@ -2648,6 +2804,10 @@ impl App {
     fn on_logic(&mut self, ctx: &egui::Context, now: Instant) {
         // First, so "alive, then not shown" is the order within a pass.
         self.keeper.alive(now);
+        self.read_updates();
+        if self.install_follows {
+            self.pass_install();
+        }
         let (reported, close_requested, focused) = ctx.input(|input| {
             let viewport = input.viewport();
             (
@@ -3747,8 +3907,8 @@ impl App {
         dropped
     }
 
-    /// The update row for this pass of 버전, from one read of the seam's
-    /// snapshot: the look of this run's last check, whatever visit it came
+    /// The update row for this pass of 버전, from the logic pass's read of
+    /// the check: the look of this run's last check, whatever visit it came
     /// in, and whether its result node is live. `None` (no row) off 버전
     /// and while the state is [`UpdateState::Unavailable`], which never
     /// changes once the handle is built.
@@ -3758,7 +3918,7 @@ impl App {
         if self.screen != Screen::Version {
             return None;
         }
-        let (state, finished) = (self.updates.snapshot)();
+        let (state, finished) = (self.seen.0.clone(), self.seen.1);
         let look = match state {
             UpdateState::Unavailable => return None,
             UpdateState::Idle => UpdateLook::Idle,
@@ -3834,7 +3994,7 @@ impl App {
         if !self.auto_on() {
             return UpdateNote::Pressed;
         }
-        match (self.updates.verdict)() {
+        match self.verdict_seen {
             SelfVerdict::Passed { .. } | SelfVerdict::Pending => UpdateNote::Automatic,
             SelfVerdict::Off(_) => UpdateNote::NotByItself,
         }

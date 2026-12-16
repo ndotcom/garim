@@ -938,7 +938,7 @@ fn the_window_installs_the_theme_its_parts_carry() {
             access: CameraAccess::granted(),
             driver: DriverSetupSeam::not_applicable(),
             updates: UpdateSeam::unavailable(),
-            install_shown: InstallShown::Nothing,
+            install_shown: None,
             restart: RestartSeam::never(),
             event_loop_hook: None,
         };
@@ -13338,6 +13338,10 @@ struct ScriptedUpdates {
     wake: Rc<RefCell<Option<Wake>>>,
     offered: Rc<Cell<bool>>,
     verdict: Rc<RefCell<SelfVerdict>>,
+    /// How many times the window read the check's state, and the verdict.
+    reads: Rc<Cell<(usize, usize)>>,
+    /// What the last verified check found, read with the state.
+    found: Rc<RefCell<Option<crate::updater::Found>>>,
 }
 
 impl ScriptedUpdates {
@@ -13349,20 +13353,45 @@ impl ScriptedUpdates {
             wake: Rc::default(),
             offered: Rc::new(Cell::new(true)),
             verdict: Rc::default(),
+            reads: Rc::default(),
+            found: Rc::default(),
         }
     }
 
     /// The window's seam over this script.
     fn seam(&self) -> UpdateSeam {
         let script = self.clone();
-        let (now, wake) = (Rc::clone(&self.run), Rc::clone(&self.wake));
-        let verdict = Rc::clone(&self.verdict);
+        let (now, wake, found) = (
+            Rc::clone(&self.run),
+            Rc::clone(&self.wake),
+            Rc::clone(&self.found),
+        );
+        let (verdict, reads, verdict_reads) = (
+            Rc::clone(&self.verdict),
+            Rc::clone(&self.reads),
+            Rc::clone(&self.reads),
+        );
         UpdateSeam {
-            snapshot: Box::new(move || now.borrow().clone()),
+            snapshot: Box::new(move || {
+                let (state, verdicts) = reads.get();
+                reads.set((state + 1, verdicts));
+                let (state, finished) = now.borrow().clone();
+                (state, finished, found.borrow().clone())
+            }),
             ask_update: Box::new(move |trigger, setting_on| script.answer(trigger, setting_on)),
-            verdict: Box::new(move || verdict.borrow().clone()),
+            verdict: Box::new(move || {
+                let (state, verdicts) = verdict_reads.get();
+                verdict_reads.set((state, verdicts + 1));
+                verdict.borrow().clone()
+            }),
             set_wake: Box::new(move |given| *wake.borrow_mut() = Some(given)),
         }
+    }
+
+    /// How many times the window read the check's state and the verdict
+    /// since the last call.
+    fn take_reads(&self) -> (usize, usize) {
+        self.reads.replace((0, 0))
     }
 
     /// Records the ask and answers it as the handle would.
@@ -13422,6 +13451,22 @@ impl ScriptedUpdates {
         let mut run = self.run.borrow_mut();
         run.0 = state;
         run.1 += 1;
+    }
+
+    /// A verified check ends with a newer version: `found` is kept with it,
+    /// as the handle keeps it.
+    fn find(&self, found: crate::updater::Found) {
+        self.finish(UpdateState::Newer {
+            version: found.version,
+            released: found.released.clone(),
+        });
+        *self.found.borrow_mut() = Some(found);
+    }
+
+    /// A verified check ends up to date: what was found is cleared.
+    fn up_to_date(&self) {
+        self.finish(UpdateState::UpToDate);
+        *self.found.borrow_mut() = None;
     }
 
     /// How many times the window asked.
@@ -14804,17 +14849,17 @@ fn the_answering_seam_answers_only_after_it_is_asked() {
         (seam.set_wake)(Arc::new(move || {
             count.fetch_add(1, Ordering::SeqCst);
         }));
-        assert_eq!((seam.snapshot)(), (UpdateState::Idle, 0));
+        assert_eq!((seam.snapshot)(), (UpdateState::Idle, 0, None));
         let before = woken.load(Ordering::SeqCst);
         (seam.ask_update)(Trigger::Press, true);
-        assert_eq!((seam.snapshot)(), (answer, 1));
+        assert_eq!((seam.snapshot)(), (answer, 1, None));
         assert_eq!(woken.load(Ordering::SeqCst), before + 1);
     }
     // An answer of `Checking` is not a check that ended: it does not count.
     let checking = UpdateSeam::answering(UpdateState::Checking);
-    assert_eq!((checking.snapshot)(), (UpdateState::Checking, 0));
+    assert_eq!((checking.snapshot)(), (UpdateState::Checking, 0, None));
     (checking.ask_update)(Trigger::Press, true);
-    assert_eq!((checking.snapshot)(), (UpdateState::Checking, 0));
+    assert_eq!((checking.snapshot)(), (UpdateState::Checking, 0, None));
 }
 
 /// The examples' newer answer parses its version and takes the date as
@@ -14822,9 +14867,9 @@ fn the_answering_seam_answers_only_after_it_is_asked() {
 #[test]
 fn the_answering_newer_seam_answers_the_parsed_version_after_it_is_asked() {
     let seam = UpdateSeam::answering_newer("0.2.0", "2026-12-31").expect("a seam");
-    assert_eq!((seam.snapshot)(), (UpdateState::Idle, 0));
+    assert_eq!((seam.snapshot)(), (UpdateState::Idle, 0, None));
     (seam.ask_update)(Trigger::Press, true);
-    assert_eq!((seam.snapshot)(), (newer(), 1));
+    assert_eq!((seam.snapshot)(), (newer(), 1, None));
     for refused in ["0.2", "v0.2.0", "", "0.02.0"] {
         assert!(
             UpdateSeam::answering_newer(refused, "2026-12-31").is_none(),
@@ -14851,6 +14896,17 @@ fn run_gives_the_window_its_update_seam_and_the_wake() {
         assert!(made < taken, "{body}");
         assert_eq!(body.matches("take_updates(").count(), 1, "{body}");
         assert!(!body.contains("app.updates="), "{body}");
+        // A planted install state is shown as given; with none the window
+        // follows the checks, set where the parts' state was installed.
+        let install = body
+            .find(
+                "matchparts.install_shown{Some(state)=>app.set_install_shown(state),\
+                 None=>app.install_follows=true,}",
+            )
+            .expect(body);
+        assert!(taken < install, "{body}");
+        assert_eq!(body.matches("install_follows").count(), 1, "{body}");
+        assert_eq!(body.matches("set_install_shown(").count(), 1, "{body}");
         let main = compact_outside_tests(&with(include_str!("../../main.rs")));
         let start = main.find("fnopen_window(").expect("open_window");
         let made = main[start..].find(
@@ -14916,8 +14972,10 @@ impl Clocks {
     }
 }
 
-/// One logic pass's schedule at `now`, as `logic` makes it.
+/// One logic pass's schedule at `now`, as `logic` makes it: after the
+/// pass's one read of the check.
 fn schedule_at(app: &mut App, now: (Instant, SystemTime)) {
+    app.read_updates();
     app.pass_schedule(now);
 }
 
@@ -14953,6 +15011,35 @@ fn scheduled(system: System, on: bool) -> (App, ScriptedUpdates, Clocks) {
     let clocks = Clocks::new();
     schedule_at(&mut app, clocks.now);
     (app, script, clocks)
+}
+
+/// One pass at `now` as eframe drives a shown window's: `logic` (the
+/// app's logic, then the schedule) and then `ui`.
+fn eframe_pass(ctx: &egui::Context, app: &mut App, now: (Instant, SystemTime)) {
+    frame(ctx, Vec::new(), |ui| {
+        app.on_logic(ui.ctx(), now.0);
+        app.pass_schedule(now);
+        app.on_ui(ui, now);
+    });
+}
+
+/// A shown pass on 버전 with the setting on, where the schedule, the row
+/// and its note all want the check's state and the verdict, reads each
+/// once. A hidden pass (the logic alone) reads each once too: that half
+/// pins only that the count does not grow there.
+#[test]
+fn a_pass_reads_the_check_once_and_the_verdict_once() {
+    let ctx = themed();
+    let (mut app, script, clocks) = scheduled(System::Macos, true);
+    app.set_screen(&ctx, Screen::Version);
+    script.take_reads();
+    eframe_pass(&ctx, &mut app, clocks.now);
+    assert_eq!(script.take_reads(), (1, 1), "a shown pass");
+    let _ = ctx.run_logic(&input(Some(false), false, Vec::new()), |ctx| {
+        app.on_logic(ctx, clocks.now.0);
+        app.pass_schedule(clocks.now);
+    });
+    assert_eq!(script.take_reads(), (1, 1), "a hidden pass");
 }
 
 /// From the first check, taken at 30 s, to the second at the fraction 0.5
@@ -15271,7 +15358,7 @@ fn the_scripted_seams_refuse_the_schedule() {
                 Answer::Refused
             );
         }
-        assert_eq!((seam.snapshot)(), (UpdateState::Idle, 0));
+        assert_eq!((seam.snapshot)(), (UpdateState::Idle, 0, None));
         assert_eq!(woken.load(Ordering::SeqCst), 0);
         assert_eq!((seam.verdict)(), SelfVerdict::Pending);
         assert_eq!((seam.ask_update)(Trigger::Press, true), Answer::Started);
@@ -23649,4 +23736,390 @@ fn a_stored_own_with_no_copy_shows_missing() {
         facts.and_then(|facts| facts.own_note),
         Some(OwnNote::Missing)
     );
+}
+
+// What 버전 shows of a found version's install (ADR-0029), computed from
+// the checks.
+
+thread_local! {
+    /// How many times this test's app started the place's read.
+    static PLACE_SPAWNS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many times the place's read was started since the last call.
+fn take_place_spawns() -> usize {
+    PLACE_SPAWNS.with(|spawns| spawns.replace(0))
+}
+
+/// Starts the place's read on the calling thread, counted.
+fn place_inline(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    PLACE_SPAWNS.with(|spawns| spawns.set(spawns.get() + 1));
+    job();
+    Ok(())
+}
+
+/// A place's read whose thread cannot be started, counted.
+fn place_no_thread(_job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    PLACE_SPAWNS.with(|spawns| spawns.set(spawns.get() + 1));
+    Err(io::Error::other("no thread"))
+}
+
+/// In Applications with the update directory on another volume: the one
+/// place that names a reason.
+fn other_volume() -> Place {
+    Place {
+        in_applications: true,
+        same_volume: Some(false),
+        writable: false,
+    }
+}
+
+/// A verified find of `text`, with a file for this Mac or with none.
+fn found(text: &str, file: bool) -> crate::updater::Found {
+    crate::updater::Found::scripted(Version::parse(text).expect("a version"), file)
+}
+
+fn cannot_change(text: &str) -> InstallShown {
+    InstallShown::NotHere(
+        InstallNotHere::CannotChange,
+        Version::parse(text).expect("a version"),
+    )
+}
+
+/// An app on macOS that follows the checks, as `run` sets it for the
+/// product, on `host`, over a scripted check whose verdict is `verdict`;
+/// its place read on the calling thread as `place`, and its spawns
+/// counted from zero.
+fn following(
+    host: Host,
+    verdict: SelfVerdict,
+    place: Option<Place>,
+) -> (egui::Context, App, ScriptedUpdates) {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.host = host;
+    app.install_follows = true;
+    app.place_spawn = place_inline;
+    app.read_place = Arc::new(move || place);
+    let script = ScriptedUpdates::new(UpdateState::Idle);
+    script.set_verdict(verdict);
+    app.take_updates(script.seam(), Arc::new(|| {}));
+    take_place_spawns();
+    (ctx, app, script)
+}
+
+/// `count` logic passes of a shown window.
+fn logic_shown(ctx: &egui::Context, app: &mut App, count: usize) {
+    for _ in 0..count {
+        logic(ctx, app, Some(true), false);
+    }
+}
+
+/// A wake that counts its calls, and the count.
+fn counting_wake() -> (Wake, Arc<AtomicU64>) {
+    let woken = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&woken);
+    let wake: Wake = Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    (wake, woken)
+}
+
+#[test]
+fn the_host_for_updates_follows_the_system_and_the_build() {
+    assert_eq!(app(System::Windows).host, Host::Other);
+    assert_eq!(app(System::Linux).host, Host::Other);
+    let mac = if platform::update_offered(System::Macos) {
+        Host::MacOffered
+    } else {
+        Host::MacNotOffered
+    };
+    assert_eq!(app(System::Macos).host, mac);
+}
+
+/// A state a development build plants is shown as given: the checks never
+/// replace it and no place is read for it. Following the checks, the same
+/// app names the reason.
+#[test]
+fn the_install_state_follows_the_checks_only_when_it_is_not_planted() {
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    app.install_follows = false;
+    let planted = InstallShown::Offered(newer_version());
+    app.set_install_shown(planted);
+    script.find(found("0.2.0", true));
+    logic_shown(&ctx, &mut app, 3);
+    assert_eq!(app.install_shown, planted);
+    assert_eq!(take_place_spawns(), 0);
+    app.install_follows = true;
+    logic_shown(&ctx, &mut app, 2);
+    assert_eq!(app.install_shown, cannot_change("0.2.0"));
+}
+
+#[test]
+fn the_place_is_read_once_the_check_at_start_passes_before_any_find() {
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, SelfVerdict::Pending, Some(other_volume()));
+    logic_shown(&ctx, &mut app, 3);
+    assert_eq!(
+        take_place_spawns(),
+        0,
+        "while the check at start is pending"
+    );
+    script.set_verdict(passed_verdict());
+    logic_shown(&ctx, &mut app, 1);
+    assert!(matches!(app.place, PlaceRead::Reading(_)));
+    logic_shown(&ctx, &mut app, 1);
+    assert!(matches!(app.place, PlaceRead::Read(place) if place == other_volume()));
+    logic_shown(&ctx, &mut app, 3);
+    assert_eq!(take_place_spawns(), 1);
+    assert_eq!(
+        app.install_shown,
+        InstallShown::Nothing,
+        "nothing found yet"
+    );
+    let others = [
+        (Host::MacNotOffered, passed_verdict()),
+        (Host::Other, passed_verdict()),
+        (Host::MacOffered, SelfVerdict::Off(SelfOff::Bundle(-67062))),
+    ];
+    for (host, verdict) in others {
+        let (ctx, mut app, _script) = following(host, verdict, Some(other_volume()));
+        logic_shown(&ctx, &mut app, 3);
+        assert_eq!(take_place_spawns(), 0, "{host:?}");
+    }
+}
+
+#[test]
+fn a_mac_that_is_not_offered_updates_names_not_this_mac_and_reads_no_place() {
+    let (ctx, mut app, script) = following(
+        Host::MacNotOffered,
+        SelfVerdict::Pending,
+        Some(other_volume()),
+    );
+    script.find(found("0.2.0", true));
+    logic_shown(&ctx, &mut app, 1);
+    assert_eq!(
+        app.install_shown,
+        InstallShown::NotHere(InstallNotHere::NotThisMac, newer_version())
+    );
+    script.set_verdict(passed_verdict());
+    logic_shown(&ctx, &mut app, 3);
+    assert_eq!(take_place_spawns(), 0);
+}
+
+/// With the place read before the find, one pass shows "newer" and its
+/// reason together, so the line changes once.
+#[test]
+fn a_found_version_with_the_place_already_read_names_its_reason_in_the_same_pass_as_newer() {
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    logic_shown(&ctx, &mut app, 2);
+    app.set_screen(&ctx, Screen::Version);
+    pass_of(&ctx, &mut app);
+    let changes = app.install_changes;
+    script.find(found("0.2.0", true));
+    let tree = pass_of(&ctx, &mut app);
+    // The drawn pass itself holds the reason's line: a state computed
+    // after the row was built would show it only on the next pass.
+    let line = install_text(&app, cannot_change("0.2.0"), app.update_note());
+    one_line(&tree, &line);
+    assert!(matches!(
+        app.update_look().map(|row| row.look),
+        Some(UpdateLook::Newer { .. })
+    ));
+    assert_eq!(app.install_shown, cannot_change("0.2.0"));
+    assert_eq!(app.install_changes, changes + 1);
+}
+
+#[test]
+fn the_place_arriving_wakes_the_window() {
+    let (ctx, mut app, _script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    let (wake, woken) = counting_wake();
+    app.pick_wake = wake;
+    app.place_spawn = joinable;
+    logic_shown(&ctx, &mut app, 1);
+    assert!(!join_readers(), "the reader does not panic");
+    assert_eq!(woken.load(Ordering::SeqCst), 1);
+    logic_shown(&ctx, &mut app, 1);
+    assert!(matches!(app.place, PlaceRead::Read(place) if place == other_volume()));
+}
+
+#[test]
+fn a_reader_that_panics_ends_unread_after_one_woken_pass() {
+    let (ctx, mut app, _script) = following(Host::MacOffered, passed_verdict(), None);
+    let (wake, woken) = counting_wake();
+    app.pick_wake = wake;
+    app.place_spawn = joinable;
+    app.read_place = Arc::new(|| panic!("the place's reader panics"));
+    logic_shown(&ctx, &mut app, 1);
+    assert!(join_readers(), "the reader panicked");
+    assert_eq!(woken.load(Ordering::SeqCst), 1);
+    logic_shown(&ctx, &mut app, 1);
+    assert!(matches!(app.place, PlaceRead::Unread));
+}
+
+/// At the wake the channel is already closed, for a reader that answers
+/// and for one that panics: the woken pass never waits on an open channel
+/// that nothing will fill.
+#[test]
+fn the_place_job_closes_the_channel_before_it_wakes() {
+    type Read = Arc<dyn Fn() -> Option<Place> + Send + Sync>;
+    let answers: Read = Arc::new(|| Some(other_volume()));
+    let panics: Read = Arc::new(|| panic!("the place's reader panics"));
+    for read in [answers, panics] {
+        let (sender, receiver) = mpsc::channel();
+        let receiver = Arc::new(Mutex::new(receiver));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (looked, kept) = (Arc::clone(&receiver), Arc::clone(&seen));
+        let wake: Wake = Arc::new(move || {
+            let receiver = looked.lock().expect("the receiver");
+            let last = loop {
+                if let Err(error) = receiver.try_recv() {
+                    break error;
+                }
+            };
+            kept.lock().expect("the list").push(last);
+        });
+        let job = std::thread::spawn(move || place_job(read, sender, wake));
+        let _ = job.join();
+        assert_eq!(
+            *seen.lock().expect("the list"),
+            [mpsc::TryRecvError::Disconnected]
+        );
+    }
+}
+
+/// A failed check, or one in flight, leaves what was found, so the reason
+/// stays under those looks.
+#[test]
+fn a_check_that_fails_or_runs_after_a_find_keeps_the_reason() {
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    script.find(found("0.2.0", true));
+    logic_shown(&ctx, &mut app, 2);
+    assert_eq!(app.install_shown, cannot_change("0.2.0"));
+    script.set(UpdateState::Checking);
+    logic_shown(&ctx, &mut app, 1);
+    assert_eq!(app.install_shown, cannot_change("0.2.0"), "checking");
+    script.finish(UpdateState::Failed(FailureKind::Timeout));
+    logic_shown(&ctx, &mut app, 1);
+    assert_eq!(app.install_shown, cannot_change("0.2.0"), "failed");
+}
+
+#[test]
+fn a_failed_spawn_never_names_a_place_reason() {
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    app.place_spawn = place_no_thread;
+    script.find(found("0.2.0", true));
+    logic_shown(&ctx, &mut app, 4);
+    assert_eq!(app.install_shown, InstallShown::Nothing);
+    assert!(matches!(app.place, PlaceRead::Unread));
+    assert_eq!(take_place_spawns(), 1, "not asked again");
+}
+
+#[test]
+fn a_reader_that_answers_nothing_never_names_a_place_reason() {
+    let (ctx, mut app, script) = following(Host::MacOffered, passed_verdict(), None);
+    script.find(found("0.2.0", true));
+    logic_shown(&ctx, &mut app, 4);
+    assert_eq!(app.install_shown, InstallShown::Nothing);
+    assert!(matches!(app.place, PlaceRead::Unread));
+    assert_eq!(take_place_spawns(), 1, "not asked again");
+}
+
+#[test]
+fn the_install_state_changes_while_hidden() {
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    for _ in 0..2 {
+        logic(&ctx, &mut app, Some(false), false);
+    }
+    script.find(found("0.2.0", true));
+    logic(&ctx, &mut app, Some(false), false);
+    assert_eq!(app.install_shown, cannot_change("0.2.0"));
+}
+
+#[test]
+fn up_to_date_clears_a_standing_reason() {
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    script.find(found("0.2.0", true));
+    logic_shown(&ctx, &mut app, 2);
+    assert_eq!(app.install_shown, cannot_change("0.2.0"));
+    script.up_to_date();
+    logic_shown(&ctx, &mut app, 1);
+    assert_eq!(app.install_shown, InstallShown::Nothing);
+}
+
+#[test]
+fn a_newer_find_replaces_the_version_of_a_standing_reason() {
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    script.find(found("0.2.0", true));
+    logic_shown(&ctx, &mut app, 2);
+    assert_eq!(app.install_shown, cannot_change("0.2.0"));
+    script.find(found("0.3.0", true));
+    logic_shown(&ctx, &mut app, 1);
+    assert_eq!(app.install_shown, cannot_change("0.3.0"));
+}
+
+/// The line says the kind as a fixed word, once per found version, and
+/// never the version.
+#[test]
+fn a_missing_file_is_logged_once_for_each_version() {
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    let text = traced(|| {
+        script.find(found("0.2.0", false));
+        logic_shown(&ctx, &mut app, 3);
+        script.find(found("0.3.0", false));
+        logic_shown(&ctx, &mut app, 3);
+    });
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("the newer version has no file this Mac can install"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    for line in lines {
+        assert!(line.contains("kind=\"none\""), "{line}");
+        assert!(!line.contains("0.2") && !line.contains("0.3"), "{line}");
+    }
+    assert_eq!(app.install_shown, InstallShown::Nothing);
+}
+
+/// How many lines of `text` say that a found version has no file.
+fn missing_file_lines(text: &str) -> usize {
+    text.lines()
+        .filter(|line| line.contains("the newer version has no file this Mac can install"))
+        .count()
+}
+
+/// "Once" is once per run of the same found version: a version found
+/// again after another one is logged again.
+#[test]
+fn a_missing_file_is_logged_again_when_another_version_came_between() {
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    let text = traced(|| {
+        for version in ["0.2.0", "0.3.0", "0.2.0"] {
+            script.find(found(version, false));
+            logic_shown(&ctx, &mut app, 2);
+        }
+    });
+    assert_eq!(missing_file_lines(&text), 3, "{text}");
+}
+
+#[test]
+fn a_missing_file_is_not_logged_where_updates_are_not_offered() {
+    for host in [Host::MacNotOffered, Host::Other] {
+        let (ctx, mut app, script) = following(host, passed_verdict(), Some(other_volume()));
+        let text = traced(|| {
+            script.find(found("0.2.0", false));
+            logic_shown(&ctx, &mut app, 3);
+        });
+        assert_eq!(missing_file_lines(&text), 0, "{host:?}: {text}");
+    }
 }

@@ -41,6 +41,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use crate::updater::Place;
 use crate::window::tray::TrayHandle;
 
 mod coreml_cache;
@@ -1497,8 +1498,8 @@ pub(crate) fn in_applications(exe: &Path) -> bool {
 /// every system but Unix.
 #[cfg(unix)]
 #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS reads the install place")
 )]
 pub(crate) fn same_volume(a: &Path, b: &Path) -> Option<bool> {
     use std::os::unix::fs::MetadataExt as _;
@@ -1584,21 +1585,52 @@ fn place_for(
 
 /// `path` or its nearest ancestor that exists; `None` when none does.
 #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS reads the install place")
 )]
 fn nearest_existing(path: &Path) -> Option<&Path> {
     path.ancestors()
         .find(|ancestor| !ancestor.as_os_str().is_empty() && ancestor.exists())
 }
 
+/// Where this copy is installed, for the update: read from the file system
+/// (the executable's canonical path, which resolves each of its
+/// components; `exists()` of the update directory and of each ancestor up
+/// to the first that exists; the device numbers of that ancestor and of
+/// the installed bundle, two stats with links followed). Nothing is
+/// opened, created or changed, and the system is NOT asked whether the
+/// bundle may be written: `writable` is `false` here, not asked, because
+/// what that question does and answers in the signed host is not known.
+/// `None` on every system but macOS, and when the executable or the cache
+/// directory is not known. Logs the two answers once, as booleans. Call it
+/// off the main thread.
+pub(crate) fn place_of_this_copy() -> Option<Place> {
+    #[cfg(target_os = "macos")]
+    {
+        let exe = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .ok()?;
+        let dir = update_dir::update_dir()?;
+        let place = Place {
+            in_applications: in_applications(&exe),
+            same_volume: nearest_existing(&dir)
+                .and_then(|near| same_volume(Path::new(INSTALLED_BUNDLE), near)),
+            writable: false,
+        };
+        tracing::info!(
+            in_applications = place.in_applications,
+            same_volume = ?place.same_volume,
+            "the install place was read"
+        );
+        Some(place)
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 /// Whether, on `system`, this build may install an update itself: macOS
 /// on Apple silicon (ADR-0029). An x86-64 build, under Rosetta too, is
 /// not offered.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
-)]
 pub(crate) fn update_offered(system: System) -> bool {
     auto_update(system) && cfg!(target_arch = "aarch64")
 }

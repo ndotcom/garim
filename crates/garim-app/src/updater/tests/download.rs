@@ -645,7 +645,12 @@ fn a_rename_that_fails_removes_the_part() {
 /// function there that takes a marker, `event_loop_hook`, is pinned by a
 /// test of its own. The sweep of the update directory is called at a start
 /// through `clear_update_leftovers`, defined there too; that one call is
-/// pinned by `the_leftovers_are_cleared_from_one_place`.
+/// pinned by `the_leftovers_are_cleared_from_one_place`. What 버전 shows
+/// of a found version reaches the conditions only through the re-export of
+/// `Host`, `Place` and `shown` in `updater/mod.rs`, and the place only
+/// through `platform::place_of_this_copy`; the scan still guards the
+/// download, the unpack, the bundle check, the swap, the launch, `Install`
+/// and `standing`.
 #[test]
 fn nothing_in_the_product_calls_the_updates_install_parts() {
     let files = product_files();
@@ -699,14 +704,52 @@ fn the_leftovers_are_cleared_from_one_place() {
     );
 }
 
-/// The code lines of `files` (path, text) that name the sweep's entry, as
+/// The place's reader, spelled in two pieces so this file's text does not
+/// hold it whole.
+const PLACE_ENTRY: &str = concat!("place_of_", "this_copy");
+
+/// The place of this copy is read from one place: its definition in
+/// `platform/mod.rs` and the one line of the window that names it, as the
+/// default of the window's reader. The bare name is matched, so a second
+/// use written in another file is caught, a renaming import among them,
+/// and one in a test file is not counted.
+#[test]
+fn the_place_of_this_copy_is_read_from_one_place() {
+    let expected = [
+        format!("platform/mod.rs: pub(crate) fn {PLACE_ENTRY}() -> Option<Place> {{"),
+        format!("window/app.rs: read_place: Arc::new(platform::{PLACE_ENTRY}),"),
+    ];
+    let mut files = product_files();
+    assert_eq!(lines_naming(&files, &[PLACE_ENTRY]), expected);
+    let planted = format!("fn f() {{\n    let place = crate::platform::{PLACE_ENTRY}();\n}}\n");
+    let renamed = format!("use crate::platform::{{{PLACE_ENTRY} as read}};\n");
+    files.push(("start.rs".to_owned(), planted.replace('\n', "\r\n")));
+    files.push(("pipeline/segment.rs".to_owned(), renamed));
+    files.push(("window/app/tests.rs".to_owned(), planted));
+    let found = lines_naming(&files, &[PLACE_ENTRY]);
+    assert_eq!(
+        found[2..],
+        [
+            format!("start.rs: let place = crate::platform::{PLACE_ENTRY}();"),
+            format!("pipeline/segment.rs: use crate::platform::{{{PLACE_ENTRY} as read}};"),
+        ],
+        "{found:?}"
+    );
+}
+
+/// [`lines_naming`] for the sweep's entry.
+fn leftover_clearers(files: &[(String, String)]) -> Vec<String> {
+    lines_naming(files, &[CLEAR_ENTRY])
+}
+
+/// The code lines of `files` (path, text) that hold any of `names`, as
 /// `path: line`, trimmed. Skipped: paths with a `tests` component or named
 /// `tests.rs`, comment lines, and the rest of a file from a line
 /// `#[cfg(test)]` followed by the line `mod tests {` (or `pub(crate) mod
 /// tests {`, the form `instance.rs` and two files of `examples/` use). A
 /// test-only declaration such as `mod helper;` does not end the reading:
 /// product code may follow it.
-fn leftover_clearers(files: &[(String, String)]) -> Vec<String> {
+fn lines_naming(files: &[(String, String)], names: &[&str]) -> Vec<String> {
     let mut found = Vec::new();
     for (name, text) in files {
         let in_tests = name
@@ -726,7 +769,8 @@ fn leftover_clearers(files: &[(String, String)]) -> Vec<String> {
                 break;
             }
             let trimmed = line.trim();
-            if !trimmed.starts_with("//") && trimmed.contains(CLEAR_ENTRY) {
+            let named = names.iter().any(|name| trimmed.contains(name));
+            if !trimmed.starts_with("//") && named {
                 found.push(format!("{name}: {trimmed}"));
             }
         }
@@ -744,6 +788,7 @@ fn the_scan_sees_a_caller() {
     let seam = format!(
         "mod fetch;\nmod download;\n\
          pub(crate) use manifest::is_file_name as is_update_file_name;\n\
+         pub(crate) use conditions::{{Host, Place, shown as state_shown}};\n\
          pub(crate) trait GetBody {{\n{open}\n}}\n\
          pub(crate) struct Opened {{\n    pub(crate) body: Box<dyn io::Read>,\n}}\n\
          fn after() -> Opened {{}}\n\
@@ -751,6 +796,8 @@ fn the_scan_sees_a_caller() {
     );
     let opens_a_file = "fn read() {\n    let file = options.open(path)?;\n}\n";
     let place = "fn b() {\n    let place = crate::platform::install_place(&exe, &dir);\n}\n";
+    // A constant of the build that reads nothing: the window names it.
+    let offered = "fn ba() {\n    let offered = platform::update_offered(desktop.system);\n}\n";
     let taken = "fn c() {\n    let (count, at) = keeper.readers_taken();\n}\n";
     let defined =
         "    pub fn readers_taken(&self) -> (ReaderCount, Option<Instant>) {\n        x\n    }\n";
@@ -820,6 +867,7 @@ fn the_scan_sees_a_caller() {
         ("settings.rs", call.to_owned()),
         ("settings.rs", opens_a_file.to_owned()),
         ("window/app.rs", place.to_owned()),
+        ("window/app.rs", offered.to_owned()),
         ("window/app.rs", taken.to_owned()),
         ("keeper.rs", defined.to_owned()),
         ("start.rs", swept.to_owned()),
@@ -984,7 +1032,8 @@ fn rust_files(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
 /// only define a name (`calling_lines`), and the rest of a file from a
 /// line `#[cfg(test)]` followed by `mod tests {`. In `updater/mod.rs` the
 /// declarations are allowed: the line `mod download;`, the re-export of
-/// the signed name's rule as `is_update_file_name`, and the blocks of
+/// the signed name's rule as `is_update_file_name`, the re-export of
+/// `Host`, `Place` and `shown` from `conditions`, and the blocks of
 /// `trait GetBody` and `struct Opened` to their closing `}`. In
 /// `platform/coreml_cache.rs` a line's calls of `super::make_private_dir(`
 /// and `super::update_dir::remove_tree(` are allowed and nothing else of
@@ -1048,7 +1097,7 @@ fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
     // before `::`, never alone: the system's `isWritableFileAtPath` holds
     // it. The crate's own `install` module (ADR-0019) is why the sequence
     // is matched as `updater::install`, not `install::`.
-    const NAMES: [&str; 55] = [
+    const NAMES: [&str; 54] = [
         "download::",
         "GetBody",
         "Opened",
@@ -1063,7 +1112,6 @@ fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
         "user_may_write",
         "same_volume",
         "in_applications",
-        "update_offered",
         "readers_taken",
         "update_dir(",
         "update_dir::",
@@ -1130,7 +1178,8 @@ fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
         }
         if seam
             && (trimmed.contains("mod download;")
-                || trimmed == "pub(crate) use manifest::is_file_name as is_update_file_name;")
+                || trimmed == "pub(crate) use manifest::is_file_name as is_update_file_name;"
+                || trimmed == "pub(crate) use conditions::{Host, Place, shown as state_shown};")
         {
             continue;
         }

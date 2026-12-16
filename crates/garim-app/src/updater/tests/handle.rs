@@ -1078,6 +1078,26 @@ fn a_newer_version_without_a_file_replaces_one_with_a_file() {
     assert_eq!(handle.found().2, Some(found("0.3.0", Ok(Payload::None))));
 }
 
+/// The kind of a missing file is a fixed word, never the table's text.
+#[test]
+fn no_file_gives_a_fixed_word_for_each_kind() {
+    assert_eq!(found("0.2.0", a_file("a.zip")).no_file(), None);
+    assert_eq!(found("0.2.0", Ok(Payload::None)).no_file(), Some("none"));
+    assert_eq!(
+        found("0.2.0", Ok(Payload::TooLarge)).no_file(),
+        Some("too large")
+    );
+    for error in [
+        PayloadError::NotToml,
+        PayloadError::NotATable,
+        PayloadError::File,
+        PayloadError::Size,
+        PayloadError::Sha256,
+    ] {
+        assert_eq!(found("0.2.0", Err(error)).no_file(), Some("malformed"));
+    }
+}
+
 /// What a check of the signed fixture from 0.1.0 keeps: 0.1.1 with no file.
 fn the_fixtures_find() -> Found {
     found("0.1.1", Ok(Payload::None))
