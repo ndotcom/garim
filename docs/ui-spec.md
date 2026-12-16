@@ -1528,6 +1528,48 @@ fixed value as the camera select's guard in 7.)
   already there when the screen is opened is part of the page and is not
   announced; one that arrives while it is open is announced politely.
   No "last checked" time is kept or shown. While no update key is compiled in, none of this is drawn.
+- **What the line shows of an install (ADR-0029, sections 7 and 8 and
+  the amendment of 2026-12-15; entered by the coordinator on
+  2026-12-16; every sentence below is a draft for the maintainer's
+  wording pass, ids `about-install-*`).** The same ONE line, and one
+  announcement, also carries an install's state. What it shows, the
+  first rule that applies: (1) while a new version is being fetched or
+  installed, that state's line, and a check that runs meanwhile does
+  not replace it; (2) while a check runs, the checking line; (3) a
+  standing install state's line; (4) otherwise the check's result as
+  above. Under the line, on a row of its own at the trailing end, one
+  button 지금 설치 ("Install now") for the two states that can be
+  pressed; 지금 확인 is disabled while a check runs and while a version
+  is fetched or installed. Nothing of this is reachable in the product
+  until the slice that connects the install (G9). The lines, each
+  ending in the version after a colon where the sentence would need a
+  particle on it:
+  - Not possible here, no button: "새 버전이 나왔어요: <x.y.z>. 이
+    Mac에서는 가림이 설치할 수 없어요."; "… 응용 프로그램 폴더에 있을
+    때만 설치할 수 있어요."; "… Garim Camera를 켜면 설치할 수 있어요."
+    (no install button without a switched-on camera extension, also for
+    a press); "… 이 위치의 가림은 바꿀 수 없어요."; "… 이 가림은 새
+    버전을 설치할 수 없어요.".
+  - Offered, with the button (automatic update off, the extension
+    switched on): "새 버전이 나왔어요: <x.y.z>. 지금 설치를 누르면
+    받아서 설치해요.".
+  - Fetching: "새 버전을 받고 있어요: <x.y.z>".
+  - Ready: with automatic update on, no button, "새 버전을 받았어요:
+    <x.y.z>. 가림 창을 닫아 두고 카메라를 쓰는 앱이 없으면 가림이
+    설치를 시도해요."; otherwise with the button, "… 지금 설치를 누르면
+    설치해요."; after a press refused because an app is using the
+    camera, "… 카메라를 쓰는 앱이 있어서 지금은 설치할 수 없어요.".
+  - Installing: "설치하고 있어요: <x.y.z>".
+  - Not installed: "설치하지 못했어요: <x.y.z>. 가림을 다시 시작하면
+    가림이 다시 시도해요." (automatic), "… 가림을 다시 시작한 뒤에 다시
+    설치할 수 있어요.", or, with the releases row, "… 릴리스 페이지에서
+    받아 주세요.".
+  - Not fetched: "새 버전을 받지 못했어요: <x.y.z>. 나중에 가림이 다시
+    시도해요.", or, with the releases row, "… 릴리스 페이지에서 받아
+    주세요.".
+  The release's date is left out of these lines. A pressed check that
+  fails under a standing install state leaves that state's line (the
+  failure is not shown beside it: one line cannot say both).
   Precedents (read by the UI lane for its design): the checking line
   and a result with no last-checked time: Sparkle, WinSparkle, KeePassXC
   and VS Code (they show the result only for the moment; Garim keeps it
