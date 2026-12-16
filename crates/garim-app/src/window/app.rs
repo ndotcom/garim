@@ -2691,14 +2691,19 @@ impl App {
     /// extension switched off (the driver's `AwaitingApproval`, the guide's
     /// still-off screen) after the first step was drawn marks the second
     /// step; a read that finds Garim Camera listed clears the mark,
-    /// whatever the guide shows next. The step moves only on an observed
-    /// state, never on a press or a regained focus: the apps that guide a
-    /// user through System Settings move on when they read the changed
-    /// state (Rectangle polls `AXIsProcessTrusted`, AltTab re-reads on the
-    /// system's access notice, VTubeLeaf asks for the extension's status).
+    /// whatever the guide shows next. The step moves only on a state of the
+    /// extension Garim observed, never on a press or on the window
+    /// regaining focus: neither says the user switched anything. The mark
+    /// needs step 1 drawn first because only a user who was shown step 1
+    /// was asked to switch the camera off; a switch-off read before that
+    /// says nothing about the advice.
     fn note_switch_off(&mut self) {
         if self.driver_now.listed == Some(true) {
             self.seen_off = false;
+            self.step_one_drawn = false;
+        } else if self.driver_now.state == DriverSetup::NotRequested {
+            // The camera was removed: the still-off screen that follows is
+            // the new install's own approval, not the user switching off.
             self.step_one_drawn = false;
         } else if self.step_one_drawn && self.driver_now.state == DriverSetup::AwaitingApproval {
             self.seen_off = true;
@@ -4512,7 +4517,7 @@ fn paint_sub(
                 }
                 // Help returns nothing: it opens no address and asks nothing.
                 Screen::Help => {
-                    help_view(ui, strings, warning.as_deref());
+                    help_view(ui, strings, system, warning.as_deref());
                     (SettingsOutput::default(), None)
                 }
                 Screen::Main | Screen::Picker => (SettingsOutput::default(), None),

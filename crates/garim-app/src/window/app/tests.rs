@@ -15574,26 +15574,32 @@ fn the_help_title_is_announced_and_is_the_only_live_node() {
 
 #[test]
 fn help_shows_its_sections_in_order_in_each_language() {
-    for locale in [Locale::En, Locale::Ko] {
-        let (ctx, mut app) = on_help(System::Windows, locale);
+    let cases = SYSTEMS
+        .into_iter()
+        .flat_map(|system| [Locale::En, Locale::Ko].map(|locale| (system, locale)));
+    for (system, locale) in cases {
+        let (ctx, mut app) = on_help(system, locale);
         let tree = pass_of(&ctx, &mut app);
+        let case = (system, locale);
         let count = help_view::SECTIONS.len();
         let tops: Vec<f32> = (0..count)
             .map(|i| help_heading(&tree, &app, i).top())
             .collect();
-        assert!(tops.is_sorted_by(|a, b| a < b), "{locale:?}: {tops:?}");
+        assert!(tops.is_sorted_by(|a, b| a < b), "{case:?}: {tops:?}");
         for (index, section) in help_view::SECTIONS.iter().enumerate() {
             let next = tops.get(index + 1).copied().unwrap_or(f32::INFINITY);
             let mut below = tops[index];
-            let shown = section
-                .paragraphs
+            // The order expected is `HELP_IDS`'s, not the drawn list's own,
+            // so a reordered section fails.
+            let shown = help_view::HELP_IDS
                 .iter()
-                .filter(|id| help_view::shown_on(id, System::Windows));
+                .filter(|id| section.paragraphs.contains(id))
+                .filter(|id| help_view::shown_on(id, system));
             for id in shown {
                 let text = app.strings.label(id);
-                let node = showing(&tree, &text).unwrap_or_else(|| panic!("{locale:?} {id}"));
+                let node = showing(&tree, &text).unwrap_or_else(|| panic!("{case:?} {id}"));
                 let top = bounds(node).top();
-                assert!(below < top && top < next, "{locale:?} {id}");
+                assert!(below < top && top < next, "{case:?} {id}");
                 below = top;
             }
         }
@@ -17516,6 +17522,37 @@ fn an_off_read_as_the_install_screen_keeps_step_one() {
     rig.drawn(100);
     rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
     assert_eq!(rig.headline(200), Some(rig.label(STILL_MISSING_TITLE)));
+}
+
+/// The camera removed in System Settings and installed again: the
+/// install's own approval (the still-off screen) is not the user switching
+/// the camera off, so the restart state comes back at step 1.
+#[test]
+fn a_reinstall_after_a_removal_shows_step_one_again() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    rig.drawn(0);
+    assert_eq!(rig.step(), STILL_MISSING, "the premise");
+    rig.driver.set(DriverSetup::NotRequested, UNLISTED);
+    rig.drawn(100);
+    rig.driver.set(DriverSetup::AwaitingApproval, UNLISTED);
+    rig.drawn(200);
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    assert_eq!(rig.headline(300), Some(rig.label(STILL_MISSING_TITLE)));
+}
+
+/// Once Garim Camera was listed, a switch-off counts only after step 1 was
+/// drawn again: one read on logic passes alone does not mark step 2.
+#[test]
+fn an_off_after_the_camera_was_listed_needs_step_one_drawn_again() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    rig.reach_step_two(0);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    rig.drawn(400);
+    rig.driver.set(DriverSetup::AwaitingApproval, UNLISTED);
+    rig.logic(500, Some(true));
+    rig.logic(600, Some(true));
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    assert_eq!(rig.headline(700), Some(rig.label(STILL_MISSING_TITLE)));
 }
 
 /// On macOS 14 the screen is step 2 from the start: its button quits.

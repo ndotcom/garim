@@ -203,9 +203,9 @@ impl Strings {
         self.locale
     }
 
-    /// The system these strings are worded for: a view whose text differs
-    /// by system (Help's paragraphs) reads it, and a test draws a view for
-    /// the system its strings are worded for.
+    /// The system these strings are worded for, so a test draws a view
+    /// for the system its strings are worded for.
+    #[cfg(test)]
     pub(crate) fn system(&self) -> System {
         self.system
     }

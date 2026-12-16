@@ -140,9 +140,9 @@ pub(crate) const HELP_IDS: &[&str] = &[
 ];
 
 /// Draws the Help body into `ui`: `warning`, when given, as a strip at the
-/// top that stays put, then the page in its scrolling region. Asks for
-/// nothing and never fails.
-pub(crate) fn help_view(ui: &mut Ui, strings: &Strings, warning: Option<&str>) {
+/// top that stays put, then the page for `system` in its scrolling region.
+/// Asks for nothing and never fails.
+pub(crate) fn help_view(ui: &mut Ui, strings: &Strings, system: System, warning: Option<&str>) {
     if let Some(text) = warning {
         warning_strip(ui, text);
     }
@@ -169,7 +169,7 @@ pub(crate) fn help_view(ui: &mut Ui, strings: &Strings, warning: Option<&str>) {
                     let delta = scroll.delta(ui.clip_rect().height());
                     ui.scroll_with_delta(vec2(0.0, delta));
                 }
-                page(ui, strings);
+                page(ui, strings, system);
             });
         scroll.is_some()
     });
@@ -183,12 +183,11 @@ pub(crate) fn help_view(ui: &mut Ui, strings: &Strings, warning: Option<&str>) {
 }
 
 /// The sections of [`SECTIONS`], top to bottom: each heading as the
-/// information screens' headers, each paragraph shown on the strings'
-/// system ([`shown_on`]) as their paragraphs.
-fn page(ui: &mut Ui, strings: &Strings) {
+/// information screens' headers, each paragraph shown on `system`
+/// ([`shown_on`]) as their paragraphs.
+fn page(ui: &mut Ui, strings: &Strings, system: System) {
     // The rows carry their own padding, as on the information screens.
     ui.spacing_mut().item_spacing.y = 0.0;
-    let system = strings.system();
     for section in &SECTIONS {
         header(ui, &strings.label(section.heading));
         for id in section.paragraphs.iter().filter(|id| shown_on(id, system)) {
