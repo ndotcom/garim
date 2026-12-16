@@ -94,6 +94,7 @@ two keys.
 | `tests/fixtures/updater/test.pub` | the test public key |
 | `fuzz/seeds/update_manifest/{signed,other-key,legacy}` | copies of the three signed files above |
 | `fuzz/seeds/update_manifest/manifest-only`, `cut-after-signature`, `cut-in-signature`, `cut-in-manifest`, `empty` | `garim-update.txt` without its signature, cut after the fourth line, inside the signature's second line, inside the manifest's second line, and nothing |
+| `fuzz/seeds/update_manifest/macos-table-good`, `macos-table-too-large`, `macos-table-malformed` | `manifest-only` plus a `[platforms.macos-arm64]` table: a valid one; a `size` one above `MAX_PAYLOAD`; a `sha256` that is not 64 hexadecimal digits. Own text, unsigned; pinned by the test `the_fuzz_seeds_with_a_macos_table_are_newer_with_their_file` |
 
 ## A real redirect chain (`crates/garim-app/src/updater/tests/redirect.rs`, ADR-0026)
 

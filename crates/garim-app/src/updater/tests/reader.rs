@@ -5,7 +5,9 @@
 use minisign_verify::{PublicKey, Signature};
 
 use super::fixtures::{GOOD, LEGACY, OTHER_KEY, OTHER_TEST_KEY, TEST_KEY};
-use crate::updater::manifest::{MAX_BODY, ReadError, Verdict, parse_verified, read, verify};
+use crate::updater::manifest::{
+    MAX_BODY, Payload, ReadError, Verdict, parse_verified, read, verify,
+};
 use crate::updater::version::Version;
 
 fn test_key() -> PublicKey {
@@ -38,9 +40,20 @@ fn the_pinned_fixture_verifies_and_is_newer_than_0_1_0() {
         read(GOOD, &[test_key()], "0.1.0"),
         Ok(Verdict::Newer {
             version: version("0.1.1"),
-            released: "2026-12-08".to_owned()
+            released: "2026-12-08".to_owned(),
+            file: Ok(Payload::None),
         })
     );
+}
+
+#[test]
+fn read_parses_the_verified_text_not_the_whole_body() {
+    // The signature lines are not TOML: a reader of the whole body would
+    // carry `Err(NotToml)` here, or refuse the file.
+    let Ok(Verdict::Newer { file, .. }) = read(GOOD, &[test_key()], "0.1.0") else {
+        panic!("the fixture was not read as newer");
+    };
+    assert_eq!(file, Ok(Payload::None));
 }
 
 #[test]
