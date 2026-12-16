@@ -93,7 +93,7 @@ mod tests {
     use crate::window::chrome::WINDOW_IDS;
     use crate::window::controls::CONTROLS_IDS;
     use crate::window::help_view::HELP_IDS;
-    use crate::window::info_view::ABOUT_IDS;
+    use crate::window::info_view::{ABOUT_IDS, INSTALL_LINE_IDS};
     use crate::window::settings_view::{SETTINGS_IDS, SETTINGS_NAME_IDS};
     use crate::window::setup_view::SETUP_IDS;
     use std::collections::BTreeSet;
@@ -210,7 +210,8 @@ mod tests {
     /// Every state message formatted as the window formats it, with its id,
     /// from views of every row with and without an app's name, every start
     /// line, every string of the window's frame, of its controls, of
-    /// Settings, of its information screens, of the setup view and of Help, the two Settings messages
+    /// Settings, of its information screens (the lines that take a version
+    /// formatted with one), of the setup view and of Help, the two Settings messages
     /// that take a camera's name (`Strings::with_camera_name`, with an
     /// ASCII name and a Korean one), and every tray string (the refused Quit's as
     /// `Strings::quit_refused` formats it, with the name `Zoom` and without
@@ -227,14 +228,20 @@ mod tests {
             HELP_IDS,
         ];
         for ids in plain {
-            let plain_ids = ids.iter().filter(|id| **id != UPDATE_NEWER_ID);
+            let plain_ids = ids
+                .iter()
+                .filter(|id| **id != UPDATE_NEWER_ID && !INSTALL_LINE_IDS.contains(id));
             texts.extend(plain_ids.map(|id| (*id, strings.label(id))));
         }
-        // 버전's newer-version sentence, as `Strings::update_newer`
-        // formats it.
+        // 버전's newer-version sentence and its install lines take a
+        // version, so they are formatted as `Strings::update_newer` and
+        // `Strings::install_line` format them; `label` would return the id.
         let version = Version::parse("0.2.0").expect("a version");
         let newer = strings.update_newer(&version, "2026-12-31");
         texts.push((UPDATE_NEWER_ID, newer));
+        for id in INSTALL_LINE_IDS {
+            texts.push((id, strings.install_line(id, &version)));
+        }
         for id in SETTINGS_NAME_IDS {
             for name in ["Desk Cam", "내장 카메라"] {
                 texts.push((*id, strings.with_camera_name(id, name)));
