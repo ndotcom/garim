@@ -896,7 +896,10 @@ impl Probe {
     }
 
     /// Waits until `panics` scripted panics were reached (each counted
-    /// right before it is raised).
+    /// right before it is raised). The count comes before the unwind, and
+    /// so before whatever the product does on it (a preparation's in-flight
+    /// guard clearing the source's mark): a caller waits for that effect by
+    /// frames (a later loop's switch), not by this count.
     pub fn wait_panics(&self, panics: u64) {
         self.wait(|state| state.panics >= panics);
     }

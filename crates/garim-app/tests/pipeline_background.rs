@@ -1861,12 +1861,31 @@ fn a_preparation_that_fails_after_its_loop_stopped_does_not_keep_a_later_loop_fr
     first.preparation.wait_panics(1);
     let mut later = of_the_source(&source, |_| PrepareStep::Ready);
     let n = until_status(&mut later, 1, switched);
-    assert_eq!(later.preparation.builds(), 1);
+    assert_eq!(later.preparation.builds(), 1, "at the switch");
     for n in n..n + 3 {
         let sent = step(&mut later, n);
         assert!(!is_neutral(&sent), "{n}");
         assert_eq!(bare_pixels(&sent, n, face_a()), 0, "{n}");
     }
+    assert_eq!(
+        later.preparation.builds(),
+        1,
+        "three frames after the switch: not asked again"
+    );
+}
+
+/// A test that fails while its preparation is held still ends: the
+/// harness's drop stops the loop without waiting for the preparation and
+/// releases the hold, so the unwinding test does not hang on a hold that
+/// has no time limit.
+#[test]
+#[should_panic(expected = "unwinds with a held preparation")]
+fn a_failing_test_with_a_held_preparation_still_ends() {
+    let mut harness = preparing(|_| PrepareStep::Hold).start();
+    assert!(is_neutral(&harness.next()));
+    step(&mut harness, 1);
+    harness.preparation.wait_held(1);
+    panic!("unwinds with a held preparation");
 }
 
 /// A stop while the preparation is held returns without waiting for it
