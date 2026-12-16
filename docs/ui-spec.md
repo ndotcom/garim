@@ -1338,35 +1338,17 @@ once.
 
 Until 2026-12-15 one row, 가림 정보, opened one screen, About, with all
 of this. By the maintainer's request of 2026-12-14 it is four rows at the
-end of Settings (the table in 7) and three screens; nothing About showed
-is dropped but its title. Each screen is a sub-screen of Settings: the
-top bar with Back and the screen's title (the row's own name), the
+end of Settings (the table in 7) and three screens. Each screen is a
+sub-screen of Settings: the top bar with Back and the screen's title (the row's own name), the
 bare-face warning strip under the bar while it applies, one scroll area.
 A row opens on the first press (a held Enter does not open repeatedly).
 
-1. **가림을 만든 이유** ("The story behind Garim"). First the maker's
-   story as the repository's README tells it, three paragraphs, verbatim,
-   Korean in the Korean window and English in the English one. Then the
-   heading **가림을 만든 이야기** ("Why Garim was made") and under it the
-   note About carried, in the first person:
-
-   > 소개팅에서 만난 분이 계세요. 하루에 일곱 시간씩 화상 수업을 듣는데,
-   > 수업 내내 마스크를 쓰고 있다 보니 피부가 자꾸 상한다고 하시더라고요.
-   >
-   > 그 얘기를 듣고 참 안타까웠어요. 마스크를 직접 쓰지 않아도 화면에서는
-   > 쓴 것처럼 보이면 되지 않을까 싶어서 가림을 만들었어요.
-   >
-   > 같은 고민을 하는 분이 분명 더 계실 것 같아, 누구나 무료로 쓸 수 있게
-   > 했어요. 편하게 써 주세요.
-
-   English source text: "I met someone on a blind date. She sits through
-   seven hours of online classes a day, and wearing a mask the whole time
-   was giving her skin trouble. It stayed with me. I thought: what if she
-   did not have to wear one, as long as the screen showed one? So I made
-   Garim. Others must have the same trouble, so it is free for anyone.
-   I hope it helps." Neither text is rewritten or merged; that both
-   stand on one screen, and in which order, is the maintainer's to
-   confirm on the picture.
+1. **가림을 만든 이유** ("The story behind Garim"). The maker's story
+   as the repository's README tells it, three paragraphs, verbatim,
+   Korean in the Korean window and English in the English one, and
+   nothing else. The older note the About screen carried, which stood
+   under it with a heading of its own, was removed on the maintainer's
+   word of 2026-12-17: it told the same story twice.
 2. **만든이.** In this order: a row 이름 ("Name") with the name in ONE
    form in both languages, as the maintainer wrote it on 2026-12-14
    (the Korean name with its Latin form in brackets; this replaces the
