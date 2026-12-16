@@ -477,6 +477,10 @@ fn the_loop_allocates_nothing_per_frame_with_the_background_on() {
             harness.segmenter.wait_frame(n);
         }
         harness.next();
+        if n == 1 {
+            // The build takes the waiting input unrun: frame 2 after it.
+            harness.segmenter.wait_built(1);
+        }
     }
     assert_no_allocation_between_readings(&harness);
     let matte = harness.segmenter.reading(LAST) - harness.segmenter.reading(WARM);
@@ -524,6 +528,10 @@ fn the_loop_allocates_nothing_per_frame_while_the_segmenter_fails_and_recovers()
             harness.segmenter.wait_frame(n);
         }
         harness.next();
+        if n == 1 {
+            // The build takes the waiting input unrun: frame 2 after it.
+            harness.segmenter.wait_built(1);
+        }
         let calls = harness.segmenter.calls();
         if failing(n) {
             unread = Some(calls);
@@ -568,6 +576,10 @@ fn the_loop_allocates_nothing_per_frame_with_the_background_on_and_no_matte() {
     harness.next();
     for n in 1..=LAST {
         harness.send(n, 100 * u64::from(n));
+        if n == 1 {
+            // The build takes the waiting input unrun: frame 2 after it.
+            harness.segmenter.wait_built(1);
+        }
         if n == 2 {
             harness.segmenter.wait_held(1);
         }
@@ -644,6 +656,8 @@ fn the_slot_allocates_nothing_at_its_first_take() {
         let status = run(&mut harness, n);
         if n == ON {
             harness.preparation.wait_held(1);
+            // The build takes the waiting input unrun: frame ON + 1 after it.
+            harness.segmenter.wait_built(1);
         } else if n == ON + 3 {
             harness.preparation.release();
         }
@@ -686,6 +700,10 @@ fn a_switch_allocates_nothing_in_the_steady_state_after_it() {
             harness.segmenter.wait_frame(n);
         }
         harness.next();
+        if n == 1 {
+            // The build takes the waiting input unrun: frame 2 after it.
+            harness.segmenter.wait_built(1);
+        }
         harness.wait_status(|status| status.sent == u64::from(n) + 1)
     };
     let mut n = 1;
