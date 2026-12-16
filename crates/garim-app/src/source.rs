@@ -1376,6 +1376,43 @@ mod tests {
         assert_eq!(source.limits.output_limit, given.output_limit);
     }
 
+    /// The macOS camera extension's placeholder time-out, in nanoseconds,
+    /// from the one line of `FramePolicy.swift` that declares it. `lines`
+    /// takes LF and CRLF alike.
+    fn extension_timeout(source: &str) -> u64 {
+        let found: Vec<&str> = source
+            .lines()
+            .filter(|line| line.contains("static let timeout: UInt64 ="))
+            .collect();
+        assert_eq!(found.len(), 1, "timeout lines: {found:?}");
+        let (_, value) = found[0].rsplit_once('=').unwrap();
+        value.trim().replace('_', "").parse().unwrap()
+    }
+
+    #[test]
+    fn contract_the_timeout_line_is_read_alike_from_lf_and_crlf_text() {
+        let lf = "enum P {\n    public static let timeout: UInt64 = 1_000\n}\n";
+        assert_eq!(extension_timeout(lf), 1000);
+        assert_eq!(extension_timeout(&lf.replace('\n', "\r\n")), 1000);
+    }
+
+    /// Contract item 7 with the macOS camera extension, which an app update
+    /// may leave installed at an older version (ADR-0019, amendment of
+    /// 2026-12-16): the extension shows its placeholder when no frame came
+    /// within its time-out. Proved here: the output limit does not exceed
+    /// that time-out, and the re-send interval (`Limits::refresh`) is under
+    /// half of it, the margin the pipeline's own tests pin against the
+    /// output limit. Not covered: the time the system takes to wake the
+    /// loop, which comes on top of the output limit.
+    #[test]
+    fn contract_the_output_limit_is_within_the_extensions_timeout() {
+        let timeout = Duration::from_nanos(extension_timeout(include_str!(
+            "../../../platform/macos/CameraExtension/FramePolicy.swift"
+        )));
+        assert!(LIMITS.output_limit <= timeout);
+        assert!(LIMITS.refresh() < timeout / 2);
+    }
+
     /// A held handle over a pending question whose asker counts its calls.
     /// On the first status read, if `open_inside_status`, the handle in
     /// the returned slot is opened: `open` then lands between `request`'s
