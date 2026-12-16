@@ -16,6 +16,11 @@ help-choose-2 = In a meeting in a browser, choose Garim Camera when the site or 
 help-missing-title = Garim Camera is not in the list
 # draft (help): not yet confirmed by the maintainer
 help-missing-1 = Quit the meeting app completely and open it again.
+# The next two are shown on macOS only.
+# draft (help): not yet confirmed by the maintainer
+help-missing-2 = If it is still missing, quit Garim and open it again. On macOS 15 and later, first turn Garim Camera off and on again in System Settings. While it is off, no app can use Garim Camera.
+# draft (help): not yet confirmed by the maintainer
+help-missing-3 = If that doesn't help, restart your Mac. If it still isn't solved, remove Garim Camera in System Settings, restart your Mac, then open Garim to install Garim Camera again.
 # draft (help): not yet confirmed by the maintainer
 help-grey-title = Others see only a grey picture
 # draft (help): not yet confirmed by the maintainer

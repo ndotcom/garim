@@ -2014,7 +2014,7 @@ mod tests {
         assert_eq!(listed, HELP_IDS.iter().copied().collect());
     }
 
-    const HELP_TEXT: [(&str, &str, &str); 26] = [
+    const HELP_TEXT: [(&str, &str, &str); 28] = [
         ("help-title", "도움말", "Help"),
         (
             "help-choose-title",
@@ -2040,6 +2040,16 @@ mod tests {
             "help-missing-1",
             "회의 앱을 완전히 껐다가 다시 열어 주세요.",
             "Quit the meeting app completely and open it again.",
+        ),
+        (
+            "help-missing-2",
+            "그래도 없으면 가림을 종료하고 다시 열어 주세요. macOS 15 이상에서는 그 전에 시스템 설정에서 Garim Camera를 껐다가 다시 켜 주세요. 끄는 동안에는 다른 앱에서도 Garim Camera를 쓸 수 없어요.",
+            "If it is still missing, quit Garim and open it again. On macOS 15 and later, first turn Garim Camera off and on again in System Settings. While it is off, no app can use Garim Camera.",
+        ),
+        (
+            "help-missing-3",
+            "그래도 안 되면 Mac을 다시 시작해 주세요. 그래도 해결되지 않으면 시스템 설정에서 Garim Camera를 지우고 Mac을 다시 시작한 다음, 가림을 열어 Garim Camera를 다시 설치해 주세요.",
+            "If that doesn't help, restart your Mac. If it still isn't solved, remove Garim Camera in System Settings, restart your Mac, then open Garim to install Garim Camera again.",
         ),
         (
             "help-grey-title",
@@ -2594,9 +2604,9 @@ mod tests {
     }
 
     /// The setup ids whose Korean the maintainer approved: the first five on
-    /// 2026-12-09, the restart's four and the waiting frame's two on
+    /// 2026-12-09, three of the restart's and the waiting frame's two on
     /// 2026-12-10.
-    const SETUP_KOREAN_APPROVED: [&str; 11] = [
+    const SETUP_KOREAN_APPROVED: [&str; 10] = [
         "setup-access-title",
         "setup-access-body",
         "setup-access-button",
@@ -2606,7 +2616,6 @@ mod tests {
         "setup-install-body-15",
         "setup-restart-garim-body",
         "setup-restart",
-        "setup-still-missing-body",
         "setup-restart-failed-body",
     ];
 
@@ -2627,7 +2636,7 @@ mod tests {
 
     /// The progress, the checking frame and the Garim Camera step's
     /// strings: id, English, Korean.
-    const SETUP_GARIM_CAMERA_TEXTS: [(&str, &str, &str); 32] = [
+    const SETUP_GARIM_CAMERA_TEXTS: [(&str, &str, &str); 36] = [
         ("setup-step-1", "Step 1", "1단계"),
         ("setup-step-2", "Step 2", "2단계"),
         ("setup-progress-1", "Step 1 of 2", "2단계 중 1단계"),
@@ -2689,9 +2698,29 @@ mod tests {
         ),
         ("setup-restart", "Restart", "다시 시작"),
         (
+            "setup-still-missing-title",
+            "Garim still can't find Garim Camera",
+            "Garim Camera를 아직 찾지 못했어요",
+        ),
+        (
             "setup-still-missing-body",
-            "Garim restarted but still cannot find Garim Camera. Quit Garim and open it again.",
-            "다시 시작했지만 Garim Camera를 아직 찾지 못했어요. 가림을 종료한 뒤 다시 열어 주세요.",
+            "Garim restarted. Turn Garim Camera off and on again in System Settings.",
+            "가림을 다시 시작했어요. 시스템 설정에서 Garim Camera를 껐다가 다시 켜 주세요.",
+        ),
+        (
+            "setup-reopen-title",
+            "Quit Garim and open it again",
+            "가림을 종료한 뒤 다시 열어 주세요",
+        ),
+        (
+            "setup-reopen-body",
+            "If Garim Camera is still not found, restart your Mac.",
+            "그래도 Garim Camera를 찾지 못하면 Mac을 다시 시작해 주세요.",
+        ),
+        (
+            "setup-reopen-body-14",
+            "Quit Garim and open it again. If it is still not found, restart your Mac.",
+            "가림을 종료한 뒤 다시 열어 주세요. 그래도 찾지 못하면 Mac을 다시 시작해 주세요.",
         ),
         (
             "setup-restart-failed-body",
