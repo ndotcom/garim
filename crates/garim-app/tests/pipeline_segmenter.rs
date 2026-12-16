@@ -217,6 +217,10 @@ fn the_products_factory_feeds_the_loop() {
             assert!(face_covered(&sent), "{n}");
             assert!(status.matte_available, "{n}");
         }
+        if n == 1 {
+            // The build takes the waiting input unrun: frame 2 after it.
+            harness.segmenter.wait_built(1);
+        }
     }
     assert_eq!(harness.segmenter.builds(), 1);
     assert!(!out_of_range.load(Ordering::SeqCst), "a value out of range");

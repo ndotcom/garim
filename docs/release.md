@@ -19,8 +19,9 @@ Windows rows and the published-file check land.
    of them.
 4. The signing rehearsal: a tag `v0.0.<n>`, the next number not yet used,
    on a branch that is never merged and starts from a `main` that holds
-   `sign-update.yml`. Its run makes a draft. The signed run on the Mac
-   attaches its four files, and the signing workflow signs a real manifest
+   `sign-update.yml`. Its run makes a draft, signs and notarises the disk
+   image and the update file and attaches the four files (jobs `sign` and
+   `attach`, below), and the signing workflow signs a real manifest
    and attaches it. The branch sets the workspace's version to 0.0.<n>
    (the manifests and both lock files), or `tag check` and the signing
    workflow refuse the tag. The signing rehearsal is not run before step
@@ -67,18 +68,84 @@ ADA9FF19B9F20B0E) in the environment's secret, its file removed. Key 2
 (id F436E4646D6BC866) is the maintainer's, kept on their Mac behind their
 password; it has signed nothing yet, so it is unproven until used.
 
+For signing and notarising the macOS image in the tag's run (ADR-0029,
+amendment of 2026-12-16; the maintainer, 2026-12-15: "나로 해"):
+
+- A second environment, `developer-id`: deployment limited to selected
+  TAGS, one tag rule `v*`, no branch rule, administrator bypass off, no
+  required reviewer.
+- Seven secrets in that environment, entered by the maintainer and by
+  nobody else: `DEVELOPER_ID_P12_BASE64` (the Developer ID Application
+  identity exported from Keychain Access's "My Certificates" as a .p12,
+  base64) and `DEVELOPER_ID_P12_PASSWORD` (the export's own password);
+  `APP_PROFILE_BASE64` and `EXTENSION_PROFILE_BASE64` (the two Developer
+  ID provisioning profiles, base64); `NOTARY_KEY_P8` (the App Store
+  Connect API key file's text as it is, not base64), `NOTARY_KEY_ID` and
+  `NOTARY_ISSUER_ID`.
+
+As set on 2026-12-15 by the maintainer themselves: the environment with
+its tag rule, bypass switched off, and the seven secrets (an agent read
+their names and dates only). Not verified until the first run that uses
+them: that the values are right, and that the notary key's role is
+enough.
+
 ## A tag's run
 
 `tag check` stops everything when the tag is not `v<workspace version>`.
 `publish` needs `macos-dmg`: if the disk image was not built, no draft is
-made. The draft has generated notes and no file. The run signs nothing.
+made. The draft has generated notes; the run's last job attaches the four
+macOS files to it.
 
 - The signed, notarised and stapled disk image and the update file are
-  made on the maintainer's Mac by `platform/macos/scripts/release.sh`. It
-  builds the host and assembles the bundle itself from the checkout at
-  the tag, and takes one thing from the tag's run, the licence page; it
-  never reads the run's unsigned image (`platform/macos/README.md`,
-  "Release (maintainer's Mac)").
+  made by the run itself, in three jobs after `macos-dmg` (ADR-0029,
+  amendment of 2026-12-16):
+  - `macos-dmg` builds the unsigned image as a check and, beside it, the
+    unsigned bundle's archive (`release.sh --unsigned --for-signing`),
+    and hands the archive's SHA-256 on as a job output.
+  - `hand-over` downloads the archive and compares its hash with that
+    output. It holds no secret and names no environment, and it runs on
+    a manual run from any branch too: that is how the hand-over is tried
+    before a tag depends on it.
+  - `sign` runs for a `v*` tag only, in the environment `developer-id`,
+    with a read-only token. It compares the hash again before any
+    secret is in a step's environment, makes a temporary keychain,
+    makes sure Apple's Developer ID intermediate certificate is present
+    (fetched from Apple and compared with a pinned SHA-256 if not),
+    writes the two profiles and the notary key from the secrets, and
+    calls `release.sh --sign-bundle …`, which checks the archive's hash
+    once more, then signs, notarises and staples and builds nothing.
+    Its last step removes the keychain and the key files, also after a
+    failure. The job has 80 minutes; each wait on the notary service
+    ends after 30.
+  - `attach` holds the only write token besides `publish`'s and no
+    environment: it uploads the four files to the tag's one draft and
+    reads the release back (still a draft, exactly those four names).
+- STATED PLAINLY: the two archives travel between jobs as workflow
+  artifacts, kept for one day. The repository is public, so for that
+  day anyone signed in to GitHub can download the signed, notarised
+  image from the run's page, before the maintainer has looked at it and
+  whether or not the draft is ever published (the maintainer accepted
+  this on 2026-12-15: "괜찮아"). And a GitHub log-in with admin rights
+  on the repository is now enough to produce a signed, notarised Garim:
+  what stands between is who may create `v*` tags and the environment's
+  tag rule.
+- When a job fails: a failed `sign` may be re-run by itself (the same
+  archive, the same hash; a re-run of all jobs builds a new archive and
+  the hash check follows it); a notarisation that Apple accepts but
+  whose ticket is not yet served fails at stapling and passes on a
+  re-run; a failed `attach` after a partial upload refuses on every
+  re-run until the partly uploaded files are deleted from the draft by
+  hand; a re-run of `publish` can leave two drafts, and `attach`
+  refuses then: delete the extra draft. If an archive downloaded inside
+  a job carries a quarantine attribute, `release.sh` refuses it with
+  that sentence (not measured before the first run; the agreed remedy is
+  in the scripts, not here).
+- The fallback: the one-run signed form on the maintainer's Mac
+  (`platform/macos/scripts/release.sh` with the two profiles and a
+  notary profile; `platform/macos/README.md`, "Release (maintainer's
+  Mac)") still exists and makes the same four files from the checkout at
+  the tag; the Mac's keychain keeps its identity for it. Its files are
+  then attached to the draft by hand.
 - A signed run leaves four files in `--out`:
   - `Garim-<x.y.z>-macos-arm64.dmg`
   - `Garim-<x.y.z>-macos-arm64.dmg.sha256`
@@ -92,7 +159,7 @@ made. The draft has generated notes and no file. The run signs nothing.
   `size <n> bytes`, `sha256 <hex>`; the zip's name, `size <n> bytes`,
   `sha256 <hex>`; the two checksum files' names; and
   `signed, notarised and stapled`.
-- The four files are attached to the draft by hand. There is no combined
+- There is no combined
   checksum file: a platform's file is attached where it is made, with a
   checksum written by the tool that made it (ADR-0003, amendment of
   2026-12-09).
