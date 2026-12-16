@@ -222,41 +222,6 @@ Accepted with ADR-0028's amendment of 2026-12-14 (maintainer, 2026-12-14; "응 �
 
 "(Note, 2026-12-14: this does not hold for RVM's released weights, whose training data's agreement limits models trained on it to non-commercial use; ADR-0028, amendment of 2026-12-14. GPL-3.0 weights without such a limit can still be bundled.)"
 
-### Amendment, 2026-12-16: the camera extension carries a version of its own
-
-Entered by the coordinator as this ADR's owner; self-approved under the
-maintainer's delegation of 2026-12-02 where it is the coordinator's own,
-and on the maintainer's word where one is quoted; wording to be reviewed
-by the maintainer.
-
-The maintainer's word: "응" (2026-12-16), to the proposal that the camera
-extension gets a version of its own, raised only when its contents
-change, the measurement first.
-
-The camera extension carries a version of its own, kept in
-`platform/macos/CameraExtension/VERSION`, not the app's. In a release
-bundle both of the extension's version strings are that version; the
-host's are the workspace version. A development build keeps today's
-form: the extension's bundle version is the build number, so every
-development build replaces the installed copy. The extension's version
-is raised when anything built into the extension changes (a test holds
-it, and the release script checks it again before any build) and may be
-raised at any time; it is never lowered or reused. The file also records
-the expiry of the provisioning profile the current version was released
-with, because an installed copy now outlives the release that brought
-it: a release is refused when that date is nearer than five years, and
-then the version is raised with a newer profile. A renewed certificate
-by itself raises nothing (Apple's Developer ID page: software signed
-while the certificate was valid keeps running after it expires).
-
-Why: the system replaces an installed camera extension whenever the
-version strings differ, and until now they differed at every release
-although the extension's sources had not changed since v0.0.1. Each
-replacement stops the camera for whoever is using it, makes Garim
-restart itself once, and exposes the user to a fault of macOS in which
-a replaced camera extension is not started (ADR-0012's amendment of this
-day). The licence is not touched.
-
 ## More Information
 
 Relates to ADR-0003, ADR-0007, ADR-0009, ADR-0018 (proposed). Sources:
@@ -298,3 +263,106 @@ The value names a file on a fixed local disk by drive letter; the filter
 refuses anything else. The names are provisional until
 the installer's design, which may instead have the filter find the host
 beside its own module.
+
+## Amendment, 2026-12-16: the camera extension carries a version of its own
+
+Entered by the coordinator as this ADR's owner; self-approved under the
+maintainer's delegation of 2026-12-02 where it is the coordinator's own,
+and on the maintainer's word where one is quoted; wording to be reviewed
+by the maintainer.
+
+The maintainer's word: "응" (2026-12-16), to the proposal that the camera
+extension gets a version of its own, raised only when its contents
+change, the measurement first (ADR-0012's amendment of this day holds
+the measurement).
+
+**The decision.** The camera extension carries a version of its own,
+kept in `platform/macos/CameraExtension/VERSION`, not the app's; its
+first value is `1.0.0`, which differs from every copy installed before
+it. In a release bundle both of the extension's version strings are that
+version; the host's are the workspace version. A development build's
+extension takes the build number as its CFBundleVersion and the
+extension's version as its short string, so every development build is
+replaced by the next. The extension's version is raised when anything
+built into the extension changes and may be raised at any time; it is
+never lowered or reused.
+
+**Why.** When the version strings of the bundle's extension differ from
+the installed copy's, the system asks Garim and Garim answers "replace"
+(ADR-0012). From v0.0.1 to v0.0.4 they differed at every release,
+although the extension's sources did not change (one comment in its
+build file aside). Each replacement ends the running extension's process
+(a reader across a replacement, measured on 2026-12-11 and recorded in
+ADR-0029: grey within 0.19 s, disconnected 14 ms after the request
+completed), makes Garim restart itself once, and exposes the user to a
+fault of macOS in which a replaced camera extension is not started
+(ADR-0012's amendment of this day).
+
+**What holds it.** A test fails when anything built into the extension
+changes without the version raised: a digest, recorded in the same file,
+over the sources the build compiles into the extension, its Info.plist
+template, its entitlements, the text written into it and the scripts
+that write it, the marked part of the build file and the deployment
+target's value; the test compares with the base commit, so that the
+digest cannot simply be refreshed, and the release script checks the
+digest again before any build. STATED LIMIT: the digest does not see the
+toolchain, the signing or the system's frameworks, so a change that
+comes only from rebuilding (a newer compiler, a renewed signature)
+never reaches a Mac that keeps its installed copy, unless the version
+is raised for it by hand.
+
+**A newer host with an older extension.** This is new: until now the
+two always came from one build. What the two must agree on is pinned by
+seven tests that read the host's Rust against the extension's Swift: the
+device's identifier; the reader-count property with its scope and
+element; the frame's size and pixel format; the pixel buffers'
+attributes; the sink's direction; the clock of the presentation time;
+the cadence against the extension's placeholder time-out. A change to
+any of them is a change of the extension and raises its version. A
+protocol number exchanged between host and extension was considered and
+not taken: everything the contract holds lives in the extension's
+sources, so the version already says it.
+
+**The profile an installed copy carries.** An installed copy now
+outlives the release that brought it, with the provisioning profile it
+was signed with. The file records the expiry of the profile the current
+version was released with. Two checks: a release is refused when that
+date is nearer than five years (then the version is raised with a newer
+profile); and the signing step refuses when the recorded date is later
+than the expiry of the profile it is signing with (after a renewal the
+recorded date is the older profile's until the version is raised). The
+five years are Garim's own number; no precedent for a margin was found.
+A renewed certificate by itself raises nothing. Basis, and its limit:
+Apple's Developer ID page says, for apps, that an app signed while the
+certificate was valid keeps running after the certificate expires, and
+that an app whose Developer ID provisioning profile expires no longer
+launches; that the same holds for a system extension is inferred, not
+stated.
+
+**Considered, with the precedent.**
+
+- *The extension's version follows the app's (as until now).* OBS does
+  this and replaces at every update; its issue 10381 is the fault this
+  amendment makes rare. Not taken.
+- *The extension has its own version (taken).* VTubeLeaf
+  (`moonrailgun/vtubeleaf`, commit 2e42e872, "fix(camera): preserve
+  extension versions and guide recovery") pins the extension's
+  Info.plist at its own version, no longer copies the app's ("app-only
+  releases must not replace a working CMIO service") and has a test for
+  it. The idea is taken; no code.
+- *The host deactivates and activates the extension by itself when it is
+  not started.* Not possible without an authorisation prompt (ADR-0012's
+  amendment of this day).
+- *A button with which the user reinstalls the extension.* Other virtual
+  cameras have one; it treats the fault after it happened and needs the
+  same prompt. Not taken for 0.1.0; the last set-up screen's steps and
+  the help page cover the cure.
+
+**Owed as rehearsal rows before 0.1.0.** The first release of this form
+over an installed 0.0.x (one replacement, to `1.0.0`); an update that
+leaves the extension's version alone, with a restart of the Mac after
+it; an update that raises it; a second Mac; whether notarisation accepts
+a bundle whose extension's version is older than the app's. Not
+measurable here and stated as limits: a Mac with System Integrity
+Protection fully on; macOS 12.3 to 15.
+
