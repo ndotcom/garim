@@ -2460,7 +2460,7 @@ fn only_the_title_and_the_warning_are_live_on_settings_and_its_screens() {
 }
 
 /// The headings of each information screen, their text the name: the
-/// bar's title, and on 가림을 만든 이유 the heading of the maker's note.
+/// bar's title, and on 오픈소스 라이선스 the heading of what is shipped.
 #[test]
 fn the_info_screens_headings_are_headings() {
     let strings = Strings::for_system(Locale::En, System::Macos);
@@ -2472,15 +2472,11 @@ fn the_info_screens_headings_are_headings() {
             .filter(|node| node.role() == Role::Heading)
             .collect();
         let title = strings.label(info_title(screen));
-        let story = strings.label("about-story");
         let shipped = strings.label("licences-heading");
         // The tree's order is not the drawing order.
         let mut labels: Vec<Option<&str>> = headings.iter().map(|node| node.label()).collect();
         labels.sort_unstable();
         let mut expected = vec![Some(title.as_str())];
-        if screen == Screen::Story {
-            expected.push(Some(story.as_str()));
-        }
         if screen == Screen::Licences {
             expected.push(Some(shipped.as_str()));
         }
@@ -6972,20 +6968,7 @@ fn the_version_screen_shows_the_builds_own_version() {
 }
 
 /// ui-spec 7.1's Korean, character for character.
-const ABOUT_KOREAN: [(&str, &str); 11] = [
-    ("about-story", "가림을 만든 이야기"),
-    (
-        "about-story-1",
-        "소개팅에서 만난 분이 계세요. 하루에 일곱 시간씩 화상 수업을 듣는데, 수업 내내 마스크를 쓰고 있다 보니 피부가 자꾸 상한다고 하시더라고요.",
-    ),
-    (
-        "about-story-2",
-        "그 얘기를 듣고 참 안타까웠어요. 마스크를 직접 쓰지 않아도 화면에서는 쓴 것처럼 보이면 되지 않을까 싶어서 가림을 만들었어요.",
-    ),
-    (
-        "about-story-3",
-        "같은 고민을 하는 분이 분명 더 계실 것 같아, 누구나 무료로 쓸 수 있게 했어요. 편하게 써 주세요.",
-    ),
+const ABOUT_KOREAN: [(&str, &str); 7] = [
     ("about-author", "만든이"),
     ("about-author-name", "윤성훈(Sunghoon Yoon)"),
     (
@@ -6998,9 +6981,10 @@ const ABOUT_KOREAN: [(&str, &str); 11] = [
     ("about-copyright", "Copyright © 2026 Netwalk Studio"),
 ];
 
-/// Each of [`ABOUT_KOREAN`]'s messages, other than the screens' titles,
-/// is drawn on one of the information screens or in Settings, in English
-/// and Korean, and its Korean is ui-spec 7.1's.
+/// Each of [`ABOUT_KOREAN`]'s messages is drawn on one of the information
+/// screens or in Settings, in English and Korean, and its Korean is
+/// ui-spec 7.1's; 만든이 paints its three addresses. The story's text is
+/// the README's ([`the_story_is_the_readmes_three_paragraphs`]).
 #[test]
 fn the_info_screens_show_the_story_the_author_and_the_addresses() {
     for (system, locale) in [
@@ -7060,14 +7044,32 @@ fn top_of(tree: &Tree, text: &str) -> f32 {
     bounds(showing(tree, text).unwrap_or_else(|| panic!("no {text}"))).top()
 }
 
+/// The texts of `tree`'s labels below the top bar, `warning` left out,
+/// top to bottom (the tree's order is not the drawing order).
+fn body_texts(tree: &Tree, warning: Option<&str>) -> Vec<String> {
+    let mut labels: Vec<(f32, String)> = tree
+        .nodes
+        .iter()
+        .filter(|node| node.role() == Role::Label)
+        .filter(|node| bounds(node).top() >= tokens::size::TOPBAR)
+        .filter_map(|node| node.label().or(node.value()).map(|text| (node, text)))
+        .filter(|(_, text)| Some(*text) != warning)
+        .map(|(node, text)| (bounds(node).top(), text.to_owned()))
+        .collect();
+    labels.sort_by(|a, b| a.0.total_cmp(&b.0));
+    labels.into_iter().map(|(_, text)| text).collect()
+}
+
 /// 가림을 만든 이유 shows the README's three paragraphs of its language,
 /// as the README has them (read by lines, with LF or CRLF line ends, the
-/// typographic characters intact), then the heading 가림을 만든 이야기 and
-/// today's three paragraphs under it, top to bottom.
+/// typographic characters intact), top to bottom, and nothing else under
+/// the bar, with or without the bare-face warning; its only heading is the
+/// bar's title.
 #[test]
-fn the_story_is_the_readmes_three_paragraphs_then_todays_three() {
+fn the_story_is_the_readmes_three_paragraphs() {
     let readme = include_str!("../../../../../README.md");
     let crlf = readme.replace("\r\n", "\n").replace('\n', "\r\n");
+    let (_, bare) = bare_facts().into_iter().next().expect("a row");
     for (locale, heading) in [
         (Locale::Ko, "## 가림을 만든 이야기"),
         (Locale::En, "## The Story Behind Garim"),
@@ -7075,21 +7077,23 @@ fn the_story_is_the_readmes_three_paragraphs_then_todays_three() {
         let paragraphs = readme_paragraphs(readme, heading);
         assert_eq!(paragraphs, readme_paragraphs(&crlf, heading), "{locale:?}");
         assert_eq!(paragraphs.len(), 3, "{locale:?}");
-        let (ctx, mut app) = on_screen(Screen::Story, System::Macos, locale);
-        let tree = pass_of(&ctx, &mut app);
-        let todays =
-            ["about-story-1", "about-story-2", "about-story-3"].map(|id| app.strings.label(id));
-        let heading = app.strings.label("about-story");
-        let mut order: Vec<&str> = paragraphs.clone();
-        order.push(&heading);
-        order.extend(todays.iter().map(String::as_str));
-        let tops: Vec<f32> = order.iter().map(|text| top_of(&tree, text)).collect();
-        assert!(
-            tops.windows(2).all(|pair| pair[0] < pair[1]),
-            "{locale:?} {tops:?}"
-        );
-        let (_, node) = node_of(&tree, Role::Heading, &heading).expect("no heading");
-        assert!(bounds(node).top() > tokens::size::TOPBAR, "{locale:?}");
+        let strings = Strings::for_system(locale, System::Macos);
+        let title = strings.label(settings_view::STORY_ID);
+        for facts in [covered_facts(), bare.clone()] {
+            let warning = window_view(&facts)
+                .bare_output_warning()
+                .map(|message| strings.text(message));
+            let tree = sub_tree(&strings, Screen::Story, &facts);
+            let texts = body_texts(&tree, warning.as_deref());
+            assert_eq!(texts, paragraphs, "{locale:?} warned {}", warning.is_some());
+            let headings: Vec<Option<&str>> = tree
+                .nodes
+                .iter()
+                .filter(|node| node.role() == Role::Heading)
+                .map(|node| node.label())
+                .collect();
+            assert_eq!(headings, [Some(title.as_str())], "{locale:?}");
+        }
     }
     let english = Strings::for_system(Locale::En, System::Macos);
     assert!(english.label("about-readme-1").contains('\u{2014}'));
@@ -7142,13 +7146,8 @@ fn the_maker_screen_shows_the_name_the_nickname_the_line_and_three_addresses() {
     }
 }
 
-/// Today's About's messages but its title, a frozen list: each must be
-/// drawn somewhere.
-const TODAYS_ABOUT: [&str; 22] = [
-    "about-story",
-    "about-story-1",
-    "about-story-2",
-    "about-story-3",
+/// Messages of `about.ftl`, a frozen list: each must be drawn somewhere.
+const TODAYS_ABOUT: [&str; 18] = [
     "about-author",
     "about-author-name",
     "about-author-line",
@@ -7171,22 +7170,7 @@ const TODAYS_ABOUT: [&str; 22] = [
 
 /// The texts of today's About that must not change, a frozen list: the
 /// message, its Korean and its English.
-const FROZEN_TEXTS: [(&str, &str, &str); 9] = [
-    (
-        "about-story-1",
-        "소개팅에서 만난 분이 계세요. 하루에 일곱 시간씩 화상 수업을 듣는데, 수업 내내 마스크를 쓰고 있다 보니 피부가 자꾸 상한다고 하시더라고요.",
-        "I met someone on a blind date. She sits through seven hours of online classes a day, and wearing a mask the whole time was giving her skin trouble.",
-    ),
-    (
-        "about-story-2",
-        "그 얘기를 듣고 참 안타까웠어요. 마스크를 직접 쓰지 않아도 화면에서는 쓴 것처럼 보이면 되지 않을까 싶어서 가림을 만들었어요.",
-        "It stayed with me. I thought: what if she did not have to wear one, as long as the screen showed one? So I made Garim.",
-    ),
-    (
-        "about-story-3",
-        "같은 고민을 하는 분이 분명 더 계실 것 같아, 누구나 무료로 쓸 수 있게 했어요. 편하게 써 주세요.",
-        "Others must have the same trouble, so it is free for anyone. I hope it helps.",
-    ),
+const FROZEN_TEXTS: [(&str, &str, &str); 6] = [
     (
         "about-author-line",
         "웹사이트와 응용프로그램 개발, 컨설팅을 하고 있어요. 개발 문의는 언제든 환영해요.",
@@ -7253,17 +7237,16 @@ fn every_info_tree(system: System, locale: Locale) -> Vec<Tree> {
     trees
 }
 
-/// Nothing of the former About screen is dropped: each of its messages but
-/// the title is carried by a node of one of the three screens or of
-/// Settings, in some state, in English and Korean, on every system (the
-/// automatic sentence and the line under it only on macOS, the only system
-/// on which About drew them); the texts that must not change are as
-/// frozen; and the version (on 버전, without and with the update check),
+/// Each message of [`TODAYS_ABOUT`] is carried by a node of one of the
+/// three screens or of Settings, in some state, in English and Korean, on
+/// every system (the automatic sentence and the line under it only on
+/// macOS, the only system that draws them); the texts that must not
+/// change are as frozen; and the version (on 버전, without and with the update check),
 /// the licence's identifier (in Settings), the homepage and the e-mail
 /// address (on 만든이) and the releases address (on 버전 with a newer
 /// release) are painted where they stand.
 #[test]
-fn every_sentence_of_todays_about_is_drawn_on_one_of_the_new_screens_or_in_settings() {
+fn every_listed_about_message_is_drawn_on_an_info_screen_or_in_settings() {
     let macos_only = [
         "about-update-sentence-automatic",
         "about-update-not-automatic",
@@ -7365,7 +7348,7 @@ fn nothing_on_the_info_screens_can_be_selected_or_copied() {
                 Screen::Story,
                 vec![
                     strings.label("about-readme-1"),
-                    strings.label("about-story-1"),
+                    strings.label("about-readme-3"),
                 ],
             ),
             (
@@ -8110,7 +8093,7 @@ fn each_info_screen_fits_and_scrolls_to_its_last_line() {
     {
         let (ctx, mut app) = on_screen(screen, System::Windows, locale);
         let last = match screen {
-            Screen::Story => app.strings.label("about-story-3"),
+            Screen::Story => app.strings.label("about-readme-3"),
             Screen::Maker => info_view::EMAIL.to_owned(),
             Screen::Licences => app.strings.label("licences-rust-libraries-licence"),
             _ => env!("CARGO_PKG_VERSION").to_owned(),
@@ -8156,7 +8139,7 @@ fn the_warning_strip_stays_above_the_scrolling_text() {
     let view = window_view(&facts);
     let warning = strings.text(view.bare_output_warning().expect("a warning"));
     let header = strings.label("about-readme-1");
-    let lower = strings.label("about-story-1");
+    let lower = strings.label("about-readme-3");
     let ctx = themed();
     let mut paint = |ui: &mut Ui| {
         let user = UserSettings::default();
@@ -21210,7 +21193,7 @@ fn the_story_screen_reaches_its_last_line_by_keyboard_alone() {
     let (ctx, mut app) = on_screen(Screen::Story, System::Windows, Locale::Pseudo);
     let (first, last) = (
         app.strings.label("about-readme-1"),
-        app.strings.label("about-story-3"),
+        app.strings.label("about-readme-3"),
     );
     let tree = pass_tall(&ctx, &mut app, height, Vec::new());
     assert!(!shown_in(&tree, &last, height), "premise: the story fits");
