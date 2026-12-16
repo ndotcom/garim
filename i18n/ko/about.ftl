@@ -50,6 +50,43 @@ about-update-failed = 확인하지 못했어요
 # draft (ADR-0026): not yet confirmed by the maintainer
 about-update-releases = 릴리스 페이지 열기
 
+# The install of a newer version (ADR-0029). The version stands after a
+# colon, never before a particle.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-now = 지금 설치
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-not-this-mac = 새 버전이 나왔어요: { $version }. 이 Mac에서는 가림이 설치할 수 없어요.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-not-applications = 새 버전이 나왔어요: { $version }. 응용 프로그램 폴더에 있을 때만 설치할 수 있어요.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-camera-off = 새 버전이 나왔어요: { $version }. Garim Camera를 켜면 설치할 수 있어요.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-cannot-change = 새 버전이 나왔어요: { $version }. 이 위치의 가림은 바꿀 수 없어요.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-not-this-copy = 새 버전이 나왔어요: { $version }. 이 가림은 새 버전을 설치할 수 없어요.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-offered = 새 버전이 나왔어요: { $version }. 지금 설치를 누르면 받아서 설치해요.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-downloading = 새 버전을 받고 있어요: { $version }
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-ready-automatic = 새 버전을 받았어요: { $version }. 가림 창을 닫아 두고 카메라를 쓰는 앱이 없으면 가림이 설치를 시도해요.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-ready = 새 버전을 받았어요: { $version }. 지금 설치를 누르면 설치해요.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-ready-held = 새 버전을 받았어요: { $version }. 카메라를 쓰는 앱이 있어서 지금은 설치할 수 없어요.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-installing = 설치하고 있어요: { $version }
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-failed-again-automatic = 설치하지 못했어요: { $version }. 가림을 다시 시작하면 가림이 다시 시도해요.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-failed-again = 설치하지 못했어요: { $version }. 가림을 다시 시작한 뒤에 다시 설치할 수 있어요.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-failed-by-hand = 설치하지 못했어요: { $version }. 릴리스 페이지에서 받아 주세요.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-fetch-failed-again = 새 버전을 받지 못했어요: { $version }. 나중에 가림이 다시 시도해요.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-fetch-failed-by-hand = 새 버전을 받지 못했어요: { $version }. 릴리스 페이지에서 받아 주세요.
+
 # The licences row (ui-spec 7.1). The licence keeps its English name, the
 # name it bears itself.
 # draft (licences row): not yet confirmed by the maintainer

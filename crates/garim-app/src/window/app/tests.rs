@@ -12,7 +12,7 @@ use crate::keeper::{LoopSignals, PASS_LEASE, Started, TICK, Timing};
 use crate::pipeline::{self, Detect, Limits, Pipeline};
 use crate::settings::FaceLost;
 use crate::theme::contrast::ratio;
-use crate::updater::{FailureKind, SelfOff, SelfVerdict, Version};
+use crate::updater::{FailureKind, InstallNotHere, InstallRetry, SelfOff, SelfVerdict, Version};
 use crate::view_model::tray::Glyph;
 use crate::view_model::{AppName, Liveness, Row, STRIP_CLOSE_ID};
 use crate::window::test_support::{
@@ -938,6 +938,7 @@ fn the_window_installs_the_theme_its_parts_carry() {
             access: CameraAccess::granted(),
             driver: DriverSetupSeam::not_applicable(),
             updates: UpdateSeam::unavailable(),
+            install_shown: InstallShown::Nothing,
             restart: RestartSeam::never(),
             event_loop_hook: None,
         };
@@ -15524,10 +15525,12 @@ fn tray_help_from_version_then_back_goes_to_main() {
     app.set_screen(&ctx, Screen::Version);
     pass_of(&ctx, &mut app);
     assert!(app.update_at_entry.is_some(), "no visit began");
+    assert!(app.install_at_entry.is_some(), "no visit began");
     record.borrow_mut().queued.push(TrayEvent::Help);
     pass_of(&ctx, &mut app);
     assert_eq!(app.screen, Screen::Help);
     assert!(app.update_at_entry.is_none());
+    assert!(app.install_at_entry.is_none());
     press(&ctx, &mut app, "window-back");
     assert_eq!(app.screen, Screen::Main);
 }
@@ -18825,6 +18828,7 @@ struct Arrival {
     back: Option<Screen>,
     left_main: bool,
     entry_value_set: bool,
+    install_entry_set: bool,
 }
 
 fn arrival(app: &App) -> Arrival {
@@ -18833,6 +18837,7 @@ fn arrival(app: &App) -> Arrival {
         back: app.back_target(),
         left_main: app.left_main,
         entry_value_set: app.update_at_entry.is_some(),
+        install_entry_set: app.install_at_entry.is_some(),
     }
 }
 
@@ -19161,6 +19166,10 @@ fn open_on_shows_the_named_screen() {
     pass_of(&ctx, &mut version);
     assert!(
         version.update_at_entry.is_some(),
+        "버전's visit did not begin"
+    );
+    assert!(
+        version.install_at_entry.is_some(),
         "버전's visit did not begin"
     );
 }
@@ -21549,12 +21558,6 @@ const NOTES: [UpdateNote; 3] = [
 /// first).
 fn version_at_the_minimum(system: System, note: UpdateNote) -> (Tree, f32, Vec<String>) {
     let strings = Strings::for_system(Locale::Pseudo, system);
-    let (_, facts) = bare_facts().into_iter().next().expect("a row");
-    let warning = strings.text(
-        window_view(&facts)
-            .bare_output_warning()
-            .expect("a warning"),
-    );
     let shown = ResultShown {
         look: UpdateLook::Newer {
             version: newer_version(),
@@ -21564,35 +21567,13 @@ fn version_at_the_minimum(system: System, note: UpdateNote) -> (Tree, f32, Vec<S
         finished: 1,
         live: false,
         note,
+        install: InstallShown::Nothing,
+        install_presses: 0,
+        install_changes: 0,
+        install_live: false,
     };
-    let start = english_start();
-    let user = UserSettings::default();
-    let mut paint = |ui: &mut Ui| {
-        paint_sub(
-            ui,
-            system,
-            (&strings, &start),
-            Screen::Version,
-            &facts,
-            (&user, None, true, Covering::On),
-            Some(&shown),
-        );
-    };
-    let ctx = themed();
+    let (tree, strip) = shown_at_the_minimum(system, &strings, &shown);
     let name = strings.label("about-update-check");
-    frame(&ctx, Vec::new(), &mut paint);
-    let mut reached = false;
-    for _ in 0..8 {
-        let tree = frame(&ctx, key(Key::Tab), &mut paint);
-        if focus_of(&tree).as_deref() == Some(name.as_str()) {
-            reached = true;
-            break;
-        }
-    }
-    assert!(reached, "{system:?} {note:?}: Tab never reached {name}");
-    frame(&ctx, Vec::new(), &mut paint);
-    let tree = frame(&ctx, Vec::new(), &mut paint);
-    let strip = bounds(showing(&tree, &warning).expect("no warning")).bottom();
     let sentence = match note {
         UpdateNote::Automatic => "about-update-sentence-automatic",
         UpdateNote::Pressed | UpdateNote::NotByItself => "about-update-sentence",
@@ -21610,6 +21591,49 @@ fn version_at_the_minimum(system: System, note: UpdateNote) -> (Tree, f32, Vec<S
         lines.push(strings.label("about-update-not-automatic"));
     }
     (tree, strip, lines)
+}
+
+/// 버전 showing `shown` at the window's minimum inner size, drawn by
+/// `paint_sub` on `system` in `strings` with the bare-face warning strip
+/// shown, after Tab has given 지금 확인 the focus; the tree of the pass
+/// after, and the strip's bottom.
+fn shown_at_the_minimum(system: System, strings: &Strings, shown: &ResultShown) -> (Tree, f32) {
+    let (_, facts) = bare_facts().into_iter().next().expect("a row");
+    let warning = strings.text(
+        window_view(&facts)
+            .bare_output_warning()
+            .expect("a warning"),
+    );
+    let start = english_start();
+    let user = UserSettings::default();
+    let mut paint = |ui: &mut Ui| {
+        paint_sub(
+            ui,
+            system,
+            (strings, &start),
+            Screen::Version,
+            &facts,
+            (&user, None, true, Covering::On),
+            Some(shown),
+        );
+    };
+    let ctx = themed();
+    let name = strings.label("about-update-check");
+    frame(&ctx, Vec::new(), &mut paint);
+    let mut reached = false;
+    for _ in 0..8 {
+        let tree = frame(&ctx, key(Key::Tab), &mut paint);
+        if focus_of(&tree).as_deref() == Some(name.as_str()) {
+            reached = true;
+            break;
+        }
+    }
+    let note = shown.note;
+    assert!(reached, "{system:?} {note:?}: Tab never reached {name}");
+    frame(&ctx, Vec::new(), &mut paint);
+    let tree = frame(&ctx, Vec::new(), &mut paint);
+    let strip = bounds(showing(&tree, &warning).expect("no warning")).bottom();
+    (tree, strip)
 }
 
 /// At the window's minimum size, in the pseudo locale, with the warning
@@ -21647,6 +21671,789 @@ fn the_version_screen_reaches_its_last_line_by_keyboard_alone() {
         let shown = painted_in_view(&tree, info_view::RELEASES_SHOWN);
         assert!(shown, "{system:?}: the releases row is out of view");
     }
+}
+
+// What 버전 shows of a newer version's install (ADR-0029): one status line,
+// 지금 설치, and the releases row. Nothing here makes a state: the tests set
+// it as the product's later slice will.
+
+/// Every install state the view draws, every reason and both retries,
+/// about the scripted newer version.
+fn install_states() -> Vec<InstallShown> {
+    let version = newer_version();
+    let reasons = [
+        InstallNotHere::NotThisMac,
+        InstallNotHere::NotInApplications,
+        InstallNotHere::CameraOff,
+        InstallNotHere::CannotChange,
+        InstallNotHere::NotThisCopy,
+    ];
+    let mut states: Vec<InstallShown> = reasons
+        .into_iter()
+        .map(|reason| InstallShown::NotHere(reason, version))
+        .collect();
+    states.extend([
+        InstallShown::Offered(version),
+        InstallShown::Downloading(version),
+        InstallShown::Ready(version),
+        InstallShown::ReadyHeld(version),
+        InstallShown::Installing(version),
+    ]);
+    for retry in [InstallRetry::Again, InstallRetry::ByHand] {
+        states.push(InstallShown::Failed(retry, version));
+        states.push(InstallShown::FetchFailed(retry, version));
+    }
+    states
+}
+
+/// The design's table for `state` under `note`: its line's message, 지금
+/// 설치 (`None`: not drawn; otherwise whether it is enabled while no check
+/// runs), and whether the releases row stands.
+fn install_table(state: InstallShown, note: UpdateNote) -> (&'static str, Option<bool>, bool) {
+    let automatic = note == UpdateNote::Automatic;
+    match state {
+        InstallShown::Nothing => panic!("no line for nothing"),
+        InstallShown::NotHere(InstallNotHere::NotThisMac, _) => {
+            ("about-install-not-this-mac", None, true)
+        }
+        InstallShown::NotHere(InstallNotHere::NotInApplications, _) => {
+            ("about-install-not-applications", None, true)
+        }
+        InstallShown::NotHere(InstallNotHere::CameraOff, _) => {
+            ("about-install-camera-off", None, true)
+        }
+        InstallShown::NotHere(InstallNotHere::CannotChange, _) => {
+            ("about-install-cannot-change", None, true)
+        }
+        InstallShown::NotHere(InstallNotHere::NotThisCopy, _) => {
+            ("about-install-not-this-copy", None, true)
+        }
+        InstallShown::Offered(_) => ("about-install-offered", Some(true), true),
+        InstallShown::Downloading(_) => ("about-install-downloading", None, false),
+        InstallShown::Ready(_) if automatic => ("about-install-ready-automatic", Some(true), false),
+        InstallShown::Ready(_) => ("about-install-ready", Some(true), false),
+        InstallShown::ReadyHeld(_) => ("about-install-ready-held", Some(true), false),
+        InstallShown::Installing(_) => ("about-install-installing", Some(false), false),
+        InstallShown::Failed(InstallRetry::Again, _) if automatic => {
+            ("about-install-failed-again-automatic", None, true)
+        }
+        InstallShown::Failed(InstallRetry::Again, _) => ("about-install-failed-again", None, true),
+        InstallShown::Failed(InstallRetry::ByHand, _) => {
+            ("about-install-failed-by-hand", None, true)
+        }
+        InstallShown::FetchFailed(InstallRetry::Again, _) => {
+            ("about-install-fetch-failed-again", None, true)
+        }
+        InstallShown::FetchFailed(InstallRetry::ByHand, _) => {
+            ("about-install-fetch-failed-by-hand", None, true)
+        }
+    }
+}
+
+/// Whether a download or an install runs in `state`.
+fn busy_state(state: InstallShown) -> bool {
+    matches!(
+        state,
+        InstallShown::Downloading(_) | InstallShown::Installing(_)
+    )
+}
+
+/// The setting and the verdict that give `note` on macOS.
+fn set_note(app: &mut App, script: &ScriptedUpdates, note: UpdateNote) {
+    let (setting, verdict) = match note {
+        UpdateNote::Pressed => (AutoUpdate::Off, SelfVerdict::Pending),
+        UpdateNote::Automatic => (AutoUpdate::On, SelfVerdict::Pending),
+        UpdateNote::NotByItself => (AutoUpdate::On, SelfVerdict::Off(SelfOff::NoTeamEntry)),
+    };
+    app.saved.user.auto_update = setting;
+    script.set_verdict(verdict);
+}
+
+/// An app on macOS in `locale`, over a scripted check in `look`, with
+/// `note` and the install's `state` set before 버전 is entered; after the
+/// visit's first drawn pass.
+fn version_under(
+    locale: Locale,
+    look: UpdateState,
+    state: InstallShown,
+    note: UpdateNote,
+) -> (egui::Context, App, ScriptedUpdates) {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.strings = Strings::for_system(locale, System::Macos);
+    let script = ScriptedUpdates::new(look);
+    set_note(&mut app, &script, note);
+    app.updates = script.seam();
+    (app.updates.set_wake)(Arc::from(waker(&ctx)));
+    app.set_install_shown(state);
+    app.set_screen(&ctx, Screen::Version);
+    pass_of(&ctx, &mut app);
+    (ctx, app, script)
+}
+
+/// The line `state` shows under `note`, in `app`'s language.
+fn install_text(app: &App, state: InstallShown, note: UpdateNote) -> String {
+    let (id, _, _) = install_table(state, note);
+    app.strings.install_line(id, &newer_version())
+}
+
+/// The one Label node showing `text` in `tree`: its id and live setting.
+fn one_line(tree: &Tree, text: &str) -> (NodeId, Option<Live>) {
+    let [(id, node)] = lines_showing(tree, text)[..] else {
+        panic!("{text}: not one line");
+    };
+    (id, node.live())
+}
+
+/// The name of 지금 설치.
+fn install_name(app: &App) -> String {
+    app.strings.label("about-install-now")
+}
+
+/// 지금 설치's node in `tree`, if drawn.
+fn install_button<'a>(tree: &'a Tree, app: &App) -> Option<&'a Node> {
+    node_of(tree, Role::Button, &install_name(app)).map(|(_, node)| node)
+}
+
+/// Scrolls 지금 설치 into the window and clicks it.
+fn click_install(ctx: &egui::Context, app: &mut App) {
+    let name = install_name(app);
+    wheel_until_node_inside(ctx, app, Role::Button, &name);
+    let tree = pass_of(ctx, app);
+    let at = bounds_of(&tree, Role::Button, &name).center();
+    click(ctx, at, |ui| app.both(ui));
+}
+
+/// The names of the nodes that carry a polite live property.
+fn polite(tree: &Tree) -> Vec<String> {
+    tree.nodes
+        .iter()
+        .filter(|node| node.live() == Some(Live::Polite))
+        .filter_map(|node| node.label().or(node.value()).map(str::to_owned))
+        .collect()
+}
+
+/// The names of the nodes that carry any live property, sorted.
+fn with_live(tree: &Tree) -> Vec<String> {
+    let mut names: Vec<String> = tree
+        .nodes
+        .iter()
+        .filter(|node| node.live().is_some())
+        .filter_map(|node| node.label().or(node.value()).map(str::to_owned))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Asserts that the bar's title and `line` are the only nodes of `tree`
+/// with a live property: one line, and no live ancestor of it.
+fn only_title_and(tree: &Tree, app: &App, line: &str) {
+    let mut expected = vec![app.strings.label(info_view::VERSION_ID), line.to_owned()];
+    expected.sort();
+    assert_eq!(with_live(tree), expected, "{line}");
+}
+
+/// Every state, under every note and in both languages: its one line (the
+/// message and its version), 지금 설치 drawn and enabled as the design's
+/// table says, the releases row, and 지금 확인 disabled only while a
+/// download or an install runs. No result line of the check stands beside
+/// it.
+#[test]
+fn each_install_state_draws_its_line_button_and_rows() {
+    for locale in [Locale::En, Locale::Ko] {
+        for note in NOTES {
+            for state in install_states() {
+                let case = format!("{locale:?} {note:?} {state:?}");
+                let (ctx, mut app, _) = version_under(locale, newer(), state, note);
+                let tree = pass_of(&ctx, &mut app);
+                let (_, install, releases) = install_table(state, note);
+                one_line(&tree, &install_text(&app, state, note));
+                for text in every_result_text(&app) {
+                    assert!(lines_showing(&tree, &text).is_empty(), "{case}: {text}");
+                }
+                let drawn = install_button(&tree, &app).map(|node| !node.is_disabled());
+                assert_eq!(drawn, install, "{case}");
+                let name = app.strings.label("about-update-releases");
+                assert_eq!(showing(&tree, &name).is_some(), releases, "{case}");
+                let (_, check) = check_button(&tree, &app);
+                assert_eq!(check.is_disabled(), busy_state(state), "{case}");
+            }
+        }
+    }
+}
+
+/// A download's or an install's line stays while a check runs.
+#[test]
+fn the_busy_lines_win_over_a_check() {
+    let version = newer_version();
+    let note = UpdateNote::Automatic;
+    for state in [
+        InstallShown::Downloading(version),
+        InstallShown::Installing(version),
+    ] {
+        let (ctx, mut app, _) = version_under(Locale::En, UpdateState::Checking, state, note);
+        let tree = pass_of(&ctx, &mut app);
+        one_line(&tree, &install_text(&app, state, note));
+        let checking = app.strings.label("about-update-checking");
+        assert!(lines_showing(&tree, &checking).is_empty(), "{state:?}");
+    }
+}
+
+/// Under every other state a running check shows the checking line alone,
+/// 지금 설치 (where drawn) disabled and the releases row as the state has
+/// it; once the check ends, whatever it found, the state's line is back.
+#[test]
+fn the_checking_line_wins_under_every_state_but_the_busy_two_and_the_state_returns() {
+    let note = UpdateNote::Pressed;
+    let answers = [
+        UpdateState::UpToDate,
+        newer(),
+        UpdateState::Failed(FailureKind::Connect),
+    ];
+    for state in install_states().into_iter().filter(|it| !busy_state(*it)) {
+        for answer in &answers {
+            let case = format!("{state:?} {answer:?}");
+            let (ctx, mut app, script) = version_under(Locale::En, newer(), state, note);
+            script.set(UpdateState::Checking);
+            let tree = pass_of(&ctx, &mut app);
+            let line = install_text(&app, state, note);
+            one_line(&tree, &app.strings.label("about-update-checking"));
+            assert!(lines_showing(&tree, &line).is_empty(), "{case}");
+            let (_, install, releases) = install_table(state, note);
+            let drawn = install_button(&tree, &app).map(|node| !node.is_disabled());
+            assert_eq!(drawn, install.map(|_| false), "{case}");
+            let name = app.strings.label("about-update-releases");
+            assert_eq!(showing(&tree, &name).is_some(), releases, "{case}");
+            script.finish(answer.clone());
+            let tree = pass_of(&ctx, &mut app);
+            one_line(&tree, &line);
+            for text in every_result_text(&app) {
+                assert!(lines_showing(&tree, &text).is_empty(), "{case}: {text}");
+            }
+        }
+    }
+}
+
+/// A state's line stands under every look but `Checking`, as the one line;
+/// under `Idle`, which shows no result, it has its node too.
+#[test]
+fn a_state_line_stands_under_every_other_look() {
+    let note = UpdateNote::Pressed;
+    let looks = [
+        UpdateState::Idle,
+        UpdateState::UpToDate,
+        newer(),
+        UpdateState::Failed(FailureKind::Tls),
+    ];
+    for state in install_states() {
+        for look in &looks {
+            let (ctx, mut app, _) = version_under(Locale::En, look.clone(), state, note);
+            let tree = pass_of(&ctx, &mut app);
+            let line = install_text(&app, state, note);
+            one_line(&tree, &line);
+            only_title_and(&tree, &app, &line);
+        }
+    }
+}
+
+/// 지금 확인 is disabled while a check runs and while a download or an
+/// install runs; enabled under every other state.
+#[test]
+fn check_now_is_disabled_only_while_checking_downloading_or_installing() {
+    let note = UpdateNote::Pressed;
+    for state in install_states() {
+        for look in [UpdateState::Idle, UpdateState::Checking, newer()] {
+            let checking = look == UpdateState::Checking;
+            let (ctx, mut app, _) = version_under(Locale::En, look.clone(), state, note);
+            let tree = pass_of(&ctx, &mut app);
+            let (_, check) = check_button(&tree, &app);
+            let disabled = checking || busy_state(state);
+            assert_eq!(check.is_disabled(), disabled, "{state:?} {look:?}");
+        }
+    }
+}
+
+/// Under a standing state a press of 지금 확인 asks once: with the switch
+/// off it is the only check there is.
+#[test]
+fn a_press_on_check_under_a_standing_state_asks_once() {
+    for state in install_states().into_iter().filter(|it| !busy_state(*it)) {
+        let (ctx, mut app, script) = version_under(Locale::En, newer(), state, UpdateNote::Pressed);
+        click_check(&ctx, &mut app);
+        shown_twice(&ctx, |ui| app.both(ui));
+        assert_eq!(script.triggers(), [Trigger::Press], "{state:?}");
+    }
+}
+
+/// 지금 설치 drawn disabled (offered or ready while a check runs, or while
+/// it installs) reports no press, by pointer or by keyboard, and keeps its
+/// place and its focus.
+#[test]
+fn install_now_is_disabled_and_reports_no_press_while_checking_or_installing() {
+    let version = newer_version();
+    let cases = [
+        (UpdateState::Checking, InstallShown::Offered(version)),
+        (UpdateState::Checking, InstallShown::Ready(version)),
+        (UpdateState::Checking, InstallShown::ReadyHeld(version)),
+        (newer(), InstallShown::Installing(version)),
+    ];
+    for (look, state) in cases {
+        let (ctx, mut app, script) =
+            version_under(Locale::En, look.clone(), state, UpdateNote::Pressed);
+        let node = install_button(&pass_of(&ctx, &mut app), &app).map(Node::is_disabled);
+        assert_eq!(node, Some(true), "{state:?}");
+        click_install(&ctx, &mut app);
+        let name = install_name(&app);
+        tab_to(&ctx, &mut app, &name);
+        frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(focus_of(&tree), Some(name), "{state:?}");
+        assert_eq!(app.install_presses, 0, "{state:?}");
+        assert_eq!(script.asks(), 0, "{state:?}");
+    }
+}
+
+/// A click on the enabled 지금 설치 counts one press, asks the update check
+/// nothing and leaves the state as it was: nothing is begun yet.
+#[test]
+fn install_now_counts_one_press_and_begins_nothing() {
+    let version = newer_version();
+    for state in [
+        InstallShown::Offered(version),
+        InstallShown::Ready(version),
+        InstallShown::ReadyHeld(version),
+    ] {
+        let (ctx, mut app, script) = version_under(Locale::En, newer(), state, UpdateNote::Pressed);
+        click_install(&ctx, &mut app);
+        shown_twice(&ctx, |ui| app.both(ui));
+        assert_eq!(app.install_presses, 1, "{state:?}");
+        assert_eq!(script.asks(), 0, "{state:?}");
+        assert_eq!(app.install_shown, state, "{state:?}");
+        assert_eq!(app.screen, Screen::Version, "{state:?}");
+    }
+}
+
+/// 지금 설치 is described by the status line as it is shown, which 지금
+/// 확인 is not: under `Ready` the ready line (지금 확인 keeps the
+/// sentence); under `Offered` while a check runs, the checking line.
+#[test]
+fn the_install_buttons_description_is_the_status_line_as_shown() {
+    let version = newer_version();
+    let note = UpdateNote::Pressed;
+    let ready = InstallShown::Ready(version);
+    let (ctx, mut app, _) = version_under(Locale::En, newer(), ready, note);
+    let tree = pass_of(&ctx, &mut app);
+    let line = install_text(&app, ready, note);
+    let install = install_button(&tree, &app).expect("지금 설치 drawn");
+    assert_eq!(install.description(), Some(line.as_str()));
+    let sentence = app.strings.label("about-update-sentence");
+    let (_, check) = check_button(&tree, &app);
+    assert_eq!(check.description(), Some(sentence.as_str()));
+    let offered = InstallShown::Offered(version);
+    let (ctx, mut app, _) = version_under(Locale::En, UpdateState::Checking, offered, note);
+    let tree = pass_of(&ctx, &mut app);
+    let checking = app.strings.label("about-update-checking");
+    let install = install_button(&tree, &app).expect("지금 설치 drawn");
+    assert_eq!(install.description(), Some(checking.as_str()));
+}
+
+/// The lines that say Garim installs or tries by itself are shown only
+/// under the automatic note; the other two notes show the other line.
+#[test]
+fn the_automatic_messages_are_used_only_under_the_automatic_note() {
+    let version = newer_version();
+    let pairs = [
+        (
+            InstallShown::Ready(version),
+            "about-install-ready-automatic",
+            "about-install-ready",
+        ),
+        (
+            InstallShown::Failed(InstallRetry::Again, version),
+            "about-install-failed-again-automatic",
+            "about-install-failed-again",
+        ),
+    ];
+    for (state, automatic, other) in pairs {
+        for note in NOTES {
+            let (ctx, mut app, _) = version_under(Locale::Ko, newer(), state, note);
+            let tree = pass_of(&ctx, &mut app);
+            let (shown, hidden) = if note == UpdateNote::Automatic {
+                (automatic, other)
+            } else {
+                (other, automatic)
+            };
+            let text = |id| app.strings.install_line(id, &version);
+            one_line(&tree, &text(shown));
+            assert!(lines_showing(&tree, &text(hidden)).is_empty(), "{note:?}");
+        }
+    }
+}
+
+/// Each of the sixteen lines names its version once, directly after ": ",
+/// in English and Korean, so no particle follows the number.
+#[test]
+fn every_state_names_its_version_after_a_colon() {
+    let version = newer_version();
+    for locale in [Locale::En, Locale::Ko] {
+        let strings = Strings::for_system(locale, System::Macos);
+        for id in info_view::INSTALL_LINE_IDS {
+            let text = strings.install_line(id, &version);
+            assert_eq!(text.matches("0.2.0").count(), 1, "{locale:?} {id}: {text}");
+            let after = text.contains(": 0.2.0.") || text.ends_with(": 0.2.0");
+            assert!(after, "{locale:?} {id}: {text}");
+        }
+        for state in install_states() {
+            let (id, _, _) = install_table(state, UpdateNote::Pressed);
+            assert!(info_view::INSTALL_LINE_IDS.contains(&id), "{state:?}");
+        }
+    }
+}
+
+/// A change of state under one look removes the line's node and adds a
+/// polite one.
+#[test]
+fn a_state_change_under_one_look_is_a_new_node() {
+    let version = newer_version();
+    let note = UpdateNote::Pressed;
+    let first = InstallShown::Offered(version);
+    let (ctx, mut app, _) = version_under(Locale::En, newer(), first, note);
+    let mut ids = vec![one_line(&pass_of(&ctx, &mut app), &install_text(&app, first, note)).0];
+    for state in [
+        InstallShown::Downloading(version),
+        InstallShown::Ready(version),
+        InstallShown::Installing(version),
+    ] {
+        app.set_install_shown(state);
+        let tree = pass_of(&ctx, &mut app);
+        let line = install_text(&app, state, note);
+        let (id, live) = one_line(&tree, &line);
+        assert_eq!(live, Some(Live::Polite), "{state:?}");
+        only_title_and(&tree, &app, &line);
+        assert!(!ids.contains(&id), "{state:?}");
+        ids.push(id);
+    }
+}
+
+/// `Ready` again after `Installing` (a postponed install) is a new node,
+/// announced, though the visit began under `Ready`.
+#[test]
+fn a_return_to_ready_after_installing_is_announced() {
+    let version = newer_version();
+    let note = UpdateNote::Automatic;
+    let ready = InstallShown::Ready(version);
+    let (ctx, mut app, _) = version_under(Locale::En, newer(), ready, note);
+    let line = install_text(&app, ready, note);
+    let (first, live) = one_line(&pass_of(&ctx, &mut app), &line);
+    assert_eq!(live, Some(Live::Off));
+    app.set_install_shown(InstallShown::Installing(version));
+    pass_of(&ctx, &mut app);
+    app.set_install_shown(ready);
+    let (again, live) = one_line(&pass_of(&ctx, &mut app), &line);
+    assert_eq!(live, Some(Live::Polite));
+    assert_ne!(again, first);
+}
+
+/// A scheduled check under a state (no press in the visit) changes neither
+/// the state's node nor its live setting: under `Downloading` the line
+/// stays the same node throughout; under `Offered` the checking line comes
+/// live-off and the state's node returns as it was, live-off.
+#[test]
+fn a_scheduled_check_under_a_state_never_changes_the_state_nodes_id_or_live_setting() {
+    let version = newer_version();
+    let note = UpdateNote::Automatic;
+    for state in [
+        InstallShown::Downloading(version),
+        InstallShown::Offered(version),
+    ] {
+        let (ctx, mut app, script) = version_under(Locale::En, newer(), state, note);
+        let line = install_text(&app, state, note);
+        let first = one_line(&pass_of(&ctx, &mut app), &line);
+        assert_eq!(first.1, Some(Live::Off), "{state:?}");
+        script.set(UpdateState::Checking);
+        let tree = pass_of(&ctx, &mut app);
+        if busy_state(state) {
+            assert_eq!(one_line(&tree, &line), first, "{state:?}: checking");
+        } else {
+            let checking = app.strings.label("about-update-checking");
+            assert_eq!(one_line(&tree, &checking).1, Some(Live::Off), "{state:?}");
+        }
+        script.finish(newer());
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(one_line(&tree, &line), first, "{state:?}: after");
+        assert_eq!(script.asks(), 0, "{state:?}");
+    }
+}
+
+/// A press of 지금 확인 under a standing state: the checking line and then
+/// the state's line are new polite nodes, whether the check finds the same
+/// version or fails.
+#[test]
+fn a_pressed_check_under_a_standing_state_ends_on_a_new_live_node() {
+    let version = newer_version();
+    let note = UpdateNote::Pressed;
+    let state = InstallShown::Offered(version);
+    for answer in [newer(), UpdateState::Failed(FailureKind::Timeout)] {
+        let (ctx, mut app, script) = version_under(Locale::En, newer(), state, note);
+        let line = install_text(&app, state, note);
+        let (first, _) = one_line(&pass_of(&ctx, &mut app), &line);
+        click_check(&ctx, &mut app);
+        let tree = pass_of(&ctx, &mut app);
+        let checking = app.strings.label("about-update-checking");
+        assert_eq!(one_line(&tree, &checking).1, Some(Live::Polite));
+        only_title_and(&tree, &app, &checking);
+        script.finish(answer.clone());
+        let tree = pass_of(&ctx, &mut app);
+        let (id, live) = one_line(&tree, &line);
+        assert_eq!(live, Some(Live::Polite), "{answer:?}");
+        assert_ne!(id, first, "{answer:?}");
+        only_title_and(&tree, &app, &line);
+    }
+}
+
+/// A press of 지금 설치 that leaves the state as it was is answered: the
+/// same line, a new polite node.
+#[test]
+fn a_press_of_install_that_changes_nothing_announces_the_line_again() {
+    let state = InstallShown::ReadyHeld(newer_version());
+    let note = UpdateNote::Pressed;
+    let (ctx, mut app, _) = version_under(Locale::En, newer(), state, note);
+    let line = install_text(&app, state, note);
+    let (first, _) = one_line(&pass_of(&ctx, &mut app), &line);
+    click_install(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    let (id, live) = one_line(&tree, &line);
+    assert_eq!(live, Some(Live::Polite));
+    assert_ne!(id, first);
+}
+
+/// A state the visit returns to is part of the page: live-off, though it
+/// came during the earlier visit.
+#[test]
+fn leaving_and_returning_under_the_same_state_is_not_live() {
+    let version = newer_version();
+    let note = UpdateNote::Pressed;
+    let (ctx, mut app, _) =
+        version_under(Locale::En, newer(), InstallShown::Offered(version), note);
+    let state = InstallShown::Downloading(version);
+    app.set_install_shown(state);
+    let line = install_text(&app, state, note);
+    assert_eq!(
+        one_line(&pass_of(&ctx, &mut app), &line).1,
+        Some(Live::Polite)
+    );
+    app.go_back(&ctx, false);
+    pass_of(&ctx, &mut app);
+    app.set_screen(&ctx, Screen::Version);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(one_line(&tree, &line).1, Some(Live::Off));
+    assert_eq!(polite(&tree), [app.strings.label(info_view::VERSION_ID)]);
+}
+
+/// Hiding the window ends 버전's visit for the install's line as leaving
+/// the screen does: a state that came during the visit is, once the window
+/// is shown again on 버전, part of the page and live-off.
+#[test]
+fn hiding_the_window_ends_the_install_keys_visit() {
+    let version = newer_version();
+    let note = UpdateNote::Pressed;
+    let (ctx, mut app, _) =
+        version_under(Locale::En, newer(), InstallShown::Offered(version), note);
+    let state = InstallShown::Downloading(version);
+    app.set_install_shown(state);
+    let line = install_text(&app, state, note);
+    assert_eq!(
+        one_line(&pass_of(&ctx, &mut app), &line).1,
+        Some(Live::Polite)
+    );
+    app.hide(&ctx);
+    app.show_window(&ctx);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Version);
+    assert_eq!(one_line(&tree, &line).1, Some(Live::Off));
+}
+
+/// A visit that began with no state and an idle look: a newer version and
+/// its offer arriving in one pass are one node, polite.
+#[test]
+fn a_state_set_during_a_visit_that_began_with_none_is_live() {
+    let note = UpdateNote::Pressed;
+    let (ctx, mut app, script) =
+        version_under(Locale::En, UpdateState::Idle, InstallShown::Nothing, note);
+    let state = InstallShown::Offered(newer_version());
+    script.finish(newer());
+    app.set_install_shown(state);
+    let tree = pass_of(&ctx, &mut app);
+    let line = install_text(&app, state, note);
+    assert_eq!(one_line(&tree, &line).1, Some(Live::Polite));
+    only_title_and(&tree, &app, &line);
+}
+
+/// With no press of 지금 확인 in the visit, a scheduled check under a
+/// standing state is announced neither at its start nor at its end: entered
+/// while it runs, or begun during the visit. Its checking line is
+/// live-off.
+#[test]
+fn a_scheduled_check_under_a_standing_state_is_silent_at_both_ends() {
+    let state = InstallShown::Offered(newer_version());
+    let note = UpdateNote::Automatic;
+    let checking = |app: &App| app.strings.label("about-update-checking");
+    for entered_checking in [true, false] {
+        let look = if entered_checking {
+            UpdateState::Checking
+        } else {
+            newer()
+        };
+        let (ctx, mut app, script) = version_under(Locale::En, look, state, note);
+        let title = app.strings.label(info_view::VERSION_ID);
+        let mut trees = vec![pass_of(&ctx, &mut app)];
+        if !entered_checking {
+            script.set(UpdateState::Checking);
+            trees.push(pass_of(&ctx, &mut app));
+        }
+        let during = trees.last().expect("a pass");
+        assert_eq!(one_line(during, &checking(&app)).1, Some(Live::Off));
+        script.finish(newer());
+        trees.push(pass_of(&ctx, &mut app));
+        for tree in &trees {
+            assert_eq!(
+                polite(tree),
+                std::slice::from_ref(&title),
+                "{entered_checking}"
+            );
+        }
+    }
+}
+
+/// The stated limit: once 지금 확인 was pressed in the visit, a later
+/// scheduled check under a standing state is announced at both ends, as one
+/// with no state is.
+#[test]
+fn after_a_press_in_the_visit_a_later_scheduled_check_is_announced() {
+    let state = InstallShown::Offered(newer_version());
+    let note = UpdateNote::Automatic;
+    let (ctx, mut app, script) = version_under(Locale::En, newer(), state, note);
+    click_check(&ctx, &mut app);
+    script.finish(newer());
+    pass_of(&ctx, &mut app);
+    script.set(UpdateState::Checking);
+    let tree = pass_of(&ctx, &mut app);
+    let checking = app.strings.label("about-update-checking");
+    assert_eq!(one_line(&tree, &checking).1, Some(Live::Polite));
+    script.finish(newer());
+    let tree = pass_of(&ctx, &mut app);
+    let line = install_text(&app, state, note);
+    assert_eq!(one_line(&tree, &line).1, Some(Live::Polite));
+    assert_eq!(script.triggers(), [Trigger::Press]);
+}
+
+/// The keyboard's focus on 지금 설치 moves to 지금 확인 when the state no
+/// longer has the button, even while 지금 확인 is disabled.
+#[test]
+fn focus_on_install_moves_to_check_when_the_button_goes() {
+    let version = newer_version();
+    let note = UpdateNote::Pressed;
+    let (ctx, mut app, _) =
+        version_under(Locale::En, newer(), InstallShown::Offered(version), note);
+    let name = install_name(&app);
+    tab_to(&ctx, &mut app, &name);
+    app.set_install_shown(InstallShown::Downloading(version));
+    pass_of(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(install_button(&tree, &app).is_none());
+    assert_eq!(focus_of(&tree), Some(check_name(&app)));
+}
+
+/// Every state fits the window's width in English, Korean and the pseudo
+/// locale, under every note: no node reaches past the window's edge.
+#[test]
+fn every_install_state_fits_in_every_language() {
+    let width = tokens::size::WINDOW_WIDTH + 0.5;
+    for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+        for note in NOTES {
+            for state in install_states() {
+                let (ctx, mut app, _) = version_under(locale, newer(), state, note);
+                let tree = pass_of(&ctx, &mut app);
+                for node in &tree.nodes {
+                    let rect = bounds(node);
+                    let name = node.label();
+                    let case = format!("{locale:?} {note:?} {state:?} {name:?} {rect:?}");
+                    assert!(rect.right() <= width, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// At the window's minimum size, in the pseudo locale, with the warning
+/// strip, under every note and every state (a newer version found): after
+/// Tab to 지금 확인 every line of the update block (the row, the sentence,
+/// the line under it where drawn, the state's line, 지금 설치 where drawn,
+/// the releases row where it stands) is painted wholly inside the scroll
+/// area's visible rect, under the strip.
+#[test]
+fn at_the_minimum_window_size_every_install_state_is_in_view_with_the_button() {
+    for system in SYSTEMS {
+        let strings = Strings::for_system(Locale::Pseudo, system);
+        for note in NOTES {
+            for state in install_states() {
+                let shown = ResultShown {
+                    look: UpdateLook::Newer {
+                        version: newer_version(),
+                        released: "2026-12-31".to_owned(),
+                    },
+                    presses: 1,
+                    finished: 1,
+                    live: false,
+                    note,
+                    install: state,
+                    install_presses: 0,
+                    install_changes: 1,
+                    install_live: false,
+                };
+                let (tree, strip) = shown_at_the_minimum(system, &strings, &shown);
+                for text in install_block_lines(&strings, &shown) {
+                    let (rect, clip) = painted_at(&tree, &text).unwrap_or_else(|| {
+                        panic!("{system:?} {note:?} {state:?}: {text} not painted")
+                    });
+                    let case = format!(
+                        "{system:?} {note:?} {state:?} {text}: {rect:?} in {clip:?}, strip {strip}"
+                    );
+                    assert!(clip.top() >= strip - 0.5, "{case}");
+                    assert!(rect.top() >= clip.top() - 0.5, "{case}");
+                    assert!(rect.bottom() <= clip.bottom() + 0.5, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// The texts painted on the update block's lines for `shown`, which holds
+/// an install state.
+fn install_block_lines(strings: &Strings, shown: &ResultShown) -> Vec<String> {
+    let sentence = match shown.note {
+        UpdateNote::Automatic => "about-update-sentence-automatic",
+        UpdateNote::Pressed | UpdateNote::NotByItself => "about-update-sentence",
+    };
+    let (id, install, releases) = install_table(shown.install, shown.note);
+    let mut lines = vec![
+        strings.label(info_view::VERSION_ID),
+        strings.label("about-update-check"),
+        env!("CARGO_PKG_VERSION").to_owned(),
+        strings.label(sentence),
+        strings.install_line(id, &newer_version()),
+    ];
+    if shown.note == UpdateNote::NotByItself {
+        lines.push(strings.label("about-update-not-automatic"));
+    }
+    if install.is_some() {
+        lines.push(strings.label("about-install-now"));
+    }
+    if releases {
+        lines.push(strings.label("about-update-releases"));
+        lines.push(info_view::RELEASES_SHOWN.to_owned());
+    }
+    lines
 }
 
 // The user's own picture: the panel, the read on its thread, the landing

@@ -134,7 +134,7 @@ use crate::source::AccessHandle;
 use crate::theme::tokens::{size, space};
 use crate::theme::{self, tokens};
 use crate::updater::schedule::{CheckSchedule, Gaps};
-use crate::updater::{Asked, SelfVerdict, Trigger, UpdateHandle, UpdateState};
+use crate::updater::{Asked, InstallShown, SelfVerdict, Trigger, UpdateHandle, UpdateState};
 use crate::view_model::tray::{CloseAction, TrayPresence, close_action, quit_allowed, tray_view};
 use crate::view_model::{
     self, Attempt, CameraItems, DriverFacts, DriverStep, Facts, Liveness, OwnFailure, OwnNote,
@@ -362,6 +362,10 @@ pub struct Parts {
     /// product's handle ([`UpdateSeam::of`]), [`UpdateSeam::unavailable`],
     /// or an example's [`UpdateSeam::answering`].
     pub updates: UpdateSeam,
+    /// What 버전 shows of a newer version's install at start (ADR-0029).
+    /// The product passes [`InstallShown::Nothing`]; the development
+    /// example names another state to show its line.
+    pub install_shown: InstallShown,
     /// How Garim restarts itself when it cannot see Garim Camera: over the
     /// one-instance lock ([`RestartSeam::of`]), or [`RestartSeam::never`].
     pub restart: RestartSeam,
@@ -747,6 +751,19 @@ struct ResultKey {
     finished: u64,
 }
 
+/// What names an install state's line on 버전: the state, how many times
+/// it changed, and the presses of 지금 설치 and of 지금 확인 handled. All
+/// but the state only rise, so a state that comes back, a press that
+/// leaves the state as it was, and a pressed check under a state each give
+/// a key the visit has not had.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InstallKey {
+    shown: InstallShown,
+    changes: u64,
+    presses: u64,
+    checks: u64,
+}
+
 /// What the window asks of the system it runs on: which system it is, for
 /// layout and wording, and the opener of an address. A seam, so the
 /// window's tests record what would be opened instead of opening it.
@@ -854,6 +871,7 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             // The check's state is read on every drawn pass of 버전 and
             // every logic pass: its wake only asks for one.
             app.take_updates(parts.updates, Arc::from(waker(&cc.egui_ctx)));
+            app.set_install_shown(parts.install_shown);
             app.opened_again = opened_again;
             app.reopen_hook = reopen_hook;
             app.restart_seam = parts.restart;
@@ -1706,6 +1724,17 @@ struct App {
     /// line's node carries it, so the same result after another press is a
     /// new node, which screen readers announce again.
     update_presses: u64,
+    /// What 버전 shows of a newer version's install ([`App::set_install_shown`]).
+    install_shown: InstallShown,
+    /// How many times [`App::install_shown`] changed: a state that comes
+    /// back is a new line, announced again.
+    install_changes: u64,
+    /// How many presses of 지금 설치 the window has handled.
+    install_presses: u64,
+    /// The install key of the visit's first drawn pass of 버전, kept
+    /// beside [`App::update_at_entry`] and cleared at the same places; a
+    /// state's line with this key is not announced, any other is.
+    install_at_entry: Option<InstallKey>,
     /// When the automatic update check is due (ADR-0029, section 6): one
     /// for the run, made by [`App::take_updates`] only where the system
     /// offers the check and the seam can check at all; `None` elsewhere.
@@ -1907,6 +1936,10 @@ impl App {
             updates: UpdateSeam::unavailable(),
             update_at_entry: None,
             update_presses: 0,
+            install_shown: InstallShown::Nothing,
+            install_changes: 0,
+            install_presses: 0,
+            install_at_entry: None,
             schedule: None,
             clocks: None,
             finished_seen: 0,
@@ -2015,6 +2048,7 @@ impl App {
         }
         if self.screen == Screen::Version && next != Screen::Version {
             self.update_at_entry = None;
+            self.install_at_entry = None;
         }
         if next != Screen::Settings {
             self.confirm = None;
@@ -3582,7 +3616,8 @@ impl App {
 
     /// Takes what was asked on 만든이, 버전 or 오픈소스 라이선스: an address
     /// goes to the opener; a press of 지금 확인 is counted and asks for one
-    /// check; the link to the licence's full text opens it, recording how
+    /// check; a press of 지금 설치 goes to [`App::ask_install`]; the link to
+    /// the licence's full text opens it, recording how
     /// (the second level of [`App::go_back`]'s return) and, when by the
     /// pointer, arming the guard as a row of Settings does. Taken before
     /// the bar's Back in the same pass, so a press in the pass that goes
@@ -3597,6 +3632,7 @@ impl App {
                 self.update_presses = self.update_presses.wrapping_add(1);
                 (self.updates.ask_update)(Trigger::Press, self.auto_on());
             }
+            AboutAction::InstallNow => self.ask_install(),
             AboutAction::OpenLicenceText { by_pointer } => {
                 self.set_screen(ctx, Screen::LicenceText);
                 // After `set_screen`, which clears both.
@@ -3661,13 +3697,57 @@ impl App {
             finished,
         };
         let entry = *self.update_at_entry.get_or_insert(key);
+        let (install_live, checks_moved) = self.install_at_visit();
+        // Under an install state the checking line is announced once 지금
+        // 확인 was pressed during this visit, so a scheduled check after such
+        // a press is announced too; before any press it says nothing.
+        let live = match self.install_shown {
+            InstallShown::Nothing => key != entry,
+            _ => checks_moved,
+        };
         Some(ResultShown {
             look,
             presses: self.update_presses,
             finished,
-            live: key != entry,
+            live,
             note: self.update_note(),
+            install: self.install_shown,
+            install_presses: self.install_presses,
+            install_changes: self.install_changes,
+            install_live,
         })
+    }
+
+    /// The install key of this pass of 버전, computed on every pass whatever
+    /// the line shows and kept at the visit's first: whether it moved off
+    /// that first key (a state's line is then announced), and whether the
+    /// presses of 지금 확인 moved since the visit began.
+    fn install_at_visit(&mut self) -> (bool, bool) {
+        let key = InstallKey {
+            shown: self.install_shown,
+            changes: self.install_changes,
+            presses: self.install_presses,
+            checks: self.update_presses,
+        };
+        let entry = *self.install_at_entry.get_or_insert(key);
+        (key != entry, key.checks != entry.checks)
+    }
+
+    /// Sets what 버전 shows of a newer version's install; a value that
+    /// differs from the one shown counts as a change, so its line is a new
+    /// node.
+    fn set_install_shown(&mut self, shown: InstallShown) {
+        if shown != self.install_shown {
+            self.install_shown = shown;
+            self.install_changes = self.install_changes.wrapping_add(1);
+        }
+    }
+
+    /// The place a press of 지금 설치 is handled: it is counted, so the
+    /// line it answers is announced again, and begins nothing yet.
+    fn ask_install(&mut self) {
+        self.install_presses = self.install_presses.wrapping_add(1);
+        // TODO(ADR-0029): begins the download or the install
     }
 
     /// What 버전 says about who asks: only a press where the automatic
@@ -3796,6 +3876,7 @@ impl App {
         self.guarded_press = false;
         self.open_after_request = None;
         self.update_at_entry = None;
+        self.install_at_entry = None;
         self.set_window_visible(ctx, false);
         self.preview.idle(&self.keeper, Some(false));
         self.saved.flush();
