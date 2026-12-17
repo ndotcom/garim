@@ -1586,7 +1586,9 @@ and shown to the maintainer before the integration branch merges to
 main.
 
 - **What is fetched, and when.** Until the unattended slice nothing is
-  fetched by itself: a press of 지금 설치 is the only cause. One attempt
+  fetched by itself: a press of 지금 설치 is the only cause (a press on
+  a file that is ready begins the install with the slice that installs;
+  before it, it does nothing). One attempt
   per press; no retry by itself. The numbers: 20 minutes in all for one
   download; 60 seconds for one read that stalls (the client's per-read
   timeout: it does not cover the name lookup and the TCP connection,
@@ -1599,14 +1601,23 @@ main.
 - **A refusal is by file.** A fetched file that is refused is refused
   as that file (version, name, size, SHA-256), and that file is not
   fetched again in the run; the same version signed again is another
-  file and is offered afresh.
+  file and is offered afresh. Only a file whose length or SHA-256 is
+  not the signed one is refused (and a caller's error). Every other
+  failure (no connection, TLS, the deadline or the 60 second bound, a
+  status, a redirect, a short body, the file system, a failed thread)
+  bars nothing: the button may be pressed again, any number of times,
+  and nothing is retried by itself.
 - **While the camera extension's state is unknown** the Version screen
   shows nothing that offers or promises an install: no offer, no
   "ready", no camera-off line. This departs from the two-valued reading
   of the amendment of 2026-12-15, item 1, so that no line stands on a
   fact that was not read. The Version screen asks for a new read at
-  once and then at most every 5 seconds while it is visible, and what
-  the extension answers decides what is shown.
+  once and then at most every 5 seconds, while the window is not hidden
+  to the tray and the extension's answer decides what the screen shows
+  (a file is ready, or no lasting reason stands and no download runs);
+  while a lasting reason is shown or a download runs nothing is asked.
+  A window that is minimised, covered or on another Space counts as not
+  hidden to the tray: a stated cost.
 
 ## Pros and Cons of the Options
 

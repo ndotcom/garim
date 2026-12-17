@@ -1580,19 +1580,27 @@ fixed value as the camera select's guard in 7.)
   standing install state's line; (4) otherwise the check's result as
   above. Under the line, on a row of its own at the trailing end, one
   button 지금 설치 ("Install now") for the three states that can be
-  pressed (offered; ready; a download that failed in passing); 지금
+  pressed (offered; ready; a download that failed in passing; a press
+  on ready begins the install with the slice that installs, and before
+  it does nothing); 지금
   확인 is disabled while a check runs and while a version is fetched or
   installed. With the pressed download (slice G9b2) the states offered,
-  fetching, ready, not fetched and three of the "not possible here"
-  reasons are reachable; installing and not installed come with the
-  slice that installs. Until the unattended slice a press is the only
+  fetching, ready and not fetched are reachable, and all five "not
+  possible here" reasons (three were reachable before it; it adds "not
+  in Applications" and "the camera is off", and gives "cannot be
+  changed" its second cause, a copy the user may not write); installing
+  and not installed come with the slice that installs. Until the unattended slice a press is the only
   way anything is fetched: "offered" is shown with automatic update on
   as well, and the line "나중에 가림이 다시 시도해요" is not reachable.
   While the camera extension's state is unknown the line shows nothing
   of the install: no offer, no "ready" and no camera-off line, which is
   shown only while the extension is known to be off (ADR-0029's second
   amendment of 2026-12-17); the Version screen asks for a new read at
-  once and then at most every 5 seconds while it is visible. The lines,
+  once and then at most every 5 seconds, while the window is not hidden
+  to the tray and the extension's answer decides what the screen shows
+  (a file is ready, or no lasting reason stands and no download runs).
+  A window that is minimised, covered or on another Space counts as
+  not hidden: a stated cost. The lines,
   each
   ending in the version after a colon where the sentence would need a
   particle on it:
