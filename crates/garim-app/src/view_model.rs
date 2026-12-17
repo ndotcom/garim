@@ -4351,11 +4351,25 @@ mod tests {
     /// Refused and granted read as unknown does; the named tests
     /// `a_refusal_reads_the_panel` and
     /// `a_windows_permission_error_with_granted_access_reads_the_panel` pin
-    /// them, which keeps this run near six seconds in a debug build.
+    /// them, which keeps the sweep smaller; a test that walks it all with
+    /// several views per fact is split by [`facts_published`].
     fn every_facts() -> impl Iterator<Item = Facts> {
+        facts_published(&PUBLISHED)
+    }
+
+    /// Every value `every_facts` gives the last published frame's policy.
+    const PUBLISHED: [Option<PolicyOutput>; 4] = [None, COVERED, Some(AS_IS), Some(NOT_COVERING)];
+
+    /// How many facts `facts_published` gives for one published value:
+    /// `every_facts` gives four times as many.
+    const FACTS_PER_PUBLISHED: usize = 2 * 2 * 2 * 383_616;
+
+    /// The part of `every_facts` whose published policy is one of
+    /// `published`: the same facts in the same order, so the parts of a
+    /// split sweep cover exactly the whole.
+    fn facts_published(published: &[Option<PolicyOutput>]) -> impl Iterator<Item = Facts> {
         let pairs = picture_pairs();
         let liveness = [Liveness::NotStarted, Liveness::Stopped, Liveness::Live];
-        let published = [None, COVERED, Some(AS_IS), Some(NOT_COVERING)];
         let sessions = [
             SessionState::Owner,
             SessionState::NotOwner,
@@ -4385,6 +4399,7 @@ mod tests {
             * 4
             * 2
             * 2;
+        assert_eq!(count, published.len() * FACTS_PER_PUBLISHED);
         (0..count).map(move |mut i| {
             let (garim_camera_app, normal_camera_app) = pick(&names, &mut i);
             let (picture, composed) = pick(&pairs, &mut i);
@@ -4394,7 +4409,7 @@ mod tests {
                 liveness: pick(&liveness, &mut i),
                 picture,
                 composed,
-                published: pick(&published, &mut i),
+                published: pick(published, &mut i),
                 readers: pick(&READERS, &mut i),
                 reader_lately: pick(&[false, true], &mut i),
                 session: pick(&sessions, &mut i),
@@ -7044,11 +7059,69 @@ mod tests {
         }
     }
 
+    // A background note changes no row but its three, and on those only the
+    // strip. One sweep of `every_facts`, split by the published policy; each
+    // part asserts how many (fact, note) pairs fell on the three rows.
+
     #[test]
-    fn a_background_note_changes_no_other_row() {
+    fn a_background_note_changes_no_other_row_published_none() {
+        assert_a_background_note_changes_no_other_row(PUBLISHED[0], 79_872);
+    }
+
+    #[test]
+    fn a_background_note_changes_no_other_row_published_covered() {
+        assert_a_background_note_changes_no_other_row(PUBLISHED[1], 79_872);
+    }
+
+    #[test]
+    fn a_background_note_changes_no_other_row_published_as_is() {
+        assert_a_background_note_changes_no_other_row(PUBLISHED[2], 18_432);
+    }
+
+    #[test]
+    fn a_background_note_changes_no_other_row_published_not_covering() {
+        assert_a_background_note_changes_no_other_row(PUBLISHED[3], 18_432);
+    }
+
+    /// The four parts above cover `every_facts` exactly: one part per
+    /// published value, each asserting its own count; a fifth value changes
+    /// `PUBLISHED`'s length and fails this.
+    const _: () = assert!(PUBLISHED.len() * FACTS_PER_PUBLISHED == 2 * 2 * 4 * 2 * 383_616);
+
+    /// A part of `facts_published` is the whole's facts of that value, in
+    /// the whole's order: a part that decoded its value's digit with the
+    /// whole's radix would walk a quarter of itself four times, which no
+    /// count sees. The first 10,000 reach past the first block of the
+    /// published digit (1,776 facts). The whole is `facts_published` over
+    /// all four values, so this catches a wrong radix for the published
+    /// digit but not that digit moved to another position in the decoding
+    /// (part and whole would move together); its position is pinned by
+    /// nothing but reading.
+    #[test]
+    fn a_part_of_every_facts_is_the_wholes_facts_of_its_value() {
+        for value in PUBLISHED {
+            let whole = every_facts().filter(|facts| facts.published == value);
+            assert!(
+                facts_published(&[value])
+                    .take(10_000)
+                    .eq(whole.take(10_000)),
+                "{value:?}"
+            );
+        }
+    }
+
+    /// The check of the four tests above over the facts whose published
+    /// policy is `published`; asserts that the whole part was walked and
+    /// that exactly `on_rows` (fact, note) pairs fell on the three rows.
+    fn assert_a_background_note_changes_no_other_row(
+        published: Option<PolicyOutput>,
+        on_rows: usize,
+    ) {
         let three = [Row::FaceCovered, Row::NoPerson, Row::FaceNotFoundBlurred];
-        let mut on_three = 0_u64;
-        for input in every_facts() {
+        let (mut walked, mut on_three) = (0_usize, 0_usize);
+        for input in facts_published(&[published]) {
+            assert_eq!(input.published, published, "{input:?}");
+            walked += 1;
             let without = view(&input);
             for (note, id) in BACKGROUND_NOTES {
                 let with = view(&Facts {
@@ -7071,7 +7144,8 @@ mod tests {
                 }
             }
         }
-        assert!(on_three > 0);
+        assert_eq!(walked, FACTS_PER_PUBLISHED, "{published:?}");
+        assert_eq!(on_three, on_rows, "{published:?}");
     }
 
     // The own picture's notes.

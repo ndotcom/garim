@@ -6,8 +6,9 @@
 //! bounded real waits are: the 10 ms condition-variable timeout of
 //! `wait_launch_step_returns_false_when_the_step_never_ends`; the 2 s
 //! `recv_timeout` of `wait_launch_step_is_woken_when_the_step_ends`; and
-//! the channel waits of the `Blocking` system (`HOLD`, 300 ms), which a
-//! passing run ends as soon as the other side sends.
+//! the channel waits of the `Blocking` and `HeldActivation` systems and of
+//! `hold_queue` (`HOLD`, 300 ms), which a passing run ends as soon as the
+//! other side sends.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -2052,6 +2053,197 @@ fn the_read_a_late_last_answer_asks_for_clears_the_caps_answer() {
     );
 }
 
+// --- requests at rest -------------------------------------------------------
+
+fn rests(machine: &Machine) -> bool {
+    machine.snapshot().requests_at_rest
+}
+
+#[test]
+fn requests_are_not_at_rest_before_the_launch_step_has_ended() {
+    assert!(!rests(&Machine::new(Bounds::PRODUCT)), "a new machine");
+    let (machine, _) = started();
+    assert!(!rests(&machine), "the launch read is pending");
+}
+
+#[test]
+fn requests_are_at_rest_when_the_launch_submits_nothing() {
+    let (mut machine, read) = started();
+    machine.step(failed(read, 1));
+    assert!(rests(&machine), "the launch read failed");
+    for entries in [&[][..], &[OFF]] {
+        let (mut machine, read) = started();
+        let effects = machine.step(found(read, entries));
+        assert_eq!(activations_in(&effects), [] as [u64; 0]);
+        assert!(rests(&machine), "no switched-on copy: {entries:?}");
+    }
+}
+
+#[test]
+fn requests_are_at_rest_outside_an_installed_bundle_once_started() {
+    let mut machine = Machine::new(Bounds::PRODUCT);
+    assert!(!rests(&machine));
+    machine.step(Event::Start(not_installed()));
+    assert!(rests(&machine));
+    machine.step(Event::Request);
+    assert!(rests(&machine), "nothing is submitted");
+}
+
+#[test]
+fn the_launch_request_is_at_rest_only_at_its_last_answer() {
+    let last_answers: [fn(u64) -> Event; 3] = [
+        completed,
+        |id| failed(id, 9),
+        // Stepped on the machine alone: the shell raises "not submitted"
+        // only in the step that submits, never after an earlier answer.
+        |id| Event::NotSubmitted { id },
+    ];
+    for last in last_answers {
+        let (mut machine, activation) = launch_requesting();
+        assert!(!rests(&machine), "alive");
+        machine.step(Event::Replacing { id: activation });
+        assert!(!rests(&machine), "replacing is no answer");
+        machine.step(Event::ReplacementCancelled { id: activation });
+        assert_eq!(machine.phase, Phase::Ended);
+        assert!(!rests(&machine), "an answer, not the last");
+        let event = last(activation);
+        machine.step(event.clone());
+        assert!(rests(&machine), "{event:?}");
+    }
+}
+
+#[test]
+fn a_request_awaiting_approval_is_not_at_rest() {
+    let mut machine = launched(&[]);
+    assert!(rests(&machine));
+    let activation = requested(&mut machine);
+    assert!(!rests(&machine));
+    let read = read_after(&mut machine, Event::NeedsApproval { id: activation });
+    assert!(!rests(&machine), "needs approval");
+    for event in [
+        found(read, &[OFF]),
+        Event::Listed(false),
+        Event::Refresh,
+        Event::Timer(Timer::Cap(activation)),
+    ] {
+        machine.step(event.clone());
+        assert!(!rests(&machine), "{event:?}");
+    }
+    machine.step(completed(activation));
+    assert!(rests(&machine));
+}
+
+#[test]
+fn a_request_given_up_at_its_cap_is_not_at_rest_until_its_late_last_answer() {
+    let late_answers: [fn(u64) -> Event; 2] = [completed, |id| failed(id, 9)];
+    for late in late_answers {
+        let mut machine = launched(&[]);
+        let first = requested(&mut machine);
+        machine.step(Event::Timer(Timer::Cap(first)));
+        assert_eq!(machine.request_alive, None, "the button's slot is free");
+        assert!(!rests(&machine), "given up, still without its last answer");
+        let second = requested(&mut machine);
+        machine.step(completed(second));
+        assert!(!rests(&machine), "the first is still outstanding");
+        let event = late(first);
+        machine.step(event.clone());
+        assert!(rests(&machine), "{event:?}");
+    }
+}
+
+#[test]
+fn the_buttons_request_is_not_at_rest_until_its_last_answer() {
+    let mut machine = launched(&[ON]);
+    assert!(rests(&machine));
+    let activation = requested(&mut machine);
+    assert!(!rests(&machine));
+    for event in [Event::Request, Event::Replacing { id: activation }] {
+        machine.step(event.clone());
+        assert!(!rests(&machine), "{event:?}");
+    }
+    machine.step(completed(activation));
+    assert!(rests(&machine));
+}
+
+/// Steps looks, a refresh and a reported change, answers each read they
+/// ask for (found, failed, or left to its bound, in turn), and fires every
+/// timer they arm but a request's cap, until nothing is left; checks after
+/// each step that the fact is still `rests`. The kinds stepped.
+fn reads_looks_and_timers(machine: &mut Machine, rests_before: bool) -> BTreeSet<EventKind> {
+    let mut pending = VecDeque::from([
+        Event::Refresh,
+        Event::Observed,
+        Event::Listed(true),
+        Event::Listed(false),
+        Event::Listed(true),
+    ]);
+    let mut kinds = BTreeSet::new();
+    let mut reads = 0;
+    for _ in 0..200 {
+        let Some(event) = pending.pop_front() else {
+            return kinds;
+        };
+        kinds.insert(event_kind(&event));
+        let effects = machine.step(event.clone());
+        assert_eq!(activations_in(&effects), [] as [u64; 0]);
+        assert_eq!(rests(machine), rests_before, "{event:?}");
+        for effect in effects {
+            match effect {
+                Effect::SubmitRead(id) => {
+                    reads += 1;
+                    match reads % 3 {
+                        0 => pending.push_back(failed(id, 1)),
+                        1 => pending.push_back(found(id, &[ON])),
+                        _ => {}
+                    }
+                }
+                Effect::After(Timer::Cap(_), _) => {}
+                Effect::After(timer, _) => pending.push_back(Event::Timer(timer)),
+                _ => {}
+            }
+        }
+    }
+    panic!("the steps did not run out");
+}
+
+#[test]
+fn reads_looks_and_their_timers_leave_requests_at_rest_as_it_was() {
+    let mut kinds = BTreeSet::new();
+    // At rest, and at rest after a replacement (for the stay and the check).
+    let mut machine = launched(&[ON]);
+    kinds.extend(reads_looks_and_timers(&mut machine, true));
+    let mut machine = launched(&[ON]);
+    let activation = requested(&mut machine);
+    machine.step(Event::Replacing { id: activation });
+    machine.step(completed(activation));
+    kinds.extend(reads_looks_and_timers(&mut machine, true));
+    // A request alive after the launch.
+    let mut machine = launched(&[ON]);
+    let activation = requested(&mut machine);
+    machine.step(Event::Replacing { id: activation });
+    kinds.extend(reads_looks_and_timers(&mut machine, false));
+    // An id outstanding after a cap.
+    let mut machine = launched(&[ON]);
+    let activation = requested(&mut machine);
+    machine.step(Event::Timer(Timer::Cap(activation)));
+    kinds.extend(reads_looks_and_timers(&mut machine, false));
+    for kind in [
+        EventKind::Refresh,
+        EventKind::Observed,
+        EventKind::Found,
+        EventKind::Failed,
+        EventKind::Listed,
+        EventKind::ReadBound,
+        EventKind::Retry,
+        EventKind::Burst,
+        EventKind::Settle,
+        EventKind::LostCheck,
+        EventKind::Stayed,
+    ] {
+        assert!(kinds.contains(&kind), "{kind:?} was not stepped");
+    }
+}
+
 // --- the driver -------------------------------------------------------------
 
 const HOUR: Duration = Duration::from_secs(3600);
@@ -2165,9 +2357,11 @@ fn wake_is_called_once_per_change_of_the_value() {
     driver.request();
     barrier(&driver);
     let activation = lock(&submits).last().map_or(0, |&(_, id)| id);
+    // The submitted request made "requests at rest" false.
+    assert_eq!(wakes.load(Ordering::Relaxed), 3);
     send(&driver, Event::NeedsApproval { id: activation });
     assert_eq!(driver.state(), DriverSetup::AwaitingApproval);
-    assert_eq!(wakes.load(Ordering::Relaxed), 3);
+    assert_eq!(wakes.load(Ordering::Relaxed), 4);
 }
 
 #[test]
@@ -2595,6 +2789,7 @@ fn the_snapshot_is_one_word() {
                         may_open,
                         replacing: false,
                         listed_stays: false,
+                        requests_at_rest: false,
                     };
                     assert_eq!(unpack(pack(snapshot)), snapshot);
                 }
@@ -2865,6 +3060,35 @@ fn a_panic_while_listed_stays_is_published_clears_it_with_one_wake() {
 }
 
 #[test]
+fn a_panic_makes_requests_not_at_rest_for_the_rest_of_the_process() {
+    // The first two reads submitted (ids 1 and 3) go through; the third,
+    // the refresh's read 4, panics in its submit.
+    let driver = Driver::new(Panicking::new(3), NEVER, installed);
+    barrier(&driver);
+    for event in [found(1, &[ON]), completed(2), found(3, &[ON])] {
+        send(&driver, event);
+    }
+    let published = driver.snapshot();
+    assert!(published.requests_at_rest && published.may_open);
+    let wakes = counted_wakes(&driver);
+    driver.refresh();
+    barrier(&driver);
+    assert!(driver.shared.broken.load(Ordering::Acquire));
+    assert!(!driver.snapshot().requests_at_rest);
+    assert_eq!(wakes.load(Ordering::Relaxed), 1, "the panic's own wake");
+    assert!(
+        lock(&driver.shared.machine).quiet(),
+        "the machine holds the fact"
+    );
+    send(&driver, Event::Listed(true));
+    assert_eq!(wakes.load(Ordering::Relaxed), 2, "listed changed");
+    assert!(
+        !driver.snapshot().requests_at_rest,
+        "for the rest of the process"
+    );
+}
+
+#[test]
 fn wake_is_called_when_only_listed_stays_flips() {
     let (driver, _) = driver_with(NEVER, false);
     send(&driver, found(1, &[ON]));
@@ -3087,12 +3311,268 @@ fn a_driver_publishes_unknown_before_its_launch_step_has_ended() {
             may_open: false,
             replacing: false,
             listed_stays: false,
+            requests_at_rest: false,
         }
     );
     assert_eq!(driver.state(), DriverSetup::Unknown);
     assert_eq!(driver.camera_listed(), None);
     drop(held);
     barrier(&driver);
+}
+
+// --- requests asked and not yet stepped --------------------------------------
+
+/// Queues a block that holds the driver's queue until the returned sender
+/// sends, or `HOLD` has passed; returns at once, with the receiver told
+/// when the block runs.
+fn queue_hold(driver: &Driver) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered, blocked) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    driver.shared.queue.exec_async(move || {
+        let _ = entered.send(());
+        let _ = released.recv_timeout(HOLD);
+    });
+    (blocked, release)
+}
+
+/// `queue_hold`, returning once the block runs.
+fn hold_queue(driver: &Driver) -> mpsc::Sender<()> {
+    let (blocked, release) = queue_hold(driver);
+    assert_eq!(blocked.recv_timeout(HOLD), Ok(()));
+    release
+}
+
+fn stepped_a_request(driver: &Driver) -> bool {
+    stepped_requests(driver) > 0
+}
+
+fn stepped_requests(driver: &Driver) -> usize {
+    lock(&driver.shared.seen)
+        .iter()
+        .filter(|e| **e == Event::Request)
+        .count()
+}
+
+#[test]
+fn two_requests_keep_requests_at_rest_false_until_both_are_stepped() {
+    let (driver, submits) = driver_with(NEVER, false);
+    send(&driver, found(1, &[]));
+    assert!(driver.snapshot().requests_at_rest);
+    // On the queue: hold A, request 1, hold B, request 2.
+    let release_a = hold_queue(&driver);
+    driver.request();
+    let (entered_b, release_b) = queue_hold(&driver);
+    driver.request();
+    assert_eq!(driver.shared.asked.load(Ordering::Acquire), 2);
+    assert!(!driver.snapshot().requests_at_rest);
+    assert_eq!(stepped_requests(&driver), 0);
+    assert_eq!(*lock(&submits), [(Kind::Read, 1)]);
+    // Request 1 is stepped and submits activation 2; request 2 waits.
+    release_a.send(()).unwrap();
+    assert_eq!(entered_b.recv_timeout(HOLD), Ok(()));
+    assert_eq!(stepped_requests(&driver), 1);
+    assert_eq!(driver.shared.asked.load(Ordering::Acquire), 1);
+    assert!(!driver.snapshot().requests_at_rest, "request 2 is asked");
+    assert_eq!(*lock(&submits), [(Kind::Read, 1), (Kind::Activation, 2)]);
+    // Request 2 finds activation 2 alive and submits nothing.
+    release_b.send(()).unwrap();
+    barrier(&driver);
+    assert_eq!(stepped_requests(&driver), 2);
+    assert_eq!(driver.shared.asked.load(Ordering::Acquire), 0);
+    assert_eq!(*lock(&submits), [(Kind::Read, 1), (Kind::Activation, 2)]);
+    assert!(!driver.snapshot().requests_at_rest, "alive at the system");
+    send(&driver, completed(2));
+    assert!(driver.snapshot().requests_at_rest);
+}
+
+#[test]
+fn a_second_request_keeps_requests_at_rest_false_after_the_first_changed_nothing() {
+    let (system, submits) = fake(false);
+    let driver = Driver::new(system, NEVER, not_installed);
+    barrier(&driver);
+    assert!(driver.snapshot().requests_at_rest);
+    // On the queue: hold A, request 1, hold B, request 2.
+    let release_a = hold_queue(&driver);
+    driver.request();
+    let (entered_b, release_b) = queue_hold(&driver);
+    driver.request();
+    // Request 1 is stepped and changes nothing; request 2 waits.
+    release_a.send(()).unwrap();
+    assert_eq!(entered_b.recv_timeout(HOLD), Ok(()));
+    assert_eq!(stepped_requests(&driver), 1);
+    assert!(
+        !driver.snapshot().requests_at_rest,
+        "request 2 is asked and not stepped"
+    );
+    release_b.send(()).unwrap();
+    barrier(&driver);
+    assert_eq!(stepped_requests(&driver), 2);
+    assert!(driver.snapshot().requests_at_rest);
+    assert!(lock(&submits).is_empty());
+}
+
+#[test]
+fn a_driver_shows_requests_at_rest_when_its_launch_has_ended() {
+    let (driver, _) = driver_with(NEVER, false);
+    assert!(!driver.snapshot().requests_at_rest, "the launch read runs");
+    send(&driver, found(1, &[]));
+    assert!(driver.snapshot().requests_at_rest);
+}
+
+#[test]
+fn a_posted_request_makes_requests_at_rest_false_before_its_step_runs() {
+    let (driver, submits) = driver_with(NEVER, false);
+    send(&driver, found(1, &[]));
+    assert!(driver.snapshot().requests_at_rest);
+    let release = hold_queue(&driver);
+    driver.request();
+    assert!(
+        !driver.snapshot().requests_at_rest,
+        "asked, not yet stepped"
+    );
+    assert!(!stepped_a_request(&driver));
+    assert_eq!(*lock(&submits), [(Kind::Read, 1)]);
+    release.send(()).unwrap();
+    barrier(&driver);
+    assert_eq!(*lock(&submits), [(Kind::Read, 1), (Kind::Activation, 2)]);
+    assert!(!driver.snapshot().requests_at_rest, "alive at the system");
+    send(&driver, completed(2));
+    assert!(driver.snapshot().requests_at_rest);
+}
+
+#[test]
+fn a_request_that_submits_nothing_wakes_when_it_has_been_stepped() {
+    let (system, submits) = fake(false);
+    let driver = Driver::new(system, NEVER, not_installed);
+    barrier(&driver);
+    assert!(driver.snapshot().requests_at_rest);
+    let wakes = counted_wakes(&driver);
+    let release = hold_queue(&driver);
+    driver.request();
+    assert!(
+        !driver.snapshot().requests_at_rest,
+        "asked, not yet stepped"
+    );
+    assert!(!stepped_a_request(&driver));
+    release.send(()).unwrap();
+    barrier(&driver);
+    assert!(stepped_a_request(&driver));
+    assert!(driver.snapshot().requests_at_rest);
+    assert_eq!(wakes.load(Ordering::Relaxed), 1, "no word changed");
+    assert!(lock(&submits).is_empty());
+}
+
+#[test]
+fn an_event_stepped_without_a_call_lowers_no_count() {
+    let (driver, submits) = driver_with(NEVER, false);
+    send(&driver, found(1, &[]));
+    send(&driver, Event::Request);
+    send(&driver, completed(2));
+    assert!(
+        driver.snapshot().requests_at_rest,
+        "a count lowered without a raise would wrap"
+    );
+    driver.request();
+    barrier(&driver);
+    assert!(!driver.snapshot().requests_at_rest);
+    let activation = lock(&submits).last().map_or(0, |&(_, id)| id);
+    send(&driver, completed(activation));
+    assert!(driver.snapshot().requests_at_rest);
+}
+
+/// A `System` whose activations block its queue until the test releases
+/// it, bounded by `HOLD`; it says when it blocks. Reads answer nothing.
+struct HeldActivation {
+    entered: Mutex<mpsc::Sender<()>>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl System for HeldActivation {
+    fn submit_read(&self, _: &DispatchQueue, reply: Reply) -> Option<InFlight> {
+        Some(InFlight::new(reply.id, None, Delegate::new(reply)))
+    }
+
+    fn submit_activation(&self, _: &DispatchQueue, reply: Reply) -> Option<InFlight> {
+        let _ = lock(&self.entered).send(());
+        let _ = lock(&self.release).recv_timeout(HOLD);
+        Some(InFlight::new(reply.id, None, Delegate::new(reply)))
+    }
+
+    fn observe(&self, _: &DispatchQueue, _: Tell) -> Option<Observation> {
+        None
+    }
+}
+
+#[test]
+fn a_request_at_the_system_is_not_at_rest_while_its_step_runs() {
+    let (entered, blocked) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let system = Box::new(HeldActivation {
+        entered: Mutex::new(entered),
+        release: Mutex::new(released),
+    });
+    let driver = Driver::new(system, NEVER, installed);
+    barrier(&driver);
+    // No switched-on copy: the launch submits no activation.
+    send(&driver, found(1, &[]));
+    assert!(driver.snapshot().requests_at_rest);
+    driver.request();
+    assert_eq!(blocked.recv_timeout(HOLD), Ok(()));
+    assert!(
+        !driver.snapshot().requests_at_rest,
+        "the step is in its submit"
+    );
+    release.send(()).unwrap();
+    barrier(&driver);
+    assert!(!driver.snapshot().requests_at_rest, "alive at the system");
+    send(&driver, completed(2));
+    assert!(driver.snapshot().requests_at_rest);
+}
+
+#[test]
+fn a_request_the_system_does_not_take_wakes_again_when_its_count_returns_to_zero() {
+    // The launch read is not submitted: the launch step ends at once.
+    let (driver, submits) = driver_with(NEVER, true);
+    assert!(driver.snapshot().requests_at_rest);
+    let wakes = counted_wakes(&driver);
+    driver.request();
+    barrier(&driver);
+    // The activation, and the read its end asks for, both refused.
+    assert_eq!(
+        *lock(&submits),
+        [(Kind::Read, 1), (Kind::Activation, 2), (Kind::Read, 3)]
+    );
+    assert_eq!(driver.state(), DriverSetup::Failed(SetupFailure::Other));
+    // One wake from the step's publication, made while the call was still
+    // counted; one when the count returned to zero.
+    assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    assert!(driver.snapshot().requests_at_rest);
+}
+
+#[test]
+fn a_panicking_wake_when_the_asked_count_returns_to_zero_does_not_end_the_process() {
+    let (system, _) = fake(false);
+    let driver = Driver::new(system, NEVER, not_installed);
+    barrier(&driver);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    driver.set_wake(Arc::new(move || {
+        assert!(
+            counted.fetch_add(1, Ordering::Relaxed) > 0,
+            "the first wake panics"
+        );
+    }));
+    driver.request();
+    barrier(&driver);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(!driver.shared.broken.load(Ordering::Acquire));
+    assert!(driver.snapshot().requests_at_rest);
+    send(&driver, Event::Listed(false));
+    assert_eq!(calls.load(Ordering::Relaxed), 2, "the next change wakes");
+    assert!(
+        driver.snapshot().requests_at_rest,
+        "a broken driver would mask it"
+    );
 }
 
 // --- may open by the clock, and the observer --------------------------------
@@ -3332,19 +3812,21 @@ fn the_published_sequences() {
             Event::Timer(Timer::Settle(1)),
         ],
     );
+    // Row 1, the request: only "requests at rest" turns false, and wakes;
+    // row 4, its completion, turns it true in a step that wakes anyway.
     assert_eq!(
         first,
         [
             ((NotRequested, None, f, f), 1),
-            ((NotRequested, None, f, f), 1),
-            ((AwaitingApproval, None, f, f), 2),
-            ((AwaitingApproval, None, f, f), 2),
-            ((Finding, None, t, t), 3),
-            ((Finding, Some(false), t, t), 4),
-            ((Finding, Some(false), t, t), 4),
-            ((Finding, Some(false), t, t), 4),
-            ((Finding, Some(false), t, t), 4),
-            ((ApprovedNotVisible, Some(false), t, t), 5),
+            ((NotRequested, None, f, f), 2),
+            ((AwaitingApproval, None, f, f), 3),
+            ((AwaitingApproval, None, f, f), 3),
+            ((Finding, None, t, t), 4),
+            ((Finding, Some(false), t, t), 5),
+            ((Finding, Some(false), t, t), 5),
+            ((Finding, Some(false), t, t), 5),
+            ((Finding, Some(false), t, t), 5),
+            ((ApprovedNotVisible, Some(false), t, t), 6),
         ]
     );
     // (i), the camera listed at the first look.
@@ -3358,8 +3840,9 @@ fn the_published_sequences() {
             Event::Listed(true),
         ],
     );
-    assert_eq!(listed[2], ((Finding, None, t, t), 2));
-    assert_eq!(listed[3], ((Approved, Some(true), t, t), 3));
+    // One more from row 1, the request, as above.
+    assert_eq!(listed[2], ((Finding, None, t, t), 3));
+    assert_eq!(listed[3], ((Approved, Some(true), t, t), 4));
 
     // (ii) and (iii): the launch finds the copy on; its request completes
     // (an update's replacement answers before the step ends, the same way).
@@ -3428,15 +3911,17 @@ fn the_published_sequences() {
         ],
     );
     let unreadable = Failed(SetupFailure::StateUnreadable);
+    // Row 0: the failed launch read ends the launch step with the state
+    // unchanged; only "requests at rest" turns true, and wakes.
     assert_eq!(
         failing,
         [
-            ((Unknown, None, f, f), 0),
-            ((Unknown, None, f, f), 0),
-            ((Unknown, None, f, f), 0),
-            ((Unknown, None, f, f), 0),
-            ((unreadable, None, f, t), 1),
-            ((Approved, Some(true), f, t), 2),
+            ((Unknown, None, f, f), 1),
+            ((Unknown, None, f, f), 1),
+            ((Unknown, None, f, f), 1),
+            ((Unknown, None, f, f), 1),
+            ((unreadable, None, f, t), 2),
+            ((Approved, Some(true), f, t), 3),
         ]
     );
 }
@@ -4136,6 +4621,7 @@ fn the_snapshot_word_round_trips_replacing() {
                     may_open,
                     replacing,
                     listed_stays: false,
+                    requests_at_rest: false,
                 };
                 assert_eq!(unpack(pack(snapshot)), snapshot);
             }
@@ -4148,6 +4634,7 @@ fn the_snapshot_word_round_trips_replacing() {
         may_open: false,
         replacing: true,
         listed_stays: false,
+        requests_at_rest: false,
     };
     assert_eq!(pack(only), 1 << 12);
 }
@@ -4168,6 +4655,7 @@ fn the_snapshot_word_round_trips_listed_stays() {
                         may_open,
                         replacing,
                         listed_stays,
+                        requests_at_rest: false,
                     };
                     assert_eq!(unpack(pack(snapshot)), snapshot);
                 }
@@ -4181,8 +4669,46 @@ fn the_snapshot_word_round_trips_listed_stays() {
         may_open: false,
         replacing: false,
         listed_stays: true,
+        requests_at_rest: false,
     };
     assert_eq!(pack(only), 1 << 13);
+}
+
+#[test]
+fn the_snapshot_word_round_trips_requests_at_rest() {
+    let flags = [false, true];
+    for requests_at_rest in flags {
+        for listed_stays in flags {
+            for replacing in flags {
+                for listed in [None, Some(false), Some(true)] {
+                    for (in_place, may_open) in
+                        [(false, false), (true, false), (false, true), (true, true)]
+                    {
+                        let snapshot = SetupSnapshot {
+                            state: DriverSetup::AwaitingApproval,
+                            listed,
+                            in_place,
+                            may_open,
+                            replacing,
+                            listed_stays,
+                            requests_at_rest,
+                        };
+                        assert_eq!(unpack(pack(snapshot)), snapshot);
+                    }
+                }
+            }
+        }
+    }
+    let only = SetupSnapshot {
+        state: DriverSetup::NotApplicable,
+        listed: None,
+        in_place: false,
+        may_open: false,
+        replacing: false,
+        listed_stays: false,
+        requests_at_rest: true,
+    };
+    assert_eq!(pack(only), 1 << 14);
 }
 
 #[test]
@@ -5570,63 +6096,88 @@ fn step_quiet(machine: &mut Machine, event: Event, history: &mut Vec<Event>) -> 
 /// those steps armed.
 type Built = (Machine, Vec<Vec<Effect>>);
 
+/// A new machine with each of `events` stepped in turn; the effects of
+/// each step.
+fn stepped(events: Vec<Event>) -> Built {
+    let mut machine = Machine::new(Bounds::PRODUCT);
+    let steps = events
+        .into_iter()
+        .map(|event| machine.step(event))
+        .collect();
+    (machine, steps)
+}
+
+fn at_rest_events() -> Vec<Event> {
+    vec![
+        Event::Start(installed()),
+        found(1, &[ON]),
+        completed(2),
+        found(3, &[ON]),
+    ]
+}
+
 /// As `launched(&[ON])`: read 1, activation 2, re-read 3; nothing alive.
 fn at_rest() -> Built {
-    let mut machine = Machine::new(Bounds::PRODUCT);
-    let steps = vec![
-        machine.step(Event::Start(installed())),
-        machine.step(found(1, &[ON])),
-        machine.step(completed(2)),
-        machine.step(found(3, &[ON])),
-    ];
+    let (machine, steps) = stepped(at_rest_events());
     assert_eq!(machine.phase, Phase::Ended);
     assert_eq!((machine.read_alive, machine.request_alive), (None, None));
     (machine, steps)
+}
+
+fn at_rest_with_a_request_in_flight_events() -> Vec<Event> {
+    vec![
+        Event::Start(installed()),
+        found(1, &[ON]),
+        Event::ReplacementCancelled { id: 2 },
+        Event::Listed(true),
+    ]
 }
 
 /// The launch request 2 answered only "replacement cancelled", which ends
 /// the launch and keeps the request alive; its re-read 3 is in flight and
 /// the camera is listed.
 fn at_rest_with_a_request_in_flight() -> Built {
-    let mut machine = Machine::new(Bounds::PRODUCT);
-    let steps = vec![
-        machine.step(Event::Start(installed())),
-        machine.step(found(1, &[ON])),
-        machine.step(Event::ReplacementCancelled { id: 2 }),
-        machine.step(Event::Listed(true)),
-    ];
+    let (machine, steps) = stepped(at_rest_with_a_request_in_flight_events());
     assert_eq!(machine.phase, Phase::Ended);
     assert_eq!(machine.face().0, DriverSetup::Approved);
     assert_eq!(machine.request_alive, Some(2));
     (machine, steps)
 }
 
+fn with_an_unanswered_request_events() -> Vec<Event> {
+    let mut events = at_rest_events();
+    events.push(Event::Request);
+    events
+}
+
 /// `at_rest`, then the button's request 4, unanswered.
 fn with_an_unanswered_request() -> Built {
-    let (mut machine, mut steps) = at_rest();
-    steps.push(machine.step(Event::Request));
+    let (machine, steps) = stepped(with_an_unanswered_request_events());
     assert_eq!(machine.request_alive, Some(4));
     (machine, steps)
 }
 
+fn after_a_replacement_events() -> Vec<Event> {
+    let mut events = with_an_unanswered_request_events();
+    events.extend([Event::Replacing { id: 4 }, completed(4)]);
+    events
+}
+
 /// `at_rest`, then the button's request 4 answered "replace" and completed.
 fn after_a_replacement() -> Built {
-    let (mut machine, mut steps) = at_rest();
-    steps.push(machine.step(Event::Request));
-    steps.push(machine.step(Event::Replacing { id: 4 }));
-    steps.push(machine.step(completed(4)));
+    let (machine, steps) = stepped(after_a_replacement_events());
     assert_eq!(machine.replaced, Replaced::Open(4));
     (machine, steps)
+}
+
+fn ended_with_no_entry_events() -> Vec<Event> {
+    vec![Event::Start(installed()), found(1, &[])]
 }
 
 /// As `launched(&[])`: the launch read found no entry, so nothing was
 /// submitted.
 fn ended_with_no_entry() -> Built {
-    let mut machine = Machine::new(Bounds::PRODUCT);
-    let steps = vec![
-        machine.step(Event::Start(installed())),
-        machine.step(found(1, &[])),
-    ];
+    let (machine, steps) = stepped(ended_with_no_entry_events());
     assert_eq!(machine.phase, Phase::Ended);
     (machine, steps)
 }
@@ -5873,19 +6424,94 @@ fn feed(pool: &mut Vec<Event>, effects: &[Effect]) {
     }
 }
 
+/// The walks' own record of "requests at rest", kept only from the events
+/// stepped and the effects each step returned, never from the machine's
+/// fields.
+#[derive(Default)]
+struct RestRecord {
+    /// `Effect::LaunchEnded` was seen.
+    launch_ended: bool,
+    /// The activation submitted last, until its last answer or its cap.
+    alive: Option<u64>,
+    /// `alive` has had an answer of any kind.
+    answered: bool,
+    /// Activations given up at their cap, until their last answer.
+    capped: Vec<u64>,
+}
+
+impl RestRecord {
+    /// Takes in one step: its event, then the effects it returned.
+    fn take(&mut self, event: &Event, effects: &[Effect]) {
+        match *event {
+            Event::NeedsApproval { id } | Event::ReplacementCancelled { id }
+                if self.alive == Some(id) =>
+            {
+                self.answered = true;
+            }
+            Event::Finished { id, .. } | Event::Failed { id, .. } | Event::NotSubmitted { id }
+                if self.alive == Some(id) =>
+            {
+                self.alive = None;
+            }
+            Event::Timer(Timer::Cap(id)) if self.alive == Some(id) && !self.answered => {
+                self.alive = None;
+                self.capped.push(id);
+            }
+            Event::Finished { id, .. } | Event::Failed { id, .. } if self.capped.contains(&id) => {
+                self.capped.retain(|&c| c != id);
+            }
+            _ => {}
+        }
+        for effect in effects {
+            match *effect {
+                Effect::LaunchEnded => self.launch_ended = true,
+                Effect::SubmitActivation(id) => {
+                    self.alive = Some(id);
+                    self.answered = false;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn at_rest(&self) -> bool {
+        self.launch_ended && self.alive.is_none() && self.capped.is_empty()
+    }
+
+    /// Takes in one step and checks the machine's fact against the record.
+    fn check(&mut self, machine: &Machine, event: &Event, effects: &[Effect], history: &[Event]) {
+        self.take(event, effects);
+        assert_eq!(rests(machine), self.at_rest(), "{history:?}");
+    }
+}
+
 /// One walk from the builder `start`: each pick takes an event from the
 /// pool, from its last 12 entries when the pick's flag is set (so the
 /// answers and timers the last steps made are often taken soon), else from
-/// all of it.
+/// all of it. After every step, "requests at rest" is what `RestRecord`
+/// says, the record having first taken in the builder's steps.
 fn walk(start: usize, picks: &[(bool, proptest::sample::Index)]) {
-    let builders: [fn() -> Built; 5] = [
-        at_rest,
-        at_rest_with_a_request_in_flight,
-        with_an_unanswered_request,
-        after_a_replacement,
-        ended_with_no_entry,
+    type Start = (fn() -> Vec<Event>, fn() -> Built);
+    let builders: [Start; 5] = [
+        (at_rest_events, at_rest),
+        (
+            at_rest_with_a_request_in_flight_events,
+            at_rest_with_a_request_in_flight,
+        ),
+        (
+            with_an_unanswered_request_events,
+            with_an_unanswered_request,
+        ),
+        (after_a_replacement_events, after_a_replacement),
+        (ended_with_no_entry_events, ended_with_no_entry),
     ];
-    let (mut machine, steps) = builders[start]();
+    let (events, build) = builders[start];
+    let (mut machine, steps) = build();
+    let mut record = RestRecord::default();
+    for (event, effects) in events().iter().zip(&steps) {
+        record.take(event, effects);
+    }
+    assert_eq!(rests(&machine), record.at_rest(), "after the builder");
     let mut pool = vec![
         Event::Request,
         Event::Refresh,
@@ -5905,7 +6531,8 @@ fn walk(start: usize, picks: &[(bool, proptest::sample::Index)]) {
             0
         };
         let event = pool[from + index.index(pool.len() - from)].clone();
-        let effects = step_quiet(&mut machine, event, &mut history);
+        let effects = step_quiet(&mut machine, event.clone(), &mut history);
+        record.check(&machine, &event, &effects, &history);
         feed(&mut pool, &effects);
     }
 }
@@ -6094,17 +6721,21 @@ fn feed_stays(pool: &mut Vec<Event>, effects: &[Effect]) {
 }
 
 /// A walk from `Start` (installed, our versions known) over `picks` as
-/// `walk` takes them; whether the fact was true after some step.
+/// `walk` takes them; whether the fact was true after some step. After
+/// every step, "requests at rest" is also checked against `RestRecord`.
 fn walk_stays(picks: &[(bool, proptest::sample::Index)]) -> bool {
     let mut machine = Machine::new(Bounds::PRODUCT);
     let mut record = StaysRecord::default();
+    let mut rest = RestRecord::default();
     let mut pool = vec![
         Event::Request,
         Event::Refresh,
         Event::Listed(true),
         Event::Listed(false),
     ];
-    let effects = record.step(&mut machine, Event::Start(installed()));
+    let start = Event::Start(installed());
+    let effects = record.step(&mut machine, start.clone());
+    rest.check(&machine, &start, &effects, &record.history);
     feed_stays(&mut pool, &effects);
     for (recent, index) in picks {
         let from = if *recent {
@@ -6113,7 +6744,8 @@ fn walk_stays(picks: &[(bool, proptest::sample::Index)]) -> bool {
             0
         };
         let event = pool[from + index.index(pool.len() - from)].clone();
-        let effects = record.step(&mut machine, event);
+        let effects = record.step(&mut machine, event.clone());
+        rest.check(&machine, &event, &effects, &record.history);
         feed_stays(&mut pool, &effects);
     }
     record.true_seen
