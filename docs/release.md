@@ -339,8 +339,10 @@ first rehearsal.)
   its version stands, so its profile must outlive many releases.
   Whenever the extension's version is raised, the releaser writes the
   new profile's end into that line BEFORE the tag (the first ten
-  characters of the profile's `ExpirationDate`; the signing job's log
-  prints it as "profile for <TEAM>….camera-extension valid until …");
+  characters of the profile's `ExpirationDate`, read from the profile
+  itself before the tag, as `platform/macos/README.md` shows; the
+  signing job's log line "profile for <TEAM>….camera-extension valid
+  until …" confirms it afterwards);
   a test refuses a changed day without a changed version. The release
   script's building forms refuse, before anything is built or fetched,
   when that day is less than five years after today's UTC day ("the
