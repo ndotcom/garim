@@ -35,7 +35,7 @@ use garim_app::pipeline::matte_measure::{self, Step};
 use garim_core::FrameStamp;
 use garim_vision::{SEGMENT_MAX_LEN, SegmenterKind};
 
-use crate::edge;
+use crate::{edge, step1};
 
 /// Buffers in flight between the matte thread and the worker.
 const POOL: usize = 64;
@@ -73,6 +73,64 @@ static FRAMES: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
 /// With the edge stills asked: every step of the asked kind, its sequence, raw
 /// probabilities and matte, kept by the measuring thread.
 static KEPT: Mutex<Vec<(u64, Vec<f32>, Vec<u8>)>> = Mutex::new(Vec::new());
+
+/// With step 1 asked: every step of the asked kind, kept by the measuring
+/// thread and measured after the run.
+static STEP1: Mutex<Vec<step1::Kept>> = Mutex::new(Vec::new());
+
+/// Step 1's lines, after [`finish`]: one `s` line per kept step, and the
+/// pair's and the gap stills' lines when their directories were given.
+/// Empty without the asking variable.
+pub(crate) fn step1_lines(paths: &[String]) -> String {
+    let Some(asked) = step1::asked() else {
+        return String::new();
+    };
+    let kept = STEP1.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut text = format!(
+        "# step1: kind {:?}, kept steps {}\n",
+        asked.kind,
+        kept.len()
+    );
+    text.push_str(&step1::lines(&kept, asked.kind));
+    let wanted = asked.pair_dir.is_some() || asked.gaps_dir.is_some();
+    let background = match (&asked.background, wanted) {
+        (Some(path), true) => match edge::background(path) {
+            Ok(background) => Some(background),
+            Err(why) => {
+                text.push_str(&format!("# step1: {why}\n"));
+                None
+            }
+        },
+        (None, true) => {
+            text.push_str("# step1: no background named\n");
+            None
+        }
+        _ => None,
+    };
+    let frames = FRAMES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let frame_of = |sequence: u64| {
+        let index = frames.iter().rev().find(|f| f.0 == sequence)?.1;
+        edge::capture_frame(paths.get(index as usize)?).ok()
+    };
+    if let Some(background) = background {
+        if let Some(dir) = &asked.pair_dir {
+            text.push_str(&step1::pair(&kept, asked.kind, dir, &frame_of, &background));
+        }
+        if let Some(dir) = &asked.gaps_dir {
+            text.push_str(&step1::gap_stills(
+                &kept,
+                asked.kind,
+                dir,
+                &frame_of,
+                &background,
+            ));
+        }
+    }
+    text
+}
 
 /// Records frame `sequence` as clip frame `index` (`u32::MAX`: no tag read).
 pub(crate) fn note_frame(sequence: u64, index: u32) {
@@ -301,6 +359,7 @@ struct State {
 
 fn worker(work: &Receiver<Work>, free: &SyncSender<Box<Copied>>) {
     let edge_kind = edge::asked().map(|asked| asked.kind);
+    let step1_kind = step1::asked().map(|asked| asked.kind);
     let mut state = State {
         previous: None,
         before: None,
@@ -321,7 +380,22 @@ fn worker(work: &Receiver<Work>, free: &SyncSender<Box<Copied>>) {
     while let Ok(item) = work.recv() {
         match item {
             Work::Step(copied) => {
-                measure_step(&mut state, &copied);
+                // With step 1 asked, the steps are only kept here and
+                // measured after the run, so the run stays light.
+                if step1_kind.is_none() {
+                    measure_step(&mut state, &copied);
+                }
+                if step1_kind == Some(copied.kind) {
+                    let n = copied.kind.len();
+                    STEP1
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(step1::Kept {
+                            sequence: copied.sequence,
+                            time_us: copied.time_us,
+                            p: copied.p[..n].to_vec(),
+                        });
+                }
                 if edge_kind == Some(copied.kind) {
                     let n = copied.kind.len();
                     KEPT.lock().unwrap_or_else(PoisonError::into_inner).push((

@@ -294,6 +294,7 @@ mod matte;
 mod plan;
 mod rows;
 mod stands;
+mod step1;
 mod tag;
 mod temporal;
 
@@ -2316,12 +2317,16 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), Failure> {
     }
     // MEASUREMENT ONLY: the frame files, for the edge stills.
     let edge_paths = edge::asked().map(|_| paths.clone());
+    let step1_paths = step1::asked().map(|_| paths.clone());
     let measured = measure(&options, (paths, offsets), export_dir, segmenter)?;
     let text = report(&options, frames, &measured);
     out.write_all(text.as_bytes())?;
     out.write_all(temporal::finish().as_bytes())?;
     if let Some(paths) = edge_paths {
         out.write_all(temporal::edge_lines(&text, &paths, options.start_at).as_bytes())?;
+    }
+    if let Some(paths) = step1_paths {
+        out.write_all(temporal::step1_lines(&paths).as_bytes())?;
     }
     // A stage that stopped the run is its cause, before a stall it led to.
     match (measured.readings.stopped_by, measured.feed.lockstep_end) {

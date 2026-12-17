@@ -118,20 +118,20 @@ fn smoothstep(values: &[f32], out: &mut [u8]) {
 }
 
 /// The smoothstep of v / 255 for every 8-bit v.
-fn table() -> [u8; 256] {
+pub(crate) fn table() -> [u8; 256] {
     let values: Vec<f32> = (0..=255u16).map(|v| f32::from(v) / 255.0).collect();
     let mut out = [0u8; 256];
     smoothstep(&values, &mut out);
     out
 }
 
-fn to_u8(p: f32) -> u8 {
+pub(crate) fn to_u8(p: f32) -> u8 {
     (p * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
 /// A 3x3 kernel 1/16, 2/16, 4/16 over a `width` by `height` field, its taps
 /// `step_x` texels apart across and `step_y` down, clamped at the border.
-fn binomial(
+pub(crate) fn binomial(
     field: &[f32],
     (width, height): (usize, usize),
     (step_x, step_y): (usize, usize),
@@ -191,7 +191,7 @@ fn gaussian(plane: &[u8], (width, height): (usize, usize), sigma: f32) -> Vec<u8
 }
 
 /// A matte `width` by `height` scaled to a frame-size plane.
-fn scaled(matte: &[u8], (width, height): (usize, usize)) -> Option<Vec<u8>> {
+pub(crate) fn scaled(matte: &[u8], (width, height): (usize, usize)) -> Option<Vec<u8>> {
     let mut plane = vec![0; WIDTH * HEIGHT];
     garim_render::scale_matte_to_plane((matte, width, height), (WIDTH, HEIGHT), &mut plane)?;
     Some(plane)

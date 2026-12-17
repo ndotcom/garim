@@ -1116,6 +1116,57 @@ pub mod measure {
     pub(super) fn age_hook() -> Option<AgeHook> {
         AGE.get().copied()
     }
+
+    /// Candidate C's blur (`matte-edge-product-plan.md`, draft 2): a
+    /// separable 1-2-1 kernel on the `width` by `height` field `p`, IN
+    /// PLACE, across then down, the borders clamped, a value that is not
+    /// finite read as 0 first. Each pass is `(left + 2 * centre + right) *
+    /// 0.25` (sums, then one multiplication). The scratch is two rows on
+    /// the stack; `width` is at most the widest matte. Nothing is
+    /// allocated.
+    pub fn blur_121_in_place(p: &mut [f32], width: usize, height: usize) {
+        const ROW: usize = garim_vision::SEGMENT_WIDTH;
+        debug_assert!(width <= ROW && width > 0);
+        let n = width * height;
+        let Some(p) = p.get_mut(..n) else {
+            return;
+        };
+        for v in p.iter_mut() {
+            if !v.is_finite() {
+                *v = 0.0;
+            }
+        }
+        for row in p.chunks_exact_mut(width) {
+            let mut left = row[0];
+            for x in 0..width {
+                let centre = row[x];
+                let right = row[(x + 1).min(width - 1)];
+                row[x] = (left + 2.0 * centre + right) * 0.25;
+                left = centre;
+            }
+        }
+        let (mut above, mut centre) = ([0.0f32; ROW], [0.0f32; ROW]);
+        above[..width].copy_from_slice(&p[..width]);
+        for y in 0..height {
+            centre[..width].copy_from_slice(&p[y * width..(y + 1) * width]);
+            let below_y = (y + 1).min(height - 1);
+            for x in 0..width {
+                let below = if below_y == y {
+                    centre[x]
+                } else {
+                    p[below_y * width + x]
+                };
+                p[y * width + x] = (above[x] + 2.0 * centre[x] + below) * 0.25;
+            }
+            above[..width].copy_from_slice(&centre[..width]);
+        }
+    }
+
+    /// The product's `matte_alpha` with the product's bounds, for the
+    /// measuring branch's bench and harness.
+    pub fn matte_alpha_of(probabilities: &[f32], alpha: &mut [u8], kind: SegmenterKind) {
+        super::matte_alpha(probabilities, alpha, super::smoothstep_bounds(kind));
+    }
 }
 
 /// Makes the matte of `stamp`'s frame from this run's probabilities and
