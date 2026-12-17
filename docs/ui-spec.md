@@ -858,6 +858,14 @@ under the maintainer's delegation; wording to be reviewed by them):
   seven seconds from the start (expected from the design; measured at
   the third rehearsal). A meeting app reading Garim Camera in those
   seconds shows the camera extension's own picture, as on any start.
+  After an UNATTENDED update (ADR-0029, amendment of 2026-12-17) the
+  user sees none of this: Garim starts with no window and stays in the
+  tray; its window appears, without taking the focus, only when Garim
+  has something to tell (the restart rule asks, gives up or failed; the
+  camera is still missing after the restart; the camera's set-up needs
+  the user). That nothing shows for an instant is looked at by a person
+  at the real screen before the release that first carries it
+  (`docs/release.md`).
   (Entered by the coordinator on 2026-12-10; wording to be reviewed by
   the maintainer.)
 - Known debts of this wording (accepted for 0.1.0): the first screen is

@@ -350,6 +350,21 @@ first rehearsal.)
   them. Before an install slice merges: its red teams and reviews, the
   tests against a stand-in release host and directory, and the whole
   run.
+- A person's look at the real screen is a gate before the release that
+  first carries an unattended update (maintainer's coordinator,
+  2026-12-17; ADR-0029's amendment of that day; slice G9c2). Sitting at
+  the Mac, not by remote control (a remote view drops frames), a person
+  watches a start with no window after an unattended update, five times
+  with the system's "Reduce motion" off and five times with it on, and
+  again on a Mac that is busy: nothing of Garim's appears on screen, not
+  a frame, a shadow or a title bar for an instant, and the application
+  in front keeps the front. Why a person and not an instrument: the
+  start was measured on the development Mac on 2026-12-17 (twelve
+  recorded starts with no pixel of Garim's; the front never taken in
+  twenty-four), but neither the window list nor the screen capture was
+  shown to see a Garim window that stands for less than about 0.3 s,
+  which is where a flash would be. A flash seen at this look stops the
+  release and goes back to the slice.
 - No tag is cut until the licence of the default background photographs
   that are compiled into the binary has been read at its source: the
   archived Unsplash licence page of 2017-05-02

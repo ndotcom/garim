@@ -1555,6 +1555,19 @@ for a forged word.
    are rows of the first rehearsal that runs this hold on a release
    host. Whether one look after the read could suffice in place of two
    is held until then (ADR-0012's fact is built on two).
+7. **The start with no window (added with slice G9c2).** From that
+   slice a start whose marker says it follows an unattended update, or
+   is that start's successor, opens no window: the window is made
+   clear and hidden where it is created, with its animation off, and is
+   shown only by item 2. So the preface's "every product start opens
+   its window shown" holds only until that slice. Measured on the
+   development Mac on 2026-12-17: twelve recorded starts with no pixel
+   of Garim's on screen, the front never taken; neither instrument was
+   shown to see a Garim window standing for less than about 0.3 s, and
+   whether hiding alone, without making the window clear, would do was
+   not measured. A person's look at the real screen is therefore a gate
+   before the release that first carries an unattended update
+   (`docs/release.md`).
 
 ## Pros and Cons of the Options
 
