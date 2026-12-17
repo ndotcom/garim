@@ -121,12 +121,24 @@ pub struct SetupSnapshot {
     /// see a replaced device: false for the rest of the process); no request
     /// of this run answered "after a restart of the Mac"; and the bundled
     /// extension's versions could be read at start. Turns `false` when a
-    /// look does not list the camera, when a request is submitted, when a
+    /// look does not list the camera, when the button asks for a request
+    /// (whether or not the system takes it), when a
     /// read answers that shows otherwise, and, for the rest of the process,
     /// when the driver is broken by a panic; a read that fails leaves it as
     /// it was, and so does a read that shows the same again. A change wakes
-    /// as any other does. Always `false` where there is no camera extension,
-    /// and in a Garim that does not run from an installed bundle.
+    /// as any other does. A read that lags and still shows the old version
+    /// when the new device is listed keeps it `false` until a later read.
+    /// What the system does to a request given up at its cap when the
+    /// button submits a new one is not measured (it is `false` while either
+    /// is outstanding). The condition about a look that listed the camera
+    /// beside a switched-on copy of other versions sees only a read that has
+    /// answered: a look that lists the old device while no read has answered
+    /// (the launch read pending or failed) is not recorded. Since a failed
+    /// read leaves it as it was, it can stay `true` after the system reports
+    /// a change of the extension if every read after that fails; a caller
+    /// that needs "true and the state readable" looks at both. Always
+    /// `false` where there is no camera extension, and in a Garim that does
+    /// not run from an installed bundle.
     pub listed_stays: bool,
 }
 
@@ -327,7 +339,8 @@ impl DriverSetupHandle {
     }
 
     /// Takes "camera listed" from `watch`, the process's reader watch, after
-    /// each of its looks. Call it once, with the watch made once
+    /// each of its looks. Call it once (`listed_stays` relies on it: its two
+    /// looks must come from one watch), with the watch made once
     /// [`Self::snapshot`]'s `may_open` is true (when that came from a clock
     /// exit, the driver may never see the camera listed, which is true of
     /// that process). A

@@ -2451,15 +2451,17 @@ fn replacing_on_a_read_or_in_a_panicking_body_answers_replace() {
 
 define_class!(
     // SAFETY: `NSObject` has no subclassing requirement; the class adds no
-    // `Drop` and no ivars.
+    // `Drop`; its ivar is an `Option<&'static str>`.
     #[unsafe(super(NSObject))]
     #[thread_kind = AllocAnyThread]
     #[name = "GarimTestSetupReadProperties"]
+    #[ivars = Option<&'static str>]
     struct Properties;
 
     // The getters of `OSSystemExtensionProperties` a read's delegate sends:
-    // a switched-on copy whose `bundleVersion` the system gave as nil.
-    // The three states return `bool`, as the bindings declare them.
+    // a switched-on copy whose short version is "0.1.0" and whose
+    // `bundleVersion` is the ivar, nil when it is `None`. The three states
+    // return `bool`, as the bindings declare them.
     impl Properties {
         #[unsafe(method(isEnabled))]
         fn is_enabled(&self) -> bool {
@@ -2478,7 +2480,7 @@ define_class!(
 
         #[unsafe(method_id(bundleVersion))]
         fn bundle_version(&self) -> Option<Retained<NSString>> {
-            None
+            self.ivars().map(NSString::from_str)
         }
 
         #[unsafe(method_id(bundleShortVersion))]
@@ -2488,14 +2490,15 @@ define_class!(
     }
 );
 
-#[test]
-fn a_read_with_a_missing_version_string_still_answers() {
+/// What the driver is given when a read's delegate is handed one
+/// `Properties` whose `bundleVersion` is `bundle_version`.
+fn found_through_the_delegate(bundle_version: Option<&'static str>) -> Vec<Event> {
     let (driver, _) = driver_with(NEVER, false);
     let read = Delegate::new(Reply::new(Arc::downgrade(&driver.shared), 8, Kind::Read));
     let request = NSObject::new();
-    let allocated = Properties::alloc().set_ivars(());
-    // SAFETY: the ivars (none) are set before `NSObject`'s designated
-    // initialiser runs, which `define_class!` requires.
+    let allocated = Properties::alloc().set_ivars(bundle_version);
+    // SAFETY: the ivars are set before `NSObject`'s designated initialiser
+    // runs, which `define_class!` requires.
     let properties: Retained<Properties> = unsafe { msg_send![super(allocated), init] };
     let found = NSArray::from_retained_slice(&[properties]);
     // SAFETY: the selector is one the delegate defines, with an object
@@ -2507,15 +2510,31 @@ fn a_read_with_a_missing_version_string_still_answers() {
         let _: () = msg_send![&*read, request: &*request, foundProperties: &*found];
     }
     barrier(&driver);
+    lock(&driver.shared.seen)[1..].to_vec()
+}
+
+#[test]
+fn a_read_with_a_missing_version_string_still_answers() {
     let unknown = Entry {
         versions: None,
         ..ON
     };
     assert_eq!(
-        lock(&driver.shared.seen)[1..],
+        found_through_the_delegate(None),
         [Event::Found {
             id: 8,
             entries: vec![unknown]
+        }]
+    );
+}
+
+#[test]
+fn a_read_with_both_version_strings_carries_them_in_order() {
+    assert_eq!(
+        found_through_the_delegate(Some("13")),
+        [Event::Found {
+            id: 8,
+            entries: vec![ON]
         }]
     );
 }
@@ -2761,6 +2780,24 @@ fn a_panicking_wake_does_not_end_the_process() {
     assert_eq!(driver.state(), DriverSetup::NotRequested);
     assert_eq!(calls.load(Ordering::Relaxed), 2, "the next change wakes");
     assert!(driver.snapshot().may_open, "broken, and the step has ended");
+}
+
+#[test]
+fn a_panicking_bundle_check_ends_the_launch_as_not_installed() {
+    fn panicking_here() -> Here {
+        panic!("a bundle check that panics");
+    }
+    let (system, submits) = fake(false);
+    let driver = Driver::new(system, NEVER, panicking_here);
+    barrier(&driver);
+    assert!(driver.launch_step_ended());
+    assert_eq!(
+        driver.state(),
+        DriverSetup::Failed(SetupFailure::NotInstalledBundle)
+    );
+    assert!(lock(&submits).is_empty(), "nothing is submitted");
+    assert!(driver.snapshot().may_open);
+    assert!(!driver.snapshot().listed_stays);
 }
 
 #[test]
@@ -5276,6 +5313,49 @@ fn listed_stays_stands_when_a_later_read_fails() {
     }
     assert!(machine.fail_streak >= 3, "the state is unreadable");
     assert!(stays(&machine));
+}
+
+#[test]
+fn listed_stays_stays_false_for_looks_while_the_buttons_request_is_alive() {
+    let mut machine = true_path_with(&[ON]);
+    assert!(stays(&machine));
+    requested(&mut machine);
+    look(&mut machine, true);
+    look(&mut machine, true);
+    assert!(!stays(&machine));
+}
+
+/// After the launch's request completed, a read shows `shown`, the camera
+/// is listed, then a read shows our copy alone and two looks list it.
+fn listed_beside_then_alone(shown: &[Entry]) -> Machine {
+    let (mut machine, activation) = launch_requesting();
+    step_on_entries(&mut machine, completed(activation), shown);
+    look(&mut machine, true);
+    step_on(&mut machine, Event::Refresh);
+    look(&mut machine, true);
+    look(&mut machine, true);
+    machine
+}
+
+#[test]
+fn a_listing_beside_an_uninstalling_copy_of_another_version_is_foreign_for_the_run() {
+    assert!(!stays(&listed_beside_then_alone(&[ON, OLD_GOING])));
+}
+
+#[test]
+fn a_listing_beside_a_switched_on_copy_of_unknown_versions_is_foreign_for_the_run() {
+    assert!(!stays(&listed_beside_then_alone(&[ON, UNKNOWN_ON])));
+}
+
+#[test]
+fn a_copy_of_unknown_versions_awaiting_approval_keeps_listed_stays_false() {
+    const AWAITING_UNKNOWN: Entry = Entry {
+        enabled: false,
+        awaiting: true,
+        uninstalling: false,
+        versions: None,
+    };
+    assert!(!stays(&true_path_with(&[ON, AWAITING_UNKNOWN])));
 }
 
 #[test]

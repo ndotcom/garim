@@ -25,6 +25,15 @@
 //! queue, with no lock held; "may open" never goes back once true. No
 //! device is touched here. Logs carry numbers and fixed text only: no
 //! version string, path, device name or id.
+//!
+//! Stated limits of "listed stays": a read that lags and still shows the
+//! old version when the new device is listed keeps it false until a later
+//! read; what the system does to a request given up at its cap when the
+//! button submits a new one is not measured (it is false while either is
+//! outstanding); and a look that lists the old device while no read has
+//! answered (the launch read pending or failed) is not recorded as one
+//! that saw another version, since only an answered read says which copy
+//! is on.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -110,7 +119,10 @@ pub(crate) const LAUNCH_STEP_LIMIT: Duration =
 /// Since under 4 the first look's answer is never before the step that
 /// ended the launch, that is within the value counted from the first look's
 /// answer too. A first look later than the completion only shortens what
-/// remains.
+/// remains. In (c) the last answer of the request given up at its cap asks
+/// one read, which can put the settle episode's fresh read off by one look
+/// and the verdict by less than [`READ_BOUND`], inside the value
+/// (`a_late_answer_of_a_capped_request_delays_the_verdict_by_less_than_a_reads_bound`).
 ///
 /// Not covered, each named:
 ///
@@ -847,9 +859,6 @@ impl Machine {
         }
     }
 
-    /// This run replaced the extension and no listing has stayed one look
-    /// period since. The old device's listing, lost within a fraction of a
-    /// second, does not clear it.
     /// See `SetupSnapshot::listed_stays`. `qualified` carries the
     /// conditions on requests, reads and the bundled versions; two looks
     /// carry the listing after the read (and a listing now, since any
@@ -913,6 +922,9 @@ impl Machine {
         }
     }
 
+    /// This run replaced the extension and no listing has stayed one look
+    /// period since. The old device's listing, lost within a fraction of a
+    /// second, does not clear it.
     fn replacing(&self) -> bool {
         !matches!(self.replaced, Replaced::None) && !self.stayed
     }
@@ -1968,7 +1980,17 @@ impl Driver {
         });
         let start = Arc::clone(&shared);
         shared.queue.exec_async(move || {
-            start.handle(Event::Start(here()));
+            // Outside `handle`'s guard, and a dispatch block may not unwind:
+            // a check that panics counts as "not installed", so nothing is
+            // submitted and the launch step ends at once.
+            let here = catch_unwind(here).unwrap_or_else(|_| {
+                tracing::error!("the setup driver's bundle check panicked");
+                Here {
+                    installed: false,
+                    ours: None,
+                }
+            });
+            start.handle(Event::Start(here));
         });
         Driver { shared }
     }
@@ -2037,6 +2059,11 @@ impl Driver {
 
     /// Takes "camera listed" from the watch after each of its looks. The
     /// hook holds the driver weakly and only queues the fact.
+    /// `listed_stays` relies on one watch followed once: its looks run one
+    /// at a time and each is reported at its end, so of two listed looks
+    /// taken in after a read answered the second began after it; two
+    /// watches' looks interleave, and every hook-up replays a look that may
+    /// have been made before the read.
     pub(crate) fn follow(&self, watch: &Supervisor) {
         let weak = Arc::downgrade(&self.shared);
         watch.on_look(Box::new(move |present| {
