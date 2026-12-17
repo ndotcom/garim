@@ -623,7 +623,14 @@ the update rehearsal's list.)
   for less than about 0.3 s, and the window list, which caught opaque
   windows of about 70 ms, cannot see a clear one: so no instrument used
   can show that nothing of the clear window is on screen for an
-  instant, which is where a flash would be. A flash seen at this look stops the
+  instant, which is where a flash would be. The same person also
+  watches, as often, a start with no window that has something to tell
+  in its first pass (for example the camera's set-up needs the user, so
+  the window is shown at once): the window appears once, without a
+  flash before it. Nobody measured that case: the decision to hide
+  switches the window's animation off and the showing in the same pass
+  switches it on again, and whether a fade-out and a showing are seen
+  in that instant is not known. A flash seen at this look stops the
   release and goes back to the slice.
 - No tag is cut until the licence of the default background photographs
   that are compiled into the binary has been read at its source: the
