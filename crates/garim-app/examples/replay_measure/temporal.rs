@@ -196,7 +196,8 @@ fn worker(work: &Receiver<Work>, free: &SyncSender<Box<Copied>>) {
         scratch: vec![0.0; SEGMENT_MAX_LEN],
         lines: String::from(
             "# temporal m columns: seq time_us kind reset motion trail late rest_n \
-             rest_dalpha_sum rest_cross holes took_us shadow_diff\n",
+             rest_dalpha_sum rest_cross holes took_us shadow_diff shown_over_person_720p \
+             old_place_covered_720p\n",
         ),
     };
     while let Ok(item) = work.recv() {
@@ -248,6 +249,22 @@ fn measure_step(state: &mut State, c: &Copied) {
         .zip(alpha)
         .filter(|&(&v, &a)| a < 128 && v > 0.90)
         .count();
+    // At the model's own 0.5: background shown over the person (p >= 0.5,
+    // alpha < 0.5) and the person's old place still covered (p < 0.5,
+    // alpha >= 0.5), in 1280x720 pixels.
+    let scale = f64::from(OUT_WIDTH / width as f32 * (OUT_HEIGHT / height as f32));
+    let shown_over_person = p
+        .iter()
+        .zip(alpha)
+        .filter(|&(&v, &a)| v >= 0.5 && a < 128)
+        .count() as f64
+        * scale;
+    let old_place_covered = p
+        .iter()
+        .zip(alpha)
+        .filter(|&(&v, &a)| v < 0.5 && a >= 128)
+        .count() as f64
+        * scale;
     let (mut motion, mut rest_n, mut rest_sum, mut rest_cross) = (None, 0u64, 0f64, 0u64);
     if let Some((kind, prev_p, prev_a)) = &state.previous
         && *kind == c.kind
@@ -277,7 +294,8 @@ fn measure_step(state: &mut State, c: &Copied) {
     let motion = motion.map_or_else(|| "-".to_owned(), |m| m.to_string());
     state.lines.push_str(&format!(
         "m\t{}\t{}\t{kind}\t{reset}\t{motion}\t{trail}\t{late}\t{rest_n}\t{rest_sum:.3}\t\
-         {rest_cross}\t{holes:.0}\t{}\t{shadow_diff}\n",
+         {rest_cross}\t{holes:.0}\t{}\t{shadow_diff}\t{shown_over_person:.0}\t\
+         {old_place_covered:.0}\n",
         c.sequence, c.time_us, c.took_us
     ));
     let (prev_p, prev_a) = match state.previous.take() {
