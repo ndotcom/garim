@@ -365,9 +365,11 @@ first rehearsal.)
   recorded starts with no pixel of Garim's; the front never taken in
   twenty-four; all of a scratch build held one or two seconds before
   its window was made, not installed and not following a real update),
-  but neither the window list nor the screen capture was
-  shown to see a Garim window that stands for less than about 0.3 s,
-  which is where a flash would be. A flash seen at this look stops the
+  but the screen capture was not shown to see a Garim window standing
+  for less than about 0.3 s, and the window list, which caught opaque
+  windows of about 70 ms, cannot see a clear one: so no instrument used
+  can show that nothing of the clear window is on screen for an
+  instant, which is where a flash would be. A flash seen at this look stops the
   release and goes back to the slice.
 - No tag is cut until the licence of the default background photographs
   that are compiled into the binary has been read at its source: the

@@ -1568,8 +1568,11 @@ for a forged word.
    development Mac on 2026-12-17: twelve recorded starts with no pixel
    of Garim's on screen, the front never taken; they were starts of a
    scratch build held one or two seconds before its window was made,
-   not installed and not following a real update; neither instrument was
-   shown to see a Garim window standing for less than about 0.3 s, and
+   not installed and not following a real update; the screen capture
+   was not shown to see a Garim window standing for less than about
+   0.3 s, and the window list, which caught opaque windows of about
+   70 ms, cannot see a clear one: so no instrument used can show that
+   nothing of the clear window is on screen for an instant; and
    whether hiding alone, without making the window clear, would do was
    not measured. A person's look at the real screen is therefore a gate
    before the release that first carries an unattended update
