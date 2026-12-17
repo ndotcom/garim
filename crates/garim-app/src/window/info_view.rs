@@ -1048,7 +1048,7 @@ pub(crate) fn chevron_row(ui: &mut Ui, id: Id, name: &str, value: Option<&str>) 
 }
 
 /// The chevron's box: the bar's icon box.
-const CHEVRON: f32 = 18.0;
+pub(crate) const CHEVRON: f32 = 18.0;
 
 /// Paints `suffix`, when given, in `.suffix`'s style, its right edge at
 /// `right` and centred on `rect`; where the row's name must end.
