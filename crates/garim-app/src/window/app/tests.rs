@@ -15452,10 +15452,107 @@ fn help_region<'a>(tree: &'a Tree, app: &App) -> (NodeId, &'a Node) {
 /// The index of Help's last section.
 const LAST_SECTION: usize = help_view::SECTIONS.len() - 1;
 
-/// The bounds of the heading of section `index` of Help in `tree`.
-fn help_heading(tree: &Tree, app: &App, index: usize) -> Rect {
+/// The row of section `index` of Help in `tree`: the disclosure node named
+/// by the section's question, and its id.
+fn help_row<'a>(tree: &'a Tree, app: &App, index: usize) -> (NodeId, &'a Node) {
     let name = app.strings.label(help_view::SECTIONS[index].heading);
-    bounds_of(tree, Role::Heading, &name)
+    node_of(tree, Role::DisclosureTriangle, &name).unwrap_or_else(|| panic!("no row {index}"))
+}
+
+/// The bounds of Help's row `index` in `tree`.
+fn row_rect(tree: &Tree, app: &App, index: usize) -> Rect {
+    bounds(help_row(tree, app, index).1)
+}
+
+/// Whether Help's row `index` is open in `tree`, by its expanded state.
+fn is_open(tree: &Tree, app: &App, index: usize) -> bool {
+    help_row(tree, app, index).1.is_expanded() == Some(true)
+}
+
+/// Whether each of Help's rows is open in `tree`, in order.
+fn open_states(tree: &Tree, app: &App) -> Vec<bool> {
+    (0..help_view::SECTIONS.len())
+        .map(|index| is_open(tree, app, index))
+        .collect()
+}
+
+/// A click at the centre of Help's row `index`, then a settled pass; that
+/// pass's tree.
+fn open_row(ctx: &egui::Context, app: &mut App, index: usize) -> Tree {
+    let at = row_rect(&pass_of(ctx, app), app, index).center();
+    click(ctx, at, |ui| app.both(ui));
+    pass_of(ctx, app)
+}
+
+/// One pass in which an assistive client asks `action` of Help's row
+/// `index`, then a settled pass; that pass's tree.
+fn ask_row(
+    ctx: &egui::Context,
+    app: &mut App,
+    index: usize,
+    action: egui::accesskit::Action,
+) -> Tree {
+    let (target, _) = help_row(&pass_of(ctx, app), app, index);
+    let request = egui::accesskit::ActionRequest {
+        action,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: target,
+        data: None,
+    };
+    key_then_settle(ctx, app, vec![Event::AccessKitActionRequest(request)])
+}
+
+/// Opens every row of Help, last first, by an assistive client's Expand,
+/// which reaches a row out of view; each act brings its row into view, so
+/// the page ends at its top with the first row's. The last tree.
+fn open_every_row(ctx: &egui::Context, app: &mut App) -> Tree {
+    let mut tree = pass_of(ctx, app);
+    for index in (0..help_view::SECTIONS.len()).rev() {
+        tree = ask_row(ctx, app, index, egui::accesskit::Action::Expand);
+    }
+    assert!(open_states(&tree, app).iter().all(|open| *open));
+    tree
+}
+
+/// The ids under `root` in reading order (depth first, children in their
+/// order), `root` not included.
+fn reading_order(tree: &Tree, root: NodeId) -> Vec<NodeId> {
+    let children = |id: NodeId| {
+        tree.node(id)
+            .map_or(Vec::new(), |node| node.children().to_vec())
+    };
+    let mut stack: Vec<NodeId> = children(root).into_iter().rev().collect();
+    let mut order = Vec::new();
+    while let Some(id) = stack.pop() {
+        order.push(id);
+        stack.extend(children(id).into_iter().rev());
+    }
+    order
+}
+
+/// The id of the first node of `tree` that shows `text` ([`shows`]).
+fn id_showing(tree: &Tree, text: &str) -> Option<NodeId> {
+    let at = tree.nodes.iter().position(|node| shows(node, text))?;
+    Some(tree.ids[at])
+}
+
+/// Passes of `app` with no input until Help's first row stops moving: egui
+/// spreads a wheel's scroll over the passes after it. The last tree.
+fn help_at_rest(ctx: &egui::Context, app: &mut App) -> Tree {
+    let mut tree = pass_of(ctx, app);
+    for _ in 0..60 {
+        let before = row_rect(&tree, app, 0).top();
+        tree = pass_of(ctx, app);
+        if row_rect(&tree, app, 0).top() == before {
+            return tree;
+        }
+    }
+    panic!("Help never came to rest");
+}
+
+/// Whether `rect` lies wholly inside `area`, top to bottom.
+fn within(rect: Rect, area: Rect) -> bool {
+    rect.top() >= area.top() && rect.bottom() <= area.bottom()
 }
 
 /// One pass of `app` with `events`, then one with none; the second's tree,
@@ -15510,10 +15607,10 @@ fn escape_on_help_goes_to_main() {
 }
 
 #[test]
-fn escape_on_the_focused_help_region_unfocuses_then_goes_back() {
+fn escape_on_a_focused_help_row_unfocuses_then_goes_back() {
     let (ctx, mut app) = on_help(System::Windows, Locale::En);
-    let title = app.strings.label(help_view::TITLE_ID);
-    tab_to(&ctx, &mut app, &title);
+    let first = app.strings.label(help_view::SECTIONS[0].heading);
+    tab_to(&ctx, &mut app, &first);
     escape(&ctx, &mut app);
     assert_eq!(app.screen, Screen::Help);
     assert_eq!(ctx.memory(|memory| memory.focused()), None);
@@ -15622,9 +15719,10 @@ fn tray_help_under_the_refusal_keeps_the_dialog_focused() {
 }
 
 /// The bar's title node keeps its id from the main screen to Help, where
-/// it is a polite heading named Help; it is the only live node there.
+/// it is a polite heading named Help; it is the only live node there, with
+/// the rows closed and with them open.
 #[test]
-fn the_help_title_is_announced_and_is_the_only_live_node() {
+fn the_help_title_is_still_the_only_live_node() {
     let ctx = themed();
     let mut app = app(System::Macos);
     let name = app.strings.label("window-app-name");
@@ -15635,17 +15733,371 @@ fn the_help_title_is_announced_and_is_the_only_live_node() {
         .position(|node| node.value() == Some(&name));
     let main = tree.ids[at.expect("no app name")];
     press(&ctx, &mut app, "window-help");
-    let tree = pass_of(&ctx, &mut app);
     let title = app.strings.label(help_view::TITLE_ID);
-    let live: Vec<(NodeId, Role, Option<&str>)> = tree
-        .ids
-        .iter()
-        .zip(&tree.nodes)
-        .filter(|(_, node)| node.live() == Some(Live::Polite))
-        .map(|(id, node)| (*id, node.role(), node.label()))
-        .collect();
-    assert_eq!(live, [(main, Role::Heading, Some(title.as_str()))]);
-    assert_eq!(tree.nodes.iter().filter(|n| n.live().is_some()).count(), 1);
+    let closed = pass_of(&ctx, &mut app);
+    let open = open_every_row(&ctx, &mut app);
+    for tree in [closed, open] {
+        let live: Vec<(NodeId, Role, Option<&str>)> = tree
+            .ids
+            .iter()
+            .zip(&tree.nodes)
+            .filter(|(_, node)| node.live() == Some(Live::Polite))
+            .map(|(id, node)| (*id, node.role(), node.label()))
+            .collect();
+        assert_eq!(live, [(main, Role::Heading, Some(title.as_str()))]);
+        assert_eq!(tree.nodes.iter().filter(|n| n.live().is_some()).count(), 1);
+    }
+}
+
+#[test]
+fn help_opens_with_every_row_closed_and_no_answer_in_the_tree() {
+    let cases = SYSTEMS
+        .into_iter()
+        .flat_map(|system| [Locale::En, Locale::Ko].map(|locale| (system, locale)));
+    for (system, locale) in cases {
+        let (ctx, mut app) = on_help(system, locale);
+        let tree = pass_of(&ctx, &mut app);
+        let case = (system, locale);
+        assert_eq!(open_states(&tree, &app), [false; 9], "{case:?}");
+        for index in 0..help_view::SECTIONS.len() {
+            let height = row_rect(&tree, &app, index).height();
+            assert!(height >= tokens::size::ROW_MIN, "{case:?} {index}");
+        }
+        for id in help_view::SECTIONS.iter().flat_map(|s| s.paragraphs) {
+            let text = app.strings.label(id);
+            assert!(showing(&tree, &text).is_none(), "{case:?} {id} in the tree");
+            assert!(
+                painted_texts(&tree, &text).is_empty(),
+                "{case:?} {id} painted"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_row_is_a_disclosure_named_by_its_question_with_its_state() {
+    let (ctx, mut app) = on_help(System::Macos, Locale::En);
+    let closed = pass_of(&ctx, &mut app);
+    let open = open_every_row(&ctx, &mut app);
+    for (tree, state) in [(closed, false), (open, true)] {
+        for (index, section) in help_view::SECTIONS.iter().enumerate() {
+            let (_, node) = help_row(&tree, &app, index);
+            assert_eq!(node.value(), None, "{}", section.heading);
+            assert_eq!(node.is_expanded(), Some(state), "{}", section.heading);
+            let name = app.strings.label(section.heading);
+            assert!(node_of(&tree, Role::Heading, &name).is_none(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn the_rows_advertise_expand_and_collapse() {
+    use egui::accesskit::Action;
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    let tree = pass_of(&ctx, &mut app);
+    for index in 0..help_view::SECTIONS.len() {
+        let (_, node) = help_row(&tree, &app, index);
+        for action in [
+            Action::Focus,
+            Action::Click,
+            Action::Expand,
+            Action::Collapse,
+        ] {
+            assert!(node.supports_action(action), "{index} {action:?}");
+        }
+    }
+}
+
+/// Windows' bridge reports the expanded state; macOS's and Linux's carry
+/// only `toggled` for this role, so they are told the state there too,
+/// and Windows is not (it would add a Toggle pattern beside ExpandCollapse).
+#[test]
+fn each_system_is_told_the_state_in_the_field_its_bridge_reports() {
+    use egui::accesskit::Toggled;
+    for system in SYSTEMS {
+        let (ctx, mut app) = on_help(system, Locale::En);
+        let closed = pass_of(&ctx, &mut app);
+        let open = open_row(&ctx, &mut app, 0);
+        for (tree, state, toggled) in [(closed, false, Toggled::False), (open, true, Toggled::True)]
+        {
+            let (_, node) = help_row(&tree, &app, 0);
+            assert_eq!(node.is_expanded(), Some(state), "{system:?}");
+            let wanted = (system != System::Windows).then_some(toggled);
+            assert_eq!(node.toggled(), wanted, "{system:?} {state}");
+            assert_eq!(node.value(), None, "{system:?}");
+        }
+    }
+}
+
+/// Lucide's chevron at the row's end, as Settings' rows place theirs:
+/// pointing down while closed, the same shapes turned half a turn while
+/// open.
+#[test]
+fn the_chevron_points_down_closed_and_up_open_at_the_trailing_edge() {
+    use crate::window::icons::{self, Icon};
+    use crate::window::info_view::CHEVRON;
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    let colour = tokens::palette(egui::Theme::Light).fg_neutral.color32();
+    let centre = |rect: Rect| {
+        pos2(
+            rect.right() - tokens::space::X4 - CHEVRON / 2.0,
+            rect.center().y,
+        )
+    };
+    let tree = pass_of(&ctx, &mut app);
+    let at = centre(row_rect(&tree, &app, 0));
+    assert!(icons::is_painted(
+        &tree,
+        Icon::ChevronDown,
+        at,
+        CHEVRON,
+        colour
+    ));
+    assert!(!icons::is_painted_turned(
+        &tree,
+        Icon::ChevronDown,
+        at,
+        CHEVRON,
+        colour
+    ));
+    let tree = open_row(&ctx, &mut app, 0);
+    let at = centre(row_rect(&tree, &app, 0));
+    assert!(icons::is_painted_turned(
+        &tree,
+        Icon::ChevronDown,
+        at,
+        CHEVRON,
+        colour
+    ));
+    assert!(!icons::is_painted(
+        &tree,
+        Icon::ChevronDown,
+        at,
+        CHEVRON,
+        colour
+    ));
+}
+
+/// The answer's paragraphs lie between the row and the next one, which
+/// moves down by exactly their padded height: an answer clipped, or drawn
+/// over the next row, fails. No other row opens.
+#[test]
+fn a_click_on_a_row_opens_its_answer_under_it_and_only_its_own() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    let next_before = row_rect(&pass_of(&ctx, &mut app), &app, 1).top();
+    let tree = open_row(&ctx, &mut app, 0);
+    let mut wanted = vec![false; 9];
+    wanted[0] = true;
+    assert_eq!(open_states(&tree, &app), wanted);
+    let (row, next) = (row_rect(&tree, &app, 0), row_rect(&tree, &app, 1));
+    let mut height = 0.0;
+    for id in help_view::SECTIONS[0].paragraphs {
+        let text = app.strings.label(id);
+        let node = showing(&tree, &text).unwrap_or_else(|| panic!("no {id}"));
+        let rect = bounds(node);
+        assert!(
+            row.bottom() <= rect.top() && rect.bottom() <= next.top(),
+            "{id}"
+        );
+        height += rect.height() + 2.0 * tokens::space::X3;
+    }
+    assert!((next.top() - next_before - height).abs() < 0.5, "{height}");
+    for id in help_view::SECTIONS[1..].iter().flat_map(|s| s.paragraphs) {
+        assert!(showing(&tree, &app.strings.label(id)).is_none(), "{id}");
+    }
+}
+
+#[test]
+fn a_second_click_closes_it() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    let next_before = row_rect(&pass_of(&ctx, &mut app), &app, 1).top();
+    open_row(&ctx, &mut app, 0);
+    let tree = open_row(&ctx, &mut app, 0);
+    assert_eq!(open_states(&tree, &app), [false; 9]);
+    assert_eq!(row_rect(&tree, &app, 1).top(), next_before);
+    for id in help_view::SECTIONS[0].paragraphs {
+        assert!(showing(&tree, &app.strings.label(id)).is_none(), "{id}");
+    }
+}
+
+#[test]
+fn rows_open_independently() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    open_row(&ctx, &mut app, 0);
+    let tree = open_row(&ctx, &mut app, 2);
+    let mut wanted = vec![false; 9];
+    wanted[0] = true;
+    wanted[2] = true;
+    assert_eq!(open_states(&tree, &app), wanted);
+    let tree = open_row(&ctx, &mut app, 0);
+    wanted[0] = false;
+    assert_eq!(open_states(&tree, &app), wanted);
+}
+
+/// The tree of the very pass that handled a click, Enter, an assistive
+/// Expand or Collapse already tells the row's new state (`expanded`, and
+/// on macOS `toggled`) and holds the answer exactly when it is open: a
+/// screen reader hears the change from that pass, not from a later one.
+#[test]
+fn the_pass_that_toggles_a_row_already_tells_its_new_state() {
+    use egui::accesskit::{Action, Toggled};
+    let (ctx, mut app) = on_help(System::Macos, Locale::En);
+    let check = |tree: &Tree, app: &App, open: bool, how: &str| {
+        let (_, node) = help_row(tree, app, 0);
+        assert_eq!(node.is_expanded(), Some(open), "{how}");
+        let toggled = if open { Toggled::True } else { Toggled::False };
+        assert_eq!(node.toggled(), Some(toggled), "{how}");
+        for id in help_view::SECTIONS[0].paragraphs {
+            let shown = showing(tree, &app.strings.label(id)).is_some();
+            assert_eq!(shown, open, "{how} {id}");
+        }
+    };
+    // `click` returns the tree of its last pass, the release's, which is
+    // the pass that handles the click.
+    let at = row_rect(&pass_of(&ctx, &mut app), &app, 0).center();
+    let tree = click(&ctx, at, |ui| app.both(ui));
+    check(&tree, &app, true, "click");
+    let first = app.strings.label(help_view::SECTIONS[0].heading);
+    tab_to(&ctx, &mut app, &first);
+    let tree = frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+    check(&tree, &app, false, "Enter");
+    for (action, open) in [(Action::Expand, true), (Action::Collapse, false)] {
+        let (target, _) = help_row(&pass_of(&ctx, &mut app), &app, 0);
+        let request = egui::accesskit::ActionRequest {
+            action,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: target,
+            data: None,
+        };
+        let events = vec![Event::AccessKitActionRequest(request)];
+        let tree = frame(&ctx, events, |ui| app.both(ui));
+        check(&tree, &app, open, &format!("{action:?}"));
+    }
+}
+
+/// A first press of Enter or Space toggles the focused row; a held key's
+/// repeat does not, and Enter and Space in one pass toggle once.
+#[test]
+fn enter_and_space_toggle_the_focused_row_once_per_press() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    let first = app.strings.label(help_view::SECTIONS[0].heading);
+    tab_to(&ctx, &mut app, &first);
+    let mut wanted = vec![false; 9];
+    let mut press_and_check = |app: &mut App, events: Vec<Event>, open: bool| {
+        let tree = key_then_settle(&ctx, app, events);
+        wanted[0] = open;
+        assert_eq!(open_states(&tree, app), wanted);
+    };
+    press_and_check(&mut app, key(Key::Enter), true);
+    press_and_check(&mut app, key(Key::Space), false);
+    let mut both = key(Key::Enter);
+    both.extend(key(Key::Space));
+    press_and_check(&mut app, both, true);
+    // Held down: the first press, then the system's repeats, no release.
+    press_and_check(&mut app, pressed(Key::Enter, false), false);
+    for _ in 0..3 {
+        press_and_check(&mut app, pressed(Key::Enter, true), false);
+    }
+}
+
+/// The region keeps its group node named by the title, round the rows,
+/// but it is no Tab stop of its own.
+#[test]
+fn the_help_region_is_a_group_named_by_the_title_and_no_tab_stop() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    let title = app.strings.label(help_view::TITLE_ID);
+    let tree = pass_of(&ctx, &mut app);
+    let (_, region) = help_region(&tree, &app);
+    assert_eq!(region.role(), Role::Group);
+    assert!(!region.supports_action(egui::accesskit::Action::Focus));
+    for _ in 0..14 {
+        let tree = frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+        let focused = tree.focus.as_ref().and_then(|node| node.label());
+        assert_ne!(focused, Some(title.as_str()), "Tab landed on the region");
+    }
+}
+
+#[test]
+fn tab_goes_through_the_bar_then_the_nine_rows_in_order() {
+    for system in SYSTEMS {
+        let (ctx, mut app) = on_help(system, Locale::En);
+        let names: Vec<String> = help_view::SECTIONS
+            .iter()
+            .map(|section| app.strings.label(section.heading))
+            .collect();
+        let mut reached = false;
+        for _ in 0..12 {
+            let tree = frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+            let focus = tree.focus.as_ref().expect("Tab left nothing focused");
+            if focus.label() == Some(names[0].as_str()) {
+                reached = true;
+                break;
+            }
+            assert_eq!(focus.role(), Role::Button, "{system:?}");
+            assert!(bounds(focus).bottom() <= tokens::size::TOPBAR, "{system:?}");
+        }
+        assert!(reached, "{system:?}: Tab never reached the first row");
+        for name in &names[1..] {
+            let tree = frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+            assert_eq!(focused_name(&tree).as_ref(), Some(name), "{system:?}");
+        }
+        // Tab from the last stop: egui hands the focus to the first stop
+        // that asks for it in the next pass (`Focus::interested_in_focus`).
+        frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+        let tree = pass_of(&ctx, &mut app);
+        let back = app.strings.label("window-back");
+        assert_eq!(focused_name(&tree), Some(back), "{system:?}");
+    }
+}
+
+/// The ring follows the row's focus, as on every other row of the window:
+/// a click alone gives no focus and so no ring; a row focused by Tab and
+/// then clicked keeps both.
+#[test]
+fn a_focused_row_shows_the_ring_and_a_click_alone_shows_none() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    let first = app.strings.label(help_view::SECTIONS[0].heading);
+    let tree = pass_of(&ctx, &mut app);
+    let row = row_rect(&tree, &app, 0);
+    assert!(!ring_round(&tree, row), "a ring without focus");
+    let trees = click_all(&ctx, &mut app, row.center());
+    assert!(
+        !trees.iter().any(|tree| ring_round(tree, row)),
+        "a click's ring"
+    );
+    assert!(
+        !ring_round(&pass_of(&ctx, &mut app), row),
+        "a ring after a click"
+    );
+    tab_to(&ctx, &mut app, &first);
+    let tree = pass_of(&ctx, &mut app);
+    let row = row_rect(&tree, &app, 0);
+    assert!(
+        row_ring(&tree, row),
+        "no ring after Tab, or not at the inset"
+    );
+    click(&ctx, row.center(), |ui| app.both(ui));
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(focused_name(&tree), Some(first));
+    assert!(row_ring(&tree, row), "the click took the ring");
+}
+
+/// Whether `tree` paints the focus ring of a row at `row` exactly where the
+/// window's other rows paint theirs: round `row` shrunk by
+/// `settings_view::RING_INSET`, the stroke's rect 2 points out of that
+/// (`group::focus_ring` draws it 2 out, 2 wide).
+fn row_ring(tree: &Tree, row: Rect) -> bool {
+    use crate::window::settings_view::RING_INSET;
+    let ring = tokens::palette(egui::Theme::Light)
+        .stroke_focus_ring
+        .color32();
+    let wanted = row.shrink(RING_INSET).expand(2.0);
+    let near =
+        |a: Rect, b: Rect| (a.min - b.min).length() < 0.01 && (a.max - b.max).length() < 0.01;
+    every_shape(tree).into_iter().any(|shape| match shape {
+        egui::Shape::Rect(rect) => rect.stroke.color == ring && near(rect.rect, wanted),
+        _ => false,
+    })
 }
 
 #[test]
@@ -15655,16 +16107,21 @@ fn help_shows_its_sections_in_order_in_each_language() {
         .flat_map(|system| [Locale::En, Locale::Ko].map(|locale| (system, locale)));
     for (system, locale) in cases {
         let (ctx, mut app) = on_help(system, locale);
-        let tree = pass_of(&ctx, &mut app);
         let case = (system, locale);
         let count = help_view::SECTIONS.len();
-        let tops: Vec<f32> = (0..count)
-            .map(|i| help_heading(&tree, &app, i).top())
-            .collect();
-        assert!(tops.is_sorted_by(|a, b| a < b), "{case:?}: {tops:?}");
+        let tops = |tree: &Tree, app: &App| -> Vec<f32> {
+            (0..count).map(|i| row_rect(tree, app, i).top()).collect()
+        };
+        let closed = tops(&pass_of(&ctx, &mut app), &app);
+        assert!(closed.is_sorted_by(|a, b| a < b), "{case:?}: {closed:?}");
+        let tree = open_every_row(&ctx, &mut app);
+        let open = tops(&tree, &app);
+        let (region, _) = help_region(&tree, &app);
+        let mut expected = Vec::new();
         for (index, section) in help_view::SECTIONS.iter().enumerate() {
-            let next = tops.get(index + 1).copied().unwrap_or(f32::INFINITY);
-            let mut below = tops[index];
+            let next = open.get(index + 1).copied().unwrap_or(f32::INFINITY);
+            let mut below = row_rect(&tree, &app, index).bottom();
+            expected.push(help_row(&tree, &app, index).0);
             // The order expected is `HELP_IDS`'s, not the drawn list's own,
             // so a reordered section fails.
             let shown = help_view::HELP_IDS
@@ -15675,38 +16132,48 @@ fn help_shows_its_sections_in_order_in_each_language() {
                 let text = app.strings.label(id);
                 let node = showing(&tree, &text).unwrap_or_else(|| panic!("{case:?} {id}"));
                 let top = bounds(node).top();
-                assert!(below < top && top < next, "{case:?} {id}");
+                assert!(below <= top && top < next, "{case:?} {id}");
                 below = top;
+                expected.extend(id_showing(&tree, &text));
             }
+        }
+        // In the tree too: each open answer's nodes come right after its
+        // row's and before the next row's.
+        let order: Vec<NodeId> = reading_order(&tree, region)
+            .into_iter()
+            .filter(|id| expected.contains(id))
+            .collect();
+        assert_eq!(order, expected, "{case:?}");
+        // And nothing more: no paragraph this system is not given (nor any
+        // other text) stands under an open row.
+        for id in help_view::SECTIONS.iter().flat_map(|s| s.paragraphs) {
+            if !help_view::shown_on(id, system) {
+                let text = app.strings.label(id);
+                assert!(showing(&tree, &text).is_none(), "{case:?} {id}");
+            }
+        }
+        for id in reading_order(&tree, region) {
+            let label = tree.node(id).is_some_and(|node| node.role() == Role::Label);
+            assert!(!label || expected.contains(&id), "{case:?}: an extra text");
         }
     }
 }
 
 /// "Garim Camera is not in the list" has three paragraphs on macOS, the
 /// last two about Garim Camera's switch and a restart of the Mac, which
-/// are macOS's, and one elsewhere.
+/// are macOS's, and one elsewhere, once its row is open.
 #[test]
 fn the_missing_section_shows_its_mac_paragraphs_only_on_macos() {
     let mac_only = ["help-missing-2", "help-missing-3"];
     for system in SYSTEMS {
         let (ctx, mut app) = on_help(system, Locale::En);
-        let tree = pass_of(&ctx, &mut app);
+        let tree = open_row(&ctx, &mut app, 1);
+        assert!(is_open(&tree, &app, 1), "{system:?}");
         let shown = |id: &str| showing(&tree, &app.strings.label(id)).is_some();
         assert!(shown("help-missing-1"), "{system:?}");
         for id in mac_only {
             assert_eq!(shown(id), system == System::Macos, "{system:?} {id}");
         }
-    }
-}
-
-#[test]
-fn every_help_heading_is_a_heading_named_by_its_label() {
-    let (ctx, mut app) = on_help(System::Macos, Locale::En);
-    let tree = pass_of(&ctx, &mut app);
-    for section in &help_view::SECTIONS {
-        let name = app.strings.label(section.heading);
-        let (_, node) = node_of(&tree, Role::Heading, &name).expect(section.heading);
-        assert_eq!(node.value(), None, "{}", section.heading);
     }
 }
 
@@ -15725,38 +16192,43 @@ fn help_asks_no_address_and_has_no_link_or_button_below_the_bar() {
         }
         let mut trees = Vec::new();
         for index in 0..help_view::SECTIONS.len() {
-            let at = help_heading(&pass_of(&ctx, &mut app), &app, index).center();
+            let at = row_rect(&pass_of(&ctx, &mut app), &app, index).center();
             trees.extend(click_all(&ctx, &mut app, at));
         }
-        let title = app.strings.label(help_view::TITLE_ID);
-        tab_to(&ctx, &mut app, &title);
+        let first = app.strings.label(help_view::SECTIONS[0].heading);
+        tab_to(&ctx, &mut app, &first);
         for pressed in [Key::Enter, Key::Space] {
             trees.push(frame(&ctx, key(pressed), |ui| app.both(ui)));
         }
         assert!(opened(&trees).is_empty(), "{system:?}");
         assert_eq!(*asked.borrow(), Vec::<Address>::new(), "{system:?}");
         assert_eq!(app.screen, Screen::Help, "{system:?}");
+        // With answers open, still nothing below the bar is a link or a
+        // button: a disclosure is neither.
+        let tree = pass_of(&ctx, &mut app);
+        assert!(open_states(&tree, &app).iter().any(|open| *open));
+        assert!(tree.of_role(Role::Link).is_none(), "{system:?}");
+        for node in tree.nodes.iter().filter(|node| node.role() == Role::Button) {
+            assert!(bounds(node).bottom() <= tokens::size::TOPBAR, "{system:?}");
+        }
     }
 }
 
-/// Every text stays inside the window's width in each language, and in the
-/// pseudo-locale, whose page is taller than the area, the wheel reaches the
-/// last section.
+/// Every text stays inside the window's width in each language, every row
+/// open, and in the pseudo-locale, whose page is then taller than the
+/// area, the wheel reaches the last section.
 #[test]
 fn help_fits_in_every_language_and_scrolls_in_the_pseudo_locale() {
     for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
         let (ctx, mut app) = on_help(System::Windows, locale);
-        let mut tree = pass_of(&ctx, &mut app);
+        let mut tree = open_every_row(&ctx, &mut app);
         for node in &tree.nodes {
             let rect = bounds(node);
             let width = tokens::size::WINDOW_WIDTH;
             assert!(rect.right() <= width + 0.5, "{locale:?} {:?}", node.label());
         }
         let area = bounds(help_region(&tree, &app).1);
-        let inside = |tree: &Tree, app: &App| {
-            let rect = help_heading(tree, app, LAST_SECTION);
-            rect.top() >= area.top() && rect.bottom() <= area.bottom()
-        };
+        let inside = |tree: &Tree, app: &App| within(row_rect(tree, app, LAST_SECTION), area);
         if locale == Locale::Pseudo {
             assert!(
                 !inside(&tree, &app),
@@ -15776,94 +16248,66 @@ fn help_fits_in_every_language_and_scrolls_in_the_pseudo_locale() {
     }
 }
 
-/// Each heading's node lies inside the region's node, so a screen reader
-/// reads the page as the region's content.
-#[test]
-fn the_help_region_contains_its_headings() {
-    let (ctx, mut app) = on_help(System::Macos, Locale::En);
-    let tree = pass_of(&ctx, &mut app);
-    let (region, _) = help_region(&tree, &app);
-    let parent_of = |child: NodeId| {
-        tree.ids
-            .iter()
-            .zip(&tree.nodes)
-            .find(|(_, node)| node.children().contains(&child))
-            .map(|(id, _)| *id)
-    };
-    for section in &help_view::SECTIONS {
-        let name = app.strings.label(section.heading);
-        let (mut at, _) = node_of(&tree, Role::Heading, &name).expect(section.heading);
-        let mut reached = false;
-        while let Some(parent) = parent_of(at) {
-            if parent == region {
-                reached = true;
-                break;
-            }
-            at = parent;
-        }
-        assert!(reached, "{} is not inside the region", section.heading);
-    }
-}
-
 #[test]
 fn a_wheel_over_help_still_scrolls_it() {
     let (ctx, mut app) = on_help(System::Windows, Locale::Pseudo);
-    let before = help_heading(&pass_of(&ctx, &mut app), &app, 0).top();
+    let before = row_rect(&open_every_row(&ctx, &mut app), &app, 0).top();
     let tree = key_then_settle(&ctx, &mut app, wheel(-120.0));
-    assert!(help_heading(&tree, &app, 0).top() < before);
+    assert!(row_rect(&tree, &app, 0).top() < before);
 }
 
 #[test]
 fn help_can_be_scrolled_to_its_end_by_keyboard_alone() {
     let (ctx, mut app) = on_help(System::Windows, Locale::Pseudo);
-    let title = app.strings.label(help_view::TITLE_ID);
-    let tree = pass_of(&ctx, &mut app);
+    let first = app.strings.label(help_view::SECTIONS[0].heading);
+    let tree = open_every_row(&ctx, &mut app);
     let area = bounds(help_region(&tree, &app).1);
-    let inside = |rect: Rect| rect.top() >= area.top() && rect.bottom() <= area.bottom();
+    let inside = |rect: Rect| within(rect, area);
     assert!(
-        !inside(help_heading(&tree, &app, LAST_SECTION)),
+        !inside(row_rect(&tree, &app, LAST_SECTION)),
         "the page fits"
     );
-    tab_to(&ctx, &mut app, &title);
+    tab_to(&ctx, &mut app, &first);
     let mut tree = pass_of(&ctx, &mut app);
     for _ in 0..20 {
-        if inside(help_heading(&tree, &app, LAST_SECTION)) {
+        if inside(row_rect(&tree, &app, LAST_SECTION)) {
             break;
         }
         tree = key_then_settle(&ctx, &mut app, key(Key::PageDown));
     }
     assert!(
-        inside(help_heading(&tree, &app, LAST_SECTION)),
+        inside(row_rect(&tree, &app, LAST_SECTION)),
         "Page Down never reached the end"
     );
     let tree = key_then_settle(&ctx, &mut app, key(Key::Home));
-    assert!(inside(help_heading(&tree, &app, 0)));
+    assert!(inside(row_rect(&tree, &app, 0)));
 }
 
-/// Design's strict check, in the pseudo-locale whose page is taller than
-/// the area: the arrows move the page by 40 points and Page Up and Down by
-/// the area's height less 40, read one empty pass after each key; Up at the
-/// top does nothing; End shows the last section and Home the first; the
-/// focus stays on the region throughout.
+/// Design's strict check, in the pseudo-locale with every row open, whose
+/// page is then taller than the area: the arrows move the page by 40
+/// points and Page Up and Down by the area's height less 40, read one
+/// empty pass after each key; Up at the top does nothing; End shows the
+/// last row and Home the first; the focus stays on the first row
+/// throughout.
 #[test]
-fn the_arrow_keys_scroll_and_keep_the_focus_on_the_region() {
+fn the_arrow_keys_scroll_and_keep_the_focus_on_the_row() {
     let (ctx, mut app) = on_help(System::Windows, Locale::Pseudo);
-    let title = app.strings.label(help_view::TITLE_ID);
-    let tree = pass_of(&ctx, &mut app);
+    let first = app.strings.label(help_view::SECTIONS[0].heading);
+    let tree = open_every_row(&ctx, &mut app);
     let area = bounds(help_region(&tree, &app).1);
     assert!(
-        help_heading(&tree, &app, LAST_SECTION).bottom() > area.bottom(),
+        row_rect(&tree, &app, LAST_SECTION).bottom() > area.bottom(),
         "the page fits"
     );
-    tab_to(&ctx, &mut app, &title);
-    let top = help_heading(&pass_of(&ctx, &mut app), &app, 0).top();
+    tab_to(&ctx, &mut app, &first);
+    let top = row_rect(&pass_of(&ctx, &mut app), &app, 0).top();
     let page = area.height() - 40.0;
     let step = |app: &mut App, pressed: Key| {
         let tree = key_then_settle(&ctx, app, key(pressed));
-        assert_eq!(focused_name(&tree), Some(title.clone()), "{pressed:?}");
+        assert_eq!(focused_name(&tree), Some(first.clone()), "{pressed:?}");
         (
-            help_heading(&tree, app, 0).top(),
-            help_heading(&tree, app, 7),
+            row_rect(&tree, app, 0).top(),
+            row_rect(&tree, app, LAST_SECTION),
         )
     };
     assert_eq!(step(&mut app, Key::ArrowUp).0, top);
@@ -15881,33 +16325,13 @@ fn the_arrow_keys_scroll_and_keep_the_focus_on_the_region() {
 }
 
 #[test]
-fn the_arrow_and_paging_keys_do_nothing_on_help_without_focus_on_the_region() {
+fn the_arrow_and_paging_keys_do_nothing_on_help_without_focus_on_a_row() {
     let (ctx, mut app) = on_help(System::Windows, Locale::Pseudo);
-    let top = help_heading(&pass_of(&ctx, &mut app), &app, 0).top();
+    let top = row_rect(&open_every_row(&ctx, &mut app), &app, 0).top();
     for pressed in [Key::ArrowDown, Key::PageDown, Key::End] {
         let tree = key_then_settle(&ctx, &mut app, key(pressed));
-        assert_eq!(help_heading(&tree, &app, 0).top(), top, "{pressed:?}");
+        assert_eq!(row_rect(&tree, &app, 0).top(), top, "{pressed:?}");
     }
-}
-
-#[test]
-fn the_region_shows_its_ring_only_for_keyboard_focus() {
-    let (ctx, mut app) = on_help(System::Windows, Locale::En);
-    let title = app.strings.label(help_view::TITLE_ID);
-    let tree = pass_of(&ctx, &mut app);
-    let area = bounds(help_region(&tree, &app).1);
-    assert!(!ring_round(&tree, area), "a ring without focus");
-    tab_to(&ctx, &mut app, &title);
-    assert!(
-        ring_round(&pass_of(&ctx, &mut app), area),
-        "no ring after Tab"
-    );
-    let trees = click_all(&ctx, &mut app, area.center());
-    assert!(!trees.iter().skip(1).any(|tree| ring_round(tree, area)));
-    assert!(
-        !ring_round(&pass_of(&ctx, &mut app), area),
-        "a ring after a click"
-    );
 }
 
 /// A press and release of `pressed` with `modifiers`, in one pass.
@@ -15924,13 +16348,14 @@ fn key_with(pressed: Key, modifiers: egui::Modifiers) -> Vec<Event> {
         .collect()
 }
 
-/// Help in the pseudo-locale on Windows with its region focused by Tab;
-/// the first heading's top there.
+/// Help in the pseudo-locale on Windows with every row open and the first
+/// row focused by Tab; that row's top there.
 fn help_focused() -> (egui::Context, App, f32) {
     let (ctx, mut app) = on_help(System::Windows, Locale::Pseudo);
-    let title = app.strings.label(help_view::TITLE_ID);
-    tab_to(&ctx, &mut app, &title);
-    let top = help_heading(&pass_of(&ctx, &mut app), &app, 0).top();
+    open_every_row(&ctx, &mut app);
+    let first = app.strings.label(help_view::SECTIONS[0].heading);
+    tab_to(&ctx, &mut app, &first);
+    let top = row_rect(&pass_of(&ctx, &mut app), &app, 0).top();
     (ctx, app, top)
 }
 
@@ -15939,84 +16364,385 @@ fn a_modified_arrow_does_not_scroll_help() {
     let (ctx, mut app, top) = help_focused();
     for modifiers in [egui::Modifiers::SHIFT, CMD] {
         let tree = key_then_settle(&ctx, &mut app, key_with(Key::ArrowDown, modifiers));
-        assert_eq!(help_heading(&tree, &app, 0).top(), top, "{modifiers:?}");
+        assert_eq!(row_rect(&tree, &app, 0).top(), top, "{modifiers:?}");
     }
 }
 
 #[test]
-fn left_and_right_keep_the_focus_on_the_help_region() {
+fn left_and_right_keep_the_focus_on_the_help_row() {
     let (ctx, mut app, top) = help_focused();
-    let title = app.strings.label(help_view::TITLE_ID);
+    let first = app.strings.label(help_view::SECTIONS[0].heading);
     for pressed in [Key::ArrowLeft, Key::ArrowRight] {
         let tree = key_then_settle(&ctx, &mut app, key(pressed));
-        assert_eq!(focused_name(&tree), Some(title.clone()), "{pressed:?}");
-        assert_eq!(help_heading(&tree, &app, 0).top(), top, "{pressed:?}");
+        assert_eq!(focused_name(&tree), Some(first.clone()), "{pressed:?}");
+        assert_eq!(row_rect(&tree, &app, 0).top(), top, "{pressed:?}");
     }
 }
 
-/// Each paragraph's node lies inside the region's node, as the headings'.
+/// No arrow, Home or End moves the focus from one row to another: they
+/// scroll the page (APG's accordion as it stands).
 #[test]
-fn the_help_region_contains_its_paragraphs() {
+fn no_arrow_moves_the_focus_between_rows() {
+    let (ctx, mut app, _) = help_focused();
+    let first = app.strings.label(help_view::SECTIONS[0].heading);
+    let keys = [
+        Key::ArrowDown,
+        Key::ArrowRight,
+        Key::ArrowUp,
+        Key::ArrowLeft,
+        Key::End,
+        Key::Home,
+    ];
+    for pressed in keys {
+        let tree = key_then_settle(&ctx, &mut app, key(pressed));
+        assert_eq!(focused_name(&tree), Some(first.clone()), "{pressed:?}");
+    }
+}
+
+/// Each row's node and each open paragraph's node lie inside the region's
+/// node, so a screen reader reads the page as the region's content.
+#[test]
+fn the_help_region_contains_its_rows_and_open_paragraphs() {
     let (ctx, mut app) = on_help(System::Macos, Locale::En);
-    let tree = pass_of(&ctx, &mut app);
+    let tree = open_every_row(&ctx, &mut app);
     let (region, _) = help_region(&tree, &app);
-    let parent_of = |child: NodeId| {
-        tree.ids
-            .iter()
-            .zip(&tree.nodes)
-            .find(|(_, node)| node.children().contains(&child))
-            .map(|(id, _)| *id)
-    };
+    let inside = reading_order(&tree, region);
+    for index in 0..help_view::SECTIONS.len() {
+        let (row, _) = help_row(&tree, &app, index);
+        assert!(
+            inside.contains(&row),
+            "row {index} is not inside the region"
+        );
+    }
     for id in help_view::SECTIONS.iter().flat_map(|s| s.paragraphs) {
         let text = app.strings.label(id);
-        let at = tree.nodes.iter().position(|node| shows(node, &text));
-        let mut at = tree.ids[at.unwrap_or_else(|| panic!("no {id}"))];
-        let mut reached = false;
-        while let Some(parent) = parent_of(at) {
-            if parent == region {
-                reached = true;
-                break;
-            }
-            at = parent;
-        }
-        assert!(reached, "{id} is not inside the region");
+        let at = id_showing(&tree, &text).unwrap_or_else(|| panic!("no {id}"));
+        assert!(inside.contains(&at), "{id} is not inside the region");
     }
 }
 
-/// With the region focused, the refused Quit's dialog opens and settles;
-/// Page Down then scrolls nothing behind it.
-#[test]
-fn keys_under_the_refusal_do_not_scroll_help() {
-    let mut run = reading();
+/// Help in the pseudo-locale on a reading app with every row open but the
+/// third, and the first row focused by Tab; then the refused Quit's dialog,
+/// which takes the focus. The first row's id.
+fn help_under_the_refusal(run: &mut Reading) -> egui::Id {
     run.app.strings = Strings::for_system(Locale::Pseudo, run.app.system);
     run.app.set_screen(&run.ctx, Screen::Help);
-    pass_of(&run.ctx, &mut run.app);
-    let title = run.app.strings.label(help_view::TITLE_ID);
-    tab_to(&run.ctx, &mut run.app, &title);
-    let tree = pass_of(&run.ctx, &mut run.app);
-    let top = help_heading(&tree, &run.app, 0).top();
+    open_every_row(&run.ctx, &mut run.app);
+    ask_row(&run.ctx, &mut run.app, 2, egui::accesskit::Action::Collapse);
+    let first = run.app.strings.label(help_view::SECTIONS[0].heading);
+    tab_to(&run.ctx, &mut run.app, &first);
+    let row = run.ctx.memory(|memory| memory.focused()).expect("no focus");
     run.quit(Some(true));
     shown_twice(&run.ctx, |ui| run.app.both(ui));
     assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    row
+}
+
+/// `pressed` under the dialog with the focus put back on `row` just before
+/// it. egui lets no focusable widget below a modal layer keep the focus:
+/// creating one there calls `Memory::ignore_focus`, which drops it
+/// (egui 0.37 `context.rs` l.1543-1546, `memory/mod.rs` l.946-951). So the
+/// focus lasts into the pass only until the row's `ui.interact`: the
+/// scrolling keys, read before the rows, still see it (and are refused by
+/// `taken_keys`' own layer check), but Enter and Space never reach a
+/// row's press. A test through this pins that behaviour (no key toggles a
+/// row under the dialog), not `asked`'s layer guard, without which it
+/// passes too. The settled tree.
+fn key_on_a_row_under_the_dialog(run: &mut Reading, row: egui::Id, pressed: Key) -> Tree {
+    run.ctx.memory_mut(|memory| memory.request_focus(row));
+    assert_eq!(run.ctx.memory(|memory| memory.focused()), Some(row));
+    assert!(
+        run.app.refusal.is_some(),
+        "the dialog went before {pressed:?}"
+    );
+    key_then_settle(&run.ctx, &mut run.app, key(pressed))
+}
+
+/// With a row focused under the refused Quit's dialog, Page Down scrolls
+/// nothing behind it.
+#[test]
+fn keys_under_the_refusal_do_not_scroll_help() {
+    let mut run = reading();
+    let row = help_under_the_refusal(&mut run);
+    let top = row_rect(&pass_of(&run.ctx, &mut run.app), &run.app, 0).top();
     for _ in 0..2 {
-        let tree = key_then_settle(&run.ctx, &mut run.app, key(Key::PageDown));
-        assert_eq!(help_heading(&tree, &run.app, 0).top(), top);
+        let tree = key_on_a_row_under_the_dialog(&mut run, row, Key::PageDown);
+        assert_eq!(row_rect(&tree, &run.app, 0).top(), top);
     }
 }
 
+/// Under the refused Quit's dialog nothing changes a row. The key half pins
+/// a behaviour (egui drops the focus of a row below the dialog before its
+/// press is read, see [`key_on_a_row_under_the_dialog`]), not `asked`'s
+/// guard. The assistive
+/// half pins the guard: egui filters no Click, Expand or Collapse by
+/// layer, so each of the three is refused by `asked` alone, and each is
+/// measured from the state it found and asserted on its own, so that
+/// every one of them fails without the guard.
 #[test]
-fn tab_from_the_help_region_returns_to_the_bar() {
-    for system in SYSTEMS {
-        let (ctx, mut app) = on_help(system, Locale::En);
-        let title = app.strings.label(help_view::TITLE_ID);
-        tab_to(&ctx, &mut app, &title);
-        // Tab from the last stop: egui hands the focus to the first stop
-        // that asks for it in the next pass (`Focus::interested_in_focus`).
-        frame(&ctx, key(Key::Tab), |ui| app.both(ui));
-        let tree = pass_of(&ctx, &mut app);
-        let back = app.strings.label("window-back");
-        assert_eq!(focused_name(&tree), Some(back), "{system:?}");
+fn under_the_refusal_dialog_no_key_and_no_accessibility_action_toggles_a_row() {
+    use egui::accesskit::Action;
+    let mut run = reading();
+    let row = help_under_the_refusal(&mut run);
+    let tree = pass_of(&run.ctx, &mut run.app);
+    let states = open_states(&tree, &run.app);
+    assert!(!states[2] && states[0] && states[1] && states[3]);
+    let top = row_rect(&tree, &run.app, 0).top();
+    for pressed in [Key::Enter, Key::Space, Key::PageDown] {
+        let tree = key_on_a_row_under_the_dialog(&mut run, row, pressed);
+        assert_eq!(open_states(&tree, &run.app), states, "{pressed:?}");
+        assert_eq!(row_rect(&tree, &run.app, 0).top(), top, "{pressed:?}");
     }
+    // Each act on a row of its own, so that what one unguarded act changed
+    // cannot hide another: rows 1 and 3 are open (a Click or a Collapse
+    // would close them), row 2 is closed (an Expand would open it).
+    let mut changed = Vec::new();
+    for (index, action) in [
+        (1, Action::Click),
+        (3, Action::Collapse),
+        (2, Action::Expand),
+    ] {
+        let before = pass_of(&run.ctx, &mut run.app);
+        let (was, was_top) = (
+            open_states(&before, &run.app),
+            row_rect(&before, &run.app, 0).top(),
+        );
+        let tree = ask_row(&run.ctx, &mut run.app, index, action);
+        let moved = row_rect(&tree, &run.app, 0).top() != was_top;
+        if open_states(&tree, &run.app) != was || moved {
+            changed.push(action);
+        }
+    }
+    assert!(changed.is_empty(), "acted on under the dialog: {changed:?}");
+}
+
+/// An assistive client's Expand opens a closed row and does nothing to an
+/// open one; Collapse closes an open row and does nothing to a closed
+/// one. No other row changes.
+#[test]
+fn an_accesskit_expand_opens_and_collapse_closes_once() {
+    use egui::accesskit::Action;
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    let mut wanted = vec![false; 9];
+    let steps = [
+        (Action::Collapse, false),
+        (Action::Expand, true),
+        (Action::Expand, true),
+        (Action::Collapse, false),
+        (Action::Collapse, false),
+    ];
+    for (action, open) in steps {
+        let tree = ask_row(&ctx, &mut app, 3, action);
+        wanted[3] = open;
+        assert_eq!(open_states(&tree, &app), wanted, "{action:?}");
+    }
+}
+
+/// An assistive client's Click toggles the row once: not once more by
+/// egui's own click for the same request.
+#[test]
+fn an_accesskit_click_toggles_once() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    let mut wanted = vec![false; 9];
+    for open in [true, false, true] {
+        let tree = ask_row(&ctx, &mut app, 3, egui::accesskit::Action::Click);
+        wanted[3] = open;
+        assert_eq!(open_states(&tree, &app), wanted);
+    }
+}
+
+/// Enter on the focused first row after the wheel scrolled it out of view:
+/// the row comes back into view in the same act that closes it.
+#[test]
+fn a_press_on_a_row_scrolled_out_of_view_brings_it_back_and_toggles_it() {
+    let (ctx, mut app, _) = help_focused();
+    let area = bounds(help_region(&pass_of(&ctx, &mut app), &app).1);
+    let mut tree = pass_of(&ctx, &mut app);
+    for _ in 0..10 {
+        if row_rect(&tree, &app, 0).bottom() < area.top() {
+            break;
+        }
+        frame(&ctx, wheel(-120.0), |ui| app.both(ui));
+        tree = help_at_rest(&ctx, &mut app);
+    }
+    assert!(
+        row_rect(&tree, &app, 0).bottom() < area.top(),
+        "still in view"
+    );
+    let tree = key_then_settle(&ctx, &mut app, key(Key::Enter));
+    assert!(!is_open(&tree, &app, 0));
+    assert!(within(row_rect(&tree, &app, 0), area), "out of view");
+}
+
+/// A screen reader's Click, Expand or Collapse on the last row while it is
+/// out of view, every other row open: each act brings the row into view.
+#[test]
+fn an_accessibility_action_on_a_row_out_of_view_brings_it_into_view() {
+    use egui::accesskit::Action;
+    let (ctx, mut app) = on_help(System::Windows, Locale::Pseudo);
+    let tree = open_every_row(&ctx, &mut app);
+    let area = bounds(help_region(&tree, &app).1);
+    for (action, open) in [
+        (Action::Collapse, false),
+        (Action::Expand, true),
+        (Action::Click, false),
+    ] {
+        let mut tree = pass_of(&ctx, &mut app);
+        for _ in 0..40 {
+            if within(row_rect(&tree, &app, 0), area) {
+                break;
+            }
+            frame(&ctx, wheel(120.0), |ui| app.both(ui));
+            tree = help_at_rest(&ctx, &mut app);
+        }
+        let last = row_rect(&tree, &app, LAST_SECTION);
+        assert!(!within(last, area), "{action:?}: the last row is in view");
+        let tree = ask_row(&ctx, &mut app, LAST_SECTION, action);
+        assert_eq!(is_open(&tree, &app, LAST_SECTION), open, "{action:?}");
+        let last = row_rect(&tree, &app, LAST_SECTION);
+        assert!(within(last, area), "{action:?}: {last:?}");
+    }
+}
+
+/// Every row open and the page at its end: a click closes the last row, the
+/// page grows shorter and its scroll is clamped, so the rows move down
+/// under the pointer; the next click at the same place acts on whatever
+/// row is now under it, and on no other.
+#[test]
+fn closing_a_long_answer_at_the_end_clamps_the_scroll_and_the_next_click_acts_on_the_row_under_the_pointer()
+ {
+    let (ctx, mut app) = on_help(System::Windows, Locale::Pseudo);
+    open_every_row(&ctx, &mut app);
+    let mut tree = pass_of(&ctx, &mut app);
+    for _ in 0..60 {
+        let before = row_rect(&tree, &app, 0).top();
+        frame(&ctx, wheel(-400.0), |ui| app.both(ui));
+        tree = help_at_rest(&ctx, &mut app);
+        if row_rect(&tree, &app, 0).top() == before {
+            break;
+        }
+    }
+    let at = row_rect(&tree, &app, LAST_SECTION).center();
+    let before = row_rect(&tree, &app, LAST_SECTION).top();
+    click(&ctx, at, |ui| app.both(ui));
+    let tree = pass_of(&ctx, &mut app);
+    assert!(!is_open(&tree, &app, LAST_SECTION));
+    assert!(
+        row_rect(&tree, &app, LAST_SECTION).top() > before,
+        "no clamp"
+    );
+    let states = open_states(&tree, &app);
+    let under = (0..help_view::SECTIONS.len()).find(|i| row_rect(&tree, &app, *i).contains(at));
+    click(&ctx, at, |ui| app.both(ui));
+    let tree = pass_of(&ctx, &mut app);
+    for (index, (was, now)) in states.iter().zip(open_states(&tree, &app)).enumerate() {
+        assert_eq!(*was != now, under == Some(index), "{index} {under:?}");
+    }
+}
+
+/// The pseudo-locale's longest question wraps: the row grows past 46
+/// points, and nothing is cut: the node's name is the whole question and
+/// the painted text has more than one line.
+#[test]
+fn a_long_question_wraps_and_the_row_grows() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::Pseudo);
+    let tree = pass_of(&ctx, &mut app);
+    let longest = (0..help_view::SECTIONS.len())
+        .max_by_key(|i| {
+            app.strings
+                .label(help_view::SECTIONS[*i].heading)
+                .chars()
+                .count()
+        })
+        .expect("sections");
+    let name = app.strings.label(help_view::SECTIONS[longest].heading);
+    let (_, node) = help_row(&tree, &app, longest);
+    assert_eq!(node.label(), Some(name.as_str()));
+    assert!(bounds(node).height() > tokens::size::ROW_MIN, "{name}");
+    let painted = painted_texts(&tree, &name);
+    assert!(
+        painted.iter().any(|text| text.galley.rows.len() > 1),
+        "{name}"
+    );
+    // It is laid out in the room `chevron_row` leaves its text: from the
+    // row's padding to the gap before the chevron, never over it.
+    use crate::window::info_view::CHEVRON;
+    use crate::window::settings_view::BODY_END;
+    let row = bounds(node);
+    let left = row.left() + tokens::space::X4;
+    let end = row.right() - tokens::space::X4 - CHEVRON - tokens::space::X1 - BODY_END;
+    assert_eq!(painted.len(), 1, "{name}");
+    let text = painted[0];
+    let (begins, ends) = (
+        text.pos.x + text.galley.rect.left(),
+        text.pos.x + text.galley.rect.right(),
+    );
+    assert!((begins - left).abs() < 0.01, "{begins} {left}");
+    assert!(ends <= end + 0.01, "{ends} past {end}");
+}
+
+/// Help opened, a row opened, the window hidden to the tray, the tray's
+/// Open and then the bar's Help: the row is still open.
+#[test]
+fn hiding_the_window_keeps_the_open_rows() {
+    let (ctx, mut app) = on_help(System::Macos, Locale::En);
+    let record = tray_on(&mut app);
+    open_row(&ctx, &mut app, 4);
+    logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden);
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Main);
+    press(&ctx, &mut app, "window-help");
+    let tree = pass_of(&ctx, &mut app);
+    let mut wanted = vec![false; 9];
+    wanted[4] = true;
+    assert_eq!(open_states(&tree, &app), wanted);
+}
+
+/// Help opened, a row opened, the window hidden, the tray's Help: the row
+/// is still open.
+#[test]
+fn the_trays_help_keeps_the_rows_opened_before() {
+    let (ctx, mut app) = on_help(System::Macos, Locale::En);
+    let record = tray_on(&mut app);
+    open_row(&ctx, &mut app, 5);
+    logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden);
+    record.borrow_mut().queued.push(TrayEvent::Help);
+    pass_of(&ctx, &mut app);
+    assert!(!app.hidden);
+    assert_eq!(app.screen, Screen::Help);
+    let tree = pass_of(&ctx, &mut app);
+    let mut wanted = vec![false; 9];
+    wanted[5] = true;
+    assert_eq!(open_states(&tree, &app), wanted);
+}
+
+/// The open state is kept by the section's place, not by its text: a row
+/// opened in English is open under its Korean question.
+#[test]
+fn a_change_of_language_keeps_the_open_rows() {
+    let (ctx, mut app) = on_help(System::Macos, Locale::En);
+    open_row(&ctx, &mut app, 3);
+    app.strings = Strings::for_system(Locale::Ko, System::Macos);
+    let tree = pass_of(&ctx, &mut app);
+    let mut wanted = vec![false; 9];
+    wanted[3] = true;
+    assert_eq!(open_states(&tree, &app), wanted);
+}
+
+#[test]
+fn leaving_help_and_coming_back_keeps_the_open_rows() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    open_row(&ctx, &mut app, 2);
+    press(&ctx, &mut app, "window-back");
+    assert_eq!(app.screen, Screen::Main);
+    press(&ctx, &mut app, "window-help");
+    let tree = pass_of(&ctx, &mut app);
+    let mut wanted = vec![false; 9];
+    wanted[2] = true;
+    assert_eq!(open_states(&tree, &app), wanted);
 }
 
 // Frames the driver refuses (`Facts::refused_long`). Time is stepped per
