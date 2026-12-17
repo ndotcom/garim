@@ -941,6 +941,8 @@ fn the_window_installs_the_theme_its_parts_carry() {
             install_shown: None,
             restart: RestartSeam::never(),
             event_loop_hook: None,
+            starts_unseen: false,
+            update_start: None,
         };
         let ctx = egui::Context::default();
         install_theme(&ctx, &parts);
@@ -16348,9 +16350,8 @@ enum Call {
     Frontmost,
     Release,
     Retake,
-    Launch {
-        front: bool,
-    },
+    /// The launch, with the word it hands on.
+    Launch(Handed),
     ReaderStarts(bool),
     /// Put in by a test between two passes.
     Pass,
@@ -16431,8 +16432,8 @@ impl ScriptedRestart {
             Rc::clone(&self.panics),
         );
         let (inside, given) = (Rc::clone(&self.answers_inside), Rc::clone(&self.answer));
-        let launch = Box::new(move |front, wake: Wake| {
-            push(Call::Launch { front });
+        let launch = Box::new(move |handed, wake: Wake| {
+            push(Call::Launch(handed));
             *kept.borrow_mut() = Some(Arc::clone(&wake));
             assert!(!panics.get(), "the launch call");
             if let Some(answer) = inside.get() {
@@ -16482,7 +16483,7 @@ impl ScriptedRestart {
     }
 
     fn launches(&self) -> usize {
-        self.count(|call| matches!(call, Call::Launch { .. }))
+        self.count(|call| matches!(call, Call::Launch(_)))
     }
 
     fn releases(&self) -> usize {
@@ -17126,7 +17127,7 @@ fn the_lock_is_released_before_the_launch() {
     rig.fire(0);
     let calls = rig.script.calls();
     let released = calls.iter().position(|c| *c == Call::Release);
-    let launched = calls.iter().position(|c| matches!(c, Call::Launch { .. }));
+    let launched = calls.iter().position(|c| matches!(c, Call::Launch(_)));
     assert!(released.is_some() && released < launched, "{calls:?}");
     assert_eq!(rig.script.retakes(), 0, "{calls:?}");
 }
@@ -17310,7 +17311,8 @@ fn the_old_window_is_hidden_at_the_launch_and_shown_again_on_a_failure() {
         );
         assert!(!sent.contains(&ViewportCommand::Close), "{focused:?}");
         let front = focused == Some(true);
-        assert!(rig.script.calls().contains(&Call::Launch { front }));
+        let handed = if front { Handed::Front } else { Handed::Back };
+        assert!(rig.script.calls().contains(&Call::Launch(handed)));
         assert!(!rig.app.hidden, "not the tray's hiding");
         rig.script.lock.set(Retake::Taken);
         rig.script.answer(Launch::Refused);
@@ -17410,9 +17412,730 @@ fn never_as_successor_differs_from_never_only_in_the_flag() {
         assert_eq!((seam.retake)(), Retake::Taken);
         assert_eq!((seam.result)(), None);
         assert!(!(seam.reduce_motion)());
-        (seam.launch)(true, Arc::new(|| panic!("a wake")));
+        (seam.launch)(Handed::Front, Arc::new(|| panic!("a wake")));
         assert_eq!((seam.result)(), None, "a launch answered");
     }
+}
+
+// An update's start: what an unseen one shows, and the readers' hold.
+
+/// The readers' hold's bound in the tests, on every system (the product's
+/// is [`READER_HOLD_BOUND`]).
+const TEST_HOLD: Duration = Duration::from_secs(60);
+
+/// The bound in milliseconds, for the rig's pass times.
+const TEST_HOLD_MS: u64 = 60_000;
+
+/// The restart rig in `state` for an update start `start` (`None`: a plain
+/// start), a tray present, the readers' hold bounded by [`TEST_HOLD`].
+/// `unseen` makes it as the start with no window will: hidden, its window
+/// never shown; its passes then report the window not visible.
+fn update_start_on(state: DriverSetup, start: Option<UpdateStart>, unseen: bool) -> Restarting {
+    let mut rig = restarting_on(themed(), app(System::Macos), state, false);
+    tray_on(&mut rig.app);
+    rig.app.update_start = start;
+    rig.app.ever_shown = !unseen;
+    rig.app.hidden = unseen;
+    rig.app.reader_hold_bound = Some(TEST_HOLD);
+    rig
+}
+
+/// An unattended update start in `state` whose window was never shown.
+fn unseen_on(state: DriverSetup) -> Restarting {
+    update_start_on(state, Some(UpdateStart::Unattended), true)
+}
+
+/// The successor of an unseen update start: hidden, never shown, marked
+/// silent, in the restart state.
+fn silent_successor() -> Restarting {
+    let mut rig = restarting_on(
+        themed(),
+        app(System::Macos),
+        DriverSetup::ApprovedNotVisible,
+        true,
+    );
+    tray_on(&mut rig.app);
+    rig.app.silent_successor = true;
+    rig.app.ever_shown = false;
+    rig.app.hidden = true;
+    rig
+}
+
+/// The commands of a show nobody asked for: the window comes back, in
+/// order, and takes no focus.
+fn shown_unasked(sent: &[ViewportCommand]) -> bool {
+    let minimised = sent
+        .iter()
+        .position(|c| *c == ViewportCommand::Minimized(false));
+    let visible = sent
+        .iter()
+        .position(|c| *c == ViewportCommand::Visible(true));
+    minimised.is_some() && minimised < visible && !sent.contains(&ViewportCommand::Focus)
+}
+
+/// Whether `sent` makes the window visible.
+fn shows_window(sent: &[ViewportCommand]) -> bool {
+    sent.contains(&ViewportCommand::Visible(true))
+}
+
+#[test]
+fn an_update_start_that_is_blind_restarts_once_with_no_window() {
+    let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+    for ms in (0..3_000).step_by(500) {
+        let sent = rig.logic(ms, Some(false));
+        assert!(!shows_window(&sent), "{ms}: {sent:?}");
+    }
+    assert_eq!(rig.script.launches(), 1);
+    assert!(
+        rig.script
+            .calls()
+            .contains(&Call::Launch(Handed::BackSilent))
+    );
+    assert!(!rig.app.ever_shown);
+}
+
+#[test]
+fn an_update_start_restarted_once_never_restarts_again() {
+    let mut rig = silent_successor();
+    for ms in [0, 1_000, 2_000] {
+        rig.logic(ms, Some(false));
+        assert_eq!(rig.app.restart, Restart::StillMissing);
+    }
+    assert_eq!(rig.script.launches(), 0);
+    assert_eq!(rig.script.releases(), 0);
+}
+
+#[test]
+fn a_blind_restarted_one_after_an_update_shows_its_window() {
+    let mut rig = silent_successor();
+    let sent = rig.logic(0, Some(false));
+    assert!(shown_unasked(&sent), "{sent:?}");
+    assert!(rig.app.ever_shown);
+    assert!(!rig.app.hidden);
+    assert_eq!(rig.step(), STILL_MISSING);
+    // Shown once: later passes send it again no more.
+    let sent = rig.logic(1_000, Some(true));
+    assert!(!shows_window(&sent), "{sent:?}");
+}
+
+#[test]
+fn an_unattended_start_that_must_ask_shows_its_window() {
+    let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+    rig.script.front.set(Frontmost::Busy);
+    let sent = rig.logic(0, Some(false));
+    assert_eq!(rig.app.restart, Restart::Ask);
+    assert!(shown_unasked(&sent), "{sent:?}");
+    assert!(rig.app.ever_shown);
+    assert_eq!(rig.step(), SCREEN_3);
+    // The twin: an ordinary hidden start asks too, and shows nothing.
+    let mut twin = update_start_on(DriverSetup::ApprovedNotVisible, None, false);
+    twin.app.hidden = true;
+    let sent = twin.logic(0, Some(false));
+    assert_eq!(twin.app.restart, Restart::Ask);
+    assert!(!shows_window(&sent), "{sent:?}");
+}
+
+#[test]
+fn an_unattended_start_that_gives_up_shows_its_window() {
+    let (mut rig, _count) = restarting_alive();
+    rig.app.update_start = Some(UpdateStart::Unattended);
+    rig.app.ever_shown = false;
+    rig.app.hidden = true;
+    rig.app.reader_hold_bound = Some(TEST_HOLD);
+    let sent = rig.logic(0, Some(false));
+    assert_eq!(rig.app.restart, Restart::Hold, "the premise: a loop runs");
+    assert!(!shows_window(&sent), "{sent:?}");
+    assert_ne!(
+        rig.app.keeper.view().phase,
+        crate::keeper::Phase::Idle,
+        "the premise: the loop lives"
+    );
+    let sent = rig.logic(5_001, Some(false));
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    assert!(shown_unasked(&sent), "{sent:?}");
+    assert_eq!(rig.step(), SCREEN_5);
+    assert_eq!(rig.script.launches(), 0);
+}
+
+#[test]
+fn an_unattended_start_whose_launch_failed_shows_its_window() {
+    let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+    rig.logic(0, Some(false));
+    assert_eq!(rig.script.launches(), 1, "the premise: fired");
+    rig.script.lock.set(Retake::Taken);
+    rig.script.answer(Launch::Refused);
+    let sent = rig.logic(100, Some(false));
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    assert!(shown_unasked(&sent), "{sent:?}");
+    assert!(rig.app.ever_shown);
+    assert!(!rig.app.hidden);
+    assert_eq!(rig.step(), SCREEN_5);
+}
+
+#[test]
+fn an_unseen_start_whose_set_up_needs_the_user_shows_its_window() {
+    use DriverSetup as D;
+    for (state, step) in [
+        (D::AwaitingApproval, DriverStep::SwitchOn),
+        (D::AfterRestart, DriverStep::RestartMac),
+        (
+            D::Failed(SetupFailure::NotInstalledBundle),
+            DriverStep::MoveToApplications,
+        ),
+        (
+            D::Failed(SetupFailure::BlockedByPolicy),
+            DriverStep::Blocked,
+        ),
+        (D::Failed(SetupFailure::InvalidBundle), DriverStep::Failed),
+        (D::Failed(SetupFailure::Other), DriverStep::Failed),
+        (
+            D::Failed(SetupFailure::StateUnreadable),
+            DriverStep::Unreadable,
+        ),
+    ] {
+        let mut rig = unseen_on(state);
+        let sent = rig.logic(0, Some(false));
+        assert!(shown_unasked(&sent), "{state:?}: {sent:?}");
+        assert!(rig.app.ever_shown, "{state:?}");
+        assert_eq!(rig.step(), Some(SetupStep::Driver(step)), "{state:?}");
+    }
+}
+
+#[test]
+fn an_unseen_start_on_the_install_or_checking_screen_stays_hidden() {
+    let mut rig = unseen_on(DriverSetup::NotRequested);
+    let sent = rig.logic(0, Some(false));
+    assert_eq!(
+        rig.step(),
+        Some(SetupStep::Driver(DriverStep::Install)),
+        "the premise"
+    );
+    assert!(!shows_window(&sent), "{sent:?}");
+    rig.driver.set(DriverSetup::Unknown, None);
+    let sent = rig.logic(1_000, Some(false));
+    assert_eq!(rig.step(), WAITING, "the premise");
+    assert!(!shows_window(&sent), "{sent:?}");
+    assert!(!rig.app.ever_shown);
+}
+
+#[test]
+fn a_one_pass_failure_screen_shows_the_window() {
+    let mut rig = unseen_on(DriverSetup::Failed(SetupFailure::Other));
+    let sent = rig.logic(0, Some(false));
+    assert!(shown_unasked(&sent), "{sent:?}");
+    rig.driver.set(DriverSetup::Unknown, None);
+    let sent = rig.logic(1_000, Some(true));
+    assert!(!sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    assert!(rig.app.ever_shown);
+    assert!(!rig.app.hidden);
+}
+
+#[test]
+fn an_approval_waiting_behind_the_old_device_shows_nothing_and_releases_at_the_bound() {
+    let mut rig = unseen_on(DriverSetup::AwaitingApproval);
+    rig.driver.set(DriverSetup::AwaitingApproval, LISTED);
+    for ms in [0, 30_000, TEST_HOLD_MS - 1] {
+        let sent = rig.logic(ms, Some(false));
+        assert!(!shows_window(&sent), "{ms}: {sent:?}");
+        assert_eq!(rig.app.reader_starts_sent, Some(false), "{ms}");
+    }
+    let sent = rig.logic(TEST_HOLD_MS, Some(false));
+    assert!(!shows_window(&sent), "{sent:?}");
+    assert_eq!(rig.app.reader_starts_sent, Some(true));
+    assert!(!rig.app.ever_shown);
+}
+
+#[test]
+fn a_window_shown_by_the_rule_does_not_take_the_focus() {
+    let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+    rig.script.front.set(Frontmost::Busy);
+    let sent = rig.logic(0, Some(false));
+    assert!(shown_unasked(&sent), "{sent:?}");
+    assert!(!sent.contains(&ViewportCommand::Focus), "{sent:?}");
+}
+
+#[test]
+fn a_window_the_user_opens_takes_it() {
+    let mut rig = unseen_on(DriverSetup::Unknown);
+    let record = tray_on(&mut rig.app);
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    let sent = rig.logic(0, Some(false));
+    assert!(brought_forward(&sent), "{sent:?}");
+    assert!(rig.app.ever_shown);
+}
+
+#[test]
+fn the_window_is_marked_shown_by_each_way_it_appears() {
+    // The tray's Open (`show_on`).
+    let mut rig = unseen_on(DriverSetup::Unknown);
+    tray_on(&mut rig.app)
+        .borrow_mut()
+        .queued
+        .push(TrayEvent::Open);
+    rig.logic(0, Some(false));
+    assert!(rig.app.ever_shown, "the tray's Open");
+    // The system's reopen of a hidden window (`show_on`).
+    let mut rig = unseen_on(DriverSetup::Unknown);
+    let reopen = opened_again_on(&mut rig.app);
+    reopen.send(()).expect("the notice");
+    rig.logic(0, Some(false));
+    assert!(rig.app.ever_shown, "the reopen");
+    // `show_window` itself (a refused Quit, a reopen in place).
+    let mut rig = unseen_on(DriverSetup::Unknown);
+    rig.app.show_window(&rig.ctx);
+    assert!(rig.app.ever_shown, "show_window");
+    // The way back after a failed launch (`await_launch`).
+    let mut rig = update_start_on(DriverSetup::ApprovedNotVisible, None, false);
+    rig.app.ever_shown = false;
+    rig.fire(0);
+    rig.script.lock.set(Retake::Taken);
+    rig.script.answer(Launch::Refused);
+    rig.logic(100, Some(false));
+    assert!(rig.app.ever_shown, "await_launch");
+}
+
+#[test]
+fn an_unseen_start_quitting_from_the_tray_shows_nothing() {
+    let mut rig = unseen_on(DriverSetup::Unknown);
+    let record = tray_on(&mut rig.app);
+    record.borrow_mut().queued.push(TrayEvent::Quit);
+    rig.logic(0, Some(false));
+    assert!(rig.app.quitting, "the premise");
+    rig.driver.set(DriverSetup::AwaitingApproval, UNLISTED);
+    let sent = rig.logic(100, Some(false));
+    assert!(!shows_window(&sent), "{sent:?}");
+    assert!(!rig.app.ever_shown);
+}
+
+#[test]
+fn an_unasked_show_asks_for_a_repaint() {
+    let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+    rig.script.front.set(Frontmost::Busy);
+    let seen = repaints(&rig.ctx);
+    let sent = rig.logic(0, Some(false));
+    assert!(shown_unasked(&sent), "the premise: {sent:?}");
+    assert!(asked(&seen, Duration::ZERO));
+}
+
+#[test]
+fn an_unattended_start_opened_from_the_tray_before_its_verdict_restarts_by_the_ordinary_rule() {
+    let mut rig = unseen_on(DriverSetup::Unknown);
+    let record = tray_on(&mut rig.app);
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    rig.logic(0, Some(false));
+    assert!(rig.app.ever_shown, "the premise");
+    // Hidden again before the verdict: the "window shown" guard is back.
+    let close = rig
+        .ctx
+        .run_logic(&input(Some(true), true, Vec::new()), |ctx| {
+            rig.app
+                .on_logic(ctx, rig.start + Duration::from_millis(100));
+        });
+    drop(close);
+    assert!(rig.app.hidden);
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    for ms in [1_000, 2_000] {
+        let sent = rig.logic(ms, Some(true));
+        assert_eq!(rig.app.restart, Restart::Ask);
+        assert!(!shows_window(&sent), "{sent:?}");
+    }
+    assert_eq!(rig.script.launches(), 0);
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    rig.logic(3_000, Some(true));
+    rig.drawn(3_100);
+    assert!(rig.script.calls().contains(&Call::Launch(Handed::Front)));
+}
+
+#[test]
+fn fire_from_an_unseen_start_asks_for_back_silent() {
+    let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+    let sent = rig.logic(0, Some(false));
+    assert_eq!(rig.script.launches(), 1, "the premise: fired");
+    assert!(
+        rig.script
+            .calls()
+            .contains(&Call::Launch(Handed::BackSilent))
+    );
+    assert!(!shows_window(&sent), "{sent:?}");
+}
+
+#[test]
+fn fire_after_the_window_was_shown_hands_on_front_or_back() {
+    for start in [UpdateStart::Unattended, UpdateStart::Pressed] {
+        for (focused, handed) in [(Some(true), Handed::Front), (Some(false), Handed::Back)] {
+            let mut rig = update_start_on(DriverSetup::ApprovedNotVisible, Some(start), false);
+            rig.drawn_as(0, Some(true), focused);
+            assert_eq!(rig.script.launches(), 1, "{start:?} {focused:?}");
+            assert!(
+                rig.script.calls().contains(&Call::Launch(handed)),
+                "{start:?} {focused:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_window_shown_by_the_rule_then_restarts_hands_on_front_or_back() {
+    for (focused, handed) in [(Some(true), Handed::Front), (Some(false), Handed::Back)] {
+        let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+        rig.script.front.set(Frontmost::Busy);
+        let sent = rig.logic(0, Some(false));
+        assert!(shown_unasked(&sent), "the premise: {sent:?}");
+        rig.script.front.set(Frontmost::Clear);
+        rig.drawn_as(1_000, Some(true), focused);
+        assert_eq!(rig.script.launches(), 1, "{focused:?}");
+        assert!(
+            rig.script.calls().contains(&Call::Launch(handed)),
+            "{focused:?}"
+        );
+    }
+}
+
+#[test]
+fn the_hold_ends_when_the_camera_stays() {
+    let mut rig = update_start_on(DriverSetup::Approved, Some(UpdateStart::Unattended), false);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    for ms in [0, 1_000] {
+        rig.logic(ms, Some(true));
+        assert_eq!(rig.app.reader_starts_sent, Some(false), "{ms}");
+    }
+    rig.driver.set_listed_stays(true);
+    rig.logic(2_000, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(true));
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Ended));
+}
+
+#[test]
+fn a_listed_camera_that_may_be_replaced_keeps_readers_held() {
+    let mut rig = update_start_on(DriverSetup::Approved, Some(UpdateStart::Unattended), false);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    rig.driver.set_replacing(true);
+    rig.logic(0, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(false));
+    rig.driver.set_replacing(false);
+    for ms in [1_000, 30_000, TEST_HOLD_MS - 1] {
+        rig.logic(ms, Some(true));
+        assert_eq!(rig.app.reader_starts_sent, Some(false), "{ms}");
+    }
+    rig.logic(TEST_HOLD_MS, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(true));
+}
+
+#[test]
+fn the_hold_ends_when_the_restart_was_tried() {
+    let mut rig = update_start_on(
+        DriverSetup::ApprovedNotVisible,
+        Some(UpdateStart::Unattended),
+        false,
+    );
+    rig.fire(0);
+    assert!(
+        matches!(rig.app.reader_hold, ReaderHold::Ended),
+        "launching"
+    );
+    assert_eq!(rig.app.reader_starts_sent, Some(false), "launching blocks");
+    rig.script.lock.set(Retake::Taken);
+    rig.script.answer(Launch::Refused);
+    // The failure's own pass releases readers.
+    rig.logic(100, Some(false));
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    assert_eq!(rig.app.reader_starts_sent, Some(true), "failed");
+}
+
+#[test]
+fn an_update_start_that_gives_up_releases_readers_as_an_ordinary_start_does() {
+    let (mut rig, _count) = restarting_alive();
+    rig.app.update_start = Some(UpdateStart::Unattended);
+    rig.app.reader_hold_bound = Some(TEST_HOLD);
+    rig.drawn(0);
+    assert_eq!(rig.app.restart, Restart::Hold, "the premise: a loop runs");
+    assert_eq!(rig.app.reader_starts_sent, Some(false));
+    // The give-up's own pass releases readers.
+    rig.drawn(5_001);
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    assert_eq!(rig.app.reader_starts_sent, Some(true));
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Ended));
+}
+
+/// Every state the fake can show with the fact false, but `NotApplicable`
+/// (no hold) and `ApprovedNotVisible` (the restart state's own block:
+/// [`a_blind_start_keeps_readers_held_until_its_attempt`]).
+#[test]
+fn every_state_without_the_fact_keeps_readers_held() {
+    use DriverSetup as D;
+    for state in [
+        D::Unknown,
+        D::NotRequested,
+        D::AwaitingApproval,
+        D::Approved,
+        D::AfterRestart,
+        D::Failed(SetupFailure::NotInstalledBundle),
+        D::Failed(SetupFailure::BlockedByPolicy),
+        D::Failed(SetupFailure::InvalidBundle),
+        D::Failed(SetupFailure::Other),
+        D::Failed(SetupFailure::StateUnreadable),
+        D::Finding,
+    ] {
+        for listed in [None, UNLISTED, LISTED] {
+            let mut rig = update_start_on(state, Some(UpdateStart::Unattended), false);
+            rig.driver.set(state, listed);
+            for ms in [0, 30_000, TEST_HOLD_MS - 1] {
+                rig.logic(ms, Some(true));
+                assert_eq!(
+                    rig.app.reader_starts_sent,
+                    Some(false),
+                    "{state:?} {listed:?} {ms}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_blind_start_keeps_readers_held_until_its_attempt() {
+    let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+    rig.script.front.set(Frontmost::Busy);
+    for ms in [0, 1_000, 2_000] {
+        rig.logic(ms, Some(false));
+        assert_eq!(rig.app.reader_starts_sent, Some(false), "{ms}");
+        assert!(matches!(rig.app.reader_hold, ReaderHold::Holding { .. }));
+    }
+    rig.script.front.set(Frontmost::Clear);
+    rig.drawn(3_000);
+    assert_eq!(rig.script.launches(), 1, "the premise: fired");
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Ended));
+    assert_eq!(rig.app.reader_starts_sent, Some(false), "launching blocks");
+}
+
+#[test]
+fn an_update_start_that_must_ask_keeps_readers_held_until_its_attempt_or_the_bound() {
+    // Until the bound.
+    let mut rig = update_start_on(
+        DriverSetup::ApprovedNotVisible,
+        Some(UpdateStart::Unattended),
+        false,
+    );
+    rig.script.front.set(Frontmost::Busy);
+    for ms in [0, 30_000, TEST_HOLD_MS - 1] {
+        rig.drawn(ms);
+        assert_eq!(rig.app.restart, Restart::Ask, "{ms}");
+        assert!(matches!(rig.app.reader_hold, ReaderHold::Holding { .. }));
+    }
+    rig.drawn(TEST_HOLD_MS);
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Ended));
+    // Until its attempt: the press.
+    let mut rig = update_start_on(
+        DriverSetup::ApprovedNotVisible,
+        Some(UpdateStart::Unattended),
+        false,
+    );
+    rig.script.front.set(Frontmost::Busy);
+    rig.drawn(0);
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Holding { .. }));
+    rig.press(RESTART_BUTTON, 1_000);
+    assert_eq!(rig.script.launches(), 1, "the premise: fired");
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Ended));
+}
+
+#[test]
+fn the_hold_once_ended_does_not_return() {
+    let mut rig = update_start_on(DriverSetup::Unknown, Some(UpdateStart::Unattended), false);
+    rig.logic(0, Some(true));
+    rig.logic(TEST_HOLD_MS, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(true), "the premise");
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    rig.driver.set_listed_stays(true);
+    rig.logic(TEST_HOLD_MS + 1_000, Some(true));
+    rig.driver.set_listed_stays(false);
+    for ms in [2_000, 60_000, 600_000] {
+        rig.logic(TEST_HOLD_MS + ms, Some(true));
+        assert_eq!(rig.app.reader_starts_sent, Some(true), "{ms}");
+        assert!(matches!(rig.app.reader_hold, ReaderHold::Ended));
+    }
+}
+
+#[test]
+fn listed_stays_turning_false_after_the_hold_ended_holds_nothing_again() {
+    let mut rig = update_start_on(DriverSetup::Approved, Some(UpdateStart::Unattended), false);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    rig.logic(0, Some(true));
+    rig.driver.set_listed_stays(true);
+    rig.logic(1_000, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(true), "the premise");
+    rig.driver.set_listed_stays(false);
+    for ms in [2_000, 3_000, TEST_HOLD_MS - 1] {
+        rig.logic(ms, Some(true));
+        assert_eq!(rig.app.reader_starts_sent, Some(true), "{ms}");
+    }
+}
+
+#[test]
+fn no_extension_no_hold() {
+    // At start.
+    let mut rig = update_start_on(
+        DriverSetup::NotApplicable,
+        Some(UpdateStart::Unattended),
+        false,
+    );
+    rig.logic(0, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(true));
+    // Turning so mid-run.
+    let mut rig = update_start_on(DriverSetup::Unknown, Some(UpdateStart::Unattended), false);
+    rig.logic(0, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(false), "the premise");
+    rig.driver.set(DriverSetup::NotApplicable, None);
+    rig.logic(1_000, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(true));
+}
+
+#[test]
+fn no_verdict_on_this_system_no_hold() {
+    let mut rig = update_start_on(DriverSetup::Unknown, Some(UpdateStart::Unattended), false);
+    rig.app.reader_hold_bound = None;
+    rig.logic(0, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(true));
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Off));
+}
+
+#[test]
+fn a_reader_arriving_just_before_the_bound_is_released_by_the_fact_not_the_bound() {
+    let mut rig = update_start_on(DriverSetup::Approved, Some(UpdateStart::Unattended), false);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    let log = traced(|| {
+        rig.logic(0, Some(true));
+        rig.driver.set_listed_stays(true);
+        rig.logic(TEST_HOLD_MS - 1, Some(true));
+    });
+    assert_eq!(rig.app.reader_starts_sent, Some(true));
+    assert!(!log.contains(BOUND_LINE), "{log}");
+}
+
+/// The one line the hold writes when its bound ends it.
+const BOUND_LINE: &str = "the hold of readers after an update ended at its bound";
+
+#[test]
+fn the_bound_releases_and_logs_one_line_with_no_field() {
+    let mut rig = update_start_on(DriverSetup::Unknown, Some(UpdateStart::Unattended), false);
+    let log = traced(|| {
+        for ms in [
+            0,
+            30_000,
+            TEST_HOLD_MS - 1,
+            TEST_HOLD_MS,
+            TEST_HOLD_MS + 1_000,
+        ] {
+            rig.logic(ms, Some(true));
+        }
+    });
+    assert_eq!(rig.app.reader_starts_sent, Some(true));
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains(BOUND_LINE))
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert!(lines[0].contains(" INFO "), "{log}");
+    assert!(lines[0].trim_end().ends_with(BOUND_LINE), "a field: {log}");
+}
+
+#[test]
+fn the_bound_does_not_release_in_the_restart_state() {
+    let mut rig = update_start_on(
+        DriverSetup::ApprovedNotVisible,
+        Some(UpdateStart::Unattended),
+        false,
+    );
+    rig.script.front.set(Frontmost::Busy);
+    for ms in [0, TEST_HOLD_MS, TEST_HOLD_MS + 10_000] {
+        rig.drawn(ms);
+        assert_eq!(rig.app.restart, Restart::Ask, "{ms}");
+        assert_eq!(rig.app.reader_starts_sent, Some(false), "{ms}");
+    }
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Ended));
+}
+
+#[test]
+fn the_hold_asks_for_a_pass_at_its_bound() {
+    let mut rig = update_start_on(DriverSetup::Unknown, Some(UpdateStart::Unattended), false);
+    let seen = repaints(&rig.ctx);
+    rig.logic(0, Some(true));
+    assert!(asked(&seen, TEST_HOLD), "{seen:?}");
+    rig.logic(20_000, Some(true));
+    assert!(
+        asked(&seen, TEST_HOLD - Duration::from_secs(20)),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn an_update_start_never_tells_the_keeper_yes_before_an_end() {
+    let mut rig = update_start_on(DriverSetup::Unknown, Some(UpdateStart::Unattended), false);
+    for ms in [0, 1_000, 30_000, TEST_HOLD_MS - 1] {
+        rig.logic(ms, Some(true));
+    }
+    let told: Vec<Call> = rig
+        .script
+        .calls()
+        .into_iter()
+        .filter(|call| matches!(call, Call::ReaderStarts(_)))
+        .collect();
+    assert_eq!(told, [Call::ReaderStarts(false)]);
+    rig.logic(TEST_HOLD_MS, Some(true));
+    assert!(rig.script.calls().contains(&Call::ReaderStarts(true)));
+}
+
+#[test]
+fn a_pressed_update_start_holds_too() {
+    let mut rig = update_start_on(DriverSetup::Unknown, Some(UpdateStart::Pressed), false);
+    rig.logic(0, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(false));
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Holding { .. }));
+}
+
+#[test]
+fn a_plain_start_and_a_successor_never_hold() {
+    let mut rig = update_start_on(DriverSetup::Unknown, None, false);
+    rig.logic(0, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(true), "a plain start");
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Off));
+    let mut rig = restarting_on(themed(), app(System::Macos), DriverSetup::Unknown, true);
+    tray_on(&mut rig.app);
+    rig.app.reader_hold_bound = Some(TEST_HOLD);
+    rig.logic(0, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(true), "a successor");
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Off));
+}
+
+#[test]
+fn the_reader_hold_bound_is_built_from_its_parts() {
+    assert_eq!(
+        READER_HOLD_BOUND,
+        reader_hold_bound(NOT_LISTED_VERDICT_WITHIN)
+    );
+    assert_eq!(
+        READER_HOLD_BOUND.is_none(),
+        NOT_LISTED_VERDICT_WITHIN.is_none()
+    );
+    assert_eq!(reader_hold_bound(None), None);
+    for verdict in [
+        Duration::ZERO,
+        Duration::from_secs(35),
+        Duration::from_millis(1_000),
+    ] {
+        let sum = LAUNCH_STEP_LIMIT + FIRST_LOOK_ALLOWANCE + verdict;
+        assert_eq!(
+            reader_hold_bound(Some(verdict)),
+            Some(sum + sum / 4),
+            "{verdict:?}"
+        );
+    }
+    assert_eq!(FIRST_LOOK_ALLOWANCE, Duration::from_secs(2));
+    assert_eq!(app(System::Macos).reader_hold_bound, READER_HOLD_BOUND);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_reader_hold_bound_is_sixty_seconds_today() {
+    assert_eq!(READER_HOLD_BOUND, Some(Duration::from_secs(60)));
 }
 
 const STILL_MISSING: Option<SetupStep> = Some(SetupStep::Driver(DriverStep::StillMissing));

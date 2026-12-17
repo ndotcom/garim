@@ -114,7 +114,7 @@ use garim_capture::Access;
 use garim_core::CoverStyle;
 use garim_core::{Covering, FrameSize};
 use garim_render::{BackgroundEffect, EmojiChoice, OwnPick};
-use garim_vcam::{DriverSetup, DriverSetupHandle};
+use garim_vcam::{DriverSetup, DriverSetupHandle, LAUNCH_STEP_LIMIT, NOT_LISTED_VERDICT_WITHIN};
 
 use crate::artwork::{
     self, BackgroundPicture, Backgrounds, Decoded, Installed, OwnCovers, PickFailed,
@@ -126,8 +126,8 @@ use crate::keeper::{
 };
 use crate::own_cover;
 use crate::platform::{
-    self, Address, Frontmost, Launch, LockWatch, NoTray, PickDone, ReopenHook, RestartMarker,
-    SettingsLayout, Settled, SpawnFn, System, TrayLabels,
+    self, Address, Frontmost, Handed, Launch, LockWatch, NoTray, PickDone, ReopenHook,
+    RestartMarker, SettingsLayout, Settled, SpawnFn, System, TrayLabels, UpdateStart,
 };
 use crate::settings::{self, AutoUpdate, FaceLost, UserSettings};
 use crate::source::AccessHandle;
@@ -261,6 +261,67 @@ const UNSETTLED_LIMIT: Duration = Duration::from_secs(30);
 /// watch never looks.
 const FINDING_LIMIT: Duration = Duration::from_secs(45);
 
+/// The allowance from the driver's "may open" to the answer of the reader
+/// watch's first look: the keeper asks the source for its readers every
+/// `TICK` (100 ms) whatever else it does, and that call makes the source
+/// and its watch, which looks once it starts. Two seconds are twenty ticks
+/// and the watch's first look; Garim's own allowance, not measured in a
+/// start with no window.
+const FIRST_LOOK_ALLOWANCE: Duration = Duration::from_secs(2);
+
+/// The bound of the hold of readers' starts after an update, built from
+/// `verdict`, the driver's bound from its first look to its latest
+/// ordinary verdict (`NOT_LISTED_VERDICT_WITHIN`): the launch step's limit
+/// (counted from the driver object's making), [`FIRST_LOOK_ALLOWANCE`],
+/// `verdict`, and a margin of a quarter of that sum. The margin is Garim's
+/// own, for what the driver's bound does not cover: a read asked from
+/// outside the driver's schedule that is still in flight at its verdict
+/// (one read's bound, 5 s, on macOS), a set-up queue that runs late, and a
+/// read that misses its own bound. The hold's clock starts at the window's
+/// first logic pass, after the driver object exists: later than the
+/// launch step's own origin, the safe direction. `None` where there is no
+/// such verdict: then there is no hold (ADR-0029).
+const fn reader_hold_bound(verdict: Option<Duration>) -> Option<Duration> {
+    let Some(verdict) = verdict else {
+        return None;
+    };
+    let sum = LAUNCH_STEP_LIMIT
+        .saturating_add(FIRST_LOOK_ALLOWANCE)
+        .saturating_add(verdict);
+    match sum.checked_div(4) {
+        Some(quarter) => Some(sum.saturating_add(quarter)),
+        None => Some(sum),
+    }
+}
+
+/// [`reader_hold_bound`] of this system's driver: 60 s on macOS, `None`
+/// where there is no camera extension's set-up.
+pub(crate) const READER_HOLD_BOUND: Option<Duration> = reader_hold_bound(NOT_LISTED_VERDICT_WITHIN);
+
+/// The hold of readers' starts after an update (ADR-0029): no reader may
+/// start a loop from an update start's first logic pass until the driver
+/// says the listed camera is the one that stays, a restart was tried, or
+/// the bound passed. Never goes back from `Ended`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReaderHold {
+    /// Not begun: not an update start, or no bound on this system.
+    Off,
+    /// Holding since the first logic pass of the update start.
+    Holding { since: Instant },
+    /// Over for the rest of the process.
+    Ended,
+}
+
+/// What ended the hold of readers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoldEnd {
+    /// No camera extension, the listed camera stays, or a restart was
+    /// tried.
+    Fact,
+    /// The bound passed first.
+    Bound,
+}
+
 /// How often the window asks the driver to read the extension's state
 /// again while the camera system may not open and the main screen shows
 /// a setup frame. The same spacing as the driver's own retry of a failed
@@ -378,6 +439,14 @@ pub struct Parts {
     /// What eframe runs while it builds the event loop
     /// (`platform::event_loop_hook`); `None` leaves eframe's default.
     pub event_loop_hook: Option<eframe::EventLoopBuilderHook>,
+    /// The window starts hidden and has never been shown: the restart rule
+    /// then does not ask that it be shown for an unattended update start
+    /// (ADR-0029). The product passes `false`: every start opens shown.
+    pub starts_unseen: bool,
+    /// Which update start this is, from the restart marker; `None` for
+    /// every other start. An update start holds the starts of readers
+    /// for at most [`READER_HOLD_BOUND`] (ADR-0029).
+    pub update_start: Option<UpdateStart>,
 }
 
 /// The screen the window opens on. The product opens on the main screen;
@@ -503,6 +572,7 @@ impl DriverSetupSeam {
                     listed: snapshot.listed,
                     may_open: snapshot.may_open,
                     replacing: snapshot.replacing,
+                    listed_stays: snapshot.listed_stays,
                 }
             }),
             request: Box::new(move || asker.request()),
@@ -537,9 +607,10 @@ pub struct RestartSeam {
     pub(crate) release: Box<dyn FnMut() -> bool>,
     /// One try of the lock.
     pub(crate) retake: Box<dyn FnMut() -> Retake>,
-    /// Starts a new instance, taking the front when the flag says so; the
-    /// wake is called when the system answers.
-    pub(crate) launch: Box<dyn FnMut(bool, Wake)>,
+    /// Starts a new instance with the word it is handed, taking the front
+    /// when that word activates; the wake is called when the system
+    /// answers.
+    pub(crate) launch: Box<dyn FnMut(Handed, Wake)>,
     /// The system's first answer to the launch, once it came.
     pub(crate) result: Box<dyn Fn() -> Option<Launch>>,
     /// Whether the user asked the system to reduce motion; read on each
@@ -604,7 +675,7 @@ impl RestartSeam {
                 },
                 Err(_) => Retake::Unavailable,
             }),
-            launch: Box::new(move |activate, wake| {
+            launch: Box::new(move |handed, wake| {
                 let slot = Arc::clone(&given);
                 let done = move |launch| {
                     if let Ok(mut kept) = slot.lock() {
@@ -612,7 +683,7 @@ impl RestartSeam {
                     }
                     wake();
                 };
-                platform::launch_new_instance(activate, Box::new(done));
+                platform::launch_new_instance(handed, Box::new(done));
             }),
             result: Box::new(move || read.lock().ok().and_then(|kept| *kept)),
             reduce_motion: Box::new(platform::reduce_motion),
@@ -900,6 +971,8 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             app.opened_again = opened_again;
             app.reopen_hook = reopen_hook;
             app.restart_seam = parts.restart;
+            app.update_start = parts.update_start;
+            app.ever_shown = !parts.starts_unseen;
             app.animate_window = Box::new(platform::window_animation);
             // Last, so the screen is entered with every seam in place, as
             // a user's click would find them.
@@ -1864,6 +1937,24 @@ struct App {
     /// only the window's tests set it, to put those changes in order with
     /// the restart's calls; `None` otherwise.
     told_reader_starts: Option<Box<dyn Fn(bool)>>,
+    /// Which update start this process is, from the restart marker; `None`
+    /// for every other start.
+    update_start: Option<UpdateStart>,
+    /// The window has been shown in this process: at start for every start
+    /// that opens shown, then by [`App::show_window`], the way back after a
+    /// failed launch and [`App::show_unasked`]. Never cleared: once shown,
+    /// an update start is an ordinary one (ADR-0029).
+    ever_shown: bool,
+    /// This process is the successor of an unattended update start whose
+    /// window was never shown (the marker's `back-silent`): it shows its
+    /// window when the restart rule has something to tell. Set only by the
+    /// window's tests until the start with no window reads the marker.
+    silent_successor: bool,
+    /// The hold of readers' starts after an update ([`App::pass_reader_hold`]).
+    reader_hold: ReaderHold,
+    /// The hold's bound, [`READER_HOLD_BOUND`]; the window's tests assign
+    /// another. `None`: no hold.
+    reader_hold_bound: Option<Duration>,
     /// Since when the setup step has been a waiting frame (checking or
     /// finding), set on the first such pass, drawn or not; kept through a
     /// flip between the two and a change of sentence; `None` on a pass
@@ -2063,6 +2154,11 @@ impl App {
             demand_just_ended: false,
             blocks_reader_starts: false,
             told_reader_starts: None,
+            update_start: None,
+            ever_shown: true,
+            silent_successor: false,
+            reader_hold: ReaderHold::Off,
+            reader_hold_bound: READER_HOLD_BOUND,
             waiting_since: None,
             frame_logged: None,
             step_one_drawn: false,
@@ -3022,6 +3118,7 @@ impl App {
         } else if self.hold_since.is_none() {
             self.hold_since = Some(now);
         }
+        self.pass_reader_hold(ctx, now);
         self.block_reader_starts();
         if entered {
             self.flush_writers();
@@ -3034,6 +3131,86 @@ impl App {
         };
         self.await_launch(ctx, now);
         self.decide_restart(ctx, now, reported, false);
+        self.show_if_there_is_something_to_tell(ctx);
+    }
+
+    /// Moves the hold of readers' starts after an update at `now`: it
+    /// begins on the first pass of an update start, and ends at the first
+    /// of these, for good: no camera extension, the driver's
+    /// `listed_stays`, a restart attempt, the bound. While it holds, a pass
+    /// is asked for at the bound, which nothing else would make exact.
+    /// `None` for the bound: no hold.
+    fn pass_reader_hold(&mut self, ctx: &egui::Context, now: Instant) {
+        let Some(bound) = self.reader_hold_bound else {
+            self.reader_hold = ReaderHold::Off;
+            return;
+        };
+        let since = match self.reader_hold {
+            ReaderHold::Off if self.update_start.is_some() => now,
+            ReaderHold::Holding { since } => since,
+            ReaderHold::Off | ReaderHold::Ended => return,
+        };
+        let waited = now.saturating_duration_since(since);
+        match self.hold_end(waited >= bound) {
+            Some(HoldEnd::Bound) => {
+                tracing::info!("the hold of readers after an update ended at its bound");
+                self.reader_hold = ReaderHold::Ended;
+            }
+            Some(HoldEnd::Fact) => self.reader_hold = ReaderHold::Ended,
+            None => {
+                self.reader_hold = ReaderHold::Holding { since };
+                ctx.request_repaint_after(bound.saturating_sub(waited));
+            }
+        }
+    }
+
+    /// What ends the hold of readers on this pass, if anything;
+    /// `bound_passed`: the hold has lasted its bound.
+    fn hold_end(&self, bound_passed: bool) -> Option<HoldEnd> {
+        let facts = self.driver_now;
+        if facts.state == DriverSetup::NotApplicable
+            || facts.listed_stays
+            || self.attempt != Attempt::None
+        {
+            Some(HoldEnd::Fact)
+        } else if bound_passed {
+            Some(HoldEnd::Bound)
+        } else {
+            None
+        }
+    }
+
+    /// For a start that shows its window only when it has something to
+    /// tell, and has never shown it: shows it, without the focus, when the
+    /// restart rule asks, gives up, has failed or finds the camera still
+    /// missing, or when the camera's set-up draws a screen that needs the
+    /// user (ADR-0029). Not while quitting or launching.
+    fn show_if_there_is_something_to_tell(&mut self, ctx: &egui::Context) {
+        if self.ever_shown || !self.silent_start() || self.quitting || self.launching() {
+            return;
+        }
+        let rule = matches!(
+            self.restart,
+            Restart::Ask | Restart::StillMissing | Restart::Failed
+        ) || self.attempt == Attempt::Failed;
+        // Only while the window would draw that screen: the step it shows
+        // is the driver's (no other rule of the set-up's took its place).
+        let setup = view_model::driver_step_needs_the_user(self.driver_now)
+            && matches!(self.setup(), Some(SetupStep::Driver(_)));
+        if rule || setup {
+            self.show_unasked(ctx);
+        }
+    }
+
+    /// Shows the window that nobody asked to see: it comes back, and the
+    /// focus stays where it is (System Settings may be in front exactly
+    /// because the rule asks); a show the user asked for focuses.
+    fn show_unasked(&mut self, ctx: &egui::Context) {
+        self.hidden = false;
+        self.ever_shown = true;
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        self.set_window_visible(ctx, true);
+        ctx.request_repaint();
     }
 
     /// Runs the rule at `now`; `pressed`: screen 3's button was pressed in
@@ -3082,7 +3259,20 @@ impl App {
                 .is_some_and(|since| now.saturating_duration_since(since) > HOLD_LIMIT),
             // With no settings path nothing can be written, now or later.
             saved: (!self.saved.unsaved || self.saved.path.is_none()) && !self.guide.owed,
+            unseen_update: self.unseen_update(),
         }
+    }
+
+    /// An unattended update start whose window has never been shown.
+    fn unseen_update(&self) -> bool {
+        self.update_start == Some(UpdateStart::Unattended) && !self.ever_shown
+    }
+
+    /// A start that shows its window only when it has something to tell:
+    /// an unattended update start, or the successor of one that was never
+    /// shown.
+    fn silent_start(&self) -> bool {
+        self.update_start == Some(UpdateStart::Unattended) || self.silent_successor
     }
 
     /// The restart, in this order: the attempt is recorded with its
@@ -3114,7 +3304,32 @@ impl App {
             front = self.was_active,
             "restart: the lock is released; a new Garim is asked for"
         );
-        (self.restart_seam.launch)(self.was_active, Arc::from(waker(ctx)));
+        let handed = if self.unseen_update() {
+            Handed::BackSilent
+        } else if self.was_active {
+            Handed::Front
+        } else {
+            Handed::Back
+        };
+        (self.restart_seam.launch)(handed, Arc::from(waker(ctx)));
+    }
+
+    /// The window after a launch that failed with the lock retaken. A
+    /// close during the launch hid it to the tray: it comes back drawing,
+    /// with the focus only when it had it (not `show_window`, which always
+    /// focuses). A window never shown comes back as nobody asked for it
+    /// ([`App::show_unasked`]).
+    fn show_after_failed_launch(&mut self, ctx: &egui::Context) {
+        if !self.ever_shown {
+            self.show_unasked(ctx);
+            return;
+        }
+        self.hidden = false;
+        self.set_window_visible(ctx, true);
+        if self.was_active {
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+        ctx.request_repaint();
     }
 
     /// While launching at `now`: on the system's answer, or at the
@@ -3145,14 +3360,7 @@ impl App {
             Retake::Taken => {
                 tracing::warn!(answer, "restart: no new Garim took the lock");
                 self.fail_attempt();
-                // A close during the launch hid it to the tray: it comes
-                // back drawing. Not `show_window`, which always focuses.
-                self.hidden = false;
-                self.set_window_visible(ctx, true);
-                if self.was_active {
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
-                }
-                ctx.request_repaint();
+                self.show_after_failed_launch(ctx);
             }
             Retake::Unavailable => {
                 tracing::warn!(answer, "restart: the lock could not be tried; quitting");
@@ -3177,11 +3385,15 @@ impl App {
         }
     }
 
-    /// The attempt becomes `next`: the hold clock starts again, and the
-    /// keeper is told at once what a reader may start.
+    /// The attempt becomes `next`: the hold clock starts again, an attempt
+    /// ends the hold of readers after an update (in this pass, not at the
+    /// next one), and the keeper is told at once what a reader may start.
     fn set_attempt(&mut self, next: Attempt) {
         self.attempt = next;
         self.hold_since = None;
+        if next != Attempt::None && matches!(self.reader_hold, ReaderHold::Holding { .. }) {
+            self.reader_hold = ReaderHold::Ended;
+        }
         self.block_reader_starts();
     }
 
@@ -3214,17 +3426,19 @@ impl App {
     }
 
     /// No reader may start a loop in the restart state with no attempt
-    /// made, nor while launching; after a failure (the lock held again)
-    /// and outside the state, the ordinary rule. On a change the keeper is
+    /// made, nor while launching, nor while the hold after an update
+    /// stands; after a failure (the lock held again) and outside the
+    /// state, the ordinary rule. On a change the keeper is
     /// told at once ([`App::sync_reader_starts`]), before anything else the
     /// pass does; otherwise only `after_facts` tells it, after the tray's
     /// refresh, so a tray that leaves in a pass never gives a "yes" first.
     fn block_reader_starts(&mut self) {
-        let block = match self.attempt {
+        let restart_block = match self.attempt {
             Attempt::None => view_model::restart_state(self.driver_now),
             Attempt::Launching => true,
             Attempt::Failed => false,
         };
+        let block = restart_block || matches!(self.reader_hold, ReaderHold::Holding { .. });
         if block != self.blocks_reader_starts {
             self.blocks_reader_starts = block;
             self.sync_reader_starts();
@@ -4126,6 +4340,7 @@ impl App {
     /// egui-winit applies commands in order.
     fn show_window(&mut self, ctx: &egui::Context) {
         self.hidden = false;
+        self.ever_shown = true;
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         self.set_window_visible(ctx, true);
         ctx.send_viewport_cmd(ViewportCommand::Focus);

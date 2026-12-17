@@ -126,6 +126,9 @@ fn open_window(
             "started by a Garim that restarted itself"
         );
     }
+    if let Some(start) = marker.update_start {
+        tracing::info!(start = ?start, "started by an install");
+    }
     let save_path = settings::default_path();
     let user = save_path
         .as_deref()
@@ -212,6 +215,11 @@ fn open_window(
         start: garim_app::window::StartScreen::Main,
         own_refused: None,
         install_shown: None,
+        // Every product start opens its window shown: the start with no
+        // window is not built (ADR-0029, the amendment on what an
+        // unattended update start shows).
+        starts_unseen: false,
+        update_start: marker.update_start,
     };
     // Resolved before `run` takes the strings, in the language the window
     // would have used: the message that says it could not be opened.
@@ -474,6 +482,70 @@ mod tests {
                 read.is_some() && said.is_some() && read < said,
                 "{ending:?}"
             );
+        }
+    }
+
+    /// Until the start with no window exists every product start opens its
+    /// window shown, so `open_window` hands the window `starts_unseen` as
+    /// the literal `false`, once, and the update word straight from the
+    /// marker it read (ADR-0029, the amendment's item 3).
+    #[test]
+    fn the_product_start_is_never_unseen() {
+        for ending in ["\n", "\r\n"] {
+            let main = with_ending(include_str!("main.rs"), ending);
+            let file = compact_outside_tests(&main);
+            let start = file.find("fnopen_window(").unwrap();
+            let body = &file[start..];
+            for pinned in ["starts_unseen:false,", "update_start:marker.update_start,"] {
+                assert_eq!(body.matches(pinned).count(), 1, "{ending:?}: {pinned}");
+            }
+            assert_eq!(file.matches("starts_unseen").count(), 1, "{ending:?}");
+        }
+    }
+
+    /// An update's start says so in one INFO line with its kind (a
+    /// fieldless enum), right after the successor's line, and nowhere else.
+    #[test]
+    fn an_update_word_is_logged_once_by_kind() {
+        for ending in ["\n", "\r\n"] {
+            let main = with_ending(include_str!("main.rs"), ending);
+            let file = compact_outside_tests(&main);
+            let line = concat!(
+                "ifletSome(start)=marker.update_start{",
+                "tracing::info!(start=?start,\"startedbyaninstall\");}"
+            );
+            assert_eq!(file.matches(line).count(), 1, "{ending:?}");
+            assert_eq!(file.matches("byaninstall\"").count(), 1, "{ending:?}");
+            let successor = file.find("\"startedbyaGarimthatrestarteditself\");}");
+            let said = file.find(line);
+            assert!(
+                successor.is_some() && said.is_some() && successor < said,
+                "{ending:?}"
+            );
+        }
+    }
+
+    /// `run` gives the app which update start this is and whether it
+    /// starts unseen, before the first screen is entered, and leaves the
+    /// readers' hold its constant bound (only tests assign another).
+    #[test]
+    fn run_gives_the_app_its_update_start_and_its_unseen_start() {
+        for ending in ["\n", "\r\n"] {
+            let window = with_ending(include_str!("window/app.rs"), ending);
+            let run: String = run_of(&window)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let opened = run.find("app.open_on(");
+            assert!(opened.is_some(), "{ending:?}: {run}");
+            for line in [
+                "app.update_start=parts.update_start;",
+                "app.ever_shown=!parts.starts_unseen;",
+            ] {
+                assert_eq!(run.matches(line).count(), 1, "{ending:?}: {line}");
+                assert!(run.find(line) < opened, "{ending:?}: {line}");
+            }
+            assert!(!run.contains("reader_hold_bound"), "{ending:?}: {run}");
         }
     }
 
@@ -1035,6 +1107,8 @@ mod tests {
         // `Option<bool>`: whether the update directory lies on the
         // installed bundle's volume; never a path.
         ("platform/mod.rs", "same_volume=?place.same_volume", 1),
+        // `UpdateStart`: fieldless, the kind of an update's start.
+        ("main.rs", "start=?start", 1),
         // `Answer`: fieldless.
         ("platform/linux.rs", "?answer", 1),
         // `Option<bool>` twice.

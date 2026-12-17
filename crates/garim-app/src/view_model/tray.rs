@@ -586,6 +586,7 @@ mod tests {
             listed: Some(false),
             may_open: true,
             replacing: false,
+            listed_stays: false,
         };
         let step = crate::view_model::setup_step(
             Access::Refused,
