@@ -43,20 +43,26 @@ behaviour are in section 10 and need ADRs.
    chevron at its trailing edge (down when closed, up when open), and
    the whole row is the control; pressing it shows or hides its answer
    under it. All rows start closed; several may be open at once and a
-   row stays as the user left it while the screen is open; nothing is
+   row stays as the user left it for as long as Garim runs (through
+   leaving Help and coming back, hiding the window and a change of
+   language; it is kept in memory only, never written); nothing is
    animated (the maintainer, the same day: "추천대로"). Tab moves from
-   row to row, Enter and Space open and close, and the arrow keys
-   scroll the page as on every screen. No word of a question or an
+   the bar's buttons through the rows and back to the bar, Enter and
+   Space open and close, and while a row has the focus the arrow keys,
+   Page Up, Page Down, Home and End scroll the page (the rows are the
+   Tab stops here; the page is no stop of its own). Under a dialog that
+   stands over Help no key and no accessibility action opens or closes
+   a row. No word of a question or an
    answer changed with this. Each row can still be addressed by its
    index, so that a button elsewhere may later open Help at a row; none
    does in 0.1.0. There is no list of pages and no keyboard shortcut
    for Help. A stated cost: the questions are no longer headings, so a
    screen reader's heading navigation finds only the screen's title;
-   each row is a button that says whether it is expanded.
+   each row is a button that carries its open or closed state.
    (Entered by the coordinator on 2026-12-08 under the maintainer's
    delegation; wording to be reviewed by them.)
-   One section is about the Mask style, after the section on a blurred
-   picture; all four of its lines are drafts. Title: "얼굴 하나만
+   One row (question and answer) is about the Mask style, after the
+   row on a blurred picture; all four of its lines are drafts. Title: "얼굴 하나만
    흐려지거나 영상이 잠깐 멈춰요" / "One face is blurred, or the picture
    stops for a moment". First paragraph: "마스크 방식에서는 마스크를
    제대로 씌울 수 있을 때까지 그 얼굴을 흐리게 가려요. 씌운 마스크를
@@ -1646,8 +1652,10 @@ fixed value as the camera select's guard in 7.)
 - Polite announcements only. Every control has a name, a selected state and
   a visible focus ring (Help's question rows have a name and an
   expanded state in place of a selected one; the accessibility bridge
-  carries "expanded" to Windows only, so on macOS and Linux a row also
-  sets its pressed state while open: what VoiceOver says of a closed
+  carries "expanded" to Windows only, so on macOS and Linux, and not on
+  Windows, a row also carries the same state as its toggled value,
+  which Linux reads as the button's pressed state and macOS as the
+  button's value: what VoiceOver says of a closed
   row, an open row and a toggle is listened to by a person at the
   rehearsal, in Korean and in English); segmented controls and swatches are single tab
   stops with arrow keys. Each control is one Tab stop and a radio group:
