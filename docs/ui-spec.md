@@ -1579,10 +1579,21 @@ fixed value as the camera select's guard in 7.)
   not replace it; (2) while a check runs, the checking line; (3) a
   standing install state's line; (4) otherwise the check's result as
   above. Under the line, on a row of its own at the trailing end, one
-  button 지금 설치 ("Install now") for the two states that can be
-  pressed; 지금 확인 is disabled while a check runs and while a version
-  is fetched or installed. Nothing of this is reachable in the product
-  until the slice that connects the install (G9). The lines, each
+  button 지금 설치 ("Install now") for the three states that can be
+  pressed (offered; ready; a download that failed in passing); 지금
+  확인 is disabled while a check runs and while a version is fetched or
+  installed. With the pressed download (slice G9b2) the states offered,
+  fetching, ready, not fetched and three of the "not possible here"
+  reasons are reachable; installing and not installed come with the
+  slice that installs. Until the unattended slice a press is the only
+  way anything is fetched: "offered" is shown with automatic update on
+  as well, and the line "나중에 가림이 다시 시도해요" is not reachable.
+  While the camera extension's state is unknown the line shows nothing
+  of the install: no offer, no "ready" and no camera-off line, which is
+  shown only while the extension is known to be off (ADR-0029's second
+  amendment of 2026-12-17); the Version screen asks for a new read at
+  once and then at most every 5 seconds while it is visible. The lines,
+  each
   ending in the version after a colon where the sentence would need a
   particle on it:
   - Not possible here, no button: "새 버전이 나왔어요: <x.y.z>. 이
@@ -1607,7 +1618,9 @@ fixed value as the camera select's guard in 7.)
     받아 주세요.".
   - Not fetched: "새 버전을 받지 못했어요: <x.y.z>. 나중에 가림이 다시
     시도해요.", or, with the releases row, "… 릴리스 페이지에서 받아
-    주세요.".
+    주세요."; after a failure in passing, with the button, "… 지금 설치를
+    누르면 다시 받아요." (a draft string, on the maintainer's wording
+    list).
   The release's date is left out of these lines. A pressed check that
   fails under a standing install state leaves that state's line (the
   failure is not shown beside it: one line cannot say both).

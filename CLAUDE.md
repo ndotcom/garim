@@ -51,8 +51,10 @@ open (the preview), and sleeps afterwards.
    connections (local IPC is allowed in the forms ADR-0010 names). On
    macOS Garim asks by itself about once a day whether a newer version
    exists, unless the user turns that off in Settings; on Windows and
-   Linux only when the user presses the button (ADR-0029). It downloads
-   and installs nothing. Release metadata is signature-verified
+   Linux only when the user presses the button (ADR-0029). On macOS a
+   press of 지금 설치 fetches the one update file that a verified
+   release file names; nothing is fetched without that press, and
+   nothing is installed. Release metadata is signature-verified
    (minisign) before use. Telemetry does not exist.
    One more connection, outside the app: the Windows setup program may
    fetch Microsoft's C++ runtime from Microsoft when it is missing and

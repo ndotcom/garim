@@ -1578,6 +1578,36 @@ for a forged word.
    before the release that first carries an unattended update
    (`docs/release.md`).
 
+### Amendment, 2026-12-17 (second): the pressed download
+
+Entered by the coordinator for slice G9b2 (the UI lane's closed design);
+the rule sentences that follow from it are entered in the same change
+and shown to the maintainer before the integration branch merges to
+main.
+
+- **What is fetched, and when.** Until the unattended slice nothing is
+  fetched by itself: a press of 지금 설치 is the only cause. One attempt
+  per press; no retry by itself. The numbers: 20 minutes in all for one
+  download; 60 seconds for one read that stalls (the client's per-read
+  timeout: it does not cover the name lookup and the TCP connection,
+  which only the 20 minutes bound).
+- **When a download is stopped.** Before a restart releases the
+  one-instance lock (the fourth amendment of 2026-12-14), and also at
+  quit. After the stop it creates, renames and removes nothing more; its
+  thread and connection can live until its next read returns or the
+  process ends.
+- **A refusal is by file.** A fetched file that is refused is refused
+  as that file (version, name, size, SHA-256), and that file is not
+  fetched again in the run; the same version signed again is another
+  file and is offered afresh.
+- **While the camera extension's state is unknown** the Version screen
+  shows nothing that offers or promises an install: no offer, no
+  "ready", no camera-off line. This departs from the two-valued reading
+  of the amendment of 2026-12-15, item 1, so that no line stands on a
+  fact that was not read. The Version screen asks for a new read at
+  once and then at most every 5 seconds while it is visible, and what
+  the extension answers decides what is shown.
+
 ## Pros and Cons of the Options
 
 ### 1. Check and tell only (A)
