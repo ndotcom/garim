@@ -848,9 +848,11 @@ The wording is to be reviewed by the maintainer.
   stands only while the failures do). An exit by the clock wakes nobody:
   the keeper sees it at its next `readers()`, every 100 ms.
 - **What the driver publishes.** One snapshot, read by one atomic load:
-  the state, "listed", "in place", `may_open`, `replacing` and
-  `listed_stays` (the last added on 2026-12-17; its meaning is the
-  item after this one). A new state, `Finding`:
+  the state, "listed", "in place", `may_open`, `replacing`,
+  `listed_stays` (added on 2026-12-17; its meaning is the item after
+  this one) and `requests_at_rest` (added the same day; the item after
+  that, which also says where its reading takes a second load). A new
+  state, `Finding`:
   the extension came into place in this process after its launch step
   ended and before the process looked at the devices; it leaves for
   `Approved` when the camera is listed, for `ApprovedNotVisible` when the
@@ -914,6 +916,48 @@ The wording is to be reviewed by the maintainer.
   an activation; Garim keeps its cap for the launch step and the guide, but
   the cap no longer ends the request. The two looks rest on an ordering
   argument from the code; no precedent was searched for them.
+- **`requests_at_rest` (added 2026-12-17, for the install of ADR-0029,
+  which must not seal while a request of this run may still act).** No
+  activation request of this run is outstanding, and the driver will
+  submit none by itself. On macOS, true exactly when all of these hold:
+  the launch step has ended (by its own end, not by its limit passing);
+  no activation request of this run is alive (one the system answered
+  "needs approval" stays alive until it ends, which may be never); none
+  that was given up at its 5 s cap is still without its last answer
+  (which may never come); every call of `DriverSetupHandle::request` so
+  far has been stepped by the driver (so it is `false` from the moment
+  such a call returns until the driver has dealt with it, whether or
+  not a request is submitted); and the driver has not been broken by a
+  panic (then `false` for the rest of the process). It holds for the
+  moment it is read: while it is `true`, an activation is submitted
+  only if `request` is called, so a caller that acts on it must not
+  call `request` in between. It speaks of this process's requests only:
+  what the system still holds from an earlier run of Garim (an entry
+  awaiting approval, seen only in a read of the extension's state) is
+  not in it. A change wakes as any other does, except that its turning
+  `false` by a call of `request` wakes nobody before that call is
+  stepped. `true` where there is no camera extension, and, in a Garim
+  that does not run from an installed bundle, once the launch step has
+  ended. Reading it takes two loads, not one: the count of calls of
+  `request` not yet stepped, then the published word; the snapshot's
+  other fields are still one value read at once. Publishing it means
+  more wakes: a step that changes only this bit now wakes (the
+  button's request being submitted, a request's last answer, a late
+  last answer of a capped request, the launch's end when the state
+  stays the same). The decision for the strict fact (a request given
+  up at its cap with no last answer leaves the run not at rest) is the
+  coordinator's, on the macOS lane's plan: no source says what the
+  system does with a request that got no callback before its cap
+  (Apple's "remain pending until user approves, or until the
+  application exits" speaks of the approval callback only); LuLu gates
+  on a prior request's last callback without a bound, DuckDuckGo gives
+  up after 120 s and submits again. Its stated cost: such a run, one
+  whose request awaits the user's approval, and (by the consumer's own
+  composition with `replacing`) one whose replaced copy's device is
+  never listed, end every press of 지금 설치 at "ready" until Garim is
+  started again. Not measured: what an exit does to a pending request
+  (the sources disagree), and how often a real Mac meets these cases:
+  rows of the update rehearsal (`docs/release.md`).
 - **The fold's rules for an approval.** `Finding` has its own bound in
   the driver, twice the settle (30 s; its ordinary longest is the settle
   path, about 25 s: the first look, the settle, and the confirming read
