@@ -17575,22 +17575,37 @@ fn an_unattended_start_whose_launch_failed_shows_its_window() {
 #[test]
 fn an_unseen_start_whose_set_up_needs_the_user_shows_its_window() {
     use DriverSetup as D;
-    for (state, step) in [
-        (D::AwaitingApproval, DriverStep::SwitchOn),
-        (D::AfterRestart, DriverStep::RestartMac),
+    for (state, step, title) in [
+        (D::AwaitingApproval, DriverStep::SwitchOn, SWITCH_ON_TITLE),
+        (
+            D::AfterRestart,
+            DriverStep::RestartMac,
+            "setup-restart-mac-title",
+        ),
         (
             D::Failed(SetupFailure::NotInstalledBundle),
             DriverStep::MoveToApplications,
+            "setup-move-title",
         ),
         (
             D::Failed(SetupFailure::BlockedByPolicy),
             DriverStep::Blocked,
+            "setup-blocked-title",
         ),
-        (D::Failed(SetupFailure::InvalidBundle), DriverStep::Failed),
-        (D::Failed(SetupFailure::Other), DriverStep::Failed),
+        (
+            D::Failed(SetupFailure::InvalidBundle),
+            DriverStep::Failed,
+            "setup-failed-title",
+        ),
+        (
+            D::Failed(SetupFailure::Other),
+            DriverStep::Failed,
+            "setup-failed-title",
+        ),
         (
             D::Failed(SetupFailure::StateUnreadable),
             DriverStep::Unreadable,
+            "setup-unreadable-title",
         ),
     ] {
         let mut rig = unseen_on(state);
@@ -17598,6 +17613,9 @@ fn an_unseen_start_whose_set_up_needs_the_user_shows_its_window() {
         assert!(shown_unasked(&sent), "{state:?}: {sent:?}");
         assert!(rig.app.ever_shown, "{state:?}");
         assert_eq!(rig.step(), Some(SetupStep::Driver(step)), "{state:?}");
+        // The window, now shown, draws that step's own screen.
+        let tree = rig.drawn_tree(100);
+        assert!(shows_id(&rig.app, &tree, title), "{state:?}: {title}");
     }
 }
 
@@ -18132,10 +18150,13 @@ fn the_reader_hold_bound_is_built_from_its_parts() {
     assert_eq!(app(System::Macos).reader_hold_bound, READER_HOLD_BOUND);
 }
 
-#[cfg(target_os = "macos")]
+/// Where the driver exports a verdict bound (macOS), the hold's bound is
+/// 60 s with today's parts (11 s, 2 s, 35 s and a quarter); elsewhere there
+/// is none. [`the_reader_hold_bound_is_built_from_its_parts`] ties the
+/// formula; this pins the number the ADR states.
 #[test]
-fn the_reader_hold_bound_is_sixty_seconds_today() {
-    assert_eq!(READER_HOLD_BOUND, Some(Duration::from_secs(60)));
+fn the_reader_hold_bound_is_sixty_seconds_where_there_is_one() {
+    assert!(READER_HOLD_BOUND.is_none_or(|bound| bound == Duration::from_secs(60)));
 }
 
 const STILL_MISSING: Option<SetupStep> = Some(SetupStep::Driver(DriverStep::StillMissing));
