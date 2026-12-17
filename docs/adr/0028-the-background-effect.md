@@ -1125,25 +1125,30 @@ filter on the mask: Volcomix's virtual-background
 mask enters its pipeline), obs-backgroundremoval's main
 (`github.com/occ-ai/obs-backgroundremoval`, 8645b974984d: the temporal
 factor of its release 1.5.0 is gone), MediaPipe's selfie segmentation
-graphs and its Tasks image segmenter. Google Meet's effect is known here
-only from what Google published (its posts of 2020 and 2022 and the HD
-model card: a joint bilateral filter and light wrapping; no temporal step
-is described); its code was not read. A small weight on the previous
+graphs and its Tasks image segmenter. Not known: Google Meet. Its code
+was not read; what Google published
+(`research.google/blog/background-features-in-google-meet-powered-by-web-ml/`
+of 2020, `research.google/blog/high-definition-segmentation-in-google-meet/`
+of 2022, and the HD model card) describes a joint bilateral filter and
+light wrapping and no temporal step, which does not show that there is
+none. A small weight on the previous
 mask: obs-backgroundremoval 1.5.0 (`src/background-filter.cpp:282`, the
-default 0.85 for the new mask, applied at l.604-610) and backscrub
-(`github.com/floe/backscrub`, c003ad7128c3: about 0.12 on the previous
-mask, as the research of that day recorded it; the line was not read
-again for this amendment). Mixing only where the model is unsure:
+default 0.85 for the new mask, applied at l.604-614) and backscrub
+(`github.com/floe/backscrub`, c003ad7128c3,
+`lib/libbackscrub.cc:330,339,355`: `(val & 0xE0) | (out[n] >> 3)`, an
+eighth of the previous value, by a bit shift, under a mask already
+thresholded to 0 or 255). Mixing only where the model is unsure:
 MediaPipe's `mediapipe/calculators/image/segmentation_smoothing_calculator.cc`
 (`github.com/google-ai-edge/mediapipe`, the file's last commit 4a2f1fbd
-of 2026-11-03, l.223-242): `new + (prev - new) * uncertainty * ratio`,
+of 2026-11-03, l.218-242): `new + (prev - new) * uncertainty * ratio`,
 where the uncertainty its code computes is the squared binary entropy of
 the new value (by a polynomial; the file's comment states another
 formula). A heavy weight on the previous mask: Jitsi
 (`github.com/jitsi/jitsi-meet`, 97b37d0979c3,
 `react/features/stream-effects/virtual-background/BackgroundFrameProcessor.ts:15`,
 `DEFAULT_TEMPORAL_BLEND_RATIO = 0.75`), which this ADR had followed.
-Garim now does what the first group does; nothing of any of them is
+Garim now does what the first group does (Volcomix,
+obs-backgroundremoval's main, MediaPipe's selfie graphs); nothing of any of them is
 copied. The precedents this ADR cites for the smoothing at the switch
 between the two models (Jitsi re-seeding its mask smoothing; MediaPipe's
 calculator refusing a size mismatch) are history with it.
