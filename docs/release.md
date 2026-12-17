@@ -330,6 +330,28 @@ first rehearsal.)
 
 ## Before a tag
 
+- The camera extension has a version of its own
+  (`platform/macos/CameraExtension/VERSION`, ADR-0019's amendment of
+  2026-12-15): three lines, the version, the digest of what is built
+  into the extension, and `profile-expires = YYYY-MM-DD`, the UTC day
+  on which the extension's provisioning profile of that version's first
+  release ends. An installed extension is kept across releases while
+  its version stands, so its profile must outlive many releases.
+  Whenever the extension's version is raised, the releaser writes the
+  new profile's end into that line BEFORE the tag (the first ten
+  characters of the profile's `ExpirationDate`; the signing job's log
+  prints it as "profile for <TEAM>….camera-extension valid until …");
+  a test refuses a changed day without a changed version. The release
+  script's building forms refuse, before anything is built or fetched,
+  when that day is less than five years after today's UTC day ("the
+  installed camera extension's profile ends on <date>: raise the
+  extension's version with a new profile"), and the signing forms
+  refuse an extension profile that ends before the recorded day. For
+  1.0.0 the day is 2044-11-24 (rehearsal 0.0.5's signing log). Stated
+  limits: the day is held to its shape, not to the calendar; nothing
+  checks that the recorded day equals the profile's end (an earlier day
+  is accepted); the form that only signs a bundle built elsewhere makes
+  no five-year check (the job that built the bundle did).
 - No release is published between the merge of the automatic update
   check (the setting 자동 업데이트, on by default) and the merge of the
   install (ADR-0029's install slices; the hold ends with the last of
