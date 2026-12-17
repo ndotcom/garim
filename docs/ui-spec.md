@@ -45,15 +45,15 @@ behaviour are in section 10 and need ADRs.
    delegation; wording to be reviewed by them.)
    One section is about the Mask style, after the section on a blurred
    picture; all four of its lines are drafts. Title: "얼굴 하나만
-   흐려지거나 화면이 잠깐 멈춰요" / "One face is blurred, or the picture
+   흐려지거나 영상이 잠깐 멈춰요" / "One face is blurred, or the picture
    stops for a moment". First paragraph: "마스크 방식에서는 마스크를
    제대로 씌울 수 있을 때까지 그 얼굴을 흐리게 가려요. 씌운 마스크를
-   믿을 수 없게 되면 몇 초 동안 조금 전 화면을 그대로 보내기도 해요." /
+   믿을 수 없게 되면 몇 초 동안 조금 전 영상을 그대로 보내기도 해요." /
    "With the Mask style, Garim blurs a face until it can place the mask.
    If a mask can no longer be trusted, it may send an earlier picture
    for a few seconds." Second paragraph: "마스크를 아예 쓸 수 없으면 얼굴은 계속
    흐리게 가려져요. 다른 방식을 골랐다가 '마스크'를 다시 고르면 다시
-   시도해요. 가림 창을 닫아 둔 동안에는 화면 위의 안내가 보이지 않아요."
+   시도해요. 가림 창을 닫아 둔 동안에는 영상 위의 안내가 보이지 않아요."
    / "If masks can't be used at all, faces stay blurred. Choose another
    style and then "Mask" again, and Garim tries again. While Garim's
    window is closed, nothing on screen tells you this." The only way
@@ -160,7 +160,7 @@ the app name when known ("얼굴 가리는 중 · Zoom"). The badge is solid so 
 reads on any video: green for face covered, yellow for setup needed and
 normal camera in use, dark grey for preparing and for looking for a face. A
 longer explanation, when one is needed, goes in the strip along the bottom
-of the preview ("얼굴을 못 찾아서 화면을 흐리게 했어요"). The strip is
+of the preview ("얼굴을 못 찾아서 영상을 흐리게 했어요"). The strip is
 a black band at a fixed opacity of 80 percent over the bottom of the
 preview, with white text, the same in both themes, so that the picture
 shows through it; its button is white with dark text and its close mark
@@ -427,29 +427,29 @@ The window in each state (the controls stay usable in all of them):
 | State | Badge on the preview | Preview area |
 | --- | --- | --- |
 | Face covered | green, "얼굴 가리는 중 · Zoom" | live processed picture |
-| Face covered, the mask style holding (ADR-0004's amendment on the health mask; the hold is on under the Mask style and no other) | green, "얼굴 가리는 중 · Zoom" | the picture that is sent, with a neutral strip that cannot be closed. While the last picture stands still: "지금은 마스크를 씌울 수 없어서 마지막 화면을 보내고 있어요" / "The mask can't be placed right now, so the last picture is being sent as a still". While a face is blurred instead of masked: "아직 마스크를 씌우지 못해서 얼굴을 흐리게 가렸어요" / "The face isn't masked yet, so it is blurred" (it gives no cause). While a face is blurred and masks cannot be used at all (the landmark model could not be loaded, or its stage was closed after repeated failures): "마스크 방식을 쓸 수 없어서 얼굴을 흐리게 가렸어요" / "The Mask style can't be used, so faces are blurred" (no cause and no word that promises an end; it replaces the sentence before it in that state, also for a face that is still held, and never shows over a picture that stands). All three strings are drafts for the maintainer's wording pass, and all three are texts of the one strip on the one clock. The strip is shown once its condition has itself lasted one second, breaks shorter than one second counted as part of it, and is hidden one second after the condition was last true; a break of one second or more ends it, and the next one must last its own second. A still of a third of a second is ordinary and raises no strip. A strip appears only after its condition has lasted one second, so a short still or a retry's pause shows none. The "can't be used" sentence appears only when the landmark stage is closed: the landmarker cannot be built, a run error that closes the stage at once, or the third counted failure of its run; a run error before that sends the neutral frame, which carries no strip. A user whose window is hidden is not told that masks cannot be used (the face is blurred; the reason is only in the window): a known limit of 0.1.0, accepted by the maintainer on 2026-12-09 |
+| Face covered, the mask style holding (ADR-0004's amendment on the health mask; the hold is on under the Mask style and no other) | green, "얼굴 가리는 중 · Zoom" | the picture that is sent, with a neutral strip that cannot be closed. While the last picture stands still: "지금은 마스크를 씌울 수 없어서 마지막 영상을 보내고 있어요" / "The mask can't be placed right now, so the last picture is being sent as a still". While a face is blurred instead of masked: "아직 마스크를 씌우지 못해서 얼굴을 흐리게 가렸어요" / "The face isn't masked yet, so it is blurred" (it gives no cause). While a face is blurred and masks cannot be used at all (the landmark model could not be loaded, or its stage was closed after repeated failures): "마스크 방식을 쓸 수 없어서 얼굴을 흐리게 가렸어요" / "The Mask style can't be used, so faces are blurred" (no cause and no word that promises an end; it replaces the sentence before it in that state, also for a face that is still held, and never shows over a picture that stands). All three strings are drafts for the maintainer's wording pass, and all three are texts of the one strip on the one clock. The strip is shown once its condition has itself lasted one second, breaks shorter than one second counted as part of it, and is hidden one second after the condition was last true; a break of one second or more ends it, and the next one must last its own second. A still of a third of a second is ordinary and raises no strip. A strip appears only after its condition has lasted one second, so a short still or a retry's pause shows none. The "can't be used" sentence appears only when the landmark stage is closed: the landmarker cannot be built, a run error that closes the stage at once, or the third counted failure of its run; a run error before that sends the neutral frame, which carries no strip. A user whose window is hidden is not told that masks cannot be used (the face is blurred; the reason is only in the window): a known limit of 0.1.0, accepted by the maintainer on 2026-12-09 |
 | Setup needed (camera permission) | yellow, "설정 필요" | panel, worded per system. macOS: "카메라 권한이 꺼져 있어요" · "시스템 설정에서 가림의 카메라 사용을 켜 주세요. 켠 뒤에는 가림을 종료했다가 다시 열어 주세요" · 카메라 설정 열기 (the second sentence is a draft for the maintainer's wording pass; its English: "Turn on camera access for Garim in System Settings. Then quit Garim and open it again"; macOS itself asks to quit and reopen the application after the switch is turned on, seen by the maintainer on 2026-12-03, and a reopen always works; the button is drawn on macOS and opens the Camera pane of System Settings; on Windows it is drawn with K2b2a-2). Windows: "카메라 권한이 꺼져 있어요" · "설정에서 데스크톱 앱의 카메라 사용을 켜 주세요" · 카메라 설정 열기 (Windows has no switch for one desktop application). Linux: "카메라를 열 권한이 없어요" · "이 계정이 카메라를 쓸 수 있는지 확인해 주세요" (there is no permission switch for an application that is not sandboxed) |
 | The system is asking for camera access (its prompt is up and not yet answered; macOS) | dark grey, "준비 중" | no picture; one sentence, which cannot be closed: "카메라 사용을 허용하면 바로 시작해요." (accepted by the maintainer on 2026-12-02; its English, "Garim starts as soon as you allow camera access", is a draft). No action. The "카메라 권한이 꺼져 있어요" panel of the row above is shown only after a refusal (macOS: the system says refused or restricted; Windows and Linux: opening the camera was refused) |
 | A start found no camera listed, no loop live | "카메라 없음" / "No camera" | no picture; "연결된 카메라가 없어요. 카메라를 연결한 뒤 다시 시도를 눌러 주세요." / "No camera is connected. Connect one, then press Try again." Both strings are drafts: an interim, self-approved by the coordinator under the maintainer's delegation on 2026-12-02, in place of the sentence accepted earlier ("…카메라를 연결하면 바로 시작해요", no button), which promises a start that no arrival notice backs on Windows, that is unproven for an iPhone on macOS and only partly true on Linux; where an arrival is reported the start still happens by itself, and the accepted sentence can return on macOS once the hands-on rows show an iPhone's arrival. Not measured: whether Windows' listing is empty when its camera switch is off (the row would then say none is connected). A machine without a capture subsystem keeps the general stopped row. Action: 다시 시도. The tray: the dot glyph with the badge while a loop is wanted; resting otherwise |
 | Normal camera in use | yellow, "일반 카메라 사용 중 · Zoom" | live picture with a strip along its bottom edge: "Zoom에는 얼굴이 그대로 보이고 있어요" · 바꾸는 방법 |
-| Face not found (blur setting) | dark grey, "얼굴을 찾는 중 · Zoom" | blurred picture with the strip: "얼굴을 못 찾아서 화면을 흐리게 했어요" |
-| Face not found (cover setting: 영상을 끄기, or the freeze with no frame to hold) | dark grey, "얼굴을 찾는 중 · Zoom" | the solid black frame with the strip: "얼굴을 못 찾아서 검은 화면을 보내고 있어요" |
-| Face not found (as-is setting) | yellow, "얼굴을 찾는 중 · Zoom" | live picture with the strip: "얼굴을 못 찾아서 화면이 그대로 나가고 있어요" |
+| Face not found (blur setting) | dark grey, "얼굴을 찾는 중 · Zoom" | blurred picture with the strip: "얼굴을 못 찾아서 영상을 흐리게 했어요" |
+| Face not found (cover setting: 영상을 끄기, or the freeze with no frame to hold) | dark grey, "얼굴을 찾는 중 · Zoom" | the solid black frame with the strip: "얼굴을 못 찾아서 검은 영상을 보내고 있어요" |
+| Face not found (as-is setting) | yellow, "얼굴을 찾는 중 · Zoom" | live picture with the strip: "얼굴을 못 찾아서 영상이 그대로 나가고 있어요" |
 | Covering off (비활성), the picture going out | yellow, "얼굴 안 가리는 중 · Zoom" | live picture with the strip: "가리는 방식이 비활성이라 얼굴을 가리지 않고 보내고 있어요" (said of covering, not of a face being seen: it holds for a frame with nobody in it and for one blurred whole for want of a matte); the tray shows the camera glyph with this sentence |
 | Covering off (비활성), nothing being sent | yellow, "얼굴 안 가리는 중" | the picture (or none) with the strip: "가리는 방식이 비활성이에요. 얼굴을 가리지 않아요" |
 | Garim stopped while an application may still hold a picture sent with covering off | yellow, "멈춤" | as the row "Garim stopped while an application may still hold an as-is picture" below, which it follows in every respect; 다시 시도 there starts the loop with 비활성 still chosen, so the picture goes out uncovered again (비활성 lasts until Garim quits) |
-| Inference unavailable (ONNX Runtime could not be initialised, ADR-0007) | yellow, "가리기 안 됨" | neutral frame with the strip: "얼굴 가리기를 시작하지 못해서 빈 화면을 보내고 있어요" |
-| Face not found (as-is setting), nothing being sent | yellow, "얼굴을 찾는 중" | the picture (or none) with the strip: "얼굴을 못 찾았어요. 지금 설정으로는 화면이 그대로 나가요" |
-| Garim stopped while an application may still hold an as-is picture | yellow, "멈춤" | no picture; strip: "가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 화면이 남아 있을 수 있어요" · 다시 시도, only after a start that failed (the strip still cannot be closed) |
-| Stopped (the frame loop ended, went silent, or could not start) | yellow, "멈춤" | no picture; strip: "화면을 보내지 못하고 있어요" · 다시 시도, only after a start that failed or a loop that ended by itself (not while a loop is stopping or silent). When the loop was stopped because faces could not be covered (the detector could not be built, or did not detect on thirty frames in a row), the strip says "얼굴을 가릴 수 없어서 카메라를 껐어요" / "Couldn't cover faces, so the camera was turned off"; the row, the badge, 다시 시도 and the tray are the stopped row's (entered by the coordinator on 2026-12-08 under the maintainer's delegation; wording to be reviewed by them) |
-| Camera cannot be opened (a start failed because the camera is busy or not found; or the running loop's camera is busy or gone, or gives no usable picture (a fault it reported, buffers that cannot be read, or pictures of a size it cannot crop to the output), and it sends the neutral frame) | yellow, "카메라 확인" | after a failed start: no picture; while running: the neutral frame. Strip: "카메라를 열 수 없어요. 다른 앱이 쓰고 있거나 연결이 끊겼어요"; for a running loop whose camera gives no usable picture its own strip (draft): "카메라에서 가림이 쓸 수 있는 화면이 오지 않아요" ("The camera isn't giving a picture Garim can use"), with no advice in it: the button is the advice. 다시 시도 after a start that failed, and on a running loop's row when that loop can reopen its camera |
-| Camera format unusable (a start failed because the camera offers no picture format Garim can use) | yellow, "카메라 확인" | no picture; strip: "이 카메라의 화면 형식은 가림이 쓸 수 없어요"; action: 카메라 선택 when the camera group of Settings would be shown; none otherwise (a retry fails the same way) |
+| Inference unavailable (ONNX Runtime could not be initialised, ADR-0007) | yellow, "가리기 안 됨" | neutral frame with the strip: "얼굴 가리기를 시작하지 못해서 빈 영상을 보내고 있어요" |
+| Face not found (as-is setting), nothing being sent | yellow, "얼굴을 찾는 중" | the picture (or none) with the strip: "얼굴을 못 찾았어요. 지금 설정으로는 영상이 그대로 나가요" |
+| Garim stopped while an application may still hold an as-is picture | yellow, "멈춤" | no picture; strip: "가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 영상이 남아 있을 수 있어요" · 다시 시도, only after a start that failed (the strip still cannot be closed) |
+| Stopped (the frame loop ended, went silent, or could not start) | yellow, "멈춤" | no picture; strip: "영상을 보내지 못하고 있어요" · 다시 시도, only after a start that failed or a loop that ended by itself (not while a loop is stopping or silent). When the loop was stopped because faces could not be covered (the detector could not be built, or did not detect on thirty frames in a row), the strip says "얼굴을 가릴 수 없어서 카메라를 껐어요" / "Couldn't cover faces, so the camera was turned off"; the row, the badge, 다시 시도 and the tray are the stopped row's (entered by the coordinator on 2026-12-08 under the maintainer's delegation; wording to be reviewed by them) |
+| Camera cannot be opened (a start failed because the camera is busy or not found; or the running loop's camera is busy or gone, or gives no usable picture (a fault it reported, buffers that cannot be read, or pictures of a size it cannot crop to the output), and it sends the neutral frame) | yellow, "카메라 확인" | after a failed start: no picture; while running: the neutral frame. Strip: "카메라를 열 수 없어요. 다른 앱이 쓰고 있거나 연결이 끊겼어요"; for a running loop whose camera gives no usable picture its own strip (draft): "카메라에서 가림이 쓸 수 있는 영상이 오지 않아요" ("The camera isn't giving a picture Garim can use"), with no advice in it: the button is the advice. 다시 시도 after a start that failed, and on a running loop's row when that loop can reopen its camera |
+| Camera format unusable (a start failed because the camera offers no picture format Garim can use) | yellow, "카메라 확인" | no picture; strip: "이 카메라의 영상 형식은 가림이 쓸 수 없어요"; action: 카메라 선택 when the camera group of Settings would be shown; none otherwise (a retry fails the same way) |
 | The chosen camera cannot be found (a start that failed not-found, or a running loop whose camera is gone, while the loop's camera is the chosen one) | yellow, "카메라 확인" | strip: "고른 카메라를 찾을 수 없어요. 연결하거나 다른 카메라를 골라 주세요"; action: 카메라 선택, which opens Settings with the camera group focused. A camera that comes back starts by itself. A reopen under way reads 준비 중 as before. A chosen camera that is busy keeps the "cannot be opened" row with 다시 시도. Drafts (English: "Check camera"; "The camera you chose can't be found. Connect it or choose another"; "Choose camera"). The tray's sentence is the badge, as for the format row: the tray says to check the camera; the window says which. |
 | Covering could not start (a start failed because face detection could not start; the camera was not opened) | yellow, "가리기 안 됨" | no picture; strip: "얼굴 가리기를 시작하지 못했어요. 카메라는 켜지 않았어요" · 다시 시도, only after a start that failed |
 | Starting | dark grey, "준비 중" | no picture |
 | Setup needed (Garim Camera missing) | yellow, "설정 필요" | live picture |
-| Garim Camera cannot be fed (it is listed, but the connection failed or stopped; ADR-0023) | yellow, "연결 안 됨" | live picture with the strip: "Garim Camera에 화면을 보내지 못하고 있어요. 회의 앱에는 나가지 않아요" |
-| Another program feeds Garim Camera (ADR-0011) | yellow, "다른 프로그램 화면" | live picture with the strip: "다른 프로그램이 Garim Camera에 화면을 보내고 있어요. 가림의 화면이 아니에요" · 안내 닫기 |
+| Garim Camera cannot be fed (it is listed, but the connection failed or stopped; ADR-0023) | yellow, "연결 안 됨" | live picture with the strip: "Garim Camera에 영상을 보내지 못하고 있어요. 회의 앱에는 나가지 않아요" |
+| Another program feeds Garim Camera (ADR-0011) | yellow, "다른 프로그램 영상" | live picture with the strip: "다른 프로그램이 Garim Camera에 영상을 보내고 있어요. 가림의 영상이 아니에요" · 안내 닫기 |
 | Nobody in the picture | dark grey, "사람 없음 · Zoom" | live picture |
 | Neutral frame going out (start-up, device change, an error; a running loop standing on a capture error reads the camera row for busy, not found and no usable picture, and the permission row for permission) | dark grey, "준비 중 · Zoom" | the neutral frame |
 
@@ -486,12 +486,12 @@ clears it at once.
 
 | Note | When | Strip |
 | --- | --- | --- |
-| Getting ready, 흐림 | no matte yet, the stage open | "배경을 준비하고 있어서 화면 전체를 흐리게 했어요" / "The background is getting ready, so the whole picture is blurred" |
+| Getting ready, 흐림 | no matte yet, the stage open | "배경을 준비하고 있어서 영상 전체를 흐리게 했어요" / "The background is getting ready, so the whole picture is blurred" |
 | Getting ready, 이미지 | as above, with a background image | "배경을 준비하고 있어서 배경 이미지만 보내고 있어요" / "The background is getting ready, so only the background image is being sent" |
-| Getting ready, 이미지 without an image | as above, no whole-frame picture | "배경을 준비하고 있어서 단색 화면만 보내고 있어요" / "The background is getting ready, so only a solid frame is being sent" |
-| Cannot run, 흐림 | the stage closed, or a run hung | "배경 효과를 쓸 수 없어서 화면 전체를 흐리게 했어요" / "The background effect can't run, so the whole picture is blurred" |
+| Getting ready, 이미지 without an image | as above, no whole-frame picture | "배경을 준비하고 있어서 단색 영상만 보내고 있어요" / "The background is getting ready, so only a solid frame is being sent" |
+| Cannot run, 흐림 | the stage closed, or a run hung | "배경 효과를 쓸 수 없어서 영상 전체를 흐리게 했어요" / "The background effect can't run, so the whole picture is blurred" |
 | Cannot run, 이미지 | as above, with a background image | "배경 효과를 쓸 수 없어서 배경 이미지만 보내고 있어요" / "The background effect can't run, so only the background image is being sent" |
-| Cannot run, 이미지 without an image | as above, no whole-frame picture | "배경 효과를 쓸 수 없어서 단색 화면만 보내고 있어요" / "The background effect can't run, so only a solid frame is being sent" |
+| Cannot run, 이미지 without an image | as above, no whole-frame picture | "배경 효과를 쓸 수 없어서 단색 영상만 보내고 있어요" / "The background effect can't run, so only a solid frame is being sent" |
 
 The sentences avoid "나가고 있어요" / "going out", the bare-face line's
 words. Stated limits: the "cannot run" note can trail the stage's closing
@@ -544,7 +544,7 @@ is not proven for it.
 
 When the window cannot be opened on Windows (the drawing surface cannot be
 made; issue #262), a system message box says so ("가림 창을 열 수 없어서
-Garim Camera로 카메라 화면을 보낼 수 없어요. 이 컴퓨터의 그래픽 드라이버를
+Garim Camera로 카메라 영상을 보낼 수 없어요. 이 컴퓨터의 그래픽 드라이버를
 업데이트하면 해결될 수 있어요.", a draft; English: "Garim can't open its
 window, so Garim Camera can't send your camera's picture. Updating this
 computer's graphics driver may fix it."), only where somebody can see it,
@@ -596,7 +596,7 @@ place is in the rules below.
 | Step | Headline and sentence (ko / en) | Action |
 | --- | --- | --- |
 | 1 (macOS) | "이제 마스크를 직접 쓰지 않아도 돼요" · macOS 15 and later: "먼저 Garim Camera를 설치해 주세요. 시스템 설정의 일반 > 로그인 항목 및 확장 프로그램 > 카메라 확장 프로그램에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." · macOS 14: "먼저 Garim Camera를 설치해 주세요. 시스템 설정의 개인정보 보호 및 보안 > 보안에서 Garim Camera를 허용하면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." / "No need to put on a mask yourself" · macOS 15 and later: "First, install Garim Camera. Turn it on in System Settings > General > Login Items & Extensions > Camera Extensions to finish. A "blocked" alert is fine." · macOS 14: "First, install Garim Camera. Allow it in System Settings > Privacy & Security > Security to finish. A "blocked" alert is fine." The macOS 14 Korean sentence and all the English are drafts for the maintainer's wording pass. (Wording changed on 2026-12-09 on the maintainer's word; entered by the coordinator.) The visual is a drawn picture of the Settings path and the switch, one per macOS version the macOS lane names. | 시스템 설정 열기 / Open System Settings |
-| 2 | "카메라 사용을 허용해 주세요" · "허용하면 화면 속 얼굴에 마스크를 씌워 드려요." / "Allow camera access" · "Then Garim puts a mask on your face on screen." (the English is a draft) | 시작하기 / Get started (then the OS camera prompt; Get started is a draft) |
+| 2 | "카메라 사용을 허용해 주세요" · "허용하면 영상 속 얼굴에 마스크를 씌워 드려요." / "Allow camera access" · "Then Garim puts a mask on your face on screen." (the English is a draft) | 시작하기 / Get started (then the OS camera prompt; Get started is a draft) |
 | 3 | No screen: one sentence in the preview's strip, "회의 앱의 카메라 설정에서 Garim Camera를 골라 주세요" / "Choose Garim Camera in your meeting app's camera settings" (rules below) | the strip's close button |
 
 The rules of the setup view (entered by the coordinator on 2026-12-08
@@ -1311,8 +1311,8 @@ is stored and sent only by the dialog's own button. Only this
 direction asks: leaving 그대로 보여주기 for another option applies at
 once.
 
-- Title: "얼굴을 못 찾으면 화면을 그대로 보여줄까요?"
-- Body: "얼굴을 찾지 못하는 동안에는 얼굴이 가려지지 않은 화면이 회의
+- Title: "얼굴을 못 찾으면 영상을 그대로 보여줄까요?"
+- Body: "얼굴을 찾지 못하는 동안에는 얼굴이 가려지지 않은 영상이 회의
   앱에 그대로 나가요."
 - Buttons, in this order on every system: "가린 채로 두기", then "그대로
   보여주기". 가린 채로 두기 holds the focus when the dialog opens;
