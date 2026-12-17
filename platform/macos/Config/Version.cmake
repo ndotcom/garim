@@ -79,9 +79,10 @@ if(NOT DEFINED GARIM_EXTENSION_VERSION_FILE)
   set(GARIM_EXTENSION_VERSION_FILE "${CMAKE_CURRENT_LIST_DIR}/../CameraExtension/VERSION")
 endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${GARIM_EXTENSION_VERSION_FILE}")
-# Exactly `version = x.y.z` and then `inputs = <64 lower-case hex digits>`;
-# file(STRINGS) keeps blank lines as empty entries, so they count, and drops
-# a CR before the newline; a ';' would split a line: refused.
+# Exactly `version = x.y.z`, then `inputs = <64 lower-case hex digits>`,
+# then `profile-expires = YYYY-MM-DD` (read for its shape only; nothing here
+# uses it); file(STRINGS) keeps blank lines as empty entries, so they count,
+# and drops a CR before the newline; a ';' would split a line: refused.
 if(NOT EXISTS "${GARIM_EXTENSION_VERSION_FILE}" OR IS_DIRECTORY "${GARIM_EXTENSION_VERSION_FILE}")
   message(FATAL_ERROR "${GARIM_EXTENSION_VERSION_FILE}: cannot be read")
 endif()
@@ -91,13 +92,15 @@ if(_garim_split)
   message(FATAL_ERROR "${GARIM_EXTENSION_VERSION_FILE}: a line holds ';'")
 endif()
 list(LENGTH _garim_lines _garim_count)
-if(NOT _garim_count EQUAL 2)
-  message(FATAL_ERROR "${GARIM_EXTENSION_VERSION_FILE}: has ${_garim_count} lines; it must be exactly 'version = x.y.z' and then 'inputs = <64 hex digits>'")
+if(NOT _garim_count EQUAL 3)
+  message(FATAL_ERROR "${GARIM_EXTENSION_VERSION_FILE}: has ${_garim_count} lines; it must be exactly 'version = x.y.z', then 'inputs = <64 hex digits>', then 'profile-expires = YYYY-MM-DD'")
 endif()
 list(GET _garim_lines 0 _garim_version_line)
 list(GET _garim_lines 1 _garim_inputs_line)
+list(GET _garim_lines 2 _garim_expires_line)
 string(REGEX REPLACE "\r$" "" _garim_version_line "${_garim_version_line}")
 string(REGEX REPLACE "\r$" "" _garim_inputs_line "${_garim_inputs_line}")
+string(REGEX REPLACE "\r$" "" _garim_expires_line "${_garim_expires_line}")
 if(NOT _garim_version_line MATCHES "^version = ((0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*))$")
   message(FATAL_ERROR "${GARIM_EXTENSION_VERSION_FILE}: its first line must be 'version = x.y.z' of digits with no leading zero and no suffix; got '${_garim_version_line}'")
 endif()
@@ -108,6 +111,10 @@ endif()
 string(LENGTH "${_garim_inputs_line}" _garim_length)
 if(NOT _garim_length EQUAL 73)   # "inputs = " and 64 digits
   message(FATAL_ERROR "${GARIM_EXTENSION_VERSION_FILE}: inputs must be 64 lower-case hex digits; got '${_garim_inputs_line}'")
+endif()
+# CMake's regular expressions have no {n}.
+if(NOT _garim_expires_line MATCHES "^profile-expires = [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$")
+  message(FATAL_ERROR "${GARIM_EXTENSION_VERSION_FILE}: its third line must be 'profile-expires = YYYY-MM-DD'; got '${_garim_expires_line}'")
 endif()
 
 option(GARIM_RELEASE "scripts/release.sh: CFBundleVersion is the version string" OFF)

@@ -1,3 +1,4 @@
+date -u +%Y-%m-%d
 rustup show active-toolchain
 security find-identity -v -p codesigning
 gh run list --repo ndotcom/garim --workflow release.yml --commit <SHA> --event push --limit 100 --json databaseId\,headSha\,headBranch\,event --jq .\[\]\ \|\ select\(.event\ ==\ \"push\"\ and\ .headSha\ ==\ \"<SHA>\"\ and\ .headBranch\ ==\ \"v0.1.0\"\)\ \|\ .databaseId
@@ -9,7 +10,7 @@ cmake -G Xcode -S <TMP>/repo/platform/macos -B <WORK>/build -DCMAKE_OSX_ARCHITEC
 xcodebuild -project <WORK>/build/GarimCamera.xcodeproj -target GarimHostBundle -configuration Release CODE_SIGNING_ALLOWED=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES GCC_TREAT_WARNINGS_AS_ERRORS=YES build
 check-bundle.sh <WORK>/build/HostBundle/Garim.app --manifest <TMP>/repo/models/MANIFEST.toml --workspace-manifest <TMP>/repo/Cargo.toml --i18n <TMP>/repo/i18n --extension-version <TMP>/repo/platform/macos/CameraExtension/VERSION --release
 check-bundle.sh <WORK>/signing/Garim.app --manifest <TMP>/repo/models/MANIFEST.toml --workspace-manifest <TMP>/repo/Cargo.toml --i18n <TMP>/repo/i18n --extension-version <TMP>/repo/platform/macos/CameraExtension/VERSION --developer-team required --release
-sign.sh --host <WORK>/signing/Garim.app <WORK>/profiles/app.provisionprofile <WORK>/profiles/extension.provisionprofile
+sign.sh --host --extension-profile-not-before 2099-12-31 <WORK>/signing/Garim.app <WORK>/profiles/app.provisionprofile <WORK>/profiles/extension.provisionprofile
 codesign -d --verbose=2 <WORK>/signing/Garim.app
 xcrun notarytool submit <NTMP>/Garim.zip --keychain-profile fixture-notary --wait --timeout 30m --output-format plist
 xcrun stapler staple <WORK>/signing/Garim.app
