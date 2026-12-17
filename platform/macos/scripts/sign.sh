@@ -7,7 +7,8 @@
 # runtime and a secure timestamp. Runs on the maintainer's Mac only.
 #
 # usage: scripts/sign.sh [--keychain <file>] <Garim.app> <app profile> <extension profile>
-#        scripts/sign.sh --host [--keychain <file>] <Garim.app> <app profile> <extension profile> [--minimum report]
+#        scripts/sign.sh --host [--keychain <file>] [--extension-profile-not-before <YYYY-MM-DD>]
+#            <Garim.app> <app profile> <extension profile> [--minimum report]
 #
 # Without --host it signs the tool bundle of scripts/build.sh: the
 # extension, then the app, with ContainerApp/ContainerApp.entitlements.
@@ -18,6 +19,12 @@
 # bundle. --minimum report is passed on to the check (for the time between
 # pinning a library built for a newer macOS and raising the declared
 # minimum); such a bundle is not notarised and not given to anyone.
+# --extension-profile-not-before (with --host only) is the date the camera
+# extension's VERSION file records as profile-expires (release.sh passes
+# it): the extension's profile must not end on an earlier day, else nothing
+# is signed. An installed extension keeps the profile it was signed with for
+# as long as its version stands, so a recorded date beyond this profile's
+# end would promise more than the profile holds.
 #
 # The two bundles share a name and an identifier, so the script is told
 # which one it signs, and what the bundle holds must agree: before any
@@ -29,9 +36,9 @@
 # keychain file to search and sign from (a signing job's own keychain)
 # instead of the user's search list: an absolute path to a regular file, so
 # that security and codesign cannot find another file of that name, given
-# to them as it is. --host and --keychain come before the bundle, in either
-# order, each once. Neither is written to a
-# file under the repository, and the output shows them as <TEAM> and <NAME>.
+# to them as it is. --host, --keychain and --extension-profile-not-before
+# come before the bundle, in any order, each once. Neither the identity's
+# name nor the team is written to a file under the repository, and the output shows them as <TEAM> and <NAME>.
 # Temporary files live in a directory under $TMPDIR, removed on exit.
 # Exit status: 64 bad usage or the wrong bundle; 1 the bundle fails its
 # check, a missing profile, or a signing or verification failure; 70 the
@@ -41,7 +48,7 @@ set -euo pipefail
 
 usage() {
     echo "usage: $0 [--keychain <file>] <Garim.app> <app profile> <extension profile>" >&2
-    echo "       $0 --host [--keychain <file>] <Garim.app> <app profile> <extension profile> [--minimum report]" >&2
+    echo "       $0 --host [--keychain <file>] [--extension-profile-not-before <YYYY-MM-DD>] <Garim.app> <app profile> <extension profile> [--minimum report]" >&2
     exit 64
 }
 
@@ -49,17 +56,25 @@ host=0
 minimum=""
 # Read by find_identity (lib-identity.sh) as well.
 keychain=""
-while [[ ${1:-} == --host || ${1:-} == --keychain ]]; do
+not_before=""
+while [[ ${1:-} == --host || ${1:-} == --keychain || ${1:-} == --extension-profile-not-before ]]; do
     if [[ $1 == --host ]]; then
         ((!host)) || usage
         host=1
         shift
-    else
+    elif [[ $1 == --keychain ]]; then
         [[ -z $keychain && $# -ge 2 && -n $2 ]] || usage
         keychain=$2
         shift 2
+    else
+        # Spelled out: a range such as 0-9 can match other digits in some locales.
+        [[ -z $not_before && $# -ge 2 && $2 =~ ^[0123456789]{4}-[0123456789]{2}-[0123456789]{2}$ ]] || usage
+        not_before=$2
+        shift 2
     fi
 done
+# Decided after the loop: the options come in any order.
+[[ -z $not_before ]] || ((host)) || usage
 if ((host)) && [[ $# -eq 5 && $4 == --minimum && $5 == report ]]; then
     minimum=report
 elif [[ $# -ne 3 ]]; then
@@ -168,9 +183,19 @@ find_identity
 
 # --- The profiles -------------------------------------------------------------
 
+# day_before <a> <b>: a's calendar day is earlier than b's. Each starts with
+# YYYY-MM-DD (b may be a timestamp); the days are compared as eight-digit
+# numbers, so no locale's ordering takes part.
+day_before() {
+    local a=${1:0:10} b=${2:0:10}
+    ((10#${a//-/} < 10#${b//-/}))
+}
+
 # check_profile <profile> <bundle id> [entitlement]: the profile is for
 # <team>.<bundle id>, has not expired, lists the signing certificate among
 # its DeveloperCertificates, and, if given, grants <entitlement> as true.
+# Leaves its ExpirationDate in profile_expires.
+profile_expires=""
 check_profile() {
     local decoded="$tmp/profile.plist" application_id expires now
     security cms -D -i "$1" >"$decoded" 2>/dev/null || fail "cannot decode $1"
@@ -179,6 +204,11 @@ check_profile() {
     [[ $application_id == "$team.$2" ]] ||
         fail "$1 is for $(redact <<<"$application_id"), not <TEAM>.$2"
     expires=$(plutil -extract ExpirationDate raw -o - "$decoded") || fail "$1 has no expiration date"
+    # day_before reads the first ten characters as a day; anything else would
+    # compare as "not before" without a word.
+    [[ ${expires:0:10} =~ ^[0123456789]{4}-[0123456789]{2}-[0123456789]{2}$ ]] ||
+        fail "$1 has an expiration date of another form"
+    profile_expires=$expires
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     [[ $expires > $now ]] || fail "$1 expired on $expires"
     profile_has_certificate "$decoded" || fail "$1 does not list the signing certificate"
@@ -204,6 +234,9 @@ profile_has_certificate() {
 }
 
 check_profile "$extension_profile" "$extension_id"
+if [[ -n $not_before ]] && day_before "$profile_expires" "$not_before"; then
+    fail "$extension_profile ends on $profile_expires, before the recorded $not_before: the VERSION file's profile-expires is later than this profile's end"
+fi
 check_profile "$app_profile" "$app_id" com.apple.developer.system-extension.install
 if ((host)); then
     changed="; assemble the bundle again before signing"

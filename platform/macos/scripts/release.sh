@@ -84,6 +84,17 @@
 #                        Garim-<version>-macos-arm64-unsigned-<commit, 12>.dmg.
 # The unsigned forms never run security, codesign, xcrun or spctl.
 #
+# The camera extension's VERSION file records, as profile-expires, the UTC
+# day on which the profile its version was first released with ends; an
+# installed extension keeps that profile for as long as its version stands.
+# The forms that build (--unsigned, --unsigned --for-signing and the one-run
+# signed form) refuse to start when that day is less than five years after
+# today (`date -u`), before anything is built: the extension's version must
+# then be raised with a new profile. --sign-bundle builds nothing and does
+# not make this check. The forms that sign pass the recorded day to sign.sh
+# (--extension-profile-not-before), which refuses an extension profile that
+# ends earlier.
+#
 # The checkout must have no change, no untracked file and no path marked
 # skip-worktree or assume-unchanged; the signed forms and --for-signing also
 # refuse any path hidden by an ignore rule (.gitignore, .git/info/exclude or
@@ -114,6 +125,14 @@
 # checkout or the environment, or a failed step (named on stderr).
 
 set -Eeuo pipefail
+
+# day_before <a> <b>: a's calendar day is earlier than b's. Each starts with
+# YYYY-MM-DD (b may be a timestamp); the days are compared as eight-digit
+# numbers, so no locale's ordering takes part.
+day_before() {
+    local a=${1:0:10} b=${2:0:10}
+    ((10#${a//-/} < 10#${b//-/}))
+}
 
 scripts=$(cd "$(dirname "$0")" && pwd -P)
 repository=$(cd "$scripts/../../.." && pwd -P)
@@ -336,6 +355,8 @@ extension_version=$("$scripts/extension-version.sh" "$extension_file") ||
     fail "no usable extension version in platform/macos/CameraExtension/VERSION"
 recorded_inputs=$("$scripts/extension-version.sh" --inputs "$extension_file") ||
     fail "no usable extension version in platform/macos/CameraExtension/VERSION"
+recorded_expiry=$("$scripts/extension-version.sh" --profile-expires "$extension_file") ||
+    fail "no usable extension version in platform/macos/CameraExtension/VERSION"
 extension_inputs=$("$scripts/extension-inputs.sh" "$repository") ||
     fail "the camera extension's inputs could not be read"
 [[ $extension_inputs == "$recorded_inputs" ]] ||
@@ -375,6 +396,24 @@ fi
 if ((!unsigned)); then
     [[ $version != 0.0.0 ]] || fail "version 0.0.0 is not released"
     ((at_tag)) || fail "HEAD is not the commit of the tag v$version"
+fi
+
+# The forms that build: the recorded end of the extension's profile at least
+# five years after today. After the refusals of --out and the tag, which
+# come first, and before anything is built. Five years after a 29 February
+# is a 29 February that may not exist: as a number it lies between 28
+# February and 1 March, so 1 March is the first day accepted. A year above
+# 9994 (the sum has five digits) or below 1000 (the sum loses its leading
+# zeros, and every recorded date then passes) is not handled.
+if ((!sign_only)); then
+    # Spelled out: a range such as 0-9 can match other digits in some locales.
+    if ! today=$(date -u +%Y-%m-%d) || [[ ! $today =~ ^[0123456789]{4}-[0123456789]{2}-[0123456789]{2}$ ]]; then
+        fail "today's date could not be read"
+    fi
+    threshold=$((10#${today:0:4} + 5))${today:4}
+    if day_before "$recorded_expiry" "$threshold"; then
+        fail "the installed camera extension's profile ends on $recorded_expiry: raise the extension's version with a new profile"
+    fi
 fi
 
 # The repository's URL has one home, check-bundle.sh's constant.
@@ -698,7 +737,8 @@ fi
 image=$work/$image_name
 if ((!unsigned)); then
     step="6 (sign the app)"
-    "$scripts/sign.sh" --host ${keychain_option[@]+"${keychain_option[@]}"} "$app" \
+    "$scripts/sign.sh" --host ${keychain_option[@]+"${keychain_option[@]}"} \
+        --extension-profile-not-before "$recorded_expiry" "$app" \
         "$work/profiles/app.provisionprofile" "$work/profiles/extension.provisionprofile"
     step="7 (notarise the app)"
     "$scripts/notarize.sh" "$app" "$notary_profile" ${keychain_option[@]+"${keychain_option[@]}"}
