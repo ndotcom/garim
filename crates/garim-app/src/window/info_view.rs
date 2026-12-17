@@ -71,10 +71,6 @@ pub(crate) const ABOUT_IDS: &[&str] = &[
     README_IDS[0],
     README_IDS[1],
     README_IDS[2],
-    STORY_ID,
-    STORY_IDS[0],
-    STORY_IDS[1],
-    STORY_IDS[2],
     AUTHOR_ID,
     NAME_LABEL_ID,
     AUTHOR_NAME_ID,
@@ -249,8 +245,6 @@ pub(crate) const RELEASES_SHOWN: &str = "github.com/ndotcom/garim/releases";
 
 /// The README's story, one message per paragraph.
 const README_IDS: [&str; 3] = ["about-readme-1", "about-readme-2", "about-readme-3"];
-const STORY_ID: &str = "about-story";
-const STORY_IDS: [&str; 3] = ["about-story-1", "about-story-2", "about-story-3"];
 const NAME_LABEL_ID: &str = "about-name-label";
 const AUTHOR_NAME_ID: &str = "about-author-name";
 const NICKNAME_LABEL_ID: &str = "about-nickname-label";
@@ -468,18 +462,13 @@ fn paragraph(ui: &mut Ui, strings: &Strings, id: &str) {
 }
 
 /// Draws 가림을 만든 이유 into `ui`: `warning`, when given, as a strip at
-/// the top that stays put, then the README's three paragraphs and, under
-/// the heading 가림을 만든 이야기, the maker's note in its three; a region
+/// the top that stays put, then the README's three paragraphs; a region
 /// Tab stop while the text is taller than its view. Asks for nothing.
 /// Never fails.
 pub(crate) fn story(ui: &mut Ui, strings: &Strings, warning: Option<&str>) {
     let title = strings.label(settings_view::STORY_ID);
     screen(ui, (STORY_SALT, Some(title.as_str())), warning, |ui| {
         for id in README_IDS {
-            paragraph(ui, strings, id);
-        }
-        header(ui, &strings.label(STORY_ID));
-        for id in STORY_IDS {
             paragraph(ui, strings, id);
         }
     });
@@ -1205,7 +1194,7 @@ mod tests {
     fn the_header_is_laid_out_as_the_stock_label_was() {
         let mut texts: Vec<String> = [Locale::En, Locale::Ko, Locale::Pseudo]
             .into_iter()
-            .map(|locale| Strings::for_system(locale, System::Macos).label(STORY_ID))
+            .map(|locale| Strings::for_system(locale, System::Macos).label("licences-heading"))
             .collect();
         texts.push(texts[0].repeat(8));
         for text in &texts {

@@ -1665,17 +1665,6 @@ mod tests {
         }
     }
 
-    /// ui-spec 7.1's English source text for the maker's note, copied from
-    /// the spec: the three English paragraphs are that text, split.
-    #[test]
-    fn the_english_note_is_ui_specs_text() {
-        let spec = "I met someone on a blind date. She sits through seven hours of online classes a day, and wearing a mask the whole time was giving her skin trouble. It stayed with me. I thought: what if she did not have to wear one, as long as the screen showed one? So I made Garim. Others must have the same trouble, so it is free for anyone. I hope it helps.";
-        let english = Strings::new(Locale::En);
-        let paragraphs = ["about-story-1", "about-story-2", "about-story-3"];
-        let joined: Vec<String> = paragraphs.iter().map(|id| english.label(id)).collect();
-        assert_eq!(joined.join(" "), spec);
-    }
-
     /// The Korean `about.ftl` messages that are not the maintainer's own text:
     /// the update check's and the install's (ADR-0026's and ADR-0029's draft
     /// wording) and the licences row's name and sentence.
@@ -1801,16 +1790,13 @@ mod tests {
 
     /// A Korean `about.ftl` message carries a draft mark exactly when its id is
     /// in [`KO_ABOUT_DRAFTS`]: the rest is ui-spec 7.1's Korean, the
-    /// maintainer's own text. In English the note is ui-spec's own text;
-    /// the README's story, the author's name, the nickname and the
-    /// copyright line are the maintainer's, and `GitHub` is a name: all
-    /// unmarked; every other English line is a draft.
+    /// maintainer's own text. In English the README's story, the author's
+    /// name, the nickname and the copyright line are the maintainer's, and
+    /// `GitHub` is a name: all unmarked; every other English line is a
+    /// draft.
     #[test]
     fn the_about_drafts_are_marked() {
         let own = [
-            "about-story-1",
-            "about-story-2",
-            "about-story-3",
             "about-readme-1",
             "about-readme-2",
             "about-readme-3",

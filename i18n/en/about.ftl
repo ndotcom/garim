@@ -10,15 +10,6 @@ about-readme-2 = I kept wondering what I could do to help. Since writing code is
 about-readme-3 = Knowing there are probably others dealing with the same problem, I decided to make it free for everyone. Instead of paying a fee, if this tool helps you out even a little, please take a moment to wish us luck. Enjoy!
 
 # draft (A4-6): not yet confirmed by the maintainer
-about-story = Why Garim was made
-
-# The maker's note: ui-spec 7.1's English source text, split into the
-# Korean's three paragraphs. Keep its plain, spoken tone; do not embellish.
-about-story-1 = I met someone on a blind date. She sits through seven hours of online classes a day, and wearing a mask the whole time was giving her skin trouble.
-about-story-2 = It stayed with me. I thought: what if she did not have to wear one, as long as the screen showed one? So I made Garim.
-about-story-3 = Others must have the same trouble, so it is free for anyone. I hope it helps.
-
-# draft (A4-6): not yet confirmed by the maintainer
 about-author = Made by
 # draft (U4a): not yet confirmed by the maintainer
 about-name-label = Name
