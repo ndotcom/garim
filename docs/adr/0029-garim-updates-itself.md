@@ -1474,6 +1474,82 @@ GitHub's CI with secrets and no approval per run (2026-12-15: "나로 해").
    sets that the release script refuses. The one-run form on the
    maintainer's Mac stays as the fallback.
 
+### Amendment, 2026-12-17: what an unattended update start shows, the third word of the marker, and the readers' hold
+
+Entered by the coordinator as this ADR's owner; self-approved under the
+maintainer's delegation of 2026-12-02; wording to be reviewed by the
+maintainer. Built by slice G9c1; nothing sets an update word before the
+slice that installs, and until the start with no window exists (G9c2)
+every product start opens its window shown, so the rule's new input is
+exercised by tests only. The hold of item 5 is the one part that is live
+for a forged word.
+
+1. **A third word in the one variable.** The restart of an unattended
+   update start that never showed its window hands on `back-silent`.
+   That process is a successor (it never restarts) and has no window.
+   A forged `back-silent` gives a Garim that never restarts and (from
+   G9c2) sits in the tray, reachable by the tray, a second start or the
+   system's reopen.
+2. **When Garim has something to tell the user, the window is shown.**
+   An unattended update start, and the process restarted after it, have
+   no window until the restart rule ends in ask, give up, failed or
+   still missing: then the window is shown on that screen. It is also
+   shown when the camera's set-up needs the user: its screens for
+   approval, a restart of the Mac, or a failure. A launch that failed
+   shows it too. In every other case Garim stays in the tray. A window
+   Garim shows by this rule does not take the focus. Stated limit: a
+   set-up screen exists only while Garim Camera is not listed; while the
+   old device is still listed and an approval waits, there is no screen,
+   Garim shows nothing and runs on the old device, as ADR-0012's limit
+   says for a start with a window; the window is shown when the old
+   device goes and the step appears. The state "not requested" shows no
+   window: an unattended install happens only where a switched-on
+   extension exists (section 7), so it is not expected after one.
+3. **Once this process's window has been shown** (by item 2, or because
+   the user opened it: the tray, a second start, the system's reopen),
+   the start is an ordinary one: all of ADR-0012's guards apply and its
+   restart hands on `front` or `back`. For an unattended update start
+   whose window has never been shown, the restart rule does not ask that
+   the window be shown; every other condition of ADR-0012 stands (the
+   frontmost guard and the unsaved-settings guard included). Precedent
+   for keeping the frontmost guard: ADR-0012's own (a restart must not
+   take the screen from what the user is doing).
+4. **The readers' hold has three ends and its own clock.** An update
+   start (pressed or unattended) holds only the START of readers, from
+   its first pass, until the first of: the driver says the listed camera
+   is the one that stays (`listed_stays`, ADR-0012); a restart attempt
+   was made; its bound. Once ended, the hold does not return in that
+   process, though the driver's fact may turn false again. There is no
+   hold where there is no camera extension. Everything else waits for
+   the bound, the cases with no camera found included: with no Garim
+   Camera device a reader has nothing to open, and a set-up that needs
+   the user shows its window by item 2 whatever the hold does. Who
+   reaches the bound: a driver whose facts never settle; an approval
+   waiting behind the old device; a request that failed or was given up
+   beside the old device; an "after a restart of the Mac" answer; a
+   blind start whose restart rule asks or gives up without an attempt
+   (the ordinary block then still holds readers); a run in which a
+   lagging read made the driver's fact false for good (the safe
+   direction). At the bound one log line with no field is written.
+5. **The bound is built from parts,** not chosen: the launch step's
+   limit (11 s on macOS), an allowance of 2 s from the driver's "may
+   open" to the reader watch's first look in a start with no window,
+   the value `garim-vcam` exports for "from the first look to the
+   latest ordinary verdict" (35 s on macOS; ADR-0012), and a margin of a
+   quarter of that sum (for a read asked from outside the driver's
+   schedule that is still in flight, and for what the driver's test
+   cannot prove about a late queue): 60 s on macOS. Tests tie the
+   constant to its parts. An ordinary update start ends its hold long
+   before: at about the second listed look after the read, or at the
+   restart's decision. A forged update word therefore costs one start
+   that holds readers for at most the bound and restarts at most once.
+6. **Not measured.** How long the driver's fact takes to turn true on an
+   ordinary start, and how long the old device stays listed after the
+   read in a process that saw it, are by the code and not measured; they
+   are rows of the first rehearsal that runs this hold on a release
+   host. Whether one look after the read could suffice in place of two
+   is held until then (ADR-0012's fact is built on two).
+
 ## Pros and Cons of the Options
 
 ### 1. Check and tell only (A)
