@@ -86,6 +86,12 @@ tag's draft holds the signed update manifest alone.]
 
 ## Amendment, 2026-12-09: a tag's draft holds the signed manifest; checksums per file
 
+[Changed 2026-12-16: since the signing moved into the tag's run, `publish`
+needs `macos-dmg` alone and makes the draft holding no file, `attach` adds
+the four signed files, and the manifest is attached by `sign-update.yml`:
+ADR-0029's second amendment of that day and `docs/release.md`. What
+follows is the arrangement of 2026-12-09.]
+
 What a tag's run of `.github/workflows/release.yml` attaches: a DRAFT
 release that holds the signed update manifest `garim-update.txt` and
 nothing else. Its job `publish` needs `sign` (the manifest) and

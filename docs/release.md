@@ -332,7 +332,8 @@ The steps and the lines each printed are those of rehearsal 0.0.5
 (2026-12-17). The command lines of steps 2, 3, 5, 7 and 8 are recorded as
 they were run; those marked "(reconstructed)" do what was done there, but
 their command lines were not recorded, and they are confirmed at the next
-signing rehearsal.
+signing rehearsal. Steps 9 and 10 are described from their results;
+their command lines were not recorded either.
 
 `<v>` is the version, `<s>` the scratch directory, `<run>` the tag's run.
 
