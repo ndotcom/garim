@@ -5223,6 +5223,20 @@ fn listed_stays_is_false_for_the_run_after_a_listing_while_another_version_was_o
 }
 
 #[test]
+fn a_not_listed_look_beside_another_version_is_not_foreign() {
+    let (mut machine, read) = started();
+    let activation = one(activations_in(&machine.step(found(read, &[OLD_ON]))));
+    // Begins a settle episode and asks no read: nothing was listed before.
+    let effects = look(&mut machine, false);
+    assert_eq!(reads_in(&effects), [] as [u64; 0]);
+    machine.step(Event::Replacing { id: activation });
+    step_on(&mut machine, completed(activation));
+    look(&mut machine, true);
+    look(&mut machine, true);
+    assert!(stays(&machine));
+}
+
+#[test]
 fn listed_stays_is_true_in_a_successor_whose_launch_read_shows_our_versions() {
     let mut machine = own_cancel_ended();
     assert!(machine.in_place_at_launch);
