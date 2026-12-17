@@ -1047,7 +1047,9 @@ fn a_hung_read_frees_its_slot_at_its_bound() {
     assert_eq!(reads_in(&machine.step(Event::Refresh)), [] as [u64; 0]);
     let effects = machine.step(Event::Timer(Timer::ReadBound(read)));
     assert!(effects.contains(&Effect::Release(read)));
-    assert_eq!(reads_in(&machine.step(Event::Refresh)).len(), 1);
+    // The second refresh met the hung read and asked one more after it:
+    // the step that frees the slot submits that read.
+    assert_eq!(reads_in(&effects).len(), 1);
 }
 
 #[test]
@@ -1228,6 +1230,103 @@ fn refresh_submits_no_second_read_while_one_is_alive() {
     let mut machine = launched(&[]);
     assert_eq!(reads_in(&machine.step(Event::Refresh)).len(), 1);
     assert_eq!(machine.step(Event::Refresh), []);
+}
+
+#[test]
+fn a_refresh_with_no_read_alive_submits_one() {
+    let mut machine = launched(&[]);
+    assert_eq!(machine.read_alive, None);
+    let read = one(reads_in(&machine.step(Event::Refresh)));
+    assert_eq!(machine.read_alive.map(|(id, _)| id), Some(read));
+}
+
+#[test]
+fn a_refresh_while_a_read_is_alive_asks_one_more_after_it() {
+    let mut machine = launched(&[]);
+    let read = one(reads_in(&machine.step(Event::Refresh)));
+    assert_eq!(machine.step(Event::Refresh), [], "nothing at the call");
+    assert_eq!(machine.step(Event::Refresh), [], "nor at a second call");
+    let after = one(reads_in(&machine.step(found(read, &[]))));
+    assert!(after > read);
+    assert_eq!(
+        reads_in(&machine.step(found(after, &[]))),
+        [] as [u64; 0],
+        "two calls while alive ask one read"
+    );
+}
+
+#[test]
+fn a_refresh_during_the_launch_read_is_read_again_after_it() {
+    // No copy on: the launch ends at its read, and the refresh's read follows.
+    let (mut machine, launch) = started();
+    assert_eq!(machine.step(Event::Refresh), []);
+    let effects = machine.step(found(launch, &[]));
+    assert_eq!(activations_in(&effects), [] as [u64; 0]);
+    let read = one(reads_in(&effects));
+    assert_eq!(machine.phase, Phase::Ended);
+    assert_eq!(reads_in(&machine.step(found(read, &[]))), [] as [u64; 0]);
+
+    // A copy on: the update's activation and the refresh's read go out in
+    // the same step. That read was submitted before the request ended, so it
+    // does not qualify; the read the completion asks for does.
+    let (mut machine, launch) = started();
+    machine.step(Event::Refresh);
+    let effects = machine.step(found(launch, &[ON]));
+    let activation = one(activations_in(&effects));
+    let early = one(reads_in(&effects));
+    assert_eq!(
+        reads_in(&machine.step(completed(activation))),
+        [] as [u64; 0]
+    );
+    let late = one(reads_in(&machine.step(found(early, &[ON]))));
+    assert!(!machine.qualified, "submitted before the request ended");
+    assert_eq!(reads_in(&machine.step(found(late, &[ON]))), [] as [u64; 0]);
+    assert!(machine.qualified);
+    machine.step(Event::Listed(true));
+    machine.step(Event::Listed(true));
+    assert!(machine.listed_stays());
+}
+
+#[test]
+fn a_refresh_outside_an_installed_bundle_says_nothing_to_read() {
+    // The machine alone: in the driver `Start` is the queue's first block,
+    // so no `Refresh` is stepped before it.
+    let mut before_start = Machine::new(Bounds::PRODUCT);
+    assert_eq!(before_start.step(Event::Refresh), [Effect::NothingToRead]);
+    let mut machine = Machine::new(Bounds::PRODUCT);
+    machine.step(Event::Start(not_installed()));
+    assert_eq!(machine.step(Event::Refresh), [Effect::NothingToRead]);
+    assert_eq!(machine.snapshot().last_read, LastRead::NothingRead);
+}
+
+#[test]
+fn last_read_follows_how_each_read_ended() {
+    let (mut machine, launch) = started();
+    assert_eq!(machine.snapshot().last_read, LastRead::NothingRead);
+    machine.step(found(launch, &[]));
+    assert_eq!(machine.snapshot().last_read, LastRead::Answered);
+    let read = read_after(&mut machine, Event::Refresh);
+    assert_eq!(
+        machine.snapshot().last_read,
+        LastRead::Answered,
+        "while the next is in flight"
+    );
+    machine.step(failed(read, 1));
+    assert_eq!(machine.snapshot().last_read, LastRead::Failed);
+    let read = read_after(&mut machine, Event::Refresh);
+    machine.step(found(read, &[]));
+    assert_eq!(machine.snapshot().last_read, LastRead::Answered);
+    let read = read_after(&mut machine, Event::Refresh);
+    machine.step(Event::NotSubmitted { id: read });
+    assert_eq!(machine.snapshot().last_read, LastRead::Failed);
+    let read = read_after(&mut machine, Event::Refresh);
+    machine.step(found(read, &[]));
+    let read = read_after(&mut machine, Event::Refresh);
+    machine.step(Event::Timer(Timer::ReadBound(read)));
+    assert_eq!(machine.snapshot().last_read, LastRead::Failed);
+    let read = read_after(&mut machine, Event::Refresh);
+    machine.step(found(read, &[]));
+    assert_eq!(machine.snapshot().last_read, LastRead::Answered);
 }
 
 #[test]
@@ -2790,6 +2889,8 @@ fn the_snapshot_is_one_word() {
                         replacing: false,
                         listed_stays: false,
                         requests_at_rest: false,
+                        refresh_served: RefreshTicket::new(0),
+                        last_read: LastRead::NothingRead,
                     };
                     assert_eq!(unpack(pack(snapshot)), snapshot);
                 }
@@ -3312,6 +3413,8 @@ fn a_driver_publishes_unknown_before_its_launch_step_has_ended() {
             replacing: false,
             listed_stays: false,
             requests_at_rest: false,
+            refresh_served: RefreshTicket::new(0),
+            last_read: LastRead::NothingRead,
         }
     );
     assert_eq!(driver.state(), DriverSetup::Unknown);
@@ -4038,6 +4141,295 @@ pub(in crate::macos) mod log_record {
     }
 }
 
+// --- the fresh read: tickets of `refresh` -------------------------------------
+
+/// The served ticket and the outcome of one snapshot.
+fn served(driver: &Driver) -> (RefreshTicket, LastRead) {
+    let snapshot = driver.snapshot();
+    (snapshot.refresh_served, snapshot.last_read)
+}
+
+/// The id of the read submitted last.
+fn last_read_id(submits: &Submits) -> u64 {
+    lock(submits)
+        .iter()
+        .rev()
+        .find(|&&(kind, _)| kind == Kind::Read)
+        .map_or(0, |&(_, id)| id)
+}
+
+#[test]
+fn tickets_rise_by_one_and_compare() {
+    let (driver, _) = driver_with(NEVER, false);
+    let start = driver.snapshot().refresh_served;
+    let first = driver.refresh();
+    let second = driver.refresh();
+    barrier(&driver);
+    assert!(first > start, "the first ticket is not served at start");
+    assert!(second > first);
+    assert_eq!(
+        (first, second),
+        (RefreshTicket::new(1), RefreshTicket::new(2))
+    );
+}
+
+#[test]
+fn a_ticket_is_served_when_the_read_it_asked_for_has_ended() {
+    let (driver, submits) = driver_with(NEVER, false);
+    send(&driver, found(1, &[]));
+    let ticket = driver.refresh();
+    barrier(&driver);
+    let read = last_read_id(&submits);
+    assert_eq!(read, 2);
+    assert!(served(&driver).0 < ticket, "the read is in flight");
+    send(&driver, found(read, &[]));
+    assert_eq!(served(&driver), (ticket, LastRead::Answered));
+}
+
+#[test]
+fn a_ticket_taken_while_a_read_is_alive_is_not_served_by_that_read() {
+    let (driver, submits) = driver_with(NEVER, false);
+    // The launch read is alive at the call.
+    let ticket = driver.refresh();
+    barrier(&driver);
+    send(&driver, found(1, &[]));
+    assert!(served(&driver).0 < ticket, "read 1 was alive at the call");
+    let read = last_read_id(&submits);
+    assert_eq!(read, 2, "one more read was submitted after it");
+    send(&driver, found(read, &[]));
+    assert_eq!(served(&driver), (ticket, LastRead::Answered));
+}
+
+#[test]
+fn a_ticket_taken_while_a_read_is_being_submitted_is_not_served_by_it() {
+    let (driver, entered, release) = blocking(2, NEVER);
+    barrier(&driver);
+    send(&driver, found(1, &[]));
+    let first = driver.refresh();
+    assert_eq!(
+        entered.recv_timeout(HOLD),
+        Ok(()),
+        "read 2 is being submitted"
+    );
+    let second = driver.refresh();
+    release.send(()).unwrap();
+    barrier(&driver);
+    send(&driver, found(2, &[]));
+    assert_eq!(served(&driver), (first, LastRead::Answered));
+    assert!(
+        served(&driver).0 < second,
+        "taken while read 2 was at the system"
+    );
+    send(&driver, found(3, &[]));
+    assert_eq!(served(&driver), (second, LastRead::Answered));
+}
+
+#[test]
+fn a_failed_read_serves_its_ticket_as_failed() {
+    let (driver, submits) = driver_with(NEVER, false);
+    send(&driver, found(1, &[]));
+    let ticket = driver.refresh();
+    barrier(&driver);
+    send(&driver, failed(last_read_id(&submits), 1));
+    assert_eq!(served(&driver), (ticket, LastRead::Failed));
+}
+
+#[test]
+fn a_read_the_system_does_not_take_serves_its_ticket_as_failed() {
+    let (driver, submits) = driver_with(NEVER, true);
+    let ticket = driver.refresh();
+    barrier(&driver);
+    assert_eq!(*lock(&submits), [(Kind::Read, 1), (Kind::Read, 2)]);
+    assert_eq!(served(&driver), (ticket, LastRead::Failed));
+}
+
+#[test]
+fn a_read_out_of_its_bound_serves_its_ticket_as_failed() {
+    let (driver, submits) = driver_with(NEVER, false);
+    send(&driver, found(1, &[]));
+    let ticket = driver.refresh();
+    barrier(&driver);
+    let read = last_read_id(&submits);
+    send(&driver, Event::Timer(Timer::ReadBound(read)));
+    assert_eq!(served(&driver), (ticket, LastRead::Failed));
+}
+
+#[test]
+fn a_read_that_answers_the_same_serves_its_ticket_and_wakes() {
+    let (driver, submits) = driver_with(NEVER, false);
+    send(&driver, found(1, &[]));
+    let ticket = driver.refresh();
+    barrier(&driver);
+    let before = driver.shared.word.load(Ordering::Acquire);
+    let wakes = counted_wakes(&driver);
+    send(&driver, found(last_read_id(&submits), &[]));
+    assert_eq!(
+        driver.shared.word.load(Ordering::Acquire),
+        before,
+        "the word did not change"
+    );
+    assert_eq!(served(&driver), (ticket, LastRead::Answered));
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn a_read_with_no_ticket_waiting_and_the_same_answer_wakes_nobody() {
+    let (driver, submits) = driver_with(NEVER, false);
+    send(&driver, found(1, &[]));
+    // A reported change asks a read; no refresh was called.
+    send(&driver, Event::Observed);
+    let read = last_read_id(&submits);
+    assert_eq!(read, 2);
+    let wakes = counted_wakes(&driver);
+    send(&driver, found(read, &[]));
+    assert_eq!(wakes.load(Ordering::Relaxed), 0);
+    assert_eq!(served(&driver), (RefreshTicket::new(0), LastRead::Answered));
+}
+
+#[test]
+fn an_activation_that_ends_does_not_serve_a_ticket_waiting_for_a_read() {
+    let (driver, submits) = driver_with(NEVER, false);
+    send(&driver, found(1, &[]));
+    let first = driver.refresh();
+    barrier(&driver);
+    let alive = last_read_id(&submits);
+    driver.request();
+    barrier(&driver);
+    let activation = lock(&submits).last().map_or(0, |&(_, id)| id);
+    let second = driver.refresh();
+    barrier(&driver);
+    send(&driver, completed(activation));
+    assert!(
+        served(&driver).0 < first,
+        "an activation's end serves nothing"
+    );
+    send(&driver, found(alive, &[]));
+    assert_eq!(served(&driver).0, first);
+    assert!(
+        served(&driver).0 < second,
+        "that read was alive at the call"
+    );
+    let after = last_read_id(&submits);
+    assert!(after > alive);
+    send(&driver, found(after, &[]));
+    assert_eq!(served(&driver), (second, LastRead::Answered));
+}
+
+#[test]
+fn outside_an_installed_bundle_a_ticket_is_served_at_once_with_nothing_read() {
+    let (system, submits) = fake(false);
+    let driver = Driver::new(system, NEVER, not_installed);
+    barrier(&driver);
+    let ticket = driver.refresh();
+    barrier(&driver);
+    assert_eq!(served(&driver), (ticket, LastRead::NothingRead));
+    assert!(lock(&submits).is_empty());
+}
+
+#[test]
+fn a_panicking_bundle_check_serves_tickets_as_failed() {
+    fn panicking_here() -> Here {
+        panic!("a bundle check that panics");
+    }
+    let (system, submits) = fake(false);
+    let driver = Driver::new(system, NEVER, panicking_here);
+    barrier(&driver);
+    assert_eq!(served(&driver).1, LastRead::Failed, "from the start");
+    let ticket = driver.refresh();
+    barrier(&driver);
+    assert_eq!(served(&driver), (ticket, LastRead::Failed));
+    assert!(lock(&submits).is_empty());
+}
+
+#[test]
+fn tickets_are_not_served_after_a_panic() {
+    // Read 1 goes through; read 2, the refresh's, panics in its submit.
+    let driver = Driver::new(Panicking::new(2), NEVER, installed);
+    barrier(&driver);
+    send(&driver, found(1, &[]));
+    let before = driver.refresh();
+    barrier(&driver);
+    assert!(driver.shared.broken.load(Ordering::Acquire));
+    let after = driver.refresh();
+    barrier(&driver);
+    send(&driver, Event::Timer(Timer::ReadBound(2)));
+    send(&driver, Event::Listed(true));
+    let (served, _) = served(&driver);
+    assert!(served < before && served < after, "{served:?}");
+}
+
+#[test]
+fn one_read_serves_two_tickets_taken_before_it_went_out() {
+    let (driver, submits) = driver_with(NEVER, false);
+    send(&driver, found(1, &[]));
+    let release = hold_queue(&driver);
+    driver.refresh();
+    let second = driver.refresh();
+    release.send(()).unwrap();
+    barrier(&driver);
+    assert_eq!(last_read_id(&submits), 2);
+    send(&driver, found(2, &[]));
+    assert_eq!(served(&driver), (second, LastRead::Answered));
+    // The second `Refresh` step met read 2 alive and asked one more after
+    // it: exactly one more read goes out when read 2 ends, and no other.
+    assert_eq!(
+        *lock(&submits),
+        [(Kind::Read, 1), (Kind::Read, 2), (Kind::Read, 3)]
+    );
+    send(&driver, found(3, &[]));
+    assert_eq!(lock(&submits).len(), 3);
+    assert_eq!(served(&driver), (second, LastRead::Answered));
+}
+
+#[test]
+fn a_ticket_taken_while_the_launch_read_is_submitted_is_served_by_the_read_after_it() {
+    let (driver, entered, release) = blocking(1, NEVER);
+    assert_eq!(
+        entered.recv_timeout(HOLD),
+        Ok(()),
+        "the launch read is at the system"
+    );
+    let ticket = driver.refresh();
+    release.send(()).unwrap();
+    barrier(&driver);
+    let (served_ticket, last_read) = served(&driver);
+    assert_eq!(last_read, LastRead::NothingRead);
+    assert!(served_ticket < ticket, "the launch read is in flight");
+    send(&driver, found(1, &[]));
+    assert!(
+        served(&driver).0 < ticket,
+        "the launch read went out before the call"
+    );
+    send(&driver, found(2, &[]));
+    assert_eq!(served(&driver), (ticket, LastRead::Answered));
+}
+
+#[test]
+fn a_failed_read_after_an_answer_and_the_answer_after_it_each_wake() {
+    let (driver, _) = driver_with(NEVER, false);
+    send(&driver, found(1, &[]));
+    let state = driver.state();
+    let wakes = counted_wakes(&driver);
+    // A reported change asks read 2; no ticket is taken. The step changes
+    // nothing published (its burst timers never fire here).
+    send(&driver, Event::Observed);
+    assert_eq!(wakes.load(Ordering::Relaxed), 0);
+    send(&driver, failed(2, 1));
+    // 1: only `last_read` changed (Answered to Failed). The failure arms a
+    // retry, which publishes nothing; the entries read before are kept, so
+    // the state stays; one failure is below the three that say unreadable.
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    assert_eq!(driver.state(), state);
+    assert_eq!(served(&driver).1, LastRead::Failed);
+    send(&driver, Event::Observed);
+    send(&driver, found(3, &[]));
+    // 2: only `last_read` changed back (Failed to Answered), with the same
+    // entries as before the failure.
+    assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    assert_eq!(driver.state(), state);
+    assert_eq!(served(&driver).1, LastRead::Answered);
+}
+
 const COMPLETED: &str = "the activation request ended: completed";
 const AFTER_RESTART: &str = "the activation request ended: it completes after a restart";
 const NEEDS_APPROVAL: &str = "the activation request needs the user's approval";
@@ -4622,6 +5014,8 @@ fn the_snapshot_word_round_trips_replacing() {
                     replacing,
                     listed_stays: false,
                     requests_at_rest: false,
+                    refresh_served: RefreshTicket::new(0),
+                    last_read: LastRead::NothingRead,
                 };
                 assert_eq!(unpack(pack(snapshot)), snapshot);
             }
@@ -4635,6 +5029,8 @@ fn the_snapshot_word_round_trips_replacing() {
         replacing: true,
         listed_stays: false,
         requests_at_rest: false,
+        refresh_served: RefreshTicket::new(0),
+        last_read: LastRead::NothingRead,
     };
     assert_eq!(pack(only), 1 << 12);
 }
@@ -4656,6 +5052,8 @@ fn the_snapshot_word_round_trips_listed_stays() {
                         replacing,
                         listed_stays,
                         requests_at_rest: false,
+                        refresh_served: RefreshTicket::new(0),
+                        last_read: LastRead::NothingRead,
                     };
                     assert_eq!(unpack(pack(snapshot)), snapshot);
                 }
@@ -4670,6 +5068,8 @@ fn the_snapshot_word_round_trips_listed_stays() {
         replacing: false,
         listed_stays: true,
         requests_at_rest: false,
+        refresh_served: RefreshTicket::new(0),
+        last_read: LastRead::NothingRead,
     };
     assert_eq!(pack(only), 1 << 13);
 }
@@ -4692,6 +5092,8 @@ fn the_snapshot_word_round_trips_requests_at_rest() {
                             replacing,
                             listed_stays,
                             requests_at_rest,
+                            refresh_served: RefreshTicket::new(0),
+                            last_read: LastRead::NothingRead,
                         };
                         assert_eq!(unpack(pack(snapshot)), snapshot);
                     }
@@ -4707,8 +5109,68 @@ fn the_snapshot_word_round_trips_requests_at_rest() {
         replacing: false,
         listed_stays: false,
         requests_at_rest: true,
+        refresh_served: RefreshTicket::new(0),
+        last_read: LastRead::NothingRead,
     };
     assert_eq!(pack(only), 1 << 14);
+}
+
+#[test]
+fn the_snapshot_word_round_trips_last_read() {
+    let flags = [false, true];
+    let outcomes = [LastRead::NothingRead, LastRead::Answered, LastRead::Failed];
+    for last_read in outcomes {
+        for requests_at_rest in flags {
+            for listed_stays in flags {
+                for replacing in flags {
+                    for listed in [None, Some(false), Some(true)] {
+                        for (in_place, may_open) in
+                            [(false, false), (true, false), (false, true), (true, true)]
+                        {
+                            let snapshot = SetupSnapshot {
+                                state: DriverSetup::Finding,
+                                listed,
+                                in_place,
+                                may_open,
+                                replacing,
+                                listed_stays,
+                                requests_at_rest,
+                                refresh_served: RefreshTicket::new(0),
+                                last_read,
+                            };
+                            assert_eq!(unpack(pack(snapshot)), snapshot);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let only = |last_read| SetupSnapshot {
+        state: DriverSetup::NotApplicable,
+        listed: None,
+        in_place: false,
+        may_open: false,
+        replacing: false,
+        listed_stays: false,
+        requests_at_rest: false,
+        refresh_served: RefreshTicket::new(0),
+        last_read,
+    };
+    assert_eq!(pack(only(LastRead::NothingRead)), 0);
+    assert_eq!(pack(only(LastRead::Answered)), 1 << 15);
+    assert_eq!(pack(only(LastRead::Failed)), 1 << 16);
+    assert_eq!(
+        unpack(1 << 15 | 1 << 16).last_read,
+        LastRead::Failed,
+        "the value that begins nothing"
+    );
+    // The served ticket is beside the word, not in it.
+    let served = SetupSnapshot {
+        refresh_served: RefreshTicket::new(7),
+        ..only(LastRead::Answered)
+    };
+    assert_eq!(pack(served), 1 << 15);
+    assert_eq!(unpack(pack(served)).refresh_served, RefreshTicket::new(0));
 }
 
 #[test]
@@ -6419,12 +6881,14 @@ fn feed(pool: &mut Vec<Event>, effects: &[Effect]) {
                 let finishes = [Finish::Completed, Finish::AfterReboot, Finish::Unknown(1)];
                 pool.extend(finishes.map(|result| Event::Finished { id, result }));
             }
-            Effect::Release(_) | Effect::LaunchEnded | Effect::Observe => {}
+            Effect::Release(_) | Effect::LaunchEnded | Effect::Observe | Effect::NothingToRead => {}
         }
     }
 }
 
-/// The walks' own record of "requests at rest", kept only from the events
+/// The walks' own record of "requests at rest" and of how the last read
+/// ended (the alive read's id from `Effect::SubmitRead`, its end from the
+/// events that end it), kept only from the events
 /// stepped and the effects each step returned, never from the machine's
 /// fields.
 #[derive(Default)]
@@ -6437,11 +6901,28 @@ struct RestRecord {
     answered: bool,
     /// Activations given up at their cap, until their last answer.
     capped: Vec<u64>,
+    /// The read submitted last, until an event ends it.
+    read: Option<u64>,
+    /// How the last read that ended ended; `None` before any has.
+    ended: Option<LastRead>,
 }
 
 impl RestRecord {
     /// Takes in one step: its event, then the effects it returned.
     fn take(&mut self, event: &Event, effects: &[Effect]) {
+        let read_end = match *event {
+            Event::Found { id, .. } => Some((id, LastRead::Answered)),
+            Event::Failed { id, .. }
+            | Event::NotSubmitted { id }
+            | Event::Timer(Timer::ReadBound(id)) => Some((id, LastRead::Failed)),
+            _ => None,
+        };
+        if let Some((id, how)) = read_end
+            && self.read == Some(id)
+        {
+            self.read = None;
+            self.ended = Some(how);
+        }
         match *event {
             Event::NeedsApproval { id } | Event::ReplacementCancelled { id }
                 if self.alive == Some(id) =>
@@ -6469,6 +6950,7 @@ impl RestRecord {
                     self.alive = Some(id);
                     self.answered = false;
                 }
+                Effect::SubmitRead(id) => self.read = Some(id),
                 _ => {}
             }
         }
@@ -6478,18 +6960,28 @@ impl RestRecord {
         self.launch_ended && self.alive.is_none() && self.capped.is_empty()
     }
 
-    /// Takes in one step and checks the machine's fact against the record.
+    fn last_read(&self) -> LastRead {
+        self.ended.unwrap_or(LastRead::NothingRead)
+    }
+
+    /// Takes in one step and checks the machine's facts against the record.
     fn check(&mut self, machine: &Machine, event: &Event, effects: &[Effect], history: &[Event]) {
         self.take(event, effects);
         assert_eq!(rests(machine), self.at_rest(), "{history:?}");
+        assert_eq!(
+            machine.snapshot().last_read,
+            self.last_read(),
+            "{history:?}"
+        );
     }
 }
 
 /// One walk from the builder `start`: each pick takes an event from the
 /// pool, from its last 12 entries when the pick's flag is set (so the
 /// answers and timers the last steps made are often taken soon), else from
-/// all of it. After every step, "requests at rest" is what `RestRecord`
-/// says, the record having first taken in the builder's steps.
+/// all of it. After every step, "requests at rest" and the last read are
+/// what `RestRecord` says, the record having first taken in the builder's
+/// steps.
 fn walk(start: usize, picks: &[(bool, proptest::sample::Index)]) {
     type Start = (fn() -> Vec<Event>, fn() -> Built);
     let builders: [Start; 5] = [
@@ -6512,6 +7004,11 @@ fn walk(start: usize, picks: &[(bool, proptest::sample::Index)]) {
         record.take(event, effects);
     }
     assert_eq!(rests(&machine), record.at_rest(), "after the builder");
+    assert_eq!(
+        machine.snapshot().last_read,
+        record.last_read(),
+        "after the builder"
+    );
     let mut pool = vec![
         Event::Request,
         Event::Refresh,
@@ -6715,14 +7212,15 @@ fn feed_stays(pool: &mut Vec<Event>, effects: &[Effect]) {
                 pool.extend([failed(id, 1), Event::NotSubmitted { id }]);
             }
             Effect::SubmitActivation(_) | Effect::After(..) => feed(pool, &[*effect]),
-            Effect::Release(_) | Effect::LaunchEnded | Effect::Observe => {}
+            Effect::Release(_) | Effect::LaunchEnded | Effect::Observe | Effect::NothingToRead => {}
         }
     }
 }
 
 /// A walk from `Start` (installed, our versions known) over `picks` as
 /// `walk` takes them; whether the fact was true after some step. After
-/// every step, "requests at rest" is also checked against `RestRecord`.
+/// every step, "requests at rest" and the last read are also checked
+/// against `RestRecord`.
 fn walk_stays(picks: &[(bool, proptest::sample::Index)]) -> bool {
     let mut machine = Machine::new(Bounds::PRODUCT);
     let mut record = StaysRecord::default();
@@ -6934,7 +7432,7 @@ impl Run {
                 self.armed.push((self.now, timer, self.now + delay));
                 self.at(self.now + delay, Event::Timer(timer));
             }
-            Effect::Release(_) | Effect::LaunchEnded | Effect::Observe => {}
+            Effect::Release(_) | Effect::LaunchEnded | Effect::Observe | Effect::NothingToRead => {}
         }
     }
 

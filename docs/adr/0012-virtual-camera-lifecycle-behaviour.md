@@ -850,8 +850,10 @@ The wording is to be reviewed by the maintainer.
 - **What the driver publishes.** One snapshot, read by one atomic load:
   the state, "listed", "in place", `may_open`, `replacing`,
   `listed_stays` (added on 2026-12-17; its meaning is the item after
-  this one) and `requests_at_rest` (added the same day; the item after
-  that, which also says where its reading takes a second load). A new
+  this one), `requests_at_rest` (added the same day; the item after
+  that, which also says where its reading takes a second load), and
+  `refresh_served` and `last_read` (added on 2026-12-18; the item after
+  that one; with them a reading takes three loads). A new
   state, `Finding`:
   the extension came into place in this process after its launch step
   ended and before the process looked at the devices; it leaves for
@@ -958,6 +960,60 @@ The wording is to be reviewed by the maintainer.
   started again. Not measured: what an exit does to a pending request
   (the sources disagree), and how often a real Mac meets these cases:
   rows of the update rehearsal (`docs/release.md`).
+- **A read the caller caused, and how it ended (added 2026-12-18, for the
+  install of ADR-0029, which reads the extension again before it seals).**
+  `DriverSetupHandle::refresh` returns a `RefreshTicket` (it returned
+  nothing): it asks for a read of the extension's state and returns the
+  call's ticket; if a read is in flight, one more is submitted when it has
+  ended (until now such a call was dropped). A caller that acts on the
+  answer waits, at most `FRESH_READ_WITHIN` from the call and looking at the
+  snapshot at least once, until `refresh_served` is at least its ticket, and
+  then reads `last_read` and the facts from that same snapshot; not served
+  in that time: the driver is held up or broken, and nothing may be
+  concluded. `RefreshTicket` is `Copy` and only compares; it has no
+  `Default` and no public constructor, so a ticket comes only from `refresh`
+  (it is not `#[must_use]`: callers that only want a read soon ignore it).
+  `SetupSnapshot::refresh_served`: every call of `refresh` up to this ticket
+  has been served: a read of the extension's state that was submitted after
+  the call has ended, however it ended, or there is nothing to read here; a
+  snapshot that shows a ticket served carries facts no older than the
+  publication of the read that served it; on macOS it stops rising once the
+  driver is broken by a panic; where there is no camera extension every
+  ticket is served from the start. `SetupSnapshot::last_read` is `LastRead`:
+  `NothingRead` (no read has ended: none was submitted, where there is no
+  camera extension or Garim does not run from an installed bundle, or the
+  first has not ended yet), `Answered` (the snapshot's facts are from that
+  answer or a later one) or `Failed` (failed, not submitted or out of its
+  bound; also when the bundle could not be checked at start; the facts are
+  older than the read). `FRESH_READ_WITHIN` is 11 s on macOS (twice the
+  read's bound of 5 s, for a read in flight and the one after it, and one
+  second of margin as the launch step's limit has) and zero elsewhere.
+  Decided, with what was read: a TICKET, over two published counts (the
+  caller must keep a two-step protocol and two numbers are published for
+  one), a stamp with a freshness window (a clock in a machine that reads
+  none; it answers "recent", not "after my call"), a completion per call
+  (the end apart from the snapshot) and one bit "no call is unserved" (it
+  starves with two callers): the shape of Kubernetes' `generation` and
+  `status.observedGeneration`. A failed read serves its ticket, as
+  DuckDuckGo's request resumes its caller with a failure as with a success
+  (`SystemExtensionManager.swift` l.326-342, l.361-362 at 517a4c66); a
+  caller that ACTS begins nothing on `Failed` (a failure is not evidence;
+  the three-failure rule that keeps the last state is a rule for what is
+  shown). The outcome has three values because two would stop every install
+  where nothing is read. A refresh that meets a read in flight asks one more
+  after it, as client-go's work queue marks an item re-added while it is
+  processed and queues it again (v0.30.0, `util/workqueue/queue.go`
+  l.124-127, l.219-221). The served ticket lives beside the published word,
+  stored after it and loaded before it, so a snapshot that shows a ticket
+  served never carries older facts. After a panic `refresh_served` stops, so
+  the one rule "not served within the bound: begin nothing" covers a broken
+  driver; in sleep both clocks stand still (read at the macOS SDK's
+  `dispatch/time.h`, whose default clock is based on `mach_absolute_time()`,
+  and at std's source, `CLOCK_UPTIME_RAW`; that the binding's "now" is that
+  default clock was inferred, not read; the rule holds whichever way the
+  clocks run). More wakes, intended: a publication that changes only
+  `last_read` or only serves a ticket wakes (a single failed read used to be
+  invisible).
 - **The fold's rules for an approval.** `Finding` has its own bound in
   the driver, twice the settle (30 s; its ordinary longest is the settle
   path, about 25 s: the first look, the settle, and the confirming read

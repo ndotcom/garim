@@ -76,10 +76,44 @@ pub enum SetupFailure {
     StateUnreadable,
 }
 
+/// What one call of [`DriverSetupHandle::refresh`] returned. It only
+/// compares: a snapshot whose `refresh_served` is at least this ticket was
+/// published after a read of the extension's state, submitted after that
+/// call, had ended (or shows that there is nothing to read). A ticket comes
+/// only from `refresh`; a caller that has none yet holds
+/// `Option<RefreshTicket>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RefreshTicket(u64);
+
+impl RefreshTicket {
+    pub(crate) const fn new(count: u64) -> RefreshTicket {
+        RefreshTicket(count)
+    }
+}
+
+/// How the last read of the extension's state that ended in this process
+/// ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastRead {
+    /// No read has ended: none was submitted (there is no camera
+    /// extension, or Garim does not run from an installed bundle), or the
+    /// first has not ended yet.
+    NothingRead,
+    /// The system answered it: the snapshot's facts are from that answer
+    /// or a later one.
+    Answered,
+    /// It failed, could not be submitted or ran out of its bound; also
+    /// said when the bundle could not be checked at start. The snapshot's
+    /// facts are older than the read.
+    Failed,
+}
+
 /// The driver's facts as one published value, read at once, so a reader
 /// never pairs a state from one publication with a flag from another.
-/// `requests_at_rest` also takes in the calls of
-/// [`DriverSetupHandle::request`] not yet stepped, read beside that value.
+/// Besides that value, two things are read: the calls of
+/// [`DriverSetupHandle::request`] not yet stepped, which
+/// `requests_at_rest` takes in, and `refresh_served`, read before that
+/// value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetupSnapshot {
     /// As [`DriverSetupHandle::state`].
@@ -165,13 +199,25 @@ pub struct SetupSnapshot {
     /// an installed bundle, once the launch step has ended. The fake's
     /// value is whatever its setter last said.
     pub requests_at_rest: bool,
+    /// Every call of [`DriverSetupHandle::refresh`] up to this ticket has
+    /// been served: a read of the extension's state that was submitted
+    /// after the call has ended, however it ended (`last_read` says how the
+    /// last one did), or there is nothing to read here. A snapshot that
+    /// shows a ticket served carries facts no older than the publication of
+    /// the read that served it. On macOS it stops rising once the driver is
+    /// broken by a panic. Where there is no camera extension every ticket
+    /// is served from the start.
+    pub refresh_served: RefreshTicket,
+    /// See [`LastRead`]. Published with the other facts, in one value.
+    pub last_read: LastRead,
 }
 
 /// Asked for a repaint after a change of [`DriverSetupHandle::snapshot`]
 /// (other than one made by the clock alone, or by a call of
-/// [`DriverSetupHandle::request`] before the driver has stepped it). Runs on
-/// any thread with no lock of the handle held; it must only ask for a
-/// repaint.
+/// [`DriverSetupHandle::request`] before the driver has stepped it),
+/// including a publication that only serves a ticket of
+/// [`DriverSetupHandle::refresh`]. Runs on any thread with no lock of the
+/// handle held; it must only ask for a repaint.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// The process's one driver setup, from [`system_driver_setup`]. Cheap to
@@ -259,13 +305,15 @@ impl DriverSetupHandle {
     }
 
     /// The state, "camera listed", "in place" and "may open" of one
-    /// publication. Any thread; never blocks or prompts. On macOS two atomic
-    /// loads once `may_open` is `true` (the count of calls of
-    /// [`Self::request`] not yet stepped, then the published value); before
-    /// that a few more loads and a clock read, and, once the launch step's
-    /// limit has passed, the short lock of [`Self::launch_step_ended`].
-    /// Elsewhere a constant: `NotApplicable`, not listed, in place, may
-    /// open, not `listed_stays`, and its requests at rest.
+    /// publication. Any thread; never blocks or prompts. On macOS three
+    /// atomic loads once `may_open` is `true` (the count of calls of
+    /// [`Self::request`] not yet stepped, then the served ticket of
+    /// [`Self::refresh`], then the published value); before that a few more
+    /// loads and a clock read, and, once the launch step's limit has
+    /// passed, the short lock of [`Self::launch_step_ended`]. Elsewhere a
+    /// constant: `NotApplicable`, not listed, in place, may open, not
+    /// `listed_stays`, its requests at rest, every ticket served and
+    /// nothing read.
     pub fn snapshot(&self) -> SetupSnapshot {
         match *self.inner {
             #[cfg(not(target_os = "macos"))]
@@ -277,6 +325,8 @@ impl DriverSetupHandle {
                 replacing: false,
                 listed_stays: false,
                 requests_at_rest: true,
+                refresh_served: RefreshTicket::new(0),
+                last_read: LastRead::NothingRead,
             },
             #[cfg(target_os = "macos")]
             Inner::System(ref driver) => driver.snapshot(),
@@ -305,19 +355,27 @@ impl DriverSetupHandle {
         }
     }
 
-    /// A new read of the extension's state, bounded at 5 s. Never prompts and
-    /// never submits an activation; does nothing while a read is in flight,
-    /// outside an installed bundle, and where the step does not exist.
-    /// Meanwhile the value keeps its last state. The guide calls it while it
-    /// is shown.
-    pub fn refresh(&self) {
+    /// Asks for a read of the extension's state, bounded at 5 s, and returns
+    /// this call's ticket. If a read is in flight, one more is submitted
+    /// when it has ended. Never prompts and never submits an activation;
+    /// submits nothing outside an installed bundle and where the step does
+    /// not exist. Meanwhile the value keeps its last state. The guide calls
+    /// it while it is shown.
+    ///
+    /// A caller that acts on the answer waits, at most
+    /// [`FRESH_READ_WITHIN`] from the call and looking at the snapshot at
+    /// least once, until the snapshot's `refresh_served` is at least the
+    /// ticket, and then reads `last_read` and the facts from that same
+    /// snapshot. Not served in that time: the driver is held up or broken,
+    /// and nothing may be concluded.
+    pub fn refresh(&self) -> RefreshTicket {
         match *self.inner {
             #[cfg(not(target_os = "macos"))]
-            Inner::NotApplicable => {}
+            Inner::NotApplicable => RefreshTicket::new(0),
             #[cfg(target_os = "macos")]
             Inner::System(ref driver) => driver.refresh(),
             #[cfg(any(test, feature = "fake"))]
-            Inner::Fake(ref fake) => FakeState::count(&fake.refreshes),
+            Inner::Fake(ref fake) => fake.refresh(),
         }
     }
 
@@ -405,6 +463,20 @@ pub const LAUNCH_STEP_LIMIT: Duration = crate::macos::setup::LAUNCH_STEP_LIMIT;
 #[cfg(not(target_os = "macos"))]
 pub const LAUNCH_STEP_LIMIT: Duration = Duration::ZERO;
 
+/// The longest a ticket of [`DriverSetupHandle::refresh`] stays unserved
+/// while the driver's queue runs: a read in flight at the call may take its
+/// whole bound, and the one submitted after it its own; one second for the
+/// timers' own delay. Zero where there is no camera extension.
+#[cfg(target_os = "macos")]
+pub const FRESH_READ_WITHIN: Duration = crate::macos::setup::FRESH_READ_WITHIN;
+
+/// The longest a ticket of [`DriverSetupHandle::refresh`] stays unserved
+/// while the driver's queue runs: a read in flight at the call may take its
+/// whole bound, and the one submitted after it its own; one second for the
+/// timers' own delay. Zero where there is no camera extension.
+#[cfg(not(target_os = "macos"))]
+pub const FRESH_READ_WITHIN: Duration = Duration::ZERO;
+
 /// The longest the set-up takes to first say
 /// [`DriverSetup::ApprovedNotVisible`], counted from the answer of the
 /// reader watch's first look that says "not listed", when all of these
@@ -460,7 +532,9 @@ mod fake {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-    use super::{DriverSetup, DriverSetupHandle, Inner, SetupSnapshot, Wake};
+    use super::{
+        DriverSetup, DriverSetupHandle, Inner, LastRead, RefreshTicket, SetupSnapshot, Wake,
+    };
 
     /// The fake's state, behind the handle's `Arc`.
     pub(super) struct FakeState {
@@ -495,15 +569,22 @@ mod fake {
         pub(super) fn count(counter: &AtomicUsize) {
             counter.fetch_add(1, Ordering::Relaxed);
         }
+
+        /// Counts the call; its ticket is its count.
+        pub(super) fn refresh(&self) -> RefreshTicket {
+            let calls = self.refreshes.fetch_add(1, Ordering::Relaxed) + 1;
+            RefreshTicket::new(u64::try_from(calls).unwrap_or(u64::MAX))
+        }
     }
 
     /// A handle and its control, for tests. The fake does NOT model the
     /// launch-step limit: `launch_step_ended` answers only whether the test has
     /// ended the step. `wait_launch_step` never blocks and answers the same, so
     /// a step that never ends is modelled by it returning `false` at once.
-    /// Its snapshot starts `Unknown`, not listed, in place and may open, and
-    /// neither `listed_stays` nor `requests_at_rest`; the last four change
-    /// only through the control's setters.
+    /// Its snapshot starts `Unknown`, not listed, in place and may open,
+    /// neither `listed_stays` nor `requests_at_rest`, no ticket served and
+    /// nothing read; all but the state and "listed" change only through the
+    /// control's setters and [`FakeDriverSetup::serve_refreshes`].
     pub fn fake_driver_setup() -> (DriverSetupHandle, FakeDriverSetup) {
         let inner = Arc::new(Inner::Fake(FakeState {
             face: Mutex::new(Face {
@@ -515,6 +596,8 @@ mod fake {
                     replacing: false,
                     listed_stays: false,
                     requests_at_rest: false,
+                    refresh_served: RefreshTicket::new(0),
+                    last_read: LastRead::NothingRead,
                 },
                 ended: false,
                 wake: None,
@@ -596,6 +679,17 @@ mod fake {
             self.update(|snapshot| snapshot.requests_at_rest = requests_at_rest);
         }
 
+        /// Serves every `refresh` call made so far, with `last_read` as the
+        /// outcome; then wakes as [`Self::set`] does.
+        pub fn serve_refreshes(&self, last_read: LastRead) {
+            let calls = self.refreshes();
+            self.update(|snapshot| {
+                snapshot.refresh_served =
+                    RefreshTicket::new(u64::try_from(calls).unwrap_or(u64::MAX));
+                snapshot.last_read = last_read;
+            });
+        }
+
         fn update(&self, change: impl FnOnce(&mut SetupSnapshot)) {
             let Some(fake) = self.fake() else { return };
             let wake = {
@@ -646,7 +740,10 @@ mod tests {
     fn other_systems_answer_not_applicable_and_request_does_nothing() {
         let setup = system_driver_setup();
         setup.request();
-        setup.refresh();
+        let ticket = setup.refresh();
+        assert_eq!(ticket, RefreshTicket::new(0));
+        assert!(setup.snapshot().refresh_served >= ticket, "served at once");
+        assert_eq!(FRESH_READ_WITHIN, Duration::ZERO);
         assert_eq!(setup.state(), DriverSetup::NotApplicable);
         assert_eq!(setup.camera_listed(), None);
         assert!(setup.launch_step_ended());
@@ -668,6 +765,8 @@ mod tests {
                 replacing: false,
                 listed_stays: false,
                 requests_at_rest: true,
+                refresh_served: RefreshTicket::new(0),
+                last_read: LastRead::NothingRead,
             }
         );
     }
@@ -688,6 +787,8 @@ mod tests {
             replacing: false,
             listed_stays: false,
             requests_at_rest: false,
+            refresh_served: RefreshTicket::new(0),
+            last_read: LastRead::NothingRead,
         };
         assert_eq!(setup.snapshot(), start);
         control.set_in_place(false);
@@ -706,6 +807,8 @@ mod tests {
                 replacing: true,
                 listed_stays: true,
                 requests_at_rest: true,
+                refresh_served: RefreshTicket::new(0),
+                last_read: LastRead::NothingRead,
             }
         );
         assert_eq!(setup.state(), DriverSetup::Finding);
@@ -713,6 +816,36 @@ mod tests {
         assert_eq!(wakes.load(Ordering::Relaxed), 6);
         control.set_may_open(true);
         assert!(setup.snapshot().may_open);
+    }
+
+    #[test]
+    fn the_fake_issues_rising_tickets_and_serves_them_when_told() {
+        let (setup, control) = fake_driver_setup();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&wakes);
+        setup.set_wake(Arc::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+        }));
+        let first = setup.refresh();
+        let second = setup.refresh();
+        assert!(first > setup.snapshot().refresh_served);
+        assert!(second > first);
+        control.serve_refreshes(LastRead::Failed);
+        let snapshot = setup.snapshot();
+        assert_eq!(
+            (snapshot.refresh_served, snapshot.last_read),
+            (second, LastRead::Failed)
+        );
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        let third = setup.refresh();
+        assert!(setup.snapshot().refresh_served < third, "not served yet");
+        control.serve_refreshes(LastRead::Answered);
+        let snapshot = setup.snapshot();
+        assert_eq!(
+            (snapshot.refresh_served, snapshot.last_read),
+            (third, LastRead::Answered)
+        );
+        assert_eq!(control.refreshes(), 3);
     }
 
     #[cfg(not(target_os = "macos"))]
