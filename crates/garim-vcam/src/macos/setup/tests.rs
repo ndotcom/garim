@@ -3069,6 +3069,32 @@ fn a_launch_step_held_up_on_its_queue_ends_at_the_limit() {
     barrier(&within);
 }
 
+/// Before its launch step has ended, a driver publishes `Unknown`, never
+/// `NotApplicable`: readers take `NotApplicable` to mean this system has
+/// no camera extension, so nothing to wait for.
+#[test]
+fn a_driver_publishes_unknown_before_its_launch_step_has_ended() {
+    let held = lock(&HELD);
+    let (system, _) = fake(false);
+    let driver = Driver::new(system, NEVER, held_installed);
+    assert!(!driver.launch_step_ended(), "held, and within the limit");
+    assert_eq!(
+        driver.snapshot(),
+        SetupSnapshot {
+            state: DriverSetup::Unknown,
+            listed: None,
+            in_place: false,
+            may_open: false,
+            replacing: false,
+            listed_stays: false,
+        }
+    );
+    assert_eq!(driver.state(), DriverSetup::Unknown);
+    assert_eq!(driver.camera_listed(), None);
+    drop(held);
+    barrier(&driver);
+}
+
 // --- may open by the clock, and the observer --------------------------------
 
 #[test]
