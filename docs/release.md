@@ -354,14 +354,18 @@ first rehearsal.)
   first carries an unattended update (decided by the coordinator on
   2026-12-17; ADR-0029's amendment of that day; slice G9c2). Sitting at
   the Mac, not by remote control (a remote view drops frames), a person
-  watches a start with no window after an unattended update, five times
+  watches a start with no window after a REAL unattended update (so
+  this gate can be passed only once the slices that install exist),
+  five times
   with the system's "Reduce motion" off and five times with it on, and
   again on a Mac that is busy: nothing of Garim's appears on screen, not
   a frame, a shadow or a title bar for an instant, and the application
   in front keeps the front. Why a person and not an instrument: the
   start was measured on the development Mac on 2026-12-17 (twelve
   recorded starts with no pixel of Garim's; the front never taken in
-  twenty-four), but neither the window list nor the screen capture was
+  twenty-four; all of a scratch build held one or two seconds before
+  its window was made, not installed and not following a real update),
+  but neither the window list nor the screen capture was
   shown to see a Garim window that stands for less than about 0.3 s,
   which is where a flash would be. A flash seen at this look stops the
   release and goes back to the slice.

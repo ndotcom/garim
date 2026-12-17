@@ -1557,12 +1557,18 @@ for a forged word.
    is held until then (ADR-0012's fact is built on two).
 7. **The start with no window (added with slice G9c2).** From that
    slice a start whose marker says it follows an unattended update, or
-   is that start's successor, opens no window: the window is made
-   clear and hidden where it is created, with its animation off, and is
-   shown only by item 2. So the preface's "every product start opens
+   is that start's successor, opens no window on macOS, where the
+   menu-bar item is there to reach Garim by: the window is made clear
+   and hidden where it is created, with its animation off, and is shown
+   only by item 2 or when the user opens it (item 3). Elsewhere, or
+   with no tray, the window opens as in any start, with one log line
+   (a silent word is produced on macOS only; a forged one elsewhere
+   gives an ordinary window). So the preface's "every product start opens
    its window shown" holds only until that slice. Measured on the
    development Mac on 2026-12-17: twelve recorded starts with no pixel
-   of Garim's on screen, the front never taken; neither instrument was
+   of Garim's on screen, the front never taken; they were starts of a
+   scratch build held one or two seconds before its window was made,
+   not installed and not following a real update; neither instrument was
    shown to see a Garim window standing for less than about 0.3 s, and
    whether hiding alone, without making the window clear, would do was
    not measured. A person's look at the real screen is therefore a gate
