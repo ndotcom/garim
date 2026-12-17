@@ -1537,7 +1537,7 @@ mod tests {
 
     #[test]
     fn the_smoothstep_is_exact_at_its_bounds() {
-        let state = [
+        let probabilities = [
             f32::NEG_INFINITY,
             -1.0,
             0.0,
@@ -1552,7 +1552,7 @@ mod tests {
         ];
         let mut alpha = [9_u8; 11];
         matte_alpha(
-            &state,
+            &probabilities,
             &mut alpha,
             smoothstep_bounds(SegmenterKind::Landscape),
         );
