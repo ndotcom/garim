@@ -1661,6 +1661,36 @@ pressed install only.
   window" in its sense. While a press is pending or the install is
   sealed, the Version screen says that leaving it stops the
   installation. After the hand-over nothing ends it.
+- **One press fetches and then installs, while the user is on the
+  screen** (the coordinator's decision of 2026-12-17, on the UI lane's
+  amendment of its plan). The ten points say that a press "downloads,
+  verifies and installs as a pressed install, with no third press when
+  the conditions hold". That is read so: a pressed download that ends
+  "ready" goes on to install by itself only if, in the pass that reads
+  its end, the window is visible, has the keyboard focus and shows the
+  Version screen, and no wake (or jump of the clock) was seen since the
+  press and no restart is launching; and this going-on is dropped if
+  the window is hidden or loses the focus before the install begins.
+  Otherwise, and when a condition of the install does not hold (a
+  reader counted, the extension not known to be on), the file rests at
+  ready with its button, and a press installs it. From the moment the
+  install is sealed it is a pressed install like any other: leaving the
+  Version screen or opening the window ends it; hiding the window or
+  turning to another application does not. Precedents (read at source
+  by the UI lane, 2026-12-17; they disagree, and none does this): the
+  two that have a window ask again when a user-started download ends
+  and wait for the press: Sparkle's status window ("Ready to Install",
+  the button "Install and Relaunch"; `SPUStandardUserDriver.m`) and
+  Firefox's About dialog ("Restart to update";
+  `aboutDialog-appUpdater.js:285-302`). Squirrel.Mac and
+  electron-updater have no window and install after the app has quit;
+  Tauri's `download_and_install` runs to the end with no question. No
+  project read uses the state of a window in place of a press: Garim
+  does so only for the instant described, and otherwise does what
+  Sparkle and Firefox do. Stated limits: the rule knows that the window
+  is in use, not that a person is at the Mac; a locked session is not
+  known on macOS; after the seal, turning to another application stops
+  nothing and the new version's window comes up in front.
 - **The launch wait's starting value** is the restart's own launch
   deadline, 5 seconds, until the rehearsal row that R6 names (the
   measured first launch of a new notarised bundle) decides it.

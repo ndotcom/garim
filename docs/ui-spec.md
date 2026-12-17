@@ -1643,7 +1643,13 @@ fixed value as the camera select's guard in 7.)
     camera, "… 카메라를 쓰는 앱이 있어서 지금은 설치할 수 없어요.".
     Until the unattended slice, ready has its button and the line "…
     지금 설치를 누르면 설치해요" whatever the switch says: nothing else
-    would install it. The "an app is using the camera" line is shown
+    would install it. A pressed download that ends goes on to install
+    by itself, with no further press, only while the window is visible
+    and focused on the Version screen at the download's end, with no
+    wake since the press; otherwise, and when a condition of the
+    install does not hold, the file rests at ready with its button
+    (ADR-0029's third amendment of 2026-12-17, with its three stated
+    limits). The "an app is using the camera" line is shown
     when an app is using the camera at a press or while the install is
     sealed; it stays through a reader count that is unknown for a
     moment and goes back to ready at the first known zero.
@@ -1652,8 +1658,8 @@ fixed value as the camera select's guard in 7.)
     is sealed the screen carries one more sentence (a draft string, on
     the maintainer's wording list): "이 화면을 벗어나면 설치를 멈춰요."
     ("Leaving this screen stops the installation."); it is not shown
-    while Garim only clears up after a postponement, nor in any other
-    state. Leaving the screen before the hand-over ends the install,
+    while a version is fetched, while Garim only clears up after a
+    postponement, nor in any other state. Leaving the screen before the hand-over ends the install,
     and the screen later shows ready again or what the clearing-up
     reported.
   - Not installed: "설치하지 못했어요: <x.y.z>. 가림을 다시 시작하면
