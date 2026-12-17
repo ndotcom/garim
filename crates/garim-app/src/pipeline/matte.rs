@@ -1065,9 +1065,16 @@ pub mod measure {
         Ema { kept: f32, exponent: f32 },
         /// `none`: `s = p`.
         None,
-        /// `uncertain:r`: MediaPipe's `SegmentationSmoothingCalculator`,
-        /// `s = p + (s_prev - p) u(p) r`, per run (no time weighting).
+        /// `uncertain:r`: `s = p + (s_prev - p) u(p) r`, per run (no time
+        /// weighting), with `u = 1 - (1 - H)^2`: NOT what MediaPipe's code
+        /// runs (its polynomial is `H^2`); kept to repeat the first
+        /// measurement.
         Uncertain(f32),
+        /// `entropy2:r`: `s = p + (s_prev - p) k`, `k = (H(p)^2 r)^(dt / T)`,
+        /// H the binary entropy in bits of p clamped to [0, 1] (MediaPipe's
+        /// `SegmentationSmoothingCalculator` computes `H^2` by a
+        /// polynomial; here it is computed directly).
+        Entropy2(f32),
     }
 
     /// The rule and the smoothstep's bounds of this process.
@@ -1102,6 +1109,10 @@ pub mod measure {
                 Ok(ratio) if (0.0..=1.0).contains(&ratio) => Rule::Uncertain(ratio),
                 _ => TODAY.rule,
             },
+            Some(("entropy2", r)) => match r.parse::<f32>() {
+                Ok(ratio) if (0.0..=1.0).contains(&ratio) => Rule::Entropy2(ratio),
+                _ => TODAY.rule,
+            },
             _ => TODAY.rule,
         };
         let bounds = bounds
@@ -1134,6 +1145,31 @@ pub mod measure {
         }
         let entropy = -(p * p.ln() + (1.0 - p) * (1.0 - p).ln()) / std::f32::consts::LN_2;
         (1.0 - (1.0 - entropy) * (1.0 - entropy)).clamp(0.0, 1.0)
+    }
+
+    /// p clamped to [0, 1]; NaN reads as 0 (background), so the state
+    /// stays in [0, 1].
+    pub fn clamped(p: f32) -> f32 {
+        if p.is_nan() { 0.0 } else { p.clamp(0.0, 1.0) }
+    }
+
+    /// `H(p)^2`, H the binary entropy in bits of `clamped(p)`: 1 at 0.5,
+    /// exactly 0 at 0 and 1.
+    pub fn entropy_squared(p: f32) -> f32 {
+        let p = clamped(p);
+        if p <= 0.0 || p >= 1.0 {
+            return 0.0;
+        }
+        let entropy = -(p * p.log2() + (1.0 - p) * (1.0 - p).log2());
+        entropy * entropy
+    }
+
+    /// One `entropy2:r` step of one value over `periods` periods of
+    /// 1/30 s: `s = p + (s_prev - p) (H(p)^2 r)^periods`, p clamped.
+    pub fn entropy2_step(p: f32, previous: f32, ratio: f32, periods: f32) -> f32 {
+        let p = clamped(p);
+        let kept = (entropy_squared(p) * ratio).powf(periods);
+        p + (previous - p) * kept
     }
 
     /// One matte step, as the hook sees it.
@@ -1185,6 +1221,14 @@ fn smooth_measured(
     let pairs = state.iter_mut().zip(probabilities);
     match (step, rule) {
         (Smoothing::Unchanged, _) => return false,
+        (Smoothing::Reset, measure::Rule::Entropy2(_)) => {
+            pairs.for_each(|(s, &p)| *s = measure::clamped(p));
+        }
+        (Smoothing::Blend(kept), measure::Rule::Entropy2(ratio)) => {
+            // Today's kept share is 0.75^(dt / T): the periods dt / T.
+            let periods = kept.ln() / 0.75f32.ln();
+            pairs.for_each(|(s, &p)| *s = measure::entropy2_step(p, *s, ratio, periods));
+        }
         (Smoothing::Reset, _) | (_, measure::Rule::None) => pairs.for_each(|(s, &p)| *s = p),
         (Smoothing::Blend(kept), measure::Rule::Ema { exponent, .. }) => {
             let kept = kept.powf(exponent);

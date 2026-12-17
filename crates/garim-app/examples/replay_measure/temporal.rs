@@ -180,6 +180,11 @@ pub(crate) fn finish() -> String {
 /// The worker's state between steps.
 struct State {
     previous: Option<(SegmenterKind, Vec<f32>, Vec<u8>)>,
+    /// The raw p of the step before `previous` (for one-step holes).
+    before: Option<(SegmenterKind, Vec<f32>)>,
+    previous_seq: u64,
+    /// `previous` was not a reset, so it continues from `before`.
+    previous_continues: bool,
     shadow: Vec<f32>,
     shadow_alpha: Vec<u8>,
     inside: Vec<f32>,
@@ -190,6 +195,9 @@ struct State {
 fn worker(work: &Receiver<Work>, free: &SyncSender<Box<Copied>>) {
     let mut state = State {
         previous: None,
+        before: None,
+        previous_seq: 0,
+        previous_continues: false,
         shadow: vec![0.0; SEGMENT_MAX_LEN],
         shadow_alpha: vec![0; SEGMENT_MAX_LEN],
         inside: vec![0.0; SEGMENT_MAX_LEN],
@@ -197,7 +205,9 @@ fn worker(work: &Receiver<Work>, free: &SyncSender<Box<Copied>>) {
         lines: String::from(
             "# temporal m columns: seq time_us kind reset motion trail late rest_n \
              rest_dalpha_sum rest_cross holes took_us shadow_diff shown_over_person_720p \
-             old_place_covered_720p\n",
+             old_place_covered_720p\n\
+             # temporal o columns (the step before the next): seq one_step_holes_720p \
+             one_step_specks_720p\n",
         ),
     };
     while let Ok(item) = work.recv() {
@@ -298,21 +308,59 @@ fn measure_step(state: &mut State, c: &Copied) {
          {old_place_covered:.0}\n",
         c.sequence, c.time_us, c.took_us
     ));
-    let (prev_p, prev_a) = match state.previous.take() {
-        Some((_, mut prev_p, mut prev_a)) => {
-            prev_p.clear();
-            prev_a.clear();
-            (prev_p, prev_a)
+    one_step_lines(state, c, p, scale);
+    // Rotate: the previous step's p becomes the one before it.
+    let (mut prev_p, mut prev_a) = match state.previous.take() {
+        Some((kind, old_p, mut old_a)) => {
+            let spare = match state.before.replace((kind, old_p)) {
+                Some((_, mut spare)) => {
+                    spare.clear();
+                    spare
+                }
+                None => Vec::with_capacity(SEGMENT_MAX_LEN),
+            };
+            old_a.clear();
+            (spare, old_a)
         }
         None => (
             Vec::with_capacity(SEGMENT_MAX_LEN),
             Vec::with_capacity(SEGMENT_MAX_LEN),
         ),
     };
-    let (mut prev_p, mut prev_a) = (prev_p, prev_a);
     prev_p.extend_from_slice(p);
     prev_a.extend_from_slice(alpha);
     state.previous = Some((c.kind, prev_p, prev_a));
+    state.previous_seq = c.sequence;
+    state.previous_continues = c.today.is_some();
+}
+
+/// One-step holes and specks of the PREVIOUS step n, now that step n + 1
+/// (`c`, raw `p`) is here, as an `o` line: alpha < 0.5 at n where raw p
+/// >= 0.5 at n - 1 and n + 1, and alpha >= 0.5 at n where raw p < 0.5 at
+/// both, in 1280x720 pixels. Only across three consecutive steps of one
+/// kind with no reset between them.
+fn one_step_lines(state: &mut State, c: &Copied, p: &[f32], scale: f64) {
+    let (Some((kind_n, _, alpha_n)), Some((kind_b, p_before))) = (&state.previous, &state.before)
+    else {
+        return;
+    };
+    if c.today.is_none() || !state.previous_continues || *kind_n != c.kind || *kind_b != c.kind {
+        return;
+    }
+    let (mut holes, mut specks) = (0u64, 0u64);
+    for ((&a, &before), &after) in alpha_n.iter().zip(p_before).zip(p) {
+        if before >= 0.5 && after >= 0.5 && a < 128 {
+            holes += 1;
+        } else if before < 0.5 && after < 0.5 && a >= 128 {
+            specks += 1;
+        }
+    }
+    state.lines.push_str(&format!(
+        "o\t{}\t{:.0}\t{:.0}\n",
+        state.previous_seq,
+        holes as f64 * scale,
+        specks as f64 * scale
+    ));
 }
 
 /// The product's `matte_alpha`, written again here.
@@ -441,8 +489,55 @@ mod tests {
         assert!(matte_measure::uncertainty(0.9) < matte_measure::uncertainty(0.7));
     }
 
+    use matte_measure::{entropy_squared as u, entropy2_step as step};
+
+    #[test]
+    fn the_squared_entropy_is_pinned_where_it_matters() {
+        // H(0.1) = 0.46900 bits, H(0.02) = 0.14144 bits.
+        assert!((u(0.5) - 1.0).abs() < 1e-6);
+        assert!((u(0.1) - 0.21996).abs() < 1e-4, "{}", u(0.1));
+        assert!((u(0.02) - 0.020005).abs() < 1e-5, "{}", u(0.02));
+        assert_eq!((u(0.0), u(1.0)), (0.0, 0.0));
+        // Told apart from the first measurement's 1 - (1 - H)^2 (0.72 at 0.1).
+        assert!((matte_measure::uncertainty(0.1) - 0.718).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_squared_entropy_is_symmetric() {
+        for p in [0.01f32, 0.1, 0.25, 0.4, 0.49] {
+            assert!((u(p) - u(1.0 - p)).abs() < 1e-5, "{p}");
+        }
+    }
+
+    #[test]
+    fn one_step_over_two_periods_is_two_steps_at_a_steady_p() {
+        for (p, s, r) in [(0.3f32, 0.9f32, 0.7f32), (0.6, 0.1, 0.9), (0.5, 0.0, 0.5)] {
+            let twice = step(p, step(p, s, r, 1.0), r, 1.0);
+            assert!((twice - step(p, s, r, 2.0)).abs() < 1e-6, "{p} {s} {r}");
+        }
+    }
+
+    #[test]
+    fn p_outside_the_unit_range_or_nan_keeps_the_state_in_it() {
+        // Clamped to 1 and 0: certain, so the state takes p; NaN reads as 0.
+        assert_eq!(step(1.2, 0.5, 0.9, 1.0), 1.0);
+        assert_eq!(step(-0.3, 0.5, 0.9, 1.0), 0.0);
+        assert_eq!(step(f32::NAN, 0.5, 0.9, 1.0), 0.0);
+        assert_eq!(u(f32::NAN), 0.0);
+        for p in [-1.0f32, 0.2, 0.5, 0.8, 2.0, f32::NAN] {
+            for previous in [0.0f32, 0.5, 1.0] {
+                let s = step(p, previous, 0.9, 1.0);
+                assert!((0.0..=1.0).contains(&s), "{p} {previous}: {s}");
+            }
+        }
+    }
+
     #[test]
     fn the_variables_parse_and_fall_back_to_today() {
+        assert_eq!(
+            matte_measure::parse(Some("entropy2:0.7"), None).rule,
+            matte_measure::Rule::Entropy2(0.7)
+        );
         let today = matte_measure::parse(None, None);
         assert_eq!(today.bounds, (0.10, 0.50));
         assert_eq!(
