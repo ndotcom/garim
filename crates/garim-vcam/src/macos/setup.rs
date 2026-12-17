@@ -856,7 +856,15 @@ impl Machine {
             may_open: self.opened,
             replacing: self.replacing(),
             listed_stays: self.listed_stays(),
+            requests_at_rest: self.quiet(),
         }
+    }
+
+    /// Nothing of this run is outstanding: the launch step has ended, no
+    /// activation is alive, and none given up at its cap is still without
+    /// its last answer.
+    fn quiet(&self) -> bool {
+        self.phase == Phase::Ended && self.request_alive.is_none() && self.outstanding.is_empty()
     }
 
     /// See `SetupSnapshot::listed_stays`. `qualified` carries the
@@ -907,10 +915,7 @@ impl Machine {
     /// changes only there, and a read the same step asks is submitted after
     /// the mark is taken.
     fn follow_quiet(&mut self) {
-        let quiet = self.phase == Phase::Ended
-            && self.request_alive.is_none()
-            && self.outstanding.is_empty();
-        let mark = match (quiet, self.quiet_mark) {
+        let mark = match (self.quiet(), self.quiet_mark) {
             (false, _) => None,
             (true, None) => Some(self.next_id),
             (true, kept) => kept,
@@ -1826,10 +1831,19 @@ pub(super) struct Shared {
     /// every fact of one publication in one load. Written on `queue` only,
     /// by `publish` and by `handle` after a caught panic.
     word: AtomicU32,
+    /// Calls of `Driver::request` whose step has not yet published. While
+    /// it is not zero the snapshot does not say the requests are at rest.
+    /// Raised by the caller of `request`, lowered on `queue` only, by the
+    /// block that call queued, after its step.
+    asked: AtomicU32,
     /// A step panicked: the driver can no longer say whether the extension
     /// is in place, so the camera system may open once the launch step has
     /// ended (`broken_after_launch`), and the word never again says the
-    /// listed camera stays.
+    /// listed camera stays, nor that its requests are at rest. A panic of
+    /// the wake that `request_stepped` calls does not set it: that wake
+    /// runs after the step has ended and published, so the machine and the
+    /// word are whole; `handle` cannot tell a panicking wake from a
+    /// panicking step, and so is broken by either.
     broken: AtomicBool,
     /// When the running `handle` began, in nanoseconds since `made` (at
     /// least 1); 0 while none runs. Known limit: it sees only `handle`, not
@@ -1967,6 +1981,7 @@ impl Driver {
             machine: Mutex::new(Machine::new(bounds)),
             in_flight: Mutex::new(Vec::new()),
             word: AtomicU32::new(pack(Machine::new(bounds).snapshot())),
+            asked: AtomicU32::new(0),
             broken: AtomicBool::new(false),
             busy_since: AtomicU64::new(0),
             clock_opened: AtomicBool::new(false),
@@ -2009,8 +2024,20 @@ impl Driver {
     /// passed without the step's own end, or one step has run longer than
     /// that limit. A clock exit is noticed only here, so it wakes nobody;
     /// once seen it is kept, so "may open" never goes back.
+    ///
+    /// "Requests at rest" is also false while a call of `request` has not
+    /// been stepped (`asked`). The count is loaded before the word, and no
+    /// other order is right: the count is lowered only after that call's
+    /// step has published, so a count of zero read here was either lowered
+    /// already, and the word loaded after it is at least that publication
+    /// (false if the step submitted), or not raised yet, and then the call
+    /// came after this snapshot began, which is a true answer for this
+    /// moment. Loaded the other way round, a reader could take a word from
+    /// before the step and a count from after it, and say "at rest" with
+    /// the request at the system.
     pub(crate) fn snapshot(&self) -> SetupSnapshot {
         let shared = &self.shared;
+        let asked = shared.asked.load(Ordering::Acquire);
         let mut snapshot = unpack(shared.word.load(Ordering::Acquire));
         if !snapshot.may_open {
             if !shared.clock_opened.load(Ordering::Acquire) && shared.clock_exit() {
@@ -2019,11 +2046,20 @@ impl Driver {
             snapshot.may_open =
                 shared.broken_after_launch() || shared.clock_opened.load(Ordering::Acquire);
         }
+        snapshot.requests_at_rest &= asked == 0;
         snapshot
     }
 
     pub(crate) fn request(&self) {
-        self.shared.post(Event::Request);
+        let shared = Arc::clone(&self.shared);
+        // Raised before the block is queued, so the block that lowers it
+        // runs after the raise, and from this call's return on no snapshot
+        // says "at rest" until the step has published.
+        self.shared.asked.fetch_add(1, Ordering::AcqRel);
+        self.shared.queue.exec_async(move || {
+            shared.handle(Event::Request);
+            shared.request_stepped();
+        });
     }
 
     pub(crate) fn refresh(&self) {
@@ -2092,22 +2128,24 @@ impl Shared {
             // `extern "C"` function), and the wake, a `System` or the
             // machine could panic. After a caught panic the driver is
             // broken: the word keeps its last stored facts, with "may open"
-            // set once the launch step has ended and "listed stays" cleared
-            // for the rest of the process; the machine keeps
-            // whatever the step left (its lock is taken through the
-            // poison), and the effects not yet carried out are dropped. A
-            // launch step that panicked is not ended here, since the
-            // system's answer may still be to come: the launch-step limit
-            // ends it for `Driver::launch_step_ended` and opens the gate
-            // (`clock_exit`), and the guide's value stays as it was.
+            // set once the launch step has ended and "listed stays" and
+            // "requests at rest" cleared for the rest of the process; the
+            // machine keeps whatever the step left (its lock is taken
+            // through the poison), and the effects not yet carried out are
+            // dropped. A launch step that panicked is not ended here, since
+            // the system's answer may still be to come: the launch-step
+            // limit ends it for `Driver::launch_step_ended` and opens the
+            // gate (`clock_exit`), and the guide's value stays as it was.
             if catch_unwind(AssertUnwindSafe(|| self.handle_unguarded(event))).is_err() {
                 tracing::error!("the setup driver's step panicked");
                 self.broken.store(true, Ordering::Release);
                 // The wake may panic again; it runs no machine code.
                 let _ = catch_unwind(AssertUnwindSafe(|| {
-                    // A broken driver cannot say the listed camera stays.
-                    let before = self.word.fetch_and(!LISTED_STAYS, Ordering::AcqRel);
-                    let mut changed = before & LISTED_STAYS != 0;
+                    // A broken driver cannot say the listed camera stays,
+                    // nor what of its requests is still in flight.
+                    let masked = LISTED_STAYS | REQUESTS_AT_REST;
+                    let before = self.word.fetch_and(!masked, Ordering::AcqRel);
+                    let mut changed = before & masked != 0;
                     if self.broken_after_launch() {
                         let before = self.word.fetch_or(MAY_OPEN, Ordering::AcqRel);
                         changed |= before & MAY_OPEN == 0;
@@ -2119,6 +2157,23 @@ impl Shared {
             }
         });
         self.busy_since.store(0, Ordering::Release);
+    }
+
+    /// Runs on `queue`, after the step of a `request` call has published.
+    /// The count is lowered only here, so an `Event::Request` stepped any
+    /// other way lowers nothing. If nothing is asked any more and the word
+    /// says "at rest", a reader may have seen `false` by the count alone: it
+    /// is woken. `handle` never unwinds, so every raise is lowered once the
+    /// queue reaches its block. A dispatch block may not unwind, and the
+    /// wake is the app's code; its panic does not break the driver (see
+    /// `broken`).
+    fn request_stepped(&self) {
+        if self.asked.fetch_sub(1, Ordering::AcqRel) == 1
+            && self.word.load(Ordering::Acquire) & REQUESTS_AT_REST != 0
+            && catch_unwind(AssertUnwindSafe(|| self.call_wake())).is_err()
+        {
+            tracing::error!("the wake after a stepped request panicked");
+        }
     }
 
     /// A step panicked and the launch step has ended by its own flag: only
@@ -2230,10 +2285,10 @@ impl Shared {
             word |= MAY_OPEN;
         }
         // From a caught panic on, during the launch step too: the machine
-        // keeps whatever the panicking step left, so its fact is not
-        // trusted for the rest of the process.
+        // keeps whatever the panicking step left, so neither of these two
+        // facts is trusted for the rest of the process.
         if self.broken.load(Ordering::Acquire) {
-            word &= !LISTED_STAYS;
+            word &= !(LISTED_STAYS | REQUESTS_AT_REST);
         }
         if self.word.swap(word, Ordering::AcqRel) != word {
             self.call_wake();
@@ -2302,11 +2357,12 @@ fn decode_listed(listed: u8) -> Option<bool> {
 }
 
 /// The word's bits: 0-7 the state, 8-9 "listed", 10 "in place", 11 "may
-/// open", 12 "replacing", 13 "listed stays".
+/// open", 12 "replacing", 13 "listed stays", 14 "requests at rest".
 const IN_PLACE: u32 = 1 << 10;
 const MAY_OPEN: u32 = 1 << 11;
 const REPLACING: u32 = 1 << 12;
 const LISTED_STAYS: u32 = 1 << 13;
+const REQUESTS_AT_REST: u32 = 1 << 14;
 
 fn pack(snapshot: SetupSnapshot) -> u32 {
     let mut word =
@@ -2323,6 +2379,9 @@ fn pack(snapshot: SetupSnapshot) -> u32 {
     if snapshot.listed_stays {
         word |= LISTED_STAYS;
     }
+    if snapshot.requests_at_rest {
+        word |= REQUESTS_AT_REST;
+    }
     word
 }
 
@@ -2335,6 +2394,7 @@ fn unpack(word: u32) -> SetupSnapshot {
         may_open: word & MAY_OPEN != 0,
         replacing: word & REPLACING != 0,
         listed_stays: word & LISTED_STAYS != 0,
+        requests_at_rest: word & REQUESTS_AT_REST != 0,
     }
 }
 
