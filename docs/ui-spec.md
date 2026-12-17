@@ -37,10 +37,22 @@ behaviour are in section 10 and need ADRs.
    the maker, the version) behind its last rows (7.1).
 5. **Help**: a screen of the main window, opened from the main window or
    the tray menu; Garim opens no web address for it. In 0.1.0 it is ONE
-   page of headed sections (about eight short answers; each section can
-   be addressed, so that a button elsewhere may later open Help at a
-   section; none does in 0.1.0); there is no list of pages and no
-   keyboard shortcut for it.
+   page of nine question rows (an accordion, by the maintainer's
+   request of 2026-12-17: "도움말 화면에서 나열된 텍스트로 하지 말고
+   아코디언으로 구현해줘"): each row is the question, bold, with a
+   chevron at its trailing edge (down when closed, up when open), and
+   the whole row is the control; pressing it shows or hides its answer
+   under it. All rows start closed; several may be open at once and a
+   row stays as the user left it while the screen is open; nothing is
+   animated (the maintainer, the same day: "추천대로"). Tab moves from
+   row to row, Enter and Space open and close, and the arrow keys
+   scroll the page as on every screen. No word of a question or an
+   answer changed with this. Each row can still be addressed by its
+   index, so that a button elsewhere may later open Help at a row; none
+   does in 0.1.0. There is no list of pages and no keyboard shortcut
+   for Help. A stated cost: the questions are no longer headings, so a
+   screen reader's heading navigation finds only the screen's title;
+   each row is a button that says whether it is expanded.
    (Entered by the coordinator on 2026-12-08 under the maintainer's
    delegation; wording to be reviewed by them.)
    One section is about the Mask style, after the section on a blurred
@@ -1632,7 +1644,12 @@ fixed value as the camera select's guard in 7.)
   2026-12-08 under the maintainer's delegation; wording to be reviewed
   by them).
 - Polite announcements only. Every control has a name, a selected state and
-  a visible focus ring; segmented controls and swatches are single tab
+  a visible focus ring (Help's question rows have a name and an
+  expanded state in place of a selected one; the accessibility bridge
+  carries "expanded" to Windows only, so on macOS and Linux a row also
+  sets its pressed state while open: what VoiceOver says of a closed
+  row, an open row and a toggle is listened to by a person at the
+  rehearsal, in Korean and in English); segmented controls and swatches are single tab
   stops with arrow keys. Each control is one Tab stop and a radio group:
   Tab enters at the chosen item; the left and up arrows choose the
   previous item and the right and down arrows the next; the choice
