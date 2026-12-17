@@ -1320,8 +1320,9 @@ next save.
 
 "그대로 보여주기" is the only setting under which a bare face is sent on
 purpose, so it is never chosen by moving through the list. A found face
-is always covered; under 마스크 by its mask (nose,
-mouth and chin; the eyes stay visible by design), or by a blur over its
+is always covered; under 마스크 by its mask (nose and mouth, and the
+chin down to the mask's lower edge, which may leave the chin's lower
+end uncovered; the eyes stay visible by design), or by a blur over its
 region, or the picture stands on a frame in which it was masked or
 blurred. Choosing it by an arrow
 key, a click or an assistive action opens a confirmation; the choice
