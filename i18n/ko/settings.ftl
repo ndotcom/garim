@@ -21,11 +21,11 @@ settings-face-lost-as-is = 그대로 보여주기
 # draft (covering off): not yet confirmed by the maintainer
 settings-face-lost-off-note = 가리는 방식이 비활성인 동안에는 쓰이지 않아요
 settings-blur-detail = 얼굴을 찾을 수 없으면 전체를 강하게 흐리게 만들어요.
-settings-cover-detail = 얼굴을 찾을 수 없으면 화면 통째로 검은색으로 바꿔요.
+settings-cover-detail = 얼굴을 찾을 수 없으면 영상 통째로 검은색으로 바꿔요.
 settings-freeze-detail = 너무 옆을 보는 등 얼굴 가리기가 안 되는 상황일 때는 얼굴이 마지막으로 가려졌던 장면으로 잠시 멈춰요.
 settings-as-is-detail = 얼굴을 찾을 수 없어도 지금 영상 그대로 나가요.
-confirm-as-is-title = 얼굴을 못 찾으면 화면을 그대로 보여줄까요?
-confirm-as-is-body = 얼굴을 찾지 못하는 동안에는 얼굴이 가려지지 않은 화면이 회의 앱에 그대로 나가요.
+confirm-as-is-title = 얼굴을 못 찾으면 영상을 그대로 보여줄까요?
+confirm-as-is-body = 얼굴을 찾지 못하는 동안에는 얼굴이 가려지지 않은 영상이 회의 앱에 그대로 나가요.
 confirm-as-is-keep = 가린 채로 두기
 confirm-as-is-show = 그대로 보여주기
 settings-margin = 가리는 범위
