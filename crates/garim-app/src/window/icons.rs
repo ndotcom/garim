@@ -94,12 +94,24 @@ impl Icon {
 /// line and would darken a translucent one where they overlap. Empty when
 /// the icon's file is outside the subset (logged once).
 pub(crate) fn shapes(icon: Icon, centre: Pos2, side: f32, colour: Color32) -> Vec<Shape> {
-    shapes_of(outline(icon), centre, side, colour)
+    shapes_of(outline(icon), centre, side, colour, false)
 }
 
 /// Paints [`shapes`].
 pub(crate) fn paint(painter: &Painter, icon: Icon, centre: Pos2, side: f32, colour: Color32) {
     painter.extend(shapes(icon, centre, side, colour));
+}
+
+/// Paints [`shapes`] turned half a turn about `centre`: a chevron that
+/// points down then points up, with no second file to keep in step.
+pub(crate) fn paint_turned(
+    painter: &Painter,
+    icon: Icon,
+    centre: Pos2,
+    side: f32,
+    colour: Color32,
+) {
+    painter.extend(shapes_of(outline(icon), centre, side, colour, true));
 }
 
 /// Whether a pass painted exactly [`shapes`]`(icon, centre, side, colour)`,
@@ -112,22 +124,50 @@ pub(crate) fn is_painted(
     side: f32,
     colour: Color32,
 ) -> bool {
-    let wanted = shapes(icon, centre, side, colour);
-    let mut painted = Vec::new();
-    crate::window::test_support::each_shape(tree, &mut |shape| painted.push(shape.clone()));
-    !wanted.is_empty()
-        && painted
-            .windows(wanted.len())
-            .any(|run| run == wanted.as_slice())
+    is_run_painted(tree, &shapes(icon, centre, side, colour))
 }
 
-/// [`shapes`] of an outline, or nothing when there is none.
-fn shapes_of(outline: Option<&Outline>, centre: Pos2, side: f32, colour: Color32) -> Vec<Shape> {
+/// [`is_painted`] for what [`paint_turned`] paints.
+#[cfg(test)]
+pub(crate) fn is_painted_turned(
+    tree: &crate::window::test_support::Tree,
+    icon: Icon,
+    centre: Pos2,
+    side: f32,
+    colour: Color32,
+) -> bool {
+    is_run_painted(tree, &shapes_of(outline(icon), centre, side, colour, true))
+}
+
+/// Whether a pass painted `wanted`, one after another, among its shapes.
+#[cfg(test)]
+fn is_run_painted(tree: &crate::window::test_support::Tree, wanted: &[Shape]) -> bool {
+    let mut painted = Vec::new();
+    crate::window::test_support::each_shape(tree, &mut |shape| painted.push(shape.clone()));
+    !wanted.is_empty() && painted.windows(wanted.len()).any(|run| run == wanted)
+}
+
+/// [`shapes`] of an outline, or nothing when there is none; `turned`
+/// places every point reflected through `centre` (a half turn).
+fn shapes_of(
+    outline: Option<&Outline>,
+    centre: Pos2,
+    side: f32,
+    colour: Color32,
+    turned: bool,
+) -> Vec<Shape> {
     let Some(outline) = outline else {
         return Vec::new();
     };
     let origin = centre - Vec2::splat(side / 2.0);
-    let place = |at: &Pos2| origin + at.to_vec2() * (side / GRID);
+    let place = |at: &Pos2| {
+        let placed = origin + at.to_vec2() * (side / GRID);
+        if turned {
+            centre + (centre - placed)
+        } else {
+            placed
+        }
+    };
     let line = egui::Stroke::new(side / 12.0, colour);
     let mut shapes = Vec::new();
     for stroke in &outline.strokes {
@@ -1410,11 +1450,55 @@ mod tests {
     }
 
     #[test]
+    fn a_turned_icon_is_its_shapes_reflected_through_the_centre() {
+        let colour = Color32::from_rgb(40, 90, 160);
+        let centre = pos2(100.0, 50.0);
+        let reflect = |at: &Pos2| pos2(2.0 * centre.x - at.x, 2.0 * centre.y - at.y);
+        for icon in Icon::ALL {
+            for side in [18.0, 24.0] {
+                let list = shapes(icon, centre, side, colour);
+                check_drawing(&list, &outline_of(icon), centre, side, colour);
+                let turned = shapes_of(outline(icon), centre, side, colour, true);
+                assert_eq!(turned.len(), list.len(), "{icon:?}");
+                for (turned, plain) in turned.iter().zip(&list) {
+                    match (turned, plain) {
+                        (Shape::Path(turned), Shape::Path(plain)) => {
+                            let reflected: Vec<Pos2> = plain.points.iter().map(reflect).collect();
+                            assert!(same_points(&turned.points, &reflected), "{icon:?}");
+                            assert_eq!(turned.closed, plain.closed);
+                            assert_eq!(turned.stroke, plain.stroke);
+                        }
+                        (Shape::Circle(turned), Shape::Circle(plain)) => {
+                            assert!(near(turned.center, reflect(&plain.center), 1e-4));
+                            assert_eq!(turned.radius, plain.radius);
+                            assert_eq!(turned.fill, plain.fill);
+                        }
+                        other => panic!("{icon:?}: {other:?}"),
+                    }
+                }
+            }
+        }
+        // The chevron's three points, turned, point up.
+        let turned = shapes_of(
+            outline(Icon::ChevronDown),
+            pos2(12.0, 12.0),
+            24.0,
+            colour,
+            true,
+        );
+        let Some(Shape::Path(line)) = turned.first() else {
+            panic!("no line")
+        };
+        let up = [pos2(18.0, 15.0), pos2(12.0, 9.0), pos2(6.0, 15.0)];
+        assert!(same_points(&line.points, &up), "{:?}", line.points);
+    }
+
+    #[test]
     fn an_icon_whose_file_does_not_parse_paints_nothing() {
         let colour = Color32::from_rgb(40, 90, 160);
         let refused = parse(&svg("<rect x=\"1\" y=\"1\" width=\"2\" height=\"2\" />"));
         assert_eq!(refused.as_ref().err(), Some(&ParseError::Element));
-        let list = shapes_of(refused.as_ref().ok(), pos2(9.0, 9.0), 18.0, colour);
+        let list = shapes_of(refused.as_ref().ok(), pos2(9.0, 9.0), 18.0, colour, false);
         assert!(list.is_empty());
     }
 

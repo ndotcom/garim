@@ -842,12 +842,16 @@ that is about to be signed is started once and seen to process a frame.
   No time and no version is written to the settings file, and no state
   file is added.
 - **R5, one clause changed.** An update start holds the starts of
-  readers "until this process lists the camera again or decides its one
-  restart", not "until its first verdict": the source's gate also
-  opens, with the old device still listed, when the request is
-  unanswered for 5 s, when the first answer is "needs approval", and at
-  the setup's 11 s clock exit. The roll-back start, its marker value,
-  and the test `a_rollback_start_that_is_blind_restarts_once_with_no_window`
+  readers until the driver says the listed camera is the one that
+  stays (`listed_stays`, ADR-0012), or decides its one restart, or its
+  bound passes; not "until its first verdict". [Changed 2026-12-17:
+  until then the clause read "until this process lists the camera
+  again or decides its one restart"; a listing alone can be the old
+  device still listed while the replacement has not happened. The
+  hold itself is built with slice G9c1; until then this clause states
+  what that slice will do.] The
+  roll-back start, its marker value, and the test
+  `a_rollback_start_that_is_blind_restarts_once_with_no_window`
   go with the roll-back.
 - **R6, replaced. The hand-over.** When the check in place has passed,
   the old process releases the instance lock, launches
@@ -1469,6 +1473,110 @@ GitHub's CI with secrets and no approval per run (2026-12-15: "나로 해").
    carries a quarantine attribute; what a hosted runner's environment
    sets that the release script refuses. The one-run form on the
    maintainer's Mac stays as the fallback.
+
+### Amendment, 2026-12-17: what an unattended update start shows, the third word of the marker, and the readers' hold
+
+Entered by the coordinator as this ADR's owner; self-approved under the
+maintainer's delegation of 2026-12-02; wording to be reviewed by the
+maintainer. Built by slice G9c1; nothing sets an update word before the
+slice that installs, and until the start with no window exists (G9c2)
+every product start opens its window shown, so the rule's new input is
+exercised by tests only. The hold of item 4 is the one part that is live
+for a forged word.
+
+1. **A third word in the one variable.** The restart of an unattended
+   update start that never showed its window hands on `back-silent`.
+   That process is a successor (it never restarts) and has no window.
+   A forged `back-silent` gives a Garim that never restarts and (from
+   G9c2) sits in the tray, reachable by the tray, a second start or the
+   system's reopen.
+2. **When Garim has something to tell the user, the window is shown.**
+   An unattended update start, and the process restarted after it, have
+   no window until the restart rule ends in ask, give up, failed or
+   still missing: then the window is shown on that screen. It is also
+   shown when the camera's set-up needs the user: its screens for
+   approval, a restart of the Mac, or a failure (the screens "refused
+   by a policy", "Garim is not in Applications" and "the extension's
+   state cannot be read" among them). A launch that failed
+   shows it too. In every other case Garim stays in the tray. A window
+   Garim shows by this rule does not take the focus. Stated limit: a
+   set-up screen exists only while Garim Camera is not listed; while the
+   old device is still listed and an approval waits, there is no screen,
+   Garim shows nothing and runs on the old device, as ADR-0012's limit
+   says for a start with a window; the window is shown when the old
+   device goes and the step appears. The state "not requested" shows no
+   window: an unattended install happens only where a switched-on
+   extension exists (section 7), so it is not expected after one.
+3. **Once this process's window has been shown** (by item 2, or because
+   the user opened it: the tray, a second start, the system's reopen),
+   the start is an ordinary one: all of ADR-0012's guards apply and its
+   restart hands on `front` or `back`. For an unattended update start
+   whose window has never been shown, the restart rule does not ask that
+   the window be shown; every other condition of ADR-0012 stands (the
+   frontmost guard and the unsaved-settings guard included). Precedent
+   for keeping the frontmost guard: ADR-0012's own (a restart must not
+   take the screen from what the user is doing).
+4. **The readers' hold has three ends and its own clock.** An update
+   start (pressed or unattended) holds only the START of readers, from
+   its first pass, until the first of: the driver says the listed camera
+   is the one that stays (`listed_stays`, ADR-0012); a restart attempt
+   was made; its bound. It stops only readers' starts: a loop the
+   window starts (the window shown) runs during the hold as always, so
+   until the start with no window exists the hold bites only once the
+   user hides the window. Once ended, the hold does not return in that
+   process, though the driver's fact may turn false again. There is no
+   hold where there is no camera extension. Everything else waits for
+   the bound, the cases with no camera found included: with no Garim
+   Camera device a reader has nothing to open, and a set-up that needs
+   the user shows its window by item 2 whatever the hold does. Who
+   reaches the bound: a driver whose facts never settle; an approval
+   waiting behind the old device; a request that failed or was given up
+   beside the old device; an "after a restart of the Mac" answer; a
+   blind start whose restart rule asks without an attempt (the ordinary
+   block then still holds readers; a give-up counts as a failed attempt
+   and so ends the hold, as in an ordinary start); a run in which a
+   lagging read made the driver's fact false for good (the safe
+   direction). At the bound one log line with no field is written.
+5. **The bound is built from parts,** not chosen: the launch step's
+   limit (11 s on macOS), an allowance of 2 s from the driver's "may
+   open" to the reader watch's first look in a start with no window,
+   the value `garim-vcam` exports for "from the first look to the
+   latest ordinary verdict" (35 s on macOS; ADR-0012), and a margin of a
+   quarter of that sum (for a read asked from outside the driver's
+   schedule that is still in flight, and for what the driver's test
+   cannot prove about a late queue): 60 s on macOS. Tests tie the
+   constant to its parts. An ordinary update start ends its hold long
+   before: at about the second listed look after the read, or at the
+   restart's decision. A forged update word therefore costs one start
+   that holds readers for at most the bound and restarts at most once.
+6. **Not measured.** How long the driver's fact takes to turn true on an
+   ordinary start, and how long the old device stays listed after the
+   read in a process that saw it, are by the code and not measured; they
+   are rows of the first rehearsal that runs this hold on a release
+   host. Whether one look after the read could suffice in place of two
+   is held until then (ADR-0012's fact is built on two).
+7. **The start with no window (added with slice G9c2).** From that
+   slice a start whose marker says it follows an unattended update, or
+   is that start's successor, opens no window on macOS, where the
+   menu-bar item is there to reach Garim by: the window is made clear
+   and hidden where it is created, with its animation off, and is shown
+   only by item 2 or when the user opens it (item 3). Elsewhere, or
+   with no tray, the window opens as in any start, with one log line
+   (a silent word is produced on macOS only; a forged one elsewhere
+   gives an ordinary window). So the preface's "every product start opens
+   its window shown" holds only until that slice. Measured on the
+   development Mac on 2026-12-17: twelve recorded starts with no pixel
+   of Garim's on screen, the front never taken; they were starts of a
+   scratch build held one or two seconds before its window was made,
+   not installed and not following a real update; the screen capture
+   was not shown to see a Garim window standing for less than about
+   0.3 s, and the window list, which caught opaque windows of about
+   70 ms, cannot see a clear one: so no instrument used can show that
+   nothing of the clear window is on screen for an instant; and
+   whether hiding alone, without making the window clear, would do was
+   not measured. A person's look at the real screen is therefore a gate
+   before the release that first carries an unattended update
+   (`docs/release.md`).
 
 ## Pros and Cons of the Options
 

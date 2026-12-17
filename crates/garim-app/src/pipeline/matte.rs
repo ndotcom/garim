@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The background effect's matte thread and what it shares (ADR-0028): the
 //! mailbox between the inference thread and the matte thread, the store of
-//! the last four mattes the output thread composes with, and the temporal
-//! smoothing of the model's probabilities.
+//! the last four mattes the output thread composes with, and the matte made
+//! from each run's probabilities.
 //!
 //! The mailbox holds at most one waiting input, and the newest replaces it.
 //! Three input boxes rotate between the inference thread, the mailbox and
@@ -25,9 +25,9 @@
 //! prepared multiclass segmenter waits), never the loop's shared state, so a thread
 //! left inside a hung build or run keeps no camera frame, plan or status of
 //! a stopped loop alive. Its own input box is zeroed after every step,
-//! outside the lock, so it holds no picture while it waits; its smoothing
-//! state, probabilities and working matte are zeroed on a drop, on a new
-//! capture generation and after every failure.
+//! outside the lock, so it holds no picture while it waits; its
+//! probabilities and working mattes are zeroed on a drop, on a new capture
+//! generation and after every failure.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -187,8 +187,8 @@ pub(super) struct Failure {
 }
 
 /// How a step failed: a run's `WaitForUser`/`WaitForDevice` is `Retry`; a
-/// build's error or panic is `Build`; a panic in the run, the smoothing or
-/// the store's `put` is `Panic`.
+/// build's error or panic is `Build`; a panic in the run, in making the
+/// matte or in the store's `put` is `Panic`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FailureKind {
     Retry,
@@ -204,10 +204,10 @@ pub(super) enum FailureKind {
 pub(super) enum Next {
     /// End the thread.
     Stop,
-    /// Drop the segmenter and zero the smoothing state.
+    /// Drop the segmenter and zero the probabilities and working mattes.
     DropAll,
-    /// A new capture generation: zero the smoothing state, keep the
-    /// segmenter.
+    /// A new capture generation: zero the probabilities and working
+    /// mattes, keep the segmenter.
     Forget,
     /// An input filled for `kind` is in the thread's own box;
     /// `store_count` is the store's count read in the same section, for
@@ -270,14 +270,15 @@ impl Desk<'_> {
         self.mail.discard();
     }
 
-    /// Asks the matte thread to drop its segmenter and smoothing state.
+    /// Asks the matte thread to drop its segmenter and zero its
+    /// probabilities and working mattes.
     pub(super) fn drop_all(&mut self) {
         self.mail.drop_all = true;
         self.notify = true;
     }
 
-    /// Asks the matte thread to zero its smoothing state and keep its
-    /// segmenter (a new capture generation).
+    /// Asks the matte thread to zero its probabilities and working mattes
+    /// and keep its segmenter (a new capture generation).
     pub(super) fn forget(&mut self) {
         self.mail.forget = true;
         self.notify = true;
@@ -661,11 +662,6 @@ impl fmt::Debug for MatteStore {
     }
 }
 
-/// The weight kept from the previous state per period (ADR-0028, item 7):
-/// 0.25 for the new probabilities at 30 frames a second, as Jitsi's.
-const KEPT_PER_PERIOD: f64 = 0.75;
-/// Periods per second of capture time: `T` is a thirtieth of a second.
-const PERIODS_PER_SECOND: f64 = 30.0;
 /// The smoothstep's bounds (ADR-0028, item 7; Jitsi's): at or below the
 /// lower a model pixel is background, at or above the upper the person.
 const SMOOTHSTEP_LOW: f32 = 0.10;
@@ -674,87 +670,20 @@ const SMOOTHSTEP_HIGH: f32 = 0.50;
 /// The smoothstep's bounds for `kind`'s weights. The multiclass kind's are
 /// to be fixed by measurement over the clips before a slice that runs it
 /// merges (the design's §6); until then they are the landscape kind's.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "measurement branch: replaced by the measured rule"
-    )
-)]
 pub(super) fn smoothstep_bounds(kind: SegmenterKind) -> (f32, f32) {
     match kind {
         SegmenterKind::Landscape | SegmenterKind::Multiclass => (SMOOTHSTEP_LOW, SMOOTHSTEP_HIGH),
     }
 }
 
-/// What one input does to the smoothing state.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Smoothing {
-    /// s = p: no previous input, another generation, or a gap that is
-    /// negative or not finite.
-    Reset,
-    /// dt == 0: the state unchanged and no matte made.
-    Unchanged,
-    /// s = (1 - w) p + w s_prev, w = 0.75^(dt / T), T = 1/30 s.
-    Blend(f32),
-}
-
-/// The step for `input` after the input `previous` was smoothed in, by the
-/// capture time between them (ADR-0028, item 7): the weight decays with
-/// time, not with runs, so a starved thread keeps no old outline. The other
-/// resets (a fault, a drop, a new generation) are the caller's, by passing
-/// `None`.
-pub(super) fn smoothing(previous: Option<FrameStamp>, input: FrameStamp) -> Smoothing {
-    let Some(previous) = previous else {
-        return Smoothing::Reset;
-    };
-    if previous.generation() != input.generation() {
-        return Smoothing::Reset;
-    }
-    let Some(gap) = input.time().checked_duration_since(previous.time()) else {
-        return Smoothing::Reset;
-    };
-    if gap.is_zero() {
-        return Smoothing::Unchanged;
-    }
-    let kept = KEPT_PER_PERIOD.powf(gap.as_secs_f64() * PERIODS_PER_SECOND);
-    if kept.is_finite() {
-        Smoothing::Blend(kept as f32)
-    } else {
-        Smoothing::Reset
-    }
-}
-
-/// Applies `step` to `state` from `probabilities`, value by value; false
-/// for `Unchanged` (no matte this input). The caller hands slices of one
-/// kind's length: a debug build asserts it; a release build walks unequal
-/// slices to the shorter, never a panic.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "measurement branch: replaced by the measured rule"
-    )
-)]
-pub(super) fn smooth(step: Smoothing, probabilities: &[f32], state: &mut [f32]) -> bool {
-    debug_assert_eq!(probabilities.len(), state.len());
-    let pairs = state.iter_mut().zip(probabilities);
-    match step {
-        Smoothing::Unchanged => return false,
-        Smoothing::Reset => pairs.for_each(|(s, &p)| *s = p),
-        Smoothing::Blend(kept) => pairs.for_each(|(s, &p)| *s = (1.0 - kept) * p + kept * *s),
-    }
-    true
-}
-
-/// `smoothstep(low, high)` of each state value, times 255 and rounded, into
+/// `smoothstep(low, high)` of each probability, times 255 and rounded, into
 /// `alpha`: exactly 0 at or below `low`, 255 at or above `high`; NaN gives
 /// 0. `(low, high)` is [`smoothstep_bounds`] of the kind. The caller hands
 /// slices of one kind's length: a debug build asserts it; a release build
 /// walks unequal slices to the shorter, never a panic.
-pub(super) fn matte_alpha(state: &[f32], alpha: &mut [u8], (low, high): (f32, f32)) {
-    debug_assert_eq!(state.len(), alpha.len());
-    for (a, &s) in alpha.iter_mut().zip(state) {
+pub(super) fn matte_alpha(probabilities: &[f32], alpha: &mut [u8], (low, high): (f32, f32)) {
+    debug_assert_eq!(probabilities.len(), alpha.len());
+    for (a, &s) in alpha.iter_mut().zip(probabilities) {
         *a = if s.is_nan() || s <= low {
             0
         } else if s >= high {
@@ -805,11 +734,8 @@ pub(super) struct MatteBuffers {
     /// `SEGMENT_MAX_LEN` values; the last run's probabilities in its
     /// kind's leading part.
     probabilities: Box<[f32]>,
-    /// `SEGMENT_MAX_LEN` values; the smoothing state in the kind's leading
-    /// part.
-    state: Box<[f32]>,
-    /// The mattes written from the state, one of each kind's size, then
-    /// stored.
+    /// The mattes written from the probabilities, one of each kind's size,
+    /// then stored.
     work: [Matte; 2],
 }
 
@@ -820,15 +746,12 @@ impl MatteBuffers {
         Some(MatteBuffers {
             own: vec![0.0; SEGMENT_MAX_INPUT_LEN].into_boxed_slice(),
             probabilities: vec![0.0; SEGMENT_MAX_LEN].into_boxed_slice(),
-            state: vec![0.0; SEGMENT_MAX_LEN].into_boxed_slice(),
             work: mattes()?,
         })
     }
 
-    /// Zeroes the whole smoothing state and probabilities and both working
-    /// mattes.
+    /// Zeroes the whole of the probabilities and both working mattes.
     fn forget(&mut self) {
-        self.state.fill(0.0);
         self.probabilities.fill(0.0);
         self.work.iter_mut().for_each(Matte::clear);
     }
@@ -893,7 +816,6 @@ fn run<S: Segment>(
     slot: Option<&PreparedSlot<S>>,
 ) -> MatteBuffers {
     let mut segmenter: Option<S> = None;
-    let mut previous: Option<FrameStamp> = None;
     loop {
         match link
             .mailbox
@@ -903,7 +825,6 @@ fn run<S: Segment>(
             Next::DropAll => {
                 dropped(segmenter.take());
                 buffers.forget();
-                previous = None;
                 if let Some(slot) = slot {
                     slot.empty();
                 }
@@ -911,7 +832,6 @@ fn run<S: Segment>(
             // A new capture generation: the segmenter is the same model.
             Next::Forget => {
                 buffers.forget();
-                previous = None;
             }
             Next::Input {
                 stamp,
@@ -920,14 +840,12 @@ fn run<S: Segment>(
             } => {
                 let mut taken = Taken {
                     segmenter: &mut segmenter,
-                    previous: &mut previous,
                     buffers: &mut buffers,
                     slot,
                 };
                 let outcome = taken.step(&link.store, &mut make, (stamp, kind), store_count);
                 buffers.own.fill(0.0);
                 if let Outcome::Failed(kind) = outcome {
-                    previous = None;
                     buffers.forget();
                     if kind != FailureKind::Retry {
                         dropped(segmenter.take());
@@ -942,7 +860,6 @@ fn run<S: Segment>(
 /// What one step of the matte thread works on.
 struct Taken<'a, S> {
     segmenter: &'a mut Option<S>,
-    previous: &'a mut Option<FrameStamp>,
     buffers: &'a mut MatteBuffers,
     /// The loop's slot, where a prepared multiclass segmenter waits.
     slot: Option<&'a PreparedSlot<S>>,
@@ -950,11 +867,11 @@ struct Taken<'a, S> {
 
 impl<S: Segment> Taken<'_, S> {
     /// Builds the landscape segmenter (the input is not run) or runs what
-    /// is held on the own box, smooths and stores the matte, after
+    /// is held on the own box, makes and stores the matte, after
     /// [`Taken::hold_for`] made what is held the input's kind: a take is
     /// followed by the run in the same step. The build and the run are
-    /// under one catch: a panic in the build is `Build`, one in the run,
-    /// the smoothing or the store's `put` is `Panic`.
+    /// under one catch: a panic in the build is `Build`, one in the run, in
+    /// making the matte or in the store's `put` is `Panic`.
     fn step(
         &mut self,
         store: &MatteStore,
@@ -985,9 +902,7 @@ impl<S: Segment> Taken<'_, S> {
                 let buffers = &mut *self.buffers;
                 match segmenter.segment(&buffers.own, &mut buffers.probabilities) {
                     Ok(()) => {
-                        let (previous, kind) = (*self.previous, segmenter.kind());
-                        *self.previous =
-                            smooth_and_store(buffers, store, previous, stamp, kind, store_count);
+                        matte_and_store(buffers, store, stamp, segmenter.kind(), store_count);
                         Outcome::Ran
                     }
                     Err(error) => Outcome::Failed(failure_of(error.recovery)),
@@ -1003,12 +918,12 @@ impl<S: Segment> Taken<'_, S> {
 
     /// Makes what is held the input's kind, before a step. At a multiclass
     /// input while not holding a multiclass segmenter: the ready one is
-    /// taken from the slot, what was held dropped after it and the
-    /// smoothing reset (one state buffer serves both kinds); a prepared
-    /// segmenter of another kind is dropped. False ("not ready") when none
-    /// of that kind waits: nothing held is touched. At a landscape input
-    /// while holding a multiclass segmenter: that one is dropped and the
-    /// smoothing reset.
+    /// taken from the slot, what was held dropped after it and the leftover
+    /// probabilities and working mattes zeroed; a prepared segmenter of
+    /// another kind is dropped. False ("not ready") when none of that kind
+    /// waits: nothing held is touched. At a landscape input while holding a
+    /// multiclass segmenter: that one is dropped and the leftover
+    /// probabilities and working mattes zeroed.
     fn hold_for(&mut self, kind: SegmenterKind) -> bool {
         let held_kind = self.segmenter.as_ref().map(Segment::kind);
         if kind == SegmenterKind::Multiclass && held_kind != Some(kind) {
@@ -1020,7 +935,7 @@ impl<S: Segment> Taken<'_, S> {
                 return false;
             }
             dropped(self.segmenter.replace(ready));
-            self.reset_smoothing();
+            self.buffers.forget();
             // From the start of the worker's turn that prepared it, not from
             // the ask (the inference thread's, with no time stored).
             let after_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
@@ -1031,23 +946,20 @@ impl<S: Segment> Taken<'_, S> {
             );
         } else if kind == SegmenterKind::Landscape && held_kind == Some(SegmenterKind::Multiclass) {
             dropped(self.segmenter.take());
-            self.reset_smoothing();
+            self.buffers.forget();
         }
         true
     }
-
-    fn reset_smoothing(&mut self) {
-        *self.previous = None;
-        self.buffers.forget();
-    }
 }
 
-/// MEASUREMENT ONLY (branch `measure/matte-temporal`, never merged): the
-/// temporal rule and the smoothstep's bounds chosen by two environment
-/// variables read once, and two hooks through which `replay_measure`
-/// reads each matte step's raw probabilities and alpha and each composed
-/// frame's matte. Hooks are plain function pointers set once before the
-/// loop starts; calling one allocates nothing here.
+/// MEASUREMENT ONLY (branch `measure/matte-temporal`, never merged): two
+/// hooks through which `replay_measure` reads each matte step's raw
+/// probabilities and alpha and each composed frame's matte. Hooks are plain
+/// function pointers set once before the loop starts; calling one allocates
+/// nothing here. The product's chain is main's (no temporal blend since
+/// #824): the rule variables and their functions below are kept for the
+/// harness's earlier tables and tests and are not consulted by the chain,
+/// and `Step::today` is always `None`.
 #[expect(missing_docs, reason = "measurement branch, never merged")]
 pub mod measure {
     use std::sync::OnceLock;
@@ -1084,7 +996,7 @@ pub mod measure {
         pub bounds: (f32, f32),
     }
 
-    /// `ema:0.75` and `(0.10, 0.50)`: today's.
+    /// `ema:0.75` and `(0.10, 0.50)`: the rule of the first measurement.
     const TODAY: Config = Config {
         rule: Rule::Ema {
             kept: 0.75,
@@ -1094,7 +1006,7 @@ pub mod measure {
     };
 
     /// Parses the two variables' values (`None`: unset). An unparsable
-    /// value is today's, and `config_words` says which was taken.
+    /// value is the first measurement's default.
     pub fn parse(temporal: Option<&str>, bounds: Option<&str>) -> Config {
         let rule = match temporal.map(|word| word.split_once(':').unwrap_or((word, ""))) {
             Some(("none", _)) => Rule::None,
@@ -1123,7 +1035,8 @@ pub mod measure {
         Config { rule, bounds }
     }
 
-    /// This process's configuration, read from the environment once.
+    /// The variables as read once (printed in the harness's summary; not
+    /// consulted by the chain).
     pub fn config() -> Config {
         static CONFIG: OnceLock<Config> = OnceLock::new();
         *CONFIG.get_or_init(|| {
@@ -1134,11 +1047,8 @@ pub mod measure {
         })
     }
 
-    /// MediaPipe's uncertainty of a probability: `1 - (1 - e(p))^2` with
-    /// `e` the binary entropy in bits, so 1 at p = 0.5 and 0 at 0 and 1
-    /// (the proto: "a pixel is uncertain if its value is close to the
-    /// middle"; the calculator's comment writes `H = 1 + (p log p + ...)
-    /// / log 2`, which is `1 - e`, and its polynomial is 1 at 0.5).
+    /// The first measurement's uncertainty: `1 - (1 - e(p))^2` with `e`
+    /// the binary entropy in bits, so 1 at p = 0.5 and 0 at 0 and 1.
     pub fn uncertainty(p: f32) -> f32 {
         if p <= 0.0 || p >= 1.0 || p.is_nan() {
             return 0.0;
@@ -1147,8 +1057,7 @@ pub mod measure {
         (1.0 - (1.0 - entropy) * (1.0 - entropy)).clamp(0.0, 1.0)
     }
 
-    /// p clamped to [0, 1]; NaN reads as 0 (background), so the state
-    /// stays in [0, 1].
+    /// p clamped to [0, 1]; NaN reads as 0 (background).
     pub fn clamped(p: f32) -> f32 {
         if p.is_nan() { 0.0 } else { p.clamp(0.0, 1.0) }
     }
@@ -1176,14 +1085,13 @@ pub mod measure {
     pub struct Step<'a> {
         pub stamp: FrameStamp,
         pub kind: SegmenterKind,
-        /// Today's step for this input: `None` a reset, `Some(w)` a blend
-        /// keeping `w = 0.75^(dt / T)` of the state.
+        /// Always `None` on main's chain (no temporal blend).
         pub today: Option<f32>,
         /// The model's probabilities of this run, the kind's length.
         pub probabilities: &'a [f32],
         /// The matte made from them, the kind's length.
         pub alpha: &'a [u8],
-        /// The smoothing and the smoothstep, not the model's run.
+        /// The smoothstep, not the model's run.
         pub took: Duration,
     }
 
@@ -1210,80 +1118,39 @@ pub mod measure {
     }
 }
 
-/// `smooth` under the measured rule: `step` is today's (its weight is
-/// today's `0.75^(dt / T)`); a reset and `Unchanged` are as today's.
-fn smooth_measured(
-    step: Smoothing,
-    rule: measure::Rule,
-    probabilities: &[f32],
-    state: &mut [f32],
-) -> bool {
-    let pairs = state.iter_mut().zip(probabilities);
-    match (step, rule) {
-        (Smoothing::Unchanged, _) => return false,
-        (Smoothing::Reset, measure::Rule::Entropy2(_)) => {
-            pairs.for_each(|(s, &p)| *s = measure::clamped(p));
-        }
-        (Smoothing::Blend(kept), measure::Rule::Entropy2(ratio)) => {
-            // Today's kept share is 0.75^(dt / T): the periods dt / T.
-            let periods = kept.ln() / 0.75f32.ln();
-            pairs.for_each(|(s, &p)| *s = measure::entropy2_step(p, *s, ratio, periods));
-        }
-        (Smoothing::Reset, _) | (_, measure::Rule::None) => pairs.for_each(|(s, &p)| *s = p),
-        (Smoothing::Blend(kept), measure::Rule::Ema { exponent, .. }) => {
-            let kept = kept.powf(exponent);
-            pairs.for_each(|(s, &p)| *s = (1.0 - kept) * p + kept * *s);
-        }
-        (Smoothing::Blend(_), measure::Rule::Uncertain(ratio)) => {
-            pairs.for_each(|(s, &p)| *s = p + (*s - p) * measure::uncertainty(p) * ratio);
-        }
-    }
-    true
-}
-
-/// After a run of a segmenter of `kind`: smooths the kind's part of the
-/// probabilities into the kind's part of the state and, unless the gap was
-/// zero, writes the kind's matte and stores it (a `put` the store refuses
-/// is still a run that answered). Returns the new `previous`.
-fn smooth_and_store(
+/// Makes the matte of `stamp`'s frame from this run's probabilities and
+/// stores it. Each matte is made from the run on the one frame it was run
+/// on; no other frame's run or matte weighs in it (ADR-0028, item 7). A
+/// `put` the store refuses is still a run that answered.
+fn matte_and_store(
     buffers: &mut MatteBuffers,
     store: &MatteStore,
-    previous: Option<FrameStamp>,
     stamp: FrameStamp,
     kind: SegmenterKind,
     store_count: u64,
-) -> Option<FrameStamp> {
+) {
     after_run_seam();
-    let step = smoothing(previous, stamp);
     let length = kind.len();
-    let state = &mut buffers.state[..length];
-    let config = measure::config();
+    let work = &mut buffers.work[kind_index(kind)];
     let began = std::time::Instant::now();
-    if smooth_measured(step, config.rule, &buffers.probabilities[..length], state) {
-        let work = &mut buffers.work[kind_index(kind)];
-        matte_alpha(state, work.alpha_mut(), config.bounds);
-        let took = began.elapsed();
-        if let Some(hook) = measure::step_hook() {
-            hook(&measure::Step {
-                stamp,
-                kind,
-                today: match step {
-                    Smoothing::Blend(kept) => Some(kept),
-                    _ => None,
-                },
-                probabilities: &buffers.probabilities[..length],
-                alpha: &work.alpha()[..length],
-                took,
-            });
-        }
-        work.commit(stamp);
-        store.put(work, store_count);
+    matte_alpha(
+        &buffers.probabilities[..length],
+        work.alpha_mut(),
+        smoothstep_bounds(kind),
+    );
+    // MEASUREMENT ONLY: this step's raw probabilities and matte.
+    if let Some(hook) = measure::step_hook() {
+        hook(&measure::Step {
+            stamp,
+            kind,
+            today: None,
+            probabilities: &buffers.probabilities[..length],
+            alpha: &work.alpha()[..length],
+            took: began.elapsed(),
+        });
     }
-    if step == Smoothing::Unchanged {
-        previous
-    } else {
-        Some(stamp)
-    }
+    work.commit(stamp);
+    store.put(work, store_count);
 }
 
 /// The test seam right after a run that answered: in tests it can panic, to
@@ -1819,16 +1686,14 @@ mod tests {
     fn forget_zeroes_both_sizes() {
         let mut buffers = MatteBuffers::new().unwrap();
         assert_eq!(buffers.probabilities.len(), SEGMENT_MAX_LEN);
-        assert_eq!(buffers.state.len(), SEGMENT_MAX_LEN);
         assert_eq!(buffers.own.len(), SEGMENT_MAX_INPUT_LEN);
         buffers.probabilities.fill(0.5);
-        buffers.state.fill(0.5);
         buffers.work = [
             matte_of_kind(SegmenterKind::Landscape, 1, 7),
             matte_of_kind(SegmenterKind::Multiclass, 1, 7),
         ];
         buffers.forget();
-        assert!(all(&buffers.probabilities, 0.0) && all(&buffers.state, 0.0));
+        assert!(all(&buffers.probabilities, 0.0));
         for matte in &buffers.work {
             assert_eq!(matte.stamp(), None);
             assert!(matte.alpha().iter().all(|&a| a == 0));
@@ -1845,97 +1710,16 @@ mod tests {
     }
 
     #[test]
-    fn smoothed_matte_older_than_bound_is_absent() {
+    fn a_matte_older_than_the_bound_is_absent() {
         let store = MatteStore::new().unwrap();
         assert!(store.put(&matte_of(1, 5, 9), store.count()));
         assert_eq!(given_for(&store, stamp(1, 6)), Some((5, 9)));
         assert_eq!(given_for(&store, stamp(1, 7)), None);
     }
 
-    // --- The smoothing ---
-
-    /// A thirtieth of a second, to the nanosecond.
-    const PERIOD_NANOS: u64 = 33_333_333;
-
-    fn weight(previous_nanos: u64, input_nanos: u64) -> Smoothing {
-        smoothing(
-            Some(stamp_at(1, 1, previous_nanos)),
-            stamp_at(1, 2, input_nanos),
-        )
-    }
-
-    fn blend_weight(step: Smoothing) -> f32 {
-        match step {
-            Smoothing::Blend(w) => w,
-            other => panic!("not a blend: {other:?}"),
-        }
-    }
-
-    fn close(a: f32, b: f32) -> bool {
-        (a - b).abs() < 1e-5
-    }
-
-    #[test]
-    fn the_smoothing_weight_decays_with_the_gap() {
-        let start = 1_000_000_000;
-        let one = blend_weight(weight(start, start + PERIOD_NANOS));
-        assert!(close(one, 0.75), "{one}");
-        let two = blend_weight(weight(start, start + 2 * PERIOD_NANOS));
-        assert!(close(two, 0.5625), "{two}");
-        let thirty = blend_weight(weight(start, start + 1_000_000_000));
-        assert!(close(thirty, 0.75_f32.powi(30)), "{thirty}");
-        assert!((1.7e-4..1.9e-4).contains(&thirty), "{thirty}");
-        assert_eq!(weight(start, start), Smoothing::Unchanged);
-        // 15 frames a second: one frame is two periods.
-        let fifteen = blend_weight(weight(start, start + 66_666_667));
-        assert!(close(fifteen, 0.5625), "{fifteen}");
-        // A gap split in two composes to the weight of the whole gap.
-        let (a, b) = (12_345_678, 45_678_901);
-        let whole = blend_weight(weight(start, start + a + b));
-        let parts = blend_weight(weight(start, start + a)) * blend_weight(weight(start, start + b));
-        assert!(close(whole, parts), "{whole} {parts}");
-    }
-
-    #[test]
-    fn the_smoothing_resets_on_a_negative_gap_and_another_generation() {
-        assert_eq!(weight(2_000_000_000, 1_000_000_000), Smoothing::Reset);
-        let other = smoothing(Some(stamp(1, 1)), stamp(2, 2));
-        assert_eq!(other, Smoothing::Reset);
-        assert_eq!(smoothing(None, stamp(1, 2)), Smoothing::Reset);
-    }
-
-    /// A second without a run leaves nothing of the old outline: the
-    /// weight is by time, not by run.
-    #[test]
-    fn a_starved_matte_thread_does_not_show_an_old_outline() {
-        let mut state = [1.0_f32; 8];
-        let probabilities = [0.0_f32; 8];
-        let step = weight(1_000_000_000, 2_000_000_000);
-        assert!(smooth(step, &probabilities, &mut state));
-        let mut alpha = [7_u8; 8];
-        matte_alpha(
-            &state,
-            &mut alpha,
-            smoothstep_bounds(SegmenterKind::Landscape),
-        );
-        assert_eq!(alpha, [0; 8]);
-    }
-
-    #[test]
-    fn smooth_resets_blends_and_leaves_alone() {
-        let mut state = [0.2_f32, 0.8];
-        assert!(smooth(Smoothing::Reset, &[0.6, 0.4], &mut state));
-        assert_eq!(state, [0.6, 0.4]);
-        assert!(smooth(Smoothing::Blend(0.75), &[1.0, 0.0], &mut state));
-        assert!(close(state[0], 0.25 + 0.75 * 0.6) && close(state[1], 0.75 * 0.4));
-        let before = state;
-        assert!(!smooth(Smoothing::Unchanged, &[1.0, 1.0], &mut state));
-        assert_eq!(state, before);
-    }
-
     #[test]
     fn the_smoothstep_is_exact_at_its_bounds() {
-        let state = [
+        let probabilities = [
             f32::NEG_INFINITY,
             -1.0,
             0.0,
@@ -1950,7 +1734,7 @@ mod tests {
         ];
         let mut alpha = [9_u8; 11];
         matte_alpha(
-            &state,
+            &probabilities,
             &mut alpha,
             smoothstep_bounds(SegmenterKind::Landscape),
         );
@@ -2033,6 +1817,8 @@ mod tests {
             if let Some(p) = script.runs.pop_front().unwrap_or(Ok(Some(1.0)))? {
                 probabilities.fill(p);
             }
+            // `Ok(None)` breaks `Segment::segment`'s contract on purpose, to
+            // show what a forget leaves behind.
             Ok(())
         }
 
@@ -2218,10 +2004,60 @@ mod tests {
         assert!(all(&buffers.own, 0.0));
     }
 
+    /// A run of 1.0 everywhere, then one period later a run of 0.3: the
+    /// second matte is exactly the smoothstep of 0.3, so nothing of the
+    /// earlier run weighs in it.
+    #[test]
+    fn a_matte_is_made_from_its_own_frames_probabilities_whatever_came_before() {
+        let link = link();
+        let script = Shared::default();
+        super::super::lock(&script)
+            .runs
+            .extend([Ok(Some(1.0)), Ok(Some(0.3))]);
+        let thread = start(&link, &script, false);
+        assert!(step(&link, stamp(1, 1)).0.built.is_some(), "premise: built");
+        assert_eq!(step(&link, stamp(1, 2)).0.successes, [1, 0]);
+        assert_eq!(step(&link, stamp(1, 3)).0.successes, [1, 0]);
+        let kind = SegmenterKind::Landscape;
+        let mut expected = Matte::new(kind.width(), kind.height()).unwrap();
+        matte_alpha(
+            &vec![0.3; kind.len()],
+            expected.alpha_mut(),
+            smoothstep_bounds(kind),
+        );
+        let mut out = empty_pair();
+        assert_eq!(link.store.copy_for(stamp(1, 3), &mut out), Some(0));
+        assert_eq!(out[0].stamp(), Some(stamp(1, 3)));
+        assert_eq!(out[0].alpha(), expected.alpha());
+        stop(&link, thread);
+    }
+
+    /// Two inputs of one generation with the same capture time each make
+    /// their matte: the frame of the second is given the second's.
+    #[test]
+    fn two_inputs_with_equal_capture_time_each_make_their_matte() {
+        const AT: u64 = 1_000_000_000;
+        let link = link();
+        let script = Shared::default();
+        super::super::lock(&script)
+            .runs
+            .extend([Ok(Some(1.0)), Ok(Some(0.0))]);
+        let thread = start(&link, &script, false);
+        let built = step(&link, stamp_at(1, 1, AT - 33_333_333)).0;
+        assert!(built.built.is_some(), "premise: built");
+        assert_eq!(step(&link, stamp_at(1, 2, AT)).0.successes, [1, 0]);
+        assert_eq!(step(&link, stamp_at(1, 3, AT)).0.successes, [1, 0]);
+        let mut out = empty_pair();
+        assert_eq!(link.store.copy_for(stamp_at(1, 3, AT), &mut out), Some(0));
+        assert_eq!(out[0].stamp(), Some(stamp_at(1, 3, AT)));
+        assert!(out[0].alpha().iter().all(|&a| a == 0), "the second's matte");
+        stop(&link, thread);
+    }
+
     /// The seam's panic after a run that answered is caught as `Panic`, a
     /// counted failure, and the segmenter is dropped.
     #[test]
-    fn a_panic_in_the_smoothing_is_a_counted_failure() {
+    fn a_panic_in_making_the_matte_is_a_counted_failure() {
         let link = link();
         let script = Shared::default();
         let thread = start(&link, &script, true);
@@ -2239,12 +2075,12 @@ mod tests {
         assert_eq!(super::super::lock(&script).alive, 0, "dropped");
         let buffers = stop(&link, thread);
         assert!(all(&buffers.own, 0.0), "no picture kept after the panic");
-        assert!(all(&buffers.state, 0.0) && all(&buffers.probabilities, 0.0));
+        assert!(all(&buffers.probabilities, 0.0));
         assert!(buffers.work.iter().all(|matte| matte.stamp().is_none()));
     }
 
     #[test]
-    fn drop_all_zeroes_the_state_the_probabilities_and_the_working_matte() {
+    fn drop_all_zeroes_the_probabilities_and_the_working_matte() {
         let link = link();
         let script = Shared::default();
         let thread = start(&link, &script, false);
@@ -2258,12 +2094,11 @@ mod tests {
         );
         link.mailbox.section(|desk| desk.drop_all());
         // The next input is built, not run: the drop came first and the
-        // build writes none of the three.
+        // build writes neither.
         assert_eq!(step(&link, stamp(1, 3)).0.built, Some(stamp(1, 3)));
         assert_eq!(super::super::lock(&script).built, 2);
         assert_eq!(super::super::lock(&script).alive, 1);
         let buffers = stop(&link, thread);
-        assert!(all(&buffers.state, 0.0), "state");
         assert!(all(&buffers.probabilities, 0.0), "probabilities");
         for matte in &buffers.work {
             assert_eq!(matte.stamp(), None, "working matte");
@@ -2271,15 +2106,15 @@ mod tests {
         }
     }
 
-    /// A forget zeroes the probabilities (the next run finds them zero) and
-    /// the smoothing's past (the next run resets instead of blending in
-    /// the old outline), and keeps the segmenter (no build).
+    /// A forget zeroes the probabilities (the next run finds them zero, so
+    /// a run that answers without writing makes no outline of an earlier
+    /// frame) and keeps the segmenter (no build).
     #[test]
-    fn forget_zeroes_the_state_the_probabilities_and_the_working_matte_and_keeps_the_segmenter() {
+    fn forget_zeroes_the_probabilities_and_the_working_matte_and_keeps_the_segmenter() {
         let link = link();
         let script = Shared::default();
-        // The third run writes no probabilities: what it smooths is what the
-        // forget left.
+        // The third run writes no probabilities: its matte is made from
+        // what the forget left.
         super::super::lock(&script)
             .runs
             .extend([Ok(Some(1.0)), Ok(None)]);
@@ -2301,9 +2136,8 @@ mod tests {
         assert_eq!(buffers.work[0].stamp(), Some(stamp(1, 3)));
         assert!(
             buffers.work[0].alpha().iter().all(|&a| a == 0),
-            "no blend with the outline from before the forget"
+            "no outline from before the forget"
         );
-        assert!(all(&buffers.state, 0.0));
     }
 
     // --- Two kinds ---
@@ -2368,20 +2202,17 @@ mod tests {
         let script = Shared::default();
         super::super::lock(&script).alive = 1;
         let mut segmenter = Some(Fake(Arc::clone(&script), SegmenterKind::Landscape));
-        let mut previous = Some(stamp(1, 1));
         let mut buffers = MatteBuffers::new().unwrap();
         let slot = PreparedSlot::new(wanted_flags());
         let mut make = || -> Result<Fake, StageError> { panic!("not a build") };
         let mut taken = Taken {
             segmenter: &mut segmenter,
-            previous: &mut previous,
             buffers: &mut buffers,
             slot: Some(&slot),
         };
         let input = (stamp(1, 2), SegmenterKind::Multiclass);
         let outcome = taken.step(&store, &mut make, input, store.count());
         assert_eq!(outcome, Outcome::NotReady);
-        assert_eq!(previous, Some(stamp(1, 1)));
         assert_eq!(
             segmenter.as_ref().map(Segment::kind),
             Some(SegmenterKind::Landscape)
@@ -2423,25 +2254,23 @@ mod tests {
         stop(&link, thread);
     }
 
-    /// The switch frame's matte is the multiclass run's own, not blended
-    /// with the landscape state before it: the stored matte equals
-    /// `matte_alpha` of the raw run (pins `*previous = None` at the take;
-    /// `forget()` beside it is the existing arm's pair, not pinned apart).
+    /// The switch frame's matte is the multiclass run's own: the stored
+    /// matte equals `matte_alpha` of the run's probabilities, and the
+    /// take's `forget()` clears the landscape working matte held before it.
     #[test]
-    fn the_switch_frame_matte_is_the_multiclass_runs_own_unblended() {
+    fn the_switch_frame_matte_is_the_multiclass_runs_own() {
         let store = MatteStore::new().unwrap();
         let script = Shared::default();
         super::super::lock(&script).multiclass_pattern = Some(|i| (i % 11) as f32 / 10.0);
         super::super::lock(&script).alive = 1;
         let mut segmenter = Some(Fake(Arc::clone(&script), SegmenterKind::Landscape));
-        let mut previous = Some(stamp_at(1, 1, 0));
         let mut buffers = MatteBuffers::new().unwrap();
-        buffers.state.fill(0.5);
+        buffers.work[0] = matte_of_kind(SegmenterKind::Landscape, 1, 7);
+        buffers.probabilities.fill(0.5);
         let slot = ready_slot(&script);
         let mut make = || -> Result<Fake, StageError> { panic!("not a build") };
         let mut taken = Taken {
             segmenter: &mut segmenter,
-            previous: &mut previous,
             buffers: &mut buffers,
             slot: Some(&slot),
         };
@@ -2460,6 +2289,10 @@ mod tests {
         let mut out = empty_pair();
         assert_eq!(store.copy_for(at, &mut out), Some(1));
         assert_eq!(out[1].alpha(), expected.alpha());
+        assert!(
+            buffers.work[0].stamp().is_none(),
+            "the landscape working matte cleared at the take"
+        );
     }
 
     /// The first run of the taken segmenter panics: a counted `Panic`, not
@@ -2510,14 +2343,12 @@ mod tests {
         let script = Shared::default();
         super::super::lock(&script).alive = 2;
         let mut segmenter = Some(Fake(Arc::clone(&script), SegmenterKind::Landscape));
-        let mut previous = Some(stamp_at(1, 1, 0));
         let mut buffers = MatteBuffers::new().unwrap();
         let slot = PreparedSlot::new(wanted_flags());
         slot.put(Fake(Arc::clone(&script), SegmenterKind::Landscape));
         let mut make = || -> Result<Fake, StageError> { panic!("not a build") };
         let mut taken = Taken {
             segmenter: &mut segmenter,
-            previous: &mut previous,
             buffers: &mut buffers,
             slot: Some(&slot),
         };
@@ -2534,10 +2365,7 @@ mod tests {
             1,
             "the wrong one dropped"
         );
-        assert!(
-            segmenter.is_some() && previous.is_some(),
-            "what is held kept"
-        );
+        assert!(segmenter.is_some(), "what is held kept");
         assert_eq!(slot.take().map(|_| ()), None);
     }
 
@@ -2676,19 +2504,16 @@ mod tests {
         stop(&link, thread);
     }
 
-    /// A segmenter of another kind than its input is dropped with the
-    /// smoothing's past: the step itself forgets the previous stamp and
-    /// zeroes the state, the probabilities and both working mattes, whatever
+    /// A segmenter of another kind than its input is dropped, and the step
+    /// itself zeroes the probabilities and both working mattes, whatever
     /// its callers do around it.
     #[test]
-    fn a_mismatch_drop_forgets_the_previous_stamp_and_the_state() {
+    fn a_mismatch_drop_zeroes_the_probabilities_and_the_working_mattes() {
         let store = MatteStore::new().unwrap();
         let script = Shared::default();
         super::super::lock(&script).alive = 1;
         let mut segmenter = Some(Fake(Arc::clone(&script), SegmenterKind::Multiclass));
-        let mut previous = Some(stamp(1, 1));
         let mut buffers = MatteBuffers::new().unwrap();
-        buffers.state.fill(0.5);
         buffers.probabilities.fill(0.5);
         buffers.work[1] = matte_of_kind(SegmenterKind::Multiclass, 1, 7);
         let mut make = || {
@@ -2697,15 +2522,13 @@ mod tests {
         };
         let mut taken = Taken {
             segmenter: &mut segmenter,
-            previous: &mut previous,
             buffers: &mut buffers,
             slot: None,
         };
         let input = (stamp(1, 2), SegmenterKind::Landscape);
         let outcome = taken.step(&store, &mut make, input, store.count());
         assert_eq!(outcome, Outcome::Built);
-        assert_eq!(previous, None);
-        assert!(all(&buffers.state, 0.0) && all(&buffers.probabilities, 0.0));
+        assert!(all(&buffers.probabilities, 0.0));
         assert!(buffers.work.iter().all(|matte| matte.stamp().is_none()));
         assert_eq!(
             segmenter.as_ref().map(Segment::kind),

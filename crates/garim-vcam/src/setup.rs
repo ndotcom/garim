@@ -78,6 +78,8 @@ pub enum SetupFailure {
 
 /// The driver's facts as one published value, read at once, so a reader
 /// never pairs a state from one publication with a flag from another.
+/// `requests_at_rest` also takes in the calls of
+/// [`DriverSetupHandle::request`] not yet stepped, read beside that value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetupSnapshot {
     /// As [`DriverSetupHandle::state`].
@@ -102,11 +104,74 @@ pub struct SetupSnapshot {
     /// yet stayed listed for one period of the reader watch. Always `false`
     /// where there is no camera extension.
     pub replacing: bool,
+    /// Garim Camera is listed to this process, and the copy of the camera
+    /// extension that the system runs is the one this bundle carries, with
+    /// nothing this run asked of the system still able to replace it. True
+    /// exactly when all of these hold: the launch step has ended and every
+    /// activation request of this run has had its last answer (a request
+    /// given up at its 5 s cap counts until its last answer comes, which
+    /// may be never); the last read of the extension's state that answered
+    /// was submitted after that, and shows a switched-on copy, not being
+    /// uninstalled, with both of the bundled extension's version strings,
+    /// no switched-on copy of other or unknown versions (not even one being
+    /// uninstalled), and no copy of other or unknown versions awaiting
+    /// approval; since the first of the reads in a row that showed this,
+    /// the reader watch has listed the camera at two looks in a row (the
+    /// second began after that read had answered); this process never took
+    /// in a look that listed the camera while the last read showed a
+    /// switched-on copy of other or unknown versions (such a process cannot
+    /// see a replaced device: false for the rest of the process); no request
+    /// of this run answered "after a restart of the Mac"; and the bundled
+    /// extension's versions could be read at start. Turns `false` when a
+    /// look does not list the camera, when the button asks for a request
+    /// (whether or not the system takes it), when a
+    /// read answers that shows otherwise, and, for the rest of the process,
+    /// when the driver is broken by a panic; a read that fails leaves it as
+    /// it was, and so does a read that shows the same again. A change wakes
+    /// as any other does. A read that lags and still shows the old version
+    /// when the new device is listed keeps it `false` until a later read.
+    /// What the system does to a request given up at its cap when the
+    /// button submits a new one is not measured (it is `false` while either
+    /// is outstanding). The condition about a look that listed the camera
+    /// beside a switched-on copy of other versions sees only a read that has
+    /// answered: a look that lists the old device while no read has answered
+    /// (the launch read pending or failed) is not recorded. Since a failed
+    /// read leaves it as it was, it can stay `true` after the system reports
+    /// a change of the extension if every read after that fails; a caller
+    /// that needs "true and the state readable" looks at both. Always
+    /// `false` where there is no camera extension, and in a Garim that does
+    /// not run from an installed bundle.
+    pub listed_stays: bool,
+    /// No activation request of this run is outstanding, and the driver
+    /// will submit none by itself. On macOS, true exactly when all of these
+    /// hold: the launch step has ended (by its own end, not by its limit
+    /// passing); no activation request of this run is alive (one the system
+    /// answered "needs approval" stays alive until it ends, which may be
+    /// never); none that was given up at its 5 s cap is still without its
+    /// last answer (which may never come); every call of
+    /// [`DriverSetupHandle::request`] so far has been stepped by the driver
+    /// (so it is `false` from the moment such a call returns until the
+    /// driver has dealt with it, whether or not a request is submitted);
+    /// and the driver has not been broken by a panic (then `false` for the
+    /// rest of the process). It holds for the moment it is read: while it
+    /// is `true`, an activation is submitted only if `request` is called,
+    /// so a caller that acts on it must not call `request` in between. It
+    /// speaks of this process's requests only: what the system still holds
+    /// from an earlier run of Garim (an entry awaiting approval, seen only
+    /// in a read of the extension's state) is not in it. A change wakes as
+    /// any other does, except that its turning `false` by a call of
+    /// `request` wakes nobody before that call is stepped. `true` where
+    /// there is no camera extension, and, in a Garim that does not run from
+    /// an installed bundle, once the launch step has ended. The fake's
+    /// value is whatever its setter last said.
+    pub requests_at_rest: bool,
 }
 
 /// Asked for a repaint after a change of [`DriverSetupHandle::snapshot`]
-/// (other than one made by the clock alone). Runs on any thread with no lock of
-/// the handle held; it must only ask for a repaint.
+/// (other than one made by the clock alone, or by a call of
+/// [`DriverSetupHandle::request`] before the driver has stepped it). Runs on
+/// any thread with no lock of the handle held; it must only ask for a
+/// repaint.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// The process's one driver setup, from [`system_driver_setup`]. Cheap to
@@ -194,11 +259,13 @@ impl DriverSetupHandle {
     }
 
     /// The state, "camera listed", "in place" and "may open" of one
-    /// publication. Any thread; never blocks or prompts. On macOS one atomic
-    /// load once `may_open` is `true`; before that a few more loads and a
-    /// clock read, and, once the launch step's limit has passed, the short
-    /// lock of [`Self::launch_step_ended`]. Elsewhere a constant:
-    /// `NotApplicable`, not listed, in place, may open.
+    /// publication. Any thread; never blocks or prompts. On macOS two atomic
+    /// loads once `may_open` is `true` (the count of calls of
+    /// [`Self::request`] not yet stepped, then the published value); before
+    /// that a few more loads and a clock read, and, once the launch step's
+    /// limit has passed, the short lock of [`Self::launch_step_ended`].
+    /// Elsewhere a constant: `NotApplicable`, not listed, in place, may
+    /// open, not `listed_stays`, and its requests at rest.
     pub fn snapshot(&self) -> SetupSnapshot {
         match *self.inner {
             #[cfg(not(target_os = "macos"))]
@@ -208,6 +275,8 @@ impl DriverSetupHandle {
                 in_place: true,
                 may_open: true,
                 replacing: false,
+                listed_stays: false,
+                requests_at_rest: true,
             },
             #[cfg(target_os = "macos")]
             Inner::System(ref driver) => driver.snapshot(),
@@ -220,7 +289,11 @@ impl DriverSetupHandle {
     /// nothing while a request is in flight, before the launch step has
     /// ended, outside an installed bundle, and where the step does not exist.
     /// A request with no answer of any kind within 5 s is given up:
-    /// `Failed(Other)`, and the button works again.
+    /// `Failed(Other)`, and the button works again. A request given up is
+    /// still kept until its last answer, which asks one more read of the
+    /// extension's state. On macOS, from its return until the driver has
+    /// stepped it, the snapshot does not say the requests are at rest, also
+    /// where the call then does nothing.
     pub fn request(&self) {
         match *self.inner {
             #[cfg(not(target_os = "macos"))]
@@ -297,7 +370,8 @@ impl DriverSetupHandle {
     }
 
     /// Takes "camera listed" from `watch`, the process's reader watch, after
-    /// each of its looks. Call it once, with the watch made once
+    /// each of its looks. Call it once (`listed_stays` relies on it: its two
+    /// looks must come from one watch), with the watch made once
     /// [`Self::snapshot`]'s `may_open` is true (when that came from a clock
     /// exit, the driver may never see the camera listed, which is true of
     /// that process). A
@@ -330,6 +404,51 @@ pub const LAUNCH_STEP_LIMIT: Duration = crate::macos::setup::LAUNCH_STEP_LIMIT;
 /// bound plus the request's cap plus 1 s for the queue's latency.
 #[cfg(not(target_os = "macos"))]
 pub const LAUNCH_STEP_LIMIT: Duration = Duration::ZERO;
+
+/// The longest the set-up takes to first say
+/// [`DriverSetup::ApprovedNotVisible`], counted from the answer of the
+/// reader watch's first look that says "not listed", when all of these
+/// hold:
+///
+/// 1. The launch step ended by its own flag before the watch was made
+///    ([`DriverSetupHandle::wait_launch_step`] returned `true`), in one of
+///    three ways: this run's request completed (with or without a
+///    replacement); this run's replacement was cancelled by Garim itself
+///    because the versions are equal; or the request reached its cap.
+/// 2. Reads: every read answers strictly before its bound. For a completed
+///    request: a read submitted at or after the completion, and no later
+///    than one settle time after it, shows the copy switched on, and no
+///    read submitted after that one shows it off (the launch's own read,
+///    made before the completion, does not count). For a cancelled
+///    replacement and for the cap: every read submitted after the launch's
+///    own read shows the copy switched on.
+/// 3. Looks: every look says "not listed", and no stretch of 10 s (the
+///    settle time less a read's bound) passes without a look.
+/// 4. The set-up's queue delivers its timers on time: any lateness of that
+///    queue adds to the value one for one.
+///
+/// Not covered, each named: the time before the first look's answer; a
+/// launch step that ended by "needs approval", "after restart" or a
+/// failure; a read that fails or does not answer before its bound; no read
+/// showing the copy on by one settle time after the completion; a read
+/// that shows the copy off after one showed it on; a camera listed and then
+/// lost; a read asked from outside (a refresh of the window, a change the
+/// system reports), which can put the set-up's own read off and bring the
+/// verdict later than this value; no look ever made; a second request by
+/// this run.
+///
+/// Not enforced by any timer: it is what the set-up's timers add up to.
+#[cfg(target_os = "macos")]
+pub const NOT_LISTED_VERDICT_WITHIN: Option<Duration> =
+    Some(crate::macos::setup::NOT_LISTED_VERDICT_WITHIN);
+
+/// `None`: this system has no set-up step, and the set-up never says
+/// [`DriverSetup::ApprovedNotVisible`], so there is nothing to wait for (a
+/// caller's hold for it is zero). It does not mean "no bound". On macOS
+/// this is the longest the set-up takes to say it, counted from the reader
+/// watch's first look that says "not listed".
+#[cfg(not(target_os = "macos"))]
+pub const NOT_LISTED_VERDICT_WITHIN: Option<Duration> = None;
 
 #[cfg(any(test, feature = "fake"))]
 use fake::FakeState;
@@ -382,8 +501,9 @@ mod fake {
     /// launch-step limit: `launch_step_ended` answers only whether the test has
     /// ended the step. `wait_launch_step` never blocks and answers the same, so
     /// a step that never ends is modelled by it returning `false` at once.
-    /// Its snapshot starts `Unknown`, not listed, in place and may open; the
-    /// last two change only through the control's setters.
+    /// Its snapshot starts `Unknown`, not listed, in place and may open, and
+    /// neither `listed_stays` nor `requests_at_rest`; the last four change
+    /// only through the control's setters.
     pub fn fake_driver_setup() -> (DriverSetupHandle, FakeDriverSetup) {
         let inner = Arc::new(Inner::Fake(FakeState {
             face: Mutex::new(Face {
@@ -393,6 +513,8 @@ mod fake {
                     in_place: true,
                     may_open: true,
                     replacing: false,
+                    listed_stays: false,
+                    requests_at_rest: false,
                 },
                 ended: false,
                 wake: None,
@@ -460,6 +582,20 @@ mod fake {
             self.update(|snapshot| snapshot.replacing = replacing);
         }
 
+        /// What the snapshot's `listed_stays` answers from now on; then
+        /// wakes as [`Self::set`] does.
+        pub fn set_listed_stays(&self, listed_stays: bool) {
+            self.update(|snapshot| snapshot.listed_stays = listed_stays);
+        }
+
+        /// What the snapshot's `requests_at_rest` answers from now on; then
+        /// wakes as [`Self::set`] does. Independent of the fake's launch
+        /// step: a test may say "at rest" without `end_step`, and the fake's
+        /// `request` only counts the call and does not change it.
+        pub fn set_requests_at_rest(&self, requests_at_rest: bool) {
+            self.update(|snapshot| snapshot.requests_at_rest = requests_at_rest);
+        }
+
         fn update(&self, change: impl FnOnce(&mut SetupSnapshot)) {
             let Some(fake) = self.fake() else { return };
             let wake = {
@@ -516,6 +652,7 @@ mod tests {
         assert!(setup.launch_step_ended());
         assert!(setup.wait_launch_step());
         assert_eq!(LAUNCH_STEP_LIMIT, Duration::ZERO);
+        assert_eq!(NOT_LISTED_VERDICT_WITHIN, None);
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -529,6 +666,8 @@ mod tests {
                 in_place: true,
                 may_open: true,
                 replacing: false,
+                listed_stays: false,
+                requests_at_rest: true,
             }
         );
     }
@@ -547,11 +686,15 @@ mod tests {
             in_place: true,
             may_open: true,
             replacing: false,
+            listed_stays: false,
+            requests_at_rest: false,
         };
         assert_eq!(setup.snapshot(), start);
         control.set_in_place(false);
         control.set_may_open(false);
         control.set_replacing(true);
+        control.set_listed_stays(true);
+        control.set_requests_at_rest(true);
         control.set(DriverSetup::Finding, Some(false));
         assert_eq!(
             setup.snapshot(),
@@ -561,11 +704,13 @@ mod tests {
                 in_place: false,
                 may_open: false,
                 replacing: true,
+                listed_stays: true,
+                requests_at_rest: true,
             }
         );
         assert_eq!(setup.state(), DriverSetup::Finding);
         assert_eq!(setup.camera_listed(), Some(false));
-        assert_eq!(wakes.load(Ordering::Relaxed), 4);
+        assert_eq!(wakes.load(Ordering::Relaxed), 6);
         control.set_may_open(true);
         assert!(setup.snapshot().may_open);
     }

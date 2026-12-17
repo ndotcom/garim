@@ -9,7 +9,11 @@
 #   - against a base revision (GARIM_EXTENSION_BASE, a git revision, the
 #     pull request's base in CI), so that `inputs` cannot simply be
 #     refreshed: changed inputs with the same version fail, and so does a
-#     lowered version. A base without the file passes (the first version).
+#     lowered version, and so does a changed profile-expires with the same
+#     version (the date is that of the profile the version was first
+#     released with). A base without the file passes (the first version);
+#     a base of the older form, two lines without the date, is read with
+#     extension-version.sh --base and the date's rule passes it.
 #     Without a base, or with one that cannot be read, CI=true fails and
 #     anywhere else the base cases are skipped with one line saying so.
 #
@@ -79,9 +83,11 @@ check_digest() {
 # check_base <root> <base revision, or empty> <ci 0|1>: the VERSION file
 # against the one at the base revision.
 check_base() {
-    local root=$1 base=$2 ci=$3 version inputs base_version base_inputs base_file=$tmp/base-VERSION
+    local root=$1 base=$2 ci=$3 version inputs expires base_version base_inputs base_expires
+    local base_file=$tmp/base-VERSION
     version=$("$reader" "$root/$version_path") || return 1
     inputs=$("$reader" --inputs "$root/$version_path") || return 1
+    expires=$("$reader" --profile-expires "$root/$version_path") || return 1
     if [[ -z $base ]]; then
         if ((ci)); then
             echo "no base to compare the extension's version with (set GARIM_EXTENSION_BASE)"
@@ -103,13 +109,18 @@ check_base() {
         return 0
     fi
     "${git_command[@]}" -C "$root" show "$base:$version_path" >"$base_file" || return 1
-    if ! base_version=$("$reader" "$base_file" 2>&1); then
+    if ! base_version=$("$reader" --base "$base_file" 2>&1); then
         echo "the VERSION file at the base ($base) is not usable: ${base_version#"extension-version: $base_file: "}"
         return 1
     fi
-    base_inputs=$("$reader" --inputs "$base_file") || return 1
+    base_inputs=$("$reader" --base --inputs "$base_file") || return 1
+    base_expires=$("$reader" --base --profile-expires "$base_file") || return 1
     if [[ $inputs != "$base_inputs" && $version == "$base_version" ]]; then
         echo "inputs changed and the version did not: raise \`version\` in $version_path above $base_version"
+        return 1
+    fi
+    if [[ -n $base_expires && $expires != "$base_expires" && $version == "$base_version" ]]; then
+        echo "profile-expires changed and the version did not: it is the end of the profile $base_version was first released with; raise \`version\` in $version_path to change it"
         return 1
     fi
     if [[ $(version_order "$version" "$base_version") == -1 ]]; then
@@ -235,9 +246,66 @@ to_crlf() {
     rm "$1.lf"
 }
 
+# end_without_a_newline <file> [line]: the file up to its first line equal
+# to <line> ("# extension-inputs: end" by default), which becomes the last
+# line and has no newline.
+end_without_a_newline() {
+    local line text="" last=${2:-"# extension-inputs: end"}
+    while IFS= read -r line; do
+        text+=$line$'\n'
+        [[ $line != "$last" ]] || break
+    done <"$1"
+    printf '%s' "${text%$'\n'}" >"$1"
+}
+
 # digest_of <root>: $digest, empty when extension-inputs.sh refused.
 digest_of() {
     digest=$("$inputs_script" "$1" 2>/dev/null) || digest=""
+}
+
+# About 200 comment lines of about 1 KB each: more than a pipe's buffer, so
+# that a reader stopping before them leaves a writer with lines unwritten.
+filler=$(printf '%01000d' 0)
+bulk_lines=()
+for ((i = 0; i < 200; i++)); do bulk_lines+=("# filler $i $filler"); done
+
+# run_apart: extension-inputs.sh on $root with SIGPIPE ignored, as a CI
+# runner may run it (an ignored signal stays ignored across exec); $status,
+# $printed (standard output) and $err (standard error), read apart.
+run_apart() {
+    status=0
+    err=$( (trap '' PIPE; "$inputs_script" "$root" >"$tmp/out") 2>&1 ) || status=$?
+    printed=$(<"$tmp/out")
+}
+
+# prints_the_digest_alone <name>: status 0, standard output the 64 hex
+# digits alone, standard error empty.
+prints_the_digest_alone() {
+    local ok=0
+    run_apart
+    [[ $status == 0 && $printed =~ ^[0-9a-f]{64}$ && -z $err ]] && ok=1
+    out="status $status; stdout: $printed; stderr: $err"
+    status=$((1 - ok))
+    verdict "$1" 0
+}
+
+# prints_one_line <name> <how> <reason>: a fresh tree, changed by the shell
+# code <how> (which sees $root and $m), is refused with status 1, nothing on
+# standard output and exactly one line "extension-inputs: ..." holding
+# <reason> on standard error, though the bulk follows the offending line.
+prints_one_line() {
+    local ok=0
+    # shellcheck disable=SC2034 # read by the code in $2
+    local m
+    fresh "$1"
+    m=$root/platform/macos
+    eval "$2"
+    run_apart
+    [[ $status == 1 && -z $printed && $err == 'extension-inputs: '* && $err != *$'\n'* &&
+        $err == *"$3"* ]] && ok=1
+    out="status $status; stdout: $printed; stderr: $err"
+    status=$((1 - ok))
+    verdict "$1" 0
 }
 
 # changes <name> <how>: a fresh tree, changed by the shell code <how>
@@ -268,11 +336,7 @@ unchanged() { compare "$1" "$2" same; }
 # ---- cases: the digest ----------------------------------------------------
 
 fresh a_clean_tree_gives_a_digest
-run "$inputs_script" "$root"
-ok=0
-[[ $status == 0 && $out =~ ^[0-9a-f]{64}$ ]] && ok=1
-status=$((1 - ok))
-verdict a_clean_tree_gives_a_digest 0
+prints_the_digest_alone a_clean_tree_gives_a_digest
 
 changes a_changed_source_line 'echo "let more = 2" >>"$m/CameraExtension/main.swift"'
 changes a_changed_library_source_line 'echo "let more = 2" >>"$m/CameraExtension/Library.swift"'
@@ -303,11 +367,23 @@ unchanged a_changed_line_outside_the_marked_cmake_block_changes_nothing \
 unchanged a_changed_line_outside_the_marked_bundle_host_block_changes_nothing \
     'replace_line "$m/scripts/bundle-host.sh" "echo \"after the extension\"" "echo \"after\""'
 unchanged an_unlisted_source_changes_nothing 'echo "let more = 2" >>"$m/CameraExtension/Extra.swift"'
+# The end marker as the last line, without a newline: a loop that dropped a
+# last line without one would miss the marker and refuse the tree.
+unchanged inputs_without_a_final_newline_give_the_same_digest \
+    'end_without_a_newline "$m/CMakeLists.txt"; end_without_a_newline "$m/scripts/bundle-host.sh"'
 unchanged crlf_inputs_give_the_same_digest_as_lf \
     'for f in CMakeLists.txt CameraExtension/main.swift CameraExtension/Library.swift CameraExtension/Info.plist.in \
          CameraExtension/CameraExtension.entitlements scripts/usage-string.sh scripts/bundle-host.sh \
          scripts/release.sh scripts/build.sh; do to_crlf "$m/$f"; done
      to_crlf "$root/i18n/en/macos-extension.ftl"'
+
+# The extension_text assignment as the file's last lines, the last without
+# a newline: a reader that dropped it would hash one line fewer.
+unchanged extension_text_as_the_last_line_without_a_newline_is_hashed \
+    'replace_line "$m/scripts/bundle-host.sh" "    \"\$repository/i18n/en/macos-extension.ftl\")"
+     replace_line "$m/scripts/bundle-host.sh" "extension_text=\$(\"\$(dirname \"\$0\")/usage-string.sh\" --message extension-usage-description \\"
+     printf "%s\n%s" "extension_text=\$(\"\$(dirname \"\$0\")/usage-string.sh\" --message extension-usage-description \\" \
+         "    \"\$repository/i18n/en/macos-extension.ftl\")" >>"$m/scripts/bundle-host.sh"'
 
 # refused <name> <how> <pattern>: a fresh tree, changed by <how>, is refused
 # by extension-inputs.sh with exit 1 and a message holding <pattern>.
@@ -451,6 +527,29 @@ refused compile_definitions_outside_the_block_fail \
 refused compile_options_outside_the_block_fail \
     'echo "add_compile_options(-Onone)" >>"$m/CMakeLists.txt"' \
     'CMakeLists.txt:30:'
+refused a_forbidden_last_line_without_a_newline_fails \
+    'printf "%s" "add_compile_options(-Onone)" >>"$m/CMakeLists.txt"' \
+    'CMakeLists.txt:30: add_compile_options'
+refused a_forbidden_bundle_host_last_line_without_a_newline_fails \
+    'printf "%s" "rm \"\$embedded/x\"" >>"$m/scripts/bundle-host.sh"' \
+    'bundle-host.sh:9: the bundled extension is named outside the marked block: rm "$embedded/x"'
+# The second list closed on the last line, without a newline: read to its
+# close, so the tree is refused for its missing end marker, not for an
+# unclosed list. (The list cannot close the last line of a tree that
+# passes: it must stand inside the block, so the end marker follows it.)
+refused a_list_closed_on_the_last_line_without_a_newline_is_read \
+    'end_without_a_newline "$m/CMakeLists.txt" "  CameraExtension/Stream.swift)"' \
+    "'# extension-inputs: end' (0)"
+# The start line again as the last line, without a newline: counted.
+refused a_start_line_repeated_as_the_last_line_without_a_newline_fails \
+    'printf "%s" "add_executable(CameraExtension" >>"$m/CMakeLists.txt"' \
+    "'add_executable(CameraExtension' appears 2 times"
+# A CRLF bundle-host.sh naming the bundled extension inside its block: the
+# markers are recognised, so the line counts as inside.
+accepted crlf_bundle_host_naming_the_extension_inside_the_block_passes \
+    'replace_line "$m/scripts/bundle-host.sh" "plutil -replace NSSystemExtensionUsageDescription -string \"\$text\" \"\$plist\"" \
+         "plutil -replace NSSystemExtensionUsageDescription -string \"\$text\" \"\$plist\"" "rm \"\$embedded/x\""
+     to_crlf "$m/scripts/bundle-host.sh"'
 refused the_allowed_ditto_line_with_more_on_it_fails \
     'echo "ditto \"\$extension\" \"\$contents/Library/SystemExtensions/\$(basename \"\$extension\")\"; plutil -replace X -string y \"\$embedded/Contents/Info.plist\"" >>"$m/scripts/bundle-host.sh"' \
     'bundle-host.sh:9:'
@@ -478,14 +577,32 @@ refused another_deployment_target_in_build_sh_fails \
 # The allowed mentions outside the block are in every fresh tree; a fresh
 # tree passing (a_clean_tree_gives_a_digest) is that case.
 
+# ---- cases: what extension-inputs.sh prints ------------------------------
+
+fresh a_reader_that_stops_early_leaves_no_broken_pipe
+replace_line "$root/platform/macos/CMakeLists.txt" "  CameraExtension/Stream.swift)" \
+    "  CameraExtension/Stream.swift)" "${bulk_lines[@]}"
+prints_the_digest_alone a_reader_that_stops_early_leaves_no_broken_pipe
+
+prints_one_line a_failing_rule_prints_one_line \
+    'replace_line "$m/CMakeLists.txt" "  CameraExtension/Library.swift" "  CameraExtension/Missing.swift"
+     replace_line "$m/CMakeLists.txt" "  CameraExtension/Stream.swift)" "  CameraExtension/Stream.swift)" "${bulk_lines[@]}"' \
+    'CameraExtension/Missing.swift is listed but does not exist'
+prints_one_line a_bundle_host_rule_failure_prints_one_line \
+    'printf "%s\n" "rm \"\$embedded/x\"" "${bulk_lines[@]}" >>"$m/scripts/bundle-host.sh"' \
+    'bundle-host.sh:9:'
+prints_one_line a_cmake_rule_failure_prints_one_line \
+    'printf "%s\n" "add_compile_options(-Onone)" "${bulk_lines[@]}" >>"$m/CMakeLists.txt"' \
+    'CMakeLists.txt:30:'
+
 # ---- cases: against a base revision --------------------------------------
 
-# set_version <root> <version>: the VERSION file with <version> and the
-# tree's digest.
+# set_version <root> <version> [profile-expires, default 2044-08-09]: the
+# VERSION file with <version>, the tree's digest and the date.
 set_version() {
     local d
     d=$("$inputs_script" "$1")
-    printf 'version = %s\ninputs = %s\n' "$2" "$d" >"$1/$version_path"
+    printf 'version = %s\ninputs = %s\nprofile-expires = %s\n' "$2" "$d" "${3:-2044-08-09}" >"$1/$version_path"
 }
 
 # based <name> <base version, or "none">: a fresh tree committed as the
@@ -556,6 +673,33 @@ base=$("${fixture_git[@]}" -C "$root" rev-parse HEAD)
 set_version "$root" 1.0.1
 run tree_check "$root" "$base" 0
 verdict a_malformed_version_file_at_the_base_fails 1 "the VERSION file at the base ($base) is not usable: "
+
+# The date is that of the profile the version was first released with, so
+# it changes only with the version.
+based the_date_changed_without_the_version_fails 1.0.0
+set_version "$root" 1.0.0 2045-01-01
+run tree_check "$root" "$base" 0
+verdict the_date_changed_without_the_version_fails 1 'profile-expires changed and the version did not'
+
+based the_date_changed_with_the_version_passes 1.0.0
+set_version "$root" 1.0.1 2045-01-01
+run tree_check "$root" "$base" 0
+verdict the_date_changed_with_the_version_passes 0 'fine'
+
+based the_date_unchanged_passes 1.0.0
+run tree_check "$root" "$base" 0
+verdict the_date_unchanged_passes 0 'fine'
+
+# A base of the older form, two lines and no date (the commit before the
+# date was recorded): read, and the date's rule does not apply to it.
+based a_base_of_two_lines_under_a_tree_of_three_passes none
+printf 'version = 1.0.0\ninputs = %s\n' "$("$inputs_script" "$root")" >"$root/$version_path"
+"${fixture_git[@]}" -C "$root" add -A
+fixture_commit "$root"
+base=$("${fixture_git[@]}" -C "$root" rev-parse HEAD)
+set_version "$root" 1.0.0
+run tree_check "$root" "$base" 1
+verdict a_base_of_two_lines_under_a_tree_of_three_passes 0 'fine'
 
 based ci_with_no_base_fails 1.0.0
 run tree_check "$root" "" 1

@@ -17,14 +17,25 @@
 //! from an installed bundle in `/Applications` (not even the read); an
 //! activation is submitted at launch only after the read, and only when a
 //! switched-on copy exists; every read is bounded and every activation's
-//! first answer is capped, so the launch step always ends, and the shell
+//! first answer is capped, so the launch step always ends (a request given
+//! up at its cap keeps its delegate until its last answer), and the shell
 //! counts it ended once the launch-step limit has passed even if its queue
 //! is held up; the delegate and the observer never step the machine inline;
 //! the wake is called once per change of the published snapshot, from the
 //! queue, with no lock held; "may open" never goes back once true. No
 //! device is touched here. Logs carry numbers and fixed text only: no
 //! version string, path, device name or id.
+//!
+//! Stated limits of "listed stays": a read that lags and still shows the
+//! old version when the new device is listed keeps it false until a later
+//! read; what the system does to a request given up at its cap when the
+//! button submits a new one is not measured (it is false while either is
+//! outstanding); and a look that lists the old device while no read has
+//! answered (the launch read pending or failed) is not recorded as one
+//! that saw another version, since only an answered read says which copy
+//! is on.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -34,9 +45,9 @@ use std::time::{Duration, Instant};
 
 use dispatch2::{DispatchQueue, DispatchRetained, DispatchTime};
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
-use objc2_foundation::{NSArray, NSError, NSString};
+use objc2_foundation::{NSArray, NSDictionary, NSError, NSString, NSURL};
 use objc2_system_extensions::{
     OSSystemExtensionErrorCode, OSSystemExtensionErrorDomain, OSSystemExtensionInfo,
     OSSystemExtensionManager, OSSystemExtensionProperties, OSSystemExtensionReplacementAction,
@@ -72,6 +83,86 @@ pub(super) const SETTLE: Duration = Duration::from_secs(15);
 /// cap plus 1 s for the queue's latency.
 pub(crate) const LAUNCH_STEP_LIMIT: Duration =
     Duration::from_secs(READ_BOUND.as_secs() + REQUEST_CAP.as_secs() + 1);
+
+/// The longest the set-up takes, counted from the answer of the reader
+/// watch's first look (the first `Listed(false)` the set-up is given; the
+/// app owns the time up to it), to first say
+/// [`DriverSetup::ApprovedNotVisible`], when all of these hold:
+///
+/// 1. The launch step ended in one of three ways: (a) this run's request
+///    completed (with or without a replacement); (b) this run's replacement
+///    was cancelled by Garim itself because the versions are equal
+///    (developer mode on); (c) the request reached its cap.
+/// 2. Reads: every read answers before its bound (strictly). For (a): a
+///    read submitted at or after the completion, and no later than
+///    [`SETTLE`] after it, shows the copy switched on, and no read submitted
+///    after that one shows it off (the launch's own read, made before the
+///    completion, does not count: it always shows the copy on). For (b) and
+///    (c): every read submitted after the launch's own read shows the copy
+///    switched on.
+/// 3. Looks: every look says "not listed", and no stretch of
+///    `SETTLE - READ_BOUND` passes without a look (the watch's backstop
+///    period is shorter: the first `const` assertion below).
+/// 4. The reader watch was made after the launch step ended by its own
+///    flag, which the caller can see: `wait_launch_step()` returned `true`
+///    (then the first look's answer reaches the set-up after the step that
+///    ended the launch; a watch made after the wait's clock gave up can look
+///    before the completion, by an amount nothing bounds).
+/// 5. The value assumes the set-up's queue delivers its timers on time: any
+///    lateness of that queue adds to it one for one (a caller's margin
+///    covers that; nothing here can).
+///
+/// The worst case inside these is (a) with reads showing the copy off until
+/// the confirming read (`Timer::Confirm`, completion + `SETTLE`): that read
+/// answers "on" just before completion + `SETTLE` + [`READ_BOUND`], the
+/// settle episode begins there, and the verdict is said `SETTLE` later.
+/// Since under 4 the first look's answer is never before the step that
+/// ended the launch, that is within the value counted from the first look's
+/// answer too. A first look later than the completion only shortens what
+/// remains. In (c) the last answer of the request given up at its cap asks
+/// one read, which can put the settle episode's fresh read off by one look
+/// and the verdict by less than [`READ_BOUND`], inside the value
+/// (`a_late_answer_of_a_capped_request_delays_the_verdict_by_less_than_a_reads_bound`).
+///
+/// Not covered, each named:
+///
+/// - the time before the first look's answer (the launch step, bounded by
+///   [`LAUNCH_STEP_LIMIT`] from the making of the driver object, and the
+///   caller's own delay until the watch is made and looks);
+/// - a launch step ended by "needs approval", "after restart" or a failure;
+/// - a read that does not answer before its bound, or fails: a retry
+///   follows and the verdict, if it comes, comes later than this value;
+///   repeated failures end in `Failed(StateUnreadable)`;
+/// - for (a), no read showing the copy on by completion + `SETTLE`: the
+///   state becomes `AwaitingApproval` (an entry is known that is not being
+///   removed) or `NotRequested` (none is) and the set-up asks no later
+///   read of its own: no verdict; a read asked from outside (a refresh of
+///   the window, a change the system reports) can bring one, later than
+///   this value;
+/// - a read asked from outside that is still in flight when the confirming
+///   read is due: it can put the confirming read off and bring the verdict
+///   later than this value;
+/// - a read that shows the copy off after one showed it on, and a camera
+///   listed and then lost: each starts the settle again; not bounded;
+/// - a watch made before the launch step ended by its own flag (condition
+///   4), and a late set-up queue (condition 5);
+/// - no look ever made: the state stays `Unknown`;
+/// - a second request by this run (the button).
+///
+/// Not enforced by any timer: it is what the machine's timers add up to,
+/// held by tests (`the_not_listed_verdict_within_is_the_late_on_timeline`
+/// and the `the_not_listed_verdict_comes_within_its_bound_*` tests).
+pub(crate) const NOT_LISTED_VERDICT_WITHIN: Duration =
+    Duration::from_secs(SETTLE.as_secs() + READ_BOUND.as_secs() + SETTLE.as_secs());
+
+// The bound needs a look inside every stretch of `SETTLE - READ_BOUND`: the
+// fresh read is asked by a look and must answer before the settle passes.
+const _: () =
+    assert!(super::device::BACKSTOP.as_nanos() + READ_BOUND.as_nanos() <= SETTLE.as_nanos());
+// The burst's reads have ended when the confirming read is due: the last
+// burst step plus two reads' bounds (a read in flight at `Timer::Confirm`
+// would delay the confirming read).
+const _: () = assert!(BURST[1].as_nanos() + 2 * READ_BOUND.as_nanos() <= SETTLE.as_nanos());
 
 /// The gap between reads of a failing chain; after the third failure in a
 /// row the camera system may start without knowing the extension's state.
@@ -133,12 +224,32 @@ impl Bounds {
 
 // --- pure parts -----------------------------------------------------------
 
+/// A copy's two version strings (CFBundleVersion,
+/// CFBundleShortVersionString). `Cow` so that the tests' entries can stay
+/// `const`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct VersionPair {
+    pub bundle: Cow<'static, str>,
+    pub short: Cow<'static, str>,
+}
+
 /// One copy of the extension the system knows, as a read reported it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Entry {
     pub enabled: bool,
     pub awaiting: bool,
     pub uninstalling: bool,
+    /// `None` when the system gave either string as nil: unknown, never
+    /// equal to the bundled pair.
+    pub versions: Option<VersionPair>,
+}
+
+/// Both strings, or `None`.
+fn version_pair(bundle: Option<String>, short: Option<String>) -> Option<VersionPair> {
+    Some(VersionPair {
+        bundle: Cow::Owned(bundle?),
+        short: Cow::Owned(short?),
+    })
 }
 
 /// What the last read gave.
@@ -246,7 +357,8 @@ pub(super) enum Skip {
 }
 
 /// Whether the launch submits an activation. Reached only from an installed
-/// bundle (`Start{installed:false}` ends the step before any read).
+/// bundle (a `Start` whose `Here` is not installed ends the step before any
+/// read).
 pub(super) fn launch_decision(read: &Read) -> Launch {
     match read {
         Read::Failed | Read::Pending => Launch::Skip(Skip::ReadFailed),
@@ -364,13 +476,54 @@ pub(super) fn extension_inside(bundle: &Path) -> bool {
     bundle.join(EXTENSION_IN_BUNDLE).is_dir()
 }
 
+/// What the shell finds at start, before anything is submitted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Here {
+    pub installed: bool,
+    /// The bundled extension's versions; `None` when not installed or
+    /// unreadable.
+    pub ours: Option<VersionPair>,
+}
+
 /// `current_exe`, canonicalised (a translocated app then lies outside
 /// `/Applications`), through `bundle_of` and `extension_inside`; any `io`
-/// error is `false`.
-pub(super) fn installed_bundle() -> bool {
-    std::env::current_exe()
+/// error is "not installed". One path for both facts, so the versions come
+/// from the bundle the check accepted. Read once, at start: an update
+/// swaps the bundle under a running process.
+pub(super) fn here() -> Here {
+    let exe = std::env::current_exe()
         .and_then(|exe| exe.canonicalize())
-        .is_ok_and(|exe| bundle_of(&exe).is_some_and(extension_inside))
+        .ok();
+    let app = exe
+        .as_deref()
+        .and_then(bundle_of)
+        .filter(|app| extension_inside(app));
+    Here {
+        installed: app.is_some(),
+        ours: app.and_then(bundled_versions),
+    }
+}
+
+/// The two version strings of `<app>/<EXTENSION_IN_BUNDLE>/Contents/Info.plist`;
+/// `None` if the file cannot be read as a dictionary, or either key is
+/// missing or not a string. Runs in an autorelease pool of its own (the
+/// shell calls it before `handle`'s). Logs nothing.
+pub(super) fn bundled_versions(app: &Path) -> Option<VersionPair> {
+    let plist = app.join(EXTENSION_IN_BUNDLE).join("Contents/Info.plist");
+    autoreleasepool(|_| {
+        let url = NSURL::from_file_path(&plist)?;
+        // SAFETY: `url` is a valid file URL; the method reads the file and
+        // returns a new dictionary or an error, and touches nothing else.
+        // Its values are typed `AnyObject` and checked below before use.
+        let dictionary =
+            unsafe { NSDictionary::<NSString, AnyObject>::dictionaryWithContentsOfURL_error(&url) }
+                .ok()?;
+        let text = |key: &str| {
+            let value = dictionary.objectForKey(&NSString::from_str(key))?;
+            Some(value.downcast::<NSString>().ok()?.to_string())
+        };
+        version_pair(text("CFBundleVersion"), text("CFBundleShortVersionString"))
+    })
 }
 
 // --- the machine ------------------------------------------------------------
@@ -436,9 +589,7 @@ pub(super) enum Timer {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Event {
-    Start {
-        installed: bool,
-    },
+    Start(Here),
     // Plain facts from the delegate, each with the id of its request.
     Found {
         id: u64,
@@ -517,6 +668,9 @@ enum Replaced {
 pub(super) struct Machine {
     bounds: Bounds,
     installed: bool,
+    /// The bundled extension's versions, from `Event::Start`; `None`: not
+    /// installed, or unreadable.
+    ours: Option<VersionPair>,
     phase: Phase,
     read: Read,
     answer: Option<Answer>,
@@ -533,6 +687,9 @@ pub(super) struct Machine {
     /// (id, episode current at its submission)
     read_alive: Option<(u64, u64)>,
     request_alive: Option<u64>,
+    /// Requests given up at their cap that have not had their last answer;
+    /// their delegates are kept, so that answer still comes.
+    outstanding: Vec<u64>,
     /// The alive request has answered something.
     request_answered: bool,
     /// The last read failed; only a change is logged above `debug`.
@@ -597,6 +754,26 @@ pub(super) struct Machine {
     stay_checks: u64,
     /// The camera stayed listed for one look period since the replacement.
     stayed: bool,
+    /// While nothing of this run is outstanding (the launch step ended, no
+    /// request alive, none given up and unanswered): the last id issued
+    /// when that last became true. `None` otherwise.
+    quiet_mark: Option<u64>,
+    /// The last read that answered since `quiet_mark` was taken was
+    /// submitted after it and showed our copy alone (`qualifies`).
+    qualified: bool,
+    /// Listed looks taken in while `qualified`, since the evidence was last
+    /// cleared; saturates at 2. Looks run one at a time on the watch's
+    /// serial queue and each is reported at its end, on the same serial
+    /// queue as the read's answer: of two looks taken in after a read
+    /// answered, the second began after that answer.
+    listed_looks_after_read: u8,
+    /// A look listed the camera while `read` held a switched-on entry of
+    /// other or unknown versions: this process saw the old device, and a
+    /// process that saw it does not see a replaced one. Never cleared.
+    foreign_listed: bool,
+    /// A request of this run answered "after a restart of the Mac", alive
+    /// or after its cap. Never cleared.
+    after_restart_seen: bool,
 }
 
 impl Machine {
@@ -604,6 +781,7 @@ impl Machine {
         Machine {
             bounds,
             installed: false,
+            ours: None,
             phase: Phase::NotStarted,
             read: Read::Pending,
             answer: None,
@@ -616,6 +794,7 @@ impl Machine {
             next_id: 0,
             read_alive: None,
             request_alive: None,
+            outstanding: Vec::new(),
             request_answered: false,
             read_failing: false,
             completed_here: false,
@@ -642,6 +821,11 @@ impl Machine {
             stay_check: None,
             stay_checks: 0,
             stayed: false,
+            quiet_mark: None,
+            qualified: false,
+            listed_looks_after_read: 0,
+            foreign_listed: false,
+            after_restart_seen: false,
         }
     }
 
@@ -671,6 +855,75 @@ impl Machine {
             in_place: self.in_place(),
             may_open: self.opened,
             replacing: self.replacing(),
+            listed_stays: self.listed_stays(),
+            requests_at_rest: self.quiet(),
+        }
+    }
+
+    /// Nothing of this run is outstanding: the launch step has ended, no
+    /// activation is alive, and none given up at its cap is still without
+    /// its last answer.
+    fn quiet(&self) -> bool {
+        self.phase == Phase::Ended && self.request_alive.is_none() && self.outstanding.is_empty()
+    }
+
+    /// See `SetupSnapshot::listed_stays`. `qualified` carries the
+    /// conditions on requests, reads and the bundled versions; two looks
+    /// carry the listing after the read (and a listing now, since any
+    /// not-listed look resets them).
+    fn listed_stays(&self) -> bool {
+        self.qualified
+            && self.listed_looks_after_read == 2
+            && !self.foreign_listed
+            && !self.after_restart_seen
+    }
+
+    /// The read `id`, whose entries `read` now holds, was submitted after
+    /// the quiet mark and shows our copy alone: a switched-on copy of the
+    /// bundled versions, not being uninstalled, and no copy of other or
+    /// unknown versions switched on (being uninstalled or not) or awaiting
+    /// approval.
+    fn qualifies(&self, id: u64) -> bool {
+        let (Some(ours), Some(mark)) = (&self.ours, self.quiet_mark) else {
+            return false;
+        };
+        let entries = self.read.entries();
+        let is_ours = |e: &Entry| e.versions.as_ref() == Some(ours);
+        id > mark
+            && entries
+                .iter()
+                .any(|e| e.enabled && !e.uninstalling && is_ours(e))
+            && !entries.iter().any(|e| e.enabled && !is_ours(e))
+            && !entries.iter().any(|e| e.awaiting && !is_ours(e))
+    }
+
+    /// The last read holds a switched-on entry of other or unknown
+    /// versions, being uninstalled or not.
+    fn other_on(&self) -> bool {
+        let Some(ours) = &self.ours else {
+            return false;
+        };
+        self.read
+            .entries()
+            .iter()
+            .any(|e| e.enabled && e.versions.as_ref() != Some(ours))
+    }
+
+    /// Takes the quiet mark when nothing of this run is outstanding any
+    /// more, drops it when something is; any change of it clears the
+    /// evidence of the reads and looks. Called right after `apply`: quiet
+    /// changes only there, and a read the same step asks is submitted after
+    /// the mark is taken.
+    fn follow_quiet(&mut self) {
+        let mark = match (self.quiet(), self.quiet_mark) {
+            (false, _) => None,
+            (true, None) => Some(self.next_id),
+            (true, kept) => kept,
+        };
+        if mark != self.quiet_mark {
+            self.quiet_mark = mark;
+            self.qualified = false;
+            self.listed_looks_after_read = 0;
         }
     }
 
@@ -696,6 +949,7 @@ impl Machine {
         let unlisted_look = event == Event::Listed(false);
         let was_in_place = self.in_place();
         self.apply(event, &mut out);
+        self.follow_quiet();
         self.follow_first_approval(was_in_place, &mut out);
         self.settle_episode(unlisted_look, &mut out);
         if self.reread && self.read_alive.is_none() && self.installed {
@@ -749,7 +1003,7 @@ impl Machine {
 
     fn apply(&mut self, event: Event, out: &mut Vec<Effect>) {
         match event {
-            Event::Start { installed } => self.start(installed, out),
+            Event::Start(here) => self.start(here, out),
             Event::Timer(timer) => self.timer(timer, out),
             Event::Listed(listed) => self.look(listed, out),
             Event::Request => {
@@ -781,7 +1035,8 @@ impl Machine {
     }
 
     /// A fact the delegate or the shell reported about one request: applied
-    /// only for the alive id of its kind.
+    /// only for the alive id of its kind, except the last answer of a
+    /// request given up at its cap, which only ends that request.
     fn answer(&mut self, event: Event, out: &mut Vec<Effect>) {
         match event {
             Event::Found { id, entries } if self.is_read(id) => {
@@ -819,21 +1074,31 @@ impl Machine {
             {
                 self.request_answered_with(id, &event, out);
             }
+            event @ (Event::Finished { id, .. } | Event::Failed { id, .. })
+                if self.outstanding.contains(&id) =>
+            {
+                self.late_end(id, &event, out);
+            }
             _ => tracing::debug!("an answer of a request that is not alive was ignored"),
         }
     }
 
-    fn start(&mut self, installed: bool, out: &mut Vec<Effect>) {
+    fn start(&mut self, here: Here, out: &mut Vec<Effect>) {
         if self.phase != Phase::NotStarted {
             return;
         }
-        self.installed = installed;
-        if !installed {
+        self.installed = here.installed;
+        if !here.installed {
             tracing::info!("not an installed bundle: nothing is submitted to the system");
             self.read = Read::Failed;
             self.end_launch(out);
             return;
         }
+        // Fixed words: no path and no version string is logged.
+        if here.ours.is_none() {
+            tracing::warn!("the bundled extension's versions could not be read");
+        }
+        self.ours = here.ours;
         // Registered before the read, so a change between the two is not
         // missed.
         out.push(Effect::Observe);
@@ -921,6 +1186,12 @@ impl Machine {
                 }
                 self.read_failing = false;
                 self.read = Read::Entries(entries);
+                // A re-read that qualifies again keeps the looks.
+                let qualifies = self.qualifies(id);
+                if !qualifies || !self.qualified {
+                    self.listed_looks_after_read = 0;
+                }
+                self.qualified = qualifies;
                 if at_launch && self.read.switched_on() {
                     self.in_place_at_launch = true;
                 }
@@ -1026,6 +1297,9 @@ impl Machine {
         };
         self.request_answered = true;
         self.answer = Some(answer);
+        if answer == Answer::AfterRestart {
+            self.after_restart_seen = true;
+        }
         if answer == Answer::NeedsApproval {
             self.approval_without_copy = !self.read.switched_on();
         }
@@ -1089,11 +1363,13 @@ impl Machine {
         }
     }
 
-    /// The request `id` gave no answer within its cap.
+    /// The request `id` gave no answer within its cap: its slot is freed,
+    /// and it stays outstanding, its delegate kept, until its last answer
+    /// (`late_end`).
     fn capped_request(&mut self, id: u64, out: &mut Vec<Effect>) {
         tracing::warn!("the activation request gave no answer within its cap");
         self.request_alive = None;
-        out.push(Effect::Release(id));
+        self.outstanding.push(id);
         self.answer = Some(Answer::Failed(SetupFailure::Other));
         self.capped = true;
         self.reread = true;
@@ -1109,6 +1385,25 @@ impl Machine {
         if self.phase == Phase::Requesting(id) {
             self.end_launch(out);
         }
+    }
+
+    /// The last answer of a request given up at its cap: it is no longer
+    /// outstanding, its delegate goes, and one read is asked. Nothing else
+    /// moves: no answer, launch step, check, window, stay or completion.
+    fn late_end(&mut self, id: u64, event: &Event, out: &mut Vec<Effect>) {
+        self.outstanding.retain(|&o| o != id);
+        if matches!(
+            *event,
+            Event::Finished {
+                result: Finish::AfterReboot,
+                ..
+            }
+        ) {
+            self.after_restart_seen = true;
+        }
+        tracing::info!("{}", late_end_text(event));
+        out.push(Effect::Release(id));
+        self.reread = true;
     }
 
     /// A check armed, fired or due before the replacing request completed
@@ -1230,8 +1525,13 @@ impl Machine {
             tracing::info!("the first look did not find Garim Camera");
         }
         if listed {
+            self.foreign_listed |= self.other_on();
+            if self.qualified {
+                self.listed_looks_after_read = (self.listed_looks_after_read + 1).min(2);
+            }
             self.listed_now(out);
         } else {
+            self.listed_looks_after_read = 0;
             self.unlisted_now(first, out);
         }
     }
@@ -1464,6 +1764,22 @@ fn activation_end_text(event: &Event) -> Option<&'static str> {
     }
 }
 
+/// The INFO line for the last answer of a request given up at its cap:
+/// fixed text, no code.
+fn late_end_text(event: &Event) -> &'static str {
+    match *event {
+        Event::Finished {
+            result: Finish::Completed,
+            ..
+        } => "a request given up at its cap ended: completed",
+        Event::Finished {
+            result: Finish::AfterReboot,
+            ..
+        } => "a request given up at its cap ended: it completes after a restart",
+        _ => "a request given up at its cap ended: failed, cancelled or superseded",
+    }
+}
+
 fn finished(result: Finish) -> Answer {
     match result {
         Finish::Completed => Answer::SaysNothing,
@@ -1508,15 +1824,26 @@ pub(super) struct Shared {
     schedule: Schedule,
     /// Touched on `queue` only; the mutex gives `Sync`.
     machine: Mutex<Machine>,
-    /// At most one read and one activation.
+    /// At most one read and one alive activation, and one activation per
+    /// request given up at its cap until its last answer.
     in_flight: Mutex<Vec<InFlight>>,
     /// The published snapshot as one word (`pack`), so that a reader gets
     /// every fact of one publication in one load. Written on `queue` only,
     /// by `publish` and by `handle` after a caught panic.
     word: AtomicU32,
+    /// Calls of `Driver::request` whose step has not yet published. While
+    /// it is not zero the snapshot does not say the requests are at rest.
+    /// Raised by the caller of `request`, lowered on `queue` only, by the
+    /// block that call queued, after its step.
+    asked: AtomicU32,
     /// A step panicked: the driver can no longer say whether the extension
     /// is in place, so the camera system may open once the launch step has
-    /// ended (`broken_after_launch`).
+    /// ended (`broken_after_launch`), and the word never again says the
+    /// listed camera stays, nor that its requests are at rest. A panic of
+    /// the wake that `request_stepped` calls does not set it: that wake
+    /// runs after the step has ended and published, so the machine and the
+    /// word are whole; `handle` cannot tell a panicking wake from a
+    /// panicking step, and so is broken by either.
     broken: AtomicBool,
     /// When the running `handle` began, in nanoseconds since `made` (at
     /// least 1); 0 while none runs. Known limit: it sees only `handle`, not
@@ -1630,20 +1957,20 @@ impl Driver {
     /// The product's driver: the system's requests, the product's bounds and
     /// the real bundle check. Queues the launch step and returns at once.
     pub(crate) fn system() -> Driver {
-        Driver::new(Box::new(Apple), Bounds::PRODUCT, installed_bundle)
+        Driver::new(Box::new(Apple), Bounds::PRODUCT, here)
     }
 
-    /// Tests pass a fake `System`, their own bounds and `|| true` or
-    /// `|| false`. The bundle check runs on the queue, not the caller's
-    /// thread.
-    pub(super) fn new(system: Box<dyn System>, bounds: Bounds, installed: fn() -> bool) -> Driver {
-        Driver::with_schedule(system, bounds, installed, dispatch_after)
+    /// Tests pass a fake `System`, their own bounds and a function that
+    /// gives what the shell finds at start. The bundle check and the read
+    /// of the bundled versions run on the queue, not the caller's thread.
+    pub(super) fn new(system: Box<dyn System>, bounds: Bounds, here: fn() -> Here) -> Driver {
+        Driver::with_schedule(system, bounds, here, dispatch_after)
     }
 
     fn with_schedule(
         system: Box<dyn System>,
         bounds: Bounds,
-        installed: fn() -> bool,
+        here: fn() -> Here,
         schedule: Schedule,
     ) -> Driver {
         let shared = Arc::new(Shared {
@@ -1654,6 +1981,7 @@ impl Driver {
             machine: Mutex::new(Machine::new(bounds)),
             in_flight: Mutex::new(Vec::new()),
             word: AtomicU32::new(pack(Machine::new(bounds).snapshot())),
+            asked: AtomicU32::new(0),
             broken: AtomicBool::new(false),
             busy_since: AtomicU64::new(0),
             clock_opened: AtomicBool::new(false),
@@ -1667,9 +1995,17 @@ impl Driver {
         });
         let start = Arc::clone(&shared);
         shared.queue.exec_async(move || {
-            start.handle(Event::Start {
-                installed: installed(),
+            // Outside `handle`'s guard, and a dispatch block may not unwind:
+            // a check that panics counts as "not installed", so nothing is
+            // submitted and the launch step ends at once.
+            let here = catch_unwind(here).unwrap_or_else(|_| {
+                tracing::error!("the setup driver's bundle check panicked");
+                Here {
+                    installed: false,
+                    ours: None,
+                }
             });
+            start.handle(Event::Start(here));
         });
         Driver { shared }
     }
@@ -1688,8 +2024,20 @@ impl Driver {
     /// passed without the step's own end, or one step has run longer than
     /// that limit. A clock exit is noticed only here, so it wakes nobody;
     /// once seen it is kept, so "may open" never goes back.
+    ///
+    /// "Requests at rest" is also false while a call of `request` has not
+    /// been stepped (`asked`). The count is loaded before the word, and no
+    /// other order is right: the count is lowered only after that call's
+    /// step has published, so a count of zero read here was either lowered
+    /// already, and the word loaded after it is at least that publication
+    /// (false if the step submitted), or not raised yet, and then the call
+    /// came after this snapshot began, which is a true answer for this
+    /// moment. Loaded the other way round, a reader could take a word from
+    /// before the step and a count from after it, and say "at rest" with
+    /// the request at the system.
     pub(crate) fn snapshot(&self) -> SetupSnapshot {
         let shared = &self.shared;
+        let asked = shared.asked.load(Ordering::Acquire);
         let mut snapshot = unpack(shared.word.load(Ordering::Acquire));
         if !snapshot.may_open {
             if !shared.clock_opened.load(Ordering::Acquire) && shared.clock_exit() {
@@ -1698,11 +2046,20 @@ impl Driver {
             snapshot.may_open =
                 shared.broken_after_launch() || shared.clock_opened.load(Ordering::Acquire);
         }
+        snapshot.requests_at_rest &= asked == 0;
         snapshot
     }
 
     pub(crate) fn request(&self) {
-        self.shared.post(Event::Request);
+        let shared = Arc::clone(&self.shared);
+        // Raised before the block is queued, so the block that lowers it
+        // runs after the raise, and from this call's return on no snapshot
+        // says "at rest" until the step has published.
+        self.shared.asked.fetch_add(1, Ordering::AcqRel);
+        self.shared.queue.exec_async(move || {
+            shared.handle(Event::Request);
+            shared.request_stepped();
+        });
     }
 
     pub(crate) fn refresh(&self) {
@@ -1738,6 +2095,11 @@ impl Driver {
 
     /// Takes "camera listed" from the watch after each of its looks. The
     /// hook holds the driver weakly and only queues the fact.
+    /// `listed_stays` relies on one watch followed once: its looks run one
+    /// at a time and each is reported at its end, so of two listed looks
+    /// taken in after a read answered the second began after it; two
+    /// watches' looks interleave, and every hook-up replays a look that may
+    /// have been made before the read.
     pub(crate) fn follow(&self, watch: &Supervisor) {
         let weak = Arc::downgrade(&self.shared);
         watch.on_look(Box::new(move |present| {
@@ -1766,28 +2128,52 @@ impl Shared {
             // `extern "C"` function), and the wake, a `System` or the
             // machine could panic. After a caught panic the driver is
             // broken: the word keeps its last stored facts, with "may open"
-            // set once the launch step has ended; the machine keeps
-            // whatever the step left (its lock is taken through the
-            // poison), and the effects not yet carried out are dropped. A
-            // launch step that panicked is not ended here, since the
-            // system's answer may still be to come: the launch-step limit
-            // ends it for `Driver::launch_step_ended` and opens the gate
-            // (`clock_exit`), and the guide's value stays as it was.
+            // set once the launch step has ended and "listed stays" and
+            // "requests at rest" cleared for the rest of the process; the
+            // machine keeps whatever the step left (its lock is taken
+            // through the poison), and the effects not yet carried out are
+            // dropped. A launch step that panicked is not ended here, since
+            // the system's answer may still be to come: the launch-step
+            // limit ends it for `Driver::launch_step_ended` and opens the
+            // gate (`clock_exit`), and the guide's value stays as it was.
             if catch_unwind(AssertUnwindSafe(|| self.handle_unguarded(event))).is_err() {
                 tracing::error!("the setup driver's step panicked");
                 self.broken.store(true, Ordering::Release);
                 // The wake may panic again; it runs no machine code.
                 let _ = catch_unwind(AssertUnwindSafe(|| {
+                    // A broken driver cannot say the listed camera stays,
+                    // nor what of its requests is still in flight.
+                    let masked = LISTED_STAYS | REQUESTS_AT_REST;
+                    let before = self.word.fetch_and(!masked, Ordering::AcqRel);
+                    let mut changed = before & masked != 0;
                     if self.broken_after_launch() {
                         let before = self.word.fetch_or(MAY_OPEN, Ordering::AcqRel);
-                        if before & MAY_OPEN == 0 {
-                            self.call_wake();
-                        }
+                        changed |= before & MAY_OPEN == 0;
+                    }
+                    if changed {
+                        self.call_wake();
                     }
                 }));
             }
         });
         self.busy_since.store(0, Ordering::Release);
+    }
+
+    /// Runs on `queue`, after the step of a `request` call has published.
+    /// The count is lowered only here, so an `Event::Request` stepped any
+    /// other way lowers nothing. If nothing is asked any more and the word
+    /// says "at rest", a reader may have seen `false` by the count alone: it
+    /// is woken. `handle` never unwinds, so every raise is lowered once the
+    /// queue reaches its block. A dispatch block may not unwind, and the
+    /// wake is the app's code; its panic does not break the driver (see
+    /// `broken`).
+    fn request_stepped(&self) {
+        if self.asked.fetch_sub(1, Ordering::AcqRel) == 1
+            && self.word.load(Ordering::Acquire) & REQUESTS_AT_REST != 0
+            && catch_unwind(AssertUnwindSafe(|| self.call_wake())).is_err()
+        {
+            tracing::error!("the wake after a stepped request panicked");
+        }
     }
 
     /// A step panicked and the launch step has ended by its own flag: only
@@ -1898,6 +2284,12 @@ impl Shared {
         if self.broken_after_launch() {
             word |= MAY_OPEN;
         }
+        // From a caught panic on, during the launch step too: the machine
+        // keeps whatever the panicking step left, so neither of these two
+        // facts is trusted for the rest of the process.
+        if self.broken.load(Ordering::Acquire) {
+            word &= !(LISTED_STAYS | REQUESTS_AT_REST);
+        }
         if self.word.swap(word, Ordering::AcqRel) != word {
             self.call_wake();
         }
@@ -1965,10 +2357,12 @@ fn decode_listed(listed: u8) -> Option<bool> {
 }
 
 /// The word's bits: 0-7 the state, 8-9 "listed", 10 "in place", 11 "may
-/// open", 12 "replacing".
+/// open", 12 "replacing", 13 "listed stays", 14 "requests at rest".
 const IN_PLACE: u32 = 1 << 10;
 const MAY_OPEN: u32 = 1 << 11;
 const REPLACING: u32 = 1 << 12;
+const LISTED_STAYS: u32 = 1 << 13;
+const REQUESTS_AT_REST: u32 = 1 << 14;
 
 fn pack(snapshot: SetupSnapshot) -> u32 {
     let mut word =
@@ -1982,6 +2376,12 @@ fn pack(snapshot: SetupSnapshot) -> u32 {
     if snapshot.replacing {
         word |= REPLACING;
     }
+    if snapshot.listed_stays {
+        word |= LISTED_STAYS;
+    }
+    if snapshot.requests_at_rest {
+        word |= REQUESTS_AT_REST;
+    }
     word
 }
 
@@ -1993,6 +2393,8 @@ fn unpack(word: u32) -> SetupSnapshot {
         in_place: word & IN_PLACE != 0,
         may_open: word & MAY_OPEN != 0,
         replacing: word & REPLACING != 0,
+        listed_stays: word & LISTED_STAYS != 0,
+        requests_at_rest: word & REQUESTS_AT_REST != 0,
     }
 }
 
@@ -2356,14 +2758,22 @@ fn guarded<R>(fallback: R, body: impl FnOnce() -> R) -> R {
     })
 }
 
+/// One entry of a read. The version strings are sent for by selector, not
+/// through the bindings' getters: those declare them non-null and panic on
+/// a nil, which would lose the whole read; a nil here is an unknown pair.
 fn entry_of(properties: &OSSystemExtensionProperties) -> Entry {
     // SAFETY: the object comes from the system for the duration of the
-    // callback and is read only inside it.
+    // callback and is read only inside it; `bundleVersion` and
+    // `bundleShortVersion` take no argument and return an `NSString` or
+    // nil, which `Option<Retained<NSString>>` receives.
     unsafe {
+        let bundle: Option<Retained<NSString>> = msg_send![properties, bundleVersion];
+        let short: Option<Retained<NSString>> = msg_send![properties, bundleShortVersion];
         Entry {
             enabled: properties.isEnabled(),
             awaiting: properties.isAwaitingUserApproval(),
             uninstalling: properties.isUninstalling(),
+            versions: version_pair(bundle.map(|s| s.to_string()), short.map(|s| s.to_string())),
         }
     }
 }

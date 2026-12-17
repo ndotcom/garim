@@ -586,6 +586,7 @@ mod tests {
             listed: Some(false),
             may_open: true,
             replacing: false,
+            listed_stays: false,
         };
         let step = crate::view_model::setup_step(
             Access::Refused,
@@ -1065,10 +1066,40 @@ mod tests {
         }
     }
 
+    // The resting rule overrides every other row when the window is hidden
+    // and the picture unwanted. One sweep of `every_input`, split by the
+    // published policy; each part asserts how many of its inputs the rule
+    // applies to.
+
     #[test]
-    fn the_resting_rule_overrides_every_other_row_when_hidden_and_unwanted() {
-        let mut seen = 0;
-        for (input, wanted) in every_input() {
+    fn the_resting_rule_overrides_every_other_row_when_hidden_and_unwanted_published_none() {
+        assert_resting_overrides(PUBLISHED[0], 746_496);
+    }
+
+    #[test]
+    fn the_resting_rule_overrides_every_other_row_when_hidden_and_unwanted_published_covered() {
+        assert_resting_overrides(PUBLISHED[1], 746_496);
+    }
+
+    #[test]
+    fn the_resting_rule_overrides_every_other_row_when_hidden_and_unwanted_published_as_is() {
+        assert_resting_overrides(PUBLISHED[2], 373_248);
+    }
+
+    #[test]
+    fn the_resting_rule_overrides_every_other_row_when_hidden_and_unwanted_published_not_covering()
+    {
+        assert_resting_overrides(PUBLISHED[3], 373_248);
+    }
+
+    /// The check of the four tests above over the inputs whose published
+    /// policy is `published`; asserts that the whole part was walked and
+    /// that the rule applied to exactly `applied` of its inputs.
+    fn assert_resting_overrides(published: Option<PolicyOutput>, applied: usize) {
+        let (mut walked, mut seen) = (0_usize, 0_usize);
+        for (input, wanted) in inputs_published(&[published]) {
+            assert_eq!(input.published, published, "{input:?}");
+            walked += 1;
             let row = window_row(&input);
             let applies = !wanted
                 && input.liveness != Liveness::Live
@@ -1086,18 +1117,47 @@ mod tests {
             assert_eq!(shown.sentence, Message::plain(RESTING), "{input:?}");
             seen += 1;
         }
-        assert!(seen > 0);
+        assert_eq!(walked, INPUTS_PER_PUBLISHED, "{published:?}");
+        assert_eq!(seen, applied, "{published:?}");
+    }
+
+    // A known reader while the window is hidden never reads resting. One
+    // sweep of `every_input`, split by the published policy.
+
+    #[test]
+    fn a_known_reader_while_hidden_never_reads_resting_published_none() {
+        assert_a_known_reader_never_rests(PUBLISHED[0]);
     }
 
     #[test]
-    fn a_known_reader_while_hidden_never_reads_resting() {
-        for (input, wanted) in every_input() {
+    fn a_known_reader_while_hidden_never_reads_resting_published_covered() {
+        assert_a_known_reader_never_rests(PUBLISHED[1]);
+    }
+
+    #[test]
+    fn a_known_reader_while_hidden_never_reads_resting_published_as_is() {
+        assert_a_known_reader_never_rests(PUBLISHED[2]);
+    }
+
+    #[test]
+    fn a_known_reader_while_hidden_never_reads_resting_published_not_covering() {
+        assert_a_known_reader_never_rests(PUBLISHED[3]);
+    }
+
+    /// The check of the four tests above over the inputs whose published
+    /// policy is `published`; asserts that the whole part was walked.
+    fn assert_a_known_reader_never_rests(published: Option<PolicyOutput>) {
+        let mut walked = 0_usize;
+        for (input, wanted) in inputs_published(&[published]) {
+            assert_eq!(input.published, published, "{input:?}");
+            walked += 1;
             // A reader the keeper still waits for counts as one.
             if input.readers == Readers::Reading || input.reader_lately {
                 let shown = tray_view(&input, wanted, None);
                 assert_ne!(shown.sentence.id(), RESTING, "{input:?} {wanted}");
             }
         }
+        assert_eq!(walked, INPUTS_PER_PUBLISHED, "{published:?}");
     }
 
     #[test]
@@ -1911,7 +1971,9 @@ mod tests {
     }
 
     /// The four parts above cover `every_input` exactly: one part per
-    /// published value, each asserting its own count.
+    /// published value, each asserting its own count. So do the four parts
+    /// of `the_resting_rule_overrides_every_other_row_when_hidden_and_unwanted_*`
+    /// and `a_known_reader_while_hidden_never_reads_resting_*`.
     const _: () =
         assert!(PUBLISHED.len() * INPUTS_PER_PUBLISHED == 3 * 9 * 9 * 4 * 3 * 6 * 3 * 512 * 3);
 

@@ -85,8 +85,8 @@ pub use no_driver::system_camera;
 pub use reader_watch::system_reader_watch;
 pub use reader_watch::{ReaderWatch, reader_count_stale_after};
 pub use setup::{
-    DriverSetup, DriverSetupHandle, LAUNCH_STEP_LIMIT, SetupFailure, SetupSnapshot, Wake,
-    system_driver_setup,
+    DriverSetup, DriverSetupHandle, LAUNCH_STEP_LIMIT, NOT_LISTED_VERDICT_WITHIN, SetupFailure,
+    SetupSnapshot, Wake, system_driver_setup,
 };
 pub use start::STARTED_BY_CAMERA_ARGUMENT;
 pub use usage::{CameraUsageMonitor, CameraUse, DeviceUid, DeviceUse};

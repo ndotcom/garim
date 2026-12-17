@@ -126,6 +126,9 @@ fn open_window(
             "started by a Garim that restarted itself"
         );
     }
+    if let Some(start) = marker.update_start {
+        tracing::info!(start = ?start, "started by an install");
+    }
     let save_path = settings::default_path();
     let user = save_path
         .as_deref()
@@ -212,6 +215,12 @@ fn open_window(
         start: garim_app::window::StartScreen::Main,
         own_refused: None,
         install_shown: None,
+        // The marker's facts as they are: whether the start shows its
+        // window also needs the tray, which only the window knows
+        // (ADR-0029, the amendment on what an unattended update start
+        // shows).
+        silent_successor: marker.silent,
+        update_start: marker.update_start,
     };
     // Resolved before `run` takes the strings, in the language the window
     // would have used: the message that says it could not be opened.
@@ -474,6 +483,88 @@ mod tests {
                 read.is_some() && said.is_some() && read < said,
                 "{ending:?}"
             );
+        }
+    }
+
+    /// Whether a start shows its window needs the tray's presence, which
+    /// only the window's creator knows, so `open_window` hands the window
+    /// the marker's two facts as they are, once each, and decides nothing
+    /// itself (ADR-0029). No field of the window's parts says the answer.
+    #[test]
+    fn the_product_passes_the_markers_two_facts_and_decides_nothing() {
+        // The removed field as a field or a read of one; a test's name may
+        // still say what it tests.
+        let removed = [concat!("starts", "_unseen:"), concat!(".starts", "_unseen")];
+        for ending in ["\n", "\r\n"] {
+            let main = with_ending(include_str!("main.rs"), ending);
+            let file = compact_outside_tests(&main);
+            let start = file.find("fnopen_window(").unwrap();
+            let body = &file[start..];
+            for pinned in [
+                "silent_successor:marker.silent,",
+                "update_start:marker.update_start,",
+            ] {
+                assert_eq!(body.matches(pinned).count(), 1, "{ending:?}: {pinned}");
+                assert_eq!(file.matches(pinned).count(), 1, "{ending:?}: {pinned}");
+            }
+            for text in [
+                main.as_str(),
+                include_str!("window/app.rs"),
+                include_str!("window/app/tests.rs"),
+                include_str!("../examples/fake_video.rs"),
+            ] {
+                let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+                for form in removed {
+                    assert!(!compact.contains(form), "{ending:?}: {form}");
+                }
+            }
+        }
+    }
+
+    /// An update's start says so in one INFO line with its kind (a
+    /// fieldless enum), right after the successor's line, and nowhere else.
+    #[test]
+    fn an_update_word_is_logged_once_by_kind() {
+        for ending in ["\n", "\r\n"] {
+            let main = with_ending(include_str!("main.rs"), ending);
+            let file = compact_outside_tests(&main);
+            let line = concat!(
+                "ifletSome(start)=marker.update_start{",
+                "tracing::info!(start=?start,\"startedbyaninstall\");}"
+            );
+            assert_eq!(file.matches(line).count(), 1, "{ending:?}");
+            assert_eq!(file.matches("byaninstall\"").count(), 1, "{ending:?}");
+            let successor = file.find("\"startedbyaGarimthatrestarteditself\");}");
+            let said = file.find(line);
+            assert!(
+                successor.is_some() && said.is_some() && successor < said,
+                "{ending:?}"
+            );
+        }
+    }
+
+    /// `run` gives the app which update start this is and whether it is
+    /// the successor of a silent start, before the first screen is
+    /// entered, and leaves the readers' hold its constant bound (only tests
+    /// assign another).
+    #[test]
+    fn run_gives_the_app_its_update_start_and_its_silent_successor() {
+        for ending in ["\n", "\r\n"] {
+            let window = with_ending(include_str!("window/app.rs"), ending);
+            let run: String = run_of(&window)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let opened = run.find("app.open_on(");
+            assert!(opened.is_some(), "{ending:?}: {run}");
+            for line in [
+                "app.update_start=parts.update_start;",
+                "app.silent_successor=parts.silent_successor;",
+            ] {
+                assert_eq!(run.matches(line).count(), 1, "{ending:?}: {line}");
+                assert!(run.find(line) < opened, "{ending:?}: {line}");
+            }
+            assert!(!run.contains("reader_hold_bound"), "{ending:?}: {run}");
         }
     }
 
@@ -1035,6 +1126,8 @@ mod tests {
         // `Option<bool>`: whether the update directory lies on the
         // installed bundle's volume; never a path.
         ("platform/mod.rs", "same_volume=?place.same_volume", 1),
+        // `UpdateStart`: fieldless, the kind of an update's start.
+        ("main.rs", "start=?start", 1),
         // `Answer`: fieldless.
         ("platform/linux.rs", "?answer", 1),
         // `Option<bool>` twice.

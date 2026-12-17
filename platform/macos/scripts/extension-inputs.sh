@@ -81,10 +81,18 @@
 # writes into the built extension before it is copied.
 #
 # usage: extension-inputs.sh <repository root>
-# Exit 0 with the 64 lower-case hex digits on stdout and nothing else; 1
-# with a sentence on stderr when an input is missing or a marker, a list or
-# the deployment target is wrong; 64 for bad usage. Needs bash 3.2 or
-# later, grep and shasum (macOS) or sha256sum (Linux).
+# Exit 0 with the 64 lower-case hex digits and a newline on stdout and
+# nothing else, and nothing on stderr from this script (the hashing tool
+# may print warnings of its own); 1 with nothing on stdout and exactly one
+# line "extension-inputs: <reason>" on stderr on a failed rule (a marker, a
+# list or the deployment target wrong) or an input that is missing or
+# cannot be read (checked before any file is read); 64
+# with the usage line for bad usage. Needs bash 3.2 or later, grep and
+# shasum (macOS) or sha256sum (Linux).
+#
+# A loop that may leave early (break, or fail, which exits) reads its file
+# directly, never from a process writing into a pipe: a writer left behind
+# would, where SIGPIPE is ignored, print "write error" lines on stderr.
 
 set -euo pipefail
 
@@ -119,7 +127,8 @@ for f in "$cmake_file" "$bundle_host" "$release" "$build" "${single_inputs[@]}";
 done
 
 # lines_of <file>: the file's lines, each with one trailing CR stripped; a
-# last line without a newline is kept.
+# last line without a newline is kept. Only for readers that read to the
+# end (the hashing tool, grep -o).
 lines_of() {
     local line
     while IFS= read -r line || [[ -n $line ]]; do
@@ -132,7 +141,8 @@ lines_of() {
 # begin before end.
 block() {
     local line begins=0 ends=0 state=before
-    while IFS= read -r line; do
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
         if [[ $line == "$begin_marker" ]]; then
             begins=$((begins + 1))
             [[ $state != before ]] || state=inside
@@ -144,7 +154,7 @@ block() {
         else
             [[ $2 != outside ]] || printf '%s\n' "$line"
         fi
-    done < <(lines_of "$root/$1")
+    done <"$root/$1"
     [[ $begins -eq 1 && $ends -eq 1 && $state == after ]] ||
         fail "$1: '$begin_marker' ($begins) and then '$end_marker' ($ends) must each stand once, in that order"
 }
@@ -154,9 +164,13 @@ block() {
 listed() {
     local start=$1 line token found=0 closed=0 count=0 starts=0
     local tokens=()
-    while IFS= read -r line; do [[ $line != "$start" ]] || starts=$((starts + 1)); done < <(lines_of "$root/$cmake_file")
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        [[ $line != "$start" ]] || starts=$((starts + 1))
+    done <"$root/$cmake_file"
     [[ $starts -eq 1 ]] || fail "$cmake_file: '$start' appears $starts times, wanted once"
-    while IFS= read -r line; do
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
         if ((!found)); then
             [[ $line != "$start" ]] || found=1
             continue
@@ -177,7 +191,7 @@ listed() {
             count=$((count + 1))
         done
         ((!closed)) || break
-    done < <(lines_of "$root/$cmake_file")
+    done <"$root/$cmake_file"
     ((closed)) || fail "$cmake_file: the list of '$start' is not closed"
     ((count)) || fail "$cmake_file: the list of '$start' is empty"
 }
@@ -191,7 +205,8 @@ BUNDLE_HOST_MENTIONS=('mkdir -p "$contents/MacOS" "$contents/Frameworks" "$conte
 # check_bundle_host_rules: the rule on bundle-host.sh of the header.
 check_bundle_host_rules() {
     local line number=0 state=before stripped mention allowed
-    while IFS= read -r line; do
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
         number=$((number + 1))
         if [[ $line == "$begin_marker" || $line == "$end_marker" ]]; then
             [[ $state == before ]] && state=inside || state=after
@@ -205,21 +220,22 @@ check_bundle_host_rules() {
         for mention in "${BUNDLE_HOST_MENTIONS[@]}"; do [[ $stripped != "$mention" ]] || allowed=1; done
         ((allowed)) ||
             fail "$bundle_host:$number: the bundled extension is named outside the marked block: $stripped"
-    done < <(lines_of "$root/$bundle_host")
+    done <"$root/$bundle_host"
 }
 
 # extension_text_lines: the lines of bundle-host.sh that assign
 # extension_text, with their continuation lines; fails when there is none.
 extension_text_lines() {
     local line continued=0 count=0
-    while IFS= read -r line; do
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
         if ((continued)) || [[ $line =~ ^[[:space:]]*extension_text= ]]; then
             printf '%s\n' "$line"
             count=$((count + 1))
             continued=0
             [[ $line != *\\ ]] || continued=1
         fi
-    done < <(lines_of "$root/$bundle_host")
+    done <"$root/$bundle_host"
     ((count)) || fail "$bundle_host: no line assigns extension_text, the extension's usage text"
 }
 
@@ -230,7 +246,8 @@ check_cmake_rules() {
     local pulled_in='(^|[^A-Za-z0-9_])([Ii][Nn][Cc][Ll][Uu][Dd][Ee]|[Aa][Dd][Dd]_[Ss][Uu][Bb][Dd][Ii][Rr][Ee][Cc][Tt][Oo][Rr][Yy])[[:space:]]*\('
 
     block "$cmake_file" outside >/dev/null
-    while IFS= read -r line; do
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
         number=$((number + 1))
         if [[ $line == "$begin_marker" || $line == "$end_marker" ]]; then
             [[ $state == before ]] && state=inside || state=after
@@ -257,7 +274,7 @@ check_cmake_rules() {
             fail "$cmake_file:$number: ${BASH_REMATCH[2]} outside the marked block, other than as a path or an allowed mention: $line"
         [[ ! $line =~ CameraExtension/[^[:space:]\)\"]*\.swift ]] ||
             fail "$cmake_file:$number: ${BASH_REMATCH[0]} outside the marked block: a source the digest would not read"
-    done < <(lines_of "$root/$cmake_file")
+    done <"$root/$cmake_file"
     listed=$(grep -c . <<<"$sources")
     [[ $swift -eq $listed ]] ||
         fail "$cmake_file: the marked block names $swift .swift files, the two lists $listed: a source outside the lists"
@@ -273,17 +290,18 @@ deployment_targets() {
 }
 
 deployment_target() {
-    local values value count=0
+    local values values_build value count=0
     values=$(deployment_targets "$release")
     while IFS= read -r value; do [[ -z $value ]] || count=$((count + 1)); done <<<"$values"
     [[ $count -eq 1 && -n $values ]] ||
         fail "$release: -DCMAKE_OSX_DEPLOYMENT_TARGET= must appear exactly once with a value, found $count"
+    values_build=$(deployment_targets "$build")
     count=0
     while IFS= read -r value; do
         [[ -n $value ]] || continue
         count=$((count + 1))
         [[ $value == "$values" ]] || fail "$build: -DCMAKE_OSX_DEPLOYMENT_TARGET=$value is not release.sh's $values"
-    done < <(deployment_targets "$build")
+    done <<<"$values_build"
     ((count)) || fail "$build: no -DCMAKE_OSX_DEPLOYMENT_TARGET=, wanted release.sh's $values"
     echo "$values"
 }

@@ -908,7 +908,7 @@ mod tests {
             (
                 Locale::Ko,
                 KO_WINDOW,
-                "가림 창을 열 수 없어서 Garim Camera로 카메라 화면을 보낼 수 없어요. 이 컴퓨터의 그래픽 드라이버를 업데이트하면 해결될 수 있어요.",
+                "가림 창을 열 수 없어서 Garim Camera로 카메라 영상을 보낼 수 없어요. 이 컴퓨터의 그래픽 드라이버를 업데이트하면 해결될 수 있어요.",
             ),
         ];
         for (locale, source, text) in pairs {
@@ -1075,24 +1075,24 @@ mod tests {
         );
         assert_eq!(
             korean.label("state-strip-as-is-last-sent"),
-            "가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 화면이 남아 있을 수 있어요"
+            "가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 영상이 남아 있을 수 있어요"
         );
         assert_eq!(
             korean.label("state-strip-other-feeder"),
-            "다른 프로그램이 Garim Camera에 화면을 보내고 있어요. 가림의 화면이 아니에요"
+            "다른 프로그램이 Garim Camera에 영상을 보내고 있어요. 가림의 영상이 아니에요"
         );
         // The Korean is the maintainer's accepted text; the English a draft.
         let solid = "state-strip-face-lost-solid";
         assert_eq!(
             korean.label(solid),
-            "얼굴을 못 찾아서 검은 화면을 보내고 있어요"
+            "얼굴을 못 찾아서 검은 영상을 보내고 있어요"
         );
         assert!(!marked_draft(KO_STATE, solid), "{solid} is still marked");
         assert!(marked_draft(EN_STATE, solid), "en {solid} is not marked");
         assert_eq!(korean.label("state-badge-not-connected"), "연결 안 됨");
         assert_eq!(
             korean.label("state-strip-not-feeding"),
-            "Garim Camera에 화면을 보내지 못하고 있어요. 회의 앱에는 나가지 않아요"
+            "Garim Camera에 영상을 보내지 못하고 있어요. 회의 앱에는 나가지 않아요"
         );
         // ui-spec section 5's menu items.
         assert_eq!(korean.label("tray-open"), "가림 열기");
@@ -1265,6 +1265,79 @@ mod tests {
                 panic!("{tag}: {errors:?}");
             }
             assert_eq!(ids_in(source), BTreeSet::from(INSTALLER_IDS), "{tag}");
+        }
+    }
+
+    /// Every Korean source by its file name: the app's bundle and the two
+    /// read only by the platform builds.
+    const KO_SOURCES: [(&str, &str); 11] = [
+        ("state.ftl", KO_STATE),
+        ("start.ftl", KO_START),
+        ("window.ftl", KO_WINDOW),
+        ("tray.ftl", KO_TRAY),
+        ("controls.ftl", KO_CONTROLS),
+        ("settings.ftl", KO_SETTINGS),
+        ("about.ftl", KO_ABOUT),
+        ("setup.ftl", KO_SETUP),
+        ("help.ftl", KO_HELP),
+        ("macos.ftl", KO_MACOS),
+        ("installer.ftl", KO_INSTALLER),
+    ];
+
+    /// A Korean file added under `i18n/ko` without a place in
+    /// [`KO_SOURCES`] would escape the word guard below.
+    #[test]
+    fn ko_sources_name_every_korean_file() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../i18n/ko");
+        let on_disk: BTreeSet<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".ftl"))
+            .collect();
+        let listed: BTreeSet<String> = KO_SOURCES
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        assert_eq!(on_disk, listed);
+    }
+
+    /// The Korean strings call the camera picture 영상. 화면 stays only
+    /// where it means a display (`start-no-local-display`, and the second
+    /// one of `help-blurred-1`: "look straight at the screen") and in the
+    /// maintainer's own story (`about-readme-2`, the README's text). A new
+    /// 화면 fails here so that its author decides which it means. Every
+    /// line that is not a comment counts for the message whose `id =` line
+    /// came last, so continuation and variant lines count too; the total
+    /// catches a line before any id. Read by lines from text with either
+    /// line ending, so a CRLF checkout reads the same.
+    #[test]
+    fn korean_strings_say_hwamyeon_only_for_a_display_or_the_story() {
+        const WORD: &str = "화면";
+        let expected = BTreeMap::from([
+            ("about-readme-2".to_owned(), 1),
+            ("help-blurred-1".to_owned(), 1),
+            ("start-no-local-display".to_owned(), 2),
+        ]);
+        for ending in ["\n", "\r\n"] {
+            let mut per_message: BTreeMap<String, usize> = BTreeMap::new();
+            let mut total = 0;
+            for (name, source) in KO_SOURCES {
+                let text = source.replace("\r\n", "\n").replace('\n', ending);
+                let mut current: Option<&str> = None;
+                for line in text.lines().filter(|line| !line.starts_with('#')) {
+                    if let Some(id) = scanned_id(line) {
+                        current = Some(id);
+                    }
+                    let count = line.matches(WORD).count();
+                    total += count;
+                    if count > 0 {
+                        let id = current.unwrap_or(name);
+                        *per_message.entry(id.to_owned()).or_default() += count;
+                    }
+                }
+            }
+            assert_eq!(per_message, expected, "{ending:?}");
+            assert_eq!(total, 4, "{ending:?}");
         }
     }
 
@@ -1630,7 +1703,7 @@ mod tests {
             ),
             (
                 "settings-cover-detail",
-                "얼굴을 찾을 수 없으면 화면 통째로 검은색으로 바꿔요.",
+                "얼굴을 찾을 수 없으면 영상 통째로 검은색으로 바꿔요.",
             ),
             (
                 "settings-as-is-detail",
@@ -1642,11 +1715,11 @@ mod tests {
             ),
             (
                 "confirm-as-is-title",
-                "얼굴을 못 찾으면 화면을 그대로 보여줄까요?",
+                "얼굴을 못 찾으면 영상을 그대로 보여줄까요?",
             ),
             (
                 "confirm-as-is-body",
-                "얼굴을 찾지 못하는 동안에는 얼굴이 가려지지 않은 화면이 회의 앱에 그대로 나가요.",
+                "얼굴을 찾지 못하는 동안에는 얼굴이 가려지지 않은 영상이 회의 앱에 그대로 나가요.",
             ),
             ("confirm-as-is-keep", "가린 채로 두기"),
             ("confirm-as-is-show", "그대로 보여주기"),
@@ -1663,17 +1736,6 @@ mod tests {
             assert!(!marked_draft(KO_SETTINGS, id), "{id} is marked a draft");
             assert!(marked_draft(EN_SETTINGS, id), "en {id} is not marked");
         }
-    }
-
-    /// ui-spec 7.1's English source text for the maker's note, copied from
-    /// the spec: the three English paragraphs are that text, split.
-    #[test]
-    fn the_english_note_is_ui_specs_text() {
-        let spec = "I met someone on a blind date. She sits through seven hours of online classes a day, and wearing a mask the whole time was giving her skin trouble. It stayed with me. I thought: what if she did not have to wear one, as long as the screen showed one? So I made Garim. Others must have the same trouble, so it is free for anyone. I hope it helps.";
-        let english = Strings::new(Locale::En);
-        let paragraphs = ["about-story-1", "about-story-2", "about-story-3"];
-        let joined: Vec<String> = paragraphs.iter().map(|id| english.label(id)).collect();
-        assert_eq!(joined.join(" "), spec);
     }
 
     /// The Korean `about.ftl` messages that are not the maintainer's own text:
@@ -1801,16 +1863,13 @@ mod tests {
 
     /// A Korean `about.ftl` message carries a draft mark exactly when its id is
     /// in [`KO_ABOUT_DRAFTS`]: the rest is ui-spec 7.1's Korean, the
-    /// maintainer's own text. In English the note is ui-spec's own text;
-    /// the README's story, the author's name, the nickname and the
-    /// copyright line are the maintainer's, and `GitHub` is a name: all
-    /// unmarked; every other English line is a draft.
+    /// maintainer's own text. In English the README's story, the author's
+    /// name, the nickname and the copyright line are the maintainer's, and
+    /// `GitHub` is a name: all unmarked; every other English line is a
+    /// draft.
     #[test]
     fn the_about_drafts_are_marked() {
         let own = [
-            "about-story-1",
-            "about-story-2",
-            "about-story-3",
             "about-readme-1",
             "about-readme-2",
             "about-readme-3",
@@ -2053,12 +2112,12 @@ mod tests {
         ),
         (
             "help-grey-title",
-            "상대방에게 회색 화면만 보여요",
+            "상대방에게 회색 영상만 보여요",
             "Others see only a grey picture",
         ),
         (
             "help-grey-1",
-            "가림이 보낼 수 있는 화면이 없으면 Garim Camera로 회색 화면이 나가요.",
+            "가림이 보낼 수 있는 영상이 없으면 Garim Camera로 회색 영상이 나가요.",
             "When Garim has no picture it can send, Garim Camera sends a grey one.",
         ),
         (
@@ -2068,12 +2127,12 @@ mod tests {
         ),
         (
             "help-blurred-title",
-            "화면 전체가 흐려요",
+            "영상 전체가 흐려요",
             "The whole picture is blurred",
         ),
         (
             "help-blurred-1",
-            "화면 전체가 흐리다면 가림이 얼굴을 못 찾은 거예요. 화면을 정면으로 보고 얼굴 쪽을 밝게 해 주세요.",
+            "영상 전체가 흐리다면 가림이 얼굴을 못 찾은 거예요. 화면을 정면으로 보고 얼굴 쪽을 밝게 해 주세요.",
             "If the whole picture is blurred, Garim did not find your face. Face the screen and light your face.",
         ),
         (
@@ -2083,17 +2142,17 @@ mod tests {
         ),
         (
             "help-mask-blur-title",
-            "얼굴 하나만 흐려지거나 화면이 잠깐 멈춰요",
+            "얼굴 하나만 흐려지거나 영상이 잠깐 멈춰요",
             "One face is blurred, or the picture stops for a moment",
         ),
         (
             "help-mask-blur-1",
-            "마스크 방식에서는 마스크를 제대로 씌울 수 있을 때까지 그 얼굴을 흐리게 가려요. 씌운 마스크를 믿을 수 없게 되면 몇 초 동안 조금 전 화면을 그대로 보내기도 해요.",
+            "마스크 방식에서는 마스크를 제대로 씌울 수 있을 때까지 그 얼굴을 흐리게 가려요. 씌운 마스크를 믿을 수 없게 되면 몇 초 동안 조금 전 영상을 그대로 보내기도 해요.",
             "With the Mask style, Garim blurs a face until it can place the mask. If a mask can no longer be trusted, it may send an earlier picture for a few seconds.",
         ),
         (
             "help-mask-blur-2",
-            "마스크를 아예 쓸 수 없으면 얼굴은 계속 흐리게 가려져요. 다른 방식을 골랐다가 '마스크'를 다시 고르면 다시 시도해요. 가림 창을 닫아 둔 동안에는 화면 위의 안내가 보이지 않아요.",
+            "마스크를 아예 쓸 수 없으면 얼굴은 계속 흐리게 가려져요. 다른 방식을 골랐다가 '마스크'를 다시 고르면 다시 시도해요. 가림 창을 닫아 둔 동안에는 영상 위의 안내가 보이지 않아요.",
             "If masks can't be used at all, faces stay blurred. Choose another style and then \"Mask\" again, and Garim tries again. While Garim's window is closed, nothing on screen tells you this.",
         ),
         (
@@ -2108,12 +2167,12 @@ mod tests {
         ),
         (
             "help-bare-2",
-            "설정에서 '그대로 보여주기'를 골랐다면, 얼굴을 못 찾는 동안 화면이 가려지지 않고 그대로 나가요.",
+            "설정에서 '그대로 보여주기'를 골랐다면, 얼굴을 못 찾는 동안 영상이 가려지지 않고 그대로 나가요.",
             "If \"Show as is\" is chosen in Settings, the picture goes out uncovered while no face is found.",
         ),
         (
             "help-bare-off",
-            "가리는 방식에서 '비활성'을 골랐다면, 얼굴을 가리지 않고 화면이 그대로 나가요.",
+            "가리는 방식에서 '비활성'을 골랐다면, 얼굴을 가리지 않고 영상이 그대로 나가요.",
             "If \"Off\" is chosen as the cover style, the picture goes out with no face covered.",
         ),
         (
@@ -2629,7 +2688,7 @@ mod tests {
         (
             "setup-access-body",
             "Then Garim puts a mask on your face on screen.",
-            "허용하면 화면 속 얼굴에 마스크를 씌워 드려요.",
+            "허용하면 영상 속 얼굴에 마스크를 씌워 드려요.",
         ),
         ("setup-access-button", "Get started", "시작하기"),
     ];

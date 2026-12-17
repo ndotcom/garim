@@ -59,11 +59,12 @@ the installed copy's; equal, it keeps the installed copy. Each replacement
 ends the running extension, so a release that does not change the
 extension leaves the installed one alone.
 
-`CameraExtension/VERSION` holds exactly two lines:
+`CameraExtension/VERSION` holds exactly three lines:
 
 ```
 version = 1.0.0
 inputs = <64 lower-case hex digits>
+profile-expires = <YYYY-MM-DD>
 ```
 
 `inputs` is what `scripts/extension-inputs.sh <repository root>` prints:
@@ -88,11 +89,29 @@ When any of these changes, raise `version` (x.y.z, compared field by field
 as numbers) and set `inputs` to the new digest; the version may also be
 raised by hand at any time (for a new toolchain or signature, which the
 digest does not see), and is never lowered or reused.
+
+`profile-expires` is the UTC day on which the extension's provisioning
+profile ends: the profile with which the current `version` was first
+released, since an installed copy keeps that profile for as long as its
+version stands. The releaser writes it with the new `version`, before the
+tag, since the forms that sign read it from the tag's commit and pass it to
+`sign.sh`, and the date may not change later without a new version. It is
+the first ten characters of the `ExpirationDate` of the extension profile
+the release will be signed with: decode the profile with `security cms -D
+-i <profile>`, as `sign.sh` does, and read that key from the property list
+it prints. A recorded day later than the profile's end is refused by
+`sign.sh` (`--extension-profile-not-before`); an earlier one is accepted.
+The line `profile for <TEAM>.me.netwalk.garim.camera-extension valid until
+<timestamp>` that `sign.sh` prints when it signs confirms the date. It is
+checked for its shape only, and it does not enter the digest.
+
 `scripts/tests/extension-version-test.sh` fails when the digest is not the
 file's, and, against `GARIM_EXTENSION_BASE` (a git revision, the pull
 request's base in CI, where the test fails without one), when `inputs` changed and
-`version` did not, or `version` went down. `release.sh` refuses to build
-when the digest is not the file's.
+`version` did not, when `profile-expires` changed and `version` did not
+(a base of the older two-line form, without the date, is exempt), or
+`version` went down. `release.sh` refuses to build when the digest is not
+the file's.
 
 | | host short | host `CFBundleVersion` | extension short | extension `CFBundleVersion` |
 | --- | --- | --- | --- | --- |
@@ -287,8 +306,12 @@ bundle that holds the runtime library or the models.
 The host bundle is signed with `--host` before the bundle:
 
 ```sh
-scripts/sign.sh --host [--keychain <file>] build/HostBundle/Garim.app <app profile> <extension profile> [--minimum report]
+scripts/sign.sh --host [--keychain <file>] [--extension-profile-not-before <YYYY-MM-DD>] build/HostBundle/Garim.app <app profile> <extension profile> [--minimum report]
 ```
+
+`--extension-profile-not-before` takes the `profile-expires` of
+`CameraExtension/VERSION` (`release.sh` passes it) and refuses an extension
+profile that ends on an earlier day.
 
 Its first line names the host bundle and the app's entitlements file,
 `HostApp/HostApp.entitlements` (the tool's entitlements and the camera).
@@ -328,12 +351,17 @@ unsigned image from it, and uploads the page as the artifact
 "third-party-licenses" and the image as the artifact
 "garim-macos-arm64-unsigned-dmg"; `fetch-licence-page.sh` finds the job
 and the page's artifact by those names, so a rename in the workflow breaks
-it. The workflow's `publish` job runs only on a tag's push, never on a
-manual run, needs `sign` and `macos-dmg`, and attaches only the signed
-update manifest (`garim-update.txt`), never the page or the unsigned
-image; the Linux archives and the Windows Setups are built as checks and
-not attached. What the draft must hold before it is published is checked
-as `docs/release.md` says ("Check the draft before publishing").
+it. The workflow's jobs `publish`, `sign` and `attach` run only on a
+tag's push, never on a manual run. `publish` needs `macos-dmg` and makes
+the draft release with generated notes, holding no file; `attach` needs
+`publish` and `sign` and attaches the four signed files to the draft (the
+signed image, the update zip and their two `.sha256` files). The signed
+update manifest (`garim-update.txt`) is attached later by the workflow
+`sign-update.yml`, started by hand on the tag. The page and the unsigned
+image are never attached; the Linux archives and the Windows Setups are
+built as checks and not attached. What the draft must hold before it is
+published is checked as `docs/release.md` says ("Check the draft before
+publishing").
 
 The signed image is made within 90 days of the tag's push, the default
 time GitHub keeps a run's artifacts. After that the page is gone, and the
@@ -381,6 +409,15 @@ signing key builds nothing. `release.sh` has four forms:
 | B | `--unsigned --for-signing --third-party-licences <file> --out <dir>` | yes | no | the unsigned image and `Garim-<version>-macos-arm64-unsigned-bundle.zip` (off the tag `…-unsigned-bundle-<first 12 of the commit>.zip`) |
 | C | `--sign-bundle <archive> --bundle-sha256 <hex> --app-profile <file> --extension-profile <file> --notary-profile <name> [--keychain <file>] --out <dir>` | no | yes | what D leaves |
 | D | `--app-profile <file> --extension-profile <file> --notary-profile <name> [--keychain <file>] --out <dir>` | yes | yes | the signed image, the update file and their two `.sha256` files |
+
+A, B and D refuse to start, before anything is built, when the
+`profile-expires` of `CameraExtension/VERSION` is less than five years
+after today's UTC day (`date -u`): the extension's version is then raised
+with a new profile and its end date. C builds nothing and does not make
+this check. C and D pass the recorded day to `sign.sh` as
+`--extension-profile-not-before`, which refuses, before anything is
+signed, an extension profile that ends on an earlier day (a recorded date
+beyond the profile in use).
 
 B refuses ignored paths and the Cargo and Rust variables as D does, packs
 the checked, unsigned bundle with `ditto -c -k --keepParent --norsrc

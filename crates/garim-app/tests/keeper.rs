@@ -3986,6 +3986,26 @@ fn no_loop_is_started_for_a_reader_until_the_app_allows_it() {
     );
 }
 
+/// The app's hold of readers after an update reaches the keeper only as
+/// reader starts not allowed; the source must still be asked for its
+/// readers in every turn, with no window, whatever the switch says: that
+/// call makes the source and its reader watch, whose looks the driver's
+/// "the listed camera stays" needs (ADR-0029, the amendment's item 4).
+#[test]
+fn the_hold_does_not_keep_the_source_from_being_asked() {
+    let rig = reader_starts_off_rig();
+    for allowed in [None, Some(false), Some(true), Some(false)] {
+        if let Some(allowed) = allowed {
+            rig.keeper().allow_reader_starts(allowed);
+        }
+        rig.wait_turn();
+        let before = rig.turns_taken();
+        rig.turns(3);
+        let asked = rig.turns_taken() - before;
+        assert!(asked >= 3, "{allowed:?}: asked {asked} times in 3 turns");
+    }
+}
+
 #[test]
 fn allowing_reader_starts_with_a_reader_present_starts_the_loop() {
     let mut rig = reader_starts_off_rig();

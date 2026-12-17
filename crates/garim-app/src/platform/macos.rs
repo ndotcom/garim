@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The macOS tray, the address opener ([`open`]), the window's animation
-//! ([`window_animation`]), the loop threads'
+//! ([`window_animation`]) and opacity ([`window_opaque`]; safe), the loop threads'
 //! class ([`raise_loop_thread`]), the calls of a Garim that restarts
 //! itself ([`launch_new_instance`] and its neighbours; all safe), and the
 //! code-signing calls of the check at start ([`start_self_check`]; safe).
@@ -54,8 +54,8 @@ use objc2_foundation::{
 use super::self_check::{self, CheckError, Signing};
 use super::tray_menu::{SIDE, actions, decoded, event_for, menu_text};
 use super::{
-    Address, Frontmost, Launch, LoopThread, NoTray, RaiseStep, Raised, ThreadClass, TrayLabels,
-    bundle_of, frontmost_of, log_failure, successor_environment,
+    Address, Frontmost, Handed, Launch, LoopThread, NoTray, RaiseStep, Raised, ThreadClass,
+    TrayLabels, bundle_of, frontmost_of, log_failure, successor_environment,
 };
 use crate::updater::{SelfCheck, SelfOff, SelfVerdict};
 use crate::view_model::tray::{Glyph, TrayPresence};
@@ -250,6 +250,26 @@ pub(super) fn window_animation(on: bool) {
     }
 }
 
+/// Sets `alphaValue` to 1 (`opaque`) or 0 on the application's titled
+/// windows and returns how many it set; 0 off the main thread. The
+/// windows are found as [`window_animation`] finds them, without its
+/// check of the animation behaviour: a window must be made opaque again
+/// whatever its behaviour. The callers log what a count of 0 means.
+pub(super) fn window_opaque(opaque: bool) -> usize {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return 0;
+    };
+    let alpha = if opaque { 1.0 } else { 0.0 };
+    let mut set = 0;
+    for window in NSApplication::sharedApplication(mtm).windows().iter() {
+        if window.styleMask().contains(NSWindowStyleMask::Titled) {
+            window.setAlphaValue(alpha);
+            set += 1;
+        }
+    }
+    set
+}
+
 /// The frontmost application, by its bundle identifier.
 pub(super) fn frontmost() -> Frontmost {
     let bundle = NSWorkspace::sharedWorkspace()
@@ -263,7 +283,7 @@ pub(super) fn frontmost() -> Frontmost {
 /// (`<name>.app/Contents/MacOS/<exe>`), not by where it lies; the camera
 /// driver's own check of an installed bundle requires more (the
 /// Applications folder).
-pub(super) fn launch_new_instance(activate: bool, done: Box<dyn Fn(Launch) + Send + Sync>) {
+pub(super) fn launch_new_instance(handed: Handed, done: Box<dyn Fn(Launch) + Send + Sync>) {
     let bundle = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .ok()
@@ -272,7 +292,7 @@ pub(super) fn launch_new_instance(activate: bool, done: Box<dyn Fn(Launch) + Sen
         done(Launch::Refused);
         return;
     };
-    let pairs = successor_environment(std::env::vars_os(), activate);
+    let pairs = successor_environment(std::env::vars_os(), handed);
     let names: Vec<Retained<NSString>> = pairs.iter().map(|(n, _)| NSString::from_str(n)).collect();
     let values: Vec<Retained<NSString>> =
         pairs.iter().map(|(_, v)| NSString::from_str(v)).collect();
@@ -281,7 +301,7 @@ pub(super) fn launch_new_instance(activate: bool, done: Box<dyn Fn(Launch) + Sen
     let environment = NSDictionary::from_slices(&name_refs, &value_refs);
     let configuration = NSWorkspaceOpenConfiguration::configuration();
     configuration.setCreatesNewApplicationInstance(true);
-    configuration.setActivates(activate);
+    configuration.setActivates(handed.activates());
     configuration.setEnvironment(&environment);
     // Called on a thread of the system's choosing. Neither pointer is
     // dereferenced: only the error's absence is read.
@@ -354,7 +374,8 @@ pub(super) fn launch_installed_bundle(
 }
 
 /// The hook that builds eframe's event loop with winit's activation at
-/// launch off, so a successor marked `back` opens behind.
+/// launch off, so a successor marked `back` or `back-silent`, or an
+/// unattended update start, opens behind.
 pub(super) fn event_loop_hook() -> eframe::EventLoopBuilderHook {
     Box::new(|builder| {
         use winit::platform::macos::EventLoopBuilderExtMacOS as _;

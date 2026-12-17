@@ -310,6 +310,16 @@ toolchain, the signing or the system's frameworks, so a change that
 comes only from rebuilding (a newer compiler, a renewed signature)
 never reaches a Mac that keeps its installed copy, unless the version
 is raised for it by hand.
+[Added 2026-12-17.] The digest does not see the provisioning profile
+embedded at signing either, and a kept copy keeps its profile: so the
+file records, beside the version and the digest, the day on which that
+profile ends (`profile-expires`), the release script's building forms
+refuse a release whose recorded day is less than five years away, and
+the signing forms refuse a profile that ends before the recorded day
+(`docs/release.md`, "Before a tag"). Limits of that: the day is held to
+its shape only; an earlier day than the profile's real end is accepted;
+what a Mac does with an installed extension whose profile has ended was
+not measured.
 
 **A newer host with an older extension.** This is new: until now the
 two always came from one build. What the two must agree on is pinned by

@@ -18,8 +18,11 @@
 # the real check-bundle.sh accepts, gives the host the workspace version and
 # the extension the version of the repository's VERSION file, and
 # writes the licence page and SOURCE.txt from cmake's arguments) and gh
-# (one run whose artifact is a fixture page). Every stand-in records its arguments
-# with printf %q. HOME is a fixture directory that holds the profiles.
+# (one run whose artifact is a fixture page), and date, which answers
+# `date -u +%Y-%m-%d` with $STUB_TODAY (2026-01-01 unless a case sets it) and
+# fails on any other arguments, so that no case reads the clock. Every
+# stand-in records its arguments with printf %q. HOME is a fixture directory
+# that holds the profiles.
 # Nothing is built, signed, notarised or fetched.
 #
 # usage: scripts/tests/release-test.sh     (macOS with git and the command-line tools)
@@ -195,6 +198,8 @@ stub spctl 'printf "%s: accepted\nsource=Notarized Developer ID\norigin=Develope
 stub rustup '[[ $* == "show active-toolchain" ]] || exit 1
 echo "stable-aarch64-apple-darwin (overridden by $HOME/elsewhere)"'
 stub cargo ':'
+stub date '[[ ${STUB_FAILS:-} != date && $# -eq 2 && $1 == -u && $2 == +%Y-%m-%d ]] || exit 1
+echo "$STUB_TODAY"'
 stub python3 '[[ ${STUB_FAILS:-} != python3 ]] || exit 1
 echo "$STUB_RUNTIME/libonnxruntime.dylib"'
 stub cmake '[[ ${STUB_FAILS:-} != cmake ]] || exit 1
@@ -299,7 +304,8 @@ extension_tree() {
 }
 
 # make_repo <dir> <version> <tag: at | annotated | before | other | none> <check: stub | real>
-#           [stale: a Swift file changed after the VERSION file was written]
+#           [stale: a Swift file changed after the VERSION file was written, or empty]
+#           [the VERSION file's profile-expires, default 2099-12-31]
 make_repo() {
     local repo=$1 macos=$1/platform/macos/scripts
     mkdir -p "$macos" "$repo/models" "$repo/scripts"
@@ -316,10 +322,10 @@ make_repo() {
     # sign.sh records the bundle's GarimDeveloperTeam entry; it can replace
     # the entry with another team, give a file of the app an attribute, or
     # put a symbolic link into it.
-    # The leading --host and --keychain <file> are recorded and then passed
-    # over.
-    recording_script sign.sh 'while [[ $1 == --host || $1 == --keychain ]]; do
-    if [[ $1 == --keychain ]]; then shift 2; else shift; fi
+    # The leading --host, --keychain <file> and --extension-profile-not-before
+    # <date> are recorded and then passed over.
+    recording_script sign.sh 'while [[ $1 == --host || $1 == --keychain || $1 == --extension-profile-not-before ]]; do
+    if [[ $1 == --host ]]; then shift; else shift 2; fi
 done
 printf "profiles: %s %s, regular files: %s\n" "$([[ -L $2 ]] && echo link)" \
         "$([[ -L $3 ]] && echo link)" "$(find "$(dirname "$2")" -type f | wc -l | tr -d " ")" >>"$STUB_SIDE"
@@ -342,8 +348,11 @@ echo \"page: \$(grep -o 'the tag run page' \"\$1/Contents/Resources/licenses/THI
 [[ -z \${STUB_CHECK_FAILS_ON:-} || \$1 != *\"\$STUB_CHECK_FAILS_ON\"* ]]" "$macos/check-bundle.sh"
     fi
     extension_tree "$repo"
-    printf 'version = 1.0.0\ninputs = %s\n' "$("$macos/extension-inputs.sh" "$repo")" \
-        >"$repo/platform/macos/CameraExtension/VERSION"
+    # The recorded date lies far beyond the fixtures' profiles (which end
+    # 2099-01-01) and never meets them: sign.sh is a stand-in here, and
+    # check-bundle-test.sh passes sign.sh its own date.
+    printf 'version = 1.0.0\ninputs = %s\nprofile-expires = %s\n' "$("$macos/extension-inputs.sh" "$repo")" \
+        "${6:-2099-12-31}" >"$repo/platform/macos/CameraExtension/VERSION"
     [[ ${5:-} != stale ]] || echo 'let more = 2' >>"$repo/platform/macos/CameraExtension/main.swift"
     git -C "$repo" init -q
     git -C "$repo" add -A
@@ -369,6 +378,9 @@ make_repo "$tmp/repo-real-next" 0.2.0 at real
 make_repo "$tmp/repo-annotated" 0.1.0 annotated stub
 make_repo "$tmp/repo-stale-at" 0.1.0 at stub stale
 make_repo "$tmp/repo-stale-before" 0.1.0 before stub stale
+# Five years after a 29 February: the day before 1 March is refused.
+make_repo "$tmp/repo-leap-28" 0.1.0 at stub "" 2033-02-28
+make_repo "$tmp/repo-leap-01" 0.1.0 at stub "" 2033-03-01
 # A git that fails `status` and is the real one otherwise.
 real_git=$(command -v git)
 mkdir "$tmp/failing-git"
@@ -433,6 +445,7 @@ run_release() {
         STUB_REWRITE_TEAM="${STUB_REWRITE_TEAM:-}" STUB_XATTR="${STUB_XATTR:-}" STUB_MV_AT="${STUB_MV_AT:-}" \
         STUB_BUILD_XATTR="${STUB_BUILD_XATTR:-}" STUB_LINK="${STUB_LINK:-}" \
         STUB_REQUIREMENT_FAILS_ON="${STUB_REQUIREMENT_FAILS_ON:-}" STUB_MV_ACTION="${STUB_MV_ACTION:-}" \
+        STUB_TODAY="${STUB_TODAY:-2026-01-01}" \
         ${extra_env[@]+"${extra_env[@]}"} ${runner[@]+"${runner[@]}"} \
         "$repo/platform/macos/scripts/release.sh" --out "$out_dir" "$@" 2>&1) || status=$?
     transcript=$(sed -e "s#$tmp/rtmp/garim-release\.[A-Za-z0-9]*#<WORK>#g" \
@@ -516,7 +529,7 @@ while IFS= read -r line; do
     target=""
     case $line in
     "xcrun stapler staple "*) stapled+=("${line#xcrun stapler staple }") ;;
-    "sign.sh "*) target=$(awk '{ for (i = 1; i < NF; i++) if ($i == "--host") print $(i + 1) }' <<<"$line") ;;
+    "sign.sh "*) target=$(awk '{ for (i = 1; i <= NF; i++) if ($i ~ /Garim\.app$/) { print $i; exit } }' <<<"$line") ;;
     "codesign "*" --sign "* | "codesign "*" -s "*) target=${line##* } ;;
     esac
     [[ -n $target ]] || continue
@@ -589,6 +602,28 @@ ok=0
 [[ $signed_output == *$'\n'"release.sh: Rust toolchain: stable-aarch64-apple-darwin (overridden by ~/elsewhere)"$'\n'* ]] &&
     ok=1
 report the_active_toolchain_is_printed_with_home_as_a_tilde $ok
+
+# A rustup that prints its first line and then about 1 MB, more than a
+# pipe holds: it models a program that ignores SIGPIPE and fails when a
+# write fails (rustup, a Rust program, gets EPIPE whatever the shell's
+# signals), so a reader that stops after the first line makes it exit 1.
+# Its own directory: the shared stand-in serves the other cases.
+mkdir "$tmp/long-rustup"
+printf '%s\n' '#!/bin/bash' 'trap "" PIPE' '[[ $* == "show active-toolchain" ]] || exit 1' \
+    'echo "stable-aarch64-apple-darwin (overridden by $HOME/elsewhere)" || exit 1' \
+    'filler=$(printf "%01000d" 0)' \
+    'for ((i = 0; i < 1000; i++)); do echo "$filler" || exit 1; done 2>/dev/null' \
+    >"$tmp/long-rustup/rustup"
+chmod +x "$tmp/long-rustup/rustup"
+extra_path=$tmp/long-rustup
+run_release long-rustup "$tmp/repo" "${signed[@]}"
+extra_path=""
+# The first line, and none of the stand-in's later lines.
+ok=0
+filler=$(printf '%01000d' 0)
+[[ $output == *$'\n'"release.sh: Rust toolchain: stable-aarch64-apple-darwin (overridden by ~/elsewhere)"$'\n'* &&
+    $(grep -cxF -- "$filler" <<<"$output" || true) == 0 ]] && ok=1
+report the_toolchain_line_is_rustups_first_line $ok "$(grep 'Rust toolchain' <<<"$output" || true)"
 
 # The entry's XML form as plutil prints it, joined as the stand-ins record it.
 entry_form="<?xml version=\"1.0\" encoding=\"UTF-8\"?>|<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">|<plist version=\"1.0\">|<string>$fixture_team</string>|</plist>|"
@@ -1299,6 +1334,66 @@ STUB_NOTARY_STATUS=Invalid run_release sign-bundle-rejected "$tmp/repo" "${sign_
 ok=0
 failed_empty && [[ $output == *"notarisation was not accepted"* && -z $(lines 'xcrun stapler') ]] && ok=1
 report sign_bundle_a_rejected_notarisation_leaves_nothing $ok "status $status"
+
+# ---- the profile date: five years ahead of today, and passed to sign.sh ------
+
+# five_years <case> <today> <want status> <repo> [arguments...]: release.sh
+# with today's stand-in at <today>; a refusal names the date, leaves nothing,
+# and its transcript is the date stand-in's one line: before the check
+# release.sh runs only tools no stand-in records (git, shasum, the readers),
+# so anything else recorded (rustup, gh, security, a build command) would
+# be a step taken before the check.
+five_year_sentence="the installed camera extension's profile ends on"
+five_years() {
+    local name=$1 today=$2 want=$3 ok=0
+    shift 3
+    STUB_TODAY=$today run_release "${name//[^A-Za-z0-9_-]/_}" "$@"
+    if ((want == 0)); then
+        [[ $status == 0 && -n $(lines 'date -u \+%Y-%m-%d$') ]] && ok=1
+    else
+        [[ $status == "$want" && $output == *"$five_year_sentence"*": raise the extension's version with a new profile"* &&
+            $transcript == 'date -u +%Y-%m-%d' && -z $(ls -A "$out_dir") ]] && left_clean && ok=1
+    fi
+    report "$name" $ok "status $status: $output"
+}
+# The fixture's recorded date is 2099-12-31: five years to the day from
+# 2094-12-31; a day later it is nearer.
+five_years five_years_to_the_day_passes 2094-12-31 0 "$tmp/repo" "${unsigned[@]}"
+five_years a_day_short_of_five_years_is_refused 2095-01-01 1 "$tmp/repo" "${unsigned[@]}"
+five_years "a_leap_day_today (2033-02-28 refused)" 2028-02-29 1 "$tmp/repo-leap-28" "${unsigned[@]}"
+five_years "a_leap_day_today (2033-03-01 passes)" 2028-02-29 0 "$tmp/repo-leap-01" "${unsigned[@]}"
+five_years form_b_makes_the_five_year_check 2095-01-01 1 "$tmp/repo" "${for_signing[@]}"
+five_years form_d_makes_the_five_year_check 2095-01-01 1 "$tmp/repo" "${signed[@]}"
+
+# A date tool that prints no date, or fails: one sentence, and nothing is
+# compared or built; the unusable answer is not echoed.
+STUB_TODAY=garbage run_release date-garbage "$tmp/repo" "${unsigned[@]}"
+ok=0
+[[ $status == 1 && $output == *"release.sh: today's date could not be read"* && $output != *garbage* &&
+    -z $(lines cargo) ]] && left_clean && ok=1
+report a_date_tool_that_prints_no_date_is_refused $ok "status $status: $output"
+STUB_FAILS="date" run_release date-fails "$tmp/repo" "${unsigned[@]}"
+ok=0
+[[ $status == 1 && $output == *"release.sh: today's date could not be read"* && -z $(lines cargo) ]] && left_clean && ok=1
+report a_date_tool_that_fails_is_refused $ok "status $status: $output"
+
+# Form C builds nothing and makes no such check (its archive came from a
+# form that did): with today five years too late it still signs, and never
+# asks for the date.
+STUB_TODAY=2095-01-01 run_release form-c-no-check "$tmp/repo" "${sign_bundle[@]}"
+ok=0
+[[ $status == 0 && -z $(lines date) && -n $(lines sign.sh) ]] && ok=1
+report form_c_makes_no_five_year_check $ok "status $status: $output"
+
+# Both forms that sign pass the recorded date to sign.sh.
+run_release passed-d "$tmp/repo" "${signed[@]}"
+ok=0
+[[ $status == 0 && $(lines sign.sh) == "sign.sh --host --extension-profile-not-before 2099-12-31 "* ]] && ok=1
+report "the_recorded_date_is_passed_to_sign (form D)" $ok "status $status: $(lines sign.sh)"
+run_release passed-c "$tmp/repo-leap-01" --sign-bundle "$bundle_archive" --bundle-sha256 "$bundle_hex" "${signed[@]}"
+ok=0
+[[ $status == 0 && $(lines sign.sh) == "sign.sh --host --extension-profile-not-before 2033-03-01 "* ]] && ok=1
+report "the_recorded_date_is_passed_to_sign (form C)" $ok "status $status: $(lines sign.sh)"
 
 # The refusal of an existing checksum file is the signed form's only.
 mkdir -p "$tmp/out/unsigned-stray-sum"

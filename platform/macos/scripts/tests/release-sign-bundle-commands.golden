@@ -1,6 +1,6 @@
 security find-identity -v -p codesigning
 check-bundle.sh <WORK>/signing/Garim.app --manifest <TMP>/repo/models/MANIFEST.toml --workspace-manifest <TMP>/repo/Cargo.toml --i18n <TMP>/repo/i18n --extension-version <TMP>/repo/platform/macos/CameraExtension/VERSION --developer-team required --release
-sign.sh --host <WORK>/signing/Garim.app <WORK>/profiles/app.provisionprofile <WORK>/profiles/extension.provisionprofile
+sign.sh --host --extension-profile-not-before 2099-12-31 <WORK>/signing/Garim.app <WORK>/profiles/app.provisionprofile <WORK>/profiles/extension.provisionprofile
 codesign -d --verbose=2 <WORK>/signing/Garim.app
 xcrun notarytool submit <NTMP>/Garim.zip --keychain-profile fixture-notary --wait --timeout 30m --output-format plist
 xcrun stapler staple <WORK>/signing/Garim.app

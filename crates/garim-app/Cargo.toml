@@ -57,7 +57,7 @@ tray-icon = { workspace = true, features = ["ksni"] }
 # (`SystemUsesLightTheme`, rust.md's `unsafe` exceptions).
 [target.'cfg(target_os = "macos")'.dependencies]
 # Also the window's animation switch (`platform::macos::window_animation`).
-objc2-app-kit = { workspace = true, features = ["NSApplication", "NSWindow", "NSResponder"] }
+objc2-app-kit = { workspace = true, features = ["NSApplication", "NSWindow", "NSResponder", "objc2-core-foundation"] }
 objc2-foundation.workspace = true
 # The autorelease pool around a loop thread's class read
 # (`platform::macos::current_thread_class`).
