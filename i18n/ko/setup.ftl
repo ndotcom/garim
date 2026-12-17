@@ -3,7 +3,7 @@
 # `window::setup_view::SETUP_IDS`.
 
 setup-access-title = 카메라 사용을 허용해 주세요
-setup-access-body = 허용하면 화면 속 얼굴에 마스크를 씌워 드려요.
+setup-access-body = 허용하면 영상 속 얼굴에 마스크를 씌워 드려요.
 setup-access-button = 시작하기
 
 # The step label and the progress bar's accessible name.
