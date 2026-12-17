@@ -1529,8 +1529,9 @@ for a forged word.
    reaches the bound: a driver whose facts never settle; an approval
    waiting behind the old device; a request that failed or was given up
    beside the old device; an "after a restart of the Mac" answer; a
-   blind start whose restart rule asks or gives up without an attempt
-   (the ordinary block then still holds readers); a run in which a
+   blind start whose restart rule asks without an attempt (the ordinary
+   block then still holds readers; a give-up counts as a failed attempt
+   and so ends the hold, as in an ordinary start); a run in which a
    lagging read made the driver's fact false for good (the safe
    direction). At the bound one log line with no field is written.
 5. **The bound is built from parts,** not chosen: the launch step's
