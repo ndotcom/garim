@@ -146,7 +146,10 @@ pub trait Segment {
     /// `garim_vision::SEGMENT_MAX_LEN`); a segmenter reads and writes its
     /// own kind's leading part ([`Segment::kind`]; `input` as
     /// `garim_vision::segmenter_input_for` writes it for that kind) and
-    /// nothing past it.
+    /// nothing past it. On `Ok`, every value of that leading part of
+    /// `probabilities` has been written by this run: the matte is made from
+    /// it alone, so a value left from an earlier run would be drawn as this
+    /// frame's.
     ///
     /// # Errors
     ///
