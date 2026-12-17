@@ -215,10 +215,11 @@ fn open_window(
         start: garim_app::window::StartScreen::Main,
         own_refused: None,
         install_shown: None,
-        // Every product start opens its window shown: the start with no
-        // window is not built (ADR-0029, the amendment on what an
-        // unattended update start shows).
-        starts_unseen: false,
+        // The marker's facts as they are: whether the start shows its
+        // window also needs the tray, which only the window knows
+        // (ADR-0029, the amendment on what an unattended update start
+        // shows).
+        silent_successor: marker.silent,
         update_start: marker.update_start,
     };
     // Resolved before `run` takes the strings, in the language the window
@@ -485,21 +486,38 @@ mod tests {
         }
     }
 
-    /// Until the start with no window exists every product start opens its
-    /// window shown, so `open_window` hands the window `starts_unseen` as
-    /// the literal `false`, once, and the update word straight from the
-    /// marker it read (ADR-0029, the amendment's item 3).
+    /// Whether a start shows its window needs the tray's presence, which
+    /// only the window's creator knows, so `open_window` hands the window
+    /// the marker's two facts as they are, once each, and decides nothing
+    /// itself (ADR-0029). No field of the window's parts says the answer.
     #[test]
-    fn the_product_start_is_never_unseen() {
+    fn the_product_passes_the_markers_two_facts_and_decides_nothing() {
+        // The removed field as a field or a read of one; a test's name may
+        // still say what it tests.
+        let removed = [concat!("starts", "_unseen:"), concat!(".starts", "_unseen")];
         for ending in ["\n", "\r\n"] {
             let main = with_ending(include_str!("main.rs"), ending);
             let file = compact_outside_tests(&main);
             let start = file.find("fnopen_window(").unwrap();
             let body = &file[start..];
-            for pinned in ["starts_unseen:false,", "update_start:marker.update_start,"] {
+            for pinned in [
+                "silent_successor:marker.silent,",
+                "update_start:marker.update_start,",
+            ] {
                 assert_eq!(body.matches(pinned).count(), 1, "{ending:?}: {pinned}");
+                assert_eq!(file.matches(pinned).count(), 1, "{ending:?}: {pinned}");
             }
-            assert_eq!(file.matches("starts_unseen").count(), 1, "{ending:?}");
+            for text in [
+                main.as_str(),
+                include_str!("window/app.rs"),
+                include_str!("window/app/tests.rs"),
+                include_str!("../examples/fake_video.rs"),
+            ] {
+                let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+                for form in removed {
+                    assert!(!compact.contains(form), "{ending:?}: {form}");
+                }
+            }
         }
     }
 
@@ -525,11 +543,12 @@ mod tests {
         }
     }
 
-    /// `run` gives the app which update start this is and whether it
-    /// starts unseen, before the first screen is entered, and leaves the
-    /// readers' hold its constant bound (only tests assign another).
+    /// `run` gives the app which update start this is and whether it is
+    /// the successor of a silent start, before the first screen is
+    /// entered, and leaves the readers' hold its constant bound (only tests
+    /// assign another).
     #[test]
-    fn run_gives_the_app_its_update_start_and_its_unseen_start() {
+    fn run_gives_the_app_its_update_start_and_its_silent_successor() {
         for ending in ["\n", "\r\n"] {
             let window = with_ending(include_str!("window/app.rs"), ending);
             let run: String = run_of(&window)
@@ -540,7 +559,7 @@ mod tests {
             assert!(opened.is_some(), "{ending:?}: {run}");
             for line in [
                 "app.update_start=parts.update_start;",
-                "app.ever_shown=!parts.starts_unseen;",
+                "app.silent_successor=parts.silent_successor;",
             ] {
                 assert_eq!(run.matches(line).count(), 1, "{ending:?}: {line}");
                 assert!(run.find(line) < opened, "{ending:?}: {line}");

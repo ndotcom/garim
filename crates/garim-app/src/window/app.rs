@@ -439,10 +439,11 @@ pub struct Parts {
     /// What eframe runs while it builds the event loop
     /// (`platform::event_loop_hook`); `None` leaves eframe's default.
     pub event_loop_hook: Option<eframe::EventLoopBuilderHook>,
-    /// The window starts hidden and has never been shown: the restart rule
-    /// then does not ask that it be shown for an unattended update start
-    /// (ADR-0029). The product passes `false`: every start opens shown.
-    pub starts_unseen: bool,
+    /// This process is the successor of an unattended update start whose
+    /// window was never shown (the restart marker's `back-silent`). It, or
+    /// an unattended [`Parts::update_start`], makes a silent start, which
+    /// the window opens unseen where a tray reaches Garim (ADR-0029).
+    pub silent_successor: bool,
     /// Which update start this is, from the restart marker; `None` for
     /// every other start. An update start holds the starts of readers
     /// for at most [`READER_HOLD_BOUND`] (ADR-0029).
@@ -972,11 +973,13 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             app.reopen_hook = reopen_hook;
             app.restart_seam = parts.restart;
             app.update_start = parts.update_start;
-            app.ever_shown = !parts.starts_unseen;
+            app.silent_successor = parts.silent_successor;
             app.animate_window = Box::new(platform::window_animation);
-            // Last, so the screen is entered with every seam in place, as
-            // a user's click would find them.
+            app.window_opaque = Box::new(platform::window_opaque);
+            // Last but for the hide decision, which needs the screen and
+            // every seam in place, as a user's click would find them.
             app.open_on(&cc.egui_ctx, start);
+            app.start_unseen(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )
@@ -1630,6 +1633,13 @@ struct App {
     /// Switches the system's animation of the window on or off
     /// ([`platform::window_animation`] in [`run`]; nothing in [`App::new`]).
     animate_window: Box<dyn Fn(bool)>,
+    /// Makes the window opaque (`true`) or clear and answers how many
+    /// windows it set ([`platform::window_opaque`] in [`run`]; nothing in
+    /// [`App::new`]).
+    window_opaque: Box<dyn Fn(bool) -> usize>,
+    /// A window of this process was made clear by the hide decision at
+    /// start ([`App::start_unseen`]) and no show has made one opaque since.
+    cleared: bool,
     saved: Saved,
     /// Whether faces are covered: on at every start and switched only by
     /// the 가리는 방식 control's 비활성 segment. It lasts for this run only
@@ -1701,9 +1711,11 @@ struct App {
     /// [`Parts::has_segmenter`]; `false` until [`run`] gives it, so an app
     /// nobody told about the model refuses the background effects.
     has_segmenter: bool,
-    /// The user closed the window to the tray. Only the tray's Open, a
-    /// refused Quit, or on macOS and Windows opening Garim again while it
-    /// runs ([`App::drain_opened_again`]) shows it again. winit 0.30 reports no
+    /// The user closed the window to the tray, or a start with no window
+    /// hid it ([`App::start_unseen`]). Only the tray's Open, a refused
+    /// Quit, on macOS and Windows opening Garim again while it runs
+    /// ([`App::drain_opened_again`]), or for a start with no window the
+    /// restart rule ([`App::show_unasked`]) shows it again. winit 0.30 reports no
     /// Dock reopen on macOS (ui-spec 4.3), so Garim takes the system's
     /// reopen event itself ([`platform::on_reopen`]).
     hidden: bool,
@@ -1942,13 +1954,14 @@ struct App {
     update_start: Option<UpdateStart>,
     /// The window has been shown in this process: at start for every start
     /// that opens shown, then by [`App::show_window`], the way back after a
-    /// failed launch and [`App::show_unasked`]. Never cleared: once shown,
-    /// an update start is an ordinary one (ADR-0029).
+    /// failed launch and [`App::show_unasked`]. Cleared only by the hide
+    /// decision at start ([`App::start_unseen`]): once shown, an update
+    /// start is an ordinary one (ADR-0029).
     ever_shown: bool,
     /// This process is the successor of an unattended update start whose
     /// window was never shown (the marker's `back-silent`): it shows its
-    /// window when the restart rule has something to tell. Set only by the
-    /// window's tests until the start with no window reads the marker.
+    /// window when the restart rule has something to tell. Set from
+    /// [`Parts::silent_successor`] in [`run`].
     silent_successor: bool,
     /// The hold of readers' starts after an update ([`App::pass_reader_hold`]).
     reader_hold: ReaderHold,
@@ -2062,6 +2075,8 @@ impl App {
             system,
             open,
             animate_window: Box::new(|_| {}),
+            window_opaque: Box::new(|_| 0),
+            cleared: false,
             saved,
             covering: Covering::On,
             told_settings: None,
@@ -3275,6 +3290,35 @@ impl App {
         self.update_start == Some(UpdateStart::Unattended) || self.silent_successor
     }
 
+    /// The hide decision, made once by [`run`]'s creator before eframe's
+    /// first show. For a silent start with a tray to reach Garim by (macOS,
+    /// where the tray answers present): the window is made clear, marked
+    /// hidden and never shown, and hidden; the command is taken by the
+    /// first pass, after eframe has shown the window, and the clear keeps
+    /// that moment from being seen (ADR-0029). Without such a tray, or on
+    /// another system, the window opens as at any start, with one log
+    /// line. Not through [`App::hide`]: at start there is nothing to clear
+    /// or flush, and `hidden` alone ends the window's demand.
+    fn start_unseen(&mut self, ctx: &egui::Context) {
+        if !self.silent_start() {
+            return;
+        }
+        if self.system != System::Macos || self.presence() != TrayPresence::Present {
+            tracing::info!("a silent start opens its window: nothing else reaches Garim here");
+            return;
+        }
+        let cleared = (self.window_opaque)(false);
+        if cleared == 0 {
+            tracing::warn!("a start with no window: no window was made clear");
+        } else {
+            tracing::info!(cleared, "a start with no window");
+        }
+        self.cleared = cleared > 0;
+        self.hidden = true;
+        self.ever_shown = false;
+        self.set_window_visible(ctx, false);
+    }
+
     /// The restart, in this order: the attempt is recorded with its
     /// deadline at `now`; the writers are sealed; the lock is released (on
     /// a failure it is tried once: kept, the attempt fails, nothing is
@@ -4352,8 +4396,20 @@ impl App {
     /// that hides paints nothing (on macOS that shows the window's fill, the
     /// clear colour), and the system would otherwise fade that empty window
     /// for about a fifth of a second. The property is set now;
-    /// eframe applies the command after this pass's paint.
-    fn set_window_visible(&self, ctx: &egui::Context, visible: bool) {
+    /// eframe applies the command after this pass's paint. A show first
+    /// makes the window opaque, every time: a start with no window left it
+    /// clear ([`App::start_unseen`]), and a shown window that stayed clear
+    /// would show nothing, so a show that makes no window opaque while one
+    /// is clear is warned of. A hide leaves the opacity as it is.
+    fn set_window_visible(&mut self, ctx: &egui::Context, visible: bool) {
+        if visible {
+            let restored = (self.window_opaque)(true);
+            if restored > 0 {
+                self.cleared = false;
+            } else if self.cleared {
+                tracing::warn!("a window was shown but none was made opaque");
+            }
+        }
         (self.animate_window)(visible);
         ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
     }
