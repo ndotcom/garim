@@ -56,7 +56,7 @@ use objc2_system_extensions::{
 };
 
 use super::Supervisor;
-use crate::setup::{DriverSetup, SetupFailure, SetupSnapshot, Wake};
+use crate::setup::{DriverSetup, LastRead, RefreshTicket, SetupFailure, SetupSnapshot, Wake};
 
 #[cfg(test)]
 pub(in crate::macos) mod tests;
@@ -83,6 +83,11 @@ pub(super) const SETTLE: Duration = Duration::from_secs(15);
 /// cap plus 1 s for the queue's latency.
 pub(crate) const LAUNCH_STEP_LIMIT: Duration =
     Duration::from_secs(READ_BOUND.as_secs() + REQUEST_CAP.as_secs() + 1);
+/// The longest a refresh's ticket stays unserved while the queue runs: a
+/// read in flight at the call may take its whole bound, and the read
+/// submitted after it its own; 1 s for the timers' own delay, as
+/// `LAUNCH_STEP_LIMIT` has.
+pub(crate) const FRESH_READ_WITHIN: Duration = Duration::from_secs(2 * READ_BOUND.as_secs() + 1);
 
 /// The longest the set-up takes, counted from the answer of the reader
 /// watch's first look (the first `Listed(false)` the set-up is given; the
@@ -638,6 +643,9 @@ pub(super) enum Effect {
     LaunchEnded,
     /// Ask the system for its notices of extension changes; once.
     Observe,
+    /// A refresh was stepped and no read will be made for it: there is
+    /// nothing to read here.
+    NothingToRead,
 }
 
 /// Why a read gave no entries.
@@ -694,6 +702,9 @@ pub(super) struct Machine {
     request_answered: bool,
     /// The last read failed; only a change is logged above `debug`.
     read_failing: bool,
+    /// How the last read that ended ended; set only where a read ends
+    /// (`read_answered`), so it is not the negation of `read_failing`.
+    last_read: LastRead,
     /// This run's request completed, and no read has shown the copy off
     /// since (outside `confirming`).
     completed_here: bool,
@@ -797,6 +808,7 @@ impl Machine {
             outstanding: Vec::new(),
             request_answered: false,
             read_failing: false,
+            last_read: LastRead::NothingRead,
             completed_here: false,
             confirming: None,
             finding: false,
@@ -836,7 +848,8 @@ impl Machine {
         (snapshot.state, snapshot.listed)
     }
 
-    /// Everything the shell publishes.
+    /// Everything the shell publishes but the served ticket, which the
+    /// machine never sees (the shell fills it).
     pub(super) fn snapshot(&self) -> SetupSnapshot {
         let state = fold(&Inputs {
             launch_ended: self.phase == Phase::Ended,
@@ -857,6 +870,8 @@ impl Machine {
             replacing: self.replacing(),
             listed_stays: self.listed_stays(),
             requests_at_rest: self.quiet(),
+            refresh_served: RefreshTicket::new(0),
+            last_read: self.last_read,
         }
     }
 
@@ -1011,9 +1026,16 @@ impl Machine {
                     self.submit_activation(out);
                 }
             }
+            // A refresh that meets a read in flight asks one more after it,
+            // as client-go's work queue re-queues an item marked dirty while
+            // it was processed (v0.30.0, `util/workqueue/queue.go`
+            // l.124-127): the read in flight may have been submitted before
+            // the caller's call. The step submits it once that read ends.
             Event::Refresh => {
-                if self.read_alive.is_none() {
-                    self.submit_read(out);
+                if self.read_alive.is_some() {
+                    self.reread = true;
+                } else if self.submit_read(out).is_none() {
+                    out.push(Effect::NothingToRead);
                 }
             }
             Event::Observed => {
@@ -1168,6 +1190,11 @@ impl Machine {
     fn read_answered(&mut self, id: u64, found: Option<Vec<Entry>>, out: &mut Vec<Effect>) {
         let submitted_in = self.read_alive.map(|(_, episode)| episode);
         self.read_alive = None;
+        self.last_read = if found.is_some() {
+            LastRead::Answered
+        } else {
+            LastRead::Failed
+        };
         out.push(Effect::Release(id));
         let at_launch = self.phase == Phase::Reading(id);
         match found {
@@ -1836,6 +1863,19 @@ pub(super) struct Shared {
     /// Raised by the caller of `request`, lowered on `queue` only, by the
     /// block that call queued, after its step.
     asked: AtomicU32,
+    /// Tickets issued by `Driver::refresh`; the last one issued. Raised by
+    /// the caller before its block is queued, loaded on `queue`.
+    refreshes: AtomicU64,
+    /// The highest ticket served, as published: stored by `publish` after
+    /// the word, loaded by `Driver::snapshot` before it. Never written once
+    /// the driver is broken.
+    served: AtomicU64,
+    /// The bundle check panicked: the extension's state is unknown, not
+    /// "nothing to read", so the word says the last read `Failed` where the
+    /// machine says `NothingRead`.
+    check_failed: AtomicBool,
+    /// Which tickets the read alive covers; touched on `queue` only.
+    covering: Mutex<Covering>,
     /// A step panicked: the driver can no longer say whether the extension
     /// is in place, so the camera system may open once the launch step has
     /// ended (`broken_after_launch`), and the word never again says the
@@ -1866,6 +1906,18 @@ pub(super) struct Shared {
     /// What `handle` received, for the tests.
     #[cfg(test)]
     seen: Mutex<Vec<Event>>,
+}
+
+/// The tickets of `Driver::refresh` that reads serve. One read is alive at a
+/// time, and the machine releases a read that ends before it submits the
+/// next, so one entry is enough.
+#[derive(Default)]
+struct Covering {
+    /// The read not yet ended, and the tickets issued just before it was
+    /// handed to the system: exactly the ones it serves.
+    read: Option<(u64, u64)>,
+    /// The highest ticket served.
+    due: u64,
 }
 
 /// The system's two operations; a seam so that no test submits anything.
@@ -1982,6 +2034,10 @@ impl Driver {
             in_flight: Mutex::new(Vec::new()),
             word: AtomicU32::new(pack(Machine::new(bounds).snapshot())),
             asked: AtomicU32::new(0),
+            refreshes: AtomicU64::new(0),
+            served: AtomicU64::new(0),
+            check_failed: AtomicBool::new(false),
+            covering: Mutex::new(Covering::default()),
             broken: AtomicBool::new(false),
             busy_since: AtomicU64::new(0),
             clock_opened: AtomicBool::new(false),
@@ -1994,12 +2050,19 @@ impl Driver {
             seen: Mutex::new(Vec::new()),
         });
         let start = Arc::clone(&shared);
+        // Queued before the driver is returned, so `Start` is the queue's
+        // first block and every `Refresh` is stepped after it: a `Refresh`
+        // before `Start` exists only in the machine's own tests. That order
+        // matters for `Effect::NothingToRead`, which serves tickets at once
+        // with nothing read: stepped before `Start` in an installed bundle,
+        // it would say "nothing to read here" where a read is to come.
         shared.queue.exec_async(move || {
             // Outside `handle`'s guard, and a dispatch block may not unwind:
             // a check that panics counts as "not installed", so nothing is
             // submitted and the launch step ends at once.
             let here = catch_unwind(here).unwrap_or_else(|_| {
                 tracing::error!("the setup driver's bundle check panicked");
+                start.check_failed.store(true, Ordering::Release);
                 Here {
                     installed: false,
                     ours: None,
@@ -2035,10 +2098,21 @@ impl Driver {
     /// moment. Loaded the other way round, a reader could take a word from
     /// before the step and a count from after it, and say "at rest" with
     /// the request at the system.
+    ///
+    /// The served ticket is loaded after the count and before the word, the
+    /// reverse of the writer's order: `publish` stores a publication's word
+    /// and only then its served ticket. So a served ticket read here was
+    /// stored after its word, and the word loaded after it is that
+    /// publication's or a later one: a snapshot that shows a ticket served
+    /// never carries facts from before the read that served it. Loaded
+    /// after the word, it could pair a word from before that read with a
+    /// ticket from after it.
     pub(crate) fn snapshot(&self) -> SetupSnapshot {
         let shared = &self.shared;
         let asked = shared.asked.load(Ordering::Acquire);
+        let served = shared.served.load(Ordering::Acquire);
         let mut snapshot = unpack(shared.word.load(Ordering::Acquire));
+        snapshot.refresh_served = RefreshTicket::new(served);
         if !snapshot.may_open {
             if !shared.clock_opened.load(Ordering::Acquire) && shared.clock_exit() {
                 shared.clock_opened.fetch_or(true, Ordering::AcqRel);
@@ -2062,8 +2136,12 @@ impl Driver {
         });
     }
 
-    pub(crate) fn refresh(&self) {
+    pub(crate) fn refresh(&self) -> RefreshTicket {
+        // Raised before the block is queued, so the read that block submits
+        // (or the one after the read it meets) loads a count that covers it.
+        let ticket = self.shared.refreshes.fetch_add(1, Ordering::AcqRel) + 1;
         self.shared.post(Event::Refresh);
+        RefreshTicket::new(ticket)
     }
 
     pub(crate) fn set_wake(&self, wake: Wake) {
@@ -2230,6 +2308,9 @@ impl Shared {
                 } else {
                     Kind::Activation
                 };
+                if kind == Kind::Read {
+                    self.cover(id);
+                }
                 let reply = Reply::new(Arc::downgrade(self), id, kind);
                 let submitted = match kind {
                     Kind::Read => self.system.submit_read(&self.queue, reply),
@@ -2241,6 +2322,16 @@ impl Shared {
                 }
             }
             Effect::Release(id) => {
+                {
+                    // An activation's release matches no entry.
+                    let mut covering = lock(&self.covering);
+                    if let Some((read, tickets)) = covering.read
+                        && read == id
+                    {
+                        covering.read = None;
+                        covering.due = covering.due.max(tickets);
+                    }
+                }
                 // Dropped after the lock is released.
                 let released = {
                     let mut in_flight = lock(&self.in_flight);
@@ -2276,10 +2367,36 @@ impl Shared {
                 let observation = self.system.observe(&self.queue, tell);
                 *lock(&self.observation) = observation;
             }
+            Effect::NothingToRead => {
+                let tickets = self.refreshes.load(Ordering::Acquire);
+                let mut covering = lock(&self.covering);
+                covering.due = covering.due.max(tickets);
+            }
         }
     }
 
-    fn publish(&self, snapshot: SetupSnapshot) {
+    /// Records that read `id` serves the tickets issued so far. Called
+    /// BEFORE the read is handed to the system, whatever the system then
+    /// answers: a ticket raised before this load was raised before the read
+    /// went out, so the read was submitted after that call; one raised
+    /// after it is not covered. A read the system does not take is
+    /// released in the same `handle` and must find its entry. The lock is
+    /// not held across the system call. An entry left by a `System` that
+    /// panics in its submit is harmless: the driver is then broken and
+    /// `served` is never written again.
+    fn cover(&self, id: u64) {
+        let tickets = self.refreshes.load(Ordering::Acquire);
+        lock(&self.covering).read = Some((id, tickets));
+    }
+
+    /// Stores the word, then the served ticket (`Driver::snapshot` loads
+    /// them the other way round), and wakes once if either changed.
+    fn publish(&self, mut snapshot: SetupSnapshot) {
+        // A bundle check that panicked leaves the extension's state unknown.
+        if self.check_failed.load(Ordering::Acquire) && snapshot.last_read == LastRead::NothingRead
+        {
+            snapshot.last_read = LastRead::Failed;
+        }
         let mut word = pack(snapshot);
         if self.broken_after_launch() {
             word |= MAY_OPEN;
@@ -2287,10 +2404,19 @@ impl Shared {
         // From a caught panic on, during the launch step too: the machine
         // keeps whatever the panicking step left, so neither of these two
         // facts is trusted for the rest of the process.
-        if self.broken.load(Ordering::Acquire) {
+        let broken = self.broken.load(Ordering::Acquire);
+        if broken {
             word &= !(LISTED_STAYS | REQUESTS_AT_REST);
         }
-        if self.word.swap(word, Ordering::AcqRel) != word {
+        let mut changed = self.word.swap(word, Ordering::AcqRel) != word;
+        // After a panic the shell cannot say what a later step of the
+        // machine means, so no ticket is served any more: a caller's bound
+        // runs out, which is the rule for a broken driver.
+        if !broken {
+            let due = lock(&self.covering).due;
+            changed |= self.served.swap(due, Ordering::AcqRel) != due;
+        }
+        if changed {
             self.call_wake();
         }
     }
@@ -2357,12 +2483,34 @@ fn decode_listed(listed: u8) -> Option<bool> {
 }
 
 /// The word's bits: 0-7 the state, 8-9 "listed", 10 "in place", 11 "may
-/// open", 12 "replacing", 13 "listed stays", 14 "requests at rest".
+/// open", 12 "replacing", 13 "listed stays", 14 "requests at rest", 15-16
+/// the last read (`READ_ANSWERED`, `READ_FAILED`). The served ticket is not
+/// in the word: a 64-bit count beside it needs no width and no wrap rule.
 const IN_PLACE: u32 = 1 << 10;
 const MAY_OPEN: u32 = 1 << 11;
 const REPLACING: u32 = 1 << 12;
 const LISTED_STAYS: u32 = 1 << 13;
 const REQUESTS_AT_REST: u32 = 1 << 14;
+const READ_ANSWERED: u32 = 1 << 15;
+const READ_FAILED: u32 = 1 << 16;
+
+fn encode_last_read(last_read: LastRead) -> u32 {
+    match last_read {
+        LastRead::NothingRead => 0,
+        LastRead::Answered => READ_ANSWERED,
+        LastRead::Failed => READ_FAILED,
+    }
+}
+
+/// Both bits set is no value `pack` writes; it reads as `Failed`, the
+/// outcome on which a caller begins nothing.
+fn decode_last_read(word: u32) -> LastRead {
+    match (word & READ_ANSWERED != 0, word & READ_FAILED != 0) {
+        (false, false) => LastRead::NothingRead,
+        (true, false) => LastRead::Answered,
+        (_, true) => LastRead::Failed,
+    }
+}
 
 fn pack(snapshot: SetupSnapshot) -> u32 {
     let mut word =
@@ -2382,7 +2530,7 @@ fn pack(snapshot: SetupSnapshot) -> u32 {
     if snapshot.requests_at_rest {
         word |= REQUESTS_AT_REST;
     }
-    word
+    word | encode_last_read(snapshot.last_read)
 }
 
 fn unpack(word: u32) -> SetupSnapshot {
@@ -2395,6 +2543,9 @@ fn unpack(word: u32) -> SetupSnapshot {
         replacing: word & REPLACING != 0,
         listed_stays: word & LISTED_STAYS != 0,
         requests_at_rest: word & REQUESTS_AT_REST != 0,
+        // Filled by `Driver::snapshot` from the value beside the word.
+        refresh_served: RefreshTicket::new(0),
+        last_read: decode_last_read(word),
     }
 }
 

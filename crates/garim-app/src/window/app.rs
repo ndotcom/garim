@@ -584,7 +584,9 @@ impl DriverSetupSeam {
                 }
             }),
             request: Box::new(move || asker.request()),
-            refresh: Box::new(move || refresher.refresh()),
+            refresh: Box::new(move || {
+                refresher.refresh();
+            }),
             set_wake: Box::new(move |wake| waker.set_wake(wake)),
         }
     }
