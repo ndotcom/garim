@@ -604,6 +604,34 @@ the update rehearsal's list.)
   them. Before an install slice merges: its red teams and reviews, the
   tests against a stand-in release host and directory, and the whole
   run.
+- A person's look at the real screen is a gate before the release that
+  first carries an unattended update (decided by the coordinator on
+  2026-12-17; ADR-0029's amendment of that day; slice G9c2). Sitting at
+  the Mac, not by remote control (a remote view drops frames), a person
+  watches a start with no window after a REAL unattended update (so
+  this gate can be passed only once the slices that install exist),
+  five times
+  with the system's "Reduce motion" off and five times with it on, and
+  again on a Mac that is busy: nothing of Garim's appears on screen, not
+  a frame, a shadow or a title bar for an instant, and the application
+  in front keeps the front. Why a person and not an instrument: the
+  start was measured on the development Mac on 2026-12-17 (twelve
+  recorded starts with no pixel of Garim's; the front never taken in
+  twenty-four; all of a scratch build held one or two seconds before
+  its window was made, not installed and not following a real update),
+  but the screen capture was not shown to see a Garim window standing
+  for less than about 0.3 s, and the window list, which caught opaque
+  windows of about 70 ms, cannot see a clear one: so no instrument used
+  can show that nothing of the clear window is on screen for an
+  instant, which is where a flash would be. The same person also
+  watches, as often, a start with no window that has something to tell
+  in its first pass (for example the camera's set-up needs the user, so
+  the window is shown at once): the window appears once, without a
+  flash before it. Nobody measured that case: the decision to hide
+  switches the window's animation off and the showing in the same pass
+  switches it on again, and whether a fade-out and a showing are seen
+  in that instant is not known. A flash seen at this look stops the
+  release and goes back to the slice.
 - No tag is cut until the licence of the default background photographs
   that are compiled into the binary has been read at its source: the
   archived Unsplash licence page of 2017-05-02

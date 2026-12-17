@@ -4,7 +4,8 @@
 //! the system's colour scheme, the tray ([`build_tray`]), handing an
 //! address to the system's own handler for it ([`open`]), switching the
 //! system's animation of the window on or off ([`window_animation`];
-//! macOS; nothing elsewhere), telling the
+//! macOS; nothing elsewhere), making the window clear or opaque
+//! ([`window_opaque`]; macOS; nothing elsewhere), telling the
 //! user that the window could not be opened ([`tell_window_failed`]),
 //! raising the loop's threads above the default class
 //! ([`raise_loop_thread`]), watching whether the session is locked
@@ -19,7 +20,8 @@
 //! was started with ([`restart_marker`]), whether System Settings or the
 //! password dialog is in front ([`frontmost`]), the start of a new
 //! instance of this bundle ([`launch_new_instance`]), the event-loop
-//! option that keeps a successor behind ([`event_loop_hook`]), and the
+//! option that keeps a successor or an unattended update start behind
+//! ([`event_loop_hook`]), and the
 //! system's "reduce motion" setting ([`reduce_motion`]). For updates
 //! (macOS; nothing elsewhere): the check at start of Garim's own signature
 //! ([`start_self_check`]).
@@ -612,6 +614,24 @@ pub(crate) fn window_animation(on: bool) {
     let _ = on;
 }
 
+/// Makes Garim's window opaque (`true`) or clear (`false`) and says how
+/// many windows it set. A start with no window clears its window before
+/// the toolkit's first show, and every show makes it opaque again (the
+/// window's `start_unseen` and `set_window_visible`). On macOS it sets
+/// `NSWindow.alphaValue` on the application's titled windows, the same
+/// windows [`window_animation`] takes; elsewhere it sets nothing. Call it
+/// on the main thread; off it nothing is set. Never fails: 0 when nothing
+/// was set.
+pub(crate) fn window_opaque(opaque: bool) -> usize {
+    #[cfg(target_os = "macos")]
+    return macos::window_opaque(opaque);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = opaque;
+        0
+    }
+}
+
 /// Whether, on `system`, Garim can ask the system's open panel for a
 /// picture ([`pick_picture`]): macOS and Windows. The window shows its
 /// add link only where this is true.
@@ -997,9 +1017,10 @@ pub fn ask_running_instance_to_show() {
 /// does not take the front at start; a forged `update-silent` or
 /// `update-pressed` makes a start that holds the starts of readers for at
 /// most `READER_HOLD_BOUND` and may restart itself at most once by the
-/// ordinary rule; a forged `back-silent` makes a Garim that never
-/// restarts and (once the start with no window exists) sits in the tray,
-/// reachable by the tray, a second start or the system's reopen.
+/// ordinary rule, and a forged `update-silent` one that, on macOS, starts
+/// with no window and sits in the tray; a forged `back-silent` makes a
+/// Garim that never restarts and sits in the tray, reachable by the tray,
+/// a second start or the system's reopen.
 pub(crate) const RESTART_MARKER: &str = "GARIM_RESTARTED";
 
 /// What [`restart_marker`] found.
@@ -1268,11 +1289,15 @@ pub(crate) fn launch_installed_bundle(
     }
 }
 
-/// For a successor marked `back`, on macOS, the hook that builds the
-/// event loop with winit's activation at launch off, so it opens behind;
-/// `None` otherwise and on other systems.
+/// For a successor marked `back` or `back-silent`, and for an unattended
+/// update start (`update-silent`), on macOS, the hook that builds the
+/// event loop with winit's activation at launch off, so the start opens
+/// behind and, when it starts with no window, takes nothing from the
+/// application in front; `None` otherwise (`front`, `update-pressed`, no
+/// word) and on other systems.
 pub fn event_loop_hook(marker: RestartMarker) -> Option<eframe::EventLoopBuilderHook> {
-    if !marker.successor || marker.activate {
+    let behind = marker.successor && !marker.activate;
+    if !behind && marker.update_start != Some(UpdateStart::Unattended) {
         return None;
     }
     #[cfg(target_os = "macos")]
@@ -2733,8 +2758,11 @@ mod tests {
         }
     }
 
+    /// Each update word reads as its kind of update start and as no
+    /// successor; of the two, only the unattended start gets the hook that
+    /// opens it behind, and only on macOS.
     #[test]
-    fn the_marker_reads_the_two_update_words_and_starts_as_no_marker() {
+    fn the_marker_reads_the_two_update_words_and_only_the_unattended_one_opens_behind() {
         let of = |value: &str| marker_of(Some(std::ffi::OsStr::new(value)));
         for (word, start) in [
             ("update-silent", UpdateStart::Unattended),
@@ -2751,7 +2779,10 @@ mod tests {
                 },
                 "{word}"
             );
-            assert!(event_loop_hook(marker).is_none(), "{word}");
+            // Only the unattended start opens behind (on macOS): it may
+            // start with no window.
+            let behind = start == UpdateStart::Unattended && cfg!(target_os = "macos");
+            assert_eq!(event_loop_hook(marker).is_some(), behind, "{word}");
         }
     }
 
@@ -3087,19 +3118,63 @@ mod tests {
         }
     }
 
+    /// Every word of the marker, and none: the starts that must not take
+    /// the front get the hook (on macOS), the others do not.
     #[test]
-    fn only_a_successor_marked_back_gets_the_hook() {
-        let marker = |successor, activate| RestartMarker {
-            successor,
-            activate,
-            silent: false,
-            update_start: None,
+    fn the_hook_is_given_to_an_unattended_update_start_and_the_back_words_and_not_to_a_pressed_one()
+    {
+        let hooked = |value: Option<&str>| {
+            event_loop_hook(marker_of(value.map(std::ffi::OsStr::new))).is_some()
         };
-        assert!(event_loop_hook(marker(true, true)).is_none());
-        assert!(event_loop_hook(marker(false, false)).is_none());
-        assert!(event_loop_hook(marker(false, true)).is_none());
-        let back = event_loop_hook(marker(true, false));
-        assert_eq!(back.is_some(), cfg!(target_os = "macos"));
+        for word in ["back", "back-silent", "update-silent"] {
+            assert_eq!(hooked(Some(word)), cfg!(target_os = "macos"), "{word}");
+        }
+        for word in ["front", "update-pressed", "", "BACK", "update-silent "] {
+            assert!(!hooked(Some(word)), "{word:?}");
+        }
+        assert!(!hooked(None));
+    }
+
+    /// Off the main thread nothing is set on any system; on systems other
+    /// than macOS nothing is set at all.
+    #[test]
+    fn window_opaque_sets_nothing_off_macos_or_off_the_main_thread() {
+        let counts = std::thread::spawn(|| (window_opaque(false), window_opaque(true)))
+            .join()
+            .unwrap();
+        assert_eq!(counts, (0, 0));
+    }
+
+    /// The wiring no other test can see: the window's call reaches the
+    /// macOS walk on macOS, and elsewhere sets nothing. Read from the
+    /// source, so it runs on every system; by lines, with either line
+    /// ending.
+    #[test]
+    fn window_opaque_calls_the_macos_function_on_macos_and_nothing_elsewhere() {
+        for ending in ["\n", "\r\n"] {
+            let text = include_str!("mod.rs")
+                .replace("\r\n", "\n")
+                .replace('\n', ending);
+            let lines: Vec<&str> = text.lines().collect();
+            let signature = "pub(crate) fn window_opaque(opaque: bool) -> usize {";
+            let Some(start) = lines.iter().position(|l| *l == signature) else {
+                panic!("mod.rs has no line `{signature}`");
+            };
+            let Some(length) = lines[start..].iter().position(|l| *l == "}") else {
+                panic!("`window_opaque` has no line that is exactly `}}`");
+            };
+            let body: String = lines[start..start + length]
+                .concat()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let arms = concat!(
+                "#[cfg(target_os=\"macos\")]returnmacos::window_opaque(opaque);",
+                "#[cfg(not(target_os=\"macos\"))]{let_=opaque;0"
+            );
+            assert!(body.contains(arms), "{ending:?}: {body}");
+            assert_eq!(body.matches("macos::window_opaque(").count(), 1, "{body}");
+        }
     }
 
     /// The real start on Windows (the look reaches the session service;
