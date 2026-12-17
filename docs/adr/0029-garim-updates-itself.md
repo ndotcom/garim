@@ -847,7 +847,9 @@ that is about to be signed is started once and seen to process a frame.
   bound passes; not "until its first verdict". [Changed 2026-12-17:
   until then the clause read "until this process lists the camera
   again or decides its one restart"; a listing alone can be the old
-  device still listed while the replacement has not happened.] The
+  device still listed while the replacement has not happened. The
+  hold itself is built with slice G9c1; until then this clause states
+  what that slice will do.] The
   roll-back start, its marker value, and the test
   `a_rollback_start_that_is_blind_restarts_once_with_no_window`
   go with the roll-back.
