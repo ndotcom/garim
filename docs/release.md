@@ -351,7 +351,7 @@ first rehearsal.)
   tests against a stand-in release host and directory, and the whole
   run.
 - A person's look at the real screen is a gate before the release that
-  first carries an unattended update (maintainer's coordinator,
+  first carries an unattended update (decided by the coordinator on
   2026-12-17; ADR-0029's amendment of that day; slice G9c2). Sitting at
   the Mac, not by remote control (a remote view drops frames), a person
   watches a start with no window after an unattended update, five times
