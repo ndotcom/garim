@@ -1520,7 +1520,10 @@ for a forged word.
    start (pressed or unattended) holds only the START of readers, from
    its first pass, until the first of: the driver says the listed camera
    is the one that stays (`listed_stays`, ADR-0012); a restart attempt
-   was made; its bound. Once ended, the hold does not return in that
+   was made; its bound. It stops only readers' starts: a loop the
+   window starts (the window shown) runs during the hold as always, so
+   until the start with no window exists the hold bites only once the
+   user hides the window. Once ended, the hold does not return in that
    process, though the driver's fact may turn false again. There is no
    hold where there is no camera extension. Everything else waits for
    the bound, the cases with no camera found included: with no Garim
