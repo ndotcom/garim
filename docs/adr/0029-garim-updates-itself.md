@@ -1481,7 +1481,7 @@ maintainer's delegation of 2026-12-02; wording to be reviewed by the
 maintainer. Built by slice G9c1; nothing sets an update word before the
 slice that installs, and until the start with no window exists (G9c2)
 every product start opens its window shown, so the rule's new input is
-exercised by tests only. The hold of item 5 is the one part that is live
+exercised by tests only. The hold of item 4 is the one part that is live
 for a forged word.
 
 1. **A third word in the one variable.** The restart of an unattended
@@ -1495,7 +1495,9 @@ for a forged word.
    no window until the restart rule ends in ask, give up, failed or
    still missing: then the window is shown on that screen. It is also
    shown when the camera's set-up needs the user: its screens for
-   approval, a restart of the Mac, or a failure. A launch that failed
+   approval, a restart of the Mac, or a failure (the screens "refused
+   by a policy", "Garim is not in Applications" and "the extension's
+   state cannot be read" among them). A launch that failed
    shows it too. In every other case Garim stays in the tray. A window
    Garim shows by this rule does not take the focus. Stated limit: a
    set-up screen exists only while Garim Camera is not listed; while the
