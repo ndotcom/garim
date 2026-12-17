@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! MEASUREMENT ONLY (branch `measure/matte-temporal`, never merged): the
-//! matte edge's step 0, seven stills of one landscape step
+//! matte edge's step 0, seven stills of one step of one model
 //! (`matte-edge-measurement-plan.md`, drafts 2 to 5).
 //!
 //! With `GARIM_MEASURE_EDGE_AT_MS`, `GARIM_MEASURE_EDGE_DIR` and
 //! `GARIM_MEASURE_EDGE_BACKGROUND` set, the measuring thread keeps every
-//! landscape step's raw probabilities and matte; after the run the sent
+//! step of the kind `GARIM_MEASURE_EDGE_KIND` names (`landscape` when unset,
+//! or `multiclass`), its raw probabilities and matte; after the run the sent
 //! frame the reader saw last at or before that many milliseconds is found
 //! in the report's rows (the harness's join of a send to the frame its plan
 //! was for), the matte that drew that frame through the composed frames'
@@ -15,16 +16,21 @@
 //! written only by the guarded export writer into a new empty directory.
 //! Nothing else is written; numbers and fixed words only are printed.
 
+use garim_vision::SegmenterKind;
+
 use crate::export;
 
 /// The frame size the stills are made at.
 const WIDTH: usize = 1280;
 const HEIGHT: usize = 720;
-/// The landscape model's matte size.
-const MATTE_WIDTH: usize = 256;
-const MATTE_HEIGHT: usize = 144;
 /// Today's smoothstep bounds (ADR-0028, item 7).
 const BOUNDS: (f32, f32) = (0.10, 0.50);
+/// Jitsi's blur reach in camera pixels (`TARGET_BLUR_CAMERA_PX_TFLITE`,
+/// `BackgroundFrameProcessor.ts:55`), turned into whole matte texels per
+/// axis (l.253 rounds it for the width): 6 across both kinds; down, 6 for
+/// the landscape matte and 11 for the square one, so the reach stays 32
+/// camera pixels on each axis.
+const JITSI_CAMERA_PX: usize = 32;
 
 /// The seven stills, in order: file number, name and what it is.
 pub(crate) const STILLS: [(&str, &str); 7] = [
@@ -42,7 +48,7 @@ pub(crate) const STILLS: [(&str, &str); 7] = [
     ("F4", "A's plane, Gaussian sigma 4 frame pixels"),
     (
         "J",
-        "p in 8 bits, Jitsi's 3x3 kernel taps 6 texels apart, scaled, table",
+        "p in 8 bits, Jitsi's 3x3 kernel taps 32 camera px apart in whole texels, scaled, table",
     ),
 ];
 
@@ -59,15 +65,31 @@ pub(crate) struct Asked {
     pub(crate) at_ms: f64,
     pub(crate) dir: String,
     pub(crate) background: String,
+    /// The model whose steps are kept and drawn.
+    pub(crate) kind: SegmenterKind,
 }
 
 pub(crate) fn asked() -> Option<Asked> {
     let read = |name| std::env::var(name).ok();
+    let kind = match read("GARIM_MEASURE_EDGE_KIND").as_deref() {
+        None | Some("landscape") => SegmenterKind::Landscape,
+        Some("multiclass") => SegmenterKind::Multiclass,
+        Some(_) => return None,
+    };
     Some(Asked {
         at_ms: read("GARIM_MEASURE_EDGE_AT_MS")?.parse().ok()?,
         dir: read("GARIM_MEASURE_EDGE_DIR")?,
         background: read("GARIM_MEASURE_EDGE_BACKGROUND")?,
+        kind,
     })
+}
+
+/// Jitsi's tap spacing in whole matte texels for a matte `width` by
+/// `height` on the 1280x720 frame: [`JITSI_CAMERA_PX`] on each axis,
+/// rounded.
+pub(crate) fn jitsi_steps((width, height): (usize, usize)) -> (usize, usize) {
+    let texels = |matte: usize, frame: usize| (JITSI_CAMERA_PX * matte + frame / 2) / frame;
+    (texels(width, WIDTH), texels(height, HEIGHT))
 }
 
 /// The clip frame whose plan drew the send the reader saw last at or
@@ -108,20 +130,24 @@ fn to_u8(p: f32) -> u8 {
 }
 
 /// A 3x3 kernel 1/16, 2/16, 4/16 over a `width` by `height` field, its taps
-/// `step` texels apart, clamped at the border.
-fn binomial(field: &[f32], (width, height): (usize, usize), step: usize) -> Vec<f32> {
+/// `step_x` texels apart across and `step_y` down, clamped at the border.
+fn binomial(
+    field: &[f32],
+    (width, height): (usize, usize),
+    (step_x, step_y): (usize, usize),
+) -> Vec<f32> {
     let at = |x: isize, y: isize| {
         let x = x.clamp(0, width as isize - 1) as usize;
         let y = y.clamp(0, height as isize - 1) as usize;
         field[y * width + x]
     };
-    let s = step as isize;
+    let (sx, sy) = (step_x as isize, step_y as isize);
     let mut out = vec![0.0; field.len()];
     for y in 0..height as isize {
         for x in 0..width as isize {
             let mut sum = 0.0;
-            for (dy, wy) in [(-s, 1.0), (0, 2.0), (s, 1.0)] {
-                for (dx, wx) in [(-s, 1.0), (0, 2.0), (s, 1.0)] {
+            for (dy, wy) in [(-sy, 1.0), (0, 2.0), (sy, 1.0)] {
+                for (dx, wx) in [(-sx, 1.0), (0, 2.0), (sx, 1.0)] {
                     sum += wy * wx * at(x + dx, y + dy);
                 }
             }
@@ -164,21 +190,20 @@ fn gaussian(plane: &[u8], (width, height): (usize, usize), sigma: f32) -> Vec<u8
         .collect()
 }
 
-/// A matte of the landscape size scaled to a frame-size plane.
-fn scaled(matte: &[u8]) -> Option<Vec<u8>> {
+/// A matte `width` by `height` scaled to a frame-size plane.
+fn scaled(matte: &[u8], (width, height): (usize, usize)) -> Option<Vec<u8>> {
     let mut plane = vec![0; WIDTH * HEIGHT];
-    garim_render::scale_matte_to_plane(
-        (matte, MATTE_WIDTH, MATTE_HEIGHT),
-        (WIDTH, HEIGHT),
-        &mut plane,
-    )?;
+    garim_render::scale_matte_to_plane((matte, width, height), (WIDTH, HEIGHT), &mut plane)?;
     Some(plane)
 }
 
-/// The seven frame-size alpha planes of `kept`, in [`STILLS`]' order, and
-/// the share of matte pixels with A's alpha strictly between 0 and 255.
-pub(crate) fn planes(kept: &Kept<'_>) -> Option<([Vec<u8>; 7], f64)> {
-    let n = MATTE_WIDTH * MATTE_HEIGHT;
+/// The seven frame-size alpha planes of `kept`, a step of `kind`, in
+/// [`STILLS`]' order, and the share of matte pixels with A's alpha strictly
+/// between 0 and 255.
+pub(crate) fn planes(kept: &Kept<'_>, kind: SegmenterKind) -> Option<([Vec<u8>; 7], f64)> {
+    let size = (kind.width(), kind.height());
+    let scaled = |matte: &[u8]| scaled(matte, size);
+    let n = size.0 * size.1;
     let p = kept.probabilities.get(..n)?;
     let mut a = vec![0; n];
     smoothstep(p, &mut a);
@@ -188,11 +213,11 @@ pub(crate) fn planes(kept: &Kept<'_>) -> Option<([Vec<u8>; 7], f64)> {
     let plane_p = scaled(&p8)?;
     let plane_d: Vec<u8> = plane_p.iter().map(|&v| table[usize::from(v)]).collect();
     let mut c = vec![0; n];
-    smoothstep(&binomial(p, (MATTE_WIDTH, MATTE_HEIGHT), 1), &mut c);
+    smoothstep(&binomial(p, size, (1, 1)), &mut c);
     let plane_a = scaled(&a)?;
     let plane_f4 = gaussian(&plane_a, (WIDTH, HEIGHT), 4.0);
     let p8_field: Vec<f32> = p8.iter().map(|&v| f32::from(v)).collect();
-    let j8: Vec<u8> = binomial(&p8_field, (MATTE_WIDTH, MATTE_HEIGHT), 6)
+    let j8: Vec<u8> = binomial(&p8_field, size, jitsi_steps(size))
         .iter()
         .map(|&v| v.round().clamp(0.0, 255.0) as u8)
         .collect();

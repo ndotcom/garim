@@ -70,7 +70,7 @@ static CHANNELS: OnceLock<Channels> = OnceLock::new();
 /// in order.
 static FRAMES: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
 
-/// With the edge stills asked: every landscape step's sequence, raw
+/// With the edge stills asked: every step of the asked kind, its sequence, raw
 /// probabilities and matte, kept by the measuring thread.
 static KEPT: Mutex<Vec<(u64, Vec<f32>, Vec<u8>)>> = Mutex::new(Vec::new());
 
@@ -138,7 +138,7 @@ fn edge_stills(
     let (_, p, alpha) = kept
         .iter()
         .find(|k| k.0 == matte)
-        .ok_or("the matte's step was not kept (not landscape?)")?;
+        .ok_or("the matte's step was not kept (another kind?)")?;
     let matte_index = index_of(matte).ok_or("the matte's frame was not detected")?;
     text.push_str(&format!(
         "# edge: frame sequence {frame_sequence} drawn with the matte of sequence {matte} (clip frame {matte_index})\n"
@@ -152,7 +152,13 @@ fn edge_stills(
         probabilities: p,
         alpha,
     };
-    let (planes, share) = edge::planes(&step).ok_or("the planes could not be made")?;
+    let (planes, share) = edge::planes(&step, asked.kind).ok_or("the planes could not be made")?;
+    let size = (asked.kind.width(), asked.kind.height());
+    let (across, down) = edge::jitsi_steps(size);
+    text.push_str(&format!(
+        "# edge: kind {:?}, matte {}x{}; J's taps {across} texels apart across, {down} down\n",
+        asked.kind, size.0, size.1
+    ));
     let written = edge::write_stills(&asked.dir, &capture, &background, &planes)?;
     text.push_str(&format!(
         "# edge: share of matte pixels with A's alpha strictly between 0 and 255: {share:.4}\n\
@@ -294,7 +300,7 @@ struct State {
 }
 
 fn worker(work: &Receiver<Work>, free: &SyncSender<Box<Copied>>) {
-    let edge_asked = edge::asked().is_some();
+    let edge_kind = edge::asked().map(|asked| asked.kind);
     let mut state = State {
         previous: None,
         before: None,
@@ -316,7 +322,7 @@ fn worker(work: &Receiver<Work>, free: &SyncSender<Box<Copied>>) {
         match item {
             Work::Step(copied) => {
                 measure_step(&mut state, &copied);
-                if edge_asked && copied.kind == SegmenterKind::Landscape {
+                if edge_kind == Some(copied.kind) {
                     let n = copied.kind.len();
                     KEPT.lock().unwrap_or_else(PoisonError::into_inner).push((
                         copied.sequence,
