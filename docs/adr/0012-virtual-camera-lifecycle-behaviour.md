@@ -875,31 +875,34 @@ The wording is to be reviewed by the maintainer.
   switched-on copy of other or unknown versions; no request of this run
   answered "after a restart of the Mac"; and the bundled versions could be
   read. A failed read, or a read that shows the same again, leaves it as it
-  was; a caught panic in the driver makes it false for the rest of the
-  process. A copy of other versions awaiting approval keeps it false because
-  its approval would replace the listed device without any request of this
-  run; a Mac with such a waiting copy therefore holds to the app's bound at
-  every unattended start until that copy is approved or removed (whether such
-  copies exist on real Macs is not measured). Stated limits: a read that lags
-  and still shows the old version when the new device is listed makes that run
-  hold to the bound; what the system does to a capped request when the button
-  submits a new one is not measured (the fact is false while either is
-  outstanding); the condition about a look that listed the camera beside a
-  switched-on copy of other versions sees only a read that has answered: a
-  look that lists the old device while the launch read is still pending is not
-  recorded; the fact still does not turn true in such a run by the measured
-  order (a process that saw the old device never lists the replaced one,
-  ADR-0029 R4, four of four), but that condition is not what prevents it
-  there. Always false where there is no camera extension. Also always false in
-  a Garim that does not run from an installed bundle: the bundled versions are
-  taken only from the bundle the installed-bundle check accepted, so a
-  development run outside `/Applications` that reaches `Approved` through an
-  installed extension has it false. An update start happens only from an
-  installed bundle, so R5's hold does not meet this. Precedents, read at the
-  commits named: Windscribe Desktop (`aef38065`, `systemextensions_mac.mm`:
-  the bundled `CFBundleVersion` read from its own bundle and compared with the
-  enabled entry's; no trust in an answer taken while an activation is in
-  flight; a re-query after every terminal callback); DuckDuckGo (`26a6860f`,
+  was (so it can stay true after the system reports a change of the extension
+  if every read after that fails: a caller that needs "true and the state
+  readable" looks at both); a caught panic in the driver makes it false for
+  the rest of the process. A copy of other versions awaiting approval keeps it
+  false because its approval would replace the listed device without any
+  request of this run; a Mac with such a waiting copy therefore holds to the
+  app's bound at every unattended start until that copy is approved or removed
+  (whether such copies exist on real Macs is not measured). Stated limits: a
+  read that lags and still shows the old version when the new device is listed
+  makes that run hold to the bound; what the system does to a capped request
+  when the button submits a new one is not measured (the fact is false while
+  either is outstanding); the condition about a look that listed the camera
+  beside a switched-on copy of other versions sees only a read that has
+  answered: a look that lists the old device while no read has answered (the
+  launch read pending or failed) is not recorded; the fact still does not turn
+  true in such a run by the measured order (a process that saw the old device
+  never lists the replaced one, ADR-0029 R4, four of four), but that condition
+  is not what prevents it there. Always false where there is no camera
+  extension. Also always false in a Garim that does not run from an installed
+  bundle: the bundled versions are taken only from the bundle the
+  installed-bundle check accepted, so a development run outside
+  `/Applications` that reaches `Approved` through an installed extension has
+  it false. An update start happens only from an installed bundle, so R5's
+  hold does not meet this. Precedents, read at the commits named: Windscribe
+  Desktop (`aef38065`, `systemextensions_mac.mm`: the bundled
+  `CFBundleVersion` read from its own bundle and compared with the enabled
+  entry's; no trust in an answer taken while an activation is in flight; a
+  re-query after every terminal callback); DuckDuckGo (`26a6860f`,
   `SystemExtensionManager.swift`: "already active" only for an enabled copy,
   not awaiting and not uninstalling, of equal versions; a failed properties
   request is unknown); sing-box for Apple (`142bbdc7`,
