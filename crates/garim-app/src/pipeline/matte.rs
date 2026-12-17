@@ -1635,6 +1635,8 @@ mod tests {
             if let Some(p) = script.runs.pop_front().unwrap_or(Ok(Some(1.0)))? {
                 probabilities.fill(p);
             }
+            // `Ok(None)` breaks `Segment::segment`'s contract on purpose, to
+            // show what a forget leaves behind.
             Ok(())
         }
 
