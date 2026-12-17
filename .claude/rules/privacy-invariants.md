@@ -118,10 +118,11 @@ that weakens one needs an ADR and explicit user approval.
 - Background effect (ADR-0028): With 배경 흐림 or 이미지 the camera
   picture is composited, before any cover is drawn, under a person matte
   run on that frame or on one at most `MATTE_AGE_BOUND` frames earlier of
-  the same capture generation; the matte is smoothed over time: an
-  earlier matte weighs in it by 0.75 to the power of the capture time
-  elapsed since it over one thirtieth of a second, which falls with its
-  age and never reaches zero. The face covers are drawn over the
+  the same capture generation; each matte is made from the run on
+  the one frame it was run on, and no other frame's run or matte weighs
+  in it. (Entered by the coordinator on 2026-12-17 on the maintainer's
+  word of 2026-12-17, "누적을 없앰"; wording to be reviewed by them.) The
+  face covers are drawn over the
   composite and a face's blur samples it (the coordinator's decision, to be reviewed by
   the maintainer with ADR-0028). Under `FaceNotFound` with the strong
   blur the camera picture is strongly blurred first and then composited
@@ -263,8 +264,8 @@ that weakens one needs an ADR and explicit user approval.
   to draw its own frame, cleared when the plan is reused or a capture
   generation ends, overwritten when the plan is next built, and never
   read for another frame, logged, written or compared (ADR-0025).
-- The background effect (ADR-0028) keeps the matte thread's smoothing
-  state, probabilities and working matte (an outline, not a camera
+- The background effect (ADR-0028) keeps the matte thread's
+  probabilities and working matte (an outline, not a camera
   picture), the matte store's four mattes, the output thread's one copy
   and the mailbox's three input buffers (camera pictures downscaled to
   256x144): bounded, zeroed when the effect is switched off (the output's
@@ -275,7 +276,7 @@ that weakens one needs an ADR and explicit user approval.
   it keeps the frame it is detecting), never logged, written or compared. On the first frame of a new
   capture generation the store, the waiting input and the inference
   thread's input are zeroed at once; the output's copy at that thread's
-  next attempt to send; the matte thread's input, smoothing state,
+  next attempt to send; the matte thread's input,
   probabilities and working matte when that thread next waits, after a
   step in flight returns. Under 그대로, once the matte thread has taken
   the switch-off (at once when it is idle; when its step returns when
