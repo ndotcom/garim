@@ -96,6 +96,12 @@ pub(crate) struct DriverFacts {
     /// the checking frame's sentence and nothing else: no rule, step or
     /// timer reads it.
     pub(crate) replacing: bool,
+    /// The driver's `listed_stays`: Garim Camera is listed and the copy the
+    /// system runs is this bundle's, with nothing of this run still able
+    /// to replace it. Read only by the hold of readers after an update; a
+    /// failed read leaves it as it was, so it does not say the state is
+    /// readable. Always `false` where there is no camera extension.
+    pub(crate) listed_stays: bool,
 }
 
 impl DriverFacts {
@@ -105,6 +111,7 @@ impl DriverFacts {
         listed: None,
         may_open: true,
         replacing: false,
+        listed_stays: false,
     };
 }
 
@@ -222,6 +229,10 @@ pub(crate) struct RestartFacts {
     pub(crate) held_long: bool,
     /// Nothing is unsaved in the settings and nothing owed by the guide.
     pub(crate) saved: bool,
+    /// An unattended update start whose window has never been shown: the
+    /// rule does not ask that the window be shown; every other guard
+    /// stands (ADR-0029).
+    pub(crate) unseen_update: bool,
 }
 
 /// What the restart rule decides on a pass.
@@ -261,7 +272,8 @@ pub(crate) fn loop_alive(phase: Phase) -> bool {
 /// in this pass. `No` outside the restart state; else the first match:
 /// a successor never restarts (`StillMissing`); a failed attempt stays
 /// failed; a launch under way holds. With no attempt: unless pressed, a
-/// window not shown or anything but a clear front asks; a refused quit
+/// window not shown (but for an unseen update start) or anything but a
+/// clear front asks; a refused quit
 /// asks; a living loop holds, or gives up once held long; something
 /// unsaved asks unless pressed; else fire. Pure; every pass applies the
 /// guards again.
@@ -277,7 +289,8 @@ pub(crate) fn restart(driver: DriverFacts, facts: RestartFacts, pressed: bool) -
         Attempt::Launching => return Restart::Hold,
         Attempt::None => {}
     }
-    let guarded = !facts.shown || facts.frontmost != Frontmost::Clear;
+    let hidden_matters = !facts.unseen_update;
+    let guarded = (hidden_matters && !facts.shown) || facts.frontmost != Frontmost::Clear;
     if guarded && !pressed || !facts.quit_allowed {
         return Restart::Ask;
     }
@@ -292,6 +305,27 @@ pub(crate) fn restart(driver: DriverFacts, facts: RestartFacts, pressed: bool) -
         return Restart::Ask;
     }
     Restart::Fire
+}
+
+/// Whether the camera's set-up shows a screen that needs the user, for
+/// which an unseen update start shows its window (ADR-0029): approval, a
+/// restart of the Mac, or a failure (including "Garim is not in
+/// Applications", a policy's refusal and an unreadable state). Not the
+/// install screen (not expected after an unattended install), not
+/// "restart Garim" (the restart rule's own) and not the checking or
+/// finding frames.
+pub(crate) fn driver_step_needs_the_user(driver: DriverFacts) -> bool {
+    matches!(
+        driver_step(driver, false),
+        Some(SetupStep::Driver(
+            DriverStep::SwitchOn
+                | DriverStep::RestartMac
+                | DriverStep::MoveToApplications
+                | DriverStep::Blocked
+                | DriverStep::Failed
+                | DriverStep::Unreadable
+        ))
+    )
 }
 
 /// The setup step `restart` gives in the restart state; `None` outside it
@@ -7267,6 +7301,7 @@ mod tests {
             listed,
             may_open,
             replacing: false,
+            listed_stays: false,
         }
     }
 
@@ -7961,6 +7996,219 @@ mod tests {
             loop_alive: false,
             held_long: false,
             saved: true,
+            unseen_update: false,
+        }
+    }
+
+    /// The facts of an unattended update start whose window was never
+    /// shown: hidden, otherwise as [`restart_facts`].
+    fn unseen_facts() -> RestartFacts {
+        RestartFacts {
+            shown: false,
+            unseen_update: true,
+            ..restart_facts()
+        }
+    }
+
+    #[test]
+    fn an_unseen_update_start_fires_while_hidden() {
+        assert_eq!(
+            restart(restart_driver(), unseen_facts(), false),
+            Restart::Fire
+        );
+        // An ordinary hidden start asks.
+        let hidden = RestartFacts {
+            unseen_update: false,
+            ..unseen_facts()
+        };
+        assert_eq!(restart(restart_driver(), hidden, false), Restart::Ask);
+    }
+
+    #[test]
+    fn an_unseen_update_start_does_not_fire_with_system_settings_in_front() {
+        for frontmost in [Frontmost::Busy, Frontmost::Unknown] {
+            let facts = RestartFacts {
+                frontmost,
+                ..unseen_facts()
+            };
+            assert_eq!(
+                restart(restart_driver(), facts, false),
+                Restart::Ask,
+                "{frontmost:?}"
+            );
+        }
+    }
+
+    /// A reader the keeper holds back starts no loop: with none alive the
+    /// rule fires (a refused quit is the tray's, below).
+    #[test]
+    fn an_unseen_update_start_fires_with_a_held_reader_and_no_loop() {
+        let facts = RestartFacts {
+            loop_alive: false,
+            quit_allowed: true,
+            ..unseen_facts()
+        };
+        assert_eq!(restart(restart_driver(), facts, false), Restart::Fire);
+    }
+
+    /// Once the hold has ended a reader's loop may run: the rule holds for
+    /// it, gives up when held long, and asks when the reader refuses the
+    /// tray's quit, as for every start.
+    #[test]
+    fn an_unseen_update_start_does_not_fire_with_a_reader_and_a_loop() {
+        let alive = RestartFacts {
+            loop_alive: true,
+            ..unseen_facts()
+        };
+        assert_eq!(restart(restart_driver(), alive, false), Restart::Hold);
+        let long = RestartFacts {
+            held_long: true,
+            ..alive
+        };
+        assert_eq!(restart(restart_driver(), long, false), Restart::GiveUp);
+        let refused = RestartFacts {
+            quit_allowed: false,
+            ..alive
+        };
+        assert_eq!(restart(restart_driver(), refused, false), Restart::Ask);
+    }
+
+    /// The guide's owed "done" counts as unsaved: a fresh update start
+    /// whose write failed asks (and so shows its window).
+    #[test]
+    fn an_unseen_update_start_does_not_fire_with_an_unsaved_choice() {
+        let unsaved = RestartFacts {
+            saved: false,
+            ..unseen_facts()
+        };
+        assert_eq!(restart(restart_driver(), unsaved, false), Restart::Ask);
+    }
+
+    /// `unseen_update` lifts the "window shown" guard and nothing else:
+    /// over every input the rule answers as for a shown window.
+    #[test]
+    fn the_rule_over_every_input_differs_only_by_the_shown_guard() {
+        let mut lifted = 0;
+        for facts in every_restart_facts() {
+            for pressed in [false, true] {
+                let unseen = RestartFacts {
+                    unseen_update: true,
+                    ..facts
+                };
+                let shown = RestartFacts {
+                    shown: true,
+                    ..facts
+                };
+                let rule = restart(restart_driver(), unseen, pressed);
+                assert_eq!(
+                    rule,
+                    restart(restart_driver(), shown, pressed),
+                    "{facts:?} {pressed}"
+                );
+                if rule != restart(restart_driver(), facts, pressed) {
+                    assert!(!facts.shown, "{facts:?} {pressed}");
+                    lifted += 1;
+                }
+            }
+        }
+        assert!(lifted > 0, "the guard was never lifted");
+    }
+
+    /// Every [`RestartFacts`] with `unseen_update` false.
+    fn every_restart_facts() -> Vec<RestartFacts> {
+        let flags = [false, true];
+        let mut all = Vec::new();
+        for (successor, attempt, shown) in flags.into_iter().flat_map(|s| {
+            ATTEMPTS
+                .into_iter()
+                .flat_map(move |a| flags.map(|v| (s, a, v)))
+        }) {
+            for frontmost in [Frontmost::Clear, Frontmost::Busy, Frontmost::Unknown] {
+                for bits in 0..16_u8 {
+                    all.push(RestartFacts {
+                        successor,
+                        attempt,
+                        shown,
+                        frontmost,
+                        quit_allowed: bits & 1 != 0,
+                        loop_alive: bits & 2 != 0,
+                        held_long: bits & 4 != 0,
+                        saved: bits & 8 != 0,
+                        unseen_update: false,
+                    });
+                }
+            }
+        }
+        all
+    }
+
+    /// Whether the set-up's `step` is one an unseen start shows its window
+    /// for: approval, a restart of the Mac, a failure (ADR-0029, the
+    /// amendment's item 2). Exhaustive, so a new screen must be placed.
+    fn needs_the_user(step: DriverStep) -> bool {
+        match step {
+            DriverStep::SwitchOn
+            | DriverStep::RestartMac
+            | DriverStep::MoveToApplications
+            | DriverStep::Blocked
+            | DriverStep::Failed
+            | DriverStep::Unreadable => true,
+            // Not requested is not expected after an unattended install;
+            // restart Garim is the restart rule's own; finding settles.
+            DriverStep::Install | DriverStep::RestartGarim | DriverStep::Finding => false,
+            // Never from the set-up's facts: the restart rule's screens.
+            DriverStep::StillMissing | DriverStep::RestartFailed => false,
+        }
+    }
+
+    #[test]
+    fn driver_step_needs_the_user_for_each_set_up_screen() {
+        use DriverSetup as D;
+        let unlisted = |state| driver(state, Some(false));
+        for (state, step) in [
+            (D::NotRequested, DriverStep::Install),
+            (D::AwaitingApproval, DriverStep::SwitchOn),
+            (D::ApprovedNotVisible, DriverStep::RestartGarim),
+            (D::AfterRestart, DriverStep::RestartMac),
+            (
+                D::Failed(SetupFailure::NotInstalledBundle),
+                DriverStep::MoveToApplications,
+            ),
+            (
+                D::Failed(SetupFailure::BlockedByPolicy),
+                DriverStep::Blocked,
+            ),
+            (D::Failed(SetupFailure::InvalidBundle), DriverStep::Failed),
+            (D::Failed(SetupFailure::Other), DriverStep::Failed),
+            (
+                D::Failed(SetupFailure::StateUnreadable),
+                DriverStep::Unreadable,
+            ),
+            (D::Finding, DriverStep::Finding),
+        ] {
+            assert_eq!(
+                driver_step(unlisted(state), false),
+                screen(step),
+                "{state:?}"
+            );
+            assert_eq!(
+                driver_step_needs_the_user(unlisted(state)),
+                needs_the_user(step),
+                "{state:?}"
+            );
+        }
+        // Every input: true exactly where the screen is one of those.
+        for state in driver_states() {
+            for listed in LISTED {
+                for may_open in [false, true] {
+                    let facts = gated(state, listed, may_open);
+                    let expected = match driver_step(facts, false) {
+                        Some(SetupStep::Driver(step)) => needs_the_user(step),
+                        Some(SetupStep::Checking | SetupStep::CameraAccess) | None => false,
+                    };
+                    assert_eq!(driver_step_needs_the_user(facts), expected, "{facts:?}");
+                }
+            }
         }
     }
 

@@ -640,10 +640,13 @@ fn a_rename_that_fails_removes_the_part() {
 /// conditions and reads yet: they are built and tested ahead of the
 /// update's install, and until that install calls them, a caller that
 /// appears is a change nobody designed. This test goes when the update's
-/// install calls them. `platform/mod.rs` is skipped whole, so a reader of
-/// the marker's update word written there would not be seen; the one
-/// function there that takes a marker, `event_loop_hook`, is pinned by a
-/// test of its own. The sweep of the update directory is called at a start
+/// install calls them. Which kind of start this is (the marker's update
+/// word, `UpdateStart`) is read by `main` and the window and is not one of
+/// the install's parts: the scan guards what installs, the launch that
+/// sets that word (`launch_installed_bundle`, `update_environment`)
+/// among them. `platform/mod.rs` is skipped whole; the one function there
+/// that takes a marker, `event_loop_hook`, is pinned by a test of its own.
+/// The sweep of the update directory is called at a start
 /// through `clear_update_leftovers`, defined there too; that one call is
 /// pinned by `the_leftovers_are_cleared_from_one_place`. What 버전 shows
 /// of a found version reaches the conditions only through the re-export of
@@ -977,8 +980,6 @@ fn the_scan_sees_a_caller() {
             "platform/macos.rs: super::launch_installed_bundle(environment, activate, done);"
                 .to_owned(),
             "start.rs: let pairs = update_environment(std::env::vars_os(), start);".to_owned(),
-            "main.rs: if marker.update_start.is_some() {}".to_owned(),
-            "window/app.rs: let start = UpdateStart::Pressed;".to_owned(),
             "window/app.rs: use crate::updater::install::Zip;".to_owned(),
             "window/app.rs: let install = Install::new(wait);".to_owned(),
             "start.rs: let app = crate::platform::unpack_update_at(&zip, &dir);".to_owned(),
@@ -1097,7 +1098,7 @@ fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
     // before `::`, never alone: the system's `isWritableFileAtPath` holds
     // it. The crate's own `install` module (ADR-0019) is why the sequence
     // is matched as `updater::install`, not `install::`.
-    const NAMES: [&str; 54] = [
+    const NAMES: [&str; 52] = [
         "download::",
         "GetBody",
         "Opened",
@@ -1135,8 +1136,6 @@ fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
         "create_new_dir",
         "launch_installed_bundle",
         "update_environment",
-        "update_start",
-        "UpdateStart",
         "updater::install",
         "Install::new",
         "unpack_update_at",

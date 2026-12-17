@@ -985,14 +985,21 @@ pub fn ask_running_instance_to_show() {
 
 /// The environment variable a Garim that launches a Garim gives it. A
 /// Garim that restarts itself gives its successor `front` when the
-/// successor should take the front, `back` when it should open behind.
-/// The words of an update's start (ADR-0029, R5), `update-silent` and
-/// `update-pressed`, are read and change nothing in this version: such a
-/// start behaves as one with no marker. Anyone who starts Garim can set
-/// the variable; a forged `front` or `back` can only make a Garim that
-/// never restarts itself (a successor does not restart again) and, with
-/// `back`, one that does not take the front at start; a forged update
-/// word makes a start like any other.
+/// successor should take the front, `back` when it should open behind,
+/// and `back-silent` when it is an unattended update start whose window
+/// was never shown (ADR-0029, the amendment of the third word): that
+/// successor opens behind and has no window. The words of an update's
+/// start (ADR-0029, R5), `update-silent` and `update-pressed`, make a
+/// start that holds the starts of readers and may restart itself once by
+/// the ordinary rule. Anyone who starts Garim can set the variable; a
+/// forged `front` or `back` can only make a Garim that never restarts
+/// itself (a successor does not restart again) and, with `back`, one that
+/// does not take the front at start; a forged `update-silent` or
+/// `update-pressed` makes a start that holds the starts of readers for at
+/// most `READER_HOLD_BOUND` and may restart itself at most once by the
+/// ordinary rule; a forged `back-silent` makes a Garim that never
+/// restarts and (once the start with no window exists) sits in the tray,
+/// reachable by the tray, a second start or the system's reopen.
 pub(crate) const RESTART_MARKER: &str = "GARIM_RESTARTED";
 
 /// What [`restart_marker`] found.
@@ -1000,11 +1007,15 @@ pub(crate) const RESTART_MARKER: &str = "GARIM_RESTARTED";
 pub struct RestartMarker {
     /// This process was started by a Garim that restarted itself.
     pub successor: bool,
-    /// It should take the front at start (`front`); `false` for `back`
-    /// and for a process that is not a successor.
+    /// It should take the front at start (`front`); `false` for `back`,
+    /// `back-silent` and a process that is not a successor.
     pub activate: bool,
+    /// It is the successor of an unattended update start whose window was
+    /// never shown (`back-silent`); `false` for every other value.
+    pub silent: bool,
     /// The word of an update start, if the variable held one; `None` for
-    /// `front`, `back` and anything else. Nothing reads it yet.
+    /// the successors' words and anything else. Read by the window: the
+    /// hold of readers; and, with a window never shown, the restart rule.
     pub update_start: Option<UpdateStart>,
 }
 
@@ -1018,8 +1029,8 @@ pub enum UpdateStart {
 }
 
 /// Reads [`RESTART_MARKER`] from this process's environment. Read once, by
-/// `main`; never fails: anything but exactly `front` or `back` is "not a
-/// successor".
+/// `main`; never fails: anything but exactly `front`, `back` or
+/// `back-silent` is "not a successor".
 pub fn restart_marker() -> RestartMarker {
     marker_of(std::env::var_os(RESTART_MARKER).as_deref())
 }
@@ -1028,8 +1039,9 @@ pub fn restart_marker() -> RestartMarker {
 fn marker_of(value: Option<&std::ffi::OsStr>) -> RestartMarker {
     let is = |word: &str| value == Some(std::ffi::OsStr::new(word));
     RestartMarker {
-        successor: is("front") || is("back"),
+        successor: is("front") || is("back") || is("back-silent"),
         activate: is("front"),
+        silent: is("back-silent"),
         update_start: if is("update-silent") {
             Some(UpdateStart::Unattended)
         } else if is("update-pressed") {
@@ -1037,6 +1049,39 @@ fn marker_of(value: Option<&std::ffi::OsStr>) -> RestartMarker {
         } else {
             None
         },
+    }
+}
+
+/// What a Garim that restarts itself hands on to its successor in
+/// [`RESTART_MARKER`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handed {
+    /// `front`: the successor takes the front at start.
+    Front,
+    /// `back`: the successor opens behind.
+    Back,
+    /// `back-silent`: an unattended update start whose window was never
+    /// shown; the successor opens behind and has no window.
+    BackSilent,
+}
+
+impl Handed {
+    /// The marker's word for it.
+    #[cfg_attr(
+        all(not(target_os = "macos"), not(test)),
+        expect(dead_code, reason = "only macOS restarts itself")
+    )]
+    fn word(self) -> &'static str {
+        match self {
+            Handed::Front => "front",
+            Handed::Back => "back",
+            Handed::BackSilent => "back-silent",
+        }
+    }
+
+    /// Whether the launch asks the system to bring the successor forward.
+    pub fn activates(self) -> bool {
+        self == Handed::Front
     }
 }
 
@@ -1087,8 +1132,8 @@ pub enum Launch {
 }
 
 /// Starts a new instance of this process's own application bundle, with
-/// this process's environment and [`RESTART_MARKER`] set to `front` when
-/// `activate` (the system brings it forward) or `back`.
+/// this process's environment and [`RESTART_MARKER`] set to `handed`'s
+/// word; the system brings it forward exactly when `handed` activates.
 /// `Launched` is not evidence that a successor lives: the caller checks
 /// the one-instance lock for that. The bundle is the one around the
 /// canonical executable path, found by its layout alone
@@ -1104,12 +1149,12 @@ pub enum Launch {
 /// hold across the call a borrow or a lock that `done` takes. On macOS it
 /// is otherwise called from a thread of a system queue and must not
 /// panic. The system gives no promise that it is called exactly once.
-pub fn launch_new_instance(activate: bool, done: Box<dyn Fn(Launch) + Send + Sync>) {
+pub fn launch_new_instance(handed: Handed, done: Box<dyn Fn(Launch) + Send + Sync>) {
     #[cfg(target_os = "macos")]
-    macos::launch_new_instance(activate, done);
+    macos::launch_new_instance(handed, done);
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = activate;
+        let _ = handed;
         done(Launch::Refused);
     }
 }
@@ -1135,16 +1180,16 @@ fn bundle_of(exe: &std::path::Path) -> Option<std::path::PathBuf> {
 
 /// The successor's environment: `vars` (this process's) without entries
 /// whose name or value is not UTF-8, with [`RESTART_MARKER`] set to
-/// `front` or `back` in place of any inherited one.
+/// `handed`'s word in place of any inherited one.
 #[cfg_attr(
     all(not(target_os = "macos"), not(test)),
     expect(dead_code, reason = "only macOS restarts itself")
 )]
 fn successor_environment(
     vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
-    activate: bool,
+    handed: Handed,
 ) -> Vec<(String, String)> {
-    environment_marked(vars, if activate { "front" } else { "back" })
+    environment_marked(vars, handed.word())
 }
 
 /// The environment of an update's start: `vars` (this process's) without
@@ -2649,6 +2694,7 @@ mod tests {
         let none = RestartMarker {
             successor: false,
             activate: false,
+            silent: false,
             update_start: None,
         };
         assert_eq!(
@@ -2656,6 +2702,7 @@ mod tests {
             RestartMarker {
                 successor: true,
                 activate: true,
+                silent: false,
                 update_start: None,
             }
         );
@@ -2664,6 +2711,7 @@ mod tests {
             RestartMarker {
                 successor: true,
                 activate: false,
+                silent: false,
                 update_start: None,
             }
         );
@@ -2698,6 +2746,7 @@ mod tests {
                 RestartMarker {
                     successor: false,
                     activate: false,
+                    silent: false,
                     update_start: Some(start),
                 },
                 "{word}"
@@ -2707,18 +2756,95 @@ mod tests {
     }
 
     #[test]
+    fn the_marker_reads_back_silent_as_a_silent_successor() {
+        assert_eq!(
+            marker_of(Some(std::ffi::OsStr::new("back-silent"))),
+            RestartMarker {
+                successor: true,
+                activate: false,
+                silent: true,
+                update_start: None,
+            }
+        );
+        for word in ["front", "back", "update-silent", "update-pressed"] {
+            assert!(
+                !marker_of(Some(std::ffi::OsStr::new(word))).silent,
+                "{word}"
+            );
+        }
+    }
+
+    #[test]
+    fn near_misses_of_back_silent_read_as_no_marker() {
+        let none = RestartMarker {
+            successor: false,
+            activate: false,
+            silent: false,
+            update_start: None,
+        };
+        for other in [
+            "back_silent",
+            "Back-Silent",
+            "back-silent ",
+            " back-silent",
+            "back-silent\n",
+            "back-silentx",
+            "backsilent",
+            "silent",
+            "front-silent",
+        ] {
+            assert_eq!(
+                marker_of(Some(std::ffi::OsStr::new(other))),
+                none,
+                "{other:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_restarts_environment_replaces_an_inherited_update_word() {
-        for (activate, word) in [(false, "back"), (true, "front")] {
+        for (handed, word) in [(Handed::Back, "back"), (Handed::Front, "front")] {
             let vars = inherited(&[
                 ("HOME", "/Users/someone"),
                 (RESTART_MARKER, "update-pressed"),
             ]);
             assert_eq!(
-                successor_environment(vars, activate),
+                successor_environment(vars, handed),
                 owned(&[("HOME", "/Users/someone"), (RESTART_MARKER, word)]),
                 "{word}"
             );
         }
+    }
+
+    #[test]
+    fn the_restarts_environment_hands_on_the_given_word() {
+        for (handed, word) in [
+            (Handed::Front, "front"),
+            (Handed::Back, "back"),
+            (Handed::BackSilent, "back-silent"),
+        ] {
+            assert_eq!(handed.word(), word);
+            for given in ["front", "back", "back-silent", "update-silent"] {
+                let vars = inherited(&[("HOME", "/Users/someone"), (RESTART_MARKER, given)]);
+                assert_eq!(
+                    successor_environment(vars, handed),
+                    owned(&[("HOME", "/Users/someone"), (RESTART_MARKER, word)]),
+                    "{given} {handed:?}"
+                );
+            }
+            // What is handed on reads back as the marker it stands for.
+            let marker = marker_of(Some(std::ffi::OsStr::new(word)));
+            assert!(marker.successor, "{word}");
+            assert_eq!(marker.activate, handed.activates(), "{word}");
+            assert_eq!(marker.silent, handed == Handed::BackSilent, "{word}");
+        }
+    }
+
+    #[test]
+    fn only_front_activates() {
+        assert!(Handed::Front.activates());
+        assert!(!Handed::Back.activates());
+        assert!(!Handed::BackSilent.activates());
     }
 
     #[test]
@@ -2791,7 +2917,7 @@ mod tests {
             ])
         };
         assert_eq!(
-            successor_environment(vars(), false),
+            successor_environment(vars(), Handed::Back),
             owned(&[
                 ("HOME", "/Users/someone"),
                 ("LANG", "ko_KR.UTF-8"),
@@ -2799,7 +2925,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            successor_environment(vars(), true),
+            successor_environment(vars(), Handed::Front),
             owned(&[
                 ("HOME", "/Users/someone"),
                 ("LANG", "ko_KR.UTF-8"),
@@ -2966,6 +3092,7 @@ mod tests {
         let marker = |successor, activate| RestartMarker {
             successor,
             activate,
+            silent: false,
             update_start: None,
         };
         assert!(event_loop_hook(marker(true, true)).is_none());

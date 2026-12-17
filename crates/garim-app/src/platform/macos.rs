@@ -54,8 +54,8 @@ use objc2_foundation::{
 use super::self_check::{self, CheckError, Signing};
 use super::tray_menu::{SIDE, actions, decoded, event_for, menu_text};
 use super::{
-    Address, Frontmost, Launch, LoopThread, NoTray, RaiseStep, Raised, ThreadClass, TrayLabels,
-    bundle_of, frontmost_of, log_failure, successor_environment,
+    Address, Frontmost, Handed, Launch, LoopThread, NoTray, RaiseStep, Raised, ThreadClass,
+    TrayLabels, bundle_of, frontmost_of, log_failure, successor_environment,
 };
 use crate::updater::{SelfCheck, SelfOff, SelfVerdict};
 use crate::view_model::tray::{Glyph, TrayPresence};
@@ -263,7 +263,7 @@ pub(super) fn frontmost() -> Frontmost {
 /// (`<name>.app/Contents/MacOS/<exe>`), not by where it lies; the camera
 /// driver's own check of an installed bundle requires more (the
 /// Applications folder).
-pub(super) fn launch_new_instance(activate: bool, done: Box<dyn Fn(Launch) + Send + Sync>) {
+pub(super) fn launch_new_instance(handed: Handed, done: Box<dyn Fn(Launch) + Send + Sync>) {
     let bundle = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .ok()
@@ -272,7 +272,7 @@ pub(super) fn launch_new_instance(activate: bool, done: Box<dyn Fn(Launch) + Sen
         done(Launch::Refused);
         return;
     };
-    let pairs = successor_environment(std::env::vars_os(), activate);
+    let pairs = successor_environment(std::env::vars_os(), handed);
     let names: Vec<Retained<NSString>> = pairs.iter().map(|(n, _)| NSString::from_str(n)).collect();
     let values: Vec<Retained<NSString>> =
         pairs.iter().map(|(_, v)| NSString::from_str(v)).collect();
@@ -281,7 +281,7 @@ pub(super) fn launch_new_instance(activate: bool, done: Box<dyn Fn(Launch) + Sen
     let environment = NSDictionary::from_slices(&name_refs, &value_refs);
     let configuration = NSWorkspaceOpenConfiguration::configuration();
     configuration.setCreatesNewApplicationInstance(true);
-    configuration.setActivates(activate);
+    configuration.setActivates(handed.activates());
     configuration.setEnvironment(&environment);
     // Called on a thread of the system's choosing. Neither pointer is
     // dereferenced: only the error's absence is read.
