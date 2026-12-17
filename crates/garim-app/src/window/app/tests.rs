@@ -22026,37 +22026,67 @@ fn link_focus_and_ring(tree: &Tree, app: &App) -> (bool, bool) {
 }
 
 #[test]
-fn returning_from_the_picker_focuses_the_main_link() {
-    for system in SYSTEMS {
-        for how in RETURNS {
-            let (ctx, mut app) = picker_on(system);
-            return_by(&ctx, &mut app, how);
-            assert_eq!(app.screen, Screen::Main, "{system:?} {how:?}");
-            let tree = pass_of(&ctx, &mut app);
-            let (focused, _) = link_focus_and_ring(&tree, &app);
-            assert!(focused, "{system:?} {how:?}: {:?}", focus_of(&tree));
-        }
+fn returning_from_the_picker_focuses_the_main_link_on_macos() {
+    returning_from_the_picker_focuses_the_main_link_on(System::Macos);
+}
+
+#[test]
+fn returning_from_the_picker_focuses_the_main_link_on_windows() {
+    returning_from_the_picker_focuses_the_main_link_on(System::Windows);
+}
+
+#[test]
+fn returning_from_the_picker_focuses_the_main_link_on_linux() {
+    returning_from_the_picker_focuses_the_main_link_on(System::Linux);
+}
+
+/// Every kind of return from the picker focuses the main screen's link on
+/// `system`: the check of the three tests above, one per system since each
+/// case builds its own context and app. A system added to `SYSTEMS` is
+/// checked only once a test of its own calls this.
+fn returning_from_the_picker_focuses_the_main_link_on(system: System) {
+    for how in RETURNS {
+        let (ctx, mut app) = picker_on(system);
+        return_by(&ctx, &mut app, how);
+        assert_eq!(app.screen, Screen::Main, "{system:?} {how:?}");
+        let tree = pass_of(&ctx, &mut app);
+        let (focused, _) = link_focus_and_ring(&tree, &app);
+        assert!(focused, "{system:?} {how:?}: {:?}", focus_of(&tree));
     }
 }
 
-/// Every kind of return to the main screen on every system: the link has
-/// the focus, with the ring unless the return was made with the pointer,
-/// and keeps both in the pass after.
 #[test]
-fn a_return_to_the_main_screen_shows_no_ring_only_after_the_pointer() {
-    for system in SYSTEMS {
-        for how in RETURNS {
-            let case = format!("{system:?} {how:?}");
-            let (ctx, mut app) = picker_on(system);
-            return_by(&ctx, &mut app, how);
-            let tree = pass_of(&ctx, &mut app);
-            let (focused, ring) = link_focus_and_ring(&tree, &app);
-            assert!(focused, "{case}");
-            assert_eq!(ring, how != Return::PointerBack, "{case}");
-            // And in the passes after, while nothing is pressed.
-            let tree = pass_of(&ctx, &mut app);
-            assert_eq!(link_focus_and_ring(&tree, &app), (true, ring), "{case}");
-        }
+fn a_return_to_the_main_screen_shows_no_ring_only_after_the_pointer_on_macos() {
+    a_return_to_the_main_screen_shows_no_ring_only_after_the_pointer_on(System::Macos);
+}
+
+#[test]
+fn a_return_to_the_main_screen_shows_no_ring_only_after_the_pointer_on_windows() {
+    a_return_to_the_main_screen_shows_no_ring_only_after_the_pointer_on(System::Windows);
+}
+
+#[test]
+fn a_return_to_the_main_screen_shows_no_ring_only_after_the_pointer_on_linux() {
+    a_return_to_the_main_screen_shows_no_ring_only_after_the_pointer_on(System::Linux);
+}
+
+/// Every kind of return to the main screen on `system`: the link has the
+/// focus, with the ring unless the return was made with the pointer, and
+/// keeps both in the pass after. The check of the three tests above, one
+/// per system; a system added to `SYSTEMS` is checked only once a test of
+/// its own calls this.
+fn a_return_to_the_main_screen_shows_no_ring_only_after_the_pointer_on(system: System) {
+    for how in RETURNS {
+        let case = format!("{system:?} {how:?}");
+        let (ctx, mut app) = picker_on(system);
+        return_by(&ctx, &mut app, how);
+        let tree = pass_of(&ctx, &mut app);
+        let (focused, ring) = link_focus_and_ring(&tree, &app);
+        assert!(focused, "{case}");
+        assert_eq!(ring, how != Return::PointerBack, "{case}");
+        // And in the passes after, while nothing is pressed.
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(link_focus_and_ring(&tree, &app), (true, ring), "{case}");
     }
 }
 
@@ -22110,45 +22140,59 @@ fn a_key_press_after_a_pointer_return_shows_the_ring() {
     }
 }
 
-/// The background is not 이미지, there is no background model, or a setup
-/// step is pending: the main screen draws no link, nothing is focused, and
-/// the wish is gone after the first pass that would have drawn it.
 #[test]
-fn returning_to_a_main_screen_without_the_link_focuses_nothing() {
-    for system in SYSTEMS {
-        for case in ["blur", "no segmenter", "setup step"] {
-            let returns: &[Return] = if case == "setup step" {
-                &[Return::Escape]
-            } else {
-                &[Return::Escape, Return::PointerBack]
-            };
-            for &how in returns {
-                let label = format!("{system:?} {case} {how:?}");
-                let (ctx, mut app) = picker_on(system);
-                match case {
-                    "blur" => {
-                        let user = UserSettings {
-                            background: BackgroundEffect::Blur,
-                            ..app.saved.user
-                        };
-                        app.saved = Saved::new(user, CameraChoice::Automatic, None);
-                    }
-                    "no segmenter" => app.has_segmenter = false,
-                    _ => step_pending(&mut app),
+fn returning_to_a_main_screen_without_the_link_focuses_nothing_on_macos() {
+    returning_to_a_main_screen_without_the_link_focuses_nothing_on(System::Macos);
+}
+
+#[test]
+fn returning_to_a_main_screen_without_the_link_focuses_nothing_on_windows() {
+    returning_to_a_main_screen_without_the_link_focuses_nothing_on(System::Windows);
+}
+
+#[test]
+fn returning_to_a_main_screen_without_the_link_focuses_nothing_on_linux() {
+    returning_to_a_main_screen_without_the_link_focuses_nothing_on(System::Linux);
+}
+
+/// The background is not 이미지, there is no background model, or a setup
+/// step is pending: on `system` the main screen draws no link, nothing is
+/// focused, and the wish is gone after the first pass that would have
+/// drawn it. The check of the three tests above, one per system; a system
+/// added to `SYSTEMS` is checked only once a test of its own calls this.
+fn returning_to_a_main_screen_without_the_link_focuses_nothing_on(system: System) {
+    for case in ["blur", "no segmenter", "setup step"] {
+        let returns: &[Return] = if case == "setup step" {
+            &[Return::Escape]
+        } else {
+            &[Return::Escape, Return::PointerBack]
+        };
+        for &how in returns {
+            let label = format!("{system:?} {case} {how:?}");
+            let (ctx, mut app) = picker_on(system);
+            match case {
+                "blur" => {
+                    let user = UserSettings {
+                        background: BackgroundEffect::Blur,
+                        ..app.saved.user
+                    };
+                    app.saved = Saved::new(user, CameraChoice::Automatic, None);
                 }
-                return_by(&ctx, &mut app, how);
-                assert_eq!(app.screen, Screen::Main, "{label}");
-                if how == Return::PointerBack {
-                    pass_of(&ctx, &mut app);
-                }
-                assert!(
-                    app.return_wish.is_none(),
-                    "{label}: the wish outlived the pass"
-                );
-                let tree = pass_of(&ctx, &mut app);
-                assert_eq!(focus_of(&tree), None, "{label}");
-                assert_eq!(ctx.memory(|memory| memory.focused()), None, "{label}");
+                "no segmenter" => app.has_segmenter = false,
+                _ => step_pending(&mut app),
             }
+            return_by(&ctx, &mut app, how);
+            assert_eq!(app.screen, Screen::Main, "{label}");
+            if how == Return::PointerBack {
+                pass_of(&ctx, &mut app);
+            }
+            assert!(
+                app.return_wish.is_none(),
+                "{label}: the wish outlived the pass"
+            );
+            let tree = pass_of(&ctx, &mut app);
+            assert_eq!(focus_of(&tree), None, "{label}");
+            assert_eq!(ctx.memory(|memory| memory.focused()), None, "{label}");
         }
     }
 }
