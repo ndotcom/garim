@@ -587,7 +587,7 @@ pub(crate) fn gap_stills(
             found.push((i, closing.0, closing.1));
         }
     }
-    found.sort_by(|a, b| b.1.cmp(&a.1));
+    found.sort_by_key(|f| std::cmp::Reverse(f.1));
     let mut chosen: Vec<(usize, u64, usize)> = Vec::new();
     for f in found {
         if chosen.len() < 3 && chosen.iter().all(|c| c.0.abs_diff(f.0) >= 30) {
@@ -683,9 +683,11 @@ mod tests {
     /// The bending measure's validation: a stepped disc against a smooth
     /// one at matte size, scaled by the product's scale. Printed; the
     /// measure is kept only if the stepped disc's value at 0.5 is at least
-    /// twice the smooth one's.
+    /// twice the smooth one's. It is not (2026-12-18: stepped 0.297,
+    /// smooth 0.475 at 0.5), so the measure is DROPPED (`NOTE.md`); this
+    /// test records that verdict.
     #[test]
-    fn bending_tells_a_stepped_disc_from_a_smooth_one() {
+    fn bending_does_not_tell_a_stepped_disc_from_a_smooth_one() {
         let r =
             |x: usize, y: usize| ((x as f32 - 128.0).powi(2) + (y as f32 - 72.0).powi(2)).sqrt();
         let stepped = plane(|x, y| if r(x, y) <= 40.0 { 1.0 } else { 0.0 });
@@ -704,11 +706,13 @@ mod tests {
             );
         }
         let (bs, bm) = (bending(&s, 128).unwrap(), bending(&m, 128).unwrap());
-        assert!(bs >= 2.0 * bm, "stepped {bs} against smooth {bm}");
+        assert!(bs < 2.0 * bm, "stepped {bs} against smooth {bm}");
     }
 
     /// The gap count on a plane with one one-texel and one two-texel gap
-    /// along a row.
+    /// along a row. Each gap texel is also a one-texel gap along its column
+    /// (the rows above and below are 1), and a texel counts once per line
+    /// (`NOTE.md`): four one-texel gap texels, two two-texel ones.
     #[test]
     fn gaps_are_counted_by_width() {
         let p = plane(|x, y| {
@@ -720,7 +724,7 @@ mod tests {
         });
         let alpha = vec![0u8; W * H];
         let g = gaps(&p, &alpha, (W, H));
-        assert_eq!(g[0], [0, 0, 1]);
+        assert_eq!(g[0], [0, 0, 4]);
         assert_eq!(g[1], [0, 0, 2]);
     }
 

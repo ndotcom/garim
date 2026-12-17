@@ -72,7 +72,11 @@ static FRAMES: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
 
 /// With the edge stills asked: every step of the asked kind, its sequence, raw
 /// probabilities and matte, kept by the measuring thread.
-static KEPT: Mutex<Vec<(u64, Vec<f32>, Vec<u8>)>> = Mutex::new(Vec::new());
+static KEPT: Mutex<Vec<KeptStep>> = Mutex::new(Vec::new());
+
+/// One kept step of the edge stills: its sequence, raw probabilities and
+/// matte.
+type KeptStep = (u64, Vec<f32>, Vec<u8>);
 
 /// With step 1 asked: every step of the asked kind, kept by the measuring
 /// thread and measured after the run.
@@ -117,14 +121,14 @@ pub(crate) fn step1_lines(paths: &[String]) -> String {
     };
     if let Some(background) = background {
         if let Some(dir) = &asked.pair_dir {
-            text.push_str(&step1::pair(&kept, asked.kind, dir, &frame_of, &background));
+            text.push_str(&step1::pair(&kept, asked.kind, dir, frame_of, &background));
         }
         if let Some(dir) = &asked.gaps_dir {
             text.push_str(&step1::gap_stills(
                 &kept,
                 asked.kind,
                 dir,
-                &frame_of,
+                frame_of,
                 &background,
             ));
         }
@@ -525,8 +529,8 @@ fn measure_step(state: &mut State, c: &Copied) {
 }
 
 /// One-step holes and specks of the PREVIOUS step n, now that step n + 1
-/// (`c`, raw `p`) is here, as an `o` line: alpha < 0.5 at n where raw p
-/// >= 0.5 at n - 1 and n + 1, and alpha >= 0.5 at n where raw p < 0.5 at
+/// (`c`, raw `p`) is here, as an `o` line: alpha < 0.5 at n where raw
+/// p ≥ 0.5 at n - 1 and n + 1, and alpha ≥ 0.5 at n where raw p < 0.5 at
 /// both, in 1280x720 pixels. Only across three consecutive steps of one
 /// kind with no reset between them.
 fn one_step_lines(state: &mut State, c: &Copied, p: &[f32], scale: f64) {
