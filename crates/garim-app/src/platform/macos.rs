@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The macOS tray, the address opener ([`open`]), the window's animation
-//! ([`window_animation`]), the loop threads'
+//! ([`window_animation`]) and opacity ([`window_opaque`]; safe), the loop threads'
 //! class ([`raise_loop_thread`]), the calls of a Garim that restarts
 //! itself ([`launch_new_instance`] and its neighbours; all safe), and the
 //! code-signing calls of the check at start ([`start_self_check`]; safe).
@@ -250,6 +250,26 @@ pub(super) fn window_animation(on: bool) {
     }
 }
 
+/// Sets `alphaValue` to 1 (`opaque`) or 0 on the application's titled
+/// windows and returns how many it set; 0 off the main thread. The
+/// windows are found as [`window_animation`] finds them, without its
+/// check of the animation behaviour: a window must be made opaque again
+/// whatever its behaviour. The callers log what a count of 0 means.
+pub(super) fn window_opaque(opaque: bool) -> usize {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return 0;
+    };
+    let alpha = if opaque { 1.0 } else { 0.0 };
+    let mut set = 0;
+    for window in NSApplication::sharedApplication(mtm).windows().iter() {
+        if window.styleMask().contains(NSWindowStyleMask::Titled) {
+            window.setAlphaValue(alpha);
+            set += 1;
+        }
+    }
+    set
+}
+
 /// The frontmost application, by its bundle identifier.
 pub(super) fn frontmost() -> Frontmost {
     let bundle = NSWorkspace::sharedWorkspace()
@@ -354,7 +374,8 @@ pub(super) fn launch_installed_bundle(
 }
 
 /// The hook that builds eframe's event loop with winit's activation at
-/// launch off, so a successor marked `back` opens behind.
+/// launch off, so a successor marked `back` or `back-silent`, or an
+/// unattended update start, opens behind.
 pub(super) fn event_loop_hook() -> eframe::EventLoopBuilderHook {
     Box::new(|builder| {
         use winit::platform::macos::EventLoopBuilderExtMacOS as _;

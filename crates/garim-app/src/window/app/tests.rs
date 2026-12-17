@@ -941,7 +941,7 @@ fn the_window_installs_the_theme_its_parts_carry() {
             install_shown: None,
             restart: RestartSeam::never(),
             event_loop_hook: None,
-            starts_unseen: false,
+            silent_successor: false,
             update_start: None,
         };
         let ctx = egui::Context::default();
@@ -14903,11 +14903,12 @@ fn run_gives_the_window_its_update_seam_and_the_wake() {
     }
 }
 
-/// `run` opens the window on the parts' start screen once, as its last
-/// step before handing the app to eframe, after every seam is installed.
-/// Read by lines, for either line ending.
+/// `run` opens the window on the parts' start screen once, after every
+/// seam is installed, and then, as its last step before handing the app to
+/// eframe, decides whether the window shows. Read by lines, for either
+/// line ending.
 #[test]
-fn run_opens_the_window_on_the_start_screen_last() {
+fn run_enters_the_start_screen_and_then_decides_whether_the_window_shows() {
     for ending in ["\n", "\r\n"] {
         let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
         let file = compact_outside_tests(&with(include_str!("../app.rs")));
@@ -14916,7 +14917,8 @@ fn run_opens_the_window_on_the_start_screen_last() {
         let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
         assert!(body.contains("letstart=parts.start;"), "{body}");
         assert_eq!(body.matches("open_on(").count(), 1, "{body}");
-        assert!(body.ends_with("app.open_on(&cc.egui_ctx,start);"), "{body}");
+        let last = "app.open_on(&cc.egui_ctx,start);app.start_unseen(&cc.egui_ctx);";
+        assert!(body.ends_with(last), "{body}");
         let taken = body.find("app.take_updates(").expect(body);
         let opened = body.find("app.open_on(").expect(body);
         assert!(taken < opened, "{body}");
@@ -17428,8 +17430,9 @@ const TEST_HOLD_MS: u64 = 60_000;
 
 /// The restart rig in `state` for an update start `start` (`None`: a plain
 /// start), a tray present, the readers' hold bounded by [`TEST_HOLD`].
-/// `unseen` makes it as the start with no window will: hidden, its window
-/// never shown; its passes then report the window not visible.
+/// `unseen` makes it as the hide decision at start leaves a silent start
+/// ([`App::start_unseen`]): hidden, its window never shown; its passes
+/// then report the window not visible.
 fn update_start_on(state: DriverSetup, start: Option<UpdateStart>, unseen: bool) -> Restarting {
     let mut rig = restarting_on(themed(), app(System::Macos), state, false);
     tray_on(&mut rig.app);
@@ -18920,9 +18923,10 @@ fn a_pass_that_neither_hides_nor_shows_sets_no_animation() {
 }
 
 /// The window is shown and hidden only through `App::set_window_visible`,
-/// so no path can show or hide it without the animation's switch. Read by
-/// lines, so it holds for a checkout with either line ending; both are
-/// checked.
+/// so no path can show or hide it without the animation's switch, and no
+/// path can show it without first making it opaque, in the same pass and
+/// before the command. Read by lines, so it holds for a checkout with
+/// either line ending; both are checked.
 #[test]
 fn every_visible_command_goes_through_the_one_helper() {
     for ending in ["\n", "\r\n"] {
@@ -18931,7 +18935,13 @@ fn every_visible_command_goes_through_the_one_helper() {
         assert_eq!(calls_outside_tests(call, &with), 1, "{call} outside tests");
         let file = compact_outside_tests(&with(include_str!("../app.rs")));
         let helper = concat!(
-            "fnset_window_visible(&self,ctx:&egui::Context,visible:bool){",
+            "fnset_window_visible(&mutself,ctx:&egui::Context,visible:bool){",
+            "ifvisible{",
+            "letrestored=(self.window_opaque)(true);",
+            "ifrestored>0{self.cleared=false;}",
+            "elseifself.cleared{",
+            "tracing::warn!(\"awindowwasshownbutnonewasmadeopaque\");",
+            "}}",
             "(self.animate_window)(visible);",
             "ctx.send_viewport_cmd(ViewportCommand::Visible",
             "(visible));}"
@@ -18955,6 +18965,412 @@ fn the_app_switches_the_animation_through_the_platform() {
             "app.animate_window=Box::new(platform::window",
             "_animation);"
         );
+        assert_eq!(body.matches(seam).count(), 1, "{body}");
+    }
+}
+
+// A start with no window: made clear, hidden and never shown, until a
+// show makes it opaque again.
+
+/// What an app's opacity seam was told, in order (`true`: opaque), and the
+/// count of windows it answers that it set.
+struct Opacity {
+    told: Rc<RefCell<Vec<bool>>>,
+    answer: Rc<std::cell::Cell<usize>>,
+}
+
+impl Opacity {
+    /// What the seam was told since the last take; taken after every
+    /// pass, one pass's calls.
+    fn take(&self) -> Vec<bool> {
+        self.told.borrow_mut().drain(..).collect()
+    }
+}
+
+/// Gives `app` a recording opacity seam that answers `answer`.
+fn opacity_on(app: &mut App, answer: usize) -> Opacity {
+    let told = Rc::new(RefCell::new(Vec::new()));
+    let answer = Rc::new(std::cell::Cell::new(answer));
+    let (sink, count) = (Rc::clone(&told), Rc::clone(&answer));
+    app.window_opaque = Box::new(move |opaque| {
+        sink.borrow_mut().push(opaque);
+        count.get()
+    });
+    Opacity { told, answer }
+}
+
+/// An app on `system` as its creator leaves it before the hide decision:
+/// a recording tray, an opacity seam that sets one window, its update
+/// start, and the time its passes count from.
+struct Starting {
+    ctx: egui::Context,
+    app: App,
+    tray: Rc<RefCell<Record>>,
+    opacity: Opacity,
+    start: Instant,
+}
+
+fn starting_on(system: System, update_start: Option<UpdateStart>) -> Starting {
+    let mut app = app(system);
+    let tray = tray_on(&mut app);
+    let opacity = opacity_on(&mut app, 1);
+    app.update_start = update_start;
+    Starting {
+        ctx: themed(),
+        app,
+        tray,
+        opacity,
+        start: Instant::now(),
+    }
+}
+
+impl Starting {
+    /// The hide decision, as the creator makes it after `open_on`.
+    fn decide(&mut self) {
+        self.app.start_unseen(&self.ctx);
+    }
+
+    /// A logic-only pass at `ms` with the window's visibility; the
+    /// commands it sent.
+    fn logic(&mut self, ms: u64, visible: Option<bool>) -> Vec<ViewportCommand> {
+        self.logic_closing(ms, visible, false)
+    }
+
+    fn logic_closing(
+        &mut self,
+        ms: u64,
+        visible: Option<bool>,
+        close: bool,
+    ) -> Vec<ViewportCommand> {
+        let at = self.start + Duration::from_millis(ms);
+        let app = &mut self.app;
+        let output = self
+            .ctx
+            .run_logic(&input(visible, close, Vec::new()), |ctx| {
+                app.on_logic(ctx, at)
+            });
+        output
+            .viewport_commands
+            .get(&ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// A drawn pass at `ms` with the window's visibility; the commands it
+    /// sent.
+    fn drawn(&mut self, ms: u64, visible: Option<bool>) -> Vec<ViewportCommand> {
+        let at = self.start + Duration::from_millis(ms);
+        let app = &mut self.app;
+        let mut output = self
+            .ctx
+            .run_ui(input(visible, false, Vec::new()), |ui| app.both_at(ui, at));
+        output.textures_delta.clear();
+        output
+            .viewport_output
+            .remove(&ViewportId::ROOT)
+            .map(|viewport| viewport.commands)
+            .unwrap_or_default()
+    }
+
+    /// The tray's Open, taken by a logic pass at `ms`; the commands.
+    fn open(&mut self, ms: u64) -> Vec<ViewportCommand> {
+        self.tray.borrow_mut().queued.push(TrayEvent::Open);
+        self.logic(ms, Some(false))
+    }
+
+    /// A close to the tray by a logic pass at `ms`.
+    fn close(&mut self, ms: u64) {
+        self.logic_closing(ms, Some(true), true);
+        assert!(self.app.hidden, "the premise: hidden to the tray");
+    }
+}
+
+/// The lines `run` logs on this thread that contain `text`.
+fn lines_containing(text: &str, run: impl FnOnce()) -> usize {
+    let logged = crate::test_log::captured(run);
+    logged.lines().filter(|line| line.contains(text)).count()
+}
+
+const OPENS_ITS_WINDOW: &str = "a silent start opens its window";
+
+#[test]
+fn a_silent_start_is_hidden_from_its_first_pass() {
+    let mut rig = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    rig.decide();
+    let sent = rig.drawn(0, None);
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    assert!(!shows_window(&sent), "{sent:?}");
+    assert!(!sent.contains(&ViewportCommand::Focus), "{sent:?}");
+    assert!(rig.app.hidden);
+    assert!(!rig.app.ever_shown);
+    // No camera is asked: the window's demand for a loop is false.
+    assert!(!rig.app.wanted(Some(true)), "the drawn path");
+    assert!(!rig.app.wanted(None), "the logic-only path");
+    // The twin: an ordinary start's window asks for one.
+    let mut twin = starting_on(System::Macos, None);
+    twin.decide();
+    twin.drawn(0, Some(true));
+    assert!(twin.app.wanted(Some(true)), "the twin's demand");
+}
+
+#[test]
+fn a_silent_start_makes_the_window_clear_before_its_first_pass() {
+    let mut rig = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    rig.decide();
+    assert_eq!(rig.opacity.take(), [false], "before any pass");
+    assert!(rig.app.cleared);
+    rig.drawn(0, None);
+    assert_eq!(rig.opacity.take(), Vec::<bool>::new());
+}
+
+#[test]
+fn an_ordinary_start_never_does() {
+    for start in [None, Some(UpdateStart::Pressed)] {
+        let mut rig = starting_on(System::Macos, start);
+        rig.decide();
+        rig.drawn(0, Some(true));
+        rig.logic(500, Some(true));
+        assert!(!rig.opacity.take().contains(&false), "{start:?}");
+        assert!(!rig.app.cleared, "{start:?}");
+    }
+}
+
+#[test]
+fn nothing_makes_a_silent_starts_window_opaque_before_it_is_shown() {
+    let mut rig = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    rig.decide();
+    assert_eq!(rig.opacity.take(), [false]);
+    for pass in 0..10_u64 {
+        let ms = pass * 500;
+        let sent = if pass % 2 == 0 {
+            rig.logic(ms, Some(false))
+        } else {
+            rig.drawn(ms, None)
+        };
+        assert!(!shows_window(&sent), "{pass}: {sent:?}");
+        assert_eq!(rig.opacity.take(), Vec::<bool>::new(), "{pass}");
+    }
+    let sent = rig.open(5_000);
+    assert_eq!(last_visible(&sent), Some(true), "{sent:?}");
+    assert_eq!(rig.opacity.take(), [true]);
+}
+
+#[test]
+fn a_show_that_restores_no_window_while_one_is_clear_warns() {
+    let mut rig = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    rig.decide();
+    assert!(rig.app.cleared, "the premise: one window made clear");
+    rig.opacity.answer.set(0);
+    for ms in [0, 2_000] {
+        let warned = warnings_during(|| {
+            rig.open(ms);
+        });
+        assert_eq!(warned, 1, "{ms}: one warning on each such show");
+        assert!(rig.app.cleared, "{ms}");
+        rig.close(ms + 1_000);
+    }
+    rig.opacity.answer.set(1);
+    let warned = warnings_during(|| {
+        rig.open(4_000);
+    });
+    assert_eq!(warned, 0, "a show that restores a window");
+    assert!(!rig.app.cleared);
+    // A start whose clear changed nothing has nothing clear to warn of.
+    let mut twin = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    twin.opacity.answer.set(0);
+    twin.decide();
+    assert!(!twin.app.cleared);
+    let warned = warnings_during(|| {
+        twin.open(0);
+    });
+    assert_eq!(warned, 0, "nothing was made clear");
+}
+
+/// The seam was told exactly one opaque call in the pass that sent
+/// `sent`, and that pass ends with the window shown.
+fn opaque_with_the_show(opacity: &Opacity, sent: &[ViewportCommand]) {
+    assert_eq!(opacity.take(), [true], "{sent:?}");
+    assert_eq!(last_visible(sent), Some(true), "{sent:?}");
+}
+
+/// On each show path the window is made opaque in the pass that shows it,
+/// after the start's clear. Within a pass the order of the opacity call and
+/// the command cannot be seen from outside (the toolkit applies the command
+/// after the paint); the order in the helper's body is pinned by
+/// `every_visible_command_goes_through_the_one_helper`.
+#[test]
+fn showing_a_window_makes_it_opaque_in_the_same_pass() {
+    // `show_window`, from the tray.
+    let mut rig = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    rig.decide();
+    assert_eq!(rig.opacity.take(), [false], "the clear");
+    rig.logic(0, Some(false));
+    assert_eq!(rig.opacity.take(), Vec::<bool>::new());
+    let sent = rig.open(500);
+    opaque_with_the_show(&rig.opacity, &sent);
+    // `show_unasked`, by the rule, a pass after the clear's.
+    let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+    rig.script.front.set(Frontmost::Busy);
+    let opacity = opacity_on(&mut rig.app, 1);
+    rig.app.start_unseen(&rig.ctx);
+    assert_eq!(opacity.take(), [false], "the clear");
+    let sent = rig.logic(0, Some(false));
+    assert!(shown_unasked(&sent), "{sent:?}");
+    opaque_with_the_show(&opacity, &sent);
+    // `show_after_failed_launch`, for a window never shown and for one
+    // shown before the launch.
+    let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+    let opacity = opacity_on(&mut rig.app, 1);
+    rig.app.start_unseen(&rig.ctx);
+    assert_eq!(opacity.take(), [false], "the clear");
+    rig.logic(0, Some(false));
+    assert_eq!(rig.script.launches(), 1, "the premise: fired");
+    assert_eq!(opacity.take(), Vec::<bool>::new());
+    rig.script.lock.set(Retake::Taken);
+    rig.script.answer(Launch::Refused);
+    let sent = rig.logic(100, Some(false));
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    opaque_with_the_show(&opacity, &sent);
+    let mut rig = restarting();
+    let opacity = opacity_on(&mut rig.app, 1);
+    rig.fire(0);
+    assert_eq!(opacity.take(), Vec::<bool>::new(), "a hide is not a clear");
+    rig.script.lock.set(Retake::Taken);
+    rig.script.answer(Launch::Refused);
+    let sent = rig.logic(100, Some(false));
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    opaque_with_the_show(&opacity, &sent);
+}
+
+#[test]
+fn a_silent_start_shown_by_the_rule_in_its_first_pass_is_opaque() {
+    let mut rig = silent_successor();
+    let opacity = opacity_on(&mut rig.app, 1);
+    rig.app.start_unseen(&rig.ctx);
+    let sent = rig.logic(0, Some(false));
+    let hidden = sent
+        .iter()
+        .position(|c| *c == ViewportCommand::Visible(false));
+    let shown = sent
+        .iter()
+        .position(|c| *c == ViewportCommand::Visible(true));
+    assert!(hidden.is_some() && hidden < shown, "{sent:?}");
+    assert_eq!(last_visible(&sent), Some(true), "{sent:?}");
+    assert_eq!(opacity.take().last(), Some(&true));
+    assert!(!rig.app.cleared);
+}
+
+/// After the hide decision: nothing made clear, not hidden, shown, and
+/// one line that says the window opens.
+fn opens_its_window(rig: &mut Starting, case: &str) {
+    let said = lines_containing(OPENS_ITS_WINDOW, || rig.decide());
+    assert_eq!(said, 1, "{case}");
+    assert_eq!(rig.opacity.take(), Vec::<bool>::new(), "{case}");
+    assert!(!rig.app.hidden, "{case}");
+    assert!(rig.app.ever_shown, "{case}");
+    assert!(!rig.app.cleared, "{case}");
+    let sent = rig.drawn(0, Some(true));
+    assert!(
+        !sent.contains(&ViewportCommand::Visible(false)),
+        "{case}: {sent:?}"
+    );
+}
+
+#[test]
+fn a_silent_start_without_a_tray_opens_its_window() {
+    let mut absent = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    absent.app.tray = None;
+    opens_its_window(&mut absent, "absent");
+    let mut unknown = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    unknown.tray.borrow_mut().unknown = true;
+    opens_its_window(&mut unknown, "unknown");
+}
+
+#[test]
+fn a_silent_start_off_macos_opens_its_window() {
+    for system in [System::Windows, System::Linux] {
+        let mut rig = starting_on(system, Some(UpdateStart::Unattended));
+        opens_its_window(&mut rig, &format!("{system:?}"));
+    }
+}
+
+#[test]
+fn a_silent_start_that_could_not_clear_its_window_says_so() {
+    let mut rig = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    rig.opacity.answer.set(0);
+    let warned = warnings_during(|| rig.decide());
+    assert_eq!(warned, 1);
+    assert!(rig.app.hidden);
+    assert!(!rig.app.ever_shown);
+    let sent = rig.drawn(0, None);
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+}
+
+#[test]
+fn a_pressed_update_start_opens_its_window() {
+    let mut rig = starting_on(System::Macos, Some(UpdateStart::Pressed));
+    rig.decide();
+    assert_eq!(rig.opacity.take(), Vec::<bool>::new());
+    assert!(!rig.app.hidden);
+    assert!(rig.app.ever_shown);
+    let sent = rig.drawn(0, Some(true));
+    assert!(!sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+}
+
+#[test]
+fn a_silent_successor_starts_unseen_too() {
+    let mut rig = starting_on(System::Macos, None);
+    // As `run` sets it from the parts.
+    rig.app.silent_successor = true;
+    rig.decide();
+    assert_eq!(rig.opacity.take(), [false]);
+    assert!(rig.app.hidden);
+    assert!(!rig.app.ever_shown);
+    let sent = rig.drawn(0, None);
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+}
+
+/// No harness runs the creator, so its order is read from `run`'s text:
+/// the hide decision is made exactly once, after the screen is entered
+/// and after the app is given both facts it reads, before the app is
+/// handed to eframe. Read by lines, for either line ending.
+#[test]
+fn the_creator_calls_the_hide_decision_once_after_the_app_knows_its_start() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("pubfnrun(").expect("run");
+        let run = &file[start..];
+        let returned = run.find("Ok(Box::new(app))").expect("the app");
+        let run = &run[..run[returned..]
+            .find('}')
+            .map_or(run.len(), |end| returned + end)];
+        assert_eq!(run.matches("start_unseen(").count(), 1, "{run}");
+        let decided = run.find("start_unseen(").expect(run);
+        for before in [
+            "app.open_on(",
+            "app.update_start=parts.update_start;",
+            "app.silent_successor=parts.silent_successor;",
+        ] {
+            let at = run.find(before);
+            assert!(at.is_some() && at < Some(decided), "{before}: {run}");
+        }
+        assert!(decided < returned, "{run}");
+    }
+}
+
+/// [`run`] gives the app the platform's opacity, once. This source-text
+/// test is the only guard of that wiring: every other test gives the app a
+/// recording seam, and the platform's needs a window on the main thread.
+#[test]
+fn the_app_makes_its_window_opaque_through_the_platform() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("pubfnrun(").expect("run");
+        let body = &file[start..];
+        let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
+        let seam = concat!("app.window_opaque=Box::new(platform::window", "_opaque);");
         assert_eq!(body.matches(seam).count(), 1, "{body}");
     }
 }

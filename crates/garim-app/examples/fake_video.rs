@@ -962,7 +962,7 @@ fn main() -> ExitCode {
             garim_app::window::RestartSeam::never()
         },
         event_loop_hook: None,
-        starts_unseen: false,
+        silent_successor: false,
         update_start: None,
     };
     match garim_app::window::run(&settled, parts) {
