@@ -168,7 +168,8 @@ ext_v=$("$scripts/extension-version.sh" "$scripts/../CameraExtension/VERSION") |
     exit 1
 }
 extension_version=$tmp/VERSION
-printf 'version = %s\ninputs = %s\n' "$ext_v" "$(printf 'a%.0s' {1..64})" >"$extension_version"
+printf 'version = %s\ninputs = %s\nprofile-expires = 2044-08-09\n' "$ext_v" "$(printf 'a%.0s' {1..64})" \
+    >"$extension_version"
 # Three copies of the manifest, each without one entry: the landmark's,
 # the segmenter's or the multiclass segmenter's.
 no_landmark_manifest=$tmp/no-landmark-MANIFEST.toml
@@ -2253,10 +2254,19 @@ case " $* " in
 *) exit 1 ;;
 esac
 EOF
-chmod +x "$stubs/security" "$stubs/codesign"
+# sign.sh compares a profile's end with today, which it asks date(1) for;
+# the stand-in answers that one question with a fixed day, so that no case
+# reads the clock, and fails on any other.
+cat >"$stubs/date" <<'EOF'
+#!/bin/bash
+# check-bundle-test.sh's stand-in for date(1): reads no clock.
+[[ $# -eq 2 && $1 == -u && $2 == +%Y-%m-%dT%H:%M:%SZ ]] || exit 1
+echo 2026-01-01T00:00:00Z
+EOF
+chmod +x "$stubs/security" "$stubs/codesign" "$stubs/date"
 
 # A guard on the guard: the stand-ins are what sign.sh will find.
-for program in security codesign; do
+for program in security codesign date; do
     [[ $(PATH="$stubs:$PATH" command -v "$program") == "$stubs/$program" ]] || {
         echo "FAIL the stand-in for $program is not first on PATH; no sign.sh case is run"
         exit 1
@@ -2265,13 +2275,13 @@ done
 
 # fixture_profile <file> <bundle id> [entitlement]: a decoded profile for
 # <team>.<bundle id> that lists the fixture certificate and grants
-# [entitlement].
+# [entitlement]; it ends at $profile_end (2099-01-01T00:00:00Z when unset).
 fixture_profile() {
     plutil -create xml1 "$1"
     plutil -insert Entitlements -dictionary "$1"
     plutil -insert Entitlements.com\\.apple\\.application-identifier -string "$fixture_team.$2" "$1"
     [[ $# -lt 3 ]] || plutil -insert "Entitlements.${3//./\\.}" -bool YES "$1"
-    plutil -insert ExpirationDate -date 2099-01-01T00:00:00Z "$1"
+    plutil -insert ExpirationDate -date "${profile_end:-2099-01-01T00:00:00Z}" "$1"
     plutil -insert DeveloperCertificates -array "$1"
     plutil -insert DeveloperCertificates.0 -data "$(base64 <"$tmp/fixture-certificate.der")" "$1"
 }
@@ -2428,6 +2438,19 @@ grammar_case the_keychain_option_after_the_bundle_is_usage "$tool" --keychain "$
 grammar_case the_keychain_option_last_is_usage --host "$host_app" "${profiles[@]}" --keychain
 grammar_case the_keychain_option_in_place_of_a_profile_is_usage "$tool" --keychain "$keychain"
 grammar_case the_keychain_option_leaves_three_arguments --host --keychain "$keychain" "$host_app"
+grammar_case the_not_before_option_needs_the_host_option \
+    --extension-profile-not-before 2099-01-01 "$tool" "${profiles[@]}"
+grammar_case the_not_before_option_is_given_once --host --extension-profile-not-before 2099-01-01 \
+    --extension-profile-not-before 2099-01-01 "$host_app" "${profiles[@]}"
+for bad in 2099-1-01 20990101 2099-01-01T00:00:00Z ''; do
+    grammar_case "the_not_before_option_takes_a_date_of_its_shape ('$bad')" --host \
+        --extension-profile-not-before "$bad" "$host_app" "${profiles[@]}"
+done
+grammar_case the_not_before_option_needs_its_value --host --extension-profile-not-before
+grammar_case "the_not_before_option_needs_its_value (the bundle taken as the value)" --host \
+    --extension-profile-not-before "$host_app" "${profiles[@]}"
+grammar_case the_not_before_option_after_the_bundle_is_usage --host "$host_app" "${profiles[@]}" \
+    --extension-profile-not-before 2099-01-01
 
 # The keychain is used as given, so it must name a regular file by an
 # absolute path; refused before the bundle is looked at.
@@ -2574,6 +2597,41 @@ host_keychain_case() {
 }
 host_keychain_case the_host_path_with_a_keychain_runs_the_designed_commands --host --keychain "$keychain"
 host_keychain_case the_keychain_option_may_come_before_the_host_option --keychain "$keychain" --host
+
+# --extension-profile-not-before: the extension's profile may not end before
+# the date the VERSION file records; the app's profile is not held to it.
+host_copy the_not_before_option_beside_minimum_report_is_accepted
+run_sign not-before-minimum --host --extension-profile-not-before 2099-01-01 "$app" "${profiles[@]}" \
+    --minimum report
+verdict the_not_before_option_beside_minimum_report_is_accepted 0 "signed: $app"
+
+host_copy an_extension_profile_ending_before_the_date_is_refused
+run_sign not-before-later --host --extension-profile-not-before 2099-01-02 "$app" "${profiles[@]}"
+! grep -q "^codesign " <<<"$transcript" || status=999
+verdict an_extension_profile_ending_before_the_date_is_refused 1 \
+    "sign.sh: $tmp/extension.provisionprofile ends on 2099-01-01T00:00:00Z, before the recorded 2099-01-02: the VERSION file's profile-expires is later than this profile's end" \
+    '!signed: '
+
+host_copy an_extension_profile_ending_on_the_date_passes
+run_sign not-before-on --host --extension-profile-not-before 2099-01-01 "$app" "${profiles[@]}"
+verdict an_extension_profile_ending_on_the_date_passes 0 "signed: $app" \
+    'profile for <TEAM>.me.netwalk.garim.camera-extension valid until 2099-01-01T00:00:00Z'
+
+host_copy an_app_profile_ending_before_the_date_passes
+profile_end=2098-06-01T00:00:00Z fixture_profile "$tmp/early-app.provisionprofile" me.netwalk.garim \
+    com.apple.developer.system-extension.install
+run_sign not-before-app --host --extension-profile-not-before 2099-01-01 "$app" \
+    "$tmp/early-app.provisionprofile" "$tmp/extension.provisionprofile"
+verdict an_app_profile_ending_before_the_date_passes 0 "signed: $app"
+
+host_copy an_extension_profile_whose_expiration_is_not_a_date_is_refused
+cp "$tmp/extension.provisionprofile" "$tmp/garbage-extension.provisionprofile"
+plutil -replace ExpirationDate -string garbage "$tmp/garbage-extension.provisionprofile"
+run_sign not-before-garbage --host --extension-profile-not-before 2099-01-01 "$app" \
+    "$tmp/app.provisionprofile" "$tmp/garbage-extension.provisionprofile"
+! grep -q "^codesign " <<<"$transcript" || status=999
+verdict an_extension_profile_whose_expiration_is_not_a_date_is_refused 1 \
+    "sign.sh: $tmp/garbage-extension.provisionprofile has an expiration date of another form" '!signed: '
 
 # The identity is present but not valid (an incomplete chain, or expired):
 # named so, without the listing; the second look takes the keychain too.

@@ -9,7 +9,11 @@
 #   - against a base revision (GARIM_EXTENSION_BASE, a git revision, the
 #     pull request's base in CI), so that `inputs` cannot simply be
 #     refreshed: changed inputs with the same version fail, and so does a
-#     lowered version. A base without the file passes (the first version).
+#     lowered version, and so does a changed profile-expires with the same
+#     version (the date is that of the profile the version was first
+#     released with). A base without the file passes (the first version);
+#     a base of the older form, two lines without the date, is read with
+#     extension-version.sh --base and the date's rule passes it.
 #     Without a base, or with one that cannot be read, CI=true fails and
 #     anywhere else the base cases are skipped with one line saying so.
 #
@@ -79,9 +83,11 @@ check_digest() {
 # check_base <root> <base revision, or empty> <ci 0|1>: the VERSION file
 # against the one at the base revision.
 check_base() {
-    local root=$1 base=$2 ci=$3 version inputs base_version base_inputs base_file=$tmp/base-VERSION
+    local root=$1 base=$2 ci=$3 version inputs expires base_version base_inputs base_expires
+    local base_file=$tmp/base-VERSION
     version=$("$reader" "$root/$version_path") || return 1
     inputs=$("$reader" --inputs "$root/$version_path") || return 1
+    expires=$("$reader" --profile-expires "$root/$version_path") || return 1
     if [[ -z $base ]]; then
         if ((ci)); then
             echo "no base to compare the extension's version with (set GARIM_EXTENSION_BASE)"
@@ -103,13 +109,18 @@ check_base() {
         return 0
     fi
     "${git_command[@]}" -C "$root" show "$base:$version_path" >"$base_file" || return 1
-    if ! base_version=$("$reader" "$base_file" 2>&1); then
+    if ! base_version=$("$reader" --base "$base_file" 2>&1); then
         echo "the VERSION file at the base ($base) is not usable: ${base_version#"extension-version: $base_file: "}"
         return 1
     fi
-    base_inputs=$("$reader" --inputs "$base_file") || return 1
+    base_inputs=$("$reader" --base --inputs "$base_file") || return 1
+    base_expires=$("$reader" --base --profile-expires "$base_file") || return 1
     if [[ $inputs != "$base_inputs" && $version == "$base_version" ]]; then
         echo "inputs changed and the version did not: raise \`version\` in $version_path above $base_version"
+        return 1
+    fi
+    if [[ -n $base_expires && $expires != "$base_expires" && $version == "$base_version" ]]; then
+        echo "profile-expires changed and the version did not: it is the end of the profile $base_version was first released with; raise \`version\` in $version_path to change it"
         return 1
     fi
     if [[ $(version_order "$version" "$base_version") == -1 ]]; then
@@ -586,12 +597,12 @@ prints_one_line a_cmake_rule_failure_prints_one_line \
 
 # ---- cases: against a base revision --------------------------------------
 
-# set_version <root> <version>: the VERSION file with <version> and the
-# tree's digest.
+# set_version <root> <version> [profile-expires, default 2044-08-09]: the
+# VERSION file with <version>, the tree's digest and the date.
 set_version() {
     local d
     d=$("$inputs_script" "$1")
-    printf 'version = %s\ninputs = %s\n' "$2" "$d" >"$1/$version_path"
+    printf 'version = %s\ninputs = %s\nprofile-expires = %s\n' "$2" "$d" "${3:-2044-08-09}" >"$1/$version_path"
 }
 
 # based <name> <base version, or "none">: a fresh tree committed as the
@@ -662,6 +673,33 @@ base=$("${fixture_git[@]}" -C "$root" rev-parse HEAD)
 set_version "$root" 1.0.1
 run tree_check "$root" "$base" 0
 verdict a_malformed_version_file_at_the_base_fails 1 "the VERSION file at the base ($base) is not usable: "
+
+# The date is that of the profile the version was first released with, so
+# it changes only with the version.
+based the_date_changed_without_the_version_fails 1.0.0
+set_version "$root" 1.0.0 2045-01-01
+run tree_check "$root" "$base" 0
+verdict the_date_changed_without_the_version_fails 1 'profile-expires changed and the version did not'
+
+based the_date_changed_with_the_version_passes 1.0.0
+set_version "$root" 1.0.1 2045-01-01
+run tree_check "$root" "$base" 0
+verdict the_date_changed_with_the_version_passes 0 'fine'
+
+based the_date_unchanged_passes 1.0.0
+run tree_check "$root" "$base" 0
+verdict the_date_unchanged_passes 0 'fine'
+
+# A base of the older form, two lines and no date (the commit before the
+# date was recorded): read, and the date's rule does not apply to it.
+based a_base_of_two_lines_under_a_tree_of_three_passes none
+printf 'version = 1.0.0\ninputs = %s\n' "$("$inputs_script" "$root")" >"$root/$version_path"
+"${fixture_git[@]}" -C "$root" add -A
+fixture_commit "$root"
+base=$("${fixture_git[@]}" -C "$root" rev-parse HEAD)
+set_version "$root" 1.0.0
+run tree_check "$root" "$base" 1
+verdict a_base_of_two_lines_under_a_tree_of_three_passes 0 'fine'
 
 based ci_with_no_base_fails 1.0.0
 run tree_check "$root" "" 1
