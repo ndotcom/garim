@@ -338,7 +338,7 @@ impl SegmentStage {
     /// The only place a new capture generation is seen, for every frame
     /// while the effect is on or was on at the last frame, before the size
     /// check. On a new generation the waiting input is discarded, the store
-    /// cleared and the matte thread told to forget its smoothing, so no
+    /// cleared and the matte thread told to forget what it holds, so no
     /// picture or matte of the old device is used, and an old step in
     /// flight is measured from here, not from the old device's times.
     fn generation_seen(&mut self, link: &MatteLink, stamp: FrameStamp, timeout: Duration) {
