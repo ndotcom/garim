@@ -1,5 +1,5 @@
-# Help (docs/ui-spec.md section 2, item 5): one page of headed sections,
-# each a title and its paragraphs. One message per identifier in
+# Help (docs/ui-spec.md section 2, item 5): one page of question rows,
+# each a title that opens to its paragraphs. One message per identifier in
 # `window::help_view::HELP_IDS`. English is the source and the fallback
 # language. Quoted Settings labels must stay equal to their Settings
 # strings.
