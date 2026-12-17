@@ -604,6 +604,43 @@ the update rehearsal's list.)
   them. Before an install slice merges: its red teams and reviews, the
   tests against a stand-in release host and directory, and the whole
   run.
+  Rows the pressed slices add to that rehearsal (2026-12-17; each is
+  something no test on a stand-in can show):
+  - The pressed download (G9b2): a throttled connection; the Mac put to
+    sleep in the middle of a download (the 20-minute deadline's clock
+    does not run during sleep: only the 60-second bound ends a
+    connection that died meanwhile); a standard user, not an
+    administrator; a bundle put in place by a drag in Finder. What was
+    measured so far is one Mac with a custom SIP setting, an
+    administrator, and a bundle put in place by `ditto`.
+  - The pressed install (G9d): a real pressed install end to end on a
+    notarised pair of versions: the time sealed, the first launch's
+    time against the 5-second starting value, the new window in front,
+    with the camera extension unchanged and changed; a reader opening
+    Garim Camera before and after the hand-over; the Mac put to sleep
+    while the install is sealed; how long the window is gone between
+    the hand-over and the new window (nothing bounds it); a quit from
+    the tray at each stage; the session ended during the swap (how long
+    macOS waits at a log-out and at a shutdown, and whether the exit
+    path may block for the length of a swap); the check in place
+    against a CHANGED bundle (it must refuse: a false pass is possible
+    until this is measured); how often an unknown reader count is met
+    at a press (it leaves "ready" with no reason shown: accepted for
+    now).
+  - One press that fetches and installs: a pressed download that ends
+    with the screen locked; one that ends moments after the lid is
+    opened; whether a minimised window, and one behind another active
+    application, report no focus on macOS 14 and 15; a window left
+    focused on another Space.
+  - The set-up at rest (ADR-0012, `requests_at_rest`): a read of the
+    camera extension's state forced during a swap (the driver's reads
+    go on by timers; whether one that lands during the swap is harmless
+    is not known); an install behind an extension entry that awaits
+    approval; how often a press meets a run that is never at rest. One
+    row waits for a case that shows itself, since nothing known makes
+    the system stay silent on an activation at will: an activation that
+    reached its cap unanswered, with the system's list of extensions
+    before and after a restart of Garim (a log of a real cap would do).
 - A person's look at the real screen is a gate before the release that
   first carries an unattended update (decided by the coordinator on
   2026-12-17; ADR-0029's amendment of that day; slice G9c2). Sitting at
