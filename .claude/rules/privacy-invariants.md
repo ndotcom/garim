@@ -426,7 +426,13 @@ that weakens one needs an ADR and explicit user approval.
    download removes its own `<file>.part` after its own failed attempt,
    not after it was stopped; everything else is removed only by a
    start's sweep, as above. After a failure of the directory's own
-   check an empty `<file>.part` and empty directories can remain. A
+   check an empty `<file>.part` (mode 0600) and empty directories (mode
+   0700) can remain where a link at the update directory or its parent
+   pointed, which can be outside the update directory; only the same
+   user can plant such a link. Nothing else is written through it: the
+   file is created empty and the check refuses before a byte of the
+   update is written, and nothing is removed by a path that may have
+   been swapped. A
    download is stopped before a restart releases the one-instance lock,
    and at quit; once stopped it creates, renames and removes nothing
    more, though its thread and connection can live until its next read

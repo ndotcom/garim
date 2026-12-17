@@ -1670,8 +1670,9 @@ pressed install only.
   its end, the window is visible, has the keyboard focus and shows the
   Version screen, and no wake (or jump of the clock) was seen since the
   press and no restart is launching; and this going-on is dropped if
-  the window is hidden or loses the focus before the install begins.
-  Otherwise, and when a condition of the install does not hold (a
+  the window is hidden or loses the focus before the install begins;
+  a report of visibility or focus that is not yet known counts as "no"
+  in both. Otherwise, and when a condition of the install does not hold (a
   reader counted, the extension not known to be on), the file rests at
   ready with its button, and a press installs it. From the moment the
   install is sealed it is a pressed install like any other: leaving the
