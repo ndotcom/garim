@@ -107,6 +107,7 @@ pub(crate) const ABOUT_IDS: &[&str] = &[
     INSTALL_LINE_IDS[13],
     INSTALL_LINE_IDS[14],
     INSTALL_LINE_IDS[15],
+    INSTALL_LINE_IDS[16],
     LICENCES_ID,
     LICENCES_NOTE_ID,
     COPYRIGHT_ID,
@@ -118,7 +119,7 @@ const INSTALL_NOW_ID: &str = "about-install-now";
 /// The install's lines, each taking `$version` alone, for the tests that
 /// hold the files and [`install_line_id`] to the same list.
 #[cfg(test)]
-pub(crate) const INSTALL_LINE_IDS: [&str; 16] = [
+pub(crate) const INSTALL_LINE_IDS: [&str; 17] = [
     "about-install-not-this-mac",
     "about-install-not-applications",
     "about-install-camera-off",
@@ -134,6 +135,7 @@ pub(crate) const INSTALL_LINE_IDS: [&str; 16] = [
     "about-install-failed-again",
     "about-install-failed-by-hand",
     "about-install-fetch-failed-again",
+    "about-install-fetch-failed-press",
     "about-install-fetch-failed-by-hand",
 ];
 
@@ -698,11 +700,15 @@ fn install_row(
 }
 
 /// Whether 지금 설치 is drawn for `shown`, and if so whether it is enabled:
-/// enabled while a version is offered or ready and no check runs, drawn
-/// disabled while it installs, not drawn otherwise.
+/// enabled while a version is offered or ready, or its download failed in
+/// passing, and no check runs; drawn disabled while it installs, not drawn
+/// otherwise.
 fn install_enabled(shown: &ResultShown) -> Option<bool> {
     match shown.install {
-        InstallShown::Offered(_) | InstallShown::Ready(_) | InstallShown::ReadyHeld(_) => {
+        InstallShown::Offered(_)
+        | InstallShown::Ready(_)
+        | InstallShown::ReadyHeld(_)
+        | InstallShown::FetchFailed(InstallRetry::Again, _) => {
             Some(shown.look != UpdateLook::Checking)
         }
         InstallShown::Installing(_) => Some(false),
@@ -926,8 +932,11 @@ fn install_line_id(install: InstallShown, note: UpdateNote) -> Option<(&'static 
         InstallShown::Failed(InstallRetry::ByHand, version) => {
             ("about-install-failed-by-hand", version)
         }
+        // Nothing fetches again by itself until the automatic download is
+        // built: a passing failure says to press (ADR-0029, the pressed
+        // download). `about-install-fetch-failed-again` waits for it.
         InstallShown::FetchFailed(InstallRetry::Again, version) => {
-            ("about-install-fetch-failed-again", version)
+            ("about-install-fetch-failed-press", version)
         }
         InstallShown::FetchFailed(InstallRetry::ByHand, version) => {
             ("about-install-fetch-failed-by-hand", version)
@@ -1184,6 +1193,62 @@ mod tests {
             after = ui.cursor().top();
         });
         (one_text(&tree), after)
+    }
+
+    /// The row as the window gives it with `install` under `note`, no check
+    /// running.
+    fn with_install(install: InstallShown, note: UpdateNote) -> ResultShown {
+        ResultShown {
+            look: UpdateLook::Idle,
+            presses: 0,
+            finished: 0,
+            live: false,
+            note,
+            install,
+            install_presses: 0,
+            install_changes: 0,
+            install_live: false,
+        }
+    }
+
+    const EVERY_NOTE: [UpdateNote; 3] = [
+        UpdateNote::Pressed,
+        UpdateNote::Automatic,
+        UpdateNote::NotByItself,
+    ];
+
+    /// Nothing fetches again by itself until the automatic download is
+    /// built, so a passing failure says to press, under every note, and
+    /// has the button.
+    #[test]
+    fn a_passing_failure_has_the_button_and_the_press_line() {
+        let version = Version::parse("0.2.0").expect("a version");
+        let failed = InstallShown::FetchFailed(InstallRetry::Again, version);
+        for note in EVERY_NOTE {
+            assert_eq!(
+                install_line_id(failed, note),
+                Some(("about-install-fetch-failed-press", version)),
+                "{note:?}"
+            );
+            assert_eq!(install_enabled(&with_install(failed, note)), Some(true));
+        }
+    }
+
+    /// A pressed download that reaches `Ready` under the automatic note
+    /// still gets the line that says Garim tries to install it, and the
+    /// button: what the install's slice must change before it merges.
+    #[test]
+    fn ready_under_the_automatic_note_still_says_what_g9d_must_change() {
+        let version = Version::parse("0.2.0").expect("a version");
+        let ready = InstallShown::Ready(version);
+        assert_eq!(
+            install_line_id(ready, UpdateNote::Automatic),
+            Some(("about-install-ready-automatic", version))
+        );
+        assert_eq!(
+            install_enabled(&with_install(ready, UpdateNote::Automatic)),
+            Some(true)
+        );
     }
 
     /// The header, drawn with a heading's node, is laid out and placed

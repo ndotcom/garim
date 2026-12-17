@@ -11,7 +11,8 @@ use std::time::Duration;
 use garim_vcam::ReaderCount;
 
 use super::manifest::Payload;
-use super::{Found, InstallNotHere, InstallShown, SelfVerdict};
+use super::{Found, InstallNotHere, InstallRetry, InstallShown, SelfVerdict, Version};
+use crate::platform::SweepState;
 
 /// Who asked for the install.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,8 +39,7 @@ pub(crate) struct Place {
     pub(crate) same_volume: Option<bool>,
     /// The user may write `/Applications` and the bundle, as the system
     /// answers from permissions. Not a promise: the install's own rename is
-    /// the test. `false` also when it was not asked
-    /// (`platform::place_of_this_copy` does not ask).
+    /// the test.
     pub(crate) writable: bool,
 }
 
@@ -178,6 +178,17 @@ fn first_failing<const N: usize>(rows: [(bool, Blocked); N]) -> Result<(), Block
     }
 }
 
+/// Garim's camera extension, as the install rows need it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Extension {
+    /// A switched-on copy is in place and approved, and nothing replaces it.
+    On,
+    /// No copy is in place, and the system says it is not switched on.
+    Off,
+    /// Anything else: not read yet, unreadable, or settling.
+    Unknown,
+}
+
 /// Which machine this is for the update. One value, so that "macOS" and
 /// "offered" cannot be swapped or disagree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,41 +201,150 @@ pub(crate) enum Host {
     MacOffered,
 }
 
+/// The download of this run, by the version of its file.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Fetched<'a> {
+    /// None was started, or the last one was refused or stopped.
+    None,
+    /// One runs.
+    Running(&'a Version),
+    /// Its file is verified and in the update directory.
+    Ready(&'a Version),
+    /// It failed in passing: a press may fetch it again.
+    FailedPassing(&'a Version),
+}
+
+/// What of this run decides the install rows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RunFacts<'a> {
+    /// Garim's camera extension, as this pass read it.
+    pub(crate) extension: Extension,
+    /// This start's sweep of the update directory.
+    pub(crate) sweep: SweepState,
+    /// The download of this run.
+    pub(crate) fetched: Fetched<'a>,
+    /// A download was stopped in this run and left no verdict.
+    pub(crate) stopped: bool,
+    /// The found file (version, name, size, SHA-256) was refused in this run.
+    pub(crate) found_refused: bool,
+}
+
 /// What 버전 shows about installing `found` (what the last verified check
-/// found) on this copy, from the check at start (`verdict`) and the place
-/// (`None` until it is read, and when it could not be read). Only the
-/// reasons that promise nothing are named: this Mac, this copy, and
-/// another volume; every other answer shows nothing.
+/// found) on this copy, from the check at start (`verdict`), the place
+/// (`None` until it is read, and when it could not be read) and `run`. One
+/// table, asked top to bottom: a download that runs or is ready (named by
+/// its own version, whatever a later check found); the lasting reasons;
+/// the bars that last the run (a refused file, a sweep that did not end
+/// clean, a stop); then the extension, the sweep still running, a passing
+/// failure of the found version, and the offer. Nothing is kept through an
+/// unknown extension: no line or button stands on a fact being read.
 pub(crate) fn shown(
     found: Option<&Found>,
     host: Host,
     verdict: &SelfVerdict,
     place: Option<&Place>,
+    run: &RunFacts<'_>,
 ) -> InstallShown {
+    if let Some(shown) = download_shown(run) {
+        return shown;
+    }
     let Some(found) = found else {
         return InstallShown::Nothing;
     };
-    if host == Host::Other || !matches!(found.file, Ok(Payload::File { .. })) {
-        return InstallShown::Nothing;
+    if let Some(shown) = lasting_shown(found, host, verdict, place) {
+        return shown;
     }
-    let version = found.version;
+    run_shown(found.version, run)
+}
+
+/// Rows A to D: a download that runs, or a file that is ready.
+fn download_shown(run: &RunFacts<'_>) -> Option<InstallShown> {
+    match run.fetched {
+        Fetched::Running(&version) => Some(InstallShown::Downloading(version)),
+        Fetched::Ready(&version) => Some(match run.extension {
+            Extension::On => InstallShown::Ready(version),
+            Extension::Off => InstallShown::NotHere(InstallNotHere::CameraOff, version),
+            Extension::Unknown => InstallShown::Nothing,
+        }),
+        Fetched::None | Fetched::FailedPassing(_) => None,
+    }
+}
+
+/// Rows 1 to 9: what never changes in the run; `None` when all hold.
+fn lasting_shown(
+    found: &Found,
+    host: Host,
+    verdict: &SelfVerdict,
+    place: Option<&Place>,
+) -> Option<InstallShown> {
+    let not_here = |why| Some(InstallShown::NotHere(why, found.version));
+    if host == Host::Other || !matches!(found.file, Ok(Payload::File { .. })) {
+        return Some(InstallShown::Nothing);
+    }
     // Known at once, so it is named while the check at start is pending.
     if host == Host::MacNotOffered {
-        return InstallShown::NotHere(InstallNotHere::NotThisMac, version);
+        return not_here(InstallNotHere::NotThisMac);
     }
     if *verdict == SelfVerdict::Pending {
-        return InstallShown::Nothing;
+        return Some(InstallShown::Nothing);
     }
     let passed = matches!(verdict, SelfVerdict::Passed { .. });
-    match lasting(true, passed, place) {
-        Err(Blocked::NotPassed) => InstallShown::NotHere(InstallNotHere::NotThisCopy, version),
-        Err(Blocked::OtherVolume) if place.is_some_and(|p| p.same_volume == Some(false)) => {
-            InstallShown::NotHere(InstallNotHere::CannotChange, version)
-        }
-        // Withheld until the slices that can honour them: an offer or
-        // "camera off" where every lasting condition holds, "not in
-        // Applications", and "not writable", whose answer in the signed
-        // host is not yet measured. An unread volume names no reason.
-        _ => InstallShown::Nothing,
+    if lasting(true, passed, None) == Err(Blocked::NotPassed) {
+        return not_here(InstallNotHere::NotThisCopy);
     }
+    // `lasting` answers `Ok` without a place, so an unread place is
+    // answered here, before the run's rows.
+    let Some(place) = place else {
+        return Some(InstallShown::Nothing);
+    };
+    match lasting(true, passed, Some(place)) {
+        Err(Blocked::NotInApplications) => not_here(InstallNotHere::NotInApplications),
+        Err(Blocked::OtherVolume) if place.same_volume == Some(false) => {
+            not_here(InstallNotHere::CannotChange)
+        }
+        // Read by `shown` itself: `lasting` answers `OtherVolume` for an
+        // unread volume before it asks the writability.
+        _ if !place.writable => not_here(InstallNotHere::CannotChange),
+        Err(_) => Some(InstallShown::Nothing),
+        Ok(()) => None,
+    }
+}
+
+/// Rows 10 to 16, once every lasting condition holds.
+fn run_shown(version: Version, run: &RunFacts<'_>) -> InstallShown {
+    if run.found_refused {
+        return InstallShown::FetchFailed(InstallRetry::ByHand, version);
+    }
+    // `==`, not a pattern, so that both variants are built on every system.
+    if run.sweep == SweepState::NotClean || run.stopped {
+        return InstallShown::Nothing;
+    }
+    match run.extension {
+        Extension::Off => return InstallShown::NotHere(InstallNotHere::CameraOff, version),
+        Extension::Unknown => return InstallShown::Nothing,
+        Extension::On => {}
+    }
+    if run.sweep == SweepState::Running {
+        return InstallShown::Nothing;
+    }
+    match run.fetched {
+        Fetched::FailedPassing(&failed) if failed == version => {
+            InstallShown::FetchFailed(InstallRetry::Again, version)
+        }
+        _ => InstallShown::Offered(version),
+    }
+}
+
+/// Whether the extension's value changes what [`shown`] answers for these
+/// inputs: the window reads the extension again while it does.
+pub(crate) fn extension_decides(
+    found: Option<&Found>,
+    host: Host,
+    verdict: &SelfVerdict,
+    place: Option<&Place>,
+    run: &RunFacts<'_>,
+) -> bool {
+    let with = |extension| RunFacts { extension, ..*run };
+    shown(found, host, verdict, place, &with(Extension::On))
+        != shown(found, host, verdict, place, &with(Extension::Off))
 }

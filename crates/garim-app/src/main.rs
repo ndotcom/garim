@@ -184,7 +184,7 @@ fn open_window(
     // camera (ADR-0029, "Amendment, 2026-12-14 (fourth): which start sweeps
     // the update directory"); on a thread of its own, so the window does
     // not wait for it.
-    garim_app::platform::clear_update_leftovers();
+    let sweep = garim_app::platform::clear_update_leftovers();
     let parts = garim_app::window::Parts {
         strings: i18n::Strings::new(locale),
         system_languages,
@@ -221,6 +221,7 @@ fn open_window(
         // shows).
         silent_successor: marker.silent,
         update_start: marker.update_start,
+        sweep,
     };
     // Resolved before `run` takes the strings, in the language the window
     // would have used: the message that says it could not be opened.
@@ -1098,6 +1099,9 @@ mod tests {
         // The settings' failed write, and the own picture's copy that could
         // not be removed.
         ("window/app.rs", "?kind", 2),
+        // `updater::DownloadError`: fieldless but `Fetch(FailureKind)`, and
+        // `FailureKind` is fieldless; never a path or an address.
+        ("window/app.rs", "kind=?error", 1),
         // `own_cover::Refused` (fieldless) of a picked picture the window
         // refused itself, and the `io::ErrorKind` (fieldless) of a reading
         // thread that could not start and of a copy that could not be kept;

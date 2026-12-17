@@ -115,11 +115,21 @@ impl Get for Fetch {
     }
 }
 
+/// The longest one read of a download may wait (ureq 3.6.0,
+/// `timeout_per_read`: "Max duration for each transport read. This covers
+/// headers, body, TLS handshakes … The timeout restarts for each read …
+/// DNS and TCP connection establishment are not covered"). A stalled body
+/// ends with [`FailureKind::Timeout`] after it, long before the total
+/// deadline; it also bounds how long a stopped download's thread can stay
+/// in one read. 60 s is the one stall figure the precedents give
+/// (electron-updater's socket idle default).
+pub(super) const STALL_BOUND: Duration = Duration::from_secs(60);
+
 impl GetBody for Fetch {
     /// The same request as [`Get::get`]; the client's global timeout also
     /// bounds every read of the body (ureq 3.6.0, `timeout_global`: "The
     /// budget continues after the response is returned, while its body is
-    /// read"), and
+    /// read"), each read is bounded by [`STALL_BOUND`], and
     /// without the client's `gzip` feature a compressed body is handed over
     /// as sent, so what the caller hashes is what the server sent.
     fn open(&mut self, uri: &Uri, remaining: Duration) -> Result<Opened, FailureKind> {
@@ -131,6 +141,7 @@ impl GetBody for Fetch {
         let response = request
             .config()
             .timeout_global(Some(remaining))
+            .timeout_per_read(Some(STALL_BOUND))
             .build()
             .call()
             .map_err(|error| kind(&error))?;

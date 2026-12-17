@@ -127,7 +127,7 @@ use crate::keeper::{
 use crate::own_cover;
 use crate::platform::{
     self, Address, Frontmost, Handed, Launch, LockWatch, NoTray, PickDone, ReopenHook,
-    RestartMarker, SettingsLayout, Settled, SpawnFn, System, TrayLabels, UpdateStart,
+    RestartMarker, SettingsLayout, Settled, SpawnFn, SweepHandle, System, TrayLabels, UpdateStart,
 };
 use crate::settings::{self, AutoUpdate, FaceLost, UserSettings};
 use crate::source::AccessHandle;
@@ -135,8 +135,9 @@ use crate::theme::tokens::{size, space};
 use crate::theme::{self, tokens};
 use crate::updater::schedule::{CheckSchedule, Gaps};
 use crate::updater::{
-    Asked, Found, Host, InstallShown, Place, SelfVerdict, Trigger, UpdateHandle, UpdateState,
-    state_shown,
+    Asked, DownloadError, Fetched, Found, GetBody, Host, InstallRetry, InstallShown, Place,
+    RunFacts, SelfVerdict, Stop, Trigger, UpdateFile, UpdateHandle, UpdateState, download_update,
+    extension_decides, state_shown, update_file,
 };
 use crate::view_model::tray::{CloseAction, TrayPresence, close_action, quit_allowed, tray_view};
 use crate::view_model::{
@@ -448,6 +449,11 @@ pub struct Parts {
     /// every other start. An update start holds the starts of readers
     /// for at most [`READER_HOLD_BOUND`] (ADR-0029).
     pub update_start: Option<UpdateStart>,
+    /// This start's sweep of the update directory
+    /// ([`platform::clear_update_leftovers`]'s handle, or
+    /// [`SweepHandle::none`]): no download starts before it reads clean
+    /// (ADR-0029).
+    pub sweep: SweepHandle,
 }
 
 /// The screen the window opens on. The product opens on the main screen;
@@ -574,6 +580,7 @@ impl DriverSetupSeam {
                     may_open: snapshot.may_open,
                     replacing: snapshot.replacing,
                     listed_stays: snapshot.listed_stays,
+                    in_place: snapshot.in_place,
                 }
             }),
             request: Box::new(move || asker.request()),
@@ -965,6 +972,7 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             // The check's state is read once in every logic pass: its wake
             // only asks for one.
             app.take_updates(parts.updates, Arc::from(waker(&cc.egui_ctx)));
+            app.take_sweep(parts.sweep, Arc::from(waker(&cc.egui_ctx)));
             match parts.install_shown {
                 Some(state) => app.set_install_shown(state),
                 None => app.install_follows = true,
@@ -1154,6 +1162,89 @@ fn place_job(read: ReadPlace, sender: mpsc::Sender<Option<Place>>, wake: Wake) {
     let _ended = WakeOnDrop(wake);
     let sender = sender;
     let _ = sender.send(read());
+}
+
+/// Starts the thread that downloads the found version's file.
+fn spawn_download_thread(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("garim-update-download".to_owned())
+        .spawn(job)
+        .map(drop)
+}
+
+/// What a download's thread reports: the finished file's path, or why not.
+type DownloadVerdict = Result<PathBuf, DownloadError>;
+
+/// The run's download of the found version's file (ADR-0029); in memory
+/// only. At most one runs, started by a press.
+enum Download {
+    /// None was started, or the last was refused or stopped.
+    None,
+    /// Its thread runs; the verdict comes through the channel.
+    Running {
+        file: UpdateFile,
+        verdict: mpsc::Receiver<DownloadVerdict>,
+        stop: Stop,
+    },
+    /// The file is verified and in the update directory.
+    Ready {
+        file: UpdateFile,
+        #[cfg_attr(
+            not(test),
+            expect(dead_code, reason = "read by the update's install, which is not built")
+        )]
+        path: PathBuf,
+    },
+    /// It failed in passing: a press may fetch it again.
+    FailedPassing { file: UpdateFile },
+}
+
+/// What a download's thread needs, as parameters: the thread's start, the
+/// update directory, the client's maker and the clock.
+#[derive(Clone)]
+struct DownloadSeam {
+    /// [`spawn_download_thread`] unless a test replaces it.
+    spawn: Spawn,
+    /// [`platform::update_dir`] unless a test replaces it.
+    dir: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    /// The product's client (`updater::make_get_body`), made on the
+    /// download's thread, unless a test replaces it.
+    get: Arc<dyn Fn() -> Box<dyn GetBody> + Send + Sync>,
+    /// `Instant::now` unless a test replaces it.
+    now: Arc<dyn Fn() -> Instant + Send + Sync>,
+}
+
+impl DownloadSeam {
+    fn product() -> DownloadSeam {
+        DownloadSeam {
+            spawn: spawn_download_thread,
+            dir: Arc::new(platform::update_dir),
+            get: Arc::new(crate::updater::make_get_body),
+            now: Arc::new(Instant::now),
+        }
+    }
+}
+
+/// A download's thread: one attempt, then its verdict. The wake's guard is
+/// declared before the sender is rebound, as in [`place_job`], so a woken
+/// pass finds the channel closed after a verdict or after a panic.
+fn download_job(
+    wake: Wake,
+    sender: mpsc::Sender<DownloadVerdict>,
+    seam: DownloadSeam,
+    file: UpdateFile,
+    stop: Stop,
+) {
+    let _ended = WakeOnDrop(wake);
+    let sender = sender;
+    let result = match (seam.dir)() {
+        None => Err(DownloadError::Directory),
+        Some(dir) => {
+            let mut get = (seam.get)();
+            download_update(&dir, &file, get.as_mut(), &*seam.now, &stop)
+        }
+    };
+    let _ = sender.send(result);
 }
 
 /// What the pick worker hands back for one picture.
@@ -1902,6 +1993,20 @@ struct App {
     /// The found version whose missing file was last logged, so each is
     /// logged once.
     no_file_logged: Option<crate::updater::Version>,
+    /// This start's sweep of the update directory, read on every pass.
+    sweep: SweepHandle,
+    /// The run's download of the found version's file.
+    download: Download,
+    /// A download was stopped in this run with no verdict taken: nothing is
+    /// offered for the rest of the run.
+    download_stopped: bool,
+    /// The files refused in this run, by version, name, size and hash.
+    refused: Vec<UpdateFile>,
+    /// How a download's thread is started and what it uses.
+    download_seam: DownloadSeam,
+    /// When 버전 last asked the driver for a new read of the extension;
+    /// `None` while it is not watching ([`App::reread_on_version`]).
+    version_reread: Option<Instant>,
     /// When the automatic update check is due (ADR-0029, section 6): one
     /// for the run, made by [`App::take_updates`] only where the system
     /// offers the check and the seam can check at all; `None` elsewhere.
@@ -2153,6 +2258,12 @@ impl App {
             read_place: Arc::new(platform::place_of_this_copy),
             place_spawn: spawn_place_thread,
             no_file_logged: None,
+            sweep: SweepHandle::none(),
+            download: Download::None,
+            download_stopped: false,
+            refused: Vec::new(),
+            download_seam: DownloadSeam::product(),
+            version_reread: None,
             schedule: None,
             clocks: None,
             finished_seen: 0,
@@ -2208,6 +2319,13 @@ impl App {
         self.updates = updates;
     }
 
+    /// Installs this start's sweep and gives it `wake`: its end changes what
+    /// 버전 may offer, and the wake only asks for a pass.
+    fn take_sweep(&mut self, sweep: SweepHandle, wake: Wake) {
+        sweep.set_wake(wake);
+        self.sweep = sweep;
+    }
+
     /// This pass's one read of the check and of the verdict, which the
     /// schedule, the row, its note and the install state use: once per
     /// logic pass, at its top.
@@ -2219,17 +2337,181 @@ impl App {
     /// What 버전 shows of a found version's install (ADR-0029), from this
     /// pass's reads: (1) the place is asked for once, where updates are
     /// offered and the check at start has passed, so that it is known
-    /// before a find; (2) the state is computed; (3) a found version with
-    /// no file for this Mac is logged once, by kind.
+    /// before a find; (2) the state is computed ([`App::show_install`]).
     fn pass_install(&mut self) {
         self.pass_place();
-        let place = match &self.place {
-            PlaceRead::Read(place) => Some(place),
-            PlaceRead::NotAsked | PlaceRead::Reading(_) | PlaceRead::Unread => None,
-        };
-        let shown = state_shown(self.seen.2.as_ref(), self.host, &self.verdict_seen, place);
+        self.show_install();
+    }
+
+    /// The state from this pass's reads and the run's download, and a found
+    /// version with no file for this Mac logged once, by kind.
+    fn show_install(&mut self) {
+        let shown = state_shown(
+            self.seen.2.as_ref(),
+            self.host,
+            &self.verdict_seen,
+            self.place_read(),
+            &self.run_of(),
+        );
         self.set_install_shown(shown);
         self.log_missing_file();
+    }
+
+    /// The place, once read.
+    fn place_read(&self) -> Option<&Place> {
+        match &self.place {
+            PlaceRead::Read(place) => Some(place),
+            PlaceRead::NotAsked | PlaceRead::Reading(_) | PlaceRead::Unread => None,
+        }
+    }
+
+    /// What of this run decides the install rows: the extension as this
+    /// pass read it, the sweep, the download, a stop, and whether the found
+    /// file was refused.
+    fn run_of(&self) -> RunFacts<'_> {
+        let fetched = match &self.download {
+            Download::None => Fetched::None,
+            Download::Running { file, .. } => Fetched::Running(&file.version),
+            Download::Ready { file, .. } => Fetched::Ready(&file.version),
+            Download::FailedPassing { file } => Fetched::FailedPassing(&file.version),
+        };
+        let found_refused = self
+            .seen
+            .2
+            .as_ref()
+            .and_then(update_file)
+            .is_some_and(|file| self.refused.contains(&file));
+        RunFacts {
+            extension: view_model::extension(self.driver_now),
+            sweep: self.sweep.read(),
+            fetched,
+            stopped: self.download_stopped,
+            found_refused,
+        }
+    }
+
+    /// Takes a running download's verdict when it came. Never blocks.
+    fn pass_download(&mut self) {
+        let Download::Running { verdict, .. } = &self.download else {
+            return;
+        };
+        let taken = match verdict.try_recv() {
+            Ok(verdict) => Some(verdict),
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        if let Download::Running { file, .. } =
+            std::mem::replace(&mut self.download, Download::None)
+        {
+            self.settle_download(file, taken);
+        }
+    }
+
+    /// A verdict, or none from a thread that ended without one.
+    fn settle_download(&mut self, file: UpdateFile, verdict: Option<DownloadVerdict>) {
+        match verdict {
+            Some(Ok(path)) => self.download = Download::Ready { file, path },
+            Some(Err(error)) => self.fail_download(file, Some(error)),
+            None => self.fail_download(file, None),
+        }
+    }
+
+    /// One line by the error's kind (no path, no address); a refused file
+    /// is not fetched again in this run, every other failure may be
+    /// pressed again (a `Stopped` the window did not ask for among them).
+    fn fail_download(&mut self, file: UpdateFile, error: Option<DownloadError>) {
+        match error {
+            Some(error) => tracing::warn!(kind = ?error, "the update's download failed"),
+            None => tracing::warn!("the update's download ended without a verdict"),
+        }
+        if error.is_some_and(|error| error.refuses_file()) {
+            self.refused.push(file);
+            self.download = Download::None;
+        } else {
+            self.download = Download::FailedPassing { file };
+        }
+    }
+
+    /// Starts the found version's download on a thread of its own. Not
+    /// while a restart is launching: the lock is released or being
+    /// released, and the update directory may be a successor's.
+    fn start_download(&mut self) {
+        if self.launching() {
+            return;
+        }
+        let Some(file) = self.seen.2.as_ref().and_then(update_file) else {
+            return;
+        };
+        let (sender, verdict) = mpsc::channel();
+        let stop = Stop::new();
+        let seam = self.download_seam.clone();
+        let spawn = seam.spawn;
+        let (wake, job_file, job_stop) = (Arc::clone(&self.pick_wake), file.clone(), stop.clone());
+        match spawn(Box::new(move || {
+            download_job(wake, sender, seam, job_file, job_stop)
+        })) {
+            Ok(()) => {
+                self.download = Download::Running {
+                    file,
+                    verdict,
+                    stop,
+                }
+            }
+            Err(_) => {
+                tracing::warn!("the update's download could not be started: no thread");
+                self.download = Download::FailedPassing { file };
+            }
+        }
+    }
+
+    /// Ends a running download's use of the update directory, before a
+    /// restart releases the lock and at exit (ADR-0029). A verdict already
+    /// in the channel is kept; with none, the download counts as stopped
+    /// for the rest of the run, whatever its thread reports afterwards.
+    fn stop_download(&mut self) {
+        let Download::Running { verdict, .. } = &self.download else {
+            return;
+        };
+        let found = verdict.try_recv().ok();
+        let Download::Running { file, stop, .. } =
+            std::mem::replace(&mut self.download, Download::None)
+        else {
+            return;
+        };
+        match found {
+            Some(verdict) => self.settle_download(file, Some(verdict)),
+            None => self.download_stopped = true,
+        }
+        stop.stop();
+    }
+
+    /// While 버전 is visible (not hidden to the tray; minimised or covered
+    /// reads on) and the extension decides what it shows, the driver is
+    /// asked for a new read at once and then every [`REREAD_EVERY`]: below
+    /// macOS 15.1 no change notice comes, and a line or a button must not
+    /// stand on a stale answer.
+    fn reread_on_version(&mut self, now: Instant) {
+        let watching = !self.hidden
+            && self.screen == Screen::Version
+            && self.install_follows
+            && extension_decides(
+                self.seen.2.as_ref(),
+                self.host,
+                &self.verdict_seen,
+                self.place_read(),
+                &self.run_of(),
+            );
+        if !watching {
+            self.version_reread = None;
+            return;
+        }
+        let due = self
+            .version_reread
+            .is_none_or(|since| now.saturating_duration_since(since) >= REREAD_EVERY);
+        if due {
+            (self.driver.refresh)();
+            self.version_reread = Some(now);
+        }
     }
 
     /// One step of the place's read per pass: start its thread, or take
@@ -2916,9 +3198,6 @@ impl App {
         // First, so "alive, then not shown" is the order within a pass.
         self.keeper.alive(now);
         self.read_updates();
-        if self.install_follows {
-            self.pass_install();
-        }
         let (reported, close_requested, focused) = ctx.input(|input| {
             let viewport = input.viewport();
             (
@@ -2930,6 +3209,14 @@ impl App {
         self.focused_now = focused;
         self.focus_lost |= focused != Some(true);
         self.read_setup(now);
+        // After the driver's read, so the install state uses this pass's
+        // extension; the download's end first, so it is shown in the pass
+        // it is read.
+        self.pass_download();
+        if self.install_follows {
+            self.pass_install();
+        }
+        self.reread_on_version(now);
         self.pass_restart(ctx, now, reported);
         self.track_waiting(now);
         self.reread_under_a_held_gate(now);
@@ -3320,7 +3607,9 @@ impl App {
     }
 
     /// The restart, in this order: the attempt is recorded with its
-    /// deadline at `now`; the writers are sealed; the lock is released (on
+    /// deadline at `now`; the writers are sealed; a running download is
+    /// stopped (the update directory may be the successor's once the lock
+    /// is released, ADR-0029); the lock is released (on
     /// a failure it is tried once: kept, the attempt fails, nothing is
     /// launched and the window stays; not kept, the window is hidden and
     /// Garim quits); after a release that succeeded, the window is hidden;
@@ -3329,6 +3618,7 @@ impl App {
         self.set_attempt(Attempt::Launching);
         self.launch_deadline = Some(now + LAUNCH_DEADLINE);
         self.seal_writers(true);
+        self.stop_download();
         if !(self.restart_seam.release)() {
             match (self.restart_seam.retake)() {
                 Retake::Taken => {
@@ -4238,10 +4528,21 @@ impl App {
     }
 
     /// The place a press of 지금 설치 is handled: it is counted, so the
-    /// line it answers is announced again, and begins nothing yet.
+    /// line it answers is announced again. Under an offer, or after a
+    /// download failed in passing, it starts the found version's download
+    /// and shows it in the same pass; a state a development build planted
+    /// is not overwritten and reaches no client. On `Ready` it is counted
+    /// only.
     fn ask_install(&mut self) {
         self.install_presses = self.install_presses.wrapping_add(1);
-        // TODO(ADR-0029): begins the download or the install
+        let starts = matches!(
+            self.install_shown,
+            InstallShown::Offered(_) | InstallShown::FetchFailed(InstallRetry::Again, _)
+        );
+        if self.install_follows && starts {
+            self.start_download();
+            self.show_install();
+        }
     }
 
     /// What 버전 says about who asks: only a press where the automatic
@@ -5155,6 +5456,8 @@ impl eframe::App for App {
     /// before the process exits. Cmd-Q and the Dock's Quit begin the stop
     /// here, with the window still on screen for the wait.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // First: a running download touches the update directory no more.
+        self.stop_download();
         self.saved.flush();
         self.guide.flush(self.saved.path.as_deref());
         let began = Instant::now();

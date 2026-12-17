@@ -78,6 +78,8 @@ about-install-failed-by-hand = 설치하지 못했어요: { $version }. 릴리�
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-fetch-failed-again = 새 버전을 받지 못했어요: { $version }. 나중에 가림이 다시 시도해요.
 # draft (ADR-0029): not yet confirmed by the maintainer
+about-install-fetch-failed-press = 새 버전을 받지 못했어요: { $version }. 지금 설치를 누르면 다시 받아요.
+# draft (ADR-0029): not yet confirmed by the maintainer
 about-install-fetch-failed-by-hand = 새 버전을 받지 못했어요: { $version }. 릴리스 페이지에서 받아 주세요.
 
 # The licences row (ui-spec 7.1). The licence keeps its English name, the

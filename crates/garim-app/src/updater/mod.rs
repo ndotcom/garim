@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The update check (ADR-0026, ADR-0029): one signed file asked for when
 //! the user presses a button, or when the window's schedule says the day's
-//! check is due, and nothing else. Nothing is downloaded or installed.
+//! check is due, and nothing else. The newer version's file is downloaded
+//! only on the user's press of 지금 설치 ([`download_update`], on a thread
+//! the window starts); nothing is installed.
 //!
 //! Invariant: nothing here connects unless [`UpdateHandle::check`] is
 //! called with a trigger [`may_check`] allows, and only after the key list
@@ -27,9 +29,13 @@ use std::time::{Duration, Instant};
 use minisign_verify::PublicKey;
 use ureq::http::Uri;
 
-/// What 버전 shows of a found version's install; the window reads the
-/// conditions through these names only.
+/// What 버전 shows of a found version's install and what of the run decides
+/// it; the window reads the conditions through these names only.
+pub(crate) use conditions::{Extension, Fetched, RunFacts, extension_decides};
 pub(crate) use conditions::{Host, Place, shown as state_shown};
+/// The pressed download of the found version's file (ADR-0029); the window
+/// reaches the download through these names only.
+pub(crate) use download::{DownloadError, Stop, UpdateFile, download_update, update_file};
 /// The signed file name's rule, for the sweep of the update directory
 /// (`platform`), which takes it as a parameter.
 pub(crate) use manifest::is_file_name as is_update_file_name;
@@ -38,10 +44,6 @@ pub use self_check::{SelfCheck, SelfOff, SelfVerdict, Team};
 pub use version::Version;
 
 pub(crate) mod conditions;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
-)]
 mod download;
 mod fetch;
 #[cfg_attr(
@@ -131,6 +133,12 @@ pub(crate) trait GetBody {
     /// the kind of a connection, TLS or deadline failure before the headers.
     fn open(&mut self, uri: &Uri, remaining: Duration) -> Result<Opened, FailureKind>;
 }
+
+/// The type of [`GetBody::open`]'s address, for a test double of `GetBody`
+/// outside this module: it must write that parameter's type, and only the
+/// updater names the HTTP client (ADR-0026).
+#[cfg(test)]
+pub(crate) type BodyUri = Uri;
 
 /// What [`GetBody::open`] returned.
 pub(crate) struct Opened {
@@ -377,6 +385,25 @@ impl Found {
             version,
             released: "2026-12-31".to_owned(),
             file: Ok(payload),
+        }
+    }
+
+    /// For the window's tests: a find of `version` whose file for this Mac
+    /// is `bytes`, signed with their size and SHA-256.
+    #[cfg(test)]
+    pub(crate) fn scripted_signed(version: Version, bytes: &[u8]) -> Found {
+        use sha2::{Digest, Sha256};
+        let sha256 = Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Found {
+            file: Ok(manifest::Payload::File {
+                file: format!("Garim-{version}-macos-arm64.zip"),
+                size: u64::try_from(bytes.len()).expect("a length"),
+                sha256,
+            }),
+            ..Found::scripted(version, true)
         }
     }
 }
@@ -677,6 +704,19 @@ fn product_spawn(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
         .name("garim-update-check".to_owned())
         .spawn(job)
         .map(drop)
+}
+
+/// The product's client for a download, made on the download's thread.
+#[cfg(not(test))]
+pub(crate) fn make_get_body() -> Box<dyn GetBody> {
+    Box::new(fetch::Fetch::new())
+}
+
+/// A unit test has no client for a download: making one panics, so no
+/// test can reach the network through the window's download.
+#[cfg(test)]
+pub(crate) fn make_get_body() -> Box<dyn GetBody> {
+    panic!("a test reached the network")
 }
 
 /// A unit test's product handle starts no check: a press panics on the
