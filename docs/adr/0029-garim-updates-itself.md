@@ -1614,10 +1614,56 @@ main.
   fact that was not read. The Version screen asks for a new read at
   once and then at most every 5 seconds, while the window is not hidden
   to the tray and the extension's answer decides what the screen shows
-  (a file is ready, or no lasting reason stands and no download runs);
-  while a lasting reason is shown or a download runs nothing is asked.
+  (a file is ready, or no lasting reason stands, no download runs and
+  nothing bars the offer for the run: a file refused in this run, a
+  sweep at this start that did not end clean, a download that was
+  stopped); otherwise nothing is asked.
   A window that is minimised, covered or on another Space counts as not
   hidden to the tray: a stated cost.
+
+### Amendment, 2026-12-17 (third): the pressed install: readings and decisions
+
+The coordinator's own readings of this ADR for slice G9d (the UI lane's
+closed plan), dated here so that the sections they read stay as they
+were written. Nothing installs by itself until the unattended slice: a
+pressed install only.
+
+- **The where-froms sentence** of correction 6 ("what the update file
+  holds") speaks of the release side's checker
+  (`platform/macos/scripts/check-bundle.sh`). The install's own check
+  owes no refusal for where-froms.
+- **The own-version refusal** of the first R6 went with R6's
+  replacement: the check in place verifies the signature and the
+  version, and the launch is by path after it.
+- **How a failed install is told.** A refused bundle of any kind (its
+  place, unreadable, signature, team, version, minimum system,
+  architecture), and a zip that no longer has its signed hash when it
+  is hashed again: "by hand" (the releases row), and that file is not
+  fetched again in the run. Every other failure (a put-back, nothing
+  moved, an unpack error, the worker, the discard): "again after a
+  restart", with no releases row; for a pressed install the line
+  `about-install-failed-again` (the `-automatic` line belongs to the
+  unattended slice). A postponement: back to ready. After anything
+  that spends the run (a put-back and four rarer cases) nothing more
+  is installed or offered in that run, also when a later check finds a
+  newer version. "About says that the next start tries again" (the
+  second amendment of 2026-12-14) is read so until the unattended
+  slice.
+- **What ends a pressed install before its hand-over** (the
+  coordinator's decision of 2026-12-17): every change of screen and
+  every opening ends it and is served: Back and Escape from the Version
+  screen, a bar button, the tray's Open, Settings and Help, every
+  "opened again" notice. Hiding the window to the tray does not. A
+  reader of Garim Camera is seen as the reader count, not as a start
+  (reader starts are blocked while the install is sealed); a wake and
+  a quit end it too. Back and Escape and the tray's Help go beyond the
+  four acts R2 names; they are read as "the user's opening of the
+  window" in its sense. While a press is pending or the install is
+  sealed, the Version screen says that leaving it stops the
+  installation. After the hand-over nothing ends it.
+- **The launch wait's starting value** is the restart's own launch
+  deadline, 5 seconds, until the rehearsal row that R6 names (the
+  measured first launch of a new notarised bundle) decides it.
 
 ## Pros and Cons of the Options
 
