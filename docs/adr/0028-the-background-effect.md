@@ -1119,17 +1119,34 @@ proves the stronger statement for any gap. The matte store's age bound
 is unchanged: a frame may still be composed under a matte run at most
 `MATTE_AGE_BOUND` frames earlier.
 
-**Precedents (read at source).** No temporal filter on the mask: Google
-Meet's web background effect, MediaPipe's selfie segmentation graph,
-obs-backgroundremoval (main) and Volcomix's virtual-background. Mixing
-only where the model is unsure: MediaPipe's
-`mediapipe/calculators/image/segmentation_smoothing_calculator.cc`
-(google-ai-edge/mediapipe, the file's last commit 4a2f1fbd of
-2026-11-03, l.223-242): `new + (prev - new) * uncertainty * ratio`,
+**Precedents** (sources read on 2026-12-17; they disagree). No temporal
+filter on the mask: Volcomix's virtual-background
+(`github.com/Volcomix/virtual-background`, 99dfe4a91257: no earlier
+mask enters its pipeline), obs-backgroundremoval's main
+(`github.com/occ-ai/obs-backgroundremoval`, 8645b974984d: the temporal
+factor of its release 1.5.0 is gone), MediaPipe's selfie segmentation
+graphs and its Tasks image segmenter. Google Meet's effect is known here
+only from what Google published (its posts of 2020 and 2022 and the HD
+model card: a joint bilateral filter and light wrapping; no temporal step
+is described); its code was not read. A small weight on the previous
+mask: obs-backgroundremoval 1.5.0 (`src/background-filter.cpp:282`, the
+default 0.85 for the new mask, applied at l.604-610) and backscrub
+(`github.com/floe/backscrub`, c003ad7128c3: about 0.12 on the previous
+mask, as the research of that day recorded it; the line was not read
+again for this amendment). Mixing only where the model is unsure:
+MediaPipe's `mediapipe/calculators/image/segmentation_smoothing_calculator.cc`
+(`github.com/google-ai-edge/mediapipe`, the file's last commit 4a2f1fbd
+of 2026-11-03, l.223-242): `new + (prev - new) * uncertainty * ratio`,
 where the uncertainty its code computes is the squared binary entropy of
 the new value (by a polynomial; the file's comment states another
-formula). A fixed weight on the previous mask: Jitsi, which this ADR had
-followed. Nothing of any of them is copied.
+formula). A heavy weight on the previous mask: Jitsi
+(`github.com/jitsi/jitsi-meet`, 97b37d0979c3,
+`react/features/stream-effects/virtual-background/BackgroundFrameProcessor.ts:15`,
+`DEFAULT_TEMPORAL_BLEND_RATIO = 0.75`), which this ADR had followed.
+Garim now does what the first group does; nothing of any of them is
+copied. The precedents this ADR cites for the smoothing at the switch
+between the two models (Jitsi re-seeding its mask smoothing; MediaPipe's
+calculator refusing a size mismatch) are history with it.
 
 **The measurement** (2026-12-17; ten ordinary clips, both models, the
 development Mac quiet: each run's load 2.8 to 8.1, every run stepping at
@@ -1139,7 +1156,7 @@ matte step, landscape / multiclass, 720p pixels where a count):
 | | the weight of item 7 | no blend | squared entropy, ratio 0.5 | ratio 0.7 | ratio 0.9 |
 |---|---|---|---|---|---|
 | replacement background over the person, moving steps | 251 / 181 | 0 / 0 | 16 / 2.6 | 85 / 49 | 328 / 251 |
-| the person's old place still covered, moving steps, above "no blend" | +661 / +1133 | 0 / 0 | −112 / +50 | −239 / +6 | −566 / −121 |
+| the person's old place still covered, moving steps, above "no blend" (the mean over the ten clips of the paired difference) | +661 / +1133 | 0 / 0 | −112 / +50 | −239 / +6 | −566 / −121 |
 | crossings of alpha 0.5 on still steps | 14.69 / 24.01 | 7.66 / 13.10 | | | |
 | crossings on all steps | 16.9 / 29.3 | 10.7 / 17.6 | 12.5 / 19.9 | 12.6 / 21.2 | 11.0 / 20.5 |
 | one-step holes (person on both sides, background between) | 11.7 / 2.7 | 2.3 / 1.2 | 0.91 / 0.27 | 3.1 / 0.41 | 53.8 / 25.0 |
@@ -1149,12 +1166,14 @@ Paired by clip against the weight of item 7, "no blend" is lower on 7 to
 one-step holes (by 1.4 / 0.94 px a step of 921,600: likely below what is
 seen) and fewer crossings. The measures' limits: the first row is 0 by
 construction for a rule that follows the model; no measure is ground
-truth.
+truth; a hole measure that takes the earlier chain as the person, on
+which "no blend" reads worse on 7 to 9 of 10 clips, is left out of the
+table because it favours that chain by its construction.
 
 **Not fixed, and said to the maintainer.** With `smoothstep(0.10, 0.50)`
-alpha reaches 0.5 at a probability of 0.30, so about 4000 px a step that
-the model calls background are drawn as the person, in every rule and at
-rest: of "the room at the place the person left" the temporal weight
+alpha reaches 0.5 at a probability of 0.30, so about 4000 px a step on
+the landscape model and 2800 on the multiclass one, which the model
+calls background, are drawn as the person, in every rule and at rest: of "the room at the place the person left" the temporal weight
 made about a tenth on the landscape model and a fifth on the multiclass
 one; the rest is this halo. It is the next question, measured on its own
 (halo against holes).
