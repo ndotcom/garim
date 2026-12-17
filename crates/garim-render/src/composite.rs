@@ -372,6 +372,54 @@ fn copy_opaque(from: &[u8], to: &mut [u8]) {
     }
 }
 
+/// MEASUREMENT ONLY (branch `measure/matte-temporal`, never merged): the
+/// weights `alpha` of a matte `width` by `height` scaled to `plane`, a
+/// frame-size alpha plane `frame_width` by `frame_height`, row by row with
+/// the compositor's own taps and row weights. It makes its tables and a
+/// row, so it allocates: not for the per-frame path. `None` when a side is
+/// zero or a length does not fit its sizes.
+#[doc(hidden)]
+pub fn scale_matte_to_plane(
+    (alpha, width, height): (&[u8], usize, usize),
+    (frame_width, frame_height): (usize, usize),
+    plane: &mut [u8],
+) -> Option<()> {
+    if width == 0 || height == 0 || frame_width == 0 || frame_height == 0 {
+        return None;
+    }
+    if alpha.len() != width.checked_mul(height)?
+        || plane.len() != frame_width.checked_mul(frame_height)?
+    {
+        return None;
+    }
+    let columns = taps(frame_width, width);
+    let rows = taps(frame_height, height);
+    let mut matte_row = vec![0; width];
+    for (row, out) in rows.iter().zip(plane.chunks_exact_mut(frame_width)) {
+        weights_of_row((alpha, width, height), *row, &columns, &mut matte_row, out).ok()?;
+    }
+    Some(())
+}
+
+/// MEASUREMENT ONLY (branch `measure/matte-temporal`, never merged): every
+/// pixel of `out` is `frame` over `background` by `alpha_plane`, with the
+/// compositor's own blend. `frame`, `background` and `out` are BGRA of one
+/// length, four bytes per weight of `alpha_plane`; `None` otherwise.
+#[doc(hidden)]
+pub fn blend_by_alpha(
+    frame: &[u8],
+    background: &[u8],
+    alpha_plane: &[u8],
+    out: &mut [u8],
+) -> Option<()> {
+    let length = alpha_plane.len().checked_mul(4)?;
+    if frame.len() != length || background.len() != length || out.len() != length {
+        return None;
+    }
+    blend_pixels(frame, background, alpha_plane, out);
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

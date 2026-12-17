@@ -35,6 +35,8 @@ use garim_app::pipeline::matte_measure::{self, Step};
 use garim_core::FrameStamp;
 use garim_vision::{SEGMENT_MAX_LEN, SegmenterKind};
 
+use crate::edge;
+
 /// Buffers in flight between the matte thread and the worker.
 const POOL: usize = 64;
 const OUT_WIDTH: f32 = 1280.0;
@@ -63,6 +65,105 @@ struct Channels {
 }
 
 static CHANNELS: OnceLock<Channels> = OnceLock::new();
+
+/// Each detected frame's capture sequence and clip index (its corner tag),
+/// in order.
+static FRAMES: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+
+/// With the edge stills asked: every landscape step's sequence, raw
+/// probabilities and matte, kept by the measuring thread.
+static KEPT: Mutex<Vec<(u64, Vec<f32>, Vec<u8>)>> = Mutex::new(Vec::new());
+
+/// Records frame `sequence` as clip frame `index` (`u32::MAX`: no tag read).
+pub(crate) fn note_frame(sequence: u64, index: u32) {
+    FRAMES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((sequence, index));
+}
+
+/// The edge stills of the step whose matte drew the sent frame the reader
+/// saw last at or before the asked time (`edge.rs`), after [`finish`]: the
+/// lines say which step and frame were taken and how many stills were
+/// written. Empty without the asking variables.
+pub(crate) fn edge_lines(report: &str, paths: &[String], start_at: usize) -> String {
+    let Some(asked) = edge::asked() else {
+        return String::new();
+    };
+    match edge_stills(&asked, report, paths, start_at) {
+        Ok(lines) => lines,
+        Err(why) => format!("# edge: {why}\n"),
+    }
+}
+
+fn edge_stills(
+    asked: &edge::Asked,
+    report: &str,
+    paths: &[String],
+    start_at: usize,
+) -> Result<String, String> {
+    let (seen, frame) =
+        edge::planned_frame_at(report, asked.at_ms).ok_or("no row at or before the time")?;
+    let frames = FRAMES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let sequence_of = |index: u32| frames.iter().rev().find(|f| f.1 == index).map(|f| f.0);
+    let index_of = |sequence: u64| frames.iter().rev().find(|f| f.0 == sequence).map(|f| f.1);
+    let mut text = format!(
+        "# edge: the send seen at {seen} ms (last at or before {} ms) was planned for clip frame {frame}\n",
+        asked.at_ms
+    );
+    for index in frame.saturating_sub(1)..=frame + 1 {
+        if let Some(sequence) = sequence_of(index) {
+            text.push_str(&format!(
+                "# edge: clip frame {index}: capture sequence {sequence}; index - start_at = {}\n",
+                i64::from(index) - start_at as i64
+            ));
+        }
+    }
+    let frame_sequence = sequence_of(frame).ok_or("the planned frame was not detected")?;
+    let channels = CHANNELS.get().ok_or("not started")?;
+    let matte = channels
+        .ages
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .rev()
+        .find(|age| age.0 == frame_sequence)
+        .ok_or("no matte record for the frame")?
+        .1
+        .ok_or("the frame was composed with no matte")?;
+    let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_, p, alpha) = kept
+        .iter()
+        .find(|k| k.0 == matte)
+        .ok_or("the matte's step was not kept (not landscape?)")?;
+    let matte_index = index_of(matte).ok_or("the matte's frame was not detected")?;
+    text.push_str(&format!(
+        "# edge: frame sequence {frame_sequence} drawn with the matte of sequence {matte} (clip frame {matte_index})\n"
+    ));
+    let path = paths
+        .get(matte_index as usize)
+        .ok_or("the matte's clip frame has no file")?;
+    let capture = edge::capture_frame(path)?;
+    let background = edge::background(&asked.background)?;
+    let step = edge::Kept {
+        probabilities: p,
+        alpha,
+    };
+    let (planes, share) = edge::planes(&step).ok_or("the planes could not be made")?;
+    let written = edge::write_stills(&asked.dir, &capture, &background, &planes)?;
+    text.push_str(&format!(
+        "# edge: share of matte pixels with A's alpha strictly between 0 and 255: {share:.4}\n\
+         # edge: stills written: {written} of {}\n",
+        edge::STILLS.len()
+    ));
+    for (n, (name, what)) in edge::STILLS.iter().enumerate() {
+        text.push_str(&format!("# edge still {n:06}: {name}: {what}\n"));
+    }
+    Ok(text)
+}
 
 /// Starts the worker and sets the product's hooks; call once before the
 /// pipeline starts.
@@ -193,6 +294,7 @@ struct State {
 }
 
 fn worker(work: &Receiver<Work>, free: &SyncSender<Box<Copied>>) {
+    let edge_asked = edge::asked().is_some();
     let mut state = State {
         previous: None,
         before: None,
@@ -214,6 +316,14 @@ fn worker(work: &Receiver<Work>, free: &SyncSender<Box<Copied>>) {
         match item {
             Work::Step(copied) => {
                 measure_step(&mut state, &copied);
+                if edge_asked && copied.kind == SegmenterKind::Landscape {
+                    let n = copied.kind.len();
+                    KEPT.lock().unwrap_or_else(PoisonError::into_inner).push((
+                        copied.sequence,
+                        copied.p[..n].to_vec(),
+                        copied.alpha[..n].to_vec(),
+                    ));
+                }
                 let _ = free.send(copied);
             }
             Work::Finish(reply) => {
@@ -364,7 +474,7 @@ fn one_step_lines(state: &mut State, c: &Copied, p: &[f32], scale: f64) {
 }
 
 /// The product's `matte_alpha`, written again here.
-fn smoothstep_u8(state: &[f32], alpha: &mut [u8], (low, high): (f32, f32)) {
+pub(crate) fn smoothstep_u8(state: &[f32], alpha: &mut [u8], (low, high): (f32, f32)) {
     for (a, &s) in alpha.iter_mut().zip(state) {
         *a = if s.is_nan() || s <= low {
             0

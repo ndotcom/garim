@@ -285,6 +285,7 @@
 
 mod args;
 mod delay;
+mod edge;
 mod export;
 mod fault;
 mod frames;
@@ -764,6 +765,9 @@ impl<D: Detect> Detect for SeeingDetector<D> {
         };
         let read = plan::index_of(frame);
         let index = read.map_or(u32::MAX, u32::from);
+        // MEASUREMENT ONLY: the capture sequence of each clip frame, read
+        // from its corner tag, for the edge stills.
+        temporal::note_frame(frame.sequence(), index);
         self.seen.current.store(index, Ordering::Relaxed);
         self.seen.runs.store(0, Ordering::Relaxed);
         // A crop is kept for the current frame only: the last frame's runs
@@ -2310,9 +2314,15 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), Failure> {
     if options.background.is_some() {
         temporal::start();
     }
+    // MEASUREMENT ONLY: the frame files, for the edge stills.
+    let edge_paths = edge::asked().map(|_| paths.clone());
     let measured = measure(&options, (paths, offsets), export_dir, segmenter)?;
-    out.write_all(report(&options, frames, &measured).as_bytes())?;
+    let text = report(&options, frames, &measured);
+    out.write_all(text.as_bytes())?;
     out.write_all(temporal::finish().as_bytes())?;
+    if let Some(paths) = edge_paths {
+        out.write_all(temporal::edge_lines(&text, &paths, options.start_at).as_bytes())?;
+    }
     // A stage that stopped the run is its cause, before a stall it led to.
     match (measured.readings.stopped_by, measured.feed.lockstep_end) {
         (Some(error), _) => Err(Failure::Stopped(error)),
