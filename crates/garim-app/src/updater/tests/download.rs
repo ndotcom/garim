@@ -16,9 +16,12 @@ use sha2::{Digest, Sha256};
 use ureq::http::Uri;
 
 use crate::instance::tests::Scratch;
-use crate::updater::download::{DownloadError, Wanted, download, file_matches};
+use crate::updater::download::{
+    DOWNLOAD_DEADLINE, DownloadError, Stop, Wanted, download, download_update, file_matches,
+    update_file,
+};
 use crate::updater::manifest::MAX_PAYLOAD;
-use crate::updater::{FailureKind, GetBody, Opened, Version};
+use crate::updater::{FailureKind, Found, GetBody, Opened, Version};
 
 const NAME: &str = "Garim-0.1.1-macos-arm64.zip";
 const BUDGET: Duration = Duration::from_secs(30);
@@ -125,18 +128,33 @@ impl Fixture {
     }
 
     fn run(&self, wanted: &Wanted<'_>, replies: Vec<Reply>) -> Result<PathBuf, DownloadError> {
-        let mut script = Script {
+        let mut script = self.script(replies);
+        self.run_through(wanted, &mut script, &Stop::new())
+    }
+
+    fn script(&self, replies: Vec<Reply>) -> Script {
+        Script {
             replies: replies.into(),
             asked: Rc::clone(&self.asked),
             clock: Rc::clone(&self.clock),
-        };
+        }
+    }
+
+    /// One download through `get`, with `stop`.
+    fn run_through(
+        &self,
+        wanted: &Wanted<'_>,
+        get: &mut dyn GetBody,
+        stop: &Stop,
+    ) -> Result<PathBuf, DownloadError> {
         let clock = Rc::clone(&self.clock);
         download(
             &self.dir,
             wanted,
-            &mut script,
+            get,
             self.start + BUDGET,
             &move || clock.get(),
+            stop,
         )
     }
 
@@ -537,6 +555,7 @@ fn bytes_complete_then_the_deadline_then_the_end_finishes() {
         &mut script,
         deadline,
         &now,
+        &Stop::new(),
     );
     assert_eq!(path, Ok(fixture.target()));
     assert_eq!(fs::read(fixture.target()).unwrap(), bytes);
@@ -582,6 +601,26 @@ fn a_timed_out_read_is_a_timeout() {
     let result = fixture.run(&wanted(NAME, &signed), vec![ok(Some(1000), steps)]);
     assert_eq!(result, Err(DownloadError::Fetch(FailureKind::Timeout)));
     assert!(fixture.entries().is_empty());
+}
+
+/// The client's bound on one read (`fetch::STALL_BOUND`) ends a stalled
+/// body with a read that times out: a failure a press may meet again, with
+/// no file left under either name.
+#[test]
+fn a_read_that_times_out_is_a_passing_failure_and_leaves_no_file() {
+    let fixture = Fixture::new("stalled");
+    let bytes = body(1000);
+    let signed = signed(&bytes);
+    let steps = vec![
+        Step::Bytes(bytes[..500].to_vec()),
+        Step::Fail(io::ErrorKind::TimedOut),
+    ];
+    let result = fixture.run(&wanted(NAME, &signed), vec![ok(Some(1000), steps)]);
+    let error = result.unwrap_err();
+    assert_eq!(error, DownloadError::Fetch(FailureKind::Timeout));
+    assert!(!error.refuses_file());
+    assert!(!fixture.part().exists());
+    assert!(!fixture.target().exists());
 }
 
 #[test]
@@ -636,6 +675,209 @@ fn a_rename_that_fails_removes_the_part() {
     assert_eq!(fixture.entries(), [NAME]);
 }
 
+/// A request that stops the download as it is asked, before the `.part`
+/// exists.
+struct StopOnOpen {
+    inner: Script,
+    stop: Stop,
+}
+
+impl GetBody for StopOnOpen {
+    fn open(&mut self, uri: &Uri, remaining: Duration) -> Result<Opened, FailureKind> {
+        self.stop.stop();
+        self.inner.open(uri, remaining)
+    }
+}
+
+/// The whole body, then `stop` called inside the read that returns `Ok(0)`:
+/// after it no flag is read before the rename or the removal, so only the
+/// lock at the step can keep it from being made.
+fn stopped_at_the_end(bytes: &[u8], stop: &Stop) -> Reply {
+    let stop = stop.clone();
+    let mut steps = chunks(bytes, 500);
+    steps.push(Step::Check(Box::new(move || stop.stop())));
+    ok(Some(length(bytes)), steps)
+}
+
+#[test]
+fn after_stop_nothing_is_created_renamed_or_removed() {
+    let bytes = body(1000);
+    let right = signed(&bytes);
+    let fixture = Fixture::new("stop-at-open");
+    let stop = Stop::new();
+    let mut get = StopOnOpen {
+        inner: fixture.script(vec![served(&bytes)]),
+        stop: stop.clone(),
+    };
+    let result = fixture.run_through(&wanted(NAME, &right), &mut get, &stop);
+    assert_eq!(result, Err(DownloadError::Stopped));
+    assert!(not_made(&fixture.dir));
+
+    let fixture = Fixture::new("stop-before-rename");
+    let stop = Stop::new();
+    let mut get = fixture.script(vec![stopped_at_the_end(&bytes, &stop)]);
+    let result = fixture.run_through(&wanted(NAME, &right), &mut get, &stop);
+    assert_eq!(result, Err(DownloadError::Stopped));
+    assert_eq!(fixture.entries(), [format!("{NAME}.part")]);
+
+    let mut other = bytes.clone();
+    other[0] ^= 1;
+    let wrong = signed(&other);
+    let fixture = Fixture::new("stop-before-removal");
+    let stop = Stop::new();
+    let mut get = fixture.script(vec![stopped_at_the_end(&bytes, &stop)]);
+    let result = fixture.run_through(&wanted(NAME, &wrong), &mut get, &stop);
+    assert_eq!(result, Err(DownloadError::Hash));
+    assert_eq!(fixture.entries(), [format!("{NAME}.part")]);
+}
+
+/// A body whose first read tells the test it was entered, then waits until
+/// the test lets it go and gives one byte.
+struct Held {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl Read for Held {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let _ = self.entered.send(());
+        let _ = self.release.recv();
+        buf[0] = 0;
+        Ok(1)
+    }
+}
+
+struct HeldGet(Option<Held>);
+
+impl GetBody for HeldGet {
+    fn open(&mut self, _uri: &Uri, _remaining: Duration) -> Result<Opened, FailureKind> {
+        Ok(Opened {
+            status: 200,
+            location: None,
+            length: Some(1000),
+            body: Box::new(self.0.take().expect("one request")),
+        })
+    }
+}
+
+#[test]
+fn stop_returns_while_a_read_is_blocked() {
+    let fixture = Fixture::new("stop-blocked");
+    let bytes = body(1000);
+    let right = signed(&bytes);
+    let (entered, was_entered) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let stop = Stop::new();
+    let (dir, job_stop, start) = (fixture.dir.clone(), stop.clone(), fixture.start);
+    let job = std::thread::spawn(move || {
+        let mut get = HeldGet(Some(Held {
+            entered,
+            release: released,
+        }));
+        let wanted = wanted(NAME, &right);
+        download(
+            &dir,
+            &wanted,
+            &mut get,
+            start + BUDGET,
+            &|| start,
+            &job_stop,
+        )
+    });
+    was_entered.recv().unwrap();
+    stop.stop();
+    release.send(()).unwrap();
+    assert_eq!(job.join().unwrap(), Err(DownloadError::Stopped));
+    assert_eq!(fixture.entries(), [format!("{NAME}.part")]);
+}
+
+#[test]
+fn a_stopped_download_ends_as_stopped() {
+    let fixture = Fixture::new("stopped-first");
+    let bytes = body(10);
+    let right = signed(&bytes);
+    let stop = Stop::new();
+    stop.stop();
+    let mut get = fixture.script(vec![served(&bytes)]);
+    let result = fixture.run_through(&wanted(NAME, &right), &mut get, &stop);
+    assert_eq!(result, Err(DownloadError::Stopped));
+    assert!(fixture.asked().is_empty());
+    assert!(not_made(&fixture.dir));
+}
+
+#[test]
+fn a_download_that_was_not_stopped_behaves_as_before() {
+    let fixture = Fixture::new("not-stopped");
+    let bytes = body(1000);
+    let right = signed(&bytes);
+    let mut get = fixture.script(vec![served(&bytes)]);
+    let result = fixture.run_through(&wanted(NAME, &right), &mut get, &Stop::new());
+    assert_eq!(result, Ok(fixture.target()));
+    assert_eq!(fixture.entries(), [NAME]);
+}
+
+/// The found version's file is what is asked for: the release address of
+/// its version and name, with the whole deadline; its size and hash are
+/// the ones checked.
+#[test]
+fn the_signed_name_size_and_hash_are_what_is_asked_for() {
+    let version = Version::parse("0.3.0").unwrap();
+    let file = update_file(&Found::scripted(version, true)).unwrap();
+    assert_eq!(file.version, version);
+    assert_eq!(file.name, "Garim-0.3.0-macos-arm64.zip");
+    assert_eq!(
+        (file.size, file.sha256.as_str()),
+        (7, "0".repeat(64).as_str())
+    );
+    assert!(update_file(&Found::scripted(version, false)).is_none());
+    let fixture = Fixture::new("update-file");
+    let mut get = fixture.script(vec![served(&body(7))]);
+    let clock = Rc::clone(&fixture.clock);
+    let result = download_update(
+        &fixture.dir,
+        &file,
+        &mut get,
+        &move || clock.get(),
+        &Stop::new(),
+    );
+    assert_eq!(result, Err(DownloadError::Hash));
+    assert_eq!(
+        fixture.asked(),
+        [(
+            "https://github.com/ndotcom/garim/releases/download/v0.3.0/Garim-0.3.0-macos-arm64.zip"
+                .to_owned(),
+            DOWNLOAD_DEADLINE
+        )]
+    );
+}
+
+/// The body of `impl <name> for Fetch` in `fetch.rs`, from its line to the
+/// first line that closes it, read by lines from normalised text.
+fn fetch_impl(name: &str) -> Vec<String> {
+    let text = include_str!("../fetch.rs").replace("\r\n", "\n");
+    let head = format!("impl {name} for Fetch {{");
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.iter().position(|line| *line == head).unwrap();
+    lines[start..]
+        .iter()
+        .take_while(|line| **line != "}")
+        .map(|line| (*line).to_owned())
+        .collect()
+}
+
+#[test]
+fn the_deadline_and_the_stall_bound_are_what_the_plan_names() {
+    assert_eq!(DOWNLOAD_DEADLINE, Duration::from_secs(20 * 60));
+    assert_eq!(crate::updater::fetch::STALL_BOUND, Duration::from_secs(60));
+    let per_read = ".timeout_per_read(Some(STALL_BOUND))";
+    let sets = |name| fetch_impl(name).iter().any(|line| line.contains(per_read));
+    assert!(sets("GetBody"));
+    assert!(!sets("Get"));
+    // The same reading of a CRLF checkout.
+    let crlf = "impl Get for Fetch {\r\n    x\r\n}\r\n".replace("\r\n", "\n");
+    assert_eq!(crlf.lines().next(), Some("impl Get for Fetch {"));
+}
+
 /// Nothing in the product calls the download, its seam, or the install's
 /// conditions and reads yet: they are built and tested ahead of the
 /// update's install, and until that install calls them, a caller that
@@ -649,11 +891,16 @@ fn a_rename_that_fails_removes_the_part() {
 /// The sweep of the update directory is called at a start
 /// through `clear_update_leftovers`, defined there too; that one call is
 /// pinned by `the_leftovers_are_cleared_from_one_place`. What 버전 shows
-/// of a found version reaches the conditions only through the re-export of
-/// `Host`, `Place` and `shown` in `updater/mod.rs`, and the place only
-/// through `platform::place_of_this_copy`; the scan still guards the
-/// download, the unpack, the bundle check, the swap, the launch, `Install`
-/// and `standing`.
+/// of a found version reaches the conditions only through the re-exports
+/// of `updater/mod.rs` (`SEAM_LINES`), the place only through
+/// `platform::place_of_this_copy`, and a press reaches the download only
+/// through `download_update`, `update_file`, `Stop`, `UpdateFile` and
+/// `DownloadError`, re-exported there, and the client's maker
+/// `make_get_body`; so `GetBody` and `DownloadError` are not guarded
+/// names. The scan guards the library's own parts
+/// (`download::`, `Wanted`, `Opened`, the private directory's makers), the
+/// conditions' paths and `standing`, the place's parts, the unpack, the
+/// bundle check, the swap, the launch and `Install`.
 #[test]
 fn nothing_in_the_product_calls_the_updates_install_parts() {
     let files = product_files();
@@ -683,8 +930,8 @@ const CLEAR_ENTRY: &str = concat!("clear_update_", "leftovers");
 #[test]
 fn the_leftovers_are_cleared_from_one_place() {
     let expected = [
-        format!("main.rs: garim_app::platform::{CLEAR_ENTRY}();"),
-        format!("platform/mod.rs: pub fn {CLEAR_ENTRY}() {{"),
+        format!("main.rs: let sweep = garim_app::platform::{CLEAR_ENTRY}();"),
+        format!("platform/mod.rs: pub fn {CLEAR_ENTRY}() -> SweepHandle {{"),
     ];
     let mut files = product_files();
     assert_eq!(leftover_clearers(&files), expected);
@@ -788,10 +1035,16 @@ fn the_scan_sees_a_caller() {
         "fn x() {}\n#[cfg(test)]\nmod tests {\n    use crate::updater::download::Wanted;\n}\n";
     let open =
         "    fn open(&mut self, uri: &Uri, remaining: Duration) -> Result<Opened, FailureKind>;";
+    // An allowed re-export that grows by one guarded name is caught: the
+    // allowances are matched whole.
+    let widened = "pub(crate) use download::{DownloadError, Stop, UpdateFile, Wanted, download_update, update_file};";
     let seam = format!(
         "mod fetch;\nmod download;\n\
          pub(crate) use manifest::is_file_name as is_update_file_name;\n\
          pub(crate) use conditions::{{Host, Place, shown as state_shown}};\n\
+         pub(crate) use conditions::{{Extension, Fetched, RunFacts, extension_decides}};\n\
+         pub(crate) use download::{{DownloadError, Stop, UpdateFile, download_update, update_file}};\n\
+         {widened}\n\
          pub(crate) trait GetBody {{\n{open}\n}}\n\
          pub(crate) struct Opened {{\n    pub(crate) body: Box<dyn io::Read>,\n}}\n\
          fn after() -> Opened {{}}\n\
@@ -996,6 +1249,7 @@ fn the_scan_sees_a_caller() {
             "start.rs: let unmoved = Unmoved::NoRoom;".to_owned(),
             "start.rs: let error = UnpackError::Tool;".to_owned(),
             format!("window/crlf.rs: {caught}"),
+            format!("updater/mod.rs: {widened}"),
             "updater/mod.rs: fn after() -> Opened {}".to_owned(),
             "updater/mod.rs: let opened = fetch.open(&uri, left)?;".to_owned(),
             format!("updater/other.rs: {}", open.trim()),
@@ -1032,9 +1286,8 @@ fn rust_files(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
 /// `tests.rs`, the libraries' own nine files, comment lines, lines that
 /// only define a name (`calling_lines`), and the rest of a file from a
 /// line `#[cfg(test)]` followed by `mod tests {`. In `updater/mod.rs` the
-/// declarations are allowed: the line `mod download;`, the re-export of
-/// the signed name's rule as `is_update_file_name`, the re-export of
-/// `Host`, `Place` and `shown` from `conditions`, and the blocks of
+/// declarations are allowed: the line `mod download;`, the re-exports of
+/// `SEAM_LINES`, each matched whole, and the blocks of
 /// `trait GetBody` and `struct Opened` to their closing `}`. In
 /// `platform/coreml_cache.rs` a line's calls of `super::make_private_dir(`
 /// and `super::update_dir::remove_tree(` are allowed and nothing else of
@@ -1079,6 +1332,16 @@ fn callers(files: &[(String, String)]) -> Vec<String> {
     found
 }
 
+/// The re-exports of `updater/mod.rs` the scan allows, each matched whole:
+/// what 버전 shows reaches the conditions through these names only, and
+/// the window's download reaches the library through the second's.
+const SEAM_LINES: [&str; 4] = [
+    "pub(crate) use manifest::is_file_name as is_update_file_name;",
+    "pub(crate) use conditions::{Host, Place, shown as state_shown};",
+    "pub(crate) use conditions::{Extension, Fetched, RunFacts, extension_decides};",
+    "pub(crate) use download::{DownloadError, Stop, UpdateFile, download_update, update_file};",
+];
+
 /// The trimmed lines of one file's `text` that name the library; `seam`
 /// allows the declarations of `updater/mod.rs`. In a file of the updater
 /// (`updater`), where a `Fetch` is in reach, a call `.open(` is one too:
@@ -1098,14 +1361,12 @@ fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
     // before `::`, never alone: the system's `isWritableFileAtPath` holds
     // it. The crate's own `install` module (ADR-0019) is why the sequence
     // is matched as `updater::install`, not `install::`.
-    const NAMES: [&str; 52] = [
+    const NAMES: [&str; 50] = [
         "download::",
-        "GetBody",
         "Opened",
         "make_private_dir",
         "create_private_file",
         "check_private_dir",
-        "DownloadError",
         "Wanted",
         "conditions::",
         "standing(",
@@ -1175,11 +1436,7 @@ fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
             in_block = true;
             continue;
         }
-        if seam
-            && (trimmed.contains("mod download;")
-                || trimmed == "pub(crate) use manifest::is_file_name as is_update_file_name;"
-                || trimmed == "pub(crate) use conditions::{Host, Place, shown as state_shown};")
-        {
+        if seam && (trimmed.contains("mod download;") || SEAM_LINES.contains(&trimmed)) {
             continue;
         }
         let opens = updater && trimmed.contains(".open(");
@@ -1209,9 +1466,17 @@ fn wrong_file_is_true_for_length_too_long_and_hash_only() {
         (E::Directory, false),
         (E::Wanted, false),
         (E::File, false),
+        (E::Stopped, false),
     ];
     for (error, wrong) in all {
         assert_eq!(error.wrong_file(), wrong, "{error:?}");
+        // A caller's bug is refused too: the signed values will not change
+        // in this run.
+        assert_eq!(
+            error.refuses_file(),
+            wrong || error == E::Wanted,
+            "{error:?}"
+        );
     }
 }
 

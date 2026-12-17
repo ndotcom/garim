@@ -1741,7 +1741,7 @@ mod tests {
     /// The Korean `about.ftl` messages that are not the maintainer's own text:
     /// the update check's and the install's (ADR-0026's and ADR-0029's draft
     /// wording) and the licences row's name and sentence.
-    const KO_ABOUT_DRAFTS: [&str; 28] = [
+    const KO_ABOUT_DRAFTS: [&str; 29] = [
         "about-update-check",
         "about-update-sentence",
         "about-update-sentence-automatic",
@@ -1767,6 +1767,7 @@ mod tests {
         "about-install-failed-again",
         "about-install-failed-by-hand",
         "about-install-fetch-failed-again",
+        "about-install-fetch-failed-press",
         "about-install-fetch-failed-by-hand",
         "about-licences",
         "about-licences-note",
@@ -1832,6 +1833,10 @@ mod tests {
             (
                 "about-install-fetch-failed-again",
                 "새 버전을 받지 못했어요: 0.2.0. 나중에 가림이 다시 시도해요.",
+            ),
+            (
+                "about-install-fetch-failed-press",
+                "새 버전을 받지 못했어요: 0.2.0. 지금 설치를 누르면 다시 받아요.",
             ),
             (
                 "about-install-fetch-failed-by-hand",

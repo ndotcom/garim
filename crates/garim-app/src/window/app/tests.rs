@@ -10,6 +10,7 @@ use super::*;
 use crate::i18n::{LanguageChoice, Locale};
 use crate::keeper::{LoopSignals, PASS_LEASE, Started, TICK, Timing};
 use crate::pipeline::{self, Detect, Limits, Pipeline};
+use crate::platform::SweepState;
 use crate::settings::FaceLost;
 use crate::theme::contrast::ratio;
 use crate::updater::{FailureKind, InstallNotHere, InstallRetry, SelfOff, SelfVerdict, Version};
@@ -943,6 +944,7 @@ fn the_window_installs_the_theme_its_parts_carry() {
             event_loop_hook: None,
             silent_successor: false,
             update_start: None,
+            sweep: SweepHandle::ended(SweepState::Clean),
         };
         let ctx = egui::Context::default();
         install_theme(&ctx, &parts);
@@ -24069,7 +24071,7 @@ fn install_table(state: InstallShown, note: UpdateNote) -> (&'static str, Option
             ("about-install-failed-by-hand", None, true)
         }
         InstallShown::FetchFailed(InstallRetry::Again, _) => {
-            ("about-install-fetch-failed-again", None, true)
+            ("about-install-fetch-failed-press", Some(true), true)
         }
         InstallShown::FetchFailed(InstallRetry::ByHand, _) => {
             ("about-install-fetch-failed-by-hand", None, true)
@@ -24417,7 +24419,7 @@ fn the_automatic_messages_are_used_only_under_the_automatic_note() {
     }
 }
 
-/// Each of the sixteen lines names its version once, directly after ": ",
+/// Each of the seventeen lines names its version once, directly after ": ",
 /// in English and Korean, so no particle follows the number.
 #[test]
 fn every_state_names_its_version_after_a_colon() {
@@ -26002,4 +26004,841 @@ fn a_missing_file_is_not_logged_where_updates_are_not_offered() {
         });
         assert_eq!(missing_file_lines(&text), 0, "{host:?}: {text}");
     }
+}
+
+// A press of 지금 설치 downloads the found version's file (ADR-0029), up to
+// "ready"; a restart and the exit stop it; 버전 reads the extension again
+// while it decides what is shown.
+
+thread_local! {
+    /// How many times this test's app started a download's thread.
+    static DOWNLOAD_SPAWNS: Cell<usize> = const { Cell::new(0) };
+    /// The download job a held spawn kept.
+    static HELD_DOWNLOAD: RefCell<Option<Box<dyn FnOnce() + Send>>> = RefCell::new(None);
+}
+
+fn take_download_spawns() -> usize {
+    DOWNLOAD_SPAWNS.with(|spawns| spawns.replace(0))
+}
+
+fn count_download_spawn() {
+    DOWNLOAD_SPAWNS.with(|spawns| spawns.set(spawns.get() + 1));
+}
+
+/// Runs the download's job on the calling thread, counted.
+fn download_inline(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    count_download_spawn();
+    job();
+    Ok(())
+}
+
+/// Keeps the download's job until [`run_held_download`], counted.
+fn download_held(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    count_download_spawn();
+    HELD_DOWNLOAD.with(|held| *held.borrow_mut() = Some(job));
+    Ok(())
+}
+
+fn run_held_download() {
+    let job = HELD_DOWNLOAD.with(|held| held.borrow_mut().take());
+    job.expect("a held download")();
+}
+
+/// A download's thread that cannot be started, counted.
+fn download_no_thread(_job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    count_download_spawn();
+    Err(io::Error::other("no thread"))
+}
+
+/// Runs the download's job on a thread [`join_readers`] waits for, counted.
+fn download_joinable(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    count_download_spawn();
+    joinable(job)
+}
+
+/// What the scripted server answers a download's request with.
+#[derive(Clone)]
+enum Answer {
+    /// A 200 with this body, its length declared.
+    Body(Vec<u8>),
+    /// The request fails before the headers.
+    Fail(FailureKind),
+}
+
+/// A request that answers with the rig's [`Answer`] and records the
+/// addresses asked.
+struct Served {
+    answer: Answer,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl crate::updater::GetBody for Served {
+    fn open(
+        &mut self,
+        uri: &crate::updater::BodyUri,
+        _remaining: Duration,
+    ) -> Result<crate::updater::Opened, FailureKind> {
+        self.asked.lock().expect("the list").push(uri.to_string());
+        match &self.answer {
+            Answer::Fail(kind) => Err(*kind),
+            Answer::Body(body) => Ok(crate::updater::Opened {
+                status: 200,
+                location: None,
+                length: Some(u64::try_from(body.len()).expect("a length")),
+                body: Box::new(io::Cursor::new(body.clone())),
+            }),
+        }
+    }
+}
+
+/// In Applications, on the bundle's volume, writable: every lasting
+/// condition holds.
+fn holds() -> Place {
+    Place {
+        in_applications: true,
+        same_volume: Some(true),
+        writable: true,
+    }
+}
+
+/// The body every signed rig file holds.
+const SERVED: &[u8] = b"garim!!";
+
+/// A find of `text` whose file is [`SERVED`], signed.
+fn signed_find(text: &str) -> crate::updater::Found {
+    crate::updater::Found::scripted_signed(Version::parse(text).expect("a version"), SERVED)
+}
+
+fn version_of(text: &str) -> Version {
+    Version::parse(text).expect("a version")
+}
+
+/// An app that follows the checks on a Mac offered updates, its check at
+/// start passed, its place holding, its sweep ended clean, the extension
+/// switched on (approved, listed, in place), and its download's seam
+/// scripted: a held spawn, the scratch's update directory, the rig's
+/// [`Answer`] (the signed body unless changed) and a clock that stands.
+struct DownloadRig {
+    ctx: egui::Context,
+    app: App,
+    script: ScriptedUpdates,
+    driver: FakeDriverSetup,
+    answer: Arc<Mutex<Answer>>,
+    asked: Arc<Mutex<Vec<String>>>,
+    dir: PathBuf,
+    _scratch: crate::instance::tests::Scratch,
+    start: Instant,
+}
+
+fn download_rig(name: &str) -> DownloadRig {
+    let (ctx, mut app, script) = following(Host::MacOffered, passed_verdict(), Some(holds()));
+    let driver = driver_on(&ctx, &mut app, DriverSetup::Approved, LISTED);
+    app.sweep = SweepHandle::ended(SweepState::Clean);
+    let scratch = crate::instance::tests::Scratch::new(&format!("window-download-{name}"));
+    fs::create_dir_all(scratch.dir()).expect("the scratch");
+    let dir = scratch.dir().join("cache").join("update");
+    let answer = Arc::new(Mutex::new(Answer::Body(SERVED.to_vec())));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let start = Instant::now();
+    let (served, recorded, at) = (Arc::clone(&answer), Arc::clone(&asked), dir.clone());
+    app.download_seam = DownloadSeam {
+        spawn: download_held,
+        dir: Arc::new(move || Some(at.clone())),
+        get: Arc::new(move || -> Box<dyn crate::updater::GetBody> {
+            Box::new(Served {
+                answer: served.lock().expect("the answer").clone(),
+                asked: Arc::clone(&recorded),
+            })
+        }),
+        now: Arc::new(move || start),
+    };
+    take_download_spawns();
+    DownloadRig {
+        ctx,
+        app,
+        script,
+        driver,
+        answer,
+        asked,
+        dir,
+        _scratch: scratch,
+        start,
+    }
+}
+
+impl DownloadRig {
+    /// `count` logic passes of a shown window.
+    fn passes(&mut self, count: usize) {
+        logic_shown(&self.ctx, &mut self.app, count);
+    }
+
+    /// The rig with `found` found and the passes that show it.
+    fn found(&mut self, found: crate::updater::Found) {
+        self.script.find(found);
+        self.passes(2);
+    }
+
+    /// A logic pass at `ms` after the rig's start, the window's visibility
+    /// and focus as given.
+    fn logic_at(&mut self, ms: u64, visible: Option<bool>, focused: Option<bool>) {
+        let at = self.start + Duration::from_millis(ms);
+        let app = &mut self.app;
+        let _ = self
+            .ctx
+            .run_logic(&input_focused(visible, false, focused, Vec::new()), |ctx| {
+                app.on_logic(ctx, at)
+            });
+    }
+
+    fn switch_off(&self) {
+        self.driver.set_in_place(false);
+        self.driver.set(DriverSetup::AwaitingApproval, UNLISTED);
+    }
+
+    fn switch_on(&self) {
+        self.driver.set(DriverSetup::Approved, LISTED);
+        self.driver.set_in_place(true);
+    }
+}
+
+/// A running download of `found`'s file, put in place by the test: its
+/// verdict's sender and its stop.
+fn planted_download(
+    app: &mut App,
+    found: &crate::updater::Found,
+) -> (mpsc::Sender<Result<PathBuf, DownloadError>>, Stop) {
+    let file = crate::updater::update_file(found).expect("a file");
+    let (sender, verdict) = mpsc::channel();
+    let stop = Stop::new();
+    app.download = Download::Running {
+        file,
+        verdict,
+        stop: stop.clone(),
+    };
+    (sender, stop)
+}
+
+#[test]
+fn a_press_under_an_offer_starts_one_download_and_shows_downloading_in_that_pass() {
+    let mut rig = download_rig("press");
+    rig.found(signed_find("0.2.0"));
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+    rig.app.ask_install();
+    assert_eq!(take_download_spawns(), 1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Downloading(version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn a_second_press_in_the_same_pass_or_while_downloading_starts_nothing() {
+    let mut rig = download_rig("second-press");
+    rig.found(signed_find("0.2.0"));
+    rig.app.ask_install();
+    rig.app.ask_install();
+    rig.passes(2);
+    rig.app.ask_install();
+    assert_eq!(take_download_spawns(), 1);
+    assert_eq!(rig.app.install_presses, 3);
+}
+
+#[test]
+fn a_press_after_a_passing_failure_fetches_again() {
+    let mut rig = download_rig("again");
+    rig.app.download_seam.spawn = download_inline;
+    *rig.answer.lock().expect("the answer") = Answer::Fail(FailureKind::Timeout);
+    rig.found(signed_find("0.2.0"));
+    rig.app.ask_install();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::FetchFailed(InstallRetry::Again, version_of("0.2.0"))
+    );
+    *rig.answer.lock().expect("the answer") = Answer::Body(SERVED.to_vec());
+    rig.app.ask_install();
+    rig.passes(1);
+    assert_eq!(take_download_spawns(), 2);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn a_file_system_refusal_may_be_pressed_again() {
+    let mut rig = download_rig("no-dir");
+    rig.app.download_seam.spawn = download_inline;
+    rig.app.download_seam.dir = Arc::new(|| None);
+    rig.found(signed_find("0.2.0"));
+    rig.app.ask_install();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::FetchFailed(InstallRetry::Again, version_of("0.2.0"))
+    );
+    rig.app.ask_install();
+    assert_eq!(take_download_spawns(), 2);
+}
+
+#[test]
+fn a_press_on_ready_is_only_counted() {
+    let mut rig = download_rig("ready-press");
+    rig.app.download_seam.spawn = download_inline;
+    rig.found(signed_find("0.2.0"));
+    rig.app.ask_install();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+    let presses = rig.app.install_presses;
+    rig.app.ask_install();
+    rig.passes(1);
+    assert_eq!(rig.app.install_presses, presses + 1);
+    assert_eq!(take_download_spawns(), 1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn a_press_while_a_restart_is_launching_starts_nothing() {
+    let mut rig = download_rig("launching");
+    rig.found(signed_find("0.2.0"));
+    rig.app.attempt = Attempt::Launching;
+    rig.app.ask_install();
+    assert_eq!(take_download_spawns(), 0);
+    assert!(matches!(rig.app.download, Download::None));
+}
+
+#[test]
+fn a_press_on_a_scripted_install_state_starts_nothing() {
+    let mut rig = download_rig("planted");
+    rig.found(signed_find("0.2.0"));
+    rig.app.install_follows = false;
+    rig.app
+        .set_install_shown(InstallShown::Offered(version_of("0.2.0")));
+    rig.app.ask_install();
+    assert_eq!(take_download_spawns(), 0);
+    assert!(rig.asked.lock().expect("the list").is_empty());
+}
+
+#[test]
+fn a_finished_download_is_ready_and_wakes_a_hidden_window() {
+    let mut rig = download_rig("ready");
+    rig.app.download_seam.spawn = download_joinable;
+    rig.found(signed_find("0.2.0"));
+    // After the place's read, whose job wakes the same window.
+    let (wake, woken) = counting_wake();
+    rig.app.pick_wake = wake;
+    rig.app.ask_install();
+    assert!(!join_readers(), "the download does not panic");
+    assert_eq!(woken.load(Ordering::SeqCst), 1);
+    logic(&rig.ctx, &mut rig.app, Some(false), false);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+    let name = "Garim-0.2.0-macos-arm64.zip";
+    match &rig.app.download {
+        Download::Ready { path, .. } => assert_eq!(*path, rig.dir.join(name)),
+        _ => panic!("not ready"),
+    }
+    assert_eq!(fs::read(rig.dir.join(name)).expect("the file"), SERVED);
+}
+
+/// The release address of the found version and its signed name.
+#[test]
+fn the_window_asks_for_the_found_versions_signed_file() {
+    let mut rig = download_rig("address");
+    rig.app.download_seam.spawn = download_inline;
+    rig.found(signed_find("0.2.0"));
+    rig.app.ask_install();
+    assert_eq!(
+        *rig.asked.lock().expect("the list"),
+        ["https://github.com/ndotcom/garim/releases/download/v0.2.0/Garim-0.2.0-macos-arm64.zip"]
+    );
+}
+
+#[test]
+fn a_wrong_file_is_by_hand_and_that_file_is_never_fetched_again_in_this_run() {
+    let mut rig = download_rig("wrong");
+    rig.app.download_seam.spawn = download_inline;
+    // The scripted find signs seven zero-hash bytes: the served file's hash differs.
+    rig.found(found("0.2.0", true));
+    rig.app.ask_install();
+    rig.passes(1);
+    let by_hand = InstallShown::FetchFailed(InstallRetry::ByHand, version_of("0.2.0"));
+    assert_eq!(rig.app.install_shown, by_hand);
+    rig.app.ask_install();
+    rig.script.up_to_date();
+    rig.passes(1);
+    rig.found(found("0.2.0", true));
+    assert_eq!(rig.app.install_shown, by_hand);
+    rig.app.ask_install();
+    assert_eq!(take_download_spawns(), 1);
+}
+
+#[test]
+fn the_same_version_signed_with_another_hash_is_offered_afresh() {
+    let mut rig = download_rig("resigned");
+    rig.app.download_seam.spawn = download_inline;
+    rig.found(found("0.2.0", true));
+    rig.app.ask_install();
+    rig.passes(1);
+    rig.found(signed_find("0.2.0"));
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn a_failed_spawn_is_a_passing_failure() {
+    let mut rig = download_rig("no-thread");
+    rig.app.download_seam.spawn = download_no_thread;
+    rig.found(signed_find("0.2.0"));
+    rig.app.ask_install();
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::FetchFailed(InstallRetry::Again, version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn a_download_thread_that_ends_without_a_verdict_is_a_passing_failure() {
+    let mut rig = download_rig("panics");
+    rig.app.download_seam.spawn = download_joinable;
+    rig.app.download_seam.get = Arc::new(|| panic!("the client panics"));
+    rig.found(signed_find("0.2.0"));
+    rig.app.ask_install();
+    assert!(join_readers(), "the download panicked");
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::FetchFailed(InstallRetry::Again, version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn a_failure_is_logged_by_kind_without_a_path() {
+    let mut rig = download_rig("logged");
+    rig.app.download_seam.spawn = download_inline;
+    rig.found(found("0.2.0", true));
+    let text = traced(|| {
+        rig.app.ask_install();
+        rig.passes(1);
+    });
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("the update's download failed"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines[0].contains("Hash"), "{text}");
+    let dir = rig.dir.to_string_lossy();
+    assert!(!lines[0].contains(dir.as_ref()), "{text}");
+    assert!(!lines[0].contains("garim-instance-test"), "{text}");
+}
+
+#[test]
+fn the_restart_stops_the_download_before_it_releases_the_lock() {
+    let mut rig = restarting();
+    let (_sender, stop) = planted_download(&mut rig.app, &signed_find("0.2.0"));
+    let stopped_at_release = Rc::new(Cell::new(false));
+    let (seen, probe_stop) = (Rc::clone(&stopped_at_release), stop.clone());
+    *rig.script.on_release.borrow_mut() = Some(Box::new(move || {
+        seen.set(probe_stop.stopped());
+    }));
+    for ms in (0..12_000).step_by(500) {
+        rig.drawn(ms);
+    }
+    assert_eq!(rig.script.releases(), 1);
+    assert!(stopped_at_release.get());
+    assert!(rig.app.download_stopped);
+}
+
+#[test]
+fn the_exit_stops_the_download() {
+    let mut app = app(System::Macos);
+    let (_sender, stop) = planted_download(&mut app, &signed_find("0.2.0"));
+    eframe::App::on_exit(&mut app, None);
+    assert!(stop.stopped());
+}
+
+/// Whether, in `source` with every space removed, `on_exit` stops the
+/// download before it tells the keeper to quit and waits for it.
+fn exit_stops_before_the_quit(source: &str) -> bool {
+    let code: String = code_above_the_test_module(&source.replace("\r\n", "\n"))
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let Some(start) = code.find("fnon_exit(") else {
+        return false;
+    };
+    let body = &code[start..];
+    let stop = body.find("self.stop_download();");
+    let quit = body.find("quit_and_wait(");
+    stop.is_some() && quit.is_some() && stop < quit
+}
+
+/// The exit's stop comes before the keeper's quit and its wait, which can
+/// take the whole exit bound: in both line endings; a copy with the two
+/// swapped is refused.
+#[test]
+fn the_exit_stops_the_download_before_the_keeper_quits() {
+    let source = include_str!("../app.rs").replace("\r\n", "\n");
+    for text in [source.clone(), source.replace('\n', "\r\n")] {
+        assert!(exit_stops_before_the_quit(&text));
+    }
+    let planted = source
+        .replacen("        self.stop_download();\n        self.saved.flush();", "        self.saved.flush();", 1)
+        .replacen(
+            "match self.keeper.quit_and_wait(self.exit_wait) {",
+            "match self.keeper.quit_and_wait(self.exit_wait) {\n            _ if { self.stop_download(); false } => {}",
+            1,
+        );
+    assert_ne!(planted, source);
+    assert!(!exit_stops_before_the_quit(&planted));
+}
+
+#[test]
+fn a_verdict_reported_before_the_stop_is_kept() {
+    let find = signed_find("0.2.0");
+    let mut app = app(System::Macos);
+    let (sender, _stop) = planted_download(&mut app, &find);
+    sender.send(Ok(PathBuf::from("ready.zip"))).expect("sent");
+    app.stop_download();
+    assert!(matches!(app.download, Download::Ready { .. }));
+    assert!(!app.download_stopped);
+    let (sender, _stop) = planted_download(&mut app, &find);
+    sender.send(Err(DownloadError::Hash)).expect("sent");
+    app.stop_download();
+    assert!(matches!(app.download, Download::None));
+    assert_eq!(app.refused.len(), 1);
+    assert!(!app.download_stopped);
+}
+
+#[test]
+fn a_stopped_download_is_neither_refused_nor_passing() {
+    let mut app = app(System::Macos);
+    let (_sender, stop) = planted_download(&mut app, &signed_find("0.2.0"));
+    app.stop_download();
+    assert!(stop.stopped());
+    assert!(matches!(app.download, Download::None));
+    assert!(app.download_stopped);
+    assert!(app.refused.is_empty());
+}
+
+#[test]
+fn a_verdict_reported_after_the_pre_stop_read_is_ignored() {
+    let mut rig = download_rig("late-verdict");
+    rig.found(signed_find("0.2.0"));
+    let (sender, _stop) = planted_download(&mut rig.app, &signed_find("0.2.0"));
+    rig.app.stop_download();
+    assert!(sender.send(Ok(PathBuf::from("late.zip"))).is_err());
+    rig.passes(2);
+    assert_eq!(rig.app.install_shown, InstallShown::Nothing);
+}
+
+#[test]
+fn a_restart_with_no_download_running_bars_nothing() {
+    let mut rig = download_rig("no-download");
+    rig.found(signed_find("0.2.0"));
+    rig.app.stop_download();
+    assert!(!rig.app.download_stopped);
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn after_a_stop_and_a_failed_restart_nothing_is_offered_in_that_run() {
+    let mut rig = download_rig("stop-then-fail");
+    rig.found(signed_find("0.2.0"));
+    rig.app.ask_install();
+    rig.app.stop_download();
+    rig.passes(2);
+    assert_eq!(rig.app.install_shown, InstallShown::Nothing);
+    rig.app.ask_install();
+    assert_eq!(take_download_spawns(), 1);
+}
+
+#[test]
+fn a_stopped_verdict_without_a_stop_is_a_passing_failure() {
+    let mut app = app(System::Macos);
+    let (sender, _stop) = planted_download(&mut app, &signed_find("0.2.0"));
+    sender.send(Err(DownloadError::Stopped)).expect("sent");
+    app.pass_download();
+    assert!(matches!(app.download, Download::FailedPassing { .. }));
+    assert!(!app.download_stopped);
+}
+
+#[test]
+fn a_download_thread_gone_without_a_verdict_at_the_stop_is_stopped() {
+    let mut app = app(System::Macos);
+    let (sender, _stop) = planted_download(&mut app, &signed_find("0.2.0"));
+    drop(sender);
+    app.stop_download();
+    assert!(matches!(app.download, Download::None));
+    assert!(app.download_stopped);
+}
+
+#[test]
+fn a_download_that_ends_while_the_extension_is_unknown_shows_nothing_until_it_is_known() {
+    let mut rig = download_rig("unknown-end");
+    rig.found(signed_find("0.2.0"));
+    rig.app.ask_install();
+    rig.driver.set(DriverSetup::Unknown, LISTED);
+    run_held_download();
+    rig.passes(1);
+    assert_eq!(rig.app.install_shown, InstallShown::Nothing);
+    rig.switch_on();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+}
+
+/// The switch-off is read in the pass that shows the state: the offer goes
+/// in that pass.
+#[test]
+fn the_shown_state_uses_this_passes_driver_facts() {
+    let mut rig = download_rig("same-pass");
+    rig.found(signed_find("0.2.0"));
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+    rig.switch_off();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::NotHere(InstallNotHere::CameraOff, version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn an_offer_or_a_ready_button_goes_once_the_user_switched_the_extension_off() {
+    let mut rig = download_rig("off");
+    rig.app.download_seam.spawn = download_inline;
+    rig.found(signed_find("0.2.0"));
+    rig.switch_off();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::NotHere(InstallNotHere::CameraOff, version_of("0.2.0"))
+    );
+    rig.switch_on();
+    rig.passes(1);
+    rig.app.ask_install();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+    rig.switch_off();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::NotHere(InstallNotHere::CameraOff, version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn a_camera_off_line_goes_once_the_user_switched_the_extension_on() {
+    let mut rig = download_rig("on");
+    rig.switch_off();
+    rig.found(signed_find("0.2.0"));
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::NotHere(InstallNotHere::CameraOff, version_of("0.2.0"))
+    );
+    rig.switch_on();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn a_failed_read_shows_nothing_until_the_next_read_answers() {
+    let mut rig = download_rig("failed-read");
+    rig.found(signed_find("0.2.0"));
+    rig.driver.set(DriverSetup::Unknown, LISTED);
+    rig.passes(1);
+    assert_eq!(rig.app.install_shown, InstallShown::Nothing);
+    rig.switch_on();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+}
+
+/// One failed read leaves the driver's state as it was (the driver's
+/// rule), so the offer stays; an unreadable state shows nothing; the next
+/// read that answers ends it.
+#[test]
+fn one_failed_read_keeps_the_last_known_value_and_the_next_answer_ends_an_unreadable_state() {
+    let mut rig = download_rig("unreadable");
+    rig.found(signed_find("0.2.0"));
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+    rig.driver
+        .set(DriverSetup::Failed(SetupFailure::StateUnreadable), UNLISTED);
+    rig.passes(1);
+    assert_eq!(rig.app.install_shown, InstallShown::Nothing);
+    rig.switch_on();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn the_version_screen_reads_the_extension_again_when_first_drawn_and_every_period_while_visible() {
+    for case in ["offer", "camera off", "ready"] {
+        let mut rig = download_rig("reread");
+        rig.app.download_seam.spawn = download_inline;
+        rig.found(signed_find("0.2.0"));
+        match case {
+            "camera off" => rig.switch_off(),
+            "ready" => {
+                rig.app.ask_install();
+                rig.passes(1);
+            }
+            _ => {}
+        }
+        rig.app.screen = Screen::Version;
+        let base = rig.driver.refreshes();
+        rig.logic_at(0, Some(true), Some(false));
+        assert_eq!(rig.driver.refreshes(), base + 1, "{case}: at once");
+        rig.logic_at(1_000, Some(true), Some(false));
+        assert_eq!(
+            rig.driver.refreshes(),
+            base + 1,
+            "{case}: within the period"
+        );
+        rig.logic_at(5_000, Some(true), Some(false));
+        assert_eq!(rig.driver.refreshes(), base + 2, "{case}: one period on");
+    }
+}
+
+#[test]
+fn the_version_screen_asks_for_no_read_while_hidden_or_while_a_lasting_reason_is_shown() {
+    let mut rig = download_rig("no-reread");
+    rig.found(signed_find("0.2.0"));
+    rig.app.screen = Screen::Version;
+    rig.app.hidden = true;
+    let base = rig.driver.refreshes();
+    rig.logic_at(0, Some(false), None);
+    rig.logic_at(6_000, Some(false), None);
+    assert_eq!(rig.driver.refreshes(), base, "hidden");
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    let driver = driver_on(&ctx, &mut app, DriverSetup::Approved, LISTED);
+    app.sweep = SweepHandle::ended(SweepState::Clean);
+    script.find(signed_find("0.2.0"));
+    app.screen = Screen::Version;
+    logic_shown(&ctx, &mut app, 3);
+    assert_eq!(app.install_shown, cannot_change("0.2.0"));
+    assert_eq!(driver.refreshes(), 0, "a lasting reason");
+}
+
+#[test]
+fn a_window_hidden_to_the_tray_reads_nothing_and_a_minimised_one_reads_on() {
+    let mut rig = download_rig("minimised");
+    rig.found(signed_find("0.2.0"));
+    rig.app.screen = Screen::Version;
+    let base = rig.driver.refreshes();
+    rig.logic_at(0, Some(false), Some(false));
+    rig.logic_at(5_000, Some(false), Some(false));
+    assert_eq!(rig.driver.refreshes(), base + 2, "minimised");
+    rig.app.hidden = true;
+    rig.logic_at(10_000, Some(false), None);
+    rig.logic_at(15_000, Some(false), None);
+    assert_eq!(rig.driver.refreshes(), base + 2, "hidden to the tray");
+}
+
+/// The main screen's read under a held gate still waits one period before
+/// its first read.
+#[test]
+fn the_main_screens_reread_under_a_held_gate_is_unchanged() {
+    let mut rig = download_rig("held-gate");
+    rig.driver.set(DriverSetup::Unknown, UNLISTED);
+    rig.driver.set_may_open(false);
+    rig.app.screen = Screen::Main;
+    let base = rig.driver.refreshes();
+    rig.logic_at(0, Some(true), Some(true));
+    assert_eq!(rig.driver.refreshes(), base, "not at once");
+    rig.logic_at(5_000, Some(true), Some(true));
+    assert_eq!(rig.driver.refreshes(), base + 1, "one period on");
+}
+
+/// The window's product code never reads a ready file's path (the field's
+/// dead-code expectation would fail the lint if it did) and never names the
+/// install.
+#[test]
+fn nothing_reaches_the_install_from_a_ready_file() {
+    let source = include_str!("../app.rs").replace("\r\n", "\n");
+    let code = code_above_the_test_module(&source);
+    for name in [concat!("updater::", "install"), concat!("Install", "::new")] {
+        assert!(!code.contains(name), "{name}");
+    }
+    let lines: Vec<&str> = code.lines().map(str::trim).collect();
+    let path = lines
+        .iter()
+        .position(|line| *line == "path: PathBuf,")
+        .expect("the ready file's path");
+    let attribute = lines[path.saturating_sub(4)..path].join(" ");
+    assert!(
+        attribute.contains("expect(dead_code") && attribute.contains("not(test)"),
+        "{attribute}"
+    );
+}
+
+/// Every file the update directory holds is removed by the library's own
+/// clean-up or by the sweep, never by the window.
+#[test]
+fn nothing_in_the_window_removes_a_file_of_the_update_directory() {
+    let window = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/window");
+    let mut stack = vec![window];
+    let mut read = 0;
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).expect("the window's files") {
+            let path = entry.expect("an entry").path();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if path.is_dir() {
+                if name != "tests" {
+                    stack.push(path);
+                }
+            } else if name.ends_with(".rs") && name != "tests.rs" {
+                let source = fs::read_to_string(&path)
+                    .expect("a file")
+                    .replace("\r\n", "\n");
+                let code = code_above_the_test_module(&source);
+                for removal in ["remove_file", "remove_dir", "remove_tree"] {
+                    assert!(!code.contains(removal), "{}: {removal}", path.display());
+                }
+                read += 1;
+            }
+        }
+    }
+    assert!(read > 10, "{read}");
 }

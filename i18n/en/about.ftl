@@ -92,6 +92,8 @@ about-install-failed-by-hand = Could not install: { $version }. Please download 
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-fetch-failed-again = Could not download the new version: { $version }. Garim tries again later.
 # draft (ADR-0029): not yet confirmed by the maintainer
+about-install-fetch-failed-press = Could not download the new version: { $version }. Press Install now to try again.
+# draft (ADR-0029): not yet confirmed by the maintainer
 about-install-fetch-failed-by-hand = Could not download the new version: { $version }. Please download it from the releases page.
 
 # The licences row (ui-spec 7.1). Its value, the licence's SPDX id, comes
