@@ -13,6 +13,9 @@
 //! `notify` and `work` never wait on each other; `work` waits on a
 //! listening's queue only when that listening is dropped, and that queue
 //! never waits on `work`.
+//! The set-up driver relies on looks running one at a time on `work` and
+//! each being reported at its end: it counts two listed looks taken in
+//! after a read as proof that the second began after that read answered.
 //!
 //! Invariants: the count reads `Unknown` while Garim Camera is not
 //! followed (absent, not alive, before the first look, after a panic), so

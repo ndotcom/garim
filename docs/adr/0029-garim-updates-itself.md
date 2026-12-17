@@ -842,12 +842,16 @@ that is about to be signed is started once and seen to process a frame.
   No time and no version is written to the settings file, and no state
   file is added.
 - **R5, one clause changed.** An update start holds the starts of
-  readers "until this process lists the camera again or decides its one
-  restart", not "until its first verdict": the source's gate also
-  opens, with the old device still listed, when the request is
-  unanswered for 5 s, when the first answer is "needs approval", and at
-  the setup's 11 s clock exit. The roll-back start, its marker value,
-  and the test `a_rollback_start_that_is_blind_restarts_once_with_no_window`
+  readers until the driver says the listed camera is the one that
+  stays (`listed_stays`, ADR-0012), or decides its one restart, or its
+  bound passes; not "until its first verdict". [Changed 2026-12-17:
+  until then the clause read "until this process lists the camera
+  again or decides its one restart"; a listing alone can be the old
+  device still listed while the replacement has not happened. The
+  hold itself is built with slice G9c1; until then this clause states
+  what that slice will do.] The
+  roll-back start, its marker value, and the test
+  `a_rollback_start_that_is_blind_restarts_once_with_no_window`
   go with the roll-back.
 - **R6, replaced. The hand-over.** When the check in place has passed,
   the old process releases the instance lock, launches
