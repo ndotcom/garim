@@ -1070,8 +1070,9 @@ mod tests {
     const KINDS: [MaskKind; 2] = [MaskKind::Dental, MaskKind::ThreePanel];
 
     /// How far the detector's nose point is moved up, in pixels, to leave
-    /// the mask on the 20 px face: measured on the shipped shape, the point
-    /// is uncovered from 14 px on, and 16 keeps it 1 px clear. The
+    /// the mask on the 20 px face: measured on the shipped shapes, the
+    /// point is uncovered from 14 px on under the dental mask and from 13
+    /// px on under the three-panel one, and 16 keeps it clear of both. The
     /// five-point error stays far under the start bound (0.17 of 0.283).
     const NOSE_OUT: [i32; 2] = [0, -16];
     /// The right mouth corner moved left (uncovered from 11 px on).
@@ -1297,14 +1298,11 @@ mod tests {
         }
     }
 
-    /// The frame of the telling face: the gate tests' 128x72 face (20 px
-    /// between the eyes) is too small for a point well inside one outline
-    /// and well outside the other (on its centre line the band one shape
-    /// covers and the other does not is 4 px tall above the nose, and
-    /// below the mouth it runs into the frame's edge), so the telling face
-    /// is four times that size in a frame four times as large: large
-    /// enough for 5 px to both outlines with a pixel to spare, so a
-    /// resampled outline that moves by a pixel keeps the premise.
+    /// The frame of the telling face, four times the gate tests' 128x72:
+    /// big enough that a nose point exists with at least 5 px to both
+    /// shapes' outlines. The one used lies beside the outer eye, where the
+    /// dental mask's side reaches higher than the three-panel one's;
+    /// measured margins at least 8 px (the search's cap) and 7 px.
     fn telling_size() -> FrameSize {
         FrameSize::new(512, 288).unwrap()
     }
@@ -1328,14 +1326,20 @@ mod tests {
 
     /// The gate tests against the kind it is asked with. The telling face
     /// is frontal, 80 px between the eyes, centred at (256, 120) in a
-    /// 512x288 frame; its detector's nose point (257, 128) moved to
-    /// (257, 80), 48 px up toward the eyes, lies under the dental mask and
-    /// outside the three-panel one. Margins, measured as the largest r for
-    /// which every offset of up to r px in x and y keeps the shape's
-    /// answer: 6 px to the dental outline, 7 px to the three-panel one;
-    /// 5 px is asserted. `mask_ready` alone answers ready to start for
-    /// that track, so only the shape differs. A gate that always reads
-    /// either shape fails one of the two answers.
+    /// 512x288 frame; its detector's nose point (257, 128) moved by
+    /// (58, -29) to (315, 99), beside the outer eye, lies under the dental
+    /// mask and outside the three-panel one. No real face has its nose
+    /// there: the test proves which shape the gate judged, not that such a
+    /// face occurs. The move is the shortest of those found by searching
+    /// the nose up to 96 px each way (and each mouth corner up to 48 px
+    /// down and outward) with the largest margins to both outlines.
+    /// Margins, measured as the largest r for which every offset of up to
+    /// r px in x and y keeps the shape's answer: at least 8 px to the
+    /// dental outline (the search's cap), 7 px to the three-panel one; 5
+    /// px is asserted. `mask_ready` alone answers ready to start for that
+    /// track (the five-point error 0.16 of 0.283), so only the shape
+    /// differs. A gate that always reads either shape fails one of the two
+    /// answers.
     #[test]
     fn the_gate_tests_against_the_frames_kind() {
         let spec = FaceSpec {
@@ -1349,7 +1353,7 @@ mod tests {
         let pose = garim_vision::face_pose(&points, telling_size()).unwrap();
         let nose = detector_points(&track)[0];
         assert_eq!(nose, [257.0, 128.0], "premise: the detector's nose");
-        let track = moved(&track, |f| &mut f.nose_tip, [0, -48]);
+        let track = moved(&track, |f| &mut f.nose_tip, [58, -29]);
         let telling = detector_points(&track)[0];
         assert_eq!(
             garim_vision::mask_ready(&track, &points, telling_size()),
