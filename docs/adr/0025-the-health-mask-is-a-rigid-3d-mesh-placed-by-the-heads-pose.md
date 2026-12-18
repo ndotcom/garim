@@ -216,3 +216,121 @@ Section 1 decided "A regular grid of 2,415 vertices and 4,624 triangles". The pr
 **The cords.** Their start points were computed from grid vertices the product's mesh no longer has; they are now computed from the kept surface's side edge and lie 0.25 cm behind the sheet (0.1 before): MEASURED at sixteen poses against the earlier mesh, which itself drew 1 to 11 cord pixels over the cloth at most poses: with 0.25 none is drawn over the cloth and every drawn cord touches the mask, which a test asserts at those sixteen poses. Of the four values tried, 0.25 is the smallest that meets both conditions at every pose: 0.10 drew more cord pixels over the cloth than the earlier mesh at two poses, 0.15 drew one over the cloth at one pose and left a one-pixel gap between a cord and the mask at one, and 0.20 left such a gap at two poses (the figures per value and pose are in `SOURCES.md`). A cord moves by at most 0.164 cm from its earlier line, at its start. At one pose (the head bowed 20 degrees) an upper cord that showed two pixels beside the mask is now hidden. This is the coordinator's decision from the measurement, not a choice the maintainer made: they were told of it on 2026-12-13 with the goldens (the start 0.25 cm behind the sheet, the cords moving by up to 1.64 mm (told to them as 1.65), the two pixels at one pose).
 
 **Measured on the earlier mesh and not again.** Section 4's and section 6's figures from the labelled sets (the refusals among looked-good and looked-bare frames, the held-out points) and the dental column of the amendment above: the labelled sets no longer exist, so those figures describe the 2,415-vertex mesh; the re-score above is what was measured for this one. The licence audit's comparison in section 1 (the mesh's vertices against the 24,800 of the adapted model considered) now reads 475 against 24,800.
+
+## Amendment, 2026-12-18: the second shape is seated higher
+
+Entered by the coordinator; the choices are the maintainer's; wording to
+be reviewed by them.
+
+**The request and the choices, in order.** The maintainer (2026-12-17),
+with two pictures: "두번째 3면 마스크가 좀 많이 아래로 내려간 것 같은
+모양새야. 올려줄 수 있겠어?" The coordinator measured candidates and put
+only a lengthened upper panel to them (+0.75 cm), which was built and,
+on its clip figures, stopped by them: "마스크를 올리라고 했지 마스크를
+위로 늘리라고는 안했어". Shown stills of the mask moved as a whole
+(+0.50, +0.75, +0.97 cm; ten scenes): "0.97이 나은 것 같아. 근데 윗면이
+늘어난 것 같은데 맞아? 늘어나지 않았으면 좋겠는데"; told that at +0.97
+the chin's tip shows by about half a centimetre on a frontal face: "응
+턱끝이 드러나도 괜찮아". Shown the plain move beside a variant whose
+upper panel keeps its length, with the recommendation for the variant:
+"전부 추천대로" (2026-12-18). Shown the 54-clip table below, the cords'
+loss and the options (go on; raise less; lengthen the lower panel; leave
+it): "새 모양으로 진행".
+
+**What changed.** In the generator the seat (`FRONT_Y`, `FRONT_Z`) moves
+from (−1.8, 7.9) to (−0.83, 7.92) and the upper panel's pattern height
+`UPPER_H` from 5.0 to 4.765; the mesh is regenerated (768 vertices, 1252
+triangles, the triangle table unchanged). The plain move alone left the
+draped upper panel 0.26 cm longer at the centre (4.475 against 4.212 on
+the generator's dense surface: the sheet is draped again at the new
+seat); 4.765 brings it back to 4.210. A rigid translation of the earlier
+mesh was checked and ruled out: it brings 4 to 16 chin and jaw landmarks
+through the lower panel at any of three depths. The panel's lean cannot
+be restored by a parameter and follows the seat (57.3° to the view axis
+against 64.2°).
+
+**The shape on the canonical face (cm; before → after).** Centre top
+1.366 → 2.120 (the first shape's 2.337). Lower edge against the chin's
+lowest point (landmark 152): 0.443 below → 0.527 ABOVE: the chin's tip
+shows; limit 3 (the inside of the lower panel showing under the chin)
+no longer holds and is retired. Gaps to the lower eyelids 1.858 / 2.109
+/ 2.318 → 1.085 / 1.317 / 1.448; to the inner eye corners 1.695 →
+0.939: decision G's sentence on the inner corners holds. Smallest nose
+clearance 0.227 → 0.291. Lower panel on the surface 3.621 → 2.855; its
+last strip, turned under the chin, stands steeper (it drops 0.73 cm in
+1.5 cm of depth against 2.4) and so shows as a rim along the lower edge
+in frontal pictures, where it was seen almost edge-on. Height on the
+face by limit 6's rule: 110.0 mm. Along +z the lower lip's points (17,
+14, 0) and chin points 175 and 199 are behind the mask; 152, 148 and 377
+are not. Of the ray check's four directions the landmarks that come
+through are 352, 123, 171 and 396; drawn at the frontal pose, 352 and
+123 are covered and 171 and 396 lie below the edge, outside the outline.
+
+**On 54 clips (one run, the same frames for all three columns; 17,608
+face-frames on which all three shapes pass the gate; F the first shape,
+S the second before, K after):**
+
+| | F | S | K |
+|---|---|---|---|
+| the trust test refuses (of 52,963 base keeps) | 0.07 % | 0.29 % | 0.12 % |
+| chin 152 / 148 / 377 uncovered | 56.8 / 58.8 / 52.8 % | 18.0 / 19.2 / 19.1 % | 58.0 / 71.9 / 72.9 % |
+| chin 175 uncovered | 25.1 % | 7.8 % | 25.9 % |
+| chin 199 uncovered | 6.8 % | 2.2 % | 7.5 % |
+| lower lip 17 / 14 uncovered (frames) | 0.03 / 0.02 % | 4 / 0 | 9 / 4 |
+| an eye corner (33, 133, 362, 263) under the mask | 15.9 % | 1.15 % | 6.97 % |
+| nose margin, 5th / 50th percentile (px) | 19.7 / 73.8 | 12.3 / 63.2 | 14.7 / 72.7 |
+| the nose tip uncovered | 0.00 % | 0.01 % | 0.00 % |
+| switches per masked minute (an earlier start/keep rule, not the product's hold) | 6.74 | 7.06 | 6.78 |
+
+Against the second shape before, K is worse on chin 175 and 199 in every
+subset, on the lower lip, on the eye corners (56.0 % against 13.1 % on
+the close clips; 52.5 % against 11.7 % with the chin raised) and, by
+under a tenth of a pixel in three subsets, on the cord's nearest
+approach to an eye corner; it is about the first shape's on the chin
+and the lip and well under it on the eye corners. All of this was shown
+to the maintainer before "새 모양으로 진행". The lip frames come from
+small faces (23 to 36 px between the eyes): at 1:1 they show chin skin;
+enlarged six times, at most a line one pixel wide under the edge. Four
+of them are one picture-in-picture inset at the frame's corner, which
+the pose model reads about 42° off its axis (the focal length of
+section 6's stated limit): with that inset moved to the frame's centre
+the same mask is drawn level and fuller, its lower edge about 2 px
+lower. The fit of the mask on small faces, long faces and such insets
+is deferred to a later version on the maintainer's word of 2026-12-18:
+"긴 얼굴, 작은 얼굴은 다음에 개선하는걸로 하자. 마스크 사이징 이슈는
+일단 이번 버전에서는 통과".
+
+**Limit 1, restated for this mesh, with the approvals.** Measured at
+1280 × 720 over a sweep (a frontal face from 9 to 16 cm in steps of 0.5
+cm; yaw ±10° and ±20° at 10 cm): at 10 cm 81 pixels inside the outline
+are partly covered, of them 35 bare, as two slivers of about 5 × 14 px
+where the side edge meets the upper panel; at 10.5 cm 4 are partly
+covered and none bare; elsewhere none. The fold pose of the earlier
+limit is closed; a lowered fold pose has one partly covered pixel. The
+maintainer, asked alone with the picture of the slivers: "10cm 틈은
+받아들일게"; asked alone about the four pixels at 10.5 cm: "응 받아들임"
+(both 2026-12-18). Both counts are pinned by a test over the sweep's
+nineteen poses. Not measured: a real face at that distance (no sample
+clip comes nearer than about twice it); pitch and roll at close range;
+other resolutions. The sentence limit 1 owed `privacy-invariants.md`
+since the shape became selectable is entered with this change.
+
+**The cords.** With the chin raised 20° the ear cords show only stubs at
+36.5 cm and lie wholly behind the mask at 16 cm (told to the maintainer
+on 2026-12-18 with the table); at no pose does a cord change a pixel the
+mask covers. Their floors are this mesh's counts.
+
+**Other limits.** 5 (the stretch) is not re-measured. 7's kind of pixel:
+84 over the recorded pose list (88 before).
+
+**The tests that tell the shapes apart** use nose points beside the
+outer eye, where the first shape's side reaches higher than the
+second's ((58, −29) on the 512 × 288 face: at least 8 px inside the
+first shape, 7 px outside the second): above the nose the two top edges
+are now 0.22 cm apart and no point tells them apart by 5 px. No real
+face has its nose there; the tests prove which shape the gate judged.
+
+**Hard calls.** The seat, the kept length, the chin's tip and the
+slivers are the maintainer's choices from pictures and figures, quoted
+above; no outside precedent is claimed for them. The guards' bounds
+follow the repository's rule (three quarters of the measured gap).
