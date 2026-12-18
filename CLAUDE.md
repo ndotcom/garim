@@ -16,9 +16,9 @@ open (the preview), and sleeps afterwards.
    (nose and mouth, and the chin down to the mask's lower edge, which may
    leave the chin's lower end uncovered; the eyes are left uncovered,
    though the mask's upper edge can cover the inner corners of the eyes,
-   more often at a raised chin; under the second mask shape a few pixels
-   inside the mask's outline can be bare at a face about 10 cm from the
-   camera, and on small faces the lower lip's lower points can lie
+   more often at a raised chin; under the second mask shape up to 35 pixels
+   inside the mask's outline can be bare at a face that fills far more
+   than the frame (the head 10 cm from the camera), and on small faces the lower lip's lower points can lie
    below the mask's edge: `privacy-invariants.md`), or a blur over its
    region, or the picture standing on a
    frame in which it was masked or blurred; a mask kept on a turned face

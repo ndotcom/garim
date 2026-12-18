@@ -16,8 +16,11 @@ that weakens one needs an ADR and explicit user approval.
   picture stands on a frame in which it was masked or blurred. Under
   the second mask shape, pixels inside the mask's outline can be left
   partly or wholly uncovered at a few poses, measured at the poses of a
-  sweep at 1280 × 720 (a frontal face from 9 to 16 cm from the camera in
-  steps of 0.5 cm, and turned 10 and 20 degrees either way at 10 cm):
+  sweep at 1280 × 720 with the test camera (the head model's origin
+  from 9 to 16 cm from the camera in steps of 0.5 cm, frontal, and
+  turned 10 and 20 degrees either way at 10 cm; at 10 cm the eyes are
+  about 6.5 cm from the camera and about 570 px apart: a face that
+  fills far more than the frame):
   at 10 cm up to 81 pixels are partly covered, of them 35 not covered
   at all, as two slivers where the mask's side edge meets its upper
   panel; at 10.5 cm four pixels are partly covered and none is bare; at
