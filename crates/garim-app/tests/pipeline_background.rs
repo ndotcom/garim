@@ -243,7 +243,7 @@ fn background_draws_no_matte_output_when_model_errors_or_times_out() {
 /// input back while a failure is unread and on the order of frames, so the
 /// frames after the fifth are stamped 1 ms apart and a late matte thread
 /// cannot be read as a hang. What stays possible: the three failing runs
-/// share one budget of frames 6 to [`LAST_RETRY_FRAME`] (399 steps), so a
+/// share one budget of frames 6 to [`LAST_RETRY_FRAME`], so a
 /// matte thread that lags by more than that in total still fails at the
 /// final panic.
 fn closed_after_three_retries(harness: &mut Harness, background: BackgroundEffect) -> u32 {
@@ -260,7 +260,7 @@ fn closed_after_three_retries(harness: &mut Harness, background: BackgroundEffec
     let mut running_after_a_failure = false;
     // The product counts a run as not answering by capture time, from the
     // later of the switch-on frame and the run's input frame. Frames 1 ms
-    // apart keep the whole span at most 800 ms, under the bound of 1 s
+    // apart keep the whole span at most 695 ms, under the bound of 1 s
     // (checked at `LAST_RETRY_FRAME`), so a matte thread that is late is
     // never read as a hang.
     for n in 6..=LAST_RETRY_FRAME {
@@ -282,27 +282,29 @@ fn closed_after_three_retries(harness: &mut Harness, background: BackgroundEffec
 }
 
 /// The last frame [`closed_after_three_retries`] steps while waiting for
-/// the close: its stamp, 900 ms, keeps the span from the switch-on frame
-/// at 800 ms, under [`HOLD_BOUND`]. It is not simply raised: past about
-/// 604 that span reaches the bound, and the callers go on at `next` × 100
-/// ms, a jump that must stay under [`PACED`]'s output limit of 60 s, which
-/// a last frame above about 610 breaks; both are asserted below.
-const LAST_RETRY_FRAME: u32 = 405;
+/// the close: its stamp, 795 ms, keeps the span from the switch-on frame
+/// at 695 ms, under [`HOLD_BOUND`]. It is not simply raised. The callers
+/// go on at `next` × 100 ms, a jump of 29 305 ms from here that must stay
+/// under both of [`PACED`]'s limits: its capture timeout of 30 s decides
+/// (a last frame above 307 breaks it), its output limit of 60 s would
+/// allow up to 610, and the product's bound up to 604. All are asserted
+/// below.
+const LAST_RETRY_FRAME: u32 = 300;
 
 /// The capture time of [`LAST_RETRY_FRAME`].
 const LAST_RETRY_FRAME_MS: u64 = retry_stamp(LAST_RETRY_FRAME);
 
+/// The jump in capture time from [`LAST_RETRY_FRAME`] to a caller's next
+/// frame, `LAST_RETRY_FRAME + 1`, stamped at 100 ms per frame number as
+/// [`step`] does.
+const CALLER_JUMP_MS: u64 = (LAST_RETRY_FRAME as u64 + 1) * 100 - LAST_RETRY_FRAME_MS;
+
 // The switch-on frame is frame 1, captured at 100 ms ([`step`]); a run is
 // counted as not answering once its age reaches the bound.
-const _: () =
-    assert!(Duration::from_millis(LAST_RETRY_FRAME_MS - 100).as_millis() < HOLD_BOUND.as_millis());
+const _: () = assert!(((LAST_RETRY_FRAME_MS - 100) as u128) < HOLD_BOUND.as_millis());
 
-// A caller's next frame, `LAST_RETRY_FRAME + 1`, is captured at 100 ms per
-// frame number ([`step`]); the jump to it stays under the output limit.
-const _: () = assert!(
-    Duration::from_millis((LAST_RETRY_FRAME as u64 + 1) * 100 - LAST_RETRY_FRAME_MS).as_millis()
-        < PACED.output_limit.as_millis()
-);
+const _: () = assert!((CALLER_JUMP_MS as u128) < PACED.capture_timeout.as_millis());
+const _: () = assert!((CALLER_JUMP_MS as u128) < PACED.output_limit.as_millis());
 
 /// The capture time of frame `n` from 6 on in [`closed_after_three_retries`]:
 /// 1 ms after the one before, frame 5 being at 500 ms as [`step`] stamps it.
