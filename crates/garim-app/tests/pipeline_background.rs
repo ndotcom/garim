@@ -22,7 +22,7 @@ mod support;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use garim_app::pipeline::{BackgroundState, InferenceState, Limits, Status};
+use garim_app::pipeline::{BackgroundState, HOLD_BOUND, InferenceState, Limits, Status};
 use garim_core::{CoverStyle, FaceLostSetting, PixelRect, PolicyOutput};
 use garim_render::{BackgroundEffect, Bgr};
 use garim_vcam::fake::Sent;
@@ -238,6 +238,14 @@ fn background_draws_no_matte_output_when_model_errors_or_times_out() {
 /// The limit: each step reads one status, which may be a frame old, so a
 /// lapse from running that lasted a single frame could go unseen. Every
 /// status read before the close is asserted running.
+///
+/// The proof does not rest on time but on the gate that holds the next
+/// input back while a failure is unread and on the order of frames, so the
+/// frames after the fifth are stamped 1 ms apart and a late matte thread
+/// cannot be read as a hang. What stays possible: the three failing runs
+/// share one budget of frames 6 to [`LAST_RETRY_FRAME`] (399 steps), so a
+/// matte thread that lags by more than that in total still fails at the
+/// final panic.
 fn closed_after_three_retries(harness: &mut Harness, background: BackgroundEffect) -> u32 {
     assert!(!is_neutral(&step(harness, 1)));
     harness.segmenter.wait_alive(1);
@@ -250,8 +258,13 @@ fn closed_after_three_retries(harness: &mut Harness, background: BackgroundEffec
     assert_eq!(harness.status_now().background, BackgroundState::Running);
     harness.segmenter.wait_frame(5);
     let mut running_after_a_failure = false;
-    for n in 6..46 {
-        let sent = step(harness, n);
+    // The product counts a run as not answering by capture time, from the
+    // later of the switch-on frame and the run's input frame. Frames 1 ms
+    // apart keep the whole span at most 800 ms, under the bound of 1 s
+    // (checked at `LAST_RETRY_FRAME`), so a matte thread that is late is
+    // never read as a hang.
+    for n in 6..=LAST_RETRY_FRAME {
+        let sent = step_at(harness, n, retry_stamp(n));
         assert!(!is_neutral(&sent), "{background:?} {n}");
         let (state, calls) = (harness.status_now().background, harness.segmenter.calls());
         if state == BackgroundState::CannotRun {
@@ -266,6 +279,35 @@ fn closed_after_three_retries(harness: &mut Harness, background: BackgroundEffec
         running_after_a_failure |= calls >= 5;
     }
     panic!("the background never read cannot run");
+}
+
+/// The last frame [`closed_after_three_retries`] steps while waiting for
+/// the close: its stamp, 900 ms, keeps the span from the switch-on frame
+/// at 800 ms, under [`HOLD_BOUND`]. It is not simply raised: past about
+/// 604 that span reaches the bound, and the callers go on at `next` × 100
+/// ms, a jump that must stay under [`PACED`]'s output limit of 60 s, which
+/// a last frame above about 610 breaks; both are asserted below.
+const LAST_RETRY_FRAME: u32 = 405;
+
+/// The capture time of [`LAST_RETRY_FRAME`].
+const LAST_RETRY_FRAME_MS: u64 = retry_stamp(LAST_RETRY_FRAME);
+
+// The switch-on frame is frame 1, captured at 100 ms ([`step`]); a run is
+// counted as not answering once its age reaches the bound.
+const _: () =
+    assert!(Duration::from_millis(LAST_RETRY_FRAME_MS - 100).as_millis() < HOLD_BOUND.as_millis());
+
+// A caller's next frame, `LAST_RETRY_FRAME + 1`, is captured at 100 ms per
+// frame number ([`step`]); the jump to it stays under the output limit.
+const _: () = assert!(
+    Duration::from_millis((LAST_RETRY_FRAME as u64 + 1) * 100 - LAST_RETRY_FRAME_MS).as_millis()
+        < PACED.output_limit.as_millis()
+);
+
+/// The capture time of frame `n` from 6 on in [`closed_after_three_retries`]:
+/// 1 ms after the one before, frame 5 being at 500 ms as [`step`] stamps it.
+const fn retry_stamp(n: u32) -> u64 {
+    500 + (n - 5) as u64
 }
 
 /// Under the plain effect the segmenter is never built nor run, and after
