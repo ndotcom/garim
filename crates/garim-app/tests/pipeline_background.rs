@@ -222,6 +222,22 @@ fn background_draws_no_matte_output_when_model_errors_or_times_out() {
 /// count tells which failures were read: runs 2 to 4 are calls 1 to 3, the
 /// failing runs calls 4, 5 and 6, and a fifth call means the first failure
 /// was read.
+///
+/// Why a step with five calls and a "running" status proves "running after
+/// a failure": the status read after a step is that frame's or the frame
+/// before's. A frame reads at most one failure, and no input is taken while
+/// a failure is unread, so the third failure is read at least two frames
+/// after the first. Hence at the step before the close the call count is at
+/// least five, and both statuses that can be read there belong to frames
+/// that had read the first failure; that read, asserted running, is the
+/// evidence. An earlier step may set the flag from a status one frame too
+/// old, which changes nothing. The flag itself can only fail if two failing
+/// runs happened inside one step, that is if a failure unread did not hold
+/// the next input back.
+///
+/// The limit: each step reads one status, which may be a frame old, so a
+/// lapse from running that lasted a single frame could go unseen. Every
+/// status read before the close is asserted running.
 fn closed_after_three_retries(harness: &mut Harness, background: BackgroundEffect) -> u32 {
     assert!(!is_neutral(&step(harness, 1)));
     harness.segmenter.wait_alive(1);
@@ -235,11 +251,6 @@ fn closed_after_three_retries(harness: &mut Harness, background: BackgroundEffec
     harness.segmenter.wait_frame(5);
     let mut running_after_a_failure = false;
     for n in 6..46 {
-        // Read before frame `n` is stepped: call 5 is taken only after a
-        // frame read the first failure, so it then was a frame before `n`,
-        // and frame `n`'s status, written after the frame is sent, cannot be
-        // older than that frame's.
-        let failure_read = harness.segmenter.calls() >= 5;
         let sent = step(harness, n);
         assert!(!is_neutral(&sent), "{background:?} {n}");
         let (state, calls) = (harness.status_now().background, harness.segmenter.calls());
@@ -252,7 +263,7 @@ fn closed_after_three_retries(harness: &mut Harness, background: BackgroundEffec
             return n + 1;
         }
         assert_eq!(state, BackgroundState::Running, "{background:?} {n}");
-        running_after_a_failure |= failure_read;
+        running_after_a_failure |= calls >= 5;
     }
     panic!("the background never read cannot run");
 }
