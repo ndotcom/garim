@@ -327,10 +327,21 @@ clip comes nearer than about twice it); pitch and roll at close range;
 other resolutions. The sentence limit 1 owed `privacy-invariants.md`
 since the shape became selectable is entered with this change.
 
+**The lower lip on small faces.** On faces of about 23 to 36 px between
+the eyes the lower lip's lower points (17, and less often 14) can lie
+below the mask's edge: 9 and 4 frames of 17,608 on the 54 clips (the
+first shape: about 5 and 4). At the picture's own size the lip is not
+seen; enlarged six times it is a line one pixel high. The maintainer
+saw such frames enlarged and, asked on 2026-12-18 whether this is
+accepted as a limit of the second shape (the question was put beside
+two others of other subjects and answered first): "응". Their word on
+the mask's fit on small and long faces, "마스크 사이징 이슈는 일단 이번
+버전에서는 통과", defers the fit's improvement and is not this approval.
+
 **The cords.** With the chin raised 20° the ear cords show only stubs at
 36.5 cm and lie wholly behind the mask at 16 cm (told to the maintainer
 on 2026-12-18 with the table); at no pose does a cord change a pixel the
-mask covers. Their floors are this mesh's counts.
+mask covers. Their floors are half this mesh's counts.
 
 **Other limits.** 2: the trust test refuses this shape about 1.7 times
 as often as the first (0.12 % against 0.07 %; about four times before).

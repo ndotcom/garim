@@ -32,8 +32,10 @@ that weakens one needs an ADR and explicit user approval.
   to 36 px between the eyes) the lower lip's lower points can lie below
   the mask's edge.
   (ADR-0025's amendment of 2026-12-18; the maintainer, that day: "10cm
-  틈은 받아들일게", "응 받아들임", and of the mask's fit on small and
-  long faces "마스크 사이징 이슈는 일단 이번 버전에서는 통과"; entered
+  틈은 받아들일게", "응 받아들임"; of the mask's fit on small and
+  long faces "마스크 사이징 이슈는 일단 이번 버전에서는 통과"; and,
+  asked whether the lower lip's lower end lying outside the mask's
+  edge on small faces is accepted as a limit of this shape: "응"; entered
   by the coordinator; wording to be reviewed by them.) One limit
   of this style was accepted by the maintainer on 2026-12-07 ("멈춰도
   괜찮아 얼마나 있다고"; ADR-0025): a mask kept on a turned face can
