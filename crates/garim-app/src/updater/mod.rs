@@ -3,7 +3,10 @@
 //! the user presses a button, or when the window's schedule says the day's
 //! check is due, and nothing else. The newer version's file is downloaded
 //! only on the user's press of 지금 설치 ([`download_update`], on a thread
-//! the window starts); nothing is installed.
+//! the window starts), and installed only by that press, or by Garim going
+//! on from the download that press started while its window is the one in
+//! use (the `install` module's machine, with its jobs run by `run_job` on
+//! one worker the window starts). Nothing installs by itself yet.
 //!
 //! Invariant: nothing here connects unless [`UpdateHandle::check`] is
 //! called with a trigger [`may_check`] allows, and only after the key list
@@ -29,6 +32,11 @@ use std::time::{Duration, Instant};
 use minisign_verify::PublicKey;
 use ureq::http::Uri;
 
+/// The pressed install (ADR-0029): the window wires the machine, its seam
+/// and the jobs through these names only; the file work stays behind
+/// `run_job`. `Asked` is renamed on the way out: `Asked` here is the
+/// check's.
+pub(crate) use conditions::{Asked as InstallAsked, Blocked, Snapshot, standing};
 /// What 버전 shows of a found version's install and what of the run decides
 /// it; the window reads the conditions through these names only.
 pub(crate) use conditions::{Extension, Fetched, RunFacts, extension_decides};
@@ -36,6 +44,11 @@ pub(crate) use conditions::{Host, Place, shown as state_shown};
 /// The pressed download of the found version's file (ADR-0029); the window
 /// reaches the download through these names only.
 pub(crate) use download::{DownloadError, Stop, UpdateFile, download_update, update_file};
+#[cfg(test)]
+pub(crate) use install::Prepared;
+pub(crate) use install::{AfterEnd, OverFacts, ended_shown, install_over};
+pub(crate) use install::{Ended, Inputs, Install, Job, NotBegun, Outcome, Zip};
+pub(crate) use install::{Parts as InstallParts, remove_update_zip, run_job};
 /// The signed file name's rule, for the sweep of the update directory
 /// (`platform`), which takes it as a parameter.
 pub(crate) use manifest::is_file_name as is_update_file_name;
@@ -46,13 +59,6 @@ pub use version::Version;
 pub(crate) mod conditions;
 mod download;
 mod fetch;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "nothing in the product constructs the install's machine"
-    )
-)]
 mod install;
 mod manifest;
 mod redirect;

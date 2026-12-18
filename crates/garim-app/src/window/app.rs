@@ -114,7 +114,9 @@ use garim_capture::Access;
 use garim_core::CoverStyle;
 use garim_core::{Covering, FrameSize};
 use garim_render::{BackgroundEffect, EmojiChoice, OwnPick};
-use garim_vcam::{DriverSetup, DriverSetupHandle, LAUNCH_STEP_LIMIT, NOT_LISTED_VERDICT_WITHIN};
+use garim_vcam::{
+    DriverSetup, DriverSetupHandle, LAUNCH_STEP_LIMIT, NOT_LISTED_VERDICT_WITHIN, RefreshTicket,
+};
 
 use crate::artwork::{
     self, BackgroundPicture, Backgrounds, Decoded, Installed, OwnCovers, PickFailed,
@@ -133,7 +135,7 @@ use crate::settings::{self, AutoUpdate, FaceLost, UserSettings};
 use crate::source::AccessHandle;
 use crate::theme::tokens::{size, space};
 use crate::theme::{self, tokens};
-use crate::updater::schedule::{CheckSchedule, Gaps};
+use crate::updater::schedule::{self, CheckSchedule, Gaps};
 use crate::updater::{
     Asked, DownloadError, Fetched, Found, GetBody, Host, InstallRetry, InstallShown, Place,
     RunFacts, SelfVerdict, Stop, Trigger, UpdateFile, UpdateHandle, UpdateState, download_update,
@@ -550,8 +552,10 @@ pub struct DriverSetupSeam {
     pub(crate) facts: Box<dyn Fn() -> DriverFacts>,
     /// The user's button: one activation request.
     pub(crate) request: Box<dyn Fn()>,
-    /// A new read of the extension's state; never prompts.
-    pub(crate) refresh: Box<dyn Fn()>,
+    /// A new read of the extension's state; never prompts. The driver's
+    /// ticket for it, or `None` where there is no driver and nothing can
+    /// be read: no ticket is ever made up.
+    pub(crate) refresh: Box<dyn Fn() -> Option<RefreshTicket>>,
     /// Gives the hook to call after a change of the facts.
     pub(crate) set_wake: Box<dyn Fn(Wake)>,
 }
@@ -563,7 +567,7 @@ impl DriverSetupSeam {
         DriverSetupSeam {
             facts: Box::new(|| DriverFacts::NOT_APPLICABLE),
             request: Box::new(|| {}),
-            refresh: Box::new(|| {}),
+            refresh: Box::new(|| None),
             set_wake: Box::new(drop),
         }
     }
@@ -581,12 +585,13 @@ impl DriverSetupSeam {
                     replacing: snapshot.replacing,
                     listed_stays: snapshot.listed_stays,
                     in_place: snapshot.in_place,
+                    requests_at_rest: snapshot.requests_at_rest,
+                    refresh_served: Some(snapshot.refresh_served),
+                    last_read: snapshot.last_read,
                 }
             }),
             request: Box::new(move || asker.request()),
-            refresh: Box::new(move || {
-                refresher.refresh();
-            }),
+            refresh: Box::new(move || Some(refresher.refresh())),
             set_wake: Box::new(move |wake| waker.set_wake(wake)),
         }
     }
@@ -1189,14 +1194,7 @@ enum Download {
         stop: Stop,
     },
     /// The file is verified and in the update directory.
-    Ready {
-        file: UpdateFile,
-        #[cfg_attr(
-            not(test),
-            expect(dead_code, reason = "read by the update's install, which is not built")
-        )]
-        path: PathBuf,
-    },
+    Ready { file: UpdateFile, path: PathBuf },
     /// It failed in passing: a press may fetch it again.
     FailedPassing { file: UpdateFile },
 }
@@ -2006,6 +2004,18 @@ struct App {
     refused: Vec<UpdateFile>,
     /// How a download's thread is started and what it uses.
     download_seam: DownloadSeam,
+    /// The pressed install of this run ([`install`]).
+    installing: install::Installing,
+    /// What the install runs through.
+    install_seam: install::InstallSeam,
+    /// The toolkit's visibility report as this pass's `logic` read it.
+    reported_now: Option<bool>,
+    /// The instant this pass's `logic` was given; `None` before the first.
+    /// For what a press in a drawn pass does, which has no `now` of its own.
+    now_of_pass: Option<Instant>,
+    /// The schedule's rule said the machine slept since the last pass;
+    /// set before `logic` runs and taken by it.
+    woke_now: bool,
     /// When 버전 last asked the driver for a new read of the extension;
     /// `None` while it is not watching ([`App::reread_on_version`]).
     version_reread: Option<Instant>,
@@ -2265,6 +2275,11 @@ impl App {
             download_stopped: false,
             refused: Vec::new(),
             download_seam: DownloadSeam::product(),
+            installing: install::Installing::new(),
+            install_seam: install::InstallSeam::product(),
+            reported_now: None,
+            now_of_pass: None,
+            woke_now: false,
             version_reread: None,
             schedule: None,
             clocks: None,
@@ -2345,17 +2360,18 @@ impl App {
         self.show_install();
     }
 
-    /// The state from this pass's reads and the run's download, and a found
-    /// version with no file for this Mac logged once, by kind.
+    /// The state from this pass's reads and the run's download, with the
+    /// install's own states laid over it ([`App::install_over_table`]), and
+    /// a found version with no file for this Mac logged once, by kind.
     fn show_install(&mut self) {
-        let shown = state_shown(
+        let table = state_shown(
             self.seen.2.as_ref(),
             self.host,
             &self.verdict_seen,
             self.place_read(),
             &self.run_of(),
         );
-        self.set_install_shown(shown);
+        self.set_install_shown(self.install_over_table(table));
         self.log_missing_file();
     }
 
@@ -2393,13 +2409,15 @@ impl App {
     }
 
     /// Takes a running download's verdict when it came. Never blocks.
-    fn pass_download(&mut self) {
+    /// Whether one was settled in this pass, and whether it left a ready
+    /// file.
+    fn pass_download(&mut self) -> Option<bool> {
         let Download::Running { verdict, .. } = &self.download else {
-            return;
+            return None;
         };
         let taken = match verdict.try_recv() {
             Ok(verdict) => Some(verdict),
-            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Empty) => return None,
             Err(mpsc::TryRecvError::Disconnected) => None,
         };
         if let Download::Running { file, .. } =
@@ -2407,6 +2425,7 @@ impl App {
         {
             self.settle_download(file, taken);
         }
+        Some(matches!(self.download, Download::Ready { .. }))
     }
 
     /// A verdict, or none from a thread that ended without one.
@@ -2480,6 +2499,8 @@ impl App {
         else {
             return;
         };
+        // A verdict read on the stop path never hands on.
+        self.installing.pressed_download = false;
         match found {
             Some(verdict) => self.settle_download(file, Some(verdict)),
             None => self.download_stopped = true,
@@ -2493,9 +2514,12 @@ impl App {
     /// macOS 15.1 no change notice comes, and a line or a button must not
     /// stand on a stale answer.
     fn reread_on_version(&mut self, now: Instant) {
+        // An install current asks the driver nothing: the press asked its
+        // own read, and from the seal on the driver is left alone.
         let watching = !self.hidden
             && self.screen == Screen::Version
             && self.install_follows
+            && !self.installing.current()
             && extension_decides(
                 self.seen.2.as_ref(),
                 self.host,
@@ -2570,17 +2594,11 @@ impl App {
         platform::auto_update(self.system) && self.saved.user.auto_update == AutoUpdate::On
     }
 
-    /// The one place a scheduled check is asked for, once per logic pass at
-    /// `now`, from that pass's read ([`App::read_updates`]): an ask made
-    /// here shows `Checking` from the next pass, which the check's wake
-    /// asks for at once. The schedule counts every pass, the setting on or off, so time
-    /// spent off counts and an overdue check is asked in the first pass
-    /// after the setting is turned on (as Sparkle and WinSparkle do; ADR-0029).
-    /// A check that ended while the day's check is due takes it, whoever
-    /// asked. Nothing is asked while the setting is off or the check at
-    /// start has not passed; an ask the seam does not start stays due.
-    fn pass_schedule(&mut self, now: (Instant, SystemTime)) {
-        let gaps = match self.clocks.replace(now) {
+    /// The gaps since the last logic pass by both clocks, measured once per
+    /// pass (zero before the first): the schedule and the install's wake
+    /// read the same measure, so no pass is counted twice.
+    fn measure_gaps(&mut self, now: (Instant, SystemTime)) -> Gaps {
+        match self.clocks.replace(now) {
             None => Gaps {
                 monotonic: Duration::ZERO,
                 wall: Duration::ZERO,
@@ -2589,7 +2607,19 @@ impl App {
                 monotonic: now.0.saturating_duration_since(before.0),
                 wall: now.1.duration_since(before.1).unwrap_or_default(),
             },
-        };
+        }
+    }
+
+    /// The one place a scheduled check is asked for, once per logic pass
+    /// with that pass's `gaps`, from that pass's read ([`App::read_updates`]): an ask made
+    /// here shows `Checking` from the next pass, which the check's wake
+    /// asks for at once. The schedule counts every pass, the setting on or off, so time
+    /// spent off counts and an overdue check is asked in the first pass
+    /// after the setting is turned on (as Sparkle and WinSparkle do; ADR-0029).
+    /// A check that ended while the day's check is due takes it, whoever
+    /// asked. Nothing is asked while the setting is off or the check at
+    /// start has not passed; an ask the seam does not start stays due.
+    fn pass_schedule(&mut self, gaps: Gaps) {
         let finished = self.seen.1;
         let ended = finished != self.finished_seen;
         self.finished_seen = finished;
@@ -2622,6 +2652,11 @@ impl App {
     /// the main screen forgets a remembered "open System Settings"; leaving
     /// 버전 ends its visit for the update check's result.
     fn set_screen(&mut self, ctx: &egui::Context, next: Screen) {
+        // First: a sealed install is ended and unsealed before the screen
+        // it would not let work is shown (ADR-0029, R2).
+        if next != self.screen {
+            self.demand_now(ctx);
+        }
         if self.screen.main_like() && !next.main_like() {
             self.left_main = true;
             self.open_after_request = None;
@@ -3199,6 +3234,7 @@ impl App {
     fn on_logic(&mut self, ctx: &egui::Context, now: Instant) {
         // First, so "alive, then not shown" is the order within a pass.
         self.keeper.alive(now);
+        self.now_of_pass = Some(now);
         self.read_updates();
         let (reported, close_requested, focused) = ctx.input(|input| {
             let viewport = input.viewport();
@@ -3209,12 +3245,14 @@ impl App {
             )
         });
         self.focused_now = focused;
+        self.reported_now = reported;
         self.focus_lost |= focused != Some(true);
         self.read_setup(now);
         // After the driver's read, so the install state uses this pass's
         // extension; the download's end first, so it is shown in the pass
         // it is read.
-        self.pass_download();
+        let settled = self.pass_download();
+        self.pass_installing(ctx, now, settled);
         if self.install_follows {
             self.pass_install();
         }
@@ -3617,6 +3655,9 @@ impl App {
     /// Garim quits); after a release that succeeded, the window is hidden;
     /// the launch.
     fn fire(&mut self, ctx: &egui::Context, now: Instant) {
+        // A guard: by the restart rule a pending press cannot meet a
+        // restart (leaving 버전 drops it); none may begin after the release.
+        self.installing.pending = None;
         self.set_attempt(Attempt::Launching);
         self.launch_deadline = Some(now + LAUNCH_DEADLINE);
         self.seal_writers(true);
@@ -3763,7 +3804,7 @@ impl App {
 
     /// No reader may start a loop in the restart state with no attempt
     /// made, nor while launching, nor while the hold after an update
-    /// stands; after a failure (the lock held again) and outside the
+    /// stands, nor while an install is sealed; after a failure (the lock held again) and outside the
     /// state, the ordinary rule. On a change the keeper is
     /// told at once ([`App::sync_reader_starts`]), before anything else the
     /// pass does; otherwise only `after_facts` tells it, after the tray's
@@ -3774,7 +3815,9 @@ impl App {
             Attempt::Launching => true,
             Attempt::Failed => false,
         };
-        let block = restart_block || matches!(self.reader_hold, ReaderHold::Holding { .. });
+        let block = restart_block
+            || matches!(self.reader_hold, ReaderHold::Holding { .. })
+            || self.installing.sealed;
         if block != self.blocks_reader_starts {
             self.blocks_reader_starts = block;
             self.sync_reader_starts();
@@ -3886,6 +3929,11 @@ impl App {
     /// same unseen facts `logic` uses, so the next `logic` may tell it again
     /// (an unchanged view is not passed on) and no poll is skipped.
     fn on_ui(&mut self, ui: &mut Ui, now: (Instant, SystemTime)) {
+        // No screen is drawn once no app is left at the path.
+        if let Some(at_path) = self.installing.last_window {
+            self.draw_last_window(ui, at_path);
+            return;
+        }
         let reported = ui.ctx().input(|input| input.viewport().visible());
         // While launching the window is out of sight and the lock is
         // released: no preview's pass may ask for the camera.
@@ -4196,7 +4244,9 @@ impl App {
             SetupStep::Driver(DriverStep::SwitchOn) => {
                 (self.open)(Address::CameraExtensionSettings);
             }
-            SetupStep::Driver(DriverStep::Unreadable) => (self.driver.refresh)(),
+            SetupStep::Driver(DriverStep::Unreadable) => {
+                (self.driver.refresh)();
+            }
             // A restart quits this Garim: where the tray's Quit would be
             // refused, the press shows that refusal instead.
             SetupStep::Driver(DriverStep::RestartGarim) => {
@@ -4501,6 +4551,7 @@ impl App {
             install_presses: self.install_presses,
             install_changes: self.install_changes,
             install_live,
+            leaving_note: self.installing.leaving_stops(),
         })
     }
 
@@ -4533,17 +4584,29 @@ impl App {
     /// line it answers is announced again. Under an offer, or after a
     /// download failed in passing, it starts the found version's download
     /// and shows it in the same pass; a state a development build planted
-    /// is not overwritten and reaches no client. On `Ready` it is counted
-    /// only.
+    /// is not overwritten and reaches no client. On `Ready` (or
+    /// `ReadyHeld`) it begins a pending press at the pass's instant, which
+    /// reads the extension afresh before anything is sealed.
     fn ask_install(&mut self) {
         self.install_presses = self.install_presses.wrapping_add(1);
-        let starts = matches!(
-            self.install_shown,
-            InstallShown::Offered(_) | InstallShown::FetchFailed(InstallRetry::Again, _)
-        );
-        if self.install_follows && starts {
-            self.start_download();
-            self.show_install();
+        if !self.install_follows {
+            return;
+        }
+        match self.install_shown {
+            InstallShown::Offered(_) | InstallShown::FetchFailed(InstallRetry::Again, _) => {
+                self.start_download();
+                // Set here, in the press's path, never where a download
+                // starts: one press, one hand-on.
+                self.installing.pressed_download =
+                    matches!(self.download, Download::Running { .. });
+                self.show_install();
+            }
+            InstallShown::Ready(_) | InstallShown::ReadyHeld(_) => {
+                if let Some(now) = self.now_of_pass {
+                    self.begin_pending(false, now);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -4616,11 +4679,12 @@ impl App {
 
     /// Whether the window asks for a loop: exactly when it shows the main
     /// screen with no setup step and is shown, which is when its passes
-    /// renew the keeper's lease. Settings and its screens, Help, a setup step and a
-    /// launch under way ask for none.
+    /// renew the keeper's lease. Settings and its screens, Help, a setup step,
+    /// a launch under way and a sealed install ask for none.
     fn wanted(&self, reported: Option<bool>) -> bool {
         self.screen.main_like()
             && !self.launching()
+            && !self.installing.sealed
             && self.setup().is_none()
             && self.visible(reported) != Some(false)
     }
@@ -4646,7 +4710,20 @@ impl App {
     /// window: eframe applies the pass's commands before it calls
     /// `on_exit`, which then waits for the stop with nothing on screen.
     fn on_close_request(&mut self, ctx: &egui::Context) {
-        if self.quitting || close_action(self.presence()) == CloseAction::Quit {
+        // In this order: a quit under way passes (the install's own exit
+        // sends a Close); the last window's close is the machine's to see,
+        // before the rule below would quit for want of a tray; then the
+        // install hears a close that quits.
+        if !self.quitting && self.installing.last_window.is_some() {
+            self.installing.last_window_closed = true;
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            return;
+        }
+        let quits = close_action(self.presence()) == CloseAction::Quit;
+        if !self.quitting && quits {
+            self.close_quits_install(ctx);
+        }
+        if self.quitting || quits {
             self.quitting = true;
             self.keeper.begin_quit();
             self.set_window_visible(ctx, false);
@@ -4730,13 +4807,16 @@ impl App {
                 break;
             }
             match event {
-                // While launching nothing shows the window or Settings
-                // again: no settings may be written after the release.
-                TrayEvent::Open | TrayEvent::Settings | TrayEvent::Help if self.launching() => {}
+                // While launching, and after an install's hand-over, nothing
+                // shows the window or Settings again: no settings may be
+                // written after the release, and no input of the window
+                // exists after the hand-over.
+                TrayEvent::Open | TrayEvent::Settings | TrayEvent::Help
+                    if self.launching() || self.installing.handed_over => {}
                 TrayEvent::Open => self.show_on(ctx, Screen::Main),
                 TrayEvent::Settings => self.show_on(ctx, Screen::Settings),
                 TrayEvent::Help => self.show_on(ctx, Screen::Help),
-                TrayEvent::Quit => self.quit_from_tray(ctx, now),
+                TrayEvent::Quit => self.tray_quit(ctx, now),
             }
         }
     }
@@ -4771,7 +4851,11 @@ impl App {
         if !asked {
             return;
         }
-        let answer = if self.quitting || closing || self.launching() {
+        // Every notice is a demand before the hand-over, also in a closing
+        // pass and whatever is answered below.
+        self.demand_now(ctx);
+        let answer = if self.quitting || closing || self.launching() || self.installing.handed_over
+        {
             "ignored"
         } else if self.hidden {
             self.show_on(ctx, Screen::Main);
@@ -4787,6 +4871,8 @@ impl App {
     /// screen does not change; when it does, the change drops it, so the
     /// refused Quit's button, if its dialog is open, takes it again.
     fn show_on(&mut self, ctx: &egui::Context, screen: Screen) {
+        // An opening of the window is a demand even on the same screen.
+        self.demand_now(ctx);
         self.show_window(ctx);
         if self.screen == screen {
             return;
@@ -5421,8 +5507,10 @@ pub(super) fn paint_setup(
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = (Instant::now(), SystemTime::now());
+        let gaps = self.measure_gaps(now);
+        self.woke_now = schedule::woke(gaps);
         self.on_logic(ctx, now.0);
-        self.pass_schedule(now);
+        self.pass_schedule(gaps);
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
@@ -5460,6 +5548,9 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // First: a running download touches the update directory no more.
         self.stop_download();
+        // Before the flushes and the keeper's wait: a swap under way is
+        // finished, stepped with the quit.
+        self.finish_install_at_exit();
         self.saved.flush();
         self.guide.flush(self.saved.path.as_deref());
         let began = Instant::now();
@@ -5476,6 +5567,7 @@ impl eframe::App for App {
     }
 }
 
+mod install;
 mod own;
 
 #[cfg(test)]

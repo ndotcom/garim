@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use garim_capture::Access;
 use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput};
 use garim_render::BackgroundEffect;
-use garim_vcam::{DriverSetup, SessionState, SetupFailure};
+use garim_vcam::{DriverSetup, LastRead, RefreshTicket, SessionState, SetupFailure};
 
 use crate::keeper::{CameraChoice, CameraEntry, CameraList, LABEL_CHARS, Phase};
 use crate::own_cover::Refused;
@@ -105,6 +105,18 @@ pub(crate) struct DriverFacts {
     /// The driver's `in_place`: a switched-on copy of the extension is
     /// known. `true` where there is no driver step, as the driver says.
     pub(crate) in_place: bool,
+    /// The driver's `requests_at_rest`: "No activation request of this run
+    /// is outstanding, and the driver will submit none by itself … a
+    /// caller that acts on it must not call `request` in between." `true`
+    /// where there is no driver step.
+    pub(crate) requests_at_rest: bool,
+    /// The driver's `refresh_served`: every ticket up to this one has been
+    /// served by a read submitted after its call. `None` where there is no
+    /// driver (no ticket is ever made up: none is handed out there either),
+    /// so a ticket is served exactly when `refresh_served >= Some(ticket)`.
+    pub(crate) refresh_served: Option<RefreshTicket>,
+    /// How the driver's latest read of the extension's state ended.
+    pub(crate) last_read: LastRead,
 }
 
 impl DriverFacts {
@@ -116,6 +128,9 @@ impl DriverFacts {
         replacing: false,
         listed_stays: false,
         in_place: true,
+        requests_at_rest: true,
+        refresh_served: None,
+        last_read: LastRead::NothingRead,
     };
 }
 
@@ -7397,6 +7412,7 @@ mod tests {
             replacing: false,
             listed_stays: false,
             in_place: true,
+            ..DriverFacts::NOT_APPLICABLE
         }
     }
 

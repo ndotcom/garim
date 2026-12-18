@@ -1502,9 +1502,11 @@ fn every_pass_reports_alive_and_only_a_drawn_one_renews() {
 }
 
 /// The keeper is spawned with this system's stall bound and reader-wait
-/// bounds: the one call each of `platform::stall_bound`,
-/// `platform::reader_gone_after` and `platform::reader_unknown_after`
-/// outside tests is in [`run`]'s spawn, given [`platform::SYSTEM`]. The
+/// bounds: the one call each of `platform::stall_bound` and
+/// `platform::reader_gone_after` outside tests is in [`run`]'s spawn,
+/// given [`platform::SYSTEM`]; `platform::reader_unknown_after` is called
+/// there and once more by the pressed install, whose wait for a loop to
+/// end is built on the keeper's own wait. The
 /// values per system are pinned by `the_stall_bound_is_for_windows_only`
 /// and `the_reader_wait_bounds_by_system`. Read by lines, so it holds for
 /// a checkout with either line ending; both are checked.
@@ -1513,12 +1515,16 @@ fn the_app_gives_the_keeper_the_systems_stall_bound() {
     for ending in ["\n", "\r\n"] {
         let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
         let calls = [
-            concat!("platform::stall", "_bound("),
-            concat!("platform::reader_gone", "_after("),
-            concat!("platform::reader_unknown", "_after("),
+            (concat!("platform::stall", "_bound("), 1),
+            (concat!("platform::reader_gone", "_after("), 1),
+            (concat!("platform::reader_unknown", "_after("), 2),
         ];
-        for call in calls {
-            assert_eq!(calls_outside_tests(call, &with), 1, "{call} outside tests");
+        for (call, count) in calls {
+            assert_eq!(
+                calls_outside_tests(call, &with),
+                count,
+                "{call} outside tests"
+            );
         }
         the_timing_reaches_the_spawn(&compact_outside_tests(&with(include_str!("../app.rs"))));
     }
@@ -13136,6 +13142,40 @@ fn the_seam_reads_the_driver_in_one_snapshot() {
     }
 }
 
+/// The seam over the driver hands out the driver's own ticket for a
+/// fresh read, and its facts carry the set-up's rest, the ticket served
+/// and how the last read ended, from the same snapshot.
+#[test]
+fn the_seam_carries_the_drivers_rest_and_its_served_read() {
+    let (handle, control) = fake_driver_setup();
+    let seam = DriverSetupSeam::of(handle);
+    let before = (seam.facts)();
+    assert!(!before.requests_at_rest);
+    assert_eq!(before.last_read, garim_vcam::LastRead::NothingRead);
+    let ticket = (seam.refresh)().expect("the driver's ticket");
+    assert_eq!(control.refreshes(), 1);
+    assert!((seam.facts)().refresh_served < Some(ticket));
+    control.set_requests_at_rest(true);
+    control.serve_refreshes(garim_vcam::LastRead::Answered);
+    let after = (seam.facts)();
+    assert!(after.requests_at_rest);
+    assert!(after.refresh_served >= Some(ticket));
+    assert_eq!(after.last_read, garim_vcam::LastRead::Answered);
+}
+
+/// Where there is no driver nothing can be read: no ticket is made up,
+/// and the facts say the set-up is at rest with nothing read.
+#[test]
+fn a_system_without_the_driver_hands_out_no_ticket() {
+    let seam = DriverSetupSeam::not_applicable();
+    assert_eq!((seam.refresh)(), None);
+    let facts = (seam.facts)();
+    assert_eq!(facts, DriverFacts::NOT_APPLICABLE);
+    assert!(facts.requests_at_rest);
+    assert_eq!(facts.refresh_served, None);
+    assert_eq!(facts.last_read, garim_vcam::LastRead::NothingRead);
+}
+
 // The top bar's lower edge.
 
 /// A drawn pass on `system` of the main view, of the access step and of
@@ -14966,7 +15006,8 @@ impl Clocks {
 /// pass's one read of the check.
 fn schedule_at(app: &mut App, now: (Instant, SystemTime)) {
     app.read_updates();
-    app.pass_schedule(now);
+    let gaps = app.measure_gaps(now);
+    app.pass_schedule(gaps);
 }
 
 /// Passes `count` times, each `period` later on both clocks.
@@ -15007,8 +15048,9 @@ fn scheduled(system: System, on: bool) -> (App, ScriptedUpdates, Clocks) {
 /// app's logic, then the schedule) and then `ui`.
 fn eframe_pass(ctx: &egui::Context, app: &mut App, now: (Instant, SystemTime)) {
     frame(ctx, Vec::new(), |ui| {
+        let gaps = app.measure_gaps(now);
         app.on_logic(ui.ctx(), now.0);
-        app.pass_schedule(now);
+        app.pass_schedule(gaps);
         app.on_ui(ui, now);
     });
 }
@@ -15026,8 +15068,9 @@ fn a_pass_reads_the_check_once_and_the_verdict_once() {
     eframe_pass(&ctx, &mut app, clocks.now);
     assert_eq!(script.take_reads(), (1, 1), "a shown pass");
     let _ = ctx.run_logic(&input(Some(false), false, Vec::new()), |ctx| {
+        let gaps = app.measure_gaps(clocks.now);
         app.on_logic(ctx, clocks.now.0);
-        app.pass_schedule(clocks.now);
+        app.pass_schedule(gaps);
     });
     assert_eq!(script.take_reads(), (1, 1), "a hidden pass");
 }
@@ -23944,6 +23987,7 @@ fn version_at_the_minimum(system: System, note: UpdateNote) -> (Tree, f32, Vec<S
         install_presses: 0,
         install_changes: 0,
         install_live: false,
+        leaving_note: false,
     };
     let (tree, strip) = shown_at_the_minimum(system, &strings, &shown);
     let name = strings.label("about-update-check");
@@ -24082,8 +24126,9 @@ fn install_states() -> Vec<InstallShown> {
 /// The design's table for `state` under `note`: its line's message, 지금
 /// 설치 (`None`: not drawn; otherwise whether it is enabled while no check
 /// runs), and whether the releases row stands.
-fn install_table(state: InstallShown, note: UpdateNote) -> (&'static str, Option<bool>, bool) {
-    let automatic = note == UpdateNote::Automatic;
+fn install_table(state: InstallShown, _note: UpdateNote) -> (&'static str, Option<bool>, bool) {
+    // Until Garim installs by itself the pressed lines stand under every
+    // note; a failure that says "again" offers no releases row.
     match state {
         InstallShown::Nothing => panic!("no line for nothing"),
         InstallShown::NotHere(InstallNotHere::NotThisMac, _) => {
@@ -24103,14 +24148,10 @@ fn install_table(state: InstallShown, note: UpdateNote) -> (&'static str, Option
         }
         InstallShown::Offered(_) => ("about-install-offered", Some(true), true),
         InstallShown::Downloading(_) => ("about-install-downloading", None, false),
-        InstallShown::Ready(_) if automatic => ("about-install-ready-automatic", Some(true), false),
         InstallShown::Ready(_) => ("about-install-ready", Some(true), false),
         InstallShown::ReadyHeld(_) => ("about-install-ready-held", Some(true), false),
         InstallShown::Installing(_) => ("about-install-installing", Some(false), false),
-        InstallShown::Failed(InstallRetry::Again, _) if automatic => {
-            ("about-install-failed-again-automatic", None, true)
-        }
-        InstallShown::Failed(InstallRetry::Again, _) => ("about-install-failed-again", None, true),
+        InstallShown::Failed(InstallRetry::Again, _) => ("about-install-failed-again", None, false),
         InstallShown::Failed(InstallRetry::ByHand, _) => {
             ("about-install-failed-by-hand", None, true)
         }
@@ -24430,10 +24471,10 @@ fn the_install_buttons_description_is_the_status_line_as_shown() {
     assert_eq!(install.description(), Some(checking.as_str()));
 }
 
-/// The lines that say Garim installs or tries by itself are shown only
-/// under the automatic note; the other two notes show the other line.
+/// Until Garim installs by itself, the lines that say it installs or tries
+/// by itself are shown under no note: every note shows the pressed line.
 #[test]
-fn the_automatic_messages_are_used_only_under_the_automatic_note() {
+fn the_automatic_messages_are_not_used_until_the_unattended_install() {
     let version = newer_version();
     let pairs = [
         (
@@ -24451,14 +24492,12 @@ fn the_automatic_messages_are_used_only_under_the_automatic_note() {
         for note in NOTES {
             let (ctx, mut app, _) = version_under(Locale::Ko, newer(), state, note);
             let tree = pass_of(&ctx, &mut app);
-            let (shown, hidden) = if note == UpdateNote::Automatic {
-                (automatic, other)
-            } else {
-                (other, automatic)
-            };
             let text = |id| app.strings.install_line(id, &version);
-            one_line(&tree, &text(shown));
-            assert!(lines_showing(&tree, &text(hidden)).is_empty(), "{note:?}");
+            one_line(&tree, &text(other));
+            assert!(
+                lines_showing(&tree, &text(automatic)).is_empty(),
+                "{note:?}"
+            );
         }
     }
 }
@@ -24783,6 +24822,7 @@ fn at_the_minimum_window_size_every_install_state_is_in_view_with_the_button() {
                     install_presses: 0,
                     install_changes: 1,
                     install_live: false,
+                    leaving_note: false,
                 };
                 let (tree, strip) = shown_at_the_minimum(system, &strings, &shown);
                 for text in install_block_lines(&strings, &shown) {
@@ -26328,8 +26368,10 @@ fn a_file_system_refusal_may_be_pressed_again() {
     assert_eq!(take_download_spawns(), 2);
 }
 
+/// A press on `Ready` is counted, fetches nothing again, and shows
+/// `Installing` while its fresh read is awaited.
 #[test]
-fn a_press_on_ready_is_only_counted() {
+fn a_press_on_ready_is_counted_and_fetches_nothing_again() {
     let mut rig = download_rig("ready-press");
     rig.app.download_seam.spawn = download_inline;
     rig.found(signed_find("0.2.0"));
@@ -26341,12 +26383,11 @@ fn a_press_on_ready_is_only_counted() {
     );
     let presses = rig.app.install_presses;
     rig.app.ask_install();
-    rig.passes(1);
     assert_eq!(rig.app.install_presses, presses + 1);
     assert_eq!(take_download_spawns(), 1);
     assert_eq!(
         rig.app.install_shown,
-        InstallShown::Ready(version_of("0.2.0"))
+        InstallShown::Installing(version_of("0.2.0"))
     );
 }
 
@@ -26540,7 +26581,11 @@ fn the_exit_stops_the_download_before_the_keeper_quits() {
         assert!(exit_stops_before_the_quit(&text));
     }
     let planted = source
-        .replacen("        self.stop_download();\n        self.saved.flush();", "        self.saved.flush();", 1)
+        .replacen(
+            "        self.stop_download();\n        // Before the flushes",
+            "        // Before the flushes",
+            1,
+        )
         .replacen(
             "match self.keeper.quit_and_wait(self.exit_wait) {",
             "match self.keeper.quit_and_wait(self.exit_wait) {\n            _ if { self.stop_download(); false } => {}",
@@ -26832,26 +26877,16 @@ fn the_main_screens_reread_under_a_held_gate_is_unchanged() {
     assert_eq!(rig.driver.refreshes(), base + 1, "one period on");
 }
 
-/// The window's product code never reads a ready file's path (the field's
-/// dead-code expectation would fail the lint if it did) and never names the
-/// install.
+/// The window reaches the install only through the updater's re-exports:
+/// neither of its files names the library's module.
 #[test]
-fn nothing_reaches_the_install_from_a_ready_file() {
-    let source = include_str!("../app.rs").replace("\r\n", "\n");
-    let code = code_above_the_test_module(&source);
-    for name in [concat!("updater::", "install"), concat!("Install", "::new")] {
-        assert!(!code.contains(name), "{name}");
+fn the_window_reaches_the_install_only_through_the_re_exports() {
+    for source in [include_str!("../app.rs"), include_str!("install.rs")] {
+        let source = source.replace("\r\n", "\n");
+        let code = code_above_the_test_module(&source);
+        let module = concat!("updater::", "install");
+        assert!(!code.lines().any(|line| line.contains(module)));
     }
-    let lines: Vec<&str> = code.lines().map(str::trim).collect();
-    let path = lines
-        .iter()
-        .position(|line| *line == "path: PathBuf,")
-        .expect("the ready file's path");
-    let attribute = lines[path.saturating_sub(4)..path].join(" ");
-    assert!(
-        attribute.contains("expect(dead_code") && attribute.contains("not(test)"),
-        "{attribute}"
-    );
 }
 
 /// Every file the update directory holds is removed by the library's own
@@ -26885,4 +26920,2169 @@ fn nothing_in_the_window_removes_a_file_of_the_update_directory() {
         }
     }
     assert!(read > 10, "{read}");
+}
+
+// ---- the pressed install's parts ----
+
+use super::install::AppParts;
+use crate::platform::AtPath;
+use crate::updater::{Blocked, Install, InstallAsked, InstallParts, Job, Outcome, Zip};
+
+/// One logic pass in which `act` is given the app's install parts; the
+/// commands the pass sent.
+fn with_parts(
+    ctx: &egui::Context,
+    app: &mut App,
+    mut act: impl FnMut(&mut AppParts<'_>),
+) -> Vec<ViewportCommand> {
+    let output = ctx.run_logic(&input(Some(true), false, Vec::new()), |ctx| {
+        let mut parts = AppParts {
+            app: &mut *app,
+            ctx: Some(ctx),
+        };
+        act(&mut parts);
+    });
+    output
+        .viewport_commands
+        .get(&ViewportId::ROOT)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// An app for the install's parts: the main screen, the restart's and the
+/// update's seams inert.
+fn parts_app() -> (egui::Context, App) {
+    (themed(), app(System::Macos))
+}
+
+#[test]
+fn the_seal_seals_the_writers_blocks_reader_starts_and_asks_no_loop_and_the_unseal_undoes_it() {
+    let (ctx, mut app) = parts_app();
+    with_parts(&ctx, &mut app, |parts| parts.seal(true));
+    assert!(app.saved.sealed && app.guide.sealed);
+    assert!(app.installing.sealed);
+    assert!(app.blocks_reader_starts);
+    assert!(!app.wanted(Some(true)), "a sealed window asks for no loop");
+    with_parts(&ctx, &mut app, |parts| parts.seal(false));
+    assert!(!app.saved.sealed && !app.guide.sealed);
+    assert!(!app.installing.sealed);
+    assert!(!app.blocks_reader_starts);
+}
+
+/// `hide_window` hides a visible window and records whether it had the
+/// focus; `seal(false)` shows only a window the hand-over hid, taking the
+/// focus only when it had it (never `show_window`); a window the user had
+/// hidden stays hidden.
+#[test]
+fn seal_false_after_the_hand_over_shows_only_a_window_the_hand_over_hid_and_does_not_take_the_focus()
+ {
+    for (hidden, focused) in [
+        (false, Some(true)),
+        (false, Some(false)),
+        (false, None),
+        (true, Some(true)),
+    ] {
+        let (ctx, mut app) = parts_app();
+        app.hidden = hidden;
+        app.focused_now = focused;
+        with_parts(&ctx, &mut app, |parts| parts.seal(true));
+        let hid = with_parts(&ctx, &mut app, |parts| parts.hide_window());
+        assert!(app.hidden && app.installing.handed_over);
+        let hid_now = hid.contains(&ViewportCommand::Visible(false));
+        assert_eq!(hid_now, !hidden, "{hidden} {focused:?}");
+        let shown = with_parts(&ctx, &mut app, |parts| parts.seal(false));
+        assert!(!app.installing.handed_over);
+        assert_eq!(app.hidden, hidden, "{hidden} {focused:?}");
+        let visible = shown.contains(&ViewportCommand::Visible(true));
+        assert_eq!(visible, !hidden, "{hidden} {focused:?}");
+        let focus = shown.contains(&ViewportCommand::Focus);
+        assert_eq!(
+            focus,
+            !hidden && focused == Some(true),
+            "{hidden} {focused:?}"
+        );
+        assert!(!shown.contains(&ViewportCommand::Minimized(false)));
+    }
+}
+
+thread_local! {
+    /// The jobs the scripted install worker was given: job, directory,
+    /// verdict, and the abandon flag as the job saw it.
+    static INSTALL_JOBS: RefCell<Vec<(Job, PathBuf, SelfVerdict, bool)>> =
+        const { RefCell::new(Vec::new()) };
+    /// The zips the scripted removal was given.
+    static REMOVED_ZIPS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs the install's job on the calling thread.
+fn install_inline(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    job();
+    Ok(())
+}
+
+/// Takes the install's job and drops it unrun: its thread ended with no
+/// answer.
+fn install_dropped(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    drop(job);
+    Ok(())
+}
+
+fn install_no_thread(_job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    Err(io::Error::other("no thread"))
+}
+
+fn record_removal(zip: &Path) {
+    REMOVED_ZIPS.with(|removed| removed.borrow_mut().push(zip.to_path_buf()));
+}
+
+/// The scripted worker: records each job on the test's thread and answers
+/// `answer`; the update directory is `dir`.
+fn scripted_jobs(app: &mut App, dir: Option<PathBuf>, answer: Outcome) {
+    INSTALL_JOBS.with(|jobs| jobs.borrow_mut().clear());
+    app.download_seam.dir = Arc::new(move || dir.clone());
+    app.install_seam.run = Arc::new(move |job, dir, verdict, abandoned| {
+        let seen = (
+            job,
+            dir.to_path_buf(),
+            verdict.clone(),
+            abandoned.load(Ordering::SeqCst),
+        );
+        INSTALL_JOBS.with(|jobs| jobs.borrow_mut().push(seen));
+        answer.clone()
+    });
+}
+
+fn install_jobs() -> Vec<(Job, PathBuf, SelfVerdict, bool)> {
+    INSTALL_JOBS.with(|jobs| jobs.borrow().clone())
+}
+
+fn rig_zip() -> Zip {
+    Zip {
+        path: PathBuf::from("/update/Garim-0.2.0-macos-arm64.zip"),
+        version: version_of("0.2.0"),
+        sha256: "0".repeat(64),
+    }
+}
+
+#[test]
+fn a_job_runs_with_the_download_directory_and_the_held_verdict_and_is_answered_once() {
+    let (ctx, mut app) = parts_app();
+    app.verdict_seen = passed_verdict();
+    app.install_seam.spawn = install_inline;
+    scripted_jobs(
+        &mut app,
+        Some(PathBuf::from("/update")),
+        Outcome::Discarded(true),
+    );
+    with_parts(&ctx, &mut app, |parts| parts.start(Job::Discard));
+    let jobs = install_jobs();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].0, Job::Discard);
+    assert_eq!(jobs[0].1, PathBuf::from("/update"));
+    assert_eq!(jobs[0].2, passed_verdict());
+    let mut answers = Vec::new();
+    with_parts(&ctx, &mut app, |parts| {
+        answers.push(parts.finished());
+        answers.push(parts.finished());
+    });
+    assert_eq!(answers, [Some(Outcome::Discarded(true)), None]);
+    assert!(app.installing.job.is_none());
+}
+
+/// A job that could not be started, for want of a thread or of the update
+/// directory, is answered `NotStarted` and leaves no job out.
+#[test]
+fn a_job_that_never_started_is_answered_not_started_and_leaves_no_job_out() {
+    for (spawn, dir) in [
+        (install_no_thread as Spawn, Some(PathBuf::from("/update"))),
+        (install_inline as Spawn, None),
+    ] {
+        let (ctx, mut app) = parts_app();
+        app.install_seam.spawn = spawn;
+        scripted_jobs(&mut app, dir, Outcome::Discarded(true));
+        with_parts(&ctx, &mut app, |parts| parts.start(Job::Discard));
+        assert!(install_jobs().is_empty());
+        assert!(app.installing.job.is_none());
+        let mut answers = Vec::new();
+        with_parts(&ctx, &mut app, |parts| {
+            answers.push(parts.finished());
+            answers.push(parts.finished());
+        });
+        assert_eq!(answers, [Some(Outcome::NotStarted), None]);
+    }
+}
+
+#[test]
+fn a_worker_that_ends_without_an_answer_is_answered_panicked() {
+    let (ctx, mut app) = parts_app();
+    app.install_seam.spawn = install_dropped;
+    scripted_jobs(
+        &mut app,
+        Some(PathBuf::from("/update")),
+        Outcome::Discarded(true),
+    );
+    let mut answers = Vec::new();
+    with_parts(&ctx, &mut app, |parts| {
+        parts.start(Job::Discard);
+        answers.push(parts.finished());
+        answers.push(parts.finished());
+    });
+    assert_eq!(answers, [Some(Outcome::Panicked), None]);
+    assert!(app.installing.job.is_none());
+}
+
+/// `abandon` sets the flag the running prepare looks at; a new prepare
+/// starts with it cleared.
+#[test]
+fn abandon_sets_the_flag_and_a_new_prepare_clears_it() {
+    let (ctx, mut app) = parts_app();
+    app.install_seam.spawn = install_inline;
+    scripted_jobs(
+        &mut app,
+        Some(PathBuf::from("/update")),
+        Outcome::NotStarted,
+    );
+    with_parts(&ctx, &mut app, |parts| {
+        parts.abandon();
+        parts.start(Job::Discard);
+        parts.finished();
+        parts.start(Job::Prepare(rig_zip()));
+    });
+    let seen: Vec<bool> = install_jobs().iter().map(|job| job.3).collect();
+    assert_eq!(seen, [true, false]);
+}
+
+/// The launch's callback may run at once and more than once: the first
+/// answer is kept, and the start's word and the front are handed on.
+#[test]
+fn the_launch_keeps_the_first_answer_whether_it_comes_at_once_or_twice() {
+    let (ctx, mut app) = parts_app();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&asked);
+    app.install_seam.launch = Box::new(move |start, front, done| {
+        recorded.lock().expect("the list").push((start, front));
+        done(Launch::Refused);
+        done(Launch::Launched);
+    });
+    let mut answer = None;
+    with_parts(&ctx, &mut app, |parts| {
+        assert_eq!(parts.launched(), None);
+        parts.launch(UpdateStart::Pressed, true);
+        answer = parts.launched();
+    });
+    assert_eq!(answer, Some(Launch::Refused));
+    assert_eq!(
+        *asked.lock().expect("the list"),
+        [(UpdateStart::Pressed, true)]
+    );
+}
+
+/// An answer that comes later, from another thread, is kept as it comes.
+#[test]
+fn a_launch_answered_later_is_kept_from_then() {
+    let (ctx, mut app) = parts_app();
+    let held: Arc<Mutex<Option<super::install::LaunchDone>>> = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&held);
+    app.install_seam.launch = Box::new(move |_, _, done| {
+        *slot.lock().expect("the slot") = Some(done);
+    });
+    let mut before = Some(Launch::Refused);
+    with_parts(&ctx, &mut app, |parts| {
+        parts.launch(UpdateStart::Pressed, true);
+        before = parts.launched();
+    });
+    assert_eq!(before, None);
+    let done = held.lock().expect("the slot").take().expect("the callback");
+    std::thread::spawn(move || done(Launch::Launched))
+        .join()
+        .expect("the answer's thread");
+    let mut after = None;
+    with_parts(&ctx, &mut app, |parts| after = parts.launched());
+    assert_eq!(after, Some(Launch::Launched));
+}
+
+/// The zip goes through the seam (the window removes nothing itself); a
+/// ready file that was this zip ends, and with it the held bit.
+#[test]
+fn removing_the_zip_goes_through_the_seam_and_ends_the_ready_file() {
+    let (ctx, mut app) = parts_app();
+    REMOVED_ZIPS.with(|removed| removed.borrow_mut().clear());
+    app.install_seam.remove_zip = record_removal;
+    let file = crate::updater::update_file(&signed_find("0.2.0")).expect("a file");
+    let path = PathBuf::from("/update/ready.zip");
+    app.download = Download::Ready {
+        file,
+        path: path.clone(),
+    };
+    app.installing.held = true;
+    with_parts(&ctx, &mut app, |parts| {
+        parts.remove_zip(Path::new("/update/other.zip"));
+    });
+    assert!(matches!(app.download, Download::Ready { .. }));
+    assert!(app.installing.held);
+    with_parts(&ctx, &mut app, |parts| parts.remove_zip(&path));
+    assert!(matches!(app.download, Download::None));
+    assert!(!app.installing.held);
+    let removed = REMOVED_ZIPS.with(|removed| removed.borrow().clone());
+    assert_eq!(removed, [PathBuf::from("/update/other.zip"), path]);
+}
+
+/// The lock is released only after a running download was stopped, and
+/// the release's answer is handed back.
+#[test]
+fn the_lock_is_released_only_after_the_download_is_stopped() {
+    let (ctx, mut app) = parts_app();
+    let (_sender, stop) = planted_download(&mut app, &signed_find("0.2.0"));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (recorded, stopped) = (Arc::clone(&seen), stop.clone());
+    app.restart_seam.release = Box::new(move || {
+        recorded.lock().expect("the list").push(stopped.stopped());
+        true
+    });
+    let mut released = false;
+    with_parts(&ctx, &mut app, |parts| released = parts.release_lock());
+    assert!(released);
+    assert_eq!(*seen.lock().expect("the list"), [true]);
+}
+
+/// The last window drops the tray and shows and focuses the window;
+/// while the process exits it shows nothing; `exit` is a real quit, once.
+#[test]
+fn the_last_window_drops_the_tray_and_is_shown_and_exit_quits_once() {
+    let (ctx, mut app) = parts_app();
+    app.hidden = true;
+    let shown = with_parts(&ctx, &mut app, |parts| parts.last_window(AtPath::Nothing));
+    assert!(app.tray.is_none());
+    assert_eq!(app.installing.last_window, Some(AtPath::Nothing));
+    assert!(!app.hidden);
+    assert!(shown.contains(&ViewportCommand::Visible(true)));
+    assert!(shown.contains(&ViewportCommand::Focus));
+    let mut closed = vec![true];
+    with_parts(&ctx, &mut app, |parts| {
+        closed[0] = parts.last_window_closed()
+    });
+    assert_eq!(closed, [false]);
+    app.installing.last_window_closed = true;
+    with_parts(&ctx, &mut app, |parts| {
+        closed[0] = parts.last_window_closed()
+    });
+    assert_eq!(closed, [true]);
+    let quit = with_parts(&ctx, &mut app, |parts| parts.exit());
+    assert!(app.quitting && app.installing.exiting);
+    assert!(quit.contains(&ViewportCommand::Close));
+    let again = with_parts(&ctx, &mut app, |parts| parts.exit());
+    assert!(!again.contains(&ViewportCommand::Close));
+}
+
+/// On the exit path there is no window context: the calls that would
+/// show a window show nothing and do not fail.
+#[test]
+fn the_parts_show_nothing_without_a_window_context() {
+    let (_ctx, mut app) = parts_app();
+    app.installing.exiting = true;
+    let mut parts = AppParts {
+        app: &mut app,
+        ctx: None,
+    };
+    parts.seal(true);
+    parts.hide_window();
+    parts.seal(false);
+    parts.last_window(AtPath::Unknown);
+    parts.exit();
+    assert_eq!(app.installing.last_window, Some(AtPath::Unknown));
+    assert!(app.hidden, "nothing is shown again while the process exits");
+}
+
+/// `standing` asks the conditions over this pass's facts: the host, the
+/// check at start, the place (unread: not in Applications), the
+/// extension's fold and the set-up's rest from the driver's facts; and
+/// `stale_after` is the seam's.
+#[test]
+fn standing_reads_this_passes_facts() {
+    let (ctx, mut app) = parts_app();
+    let now = Instant::now();
+    let ask = |app: &mut App| {
+        let mut answer = Ok(());
+        with_parts(&ctx, app, |parts| {
+            answer = parts.standing(InstallAsked::Pressed, now);
+        });
+        answer
+    };
+    app.host = Host::MacNotOffered;
+    assert_eq!(ask(&mut app), Err(Blocked::NotOffered));
+    app.host = Host::MacOffered;
+    assert_eq!(ask(&mut app), Err(Blocked::NotPassed));
+    app.verdict_seen = passed_verdict();
+    assert_eq!(ask(&mut app), Err(Blocked::NotInApplications));
+    app.place = PlaceRead::Read(holds());
+    assert_eq!(ask(&mut app), Err(Blocked::NoExtension));
+    app.driver_now = DriverFacts {
+        state: DriverSetup::Approved,
+        in_place: true,
+        requests_at_rest: false,
+        ..DriverFacts::NOT_APPLICABLE
+    };
+    assert_eq!(ask(&mut app), Err(Blocked::Setup));
+    app.driver_now.requests_at_rest = true;
+    assert!(!matches!(
+        ask(&mut app),
+        Err(Blocked::Setup | Blocked::NoExtension)
+    ));
+    app.install_seam.stale_after = || Some(Duration::from_secs(3));
+    let mut bound = None;
+    with_parts(&ctx, &mut app, |parts| bound = parts.stale_after());
+    assert_eq!(bound, Some(Duration::from_secs(3)));
+}
+
+// ---- the press and the pending phases ----
+
+use super::install::{Next, Pending, Phase, after_try, expired};
+use garim_vcam::LastRead;
+
+thread_local! {
+    /// The keeper's copy of the reader count as the install's rig answers it.
+    static INSTALL_READERS: std::cell::Cell<(ReaderCount, Option<Instant>)> =
+        const { std::cell::Cell::new((ReaderCount::Unknown, None)) };
+}
+
+fn rig_readers(_keeper: &Keeper) -> (ReaderCount, Option<Instant>) {
+    INSTALL_READERS.with(std::cell::Cell::get)
+}
+
+/// The rig's keeper answers `count`, copied at `at`.
+fn readers_at(count: ReaderCount, at: Option<Instant>) {
+    INSTALL_READERS.with(|readers| readers.set((count, at)));
+}
+
+/// A download rig with the set-up at rest, a known zero copied at the
+/// start, no loop, and the install's seams scripted: no job thread is
+/// started, no zip removed, nothing launched.
+fn scripted_install(name: &str) -> DownloadRig {
+    let mut rig = download_rig(name);
+    rig.driver.set_requests_at_rest(true);
+    rig.app.install_seam.stale_after = || Some(RIG_STALE_AFTER);
+    rig.app.install_seam.fresh_read_within = RIG_FRESH_READ_WITHIN;
+    rig.app.install_seam.readers = rig_readers;
+    rig.app.install_seam.no_loop = |_| true;
+    rig.app.install_seam.spawn = install_no_thread;
+    rig.app.install_seam.run = Arc::new(|_, _, _, _| Outcome::NotStarted);
+    rig.app.install_seam.launch = Box::new(|_, _, done| done(Launch::Refused));
+    rig.app.install_seam.remove_zip = record_removal;
+    readers_at(ReaderCount::Known(0), Some(rig.start));
+    rig
+}
+
+/// The published bound the install's rig gives.
+const RIG_STALE_AFTER: Duration = Duration::from_secs(5);
+
+/// The wait for a served read the install's rig gives, whatever the
+/// system the tests run on (the product's is zero off macOS).
+const RIG_FRESH_READ_WITHIN: Duration = Duration::from_secs(11);
+
+/// A download rig whose found version's file is ready (planted) and shown
+/// `Ready` on a first pass at 0, with the set-up at rest, a known zero
+/// copied at the start, and the install's seams scripted: no job thread
+/// is started, no zip removed, nothing launched.
+fn install_rig(name: &str) -> DownloadRig {
+    let mut rig = scripted_install(name);
+    rig.found(signed_find("0.2.0"));
+    let file = crate::updater::update_file(&signed_find("0.2.0")).expect("a file");
+    let path = rig.dir.join(&file.name);
+    rig.app.download = Download::Ready { file, path };
+    rig.logic_at(0, Some(true), Some(true));
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+    rig
+}
+
+impl DownloadRig {
+    /// A shown, focused pass at `ms`.
+    fn at(&mut self, ms: u64) {
+        self.logic_at(ms, Some(true), Some(true));
+    }
+
+    fn instant(&self, ms: u64) -> Instant {
+        self.start + Duration::from_millis(ms)
+    }
+}
+
+#[test]
+fn a_press_on_ready_reads_the_extension_again_before_it_seals() {
+    let mut rig = install_rig("press-reads");
+    let before = rig.driver.refreshes();
+    rig.app.ask_install();
+    assert_eq!(rig.driver.refreshes(), before + 1);
+    assert!(rig.app.installing.pending.is_some());
+    rig.at(100);
+    assert!(
+        !rig.app.installing.sealed,
+        "nothing seals before the read is served"
+    );
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.sealed);
+    assert!(rig.app.installing.pending.is_none());
+    let begun = rig.app.installing.zip.as_ref().map(|zip| zip.version);
+    assert_eq!(begun, Some(version_of("0.2.0")));
+}
+
+/// A read that finds the extension off, a read that failed, and a read
+/// that says nothing was read while the extension still shows on: nothing
+/// is sealed and no press stays.
+#[test]
+fn a_press_begins_nothing_while_the_extension_is_off_or_unknown() {
+    for case in ["off", "failed", "nothing-read"] {
+        let mut rig = install_rig(&format!("press-{case}"));
+        rig.app.ask_install();
+        match case {
+            "off" => {
+                rig.switch_off();
+                rig.driver.serve_refreshes(LastRead::Answered);
+            }
+            "failed" => rig.driver.serve_refreshes(LastRead::Failed),
+            _ => rig.driver.serve_refreshes(LastRead::NothingRead),
+        }
+        rig.at(100);
+        assert!(rig.app.installing.pending.is_none(), "{case}");
+        assert!(!rig.app.installing.sealed, "{case}");
+        assert!(rig.app.installing.zip.is_none(), "{case}");
+    }
+}
+
+/// A press whose own read came back failed is dropped by the read itself,
+/// before `begin` is asked: its log line names the failed read.
+#[test]
+fn a_press_whose_read_failed_is_dropped_by_the_read_before_begin_is_asked() {
+    let mut rig = install_rig("press-read-failed-word");
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Failed);
+    let text = traced(|| rig.at(100));
+    assert!(rig.app.installing.pending.is_none());
+    assert!(text.contains("why=\"read-failed\""), "{text}");
+    assert!(!text.contains("why=\"extension\""), "{text}");
+}
+
+/// The driver's latest read is what counts: a failed one before the press
+/// does not stop the press's own answered read.
+#[test]
+fn a_later_answered_read_after_a_failed_one_lets_the_press_begin() {
+    let mut rig = install_rig("failed-then-answered");
+    rig.driver.serve_refreshes(LastRead::Failed);
+    rig.at(50);
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(100);
+    assert!(rig.app.installing.sealed);
+}
+
+#[test]
+fn a_pending_read_that_meets_its_bound_begins_nothing() {
+    let mut rig = install_rig("read-bound");
+    rig.app.ask_install();
+    let bound = u64::try_from(RIG_FRESH_READ_WITHIN.as_millis()).expect("ms");
+    rig.at(bound);
+    assert!(
+        rig.app.installing.pending.is_some(),
+        "not past its bound yet"
+    );
+    rig.at(bound + 1);
+    assert!(rig.app.installing.pending.is_none());
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(bound + 2);
+    assert!(
+        !rig.app.installing.sealed,
+        "an answer after the bound seals nothing"
+    );
+}
+
+/// With a wait of zero for a served read, the bound where there is no
+/// camera extension, a press whose read is not served in its own pass
+/// begins nothing and keeps nothing pending after the next pass, also
+/// once an answer comes.
+#[test]
+fn with_no_wait_for_a_read_a_press_not_served_in_its_own_pass_begins_nothing() {
+    let mut rig = install_rig("read-bound-zero");
+    rig.app.install_seam.fresh_read_within = Duration::ZERO;
+    rig.app.ask_install();
+    assert!(
+        rig.app.installing.pending.is_some(),
+        "pending in its own pass"
+    );
+    rig.at(100);
+    assert!(rig.app.installing.pending.is_none());
+    assert!(!rig.app.installing.sealed);
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.pending.is_none());
+    assert!(
+        !rig.app.installing.sealed,
+        "an answer after the bound seals nothing"
+    );
+}
+
+/// A known reader at the press ends it at once, remembered; a known zero
+/// clears what was remembered.
+#[test]
+fn a_reader_counted_at_the_press_is_remembered_and_a_known_zero_clears_it() {
+    let mut rig = install_rig("press-reader");
+    readers_at(ReaderCount::Known(1), Some(rig.start));
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(100);
+    assert!(rig.app.installing.pending.is_none());
+    assert!(!rig.app.installing.sealed);
+    assert!(rig.app.installing.held);
+    readers_at(ReaderCount::Unknown, None);
+    rig.at(150);
+    assert!(rig.app.installing.held, "an unknown count keeps it");
+    readers_at(ReaderCount::Known(0), Some(rig.instant(180)));
+    rig.at(200);
+    assert!(!rig.app.installing.held);
+}
+
+/// While a request of the set-up is alive `begin` is never asked; at rest
+/// a second read is asked, and only its answer seals.
+#[test]
+fn a_setup_wait_that_ends_at_rest_seals_only_after_a_second_served_read() {
+    let mut rig = install_rig("setup-wait");
+    rig.driver.set_requests_at_rest(false);
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(100);
+    let waiting = rig.app.installing.pending.as_ref().map(|p| p.phase);
+    assert!(
+        matches!(waiting, Some(Phase::SetupWait { .. })),
+        "{waiting:?}"
+    );
+    let asked = rig.driver.refreshes();
+    rig.at(200);
+    assert_eq!(rig.driver.refreshes(), asked);
+    rig.driver.set_requests_at_rest(true);
+    rig.at(300);
+    assert_eq!(rig.driver.refreshes(), asked + 1, "a second read");
+    assert!(!rig.app.installing.sealed, "begin is not asked at rest");
+    rig.at(400);
+    assert!(
+        !rig.app.installing.sealed,
+        "nor before the second read is served"
+    );
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(500);
+    assert!(rig.app.installing.sealed);
+}
+
+#[test]
+fn a_reader_seen_during_the_setup_wait_ends_it_held() {
+    let mut rig = install_rig("setup-reader");
+    rig.driver.set_requests_at_rest(false);
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(100);
+    readers_at(ReaderCount::Known(2), Some(rig.instant(150)));
+    rig.at(200);
+    assert!(rig.app.installing.pending.is_none());
+    assert!(rig.app.installing.held);
+}
+
+/// No driver: nothing can be read, so no ticket is asked and no press is
+/// kept. The press is tried once in that pass; with the no-driver facts
+/// (`DriverFacts::NOT_APPLICABLE`: the extension is not known ON)
+/// `try_begin`'s extension line drops it before the library is asked, so
+/// nothing is sealed and the machine gets no attempt.
+#[test]
+fn a_press_with_no_driver_begins_nothing_and_keeps_nothing_pending() {
+    let mut rig = install_rig("no-driver");
+    rig.app.driver = DriverSetupSeam::not_applicable();
+    rig.app.driver_now = DriverFacts::NOT_APPLICABLE;
+    let before = rig.driver.refreshes();
+    rig.app.begin_pending(false, rig.instant(10));
+    assert!(rig.app.installing.pending.is_none());
+    assert!(!rig.app.installing.sealed);
+    assert!(rig.app.installing.zip.is_none(), "no attempt was made");
+    assert_eq!(rig.driver.refreshes(), before);
+}
+
+#[test]
+fn a_wake_drops_a_pending_press() {
+    let mut rig = install_rig("wake");
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.app.woke_now = true;
+    rig.at(100);
+    assert!(rig.app.installing.pending.is_none());
+    assert!(!rig.app.installing.sealed);
+}
+
+#[test]
+fn a_stale_count_is_not_a_known_count() {
+    let mut rig = install_rig("stale");
+    let start = rig.start;
+    readers_at(ReaderCount::Known(0), Some(start));
+    assert_eq!(rig.app.readers_known(start + RIG_STALE_AFTER), Some(0));
+    let stale = start + RIG_STALE_AFTER + Duration::from_millis(1);
+    assert_eq!(rig.app.readers_known(stale), None);
+    readers_at(ReaderCount::Known(0), None);
+    assert_eq!(rig.app.readers_known(start), None, "no stamp");
+    readers_at(ReaderCount::Unknown, Some(start));
+    assert_eq!(rig.app.readers_known(start), None);
+    readers_at(ReaderCount::Known(3), Some(start));
+    rig.app.install_seam.stale_after = || None;
+    assert_eq!(rig.app.readers_known(start), None, "no published bound");
+}
+
+/// A press that has not begun, at `phase`, having waited for nothing.
+fn pending_at(phase: Phase) -> Pending {
+    Pending {
+        hand_on: false,
+        phase,
+        waited_for_setup: false,
+        waited_for_loop: false,
+    }
+}
+
+/// Each wait is entered at most once per press, in either order.
+#[test]
+fn the_setup_wait_and_the_loop_wait_are_each_entered_once() {
+    let t0 = Instant::now();
+    let later = t0 + Duration::from_secs(1);
+    let loop_first = after_try(
+        pending_at(Phase::LoopWait { since: t0 }),
+        Next::WaitForSetup,
+        later,
+    )
+    .expect("the setup wait is entered");
+    assert!(matches!(loop_first.phase, Phase::SetupWait { since } if since == later));
+    let reading = Pending {
+        phase: Phase::LoopWait { since: t0 },
+        waited_for_loop: true,
+        ..loop_first
+    };
+    assert!(
+        after_try(reading, Next::WaitForSetup, later).is_none(),
+        "the setup wait again"
+    );
+    let fresh = pending_at(Phase::SetupWait { since: t0 });
+    let looped = after_try(fresh, Next::WaitForLoop, later).expect("the loop wait is entered");
+    assert!(looped.waited_for_loop);
+    let staying = after_try(looped, Next::WaitForLoop, later + Duration::from_secs(1))
+        .expect("a loop wait stays");
+    assert!(matches!(staying.phase, Phase::LoopWait { since } if since == later));
+    let again = Pending {
+        phase: Phase::SetupWait { since: t0 },
+        ..staying
+    };
+    assert!(
+        after_try(again, Next::WaitForLoop, later).is_none(),
+        "the loop wait again"
+    );
+    assert!(
+        after_try(
+            pending_at(Phase::LoopWait { since: t0 }),
+            Next::Ended,
+            later
+        )
+        .is_none()
+    );
+}
+
+/// Each phase has its own bound, counted from its own `since`.
+#[test]
+fn each_phase_has_its_own_bound() {
+    let t0 = Instant::now();
+    let fresh = Duration::from_secs(11);
+    let ask_again = Duration::from_secs(8);
+    let (ticket, _) = {
+        let (handle, _control) = fake_driver_setup();
+        (handle.refresh(), ())
+    };
+    let reading = Phase::Reading { ticket, since: t0 };
+    assert!(!expired(&reading, t0 + fresh, fresh, ask_again));
+    assert!(expired(
+        &reading,
+        t0 + fresh + Duration::from_millis(1),
+        fresh,
+        ask_again
+    ));
+    for phase in [
+        Phase::SetupWait { since: t0 },
+        Phase::LoopWait { since: t0 },
+    ] {
+        assert!(!expired(&phase, t0 + ask_again, fresh, ask_again));
+        let past = t0 + ask_again + Duration::from_millis(1);
+        assert!(expired(&phase, past, fresh, ask_again));
+    }
+}
+
+// ---- the machine's steps, its ends and what 버전 shows ----
+
+thread_local! {
+    /// The answers the scripted worker gives, in order.
+    static INSTALL_ANSWERS: RefCell<std::collections::VecDeque<Outcome>> =
+        const { RefCell::new(std::collections::VecDeque::new()) };
+    /// The install's job a held spawn kept.
+    static HELD_INSTALL: RefCell<Option<Box<dyn FnOnce() + Send>>> = RefCell::new(None);
+}
+
+/// Keeps the install's job until [`run_held_install`].
+fn install_held(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    HELD_INSTALL.with(|held| *held.borrow_mut() = Some(job));
+    Ok(())
+}
+
+fn run_held_install() {
+    let job = HELD_INSTALL.with(|held| held.borrow_mut().take());
+    job.expect("a held install job")();
+}
+
+/// The worker answers `answers` in order (then `NotStarted`), recording
+/// each job; started by `spawn`.
+fn queued_jobs(app: &mut App, spawn: Spawn, answers: Vec<Outcome>) {
+    INSTALL_JOBS.with(|jobs| jobs.borrow_mut().clear());
+    INSTALL_ANSWERS.with(|queue| *queue.borrow_mut() = answers.into());
+    app.install_seam.spawn = spawn;
+    app.install_seam.run = Arc::new(|job, dir, verdict, abandoned| {
+        let seen = (
+            job,
+            dir.to_path_buf(),
+            verdict.clone(),
+            abandoned.load(Ordering::SeqCst),
+        );
+        INSTALL_JOBS.with(|jobs| jobs.borrow_mut().push(seen));
+        INSTALL_ANSWERS.with(|queue| {
+            queue
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(Outcome::NotStarted)
+        })
+    });
+}
+
+/// The install rig pressed, its read served and sealed at 200 ms.
+fn sealed_rig(name: &str, spawn: Spawn, answers: Vec<Outcome>) -> DownloadRig {
+    let mut rig = install_rig(name);
+    queued_jobs(&mut rig.app, spawn, answers);
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.sealed);
+    rig
+}
+
+/// A known zero copied after the seal's bound, and the pass at 5300 ms
+/// that hands the prepare job over.
+fn to_prepare(rig: &mut DownloadRig) {
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5300)));
+    rig.at(5300);
+    assert!(rig.app.installing.job.is_some(), "the prepare job is out");
+}
+
+fn leaving(app: &mut App) -> bool {
+    app.update_look().is_some_and(|shown| shown.leaving_note)
+}
+
+#[test]
+fn installing_is_shown_from_the_press_and_the_version_screen_says_that_leaving_stops_it() {
+    let mut rig = install_rig("installing-shown");
+    let version = version_of("0.2.0");
+    rig.app.set_screen(&rig.ctx, Screen::Version);
+    rig.app.ask_install();
+    assert_eq!(rig.app.install_shown, InstallShown::Installing(version));
+    assert!(leaving(&mut rig.app));
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.sealed);
+    assert_eq!(rig.app.install_shown, InstallShown::Installing(version));
+    assert!(leaving(&mut rig.app));
+}
+
+#[test]
+fn a_reader_counted_shows_ready_held_and_a_known_zero_brings_ready_back() {
+    let mut rig = install_rig("ready-held");
+    let version = version_of("0.2.0");
+    readers_at(ReaderCount::Known(1), Some(rig.start));
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(100);
+    assert_eq!(rig.app.install_shown, InstallShown::ReadyHeld(version));
+    readers_at(ReaderCount::Unknown, None);
+    rig.at(150);
+    assert_eq!(rig.app.install_shown, InstallShown::ReadyHeld(version));
+    readers_at(ReaderCount::Known(0), Some(rig.instant(180)));
+    rig.at(200);
+    assert_eq!(rig.app.install_shown, InstallShown::Ready(version));
+}
+
+#[test]
+fn the_machine_is_stepped_while_the_window_is_hidden() {
+    let mut rig = sealed_rig("hidden-step", install_inline, vec![]);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5300)));
+    rig.app.hidden = true;
+    rig.logic_at(5300, Some(false), Some(false));
+    assert!(matches!(install_jobs().last(), Some((Job::Prepare(_), ..))));
+}
+
+/// A refused bundle is by hand: the failure is shown, its file is barred
+/// for the run and the ready download ends.
+#[test]
+fn a_refused_bundle_is_by_hand_and_that_file_is_not_fetched_again() {
+    use crate::platform::BundleRefusal;
+    let refused = Outcome::Prepared(crate::updater::Prepared::Refused(
+        BundleRefusal::Signature,
+        true,
+    ));
+    let mut rig = sealed_rig("refused", install_inline, vec![refused]);
+    to_prepare(&mut rig);
+    rig.at(5400);
+    let version = version_of("0.2.0");
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Failed(InstallRetry::ByHand, version)
+    );
+    assert!(matches!(rig.app.download, Download::None));
+    assert_eq!(rig.app.refused.len(), 1);
+    assert!(!rig.app.installing.sealed);
+}
+
+/// After a postponement the machine drains the job it started: `Installing`
+/// stands until it is idle, without the leaving sentence; then `Ready`.
+#[test]
+fn after_a_postponement_installing_is_shown_until_the_machine_is_idle() {
+    let abandoned = Outcome::Prepared(crate::updater::Prepared::Abandoned { discarded: true });
+    let mut rig = sealed_rig("drain", install_held, vec![abandoned]);
+    to_prepare(&mut rig);
+    rig.app.woke_now = true;
+    rig.at(5350);
+    let version = version_of("0.2.0");
+    assert!(!rig.app.installing.sealed);
+    assert_eq!(rig.app.install_shown, InstallShown::Installing(version));
+    assert!(!leaving(&mut rig.app));
+    rig.app.ask_install();
+    assert!(
+        rig.app.installing.pending.is_none(),
+        "no press while draining"
+    );
+    run_held_install();
+    rig.at(5400);
+    assert_eq!(rig.app.install_shown, InstallShown::Ready(version));
+}
+
+/// The abandoned job's own failure is reported a second time and shown.
+#[test]
+fn a_second_report_from_the_drain_is_shown() {
+    let failed = Outcome::Prepared(crate::updater::Prepared::Unpack(
+        crate::platform::UnpackError::Tool,
+    ));
+    let mut rig = sealed_rig("drain-report", install_held, vec![failed]);
+    to_prepare(&mut rig);
+    rig.app.woke_now = true;
+    rig.at(5350);
+    run_held_install();
+    rig.at(5400);
+    let version = version_of("0.2.0");
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Failed(InstallRetry::Again, version)
+    );
+}
+
+// ---- demands, the quit, the exit, the restart, the driver, the wake ----
+
+impl DownloadRig {
+    /// A logic pass at `ms` in which `act` runs with the window's context
+    /// after `on_logic`; the commands the pass sent.
+    fn acting(
+        &mut self,
+        ms: u64,
+        mut act: impl FnMut(&mut App, &egui::Context, Instant),
+    ) -> Vec<ViewportCommand> {
+        let at = self.instant(ms);
+        let app = &mut self.app;
+        let output = self.ctx.run_logic(
+            &input_focused(Some(true), false, Some(true), Vec::new()),
+            |ctx| {
+                app.on_logic(ctx, at);
+                act(app, ctx, at);
+            },
+        );
+        output
+            .viewport_commands
+            .get(&ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+/// A sealed rig on 버전: entered before the press, as a user does.
+fn sealed_on_version(name: &str) -> DownloadRig {
+    let mut rig = install_rig(name);
+    rig.app.set_screen(&rig.ctx, Screen::Version);
+    queued_jobs(&mut rig.app, install_inline, vec![]);
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.sealed);
+    rig
+}
+
+/// Leaving 버전 while sealed: the machine is stepped with the demand and
+/// unseals in that same call, before the screen changes.
+#[test]
+fn a_demand_steps_the_machine_at_once_and_then_the_screen_changes() {
+    let mut rig = sealed_on_version("demand-screen");
+    let ctx = rig.ctx.clone();
+    let at_unseal = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&at_unseal);
+    rig.app.installing.told_unseal = Some(Box::new(move |screen| {
+        recorded.borrow_mut().push(screen);
+    }));
+    rig.app.set_screen(&ctx, Screen::Settings);
+    assert_eq!(*at_unseal.borrow(), [Screen::Version], "unsealed on 버전");
+    assert!(!rig.app.installing.sealed);
+    assert!(!rig.app.saved.sealed);
+    assert_eq!(rig.app.screen, Screen::Settings);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+}
+
+/// The three places a screen or the window is asked for each report a
+/// demand: a change of screen, `show_on` with the same screen, and the
+/// reopen notice that shows the window where it is.
+#[test]
+fn the_three_places_report_a_demand() {
+    for place in ["set_screen", "show_on", "reopen"] {
+        let mut rig = sealed_on_version(&format!("demand-{place}"));
+        let (sender, notices) = mpsc::channel();
+        rig.app.opened_again = notices;
+        rig.acting(300, |app, ctx, _| match place {
+            "set_screen" => app.set_screen(ctx, Screen::Main),
+            "show_on" => app.show_on(ctx, Screen::Version),
+            _ => {
+                sender.send(()).expect("the notice");
+                app.drain_opened_again(ctx, false);
+            }
+        });
+        assert!(!rig.app.installing.sealed, "{place}");
+    }
+}
+
+/// A pending press is dropped by a screen change, the reopen notice and a
+/// quit; the read's answer afterwards seals nothing.
+#[test]
+fn a_pending_press_is_dropped_by_a_screen_change_the_reopen_notice_or_a_quit_and_begins_nothing() {
+    for place in ["set_screen", "reopen", "quit"] {
+        let mut rig = install_rig(&format!("pending-{place}"));
+        rig.app.set_screen(&rig.ctx, Screen::Version);
+        let (sender, notices) = mpsc::channel();
+        rig.app.opened_again = notices;
+        rig.app.ask_install();
+        rig.acting(100, |app, ctx, now| match place {
+            "set_screen" => app.set_screen(ctx, Screen::Settings),
+            "reopen" => {
+                sender.send(()).expect("the notice");
+                app.drain_opened_again(ctx, false);
+            }
+            _ => app.tray_quit(ctx, now),
+        });
+        assert!(rig.app.installing.pending.is_none(), "{place}");
+        rig.driver.serve_refreshes(LastRead::Answered);
+        rig.at(200);
+        assert!(!rig.app.installing.sealed, "{place}");
+    }
+}
+
+/// A reopen notice in a closing pass still ends a sealed install.
+#[test]
+fn a_reopen_notice_in_a_closing_pass_still_ends_a_sealed_install() {
+    let mut rig = sealed_on_version("reopen-closing");
+    let (sender, notices) = mpsc::channel();
+    rig.app.opened_again = notices;
+    rig.acting(300, |app, ctx, _| {
+        sender.send(()).expect("the notice");
+        app.drain_opened_again(ctx, true);
+    });
+    assert!(!rig.app.installing.sealed);
+}
+
+/// After the hand-over the reopen notice shows nothing and ends nothing.
+#[test]
+fn after_the_hand_over_no_reopen_acts() {
+    let mut rig = sealed_on_version("after-hand-over");
+    rig.app.installing.handed_over = true;
+    rig.app.hidden = true;
+    let (sender, notices) = mpsc::channel();
+    rig.app.opened_again = notices;
+    let sent = rig.acting(300, |app, ctx, _| {
+        sender.send(()).expect("the notice");
+        app.drain_opened_again(ctx, false);
+    });
+    assert!(rig.app.installing.sealed);
+    assert!(rig.app.hidden);
+    assert!(!sent.contains(&ViewportCommand::Visible(true)));
+}
+
+/// After the hand-over the tray's Open, Settings and Help show nothing:
+/// no input of the window exists while the swap runs.
+#[test]
+fn after_the_hand_over_the_trays_open_settings_and_help_show_nothing() {
+    let mut rig = sealed_on_version("tray-after-hand-over");
+    let record = tray_on(&mut rig.app);
+    rig.app.installing.handed_over = true;
+    rig.app.hidden = true;
+    let sent = rig.acting(300, |app, ctx, now| {
+        for event in [TrayEvent::Open, TrayEvent::Settings, TrayEvent::Help] {
+            record.borrow_mut().queued.push(event);
+        }
+        app.drain_tray(ctx, now);
+    });
+    assert!(rig.app.hidden);
+    assert_eq!(rig.app.screen, Screen::Version);
+    assert!(!sent.contains(&ViewportCommand::Visible(true)));
+}
+
+/// The tray's Quit before the hand-over postpones the install, then the
+/// ordinary quit runs; after it, the quit is only recorded for the machine
+/// and no viewport is closed.
+#[test]
+fn the_trays_quit_during_an_install_is_an_input_and_closes_no_viewport() {
+    let mut rig = sealed_on_version("tray-quit-sealed");
+    let sent = rig.acting(300, |app, ctx, now| app.tray_quit(ctx, now));
+    assert!(!rig.app.installing.sealed);
+    assert!(rig.app.quitting);
+    assert!(sent.contains(&ViewportCommand::Close));
+
+    let mut rig = sealed_on_version("tray-quit-handed-over");
+    rig.app.installing.handed_over = true;
+    let sent = rig.acting(300, |app, ctx, now| app.tray_quit(ctx, now));
+    assert!(rig.app.installing.quit);
+    assert!(!rig.app.quitting);
+    assert!(!sent.contains(&ViewportCommand::Close));
+}
+
+/// With no tray a close quits: while sealed it is first given to the
+/// machine as a quit, which unseals, and then the quit goes ahead.
+#[test]
+fn a_close_that_quits_while_sealed_is_a_quit_to_the_machine() {
+    let mut rig = sealed_on_version("close-quits");
+    assert!(rig.app.tray.is_none());
+    rig.acting(300, |app, ctx, _| app.on_close_request(ctx));
+    assert!(!rig.app.installing.sealed);
+    assert!(rig.app.quitting);
+}
+
+/// Starts the install's job on a thread of its own.
+fn install_thread(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    std::thread::spawn(job);
+    Ok(())
+}
+
+/// The exit path, during the swap, waits for the swap's answer on the
+/// worker and steps the machine with the quit: the new bundle is in place
+/// and nothing is launched.
+#[test]
+fn on_exit_waits_for_the_swap_and_steps_with_the_quit() {
+    let ready = Outcome::Prepared(crate::updater::Prepared::Ready);
+    let mut rig = sealed_rig("exit-swap", install_inline, vec![ready]);
+    to_prepare(&mut rig);
+    rig.at(5400);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5450)));
+    rig.app.install_seam.spawn = install_thread;
+    rig.app.install_seam.run = Arc::new(|job, _, _, _| match job {
+        Job::Swap(_) => Outcome::Swapped(crate::platform::Swapped::Done { touched: true }),
+        _ => Outcome::NotStarted,
+    });
+    let launches = Arc::new(Mutex::new(0));
+    let counted = Arc::clone(&launches);
+    rig.app.install_seam.launch = Box::new(move |_, _, done| {
+        *counted.lock().expect("the count") += 1;
+        done(Launch::Launched);
+    });
+    rig.app.restart_seam.release = Box::new(|| true);
+    rig.at(5450);
+    assert!(rig.app.installing.handed_over, "the swap is handed over");
+    eframe::App::on_exit(&mut rig.app, None);
+    let holds = rig
+        .app
+        .installing
+        .machine
+        .as_ref()
+        .is_some_and(Install::holds_exit);
+    assert!(!holds);
+    assert_eq!(*launches.lock().expect("the count"), 0);
+}
+
+/// A rig whose swap job was handed over at 5450 ms, started by `spawn` and
+/// answered by `swap`; its launches are counted, and the lock's release
+/// succeeds.
+fn swapping_rig(name: &str, spawn: Spawn, swap: Outcome) -> (DownloadRig, Arc<Mutex<u32>>) {
+    let ready = Outcome::Prepared(crate::updater::Prepared::Ready);
+    let mut rig = sealed_rig(name, install_inline, vec![ready]);
+    to_prepare(&mut rig);
+    rig.at(5400);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5450)));
+    rig.app.install_seam.spawn = spawn;
+    rig.app.install_seam.run = Arc::new(move |job, _, _, _| match job {
+        Job::Swap(_) => swap.clone(),
+        _ => Outcome::NotStarted,
+    });
+    let launches = Arc::new(Mutex::new(0));
+    let counted = Arc::clone(&launches);
+    rig.app.install_seam.launch = Box::new(move |_, _, done| {
+        *counted.lock().expect("the count") += 1;
+        done(Launch::Launched);
+    });
+    rig.app.restart_seam.release = Box::new(|| true);
+    rig.at(5450);
+    assert!(rig.app.installing.handed_over, "the swap is handed over");
+    (rig, launches)
+}
+
+fn holds_exit(app: &App) -> bool {
+    app.installing
+        .machine
+        .as_ref()
+        .is_some_and(Install::holds_exit)
+}
+
+/// The swap's worker ends with no answer during the exit: the step answers
+/// `Panicked`, what is at the path is unknown, the last window is recorded
+/// but nothing is shown, the loop ends and nothing is launched.
+#[test]
+fn a_swap_worker_gone_without_an_answer_at_exit_ends_the_wait_and_shows_nothing() {
+    let swap = Outcome::Swapped(crate::platform::Swapped::Done { touched: true });
+    let (mut rig, launches) = swapping_rig("exit-dropped", install_dropped, swap);
+    eframe::App::on_exit(&mut rig.app, None);
+    assert!(!holds_exit(&rig.app));
+    assert_eq!(rig.app.installing.last_window, Some(AtPath::Unknown));
+    assert!(rig.app.hidden, "nothing is shown");
+    assert_eq!(*launches.lock().expect("the count"), 0);
+}
+
+/// A swap that could not be started leaves its answer held: the exit path
+/// steps it with no receive on an absent job, and the wait ends.
+#[test]
+fn a_swap_not_started_at_exit_is_stepped_with_no_receive() {
+    let swap = Outcome::Swapped(crate::platform::Swapped::Done { touched: true });
+    let (mut rig, launches) = swapping_rig("exit-not-started", install_no_thread, swap);
+    assert_eq!(rig.app.installing.held_answer, Some(Outcome::NotStarted));
+    assert!(rig.app.installing.job.is_none());
+    eframe::App::on_exit(&mut rig.app, None);
+    assert!(!holds_exit(&rig.app));
+    assert_eq!(*launches.lock().expect("the count"), 0);
+}
+
+/// The exit path has no window context: it steps the machine to the
+/// swap's end, and the last window it would show is recorded only.
+#[test]
+fn the_exit_path_steps_without_a_window_context() {
+    let at_path = crate::platform::AtPath::Nothing;
+    let swap = Outcome::Swapped(crate::platform::Swapped::NoAppInPlace { at_path });
+    let (mut rig, launches) = swapping_rig("exit-no-context", install_thread, swap);
+    eframe::App::on_exit(&mut rig.app, None);
+    assert!(!holds_exit(&rig.app));
+    assert_eq!(rig.app.installing.last_window, Some(at_path));
+    assert!(rig.app.hidden, "nothing is shown");
+    assert!(rig.app.tray.is_none());
+    assert_eq!(*launches.lock().expect("the count"), 0);
+}
+
+/// A restart drops a pending press before it releases the lock: a guard,
+/// built by setting the state directly (the restart rule cannot reach it).
+#[test]
+fn fire_drops_a_pending_press_first() {
+    let mut rig = install_rig("fire");
+    rig.app.ask_install();
+    assert!(rig.app.installing.pending.is_some());
+    rig.acting(100, |app, ctx, now| {
+        assert!(
+            app.installing.pending.is_some(),
+            "still pending before the restart"
+        );
+        app.fire(ctx, now);
+    });
+    assert!(rig.app.installing.pending.is_none());
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(!rig.app.installing.sealed);
+}
+
+/// From the seal on, the driver is asked neither for a request nor for a
+/// read, though 버전 is shown longer than its own re-read period.
+#[test]
+fn the_driver_is_asked_nothing_from_the_seal_to_the_end() {
+    let mut rig = sealed_on_version("driver-alone");
+    rig.app.install_seam.spawn = install_held;
+    let (requests, refreshes) = (rig.driver.requests(), rig.driver.refreshes());
+    for ms in [300, 2_000, 5_250, 5_400, 6_000] {
+        readers_at(ReaderCount::Known(0), Some(rig.instant(ms)));
+        rig.at(ms);
+    }
+    assert!(rig.app.installing.job.is_some(), "the prepare job is out");
+    assert!(rig.app.installing.current());
+    assert_eq!(rig.driver.requests(), requests);
+    assert_eq!(rig.driver.refreshes(), refreshes);
+}
+
+/// The gaps are measured once per pass, before the logic pass, and the
+/// same measure feeds the wake and the schedule. Read by lines from text
+/// with either line ending.
+#[test]
+fn one_measure_of_the_gaps_feeds_the_wake_and_the_schedule() {
+    let text = include_str!("../app.rs").replace("\r\n", "\n");
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let body = |signature: &str| -> Vec<&str> {
+        let start = lines
+            .iter()
+            .position(|line| line.starts_with(signature))
+            .unwrap_or_else(|| panic!("{signature}"));
+        lines[start..]
+            .iter()
+            .take_while(|line| **line != "}")
+            .copied()
+            .collect()
+    };
+    let logic = body("fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame)");
+    let at = |needle: &str| logic.iter().position(|line| line.contains(needle));
+    let measured = at("measure_gaps(").expect("one measure");
+    assert_eq!(
+        logic
+            .iter()
+            .filter(|line| line.contains("measure_gaps("))
+            .count(),
+        1
+    );
+    let woke = at("schedule::woke(gaps)").expect("the wake from it");
+    let pass = at("on_logic(").expect("the logic pass");
+    let schedule = at("pass_schedule(gaps)").expect("the schedule from it");
+    assert!(measured < woke && woke < pass && pass < schedule);
+    let scheduled = body("fn pass_schedule(");
+    assert!(!scheduled.iter().any(|line| line.contains("clocks.replace")));
+}
+
+// ---- the loop's wait ----
+
+thread_local! {
+    /// Whether the rig's keeper has no loop.
+    static NO_LOOP: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+fn rig_no_loop(_keeper: &Keeper) -> bool {
+    NO_LOOP.with(std::cell::Cell::get)
+}
+
+/// An install rig whose keeper's loop is `alive` (scripted), pressed and
+/// its read served, after the pass at 100 ms that meets the loop.
+fn loop_rig(name: &str) -> DownloadRig {
+    let mut rig = install_rig(name);
+    rig.app.install_seam.no_loop = rig_no_loop;
+    NO_LOOP.with(|no_loop| no_loop.set(false));
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(100);
+    let phase = rig.app.installing.pending.as_ref().map(|p| p.phase);
+    assert!(matches!(phase, Some(Phase::LoopWait { .. })), "{phase:?}");
+    assert!(!rig.app.installing.sealed);
+    rig
+}
+
+#[test]
+fn a_loop_still_ending_is_waited_for_and_then_the_install_begins() {
+    let mut rig = loop_rig("loop-wait");
+    rig.at(200);
+    assert!(!rig.app.installing.sealed, "the loop still ends");
+    NO_LOOP.with(|no_loop| no_loop.set(true));
+    rig.at(300);
+    assert!(rig.app.installing.sealed);
+}
+
+/// A read the driver made by itself during the wait publishes FAILED with
+/// no new ticket: nothing begins, also once the loop is gone.
+#[test]
+fn a_failed_read_published_during_the_loop_wait_begins_nothing() {
+    let mut rig = loop_rig("loop-failed");
+    rig.driver.serve_refreshes(LastRead::Failed);
+    NO_LOOP.with(|no_loop| no_loop.set(true));
+    rig.at(200);
+    assert!(rig.app.installing.pending.is_none());
+    assert!(!rig.app.installing.sealed);
+}
+
+/// The driver's latest read counts: one that failed after the press's
+/// answered read drops the press while the loop still ends.
+#[test]
+fn a_failed_read_after_the_answered_one_drops_the_press() {
+    let mut rig = loop_rig("loop-failed-later");
+    rig.driver.serve_refreshes(LastRead::Failed);
+    rig.at(200);
+    assert!(rig.app.installing.pending.is_none());
+    NO_LOOP.with(|no_loop| no_loop.set(true));
+    rig.at(300);
+    assert!(!rig.app.installing.sealed);
+}
+
+#[test]
+fn the_loop_wait_ends_at_its_bound() {
+    let mut rig = loop_rig("loop-bound");
+    let bound = super::install::ask_again_bound(System::Macos);
+    let bound = u64::try_from(bound.as_millis()).expect("ms");
+    rig.at(100 + bound);
+    assert!(
+        rig.app.installing.pending.is_some(),
+        "not past its bound yet"
+    );
+    rig.at(100 + bound + 1);
+    assert!(rig.app.installing.pending.is_none());
+    NO_LOOP.with(|no_loop| no_loop.set(true));
+    rig.at(100 + bound + 2);
+    assert!(!rig.app.installing.sealed);
+}
+
+// ---- the hand-on ----
+
+/// A scripted install rig on 버전 under an offer, whose press started a
+/// held download at 0 ms; the window shown and focused.
+fn hand_on_rig(name: &str) -> DownloadRig {
+    let mut rig = scripted_install(name);
+    rig.found(signed_find("0.2.0"));
+    rig.app.set_screen(&rig.ctx, Screen::Version);
+    rig.at(0);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+    rig.app.ask_install();
+    assert_eq!(take_download_spawns(), 1);
+    assert!(rig.app.installing.pressed_download);
+    rig
+}
+
+/// The download's verdict is read in the pass at `ms`, the window as given.
+fn verdict_at(rig: &mut DownloadRig, ms: u64, visible: Option<bool>, focused: Option<bool>) {
+    run_held_download();
+    rig.logic_at(ms, visible, focused);
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+}
+
+fn handed_on(rig: &DownloadRig) -> bool {
+    rig.app
+        .installing
+        .pending
+        .is_some_and(|pending| pending.hand_on)
+}
+
+#[test]
+fn a_pressed_download_that_ends_ready_goes_on_to_install_without_another_press() {
+    let mut rig = hand_on_rig("hand-on");
+    let presses = rig.app.install_presses;
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    assert!(handed_on(&rig));
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.sealed);
+    assert_eq!(rig.app.install_presses, presses);
+}
+
+#[test]
+fn the_hand_on_reads_the_extension_again_before_it_seals() {
+    let mut rig = hand_on_rig("hand-on-read");
+    let before = rig.driver.refreshes();
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    assert_eq!(rig.driver.refreshes(), before + 1);
+    rig.at(150);
+    assert!(!rig.app.installing.sealed);
+}
+
+#[test]
+fn ready_is_never_shown_between_downloading_and_installing_in_a_hand_on() {
+    let mut rig = hand_on_rig("hand-on-shown");
+    let version = version_of("0.2.0");
+    assert_eq!(rig.app.install_shown, InstallShown::Downloading(version));
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    assert_eq!(rig.app.install_shown, InstallShown::Installing(version));
+}
+
+/// The verdict's pass withholds the hand-on unless the window is visible,
+/// focused, on 버전 and Garim launches no successor; the file then rests
+/// at `Ready`.
+fn rests_at_ready(
+    name: &str,
+    set_up: impl FnOnce(&mut DownloadRig),
+    visible: Option<bool>,
+    focused: Option<bool>,
+) {
+    let mut rig = hand_on_rig(name);
+    set_up(&mut rig);
+    // A hand-on begun and dropped in the same pass would still have
+    // cleared the reader end; with the count unknown nothing else does.
+    readers_at(ReaderCount::Unknown, None);
+    rig.app.installing.held = true;
+    verdict_at(&mut rig, 100, visible, focused);
+    assert!(rig.app.installing.held, "{name}: no hand-on was begun");
+    assert!(rig.app.installing.pending.is_none(), "{name}");
+    assert!(
+        !rig.app.installing.pressed_download,
+        "{name}: the mark is taken"
+    );
+    let shown = rig.app.install_shown;
+    assert!(
+        !matches!(shown, InstallShown::Installing(_)),
+        "{name}: {shown:?}"
+    );
+}
+
+#[test]
+fn a_download_that_ends_while_another_screen_is_shown_rests_at_ready() {
+    rests_at_ready(
+        "other-screen",
+        |rig| rig.app.set_screen(&rig.ctx, Screen::Settings),
+        Some(true),
+        Some(true),
+    );
+}
+
+#[test]
+fn a_download_that_ends_behind_a_window_hidden_to_the_tray_rests_at_ready() {
+    rests_at_ready(
+        "hidden",
+        |rig| rig.app.hidden = true,
+        Some(true),
+        Some(true),
+    );
+}
+
+#[test]
+fn a_download_that_ends_while_the_window_is_not_visible_or_its_visibility_is_unknown_rests_at_ready()
+ {
+    rests_at_ready("not-visible", |_| {}, Some(false), Some(true));
+    rests_at_ready("visibility-unknown", |_| {}, None, Some(true));
+}
+
+#[test]
+fn a_download_that_ends_while_the_window_has_no_focus_or_its_focus_is_unknown_rests_at_ready() {
+    rests_at_ready("no-focus", |_| {}, Some(true), Some(false));
+    rests_at_ready("focus-unknown", |_| {}, Some(true), None);
+}
+
+/// The reports of the verdict's own pass are read, not the pass before.
+#[test]
+fn a_verdict_read_in_the_pass_the_window_loses_the_focus_rests_at_ready() {
+    rests_at_ready("focus-lost", |rig| rig.at(50), Some(true), Some(false));
+}
+
+#[test]
+fn a_verdict_read_while_a_restart_is_launching_begins_nothing() {
+    rests_at_ready(
+        "launching",
+        |rig| rig.app.attempt = Attempt::Launching,
+        Some(true),
+        Some(true),
+    );
+}
+
+#[test]
+fn a_restart_that_failed_earlier_in_the_run_does_not_withhold() {
+    let mut rig = hand_on_rig("restart-failed");
+    rig.app.attempt = Attempt::Failed;
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    assert!(handed_on(&rig));
+}
+
+#[test]
+fn a_wake_seen_in_the_verdicts_own_pass_withholds() {
+    rests_at_ready(
+        "wake-same-pass",
+        |rig| rig.app.woke_now = true,
+        Some(true),
+        Some(true),
+    );
+}
+
+/// A wake in the verdict's own pass withholds the hand-on before it is
+/// decided: no read of the extension is asked for it, and the remembered
+/// reader end stays.
+#[test]
+fn a_wake_seen_in_the_verdicts_own_pass_asks_no_read_and_keeps_the_reader_end() {
+    let mut rig = hand_on_rig("wake-no-read");
+    // Unknown, so that only a hand-on could clear the reader end.
+    readers_at(ReaderCount::Unknown, None);
+    rig.app.installing.held = true;
+    let before = rig.driver.refreshes();
+    rig.app.woke_now = true;
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    assert_eq!(rig.driver.refreshes(), before, "no read is asked");
+    assert!(rig.app.installing.held, "the reader end stays");
+}
+
+#[test]
+fn a_wake_during_the_download_leaves_ready() {
+    rests_at_ready(
+        "wake-before",
+        |rig| {
+            rig.app.woke_now = true;
+            rig.at(50);
+        },
+        Some(true),
+        Some(true),
+    );
+}
+
+#[test]
+fn leaving_and_returning_to_the_version_screen_before_the_verdict_still_goes_on() {
+    let mut rig = hand_on_rig("leave-return");
+    rig.app.set_screen(&rig.ctx, Screen::Settings);
+    rig.at(50);
+    rig.app.set_screen(&rig.ctx, Screen::Version);
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    assert!(handed_on(&rig));
+}
+
+/// A hand-on's pending press is dropped in any pass before `begin` in
+/// which the window is hidden, not reported visible or without the focus
+/// (each, also a report that turns unknown); a press's own is not.
+#[test]
+fn a_hand_ons_pending_press_is_dropped_when_the_window_is_hidden_is_no_longer_reported_visible_or_loses_the_focus_before_begin()
+ {
+    let cases: [(&str, Option<bool>, Option<bool>, bool); 5] = [
+        ("hidden", Some(true), Some(true), true),
+        ("not-visible", Some(false), Some(true), false),
+        ("visibility-unknown", None, Some(true), false),
+        ("no-focus", Some(true), Some(false), false),
+        ("focus-unknown", Some(true), None, false),
+    ];
+    for (case, visible, focused, hide) in cases {
+        let mut rig = hand_on_rig(&format!("hand-on-drop-{case}"));
+        verdict_at(&mut rig, 100, Some(true), Some(true));
+        assert!(handed_on(&rig), "{case}");
+        rig.app.hidden = hide;
+        rig.logic_at(150, visible, focused);
+        assert!(rig.app.installing.pending.is_none(), "{case}");
+    }
+    let mut rig = install_rig("press-kept");
+    rig.app.ask_install();
+    rig.logic_at(150, Some(true), Some(false));
+    assert!(
+        rig.app.installing.pending.is_some(),
+        "a press's own is kept"
+    );
+}
+
+/// From the seal on, a hand-on is a pressed install like any other: the
+/// focus lost keeps it, leaving 버전 ends it.
+#[test]
+fn after_the_seal_a_hand_on_is_ended_and_kept_by_the_same_acts_as_any_pressed_install() {
+    let mut rig = hand_on_rig("hand-on-sealed");
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.sealed);
+    rig.logic_at(300, Some(true), Some(false));
+    assert!(rig.app.installing.sealed, "losing the focus keeps it");
+    rig.app.set_screen(&rig.ctx, Screen::Settings);
+    assert!(!rig.app.installing.sealed, "leaving 버전 ends it");
+}
+
+#[test]
+fn a_hand_on_that_could_not_begin_is_not_tried_again_and_a_new_press_gets_its_own_hand_on() {
+    let mut rig = hand_on_rig("hand-on-once");
+    rig.switch_off();
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.pending.is_none());
+    rig.switch_on();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    for ms in [300, 400] {
+        rig.at(ms);
+        assert!(rig.app.installing.pending.is_none(), "{ms}");
+    }
+    rig.app.ask_install();
+    let own = rig.app.installing.pending.expect("a press of its own");
+    assert!(!own.hand_on);
+}
+
+#[test]
+fn a_hand_on_that_cannot_begin_ends_as_a_press_on_ready_would() {
+    let version = version_of("0.2.0");
+    let mut rig = hand_on_rig("hand-on-reader");
+    readers_at(ReaderCount::Known(1), Some(rig.start));
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(150);
+    assert_eq!(rig.app.install_shown, InstallShown::ReadyHeld(version));
+    let mut rig = hand_on_rig("hand-on-off");
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    rig.switch_off();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(150);
+    let off = InstallShown::NotHere(InstallNotHere::CameraOff, version);
+    assert_eq!(rig.app.install_shown, off);
+}
+
+#[test]
+fn a_file_left_ready_by_a_postponement_or_a_withheld_hand_on_is_not_begun_again_by_itself() {
+    let mut rig = hand_on_rig("withheld");
+    verdict_at(&mut rig, 100, Some(true), Some(false));
+    for ms in [200, 300, 400] {
+        rig.at(ms);
+        assert!(rig.app.installing.pending.is_none(), "{ms}");
+    }
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+}
+
+/// A restart drops a hand-on's pending press before the lock's release: a
+/// guard, built by setting the state directly.
+#[test]
+fn a_restart_drops_a_pending_press_before_it_releases_the_lock() {
+    let mut rig = hand_on_rig("hand-on-restart");
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    assert!(handed_on(&rig));
+    rig.acting(150, |app, ctx, now| app.fire(ctx, now));
+    assert!(rig.app.installing.pending.is_none());
+}
+
+#[test]
+fn a_verdict_read_on_the_stop_path_takes_the_mark_and_begins_nothing() {
+    let mut rig = hand_on_rig("stop-path");
+    run_held_download();
+    rig.app.stop_download();
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+    assert!(!rig.app.installing.pressed_download);
+    rig.at(100);
+    assert!(rig.app.installing.pending.is_none());
+}
+
+#[test]
+fn the_mark_is_set_by_the_press_and_not_where_a_download_starts() {
+    let mut rig = scripted_install("mark");
+    rig.found(signed_find("0.2.0"));
+    rig.app.start_download();
+    assert!(matches!(rig.app.download, Download::Running { .. }));
+    assert!(!rig.app.installing.pressed_download);
+}
+
+#[test]
+fn downloading_never_shows_the_leaving_sentence() {
+    let mut rig = hand_on_rig("downloading-sentence");
+    assert!(!leaving(&mut rig.app));
+}
+
+// ---- the last window ----
+
+/// An app on the main screen whose machine has shown the last window for
+/// `at_path`, after one drawn pass: its tree.
+fn last_window_app(at_path: AtPath) -> (egui::Context, App, Tree) {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.installing.last_window = Some(at_path);
+    let tree = pass_of(&ctx, &mut app);
+    (ctx, app, tree)
+}
+
+fn drawn_text(tree: &Tree, app: &App, id: &str) -> bool {
+    tree.texts().contains(&app.strings.label(id))
+}
+
+#[test]
+fn the_last_window_is_drawn_instead_of_any_screen_and_its_close_exits() {
+    let at_path = AtPath::Nothing;
+    let swap = Outcome::Swapped(crate::platform::Swapped::NoAppInPlace { at_path });
+    let (mut rig, _) = swapping_rig("last-window", install_inline, swap);
+    rig.at(5500);
+    assert_eq!(rig.app.installing.last_window, Some(at_path));
+    let tree = pass_of(&rig.ctx, &mut rig.app);
+    assert!(drawn_text(&tree, &rig.app, "about-last-title"));
+    assert!(!shows_main(&rig.app, &tree), "no screen is drawn");
+    assert!(
+        drawn_text(&tree, &rig.app, "about-update-releases"),
+        "the releases row"
+    );
+    let commands_of = |rig: &mut DownloadRig, ms: u64, close: bool| {
+        let at = rig.instant(ms);
+        let app = &mut rig.app;
+        rig.ctx
+            .run_logic(&input(Some(true), close, Vec::new()), |ctx| {
+                app.on_logic(ctx, at)
+            })
+            .viewport_commands
+            .get(&ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let closed = commands_of(&mut rig, 5600, true);
+    assert!(rig.app.installing.last_window_closed);
+    assert!(closed.contains(&ViewportCommand::CancelClose));
+    assert!(!rig.app.quitting, "the machine exits, not the close");
+    let exited = commands_of(&mut rig, 5700, false);
+    assert!(rig.app.installing.exiting && rig.app.quitting);
+    assert!(exited.contains(&ViewportCommand::Close));
+}
+
+#[test]
+fn nothing_or_a_refused_bundle_at_the_path_shows_the_install_again_text() {
+    use crate::platform::InPlaceRefusal;
+    for at_path in [
+        AtPath::Nothing,
+        AtPath::RefusedBundle(InPlaceRefusal::Links),
+    ] {
+        let (_, app, tree) = last_window_app(at_path);
+        for id in ["about-last-title", "about-last-body"] {
+            assert!(drawn_text(&tree, &app, id), "{at_path:?}: {id}");
+        }
+        for id in ["about-last-unknown-title", "about-last-unknown-body"] {
+            assert!(!drawn_text(&tree, &app, id), "{at_path:?}: {id}");
+        }
+    }
+}
+
+/// The unknown path's window says that the update was interrupted, that
+/// Garim may or may not be in place and what to do, and not the other
+/// text, which states that Garim must be installed again.
+#[test]
+fn the_unknown_path_window_says_interrupted_may_or_may_not_be_in_place_and_what_to_do() {
+    let (_, app, tree) = last_window_app(AtPath::Unknown);
+    for id in ["about-last-unknown-title", "about-last-unknown-body"] {
+        assert!(drawn_text(&tree, &app, id), "{id}");
+    }
+    for id in ["about-last-title", "about-last-body"] {
+        assert!(!drawn_text(&tree, &app, id), "{id}");
+    }
+}
+
+#[test]
+fn command_w_and_escape_close_the_last_window() {
+    let command_w = vec![Event::Key {
+        key: Key::W,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::MAC_CMD,
+    }];
+    for events in [command_w, pressed(Key::Escape, false)] {
+        let (ctx, mut app, _) = last_window_app(AtPath::Nothing);
+        assert!(!app.installing.last_window_closed);
+        frame(&ctx, events, |ui| app.both(ui));
+        assert!(app.installing.last_window_closed);
+    }
+}
+
+/// With no tray a close would quit at once: the last window's close is
+/// seen by the machine first, and a close Garim's own exit sent passes.
+#[test]
+fn closing_the_last_window_is_seen_by_the_machine_before_anything_quits() {
+    let (ctx, mut app, _) = last_window_app(AtPath::Unknown);
+    assert!(app.tray.is_none());
+    let _ = ctx.run_logic(&input(Some(true), false, Vec::new()), |ctx| {
+        app.on_close_request(ctx);
+    });
+    assert!(app.installing.last_window_closed);
+    assert!(!app.quitting);
+    app.quitting = true;
+    let sent = ctx
+        .run_logic(&input(Some(true), false, Vec::new()), |ctx| {
+            app.on_close_request(ctx);
+        })
+        .viewport_commands
+        .get(&ViewportId::ROOT)
+        .cloned()
+        .unwrap_or_default();
+    assert!(!sent.contains(&ViewportCommand::CancelClose));
+}
+
+// ---- the red team's cases ----
+
+/// A rig whose attempt on 0.2.0 failed at its unreadable zip (tried 0.2.0,
+/// "again"), and whose newer 0.3.0 file is then ready and shown `Ready`.
+fn after_a_failed_attempt(name: &str) -> DownloadRig {
+    let unreadable = Outcome::Prepared(crate::updater::Prepared::Unreadable);
+    let mut rig = sealed_rig(name, install_inline, vec![unreadable]);
+    to_prepare(&mut rig);
+    rig.at(5400);
+    let old = version_of("0.2.0");
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Failed(InstallRetry::Again, old)
+    );
+    rig.script.find(signed_find("0.3.0"));
+    let file = crate::updater::update_file(&signed_find("0.3.0")).expect("a file");
+    let path = rig.dir.join(&file.name);
+    rig.app.download = Download::Ready { file, path };
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5500)));
+    rig.at(5500);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.3.0"))
+    );
+    rig
+}
+
+#[test]
+fn a_pending_press_after_an_earlier_attempt_shows_the_ready_files_version() {
+    let mut rig = after_a_failed_attempt("pending-after-failure");
+    rig.app.ask_install();
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Installing(version_of("0.3.0"))
+    );
+    rig.at(5600);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Installing(version_of("0.3.0"))
+    );
+}
+
+/// A hand-on that pends while an earlier attempt still drains (its file
+/// record kept for the drain's report) is about the ready file: the
+/// version shown is the ready one, not the drained attempt's.
+#[test]
+fn a_hand_on_pending_during_an_earlier_drain_shows_the_ready_files_version() {
+    let mut rig = sealed_rig("pending-during-drain", install_held, vec![]);
+    to_prepare(&mut rig);
+    rig.app.woke_now = true;
+    rig.at(5400);
+    assert!(!rig.app.installing.sealed);
+    assert!(rig.app.installing.job.is_some(), "the prepare drains");
+    let drained = rig.app.installing.zip.as_ref().map(|zip| zip.version);
+    assert_eq!(drained, Some(version_of("0.2.0")));
+    rig.script.find(signed_find("0.3.0"));
+    let file = crate::updater::update_file(&signed_find("0.3.0")).expect("a file");
+    let path = rig.dir.join(&file.name);
+    rig.app.download = Download::Ready { file, path };
+    let now = rig.instant(5450);
+    rig.app.begin_pending(true, now);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Installing(version_of("0.3.0"))
+    );
+    run_held_install();
+}
+
+/// v1 failed and shown; v2 pressed, sealed and left: while the machine
+/// drains, `Installing` stands, never a button a press would meet `Busy` on.
+#[test]
+fn a_failure_of_an_earlier_version_does_not_open_a_later_drain() {
+    let mut rig = after_a_failed_attempt("later-drain");
+    queued_jobs(&mut rig.app, install_held, vec![]);
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5600)));
+    rig.at(5600);
+    assert!(rig.app.installing.sealed);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(10_700)));
+    rig.at(10_700);
+    assert!(rig.app.installing.job.is_some(), "the prepare job is out");
+    rig.app.woke_now = true;
+    rig.at(10_750);
+    assert!(!rig.app.installing.sealed);
+    let shown = rig.app.install_shown;
+    assert_eq!(shown, InstallShown::Installing(version_of("0.3.0")));
+}
+
+/// A wait for a loop past its bound is dropped before `begin` is asked
+/// again, though the loop has just gone.
+#[test]
+fn a_loop_wait_past_its_bound_begins_nothing() {
+    let mut rig = loop_rig("loop-past-bound");
+    let bound = super::install::ask_again_bound(System::Macos);
+    let bound = u64::try_from(bound.as_millis()).expect("ms");
+    NO_LOOP.with(|no_loop| no_loop.set(true));
+    readers_at(ReaderCount::Known(0), Some(rig.instant(100 + bound + 1)));
+    rig.at(100 + bound + 1);
+    assert!(rig.app.installing.pending.is_none());
+    assert!(!rig.app.installing.sealed);
+}
+
+/// A wait for the set-up past its bound is dropped before a new read is
+/// asked, though the set-up has just come to rest.
+#[test]
+fn a_setup_wait_past_its_bound_takes_no_new_read() {
+    let mut rig = install_rig("setup-past-bound");
+    rig.driver.set_requests_at_rest(false);
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(100);
+    let bound = super::install::ask_again_bound(System::Macos);
+    let bound = u64::try_from(bound.as_millis()).expect("ms");
+    let asked = rig.driver.refreshes();
+    rig.driver.set_requests_at_rest(true);
+    rig.at(100 + bound + 1);
+    assert_eq!(rig.driver.refreshes(), asked, "no new read");
+    assert!(rig.app.installing.pending.is_none());
+}
+
+/// The remembered reader end is cleared by a known zero, by a failure and
+/// by the ready file's end; an unknown count keeps it.
+#[test]
+fn held_is_cleared_by_a_known_zero_a_failure_and_the_files_end() {
+    // In a pass a known zero clears the bit before any end is read (and
+    // while sealed only a known zero lets the install go on), so a
+    // failure's own clearing is seen at the end's application, with the
+    // count unknown.
+    let mut rig = install_rig("held-failure");
+    readers_at(ReaderCount::Unknown, None);
+    rig.app.installing.held = true;
+    let put_back = crate::updater::Ended::PutBack(crate::platform::PutBackFor::SecondRename);
+    let now = rig.instant(100);
+    rig.app.after_end(&put_back, now);
+    assert!(!rig.app.installing.held, "a failure clears it");
+
+    let mut rig = install_rig("held-file-end");
+    rig.app.installing.held = true;
+    let path = match &rig.app.download {
+        Download::Ready { path, .. } => path.clone(),
+        _ => panic!("a ready file"),
+    };
+    rig.acting(100, |app, ctx, _| {
+        let mut parts = AppParts {
+            app,
+            ctx: Some(ctx),
+        };
+        parts.remove_zip(&path);
+    });
+    assert!(!rig.app.installing.held, "the file's end clears it");
+
+    let mut rig = install_rig("held-zero");
+    rig.app.installing.held = true;
+    readers_at(ReaderCount::Known(0), Some(rig.instant(100)));
+    rig.at(100);
+    assert!(!rig.app.installing.held, "a known zero clears it");
+}
+
+/// The seal writes a choice still owed before the writers are sealed: a
+/// choice made before the install is not lost to it.
+#[test]
+fn the_seal_writes_an_owed_choice_before_it_seals_the_writers() {
+    let scratch = Scratch::new("seal-flush");
+    let path = scratch.file();
+    let mut rig = install_rig("seal-flush");
+    rig.app.saved.path = Some(path.clone());
+    let choice = styled(CoverStyle::Emoji);
+    rig.app.choose(choice, rig.instant(50));
+    rig.acting(100, |app, ctx, _| {
+        let mut parts = AppParts {
+            app,
+            ctx: Some(ctx),
+        };
+        parts.seal(true);
+    });
+    assert!(rig.app.saved.sealed);
+    assert_eq!(written(&path), Some(choice));
+}
+
+/// A failing end that comes when no file record is left has no version to
+/// name: the failure already shown stays rather than being wiped.
+#[test]
+fn a_failing_end_with_no_file_record_keeps_the_remembered_failure() {
+    let mut rig = install_rig("failure-no-record");
+    readers_at(ReaderCount::Unknown, None);
+    let remembered = (InstallRetry::Again, version_of("0.2.0"));
+    rig.app.installing.failed = Some(remembered);
+    rig.app.installing.zip = None;
+    let put_back = crate::updater::Ended::PutBack(crate::platform::PutBackFor::SecondRename);
+    let now = rig.instant(100);
+    rig.app.after_end(&put_back, now);
+    assert_eq!(rig.app.installing.failed, Some(remembered));
+}
+
+/// A discard that cannot be started after the unseal leaves only a held
+/// answer: the machine is still stepped and its report is shown.
+#[test]
+fn a_discard_that_cannot_be_started_after_an_unseal_still_reaches_its_report() {
+    let ready = Outcome::Prepared(crate::updater::Prepared::Ready);
+    let mut rig = sealed_rig("discard-not-started", install_inline, vec![ready]);
+    to_prepare(&mut rig);
+    rig.at(5400);
+    rig.app.install_seam.spawn = install_no_thread;
+    rig.app.woke_now = true;
+    rig.at(5420);
+    assert!(!rig.app.installing.sealed);
+    assert_eq!(rig.app.installing.held_answer, Some(Outcome::NotStarted));
+    rig.at(5450);
+    let failed = InstallShown::Failed(InstallRetry::Again, version_of("0.2.0"));
+    assert_eq!(rig.app.install_shown, failed);
+}
+
+/// The unread place is logged once per press, where the press ends on it,
+/// and the conditions' snapshot logs nothing (it is built every step).
+#[test]
+fn the_unread_place_is_logged_once_per_press() {
+    let mut rig = install_rig("unread-place");
+    rig.app.place = PlaceRead::Unread;
+    let lines = crate::test_log::captured(|| {
+        rig.app.ask_install();
+        rig.driver.serve_refreshes(LastRead::Answered);
+        for ms in [100, 200, 300] {
+            rig.at(ms);
+        }
+    });
+    let count = lines.matches("the install place was not read").count();
+    assert_eq!(count, 1, "{lines}");
+    let source = include_str!("install.rs").replace("\r\n", "\n");
+    let start = source.find("fn snapshot(").expect("the snapshot");
+    let end = start + source[start..].find("\n    }\n").expect("its end");
+    assert!(!source[start..end].contains("tracing::"));
+}
+
+/// While the machine only drains (unsealed, a discard still out) leaving
+/// 버전 stops nothing, so the sentence that says it would is not shown.
+#[test]
+fn a_drain_alone_does_not_say_that_leaving_stops_the_installation() {
+    let unmoved = crate::platform::Unmoved::Place;
+    let swap = Outcome::Swapped(crate::platform::Swapped::NothingMoved(unmoved));
+    let (mut rig, _) = swapping_rig("drain-no-leaving", install_inline, swap.clone());
+    rig.app.install_seam.spawn = install_held;
+    rig.app.install_seam.run = Arc::new(move |job, _, _, _| match job {
+        Job::Discard => Outcome::Discarded(true),
+        _ => swap.clone(),
+    });
+    rig.at(5500);
+    assert!(rig.app.installing.job.is_some(), "the discard drains");
+    assert!(!rig.app.installing.sealed && !rig.app.installing.handed_over);
+    assert!(!rig.app.installing.leaving_stops());
+    // Set directly: a change of screen is a demand of its own.
+    rig.app.screen = Screen::Version;
+    assert!(
+        rig.app.update_look().is_some(),
+        "the version screen is drawn"
+    );
+    assert!(!leaving(&mut rig.app));
+    run_held_install();
+}
+
+/// After a swap that moved nothing the machine drains its discard: a newer
+/// version made ready meanwhile shows the failure and no button (a press
+/// would meet `Busy`); once the drain ends, the newer version's state.
+#[test]
+fn a_newer_version_ready_while_the_drain_runs_shows_the_failure_and_no_button() {
+    let unmoved = crate::platform::Unmoved::Place;
+    let swap = Outcome::Swapped(crate::platform::Swapped::NothingMoved(unmoved));
+    let (mut rig, _) = swapping_rig("drain-newer", install_inline, swap.clone());
+    rig.app.install_seam.spawn = install_held;
+    rig.app.install_seam.run = Arc::new(move |job, _, _, _| match job {
+        Job::Discard => Outcome::Discarded(true),
+        _ => swap.clone(),
+    });
+    rig.at(5500);
+    let failed = InstallShown::Failed(InstallRetry::Again, version_of("0.2.0"));
+    assert_eq!(rig.app.install_shown, failed);
+    assert!(rig.app.installing.job.is_some(), "the discard drains");
+    rig.script.find(signed_find("0.3.0"));
+    let file = crate::updater::update_file(&signed_find("0.3.0")).expect("a file");
+    let path = rig.dir.join(&file.name);
+    rig.app.download = Download::Ready { file, path };
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5550)));
+    rig.at(5550);
+    assert_eq!(rig.app.install_shown, failed, "no button while it drains");
+    run_held_install();
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5600)));
+    rig.at(5600);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.3.0"))
+    );
 }

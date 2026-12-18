@@ -16,10 +16,6 @@ use crate::platform::SweepState;
 
 /// Who asked for the install.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
-)]
 pub(crate) enum Asked {
     /// Nobody: Garim by itself.
     Unattended,
@@ -43,12 +39,18 @@ pub(crate) struct Place {
     pub(crate) writable: bool,
 }
 
+impl Place {
+    /// A place nobody could read: every row about the place fails, and the
+    /// rows before them are still asked first.
+    pub(crate) const UNREAD: Place = Place {
+        in_applications: false,
+        same_volume: None,
+        writable: false,
+    };
+}
+
 /// What one pass knows. Every field is a value somebody else read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
-)]
 pub(crate) struct Snapshot {
     /// macOS on Apple silicon.
     pub(crate) offered: bool,
@@ -81,13 +83,6 @@ pub(crate) struct Snapshot {
 
 /// Why an install may not go on; the first that applies, in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the rows after the lasting five are read by the update's install, which is not built"
-    )
-)]
 pub(crate) enum Blocked {
     /// The system is not macOS on Apple silicon.
     NotOffered,
@@ -126,10 +121,6 @@ pub(crate) enum Blocked {
 /// is told `Blocked::Loop` while the main screen's preview is ending. For
 /// either the caller asks again on later passes for a short bound before it
 /// gives up.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
-)]
 pub(crate) fn standing(asked: Asked, now: &Snapshot) -> Result<(), Blocked> {
     lasting(now.offered, now.passed, Some(&now.place))?;
     let unattended = asked == Asked::Unattended;

@@ -119,7 +119,10 @@ pub(crate) fn offset(fraction: f64) -> Duration {
 /// How long the hidden app must have been idle before an install.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
+    expect(
+        dead_code,
+        reason = "read by the unattended install, which is not built"
+    )
 )]
 pub(crate) const IDLE_FOR: Duration = Duration::from_secs(5 * 60);
 
@@ -127,11 +130,14 @@ pub(crate) const IDLE_FOR: Duration = Duration::from_secs(5 * 60);
 /// two periods of the 500 ms hidden pass that the monotonic clock does not
 /// account for. A clock correction or change of more than this counts as
 /// one too, which only restarts the count.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
-)]
 pub(crate) const WAKE_BOUND: Duration = Duration::from_secs(1);
+
+/// The schedule's rule for a wake: the wall gap exceeds the monotonic one
+/// by more than [`WAKE_BOUND`]. The idle count and the install's machine
+/// both read it, from the one measure of each pass.
+pub(crate) fn woke(gaps: Gaps) -> bool {
+    gaps.wall.saturating_sub(gaps.monotonic) > WAKE_BOUND
+}
 
 /// A monotonic gap longer than this means the process was held up (napped,
 /// suspended, starved) and cannot vouch for the time in between: ten
@@ -139,14 +145,20 @@ pub(crate) const WAKE_BOUND: Duration = Duration::from_secs(1);
 /// host kept awake.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
+    expect(
+        dead_code,
+        reason = "read by the unattended install, which is not built"
+    )
 )]
 pub(crate) const STRETCH_BOUND: Duration = Duration::from_secs(5);
 
 /// Five vouched idle minutes, counted pass by pass.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
+    expect(
+        dead_code,
+        reason = "read by the unattended install, which is not built"
+    )
 )]
 pub(crate) struct IdleMinutes {
     held: Duration,
@@ -154,7 +166,10 @@ pub(crate) struct IdleMinutes {
 
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
+    expect(
+        dead_code,
+        reason = "read by the unattended install, which is not built"
+    )
 )]
 impl IdleMinutes {
     /// Nothing counted.
@@ -174,8 +189,7 @@ impl IdleMinutes {
     /// gap only, so a wall clock set back (a wall gap of zero) or a small
     /// jump forward neither stalls nor speeds it.
     pub(crate) fn tick(&mut self, gaps: Gaps, holds: bool) -> bool {
-        let woke = gaps.wall.saturating_sub(gaps.monotonic) > WAKE_BOUND;
-        if !holds || gaps.monotonic > STRETCH_BOUND || woke {
+        if !holds || gaps.monotonic > STRETCH_BOUND || woke(gaps) {
             self.held = Duration::ZERO;
         } else {
             self.held = self.held.saturating_add(gaps.monotonic);
