@@ -1718,11 +1718,15 @@ found:
 - **What it runs and writes.** Three spawned tools with an empty
   environment (`/usr/bin/ditto`, `/usr/bin/xattr`, `/usr/bin/plutil`);
   the signature check is made inside the process. `new/`, `old/` and
-  `refused/` under the update directory, two renames, the rename back
-  with the failed bundle moved to `refused/`, as `privacy-invariants.md`
-  now says.
+  `refused/` under the update directory, two renames; when the second
+  rename fails the old bundle is renamed back; when the new bundle in
+  place fails its check it is moved to `refused/` and the old one
+  renamed back (`refused/` is removed after a working undo). No input
+  acts from the moment the swap begins.
 - **Limits, stated.** (1) When the swap failed and the old bundle could
-  not be put back, a last window stands with no time limit: reader
+  not be put back, or Garim cannot tell what is at the installed path
+  (the swap's worker ended without an answer, or the undo could not
+  read the path), a last window stands with no time limit: reader
   starts stay blocked and the tray is gone until the user closes it; a
   logout or a system Quit that arrives as a close request there is
   cancelled like any close, so it waits for the user. An app that opens

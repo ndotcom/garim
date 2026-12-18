@@ -353,20 +353,25 @@ that weakens one needs an ADR and explicit user approval.
   (each run with no environment variable at all), and checks the
   unpacked bundle's signature inside its own process, without going
   online; it renames `/Applications/Garim.app` to `old/Garim.app` and
-  `new/Garim.app` to `/Applications/Garim.app`; when something fails
-  after the first rename, the bundle at the installed path is moved to
-  `refused/` and the old one renamed back; it removes the update file,
-  and `new/` when an install stops early; then it releases its
+  `new/Garim.app` to `/Applications/Garim.app`; when the second rename
+  fails, the old one is renamed back; when the new bundle in place
+  fails its check, it is moved to `refused/` and the old one renamed
+  back; it removes the update file (also when the file or the unpacked
+  bundle is refused, and after a put-back), and `new/` when an install
+  stops early; then it releases its
   one-instance lock, starts `/Applications/Garim.app` through Launch
   Services and exits. It fetches nothing beyond the earlier download,
   opens no connection, and logs fixed words only: never a tool's
-  output, a path under the home folder or the team identifier. Before
-  the hand-over to the new version it is ended by a counted reader of
-  Garim Camera, by the user leaving the Version screen or opening the
-  window, by a wake and by a quit; after the hand-over nothing ends it
-  and nothing is rolled back. One state has no time limit: when the
-  swap failed and the old version could not be put back, no usable
-  Garim is at the installed path; Garim then shows a last window
+  output, a path under the home folder or the team identifier. Until
+  the swap begins it is ended by a counted reader of Garim Camera, by
+  the user leaving the Version screen or opening the window, by a wake
+  and by a quit; from the moment the swap begins nothing ends it (a
+  quit then is kept, and Garim exits after the swap without starting
+  the new version); a swap that fails is undone as said; once the new
+  version is started nothing is rolled back. One state has no time
+  limit: when the swap failed and the old version could not be put
+  back, no usable Garim is at the installed path, or Garim cannot tell
+  what is there; Garim then shows a last window
   saying so and exits when the user closes it; until then reader
   starts stay blocked and the tray is gone, and an app that opens
   Garim Camera gets the extension's own "Garim is not running" frame,
