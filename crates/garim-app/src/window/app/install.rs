@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, ViewportCommand};
 use garim_vcam::{ReaderCount, RefreshTicket};
 
-use garim_vcam::{FRESH_READ_WITHIN, LastRead};
+use garim_vcam::LastRead;
 
 use super::{App, Download, LAUNCH_DEADLINE, PlaceRead, Screen, Spawn, WakeOnDrop};
 use crate::keeper::Keeper;
@@ -277,6 +277,11 @@ pub(super) struct InstallSeam {
     pub(super) run: RunJob,
     /// The reader count's published staleness bound.
     pub(super) stale_after: fn() -> Option<Duration>,
+    /// The longest a press waits for its read of the extension to be
+    /// served (`garim_vcam::FRESH_READ_WITHIN`): zero where there is no
+    /// camera extension, so tests give their own and do not depend on the
+    /// system they run on.
+    pub(super) fresh_read_within: Duration,
     /// The keeper's copy of the reader count and when it was copied
     /// (`Keeper::readers_taken`).
     pub(super) readers: fn(&Keeper) -> (ReaderCount, Option<Instant>),
@@ -294,6 +299,7 @@ impl InstallSeam {
             spawn: spawn_install_thread,
             run: Arc::new(crate::updater::run_job),
             stale_after: garim_vcam::reader_count_stale_after,
+            fresh_read_within: garim_vcam::FRESH_READ_WITHIN,
             readers: Keeper::readers_taken,
             no_loop: |keeper| !view_model::loop_alive(keeper.view().phase),
             launch: Box::new(platform::launch_installed_bundle),
@@ -637,6 +643,7 @@ impl App {
             return;
         }
         let ask_again = ask_again_bound(self.system);
+        let fresh = self.install_seam.fresh_read_within;
         // A wait past its bound asks nothing more: neither `begin` nor a
         // new read. A read is judged after it moves: one served late still
         // counts.
@@ -644,13 +651,13 @@ impl App {
             pending.phase,
             Phase::SetupWait { .. } | Phase::LoopWait { .. }
         );
-        if waiting && expired(&pending.phase, now, FRESH_READ_WITHIN, ask_again) {
+        if waiting && expired(&pending.phase, now, fresh, ask_again) {
             tracing::info!(why = "bound", "update install: a pending press was dropped");
             return;
         }
         let kept = self.move_pending(ctx, now, pending);
         self.installing.pending = match kept {
-            Some(kept) if expired(&kept.phase, now, FRESH_READ_WITHIN, ask_again) => {
+            Some(kept) if expired(&kept.phase, now, fresh, ask_again) => {
                 tracing::info!(why = "bound", "update install: a pending press was dropped");
                 None
             }

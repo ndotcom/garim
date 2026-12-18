@@ -27361,6 +27361,7 @@ fn scripted_install(name: &str) -> DownloadRig {
     let mut rig = download_rig(name);
     rig.driver.set_requests_at_rest(true);
     rig.app.install_seam.stale_after = || Some(RIG_STALE_AFTER);
+    rig.app.install_seam.fresh_read_within = RIG_FRESH_READ_WITHIN;
     rig.app.install_seam.readers = rig_readers;
     rig.app.install_seam.no_loop = |_| true;
     rig.app.install_seam.spawn = install_no_thread;
@@ -27373,6 +27374,10 @@ fn scripted_install(name: &str) -> DownloadRig {
 
 /// The published bound the install's rig gives.
 const RIG_STALE_AFTER: Duration = Duration::from_secs(5);
+
+/// The wait for a served read the install's rig gives, whatever the
+/// system the tests run on (the product's is zero off macOS).
+const RIG_FRESH_READ_WITHIN: Duration = Duration::from_secs(11);
 
 /// A download rig whose found version's file is ready (planted) and shown
 /// `Ready` on a first pass at 0, with the set-up at rest, a known zero
@@ -27476,7 +27481,7 @@ fn a_later_answered_read_after_a_failed_one_lets_the_press_begin() {
 fn a_pending_read_that_meets_its_bound_begins_nothing() {
     let mut rig = install_rig("read-bound");
     rig.app.ask_install();
-    let bound = u64::try_from(garim_vcam::FRESH_READ_WITHIN.as_millis()).expect("ms");
+    let bound = u64::try_from(RIG_FRESH_READ_WITHIN.as_millis()).expect("ms");
     rig.at(bound);
     assert!(
         rig.app.installing.pending.is_some(),
@@ -27486,6 +27491,31 @@ fn a_pending_read_that_meets_its_bound_begins_nothing() {
     assert!(rig.app.installing.pending.is_none());
     rig.driver.serve_refreshes(LastRead::Answered);
     rig.at(bound + 2);
+    assert!(
+        !rig.app.installing.sealed,
+        "an answer after the bound seals nothing"
+    );
+}
+
+/// With a wait of zero for a served read, the bound where there is no
+/// camera extension, a press whose read is not served in its own pass
+/// begins nothing and keeps nothing pending after the next pass, also
+/// once an answer comes.
+#[test]
+fn with_no_wait_for_a_read_a_press_not_served_in_its_own_pass_begins_nothing() {
+    let mut rig = install_rig("read-bound-zero");
+    rig.app.install_seam.fresh_read_within = Duration::ZERO;
+    rig.app.ask_install();
+    assert!(
+        rig.app.installing.pending.is_some(),
+        "pending in its own pass"
+    );
+    rig.at(100);
+    assert!(rig.app.installing.pending.is_none());
+    assert!(!rig.app.installing.sealed);
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.pending.is_none());
     assert!(
         !rig.app.installing.sealed,
         "an answer after the bound seals nothing"
