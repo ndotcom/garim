@@ -7399,14 +7399,22 @@ fn a_failed_build_for_a_pairs_kind_is_reported_and_cleared() {
         [MaskKind::Dental, MaskKind::ThreePanel]
     );
 }
-/// The ready face with its detector's nose point moved 11 px up toward the
-/// eyes, to (64, 27): measured on the shipped shapes at the face's fitted
-/// pose, the dental mask covers that point (2 px inside its outline) and
-/// the three-panel mask does not (1 px outside), as the largest r for
-/// which every offset of up to r px in x and y keeps the answer; the mouth
-/// corners stay under both. `mask_ready` alone still lets it start.
-const NOSE_UP_FACE: GeneratedFace = GeneratedFace {
-    nose_shift: [0, -11],
+/// The ready face with its detector's nose point moved by (18, -4), to
+/// (82, 34): mostly sideways (0.9 of the face's 20 px between the eyes), to
+/// where the dental mask's side reaches higher than the three-panel one's.
+/// Measured on the shipped shapes at the face's fitted pose, the dental
+/// mask covers that point (2 px inside its outline) and the three-panel
+/// mask does not (1 px outside), as the largest r for which every offset of
+/// up to r px in x and y keeps the answer; the mouth corners stay under
+/// both. The margins are pixels of this 128x72 frame, thin because the face
+/// is small, not by mistake: the move is the one with the largest margins
+/// to both outlines of those found by searching the nose and both mouth
+/// corners among the moves `mask_ready` lets start, and the whole-loop test
+/// below does not assert them again in its body
+/// (`pipeline::tests::the_gate_tests_against_the_frames_kind` proves the
+/// same on a larger face with 5 px each side).
+const FIRST_SHAPE_ONLY_FACE: GeneratedFace = GeneratedFace {
+    nose_shift: [18, -4],
     ..READY_FACE
 };
 
@@ -7416,8 +7424,8 @@ const NOSE_UP_FACE: GeneratedFace = GeneratedFace {
 /// every sent frame covered in both.
 #[test]
 fn a_face_only_the_dental_mask_covers_is_masked_under_dental_and_blurred_under_three_panel() {
-    let faces = [&NOSE_UP_FACE];
-    let track = NOSE_UP_FACE.generate().1;
+    let faces = [&FIRST_SHAPE_ONLY_FACE];
+    let track = FIRST_SHAPE_ONLY_FACE.generate().1;
     let cases = [
         (MaskKind::Dental, RegionDraw::Mask(Slot::First)),
         (MaskKind::ThreePanel, RegionDraw::Blur),
@@ -7433,7 +7441,7 @@ fn a_face_only_the_dental_mask_covers_is_masked_under_dental_and_blurred_under_t
             let sent = harness.send(n, time_of(n));
             assert!(!is_neutral(&sent), "{kind:?}, frame {n}");
             if n < FIRST_RUN || draw == RegionDraw::Blur {
-                let rect = NOSE_UP_FACE.rect;
+                let rect = FIRST_SHAPE_ONLY_FACE.rect;
                 assert!(covered(&sent, n, rect), "{kind:?}, frame {n}: {sent:?}");
             } else {
                 assert!(masked(&sent, n, &track), "{kind:?}, frame {n}: {sent:?}");

@@ -99,7 +99,7 @@ HALF_WIDTH = 10.33              # L: half the folded width
 MIDDLE_H = 7.25                 # the middle panel's height at the centre
 MIDDLE_END_H = 4.6              # ... and at the side
 SEAM_ROUND = 1.9                # w: the seams' centre kink rounded over +-w
-UPPER_H, UPPER_END_H, UPPER_FLAT = 5.0, 1.9, 8.0    # upper panel: height at the centre, at the side, level width
+UPPER_H, UPPER_END_H, UPPER_FLAT = 4.765, 1.9, 8.0    # upper panel: height at the centre, at the side, level width
 LOWER_H, LOWER_END_H, LOWER_FLAT = 4.4, 1.9, 14.2   # lower panel: the same
 CREASE_FROM, CREASE_TO = 2.2, 10.33   # the crease leaves the seam at X_c and reaches the side at X_n ...
 CREASE_END_H = 1.9                    # ... this far from the seam (measured along the flat ruling)
@@ -133,7 +133,7 @@ ACROSS_SIGMA = 1.5              # ... and across the sections over this height
 
 # Seating.
 TILT = 15.0                     # the whole mask turned back about x
-FRONT_Y, FRONT_Z = -1.8, 7.9    # where the upper seam's centre goes
+FRONT_Y, FRONT_Z = -0.83, 7.92    # where the upper seam's centre goes
 GAP = 0.32                      # the bodies kept this far outside the stand-in skin
 PRESS_UPPER, PRESS_LOWER = 0.5, 1.0   # the far edges (two rows) pulled onto the skin by this fraction per round
 DRAPE_WEIGHT = 0.5              # Laplacian weight of the draped displacement per round
