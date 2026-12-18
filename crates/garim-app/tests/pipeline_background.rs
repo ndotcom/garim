@@ -235,6 +235,11 @@ fn closed_after_three_retries(harness: &mut Harness, background: BackgroundEffec
     harness.segmenter.wait_frame(5);
     let mut running_after_a_failure = false;
     for n in 6..46 {
+        // Read before frame `n` is stepped: call 5 is taken only after a
+        // frame read the first failure, so it then was a frame before `n`,
+        // and frame `n`'s status, written after the frame is sent, cannot be
+        // older than that frame's.
+        let failure_read = harness.segmenter.calls() >= 5;
         let sent = step(harness, n);
         assert!(!is_neutral(&sent), "{background:?} {n}");
         let (state, calls) = (harness.status_now().background, harness.segmenter.calls());
@@ -247,7 +252,7 @@ fn closed_after_three_retries(harness: &mut Harness, background: BackgroundEffec
             return n + 1;
         }
         assert_eq!(state, BackgroundState::Running, "{background:?} {n}");
-        running_after_a_failure |= calls >= 5;
+        running_after_a_failure |= failure_read;
     }
     panic!("the background never read cannot run");
 }
@@ -313,12 +318,18 @@ fn a_matte_thread_panic_is_a_segmenter_fault() {
     assert!(no_matte_output(&sent, 4, BackgroundEffect::Blur));
     // Built again for a later input, then running: never a neutral frame.
     let mut n = 5;
-    while harness.segmenter.builds() < 2
-        || harness.status_now().background != BackgroundState::Running
-    {
+    loop {
+        // The second build begins only after a frame read the panic, and a
+        // frame's status is written after the frame is sent: a build seen
+        // before frame `n` is stepped puts that frame after the panic was
+        // read, so a running read once it is sent is the new segmenter's.
+        let rebuilt = harness.segmenter.builds() >= 2;
         assert!(n < 45, "not built again and running");
         assert!(!is_neutral(&step(&mut harness, n)), "{n}");
         n += 1;
+        if rebuilt && harness.status_now().background == BackgroundState::Running {
+            break;
+        }
     }
     assert_eq!(harness.segmenter.builds(), 2);
 }
@@ -1018,6 +1029,13 @@ fn not_answering_then_waiting(harness: &mut Harness, mut n: u32, background: Bac
         let sent = step(harness, n);
         drawn_and_covered(harness, n, &sent, background);
     }
+    // A frame's status is written after the frame is sent: until frame
+    // `n`'s is, the flag, the output thread's, can still read as the frame
+    // before set it. The `NotAnswering` read below is the inference
+    // thread's and needs no wait: the hung run stays hung until it is
+    // released after the asserts, so that frame and the one before it both
+    // read `NotAnswering`.
+    harness.wait_status(|status| status.background_waiting);
     let status = harness.status_now();
     assert_eq!(
         status.background,
@@ -1188,6 +1206,9 @@ fn the_multiclass_kind_is_not_built_again_after_a_fall_back() {
         .pipeline()
         .set_settings(setup(BackgroundEffect::None).settings);
     step(&mut harness, n);
+    // A frame's status is written after the frame is sent: until frame
+    // `n`'s is, it can still read the running of the frame before.
+    harness.wait_status(|status| status.background == BackgroundState::Off);
     harness.segmenter.wait_alive(0);
     harness
         .pipeline()
@@ -1217,6 +1238,9 @@ fn switching_off_and_on_during_a_preparation_keeps_the_landscape_model_and_switc
         .pipeline()
         .set_settings(setup(BackgroundEffect::None).settings);
     step(&mut harness, 3);
+    // A frame's status is written after the frame is sent: until frame 3's
+    // is, it can still read the state of frame 2, before the switch-off.
+    harness.wait_status(|status| status.background == BackgroundState::Off);
     harness
         .pipeline()
         .set_settings(setup(BackgroundEffect::Blur).settings);
@@ -1434,6 +1458,12 @@ fn check_frame(harness: &mut Harness, n: u32, check: u32) -> Sent {
     for n in n..check {
         step_at(harness, n, u64::from(n) * 200);
     }
+    // A frame's status is written after the frame is sent, so the read can
+    // be the frame before's: a value from before the first answer would
+    // read `Starting` and fail the assertion wrongly, and this waits that
+    // out. A stale `Running` passes at once, which is equal here: nothing
+    // in this scenario leaves `Running`.
+    harness.wait_status(|status| status.background == BackgroundState::Running);
     let state = harness.status_now().background;
     assert_eq!(state, BackgroundState::Running, "before the check");
     harness.segmenter.wait_frame(check - 1);
@@ -1853,6 +1883,12 @@ fn a_preparation_that_never_returns_keeps_landscape_and_later_loops_do_not_ask()
             first.preparation.wait_held(1);
         }
     }
+    // A frame's status is written after the frame is sent, so the read can
+    // be frame 29's: a value from before the first answer would read
+    // `Starting` and fail the assertion wrongly, and this waits that out. A
+    // stale `Running` passes at once, which is equal here: nothing in this
+    // scenario leaves `Running`.
+    first.wait_status(|status| status.background == BackgroundState::Running);
     let status = first.status_now();
     assert_eq!(status.background, BackgroundState::Running);
     assert!(!switched(&status));
