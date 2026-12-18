@@ -64,11 +64,8 @@ mod self_check;
 #[cfg(any(target_os = "macos", windows))]
 mod tray_menu;
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the update's install, which is not built"
-    )
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS checks an update's bundle")
 )]
 mod update_bundle;
 #[cfg_attr(
@@ -77,19 +74,13 @@ mod update_bundle;
 )]
 mod update_dir;
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the update's install, which is not built"
-    )
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS swaps in an update")
 )]
 mod update_swap;
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the update's install, which is not built"
-    )
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS unpacks an update")
 )]
 mod update_unpack;
 #[cfg(windows)]
@@ -1355,11 +1346,8 @@ fn successor_environment(
 /// entries whose name or value is not UTF-8, with [`RESTART_MARKER`] set to
 /// `start`'s word in place of any inherited one.
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the update's install, which is not built"
-    )
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS launches an installed update")
 )]
 fn update_environment(
     vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
@@ -1402,13 +1390,6 @@ fn environment_marked(
 /// `Launched` is not evidence that a successor lives. Where no Garim
 /// installs itself, `done` gets `Refused` at once. Tests must not call it
 /// on macOS: it starts an application.
-#[cfg_attr(
-    any(not(test), target_os = "macos"),
-    expect(
-        dead_code,
-        reason = "called by the update's install, which is not built"
-    )
-)]
 pub(crate) fn launch_installed_bundle(
     start: UpdateStart,
     activate: bool,
@@ -1851,13 +1832,6 @@ pub(crate) fn update_offered(system: System) -> bool {
 /// system [`BundleRefusal::Signature`] (there is no check to run, and
 /// nothing installs there). Blocks while the tools and the signature check
 /// run: call it off the window's thread. Writes, removes and logs nothing.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the update's install, which is not built"
-    )
-)]
 pub(crate) fn check_update_bundle_at(
     app: &Path,
     expected: &UpdateExpected<'_>,
@@ -1888,13 +1862,6 @@ pub(crate) fn check_update_bundle_at(
 /// `Swapped::NothingMoved` with `Place` before anything is looked at
 /// (nothing installs there). Blocks while the check runs: call it off the
 /// window's thread. Logs nothing; the outcome carries no path.
-#[cfg_attr(
-    any(not(test), target_os = "macos"),
-    expect(
-        dead_code,
-        reason = "called by the update's install, which is not built; on macOS no test calls it, since it renames /Applications/Garim.app"
-    )
-)]
 pub(crate) fn swap_update_bundle(update_dir: &Path, expected: &UpdateExpected<'_>) -> Swapped {
     #[cfg(target_os = "macos")]
     {
@@ -1920,13 +1887,6 @@ pub(crate) fn swap_update_bundle(update_dir: &Path, expected: &UpdateExpected<'_
 /// before anything is made or run (nothing installs there). Blocks until
 /// the tools end, and nothing ends them early: call it off the window's
 /// thread. Logs nothing.
-#[cfg_attr(
-    any(not(test), target_os = "macos"),
-    expect(
-        dead_code,
-        reason = "called by the update's install, which is not built; on macOS no test calls it, since it runs the system's tools"
-    )
-)]
 pub(crate) fn unpack_update_at(zip: &Path, update_dir: &Path) -> Result<PathBuf, UnpackError> {
     #[cfg(target_os = "macos")]
     {
@@ -1942,13 +1902,6 @@ pub(crate) fn unpack_update_at(zip: &Path, update_dir: &Path) -> Result<PathBuf,
 /// Removes `<update_dir>/new` and everything in it (`remove_tree`), the
 /// tree an unpack made; whether it is gone. Nothing standing at `new` is
 /// a clean answer, `true`: there is nothing to discard. Logs nothing.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the update's install, which is not built"
-    )
-)]
 pub(crate) fn discard_unpacked(update_dir: &Path) -> bool {
     let new = update_dir.join("new");
     match std::fs::symlink_metadata(&new) {

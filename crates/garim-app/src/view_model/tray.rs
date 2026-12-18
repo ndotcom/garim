@@ -588,6 +588,7 @@ mod tests {
             replacing: false,
             listed_stays: false,
             in_place: false,
+            ..crate::view_model::DriverFacts::NOT_APPLICABLE
         };
         let step = crate::view_model::setup_step(
             Access::Refused,

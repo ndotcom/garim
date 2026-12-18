@@ -358,10 +358,6 @@ fn finish(out: File, part: &Path, target: &Path, stop: &Stop) -> Result<PathBuf,
 /// hexadecimal digits (an upper-case spelling never matches): the file is
 /// read in pieces of [`CHUNK`] bytes, so its size costs no memory. Fails
 /// when the file cannot be opened or read. Writes and logs nothing.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
-)]
 pub(crate) fn file_matches(path: &Path, sha256_hex: &str) -> std::io::Result<bool> {
     let mut file = File::open(path)?;
     let mut buffer = vec![0u8; CHUNK];

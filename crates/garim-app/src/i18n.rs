@@ -1303,8 +1303,10 @@ mod tests {
 
     /// The Korean strings call the camera picture 영상. 화면 stays only
     /// where it means a display (`start-no-local-display`, and the second
-    /// one of `help-blurred-1`: "look straight at the screen") and in the
-    /// maintainer's own story (`about-readme-2`, the README's text). A new
+    /// one of `help-blurred-1`: "look straight at the screen"), in the
+    /// maintainer's own story (`about-readme-2`, the README's text), and
+    /// where it means a screen of Garim's window (`about-install-leaving`:
+    /// "leaving this screen", 버전, stops the installation). A new
     /// 화면 fails here so that its author decides which it means. Every
     /// line that is not a comment counts for the message whose `id =` line
     /// came last, so continuation and variant lines count too; the total
@@ -1314,6 +1316,7 @@ mod tests {
     fn korean_strings_say_hwamyeon_only_for_a_display_or_the_story() {
         const WORD: &str = "화면";
         let expected = BTreeMap::from([
+            ("about-install-leaving".to_owned(), 1),
             ("about-readme-2".to_owned(), 1),
             ("help-blurred-1".to_owned(), 1),
             ("start-no-local-display".to_owned(), 2),
@@ -1337,7 +1340,7 @@ mod tests {
                 }
             }
             assert_eq!(per_message, expected, "{ending:?}");
-            assert_eq!(total, 4, "{ending:?}");
+            assert_eq!(total, 5, "{ending:?}");
         }
     }
 
@@ -1741,7 +1744,7 @@ mod tests {
     /// The Korean `about.ftl` messages that are not the maintainer's own text:
     /// the update check's and the install's (ADR-0026's and ADR-0029's draft
     /// wording) and the licences row's name and sentence.
-    const KO_ABOUT_DRAFTS: [&str; 29] = [
+    const KO_ABOUT_DRAFTS: [&str; 34] = [
         "about-update-check",
         "about-update-sentence",
         "about-update-sentence-automatic",
@@ -1769,6 +1772,11 @@ mod tests {
         "about-install-fetch-failed-again",
         "about-install-fetch-failed-press",
         "about-install-fetch-failed-by-hand",
+        "about-install-leaving",
+        "about-last-title",
+        "about-last-body",
+        "about-last-unknown-title",
+        "about-last-unknown-body",
         "about-licences",
         "about-licences-note",
     ];
@@ -1853,6 +1861,51 @@ mod tests {
             }
         }
         assert_eq!(korean.len(), INSTALL_LINE_IDS.len() + 1);
+    }
+
+    /// The sentence that leaving 버전 stops the installation and the last
+    /// window's two titles and bodies are the plan's texts in both
+    /// languages, each a draft with ADR-0029's mark, read with LF and CRLF.
+    #[test]
+    fn the_leaving_and_last_window_strings_are_the_designs_and_drafts() {
+        let texts = [
+            (
+                "about-install-leaving",
+                "이 화면을 벗어나면 설치를 멈춰요.",
+                "Leaving this screen stops the installation.",
+            ),
+            (
+                "about-last-title",
+                "가림을 다시 설치해 주세요",
+                "Please install Garim again",
+            ),
+            (
+                "about-last-body",
+                "업데이트를 마치지 못했어요. 릴리스 페이지에서 가림을 받아 다시 설치해 주세요. 이 창을 닫으면 가림이 종료돼요.",
+                "The update could not be finished. Please download Garim from the releases page and install it again. Garim quits when this window is closed.",
+            ),
+            (
+                "about-last-unknown-title",
+                "업데이트가 중단됐어요",
+                "The update was interrupted",
+            ),
+            (
+                "about-last-unknown-body",
+                "가림이 그대로 있을 수도 있고 없을 수도 있어요. 가림이 시작되지 않으면 릴리스 페이지에서 받아 다시 설치해 주세요. 이 창을 닫으면 가림이 종료돼요.",
+                "Garim may or may not still be in place. If Garim does not start, please download it from the releases page and install it again. Garim quits when this window is closed.",
+            ),
+        ];
+        let (korean, english) = (Strings::new(Locale::Ko), Strings::new(Locale::En));
+        for (id, ko, en) in texts {
+            assert_eq!(korean.label(id), ko, "{id}");
+            assert_eq!(english.label(id), en, "{id}");
+            for source in [EN_ABOUT, KO_ABOUT] {
+                let crlf = source.replace("\r\n", "\n").replace('\n', "\r\n");
+                assert!(marked_install_draft(source, id), "{id}");
+                assert!(marked_install_draft(&crlf, id), "{id} CRLF");
+            }
+            assert!(!INSTALL_LINE_IDS.contains(&id), "{id} takes no version");
+        }
     }
 
     /// Whether the line before `id`'s entry in `source` is ADR-0029's draft

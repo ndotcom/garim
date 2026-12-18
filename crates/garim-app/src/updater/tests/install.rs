@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The install's sequence (ADR-0029, "Amendment, 2026-12-14 (third): the
 //! install's sequence"), driven through a scripted fake of its seams, and
-//! `prepare` with fake tools. Nothing here writes a file, runs a tool,
-//! reaches the network or starts an application; one test reads this
+//! `prepare` with fake tools; how each end and each state is shown, by
+//! value over their cross products; and `run_job` with the product's
+//! tools on a scratch directory of each test's own, only where no tool
+//! runs and nothing is renamed (on macOS no test hands it a swap). Nothing
+//! here reaches the network or starts an application; two tests read this
 //! crate's own `updater/install.rs`. Time is an `Instant` the test builds.
 
 use std::cell::RefCell;
@@ -14,16 +17,18 @@ use std::time::{Duration, Instant};
 
 use garim_vcam::ReaderCount;
 
+use crate::instance::tests::Scratch;
 use crate::platform::{
     AtPath, BundleRefusal, InPlaceRefusal, Launch, PutBackFor, Swapped, Unmoved, UnpackError,
     UpdateStart,
 };
-use crate::updater::Version;
 use crate::updater::conditions::{Asked, Blocked};
 use crate::updater::install::{
-    Ended, Failure, Inputs, Install, Job, NotBegun, NotLaunched, Outcome, Parts, Prepared, Tools,
-    Why, Zip, prepare,
+    AfterEnd, Ended, Failure, Inputs, Install, Job, NotBegun, NotLaunched, Outcome, OverFacts,
+    Parts, Prepared, Tools, Why, Zip, ended_shown, install_over, prepare, remove_update_zip,
+    run_job,
 };
+use crate::updater::{InstallNotHere, InstallRetry, InstallShown, SelfVerdict, Team, Version};
 
 // ---- prepare, with fake tools ----
 
@@ -2445,4 +2450,568 @@ fn the_install_never_names_the_locks_retake() {
         .collect();
     assert!(code.len() > 100);
     assert!(!code.iter().any(|line| line.contains(&needle)));
+}
+
+// ---- how an end is shown ----
+
+/// The reader counts an end is looked at with: unknown, a known zero, and
+/// two counts above zero.
+const COUNTS: [Option<u32>; 4] = [None, Some(0), Some(1), Some(3)];
+
+/// The plan's rows for an end (items 2 and 6, the sixth reading's 4): a
+/// reader end with a known count above zero is held; every other
+/// postponement leaves the table to decide; a refusal and a wrong file are
+/// by hand; a put-back and every other failure say "again"; the ends that
+/// exit or show the last window leave nothing.
+fn after_by_the_rows(ended: &Ended, count: Option<u32>) -> AfterEnd {
+    let reader = count.is_some_and(|readers| readers > 0);
+    match ended {
+        Ended::Postponed(Why::Readers | Why::Blocked(Blocked::Readers)) if reader => AfterEnd::Held,
+        Ended::Postponed(_) => AfterEnd::Nothing,
+        Ended::Refused(_) | Ended::Failed(Failure::WrongFile) => {
+            AfterEnd::Failed(InstallRetry::ByHand)
+        }
+        Ended::PutBack(_) | Ended::Failed(_) => AfterEnd::Failed(InstallRetry::Again),
+        Ended::NoAppInPlace(_) | Ended::HandedOver(_) | Ended::InstalledNotLaunched(_) => {
+            AfterEnd::Nothing
+        }
+    }
+}
+
+#[test]
+fn every_end_is_shown_by_its_row_whatever_the_count() {
+    let all = every_end();
+    assert_eq!(all.len(), 65);
+    for ended in &all {
+        for count in COUNTS {
+            assert_eq!(
+                ended_shown(ended, count),
+                after_by_the_rows(ended, count),
+                "{ended:?} with {count:?}"
+            );
+        }
+    }
+}
+
+/// `standing` asks "no loop" before "nobody reads", but an install that
+/// ended on the loop is not the reader row: only the two reader ends are.
+#[test]
+fn only_a_reader_end_with_a_known_count_above_zero_is_held() {
+    let readers = [
+        Ended::Postponed(Why::Readers),
+        Ended::Postponed(Why::Blocked(Blocked::Readers)),
+    ];
+    for ended in &readers {
+        assert_eq!(ended_shown(ended, Some(1)), AfterEnd::Held);
+        assert_eq!(ended_shown(ended, Some(0)), AfterEnd::Nothing);
+        assert_eq!(ended_shown(ended, None), AfterEnd::Nothing);
+    }
+    for why in [
+        Why::Blocked(Blocked::Loop),
+        Why::Blocked(Blocked::Setup),
+        Why::NoFreshCount,
+    ] {
+        let ended = Ended::Postponed(why);
+        assert_eq!(ended_shown(&ended, Some(2)), AfterEnd::Nothing, "{ended:?}");
+    }
+}
+
+#[test]
+fn every_refusal_and_a_wrong_file_are_by_hand_and_nothing_else_is() {
+    for ended in every_end() {
+        let by_hand = ended_shown(&ended, None) == AfterEnd::Failed(InstallRetry::ByHand);
+        let refusal = matches!(ended, Ended::Refused(_) | Ended::Failed(Failure::WrongFile));
+        assert_eq!(by_hand, refusal, "{ended:?}");
+    }
+}
+
+// ---- how a state is shown over the table ----
+
+fn v(text: &str) -> Version {
+    Version::parse(text).unwrap()
+}
+
+/// Every table answer about `version`, and `Nothing`.
+fn tables(version: Version) -> Vec<InstallShown> {
+    vec![
+        InstallShown::NotHere(InstallNotHere::CameraOff, version),
+        InstallShown::Offered(version),
+        InstallShown::Downloading(version),
+        InstallShown::Ready(version),
+        InstallShown::ReadyHeld(version),
+        InstallShown::Installing(version),
+        InstallShown::Failed(InstallRetry::Again, version),
+        InstallShown::FetchFailed(InstallRetry::Again, version),
+        InstallShown::FetchFailed(InstallRetry::ByHand, version),
+    ]
+}
+
+/// The version a table answer is about.
+fn about(shown: InstallShown) -> Option<Version> {
+    match shown {
+        InstallShown::Nothing => None,
+        InstallShown::NotHere(_, version)
+        | InstallShown::Offered(version)
+        | InstallShown::Downloading(version)
+        | InstallShown::Ready(version)
+        | InstallShown::ReadyHeld(version)
+        | InstallShown::Installing(version)
+        | InstallShown::Failed(_, version)
+        | InstallShown::FetchFailed(_, version) => Some(version),
+    }
+}
+
+/// Every combination of a table answer (about two versions, and nothing)
+/// and the window's facts, the failures of the lower version, of the
+/// higher one, and of none among them.
+fn every_over() -> Vec<(InstallShown, OverFacts)> {
+    let (low, high) = (v("0.2.0"), v("0.3.0"));
+    let mut table = vec![InstallShown::Nothing];
+    table.extend(tables(low));
+    table.extend(tables(high));
+    let failed = [
+        None,
+        Some((InstallRetry::Again, low)),
+        Some((InstallRetry::ByHand, low)),
+        Some((InstallRetry::Again, high)),
+    ];
+    let mut all = Vec::new();
+    for shown in table {
+        for failed in failed {
+            for tried in [None, Some(low), Some(high)] {
+                for (spent, held, count_known_zero) in flags() {
+                    for installing in [None, Some(high)] {
+                        let facts = OverFacts {
+                            failed,
+                            spent,
+                            tried,
+                            installing,
+                            held,
+                            count_known_zero,
+                        };
+                        all.push((shown, facts));
+                    }
+                }
+            }
+        }
+    }
+    all
+}
+
+/// Every value of three flags.
+fn flags() -> Vec<(bool, bool, bool)> {
+    (0..8u8)
+        .map(|bits| (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0))
+        .collect()
+}
+
+/// The design's five rules, asked top to bottom: a run-long failure; a
+/// press pending or an install current; a failure that stands for the
+/// tried version and below; the held bit over `Ready`; the table.
+fn over_by_the_rules(table: InstallShown, facts: &OverFacts) -> InstallShown {
+    if let (Some((retry, version)), true) = (facts.failed, facts.spent) {
+        return InstallShown::Failed(retry, version);
+    }
+    if let Some(version) = facts.installing {
+        return InstallShown::Installing(version);
+    }
+    let refused_file = matches!(table, InstallShown::FetchFailed(InstallRetry::ByHand, _));
+    if let (Some(tried), Some(of)) = (facts.tried, about(table))
+        && of <= tried
+    {
+        match facts.failed {
+            Some((retry, version)) => return InstallShown::Failed(retry, version),
+            None if refused_file => {}
+            None => return InstallShown::Failed(InstallRetry::Again, of),
+        }
+    }
+    match table {
+        InstallShown::Ready(version) if facts.held && !facts.count_known_zero => {
+            InstallShown::ReadyHeld(version)
+        }
+        other => other,
+    }
+}
+
+#[test]
+fn install_over_orders_spent_installing_tried_held_table() {
+    let all = every_over();
+    assert_eq!(all.len(), 19 * 4 * 3 * 8 * 2);
+    for (table, facts) in &all {
+        assert_eq!(
+            install_over(*table, facts),
+            over_by_the_rules(*table, facts),
+            "{table:?} under {facts:?}"
+        );
+    }
+}
+
+/// The facts as the window can hold them: a failure is shown only for a
+/// version the machine tried (so `tried` is set and at least its version),
+/// and a spent run always has its failure shown. A failure that was
+/// cleared by a later `begin` leaves `tried` set with no failure shown:
+/// that is reachable too, whatever the table then speaks of.
+fn reachable(facts: &OverFacts) -> bool {
+    let failed_tried = match (facts.failed, facts.tried) {
+        (Some((_, version)), Some(tried)) => version <= tried,
+        (None, _) => true,
+        (Some(_), None) => false,
+    };
+    failed_tried && (!facts.spent || facts.failed.is_some())
+}
+
+/// A shown state that carries the button (지금 설치 or its download) is
+/// never one `begin` would refuse: not in a spent run, and not for a
+/// version at or below the tried one.
+#[test]
+fn the_window_never_offers_what_begin_would_refuse() {
+    for (table, facts) in every_over().iter().filter(|(_, facts)| reachable(facts)) {
+        let offered = match install_over(*table, facts) {
+            InstallShown::Offered(version)
+            | InstallShown::Ready(version)
+            | InstallShown::ReadyHeld(version)
+            | InstallShown::FetchFailed(InstallRetry::Again, version) => Some(version),
+            _ => None,
+        };
+        let Some(version) = offered else {
+            continue;
+        };
+        assert!(!facts.spent, "{table:?} under {facts:?}");
+        assert!(
+            facts.tried.is_none_or(|tried| version > tried),
+            "{table:?} under {facts:?}"
+        );
+    }
+}
+
+/// A failure of the lower version does not stand over a later install of
+/// the higher one, nor over the higher version's own states.
+#[test]
+fn a_failure_of_an_earlier_version_stands_only_at_or_below_the_tried_one() {
+    let (low, high) = (v("0.2.0"), v("0.3.0"));
+    let facts = OverFacts {
+        failed: Some((InstallRetry::Again, low)),
+        spent: false,
+        tried: Some(low),
+        installing: None,
+        held: false,
+        count_known_zero: false,
+    };
+    let ready = InstallShown::Ready(high);
+    assert_eq!(install_over(ready, &facts), ready);
+    assert_eq!(
+        install_over(InstallShown::Ready(low), &facts),
+        InstallShown::Failed(InstallRetry::Again, low)
+    );
+    let installing = OverFacts {
+        installing: Some(high),
+        ..facts
+    };
+    assert_eq!(
+        install_over(ready, &installing),
+        InstallShown::Installing(high)
+    );
+}
+
+#[test]
+fn whatever_spends_the_run_stands_over_a_newer_version_found_later() {
+    let (low, high) = (v("0.2.0"), v("0.3.0"));
+    for retry in [InstallRetry::Again, InstallRetry::ByHand] {
+        let facts = OverFacts {
+            failed: Some((retry, low)),
+            spent: true,
+            tried: Some(low),
+            installing: None,
+            held: false,
+            count_known_zero: false,
+        };
+        for table in tables(high).into_iter().chain([InstallShown::Nothing]) {
+            assert_eq!(
+                install_over(table, &facts),
+                InstallShown::Failed(retry, low),
+                "{table:?}"
+            );
+        }
+    }
+}
+
+/// The held bit shows `ReadyHeld` only over `Ready`, through an unknown
+/// count, and never through a known zero.
+#[test]
+fn held_shows_ready_held_only_over_ready_and_not_on_a_known_zero() {
+    let version = v("0.3.0");
+    let held = OverFacts {
+        failed: None,
+        spent: false,
+        tried: None,
+        installing: None,
+        held: true,
+        count_known_zero: false,
+    };
+    let ready = InstallShown::Ready(version);
+    assert_eq!(install_over(ready, &held), InstallShown::ReadyHeld(version));
+    let zero = OverFacts {
+        count_known_zero: true,
+        ..held
+    };
+    assert_eq!(install_over(ready, &zero), ready);
+    for table in tables(version).into_iter().chain([InstallShown::Nothing]) {
+        if table != ready {
+            assert_eq!(install_over(table, &held), table, "{table:?}");
+        }
+    }
+}
+
+// ---- the product's jobs ----
+
+/// A scratch update directory, made, and a zip in it holding `bytes`,
+/// signed with `sha256`.
+fn job_dir(name: &str, bytes: &[u8], sha256: String) -> (Scratch, PathBuf, Zip) {
+    let scratch = Scratch::new(&format!("install-job-{name}"));
+    let dir = scratch.dir().join("update");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Garim-0.2.0-macos-arm64.zip");
+    std::fs::write(&path, bytes).unwrap();
+    let zip = Zip {
+        path,
+        version: version(),
+        sha256,
+    };
+    (scratch, dir, zip)
+}
+
+/// The SHA-256 of `bytes` as the manifest signs it.
+fn sha256_of(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn passed() -> SelfVerdict {
+    SelfVerdict::Passed {
+        team: Team::parse("ABCDE12345").unwrap(),
+    }
+}
+
+/// Without a passed check at start no bundle expectation can be built:
+/// a prepare starts nothing and the zip stays.
+#[test]
+fn a_prepare_with_no_expectation_does_not_start() {
+    let not_passed = [
+        SelfVerdict::Pending,
+        SelfVerdict::Off(crate::updater::SelfOff::NoTeamEntry),
+    ];
+    for verdict in &not_passed {
+        let (_scratch, dir, zip) = job_dir("no-expectation", b"zip", sha256_of(b"zip"));
+        let answer = run_job(
+            Job::Prepare(zip.clone()),
+            &dir,
+            verdict,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(answer, Outcome::NotStarted, "{verdict:?}");
+        assert!(zip.path.exists(), "{verdict:?}");
+    }
+}
+
+/// The product's prepare up to the hash: a wrong file is removed, a
+/// missing one is unreadable, an abandoned one is left untouched. None of
+/// these reaches the unpack, so no tool runs.
+#[test]
+fn a_prepare_runs_the_products_hash_and_removal() {
+    let (_scratch, dir, zip) = job_dir("wrong", b"zip", "0".repeat(64));
+    let answer = run_job(
+        Job::Prepare(zip.clone()),
+        &dir,
+        &passed(),
+        &AtomicBool::new(false),
+    );
+    assert_eq!(answer, Outcome::Prepared(Prepared::WrongFile));
+    assert!(!zip.path.exists());
+
+    let (_scratch, dir, zip) = job_dir("missing", b"zip", sha256_of(b"zip"));
+    std::fs::remove_file(&zip.path).unwrap();
+    let answer = run_job(Job::Prepare(zip), &dir, &passed(), &AtomicBool::new(false));
+    assert_eq!(answer, Outcome::Prepared(Prepared::Unreadable));
+
+    let (_scratch, dir, zip) = job_dir("abandoned", b"zip", "0".repeat(64));
+    let answer = run_job(
+        Job::Prepare(zip.clone()),
+        &dir,
+        &passed(),
+        &AtomicBool::new(true),
+    );
+    assert_eq!(
+        answer,
+        Outcome::Prepared(Prepared::Abandoned { discarded: true })
+    );
+    assert!(zip.path.exists());
+}
+
+/// The discard needs no expectation: `new/` and everything in it goes,
+/// and nothing there is a clean answer too.
+#[test]
+fn a_discard_removes_new_in_the_update_directory() {
+    let (_scratch, dir, _zip) = job_dir("discard", b"zip", sha256_of(b"zip"));
+    let new = dir.join("new").join("Garim.app");
+    std::fs::create_dir_all(&new).unwrap();
+    std::fs::write(new.join("file"), b"x").unwrap();
+    let not_passed = SelfVerdict::Pending;
+    let answer = run_job(Job::Discard, &dir, &not_passed, &AtomicBool::new(false));
+    assert_eq!(answer, Outcome::Discarded(true));
+    assert!(!dir.join("new").exists());
+    let again = run_job(Job::Discard, &dir, &not_passed, &AtomicBool::new(false));
+    assert_eq!(again, Outcome::Discarded(true));
+}
+
+/// Where nothing installs the swap moves nothing and the unpack refuses
+/// its place before anything runs; a swap with no expectation does not
+/// start. Not built on macOS, where the swap renames
+/// `/Applications/Garim.app` and the unpack runs the system's tools.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn where_nothing_installs_the_swap_moves_nothing_and_the_unpack_refuses() {
+    let (_scratch, dir, zip) = job_dir("elsewhere", b"zip", sha256_of(b"zip"));
+    let abandoned = AtomicBool::new(false);
+    assert_eq!(
+        run_job(Job::Swap(version()), &dir, &passed(), &abandoned),
+        Outcome::Swapped(Swapped::NothingMoved(Unmoved::Place))
+    );
+    assert_eq!(
+        run_job(
+            Job::Swap(version()),
+            &dir,
+            &SelfVerdict::Pending,
+            &abandoned
+        ),
+        Outcome::NotStarted
+    );
+    assert_eq!(
+        run_job(Job::Prepare(zip), &dir, &passed(), &abandoned),
+        Outcome::Prepared(Prepared::Unpack(UnpackError::Place))
+    );
+}
+
+/// The lines of `run_job`'s body in `updater/install.rs`, trimmed, from
+/// its signature to the first line that closes it at the margin.
+fn run_job_body() -> Vec<String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/updater/install.rs");
+    let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines
+        .iter()
+        .position(|line| line.starts_with("pub(crate) fn run_job("))
+        .expect("run_job is defined");
+    lines[start..]
+        .iter()
+        .take_while(|line| **line != "}")
+        .map(|line| line.trim().to_owned())
+        .collect()
+}
+
+/// On macOS no test hands `run_job` a swap or a prepare that reaches the
+/// unpack, so its three arms are pinned by their source: each calls the
+/// product's tool, the expectation is the check at start's, and no other
+/// tool is named.
+#[test]
+fn run_jobs_arms_call_the_products_tools() {
+    let body = run_job_body().join("\n");
+    for named in [
+        "Job::Prepare(",
+        "Job::Swap(",
+        "Job::Discard",
+        "UpdateExpected::held(",
+        "prepare(",
+        "file_matches",
+        "unpack_update_at",
+        "check_update_bundle_at",
+        "discard_unpacked",
+        "remove_update_zip",
+        "swap_update_bundle(",
+        "Outcome::NotStarted",
+    ] {
+        assert!(body.contains(named), "run_job names {named}");
+    }
+}
+
+/// Every `.rs` file under `dir`, as (path below `dir` after `prefix`,
+/// text normalised to LF).
+fn sources(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for path in entries.map(|entry| entry.unwrap().path()) {
+        let name = format!("{prefix}{}", path.file_name().unwrap().to_str().unwrap());
+        if path.is_dir() {
+            sources(&path, &format!("{name}/"), out);
+        } else if name.ends_with(".rs") {
+            let text = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("\r\n", "\n");
+            out.push((name, text));
+        }
+    }
+}
+
+/// The real swap and the real unpack are reached only by `run_job` and by
+/// the platform's own tests that are not built on macOS (where they would
+/// rename `/Applications/Garim.app` or run the system's tools); no test,
+/// no example and no other product code calls either. Lines that define
+/// them, comments and quoted names are not calls.
+#[test]
+fn no_test_and_no_example_reaches_the_real_swap() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    sources(&root.join("src"), "", &mut files);
+    sources(&root.join("examples"), "examples/", &mut files);
+    let names = [
+        concat!("swap_update", "_bundle("),
+        concat!("unpack_update", "_at("),
+    ];
+    let mut found = Vec::new();
+    for (name, text) in &files {
+        let lines: Vec<&str> = text.lines().collect();
+        for (at, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            let quoted_or_comment = trimmed.starts_with("//") || trimmed.starts_with('"');
+            let calls = names
+                .iter()
+                .any(|call| trimmed.contains(call) && !trimmed.contains(&format!("fn {call}")));
+            if !calls || quoted_or_comment {
+                continue;
+            }
+            if name == "platform/mod.rs" {
+                let start = lines[..at]
+                    .iter()
+                    .rposition(|line| line.trim().starts_with("fn "))
+                    .unwrap();
+                let attributes = lines[start.saturating_sub(3)..start].join("\n");
+                assert!(
+                    attributes.contains("#[cfg(not(target_os = \"macos\"))]"),
+                    "{name}: {trimmed}"
+                );
+                continue;
+            }
+            found.push(format!("{name}: {trimmed}"));
+        }
+    }
+    assert_eq!(
+        found,
+        [concat!(
+            "updater/install.rs: Some(expected) => Outcome::Swapped(platform::swap_update",
+            "_bundle(update_dir, &expected)),"
+        )],
+        "{found:?}"
+    );
+}
+
+#[test]
+fn removing_the_zip_removes_it_and_a_missing_one_is_no_error() {
+    let (_scratch, _dir, zip) = job_dir("remove", b"zip", sha256_of(b"zip"));
+    remove_update_zip(&zip.path);
+    assert!(!zip.path.exists());
+    remove_update_zip(&zip.path);
+    assert!(!zip.path.exists());
 }

@@ -878,31 +878,34 @@ fn the_deadline_and_the_stall_bound_are_what_the_plan_names() {
     assert_eq!(crlf.lines().next(), Some("impl Get for Fetch {"));
 }
 
-/// Nothing in the product calls the download, its seam, or the install's
-/// conditions and reads yet: they are built and tested ahead of the
-/// update's install, and until that install calls them, a caller that
-/// appears is a change nobody designed. This test goes when the update's
-/// install calls them. Which kind of start this is (the marker's update
-/// word, `UpdateStart`) is read by `main` and the window and is not one of
-/// the install's parts: the scan guards what installs, the launch that
-/// sets that word (`launch_installed_bundle`, `update_environment`)
-/// among them. `platform/mod.rs` is skipped whole; the one function there
+/// Only the update's library touches the file work: the window wires the
+/// install's machine and shows its states, and reaches the download, the
+/// conditions and the install only through the re-exports of
+/// `updater/mod.rs` (`SEAM_LINES`, each matched whole, and the
+/// `pub(crate) use install::…` lines, which name no guarded name). So the
+/// window may name `standing`, the keeper's `readers_taken`,
+/// `Install::new`, `launch_installed_bundle` (the launch of the installed
+/// bundle is a seam of the window's install) and `AtPath` (the last
+/// window's two texts); that these names are unguarded in every other
+/// file too is the cost. Everything else stays guarded: the library's own
+/// parts (`download::`, `Wanted`, `Opened`, the private directory's
+/// makers), the conditions' paths, the place's parts, the unpack, the
+/// bundle check, the swap and its outcomes (`Swapped`: a job's answer
+/// passes from the worker to the machine unopened), the environment of an
+/// update's start, and the module path `updater::install`. The jobs run
+/// with the product's tools behind `updater::run_job`, in the library's
+/// own file. `platform/mod.rs` is skipped whole; the one function there
 /// that takes a marker, `event_loop_hook`, is pinned by a test of its own.
-/// The sweep of the update directory is called at a start
-/// through `clear_update_leftovers`, defined there too; that one call is
-/// pinned by `the_leftovers_are_cleared_from_one_place`. What 버전 shows
-/// of a found version reaches the conditions only through the re-exports
-/// of `updater/mod.rs` (`SEAM_LINES`), the place only through
-/// `platform::place_of_this_copy`, and a press reaches the download only
-/// through `download_update`, `update_file`, `Stop`, `UpdateFile` and
-/// `DownloadError`, re-exported there, and the client's maker
-/// `make_get_body`; so `GetBody` and `DownloadError` are not guarded
-/// names. The scan guards the library's own parts
-/// (`download::`, `Wanted`, `Opened`, the private directory's makers), the
-/// conditions' paths and `standing`, the place's parts, the unpack, the
-/// bundle check, the swap, the launch and `Install`.
+/// The sweep of the update directory is called at a start through
+/// `clear_update_leftovers`, defined there too; that one call is pinned by
+/// `the_leftovers_are_cleared_from_one_place`. The place is read only
+/// through `platform::place_of_this_copy`, and a press reaches the
+/// download only through `download_update`, `update_file`, `Stop`,
+/// `UpdateFile` and `DownloadError`, re-exported there, and the client's
+/// maker `make_get_body`; so `GetBody` and `DownloadError` are not
+/// guarded names.
 #[test]
-fn nothing_in_the_product_calls_the_updates_install_parts() {
+fn the_window_never_names_the_file_work() {
     let files = product_files();
     assert!(files.iter().any(|(name, _)| name == "updater/mod.rs"));
     let found = callers(&files);
@@ -1038,13 +1041,21 @@ fn the_scan_sees_a_caller() {
     // An allowed re-export that grows by one guarded name is caught: the
     // allowances are matched whole.
     let widened = "pub(crate) use download::{DownloadError, Stop, UpdateFile, Wanted, download_update, update_file};";
+    // So is the install's allowed re-export grown by one guarded name.
+    let widened_install =
+        "pub(crate) use conditions::{Asked as InstallAsked, Blocked, Snapshot, Wanted, standing};";
     let seam = format!(
-        "mod fetch;\nmod download;\n\
+        "mod fetch;\nmod download;\nmod install;\n\
          pub(crate) use manifest::is_file_name as is_update_file_name;\n\
          pub(crate) use conditions::{{Host, Place, shown as state_shown}};\n\
          pub(crate) use conditions::{{Extension, Fetched, RunFacts, extension_decides}};\n\
          pub(crate) use download::{{DownloadError, Stop, UpdateFile, download_update, update_file}};\n\
+         pub(crate) use conditions::{{Asked as InstallAsked, Blocked, Snapshot, standing}};\n\
+         pub(crate) use install::{{Ended, Failure, Inputs, Install, Job, NotBegun, Outcome, Why, Zip}};\n\
+         pub(crate) use install::{{Parts as InstallParts, remove_update_zip, run_job}};\n\
+         pub(crate) use install::{{AfterEnd, OverFacts, ended_shown, install_over}};\n\
          {widened}\n\
+         {widened_install}\n\
          pub(crate) trait GetBody {{\n{open}\n}}\n\
          pub(crate) struct Opened {{\n    pub(crate) body: Box<dyn io::Read>,\n}}\n\
          fn after() -> Opened {{}}\n\
@@ -1118,6 +1129,11 @@ fn the_scan_sees_a_caller() {
     let own_sweep = "fn jb() {\n    let swept = crate::platform::sweep_siblings(coreml, &name);\n    \
                      let swept = crate::platform::sweep(&dir, rule);\n}\n";
     let sweep_used = "use crate::platform::sweep;\n";
+    // The window's install: what it may name and what it may not.
+    let swapped_answer = "fn ka() {\n    let answer = Outcome::Swapped(swapped);\n}\n";
+    let window_standing = "fn kb() {\n    let held = standing(asked, &snapshot);\n}\n";
+    let window_run_job = "fn kc() {\n    let run = crate::updater::run_job;\n}\n";
+    let window_module = "use crate::updater::install::Install;\n";
     let crlf = |text: &str| text.replace('\n', "\r\n");
     let files: Vec<(String, String)> = [
         ("settings.rs", call.to_owned()),
@@ -1196,6 +1212,10 @@ fn the_scan_sees_a_caller() {
         ("platform/coreml_cache.rs", shared.to_owned()),
         ("pipeline/segment.rs", own_sweep.to_owned()),
         ("pipeline/segment.rs", sweep_used.to_owned()),
+        ("window/app/install.rs", swapped_answer.to_owned()),
+        ("window/app/install.rs", window_standing.to_owned()),
+        ("window/app/install.rs", window_run_job.to_owned()),
+        ("window/app/install.rs", crlf(window_module)),
     ]
     .into_iter()
     .map(|(name, text)| (name.to_owned(), text))
@@ -1206,7 +1226,6 @@ fn the_scan_sees_a_caller() {
         [
             format!("settings.rs: {caught}"),
             "window/app.rs: let place = crate::platform::install_place(&exe, &dir);".to_owned(),
-            "window/app.rs: let (count, at) = keeper.readers_taken();".to_owned(),
             "start.rs: let swept = crate::platform::update_dir::sweep(&dir, rule);".to_owned(),
             "start.rs: let swept = crate::platform::sweep(&dir, rule);".to_owned(),
             "start.rs: let dir = update_dir();".to_owned(),
@@ -1229,27 +1248,18 @@ fn the_scan_sees_a_caller() {
             "platform/macos.rs: let at = update_swap::AtPath::Unknown;".to_owned(),
             "platform/macos.rs: let moves = &mut SystemRename;".to_owned(),
             "platform/macos.rs: let made = create_new_dir(&old);".to_owned(),
-            "start.rs: crate::platform::launch_installed_bundle(start, false, done);".to_owned(),
-            "platform/macos.rs: super::launch_installed_bundle(environment, activate, done);"
-                .to_owned(),
             "start.rs: let pairs = update_environment(std::env::vars_os(), start);".to_owned(),
             "window/app.rs: use crate::updater::install::Zip;".to_owned(),
-            "window/app.rs: let install = Install::new(wait);".to_owned(),
             "start.rs: let app = crate::platform::unpack_update_at(&zip, &dir);".to_owned(),
             "start.rs: let gone = crate::platform::discard_unpacked(&dir);".to_owned(),
             "start.rs: let same = file_matches(&zip, &hash)?;".to_owned(),
-            "start.rs: let at = AtPath::Nothing;".to_owned(),
-            "start.rs: use crate::platform::AtPath;".to_owned(),
-            "start.rs: use crate::platform::{AtPath, Launch};".to_owned(),
-            "start.rs: fn ik(at: AtPath) {}".to_owned(),
-            "start.rs: let at: Option<AtPath> = None;".to_owned(),
-            "start.rs: take(AtPath);".to_owned(),
             "start.rs: let why: PutBackFor = reason;".to_owned(),
             "start.rs: let refusal = InPlaceRefusal::Links;".to_owned(),
             "start.rs: let unmoved = Unmoved::NoRoom;".to_owned(),
             "start.rs: let error = UnpackError::Tool;".to_owned(),
             format!("window/crlf.rs: {caught}"),
             format!("updater/mod.rs: {widened}"),
+            format!("updater/mod.rs: {widened_install}"),
             "updater/mod.rs: fn after() -> Opened {}".to_owned(),
             "updater/mod.rs: let opened = fetch.open(&uri, left)?;".to_owned(),
             format!("updater/other.rs: {}", open.trim()),
@@ -1258,6 +1268,8 @@ fn the_scan_sees_a_caller() {
                 .to_owned(),
             "pipeline/segment.rs: let swept = crate::platform::sweep(&dir, rule);".to_owned(),
             "pipeline/segment.rs: use crate::platform::sweep;".to_owned(),
+            "window/app/install.rs: let answer = Outcome::Swapped(swapped);".to_owned(),
+            "window/app/install.rs: use crate::updater::install::Install;".to_owned(),
         ]
     );
 }
@@ -1280,8 +1292,9 @@ fn rust_files(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
     }
 }
 
-/// The lines of `files` (path, text) that name the download library or the
-/// install's conditions and reads, or under `updater/` call `.open(`, as
+/// The lines of `files` (path, text) that name the download library, the
+/// conditions' paths or the install's file work, or under `updater/` call
+/// `.open(`, as
 /// `path: line`. Skipped: paths with a `tests` component or named
 /// `tests.rs`, the libraries' own nine files, comment lines, lines that
 /// only define a name (`calling_lines`), and the rest of a file from a
@@ -1333,13 +1346,15 @@ fn callers(files: &[(String, String)]) -> Vec<String> {
 }
 
 /// The re-exports of `updater/mod.rs` the scan allows, each matched whole:
-/// what 버전 shows reaches the conditions through these names only, and
-/// the window's download reaches the library through the second's.
-const SEAM_LINES: [&str; 4] = [
+/// what 버전 shows reaches the conditions through these names only, the
+/// window's download reaches the library through the fourth's, and the
+/// window's install reaches the conditions through the fifth's.
+const SEAM_LINES: [&str; 5] = [
     "pub(crate) use manifest::is_file_name as is_update_file_name;",
     "pub(crate) use conditions::{Host, Place, shown as state_shown};",
     "pub(crate) use conditions::{Extension, Fetched, RunFacts, extension_decides};",
     "pub(crate) use download::{DownloadError, Stop, UpdateFile, download_update, update_file};",
+    "pub(crate) use conditions::{Asked as InstallAsked, Blocked, Snapshot, standing};",
 ];
 
 /// The trimmed lines of one file's `text` that name the library; `seam`
@@ -1357,11 +1372,9 @@ fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
     // it after `::`, called or imported. The CoreML cache's own
     // `sweep_siblings` is another function, pinned by its tests to remove
     // only entries under `coreml/`, and is not matched.
-    // `AtPath` is matched only after `::`, a space, `{`, `(` or `<`, or
-    // before `::`, never alone: the system's `isWritableFileAtPath` holds
-    // it. The crate's own `install` module (ADR-0019) is why the sequence
-    // is matched as `updater::install`, not `install::`.
-    const NAMES: [&str; 50] = [
+    // The crate's own `install` module (ADR-0019) is why the sequence is
+    // matched as `updater::install`, not `install::`.
+    const NAMES: [&str; 40] = [
         "download::",
         "Opened",
         "make_private_dir",
@@ -1369,12 +1382,10 @@ fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
         "check_private_dir",
         "Wanted",
         "conditions::",
-        "standing(",
         "install_place",
         "user_may_write",
         "same_volume",
         "in_applications",
-        "readers_taken",
         "update_dir(",
         "update_dir::",
         "::sweep(",
@@ -1395,19 +1406,11 @@ fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
         "update_swap::",
         "SystemRename",
         "create_new_dir",
-        "launch_installed_bundle",
         "update_environment",
         "updater::install",
-        "Install::new",
         "unpack_update_at",
         "discard_unpacked",
         "file_matches",
-        "AtPath::",
-        "::AtPath",
-        " AtPath",
-        "{AtPath",
-        "(AtPath",
-        "<AtPath",
         "PutBackFor",
         "InPlaceRefusal",
         "Unmoved",

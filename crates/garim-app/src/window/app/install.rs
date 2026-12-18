@@ -1,0 +1,942 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The window's side of a pressed install (ADR-0029): the records the
+//! install's machine does not keep, the seams it runs through, and the
+//! product's `InstallParts` over the app. The machine, its conditions and
+//! the file work are the updater's; here they are only wired: a job runs
+//! on one named worker through `updater::run_job`, its answer comes back
+//! over a channel with a wake, and the window is sealed, hidden, shown
+//! again or replaced by the last window as the machine asks.
+//!
+//! Invariants: no job is recorded as out unless its worker started; a
+//! worker gone without an answer is answered `Panicked`; the launch's
+//! first answer is the one kept; while the process exits no window is
+//! shown and nothing is started.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, ViewportCommand};
+use garim_vcam::{ReaderCount, RefreshTicket};
+
+use garim_vcam::{FRESH_READ_WITHIN, LastRead};
+
+use super::{App, Download, LAUNCH_DEADLINE, PlaceRead, Screen, Spawn, WakeOnDrop};
+use crate::keeper::Keeper;
+use crate::platform::{self, Address, AtPath, Launch, UpdateStart};
+use crate::settings::AutoUpdate;
+use crate::updater::{
+    AfterEnd, Blocked, Ended, Extension, Host, Inputs, Install, InstallAsked, InstallParts,
+    InstallRetry, InstallShown, Job, NotBegun, Outcome, OverFacts, Place, SelfVerdict, Snapshot,
+    Version, Zip, ended_shown, install_over, standing,
+};
+use crate::view_model;
+use crate::window::info_view;
+
+/// The longest a pending press waits for a block that ends by itself (the
+/// launch's own set-up request; a loop whose reader left): the keeper's
+/// own wait for a loop whose last reader left, plus [`LOOP_STOP_MARGIN`].
+/// Counted for each wait from the answer that entered it.
+pub(super) fn ask_again_bound(system: platform::System) -> Duration {
+    platform::reader_unknown_after(system).saturating_add(LOOP_STOP_MARGIN)
+}
+
+/// A STARTING VALUE with no source but the design: the time a loop takes
+/// to stop after its last reader left. A rehearsal row measures it.
+const LOOP_STOP_MARGIN: Duration = Duration::from_secs(2);
+
+/// The fixed word of a refused `begin`, for its one log line.
+fn not_begun_word(not_begun: &NotBegun) -> &'static str {
+    match not_begun {
+        NotBegun::Busy => "busy",
+        NotBegun::Spent => "spent",
+        NotBegun::Tried => "tried",
+        NotBegun::NoBound => "no-bound",
+        NotBegun::Blocked(blocked) => match blocked {
+            Blocked::NotOffered => "not-offered",
+            Blocked::NotPassed => "not-passed",
+            Blocked::NotInApplications => "not-in-applications",
+            Blocked::OtherVolume => "other-volume",
+            Blocked::NotWritable => "not-writable",
+            Blocked::SettingOff => "setting-off",
+            Blocked::NoExtension => "no-extension",
+            Blocked::Setup => "setup",
+            Blocked::Loop => "loop",
+            Blocked::Readers => "readers",
+            Blocked::WindowShown => "window-shown",
+            Blocked::NoZip => "no-zip",
+        },
+    }
+}
+
+/// What a press's try at `begin` leaves for its pending state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Next {
+    /// Begun, or refused for good: nothing stays pending.
+    Ended,
+    /// A request of the camera's set-up is alive.
+    WaitForSetup,
+    /// A loop is ending with no reader counted.
+    WaitForLoop,
+}
+
+/// The pending press after a try that answered `next` at `now`: each wait
+/// is entered at most once per press, and a loop's wait that is asked
+/// again stays as it was.
+pub(super) fn after_try(pending: Pending, next: Next, now: Instant) -> Option<Pending> {
+    match next {
+        Next::Ended => None,
+        Next::WaitForSetup if pending.waited_for_setup => None,
+        Next::WaitForSetup => Some(Pending {
+            phase: Phase::SetupWait { since: now },
+            waited_for_setup: true,
+            ..pending
+        }),
+        Next::WaitForLoop => match pending.phase {
+            Phase::LoopWait { .. } => Some(pending),
+            _ if pending.waited_for_loop => None,
+            _ => Some(Pending {
+                phase: Phase::LoopWait { since: now },
+                waited_for_loop: true,
+                ..pending
+            }),
+        },
+    }
+}
+
+/// Whether `phase` is past its own bound at `now`: a read's `fresh`, a
+/// wait's `ask_again`, each from its own `since`.
+pub(super) fn expired(phase: &Phase, now: Instant, fresh: Duration, ask_again: Duration) -> bool {
+    let (since, bound) = match *phase {
+        Phase::Reading { since, .. } => (since, fresh),
+        Phase::SetupWait { since } | Phase::LoopWait { since } => (since, ask_again),
+    };
+    now.saturating_duration_since(since) > bound
+}
+
+/// The install of this run, beside the download's.
+pub(super) struct Installing {
+    /// The machine, with the restart's own launch wait; `None` only while
+    /// a call is in it.
+    pub(super) machine: Option<Install>,
+    /// A press, or a hand-on, that has not begun.
+    pub(super) pending: Option<Pending>,
+    /// The file the machine was begun with.
+    pub(super) zip: Option<Zip>,
+    /// `seal(true)` was called and `seal(false)` not since.
+    pub(super) sealed: bool,
+    /// `hide_window` was called and `seal(false)` not since.
+    pub(super) handed_over: bool,
+    /// The hand-over hid a window that was visible: whether it then had
+    /// the focus.
+    pub(super) hid_for_hand_over: Option<bool>,
+    /// A job is out: its answer comes here.
+    pub(super) job: Option<mpsc::Receiver<Outcome>>,
+    /// An answer taken before the machine asked for it, kept for
+    /// `finished`.
+    pub(super) held_answer: Option<Outcome>,
+    /// The running prepare stops at its next look once this is set.
+    pub(super) abandoned: Arc<AtomicBool>,
+    /// The launch's first answer.
+    pub(super) launched: Arc<Mutex<Option<Launch>>>,
+    /// The last press ended on a reader.
+    pub(super) held: bool,
+    /// The failure shown, with the version it was about; how long it
+    /// stands is read from the machine.
+    pub(super) failed: Option<(InstallRetry, Version)>,
+    /// The running download was started by a press of 지금 설치: when it
+    /// ends ready in a pass where the window is the one in use, Garim goes
+    /// on to install it (ADR-0029, ten points). Taken by that pass's
+    /// decision, a wake, a failed verdict and the stop path.
+    pub(super) pressed_download: bool,
+    /// A demand came since the last step.
+    pub(super) demand: bool,
+    /// A quit came since the last step.
+    pub(super) quit: bool,
+    /// What stands at the installed path, once the last window is shown.
+    pub(super) last_window: Option<AtPath>,
+    /// The last window was closed.
+    pub(super) last_window_closed: bool,
+    /// The process exits: nothing is shown or started.
+    pub(super) exiting: bool,
+}
+
+impl Installing {
+    pub(super) fn new() -> Installing {
+        Installing {
+            machine: Some(Install::new(LAUNCH_DEADLINE)),
+            pending: None,
+            zip: None,
+            sealed: false,
+            handed_over: false,
+            hid_for_hand_over: None,
+            job: None,
+            held_answer: None,
+            abandoned: Arc::new(AtomicBool::new(false)),
+            launched: Arc::new(Mutex::new(None)),
+            held: false,
+            failed: None,
+            pressed_download: false,
+            demand: false,
+            quit: false,
+            last_window: None,
+            last_window_closed: false,
+            exiting: false,
+        }
+    }
+}
+
+impl Installing {
+    /// The machine has an install in hand or owes a report: sealed, past
+    /// the hand-over, a job out or an answer waiting, or the last window.
+    /// Stepped in every pass while this holds, hidden or not.
+    pub(super) fn running(&self) -> bool {
+        self.sealed
+            || self.handed_over
+            || self.job.is_some()
+            || self.held_answer.is_some()
+            || self.last_window.is_some()
+    }
+
+    /// An install is current: a press pending, or the machine running.
+    pub(super) fn current(&self) -> bool {
+        self.pending.is_some() || self.running()
+    }
+
+    /// Unsealed while a job is still out or its answer waits.
+    fn draining(&self) -> bool {
+        (self.job.is_some() || self.held_answer.is_some()) && !self.sealed && !self.handed_over
+    }
+
+    /// Whether `Installing` is shown: a press pending, the install sealed
+    /// or past its hand-over, or a drain with no failure shown.
+    fn shows_installing(&self) -> bool {
+        self.pending.is_some()
+            || self.sealed
+            || self.handed_over
+            || (self.draining() && self.failed.is_none())
+    }
+
+    /// Whether leaving 버전 stops the install now: a press pending, or
+    /// sealed before the hand-over. Never while it only drains.
+    pub(super) fn leaving_stops(&self) -> bool {
+        self.pending.is_some() || (self.sealed && !self.handed_over)
+    }
+}
+
+/// A press that has not begun, and the waits it has entered: each at most
+/// once per press.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Pending {
+    /// Garim went on from a download a press started, without a press of
+    /// its own.
+    pub(super) hand_on: bool,
+    pub(super) phase: Phase,
+    pub(super) waited_for_setup: bool,
+    pub(super) waited_for_loop: bool,
+}
+
+/// Where a press that has not begun stands; each phase is bounded from its
+/// own `since`. `begin` is asked from a served read and from the loop's
+/// wait, never from the set-up's.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Phase {
+    /// A fresh read of the extension is awaited.
+    Reading {
+        ticket: RefreshTicket,
+        since: Instant,
+    },
+    /// A request of the camera's set-up of this run is alive.
+    SetupWait { since: Instant },
+    /// A capture loop is ending.
+    LoopWait { since: Instant },
+}
+
+/// One job on the worker: the job, the update directory, the check at
+/// start's verdict and the abandon flag.
+pub(super) type RunJob =
+    Arc<dyn Fn(Job, &Path, &SelfVerdict, &AtomicBool) -> Outcome + Send + Sync>;
+
+/// The launch's answer callback: may run at once, more than once, or on
+/// another thread.
+pub(super) type LaunchDone = Box<dyn Fn(Launch) + Send + Sync>;
+
+/// What the install needs from outside the window, as parameters: tests
+/// replace each. The update directory is the download's
+/// (`DownloadSeam::dir`), read where a job starts.
+pub(super) struct InstallSeam {
+    /// Starts the one worker thread.
+    pub(super) spawn: Spawn,
+    /// Runs one job on the worker (`updater::run_job`).
+    pub(super) run: RunJob,
+    /// The reader count's published staleness bound.
+    pub(super) stale_after: fn() -> Option<Duration>,
+    /// The keeper's copy of the reader count and when it was copied
+    /// (`Keeper::readers_taken`).
+    pub(super) readers: fn(&Keeper) -> (ReaderCount, Option<Instant>),
+    /// No capture loop exists: the keeper's phase is idle.
+    pub(super) no_loop: fn(&Keeper) -> bool,
+    /// Launches the installed bundle (`platform::launch_installed_bundle`).
+    pub(super) launch: Box<dyn FnMut(UpdateStart, bool, LaunchDone)>,
+    /// Removes the zip (`updater::remove_update_zip`).
+    pub(super) remove_zip: fn(&Path),
+}
+
+impl InstallSeam {
+    pub(super) fn product() -> InstallSeam {
+        InstallSeam {
+            spawn: spawn_install_thread,
+            run: Arc::new(crate::updater::run_job),
+            stale_after: garim_vcam::reader_count_stale_after,
+            readers: Keeper::readers_taken,
+            no_loop: |keeper| !view_model::loop_alive(keeper.view().phase),
+            launch: Box::new(platform::launch_installed_bundle),
+            remove_zip: crate::updater::remove_update_zip,
+        }
+    }
+}
+
+/// The worker of the install's jobs.
+fn spawn_install_thread(job: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("garim-update-install".to_owned())
+        .spawn(job)
+        .map(drop)
+}
+
+/// The product's `InstallParts`: a view over the app for one call of the
+/// machine. `ctx` is `None` on the exit path only, where nothing is shown.
+/// It keeps no time: every method that needs one is given the pass's.
+pub(super) struct AppParts<'a> {
+    pub(super) app: &'a mut App,
+    pub(super) ctx: Option<&'a egui::Context>,
+}
+
+impl AppParts<'_> {
+    /// The window's context, unless the process exits.
+    fn shown_ctx(&self) -> Option<&egui::Context> {
+        self.ctx.filter(|_| !self.app.installing.exiting)
+    }
+
+    /// The conditions' snapshot of this pass at `now`. A place that was
+    /// never read is a place that fails, so the rows before it are still
+    /// asked first.
+    fn snapshot(&self, now: Instant) -> Snapshot {
+        let app = &*self.app;
+        let place = match app.place {
+            PlaceRead::Read(place) => place,
+            PlaceRead::NotAsked | PlaceRead::Reading(_) | PlaceRead::Unread => {
+                tracing::error!("update install: the install place was not read");
+                Place::UNREAD
+            }
+        };
+        let (count, stamp) = (app.install_seam.readers)(&app.keeper);
+        let zip_ready = match (&app.download, &app.installing.zip) {
+            (Download::Ready { path, .. }, Some(zip)) => *path == zip.path,
+            _ => false,
+        };
+        Snapshot {
+            offered: app.host == Host::MacOffered,
+            setting_on: app.saved.user.auto_update == AutoUpdate::On,
+            passed: matches!(app.verdict_seen, SelfVerdict::Passed { .. }),
+            place,
+            extension_on: view_model::extension(app.driver_now) == Extension::On,
+            setup_at_rest: app.driver_now.requests_at_rest,
+            readers: (count, stamp.map(|at| now.saturating_duration_since(at))),
+            // No bound published: no count is fresh, and `begin` answers
+            // `NoBound` once the earlier rows hold.
+            readers_fresh_for: (app.install_seam.stale_after)().unwrap_or(Duration::ZERO),
+            no_loop: (app.install_seam.no_loop)(&app.keeper),
+            window_shown: app.visible(app.reported_now) != Some(false),
+            zip_ready,
+        }
+    }
+
+    /// The window as the hand-over found it: shown again only when the
+    /// hand-over hid it, with the focus only when it had it.
+    fn show_after_hand_over(&mut self) {
+        let Some(had_focus) = self.app.installing.hid_for_hand_over.take() else {
+            return;
+        };
+        let Some(ctx) = self.shown_ctx() else {
+            return;
+        };
+        let ctx = ctx.clone();
+        self.app.hidden = false;
+        self.app.set_window_visible(&ctx, true);
+        if had_focus {
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+        ctx.request_repaint();
+    }
+}
+
+impl InstallParts for AppParts<'_> {
+    fn standing(&self, asked: InstallAsked, now: Instant) -> Result<(), Blocked> {
+        standing(asked, &self.snapshot(now))
+    }
+
+    fn stale_after(&self) -> Option<Duration> {
+        (self.app.install_seam.stale_after)()
+    }
+
+    fn readers(&self) -> (ReaderCount, Option<Instant>) {
+        (self.app.install_seam.readers)(&self.app.keeper)
+    }
+
+    fn seal(&mut self, sealed: bool) {
+        let app = &mut *self.app;
+        if sealed {
+            app.flush_writers();
+        }
+        app.seal_writers(sealed);
+        app.installing.sealed = sealed;
+        app.block_reader_starts();
+        if sealed {
+            app.preview.idle(&app.keeper, Some(false));
+            return;
+        }
+        if app.installing.handed_over {
+            app.installing.handed_over = false;
+            self.show_after_hand_over();
+        }
+    }
+
+    fn hide_window(&mut self) {
+        let app = &mut *self.app;
+        app.installing.handed_over = true;
+        app.installing.hid_for_hand_over = (!app.hidden).then_some(app.focused_now == Some(true));
+        if app.hidden {
+            return;
+        }
+        app.hidden = true;
+        if let Some(ctx) = self.shown_ctx() {
+            let ctx = ctx.clone();
+            self.app.set_window_visible(&ctx, false);
+        }
+    }
+
+    fn start(&mut self, job: Job) {
+        let app = &mut *self.app;
+        if matches!(job, Job::Prepare(_)) {
+            app.installing.abandoned.store(false, Ordering::SeqCst);
+        }
+        let Some(dir) = (app.download_seam.dir)() else {
+            tracing::warn!("update install: no update directory; the job did not start");
+            app.installing.held_answer = Some(Outcome::NotStarted);
+            return;
+        };
+        let (sender, answer) = mpsc::channel();
+        let run = Arc::clone(&app.install_seam.run);
+        let verdict = app.verdict_seen.clone();
+        let abandoned = Arc::clone(&app.installing.abandoned);
+        let wake = Arc::clone(&app.pick_wake);
+        let worker = move || {
+            // Declared before the sender, so the window is woken after the
+            // answer is sent, or after a panic dropped the sender.
+            let _woken = WakeOnDrop(wake);
+            let sender = sender;
+            let _ = sender.send(run(job, &dir, &verdict, &abandoned));
+        };
+        match (app.install_seam.spawn)(Box::new(worker)) {
+            Ok(()) => app.installing.job = Some(answer),
+            Err(_) => {
+                tracing::warn!("update install: the job could not be started: no thread");
+                app.installing.held_answer = Some(Outcome::NotStarted);
+            }
+        }
+    }
+
+    fn abandon(&mut self) {
+        self.app.installing.abandoned.store(true, Ordering::SeqCst);
+    }
+
+    fn finished(&mut self) -> Option<Outcome> {
+        let installing = &mut self.app.installing;
+        if let Some(answer) = installing.held_answer.take() {
+            return Some(answer);
+        }
+        let answer = match installing.job.as_ref()?.try_recv() {
+            Ok(answer) => answer,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => Outcome::Panicked,
+        };
+        installing.job = None;
+        Some(answer)
+    }
+
+    fn remove_zip(&mut self, zip: &Path) {
+        let app = &mut *self.app;
+        (app.install_seam.remove_zip)(zip);
+        if matches!(&app.download, Download::Ready { path, .. } if path == zip) {
+            app.download = Download::None;
+            app.installing.held = false;
+        }
+    }
+
+    fn release_lock(&mut self) -> bool {
+        self.app.stop_download();
+        (self.app.restart_seam.release)()
+    }
+
+    fn launch(&mut self, start: UpdateStart, wants_front: bool) {
+        let app = &mut *self.app;
+        let (slot, wake) = (
+            Arc::clone(&app.installing.launched),
+            Arc::clone(&app.pick_wake),
+        );
+        let done = Box::new(move |answer: Launch| {
+            {
+                let mut first = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                first.get_or_insert(answer);
+            }
+            wake();
+        });
+        (app.install_seam.launch)(start, wants_front, done);
+    }
+
+    fn launched(&self) -> Option<Launch> {
+        *self
+            .app
+            .installing
+            .launched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn last_window(&mut self, at_path: AtPath) {
+        self.app.tray = None;
+        self.app.installing.last_window = Some(at_path);
+        if let Some(ctx) = self.shown_ctx() {
+            let ctx = ctx.clone();
+            self.app.show_window(&ctx);
+        }
+    }
+
+    fn last_window_closed(&self) -> bool {
+        self.app.installing.last_window_closed
+    }
+
+    fn exit(&mut self) {
+        if self.app.installing.exiting {
+            return;
+        }
+        self.app.installing.exiting = true;
+        self.app.quitting = true;
+        if let Some(ctx) = self.ctx {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// The press and its pending phases.
+impl App {
+    /// A press of 지금 설치 on a ready file at `now`, or Garim going on from
+    /// a pressed download (`hand_on`): the remembered reader end is
+    /// cleared, and ONE fresh read of the extension is asked. With no
+    /// driver nothing can be read: the library is asked once now and no
+    /// press is kept.
+    pub(super) fn begin_pending(&mut self, hand_on: bool, now: Instant) {
+        self.installing.held = false;
+        match (self.driver.refresh)() {
+            Some(ticket) => {
+                self.installing.pending = Some(Pending {
+                    hand_on,
+                    phase: Phase::Reading { ticket, since: now },
+                    waited_for_setup: false,
+                    waited_for_loop: false,
+                });
+            }
+            None => {
+                self.installing.pending = None;
+                let _ = self.try_begin(None, now);
+            }
+        }
+        self.show_install();
+    }
+
+    /// The reader count when it is known: a `Known` count copied no longer
+    /// ago than the published bound. A stale count, one with no copy time,
+    /// an unknown one, and any count where no bound is published are not
+    /// known.
+    pub(super) fn readers_known(&self, now: Instant) -> Option<u32> {
+        let bound = (self.install_seam.stale_after)()?;
+        match (self.install_seam.readers)(&self.keeper) {
+            (ReaderCount::Known(count), Some(at)) if now.saturating_duration_since(at) <= bound => {
+                Some(count)
+            }
+            _ => None,
+        }
+    }
+
+    /// The install's part of a logic pass at `now`, between the download's
+    /// verdict and the shown state: a known zero clears the remembered
+    /// reader end; then the pending press moves on.
+    /// `settled`: the download's verdict was read in this pass, and whether
+    /// it left a ready file.
+    pub(super) fn pass_installing(
+        &mut self,
+        ctx: &egui::Context,
+        now: Instant,
+        settled: Option<bool>,
+    ) {
+        if self.readers_known(now) == Some(0) {
+            self.installing.held = false;
+        }
+        let woke = std::mem::take(&mut self.woke_now);
+        // A wake is looked at first: one seen in the verdict's own pass
+        // withholds the hand-on.
+        if woke {
+            self.installing.pressed_download = false;
+        }
+        if let Some(ready) = settled {
+            let marked = std::mem::take(&mut self.installing.pressed_download);
+            if ready && marked && self.window_in_use() && self.screen == Screen::Version {
+                self.begin_pending(true, now);
+            }
+        }
+        if let Some(pending) = self.installing.pending.take() {
+            self.pass_pending(ctx, now, pending, woke);
+        }
+        if self.installing.running() {
+            self.step_install(Some(ctx), now, woke);
+        }
+    }
+
+    /// Garim's window is the one in use in this pass: visible by the
+    /// toolkit's report and not hidden, with the keyboard focus, and no
+    /// successor is being launched. An unknown report withholds.
+    fn window_in_use(&self) -> bool {
+        self.visible(self.reported_now) == Some(true)
+            && self.focused_now == Some(true)
+            && !self.launching()
+    }
+
+    /// A pending press in this pass: dropped by a wake, a hand-on's also
+    /// when the window is no longer the one in use, and by its bound; else
+    /// moved on by its phase.
+    fn pass_pending(&mut self, ctx: &egui::Context, now: Instant, pending: Pending, woke: bool) {
+        if woke {
+            tracing::info!(why = "woke", "update install: a pending press was dropped");
+            return;
+        }
+        let shown_and_focused =
+            self.visible(self.reported_now) == Some(true) && self.focused_now == Some(true);
+        if pending.hand_on && !shown_and_focused {
+            tracing::info!(
+                why = "turned-away",
+                "update install: a pending press was dropped"
+            );
+            return;
+        }
+        let kept = self.move_pending(ctx, now, pending);
+        let ask_again = ask_again_bound(self.system);
+        self.installing.pending = match kept {
+            Some(kept) if expired(&kept.phase, now, FRESH_READ_WITHIN, ask_again) => {
+                tracing::info!(why = "bound", "update install: a pending press was dropped");
+                None
+            }
+            other => other,
+        };
+    }
+
+    /// One step of the machine at `now` with the inputs gathered since the
+    /// last; its end is applied, what is shown recomputed, and the next
+    /// pass asked for by the machine's deadline.
+    pub(super) fn step_install(&mut self, ctx: Option<&egui::Context>, now: Instant, woke: bool) {
+        let inputs = Inputs {
+            now,
+            woke,
+            demand: std::mem::take(&mut self.installing.demand),
+            quit: std::mem::take(&mut self.installing.quit),
+        };
+        let stepped = self.with_machine(ctx, |machine, parts| {
+            (machine.step(&inputs, parts), machine.next_deadline())
+        });
+        let Some((ended, deadline)) = stepped else {
+            return;
+        };
+        if let Some(ended) = ended {
+            self.after_end(&ended, now);
+        }
+        self.show_install();
+        if let (Some(ctx), Some(deadline)) = (ctx, deadline) {
+            ctx.request_repaint_after(deadline.saturating_duration_since(now));
+        }
+    }
+
+    /// What an end leaves for 버전: the reader end remembered, or the
+    /// failure shown (a by-hand one bars its file for the run and ends the
+    /// ready download), or nothing.
+    fn after_end(&mut self, ended: &Ended, now: Instant) {
+        let version = self.installing.zip.as_ref().map(|zip| zip.version);
+        match ended_shown(ended, self.readers_known(now)) {
+            AfterEnd::Nothing => {}
+            AfterEnd::Held => self.installing.held = true,
+            AfterEnd::Failed(retry) => {
+                self.installing.held = false;
+                self.installing.failed = version.map(|version| (retry, version));
+                if retry == InstallRetry::ByHand {
+                    self.bar_ready_file();
+                }
+            }
+        }
+    }
+
+    /// The ready file is refused for the run and the download ends.
+    fn bar_ready_file(&mut self) {
+        if let Download::Ready { file, .. } = std::mem::replace(&mut self.download, Download::None)
+        {
+            self.refused.push(file);
+        }
+    }
+
+    /// The screen is about to change, the window is asked to show, or the
+    /// system said "opened again": a pending press is dropped; a sealed
+    /// install before its hand-over is ended AT ONCE (the machine unseals
+    /// in this step) so the change is served on an unsealed window.
+    pub(super) fn demand_now(&mut self, ctx: &egui::Context) {
+        if self.installing.pending.take().is_some() {
+            tracing::info!(
+                why = "demand",
+                "update install: a pending press was dropped"
+            );
+            self.show_install();
+            return;
+        }
+        if self.installing.sealed && !self.installing.handed_over {
+            self.installing.demand = true;
+            if let Some(now) = self.now_of_pass {
+                self.step_install(Some(ctx), now, false);
+            }
+        }
+    }
+
+    /// The tray's Quit at `now`: a pending press is dropped and the
+    /// ordinary quit runs; before the hand-over the install is first ended
+    /// by the quit (unsealed), then the ordinary quit runs with its own
+    /// rules; after the hand-over the quit is only given to the machine,
+    /// which finishes the swap first (no viewport is closed, no dialog).
+    pub(super) fn tray_quit(&mut self, ctx: &egui::Context, now: Instant) {
+        if self.installing.pending.take().is_some() {
+            tracing::info!(why = "quit", "update install: a pending press was dropped");
+        }
+        if self.installing.handed_over {
+            self.installing.quit = true;
+            return;
+        }
+        if self.installing.sealed {
+            self.installing.quit = true;
+            self.step_install(Some(ctx), now, false);
+        }
+        self.quit_from_tray(ctx, now);
+    }
+
+    /// A close that quits while sealed before the hand-over is first given
+    /// to the machine as the tray's Quit is: it ends unsealed.
+    pub(super) fn close_quits_install(&mut self, ctx: &egui::Context) {
+        if !self.installing.sealed || self.installing.handed_over {
+            return;
+        }
+        self.installing.quit = true;
+        if let Some(now) = self.now_of_pass {
+            self.step_install(Some(ctx), now, false);
+        }
+    }
+
+    /// The exit path: while the swap runs, waits for its answer on the
+    /// worker (the one blocking receive) and steps the machine with the
+    /// quit, never without it, so nothing is launched into a logout.
+    /// Nothing is shown: there is no window context here.
+    pub(super) fn finish_install_at_exit(&mut self) {
+        self.installing.exiting = true;
+        while self
+            .installing
+            .machine
+            .as_ref()
+            .is_some_and(Install::holds_exit)
+        {
+            if self.installing.held_answer.is_none() {
+                let Some(job) = self.installing.job.as_ref() else {
+                    tracing::error!("update install: the swap holds the exit with no job out");
+                    return;
+                };
+                // A closed channel is left for `finished`, which answers
+                // `Panicked`.
+                if let Ok(answer) = job.recv() {
+                    self.installing.held_answer = Some(answer);
+                    self.installing.job = None;
+                }
+            }
+            self.installing.quit = true;
+            self.step_install(None, Instant::now(), false);
+        }
+    }
+
+    /// The one window shown when no app is left at the path, drawn in
+    /// place of every screen, with no bar (the system's title bar stays).
+    /// Escape and ⌘W close it as the close button does: the machine sees
+    /// the mark and exits; the releases page opens through the window's
+    /// own way of opening an address.
+    pub(super) fn draw_last_window(&mut self, ui: &mut egui::Ui, at_path: AtPath) {
+        if super::take_command_w(ui) || super::first_escape(ui) {
+            self.installing.last_window_closed = true;
+        }
+        let unknown = at_path == AtPath::Unknown;
+        if info_view::last_window(ui, &self.strings, self.system, unknown) {
+            (self.open)(Address::Releases);
+        }
+    }
+
+    /// The table's answer with the install's own states laid over it.
+    pub(super) fn install_over_table(&self, table: InstallShown) -> InstallShown {
+        let installing = &self.installing;
+        let machine = installing.machine.as_ref();
+        let ready = match &self.download {
+            Download::Ready { file, .. } => Some(file.version),
+            _ => None,
+        };
+        let version = installing.zip.as_ref().map(|zip| zip.version).or(ready);
+        let facts = OverFacts {
+            failed: installing.failed,
+            spent: machine.is_some_and(Install::spent),
+            tried: machine.and_then(Install::tried).copied(),
+            installing: version.filter(|_| installing.shows_installing()),
+            held: installing.held,
+            count_known_zero: self
+                .now_of_pass
+                .is_some_and(|now| self.readers_known(now) == Some(0)),
+        };
+        install_over(table, &facts)
+    }
+
+    /// One step of `pending` by its phase at `now`; what stays pending.
+    fn move_pending(
+        &mut self,
+        ctx: &egui::Context,
+        now: Instant,
+        pending: Pending,
+    ) -> Option<Pending> {
+        let driver = self.driver_now;
+        let next = match pending.phase {
+            Phase::Reading { ticket, .. } => {
+                if driver.refresh_served < Some(ticket) {
+                    return Some(pending);
+                }
+                if driver.last_read == LastRead::Failed {
+                    tracing::info!(
+                        why = "read-failed",
+                        "update install: a pending press was dropped"
+                    );
+                    return None;
+                }
+                self.try_begin(Some(ctx), now)
+            }
+            Phase::SetupWait { .. } => {
+                if self.readers_known(now).is_some_and(|count| count > 0) {
+                    self.installing.held = true;
+                    return None;
+                }
+                if !driver.requests_at_rest {
+                    return Some(pending);
+                }
+                let ticket = (self.driver.refresh)()?;
+                return Some(Pending {
+                    phase: Phase::Reading { ticket, since: now },
+                    ..pending
+                });
+            }
+            Phase::LoopWait { .. } => self.try_begin(Some(ctx), now),
+        };
+        after_try(pending, next, now)
+    }
+
+    /// `begin` on the ready file, when this pass's driver facts say the
+    /// extension is freshly on; what the answer leaves for the press.
+    fn try_begin(&mut self, ctx: Option<&egui::Context>, now: Instant) -> Next {
+        let driver = self.driver_now;
+        let on = view_model::extension(driver) == Extension::On;
+        // An ON no read stands behind is not a fresh ON; a failed latest
+        // read says the driver does not know.
+        let unread_on = driver.last_read == LastRead::NothingRead && on;
+        if unread_on || driver.last_read == LastRead::Failed || !on {
+            tracing::info!(
+                why = "extension",
+                "update install: a pending press was dropped"
+            );
+            return Next::Ended;
+        }
+        let Download::Ready { file, path } = &self.download else {
+            tracing::info!(
+                why = "no-file",
+                "update install: a pending press was dropped"
+            );
+            return Next::Ended;
+        };
+        let zip = Zip {
+            path: path.clone(),
+            version: file.version,
+            sha256: file.sha256.clone(),
+        };
+        self.installing.zip = Some(zip.clone());
+        let begun = self.with_machine(ctx, |machine, parts| {
+            machine.begin(InstallAsked::Pressed, zip, now, parts)
+        });
+        match begun {
+            Some(Ok(())) => {
+                self.installing.failed = None;
+                Next::Ended
+            }
+            Some(Err(not_begun)) => {
+                self.installing.zip = None;
+                self.after_not_begun(&not_begun, now)
+            }
+            None => {
+                self.installing.zip = None;
+                tracing::error!("update install: the machine was in use");
+                Next::Ended
+            }
+        }
+    }
+
+    /// What a refused `begin` leaves: a reader counted ends the press held,
+    /// whichever block the library named first; the set-up's and a loop's
+    /// short blocks are waited for; every other refusal ends it.
+    fn after_not_begun(&mut self, not_begun: &NotBegun, now: Instant) -> Next {
+        let counted = self.readers_known(now).is_some_and(|count| count > 0);
+        match not_begun {
+            NotBegun::Blocked(Blocked::Setup) => Next::WaitForSetup,
+            NotBegun::Blocked(Blocked::Loop | Blocked::Readers) if counted => {
+                self.installing.held = true;
+                Next::Ended
+            }
+            NotBegun::Blocked(Blocked::Loop) => Next::WaitForLoop,
+            NotBegun::Blocked(Blocked::Readers | Blocked::NoExtension) | NotBegun::NoBound => {
+                let why = not_begun_word(not_begun);
+                tracing::info!(why, "update install: a press did not begin");
+                Next::Ended
+            }
+            NotBegun::Busy | NotBegun::Spent | NotBegun::Tried | NotBegun::Blocked(_) => {
+                let why = not_begun_word(not_begun);
+                tracing::error!(why, "update install: a press met a refusal it cannot meet");
+                Next::Ended
+            }
+        }
+    }
+
+    /// Runs `call` with the machine and the product's parts; the machine is
+    /// taken out for the call and put back after it. `None` when the
+    /// machine is already in a call.
+    pub(super) fn with_machine<R>(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        call: impl FnOnce(&mut Install, &mut AppParts<'_>) -> R,
+    ) -> Option<R> {
+        let mut machine = self.installing.machine.take()?;
+        let answer = call(&mut machine, &mut AppParts { app: self, ctx });
+        self.installing.machine = Some(machine);
+        Some(answer)
+    }
+}

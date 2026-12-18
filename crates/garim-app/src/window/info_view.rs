@@ -108,6 +108,11 @@ pub(crate) const ABOUT_IDS: &[&str] = &[
     INSTALL_LINE_IDS[14],
     INSTALL_LINE_IDS[15],
     INSTALL_LINE_IDS[16],
+    INSTALL_LEAVING_ID,
+    LAST_IDS[0],
+    LAST_IDS[1],
+    LAST_IDS[2],
+    LAST_IDS[3],
     LICENCES_ID,
     LICENCES_NOTE_ID,
     COPYRIGHT_ID,
@@ -115,6 +120,35 @@ pub(crate) const ABOUT_IDS: &[&str] = &[
 
 /// The button 지금 설치.
 const INSTALL_NOW_ID: &str = "about-install-now";
+
+/// The sentence that leaving 버전 stops the installation.
+const INSTALL_LEAVING_ID: &str = "about-install-leaving";
+
+/// The last window's title and body when nothing usable is at the path,
+/// then when what is there is not known.
+const LAST_IDS: [&str; 4] = [
+    "about-last-title",
+    "about-last-body",
+    "about-last-unknown-title",
+    "about-last-unknown-body",
+];
+
+/// The one window shown when an update left no app at its path: a title,
+/// the body and the releases page's row; for an `unknown` path, the text
+/// that never says no Garim is installed. Whether the releases row was
+/// activated.
+pub(crate) fn last_window(ui: &mut Ui, strings: &Strings, system: System, unknown: bool) -> bool {
+    let (title, body) = if unknown {
+        (LAST_IDS[2], LAST_IDS[3])
+    } else {
+        (LAST_IDS[0], LAST_IDS[1])
+    };
+    header(ui, &strings.label(title));
+    padded(ui, ROW, |ui| {
+        text(ui, &strings.label(body), &tokens::T3_REGULAR, false);
+    });
+    releases_row(ui, strings, system)
+}
 
 /// The install's lines, each taking `$version` alone, for the tests that
 /// hold the files and [`install_line_id`] to the same list.
@@ -222,6 +256,10 @@ pub(crate) struct ResultShown {
     /// state, `install_changes`, `install_presses` and `presses` are as
     /// the visit began, true once any of them moved.
     pub(crate) install_live: bool,
+    /// Whether leaving 버전 now stops an install (a press is pending or the
+    /// install is sealed before its hand-over): the sentence that says so
+    /// stands between the line and the button.
+    pub(crate) leaving_note: bool,
 }
 
 /// What 버전 says about who asks for a check (ADR-0029): information, no
@@ -594,6 +632,12 @@ fn update_rows(
     if let Some(line) = &line {
         status_line(ui, line);
     }
+    if shown.leaving_note {
+        padded(ui, ROW, |ui| {
+            let leaving = strings.label(INSTALL_LEAVING_ID);
+            text(ui, &leaving, &tokens::T3_REGULAR, true);
+        });
+    }
     let description = line.map_or(sentence, |line| line.text);
     let install = install_row(ui, strings, shown, &description);
     if let Some((response, _, true)) = &install
@@ -734,9 +778,12 @@ fn releases_shown(shown: &ResultShown) -> bool {
         InstallShown::Nothing => matches!(shown.look, UpdateLook::Newer { .. }),
         InstallShown::NotHere(..)
         | InstallShown::Offered(_)
-        | InstallShown::Failed(..)
+        | InstallShown::Failed(InstallRetry::ByHand, _)
         | InstallShown::FetchFailed(..) => true,
-        InstallShown::Downloading(_)
+        // After a restart the version is installed again here: the page
+        // is not the way (the specification gives the row to by-hand only).
+        InstallShown::Failed(InstallRetry::Again, _)
+        | InstallShown::Downloading(_)
         | InstallShown::Ready(_)
         | InstallShown::ReadyHeld(_)
         | InstallShown::Installing(_) => false,
@@ -904,31 +951,23 @@ fn look_status(strings: &Strings, shown: &ResultShown) -> Option<Status> {
     })
 }
 
-/// The message of `install`'s line under `note`, and the version it names;
-/// `None` for no state. The lines that say Garim installs or tries by
-/// itself are used only under [`UpdateNote::Automatic`]: nothing installs
-/// unattended under the other notes.
-fn install_line_id(install: InstallShown, note: UpdateNote) -> Option<(&'static str, Version)> {
-    let automatic = note == UpdateNote::Automatic;
-    let either = |yes, no| if automatic { yes } else { no };
+/// The message of `install`'s line, and the version it names; `None` for
+/// no state. Until Garim installs by itself only a press installs, so
+/// `Ready` and a failure that says "again" use the pressed lines whatever
+/// `_note` says; the lines that say Garim installs or tries by itself
+/// (`-automatic`) wait for the unattended install.
+fn install_line_id(install: InstallShown, _note: UpdateNote) -> Option<(&'static str, Version)> {
     Some(match install {
         InstallShown::Nothing => return None,
         InstallShown::NotHere(reason, version) => (not_here_id(reason), version),
         InstallShown::Offered(version) => ("about-install-offered", version),
         InstallShown::Downloading(version) => ("about-install-downloading", version),
-        InstallShown::Ready(version) => (
-            either("about-install-ready-automatic", "about-install-ready"),
-            version,
-        ),
+        InstallShown::Ready(version) => ("about-install-ready", version),
         InstallShown::ReadyHeld(version) => ("about-install-ready-held", version),
         InstallShown::Installing(version) => ("about-install-installing", version),
-        InstallShown::Failed(InstallRetry::Again, version) => (
-            either(
-                "about-install-failed-again-automatic",
-                "about-install-failed-again",
-            ),
-            version,
-        ),
+        InstallShown::Failed(InstallRetry::Again, version) => {
+            ("about-install-failed-again", version)
+        }
         InstallShown::Failed(InstallRetry::ByHand, version) => {
             ("about-install-failed-by-hand", version)
         }
@@ -1208,6 +1247,7 @@ mod tests {
             install_presses: 0,
             install_changes: 0,
             install_live: false,
+            leaving_note: false,
         }
     }
 
@@ -1234,21 +1274,78 @@ mod tests {
         }
     }
 
-    /// A pressed download that reaches `Ready` under the automatic note
-    /// still gets the line that says Garim tries to install it, and the
-    /// button: what the install's slice must change before it merges.
+    /// Until Garim installs by itself, `Ready` says that a press installs
+    /// and has its button, and a failure says "after a restart", whatever
+    /// the note: the automatic lines wait for the unattended install.
     #[test]
-    fn ready_under_the_automatic_note_still_says_what_g9d_must_change() {
+    fn ready_and_failed_again_show_the_pressed_lines_whatever_the_note_until_the_unattended_install()
+     {
         let version = Version::parse("0.2.0").expect("a version");
         let ready = InstallShown::Ready(version);
-        assert_eq!(
-            install_line_id(ready, UpdateNote::Automatic),
-            Some(("about-install-ready-automatic", version))
+        let failed = InstallShown::Failed(InstallRetry::Again, version);
+        for note in EVERY_NOTE {
+            assert_eq!(
+                install_line_id(ready, note),
+                Some(("about-install-ready", version)),
+                "{note:?}"
+            );
+            assert_eq!(install_enabled(&with_install(ready, note)), Some(true));
+            assert_eq!(
+                install_line_id(failed, note),
+                Some(("about-install-failed-again", version)),
+                "{note:?}"
+            );
+        }
+    }
+
+    /// The releases page is the way only for a failure the user fetches by
+    /// hand; a failure that says "again after a restart" offers no row.
+    #[test]
+    fn a_failure_that_says_again_shows_no_releases_row_and_by_hand_shows_it() {
+        let version = Version::parse("0.2.0").expect("a version");
+        let again = with_install(
+            InstallShown::Failed(InstallRetry::Again, version),
+            UpdateNote::Pressed,
         );
-        assert_eq!(
-            install_enabled(&with_install(ready, UpdateNote::Automatic)),
-            Some(true)
+        let by_hand = with_install(
+            InstallShown::Failed(InstallRetry::ByHand, version),
+            UpdateNote::Pressed,
         );
+        assert!(!releases_shown(&again));
+        assert!(releases_shown(&by_hand));
+    }
+
+    /// The sentence that leaving stops the installation stands between the
+    /// status line and the button row exactly when the view is told so.
+    #[test]
+    fn the_leaving_sentence_stands_between_the_line_and_the_button_exactly_when_told() {
+        let ctx = themed();
+        let strings = Strings::for_system(Locale::En, System::Macos);
+        let version = Version::parse("0.2.0").expect("a version");
+        let leaving = strings.label(INSTALL_LEAVING_ID);
+        for told in [false, true] {
+            let shown = ResultShown {
+                leaving_note: told,
+                ..with_install(InstallShown::Installing(version), UpdateNote::Pressed)
+            };
+            let clip = std::cell::Cell::new(egui::Rect::NOTHING);
+            let mut draw = |ui: &mut Ui| {
+                update_rows(ui, &strings, System::Macos, &shown);
+            };
+            let tree = under_a_filler_in(2000.0, &ctx, Vec::new(), &clip, &mut draw);
+            let drawn = tree.texts().contains(&leaving);
+            assert_eq!(drawn, told);
+            if told {
+                let line = rect_showing(
+                    &tree,
+                    &strings.install_line("about-install-installing", &version),
+                );
+                let sentence = rect_showing(&tree, &leaving);
+                let button = rect_showing(&tree, &strings.label(INSTALL_NOW_ID));
+                assert!(line.bottom() <= sentence.top(), "{line:?} {sentence:?}");
+                assert!(sentence.bottom() <= button.top(), "{sentence:?} {button:?}");
+            }
+        }
     }
 
     /// The header, drawn with a heading's node, is laid out and placed
@@ -1376,6 +1473,7 @@ mod tests {
             install_presses: 0,
             install_changes: 0,
             install_live: false,
+            leaving_note: false,
         };
         let clip = std::cell::Cell::new(egui::Rect::NOTHING);
         let mut draw = |ui: &mut Ui| {
@@ -1420,6 +1518,7 @@ mod tests {
             install_presses: 0,
             install_changes: 0,
             install_live: false,
+            leaving_note: false,
         };
         let plain = status(&strings, &shown).expect("the checking line");
         shown.install = InstallShown::Offered(version);
@@ -1451,6 +1550,7 @@ mod tests {
             install_presses: 0,
             install_changes: 1,
             install_live: false,
+            leaving_note: false,
         };
         let clip = std::cell::Cell::new(egui::Rect::NOTHING);
         let end = std::cell::Cell::new(0.0);
