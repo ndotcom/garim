@@ -1330,9 +1330,10 @@ mod tests {
     /// (58, -29) to (315, 99), beside the outer eye, lies under the dental
     /// mask and outside the three-panel one. No real face has its nose
     /// there: the test proves which shape the gate judged, not that such a
-    /// face occurs. The move is the shortest of those found by searching
-    /// the nose up to 96 px each way (and each mouth corner up to 48 px
-    /// down and outward) with the largest margins to both outlines.
+    /// face occurs. The move is the shortest of the ten best the search
+    /// printed: the moves with the largest margins to both outlines, the
+    /// nose searched up to 96 px each way and each mouth corner up to 48 px
+    /// down and outward.
     /// Margins, measured as the largest r for which every offset of up to
     /// r px in x and y keeps the shape's answer: at least 8 px to the
     /// dental outline (the search's cap), 7 px to the three-panel one; 5

@@ -268,7 +268,7 @@ to 7.6 s.
   by row with 5 x 16 (middle), 8 x 20 (upper) and 9 x 16 (lower) kept
   vertices, column 0 on the centre line: a vertex is panel start + half x
   rows x columns + row x columns + column. The upper panel's centre column
-  that `the_upper_panel_is_as_long_as_it_was` measures is therefore
+  that `the_upper_panel_centre_column_is_4_21_cm` measures is therefore
   vertices 160 + 20 r for rows r = 0 (at the crease) to 7 (the free edge).
 
 Where its constants come from (lengths in cm; the flat pattern's X runs

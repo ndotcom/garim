@@ -556,15 +556,23 @@ fn the_centre_top_edge_is_two_millimetres_below_the_first_shapes() {
 /// line (`assets/covers/health-mask/SOURCES.md`, the recorded run).
 const UPPER_CENTRE_COLUMN: [usize; 8] = [160, 180, 200, 220, 240, 260, 280, 300];
 
+/// Whether `length` (cm) is within the bound of
+/// [`the_upper_panel_centre_column_is_4_21_cm`]: 4.21 within 0.02.
+fn within_the_column_bound(length: f32) -> bool {
+    (length - 4.21).abs() <= 0.02
+}
+
 /// The length of the upper panel's centre column ([`UPPER_CENTRE_COLUMN`])
-/// as a polyline: 4.210 cm; with the seat 0.97 cm lower and the pattern
-/// 5.0 high the same column measures 4.211. Asserted as 4.21 within 0.02
-/// cm. The maintainer asked for the mask to sit higher, not to be longer
-/// ("늘어나지 않았으면 좋겠는데", 2026-12-18): this guards that. The column
-/// leans 57.3 degrees to the view axis (64.2 with the seat 0.97 cm lower),
-/// which follows from the seat.
+/// as a polyline: 4.210 cm, asserted as 4.21 within 0.02 cm. The
+/// maintainer asked for the mask to sit higher, not to be longer
+/// ("늘어나지 않았으면 좋겠는데", 2026-12-17): this guards that. How the
+/// pattern's `UPPER_H` is set for it is in the dated row of `UPPER_H` in
+/// `assets/covers/health-mask/SOURCES.md`. The bound's power is arithmetic on the bound,
+/// asserted below: a column 4.475 cm long, as the seat raised by 0.97 cm
+/// with the pattern's upper panel at 5.0 drapes it, fails it. The column
+/// leans 57.3 degrees to the view axis, which follows from the seat.
 #[test]
-fn the_upper_panel_is_as_long_as_it_was() {
+fn the_upper_panel_centre_column_is_4_21_cm() {
     let length: f32 = UPPER_CENTRE_COLUMN
         .windows(2)
         .map(|pair| {
@@ -576,14 +584,15 @@ fn the_upper_panel_is_as_long_as_it_was() {
         UPPER_CENTRE_COLUMN.iter().all(|&i| POSITIONS[i][0] == 0.0),
         "the column is not on the centre line"
     );
-    assert!((length - 4.21).abs() <= 0.02, "{length}");
+    assert!(within_the_column_bound(length), "{length}");
+    assert!(!within_the_column_bound(4.475));
 }
 
 /// The lower edge at the centre, by [`at_the_centre`], against the
 /// canonical chin's lowest point (landmark 152, y -9.403): measured 0.527
 /// cm above it, asserted within 0.01 cm. The chin's tip shows below the
 /// mask by this choice ("응 턱끝이 드러나도 괜찮아", the maintainer,
-/// 2026-12-18).
+/// 2026-12-17).
 #[test]
 fn the_lower_edge_is_half_a_centimetre_above_the_chins_lowest_point() {
     let bottom = at_the_centre(&POSITIONS, f32::min, f32::INFINITY);
@@ -753,8 +762,8 @@ fn the_landmarks_that_pass_the_ray_check_are_the_four_recorded_and_none_shows_in
 /// the lower lip, 0 on the upper) and the chin's front (175, 199) are
 /// behind the mask; the chin's lowest points (152, 148, 377) are not.
 /// This is the shape's stated cost, accepted by the maintainer ("응 턱끝이
-/// 드러나도 괜찮아", 2026-12-18); how often the lip and the chin show on
-/// clips is in ADR-0025's amendment of that day.
+/// 드러나도 괜찮아", 2026-12-17); how often the lip and the chin show on
+/// clips is in ADR-0025's amendment of 2026-12-18.
 #[test]
 fn the_lower_lip_is_behind_the_mask_and_the_chins_tip_is_not() {
     let landmarks = canonical_positions();

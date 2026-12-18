@@ -1899,10 +1899,11 @@ fn the_dental_mask_has_no_pinhole_at_fourteen_poses() {
     }
 }
 
-/// `fold_pose` with the face 0.97 cm lower. The mask sits 0.97 cm higher
-/// on the face than a seat at `FRONT_Y` -1.8 (the generator's; ADR-0025,
-/// amendment of 2026-12-18), so this pose puts it where such a seat stands
-/// at `fold_pose`, near the frame's bottom edge.
+/// `fold_pose` with the face 0.97 cm lower, the height by which the
+/// generator's `FRONT_Y` raises the mask's seat (its dated row in
+/// `assets/covers/health-mask/SOURCES.md`): the mask lies cut by the
+/// frame's bottom edge, where the fold between the middle and the upper
+/// panel can open.
 fn lowered_fold_pose() -> FacePose {
     pose(
         yawed_by((SIN_10, COS_10)),
@@ -1911,12 +1912,67 @@ fn lowered_fold_pose() -> FacePose {
     )
 }
 
-/// The pixels inside the drawn mask (the pinholes of
-/// [`not_fully_covered`]) at `p`, 1280x720, as (partly covered, of them
-/// bare), counted on the RASTER of the shipped shape (with its cords),
-/// asserted equal over the whole frame to the raster of the same mesh
-/// without cords: the cords are no part of the mask's coverage.
-fn inside_not_fully_covered(p: &FacePose) -> (usize, usize) {
+/// The canonical face's 468 positions (cm), read from the `.pbtxt` as
+/// `three_panel_mask/tests.rs` reads them (five numbers per
+/// `vertex_buffer` entry: x, y, z, u, v).
+fn canonical_face() -> Vec<[f32; 3]> {
+    let text = std::str::from_utf8(include_bytes!(
+        "../../../../assets/covers/health-mask/geometry_pipeline_metadata_landmarks.pbtxt"
+    ))
+    .unwrap();
+    let numbers: Vec<f32> = text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("vertex_buffer:"))
+        .map(|v| v.trim().parse().unwrap())
+        .collect();
+    assert_eq!(numbers.len(), 468 * 5);
+    numbers
+        .as_chunks::<5>()
+        .0
+        .iter()
+        .map(|v| [v[0], v[1], v[2]])
+        .collect()
+}
+
+/// The landmarks the second shape's ray check names (352, 123 at the
+/// cheeks; 171, 396 at the jaw), the lips' middle points (17, 14, 0) and
+/// the chin's (152, 148, 377, 175, 199): none may show inside the drawn
+/// mask (`three_panel_mask/tests.rs` checks them on the canonical face).
+/// Checked at the poses of the slivers' sweep and at the lowered fold
+/// pose, the poses with pixels inside the mask left partly covered; at
+/// `fourteen_poses` the pinhole test finds no such pixel at all, so none
+/// can be a landmark's.
+const TWELVE_LANDMARKS: [usize; 12] = [352, 123, 171, 396, 17, 14, 0, 152, 148, 377, 175, 199];
+
+/// The pixel `face[id]` lands on at `p` in `frame`, rounded; `None` off the
+/// frame or behind the near plane.
+fn landmark_pixel(face: &[[f32; 3]], id: usize, p: &FacePose, frame: FrameSize) -> Option<usize> {
+    let (r, t, s, q) = (p.rotation(), p.translation_cm(), p.scale(), face[id]);
+    let placed = [0, 1, 2].map(|i| s * (r[i][0] * q[0] + r[i][1] * q[1] + r[i][2] * q[2]) + t[i]);
+    let at = project(placed, frame)?;
+    let (x, y) = (at.x().round(), at.y().round());
+    let (w, h) = (frame.width() as f32, frame.height() as f32);
+    ((0.0..w).contains(&x) && (0.0..h).contains(&y))
+        .then(|| y as usize * frame.width() as usize + x as usize)
+}
+
+/// What the drawn mask leaves inside its outline at a pose.
+#[derive(Debug)]
+struct Inside {
+    /// The pixels inside the drawn mask (the pinholes of
+    /// [`not_fully_covered`]) left partly covered, and of them bare.
+    counts: (usize, usize),
+    /// The bare ones, as (x, y).
+    bare: Vec<(usize, usize)>,
+    /// The ones of [`TWELVE_LANDMARKS`] whose pixel is such a pinhole.
+    landmarks: Vec<usize>,
+}
+
+/// [`Inside`] at `p`, 1280x720, counted on the RASTER of the shipped shape
+/// (with its cords), asserted equal over the whole frame to the raster of
+/// the same mesh without cords: the cords are no part of the mask's
+/// coverage.
+fn inside_not_fully_covered(p: &FacePose) -> Inside {
     let frame = size(1280, 720);
     let shape = MaskShape::three_panel().unwrap();
     let bare = three_panel_without_cords();
@@ -1928,16 +1984,26 @@ fn inside_not_fully_covered(p: &FacePose) -> (usize, usize) {
         coverage == raster_coverage(&without),
         "the cords changed the raster"
     );
-    let holes = pinhole_pixels(prepared.area, &not_fully_covered(&prepared));
-    let width = prepared.area.width();
-    let bare_pixels = holes
+    let area = prepared.area;
+    let holes: Vec<usize> = pinhole_pixels(area, &not_fully_covered(&prepared))
+        .into_iter()
+        .map(|i| (area.y0 + i / area.width()) * 1280 + area.x0 + i % area.width())
+        .collect();
+    let bare_pixels: Vec<(usize, usize)> = holes
         .iter()
-        .filter(|&&i| {
-            let (x, y) = (prepared.area.x0 + i % width, prepared.area.y0 + i / width);
-            coverage[y * 1280 + x] == 0
-        })
-        .count();
-    (holes.len(), bare_pixels)
+        .filter(|&&i| coverage[i] == 0)
+        .map(|&i| (i % 1280, i / 1280))
+        .collect();
+    let face = canonical_face();
+    let landmarks = TWELVE_LANDMARKS
+        .into_iter()
+        .filter(|&id| landmark_pixel(&face, id, p, frame).is_some_and(|i| holes.contains(&i)))
+        .collect();
+    Inside {
+        counts: (holes.len(), bare_pixels.len()),
+        bare: bare_pixels,
+        landmarks,
+    }
 }
 
 #[test]
@@ -1959,9 +2025,16 @@ fn the_fold_pose_is_closed_and_the_lowered_fold_pose_has_one_partly_covered_pixe
     // cords and its own `prepared`: a cord pixel drawn at full alpha
     // outside the mask is "fully drawn" but not "covered by the mask".
     assert_eq!(not_fully_covered(&without), not_fully_drawn(&without));
-    assert_eq!(inside_not_fully_covered(&fold_pose()), (0, 0));
-    assert_eq!(inside_not_fully_covered(&lowered_fold_pose()), (1, 0));
+    assert_eq!(inside_not_fully_covered(&fold_pose()).counts, (0, 0));
+    let lowered = inside_not_fully_covered(&lowered_fold_pose());
+    assert_eq!(lowered.counts, (1, 0));
+    assert!(lowered.landmarks.is_empty(), "{lowered:?}");
 }
+
+/// One pose of [`SLIVER_SWEEP`]: the face's distance (cm), its yaw as
+/// (sine, cosine), and the pinned (partly covered, bare) pixels inside the
+/// drawn mask.
+type SweepPose = (f32, (f32, f32), (usize, usize));
 
 /// The sweep of the slivers' test: a frontal face from 9 to 16 cm in steps
 /// of 0.5 cm (poses 0 to 14), then the face at 10 cm turned by yaw -20,
@@ -1971,7 +2044,7 @@ fn the_fold_pose_is_closed_and_the_lowered_fold_pose_has_one_partly_covered_pixe
 /// slivers where the side edge meets the upper panel (x 200 to 204 and
 /// 1076 to 1080, y 484 to 497); at 10.5 cm (pose 3) 4, none bare, in one
 /// row; none elsewhere.
-const SLIVER_SWEEP: [(f32, (f32, f32), (usize, usize)); 19] = [
+const SLIVER_SWEEP: [SweepPose; 19] = [
     (9.0, (0.0, 1.0), (0, 0)),
     (9.5, (0.0, 1.0), (0, 0)),
     (10.0, (0.0, 1.0), (81, 35)),
@@ -2004,7 +2077,29 @@ fn slivers_are_as_pinned(range: std::ops::Range<usize>) {
     for k in range {
         let (distance, turn, pinned) = SLIVER_SWEEP[k];
         let p = pose(yawed_by(turn), [0.0, 0.0, -distance], 1.0);
-        assert_eq!(inside_not_fully_covered(&p), pinned, "sweep pose {k}");
+        let inside = inside_not_fully_covered(&p);
+        assert_eq!(inside.counts, pinned, "sweep pose {k}");
+        assert!(inside.landmarks.is_empty(), "sweep pose {k}: {inside:?}");
+        if k == SLIVERS_POSE {
+            assert_slivers_where_measured(&inside.bare);
+        }
+    }
+}
+
+/// The sweep pose of the slivers: the frontal face at 10 cm.
+const SLIVERS_POSE: usize = 2;
+
+/// The bare pixels at [`SLIVERS_POSE`] lie in the two slivers measured on
+/// 2026-12-18: left of the frame's centre within x 200 to 204, right of it
+/// within x 1076 to 1080, both within y 484 to 497.
+fn assert_slivers_where_measured(bare: &[(usize, usize)]) {
+    for &(x, y) in bare {
+        let in_x = if x < 640 {
+            (200..=204).contains(&x)
+        } else {
+            (1076..=1080).contains(&x)
+        };
+        assert!(in_x && (484..=497).contains(&y), "bare pixel ({x}, {y})");
     }
 }
 
@@ -2063,7 +2158,10 @@ fn the_slivers_at_ten_centimetres_are_the_only_bare_pixels_at_yaw_10_and_20() {
 /// same in both pictures (a cord behind any fragment of the mask is hidden,
 /// its outline included), and that outside the raster at least
 /// `at_least[k]` pixels differ, so that the test cannot pass with no cord
-/// drawn. Returns, per pose, the pixels outside the raster that differ.
+/// drawn. At the close pitch -20 pose the floor is 0 (the cords lie wholly
+/// behind the mask there), so that part tests only that no pixel the mask
+/// covers is changed by a cord. Returns, per pose, the pixels outside the
+/// raster that differ.
 fn cords_take_no_pixel_from_the_mask(poses: &[FacePose], at_least: &[usize]) -> Vec<usize> {
     let frame = size(1280, 720);
     let shape = MaskShape::three_panel().unwrap();
@@ -2110,17 +2208,18 @@ fn cords_take_no_pixel_from_the_mask(poses: &[FacePose], at_least: &[usize]) -> 
     counted
 }
 
-// The guards of the tests below: per pose, the pixels outside the raster at
-// which a cord is drawn, as measured on 2026-12-18 on the committed mesh,
-// pinned exactly as floors. Two poses draw little of the cords: with the
-// chin raised 20 degrees (pitch -20), at 36.5 cm only stubs of the cords
-// show beside the mask (89 pixels), and at 16 cm the cords lie wholly
-// behind it (0), so there the test keeps only its other check, that no
-// pixel the mask covers is changed by a cord (shown to the maintainer with
-// the pose pictures on 2026-12-18).
-const NEAR_CORD_PIXELS: [usize; 7] = [382, 696, 549, 548, 697, 89, 825];
-const CLOSE_CORD_PIXELS: [usize; 7] = [1404, 3441, 1003, 1004, 3443, 0, 2664];
-const FOLD_CORD_PIXELS: [usize; 1] = [1127];
+// The guards of the tests below: per pose, half (rounded down) the pixels
+// outside the raster at which a cord is drawn, as measured on 2026-12-18
+// on the committed mesh (near: 382, 696, 549, 548, 697, 89, 825; close:
+// 1404, 3441, 1003, 1004, 3443, 0, 2664; fold: 1127). Two poses draw
+// little of the cords: with the chin raised 20 degrees (pitch -20), at
+// 36.5 cm only stubs of the cords show beside the mask (89 pixels), and at
+// 16 cm the cords lie wholly behind it (0), so there the test keeps only
+// its other check, that no pixel the mask covers is changed by a cord
+// (shown to the maintainer with the pose pictures on 2026-12-18).
+const NEAR_CORD_PIXELS: [usize; 7] = [191, 348, 274, 274, 348, 44, 412];
+const CLOSE_CORD_PIXELS: [usize; 7] = [702, 1720, 501, 502, 1721, 0, 1332];
+const FOLD_CORD_PIXELS: [usize; 1] = [563];
 
 /// `cords_take_no_pixel_from_the_mask` at `fourteen_poses()[k]` alone, with
 /// its guard `floor`. The near poses and the close yaw 40 and pitches are
