@@ -7400,18 +7400,19 @@ fn a_failed_build_for_a_pairs_kind_is_reported_and_cleared() {
     );
 }
 /// The ready face with its detector's nose point moved by (18, -4), to
-/// (82, 34): mostly sideways (0.9 of the face's 20 px between the eyes),
-/// to where the dental mask's side reaches higher than the three-panel
-/// one's. Measured on the shipped shapes at the face's fitted pose, the dental mask covers that point (2 px inside its
-/// outline) and the three-panel mask does not (1 px outside), as the
-/// largest r for which every offset of up to r px in x and y keeps the
-/// answer; the mouth corners stay under both. The margins are pixels of
-/// this 128x72 frame, thin because the face is small, not by mistake: the
-/// move is the one with the largest margins to both outlines of those
-/// found by searching the nose and both mouth corners among the moves
-/// `mask_ready` lets start, and the whole-loop test below does not assert
-/// them again in its body (`pipeline::tests::the_gate_tests_against_the_frames_kind`
-/// proves the same on a larger face with 5 px each side).
+/// (82, 34): mostly sideways (0.9 of the face's 20 px between the eyes), to
+/// where the dental mask's side reaches higher than the three-panel one's.
+/// Measured on the shipped shapes at the face's fitted pose, the dental
+/// mask covers that point (2 px inside its outline) and the three-panel
+/// mask does not (1 px outside), as the largest r for which every offset of
+/// up to r px in x and y keeps the answer; the mouth corners stay under
+/// both. The margins are pixels of this 128x72 frame, thin because the face
+/// is small, not by mistake: the move is the one with the largest margins
+/// to both outlines of those found by searching the nose and both mouth
+/// corners among the moves `mask_ready` lets start, and the whole-loop test
+/// below does not assert them again in its body
+/// (`pipeline::tests::the_gate_tests_against_the_frames_kind` proves the
+/// same on a larger face with 5 px each side).
 const FIRST_SHAPE_ONLY_FACE: GeneratedFace = GeneratedFace {
     nose_shift: [18, -4],
     ..READY_FACE

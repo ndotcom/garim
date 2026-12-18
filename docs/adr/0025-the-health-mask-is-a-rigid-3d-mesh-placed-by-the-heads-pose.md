@@ -346,9 +346,12 @@ mask covers. Their floors are half this mesh's counts.
 **Other limits.** 2: the trust test refuses this shape about 1.7 times
 as often as the first (0.12 % against 0.07 %; about four times before).
 4 and 8 are unchanged. 5 (the stretch) is not re-measured. 7's kind of
-pixel: 84 over the recorded pose list (88 before). Not measured: the
-look of the panel's lean beyond the pictures the maintainer saw; the
-drawing's cost, until the benches of this change have run.
+pixel: 84 over the recorded pose list (88 before). The drawing's cost
+(Apple M1, five rounds, medians; `BUDGETS.md`): one face 4.36 ms (4.49
+with the mesh before), two faces 9.20 (9.49), the close face 21.87
+(19.88), each under the first shape's lines of 7, 13 and 30 ms. Not
+measured: the look of the panel's lean beyond the pictures the
+maintainer saw.
 
 **The tests that tell the shapes apart** use nose points beside the
 outer eye, where the first shape's side reaches higher than the
