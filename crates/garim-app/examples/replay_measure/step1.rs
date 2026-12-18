@@ -62,6 +62,89 @@ struct Candidates {
     j_plane: Vec<u8>,
 }
 
+/// The product's `blur_probabilities`, its text copied verbatim from
+/// `crates/garim-app/src/pipeline/matte.rs` at 5a407e54 (pull request
+/// #834), only made `pub(super)`: the reference the measuring blur is
+/// checked against, value by value, by `to_bits()` (2026-12-18).
+mod product_copy {
+    use garim_vision::{SEGMENT_WIDTH, SegmenterKind};
+
+    pub(super) fn blur_probabilities(probabilities: &mut [f32], width: usize, height: usize) {
+        const {
+            assert!(SegmenterKind::Landscape.width() <= SEGMENT_WIDTH);
+            assert!(SegmenterKind::Multiclass.width() <= SEGMENT_WIDTH);
+        }
+        debug_assert!(width > 0 && height > 0 && width <= SEGMENT_WIDTH);
+        debug_assert_eq!(probabilities.len(), width * height);
+        if width == 0
+            || height == 0
+            || width > SEGMENT_WIDTH
+            || probabilities.len() != width * height
+        {
+            return;
+        }
+        for p in probabilities.iter_mut() {
+            *p = if p.is_nan() { 0.0 } else { p.clamp(0.0, 1.0) };
+        }
+        for row in probabilities.chunks_exact_mut(width) {
+            let mut left = row[0];
+            for x in 0..width {
+                let centre = row[x];
+                let right = row[(x + 1).min(width - 1)];
+                row[x] = (left + 2.0 * centre + right) * 0.25;
+                left = centre;
+            }
+        }
+        let (mut above, mut centre) = ([0.0_f32; SEGMENT_WIDTH], [0.0_f32; SEGMENT_WIDTH]);
+        above[..width].copy_from_slice(&probabilities[..width]);
+        for y in 0..height {
+            centre[..width].copy_from_slice(&probabilities[y * width..(y + 1) * width]);
+            let below_y = (y + 1).min(height - 1);
+            for x in 0..width {
+                let below = if below_y == y {
+                    centre[x]
+                } else {
+                    probabilities[below_y * width + x]
+                };
+                probabilities[y * width + x] = (above[x] + 2.0 * centre[x] + below) * 0.25;
+            }
+            above[..width].copy_from_slice(&centre[..width]);
+        }
+    }
+}
+
+/// How many real planes were checked against the product's blur.
+static COMPARED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The real plane written for the bench (`GARIM_MEASURE_STEP1_PLANE_OUT`,
+/// scratch only): the 60th checked, well into the run.
+const PLANE_OUT_AT: usize = 60;
+
+/// Panics unless `blurred` (the measuring blur of `p`) equals the product's
+/// blur of `p` in every value's bits; counts the plane on standard error.
+fn same_as_the_product(p: &[f32], blurred: &[f32], (w, h): (usize, usize)) {
+    let mut product = p.to_vec();
+    product_copy::blur_probabilities(&mut product, w, h);
+    assert_eq!(product.len(), blurred.len());
+    assert!(
+        product
+            .iter()
+            .zip(blurred)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "the measuring blur differs from the product's"
+    );
+    let n = COMPARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    eprintln!("step1 bits equal to the product's blur: plane {n} ({w}x{h})");
+    if n == PLANE_OUT_AT
+        && let Ok(path) = std::env::var("GARIM_MEASURE_STEP1_PLANE_OUT")
+    {
+        let bytes: Vec<u8> = p.iter().flat_map(|v| v.to_le_bytes()).collect();
+        if std::fs::write(path, bytes).is_err() {
+            eprintln!("step1 plane not written");
+        }
+    }
+}
+
 fn candidates(p: &[f32], kind: SegmenterKind) -> Option<Candidates> {
     let size = (kind.width(), kind.height());
     let n = size.0 * size.1;
@@ -70,6 +153,7 @@ fn candidates(p: &[f32], kind: SegmenterKind) -> Option<Candidates> {
     matte_alpha_of(p, &mut a, kind);
     let mut blurred = p.to_vec();
     blur_121_in_place(&mut blurred, size.0, size.1);
+    same_as_the_product(p, &blurred, size);
     let mut c = vec![0; n];
     matte_alpha_of(&blurred, &mut c, kind);
     let table = edge::table();
@@ -726,6 +810,64 @@ mod tests {
         let g = gaps(&p, &alpha, (W, H));
         assert_eq!(g[0], [0, 0, 4]);
         assert_eq!(g[1], [0, 0, 2]);
+    }
+
+    /// The measuring blur equals the product's (its verbatim copy) in every
+    /// value's bits, at both sizes, on the hand patterns (a single one, a
+    /// column and a row edge, the gaps, a constant), on planes with NaN,
+    /// both infinities, 2.0 and -1.0 scattered over a ramp, and on
+    /// pseudo-random values in [0, 1).
+    #[test]
+    fn the_measuring_blur_equals_the_products_bit_for_bit() {
+        let mut seed = 0x2545_f491_u32;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let odd = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 2.0, -1.0];
+        let mut planes = 0;
+        for kind in [SegmenterKind::Landscape, SegmenterKind::Multiclass] {
+            let (w, h) = (kind.width(), kind.height());
+            let at = |f: &dyn Fn(usize, usize) -> f32| -> Vec<f32> {
+                (0..w * h).map(|i| f(i % w, i / w)).collect()
+            };
+            let mut set: Vec<Vec<f32>> = vec![
+                at(&|x, y| f32::from(u8::from((x, y) == (100, 50)))),
+                at(&|x, y| f32::from(u8::from((x, y) == (0, 0)))),
+                at(&|x, y| f32::from(u8::from((x, y) == (w - 1, h - 1)))),
+                at(&|x, _| f32::from(u8::from(x >= 128))),
+                at(&|_, y| f32::from(u8::from(y >= 72))),
+                at(&|x, _| f32::from(u8::from(x != 100))),
+                at(&|x, _| f32::from(u8::from(x != 100 && x != 101))),
+                at(&|_, _| 0.3),
+                at(&|x, y| {
+                    if (x * 7 + y * 13) % 97 == 0 {
+                        odd[(x + y) % odd.len()]
+                    } else {
+                        (x % 9) as f32 / 8.0
+                    }
+                }),
+            ];
+            set.push((0..w * h).map(|_| random()).collect());
+            for p in set {
+                let mut measuring = p.clone();
+                blur_121_in_place(&mut measuring, w, h);
+                let mut product = p.clone();
+                product_copy::blur_probabilities(&mut product, w, h);
+                assert!(
+                    measuring
+                        .iter()
+                        .zip(&product)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{kind:?}, plane {planes}"
+                );
+                planes += 1;
+            }
+        }
+        println!("bits equal on {planes} planes");
+        assert_eq!(planes, 20);
     }
 
     /// A constant plane comes back bit for bit, and a NaN reads as 0.

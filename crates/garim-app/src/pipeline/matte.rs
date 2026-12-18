@@ -1119,22 +1119,22 @@ pub mod measure {
 
     /// Candidate C's blur (`matte-edge-product-plan.md`, draft 2): a
     /// separable 1-2-1 kernel on the `width` by `height` field `p`, IN
-    /// PLACE, across then down, the borders clamped, a value that is not
-    /// finite read as 0 first. Each pass is `(left + 2 * centre + right) *
-    /// 0.25` (sums, then one multiplication). The scratch is two rows on
-    /// the stack; `width` is at most the widest matte. Nothing is
-    /// allocated.
+    /// PLACE, across then down, the borders clamped, every value
+    /// cleaned first as the product's `blur_probabilities` cleans it (NaN
+    /// 0, the rest clamped to [0, 1]) and under the same guard (a slice
+    /// that is not `width * height` long is left as it is). Each pass is
+    /// `(left + 2 * centre + right) * 0.25` (sums, then one
+    /// multiplication), the product's arithmetic in the product's order.
+    /// The scratch is two rows on the stack; nothing is allocated.
     pub fn blur_121_in_place(p: &mut [f32], width: usize, height: usize) {
         const ROW: usize = garim_vision::SEGMENT_WIDTH;
-        debug_assert!(width <= ROW && width > 0);
-        let n = width * height;
-        let Some(p) = p.get_mut(..n) else {
+        debug_assert!(width > 0 && height > 0 && width <= ROW);
+        debug_assert_eq!(p.len(), width * height);
+        if width == 0 || height == 0 || width > ROW || p.len() != width * height {
             return;
-        };
+        }
         for v in p.iter_mut() {
-            if !v.is_finite() {
-                *v = 0.0;
-            }
+            *v = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
         }
         for row in p.chunks_exact_mut(width) {
             let mut left = row[0];

@@ -28,6 +28,37 @@ fn probabilities(kind: SegmenterKind) -> Vec<f32> {
         .collect()
 }
 
+/// `n` pseudo-random values in [0, 1), multiples of 2^-24: none is
+/// subnormal.
+fn random(n: usize) -> Vec<f32> {
+    let mut seed = 0x9e37_79b9_u32;
+    (0..n)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) as f32 / (1u32 << 24) as f32
+        })
+        .collect()
+}
+
+/// One real run's probabilities of `kind`, little-endian f32, from the
+/// scratch file named by `GARIM_MATTE_EDGE_PLANE_LANDSCAPE` or
+/// `GARIM_MATTE_EDGE_PLANE_MULTICLASS` (written by step 1's run); `None`
+/// when unset or of the wrong length.
+fn real_plane(kind: SegmenterKind) -> Option<Vec<f32>> {
+    let name = match kind {
+        SegmenterKind::Landscape => "GARIM_MATTE_EDGE_PLANE_LANDSCAPE",
+        SegmenterKind::Multiclass => "GARIM_MATTE_EDGE_PLANE_MULTICLASS",
+    };
+    let bytes = std::fs::read(std::env::var(name).ok()?).ok()?;
+    let plane: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    (plane.len() == kind.len()).then_some(plane)
+}
+
 fn matte_edge(c: &mut Criterion) {
     let mut group = c.benchmark_group("matte_edge");
     for kind in [SegmenterKind::Landscape, SegmenterKind::Multiclass] {
@@ -37,6 +68,20 @@ fn matte_edge(c: &mut Criterion) {
         group.bench_function(format!("alpha_{w}x{h}"), |b| {
             b.iter(|| matte_alpha_of(black_box(&p), &mut alpha, kind));
         });
+        let blur_alone = |name: String, field: &[f32], group: &mut criterion::BenchmarkGroup<_>| {
+            group.bench_function(name, |b| {
+                b.iter_batched_ref(
+                    || field.to_vec(),
+                    |field| blur_121_in_place(black_box(field), w, h),
+                    BatchSize::SmallInput,
+                );
+            });
+        };
+        blur_alone(format!("blur_{w}x{h}_random"), &random(w * h), &mut group);
+        match real_plane(kind) {
+            Some(real) => blur_alone(format!("blur_{w}x{h}_real"), &real, &mut group),
+            None => eprintln!("no real plane for {w}x{h}: blur_{w}x{h}_real not run"),
+        }
         group.bench_function(format!("blur_alpha_{w}x{h}"), |b| {
             b.iter_batched_ref(
                 || p.clone(),
