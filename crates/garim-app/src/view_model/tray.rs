@@ -776,25 +776,22 @@ mod tests {
         chosen
     }
 
-    /// Every combination of the facts that move a row, and of `wanted`:
-    /// the picture and the last composed frame each take every policy, and
-    /// whether the camera is unavailable and whether the guide may show are
-    /// varied too, and the background note (none, or one per fault). The
-    /// transport's failed start doubles the count.
-    fn every_input() -> impl Iterator<Item = (Facts, bool)> {
-        inputs_published(&PUBLISHED)
-    }
-
-    /// Every value `every_input` gives the last published frame's policy.
+    /// Every value the whole sweep, `inputs_published(&PUBLISHED)`, gives
+    /// the last published frame's policy.
     const PUBLISHED: [Option<PolicyOutput>; 4] = [None, COVERED, Some(AS_IS), Some(NOT_COVERING)];
 
     /// How many inputs `inputs_published` gives for one published value:
-    /// `every_input` gives four times as many.
+    /// `inputs_published(&PUBLISHED)` gives four times as many.
     const INPUTS_PER_PUBLISHED: usize = 3 * 9 * 9 * 3 * 6 * 3 * 512 * 3;
 
-    /// The part of `every_input` whose published policy is one of
-    /// `published`: the same inputs, so the parts of a split sweep cover
-    /// exactly the whole.
+    /// Every combination of the facts that move a row, and of `wanted`,
+    /// whose last published frame's policy is one of `published`: the
+    /// picture and the last composed frame each take every policy, and
+    /// whether the camera is unavailable and whether the guide may show are
+    /// varied too, and the background note (none, or one per fault). The
+    /// transport's failed start doubles the count.
+    /// `inputs_published(&PUBLISHED)` is the whole sweep; the parts of a
+    /// split sweep, one published value each, cover exactly that whole.
     fn inputs_published(published: &[Option<PolicyOutput>]) -> impl Iterator<Item = (Facts, bool)> {
         let pictures = [
             None,
@@ -874,10 +871,43 @@ mod tests {
         })
     }
 
+    // Only covered rows get the solid mask. One sweep of
+    // `inputs_published(&PUBLISHED)`, split by the published policy.
+
     #[test]
-    fn only_covered_rows_get_the_solid_mask() {
-        let (mut seen, mut dotted) = (0, 0);
-        for (input, wanted) in every_input() {
+    fn only_covered_rows_get_the_solid_mask_published_none() {
+        assert_only_covered_rows_get_the_solid_mask(PUBLISHED[0], 559_872, 4_800);
+    }
+
+    #[test]
+    fn only_covered_rows_get_the_solid_mask_published_covered() {
+        assert_only_covered_rows_get_the_solid_mask(PUBLISHED[1], 559_872, 4_800);
+    }
+
+    #[test]
+    fn only_covered_rows_get_the_solid_mask_published_as_is() {
+        assert_only_covered_rows_get_the_solid_mask(PUBLISHED[2], 559_872, 0);
+    }
+
+    #[test]
+    fn only_covered_rows_get_the_solid_mask_published_not_covering() {
+        assert_only_covered_rows_get_the_solid_mask(PUBLISHED[3], 559_872, 0);
+    }
+
+    /// The check of the four tests above over the inputs whose published
+    /// policy is `published`; asserts that the whole part was walked, that
+    /// exactly `seen_expected` of its inputs were checked and exactly
+    /// `dotted_expected` had the dot. The counts are exact so that a part
+    /// which skipped inputs fails instead of passing on the ones it kept.
+    fn assert_only_covered_rows_get_the_solid_mask(
+        published: Option<PolicyOutput>,
+        seen_expected: usize,
+        dotted_expected: usize,
+    ) {
+        let (mut walked, mut seen, mut dotted) = (0_usize, 0_usize, 0_usize);
+        for (input, wanted) in inputs_published(&[published]) {
+            assert_eq!(input.published, published, "{input:?}");
+            walked += 1;
             let live = input.liveness == Liveness::Live && !input.start_failed;
             if !wanted || !live || input.capture_error.is_some() {
                 continue;
@@ -903,7 +933,9 @@ mod tests {
             }
             seen += 1;
         }
-        assert!(seen > 0 && dotted > 0);
+        assert_eq!(walked, INPUTS_PER_PUBLISHED, "{published:?}");
+        assert_eq!(seen, seen_expected, "{published:?}");
+        assert_eq!(dotted, dotted_expected, "{published:?}");
     }
 
     // The background effect's note.
@@ -1067,9 +1099,9 @@ mod tests {
     }
 
     // The resting rule overrides every other row when the window is hidden
-    // and the picture unwanted. One sweep of `every_input`, split by the
-    // published policy; each part asserts how many of its inputs the rule
-    // applies to.
+    // and the picture unwanted. One sweep of `inputs_published(&PUBLISHED)`,
+    // split by the published policy; each part asserts how many of its
+    // inputs the rule applies to.
 
     #[test]
     fn the_resting_rule_overrides_every_other_row_when_hidden_and_unwanted_published_none() {
@@ -1122,7 +1154,7 @@ mod tests {
     }
 
     // A known reader while the window is hidden never reads resting. One
-    // sweep of `every_input`, split by the published policy.
+    // sweep of `inputs_published(&PUBLISHED)`, split by the published policy.
 
     #[test]
     fn a_known_reader_while_hidden_never_reads_resting_published_none() {
@@ -1295,10 +1327,10 @@ mod tests {
         BARE_ROWS.contains(&row) || NOT_COVERING_ROWS.contains(&row)
     }
 
-    /// The uncovered rows the part of `every_input` whose published policy
-    /// is `published` reaches: both shown-here rows in every part (a
-    /// picture as is or not covering that nobody reads), and the sent and
-    /// last-sent rows of the published policy.
+    /// The uncovered rows the part of `inputs_published(&PUBLISHED)` whose
+    /// published policy is `published` reaches: both shown-here rows in
+    /// every part (a picture as is or not covering that nobody reads), and
+    /// the sent and last-sent rows of the published policy.
     fn uncovered_rows_reached(published: Option<PolicyOutput>) -> Vec<Row> {
         let mut rows = vec![Row::BareFaceShownHere, Row::NotCoveringShownHere];
         match published {
@@ -1312,10 +1344,11 @@ mod tests {
         rows
     }
 
-    /// Walks the part of `every_input` whose published policy is
-    /// `published`, calling `check` with each input on an uncovered row,
-    /// its window view and its tray; asserts that the whole part was walked
-    /// and that exactly the rows [`uncovered_rows_reached`] names were met.
+    /// Walks the part of `inputs_published(&PUBLISHED)` whose published
+    /// policy is `published`, calling `check` with each input on an
+    /// uncovered row, its window view and its tray; asserts that the whole
+    /// part was walked and that exactly the rows [`uncovered_rows_reached`]
+    /// names were met.
     fn walk_uncovered(
         published: Option<PolicyOutput>,
         mut check: impl FnMut(&Facts, &StateView, &TrayView),
@@ -1949,7 +1982,8 @@ mod tests {
     /// normal camera, no setup step in this sweep, not resting), which says
     /// the note with the dot for a fault that cannot run. Split in four by
     /// the published policy, each part over its whole slice of
-    /// `every_input`, so no part runs near the runner's time limit.
+    /// `inputs_published(&PUBLISHED)`, so no part runs near the runner's
+    /// time limit.
     #[test]
     fn the_tray_equals_the_old_tray_but_the_as_is_composed_class_published_none() {
         assert_tray_equals_the_old_tray(PUBLISHED[0]);
@@ -1970,9 +2004,10 @@ mod tests {
         assert_tray_equals_the_old_tray(PUBLISHED[3]);
     }
 
-    /// The four parts above cover `every_input` exactly: one part per
-    /// published value, each asserting its own count. So do the four parts
-    /// of `the_resting_rule_overrides_every_other_row_when_hidden_and_unwanted_*`
+    /// The four parts above cover `inputs_published(&PUBLISHED)` exactly:
+    /// one part per published value, each asserting its own count. So do
+    /// the four parts of
+    /// `the_resting_rule_overrides_every_other_row_when_hidden_and_unwanted_*`
     /// and `a_known_reader_while_hidden_never_reads_resting_*`.
     const _: () =
         assert!(PUBLISHED.len() * INPUTS_PER_PUBLISHED == 3 * 9 * 9 * 4 * 3 * 6 * 3 * 512 * 3);
