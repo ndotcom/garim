@@ -21,9 +21,13 @@ that weakens one needs an ADR and explicit user approval.
   at 10 cm up to 81 pixels are partly covered, of them 35 not covered
   at all, as two slivers where the mask's side edge meets its upper
   panel; at 10.5 cm four pixels are partly covered and none is bare; at
-  the other poses none; and at one pose of a lowered, folded head one
-  pixel is partly covered. On small faces (about 23 to 35 px between
-  the eyes) the lower lip's lower points can lie below the mask's edge.
+  the sweep's other poses none (pitch and roll at close range, other
+  resolutions and a real face at that distance were not measured); and
+  at one pose of a lowered, folded head one pixel is partly covered
+  (the fold of ADR-0025's limit 1 at this seat: seven pixels at the
+  fold pose before, accepted on 2026-12-13). On small faces (about 23
+  to 36 px between the eyes) the lower lip's lower points can lie below
+  the mask's edge.
   (ADR-0025's amendment of 2026-12-18; the maintainer, that day: "10cm
   틈은 받아들일게", "응 받아들임", and of the mask's fit on small and
   long faces "마스크 사이징 이슈는 일단 이번 버전에서는 통과"; entered
