@@ -13,7 +13,30 @@ that weakens one needs an ADR and explicit user approval.
   eyes are left uncovered, though the mask's upper edge can cover the
   inner corners of the eyes, more often at a raised chin), or by a blur
   over its region, or the
-  picture stands on a frame in which it was masked or blurred. One limit
+  picture stands on a frame in which it was masked or blurred. Under
+  the second mask shape, pixels inside the mask's outline can be left
+  partly or wholly uncovered at a few poses, measured at the poses of a
+  sweep at 1280 × 720 with the test camera (the head model's origin
+  from 9 to 16 cm from the camera in steps of 0.5 cm, frontal, and
+  turned 10 and 20 degrees either way at 10 cm; at 10 cm the eyes are
+  about 6.5 cm from the camera and about 570 px apart: a face that
+  fills far more than the frame):
+  at 10 cm up to 81 pixels are partly covered, of them 35 not covered
+  at all, as two slivers where the mask's side edge meets its upper
+  panel; at 10.5 cm four pixels are partly covered and none is bare; at
+  the sweep's other poses none (pitch and roll at close range, other
+  resolutions and a real face at that distance were not measured); and
+  at one pose of a lowered, folded head one pixel is partly covered
+  (the fold of ADR-0025's limit 1 at this seat: seven pixels at the
+  fold pose before, accepted on 2026-12-13). On small faces (about 23
+  to 36 px between the eyes) the lower lip's lower points can lie below
+  the mask's edge.
+  (ADR-0025's amendment of 2026-12-18; the maintainer, that day: "10cm
+  틈은 받아들일게", "응 받아들임"; of the mask's fit on small and
+  long faces "마스크 사이징 이슈는 일단 이번 버전에서는 통과"; and,
+  asked whether the lower lip's lower end lying outside the mask's
+  edge on small faces is accepted as a limit of this shape: "응"; entered
+  by the coordinator; wording to be reviewed by them.) One limit
   of this style was accepted by the maintainer on 2026-12-07 ("멈춰도
   괜찮아 얼마나 있다고"; ADR-0025): a mask kept on a turned face can
   leave the nose uncovered. Such a frame is drawn so; it may stand for up

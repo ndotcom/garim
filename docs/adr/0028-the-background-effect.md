@@ -1187,6 +1187,100 @@ one; the rest is this halo. It is the next question, measured on its own
 carries its own change of the kept-state sentence; it needs a redesign
 onto the probabilities before it can be taken up.
 
+## Amendment, 2026-12-18: the probabilities are blurred before the smoothstep
+
+Entered by the coordinator; the decision is the maintainer's, against
+the coordinator's recommendation; wording to be reviewed by them.
+
+**What was seen.** With the temporal weight removed (the amendment of
+2026-12-17), the maintainer said of the landscape model's half of the
+before/after clips: "계단이 살짝 거슬리긴 하네". The cause, measured on
+one step of each model (seven stills each, 2026-12-17): the landscape
+model's output is nearly binary (1.42 % of matte values strictly between
+the ends; 2.99 % on the multiclass model), and a 256 × 144 field of that
+kind scaled five times bilinearly shows steps whatever the order of
+smoothstep and scale: stepping after the scale left them as they were.
+The temporal weight had smeared them over frames.
+
+**What changes (item 7).** The smoothstep's input is the run's
+probabilities after a 3 × 3 binomial blur (1 2 1 / 2 4 2 / 1 2 1,
+sixteenths) at the matte's own size, done in place, the plane's edge
+values repeating past its edges, for both models. Before the blur every
+value is cleaned: NaN becomes 0 and the rest are clamped to [0, 1],
+which is what the smoothstep made of such values already; whether the
+models' outputs always lie in [0, 1] was not verified, and the cleaning
+is what makes the blur safe either way. Nothing more is kept: the kept
+probabilities are the blurred ones of the last run, zeroed where they
+were zeroed before, and each matte is still made from the run on its
+own frame alone. On the multiclass matte, 256 × 256 stretched to a 16:9
+frame, one texel is about 5 px across and 2.8 px down, so the blur is
+not the same width in both directions there.
+
+**The measurement** (2026-12-18; ten ordinary clips, the 30 s of most
+motion of each, both models; 8,674 landscape and 8,554 multiclass matte
+steps; no temporal weight in any column; a measuring branch that is not
+merged; per step, frame pixels at 1280 × 720 where a count; J is
+Jitsi's kernel and order, measured for comparison only):
+
+| | today (landscape) | blurred | J | today (multiclass) | blurred | J |
+|---|---|---|---|---|---|---|
+| ramp width, 0.1 to 0.9 alpha, median / 90th percentile (px) | 5.6 / 11.5 | 6.9 / 8.7 | 23.2 / 27.4 | 4.4 / 7.6 | 6.1 / 7.9 | 25.8 / 29.2 |
+| halo: alpha ≥ 0.5 where the model's value is under 0.10 | 92.5 | 708 | 10,366 | 4.7 | 170 | 18,699 |
+| the same at alpha ≥ 0.1 | 2,449 | 4,333 | 32,370 | 829 | 2,238 | 37,436 |
+| cut: alpha < 0.5 where the model's value is over 0.90 | 29.6 | 0.1 | 0.0 | 0.0 | 0 | 0.0 |
+| mean alpha where the model's value is in [0.10, 0.35] | 0.31 | 0.46 | 0.72 | 0.19 | 0.35 | 0.68 |
+| crossings of alpha 0.5, still steps / moving steps | 7.9 / 14.0 | 10.4 / 22.8 | 12.7 / 53.7 | 12.5 / 24.6 | 18.7 / 42.3 | 25.8 / 147.7 |
+
+On the landscape model the halo of the blurred matte is 6.5 to 9.4
+times today's in every one of the ten clips, a little larger on still
+steps than on moving ones. A measure of the contour's bending was
+dropped before any clip was read: on a synthetic disc it could not tell
+a stepped outline from a smooth one. By the kernel's arithmetic with the
+bounds (0.10, 0.50): a straight edge gains one texel of alpha 81 outward
+and loses nothing inward; a one-texel gap of background between two
+person regions closes (alpha 255); a two-texel gap is tinted (81, 81);
+an isolated person texel becomes 81 with a ring of 3. In the clips such
+gaps were rare (69 gap texels in the landscape steps, none on the
+multiclass model, at collars and shoulders; no gap between fingers
+occurs in this set).
+
+**The decision.** The coordinator recommended not building it (it
+trades the steps, seen on macOS for the 0.4 to 0.7 s before the
+multiclass model takes over and where that model cannot be used, for
+more halo and more flicker at rest on both models, and the multiclass
+model has no steps to remove). Shown the table and four before/after
+clips, the maintainer decided: "아냐 흐리게 한 뒤 자르게 하는걸로
+그대로 가자 모두" (2026-12-18): the blur, for both models.
+
+**Precedents (read at source on 2026-12-17; none does this).** Jitsi
+(`github.com/jitsi/jitsi-meet`, 97b37d0979c3,
+`react/features/stream-effects/virtual-background/compositor/WebGLCompositor.ts:33-44, 63-71`
+and `BackgroundFrameProcessor.ts:45-55, 254`) uses the same 1-2-1
+kernel with taps SIX matte texels apart, in effect in the order blur,
+scale, step, with a snap back to the raw mask where the camera
+picture's edge is strong. Volcomix's virtual-background and
+obs-backgroundremoval's main filter at frame size. The place of this
+blur (before a smoothstep at matte size) and its reach of one texel are
+Garim's choice from pictures and from the table above: no precedent was
+found for either among the five projects of the amendment of
+2026-12-17. The idea of a small blur to hide the upscale's artefacts is
+Jitsi's stated reason for its own.
+
+**Not fixed, and larger now.** The halo of the smoothstep's low bound
+(the amendment of 2026-12-17, "Not fixed"): the blur adds to it, by the
+figures above. The bounds are a separate question. Jitsi's edge snap, a
+wider reach and the frame-size filters were not built.
+
+**Cost.** The blur lives in `garim-app` (the matte thread's step), which
+has no row in `crates/garim-core/benches/BUDGETS.md`; `person_weights`,
+on the same thread, has one (0.82 ms measured). The blur's cost is
+measured on the measuring branch and recorded in the pull request that
+carries this amendment.
+
+**The guided filter of pull request #728** would now read blurred
+probabilities; its redesign onto the probabilities (the amendment of
+2026-12-17) takes that into account.
+
 ## B. `docs/adr/0019-where-the-host-finds-its-runtime-and-model.md`: a new section after "Amendment, 2026-12-11: the background model (ADR-0028)"
 
 ## Amendment, 2026-12-14: the second background model (ADR-0028)

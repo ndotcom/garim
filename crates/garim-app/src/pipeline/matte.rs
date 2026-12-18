@@ -35,7 +35,7 @@ use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use garim_core::{FrameStamp, Matte, Recovery, StageError};
-use garim_vision::{SEGMENT_MAX_INPUT_LEN, SEGMENT_MAX_LEN, SegmenterKind};
+use garim_vision::{SEGMENT_MAX_INPUT_LEN, SEGMENT_MAX_LEN, SEGMENT_WIDTH, SegmenterKind};
 
 use super::switch::PreparedSlot;
 use super::{Halt, Segment};
@@ -691,6 +691,59 @@ pub(super) fn matte_alpha(probabilities: &[f32], alpha: &mut [u8], (low, high): 
     }
 }
 
+/// Blurs `probabilities`, a plane `width` wide and `height` high row by
+/// row, in place with the 3 x 3 binomial kernel (1 2 1 across, then down;
+/// past the plane's edges its edge values repeat), so the smoothstep that
+/// follows draws a ramp rather than a step (ADR-0028, amendment of
+/// 2026-12-18). First every value is cleaned: NaN becomes 0 and the rest
+/// are clamped to [0, 1] (so -inf 0, +inf 1), which is what
+/// [`matte_alpha`] makes of them anyway; the passes then neither overflow
+/// nor make a value that is not finite. Two rows of `SEGMENT_WIDTH` on the
+/// stack hold the row above's and the current row's probabilities, only
+/// for the call; nothing is allocated or kept. A plane that is empty, wider
+/// than `SEGMENT_WIDTH`, or whose slice is not `width * height` long is
+/// the caller's error: a debug build asserts it; a release build leaves
+/// the slice as it is (the smoothstep then reads it unblurred), never a
+/// panic.
+fn blur_probabilities(probabilities: &mut [f32], width: usize, height: usize) {
+    const {
+        assert!(SegmenterKind::Landscape.width() <= SEGMENT_WIDTH);
+        assert!(SegmenterKind::Multiclass.width() <= SEGMENT_WIDTH);
+    }
+    debug_assert!(width > 0 && height > 0 && width <= SEGMENT_WIDTH);
+    debug_assert_eq!(probabilities.len(), width * height);
+    if width == 0 || height == 0 || width > SEGMENT_WIDTH || probabilities.len() != width * height {
+        return;
+    }
+    for p in probabilities.iter_mut() {
+        *p = if p.is_nan() { 0.0 } else { p.clamp(0.0, 1.0) };
+    }
+    for row in probabilities.chunks_exact_mut(width) {
+        let mut left = row[0];
+        for x in 0..width {
+            let centre = row[x];
+            let right = row[(x + 1).min(width - 1)];
+            row[x] = (left + 2.0 * centre + right) * 0.25;
+            left = centre;
+        }
+    }
+    let (mut above, mut centre) = ([0.0_f32; SEGMENT_WIDTH], [0.0_f32; SEGMENT_WIDTH]);
+    above[..width].copy_from_slice(&probabilities[..width]);
+    for y in 0..height {
+        centre[..width].copy_from_slice(&probabilities[y * width..(y + 1) * width]);
+        let below_y = (y + 1).min(height - 1);
+        for x in 0..width {
+            let below = if below_y == y {
+                centre[x]
+            } else {
+                probabilities[below_y * width + x]
+            };
+            probabilities[y * width + x] = (above[x] + 2.0 * centre[x] + below) * 0.25;
+        }
+        above[..width].copy_from_slice(&centre[..width]);
+    }
+}
+
 /// All the matte thread may reach: the mailbox, the store and the loop's
 /// halt flags (booleans only). Never the loop's shared state, the pair
 /// slot or a pair, so a matte thread left inside a hung run keeps no
@@ -728,7 +781,8 @@ pub(super) struct MatteBuffers {
     /// `SEGMENT_MAX_INPUT_LEN` values; all zero whenever the thread waits.
     own: Box<[f32]>,
     /// `SEGMENT_MAX_LEN` values; the last run's probabilities in its
-    /// kind's leading part.
+    /// kind's leading part, blurred in place after the run
+    /// ([`blur_probabilities`]).
     probabilities: Box<[f32]>,
     /// The mattes written from the probabilities, one of each kind's size,
     /// then stored.
@@ -949,9 +1003,12 @@ impl<S: Segment> Taken<'_, S> {
 }
 
 /// Makes the matte of `stamp`'s frame from this run's probabilities and
-/// stores it. Each matte is made from the run on the one frame it was run
-/// on; no other frame's run or matte weighs in it (ADR-0028, item 7). A
-/// `put` the store refuses is still a run that answered.
+/// stores it: the probabilities are blurred in place
+/// ([`blur_probabilities`]), then the smoothstep of each is the matte
+/// ([`matte_alpha`]). Each matte is made from the run on the one frame it
+/// was run on; no other frame's run or matte weighs in it (ADR-0028, item
+/// 7; the blur reaches only within this run's plane). A `put` the store
+/// refuses is still a run that answered.
 fn matte_and_store(
     buffers: &mut MatteBuffers,
     store: &MatteStore,
@@ -961,6 +1018,11 @@ fn matte_and_store(
 ) {
     after_run_seam();
     let length = kind.len();
+    blur_probabilities(
+        &mut buffers.probabilities[..length],
+        kind.width(),
+        kind.height(),
+    );
     let work = &mut buffers.work[kind_index(kind)];
     matte_alpha(
         &buffers.probabilities[..length],
@@ -1566,6 +1628,168 @@ mod tests {
         assert_eq!(alpha[9..], [40, 215]);
     }
 
+    // --- The blur of the probabilities ---
+
+    /// The landscape kind's plane size, 256 x 144.
+    const W: usize = SEGMENT_WIDTH;
+    const H: usize = SEGMENT_HEIGHT;
+
+    /// A `width` x `height` plane holding `value(x, y)`.
+    fn plane(width: usize, height: usize, value: impl Fn(usize, usize) -> f32) -> Vec<f32> {
+        (0..width * height)
+            .map(|i| value(i % width, i / width))
+            .collect()
+    }
+
+    /// The landscape matte of `probabilities` blurred in place.
+    fn blurred_matte(probabilities: &mut [f32]) -> Vec<u8> {
+        blur_probabilities(probabilities, W, H);
+        let mut alpha = vec![0_u8; probabilities.len()];
+        matte_alpha(
+            probabilities,
+            &mut alpha,
+            smoothstep_bounds(SegmenterKind::Landscape),
+        );
+        alpha
+    }
+
+    /// A single 1.0 spreads as the kernel in sixteenths: inside the plane,
+    /// at the top-left and bottom-right corners and on the top edge, where
+    /// the edge values repeat past the plane.
+    #[test]
+    fn the_blur_of_a_single_one_is_the_kernel() {
+        let check = |(at_x, at_y): (usize, usize), sixteenths: &[(usize, usize, f32)]| {
+            let mut p = plane(W, H, |x, y| f32::from(u8::from((x, y) == (at_x, at_y))));
+            blur_probabilities(&mut p, W, H);
+            let mut expected = vec![0.0_f32; W * H];
+            for &(x, y, n) in sixteenths {
+                expected[y * W + x] = n / 16.0;
+            }
+            assert_eq!(p, expected, "a one at ({at_x}, {at_y})");
+        };
+        check(
+            (100, 50),
+            &[
+                (99, 49, 1.0),
+                (100, 49, 2.0),
+                (101, 49, 1.0),
+                (99, 50, 2.0),
+                (100, 50, 4.0),
+                (101, 50, 2.0),
+                (99, 51, 1.0),
+                (100, 51, 2.0),
+                (101, 51, 1.0),
+            ],
+        );
+        check(
+            (0, 0),
+            &[(0, 0, 9.0), (1, 0, 3.0), (0, 1, 3.0), (1, 1, 1.0)],
+        );
+        check(
+            (255, 143),
+            &[
+                (255, 143, 9.0),
+                (254, 143, 3.0),
+                (255, 142, 3.0),
+                (254, 142, 1.0),
+            ],
+        );
+        check(
+            (10, 0),
+            &[
+                (9, 0, 3.0),
+                (10, 0, 6.0),
+                (11, 0, 3.0),
+                (9, 1, 1.0),
+                (10, 1, 2.0),
+                (11, 1, 1.0),
+            ],
+        );
+    }
+
+    /// A constant plane keeps every value bit for bit, at both sizes.
+    #[test]
+    fn a_constant_plane_is_unchanged_bit_for_bit() {
+        for kind in [SegmenterKind::Landscape, SegmenterKind::Multiclass] {
+            let mut p = vec![0.3_f32; kind.len()];
+            blur_probabilities(&mut p, kind.width(), kind.height());
+            assert!(
+                p.iter().all(|v| v.to_bits() == 0.3_f32.to_bits()),
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// A step 0, 0, 1, 1 across gives the bytes 0, 81, 255, 255 across
+    /// every row; the same step down gives them down every column.
+    #[test]
+    fn a_vertical_and_a_horizontal_step_edge_give_these_bytes() {
+        let across = blurred_matte(&mut plane(W, H, |x, _| f32::from(u8::from(x >= 128))));
+        for (i, &a) in across.iter().enumerate() {
+            let want = match i % W {
+                ..127 => 0,
+                127 => 81,
+                _ => 255,
+            };
+            assert_eq!(a, want, "a column edge, texel {i}");
+        }
+        let down = blurred_matte(&mut plane(W, H, |_, y| f32::from(u8::from(y >= 72))));
+        for (i, &a) in down.iter().enumerate() {
+            let want = match i / W {
+                ..71 => 0,
+                71 => 81,
+                _ => 255,
+            };
+            assert_eq!(a, want, "a row edge, texel {i}");
+        }
+    }
+
+    /// Ones on both sides of a gap one texel wide close it (255); a gap two
+    /// texels wide is tinted (81, 81): the blur's stated cost.
+    #[test]
+    fn a_one_texel_gap_closes_and_a_two_texel_gap_is_tinted() {
+        let one = blurred_matte(&mut plane(W, H, |x, _| f32::from(u8::from(x != 100))));
+        assert!(one.iter().all(|&a| a == 255), "the one-texel gap closes");
+        let two = blurred_matte(&mut plane(W, H, |x, _| {
+            f32::from(u8::from(x != 100 && x != 101))
+        }));
+        for (i, &a) in two.iter().enumerate() {
+            let want = if matches!(i % W, 100 | 101) { 81 } else { 255 };
+            assert_eq!(a, want, "texel {i}");
+        }
+    }
+
+    /// NaN and -inf at the centre of a plane of 1.0 are read as 0.0 there
+    /// (the whole matte 255); +inf and 2.0 at the centre of a plane of 0.0
+    /// as 1.0 there (81 at the centre, 3 beside it, 0 elsewhere).
+    #[test]
+    fn the_blur_cleans_non_finite_and_out_of_range_values() {
+        let (cx, cy) = (100, 50);
+        let with = |around: f32, centre: f32| {
+            blurred_matte(&mut plane(W, H, |x, y| {
+                if (x, y) == (cx, cy) { centre } else { around }
+            }))
+        };
+        let reference = with(1.0, 0.0);
+        assert!(reference.iter().all(|&a| a == 255), "premise");
+        for centre in [f32::NAN, f32::NEG_INFINITY] {
+            assert_eq!(with(1.0, centre), reference, "{centre} in ones");
+        }
+        let reference = with(0.0, 1.0);
+        for (i, &a) in reference.iter().enumerate() {
+            let (x, y) = (i % W, i / W);
+            let want = match (x.abs_diff(cx), y.abs_diff(cy)) {
+                (0, 0) => 81,
+                (0, 1) | (1, 0) => 3,
+                _ => 0,
+            };
+            assert_eq!(a, want, "({x}, {y})");
+        }
+        for centre in [f32::INFINITY, 2.0] {
+            assert_eq!(with(0.0, centre), reference, "{centre} in zeros");
+        }
+    }
+
     // --- The matte thread ---
 
     thread_local! {
@@ -1602,6 +1826,10 @@ mod tests {
         /// A multiclass segmenter's run writes this, by index, in place of
         /// the run's script: outputs that are not uniform, per kind.
         multiclass_pattern: Option<fn(usize) -> f32>,
+        /// A landscape segmenter's run writes this, by index over the whole
+        /// buffer (its kind's part and past it), in place of the run's
+        /// script.
+        landscape_pattern: Option<fn(usize) -> f32>,
         /// A multiclass segmenter's next run panics.
         multiclass_run_panics: bool,
     }
@@ -1631,6 +1859,14 @@ mod tests {
                     }
                     return Ok(());
                 }
+            }
+            if self.1 == SegmenterKind::Landscape
+                && let Some(pattern) = script.landscape_pattern
+            {
+                for (i, p) in probabilities.iter_mut().enumerate() {
+                    *p = pattern(i);
+                }
+                return Ok(());
             }
             if let Some(p) = script.runs.pop_front().unwrap_or(Ok(Some(1.0)))? {
                 probabilities.fill(p);
@@ -2072,14 +2308,138 @@ mod tests {
         stop(&link, thread);
     }
 
+    /// A column edge, the person from column 128 on, in the landscape
+    /// kind's part; zero past it.
+    fn landscape_edge(i: usize) -> f32 {
+        f32::from(u8::from(
+            i < SegmenterKind::Landscape.len() && i % SEGMENT_WIDTH >= 128,
+        ))
+    }
+
+    /// [`landscape_edge`] with 1.0 past the landscape kind's part.
+    fn landscape_edge_ones_past(i: usize) -> f32 {
+        if i < SegmenterKind::Landscape.len() {
+            landscape_edge(i)
+        } else {
+            1.0
+        }
+    }
+
+    /// The matte of [`landscape_edge`] blurred, by hand: 0, 81, 255, 255
+    /// across columns 126 to 129 of every row.
+    fn landscape_edge_bytes() -> Vec<u8> {
+        (0..SegmenterKind::Landscape.len())
+            .map(|i| match i % SEGMENT_WIDTH {
+                ..127 => 0,
+                127 => 81,
+                _ => 255,
+            })
+            .collect()
+    }
+
+    /// The multiclass kind's pattern (256 x 256): in columns 64 on, a
+    /// column edge over every row (the person from column 192 on); in
+    /// columns below 64, a row edge near the bottom (the person from row
+    /// 254 on).
+    fn multiclass_edges(i: usize) -> f32 {
+        let (x, y) = (i % 256, i / 256);
+        f32::from(u8::from(if x < 64 { y >= 254 } else { x >= 192 }))
+    }
+
+    /// The matte of [`multiclass_edges`] blurred, by hand: each edge's
+    /// bytes 0, 81, 255. Where the row edge's band ends (columns 63 and
+    /// 64), rows 254 and 255 hold a short column edge 1 | 0; the pass
+    /// across makes them 0.75 at column 63 and 0.25 at column 64, and the
+    /// pass down gives three bytes off the one-dimensional rule:
+    /// (63, 253) = (0 + 2 * 0 + 0.75) / 4 = 0.1875; (64, 254) =
+    /// (0 + 2 * 0.25 + 0.25) / 4 = 0.1875; (64, 255) = (0.25 + 2 * 0.25 +
+    /// 0.25) / 4 = 0.25 (the bottom row repeats itself). The smoothstep
+    /// (0.10, 0.50) of 0.1875 is 0.1226 * 255 = 31.27, so 31; of 0.25 is
+    /// 0.3164 * 255 = 80.68, so 81.
+    fn multiclass_edges_bytes() -> Vec<u8> {
+        (0..SegmenterKind::Multiclass.len())
+            .map(|i| match (i % 256, i / 256) {
+                (63, 253) | (64, 254) => 31,
+                (64, 255) => 81,
+                (..64, 253) => 81,
+                (..64, 254..) => 255,
+                (..64, _) => 0,
+                (191, _) => 81,
+                (192.., _) => 255,
+                _ => 0,
+            })
+            .collect()
+    }
+
+    /// The matte one [`Taken::step`] stores for a run of `kind` whose fake
+    /// segmenter writes `pattern` by index (a multiclass one taken from
+    /// the slot).
+    fn stepped_matte(kind: SegmenterKind, pattern: fn(usize) -> f32) -> Vec<u8> {
+        let store = MatteStore::new().unwrap();
+        let script = Shared::default();
+        let (mut segmenter, slot) = match kind {
+            SegmenterKind::Landscape => {
+                let mut shared = super::super::lock(&script);
+                (shared.landscape_pattern, shared.alive) = (Some(pattern), 1);
+                drop(shared);
+                (Some(Fake(Arc::clone(&script), kind)), None)
+            }
+            SegmenterKind::Multiclass => {
+                super::super::lock(&script).multiclass_pattern = Some(pattern);
+                (None, Some(ready_slot(&script)))
+            }
+        };
+        let mut buffers = MatteBuffers::new().unwrap();
+        let mut make = || -> Result<Fake, StageError> { panic!("not a build") };
+        let mut taken = Taken {
+            segmenter: &mut segmenter,
+            buffers: &mut buffers,
+            slot: slot.as_deref(),
+        };
+        let at = stamp(1, 2);
+        let outcome = taken.step(&store, &mut make, (at, kind), store.count());
+        assert_eq!(outcome, Outcome::Ran, "{kind:?}");
+        let mut out = empty_pair();
+        assert_eq!(store.copy_for(at, &mut out), Some(kind_index(kind)));
+        out[kind_index(kind)].alpha().to_vec()
+    }
+
+    /// Through the step, the stored matte is the smoothstep of the run's
+    /// own probabilities blurred, for both kinds.
+    #[test]
+    fn a_matte_is_the_smoothstep_of_its_own_runs_blurred_probabilities() {
+        assert_eq!(
+            stepped_matte(SegmenterKind::Landscape, landscape_edge),
+            landscape_edge_bytes()
+        );
+        assert_eq!(
+            stepped_matte(SegmenterKind::Multiclass, multiclass_edges),
+            multiclass_edges_bytes()
+        );
+    }
+
+    /// A landscape run whose buffer holds 1.0 past the kind's part gives
+    /// the same matte as one with zeros there: the blur reads within the
+    /// kind's plane only.
+    #[test]
+    fn the_blur_reads_nothing_past_the_kinds_part() {
+        let matte = stepped_matte(SegmenterKind::Landscape, landscape_edge_ones_past);
+        assert_eq!(matte, landscape_edge_bytes());
+        assert_eq!(
+            matte,
+            stepped_matte(SegmenterKind::Landscape, landscape_edge)
+        );
+    }
+
     /// The switch frame's matte is the multiclass run's own: the stored
-    /// matte equals `matte_alpha` of the run's probabilities, and the
-    /// take's `forget()` clears the landscape working matte held before it.
+    /// matte equals the hand-written matte of the run's probabilities
+    /// blurred, and the take's `forget()` clears the landscape working
+    /// matte held before it.
     #[test]
     fn the_switch_frame_matte_is_the_multiclass_runs_own() {
         let store = MatteStore::new().unwrap();
         let script = Shared::default();
-        super::super::lock(&script).multiclass_pattern = Some(|i| (i % 11) as f32 / 10.0);
+        super::super::lock(&script).multiclass_pattern = Some(multiclass_edges);
         super::super::lock(&script).alive = 1;
         let mut segmenter = Some(Fake(Arc::clone(&script), SegmenterKind::Landscape));
         let mut buffers = MatteBuffers::new().unwrap();
@@ -2100,13 +2460,9 @@ mod tests {
             store.count(),
         );
         assert_eq!(outcome, Outcome::Ran);
-        let kind = SegmenterKind::Multiclass;
-        let raw: Vec<f32> = (0..kind.len()).map(|i| (i % 11) as f32 / 10.0).collect();
-        let mut expected = Matte::new(kind.width(), kind.height()).unwrap();
-        matte_alpha(&raw, expected.alpha_mut(), smoothstep_bounds(kind));
         let mut out = empty_pair();
         assert_eq!(store.copy_for(at, &mut out), Some(1));
-        assert_eq!(out[1].alpha(), expected.alpha());
+        assert_eq!(out[1].alpha(), multiclass_edges_bytes());
         assert!(
             buffers.work[0].stamp().is_none(),
             "the landscape working matte cleared at the take"

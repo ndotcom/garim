@@ -3702,9 +3702,10 @@ mod tests {
     /// tool's gate asks the product's under the kind it is given. The
     /// face is the gate's telling face (`pipeline::tests`, frontal, 80 px
     /// between the eyes, centred at (256, 120) in a 512x288 frame, its
-    /// detector's nose moved to (257, 80)): under the dental mask and
-    /// outside the three-panel one, so it is ready under the first and
-    /// refused, counted as a nose refusal, under the second.
+    /// detector's nose moved by (58, -29) to (315, 99), beside the outer
+    /// eye): under the dental mask and outside the three-panel one, so it
+    /// is ready under the first and refused, counted as a nose refusal,
+    /// under the second.
     #[test]
     fn the_mask_kind_option_reaches_the_gate() {
         use garim_render::MaskKind;
@@ -3735,7 +3736,7 @@ mod tests {
         let garim_core::Observation::Detected(mut five) = track.observation() else {
             panic!("a generated track is detected");
         };
-        five.nose_tip.y = 80;
+        (five.nose_tip.x, five.nose_tip.y) = (315, 99);
         let observation = garim_core::Observation::Detected(five);
         let track = FaceTrack::new(track.id(), track.rect(), track.score(), observation).unwrap();
         let recorders = test_recorders(8, 0);

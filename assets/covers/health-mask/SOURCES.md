@@ -247,6 +247,30 @@ other processes running; 1-minute load about 5).
 - **Files opened.** The audit hook's list, Python's own library and numpy
   aside: the `.pbtxt`, then the outputs. Nothing else.
 
+Recorded run (2026-12-18, the seat raised: `FRONT_Y`, `FRONT_Z` and
+`UPPER_H` as in the table below): Python 3.12.13, numpy 2.5.5, macOS
+(Darwin 25.6.0, arm64), Apple M1; one run with `--rs` and `--out` took 7.3
+to 7.6 s.
+
+- **Two runs, identical bytes.** Two runs into a scratch directory; the two
+  `mesh.rs` and the two `--out` files compared equal with `cmp`, and the
+  `mesh.rs` equal to the committed one.
+- **The mesh that was measured.** Both outputs equal, byte for byte, the
+  mesh of the same three values that was measured on the canonical face
+  and on 54 clips before it was committed (ADR-0025, amendment of
+  2026-12-18); its `--out` file's SHA-256 is
+  `3fcfefce708075e56bb6a9da888faba4952bcc98185fd1c3461cd7d6d95e9ade`. The
+  counts (768 vertices, 1,252 triangles) and the triangles' bytes are
+  unchanged.
+- **How the tests name vertices.** `POSITIONS` holds the middle, the upper
+  and the lower panel in that order (vertices 0 to 159, 160 to 479, 480 to
+  767), each as its +x half and then its mirror (x negated), each half row
+  by row with 5 x 16 (middle), 8 x 20 (upper) and 9 x 16 (lower) kept
+  vertices, column 0 on the centre line: a vertex is panel start + half x
+  rows x columns + row x columns + column. The upper panel's centre column
+  that `the_upper_panel_centre_column_is_4_21_cm` measures is therefore
+  vertices 160 + 20 r for rows r = 0 (at the crease) to 7 (the free edge).
+
 Where its constants come from (lengths in cm; the flat pattern's X runs
 across from the centre line, V up). Of the flat pattern's sixteen
 dimensions, nine are chosen by Garim (the middle panel's height, the
@@ -272,7 +296,9 @@ nose bridge, a chosen value that does enter the mesh (`column_bends`):
 | `MIDDLE_H` (7.25) | Chosen: so that the middle panel's visible height on the canonical face matched a worn mask's; below every source's height and below the published range 75 to 85 mm (Oh and Suh 2022, cited in the dental table); inside the "most preferred" central height of US 6,123,077, 70 to 80 mm |
 | `MIDDLE_END_H` (4.6) | Read from a single published drawing |
 | `SEAM_ROUND` (1.9) | Chosen (the seams' centre kink rounded); the reason for the value is not recorded |
-| `UPPER_H` (5.0), `LOWER_H` (4.4) | Chosen at the low end of three published drawings each (upper 50, 51, 55 mm; lower 44, 51, 55 mm), the upper for the eyes' clearance; `UPPER_H` is inside US 6,123,077's "most preferred" upper member, 50 to 60 mm |
+| `UPPER_H` (4.765) | Chosen on 2026-12-18 so that the draped length at the centre stays what it was (4.21 cm) with the seat 0.97 cm higher, on the maintainer's word that the panel must not be longer: the upper panel's draped centre column measures 4.21 cm from the crease to the free edge, as with the earlier value 5.0, which was chosen at the low end of three published drawings (50, 51, 55 mm) for the eyes' clearance. The flat pattern's upper panel is 47.65 mm at the centre, below those drawings and below US 6,123,077's "most preferred" upper member (50 to 60 mm); the maintainer asked that the mask be moved up and not lengthened (in their words, "마스크를 올리라고 했지 마스크를 위로 늘리라고는 안했어" and "늘어나지 않았으면 좋겠는데") |
+| `LOWER_H` (4.4) | Chosen at the low end of three published drawings (44, 51, 55 mm) |
+| `FRONT_Y` (-0.83), `FRONT_Z` (7.92) | Where the upper seam's centre sits on the canonical face. Raised by 0.97 cm from -1.8 on 2026-12-18 at the maintainer's request that the second shape sit higher (it looked to them as if it sat too low on the face) and their choice of 0.97 cm from pictures of several heights; `FRONT_Z` (from 7.9): at the raised seat the value nearest 7.9 that kept the cloth's distance from the nose tip (landmark 4) within 0.01 cm of its earlier 0.244 cm was 7.82, at which the drape's sections met the face's stand-in at their first sample; it was raised in steps of 0.05 cm to the first value at which none did, 7.92. With this seat the chin's tip shows below the mask on the canonical face, which the maintainer accepted, and two slivers of a few pixels show at a frontal face about 10 cm from the camera, which they accepted from the picture (ADR-0025, amendment of 2026-12-18) |
 | `UPPER_END_H`, `LOWER_END_H`, `CREASE_END_H` (1.9) | The hinge arc's depth at the side, read from a single published drawing; the outer panels' side edges are set equal to it |
 | `UPPER_FLAT` (8.0), `LOWER_FLAT` (14.2) | Each read from a single published drawing |
 | `CREASE_FROM` (2.2), `CREASE_TO` (10.33) | Where the hinge arc leaves the seam, read from a single published drawing; it ends at the side |
@@ -281,7 +307,7 @@ nose bridge, a chosen value that does enter the mesh (`column_bends`):
 | `EDGE_CUT_DROP`, `EDGE_CUT_IN`, `EDGE_CUT_OUT` | Chosen: the upper free edge lowered so that the worn front outline matched a worn mask's |
 | `UPPER_FOLD`, `CLIP_FROM_TOP`, `CLIP_SPAN`, `CLIP_BEND`, `CLIP_HALF`, `CLIP_FADE`, `FLANK_*`, `SPLAY*` | The worn form, shaped by eye against photographs of such masks worn: the upper panel's fold angles, the bend over the nose bridge (1.85 cm below the free edge, chosen), the flank's turn and the columns' splay |
 | `LOWER_FOLD`, `PLEAT_*` | Draped on the canonical face: the lower panel's folds opened until no chin point of the face came through; the pleat placed at the canonical chin tip |
-| `DRAPE_CENTRE_Z`, `DRAPE_GAP`, `FRONT_R_TOP`, `FRONT_R_BOTTOM`, `HEADING_SIGMA`, `ACROSS_SIGMA`, `TILT`, `FRONT_Y`, `FRONT_Z`, `GAP`, `PRESS_UPPER`, `PRESS_LOWER`, `DRAPE_WEIGHT`, `DRAPE_ROUNDS`, `SETTLE_UPPER`, `SETTLE_LOWER`, `PIN_FROM`, `CHIN_FILL` | Drape and seating parameters on the canonical face, chosen against the checks: at least 3 mm clear of the nose, no face point through the mask, the eyes free |
+| `DRAPE_CENTRE_Z`, `DRAPE_GAP`, `FRONT_R_TOP`, `FRONT_R_BOTTOM`, `HEADING_SIGMA`, `ACROSS_SIGMA`, `TILT`, `GAP`, `PRESS_UPPER`, `PRESS_LOWER`, `DRAPE_WEIGHT`, `DRAPE_ROUNDS`, `SETTLE_UPPER`, `SETTLE_LOWER`, `PIN_FROM`, `CHIN_FILL` | Drape and seating parameters on the canonical face, chosen against checks on it. Measured on the committed mesh: the nose's landmarks at least 2.91 mm from the cloth (at landmark 4); the top edge 1.085 cm or more below the lower eyelids and 0.939 cm below the inner eye corners (by the rule of `three_panel_mask/tests.rs`); the lower edge 0.527 cm above the chin's lowest point (landmark 152); of the 468 landmarks, four (352 and 123 at the cheeks, 171 and 396 at the jaw) come through the cloth by the ray rule of `three_panel_mask/tests.rs` (along one of four directions, the first triangle a landmark's ray meets is met on its outer face), and none of the four shows inside the mask's outline seen from the front |
 | `MIDDLE_COLS`, `MIDDLE_ROWS`, `SEAM_SAMPLES`, `BODY_COLS`, `BODY_ROWS`, `SECTION_SAMPLES`, `SECTION_HEIGHTS`, `TIE_X`, `TIED_COLS`, `WELD_COLS` | Working-grid resolution and the columns the panels share, chosen |
 | `KEPT` | The grid lines the mesh keeps: the coarsest of five samplings shown to the maintainer on 2026-12-13, with one row and one column of the middle panel put back where the upper panel lies less than a millimetre behind it |
 
