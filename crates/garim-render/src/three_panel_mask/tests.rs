@@ -15,17 +15,17 @@ use sha2::{Digest, Sha256};
 // are hashed with LF line ends (a Windows checkout may turn them to CRLF);
 // the canonical face is hashed as bytes (`.gitattributes` keeps
 // `assets/covers/**` unconverted).
-const MESH_RS_SHA256: &str = "669c337115dcc81da6bc1b9c35750075d502a1f68cac7a3233c0c9d05ebb0f75";
+const MESH_RS_SHA256: &str = "022ede3d9e2757ab74a8cb63979a4424de428f7976a183ab57d5b2c8dd60d6b7";
 const GENERATOR_PY_SHA256: &str =
-    "5f8403eee2e1d08aa15f49168fbe8c18df41690e4e380e53b2b32f100c19923a";
+    "b80ef38c7cf8bdae44f90a9bc089a76eedb8815e13ba6f787453bbc60b3d424d";
 const CANONICAL_PBTXT_SHA256: &str =
     "55ca7c4c7bf195673b9d12a1b5d49d4b9c82b5ade8fed4b565496590866e359d";
 
 // The frozen mesh's four arrays, each as the generator's binary output
 // holds it (little-endian, without the 8-byte header of counts).
-const POSITIONS_SHA256: &str = "11d72527aad3443a5b26e28fa9d36a60b548c12b510909cf5cfff150070fd515";
-const NORMALS_SHA256: &str = "3905a15e5a361c02ac4f530af2048b0547eb777732badfecd5f29e48c5fd70be";
-const TANGENTS_SHA256: &str = "a0eefb83fde3b29f740740880c3c97ebb5ec8d35af48b269aa0c94402dd809de";
+const POSITIONS_SHA256: &str = "06c4694f675726e37a6ce6bae9d60354c72e8773727a4dfba602fbe5e85822d5";
+const NORMALS_SHA256: &str = "ad626e264d2bf95a06f624e909b5a8af8f2737cd8c1835fea8f708a1ef4d433a";
+const TANGENTS_SHA256: &str = "b197dfc4d57b0c6eb2abffcc80023a9ce45aad6d064aa710fa5d67e6998e4514";
 const TRIANGLES_SHA256: &str = "5859a457801384efa2f5ba3df97eab4c980dfda666bd2422f7b888f17e45fe3a";
 
 const MESH_RS: &str = include_str!("mesh.rs");
@@ -131,7 +131,7 @@ fn every_triangle_names_an_existing_vertex() {
     );
 }
 
-// The smallest triangle of the committed mesh is 1.9e-5 cm^2 (a sliver at
+// The smallest triangle of the committed mesh is 1.8e-5 cm^2 (a sliver at
 // a seam); 1e-5 cm^2 (a square of 0.03 mm), the dental mesh's bound, would
 // be one no rasteriser could draw.
 #[test]
@@ -166,12 +166,12 @@ fn normals_are_unit() {
 }
 
 /// The tangents run along the panels' rows and are not orthogonal to the
-/// normals (|t . n| reaches 0.37); the shader makes the tangent orthogonal
+/// normals (|t . n| reaches 0.43); the shader makes the tangent orthogonal
 /// itself (`mask_draw::shade`), which fails only for a tangent with no part
 /// across its normal. Measured on the committed arrays: the smallest
-/// |t - (t . n) n| is 0.930 (vertex 300). The floor, half of that, is a
-/// guard beside the measured value against a regenerated table, not a
-/// property of the shape.
+/// |t - (t . n) n| is 0.903 (vertex 584). The floor, 0.465, about half of
+/// that, is a guard beside the measured value against a regenerated
+/// table, not a property of the shape.
 #[test]
 fn no_tangent_is_parallel_to_its_normal() {
     for (n, t) in NORMALS.iter().zip(TANGENTS.iter()) {
@@ -300,8 +300,8 @@ fn behind_the_middle_panel(p: [f32; 3]) -> f32 {
 }
 
 /// Each cord's first point lies behind the middle panel's cloth by at
-/// least 0.2 cm and at most 0.3 cm. Measured: lower cords 0.258 cm, upper
-/// cords 0.247 cm (the generator's `TAB_BEHIND`, 0.25, along the panel's
+/// least 0.2 cm and at most 0.3 cm. Measured: lower cords 0.257 cm, upper
+/// cords 0.246 cm (the generator's `TAB_BEHIND`, 0.25, along the panel's
 /// normal); both bounds are guards beside those values. The lower one
 /// stays above the drawing's 0.12 cm mask margin (`CORD_EPS_MASK`), within
 /// which a cord shows as a dot on the panel; the upper one keeps the tab
@@ -481,24 +481,315 @@ fn the_eyelid_constants_are_the_landmark_files() {
     }
 }
 
-/// For each lower-eyelid landmark, the difference in canonical y between
-/// it and the highest mesh vertex within 1 cm of it in x. Measured on the
-/// committed mesh with this rule: 1.858 cm at least (landmarks 153 and
-/// 380; 144 and 373: 2.318; 145 and 374: 2.109). The bound, three quarters
-/// of the smallest, is a guard beside the measured value against a
-/// regenerated table, not a property of the shape.
+/// The difference in canonical y between `landmark` and the highest mesh
+/// vertex within 1 cm of it in x: the rule both eye guards below use.
+fn gap_below(landmark: [f32; 3]) -> f32 {
+    let top = POSITIONS
+        .iter()
+        .filter(|p| (p[0] - landmark[0]).abs() <= 1.0)
+        .map(|p| p[1])
+        .fold(f32::NEG_INFINITY, f32::max);
+    landmark[1] - top
+}
+
+/// For each lower-eyelid landmark, [`gap_below`]. Measured on the committed
+/// mesh: 1.085 cm at least (landmarks 153 and 380; 145 and 374: 1.317; 144
+/// and 373: 1.448). The bound, three quarters of the smallest, is a guard
+/// beside the measured value against a regenerated table, not a property
+/// of the shape: how often the mask meets the eyes is measured on clips
+/// (ADR-0025).
 #[test]
 fn the_top_edge_lies_below_the_lower_eyelids_of_the_canonical_face() {
     for (id, eyelid) in LOWER_EYELIDS {
-        let top = POSITIONS
-            .iter()
-            .filter(|p| (p[0] - eyelid[0]).abs() <= 1.0)
-            .map(|p| p[1])
-            .fold(f32::NEG_INFINITY, f32::max);
-        assert!(
-            eyelid[1] - top >= 1.393,
-            "landmark {id}: {}",
-            eyelid[1] - top
-        );
+        let gap = gap_below(eyelid);
+        assert!(gap >= 0.814, "landmark {id}: {gap}");
     }
+}
+
+/// For the inner eye corners (landmarks 133 and 362), [`gap_below`].
+/// Measured on the committed mesh: 0.939 cm for both (the mesh is
+/// mirrored). The bound, three quarters of that, is the eyelid guard's
+/// rule: a guard against a regenerated table. On real faces an inner
+/// corner is under the mask on 6.97 % of the face-frames measured (the
+/// table of ADR-0025's amendment of 2026-12-18): this canonical gap says
+/// nothing about a turned or raised head.
+#[test]
+fn the_top_edge_lies_below_the_inner_eye_corners_of_the_canonical_face() {
+    let canonical = canonical_positions();
+    for id in [133, 362] {
+        let gap = gap_below(canonical[id]);
+        assert!(gap >= 0.704, "landmark {id}: {gap}");
+    }
+}
+
+/// The highest (`f32::max`) or lowest (`f32::min`) y of the vertices of
+/// `positions` within 0.3 cm of the centre line: the mask's top or lower
+/// edge at the centre. The band is wider than one vertex column so that a
+/// mesh without vertices on x = 0 (the first shape's) is read the same way.
+fn at_the_centre(positions: &[[f32; 3]], pick: fn(f32, f32) -> f32, start: f32) -> f32 {
+    positions
+        .iter()
+        .filter(|p| p[0].abs() < 0.3)
+        .map(|p| p[1])
+        .fold(start, pick)
+}
+
+/// The top edge at the centre against the first shape's, both by
+/// [`at_the_centre`] on the canonical face. Measured: 2.120 cm against the
+/// first shape's 2.337, 0.217 cm below it, asserted within 0.03 cm. This
+/// documents the seat the maintainer chose on 2026-12-18 (the generator's
+/// `FRONT_Y`, `FRONT_Z` and `UPPER_H`) and guards the next regeneration;
+/// the hashes pin the bytes.
+#[test]
+fn the_centre_top_edge_is_two_millimetres_below_the_first_shapes() {
+    let this = at_the_centre(&POSITIONS, f32::max, f32::NEG_INFINITY);
+    let first = at_the_centre(&crate::dental_mask::POSITIONS, f32::max, f32::NEG_INFINITY);
+    let below = first - this;
+    assert!((below - 0.217).abs() <= 0.03, "{this} against {first}");
+}
+
+/// The upper panel's centre column in the kept mesh: vertices 160 + 20 r
+/// for r = 0..8, all at x = 0, from the crease with the middle panel (r = 0)
+/// to the free edge (r = 7). The generator writes the middle, the upper and
+/// the lower panel in that order, each as its +x half then its mirror,
+/// row by row with 20 columns in the upper panel, column 0 on the centre
+/// line (`assets/covers/health-mask/SOURCES.md`, the recorded run).
+const UPPER_CENTRE_COLUMN: [usize; 8] = [160, 180, 200, 220, 240, 260, 280, 300];
+
+/// The length of the upper panel's centre column ([`UPPER_CENTRE_COLUMN`])
+/// as a polyline: 4.211 cm on the mesh before the seat was raised, 4.210
+/// on the committed one; asserted as 4.21 within 0.02 cm. The maintainer
+/// asked for the mask to sit higher, not to be longer ("늘어나지 않았으면
+/// 좋겠는데", 2026-12-18): this guards that. The column leans 57.3 degrees
+/// to the view axis (64.2 before), which follows from the seat.
+#[test]
+fn the_upper_panel_is_as_long_as_it_was() {
+    let length: f32 = UPPER_CENTRE_COLUMN
+        .windows(2)
+        .map(|pair| {
+            let d = sub(POSITIONS[pair[1]], POSITIONS[pair[0]]);
+            dot(d, d).sqrt()
+        })
+        .sum();
+    assert!(
+        UPPER_CENTRE_COLUMN.iter().all(|&i| POSITIONS[i][0] == 0.0),
+        "the column is not on the centre line"
+    );
+    assert!((length - 4.21).abs() <= 0.02, "{length}");
+}
+
+/// The lower edge at the centre, by [`at_the_centre`], against the
+/// canonical chin's lowest point (landmark 152, y -9.403): measured 0.527
+/// cm above it, asserted within 0.01 cm. The chin's tip shows below the
+/// mask by this choice ("응 턱끝이 드러나도 괜찮아", the maintainer,
+/// 2026-12-18).
+#[test]
+fn the_lower_edge_is_half_a_centimetre_above_the_chins_lowest_point() {
+    let bottom = at_the_centre(&POSITIONS, f32::min, f32::INFINITY);
+    let chin = canonical_positions()[152][1];
+    assert!(
+        (bottom - chin - 0.527).abs() <= 0.01,
+        "{bottom} against {chin}"
+    );
+}
+
+/// The nose's landmarks of the canonical face: the tip (1, 4), below it
+/// (2, 5), the bridge (6, 195, 197) and the wings (98, 327).
+const NOSE_LANDMARKS: [usize; 9] = [1, 2, 4, 5, 6, 98, 195, 197, 327];
+
+/// Each nose landmark lies at least 0.218 cm from the mask's nearest
+/// triangle (the distance to the closest point on it, unsigned). Measured
+/// on the committed mesh: 0.291 cm at the least, at landmark 4. The bound,
+/// three quarters of that, is a guard against a regenerated table that
+/// pressed the cloth onto the nose, not a property of the shape; a
+/// landmark through the cloth is the ray check's to catch
+/// (`the_landmarks_that_pass_the_ray_check_are_the_four_recorded_and_none_shows_inside_the_outline`).
+#[test]
+fn the_nose_landmarks_are_clear_of_the_mask() {
+    let canonical = canonical_positions();
+    for id in NOSE_LANDMARKS {
+        let (_, distance) = nearest_triangle(canonical[id], 0..TRIANGLE_COUNT);
+        assert!(distance >= 0.218, "landmark {id}: {distance}");
+    }
+}
+
+/// The four directions of the ray check, in the order +z, -y, +x, -x.
+const DIRECTIONS: [[f32; 3]; 4] = [
+    [0.0, 0.0, 1.0],
+    [0.0, -1.0, 0.0],
+    [1.0, 0.0, 0.0],
+    [-1.0, 0.0, 0.0],
+];
+
+/// Each triangle's outward normal for `positions`: its face normal by the
+/// winding, normalised, turned to agree with the sum of its three
+/// vertices' exported normals (`NORMALS`), since the winding alone does not
+/// say which side faces away from the head at the folds.
+fn outward_normals(positions: &[[f32; 3]]) -> Vec<[f32; 3]> {
+    TRIANGLES
+        .iter()
+        .map(|t| {
+            let [a, b, c] = t.map(|i| positions[usize::from(i)]);
+            let n = cross(sub(b, a), sub(c, a));
+            let n = n.map(|v| v / dot(n, n).sqrt());
+            let s = t.map(|i| NORMALS[usize::from(i)]);
+            let sum = [0, 1, 2].map(|k| s[0][k] + s[1][k] + s[2][k]);
+            if dot(n, sum) < 0.0 { n.map(|v| -v) } else { n }
+        })
+        .collect()
+}
+
+/// The first triangle of `positions` that the ray from `p` along `dir`
+/// meets (Möller-Trumbore; no hit where |det| <= 1e-12; a hit where u >= 0,
+/// v >= 0, u + v <= 1 and t > 1e-9, edges and corners included): its index
+/// and t, the smallest t, the lowest index on a tie.
+fn first_triangle_met(p: [f32; 3], dir: [f32; 3], positions: &[[f32; 3]]) -> Option<(usize, f32)> {
+    let mut best: Option<(usize, f32)> = None;
+    for (k, tri) in TRIANGLES.iter().enumerate() {
+        let [a, b, c] = tri.map(|i| positions[usize::from(i)]);
+        let (e1, e2) = (sub(b, a), sub(c, a));
+        let h = cross(dir, e2);
+        let det = dot(e1, h);
+        if det.abs() <= 1e-12 {
+            continue;
+        }
+        let s = sub(p, a);
+        let u = dot(s, h) / det;
+        let q = cross(s, e1);
+        let v = dot(dir, q) / det;
+        let t = dot(e2, q) / det;
+        if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && t > 1e-9 && best.is_none_or(|(_, bt)| t < bt) {
+            best = Some((k, t));
+        }
+    }
+    best
+}
+
+/// The landmarks of `landmarks` (by index) that come through the mask in
+/// some direction d of [`DIRECTIONS`]: the ray from the landmark along -d
+/// first meets a triangle on its outer face (outward normal . -d < 0). A
+/// landmark whose ray meets nothing is not through. This is the rule of the
+/// measurement behind ADR-0025's amendment of 2026-12-18
+/// (`~/.garim-scratch/second-mask-raise/NOTE.md`, "The definition
+/// implemented"), in f32.
+fn through(landmarks: &[[f32; 3]]) -> Vec<usize> {
+    let normals = outward_normals(&POSITIONS);
+    (0..landmarks.len())
+        .filter(|&i| {
+            DIRECTIONS.iter().any(|d| {
+                let back = d.map(|v| -v);
+                first_triangle_met(landmarks[i], back, &POSITIONS)
+                    .is_some_and(|(k, _)| dot(normals[k], back) < 0.0)
+            })
+        })
+        .collect()
+}
+
+/// Whether the ray from `p` along +z (towards the camera of a frontal
+/// face) meets a triangle of the mask: the mask is in front of `p`.
+fn covered_along_z(p: [f32; 3]) -> bool {
+    first_triangle_met(p, [0.0, 0.0, 1.0], &POSITIONS).is_some()
+}
+
+/// Whether `p`'s (x, y) lies outside every triangle of the mask projected
+/// along z: `p` is beside the mask's outline seen from the front.
+fn outside_the_silhouette(p: [f32; 3]) -> bool {
+    TRIANGLES.iter().all(|t| {
+        let [a, b, c] = t.map(|i| POSITIONS[usize::from(i)]);
+        let side = |u: [f32; 3], v: [f32; 3]| {
+            (v[0] - u[0]) * (p[1] - u[1]) - (v[1] - u[1]) * (p[0] - u[0])
+        };
+        let (s0, s1, s2) = (side(a, b), side(b, c), side(c, a));
+        let inside = (s0 >= 0.0 && s1 >= 0.0 && s2 >= 0.0) || (s0 <= 0.0 && s1 <= 0.0 && s2 <= 0.0);
+        !inside
+    })
+}
+
+/// The ray check over the 468 landmarks finds exactly four through the
+/// mask: 352 and 123 (beside the cheeks, where the upper panel reaches
+/// round) and 171 and 396 (beside the jaw, under the lower panel's side).
+/// None of these, nor the lips' middle points (17 and 14 on the lower lip,
+/// 0 on the upper) or the chin points (152, 148, 377, 175, 199), shows inside the mask's outline seen from the front:
+/// each is either covered along +z or outside the outline (352 and 123
+/// covered; 171, 396, 152, 148 and 377 outside; 17, 14, 0, 175 and 199
+/// covered). The power of that two-state check, inside the test: a copy of
+/// landmark 14 moved 3 cm in +z, in front of the cloth (landmark 14 at z
+/// 5.405, the cloth along its +z ray at 6.925), is in neither state.
+#[test]
+fn the_landmarks_that_pass_the_ray_check_are_the_four_recorded_and_none_shows_inside_the_outline() {
+    let landmarks = canonical_positions();
+    assert_eq!(through(&landmarks), [123, 171, 352, 396]);
+    let states = [
+        (352, true),
+        (123, true),
+        (171, false),
+        (396, false),
+        (152, false),
+        (148, false),
+        (377, false),
+        (17, true),
+        (14, true),
+        (0, true),
+        (175, true),
+        (199, true),
+    ];
+    for (id, covered) in states {
+        let p = landmarks[id];
+        let got = (covered_along_z(p), outside_the_silhouette(p));
+        assert_eq!(got, (covered, !covered), "landmark {id}");
+    }
+    let lip = landmarks[14];
+    let cloth = first_triangle_met(lip, [0.0, 0.0, 1.0], &POSITIONS).map(|(_, t)| lip[2] + t);
+    let in_front = [lip[0], lip[1], lip[2] + 3.0];
+    assert!(
+        !covered_along_z(in_front) && !outside_the_silhouette(in_front),
+        "landmark 14 at z {}, the cloth at {cloth:?}",
+        lip[2]
+    );
+}
+
+/// On the canonical face along +z: the lips' middle points (17 and 14 on
+/// the lower lip, 0 on the upper) and the chin's front (175, 199) are
+/// behind the mask; the chin's lowest points (152, 148, 377) are not.
+/// This is the shape's stated cost, accepted by the maintainer ("응 턱끝이
+/// 드러나도 괜찮아", 2026-12-18); how often the lip and the chin show on
+/// clips is in ADR-0025's amendment of that day.
+#[test]
+fn the_lower_lip_is_behind_the_mask_and_the_chins_tip_is_not() {
+    let landmarks = canonical_positions();
+    for id in [17, 14, 0, 175, 199] {
+        assert!(covered_along_z(landmarks[id]), "landmark {id}");
+    }
+    for id in [152, 148, 377] {
+        assert!(!covered_along_z(landmarks[id]), "landmark {id}");
+    }
+}
+
+/// Whether every point of `positions` lies outside the head proxy the
+/// renderer hides the mask's back with: its normalised distance from the
+/// proxy's centre is at least 1. [`MaskShape::three_panel`] builds its
+/// proxy from these two constants.
+fn outside_the_head_proxy(positions: &[[f32; 3]]) -> bool {
+    let (c, r) = (
+        crate::dental_mask::HEAD_PROXY_CENTRE,
+        crate::dental_mask::HEAD_PROXY_RADII,
+    );
+    positions.iter().all(|p| {
+        let q = [0, 1, 2].map(|k| (p[k] - c[k]) / r[k]);
+        dot(q, q).sqrt() >= 1.0
+    })
+}
+
+/// No vertex lies inside the head proxy (a vertex inside would be hidden
+/// by the proxy where it should be drawn). Measured on the committed mesh:
+/// the smallest normalised distance is 1.0027 (the generator pushes a
+/// point nearer than 1.0005 out to that distance, `tools/three_panel_maskgen.py`).
+/// The predicate's power: a copy with one vertex at the proxy's centre
+/// fails it.
+#[test]
+fn no_vertex_lies_inside_the_head_proxy() {
+    assert!(outside_the_head_proxy(&POSITIONS));
+    let mut moved = POSITIONS;
+    moved[0] = crate::dental_mask::HEAD_PROXY_CENTRE;
+    assert!(!outside_the_head_proxy(&moved));
 }
