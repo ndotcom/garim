@@ -1868,8 +1868,9 @@ fn three_panel_without_cords() -> MaskShape {
 fn the_three_panel_mask_has_no_pinhole_at_fourteen_poses() {
     // At 1280x720. A pixel a mask covers partly at its edge is reached from
     // the border; a pinhole is one inside the drawn mask. Coverage is read
-    // from the rasteriser, which `the_fold_opens_at_one_known_pose` checks
-    // against the drawn picture.
+    // from the rasteriser, which
+    // `the_fold_pose_is_closed_and_the_lowered_fold_pose_has_one_partly_covered_pixel`
+    // checks against the drawn picture.
     let frame = size(1280, 720);
     let shape = MaskShape::three_panel().unwrap();
     let mut slot = MaskSlot::new(shape.draw());
@@ -1898,50 +1899,160 @@ fn the_dental_mask_has_no_pinhole_at_fourteen_poses() {
     }
 }
 
-#[test]
-fn the_fold_opens_at_one_known_pose() {
-    // At `fold_pose` the mask lies in the left half of the frame, cut by its
-    // bottom edge. There the fold between the middle and the upper panel
-    // opens (each open pixel's drawn sub-samples belong to triangles of
-    // those two panels, read once with `reference_at`): 7 pixels inside the
-    // mask are covered partly, each with 2 or 3 of its 4 sub-samples, none
-    // bare. Pinned exactly, so a change of the mesh or the raster that
-    // moves them is seen (ADR-0025, amendment of 2026-12-13, its limits).
-    // Counted on the RASTER of the shipped shape (with its cords), which
-    // equals, over the whole frame, the raster of the same mesh without
-    // cords: the cords are no part of the mask's coverage.
+/// `fold_pose` with the face 0.97 cm lower. The mask sits 0.97 cm higher
+/// on the face than a seat at `FRONT_Y` -1.8 (the generator's; ADR-0025,
+/// amendment of 2026-12-18), so this pose puts it where such a seat stands
+/// at `fold_pose`, near the frame's bottom edge.
+fn lowered_fold_pose() -> FacePose {
+    pose(
+        yawed_by((SIN_10, COS_10)),
+        [-16.0, -12.0 - 0.97, -30.0],
+        1.0,
+    )
+}
+
+/// The pixels inside the drawn mask (the pinholes of
+/// [`not_fully_covered`]) at `p`, 1280x720, as (partly covered, of them
+/// bare), counted on the RASTER of the shipped shape (with its cords),
+/// asserted equal over the whole frame to the raster of the same mesh
+/// without cords: the cords are no part of the mask's coverage.
+fn inside_not_fully_covered(p: &FacePose) -> (usize, usize) {
     let frame = size(1280, 720);
     let shape = MaskShape::three_panel().unwrap();
     let bare = three_panel_without_cords();
     let (mut slot, mut bare_slot) = (MaskSlot::new(shape.draw()), MaskSlot::new(bare.draw()));
-    let prepared = prepare_mask(&shape, &fold_pose(), frame, &mut slot).unwrap();
-    let without = prepare_mask(&bare, &fold_pose(), frame, &mut bare_slot).unwrap();
+    let prepared = prepare_mask(&shape, p, frame, &mut slot).unwrap();
+    let without = prepare_mask(&bare, p, frame, &mut bare_slot).unwrap();
     let coverage = raster_coverage(&prepared);
     assert!(
         coverage == raster_coverage(&without),
         "the cords changed the raster"
     );
+    let holes = pinhole_pixels(prepared.area, &not_fully_covered(&prepared));
+    let width = prepared.area.width();
+    let bare_pixels = holes
+        .iter()
+        .filter(|&&i| {
+            let (x, y) = (prepared.area.x0 + i % width, prepared.area.y0 + i / width);
+            coverage[y * 1280 + x] == 0
+        })
+        .count();
+    (holes.len(), bare_pixels)
+}
+
+#[test]
+fn the_fold_pose_is_closed_and_the_lowered_fold_pose_has_one_partly_covered_pixel() {
+    // At `fold_pose` the mask lies in the left half of the frame, cut by
+    // its bottom edge, where the fold between the middle and the upper
+    // panel can open. With the seat of 2026-12-18 no pixel inside the mask
+    // is left partly covered there; at `lowered_fold_pose` one is, none
+    // bare. Pinned exactly, so a change of the mesh or the raster that
+    // moves them is seen (ADR-0025, its limits, and its amendment of
+    // 2026-12-18).
+    let frame = size(1280, 720);
+    let bare = three_panel_without_cords();
+    let mut slot = MaskSlot::new(bare.draw());
+    let without = prepare_mask(&bare, &fold_pose(), frame, &mut slot).unwrap();
     let area = without.area;
     assert!(area.y1 == 720 && area.y0 > 0 && area.x1 <= 640, "{area:?}");
     // The direct reading against the double draw, on the shape WITHOUT
     // cords and its own `prepared`: a cord pixel drawn at full alpha
     // outside the mask is "fully drawn" but not "covered by the mask".
     assert_eq!(not_fully_covered(&without), not_fully_drawn(&without));
-    let open = not_fully_covered(&prepared);
-    let holes = pinhole_pixels(prepared.area, &open);
-    assert_eq!(holes.len(), 7);
-    let width = prepared.area.width();
-    let counts: Vec<u8> = holes
-        .iter()
-        .map(|&i| {
-            let (x, y) = (prepared.area.x0 + i % width, prepared.area.y0 + i / width);
-            coverage[y * 1280 + x]
-        })
-        .collect();
-    assert!(
-        counts.iter().all(|c| (1..=3).contains(c)),
-        "coverage of the seven: {counts:?}"
-    );
+    assert_eq!(inside_not_fully_covered(&fold_pose()), (0, 0));
+    assert_eq!(inside_not_fully_covered(&lowered_fold_pose()), (1, 0));
+}
+
+/// The sweep of the slivers' test: a frontal face from 9 to 16 cm in steps
+/// of 0.5 cm (poses 0 to 14), then the face at 10 cm turned by yaw -20,
+/// -10, 10 and 20 degrees (15 to 18), at 1280x720 with the test camera; and
+/// at each, the pixels inside the drawn mask left (partly covered, bare).
+/// Measured on 2026-12-18: at 10 cm (pose 2) 81, of them 35 bare, in two
+/// slivers where the side edge meets the upper panel (x 200 to 204 and
+/// 1076 to 1080, y 484 to 497); at 10.5 cm (pose 3) 4, none bare, in one
+/// row; none elsewhere.
+const SLIVER_SWEEP: [(f32, (f32, f32), (usize, usize)); 19] = [
+    (9.0, (0.0, 1.0), (0, 0)),
+    (9.5, (0.0, 1.0), (0, 0)),
+    (10.0, (0.0, 1.0), (81, 35)),
+    (10.5, (0.0, 1.0), (4, 0)),
+    (11.0, (0.0, 1.0), (0, 0)),
+    (11.5, (0.0, 1.0), (0, 0)),
+    (12.0, (0.0, 1.0), (0, 0)),
+    (12.5, (0.0, 1.0), (0, 0)),
+    (13.0, (0.0, 1.0), (0, 0)),
+    (13.5, (0.0, 1.0), (0, 0)),
+    (14.0, (0.0, 1.0), (0, 0)),
+    (14.5, (0.0, 1.0), (0, 0)),
+    (15.0, (0.0, 1.0), (0, 0)),
+    (15.5, (0.0, 1.0), (0, 0)),
+    (16.0, (0.0, 1.0), (0, 0)),
+    (10.0, (-SIN_20, COS_20), (0, 0)),
+    (10.0, (-SIN_10, COS_10), (0, 0)),
+    (10.0, (SIN_10, COS_10), (0, 0)),
+    (10.0, (SIN_20, COS_20), (0, 0)),
+];
+
+/// Asserts [`inside_not_fully_covered`] at the poses `range` of
+/// [`SLIVER_SWEEP`] equal to their pinned counts. This is the stated
+/// limit of the second shape: the slivers at 10 cm were approved by the
+/// maintainer from the picture of them ("10cm 틈은 받아들일게",
+/// 2026-12-18) and the four pixels at 10.5 cm when asked about them
+/// alone ("응 받아들임", the same day); a regeneration that adds either
+/// fails here.
+fn slivers_are_as_pinned(range: std::ops::Range<usize>) {
+    for k in range {
+        let (distance, turn, pinned) = SLIVER_SWEEP[k];
+        let p = pose(yawed_by(turn), [0.0, 0.0, -distance], 1.0);
+        assert_eq!(inside_not_fully_covered(&p), pinned, "sweep pose {k}");
+    }
+}
+
+// The sweep in parts of about two poses (about 4 s a pose in a debug build).
+
+#[test]
+fn the_slivers_at_ten_centimetres_are_the_only_bare_pixels_at_9_and_9_5_cm() {
+    slivers_are_as_pinned(0..2);
+}
+
+#[test]
+fn the_slivers_at_ten_centimetres_are_the_only_bare_pixels_at_10_and_10_5_cm() {
+    slivers_are_as_pinned(2..4);
+}
+
+#[test]
+fn the_slivers_at_ten_centimetres_are_the_only_bare_pixels_at_11_and_11_5_cm() {
+    slivers_are_as_pinned(4..6);
+}
+
+#[test]
+fn the_slivers_at_ten_centimetres_are_the_only_bare_pixels_at_12_and_12_5_cm() {
+    slivers_are_as_pinned(6..8);
+}
+
+#[test]
+fn the_slivers_at_ten_centimetres_are_the_only_bare_pixels_at_13_and_13_5_cm() {
+    slivers_are_as_pinned(8..10);
+}
+
+#[test]
+fn the_slivers_at_ten_centimetres_are_the_only_bare_pixels_at_14_and_14_5_cm() {
+    slivers_are_as_pinned(10..12);
+}
+
+#[test]
+fn the_slivers_at_ten_centimetres_are_the_only_bare_pixels_at_15_15_5_and_16_cm() {
+    slivers_are_as_pinned(12..15);
+}
+
+#[test]
+fn the_slivers_at_ten_centimetres_are_the_only_bare_pixels_at_yaw_minus_20_and_minus_10() {
+    slivers_are_as_pinned(15..17);
+}
+
+#[test]
+fn the_slivers_at_ten_centimetres_are_the_only_bare_pixels_at_yaw_10_and_20() {
+    slivers_are_as_pinned(17..19);
 }
 
 /// Draws the shipped three-panel shape and the same mesh without cords
@@ -1999,13 +2110,17 @@ fn cords_take_no_pixel_from_the_mask(poses: &[FacePose], at_least: &[usize]) -> 
     counted
 }
 
-// The guards of the tests below: per pose, half the pixels outside
-// the raster at which a cord was drawn, as measured on 2026-12-13 (near:
-// 520, 815, 683, 680, 815, 214, 1004; close: 1854, 4317, 1541, 1542, 4318,
-// 79, 2998; fold: 1259).
-const NEAR_CORD_PIXELS: [usize; 7] = [260, 407, 341, 340, 407, 107, 502];
-const CLOSE_CORD_PIXELS: [usize; 7] = [927, 2158, 770, 771, 2159, 39, 1499];
-const FOLD_CORD_PIXELS: [usize; 1] = [629];
+// The guards of the tests below: per pose, the pixels outside the raster at
+// which a cord is drawn, as measured on 2026-12-18 on the committed mesh,
+// pinned exactly as floors. Two poses draw little of the cords: with the
+// chin raised 20 degrees (pitch -20), at 36.5 cm only stubs of the cords
+// show beside the mask (89 pixels), and at 16 cm the cords lie wholly
+// behind it (0), so there the test keeps only its other check, that no
+// pixel the mask covers is changed by a cord (shown to the maintainer with
+// the pose pictures on 2026-12-18).
+const NEAR_CORD_PIXELS: [usize; 7] = [382, 696, 549, 548, 697, 89, 825];
+const CLOSE_CORD_PIXELS: [usize; 7] = [1404, 3441, 1003, 1004, 3443, 0, 2664];
+const FOLD_CORD_PIXELS: [usize; 1] = [1127];
 
 /// `cords_take_no_pixel_from_the_mask` at `fourteen_poses()[k]` alone, with
 /// its guard `floor`. The near poses and the close yaw 40 and pitches are

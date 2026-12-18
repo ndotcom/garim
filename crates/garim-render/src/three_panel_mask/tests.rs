@@ -557,11 +557,12 @@ fn the_centre_top_edge_is_two_millimetres_below_the_first_shapes() {
 const UPPER_CENTRE_COLUMN: [usize; 8] = [160, 180, 200, 220, 240, 260, 280, 300];
 
 /// The length of the upper panel's centre column ([`UPPER_CENTRE_COLUMN`])
-/// as a polyline: 4.211 cm on the mesh before the seat was raised, 4.210
-/// on the committed one; asserted as 4.21 within 0.02 cm. The maintainer
-/// asked for the mask to sit higher, not to be longer ("늘어나지 않았으면
-/// 좋겠는데", 2026-12-18): this guards that. The column leans 57.3 degrees
-/// to the view axis (64.2 before), which follows from the seat.
+/// as a polyline: 4.210 cm; with the seat 0.97 cm lower and the pattern
+/// 5.0 high the same column measures 4.211. Asserted as 4.21 within 0.02
+/// cm. The maintainer asked for the mask to sit higher, not to be longer
+/// ("늘어나지 않았으면 좋겠는데", 2026-12-18): this guards that. The column
+/// leans 57.3 degrees to the view axis (64.2 with the seat 0.97 cm lower),
+/// which follows from the seat.
 #[test]
 fn the_upper_panel_is_as_long_as_it_was() {
     let length: f32 = UPPER_CENTRE_COLUMN
