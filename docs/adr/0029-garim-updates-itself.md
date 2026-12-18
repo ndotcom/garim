@@ -1696,6 +1696,50 @@ pressed install only.
   deadline, 5 seconds, until the rehearsal row that R6 names (the
   measured first launch of a new notarised bundle) decides it.
 
+### Amendment, 2026-12-18: the pressed install as built (slice G9d, #837)
+
+What the second and third amendments of 2026-12-17 decided is built on
+the integration branch. Recorded here as built, with what the reviews
+found:
+
+- **One press.** A press of 지금 설치 fetches and then installs while,
+  at the download's end, the window is visible, focused and on the
+  Version screen and no wake came since the press; otherwise the file
+  rests at Ready and a further press installs it. From the seal on, an
+  install that followed a download is a pressed install like any other.
+- **A fresh read.** The install begins only on a read of the extension's
+  state submitted after the press and answered (`refresh()`'s ticket,
+  #832; within 11 s, the driver's `FRESH_READ_WITHIN`). Three stricter
+  readings stand: nothing begins while the latest read is `Failed`;
+  "nothing read" beside an extension shown on begins nothing; a
+  quitting window close while sealed is a quit first. It waits once for
+  a set-up request to end and once for a loop to end, each bounded: at
+  most 38 s of "installing" before it begins.
+- **What it runs and writes.** Three spawned tools with an empty
+  environment (`/usr/bin/ditto`, `/usr/bin/xattr`, `/usr/bin/plutil`);
+  the signature check is made inside the process. `new/`, `old/` and
+  `refused/` under the update directory, two renames, the rename back
+  with the failed bundle moved to `refused/`, as `privacy-invariants.md`
+  now says.
+- **Limits, stated.** (1) When the swap failed and the old bundle could
+  not be put back, a last window stands with no time limit: reader
+  starts stay blocked and the tray is gone until the user closes it; a
+  logout or a system Quit that arrives as a close request there is
+  cancelled like any close, so it waits for the user. An app that opens
+  Garim Camera meanwhile gets the extension's "not running" frame.
+  (2) A test-only hook (`told_unseal`) is compiled into the product, as
+  two earlier ones are: the repository's source scan refuses
+  `#[cfg(test)]` on a field; nothing in product code sets it.
+- **Reviews.** The design: five red teams. The implementation: one
+  blocker (a pending press after an earlier failed attempt showed the
+  earlier version as "installing" for up to 38 s: a leftover record),
+  fixed and read again; a mutation round of 48 faults (40 caught, one
+  after a helper was strengthened, six given new tests, one not
+  observable). CI found five tests that read the driver's bound from
+  the host, which is zero off macOS; the bound became a value of the
+  install's seam and the zero case is pinned on every system. The
+  privacy reviewer: no blocker.
+
 ## Pros and Cons of the Options
 
 ### 1. Check and tell only (A)

@@ -122,6 +122,27 @@ and its draft is removed only on the maintainer's word (item 5 there).
    drafts of 0.0.4 and 0.0.5 still exist; 0.0.5's stays until the
    maintainer has tried it on their other Mac, and a draft is removed
    only on the maintainer's word.
+   What a person looks at on the real screen in the update rehearsal,
+   for the pressed update (slices G9b2 and G9d; none of it can be seen
+   by a test):
+   - a press of 지금 설치 with the Version screen kept in front: the
+     download's progress, then "installing" (at most 38 seconds before
+     the install begins: the fresh read of the extension, one wait for a
+     set-up request, one for a loop that ends within 2 seconds), then
+     the new version's window in front, the camera working, the
+     settings kept;
+   - the same press, the user leaving the Version screen before the
+     download ends: the file rests at Ready, nothing is installed, and
+     a second press installs it;
+   - during "installing", each of these stops it and leaves the old
+     version running: another app opening Garim Camera, a change of
+     screen, the lid closed and opened, Quit;
+   - a logout or a system Quit while the last window is up (no usable
+     Garim at the installed path) is held until the user closes that
+     window: looked at only if that state can be produced safely on the
+     rehearsal Mac; otherwise said as not looked at;
+   - five strings of the Version screen are drafts and are read on the
+     real screen then.
 6. The first release is 0.1.0. A tag is public and is never moved.
 
 ## What the maintainer sets on GitHub (no agent enters a secret)

@@ -332,11 +332,45 @@ that weakens one needs an ADR and explicit user approval.
   repeated by itself; it ends after 20 minutes in all, and a read that
   stalls ends after 60 seconds (that bound does not cover the name
   lookup and the connection, which only the 20 minutes bound). Nothing
-  is fetched without a press, and the updater installs nothing; each
-  changes only in the pull request that builds it, with this sentence
+  is fetched or installed without a press; that changes only in the
+  pull request that builds the unattended install, with this sentence
   shown to the maintainer again (ADR-0029, section 11, and its second
   amendment of 2026-12-17; entered by the coordinator on 2026-12-17
-  for slice G9b2; wording to be reviewed by them). (The earlier sentence
+  for slice G9b2; wording to be reviewed by them).
+  The pressed install (macOS only; ADR-0029's amendments of 2026-12-12
+  and 2026-12-17 and of 2026-12-18; entered by the coordinator on
+  2026-12-18 for slice G9d; wording to be reviewed by the maintainer):
+  it begins only on the user's press of 지금 설치 on a ready file, or
+  at the end of a pressed download while the window is visible and
+  focused on the Version screen and no wake came since the press; and
+  only on a read of the camera extension's state that was asked after
+  the press and answered. Garim does it itself, with no helper and no
+  password prompt: it writes any pending settings once and then writes
+  no setting more, blocks reader starts and runs no loop; under the
+  update directory it unpacks the verified file into `new/Garim.app`
+  with `/usr/bin/ditto`, removes and proves absent the quarantine mark
+  with `/usr/bin/xattr` and reads four keys with `/usr/bin/plutil`
+  (each run with no environment variable at all), and checks the
+  unpacked bundle's signature inside its own process, without going
+  online; it renames `/Applications/Garim.app` to `old/Garim.app` and
+  `new/Garim.app` to `/Applications/Garim.app`; when something fails
+  after the first rename, the bundle at the installed path is moved to
+  `refused/` and the old one renamed back; it removes the update file,
+  and `new/` when an install stops early; then it releases its
+  one-instance lock, starts `/Applications/Garim.app` through Launch
+  Services and exits. It fetches nothing beyond the earlier download,
+  opens no connection, and logs fixed words only: never a tool's
+  output, a path under the home folder or the team identifier. Before
+  the hand-over to the new version it is ended by a counted reader of
+  Garim Camera, by the user leaving the Version screen or opening the
+  window, by a wake and by a quit; after the hand-over nothing ends it
+  and nothing is rolled back. One state has no time limit: when the
+  swap failed and the old version could not be put back, no usable
+  Garim is at the installed path; Garim then shows a last window
+  saying so and exits when the user closes it; until then reader
+  starts stay blocked and the tray is gone, and an app that opens
+  Garim Camera gets the extension's own "Garim is not running" frame,
+  never a camera frame (no loop exists). (The earlier sentence
   that such an updater must first stop trusting the CI-held key was
   removed on the maintainer's word of 2026-12-11: ADR-0029, item 5.)
   Outside the

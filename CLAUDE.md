@@ -56,8 +56,11 @@ open (the preview), and sleeps afterwards.
    exists, unless the user turns that off in Settings; on Windows and
    Linux only when the user presses the button (ADR-0029). On macOS a
    press of 지금 설치 fetches the one update file that a verified
-   release file names; nothing is fetched without that press, and
-   nothing is installed. Release metadata is signature-verified
+   release file names and then installs it: Garim itself replaces
+   `/Applications/Garim.app` with the verified new version, with no
+   helper and no password prompt. Nothing is fetched or installed
+   without that press; a further press is needed only when the first
+   could not go on. Release metadata is signature-verified
    (minisign) before use. Telemetry does not exist.
    One more connection, outside the app: the Windows setup program may
    fetch Microsoft's C++ runtime from Microsoft when it is missing and
