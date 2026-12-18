@@ -27446,6 +27446,19 @@ fn a_press_begins_nothing_while_the_extension_is_off_or_unknown() {
     }
 }
 
+/// A press whose own read came back failed is dropped by the read itself,
+/// before `begin` is asked: its log line names the failed read.
+#[test]
+fn a_press_whose_read_failed_is_dropped_by_the_read_before_begin_is_asked() {
+    let mut rig = install_rig("press-read-failed-word");
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Failed);
+    let text = traced(|| rig.at(100));
+    assert!(rig.app.installing.pending.is_none());
+    assert!(text.contains("why=\"read-failed\""), "{text}");
+    assert!(!text.contains("why=\"extension\""), "{text}");
+}
+
 /// The driver's latest read is what counts: a failed one before the press
 /// does not stop the press's own answered read.
 #[test]
@@ -27981,6 +27994,25 @@ fn after_the_hand_over_no_reopen_acts() {
     assert!(!sent.contains(&ViewportCommand::Visible(true)));
 }
 
+/// After the hand-over the tray's Open, Settings and Help show nothing:
+/// no input of the window exists while the swap runs.
+#[test]
+fn after_the_hand_over_the_trays_open_settings_and_help_show_nothing() {
+    let mut rig = sealed_on_version("tray-after-hand-over");
+    let record = tray_on(&mut rig.app);
+    rig.app.installing.handed_over = true;
+    rig.app.hidden = true;
+    let sent = rig.acting(300, |app, ctx, now| {
+        for event in [TrayEvent::Open, TrayEvent::Settings, TrayEvent::Help] {
+            record.borrow_mut().queued.push(event);
+        }
+        app.drain_tray(ctx, now);
+    });
+    assert!(rig.app.hidden);
+    assert_eq!(rig.app.screen, Screen::Version);
+    assert!(!sent.contains(&ViewportCommand::Visible(true)));
+}
+
 /// The tray's Quit before the hand-over postpones the install, then the
 /// ordinary quit runs; after it, the quit is only recorded for the machine
 /// and no viewport is closed.
@@ -28353,7 +28385,12 @@ fn rests_at_ready(
 ) {
     let mut rig = hand_on_rig(name);
     set_up(&mut rig);
+    // A hand-on begun and dropped in the same pass would still have
+    // cleared the reader end; with the count unknown nothing else does.
+    readers_at(ReaderCount::Unknown, None);
+    rig.app.installing.held = true;
     verdict_at(&mut rig, 100, visible, focused);
+    assert!(rig.app.installing.held, "{name}: no hand-on was begun");
     assert!(rig.app.installing.pending.is_none(), "{name}");
     assert!(
         !rig.app.installing.pressed_download,
@@ -28431,6 +28468,22 @@ fn a_wake_seen_in_the_verdicts_own_pass_withholds() {
         Some(true),
         Some(true),
     );
+}
+
+/// A wake in the verdict's own pass withholds the hand-on before it is
+/// decided: no read of the extension is asked for it, and the remembered
+/// reader end stays.
+#[test]
+fn a_wake_seen_in_the_verdicts_own_pass_asks_no_read_and_keeps_the_reader_end() {
+    let mut rig = hand_on_rig("wake-no-read");
+    // Unknown, so that only a hand-on could clear the reader end.
+    readers_at(ReaderCount::Unknown, None);
+    rig.app.installing.held = true;
+    let before = rig.driver.refreshes();
+    rig.app.woke_now = true;
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    assert_eq!(rig.driver.refreshes(), before, "no read is asked");
+    assert!(rig.app.installing.held, "the reader end stays");
 }
 
 #[test]
@@ -28753,6 +28806,32 @@ fn a_pending_press_after_an_earlier_attempt_shows_the_ready_files_version() {
     );
 }
 
+/// A hand-on that pends while an earlier attempt still drains (its file
+/// record kept for the drain's report) is about the ready file: the
+/// version shown is the ready one, not the drained attempt's.
+#[test]
+fn a_hand_on_pending_during_an_earlier_drain_shows_the_ready_files_version() {
+    let mut rig = sealed_rig("pending-during-drain", install_held, vec![]);
+    to_prepare(&mut rig);
+    rig.app.woke_now = true;
+    rig.at(5400);
+    assert!(!rig.app.installing.sealed);
+    assert!(rig.app.installing.job.is_some(), "the prepare drains");
+    let drained = rig.app.installing.zip.as_ref().map(|zip| zip.version);
+    assert_eq!(drained, Some(version_of("0.2.0")));
+    rig.script.find(signed_find("0.3.0"));
+    let file = crate::updater::update_file(&signed_find("0.3.0")).expect("a file");
+    let path = rig.dir.join(&file.name);
+    rig.app.download = Download::Ready { file, path };
+    let now = rig.instant(5450);
+    rig.app.begin_pending(true, now);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Installing(version_of("0.3.0"))
+    );
+    run_held_install();
+}
+
 /// v1 failed and shown; v2 pressed, sealed and left: while the machine
 /// drains, `Installing` stands, never a button a press would meet `Busy` on.
 #[test]
@@ -28844,6 +28923,42 @@ fn held_is_cleared_by_a_known_zero_a_failure_and_the_files_end() {
     assert!(!rig.app.installing.held, "a known zero clears it");
 }
 
+/// The seal writes a choice still owed before the writers are sealed: a
+/// choice made before the install is not lost to it.
+#[test]
+fn the_seal_writes_an_owed_choice_before_it_seals_the_writers() {
+    let scratch = Scratch::new("seal-flush");
+    let path = scratch.file();
+    let mut rig = install_rig("seal-flush");
+    rig.app.saved.path = Some(path.clone());
+    let choice = styled(CoverStyle::Emoji);
+    rig.app.choose(choice, rig.instant(50));
+    rig.acting(100, |app, ctx, _| {
+        let mut parts = AppParts {
+            app,
+            ctx: Some(ctx),
+        };
+        parts.seal(true);
+    });
+    assert!(rig.app.saved.sealed);
+    assert_eq!(written(&path), Some(choice));
+}
+
+/// A failing end that comes when no file record is left has no version to
+/// name: the failure already shown stays rather than being wiped.
+#[test]
+fn a_failing_end_with_no_file_record_keeps_the_remembered_failure() {
+    let mut rig = install_rig("failure-no-record");
+    readers_at(ReaderCount::Unknown, None);
+    let remembered = (InstallRetry::Again, version_of("0.2.0"));
+    rig.app.installing.failed = Some(remembered);
+    rig.app.installing.zip = None;
+    let put_back = crate::updater::Ended::PutBack(crate::platform::PutBackFor::SecondRename);
+    let now = rig.instant(100);
+    rig.app.after_end(&put_back, now);
+    assert_eq!(rig.app.installing.failed, Some(remembered));
+}
+
 /// A discard that cannot be started after the unseal leaves only a held
 /// answer: the machine is still stepped and its report is shown.
 #[test]
@@ -28881,6 +28996,32 @@ fn the_unread_place_is_logged_once_per_press() {
     let start = source.find("fn snapshot(").expect("the snapshot");
     let end = start + source[start..].find("\n    }\n").expect("its end");
     assert!(!source[start..end].contains("tracing::"));
+}
+
+/// While the machine only drains (unsealed, a discard still out) leaving
+/// 버전 stops nothing, so the sentence that says it would is not shown.
+#[test]
+fn a_drain_alone_does_not_say_that_leaving_stops_the_installation() {
+    let unmoved = crate::platform::Unmoved::Place;
+    let swap = Outcome::Swapped(crate::platform::Swapped::NothingMoved(unmoved));
+    let (mut rig, _) = swapping_rig("drain-no-leaving", install_inline, swap.clone());
+    rig.app.install_seam.spawn = install_held;
+    rig.app.install_seam.run = Arc::new(move |job, _, _, _| match job {
+        Job::Discard => Outcome::Discarded(true),
+        _ => swap.clone(),
+    });
+    rig.at(5500);
+    assert!(rig.app.installing.job.is_some(), "the discard drains");
+    assert!(!rig.app.installing.sealed && !rig.app.installing.handed_over);
+    assert!(!rig.app.installing.leaving_stops());
+    // Set directly: a change of screen is a demand of its own.
+    rig.app.screen = Screen::Version;
+    assert!(
+        rig.app.update_look().is_some(),
+        "the version screen is drawn"
+    );
+    assert!(!leaving(&mut rig.app));
+    run_held_install();
 }
 
 /// After a swap that moved nothing the machine drains its discard: a newer

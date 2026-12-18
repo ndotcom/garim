@@ -699,7 +699,12 @@ impl App {
             AfterEnd::Held => self.installing.held = true,
             AfterEnd::Failed(retry) => {
                 self.installing.held = false;
-                self.installing.failed = version.map(|version| (retry, version));
+                // With no file record there is no version to name: the
+                // failure already shown stays rather than being wiped.
+                match version {
+                    Some(version) => self.installing.failed = Some((retry, version)),
+                    None => tracing::error!("update install: a failing end had no file record"),
+                }
                 if retry == InstallRetry::ByHand {
                     self.bar_ready_file();
                 }
