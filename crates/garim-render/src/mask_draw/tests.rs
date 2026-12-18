@@ -1999,7 +1999,7 @@ fn cords_take_no_pixel_from_the_mask(poses: &[FacePose], at_least: &[usize]) -> 
     counted
 }
 
-// The guards of the three tests below: per pose, half the pixels outside
+// The guards of the tests below: per pose, half the pixels outside
 // the raster at which a cord was drawn, as measured on 2026-12-13 (near:
 // 520, 815, 683, 680, 815, 214, 1004; close: 1854, 4317, 1541, 1542, 4318,
 // 79, 2998; fold: 1259).
@@ -2007,24 +2007,72 @@ const NEAR_CORD_PIXELS: [usize; 7] = [260, 407, 341, 340, 407, 107, 502];
 const CLOSE_CORD_PIXELS: [usize; 7] = [927, 2158, 770, 771, 2159, 39, 1499];
 const FOLD_CORD_PIXELS: [usize; 1] = [629];
 
+/// `cords_take_no_pixel_from_the_mask` at `fourteen_poses()[k]` alone, with
+/// its guard `floor`. The near poses and the close yaw 40 and pitches are
+/// one test each, so that a failing pose is named by its test and each stays
+/// a few seconds in a debug build.
+fn cords_take_no_pixel_from_the_mask_at(k: usize, floor: usize) {
+    cords_take_no_pixel_from_the_mask(&fourteen_poses()[k..=k], &[floor]);
+}
+
 #[test]
-fn the_cords_take_no_pixel_from_the_mask_at_the_near_poses() {
-    // The first seven of `fourteen_poses` (36.5 cm).
-    cords_take_no_pixel_from_the_mask(&fourteen_poses()[..7], &NEAR_CORD_PIXELS);
+fn the_cords_take_no_pixel_from_the_mask_at_the_near_frontal_pose() {
+    // `fourteen_poses` 0 to 6 are the near poses (36.5 cm).
+    cords_take_no_pixel_from_the_mask_at(0, NEAR_CORD_PIXELS[0]);
+}
+
+#[test]
+fn the_cords_take_no_pixel_from_the_mask_at_the_near_yaw_minus_40() {
+    cords_take_no_pixel_from_the_mask_at(1, NEAR_CORD_PIXELS[1]);
+}
+
+#[test]
+fn the_cords_take_no_pixel_from_the_mask_at_the_near_yaw_minus_20() {
+    cords_take_no_pixel_from_the_mask_at(2, NEAR_CORD_PIXELS[2]);
+}
+
+#[test]
+fn the_cords_take_no_pixel_from_the_mask_at_the_near_yaw_20() {
+    cords_take_no_pixel_from_the_mask_at(3, NEAR_CORD_PIXELS[3]);
+}
+
+#[test]
+fn the_cords_take_no_pixel_from_the_mask_at_the_near_yaw_40() {
+    cords_take_no_pixel_from_the_mask_at(4, NEAR_CORD_PIXELS[4]);
+}
+
+#[test]
+fn the_cords_take_no_pixel_from_the_mask_at_the_near_pitch_minus_20() {
+    cords_take_no_pixel_from_the_mask_at(5, NEAR_CORD_PIXELS[5]);
+}
+
+#[test]
+fn the_cords_take_no_pixel_from_the_mask_at_the_near_pitch_20() {
+    cords_take_no_pixel_from_the_mask_at(6, NEAR_CORD_PIXELS[6]);
 }
 
 #[test]
 fn the_cords_take_no_pixel_from_the_mask_at_the_close_frontal_and_three_yaws() {
-    // `fourteen_poses` 7 to 10 (16 cm): frontal, yaw -40, -20 and 20. The
-    // close poses are split in two so that each test stays near 10 s in a
-    // debug build (two shaded 720p draws per pose).
+    // `fourteen_poses` 7 to 10 (16 cm): frontal, yaw -40, -20 and 20, one
+    // test of about 13 s in a debug build (two shaded 720p draws per pose);
+    // the other three close poses are one test each.
     cords_take_no_pixel_from_the_mask(&fourteen_poses()[7..11], &CLOSE_CORD_PIXELS[..4]);
 }
 
 #[test]
-fn the_cords_take_no_pixel_from_the_mask_at_the_close_yaw_40_and_pitches() {
-    // `fourteen_poses` 11 to 13 (16 cm): yaw 40, pitch -20 and 20.
-    cords_take_no_pixel_from_the_mask(&fourteen_poses()[11..], &CLOSE_CORD_PIXELS[4..]);
+fn the_cords_take_no_pixel_from_the_mask_at_the_close_yaw_40() {
+    // `fourteen_poses` 11 to 13 are the close yaw 40, pitch -20 and 20.
+    cords_take_no_pixel_from_the_mask_at(11, CLOSE_CORD_PIXELS[4]);
+}
+
+#[test]
+fn the_cords_take_no_pixel_from_the_mask_at_the_close_pitch_minus_20() {
+    cords_take_no_pixel_from_the_mask_at(12, CLOSE_CORD_PIXELS[5]);
+}
+
+#[test]
+fn the_cords_take_no_pixel_from_the_mask_at_the_close_pitch_20() {
+    cords_take_no_pixel_from_the_mask_at(13, CLOSE_CORD_PIXELS[6]);
 }
 
 #[test]
