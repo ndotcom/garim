@@ -235,6 +235,11 @@ fn closed_after_three_retries(harness: &mut Harness, background: BackgroundEffec
     harness.segmenter.wait_frame(5);
     let mut running_after_a_failure = false;
     for n in 6..46 {
+        // Read before frame `n` is stepped: call 5 is taken only after a
+        // frame read the first failure, so it then was a frame before `n`,
+        // and frame `n`'s status, written after the frame is sent, cannot be
+        // older than that frame's.
+        let failure_read = harness.segmenter.calls() >= 5;
         let sent = step(harness, n);
         assert!(!is_neutral(&sent), "{background:?} {n}");
         let (state, calls) = (harness.status_now().background, harness.segmenter.calls());
@@ -247,7 +252,7 @@ fn closed_after_three_retries(harness: &mut Harness, background: BackgroundEffec
             return n + 1;
         }
         assert_eq!(state, BackgroundState::Running, "{background:?} {n}");
-        running_after_a_failure |= calls >= 5;
+        running_after_a_failure |= failure_read;
     }
     panic!("the background never read cannot run");
 }
@@ -1025,7 +1030,11 @@ fn not_answering_then_waiting(harness: &mut Harness, mut n: u32, background: Bac
         drawn_and_covered(harness, n, &sent, background);
     }
     // A frame's status is written after the frame is sent: until frame
-    // `n`'s is, the flag can still read as the frame before set it.
+    // `n`'s is, the flag, the output thread's, can still read as the frame
+    // before set it. The `NotAnswering` read below is the inference
+    // thread's and needs no wait: the hung run stays hung until it is
+    // released after the asserts, so that frame and the one before it both
+    // read `NotAnswering`.
     harness.wait_status(|status| status.background_waiting);
     let status = harness.status_now();
     assert_eq!(
@@ -1449,8 +1458,11 @@ fn check_frame(harness: &mut Harness, n: u32, check: u32) -> Sent {
     for n in n..check {
         step_at(harness, n, u64::from(n) * 200);
     }
-    // A frame's status is written after the frame is sent: until frame
-    // `check - 1`'s is, it can still read the frame before.
+    // A frame's status is written after the frame is sent, so the read can
+    // be the frame before's: a value from before the first answer would
+    // read `Starting` and fail the assertion wrongly, and this waits that
+    // out. A stale `Running` passes at once, which is equal here: nothing
+    // in this scenario leaves `Running`.
     harness.wait_status(|status| status.background == BackgroundState::Running);
     let state = harness.status_now().background;
     assert_eq!(state, BackgroundState::Running, "before the check");
@@ -1871,8 +1883,11 @@ fn a_preparation_that_never_returns_keeps_landscape_and_later_loops_do_not_ask()
             first.preparation.wait_held(1);
         }
     }
-    // A frame's status is written after the frame is sent: until frame
-    // 30's is, it can still read frame 29's.
+    // A frame's status is written after the frame is sent, so the read can
+    // be frame 29's: a value from before the first answer would read
+    // `Starting` and fail the assertion wrongly, and this waits that out. A
+    // stale `Running` passes at once, which is equal here: nothing in this
+    // scenario leaves `Running`.
     first.wait_status(|status| status.background == BackgroundState::Running);
     let status = first.status_now();
     assert_eq!(status.background, BackgroundState::Running);
