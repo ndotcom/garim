@@ -27543,16 +27543,21 @@ fn a_reader_seen_during_the_setup_wait_ends_it_held() {
     assert!(rig.app.installing.held);
 }
 
-/// No driver: nothing can be read, so no press is kept: the library is
-/// asked once in that pass and refuses.
+/// No driver: nothing can be read, so no ticket is asked and no press is
+/// kept. The press is tried once in that pass; with the no-driver facts
+/// (`DriverFacts::NOT_APPLICABLE`: the extension is not known ON)
+/// `try_begin`'s extension line drops it before the library is asked, so
+/// nothing is sealed and the machine gets no attempt.
 #[test]
-fn a_press_with_no_driver_asks_the_library_once_and_keeps_nothing_pending() {
+fn a_press_with_no_driver_begins_nothing_and_keeps_nothing_pending() {
     let mut rig = install_rig("no-driver");
     rig.app.driver = DriverSetupSeam::not_applicable();
+    rig.app.driver_now = DriverFacts::NOT_APPLICABLE;
     let before = rig.driver.refreshes();
     rig.app.begin_pending(false, rig.instant(10));
     assert!(rig.app.installing.pending.is_none());
     assert!(!rig.app.installing.sealed);
+    assert!(rig.app.installing.zip.is_none(), "no attempt was made");
     assert_eq!(rig.driver.refreshes(), before);
 }
 
@@ -27884,7 +27889,13 @@ fn sealed_on_version(name: &str) -> DownloadRig {
 fn a_demand_steps_the_machine_at_once_and_then_the_screen_changes() {
     let mut rig = sealed_on_version("demand-screen");
     let ctx = rig.ctx.clone();
+    let at_unseal = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&at_unseal);
+    rig.app.installing.told_unseal = Some(Box::new(move |screen| {
+        recorded.borrow_mut().push(screen);
+    }));
     rig.app.set_screen(&ctx, Screen::Settings);
+    assert_eq!(*at_unseal.borrow(), [Screen::Version], "unsealed on 버전");
     assert!(!rig.app.installing.sealed);
     assert!(!rig.app.saved.sealed);
     assert_eq!(rig.app.screen, Screen::Settings);
@@ -28038,6 +28049,81 @@ fn on_exit_waits_for_the_swap_and_steps_with_the_quit() {
         .as_ref()
         .is_some_and(Install::holds_exit);
     assert!(!holds);
+    assert_eq!(*launches.lock().expect("the count"), 0);
+}
+
+/// A rig whose swap job was handed over at 5450 ms, started by `spawn` and
+/// answered by `swap`; its launches are counted, and the lock's release
+/// succeeds.
+fn swapping_rig(name: &str, spawn: Spawn, swap: Outcome) -> (DownloadRig, Arc<Mutex<u32>>) {
+    let ready = Outcome::Prepared(crate::updater::Prepared::Ready);
+    let mut rig = sealed_rig(name, install_inline, vec![ready]);
+    to_prepare(&mut rig);
+    rig.at(5400);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5450)));
+    rig.app.install_seam.spawn = spawn;
+    rig.app.install_seam.run = Arc::new(move |job, _, _, _| match job {
+        Job::Swap(_) => swap.clone(),
+        _ => Outcome::NotStarted,
+    });
+    let launches = Arc::new(Mutex::new(0));
+    let counted = Arc::clone(&launches);
+    rig.app.install_seam.launch = Box::new(move |_, _, done| {
+        *counted.lock().expect("the count") += 1;
+        done(Launch::Launched);
+    });
+    rig.app.restart_seam.release = Box::new(|| true);
+    rig.at(5450);
+    assert!(rig.app.installing.handed_over, "the swap is handed over");
+    (rig, launches)
+}
+
+fn holds_exit(app: &App) -> bool {
+    app.installing
+        .machine
+        .as_ref()
+        .is_some_and(Install::holds_exit)
+}
+
+/// The swap's worker ends with no answer during the exit: the step answers
+/// `Panicked`, what is at the path is unknown, the last window is recorded
+/// but nothing is shown, the loop ends and nothing is launched.
+#[test]
+fn a_swap_worker_gone_without_an_answer_at_exit_ends_the_wait_and_shows_nothing() {
+    let swap = Outcome::Swapped(crate::platform::Swapped::Done { touched: true });
+    let (mut rig, launches) = swapping_rig("exit-dropped", install_dropped, swap);
+    eframe::App::on_exit(&mut rig.app, None);
+    assert!(!holds_exit(&rig.app));
+    assert_eq!(rig.app.installing.last_window, Some(AtPath::Unknown));
+    assert!(rig.app.hidden, "nothing is shown");
+    assert_eq!(*launches.lock().expect("the count"), 0);
+}
+
+/// A swap that could not be started leaves its answer held: the exit path
+/// steps it with no receive on an absent job, and the wait ends.
+#[test]
+fn a_swap_not_started_at_exit_is_stepped_with_no_receive() {
+    let swap = Outcome::Swapped(crate::platform::Swapped::Done { touched: true });
+    let (mut rig, launches) = swapping_rig("exit-not-started", install_no_thread, swap);
+    assert_eq!(rig.app.installing.held_answer, Some(Outcome::NotStarted));
+    assert!(rig.app.installing.job.is_none());
+    eframe::App::on_exit(&mut rig.app, None);
+    assert!(!holds_exit(&rig.app));
+    assert_eq!(*launches.lock().expect("the count"), 0);
+}
+
+/// The exit path has no window context: it steps the machine to the
+/// swap's end, and the last window it would show is recorded only.
+#[test]
+fn the_exit_path_steps_without_a_window_context() {
+    let at_path = crate::platform::AtPath::Nothing;
+    let swap = Outcome::Swapped(crate::platform::Swapped::NoAppInPlace { at_path });
+    let (mut rig, launches) = swapping_rig("exit-no-context", install_thread, swap);
+    eframe::App::on_exit(&mut rig.app, None);
+    assert!(!holds_exit(&rig.app));
+    assert_eq!(rig.app.installing.last_window, Some(at_path));
+    assert!(rig.app.hidden, "nothing is shown");
+    assert!(rig.app.tray.is_none());
     assert_eq!(*launches.lock().expect("the count"), 0);
 }
 
@@ -28521,24 +28607,37 @@ fn drawn_text(tree: &Tree, app: &App, id: &str) -> bool {
 
 #[test]
 fn the_last_window_is_drawn_instead_of_any_screen_and_its_close_exits() {
-    let (ctx, mut app, tree) = last_window_app(AtPath::Nothing);
-    assert!(drawn_text(&tree, &app, "about-last-title"));
-    assert!(!shows_main(&app, &tree), "no screen is drawn");
+    let at_path = AtPath::Nothing;
+    let swap = Outcome::Swapped(crate::platform::Swapped::NoAppInPlace { at_path });
+    let (mut rig, _) = swapping_rig("last-window", install_inline, swap);
+    rig.at(5500);
+    assert_eq!(rig.app.installing.last_window, Some(at_path));
+    let tree = pass_of(&rig.ctx, &mut rig.app);
+    assert!(drawn_text(&tree, &rig.app, "about-last-title"));
+    assert!(!shows_main(&rig.app, &tree), "no screen is drawn");
     assert!(
-        drawn_text(&tree, &app, "about-update-releases"),
+        drawn_text(&tree, &rig.app, "about-update-releases"),
         "the releases row"
     );
-    let sent = ctx
-        .run_logic(&input(Some(true), true, Vec::new()), |ctx| {
-            app.on_logic(ctx, Instant::now())
-        })
-        .viewport_commands
-        .get(&ViewportId::ROOT)
-        .cloned()
-        .unwrap_or_default();
-    assert!(app.installing.last_window_closed);
-    assert!(sent.contains(&ViewportCommand::CancelClose));
-    assert!(!app.quitting, "the machine exits, not the close");
+    let commands_of = |rig: &mut DownloadRig, ms: u64, close: bool| {
+        let at = rig.instant(ms);
+        let app = &mut rig.app;
+        rig.ctx
+            .run_logic(&input(Some(true), close, Vec::new()), |ctx| {
+                app.on_logic(ctx, at)
+            })
+            .viewport_commands
+            .get(&ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let closed = commands_of(&mut rig, 5600, true);
+    assert!(rig.app.installing.last_window_closed);
+    assert!(closed.contains(&ViewportCommand::CancelClose));
+    assert!(!rig.app.quitting, "the machine exits, not the close");
+    let exited = commands_of(&mut rig, 5700, false);
+    assert!(rig.app.installing.exiting && rig.app.quitting);
+    assert!(exited.contains(&ViewportCommand::Close));
 }
 
 #[test]
@@ -28610,4 +28709,209 @@ fn closing_the_last_window_is_seen_by_the_machine_before_anything_quits() {
         .cloned()
         .unwrap_or_default();
     assert!(!sent.contains(&ViewportCommand::CancelClose));
+}
+
+// ---- the red team's cases ----
+
+/// A rig whose attempt on 0.2.0 failed at its unreadable zip (tried 0.2.0,
+/// "again"), and whose newer 0.3.0 file is then ready and shown `Ready`.
+fn after_a_failed_attempt(name: &str) -> DownloadRig {
+    let unreadable = Outcome::Prepared(crate::updater::Prepared::Unreadable);
+    let mut rig = sealed_rig(name, install_inline, vec![unreadable]);
+    to_prepare(&mut rig);
+    rig.at(5400);
+    let old = version_of("0.2.0");
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Failed(InstallRetry::Again, old)
+    );
+    rig.script.find(signed_find("0.3.0"));
+    let file = crate::updater::update_file(&signed_find("0.3.0")).expect("a file");
+    let path = rig.dir.join(&file.name);
+    rig.app.download = Download::Ready { file, path };
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5500)));
+    rig.at(5500);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.3.0"))
+    );
+    rig
+}
+
+#[test]
+fn a_pending_press_after_an_earlier_attempt_shows_the_ready_files_version() {
+    let mut rig = after_a_failed_attempt("pending-after-failure");
+    rig.app.ask_install();
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Installing(version_of("0.3.0"))
+    );
+    rig.at(5600);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Installing(version_of("0.3.0"))
+    );
+}
+
+/// v1 failed and shown; v2 pressed, sealed and left: while the machine
+/// drains, `Installing` stands, never a button a press would meet `Busy` on.
+#[test]
+fn a_failure_of_an_earlier_version_does_not_open_a_later_drain() {
+    let mut rig = after_a_failed_attempt("later-drain");
+    queued_jobs(&mut rig.app, install_held, vec![]);
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5600)));
+    rig.at(5600);
+    assert!(rig.app.installing.sealed);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(10_700)));
+    rig.at(10_700);
+    assert!(rig.app.installing.job.is_some(), "the prepare job is out");
+    rig.app.woke_now = true;
+    rig.at(10_750);
+    assert!(!rig.app.installing.sealed);
+    let shown = rig.app.install_shown;
+    assert_eq!(shown, InstallShown::Installing(version_of("0.3.0")));
+}
+
+/// A wait for a loop past its bound is dropped before `begin` is asked
+/// again, though the loop has just gone.
+#[test]
+fn a_loop_wait_past_its_bound_begins_nothing() {
+    let mut rig = loop_rig("loop-past-bound");
+    let bound = super::install::ask_again_bound(System::Macos);
+    let bound = u64::try_from(bound.as_millis()).expect("ms");
+    NO_LOOP.with(|no_loop| no_loop.set(true));
+    readers_at(ReaderCount::Known(0), Some(rig.instant(100 + bound + 1)));
+    rig.at(100 + bound + 1);
+    assert!(rig.app.installing.pending.is_none());
+    assert!(!rig.app.installing.sealed);
+}
+
+/// A wait for the set-up past its bound is dropped before a new read is
+/// asked, though the set-up has just come to rest.
+#[test]
+fn a_setup_wait_past_its_bound_takes_no_new_read() {
+    let mut rig = install_rig("setup-past-bound");
+    rig.driver.set_requests_at_rest(false);
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(100);
+    let bound = super::install::ask_again_bound(System::Macos);
+    let bound = u64::try_from(bound.as_millis()).expect("ms");
+    let asked = rig.driver.refreshes();
+    rig.driver.set_requests_at_rest(true);
+    rig.at(100 + bound + 1);
+    assert_eq!(rig.driver.refreshes(), asked, "no new read");
+    assert!(rig.app.installing.pending.is_none());
+}
+
+/// The remembered reader end is cleared by a known zero, by a failure and
+/// by the ready file's end; an unknown count keeps it.
+#[test]
+fn held_is_cleared_by_a_known_zero_a_failure_and_the_files_end() {
+    // In a pass a known zero clears the bit before any end is read (and
+    // while sealed only a known zero lets the install go on), so a
+    // failure's own clearing is seen at the end's application, with the
+    // count unknown.
+    let mut rig = install_rig("held-failure");
+    readers_at(ReaderCount::Unknown, None);
+    rig.app.installing.held = true;
+    let put_back = crate::updater::Ended::PutBack(crate::platform::PutBackFor::SecondRename);
+    let now = rig.instant(100);
+    rig.app.after_end(&put_back, now);
+    assert!(!rig.app.installing.held, "a failure clears it");
+
+    let mut rig = install_rig("held-file-end");
+    rig.app.installing.held = true;
+    let path = match &rig.app.download {
+        Download::Ready { path, .. } => path.clone(),
+        _ => panic!("a ready file"),
+    };
+    rig.acting(100, |app, ctx, _| {
+        let mut parts = AppParts {
+            app,
+            ctx: Some(ctx),
+        };
+        parts.remove_zip(&path);
+    });
+    assert!(!rig.app.installing.held, "the file's end clears it");
+
+    let mut rig = install_rig("held-zero");
+    rig.app.installing.held = true;
+    readers_at(ReaderCount::Known(0), Some(rig.instant(100)));
+    rig.at(100);
+    assert!(!rig.app.installing.held, "a known zero clears it");
+}
+
+/// A discard that cannot be started after the unseal leaves only a held
+/// answer: the machine is still stepped and its report is shown.
+#[test]
+fn a_discard_that_cannot_be_started_after_an_unseal_still_reaches_its_report() {
+    let ready = Outcome::Prepared(crate::updater::Prepared::Ready);
+    let mut rig = sealed_rig("discard-not-started", install_inline, vec![ready]);
+    to_prepare(&mut rig);
+    rig.at(5400);
+    rig.app.install_seam.spawn = install_no_thread;
+    rig.app.woke_now = true;
+    rig.at(5420);
+    assert!(!rig.app.installing.sealed);
+    assert_eq!(rig.app.installing.held_answer, Some(Outcome::NotStarted));
+    rig.at(5450);
+    let failed = InstallShown::Failed(InstallRetry::Again, version_of("0.2.0"));
+    assert_eq!(rig.app.install_shown, failed);
+}
+
+/// The unread place is logged once per press, where the press ends on it,
+/// and the conditions' snapshot logs nothing (it is built every step).
+#[test]
+fn the_unread_place_is_logged_once_per_press() {
+    let mut rig = install_rig("unread-place");
+    rig.app.place = PlaceRead::Unread;
+    let lines = crate::test_log::captured(|| {
+        rig.app.ask_install();
+        rig.driver.serve_refreshes(LastRead::Answered);
+        for ms in [100, 200, 300] {
+            rig.at(ms);
+        }
+    });
+    let count = lines.matches("the install place was not read").count();
+    assert_eq!(count, 1, "{lines}");
+    let source = include_str!("install.rs").replace("\r\n", "\n");
+    let start = source.find("fn snapshot(").expect("the snapshot");
+    let end = start + source[start..].find("\n    }\n").expect("its end");
+    assert!(!source[start..end].contains("tracing::"));
+}
+
+/// After a swap that moved nothing the machine drains its discard: a newer
+/// version made ready meanwhile shows the failure and no button (a press
+/// would meet `Busy`); once the drain ends, the newer version's state.
+#[test]
+fn a_newer_version_ready_while_the_drain_runs_shows_the_failure_and_no_button() {
+    let unmoved = crate::platform::Unmoved::Place;
+    let swap = Outcome::Swapped(crate::platform::Swapped::NothingMoved(unmoved));
+    let (mut rig, _) = swapping_rig("drain-newer", install_inline, swap.clone());
+    rig.app.install_seam.spawn = install_held;
+    rig.app.install_seam.run = Arc::new(move |job, _, _, _| match job {
+        Job::Discard => Outcome::Discarded(true),
+        _ => swap.clone(),
+    });
+    rig.at(5500);
+    let failed = InstallShown::Failed(InstallRetry::Again, version_of("0.2.0"));
+    assert_eq!(rig.app.install_shown, failed);
+    assert!(rig.app.installing.job.is_some(), "the discard drains");
+    rig.script.find(signed_find("0.3.0"));
+    let file = crate::updater::update_file(&signed_find("0.3.0")).expect("a file");
+    let path = rig.dir.join(&file.name);
+    rig.app.download = Download::Ready { file, path };
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5550)));
+    rig.at(5550);
+    assert_eq!(rig.app.install_shown, failed, "no button while it drains");
+    run_held_install();
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5600)));
+    rig.at(5600);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.3.0"))
+    );
 }

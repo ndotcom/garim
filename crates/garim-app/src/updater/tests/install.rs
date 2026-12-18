@@ -2579,11 +2579,12 @@ fn every_over() -> Vec<(InstallShown, OverFacts)> {
     for shown in table {
         for failed in failed {
             for tried in [None, Some(low), Some(high)] {
-                for (spent, held, count_known_zero) in flags() {
+                for (spent, held, count_known_zero, draining) in flags() {
                     for installing in [None, Some(high)] {
                         let facts = OverFacts {
                             failed,
                             spent,
+                            draining,
                             tried,
                             installing,
                             held,
@@ -2598,18 +2599,19 @@ fn every_over() -> Vec<(InstallShown, OverFacts)> {
     all
 }
 
-/// Every value of three flags.
-fn flags() -> Vec<(bool, bool, bool)> {
-    (0..8u8)
-        .map(|bits| (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0))
+/// Every value of four flags.
+fn flags() -> Vec<(bool, bool, bool, bool)> {
+    (0..16u8)
+        .map(|bits| (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0))
         .collect()
 }
 
-/// The design's five rules, asked top to bottom: a run-long failure; a
-/// press pending or an install current; a failure that stands for the
-/// tried version and below; the held bit over `Ready`; the table.
+/// The design's five rules, asked top to bottom: a failure while the run
+/// is spent or the machine still drains; a press pending or an install
+/// current; a failure that stands for the tried version and below; the
+/// held bit over `Ready`; the table.
 fn over_by_the_rules(table: InstallShown, facts: &OverFacts) -> InstallShown {
-    if let (Some((retry, version)), true) = (facts.failed, facts.spent) {
+    if let (Some((retry, version)), true) = (facts.failed, facts.spent || facts.draining) {
         return InstallShown::Failed(retry, version);
     }
     if let Some(version) = facts.installing {
@@ -2636,7 +2638,7 @@ fn over_by_the_rules(table: InstallShown, facts: &OverFacts) -> InstallShown {
 #[test]
 fn install_over_orders_spent_installing_tried_held_table() {
     let all = every_over();
-    assert_eq!(all.len(), 19 * 4 * 3 * 8 * 2);
+    assert_eq!(all.len(), 19 * 4 * 3 * 16 * 2);
     for (table, facts) in &all {
         assert_eq!(
             install_over(*table, facts),
@@ -2650,14 +2652,16 @@ fn install_over_orders_spent_installing_tried_held_table() {
 /// version the machine tried (so `tried` is set and at least its version),
 /// and a spent run always has its failure shown. A failure that was
 /// cleared by a later `begin` leaves `tried` set with no failure shown:
-/// that is reachable too, whatever the table then speaks of.
+/// that is reachable too, whatever the table then speaks of. A drain with
+/// no failure shown is shown as installing (the window's own rule).
 fn reachable(facts: &OverFacts) -> bool {
     let failed_tried = match (facts.failed, facts.tried) {
         (Some((_, version)), Some(tried)) => version <= tried,
         (None, _) => true,
         (Some(_), None) => false,
     };
-    failed_tried && (!facts.spent || facts.failed.is_some())
+    let drain_shown = !facts.draining || facts.failed.is_some() || facts.installing.is_some();
+    failed_tried && drain_shown && (!facts.spent || facts.failed.is_some())
 }
 
 /// A shown state that carries the button (지금 설치 or its download) is
@@ -2678,6 +2682,10 @@ fn the_window_never_offers_what_begin_would_refuse() {
         };
         assert!(!facts.spent, "{table:?} under {facts:?}");
         assert!(
+            !facts.draining,
+            "a drain answers Busy: {table:?} under {facts:?}"
+        );
+        assert!(
             facts.tried.is_none_or(|tried| version > tried),
             "{table:?} under {facts:?}"
         );
@@ -2692,6 +2700,7 @@ fn a_failure_of_an_earlier_version_stands_only_at_or_below_the_tried_one() {
     let facts = OverFacts {
         failed: Some((InstallRetry::Again, low)),
         spent: false,
+        draining: false,
         tried: Some(low),
         installing: None,
         held: false,
@@ -2720,6 +2729,7 @@ fn whatever_spends_the_run_stands_over_a_newer_version_found_later() {
         let facts = OverFacts {
             failed: Some((retry, low)),
             spent: true,
+            draining: false,
             tried: Some(low),
             installing: None,
             held: false,
@@ -2743,6 +2753,7 @@ fn held_shows_ready_held_only_over_ready_and_not_on_a_known_zero() {
     let held = OverFacts {
         failed: None,
         spent: false,
+        draining: false,
         tried: None,
         installing: None,
         held: true,

@@ -454,6 +454,9 @@ pub(crate) struct OverFacts {
     pub(crate) failed: Option<(InstallRetry, Version)>,
     /// The machine's `spent()`.
     pub(crate) spent: bool,
+    /// The machine still drains a job it had started: unsealed, and every
+    /// `begin` answers `Busy` until the drain ends.
+    pub(crate) draining: bool,
     /// The machine's `tried()`.
     pub(crate) tried: Option<Version>,
     /// A press is pending, or an install is current and no failure is
@@ -466,15 +469,18 @@ pub(crate) struct OverFacts {
 }
 
 /// What 버전 shows: the install's own states over the table's answer
-/// (`state_shown`), asked top to bottom: a failure in a spent run stands
-/// over everything; then a press pending or an install current; then a
+/// (`state_shown`), asked top to bottom: a failure in a spent run, or
+/// while the machine still drains, stands over everything; then a press
+/// pending or an install current; then a
 /// failure over every state about a version at or below the tried one
 /// (`begin` refuses those), the remembered one or else "again", but for
 /// the table's own by-hand row of a refused file; then the held bit over
 /// `Ready`, unless the
 /// count is a known zero; then the table.
 pub(crate) fn install_over(table: InstallShown, facts: &OverFacts) -> InstallShown {
-    if let (Some((retry, version)), true) = (facts.failed, facts.spent) {
+    // While the machine drains, every `begin` answers `Busy`: the failure
+    // stands over a newer version's button until the drain ends.
+    if let (Some((retry, version)), true) = (facts.failed, facts.spent || facts.draining) {
         return InstallShown::Failed(retry, version);
     }
     if let Some(version) = facts.installing {

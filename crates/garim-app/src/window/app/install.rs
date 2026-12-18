@@ -160,6 +160,10 @@ pub(super) struct Installing {
     pub(super) last_window_closed: bool,
     /// The process exits: nothing is shown or started.
     pub(super) exiting: bool,
+    /// Told the screen shown at each `seal(false)`: only the window's tests
+    /// set it, to see that an unseal comes before a change of screen;
+    /// `None` otherwise.
+    pub(super) told_unseal: Option<Box<dyn Fn(Screen)>>,
 }
 
 impl Installing {
@@ -183,6 +187,7 @@ impl Installing {
             last_window: None,
             last_window_closed: false,
             exiting: false,
+            told_unseal: None,
         }
     }
 }
@@ -321,15 +326,13 @@ impl AppParts<'_> {
 
     /// The conditions' snapshot of this pass at `now`. A place that was
     /// never read is a place that fails, so the rows before it are still
-    /// asked first.
+    /// asked first. Logs nothing: it is built at every step; a press that
+    /// ends on the unread place says so once ([`App::after_not_begun`]).
     fn snapshot(&self, now: Instant) -> Snapshot {
         let app = &*self.app;
         let place = match app.place {
             PlaceRead::Read(place) => place,
-            PlaceRead::NotAsked | PlaceRead::Reading(_) | PlaceRead::Unread => {
-                tracing::error!("update install: the install place was not read");
-                Place::UNREAD
-            }
+            PlaceRead::NotAsked | PlaceRead::Reading(_) | PlaceRead::Unread => Place::UNREAD,
         };
         let (count, stamp) = (app.install_seam.readers)(&app.keeper);
         let zip_ready = match (&app.download, &app.installing.zip) {
@@ -389,6 +392,8 @@ impl InstallParts for AppParts<'_> {
         let app = &mut *self.app;
         if sealed {
             app.flush_writers();
+        } else if let Some(told) = &app.installing.told_unseal {
+            told(app.screen);
         }
         app.seal_writers(sealed);
         app.installing.sealed = sealed;
@@ -631,8 +636,19 @@ impl App {
             );
             return;
         }
-        let kept = self.move_pending(ctx, now, pending);
         let ask_again = ask_again_bound(self.system);
+        // A wait past its bound asks nothing more: neither `begin` nor a
+        // new read. A read is judged after it moves: one served late still
+        // counts.
+        let waiting = matches!(
+            pending.phase,
+            Phase::SetupWait { .. } | Phase::LoopWait { .. }
+        );
+        if waiting && expired(&pending.phase, now, FRESH_READ_WITHIN, ask_again) {
+            tracing::info!(why = "bound", "update install: a pending press was dropped");
+            return;
+        }
+        let kept = self.move_pending(ctx, now, pending);
         self.installing.pending = match kept {
             Some(kept) if expired(&kept.phase, now, FRESH_READ_WITHIN, ask_again) => {
                 tracing::info!(why = "bound", "update install: a pending press was dropped");
@@ -661,6 +677,12 @@ impl App {
         if let Some(ended) = ended {
             self.after_end(&ended, now);
         }
+        // The file the machine was begun with is kept while it may still
+        // be named: sealed, past the hand-over, or a report still owed by
+        // the drain (which names its version); then it is let go.
+        if !self.installing.running() {
+            self.installing.zip = None;
+        }
         self.show_install();
         if let (Some(ctx), Some(deadline)) = (ctx, deadline) {
             ctx.request_repaint_after(deadline.saturating_duration_since(now));
@@ -670,7 +692,7 @@ impl App {
     /// What an end leaves for 버전: the reader end remembered, or the
     /// failure shown (a by-hand one bars its file for the run and ends the
     /// ready download), or nothing.
-    fn after_end(&mut self, ended: &Ended, now: Instant) {
+    pub(super) fn after_end(&mut self, ended: &Ended, now: Instant) {
         let version = self.installing.zip.as_ref().map(|zip| zip.version);
         match ended_shown(ended, self.readers_known(now)) {
             AfterEnd::Nothing => {}
@@ -798,10 +820,17 @@ impl App {
             Download::Ready { file, .. } => Some(file.version),
             _ => None,
         };
-        let version = installing.zip.as_ref().map(|zip| zip.version).or(ready);
+        // A pending press is about the ready file; an install in hand, or
+        // its drain, about the file it was begun with.
+        let version = if installing.pending.is_some() {
+            ready
+        } else {
+            installing.zip.as_ref().map(|zip| zip.version).or(ready)
+        };
         let facts = OverFacts {
             failed: installing.failed,
             spent: machine.is_some_and(Install::spent),
+            draining: installing.draining(),
             tried: machine.and_then(Install::tried).copied(),
             installing: version.filter(|_| installing.shows_installing()),
             held: installing.held,
@@ -906,6 +935,11 @@ impl App {
     /// short blocks are waited for; every other refusal ends it.
     fn after_not_begun(&mut self, not_begun: &NotBegun, now: Instant) -> Next {
         let counted = self.readers_known(now).is_some_and(|count| count > 0);
+        let place_unread = !matches!(self.place, PlaceRead::Read(_));
+        if *not_begun == NotBegun::Blocked(Blocked::NotInApplications) && place_unread {
+            // Once per press: the press ends here.
+            tracing::error!("update install: the install place was not read");
+        }
         match not_begun {
             NotBegun::Blocked(Blocked::Setup) => Next::WaitForSetup,
             NotBegun::Blocked(Blocked::Loop | Blocked::Readers) if counted => {
