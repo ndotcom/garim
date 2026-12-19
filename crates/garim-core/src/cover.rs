@@ -277,8 +277,9 @@ impl CoverPlan {
         }
     }
 
-    /// Stores the scene light's value for this plan's masks. Only the
-    /// policy stores one, beside a mask pose it has just stored.
+    /// Stores the scene light's value for this plan's masks. The policy
+    /// stores it beside a mask pose it has just stored; test support may
+    /// set it alone.
     pub(crate) fn set_mask_light(&mut self, x: f32) {
         self.mask_light = x;
     }

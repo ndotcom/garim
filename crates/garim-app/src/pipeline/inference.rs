@@ -2836,6 +2836,35 @@ mod tests {
         (bench, fed)
     }
 
+    /// A ready face on a black picture: its points fit a pose, but the
+    /// estimate finds no sample (every patch near black). The face keeps
+    /// its pose in the answer and its mask in the plan, and the plan
+    /// carries the value fed earlier, held.
+    #[test]
+    fn a_face_whose_picture_gives_no_sample_still_gets_its_pose_and_plan() {
+        let faces = faces_a_and_b();
+        let (points, _) = faces[B];
+        let black = FrameBuffer::new(PixelFormat::Bgra8, pose_size()).unwrap();
+        let two = track(2, FACE_2);
+        let listed = ([Some(&two), None], [0, 0], 1);
+        let present = Some(Followed::Landmarks(CropSource::Detection));
+        let ids = [Some(TrackId(2)), None];
+        let (_, poses, samples) = answered_on(
+            &ByTrack::default(),
+            &black,
+            &listed,
+            ids,
+            &[present, None],
+            &[points, points_at(0.0)],
+        );
+        assert!(poses[0].is_some(), "no pose for a face with no sample");
+        assert!(numbers(samples[0]).is_none(), "a sample on black");
+        let (mut bench, fed) = bench_with_a_light(&faces);
+        bench.picture = black_picture();
+        assert_eq!(bench.light_at(500, &faces[B..]), fed);
+        assert!(mask_poses(&bench.plan)[1].is_some(), "B's mask not planned");
+    }
+
     /// At 500 ms the model finds no face, on a picture that would pull the
     /// light the other way; at 600 ms it finds B again on a black picture
     /// (no sample), and B's mask is drawn under the value fed at 400 ms.

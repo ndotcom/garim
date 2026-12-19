@@ -259,7 +259,9 @@ impl<'a> CoverInput<'a> {
     /// draws no mask anyway. Always finite and within
     /// ±[`MASK_LIGHT_X_MAX`](crate::MASK_LIGHT_X_MAX): 0 before the scene
     /// light has a contribution in this capture generation and for a plan
-    /// with no mask pose. Never logged.
+    /// with no mask pose. The value has meaning only beside a
+    /// [`CoverInput::mask_pose`] of the same plan: the drawing reads it
+    /// only there. Never logged.
     pub fn mask_light(&self) -> f32 {
         let this_frame = self.plan.stamp() == Some(self.frame.stamp());
         if this_frame {
