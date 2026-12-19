@@ -747,7 +747,7 @@ fn install_row(
 /// enabled while a version is offered or ready, or its download failed in
 /// passing, and no check runs; drawn disabled while it installs, not drawn
 /// otherwise.
-fn install_enabled(shown: &ResultShown) -> Option<bool> {
+pub(super) fn install_enabled(shown: &ResultShown) -> Option<bool> {
     match shown.install {
         InstallShown::Offered(_)
         | InstallShown::Ready(_)
@@ -773,7 +773,7 @@ fn busy(install: InstallShown) -> bool {
 /// state, for a newer version found; under a state, wherever the user
 /// might fetch the version by hand (not while it is fetched, ready or
 /// installed).
-fn releases_shown(shown: &ResultShown) -> bool {
+pub(super) fn releases_shown(shown: &ResultShown) -> bool {
     match shown.install {
         InstallShown::Nothing => matches!(shown.look, UpdateLook::Newer { .. }),
         InstallShown::NotHere(..)
@@ -952,28 +952,36 @@ fn look_status(strings: &Strings, shown: &ResultShown) -> Option<Status> {
 }
 
 /// The message of `install`'s line, and the version it names; `None` for
-/// no state. Until Garim installs by itself only a press installs, so
-/// `Ready` and a failure that says "again" use the pressed lines whatever
-/// `_note` says; the lines that say Garim installs or tries by itself
-/// (`-automatic`) wait for the unattended install.
-fn install_line_id(install: InstallShown, _note: UpdateNote) -> Option<(&'static str, Version)> {
+/// no state. Under the automatic note `Ready` and the two failures that
+/// say "again" use the lines that say Garim installs or fetches again by
+/// itself; under the other two notes only a press does, and the lines say
+/// so.
+pub(super) fn install_line_id(
+    install: InstallShown,
+    note: UpdateNote,
+) -> Option<(&'static str, Version)> {
+    let auto = note == UpdateNote::Automatic;
     Some(match install {
         InstallShown::Nothing => return None,
         InstallShown::NotHere(reason, version) => (not_here_id(reason), version),
         InstallShown::Offered(version) => ("about-install-offered", version),
         InstallShown::Downloading(version) => ("about-install-downloading", version),
+        InstallShown::Ready(version) if auto => ("about-install-ready-automatic", version),
         InstallShown::Ready(version) => ("about-install-ready", version),
         InstallShown::ReadyHeld(version) => ("about-install-ready-held", version),
         InstallShown::Installing(version) => ("about-install-installing", version),
+        InstallShown::Failed(InstallRetry::Again, version) if auto => {
+            ("about-install-failed-again-automatic", version)
+        }
         InstallShown::Failed(InstallRetry::Again, version) => {
             ("about-install-failed-again", version)
         }
         InstallShown::Failed(InstallRetry::ByHand, version) => {
             ("about-install-failed-by-hand", version)
         }
-        // Nothing fetches again by itself until the automatic download is
-        // built: a passing failure says to press (ADR-0029, the pressed
-        // download). `about-install-fetch-failed-again` waits for it.
+        InstallShown::FetchFailed(InstallRetry::Again, version) if auto => {
+            ("about-install-fetch-failed-again", version)
+        }
         InstallShown::FetchFailed(InstallRetry::Again, version) => {
             ("about-install-fetch-failed-press", version)
         }
@@ -1257,44 +1265,61 @@ mod tests {
         UpdateNote::NotByItself,
     ];
 
-    /// Nothing fetches again by itself until the automatic download is
-    /// built, so a passing failure says to press, under every note, and
-    /// has the button.
+    /// A passing failure has the button under every note; its line says
+    /// that Garim fetches again by itself only under the automatic note,
+    /// and to press under the other two.
     #[test]
-    fn a_passing_failure_has_the_button_and_the_press_line() {
+    fn a_passing_failure_has_the_button_and_says_who_fetches_again_by_note() {
         let version = Version::parse("0.2.0").expect("a version");
         let failed = InstallShown::FetchFailed(InstallRetry::Again, version);
         for note in EVERY_NOTE {
+            let id = if note == UpdateNote::Automatic {
+                "about-install-fetch-failed-again"
+            } else {
+                "about-install-fetch-failed-press"
+            };
             assert_eq!(
                 install_line_id(failed, note),
-                Some(("about-install-fetch-failed-press", version)),
+                Some((id, version)),
                 "{note:?}"
             );
             assert_eq!(install_enabled(&with_install(failed, note)), Some(true));
         }
     }
 
-    /// Until Garim installs by itself, `Ready` says that a press installs
-    /// and has its button, and a failure says "after a restart", whatever
-    /// the note: the automatic lines wait for the unattended install.
+    /// Under the automatic note `Ready` and the two failures that say
+    /// "again" use the lines that say Garim installs or tries by itself;
+    /// under `Pressed` and `NotByItself` the pressed lines. `Ready` keeps
+    /// its button under every note.
     #[test]
-    fn ready_and_failed_again_show_the_pressed_lines_whatever_the_note_until_the_unattended_install()
-     {
+    fn under_the_automatic_note_ready_and_the_failures_say_garim_tries_by_itself() {
         let version = Version::parse("0.2.0").expect("a version");
         let ready = InstallShown::Ready(version);
         let failed = InstallShown::Failed(InstallRetry::Again, version);
+        let fetch = InstallShown::FetchFailed(InstallRetry::Again, version);
         for note in EVERY_NOTE {
-            assert_eq!(
-                install_line_id(ready, note),
-                Some(("about-install-ready", version)),
-                "{note:?}"
-            );
+            let auto = note == UpdateNote::Automatic;
+            let expected = if auto {
+                [
+                    "about-install-ready-automatic",
+                    "about-install-failed-again-automatic",
+                    "about-install-fetch-failed-again",
+                ]
+            } else {
+                [
+                    "about-install-ready",
+                    "about-install-failed-again",
+                    "about-install-fetch-failed-press",
+                ]
+            };
+            for (state, id) in [ready, failed, fetch].into_iter().zip(expected) {
+                assert_eq!(
+                    install_line_id(state, note),
+                    Some((id, version)),
+                    "{note:?}"
+                );
+            }
             assert_eq!(install_enabled(&with_install(ready, note)), Some(true));
-            assert_eq!(
-                install_line_id(failed, note),
-                Some(("about-install-failed-again", version)),
-                "{note:?}"
-            );
         }
     }
 

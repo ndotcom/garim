@@ -124,6 +124,10 @@ fn counted(system: System) -> (App, Arc<AtomicU64>) {
     counted_with(system, CaptureErrorKind::Other)
 }
 
+/// The app's download thread is never started: a find that meets the
+/// automatic download (the setting is on by default) counts one spawn and
+/// rests as a failure in passing (`FetchFailed`), and no test reaches the
+/// product's fetch. A test that downloads gives its own spawn.
 fn counted_with(system: System, kind: CaptureErrorKind) -> (App, Arc<AtomicU64>) {
     let starts = Arc::new(AtomicU64::new(0));
     let source = Box::new(NoCamera {
@@ -132,18 +136,17 @@ fn counted_with(system: System, kind: CaptureErrorKind) -> (App, Arc<AtomicU64>)
     });
     let keeper = spawn(source, settings());
     let strings = Strings::for_system(Locale::En, system);
-    (
-        on_guard(App::new(
-            keeper,
-            strings,
-            english_start(),
-            recording(system).0,
-            None,
-            unsaved(),
-            false,
-        )),
-        starts,
-    )
+    let mut app = on_guard(App::new(
+        keeper,
+        strings,
+        english_start(),
+        recording(system).0,
+        None,
+        unsaved(),
+        false,
+    ));
+    app.download_seam.spawn = download_no_thread;
+    (app, starts)
 }
 
 /// The addresses an app was asked to open, in order.
@@ -24126,10 +24129,19 @@ fn install_states() -> Vec<InstallShown> {
 /// The design's table for `state` under `note`: its line's message, 지금
 /// 설치 (`None`: not drawn; otherwise whether it is enabled while no check
 /// runs), and whether the releases row stands.
-fn install_table(state: InstallShown, _note: UpdateNote) -> (&'static str, Option<bool>, bool) {
-    // Until Garim installs by itself the pressed lines stand under every
-    // note; a failure that says "again" offers no releases row.
+fn install_table(state: InstallShown, note: UpdateNote) -> (&'static str, Option<bool>, bool) {
+    // Only the line splits by note, and only for the three rows where
+    // Garim installs or fetches again by itself; the button and the
+    // releases row are the same under every note.
+    let auto = note == UpdateNote::Automatic;
     match state {
+        InstallShown::Ready(_) if auto => ("about-install-ready-automatic", Some(true), false),
+        InstallShown::Failed(InstallRetry::Again, _) if auto => {
+            ("about-install-failed-again-automatic", None, false)
+        }
+        InstallShown::FetchFailed(InstallRetry::Again, _) if auto => {
+            ("about-install-fetch-failed-again", Some(true), true)
+        }
         InstallShown::Nothing => panic!("no line for nothing"),
         InstallShown::NotHere(InstallNotHere::NotThisMac, _) => {
             ("about-install-not-this-mac", None, true)
@@ -24471,10 +24483,10 @@ fn the_install_buttons_description_is_the_status_line_as_shown() {
     assert_eq!(install.description(), Some(checking.as_str()));
 }
 
-/// Until Garim installs by itself, the lines that say it installs or tries
-/// by itself are shown under no note: every note shows the pressed line.
+/// The lines that say Garim installs or tries by itself are drawn under the
+/// automatic note only; the other two notes draw the pressed line.
 #[test]
-fn the_automatic_messages_are_not_used_until_the_unattended_install() {
+fn the_automatic_messages_are_shown_under_the_automatic_note_only() {
     let version = newer_version();
     let pairs = [
         (
@@ -24487,17 +24499,53 @@ fn the_automatic_messages_are_not_used_until_the_unattended_install() {
             "about-install-failed-again-automatic",
             "about-install-failed-again",
         ),
+        (
+            InstallShown::FetchFailed(InstallRetry::Again, version),
+            "about-install-fetch-failed-again",
+            "about-install-fetch-failed-press",
+        ),
     ];
     for (state, automatic, other) in pairs {
         for note in NOTES {
             let (ctx, mut app, _) = version_under(Locale::Ko, newer(), state, note);
             let tree = pass_of(&ctx, &mut app);
             let text = |id| app.strings.install_line(id, &version);
-            one_line(&tree, &text(other));
-            assert!(
-                lines_showing(&tree, &text(automatic)).is_empty(),
-                "{note:?}"
-            );
+            let (shown, hidden) = if note == UpdateNote::Automatic {
+                (automatic, other)
+            } else {
+                (other, automatic)
+            };
+            one_line(&tree, &text(shown));
+            assert!(lines_showing(&tree, &text(hidden)).is_empty(), "{note:?}");
+        }
+    }
+}
+
+/// The design's table, pure: every state under every note gives its
+/// line, its button (drawn, and enabled when no check runs) and its
+/// releases row, as `install_table` says.
+#[test]
+fn every_state_has_its_line_button_and_releases_row_under_each_note() {
+    for note in NOTES {
+        for state in install_states() {
+            let (id, button, releases) = install_table(state, note);
+            let shown = ResultShown {
+                look: UpdateLook::Idle,
+                presses: 0,
+                finished: 0,
+                live: false,
+                note,
+                install: state,
+                install_presses: 0,
+                install_changes: 0,
+                install_live: false,
+                leaving_note: false,
+            };
+            let case = format!("{note:?} {state:?}");
+            let line = info_view::install_line_id(state, note).map(|(id, _)| id);
+            assert_eq!(line, Some(id), "{case}");
+            assert_eq!(info_view::install_enabled(&shown), button, "{case}");
+            assert_eq!(info_view::releases_shown(&shown), releases, "{case}");
         }
     }
 }
@@ -26218,6 +26266,10 @@ fn download_rig(name: &str) -> DownloadRig {
     let (ctx, mut app, script) = following(Host::MacOffered, passed_verdict(), Some(holds()));
     let driver = driver_on(&ctx, &mut app, DriverSetup::Approved, LISTED);
     app.sweep = SweepHandle::ended(SweepState::Clean);
+    // The pressed path's rig: with the setting off a find starts nothing by
+    // itself, so the pressed download's and install's tests meet only what
+    // a press starts. A test of the unattended path turns it on.
+    app.saved.user.auto_update = AutoUpdate::Off;
     let scratch = crate::instance::tests::Scratch::new(&format!("window-download-{name}"));
     fs::create_dir_all(scratch.dir()).expect("the scratch");
     let dir = scratch.dir().join("cache").join("update");
@@ -28258,6 +28310,9 @@ fn one_measure_of_the_gaps_feeds_the_wake_and_the_schedule() {
     let pass = at("on_logic(").expect("the logic pass");
     let schedule = at("pass_schedule(gaps)").expect("the schedule from it");
     assert!(measured < woke && woke < pass && pass < schedule);
+    // The idle count reads the same measure, stored for the logic pass.
+    let stored = at("self.gaps_now = gaps;").expect("the count's gaps from it");
+    assert!(measured < stored && stored < pass);
     let scheduled = body("fn pass_schedule(");
     assert!(!scheduled.iter().any(|line| line.contains("clocks.replace")));
 }
@@ -29085,4 +29140,772 @@ fn a_newer_version_ready_while_the_drain_runs_shows_the_failure_and_no_button() 
         rig.app.install_shown,
         InstallShown::Ready(version_of("0.3.0"))
     );
+}
+
+// ---- the unattended update: the automatic download and the idle count ----
+
+/// Each end of a check, as `read_updates` sees it, owes or clears the one
+/// automatic download as the design's rules say: a find with a file owes
+/// it with the setting on; an end up to date, a find with no file for
+/// this system, an end with the setting off and an end that meets a
+/// running download of the found version clear it; a failed end leaves
+/// it; and nothing changes while no check ended.
+#[test]
+fn the_owed_download_follows_each_end_of_a_check() {
+    let mut rig = download_rig("owed-rules");
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    let end = |rig: &mut DownloadRig| {
+        rig.app.read_updates();
+        rig.app.download_owed
+    };
+    rig.script.find(signed_find("0.2.0"));
+    assert!(end(&mut rig), "a find with a file owes");
+    assert!(rig.app.check_ended);
+    assert!(end(&mut rig), "no end: kept");
+    assert!(!rig.app.check_ended);
+    rig.script.finish(UpdateState::Failed(FailureKind::Connect));
+    assert!(end(&mut rig), "a failed end leaves it");
+    rig.script.up_to_date();
+    assert!(!end(&mut rig), "an end up to date clears it");
+    rig.script.find(signed_find("0.2.0"));
+    assert!(end(&mut rig));
+    rig.script.find(found("0.2.0", false));
+    assert!(!end(&mut rig), "a find with no file clears it");
+    rig.script.find(signed_find("0.2.0"));
+    assert!(end(&mut rig));
+    rig.app.saved.user.auto_update = AutoUpdate::Off;
+    rig.script.find(signed_find("0.2.0"));
+    assert!(!end(&mut rig), "an end with the setting off clears it");
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    let _running = planted_download(&mut rig.app, &signed_find("0.2.0"));
+    rig.script.find(signed_find("0.2.0"));
+    assert!(
+        !end(&mut rig),
+        "a running download of the version uses it up"
+    );
+    rig.script.find(signed_find("0.3.0"));
+    assert!(
+        end(&mut rig),
+        "a running download of another version does not"
+    );
+}
+
+/// A download that runs is never replaced: a second start answers that it
+/// started nothing, spawns nothing, and the running download keeps its
+/// channel.
+#[test]
+fn start_download_while_one_runs_changes_nothing() {
+    let mut rig = download_rig("start-while-running");
+    rig.found(signed_find("0.2.0"));
+    let (sender, _stop) = planted_download(&mut rig.app, &signed_find("0.2.0"));
+    take_download_spawns();
+    assert!(!rig.app.start_download());
+    assert_eq!(take_download_spawns(), 0);
+    let delivered = sender.send(Err(DownloadError::Stopped));
+    assert!(delivered.is_ok(), "the planted download's channel is kept");
+    assert!(matches!(rig.app.download, Download::Running { .. }));
+}
+
+/// The install's rig with 자동 업데이트 on: a find starts the download by
+/// itself (held until `run_held_download`). Shown passes are made first,
+/// at the rig's start, so the place is read before any find.
+fn auto_rig(name: &str) -> DownloadRig {
+    let rig = auto_rig_with(name, |_| {});
+    assert!(rig.app.place_read().is_some(), "the place is read");
+    rig
+}
+
+/// [`auto_rig`] with `before` applied before its first pass.
+fn auto_rig_with(name: &str, before: impl FnOnce(&mut DownloadRig)) -> DownloadRig {
+    let mut rig = scripted_install(name);
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    before(&mut rig);
+    // Two, at the rig's start: the first asks for the place, the second
+    // takes its answer.
+    rig.logic_at(0, Some(true), Some(true));
+    rig.logic_at(0, Some(true), Some(true));
+    take_download_spawns();
+    rig
+}
+
+impl DownloadRig {
+    /// A hidden, unfocused pass at `ms`.
+    fn hidden_at(&mut self, ms: u64) {
+        self.logic_at(ms, Some(false), Some(false));
+    }
+
+    /// Hidden passes at each of `ms`; the downloads started meanwhile.
+    fn spawns_over(&mut self, ms: &[u64]) -> usize {
+        for at in ms {
+            self.hidden_at(*at);
+        }
+        take_download_spawns()
+    }
+}
+
+/// [`auto_rig`] with x's file (0.2.0) planted ready before x is found, so
+/// no download starts, then one hidden pass that shows it `Ready`.
+fn ready_auto_rig(name: &str) -> DownloadRig {
+    let mut rig = auto_rig(name);
+    let file = crate::updater::update_file(&signed_find("0.2.0")).expect("a file");
+    let path = rig.dir.join(&file.name);
+    rig.app.download = Download::Ready { file, path };
+    rig.script.find(signed_find("0.2.0"));
+    rig.hidden_at(0);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+    assert_eq!(take_download_spawns(), 0);
+    rig
+}
+
+/// A pressed install of 0.2.0 sealed and ended by the prepare's `answer`
+/// (or the swap's, when `swap`), then the setting turned on and 0.3.0
+/// found: the downloads started in the hidden passes after.
+fn fetched_after_an_end(name: &str, answer: Outcome, swap: bool) -> (DownloadRig, usize) {
+    let mut rig = if swap {
+        let (mut rig, _) = swapping_rig(name, install_inline, answer);
+        rig.at(5480);
+        rig
+    } else {
+        let mut rig = sealed_rig(name, install_inline, vec![answer]);
+        to_prepare(&mut rig);
+        rig.at(5400);
+        rig
+    };
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    take_download_spawns();
+    rig.script.find(signed_find("0.3.0"));
+    let spawns = rig.spawns_over(&[5500, 5600, 5700]);
+    (rig, spawns)
+}
+
+/// The download Garim started by itself and a stale `Offered` press in one
+/// pass start one download; it is not marked pressed, so when it ends
+/// ready on 버전 with the window in use nothing goes on to install.
+#[test]
+fn the_trigger_and_a_stale_offered_press_in_one_pass_start_one_download_not_marked_pressed_and_no_hand_on_follows()
+ {
+    let mut rig = auto_rig("trigger-and-press");
+    rig.app.set_screen(&rig.ctx.clone(), Screen::Version);
+    rig.script.find(signed_find("0.2.0"));
+    rig.at(100);
+    rig.app
+        .set_install_shown(InstallShown::Offered(version_of("0.2.0")));
+    rig.app.ask_install();
+    assert_eq!(take_download_spawns(), 1);
+    assert!(!rig.app.installing.pressed_download);
+    run_held_download();
+    rig.at(200);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+    assert!(rig.app.installing.pending.is_none(), "no hand-on");
+}
+
+#[test]
+fn a_check_that_finds_a_newer_version_starts_one_download_at_once_with_the_setting_on() {
+    let mut rig = auto_rig("auto-start");
+    rig.script.find(signed_find("0.2.0"));
+    rig.logic_at(100, Some(false), Some(false));
+    assert_eq!(take_download_spawns(), 1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Downloading(version_of("0.2.0"))
+    );
+    assert!(!rig.app.installing.pressed_download);
+    for ms in [200, 300, 400] {
+        rig.logic_at(ms, Some(false), Some(false));
+    }
+    assert_eq!(take_download_spawns(), 0, "one download per end");
+}
+
+#[test]
+fn a_failed_check_after_one_that_found_a_version_owes_no_download() {
+    let mut rig = auto_rig("failed-after-find");
+    rig.app.download_seam.spawn = download_inline;
+    *rig.answer.lock().expect("the answer") = Answer::Fail(FailureKind::Timeout);
+    rig.script.find(signed_find("0.2.0"));
+    rig.logic_at(100, Some(false), Some(false));
+    assert_eq!(take_download_spawns(), 1);
+    rig.script.finish(UpdateState::Failed(FailureKind::Connect));
+    for ms in [200, 300, 400] {
+        rig.logic_at(ms, Some(false), Some(false));
+    }
+    assert_eq!(take_download_spawns(), 0);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::FetchFailed(InstallRetry::Again, version_of("0.2.0"))
+    );
+}
+
+/// With the setting off, finds on three days with hidden passes between
+/// them fetch nothing: the version stays offered for a press.
+#[test]
+fn nothing_is_fetched_by_itself_with_the_setting_off_over_simulated_days() {
+    let mut rig = download_rig("off-days");
+    rig.logic_at(0, Some(true), Some(true));
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+    for day in 0..3 {
+        rig.script.find(signed_find("0.2.0"));
+        let at = day * DAY_MS;
+        assert_eq!(rig.spawns_over(&[at + 100, at + 600, at + 1100]), 0);
+    }
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+}
+
+/// Each lasting condition closed withholds the download: the table does
+/// not offer the version, so nothing is fetched.
+#[test]
+fn nothing_is_fetched_by_itself_under_each_lasting_condition_closed() {
+    let not_applications = Place {
+        in_applications: false,
+        same_volume: Some(true),
+        writable: true,
+    };
+    let not_writable = Place {
+        writable: false,
+        ..holds()
+    };
+    let place = |place: Place| {
+        move |rig: &mut DownloadRig| {
+            rig.app.read_place = Arc::new(move || Some(place));
+        }
+    };
+    type Before = Box<dyn FnOnce(&mut DownloadRig)>;
+    let cases: Vec<(&str, Before)> = vec![
+        ("applications", Box::new(place(not_applications))),
+        ("volume", Box::new(place(other_volume()))),
+        ("writable", Box::new(place(not_writable))),
+        (
+            "extension",
+            Box::new(|rig: &mut DownloadRig| rig.switch_off()),
+        ),
+        (
+            "verdict",
+            Box::new(|rig: &mut DownloadRig| {
+                rig.script
+                    .set_verdict(SelfVerdict::Off(SelfOff::NoTeamEntry));
+            }),
+        ),
+        (
+            "host",
+            Box::new(|rig: &mut DownloadRig| rig.app.host = Host::MacNotOffered),
+        ),
+    ];
+    for (case, before) in cases {
+        let mut rig = auto_rig_with(&format!("closed-{case}"), before);
+        rig.script.find(signed_find("0.2.0"));
+        assert_eq!(rig.spawns_over(&[100, 200, 300]), 0, "{case}");
+    }
+}
+
+#[test]
+fn nothing_is_fetched_while_the_sweep_runs_or_after_it_ended_not_clean() {
+    for state in [SweepState::Running, SweepState::NotClean] {
+        let mut rig = auto_rig_with(&format!("sweep-{state:?}"), |rig| {
+            rig.app.sweep = SweepHandle::ended(state);
+        });
+        rig.script.find(signed_find("0.2.0"));
+        assert_eq!(rig.spawns_over(&[100, 200, 300]), 0, "{state:?}");
+    }
+}
+
+/// A development build that plants the screen's state follows no check:
+/// nothing is fetched by itself.
+#[test]
+fn nothing_is_fetched_and_nothing_begins_by_itself_when_the_screen_state_was_planted() {
+    let mut rig = auto_rig("planted");
+    rig.app.install_follows = false;
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[100, 200, 300]), 0);
+    let mut rig = ready_auto_rig("planted-ready");
+    rig.app.install_follows = false;
+    let before = rig.driver.refreshes();
+    rig.hidden_until(500, 2 * FIVE_MINUTES_MS, 500);
+    assert_eq!(rig.driver.refreshes(), before, "no read is asked");
+}
+
+#[test]
+fn nothing_is_fetched_before_a_check_found_a_newer_version() {
+    let mut rig = auto_rig("before-find");
+    assert_eq!(rig.spawns_over(&[100, 200, 300]), 0);
+    rig.script.up_to_date();
+    assert_eq!(rig.spawns_over(&[400, 500, 600]), 0);
+}
+
+/// A failed automatic download is not tried again pass after pass, nor
+/// after a failed check; the next end that finds the version fetches once.
+#[test]
+fn a_failed_automatic_download_is_tried_again_only_when_a_later_check_finds_the_version() {
+    let mut rig = auto_rig("failed-again");
+    rig.app.download_seam.spawn = download_inline;
+    *rig.answer.lock().expect("the answer") = Answer::Fail(FailureKind::Timeout);
+    rig.script.find(signed_find("0.2.0"));
+    let passes: Vec<u64> = (1..40).map(|it| it * 500).collect();
+    assert_eq!(rig.spawns_over(&passes), 1);
+    rig.script.finish(UpdateState::Failed(FailureKind::Connect));
+    assert_eq!(rig.spawns_over(&[30_000, 30_500]), 0);
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[31_000, 31_500, 32_000]), 1);
+}
+
+/// A file refused by its hash is not fetched again in the run.
+#[test]
+fn a_refused_file_is_not_fetched_again_in_the_run() {
+    let mut rig = auto_rig("refused-file");
+    rig.app.download_seam.spawn = download_inline;
+    *rig.answer.lock().expect("the answer") = Answer::Body(b"garim??".to_vec());
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[100, 200]), 1);
+    assert_eq!(rig.app.refused.len(), 1);
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[300, 400, 500]), 0);
+}
+
+#[test]
+fn after_a_stop_in_this_run_no_automatic_download_starts() {
+    let mut rig = auto_rig("after-stop");
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[100]), 1);
+    rig.app.stop_download();
+    assert!(rig.app.download_stopped);
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[200, 300, 400]), 0);
+}
+
+thread_local! {
+    /// The place's read a held spawn kept.
+    static HELD_PLACE: RefCell<Option<Box<dyn FnOnce() + Send>>> = RefCell::new(None);
+}
+
+/// Keeps the place's read until [`run_held_place`].
+fn place_held(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    HELD_PLACE.with(|held| *held.borrow_mut() = Some(job));
+    Ok(())
+}
+
+fn run_held_place() {
+    let job = HELD_PLACE.with(|held| held.borrow_mut().take());
+    job.expect("a held place read")();
+}
+
+/// A find before the place is read and while the extension is unknown
+/// keeps its owed download; the first pass that knows both starts it.
+#[test]
+fn a_check_that_ends_before_the_place_or_the_driver_is_known_starts_its_download_in_the_first_pass_that_knows_them()
+ {
+    let mut rig = scripted_install("unknown-first");
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    rig.app.place_spawn = place_held;
+    rig.driver.set_in_place(false);
+    take_download_spawns();
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[100, 200, 300]), 0);
+    run_held_place();
+    assert_eq!(rig.spawns_over(&[400, 500]), 0, "the extension unknown");
+    rig.driver.set_in_place(true);
+    assert_eq!(rig.spawns_over(&[600]), 1);
+}
+
+/// A check now during a running download of the found version uses the
+/// owed download up: when that download fails, nothing more is fetched.
+#[test]
+fn a_check_now_during_a_running_download_that_then_fails_buys_no_second_download() {
+    let mut rig = auto_rig("check-during");
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[100]), 1);
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[200]), 0);
+    *rig.answer.lock().expect("the answer") = Answer::Fail(FailureKind::Timeout);
+    run_held_download();
+    assert_eq!(rig.spawns_over(&[300, 400, 500]), 0);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::FetchFailed(InstallRetry::Again, version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn a_wake_during_an_automatic_download_starts_no_second_one() {
+    let mut rig = auto_rig("wake-during");
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[100]), 1);
+    rig.app.woke_now = true;
+    assert_eq!(rig.spawns_over(&[200, 300]), 0);
+}
+
+/// With x ready, a find of x + 1 fetches nothing and x stays ready.
+#[test]
+fn with_x_ready_a_check_that_finds_x_plus_one_fetches_nothing_and_the_install_that_follows_is_xs() {
+    let mut rig = ready_auto_rig("x-ready");
+    rig.script.find(signed_find("0.3.0"));
+    assert_eq!(rig.spawns_over(&[100, 200, 300]), 0);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn a_check_that_finds_x_plus_one_while_xs_install_is_sealed_fetches_nothing_nor_after_it_was_postponed()
+ {
+    let abandoned = Outcome::Prepared(crate::updater::Prepared::Abandoned { discarded: true });
+    let mut rig = sealed_rig("sealed-x", install_inline, vec![abandoned]);
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    take_download_spawns();
+    rig.script.find(signed_find("0.3.0"));
+    rig.at(300);
+    assert!(rig.app.installing.sealed);
+    assert_eq!(take_download_spawns(), 0);
+    rig.app.woke_now = true;
+    rig.at(400);
+    assert!(!rig.app.installing.sealed, "postponed by the wake");
+    for ms in [500, 600, 700] {
+        rig.at(ms);
+    }
+    assert_eq!(take_download_spawns(), 0);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+}
+
+/// An end while the setting is off owes nothing: turned on, the version
+/// stays offered with its button until the next end that finds it.
+#[test]
+fn a_check_that_ended_with_the_setting_off_owes_nothing_after_the_setting_is_turned_on() {
+    let mut rig = auto_rig("ended-off");
+    rig.app.saved.user.auto_update = AutoUpdate::Off;
+    rig.script.find(signed_find("0.2.0"));
+    rig.hidden_at(100);
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    assert_eq!(rig.spawns_over(&[200, 300, 400]), 0);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[500]), 1);
+}
+
+#[test]
+fn after_a_put_back_a_later_check_that_finds_the_version_fetches_nothing_and_no_read_is_asked_in_an_hour()
+ {
+    let put_back = crate::platform::PutBackFor::SecondRename;
+    let swap = Outcome::Swapped(crate::platform::Swapped::PutBack(put_back));
+    let (mut rig, spawns) = fetched_after_an_end("put-back", swap, true);
+    assert_eq!(spawns, 0);
+    assert!(matches!(rig.app.install_shown, InstallShown::Failed(_, _)));
+    let before = rig.driver.refreshes();
+    rig.hidden_until(6000, 6000 + 3_600_000, 500);
+    assert_eq!(rig.driver.refreshes(), before, "no read in an hour");
+}
+
+#[test]
+fn after_nothing_moved_a_check_that_finds_x_plus_one_fetches_nothing() {
+    let unmoved = crate::platform::Unmoved::Place;
+    let swap = Outcome::Swapped(crate::platform::Swapped::NothingMoved(unmoved));
+    let (rig, spawns) = fetched_after_an_end("nothing-moved", swap, true);
+    assert_eq!(spawns, 0);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Failed(InstallRetry::Again, version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn after_a_wrong_file_a_check_that_finds_x_plus_one_fetches_it_and_the_unattended_begin_is_x_plus_ones()
+ {
+    let wrong = Outcome::Prepared(crate::updater::Prepared::WrongFile);
+    let (rig, spawns) = fetched_after_an_end("wrong-file", wrong, false);
+    assert_eq!(spawns, 1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Downloading(version_of("0.3.0"))
+    );
+}
+
+#[test]
+fn after_a_refusal_whose_tree_was_left_a_check_that_finds_x_plus_one_fetches_nothing() {
+    use crate::platform::BundleRefusal;
+    let refused = Outcome::Prepared(crate::updater::Prepared::Refused(
+        BundleRefusal::Signature,
+        false,
+    ));
+    let (rig, spawns) = fetched_after_an_end("refused-left", refused, false);
+    assert_eq!(spawns, 0);
+    assert!(matches!(
+        rig.app.install_shown,
+        InstallShown::Failed(InstallRetry::ByHand, _)
+    ));
+}
+
+/// Privacy: the download's seam is asked exactly once for each end of a
+/// check that finds the version, here three ends with a failing answer.
+#[test]
+fn the_download_seam_is_asked_exactly_once_per_qualifying_check_end() {
+    let mut rig = auto_rig("asked-once");
+    rig.app.download_seam.spawn = download_inline;
+    *rig.answer.lock().expect("the answer") = Answer::Fail(FailureKind::Connect);
+    for end in 0..3_u64 {
+        rig.script.find(signed_find("0.2.0"));
+        let at = 1000 * (end + 1);
+        rig.spawns_over(&[at, at + 100, at + 200]);
+    }
+    assert_eq!(rig.asked.lock().expect("the list").len(), 3);
+}
+
+// ---- the idle count and the unattended read ----
+
+/// A gap of `ms` on both clocks.
+fn gaps_of(ms: u64) -> Gaps {
+    Gaps {
+        monotonic: Duration::from_millis(ms),
+        wall: Duration::from_millis(ms),
+    }
+}
+
+impl DownloadRig {
+    /// Hidden passes from `from_ms` to `to_ms` (both included) every
+    /// `step_ms`, each given a gap of one step on both clocks and a known
+    /// zero copied at its own instant.
+    fn hidden_until(&mut self, from_ms: u64, to_ms: u64, step_ms: u64) {
+        let mut ms = from_ms;
+        while ms <= to_ms {
+            self.hidden_step(ms, gaps_of(step_ms));
+            ms += step_ms;
+        }
+    }
+
+    /// One hidden pass at `ms` given `gaps`, with a known zero copied then.
+    fn hidden_step(&mut self, ms: u64, gaps: Gaps) {
+        self.app.gaps_now = gaps;
+        readers_at(ReaderCount::Known(0), Some(self.instant(ms)));
+        self.hidden_at(ms);
+    }
+}
+
+/// Five minutes in milliseconds.
+const FIVE_MINUTES_MS: u64 = 300_000;
+
+#[test]
+fn a_ready_file_hidden_with_every_row_holding_asks_one_read_after_five_minutes() {
+    let mut rig = ready_auto_rig("one-read");
+    let before = rig.driver.refreshes();
+    rig.hidden_until(500, FIVE_MINUTES_MS - 1000, 500);
+    rig.hidden_step(FIVE_MINUTES_MS - 500, gaps_of(500));
+    assert_eq!(rig.driver.refreshes(), before, "at 299.5 s");
+    rig.hidden_step(FIVE_MINUTES_MS, gaps_of(500));
+    assert_eq!(rig.driver.refreshes(), before + 1, "at 300 s");
+    assert!(rig.app.installing.unattended_read.is_some());
+    rig.hidden_until(FIVE_MINUTES_MS + 500, 599_000, 500);
+    assert_eq!(rig.driver.refreshes(), before + 1, "at 599 s");
+}
+
+/// Four hidden minutes, then `broken` makes one pass at 240.5 s that
+/// breaks the count; four more minutes ask nothing, and five full minutes
+/// after the break ask one read.
+fn the_count_restarts_on(name: &str, broken: impl FnOnce(&mut DownloadRig, u64)) {
+    let mut rig = ready_auto_rig(name);
+    let before = rig.driver.refreshes();
+    rig.hidden_until(500, 240_000, 500);
+    let at = 240_500;
+    broken(&mut rig, at);
+    rig.hidden_until(at + 500, at + 240_000, 500);
+    rig.hidden_until(at + 240_500, at + FIVE_MINUTES_MS - 500, 500);
+    assert_eq!(rig.driver.refreshes(), before, "{name}: no read yet");
+    rig.hidden_step(at + FIVE_MINUTES_MS, gaps_of(500));
+    assert_eq!(rig.driver.refreshes(), before + 1, "{name}: one read");
+}
+
+#[test]
+fn the_idle_count_is_restarted_by_a_shown_window() {
+    the_count_restarts_on("count-shown", |rig, at| {
+        rig.app.gaps_now = gaps_of(500);
+        readers_at(ReaderCount::Known(0), Some(rig.instant(at)));
+        rig.logic_at(at, Some(true), Some(true));
+    });
+}
+
+#[test]
+fn the_idle_count_is_restarted_by_a_counted_reader() {
+    the_count_restarts_on("count-reader", |rig, at| {
+        rig.app.gaps_now = gaps_of(500);
+        readers_at(ReaderCount::Known(1), Some(rig.instant(at)));
+        rig.hidden_at(at);
+    });
+}
+
+#[test]
+fn the_idle_count_is_restarted_by_a_loop() {
+    the_count_restarts_on("count-loop", |rig, at| {
+        rig.app.install_seam.no_loop = |_| false;
+        rig.hidden_step(at, gaps_of(500));
+        rig.app.install_seam.no_loop = |_| true;
+    });
+}
+
+#[test]
+fn the_idle_count_is_restarted_by_a_setup_not_at_rest() {
+    the_count_restarts_on("count-setup", |rig, at| {
+        rig.driver.set_requests_at_rest(false);
+        rig.hidden_step(at, gaps_of(500));
+        rig.driver.set_requests_at_rest(true);
+    });
+}
+
+#[test]
+fn the_idle_count_is_restarted_by_a_wake() {
+    the_count_restarts_on("count-wake", |rig, at| {
+        let woke = Gaps {
+            monotonic: Duration::from_millis(500),
+            wall: Duration::from_millis(2600),
+        };
+        rig.hidden_step(at, woke);
+    });
+}
+
+#[test]
+fn the_idle_count_is_restarted_by_a_stretched_pass() {
+    the_count_restarts_on("count-stretched", |rig, at| {
+        rig.hidden_step(at, gaps_of(6000));
+    });
+}
+
+/// A download that ends ready after an hour of hidden passes is counted
+/// from its end: no read for five minutes, then one.
+#[test]
+fn a_download_that_ends_after_an_hour_of_hidden_passes_begins_nothing_before_five_more_minutes() {
+    let mut rig = auto_rig("hour-download");
+    rig.script.find(signed_find("0.2.0"));
+    rig.hidden_step(500, gaps_of(500));
+    assert_eq!(take_download_spawns(), 1);
+    let hour = 3_600_000;
+    rig.hidden_until(1000, hour, 500);
+    let before = rig.driver.refreshes();
+    run_held_download();
+    rig.hidden_step(hour + 500, gaps_of(500));
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+    // The pass that reads the download's end counts its own gap: the file
+    // became ready somewhere inside it.
+    let ready_at = hour + 500;
+    rig.hidden_until(ready_at + 500, ready_at + FIVE_MINUTES_MS - 1000, 500);
+    assert_eq!(rig.driver.refreshes(), before);
+    rig.hidden_until(
+        ready_at + FIVE_MINUTES_MS - 500,
+        ready_at + FIVE_MINUTES_MS,
+        500,
+    );
+    assert_eq!(rig.driver.refreshes(), before + 1);
+}
+
+/// A read past its bound unserved, and a read that failed, begin nothing
+/// and drop the read; the next read comes a full count after the drop.
+#[test]
+fn nothing_begins_on_a_failed_or_unserved_read_and_the_next_read_waits_a_full_count() {
+    for case in ["unserved", "failed"] {
+        let mut rig = ready_auto_rig(&format!("read-{case}"));
+        let before = rig.driver.refreshes();
+        rig.hidden_until(500, FIVE_MINUTES_MS, 500);
+        assert_eq!(rig.driver.refreshes(), before + 1, "{case}");
+        let bound = u64::try_from(RIG_FRESH_READ_WITHIN.as_millis()).expect("ms");
+        let dropped = if case == "failed" {
+            rig.driver.serve_refreshes(LastRead::Failed);
+            FIVE_MINUTES_MS + 500
+        } else {
+            rig.hidden_until(FIVE_MINUTES_MS + 500, FIVE_MINUTES_MS + bound, 500);
+            assert!(rig.app.installing.unattended_read.is_some(), "{case}");
+            FIVE_MINUTES_MS + bound + 500
+        };
+        rig.hidden_step(dropped, gaps_of(500));
+        assert!(rig.app.installing.unattended_read.is_none(), "{case}");
+        assert!(!rig.app.installing.sealed, "{case}");
+        assert!(rig.app.installing.zip.is_none(), "{case}");
+        rig.hidden_until(dropped + 500, dropped + 299_500, 500);
+        assert_eq!(
+            rig.driver.refreshes(),
+            before + 1,
+            "{case}: at drop + 299.5 s"
+        );
+        rig.hidden_step(dropped + FIVE_MINUTES_MS, gaps_of(500));
+        assert_eq!(
+            rig.driver.refreshes(),
+            before + 2,
+            "{case}: at drop + 300 s"
+        );
+    }
+}
+
+/// The stated limit: a driver that never serves is asked one read per
+/// full count, each followed by the read's bound: six reads by 1 860 s,
+/// five by 1 857 s.
+#[test]
+fn a_driver_that_never_serves_is_asked_one_read_per_full_count() {
+    let mut rig = ready_auto_rig("never-serves");
+    let before = rig.driver.refreshes();
+    rig.hidden_until(500, 1_857_000, 500);
+    assert_eq!(rig.driver.refreshes(), before + 5);
+    rig.hidden_until(1_857_500, 1_860_000, 500);
+    assert_eq!(rig.driver.refreshes(), before + 6);
+}
+
+/// Off macOS the update is not offered: with the setting on, a find and a
+/// ready file, ten hidden minutes fetch nothing and ask no read. The host
+/// is set from the system as the product sets it, not the rig's.
+#[test]
+fn off_macos_nothing_is_fetched_and_no_read_is_asked_by_itself() {
+    let mut rig = auto_rig_with("off-macos", |rig| {
+        rig.app.system = System::Windows;
+        rig.app.host = Host::Other;
+    });
+    let file = crate::updater::update_file(&signed_find("0.2.0")).expect("a file");
+    let path = rig.dir.join(&file.name);
+    rig.app.download = Download::Ready { file, path };
+    let before = rig.driver.refreshes();
+    rig.script.find(signed_find("0.3.0"));
+    rig.hidden_until(500, 600_000, 500);
+    assert_eq!(take_download_spawns(), 0);
+    assert_eq!(rig.driver.refreshes(), before);
+}
+
+/// The seam's other value: with a zero bound (the product's off macOS,
+/// never with macOS facts) an unserved read is dropped in the next pass.
+#[test]
+fn under_a_zero_bound_an_unserved_read_is_dropped_in_the_next_pass_and_a_served_one_begins() {
+    let mut rig = ready_auto_rig("zero-bound");
+    rig.app.install_seam.fresh_read_within = Duration::ZERO;
+    rig.hidden_until(500, FIVE_MINUTES_MS, 500);
+    assert!(rig.app.installing.unattended_read.is_some());
+    rig.hidden_step(FIVE_MINUTES_MS + 500, gaps_of(500));
+    assert!(rig.app.installing.unattended_read.is_none());
+}
+
+/// While the swap of an unattended update's install is under way, the
+/// restart the camera's set-up wants waits: it is held, not fired.
+#[test]
+fn a_restart_does_not_fire_while_the_swap_is_under_way() {
+    let swap = Outcome::Swapped(crate::platform::Swapped::Done { touched: true });
+    let (mut rig, _) = swapping_rig("restart-swap", install_held, swap);
+    rig.app.update_start = Some(UpdateStart::Unattended);
+    rig.app.ever_shown = false;
+    rig.app.restart_seam.frontmost = Box::new(|| Frontmost::Clear);
+    rig.app.saved.unsaved = false;
+    rig.app.guide.owed = false;
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    for ms in [5500, 6000, 6500, 7000] {
+        readers_at(ReaderCount::Known(0), Some(rig.instant(ms)));
+        rig.hidden_at(ms);
+        assert!(rig.app.installing.handed_over, "{ms}");
+        assert_eq!(rig.app.restart, Restart::Hold, "{ms}");
+        assert_eq!(rig.app.attempt, Attempt::None, "{ms}");
+    }
 }

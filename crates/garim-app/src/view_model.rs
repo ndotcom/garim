@@ -268,6 +268,11 @@ pub(crate) struct RestartFacts {
     /// rule does not ask that the window be shown; every other guard
     /// stands (ADR-0029).
     pub(crate) unseen_update: bool,
+    /// The update's install is in the machine's hands (sealed, past its
+    /// hand-over, a job out or its answer waiting, or the last window): a
+    /// restart then would release the lock over a worker still writing in
+    /// the update directory, or cut the swap short.
+    pub(crate) install_running: bool,
 }
 
 /// What the restart rule decides on a pass.
@@ -338,6 +343,11 @@ pub(crate) fn restart(driver: DriverFacts, facts: RestartFacts, pressed: bool) -
     }
     if !facts.saved && !pressed {
         return Restart::Ask;
+    }
+    // Last, so only a `Fire` becomes a wait: the install's own end (a
+    // drain's answer, the swap's exit, the last window's close) lets it go.
+    if facts.install_running {
+        return Restart::Hold;
     }
     Restart::Fire
 }
@@ -8108,6 +8118,7 @@ mod tests {
             held_long: false,
             saved: true,
             unseen_update: false,
+            install_running: false,
         }
     }
 
@@ -8225,6 +8236,37 @@ mod tests {
         assert!(lifted > 0, "the guard was never lifted");
     }
 
+    /// An install the machine has in hand holds the restart: over every
+    /// input, each answer that was `Fire` is `Hold` with it, and no other
+    /// answer changes.
+    #[test]
+    fn an_install_in_hand_turns_every_fire_into_a_hold_and_nothing_else() {
+        let mut held = 0;
+        for facts in every_restart_facts() {
+            for unseen_update in [false, true] {
+                for pressed in [false, true] {
+                    let facts = RestartFacts {
+                        unseen_update,
+                        ..facts
+                    };
+                    let running = RestartFacts {
+                        install_running: true,
+                        ..facts
+                    };
+                    let before = restart(restart_driver(), facts, pressed);
+                    let with = restart(restart_driver(), running, pressed);
+                    if before == Restart::Fire {
+                        assert_eq!(with, Restart::Hold, "{facts:?} {pressed}");
+                        held += 1;
+                    } else {
+                        assert_eq!(with, before, "{facts:?} {pressed}");
+                    }
+                }
+            }
+        }
+        assert!(held > 0, "no answer was Fire");
+    }
+
     /// Every [`RestartFacts`] with `unseen_update` false.
     fn every_restart_facts() -> Vec<RestartFacts> {
         let flags = [false, true];
@@ -8246,6 +8288,7 @@ mod tests {
                         held_long: bits & 4 != 0,
                         saved: bits & 8 != 0,
                         unseen_update: false,
+                        install_running: false,
                     });
                 }
             }
