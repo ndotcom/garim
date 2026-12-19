@@ -426,7 +426,10 @@ impl App {
             // `NoBound` once the earlier rows hold.
             readers_fresh_for: (app.install_seam.stale_after)().unwrap_or(Duration::ZERO),
             no_loop: (app.install_seam.no_loop)(&app.keeper),
-            window_shown: app.visible(app.reported_now) != Some(false),
+            // Only the hide to the tray counts as not shown: the system
+            // reports a minimised or covered window as not visible too,
+            // and such a window is still open in front of its user.
+            window_shown: !app.hidden,
             zip_ready,
         }
     }

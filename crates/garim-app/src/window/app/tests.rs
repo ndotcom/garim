@@ -29229,8 +29229,15 @@ fn auto_rig_with(name: &str, before: impl FnOnce(&mut DownloadRig)) -> DownloadR
 }
 
 impl DownloadRig {
-    /// A hidden, unfocused pass at `ms`.
+    /// A pass at `ms` of a window hidden to the tray as the product hides
+    /// it (hidden first when it is not), reported not visible, unfocused.
+    /// A window only reported not visible (minimised, covered) is not
+    /// hidden.
     fn hidden_at(&mut self, ms: u64) {
+        if !self.app.hidden {
+            let ctx = self.ctx.clone();
+            self.app.hide(&ctx);
+        }
         self.logic_at(ms, Some(false), Some(false));
     }
 
@@ -29707,6 +29714,29 @@ impl DownloadRig {
 /// Five minutes in milliseconds.
 const FIVE_MINUTES_MS: u64 = 300_000;
 
+/// A window minimised (or covered) is reported not visible but is not
+/// hidden to the tray: it counts as shown, so no idle minutes are counted,
+/// no read is asked and nothing begins.
+#[test]
+fn a_minimised_window_counts_as_shown_and_nothing_begins() {
+    let mut rig = auto_rig("minimised");
+    let file = crate::updater::update_file(&signed_find("0.2.0")).expect("a file");
+    let path = rig.dir.join(&file.name);
+    rig.app.download = Download::Ready { file, path };
+    rig.script.find(signed_find("0.2.0"));
+    let before = rig.driver.refreshes();
+    let mut ms = 500;
+    while ms <= 2 * FIVE_MINUTES_MS {
+        rig.app.gaps_now = gaps_of(500);
+        readers_at(ReaderCount::Known(0), Some(rig.instant(ms)));
+        rig.logic_at(ms, Some(false), Some(false));
+        assert!(!rig.app.hidden, "not hidden to the tray");
+        ms += 500;
+    }
+    assert_eq!(rig.driver.refreshes(), before, "no read is asked");
+    assert!(!begun(&rig.app));
+}
+
 #[test]
 fn a_ready_file_hidden_with_every_row_holding_asks_one_read_after_five_minutes() {
     let mut rig = ready_auto_rig("one-read");
@@ -29753,6 +29783,7 @@ fn the_idle_count_is_restarted_by_a_shown_window() {
     the_count_restarts_on("count-shown", false, |rig, at| {
         rig.app.gaps_now = gaps_of(500);
         readers_at(ReaderCount::Known(0), Some(rig.instant(at)));
+        rig.app.show_window(&rig.ctx.clone());
         rig.logic_at(at, Some(true), Some(true));
     });
 }
@@ -29837,6 +29868,7 @@ fn the_pass_in_which_the_conditions_first_hold_counts_nothing() {
     let before = rig.driver.refreshes();
     rig.app.gaps_now = gaps_of(500);
     readers_at(ReaderCount::Known(0), Some(rig.instant(500)));
+    rig.app.show_window(&rig.ctx.clone());
     rig.logic_at(500, Some(true), Some(true));
     let first = 5400;
     rig.hidden_step(first, gaps_of(4900));
@@ -30334,7 +30366,8 @@ fn a_pressed_install_with_the_setting_on_is_pressed_in_every_respect() {
     let mut rig = ready_auto_rig("pressed-setting-on");
     let launches = unattended_launches(&mut rig);
     let version = version_of("0.2.0");
-    rig.app.set_screen(&rig.ctx.clone(), Screen::Version);
+    rig.app.show_on(&rig.ctx.clone(), Screen::Version);
+    assert!(!rig.app.hidden);
     readers_at(ReaderCount::Known(0), Some(rig.instant(500)));
     rig.at(500);
     assert_eq!(rig.app.update_note(), UpdateNote::Automatic);
