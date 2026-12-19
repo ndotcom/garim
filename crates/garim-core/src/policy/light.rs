@@ -66,7 +66,8 @@ impl fmt::Debug for LightSample {
 
 /// The scene light's state: the value, the time its average has gathered
 /// and the last contributing frame's time, for one capture generation.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct SceneLight {
     generation: Option<CaptureGeneration>,
     /// The capture time of the last frame that contributed.

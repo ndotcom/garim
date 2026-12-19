@@ -491,6 +491,10 @@ impl CoverPolicy {
                 if self.hold.take().is_some() {
                     self.masks = [MaskState::NONE; RECORDS];
                 }
+                // Also when no feed comes in this generation (the style
+                // off, every landmark run failing): the earlier value and
+                // its averaging state are not kept.
+                self.light = SceneLight::new();
                 self.run = Some(Run {
                     generation,
                     started: None,

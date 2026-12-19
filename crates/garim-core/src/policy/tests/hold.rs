@@ -2118,6 +2118,15 @@ fn lit_rig() -> (MaskRig, FaceTrack) {
 }
 
 #[test]
+fn a_new_generation_clears_the_scene_light_without_a_feed() {
+    // The style off in the new generation: nothing feeds the light there.
+    let (mut m, a) = lit_rig();
+    m.rig.new_generation();
+    m.update(0, &[a]);
+    assert!(m.rig.policy.light == SceneLight::new());
+}
+
+#[test]
 fn the_value_is_cleared_when_the_policy_is_made_anew() {
     let (mut m, _) = lit_rig();
     m.rig.policy.reset(&mut m.rig.plan);
