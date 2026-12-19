@@ -29651,6 +29651,30 @@ fn after_a_wrong_file_a_check_that_finds_x_plus_one_fetches_it_and_the_unattende
     assert_eq!(begun, Some(version_of("0.3.0")));
 }
 
+/// A refusal whose unpacked tree was cleared bars only x's file and does
+/// not spend the run: a check that finds x + 1 fetches it.
+#[test]
+fn after_a_refusal_whose_tree_was_cleared_a_check_that_finds_x_plus_one_fetches_it() {
+    use crate::platform::BundleRefusal;
+    let refused = Outcome::Prepared(crate::updater::Prepared::Refused(
+        BundleRefusal::Signature,
+        true,
+    ));
+    let (rig, spawns) = fetched_after_an_end("refused-cleared", refused, false);
+    assert_eq!(spawns, 1);
+    let spent = rig
+        .app
+        .installing
+        .machine
+        .as_ref()
+        .is_some_and(Install::spent);
+    assert!(!spent, "the run is not spent");
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Downloading(version_of("0.3.0"))
+    );
+}
+
 #[test]
 fn after_a_refusal_whose_tree_was_left_a_check_that_finds_x_plus_one_fetches_nothing() {
     use crate::platform::BundleRefusal;
@@ -29667,8 +29691,9 @@ fn after_a_refusal_whose_tree_was_left_a_check_that_finds_x_plus_one_fetches_not
 }
 
 /// The other failures that say "again" (the file unreadable, an unpack
-/// that failed not about the place): x is tried and rests ready, so a
-/// check that finds x + 1 fetches nothing in the run.
+/// that failed not about the place) do not spend the run: nothing is
+/// fetched for x + 1 because x is tried and its file still rests ready,
+/// and no download starts while a ready file rests.
 #[test]
 fn after_an_unreadable_file_or_an_unpack_failure_a_check_that_finds_a_newer_version_fetches_nothing()
  {
@@ -29683,6 +29708,17 @@ fn after_an_unreadable_file_or_an_unpack_failure_a_check_that_finds_a_newer_vers
     for (case, answer) in cases {
         let (rig, spawns) = fetched_after_an_end(&format!("again-{case}"), answer, false);
         assert_eq!(spawns, 0, "{case}");
+        let spent = rig
+            .app
+            .installing
+            .machine
+            .as_ref()
+            .is_some_and(Install::spent);
+        assert!(!spent, "{case}: not spent");
+        assert!(
+            matches!(&rig.app.download, Download::Ready { file, .. } if file.version == version_of("0.2.0")),
+            "{case}: x's file rests ready"
+        );
         assert_eq!(
             rig.app.install_shown,
             InstallShown::Failed(InstallRetry::Again, version_of("0.2.0")),
@@ -29737,6 +29773,10 @@ fn an_owed_download_is_dropped_when_the_setting_is_turned_off_before_it_starts()
 /// A run the machine has spent fetches nothing, also when no failure was
 /// recorded for the window to show (built directly: a put-back, whose
 /// record is then taken away), and the table would offer a newer version.
+/// No product path is known to reach this state: a failure record is
+/// cleared only by a begin that succeeds, and a spent machine refuses
+/// every begin. The test pins the guard against the record and the
+/// machine drifting apart.
 #[test]
 fn a_spent_run_fetches_nothing_even_with_no_failure_recorded() {
     let put_back = crate::platform::PutBackFor::SecondRename;
@@ -29940,16 +29980,22 @@ fn a_press_at_fetch_failed_again_under_the_automatic_note_is_marked_pressed_and_
 
 /// Off macOS the setting on starts no download by itself: a find on
 /// Windows and on Linux (the system, and the host the product derives
-/// from it) fetches nothing.
+/// from it) fetches nothing. The second half keeps the host's facts of a
+/// Mac offered updates with the system off macOS: the product derives the
+/// host from the system, so that pair cannot happen there; it is set only
+/// to tell the two bars apart, and the system alone withholds.
 #[test]
 fn with_the_setting_on_a_find_on_windows_or_linux_starts_no_download() {
-    for system in [System::Windows, System::Linux] {
-        let mut rig = auto_rig_with(&format!("find-{system:?}"), |rig| {
-            rig.app.system = system;
-            rig.app.host = Host::Other;
-        });
-        rig.script.find(signed_find("0.2.0"));
-        assert_eq!(rig.spawns_over(&[100, 200, 300]), 0, "{system:?}");
+    for host in [Host::Other, Host::MacOffered] {
+        for system in [System::Windows, System::Linux] {
+            let mut rig = auto_rig_with(&format!("find-{system:?}-{host:?}"), |rig| {
+                rig.app.system = system;
+                rig.app.host = host;
+            });
+            rig.script.find(signed_find("0.2.0"));
+            let spawns = rig.spawns_over(&[100, 200, 300]);
+            assert_eq!(spawns, 0, "{system:?} {host:?}");
+        }
     }
 }
 
