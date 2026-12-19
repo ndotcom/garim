@@ -117,7 +117,7 @@ fn low_pass(stored: f32, value: f32, alpha: f32) -> f32 {
 
 /// `OneEuroFilter::GetAlpha`: the smoothing factor of a first-order
 /// low-pass filter with `cutoff` Hz at a sample period of `step` seconds.
-fn alpha(cutoff: f32, step: f32) -> f32 {
+pub(crate) fn alpha(cutoff: f32, step: f32) -> f32 {
     let tau = 1.0 / (2.0 * PI * cutoff);
     1.0 / (1.0 + tau / step)
 }

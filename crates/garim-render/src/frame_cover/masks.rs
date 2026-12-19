@@ -81,7 +81,8 @@ impl MaskDrawing {
     }
 
     /// Prepares the mask of each slot's first `Mask` region that has a
-    /// pose for this frame. Writes no pixel.
+    /// pose for this frame, lit by the plan's light value for this frame
+    /// (read once, kept only in the prepared masks). Writes no pixel.
     pub(super) fn prepare<'b>(
         &'b mut self,
         input: &CoverInput<'_>,
@@ -94,11 +95,12 @@ impl MaskDrawing {
             dirty,
             ..
         } = self;
+        let light_x = input.mask_light();
         let mut prepare = |slot: Slot, buffers: &'b mut MaskSlot| {
             let (index, region) = first_region_of(input.regions(), slot)?;
             let pose = input.mask_pose(slot)?;
             *dirty = true;
-            let prepared = prepare_mask(shape, &pose, size, buffers).ok()?;
+            let prepared = prepare_mask(shape, &pose, size, light_x, buffers).ok()?;
             Some(Mask {
                 region: index,
                 area: area(region),

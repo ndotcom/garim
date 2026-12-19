@@ -528,6 +528,10 @@ pub struct Probe {
     /// scripted cover was handed: x, y, width and height, 16 bits each
     /// (0: no region; a region is never empty).
     rects: [AtomicU64; 64],
+    /// Per frame number, the bits of the mask light (`f32::to_bits`) a
+    /// scripted cover read through `CoverInput::mask_light` (0: 0.0, also
+    /// for a frame no cover was handed).
+    lights: [AtomicU32; 64],
     /// Per build of the scripted cover's factory (the first 16), the mask
     /// kind of the render settings it was asked for ([`kind_code`]; 0:
     /// no such build).
@@ -654,6 +658,7 @@ impl Probe {
             tracks: std::array::from_fn(|_| AtomicU64::new(0)),
             forgets: AtomicU64::new(0),
             rects: std::array::from_fn(|_| AtomicU64::new(0)),
+            lights: std::array::from_fn(|_| AtomicU32::new(0)),
             built_kinds: std::array::from_fn(|_| AtomicU8::new(0)),
             segmenter_kinds: std::array::from_fn(|_| AtomicU8::new(0)),
             off_worker: AtomicU64::new(0),
@@ -699,14 +704,20 @@ impl Probe {
         })
     }
 
+    /// The mask light a scripted cover read for frame `n` through
+    /// `CoverInput::mask_light`; 0 for a frame no cover was handed.
+    pub fn mask_light(&self, n: u32) -> f32 {
+        f32::from_bits(self.lights[n as usize].load(Ordering::SeqCst))
+    }
+
     /// How many times a scripted cover was told to forget its mask poses.
     pub fn forgets(&self) -> u64 {
         self.forgets.load(Ordering::SeqCst)
     }
 
     /// Records, for frame `n` below 64, whether `input`'s plan asked to
-    /// stand and its regions' draw choices (the first four). Allocates
-    /// nothing.
+    /// stand, its regions' draw choices (the first four) and the mask light
+    /// the input gives. Allocates nothing.
     fn record_plan(&self, n: u32, input: &CoverInput<'_>) {
         let (Some(stand), Some(draws)) = (self.stands.get(n as usize), self.draws.get(n as usize))
         else {
@@ -725,6 +736,8 @@ impl Probe {
                 | part(u64::from(rect.height), 0)
         });
         self.rects[n as usize].store(packed, Ordering::SeqCst);
+        let light = input.mask_light().to_bits();
+        self.lights[n as usize].store(light, Ordering::SeqCst);
         let mut regions = input.regions().iter();
         for draw in draws {
             let code = regions.next().map_or(0, |region| draw_code(region.draw()));

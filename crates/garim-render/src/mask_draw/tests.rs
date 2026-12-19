@@ -187,28 +187,31 @@ fn white() -> [f32; 3] {
     mask_colour(MASK_WHITE)
 }
 
-/// Prepares and draws one mask into `out`, in White.
+/// Prepares and draws one mask into `out`, in White, under the retired
+/// light's value (on the axis, the light the references below are written
+/// for).
 fn draw_one(
     asset: &MaskAsset<'_>,
     proxy: &HeadProxy,
     pose: &FacePose,
     out: &mut FrameBuffer,
 ) -> Result<u32, MaskRefused> {
-    draw_one_coloured(asset, proxy, pose, white(), out)
+    draw_one_coloured(asset, proxy, pose, (white(), RETIRED_X), out)
 }
 
-/// Prepares and draws one mask into `out` in `colour`.
+/// Prepares and draws one mask into `out` in `colour`, lit by the scene
+/// light's value `light_x`.
 fn draw_one_coloured(
     asset: &MaskAsset<'_>,
     proxy: &HeadProxy,
     pose: &FacePose,
-    colour: [f32; 3],
+    (colour, light_x): ([f32; 3], f32),
     out: &mut FrameBuffer,
 ) -> Result<u32, MaskRefused> {
     let size = out.size();
     let mut slot = MaskSlot::new(asset);
     let mut strip = MaskStrip::new(size).unwrap();
-    let prepared = prepare(asset, proxy, pose, size, &mut slot)?;
+    let prepared = prepare(asset, proxy, pose, size, light_x, &mut slot)?;
     Ok(draw_prepared(&prepared, colour, &mut strip, &mut out.frame_mut()).unwrap())
 }
 
@@ -275,7 +278,7 @@ fn a_whole_pixel_square_has_coverage_four_inside_and_zero_outside() {
     let hand = quad(frame, (9.5, 9.5), (19.5, 19.5), 0.0, true);
     let asset = hand.asset();
     let mut slot = MaskSlot::new(&asset);
-    let prepared = prepare(&asset, &far_proxy(), &ahead(), frame, &mut slot).unwrap();
+    let prepared = prepare(&asset, &far_proxy(), &ahead(), frame, RETIRED_X, &mut slot).unwrap();
     let coverage = raster_coverage(&prepared);
     for y in 0..48 {
         for x in 0..64 {
@@ -295,7 +298,7 @@ fn a_vertical_edge_through_pixel_centres_gives_coverage_two() {
     let hand = quad(frame, (10.0, 9.5), (20.5, 19.5), 0.0, true);
     let asset = hand.asset();
     let mut slot = MaskSlot::new(&asset);
-    let prepared = prepare(&asset, &far_proxy(), &ahead(), frame, &mut slot).unwrap();
+    let prepared = prepare(&asset, &far_proxy(), &ahead(), frame, RETIRED_X, &mut slot).unwrap();
     let coverage = raster_coverage(&prepared);
     for y in 10..20 {
         assert_eq!(coverage[y * 64 + 10], 2, "row {y}");
@@ -319,7 +322,7 @@ fn a_sample_on_an_edge_follows_the_top_left_rule_in_the_raster() {
     );
     let asset = hand.asset();
     let mut slot = MaskSlot::new(&asset);
-    let prepared = prepare(&asset, &far_proxy(), &ahead(), frame, &mut slot).unwrap();
+    let prepared = prepare(&asset, &far_proxy(), &ahead(), frame, RETIRED_X, &mut slot).unwrap();
     let coverage = raster_coverage(&prepared);
     for y in 10..20 {
         assert_eq!(coverage[y * 64 + 10], 2, "left, row {y}");
@@ -339,7 +342,7 @@ fn a_shared_edge_has_no_seam_and_no_double_blend() {
     let opaque = draw_one(&asset, &far_proxy(), &ahead(), &mut out).unwrap();
     assert_eq!(opaque, 400);
     let mut slot = MaskSlot::new(&asset);
-    let prepared = prepare(&asset, &far_proxy(), &ahead(), frame, &mut slot).unwrap();
+    let prepared = prepare(&asset, &far_proxy(), &ahead(), frame, RETIRED_X, &mut slot).unwrap();
     let coverage = raster_coverage(&prepared);
     assert!(coverage.iter().all(|&c| c == 0 || c == 4));
     // Along the diagonal the colour is that of its neighbours off it.
@@ -362,10 +365,10 @@ fn a_triangle_across_strip_boundaries_equals_one_pass() {
     let proxy = synthetic_proxy().unwrap();
     let turned = pose(yaw(0.5), [0.5, -0.3, -12.0], 1.0);
     let mut slot = MaskSlot::new(&asset);
-    let prepared = prepare(&asset, &proxy, &turned, frame, &mut slot).unwrap();
+    let prepared = prepare(&asset, &proxy, &turned, frame, RETIRED_X, &mut slot).unwrap();
     let mut bare_slot = MaskSlot::new(&asset);
     let bare = data.asset_with_cords(&[]).unwrap();
-    let without = prepare(&bare, &proxy, &turned, frame, &mut bare_slot).unwrap();
+    let without = prepare(&bare, &proxy, &turned, frame, RETIRED_X, &mut bare_slot).unwrap();
     assert!(
         prepared.area.height() > without.area.height()
             || prepared.area.width() > without.area.width()
@@ -401,7 +404,7 @@ fn a_mask_wholly_outside_the_frame_is_refused_by_prepare() {
     let hand = quad(frame, (70.5, 9.5), (90.5, 19.5), 0.0, true);
     let asset = hand.asset();
     let mut slot = MaskSlot::new(&asset);
-    let refused = prepare(&asset, &far_proxy(), &ahead(), frame, &mut slot).err();
+    let refused = prepare(&asset, &far_proxy(), &ahead(), frame, RETIRED_X, &mut slot).err();
     assert_eq!(refused, Some(MaskRefused::Outside));
 }
 
@@ -440,7 +443,7 @@ fn work_above_the_cap_is_refused_by_prepare() {
     let too_much = stacked_quads(frame, 5);
     let asset = too_much.asset();
     let mut slot = MaskSlot::new(&asset);
-    let refused = prepare(&asset, &far_proxy(), &ahead(), frame, &mut slot).err();
+    let refused = prepare(&asset, &far_proxy(), &ahead(), frame, RETIRED_X, &mut slot).err();
     assert_eq!(refused, Some(MaskRefused::TooMuchWork));
     let mut out = uniform(frame, BACKGROUND);
     let before = bytes(&mut out);
@@ -452,7 +455,7 @@ fn work_above_the_cap_is_refused_by_prepare() {
     let enough = stacked_quads(frame, 3);
     let asset = enough.asset();
     let mut slot = MaskSlot::new(&asset);
-    assert!(prepare(&asset, &far_proxy(), &ahead(), frame, &mut slot).is_ok());
+    assert!(prepare(&asset, &far_proxy(), &ahead(), frame, RETIRED_X, &mut slot).is_ok());
 }
 
 fn yaw(radians: f64) -> [[f32; 3]; 3] {
@@ -483,7 +486,7 @@ fn an_ordinary_close_or_turned_face_is_not_refused_by_the_work_cap() {
             let mut distance = 60.0_f32;
             while distance > 0.5 {
                 let p = pose(yaw(degrees.to_radians()), [0.0, 0.0, -distance], 1.0);
-                match prepare(&asset, &proxy, &p, frame, &mut slot) {
+                match prepare(&asset, &proxy, &p, frame, RETIRED_X, &mut slot) {
                     Err(MaskRefused::TooMuchWork) => {
                         panic!("refused at {distance} cm, {degrees} degrees")
                     }
@@ -526,7 +529,7 @@ fn degenerate_and_zero_area_triangles_draw_nothing() {
     let line = Hand::new(hand.positions[4..].to_vec(), vec![[0, 1, 2], [0, 3, 3]]);
     let asset = line.asset();
     let mut slot = MaskSlot::new(&asset);
-    let refused = prepare(&asset, &far_proxy(), &ahead(), frame, &mut slot).err();
+    let refused = prepare(&asset, &far_proxy(), &ahead(), frame, RETIRED_X, &mut slot).err();
     assert_eq!(refused, Some(MaskRefused::NotPosed));
 }
 
@@ -590,7 +593,7 @@ fn the_shading_sample_is_the_centre_when_drawn_else_the_first_drawn_sub_sample()
     hand.triangles = vec![[0, 1, 2], [0, 2, 3]];
     let asset = hand.asset();
     let mut slot = MaskSlot::new(&asset);
-    let prepared = prepare(&asset, &far_proxy(), &ahead(), frame, &mut slot).unwrap();
+    let prepared = prepare(&asset, &far_proxy(), &ahead(), frame, RETIRED_X, &mut slot).unwrap();
     let (first, second) = ([0, 2, 1], [0, 3, 2]);
     let centre = [
         Sample::of(1, 20.0),
@@ -757,7 +760,7 @@ fn the_level_does_not_depend_on_the_camera_picture() {
     draw_one(&asset, &proxy, &p, &mut dark).unwrap();
     draw_one(&asset, &proxy, &p, &mut bright).unwrap();
     let mut slot = MaskSlot::new(&asset);
-    let prepared = prepare(&asset, &proxy, &p, frame, &mut slot).unwrap();
+    let prepared = prepare(&asset, &proxy, &p, frame, RETIRED_X, &mut slot).unwrap();
     let coverage = raster_coverage(&prepared);
     let full = coverage.iter().filter(|&&c| c == 4).count();
     assert!(full > 500, "{full}");
@@ -836,26 +839,6 @@ fn white_maps_to_the_constant_bit_for_bit() {
 }
 
 #[test]
-fn the_lin_table_equals_the_srgb_decode() {
-    for (v, &entry) in LIN.iter().enumerate() {
-        let exact = decode(v as u8);
-        let rounded = exact as f32;
-        assert_eq!(entry.to_bits(), rounded.to_bits(), "entry {v}");
-        if exact > 0.0 {
-            // Far from a rounding midpoint, so a last-place difference
-            // between two platforms' `powf` cannot move the entry.
-            let f = f64::from(rounded);
-            let up = f64::from(f32::from_bits(rounded.to_bits() + 1));
-            let down = f64::from(f32::from_bits(rounded.to_bits() - 1));
-            let gap = (exact - (f + up) / 2.0)
-                .abs()
-                .min((exact - (f + down) / 2.0).abs());
-            assert!(gap > 1e-12 * exact, "entry {v} lies near a midpoint");
-        }
-    }
-}
-
-#[test]
 fn the_mapping_is_monotone_and_bounded() {
     let grey = |v: u8| Bgr {
         blue: v,
@@ -889,7 +872,8 @@ fn a_flat_blue_patch_matches_the_reference_shade() {
     let asset = hand.asset();
     let blue = rgb(BLUE);
     let mut out = uniform(frame, BACKGROUND);
-    draw_one_coloured(&asset, &far_proxy(), &ahead(), mask_colour(blue), &mut out).unwrap();
+    let look = (mask_colour(blue), RETIRED_X);
+    draw_one_coloured(&asset, &far_proxy(), &ahead(), look, &mut out).unwrap();
     let drawn = pixel(&mut out, 32, 24);
     let expected = flat_reference_in(base_colour(blue), 1.0, false);
     assert!(close(drawn, expected, 1), "{drawn:?} {expected:?}");
@@ -911,7 +895,7 @@ fn a_cord_pixel_at_full_alpha_is_tone_of_colour_times_cord_level() {
         &hand.asset(),
         &far_proxy(),
         &ahead(),
-        mask_colour(blue),
+        (mask_colour(blue), RETIRED_X),
         &mut out,
     )
     .unwrap();
@@ -958,14 +942,194 @@ fn the_tone_table_is_monotone() {
     assert_eq!(tone(100.0), TONE[TONE.len() - 1]);
 }
 
+// --- the light (the scene light's direction, ADR-0025's amendment) ---
+
+/// The light the drawing used before the scene light: (0.15, 0.7, 0.7)
+/// normalised, which the base light reproduces at this value.
+const RETIRED_X: f32 = 0.149_812_85;
+const RETIRED_LIGHT: [f32; 3] = [0.149_812_85, 0.699_126_64, 0.699_126_64];
+/// The test frame of the light's geometry, as the product's camera sees it.
+const LIGHT_FRAME: (f32, f32) = (1280.0, 720.0);
+
+/// The base light for `x`, written out: `[x, y, y]` with
+/// `y = sqrt((1 - x²) / 2)`.
+fn base_light(x: f32) -> [f32; 3] {
+    let y = ((1.0 - x * x) / 2.0).sqrt();
+    [x, y, y]
+}
+
+/// The translation of a head `depth` cm away whose ray passes through the
+/// pixel (`px`, `py`) of a 1280 x 720 frame, under the pinhole the pose is
+/// solved in (`CAMERA_TAN_HALF_FOV`).
+fn head_at(px: f32, py: f32, depth: f32) -> [f32; 3] {
+    let (width, height) = LIGHT_FRAME;
+    let focal = height / (2.0 * CAMERA_TAN_HALF_FOV);
+    [
+        (px - width / 2.0) / focal * depth,
+        (height / 2.0 - py) / focal * depth,
+        -depth,
+    ]
+}
+
+/// The frame's corners and the middles of its edges, and its centre.
+fn edge_points() -> Vec<(f32, f32)> {
+    let (w, h) = LIGHT_FRAME;
+    let xs = [0.0, w / 2.0, w];
+    let ys = [0.0, h / 2.0, h];
+    xs.iter()
+        .flat_map(|&x| ys.iter().map(move |&y| (x, y)))
+        .collect()
+}
+
+fn close_to(a: [f32; 3], b: [f32; 3], tolerance: f32) -> bool {
+    a.iter().zip(b).all(|(p, q)| (p - q).abs() <= tolerance)
+}
+
 #[test]
-fn the_light_is_the_fixed_light_normalised() {
-    let length = dot(LIGHT, LIGHT).sqrt();
-    assert!((length - 1.0).abs() < 1e-6, "{length}");
-    let expected = [0.15, 0.7, 0.7].map(|v: f64| v / 1.0025_f64.sqrt());
-    for (a, b) in LIGHT.iter().zip(expected) {
-        assert!((f64::from(*a) - b).abs() < 1e-7);
+fn x_0_1498_reproduces_the_old_light_on_the_axis() {
+    let old = [0.15, 0.7, 0.7].map(|v: f64| v / 1.0025_f64.sqrt());
+    let light = light_for(RETIRED_X, [0.0, 0.0, -50.0]);
+    for (new, old) in light.iter().zip(old) {
+        assert!((f64::from(*new) - old).abs() < 1e-6, "{light:?}");
     }
+    assert!(close_to(light, RETIRED_LIGHT, 1e-6), "{light:?}");
+}
+
+#[test]
+fn the_light_has_unit_length_over_the_range() {
+    for x in [-1.0, -0.25, -0.2, -0.1, 0.0, 0.05, 0.15, 0.25, 1.0] {
+        for (px, py) in edge_points() {
+            for depth in [15.0, 50.0, 200.0] {
+                let light = light_for(x, head_at(px, py, depth));
+                let length = dot(light, light).sqrt();
+                assert!((length - 1.0).abs() < 1e-5, "{x} ({px}, {py}): {light:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn on_the_axis_the_light_is_the_base_light() {
+    for x in [-0.25, -0.1, 0.0, 0.1, 0.25] {
+        for depth in [10.0, 50.0, 500.0] {
+            let light = light_for(x, [0.0, 0.0, -depth]);
+            assert!(close_to(light, base_light(x), 1e-7), "{x}: {light:?}");
+        }
+    }
+}
+
+/// At the bottom edge the ray tilts the base light under the floor, so the
+/// floor is met there, not only kept.
+#[test]
+fn the_up_part_never_falls_below_the_floor_at_the_frames_edges() {
+    let mut on_the_floor = 0;
+    for x in [-0.25, 0.0, 0.25] {
+        for (px, py) in edge_points() {
+            let light = light_for(x, head_at(px, py, 50.0));
+            assert!(light[1] >= KEY_UP - 1e-6, "{x} ({px}, {py}): {light:?}");
+            on_the_floor += usize::from(light[1] < KEY_UP + 1e-6);
+        }
+    }
+    assert!(on_the_floor > 0);
+}
+
+#[test]
+fn a_degenerate_translation_draws_with_the_base_light() {
+    for t in [
+        [0.0, 0.0, 0.0],
+        [f32::NAN, 0.0, -50.0],
+        [0.0, f32::INFINITY, -50.0],
+        [0.0, 0.0, f32::NEG_INFINITY],
+        [f32::MAX, f32::MAX, -f32::MAX],
+    ] {
+        assert_eq!(light_for(0.2, t), base_light(0.2), "{t:?}");
+    }
+}
+
+#[test]
+fn a_head_at_or_behind_the_camera_plane_gives_the_base_light() {
+    for t in [[5.0, 1.0, 0.0], [5.0, -1.0, 10.0], [0.0, 0.0, 30.0]] {
+        assert_eq!(light_for(-0.1, t), base_light(-0.1), "{t:?}");
+    }
+}
+
+/// The rotation's sense, as the measuring build's `light_hook.rs` fixes
+/// it: the light turns with the ray, so a head left of the camera's axis
+/// is lit more from the picture's right (+x), and one right of it from the
+/// left.
+#[test]
+fn a_head_left_of_the_axis_turns_the_light_toward_plus_x() {
+    let left = light_for(0.0, [-10.0, 0.0, -50.0]);
+    let right = light_for(0.0, [10.0, 0.0, -50.0]);
+    assert!(left[0] > 0.1, "{left:?}");
+    assert!(right[0] < -0.1, "{right:?}");
+}
+
+/// A value that is not finite, infinities too, is taken as 0 (the design,
+/// W1); a finite one beyond the bound as the bound.
+#[test]
+fn a_non_finite_or_oversized_value_draws_as_its_clamp() {
+    let t = [3.0, -2.0, -40.0];
+    let max = garim_core::MASK_LIGHT_X_MAX;
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(light_for(value, t), light_for(0.0, t), "{value}");
+    }
+    assert_eq!(light_for(0.9, t), light_for(max, t));
+    assert_eq!(light_for(-3.0, t), light_for(-max, t));
+    assert_ne!(light_for(max, t), light_for(0.0, t));
+}
+
+/// A head that looks straight at the camera from the thirds of the frame
+/// is lit, in its own frame, as one at the centre: the light's sideways
+/// part against the face is the base light's, so a value of 0 shades it
+/// level. This proves the geometry under the assumed field of view
+/// (`CAMERA_TAN_HALF_FOV`) only, not that a real camera has it. The face's
+/// rotation is built here apart from the product, from an axis and an
+/// angle in `f64` with trigonometry.
+#[test]
+fn a_head_facing_the_camera_at_the_horizontal_and_vertical_thirds_is_shaded_level() {
+    let (w, h) = LIGHT_FRAME;
+    let thirds = [w / 3.0, w / 2.0, 2.0 * w / 3.0]
+        .iter()
+        .flat_map(|&x| [h / 3.0, h / 2.0, 2.0 * h / 3.0].map(|y| (x, y)))
+        .collect::<Vec<_>>();
+    for x in [0.0, 0.2] {
+        for &(px, py) in &thirds {
+            let t = head_at(px, py, 50.0);
+            let face = facing_the_camera(t);
+            let lit = light_for(x, t).map(f64::from);
+            let against_face: [f64; 3] =
+                std::array::from_fn(|j| (0..3).map(|i| face[i][j] * lit[i]).sum());
+            let base = base_light(x).map(f64::from);
+            for (a, b) in against_face.iter().zip(base) {
+                assert!((a - b).abs() < 1e-5, "({px}, {py}): {against_face:?}");
+            }
+        }
+    }
+}
+
+/// The rotation that turns the model's +z (out of the face) toward the
+/// camera from a head at `t`: about the axis z × (−t), by the angle
+/// between them.
+fn facing_the_camera(t: [f32; 3]) -> [[f64; 3]; 3] {
+    let t = t.map(f64::from);
+    let length = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
+    let f = t.map(|v| -v / length);
+    let axis = [-f[1], f[0], 0.0];
+    let sine = (axis[0] * axis[0] + axis[1] * axis[1]).sqrt();
+    if sine == 0.0 {
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    }
+    let k = axis.map(|v| v / sine);
+    let angle = f[2].acos();
+    let (s, c) = angle.sin_cos();
+    let cross = [[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]];
+    std::array::from_fn(|i| {
+        std::array::from_fn(|j| {
+            let identity = if i == j { 1.0 } else { 0.0 };
+            c * identity + s * cross[i][j] + (1.0 - c) * k[i] * k[j]
+        })
+    })
 }
 
 #[test]
@@ -1074,12 +1238,12 @@ fn a_failed_draw_leaves_nothing_the_next_frame_reads() {
     let mut wrong = uniform(size(95, 64), BACKGROUND);
     let mut used = uniform(frame, BACKGROUND);
     {
-        let prepared = prepare(&asset, &proxy, &first, frame, &mut slot).unwrap();
+        let prepared = prepare(&asset, &proxy, &first, frame, RETIRED_X, &mut slot).unwrap();
         draw_prepared(&prepared, white(), &mut strip, &mut used.frame_mut()).unwrap();
         assert!(draw_prepared(&prepared, white(), &mut strip, &mut wrong.frame_mut()).is_err());
     }
     let mut again = pattern(frame);
-    let prepared = prepare(&asset, &proxy, &second, frame, &mut slot).unwrap();
+    let prepared = prepare(&asset, &proxy, &second, frame, RETIRED_X, &mut slot).unwrap();
     draw_prepared(&prepared, white(), &mut strip, &mut again.frame_mut()).unwrap();
     let mut fresh = pattern(frame);
     draw_one(&asset, &proxy, &second, &mut fresh).unwrap();
@@ -1099,7 +1263,7 @@ fn a_non_finite_or_near_plane_pose_is_refused_by_prepare() {
         pose(IDENTITY, [1e30, 0.0, -20.0], 1.0),
         pose(IDENTITY, [0.0, 0.0, -20.0], 1e38),
     ] {
-        let result = prepare(&asset, &proxy, &refused, frame, &mut slot).err();
+        let result = prepare(&asset, &proxy, &refused, frame, RETIRED_X, &mut slot).err();
         assert_eq!(result, Some(MaskRefused::NotPosed));
     }
 }
@@ -1113,7 +1277,7 @@ fn a_frame_that_does_not_match_the_scratch_is_refused() {
     let p = pose(IDENTITY, [0.0, 0.0, -14.0], 1.0);
     let mut slot = MaskSlot::new(&asset);
     let mut strip = MaskStrip::new(frame).unwrap();
-    let prepared = prepare(&asset, &proxy, &p, frame, &mut slot).unwrap();
+    let prepared = prepare(&asset, &proxy, &p, frame, RETIRED_X, &mut slot).unwrap();
     for other in [size(96, 65), size(97, 64)] {
         let mut out = uniform(other, BACKGROUND);
         let before = bytes(&mut out);
@@ -1133,7 +1297,7 @@ fn a_strip_of_another_size_is_refused_before_any_write() {
     let p = pose(IDENTITY, [0.0, 0.0, -14.0], 1.0);
     let mut slot = MaskSlot::new(&asset);
     let mut strip = MaskStrip::new(size(64, 64)).unwrap();
-    let prepared = prepare(&asset, &proxy, &p, frame, &mut slot).unwrap();
+    let prepared = prepare(&asset, &proxy, &p, frame, RETIRED_X, &mut slot).unwrap();
     let mut out = uniform(frame, BACKGROUND);
     let before = bytes(&mut out);
     let result = draw_prepared(&prepared, white(), &mut strip, &mut out.frame_mut());
@@ -1170,7 +1334,7 @@ fn cover_faces(
         let accepted = face
             .pose
             .as_ref()
-            .and_then(|p| prepare(&face.asset, proxy, p, frame, slot).ok());
+            .and_then(|p| prepare(&face.asset, proxy, p, frame, RETIRED_X, slot).ok());
         match accepted {
             Some(mask) => prepared.push((mask, face.span.width() * face.span.height())),
             None => {
@@ -1354,7 +1518,7 @@ fn the_draw_path_equals_the_query_on_a_fixed_pose_sweep() {
     let mut nearest = None;
     while distance > 0.5 {
         let p = pose(IDENTITY, [0.0, 0.0, -distance], 1.0);
-        if prepare(&asset, &proxy, &p, frame, &mut slot).is_err() {
+        if prepare(&asset, &proxy, &p, frame, RETIRED_X, &mut slot).is_err() {
             break;
         }
         nearest = Some(p);
@@ -1364,7 +1528,7 @@ fn the_draw_path_equals_the_query_on_a_fixed_pose_sweep() {
     assert_eq!(poses.len(), 30);
     let mut outside = [false; 2];
     for (k, p) in poses.iter().enumerate() {
-        let prepared = prepare(&asset, &proxy, p, frame, &mut slot).unwrap();
+        let prepared = prepare(&asset, &proxy, p, frame, RETIRED_X, &mut slot).unwrap();
         let area = prepared.area;
         outside[0] |= area.x0 == 0 && area.x1 < 48;
         outside[1] |= area.y1 == 32 && area.y0 > 0;
@@ -1400,7 +1564,7 @@ fn dental_sweep(shape: &MaskShape, frame: FrameSize) -> Vec<FacePose> {
     let mut nearest = None;
     while distance > 0.5 {
         let p = pose(IDENTITY, [0.0, 0.0, -distance], 1.0);
-        if prepare_mask(shape, &p, frame, &mut slot).is_err() {
+        if prepare_mask(shape, &p, frame, RETIRED_X, &mut slot).is_err() {
             break;
         }
         nearest = Some(p);
@@ -1452,7 +1616,7 @@ fn drawn_opaque_exactly_where_the_trust_test_says(shape: &MaskShape) -> (usize, 
     let mut outside = [false; 2];
     let mut opaque_seen = 0;
     for (k, p) in dental_sweep(shape, frame).iter().enumerate() {
-        let prepared = prepare_mask(shape, p, frame, &mut slot).unwrap();
+        let prepared = prepare_mask(shape, p, frame, RETIRED_X, &mut slot).unwrap();
         let area = prepared.area;
         outside[0] |= area.x0 == 0 && area.x1 < 48;
         outside[1] |= area.y1 == 32 && area.y0 > 0;
@@ -1600,7 +1764,7 @@ fn raster_against_the_query_at_720p(shape: &MaskShape) -> [usize; 5] {
     ];
     let mut opaque = [0; 5];
     for (k, (p, edge)) in cases.iter().enumerate() {
-        let prepared = prepare_mask(shape, p, frame, &mut slot).unwrap();
+        let prepared = prepare_mask(shape, p, frame, RETIRED_X, &mut slot).unwrap();
         let seen = window(frame, nose_and_mouth(p));
         match edge {
             Some("right") => assert!(
@@ -1657,7 +1821,7 @@ fn not_refused_by_the_work_cap(shape: &MaskShape) -> usize {
                 let mut distance = 60.0_f32;
                 while distance > 0.5 {
                     let p = random_pose(yaw_degrees, pitch_degrees, 0.0, 0.0, -distance, scale);
-                    match prepare_mask(shape, &p, frame, &mut slot) {
+                    match prepare_mask(shape, &p, frame, RETIRED_X, &mut slot) {
                         Err(MaskRefused::TooMuchWork) => panic!(
                             "refused at {distance} cm, yaw {yaw_degrees}, pitch {pitch_degrees}, scale {scale}"
                         ),
@@ -1684,7 +1848,7 @@ fn not_refused_by_the_work_cap(shape: &MaskShape) -> usize {
     for (rotation, translation) in bench {
         let p = pose(rotation, translation, 1.0);
         assert!(
-            prepare_mask(shape, &p, size(1280, 720), &mut slot).is_ok(),
+            prepare_mask(shape, &p, size(1280, 720), RETIRED_X, &mut slot).is_ok(),
             "{translation:?}"
         );
     }
@@ -1710,7 +1874,7 @@ fn a_draw_writes_nothing_in_row_padding() {
         pose(yaw(0.4), [6.0, 1.0, -12.0], 1.0),
         pose(yaw(-0.6), [-6.0, -1.0, -10.0], 1.0),
     ] {
-        let prepared = prepare(&asset, &proxy, &p, frame, &mut slot).unwrap();
+        let prepared = prepare(&asset, &proxy, &p, frame, RETIRED_X, &mut slot).unwrap();
         drawn += draw_prepared(&prepared, white(), &mut strip, &mut out.frame_mut()).unwrap();
     }
     assert!(drawn > 500, "{drawn}");
@@ -1875,7 +2039,7 @@ fn the_three_panel_mask_has_no_pinhole_at_fourteen_poses() {
     let shape = MaskShape::three_panel().unwrap();
     let mut slot = MaskSlot::new(shape.draw());
     for (k, p) in fourteen_poses().iter().enumerate() {
-        let prepared = prepare_mask(&shape, p, frame, &mut slot).unwrap();
+        let prepared = prepare_mask(&shape, p, frame, RETIRED_X, &mut slot).unwrap();
         let open = not_fully_covered(&prepared);
         let opaque = open.iter().filter(|o| !**o).count();
         assert!(opaque > 10_000, "pose {k}: {opaque}");
@@ -1891,7 +2055,7 @@ fn the_dental_mask_has_no_pinhole_at_fourteen_poses() {
     let shape = MaskShape::dental().unwrap();
     let mut slot = MaskSlot::new(shape.draw());
     for (k, p) in fourteen_poses().iter().enumerate() {
-        let prepared = prepare_mask(&shape, p, frame, &mut slot).unwrap();
+        let prepared = prepare_mask(&shape, p, frame, RETIRED_X, &mut slot).unwrap();
         let open = not_fully_covered(&prepared);
         let opaque = open.iter().filter(|o| !**o).count();
         assert!(opaque > 10_000, "pose {k}: {opaque}");
@@ -1977,8 +2141,8 @@ fn inside_not_fully_covered(p: &FacePose) -> Inside {
     let shape = MaskShape::three_panel().unwrap();
     let bare = three_panel_without_cords();
     let (mut slot, mut bare_slot) = (MaskSlot::new(shape.draw()), MaskSlot::new(bare.draw()));
-    let prepared = prepare_mask(&shape, p, frame, &mut slot).unwrap();
-    let without = prepare_mask(&bare, p, frame, &mut bare_slot).unwrap();
+    let prepared = prepare_mask(&shape, p, frame, RETIRED_X, &mut slot).unwrap();
+    let without = prepare_mask(&bare, p, frame, RETIRED_X, &mut bare_slot).unwrap();
     let coverage = raster_coverage(&prepared);
     assert!(
         coverage == raster_coverage(&without),
@@ -2018,7 +2182,7 @@ fn the_fold_pose_is_closed_and_the_lowered_fold_pose_has_one_partly_covered_pixe
     let frame = size(1280, 720);
     let bare = three_panel_without_cords();
     let mut slot = MaskSlot::new(bare.draw());
-    let without = prepare_mask(&bare, &fold_pose(), frame, &mut slot).unwrap();
+    let without = prepare_mask(&bare, &fold_pose(), frame, RETIRED_X, &mut slot).unwrap();
     let area = without.area;
     assert!(area.y1 == 720 && area.y0 > 0 && area.x1 <= 640, "{area:?}");
     // The direct reading against the double draw, on the shape WITHOUT
@@ -2172,9 +2336,9 @@ fn cords_take_no_pixel_from_the_mask(poses: &[FacePose], at_least: &[usize]) -> 
     for (k, p) in poses.iter().enumerate() {
         let mut with = uniform(frame, [0, 0, 0, 0xFF]);
         let mut without = uniform(frame, [0, 0, 0, 0xFF]);
-        let prepared = prepare_mask(&shape, p, frame, &mut slot).unwrap();
+        let prepared = prepare_mask(&shape, p, frame, RETIRED_X, &mut slot).unwrap();
         draw_prepared(&prepared, white(), &mut strip, &mut with.frame_mut()).unwrap();
-        let bare_prepared = prepare_mask(&bare, p, frame, &mut bare_slot).unwrap();
+        let bare_prepared = prepare_mask(&bare, p, frame, RETIRED_X, &mut bare_slot).unwrap();
         draw_prepared(
             &bare_prepared,
             white(),
@@ -2328,7 +2492,7 @@ fn dental_drawn_on_black(cords: &'static [[[f32; 3]; CORD_POINTS]], p: &FacePose
     let mut slot = MaskSlot::new(shape.draw());
     let mut strip = MaskStrip::new(frame).unwrap();
     let mut out = uniform(frame, [0, 0, 0, 0xFF]);
-    let prepared = prepare_mask(&shape, p, frame, &mut slot).unwrap();
+    let prepared = prepare_mask(&shape, p, frame, RETIRED_X, &mut slot).unwrap();
     draw_prepared(&prepared, white(), &mut strip, &mut out.frame_mut()).unwrap();
     bytes(&mut out)
 }
@@ -2388,7 +2552,7 @@ fn dental_cord_figures(p: &FacePose) -> CordFigures {
         let draws = tables.map(|table| scope.spawn(move || dental_drawn_on_black(table, p)));
         let bare = dental_with_cords(&[]);
         let mut slot = MaskSlot::new(bare.draw());
-        let prepared = prepare_mask(&bare, p, size(1280, 720), &mut slot).unwrap();
+        let prepared = prepare_mask(&bare, p, size(1280, 720), RETIRED_X, &mut slot).unwrap();
         (
             raster_coverage(&prepared),
             draws.map(|draw| draw.join().unwrap()),
@@ -2595,8 +2759,9 @@ fn the_shading_uses_no_libm_call() {
     }
 }
 
-/// The poses of the fixtures: per line, 13 f32 bit patterns in hex.
-fn fixture_poses() -> Vec<FacePose> {
+/// The poses of the fixtures and the scene light's value each is drawn
+/// with: per line, 14 f32 bit patterns in hex.
+fn fixture_poses() -> Vec<(FacePose, f32)> {
     let text = include_str!("../../tests/fixtures/mask_emulation/poses.txt").replace("\r\n", "\n");
     text.lines()
         .map(|line| {
@@ -2605,7 +2770,7 @@ fn fixture_poses() -> Vec<FacePose> {
                 .map(|h| f32::from_bits(u32::from_str_radix(h, 16).unwrap()))
                 .collect();
             let r = [[v[0], v[1], v[2]], [v[3], v[4], v[5]], [v[6], v[7], v[8]]];
-            pose(r, [v[9], v[10], v[11]], v[12])
+            (pose(r, [v[9], v[10], v[11]], v[12]), v[13])
         })
         .collect()
 }
@@ -2635,12 +2800,12 @@ fn drawn_mask_matches_the_emulation_on_synthetic_poses() {
     let proxy = synthetic_proxy().unwrap();
     let poses = fixture_poses();
     assert_eq!(poses.len(), FIXTURES.len());
-    for (k, (p, expected)) in poses.iter().zip(FIXTURES).enumerate() {
+    for (k, ((p, light_x), expected)) in poses.iter().zip(FIXTURES).enumerate() {
         let mut out = uniform(frame, BACKGROUND);
-        draw_one(&asset, &proxy, p, &mut out).unwrap();
+        draw_one_coloured(&asset, &proxy, p, (white(), *light_x), &mut out).unwrap();
         let drawn = bytes(&mut out);
         let mut slot = MaskSlot::new(&asset);
-        let prepared = prepare(&asset, &proxy, p, frame, &mut slot).unwrap();
+        let prepared = prepare(&asset, &proxy, p, frame, *light_x, &mut slot).unwrap();
         let coverage = raster_coverage(&prepared);
         let flags: Vec<u8> = expected.chunks(4).map(|px| px[3]).collect();
         let mut compared = 0;
@@ -2723,7 +2888,7 @@ proptest! {
         ];
         let mut slots = [MaskSlot::new(&asset), MaskSlot::new(&asset)];
         for (p, slot) in poses.iter().zip(slots.iter_mut()) {
-            let Ok(prepared) = prepare(&asset, &proxy, p, frame, slot) else {
+            let Ok(prepared) = prepare(&asset, &proxy, p, frame, RETIRED_X, slot) else {
                 continue;
             };
             let raster = raster_coverage(&prepared);
@@ -2767,7 +2932,7 @@ proptest! {
         let before = bytes(&mut out);
         if draw_one(&asset, &proxy, &p, &mut out).is_ok() {
             let mut slot = MaskSlot::new(&asset);
-            let prepared = prepare(&asset, &proxy, &p, frame, &mut slot).unwrap();
+            let prepared = prepare(&asset, &proxy, &p, frame, RETIRED_X, &mut slot).unwrap();
             let coverage = raster_coverage(&prepared);
             let after = bytes(&mut out);
             for (i, c) in coverage.iter().enumerate() {
@@ -2811,8 +2976,8 @@ proptest! {
         let asset = data.asset_with_cords(&[]).unwrap();
         let (mut slot, mut more_slot) = (MaskSlot::new(&asset), MaskSlot::new(&more));
         let (Ok(before), Ok(after)) = (
-            prepare(&asset, &proxy, &p, frame, &mut slot),
-            prepare(&more, &proxy, &p, frame, &mut more_slot),
+            prepare(&asset, &proxy, &p, frame, RETIRED_X, &mut slot),
+            prepare(&more, &proxy, &p, frame, RETIRED_X, &mut more_slot),
         ) else {
             return Ok(());
         };

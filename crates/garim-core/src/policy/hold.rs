@@ -38,6 +38,7 @@ use std::time::Duration;
 use crate::cover::{CoverPlan, CoverRegion, RegionDraw, Slot, StandRequest};
 use crate::error::StageError;
 use crate::frame::{CaptureTime, FrameStamp};
+use crate::policy::light::LightSample;
 use crate::pose::FacePose;
 use crate::signal::{
     BLUR_DWELL, Covering, MINIMUM_STAND, PolicyConfig, PolicyOutput, STAND_ALONE, STAND_WITH_OTHERS,
@@ -466,6 +467,18 @@ impl Observed<'_, '_> {
         self.targets
     }
 
+    /// Feeds the scene light this frame's samples, by slot (index 0 for
+    /// [`Slot::First`]): one per face given landmarks, `None` for a slot
+    /// with no sample. Call it before [`Observed::plan_with_poses`] so the
+    /// frame's plan carries the value it leads to. A sample that is not
+    /// finite or whose face is turned past 35 degrees contributes nothing;
+    /// a frame of a new capture generation clears the value first; a frame
+    /// whose capture time is not after the last contributing one's changes
+    /// nothing. Never fails, allocates nothing, logs nothing.
+    pub fn feed_light(&mut self, samples: [Option<LightSample>; 2]) {
+        self.policy.light.feed(self.input.stamp, samples);
+    }
+
     /// Phase two with no pose: [`Observed::plan_with_poses`] with
     /// `[None; 2]`, so every `Mask` region is planned without a pose and a
     /// cover of the style blurs it.
@@ -727,6 +740,7 @@ impl CoverPolicy {
                     && let Some(pose) = at_slot(frame.poses, slot)
                 {
                     plan.set_mask_pose(slot, pose);
+                    plan.set_mask_light(self.light.value_for(frame.input.stamp.generation()));
                 }
             }
         }

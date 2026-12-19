@@ -54,7 +54,7 @@ pub(crate) struct RegionPlan {
 }
 
 /// One call of the cover.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Compose {
     /// The call's number, from 0: the mark it writes.
     pub(crate) sequence: u64,
@@ -73,6 +73,9 @@ pub(crate) struct Compose {
     /// What the output said of the matte, with `--matte` and a cover call
     /// that drew (`matte.rs`); `None` otherwise.
     pub(crate) matte: Option<MatteUse>,
+    /// The scene light's value the call drew masks with, as
+    /// `CoverInput::mask_light` gave it (0 for a plan with no mask pose).
+    pub(crate) mask_light: f32,
 }
 
 fn draw_of(draw: RegionDraw) -> Draw {
@@ -113,6 +116,7 @@ pub(crate) fn compose_of(input: &CoverInput<'_>, sequence: u64) -> Compose {
         listed,
         inner_error: false,
         matte: None,
+        mask_light: input.mask_light(),
     }
 }
 
@@ -670,6 +674,7 @@ mod tests {
             listed: [None; MOST_REGIONS],
             inner_error: false,
             matte: None,
+            mask_light: 0.0,
         }
     }
 

@@ -16,7 +16,9 @@
 //! regions with each track's draw choice (a mask with its slot) and gate
 //! verdict, and where that gate call's landmark crop came from (the
 //! track's box or the face's last landmarks), why a neutral frame with no
-//! fallback was sent, whether it came after the last live frame), then
+//! fallback was sent, the scene light's value the cover drew its masks
+//! with (a number the plan carried, read through `CoverInput::mask_light`),
+//! whether it came after the last live frame), then
 //! totals and a verdict. The crop's source is
 //! recovered by order: the landmark wrapper keeps the current frame's runs
 //! (their crops and whether the face was present) under the gate's lock,
@@ -489,7 +491,7 @@ counts include calls that had not returned at the stop.
 Header lines start with #. One line per sent frame, tab-separated:
   <send> <seen ms> <kind> <policy> <fallback> <tag> <age ms>
   <planned> <corners> <stand> <regions> <plans> <cause> <cover_blurred>
-  <trailing|->
+  <mask_light> <trailing|->
 <kind> is live, stood, again, kept, whole, neutral, lost or ?;
 <cause> is why a neutral frame with no fallback was sent, as the
 pipeline's status named that very frame (the header's legend), - where
@@ -497,6 +499,9 @@ the reader's status copy did not name it, and on every other row;
 <cover_blurred> is blurred when the cover drew a mask region of the frame
 as its blur, no when it did not, - where the reader's status copy was not
 exactly that row's, on a lost row and on a frame sent again;
+<mask_light> is the scene light's value the cover drew the frame's masks
+with, four decimals (0 where the plan drew no mask by a pose), - for a
+send no cover call made, ? where the call cannot be told;
 <tag> is the clip frame shown (read from four corner tags), - where the
 policy keeps no camera picture, ? where it cannot be read; <planned> is
 the clip frame whose plan the cover drew (joined by the mark the example
@@ -3079,10 +3084,13 @@ mod tests {
     fn the_usage_text_names_the_cover_blurred_column() {
         let usage = USAGE.replace("\r\n", "\n").replace('\n', " ");
         for words in [
-            "<plans> <cause> <cover_blurred>   <trailing|->",
+            "<plans> <cause> <cover_blurred>   <mask_light> <trailing|->",
             "<cover_blurred> is blurred when the cover drew a mask region of the frame as its blur, no when \
              it did not, - where the reader's status copy was not exactly that row's, on a lost row and on a \
              frame sent again;",
+            "<mask_light> is the scene light's value the cover drew the frame's masks with, four decimals \
+             (0 where the plan drew no mask by a pose), - for a send no cover call made, ? where the call \
+             cannot be told;",
         ] {
             assert!(usage.contains(words), "{words}");
         }
@@ -3803,6 +3811,7 @@ mod tests {
             listed: [Some(region), None, None, None],
             inner_error: false,
             matte: None,
+            mask_light: 0.0,
         });
         measured.calls = composes.counts(1);
         measured.composes = composes;
@@ -4691,6 +4700,7 @@ mod tests {
             listed: [None; plan::MOST_REGIONS],
             inner_error: false,
             matte: None,
+            mask_light: 0.0,
         });
         let calls = composes.counts(1);
         let table = plan::DetectTable::with_frames(3);
@@ -4745,7 +4755,7 @@ mod tests {
         let body: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
         assert_eq!(
             body,
-            ["0\t50.0\tlive\tcovered\t-\t0\t50.0\t0\t4\t0\t0\tnone\t-\t-\t-"]
+            ["0\t50.0\tlive\tcovered\t-\t0\t50.0\t0\t4\t0\t0\tnone\t-\t-\t0.0000\t-"]
         );
         assert!(!text.contains("# frame columns:"));
         let totals: Vec<&str> = text
@@ -5940,8 +5950,9 @@ mod tests {
 # a neutral row the policy planned prints neutral-policy, and a plan that compose refused prints its own word: both have a fallback and no cause
 # cause column: a word is exact (the status copy the reader took for that row named that very sent frame); - on a neutral row with no fallback means the copy no longer held, or after 1000 copies more did not yet hold, that row's cause: unknown, never guessed; on every other row - is the only value; the totals' neutral causes come from the final status, not from the reader; the totals' capture-timeout rows named can be fewer than the capture-timeout count when rows went unnamed; with --frames each of them also gets a t line (t, a tab, seen_ms) after the f lines
 # cover_blurred column: blurred when the cover drew a mask region of that frame as its blur (no pose, no shape, or the mask refused), no when it did not, both from the status copy the reader took for that row when it was exactly that row's (it had counted that frame and none after it); - otherwise, on a lost row and on a frame sent again: unknown, never guessed
-# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause cover_blurred trailing
-0	50.0	live	covered	-	0	50.0	0	4	0	0	none	-	-	-
+# mask_light column: the scene light's value the cover call drew that frame's masks with, as the plan gave it to the cover (0 before the light's first contribution, for a plan with no mask pose and for a late plan), four decimals; - for a send no cover call made, ? where the call cannot be told
+# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause cover_blurred mask_light trailing
+0	50.0	live	covered	-	0	50.0	0	4	0	0	none	-	-	0.0000	-
 # sends 1: again 0, live 1, stood 0, kept 0, neutral 0, whole 0, lost 0, ? 0
 # feed: delivered 2, skipped 0, unreadable 0, late max 0.0 ms, late mean 0.0 ms, late over a frame period 0
 # status: sent 1, neutral_sent 0, not_sent 0, dropped_pairs 0, late 0, composed_frames 0, resent 0, sent_late 0, late_sends 0

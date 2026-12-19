@@ -10,7 +10,7 @@
 //! frame drawn over an all-black camera and one over an all-white camera.
 
 use garim_core::test_support::{
-    fake_plan, fake_plan_standing, fixed_generation, region_drawn, set_mask_pose,
+    fake_plan, fake_plan_standing, fixed_generation, region_drawn, set_mask_light, set_mask_pose,
 };
 use garim_core::{
     CoverMargin, CoverPlan, CoverPolicy, CoverRegion, FaceLandmarks, FaceLostSetting, FacePose,
@@ -762,6 +762,45 @@ fn one_face_plan(camera: &FrameBuffer) -> CoverPlan {
         &[drawn_as(rect(50, 15, 60, 60), FIRST)],
         &[(Slot::First, yawed(0.0, [0.0, 0.0, -40.0]))],
     )
+}
+
+/// The mean 8-bit luma of the pixels `opaque` marks, left of column 78
+/// and right of column 82 (the mask of `one_face_plan` is centred on
+/// column 80).
+fn halves(sent: &Sent, opaque: &[bool]) -> (f64, f64) {
+    let width = frame_size().width() as usize;
+    let (mut left, mut right) = ((0.0, 0.0), (0.0, 0.0));
+    for (i, [b, g, r, _]) in sent.pixels.iter().enumerate() {
+        let luma = 0.0722 * f64::from(*b) + 0.7152 * f64::from(*g) + 0.2126 * f64::from(*r);
+        let side = match i % width {
+            x if opaque[i] && x < 78 => &mut left,
+            x if opaque[i] && x > 82 => &mut right,
+            _ => continue,
+        };
+        *side = (side.0 + luma, side.1 + 1.0);
+    }
+    (left.0 / left.1, right.0 / right.1)
+}
+
+/// The scene light's sign from the plan to the pixels: the plan's light at
+/// +0.25 (lit from the picture's right) makes the mask's right half
+/// brighter than at 0 and than its own left half; at -0.25 the reverse.
+#[test]
+fn a_positive_value_brightens_the_masks_right_half() {
+    let camera = pattern(frame_size());
+    let drawn_at = |x: f32| {
+        let mut plan = one_face_plan(&camera);
+        set_mask_light(&mut plan, x);
+        sent(&mut white_dental(), &camera, &plan)
+    };
+    let opaque = opaque_set(white_dental, &one_face_plan(&camera));
+    let (left_0, right_0) = halves(&drawn_at(0.0), &opaque);
+    let (left_plus, right_plus) = halves(&drawn_at(0.25), &opaque);
+    let (left_minus, right_minus) = halves(&drawn_at(-0.25), &opaque);
+    assert!(right_plus > right_0 + 1.0, "{right_plus} {right_0}");
+    assert!(right_plus > left_plus + 1.0, "{right_plus} {left_plus}");
+    assert!(left_minus > left_0 + 1.0, "{left_minus} {left_0}");
+    assert!(left_minus > right_minus + 1.0, "{left_minus} {right_minus}");
 }
 
 /// Which pixels `plan` leaves alone with a fresh cover made by `make`:

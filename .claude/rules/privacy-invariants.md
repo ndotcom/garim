@@ -274,6 +274,19 @@ that weakens one needs an ADR and explicit user approval.
   capture generation, freed with the track, never logged, written,
   compared with anything or matched across faces or time (maintainer,
   2026-12-05).
+  A third one is the scene light's of ADR-0025's amendment of
+  2026-12-19: per capture generation, one number: the left-to-right
+  brightness slope of the skin of the faces given landmarks, scaled and
+  averaged slowly, and its averaging state; from faces' pixels; carried
+  to the drawing by the frame's plan as its mask poses are; cleared on
+  a new capture generation and whenever the cover policy is made anew
+  (a start, a capture error other than a timeout, the rebuild after a
+  panic, and every other reset of the policy), and held otherwise;
+  never logged or written by the product, never compared with anything
+  or matched across faces or time (the development example that
+  replays clips prints it; shown to the maintainer in plain words and
+  approved on 2026-12-20: "응"; entered by the coordinator on
+  2026-12-19; wording to be reviewed by them).
 - The freeze of ADR-0004's amendment keeps one covered output frame in
   memory for re-sending, dropped in another capture generation and
   never logged or written.

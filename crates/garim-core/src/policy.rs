@@ -36,9 +36,12 @@ use crate::signal::{Covering, FaceLostSetting, PersonSignal, PolicyConfig, Polic
 use crate::track::{FaceTrack, Observation, TrackId};
 
 mod hold;
+mod light;
 
 use hold::{Hold, MaskState};
 pub use hold::{LandmarkTarget, MaskReadiness, Observed};
+use light::SceneLight;
+pub use light::{LightSample, MASK_LIGHT_X_MAX};
 
 /// Face records: tracks of this frame plus faces remembered past the grace
 /// period, which outlive their tracks.
@@ -134,6 +137,11 @@ pub struct CoverPolicy {
     /// record to another index must move `masks[i]` with it; today no code
     /// moves a record.
     masks: [MaskState; RECORDS],
+    /// The scene light (`light.rs`), fed through [`Observed::feed_light`]
+    /// and read by the health-mask style's plans. Cleared with the policy
+    /// (`new`, `reset`) and on a new capture generation; kept through an
+    /// error, a capture silence and the style's hold being dropped.
+    light: SceneLight,
     /// Test only: never set a record's `refused` bit, to show that with
     /// both readiness facts equal the bit changes no plan.
     #[cfg(test)]
@@ -328,6 +336,7 @@ impl CoverPolicy {
             inherited: [None; CoverPolicy::MAX_FACES],
             hold: None,
             masks: [MaskState::NONE; RECORDS],
+            light: SceneLight::new(),
             #[cfg(test)]
             never_refused: false,
         }
@@ -482,6 +491,10 @@ impl CoverPolicy {
                 if self.hold.take().is_some() {
                     self.masks = [MaskState::NONE; RECORDS];
                 }
+                // Also when no feed comes in this generation (the style
+                // off, every landmark run failing): the earlier value and
+                // its averaging state are not kept.
+                self.light = SceneLight::new();
                 self.run = Some(Run {
                     generation,
                     started: None,

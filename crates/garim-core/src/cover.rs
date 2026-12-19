@@ -212,6 +212,9 @@ pub struct CoverPlan {
     /// plan (privacy-invariants, "No recognition, no templates"). Never
     /// printed, compared or kept past `begin`.
     mask_poses: [Option<FacePose>; 2],
+    /// The scene light's value for this plan's masks, set beside a mask
+    /// pose; 0 otherwise. Never printed; cleared with the poses.
+    mask_light: f32,
 }
 
 impl CoverPlan {
@@ -230,12 +233,13 @@ impl CoverPlan {
             stamp: None,
             stand: None,
             mask_poses: [None; 2],
+            mask_light: 0.0,
         }
     }
 
     /// Starts the plan for the frame `stamp` came from, under `policy`.
-    /// Clears the regions, keeping their capacity, the stand request and the
-    /// mask poses.
+    /// Clears the regions, keeping their capacity, the stand request, the
+    /// mask poses and the mask light.
     ///
     /// Regions are in the stamped frame's pixel space, so a plan computed on
     /// a downscaled inference picture is stamped from, and expressed in, the
@@ -246,6 +250,7 @@ impl CoverPlan {
         self.policy = policy;
         self.stand = None;
         self.mask_poses = [None; 2];
+        self.mask_light = 0.0;
     }
 
     /// Stores `pose` as `slot`'s mask pose. Only the policy stores one, and
@@ -272,13 +277,27 @@ impl CoverPlan {
         }
     }
 
-    /// Forgets the plan's mask poses and nothing else: the policy, regions,
-    /// stamp and stand request stay. The output loop calls it before a plan
+    /// Stores the scene light's value for this plan's masks. The policy
+    /// stores it beside a mask pose it has just stored; test support may
+    /// set it alone.
+    pub(crate) fn set_mask_light(&mut self, x: f32) {
+        self.mask_light = x;
+    }
+
+    /// The mask light, whatever frame the caller is drawing; the check that
+    /// it is this plan's frame is [`crate::CoverInput::mask_light`]'s.
+    pub(crate) fn mask_light(&self) -> f32 {
+        self.mask_light
+    }
+
+    /// Forgets the plan's mask poses and its mask light (back to 0) and
+    /// nothing else: the policy, regions, stamp and stand request stay. The output loop calls it before a plan
     /// whose frame was drawn is shelved, and on a plan returned unused, so
     /// that a pose lives only in a plan whose frame is still to be drawn
     /// (ADR-0025, section 2). Never fails, allocates nothing.
     pub fn clear_mask_poses(&mut self) {
         self.mask_poses = [None; 2];
+        self.mask_light = 0.0;
     }
 
     /// Asks for the standing picture on this plan. Only the policy asks, and
@@ -528,6 +547,26 @@ mod tests {
             RegionDraw::Mask(Slot::Second),
         ];
         assert_eq!(draws, masks);
+    }
+
+    #[test]
+    fn begin_and_clear_mask_poses_return_the_light_to_zero() {
+        let mut plan = masked_plan();
+        plan.set_mask_light(0.125);
+        plan.clear_mask_poses();
+        assert_eq!(plan.mask_light(), 0.0);
+        plan.set_mask_light(0.125);
+        plan.begin(stamp(), PolicyOutput::Covered);
+        assert_eq!(plan.mask_light(), 0.0);
+    }
+
+    #[test]
+    fn cover_plan_debug_prints_no_light() {
+        let mut plan = masked_plan();
+        plan.set_mask_light(0.234_567);
+        let printed = format!("{plan:?} {plan:#?}");
+        assert!(!printed.contains("0.234567"), "{printed}");
+        assert!(!printed.contains("light"), "{printed}");
     }
 
     #[test]

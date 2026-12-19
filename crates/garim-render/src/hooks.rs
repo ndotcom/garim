@@ -302,15 +302,16 @@ impl MaskBench {
     /// plan, never from the pose) into `out`, which holds the picture they
     /// are drawn over. Returns the pixels drawn fully covered. A refused
     /// mask is skipped, without the region's blur the product draws in its
-    /// place. `Err` as the draw returns it: a frame of another size or
-    /// format than `new`'s.
+    /// place. The masks are lit with the scene light's value 0, the
+    /// product's before any contribution. `Err` as the draw returns it: a
+    /// frame of another size or format than `new`'s.
     pub fn draw(&mut self, poses: &[FacePose], out: &mut FrameMut<'_>) -> Result<u32, StageError> {
         let size = out.size();
         let [first, second] = &mut self.slots;
         let mut prepared = [first, second]
             .into_iter()
             .zip(poses)
-            .map(|(slot, pose)| prepare_mask(&self.shape, pose, size, slot).ok());
+            .map(|(slot, pose)| prepare_mask(&self.shape, pose, size, 0.0, slot).ok());
         let masks = [prepared.next().flatten(), prepared.next().flatten()];
         let mut opaque = 0;
         let colour = mask_colour(MASK_WHITE);
