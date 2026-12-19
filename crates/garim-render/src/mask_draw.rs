@@ -28,7 +28,7 @@
 //!   and [`MaskStrip::new`].
 //! - `f32` with basic operations and `sqrt` only: no `powf`, `exp`, `powi`
 //!   or `mul_add` at run time (the tone curve is the table of
-//!   `tone_table.rs`, the sRGB decode that of `lin_table.rs`; x^8 is
+//!   `tone_table.rs`, the sRGB decode `garim_core::SRGB_TO_LINEAR`; x^8 is
 //!   three squarings), so the output is the same
 //!   on every platform.
 //! - No panicking index and no `unwrap`; a frame that does not match is
@@ -49,7 +49,6 @@
 //!   cover calls on a new capture generation and when it is told to forget
 //!   poses; ADR-0025).
 
-mod lin_table;
 mod tone_table;
 
 #[cfg(test)]
@@ -57,7 +56,8 @@ mod tone_table;
 mod tests;
 
 use garim_core::{
-    CAMERA_TAN_HALF_FOV, FacePose, FrameMut, FrameSize, PixelFormat, StageError, project,
+    CAMERA_TAN_HALF_FOV, FacePose, FrameMut, FrameSize, PixelFormat, SRGB_TO_LINEAR as LIN,
+    StageError, project,
 };
 
 use crate::frame_cover::RETRY;
@@ -68,7 +68,6 @@ use crate::mask_geometry::{
     Facing, HeadProxy, MaskMesh, MaskShape, PosedBuffers, PosedMask, Snapped, pose_mask,
 };
 use crate::settings::{Bgr, MASK_WHITE};
-use lin_table::LIN;
 use tone_table::{TONE, X_MAX};
 
 /// The dental mask's base colour for the picked colour `picked`: linear,

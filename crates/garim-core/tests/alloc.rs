@@ -21,7 +21,10 @@
 //! its minimum, a live plan after the bound with a face blurred into its
 //! dwell, a candidate rotated, a frame phase one finds neutral, a landmark
 //! error, a dropped token, a plan left with no region, a face-lost frame,
-//! and `update` clearing the hold.
+//! and `update` clearing the hold. Every observed frame feeds the scene
+//! light one usable and one non-finite sample (`Observed::feed_light`), so
+//! its first contribution, its mean, a frame whose time went back and a new
+//! generation's clearing are counted too.
 //!
 //! A small counting allocator local to this test binary (the test-only
 //! exception in `rust.md`) counts the allocations and reallocations made on
@@ -43,9 +46,9 @@ use garim_core::test_support::{FakeCover, fixed_generation};
 use garim_core::{
     CaptureTime, Cover, CoverInput, CoverMargin, CoverPlan, CoverPolicy, Covering, FaceLandmarks,
     FaceLostSetting, FacePose, FaceTrack, Fallback, FrameBuffer, FrameMut, FrameSize, FrameStamp,
-    LandmarkPoint, LandmarkTarget, MaskReadiness, Matte, Observation, OutputLoan, PersonSignal,
-    PixelFormat, PixelRect, PolicyConfig, PolicyInput, PolicyOutput, Recovery, Stage, StageError,
-    TrackId, compose, compose_with_matte,
+    LandmarkPoint, LandmarkTarget, LightSample, MaskReadiness, Matte, Observation, OutputLoan,
+    PersonSignal, PixelFormat, PixelRect, PolicyConfig, PolicyInput, PolicyOutput, Recovery, Stage,
+    StageError, TrackId, compose, compose_with_matte,
 };
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -487,7 +490,8 @@ fn plan_masked(
     poses: [Option<FacePose>; 2],
 ) -> (PolicyOutput, bool) {
     let config = PolicyConfig::default();
-    let token = policy.observe(input, &config, plan);
+    let mut token = policy.observe(input, &config, plan);
+    token.feed_light(LIGHT);
     let entry = |listed: Option<TrackId>, ready: [u32; 2]| {
         listed.map(|track| {
             let fits = ready.contains(&track.0);
@@ -518,6 +522,18 @@ fn plan_masked(
     };
     (output, plan.stand().is_some())
 }
+
+/// The scene-light samples every observed frame of the script feeds.
+const LIGHT: [Option<LightSample>; 2] = [
+    Some(LightSample {
+        slope: 0.3,
+        yaw_degrees: 10.0,
+    }),
+    Some(LightSample {
+        slope: f32::NAN,
+        yaw_degrees: 0.0,
+    }),
+];
 
 /// One frame of the mask-hold script: generation, time, tracks, the
 /// landmark answer, and the expected output and stand request.

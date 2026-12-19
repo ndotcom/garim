@@ -836,26 +836,6 @@ fn white_maps_to_the_constant_bit_for_bit() {
 }
 
 #[test]
-fn the_lin_table_equals_the_srgb_decode() {
-    for (v, &entry) in LIN.iter().enumerate() {
-        let exact = decode(v as u8);
-        let rounded = exact as f32;
-        assert_eq!(entry.to_bits(), rounded.to_bits(), "entry {v}");
-        if exact > 0.0 {
-            // Far from a rounding midpoint, so a last-place difference
-            // between two platforms' `powf` cannot move the entry.
-            let f = f64::from(rounded);
-            let up = f64::from(f32::from_bits(rounded.to_bits() + 1));
-            let down = f64::from(f32::from_bits(rounded.to_bits() - 1));
-            let gap = (exact - (f + up) / 2.0)
-                .abs()
-                .min((exact - (f + down) / 2.0).abs());
-            assert!(gap > 1e-12 * exact, "entry {v} lies near a midpoint");
-        }
-    }
-}
-
-#[test]
 fn the_mapping_is_monotone_and_bounded() {
     let grey = |v: u8| Bgr {
         blue: v,

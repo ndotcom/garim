@@ -252,6 +252,23 @@ impl<'a> CoverInput<'a> {
         self.plan.mask_pose(slot).filter(|_| this_frame)
     }
 
+    /// The scene light's value for this frame's masks (ADR-0025's
+    /// amendment): the plan's value when the plan was made for this very
+    /// frame (its stamp equals the frame's, as for
+    /// [`CoverInput::mask_pose`]), else 0, the base light; a late plan
+    /// draws no mask anyway. Always finite and within
+    /// ±[`MASK_LIGHT_X_MAX`](crate::MASK_LIGHT_X_MAX): 0 before the scene
+    /// light has a contribution in this capture generation and for a plan
+    /// with no mask pose. Never logged.
+    pub fn mask_light(&self) -> f32 {
+        let this_frame = self.plan.stamp() == Some(self.frame.stamp());
+        if this_frame {
+            self.plan.mask_light()
+        } else {
+            0.0
+        }
+    }
+
     /// The person matte to composite this frame under (ADR-0028): `Some`
     /// only when one was offered and [`Matte::usable_for`] this very frame
     /// (stamped, of its capture generation, run on it or on one at most
@@ -1571,6 +1588,32 @@ mod tests {
             let input = CoverInput::new(frame, &plan);
             assert!(input.mask_pose(Slot::Second).is_none(), "{case}");
         }
+    }
+
+    #[test]
+    fn cover_input_gives_the_light_for_its_own_frame_only() {
+        let mut f = Fixture::new();
+        let planned = f.input.frame(generation(), 5, at(50));
+        let mut plan = plan_with_a_pose(&planned);
+        crate::test_support::set_mask_light(&mut plan, -0.125);
+        assert_eq!(CoverInput::new(planned, &plan).mask_light(), -0.125);
+        let later = f.input.frame(generation(), 6, at(83));
+        assert!(refusal(&later, &plan, &config(), &f.slot.frame_mut()).is_none());
+        let other_generation = f.input.frame(fixed_generation(2), 5, at(50));
+        for frame in [later, other_generation] {
+            assert_eq!(CoverInput::new(frame, &plan).mask_light(), 0.0);
+        }
+    }
+
+    #[test]
+    fn a_late_plan_gives_no_light() {
+        let mut f = Fixture::new();
+        let planned = f.input.frame(generation(), 5, at(50));
+        let mut plan = plan_with_a_pose(&planned);
+        crate::test_support::set_mask_light(&mut plan, 0.25);
+        let late = f.input.frame(generation(), 7, at(116));
+        assert!(refusal(&late, &plan, &config(), &f.slot.frame_mut()).is_none());
+        assert_eq!(CoverInput::new(late, &plan).mask_light(), 0.0);
     }
 
     #[test]

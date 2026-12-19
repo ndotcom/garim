@@ -271,6 +271,13 @@ pub fn set_mask_pose(plan: &mut CoverPlan, slot: Slot, pose: FacePose) {
     plan.set_mask_pose(slot, pose);
 }
 
+/// Stores `x` as `plan`'s mask light, whatever its regions and poses and
+/// whatever its size: a plan the policy never makes. Outside `garim-core`
+/// only this function stores a light.
+pub fn set_mask_light(plan: &mut CoverPlan, x: f32) {
+    plan.set_mask_light(x);
+}
+
 /// The mask poses `plan` holds, by slot (index 0 for [`Slot::First`]),
 /// whatever frame it is drawn for; for tests that check a pose was cleared.
 pub fn mask_poses(plan: &CoverPlan) -> [Option<FacePose>; 2] {

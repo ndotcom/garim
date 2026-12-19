@@ -6,6 +6,7 @@
 use super::*;
 use crate::cover::{RegionDraw, Slot, StandRequest};
 use crate::policy::hold::{Shown, StandRun};
+use crate::policy::light::{LightSample, SceneLight};
 use crate::pose::FacePose;
 use crate::test_support::{mask_poses, policy_config, set_mask_pose};
 
@@ -85,6 +86,8 @@ struct MaskRig {
     targets: [Option<TrackId>; 2],
     /// The poses `run_at` gives phase two, by slot.
     poses: [Option<FacePose>; 2],
+    /// The scene-light samples `run_at` feeds the token, by slot.
+    light: [Option<LightSample>; 2],
 }
 
 impl MaskRig {
@@ -103,6 +106,7 @@ impl MaskRig {
             config,
             targets: [None; 2],
             poses: [None; 2],
+            light: [None; 2],
         }
     }
 
@@ -140,11 +144,12 @@ impl MaskRig {
     ) -> PolicyOutput {
         let stamp = self.stamp_at(time);
         let input = self.input(stamp, inference);
-        let token = self
+        let mut token = self
             .rig
             .policy
             .observe(&input, &self.config, &mut self.rig.plan);
         let targets = token.targets();
+        token.feed_light(self.light);
         let output = token.plan_with_poses(answer(targets), self.poses);
         self.targets = targets;
         assert_eq!(output, self.rig.plan.policy());
@@ -2080,5 +2085,102 @@ proptest! {
                 }
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The scene light (ADR-0025's amendment): fed through the token, kept in the
+// policy, carried by the plan beside a mask pose.
+
+/// The policy's scene-light value for the rig's generation.
+fn light_of(m: &MaskRig) -> f32 {
+    let generation = fixed_generation(m.rig.generation);
+    m.rig.policy.light.value_for(generation)
+}
+
+/// A posed rig that has planned A masked at 0 ms with one contribution,
+/// and feeds nothing after it.
+fn lit_rig() -> (MaskRig, FaceTrack) {
+    let a = face(1, 40);
+    let mut m = posed_rig();
+    m.light = [
+        Some(LightSample {
+            slope: 0.5,
+            yaw_degrees: 0.0,
+        }),
+        None,
+    ];
+    m.step(0, &[a], &[(1, Fit::Yes)]);
+    assert_eq!(m.draws(), [(Some(1), FIRST)]);
+    assert!(light_of(&m) > 0.0);
+    m.light = [None; 2];
+    (m, a)
+}
+
+#[test]
+fn the_value_is_cleared_when_the_policy_is_made_anew() {
+    let (mut m, _) = lit_rig();
+    m.rig.policy.reset(&mut m.rig.plan);
+    assert_eq!(light_of(&m), 0.0);
+    assert!(m.rig.policy.light == SceneLight::new());
+}
+
+#[test]
+fn the_value_is_held_through_an_error_a_capture_silence_and_the_style_off() {
+    let (mut m, a) = lit_rig();
+    let held = light_of(&m).to_bits();
+    assert_eq!(m.rig.feed(33, Err(pose_error())), PolicyOutput::Neutral);
+    assert_eq!(light_of(&m).to_bits(), held, "a tracker error");
+    m.run_at(at(66), Ok(&[a]), |_| Err(pose_error()));
+    assert_eq!(light_of(&m).to_bits(), held, "a landmark error");
+    observe_and_drop(&mut m, 100, &[a], Dropped::AtOnce);
+    assert_eq!(light_of(&m).to_bits(), held, "a dropped token");
+    m.rig.policy.capture_silence(&mut m.rig.plan);
+    assert_eq!(light_of(&m).to_bits(), held, "a capture silence");
+    m.update(133, &[a]);
+    assert_eq!(light_of(&m).to_bits(), held, "the style off");
+}
+
+#[test]
+fn the_plan_carries_the_value_beside_a_mask_pose_and_zero_otherwise() {
+    let (mut m, a) = lit_rig();
+    assert_eq!(m.rig.plan.mask_light(), light_of(&m));
+    // Masked without a pose: no light.
+    m.poses = [None; 2];
+    m.step(33, &[a], &[(1, Fit::Yes)]);
+    assert_eq!(m.draws(), [(Some(1), FIRST)]);
+    assert_eq!(m.rig.plan.mask_light(), 0.0);
+    // Blurred beside a pose given for its slot: no light.
+    let (mut m, a) = lit_rig();
+    m.step(33, &[a], &[]);
+    assert_eq!(m.draws(), [(Some(1), BLUR)]);
+    assert_eq!(pose_scales(&m), NO_POSE);
+    assert_eq!(m.rig.plan.mask_light(), 0.0);
+    // A neutral plan: no light.
+    let (mut m, a) = lit_rig();
+    m.run_at(at(33), Ok(&[a]), |_| Err(pose_error()));
+    assert_eq!(m.rig.plan.mask_light(), 0.0);
+}
+
+#[test]
+fn a_value_of_an_earlier_generation_never_reaches_a_plan_of_a_new_one() {
+    let (mut m, a) = lit_rig();
+    m.rig.new_generation();
+    m.step(0, &[a], &[(1, Fit::Yes)]);
+    assert_eq!(m.draws(), [(Some(1), FIRST)]);
+    assert_eq!(pose_scales(&m), [Some(1.0), None]);
+    assert_eq!(m.rig.plan.mask_light(), 0.0);
+}
+
+#[test]
+fn the_debug_text_of_the_policy_and_the_plan_holds_no_light_value() {
+    let (m, _) = lit_rig();
+    let x = light_of(&m);
+    let printed = format!(
+        "{:?} {:#?} {:?} {:#?}",
+        m.rig.policy, m.rig.policy, m.rig.plan, m.rig.plan
+    );
+    for number in [format!("{x}"), format!("{x:?}")] {
+        assert!(!printed.contains(&number), "{number} in {printed}");
     }
 }
