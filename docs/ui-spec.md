@@ -1609,9 +1609,15 @@ fixed value as the camera select's guard in 7.)
   possible here" reasons (three were reachable before it; it adds "not
   in Applications" and "the camera is off", and gives "cannot be
   changed" its second cause, a copy the user may not write); installing
-  and not installed come with the slice that installs. Until the unattended slice a press is the only
-  way anything is fetched: "offered" is shown with automatic update on
-  as well, and the line "나중에 가림이 다시 시도해요" is not reachable.
+  and not installed come with the slice that installs. With automatic update on a
+  newer version is fetched without a press (slice G9e): after a failed
+  automatic download the line is "새 버전을 받지 못했어요: <x.y.z>.
+  나중에 가림이 다시 시도해요." with the button 지금 설치 beside it (a
+  press fetches again and, at the screen, goes on to install); the next
+  attempt by Garim itself is the next check that finds the version.
+  "Offered" can still stand with the setting on (a check that ended
+  while it was off; a lasting condition that withheld the download): it
+  keeps the pressed line and its button.
   While the camera extension's state is unknown the line shows nothing
   of the install: no offer, no "ready" and no camera-off line, which is
   shown only while the extension is known to be off (ADR-0029's second
@@ -1636,14 +1642,16 @@ fixed value as the camera select's guard in 7.)
     switched on): "새 버전이 나왔어요: <x.y.z>. 지금 설치를 누르면
     받아서 설치해요.".
   - Fetching: "새 버전을 받고 있어요: <x.y.z>".
-  - Ready: with automatic update on, no button, "새 버전을 받았어요:
-    <x.y.z>. 가림 창을 닫아 두고 카메라를 쓰는 앱이 없으면 가림이
-    설치를 시도해요."; otherwise with the button, "… 지금 설치를 누르면
-    설치해요."; after a press refused because an app is using the
-    camera, "… 카메라를 쓰는 앱이 있어서 지금은 설치할 수 없어요.".
-    Until the unattended slice, ready has its button and the line "…
-    지금 설치를 누르면 설치해요" whatever the switch says: nothing else
-    would install it. A pressed download that ends goes on to install
+  - Ready, always with the button 지금 설치 (the maintainer,
+    2026-12-19: a user who wants the version now must have a way): with
+    automatic update on the line is "새 버전을 받았어요: <x.y.z>. 가림
+    창을 닫아 두고 카메라를 쓰는 앱이 없으면 가림이 설치를 시도해요.";
+    with it off, "… 지금 설치를 누르면 설치해요."; after a press
+    refused because an app is using the camera, or after an unattended
+    install was postponed by a reader that is still counted when the
+    window is opened, "… 카메라를 쓰는 앱이 있어서 지금은 설치할 수
+    없어요.". Only the line differs by the switch; the button and the
+    releases row are the same under both. A pressed download that ends goes on to install
     by itself, with no further press, only while the window is visible
     and focused on the Version screen at the download's end, with no
     wake since the press; otherwise, and when a condition of the
