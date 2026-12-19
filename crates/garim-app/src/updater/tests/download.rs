@@ -899,11 +899,14 @@ fn the_deadline_and_the_stall_bound_are_what_the_plan_names() {
 /// The sweep of the update directory is called at a start through
 /// `clear_update_leftovers`, defined there too; that one call is pinned by
 /// `the_leftovers_are_cleared_from_one_place`. The place is read only
-/// through `platform::place_of_this_copy`, and a press reaches the
-/// download only through `download_update`, `update_file`, `Stop`,
-/// `UpdateFile` and `DownloadError`, re-exported there, and the client's
-/// maker `make_get_body`; so `GetBody` and `DownloadError` are not
-/// guarded names.
+/// through `platform::place_of_this_copy`, and the window (on a press, or
+/// by itself with 자동 업데이트 on) reaches the download only through
+/// `download_update`, `update_file`, `Stop`, `UpdateFile` and
+/// `DownloadError`, re-exported there, and the client's maker
+/// `make_get_body`; so `GetBody` and `DownloadError` are not guarded
+/// names. The window also names the unattended install's idle count
+/// (`IdleMinutes`, `Gaps`) from `updater::schedule`, which is not file
+/// work and is not guarded.
 #[test]
 fn the_window_never_names_the_file_work() {
     let files = product_files();

@@ -29550,6 +29550,12 @@ fn with_x_ready_a_check_that_finds_x_plus_one_fetches_nothing_and_the_install_th
         rig.app.install_shown,
         InstallShown::Ready(version_of("0.2.0"))
     );
+    let asked = until_read_asked(&mut rig, 500);
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_step(asked + 500, gaps_of(500));
+    let begun = rig.app.installing.zip.as_ref().map(|zip| zip.version);
+    assert_eq!(begun, Some(version_of("0.2.0")));
+    assert_eq!(take_download_spawns(), 0);
 }
 
 #[test]
@@ -29623,12 +29629,19 @@ fn after_nothing_moved_a_check_that_finds_x_plus_one_fetches_nothing() {
 fn after_a_wrong_file_a_check_that_finds_x_plus_one_fetches_it_and_the_unattended_begin_is_x_plus_ones()
  {
     let wrong = Outcome::Prepared(crate::updater::Prepared::WrongFile);
-    let (rig, spawns) = fetched_after_an_end("wrong-file", wrong, false);
+    let (mut rig, spawns) = fetched_after_an_end("wrong-file", wrong, false);
     assert_eq!(spawns, 1);
     assert_eq!(
         rig.app.install_shown,
         InstallShown::Downloading(version_of("0.3.0"))
     );
+    run_held_download();
+    let asked = until_read_asked(&mut rig, 5800);
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_step(asked + 500, gaps_of(500));
+    assert!(rig.app.installing.sealed);
+    let begun = rig.app.installing.zip.as_ref().map(|zip| zip.version);
+    assert_eq!(begun, Some(version_of("0.3.0")));
 }
 
 #[test]
@@ -29710,23 +29723,34 @@ fn a_ready_file_hidden_with_every_row_holding_asks_one_read_after_five_minutes()
 
 /// Four hidden minutes, then `broken` makes one pass at 240.5 s that
 /// breaks the count; four more minutes ask nothing, and five full minutes
-/// after the break ask one read.
-fn the_count_restarts_on(name: &str, broken: impl FnOnce(&mut DownloadRig, u64)) {
+/// of counted gaps after the break ask one read. When the breaking pass
+/// does not hold (`holds_at_break` false), the next pass is the first
+/// that holds and its gap is not counted: the read comes one pass later.
+fn the_count_restarts_on(
+    name: &str,
+    holds_at_break: bool,
+    broken: impl FnOnce(&mut DownloadRig, u64),
+) {
     let mut rig = ready_auto_rig(name);
     let before = rig.driver.refreshes();
     rig.hidden_until(500, 240_000, 500);
     let at = 240_500;
     broken(&mut rig, at);
+    let full = if holds_at_break {
+        at + FIVE_MINUTES_MS
+    } else {
+        at + 500 + FIVE_MINUTES_MS
+    };
     rig.hidden_until(at + 500, at + 240_000, 500);
-    rig.hidden_until(at + 240_500, at + FIVE_MINUTES_MS - 500, 500);
+    rig.hidden_until(at + 240_500, full - 500, 500);
     assert_eq!(rig.driver.refreshes(), before, "{name}: no read yet");
-    rig.hidden_step(at + FIVE_MINUTES_MS, gaps_of(500));
+    rig.hidden_step(full, gaps_of(500));
     assert_eq!(rig.driver.refreshes(), before + 1, "{name}: one read");
 }
 
 #[test]
 fn the_idle_count_is_restarted_by_a_shown_window() {
-    the_count_restarts_on("count-shown", |rig, at| {
+    the_count_restarts_on("count-shown", false, |rig, at| {
         rig.app.gaps_now = gaps_of(500);
         readers_at(ReaderCount::Known(0), Some(rig.instant(at)));
         rig.logic_at(at, Some(true), Some(true));
@@ -29735,7 +29759,7 @@ fn the_idle_count_is_restarted_by_a_shown_window() {
 
 #[test]
 fn the_idle_count_is_restarted_by_a_counted_reader() {
-    the_count_restarts_on("count-reader", |rig, at| {
+    the_count_restarts_on("count-reader", false, |rig, at| {
         rig.app.gaps_now = gaps_of(500);
         readers_at(ReaderCount::Known(1), Some(rig.instant(at)));
         rig.hidden_at(at);
@@ -29744,7 +29768,7 @@ fn the_idle_count_is_restarted_by_a_counted_reader() {
 
 #[test]
 fn the_idle_count_is_restarted_by_a_loop() {
-    the_count_restarts_on("count-loop", |rig, at| {
+    the_count_restarts_on("count-loop", false, |rig, at| {
         rig.app.install_seam.no_loop = |_| false;
         rig.hidden_step(at, gaps_of(500));
         rig.app.install_seam.no_loop = |_| true;
@@ -29753,7 +29777,7 @@ fn the_idle_count_is_restarted_by_a_loop() {
 
 #[test]
 fn the_idle_count_is_restarted_by_a_setup_not_at_rest() {
-    the_count_restarts_on("count-setup", |rig, at| {
+    the_count_restarts_on("count-setup", false, |rig, at| {
         rig.driver.set_requests_at_rest(false);
         rig.hidden_step(at, gaps_of(500));
         rig.driver.set_requests_at_rest(true);
@@ -29762,7 +29786,7 @@ fn the_idle_count_is_restarted_by_a_setup_not_at_rest() {
 
 #[test]
 fn the_idle_count_is_restarted_by_a_wake() {
-    the_count_restarts_on("count-wake", |rig, at| {
+    the_count_restarts_on("count-wake", true, |rig, at| {
         let woke = Gaps {
             monotonic: Duration::from_millis(500),
             wall: Duration::from_millis(2600),
@@ -29773,7 +29797,7 @@ fn the_idle_count_is_restarted_by_a_wake() {
 
 #[test]
 fn the_idle_count_is_restarted_by_a_stretched_pass() {
-    the_count_restarts_on("count-stretched", |rig, at| {
+    the_count_restarts_on("count-stretched", true, |rig, at| {
         rig.hidden_step(at, gaps_of(6000));
     });
 }
@@ -29795,17 +29819,31 @@ fn a_download_that_ends_after_an_hour_of_hidden_passes_begins_nothing_before_fiv
         rig.app.install_shown,
         InstallShown::Ready(version_of("0.2.0"))
     );
-    // The pass that reads the download's end counts its own gap: the file
-    // became ready somewhere inside it.
+    // The pass that reads the download's end is the first that holds, and
+    // its own gap is not counted: the file became ready somewhere inside it.
     let ready_at = hour + 500;
-    rig.hidden_until(ready_at + 500, ready_at + FIVE_MINUTES_MS - 1000, 500);
-    assert_eq!(rig.driver.refreshes(), before);
-    rig.hidden_until(
-        ready_at + FIVE_MINUTES_MS - 500,
-        ready_at + FIVE_MINUTES_MS,
-        500,
-    );
-    assert_eq!(rig.driver.refreshes(), before + 1);
+    rig.hidden_until(ready_at + 500, ready_at + FIVE_MINUTES_MS - 500, 500);
+    assert_eq!(rig.driver.refreshes(), before, "at ready + 299.5 s");
+    rig.hidden_step(ready_at + FIVE_MINUTES_MS, gaps_of(500));
+    assert_eq!(rig.driver.refreshes(), before + 1, "at ready + 300 s");
+}
+
+/// The gap of the pass in which every row first holds was spent before
+/// they held: it is not counted, so five full minutes of holding passes
+/// follow it before the read.
+#[test]
+fn the_pass_in_which_the_conditions_first_hold_counts_nothing() {
+    let mut rig = ready_auto_rig("first-holding");
+    let before = rig.driver.refreshes();
+    rig.app.gaps_now = gaps_of(500);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(500)));
+    rig.logic_at(500, Some(true), Some(true));
+    let first = 5400;
+    rig.hidden_step(first, gaps_of(4900));
+    rig.hidden_until(first + 500, first + FIVE_MINUTES_MS - 500, 500);
+    assert_eq!(rig.driver.refreshes(), before, "299.5 s counted");
+    rig.hidden_step(first + FIVE_MINUTES_MS, gaps_of(500));
+    assert_eq!(rig.driver.refreshes(), before + 1, "300 s counted");
 }
 
 /// A read past its bound unserved, and a read that failed, begin nothing
@@ -29830,31 +29868,34 @@ fn nothing_begins_on_a_failed_or_unserved_read_and_the_next_read_waits_a_full_co
         assert!(rig.app.installing.unattended_read.is_none(), "{case}");
         assert!(!rig.app.installing.sealed, "{case}");
         assert!(rig.app.installing.zip.is_none(), "{case}");
-        rig.hidden_until(dropped + 500, dropped + 299_500, 500);
+        // The pass after the drop is the first that holds again: its gap
+        // is not counted, so five full minutes end one pass later.
+        rig.hidden_until(dropped + 500, dropped + FIVE_MINUTES_MS, 500);
         assert_eq!(
             rig.driver.refreshes(),
             before + 1,
-            "{case}: at drop + 299.5 s"
+            "{case}: at drop + 300 s"
         );
-        rig.hidden_step(dropped + FIVE_MINUTES_MS, gaps_of(500));
+        rig.hidden_step(dropped + FIVE_MINUTES_MS + 500, gaps_of(500));
         assert_eq!(
             rig.driver.refreshes(),
             before + 2,
-            "{case}: at drop + 300 s"
+            "{case}: at drop + 300.5 s"
         );
     }
 }
 
 /// The stated limit: a driver that never serves is asked one read per
-/// full count, each followed by the read's bound: six reads by 1 860 s,
-/// five by 1 857 s.
+/// full count. Each read is dropped 11.5 s after it was asked (its bound),
+/// and the pass after the drop counts nothing, so the reads come at 300 s
+/// and then every 312 s: the sixth at 1 860 s, five by 1 859.5 s.
 #[test]
 fn a_driver_that_never_serves_is_asked_one_read_per_full_count() {
     let mut rig = ready_auto_rig("never-serves");
     let before = rig.driver.refreshes();
-    rig.hidden_until(500, 1_857_000, 500);
+    rig.hidden_until(500, 1_859_500, 500);
     assert_eq!(rig.driver.refreshes(), before + 5);
-    rig.hidden_until(1_857_500, 1_860_000, 500);
+    rig.hidden_step(1_860_000, gaps_of(500));
     assert_eq!(rig.driver.refreshes(), before + 6);
 }
 
@@ -29887,6 +29928,515 @@ fn under_a_zero_bound_an_unserved_read_is_dropped_in_the_next_pass_and_a_served_
     assert!(rig.app.installing.unattended_read.is_some());
     rig.hidden_step(FIVE_MINUTES_MS + 500, gaps_of(500));
     assert!(rig.app.installing.unattended_read.is_none());
+    assert!(!begun(&rig.app));
+
+    let mut rig = ready_auto_rig("zero-bound-served");
+    rig.app.install_seam.fresh_read_within = Duration::ZERO;
+    let asked = until_read_asked(&mut rig, 500);
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_step(asked + 500, gaps_of(500));
+    assert!(rig.app.installing.sealed, "served late, it still counts");
+}
+
+// ---- the unattended begin ----
+
+/// Hidden passes every 500 ms from `from_ms` until the unattended read is
+/// asked, within ten minutes; the instant of the pass that asked it.
+fn until_read_asked(rig: &mut DownloadRig, from_ms: u64) -> u64 {
+    let mut ms = from_ms;
+    while rig.app.installing.unattended_read.is_none() {
+        assert!(ms <= from_ms + 2 * FIVE_MINUTES_MS, "no read was asked");
+        rig.hidden_step(ms, gaps_of(500));
+        ms += 500;
+    }
+    ms - 500
+}
+
+/// The install's jobs run inline: the prepare answers ready, the swap
+/// done and a discard clean; the lock's release succeeds, and each launch
+/// is recorded with its start and whether it wants the front.
+fn unattended_launches(rig: &mut DownloadRig) -> Arc<Mutex<Vec<(UpdateStart, bool)>>> {
+    rig.app.install_seam.spawn = install_inline;
+    rig.app.install_seam.run = Arc::new(|job, _, _, _| match job {
+        Job::Prepare(_) => Outcome::Prepared(crate::updater::Prepared::Ready),
+        Job::Swap(_) => Outcome::Swapped(crate::platform::Swapped::Done { touched: true }),
+        Job::Discard => Outcome::Discarded(true),
+    });
+    let launches = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&launches);
+    rig.app.install_seam.launch = Box::new(move |start, front, done| {
+        recorded.lock().expect("the launches").push((start, front));
+        done(Launch::Launched);
+    });
+    rig.app.restart_seam.release = Box::new(|| true);
+    launches
+}
+
+/// A served read seals in the pass that takes the answer, and the machine
+/// launches the new Garim as an unattended start, behind.
+#[test]
+fn the_unattended_begin_passes_its_kind_to_the_machine() {
+    let mut rig = ready_auto_rig("unattended-kind");
+    let launches = unattended_launches(&mut rig);
+    let asked = until_read_asked(&mut rig, 500);
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_step(asked + 500, gaps_of(500));
+    assert!(rig.app.installing.sealed, "sealed in the answer's pass");
+    rig.hidden_until(asked + 1000, asked + 8000, 500);
+    assert_eq!(
+        *launches.lock().expect("the launches"),
+        [(UpdateStart::Unattended, false)]
+    );
+}
+
+/// [`ready_auto_rig`] whose unattended install began at the returned
+/// instant: its jobs as [`unattended_launches`] answers them, started by
+/// `spawn`.
+fn sealed_unattended(name: &str, spawn: Spawn) -> (DownloadRig, u64) {
+    let mut rig = ready_auto_rig(name);
+    let _ = unattended_launches(&mut rig);
+    rig.app.install_seam.spawn = spawn;
+    let asked = until_read_asked(&mut rig, 500);
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_step(asked + 500, gaps_of(500));
+    assert!(rig.app.installing.sealed, "the unattended install began");
+    (rig, asked + 500)
+}
+
+/// Whether the install was begun: sealed, or a file named for it.
+fn begun(app: &App) -> bool {
+    app.installing.sealed || app.installing.zip.is_some()
+}
+
+#[test]
+fn a_read_served_in_a_pass_seals_in_that_pass() {
+    let mut rig = ready_auto_rig("served-seals");
+    let asked = until_read_asked(&mut rig, 500);
+    let version = version_of("0.2.0");
+    assert_eq!(rig.app.install_shown, InstallShown::Ready(version));
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_step(asked + 500, gaps_of(500));
+    assert!(rig.app.installing.unattended_read.is_none());
+    assert!(rig.app.installing.sealed);
+    assert_eq!(rig.app.install_shown, InstallShown::Installing(version));
+}
+
+/// A pass in which a reader is counted drops the read: its answer, served
+/// afterwards, begins nothing.
+#[test]
+fn a_served_read_arriving_after_holds_broke_begins_nothing() {
+    let mut rig = ready_auto_rig("served-after-break");
+    let asked = until_read_asked(&mut rig, 500);
+    rig.app.gaps_now = gaps_of(500);
+    readers_at(ReaderCount::Known(1), Some(rig.instant(asked + 500)));
+    rig.hidden_at(asked + 500);
+    assert!(rig.app.installing.unattended_read.is_none());
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_step(asked + 1000, gaps_of(500));
+    rig.hidden_step(asked + 1500, gaps_of(500));
+    assert!(!begun(&rig.app));
+}
+
+/// The window opened while the read is outstanding drops it; nothing
+/// begins on its answer, 버전 shows the file ready under the automatic
+/// note with no leaving sentence, and no error is logged.
+#[test]
+fn the_window_opened_while_the_read_is_outstanding_drops_it_and_no_installing_line_was_drawn() {
+    let mut rig = ready_auto_rig("read-opened");
+    let asked = until_read_asked(&mut rig, 500);
+    let version = version_of("0.2.0");
+    let text = crate::test_log::captured(|| {
+        rig.acting(asked + 100, |app, ctx, _| app.show_on(ctx, Screen::Version));
+        assert!(rig.app.installing.unattended_read.is_none());
+        assert_eq!(rig.app.install_shown, InstallShown::Ready(version));
+        rig.driver.serve_refreshes(LastRead::Answered);
+        for ms in [asked + 500, asked + 1000] {
+            readers_at(ReaderCount::Known(0), Some(rig.instant(ms)));
+            rig.at(ms);
+            assert!(!begun(&rig.app), "{ms}");
+            let look = rig.app.update_look().expect("버전 is shown");
+            assert_eq!(look.install, InstallShown::Ready(version), "{ms}");
+            assert_eq!(look.note, UpdateNote::Automatic, "{ms}");
+            assert!(!look.leaving_note, "{ms}");
+        }
+    });
+    assert!(!text.contains(" ERROR "), "{text}");
+}
+
+/// The window opened during an unattended seal ends it at once; the
+/// first shown pass shows the file ready under the automatic note,
+/// without the leaving sentence.
+#[test]
+fn the_window_opened_during_an_unattended_seal_ends_it_and_shows_ready_under_the_automatic_note_without_the_leaving_sentence()
+ {
+    let (mut rig, sealed) = sealed_unattended("seal-opened", install_held);
+    // As the tray's Open does, after the hidden pass's own install step.
+    let ctx = rig.ctx.clone();
+    let text = traced(|| rig.app.show_on(&ctx, Screen::Version));
+    assert!(text.contains("end=\"postponed-demand\""), "{text}");
+    assert!(!rig.app.installing.sealed);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(sealed + 500)));
+    rig.at(sealed + 500);
+    let look = rig.app.update_look().expect("버전 is shown");
+    assert_eq!(look.install, InstallShown::Ready(version_of("0.2.0")));
+    assert_eq!(look.note, UpdateNote::Automatic);
+    assert!(!look.leaving_note);
+}
+
+/// A served answer in a pass that saw a wake begins nothing.
+#[test]
+fn a_wake_drops_the_outstanding_read() {
+    let mut rig = ready_auto_rig("read-wake");
+    let asked = until_read_asked(&mut rig, 500);
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.app.woke_now = true;
+    rig.hidden_step(asked + 500, gaps_of(500));
+    assert!(rig.app.installing.unattended_read.is_none());
+    rig.hidden_step(asked + 1000, gaps_of(500));
+    assert!(!begun(&rig.app));
+}
+
+#[test]
+fn a_demand_drops_the_outstanding_read() {
+    let mut rig = ready_auto_rig("read-demand");
+    let asked = until_read_asked(&mut rig, 500);
+    let ctx = rig.ctx.clone();
+    rig.app.demand_now(&ctx);
+    assert!(rig.app.installing.unattended_read.is_none());
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_step(asked + 500, gaps_of(500));
+    assert!(!begun(&rig.app));
+}
+
+/// The tray's Quit and the exit path each drop the read.
+#[test]
+fn a_quit_drops_the_outstanding_read() {
+    let mut rig = ready_auto_rig("read-tray-quit");
+    let asked = until_read_asked(&mut rig, 500);
+    let ctx = rig.ctx.clone();
+    rig.app.tray_quit(&ctx, rig.instant(asked + 100));
+    assert!(rig.app.installing.unattended_read.is_none(), "tray");
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_step(asked + 500, gaps_of(500));
+    assert!(!begun(&rig.app), "tray");
+
+    let mut rig = ready_auto_rig("read-exit");
+    until_read_asked(&mut rig, 500);
+    eframe::App::on_exit(&mut rig.app, None);
+    assert!(rig.app.installing.unattended_read.is_none(), "exit");
+    assert!(!begun(&rig.app), "exit");
+}
+
+/// A press of 지금 설치 while the read is outstanding drops it and goes
+/// the pressed way: a pending press of its own, and the new Garim
+/// launched in front as a pressed start.
+#[test]
+fn a_press_while_the_read_is_outstanding_goes_the_pressed_way() {
+    let mut rig = ready_auto_rig("read-press");
+    let launches = unattended_launches(&mut rig);
+    let asked = until_read_asked(&mut rig, 500);
+    rig.app.ask_install();
+    assert!(rig.app.installing.unattended_read.is_none());
+    assert!(rig.app.installing.pending.is_some_and(|p| !p.hand_on));
+    rig.driver.serve_refreshes(LastRead::Answered);
+    let mut ms = asked + 500;
+    while launches.lock().expect("the launches").is_empty() {
+        assert!(ms <= asked + 10_000, "no launch");
+        readers_at(ReaderCount::Known(0), Some(rig.instant(ms)));
+        rig.at(ms);
+        ms += 500;
+    }
+    assert_eq!(
+        *launches.lock().expect("the launches"),
+        [(UpdateStart::Pressed, true)]
+    );
+}
+
+/// After the machine postponed an unattended install (a wake), the next
+/// read comes after five full minutes of holding passes: the pass after
+/// the postponement is the first that holds and counts nothing.
+#[test]
+fn after_a_postponement_the_install_is_asked_again_only_after_another_full_five_minutes() {
+    let (mut rig, sealed) = sealed_unattended("postponed-again", install_held);
+    let before = rig.driver.refreshes();
+    let postponed = sealed + 500;
+    rig.app.woke_now = true;
+    let text = traced(|| rig.hidden_step(postponed, gaps_of(500)));
+    assert!(text.contains("end=\"postponed-woke\""), "{text}");
+    assert!(!rig.app.installing.sealed);
+    rig.hidden_until(postponed + 500, postponed + FIVE_MINUTES_MS, 500);
+    assert_eq!(rig.driver.refreshes(), before, "at postponed + 300 s");
+    rig.hidden_step(postponed + FIVE_MINUTES_MS + 500, gaps_of(500));
+    assert_eq!(rig.driver.refreshes(), before + 1, "at postponed + 300.5 s");
+}
+
+/// `begin` refused on the unattended path for a reader or a loop (not
+/// reachable from a pass, where the count does not run then): no pending
+/// phase, nothing remembered, nothing sealed. A press would be held, or
+/// wait for the loop.
+#[test]
+fn an_unattended_begin_refused_for_a_reader_or_a_loop_leaves_no_pending_phase_and_held_false() {
+    for case in ["reader", "loop"] {
+        let mut rig = ready_auto_rig(&format!("refused-{case}"));
+        rig.driver.serve_refreshes(LastRead::Answered);
+        rig.hidden_step(500, gaps_of(500));
+        let now = rig.instant(600);
+        if case == "reader" {
+            readers_at(ReaderCount::Known(1), Some(now));
+        } else {
+            readers_at(ReaderCount::Known(0), Some(now));
+            rig.app.install_seam.no_loop = |_| false;
+        }
+        let next = rig
+            .app
+            .try_begin(None, now, crate::updater::InstallAsked::Unattended);
+        assert_eq!(next, Next::Ended, "{case}");
+        assert!(rig.app.installing.pending.is_none(), "{case}");
+        assert!(!rig.app.installing.held, "{case}");
+        assert!(!begun(&rig.app), "{case}");
+    }
+}
+
+// ---- the ends of an unattended install, the setting, the pressed path ----
+
+/// A reader counted while an unattended install is sealed ends it held:
+/// 버전, opened while the reader is still counted, shows the held line;
+/// at a known zero the file is ready again under the automatic note.
+#[test]
+fn an_unattended_install_postponed_by_a_reader_shows_the_held_line_then_ready_with_its_button_at_a_known_zero()
+ {
+    let (mut rig, sealed) = sealed_unattended("held-by-reader", install_held);
+    let version = version_of("0.2.0");
+    rig.app.gaps_now = gaps_of(500);
+    readers_at(ReaderCount::Known(1), Some(rig.instant(sealed + 500)));
+    rig.hidden_at(sealed + 500);
+    assert!(!rig.app.installing.sealed);
+    assert!(rig.app.installing.held);
+    let ctx = rig.ctx.clone();
+    rig.app.show_on(&ctx, Screen::Version);
+    readers_at(ReaderCount::Known(1), Some(rig.instant(sealed + 1000)));
+    rig.at(sealed + 1000);
+    let look = rig.app.update_look().expect("버전 is shown");
+    assert_eq!(look.install, InstallShown::ReadyHeld(version));
+    readers_at(ReaderCount::Known(0), Some(rig.instant(sealed + 1500)));
+    rig.at(sealed + 1500);
+    let look = rig.app.update_look().expect("버전 is shown");
+    assert_eq!(look.install, InstallShown::Ready(version));
+    assert_eq!(look.note, UpdateNote::Automatic);
+    assert_eq!(
+        crate::window::info_view::install_enabled(&look),
+        Some(true),
+        "the button"
+    );
+}
+
+/// An unattended install whose prepare failed: a failure that leaves the
+/// run open (the version tried) and one that spends it are shown under the
+/// automatic note, and no read is asked for an hour after either.
+#[test]
+fn after_a_failure_spent_and_tried_hold_under_the_automatic_note() {
+    use crate::updater::Prepared;
+    let cases = [
+        ("tried", Outcome::Prepared(Prepared::Unreadable)),
+        (
+            "spent",
+            Outcome::Prepared(Prepared::Unpack(crate::platform::UnpackError::Place)),
+        ),
+    ];
+    for (case, answer) in cases {
+        let (mut rig, sealed) = sealed_unattended(&format!("failed-{case}"), install_inline);
+        rig.app.install_seam.run = Arc::new(move |job, _, _, _| match job {
+            Job::Prepare(_) => answer.clone(),
+            _ => Outcome::NotStarted,
+        });
+        rig.hidden_until(sealed + 500, sealed + 6000, 500);
+        assert!(!rig.app.installing.running(), "{case}");
+        let version = version_of("0.2.0");
+        assert_eq!(
+            rig.app.install_shown,
+            InstallShown::Failed(InstallRetry::Again, version),
+            "{case}"
+        );
+        assert_eq!(rig.app.update_note(), UpdateNote::Automatic, "{case}");
+        let before = rig.driver.refreshes();
+        rig.hidden_until(sealed + 6500, sealed + 6500 + 3_600_000, 500);
+        assert_eq!(rig.driver.refreshes(), before, "{case}: no read in an hour");
+        assert!(!begun(&rig.app), "{case}");
+    }
+}
+
+/// The setting planted off while the window stays hidden ends a sealed
+/// unattended install by the setting's row: 버전 then shows the file
+/// ready with the pressed line.
+#[test]
+fn the_setting_turned_off_ends_a_sealed_unattended_install() {
+    let (mut rig, sealed) = sealed_unattended("sealed-setting-off", install_held);
+    rig.app.saved.user.auto_update = AutoUpdate::Off;
+    let text = traced(|| rig.hidden_step(sealed + 500, gaps_of(500)));
+    assert!(
+        text.contains("end=\"postponed-blocked-setting-off\""),
+        "{text}"
+    );
+    assert!(!rig.app.installing.sealed);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+    assert_eq!(rig.app.update_note(), UpdateNote::Pressed);
+}
+
+/// The setting turned off while Garim's own download runs: the download
+/// finishes and rests ready under the pressed note, and nothing is asked
+/// by itself after.
+#[test]
+fn the_setting_turned_off_during_an_automatic_download_lets_it_finish_at_ready_with_the_pressed_line()
+ {
+    let mut rig = auto_rig("download-setting-off");
+    rig.script.find(signed_find("0.2.0"));
+    rig.hidden_step(500, gaps_of(500));
+    assert_eq!(take_download_spawns(), 1);
+    rig.app.saved.user.auto_update = AutoUpdate::Off;
+    run_held_download();
+    rig.hidden_step(1000, gaps_of(500));
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+    assert_eq!(rig.app.update_note(), UpdateNote::Pressed);
+    let before = rig.driver.refreshes();
+    rig.hidden_until(1500, 1500 + 2 * FIVE_MINUTES_MS, 500);
+    assert_eq!(rig.driver.refreshes(), before);
+}
+
+/// The setting planted off while the window stays hidden drops the
+/// outstanding read as not holding: its answer begins nothing, and no
+/// further read is asked in the ten minutes after.
+#[test]
+fn the_setting_turned_off_drops_the_outstanding_read() {
+    let mut rig = ready_auto_rig("read-setting-off");
+    let asked = until_read_asked(&mut rig, 500);
+    let before = rig.driver.refreshes();
+    rig.app.saved.user.auto_update = AutoUpdate::Off;
+    let text = traced(|| rig.hidden_step(asked + 500, gaps_of(500)));
+    assert!(text.contains("why=\"not-holding\""), "{text}");
+    assert!(rig.app.installing.unattended_read.is_none());
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_until(asked + 1000, asked + 1000 + 2 * FIVE_MINUTES_MS, 500);
+    assert!(!begun(&rig.app));
+    assert_eq!(rig.driver.refreshes(), before, "no read in ten minutes");
+}
+
+/// A press of 지금 설치 on 버전 with the setting on is a pressed install:
+/// the installing line and the leaving sentence while it runs, and the new
+/// Garim launched in front as a pressed start.
+#[test]
+fn a_pressed_install_with_the_setting_on_is_pressed_in_every_respect() {
+    let mut rig = ready_auto_rig("pressed-setting-on");
+    let launches = unattended_launches(&mut rig);
+    let version = version_of("0.2.0");
+    rig.app.set_screen(&rig.ctx.clone(), Screen::Version);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(500)));
+    rig.at(500);
+    assert_eq!(rig.app.update_note(), UpdateNote::Automatic);
+    rig.app.ask_install();
+    let look = rig.app.update_look().expect("버전 is shown");
+    assert_eq!(look.install, InstallShown::Installing(version));
+    assert!(look.leaving_note);
+    rig.driver.serve_refreshes(LastRead::Answered);
+    let mut ms = 1000;
+    while launches.lock().expect("the launches").is_empty() {
+        assert!(ms <= 10_000, "no launch");
+        readers_at(ReaderCount::Known(0), Some(rig.instant(ms)));
+        rig.at(ms);
+        ms += 500;
+    }
+    assert_eq!(
+        *launches.lock().expect("the launches"),
+        [(UpdateStart::Pressed, true)]
+    );
+}
+
+/// While a pressed install is pending, and while it is current (its
+/// prepare held for ten hidden minutes), the unattended path asks no read.
+#[test]
+fn the_unattended_path_asks_nothing_while_a_pressed_install_is_pending_or_current() {
+    let mut rig = ready_auto_rig("pressed-current");
+    queued_jobs(&mut rig.app, install_held, vec![]);
+    rig.app.ask_install();
+    let before = rig.driver.refreshes();
+    rig.hidden_until(500, 10_000, 500);
+    assert!(rig.app.installing.pending.is_some(), "pending");
+    assert_eq!(rig.driver.refreshes(), before, "while pending");
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_until(10_500, 10_500 + 2 * FIVE_MINUTES_MS, 500);
+    assert!(rig.app.installing.job.is_some(), "the prepare is held");
+    assert!(rig.app.installing.current());
+    assert_eq!(rig.driver.refreshes(), before, "while current");
+}
+
+/// The unattended path's one INFO line, over three reads a driver never
+/// serves: exactly one record per read, its fixed words alone, and no
+/// record at WARN or above on the whole path.
+#[test]
+fn the_unattended_paths_log_lines_carry_fixed_words_only() {
+    let mut rig = ready_auto_rig("log-words");
+    let before = rig.driver.refreshes();
+    let text = crate::test_log::captured(|| rig.hidden_until(500, 930_000, 500));
+    assert_eq!(rig.driver.refreshes(), before + 3, "three reads");
+    let line = "update install: an unattended read was asked";
+    let asked: Vec<&str> = text.lines().filter(|it| it.contains(line)).collect();
+    assert_eq!(asked.len(), 3, "{text}");
+    for record in asked {
+        assert!(record.trim_end().ends_with(line), "{record}");
+        assert!(record.contains(" INFO "), "{record}");
+    }
+    assert!(!text.contains(" WARN "), "{text}");
+    assert!(!text.contains(" ERROR "), "{text}");
+}
+
+/// The camera's set-up turns to the restart state while an unattended
+/// install prepares, in an unseen successor of an earlier unattended
+/// update (where the restart rule would fire at once): the install ends in
+/// that pass, but the abandoned prepare's worker, and the discard that
+/// follows its ready answer, keep the restart held until both answered;
+/// then it fires in the pass that takes the last answer.
+#[test]
+fn a_restart_waits_for_an_abandoned_prepare_to_drain() {
+    let (mut rig, sealed) = sealed_unattended("restart-drain", install_held);
+    let prepared = sealed + 5500;
+    rig.hidden_until(sealed + 500, prepared, 500);
+    assert!(rig.app.installing.job.is_some(), "the prepare job is out");
+    rig.app.update_start = Some(UpdateStart::Unattended);
+    rig.app.ever_shown = false;
+    rig.app.restart_seam.frontmost = Box::new(|| Frontmost::Clear);
+    rig.app.restart_seam.release = Box::new(|| true);
+    rig.app.saved.unsaved = false;
+    rig.app.guide.owed = false;
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    let text = traced(|| rig.hidden_step(prepared + 500, gaps_of(500)));
+    assert!(
+        text.contains("end=\"postponed-blocked-no-extension\""),
+        "{text}"
+    );
+    assert!(!rig.app.installing.sealed);
+    let held = |rig: &DownloadRig, at: u64| {
+        assert_eq!(rig.app.restart, Restart::Hold, "{at}");
+        assert_eq!(rig.app.attempt, Attempt::None, "{at}");
+    };
+    held(&rig, prepared + 500);
+    rig.hidden_step(prepared + 1000, gaps_of(500));
+    held(&rig, prepared + 1000);
+    // The prepare answers ready: the discard follows and is held too.
+    run_held_install();
+    rig.hidden_step(prepared + 1500, gaps_of(500));
+    assert!(rig.app.installing.job.is_some(), "the discard job is out");
+    held(&rig, prepared + 1500);
+    rig.hidden_step(prepared + 2000, gaps_of(500));
+    held(&rig, prepared + 2000);
+    run_held_install();
+    rig.hidden_step(prepared + 2500, gaps_of(500));
+    assert!(!rig.app.installing.running());
+    assert_eq!(rig.app.attempt, Attempt::Launching);
 }
 
 /// While the swap of an unattended update's install is under way, the
