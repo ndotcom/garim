@@ -653,6 +653,18 @@ the update rehearsal's list.)
     opened; whether a minimised window, and one behind another active
     application, report no focus on macOS 14 and 15; a window left
     focused on another Space.
+  - The unattended update (G9e; 2026-12-19): a real unattended
+    download and install end to end on a notarised pair of versions, on
+    a signed bundle in `/Applications`; a Mac that sleeps inside the
+    five idle minutes and inside the install; an ordinary start with
+    the window closed by hand (not a start with no window); a window
+    minimised, then closed from the Dock, then brought back by its Dock
+    thumbnail: whether it counts as shown. A step of the system clock
+    (a time correction) is taken for a wake: the five idle minutes
+    start again; nothing else follows (measured 2026-12-19: one such
+    step in 65 minutes). What was measured so far: one hidden run of 65
+    minutes on the development Mac (largest gap between passes 533 ms;
+    readers known and zero in 7805 of 7807 passes).
   - The set-up at rest (ADR-0012, `requests_at_rest`): a read of the
     camera extension's state forced during a swap (the driver's reads
     go on by timers; whether one that lands during the swap is harmless

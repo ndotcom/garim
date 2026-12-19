@@ -342,7 +342,8 @@ that weakens one needs an ADR and explicit user approval.
   for slice G9e; wording to be reviewed by them): a check that ended
   with a newer version makes ONE download owed; a failed check, one
   that ended while the setting was off, or one that ended while a
-  download of that version was already running, owes none. Garim
+  download of that version was already running, owes none; an owed
+  download not yet started is dropped when the setting goes off. Garim
   starts that download by itself only when the Version screen would
   offer it (where it could install; the start's sweep clean; the
   extension known on; the file not refused; no stop made in this run;
@@ -375,7 +376,12 @@ that weakens one needs an ADR and explicit user approval.
   barred. Garim's own restart (the camera set-up's) is held while an
   install is in hand. Nothing is told of an unattended update: no
   notice before, during or after, no change of the tray, no log line
-  beyond fixed words. Stated limits: a locked screen does not hold it
+  beyond fixed words; except the last window, shown when a failed
+  install left no Garim in its place. Stated limits: a download
+  already started by itself when the setting is switched off finishes
+  and rests ready, and nothing installs it without a press; a window
+  on another Space, and Garim hidden as a whole application, count as
+  shown (nothing installs); a locked screen does not hold it
   back; a metered network is not detected; a Garim left running after
   a failed install stays on its version until it is started again;
   where the driver never serves a read, one read is asked every five
