@@ -3619,7 +3619,18 @@ impl App {
     /// restart rule asks, gives up, has failed or finds the camera still
     /// missing, or when the camera's set-up draws a screen that needs the
     /// user (ADR-0029). Not while quitting or launching.
+    #[expect(
+        unreachable_code,
+        unused_variables,
+        reason = "measuring branch: the body stays so its helpers keep a caller"
+    )]
     fn show_if_there_is_something_to_tell(&mut self, ctx: &egui::Context) {
+        // A measuring aid of the branch `measure/unattended-idle`: the
+        // measured Garim runs from a scratch directory, where the camera's
+        // set-up asks to be moved to Applications and would show the window
+        // unasked; the run measures hidden passes, so nothing is shown
+        // unasked here. Not part of the product.
+        return;
         if self.ever_shown || !self.silent_start() || self.quitting || self.launching() {
             return;
         }

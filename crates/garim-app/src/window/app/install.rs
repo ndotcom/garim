@@ -27,7 +27,7 @@ use super::{App, Download, LAUNCH_DEADLINE, PlaceRead, Screen, Spawn, WakeOnDrop
 use crate::keeper::Keeper;
 use crate::platform::{self, Address, AtPath, Launch, UpdateStart};
 use crate::settings::AutoUpdate;
-use crate::updater::schedule::IdleMinutes;
+use crate::updater::schedule::{Gaps, IdleMinutes};
 use crate::updater::{
     AfterEnd, Blocked, Ended, Extension, Host, Inputs, Install, InstallAsked, InstallParts,
     InstallRetry, InstallShown, Job, NotBegun, Outcome, OverFacts, Place, SelfVerdict, Snapshot,
@@ -178,6 +178,27 @@ pub(super) struct Installing {
     /// The one fresh read the unattended path asked when its minutes were
     /// full; never shown, never a press.
     pub(super) unattended_read: Option<UnattendedRead>,
+    /// The passes of the minute being measured.
+    pub(super) measure: Minute,
+}
+
+/// A measuring aid of the branch `measure/unattended-idle`; not part of the
+/// product. Counts the passes of one minute of wall time (the passes' wall
+/// gaps summed) for one INFO line a minute: numbers and fixed words only
+/// (the G9e design, sections 14 (ii), 15 W2 and N4, 17 W1).
+#[derive(Default)]
+pub(super) struct Minute {
+    wall: Duration,
+    passes: u32,
+    max_mono: Duration,
+    max_wall: Duration,
+    wakes: u32,
+    readers_zero: u32,
+    readers_above: u32,
+    readers_no_bound: u32,
+    readers_stale: u32,
+    readers_unknown: u32,
+    shown: u32,
 }
 
 /// A read asked for the unattended install. Not a [`Pending`]: a pending
@@ -212,6 +233,7 @@ impl Installing {
             told_unseal: None,
             idle: IdleMinutes::new(),
             unattended_read: None,
+            measure: Minute::default(),
         }
     }
 }
@@ -728,6 +750,7 @@ impl App {
     /// drop.
     fn pass_unattended(&mut self, now: Instant, woke: bool) {
         let gaps = std::mem::replace(&mut self.gaps_now, super::NO_GAPS);
+        self.measure_pass(now, gaps, woke);
         let outstanding = self.installing.unattended_read.is_some();
         let holds = self.unattended_holds(now);
         if let Some(read) = self.installing.unattended_read.take() {
@@ -745,6 +768,53 @@ impl App {
             }
             None => tracing::debug!("update install: no driver to read; nothing begins"),
         }
+    }
+
+    /// The measuring aid's count of this pass (see [`Minute`]); the reader
+    /// count is classified from the two seam calls `readers_known` makes.
+    fn measure_pass(&mut self, now: Instant, gaps: Gaps, woke: bool) {
+        let bound = (self.install_seam.stale_after)();
+        let read = (self.install_seam.readers)(&self.keeper);
+        let shown = !self.hidden;
+        let m = &mut self.installing.measure;
+        m.wall += gaps.wall;
+        m.passes += 1;
+        m.max_mono = m.max_mono.max(gaps.monotonic);
+        m.max_wall = m.max_wall.max(gaps.wall);
+        m.wakes += u32::from(woke);
+        m.shown += u32::from(shown);
+        match (bound, read) {
+            (None, _) => m.readers_no_bound += 1,
+            (Some(bound), (ReaderCount::Known(count), Some(at)))
+                if now.saturating_duration_since(at) <= bound =>
+            {
+                if count == 0 {
+                    m.readers_zero += 1;
+                } else {
+                    m.readers_above += 1;
+                }
+            }
+            (Some(_), (ReaderCount::Known(_), _)) => m.readers_stale += 1,
+            (Some(_), _) => m.readers_unknown += 1,
+        }
+        if m.wall < Duration::from_secs(60) {
+            return;
+        }
+        let m = std::mem::take(m);
+        tracing::info!(
+            passes = m.passes,
+            max_mono_ms = m.max_mono.as_millis(),
+            max_wall_ms = m.max_wall.as_millis(),
+            wakes = m.wakes,
+            readers_zero = m.readers_zero,
+            readers_above = m.readers_above,
+            readers_no_bound = m.readers_no_bound,
+            readers_stale = m.readers_stale,
+            readers_unknown = m.readers_unknown,
+            shown = m.shown,
+            setup = ?self.driver_now.state,
+            "measure: a minute of passes"
+        );
     }
 
     /// One step of the unattended `read` at `now`: dropped by a wake, by
