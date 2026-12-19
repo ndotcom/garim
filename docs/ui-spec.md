@@ -76,6 +76,24 @@ behaviour are in section 10 and need ADRs.
    style and then "Mask" again, and Garim tries again. While Garim's
    window is closed, nothing on screen tells you this." The only way
    back it names is choosing another style and then 마스크 again.
+6. **The last window** (macOS, with the slice that installs): one
+   window on a screen of its own, shown when an update left no usable
+   Garim at its place or what is there is unknown; no Back and no bar
+   buttons; the releases page as a link row; the process exits when it
+   is closed. Two texts (draft strings, on the maintainer's wording
+   list). Nothing usable at the path: title "가림을 다시 설치해 주세요"
+   ("Please install Garim again"), body "업데이트를 마치지 못했어요.
+   릴리스 페이지에서 가림을 받아 다시 설치해 주세요. 이 창을 닫으면
+   가림이 종료돼요." ("The update could not be finished. Please
+   download Garim from the releases page and install it again. Garim
+   quits when this window is closed."). What is at the path is
+   unknown: title "업데이트가 중단됐어요" ("The update was
+   interrupted"), body "가림이 그대로 있을 수도 있고 없을 수도 있어요.
+   가림이 시작되지 않으면 릴리스 페이지에서 받아 다시 설치해 주세요. 이
+   창을 닫으면 가림이 종료돼요." ("Garim may or may not still be in
+   place. If Garim does not start, please download it from the
+   releases page and install it again. Garim quits when this window is
+   closed.").
 
 There is no wizard, no popover, no separate dialog window, no apps list
 and no status dashboard. The one dialog there is, for a refused Quit
@@ -876,6 +894,8 @@ under the maintainer's delegation; wording to be reviewed by them):
   seven seconds from the start (expected from the design; measured at
   the third rehearsal). A meeting app reading Garim Camera in those
   seconds shows the camera extension's own picture, as on any start.
+  After a PRESSED update that left the camera extension as it was: the
+  new version's window, in front.
   After an UNATTENDED update (ADR-0029, amendment of 2026-12-17) the
   user sees none of this on macOS: Garim starts with no window and
   stays in the menu bar (elsewhere, or with no tray, the window opens
@@ -1579,10 +1599,31 @@ fixed value as the camera select's guard in 7.)
   not replace it; (2) while a check runs, the checking line; (3) a
   standing install state's line; (4) otherwise the check's result as
   above. Under the line, on a row of its own at the trailing end, one
-  button 지금 설치 ("Install now") for the two states that can be
-  pressed; 지금 확인 is disabled while a check runs and while a version
-  is fetched or installed. Nothing of this is reachable in the product
-  until the slice that connects the install (G9). The lines, each
+  button 지금 설치 ("Install now") for the three states that can be
+  pressed (offered; ready; a download that failed in passing; a press
+  on ready begins the install with the slice that installs, and before
+  it does nothing); 지금
+  확인 is disabled while a check runs and while a version is fetched or
+  installed. With the pressed download (slice G9b2) the states offered,
+  fetching, ready and not fetched are reachable, and all five "not
+  possible here" reasons (three were reachable before it; it adds "not
+  in Applications" and "the camera is off", and gives "cannot be
+  changed" its second cause, a copy the user may not write); installing
+  and not installed come with the slice that installs. Until the unattended slice a press is the only
+  way anything is fetched: "offered" is shown with automatic update on
+  as well, and the line "나중에 가림이 다시 시도해요" is not reachable.
+  While the camera extension's state is unknown the line shows nothing
+  of the install: no offer, no "ready" and no camera-off line, which is
+  shown only while the extension is known to be off (ADR-0029's second
+  amendment of 2026-12-17); the Version screen asks for a new read at
+  once and then at most every 5 seconds, while the window is not hidden
+  to the tray and the extension's answer decides what the screen shows
+  (a file is ready, or no lasting reason stands, no download runs and
+  nothing bars the offer for the run: a file refused in this run, a
+  sweep at this start that did not end clean, a download that was
+  stopped). A window that is minimised, covered or on another Space counts as
+  not hidden: a stated cost. The lines,
+  each
   ending in the version after a colon where the sentence would need a
   particle on it:
   - Not possible here, no button: "새 버전이 나왔어요: <x.y.z>. 이
@@ -1600,14 +1641,37 @@ fixed value as the camera select's guard in 7.)
     설치를 시도해요."; otherwise with the button, "… 지금 설치를 누르면
     설치해요."; after a press refused because an app is using the
     camera, "… 카메라를 쓰는 앱이 있어서 지금은 설치할 수 없어요.".
-  - Installing: "설치하고 있어요: <x.y.z>".
+    Until the unattended slice, ready has its button and the line "…
+    지금 설치를 누르면 설치해요" whatever the switch says: nothing else
+    would install it. A pressed download that ends goes on to install
+    by itself, with no further press, only while the window is visible
+    and focused on the Version screen at the download's end, with no
+    wake since the press; otherwise, and when a condition of the
+    install does not hold, the file rests at ready with its button
+    (ADR-0029's third amendment of 2026-12-17, with its three stated
+    limits). The "an app is using the camera" line is shown
+    when an app is using the camera at a press or while the install is
+    sealed; it stays through a reader count that is unknown for a
+    moment and goes back to ready at the first known zero.
+  - Installing: "설치하고 있어요: <x.y.z>", shown from the press (with
+    the slice that installs). While a press is pending or the install
+    is sealed the screen carries one more sentence (a draft string, on
+    the maintainer's wording list): "이 화면을 벗어나면 설치를 멈춰요."
+    ("Leaving this screen stops the installation."); it is not shown
+    while a version is fetched, while Garim only clears up after a
+    postponement, nor in any other state. Leaving the screen before the hand-over ends the install,
+    and the screen later shows ready again or what the clearing-up
+    reported.
   - Not installed: "설치하지 못했어요: <x.y.z>. 가림을 다시 시작하면
     가림이 다시 시도해요." (automatic), "… 가림을 다시 시작한 뒤에 다시
     설치할 수 있어요.", or, with the releases row, "… 릴리스 페이지에서
-    받아 주세요.".
+    받아 주세요.". "Again after a restart" has no releases row; "by
+    hand" has it.
   - Not fetched: "새 버전을 받지 못했어요: <x.y.z>. 나중에 가림이 다시
     시도해요.", or, with the releases row, "… 릴리스 페이지에서 받아
-    주세요.".
+    주세요."; after a failure in passing, with the button, "… 지금 설치를
+    누르면 다시 받아요." (a draft string, on the maintainer's wording
+    list).
   The release's date is left out of these lines. A pressed check that
   fails under a standing install state leaves that state's line (the
   failure is not shown beside it: one line cannot say both).

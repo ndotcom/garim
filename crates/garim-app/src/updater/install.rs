@@ -5,7 +5,10 @@
 //! read after the seal, has the zip unpacked and checked, looks at the
 //! count once more, hands the swap over, and then launches the new bundle
 //! or shows the last window. Every effect goes through one seam,
-//! [`Parts`]; the blocking work runs elsewhere as a [`Job`] named by data.
+//! [`Parts`]; the blocking work runs elsewhere as a [`Job`] named by data,
+//! with the product's tools behind [`run_job`]. How each end and each
+//! state is shown on 버전 is the library's account too ([`ended_shown`],
+//! [`install_over`]); the window only applies it.
 //!
 //! Invariants: time is only ever the pass's `now`; an input that ends the
 //! install always wins over an answer or a count that would carry it on;
@@ -21,11 +24,12 @@ use std::time::{Duration, Instant};
 
 use garim_vcam::ReaderCount;
 
-use super::Version;
 use super::conditions::{Asked, Blocked};
+use super::download::file_matches;
+use super::{InstallRetry, InstallShown, SelfVerdict, Version};
 use crate::platform::{
-    AtPath, BundleRefusal, InPlaceRefusal, Launch, PutBackFor, Swapped, Unmoved, UnpackError,
-    UpdateStart,
+    self, AtPath, BundleRefusal, InPlaceRefusal, Launch, PutBackFor, Swapped, Unmoved, UnpackError,
+    UpdateExpected, UpdateStart,
 };
 
 /// How long after the seal's bound a fresh count may still arrive before
@@ -360,6 +364,162 @@ pub(crate) fn prepare(
         return discarded();
     }
     Prepared::Ready
+}
+
+/// One job of the machine with the product's tools, on the calling thread
+/// (the worker's): the prepare with the product's hash, unpack, bundle
+/// check, discard and zip removal; the swap of the installed bundle; the
+/// discard of `new/`. `verdict` is the check at start's, held by the
+/// caller; a prepare or a swap whose bundle expectation cannot be built
+/// from it (the check did not pass) answers [`Outcome::NotStarted`] with
+/// nothing done. Blocks while the tools run. Logs nothing.
+pub(crate) fn run_job(
+    job: Job,
+    update_dir: &Path,
+    verdict: &SelfVerdict,
+    abandoned: &AtomicBool,
+) -> Outcome {
+    match job {
+        Job::Prepare(zip) => {
+            let Some(expected) = UpdateExpected::held(verdict, &zip.version) else {
+                return Outcome::NotStarted;
+            };
+            let check = |app: &Path| platform::check_update_bundle_at(app, &expected);
+            let mut unpack = platform::unpack_update_at;
+            let mut tools = Tools {
+                same_file: &file_matches,
+                unpack: &mut unpack,
+                check: &check,
+                discard: &platform::discard_unpacked,
+                remove_zip: &remove_update_zip,
+            };
+            Outcome::Prepared(prepare(&zip, update_dir, abandoned, &mut tools))
+        }
+        Job::Swap(version) => match UpdateExpected::held(verdict, &version) {
+            Some(expected) => Outcome::Swapped(platform::swap_update_bundle(update_dir, &expected)),
+            None => Outcome::NotStarted,
+        },
+        Job::Discard => Outcome::Discarded(platform::discard_unpacked(update_dir)),
+    }
+}
+
+/// Removes the zip; a file already gone is no error, and no other error
+/// is reported either: the next start's sweep clears what is left. Logs
+/// nothing.
+pub(crate) fn remove_update_zip(zip: &Path) {
+    let _ = std::fs::remove_file(zip);
+}
+
+/// What the window keeps after an end ([`ended_shown`]); the version is
+/// the attempt's, which the window holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AfterEnd {
+    /// Nothing is remembered: the table, or the machine's exit or last
+    /// window, decides what follows.
+    Nothing,
+    /// The press ended on a reader: `ReadyHeld` until a known zero.
+    Held,
+    /// The install failed: shown with this retry. `ByHand` also bars the
+    /// file for the run and drops the ready download (a refusal, or a zip
+    /// that is no longer the signed one).
+    Failed(InstallRetry),
+}
+
+/// What an end leaves for the window, with the reader count known at that
+/// pass (`None` when it is not a known, fresh count): only a reader end
+/// with a count known above zero is held (a block on the loop is not the
+/// reader row); a refusal and a wrong file are by hand; a put-back and
+/// every other failure say "again"; every other end leaves nothing.
+pub(crate) fn ended_shown(ended: &Ended, readers: Option<u32>) -> AfterEnd {
+    let counted = readers.is_some_and(|readers| readers > 0);
+    match ended {
+        Ended::Postponed(Why::Readers | Why::Blocked(Blocked::Readers)) if counted => {
+            AfterEnd::Held
+        }
+        Ended::Refused(_) | Ended::Failed(Failure::WrongFile) => {
+            AfterEnd::Failed(InstallRetry::ByHand)
+        }
+        Ended::PutBack(_) | Ended::Failed(_) => AfterEnd::Failed(InstallRetry::Again),
+        Ended::Postponed(_)
+        | Ended::NoAppInPlace(_)
+        | Ended::HandedOver(_)
+        | Ended::InstalledNotLaunched(_) => AfterEnd::Nothing,
+    }
+}
+
+/// What the window knows of the install for one showing ([`install_over`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OverFacts {
+    /// The failure shown, with the version it was about.
+    pub(crate) failed: Option<(InstallRetry, Version)>,
+    /// The machine's `spent()`.
+    pub(crate) spent: bool,
+    /// The machine still drains a job it had started: unsealed, and every
+    /// `begin` answers `Busy` until the drain ends.
+    pub(crate) draining: bool,
+    /// The machine's `tried()`.
+    pub(crate) tried: Option<Version>,
+    /// A press is pending, or an install is current and no failure is
+    /// shown: the version it is about.
+    pub(crate) installing: Option<Version>,
+    /// The last press ended on a reader.
+    pub(crate) held: bool,
+    /// The reader count is a known, fresh zero.
+    pub(crate) count_known_zero: bool,
+}
+
+/// What 버전 shows: the install's own states over the table's answer
+/// (`state_shown`), asked top to bottom: a failure in a spent run, or
+/// while the machine still drains, stands over everything; then a press
+/// pending or an install current; then a
+/// failure over every state about a version at or below the tried one
+/// (`begin` refuses those), the remembered one or else "again", but for
+/// the table's own by-hand row of a refused file; then the held bit over
+/// `Ready`, unless the
+/// count is a known zero; then the table.
+pub(crate) fn install_over(table: InstallShown, facts: &OverFacts) -> InstallShown {
+    // While the machine drains, every `begin` answers `Busy`: the failure
+    // stands over a newer version's button until the drain ends.
+    if let (Some((retry, version)), true) = (facts.failed, facts.spent || facts.draining) {
+        return InstallShown::Failed(retry, version);
+    }
+    if let Some(version) = facts.installing {
+        return InstallShown::Installing(version);
+    }
+    if let (Some(tried), Some(of)) = (facts.tried, shown_version(table))
+        && of <= tried
+    {
+        match facts.failed {
+            Some((retry, version)) => return InstallShown::Failed(retry, version),
+            // A refused file keeps the table's own by-hand row.
+            None if matches!(table, InstallShown::FetchFailed(InstallRetry::ByHand, _)) => {}
+            // With no failure remembered (a later `begin` cleared it) this
+            // run still installs nothing at or below `tried`: "again after
+            // a restart" is true of it.
+            None => return InstallShown::Failed(InstallRetry::Again, of),
+        }
+    }
+    match table {
+        InstallShown::Ready(version) if facts.held && !facts.count_known_zero => {
+            InstallShown::ReadyHeld(version)
+        }
+        other => other,
+    }
+}
+
+/// The version a shown state is about; `None` for `Nothing`.
+fn shown_version(shown: InstallShown) -> Option<Version> {
+    match shown {
+        InstallShown::Nothing => None,
+        InstallShown::NotHere(_, version)
+        | InstallShown::Offered(version)
+        | InstallShown::Downloading(version)
+        | InstallShown::Ready(version)
+        | InstallShown::ReadyHeld(version)
+        | InstallShown::Installing(version)
+        | InstallShown::Failed(_, version)
+        | InstallShown::FetchFailed(_, version) => Some(version),
+    }
 }
 
 impl Install {

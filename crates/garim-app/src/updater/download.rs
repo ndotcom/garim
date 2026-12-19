@@ -8,24 +8,124 @@
 //! Invariants: the inputs are checked again before anything is asked or
 //! created, since a name and a version become an address and a path here;
 //! at most `size` bytes are ever on disk; the final name exists only for
-//! verified bytes; after any error but [`DownloadError::Directory`] no file
-//! of the call is left. Nothing here is logged: the caller logs the error's
-//! kind, never a path, which holds the user's name.
+//! verified bytes; after any error but [`DownloadError::Directory`] and
+//! [`DownloadError::Stopped`] no file of the call is left; once
+//! [`Stop::stop`] has returned, the call creates, renames and removes
+//! nothing more, since the update directory may then be a successor's
+//! (ADR-0029: a download is stopped before a restart releases the lock).
+//! Nothing here is logged but a caller's bug ([`download_update`]): the
+//! caller logs the error's kind, never a path, which holds the user's name.
 
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use super::manifest::{MAX_PAYLOAD, is_file_name, is_sha256};
-use super::{FailureKind, GetBody, MAX_REDIRECTS, Opened, Version, fetch, redirect};
+use super::manifest::{MAX_PAYLOAD, Payload, is_file_name, is_sha256};
+use super::{FailureKind, Found, GetBody, MAX_REDIRECTS, Opened, Version, fetch, redirect};
 use crate::platform;
 
 /// The size of one read of the body.
 const CHUNK: usize = 64 * 1024;
+
+/// The total deadline of one download (ADR-0029 asks for one and names no
+/// number): about 30 MB in it is a floor of about 25 kB/s. A stall is ended
+/// sooner, by the client's bound on one read (`fetch::STALL_BOUND`).
+pub(crate) const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(20 * 60);
+
+/// Ends a download's use of its directory. Cloned to the job's thread.
+#[derive(Clone)]
+pub(crate) struct Stop(Arc<Mutex<bool>>);
+
+impl Stop {
+    pub(crate) fn new() -> Stop {
+        Stop(Arc::new(Mutex::new(false)))
+    }
+
+    /// After this returns, the download holding a clone creates, renames and
+    /// removes nothing more. Waits for at most one such step in flight; never
+    /// for the network; joins nothing. A chunk already read may still be
+    /// written to the open `<file>.part` (the write is not under the lock);
+    /// if a successor has removed and made that name again meanwhile, the
+    /// old handle points at the unlinked file, not at the successor's.
+    pub(crate) fn stop(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    }
+
+    /// For tests: whether [`Stop::stop`] was called.
+    #[cfg(test)]
+    pub(crate) fn stopped(&self) -> bool {
+        self.is_set()
+    }
+
+    /// Whether it was stopped. A poisoned lock (a step panicked) reads as
+    /// stopped.
+    fn is_set(&self) -> bool {
+        self.0.lock().map_or(true, |stopped| *stopped)
+    }
+
+    /// `step`, made while the lock is held, unless it was stopped (`None`).
+    fn unless_stopped<T>(&self, step: impl FnOnce() -> T) -> Option<T> {
+        let stopped = self.0.lock().ok()?;
+        if *stopped {
+            return None;
+        }
+        let made = step();
+        drop(stopped);
+        Some(made)
+    }
+}
+
+/// The found version's file: what a download asks for and what a refusal
+/// is keyed by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UpdateFile {
+    pub(crate) version: Version,
+    pub(crate) name: String,
+    pub(crate) size: u64,
+    pub(crate) sha256: String,
+}
+
+/// `None` when the found version has no file for this Mac.
+pub(crate) fn update_file(found: &Found) -> Option<UpdateFile> {
+    match &found.file {
+        Ok(Payload::File { file, size, sha256 }) => Some(UpdateFile {
+            version: found.version,
+            name: file.clone(),
+            size: *size,
+            sha256: sha256.clone(),
+        }),
+        Ok(Payload::None | Payload::TooLarge) | Err(_) => None,
+    }
+}
+
+/// One attempt at `file` into `dir`, on the calling thread; the deadline,
+/// [`DOWNLOAD_DEADLINE`], counts from `now()`. Logs at error level when the
+/// file's own values are refused (`Wanted`: they came from a signed
+/// manifest, so that is a bug).
+pub(crate) fn download_update(
+    dir: &Path,
+    file: &UpdateFile,
+    get: &mut dyn GetBody,
+    now: &dyn Fn() -> Instant,
+    stop: &Stop,
+) -> Result<PathBuf, DownloadError> {
+    let wanted = Wanted {
+        version: file.version,
+        file: &file.name,
+        size: file.size,
+        sha256: &file.sha256,
+    };
+    let result = download(dir, &wanted, get, now() + DOWNLOAD_DEADLINE, now, stop);
+    if result == Err(DownloadError::Wanted) {
+        tracing::error!("the update's signed file values were refused by the download");
+    }
+    result
+}
 
 /// What to fetch: a newer version's signed file.
 pub(crate) struct Wanted<'a> {
@@ -58,6 +158,8 @@ pub(crate) enum DownloadError {
     Wanted,
     /// A file could not be created, written, synced or renamed.
     File,
+    /// [`Stop::stop`] was called; a `<file>.part` may remain.
+    Stopped,
 }
 
 impl DownloadError {
@@ -67,6 +169,12 @@ impl DownloadError {
     /// is a caller's bug).
     pub(crate) fn wrong_file(self) -> bool {
         matches!(self, Self::Length | Self::TooLong | Self::Hash)
+    }
+
+    /// The file is not to be fetched again in this run: [`Self::wrong_file`],
+    /// or `Wanted`, whose values will not change in the run either.
+    pub(crate) fn refuses_file(&self) -> bool {
+        self.wrong_file() || *self == Self::Wanted
     }
 }
 
@@ -83,31 +191,40 @@ impl DownloadError {
 /// (`platform::check_private_dir`). On any error no byte of the update is
 /// left anywhere, provided the removal of `<file>.part` succeeds (it is
 /// best effort, and its failure is not reported). After any error but
-/// [`DownloadError::Directory`] no file of this call is left either; after
-/// that one an EMPTY `<file>.part`, and
+/// [`DownloadError::Directory`] and [`DownloadError::Stopped`] no file of
+/// this call is left either; after the first an EMPTY `<file>.part`, and
 /// the empty directories made for it, may remain where `dir` or its parent
-/// pointed, since nothing is removed by a path that may have been swapped. An
-/// existing `<file>.part` is never touched: the call fails with
+/// pointed, since nothing is removed by a path that may have been swapped;
+/// after a stop `<file>.part` may remain (the next start's sweep removes
+/// it). An existing `<file>.part` is never touched: the call fails with
 /// [`DownloadError::File`].
+///
+/// `stop` is read where the deadline is read; the creation of `<file>.part`,
+/// the rename and the removal after an error are made under its lock and
+/// skipped once it is set (a skipped creation or rename ends the call as
+/// `Stopped`; a skipped removal leaves `<file>.part`).
 pub(crate) fn download(
     dir: &Path,
     wanted: &Wanted<'_>,
     get: &mut dyn GetBody,
     deadline: Instant,
     now: &dyn Fn() -> Instant,
+    stop: &Stop,
 ) -> Result<PathBuf, DownloadError> {
     check_wanted(wanted)?;
-    let mut opened = respond(wanted, get, deadline, now)?;
+    let mut opened = respond(wanted, get, deadline, now, stop)?;
     if opened.length.is_some_and(|length| length != wanted.size) {
         return Err(DownloadError::Length);
     }
     let part = dir.join(format!("{}.part", wanted.file));
-    let out = place(dir, &part)?;
-    let finished = receive(&mut *opened.body, out, wanted, deadline, now)
-        .and_then(|out| finish(out, &part, &dir.join(wanted.file)));
+    let out = stop
+        .unless_stopped(|| place(dir, &part))
+        .ok_or(DownloadError::Stopped)??;
+    let finished = receive(&mut *opened.body, out, wanted, deadline, now, stop)
+        .and_then(|out| finish(out, &part, &dir.join(wanted.file), stop));
     if finished.is_err() {
         // The check tied `part` to the file this call made.
-        let _ = fs::remove_file(&part);
+        let _ = stop.unless_stopped(|| fs::remove_file(&part));
     }
     finished
 }
@@ -129,6 +246,7 @@ fn respond(
     get: &mut dyn GetBody,
     deadline: Instant,
     now: &dyn Fn() -> Instant,
+    stop: &Stop,
 ) -> Result<Opened, DownloadError> {
     let refused = |()| DownloadError::Fetch(FailureKind::Redirect);
     let address = format!(
@@ -137,6 +255,9 @@ fn respond(
     );
     let mut uri = redirect::next_uri(&address).map_err(refused)?;
     for _ in 0..=MAX_REDIRECTS {
+        if stop.is_set() {
+            return Err(DownloadError::Stopped);
+        }
         let remaining = deadline
             .checked_duration_since(now())
             .filter(|left| !left.is_zero())
@@ -171,31 +292,37 @@ fn receive(
     wanted: &Wanted<'_>,
     deadline: Instant,
     now: &dyn Fn() -> Instant,
+    stop: &Stop,
 ) -> Result<File, DownloadError> {
     let mut buffer = vec![0u8; CHUNK];
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
-    // The deadline is checked before reading again, after an `Interrupted`
-    // and after a read that gave bytes: a reader that answers `Interrupted`
-    // forever, or a body that trickles past it, ends there. The read that
-    // ends the body is not checked, so a body whose bytes have all arrived
-    // goes on to the length and hash checks whatever the clock says.
-    let timed_out = || now() >= deadline;
+    // The stop and the deadline are checked before reading again, after an
+    // `Interrupted` and after a read that gave bytes: a reader that answers
+    // `Interrupted` forever, or a body that trickles past it, ends there.
+    // The read that ends the body is not checked, so a body whose bytes have
+    // all arrived goes on to the length and hash checks whatever the clock
+    // says (the rename's lock still answers a stop).
+    let ended = || {
+        if stop.is_set() {
+            Err(DownloadError::Stopped)
+        } else if now() >= deadline {
+            Err(DownloadError::Fetch(FailureKind::Timeout))
+        } else {
+            Ok(())
+        }
+    };
     loop {
         let read = match body.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => read,
             Err(error) if error.kind() == ErrorKind::Interrupted => {
-                if timed_out() {
-                    return Err(DownloadError::Fetch(FailureKind::Timeout));
-                }
+                ended()?;
                 continue;
             }
             Err(error) => return Err(DownloadError::Fetch(fetch::body_error_kind(&error))),
         };
-        if timed_out() {
-            return Err(DownloadError::Fetch(FailureKind::Timeout));
-        }
+        ended()?;
         // A reader that claims more bytes than the buffer holds is a fault
         // on this side, not a wrong file from the server.
         let chunk = buffer.get(..read).ok_or(DownloadError::File)?;
@@ -216,11 +343,14 @@ fn receive(
     Ok(out)
 }
 
-/// Step 7: synced to disk, closed, then renamed over any older file.
-fn finish(out: File, part: &Path, target: &Path) -> Result<PathBuf, DownloadError> {
+/// Step 7: synced to disk, closed, then renamed over any older file. The
+/// sync is made outside the stop's lock: it can be slow and changes no name.
+fn finish(out: File, part: &Path, target: &Path, stop: &Stop) -> Result<PathBuf, DownloadError> {
     out.sync_all().map_err(|_| DownloadError::File)?;
     drop(out);
-    fs::rename(part, target).map_err(|_| DownloadError::File)?;
+    stop.unless_stopped(|| fs::rename(part, target))
+        .ok_or(DownloadError::Stopped)?
+        .map_err(|_| DownloadError::File)?;
     Ok(target.to_path_buf())
 }
 

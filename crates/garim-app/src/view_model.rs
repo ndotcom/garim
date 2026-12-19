@@ -22,13 +22,14 @@ use std::time::{Duration, Instant};
 use garim_capture::Access;
 use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput};
 use garim_render::BackgroundEffect;
-use garim_vcam::{DriverSetup, SessionState, SetupFailure};
+use garim_vcam::{DriverSetup, LastRead, RefreshTicket, SessionState, SetupFailure};
 
 use crate::keeper::{CameraChoice, CameraEntry, CameraList, LABEL_CHARS, Phase};
 use crate::own_cover::Refused;
 use crate::pipeline::{BackgroundState, Status};
 use crate::platform::Frontmost;
 use crate::settings::MAX_CAMERA_BYTES;
+use crate::updater::Extension;
 
 pub mod tray;
 
@@ -93,8 +94,7 @@ pub(crate) struct DriverFacts {
     /// `true` it stays `true` in the system's driver.
     pub(crate) may_open: bool,
     /// An update's replacement of Garim Camera is not finished. It picks
-    /// the checking frame's sentence and nothing else: no rule, step or
-    /// timer reads it.
+    /// the checking frame's sentence, and [`extension`] reads it as not on.
     pub(crate) replacing: bool,
     /// The driver's `listed_stays`: Garim Camera is listed and the copy the
     /// system runs is this bundle's, with nothing of this run still able
@@ -102,6 +102,21 @@ pub(crate) struct DriverFacts {
     /// failed read leaves it as it was, so it does not say the state is
     /// readable. Always `false` where there is no camera extension.
     pub(crate) listed_stays: bool,
+    /// The driver's `in_place`: a switched-on copy of the extension is
+    /// known. `true` where there is no driver step, as the driver says.
+    pub(crate) in_place: bool,
+    /// The driver's `requests_at_rest`: "No activation request of this run
+    /// is outstanding, and the driver will submit none by itself … a
+    /// caller that acts on it must not call `request` in between." `true`
+    /// where there is no driver step.
+    pub(crate) requests_at_rest: bool,
+    /// The driver's `refresh_served`: every ticket up to this one has been
+    /// served by a read submitted after its call. `None` where there is no
+    /// driver (no ticket is ever made up: none is handed out there either),
+    /// so a ticket is served exactly when `refresh_served >= Some(ticket)`.
+    pub(crate) refresh_served: Option<RefreshTicket>,
+    /// How the driver's latest read of the extension's state ended.
+    pub(crate) last_read: LastRead,
 }
 
 impl DriverFacts {
@@ -112,7 +127,27 @@ impl DriverFacts {
         may_open: true,
         replacing: false,
         listed_stays: false,
+        in_place: true,
+        requests_at_rest: true,
+        refresh_served: None,
+        last_read: LastRead::NothingRead,
     };
+}
+
+/// The camera extension for the update's install rows (the macOS lane's
+/// fold): ON = `in_place && state == Approved && !replacing`; OFF =
+/// `!in_place` and the state is `AwaitingApproval` or `NotRequested`;
+/// everything else UNKNOWN, so that no install line stands on a fact that
+/// is still being read.
+pub(crate) fn extension(facts: DriverFacts) -> Extension {
+    use DriverSetup as D;
+    if facts.in_place && facts.state == D::Approved && !facts.replacing {
+        Extension::On
+    } else if !facts.in_place && matches!(facts.state, D::AwaitingApproval | D::NotRequested) {
+        Extension::Off
+    } else {
+        Extension::Unknown
+    }
 }
 
 /// The setup step for `access`, the system's answer now, and `driver`, the
@@ -7376,6 +7411,8 @@ mod tests {
             may_open,
             replacing: false,
             listed_stays: false,
+            in_place: true,
+            ..DriverFacts::NOT_APPLICABLE
         }
     }
 
@@ -8232,6 +8269,56 @@ mod tests {
             DriverStep::Install | DriverStep::RestartGarim | DriverStep::Finding => false,
             // Never from the set-up's facts: the restart rule's screens.
             DriverStep::StillMissing | DriverStep::RestartFailed => false,
+        }
+    }
+
+    /// A listed camera in `state`, with the two facts the fold reads besides
+    /// the state.
+    fn extension_facts(state: DriverSetup, in_place: bool, replacing: bool) -> DriverFacts {
+        DriverFacts {
+            in_place,
+            replacing,
+            ..driver(state, Some(true))
+        }
+    }
+
+    #[test]
+    fn the_extension_is_on_only_when_in_place_approved_and_not_replacing() {
+        for state in driver_states() {
+            for in_place in [false, true] {
+                for replacing in [false, true] {
+                    let on = in_place && state == DriverSetup::Approved && !replacing;
+                    let read = extension(extension_facts(state, in_place, replacing));
+                    assert_eq!(
+                        read == Extension::On,
+                        on,
+                        "{state:?} in_place {in_place} replacing {replacing}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_other_setup_state_is_unknown() {
+        use DriverSetup as D;
+        for state in driver_states() {
+            for in_place in [false, true] {
+                for replacing in [false, true] {
+                    let read = extension(extension_facts(state, in_place, replacing));
+                    let off = !in_place && matches!(state, D::AwaitingApproval | D::NotRequested);
+                    let on = in_place && state == D::Approved && !replacing;
+                    let expected = match (on, off) {
+                        (true, _) => Extension::On,
+                        (false, true) => Extension::Off,
+                        (false, false) => Extension::Unknown,
+                    };
+                    assert_eq!(
+                        read, expected,
+                        "{state:?} in_place {in_place} replacing {replacing}"
+                    );
+                }
+            }
         }
     }
 

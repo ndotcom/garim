@@ -40,7 +40,7 @@
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use crate::updater::Place;
@@ -64,11 +64,8 @@ mod self_check;
 #[cfg(any(target_os = "macos", windows))]
 mod tray_menu;
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the update's install, which is not built"
-    )
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS checks an update's bundle")
 )]
 mod update_bundle;
 #[cfg_attr(
@@ -77,19 +74,13 @@ mod update_bundle;
 )]
 mod update_dir;
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the update's install, which is not built"
-    )
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS swaps in an update")
 )]
 mod update_swap;
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the update's install, which is not built"
-    )
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS unpacks an update")
 )]
 mod update_unpack;
 #[cfg(windows)]
@@ -102,10 +93,6 @@ mod windows;
 pub(crate) use coreml_cache::{coreml_dir, entry_name, make_entry, remove_entry, sweep_siblings};
 pub use lock_watch::LockWatch;
 pub(crate) use update_bundle::{BundleRefusal, UpdateExpected};
-#[expect(
-    unused_imports,
-    reason = "read by the update's install, which is not built"
-)]
 pub(crate) use update_dir::update_dir;
 pub(crate) use update_swap::{AtPath, InPlaceRefusal, PutBackFor, Swapped, Unmoved};
 pub(crate) use update_unpack::UnpackError;
@@ -781,6 +768,25 @@ pub fn start_self_check(holder: crate::updater::SelfCheck) {
     let _ = holder;
 }
 
+/// How this start's sweep of the update directory stands. No download may
+/// start before it has ended clean (ADR-0029: a left-over `<file>.part`
+/// would fail every download, and the swap refuses to install over
+/// left-overs).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SweepState {
+    /// The sweep's thread has not ended.
+    Running,
+    /// Nothing of Garim's was left in the directory.
+    #[cfg_attr(
+        all(not(target_os = "macos"), not(test)),
+        expect(dead_code, reason = "only macOS sweeps")
+    )]
+    Clean,
+    /// Something of Garim's stayed, the directory was refused, the sweep
+    /// failed, or no sweep ran.
+    NotClean,
+}
+
 /// Removes an update's left-overs from Garim's update directory (ADR-0029,
 /// R7, and its "Amendment, 2026-12-14 (fourth): which start sweeps the
 /// update directory"), if this process runs from `/Applications/Garim.app`: on a
@@ -792,32 +798,152 @@ pub fn start_self_check(holder: crate::updater::SelfCheck) {
 /// cannot be started, or a sweep that panics, is one warning line; the
 /// start goes on. Where no Garim installs itself: nothing. Tests must not
 /// call it on macOS: it would look at the real cache directory.
-pub fn clear_update_leftovers() {
+///
+/// The handle it returns says how the sweep stands, read without waiting
+/// (no download starts before it reads clean). A copy that sweeps nothing
+/// (not installed, no cache directory, every system but macOS) gets
+/// [`SweepHandle::none`]: no offer exists there anyway.
+pub fn clear_update_leftovers() -> SweepHandle {
     #[cfg(target_os = "macos")]
     {
         let Some(dir) = dir_to_sweep(
             std::env::current_exe().and_then(std::fs::canonicalize),
             update_dir::update_dir(),
         ) else {
-            return;
+            return SweepHandle::none();
         };
-        let started = std::thread::Builder::new()
-            .name("garim-update-sweep".to_owned())
-            .spawn(move || {
-                // The payload is not read or logged here. The standard panic
-                // hook still prints a panic's message to standard error, as
-                // for every thread of the app; `sweep` is written never to
-                // panic.
-                if std::panic::catch_unwind(|| sweep_and_log(&dir)).is_err() {
-                    tracing::warn!("the update directory's sweep panicked");
-                }
-            });
-        if started.is_err() {
-            tracing::warn!("the update directory's sweep could not be started");
-        }
+        start_sweep(
+            move || sweep_and_log(&dir),
+            |job| {
+                std::thread::Builder::new()
+                    .name("garim-update-sweep".to_owned())
+                    .spawn(job)
+                    .map(drop)
+            },
+        )
     }
     #[cfg(not(target_os = "macos"))]
-    {}
+    {
+        SweepHandle::none()
+    }
+}
+
+/// What a sweep's job hands to: the thread builder in the product, a
+/// double in tests.
+type SweepSpawn = fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
+
+/// This start's sweep, read without waiting.
+#[derive(Clone)]
+pub struct SweepHandle(Arc<Mutex<SweepHeld>>);
+
+/// The sweep's state and the wake its end calls, under one lock.
+type SweepHeld = (SweepState, Option<Arc<dyn Fn() + Send + Sync>>);
+
+impl SweepHandle {
+    /// How the sweep stands now.
+    pub(crate) fn read(&self) -> SweepState {
+        self.lock().0
+    }
+
+    /// Called once by the window; the sweep's end calls it (not called when
+    /// the sweep had ended before). One lock holds the state and the wake,
+    /// so a wake set while the sweep ends is not lost.
+    pub(crate) fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        let mut held = self.lock();
+        if held.0 == SweepState::Running {
+            held.1 = Some(wake);
+        }
+    }
+
+    /// The state a sweep ends in; then the wake, with no lock held.
+    #[cfg_attr(
+        all(not(target_os = "macos"), not(test)),
+        expect(dead_code, reason = "only macOS sweeps")
+    )]
+    pub(crate) fn end(&self, ended: SweepState) {
+        let wake = {
+            let mut held = self.lock();
+            held.0 = ended;
+            held.1.take()
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    /// A handle already ended; [`SweepHandle::none`] and the tests are built
+    /// on it.
+    pub(crate) fn ended(ended: SweepState) -> SweepHandle {
+        SweepHandle(Arc::new(Mutex::new((ended, None))))
+    }
+
+    /// A handle of a start that swept nothing: ended, not clean. Public for
+    /// the development example's parts.
+    pub fn none() -> SweepHandle {
+        SweepHandle::ended(SweepState::NotClean)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SweepHeld> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Starts `sweep` through `spawn` and returns its handle, `Running` until
+/// the job ends it. A job that panics, and a spawn that fails, end it not
+/// clean, each with one warning line.
+#[cfg_attr(
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS sweeps")
+)]
+fn start_sweep(
+    sweep: impl FnOnce() -> update_dir::Swept + Send + 'static,
+    spawn: SweepSpawn,
+) -> SweepHandle {
+    let handle = SweepHandle(Arc::new(Mutex::new((SweepState::Running, None))));
+    let ends = handle.clone();
+    let job = Box::new(move || {
+        // The payload is not read or logged here. The standard panic hook
+        // still prints a panic's message to standard error, as for every
+        // thread of the app; `sweep` is written never to panic.
+        let ended = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(sweep)) {
+            Ok(swept) => sweep_ended(&swept),
+            Err(_) => {
+                tracing::warn!("the update directory's sweep panicked");
+                SweepState::NotClean
+            }
+        };
+        end_sweep(&ends, ended);
+    });
+    if spawn(job).is_err() {
+        tracing::warn!("the update directory's sweep could not be started");
+        end_sweep(&handle, SweepState::NotClean);
+    }
+    handle
+}
+
+/// Ends `handle` in `ended`, with one line by kind when it is not clean.
+#[cfg_attr(
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS sweeps")
+)]
+fn end_sweep(handle: &SweepHandle, ended: SweepState) {
+    if ended == SweepState::NotClean {
+        tracing::warn!("the update directory was not left clean");
+    }
+    handle.end(ended);
+}
+
+/// How a sweep that ran ends: clean when nothing of Garim's stayed (entries
+/// that are not Garim's do not bar: they are not its files).
+#[cfg_attr(
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS sweeps")
+)]
+fn sweep_ended(swept: &update_dir::Swept) -> SweepState {
+    match swept {
+        update_dir::Swept::Absent | update_dir::Swept::Done { stuck: 0, .. } => SweepState::Clean,
+        update_dir::Swept::Done { .. } | update_dir::Swept::Refused => SweepState::NotClean,
+    }
 }
 
 /// Whether the running program is the installed bundle's: `exe`, the
@@ -847,13 +973,15 @@ fn dir_to_sweep(
 
 /// One sweep of `dir` with its log line, the sweep thread's whole job:
 /// counts on success, one warning on a refusal, nothing when there is no
-/// directory (the ordinary case). No name or path is logged.
+/// directory (the ordinary case). No name or path is logged. Returns what
+/// it logged, which ends the sweep's handle.
 #[cfg_attr(
     all(not(target_os = "macos"), not(test)),
     expect(dead_code, reason = "only macOS sweeps its update directory")
 )]
-fn sweep_and_log(dir: &Path) {
-    match update_dir::sweep(dir, crate::updater::is_update_file_name) {
+fn sweep_and_log(dir: &Path) -> update_dir::Swept {
+    let swept = update_dir::sweep(dir, crate::updater::is_update_file_name);
+    match swept {
         update_dir::Swept::Done {
             removed,
             stuck,
@@ -862,6 +990,7 @@ fn sweep_and_log(dir: &Path) {
         update_dir::Swept::Refused => tracing::warn!("update directory not swept"),
         update_dir::Swept::Absent => {}
     }
+    swept
 }
 
 /// Tells the user, where the system has a way and somebody can see it,
@@ -1217,11 +1346,8 @@ fn successor_environment(
 /// entries whose name or value is not UTF-8, with [`RESTART_MARKER`] set to
 /// `start`'s word in place of any inherited one.
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the update's install, which is not built"
-    )
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS launches an installed update")
 )]
 fn update_environment(
     vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
@@ -1264,13 +1390,6 @@ fn environment_marked(
 /// `Launched` is not evidence that a successor lives. Where no Garim
 /// installs itself, `done` gets `Refused` at once. Tests must not call it
 /// on macOS: it starts an application.
-#[cfg_attr(
-    any(not(test), target_os = "macos"),
-    expect(
-        dead_code,
-        reason = "called by the update's install, which is not built"
-    )
-)]
 pub(crate) fn launch_installed_bundle(
     start: UpdateStart,
     activate: bool,
@@ -1581,7 +1700,7 @@ pub(crate) fn same_volume(a: &Path, b: &Path) -> Option<bool> {
 #[cfg(not(unix))]
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
+    expect(dead_code, reason = "only macOS reads the install place")
 )]
 pub(crate) fn same_volume(a: &Path, b: &Path) -> Option<bool> {
     let _ = (a, b);
@@ -1595,8 +1714,8 @@ pub(crate) fn same_volume(a: &Path, b: &Path) -> Option<bool> {
 /// the install's own rename is still the test. `false` for a path that is
 /// missing or not UTF-8, and on every system but macOS.
 #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS reads the install place")
 )]
 pub(crate) fn user_may_write(path: &Path) -> bool {
     #[cfg(target_os = "macos")]
@@ -1617,7 +1736,10 @@ pub(crate) fn user_may_write(path: &Path) -> bool {
 /// system; call it off the main thread. Tests read [`place_for`] on
 /// scratch directories instead, so a host without an installed Garim
 /// still tells a wrong implementation apart.
-#[expect(dead_code, reason = "read by the update's install, which is not built")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    expect(dead_code, reason = "only macOS reads the install place")
+)]
 pub(crate) fn install_place(exe: &Path, update_dir: &Path) -> crate::updater::conditions::Place {
     place_for(
         Path::new(INSTALLED_BUNDLE),
@@ -1629,16 +1751,16 @@ pub(crate) fn install_place(exe: &Path, update_dir: &Path) -> crate::updater::co
 
 /// The folder the installed bundle lies in.
 #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS reads the install place")
 )]
 const APPLICATIONS: &str = "/Applications";
 
 /// [`install_place`] for a `bundle` in `applications`, so tests can give
 /// both as scratch directories; `in_applications` is read from `exe` alone.
 #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "only macOS reads the install place")
 )]
 fn place_for(
     bundle: &Path,
@@ -1667,13 +1789,13 @@ fn nearest_existing(path: &Path) -> Option<&Path> {
 /// (the executable's canonical path, which resolves each of its
 /// components; `exists()` of the update directory and of each ancestor up
 /// to the first that exists; the device numbers of that ancestor and of
-/// the installed bundle, two stats with links followed). Nothing is
-/// opened, created or changed, and the system is NOT asked whether the
-/// bundle may be written: `writable` is `false` here, not asked, because
-/// what that question does and answers in the signed host is not known.
-/// `None` on every system but macOS, and when the executable or the cache
-/// directory is not known. Logs the two answers once, as booleans. Call it
-/// off the main thread.
+/// the installed bundle, two stats with links followed; and whether the
+/// user may write `/Applications` and the bundle, two write-access
+/// questions that open and change nothing: [`install_place`]). ADR-0029
+/// asks that writability be read before a download; in the signed host it
+/// answers without a prompt. `None` on every system but macOS, and when the
+/// executable or the cache directory is not known. Logs the three answers
+/// once. Call it off the main thread.
 pub(crate) fn place_of_this_copy() -> Option<Place> {
     #[cfg(target_os = "macos")]
     {
@@ -1681,15 +1803,11 @@ pub(crate) fn place_of_this_copy() -> Option<Place> {
             .and_then(std::fs::canonicalize)
             .ok()?;
         let dir = update_dir::update_dir()?;
-        let place = Place {
-            in_applications: in_applications(&exe),
-            same_volume: nearest_existing(&dir)
-                .and_then(|near| same_volume(Path::new(INSTALLED_BUNDLE), near)),
-            writable: false,
-        };
+        let place = install_place(&exe, &dir);
         tracing::info!(
             in_applications = place.in_applications,
             same_volume = ?place.same_volume,
+            writable = place.writable,
             "the install place was read"
         );
         Some(place)
@@ -1714,13 +1832,6 @@ pub(crate) fn update_offered(system: System) -> bool {
 /// system [`BundleRefusal::Signature`] (there is no check to run, and
 /// nothing installs there). Blocks while the tools and the signature check
 /// run: call it off the window's thread. Writes, removes and logs nothing.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the update's install, which is not built"
-    )
-)]
 pub(crate) fn check_update_bundle_at(
     app: &Path,
     expected: &UpdateExpected<'_>,
@@ -1751,13 +1862,6 @@ pub(crate) fn check_update_bundle_at(
 /// `Swapped::NothingMoved` with `Place` before anything is looked at
 /// (nothing installs there). Blocks while the check runs: call it off the
 /// window's thread. Logs nothing; the outcome carries no path.
-#[cfg_attr(
-    any(not(test), target_os = "macos"),
-    expect(
-        dead_code,
-        reason = "called by the update's install, which is not built; on macOS no test calls it, since it renames /Applications/Garim.app"
-    )
-)]
 pub(crate) fn swap_update_bundle(update_dir: &Path, expected: &UpdateExpected<'_>) -> Swapped {
     #[cfg(target_os = "macos")]
     {
@@ -1783,13 +1887,6 @@ pub(crate) fn swap_update_bundle(update_dir: &Path, expected: &UpdateExpected<'_
 /// before anything is made or run (nothing installs there). Blocks until
 /// the tools end, and nothing ends them early: call it off the window's
 /// thread. Logs nothing.
-#[cfg_attr(
-    any(not(test), target_os = "macos"),
-    expect(
-        dead_code,
-        reason = "called by the update's install, which is not built; on macOS no test calls it, since it runs the system's tools"
-    )
-)]
 pub(crate) fn unpack_update_at(zip: &Path, update_dir: &Path) -> Result<PathBuf, UnpackError> {
     #[cfg(target_os = "macos")]
     {
@@ -1805,13 +1902,6 @@ pub(crate) fn unpack_update_at(zip: &Path, update_dir: &Path) -> Result<PathBuf,
 /// Removes `<update_dir>/new` and everything in it (`remove_tree`), the
 /// tree an unpack made; whether it is gone. Nothing standing at `new` is
 /// a clean answer, `true`: there is nothing to discard. Logs nothing.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the update's install, which is not built"
-    )
-)]
 pub(crate) fn discard_unpacked(update_dir: &Path) -> bool {
     let new = update_dir.join("new");
     match std::fs::symlink_metadata(&new) {
@@ -2065,6 +2155,37 @@ mod install_place_tests {
         assert!(place_for(&bundle, &applications, &file, &applications).writable);
         assert!(!writable_with(&applications), "applications closed");
         assert!(!writable_with(&bundle), "bundle closed");
+    }
+
+    /// No test may call `place_of_this_copy` (it reads the real executable
+    /// and cache directory), so its macOS branch is read from the source in
+    /// both line endings: it builds the place through `install_place`, which
+    /// asks the writability, never with a literal `writable: false`, and its
+    /// log line carries the answer.
+    #[test]
+    fn the_place_is_read_with_its_writability() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/platform/mod.rs");
+        let lf = fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        for text in [lf.clone(), lf.replace('\n', "\r\n")] {
+            let text = text.replace("\r\n", "\n");
+            let head = concat!("pub(crate) fn place_of_", "this_copy() -> Option<Place> {");
+            let body: Vec<&str> = text
+                .lines()
+                .skip_while(|line| *line != head)
+                .take_while(|line| *line != "}")
+                .collect();
+            let body: String = body
+                .concat()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            assert!(
+                body.contains(concat!("install_", "place(&exe,&dir)")),
+                "{body}"
+            );
+            assert!(!body.contains(concat!("writable:", "false")), "{body}");
+            assert!(body.contains("writable=place.writable"), "{body}");
+        }
     }
 
     #[test]
@@ -2391,7 +2512,9 @@ mod tests {
         for foreign in ["notes.txt", "Photos", "y.ZIP"] {
             std::fs::write(dir.join(foreign), b"c").unwrap();
         }
-        let text = crate::test_log::captured(|| sweep_and_log(&dir));
+        let text = crate::test_log::captured(|| {
+            sweep_and_log(&dir);
+        });
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 1, "{text}");
         let line = lines[0];
@@ -2433,7 +2556,9 @@ mod tests {
         std::fs::remove_dir(&dir).unwrap();
         std::fs::create_dir(sibling.join("old")).unwrap();
         std::os::unix::fs::symlink(&sibling, &dir).unwrap();
-        let text = crate::test_log::captured(|| sweep_and_log(&dir));
+        let text = crate::test_log::captured(|| {
+            sweep_and_log(&dir);
+        });
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 1, "{text}");
         assert!(lines[0].contains(" WARN "), "{text}");
@@ -2465,20 +2590,16 @@ mod tests {
 
     /// What the branch must hold, or the first thing it lacks: the gate
     /// decides the directory and the call to the directory's name stands
-    /// inside it; one named thread's closure runs the sweep, wrapped whole
-    /// in `catch_unwind`; a thread that cannot be started is logged.
+    /// inside it; the sweep with its log is handed to `start_sweep` (which
+    /// wraps it in `catch_unwind` and logs a failed start: tested by
+    /// behaviour), with one named thread's builder as its spawn.
     fn sweep_entry_problem(branch: &str) -> Option<&'static str> {
         let gate = concat!("letSome(dir)=dir_to_", "sweep(");
         let named = concat!("update_", "dir(");
         let run = concat!("sweep_and_", "log(&dir)");
-        let wrapped = concat!("catch_", "unwind(||sweep_and_", "log(&dir))");
-        let spawned = concat!(".spawn(", "move||");
+        let started = concat!("start_", "sweep(move||sweep_and_", "log(&dir)");
         let builder = concat!("thread::Builder", "::new()");
         let name = concat!(".name(\"garim-update-", "sweep\"");
-        let not_started = concat!(
-            "tracing::warn!(\"theupdatedirectory's",
-            "sweepcouldnotbestarted\")"
-        );
         let count = |needle: &str| branch.matches(needle).count();
         let at = |needle: &str| branch.find(needle);
         let checks = [
@@ -2489,12 +2610,9 @@ mod tests {
                 "the name inside the gate",
             ),
             (count(run) == 1, "the sweep with its log, once"),
-            (count(wrapped) == 1, "under catch_unwind, whole"),
-            (
-                at(spawned).is_some() && at(spawned) < at(wrapped),
-                "inside the thread's closure",
-            ),
-            (count(concat!("sweep", "(")) == 1, "no other sweep"),
+            (count(started) == 1, "through start_sweep"),
+            // The gate's and `start_sweep`'s names, and no other sweep.
+            (count(concat!("sweep", "(")) == 2, "no other sweep"),
             (count(builder) == 1, "one thread builder"),
             (count(name) == 1, "the thread's name"),
             (
@@ -2502,10 +2620,9 @@ mod tests {
                 "no unnamed thread",
             ),
             (
-                at(builder) < at(name) && at(name) < at(".spawn("),
+                at(started) < at(builder) && at(builder) < at(name) && at(name) < at(".spawn("),
                 "built, named, then spawned",
             ),
-            (count(not_started) == 1, "a failed start is logged"),
         ];
         checks
             .into_iter()
@@ -2540,13 +2657,95 @@ mod tests {
         assert!(sweep_entry_problem(&branch).is_some(), "{branch}");
     }
 
+    thread_local! {
+        /// The job a held spawn kept, run when the test says.
+        static HELD_SWEEP: std::cell::RefCell<Option<Box<dyn FnOnce() + Send>>> =
+            std::cell::RefCell::new(None);
+    }
+
+    /// A spawn that keeps the job on the test's thread.
+    fn hold_sweep(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+        HELD_SWEEP.with(|held| *held.borrow_mut() = Some(job));
+        Ok(())
+    }
+
+    fn run_held_sweep() {
+        let job = HELD_SWEEP.with(|held| held.borrow_mut().take()).unwrap();
+        job();
+    }
+
+    fn failing_spawn(_job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+        Err(io::Error::other("no thread"))
+    }
+
+    #[test]
+    fn the_handle_reads_running_then_clean() {
+        let handle = start_sweep(|| update_dir::Swept::Absent, hold_sweep);
+        assert_eq!(handle.read(), SweepState::Running);
+        run_held_sweep();
+        assert_eq!(handle.read(), SweepState::Clean);
+        let swept = start_sweep(
+            || update_dir::Swept::Done {
+                removed: 2,
+                stuck: 0,
+                foreign: 3,
+            },
+            hold_sweep,
+        );
+        run_held_sweep();
+        assert_eq!(swept.read(), SweepState::Clean);
+    }
+
+    #[test]
+    fn a_stuck_entry_a_refusal_a_panic_and_a_failed_spawn_are_not_clean() {
+        let stuck = update_dir::Swept::Done {
+            removed: 0,
+            stuck: 1,
+            foreign: 0,
+        };
+        assert_eq!(sweep_ended(&stuck), SweepState::NotClean);
+        assert_eq!(
+            sweep_ended(&update_dir::Swept::Refused),
+            SweepState::NotClean
+        );
+        assert_eq!(sweep_ended(&update_dir::Swept::Absent), SweepState::Clean);
+        let panicked = start_sweep(|| panic!("a sweep that panics"), hold_sweep);
+        run_held_sweep();
+        assert_eq!(panicked.read(), SweepState::NotClean);
+        let unstarted = start_sweep(|| update_dir::Swept::Absent, failing_spawn);
+        assert_eq!(unstarted.read(), SweepState::NotClean);
+        assert_eq!(SweepHandle::none().read(), SweepState::NotClean);
+    }
+
+    #[test]
+    fn the_sweeps_end_wakes_the_window() {
+        let woken = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let handle = start_sweep(|| update_dir::Swept::Absent, hold_sweep);
+        let counter = Arc::clone(&woken);
+        handle.set_wake(Arc::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 0);
+        run_held_sweep();
+        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A wake given to a sweep that has ended is never called.
+        let ended = SweepHandle::ended(SweepState::Clean);
+        let counter = Arc::clone(&woken);
+        ended.set_wake(Arc::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     /// No update directory is the ordinary case: nothing is logged.
     #[test]
     fn an_absent_directory_logs_nothing() {
         let scratch = crate::instance::tests::Scratch::new("sweep-absent");
         let (dir, _sibling) = sweep_stand_in(&scratch);
         std::fs::remove_dir(&dir).unwrap();
-        let text = crate::test_log::captured(|| sweep_and_log(&dir));
+        let text = crate::test_log::captured(|| {
+            sweep_and_log(&dir);
+        });
         assert_eq!(text, "");
         assert!(std::fs::symlink_metadata(&dir).is_err());
     }

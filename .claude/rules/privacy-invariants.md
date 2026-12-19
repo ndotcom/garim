@@ -322,9 +322,60 @@ that weakens one needs an ADR and explicit user approval.
   "오케이"). A check is one request for the signed release file; it
   carries nothing about the user or the machine, and nothing is stored
   about when it was made, so under those conditions every start of
-  Garim asks once, 30 seconds in. The updater downloads and installs nothing; that changes only in
-  the pull request that builds the install, with this sentence shown to
-  the maintainer again (ADR-0029, section 11). (The earlier sentence
+  Garim asks once, 30 seconds in. One more kind of request, on macOS,
+  and only on the user's press of 지금 설치: the updater fetches the
+  update file that a signature-verified release file named, from
+  `https://github.com/ndotcom/garim/releases/download/v<version>/<file>`
+  and its redirects under the check's host rule, with `User-Agent:
+  Garim` and no identifier; like the check it tells GitHub that this
+  address runs a version below the newest. One attempt per press, never
+  repeated by itself; it ends after 20 minutes in all, and a read that
+  stalls ends after 60 seconds (that bound does not cover the name
+  lookup and the connection, which only the 20 minutes bound). Nothing
+  is fetched or installed without a press; that changes only in the
+  pull request that builds the unattended install, with this sentence
+  shown to the maintainer again (ADR-0029, section 11, and its second
+  amendment of 2026-12-17; entered by the coordinator on 2026-12-17
+  for slice G9b2; wording to be reviewed by them).
+  The pressed install (macOS only; ADR-0029's amendments of 2026-12-12
+  and 2026-12-17 and of 2026-12-18; entered by the coordinator on
+  2026-12-18 for slice G9d; wording to be reviewed by the maintainer):
+  it begins only on the user's press of 지금 설치 on a ready file, or
+  at the end of a pressed download while the window is visible and
+  focused on the Version screen and no wake came since the press; and
+  only on a read of the camera extension's state that was asked after
+  the press and answered. Garim does it itself, with no helper and no
+  password prompt: it writes any pending settings once and then writes
+  no setting more, blocks reader starts and runs no loop; under the
+  update directory it unpacks the verified file into `new/Garim.app`
+  with `/usr/bin/ditto`, removes and proves absent the quarantine mark
+  with `/usr/bin/xattr` and reads four keys with `/usr/bin/plutil`
+  (each run with no environment variable at all), and checks the
+  unpacked bundle's signature inside its own process, without going
+  online; it renames `/Applications/Garim.app` to `old/Garim.app` and
+  `new/Garim.app` to `/Applications/Garim.app`; when the second rename
+  fails, the old one is renamed back; when the new bundle in place
+  fails its check, it is moved to `refused/` and the old one renamed
+  back; it removes the update file (also when the file or the unpacked
+  bundle is refused, and after a put-back), and `new/` when an install
+  stops early; then it releases its
+  one-instance lock, starts `/Applications/Garim.app` through Launch
+  Services and exits. It fetches nothing beyond the earlier download,
+  opens no connection, and logs fixed words only: never a tool's
+  output, a path under the home folder or the team identifier. Until
+  the swap begins it is ended by a counted reader of Garim Camera, by
+  the user leaving the Version screen or opening the window, by a wake
+  and by a quit; from the moment the swap begins nothing ends it (a
+  quit then is kept, and Garim exits after the swap without starting
+  the new version); a swap that fails is undone as said; once the new
+  version is started nothing is rolled back. One state has no time
+  limit: when the swap failed and the old version could not be put
+  back, no usable Garim is at the installed path, or Garim cannot tell
+  what is there; Garim then shows a last window
+  saying so and exits when the user closes it; until then reader
+  starts stay blocked and the tray is gone, and an app that opens
+  Garim Camera gets the extension's own "Garim is not running" frame,
+  never a camera frame (no loop exists). (The earlier sentence
   that such an updater must first stop trusting the CI-held key was
   removed on the maintainer's word of 2026-12-11: ADR-0029, item 5.)
   Outside the
@@ -429,8 +480,32 @@ that weakens one needs an ADR and explicit user approval.
    the directories above it are never removed. When removing such a
    directory fails, Garim gives every directory of that tree that it can
    reach, its top included, mode 0700 and tries once more; the modes
-   stay if that fails too. It writes nothing else, and in this version
-   creates nothing there. Nothing is swept unless the update directory,
+   stay if that fails too. It also writes there, only for a pressed
+   download (ADR-0029's second amendment of 2026-12-17; entered by the
+   coordinator on 2026-12-17 for slice G9b2; wording to be reviewed by
+   the maintainer): the update directory and its parent are made, mode
+   0700, when missing; `<file>.part` while a download runs, renamed to
+   `<file>` only when its length and SHA-256 are the signed ones. A
+   download removes its own `<file>.part` after its own failed attempt,
+   not after it was stopped; everything else is removed only by a
+   start's sweep, as above. After a failure of the directory's own
+   check an empty `<file>.part` (mode 0600) and empty directories (mode
+   0700) can remain where a link at the update directory or its parent
+   pointed, which can be outside the update directory; only the same
+   user can plant such a link. Nothing else is written through it: the
+   file is created empty and the check refuses before a byte of the
+   update is written, and nothing is removed by a path that may have
+   been swapped. A
+   download is stopped before a restart releases the one-instance lock,
+   and at quit; once stopped it creates, renames and removes nothing
+   more, though its thread and connection can live until its next read
+   returns (at most 60 seconds in a stalled body, at most the rest of
+   the 20 minutes while it resolves or connects) or the process ends.
+   Never a frame, an image, a landmark or a log is written there. Garim
+   also asks, once per run when its check at start has passed, whether
+   the user may write `/Applications` and the installed bundle: two
+   questions that open and change nothing and raise no prompt. It
+   writes nothing else there. Nothing is swept unless the update directory,
    its parent and that parent's parent are real directories of one owner
    whose mode bits give neither group nor others write, the update
    directory's mode has no group or other bit at all, and its path holds

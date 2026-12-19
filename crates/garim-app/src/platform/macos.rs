@@ -326,10 +326,6 @@ pub(super) fn launch_new_instance(handed: Handed, done: Box<dyn Fn(Launch) + Sen
 /// path is the installed one and never this process's own bundle, which
 /// lies elsewhere once the update's swap has moved it aside; no caller
 /// can name another.
-#[expect(
-    dead_code,
-    reason = "called by the update's install, which is not built"
-)]
 pub(super) fn launch_installed_bundle(
     environment: Vec<(String, String)>,
     activate: bool,
@@ -403,13 +399,6 @@ pub(super) fn major_version() -> isize {
 /// compatibility version (the system reporting an older number to a
 /// process) can only make the system look older, so that check then
 /// refuses, which fails closed.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the update's install, which is not built"
-    )
-)]
 pub(super) fn system_version() -> [u32; 3] {
     let version = NSProcessInfo::processInfo().operatingSystemVersion();
     [
@@ -424,10 +413,6 @@ pub(super) fn system_version() -> [u32; 3] {
 /// `isWritableFileAtPath:`, which answers for the real user and group ids,
 /// asked inside an autorelease pool (the default manager may be used from
 /// any thread). A path that is not UTF-8 is `false`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the update's install, which is not built")
-)]
 pub(super) fn user_may_write(path: &std::path::Path) -> bool {
     let Some(text) = path.to_str() else {
         return false;

@@ -78,7 +78,20 @@ about-install-failed-by-hand = 설치하지 못했어요: { $version }. 릴리�
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-fetch-failed-again = 새 버전을 받지 못했어요: { $version }. 나중에 가림이 다시 시도해요.
 # draft (ADR-0029): not yet confirmed by the maintainer
+about-install-fetch-failed-press = 새 버전을 받지 못했어요: { $version }. 지금 설치를 누르면 다시 받아요.
+# draft (ADR-0029): not yet confirmed by the maintainer
 about-install-fetch-failed-by-hand = 새 버전을 받지 못했어요: { $version }. 릴리스 페이지에서 받아 주세요.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-leaving = 이 화면을 벗어나면 설치를 멈춰요.
+# The last window, shown when an update left no Garim at its path.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-last-title = 가림을 다시 설치해 주세요
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-last-body = 업데이트를 마치지 못했어요. 릴리스 페이지에서 가림을 받아 다시 설치해 주세요. 이 창을 닫으면 가림이 종료돼요.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-last-unknown-title = 업데이트가 중단됐어요
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-last-unknown-body = 가림이 그대로 있을 수도 있고 없을 수도 있어요. 가림이 시작되지 않으면 릴리스 페이지에서 받아 다시 설치해 주세요. 이 창을 닫으면 가림이 종료돼요.
 
 # The licences row (ui-spec 7.1). The licence keeps its English name, the
 # name it bears itself.

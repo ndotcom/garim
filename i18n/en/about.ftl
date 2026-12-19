@@ -92,7 +92,20 @@ about-install-failed-by-hand = Could not install: { $version }. Please download 
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-fetch-failed-again = Could not download the new version: { $version }. Garim tries again later.
 # draft (ADR-0029): not yet confirmed by the maintainer
+about-install-fetch-failed-press = Could not download the new version: { $version }. Press Install now to try again.
+# draft (ADR-0029): not yet confirmed by the maintainer
 about-install-fetch-failed-by-hand = Could not download the new version: { $version }. Please download it from the releases page.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-leaving = Leaving this screen stops the installation.
+# The last window, shown when an update left no Garim at its path.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-last-title = Please install Garim again
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-last-body = The update could not be finished. Please download Garim from the releases page and install it again. Garim quits when this window is closed.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-last-unknown-title = The update was interrupted
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-last-unknown-body = Garim may or may not still be in place. If Garim does not start, please download it from the releases page and install it again. Garim quits when this window is closed.
 
 # The licences row (ui-spec 7.1). Its value, the licence's SPDX id, comes
 # from the crate's manifest and is not translated.

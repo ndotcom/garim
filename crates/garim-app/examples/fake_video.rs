@@ -35,9 +35,10 @@
 //! version's install, about 0.2.0: `nothing`, `not-this-mac`,
 //! `not-applications`, `camera-off`, `cannot-change`, `not-this-copy`,
 //! `offered`, `downloading`, `ready`, `ready-held`, `installing`,
-//! `failed-again`, `failed-by-hand`, `fetch-failed-again` or
-//! `fetch-failed-by-hand`. Nothing is downloaded or installed, and a press
-//! of 지금 설치 changes nothing. Where a state has two lines, the window
+//! `failed-again`, `failed-by-hand`, `fetch-failed-again` (a download that
+//! failed in passing: the line that says to press 지금 설치, and the
+//! button) or `fetch-failed-by-hand`. Nothing is downloaded or installed,
+//! and a press of 지금 설치 changes nothing. Where a state has two lines, the window
 //! chooses as the product does: on macOS the line that says Garim tries by
 //! itself while Settings' 자동 업데이트 is on (the default), the other once
 //! it is turned off there; on Windows and Linux always the other.
@@ -964,6 +965,8 @@ fn main() -> ExitCode {
         event_loop_hook: None,
         silent_successor: false,
         update_start: None,
+        // A development window sweeps nothing.
+        sweep: garim_app::platform::SweepHandle::none(),
     };
     match garim_app::window::run(&settled, parts) {
         Ok(()) => ExitCode::SUCCESS,

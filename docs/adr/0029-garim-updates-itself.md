@@ -1578,6 +1578,172 @@ for a forged word.
    before the release that first carries an unattended update
    (`docs/release.md`).
 
+### Amendment, 2026-12-17 (second): the pressed download
+
+Entered by the coordinator for slice G9b2 (the UI lane's closed design);
+the rule sentences that follow from it are entered in the same change
+and shown to the maintainer before the integration branch merges to
+main.
+
+- **What is fetched, and when.** Until the unattended slice nothing is
+  fetched by itself: a press of 지금 설치 is the only cause (a press on
+  a file that is ready begins the install with the slice that installs;
+  before it, it does nothing). One attempt
+  per press; no retry by itself. The numbers: 20 minutes in all for one
+  download; 60 seconds for one read that stalls (the client's per-read
+  timeout: it does not cover the name lookup and the TCP connection,
+  which only the 20 minutes bound).
+- **When a download is stopped.** Before a restart releases the
+  one-instance lock (the fourth amendment of 2026-12-14), and also at
+  quit. After the stop it creates, renames and removes nothing more; its
+  thread and connection can live until its next read returns or the
+  process ends.
+- **A refusal is by file.** A fetched file that is refused is refused
+  as that file (version, name, size, SHA-256), and that file is not
+  fetched again in the run; the same version signed again is another
+  file and is offered afresh. Only a file whose length or SHA-256 is
+  not the signed one is refused (and a caller's error). Every other
+  failure (no connection, TLS, the deadline or the 60 second bound, a
+  status, a redirect, a short body, the file system, a failed thread)
+  bars nothing: the button may be pressed again, any number of times,
+  and nothing is retried by itself.
+- **While the camera extension's state is unknown** the Version screen
+  shows nothing that offers or promises an install: no offer, no
+  "ready", no camera-off line. This departs from the two-valued reading
+  of the amendment of 2026-12-15, item 1, so that no line stands on a
+  fact that was not read. The Version screen asks for a new read at
+  once and then at most every 5 seconds, while the window is not hidden
+  to the tray and the extension's answer decides what the screen shows
+  (a file is ready, or no lasting reason stands, no download runs and
+  nothing bars the offer for the run: a file refused in this run, a
+  sweep at this start that did not end clean, a download that was
+  stopped); otherwise nothing is asked.
+  A window that is minimised, covered or on another Space counts as not
+  hidden to the tray: a stated cost.
+
+### Amendment, 2026-12-17 (third): the pressed install: readings and decisions
+
+The coordinator's own readings of this ADR for slice G9d (the UI lane's
+closed plan), dated here so that the sections they read stay as they
+were written. Nothing installs by itself until the unattended slice: a
+pressed install only.
+
+- **The where-froms sentence** of correction 6 ("what the update file
+  holds") speaks of the release side's checker
+  (`platform/macos/scripts/check-bundle.sh`). The install's own check
+  owes no refusal for where-froms.
+- **The own-version refusal** of the first R6 went with R6's
+  replacement: the check in place verifies the signature and the
+  version, and the launch is by path after it.
+- **How a failed install is told.** A refused bundle of any kind (its
+  place, unreadable, signature, team, version, minimum system,
+  architecture), and a zip that no longer has its signed hash when it
+  is hashed again: "by hand" (the releases row), and that file is not
+  fetched again in the run. Every other failure (a put-back, nothing
+  moved, an unpack error, the worker, the discard): "again after a
+  restart", with no releases row; for a pressed install the line
+  `about-install-failed-again` (the `-automatic` line belongs to the
+  unattended slice). A postponement: back to ready. After anything
+  that spends the run (a put-back and four rarer cases) nothing more
+  is installed or offered in that run, also when a later check finds a
+  newer version. "About says that the next start tries again" (the
+  second amendment of 2026-12-14) is read so until the unattended
+  slice.
+- **What ends a pressed install before its hand-over** (the
+  coordinator's decision of 2026-12-17): every change of screen and
+  every opening ends it and is served: Back and Escape from the Version
+  screen, a bar button, the tray's Open, Settings and Help, every
+  "opened again" notice. Hiding the window to the tray does not. A
+  reader of Garim Camera is seen as the reader count, not as a start
+  (reader starts are blocked while the install is sealed); a wake and
+  a quit end it too. Back and Escape and the tray's Help go beyond the
+  four acts R2 names; they are read as "the user's opening of the
+  window" in its sense. While a press is pending or the install is
+  sealed, the Version screen says that leaving it stops the
+  installation. After the hand-over nothing ends it.
+- **One press fetches and then installs, while the user is on the
+  screen** (the coordinator's decision of 2026-12-17, on the UI lane's
+  amendment of its plan). The ten points say that a press "downloads,
+  verifies and installs as a pressed install, with no third press when
+  the conditions hold". That is read so: a pressed download that ends
+  "ready" goes on to install by itself only if, in the pass that reads
+  its end, the window is visible, has the keyboard focus and shows the
+  Version screen, and no wake (or jump of the clock) was seen since the
+  press and no restart is launching; and this going-on is dropped if
+  the window is hidden or loses the focus before the install begins;
+  a report of visibility or focus that is not yet known counts as "no"
+  in both. Otherwise, and when a condition of the install does not hold (a
+  reader counted, the extension not known to be on), the file rests at
+  ready with its button, and a press installs it. From the moment the
+  install is sealed it is a pressed install like any other: leaving the
+  Version screen or opening the window ends it; hiding the window or
+  turning to another application does not. Precedents (read at source
+  by the UI lane, 2026-12-17; they disagree, and none does this): the
+  two that have a window ask again when a user-started download ends
+  and wait for the press: Sparkle's status window ("Ready to Install",
+  the button "Install and Relaunch"; `SPUStandardUserDriver.m`) and
+  Firefox's About dialog ("Restart to update";
+  `aboutDialog-appUpdater.js:285-302`). Squirrel.Mac and
+  electron-updater have no window and install after the app has quit;
+  Tauri's `download_and_install` runs to the end with no question. No
+  project read uses the state of a window in place of a press: Garim
+  does so only for the instant described, and otherwise does what
+  Sparkle and Firefox do. Stated limits: the rule knows that the window
+  is in use, not that a person is at the Mac; a locked session is not
+  known on macOS; after the seal, turning to another application stops
+  nothing and the new version's window comes up in front.
+- **The launch wait's starting value** is the restart's own launch
+  deadline, 5 seconds, until the rehearsal row that R6 names (the
+  measured first launch of a new notarised bundle) decides it.
+
+### Amendment, 2026-12-18: the pressed install as built (slice G9d, #837)
+
+What the second and third amendments of 2026-12-17 decided is built on
+the integration branch. Recorded here as built, with what the reviews
+found:
+
+- **One press.** A press of 지금 설치 fetches and then installs while,
+  at the download's end, the window is visible, focused and on the
+  Version screen and no wake came since the press; otherwise the file
+  rests at Ready and a further press installs it. From the seal on, an
+  install that followed a download is a pressed install like any other.
+- **A fresh read.** The install begins only on a read of the extension's
+  state submitted after the press and answered (`refresh()`'s ticket,
+  #832; within 11 s, the driver's `FRESH_READ_WITHIN`). Three stricter
+  readings stand: nothing begins while the latest read is `Failed`;
+  "nothing read" beside an extension shown on begins nothing; a
+  quitting window close while sealed is a quit first. It waits once for
+  a set-up request to end and once for a loop to end, each bounded: at
+  most 38 s of "installing" before it begins.
+- **What it runs and writes.** Three spawned tools with an empty
+  environment (`/usr/bin/ditto`, `/usr/bin/xattr`, `/usr/bin/plutil`);
+  the signature check is made inside the process. `new/`, `old/` and
+  `refused/` under the update directory, two renames; when the second
+  rename fails the old bundle is renamed back; when the new bundle in
+  place fails its check it is moved to `refused/` and the old one
+  renamed back (`refused/` is removed after a working undo). No input
+  acts from the moment the swap begins.
+- **Limits, stated.** (1) When the swap failed and the old bundle could
+  not be put back, or Garim cannot tell what is at the installed path
+  (the swap's worker ended without an answer, or the undo could not
+  read the path), a last window stands with no time limit: reader
+  starts stay blocked and the tray is gone until the user closes it; a
+  logout or a system Quit that arrives as a close request there is
+  cancelled like any close, so it waits for the user. An app that opens
+  Garim Camera meanwhile gets the extension's "not running" frame.
+  (2) A test-only hook (`told_unseal`) is compiled into the product, as
+  two earlier ones are: the repository's source scan refuses
+  `#[cfg(test)]` on a field; nothing in product code sets it.
+- **Reviews.** The design: five red teams. The implementation: one
+  blocker (a pending press after an earlier failed attempt showed the
+  earlier version as "installing" for up to 38 s: a leftover record),
+  fixed and read again; a mutation round of 48 faults (40 caught, one
+  after a helper was strengthened, six given new tests, one not
+  observable). CI found five tests that read the driver's bound from
+  the host, which is zero off macOS; the bound became a value of the
+  install's seam and the zero case is pinned on every system. The
+  privacy reviewer: no blocker.
+
 ## Pros and Cons of the Options
 
 ### 1. Check and tell only (A)
