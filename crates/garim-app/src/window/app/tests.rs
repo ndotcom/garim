@@ -29666,6 +29666,98 @@ fn after_a_refusal_whose_tree_was_left_a_check_that_finds_x_plus_one_fetches_not
     ));
 }
 
+/// The other failures that say "again" (the file unreadable, an unpack
+/// that failed not about the place): x is tried and rests ready, so a
+/// check that finds x + 1 fetches nothing in the run.
+#[test]
+fn after_an_unreadable_file_or_an_unpack_failure_a_check_that_finds_a_newer_version_fetches_nothing()
+ {
+    use crate::updater::Prepared;
+    let cases = [
+        ("unreadable", Outcome::Prepared(Prepared::Unreadable)),
+        (
+            "unpack",
+            Outcome::Prepared(Prepared::Unpack(crate::platform::UnpackError::Tool)),
+        ),
+    ];
+    for (case, answer) in cases {
+        let (rig, spawns) = fetched_after_an_end(&format!("again-{case}"), answer, false);
+        assert_eq!(spawns, 0, "{case}");
+        assert_eq!(
+            rig.app.install_shown,
+            InstallShown::Failed(InstallRetry::Again, version_of("0.2.0")),
+            "{case}"
+        );
+    }
+}
+
+/// An unpack that failed about the place spends the run: a check that
+/// finds x + 1 fetches nothing.
+#[test]
+fn after_an_unpack_failure_about_the_place_a_check_that_finds_a_newer_version_fetches_nothing() {
+    let place = Outcome::Prepared(crate::updater::Prepared::Unpack(
+        crate::platform::UnpackError::Place,
+    ));
+    let (rig, spawns) = fetched_after_an_end("spent-place", place, false);
+    assert_eq!(spawns, 0);
+    let spent = rig
+        .app
+        .installing
+        .machine
+        .as_ref()
+        .is_some_and(Install::spent);
+    assert!(spent);
+    assert!(matches!(
+        rig.app.install_shown,
+        InstallShown::Failed(InstallRetry::Again, _)
+    ));
+}
+
+/// A find owed while the table cannot offer yet (the place unread), then
+/// the setting turned off: the owed download is dropped, so turning the
+/// setting on again fetches nothing until a later check finds the
+/// version again.
+#[test]
+fn an_owed_download_is_dropped_when_the_setting_is_turned_off_before_it_starts() {
+    let mut rig = scripted_install("owed-setting-off");
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    rig.app.place_spawn = place_held;
+    take_download_spawns();
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[100, 200]), 0, "the place unread");
+    rig.app.saved.user.auto_update = AutoUpdate::Off;
+    run_held_place();
+    assert_eq!(rig.spawns_over(&[300, 400]), 0, "the setting off");
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    assert_eq!(rig.spawns_over(&[500, 600, 700]), 0, "no check ended");
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[800]), 1, "a later find");
+}
+
+/// A run the machine has spent fetches nothing, also when no failure was
+/// recorded for the window to show (built directly: a put-back, whose
+/// record is then taken away), and the table would offer a newer version.
+#[test]
+fn a_spent_run_fetches_nothing_even_with_no_failure_recorded() {
+    let put_back = crate::platform::PutBackFor::SecondRename;
+    let swap = Outcome::Swapped(crate::platform::Swapped::PutBack(put_back));
+    let (mut rig, _) = swapping_rig("spent-no-record", install_inline, swap);
+    rig.at(5480);
+    let spent = rig
+        .app
+        .installing
+        .machine
+        .as_ref()
+        .is_some_and(Install::spent);
+    assert!(spent, "the put-back spent the run");
+    assert!(matches!(rig.app.download, Download::None));
+    rig.app.installing.failed = None;
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    take_download_spawns();
+    rig.script.find(signed_find("0.3.0"));
+    assert_eq!(rig.spawns_over(&[5500, 5600, 5700]), 0);
+}
+
 /// Privacy: the download's seam is asked exactly once for each end of a
 /// check that finds the version, here three ends with a failing answer.
 #[test]
@@ -29725,16 +29817,140 @@ fn a_minimised_window_counts_as_shown_and_nothing_begins() {
     rig.app.download = Download::Ready { file, path };
     rig.script.find(signed_find("0.2.0"));
     let before = rig.driver.refreshes();
-    let mut ms = 500;
-    while ms <= 2 * FIVE_MINUTES_MS {
-        rig.app.gaps_now = gaps_of(500);
-        readers_at(ReaderCount::Known(0), Some(rig.instant(ms)));
-        rig.logic_at(ms, Some(false), Some(false));
-        assert!(!rig.app.hidden, "not hidden to the tray");
-        ms += 500;
-    }
+    rig.reported_hidden_until(500, 500, 500);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0")),
+        "the premise: a file ready to install"
+    );
+    rig.reported_hidden_until(1000, 2 * FIVE_MINUTES_MS, 500);
+    assert!(!rig.app.hidden, "not hidden to the tray");
     assert_eq!(rig.driver.refreshes(), before, "no read is asked");
     assert!(!begun(&rig.app));
+    // The control: the same window hidden to the tray counts its minutes.
+    let hidden = 2 * FIVE_MINUTES_MS + 500;
+    rig.hidden_until(hidden, hidden + FIVE_MINUTES_MS, 500);
+    assert_eq!(rig.driver.refreshes(), before + 1, "hidden: one read");
+}
+
+impl DownloadRig {
+    /// Passes from `from_ms` to `to_ms` (both included) every `step_ms` of
+    /// a window reported not visible and unfocused, which the test does
+    /// not hide: each given a gap of one step and a known zero copied at
+    /// its own instant.
+    fn reported_hidden_until(&mut self, from_ms: u64, to_ms: u64, step_ms: u64) {
+        let mut ms = from_ms;
+        while ms <= to_ms {
+            self.app.gaps_now = gaps_of(step_ms);
+            readers_at(ReaderCount::Known(0), Some(self.instant(ms)));
+            self.logic_at(ms, Some(false), Some(false));
+            ms += step_ms;
+        }
+    }
+}
+
+/// The window closed with its close button, a tray present: the product's
+/// close hides it to the tray, and its idle minutes are counted.
+#[test]
+fn a_window_closed_with_its_close_button_counts_as_hidden() {
+    let mut rig = ready_auto_rig("closed-button");
+    let _tray = tray_on(&mut rig.app);
+    let ctx = rig.ctx.clone();
+    rig.app.show_window(&ctx);
+    rig.app.gaps_now = gaps_of(500);
+    rig.logic_at(500, Some(true), Some(true));
+    rig.app.on_close_request(&ctx);
+    assert!(rig.app.hidden, "hidden to the tray by the close");
+    let before = rig.driver.refreshes();
+    let first = 1000;
+    rig.reported_hidden_until(first, first + FIVE_MINUTES_MS - 500, 500);
+    assert_eq!(rig.driver.refreshes(), before, "299.5 s");
+    rig.reported_hidden_until(first + FIVE_MINUTES_MS, first + FIVE_MINUTES_MS, 500);
+    assert_eq!(rig.driver.refreshes(), before + 1, "300 s: one read");
+}
+
+/// A start with no window (an unattended update's successor on macOS with
+/// a tray) hides it as the product does: passes the test does not hide
+/// count their minutes, and one read is asked at five.
+#[test]
+fn a_start_with_no_window_counts_its_idle_minutes() {
+    let mut rig = auto_rig_with("no-window-start", |rig| {
+        rig.app.update_start = Some(UpdateStart::Unattended);
+        let _tray = tray_on(&mut rig.app);
+    });
+    let ctx = rig.ctx.clone();
+    rig.app.start_unseen(&ctx);
+    assert!(rig.app.hidden, "the start hid the window");
+    let file = crate::updater::update_file(&signed_find("0.2.0")).expect("a file");
+    let path = rig.dir.join(&file.name);
+    rig.app.download = Download::Ready { file, path };
+    rig.script.find(signed_find("0.2.0"));
+    let before = rig.driver.refreshes();
+    let first = 500;
+    rig.reported_hidden_until(first, first + FIVE_MINUTES_MS - 500, 500);
+    assert_eq!(rig.driver.refreshes(), before, "299.5 s");
+    rig.reported_hidden_until(first + FIVE_MINUTES_MS, first + FIVE_MINUTES_MS, 500);
+    assert_eq!(rig.driver.refreshes(), before + 1, "300 s: one read");
+}
+
+/// The window the restart rule or the set-up shows unasked (no demand)
+/// drops an outstanding read in the next pass, though its answer was
+/// served: nothing is sealed.
+#[test]
+fn a_window_shown_by_the_rule_drops_the_read() {
+    let mut rig = ready_auto_rig("shown-unasked");
+    let asked = until_read_asked(&mut rig, 500);
+    rig.driver.serve_refreshes(LastRead::Answered);
+    let ctx = rig.ctx.clone();
+    rig.app.show_unasked(&ctx);
+    assert!(!rig.app.hidden);
+    rig.app.gaps_now = gaps_of(500);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(asked + 500)));
+    rig.logic_at(asked + 500, Some(true), Some(false));
+    assert!(rig.app.installing.unattended_read.is_none());
+    assert!(!begun(&rig.app));
+}
+
+/// Under the automatic note a press of 지금 설치 after Garim's own
+/// download failed in passing starts a download marked pressed; the owed
+/// download is neither set nor used up by it.
+#[test]
+fn a_press_at_fetch_failed_again_under_the_automatic_note_is_marked_pressed_and_owes_nothing() {
+    for owed in [false, true] {
+        let mut rig = auto_rig(&format!("press-fetch-failed-{owed}"));
+        rig.app.download_seam.spawn = download_inline;
+        *rig.answer.lock().expect("the answer") = Answer::Fail(FailureKind::Timeout);
+        rig.script.find(signed_find("0.2.0"));
+        assert_eq!(rig.spawns_over(&[100, 200]), 1);
+        let version = version_of("0.2.0");
+        assert_eq!(
+            rig.app.install_shown,
+            InstallShown::FetchFailed(InstallRetry::Again, version)
+        );
+        assert_eq!(rig.app.update_note(), UpdateNote::Automatic);
+        assert!(!rig.app.download_owed, "the failed one used it up");
+        rig.app.download_owed = owed;
+        rig.app.download_seam.spawn = download_held;
+        rig.app.ask_install();
+        assert_eq!(take_download_spawns(), 1, "{owed}");
+        assert!(rig.app.installing.pressed_download, "{owed}");
+        assert_eq!(rig.app.download_owed, owed, "{owed}: neither set nor used");
+    }
+}
+
+/// Off macOS the setting on starts no download by itself: a find on
+/// Windows and on Linux (the system, and the host the product derives
+/// from it) fetches nothing.
+#[test]
+fn with_the_setting_on_a_find_on_windows_or_linux_starts_no_download() {
+    for system in [System::Windows, System::Linux] {
+        let mut rig = auto_rig_with(&format!("find-{system:?}"), |rig| {
+            rig.app.system = system;
+            rig.app.host = Host::Other;
+        });
+        rig.script.find(signed_find("0.2.0"));
+        assert_eq!(rig.spawns_over(&[100, 200, 300]), 0, "{system:?}");
+    }
 }
 
 #[test]

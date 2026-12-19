@@ -161,7 +161,7 @@ pub(super) struct Installing {
     pub(super) abandoned: Arc<AtomicBool>,
     /// The launch's first answer.
     pub(super) launched: Arc<Mutex<Option<Launch>>>,
-    /// The last press ended on a reader.
+    /// The last press, or a sealed unattended install, ended on a reader.
     pub(super) held: bool,
     /// The failure shown, with the version it was about; how long it
     /// stands is read from the machine.

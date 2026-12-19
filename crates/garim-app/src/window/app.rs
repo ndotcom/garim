@@ -137,9 +137,9 @@ use crate::theme::tokens::{size, space};
 use crate::theme::{self, tokens};
 use crate::updater::schedule::{self, CheckSchedule, Gaps};
 use crate::updater::{
-    Asked, DownloadError, Fetched, Found, GetBody, Host, InstallRetry, InstallShown, Place,
-    RunFacts, SelfVerdict, Stop, Trigger, UpdateFile, UpdateHandle, UpdateState, download_update,
-    extension_decides, state_shown, update_file,
+    Asked, DownloadError, Fetched, Found, GetBody, Host, Install, InstallRetry, InstallShown,
+    Place, RunFacts, SelfVerdict, Stop, Trigger, UpdateFile, UpdateHandle, UpdateState,
+    download_update, extension_decides, state_shown, update_file,
 };
 use crate::view_model::tray::{CloseAction, TrayPresence, close_action, quit_allowed, tray_view};
 use crate::view_model::{
@@ -2439,12 +2439,20 @@ impl App {
     /// table offers the found version or shows its download failed in
     /// passing: the button a person would see and the download Garim
     /// starts agree. Starting uses the owed download up, whatever its end;
-    /// it is never marked for the going-on, which belongs to a press.
+    /// it is never marked for the going-on, which belongs to a press. The
+    /// setting turned off drops what is owed: only a later check's end
+    /// owes again. A run the machine has spent fetches nothing, whatever
+    /// failure the window recorded.
     fn pass_auto_download(&mut self) {
-        if !self.download_owed || !self.auto_on() || !self.install_follows {
+        if !self.auto_on() {
+            self.download_owed = false;
             return;
         }
-        if self.launching() || self.installing.current() {
+        if !self.download_owed || !self.install_follows {
+            return;
+        }
+        let spent = self.installing.machine.as_ref().is_some_and(Install::spent);
+        if spent || self.launching() || self.installing.current() {
             return;
         }
         if matches!(
