@@ -414,6 +414,8 @@ to the coordinator that day, to be reported with pictures.
    style being off (`privacy-invariants.md`, "No recognition, no
    templates"). The development example that replays clips prints the
    value; the product logs and writes nothing of it.
+   The maintainer approved this kept state on 2026-12-20, shown the
+   sentence in plain words with the measured costs: "응".
 
 Public items this adds: `garim_core::SRGB_TO_LINEAR` (the sRGB decode
 table moves from `garim-render` to `garim-core`, the one place both the

@@ -284,9 +284,9 @@ that weakens one needs an ADR and explicit user approval.
   panic, and every other reset of the policy), and held otherwise;
   never logged or written by the product, never compared with anything
   or matched across faces or time (the development example that
-  replays clips prints it; to be
-  approved by the maintainer before the merge; entered by the
-  coordinator on 2026-12-19; wording to be reviewed by them).
+  replays clips prints it; shown to the maintainer in plain words and
+  approved on 2026-12-20: "응"; entered by the coordinator on
+  2026-12-19; wording to be reviewed by them).
 - The freeze of ADR-0004's amendment keeps one covered output frame in
   memory for re-sending, dropped in another capture generation and
   never logged or written.
