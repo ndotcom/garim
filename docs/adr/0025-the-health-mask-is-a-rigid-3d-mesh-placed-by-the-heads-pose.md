@@ -431,6 +431,20 @@ luma or more in 0 % (63 %). The value inside 397 head turns changes by
 0.0014 at the median and 0.017 at the 90th percentile (the largest
 0.208, in a clip's first two seconds).
 
+**Measured again on the product's code (the replay example of this
+change, 76 clips and the four recordings; the first mask shape only: the
+second shape's light was checked on its snapshots, not on clips).** The
+product's value equals the measuring build's (the difference at the 90th
+percentile: 0.0018), and its sent frames equal that build's drawing
+inside the mask (at most one pixel differing by more than 2 on a frame).
+Agreement on large side-lit faces 87.6 %. Changes of the mask's brighter
+side per minute at the 90th percentile: 3.5 outside ±5 luma, 0 outside
+±8 (the fixed light: 0 and 0). In no clip was a mask already drawn when
+the first contribution set the value. The mask's top-minus-bottom
+brightness does not follow the face's vertical offset (0.05 luma per
+degree, r 0.08); the light's floor can act on about 2 % of masked frames
+(a face more than 24.5° above the axis).
+
 **Costs and limits, as measured.**
 
 1. The mask is slightly less steady: its left-minus-right range within
@@ -453,7 +467,7 @@ luma or more in 0 % (63 %). The value inside 397 head turns changes by
    from the settled value: 0.19 at 2 s, 0.12 at 5 s).
 6. The turn into the viewing-ray frame uses the assumed field of view of
    item 5; over the clips it over-corrects by 0.12 luma per degree. The
-   vertical lean was not measured before the product change.
+   vertical lean was measured on the product's code (above).
 7. After a long absence within one capture generation the old value is
    kept and followed slowly; not measured over hours.
 8. The mask's level and colour against the scene are not handled here
