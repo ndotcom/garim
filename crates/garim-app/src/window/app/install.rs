@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The window's side of a pressed install (ADR-0029): the records the
+//! The window's side of a pressed and an unattended install (ADR-0029):
+//! the press's and the idle count's phases before a begin, the records the
 //! install's machine does not keep, the seams it runs through, and the
 //! product's `InstallParts` over the app. The machine, its conditions and
 //! the file work are the updater's; here they are only wired: a job runs
@@ -26,6 +27,7 @@ use super::{App, Download, LAUNCH_DEADLINE, PlaceRead, Screen, Spawn, WakeOnDrop
 use crate::keeper::Keeper;
 use crate::platform::{self, Address, AtPath, Launch, UpdateStart};
 use crate::settings::AutoUpdate;
+use crate::updater::schedule::IdleMinutes;
 use crate::updater::{
     AfterEnd, Blocked, Ended, Extension, Host, Inputs, Install, InstallAsked, InstallParts,
     InstallRetry, InstallShown, Job, NotBegun, Outcome, OverFacts, Place, SelfVerdict, Snapshot,
@@ -67,6 +69,25 @@ fn not_begun_word(not_begun: &NotBegun) -> &'static str {
             Blocked::WindowShown => "window-shown",
             Blocked::NoZip => "no-zip",
         },
+    }
+}
+
+/// The one line of a dropped unattended read, with its fixed `why`: at
+/// debug, since a drop is the ordinary end of a moment that did not come.
+fn drop_unattended_read(why: &'static str) {
+    tracing::debug!(why, "update install: an unattended read was dropped");
+}
+
+/// The one line of an attempt dropped before `begin` was asked, or refused
+/// by it, by `asked`: a press's at info, where a person waits at the
+/// screen; an unattended one's at debug, since nobody waits for it and the
+/// next full count tries again.
+fn not_begun_line(asked: InstallAsked, why: &'static str) {
+    match asked {
+        InstallAsked::Pressed => tracing::info!(why, "update install: a pending press was dropped"),
+        InstallAsked::Unattended => {
+            tracing::debug!(why, "update install: an unattended install did not begin");
+        }
     }
 }
 
@@ -140,7 +161,7 @@ pub(super) struct Installing {
     pub(super) abandoned: Arc<AtomicBool>,
     /// The launch's first answer.
     pub(super) launched: Arc<Mutex<Option<Launch>>>,
-    /// The last press ended on a reader.
+    /// The last press, or a sealed unattended install, ended on a reader.
     pub(super) held: bool,
     /// The failure shown, with the version it was about; how long it
     /// stands is read from the machine.
@@ -164,6 +185,24 @@ pub(super) struct Installing {
     /// set it, to see that an unseal comes before a change of screen;
     /// `None` otherwise.
     pub(super) told_unseal: Option<Box<dyn Fn(Screen)>>,
+    /// The unattended install's five idle minutes, ticked every pass in
+    /// which no unattended read is outstanding.
+    pub(super) idle: IdleMinutes,
+    /// The last pass that ticked the count held: the gap of a pass in
+    /// which the rows first hold passed before they held, so it is not
+    /// counted. False while a read is outstanding.
+    pub(super) held_before: bool,
+    /// The one fresh read the unattended path asked when its minutes were
+    /// full; never shown, never a press.
+    pub(super) unattended_read: Option<UnattendedRead>,
+}
+
+/// A read asked for the unattended install. Not a [`Pending`]: a pending
+/// press is shown, stops when 버전 is left and is logged as a press.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct UnattendedRead {
+    pub(super) ticket: RefreshTicket,
+    pub(super) since: Instant,
 }
 
 impl Installing {
@@ -188,6 +227,9 @@ impl Installing {
             last_window_closed: false,
             exiting: false,
             told_unseal: None,
+            idle: IdleMinutes::new(),
+            held_before: false,
+            unattended_read: None,
         }
     }
 }
@@ -204,9 +246,10 @@ impl Installing {
             || self.last_window.is_some()
     }
 
-    /// An install is current: a press pending, or the machine running.
+    /// An install is current: a press pending, an unattended read
+    /// outstanding, or the machine running.
     pub(super) fn current(&self) -> bool {
-        self.pending.is_some() || self.running()
+        self.pending.is_some() || self.unattended_read.is_some() || self.running()
     }
 
     /// Unsealed while a job is still out or its answer waits.
@@ -330,12 +373,38 @@ impl AppParts<'_> {
         self.ctx.filter(|_| !self.app.installing.exiting)
     }
 
+    /// The conditions' snapshot of this pass at `now`
+    /// ([`App::install_snapshot`]).
+    fn snapshot(&self, now: Instant) -> Snapshot {
+        self.app.install_snapshot(now)
+    }
+
+    /// The window as the hand-over found it: shown again only when the
+    /// hand-over hid it, with the focus only when it had it.
+    fn show_after_hand_over(&mut self) {
+        let Some(had_focus) = self.app.installing.hid_for_hand_over.take() else {
+            return;
+        };
+        let Some(ctx) = self.shown_ctx() else {
+            return;
+        };
+        let ctx = ctx.clone();
+        self.app.hidden = false;
+        self.app.set_window_visible(&ctx, true);
+        if had_focus {
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+        ctx.request_repaint();
+    }
+}
+
+impl App {
     /// The conditions' snapshot of this pass at `now`. A place that was
     /// never read is a place that fails, so the rows before it are still
     /// asked first. Logs nothing: it is built at every step; a press that
     /// ends on the unread place says so once ([`App::after_not_begun`]).
-    fn snapshot(&self, now: Instant) -> Snapshot {
-        let app = &*self.app;
+    pub(super) fn install_snapshot(&self, now: Instant) -> Snapshot {
+        let app = self;
         let place = match app.place {
             PlaceRead::Read(place) => place,
             PlaceRead::NotAsked | PlaceRead::Reading(_) | PlaceRead::Unread => Place::UNREAD,
@@ -357,27 +426,32 @@ impl AppParts<'_> {
             // `NoBound` once the earlier rows hold.
             readers_fresh_for: (app.install_seam.stale_after)().unwrap_or(Duration::ZERO),
             no_loop: (app.install_seam.no_loop)(&app.keeper),
-            window_shown: app.visible(app.reported_now) != Some(false),
+            // Only the hide to the tray counts as not shown: the system
+            // reports a minimised or covered window as not visible too,
+            // and such a window is still open in front of its user.
+            window_shown: !app.hidden,
             zip_ready,
         }
     }
 
-    /// The window as the hand-over found it: shown again only when the
-    /// hand-over hid it, with the focus only when it had it.
-    fn show_after_hand_over(&mut self) {
-        let Some(had_focus) = self.app.installing.hid_for_hand_over.take() else {
-            return;
-        };
-        let Some(ctx) = self.shown_ctx() else {
-            return;
-        };
-        let ctx = ctx.clone();
-        self.app.hidden = false;
-        self.app.set_window_visible(&ctx, true);
-        if had_focus {
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
+    /// Whether this pass holds for the unattended install at `now`: every
+    /// row of `standing(Unattended)` holds over a snapshot whose ready row
+    /// is the resting file (the begin's own snapshot names the file only
+    /// once a begin is under way), and the table shows that file `Ready`
+    /// (not when the machine is spent or tried it, or an install is
+    /// current). Never for a build that plants the screen's state, nor
+    /// while a restart is launching. The camera's set-up wanting Garim
+    /// restarted cannot hold here: the extension row is false then.
+    fn unattended_holds(&self, now: Instant) -> bool {
+        if !self.install_follows || self.launching() {
+            return false;
         }
-        ctx.request_repaint();
+        let snapshot = Snapshot {
+            zip_ready: matches!(self.download, Download::Ready { .. }),
+            ..self.install_snapshot(now)
+        };
+        standing(InstallAsked::Unattended, &snapshot).is_ok()
+            && matches!(self.install_state(), InstallShown::Ready(_))
     }
 }
 
@@ -562,7 +636,7 @@ impl App {
             }
             None => {
                 self.installing.pending = None;
-                let _ = self.try_begin(None, now);
+                let _ = self.try_begin(None, now, InstallAsked::Pressed);
             }
         }
         self.show_install();
@@ -584,7 +658,9 @@ impl App {
 
     /// The install's part of a logic pass at `now`, between the download's
     /// verdict and the shown state: a known zero clears the remembered
-    /// reader end; then the pending press moves on.
+    /// reader end; then the pending press moves on, then the unattended
+    /// path's count and read, and a running install is stepped (a begin of
+    /// this pass in the same pass).
     /// `settled`: the download's verdict was read in this pass, and whether
     /// it left a ready file.
     pub(super) fn pass_installing(
@@ -611,6 +687,7 @@ impl App {
         if let Some(pending) = self.installing.pending.take() {
             self.pass_pending(ctx, now, pending, woke);
         }
+        self.pass_unattended(ctx, now, woke);
         if self.installing.running() {
             self.step_install(Some(ctx), now, woke);
         }
@@ -663,6 +740,75 @@ impl App {
             }
             other => other,
         };
+    }
+
+    /// The unattended install's part of a pass at `now`: an outstanding
+    /// read is moved or dropped; with none outstanding at the pass's start
+    /// the idle count is ticked with this pass's gaps (taken, so a pass
+    /// that measured nothing counts nothing), from zero in the first pass
+    /// that holds; when it is full and nothing is current, one fresh read
+    /// is asked and the count starts again. A read outstanding stops the
+    /// count, so five full minutes of holding passes follow any drop.
+    fn pass_unattended(&mut self, ctx: &egui::Context, now: Instant, woke: bool) {
+        let gaps = std::mem::replace(&mut self.gaps_now, super::NO_GAPS);
+        let outstanding = self.installing.unattended_read.is_some();
+        let holds = self.unattended_holds(now);
+        if let Some(read) = self.installing.unattended_read.take() {
+            self.move_unattended_read(ctx, now, read, woke, holds);
+        }
+        if outstanding {
+            self.installing.held_before = false;
+            return;
+        }
+        let counted = std::mem::replace(&mut self.installing.held_before, holds) && holds;
+        if !self.installing.idle.tick(gaps, counted) || self.installing.current() {
+            return;
+        }
+        // `tick` keeps answering full and has no reset of its own.
+        self.installing.idle = IdleMinutes::new();
+        self.installing.held_before = false;
+        match (self.driver.refresh)() {
+            Some(ticket) => {
+                self.installing.unattended_read = Some(UnattendedRead { ticket, since: now });
+                tracing::info!("update install: an unattended read was asked");
+            }
+            None => tracing::debug!("update install: no driver to read; nothing begins"),
+        }
+    }
+
+    /// One step of the unattended `read` at `now`: dropped by a wake, by
+    /// this pass not holding, by its bound while unserved, and by a failed
+    /// read; kept while unserved within its bound; once served and
+    /// answered, `begin` is asked as an unattended install in this pass. A
+    /// read served late still counts: the served check comes before the
+    /// bound.
+    fn move_unattended_read(
+        &mut self,
+        ctx: &egui::Context,
+        now: Instant,
+        read: UnattendedRead,
+        woke: bool,
+        holds: bool,
+    ) {
+        let driver = self.driver_now;
+        let why = if woke {
+            "woke"
+        } else if !holds {
+            "not-holding"
+        } else if driver.refresh_served < Some(read.ticket) {
+            let waited = now.saturating_duration_since(read.since);
+            if waited <= self.install_seam.fresh_read_within {
+                self.installing.unattended_read = Some(read);
+                return;
+            }
+            "bound"
+        } else if driver.last_read == LastRead::Failed {
+            "read-failed"
+        } else {
+            let _ = self.try_begin(Some(ctx), now, InstallAsked::Unattended);
+            return;
+        };
+        drop_unattended_read(why);
     }
 
     /// One step of the machine at `now` with the inputs gathered since the
@@ -728,10 +874,14 @@ impl App {
     }
 
     /// The screen is about to change, the window is asked to show, or the
-    /// system said "opened again": a pending press is dropped; a sealed
-    /// install before its hand-over is ended AT ONCE (the machine unseals
-    /// in this step) so the change is served on an unsealed window.
+    /// system said "opened again": an unattended read and a pending press
+    /// are dropped (they never stand together); a sealed install before its
+    /// hand-over is ended AT ONCE (the machine unseals in this step) so the
+    /// change is served on an unsealed window.
     pub(super) fn demand_now(&mut self, ctx: &egui::Context) {
+        if self.installing.unattended_read.take().is_some() {
+            drop_unattended_read("demand");
+        }
         if self.installing.pending.take().is_some() {
             tracing::info!(
                 why = "demand",
@@ -748,12 +898,16 @@ impl App {
         }
     }
 
-    /// The tray's Quit at `now`: a pending press is dropped and the
-    /// ordinary quit runs; before the hand-over the install is first ended
-    /// by the quit (unsealed), then the ordinary quit runs with its own
-    /// rules; after the hand-over the quit is only given to the machine,
-    /// which finishes the swap first (no viewport is closed, no dialog).
+    /// The tray's Quit at `now`: an unattended read and a pending press are
+    /// dropped and the ordinary quit runs; before the hand-over the install
+    /// is first ended by the quit (unsealed), then the ordinary quit runs
+    /// with its own rules; after the hand-over the quit is only given to
+    /// the machine, which finishes the swap first (no viewport is closed,
+    /// no dialog).
     pub(super) fn tray_quit(&mut self, ctx: &egui::Context, now: Instant) {
+        if self.installing.unattended_read.take().is_some() {
+            drop_unattended_read("quit");
+        }
         if self.installing.pending.take().is_some() {
             tracing::info!(why = "quit", "update install: a pending press was dropped");
         }
@@ -785,6 +939,7 @@ impl App {
     /// quit, never without it, so nothing is launched into a logout.
     /// Nothing is shown: there is no window context here.
     pub(super) fn finish_install_at_exit(&mut self) {
+        self.installing.unattended_read = None;
         self.installing.exiting = true;
         while self
             .installing
@@ -873,7 +1028,7 @@ impl App {
                     );
                     return None;
                 }
-                self.try_begin(Some(ctx), now)
+                self.try_begin(Some(ctx), now, InstallAsked::Pressed)
             }
             Phase::SetupWait { .. } => {
                 if self.readers_known(now).is_some_and(|count| count > 0) {
@@ -889,31 +1044,31 @@ impl App {
                     ..pending
                 });
             }
-            Phase::LoopWait { .. } => self.try_begin(Some(ctx), now),
+            Phase::LoopWait { .. } => self.try_begin(Some(ctx), now, InstallAsked::Pressed),
         };
         after_try(pending, next, now)
     }
 
-    /// `begin` on the ready file, when this pass's driver facts say the
-    /// extension is freshly on; what the answer leaves for the press.
-    fn try_begin(&mut self, ctx: Option<&egui::Context>, now: Instant) -> Next {
+    /// `begin` on the ready file, asked by `asked`, when this pass's driver
+    /// facts say the extension is freshly on; what the answer leaves for
+    /// the press (an unattended attempt always ends: nothing waits for it).
+    pub(super) fn try_begin(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        now: Instant,
+        asked: InstallAsked,
+    ) -> Next {
         let driver = self.driver_now;
         let on = view_model::extension(driver) == Extension::On;
         // An ON no read stands behind is not a fresh ON; a failed latest
         // read says the driver does not know.
         let unread_on = driver.last_read == LastRead::NothingRead && on;
         if unread_on || driver.last_read == LastRead::Failed || !on {
-            tracing::info!(
-                why = "extension",
-                "update install: a pending press was dropped"
-            );
+            not_begun_line(asked, "extension");
             return Next::Ended;
         }
         let Download::Ready { file, path } = &self.download else {
-            tracing::info!(
-                why = "no-file",
-                "update install: a pending press was dropped"
-            );
+            not_begun_line(asked, "no-file");
             return Next::Ended;
         };
         let zip = Zip {
@@ -922,9 +1077,7 @@ impl App {
             sha256: file.sha256.clone(),
         };
         self.installing.zip = Some(zip.clone());
-        let begun = self.with_machine(ctx, |machine, parts| {
-            machine.begin(InstallAsked::Pressed, zip, now, parts)
-        });
+        let begun = self.with_machine(ctx, |machine, parts| machine.begin(asked, zip, now, parts));
         match begun {
             Some(Ok(())) => {
                 self.installing.failed = None;
@@ -932,7 +1085,7 @@ impl App {
             }
             Some(Err(not_begun)) => {
                 self.installing.zip = None;
-                self.after_not_begun(&not_begun, now)
+                self.after_not_begun(&not_begun, now, asked)
             }
             None => {
                 self.installing.zip = None;
@@ -944,8 +1097,23 @@ impl App {
 
     /// What a refused `begin` leaves: a reader counted ends the press held,
     /// whichever block the library named first; the set-up's and a loop's
-    /// short blocks are waited for; every other refusal ends it.
-    fn after_not_begun(&mut self, not_begun: &NotBegun, now: Instant) -> Next {
+    /// short blocks are waited for; every other refusal ends it. On the
+    /// unattended path every refusal ends it with no wait and nothing
+    /// remembered: nobody pressed and nothing was sealed, and the next
+    /// full count tries again. `Busy`, `Spent` and `Tried` cannot reach it
+    /// (the count does not run then), so they are logged as errors.
+    fn after_not_begun(&mut self, not_begun: &NotBegun, now: Instant, asked: InstallAsked) -> Next {
+        if asked == InstallAsked::Unattended {
+            let why = not_begun_word(not_begun);
+            match not_begun {
+                NotBegun::Busy | NotBegun::Spent | NotBegun::Tried => tracing::error!(
+                    why,
+                    "update install: an unattended install met a refusal it cannot meet"
+                ),
+                _ => not_begun_line(asked, why),
+            }
+            return Next::Ended;
+        }
         let counted = self.readers_known(now).is_some_and(|count| count > 0);
         let place_unread = !matches!(self.place, PlaceRead::Read(_));
         if *not_begun == NotBegun::Blocked(Blocked::NotInApplications) && place_unread {

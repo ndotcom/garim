@@ -137,9 +137,9 @@ use crate::theme::tokens::{size, space};
 use crate::theme::{self, tokens};
 use crate::updater::schedule::{self, CheckSchedule, Gaps};
 use crate::updater::{
-    Asked, DownloadError, Fetched, Found, GetBody, Host, InstallRetry, InstallShown, Place,
-    RunFacts, SelfVerdict, Stop, Trigger, UpdateFile, UpdateHandle, UpdateState, download_update,
-    extension_decides, state_shown, update_file,
+    Asked, DownloadError, Fetched, Found, GetBody, Host, Install, InstallRetry, InstallShown,
+    Place, RunFacts, SelfVerdict, Stop, Trigger, UpdateFile, UpdateHandle, UpdateState,
+    download_update, extension_decides, state_shown, update_file,
 };
 use crate::view_model::tray::{CloseAction, TrayPresence, close_action, quit_allowed, tray_view};
 use crate::view_model::{
@@ -1182,8 +1182,16 @@ fn spawn_download_thread(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
 /// What a download's thread reports: the finished file's path, or why not.
 type DownloadVerdict = Result<PathBuf, DownloadError>;
 
+/// No time on either clock: the first pass's measure, and what a pass that
+/// measured nothing gives the idle count.
+const NO_GAPS: Gaps = Gaps {
+    monotonic: Duration::ZERO,
+    wall: Duration::ZERO,
+};
+
 /// The run's download of the found version's file (ADR-0029); in memory
-/// only. At most one runs, started by a press.
+/// only. At most one runs, started by a press or, with 자동 업데이트 on, by
+/// Garim when a check finds a newer version.
 enum Download {
     /// None was started, or the last was refused or stopped.
     None,
@@ -2004,7 +2012,7 @@ struct App {
     refused: Vec<UpdateFile>,
     /// How a download's thread is started and what it uses.
     download_seam: DownloadSeam,
-    /// The pressed install of this run ([`install`]).
+    /// The install of this run, pressed or unattended ([`install`]).
     installing: install::Installing,
     /// What the install runs through.
     install_seam: install::InstallSeam,
@@ -2016,6 +2024,10 @@ struct App {
     /// The schedule's rule said the machine slept since the last pass;
     /// set before `logic` runs and taken by it.
     woke_now: bool,
+    /// This pass's one measure of the gaps, for the idle count; set before
+    /// `logic` runs and taken by it, so a pass that measured nothing
+    /// counts nothing.
+    gaps_now: Gaps,
     /// When 버전 last asked the driver for a new read of the extension;
     /// `None` while it is not watching ([`App::reread_on_version`]).
     version_reread: Option<Instant>,
@@ -2028,6 +2040,15 @@ struct App {
     clocks: Option<(Instant, SystemTime)>,
     /// The seam's count of checks ended as the last logic pass read it.
     finished_seen: u64,
+    /// A check ended since the pass before this one: set only by
+    /// [`App::read_updates`], so the automatic download and the schedule
+    /// read the same answer in one pass.
+    check_ended: bool,
+    /// One automatic download is owed (ADR-0029, the unattended update):
+    /// a check ended with a newer version for this system while the
+    /// setting was on, and nothing has used it up yet. A second end before
+    /// it is used still owes one.
+    download_owed: bool,
     /// Where in its window the next check falls, drawn afresh each time a
     /// check is taken ([`day_fraction`]; the tests give their own).
     fraction: Box<dyn FnMut() -> f64>,
@@ -2280,10 +2301,13 @@ impl App {
             reported_now: None,
             now_of_pass: None,
             woke_now: false,
+            gaps_now: NO_GAPS,
             version_reread: None,
             schedule: None,
             clocks: None,
             finished_seen: 0,
+            check_ended: false,
+            download_owed: false,
             fraction: Box::new(day_fraction),
             restart_seam: RestartSeam::never(),
             attempt: Attempt::None,
@@ -2349,6 +2373,34 @@ impl App {
     fn read_updates(&mut self) {
         self.seen = (self.updates.snapshot)();
         self.verdict_seen = (self.updates.verdict)();
+        self.check_ended = self.seen.1 != self.finished_seen;
+        self.finished_seen = self.seen.1;
+        if self.check_ended {
+            self.owe_by_end();
+        }
+    }
+
+    /// What a check's end does to the owed download. A failed end owes
+    /// nothing and takes nothing away (the found version still stands);
+    /// an end with nothing to fetch here clears it, so an older find's
+    /// download is not left standing; a found file owes one, unless the
+    /// setting is off or that version's download already runs.
+    fn owe_by_end(&mut self) {
+        match &self.seen.0 {
+            UpdateState::Newer { .. } => {}
+            UpdateState::UpToDate => {
+                self.download_owed = false;
+                return;
+            }
+            _ => return,
+        }
+        let Some(file) = self.seen.2.as_ref().and_then(update_file) else {
+            self.download_owed = false;
+            return;
+        };
+        let running = matches!(&self.download, Download::Running { file: running, .. }
+            if running.version == file.version);
+        self.download_owed = self.auto_on() && !running;
     }
 
     /// What 버전 shows of a found version's install (ADR-0029), from this
@@ -2364,15 +2416,61 @@ impl App {
     /// install's own states laid over it ([`App::install_over_table`]), and
     /// a found version with no file for this Mac logged once, by kind.
     fn show_install(&mut self) {
-        let table = state_shown(
+        self.set_install_shown(self.install_state());
+        self.log_missing_file();
+    }
+
+    /// The install row from this pass's reads: the one table the screen,
+    /// the automatic download and the idle count all ask, so what is shown
+    /// and what Garim does by itself agree.
+    fn install_state(&self) -> InstallShown {
+        self.install_over_table(state_shown(
             self.seen.2.as_ref(),
             self.host,
             &self.verdict_seen,
             self.place_read(),
             &self.run_of(),
-        );
-        self.set_install_shown(self.install_over_table(table));
-        self.log_missing_file();
+        ))
+    }
+
+    /// The owed automatic download, started in the first pass in which the
+    /// setting is on, nothing of an install is pending or current, no
+    /// restart is launching, no download runs or rests ready, and the
+    /// table offers the found version or shows its download failed in
+    /// passing: the button a person would see and the download Garim
+    /// starts agree. Starting uses the owed download up, whatever its end;
+    /// it is never marked for the going-on, which belongs to a press. The
+    /// setting turned off drops what is owed: only a later check's end
+    /// owes again. A run the machine has spent fetches nothing, whatever
+    /// failure the window recorded.
+    fn pass_auto_download(&mut self) {
+        if !self.auto_on() {
+            self.download_owed = false;
+            return;
+        }
+        if !self.download_owed || !self.install_follows {
+            return;
+        }
+        let spent = self.installing.machine.as_ref().is_some_and(Install::spent);
+        if spent || self.launching() || self.installing.current() {
+            return;
+        }
+        if matches!(
+            self.download,
+            Download::Running { .. } | Download::Ready { .. }
+        ) {
+            return;
+        }
+        if !matches!(
+            self.install_state(),
+            InstallShown::Offered(_) | InstallShown::FetchFailed(InstallRetry::Again, _)
+        ) {
+            return;
+        }
+        self.download_owed = false;
+        if self.start_download() {
+            tracing::info!("the update's download was started by Garim");
+        }
     }
 
     /// The place, once read.
@@ -2453,15 +2551,17 @@ impl App {
         }
     }
 
-    /// Starts the found version's download on a thread of its own. Not
-    /// while a restart is launching: the lock is released or being
-    /// released, and the update directory may be a successor's.
-    fn start_download(&mut self) {
-        if self.launching() {
-            return;
+    /// Starts the found version's download on a thread of its own; whether
+    /// one was started. Not while a restart is launching (the lock is
+    /// released or being released, and the update directory may be a
+    /// successor's), and never over a running download: a press and
+    /// Garim's own start in one pass fetch once.
+    fn start_download(&mut self) -> bool {
+        if self.launching() || matches!(self.download, Download::Running { .. }) {
+            return false;
         }
         let Some(file) = self.seen.2.as_ref().and_then(update_file) else {
-            return;
+            return false;
         };
         let (sender, verdict) = mpsc::channel();
         let stop = Stop::new();
@@ -2476,11 +2576,13 @@ impl App {
                     file,
                     verdict,
                     stop,
-                }
+                };
+                true
             }
             Err(_) => {
                 tracing::warn!("the update's download could not be started: no thread");
                 self.download = Download::FailedPassing { file };
+                false
             }
         }
     }
@@ -2599,10 +2701,7 @@ impl App {
     /// read the same measure, so no pass is counted twice.
     fn measure_gaps(&mut self, now: (Instant, SystemTime)) -> Gaps {
         match self.clocks.replace(now) {
-            None => Gaps {
-                monotonic: Duration::ZERO,
-                wall: Duration::ZERO,
-            },
+            None => NO_GAPS,
             Some(before) => Gaps {
                 monotonic: now.0.saturating_duration_since(before.0),
                 wall: now.1.duration_since(before.1).unwrap_or_default(),
@@ -2620,9 +2719,7 @@ impl App {
     /// asked. Nothing is asked while the setting is off or the check at
     /// start has not passed; an ask the seam does not start stays due.
     fn pass_schedule(&mut self, gaps: Gaps) {
-        let finished = self.seen.1;
-        let ended = finished != self.finished_seen;
-        self.finished_seen = finished;
+        let ended = self.check_ended;
         let on = self.auto_on();
         let passed = matches!(self.verdict_seen, SelfVerdict::Passed { .. });
         let Some(schedule) = self.schedule.as_mut() else {
@@ -3253,7 +3350,10 @@ impl App {
         // it is read.
         let settled = self.pass_download();
         self.pass_installing(ctx, now, settled);
+        // After the install's part, so a pending hand-on is seen; before the
+        // screen is built, so it never shows an offer this pass fetches.
         if self.install_follows {
+            self.pass_auto_download();
             self.pass_install();
         }
         self.reread_on_version(now);
@@ -3602,6 +3702,7 @@ impl App {
             // With no settings path nothing can be written, now or later.
             saved: (!self.saved.unsaved || self.saved.path.is_none()) && !self.guide.owed,
             unseen_update: self.unseen_update(),
+            install_running: self.installing.running(),
         }
     }
 
@@ -3656,8 +3757,10 @@ impl App {
     /// the launch.
     fn fire(&mut self, ctx: &egui::Context, now: Instant) {
         // A guard: by the restart rule a pending press cannot meet a
-        // restart (leaving 버전 drops it); none may begin after the release.
+        // restart (leaving 버전 drops it); none may begin after the release,
+        // and no unattended read either.
         self.installing.pending = None;
+        self.installing.unattended_read = None;
         self.set_attempt(Attempt::Launching);
         self.launch_deadline = Some(now + LAUNCH_DEADLINE);
         self.seal_writers(true);
@@ -4585,8 +4688,9 @@ impl App {
     /// download failed in passing, it starts the found version's download
     /// and shows it in the same pass; a state a development build planted
     /// is not overwritten and reaches no client. On `Ready` (or
-    /// `ReadyHeld`) it begins a pending press at the pass's instant, which
-    /// reads the extension afresh before anything is sealed.
+    /// `ReadyHeld`) it drops an outstanding unattended read and begins a
+    /// pending press at the pass's instant, which reads the extension
+    /// afresh before anything is sealed.
     fn ask_install(&mut self) {
         self.install_presses = self.install_presses.wrapping_add(1);
         if !self.install_follows {
@@ -4594,14 +4698,22 @@ impl App {
         }
         match self.install_shown {
             InstallShown::Offered(_) | InstallShown::FetchFailed(InstallRetry::Again, _) => {
-                self.start_download();
-                // Set here, in the press's path, never where a download
-                // starts: one press, one hand-on.
-                self.installing.pressed_download =
-                    matches!(self.download, Download::Running { .. });
+                // Set here, in the press's path, and only by the call that
+                // started the download: one press, one hand-on, and a
+                // download Garim started by itself is never marked.
+                if self.start_download() {
+                    self.installing.pressed_download = true;
+                }
                 self.show_install();
             }
             InstallShown::Ready(_) | InstallShown::ReadyHeld(_) => {
+                // The one place a press outranks the unattended path.
+                if self.installing.unattended_read.take().is_some() {
+                    tracing::debug!(
+                        why = "press",
+                        "update install: an unattended read was dropped"
+                    );
+                }
                 if let Some(now) = self.now_of_pass {
                     self.begin_pending(false, now);
                 }
@@ -5509,6 +5621,7 @@ impl eframe::App for App {
         let now = (Instant::now(), SystemTime::now());
         let gaps = self.measure_gaps(now);
         self.woke_now = schedule::woke(gaps);
+        self.gaps_now = gaps;
         self.on_logic(ctx, now.0);
         self.pass_schedule(gaps);
     }

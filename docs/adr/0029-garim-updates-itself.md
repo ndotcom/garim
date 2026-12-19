@@ -1744,6 +1744,75 @@ found:
   install's seam and the zero case is pinned on every system. The
   privacy reviewer: no blocker.
 
+### Amendment, 2026-12-19: the unattended update (slice G9e): what was left open, decided
+
+The maintainer on 2026-12-19: the automatic download starts at once
+after a check that found a newer version, except where it could not be
+installed; the button 지금 설치 stays at Ready with the setting on;
+nothing is told ("셋다 추천대로"); and, shown the rule sentences in
+plain words, "응". Decided here with the precedents read at source
+(Sparkle 2.x `47be06c3` and `ab7d71291238`; Firefox `2161b67e` and
+`c2d0c09e1578`, `toolkit/mozapps/update/UpdateService.sys.mjs`;
+electron-updater 6.8.9 `bed3a9c4`; Zed `cb38974d`; VS Code `b03a339a`;
+Tailscale `7e37d321`):
+
+1. **When the download starts and when it is withheld.** Sparkle and
+   electron-updater download at once after a check; Firefox does too
+   but withholds the download when the update cannot be applied
+   (`getCanApplyUpdates`). Garim follows Firefox, further: withheld
+   while any lasting condition of an install fails, since Garim never
+   asks for a password.
+2. **A failed automatic download.** Sparkle, electron-updater and Zed
+   do not retry; the next scheduled check is the retry. Firefox alone
+   retries socket errors and turns to the user after two failed
+   attempts. Garim: never repeated by itself; the next check that finds
+   the version is the next attempt; the button 지금 설치 stays beside
+   the line (the coordinator, 2026-12-19, by the maintainer's reason for
+   the button at Ready).
+3. **The extension's state without a press.** No other updater has such
+   a gate; the general question (is a gate outside the process read
+   fresh at the moment of a silent install, and what if no answer
+   comes) is answered alike by Firefox (its no-window timer reads the
+   update's state, write access and the windows afresh; a failed gate
+   means no restart), Sparkle's installer (gives up after 8 s without
+   an answer) and VS Code (a blocker that does not answer in 10 s
+   counts as blocking). Garim: one fresh read asked when the five
+   minutes are full; no answer within its bound begins nothing.
+4. **A set-up request alive or a loop ending at that moment.** VS Code's
+   unattended restart does not wait inside an attempt; it looks again
+   after a minute. Firefox's timer (`RestartOnLastWindowClosed`, prefs
+   `app.update.noWindowAutoRestart.enabled` and `.delayMs` 300000,
+   macOS only) is cancelled by a window opening and starts from zero.
+   Garim: no waiting phases on the unattended path; a condition that
+   does not hold starts the five minutes anew.
+5. **After a postponement.** Firefox, VS Code and Tailscale try again in
+   the same run with no cap. Garim: again after the next full five
+   minutes, no cap; a FAILURE, unlike a postponement, is not repeated
+   in the run (VS Code remembers a failed version likewise).
+6. **A newer version found while an older one rests ready.** Sparkle
+   and electron-updater discard the ready one; VS Code keeps it until
+   the newer is verified; Firefox, for a complete update, fetches
+   nothing more until the ready one is installed. Garim follows
+   Firefox's rule for a complete update, the only kind it has.
+
+Also decided in the design: Garim's own restart is held while an
+install is in hand (without it the restart could fire in the pass a
+sealed install is ended, with its worker still writing). Stated limits:
+a locked screen does not hold an unattended install back; metered
+networks are not detected; after an install that failed with the
+"start Garim again" answer a Garim left running stays on its version
+until it is started again, also when a newer one appears (the line
+shown promises a restart, and Garim does what it says; after a wrong
+file, or a refused bundle whose unpacked copy was cleared away, only
+that version is barred and a newer one is fetched and installed in the
+same run); while the restart is held for a worker that never answers,
+nothing is shown and no loop starts until Garim is quit: a bound on
+the install's worker jobs is a follow-up. A gate before the release
+that first carries this: a person's look at the real screen
+(`docs/release.md`), and inside the slice a measurement that a hidden
+Garim's passes stay under five seconds apart on a Mac with default
+energy settings.
+
 ## Pros and Cons of the Options
 
 ### 1. Check and tell only (A)

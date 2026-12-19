@@ -58,9 +58,13 @@ open (the preview), and sleeps afterwards.
    press of 지금 설치 fetches the one update file that a verified
    release file names and then installs it: Garim itself replaces
    `/Applications/Garim.app` with the verified new version, with no
-   helper and no password prompt. Nothing is fetched or installed
-   without that press; a further press is needed only when the first
-   could not go on. Release metadata is signature-verified
+   helper and no password prompt. A further press is needed only
+   when the first could not go on. With automatic update on (the
+   default; a switch in Settings) Garim on macOS also fetches a newer
+   version by itself after a check has found one, and begins to install
+   it by itself after five minutes in which nobody uses Garim: no app
+   reads Garim Camera and its window is not shown. With the switch off
+   nothing is fetched or installed without a press. Release metadata is signature-verified
    (minisign) before use. Telemetry does not exist.
    One more connection, outside the app: the Windows setup program may
    fetch Microsoft's C++ runtime from Microsoft when it is missing and

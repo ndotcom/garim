@@ -117,13 +117,6 @@ pub(crate) fn offset(fraction: f64) -> Duration {
 }
 
 /// How long the hidden app must have been idle before an install.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read by the unattended install, which is not built"
-    )
-)]
 pub(crate) const IDLE_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// A wall gap that exceeds the monotonic gap by more than this is a wake:
@@ -143,34 +136,13 @@ pub(crate) fn woke(gaps: Gaps) -> bool {
 /// suspended, starved) and cannot vouch for the time in between: ten
 /// periods of the hidden pass, eight times the largest gap seen on a hidden
 /// host kept awake.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read by the unattended install, which is not built"
-    )
-)]
 pub(crate) const STRETCH_BOUND: Duration = Duration::from_secs(5);
 
 /// Five vouched idle minutes, counted pass by pass.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read by the unattended install, which is not built"
-    )
-)]
 pub(crate) struct IdleMinutes {
     held: Duration,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read by the unattended install, which is not built"
-    )
-)]
 impl IdleMinutes {
     /// Nothing counted.
     pub(crate) fn new() -> IdleMinutes {

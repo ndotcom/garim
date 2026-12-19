@@ -331,12 +331,63 @@ that weakens one needs an ADR and explicit user approval.
   address runs a version below the newest. One attempt per press, never
   repeated by itself; it ends after 20 minutes in all, and a read that
   stalls ends after 60 seconds (that bound does not cover the name
-  lookup and the connection, which only the 20 minutes bound). Nothing
-  is fetched or installed without a press; that changes only in the
-  pull request that builds the unattended install, with this sentence
-  shown to the maintainer again (ADR-0029, section 11, and its second
-  amendment of 2026-12-17; entered by the coordinator on 2026-12-17
-  for slice G9b2; wording to be reviewed by them).
+  lookup and the connection, which only the 20 minutes bound). With
+  automatic update off, nothing is fetched or installed without a
+  press (ADR-0029, section 11, and its second amendment of 2026-12-17;
+  entered by the coordinator on 2026-12-17 for slice G9b2; wording to
+  be reviewed by them).
+  With automatic update on (macOS only; the default; ADR-0029's
+  amendment of 2026-12-19; shown to the maintainer in plain words and
+  approved on 2026-12-19: "응"; entered by the coordinator that day
+  for slice G9e; wording to be reviewed by them): a check that ended
+  with a newer version makes ONE download owed; a failed check, one
+  that ended while the setting was off, or one that ended while a
+  download of that version was already running, owes none; an owed
+  download not yet started is dropped when the setting goes off. Garim
+  starts that download by itself only when the Version screen would
+  offer it (where it could install; the start's sweep clean; the
+  extension known on; the file not refused; no stop made in this run;
+  the install neither spent nor already tried for that version), while
+  no download runs, no file rests ready and no install is pending or
+  running. It is the same request as a pressed download (the same
+  address, bounds and no identifier), made at most once per such check
+  and never repeated by itself: after a failure the next attempt is
+  the next check that finds the version, or the user's press. While a
+  file rests ready nothing is fetched, not even a newer version: the
+  ready one is the one installed.
+  An unattended install begins only after five unbroken minutes in
+  which the count of Garim Camera's readers is known and zero, the
+  window is not shown (hidden to the tray counts; minimised does not)
+  and every other condition of an unattended install holds, with a
+  ready file the run may still install; and then only after one read
+  of the camera extension's state, asked at that moment, is served and
+  answers that it is on. A read that fails, is not served within its
+  bound, or is overtaken by a wake, the window being asked to show, a
+  press, a quit, the setting going off or any condition ceasing to
+  hold begins nothing, and five new minutes are counted. It is done as
+  a pressed install is and is ended by the same things where they
+  apply (it has no screen to leave: the window being asked to show
+  ends it), and by the setting going off; it fetches nothing and opens
+  no connection; the new Garim is started behind and, where its
+  menu-bar item is there, without a window. A press always comes
+  before it. After an install that failed, nothing more is fetched or
+  installed in that run, except that after a wrong file, or a refused
+  bundle whose unpacked copy was cleared away, only that version is
+  barred. Garim's own restart (the camera set-up's) is held while an
+  install is in hand. Nothing is told of an unattended update: no
+  notice before, during or after, no change of the tray, no log line
+  beyond fixed words; except the last window, shown when a failed
+  install left no Garim in its place. Stated limits: a download
+  already started by itself when the setting is switched off finishes
+  and rests ready, and nothing installs it without a press; a window
+  on another Space, and Garim hidden as a whole application, count as
+  shown (nothing installs); a locked screen does not hold it
+  back; a metered network is not detected; a Garim left running after
+  a failed install stays on its version until it is started again;
+  where the driver never serves a read, one read is asked every five
+  idle minutes; while the restart is held for an install's worker that
+  never answers, a Garim that is not shown shows nothing and Garim
+  Camera starts no loop until Garim is quit from the tray.
   The pressed install (macOS only; ADR-0029's amendments of 2026-12-12
   and 2026-12-17 and of 2026-12-18; entered by the coordinator on
   2026-12-18 for slice G9d; wording to be reviewed by the maintainer):
