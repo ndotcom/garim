@@ -1799,10 +1799,13 @@ Also decided in the design: Garim's own restart is held while an
 install is in hand (without it the restart could fire in the pass a
 sealed install is ended, with its worker still writing). Stated limits:
 a locked screen does not hold an unattended install back; metered
-networks are not detected; after a failed install a Garim left running
-stays on its version until it is started again, also when a newer one
-appears (the line shown promises a restart, and Garim does what it
-says); while the restart is held for a worker that never answers,
+networks are not detected; after an install that failed with the
+"start Garim again" answer a Garim left running stays on its version
+until it is started again, also when a newer one appears (the line
+shown promises a restart, and Garim does what it says; after a wrong
+file, or a refused bundle whose unpacked copy was cleared away, only
+that version is barred and a newer one is fetched and installed in the
+same run); while the restart is held for a worker that never answers,
 nothing is shown and no loop starts until Garim is quit: a bound on
 the install's worker jobs is a follow-up. A gate before the release
 that first carries this: a person's look at the real screen
