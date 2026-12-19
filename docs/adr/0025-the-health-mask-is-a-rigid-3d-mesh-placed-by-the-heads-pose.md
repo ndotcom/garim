@@ -366,3 +366,137 @@ above; no outside precedent is claimed for them. The geometry guards'
 bounds follow the repository's rule (three quarters of the measured
 gap); the cords' floors follow the cord tests' own rule (half the count
 drawn), and the sweep's counts are pinned exactly.
+
+## Amendment, 2026-12-19: the mask is lit by the scene's light
+
+**What was wrong.** Item 8's light was one direction fixed in camera
+space, slightly from the picture's right. Measured on 76 clips and four
+of the maintainer's recordings (scratch; no picture of a person is in
+the repository): (1) the mask leaned by where the face sits in the
+frame: on faces looking at the camera its left-minus-right brightness
+fell by 0.42 luma per degree of the face's horizontal offset; (2) on
+large faces with a clear side light the mask's brighter side was
+opposite to the face's in 68 % of frames. The maintainer asked for the
+direction to be handled and set the aim (2026-12-19): the mask must not
+look foreign on the face; an exact match is not needed; the light
+belongs to the scene: "보통 빛은 사람얼굴 방향이 바뀐다고 실시간으로
+바뀌지 않아 … 얼굴을 옆으로 돌린다거나 하면 마지막 상태를 유지한다거나
+해도 충분히 자연스러울거라 생각해 … 느리게 자연스럽게 반영해도 충분히
+자연스럽고 복잡하지 않을 것이라 봐"; the choice of method was delegated
+to the coordinator that day, to be reported with pictures.
+
+**Decision (replaces item 8's fixed direction; item 2 gains one value).**
+
+1. *The viewing-ray frame.* Each mask's light is turned by the shortest
+   rotation that takes the camera's axis onto the ray to that face (the
+   pose's translation), so a face looking at the camera is lit the same
+   wherever it sits. After the turn the light's up part is kept at the
+   drawing's floor exactly (set to the floor, the other two parts scaled
+   to unit length; the emulation follows).
+2. *The scene's light.* One value per capture generation, the light's
+   sideways part x (the light is `[x, y, y]` of unit length). Per frame
+   every face given landmarks, masked or blurred, within 35° of the ray
+   to it, contributes `clamp(0.38205·u, ±0.25)`, u being the sideways
+   coefficient of a least-squares fit of skin luminance on the posed
+   normals of 63 skin landmarks (a ridge of 0.01 per sample; samples
+   whose normal's z is under 0.4, whose 3 × 3 patch leaves the frame or
+   whose centre pixel is near black are skipped; at least 12) over the
+   mean luminance. A frame's contributions are averaged; a contributing
+   frame counts the time since the last contributing frame, at most
+   0.1 s; the value is the time-weighted mean of the contributions
+   until 7.96 s are gathered, then a first-order low-pass at 0.02 Hz;
+   held on every other frame; 0 before the first contribution.
+3. *What crosses to the drawing (item 2).* Beside each mask's pose the
+   plan carries that one value; a late plan gives none.
+4. *What is kept.* The value and its averaging state, in the cover
+   policy; cleared on a new capture generation and whenever the policy
+   is made anew; held through a model error, a capture timeout and the
+   style being off (`privacy-invariants.md`, "No recognition, no
+   templates"). The development example that replays clips prints the
+   value; the product logs and writes nothing of it.
+
+Public items this adds: `garim_core::SRGB_TO_LINEAR` (the sRGB decode
+table moves from `garim-render` to `garim-core`, the one place both the
+drawing and the estimate can reach), `garim_core::LightSample`,
+`garim_core::MASK_LIGHT_X_MAX`, `Observed::feed_light`,
+`CoverInput::mask_light`, `garim_vision::skin_slope`. No dependency and
+no model is added; the table of 63 sample normals is derived from the
+canonical face model already listed in `THIRD_PARTY.md`.
+
+**Measured (a measuring build of this rule drawn over the 76 clips and
+four recordings; 76,377 masked frames).** Large faces with a clear side
+light: the mask's brighter side agrees with the face's in 87 % of
+frames (the fixed light: 31 %), opposite in 4 % (68 %), opposite by 10
+luma or more in 0 % (63 %). The value inside 397 head turns changes by
+0.0014 at the median and 0.017 at the 90th percentile (the largest
+0.208, in a clip's first two seconds).
+
+**Costs and limits, as measured.**
+
+1. The mask is slightly less steady: its left-minus-right range within
+   two seconds is 8.9 luma at the median and 17.6 at the 90th percentile
+   (the fixed light: 7.5 and 15.5). Changes of the mask's brighter side
+   per minute, counted outside a band of ±5 luma: 4.0 at the 90th
+   percentile (the fixed light: 0); outside ±8: equal.
+2. In twelve of the 76 clips the mask lies further from the face's
+   brighter side than under the fixed light by 3 luma or more; in six of
+   them it ends against the face by 2 to 7 luma (several with two people
+   or mirrors). Where the fixed light happened to be on the face's side
+   the new light is weaker.
+3. One value serves the whole scene: in 12 of 15 clips with two
+   contributing faces their own values differ in sign or by more than
+   0.15; the mask of one of them is then lit for the other.
+4. On evenly lit faces that are turned the agreement falls (46 % to
+   31 %) while "opposite" falls too (47 % to 41 %).
+5. The first contribution sets the value at once (a step from 0); the
+   first seconds are a running mean (the 90th percentile of the distance
+   from the settled value: 0.19 at 2 s, 0.12 at 5 s).
+6. The turn into the viewing-ray frame uses the assumed field of view of
+   item 5; over the clips it over-corrects by 0.12 luma per degree. The
+   vertical lean was not measured before the product change.
+7. After a long absence within one capture generation the old value is
+   kept and followed slowly; not measured over hours.
+8. The mask's level and colour against the scene are not handled here
+   and are the larger remaining cue (the next change).
+
+**Hard calls and precedent.**
+
+- *Smoothing a light estimated from a face.* mtr-facemesh 7.10.0 (ISC;
+  the npm package's bundle `dist/lib/mtr_facemesh.js`, around line
+  11731: `dirMinCutoff:.1,dirBeta:.05`) filters its image-plane
+  direction with One-Euro filters at 0.1 Hz and re-estimates every third
+  frame; ARKit (`ARDirectionalLightEstimate`) and ARCore
+  (`LightEstimate`) hand out a per-frame estimate and document no
+  filter. Garim's fixed 0.02 Hz is slower than the one precedent that
+  smooths; it rests on the maintainer's direction above and on the look
+  of the clips.
+- *The frame of the light.* ARCore's Augmented Faces sample lights in
+  the face's frame (`AugmentedFaceRenderer.java`, google-ar/arcore-android-sdk
+  at a56a896d), ARKit and ARCore's world tracking in world space,
+  jeelizFaceFilter's demos in camera space (6f269512), MediaPipe's
+  effect renderer not at all (`effect_renderer.cc`, e9957c0b). No
+  precedent was found for a light defined by the view ray to the face
+  (searched: "face filter overlay lighting relative to view ray
+  perspective off-axis face shading compensation AR"; the renderers
+  above); it rests on Garim's measurement of the lean.
+- *The 35° gate and the ±0.25 clamp.* No precedent found (searched the
+  light and skin estimates of face3d, eos, pyVHR, DECA's data code and
+  MediaPipe's face stylizer for a yaw or pitch gate; the same and
+  mtr-facemesh for a limit on the direction: they gate by per-point
+  visibility, and mtr-facemesh fades to frontal by a confidence). Both
+  are from Garim's measurement and look; the gate was widened from 15°
+  on the maintainer's word that it should update wherever enough of the
+  face can be measured.
+- *A long time step.* Bevy caps a clock's step at 250 ms
+  (`crates/bevy_time/src/virt.rs`, 4795b43d: "it is better to lose the
+  extra time") and Godot at eight physics steps a frame
+  (`main/main.cpp`, 1c20993e); MediaPipe's and the reference One-Euro
+  filters pass any forward gap through; Garim's landmark follower
+  clears its state after a gap. The scene's light follows the clocks:
+  time in which no face was measured is not evidence about the light,
+  and the last value is kept.
+- *The fit.* Least squares of radiance on the normals, as face3d's
+  `fit_light` and scalismo-faces do with spherical harmonics; first-order
+  terms only; nothing copied. The sample set (cheeks, forehead, nose
+  bridge; no eye, brow, lip or nostril point) is Garim's own; pyVHR's
+  skin regions on the same landmarks are the nearest practice.
