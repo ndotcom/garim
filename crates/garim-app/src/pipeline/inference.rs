@@ -29,8 +29,9 @@ use std::time::Duration;
 use garim_capture::{FrameReceiver, PooledFrame};
 use garim_core::{
     CaptureErrorKind, CaptureGeneration, CaptureTime, CoverPlan, CoverPolicy, CoverStyle, FacePose,
-    FaceTrack, Frame, FrameSize, FrameStamp, LandmarkTarget, MESH_POINTS, MaskReadiness, MeshPoint,
-    Observed, PersonSignal, PolicyConfig, PolicyInput, Recovery, Stage, StageError, TrackId,
+    FaceTrack, Frame, FrameStamp, LandmarkTarget, LightSample, MESH_POINTS, MaskReadiness,
+    MeshPoint, Observed, PersonSignal, PolicyConfig, PolicyInput, Recovery, Stage, StageError,
+    TrackId,
 };
 use garim_render::{BackgroundEffect, MaskKind};
 use garim_vision::{FaceTracker, Followed, LandmarkFollower, SegmenterKind};
@@ -1571,38 +1572,37 @@ fn landmark_frame<L: Landmarks, M: MaskGate>(
         }
         _ => &[],
     };
-    let (view, size) = (frame.view, frame.input.stamp.size());
-    // The gate's calls are the last of the stage's work on the frame: a
-    // gate that panics is one of the stage's counted failures too.
+    let view = frame.view;
+    // The gate's calls and the light's estimate are the last of the
+    // stage's work on the frame: a panic in either is one of the stage's
+    // counted failures too.
     let answered = at_work(&mut following.at_work, || {
         let run = |crop, out: &mut Points| landmarker.landmarks(view, crop, out);
         let results = follower.follow(frame.input.stamp, targets, run, &mut *points);
         landmarker.frame_done();
-        results.map(|results| {
-            let (answers, poses) =
-                answers(frame.gate, frame.kind, &listed, ids, &results, points, size);
-            (answers, poses, results)
-        })
+        results.map(|results| (answers(frame, &listed, ids, &results, points), results))
     });
     plan_and_clear(token, answered, count, points)
 }
 
-/// What the landmark stage of one frame answers the policy: the gate's
-/// verdicts, the poses of the faces it found ready (by slot), and the
-/// follower's results in listing order.
-type Answered = (MaskReadiness, [Option<FacePose>; 2], [Option<Followed>; 2]);
+/// What the landmark stage of one frame answers the policy (see
+/// [`answers`]), and the follower's results in listing order.
+type Answered = (Answers, [Option<Followed>; 2]);
 
-/// The last step of [`landmark_frame`]: plans the frame with the answers
-/// and poses (or the error), zeroes the points, and returns whether any of
+/// The last step of [`landmark_frame`]: feeds the scene light the samples
+/// and plans the frame with the answers and poses (or, on an error, feeds
+/// nothing and plans the error), zeroes the points, and returns whether any of
 /// the `count` listed results gave landmarks, or the error.
 fn plan_and_clear(
-    token: Observed<'_, '_>,
+    mut token: Observed<'_, '_>,
     answered: Result<Answered, StageError>,
     count: usize,
     points: &mut [Points; 2],
 ) -> Result<bool, StageError> {
     let outcome = match answered {
-        Ok((answers, poses, results)) => {
+        Ok(((answers, poses, samples), results)) => {
+            // Before the plan, so the plan carries the value it leads to.
+            token.feed_light(samples);
             token.plan_with_poses(Ok(answers), poses);
             let mut listed = results.iter().take(count);
             Ok(listed.any(|result| matches!(result, Some(Followed::Landmarks(_)))))
@@ -1651,26 +1651,30 @@ fn tracks_for(ids: [Option<TrackId>; 2], tracks: &[FaceTrack]) -> Result<Listed<
     Ok((found, slot_of, count))
 }
 
-/// The policy's answer, and for each slot the gate answered `ready`, the
-/// pose fitted to that slot's points in this frame (`None` for every other
-/// slot, and where the fit fails). Result `i` of `follow`, `listed.0[i]`
-/// (its track) and `points[i]` belong to the `i`-th listed target, whose
-/// slot is `slot_of[i]`. A face the model gave landmarks for is put to the
-/// gate and gets an entry at its slot with the gate's verdict; `NotPresent`
-/// or `None` gets no call and no entry, which the policy draws blurred.
-/// Every call asks under `kind`, the kind of the frame's settings.
+/// The policy's answer, and by slot the poses and the scene light's
+/// samples: [`answers`].
+type Answers = (
+    MaskReadiness,
+    [Option<FacePose>; 2],
+    [Option<LightSample>; 2],
+);
+
+/// The policy's answer for the faces of `frame` the model gave landmarks
+/// for, each at its slot: the gate's verdict, the pose when the gate
+/// answered `ready`, and the scene light's sample ([`answer_one`]). Result
+/// `i` of `follow`, `listed.0[i]` (its track) and `points[i]` belong to the
+/// `i`-th listed target, whose slot is `slot_of[i]`. `NotPresent` or `None`
+/// gets no call, no entry and no sample; the policy draws that face
+/// blurred.
 fn answers<M: MaskGate>(
-    gate: &M,
-    kind: MaskKind,
+    frame: &TrackedFrame<'_, M>,
     listed: &Listed<'_>,
     ids: [Option<TrackId>; 2],
     results: &[Option<Followed>; 2],
     points: &[Points; 2],
-    size: FrameSize,
-) -> (MaskReadiness, [Option<FacePose>; 2]) {
+) -> Answers {
     let (found, slot_of, count) = listed;
-    let mut targets = [None; 2];
-    let mut poses = [None; 2];
+    let (mut targets, mut poses, mut samples) = ([None; 2], [None; 2], [None; 2]);
     // The points are read in the order `follow` wrote them, never at the
     // slot index.
     let each = results.iter().zip(found).zip(slot_of).zip(points);
@@ -1678,25 +1682,51 @@ fn answers<M: MaskGate>(
         let (Some(Followed::Landmarks(_)), Some(track)) = (result, track) else {
             continue;
         };
-        if let (Some(Some(id)), Some(out), Some(pose)) =
-            (ids.get(slot), targets.get_mut(slot), poses.get_mut(slot))
-        {
-            let verdict = gate.readiness(kind, track, points, size);
-            *out = Some(LandmarkTarget {
-                track: *id,
-                ready: verdict.ready,
-                ready_to_start: verdict.ready_to_start,
-            });
-            // The same points and size the gate was just asked with, so the
-            // pose is bit for bit the one its trust test placed the mask by
-            // (`face_pose` is pure). A fit that fails gives no pose: the
-            // cover blurs that face and says so.
-            if verdict.ready {
-                *pose = garim_vision::face_pose(points, size).ok();
-            }
+        if let (Some(Some(id)), Some(target), Some(pose), Some(sample)) = (
+            ids.get(slot),
+            targets.get_mut(slot),
+            poses.get_mut(slot),
+            samples.get_mut(slot),
+        ) {
+            (*target, *pose, *sample) = answer_one(frame, track, *id, points);
         }
     }
-    (MaskReadiness { targets }, poses)
+    (MaskReadiness { targets }, poses, samples)
+}
+
+/// One face's answer: the gate's verdict under the frame's mask kind, and
+/// the pose fitted ONCE to the face's points, which gives both the plan's
+/// pose (only when the verdict is `ready`) and the scene light's sample
+/// (whatever the verdict, as measured). The gate is asked with the same
+/// points and size, and the product's gate places the mask it tests by
+/// `face_pose` of them (`MaskReady::covers`), so the plan's pose is bit for
+/// bit the one its trust test placed the mask by (`face_pose` is pure). A
+/// fit that fails gives no pose, so the cover blurs that face and says so,
+/// and no sample; a sample either part of which is missing is no sample.
+fn answer_one<M: MaskGate>(
+    frame: &TrackedFrame<'_, M>,
+    track: &FaceTrack,
+    id: TrackId,
+    points: &Points,
+) -> (
+    Option<LandmarkTarget>,
+    Option<FacePose>,
+    Option<LightSample>,
+) {
+    let size = frame.input.stamp.size();
+    let verdict = frame.gate.readiness(frame.kind, track, points, size);
+    let target = LandmarkTarget {
+        track: id,
+        ready: verdict.ready,
+        ready_to_start: verdict.ready_to_start,
+    };
+    let Ok(pose) = garim_vision::face_pose(points, size) else {
+        return (Some(target), None, None);
+    };
+    let sample = garim_vision::skin_slope(&pose, points, frame.view)
+        .zip(garim_vision::yaw_against_ray(&pose))
+        .map(|(slope, yaw_degrees)| LightSample { slope, yaw_degrees });
+    (Some(target), verdict.ready.then_some(pose), sample)
 }
 
 #[cfg(test)]
@@ -1712,20 +1742,23 @@ mod tests {
 
     use garim_capture::FrameReceiver;
     use garim_capture::fake::{FakeCamera, FakeCapture, FakePicture, Layout, open_fake};
+    use garim_core::test_support::{fixed_generation, mask_poses, run_cover};
     use garim_core::{
-        CaptureErrorKind, CaptureTime, CoverPlan, CoverRegion, CoverStyle, FaceLandmarks,
-        FaceLostSetting, FaceTrack, Frame, FrameSize, LandmarkPoint, LandmarkTarget, MESH_POINTS,
-        MaskReadiness, MeshPoint, Observation, PixelPoint, PixelRect, PolicyConfig, PolicyOutput,
-        Recovery, RegionDraw, Stage, StageError, TrackId,
+        CaptureErrorKind, CaptureTime, Cover, CoverInput, CoverPlan, CoverRegion, CoverStyle,
+        FaceLandmarks, FaceLostSetting, FaceTrack, Frame, FrameBuffer, FrameMut, FrameSize,
+        LandmarkPoint, LandmarkTarget, LightSample, MASK_LIGHT_X_MAX, MESH_POINTS, MaskReadiness,
+        MeshPoint, Observation, PersonSignal, PixelFormat, PixelPoint, PixelRect, PolicyConfig,
+        PolicyInput, PolicyOutput, Recovery, RegionDraw, Stage, StageError, TrackId,
     };
     use garim_render::MaskKind;
     use garim_vision::{CropSource, Detection, Followed, LandmarkCrop};
 
     use super::super::switch::{Flags, PreparedSlot, Preparing};
     use super::{
-        BackgroundState, DETECT_PANICKED, Failures, GIVE_UP_AFTER, GIVE_UP_AFTER_FRAMES,
-        LandmarkStage, POSE_RETRY, Points, Ready, STABLE_AFTER, STABLE_FRAMES, SegmenterChoice,
-        Stages, ZERO_POINT, answers, hand_over, must_clear, run_stages, tracks_for,
+        Answers, BackgroundState, DETECT_PANICKED, Failures, GIVE_UP_AFTER, GIVE_UP_AFTER_FRAMES,
+        LandmarkStage, Listed, POSE_RETRY, Points, Ready, STABLE_AFTER, STABLE_FRAMES,
+        SegmenterChoice, Stages, TrackedFrame, ZERO_POINT, answers, hand_over, must_clear,
+        run_stages, tracks_for,
     };
 
     /// The background stage's input box, as `Pipeline::start` makes it.
@@ -2187,7 +2220,9 @@ mod tests {
     };
 
     /// A landmark model that finds every face present: 478 points spread
-    /// 4 px around the crop's centre, so the follower can crop from them.
+    /// 4 px around the crop's centre, so the follower can crop from them;
+    /// or, when `faces` is not empty, the face of `faces` whose centroid is
+    /// nearest the crop's centre.
     #[derive(Default)]
     struct Marks {
         fail: Option<StageError>,
@@ -2195,6 +2230,16 @@ mod tests {
         panic_in_frame_done: bool,
         /// A face whose crop is centred left of this x is not present.
         absent_left_of: f32,
+        faces: Vec<Points>,
+    }
+
+    /// The centroid of `points`.
+    fn centroid(points: &Points) -> [f32; 2] {
+        let n = MESH_POINTS as f32;
+        let sum = points
+            .iter()
+            .fold([0.0, 0.0], |s, p| [s[0] + p.x, s[1] + p.y]);
+        [sum[0] / n, sum[1] / n]
     }
 
     impl Landmarks for Marks {
@@ -2209,6 +2254,18 @@ mod tests {
             }
             assert!(!self.panic_in_run, "scripted panic in the run");
             let ([x, y], _, _) = crop.parts();
+            let distance = |points: &&Points| {
+                let [cx, cy] = centroid(points);
+                (cx - x).hypot(cy - y)
+            };
+            let nearest = self
+                .faces
+                .iter()
+                .min_by(|a, b| distance(a).total_cmp(&distance(b)));
+            if let Some(face) = nearest {
+                *out = *face;
+                return Ok(if x < self.absent_left_of { -5.0 } else { 5.0 });
+            }
             for (i, point) in out.iter_mut().enumerate() {
                 let dx = if i % 2 == 0 { -4.0 } else { 4.0 };
                 let dy = if (i / 2) % 2 == 0 { -4.0 } else { 4.0 };
@@ -2226,18 +2283,24 @@ mod tests {
         }
     }
 
-    /// A gate that answers every face not ready, or panics when told to.
+    /// A gate that answers every face not ready, or panics when told to;
+    /// with `ready_right_of`, a face whose box is centred right of that x
+    /// is answered ready to start.
     #[derive(Default)]
     struct Verdicts {
         panic: bool,
+        ready_right_of: Option<i32>,
     }
 
     impl MaskGate for Verdicts {
-        fn readiness(&self, _: MaskKind, _: &FaceTrack, _: &Points, _: FrameSize) -> Readiness {
+        fn readiness(&self, _: MaskKind, track: &FaceTrack, _: &Points, _: FrameSize) -> Readiness {
             assert!(!self.panic, "scripted panic in the gate");
+            let rect = track.rect();
+            let centre = rect.x + rect.width as i32 / 2;
+            let ready = self.ready_right_of.is_some_and(|edge| centre > edge);
             Readiness {
-                ready: false,
-                ready_to_start: false,
+                ready,
+                ready_to_start: ready,
             }
         }
     }
@@ -2357,7 +2420,6 @@ mod tests {
     fn the_answer_carries_each_verdict_to_its_slot() {
         let (one, two) = (track(1, FACE_1), track(2, FACE_2));
         let (a, b) = (TrackId(1), TrackId(2));
-        let size = FrameSize::new(128, 72).unwrap();
         let present = Some(Followed::Landmarks(CropSource::Detection));
         let entry = |track, ready_to_start| {
             Some(LandmarkTarget {
@@ -2371,16 +2433,7 @@ mod tests {
         let gate = ByTrack::default();
         let points = [points_at(1.0), points_at(2.0)];
         let listed = ([Some(&one), Some(&two)], [0, 1], 2);
-        let both = answers(
-            &gate,
-            MaskKind::Dental,
-            &listed,
-            [Some(a), Some(b)],
-            &[present; 2],
-            &points,
-            size,
-        )
-        .0;
+        let both = answered(&gate, &listed, [Some(a), Some(b)], &[present; 2], &points).0;
         let want = [entry(a, true), entry(b, false)];
         assert_eq!(both, MaskReadiness { targets: want });
         assert_eq!(*gate.calls.borrow(), [(a, 1.0), (b, 2.0)]);
@@ -2389,16 +2442,7 @@ mod tests {
         let gate = ByTrack::default();
         let points = [points_at(2.0), points_at(9.0)];
         let listed = ([Some(&two), None], [1, 0], 1);
-        let second = answers(
-            &gate,
-            MaskKind::Dental,
-            &listed,
-            [None, Some(b)],
-            &[present, None],
-            &points,
-            size,
-        )
-        .0;
+        let second = answered(&gate, &listed, [None, Some(b)], &[present, None], &points).0;
         assert_eq!(second.targets, [None, entry(b, false)]);
         assert_eq!(*gate.calls.borrow(), [(b, 2.0)]);
         // `NotPresent`: no call, no entry.
@@ -2406,16 +2450,7 @@ mod tests {
         let points = [points_at(1.0), points_at(2.0)];
         let listed = ([Some(&one), Some(&two)], [0, 1], 2);
         let results = [Some(Followed::NotPresent), present];
-        let one_absent = answers(
-            &gate,
-            MaskKind::Dental,
-            &listed,
-            [Some(a), Some(b)],
-            &results,
-            &points,
-            size,
-        )
-        .0;
+        let one_absent = answered(&gate, &listed, [Some(a), Some(b)], &results, &points).0;
         assert_eq!(one_absent.targets, [None, entry(b, false)]);
         assert_eq!(*gate.calls.borrow(), [(b, 2.0)]);
     }
@@ -2463,14 +2498,12 @@ mod tests {
         let points = [poseable_at(60.0), poseable_at(70.0)];
         let listed = ([Some(&two), None], [1, 0], 1);
         let present = Some(Followed::Landmarks(CropSource::Detection));
-        let (readiness, poses) = answers(
+        let (readiness, poses, _) = answered(
             &ByTrack::default(),
-            MaskKind::Dental,
             &listed,
             [None, Some(TrackId(2))],
             &[present, None],
             &points,
-            pose_size(),
         );
         assert!(readiness.targets[1].is_some_and(|target| target.ready));
         assert!(poses[0].is_none(), "a pose at the listing index");
@@ -2489,14 +2522,12 @@ mod tests {
         assert!(own != other, "premise: the two faces' poses differ");
         let listed = ([Some(&two), None], [1, 0], 1);
         let present = Some(Followed::Landmarks(CropSource::Detection));
-        let (_, poses) = answers(
+        let (_, poses, _) = answered(
             &ByTrack::default(),
-            MaskKind::Dental,
             &listed,
             [None, Some(TrackId(2))],
             &[present, None],
             &points,
-            pose_size(),
         );
         assert!(poses[1] == Some(own), "not face_pose of its own points");
     }
@@ -2507,14 +2538,12 @@ mod tests {
         let points = [poseable_at(60.0), poseable_at(70.0)];
         let listed = ([Some(&one), Some(&two)], [0, 1], 2);
         let present = Some(Followed::Landmarks(CropSource::Detection));
-        let (readiness, poses) = answers(
+        let (readiness, poses, _) = answered(
             &Refuses,
-            MaskKind::Dental,
             &listed,
             [Some(TrackId(1)), Some(TrackId(2))],
             &[present; 2],
             &points,
-            pose_size(),
         );
         assert!(readiness.targets.iter().flatten().all(|t| !t.ready));
         assert!(poses.iter().all(Option::is_none));
@@ -2528,18 +2557,321 @@ mod tests {
         let points = [poseable_at(64.0), poseable_at(70.0)];
         let listed = ([Some(&two), None], [0, 0], 1);
         let present = Some(Followed::Landmarks(CropSource::Detection));
-        let (readiness, poses) = answers(
+        let (readiness, poses, _) = answered(
             &ByTrack::default(),
-            MaskKind::Dental,
             &listed,
             [Some(TrackId(2)), None],
             &[present, None],
             &points,
-            pose_size(),
         );
         let target = readiness.targets[0].unwrap();
         assert!(target.ready && !target.ready_to_start, "premise: keep only");
         assert!(poses[0].is_some());
+    }
+
+    /// `answers` for a frame of `buffer` captured at 0 ms, with no tracks,
+    /// under `gate` and the dental mask.
+    fn answered_on<M: MaskGate>(
+        gate: &M,
+        buffer: &FrameBuffer,
+        listed: &Listed<'_>,
+        ids: [Option<TrackId>; 2],
+        results: &[Option<Followed>; 2],
+        points: &[Points; 2],
+    ) -> Answers {
+        let view = buffer.frame(fixed_generation(1), 0, at(0));
+        let settings = settings();
+        let input = PolicyInput {
+            stamp: view.stamp(),
+            inference: Ok(&[]),
+            person: PersonSignal::Unknown,
+            face_lost: settings.face_lost,
+            margin: settings.margin,
+            covering: settings.covering,
+        };
+        let config = PolicyConfig::default();
+        let frame = TrackedFrame {
+            input: &input,
+            config: &config,
+            view: &view,
+            timeout: Duration::from_secs(1),
+            gate,
+            kind: MaskKind::Dental,
+        };
+        answers(&frame, listed, ids, results, points)
+    }
+
+    /// [`answered_on`] a black frame of [`pose_size`].
+    fn answered<M: MaskGate>(
+        gate: &M,
+        listed: &Listed<'_>,
+        ids: [Option<TrackId>; 2],
+        results: &[Option<Followed>; 2],
+        points: &[Points; 2],
+    ) -> Answers {
+        let buffer = FrameBuffer::new(PixelFormat::Bgra8, pose_size()).unwrap();
+        answered_on(gate, &buffer, listed, ids, results, points)
+    }
+
+    /// The grey of column `x` in a picture lit by `slope` bytes a pixel
+    /// toward the picture's right (negative: its left), 120 at x = 96.
+    fn grey(x: usize, slope: f32) -> u8 {
+        (120.0 + slope * (x as f32 - 96.0))
+            .round()
+            .clamp(0.0, 255.0) as u8
+    }
+
+    /// A frame of [`pose_size`] lit from the picture's right.
+    fn lit_buffer() -> FrameBuffer {
+        let mut buffer = FrameBuffer::new(PixelFormat::Bgra8, pose_size()).unwrap();
+        let mut out = buffer.frame_mut();
+        let (bytes, stride) = out.plane_mut();
+        for row in bytes.chunks_mut(stride) {
+            for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let g = grey(x, 1.0);
+                *pixel = [g, g, g, 0xFF];
+            }
+        }
+        buffer
+    }
+
+    /// The sample's two numbers, for comparing.
+    fn numbers(sample: Option<LightSample>) -> Option<(f32, f32)> {
+        sample.map(|sample| (sample.slope, sample.yaw_degrees))
+    }
+
+    /// No seam counts `face_pose`'s calls (a free function), so the one fit
+    /// is pinned by its outcome: the plan's pose and the sample both equal,
+    /// bit for bit, what that one pose gives; and a face that is not ready
+    /// still gives its sample, with no pose.
+    #[test]
+    fn one_fit_serves_the_sample_and_the_plans_pose() {
+        let buffer = lit_buffer();
+        let view = buffer.frame(fixed_generation(1), 0, at(0));
+        let one = track(1, FACE_1);
+        let points = [poseable_at(60.0), points_at(0.0)];
+        let pose = garim_vision::face_pose(&points[0], pose_size()).unwrap();
+        let slope = garim_vision::skin_slope(&pose, &points[0], &view);
+        let want = slope.zip(garim_vision::yaw_against_ray(&pose));
+        assert!(want.is_some(), "premise: the face gives a sample");
+        let listed = ([Some(&one), None], [0, 0], 1);
+        let present = Some(Followed::Landmarks(CropSource::Detection));
+        let ids = [Some(TrackId(1)), None];
+        let results = [present, None];
+        let (_, poses, samples) = answered_on(
+            &ByTrack::default(),
+            &buffer,
+            &listed,
+            ids,
+            &results,
+            &points,
+        );
+        assert!(poses[0] == Some(pose), "not the one fit's pose");
+        assert_eq!(numbers(samples[0]), want);
+        assert!(samples[1].is_none());
+        let (_, poses, samples) = answered_on(&Refuses, &buffer, &listed, ids, &results, &points);
+        assert!(poses.iter().all(Option::is_none));
+        assert_eq!(
+            numbers(samples[0]),
+            want,
+            "a face not ready gives its sample"
+        );
+    }
+
+    /// Face A, turned 50 degrees, at the picture's left, and face B,
+    /// frontal, at its right: their landmarks and detector boxes. A's box
+    /// is the larger, so the policy lists A for slot 1 and B for slot 2.
+    fn faces_a_and_b() -> [(Points, PixelRect); 2] {
+        let face = |yaw, x, eye_distance| {
+            let spec = garim_vision::hooks::FaceSpec {
+                yaw,
+                pitch: 0.0,
+                roll: 0.0,
+                centre: [x, 36.0],
+                eye_distance,
+            };
+            let (points, track) = garim_vision::hooks::plausible_face(spec, pose_size()).unwrap();
+            (points, track.rect())
+        };
+        [face(-50.0, 30.0, 22.0), face(0.0, 96.0, 14.0)]
+    }
+
+    const B: usize = 1;
+
+    /// A picture black left of x = 64 (face A's half) and, right of it,
+    /// grey lit by `slope` ([`grey`]).
+    fn lit_picture(slope: f32) -> FakePicture {
+        FakePicture::from_fn(Layout::Bgra, pose_size(), move |_, _, column| {
+            let x = column / 4;
+            match (column % 4, x < 64) {
+                (3, _) => 0xFF,
+                (_, true) => 0,
+                (_, false) => grey(x, slope),
+            }
+        })
+    }
+
+    fn black_picture() -> FakePicture {
+        FakePicture::from_fn(Layout::Bgra, pose_size(), |_, _, column| {
+            if column % 4 == 3 { 0xFF } else { 0 }
+        })
+    }
+
+    /// A cover that records the light its input gives and draws nothing.
+    struct LightSeen(Option<f32>);
+
+    impl Cover for LightSeen {
+        fn cover(&mut self, input: &CoverInput<'_>, _: FrameMut<'_>) -> Result<(), StageError> {
+            self.0 = Some(input.mask_light());
+            Ok(())
+        }
+    }
+
+    impl Bench {
+        fn marks(&mut self) -> &mut Marks {
+            self.stages.landmarks.landmarker.as_mut().unwrap()
+        }
+
+        /// Plans a frame captured at `millis` in which `faces` are
+        /// detected, and returns the light [`CoverInput::mask_light`]
+        /// gives a cover drawing that frame under the plan.
+        fn light_at(&mut self, millis: u64, faces: &[(Points, PixelRect)]) -> f32 {
+            let found = faces.iter().map(|(_, rect)| detection(*rect)).collect();
+            self.stages.detector = Some(Faces(found));
+            self.camera.deliver(&self.picture.picture(), at(millis));
+            let next = self.receiver.next_frame(Duration::from_secs(1));
+            let (context, settings) = (&self.context, self.settings);
+            self.stages.plan(context, settings, &next, &mut self.plan);
+            let frame = next.unwrap();
+            let mut seen = LightSeen(None);
+            let mut out = FrameBuffer::new(PixelFormat::Bgra8, self.context.size).unwrap();
+            run_cover(&mut seen, frame.frame(), &self.plan, out.frame_mut()).unwrap();
+            seen.0.unwrap()
+        }
+
+        /// The light of the first frame from `from` ms, 100 ms apart, whose
+        /// plan has a mask pose, with `faces` detected.
+        fn next_masked_light(&mut self, from: u64, faces: &[(Points, PixelRect)]) -> f32 {
+            for millis in (from..from + 1000).step_by(100) {
+                let light = self.light_at(millis, faces);
+                if mask_poses(&self.plan).iter().any(Option::is_some) {
+                    return light;
+                }
+            }
+            panic!("no mask pose within a second");
+        }
+    }
+
+    /// A styled bench whose policy masks B at slot 2 and refuses A: A and
+    /// B detected and followed from 0 to 300 ms on a black picture, which
+    /// gives no light sample, so the light is still 0.
+    fn bench_masking_b(faces: &[(Points, PixelRect); 2]) -> Bench {
+        let mut bench = Bench::styled();
+        bench.stages.gate.ready_right_of = Some(64);
+        bench.picture = black_picture();
+        for millis in [0, 100, 200, 300] {
+            assert_eq!(bench.light_at(millis, faces), 0.0);
+            if let Some(marks) = bench.stages.landmarks.landmarker.as_mut() {
+                marks.faces = faces.iter().map(|(points, _)| *points).collect();
+            }
+        }
+        assert!(
+            mask_poses(&bench.plan)[1].is_some(),
+            "premise: B masked at slot 2"
+        );
+        bench
+    }
+
+    /// The light planned at 400 ms (A and B detected, the picture lit by
+    /// `slope`) and at 500 ms (B alone, so listed alone at slot 2, the
+    /// picture lit by twice `slope`).
+    ///
+    /// Each pairing the wiring could get wrong changes them: A, past 35
+    /// degrees and on black, gives no sample of its own and makes B's
+    /// excluded were B's sample to use A's pose; points read at the slot
+    /// index at 500 ms are not B's; slope and yaw swapped give a value at
+    /// the clamp whose sign follows B's yaw, not the light.
+    fn lit_twice(slope: f32) -> (f32, f32) {
+        let faces = faces_a_and_b();
+        let a_pose = garim_vision::face_pose(&faces[0].0, pose_size()).ok();
+        let a_yaw = a_pose.as_ref().and_then(garim_vision::yaw_against_ray);
+        assert!(
+            a_yaw.is_none_or(|yaw| yaw.abs() > 35.0),
+            "premise: A gives no light: {a_yaw:?}"
+        );
+        let mut bench = bench_masking_b(&faces);
+        bench.picture = lit_picture(slope);
+        let both = bench.light_at(400, &faces);
+        bench.picture = lit_picture(2.0 * slope);
+        let alone = bench.light_at(500, &faces[B..]);
+        (both, alone)
+    }
+
+    #[test]
+    fn a_face_lit_from_the_pictures_right_gives_a_positive_mask_light_in_the_plan() {
+        let (both, alone) = lit_twice(1.0);
+        assert!(0.0 < both && both < MASK_LIGHT_X_MAX, "{both}");
+        assert!(
+            both < alone && alone < MASK_LIGHT_X_MAX,
+            "{both} then {alone}"
+        );
+    }
+
+    #[test]
+    fn a_face_lit_from_the_pictures_left_gives_a_negative_mask_light_in_the_plan() {
+        let (both, alone) = lit_twice(-1.0);
+        assert!(-MASK_LIGHT_X_MAX < both && both < 0.0, "{both}");
+        assert!(
+            -MASK_LIGHT_X_MAX < alone && alone < both,
+            "{both} then {alone}"
+        );
+    }
+
+    /// B masked and lit at 400 ms, so the light has a value.
+    fn bench_with_a_light(faces: &[(Points, PixelRect); 2]) -> (Bench, f32) {
+        let mut bench = bench_masking_b(faces);
+        bench.picture = lit_picture(1.0);
+        let fed = bench.light_at(400, &faces[B..]);
+        assert!(fed > 0.0, "premise: a light was fed");
+        (bench, fed)
+    }
+
+    /// At 500 ms the model finds no face, on a picture that would pull the
+    /// light the other way; at 600 ms it finds B again on a black picture
+    /// (no sample), and B's mask is drawn under the value fed at 400 ms.
+    #[test]
+    fn a_landmark_model_that_returns_nothing_leaves_the_light_held_and_the_face_covered_as_before()
+    {
+        let faces = faces_a_and_b();
+        let (mut bench, fed) = bench_with_a_light(&faces);
+        bench.marks().absent_left_of = f32::INFINITY;
+        bench.picture = lit_picture(-1.0);
+        assert_eq!(bench.light_at(500, &faces[B..]), 0.0, "no mask is drawn");
+        assert_eq!(mask_poses(&bench.plan), [None, None]);
+        let (_, rect) = faces[B];
+        let centre = PixelPoint {
+            x: rect.x + rect.width as i32 / 2,
+            y: rect.y + rect.height as i32 / 2,
+        };
+        let regions = bench.plan.regions();
+        let region = regions.iter().find(|region| region.rect().contains(centre));
+        assert_eq!(region.map(CoverRegion::draw), Some(RegionDraw::Blur));
+        bench.marks().absent_left_of = 0.0;
+        bench.picture = black_picture();
+        assert_eq!(bench.next_masked_light(600, &faces[B..]), fed);
+    }
+
+    #[test]
+    fn a_landmark_model_error_gives_the_neutral_frame_and_holds_the_light() {
+        let faces = faces_a_and_b();
+        let (mut bench, fed) = bench_with_a_light(&faces);
+        bench.marks().fail = Some(POSE_RETRY);
+        bench.picture = lit_picture(-1.0);
+        assert_eq!(bench.light_at(500, &faces[B..]), 0.0);
+        assert_eq!(bench.plan.policy(), PolicyOutput::Neutral);
+        bench.marks().fail = None;
+        bench.picture = black_picture();
+        assert_eq!(bench.next_masked_light(600, &faces[B..]), fed);
     }
 
     #[test]
@@ -3478,8 +3810,7 @@ mod tests {
     // calling `try_next` and `finish` directly. No thread, capture time
     // only.
 
-    use garim_core::test_support::fixed_generation;
-    use garim_core::{FrameBuffer, FrameStamp, Matte, PixelFormat};
+    use garim_core::{FrameStamp, Matte};
     use garim_render::BackgroundEffect;
 
     use garim_vision::SegmenterKind;

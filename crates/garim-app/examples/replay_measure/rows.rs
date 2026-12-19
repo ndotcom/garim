@@ -426,7 +426,7 @@ pub(crate) fn ms(duration: Duration) -> String {
 
 /// One row, tab-separated: send, seen_ms, kind, policy, fallback, tag,
 /// age_ms, planned, corners, stand, regions, plans, cause, cover_blurred,
-/// trailing.
+/// mask_light, trailing.
 pub(crate) fn row_line(
     send: usize,
     record: &Record,
@@ -436,7 +436,7 @@ pub(crate) fn row_line(
 ) -> String {
     let Some(read) = record else {
         return format!(
-            "{send}\t-\tlost\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t{}",
+            "{send}\t-\tlost\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t{}",
             trailing_word(row)
         );
     };
@@ -450,8 +450,9 @@ pub(crate) fn row_line(
         ),
     };
     let [planned, stand, regions, listed] = plan_columns(row.joined, plans);
+    let light = light_column(row.joined, plans);
     format!(
-        "{send}\t{}\t{}\t{}\t{}\t{tag}\t{age}\t{planned}\t{}\t{stand}\t{regions}\t{listed}\t{}\t{}\t{}",
+        "{send}\t{}\t{}\t{}\t{}\t{tag}\t{age}\t{planned}\t{}\t{stand}\t{regions}\t{listed}\t{}\t{}\t{light}\t{}",
         ms(read.seen_at),
         kind_word(row.kind),
         policy_word(read.policy),
@@ -536,6 +537,19 @@ pub(crate) fn plan_columns(joined: Joined, plans: &Plans<'_>) -> [String; 4] {
         compose.regions.to_string(),
         plans_text(compose, plans.verdicts),
     ]
+}
+
+/// The `mask_light` column: the scene light's value the joined cover call
+/// read through `CoverInput::mask_light`, four decimals; `-` for a send no
+/// cover call made, `?` for one whose call cannot be told.
+fn light_column(joined: Joined, plans: &Plans<'_>) -> String {
+    match joined {
+        Joined::None => "-".to_owned(),
+        Joined::Unknown => "?".to_owned(),
+        Joined::Compose(index) => plans.composes.get(index).map_or("?".to_owned(), |compose| {
+            format!("{:.4}", compose.mask_light)
+        }),
+    }
 }
 
 /// One `<track|->:<mask1|mask2|blur|style>[:ready|:keep|:uncovered|:no][:detection|:tracked]`
@@ -934,12 +948,17 @@ fn cause_column_lines(out: &mut String, options: &Options) {
          row when it was exactly that row's (it had counted that frame and none after it); - otherwise, on a lost \
          row and on a frame sent again: unknown, never guessed\n",
     );
+    out.push_str(
+        "# mask_light column: the scene light's value the cover call drew that frame's masks with, as the \
+         plan gave it to the cover (0 before the light's first contribution, for a plan with no mask pose and \
+         for a late plan), four decimals; - for a send no cover call made, ? where the call cannot be told\n",
+    );
     if let Some(ask) = &options.matte {
         crate::matte::text::header_lines(out, ask);
     }
     out.push_str(
         "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause \
-         cover_blurred trailing",
+         cover_blurred mask_light trailing",
     );
     if let Some(ask) = &options.matte {
         out.push_str(crate::matte::text::MATTE_COLUMNS);
@@ -1705,6 +1724,7 @@ pub(crate) mod tests {
             listed: [None; MOST_REGIONS],
             inner_error: false,
             matte: None,
+            mask_light: 0.0,
         }
     }
 
@@ -2022,7 +2042,7 @@ pub(crate) mod tests {
         assert_eq!((field(&line, 5), field(&line, 6)), ("-", "-"));
         assert_eq!((field(&line, 7), field(&line, 8)), ("1", "-"));
         let line = run.line(0);
-        assert_eq!(&line.split('\t').collect::<Vec<_>>()[7..], ["-"; 8]);
+        assert_eq!(&line.split('\t').collect::<Vec<_>>()[7..], ["-"; 9]);
     }
 
     #[test]
@@ -2056,7 +2076,7 @@ pub(crate) mod tests {
         run.named(NeutralCause::CaptureTimeout, 100);
         assert_eq!(
             run.line(1),
-            "1\t100.0\tneutral\tneutral\t-\t-\t-\t-\t-\t-\t-\t-\tcapture-timeout\t-\ttrailing"
+            "1\t100.0\tneutral\tneutral\t-\t-\t-\t-\t-\t-\t-\t-\tcapture-timeout\t-\t-\ttrailing"
         );
     }
 
@@ -2080,10 +2100,28 @@ pub(crate) mod tests {
         run.composed(COVERED, Some(0), 0, 90);
         run.records.push(None);
         let (read, lost) = (run.line(0), run.line(1));
-        assert_eq!(read.split('\t').count(), 15);
-        assert_eq!(lost.split('\t').count(), 15);
+        assert_eq!(read.split('\t').count(), 16);
+        assert_eq!(lost.split('\t').count(), 16);
         assert_eq!(field(&lost, 12), "-");
         assert_eq!(field(&lost, 13), "-");
+    }
+
+    /// The `mask_light` column, between `cover_blurred` and `trailing`: the
+    /// light the joined cover call read through `CoverInput::mask_light`,
+    /// four decimals; `-` for a row no cover call made and a lost row.
+    #[test]
+    fn the_mask_light_column_prints_the_cover_calls_value_or_a_dash() {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 90);
+        run.composes[0].mask_light = -0.123_44;
+        run.composed(COVERED, Some(1), 1, 100);
+        run.bare(PolicyOutput::Neutral, None, 110);
+        run.records.push(None);
+        let words: Vec<String> = (0..run.records.len())
+            .map(|n| field(&run.line(n), 14).to_owned())
+            .collect();
+        assert_eq!(words, ["-0.1234", "0.0000", "-", "-"]);
+        assert_eq!(field(&run.line(0), 15), "-");
     }
 
     /// The `cover_blurred` column, between `cause` and `trailing`: the
@@ -2181,7 +2219,7 @@ pub(crate) mod tests {
         assert_eq!(rows[1].kind, Kind::Lost);
         let line = run.line(1);
         assert_eq!(field(&line, 2), "lost");
-        assert_eq!(line.split('\t').count(), 15);
+        assert_eq!(line.split('\t').count(), 16);
         assert_eq!(
             run.verdict(),
             "# NOT VALID: 1 records were overwritten before they were read"
@@ -2318,7 +2356,7 @@ pub(crate) mod tests {
             .record(1, 4, answer(true, true), false, tracked);
         assert_eq!(
             run.line(0),
-            "0\t100.0\tlive\tcovered\t-\t2\t80.0\t2\t4\t1\t5\t3:mask1:ready:detection,-:blur,4:style,5:mask2:no:tracked,+1\t-\t-\t-"
+            "0\t100.0\tlive\tcovered\t-\t2\t80.0\t2\t4\t1\t5\t3:mask1:ready:detection,-:blur,4:style,5:mask2:no:tracked,+1\t-\t-\t0.0000\t-"
         );
         run.verdicts = Verdicts::with_frames(10);
         // A gate call that had no run to pair with has a verdict and no
@@ -2798,7 +2836,7 @@ pub(crate) mod tests {
             .position(|line| line.starts_with("# cause: "))
             .unwrap();
         assert_eq!(
-            lines[at..at + 5],
+            lines[at..at + 6],
             [
                 "# cause: why a neutral row with no fallback was sent, as the pipeline's status named that very \
                  frame: start-up (the loop's first frame), new-feed (owed after a start that opened a new feed), \
@@ -2822,8 +2860,12 @@ pub(crate) mod tests {
                  pose, no shape, or the mask refused), no when it did not, both from the status copy the reader \
                  took for that row when it was exactly that row's (it had counted that frame and none after it); \
                  - otherwise, on a lost row and on a frame sent again: unknown, never guessed",
+                "# mask_light column: the scene light's value the cover call drew that frame's masks with, as \
+                 the plan gave it to the cover (0 before the light's first contribution, for a plan with no mask \
+                 pose and for a late plan), four decimals; - for a send no cover call made, ? where the call \
+                 cannot be told",
                 "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause \
-                 cover_blurred trailing",
+                 cover_blurred mask_light trailing",
             ]
         );
         // Every cause word is in the legend.
@@ -2841,7 +2883,7 @@ pub(crate) mod tests {
             "in pixels 3 to 5 of its first row (the mark)",
             "the preview picture would show it",
             "per cover call one short lock, 4 x 12 bytes read and 12 written; per detect four atomic writes (the current index, the frame's landmark run count, entered, the outcome), two counters and one short lock (the landmark runs kept are cleared); per landmark run one atomic read and one write beside its counters, and one short lock once it returned; per gate call one short lock and one more mask_ready beside the product's gate (one more face pose); a stage with no delay asked adds one branch per call",
-            "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause cover_blurred trailing\n",
+            "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause cover_blurred mask_light trailing\n",
             "# disturbance: the reader copies each sent frame once under the fake camera's lock, and copies the status under its lock at least once per row, before the frame, and again after a yield while the copy has not counted the row (bounded: see the cause column); the reader copies sum and max on the # ring: line time the frame copy only, and the # neutral causes: line counts the extra status copies as cause waits\n",
         ] {
             assert!(text.contains(fact), "{fact}");

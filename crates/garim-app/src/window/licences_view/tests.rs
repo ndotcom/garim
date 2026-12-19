@@ -158,6 +158,7 @@ const COVERS: [(&str, &[&str]); 14] = [
             "crates/garim-render/src/three_panel_mask/mesh.rs",
             "crates/garim-vision/src/landmarks.rs",
             "crates/garim-vision/src/landmarks/follow.rs",
+            "crates/garim-vision/src/light/samples.rs",
         ],
     ),
     ("seed", &["design/tokens.json"]),

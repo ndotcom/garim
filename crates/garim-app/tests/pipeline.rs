@@ -6677,14 +6677,18 @@ fn the_sent_frame_covers_every_point_the_product_gate_passed() {
 
 /// What a `FrameCover` built as the product's factory builds it for
 /// `render` draws for frame `n` of the harness's camera, under a `Covered`
-/// plan with one `Mask(First)` region `rect` of `track` and `pose`.
+/// plan with one `Mask(First)` region `rect` of `track`, `pose` and the
+/// mask light `light`.
 fn drawn_alone(
     n: u32,
     render: RenderSettings,
     region: (garim_core::PixelRect, garim_core::TrackId),
     pose: garim_core::FacePose,
+    light: f32,
 ) -> Vec<u8> {
-    use garim_core::test_support::{fake_plan, fixed_generation, region_drawn, set_mask_pose};
+    use garim_core::test_support::{
+        fake_plan, fixed_generation, region_drawn, set_mask_light, set_mask_pose,
+    };
     use garim_core::{FrameBuffer, OutputLoan, PixelFormat, compose};
     let mut camera = FrameBuffer::new(PixelFormat::Bgra8, size()).unwrap();
     let mut view = camera.frame_mut();
@@ -6700,6 +6704,7 @@ fn drawn_alone(
     let region = region_drawn(region.0, Some(region.1), None, draw).unwrap();
     let mut plan = fake_plan(frame.stamp(), PolicyOutput::Covered, &[region]);
     set_mask_pose(&mut plan, Slot::First, pose);
+    set_mask_light(&mut plan, light);
     let mut cover = real_cover_of(size(), render).unwrap();
     let mut out = FrameBuffer::new(PixelFormat::Bgra8, size()).unwrap();
     let mut view = out.frame_mut();
@@ -6723,7 +6728,11 @@ fn drawn_alone(
 /// pose (`face_pose` of the generated points), the shape
 /// (`MaskShape::dental`), the frame size, the camera frame and the cover's
 /// construction (`real_cover_of`). Taken from the loop: the region's
-/// rectangle and its track, as the cover was handed them. Bytes 0..4 (the
+/// rectangle, its track and the mask light's value, as the cover was handed
+/// them. Whether that value is right is not this test's to prove (that is
+/// `garim-core`'s `policy/light.rs` and the two sign tests of
+/// `pipeline/inference.rs`); what it proves of the light is that the value
+/// in the plan is the one the output thread drew with. Bytes 0..4 (the
 /// top-left pixel, the harness's frame-number mark) are excluded. And the
 /// same face refused by the gate is sent with no camera pixel in its box.
 #[test]
@@ -6736,8 +6745,14 @@ fn a_masked_face_is_sent_exactly_as_the_cover_draws_it_for_that_pose() {
     assert!(masked(&sent, n, &track), "premise: {sent:?}");
     let rect = harness.cover.first_rect(n).expect("premise: a region");
     let id = harness.cover.first_track(n).expect("premise: a track");
+    let light = harness.cover.mask_light(n);
+    assert!(
+        light.is_finite() && light != 0.0 && light.abs() <= garim_core::MASK_LIGHT_X_MAX,
+        "premise: the plan carries a light value: {light}"
+    );
     let render = mask_hold_settings().render;
-    let alone = drawn_alone(n, render, (rect, garim_core::TrackId(id)), pose);
+    let region = (rect, garim_core::TrackId(id));
+    let alone = drawn_alone(n, render, region, pose, light);
     assert_eq!(sent.bytes.len(), alone.len());
     let differing = (4..sent.bytes.len())
         .filter(|&i| sent.bytes[i] != alone[i])
