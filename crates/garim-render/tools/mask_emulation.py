@@ -20,7 +20,15 @@ Output per pose k: `pose<k>.bgra`, 64 x 64 x 4 bytes, B, G, R of the frame
 after the draw over a flat background, and in the fourth byte the pixel's
 coverage (0..4), plus 0x10 where a cord has alpha > 0 and 0x20 where it has
 alpha >= 0.5. `poses.txt`: per line the 13 f32 bit patterns (rotation
-row-major, translation, scale) in hex.
+row-major, translation, scale) and the scene light's value x, in hex.
+
+The light (the product's `light_for`): x not finite is 0, else clamped to
++-X_MAX; the base light [x, y, y], y = sqrt((1 - x^2) / 2); turned by the
+shortest rotation taking the camera axis (0, 0, -1) onto the ray to the
+head (built here from its axis and angle with trigonometry, not in the
+product's Rodrigues form; none when the translation is zero, not finite or
+not in front of the camera); then an up part under KEY_UP is set to KEY_UP
+and the other two scaled to keep the unit length.
 
     python3 -I crates/garim-render/tools/mask_emulation.py crates/garim-render/tests/fixtures/mask_emulation
 """
@@ -40,8 +48,8 @@ PROXY_C, PROXY_R = (0.0, 0.0, -4.0), (5.0, 4.0, 3.5)
 LOOK = dict(amb=0.48, kd=0.66, wrap=0.3, hemi=0.35, sigma=0.25, ao_k=1.0, aog_k=0.3, nmap=1.0, alb_gain=0.64)
 COLOUR = (0.85499, 0.86316, 0.87962)  # linear B, G, R
 LUMA = (0.0722, 0.7152, 0.2126)  # B, G, R
-LIGHT = (0.15, 0.7, 0.7)
 KEY_UP = 0.35
+X_MAX = 0.25
 ALB_RANGE = (0.8, 1.4)
 CORD_R, EPS_HEAD, EPS_MASK = 0.10, 0.25, 0.12
 
@@ -133,6 +141,9 @@ POSES = [
     (matmul(roll(24 / 25, 7 / 25), yaw(21 / 29, -20 / 29)), (-1.0, -0.5, -17.0), 1.1),
     (yaw(24 / 25, 7 / 25), (4.5, 2.0, -15.0), 1.0),
 ]
+# The scene light's value per pose: 0 on the axis, the bounds, and values
+# on the off-axis poses.
+LIGHT_XS = [0.0, 0.25, -0.25, 0.1, -0.15]
 
 
 def f32_pose(pose):
@@ -301,10 +312,30 @@ def tone(x):
     return int(math.floor(s * 255 + 0.5))
 
 
-def light():
-    L = norm(LIGHT)
+def light(x, t):
+    x = x if math.isfinite(x) else 0.0
+    x = max(-X_MAX, min(X_MAX, x))
+    y = math.sqrt((1 - x * x) / 2)
+    L = [x, y, y]
+    length = math.sqrt(sum(v * v for v in t))
+    if all(math.isfinite(v) for v in t) and length > 0 and t[2] < 0:
+        b = [v / length for v in t]
+        a = [0.0, 0.0, -1.0]
+        k = cross(a, b)
+        sine = math.sqrt(dot(k, k))
+        if sine > 0:
+            k = [v / sine for v in k]
+            angle = math.acos(max(-1.0, min(1.0, dot(a, b))))
+            s, c = math.sin(angle), math.cos(angle)
+            kxl = cross(k, L)
+            L = [L[i] * c + kxl[i] * s + k[i] * dot(k, L) * (1 - c) for i in range(3)]
     if L[1] < KEY_UP:
-        L = norm([L[0], KEY_UP, L[2]])
+        side = L[0] * L[0] + L[2] * L[2]
+        if side == 0:
+            L = [0.0, KEY_UP, math.sqrt(1 - KEY_UP * KEY_UP)]
+        else:
+            k = math.sqrt((1 - KEY_UP * KEY_UP) / side)
+            L = [L[0] * k, KEY_UP, L[2] * k]
     return L
 
 
@@ -334,7 +365,7 @@ def shade(m, P, t, s):
     if back:
         Np = [-v for v in Np]
         alb = [v * 0.85 for v in alb]
-    L = light()
+    L = P.light
     lx, lv, ln = dot(ex, L), dot(ev, L), dot(Nv, L)
     q = lx * lx + lv * lv + 1e-9
     Hz = (max(lx, 0) ** 2 * t2[0] + max(-lx, 0) ** 2 * t2[1] + max(lv, 0) ** 2 * t2[2] + max(-lv, 0) ** 2 * t2[3]) / q
@@ -353,8 +384,9 @@ def shade(m, P, t, s):
 
 
 # ---------------------------------------------------------------- one frame
-def render(m, pose):
+def render(m, pose, x):
     P = Posed(m, pose)
+    P.light = light(x, pose[1])
     near = raster(P)
     img = [list(BACKGROUND) for _ in range(W * H)]
     flags = [0] * (W * H)
@@ -423,12 +455,13 @@ def main():
     os.makedirs(out, exist_ok=True)
     m = synthetic()
     lines = []
-    for k, pose in enumerate(POSES):
+    for k, (pose, x) in enumerate(zip(POSES, LIGHT_XS)):
         p = f32_pose(pose)
-        bits = [v for row in p[0] for v in row] + list(p[1]) + [p[2]]
+        x = f(x)
+        bits = [v for row in p[0] for v in row] + list(p[1]) + [p[2], x]
         lines.append(' '.join('%08x' % struct.unpack('<I', struct.pack('<f', v))[0] for v in bits))
         with open(os.path.join(out, 'pose%d.bgra' % k), 'wb') as fh:
-            fh.write(render(m, p))
+            fh.write(render(m, p, x))
     with open(os.path.join(out, 'poses.txt'), 'w', newline='\n') as fh:
         fh.write('\n'.join(lines) + '\n')
 

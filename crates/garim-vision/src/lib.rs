@@ -21,6 +21,7 @@ mod gate;
 #[cfg(feature = "test-hooks")]
 pub mod hooks;
 mod landmarks;
+mod light;
 mod multiclass;
 mod pose;
 pub mod runtime;
@@ -32,6 +33,7 @@ pub use decode::{Detection, DetectionRule};
 pub use gate::{Readiness, five_point_error, mask_ready, yaw_against_ray};
 pub use landmarks::follow::{CropSource, Followed, LandmarkFollower, MAX_FOLLOWED};
 pub use landmarks::{LandmarkCrop, Landmarker, LandmarkerLoadError};
+pub use light::skin_slope;
 pub use multiclass::MulticlassSegmenter;
 pub use pose::{PoseError, eye_distance_px, face_pose};
 pub use runtime::Provider;
