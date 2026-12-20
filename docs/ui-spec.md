@@ -1018,11 +1018,12 @@ A screen in the same window, like Settings: back arrow and the title
   system; on macOS this departs from the system's document keys, which
   only scroll). The chosen picture is in view when the screen opens.
   At the default 420 × 588 window the grid's area is 277.75 points high:
-  four whole rows and about two thirds of a fifth (measured by a test of
-  the layout in every state of the main view; the warning row and the
-  strip are drawn over the preview and take no height). Nothing keeps a
-  part of a row in view: the window can be made taller, and a reopening
-  puts the chosen row at the area's lower edge.
+  four whole rows and about two thirds of a fifth (measured on
+  2026-12-20 with a temporary test of the layout, not kept, in every
+  state of the main view; the warning row and the strip are drawn over
+  the preview and take no height). Nothing keeps a part of a row in
+  view: the window can be made taller, and a reopening with the chosen
+  picture below the first view puts its row at the area's lower edge.
 
 The picker as first built (ADR-0028; entered by the coordinator on
 2026-12-12 from the UI lane's closed design; every string a draft for
