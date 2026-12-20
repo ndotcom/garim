@@ -4,10 +4,10 @@
 //!
 //! Invariants:
 //! - A thumbnail is made on the window's thread, at most one per pass, and
-//!   never on a loop's thread: a photograph's decode took 21 to 26 ms in a
-//!   release build on an Apple M1, so the first open of the picker spreads
-//!   the pictures over as many passes, with a placeholder in each tile
-//!   until its picture is ready.
+//!   never on a loop's thread: one default's decode took 3.9 to 4.8 ms in
+//!   a release build on an Apple M1, so the first open of the picker
+//!   spreads the pictures over as many passes, with a placeholder in each
+//!   tile until its picture is ready.
 //! - A picture that does not decode is tried once: its tile keeps the
 //!   placeholder, and the decoder's one warning names it.
 //! - The thumbnails are 182 × 102 RGBA each: about 74 kB a picture.
@@ -19,7 +19,7 @@ use egui::{
     TextureOptions, Ui, pos2, vec2,
 };
 
-use crate::artwork::{BackgroundPicture, Encoded, bgra_pixels, encoded};
+use crate::artwork::{BackgroundPicture, bgra_pixels, encoded};
 use crate::i18n::Strings;
 use crate::theme::tokens::{self, radius, space};
 use crate::window::controls::badge;
@@ -34,17 +34,32 @@ pub(crate) const TITLE_ID: &str = "picker-title";
 /// The grid's accessible name.
 pub(crate) const GRID_ID: &str = "picker-grid";
 /// The tiles' names, in [`BackgroundPicture::ALL`]'s order: unique, so a
-/// screen reader can tell the two living rooms apart.
-pub(crate) const PICTURE_IDS: [&str; 9] = [
-    "picker-picture-living-room",
-    "picker-picture-sea",
-    "picker-picture-lake",
-    "picker-picture-living",
-    "picker-picture-study",
-    "picker-picture-cafe",
-    "picker-picture-hills",
-    "picker-picture-sky",
-    "picker-picture-studio",
+/// screen reader can tell every picture apart.
+pub(crate) const PICTURE_IDS: [&str; COUNT] = [
+    "picker-picture-warm-living",
+    "picker-picture-cool-living",
+    "picker-picture-warm-desk",
+    "picker-picture-blue-desk",
+    "picker-picture-warm-cafe",
+    "picker-picture-arch-cafe",
+    "picker-picture-forest-window",
+    "picker-picture-misty-lake",
+    "picker-picture-hanok-day",
+    "picker-picture-hanok-dusk",
+    "picker-picture-cream-wall",
+    "picker-picture-green-wall",
+    "picker-picture-blush-room",
+    "picker-picture-lilac-lake",
+    "picker-picture-flat-coral",
+    "picker-picture-flat-blue",
+    "picker-picture-night-amber",
+    "picker-picture-night-violet",
+    "picker-picture-pastel-glow",
+    "picker-picture-layered-waves",
+    "picker-picture-low-poly-room",
+    "picker-picture-pixel-room",
+    "picker-picture-space-window",
+    "picker-picture-underwater-window",
 ];
 
 /// The grid under the preview, in a vertical scroll area that takes the
@@ -215,7 +230,7 @@ enum Thumb {
 /// The thumbnails of the background pictures, in
 /// [`BackgroundPicture::ALL`]'s order, made lazily ([`Self::make_one`]).
 pub(crate) struct BackgroundThumbs {
-    sources: [Encoded; COUNT],
+    sources: [&'static [u8]; COUNT],
     thumbs: [Thumb; COUNT],
 }
 
@@ -227,7 +242,7 @@ impl BackgroundThumbs {
 
     /// Thumbnails of `sources`, named in the logs as the bundled pictures
     /// at their places are; none made yet.
-    pub(crate) fn from_sources(sources: [Encoded; COUNT]) -> BackgroundThumbs {
+    pub(crate) fn from_sources(sources: [&'static [u8]; COUNT]) -> BackgroundThumbs {
         BackgroundThumbs {
             sources,
             thumbs: std::array::from_fn(|_| Thumb::NotTried),
@@ -260,7 +275,7 @@ impl BackgroundThumbs {
             return;
         };
         let name = picture.name();
-        self.thumbs[index] = match bgra_pixels(name, *source) {
+        self.thumbs[index] = match bgra_pixels(name, source) {
             Some((width, height, bgra)) => {
                 let size = [width as usize, height as usize];
                 let rgba = down_scaled_rgba(&bgra, size, [THUMB_WIDTH, THUMB_HEIGHT]);

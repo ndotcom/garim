@@ -3,7 +3,7 @@
 //! does not decode tried once; and the down-scale by itself.
 
 use super::*;
-use crate::artwork::{BackgroundPicture, Encoded, encoded};
+use crate::artwork::{BackgroundPicture, encoded};
 use crate::i18n::Locale;
 use crate::platform::System;
 use crate::window::test_support::{Tree, bounds, frame, frame_high, themed};
@@ -103,10 +103,10 @@ fn each_pass_makes_one_thumbnail_until_all_are_made() {
 fn a_thumbnail_that_fails_is_tried_once_and_stops_the_repaints() {
     let ctx = themed();
     let mut sources = BackgroundPicture::ALL.map(encoded);
-    sources[2] = Encoded::Png(b"not a png");
+    sources[2] = b"not a jpeg";
     let mut thumbs = BackgroundThumbs::from_sources(sources);
     let mut warnings = Vec::new();
-    for _ in 0..9 {
+    for _ in 0..COUNT {
         let (_, logged) = crate::test_log::warnings_during(|| one_pass(&ctx, &mut thumbs));
         warnings.extend(logged);
     }
@@ -114,7 +114,7 @@ fn a_thumbnail_that_fails_is_tried_once_and_stops_the_repaints() {
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(thumbs.texture(2).is_none());
     assert!(
-        (0..9)
+        (0..COUNT)
             .filter(|i| *i != 2)
             .all(|i| thumbs.texture(i).is_some())
     );
@@ -143,11 +143,11 @@ fn a_named_picture_is_made_alone_and_once() {
         [[THUMB_WIDTH, THUMB_HEIGHT]]
     );
     assert!(thumbs.texture(4).is_some());
-    let others = (0..9).filter(|index| *index != 4);
+    let others = (0..COUNT).filter(|index| *index != 4);
     assert!(others.clone().all(|index| thumbs.texture(index).is_none()));
     assert!(make_pass(&ctx, &mut thumbs, 4).is_empty(), "made twice");
     // An index past the pictures makes nothing.
-    assert!(make_pass(&ctx, &mut thumbs, 9).is_empty());
+    assert!(make_pass(&ctx, &mut thumbs, COUNT).is_empty());
     assert!(others.clone().all(|index| thumbs.texture(index).is_none()));
 }
 
@@ -155,7 +155,7 @@ fn a_named_picture_is_made_alone_and_once() {
 fn a_named_picture_that_failed_is_not_tried_again() {
     let ctx = themed();
     let mut sources = BackgroundPicture::ALL.map(encoded);
-    sources[2] = Encoded::Png(b"not a png");
+    sources[2] = b"not a jpeg";
     let mut thumbs = BackgroundThumbs::from_sources(sources);
     let (_, logged) = crate::test_log::warnings_during(|| make_pass(&ctx, &mut thumbs, 2));
     assert_eq!(logged.len(), 1, "{logged:?}");
@@ -172,10 +172,10 @@ fn make_one_still_fills_in_order() {
     let ctx = themed();
     let mut thumbs = BackgroundThumbs::new();
     make_pass(&ctx, &mut thumbs, 3);
-    for expected in [0, 1, 2, 4, 5, 6, 7, 8] {
+    for expected in (0..COUNT).filter(|i| *i != 3) {
         assert_eq!(one_pass(&ctx, &mut thumbs).len(), 1, "{expected}");
         assert!(thumbs.texture(expected).is_some(), "{expected}");
-        let later = (expected + 1..9).filter(|index| *index != 3);
+        let later = (expected + 1..COUNT).filter(|index| *index != 3);
         assert!(later.clone().all(|index| thumbs.texture(index).is_none()));
     }
     assert!(!thumbs.pending());
@@ -356,6 +356,115 @@ fn first_tile_after_the_wheel(ctx: &egui::Context, height: f32) -> [Rect; 3] {
     let wheeled = option_bounds(&tree, PICTURE_IDS[0]);
     let (tree, _) = picker_pass(ctx, height, (chosen, false), Vec::new());
     [opened, wheeled, option_bounds(&tree, PICTURE_IDS[0])]
+}
+
+/// The word or substring in `text` that says how a picture was made, if
+/// any (ADR-0031: the defaults are generated, and nothing calls them a
+/// photograph or a drawing). An English word is a maximal run of ASCII
+/// letters, lower-cased, so a hyphen splits; the Korean substrings are
+/// searched in the text as it is.
+fn says_how_it_was_made(text: &str) -> Option<String> {
+    const PREFIXES: [&str; 7] = [
+        "photo",
+        "draw",
+        "paint",
+        "illustrat",
+        "watercolo",
+        "sketch",
+        "handmade",
+    ];
+    const WORDS: [&str; 3] = ["hand", "paper", "papers"];
+    const KOREAN: [&str; 9] = [
+        "사진",
+        "그림",
+        "일러스트",
+        "유화",
+        "수채화",
+        "종이",
+        "포토",
+        "드로잉",
+        "촬영",
+    ];
+    let refused = text
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .map(str::to_ascii_lowercase)
+        .find(|word| {
+            PREFIXES.iter().any(|prefix| word.starts_with(prefix)) || WORDS.contains(&word.as_str())
+        });
+    refused.or_else(|| {
+        KOREAN
+            .iter()
+            .find(|part| text.contains(*part))
+            .map(|part| (*part).to_owned())
+    })
+}
+
+#[test]
+fn no_default_backgrounds_stem_name_or_licence_line_says_how_it_was_made() {
+    // The checker itself.
+    assert_eq!(
+        says_how_it_was_made("Living room photos"),
+        Some("photos".to_owned())
+    );
+    assert_eq!(says_how_it_was_made("x-paper-y"), Some("paper".to_owned()));
+    assert_eq!(says_how_it_was_made("handle"), None);
+    assert_eq!(says_how_it_was_made("거실 사진"), Some("사진".to_owned()));
+    assert_eq!(says_how_it_was_made("포토 거실"), Some("포토".to_owned()));
+    let mut shipped: Vec<String> = BackgroundPicture::ALL
+        .iter()
+        .map(|picture| picture.name().to_owned())
+        .collect();
+    for locale in [Locale::En, Locale::Ko] {
+        let strings = Strings::new(locale);
+        let ids = PICTURE_IDS
+            .iter()
+            .chain(&["licences-backgrounds", "licences-backgrounds-licence"]);
+        shipped.extend(ids.map(|id| strings.label(id)));
+    }
+    for text in &shipped {
+        assert_eq!(says_how_it_was_made(text), None, "{text:?}");
+    }
+}
+
+/// Prints the mean time of one headless pass of the picker, its layout
+/// and the tessellation of what it painted, over 200 passes made after
+/// every thumbnail is made (the thumbnails' decode and upload happen once
+/// and are not in it). It asserts nothing about time. Run in a release
+/// build:
+/// `cargo test --release -p garim-app --lib the_pickers_pass_time -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn the_pickers_pass_time() {
+    let ctx = themed();
+    let strings = Strings::for_system(Locale::En, System::Macos);
+    let mut thumbs = BackgroundThumbs::new();
+    while thumbs.pending() {
+        one_pass(&ctx, &mut thumbs);
+    }
+    let chosen = BackgroundPicture::ALL[0];
+    let passes = 200;
+    let start = std::time::Instant::now();
+    for _ in 0..passes {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                vec2(tokens::size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            picker(ui, &strings, chosen, &thumbs, false);
+        });
+        output.textures_delta.clear();
+        let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+        assert!(!primitives.is_empty());
+    }
+    let took = start.elapsed();
+    println!(
+        "{} pictures: {:?} a pass, over {passes} passes",
+        BackgroundPicture::ALL.len(),
+        took / passes
+    );
 }
 
 #[test]

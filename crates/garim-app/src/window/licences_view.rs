@@ -199,9 +199,9 @@ const ENTRIES: &[Entry] = &[
         &["Copyright 2017 Mozilla"],
     ),
     work(
-        "photographs",
-        "licences-photographs",
-        Licence::Message("licences-photographs-licence"),
+        "backgrounds",
+        "licences-backgrounds",
+        Licence::Message("licences-backgrounds-licence"),
         &[],
     ),
     shipped(

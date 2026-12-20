@@ -473,18 +473,12 @@ fn whole_frame_cover_sends_neutral_frame_when_model_errors_or_times_out() {
     harness.detector.release();
 }
 
-/// `studio.svg`'s floor, `#ddd6cb` (its last `rect`, from y=168 of 218), as
-/// a BGRA pixel; the first default's photo has another colour there.
-const STUDIO_FLOOR: [u8; 4] = [0xcb, 0xd6, 0xdd, 0xff];
-
-/// The scene's (640, 700) at the harness's 128x72: on the floor, off the
-/// frame's last row, outside [`FACE_A_REGION`].
-const ON_THE_FLOOR: LandmarkPoint = LandmarkPoint { x: 64, y: 70 };
-
-/// The pixel at [`ON_THE_FLOOR`] of a frame under 배경 이미지 drawn from
-/// `artwork` while the segmenter yields no matte (every build fails), so
-/// the picture stands alone outside face A's cover.
-fn no_matte_background_pixel(artwork: Result<BundledArtwork, StageError>) -> [u8; 4] {
+/// The frame under 배경 이미지 drawn from `artwork` while the segmenter
+/// yields no matte (every build fails), so the picture stands alone
+/// outside face A's cover.
+fn no_matte_background_frame(
+    artwork: Result<BundledArtwork, StageError>,
+) -> garim_vcam::fake::Sent {
     let mut setup = Setup {
         segmenter_builds: script(|_| SegmentBuild::Fail(SEGMENT_FATAL)),
         ..Setup::default()
@@ -499,16 +493,49 @@ fn no_matte_background_pixel(artwork: Result<BundledArtwork, StageError>) -> [u8
         "{:?}",
         sent.policy
     );
-    pixel_at(&sent, ON_THE_FLOOR)
+    sent
+}
+
+/// How far a BGRA pixel's green and blue both stand above its red, the
+/// colour of open water: `min(G - R, B - R)`.
+fn blue_green([blue, green, red, _]: [u8; 4]) -> i32 {
+    let red = i32::from(red);
+    (i32::from(green) - red).min(i32::from(blue) - red)
+}
+
+/// A point on `underwater-window.jpg`'s open water at the harness's
+/// 128x72: outside [`FACE_A_REGION`], off the frame's first and last two
+/// rows and columns.
+const ON_THE_WATER: LandmarkPoint = LandmarkPoint { x: 64, y: 20 };
+
+/// The line between the water and everything else at [`ON_THE_WATER`]:
+/// the midpoint of [`blue_green`] in the composed output under
+/// `underwater-window` (153) and under the first default (-48), measured
+/// through this harness, `(153 - 48) / 2`. A JPEG's decoded bytes are not
+/// promised equal across decoders, so the tests assert a side of this line,
+/// with room on each, not exact colours. It stands above 34, the value of
+/// the camera's second marker ([`MARKER_TWO`]), the bluest-green colour
+/// that could show there instead of the picture; the first marker, a grey
+/// or the default mask's white is at or below zero.
+const WATER_LINE: i32 = (153 - 48) / 2;
+
+/// Whether `blue_green` lies on the water's side of [`WATER_LINE`].
+fn on_the_water(blue_green: i32) -> bool {
+    blue_green > WATER_LINE
 }
 
 /// The picture the source decodes (the stored `background-picture`) is the
-/// one the 이미지 background draws.
+/// one the 이미지 background draws: the underwater window's water shows at
+/// its point, and the first default's wall does not.
 #[test]
 fn the_stored_background_picture_is_the_one_the_background_draws() {
-    let studio = || load_with(BackgroundPicture::Studio, None);
-    assert_eq!(no_matte_background_pixel(studio()), STUDIO_FLOOR);
-    assert_ne!(no_matte_background_pixel(load()), STUDIO_FLOOR);
+    let picture = BackgroundPicture::UnderwaterWindow;
+    let water = no_matte_background_frame(load_with(picture, None));
+    let drawn = blue_green(pixel_at(&water, ON_THE_WATER));
+    assert!(on_the_water(drawn), "{drawn}");
+    let first = no_matte_background_frame(load());
+    let control = blue_green(pixel_at(&first, ON_THE_WATER));
+    assert!(control < WATER_LINE, "{control}");
 }
 
 /// 마지막 장면에서 멈추기 as the settings send it: the freeze, and the cover
@@ -754,21 +781,24 @@ fn a_pick_while_streaming_swaps_the_picture_without_a_neutral_frame() {
         "{sent:?}"
     );
 
-    let studio = BackgroundPicture::Studio;
-    let (decoded, fit) = decode_for_pick(studio, backgrounds.size()).unwrap();
+    let underwater_window = BackgroundPicture::UnderwaterWindow;
+    let (decoded, fit) = decode_for_pick(underwater_window, backgrounds.size()).unwrap();
     assert_eq!(
-        backgrounds.install(studio.id(), decoded, fit),
+        backgrounds.install(underwater_window.id(), decoded, fit),
         Installed::Fitted
     );
     for (n, millis) in [(3, 633), (4, 666)] {
         let sent = harness.send(n, millis);
         assert!(picture_alone(&sent, PIC_A), "frame {n}: {sent:?}");
     }
-    harness.pipeline().set_settings(image_fill(studio.id()));
+    harness
+        .pipeline()
+        .set_settings(image_fill(underwater_window.id()));
     for (n, millis) in [(5, 700), (6, 733)] {
         let sent = send_composed(&mut harness, n, millis);
         assert!(!is_neutral(&sent) && sent.policy == LOST, "frame {n}");
-        assert_eq!(pixel_at(&sent, ON_THE_FLOOR), STUDIO_FLOOR, "frame {n}");
+        let drawn = blue_green(pixel_at(&sent, ON_THE_WATER));
+        assert!(on_the_water(drawn), "frame {n}: {drawn}");
     }
     harness.wait_status(|status| status.sent == 7);
 }
@@ -813,18 +843,18 @@ fn equal_settings_build_no_new_cover() {
     harness.next();
     harness.send(1, 0);
     assert_eq!(builds.load(Ordering::SeqCst), 1, "premise");
-    let sea = BackgroundPicture::Sea;
+    let cool_living = BackgroundPicture::CoolLiving;
     assert_eq!(
-        backgrounds.install(sea.id(), plain(PIC_B), fitted(PIC_B)),
+        backgrounds.install(cool_living.id(), plain(PIC_B), fitted(PIC_B)),
         Installed::Fitted
     );
     let picked = UserSettings {
-        background_picture: sea,
+        background_picture: cool_living,
         ..user
     };
     harness
         .pipeline()
-        .set_settings(picked.pipeline_with(Some(sea.id()), None));
+        .set_settings(picked.pipeline_with(Some(cool_living.id()), None));
     for (n, millis) in [(2, 33), (3, 66)] {
         assert!(!is_neutral(&harness.send(n, millis)), "frame {n}");
     }
@@ -967,11 +997,11 @@ fn frozen_with_a_picture(user: UserSettings) -> (Backgrounds, FreezeLoop, Vec<u8
 
 /// Picks picture 2 for `user`: installed, then the settings handed over.
 fn pick_second(backgrounds: &Backgrounds, harness: &Harness, user: UserSettings) {
-    let sea = BackgroundPicture::Sea;
-    assert_eq!(sea.id(), id(2), "premise");
+    let cool_living = BackgroundPicture::CoolLiving;
+    assert_eq!(cool_living.id(), id(2), "premise");
     backgrounds.install(id(2), plain(PIC_B), fitted(PIC_B));
     let picked = UserSettings {
-        background_picture: sea,
+        background_picture: cool_living,
         ..user
     };
     harness

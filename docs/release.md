@@ -11,9 +11,8 @@ A real release, with the disk image signed in GitHub's run. Each step
 points at the section below that holds its detail.
 
 1. Every item of "Before a tag" holds: no release is held back by the
-   install slices, the update rehearsal has passed (before 0.1.0), the
-   background photographs' licence is read at its source, and the camera
-   extension's `VERSION` is right for this release.
+   install slices, the update rehearsal has passed (before 0.1.0), and
+   the camera extension's `VERSION` is right for this release.
 2. The version's pull request to `main` sets the workspace's version to
    `<x.y.z>` in the manifests and both lock files, as the rehearsal
    branches do it (`tag check` and the signing workflow refuse a tag that
@@ -708,19 +707,9 @@ the update rehearsal's list.)
   switches it on again, and whether a fade-out and a showing are seen
   in that instant is not known. A flash seen at this look stops the
   release and goes back to the slice.
-- No tag is cut until the licence of the default background photographs
-  that are compiled into the binary has been read at its source: the
-  archived Unsplash licence page of 2017-05-02
-  (`web.archive.org/web/20170502220910/https://unsplash.com/license`) is
-  read and quoted in `assets/backgrounds/photos/SOURCES.md`, and the
-  review state on Wikimedia Commons of each compiled-in Unsplash copy is
-  read again and entered there with the date. Until then the record says
-  that those copies do not meet its own rule as written (no capture shows
-  licence wording on a photo's page; the licence of that time is attested
-  only by Commons' `Unsplash` template). `living-room.jpg` went out in the
-  0.0.x rehearsal tags under the same gap. (The license-auditor's
-  condition on the picker's first slice, 2026-12-12; entered by the
-  coordinator.)
+- The default backgrounds' terms and wording are reviewed by
+  `license-auditor` before they are committed (ADR-0031), so no gate
+  before a tag remains for them.
 - A manual run of `release.yml` on the commit to be tagged is green
   whole. It publishes nothing: `publish` does not run in a manual run.
   Nothing proves `sign-update.yml` before a tag: its `sign` gets the key

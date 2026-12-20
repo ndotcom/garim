@@ -3005,12 +3005,12 @@ fn a_colour_or_background_change_while_off_keeps_covering_off() {
         ..run.app.saved.user
     };
     run.app.choose(colour, Instant::now());
-    run.pick(BackgroundPicture::Sea);
-    run.rig.release(BackgroundPicture::Sea);
+    run.pick(BackgroundPicture::CoolLiving);
+    run.rig.release(BackgroundPicture::CoolLiving);
     run.logic();
     assert_eq!(
         run.app.ready,
-        Some(BackgroundPicture::Sea.id()),
+        Some(BackgroundPicture::CoolLiving.id()),
         "not installed"
     );
     let sent = told.borrow().clone();
@@ -9572,7 +9572,7 @@ fn a_stored_background_picture_survives_a_save_of_another_setting() {
     use crate::settings::Swatch;
     let scratch = Scratch::new("background-picture-kept");
     let stored = UserSettings {
-        background_picture: BackgroundPicture::Sky,
+        background_picture: BackgroundPicture::NightAmber,
         ..UserSettings::default()
     };
     crate::settings::save(&scratch.file(), &stored, &CameraChoice::Automatic).expect("saved");
@@ -9611,7 +9611,7 @@ fn a_stored_background_picture_survives_a_save_of_another_setting() {
     assert!(
         text.replace("\r\n", "\n")
             .lines()
-            .any(|line| line == "background-picture = \"sky\""),
+            .any(|line| line == "background-picture = \"night-amber\""),
         "{text}"
     );
 }
@@ -20590,7 +20590,7 @@ fn the_frame_change_is_logged_once_per_change_with_its_name() {
 use crate::artwork::{BackgroundPicture, Backgrounds, PickFailed};
 
 /// The picture in use at the pick tests' start.
-const START: BackgroundPicture = BackgroundPicture::LivingRoom;
+const START: BackgroundPicture = BackgroundPicture::WarmLiving;
 
 /// The test's side of the pick worker: the picture of each decode as it
 /// begins, the gate that lets one decode return, the worker's wake, and how
@@ -20763,19 +20763,26 @@ impl Picking {
 #[test]
 fn a_pick_posts_one_decode_and_keeps_the_old_picture_until_it_is_ready() {
     let mut run = picking(|_| None);
-    run.pick(BackgroundPicture::Sea);
+    run.pick(BackgroundPicture::CoolLiving);
     assert_eq!(
         run.app.saved.user.background_picture,
-        BackgroundPicture::Sea
+        BackgroundPicture::CoolLiving
     );
     assert_eq!(run.keepers_picture(), Some(START.id()));
     assert!(current_is(&run.backgrounds, START, 100));
-    run.rig.release(BackgroundPicture::Sea);
+    run.rig.release(BackgroundPicture::CoolLiving);
     assert_eq!(run.app.ready, Some(START.id()), "taken before a logic pass");
     run.logic();
-    assert_eq!(run.app.ready, Some(BackgroundPicture::Sea.id()));
-    assert!(current_is(&run.backgrounds, BackgroundPicture::Sea, 1));
-    assert_eq!(run.keepers_picture(), Some(BackgroundPicture::Sea.id()));
+    assert_eq!(run.app.ready, Some(BackgroundPicture::CoolLiving.id()));
+    assert!(current_is(
+        &run.backgrounds,
+        BackgroundPicture::CoolLiving,
+        1
+    ));
+    assert_eq!(
+        run.keepers_picture(),
+        Some(BackgroundPicture::CoolLiving.id())
+    );
     assert_eq!(run.rig.decodes(), 1);
 }
 
@@ -20783,7 +20790,7 @@ fn a_pick_posts_one_decode_and_keeps_the_old_picture_until_it_is_ready() {
 fn another_setting_changed_during_a_decode_sends_the_old_picture() {
     use crate::settings::Swatch;
     let mut run = picking(|_| None);
-    run.pick(BackgroundPicture::Sea);
+    run.pick(BackgroundPicture::CoolLiving);
     let recoloured = UserSettings {
         colour: Swatch::Blue,
         ..run.app.saved.user
@@ -20797,35 +20804,41 @@ fn another_setting_changed_during_a_decode_sends_the_old_picture() {
     };
     assert_eq!(start.render.colour, Swatch::Blue.bgr());
     assert_eq!(start.render.picture, Some(START.id()));
-    run.rig.release(BackgroundPicture::Sea);
+    run.rig.release(BackgroundPicture::CoolLiving);
     run.logic();
-    assert_eq!(run.keepers_picture(), Some(BackgroundPicture::Sea.id()));
+    assert_eq!(
+        run.keepers_picture(),
+        Some(BackgroundPicture::CoolLiving.id())
+    );
     assert_eq!(run.rig.decodes(), 1);
 }
 
 #[test]
 fn a_second_pick_during_a_decode_wins_and_the_first_never_shows() {
     let mut run = picking(|_| None);
-    run.pick(BackgroundPicture::Sea);
-    run.rig.began(BackgroundPicture::Sea);
-    run.pick(BackgroundPicture::Lake);
+    run.pick(BackgroundPicture::CoolLiving);
+    run.rig.began(BackgroundPicture::CoolLiving);
+    run.pick(BackgroundPicture::WarmDesk);
     run.rig.finish();
     run.logic();
     assert_eq!(run.app.ready, Some(START.id()), "the first was taken");
     assert!(current_is(&run.backgrounds, START, 100));
-    run.rig.release(BackgroundPicture::Lake);
+    run.rig.release(BackgroundPicture::WarmDesk);
     run.logic();
-    assert_eq!(run.app.ready, Some(BackgroundPicture::Lake.id()));
-    assert!(current_is(&run.backgrounds, BackgroundPicture::Lake, 2));
-    assert_eq!(run.keepers_picture(), Some(BackgroundPicture::Lake.id()));
+    assert_eq!(run.app.ready, Some(BackgroundPicture::WarmDesk.id()));
+    assert!(current_is(&run.backgrounds, BackgroundPicture::WarmDesk, 2));
+    assert_eq!(
+        run.keepers_picture(),
+        Some(BackgroundPicture::WarmDesk.id())
+    );
 }
 
 #[test]
 fn choosing_the_ready_picture_posts_nothing() {
     let mut run = picking(|_| None);
-    run.pick(BackgroundPicture::Sea);
+    run.pick(BackgroundPicture::CoolLiving);
     run.pick(START);
-    run.rig.release(BackgroundPicture::Sea);
+    run.rig.release(BackgroundPicture::CoolLiving);
     run.logic();
     assert_eq!(run.app.ready, Some(START.id()));
     assert!(current_is(&run.backgrounds, START, 100));
@@ -20858,10 +20871,10 @@ fn record_a_loop_start(backgrounds: &Backgrounds, size: FrameSize) {
 fn a_result_fitted_for_a_stale_size_is_posted_again_and_then_applied() {
     let mut run = picking(|_| None);
     record_a_loop_start(&run.backgrounds, loop_size());
-    run.pick(BackgroundPicture::Sea);
+    run.pick(BackgroundPicture::CoolLiving);
     assert_eq!(
         run.rig.calls.recv_timeout(GUARD),
-        Ok(BackgroundPicture::Sea)
+        Ok(BackgroundPicture::CoolLiving)
     );
     let other = FrameSize::new(32, 18).expect("a size");
     record_a_loop_start(&run.backgrounds, other);
@@ -20870,19 +20883,23 @@ fn a_result_fitted_for_a_stale_size_is_posted_again_and_then_applied() {
     run.logic();
     assert_eq!(run.app.ready, Some(START.id()));
     assert!(current_is(&run.backgrounds, START, 100));
-    run.rig.release(BackgroundPicture::Sea);
+    run.rig.release(BackgroundPicture::CoolLiving);
     run.logic();
-    assert_eq!(run.app.ready, Some(BackgroundPicture::Sea.id()));
-    assert!(current_is(&run.backgrounds, BackgroundPicture::Sea, 2));
+    assert_eq!(run.app.ready, Some(BackgroundPicture::CoolLiving.id()));
+    assert!(current_is(
+        &run.backgrounds,
+        BackgroundPicture::CoolLiving,
+        2
+    ));
     assert_eq!(run.rig.decodes(), 2);
 }
 
 fn decode_fails(picture: BackgroundPicture) -> Option<PickFailed> {
-    (picture == BackgroundPicture::Sea).then_some(PickFailed::Decode)
+    (picture == BackgroundPicture::CoolLiving).then_some(PickFailed::Decode)
 }
 
 fn fit_fails(picture: BackgroundPicture) -> Option<PickFailed> {
-    (picture == BackgroundPicture::Sea).then_some(PickFailed::Fit)
+    (picture == BackgroundPicture::CoolLiving).then_some(PickFailed::Fit)
 }
 
 /// A failed decode installs nothing, warns once naming the picture, and
@@ -20890,11 +20907,14 @@ fn fit_fails(picture: BackgroundPicture) -> Option<PickFailed> {
 #[test]
 fn a_failed_decode_keeps_the_old_picture_and_puts_the_choice_back() {
     let mut run = picking(decode_fails);
-    run.pick(BackgroundPicture::Sea);
-    run.rig.release(BackgroundPicture::Sea);
+    run.pick(BackgroundPicture::CoolLiving);
+    run.rig.release(BackgroundPicture::CoolLiving);
     let ((), warnings) = crate::test_log::warnings_during(|| run.logic());
     assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(warnings[0].contains("picture=\"sea\""), "{warnings:?}");
+    assert!(
+        warnings[0].contains("picture=\"cool-living\""),
+        "{warnings:?}"
+    );
     assert_eq!(run.app.saved.user.background_picture, START);
     assert_eq!(run.app.ready, Some(START.id()));
     assert!(current_is(&run.backgrounds, START, 100));
@@ -20906,8 +20926,8 @@ fn a_failed_decode_keeps_the_old_picture_and_puts_the_choice_back() {
 #[test]
 fn a_failed_fit_is_not_retried() {
     let mut run = picking(fit_fails);
-    run.pick(BackgroundPicture::Sea);
-    run.rig.release(BackgroundPicture::Sea);
+    run.pick(BackgroundPicture::CoolLiving);
+    run.rig.release(BackgroundPicture::CoolLiving);
     run.logic();
     run.logic();
     assert_eq!(run.app.saved.user.background_picture, START);
@@ -20921,13 +20941,13 @@ fn a_failed_fit_is_not_retried() {
 fn a_setting_change_during_or_after_a_failed_decode_posts_nothing() {
     use crate::settings::Swatch;
     let mut run = picking(decode_fails);
-    run.pick(BackgroundPicture::Sea);
+    run.pick(BackgroundPicture::CoolLiving);
     let blue = UserSettings {
         colour: Swatch::Blue,
         ..run.app.saved.user
     };
     run.app.choose(blue, Instant::now());
-    run.rig.release(BackgroundPicture::Sea);
+    run.rig.release(BackgroundPicture::CoolLiving);
     run.logic();
     let pink = UserSettings {
         colour: Swatch::Pink,
@@ -20940,20 +20960,24 @@ fn a_setting_change_during_or_after_a_failed_decode_posts_nothing() {
 }
 
 /// A result for the picture that is already ready is not installed again:
-/// the second decode of `Sea` (posted while the first ran) is dropped.
+/// the second decode of `CoolLiving` (posted while the first ran) is dropped.
 #[test]
 fn a_result_for_the_ready_picture_is_dropped() {
     let mut run = picking(|_| None);
-    run.pick(BackgroundPicture::Sea);
-    run.rig.began(BackgroundPicture::Sea);
-    run.pick(BackgroundPicture::Lake);
-    run.pick(BackgroundPicture::Sea);
+    run.pick(BackgroundPicture::CoolLiving);
+    run.rig.began(BackgroundPicture::CoolLiving);
+    run.pick(BackgroundPicture::WarmDesk);
+    run.pick(BackgroundPicture::CoolLiving);
     run.rig.finish();
     run.logic();
-    assert_eq!(run.app.ready, Some(BackgroundPicture::Sea.id()));
-    run.rig.release(BackgroundPicture::Sea);
+    assert_eq!(run.app.ready, Some(BackgroundPicture::CoolLiving.id()));
+    run.rig.release(BackgroundPicture::CoolLiving);
     run.logic();
-    assert!(current_is(&run.backgrounds, BackgroundPicture::Sea, 1));
+    assert!(current_is(
+        &run.backgrounds,
+        BackgroundPicture::CoolLiving,
+        1
+    ));
     assert_eq!(run.rig.decodes(), 2);
 }
 
@@ -20967,7 +20991,7 @@ fn a_pick_is_saved_by_the_ordinary_rule() {
         CameraChoice::Automatic,
         Some(scratch.file()),
     );
-    run.pick(BackgroundPicture::Studio);
+    run.pick(BackgroundPicture::UnderwaterWindow);
     logic_at(&run.ctx, &mut run.app, Some(true), Instant::now());
     assert_eq!(written(&scratch.file()), None, "written before it stood");
     logic_at(
@@ -20977,8 +21001,11 @@ fn a_pick_is_saved_by_the_ordinary_rule() {
         Instant::now() + SAVE_AFTER,
     );
     let stored = written(&scratch.file()).expect("the file");
-    assert_eq!(stored.background_picture, BackgroundPicture::Studio);
-    run.rig.release(BackgroundPicture::Studio);
+    assert_eq!(
+        stored.background_picture,
+        BackgroundPicture::UnderwaterWindow
+    );
+    run.rig.release(BackgroundPicture::UnderwaterWindow);
 }
 
 /// Drops its sender when dropped: the decode that holds it is gone.
@@ -21000,8 +21027,8 @@ fn the_worker_ends_when_the_app_is_dropped() {
         let _held = &guard;
         inner(picture, size)
     });
-    run.pick(BackgroundPicture::Sea);
-    run.rig.release(BackgroundPicture::Sea);
+    run.pick(BackgroundPicture::CoolLiving);
+    run.rig.release(BackgroundPicture::CoolLiving);
     drop(run.app);
     assert_eq!(
         dropped.recv_timeout(GUARD),
@@ -21016,7 +21043,7 @@ fn the_worker_ends_when_the_app_is_dropped() {
 fn without_pictures_a_pick_does_nothing() {
     let mut run = picking(|_| None);
     run.app.backgrounds = None;
-    run.pick(BackgroundPicture::Sea);
+    run.pick(BackgroundPicture::CoolLiving);
     run.logic();
     assert_eq!(run.rig.decodes(), 0);
     assert!(run.app.picks.is_none());
@@ -21027,11 +21054,12 @@ fn without_pictures_a_pick_does_nothing() {
 fn a_worker_that_cannot_start_puts_the_choice_back() {
     let mut run = picking(|_| None);
     run.app.spawn = |_| Err(std::io::Error::other("no thread"));
-    let ((), warnings) = crate::test_log::warnings_during(|| run.pick(BackgroundPicture::Sea));
+    let ((), warnings) =
+        crate::test_log::warnings_during(|| run.pick(BackgroundPicture::CoolLiving));
     // The unsaved app also warns, once, that choices are not saved.
     let about_the_picture = warnings
         .iter()
-        .filter(|line| line.contains("picture=\"sea\""))
+        .filter(|line| line.contains("picture=\"cool-living\""))
         .count();
     assert_eq!(about_the_picture, 1, "{warnings:?}");
     assert_eq!(run.app.saved.user.background_picture, START);
@@ -21054,23 +21082,29 @@ fn a_worker_that_panics_puts_the_choice_back_and_a_later_pick_works() {
         }
         inner(picture, size)
     });
-    run.pick(BackgroundPicture::Sea);
+    run.pick(BackgroundPicture::CoolLiving);
     run.rig
         .woken
         .recv_timeout(GUARD)
         .expect("the ended thread's wake");
     let ((), warnings) = crate::test_log::warnings_during(|| run.logic());
     assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(warnings[0].contains("picture=\"sea\""), "{warnings:?}");
+    assert!(
+        warnings[0].contains("picture=\"cool-living\""),
+        "{warnings:?}"
+    );
     assert!(run.app.picks.is_none(), "the dead worker was kept");
     assert_eq!(run.app.saved.user.background_picture, START);
     assert_eq!(run.app.ready, Some(START.id()));
-    run.pick(BackgroundPicture::Lake);
-    run.rig.release(BackgroundPicture::Lake);
+    run.pick(BackgroundPicture::WarmDesk);
+    run.rig.release(BackgroundPicture::WarmDesk);
     run.logic();
-    assert_eq!(run.app.ready, Some(BackgroundPicture::Lake.id()));
-    assert!(current_is(&run.backgrounds, BackgroundPicture::Lake, 1));
-    assert_eq!(run.keepers_picture(), Some(BackgroundPicture::Lake.id()));
+    assert_eq!(run.app.ready, Some(BackgroundPicture::WarmDesk.id()));
+    assert!(current_is(&run.backgrounds, BackgroundPicture::WarmDesk, 1));
+    assert_eq!(
+        run.keepers_picture(),
+        Some(BackgroundPicture::WarmDesk.id())
+    );
 }
 
 /// Two picks before the first's result, on a running loop: with no further
@@ -21086,15 +21120,16 @@ fn two_quick_picks_end_on_the_second_picture_without_further_input() {
         background_picture: picture,
         ..under_the_picture()
     };
-    run.app.choose(next(BackgroundPicture::Sea), Instant::now());
-    rig.began(BackgroundPicture::Sea);
     run.app
-        .choose(next(BackgroundPicture::Lake), Instant::now());
+        .choose(next(BackgroundPicture::CoolLiving), Instant::now());
+    rig.began(BackgroundPicture::CoolLiving);
+    run.app
+        .choose(next(BackgroundPicture::WarmDesk), Instant::now());
     rig.finish();
     logic(&run.ctx, &mut run.app, Some(true), false);
-    rig.release(BackgroundPicture::Lake);
+    rig.release(BackgroundPicture::WarmDesk);
     logic(&run.ctx, &mut run.app, Some(true), false);
-    assert_eq!(run.app.ready, Some(BackgroundPicture::Lake.id()));
+    assert_eq!(run.app.ready, Some(BackgroundPicture::WarmDesk.id()));
     // A keeper turn after the last settings: they are the loop's.
     assert!(run.app.keeper.wait_for_turn(GUARD));
     let before = run
@@ -21108,8 +21143,8 @@ fn two_quick_picks_end_on_the_second_picture_without_further_input() {
         view.status
             .is_some_and(|status| status.composed_frames > before)
     });
-    let lake = Some(BackgroundPicture::Lake.id());
-    assert_eq!(*built.lock().expect("the built settings"), lake);
+    let warm_desk = Some(BackgroundPicture::WarmDesk.id());
+    assert_eq!(*built.lock().expect("the built settings"), warm_desk);
 }
 
 // The picker's screen.
@@ -21644,7 +21679,7 @@ fn the_picker_repaints_at_the_camera_pace() {
 /// The grid's names, in [`BackgroundPicture::ALL`]'s order, the chosen
 /// one selected; the grid inside the window.
 #[test]
-fn the_picker_shows_nine_tiles_in_order_with_the_chosen_one_selected() {
+fn the_picker_shows_every_default_in_order_with_the_chosen_one_selected() {
     let ctx = themed();
     let mut app = with_pictures(System::Macos);
     let tree = on_the_picker(&ctx, &mut app);
@@ -21686,20 +21721,24 @@ fn a_tile_clicked_on_the_picker_is_chosen() {
     let backgrounds = app.backgrounds.clone().expect("pictures");
     let rig = picks_on(&mut app, &backgrounds, |_| None);
     let tree = on_the_picker(&ctx, &mut app);
-    let lake = app.strings.label("picker-picture-lake");
-    let at = bounds(tree.named(&lake).expect("no tile")).center();
+    let warm_desk = app.strings.label("picker-picture-warm-desk");
+    let at = bounds(tree.named(&warm_desk).expect("no tile")).center();
     click(&ctx, at, |ui| app.both(ui));
-    assert_eq!(app.saved.user.background_picture, BackgroundPicture::Lake);
-    rig.began(BackgroundPicture::Lake);
+    assert_eq!(
+        app.saved.user.background_picture,
+        BackgroundPicture::WarmDesk
+    );
+    rig.began(BackgroundPicture::WarmDesk);
     rig.finish();
 }
 
 /// A window lower than the product allows (its least height is
 /// [`tokens::WINDOW_HEIGHT`]). The preview and the bars above the grid take
 /// 310.25 points at any height, so this leaves the grid about 100: one
-/// whole row of pictures and part of the next. It stands in for more
-/// pictures than the picker holds, which is sound because the grid's
-/// layout depends only on the height left under the preview.
+/// whole row of pictures in view and part of the next, so the grid's six
+/// rows overflow it by five. It stands in for a grid much taller than its
+/// room, which is sound because the grid's layout depends only on the
+/// height left under the preview.
 const PICKER_SHORT: f32 = 410.0;
 
 /// One pass of `app` with `events` in the [`PICKER_SHORT`] window.
@@ -21734,8 +21773,8 @@ fn a_tile_reached_by_scrolling_is_picked_like_any_other() {
     app.set_screen(&ctx, Screen::Picker);
     let mut tree = picker_short_pass(&ctx, &mut app, Vec::new());
     let seen = bounds(tree.of_role(Role::ListBox).expect("no grid"));
-    let studio = app.strings.label("picker-picture-studio");
-    let tile = |tree: &Tree| bounds(tree.named(&studio).expect("no tile"));
+    let underwater_window = app.strings.label("picker-picture-underwater-window");
+    let tile = |tree: &Tree| bounds(tree.named(&underwater_window).expect("no tile"));
     assert!(
         tile(&tree).top() >= PICKER_SHORT,
         "premise: {:?}",
@@ -21755,8 +21794,11 @@ fn a_tile_reached_by_scrolling_is_picked_like_any_other() {
     for events in picker_short_click(tile(&tree).center()) {
         picker_short_pass(&ctx, &mut app, events);
     }
-    assert_eq!(app.saved.user.background_picture, BackgroundPicture::Studio);
-    rig.began(BackgroundPicture::Studio);
+    assert_eq!(
+        app.saved.user.background_picture,
+        BackgroundPicture::UnderwaterWindow
+    );
+    rig.began(BackgroundPicture::UnderwaterWindow);
     rig.finish();
 }
 
@@ -21788,10 +21830,14 @@ fn tile_in_view(app: &App, tree: &Tree, picture: BackgroundPicture) -> bool {
 /// first drawn pass.
 #[test]
 fn the_chosen_tile_is_in_view_when_the_picker_opens() {
-    let (ctx, mut app) = short_with(BackgroundPicture::Studio);
+    let (ctx, mut app) = short_with(BackgroundPicture::UnderwaterWindow);
     app.set_screen(&ctx, Screen::Picker);
     let tree = picker_short_pass(&ctx, &mut app, Vec::new());
-    assert!(tile_in_view(&app, &tree, BackgroundPicture::Studio));
+    assert!(tile_in_view(
+        &app,
+        &tree,
+        BackgroundPicture::UnderwaterWindow
+    ));
 }
 
 /// The bounds of the tile of `picture` in `tree`.
@@ -21809,14 +21855,14 @@ fn showing_the_window_again_on_the_picker_keeps_the_grids_position() {
     let (ctx, mut app) = short_with(START);
     app.set_screen(&ctx, Screen::Picker);
     let tree = picker_short_pass(&ctx, &mut app, Vec::new());
-    let opened = tile_bounds(&app, &tree, BackgroundPicture::Studio);
+    let opened = tile_bounds(&app, &tree, BackgroundPicture::UnderwaterWindow);
     let over = bounds(tree.of_role(Role::ListBox).expect("no grid")).center();
     picker_short_pass(&ctx, &mut app, wheel_at(over, -40.0));
     for _ in 0..10 {
         picker_short_pass(&ctx, &mut app, Vec::new());
     }
     let tree = picker_short_pass(&ctx, &mut app, Vec::new());
-    let wheeled = tile_bounds(&app, &tree, BackgroundPicture::Studio);
+    let wheeled = tile_bounds(&app, &tree, BackgroundPicture::UnderwaterWindow);
     assert!(
         wheeled.top() < opened.top(),
         "premise: {opened:?} {wheeled:?}"
@@ -21825,20 +21871,27 @@ fn showing_the_window_again_on_the_picker_keeps_the_grids_position() {
     picker_short_pass(&ctx, &mut app, Vec::new());
     app.show_window(&ctx);
     let tree = picker_short_pass(&ctx, &mut app, Vec::new());
-    assert_eq!(tile_bounds(&app, &tree, BackgroundPicture::Studio), wheeled);
+    assert_eq!(
+        tile_bounds(&app, &tree, BackgroundPicture::UnderwaterWindow),
+        wheeled
+    );
 }
 
 /// The picker opened while the window is hidden: the passes that draw
 /// nothing leave the opening to the first pass that draws the picker.
 #[test]
 fn an_opening_asked_while_the_window_is_hidden_shows_the_chosen_tile_when_it_is_shown() {
-    let (ctx, mut app) = short_with(BackgroundPicture::Studio);
+    let (ctx, mut app) = short_with(BackgroundPicture::UnderwaterWindow);
     app.hide(&ctx);
     app.set_screen(&ctx, Screen::Picker);
     picker_short_pass(&ctx, &mut app, Vec::new());
     app.show_window(&ctx);
     let tree = picker_short_pass(&ctx, &mut app, Vec::new());
-    assert!(tile_in_view(&app, &tree, BackgroundPicture::Studio));
+    assert!(tile_in_view(
+        &app,
+        &tree,
+        BackgroundPicture::UnderwaterWindow
+    ));
 }
 
 /// The strip's 다시 시도 on the picker, clicked by an assistive client,
@@ -21960,11 +22013,12 @@ fn the_thumbnails_all_fill_without_input() {
         asked(&seen, Duration::ZERO),
         "no pass asked for the next one"
     );
-    for _ in 0..9 {
+    let count = BackgroundPicture::ALL.len();
+    for _ in 0..count {
         pass_of(&ctx, &mut app);
     }
     assert!(!app.thumbs.pending());
-    assert!((0..9).all(|index| app.thumbs.texture(index).is_some()));
+    assert!((0..count).all(|index| app.thumbs.texture(index).is_some()));
 }
 
 /// The node that carries `text` as its label or value, as (role, live).

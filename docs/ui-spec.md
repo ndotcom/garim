@@ -390,7 +390,7 @@ everywhere:
 - an emoji tile, a mask-shape button and a background picture have an
   orange tick badge
   (`bg-brand-solid`, white tick) on the top right corner, with a 2px white
-  edge so the badge stays readable on any photograph.
+  edge so the badge stays readable on any picture.
 
 The ring is kept for keyboard focus only (section 8), so focus and
 selection never look alike.
@@ -1000,10 +1000,10 @@ main screen and brings a visible or minimised one forward.
 A screen in the same window, like Settings: back arrow and the title
 "배경 이미지", the live preview on top, and under it a four-column grid.
 
-- Eleven default images ship with Garim (`assets/backgrounds/`): five CC0
-  photographs (거실, 서재, 라운지, 바다, 호수), then six drawn scenes (거실,
-  서재, 카페, 언덕, 하늘, 스튜디오). Then the user's own images, then a
-  "내 사진" tile that opens the system file dialog.
+- 24 default pictures ship with Garim (`assets/backgrounds/`, ADR-0031):
+  generated images, in the order of the table below, two of a kind side
+  by side; the first, 따뜻한 거실, is the first default. Then the user's
+  own images, then a "내 사진" tile that opens the system file dialog.
 - Choosing a tile applies it at once and the preview shows it; there is no
   confirm button. The back arrow returns to the main window.
 - The selected tile has the orange tick badge on its top right corner
@@ -1024,6 +1024,39 @@ A screen in the same window, like Settings: back arrow and the title
   the preview and take no height). Nothing keeps a part of a row in
   view: the window can be made taller, and a reopening with the chosen
   picture below the first view puts its row at the area's lower edge.
+
+The default pictures, in order. The names are drafts for the
+maintainer's wording pass; they are read by screen readers only, since
+no caption is drawn. No stem or name calls a picture a photograph (사진)
+or drawn, and the licence screen says that the pictures are generated
+(ADR-0031). A stored name that is no longer a default reads the first.
+
+| # | Stem | ko | en |
+| --- | --- | --- | --- |
+| 1 | `warm-living` | 따뜻한 거실 | Warm living room |
+| 2 | `cool-living` | 시원한 거실 | Cool living room |
+| 3 | `warm-desk` | 따뜻한 서재 | Warm study |
+| 4 | `blue-desk` | 파란 서재 | Blue study |
+| 5 | `warm-cafe` | 따뜻한 카페 | Warm café |
+| 6 | `arch-cafe` | 아치 벽 카페 | Café with an arch |
+| 7 | `forest-window` | 숲이 보이는 창 | Window onto a forest |
+| 8 | `misty-lake` | 안개 낀 호수 | Misty lake |
+| 9 | `hanok-day` | 낮의 한옥 | Hanok room by day |
+| 10 | `hanok-dusk` | 해 질 녘 한옥 | Hanok room at dusk |
+| 11 | `cream-wall` | 크림색 벽 | Cream wall |
+| 12 | `green-wall` | 초록 벽 | Green wall |
+| 13 | `blush-room` | 연분홍 방 | Blush room |
+| 14 | `lilac-lake` | 연보라 호수 | Lilac lake |
+| 15 | `flat-coral` | 산호색 방 | Coral room |
+| 16 | `flat-blue` | 하늘색 방 | Sky-blue room |
+| 17 | `night-amber` | 밤의 도시, 주황 불빛 | City at night, amber lights |
+| 18 | `night-violet` | 밤의 도시, 보라 불빛 | City at night, violet lights |
+| 19 | `pastel-glow` | 파스텔 빛 | Pastel glow |
+| 20 | `layered-waves` | 겹겹 물결 무늬 | Layered-wave pattern |
+| 21 | `low-poly-room` | 로우폴리 방 | Low-poly room |
+| 22 | `pixel-room` | 픽셀 방 | Pixel room |
+| 23 | `space-window` | 우주선 창 | Spaceship window |
+| 24 | `underwater-window` | 바닷속 창 | Underwater window |
 
 The picker as first built (ADR-0028; entered by the coordinator on
 2026-12-12 from the UI lane's closed design; every string a draft for
@@ -1057,31 +1090,26 @@ this is what the product does until the later slices:
   camera's demand (Settings, its info screens and Help end it as before); any setup
   step sends the window to the main screen; the Settings shortcut is not
   offered on it.
-- The grid: NINE default pictures for now, in four columns: the
-  photographs 거실, 바다 and 호수, then the six drawn scenes (two
-  photographs, 서재 and 라운지, are held out until the maintainer has
-  decided on the legible text each shows; ADR-0028, correction 12). No
-  own images and no "내 사진" tile yet.
+- The grid: the 24 default pictures of the table above, in four columns,
+  scrolling under the fixed preview as the list above says. No own
+  images and no "내 사진" tile yet.
 - Keys: the grid is one tab stop. The arrow keys move a cursor by one
   tile or one row, Page Up and Page Down by the rows in view, Home and
-  End go to the first and the last picture, nothing wraps (the nine
-  pictures are three rows, so at the default size nothing scrolls yet
-  and no scroll bar shows: the scrolling is seen through these keys
-  only, until there are more pictures);
+  End go to the first and the last picture, nothing wraps (24
+  pictures are six rows: at the default window four whole rows and
+  about two thirds of the fifth are in view; the sixth is out of view);
   Enter, Space or a click applies the tile under the cursor at once.
   Arrows alone choose nothing: a choice changes what others see, and the
   WAI-ARIA practice is that selection does not follow focus when a
   selection has a cost (GNOME's wallpaper chooser applies on activation
   too). For assistive technology it is a list box: the cursor is its
   active descendant and the applied tile is the selected one.
-- Accessible names: 거실 사진 / Living room photo, 바다 / Sea, 호수 /
-  Lake, 거실 그림 / Living room drawing, 서재 / Study, 카페 / Café, 언덕
-  / Hills, 하늘 / Sky, 스튜디오 / Studio (the two 거실 need names that
-  differ).
+- Accessible names: those of the table above, in both languages.
 - A chosen picture shows in the preview within about one frame's time;
   the old one stands meanwhile (the decode and the fit run off the
   loop). Thumbnails appear over about a third of a second at the first
-  opening.
+  opening with nine pictures; not measured with 24 (one thumbnail is
+  made per pass, so it takes 24 passes where it took nine).
 - Choosing another picture while one is in use rebuilds the cover like
   any change of settings and so drops every kept frame: under "the last
   covered frame held still" the output falls to the solid cover until a
@@ -1099,7 +1127,13 @@ one frame after it starts (a running loop never does); a pick that fails
 in any way (the decode, the fit, a worker that cannot start or panics)
 puts the choice back to the picture in use with one warning and is not
 tried again by itself; what a screen reader says as the cursor moves has
-not been verified by an agent.
+not been verified by an agent. The grid shows that it scrolls as the
+window's other scrolling screens do (Settings, Help, the information
+screens): by the scroll bar, which is drawn only while the pointer is
+over the grid and not on a key's scroll, and by whatever part of a row
+the grid's height happens to cut; no rule keeps a cut row in view, and
+a keyboard user learns of more rows by moving into them (the cursor's
+tile is brought into view).
 
 ## 5. Tray menu (native, all platforms)
 
@@ -1463,8 +1497,9 @@ the macOS bundle's line. 문제 진단 is not in 0.1.0.
    line. Then a link row, GPL 전문 보기, which opens the fifth screen
    below. Then, under the heading 가림에 들어 있는 것, one entry per
    bundled part: its name, its licence (an identifier, or for a few a
-   short translated line that says more, such as "CC0 1.0, as published
-   on Wikimedia Commons") and, where its licence file gives one, its
+   short translated line that says more, such as "Generated with OpenAI
+   image generation; GPL-3.0-or-later, to the extent they are subject to
+   copyright") and, where its licence file gives one, its
    copyright line; there is no sentence on what a part is for (the
    maintainer, 2026-12-15: "그냥 라이선스만 넣어 용도까지는 과한
    내용같아"). YuNet's copyright line is shown without the e-mail address

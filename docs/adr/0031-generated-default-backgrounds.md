@@ -1,11 +1,14 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-12-20
 decision-makers: maintainer
 relates-to: ADR-0001 (licence), ADR-0028 (the background effect), `.claude/rules/licensing.md` ("Generated images")
 ---
 
 # The default backgrounds are 24 generated pictures, bundled under the rule for generated images
+
+> **Accepted on 2026-12-20, on the maintainer's statement in the pull
+> request that adds the pictures and on `license-auditor`'s review.**
 
 ## Context and Problem Statement
 
@@ -77,9 +80,9 @@ under `assets/backgrounds/`: the licence is the project's `LICENSE`;
 
 - **`assets/backgrounds/SOURCES.md`** says: generated on 2026-12-20
   with OpenAI's image generation through Codex's built-in image tool
-  (codex-cli 0.160.0, as the sessions record), on the maintainer's
-  personal account (maintainer, 2026-12-20), so OpenAI's Terms of Use
-  apply; the originals' C2PA manifests name the
+  (codex-cli 0.160.0, as the sessions record), signed in with the
+  maintainer's personal ChatGPT Pro plan (maintainer, 2026-12-20), so
+  OpenAI's Terms of Use apply; the originals' C2PA manifests name the
   software agent "ChatGPT", version "gpt-image", digital source type
   "trainedAlgorithmicMedia"; no person changed the pictures: they were
   scaled, cropped by one pixel row and encoded; the prompts were written by an AI coding
@@ -132,9 +135,11 @@ Services Agreement applies instead; its clause on output is the
 same); this ADR is marked accepted in that pull request. In the
 change: tests that every compiled default has a `SOURCES.md` row with
 its SHA-256 and every row is a compiled default, and that no stem or
-name says photo or drawn; every sentence in the tree that calls the
-defaults photographs or drawings changed (listed in the plan), among them `CLAUDE.md`'s layout line for
-`assets/backgrounds/` and `assets/backgrounds/README.md`.
+name says photo or drawn; every sentence that describes the present
+defaults changed, among them `CLAUDE.md`'s layout line for
+`assets/backgrounds/` and `assets/backgrounds/README.md`; records of
+earlier decisions (ADRs, the roadmap's past entries, research notes)
+are kept as written.
 
 ## Pros and Cons of the Options
 
@@ -179,8 +184,7 @@ Perlmutter (D.C. Cir. 2025-03-18; certiorari denied 2026-03-02):
 copyright requires a human author; the court did not decide whether a
 person who prompts or runs the machine is one. The
 Korea Copyright Commission's guide on generative AI (December 2023)
-says the same of output without human creative contribution. Of the
-22 pictures run through Garim's pipeline as still clips (the other two
-being the regenerated ones, run before the commit), one (the pixel-art
-room) draws a detection. A background is composed after detection, so
+says the same of output without human creative contribution. All 24
+pictures were run through Garim's pipeline as still clips; one (the
+pixel-style room, `pixel-room`) draws a detection. A background is composed after detection, so
 nothing follows from it. Wording to be reviewed by the maintainer.

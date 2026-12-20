@@ -91,20 +91,50 @@ picker-title = Background image
 # draft (picker): not yet confirmed by the maintainer
 picker-grid = Choose a background image
 # draft (picker): not yet confirmed by the maintainer
-picker-picture-living-room = Living room photo
+picker-picture-warm-living = Warm living room
 # draft (picker): not yet confirmed by the maintainer
-picker-picture-sea = Sea
+picker-picture-cool-living = Cool living room
 # draft (picker): not yet confirmed by the maintainer
-picker-picture-lake = Lake
+picker-picture-warm-desk = Warm study
 # draft (picker): not yet confirmed by the maintainer
-picker-picture-living = Living room drawing
+picker-picture-blue-desk = Blue study
 # draft (picker): not yet confirmed by the maintainer
-picker-picture-study = Study
+picker-picture-warm-cafe = Warm café
 # draft (picker): not yet confirmed by the maintainer
-picker-picture-cafe = Café
+picker-picture-arch-cafe = Café with an arch
 # draft (picker): not yet confirmed by the maintainer
-picker-picture-hills = Hills
+picker-picture-forest-window = Window onto a forest
 # draft (picker): not yet confirmed by the maintainer
-picker-picture-sky = Sky
+picker-picture-misty-lake = Misty lake
 # draft (picker): not yet confirmed by the maintainer
-picker-picture-studio = Studio
+picker-picture-hanok-day = Hanok room by day
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-hanok-dusk = Hanok room at dusk
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-cream-wall = Cream wall
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-green-wall = Green wall
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-blush-room = Blush room
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-lilac-lake = Lilac lake
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-flat-coral = Coral room
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-flat-blue = Sky-blue room
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-night-amber = City at night, amber lights
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-night-violet = City at night, violet lights
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-pastel-glow = Pastel glow
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-layered-waves = Layered-wave pattern
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-low-poly-room = Low-poly room
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-pixel-room = Pixel room
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-space-window = Spaceship window
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-underwater-window = Underwater window

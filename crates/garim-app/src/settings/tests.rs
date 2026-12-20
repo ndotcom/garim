@@ -83,7 +83,7 @@ fn all_changed() -> UserSettings {
         face_lost: FaceLost::Cover,
         margin: CoverMargin::VeryGenerous,
         background: BackgroundEffect::Blur,
-        background_picture: BackgroundPicture::Studio,
+        background_picture: BackgroundPicture::UnderwaterWindow,
         language: LanguageChoice::Ko,
         auto_update: AutoUpdate::Off,
         mask_shape: MaskKind::ThreePanel,
@@ -161,7 +161,7 @@ fn a_stored_whole_face_reads_as_mosaic_with_one_warning() {
         scratch.file(),
         "style = \"whole-face\"\ncolour = \"blue\"\nmosaic = \"coarse\"\n\
          emoji = \"panda\"\nface-lost = \"cover\"\n\
-         margin = \"very-generous\"\nbackground = \"blur\"\nbackground-picture = \"studio\"\n\
+         margin = \"very-generous\"\nbackground = \"blur\"\nbackground-picture = \"underwater-window\"\n\
          language = \"ko\"\nauto-update = \"off\"\nmask-shape = \"second\"\n",
     )
     .unwrap();
@@ -244,7 +244,10 @@ fn unknown_keys_survive_a_save() {
     assert_eq!(table["section"]["x"].as_integer(), Some(1));
     assert_eq!(table["style"].as_str(), Some("emoji"));
     assert_eq!(table["language"].as_str(), Some("ko"));
-    assert_eq!(table["background-picture"].as_str(), Some("studio"));
+    assert_eq!(
+        table["background-picture"].as_str(),
+        Some("underwater-window")
+    );
     assert_eq!(load(&scratch.file()), all_changed());
 }
 
@@ -331,15 +334,30 @@ fn variant_counts() -> [(usize, usize); 13] {
         BackgroundEffect::None | BackgroundEffect::Blur | BackgroundEffect::Picture => 3,
     };
     let picture = |it: BackgroundPicture| match it {
-        BackgroundPicture::LivingRoom
-        | BackgroundPicture::Sea
-        | BackgroundPicture::Lake
-        | BackgroundPicture::Living
-        | BackgroundPicture::Study
-        | BackgroundPicture::Cafe
-        | BackgroundPicture::Hills
-        | BackgroundPicture::Sky
-        | BackgroundPicture::Studio => 9,
+        BackgroundPicture::WarmLiving
+        | BackgroundPicture::CoolLiving
+        | BackgroundPicture::WarmDesk
+        | BackgroundPicture::BlueDesk
+        | BackgroundPicture::WarmCafe
+        | BackgroundPicture::ArchCafe
+        | BackgroundPicture::ForestWindow
+        | BackgroundPicture::MistyLake
+        | BackgroundPicture::HanokDay
+        | BackgroundPicture::HanokDusk
+        | BackgroundPicture::CreamWall
+        | BackgroundPicture::GreenWall
+        | BackgroundPicture::BlushRoom
+        | BackgroundPicture::LilacLake
+        | BackgroundPicture::FlatCoral
+        | BackgroundPicture::FlatBlue
+        | BackgroundPicture::NightAmber
+        | BackgroundPicture::NightViolet
+        | BackgroundPicture::PastelGlow
+        | BackgroundPicture::LayeredWaves
+        | BackgroundPicture::LowPolyRoom
+        | BackgroundPicture::PixelRoom
+        | BackgroundPicture::SpaceWindow
+        | BackgroundPicture::UnderwaterWindow => 24,
     };
     let language = |it: LanguageChoice| match it {
         LanguageChoice::System | LanguageChoice::En | LanguageChoice::Ko => 3,
@@ -460,7 +478,7 @@ fn every_value_round_trips() {
         assert_eq!(settings_from(&text_form(&settings)), settings);
     }
     // And every value of every key through the file itself; the background
-    // picture takes six of its nine here, and all nine in
+    // picture takes six of its values here, and every one in
     // `every_background_picture_round_trips`.
     let scratch = Scratch::new("round-trip");
     for step in 0..6 {
@@ -551,15 +569,30 @@ fn file_names_match_the_module_doc() {
         ("background", "blur"),
         ("background", "image"),
         ("background", "none"),
-        ("background-picture", "cafe"),
-        ("background-picture", "hills"),
-        ("background-picture", "lake"),
-        ("background-picture", "living"),
-        ("background-picture", "living-room"),
-        ("background-picture", "sea"),
-        ("background-picture", "sky"),
-        ("background-picture", "studio"),
-        ("background-picture", "study"),
+        ("background-picture", "arch-cafe"),
+        ("background-picture", "blue-desk"),
+        ("background-picture", "blush-room"),
+        ("background-picture", "cool-living"),
+        ("background-picture", "cream-wall"),
+        ("background-picture", "flat-blue"),
+        ("background-picture", "flat-coral"),
+        ("background-picture", "forest-window"),
+        ("background-picture", "green-wall"),
+        ("background-picture", "hanok-day"),
+        ("background-picture", "hanok-dusk"),
+        ("background-picture", "layered-waves"),
+        ("background-picture", "lilac-lake"),
+        ("background-picture", "low-poly-room"),
+        ("background-picture", "misty-lake"),
+        ("background-picture", "night-amber"),
+        ("background-picture", "night-violet"),
+        ("background-picture", "pastel-glow"),
+        ("background-picture", "pixel-room"),
+        ("background-picture", "space-window"),
+        ("background-picture", "underwater-window"),
+        ("background-picture", "warm-cafe"),
+        ("background-picture", "warm-desk"),
+        ("background-picture", "warm-living"),
         ("colour", "beige"),
         ("colour", "black"),
         ("colour", "blue"),
@@ -767,7 +800,7 @@ fn the_white_swatch_is_the_masks_white() {
 fn the_cover_option_always_asks_for_the_solid_fill() {
     for style in ALL_STYLES {
         for background in ALL_BACKGROUNDS {
-            for ready in [None, Some(BackgroundPicture::Sea.id())] {
+            for ready in [None, Some(BackgroundPicture::CoolLiving.id())] {
                 let settings = UserSettings {
                     style,
                     background,
@@ -827,7 +860,7 @@ fn pipeline_settings_follow_the_user_settings() {
 /// leaves the settings equal.
 #[test]
 fn pipeline_names_the_picture_only_while_one_is_in_use() {
-    let ready = Some(BackgroundPicture::Sea.id());
+    let ready = Some(BackgroundPicture::CoolLiving.id());
     let effects = [
         BackgroundEffect::None,
         BackgroundEffect::Blur,
@@ -838,7 +871,7 @@ fn pipeline_names_the_picture_only_while_one_is_in_use() {
             let settings = UserSettings {
                 background,
                 face_lost,
-                background_picture: BackgroundPicture::Cafe,
+                background_picture: BackgroundPicture::WarmCafe,
                 ..UserSettings::default()
             };
             let in_use = background == BackgroundEffect::Picture;
@@ -855,7 +888,7 @@ fn pipeline_names_the_picture_only_while_one_is_in_use() {
                 "{case}"
             );
             let other = UserSettings {
-                background_picture: BackgroundPicture::Hills,
+                background_picture: BackgroundPicture::ForestWindow,
                 ..settings
             };
             assert!(
@@ -874,17 +907,17 @@ fn pipeline_true_names_the_chosen_picture() {
     let settings = UserSettings {
         background: BackgroundEffect::Picture,
         face_lost: FaceLost::Cover,
-        background_picture: BackgroundPicture::Lake,
+        background_picture: BackgroundPicture::WarmDesk,
         ..UserSettings::default()
     };
     assert_eq!(
         settings.pipeline(true),
-        settings.pipeline_with(Some(BackgroundPicture::Lake.id()), None)
+        settings.pipeline_with(Some(BackgroundPicture::WarmDesk.id()), None)
     );
     assert_eq!(settings.pipeline(false), settings.pipeline_with(None, None));
     assert_eq!(
         settings.pipeline(true).render.picture,
-        Some(BackgroundPicture::Lake.id())
+        Some(BackgroundPicture::WarmDesk.id())
     );
     assert_eq!(settings.pipeline(false).render.picture, None);
     for picture in [true, false] {
@@ -1303,18 +1336,41 @@ fn a_file_without_the_background_picture_reads_the_first_default() {
     let scratch = Scratch::new("background-picture-missing");
     fs::write(scratch.file(), "margin = \"snug\"\n").unwrap();
     let (settings, warnings) = warnings_during(|| load(&scratch.file()));
-    assert_eq!(settings.background_picture, BackgroundPicture::LivingRoom);
+    assert_eq!(settings.background_picture, BackgroundPicture::WarmLiving);
     assert_eq!(settings.margin, CoverMargin::Snug);
     assert!(warnings.is_empty(), "{warnings:?}");
 }
 
-/// `bookshelf` and `lounge` are photos in `assets/backgrounds/photos/`
-/// that are not compiled in, so a file naming one reads as the first
-/// default.
+/// The names of default backgrounds an earlier build had: nine a settings
+/// file can hold, and `bookshelf` and `lounge`, which were never compiled
+/// in. No default may take one again (ADR-0031: an old name maps to no
+/// picture).
+const REMOVED_BACKGROUND_NAMES: [&str; 11] = [
+    "living-room",
+    "sea",
+    "lake",
+    "living",
+    "study",
+    "cafe",
+    "hills",
+    "sky",
+    "studio",
+    "bookshelf",
+    "lounge",
+];
+
+/// A file naming a removed default, or holding a name no build had or a
+/// value that is not a string, reads as the first default with one
+/// warning that does not repeat the stored value.
 #[test]
-fn an_unknown_background_picture_reads_the_first_default_with_one_warning() {
+fn a_removed_default_backgrounds_name_reads_the_first_default_with_one_warning() {
     let scratch = Scratch::new("background-picture-unknown");
-    for value in ["\"bookshelf\"", "\"lounge\"", "\"green\"", "3"] {
+    let removed = REMOVED_BACKGROUND_NAMES.map(|name| (format!("\"{name}\""), Some(name)));
+    let others = [
+        ("\"green\"".to_owned(), Some("green")),
+        ("3".to_owned(), None),
+    ];
+    for (value, name) in removed.into_iter().chain(others) {
         fs::write(
             scratch.file(),
             format!("background-picture = {value}\nmargin = \"snug\"\n"),
@@ -1323,7 +1379,7 @@ fn an_unknown_background_picture_reads_the_first_default_with_one_warning() {
         let (settings, warnings) = warnings_during(|| load(&scratch.file()));
         assert_eq!(
             settings.background_picture,
-            BackgroundPicture::LivingRoom,
+            BackgroundPicture::WarmLiving,
             "{value}"
         );
         assert_eq!(settings.margin, CoverMargin::Snug, "{value}");
@@ -1332,7 +1388,20 @@ fn an_unknown_background_picture_reads_the_first_default_with_one_warning() {
             warnings[0].contains("background-picture"),
             "{value}: {warnings:?}"
         );
-        assert!(!warnings[0].contains("bookshelf"), "{warnings:?}");
+        if let Some(name) = name {
+            assert!(!warnings[0].contains(name), "{warnings:?}");
+        }
+    }
+}
+
+#[test]
+fn no_default_background_reuses_a_removed_name() {
+    for picture in BackgroundPicture::ALL {
+        assert!(
+            !REMOVED_BACKGROUND_NAMES.contains(&picture.name()),
+            "{}",
+            picture.name()
+        );
     }
 }
 
@@ -1426,7 +1495,7 @@ fn the_pipeline_gets_the_stored_mask_shape() {
                 mask_shape,
                 ..UserSettings::default()
             };
-            for ready in [None, Some(BackgroundPicture::Sea.id())] {
+            for ready in [None, Some(BackgroundPicture::CoolLiving.id())] {
                 let render = settings.pipeline_with(ready, None).render;
                 assert_eq!(render.mask_kind, mask_shape, "{style:?} {ready:?}");
             }

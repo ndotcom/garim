@@ -71,20 +71,50 @@ picker-title = 배경 이미지
 # draft (picker): not yet confirmed by the maintainer
 picker-grid = 배경 이미지 고르기
 # draft (picker): not yet confirmed by the maintainer
-picker-picture-living-room = 거실 사진
+picker-picture-warm-living = 따뜻한 거실
 # draft (picker): not yet confirmed by the maintainer
-picker-picture-sea = 바다
+picker-picture-cool-living = 시원한 거실
 # draft (picker): not yet confirmed by the maintainer
-picker-picture-lake = 호수
+picker-picture-warm-desk = 따뜻한 서재
 # draft (picker): not yet confirmed by the maintainer
-picker-picture-living = 거실 그림
+picker-picture-blue-desk = 파란 서재
 # draft (picker): not yet confirmed by the maintainer
-picker-picture-study = 서재
+picker-picture-warm-cafe = 따뜻한 카페
 # draft (picker): not yet confirmed by the maintainer
-picker-picture-cafe = 카페
+picker-picture-arch-cafe = 아치 벽 카페
 # draft (picker): not yet confirmed by the maintainer
-picker-picture-hills = 언덕
+picker-picture-forest-window = 숲이 보이는 창
 # draft (picker): not yet confirmed by the maintainer
-picker-picture-sky = 하늘
+picker-picture-misty-lake = 안개 낀 호수
 # draft (picker): not yet confirmed by the maintainer
-picker-picture-studio = 스튜디오
+picker-picture-hanok-day = 낮의 한옥
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-hanok-dusk = 해 질 녘 한옥
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-cream-wall = 크림색 벽
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-green-wall = 초록 벽
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-blush-room = 연분홍 방
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-lilac-lake = 연보라 호수
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-flat-coral = 산호색 방
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-flat-blue = 하늘색 방
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-night-amber = 밤의 도시, 주황 불빛
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-night-violet = 밤의 도시, 보라 불빛
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-pastel-glow = 파스텔 빛
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-layered-waves = 겹겹 물결 무늬
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-low-poly-room = 로우폴리 방
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-pixel-room = 픽셀 방
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-space-window = 우주선 창
+# draft (picker): not yet confirmed by the maintainer
+picker-picture-underwater-window = 바닷속 창

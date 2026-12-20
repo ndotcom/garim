@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The bundled pictures of 마스크 and 이모지 (`assets/covers/`, ADR-0015)
-//! and the nine background pictures (issue #50; three photos and six drawn
-//! scenes, `assets/backgrounds/`), built into the binary, and the cover
+//! and the default background pictures (issue #50; generated pictures,
+//! `assets/backgrounds/`, ADR-0031), built into the binary, and the cover
 //! factory that shares them with every cover it builds. The covers and one
 //! background, the one [`load_with`] is given, are decoded once.
 //!
@@ -49,59 +49,118 @@ const MASK: Png = Png {
 };
 
 /// A bundled background picture: the defaults of 배경 이미지, drawn by the
-/// 이미지 background alone. The first is the
-/// one used until another is chosen. The photos are CC0
-/// (`assets/backgrounds/photos/SOURCES.md`); the drawn scenes are Garim's
-/// own (`assets/backgrounds/README.md`).
+/// 이미지 background alone. The first is the one used until another is
+/// chosen. Each is a generated picture, 1280x720 JPEG, recorded with its
+/// origin and hash in `assets/backgrounds/SOURCES.md` (ADR-0031).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BackgroundPicture {
-    /// 거실, the photo `living-room.jpg`; the first default.
+    /// 따뜻한 거실, `warm-living.jpg`; the first default.
     #[default]
-    LivingRoom,
-    /// 바다, the photo `sea.jpg`.
-    Sea,
-    /// 호수, the photo `lake.jpg`.
-    Lake,
-    /// 거실, the drawn scene `living.png`.
-    Living,
-    /// 서재, the drawn scene `study.png`.
-    Study,
-    /// 카페, the drawn scene `cafe.png`.
-    Cafe,
-    /// 언덕, the drawn scene `hills.png`.
-    Hills,
-    /// 하늘, the drawn scene `sky.png`.
-    Sky,
-    /// 스튜디오, the drawn scene `studio.png`.
-    Studio,
+    WarmLiving,
+    /// 시원한 거실, `cool-living.jpg`.
+    CoolLiving,
+    /// 따뜻한 서재, `warm-desk.jpg`.
+    WarmDesk,
+    /// 파란 서재, `blue-desk.jpg`.
+    BlueDesk,
+    /// 따뜻한 카페, `warm-cafe.jpg`.
+    WarmCafe,
+    /// 아치 벽 카페, `arch-cafe.jpg`.
+    ArchCafe,
+    /// 숲이 보이는 창, `forest-window.jpg`.
+    ForestWindow,
+    /// 안개 낀 호수, `misty-lake.jpg`.
+    MistyLake,
+    /// 낮의 한옥, `hanok-day.jpg`.
+    HanokDay,
+    /// 해 질 녘 한옥, `hanok-dusk.jpg`.
+    HanokDusk,
+    /// 크림색 벽, `cream-wall.jpg`.
+    CreamWall,
+    /// 초록 벽, `green-wall.jpg`.
+    GreenWall,
+    /// 연분홍 방, `blush-room.jpg`.
+    BlushRoom,
+    /// 연보라 호수, `lilac-lake.jpg`.
+    LilacLake,
+    /// 산호색 방, `flat-coral.jpg`.
+    FlatCoral,
+    /// 하늘색 방, `flat-blue.jpg`.
+    FlatBlue,
+    /// 밤의 도시, 주황 불빛, `night-amber.jpg`.
+    NightAmber,
+    /// 밤의 도시, 보라 불빛, `night-violet.jpg`.
+    NightViolet,
+    /// 파스텔 빛, `pastel-glow.jpg`.
+    PastelGlow,
+    /// 겹겹 물결 무늬, `layered-waves.jpg`.
+    LayeredWaves,
+    /// 로우폴리 방, `low-poly-room.jpg`.
+    LowPolyRoom,
+    /// 픽셀 방, `pixel-room.jpg`.
+    PixelRoom,
+    /// 우주선 창, `space-window.jpg`.
+    SpaceWindow,
+    /// 바닷속 창, `underwater-window.jpg`.
+    UnderwaterWindow,
 }
 
 impl BackgroundPicture {
     /// Every bundled picture, the first default first.
-    pub const ALL: [BackgroundPicture; 9] = [
-        BackgroundPicture::LivingRoom,
-        BackgroundPicture::Sea,
-        BackgroundPicture::Lake,
-        BackgroundPicture::Living,
-        BackgroundPicture::Study,
-        BackgroundPicture::Cafe,
-        BackgroundPicture::Hills,
-        BackgroundPicture::Sky,
-        BackgroundPicture::Studio,
+    pub const ALL: [BackgroundPicture; 24] = [
+        BackgroundPicture::WarmLiving,
+        BackgroundPicture::CoolLiving,
+        BackgroundPicture::WarmDesk,
+        BackgroundPicture::BlueDesk,
+        BackgroundPicture::WarmCafe,
+        BackgroundPicture::ArchCafe,
+        BackgroundPicture::ForestWindow,
+        BackgroundPicture::MistyLake,
+        BackgroundPicture::HanokDay,
+        BackgroundPicture::HanokDusk,
+        BackgroundPicture::CreamWall,
+        BackgroundPicture::GreenWall,
+        BackgroundPicture::BlushRoom,
+        BackgroundPicture::LilacLake,
+        BackgroundPicture::FlatCoral,
+        BackgroundPicture::FlatBlue,
+        BackgroundPicture::NightAmber,
+        BackgroundPicture::NightViolet,
+        BackgroundPicture::PastelGlow,
+        BackgroundPicture::LayeredWaves,
+        BackgroundPicture::LowPolyRoom,
+        BackgroundPicture::PixelRoom,
+        BackgroundPicture::SpaceWindow,
+        BackgroundPicture::UnderwaterWindow,
     ];
 
     /// The stable name the settings file and the logs use: the file's stem.
     pub const fn name(self) -> &'static str {
         match self {
-            BackgroundPicture::LivingRoom => "living-room",
-            BackgroundPicture::Sea => "sea",
-            BackgroundPicture::Lake => "lake",
-            BackgroundPicture::Living => "living",
-            BackgroundPicture::Study => "study",
-            BackgroundPicture::Cafe => "cafe",
-            BackgroundPicture::Hills => "hills",
-            BackgroundPicture::Sky => "sky",
-            BackgroundPicture::Studio => "studio",
+            BackgroundPicture::WarmLiving => "warm-living",
+            BackgroundPicture::CoolLiving => "cool-living",
+            BackgroundPicture::WarmDesk => "warm-desk",
+            BackgroundPicture::BlueDesk => "blue-desk",
+            BackgroundPicture::WarmCafe => "warm-cafe",
+            BackgroundPicture::ArchCafe => "arch-cafe",
+            BackgroundPicture::ForestWindow => "forest-window",
+            BackgroundPicture::MistyLake => "misty-lake",
+            BackgroundPicture::HanokDay => "hanok-day",
+            BackgroundPicture::HanokDusk => "hanok-dusk",
+            BackgroundPicture::CreamWall => "cream-wall",
+            BackgroundPicture::GreenWall => "green-wall",
+            BackgroundPicture::BlushRoom => "blush-room",
+            BackgroundPicture::LilacLake => "lilac-lake",
+            BackgroundPicture::FlatCoral => "flat-coral",
+            BackgroundPicture::FlatBlue => "flat-blue",
+            BackgroundPicture::NightAmber => "night-amber",
+            BackgroundPicture::NightViolet => "night-violet",
+            BackgroundPicture::PastelGlow => "pastel-glow",
+            BackgroundPicture::LayeredWaves => "layered-waves",
+            BackgroundPicture::LowPolyRoom => "low-poly-room",
+            BackgroundPicture::PixelRoom => "pixel-room",
+            BackgroundPicture::SpaceWindow => "space-window",
+            BackgroundPicture::UnderwaterWindow => "underwater-window",
         }
     }
 
@@ -109,7 +168,8 @@ impl BackgroundPicture {
     /// place in [`BackgroundPicture::ALL`], from 1.
     pub fn id(self) -> NonZeroU8 {
         let place = Self::ALL.iter().take_while(|&&it| it != self).count();
-        // `ALL` holds nine pictures, so the place fits a `u8`.
+        // `ALL` holds far fewer pictures than a `u8` counts, so the place
+        // fits.
         NonZeroU8::MIN.saturating_add(u8::try_from(place).unwrap_or(u8::MAX))
     }
 
@@ -120,33 +180,70 @@ impl BackgroundPicture {
     }
 }
 
-/// A background picture's compiled-in bytes, by their format.
-#[derive(Clone, Copy)]
-pub(crate) enum Encoded {
-    Jpeg(&'static [u8]),
-    Png(&'static [u8]),
-}
-
-/// The bytes of `picture`. Exhaustive, so a new picture does not compile
-/// until it has a file.
-pub(crate) fn encoded(picture: BackgroundPicture) -> Encoded {
-    use Encoded::{Jpeg, Png};
+/// The JPEG bytes of `picture`. Exhaustive, so a new picture does not
+/// compile until it has a file.
+pub(crate) fn encoded(picture: BackgroundPicture) -> &'static [u8] {
     match picture {
-        BackgroundPicture::LivingRoom => Jpeg(include_bytes!(
-            "../../../assets/backgrounds/photos/living-room.jpg"
-        )),
-        BackgroundPicture::Sea => {
-            Jpeg(include_bytes!("../../../assets/backgrounds/photos/sea.jpg"))
+        BackgroundPicture::WarmLiving => {
+            include_bytes!("../../../assets/backgrounds/warm-living.jpg")
         }
-        BackgroundPicture::Lake => Jpeg(include_bytes!(
-            "../../../assets/backgrounds/photos/lake.jpg"
-        )),
-        BackgroundPicture::Living => Png(include_bytes!("../../../assets/backgrounds/living.png")),
-        BackgroundPicture::Study => Png(include_bytes!("../../../assets/backgrounds/study.png")),
-        BackgroundPicture::Cafe => Png(include_bytes!("../../../assets/backgrounds/cafe.png")),
-        BackgroundPicture::Hills => Png(include_bytes!("../../../assets/backgrounds/hills.png")),
-        BackgroundPicture::Sky => Png(include_bytes!("../../../assets/backgrounds/sky.png")),
-        BackgroundPicture::Studio => Png(include_bytes!("../../../assets/backgrounds/studio.png")),
+        BackgroundPicture::CoolLiving => {
+            include_bytes!("../../../assets/backgrounds/cool-living.jpg")
+        }
+        BackgroundPicture::WarmDesk => include_bytes!("../../../assets/backgrounds/warm-desk.jpg"),
+        BackgroundPicture::BlueDesk => include_bytes!("../../../assets/backgrounds/blue-desk.jpg"),
+        BackgroundPicture::WarmCafe => include_bytes!("../../../assets/backgrounds/warm-cafe.jpg"),
+        BackgroundPicture::ArchCafe => include_bytes!("../../../assets/backgrounds/arch-cafe.jpg"),
+        BackgroundPicture::ForestWindow => {
+            include_bytes!("../../../assets/backgrounds/forest-window.jpg")
+        }
+        BackgroundPicture::MistyLake => {
+            include_bytes!("../../../assets/backgrounds/misty-lake.jpg")
+        }
+        BackgroundPicture::HanokDay => include_bytes!("../../../assets/backgrounds/hanok-day.jpg"),
+        BackgroundPicture::HanokDusk => {
+            include_bytes!("../../../assets/backgrounds/hanok-dusk.jpg")
+        }
+        BackgroundPicture::CreamWall => {
+            include_bytes!("../../../assets/backgrounds/cream-wall.jpg")
+        }
+        BackgroundPicture::GreenWall => {
+            include_bytes!("../../../assets/backgrounds/green-wall.jpg")
+        }
+        BackgroundPicture::BlushRoom => {
+            include_bytes!("../../../assets/backgrounds/blush-room.jpg")
+        }
+        BackgroundPicture::LilacLake => {
+            include_bytes!("../../../assets/backgrounds/lilac-lake.jpg")
+        }
+        BackgroundPicture::FlatCoral => {
+            include_bytes!("../../../assets/backgrounds/flat-coral.jpg")
+        }
+        BackgroundPicture::FlatBlue => include_bytes!("../../../assets/backgrounds/flat-blue.jpg"),
+        BackgroundPicture::NightAmber => {
+            include_bytes!("../../../assets/backgrounds/night-amber.jpg")
+        }
+        BackgroundPicture::NightViolet => {
+            include_bytes!("../../../assets/backgrounds/night-violet.jpg")
+        }
+        BackgroundPicture::PastelGlow => {
+            include_bytes!("../../../assets/backgrounds/pastel-glow.jpg")
+        }
+        BackgroundPicture::LayeredWaves => {
+            include_bytes!("../../../assets/backgrounds/layered-waves.jpg")
+        }
+        BackgroundPicture::LowPolyRoom => {
+            include_bytes!("../../../assets/backgrounds/low-poly-room.jpg")
+        }
+        BackgroundPicture::PixelRoom => {
+            include_bytes!("../../../assets/backgrounds/pixel-room.jpg")
+        }
+        BackgroundPicture::SpaceWindow => {
+            include_bytes!("../../../assets/backgrounds/space-window.jpg")
+        }
+        BackgroundPicture::UnderwaterWindow => {
+            include_bytes!("../../../assets/backgrounds/underwater-window.jpg")
+        }
     }
 }
 
@@ -549,7 +646,7 @@ impl OwnCovers {
     }
 }
 
-/// [`load_with`] the first default, [`BackgroundPicture::LivingRoom`],
+/// [`load_with`] the first default, [`BackgroundPicture::WarmLiving`],
 /// and no stored own picture (so no test or example reads the
 /// developer's own copy).
 pub fn load() -> Result<BundledArtwork, StageError> {
@@ -557,14 +654,14 @@ pub fn load() -> Result<BundledArtwork, StageError> {
 }
 
 /// Decodes the bundled mask, six emoji and `picture`, the background (one
-/// of the nine compiled in; the others are not decoded). Call it once per
-/// process and hand the result to [`cover_factory`]. Decoding the mask and
-/// emoji allocates about 7 MB and took 5 to 6 ms in a release build on an
-/// Apple M-series laptop (2026-12-01); an unoptimised build took about
-/// 0.4 s. A photo (1920x1080) adds 8.3 MB, a drawn scene (1280x720)
-/// 3.7 MB, held for the process. The whole call, covers included, took 21
-/// to 26 ms with a photo and 6 ms with the drawn scene `studio` in a release
-/// build on an Apple M1 (2026-12-12, one run each).
+/// of the defaults compiled in; the others are not decoded). Call it once
+/// per process and hand the result to [`cover_factory`]. Decoding the mask
+/// and emoji allocates about 7 MB and took 5 to 6 ms in a release build on
+/// an Apple M-series laptop (2026-12-01); an unoptimised build took about
+/// 0.4 s. A default background (1280x720) adds 3.7 MB, held for the
+/// process. The whole call, covers included, took 8.5 to 17.7 ms with a
+/// default in a release build on an Apple M1 (2026-12-20, two runs each
+/// for `warm-living` and `underwater-window`).
 ///
 /// Fails with stage `Render`, `Fatal`, when a mask or emoji picture does
 /// not decode or is not a square [`Artwork::new`] accepts, after logging
@@ -608,7 +705,9 @@ pub type Decoded = (CoverPicture, Option<(FrameSize, FittedPicture)>);
 /// Decodes `picture` and, when `size` is given (the size the last loop
 /// started at, [`Backgrounds::size`]), fits it to that size, ready for
 /// [`Backgrounds::install`]. Run off the window's and the loop's threads: a
-/// photograph's decode took 21 to 26 ms in a release build on an Apple M1.
+/// default's decode alone took 3.9 to 4.8 ms in a release build on an
+/// Apple M1 (2026-12-20, one run each for `warm-living` and
+/// `underwater-window`).
 /// Fails as [`PickFailed`] says; a failed decode has logged one warning
 /// naming the picture.
 pub fn decode_for_pick(
@@ -638,21 +737,11 @@ fn background(picture: BackgroundPicture) -> Option<CoverPicture> {
     decoded
 }
 
-/// `encoded` as its width, height and BGRA pixels, or `None` after one
-/// warning naming the picture `name` (the decoders' own text is not
-/// logged). The window's thumbnails decode with it, as the covers do.
-pub(crate) fn bgra_pixels(name: &'static str, encoded: Encoded) -> Option<(u32, u32, Vec<u8>)> {
-    match encoded {
-        Encoded::Jpeg(bytes) => jpeg_pixels(name, bytes),
-        Encoded::Png(bytes) => png_pixels(name, bytes),
-    }
-}
-
 /// `bytes`, a JPEG, as its width, height and BGRA pixels, or `None` after
 /// one warning naming the picture `name`. The bytes are compiled in, so a
 /// failure is a build fault the tests catch; the decoder's text is not
-/// logged.
-fn jpeg_pixels(name: &'static str, bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+/// logged. The window's thumbnails decode with it, as the covers do.
+pub(crate) fn bgra_pixels(name: &'static str, bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     // Strict: a file cut short fails instead of decoding grey rows.
     let options = DecoderOptions::default()
         .jpeg_set_out_colorspace(ColorSpace::BGRA)
@@ -673,25 +762,6 @@ fn jpeg_pixels(name: &'static str, bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> 
         );
     }
     decoded
-}
-
-/// `bytes`, a PNG, as its width, height and BGRA pixels, or `None` after
-/// one warning naming the picture `name`; the decoder's text is not
-/// logged.
-fn png_pixels(name: &'static str, bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let Ok(icon) = eframe::icon_data::from_png_bytes(bytes) else {
-        tracing::warn!(
-            picture = name,
-            "a bundled background picture does not decode"
-        );
-        return None;
-    };
-    // The decoder gives RGBA; the cover draws BGRA.
-    let mut pixels = icon.rgba;
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    Some((icon.width, icon.height, pixels))
 }
 
 fn load_from(mask: &Png, emoji: &[Png; 6]) -> Result<CoverArtwork, StageError> {
@@ -904,229 +974,265 @@ mod tests {
         assert_eq!(
             names,
             [
-                "living-room",
-                "sea",
-                "lake",
-                "living",
-                "study",
-                "cafe",
-                "hills",
-                "sky",
-                "studio",
+                "warm-living",
+                "cool-living",
+                "warm-desk",
+                "blue-desk",
+                "warm-cafe",
+                "arch-cafe",
+                "forest-window",
+                "misty-lake",
+                "hanok-day",
+                "hanok-dusk",
+                "cream-wall",
+                "green-wall",
+                "blush-room",
+                "lilac-lake",
+                "flat-coral",
+                "flat-blue",
+                "night-amber",
+                "night-violet",
+                "pastel-glow",
+                "layered-waves",
+                "low-poly-room",
+                "pixel-room",
+                "space-window",
+                "underwater-window",
             ]
         );
         assert_eq!(BackgroundPicture::ALL[0], BackgroundPicture::default());
-        assert_eq!(BackgroundPicture::default(), BackgroundPicture::LivingRoom);
     }
 
-    /// The compiled-in bytes of `picture`, whichever format they are in.
-    fn bytes_of(picture: BackgroundPicture) -> &'static [u8] {
-        match encoded(picture) {
-            Encoded::Jpeg(bytes) | Encoded::Png(bytes) => bytes,
-        }
-    }
-
-    /// The BGRA pixel at (`x`, `y`) of a `width`-wide picture.
-    fn pixel_at(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
-        let at = ((y * width + x) * 4) as usize;
-        [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
-    }
-
-    /// Each drawn scene's PNG, decoded, holds at one point the fill its SVG
-    /// source gives that place, in BGRA order. The expected colours are read
-    /// from the `.svg` files under `assets/backgrounds/`, never from the
-    /// decoder; a point lies inside one flat shape, away from every edge:
-    /// `studio.svg`'s floor `rect y=168` `#ddd6cb`; `hills.svg`'s sky
-    /// `rect` `#cfe6f7` above the sun and the hills; `sky.svg`'s sky `rect`
-    /// `#bcdcf6` above the clouds; `cafe.svg`'s wall `rect` `#ead9c5`
-    /// between the two lamp cords; `living.svg`'s floor `rect y=176`
-    /// `#d9cfc3`; `study.svg`'s wall `rect` `#efe8dc` above the books.
     #[test]
-    fn every_drawn_scene_decodes_to_its_source_colours() {
-        for (picture, (x, y), [red, green, blue]) in [
-            (BackgroundPicture::Studio, (640, 700), [0xdd, 0xd6, 0xcb]),
-            (BackgroundPicture::Hills, (640, 100), [0xcf, 0xe6, 0xf7]),
-            (BackgroundPicture::Sky, (640, 20), [0xbc, 0xdc, 0xf6]),
-            (BackgroundPicture::Cafe, (640, 20), [0xea, 0xd9, 0xc5]),
-            (BackgroundPicture::Living, (20, 700), [0xd9, 0xcf, 0xc3]),
-            (BackgroundPicture::Study, (640, 5), [0xef, 0xe8, 0xdc]),
-        ] {
-            let name = picture.name();
-            let (width, height, pixels) = png_pixels(name, bytes_of(picture)).unwrap();
-            assert_eq!((width, height), (1280, 720), "{name}");
-            assert_eq!(
-                pixel_at(&pixels, width, x, y),
-                [blue, green, red, 0xFF],
-                "{name}"
+    fn the_first_default_is_the_warm_living_room() {
+        assert_eq!(BackgroundPicture::default(), BackgroundPicture::WarmLiving);
+        assert_eq!(BackgroundPicture::default().name(), "warm-living");
+    }
+
+    /// The file `assets/backgrounds/<stem>.jpg` of the repository.
+    fn file_of(stem: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/backgrounds")
+            .join(format!("{stem}.jpg"))
+    }
+
+    /// `include_bytes!` holds whatever path is written in it: a variant
+    /// pointed at another picture's file would pass every other test.
+    #[test]
+    fn every_compiled_default_is_the_file_its_name_names() {
+        for picture in BackgroundPicture::ALL {
+            let on_disk = std::fs::read(file_of(picture.name())).ok();
+            assert!(
+                on_disk.as_deref() == Some(encoded(picture)),
+                "{}",
+                picture.name()
             );
         }
     }
 
-    /// The mean blue, green and red of the 9x9 block centred at (`x`, `y`).
-    fn block_mean(pixels: &[u8], width: u32, (x, y): (u32, u32)) -> [f64; 3] {
-        let mut sum = [0.0; 3];
-        for row in y - 4..=y + 4 {
-            for column in x - 4..=x + 4 {
-                let [b, g, r, _] = pixel_at(pixels, width, column, row);
-                sum = [
-                    sum[0] + f64::from(b),
-                    sum[1] + f64::from(g),
-                    sum[2] + f64::from(r),
-                ];
-            }
+    #[test]
+    fn every_default_background_decodes_to_1280_by_720() {
+        for picture in BackgroundPicture::ALL {
+            let name = picture.name();
+            let size =
+                bgra_pixels(name, encoded(picture)).map(|(width, height, _)| (width, height));
+            assert_eq!(size, Some((1280, 720)), "{name}");
         }
-        sum.map(|it| it / 81.0)
     }
 
-    /// A photo's two relations: a point and what its block mean
-    /// (`[blue, green, red]`) shows there.
-    type Relations = [((u32, u32), fn([f64; 3]) -> bool); 2];
+    /// The cover draws these pixels over the camera frame, so each must be
+    /// opaque; the equality tests compare the decoder with itself and
+    /// would not see a change of the alpha it writes.
+    #[test]
+    fn every_default_background_decodes_opaque() {
+        for picture in BackgroundPicture::ALL {
+            let name = picture.name();
+            let (_, _, pixels) = bgra_pixels(name, encoded(picture)).unwrap();
+            let opaque = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 0xFF);
+            assert!(opaque, "{name}");
+        }
+    }
 
-    /// `living-room`'s relations ([`photo_relations`]).
-    const LIVING_ROOM: Relations = [
-        ((250, 850), |[b, _, r]| b > r + 40.0),
-        ((1500, 200), |[b, g, r]| b > 160.0 && g > 160.0 && r > 160.0),
-    ];
-
-    /// Written from looking at each photo, not from decoded values: the
-    /// relations show that the right picture decoded with the right channel
-    /// order, not exact colours. `living-room`: the blue sofa at the lower
-    /// left, the bright window at the upper right. `sea`: the water at the
-    /// lower left and the pale sky. `lake`: the lake's water and the green
-    /// shore.
-    fn photo_relations() -> [(BackgroundPicture, Relations); 3] {
-        [
-            (BackgroundPicture::LivingRoom, LIVING_ROOM),
-            (
-                BackgroundPicture::Sea,
-                [
-                    ((200, 950), |[b, _, r]| b > r),
-                    ((1000, 150), |[b, g, r]| b > 170.0 && g > 170.0 && r > 170.0),
-                ],
-            ),
-            (
-                BackgroundPicture::Lake,
-                [
-                    ((900, 650), |[b, _, r]| b > r),
-                    ((1500, 950), |[b, g, _]| g > b),
-                ],
-            ),
-        ]
+    /// What in `bytes` is not the form the record names (ADR-0031): SOI,
+    /// one APP0 that is a bare JFIF header, DQT, one SOF0 (baseline), DHT
+    /// and one SOS before the scan, and after it nothing but the end marker
+    /// as the file's last two bytes. The APP0 is the header's 16 bytes and
+    /// nothing in it: a longer one carries an embedded thumbnail, a second
+    /// picture the record does not name. The scan has no length, so it is
+    /// searched for the first marker that is neither a stuffed `FF 00` nor
+    /// a restart (`D0` to `D7`). So a copied metadata segment (EXIF, C2PA,
+    /// IPTC, Adobe), a thumbnail, a progressive encode and bytes after the
+    /// end are refused.
+    fn jpeg_fault(bytes: &[u8]) -> Option<&'static str> {
+        if !bytes.starts_with(&[0xFF, 0xD8]) {
+            return Some("no start of image");
+        }
+        let [mut app0, mut dqt, mut sof0, mut dht] = [0; 4];
+        let mut at = 2;
+        loop {
+            let (Some(0xFF), Some(&marker), Some(high), Some(low)) = (
+                bytes.get(at),
+                bytes.get(at + 1),
+                bytes.get(at + 2),
+                bytes.get(at + 3),
+            ) else {
+                return Some("a segment runs past the end");
+            };
+            let length = usize::from(*high) << 8 | usize::from(*low);
+            let Some(body) = bytes.get(at + 4..at + 2 + length) else {
+                return Some("a segment runs past the end");
+            };
+            match marker {
+                0xE0 if app0 == 0 && length == 16 && body.starts_with(b"JFIF\0") => app0 += 1,
+                0xDB => dqt += 1,
+                0xC0 if sof0 == 0 => sof0 += 1,
+                0xC4 => dht += 1,
+                0xDA => {
+                    at += 2 + length;
+                    break;
+                }
+                _ => return Some("a segment the record does not name"),
+            }
+            at += 2 + length;
+        }
+        if [app0, sof0] != [1, 1] || dqt == 0 || dht == 0 {
+            return Some("a segment the record names is missing");
+        }
+        let scan = &bytes[at..];
+        let end = scan.windows(2).position(|pair| {
+            pair[0] == 0xFF && pair[1] != 0x00 && !(0xD0..=0xD7).contains(&pair[1])
+        });
+        match end {
+            Some(found) if scan[found + 1] == 0xD9 && found + 2 == scan.len() => None,
+            _ => Some("the scan does not end with the end marker as the last bytes"),
+        }
     }
 
     #[test]
-    fn every_photo_decodes_to_its_size_and_looks_like_itself() {
-        let photos = photo_relations();
-        let decoded: Vec<(u32, Vec<u8>)> = photos
-            .iter()
-            .map(|(picture, _)| {
-                let name = picture.name();
-                let (width, height, pixels) = jpeg_pixels(name, bytes_of(*picture)).unwrap();
-                assert_eq!((width, height), (1920, 1080), "{name}");
-                (width, pixels)
-            })
-            .collect();
-        for ((picture, relations), (width, pixels)) in photos.iter().zip(&decoded) {
-            for (point, holds) in relations {
-                let mean = block_mean(pixels, *width, *point);
-                assert!(holds(mean), "{} at {point:?}: {mean:?}", picture.name());
-            }
+    fn every_default_background_holds_only_the_segments_the_record_names() {
+        for picture in BackgroundPicture::ALL {
+            assert_eq!(jpeg_fault(encoded(picture)), None, "{}", picture.name());
         }
-        // Two swapped photos fail: on each photo's pixels, every other
-        // photo's pair of relations does not hold.
-        for (index, (width, pixels)) in decoded.iter().enumerate() {
-            for (other, (picture, relations)) in photos.iter().enumerate() {
-                if other == index {
-                    continue;
-                }
-                let both = relations
-                    .iter()
-                    .all(|(point, holds)| holds(block_mean(pixels, *width, *point)));
-                assert!(
-                    !both,
-                    "{}'s relations hold on {}",
-                    picture.name(),
-                    photos[index].0.name()
-                );
-            }
+    }
+
+    /// [`jpeg_fault`] itself, on copies in memory of the first default's
+    /// file: a segment written after the end, bytes after the end, a
+    /// segment before the scan and a progressive frame are each refused.
+    #[test]
+    fn jpeg_fault_refuses_what_the_record_does_not_name() {
+        let base = std::fs::read(file_of("warm-living")).unwrap();
+        assert_eq!(jpeg_fault(&base), None, "premise");
+        let app1 = [0xFF, 0xE1, 0x00, 0x04, 0x00, 0x00];
+        let cut = &base[..base.len() - 2];
+        let after_the_scan = [cut, &app1, &[0xFF, 0xD9]].concat();
+        assert!(jpeg_fault(&after_the_scan).is_some());
+        let trailing = [&base[..], &[0x00]].concat();
+        assert!(jpeg_fault(&trailing).is_some());
+        let before_the_scan = [&base[..2], &app1, &base[2..]].concat();
+        assert!(jpeg_fault(&before_the_scan).is_some());
+        let mut progressive = base.clone();
+        let mut at = 2;
+        while progressive[at + 1] != 0xC0 {
+            at += 2 + (usize::from(progressive[at + 2]) << 8 | usize::from(progressive[at + 3]));
         }
+        progressive[at + 1] = 0xC2;
+        assert!(jpeg_fault(&progressive).is_some());
+        // A JFIF header lengthened to carry a 1x1 thumbnail: its size bytes
+        // say 1 by 1, three RGB bytes follow, and the length counts them,
+        // so the walk still reaches the scan.
+        assert_eq!(&base[2..6], &[0xFF, 0xE0, 0x00, 0x10], "premise");
+        let thumbnail = [
+            &base[..4],
+            &[0x00, 0x13],
+            &base[6..18],
+            &[0x01, 0x01],
+            &[0x10, 0x20, 0x30],
+            &base[20..],
+        ]
+        .concat();
+        assert!(jpeg_fault(&thumbnail).is_some());
     }
 
     #[test]
     fn junk_bytes_decode_to_no_picture_with_one_warning_naming_it() {
-        let cut_jpeg = bytes_of(BackgroundPicture::LivingRoom);
+        let cut_jpeg = encoded(BackgroundPicture::default());
         let cut_jpeg = &cut_jpeg[..cut_jpeg.len() / 2];
         for junk in [&b""[..], b"not a jpeg", cut_jpeg] {
-            let (pixels, warnings) = crate::test_log::warnings_during(|| jpeg_pixels("x", junk));
-            assert!(pixels.is_none());
-            assert_eq!(warnings.len(), 1, "{warnings:?}");
-            assert!(warnings[0].contains("picture=\"x\""), "{warnings:?}");
-        }
-        let cut_png = bytes_of(BackgroundPicture::Studio);
-        let cut_png = &cut_png[..cut_png.len() / 2];
-        for junk in [&b""[..], b"not a png", cut_png] {
-            let (pixels, warnings) = crate::test_log::warnings_during(|| png_pixels("x", junk));
+            let (pixels, warnings) = crate::test_log::warnings_during(|| bgra_pixels("x", junk));
             assert!(pixels.is_none());
             assert_eq!(warnings.len(), 1, "{warnings:?}");
             assert!(warnings[0].contains("picture=\"x\""), "{warnings:?}");
         }
     }
 
-    /// `load` decodes `living-room`: its pixels, read back through a cover
-    /// of the picture's own size (whose fit is the picture itself), show
-    /// that photo's two relations, which every other photo fails.
+    /// The size every default has (`every_default_background_decodes_to_1280_by_720`).
+    fn picture_size() -> FrameSize {
+        FrameSize::new(1280, 720).unwrap()
+    }
+
+    /// `picture` decoded here, as BGRA: what a cover of the picture's own
+    /// size draws for it, since the fit of a picture to its own size is
+    /// the picture itself.
+    fn decoded_here(picture: BackgroundPicture) -> Vec<u8> {
+        bgra_pixels(picture.name(), encoded(picture)).unwrap().2
+    }
+
+    /// The frame a factory made from `artwork` at the pictures' own size
+    /// draws under 이미지 for settings naming `picture` (`None`: the
+    /// factory's own).
+    fn drawn_at_picture_size(
+        artwork: Result<BundledArtwork, StageError>,
+        picture: Option<BackgroundPicture>,
+    ) -> Vec<u8> {
+        let mut make = cover_factory(artwork, picture_size());
+        let settings = RenderSettings {
+            picture: picture.map(BackgroundPicture::id),
+            ..picture_effect()
+        };
+        let mut cover = make(settings).unwrap();
+        background_alone(&mut cover, picture_size())
+    }
+
+    /// `load` and `load_with` the first default draw exactly the first
+    /// default's pixels, which are not another picture's.
     #[test]
     fn load_is_the_first_default() {
-        // `CoverPicture` shows its size only through `Debug`.
-        let size = |artwork: BundledArtwork| format!("{:?}", artwork.backgrounds);
-        let photo = "id: 1, decoded: Some(CoverPicture { width: 1920, height: 1080, .. })";
-        assert!(size(load().unwrap()).contains(photo));
-        assert!(size(load_with(BackgroundPicture::default(), None).unwrap()).contains(photo));
-        let frame = FrameSize::new(1920, 1080).unwrap();
-        let mut make = cover_factory(load(), frame);
-        let mut cover = make(picture_effect()).unwrap();
-        let pixels = background_alone(&mut cover, frame);
-        for (point, holds) in LIVING_ROOM {
-            let mean = block_mean(&pixels, 1920, point);
-            assert!(holds(mean), "{point:?}: {mean:?}");
+        let first = decoded_here(BackgroundPicture::default());
+        let other = decoded_here(BackgroundPicture::ALL[1]);
+        assert!(first != other, "premise");
+        for artwork in [load(), load_with(BackgroundPicture::default(), None)] {
+            let drawn = drawn_at_picture_size(artwork, None);
+            assert!(drawn == first, "not the first default");
+            assert!(drawn != other, "another picture");
         }
     }
 
-    /// The drawn frame carries the stored picture: `studio.svg`'s floor
-    /// `#ddd6cb` at (640, 700), a colour the first default's photo does not
-    /// have there.
-    #[test]
-    fn a_drawn_scene_carries_its_source_colour() {
-        let size = FrameSize::new(1280, 720).unwrap();
-        let drawn = |artwork| {
-            let mut make = cover_factory(artwork, size);
-            let mut cover = make(picture_effect()).unwrap();
-            let out = background_alone(&mut cover, size);
-            pixel_at(&out, 1280, 640, 700)
-        };
-        let floor = [0xcb, 0xd6, 0xdd, 0xff];
-        assert_eq!(drawn(load_with(BackgroundPicture::Studio, None)), floor);
-        assert_ne!(drawn(load()), floor);
-    }
-
-    /// Prints how long [`load_with`] takes for each photo and one scene; it
-    /// asserts only that each call succeeds with a background, not any
-    /// time. Run in a release build:
+    /// Prints how long [`load_with`] takes, and the size decoded, for the
+    /// first default and one more; it asserts only that each call succeeds
+    /// with a background, not any time. Run in a release build:
     /// `cargo test --release -p garim-app --lib the_background_decode_times -- --ignored --nocapture`.
     #[test]
     #[ignore = "a measurement, not a check"]
     fn the_background_decode_times() {
         for picture in [
-            BackgroundPicture::LivingRoom,
-            BackgroundPicture::Sea,
-            BackgroundPicture::Lake,
-            BackgroundPicture::Studio,
+            BackgroundPicture::default(),
+            BackgroundPicture::UnderwaterWindow,
         ] {
             let start = std::time::Instant::now();
             let artwork = load_with(picture, None).unwrap();
             let took = start.elapsed();
             assert!(artwork.has_background());
-            println!("{}: {took:?}", picture.name());
+            let decoded = artwork.backgrounds.current_entry_text();
+            println!("{}: load_with {took:?}; {decoded}", picture.name());
+            let start = std::time::Instant::now();
+            let pixels = bgra_pixels(picture.name(), encoded(picture));
+            let took = start.elapsed();
+            assert!(pixels.is_some());
+            println!("{}: bgra_pixels alone {took:?}", picture.name());
         }
     }
 
@@ -1297,7 +1403,9 @@ mod tests {
             assert_eq!(usize::from(picture.id().get()), place + 1);
             assert_eq!(BackgroundPicture::from_id(picture.id()), Some(picture));
         }
-        assert_eq!(BackgroundPicture::from_id(id(10)), None);
+        assert_eq!(BackgroundPicture::ALL.len(), 24);
+        assert!(BackgroundPicture::from_id(id(24)).is_some());
+        assert_eq!(BackgroundPicture::from_id(id(25)), None);
     }
 
     const A: [u8; 4] = [0x0A, 0x0B, 0x0C, 0xFF];
@@ -1528,14 +1636,25 @@ mod tests {
     }
 
     /// The window's worker decodes a picked picture and fits it to the size
-    /// the last loop started at; before any loop it fits nothing.
+    /// the last loop started at; before any loop it fits nothing. Installed
+    /// and named by its id, the picked picture is what the cover draws,
+    /// exactly, and not another picture.
     #[test]
     fn a_picked_picture_is_decoded_and_fitted_to_the_size_it_is_given() {
-        let (decoded, fitted) = decode_for_pick(BackgroundPicture::Studio, Some(small())).unwrap();
-        assert!(format!("{decoded:?}").contains("width: 1280, height: 720"));
+        let picked = BackgroundPicture::UnderwaterWindow;
+        let (_, fitted) = decode_for_pick(picked, Some(small())).unwrap();
         assert_eq!(fitted.map(|(size, _)| size), Some(small()));
-        let (_, fitted) = decode_for_pick(BackgroundPicture::Studio, None).unwrap();
+        let (decoded, fitted) = decode_for_pick(picked, None).unwrap();
         assert!(fitted.is_none());
+        let backgrounds = Backgrounds::none();
+        let installed = backgrounds.install(picked.id(), decoded, None);
+        assert_eq!(installed, Installed::Fitted);
+        let drawn = drawn_at_picture_size(artwork_with(&backgrounds), Some(picked));
+        assert!(drawn == decoded_here(picked), "not the picked picture");
+        assert!(
+            drawn != decoded_here(BackgroundPicture::ALL[1]),
+            "another picture"
+        );
     }
 
     /// [`render`] of 모자이크 with the background effect 이미지.
