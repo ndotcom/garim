@@ -1097,7 +1097,7 @@ this is what the product does until the later slices:
   tile or one row, Page Up and Page Down by the rows in view, Home and
   End go to the first and the last picture, nothing wraps (24
   pictures are six rows: at the default window four whole rows and
-  about two thirds of a fifth are in view and two rows are out of view);
+  about two thirds of the fifth are in view; the sixth is out of view);
   Enter, Space or a click applies the tile under the cursor at once.
   Arrows alone choose nothing: a choice changes what others see, and the
   WAI-ARIA practice is that selection does not follow focus when a
@@ -1108,7 +1108,8 @@ this is what the product does until the later slices:
 - A chosen picture shows in the preview within about one frame's time;
   the old one stands meanwhile (the decode and the fit run off the
   loop). Thumbnails appear over about a third of a second at the first
-  opening.
+  opening with nine pictures; not measured with 24 (one thumbnail is
+  made per pass, so it takes 24 passes where it took nine).
 - Choosing another picture while one is in use rebuilds the cover like
   any change of settings and so drops every kept frame: under "the last
   covered frame held still" the output falls to the solid cover until a
