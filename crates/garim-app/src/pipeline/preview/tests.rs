@@ -296,6 +296,24 @@ fn a_picture_from_before_the_stopper_is_never_taken() {
     assert_eq!(taken(&mut reader), Some(2));
 }
 
+/// The keeper's stop can land after the window's `want(true)`: the keeper
+/// acts on a "not shown" it read before the window came back. Only the
+/// reader's next `want(true)` lets a picture be taken again, which is why
+/// the window asks on every drawn pass that may show the preview, not once
+/// when it is shown.
+#[test]
+fn a_stop_after_a_want_leaves_the_next_frame_untaken_until_asked_again() {
+    let (mut tap, mut reader) = pair(size()).unwrap();
+    let stopper = reader.stopper();
+    reader.want(true);
+    stopper.stop();
+    offer(&mut tap, 1);
+    assert_eq!(taken(&mut reader), None);
+    reader.want(true);
+    offer(&mut tap, 2);
+    assert_eq!(taken(&mut reader), Some(2));
+}
+
 #[test]
 fn a_stopper_prints_nothing_of_the_picture() {
     let (_tap, reader) = wanted_pair();

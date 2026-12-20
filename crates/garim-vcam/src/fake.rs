@@ -52,8 +52,10 @@ const ABSENT: StageError = StageError {
 /// `DriverAbsent` and no reader, another failure the reader count
 /// `Unknown`, success nothing; a send that reaches the driver writes the
 /// judged session (`Unknown`, or what [`FakeCamera::set_session`] scripted
-/// last; `DriverAbsent` while the driver is not present); stop writes
-/// `NotFeeding` and readers `Unknown`.
+/// last; `DriverAbsent` while the driver is not present), also when the
+/// hand-off then fails by [`FakeCamera::fail_next_send`] or
+/// [`FakeDriver::set_send_fails`]; stop writes `NotFeeding` and readers
+/// `Unknown`.
 pub struct FakeCamera {
     staging: Staging,
     wire: Wire,
@@ -115,6 +117,8 @@ impl Wire {
             Err(ABSENT)
         } else if let Some(error) = self.fail_send.take() {
             Err(error)
+        } else if let Some(error) = self.driver.send_fails() {
+            Err(error)
         } else {
             let mut shown = self.last.lock().unwrap_or_else(PoisonError::into_inner);
             shown.clear();
@@ -143,6 +147,7 @@ impl FakeCamera {
                         start_calls: AtomicU64::new(0),
                         start_tries: AtomicU64::new(0),
                         start_fails: Mutex::new(None),
+                        send_fails: Mutex::new(None),
                         resting: AtomicBool::new(false),
                         resend_panics: AtomicBool::new(false),
                     }),
@@ -278,7 +283,8 @@ impl VirtualCamera for FakeCamera {
 
     /// As the trait says; recorded under the policy and fallback of the
     /// frame it repeats, and seen by [`SentObserver::was_resent`]. Room,
-    /// presence and [`FakeCamera::fail_next_send`] apply as to a send;
+    /// presence, [`FakeCamera::fail_next_send`] and
+    /// [`FakeDriver::set_send_fails`] apply as to a send;
     /// [`FakeCamera::answer_next_resend`] and
     /// [`FakeDriver::set_resend_panics`] come before them.
     fn resend(&mut self) -> Result<SendOutcome, StageError> {
@@ -370,6 +376,7 @@ struct DriverState {
     start_calls: AtomicU64,
     start_tries: AtomicU64,
     start_fails: Mutex<Option<StageError>>,
+    send_fails: Mutex<Option<StageError>>,
     resting: AtomicBool,
     resend_panics: AtomicBool,
 }
@@ -429,6 +436,37 @@ impl FakeDriver {
     /// resend.
     pub fn set_resend_panics(&self, panics: bool) {
         self.state.resend_panics.store(panics, Ordering::Release);
+    }
+
+    /// While `Some`, every hand-off of a fed camera that has room and a
+    /// present driver fails with `error` (a send and a resend), and nothing
+    /// is recorded, until cleared with `None`; a hand-off then follows the
+    /// other switches again at once. It is the failure of a hand-off by a
+    /// present driver (`Retry` on macOS, `Fatal` on Windows); it is not
+    /// for `WaitForDevice`, which no transport returns from a present
+    /// driver. No room still answers [`SendOutcome::Dropped`] and an absent
+    /// driver still answers its own error first, as the trait orders them;
+    /// a one-shot [`FakeCamera::fail_next_send`] comes first and is
+    /// consumed. A start is not affected. The session written is the
+    /// judged one, as for any send that reaches the driver. The macOS
+    /// transport differs once a frame has been sent: with a known reader
+    /// and no frame taken for its owner window (2 s) it judges `NotOwner`,
+    /// and `Owner` only within that window of a reader taking one; this
+    /// fake writes the scripted value instead.
+    pub fn set_send_fails(&self, error: Option<StageError>) {
+        *self
+            .state
+            .send_fails
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = error;
+    }
+
+    fn send_fails(&self) -> Option<StageError> {
+        *self
+            .state
+            .send_fails
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn start_fails(&self) -> Option<StageError> {
@@ -1528,6 +1566,153 @@ mod tests {
         assert_send::<FakeUsageMonitor>();
         assert_shared::<Signals>();
         assert_shared::<FakeReader>();
+        assert_shared::<FakeDriver>();
+    }
+
+    // --- the send switch -------------------------------------------------
+
+    const E_RETRY: StageError = StageError {
+        stage: garim_core::Stage::Output,
+        recovery: garim_core::Recovery::Retry,
+    };
+
+    #[test]
+    fn a_send_fails_while_the_switch_is_set() {
+        let mut camera = camera();
+        camera.start().unwrap();
+        camera.driver().set_send_fails(Some(E_RETRY));
+        for value in 1..=2 {
+            let mut frame = shot(value, PolicyOutput::NoPerson);
+            assert_eq!(try_take(&mut camera, &mut frame), Err(E_RETRY));
+        }
+        assert!(camera.sent().is_empty());
+
+        let mut camera = ringed(4);
+        let observer = camera.observer();
+        take(&mut camera, &mut shot(1, PolicyOutput::NoPerson));
+        camera.driver().set_send_fails(Some(E_RETRY));
+        let mut frame = shot(2, PolicyOutput::NoPerson);
+        assert_eq!(try_take(&mut camera, &mut frame), Err(E_RETRY));
+        assert_eq!(camera.reader().snapshot(), filled(1));
+        assert_eq!(observer.sent(), 1);
+        assert_eq!(observer.record(1), None);
+        // Clearing the switch sends again at once.
+        camera.driver().set_send_fails(None);
+        let mut frame = shot(3, PolicyOutput::NoPerson);
+        assert_eq!(try_take(&mut camera, &mut frame), Ok(SendOutcome::Sent));
+        assert_eq!(observer.record(1).unwrap().bytes, filled(3));
+        // The error is the one given last.
+        camera.driver().set_send_fails(Some(E_RETRY));
+        camera.driver().set_send_fails(Some(ERROR));
+        let mut frame = shot(4, PolicyOutput::NoPerson);
+        assert_eq!(try_take(&mut camera, &mut frame), Err(ERROR));
+    }
+
+    #[test]
+    fn the_switch_outlives_a_stop_and_a_start() {
+        let mut camera = camera();
+        let driver = camera.driver();
+        camera.start().unwrap();
+        driver.set_send_fails(Some(E_RETRY));
+        camera.stop();
+        camera.start().unwrap();
+        let mut frame = shot(1, PolicyOutput::NoPerson);
+        assert_eq!(try_take(&mut camera, &mut frame), Err(E_RETRY));
+    }
+
+    #[test]
+    fn no_room_still_drops_under_the_switch() {
+        let mut camera = camera();
+        camera.start().unwrap();
+        camera.set_room(false);
+        camera.driver().set_send_fails(Some(E_RETRY));
+        let mut frame = shot(1, PolicyOutput::NoPerson);
+        assert_eq!(try_take(&mut camera, &mut frame), Ok(SendOutcome::Dropped));
+        camera.set_room(true);
+        assert_eq!(try_take(&mut camera, &mut frame), Err(E_RETRY));
+    }
+
+    #[test]
+    fn an_absent_driver_still_answers_absent_under_the_switch() {
+        let mut camera = camera();
+        camera.start().unwrap();
+        let driver = camera.driver();
+        driver.set_present(false);
+        driver.set_send_fails(Some(E_RETRY));
+        let mut frame = shot(1, PolicyOutput::NoPerson);
+        assert_eq!(try_take(&mut camera, &mut frame), Err(ABSENT));
+        assert_eq!(camera.signals().session(), SessionState::DriverAbsent);
+    }
+
+    #[test]
+    fn the_one_shot_send_failure_comes_first() {
+        let mut camera = camera();
+        camera.start().unwrap();
+        camera.fail_next_send(ERROR);
+        camera.driver().set_send_fails(Some(E_RETRY));
+        let mut frame = shot(1, PolicyOutput::NoPerson);
+        assert_eq!(try_take(&mut camera, &mut frame), Err(ERROR));
+        assert_eq!(try_take(&mut camera, &mut frame), Err(E_RETRY));
+        camera.driver().set_send_fails(None);
+        assert_eq!(try_take(&mut camera, &mut frame), Ok(SendOutcome::Sent));
+    }
+
+    #[test]
+    fn a_camera_that_is_not_fed_answers_not_feeding_under_the_switch() {
+        let mut camera = camera();
+        camera.driver().set_send_fails(Some(E_RETRY));
+        let mut frame = shot(1, PolicyOutput::NoPerson);
+        assert_eq!(
+            try_take(&mut camera, &mut frame),
+            Ok(SendOutcome::NotFeeding)
+        );
+    }
+
+    #[test]
+    fn a_resend_fails_under_the_switch() {
+        let mut camera = ringed(4);
+        let observer = camera.observer();
+        let driver = camera.driver();
+        take(&mut camera, &mut shot(3, PolicyOutput::NoPerson));
+        driver.set_send_fails(Some(E_RETRY));
+        assert_eq!(camera.resend(), Err(E_RETRY));
+        assert_eq!(observer.sent(), 1);
+        assert_eq!(observer.was_resent(1), None);
+        nothing_to_resend(&mut camera, &observer);
+        driver.set_send_fails(None);
+        take(&mut camera, &mut shot(4, PolicyOutput::NoPerson));
+        camera.answer_next_resend(SendOutcome::NotFeeding);
+        driver.set_send_fails(Some(E_RETRY));
+        assert_eq!(camera.resend(), Ok(SendOutcome::NotFeeding));
+        assert_eq!(observer.sent(), 2);
+    }
+
+    #[test]
+    fn a_failing_send_leaves_the_camera_fed() {
+        let mut camera = camera();
+        let driver = camera.driver();
+        camera.start().unwrap();
+        camera.set_session(SessionState::Owner);
+        driver.set_send_fails(Some(E_RETRY));
+        let mut frame = shot(1, PolicyOutput::NoPerson);
+        assert_eq!(try_take(&mut camera, &mut frame), Err(E_RETRY));
+        assert!(camera.is_feeding());
+        assert_eq!(camera.start(), Ok(()));
+        assert_eq!(driver.start_tries(), 1);
+        assert_eq!(camera.signals().session(), SessionState::Owner);
+    }
+
+    #[test]
+    fn a_start_is_not_failed_by_the_send_switch() {
+        let mut camera = camera();
+        let driver = camera.driver();
+        driver.set_send_fails(Some(E_RETRY));
+        let tries = driver.start_tries();
+        assert_eq!(camera.start(), Ok(()));
+        assert!(camera.is_feeding());
+        assert_eq!(driver.start_tries(), tries + 1);
+        let mut frame = shot(1, PolicyOutput::NoPerson);
+        assert_eq!(try_take(&mut camera, &mut frame), Err(E_RETRY));
     }
 
     #[test]

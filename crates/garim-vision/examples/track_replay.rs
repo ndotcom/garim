@@ -31,7 +31,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use garim_core::{
-    CaptureGeneration, CaptureTime, CoverMargin, CoverPlan, CoverPolicy, FaceLandmarks,
+    CaptureGeneration, CaptureTime, CoverMargin, CoverPlan, CoverPolicy, Covering, FaceLandmarks,
     FaceLostSetting, FaceTrack, FrameBuffer, FrameSize, LandmarkPoint, Observation, PersonSignal,
     PixelFormat, PixelRect, PolicyConfig, PolicyInput, Recovery, Stage, StageError,
 };
@@ -365,6 +365,7 @@ impl Replay {
             person: PersonSignal::Unknown,
             face_lost: FaceLostSetting::default(),
             margin: CoverMargin::default(),
+            covering: Covering::On,
         };
         self.policy.update(&input, &self.config, &mut self.plan);
         push_plan(&mut self.line, &self.plan);

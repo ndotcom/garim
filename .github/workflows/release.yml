@@ -1,13 +1,16 @@
 # Release skeleton: tag v* -> check that the tag is the workspace's version
 # -> build the Linux archives, the Windows setup programs and the unsigned
-# macOS image, sign the update manifest -> make a draft GitHub Release that
-# holds the signed update manifest alone.
-# The macOS disk image is signed, notarised and attached to that draft
-# afterwards, on the maintainer's Mac, from this run's unsigned image and
-# licence page (ADR-0003, platform/macos/README.md "Release"). The Linux
+# macOS image with the bundle to sign -> hand the bundle over -> make a
+# draft GitHub Release with generated notes and no file -> sign, notarise
+# and staple the macOS image and the update file (a zip of the app) in the
+# job `sign` -> attach the two and their checksum files to the draft in
+# the job `attach` (ADR-0003, ADR-0029; platform/macos/README.md
+# "Release"). The update manifest is then signed and attached by the
+# hand-started workflow sign-update.yml (ADR-0029, section 4). The Linux
 # archives and the Windows setup programs are built on every run as
 # checks and uploaded as workflow artifacts; they are not attached to the
-# draft. A manual run builds and uploads artifacts and never publishes.
+# draft. A manual run builds, hands the bundle over and uploads artifacts;
+# it never signs and never publishes.
 # Everything marked TODO is intentionally unfinished.
 #
 # Why not cargo-dist: it targets CLI tarballs/installers and does not produce
@@ -15,9 +18,14 @@
 # docs/adr/0003-direct-distribution.md and reports/*.md §6. Revisit if that changes.
 #
 # What this workflow reads beyond its own token:
-#   - the update key of the environment `release`, in the job `sign` alone
-#     (ADR-0026; a test in garim-core's repo_conventions.rs holds it there)
-#   - nothing for macOS: it is signed and notarised on the maintainer's Mac
+#   - nothing for the update key: sign-update.yml's job `sign` alone reads
+#     it (ADR-0029, section 4; a test in garim-core's repo_conventions.rs
+#     holds it there)
+#   - for macOS, seven credentials in the job `sign` alone, from the
+#     environment `developer-id` (the Developer ID certificate and its
+#     password, the app's and the extension's provisioning profiles, and
+#     the notary key with its id and issuer; a test in garim-core's
+#     repo_conventions.rs holds each in its one step)
 #   - nothing for Windows: the setup programs are not Authenticode-signed;
 #     if that changes, a signing job of its own downloads the artifact
 #     (never inside `windows-setup`), documented in docs/release.md first
@@ -28,7 +36,8 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-# Read-only for every job; publish alone writes (its own permissions).
+# Read-only for every job; `publish` and `attach` alone write (their own
+# permissions).
 permissions:
   contents: read
 
@@ -70,9 +79,9 @@ jobs:
         include:
           - { os: ubuntu-24.04,     target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-          # No macOS row: macOS ships as the disk image of the job below,
-          # signed on the maintainer's Mac (ADR-0003); no macOS archive is
-          # published.
+          # No macOS row: macOS ships as the disk image that the job `sign`
+          # signs from the bundle `macos-dmg` builds (ADR-0003); no macOS
+          # archive is published.
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -221,9 +230,10 @@ jobs:
           path: ${{ runner.temp }}/garim-installer/release/garim-*-windows-*-setup.exe
           if-no-files-found: error
 
-  # The UNSIGNED macOS disk image and the licence page of this commit. The
-  # signed image is made on the maintainer's Mac (ADR-0003), which fetches
-  # the page from this job by the job's and the artifact's names
+  # The UNSIGNED macOS disk image, the bundle that the job `sign` signs,
+  # and the licence page of this commit. The local one-run signed form on
+  # the maintainer's Mac remains as a fallback; it fetches the page from
+  # this job by the job's and the artifact's names
   # (platform/macos/scripts/fetch-licence-page.sh: keep the two in step; a
   # test in garim-core's repo_conventions.rs ties them).
   macos-dmg:
@@ -234,6 +244,11 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    # The SHA-256 of the bundle's archive the signing job signs: the
+    # hand-over and the signing job compare the archive they download with
+    # it (another job cannot write this job's output).
+    outputs:
+      bundle_sha256: ${{ steps.bundle.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # A tag that is not this workspace's version fails here instead of
@@ -249,8 +264,10 @@ jobs:
       # The image (macos-26) and Xcode are pinned as ci.yml's macOS job pins
       # them, as OBS pins them (obsproject/obs-studio,
       # .github/workflows/build-project.yaml: runs-on macos-26, Xcode 26.5).
-      # Signed builds are made on the maintainer's Mac with a newer Xcode, so
-      # the code must build clean on both; this proves 26.5 only.
+      # This Xcode 26.5 build is the one the job `sign` signs; `hand-over`
+      # and `sign` select the same Xcode (a test ties the three lines). The
+      # local fallback on the maintainer's Mac builds with its own, newer
+      # Xcode, so the code must build clean on both.
       # The Rust build in release.sh runs after this switch and links with
       # this Xcode.
       - run: sudo xcode-select --switch /Applications/Xcode_26.5.app
@@ -267,12 +284,29 @@ jobs:
       # files and a page that lies inside it. --fail as in the build job.
       - name: Third-party license bundle (GPL compliance)
         run: cargo about generate --fail about.hbs -o "$RUNNER_TEMP/THIRD_PARTY_LICENSES.html"
+      # Form B of release.sh: the unsigned image, and the bundle's archive
+      # that the signing job signs, built with the refusals of the signed
+      # form (no stray Cargo or Rust variable, no ignored file in the
+      # checkout). This workflow's CARGO_INCREMENTAL is the one variable it
+      # sets that form B refuses (CARGO_TERM_COLOR is allowed); an `env:`
+      # entry cannot unset it.
       - name: the unsigned disk image
         run: |
+          unset CARGO_INCREMENTAL
           mkdir "$RUNNER_TEMP/dmg"
-          platform/macos/scripts/release.sh --unsigned \
-            --third-party-licences "$RUNNER_TEMP/THIRD_PARTY_LICENSES.html" \
-            --out "$RUNNER_TEMP/dmg"
+          platform/macos/scripts/release.sh --unsigned --for-signing --third-party-licences "$RUNNER_TEMP/THIRD_PARTY_LICENSES.html" --out "$RUNNER_TEMP/dmg"
+      - id: bundle
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=("$RUNNER_TEMP"/dmg/*-unsigned-bundle*.zip)
+          if [[ ${#archives[@]} != 1 ]]; then
+            echo "::error::${#archives[@]} unsigned bundle archives in $RUNNER_TEMP/dmg, not one"
+            exit 1
+          fi
+          sha256=$(shasum -a 256 "${archives[0]}" | cut -d ' ' -f 1)
+          echo "${archives[0]##*/}: sha256 $sha256"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: third-party-licenses
@@ -283,74 +317,244 @@ jobs:
           name: garim-macos-arm64-unsigned-dmg
           path: ${{ runner.temp }}/dmg/*.dmg
           if-no-files-found: error
-
-  # Signs the update manifest (ADR-0026). The only job that names the
-  # environment `release` and its update key. No key: it fails, and nothing
-  # is published (Tauri's bundler fails when a public key is set and the
-  # private key is missing).
-  sign:
-    name: update manifest
-    needs: tag
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    environment: release
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # The file the app compiles in (garim-app's updater): the job verifies
-      # with the same bytes.
-      - name: the update key is in the repository
-        run: |
-          set -euo pipefail
-          test -s crates/garim-app/src/updater/keys/garim-update-1.pub || { echo "::error::no update key in the repository: nothing is signed, nothing is published"; exit 1; }
-      # The archive and its SHA-256 that ADR-0026 pins.
-      - name: minisign 2.0.0
-        run: |
-          set -euo pipefail
-          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/minisign.tar.gz" \
-            https://github.com/jedisct1/minisign/releases/download/2.0.0/minisign-2.0.0-linux.tar.gz
-          echo "4bd0249e44dd9859f90da0b01eff8b837b34f3986bc77db35310ad370790e14f  $RUNNER_TEMP/minisign.tar.gz" | sha256sum -c -
-          mkdir "$RUNNER_TEMP/minisign"
-          tar -xzf "$RUNNER_TEMP/minisign.tar.gz" -C "$RUNNER_TEMP/minisign"
-      # released: the UTC day this job signs (as Tauri's and electron-builder's
-      # update files take the run's clock). min_reader: the first version a
-      # reader with keys can be; raised by hand with a format change. The key
-      # file lives only inside this step; the verify reads the file back the
-      # way the app splits it.
-      - name: write, sign and check garim-update.txt
-        env:
-          GARIM_UPDATE_KEY: ${{ secrets.GARIM_UPDATE_KEY }}
-        run: |
-          set -euo pipefail
-          MINISIGN="$RUNNER_TEMP/minisign/minisign-linux/x86_64/minisign"
-          test -n "$GARIM_UPDATE_KEY" || { echo "::error::the update key's secret is empty"; exit 1; }
-          umask 077
-          key="$RUNNER_TEMP/garim-update.key"
-          trap 'rm -f "$key"' EXIT
-          version=$(platform/macos/scripts/workspace-version.sh Cargo.toml)
-          scripts/update-manifest.sh "$version" "$(date -u +%F)" 0.0.1 > garim-update.toml
-          printf 'untrusted comment: garim\n%s\n' "$GARIM_UPDATE_KEY" > "$key"
-          "$MINISIGN" -S -s "$key" -m garim-update.toml -t "garim-update $version"
-          rm -f "$key"
-          cat garim-update.toml.minisig garim-update.toml > garim-update.txt
-          test "$(wc -c < garim-update.txt)" -le 4096
-          head -n 4 garim-update.txt > check.minisig
-          tail -n +5 garim-update.txt > check.toml
-          cmp check.toml garim-update.toml
-          "$MINISIGN" -V -H -p crates/garim-app/src/updater/keys/garim-update-1.pub -m check.toml -x check.minisig
+      # Kept for a day, the shortest GitHub allows: the signing job takes it
+      # minutes later, and an artifact can be downloaded by anyone signed in
+      # to GitHub while it is kept.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: update-manifest
-          path: garim-update.txt
+          name: garim-macos-arm64-unsigned-bundle
+          path: ${{ runner.temp }}/dmg/*-unsigned-bundle*.zip
           if-no-files-found: error
+          retention-days: 1
 
-  # The draft waits for the signed manifest it attaches and for the macOS
-  # image's build (the platform being released); a red Linux or Windows
-  # check does not hold it back.
+  # The hand-over of the bundle, with no credential: the head of `sign`,
+  # run on every run, so a manual run from a branch proves the output, the
+  # artifact's name, the download and the comparison before a tag depends
+  # on them.
+  hand-over:
+    name: the bundle's hand-over
+    needs: macos-dmg
+    runs-on: macos-26
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select Xcode
+        run: sudo xcode-select --switch /Applications/Xcode_26.5.app
+      - name: Download the unsigned bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: garim-macos-arm64-unsigned-bundle
+          path: ${{ runner.temp }}/in
+      - name: Compare the bundle's hash
+        env:
+          BUNDLE_SHA256: ${{ needs.macos-dmg.outputs.bundle_sha256 }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=("$RUNNER_TEMP"/in/*.zip)
+          if [[ ${#archives[@]} != 1 ]]; then
+            echo "::error::${#archives[@]} archives were downloaded, not one"
+            exit 1
+          fi
+          if [[ ! $BUNDLE_SHA256 =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::the image job's bundle_sha256 is not 64 lower-case hex digits"
+            exit 1
+          fi
+          sha256=$(shasum -a 256 "${archives[0]}" | cut -d ' ' -f 1)
+          if [[ $sha256 != "$BUNDLE_SHA256" ]]; then
+            echo "::error::the downloaded archive has the SHA-256 $sha256, not the image job's $BUNDLE_SHA256"
+            exit 1
+          fi
+          echo "${archives[0]##*/}: sha256 $sha256, as the image job made it"
+
+  # Signs, notarises and staples the bundle the image job built (form C of
+  # release.sh: it builds nothing), on a tag's push only, in the
+  # environment `developer-id`, whose deployment rule admits `v*` tags
+  # alone. It may not write. Its credentials reach two steps, through
+  # their `env:`; the key is non-exportable in a temporary keychain that
+  # the last step deletes whatever happened. No step prints the identity:
+  # every `security` and `notarytool store-credentials` call discards its
+  # output and fails with a fixed sentence, except the two reads whose
+  # output is needed (`list-keychains`: keychain paths; `find-certificate
+  # -Z`: fingerprints), which are captured and never printed. Each script
+  # sets `set -euo pipefail`: the default shell is `bash -e {0}`, without
+  # pipefail. 80 minutes: the scripts give
+  # each of the two notarisation waits at most 30 (Apple: most within 5,
+  # 98 percent within 15), and the rest took under 4 on the development
+  # Mac.
+  sign:
+    name: macOS sign and notarise
+    needs: [macos-dmg, hand-over]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-26
+    timeout-minutes: 80
+    environment: developer-id
+    permissions:
+      contents: read
+    outputs:
+      zip_sha256: ${{ steps.sign.outputs.zip_sha256 }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select Xcode
+        run: sudo xcode-select --switch /Applications/Xcode_26.5.app
+      - name: Download the unsigned bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: garim-macos-arm64-unsigned-bundle
+          path: ${{ runner.temp }}/in
+      - name: Compare the bundle's hash
+        env:
+          BUNDLE_SHA256: ${{ needs.macos-dmg.outputs.bundle_sha256 }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=("$RUNNER_TEMP"/in/*.zip)
+          if [[ ${#archives[@]} != 1 ]]; then
+            echo "::error::${#archives[@]} archives were downloaded, not one"
+            exit 1
+          fi
+          if [[ ! $BUNDLE_SHA256 =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::the image job's bundle_sha256 is not 64 lower-case hex digits"
+            exit 1
+          fi
+          sha256=$(shasum -a 256 "${archives[0]}" | cut -d ' ' -f 1)
+          if [[ $sha256 != "$BUNDLE_SHA256" ]]; then
+            echo "::error::the downloaded archive has the SHA-256 $sha256, not the image job's $BUNDLE_SHA256"
+            exit 1
+          fi
+          echo "${archives[0]##*/}: sha256 $sha256, as the image job made it"
+      # The password is made here and masked; it is never written down. The
+      # keychain goes on the user's search list: codesign builds the
+      # certificate's chain from it.
+      - name: Make the temporary keychain
+        env:
+          DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/developer-id.keychain-db"
+          password=$(openssl rand -hex 24)
+          echo "::add-mask::$password"
+          security create-keychain -p "$password" "$keychain" >/dev/null 2>&1 || { echo "::error::the temporary keychain could not be made"; exit 1; }
+          security set-keychain-settings -lut 21600 "$keychain" >/dev/null 2>&1 || { echo "::error::the temporary keychain's settings could not be set"; exit 1; }
+          security unlock-keychain -p "$password" "$keychain" >/dev/null 2>&1 || { echo "::error::the temporary keychain could not be unlocked"; exit 1; }
+          umask 077
+          printf '%s' "$DEVELOPER_ID_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12" || { rm -f "$RUNNER_TEMP/cert.p12"; echo "::error::the certificate's value is not base64"; exit 1; }
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$DEVELOPER_ID_P12_PASSWORD" -f pkcs12 -x -T /usr/bin/codesign >/dev/null 2>&1 || { rm -f "$RUNNER_TEMP/cert.p12"; echo "::error::the Developer ID certificate could not be imported"; exit 1; }
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null 2>&1 || { echo "::error::the key's partition list could not be set"; exit 1; }
+          listed="$(security list-keychains -d user)" || { echo "::error::the user's keychain search list could not be read"; exit 1; }
+          searched=()
+          while IFS= read -r path; do path=${path#*\"}; path=${path%\"}; if [[ -n $path ]]; then searched+=("$path"); fi; done <<< "$listed"
+          security list-keychains -d user -s "$keychain" ${searched[@]+"${searched[@]}"} >/dev/null 2>&1 || { echo "::error::the temporary keychain could not be put on the search list"; exit 1; }
+          echo "the temporary keychain holds the Developer ID certificate"
+      # Apple's Developer ID intermediate (G2) where the runner's image lacks
+      # it: the published file, taken only with its pinned SHA-256 (DER: the
+      # file's own hash; read from Apple's file on 2026-12-16 and equal to
+      # the fingerprint read from an installed Garim's signature).
+      - name: Make sure the Developer ID intermediate is present
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/developer-id.keychain-db"
+          pin=f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a
+          found="$(security find-certificate -a -Z -c "Developer ID Certification Authority" 2>/dev/null || true)"
+          hashes=$(printf '%s\n' "$found" | sed -n 's/^SHA-256 hash: //p' | tr 'A-F' 'a-f')
+          if grep -qx "$pin" <<< "$hashes"; then
+            echo "the Developer ID intermediate is on the search list"
+            exit 0
+          fi
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          if [[ $(shasum -a 256 "$RUNNER_TEMP/DeveloperIDG2CA.cer" | cut -d ' ' -f 1) != "$pin" ]]; then
+            echo "::error::Apple's Developer ID intermediate does not have the pinned SHA-256"
+            exit 1
+          fi
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$keychain" >/dev/null 2>&1 || { echo "::error::the Developer ID intermediate could not be imported"; exit 1; }
+          echo "the Developer ID intermediate was imported from Apple's published file"
+      - name: Write the profiles and the notary key
+        env:
+          APP_PROFILE_BASE64: ${{ secrets.APP_PROFILE_BASE64 }}
+          EXTENSION_PROFILE_BASE64: ${{ secrets.EXTENSION_PROFILE_BASE64 }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "$APP_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/app.provisionprofile" || { echo "::error::the app's profile is not base64"; exit 1; }
+          printf '%s' "$EXTENSION_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/extension.provisionprofile" || { echo "::error::the extension's profile is not base64"; exit 1; }
+          printf '%s\n' "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8"
+          xcrun notarytool store-credentials garim-notary --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --keychain "$RUNNER_TEMP/developer-id.keychain-db" >/dev/null 2>&1 || { rm -f "$RUNNER_TEMP/notary.p8"; echo "::error::the notary credential could not be stored"; exit 1; }
+          rm -f "$RUNNER_TEMP/notary.p8"
+          echo "the profiles are written and the notary credential is stored"
+      # Form C: no credential in this step's environment; the key is
+      # reachable only through the keychain file.
+      - name: Sign, notarise and staple
+        env:
+          BUNDLE_SHA256: ${{ needs.macos-dmg.outputs.bundle_sha256 }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=("$RUNNER_TEMP"/in/*.zip)
+          if [[ ${#archives[@]} != 1 ]]; then
+            echo "::error::${#archives[@]} archives were downloaded, not one"
+            exit 1
+          fi
+          archive=${archives[0]}
+          mkdir "$RUNNER_TEMP/signed"
+          platform/macos/scripts/release.sh --sign-bundle "$archive" --bundle-sha256 "$BUNDLE_SHA256" --app-profile "$RUNNER_TEMP/app.provisionprofile" --extension-profile "$RUNNER_TEMP/extension.provisionprofile" --notary-profile garim-notary --keychain "$RUNNER_TEMP/developer-id.keychain-db" --out "$RUNNER_TEMP/signed"
+      # The value sign-update.yml is started with.
+      - name: Record the update archive's hash
+        id: sign
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          sums=("$RUNNER_TEMP"/signed/*.zip.sha256)
+          if [[ ${#sums[@]} != 1 ]]; then
+            echo "::error::${#sums[@]} update archive checksum files in $RUNNER_TEMP/signed, not one"
+            exit 1
+          fi
+          zip_sha256=$(cut -d ' ' -f 1 < "${sums[0]}")
+          if [[ ! $zip_sha256 =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::${sums[0]##*/} does not start with 64 lower-case hex digits"
+            exit 1
+          fi
+          echo "${sums[0]##*/}: $zip_sha256"
+          echo "zip_sha256=$zip_sha256" >> "$GITHUB_OUTPUT"
+      # Kept for a day: `attach` takes it minutes later. While it is kept,
+      # anyone signed in to GitHub can download the signed, notarised image
+      # from the run's page, also before anyone has looked at it
+      # (accepted by the maintainer on 2026-12-15).
+      - name: Upload the signed image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: garim-macos-arm64-signed
+          path: ${{ runner.temp }}/signed/*
+          if-no-files-found: error
+          retention-days: 1
+      - name: Remove the keychain and the key files
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -f "$RUNNER_TEMP/app.provisionprofile" "$RUNNER_TEMP/extension.provisionprofile" "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/notary.p8"
+          if [[ -e "$RUNNER_TEMP/developer-id.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/developer-id.keychain-db" >/dev/null 2>&1 || { echo "::error::the temporary keychain could not be deleted"; exit 1; }
+          fi
+
+  # The draft waits for the macOS image's build (the platform being
+  # released); a red Linux or Windows check does not hold it back. It is
+  # made holding no file: the signed image, the update file and their
+  # checksum files are attached by the job `attach`, garim-update.txt by
+  # sign-update.yml.
   publish:
-    needs: [sign, macos-dmg]
+    needs: macos-dmg
     # Only a tag's push may create a release; a manual run builds and
     # uploads artifacts and never publishes (a manual run started on a tag
     # ref does not publish either).
@@ -359,19 +563,71 @@ jobs:
       contents: write
     runs-on: ubuntu-24.04
     steps:
-      # The signed manifest alone: no other artifact of this run reaches the
-      # draft. It carries its own signature, which the app verifies with its
-      # bundled key; the signed disk image is attached later by hand.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: update-manifest
-          path: artifacts
-      # The one file, by its name; a missing file fails the step instead of
-      # making an empty draft (the action's default only warns).
       - name: GitHub Release (draft)
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           draft: true
           generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: artifacts/garim-update.txt
+
+  # Attaches the signed image, the update file and their checksum files to
+  # the tag's draft, on a tag's push only. It holds no credential but this
+  # run's token; it finds the draft as sign-update.yml does, attaches only
+  # to a draft, never with `--clobber` (a second attach fails where it is
+  # seen; docs/release.md says how to clear a partial one), and reads the
+  # release back.
+  attach:
+    name: attach the signed files
+    needs: [publish, sign]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download the signed image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: garim-macos-arm64-signed
+          path: signed
+      - name: Find the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          tagged=$(jq -c --arg tag "$GITHUB_REF_NAME" '[.[] | select(.tag_name == $tag)]' <<< "$releases")
+          count=$(jq length <<< "$tagged")
+          if [[ $count != 1 ]]; then
+            echo "::error::$count releases carry the tag $GITHUB_REF_NAME, not one (docs/release.md: two drafts for one tag)"
+            exit 1
+          fi
+          if [[ $(jq -r '.[0].draft' <<< "$tagged") != true ]]; then
+            echo "::error::the release of $GITHUB_REF_NAME is not a draft"
+            exit 1
+          fi
+          echo "the draft of $GITHUB_REF_NAME is the one release with the tag"
+      - name: Attach the files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(signed/*)
+          if [[ ${#files[@]} != 4 ]]; then
+            echo "::error::${#files[@]} signed files were downloaded, not four"
+            exit 1
+          fi
+          gh release upload --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "${files[@]}"
+      - name: Read the release back
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          tagged=$(jq -c --arg tag "$GITHUB_REF_NAME" '[.[] | select(.tag_name == $tag)]' <<< "$releases")
+          names=$(printf '%s\n' signed/* | sed 's|^signed/||' | jq -R . | jq -sc sort)
+          if [[ $(jq --argjson names "$names" 'length == 1 and .[0].draft == true and ([.[0].assets[] | select(.state == "uploaded") | .name] | sort) == $names' <<< "$tagged") != true ]]; then
+            echo "::error::after the upload the draft of $GITHUB_REF_NAME does not hold exactly the four signed files, uploaded; look at the tag's releases before anything is published"
+            exit 1
+          fi
+          echo "the four signed files are attached to the draft of $GITHUB_REF_NAME"

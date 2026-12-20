@@ -1197,7 +1197,7 @@ fn a_setting_changed_during_a_start_reaches_the_loop_in_that_turn() {
     rig.show();
     rig.gate.wait_entered();
     let mut changed = settings(FaceLostSetting::StrongBlur);
-    changed.render = render(OTHER_COLOUR);
+    changed.render.mosaic = garim_render::MosaicSize::Coarse;
     rig.answers(move |keeper| keeper.set_settings(changed));
     rig.gate.open();
     rig.running(1);
@@ -1210,7 +1210,7 @@ fn a_setting_changed_during_a_start_reaches_the_loop_in_that_turn() {
     rig.last_feed().deliver(1, 0);
     observer.wait_for(2, GUARD).unwrap();
     assert!(
-        filled(&observer.record(1).unwrap(), face_a(), OTHER_COLOUR),
+        filled(&observer.record(1).unwrap(), face_a(), CHECKER_MEAN),
         "the change waited for a later turn"
     );
 }
@@ -1221,7 +1221,7 @@ fn a_setting_changed_while_a_start_runs_wins() {
     rig.show();
     rig.gate.wait_entered();
     let mut changed = settings(FaceLostSetting::StrongBlur);
-    changed.render = render(OTHER_COLOUR);
+    changed.render.mosaic = garim_render::MosaicSize::Coarse;
     rig.answers(move |keeper| keeper.set_settings(changed));
     rig.gate.open();
     rig.running(1);
@@ -1232,7 +1232,7 @@ fn a_setting_changed_while_a_start_runs_wins() {
     rig.last_feed().deliver(1, 0);
     observer.wait_for(2, GUARD).unwrap();
     assert!(
-        filled(&observer.record(1).unwrap(), face_a(), OTHER_COLOUR),
+        filled(&observer.record(1).unwrap(), face_a(), CHECKER_MEAN),
         "the loop runs with the older setting"
     );
 }
@@ -1763,14 +1763,24 @@ fn settings_reach_a_running_loop_and_a_loop_started_later() {
     rig.running(1);
     rig.feed();
     rig.wait_sent(1);
-    let mut changed = settings(FaceLostSetting::StrongBlur);
-    changed.render = render(OTHER_COLOUR);
-    rig.keeper().set_settings(changed);
-    rig.wait_turn();
+    // Before the change, under 보통, face A's 3x3 blocks do not hold the
+    // 크게 mean.
     let observer = rig.last_feed().observer();
     rig.last_feed().deliver(1, 0);
     observer.wait_for(2, GUARD).unwrap();
-    assert!(filled(&observer.record(1).unwrap(), face_a(), OTHER_COLOUR));
+    let before = observer.record(1).unwrap();
+    assert_eq!(
+        (before.policy, before.fallback),
+        (PolicyOutput::Covered, None)
+    );
+    assert!(!filled(&before, face_a(), CHECKER_MEAN));
+    let mut changed = settings(FaceLostSetting::StrongBlur);
+    changed.render.mosaic = garim_render::MosaicSize::Coarse;
+    rig.keeper().set_settings(changed);
+    rig.wait_turn();
+    rig.last_feed().deliver(2, 100);
+    observer.wait_for(3, GUARD).unwrap();
+    assert!(filled(&observer.record(2).unwrap(), face_a(), CHECKER_MEAN));
     rig.keeper().not_shown();
     rig.stopped();
     rig.show();
@@ -1781,7 +1791,7 @@ fn settings_reach_a_running_loop_and_a_loop_started_later() {
     let observer = rig.last_feed().observer();
     rig.last_feed().deliver(1, 0);
     observer.wait_for(2, GUARD).unwrap();
-    assert!(filled(&observer.record(1).unwrap(), face_a(), OTHER_COLOUR));
+    assert!(filled(&observer.record(1).unwrap(), face_a(), CHECKER_MEAN));
 }
 
 #[test]
@@ -3514,6 +3524,111 @@ fn the_views_count_with_a_loop_is_the_keepers_copy_with_the_session_overrides() 
     }
 }
 
+// The time the keeper copied the count, for the update's install
+// (ADR-0029): the turn's own clock, never the time the system measured it.
+
+#[test]
+fn the_count_carries_the_turn_it_was_copied_on() {
+    let rig = reader_rig(ReaderCount::Known(0));
+    rig.wait_turn();
+    assert_eq!(
+        rig.keeper().readers_taken(),
+        (ReaderCount::Known(0), Some(rig.now()))
+    );
+}
+
+#[test]
+fn the_time_moves_with_each_turn_that_copies() {
+    let rig = reader_rig(ReaderCount::Known(0));
+    rig.wait_turn();
+    let first = rig.now();
+    rig.advance(Duration::from_secs(3));
+    rig.wait_turn();
+    assert_eq!(
+        rig.keeper().readers_taken(),
+        (ReaderCount::Known(0), Some(first + Duration::from_secs(3)))
+    );
+}
+
+#[test]
+fn an_idle_turn_copies_the_count_and_its_time() {
+    let rig = reader_rig_attempting(Arc::new(|_| Attempt::Fail(ABSENT)), ReaderCount::Known(2));
+    rig.wait(|view| view.start_error.is_some());
+    rig.advance(Duration::from_secs(5));
+    rig.readers_now(ReaderCount::Known(0));
+    assert_eq!(rig.view().phase, Phase::Idle);
+    assert_eq!(
+        rig.keeper().readers_taken(),
+        (ReaderCount::Known(0), Some(rig.now()))
+    );
+}
+
+#[test]
+fn a_running_loops_turn_copies_the_count_and_its_time() {
+    let mut rig = reader_rig(ReaderCount::Known(1));
+    rig.running(1);
+    rig.feed();
+    for _ in 0..2 {
+        rig.advance(Duration::from_secs(2));
+        rig.wait_turn();
+        let view = rig.view();
+        assert_eq!(view.phase, Phase::Running);
+        assert_eq!(view.readers, ReaderCount::Known(1));
+        assert_eq!(
+            rig.keeper().readers_taken(),
+            (view.readers, Some(rig.now()))
+        );
+    }
+}
+
+/// A source that answered a count and then answers none: the old count
+/// stays with the time it was copied, and so ages.
+#[test]
+fn a_turn_without_a_count_leaves_the_old_time_to_age() {
+    let withheld = Arc::new(AtomicBool::new(false));
+    let rig = reader_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(0),
+        SessionState::Owner,
+        Faults {
+            demand_withheld: Some(Arc::clone(&withheld)),
+            ..Faults::default()
+        },
+    );
+    rig.wait_turn();
+    let copied = rig.now();
+    withheld.store(true, Ordering::SeqCst);
+    rig.advance(Duration::from_secs(3));
+    rig.turns(3);
+    assert_eq!(
+        rig.keeper().readers_taken(),
+        (ReaderCount::Known(0), Some(copied))
+    );
+}
+
+/// The loop's signals know a count, but the source answers none: the
+/// keeper made no copy, and nothing falls back to the signals.
+#[test]
+fn no_copy_gives_unknown_and_no_time() {
+    let mut rig = rig_with_faults(Faults {
+        readers: Some(Arc::new(Mutex::new(ReaderCount::Known(1)))),
+        ..Faults::default()
+    });
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait(|view| view.readers == ReaderCount::Known(1));
+    assert_eq!(rig.keeper().readers_taken(), (ReaderCount::Unknown, None));
+}
+
+#[test]
+fn a_source_without_a_count_leaves_no_time() {
+    let rig = rig();
+    rig.turns(3);
+    assert_eq!(rig.keeper().readers_taken(), (ReaderCount::Unknown, None));
+}
+
 /// The log line is pinned by a unit test in `keeper.rs`, on the calling
 /// thread; here, that the keeper reads it as unknown and lives.
 #[test]
@@ -3869,6 +3984,26 @@ fn no_loop_is_started_for_a_reader_until_the_app_allows_it() {
         (view.phase, view.readers),
         (Phase::Idle, ReaderCount::Known(1))
     );
+}
+
+/// The app's hold of readers after an update reaches the keeper only as
+/// reader starts not allowed; the source must still be asked for its
+/// readers in every turn, with no window, whatever the switch says: that
+/// call makes the source and its reader watch, whose looks the driver's
+/// "the listed camera stays" needs (ADR-0029, the amendment's item 4).
+#[test]
+fn the_hold_does_not_keep_the_source_from_being_asked() {
+    let rig = reader_starts_off_rig();
+    for allowed in [None, Some(false), Some(true), Some(false)] {
+        if let Some(allowed) = allowed {
+            rig.keeper().allow_reader_starts(allowed);
+        }
+        rig.wait_turn();
+        let before = rig.turns_taken();
+        rig.turns(3);
+        let asked = rig.turns_taken() - before;
+        assert!(asked >= 3, "{allowed:?}: asked {asked} times in 3 turns");
+    }
 }
 
 #[test]
@@ -4273,6 +4408,253 @@ fn a_choice_set_after_a_turns_look_reaches_the_start_of_that_turn() {
     gate.open();
     rig.running(1);
     assert_eq!(rig.choices(), [chosen("b")]);
+}
+
+/// A turn that copied "shown" and is held before its start does not start
+/// once the window stopped asking: the window that then reads `Idle` knows
+/// no start follows. Nothing failed, so nothing is recorded, and the next
+/// show starts as usual.
+#[test]
+fn a_start_decided_before_the_window_stopped_asking_is_dropped() {
+    let listing = Gate::default();
+    let hold = Gate::default();
+    let armed = Arc::new(AtomicBool::new(false));
+    let rig = rig_with_faults(Faults {
+        listing_hold: Some(listing.clone()),
+        readers_hold: Some((hold.clone(), Arc::clone(&armed))),
+        ..Faults::default()
+    });
+    rig.turns(2);
+    // Hold a turn at its end, so that the next turn's look is the first
+    // one after the show and is held right after it.
+    rig.list();
+    listing.wait_entered();
+    armed.store(true, Ordering::SeqCst);
+    rig.show();
+    listing.open();
+    hold.wait_entered();
+    rig.keeper().not_shown();
+    hold.open();
+    rig.turns(3);
+    assert_eq!(rig.starts(), 0, "a start followed the end of the demand");
+    let view = rig.view();
+    assert_eq!(view.phase, Phase::Idle);
+    assert_eq!(view.start_error, None);
+    rig.show();
+    rig.running(1);
+    assert_eq!(rig.starts(), 1);
+}
+
+/// The same for a reader's start held after its look while the app forbids
+/// reader starts.
+#[test]
+fn a_reader_start_decided_before_reader_starts_were_forbidden_is_dropped() {
+    let hold = Gate::default();
+    let armed = Arc::new(AtomicBool::new(false));
+    let rig = reader_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(0),
+        SessionState::Owner,
+        Faults {
+            readers_hold: Some((hold.clone(), Arc::clone(&armed))),
+            ..Faults::default()
+        },
+    );
+    // Reader starts are allowed in every look from here on.
+    rig.turns(2);
+    armed.store(true, Ordering::SeqCst);
+    hold.wait_entered();
+    *rig.faults.demand.as_ref().unwrap().lock().unwrap() = ReaderCount::Known(1);
+    rig.keeper().allow_reader_starts(false);
+    hold.open();
+    rig.turns(3);
+    assert_eq!(rig.starts(), 0, "a reader start followed the switch");
+    let view = rig.view();
+    assert_eq!(view.phase, Phase::Idle);
+    assert_eq!(view.start_error, None);
+    rig.keeper().allow_reader_starts(true);
+    rig.running(1);
+    assert_eq!(rig.starts(), 1);
+}
+
+/// Gates that hold a turn right after its look: `listing` holds the turn
+/// before it at its end, `hold` the turn itself in the source's `readers`.
+/// One use per rig: an opened gate stays open.
+#[derive(Default)]
+struct Held {
+    listing: Gate,
+    hold: Gate,
+    armed: Arc<AtomicBool>,
+}
+
+impl Held {
+    fn faults(&self, faults: Faults) -> Faults {
+        Faults {
+            listing_hold: Some(self.listing.clone()),
+            readers_hold: Some((self.hold.clone(), Arc::clone(&self.armed))),
+            ..faults
+        }
+    }
+
+    /// Holds a turn at its end, runs `change`, and holds the next turn,
+    /// whose look is the first one after `change`, right after that look.
+    fn after(&self, rig: &Rig, change: impl FnOnce(&Rig)) {
+        rig.list();
+        self.listing.wait_entered();
+        self.armed.store(true, Ordering::SeqCst);
+        change(rig);
+        self.listing.open();
+        self.hold.wait_entered();
+    }
+
+    /// Lets the held turn go on to its step.
+    fn go_on(&self) {
+        self.hold.open();
+    }
+}
+
+/// Lets three turns pass and checks that none started a loop or recorded
+/// a failure.
+fn nothing_started(rig: &Rig) {
+    rig.turns(3);
+    assert_eq!(rig.starts(), 0, "a start followed the end of its demand");
+    let view = rig.view();
+    assert_eq!(view.phase, Phase::Idle);
+    assert_eq!(view.start_error, None);
+}
+
+/// A turn decided a start with the window shown and a reader counted; the
+/// window hid before the start began. The reader still wants the loop, so
+/// that turn starts it, as a reader's start: the spacing runs from it.
+#[test]
+fn a_window_start_dropped_by_a_hide_still_starts_for_a_counted_reader() {
+    let held = Held::default();
+    let mut rig = reader_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(1),
+        SessionState::Owner,
+        held.faults(Faults::default()),
+    );
+    // A reader's start at 0 s, ended: a reader's own start is not due
+    // again before 10 s.
+    rig.running(1);
+    rig.feed();
+    rig.readers_now(ReaderCount::Known(0));
+    rig.stopped();
+    rig.advance(Duration::from_secs(5));
+    held.after(&rig, Rig::show);
+    *rig.faults.demand.as_ref().unwrap().lock().unwrap() = ReaderCount::Known(1);
+    rig.keeper().not_shown();
+    held.go_on();
+    // At 5 s only the held turn's start can start loop 2.
+    rig.running(2);
+    rig.feed();
+    // At 11 s the first start's spacing has passed and this one's (from
+    // 5 s) has not: a new demand waits.
+    rig.readers_now(ReaderCount::Known(0));
+    rig.stopped();
+    rig.advance(Duration::from_secs(6));
+    rig.readers_now(ReaderCount::Known(1));
+    rig.turns(2);
+    assert_eq!(rig.starts(), 2, "the start was not spaced as a reader's");
+    rig.advance(Duration::from_secs(4));
+    rig.running(3);
+}
+
+#[test]
+fn a_start_whose_lease_ran_out_before_it_began_is_dropped() {
+    let held = Held::default();
+    let rig = rig_with_faults(held.faults(Faults::default()));
+    rig.turns(2);
+    held.after(&rig, |rig| rig.keeper().shown(rig.now()));
+    rig.advance(PAST);
+    held.go_on();
+    nothing_started(&rig);
+    rig.show();
+    rig.running(1);
+    assert_eq!(rig.starts(), 1);
+}
+
+#[test]
+fn a_start_decided_before_the_session_locked_is_dropped() {
+    let held = Held::default();
+    let rig = rig_with_faults(held.faults(Faults::default()));
+    rig.turns(2);
+    held.after(&rig, Rig::show);
+    rig.lock();
+    held.go_on();
+    nothing_started(&rig);
+    rig.unlock();
+    rig.show();
+    rig.running(1);
+    assert_eq!(rig.starts(), 1);
+}
+
+#[test]
+fn a_start_decided_before_the_session_locked_is_dropped_for_a_reader() {
+    let held = Held::default();
+    let rig = reader_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(0),
+        SessionState::Owner,
+        held.faults(Faults::default()),
+    );
+    rig.turns(2);
+    held.after(&rig, |_| {});
+    *rig.faults.demand.as_ref().unwrap().lock().unwrap() = ReaderCount::Known(1);
+    rig.lock();
+    held.go_on();
+    nothing_started(&rig);
+    // The count that stands at the unlock starts the loop.
+    rig.unlock();
+    rig.running(1);
+    assert_eq!(rig.starts(), 1);
+}
+
+/// The re-check asks about the demand when the start begins, not about the
+/// turn's copy: a window shown again by then is a window that is shown.
+#[test]
+fn a_window_shown_again_before_the_held_turn_goes_on_starts() {
+    let held = Held::default();
+    let rig = rig_with_faults(held.faults(Faults::default()));
+    rig.turns(2);
+    held.after(&rig, Rig::show);
+    rig.keeper().not_shown();
+    rig.show();
+    held.go_on();
+    rig.running(1);
+    assert_eq!(rig.starts(), 1);
+}
+
+#[test]
+fn a_retry_whose_demand_ended_before_it_began_is_dropped_and_keeps_the_earlier_error() {
+    let held = Held::default();
+    let rig = rig_faulty(
+        Arc::new(|k| {
+            if k == 0 {
+                Attempt::Fail(BUSY)
+            } else {
+                Attempt::Start
+            }
+        }),
+        Arc::new(|_| Setup::default()),
+        settings(FaceLostSetting::StrongBlur),
+        held.faults(Faults::default()),
+    );
+    rig.show();
+    rig.wait(|view| view.start_error == Some(start_failed(BUSY)));
+    held.after(&rig, |rig| rig.retry(RetryCause::User));
+    rig.keeper().not_shown();
+    held.go_on();
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "the retry started after the demand ended");
+    assert_eq!(rig.view().start_error, Some(start_failed(BUSY)));
+    rig.show();
+    rig.wait(|view| view.phase == Phase::Running);
+    assert_eq!(rig.starts(), 2);
 }
 
 #[test]

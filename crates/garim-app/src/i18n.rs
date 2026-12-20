@@ -25,9 +25,15 @@ use crate::platform::{SYSTEM, System};
 use crate::updater::Version;
 use crate::view_model::{AppName, Message};
 
-/// About's sentence for a newer release ([`Strings::update_newer`]), the
+/// 버전's sentence for a newer release ([`Strings::update_newer`]), the
 /// one message that takes `$version` and `$date`.
 pub(crate) const UPDATE_NEWER_ID: &str = "about-update-newer";
+
+/// The licence screen's sentence that Garim's own licence text comes with
+/// Garim and that the GNU General Public License can also be read at an
+/// address ([`Strings::licences_notice_texts`]); it says nothing of where
+/// the listed parts' texts are. The one message that takes `$address`.
+pub(crate) const LICENCES_NOTICE_TEXTS_ID: &str = "licences-notice-texts";
 
 const EN_STATE: &str = include_str!("../../../i18n/en/state.ftl");
 const KO_STATE: &str = include_str!("../../../i18n/ko/state.ftl");
@@ -239,13 +245,29 @@ impl Strings {
         self.format_with(id, &[("name", name)])
     }
 
-    /// About's sentence for a newer release, with `version` as `$version`
+    /// 버전's sentence for a newer release, with `version` as `$version`
     /// and its release date `date`, as the signed file wrote it, as
     /// `$date`; both enter only as arguments and are shown as given. Falls
     /// back as [`Strings::text`] does.
     pub(crate) fn update_newer(&self, version: &Version, date: &str) -> String {
         let version = version.to_string();
         self.format_with(UPDATE_NEWER_ID, &[("version", &version), ("date", date)])
+    }
+
+    /// One of 버전's install lines, `id`, with `version` as `$version`; it
+    /// enters only as that argument and is shown as given. Falls back as
+    /// [`Strings::text`] does.
+    pub(crate) fn install_line(&self, id: &str, version: &Version) -> String {
+        let version = version.to_string();
+        self.format_with(id, &[("version", &version)])
+    }
+
+    /// The licence screen's sentence that Garim's own licence text comes
+    /// with it, with `address`, where the licence can also be read, as
+    /// `$address`; it enters only as that argument and is shown as given.
+    /// Falls back as [`Strings::text`] does.
+    pub(crate) fn licences_notice_texts(&self, address: &str) -> String {
+        self.format_with(LICENCES_NOTICE_TEXTS_ID, &[("address", address)])
     }
 
     fn from_sources(locale: Locale, system: System, chosen: &[&str], english: &[&str]) -> Strings {
@@ -409,10 +431,10 @@ mod tests {
     use super::*;
     use crate::start::START_IDS;
     use crate::view_model::{Picture, STATE_IDS, STRIP_CLOSE_ID, StateView, one_view_per_row};
-    use crate::window::about_view::ABOUT_IDS;
     use crate::window::chrome::WINDOW_IDS;
     use crate::window::controls::CONTROLS_IDS;
     use crate::window::help_view::HELP_IDS;
+    use crate::window::info_view::{ABOUT_IDS, INSTALL_LINE_IDS};
     use crate::window::settings_view::{SETTINGS_IDS, SETTINGS_NAME_IDS};
     use crate::window::setup_view::SETUP_IDS;
     use proptest::prelude::*;
@@ -463,6 +485,19 @@ mod tests {
         id == UPDATE_NEWER_ID
     }
 
+    /// 버전's install lines: `$version` alone.
+    fn takes_version_alone(id: &str) -> bool {
+        INSTALL_LINE_IDS.contains(&id)
+    }
+
+    /// The address the tests format into the licence notice's second
+    /// sentence.
+    const ADDRESS: &str = "https://example.org/licences/";
+
+    fn takes_address(id: &str) -> bool {
+        id == LICENCES_NOTICE_TEXTS_ID
+    }
+
     /// The arguments `id` takes, with the tests' values for them.
     fn argument(id: &str) -> &'static [(&'static str, &'static str)] {
         if takes_app(id) {
@@ -471,9 +506,61 @@ mod tests {
             &[("name", CAMERA_NAME)]
         } else if takes_version(id) {
             &[("version", VERSION), ("date", DATE)]
+        } else if takes_version_alone(id) {
+            &[("version", VERSION)]
+        } else if takes_address(id) {
+            &[("address", ADDRESS)]
         } else {
             &[]
         }
+    }
+
+    /// How a message of the licence screens is marked in the two files.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Mark {
+        /// A name: the same text in both languages, unmarked in both.
+        Name,
+        /// A draft in both languages.
+        Draft,
+        /// A draft in English; the Korean is the maintainer's own words,
+        /// unmarked.
+        KoreanIsTheMaintainers,
+    }
+
+    /// The licence screens' messages in `about.ftl`, each with its mark.
+    const LICENCES_STRINGS: [(&str, Mark); 27] = [
+        ("licences-onnx-runtime-licence", Mark::Draft),
+        ("licences-lucide-licence", Mark::Draft),
+        ("licences-fluent-pseudo-licence", Mark::Draft),
+        ("licences-backgrounds-licence", Mark::Draft),
+        ("licences-splitmix-licence", Mark::Draft),
+        ("licences-heading", Mark::Draft),
+        ("licences-notice-terms", Mark::Draft),
+        (LICENCES_NOTICE_TEXTS_ID, Mark::Draft),
+        ("licences-yunet", Mark::Name),
+        ("licences-face-landmarks", Mark::Name),
+        ("licences-selfie-landscape", Mark::Name),
+        ("licences-selfie-multiclass", Mark::Name),
+        ("licences-onnx-runtime", Mark::Name),
+        ("licences-pretendard", Mark::Name),
+        ("licences-noto-emoji", Mark::Name),
+        ("licences-lucide", Mark::Name),
+        ("licences-mediapipe", Mark::Name),
+        ("licences-seed", Mark::Name),
+        ("licences-fluent-pseudo", Mark::Name),
+        ("licences-backgrounds", Mark::Draft),
+        ("licences-libdshowcapture", Mark::Name),
+        ("licences-splitmix", Mark::Name),
+        ("licences-inno-setup", Mark::Name),
+        ("licences-rust-libraries", Mark::Draft),
+        ("licences-rust-libraries-licence", Mark::Draft),
+        ("licences-full-text-link", Mark::KoreanIsTheMaintainers),
+        ("licence-text-title", Mark::Name),
+    ];
+
+    /// The licence screens' message ids.
+    fn licences_ids() -> impl Iterator<Item = &'static str> {
+        LICENCES_STRINGS.iter().map(|(id, _)| *id)
     }
 
     /// A file's message identifiers: lines `id = ...` (Fluent also allows
@@ -516,6 +603,7 @@ mod tests {
             args.set("name", CAMERA_NAME);
             args.set("version", VERSION);
             args.set("date", DATE);
+            args.set("address", ADDRESS);
         }
         if let Some(system) = system {
             args.set("system", system);
@@ -597,6 +685,12 @@ mod tests {
             assert!(SETTINGS_NAME_IDS.iter().all(|id| ids.contains(id)));
         }
         assert_every_id_exists(ABOUT_IDS);
+        for source in [EN_ABOUT, KO_ABOUT] {
+            let ids = ids_in(source);
+            for id in licences_ids() {
+                assert!(ids.contains(id), "{id}");
+            }
+        }
     }
 
     #[test]
@@ -630,6 +724,15 @@ mod tests {
             if list == SETTINGS_IDS {
                 named.extend(SETTINGS_NAME_IDS);
             }
+            // The about files also hold the licence screen's messages.
+            if list == ABOUT_IDS {
+                named.extend(licences_ids());
+            }
+            // The controls files also hold the open panel's file type name,
+            // which the system's panel shows, not the window.
+            if list == CONTROLS_IDS {
+                named.insert(crate::window::app::OWN_FILTER_ID);
+            }
             assert!(ids_in(source).is_subset(&named), "{name}");
             // The line scan above would miss terms and attributes.
             for line in source.lines() {
@@ -654,7 +757,7 @@ mod tests {
 
     /// The fixed argument list: `$app` for the messages that name an
     /// application, `$name` for the two that name a camera, `$version`
-    /// and `$date` for About's newer-version sentence, and nothing for any
+    /// and `$date` for 버전's newer-version sentence, and nothing for any
     /// other.
     #[test]
     fn messages_with_app_use_the_app_argument_and_others_do_not() {
@@ -666,8 +769,13 @@ mod tests {
                 assert_eq!(with.contains(CAMERA_NAME), takes_name(id), "{name} {id}");
                 let dated = with.contains(VERSION) && with.contains(DATE);
                 assert_eq!(dated, takes_version(id), "{name} {id}");
+                let versioned = with.contains(VERSION) && !with.contains(DATE);
+                assert_eq!(versioned, takes_version_alone(id), "{name} {id}");
+                let addressed = with.contains(ADDRESS);
+                assert_eq!(addressed, takes_address(id), "{name} {id}");
                 let (_, errors) = format_raw(source, id, None, Some("linux"));
                 let takes = takes_app(id) || takes_name(id) || takes_version(id);
+                let takes = takes || takes_version_alone(id) || takes_address(id);
                 assert_eq!(errors > 0, takes, "{name} {id}");
             }
         }
@@ -800,7 +908,7 @@ mod tests {
             (
                 Locale::Ko,
                 KO_WINDOW,
-                "가림 창을 열 수 없어서 Garim Camera로 카메라 화면을 보낼 수 없어요. 이 컴퓨터의 그래픽 드라이버를 업데이트하면 해결될 수 있어요.",
+                "가림 창을 열 수 없어서 Garim Camera로 카메라 영상을 보낼 수 없어요. 이 컴퓨터의 그래픽 드라이버를 업데이트하면 해결될 수 있어요.",
             ),
         ];
         for (locale, source, text) in pairs {
@@ -887,8 +995,9 @@ mod tests {
             let ids = STATE_IDS.iter().chain(START_IDS).chain(WINDOW_IDS);
             let ids = ids.chain(TRAY_IDS).chain(CONTROLS_IDS);
             let ids = ids.chain(SETTINGS_IDS).chain(SETTINGS_NAME_IDS);
-            let ids = ids.chain(ABOUT_IDS).chain(SETUP_IDS);
-            for id in ids.chain(HELP_IDS) {
+            let ids = ids.chain(ABOUT_IDS).chain(SETUP_IDS).copied();
+            for id in ids.chain(HELP_IDS.iter().copied()).chain(licences_ids()) {
+                let id = &id;
                 if [PERMISSION_TITLE, PERMISSION_BODY].contains(id) {
                     continue;
                 }
@@ -966,20 +1075,24 @@ mod tests {
         );
         assert_eq!(
             korean.label("state-strip-as-is-last-sent"),
-            "가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 화면이 남아 있을 수 있어요"
+            "가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 영상이 남아 있을 수 있어요"
         );
         assert_eq!(
             korean.label("state-strip-other-feeder"),
-            "다른 프로그램이 Garim Camera에 화면을 보내고 있어요. 가림의 화면이 아니에요"
+            "다른 프로그램이 Garim Camera에 영상을 보내고 있어요. 가림의 영상이 아니에요"
         );
+        // The Korean is the maintainer's accepted text; the English a draft.
+        let solid = "state-strip-face-lost-solid";
         assert_eq!(
-            korean.label("state-strip-face-lost-image"),
-            "얼굴을 못 찾아서 배경 이미지를 보내고 있어요"
+            korean.label(solid),
+            "얼굴을 못 찾아서 검은 영상을 보내고 있어요"
         );
+        assert!(!marked_draft(KO_STATE, solid), "{solid} is still marked");
+        assert!(marked_draft(EN_STATE, solid), "en {solid} is not marked");
         assert_eq!(korean.label("state-badge-not-connected"), "연결 안 됨");
         assert_eq!(
             korean.label("state-strip-not-feeding"),
-            "Garim Camera에 화면을 보내지 못하고 있어요. 회의 앱에는 나가지 않아요"
+            "Garim Camera에 영상을 보내지 못하고 있어요. 회의 앱에는 나가지 않아요"
         );
         // ui-spec section 5's menu items.
         assert_eq!(korean.label("tray-open"), "가림 열기");
@@ -1155,6 +1268,82 @@ mod tests {
         }
     }
 
+    /// Every Korean source by its file name: the app's bundle and the two
+    /// read only by the platform builds.
+    const KO_SOURCES: [(&str, &str); 11] = [
+        ("state.ftl", KO_STATE),
+        ("start.ftl", KO_START),
+        ("window.ftl", KO_WINDOW),
+        ("tray.ftl", KO_TRAY),
+        ("controls.ftl", KO_CONTROLS),
+        ("settings.ftl", KO_SETTINGS),
+        ("about.ftl", KO_ABOUT),
+        ("setup.ftl", KO_SETUP),
+        ("help.ftl", KO_HELP),
+        ("macos.ftl", KO_MACOS),
+        ("installer.ftl", KO_INSTALLER),
+    ];
+
+    /// A Korean file added under `i18n/ko` without a place in
+    /// [`KO_SOURCES`] would escape the word guard below.
+    #[test]
+    fn ko_sources_name_every_korean_file() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../i18n/ko");
+        let on_disk: BTreeSet<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".ftl"))
+            .collect();
+        let listed: BTreeSet<String> = KO_SOURCES
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        assert_eq!(on_disk, listed);
+    }
+
+    /// The Korean strings call the camera picture 영상. 화면 stays only
+    /// where it means a display (`start-no-local-display`, and the second
+    /// one of `help-blurred-1`: "look straight at the screen"), in the
+    /// maintainer's own story (`about-readme-2`, the README's text), and
+    /// where it means a screen of Garim's window (`about-install-leaving`:
+    /// "leaving this screen", 버전, stops the installation). A new
+    /// 화면 fails here so that its author decides which it means. Every
+    /// line that is not a comment counts for the message whose `id =` line
+    /// came last, so continuation and variant lines count too; the total
+    /// catches a line before any id. Read by lines from text with either
+    /// line ending, so a CRLF checkout reads the same.
+    #[test]
+    fn korean_strings_say_hwamyeon_only_for_a_display_or_the_story() {
+        const WORD: &str = "화면";
+        let expected = BTreeMap::from([
+            ("about-install-leaving".to_owned(), 1),
+            ("about-readme-2".to_owned(), 1),
+            ("help-blurred-1".to_owned(), 1),
+            ("start-no-local-display".to_owned(), 2),
+        ]);
+        for ending in ["\n", "\r\n"] {
+            let mut per_message: BTreeMap<String, usize> = BTreeMap::new();
+            let mut total = 0;
+            for (name, source) in KO_SOURCES {
+                let text = source.replace("\r\n", "\n").replace('\n', ending);
+                let mut current: Option<&str> = None;
+                for line in text.lines().filter(|line| !line.starts_with('#')) {
+                    if let Some(id) = scanned_id(line) {
+                        current = Some(id);
+                    }
+                    let count = line.matches(WORD).count();
+                    total += count;
+                    if count > 0 {
+                        let id = current.unwrap_or(name);
+                        *per_message.entry(id.to_owned()).or_default() += count;
+                    }
+                }
+            }
+            assert_eq!(per_message, expected, "{ending:?}");
+            assert_eq!(total, 5, "{ending:?}");
+        }
+    }
+
     #[test]
     fn the_limited_rights_line_carries_its_draft_marks() {
         assert!(marked_draft(EN_START, "start-limited-rights"), "en");
@@ -1200,6 +1389,228 @@ mod tests {
         assert_eq!(ko, "회의 앱의 카메라 설정에서 Garim Camera를 골라 주세요");
     }
 
+    /// The strings of covering switched off (비활성), with their files and
+    /// texts in Korean and English, each a draft in both languages, marked
+    /// on the line directly above it. Read by lines from text with either
+    /// line ending, so a CRLF checkout reads the same.
+    const COVERING_OFF_STRINGS: [(&str, &str, &str); 6] = [
+        ("controls-style-off", "비활성", "Off"),
+        (
+            "controls-off-note",
+            "얼굴을 가리지 않아요",
+            "Faces are not covered",
+        ),
+        (
+            "state-badge-not-covering",
+            "얼굴 안 가리는 중",
+            "Not covering",
+        ),
+        (
+            "state-strip-not-covering-sent",
+            "가리는 방식이 비활성이라 얼굴을 가리지 않고 보내고 있어요",
+            "Cover style is Off, so faces are sent uncovered",
+        ),
+        (
+            "state-strip-not-covering-not-sent",
+            "가리는 방식이 비활성이에요. 얼굴을 가리지 않아요",
+            "Cover style is Off. Faces are not covered",
+        ),
+        (
+            "settings-face-lost-off-note",
+            "가리는 방식이 비활성인 동안에는 쓰이지 않아요",
+            "Not used while Cover style is Off",
+        ),
+    ];
+
+    #[test]
+    fn the_covering_off_strings_are_drafts_and_exact_in_both_languages() {
+        let (korean, english) = (Strings::new(Locale::Ko), Strings::new(Locale::En));
+        for (id, ko, en) in COVERING_OFF_STRINGS {
+            assert_eq!(korean.label(id), ko, "{id}");
+            assert_eq!(english.label(id), en, "{id}");
+        }
+        let with_app = "state-badge-not-covering-with-app";
+        for (source, expected) in [
+            (EN_STATE, "Not covering · Zoom"),
+            (KO_STATE, "얼굴 안 가리는 중 · Zoom"),
+        ] {
+            let (text, errors) = format_raw(source, with_app, Some("Zoom"), None);
+            assert_eq!(errors, 0);
+            assert_eq!(text.replace(['\u{2068}', '\u{2069}'], ""), expected);
+        }
+        let ids = COVERING_OFF_STRINGS.map(|(id, ..)| id);
+        let files = [
+            (EN_CONTROLS, KO_CONTROLS),
+            (EN_STATE, KO_STATE),
+            (EN_SETTINGS, KO_SETTINGS),
+        ];
+        for ending in ["\n", "\r\n"] {
+            for id in ids.into_iter().chain([with_app]) {
+                let (en, ko) = files
+                    .into_iter()
+                    .find(|(en, _)| ids_in(en).contains(id))
+                    .unwrap_or_else(|| panic!("{id} in no file"));
+                for (tag, source) in [("en", en), ("ko", ko)] {
+                    let text = source.replace("\r\n", "\n").replace('\n', ending);
+                    assert!(
+                        marked_covering_off_draft(&text, id),
+                        "{tag} {id} {ending:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whether the line directly above `id`'s entry in `source` is the
+    /// covering-off strings' draft mark.
+    fn marked_covering_off_draft(source: &str, id: &str) -> bool {
+        const MARK: &str = "# draft (covering off): not yet confirmed by the maintainer";
+        let lines: Vec<&str> = source.lines().collect();
+        let at = lines.iter().position(|line| scanned_id(line) == Some(id));
+        let mark = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+        mark == Some(MARK)
+    }
+
+    /// The own picture's strip sentences in Korean and English, and whether
+    /// the Korean one is a draft: two are the maintainer's own sentences;
+    /// every other, and every English one, is a draft marked on the line
+    /// directly above it. Read by lines from text with either line ending,
+    /// so a CRLF checkout reads the same.
+    const OWN_STRIP_STRINGS: [(&str, &str, &str, bool); 8] = [
+        (
+            "state-strip-own-too-large",
+            "15MB보다 큰 그림은 쓸 수 없어요",
+            "Pictures larger than 15MB can't be used",
+            true,
+        ),
+        (
+            "state-strip-own-too-wide",
+            "한 변이 4096픽셀보다 긴 그림은 쓸 수 없어요",
+            "Pictures longer than 4096 pixels on a side can't be used",
+            true,
+        ),
+        (
+            "state-strip-own-unreadable",
+            "이 파일은 PNG나 JPEG 그림으로 읽을 수 없어요",
+            "This file can't be read as a PNG or JPEG picture",
+            true,
+        ),
+        (
+            "state-strip-own-empty",
+            "이 그림에는 그릴 부분이 없어요",
+            "There is nothing in this picture to draw",
+            true,
+        ),
+        (
+            "state-strip-own-not-kept",
+            "내 그림을 저장하지 못해서 쓰지 않았어요",
+            "Your picture couldn't be kept, so it isn't used",
+            true,
+        ),
+        (
+            "state-strip-own-not-removed",
+            "내 그림 파일을 지우지 못했어요",
+            "The picture's copy could not be removed",
+            true,
+        ),
+        (
+            "state-strip-own-missing",
+            "내 그림을 찾을 수 없어요. 다시 골라 주세요",
+            "Your picture can't be found. Choose it again",
+            false,
+        ),
+        (
+            "state-strip-own-covers-little",
+            "내 그림이 얼굴을 다 가리지 못해요",
+            "Your picture doesn't cover the whole face",
+            false,
+        ),
+    ];
+
+    #[test]
+    fn the_own_picture_strips_are_exact_and_their_drafts_marked() {
+        const MARK: &str = "# draft (own picture): not yet confirmed by the maintainer";
+        let (korean, english) = (Strings::new(Locale::Ko), Strings::new(Locale::En));
+        for (id, ko, en, ko_draft) in OWN_STRIP_STRINGS {
+            assert!(STATE_IDS.contains(&id), "{id}");
+            assert_eq!(korean.label(id), ko, "{id}");
+            assert_eq!(english.label(id), en, "{id}");
+            for ending in ["\n", "\r\n"] {
+                for (tag, source, draft) in [("en", EN_STATE, true), ("ko", KO_STATE, ko_draft)] {
+                    let text = source.replace("\r\n", "\n").replace('\n', ending);
+                    let lines: Vec<&str> = text.lines().collect();
+                    let at = lines.iter().position(|line| scanned_id(line) == Some(id));
+                    let above = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+                    assert_eq!(above == Some(MARK), draft, "{tag} {id} {ending:?}");
+                    if !draft {
+                        assert!(!above.is_some_and(|line| line.starts_with("# draft")));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The own picture's tile and links in Korean and English, every one a
+    /// draft marked on the line directly above it in both files. Read by
+    /// lines from text with either line ending, so a CRLF checkout reads the
+    /// same.
+    const OWN_CONTROLS_STRINGS: [(&str, &str, &str); 6] = [
+        ("controls-emoji-own", "내 그림", "My picture"),
+        ("controls-own-add", "내 그림 고르기", "Add my picture"),
+        ("controls-own-change", "바꾸기", "Change"),
+        (
+            "controls-own-change-name",
+            "내 그림 바꾸기",
+            "Change my picture",
+        ),
+        ("controls-own-remove", "지우기", "Remove"),
+        (
+            "controls-own-remove-name",
+            "내 그림 지우기",
+            "Remove my picture",
+        ),
+    ];
+
+    #[test]
+    fn the_own_picture_controls_are_exact_and_their_drafts_marked() {
+        const MARK: &str = "# draft (own picture): not yet confirmed by the maintainer";
+        let (korean, english) = (Strings::new(Locale::Ko), Strings::new(Locale::En));
+        for (id, ko, en) in OWN_CONTROLS_STRINGS {
+            assert!(CONTROLS_IDS.contains(&id), "{id}");
+            assert_eq!(korean.label(id), ko, "{id}");
+            assert_eq!(english.label(id), en, "{id}");
+            for ending in ["\n", "\r\n"] {
+                for (tag, source) in [("en", EN_CONTROLS), ("ko", KO_CONTROLS)] {
+                    let text = source.replace("\r\n", "\n").replace('\n', ending);
+                    let lines: Vec<&str> = text.lines().collect();
+                    let at = lines.iter().position(|line| scanned_id(line) == Some(id));
+                    let above = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+                    assert_eq!(above, Some(MARK), "{tag} {id} {ending:?}");
+                }
+            }
+        }
+    }
+
+    /// The open panel's file type name for the own picture, a draft in
+    /// both files, marked on the line directly above it, read by lines from
+    /// text with either line ending.
+    #[test]
+    fn the_own_picture_filter_name_is_exact_and_marked() {
+        const MARK: &str = "# draft (own picture): not yet confirmed by the maintainer";
+        let id = crate::window::app::OWN_FILTER_ID;
+        assert_eq!(Strings::new(Locale::Ko).label(id), "그림");
+        assert_eq!(Strings::new(Locale::En).label(id), "Pictures");
+        for ending in ["\n", "\r\n"] {
+            for (tag, source) in [("en", EN_CONTROLS), ("ko", KO_CONTROLS)] {
+                let text = source.replace("\r\n", "\n").replace('\n', ending);
+                let lines: Vec<&str> = text.lines().collect();
+                let at = lines.iter().position(|line| scanned_id(line) == Some(id));
+                let above = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+                assert_eq!(above, Some(MARK), "{tag} {ending:?}");
+            }
+        }
+    }
+
     /// The no-camera strip tells the user to press the button, so in each
     /// language it holds the button's label: a renamed label fails here,
     /// and whoever renames it rewrites the sentence. A label shortened to
@@ -1227,19 +1638,19 @@ mod tests {
         }
     }
 
-    /// ui-spec section 4's names and `design/tokens.json`'s colour names,
-    /// accepted text (2026-12-02), character for character.
+    /// ui-spec section 4's names, the mask row's two titles and
+    /// `design/tokens.json`'s colour names: accepted text, character for
+    /// character.
     #[test]
     fn the_accepted_korean_controls_text_is_exact() {
         let korean = Strings::new(Locale::Ko);
         for (id, text) in [
             ("controls-style", "가리는 방식"),
             ("controls-style-mask", "마스크"),
-            ("controls-style-whole-face", "얼굴 전체"),
             ("controls-style-mosaic", "모자이크"),
             ("controls-style-emoji", "이모지"),
-            ("controls-mask-colour", "마스크 색"),
-            ("controls-cover-colour", "가림 색"),
+            ("controls-mask-shape", "마스크 종류"),
+            ("controls-mask-colour", "마스크 색상"),
             ("controls-mosaic-size", "모자이크 크기"),
             ("controls-emoji", "이모지"),
             ("controls-mosaic-fine", "잘게"),
@@ -1257,42 +1668,61 @@ mod tests {
         }
     }
 
-    /// The emoji's Korean names and every English string are drafts.
+    /// The emoji's, the picker's and the mask shapes' ordinals' Korean and
+    /// every English string are drafts.
     #[test]
     fn the_controls_drafts_are_marked() {
         for id in CONTROLS_IDS {
             assert!(marked_draft(EN_CONTROLS, id), "en {id}");
-            let draft_in_korean = id.starts_with("controls-emoji-");
+            let draft_in_korean = id.starts_with("controls-emoji-")
+                || id.starts_with("picker-")
+                || id.starts_with("controls-mask-shape-")
+                || id.starts_with("controls-own-")
+                || [
+                    "controls-background-change",
+                    "controls-style-off",
+                    "controls-off-note",
+                ]
+                .contains(id);
             assert_eq!(marked_draft(KO_CONTROLS, id), draft_in_korean, "ko {id}");
         }
     }
 
-    /// The Settings list's Korean is ui-spec 7's or the maintainer's
-    /// accepted text (2026-12-02), character for character, with no draft
-    /// mark; every English line of it is a draft.
+    /// The listed ids, every face-lost option's line among them, are
+    /// accepted Korean, character for character, with no draft mark, and
+    /// each English line of them is a marked draft.
     #[test]
     fn the_settings_list_text_is_exact_and_its_drafts_marked() {
         let korean = Strings::new(Locale::Ko);
         for (id, text) in [
             ("settings-face-lost", "영상에서 얼굴을 못 찾을 때"),
-            ("settings-face-lost-blur", "화면 전체를 강하게 흐리기"),
-            ("settings-face-lost-cover", "화면 전체를 가리기"),
+            ("settings-face-lost-blur", "영상 전체를 흐리게 하기"),
+            ("settings-face-lost-cover", "영상을 끄기"),
+            ("settings-face-lost-freeze", "마지막 장면에서 멈추기"),
             ("settings-face-lost-as-is", "그대로 보여주기"),
             (
-                "settings-face-lost-note",
-                "잠깐 놓친 정도면 마스크를 그대로 둬요.",
+                "settings-blur-detail",
+                "얼굴을 찾을 수 없으면 전체를 강하게 흐리게 만들어요.",
+            ),
+            (
+                "settings-cover-detail",
+                "얼굴을 찾을 수 없으면 영상 통째로 검은색으로 바꿔요.",
             ),
             (
                 "settings-as-is-detail",
-                "얼굴을 못 찾으면 화면이 가려지지 않고 그대로 나가요.",
+                "얼굴을 찾을 수 없어도 지금 영상 그대로 나가요.",
+            ),
+            (
+                "settings-freeze-detail",
+                "너무 옆을 보는 등 얼굴 가리기가 안 되는 상황일 때는 얼굴이 마지막으로 가려졌던 장면으로 잠시 멈춰요.",
             ),
             (
                 "confirm-as-is-title",
-                "얼굴을 못 찾으면 화면을 그대로 보여줄까요?",
+                "얼굴을 못 찾으면 영상을 그대로 보여줄까요?",
             ),
             (
                 "confirm-as-is-body",
-                "얼굴을 찾지 못하는 동안에는 얼굴이 가려지지 않은 화면이 회의 앱에 그대로 나가요.",
+                "얼굴을 찾지 못하는 동안에는 얼굴이 가려지지 않은 영상이 회의 앱에 그대로 나가요.",
             ),
             ("confirm-as-is-keep", "가린 채로 두기"),
             ("confirm-as-is-show", "그대로 보여주기"),
@@ -1300,7 +1730,10 @@ mod tests {
             ("settings-margin-generous", "넉넉하게"),
             ("settings-margin-snug", "딱 맞게"),
             ("settings-margin-very-generous", "아주 넉넉하게"),
-            ("settings-about", "가림 정보"),
+            ("settings-story", "가림을 만든 이유"),
+            ("settings-auto-update", "자동 업데이트"),
+            ("settings-auto-update-on", "켜기"),
+            ("settings-auto-update-off", "끄기"),
         ] {
             assert_eq!(korean.label(id), text, "{id}");
             assert!(!marked_draft(KO_SETTINGS, id), "{id} is marked a draft");
@@ -1308,44 +1741,199 @@ mod tests {
         }
     }
 
-    /// ui-spec 7.1's English source text for the maker's note, copied from
-    /// the spec: the three English paragraphs are that text, split.
-    #[test]
-    fn the_english_note_is_ui_specs_text() {
-        let spec = "I met someone on a blind date. She sits through seven hours of online classes a day, and wearing a mask the whole time was giving her skin trouble. It stayed with me. I thought: what if she did not have to wear one, as long as the screen showed one? So I made Garim. Others must have the same trouble, so it is free for anyone. I hope it helps.";
-        let english = Strings::new(Locale::En);
-        let paragraphs = ["about-story-1", "about-story-2", "about-story-3"];
-        let joined: Vec<String> = paragraphs.iter().map(|id| english.label(id)).collect();
-        assert_eq!(joined.join(" "), spec);
-    }
-
-    /// The Korean About messages that are not the maintainer's own text:
-    /// the update check's (ADR-0026's draft wording) and the licences
-    /// row's name and sentence.
-    const KO_ABOUT_DRAFTS: [&str; 9] = [
+    /// The Korean `about.ftl` messages that are not the maintainer's own text:
+    /// the update check's and the install's (ADR-0026's and ADR-0029's draft
+    /// wording) and the licences row's name and sentence.
+    const KO_ABOUT_DRAFTS: [&str; 34] = [
         "about-update-check",
         "about-update-sentence",
+        "about-update-sentence-automatic",
+        "about-update-not-automatic",
         "about-update-checking",
         "about-update-latest",
         UPDATE_NEWER_ID,
         "about-update-failed",
         "about-update-releases",
+        "about-install-now",
+        "about-install-not-this-mac",
+        "about-install-not-applications",
+        "about-install-camera-off",
+        "about-install-cannot-change",
+        "about-install-not-this-copy",
+        "about-install-offered",
+        "about-install-downloading",
+        "about-install-ready-automatic",
+        "about-install-ready",
+        "about-install-ready-held",
+        "about-install-installing",
+        "about-install-failed-again-automatic",
+        "about-install-failed-again",
+        "about-install-failed-by-hand",
+        "about-install-fetch-failed-again",
+        "about-install-fetch-failed-press",
+        "about-install-fetch-failed-by-hand",
+        "about-install-leaving",
+        "about-last-title",
+        "about-last-body",
+        "about-last-unknown-title",
+        "about-last-unknown-body",
         "about-licences",
         "about-licences-note",
     ];
 
-    /// A Korean About message carries a draft mark exactly when its id is
+    /// 버전's install strings, section by section as the window's design
+    /// gives the Korean, each a draft in both languages with its ADR's mark,
+    /// read from the files as checked out (LF) and with CRLF line ends.
+    #[test]
+    fn the_install_strings_are_the_designs_and_drafts() {
+        let korean = [
+            ("about-install-now", "지금 설치"),
+            (
+                "about-install-not-this-mac",
+                "새 버전이 나왔어요: 0.2.0. 이 Mac에서는 가림이 설치할 수 없어요.",
+            ),
+            (
+                "about-install-not-applications",
+                "새 버전이 나왔어요: 0.2.0. 응용 프로그램 폴더에 있을 때만 설치할 수 있어요.",
+            ),
+            (
+                "about-install-camera-off",
+                "새 버전이 나왔어요: 0.2.0. Garim Camera를 켜면 설치할 수 있어요.",
+            ),
+            (
+                "about-install-cannot-change",
+                "새 버전이 나왔어요: 0.2.0. 이 위치의 가림은 바꿀 수 없어요.",
+            ),
+            (
+                "about-install-not-this-copy",
+                "새 버전이 나왔어요: 0.2.0. 이 가림은 새 버전을 설치할 수 없어요.",
+            ),
+            (
+                "about-install-offered",
+                "새 버전이 나왔어요: 0.2.0. 지금 설치를 누르면 받아서 설치해요.",
+            ),
+            ("about-install-downloading", "새 버전을 받고 있어요: 0.2.0"),
+            (
+                "about-install-ready-automatic",
+                "새 버전을 받았어요: 0.2.0. 가림 창을 닫아 두고 카메라를 쓰는 앱이 없으면 가림이 설치를 시도해요.",
+            ),
+            (
+                "about-install-ready",
+                "새 버전을 받았어요: 0.2.0. 지금 설치를 누르면 설치해요.",
+            ),
+            (
+                "about-install-ready-held",
+                "새 버전을 받았어요: 0.2.0. 카메라를 쓰는 앱이 있어서 지금은 설치할 수 없어요.",
+            ),
+            ("about-install-installing", "설치하고 있어요: 0.2.0"),
+            (
+                "about-install-failed-again-automatic",
+                "설치하지 못했어요: 0.2.0. 가림을 다시 시작하면 가림이 다시 시도해요.",
+            ),
+            (
+                "about-install-failed-again",
+                "설치하지 못했어요: 0.2.0. 가림을 다시 시작한 뒤에 다시 설치할 수 있어요.",
+            ),
+            (
+                "about-install-failed-by-hand",
+                "설치하지 못했어요: 0.2.0. 릴리스 페이지에서 받아 주세요.",
+            ),
+            (
+                "about-install-fetch-failed-again",
+                "새 버전을 받지 못했어요: 0.2.0. 나중에 가림이 다시 시도해요.",
+            ),
+            (
+                "about-install-fetch-failed-press",
+                "새 버전을 받지 못했어요: 0.2.0. 지금 설치를 누르면 다시 받아요.",
+            ),
+            (
+                "about-install-fetch-failed-by-hand",
+                "새 버전을 받지 못했어요: 0.2.0. 릴리스 페이지에서 받아 주세요.",
+            ),
+        ];
+        let strings = Strings::new(Locale::Ko);
+        for (id, text) in korean {
+            assert_eq!(strings.format_with(id, argument(id)), text, "{id}");
+            for source in [EN_ABOUT, KO_ABOUT] {
+                let crlf = source.replace("\r\n", "\n").replace('\n', "\r\n");
+                assert!(marked_install_draft(source, id), "{id}");
+                assert!(marked_install_draft(&crlf, id), "{id} CRLF");
+            }
+        }
+        assert_eq!(korean.len(), INSTALL_LINE_IDS.len() + 1);
+    }
+
+    /// The sentence that leaving 버전 stops the installation and the last
+    /// window's two titles and bodies are the plan's texts in both
+    /// languages, each a draft with ADR-0029's mark, read with LF and CRLF.
+    #[test]
+    fn the_leaving_and_last_window_strings_are_the_designs_and_drafts() {
+        let texts = [
+            (
+                "about-install-leaving",
+                "이 화면을 벗어나면 설치를 멈춰요.",
+                "Leaving this screen stops the installation.",
+            ),
+            (
+                "about-last-title",
+                "가림을 다시 설치해 주세요",
+                "Please install Garim again",
+            ),
+            (
+                "about-last-body",
+                "업데이트를 마치지 못했어요. 릴리스 페이지에서 가림을 받아 다시 설치해 주세요. 이 창을 닫으면 가림이 종료돼요.",
+                "The update could not be finished. Please download Garim from the releases page and install it again. Garim quits when this window is closed.",
+            ),
+            (
+                "about-last-unknown-title",
+                "업데이트가 중단됐어요",
+                "The update was interrupted",
+            ),
+            (
+                "about-last-unknown-body",
+                "가림이 그대로 있을 수도 있고 없을 수도 있어요. 가림이 시작되지 않으면 릴리스 페이지에서 받아 다시 설치해 주세요. 이 창을 닫으면 가림이 종료돼요.",
+                "Garim may or may not still be in place. If Garim does not start, please download it from the releases page and install it again. Garim quits when this window is closed.",
+            ),
+        ];
+        let (korean, english) = (Strings::new(Locale::Ko), Strings::new(Locale::En));
+        for (id, ko, en) in texts {
+            assert_eq!(korean.label(id), ko, "{id}");
+            assert_eq!(english.label(id), en, "{id}");
+            for source in [EN_ABOUT, KO_ABOUT] {
+                let crlf = source.replace("\r\n", "\n").replace('\n', "\r\n");
+                assert!(marked_install_draft(source, id), "{id}");
+                assert!(marked_install_draft(&crlf, id), "{id} CRLF");
+            }
+            assert!(!INSTALL_LINE_IDS.contains(&id), "{id} takes no version");
+        }
+    }
+
+    /// Whether the line before `id`'s entry in `source` is ADR-0029's draft
+    /// mark, the text read by lines whatever their ends.
+    fn marked_install_draft(source: &str, id: &str) -> bool {
+        let normalised = source.replace("\r\n", "\n");
+        let lines: Vec<&str> = normalised.lines().collect();
+        let at = lines.iter().position(|line| scanned_id(line) == Some(id));
+        let at = at.unwrap_or_else(|| panic!("{id} missing"));
+        let mark = "# draft (ADR-0029): not yet confirmed by the maintainer";
+        at > 0 && lines[at - 1] == mark
+    }
+
+    /// A Korean `about.ftl` message carries a draft mark exactly when its id is
     /// in [`KO_ABOUT_DRAFTS`]: the rest is ui-spec 7.1's Korean, the
-    /// maintainer's own text. In English the note is ui-spec's own text,
-    /// and the author's name and the copyright line are the maintainer's;
-    /// all three are unmarked; every other English line is a draft.
+    /// maintainer's own text. In English the README's story, the author's
+    /// name, the nickname and the copyright line are the maintainer's, and
+    /// `GitHub` is a name: all unmarked; every other English line is a
+    /// draft.
     #[test]
     fn the_about_drafts_are_marked() {
         let own = [
-            "about-story-1",
-            "about-story-2",
-            "about-story-3",
+            "about-readme-1",
+            "about-readme-2",
+            "about-readme-3",
             "about-author-name",
+            "about-nickname",
+            "about-github",
             "about-copyright",
         ];
         for id in ABOUT_IDS {
@@ -1355,18 +1943,140 @@ mod tests {
         }
     }
 
-    /// The author's name is the maintainer's own in both languages: 윤성훈
-    /// in Korean, Sunghoon Yoon in English.
+    /// The author's name and nickname are the maintainer's own, one form in
+    /// both languages, and `GitHub` is the same name in both.
     #[test]
     fn the_authors_name_is_the_maintainers_in_both_languages() {
-        assert_eq!(
-            Strings::new(Locale::En).label("about-author-name"),
-            "Sunghoon Yoon"
-        );
-        assert_eq!(
-            Strings::new(Locale::Ko).label("about-author-name"),
-            "윤성훈"
-        );
+        for locale in [Locale::En, Locale::Ko] {
+            let strings = Strings::new(locale);
+            let name = strings.label("about-author-name");
+            assert_eq!(name, "윤성훈(Sunghoon Yoon)", "{locale:?}");
+            assert_eq!(strings.label("about-nickname"), "N.com", "{locale:?}");
+            assert_eq!(strings.label("about-github"), "GitHub", "{locale:?}");
+        }
+    }
+
+    /// A name is the same text in both languages and carries no draft
+    /// mark; a draft is marked in both; the link's Korean is the
+    /// maintainer's own words, unmarked, and its English a draft.
+    #[test]
+    fn the_licences_strings_are_marked_as_names_and_drafts() {
+        let (english, korean) = (Strings::new(Locale::En), Strings::new(Locale::Ko));
+        for (id, mark) in LICENCES_STRINGS {
+            let (en, ko) = match mark {
+                Mark::Name => (false, false),
+                Mark::Draft => (true, true),
+                Mark::KoreanIsTheMaintainers => (true, false),
+            };
+            assert_eq!(marked_draft(EN_ABOUT, id), en, "en {id}");
+            assert_eq!(marked_draft(KO_ABOUT, id), ko, "ko {id}");
+            if mark == Mark::Name {
+                assert_eq!(english.label(id), korean.label(id), "{id}");
+            }
+        }
+    }
+
+    /// The entries show no purpose: no message of a work's purpose is left
+    /// in either file.
+    #[test]
+    fn no_purpose_message_is_left() {
+        for (name, source) in [("en", EN_ABOUT), ("ko", KO_ABOUT)] {
+            let left: Vec<&str> = ids_in(source)
+                .into_iter()
+                .filter(|id| id.starts_with("licences-") && id.ends_with("-purpose"))
+                .collect();
+            assert!(left.is_empty(), "{name}: {left:?}");
+        }
+    }
+
+    /// The link to the full text and the full text's title and line: the
+    /// link's Korean is the maintainer's words; the title is the licence's
+    /// own name in both languages.
+    #[test]
+    fn the_full_text_strings_are_the_designs() {
+        let korean = Strings::new(Locale::Ko);
+        assert_eq!(korean.label("licences-full-text-link"), "GPL 전문 보기");
+        for locale in [Locale::En, Locale::Ko] {
+            let title = Strings::new(locale).label("licence-text-title");
+            assert_eq!(title, "GNU General Public License", "{locale:?}");
+        }
+    }
+
+    /// The address enters the notice's second sentence only as its
+    /// argument, shown as given in both languages and the pseudo locale.
+    #[test]
+    fn the_notice_takes_the_address_as_its_argument() {
+        for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+            let text = Strings::new(locale).licences_notice_texts(ADDRESS);
+            assert!(text.contains(ADDRESS), "{locale:?}: {text}");
+        }
+        let english = Strings::new(Locale::En);
+        let bare = english.label(LICENCES_NOTICE_TEXTS_ID);
+        assert_eq!(bare, LICENCES_NOTICE_TEXTS_ID, "a placeholder shown");
+    }
+
+    /// The notice's English keeps each element the licence's own notice
+    /// has: free software, the freedom to share and change, no warranty,
+    /// where Garim's licence text is, and the address.
+    #[test]
+    fn the_notice_says_its_key_phrases_in_english() {
+        let english = Strings::new(Locale::En);
+        let terms = english.label("licences-notice-terms");
+        for phrase in ["free software", "share and change", "no warranty"] {
+            assert!(terms.contains(phrase), "{phrase}: {terms}");
+        }
+        assert!(terms.contains("GNU General Public License"), "{terms}");
+        let texts = english.licences_notice_texts(ADDRESS);
+        assert!(texts.contains("comes with Garim"), "{texts}");
+        assert!(texts.contains(ADDRESS), "{texts}");
+    }
+
+    /// The note under Settings' licence row makes no claim about where
+    /// the included parts' licence texts are.
+    #[test]
+    fn the_settings_note_claims_nothing_about_the_parts_texts() {
+        let english = Strings::new(Locale::En).label("about-licences-note");
+        assert!(!english.contains("texts come with"), "{english}");
+        let korean = Strings::new(Locale::Ko).label("about-licences-note");
+        assert!(!korean.contains("전문"), "{korean}");
+    }
+
+    /// The three paragraphs that follow `heading` in `readme`, read by
+    /// lines: the lines after the heading up to the next line that starts
+    /// a heading or a bold paragraph, blank lines between them dropped.
+    fn readme_paragraphs<'r>(readme: &'r str, heading: &str) -> Vec<&'r str> {
+        readme
+            .lines()
+            .skip_while(|line| *line != heading)
+            .skip(1)
+            .take_while(|line| !line.starts_with('#') && !line.starts_with("**"))
+            .filter(|line| !line.trim().is_empty())
+            .collect()
+    }
+
+    /// The story screen's first three paragraphs are the README's, in each
+    /// language, character for character (the em dash and the curly
+    /// apostrophe of the English kept), whether the README is checked out
+    /// with LF or CRLF line ends.
+    #[test]
+    fn the_readme_story_is_the_readmes_text() {
+        let readme = include_str!("../../../README.md");
+        let crlf = readme.replace("\r\n", "\n").replace('\n', "\r\n");
+        let ids = ["about-readme-1", "about-readme-2", "about-readme-3"];
+        for source in [readme, crlf.as_str()] {
+            for (locale, heading) in [
+                (Locale::Ko, "## 가림을 만든 이야기"),
+                (Locale::En, "## The Story Behind Garim"),
+            ] {
+                let paragraphs = readme_paragraphs(source, heading);
+                let strings = Strings::new(locale);
+                let shown: Vec<String> = ids.iter().map(|id| strings.label(id)).collect();
+                assert_eq!(shown, paragraphs, "{locale:?}");
+            }
+        }
+        let english = Strings::new(Locale::En);
+        assert!(english.label(ids[0]).contains('\u{2014}'));
+        assert!(english.label(ids[1]).contains('\u{2019}'));
     }
 
     /// The draft mark every Help message carries, in both languages: the
@@ -1421,7 +2131,7 @@ mod tests {
         assert_eq!(listed, HELP_IDS.iter().copied().collect());
     }
 
-    const HELP_TEXT: [(&str, &str, &str); 21] = [
+    const HELP_TEXT: [(&str, &str, &str); 28] = [
         ("help-title", "도움말", "Help"),
         (
             "help-choose-title",
@@ -1449,13 +2159,23 @@ mod tests {
             "Quit the meeting app completely and open it again.",
         ),
         (
+            "help-missing-2",
+            "그래도 없으면 가림을 종료하고 다시 열어 주세요. macOS 15 이상에서는 그 전에 시스템 설정에서 Garim Camera를 껐다가 다시 켜 주세요. 끄는 동안에는 다른 앱에서도 Garim Camera를 쓸 수 없어요.",
+            "If it is still missing, quit Garim and open it again. On macOS 15 and later, first turn Garim Camera off and on again in System Settings. While it is off, no app can use Garim Camera.",
+        ),
+        (
+            "help-missing-3",
+            "그래도 안 되면 Mac을 다시 시작해 주세요. 그래도 해결되지 않으면 시스템 설정에서 Garim Camera를 지우고 Mac을 다시 시작한 다음, 가림을 열어 Garim Camera를 다시 설치해 주세요.",
+            "If that doesn't help, restart your Mac. If it still isn't solved, remove Garim Camera in System Settings, restart your Mac, then open Garim to install Garim Camera again.",
+        ),
+        (
             "help-grey-title",
-            "상대방에게 회색 화면만 보여요",
+            "상대방에게 회색 영상만 보여요",
             "Others see only a grey picture",
         ),
         (
             "help-grey-1",
-            "가림이 보낼 수 있는 화면이 없으면 Garim Camera로 회색 화면이 나가요.",
+            "가림이 보낼 수 있는 영상이 없으면 Garim Camera로 회색 영상이 나가요.",
             "When Garim has no picture it can send, Garim Camera sends a grey one.",
         ),
         (
@@ -1465,18 +2185,33 @@ mod tests {
         ),
         (
             "help-blurred-title",
-            "화면 전체가 흐려요",
+            "영상 전체가 흐려요",
             "The whole picture is blurred",
         ),
         (
             "help-blurred-1",
-            "화면 전체가 흐리다면 가림이 얼굴을 못 찾은 거예요. 화면을 정면으로 보고 얼굴 쪽을 밝게 해 주세요.",
+            "영상 전체가 흐리다면 가림이 얼굴을 못 찾은 거예요. 화면을 정면으로 보고 얼굴 쪽을 밝게 해 주세요.",
             "If the whole picture is blurred, Garim did not find your face. Face the screen and light your face.",
         ),
         (
             "help-blurred-2",
             "얼굴을 못 찾을 때 무엇을 보여 줄지는 설정의 '영상에서 얼굴을 못 찾을 때'에서 바꿀 수 있어요.",
             "What is shown when no face is found can be changed in Settings, under \"When no face is found\".",
+        ),
+        (
+            "help-mask-blur-title",
+            "얼굴 하나만 흐려지거나 영상이 잠깐 멈춰요",
+            "One face is blurred, or the picture stops for a moment",
+        ),
+        (
+            "help-mask-blur-1",
+            "마스크 방식에서는 마스크를 제대로 씌울 수 있을 때까지 그 얼굴을 흐리게 가려요(이미 가려진 얼굴 옆에 새로 나타난 얼굴은 잠깐 먼저 보일 수 있어요). 씌운 마스크를 믿을 수 없게 되면 몇 초 동안 조금 전 영상을 그대로 보내기도 해요.",
+            "With the Mask style, Garim blurs a face until it can place the mask (a face that appears beside one already covered may show for a moment first). If a mask can no longer be trusted, it may send an earlier picture for a few seconds.",
+        ),
+        (
+            "help-mask-blur-2",
+            "마스크를 아예 쓸 수 없으면 얼굴은 계속 흐리게 가려져요(이미 가려진 얼굴 옆에 새로 나타난 얼굴은 잠깐 먼저 보일 수 있어요). 다른 방식을 골랐다가 '마스크'를 다시 고르면 다시 시도해요. 가림 창을 닫아 둔 동안에는 영상 위의 안내가 보이지 않아요.",
+            "If masks can't be used at all, faces stay blurred (a face that appears beside one already covered may show for a moment first). Choose another style and then \"Mask\" again, and Garim tries again. While Garim's window is closed, nothing on screen tells you this.",
         ),
         (
             "help-bare-title",
@@ -1490,8 +2225,13 @@ mod tests {
         ),
         (
             "help-bare-2",
-            "설정에서 '그대로 보여주기'를 골랐다면, 얼굴을 못 찾는 동안 화면이 가려지지 않고 그대로 나가요.",
+            "설정에서 '그대로 보여주기'를 골랐다면, 얼굴을 못 찾는 동안 영상이 가려지지 않고 그대로 나가요.",
             "If \"Show as is\" is chosen in Settings, the picture goes out uncovered while no face is found.",
+        ),
+        (
+            "help-bare-off",
+            "가리는 방식에서 '비활성'을 골랐다면, 얼굴을 가리지 않고 영상이 그대로 나가요.",
+            "If \"Off\" is chosen as the cover style, the picture goes out with no face covered.",
         ),
         (
             "help-show-title",
@@ -1502,6 +2242,11 @@ mod tests {
             "help-show-1",
             "회의 앱에서 원래 쓰던 카메라를 고르면 돼요.",
             "Choose your usual camera in the meeting app.",
+        ),
+        (
+            "help-show-off",
+            "가리는 방식에서 '비활성'을 고르면 다른 방식을 고르거나 가림을 다시 시작할 때까지 얼굴을 가리지 않아요.",
+            "Or choose \"Off\" as the cover style: faces stay uncovered until you choose a style again or restart Garim.",
         ),
         ("help-stop-title", "영상을 끄려면", "Stopping video"),
         (
@@ -1522,8 +2267,9 @@ mod tests {
     ];
 
     /// The labels Help quotes are the Settings strings they name, in each
-    /// language: 영상에서 얼굴을 못 찾을 때 (the group) and 그대로 보여주기
-    /// (its option). The Korean quotes with `'`, the English with `"`.
+    /// language: 영상에서 얼굴을 못 찾을 때 (the group), 그대로 보여주기
+    /// (its option), 마스크 (the style) and 비활성 (covering switched off,
+    /// twice). The Korean quotes with `'`, the English with `"`.
     #[test]
     fn the_quoted_settings_labels_in_help_are_the_settings_strings() {
         for (locale, quote) in [(Locale::Ko, '\''), (Locale::En, '"')] {
@@ -1531,6 +2277,9 @@ mod tests {
             for (help, settings) in [
                 ("help-blurred-2", "settings-face-lost"),
                 ("help-bare-2", "settings-face-lost-as-is"),
+                ("help-mask-blur-2", "controls-style-mask"),
+                ("help-bare-off", "controls-style-off"),
+                ("help-show-off", "controls-style-off"),
             ] {
                 let text = strings.label(help);
                 let quoted: Vec<&str> = text.split(quote).collect();
@@ -1718,30 +2467,32 @@ mod tests {
         }
     }
 
-    /// 언어 and 시스템 언어 따르기 are ui-spec 7's Korean and carry no draft
-    /// mark; the note's Korean is not ui-spec's and is a draft. Every
+    /// 시스템 언어 따르기 is ui-spec 7's Korean and carries no draft mark;
+    /// the note's Korean is not ui-spec's and is a draft. The group's title
+    /// is the English word "Language" in every locale, accepted text with
+    /// no mark in either file, as the languages' own names are. Every other
     /// English line of them is a draft. The languages' names are names,
     /// not wording: no mark in either file.
     #[test]
     fn the_language_strings_are_marked_as_their_source_has_them() {
         let korean = Strings::new(Locale::Ko);
-        for (id, text) in [
-            ("settings-language", "언어"),
-            ("settings-language-system", "시스템 언어 따르기"),
-        ] {
-            assert_eq!(korean.label(id), text, "{id}");
-            assert!(!marked_draft(KO_SETTINGS, id), "{id} is marked a draft");
+        assert_eq!(
+            korean.label("settings-language-system"),
+            "시스템 언어 따르기"
+        );
+        assert!(!marked_draft(KO_SETTINGS, "settings-language-system"));
+        for locale in [Locale::Ko, Locale::En] {
+            let title = Strings::new(locale).label("settings-language");
+            assert_eq!(title, "Language", "{locale:?}");
         }
+        assert!(!marked_draft(KO_SETTINGS, "settings-language"), "ko");
+        assert!(!marked_draft(EN_SETTINGS, "settings-language"), "en");
         assert_eq!(
             korean.label("settings-language-note"),
             "다음에 가림을 열 때 바뀌어요."
         );
         assert!(marked_draft(KO_SETTINGS, "settings-language-note"));
-        for id in [
-            "settings-language",
-            "settings-language-system",
-            "settings-language-note",
-        ] {
+        for id in ["settings-language-system", "settings-language-note"] {
             assert!(marked_draft(EN_SETTINGS, id), "en {id} is not marked");
         }
         for (id, _) in LANGUAGE_NAMES {
@@ -1923,7 +2674,7 @@ mod tests {
 
     /// The setup strings, character for character (the Korean particles
     /// after "Garim Camera", "가림" and "Mac" included). The Korean of
-    /// `SETUP_KOREAN_APPROVED` is the maintainer's text of 2026-12-09 and
+    /// `SETUP_KOREAN_APPROVED` is the maintainer's text and
     /// carries no draft mark, not even above the comment over its entry
     /// (Fluent attaches the whole comment run to the entry); every other
     /// line, in both files, is a draft with its mark directly above it.
@@ -1969,13 +2720,20 @@ mod tests {
         assert_eq!(ids, SETUP_IDS);
     }
 
-    /// The setup ids whose Korean the maintainer approved on 2026-12-09.
-    const SETUP_KOREAN_APPROVED: [&str; 5] = [
+    /// The setup ids whose Korean the maintainer approved: the first five on
+    /// 2026-12-09, three of the restart's and the waiting frame's two on
+    /// 2026-12-10.
+    const SETUP_KOREAN_APPROVED: [&str; 10] = [
         "setup-access-title",
         "setup-access-body",
         "setup-access-button",
+        "setup-checking",
+        "setup-checking-update",
         "setup-install-title",
         "setup-install-body-15",
+        "setup-restart-garim-body",
+        "setup-restart",
+        "setup-restart-failed-body",
     ];
 
     /// The access step's strings: id, English, Korean.
@@ -1988,22 +2746,27 @@ mod tests {
         (
             "setup-access-body",
             "Then Garim puts a mask on your face on screen.",
-            "허용하면 화면 속 얼굴에 마스크를 씌워 드려요.",
+            "허용하면 영상 속 얼굴에 마스크를 씌워 드려요.",
         ),
         ("setup-access-button", "Get started", "시작하기"),
     ];
 
     /// The progress, the checking frame and the Garim Camera step's
     /// strings: id, English, Korean.
-    const SETUP_GARIM_CAMERA_TEXTS: [(&str, &str, &str); 28] = [
+    const SETUP_GARIM_CAMERA_TEXTS: [(&str, &str, &str); 36] = [
         ("setup-step-1", "Step 1", "1단계"),
         ("setup-step-2", "Step 2", "2단계"),
         ("setup-progress-1", "Step 1 of 2", "2단계 중 1단계"),
         ("setup-progress-2", "Step 2 of 2", "2단계 중 2단계"),
         (
             "setup-checking",
-            "Checking Garim Camera",
-            "Garim Camera를 확인하고 있어요",
+            "Getting Garim Camera ready. One moment.",
+            "Garim Camera를 준비하고 있어요. 잠시만 기다려 주세요.",
+        ),
+        (
+            "setup-checking-update",
+            "Finishing the update. One moment.",
+            "업데이트를 마무리하고 있어요. 잠시만 기다려 주세요.",
         ),
         (
             "setup-install-title",
@@ -2047,8 +2810,39 @@ mod tests {
         ),
         (
             "setup-restart-garim-body",
-            "Garim Camera is on. Quit Garim and open it again.",
-            "Garim Camera는 켜졌어요. 가림을 종료한 뒤 다시 열면 돼요.",
+            "Garim Camera is on. Restart Garim to finish.",
+            "Garim Camera는 켜졌어요. 가림을 다시 시작하면 돼요.",
+        ),
+        ("setup-restart", "Restart", "다시 시작"),
+        (
+            "setup-still-missing-title",
+            "Garim still can't find Garim Camera",
+            "Garim Camera를 아직 찾지 못했어요",
+        ),
+        (
+            "setup-still-missing-body",
+            "Garim restarted. Turn Garim Camera off and on again in System Settings.",
+            "가림을 다시 시작했어요. 시스템 설정에서 Garim Camera를 껐다가 다시 켜 주세요.",
+        ),
+        (
+            "setup-reopen-title",
+            "Quit Garim and open it again",
+            "가림을 종료한 뒤 다시 열어 주세요",
+        ),
+        (
+            "setup-reopen-body",
+            "If Garim Camera is still not found, restart your Mac.",
+            "그래도 Garim Camera를 찾지 못하면 Mac을 다시 시작해 주세요.",
+        ),
+        (
+            "setup-reopen-body-14",
+            "Quit Garim and open it again. If it is still not found, restart your Mac.",
+            "가림을 종료한 뒤 다시 열어 주세요. 그래도 찾지 못하면 Mac을 다시 시작해 주세요.",
+        ),
+        (
+            "setup-restart-failed-body",
+            "Garim could not restart itself. Quit Garim and open it again.",
+            "가림을 다시 시작하지 못했어요. 가림을 종료한 뒤 다시 열어 주세요.",
         ),
         ("setup-quit", "Quit Garim", "가림 종료"),
         (

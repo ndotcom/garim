@@ -2,12 +2,11 @@
 //! Garim's real window on synthetic video, for looking at the window and
 //! for smoke runs: `cargo run -p garim-app --example fake_video`, or with
 //! the cover style it starts with, `cargo run -p garim-app --example
-//! fake_video -- emoji` (`mask`, the default, `whole-face`, `mosaic` or
-//! `emoji`). So that the tick and the badge show on something other than
-//! the first item, `whole-face` starts with the colour 블루 and `emoji`
-//! with the cat.
+//! fake_video -- emoji` (`mask`, the default, `mosaic` or `emoji`). So
+//! that the badge shows on something other than the first item, `emoji`
+//! starts with the cat.
 //!
-//! Two options may stand beside the style word, in any order, each at
+//! Options may stand beside the style word, in any order, each at
 //! most once. `--language en` or `--language ko` sets the language the
 //! window starts in, as Settings' 언어 would; without it the window
 //! follows the system. `--setup <screen>` starts the window on one setup
@@ -18,36 +17,116 @@
 //! with Garim Camera already set up and listed and the camera system free to
 //! open, so it reads "Step 2 of 2"), `checking` (the camera
 //! extension's state is not known yet), `install`, `switch-on`,
-//! `restart-garim`, `restart-mac`, `move` (not run from
+//! `restart-garim`, `still-missing` (the same state in a process that
+//! Garim's restart started: the screen's first step on macOS 15 and later;
+//! its second step is not offered), `restart-mac`, `move` (not run from
 //! `/Applications`), `blocked` (a policy forbids it), `failed`, `finding`
 //! (the extension came into place and Garim is finding the camera) and
 //! `unreadable` (the extension's state could not be read). No
 //! loop runs behind a setup screen, so the picture stands still. A click
 //! there changes no state: the fakes count a request and stay as they
 //! are; "Open System Settings" opens the real pane; "Quit Garim" quits
-//! the example. `--update <look>` draws About's update check row, which
+//! the example. `--update <look>` draws 버전's update check row, which
 //! the product shows only once a key is compiled in, over a seam that
 //! answers without a network (`UpdateSeam::answering`): `idle`, `checking`
 //! (shown at once), and `uptodate`, `newer` (0.2.0, released 2026-12-31)
-//! and `failed` (shown after a click on the row's button). Any other
+//! and `failed` (shown after a click on the row's button). `--install
+//! <state>` (with `--update` only) has 버전 show that state of a newer
+//! version's install, about 0.2.0: `nothing`, `not-this-mac`,
+//! `not-applications`, `camera-off`, `cannot-change`, `not-this-copy`,
+//! `offered`, `downloading`, `ready`, `ready-held`, `installing`,
+//! `failed-again`, `failed-by-hand`, `fetch-failed-again` (a download that
+//! failed in passing: the line that says to press 지금 설치, and the
+//! button) or `fetch-failed-by-hand`. Nothing is downloaded or installed,
+//! and a press of 지금 설치 changes nothing. Where a state has two lines, the window
+//! chooses as the product does: on macOS the line that says Garim tries by
+//! itself while Settings' 자동 업데이트 is on (the default), the other once
+//! it is turned off there; on Windows and Linux always the other.
+//! `--background none | blur | image` sets the stored background effect
+//! (default `none`), and `--model present | missing` decides whether the
+//! window is told the background model is usable (default `missing`).
+//! With `--model missing` a stored effect cannot run: the 배경 row refuses
+//! 흐림 and 이미지 and the strip says what is sent, and the loop's
+//! segmenter fails to build, as the product's does without its file. With
+//! `--model present` the scripted segmenter calls every pixel the person,
+//! so no background shows. The bundled background pictures are offered:
+//! the main screen's link 이미지 바꾸기 shows with `--background image
+//! --model present`. A picture picked
+//! is stored for the run and shown as chosen, but the demo's synthetic
+//! preview does not draw it.
+//!
+//! `--screen main | settings | picker | story | maker | version | licences
+//! | licence-text | help` opens the window on that screen, entered as the
+//! user's own way there enters it: the picker as from the main screen's
+//! link (its Back returns there), `story`, `maker`, `version` and
+//! `licences` (가림을 만든 이유, 만든이, 버전, 오픈소스 라이선스) as from
+//! Settings (their Back returns to Settings), `licence-text` (the GPL's
+//! full text) as from 오픈소스 라이선스' link (its Back returns there),
+//! and `language` as Settings
+//! scrolled to the language group with its select's list open, for pictures of
+//! the list (`--language` and `--theme` choose which), and `language-row` as
+//! Settings scrolled so that the language group's heading and field show,
+//! with the list closed and nothing focused; `settings-end` as Settings
+//! scrolled to its end (the information rows, the licence note and the
+//! copyright line), nothing focused; `camera` as Settings with the
+//! camera group's list open, and `camera-row` with the group's heading and
+//! field shown, its list closed and nothing focused (both are refused
+//! without `--cameras`, under which no group shows). `--cameras long |
+//! absent` makes the fake list cameras with invented names, for pictures of
+//! that group: `long` lists four (a short name, two of one name, one of 64
+//! characters of Hangul and spaces) and
+//! stores the 64-character one; `absent` lists two and stores a camera it
+//! does not hold, which the group shows as not connected. The harness's
+//! feed starts the loop whatever is chosen. `--screen picker` needs
+//! `--background image --model present`, where the main screen draws the
+//! link; a `--screen` other than `main` is refused beside `--setup`, whose
+//! screen stands in place of the main screen and the picker. `--theme
+//! light | dark` draws the window in that theme whatever the system's is;
+//! the tray keeps the system's look. `--face square | generated` chooses
+//! what the detector reports (below). `--mask-shape first | second` sets
+//! the stored mask shape, the first or the second of the window's two
+//! (default `first`). `--own held | little | missing | refused`, beside
+//! `emoji`, stores the user's own picture as the chosen cover and gives the
+//! window a synthetic picture made here (no file is read): `held` one that
+//! covers, `little` one drawn only at its centre (the strip says it covers
+//! little), `missing` none (the strip says it cannot be found), `refused`
+//! one held and the note of a pick refused as too large. Any other
 //! argument, a repeat or a missing value prints
 //! one usage line to standard error and exits with 2 before anything is
 //! started.
 //!
 //! It opens no camera and loads no model. The frame loop is the pipeline
 //! tests' harness (`tests/pipeline/support.rs`): the fake capture camera,
-//! a scripted detector that reports a "face" where a coloured square moves
-//! across a checkerboard, the real cover drawn over it, and the fake
-//! virtual camera. A feeder thread delivers about 30 synthetic frames a
+//! a scripted detector, the real cover drawn over its faces, and the fake
+//! virtual camera. With `--face square` (the default) the detector
+//! reports a "face" where a coloured square moves across a checkerboard;
+//! under `mask` that face is shown blurred, with the note that it is not
+//! masked yet: the mask is drawn only on a real face's points, and the
+//! scripted landmarks are not a real face's. With `--face generated` the
+//! detector and the landmarker report a generated face's points (built
+//! once at start, one set per pixel of the face's centre across the
+//! frame, each kept only where the product's mask gate says, under each
+//! mask kind, that it may start a mask), at the set nearest to the square's
+//! centre, under the
+//! product's own gate: under `mask` the real mask is drawn by the pose
+//! fitted to those points and moves with the square, stopping near the
+//! frame's edges where the square runs on. The picture still shows the
+//! square, not a face, so this shows the mask's shape, colour, shading
+//! and movement, not how it sits on a person. About every 36 minutes the
+//! frame counter wraps and the face jumps once; while its new track
+//! settles it is covered for a moment by what the hold falls back to (a
+//! blur, or the picture standing). A feeder thread delivers about 30
+//! synthetic frames a
 //! second to whichever loop the keeper started; the loop stops and starts
 //! with the window as the real one does.
 //!
 //! Not product code: start-up failures end it with `expect` and a message
 //! (the harness itself uses `unwrap`). It sets no environment
 //! variable, so the ONNX Runtime switches of `main` do not matter here: no
-//! runtime is loaded. Where the system reports no theme, the window is
-//! light. It is the real window, so on macOS and Windows a click on an
-//! address in About hands it to the system's browser or mail client.
+//! runtime is loaded. Where the system reports no theme and none is
+//! forced, the window is light. It is the real window, so on macOS and
+//! Windows a click on an address in 만든이 hands it to the system's browser
+//! or mail client.
 
 #![expect(
     clippy::unwrap_used,
@@ -64,25 +143,249 @@ use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use garim_app::artwork::{Backgrounds, OwnCovers, OwnPicture};
 use garim_app::i18n::{self, LanguageChoice, Strings};
+use garim_app::keeper::{CameraChoice, Listing, LoopSource, RetryHandle, Started};
+use garim_app::own_cover::{Refused, Square};
+use garim_app::pipeline::Settings;
+use garim_app::pipeline::{MaskGate as _, MaskReady};
 use garim_app::platform::{self, StartEnvironment};
-use garim_app::settings::{Swatch, UserSettings};
+use garim_app::settings::{ALL_MASK_SHAPES, UserSettings};
 use garim_app::source::Source;
-use garim_app::updater::{FailureKind, UpdateState};
-use garim_app::window::{CameraAccess, DriverSetupSeam, UpdateSeam};
-use garim_capture::Access;
+use garim_app::updater::{
+    FailureKind, InstallNotHere, InstallRetry, InstallShown, UpdateState, Version,
+};
+use garim_app::view_model::OwnFailure;
+use garim_app::window::{CameraAccess, DriverSetupSeam, StartScreen, UpdateSeam};
 use garim_capture::fake::FakeCapture;
-use garim_core::{CaptureErrorKind, CoverStyle, StageError};
-use garim_render::EmojiChoice;
-use garim_vcam::{DriverSetup, SetupFailure};
-use support::{Feed, FeedSource, Setup, moving_face, one, script};
+use garim_capture::{Access, Device, DeviceId};
+use garim_core::{CaptureErrorKind, CoverStyle, FaceTrack, StageError};
+use garim_render::{BackgroundEffect, EmojiChoice, OwnPick};
+use garim_vcam::{DriverSetup, ReaderCount, SetupFailure};
+use garim_vision::hooks::{FaceSpec, plausible_face};
+use support::{
+    Feed, FeedSource, GateStep, LandmarkStep, PointSets, SEGMENT_FATAL, SegmentBuild, Setup,
+    detected, moving_face, one, script,
+};
 
 /// About 30 frames a second.
 const FRAME: Duration = Duration::from_millis(33);
 
-const USAGE: &str = "usage: fake_video [mask | whole-face | mosaic | emoji] \
-    [--setup access | checking | install | switch-on | restart-garim | restart-mac | move | blocked | failed | finding | unreadable] \
-    [--language en | ko] [--update idle | checking | uptodate | newer | failed]";
+const USAGE: &str = "usage: fake_video [mask | mosaic | emoji] \
+    [--setup access | checking | install | switch-on | restart-garim | still-missing | restart-mac | move | blocked | failed | finding | unreadable] \
+    [--language en | ko] [--update idle | checking | uptodate | newer | failed] \
+    [--install nothing | not-this-mac | not-applications | camera-off | cannot-change | not-this-copy | offered | downloading | ready | ready-held | installing | failed-again | failed-by-hand | fetch-failed-again | fetch-failed-by-hand] \
+    [--background none | blur | image] [--model present | missing] \
+    [--screen main | settings | settings-end | picker | story | maker | version | licences | licence-text | help | language | language-row | camera | camera-row] \
+    [--theme light | dark] [--face square | generated] [--mask-shape first | second] \
+    [--cameras long | absent] [--own held | little | missing | refused]";
+
+/// What the detector reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Face {
+    /// The moving square's box, with the harness's scripted landmarks.
+    Square,
+    /// A generated face's detection and points, following the square.
+    Generated,
+}
+
+/// The generated face's centre takes one position per whole pixel from
+/// here to [`LAST_CENTRE`] of the frame's 128: the face then moves one
+/// pixel a frame with the square, its box inside the frame.
+const FIRST_CENTRE: u32 = 27;
+const LAST_CENTRE: u32 = 101;
+
+/// The generated face at one centre.
+struct Position {
+    /// The centre's x the face was generated at.
+    x: i32,
+    /// Its detection, which the detector reports.
+    track: FaceTrack,
+}
+
+/// Every kept position, and their points for the scripted landmarker in
+/// the same order.
+struct GeneratedFaces {
+    positions: Vec<Position>,
+    points: PointSets,
+}
+
+impl GeneratedFaces {
+    /// The position shown in frame `n`: the one nearest to the centre of
+    /// the moving square, so the face walks with it and stands at the
+    /// ends of the kept range while the square runs on.
+    fn nearest(&self, n: u32) -> usize {
+        let square = moving_face(n);
+        let centre = square.x + i32::try_from(square.width / 2).unwrap_or(0);
+        let distance = |position: &Position| (position.x - centre).abs();
+        let nearest = self
+            .positions
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, p)| distance(p));
+        nearest.map_or(0, |(k, _)| k)
+    }
+}
+
+/// The generated face at every centre from [`FIRST_CENTRE`] to
+/// [`LAST_CENTRE`], at the frame's vertical middle, looking at the camera
+/// with eyes 20 pixels apart; a position is kept only where the generator
+/// gives a face and the product's mask gate says, under each mask kind,
+/// that it may keep and start a mask. Empty when none is kept.
+fn generated_faces() -> GeneratedFaces {
+    let size = support::size();
+    let (mut positions, mut points) = (Vec::new(), Vec::new());
+    for x in FIRST_CENTRE..=LAST_CENTRE {
+        let spec = FaceSpec {
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            centre: [x as f32, (support::HEIGHT / 2) as f32],
+            eye_distance: 20.0,
+        };
+        let Some((set, track)) = plausible_face(spec, size) else {
+            continue;
+        };
+        // Under both kinds, so a click on the other shape in the window
+        // keeps the face masked.
+        let ready = ALL_MASK_SHAPES.iter().all(|kind| {
+            let readiness = MaskReady::new().readiness(*kind, &track, &set, size);
+            readiness.ready && readiness.ready_to_start
+        });
+        if !ready {
+            continue;
+        }
+        let x = i32::try_from(x).expect("a centre inside the frame");
+        positions.push(Position { x, track });
+        points.push(set);
+    }
+    GeneratedFaces {
+        positions,
+        points: Arc::new(points),
+    }
+}
+
+/// A loop's setup for the moving square.
+fn square_setup(model: Model) -> Setup {
+    Setup {
+        detect: script(|n| one(moving_face(n))),
+        segmenter_builds: script(move |_| segmenter_build(model)),
+        ..Setup::default()
+    }
+}
+
+/// A loop's setup for the generated face: frame `n` shows
+/// [`GeneratedFaces::nearest`]'s position to the detector and the
+/// landmarker, and the product's gate judges it.
+fn generated_setup(faces: &Arc<GeneratedFaces>, model: Model) -> Setup {
+    let (detect, landmarks) = (Arc::clone(faces), Arc::clone(faces));
+    Setup {
+        detect: script(move |n| detected(&detect.positions[detect.nearest(n)].track)),
+        landmarks: script(move |n| LandmarkStep::Generated(landmarks.nearest(n))),
+        generated: Arc::clone(&faces.points),
+        verdicts: script(|_| [GateStep::Real; 2]),
+        segmenter_builds: script(move |_| segmenter_build(model)),
+        ..Setup::default()
+    }
+}
+
+/// The setup every loop the keeper starts is given for `face`; `None` when
+/// `--face generated` keeps no position, which `main` reports instead of
+/// showing a blur under an option that promises a mask.
+fn loop_setups(face: Face, model: Model) -> Option<Arc<dyn Fn(u64) -> Setup + Send + Sync>> {
+    match face {
+        Face::Square => Some(Arc::new(move |_| square_setup(model))),
+        Face::Generated => {
+            let faces = Arc::new(generated_faces());
+            if faces.positions.is_empty() {
+                return None;
+            }
+            Some(Arc::new(move |_| generated_setup(&faces, model)))
+        }
+    }
+}
+
+/// The bundled background pictures, as the product decodes them; `None`
+/// if they do not decode.
+fn demo_backgrounds() -> Option<Backgrounds> {
+    garim_app::artwork::load()
+        .ok()
+        .map(|artwork| artwork.backgrounds)
+}
+
+/// What `--own` shows of the user's own picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnMode {
+    /// A picture held that covers a face.
+    Held,
+    /// A picture held whose drawn part lies under the line: it covers
+    /// little of a face.
+    Little,
+    /// The own picture chosen with none held.
+    Missing,
+    /// A picture held, and a refused pick's note.
+    Refused,
+}
+
+/// A synthetic square of side 64, made here (no file is read): opaque
+/// blue throughout, or with `little` only its centre 16 by 16 drawn and
+/// the rest transparent.
+fn demo_square(little: bool) -> Option<Square> {
+    const SIDE: u32 = 64;
+    let mut rgba = Vec::new();
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let drawn = !little || ((24..40).contains(&x) && (24..40).contains(&y));
+            rgba.extend(if drawn {
+                [0x2F, 0x6F, 0xD8, 0xFF]
+            } else {
+                [0; 4]
+            });
+        }
+    }
+    Square::new(SIDE, rgba)
+}
+
+/// The window's own picture slot and refused note for `--own`'s `mode`:
+/// none of either without it.
+fn demo_own(mode: Option<OwnMode>) -> (Option<OwnCovers>, Option<OwnFailure>) {
+    let Some(mode) = mode else {
+        return (None, None);
+    };
+    let slot = OwnCovers::default();
+    let square = match mode {
+        OwnMode::Held | OwnMode::Refused => demo_square(false),
+        OwnMode::Little => demo_square(true),
+        OwnMode::Missing => None,
+    };
+    if let Some(picture) = square.as_ref().and_then(OwnPicture::new) {
+        slot.install(picture);
+    }
+    let note = (mode == OwnMode::Refused).then_some(OwnFailure::Refused(Refused::TooLarge));
+    (Some(slot), note)
+}
+
+/// Whether the window is told the background model is usable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Model {
+    Present,
+    Missing,
+}
+
+/// What the loop's segmenter build does for `model`: a failed build for a
+/// missing model, as the product's factory fails without its file.
+fn segmenter_build(model: Model) -> SegmentBuild {
+    match model {
+        Model::Present => SegmentBuild::Ok,
+        Model::Missing => SegmentBuild::Fail(SEGMENT_FATAL),
+    }
+}
+
+/// Whether the window is told the background model is usable for `model`:
+/// it offers the background effects then, and refuses them otherwise.
+fn has_segmenter(model: Model) -> bool {
+    model == Model::Present
+}
 
 /// The newer release `--update newer` answers with.
 const NEWER: (&str, &str) = ("0.2.0", "2026-12-31");
@@ -103,13 +406,6 @@ fn starting_settings(argument: Option<&str>) -> Option<UserSettings> {
     let defaults = UserSettings::default();
     let (style, settings) = match argument.unwrap_or("mask") {
         "mask" => (CoverStyle::Mask, defaults),
-        "whole-face" => (
-            CoverStyle::WholeFace,
-            UserSettings {
-                colour: Swatch::Blue,
-                ..defaults
-            },
-        ),
         "mosaic" => (CoverStyle::Mosaic, defaults),
         "emoji" => (
             CoverStyle::Emoji,
@@ -131,6 +427,7 @@ enum Screen {
     Install,
     SwitchOn,
     RestartGarim,
+    StillMissing,
     RestartMac,
     Move,
     Blocked,
@@ -139,23 +436,157 @@ enum Screen {
     Unreadable,
 }
 
+/// The cameras `--cameras` lists, for pictures of Settings' camera group.
+/// The names are invented.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cameras {
+    /// Four cameras: a short name, two of one name, and one of 64
+    /// characters of Hangul and spaces, which is stored.
+    Long,
+    /// Two cameras, and a stored one the listing does not hold.
+    Absent,
+}
+
+/// A name of 64 characters, the most a label keeps, in Hangul and spaces.
+fn long_name() -> String {
+    format!("{}회의실 카메라들", "회의실 카메라 ".repeat(7))
+}
+
+/// The listing for `cameras`, its first camera the default, and the stored
+/// choice beside it.
+fn demo_cameras(cameras: Cameras) -> (Listing, CameraChoice) {
+    let device = |id: &str, name: &str| Device {
+        id: DeviceId(id.to_owned()),
+        name: name.to_owned(),
+    };
+    let chosen = |id: &str, name: &str| CameraChoice::Chosen {
+        id: DeviceId(id.to_owned()),
+        name: name.to_owned(),
+    };
+    let long = long_name();
+    let (entries, stored) = match cameras {
+        Cameras::Long => (
+            vec![
+                device("demo-side", "Side Camera"),
+                device("demo-desk-1", "Desk Camera"),
+                device("demo-desk-2", "Desk Camera"),
+                device("demo-long", &long),
+            ],
+            chosen("demo-long", &long),
+        ),
+        Cameras::Absent => (
+            vec![
+                device("demo-desk", "Desk Camera"),
+                device("demo-side", "Side Camera"),
+            ],
+            chosen("demo-gone", "Hallway Camera"),
+        ),
+    };
+    let default = entries.first().map(|device| device.id.clone());
+    (Listing { entries, default }, stored)
+}
+
+/// The harness's source, listing `cameras`; everything else passes through.
+/// The harness's feed opens whatever is chosen, so a stored camera the
+/// listing does not hold still starts the demo's loop.
+struct ListedSource {
+    inner: FeedSource,
+    cameras: Cameras,
+}
+
+impl ListedSource {
+    fn new(inner: FeedSource, cameras: Cameras) -> ListedSource {
+        ListedSource { inner, cameras }
+    }
+}
+
+impl LoopSource for ListedSource {
+    fn start(&mut self, settings: Settings) -> Result<Started, StageError> {
+        self.inner.start(settings)
+    }
+
+    fn attach(&mut self, retry: RetryHandle) {
+        self.inner.attach(retry);
+    }
+
+    fn access(&self) -> Option<Access> {
+        self.inner.access()
+    }
+
+    fn readers(&self) -> Option<ReaderCount> {
+        self.inner.readers()
+    }
+
+    fn set_camera(&mut self, camera: &CameraChoice) {
+        self.inner.set_camera(camera);
+    }
+
+    fn cameras(&self) -> Option<Listing> {
+        Some(demo_cameras(self.cameras).0)
+    }
+}
+
 /// The command line, checked.
 #[derive(Debug, PartialEq)]
 struct Options {
+    /// The cameras listed; `None` lists none, as the fake capture.
+    cameras: Option<Cameras>,
     user: UserSettings,
     setup: Option<Screen>,
     /// What the update check answers; `None` draws no row, as the product
     /// without a key.
     update: Option<Answer>,
+    /// What 버전 shows of an install; nothing without `--install`.
+    install: InstallShown,
+    model: Model,
+    /// The screen the window opens on.
+    start: StartScreen,
+    /// The theme the window is drawn in; `None` follows the system.
+    theme: Option<egui::Theme>,
+    face: Face,
+    /// What the window shows of the own picture; `None` leaves it alone.
+    own: Option<OwnMode>,
 }
 
 /// The command line's options, in any order, each at most once; `None`
 /// for anything else, which `main` answers with [`USAGE`].
 fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
     let (mut style, mut setup, mut language, mut update) = (None, None, None, None);
+    let (mut background, mut model) = (None, None);
+    let (mut start, mut theme, mut face, mut mask_shape) = (None, None, None, None);
+    let (mut cameras, mut own, mut install) = (None, None, None);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
+            "--install" if install.is_none() => {
+                install = Some(install_named(&arguments.next()?)?);
+            }
+            "--own" if own.is_none() => {
+                own = Some(match arguments.next()?.as_str() {
+                    "held" => OwnMode::Held,
+                    "little" => OwnMode::Little,
+                    "missing" => OwnMode::Missing,
+                    "refused" => OwnMode::Refused,
+                    _ => return None,
+                });
+            }
+            "--cameras" if cameras.is_none() => {
+                cameras = Some(match arguments.next()?.as_str() {
+                    "long" => Cameras::Long,
+                    "absent" => Cameras::Absent,
+                    _ => return None,
+                });
+            }
+            "--mask-shape" if mask_shape.is_none() => {
+                mask_shape = Some(match arguments.next()?.as_str() {
+                    "first" => ALL_MASK_SHAPES[0],
+                    "second" => ALL_MASK_SHAPES[1],
+                    _ => return None,
+                });
+            }
             "--setup" if setup.is_none() => setup = Some(screen_named(&arguments.next()?)?),
+            "--screen" if start.is_none() => start = Some(start_named(&arguments.next()?)?),
+            "--theme" if theme.is_none() => theme = Some(theme_named(&arguments.next()?)?),
+            "--face" if face.is_none() => face = Some(face_named(&arguments.next()?)?),
             "--update" if update.is_none() => update = Some(answer_named(&arguments.next()?)?),
             "--language" if language.is_none() => {
                 language = Some(match arguments.next()?.as_str() {
@@ -164,22 +595,125 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Option<Options> {
                     _ => return None,
                 });
             }
-            "--setup" | "--language" | "--update" => return None,
+            "--background" if background.is_none() => {
+                background = Some(match arguments.next()?.as_str() {
+                    "none" => BackgroundEffect::None,
+                    "blur" => BackgroundEffect::Blur,
+                    "image" => BackgroundEffect::Picture,
+                    _ => return None,
+                });
+            }
+            "--model" if model.is_none() => {
+                model = Some(match arguments.next()?.as_str() {
+                    "present" => Model::Present,
+                    "missing" => Model::Missing,
+                    _ => return None,
+                });
+            }
+            "--setup" | "--language" | "--update" | "--background" | "--model" | "--screen"
+            | "--theme" | "--face" | "--mask-shape" | "--cameras" | "--own" | "--install" => {
+                return None;
+            }
             _ if style.is_none() => style = Some(argument),
             _ => return None,
         }
     }
-    // A word that is not one of the two options is taken as the style word
+    // A word that is not one of the options is taken as the style word
     // and judged by `starting_settings`, the one judge of it; a second such
     // word was refused in the loop above.
     let user = starting_settings(style.as_deref())?;
+    let (background, model) = (
+        background.unwrap_or_default(),
+        model.unwrap_or(Model::Missing),
+    );
+    let start = start.unwrap_or(StartScreen::Main);
+    // A setup step draws its own screen in place of the main screen and
+    // the picker, so another start screen would be lost under it.
+    if setup.is_some() && start != StartScreen::Main {
+        return None;
+    }
+    // The product reaches the picker only by the main screen's link, which
+    // is drawn for a stored 이미지 with the background model usable.
+    let link_drawn = background == BackgroundEffect::Picture && model == Model::Present;
+    if start == StartScreen::Picker && !link_drawn {
+        return None;
+    }
+    // Settings shows its camera group only for a listing: without
+    // `--cameras` the fake lists none, and these screens would show no group.
+    let camera_screen = matches!(start, StartScreen::CameraList | StartScreen::CameraRow);
+    if camera_screen && cameras.is_none() {
+        return None;
+    }
+    // The own picture's row and notes show only under 이모지, where the
+    // own picture is then the stored choice.
+    if own.is_some() && user.style != CoverStyle::Emoji {
+        return None;
+    }
+    // An install's line stands in the update row, drawn only over a check.
+    if install.is_some() && update.is_none() {
+        return None;
+    }
+    let emoji = if own.is_some() {
+        EmojiChoice::Own(OwnPick::STORED)
+    } else {
+        user.emoji
+    };
     Some(Options {
+        cameras,
         user: UserSettings {
             language: language.unwrap_or_default(),
+            background,
+            mask_shape: mask_shape.unwrap_or(user.mask_shape),
+            emoji,
             ..user
         },
         setup,
         update,
+        install: install.unwrap_or(InstallShown::Nothing),
+        model,
+        start,
+        theme,
+        face: face.unwrap_or(Face::Square),
+        own,
+    })
+}
+
+/// The window's start screen for `--screen`'s value.
+fn start_named(name: &str) -> Option<StartScreen> {
+    Some(match name {
+        "main" => StartScreen::Main,
+        "settings" => StartScreen::Settings,
+        "picker" => StartScreen::Picker,
+        "story" => StartScreen::Story,
+        "maker" => StartScreen::Maker,
+        "version" => StartScreen::Version,
+        "licences" => StartScreen::Licences,
+        "licence-text" => StartScreen::LicenceText,
+        "help" => StartScreen::Help,
+        "language" => StartScreen::LanguageList,
+        "language-row" => StartScreen::LanguageRow,
+        "settings-end" => StartScreen::SettingsEnd,
+        "camera" => StartScreen::CameraList,
+        "camera-row" => StartScreen::CameraRow,
+        _ => return None,
+    })
+}
+
+/// The forced theme for `--theme`'s value.
+fn theme_named(name: &str) -> Option<egui::Theme> {
+    Some(match name {
+        "light" => egui::Theme::Light,
+        "dark" => egui::Theme::Dark,
+        _ => return None,
+    })
+}
+
+/// What the detector reports for `--face`'s value.
+fn face_named(name: &str) -> Option<Face> {
+    Some(match name {
+        "square" => Face::Square,
+        "generated" => Face::Generated,
+        _ => return None,
     })
 }
 
@@ -191,6 +725,32 @@ fn answer_named(name: &str) -> Option<Answer> {
         "uptodate" => Answer::UpToDate,
         "newer" => Answer::Newer,
         "failed" => Answer::Failed,
+        _ => return None,
+    })
+}
+
+/// What 버전 shows of an install for `--install`'s value, about
+/// [`NEWER`]'s version; `None` for any other value, or if that version
+/// does not parse, a fault of this example.
+fn install_named(name: &str) -> Option<InstallShown> {
+    let version = Version::parse(NEWER.0)?;
+    let not_here = |reason| InstallShown::NotHere(reason, version);
+    Some(match name {
+        "nothing" => InstallShown::Nothing,
+        "not-this-mac" => not_here(InstallNotHere::NotThisMac),
+        "not-applications" => not_here(InstallNotHere::NotInApplications),
+        "camera-off" => not_here(InstallNotHere::CameraOff),
+        "cannot-change" => not_here(InstallNotHere::CannotChange),
+        "not-this-copy" => not_here(InstallNotHere::NotThisCopy),
+        "offered" => InstallShown::Offered(version),
+        "downloading" => InstallShown::Downloading(version),
+        "ready" => InstallShown::Ready(version),
+        "ready-held" => InstallShown::ReadyHeld(version),
+        "installing" => InstallShown::Installing(version),
+        "failed-again" => InstallShown::Failed(InstallRetry::Again, version),
+        "failed-by-hand" => InstallShown::Failed(InstallRetry::ByHand, version),
+        "fetch-failed-again" => InstallShown::FetchFailed(InstallRetry::Again, version),
+        "fetch-failed-by-hand" => InstallShown::FetchFailed(InstallRetry::ByHand, version),
         _ => return None,
     })
 }
@@ -217,6 +777,7 @@ fn screen_named(name: &str) -> Option<Screen> {
         "install" => Screen::Install,
         "switch-on" => Screen::SwitchOn,
         "restart-garim" => Screen::RestartGarim,
+        "still-missing" => Screen::StillMissing,
         "restart-mac" => Screen::RestartMac,
         "move" => Screen::Move,
         "blocked" => Screen::Blocked,
@@ -237,7 +798,7 @@ fn driver_state(screen: Screen) -> Option<(DriverSetup, Option<bool>)> {
         Screen::Checking => return None,
         Screen::Install => DriverSetup::NotRequested,
         Screen::SwitchOn => DriverSetup::AwaitingApproval,
-        Screen::RestartGarim => DriverSetup::ApprovedNotVisible,
+        Screen::RestartGarim | Screen::StillMissing => DriverSetup::ApprovedNotVisible,
         Screen::RestartMac => DriverSetup::AfterRestart,
         Screen::Move => DriverSetup::Failed(SetupFailure::NotInstalledBundle),
         Screen::Blocked => DriverSetup::Failed(SetupFailure::BlockedByPolicy),
@@ -264,6 +825,14 @@ fn fake_driver(screen: Screen) -> garim_vcam::DriverSetupHandle {
     handle
 }
 
+/// Whether the window runs as a process that Garim's restart started:
+/// only for `still-missing`, which is screen 3's state seen by such a
+/// process. Its first step only; the second follows a switch-off the
+/// window itself reads, which no fixed fake gives.
+fn runs_as_successor(setup: Option<Screen>) -> bool {
+    setup == Some(Screen::StillMissing)
+}
+
 /// The window's camera access and driver setup seams for `setup`: granted
 /// and not applicable without one, fakes fixed in its state with one
 /// ([`fake_driver`]).
@@ -287,7 +856,21 @@ fn seams(setup: Option<Screen>) -> (CameraAccess, DriverSetupSeam) {
 fn main() -> ExitCode {
     let parsed = parse(std::env::args().skip(1))
         .and_then(|options| Some((update_seam(options.update)?, options)));
-    let (updates, Options { user, setup, .. }) = match parsed {
+    let (
+        updates,
+        Options {
+            user,
+            setup,
+            model,
+            start,
+            theme,
+            face,
+            cameras,
+            own,
+            install,
+            ..
+        },
+    ) = match parsed {
         Some(parsed) => parsed,
         None => {
             // As `main` writes its start lines: to standard error, with
@@ -295,6 +878,13 @@ fn main() -> ExitCode {
             let _ = writeln!(std::io::stderr(), "{USAGE}");
             return ExitCode::from(2);
         }
+    };
+    let Some(setups) = loop_setups(face, model) else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "fake_video: no generated face passes the mask gate; {USAGE}"
+        );
+        return ExitCode::from(2);
     };
     // The logger starts no thread, so the settling below still runs before
     // any thread exists, as ADR-0010 needs on Linux.
@@ -308,12 +898,18 @@ fn main() -> ExitCode {
     };
     let (feeds, received) = mpsc::channel();
     let source = FeedSource {
-        setups: Arc::new(|_| Setup {
-            detect: script(|n| one(moving_face(n))),
-            ..Setup::default()
-        }),
+        setups,
         feeds,
         started: 0,
+    };
+    // Without `--cameras` the fake lists no camera and the default is
+    // stored, so Settings shows no camera group.
+    let (source, camera): (Box<dyn LoopSource>, CameraChoice) = match cameras {
+        Some(cameras) => (
+            Box::new(ListedSource::new(source, cameras)),
+            demo_cameras(cameras).1,
+        ),
+        None => (Box::new(source), CameraChoice::Automatic),
     };
     std::thread::Builder::new()
         .name("fake-video-feeder".to_owned())
@@ -323,23 +919,54 @@ fn main() -> ExitCode {
     // As `main` resolves it, so Settings' language row agrees with the text.
     let locale = i18n::resolve(user.language, &system_languages);
     let (access, driver) = seams(setup);
+    let (own, own_refused) = demo_own(own);
     let parts = garim_app::window::Parts {
         strings: Strings::new(locale),
         system_languages,
-        source: Box::new(source),
+        source,
         user,
-        // The example stores no camera: it starts on the default one.
-        camera: garim_app::keeper::CameraChoice::Automatic,
+        // Nothing is read from a file: the stored camera is the default,
+        // or `--cameras`' choice.
+        camera,
         // The example writes nothing: its choices last for the run.
         save_path: None,
         fallback_theme: egui::Theme::Light,
+        forced_theme: theme,
+        start,
         // The scripted covers (`pipeline/support.rs`) hold no picture.
         whole_frame_picture: false,
+        // Offered so the link, Settings' line and the picker show; a pick
+        // is installed here, which the scripted covers never read.
+        backgrounds: demo_backgrounds(),
+        // `--own`'s slot and note, for pictures of the row and the strip;
+        // the scripted covers never read the slot. A pick in the window
+        // is read and kept as in the product but, with no save path, is
+        // refused as not kept.
+        own,
+        own_refused,
+        // `--model` decides whether the window offers the background
+        // effects or refuses them.
+        has_segmenter: has_segmenter(model),
         // A development window shows no first-run sentence.
         guide: garim_app::settings::Guide::Done,
         access,
         driver,
         updates,
+        // `--install`'s state, planted so that it is shown as given:
+        // nothing here changes it, and these seams carry no found version
+        // the window could compute from.
+        install_shown: Some(install),
+        // A development window never restarts itself.
+        restart: if runs_as_successor(setup) {
+            garim_app::window::RestartSeam::never_as_successor()
+        } else {
+            garim_app::window::RestartSeam::never()
+        },
+        event_loop_hook: None,
+        silent_successor: false,
+        update_start: None,
+        // A development window sweeps nothing.
+        sweep: garim_app::platform::SweepHandle::none(),
     };
     match garim_app::window::run(&settled, parts) {
         Ok(()) => ExitCode::SUCCESS,
@@ -379,6 +1006,18 @@ fn feed(received: &mpsc::Receiver<Feed>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use garim_core::PixelRect;
+    use garim_render::MaskKind;
+
+    /// How many centres the generated face is tried at.
+    const POSITIONS: u32 = LAST_CENTRE - FIRST_CENTRE + 1;
+
+    /// The most the generated face's centre may move between two frames.
+    /// The tracker keeps a track only while consecutive boxes overlap by an
+    /// IoU of 0.3 or more (`garim-vision`'s tracker), and a new track is
+    /// masked only after its warm-up: for a box at least 38 pixels wide, a
+    /// move of 20 keeps the IoU above 0.3.
+    const MOST_STEP: i32 = 20;
 
     fn parsed(arguments: &[&str]) -> Option<Options> {
         parse(arguments.iter().map(|&a| a.to_owned()))
@@ -410,6 +1049,79 @@ mod tests {
         assert_eq!(english.user.style, CoverStyle::Mask);
         assert_eq!(english.user.language, LanguageChoice::En);
         assert_eq!(english.setup, Some(Screen::RestartMac));
+        let mixed = parsed(&[
+            "--model",
+            "present",
+            "mosaic",
+            "--background",
+            "blur",
+            "--language",
+            "en",
+        ])
+        .unwrap();
+        assert_eq!(mixed.user.style, CoverStyle::Mosaic);
+        assert_eq!(mixed.user.language, LanguageChoice::En);
+        assert_eq!(mixed.user.background, BackgroundEffect::Blur);
+        assert_eq!(mixed.model, Model::Present);
+    }
+
+    #[test]
+    fn the_background_option_sets_the_stored_effect() {
+        assert_eq!(parsed(&[]).unwrap().user.background, BackgroundEffect::None);
+        let names = [
+            ("none", BackgroundEffect::None),
+            ("blur", BackgroundEffect::Blur),
+            ("image", BackgroundEffect::Picture),
+        ];
+        for (name, effect) in names {
+            let options = parsed(&["--background", name]).unwrap();
+            assert_eq!(options.user.background, effect, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_mask_shape_option_takes_first_and_second() {
+        assert_eq!(parsed(&[]).unwrap().user.mask_shape, MaskKind::Dental);
+        for (word, kind) in [
+            ("first", MaskKind::Dental),
+            ("second", MaskKind::ThreePanel),
+        ] {
+            let options = parsed(&["mosaic", "--mask-shape", word]).unwrap();
+            assert_eq!(options.user.mask_shape, kind, "{word}");
+            assert_eq!(options.user.style, CoverStyle::Mosaic, "{word}");
+        }
+        let refused: [&[&str]; 5] = [
+            &["--mask-shape"],
+            &["--mask-shape", "first", "--mask-shape", "second"],
+            &["--mask-shape", "third"],
+            &["--mask-shape", "three-panel"],
+            &["--mask-shape=second"],
+        ];
+        for arguments in refused {
+            assert_eq!(parsed(arguments), None, "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn the_model_option_tells_the_window() {
+        assert_eq!(parsed(&[]).unwrap().model, Model::Missing);
+        let names = [("present", Model::Present), ("missing", Model::Missing)];
+        for (name, model) in names {
+            assert_eq!(parsed(&["--model", name]).unwrap().model, model, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_missing_model_fails_the_segmenters_build_and_a_present_one_does_not() {
+        assert!(matches!(
+            segmenter_build(Model::Missing),
+            support::SegmentBuild::Fail(error) if error == support::SEGMENT_FATAL
+        ));
+        assert!(matches!(
+            segmenter_build(Model::Present),
+            support::SegmentBuild::Ok
+        ));
+        assert!(has_segmenter(Model::Present) && !has_segmenter(Model::Missing));
     }
 
     #[test]
@@ -420,6 +1132,7 @@ mod tests {
             ("install", Screen::Install),
             ("switch-on", Screen::SwitchOn),
             ("restart-garim", Screen::RestartGarim),
+            ("still-missing", Screen::StillMissing),
             ("restart-mac", Screen::RestartMac),
             ("move", Screen::Move),
             ("blocked", Screen::Blocked),
@@ -444,6 +1157,11 @@ mod tests {
                 Screen::Checking => {
                     assert_eq!(driver_state(screen), None, "{name}");
                 }
+                // Screen 3's state, in a process started by a restart.
+                Screen::StillMissing => {
+                    let restart = driver_state(Screen::RestartGarim);
+                    assert_eq!(driver_state(screen), restart, "{name}");
+                }
                 _ => {
                     let (state, listed) = driver_state(screen).unwrap();
                     assert_eq!(listed, Some(false), "{name}");
@@ -455,9 +1173,98 @@ mod tests {
         assert_eq!(states.len(), 9);
     }
 
+    /// Only `--setup still-missing` runs as a process a restart started.
+    #[test]
+    fn only_the_still_missing_screen_runs_as_a_successor() {
+        assert!(!runs_as_successor(None));
+        for name in ["checking", "install", "restart-garim", "restart-mac"] {
+            let setup = parsed(&["--setup", name]).unwrap().setup;
+            assert!(!runs_as_successor(setup), "{name}");
+        }
+        let setup = parsed(&["--setup", "still-missing"]).unwrap().setup;
+        assert!(runs_as_successor(setup));
+    }
+
+    #[test]
+    fn the_own_option_names_each_mode_and_chooses_the_own_picture() {
+        assert_eq!(parsed(&["emoji"]).unwrap().own, None);
+        let modes = [
+            ("held", OwnMode::Held),
+            ("little", OwnMode::Little),
+            ("missing", OwnMode::Missing),
+            ("refused", OwnMode::Refused),
+        ];
+        for (name, mode) in modes {
+            let options = parsed(&["--own", name, "emoji"]).unwrap();
+            assert_eq!(options.own, Some(mode), "{name}");
+            let own = EmojiChoice::Own(OwnPick::STORED);
+            assert_eq!(options.user.emoji, own, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_own_option_needs_the_emoji_style_and_a_known_mode() {
+        let refused: [&[&str]; 6] = [
+            &["--own", "held"],
+            &["mask", "--own", "held"],
+            &["emoji", "--own"],
+            &["emoji", "--own", "nope"],
+            &["emoji", "--own", "held", "--own", "little"],
+            &["emoji", "--own", "--model", "present"],
+        ];
+        for arguments in refused {
+            assert_eq!(parsed(arguments), None, "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn each_own_mode_gives_its_slot_and_note() {
+        let (slot, note) = demo_own(Some(OwnMode::Held));
+        let slot = slot.unwrap();
+        assert!(slot.tile().is_some());
+        assert!(!slot.covers_little());
+        assert_eq!(note, None);
+        let (slot, _) = demo_own(Some(OwnMode::Little));
+        assert!(slot.unwrap().covers_little());
+        let (slot, note) = demo_own(Some(OwnMode::Missing));
+        assert!(slot.unwrap().tile().is_none());
+        assert_eq!(note, None);
+        let (slot, note) = demo_own(Some(OwnMode::Refused));
+        assert!(slot.unwrap().tile().is_some());
+        assert_eq!(note, Some(OwnFailure::Refused(Refused::TooLarge)));
+        let (slot, note) = demo_own(None);
+        assert!(slot.is_none() && note.is_none());
+    }
+
+    #[test]
+    fn the_usage_line_names_the_own_option() {
+        assert!(USAGE.contains("[--own held | little | missing | refused]"));
+    }
+
     #[test]
     fn an_unknown_option_value_or_a_repeat_is_refused() {
-        let refused: [&[&str]; 13] = [
+        let refused: [&[&str]; 34] = [
+            &["--screen", "camera"],
+            &["--screen", "camera-row", "--language", "ko"],
+            &["--screen", "nope"],
+            &["--screen"],
+            &["--screen", "settings", "--screen", "help"],
+            &["--screen=about"],
+            &["--screen", "about"],
+            &["--theme", "blue"],
+            &["--theme"],
+            &["--theme", "dark", "--theme", "light"],
+            &["--theme", "system"],
+            &["--model", "--background", "blur"],
+            &["--background", "green"],
+            &["--background"],
+            &["--background", "blur", "--background", "image"],
+            &["--model", "maybe"],
+            &["--model"],
+            &["--model", "present", "--model", "missing"],
+            &["--background", "--model", "present"],
+            &["blur"],
+            &["whole-face"],
             &["--setup", "nope"],
             &["--colour", "red"],
             &["--setup", "install", "--setup", "failed"],
@@ -475,6 +1282,277 @@ mod tests {
         for arguments in refused {
             assert_eq!(parsed(arguments), None, "{arguments:?}");
         }
+    }
+
+    #[test]
+    fn the_cameras_option_names_each_listing_and_defaults_to_none() {
+        assert_eq!(parsed(&[]).unwrap().cameras, None);
+        for (name, cameras) in [("long", Cameras::Long), ("absent", Cameras::Absent)] {
+            let options = parsed(&["--cameras", name, "--screen", "camera"]).unwrap();
+            assert_eq!(options.cameras, Some(cameras), "{name}");
+            assert_eq!(options.start, StartScreen::CameraList, "{name}");
+            let options = parsed(&["--screen", "camera-row", "--cameras", name]).unwrap();
+            assert_eq!(options.start, StartScreen::CameraRow, "{name}");
+        }
+        let refused: [&[&str]; 4] = [
+            &["--cameras", "nope"],
+            &["--cameras"],
+            &["--cameras", "long", "--cameras", "absent"],
+            &["--cameras=long"],
+        ];
+        for arguments in refused {
+            assert_eq!(parsed(arguments), None, "{arguments:?}");
+        }
+    }
+
+    /// `long`: four cameras, one named with 64 characters of Hangul and
+    /// spaces (the most a label keeps), two of one Latin name, one short; the 64-character
+    /// one stored and listed.
+    #[test]
+    fn the_long_listing_holds_a_64_character_name_twins_and_a_short_one() {
+        let (listing, stored) = demo_cameras(Cameras::Long);
+        let names: Vec<&str> = listing.entries.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names.len(), 4, "{names:?}");
+        let long = names
+            .iter()
+            .find(|name| name.chars().count() == 64)
+            .expect("no 64-character name");
+        assert!(long.chars().all(|c| !c.is_ascii_alphabetic()), "{long}");
+        assert_eq!(names[1], names[2], "no two cameras of one name");
+        assert!(names.iter().any(|name| name.chars().count() < 16));
+        let CameraChoice::Chosen { id, name } = stored else {
+            panic!("the default is stored");
+        };
+        assert_eq!(name, *long);
+        assert!(listing.entries.iter().any(|d| d.id == id && d.name == name));
+    }
+
+    /// `absent`: two cameras listed, the stored one not among them.
+    #[test]
+    fn the_absent_listing_stores_a_camera_it_does_not_hold() {
+        let (listing, stored) = demo_cameras(Cameras::Absent);
+        assert_eq!(listing.entries.len(), 2);
+        let CameraChoice::Chosen { id, .. } = stored else {
+            panic!("the default is stored");
+        };
+        assert!(listing.entries.iter().all(|d| d.id != id));
+    }
+
+    /// The wrapper lists the demo's cameras and passes the rest through.
+    #[test]
+    fn the_listed_source_lists_the_demo_cameras() {
+        let (feeds, _received) = mpsc::channel();
+        let inner = FeedSource {
+            setups: loop_setups(Face::Square, Model::Missing).unwrap(),
+            feeds,
+            started: 0,
+        };
+        let source = ListedSource::new(inner, Cameras::Long);
+        let listing = source.cameras().expect("no listing");
+        assert_eq!(listing.entries.len(), 4);
+        assert_eq!(listing.default, Some(listing.entries[0].id.clone()));
+        assert!(source.access().is_none());
+        assert!(source.readers().is_none());
+    }
+
+    /// The arguments under which the picker may be opened at start: where
+    /// the main screen draws the link to it.
+    const PICKER: [&str; 6] = [
+        "--screen",
+        "picker",
+        "--background",
+        "image",
+        "--model",
+        "present",
+    ];
+
+    #[test]
+    fn the_screen_option_names_each_screen_and_defaults_to_main() {
+        assert_eq!(parsed(&[]).unwrap().start, StartScreen::Main);
+        let names = [
+            ("main", StartScreen::Main),
+            ("settings", StartScreen::Settings),
+            ("story", StartScreen::Story),
+            ("maker", StartScreen::Maker),
+            ("version", StartScreen::Version),
+            ("licences", StartScreen::Licences),
+            ("licence-text", StartScreen::LicenceText),
+            ("help", StartScreen::Help),
+            ("language", StartScreen::LanguageList),
+            ("language-row", StartScreen::LanguageRow),
+            ("settings-end", StartScreen::SettingsEnd),
+        ];
+        for (name, start) in names {
+            let options = parsed(&["emoji", "--screen", name]).unwrap();
+            assert_eq!(options.start, start, "{name}");
+            assert_eq!(options.user.style, CoverStyle::Emoji, "{name}");
+        }
+        assert_eq!(parsed(&PICKER).unwrap().start, StartScreen::Picker);
+    }
+
+    #[test]
+    fn the_picker_is_opened_only_where_the_main_screen_draws_its_link() {
+        let options = parsed(&PICKER).unwrap();
+        assert_eq!(options.user.background, BackgroundEffect::Picture);
+        assert_eq!(options.model, Model::Present);
+        let refused: [&[&str]; 3] = [
+            &["--screen", "picker"],
+            &["--screen", "picker", "--background", "image"],
+            &["--screen", "picker", "--model", "present"],
+        ];
+        for arguments in refused {
+            assert_eq!(parsed(arguments), None, "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn a_setup_screen_is_refused_beside_another_start_screen() {
+        let setup = parsed(&["--setup", "install", "--screen", "main"]).unwrap();
+        assert_eq!(setup.setup, Some(Screen::Install));
+        assert_eq!(setup.start, StartScreen::Main);
+        let starts = [
+            "settings",
+            "story",
+            "maker",
+            "version",
+            "licences",
+            "licence-text",
+            "help",
+        ];
+        for start in starts {
+            let arguments = ["--setup", "install", "--screen", start];
+            assert_eq!(parsed(&arguments), None, "{start}");
+        }
+        let mut picker = PICKER.to_vec();
+        picker.extend(["--setup", "install"]);
+        assert_eq!(parsed(&picker), None);
+    }
+
+    #[test]
+    fn the_theme_option_forces_a_theme_and_defaults_to_the_systems() {
+        assert_eq!(parsed(&[]).unwrap().theme, None);
+        let names = [("light", egui::Theme::Light), ("dark", egui::Theme::Dark)];
+        for (name, theme) in names {
+            let options = parsed(&["--theme", name, "mosaic"]).unwrap();
+            assert_eq!(options.theme, Some(theme), "{name}");
+            assert_eq!(options.user.style, CoverStyle::Mosaic, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_face_option_names_each_face_and_defaults_to_the_square() {
+        assert_eq!(parsed(&[]).unwrap().face, Face::Square);
+        for (name, face) in [("square", Face::Square), ("generated", Face::Generated)] {
+            assert_eq!(parsed(&["--face", name]).unwrap().face, face, "{name}");
+        }
+        let refused: [&[&str]; 4] = [
+            &["--face", "round"],
+            &["--face"],
+            &["--face", "square", "--face", "generated"],
+            &["--face=generated"],
+        ];
+        for arguments in refused {
+            assert_eq!(parsed(arguments), None, "{arguments:?}");
+        }
+    }
+
+    /// The centre of a box, in whole pixels.
+    fn centre_x(rect: PixelRect) -> i32 {
+        rect.x + i32::try_from(rect.width / 2).unwrap()
+    }
+
+    #[test]
+    fn the_generated_face_gives_a_ready_setup_at_every_kept_position() {
+        let faces = generated_faces();
+        let kept = faces.positions.len();
+        assert!(kept >= 3, "{kept} positions kept");
+        assert_eq!(faces.points.len(), kept);
+        let mut widest = 0;
+        for pair in faces.positions.windows(2) {
+            widest = widest.max(pair[1].x - pair[0].x);
+        }
+        assert!(widest <= MOST_STEP, "widest gap {widest}");
+        for (position, points) in faces.positions.iter().zip(faces.points.iter()) {
+            let at = position.x;
+            // Under both kinds, so the shape chosen in the window keeps it masked.
+            for kind in ALL_MASK_SHAPES {
+                let readiness =
+                    MaskReady::new().readiness(kind, &position.track, points, support::size());
+                assert!(
+                    readiness.ready && readiness.ready_to_start,
+                    "x {at} {kind:?}"
+                );
+            }
+            assert!(position.track.rect().width >= 38, "x {at}");
+        }
+        // Reported by the run that shows the positions.
+        println!("kept {kept} of {POSITIONS} positions; widest gap {widest} px");
+    }
+
+    #[test]
+    fn between_two_frames_the_generated_face_moves_at_most_its_bound() {
+        let faces = generated_faces();
+        let centre = |n| centre_x(faces.positions[faces.nearest(n)].track.rect());
+        // Two whole walks of the square, both reversals among them.
+        for n in 0..2 * 2 * (support::WIDTH - 16) {
+            let step = (centre(n + 1) - centre(n)).abs();
+            assert!(step <= MOST_STEP, "frame {n}: {step} px");
+        }
+    }
+
+    /// The first frame whose generated face stands elsewhere than the
+    /// frame's before it: where the face leaves the clamp at the walk's
+    /// left end.
+    fn first_move(faces: &GeneratedFaces) -> u32 {
+        (1..support::WIDTH)
+            .find(|&n| faces.nearest(n) != faces.nearest(n - 1))
+            .unwrap()
+    }
+
+    /// The demo's generated setup run through the harness under 마스크 (the
+    /// window's settings with the mask's hold on), under each mask kind:
+    /// over 30 frames in which the face moves, each is published masked,
+    /// never blurred instead.
+    #[test]
+    fn a_generated_face_is_published_masked_not_blurred() {
+        for kind in ALL_MASK_SHAPES {
+            a_generated_face_is_published_masked_under(kind);
+        }
+    }
+
+    fn a_generated_face_is_published_masked_under(kind: MaskKind) {
+        let faces = Arc::new(generated_faces());
+        let from = first_move(&faces);
+        // `mask_hold_settings` leaves the kind at its default: set it here.
+        let mut settings = support::mask_hold_settings();
+        settings.render.mask_kind = kind;
+        let mut harness = Setup {
+            settings,
+            ..generated_setup(&faces, Model::Missing)
+        }
+        .start();
+        // The start-up frame.
+        harness.next();
+        let mut moves = 0;
+        for n in 1..from + 30 {
+            let sent = harness.send(n, 100 * u64::from(n));
+            let status = harness.wait_status(|status| status.sent > u64::from(n));
+            assert_eq!(status.sent, u64::from(n) + 1, "frame {n}: another frame");
+            if n < from {
+                continue;
+            }
+            let track = &faces.positions[faces.nearest(n)].track;
+            assert!(support::masked(&sent, n, track), "frame {n}: {sent:?}");
+            assert!(!status.published_mask_blurred, "frame {n}: blurred");
+            let previous = faces.positions[faces.nearest(n - 1)].track.rect();
+            moves += usize::from(centre_x(track.rect()) != centre_x(previous));
+        }
+        assert!(moves >= 20, "the face moved in {moves} frames");
+    }
+
+    #[test]
+    fn the_demo_offers_the_bundled_pictures() {
+        assert!(demo_backgrounds().is_some());
     }
 
     #[test]
@@ -500,6 +1578,68 @@ mod tests {
             &["--update"],
             &["--update", "idle", "--update", "failed"],
             &["--update=idle"],
+        ];
+        for arguments in refused {
+            assert_eq!(parsed(arguments), None, "{arguments:?}");
+        }
+    }
+
+    /// `--install` names each of the fifteen states, all about the demo's
+    /// newer version, only beside `--update`; without it nothing is shown.
+    #[test]
+    fn the_install_option_names_each_state_and_needs_the_update_row() {
+        let version = Version::parse(NEWER.0).unwrap();
+        let not_here = |reason| InstallShown::NotHere(reason, version);
+        let names = [
+            ("nothing", InstallShown::Nothing),
+            ("not-this-mac", not_here(InstallNotHere::NotThisMac)),
+            (
+                "not-applications",
+                not_here(InstallNotHere::NotInApplications),
+            ),
+            ("camera-off", not_here(InstallNotHere::CameraOff)),
+            ("cannot-change", not_here(InstallNotHere::CannotChange)),
+            ("not-this-copy", not_here(InstallNotHere::NotThisCopy)),
+            ("offered", InstallShown::Offered(version)),
+            ("downloading", InstallShown::Downloading(version)),
+            ("ready", InstallShown::Ready(version)),
+            ("ready-held", InstallShown::ReadyHeld(version)),
+            ("installing", InstallShown::Installing(version)),
+            (
+                "failed-again",
+                InstallShown::Failed(InstallRetry::Again, version),
+            ),
+            (
+                "failed-by-hand",
+                InstallShown::Failed(InstallRetry::ByHand, version),
+            ),
+            (
+                "fetch-failed-again",
+                InstallShown::FetchFailed(InstallRetry::Again, version),
+            ),
+            (
+                "fetch-failed-by-hand",
+                InstallShown::FetchFailed(InstallRetry::ByHand, version),
+            ),
+        ];
+        assert_eq!(parsed(&[]).unwrap().install, InstallShown::Nothing);
+        for (name, shown) in names {
+            let options = parsed(&["--update", "newer", "--install", name]).unwrap();
+            assert_eq!(options.install, shown, "{name}");
+        }
+        let refused: [&[&str]; 5] = [
+            &["--install", "offered"],
+            &["--update", "newer", "--install", "later"],
+            &["--update", "newer", "--install"],
+            &[
+                "--update",
+                "newer",
+                "--install",
+                "ready",
+                "--install",
+                "ready",
+            ],
+            &["--update", "newer", "--install=ready"],
         ];
         for arguments in refused {
             assert_eq!(parsed(arguments), None, "{arguments:?}");

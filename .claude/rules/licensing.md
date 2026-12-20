@@ -28,22 +28,26 @@ obs-backgroundremoval) but it does **not** make non-free weights usable.
   origin URL, commit, license, what was taken.
 
 ## Model weights (`models/`)
-- Bundled in phases 0 to 2: YuNet only (MIT model / Apache-2.0 zoo;
-  ADR-0006). Planned for phase 4, each added under the rule below:
-  MediaPipe assets (Face Landmarker, BlazePose, Selfie Segmenter;
-  Apache-2.0, with NOTICE where upstream has one) and RVM (GPL-3.0 code
-  and weights; selected at runtime only when a GPU execution provider
-  exists, CPU uses Selfie Segmenter); MediaPipe's canonical face model is
+- Bundled: YuNet (MIT model / Apache-2.0 zoo; ADR-0006), the Face
+  Landmarker (ADR-0024), the Selfie Segmenter's landscape file and the
+  multiclass selfie segmenter (Garim's own conversions, ADR-0028 and its
+  amendment of 2026-12-14). Planned for phase 4, added under the rule below: MediaPipe
+  assets (BlazePose; Apache-2.0, with NOTICE where upstream has one);
+  MediaPipe's canonical face model is
   not a model under `models/`: what the product needs of it is Rust
   constants (`canonical.rs`), and its file is committed unmodified beside
   the health mask's generated outputs under `assets/covers/health-mask/`
   (ADR-0025). Each of those models lives in `models/<name>/` with `LICENSE`,
   `NOTICE` (if upstream has one), `MODEL_CARD.md` and a SHA-256 in
   `models/MANIFEST.toml`. GPL-3.0 weights are fine because the app itself is
-  GPL-3.0-or-later. YuNet was trained on WIDER FACE (CC BY-NC-ND); that
-  risk is recorded in ADR-0006 and in its `MODEL_CARD.md`. A
-  "MediaPipe-only" build without YuNet and RVM is deferred and decided
-  again with the first MediaPipe asset bundled.
+  GPL-3.0-or-later. Whatever their own licence, weights are not bundled
+  when the agreement of the data they were trained on itself limits what
+  models trained on it may be used for, as it does for Robust Video
+  Matting's released weights (below). That is not YuNet's case: YuNet was
+  trained on WIDER FACE (CC BY-NC-ND), whose licence speaks of the images;
+  what follows from it for a model trained on them is a risk recorded in
+  ADR-0006 and in YuNet's `MODEL_CARD.md`. A "MediaPipe-only" build
+  without YuNet is not planned; one would need an ADR of its own.
 - Canonical data from an Apache-2.0 MediaPipe asset that the product
   needs as constants is kept in Rust source with the upstream header and
   a change line, as `crates/garim-vision/src/pose/canonical.rs`
@@ -54,8 +58,14 @@ obs-backgroundremoval) but it does **not** make non-free weights usable.
 - Never bundle: InsightFace/SCRFD weights (non-commercial), Ultralytics YOLO
   (AGPL-3.0; GPLv3 §13 would attach AGPL terms, prefer pure-GPL weights such
   as deepcam-cn/yolov5-face), CrowdHuman-trained heads (non-commercial),
-  RMBG-2.0 (CC BY-NC), MatAnyone (S-Lab non-commercial), the Google Meet
-  segmentation model (no redistribution licence), DECA/FLAME (non-commercial),
+  RMBG-2.0 (CC BY-NC), MatAnyone (S-Lab non-commercial), Robust Video
+  Matting's released weights (the repository is GPL-3.0, but the weights
+  were trained on a dataset whose agreement limits models trained on it
+  to non-commercial use; ADR-0028, amendment of 2026-12-14), the Google Meet
+  segmentation models under Google's Terms of Service (any file taken
+  from Meet's web bundle, such as `segm_full_v679`, `segm_lite_v681` and
+  `segm_lite_v509`; no redistribution licence; ADR-0028), DECA/FLAME
+  (non-commercial),
   anything with no license file.
 - A session may download weights and add them under `models/` when all of
   these hold: an accepted ADR names the model; its licence is one this file
@@ -81,8 +91,11 @@ obs-backgroundremoval) but it does **not** make non-free weights usable.
   is never described as a drawing made by hand or as having no
   third-party origin. `license-auditor` reviews the terms and the
   wording before the file is committed, and the person who made the
-  image states its origin themselves in the pull request (maintainer,
-  2026-12-08: "응"; the first such asset is the application icon).
+  image, or, for an image an agent generated at a person's request, that
+  person, states its origin themselves in the pull request, saying that
+  an agent made it and what they did not see themselves (maintainer,
+  2026-12-08: "응"; the first such asset is the application icon; the
+  clause on an agent's image: maintainer, 2026-12-20: "응", ADR-0031).
 
 ## Distribution artifacts
 - The Microsoft C++ runtime and toolchain libraries a Windows build links

@@ -14,9 +14,9 @@ use std::time::Duration;
 
 use garim_core::test_support::fixed_generation;
 use garim_core::{
-    CaptureTime, CoverMargin, CoverPlan, CoverPolicy, FaceLostSetting, FaceTrack, FrameBuffer,
-    FrameSize, LandmarkTarget, MESH_POINTS, MaskReadiness, MeshPoint, PersonSignal, PixelFormat,
-    PolicyConfig, PolicyInput, RegionDraw, TrackId,
+    CaptureTime, CoverMargin, CoverPlan, CoverPolicy, Covering, FaceLostSetting, FaceTrack,
+    FrameBuffer, FrameSize, LandmarkTarget, MESH_POINTS, MaskReadiness, MeshPoint, PersonSignal,
+    PixelFormat, PolicyConfig, PolicyInput, RegionDraw, TrackId,
 };
 use garim_vision::hooks::{FaceSpec, eye_distances, plausible_face};
 use garim_vision::{five_point_error, mask_ready};
@@ -67,6 +67,7 @@ impl Run {
             person: PersonSignal::Unknown,
             face_lost: FaceLostSetting::default(),
             margin: CoverMargin::default(),
+            covering: Covering::On,
         };
         let token = self.policy.observe(&input, &self.config, &mut self.plan);
         let targets = token.targets();

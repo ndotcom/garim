@@ -20,9 +20,13 @@ setup-progress-1 = Step 1 of 2
 # draft (FR-3): not yet confirmed by the maintainer
 setup-progress-2 = Step 2 of 2
 
-# The frame shown while Garim Camera's state is not known yet.
+# The frame shown while Garim Camera's state is not known yet, or while
+# Garim waits for it to settle; `-update` while an update's replacement of
+# Garim Camera is not finished.
 # draft (FR-3): not yet confirmed by the maintainer
-setup-checking = Checking Garim Camera
+setup-checking = Getting Garim Camera ready. One moment.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-checking-update = Finishing the update. One moment.
 
 # The Garim Camera step (macOS): one headline and sentence per screen; where the path in
 # System Settings differs, `-15` is macOS 15 and later, `-14` macOS 14.
@@ -43,7 +47,24 @@ setup-switch-on-body-14 = Allow it in System Settings > Privacy & Security > Sec
 # draft (FR-3): not yet confirmed by the maintainer
 setup-restart-garim-title = Restart Garim
 # draft (FR-3): not yet confirmed by the maintainer
-setup-restart-garim-body = Garim Camera is on. Quit Garim and open it again.
+setup-restart-garim-body = Garim Camera is on. Restart Garim to finish.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-restart = Restart
+# A restarted Garim still does not list Garim Camera: first the switch in
+# System Settings, then (once it was seen off) quit and open again; on
+# macOS 14 only the second, under the first headline.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-still-missing-title = Garim still can't find Garim Camera
+# draft (FR-3): not yet confirmed by the maintainer
+setup-still-missing-body = Garim restarted. Turn Garim Camera off and on again in System Settings.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-reopen-title = Quit Garim and open it again
+# draft (FR-3): not yet confirmed by the maintainer
+setup-reopen-body = If Garim Camera is still not found, restart your Mac.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-reopen-body-14 = Quit Garim and open it again. If it is still not found, restart your Mac.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-restart-failed-body = Garim could not restart itself. Quit Garim and open it again.
 # draft (FR-3): not yet confirmed by the maintainer
 setup-quit = Quit Garim
 # draft (FR-3): not yet confirmed by the maintainer

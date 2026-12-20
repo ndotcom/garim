@@ -162,10 +162,13 @@ pub(crate) fn copy_tags(bytes: &[u8], width: usize, height: usize) -> Option<Tag
 /// cover and the neutral frame hold no camera pixel.
 pub(crate) fn keeps_tag(policy: PolicyOutput) -> bool {
     match policy {
-        PolicyOutput::Covered | PolicyOutput::Holding | PolicyOutput::NoPerson => true,
+        PolicyOutput::Covered
+        | PolicyOutput::Holding
+        | PolicyOutput::NoPerson
+        | PolicyOutput::NotCovering => true,
         PolicyOutput::FaceNotFound(setting) => match setting {
             FaceLostSetting::ShowAsIs | FaceLostSetting::Freeze => true,
-            FaceLostSetting::StrongBlur | FaceLostSetting::WholeFrameCover(_) => false,
+            FaceLostSetting::StrongBlur | FaceLostSetting::WholeFrameCover => false,
         },
         PolicyOutput::Neutral => false,
     }
@@ -173,7 +176,7 @@ pub(crate) fn keeps_tag(policy: PolicyOutput) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use garim_core::{FaceLostSetting, PolicyOutput, WholeFrameFill};
+    use garim_core::{FaceLostSetting, PolicyOutput};
 
     use super::*;
 
@@ -328,14 +331,7 @@ mod tests {
             (lost(FaceLostSetting::ShowAsIs), true),
             (lost(FaceLostSetting::Freeze), true),
             (lost(FaceLostSetting::StrongBlur), false),
-            (
-                lost(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid)),
-                false,
-            ),
-            (
-                lost(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image)),
-                false,
-            ),
+            (lost(FaceLostSetting::WholeFrameCover), false),
             (PolicyOutput::Neutral, false),
         ];
         for (policy, keeps) in cases {

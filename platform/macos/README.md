@@ -19,11 +19,12 @@ build for macOS 12.3 and have not been run below 14.
 | Path | What |
 | --- | --- |
 | `CMakeLists.txt`, `Config/Version.cmake` | generates the Xcode project; no `.xcodeproj` is committed |
+| `CameraExtension/VERSION` | the camera extension's own version and the digest of what is built into it (see "The extension's own version") |
 | `CameraExtension/` | the system extension: provider, device, source and sink streams; the `TestPicture` library (the neutral picture, the frame policy, buffer acceptance, the sink rules, and the spike's pictures and block code for the tool's feeder; a static library so XCTest can host it) |
 | `ContainerApp/` | `Garim.app`, a command-line tool in an app bundle; `Feeder.swift` holds the measurement modes |
 | `Tests/` | XCTest for the `TestPicture` library |
 | `HostApp/` | `Info.plist.in`, the host bundle's plist (see "The host bundle"), and `HostApp.entitlements`, the template of its app's entitlements (see "Sign and notarise") |
-| `scripts/` | `build.sh`, `sign.sh`, `notarize.sh`; `bundle-host.sh`, `usage-string.sh` and `check-bundle.sh` for the host bundle, tested by `tests/check-bundle-test.sh`; `release.sh`, `make-dmg.sh`, `fetch-licence-page.sh` (each tested by `tests/<name>-test.sh`) and `lib-identity.sh` (the signing identity, shared with `sign.sh`) for a release, see "Release"; `tests/notarize-test.sh` for `notarize.sh`; `tests/extension-sources-test.sh` and `tests/extension-symbols-test.sh` prove what the extension no longer holds |
+| `scripts/` | `build.sh`, `sign.sh`, `notarize.sh`; `bundle-host.sh`, `usage-string.sh` and `check-bundle.sh` for the host bundle, tested by `tests/check-bundle-test.sh`; `release.sh`, `make-dmg.sh`, `fetch-licence-page.sh` (each tested by `tests/<name>-test.sh`) and `lib-identity.sh` (the signing identity, shared with `sign.sh`) and `lib-update-entry.sh` (the developer team entry and the update requirement, tested by `tests/lib-update-entry-test.sh`) for a release, see "Release"; `tests/notarize-test.sh` for `notarize.sh`; `tests/extension-sources-test.sh` and `tests/extension-symbols-test.sh` prove what the extension no longer holds |
 
 The usage description macOS shows for the extension comes from
 `i18n/en/macos-extension.ftl` in the host bundle (`bundle-host.sh` sets
@@ -45,7 +46,81 @@ xcrun swift-format lint --strict --recursive .
 
 The build number becomes `CFBundleVersion` of both bundles (default: seconds
 since the epoch), so each signed build is newer than the installed one and
-macOS replaces it.
+macOS replaces it. `Config/Version.cmake` refuses a build number equal to
+the workspace version or to the extension's version: such a development
+bundle, or its extension, would read as a release's.
+
+## The extension's own version
+
+The camera extension carries a version of its own, not the app's
+(ADR-0019 and ADR-0012, amendments of 2026-12-16). macOS replaces an
+installed extension only when the bundle's version identifiers differ from
+the installed copy's; equal, it keeps the installed copy. Each replacement
+ends the running extension, so a release that does not change the
+extension leaves the installed one alone.
+
+`CameraExtension/VERSION` holds exactly three lines:
+
+```
+version = 1.0.0
+inputs = <64 lower-case hex digits>
+profile-expires = <YYYY-MM-DD>
+```
+
+`inputs` is what `scripts/extension-inputs.sh <repository root>` prints:
+a SHA-256 over every Swift file CMake compiles into the extension, its
+`Info.plist.in` and entitlements, `i18n/en/macos-extension.ftl`,
+`scripts/usage-string.sh`, the parts of `CMakeLists.txt` and
+`scripts/bundle-host.sh` between their `# extension-inputs: begin` and
+`# extension-inputs: end` lines, the lines of `bundle-host.sh` that pick
+the extension's usage text (its `extension_text=` assignment), and the
+deployment target of
+`scripts/release.sh` (which `scripts/build.sh` repeats). Outside the
+marked part of `CMakeLists.txt` the extension's targets (`CameraExtension`,
+`TestPicture`) appear only as a path or in the few mentions the script
+lists, no `CMAKE_XCODE_ATTRIBUTE_` is set, and nowhere is
+`set_source_files_properties` used; whole-line comments are free. The
+digest does not see the toolchain, `Config/Version.cmake`, the lines of
+`CMakeLists.txt` before the marked part, `release.sh`'s other build flags
+or what `sign.sh` changes at signing (the script's header lists them):
+raise the version by hand for those.
+
+When any of these changes, raise `version` (x.y.z, compared field by field
+as numbers) and set `inputs` to the new digest; the version may also be
+raised by hand at any time (for a new toolchain or signature, which the
+digest does not see), and is never lowered or reused.
+
+`profile-expires` is the UTC day on which the extension's provisioning
+profile ends: the profile with which the current `version` was first
+released, since an installed copy keeps that profile for as long as its
+version stands. The releaser writes it with the new `version`, before the
+tag, since the forms that sign read it from the tag's commit and pass it to
+`sign.sh`, and the date may not change later without a new version. It is
+the first ten characters of the `ExpirationDate` of the extension profile
+the release will be signed with: decode the profile with `security cms -D
+-i <profile>`, as `sign.sh` does, and read that key from the property list
+it prints. A recorded day later than the profile's end is refused by
+`sign.sh` (`--extension-profile-not-before`); an earlier one is accepted.
+The line `profile for <TEAM>.me.netwalk.garim.camera-extension valid until
+<timestamp>` that `sign.sh` prints when it signs confirms the date. It is
+checked for its shape only, and it does not enter the digest.
+
+`scripts/tests/extension-version-test.sh` fails when the digest is not the
+file's, and, against `GARIM_EXTENSION_BASE` (a git revision, the pull
+request's base in CI, where the test fails without one), when `inputs` changed and
+`version` did not, when `profile-expires` changed and `version` did not
+(a base of the older two-line form, without the date, is exempt), or
+`version` went down. `release.sh` refuses to build when the digest is not
+the file's.
+
+| | host short | host `CFBundleVersion` | extension short | extension `CFBundleVersion` |
+| --- | --- | --- | --- | --- |
+| release form (`GARIM_RELEASE` ON, `release.sh`) | workspace version | workspace version | extension's version | extension's version |
+| development form (`build.sh`) | workspace version | build number | extension's version | build number |
+
+`check-bundle.sh --extension-version <VERSION file>` holds the extension's
+strings to that file (`--release` requires it); without it they are not
+compared, and a note says so.
 
 ## The host bundle
 
@@ -53,8 +128,11 @@ Beside the tool bundle above, the CMake target `GarimHostBundle` assembles
 the host's bundle in ADR-0019's layout: the cargo-built host as
 `Contents/MacOS/Garim`, the ONNX Runtime library in `Contents/Frameworks`,
 the YuNet model in `Contents/Resources/models/yunet`, the face-landmark
-model in `Contents/Resources/models/face_landmarks_detector`, the licence files
-and each model's `MODEL_CARD.md` in
+model in `Contents/Resources/models/face_landmarks_detector`, the two
+person-segmentation models in
+`Contents/Resources/models/selfie_segmenter_landscape` and
+`Contents/Resources/models/selfie_multiclass`, the licence files,
+each model's `MODEL_CARD.md` and its `NOTICE` where the model has one, in
 `Contents/Resources/licenses`, and this camera extension in
 `Contents/Library/SystemExtensions`. The bundle's icon is
 `Contents/Resources/Garim.icns`, the app icon (`assets/icon/`, see its
@@ -89,7 +167,10 @@ scripts/tests/check-bundle-test.sh       # the check's own tests, on synthetic b
 The bundle lands in `build/HostBundle/Garim.app`. `bundle-host.sh` copies,
 and writes only the camera usage description and the extension's (below); it prints each
 input's path and SHA-256. `check-bundle.sh` prints one
-line per violation and exits 1. A fresh build directory is configured by
+line per violation and exits 1. Its rule `attributes` fails any file,
+directory or link of the bundle that carries `com.apple.quarantine` or
+`com.apple.metadata:kMDItemWhereFroms`, the marks of a downloaded file
+(it reads the attributes' names, never a value). A fresh build directory is configured by
 `scripts/build.sh` first, which sets the deployment target; the `cmake`
 line above only adds the two paths. The plist carries no window keys yet.
 
@@ -197,9 +278,20 @@ to equal that text.
 ## Sign and notarise (maintainer's Mac)
 
 ```sh
-scripts/sign.sh build/Release/Garim.app <app profile> <extension profile>
-scripts/notarize.sh build/Release/Garim.app <notarytool keychain profile>
+scripts/sign.sh [--keychain <file>] build/Release/Garim.app <app profile> <extension profile>
+scripts/notarize.sh build/Release/Garim.app <notarytool keychain profile> [--keychain <file>]
 ```
+
+`--keychain <file>` names a keychain file other than the login keychain
+(the signing job's own). `sign.sh` and `notarize.sh` take it only by its
+absolute path and refuse a relative one; `sign.sh` finds the identity and
+signs from it, `notarize.sh` reads the notary profile from it. Without
+it the user's keychain search list is used. `notarize.sh` waits for the
+notary service at most 30 minutes, fails when the result is not
+`Accepted`, prints the submission's identifier as `<SUBMISSION>`, and
+requires Gatekeeper's assessment to say `source=Notarized Developer ID`.
+An identity that is in the keychain but not valid (its chain lacks the
+Developer ID intermediate certificate, or it has expired) is named so.
 
 `sign.sh` takes the one "Developer ID Application" identity in the keychain
 and reads the team identifier from it; the profiles are Developer ID
@@ -211,11 +303,15 @@ checks the result. Identity strings are printed as `<TEAM>` and `<NAME>`.
 Given three arguments, `sign.sh` signs the tool bundle above and refuses a
 bundle that holds the runtime library or the models.
 
-The host bundle is signed with `--host` as the first argument:
+The host bundle is signed with `--host` before the bundle:
 
 ```sh
-scripts/sign.sh --host build/HostBundle/Garim.app <app profile> <extension profile> [--minimum report]
+scripts/sign.sh --host [--keychain <file>] [--extension-profile-not-before <YYYY-MM-DD>] build/HostBundle/Garim.app <app profile> <extension profile> [--minimum report]
 ```
+
+`--extension-profile-not-before` takes the `profile-expires` of
+`CameraExtension/VERSION` (`release.sh` passes it) and refuses an extension
+profile that ends on an earlier day.
 
 Its first line names the host bundle and the app's entitlements file,
 `HostApp/HostApp.entitlements` (the tool's entitlements and the camera).
@@ -255,12 +351,17 @@ unsigned image from it, and uploads the page as the artifact
 "third-party-licenses" and the image as the artifact
 "garim-macos-arm64-unsigned-dmg"; `fetch-licence-page.sh` finds the job
 and the page's artifact by those names, so a rename in the workflow breaks
-it. The workflow's `publish` job runs only on a tag's push, never on a
-manual run, needs `sign` and `macos-dmg`, and attaches only the signed
-update manifest (`garim-update.txt`), never the page or the unsigned
-image; the Linux archives and the Windows Setups are built as checks and
-not attached. What the draft must hold before it is published is checked
-as `docs/release.md` says ("Check the draft before publishing").
+it. The workflow's jobs `publish`, `sign` and `attach` run only on a
+tag's push, never on a manual run. `publish` needs `macos-dmg` and makes
+the draft release with generated notes, holding no file; `attach` needs
+`publish` and `sign` and attaches the four signed files to the draft (the
+signed image, the update zip and their two `.sha256` files). The signed
+update manifest (`garim-update.txt`) is attached later by the workflow
+`sign-update.yml`, started by hand on the tag. The page and the unsigned
+image are never attached; the Linux archives and the Windows Setups are
+built as checks and not attached. What the draft must hold before it is
+published is checked as `docs/release.md` says ("Check the draft before
+publishing").
 
 The signed image is made within 90 days of the tag's push, the default
 time GitHub keeps a run's artifacts. After that the page is gone, and the
@@ -290,10 +391,55 @@ image is a new version. The signed image is made here:
    toolchain (`rustup show active-toolchain`), which a directory override
    would change from the one `rust-toolchain.toml` names.
 3. `scripts/release.sh --app-profile <file> --extension-profile <file>
-   --notary-profile <name> --out <dir>`. Read its line "Cargo
+   --notary-profile <name> [--keychain <file>] --out <dir>`
+   (`--keychain` as for `sign.sh` above; `release.sh` resolves the path it
+   is given, links included, refuses it inside the checkout and passes the
+   resolved path on to the identity's look, `sign.sh`, both `notarize.sh`
+   runs and the image's signing). Read its line "Cargo
    configuration outside the checkout that cargo reads": a file it names
    (in `CARGO_HOME` or a directory above the clone) changes the build, and
    is moved away before a release unless it is meant to.
+
+Building and signing can also be two runs, so that the run that holds the
+signing key builds nothing. `release.sh` has four forms:
+
+| Form | Command line | Builds | Signs | Leaves in `--out` |
+| --- | --- | --- | --- | --- |
+| A | `--unsigned --third-party-licences <file> --out <dir>` | yes | no | the unsigned image |
+| B | `--unsigned --for-signing --third-party-licences <file> --out <dir>` | yes | no | the unsigned image and `Garim-<version>-macos-arm64-unsigned-bundle.zip` (off the tag `…-unsigned-bundle-<first 12 of the commit>.zip`) |
+| C | `--sign-bundle <archive> --bundle-sha256 <hex> --app-profile <file> --extension-profile <file> --notary-profile <name> [--keychain <file>] --out <dir>` | no | yes | what D leaves |
+| D | `--app-profile <file> --extension-profile <file> --notary-profile <name> [--keychain <file>] --out <dir>` | yes | yes | the signed image, the update file and their two `.sha256` files |
+
+A, B and D refuse to start, before anything is built, when the
+`profile-expires` of `CameraExtension/VERSION` is less than five years
+after today's UTC day (`date -u`): the extension's version is then raised
+with a new profile and its end date. C builds nothing and does not make
+this check. C and D pass the recorded day to `sign.sh` as
+`--extension-profile-not-before`, which refuses, before anything is
+signed, an extension profile that ends on an earlier day (a recorded date
+beyond the profile in use).
+
+B refuses ignored paths and the Cargo and Rust variables as D does, packs
+the checked, unsigned bundle with `ditto -c -k --keepParent --norsrc
+--noextattr --noqtn`, and prints the archive's name, size and SHA-256
+after the image's. C takes such an archive and the SHA-256 B printed: it
+refuses what D refuses of the checkout, the tag and `--out`, copies the
+archive into its work directory, requires the copy's SHA-256 to be the one
+given, only then looks for the identity, unpacks the copy (refusing an
+entry outside `Garim.app`, an entry that is not a plain file or directory
+(a link among them), AppleDouble or `__MACOSX` entries, a quarantine
+attribute and a bundle already signed), and from there runs as D does: the
+developer team, the check, signing, the update file and the image. An
+archive file that itself carries `com.apple.quarantine` (as one downloaded
+with a browser does) is refused: measured on macOS 26.6.2 on 2026-12-16, the
+copy keeps the attribute even with `cp -X`, and `ditto -x` puts it on
+every file it unpacks. It
+signs, on this Mac, a bundle whose origin the caller vouches for: the hash
+only shows the file was not damaged on the way; what ties a bundle to a
+build is the hash the BUILD job published. Its stderr says so first and
+last. D, the one-run form, packs and unpacks the bundle between building
+and signing, as B packs and C unpacks, so the bundle signed is the
+unpacked archive's in every signed form; it leaves no archive in `--out`.
 
 `release.sh` refuses a HEAD that is not the commit of the tag
 `v<workspace version>`, and 0.0.0. It takes the licence page from the
@@ -301,17 +447,34 @@ release workflow's run of the tag's push (`fetch-licence-page.sh`: the run
 chosen by the tag's commit and ref, and only if its macOS job succeeded).
 It builds in a temporary directory of its own; the bundle's `SOURCE.txt`
 names this repository and the tag (GPL-3.0 section 6). It checks the
-unsigned bundle with `check-bundle.sh --release`, given the repository's
-`i18n` directory so that the extension's usage text must be the fluent
-text (in all three forms, signed or not), signs it, notarises and
-staples the app, makes `Garim-<version>-macos-arm64.dmg` (`make-dmg.sh`:
-the app and a link to `/Applications`, volume "Garim <version>"), signs,
-notarises and staples the image, then mounts it read-only and checks the
-app inside again. It prints the file's name, size and SHA-256, and
-writes `<image>.sha256` beside the image: one line in the format of
-`shasum -a 256`, so that `shasum -a 256 -c <image>.sha256` in the
-directory that holds both verifies the image. The unsigned images get
-no checksum file.
+built bundle with `check-bundle.sh --release` (`--release` is passed at
+the tag only), given the repository's `i18n` directory so that the
+extension's usage text must be the fluent text (the directory is given in
+every form, signed or not), and packs and unpacks it (above). Into the
+unpacked bundle it writes the signing identity's team, in the host's
+`Info.plist` as `GarimDeveloperTeam` (`lib-update-entry.sh`): an installed
+Garim builds from that entry the requirement an update must satisfy
+(ADR-0029), and a bundle without it never updates itself. It checks that
+bundle again with `--developer-team required` (the developer team is the
+signed forms' alone), signs it, notarises and staples the app, and makes the update file
+`Garim-<version>-macos-arm64.zip` from the stapled app with
+`ditto -c -k --keepParent` (refused if the app carries
+`com.apple.quarantine`, which `ditto` would keep in the zip). It unpacks
+the zip again, checks that it holds `Garim.app` alone, and checks the
+unpacked app as an installed Garim would: its entry is the signing team
+and `codesign --verify --deep --strict --test-requirement` with the
+requirement built from it passes. It makes
+`Garim-<version>-macos-arm64.dmg` (`make-dmg.sh`: the app and a link to
+`/Applications`, volume "Garim <version>"), signs, notarises and staples
+the image, then mounts it read-only and checks the app inside again, with
+the same requirement. It prints, for the image and then for the zip, the
+file's name, size and SHA-256, then the two checksum files' names, and
+writes `<file>.sha256` beside each: one line in the format of
+`shasum -a 256`, so that `shasum -a 256 -c <file>.sha256` in the
+directory that holds both verifies the file. The unsigned images get
+no checksum file, no update file and no `GarimDeveloperTeam`.
+`sign.sh --host` does not write the entry, so a bundle signed by hand
+for trying or measuring does not update itself.
 
 `--unsigned --third-party-licences <file>` (CI's form, given the page CI
 rendered in the same job) runs the same script without signing,
@@ -358,25 +521,33 @@ developer's Mac, whose shell can carry flags from other work, so it
 refuses them rather than inherit them, and names the Cargo configuration
 files cargo would read from outside the checkout.
 
-Nothing is published by these scripts. The signed image and its
-`.sha256`, the two files `release.sh` wrote, are uploaded together, and
-nothing else of this script's, to the draft release only after the
+Nothing is published by these scripts. The signed image, the zip and
+their two `.sha256` files, the four files `release.sh` wrote, are
+uploaded together, and nothing else of this script's, to the draft
+release only after the
 image's app, installed on this Mac, has run with its detector running
 and frames sent and no unexplained warning in its log; the release is
 published only after the covered picture has been seen with a person in
-view. The release's notes link the tag's source, the directions GPL-3.0
-section 6(d) asks for next to the object code; ONNX Runtime's source is
-named in `THIRD_PARTY.md`.
+view. The signed update manifest, which names the zip's file, size and
+SHA-256, is not made here: a separate workflow, started by hand on the
+tag's ref once the zip is on the draft, signs it, as ADR-0029 section 4
+decides. The release's notes link the tag's source, the
+directions GPL-3.0 section 6(d) asks for next to the object code; ONNX
+Runtime's source is named in `THIRD_PARTY.md`.
 
 The checksum is not a signature: it tells a damaged download, not where
 a file came from; the image's Developer ID signature, which Apple
-notarised, does that. A signed image in `--out` without its `.sha256`, or
-the message that the image in `--out` does not match the image that was
-built, means the run did not finish: remove the image and run again. A
-checksum file is never written by hand.
+notarised, does that. A run that fails while it moves its outputs into
+`--out` takes back each one that is still the file it built, and says so
+("removed <file> from --out: the run did not finish"); a file it names as
+not the file this run built, or as one it could not read or remove, is
+not uploaded and is deleted before the next run, which refuses to start
+while one of its output names is in `--out`. A checksum file is never
+written by hand.
 
 Two builds of one version carry one `CFBundleVersion` and do not replace
-each other on a Mac, so a fix is always a new version.
+each other on a Mac, so a fix is always a new version; a fix of the camera
+extension is a new extension version (see "The extension's own version").
 
 To install an image's app, the installed `/Applications/Garim.app` is
 moved out first, and the new one is copied into the empty place; it is

@@ -13,8 +13,10 @@ ML weights. You never modify files; you report.
 Policy (full text in `.claude/rules/licensing.md`):
 - Code: permissive, LGPL, GPL-2.0-or-later, GPL-3.0-* are fine.
   GPL-2.0-only, AGPL, SSPL, BUSL, non-commercial, or no license: forbidden.
-- Weights: Apache-2.0/MIT/BSD/CC0 and GPL-3.0-compatible weights (RVM
-  included) may be bundled; InsightFace/SCRFD, Ultralytics (AGPL),
+- Weights: Apache-2.0/MIT/BSD/CC0 and GPL-3.0-compatible weights may be
+  bundled, unless their training data's agreement limits models trained
+  on it; Robust Video Matting's released weights (so limited),
+  InsightFace/SCRFD, Ultralytics (AGPL),
   CrowdHuman heads, CC BY-NC / non-commercial weights and the unlicensed
   Google Meet model must not appear under `models/` or in download defaults.
 - Copied code must keep its header and have a row in `THIRD_PARTY.md`.

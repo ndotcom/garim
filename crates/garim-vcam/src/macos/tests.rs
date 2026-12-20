@@ -36,12 +36,13 @@ use garim_core::{
 use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use std::ffi::c_void;
 
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2_core_media::{
     CMClock, CMSampleBuffer, CMSimpleQueue, CMVideoFormatDescriptionMatchesImageBuffer,
 };
 use objc2_core_media_io::{
-    CMIOObjectPropertyAddress, kCMIOHardwarePropertyDevices, kCMIOObjectSystemObject,
+    CMIOObjectPropertyAddress, CMIOObjectRemovePropertyListenerBlock,
+    kCMIODevicePropertyDeviceIsAlive, kCMIOHardwarePropertyDevices, kCMIOObjectSystemObject,
 };
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
@@ -54,8 +55,14 @@ use objc2_core_video::{
 };
 
 use self::seams::AfterLookup;
-use super::device::{BACKSTOP, Listening, Watch, readers_for, readers_from, take_object};
-use super::reader_watch::{Follow, Following, Shared, Supervisor, follow_garim_camera};
+use super::device::{
+    BACKSTOP, BAD_OBJECT, DeviceAfterRemoval, ListenerBlock, Listening, Reads, Watch, address,
+    device_after_removal, find_device, read_device_after_removal, read_ids, read_u32, readers_for,
+    readers_from, removal_went_with_the_device, take_object,
+};
+use super::reader_watch::{
+    Follow, Following, STALE_AFTER, Shared, Supervisor, follow_garim_camera, tick_once,
+};
 use super::sink::{self, HEIGHT, Locked, Output, ROW, WIDTH};
 use super::{Feed, SinkCamera};
 use crate::camera::{ReaderCount, SendOutcome, SessionState, Signals, VirtualCamera, Written};
@@ -580,15 +587,19 @@ fn the_sample_matches_the_streams_plain_format() {
     assert!(matches);
 }
 
+/// With `contract_the_presentation_time_is_host_clock_nanoseconds`, tells a
+/// wrong `sink::host_now` from a wrong clock wired in `SinkCamera::new`.
 #[test]
 fn the_presentation_time_is_host_time_at_enqueue() {
     let mut camera = SinkCamera::with_test_queue(queue(4), Output::new().unwrap(), sink::host_now);
-    let before = host_now();
+    let before = system_host_nanos();
     assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
-    let after = host_now();
-    // SAFETY: a live sample.
-    let stamp = sink::nanos_of(unsafe { dequeue(&camera).presentation_time_stamp() });
-    assert!((before..=after).contains(&stamp));
+    let after = system_host_nanos();
+    let stamp = stamp_of(&dequeue(&camera));
+    assert!(
+        (before..=after).contains(&stamp),
+        "{before} {stamp} {after}"
+    );
 }
 
 // --- what is not sent -----------------------------------------------------
@@ -884,13 +895,171 @@ fn a_refused_enqueue_releases_the_sample() {
 fn dropping_the_listeners_removes_them() {
     let watch = Arc::new(Watch::new(Signals::new(), None));
     let devices = [(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices)];
-    let listening = Listening::over(&watch, &devices).unwrap();
+    let listening = Listening::over(&watch, &devices, Reads::OnItsQueue).unwrap();
     // The test, the listening, its block and the pending backstop tick.
     assert_eq!(Arc::strong_count(&watch), 4);
     drop(listening);
     // Only the test and the backstop tick, which drops its own when it
     // fires and finds the watch closed.
     assert!(Arc::strong_count(&watch) <= 2);
+}
+
+#[test]
+fn dropping_listeners_that_were_removed_logs_nothing() {
+    let watch = Arc::new(Watch::new(Signals::new(), None));
+    let devices = [(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices)];
+    let listening = Listening::over(&watch, &devices, Reads::OnItsQueue).unwrap();
+    // The removals and their lines run on the dropping thread, before the
+    // queue is closed, so the recorder on this thread sees them at DEBUG.
+    let lines = super::setup::tests::log_record::logged(|| drop(listening));
+    // A removal that succeeded is no event at all: neither the warning nor
+    // the quiet line for a device that went.
+    for (_, text) in &lines {
+        assert_ne!(text, "a Core Media I/O listener could not be removed");
+        assert_ne!(text, "a Core Media I/O listener went with its device");
+    }
+}
+
+fn never_asked() -> bool {
+    panic!("the identifier was read when it need not be")
+}
+
+fn never_read() -> DeviceAfterRemoval {
+    panic!("the device list was read when it need not be")
+}
+
+#[test]
+fn an_unreadable_device_list_says_unreadable() {
+    assert_eq!(
+        device_after_removal(None, 8, never_asked),
+        DeviceAfterRemoval::Unreadable
+    );
+}
+
+#[test]
+fn an_id_missing_from_the_list_is_absent() {
+    assert_eq!(
+        device_after_removal(Some(&[]), 8, never_asked),
+        DeviceAfterRemoval::Absent
+    );
+    assert_eq!(
+        device_after_removal(Some(&[7, 9]), 8, never_asked),
+        DeviceAfterRemoval::Absent
+    );
+}
+
+#[test]
+fn a_listed_id_that_answers_is_listed_answering() {
+    assert_eq!(
+        device_after_removal(Some(&[7, 8, 9]), 8, || true),
+        DeviceAfterRemoval::ListedAnswering
+    );
+}
+
+#[test]
+fn a_listed_id_that_does_not_answer_is_listed_silent() {
+    assert_eq!(
+        device_after_removal(Some(&[7, 8, 9]), 8, || false),
+        DeviceAfterRemoval::ListedSilent
+    );
+}
+
+#[test]
+fn bad_object_on_an_absent_device_went_with_the_device() {
+    assert!(removal_went_with_the_device(8, BAD_OBJECT, || {
+        DeviceAfterRemoval::Absent
+    }));
+}
+
+#[test]
+fn bad_object_on_a_listed_device_that_no_longer_answers_went_with_the_device() {
+    assert!(removal_went_with_the_device(8, BAD_OBJECT, || {
+        DeviceAfterRemoval::ListedSilent
+    }));
+}
+
+#[test]
+fn bad_object_with_the_list_unreadable_stays_a_warning() {
+    assert!(!removal_went_with_the_device(8, BAD_OBJECT, || {
+        DeviceAfterRemoval::Unreadable
+    }));
+}
+
+#[test]
+fn bad_object_on_a_device_that_still_answers_stays_a_warning() {
+    assert!(!removal_went_with_the_device(8, BAD_OBJECT, || {
+        DeviceAfterRemoval::ListedAnswering
+    }));
+}
+
+#[test]
+fn bad_object_on_the_system_object_stays_a_warning_and_reads_nothing() {
+    assert!(!removal_went_with_the_device(
+        kCMIOObjectSystemObject,
+        BAD_OBJECT,
+        never_read
+    ));
+}
+
+#[test]
+fn another_status_stays_a_warning_and_reads_nothing() {
+    let bad_device = i32::from_be_bytes(*b"!dev");
+    for status in [0, -1, bad_device, 1] {
+        assert!(
+            !removal_went_with_the_device(8, status, never_read),
+            "{status}"
+        );
+    }
+}
+
+#[test]
+fn the_bad_object_status_is_the_headers_number() {
+    assert_eq!(BAD_OBJECT, 560_947_818);
+}
+
+/// An object id no device has: the test checks that it is not listed.
+const NO_SUCH_OBJECT: u32 = u32::MAX;
+
+#[test]
+fn removing_a_listener_from_an_object_that_does_not_exist_is_bad_object() {
+    let devices = read_ids(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices).unwrap();
+    assert!(!devices.contains(&NO_SUCH_OBJECT));
+    assert_eq!(
+        read_u32(NO_SUCH_OBJECT, kCMIODevicePropertyDeviceIsAlive),
+        None
+    );
+    let queue = DispatchQueue::new("me.netwalk.garim.vcam.test", None);
+    let block: ListenerBlock = block2::RcBlock::new(|_: u32, _: *mut CMIOObjectPropertyAddress| {});
+    let address = address(kCMIODevicePropertyDeviceIsAlive);
+    // SAFETY: the address, queue and block are live locals for the call;
+    // nothing was registered, so nothing can call the block afterwards.
+    let status = unsafe {
+        CMIOObjectRemovePropertyListenerBlock(
+            NO_SUCH_OBJECT,
+            &address,
+            Some(&queue),
+            block2::RcBlock::as_ptr(&block),
+        )
+    };
+    assert_eq!(status, BAD_OBJECT);
+}
+
+#[test]
+fn an_id_that_does_not_exist_reads_as_absent() {
+    assert_eq!(
+        read_device_after_removal(NO_SUCH_OBJECT),
+        DeviceAfterRemoval::Absent
+    );
+}
+
+#[test]
+#[ignore = "needs the installed Garim Camera extension; opens no stream and no camera"]
+fn the_installed_garim_camera_reads_as_listed_answering() {
+    let device = find_device(super::GARIM_CAMERA_UID).unwrap().unwrap();
+    assert_eq!(
+        read_device_after_removal(device),
+        DeviceAfterRemoval::ListedAnswering
+    );
 }
 
 #[test]
@@ -1345,7 +1514,7 @@ pub(super) fn following(
     signals.set_readers(readers);
     let watch = Arc::new(Watch::new(signals.clone(), None));
     let devices = [(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices)];
-    let listening = Listening::over(&watch, &devices).unwrap();
+    let listening = Listening::over(&watch, &devices, Reads::OnItsQueue).unwrap();
     let alive = Arc::clone(alive);
     Following::new(Box::new(move || alive.load(Ordering::Acquire)), listening)
 }
@@ -1380,22 +1549,24 @@ fn scripted(answers: Vec<Answer>) -> (Follow, Arc<Script>) {
         calls: AtomicUsize::new(0),
     });
     let for_follow = Arc::clone(&script);
-    let follow: Follow = Arc::new(move |signals: &Signals| {
-        for_follow.calls.fetch_add(1, Ordering::AcqRel);
-        let answer = {
-            let mut answers = for_follow.answers.lock().unwrap();
-            if answers.len() > 1 {
-                answers.pop()
-            } else {
-                answers.last().cloned()
+    let follow: Follow = Arc::new(
+        move |signals: &Signals, _: &DispatchRetained<DispatchQueue>| {
+            for_follow.calls.fetch_add(1, Ordering::AcqRel);
+            let answer = {
+                let mut answers = for_follow.answers.lock().unwrap();
+                if answers.len() > 1 {
+                    answers.pop()
+                } else {
+                    answers.last().cloned()
+                }
+            };
+            match answer.unwrap_or(Answer::Nothing) {
+                Answer::Nothing => Ok(None),
+                Answer::Device(readers, alive) => Ok(Some(following(signals, readers, &alive))),
+                Answer::Panic => panic!("a scripted follow panicked"),
             }
-        };
-        match answer.unwrap_or(Answer::Nothing) {
-            Answer::Nothing => Ok(None),
-            Answer::Device(readers, alive) => Ok(Some(following(signals, readers, &alive))),
-            Answer::Panic => panic!("a scripted follow panicked"),
-        }
-    });
+        },
+    );
     (follow, script)
 }
 
@@ -1441,11 +1612,13 @@ fn the_watch_finds_a_device_that_appears_after_start() {
     // make the device appear early.
     let appeared = Arc::new(AtomicBool::new(false));
     let for_follow = Arc::clone(&appeared);
-    let follow: Follow = Arc::new(move |signals: &Signals| {
-        Ok(for_follow
-            .load(Ordering::Acquire)
-            .then(|| following(signals, ReaderCount::Known(1), &alive(true))))
-    });
+    let follow: Follow = Arc::new(
+        move |signals: &Signals, _: &DispatchRetained<DispatchQueue>| {
+            Ok(for_follow
+                .load(Ordering::Acquire)
+                .then(|| following(signals, ReaderCount::Known(1), &alive(true))))
+        },
+    );
     let watch = Supervisor::start(follow);
     drain(&watch);
     assert_eq!(watch.readers(), ReaderCount::Unknown);
@@ -1460,19 +1633,21 @@ fn the_watch_follows_a_replaced_device() {
     let at_second_call = Arc::new(Mutex::new(None));
     let calls = AtomicUsize::new(0);
     let (for_follow, seen) = (Arc::clone(&old), Arc::clone(&at_second_call));
-    let follow: Follow = Arc::new(move |signals: &Signals| {
-        if calls.fetch_add(1, Ordering::AcqRel) == 0 {
-            return Ok(Some(following(signals, ReaderCount::Known(1), &for_follow)));
-        }
-        // The test, this closure and, unless it was dropped first, the old
-        // `Following`'s liveness check hold `old`.
-        *seen.lock().unwrap() = Some((signals.readers(), Arc::strong_count(&for_follow)));
-        Ok(Some(following(
-            signals,
-            ReaderCount::Known(3),
-            &alive(true),
-        )))
-    });
+    let follow: Follow = Arc::new(
+        move |signals: &Signals, _: &DispatchRetained<DispatchQueue>| {
+            if calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                return Ok(Some(following(signals, ReaderCount::Known(1), &for_follow)));
+            }
+            // The test, this closure and, unless it was dropped first, the old
+            // `Following`'s liveness check hold `old`.
+            *seen.lock().unwrap() = Some((signals.readers(), Arc::strong_count(&for_follow)));
+            Ok(Some(following(
+                signals,
+                ReaderCount::Known(3),
+                &alive(true),
+            )))
+        },
+    );
     let watch = Supervisor::start(follow);
     drain(&watch);
     assert_eq!(watch.readers(), ReaderCount::Known(1));
@@ -1528,7 +1703,7 @@ fn current_queue_label() -> String {
 fn a_notification_runs_the_look_on_the_work_queue() {
     let (sender, labels) = mpsc::channel();
     let sender = Mutex::new(sender);
-    let follow: Follow = Arc::new(move |_: &Signals| {
+    let follow: Follow = Arc::new(move |_: &Signals, _: &DispatchRetained<DispatchQueue>| {
         sender.lock().unwrap().send(current_queue_label()).unwrap();
         Ok(None)
     });
@@ -1555,6 +1730,129 @@ fn a_notification_runs_the_look_on_the_work_queue() {
         labels.recv_timeout(guard).unwrap(),
         work,
         "the notified look"
+    );
+}
+
+/// The label of the queue the reader-watch tests below hand a listening.
+const TEST_WORK: &str = "me.netwalk.garim.vcam.test-work";
+
+/// A watch with no device whose every read that is not refused sends the
+/// label of the queue it ran on.
+fn reporting_watch() -> (Arc<Watch>, mpsc::Receiver<String>) {
+    let (sender, labels) = mpsc::channel();
+    let sender = Mutex::new(sender);
+    let watch = Arc::new(Watch::new(Signals::new(), None));
+    watch.on_read(Box::new(move || {
+        let _ = sender.lock().unwrap().send(current_queue_label());
+    }));
+    (watch, labels)
+}
+
+/// Calls the listening's block by hand, as Core Media I/O delivers a notice.
+fn notify(listening: &Listening) {
+    let mut address = CMIOObjectPropertyAddress {
+        mSelector: kCMIODevicePropertyDeviceIsAlive,
+        mScope: 0,
+        mElement: 0,
+    };
+    listening.block().call((1, &raw mut address));
+}
+
+/// Holds `queue` busy until the returned sender is dropped (or for 5 s at
+/// most), so a block queued meanwhile waits behind it.
+fn hold(queue: &DispatchQueue) -> mpsc::Sender<()> {
+    let (release, released) = mpsc::channel::<()>();
+    queue.exec_async(move || {
+        let _ = released.recv_timeout(Duration::from_secs(5));
+    });
+    release
+}
+
+#[test]
+fn the_reader_watchs_listener_reads_on_the_work_queue() {
+    let (watch, labels) = reporting_watch();
+    let work = DispatchQueue::new(TEST_WORK, None);
+    // No property: nothing is registered, so only the test calls the block.
+    let listening = Listening::over(&watch, &[], Reads::On(work.clone())).unwrap();
+    assert_eq!(labels.try_recv().ok(), None, "no read when it is made");
+    let release = hold(&work);
+    notify(&listening);
+    assert_eq!(labels.try_recv().ok(), None, "the read is queued on work");
+    drop(release);
+    work.exec_sync(|| {});
+    assert_eq!(labels.try_recv().ok().as_deref(), Some(TEST_WORK));
+    assert_eq!(labels.try_recv().ok(), None, "exactly one read");
+    // Dropped on the test thread: `work` was drained, so nothing is queued.
+    drop(listening);
+}
+
+#[test]
+fn the_reader_watchs_listening_has_no_backstop() {
+    let on_work = Arc::new(Watch::new(Signals::new(), None));
+    let work = DispatchQueue::new(TEST_WORK, None);
+    let listening = Listening::over(&on_work, &[], Reads::On(work)).unwrap();
+    // The test, the listening and its block; no backstop tick.
+    assert_eq!(Arc::strong_count(&on_work), 3);
+    drop(listening);
+    let on_its_queue = Arc::new(Watch::new(Signals::new(), None));
+    let listening = Listening::over(&on_its_queue, &[], Reads::OnItsQueue).unwrap();
+    // The same, and the pending backstop tick.
+    assert_eq!(Arc::strong_count(&on_its_queue), 4);
+    drop(listening);
+}
+
+#[test]
+fn the_feeds_listener_still_reads_on_its_own_queue() {
+    let (watch, labels) = reporting_watch();
+    let listening = Listening::over(&watch, &[], Reads::OnItsQueue).unwrap();
+    assert_eq!(
+        labels.try_recv().ok().as_deref(),
+        Some("me.netwalk.garim.vcam"),
+        "the first read, on the listening's queue"
+    );
+    notify(&listening);
+    assert_eq!(
+        labels.try_recv().ok(),
+        Some(current_queue_label()),
+        "the block reads at once, where it is called"
+    );
+    drop(listening);
+}
+
+/// A watch with no device that counts its reads that are not refused.
+fn counting_watch() -> (Arc<Watch>, Arc<AtomicUsize>) {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let for_hook = Arc::clone(&reads);
+    let watch = Arc::new(Watch::new(Signals::new(), None));
+    watch.on_read(Box::new(move || {
+        for_hook.fetch_add(1, Ordering::AcqRel);
+    }));
+    (watch, reads)
+}
+
+#[test]
+fn a_read_handed_to_work_runs_unless_its_listening_was_dropped() {
+    let work = DispatchQueue::new(TEST_WORK, None);
+    // Control: a read handed over runs on `work`.
+    let (watch, reads) = counting_watch();
+    let listening = Listening::over(&watch, &[], Reads::On(work.clone())).unwrap();
+    notify(&listening);
+    work.exec_sync(|| {});
+    assert_eq!(reads.load(Ordering::Acquire), 1, "the read ran");
+    drop(listening);
+    // A read queued behind a busy `work`, its listening dropped meanwhile:
+    // the drop waits on the listening's own queue, not on `work`.
+    let (watch, reads) = counting_watch();
+    let listening = Listening::over(&watch, &[], Reads::On(work.clone())).unwrap();
+    let release = hold(&work);
+    notify(&listening);
+    drop(listening);
+    drop(release);
+    work.exec_sync(|| {});
+    assert_eq!(
+        reads.load(Ordering::Acquire),
+        0,
+        "the read ran after the close and was refused"
     );
 }
 
@@ -1698,6 +1996,26 @@ fn a_count_older_than_two_backstops_reads_unknown() {
     assert_eq!(watch.readers_at(stale), ReaderCount::Unknown);
 }
 
+/// The bound the crate publishes is the one the watch applies: a look of
+/// exactly that age still gives the count, a nanosecond later `Unknown`.
+#[test]
+fn the_published_bound_is_the_one_the_watch_judges_by() {
+    let (follow, _) = scripted(vec![Answer::Device(ReaderCount::Known(2), alive(true))]);
+    // Built without `start`, so the only look is the test's.
+    let watch = Supervisor {
+        shared: Arc::new(Shared::new(follow)),
+    };
+    look(&watch);
+    let looked = last_look(&watch);
+    assert_eq!(crate::reader_count_stale_after(), Some(2 * BACKSTOP));
+    let bound = crate::reader_count_stale_after().unwrap();
+    assert_eq!(watch.readers_at(looked + bound), ReaderCount::Known(2));
+    assert_eq!(
+        watch.readers_at(looked + bound + Duration::from_nanos(1)),
+        ReaderCount::Unknown
+    );
+}
+
 #[test]
 fn a_fresh_look_makes_the_count_known_again() {
     let (watch, _) = started(vec![Answer::Device(ReaderCount::Known(2), alive(true))]);
@@ -1730,18 +2048,20 @@ fn a_look_refreshes_the_followed_count() {
     // shows each look's liveness check reaches the watch's signals.
     let reads = Arc::new(AtomicUsize::new(0));
     let for_follow = Arc::clone(&reads);
-    let follow: Follow = Arc::new(move |signals: &Signals| {
-        let watch = Arc::new(Watch::new(signals.clone(), None));
-        let devices = [(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices)];
-        let listening = Listening::over(&watch, &devices).unwrap();
-        let (signals, reads) = (signals.clone(), Arc::clone(&for_follow));
-        let alive = move || {
-            let n = reads.fetch_add(1, Ordering::AcqRel) + 1;
-            signals.set_readers(ReaderCount::Known(u32::try_from(n).unwrap()));
-            true
-        };
-        Ok(Some(Following::new(Box::new(alive), listening)))
-    });
+    let follow: Follow = Arc::new(
+        move |signals: &Signals, _: &DispatchRetained<DispatchQueue>| {
+            let watch = Arc::new(Watch::new(signals.clone(), None));
+            let devices = [(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices)];
+            let listening = Listening::over(&watch, &devices, Reads::OnItsQueue).unwrap();
+            let (signals, reads) = (signals.clone(), Arc::clone(&for_follow));
+            let alive = move || {
+                let n = reads.fetch_add(1, Ordering::AcqRel) + 1;
+                signals.set_readers(ReaderCount::Known(u32::try_from(n).unwrap()));
+                true
+            };
+            Ok(Some(Following::new(Box::new(alive), listening)))
+        },
+    );
     let watch = Supervisor::start(follow);
     drain(&watch);
     let after_start = reads.load(Ordering::Acquire);
@@ -1751,5 +2071,636 @@ fn a_look_refreshes_the_followed_count() {
     assert_eq!(
         watch.readers(),
         ReaderCount::Known(u32::try_from(after_look).unwrap())
+    );
+}
+
+/// A follow that gives, once, a device whose count is 1 and whose liveness
+/// check is `alive`; later calls find nothing.
+fn follow_with(alive: impl Fn() -> bool + Send + 'static) -> Follow {
+    let alive: Mutex<Option<Box<dyn Fn() -> bool + Send>>> = Mutex::new(Some(Box::new(alive)));
+    Arc::new(
+        move |signals: &Signals, _: &DispatchRetained<DispatchQueue>| {
+            let Some(alive) = alive.lock().unwrap().take() else {
+                return Ok(None);
+            };
+            signals.set_readers(ReaderCount::Known(1));
+            let watch = Arc::new(Watch::new(signals.clone(), None));
+            let listening = Listening::over(&watch, &[], Reads::OnItsQueue).unwrap();
+            Ok(Some(Following::new(alive, listening)))
+        },
+    )
+}
+
+/// A liveness check that records when it ran into `inside`, then waits
+/// until the clock has moved past that instant, so whatever the look does
+/// after it is strictly later; then answers alive, or panics.
+fn timed_alive(
+    inside: &Arc<Mutex<Option<Instant>>>,
+    panics: bool,
+) -> impl Fn() -> bool + Send + 'static {
+    let inside = Arc::clone(inside);
+    move || {
+        let now = Instant::now();
+        *inside.lock().unwrap() = Some(now);
+        while Instant::now() <= now {}
+        if panics {
+            panic!("a liveness check panicked");
+        }
+        true
+    }
+}
+
+/// A watch built without `start`, so the only look is the test's.
+fn unstarted(follow: Follow) -> Supervisor {
+    Supervisor {
+        shared: Arc::new(Shared::new(follow)),
+    }
+}
+
+#[test]
+fn a_look_is_dated_by_its_beginning() {
+    let inside = Arc::new(Mutex::new(None));
+    let watch = unstarted(follow_with(timed_alive(&inside, false)));
+    let before = Instant::now();
+    look(&watch);
+    let inside = inside.lock().unwrap().unwrap();
+    let looked = last_look(&watch);
+    assert!(before <= looked, "dated no earlier than the look began");
+    assert!(looked <= inside, "dated no later than its own read");
+    assert_eq!(watch.readers_at(inside), ReaderCount::Known(1));
+    assert_eq!(
+        watch.readers_at(inside + STALE_AFTER + Duration::from_nanos(1)),
+        ReaderCount::Unknown
+    );
+}
+
+#[test]
+fn a_panicking_look_is_dated_by_its_beginning() {
+    let inside = Arc::new(Mutex::new(None));
+    let watch = unstarted(follow_with(timed_alive(&inside, true)));
+    look(&watch);
+    let inside = inside.lock().unwrap().unwrap();
+    assert!(last_look(&watch) <= inside);
+}
+
+#[test]
+fn an_unfinished_look_does_not_advance_last_look() {
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let watch = unstarted(follow_with(move || {
+        let _ = entered_tx.send(());
+        let _ = released.recv_timeout(Duration::from_secs(5));
+        true
+    }));
+    let shared = Arc::clone(&watch.shared);
+    watch.shared.work.exec_async(move || shared.look());
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(watch.shared.last_look(), None);
+    assert_eq!(watch.readers(), ReaderCount::Unknown);
+    drop(release);
+    drain(&watch);
+    assert!(watch.shared.last_look().is_some());
+}
+
+#[test]
+fn the_next_tick_is_armed_before_the_look() {
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let for_follow = Arc::clone(&order);
+    let follow: Follow = Arc::new(move |_: &Signals, _: &DispatchRetained<DispatchQueue>| {
+        for_follow.lock().unwrap().push("looked");
+        Ok(None)
+    });
+    let shared = Arc::new(Shared::new(follow));
+    tick_once(&shared, |_| order.lock().unwrap().push("armed"));
+    assert_eq!(*order.lock().unwrap(), ["armed", "looked"]);
+}
+
+/// `text` read by lines and joined with LF, so a CRLF checkout reads the
+/// same.
+fn by_lines(text: &str) -> String {
+    text.lines().collect::<Vec<_>>().join("\n")
+}
+
+/// The part of `source` from the first `from` to the first `to` after it,
+/// or to the end.
+fn between<'s>(source: &'s str, from: &str, to: Option<&str>) -> &'s str {
+    let start = source.find(from).unwrap();
+    let rest = &source[start..];
+    to.map_or(rest, |to| &rest[..rest.find(to).unwrap()])
+}
+
+#[test]
+fn the_reader_watch_gives_its_work_queue_to_the_listening() {
+    let source = by_lines(include_str!("reader_watch.rs"));
+    let follow = between(&source, "pub(super) fn follow_garim_camera", None);
+    assert!(follow.contains("Reads::On(work.clone())"));
+}
+
+#[test]
+fn both_tick_sites_arm_before_they_look() {
+    let source = by_lines(include_str!("reader_watch.rs"));
+    for (site, call) in [
+        (
+            between(
+                &source,
+                "pub(super) fn start(follow",
+                Some("pub(super) fn on_look"),
+            ),
+            "tick_once(&first, schedule_tick)",
+        ),
+        (
+            between(
+                &source,
+                "fn schedule_tick(",
+                Some("pub(super) struct DeviceListListener"),
+            ),
+            "tick_once(&shared, schedule_tick)",
+        ),
+    ] {
+        assert!(site.contains(call), "{site}");
+        assert!(!site.contains(".look()"), "{site}");
+    }
+}
+
+#[test]
+fn the_feed_listens_on_its_own_queue() {
+    let source = by_lines(include_str!("mod.rs"));
+    assert!(source.contains("Listening::start(&feed.watch, device, Reads::OnItsQueue)"));
+}
+
+/// The reader watch's path end to end on its one `work` queue: a notice
+/// that arrives while a look is in progress is read only after that look
+/// has completed. The listening is made here, reading on the watch's
+/// `work`, and handed to the look inside its `Following`, which is how a
+/// follow hands one over; so the test keeps a clone of its block and
+/// delivers the notice from another thread while the look waits inside
+/// `alive`.
+#[test]
+fn a_read_queued_behind_a_look_waits_for_it() {
+    /// A `Following` and the queue its listening reads on.
+    type FollowingAndQueue = (Following, DispatchRetained<DispatchQueue>);
+    // What the follow hands the look, filled once the watch (and so its
+    // `work`) exists.
+    let handed: Arc<Mutex<Option<FollowingAndQueue>>> = Arc::new(Mutex::new(None));
+    let (given_tx, given) = mpsc::channel();
+    let given_tx = Mutex::new(given_tx);
+    let for_follow = Arc::clone(&handed);
+    let watch = unstarted(Arc::new(
+        move |_: &Signals, queue: &DispatchRetained<DispatchQueue>| {
+            let Some((following, reads_on)) = for_follow.lock().unwrap().take() else {
+                return Ok(None);
+            };
+            let _ = given_tx
+                .lock()
+                .unwrap()
+                .send(ptr::eq::<DispatchQueue>(&**queue, &*reads_on));
+            Ok(Some(following))
+        },
+    ));
+    let work = watch.shared.work.clone();
+    let (device, reads) = counting_watch();
+    let listening = Listening::over(&device, &[], Reads::On(work.clone())).unwrap();
+    let block = listening.block().clone();
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let at_return = Arc::new(AtomicUsize::new(usize::MAX));
+    let (for_alive, seen) = (Arc::clone(&reads), Arc::clone(&at_return));
+    let alive = move || {
+        let _ = entered_tx.send(());
+        let _ = released.recv_timeout(Duration::from_secs(5));
+        seen.store(for_alive.load(Ordering::Acquire), Ordering::Release);
+        true
+    };
+    *handed.lock().unwrap() = Some((Following::new(Box::new(alive), listening), work));
+    let shared = Arc::clone(&watch.shared);
+    watch.shared.work.exec_async(move || shared.look());
+    let guard = Duration::from_secs(5);
+    assert!(
+        given.recv_timeout(guard).unwrap(),
+        "the follow is given `work`"
+    );
+    entered.recv_timeout(guard).unwrap();
+    let mut address = CMIOObjectPropertyAddress {
+        mSelector: kCMIODevicePropertyDeviceIsAlive,
+        mScope: 0,
+        mElement: 0,
+    };
+    block.call((1, &raw mut address));
+    assert_eq!(reads.load(Ordering::Acquire), 0, "queued behind the look");
+    drop(release);
+    drain(&watch);
+    assert_eq!(
+        at_return.load(Ordering::Acquire),
+        0,
+        "not read during the look"
+    );
+    assert_eq!(reads.load(Ordering::Acquire), 1, "read once, after it");
+    assert!(watch.shared.last_look().is_some());
+}
+
+// --- the contract with the camera extension's sources ----------------------
+//
+// An installed extension is kept across app updates while its version does
+// not change (ADR-0019, amendment of 2026-12-16), so a newer host must keep
+// to what an older extension expects. The extension's half of each item is
+// read from its Swift sources here; a change of those sources raises the
+// extension's version, and these tests catch a change of the host's half.
+// The Swift is read by lines and each value from the one line that holds a
+// fixed marker, so a change of the Swift's shape fails loudly.
+
+const CAMERA_IDENTITY: &str =
+    include_str!("../../../../platform/macos/CameraExtension/CameraIdentity.swift");
+pub(super) const DEVICE_SOURCE: &str =
+    include_str!("../../../../platform/macos/CameraExtension/DeviceSource.swift");
+const FRAME_POLICY: &str =
+    include_str!("../../../../platform/macos/CameraExtension/FramePolicy.swift");
+const STREAM_SOURCE: &str =
+    include_str!("../../../../platform/macos/CameraExtension/StreamSource.swift");
+const SINK_STREAM_SOURCE: &str =
+    include_str!("../../../../platform/macos/CameraExtension/SinkStreamSource.swift");
+const HOST_DEVICE: &str = include_str!("device.rs");
+const HOST_MOD: &str = include_str!("mod.rs");
+
+/// The one line of `source` that holds `marker`, trimmed; panics unless
+/// exactly one does and it is code, not a `//` comment. `lines` takes LF
+/// and CRLF alike.
+pub(super) fn contract_line<'s>(source: &'s str, marker: &str) -> &'s str {
+    let found: Vec<&str> = source
+        .lines()
+        .filter(|line| line.contains(marker))
+        .collect();
+    assert_eq!(found.len(), 1, "lines holding {marker:?}: {found:?}");
+    let line = found[0].trim();
+    assert!(
+        !line.starts_with("//"),
+        "a comment holds {marker:?}: {line:?}"
+    );
+    line
+}
+
+/// The integer after the last `=` of `line`, Swift's `_` separators
+/// removed; panics unless the rest of the line is plain decimal digits.
+fn contract_number(line: &str) -> u64 {
+    let (_, value) = line.rsplit_once('=').unwrap();
+    let digits = value.trim().replace('_', "");
+    assert!(
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()),
+        "not plain decimal: {line:?}"
+    );
+    digits.parse().unwrap()
+}
+
+#[test]
+fn contract_lines_are_read_alike_from_lf_and_crlf_text() {
+    let lf = "enum A {\n    public static let width = 1_280\n}\n";
+    let crlf = lf.replace('\n', "\r\n");
+    for text in [lf, crlf.as_str()] {
+        let line = contract_line(text, "static let width");
+        assert_eq!(line, "public static let width = 1_280");
+        assert_eq!(contract_number(line), 1280);
+    }
+}
+
+#[test]
+#[should_panic(expected = "lines holding")]
+fn a_contract_marker_on_two_lines_fails() {
+    contract_line("let width = 1\nlet width = 2\n", "let width");
+}
+
+#[test]
+#[should_panic(expected = "a comment holds")]
+fn a_contract_marker_only_in_a_comment_fails() {
+    contract_line("    // static let width = 1280\n", "static let width");
+}
+
+#[test]
+#[should_panic(expected = "not plain decimal")]
+fn a_contract_number_in_hex_fails() {
+    contract_number("static let width = 0x500");
+}
+
+#[test]
+#[should_panic(expected = "not plain decimal")]
+fn a_contract_number_with_a_trailing_comment_fails() {
+    contract_number("static let width = 1280 // pixels");
+}
+
+/// The device id as `CameraIdentity.swift` spells it: the two lines of
+/// eight `0x..` bytes after `deviceID = UUID(`.
+fn swift_device_id() -> String {
+    contract_line(CAMERA_IDENTITY, "static let deviceID = UUID(");
+    let bytes: Vec<String> = CAMERA_IDENTITY
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("0x"))
+        .flat_map(|line| line.split(','))
+        .map(str::trim)
+        .filter(|byte| !byte.is_empty())
+        .map(|byte| {
+            let digits = byte.strip_prefix("0x").unwrap();
+            assert_eq!(digits.len(), 2, "{byte:?}");
+            u8::from_str_radix(digits, 16).unwrap();
+            digits.to_ascii_uppercase()
+        })
+        .collect();
+    assert_eq!(bytes.len(), 16);
+    [
+        &bytes[..4],
+        &bytes[4..6],
+        &bytes[6..8],
+        &bytes[8..10],
+        &bytes[10..],
+    ]
+    .map(|group| group.concat())
+    .join("-")
+}
+
+/// Contract item 1: the host finds the device by the UID the extension
+/// publishes (the device id as a UUID string).
+#[test]
+fn contract_the_device_uid_is_the_extensions_device_id() {
+    assert_eq!(super::GARIM_CAMERA_UID, swift_device_id());
+}
+
+/// Contract item 2, the value's form (the selector, scope and element are
+/// pinned in `device.rs`, where the selector is private): the extension
+/// publishes the reader count as a string, `String(count)` of an `Int`,
+/// which is plain decimal; the host reads such a string as that count.
+#[test]
+fn contract_the_reader_count_is_decimal_text() {
+    assert_eq!(
+        contract_line(STREAM_SOURCE, "let text = "),
+        "let text = String(count)"
+    );
+    contract_line(STREAM_SOURCE, "DeviceSource.readOnly(text)");
+    assert_eq!(
+        contract_line(STREAM_SOURCE, "var clientCount = "),
+        "var clientCount = \"0\""
+    );
+    contract_line(DEVICE_SOURCE, "Self.readOnly(snapshot.clientCount)");
+    contract_line(DEVICE_SOURCE, "static func readOnly(_ value: String)");
+    contract_line(
+        DEVICE_SOURCE,
+        "CMIOExtensionPropertyState(value: value as NSString",
+    );
+    let string = |count: u32| {
+        Some(CFRetained::<CFType>::from(CFString::from_str(
+            &count.to_string(),
+        )))
+    };
+    for count in [0, 1, 2, 9, 10, 4_294_967_295] {
+        assert_eq!(readers_from(string(count)), ReaderCount::Known(count));
+    }
+}
+
+/// The size `BufferCheck` accepts, from `FramePolicy.swift`.
+fn extension_frame_size() -> (usize, usize) {
+    let size = |marker| usize::try_from(contract_number(contract_line(FRAME_POLICY, marker)));
+    (
+        size("static let width = ").unwrap(),
+        size("static let height = ").unwrap(),
+    )
+}
+
+/// Contract item 3: the sink's frame. The extension takes only buffers of
+/// `BufferCheck`'s size and BGRA, and its stream is that size too.
+#[test]
+fn contract_the_frame_size_and_format_are_the_extensions() {
+    assert_eq!(extension_frame_size(), (WIDTH, HEIGHT));
+    let size = |marker| usize::try_from(contract_number(contract_line(STREAM_SOURCE, marker)));
+    assert_eq!(size("static let width: Int32 = ").unwrap(), WIDTH);
+    assert_eq!(size("static let height: Int32 = ").unwrap(), HEIGHT);
+    assert!(
+        contract_line(FRAME_POLICY, "pixelFormat == ")
+            .contains("pixelFormat == kCVPixelFormatType_32BGRA ")
+    );
+    assert!(
+        contract_line(STREAM_SOURCE, "codecType: ")
+            .contains("codecType: kCVPixelFormatType_32BGRA,")
+    );
+    let output = Output::new().unwrap();
+    let buffer = output.take_buffer().unwrap();
+    assert_eq!(CVPixelBufferGetWidth(&buffer), WIDTH);
+    assert_eq!(CVPixelBufferGetHeight(&buffer), HEIGHT);
+    assert_eq!(
+        CVPixelBufferGetPixelFormatType(&buffer),
+        kCVPixelFormatType_32BGRA
+    );
+}
+
+/// The camera the product builds (`SinkCamera::new`: its pool, its sample
+/// description and its clock), fed over a queue the test makes and
+/// consumes; nothing is looked up.
+fn product_camera() -> SinkCamera {
+    let mut camera = SinkCamera::new().unwrap();
+    camera.feed = Some(Feed {
+        queue: queue(4),
+        watch: Arc::new(Watch::new(camera.signals.clone(), None)),
+        listening: None,
+        stream: None,
+    });
+    camera
+}
+
+/// A valid, numeric `CMTime` in nanoseconds, from its own value and
+/// timescale; panics on any other.
+fn numeric_nanos(time: objc2_core_media::CMTime) -> u64 {
+    use objc2_core_media::CMTimeFlags;
+    // `CMTime` is packed: its fields are copied out, never borrowed.
+    let (flags, value, timescale) = (time.flags, time.value, time.timescale);
+    assert!(flags.contains(CMTimeFlags::Valid), "not valid");
+    assert!(
+        !flags.intersects(CMTimeFlags::ImpliedValueFlagsMask),
+        "not numeric"
+    );
+    assert!(timescale > 0, "timescale {timescale}");
+    u64::try_from(i128::from(value) * 1_000_000_000 / i128::from(timescale)).unwrap()
+}
+
+/// Now on the system's host clock, read without `sink`'s helpers: the
+/// clock the extension judges a sample's age by.
+fn system_host_nanos() -> u64 {
+    // SAFETY: the call has no precondition; the system's singleton host
+    // clock.
+    let clock = unsafe { CMClock::host_time_clock() };
+    // SAFETY: a live clock.
+    numeric_nanos(unsafe { clock.time() })
+}
+
+/// A sample's presentation time in nanoseconds, from its own fields.
+fn stamp_of(sample: &CMSampleBuffer) -> u64 {
+    // SAFETY: a live sample.
+    numeric_nanos(unsafe { sample.presentation_time_stamp() })
+}
+
+unsafe extern "C" {
+    /// Core Video's own (`CVPixelBufferIOSurface.h`); declared here because
+    /// the binding's needs an `objc2-core-video` feature this crate does
+    /// not enable. Returns the backing surface, not retained, or null.
+    fn CVPixelBufferGetIOSurface(buffer: *const CVPixelBuffer) -> *const c_void;
+}
+
+/// A plain description as the extension makes its stream's: BGRA of the
+/// given size, no extensions.
+fn plain_description(
+    width: i32,
+    height: i32,
+) -> CFRetained<objc2_core_media::CMVideoFormatDescription> {
+    let mut made: *const objc2_core_media::CMVideoFormatDescription = ptr::null();
+    // SAFETY: no extensions are passed and `made` is a writable local.
+    let status = unsafe {
+        objc2_core_media::CMVideoFormatDescriptionCreate(
+            None,
+            kCVPixelFormatType_32BGRA,
+            width,
+            height,
+            None,
+            NonNull::from(&mut made),
+        )
+    };
+    assert_eq!(status, 0);
+    // SAFETY: a +1 description, owned here once.
+    unsafe { CFRetained::from_raw(NonNull::new(made.cast_mut()).unwrap()) }
+}
+
+/// Contract item 4: what the extension tests of an incoming buffer
+/// (`BufferCheck.accepts`, run by the sink's `take`) holds for the buffer
+/// the host sends: 1280x720 BGRA, backed by an IOSurface, and matching a
+/// plain BGRA description of the stream's size as the extension builds it
+/// (`extensions: nil`). What this cannot prove: the system's own
+/// `CMVideoFormatDescriptionMatchesImageBuffer` is run here on this Mac's
+/// macOS, not inside the extension's process on the user's; and a buffer
+/// that crosses the sink queue arrives as the extension's framework hands
+/// it over, which no test without the installed extension sees.
+#[test]
+fn contract_the_sent_buffer_passes_the_extensions_check() {
+    assert_eq!(
+        contract_line(FRAME_POLICY, "pixelFormat == "),
+        "&& pixelFormat == kCVPixelFormatType_32BGRA && hasIOSurface"
+    );
+    contract_line(
+        FRAME_POLICY,
+        "hasIOSurface: CVPixelBufferGetIOSurface(buffer) != nil)",
+    );
+    contract_line(
+        FRAME_POLICY,
+        "&& CMVideoFormatDescriptionMatchesImageBuffer(streamFormat, imageBuffer: buffer)",
+    );
+    contract_line(
+        STREAM_SOURCE,
+        "width: Self.width, height: Self.height, extensions: nil,",
+    );
+    contract_line(
+        SINK_STREAM_SOURCE,
+        "BufferCheck.accepts(buffer, streamFormat:",
+    );
+    let mut camera = product_camera();
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    let image = image_of(&dequeue(&camera));
+    let (width, height) = extension_frame_size();
+    assert_eq!(CVPixelBufferGetWidth(&image), width);
+    assert_eq!(CVPixelBufferGetHeight(&image), height);
+    assert_eq!(
+        CVPixelBufferGetPixelFormatType(&image),
+        kCVPixelFormatType_32BGRA
+    );
+    // SAFETY: a live buffer; the surface is only compared with null.
+    let surface = unsafe { CVPixelBufferGetIOSurface(&raw const *image) };
+    assert!(!surface.is_null(), "the sent buffer has no IOSurface");
+    let stream_format = plain_description(
+        i32::try_from(width).unwrap(),
+        i32::try_from(height).unwrap(),
+    );
+    // SAFETY: both objects are live.
+    let matches = unsafe { CMVideoFormatDescriptionMatchesImageBuffer(&stream_format, &image) };
+    assert!(matches);
+}
+
+/// Contract item 5: the host feeds the stream whose Core Media I/O
+/// direction is 0, output; that is the extension's `.sink` stream, and the
+/// stream applications read is `.source`. The host's 0 is a literal in
+/// `find_sink`, so its line is pinned as text, and so is the one line by
+/// which a feed is opened through it.
+#[test]
+fn contract_the_sink_is_found_by_its_direction() {
+    contract_line(SINK_STREAM_SOURCE, "direction: .sink,");
+    contract_line(STREAM_SOURCE, "direction: .source,");
+    assert_eq!(
+        contract_line(HOST_DEVICE, "kCMIOStreamPropertyDirection) =="),
+        ".find(|&stream| read_u32(stream, kCMIOStreamPropertyDirection) == Some(0))"
+    );
+    assert_eq!(
+        contract_line(HOST_MOD, "device::find_sink("),
+        "let sink = device::find_sink(device).ok_or(Refused::Absent)?;"
+    );
+}
+
+/// Contract item 6, as source text: the extension reads a sample's
+/// presentation time in nanoseconds whatever its timescale
+/// (`HostTime.nanoseconds`) and judges its age against now on the system's
+/// host clock, its streams on the host-time clock; the host builds its
+/// camera with `sink::host_now` as the clock it stamps samples by. That the
+/// product's stamp is host time at the send is proved by
+/// `contract_the_presentation_time_is_host_clock_nanoseconds` and
+/// `contract_a_resend_is_stamped_now`, which read the system's clock.
+#[test]
+fn contract_the_extension_judges_a_frame_by_its_host_clock() {
+    contract_line(
+        SINK_STREAM_SOURCE,
+        "let presented = HostTime.nanoseconds(CMSampleBufferGetPresentationTimeStamp(sample))",
+    );
+    contract_line(
+        SINK_STREAM_SOURCE,
+        "hostNow: HostTime.nanoseconds(CMClockGetTime(CMClockGetHostTimeClock()))",
+    );
+    contract_line(SINK_STREAM_SOURCE, "clockType: .hostTime,");
+    contract_line(FRAME_POLICY, "time.convertScale(1_000_000_000,");
+    assert_eq!(
+        contract_line(HOST_MOD, "SinkCamera::build(GARIM_CAMERA_UID"),
+        "SinkCamera::build(GARIM_CAMERA_UID.to_owned(), Output::new()?, sink::host_now)"
+    );
+}
+
+/// Contract item 6: the presentation time. The extension judges a sample's
+/// age against now on the system's host clock (its lines are pinned by
+/// `contract_the_extension_judges_a_frame_by_its_host_clock`); the camera
+/// that `SinkCamera::new` builds must stamp each sample with now on that
+/// clock. The bracket and the stamp are read here without the host's own
+/// helpers. On a machine that has not slept since it started this does not
+/// tell the continuous clock from the host clock.
+#[test]
+fn contract_the_presentation_time_is_host_clock_nanoseconds() {
+    let mut camera = product_camera();
+    let before = system_host_nanos();
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    let after = system_host_nanos();
+    let stamp = stamp_of(&dequeue(&camera));
+    assert!(
+        (before..=after).contains(&stamp),
+        "{before} {stamp} {after}"
+    );
+}
+
+/// Contract item 6, a frame sent again: the extension keeps a sample only
+/// while its presentation time is younger than its time-out, so a resend
+/// is stamped with now, not with the first send's time. A clock that did
+/// not move across the frame's copy is not told apart.
+#[test]
+fn contract_a_resend_is_stamped_now() {
+    let mut camera = product_camera();
+    let before = system_host_nanos();
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    let between = system_host_nanos();
+    assert_eq!(camera.resend(), Ok(SendOutcome::Sent));
+    let after = system_host_nanos();
+    let first = stamp_of(&dequeue(&camera));
+    let again = stamp_of(&dequeue(&camera));
+    assert!(
+        (before..=between).contains(&first),
+        "{before} {first} {between}"
+    );
+    assert!(
+        (between..=after).contains(&again),
+        "{between} {again} {after}"
     );
 }

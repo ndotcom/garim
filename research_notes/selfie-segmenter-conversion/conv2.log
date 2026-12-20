@@ -1,0 +1,12 @@
+INFO Using tensorflow=2.21.0, onnx=1.22.0, tf2onnx=1.17.0/None
+INFO Using opset <onnx, 18>
+<venv>/lib/python3.12/site-packages/tensorflow/lite/python/interpreter.py:457: UserWarning:     Warning: tf.lite.Interpreter is deprecated and is scheduled for deletion in
+    TF 2.20. Please use the LiteRT interpreter from the ai_edge_litert package.
+    See the [migration guide](https://ai.google.dev/edge/litert/migration)
+    for details.
+    
+  warnings.warn(_INTERPRETER_DELETION_WARNING)
+INFO: Created TensorFlow Lite XNNPACK delegate for CPU.
+WARNING Could not parse attributes for custom op 'TFL_Convolution2DTransposeBias': 0
+INFO Optimizing ONNX model
+INFO After optimization: Cast -120 (120->0), Const -16 (140->124), Identity -1 (1->0), Reshape +15 (11->26), Transpose -201 (225->24)

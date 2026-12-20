@@ -40,7 +40,10 @@ improve style.
   reaches the raw frame; races, blocking and per-frame allocation; misuse
   the API allows; platform cases that differ; tests that would pass on a
   wrong implementation.
-- Implementation: read the whole diff, run the tests, and look for a case
+- Implementation: read the whole diff and the saved output of the test
+  runs (it builds nothing itself; it may run a narrow test it names when
+  the builder is handed to it: `engineering.md`, "How often to build and
+  test"), and look for a case
   that fails: model returns nothing, model errors or times out, device
   change mid-frame, empty and oversized inputs, the invariants in
   `privacy-invariants.md`. It names tests that should exist and do not.

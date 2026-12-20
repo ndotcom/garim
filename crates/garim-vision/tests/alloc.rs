@@ -41,7 +41,7 @@ use garim_vision::hooks::{FaceSpec, Stages, eye_distances, plausible_face};
 use garim_vision::runtime::onnx_runtime;
 use garim_vision::{
     DetectionRule, FaceTracker, Followed, LandmarkCrop, LandmarkFollower, Landmarker, MAX_FOLLOWED,
-    face_pose, five_point_error, mask_ready, yaw_against_ray,
+    face_pose, five_point_error, mask_ready, skin_slope, yaw_against_ray,
 };
 
 /// Not counting.
@@ -362,6 +362,28 @@ fn the_gates_measures_allocate_nothing() {
         assert!(mask_ready(&track, &points, size).ready);
     });
     assert_eq!(around, (0, 0), "the gate and its measures");
+}
+
+/// The skin slope of a plausible face on a grey 720p frame allocates
+/// nothing: it runs per frame for every face given landmarks.
+#[test]
+fn the_skin_slope_allocates_nothing() {
+    let size = garim_core::FrameSize::new(1280, 720).unwrap();
+    let spec = FaceSpec {
+        yaw: 25.0,
+        pitch: -10.0,
+        roll: 5.0,
+        centre: [500.0, 300.0],
+        eye_distance: 50.0,
+    };
+    let (points, _) = plausible_face(spec, size).unwrap();
+    let pose = face_pose(&points, size).unwrap();
+    let grey = uniform(128, (1280, 720));
+    let frame = frame_at(&grey, 0);
+    let [around, _] = allocations_in(|| {
+        assert!(skin_slope(&pose, &points, &frame).is_some());
+    });
+    assert_eq!(around, (0, 0), "the skin slope");
 }
 
 /// What the scripted run answers in a frame of the allocation test.

@@ -6,8 +6,9 @@
 # the extension's Mach service name, and signs inside-out with the hardened
 # runtime and a secure timestamp. Runs on the maintainer's Mac only.
 #
-# usage: scripts/sign.sh <Garim.app> <app profile> <extension profile>
-#        scripts/sign.sh --host <Garim.app> <app profile> <extension profile> [--minimum report]
+# usage: scripts/sign.sh [--keychain <file>] <Garim.app> <app profile> <extension profile>
+#        scripts/sign.sh --host [--keychain <file>] [--extension-profile-not-before <YYYY-MM-DD>]
+#            <Garim.app> <app profile> <extension profile> [--minimum report]
 #
 # Without --host it signs the tool bundle of scripts/build.sh: the
 # extension, then the app, with ContainerApp/ContainerApp.entitlements.
@@ -18,6 +19,12 @@
 # bundle. --minimum report is passed on to the check (for the time between
 # pinning a library built for a newer macOS and raising the declared
 # minimum); such a bundle is not notarised and not given to anyone.
+# --extension-profile-not-before (with --host only) is the date the camera
+# extension's VERSION file records as profile-expires (release.sh passes
+# it): the extension's profile must not end on an earlier day, else nothing
+# is signed. An installed extension keeps the profile it was signed with for
+# as long as its version stands, so a recorded date beyond this profile's
+# end would promise more than the profile holds.
 #
 # The two bundles share a name and an identifier, so the script is told
 # which one it signs, and what the bundle holds must agree: before any
@@ -25,8 +32,13 @@
 # models is refused without --host, and one with neither with --host.
 #
 # The identity is the one "Developer ID Application" identity in the
-# keychain; the team identifier is read from it. Neither is written to a
-# file under the repository, and the output shows them as <TEAM> and <NAME>.
+# keychain; the team identifier is read from it. --keychain names the
+# keychain file to search and sign from (a signing job's own keychain)
+# instead of the user's search list: an absolute path to a regular file, so
+# that security and codesign cannot find another file of that name, given
+# to them as it is. --host, --keychain and --extension-profile-not-before
+# come before the bundle, in any order, each once. Neither the identity's
+# name nor the team is written to a file under the repository, and the output shows them as <TEAM> and <NAME>.
 # Temporary files live in a directory under $TMPDIR, removed on exit.
 # Exit status: 64 bad usage or the wrong bundle; 1 the bundle fails its
 # check, a missing profile, or a signing or verification failure; 70 the
@@ -35,21 +47,52 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 <Garim.app> <app profile> <extension profile>" >&2
-    echo "       $0 --host <Garim.app> <app profile> <extension profile> [--minimum report]" >&2
+    echo "usage: $0 [--keychain <file>] <Garim.app> <app profile> <extension profile>" >&2
+    echo "       $0 --host [--keychain <file>] [--extension-profile-not-before <YYYY-MM-DD>] <Garim.app> <app profile> <extension profile> [--minimum report]" >&2
     exit 64
 }
 
 host=0
 minimum=""
-if [[ ${1:-} == --host ]]; then
-    host=1
-    shift
-fi
+# Read by find_identity (lib-identity.sh) as well.
+keychain=""
+not_before=""
+while [[ ${1:-} == --host || ${1:-} == --keychain || ${1:-} == --extension-profile-not-before ]]; do
+    if [[ $1 == --host ]]; then
+        ((!host)) || usage
+        host=1
+        shift
+    elif [[ $1 == --keychain ]]; then
+        [[ -z $keychain && $# -ge 2 && -n $2 ]] || usage
+        keychain=$2
+        shift 2
+    else
+        # Spelled out: a range such as 0-9 can match other digits in some locales.
+        [[ -z $not_before && $# -ge 2 && $2 =~ ^[0123456789]{4}-[0123456789]{2}-[0123456789]{2}$ ]] || usage
+        not_before=$2
+        shift 2
+    fi
+done
+# Decided after the loop: the options come in any order.
+[[ -z $not_before ]] || ((host)) || usage
 if ((host)) && [[ $# -eq 5 && $4 == --minimum && $5 == report ]]; then
     minimum=report
 elif [[ $# -ne 3 ]]; then
     usage
+fi
+# An option among the bundle and the profiles is a mistake, not a path.
+[[ $1 != --* && $2 != --* && $3 != --* ]] || usage
+keychain_option=()
+if [[ -n $keychain ]]; then
+    if [[ $keychain != /* ]]; then
+        echo "sign.sh: --keychain: not an absolute path: $keychain" >&2
+        exit 64
+    fi
+    if [[ ! -f $keychain ]]; then
+        echo "sign.sh: --keychain: not a regular file: $keychain" >&2
+        exit 64
+    fi
+    keychain_option=(--keychain "$keychain")
 fi
 app=${1%/}
 app_profile=$2
@@ -102,7 +145,7 @@ fail() {
 check_bundle() {
     local status=0
     "$root/scripts/check-bundle.sh" "$app" --manifest "$root/../../models/MANIFEST.toml" \
-        --i18n "$root/../../i18n" \
+        --i18n "$root/../../i18n" --extension-version "$root/CameraExtension/VERSION" \
         ${minimum:+--minimum "$minimum"} || status=$?
     case $status in
     0) ;;
@@ -140,9 +183,19 @@ find_identity
 
 # --- The profiles -------------------------------------------------------------
 
+# day_before <a> <b>: a's calendar day is earlier than b's. Each starts with
+# YYYY-MM-DD (b may be a timestamp); the days are compared as eight-digit
+# numbers, so no locale's ordering takes part.
+day_before() {
+    local a=${1:0:10} b=${2:0:10}
+    ((10#${a//-/} < 10#${b//-/}))
+}
+
 # check_profile <profile> <bundle id> [entitlement]: the profile is for
 # <team>.<bundle id>, has not expired, lists the signing certificate among
 # its DeveloperCertificates, and, if given, grants <entitlement> as true.
+# Leaves its ExpirationDate in profile_expires.
+profile_expires=""
 check_profile() {
     local decoded="$tmp/profile.plist" application_id expires now
     security cms -D -i "$1" >"$decoded" 2>/dev/null || fail "cannot decode $1"
@@ -151,6 +204,11 @@ check_profile() {
     [[ $application_id == "$team.$2" ]] ||
         fail "$1 is for $(redact <<<"$application_id"), not <TEAM>.$2"
     expires=$(plutil -extract ExpirationDate raw -o - "$decoded") || fail "$1 has no expiration date"
+    # day_before reads the first ten characters as a day; anything else would
+    # compare as "not before" without a word.
+    [[ ${expires:0:10} =~ ^[0123456789]{4}-[0123456789]{2}-[0123456789]{2}$ ]] ||
+        fail "$1 has an expiration date of another form"
+    profile_expires=$expires
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     [[ $expires > $now ]] || fail "$1 expired on $expires"
     profile_has_certificate "$decoded" || fail "$1 does not list the signing certificate"
@@ -176,12 +234,22 @@ profile_has_certificate() {
 }
 
 check_profile "$extension_profile" "$extension_id"
+if [[ -n $not_before ]] && day_before "$profile_expires" "$not_before"; then
+    fail "$extension_profile ends on $profile_expires, before the recorded $not_before: the VERSION file's profile-expires is later than this profile's end"
+fi
 check_profile "$app_profile" "$app_id" com.apple.developer.system-extension.install
 if ((host)); then
     changed="; assemble the bundle again before signing"
 fi
-cp "$extension_profile" "$extension/Contents/embedded.provisionprofile"
-cp "$app_profile" "$app/Contents/embedded.provisionprofile"
+# A profile downloaded with a browser carries a quarantine attribute and the
+# address it came from; cp, also with -X, carries the quarantine attribute
+# along, and so does a file written over, so a NEW file is written with the
+# profile's bytes only (a link in its place is removed, not written through).
+for dst in "$extension/Contents/embedded.provisionprofile" "$app/Contents/embedded.provisionprofile"; do
+    [[ ! -e $dst && ! -L $dst ]] || rm -- "$dst" || fail "cannot remove the embedded profile $dst"
+done
+cat "$extension_profile" >"$extension/Contents/embedded.provisionprofile"
+cat "$app_profile" >"$app/Contents/embedded.provisionprofile"
 
 # --- Entitlements and the Mach service name -----------------------------------
 
@@ -208,7 +276,8 @@ entitlements "$app_entitlements" "$app_id" "$tmp/app.entitlements"
 # --- Sign, inside-out, no --deep ----------------------------------------------
 
 sign() {
-    codesign --force --options runtime --timestamp --entitlements "$2" --sign "$identity" "$1" 2>&1 | redact ||
+    codesign --force --options runtime --timestamp --entitlements "$2" --sign "$identity" \
+        ${keychain_option[@]+"${keychain_option[@]}"} "$1" 2>&1 | redact ||
         fail "codesign of $1 failed"
 }
 
@@ -222,7 +291,8 @@ sign() {
 # identity and flags gives the same code hash, so sign a freshly assembled
 # bundle.
 if ((host)); then
-    codesign --force --options runtime --timestamp --sign "$identity" "$library" 2>&1 | redact ||
+    codesign --force --options runtime --timestamp --sign "$identity" \
+        ${keychain_option[@]+"${keychain_option[@]}"} "$library" 2>&1 | redact ||
         fail "codesign of $library failed"
 fi
 

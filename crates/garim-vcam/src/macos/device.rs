@@ -4,8 +4,10 @@
 //! [`Watch`] that keeps the reader count and the device's presence current.
 //!
 //! Invariants: no device name, UID or object id is logged; every listener
-//! callback and backstop tick runs on one private serial queue, and after
-//! [`Listening`] drops none of them touches Core Media I/O or the signals.
+//! callback and backstop tick runs on one private serial queue; a listening
+//! made with [`Reads::On`] reads on the queue it was given; after
+//! [`Listening`] drops no callback and no read touches Core Media I/O or the
+//! signals.
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -344,8 +346,8 @@ pub(super) fn stop_stream(device: CMIODeviceID, sink: CMIOStreamID) -> bool {
     status == 0
 }
 
-/// What the listener and the backstop keep current, shared with the
-/// output thread.
+/// What a [`Listening`]'s reads keep current, shared with the output
+/// thread.
 pub(super) struct Watch {
     signals: Signals,
     /// Listed and alive. Starts `true`: the lookup just found it alive.
@@ -353,7 +355,14 @@ pub(super) struct Watch {
     closed: AtomicBool,
     /// `None` for a feed with no device, in tests: nothing is read.
     device: Option<CMIODeviceID>,
+    /// Told of each read that passes the `closed` check, so a test sees
+    /// where and whether a read ran on a watch with no device.
+    #[cfg(test)]
+    read_hook: std::sync::Mutex<Option<ReadHook>>,
 }
+
+#[cfg(test)]
+type ReadHook = Box<dyn Fn() + Send + Sync>;
 
 impl Watch {
     pub(super) fn new(signals: Signals, device: Option<CMIODeviceID>) -> Watch {
@@ -362,6 +371,29 @@ impl Watch {
             present: AtomicBool::new(true),
             closed: AtomicBool::new(false),
             device,
+            #[cfg(test)]
+            read_hook: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Sets the hook `refresh` calls on each read that is not refused. The
+    /// hook must not capture this `Watch`, or the two keep each other alive.
+    #[cfg(test)]
+    pub(super) fn on_read(&self, hook: ReadHook) {
+        *self
+            .read_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+    }
+
+    #[cfg(test)]
+    fn tell_read_hook(&self) {
+        let hook = self
+            .read_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hook) = hook.as_ref() {
+            hook();
         }
     }
 
@@ -380,14 +412,16 @@ impl Watch {
 
     /// Reads everything again, never trusting which property fired. Called
     /// from system frames, which an unwind must not cross: a panic stores
-    /// `Unknown` readers. The listening's queue and the reader watch's
-    /// `work` queue may run it at once; it only reads properties and stores
-    /// atomics, so the last store wins and each is a value just read.
+    /// `Unknown` readers. It runs on one queue per device (the feed's
+    /// listening queue, or the reader watch's `work`), so reads do not
+    /// overlap and each store is of the value read last.
     pub(super) fn refresh(&self) {
         let read = catch_unwind(AssertUnwindSafe(|| {
             if self.closed.load(Ordering::Acquire) {
                 return;
             }
+            #[cfg(test)]
+            self.tell_read_hook();
             let Some(device) = self.device else { return };
             let present = is_listed(device) && is_alive(device);
             self.present.store(present, Ordering::Release);
@@ -400,12 +434,94 @@ impl Watch {
     }
 }
 
+/// `'!obj'`, `kCMIOHardwareBadObjectError` (`CMIOHardware.h`): the object
+/// id does not map to an object. 560947818.
+pub(super) const BAD_OBJECT: i32 = i32::from_be_bytes(*b"!obj");
+
+/// What the device list says of a device after a listener on it could not
+/// be removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeviceAfterRemoval {
+    /// The device list could not be read.
+    Unreadable,
+    /// The list was read and does not hold the id.
+    Absent,
+    /// The id is listed and still answers with Garim Camera's identifier.
+    ListedAnswering,
+    /// The id is listed and does not answer with Garim Camera's identifier.
+    ListedSilent,
+}
+
+/// Where `device` stands, from `list` (`None` when the device list could
+/// not be read). `answers` is asked only when the list was read and holds
+/// `device`: another Garim Camera under a new id does not matter here.
+pub(super) fn device_after_removal(
+    list: Option<&[CMIOObjectID]>,
+    device: CMIOObjectID,
+    answers: impl FnOnce() -> bool,
+) -> DeviceAfterRemoval {
+    match list {
+        None => DeviceAfterRemoval::Unreadable,
+        Some(list) if !list.contains(&device) => DeviceAfterRemoval::Absent,
+        Some(_) if answers() => DeviceAfterRemoval::ListedAnswering,
+        Some(_) => DeviceAfterRemoval::ListedSilent,
+    }
+}
+
+/// Reads the device list once and `device`'s identifier at most once.
+/// Assumes `device` was Garim Camera, as every caller of
+/// [`Listening::start`] guarantees (the reader watch follows the device by
+/// that identifier and the feed opens it by it): a device of another
+/// identifier would read as `ListedSilent` while it still lives.
+pub(super) fn read_device_after_removal(device: CMIOObjectID) -> DeviceAfterRemoval {
+    let list = read_ids(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices);
+    device_after_removal(list.as_deref().ok(), device, || {
+        has_uid(device, super::GARIM_CAMERA_UID)
+    })
+}
+
+/// Whether a removal that answered `status` on `object` failed only because
+/// its device went away. A device that goes away (its extension replaced or
+/// stopped) takes its listeners with it, and Core Media I/O then answers
+/// `BAD_OBJECT` for the removal: that is the expected end, not a fault. It
+/// counts only when the device list was read and no longer shows the device
+/// as Garim Camera; an unreadable list, a device still answering, the system
+/// object or any other status stays a fault. `after` is asked only for
+/// `BAD_OBJECT` on an object other than the system object.
+pub(super) fn removal_went_with_the_device(
+    object: CMIOObjectID,
+    status: i32,
+    after: impl FnOnce() -> DeviceAfterRemoval,
+) -> bool {
+    status == BAD_OBJECT
+        && object != kCMIOObjectSystemObject
+        && matches!(
+            after(),
+            DeviceAfterRemoval::Absent | DeviceAfterRemoval::ListedSilent
+        )
+}
+
 pub(super) type ListenerBlock = RcBlock<dyn Fn(u32, *mut CMIOObjectPropertyAddress)>;
 
+/// Where a [`Listening`]'s reads of the device run.
+pub(super) enum Reads {
+    /// On the listening's own queue, read once when it is made, with its
+    /// own 5 s backstop: the feed, which has no other queue.
+    OnItsQueue,
+    /// On the queue given: the block only enqueues the read there. The
+    /// listening itself reads nothing and has no backstop; its owner reads
+    /// on that queue (so no two reads of the device overlap) and drops the
+    /// listening on that queue (so a read already handed over runs after
+    /// the drop and sees the watch closed). The reader watch.
+    On(DispatchRetained<DispatchQueue>),
+}
+
 /// One listener block on the reader count, the device's liveness and the
-/// device list, delivered to a private serial queue, and the 5 s backstop
-/// on the same queue. Dropping it removes the listeners and waits until no
-/// callback can still run.
+/// device list, delivered to a private serial queue; with
+/// [`Reads::OnItsQueue`] also the 5 s backstop on the same queue. Dropping
+/// it removes the listeners and waits until no callback can still run; with
+/// [`Reads::On`] a read a callback already handed over may still run
+/// afterwards, and is refused.
 pub(super) struct Listening {
     queue: DispatchRetained<DispatchQueue>,
     block: ListenerBlock,
@@ -416,28 +532,42 @@ pub(super) struct Listening {
 impl Listening {
     /// Listens to `device`'s reader count and liveness and to the device
     /// list, as [`Listening::over`] does.
-    pub(super) fn start(watch: &Arc<Watch>, device: CMIODeviceID) -> Result<Listening, Failed> {
+    pub(super) fn start(
+        watch: &Arc<Watch>,
+        device: CMIODeviceID,
+        reads: Reads,
+    ) -> Result<Listening, Failed> {
         let properties = [
             (device, READER_COUNT),
             (device, kCMIODevicePropertyDeviceIsAlive),
             (kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices),
         ];
-        Listening::over(watch, &properties)
+        Listening::over(watch, &properties, reads)
     }
 
-    /// Registers the one block on each `(object, selector)`, reads once on
-    /// the queue so the signals hold values before the first frame, and
-    /// starts the backstop. Fails when a registration fails; what was
-    /// registered is removed.
+    /// Registers the one block on each `(object, selector)`. With
+    /// [`Reads::OnItsQueue`] it also reads once on the queue, so the signals
+    /// hold values before the first frame, and starts the backstop; with
+    /// [`Reads::On`] it reads nothing. Fails when a registration fails; what
+    /// was registered is removed.
     pub(super) fn over(
         watch: &Arc<Watch>,
         properties: &[(CMIOObjectID, u32)],
+        reads: Reads,
     ) -> Result<Listening, Failed> {
         let for_block = Arc::clone(watch);
-        let block: ListenerBlock =
-            RcBlock::new(move |_: u32, _: *mut CMIOObjectPropertyAddress| {
+        let block: ListenerBlock = match &reads {
+            Reads::OnItsQueue => RcBlock::new(move |_: u32, _: *mut CMIOObjectPropertyAddress| {
                 for_block.refresh();
-            });
+            }),
+            Reads::On(queue) => {
+                let queue = queue.clone();
+                RcBlock::new(move |_: u32, _: *mut CMIOObjectPropertyAddress| {
+                    let watch = Arc::clone(&for_block);
+                    queue.exec_async(move || watch.refresh());
+                })
+            }
+        };
         let mut listening = Listening {
             queue: DispatchQueue::new("me.netwalk.garim.vcam", None),
             block,
@@ -447,16 +577,26 @@ impl Listening {
         for &(object, selector) in properties {
             listening.add(object, selector)?;
         }
-        listening.queue.exec_sync(|| watch.refresh());
-        schedule_backstop(listening.queue.clone(), Arc::clone(watch));
+        if let Reads::OnItsQueue = reads {
+            listening.queue.exec_sync(|| watch.refresh());
+            schedule_backstop(listening.queue.clone(), Arc::clone(watch));
+        }
         Ok(listening)
+    }
+
+    /// The listener block, so a test can call it as Core Media I/O would.
+    #[cfg(test)]
+    pub(super) fn block(&self) -> &ListenerBlock {
+        &self.block
     }
 
     fn add(&mut self, object: CMIOObjectID, selector: u32) -> Result<(), Failed> {
         let address = address(selector);
-        // SAFETY: the block captures only an `Arc<Watch>`, which is `Send +
-        // Sync`, and catches its own panics; Garim keeps the block and the
-        // queue alive until the matching removal in `Drop`.
+        // SAFETY: the block captures an `Arc<Watch>` and, for `Reads::On`, a
+        // dispatch queue handle, both `Send + Sync`; the `OnItsQueue` block's
+        // `refresh` catches its own panics, and the `On` block cannot panic
+        // (an `Arc` clone and one `exec_async`); Garim keeps the block and
+        // the queue alive until the matching removal in `Drop`.
         let status = unsafe {
             CMIOObjectAddPropertyListenerBlock(
                 object,
@@ -489,12 +629,20 @@ impl Drop for Listening {
                     RcBlock::as_ptr(&self.block),
                 )
             };
-            if status != 0 {
+            if status == 0 {
+                continue;
+            }
+            if removal_went_with_the_device(*object, status, || read_device_after_removal(*object))
+            {
+                tracing::debug!(status, "a Core Media I/O listener went with its device");
+            } else {
                 tracing::warn!(status, "a Core Media I/O listener could not be removed");
             }
         }
-        // Every callback runs on this serial queue: once this returns, a
-        // callback already queued sees `closed` and does nothing.
+        // Every callback runs on this serial queue, so once this returns
+        // none is in flight. For `Reads::On` the owner drops this on that
+        // queue, so a read a callback already handed over runs after this,
+        // sees `closed`, and does nothing.
         let watch = &self.watch;
         self.queue.exec_sync(|| watch.close());
     }
@@ -515,5 +663,36 @@ fn schedule_backstop(queue: DispatchRetained<DispatchQueue>, watch: Arc<Watch>) 
     });
     if scheduled.is_err() {
         tracing::warn!("the reader-count backstop could not be scheduled");
+    }
+}
+
+/// Contract item 2 with the camera extension (the value's form is pinned in
+/// `tests.rs`): the reader count's selector, scope and element are those
+/// `DeviceSource.swift` names its property by, `4cc_<selector>_<scope>_
+/// <element>` (Apple's WWDC22 session 10022); the element is read as the
+/// decimal number in the name, as Apple's sample names it (`0000`). The
+/// read itself (`read_readers`) needs the installed extension's device and
+/// is not pinned here.
+#[cfg(test)]
+mod contract_tests {
+    use super::super::tests::{DEVICE_SOURCE, contract_line};
+    use super::{READER_COUNT, address};
+
+    #[test]
+    fn contract_the_reader_count_address_is_the_extensions() {
+        let line = contract_line(DEVICE_SOURCE, "CMIOExtensionProperty(rawValue: \"4cc_");
+        let (_, name) = line.split_once('"').unwrap();
+        let (name, _) = name.split_once('"').unwrap();
+        let parts: Vec<&str> = name.split('_').collect();
+        let [prefix, selector, scope, element] = parts[..] else {
+            panic!("not 4cc_<selector>_<scope>_<element>: {name:?}");
+        };
+        assert_eq!(prefix, "4cc");
+        let code = |text: &str| u32::from_be_bytes(text.as_bytes().try_into().unwrap());
+        assert_eq!(READER_COUNT, code(selector));
+        let address = address(READER_COUNT);
+        assert_eq!(address.mSelector, code(selector));
+        assert_eq!(address.mScope, code(scope));
+        assert_eq!(address.mElement, element.parse::<u32>().unwrap());
     }
 }

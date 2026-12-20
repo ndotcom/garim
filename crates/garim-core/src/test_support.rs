@@ -13,6 +13,7 @@ use crate::frame::{
     plane_geometry,
 };
 use crate::geometry::PixelRect;
+use crate::matte::Matte;
 use crate::output::{Cover, CoverInput};
 use crate::pose::FacePose;
 use crate::signal::{PolicyConfig, PolicyOutput};
@@ -136,6 +137,19 @@ pub fn run_cover(
     cover.cover(&CoverInput::new(input, plan), out)
 }
 
+/// As [`run_cover`], offering `matte` with the frame; the cover sees it
+/// through [`CoverInput::matte`], so only within [`Matte::usable_for`]'s
+/// rule.
+pub fn run_cover_with_matte(
+    cover: &mut dyn Cover,
+    input: Frame<'_>,
+    plan: &CoverPlan,
+    matte: Option<&Matte>,
+    out: FrameMut<'_>,
+) -> Result<(), StageError> {
+    cover.cover(&CoverInput::with_matte(input, plan, matte), out)
+}
+
 /// As [`run_cover`], and also whether the cover called
 /// [`CoverInput::drew_solid_instead`], whatever it returned.
 pub fn run_cover_reporting(
@@ -256,6 +270,20 @@ pub fn fake_plan_standing(
 /// slot. Outside `garim-core` only this function stores a pose.
 pub fn set_mask_pose(plan: &mut CoverPlan, slot: Slot, pose: FacePose) {
     plan.set_mask_pose(slot, pose);
+}
+
+/// Stores `x` as `plan`'s mask light, whatever its regions and poses and
+/// whatever its size: a plan the policy never makes. Outside `garim-core`
+/// only this function stores a light.
+pub fn set_mask_light(plan: &mut CoverPlan, x: f32) {
+    plan.set_mask_light(x);
+}
+
+/// Marks `plan` as one the policy withheld a candidate's region from (or
+/// holds a released record in), so [`crate::CoverInput::may_freeze`] is
+/// `false` for it, whatever its regions.
+pub fn set_not_for_freeze(plan: &mut CoverPlan) {
+    plan.set_not_for_freeze();
 }
 
 /// The mask poses `plan` holds, by slot (index 0 for [`Slot::First`]),

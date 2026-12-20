@@ -26,6 +26,9 @@
 //!   forgets the hold's state: the frame-level `Hold` and every record's
 //!   `MaskState`. With the style off nothing here runs and `update` plans as
 //!   before.
+//! - Every frame observed with covering off that is not neutral sets the
+//!   hold to its fresh state: no face shown masked, no slot, no stand, no
+//!   landmark target.
 //! - The state is per-record slots, times and one bit; no landmark, no
 //!   geometry beyond the boxes the policy already keeps, and nothing logs.
 
@@ -35,13 +38,16 @@ use std::time::Duration;
 use crate::cover::{CoverPlan, CoverRegion, RegionDraw, Slot, StandRequest};
 use crate::error::StageError;
 use crate::frame::{CaptureTime, FrameStamp};
+use crate::policy::light::LightSample;
 use crate::pose::FacePose;
 use crate::signal::{
-    BLUR_DWELL, MINIMUM_STAND, PolicyConfig, PolicyOutput, STAND_ALONE, STAND_WITH_OTHERS,
+    BLUR_DWELL, Covering, MINIMUM_STAND, PolicyConfig, PolicyOutput, STAND_ALONE, STAND_WITH_OTHERS,
 };
 use crate::track::{FaceTrack, Observation, TrackId};
 
-use super::{Class, CoverPolicy, Face, PolicyInput, RECORDS, cover_region_for, neutral, push};
+use super::{
+    Class, CoverPolicy, Face, PolicyInput, RECORDS, cover_region_for, neutral, not_covering, push,
+};
 
 /// The landmark side's results for one frame: `targets[i]` is the track run
 /// for slot `i` (as [`Observed::targets`] listed it) and what a mask placed
@@ -214,7 +220,8 @@ pub(super) fn checked_live(
 /// let stamp = buffer.frame(CaptureGeneration::next(), 0, time).stamp();
 /// let person = PersonSignal::Unknown;
 /// let (face_lost, margin) = (Default::default(), Default::default());
-/// let input = PolicyInput { stamp, inference: Ok(&[]), person, face_lost, margin };
+/// let covering = garim_core::Covering::On;
+/// let input = PolicyInput { stamp, inference: Ok(&[]), person, face_lost, margin, covering };
 /// let config = PolicyConfig::default();
 /// let (mut policy, mut plan, mut other) = (CoverPolicy::new(), CoverPlan::new(), CoverPlan::new());
 /// let token = policy.observe(&input, &config, &mut plan);
@@ -230,7 +237,8 @@ pub(super) fn checked_live(
 /// let stamp = buffer.frame(CaptureGeneration::next(), 0, time).stamp();
 /// let person = PersonSignal::Unknown;
 /// let (face_lost, margin) = (Default::default(), Default::default());
-/// let input = PolicyInput { stamp, inference: Ok(&[]), person, face_lost, margin };
+/// let covering = garim_core::Covering::On;
+/// let input = PolicyInput { stamp, inference: Ok(&[]), person, face_lost, margin, covering };
 /// let config = PolicyConfig::default();
 /// let (mut policy, mut plan, mut other) = (CoverPolicy::new(), CoverPlan::new(), CoverPlan::new());
 /// let token = policy.observe(&input, &config, &mut plan);
@@ -246,7 +254,8 @@ pub(super) fn checked_live(
 /// let stamp = buffer.frame(CaptureGeneration::next(), 0, time).stamp();
 /// let person = PersonSignal::Unknown;
 /// let (face_lost, margin) = (Default::default(), Default::default());
-/// let input = PolicyInput { stamp, inference: Ok(&[]), person, face_lost, margin };
+/// let covering = garim_core::Covering::On;
+/// let input = PolicyInput { stamp, inference: Ok(&[]), person, face_lost, margin, covering };
 /// let config = PolicyConfig::default();
 /// let (mut policy, mut plan, mut other) = (CoverPolicy::new(), CoverPlan::new(), CoverPlan::new());
 /// let token = policy.observe(&input, &config, &mut plan);
@@ -263,7 +272,8 @@ pub(super) fn checked_live(
 /// let stamp = buffer.frame(CaptureGeneration::next(), 0, time).stamp();
 /// let person = PersonSignal::Unknown;
 /// let (face_lost, margin) = (Default::default(), Default::default());
-/// let input = PolicyInput { stamp, inference: Ok(&[]), person, face_lost, margin };
+/// let covering = garim_core::Covering::On;
+/// let input = PolicyInput { stamp, inference: Ok(&[]), person, face_lost, margin, covering };
 /// let config = PolicyConfig::default();
 /// let (mut policy, mut plan, mut other) = (CoverPolicy::new(), CoverPlan::new(), CoverPlan::new());
 /// let token = policy.observe(&input, &config, &mut plan);
@@ -297,9 +307,14 @@ impl CoverPolicy {
     ///
     /// Never fails: a frame `update` would make `Neutral` before deciding
     /// (an inference error, time going back, a refused frame, the neutral
-    /// window) gives a token with no target, whose plan is `Neutral`. Never
-    /// panics and, with a plan of [`CoverPolicy::MAX_REGIONS`] capacity,
-    /// never allocates.
+    /// window) gives a token with no target, whose plan is `Neutral`.
+    ///
+    /// With [`Covering::Off`] a frame that is not neutral by those rules
+    /// lists no target and sets the hold to its fresh state (every face not
+    /// shown masked, no slot, no stand); its plan is `NotCovering` unless
+    /// phase two finds it `Neutral` (the start-up wait). Never panics and,
+    /// with a plan of [`CoverPolicy::MAX_REGIONS`] capacity, never
+    /// allocates.
     #[must_use = "a frame that is observed must be planned; dropping this plans the neutral frame and resets the hold"]
     pub fn observe<'p, 'a>(
         &'p mut self,
@@ -312,6 +327,14 @@ impl CoverPolicy {
         let neutral = !self.take_in(input, grace);
         self.hold.get_or_insert(Hold::FRESH);
         let targets = if neutral {
+            [None; 2]
+        } else if input.covering == Covering::Off {
+            // Every frame planned with covering off tells the hold that no
+            // face is shown masked (never the dwell a refused face gets),
+            // frees the slots, drops any stand and asks for no landmarks,
+            // so nothing can later stand on a mask that was never shown.
+            self.masks = [MaskState::NONE; RECORDS];
+            self.hold = Some(Hold::FRESH);
             [None; 2]
         } else {
             self.forget_remembered_masks(now, grace);
@@ -331,10 +354,10 @@ impl CoverPolicy {
     /// `update`'s rows before it decides: the guards, the record step and
     /// the neutral window. Returns `false` when the frame is `Neutral`.
     fn take_in(&mut self, input: &PolicyInput<'_>, grace: Duration) -> bool {
-        let Some(tracks) = self.guard(input, grace) else {
+        let Some((tracks, first_frame)) = self.guard(input, grace) else {
             return false;
         };
-        if !self.record(tracks, input, grace) {
+        if !self.record(tracks, input, grace, first_frame) {
             self.open_neutral_window(input.stamp.time(), grace);
             return false;
         }
@@ -437,10 +460,23 @@ impl Observed<'_, '_> {
     /// The track to run landmarks on for each slot (index 0 for
     /// [`Slot::First`]): the slot's holder while it is detected, else the
     /// candidate the policy chose for the free slot; `None` for a slot with
-    /// nobody to run, and for both when the frame is neutral. Every listed
+    /// nobody to run, and for both when the frame is neutral or covering is
+    /// off. Every listed
     /// target must be answered: a holder left unanswered counts as refused.
     pub fn targets(&self) -> [Option<TrackId>; 2] {
         self.targets
+    }
+
+    /// Feeds the scene light this frame's samples, by slot (index 0 for
+    /// [`Slot::First`]): one per face given landmarks, `None` for a slot
+    /// with no sample. Call it before [`Observed::plan_with_poses`] so the
+    /// frame's plan carries the value it leads to. A sample that is not
+    /// finite or whose face is turned past 35 degrees contributes nothing;
+    /// a frame of a new capture generation clears the value first; a frame
+    /// whose capture time is not after the last contributing one's changes
+    /// nothing. Never fails, allocates nothing, logs nothing.
+    pub fn feed_light(&mut self, samples: [Option<LightSample>; 2]) {
+        self.policy.light.feed(self.input.stamp, samples);
     }
 
     /// Phase two with no pose: [`Observed::plan_with_poses`] with
@@ -459,8 +495,9 @@ impl Observed<'_, '_> {
     /// [`crate::CoverInput::mask_pose`]. A pose for a slot whose face is
     /// not trusted, or with no `Mask` region, is dropped. With `Err` (a landmark run
     /// failed or timed out), or when phase one found the frame neutral, the
-    /// plan is `Neutral` and the hold is forgotten. Otherwise the plan is
-    /// the one `update` would decide, every region of a `Covered` or
+    /// plan is `Neutral` and the hold is forgotten, covering on or off.
+    /// Otherwise the plan is the one `update` would decide (`NotCovering`
+    /// with no region wherever `update` gives it), every region of a `Covered` or
     /// `Holding` plan drawn `Mask` or `Blur`, with a stand request when the
     /// rules call for one. Consumes the token. Never panics; allocates
     /// nothing with a plan of [`CoverPolicy::MAX_REGIONS`] capacity.
@@ -535,6 +572,11 @@ impl CoverPolicy {
         self.give_slots(frame);
         let trusted = self.trusted(frame);
         let base = self.decide(frame.tracks, frame.input, frame.grace);
+        // After this phase's `decide`, as in `update`: the start-up wait is
+        // decided here under the style, so its `Neutral` stays.
+        if frame.input.covering == Covering::Off && base != PolicyOutput::Neutral {
+            return not_covering(frame.input.stamp, plan);
+        }
         if !matches!(base, PolicyOutput::Covered | PolicyOutput::Holding) {
             let output = self.fill(frame.tracks, frame.input, frame.grace, base, plan);
             return self.commit_row_0(frame.input.stamp, output, plan);
@@ -662,8 +704,11 @@ impl CoverPolicy {
     /// `Blur` (each detected face not trusted, each held or remembered
     /// record), then every `Mask` (each trusted face, with its slot's pose
     /// when one was given and the region was kept), so a mask is drawn
-    /// over any blurred region it overlaps. A plan left with no region, or
-    /// with a region that has no draw choice, is `Neutral`.
+    /// over any blurred region it overlaps; except a region the candidate
+    /// rule withholds or releases (a trusted face is confirmed, so never
+    /// one), which marks the plan as never kept for the freeze. A plan left
+    /// with no region, or with a region that has no draw choice, is
+    /// `Neutral`.
     fn fill_masked(
         &self,
         frame: &Frame<'_>,
@@ -673,19 +718,28 @@ impl CoverPolicy {
     ) -> PolicyOutput {
         let (now, margin) = (frame.now(), frame.input.margin);
         plan.begin(frame.input.stamp, base);
+        let (may_withhold, mut withheld_any) = (self.may_withhold(), false);
         for (track, landmarks) in detected(frame.tracks) {
-            if self.trusted_slot(track, trusted).is_none() {
-                let rect = cover_region_for(track.rect(), margin);
-                let region = CoverRegion::new(rect, Some(track.id()), Some(landmarks));
-                push(plan, region.map(|r| r.with_draw(RegionDraw::Blur)));
+            if self.trusted_slot(track, trusted).is_some() {
+                continue;
             }
+            if may_withhold && self.withheld(track) {
+                withheld_any = true;
+                continue;
+            }
+            let rect = cover_region_for(track.rect(), margin);
+            let region = CoverRegion::new(rect, Some(track.id()), Some(landmarks));
+            push(plan, region.map(|r| r.with_draw(RegionDraw::Blur)));
         }
-        for face in self.faces.iter().flatten() {
+        for face in self.faces.iter().flatten().filter(|f| !f.released) {
             let class = face.class(now, frame.grace);
             if class != Class::Detected {
                 let region = CoverRegion::new(face.region(margin), face.region_track(class), None);
                 push(plan, region.map(|r| r.with_draw(RegionDraw::Blur)));
             }
+        }
+        if self.not_for_freeze(withheld_any) {
+            plan.set_not_for_freeze();
         }
         for (track, landmarks) in detected(frame.tracks) {
             if let Some(slot) = self.trusted_slot(track, trusted) {
@@ -698,6 +752,7 @@ impl CoverPolicy {
                     && let Some(pose) = at_slot(frame.poses, slot)
                 {
                     plan.set_mask_pose(slot, pose);
+                    plan.set_mask_light(self.light.value_for(frame.input.stamp.generation()));
                 }
             }
         }

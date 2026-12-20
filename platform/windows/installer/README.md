@@ -392,7 +392,15 @@ Runtime built with a toolset newer than Microsoft's current package. The
 two modes are for a run that downloads the package Microsoft serves at
 that address and applies Setup's rule to it: a refusal there means Setup
 would refuse Microsoft's own download for a user without the runtime (a
-new signer's name, product name, size or packaging). The full run starts
+new signer's name, product name, size or packaging). That run is
+`.github/workflows/runtime-rule.yml`, on the x64 and the ARM64 runner:
+every Monday, by hand, and on a pull request that touches
+`platform/windows/installer/`, `platform/windows/scripts/`, ONNX Runtime's
+fetch script or the workflow itself. It reads the
+address with `-Only RuntimeAddress`, downloads it, and runs
+`-Only RuntimeRule` on the file with ONNX Runtime fetched; it gates
+nothing, and what a red run means is in `docs/release.md`, "The weekly
+runtime-rule check". The script's full run (without `-Only`) starts
 `-Only RuntimeAddress` on each runner it runs on and requires its one
 line; it
 starts `-Only RuntimeRule` once on the cached package, and requires the

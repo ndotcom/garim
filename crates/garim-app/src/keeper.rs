@@ -983,6 +983,9 @@ struct State {
     /// it (`copy_readers`); `None` on a source that answers `None`, whose
     /// view asks the loop's signals.
     readers_copy: Option<ReaderCount>,
+    /// The keeper's clock at the turn that wrote `readers_copy`, written
+    /// with it in one critical section (`copy_readers`).
+    readers_copy_at: Option<Instant>,
     /// The keeper's clock at the last turn on which a reader was known to
     /// keep the running loop, or at the return of a start made for a
     /// reader; `None` with no loop and for a loop no reader was known for.
@@ -1598,7 +1601,10 @@ impl Keeper {
     /// call on a source that has answered the count ends no demand, even
     /// after a pass drawn there: the lock already ended it, and a window
     /// that is drawn and hidden again behind the lock must not re-arm a
-    /// loop that died there.
+    /// loop that died there. Once this returns, a start the keeper decided
+    /// but has not begun does not begin on the window's demand: the start
+    /// asks again, under the lock this call takes, whether the window is
+    /// shown (a reader the turn counted may still carry it).
     pub fn not_shown(&self) {
         let mut state = self.shared.lock();
         if (state.passes.last_drawn.is_some() && !state.locked) || !state.source_answers {
@@ -1630,7 +1636,9 @@ impl Keeper {
     /// second and calls this when the answer changes
     /// (`platform::watch_lock`, through a [`LockHandle`]); with no call
     /// the keeper is never locked. Never waits behind a start, a stop or a
-    /// join (a short lock, as [`Keeper::not_shown`]).
+    /// join (a short lock, as [`Keeper::not_shown`]). Once a call with
+    /// `true` returns, a start the keeper decided but has not begun does
+    /// not begin: the start asks again, under the lock this call takes.
     pub fn set_locked(&self, locked: bool) {
         self.shared.set_locked(locked);
     }
@@ -1664,7 +1672,9 @@ impl Keeper {
     /// Never waits behind a start, a stop or a join (a short lock, as
     /// [`Keeper::not_shown`]); wakes the keeper only when the value
     /// changes, so a switch turned on with a reader already counted starts
-    /// the loop on the next turn.
+    /// the loop on the next turn. Once a call with `false` returns, a start
+    /// the keeper decided for a reader but has not begun does not begin:
+    /// the start asks again, under the lock this call takes.
     pub fn allow_reader_starts(&self, allowed: bool) {
         let mut state = self.shared.lock();
         if state.reader_starts_allowed != allowed {
@@ -1716,6 +1726,24 @@ impl Keeper {
     /// source listed none or its listing panicked. A short lock.
     pub fn cameras(&self) -> Option<Arc<CameraList>> {
         self.shared.lock().cameras.clone()
+    }
+
+    /// The keeper's copy of the reader count and the keeper's clock at the
+    /// turn that COPIED it (not when the system measured it; ADR-0029, the
+    /// update's install asks how old the count is). `(Unknown, None)` when
+    /// there is no copy: before the first turn, and on a source that has
+    /// never answered a count. Never asks the loop's signals. A short lock.
+    ///
+    /// The clock does not advance while the machine sleeps, so in the first
+    /// turn after a wake the pair can be a count from before the sleep with
+    /// a small age; a caller that must not act on that counts its own time
+    /// from the wake.
+    pub fn readers_taken(&self) -> (ReaderCount, Option<Instant>) {
+        let state = self.shared.lock();
+        match (state.readers_copy, state.readers_copy_at) {
+            (Some(count), at) => (count, at),
+            (None, _) => (ReaderCount::Unknown, None),
+        }
     }
 
     /// What the window needs for one pass. Never waits behind a start, a
@@ -1877,6 +1905,7 @@ impl State {
             last_published: None,
             start_error: None,
             readers_copy: None,
+            readers_copy_at: None,
             reader_last_known: None,
             access: None,
             camera: CameraChoice::Automatic,
@@ -2169,14 +2198,9 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look:
     let next = step(wanted, look.shown, turn.current.is_some(), allowed);
     match next {
         Step::Start => {
-            // With the window not shown, only a reader's known count asks
-            // for a start.
-            let for_a_reader = !look.shown;
-            if for_a_reader {
-                turn.readers.last_reader_start = Some((turn.timing.now)());
-            }
             let now = turn.timing.now.as_ref();
-            *turn.current = start(shared, source, look.demand_epoch, now, for_a_reader);
+            let last_reader_start = &mut turn.readers.last_reader_start;
+            *turn.current = start(shared, source, look, by_a_reader, now, last_reader_start);
         }
         Step::Stop => {
             if let Some(running) = turn.current.take() {
@@ -2273,7 +2297,7 @@ fn look_at_running(
     count: Option<ReaderCount>,
 ) -> (bool, Option<Failed>) {
     let Some(running) = turn.current.take() else {
-        copy_readers(shared, count, None, None);
+        copy_readers(shared, count, None, None, look.now);
         return (false, look.failed);
     };
     let status = running.handle.status();
@@ -2305,7 +2329,7 @@ fn look_at_running(
     {
         // Not a failure: this turn's step starts the stored choice.
         stop(shared, running);
-        copy_readers(shared, count, None, None);
+        copy_readers(shared, count, None, None, look.now);
         return (false, look.failed);
     }
     *turn.current = Some(running);
@@ -2461,7 +2485,7 @@ fn ended_by_itself(
         None,
         None,
     );
-    copy_readers(shared, count, None, None);
+    copy_readers(shared, count, None, None, look.now);
     failed
 }
 
@@ -2586,6 +2610,7 @@ fn reader_keeps(
         Some(count),
         Some(session),
         wants.then_some(look.now),
+        look.now,
     );
     Some(wants)
 }
@@ -2606,7 +2631,7 @@ fn release(shared: &Shared, running: Current, look: &Look, count: ReaderCount) -
         None,
         None,
     );
-    copy_readers(shared, Some(count), None, None);
+    copy_readers(shared, Some(count), None, None, look.now);
     failed
 }
 
@@ -2617,11 +2642,13 @@ fn release(shared: &Shared, running: Current, look: &Look, count: ReaderCount) -
 /// missing" row; a loop that feeds nothing reads as unknown. With
 /// `reader_known_at` (a running loop a reader keeps on this turn), writes
 /// it as the last turn a reader was known, in the same critical section.
+/// `now` is the turn's clock, kept with the copy as the time it was taken.
 fn copy_readers(
     shared: &Shared,
     count: Option<ReaderCount>,
     session: Option<SessionState>,
     reader_known_at: Option<Instant>,
+    now: Instant,
 ) {
     let Some(count) = count else {
         return;
@@ -2633,6 +2660,7 @@ fn copy_readers(
     };
     let mut state = shared.lock();
     state.readers_copy = Some(shown);
+    state.readers_copy_at = Some(now);
     if reader_known_at.is_some() {
         state.reader_last_known = reader_known_at;
     }
@@ -2673,31 +2701,83 @@ fn apply_pending_settings(shared: &Shared, running: &Current) {
     }
 }
 
+/// Whose demand a start still answers when it begins.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Carrier {
+    Window,
+    Reader,
+}
+
+/// The turn's decision to start, asked again under the lock at `now`: the
+/// window carries it if the turn saw it shown (`shown`) and it is shown
+/// still (`shown_now`, the look's own rule); else a reader carries it if
+/// the turn counted one (`by_a_reader`) and reader starts are still
+/// allowed and the screen not locked, the conditions the turn read.
+/// A start a reader carries because the window hid is not held again by
+/// the reader starts' spacing or by the rule that a reader does not
+/// restart a loop that ended by itself: the turn decided it under the
+/// window's leave, and without this check it would have begun anyway. It
+/// is stamped as a reader's start, so the spacing runs from it.
+fn still_wanted(
+    state: &State,
+    shared: &Shared,
+    now: Instant,
+    shown: bool,
+    by_a_reader: bool,
+) -> Option<Carrier> {
+    if shown && shown_now(state, shared, now) {
+        Some(Carrier::Window)
+    } else if by_a_reader && state.reader_starts_allowed && !state.locked {
+        Some(Carrier::Reader)
+    } else {
+        None
+    }
+}
+
 /// Starts a loop with the current settings and publishes it to the window
 /// in one critical section; `None` after recording why it failed. The
 /// retry counts and the camera choice are copied in the same critical
 /// section as the settings, before the source is called, so a retry or a
 /// choice made during the start re-arms it once it failed. The source is
 /// told the choice (`LoopSource::set_camera`) right before `start`; a panic
-/// of either is the start panicking. `for_a_reader`: the start was made for
-/// a reader's known count, which `publish` stamps.
+/// of either is the start panicking. A start a reader carries is stamped
+/// in `last_reader_start` (the clock read before the source is called, for
+/// the spacing) and by `publish`.
+///
+/// The turn decided the start on `look`, a copy taken earlier, and
+/// `by_a_reader`, so the same critical section that sets `Phase::Starting`
+/// first asks again whether the start is still wanted (`still_wanted`).
+/// If not, it returns `None` and changes nothing: no failure, no spacing,
+/// no phase. Since `Keeper::not_shown`, `Keeper::allow_reader_starts` and
+/// `Keeper::set_locked` take the same lock, a caller that ended the demand
+/// and then reads `Idle` knows that no start follows on that demand.
 fn start(
     shared: &Shared,
     source: &mut dyn LoopSource,
-    epoch: u64,
+    look: &Look,
+    by_a_reader: bool,
     now: &dyn Fn() -> Instant,
-    for_a_reader: bool,
+    last_reader_start: &mut Option<Instant>,
 ) -> Option<Current> {
-    let (settings, retries, camera) = {
+    let epoch = look.demand_epoch;
+    let (settings, retries, camera, carrier) = {
         let mut state = shared.lock();
+        let Some(carrier) = still_wanted(&state, shared, now(), look.shown, by_a_reader) else {
+            tracing::debug!("a start whose demand ended before it began was dropped");
+            return None;
+        };
         state.phase = Phase::Starting;
         state.start_error = None;
         state.started_on = None;
         state.settings_dirty = false;
-        let copied = (state.settings, state.retries, state.camera.clone());
+        let copied = (state.settings, state.retries, state.camera.clone(), carrier);
         shared.announce(state);
         copied
     };
+    let for_a_reader = carrier == Carrier::Reader;
+    if for_a_reader {
+        *last_reader_start = Some(now());
+    }
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         source.set_camera(&camera);
         source.start(settings)

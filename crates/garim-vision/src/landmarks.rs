@@ -482,7 +482,7 @@ pub(crate) fn crop_into(
 /// `image_to_tensor_utils.cc`, lines 242-251). The two rows are looked up
 /// once per sample through `Frame::row`, so stride padding is never
 /// touched.
-fn sample<'a>(frame: &Frame<'a>, at: [f32; 2]) -> Result<[f32; 3], InferenceError> {
+pub(crate) fn sample<'a>(frame: &Frame<'a>, at: [f32; 2]) -> Result<[f32; 3], InferenceError> {
     let size = frame.size();
     let (x0, fx, x1) = neighbours(at[0], size.width());
     let (y0, fy, y1) = neighbours(at[1], size.height());

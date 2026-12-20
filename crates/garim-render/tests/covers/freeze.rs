@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! 마지막 화면에서 멈추기 (`FaceLostSetting::Freeze`): the cover keeps the
+//! 마지막 장면에서 멈추기 (`FaceLostSetting::Freeze`): the cover keeps the
 //! last frame it drew `Covered` with every face detected, sends it again
 //! while it is at most `FREEZE_BOUND` old by capture time, and otherwise
 //! draws the solid cover and says so (`CoverInput::drew_solid_instead`).
@@ -10,13 +10,13 @@ use garim_core::test_support::{fake_plan, fixed_generation, run_cover_reporting}
 use garim_core::{
     CaptureGeneration, CaptureTime, CoverRegion, CoverStyle, FREEZE_BOUND, FaceLandmarks,
     FaceLostSetting, FrameBuffer, LandmarkPoint, PixelRect, PolicyOutput, StageError, TrackId,
-    WholeFrameFill,
 };
 use garim_render::FrameCover;
 
 use crate::common::*;
 
 const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
+const NOT_COVERING: PolicyOutput = PolicyOutput::NotCovering;
 const FACE: PixelRect = PixelRect {
     x: 10,
     y: 8,
@@ -96,10 +96,10 @@ fn assert_frozen(got: (FrameBuffer, bool), kept: &FrameBuffer) {
     assert_eq!(bytes(&got.0), bytes(kept));
 }
 
-/// Every pixel is the cover colour and the flag is set.
+/// Every pixel is the whole-frame cover's black and the flag is set.
 fn assert_solid(got: (FrameBuffer, bool)) {
     assert!(got.1, "the solid cover was not reported");
-    assert_all(&got.0, whole(&got.0), COLOUR_PIXEL);
+    assert_all(&got.0, whole(&got.0), WHOLE_FRAME_BLACK);
 }
 
 /// A camera picture other than `pattern`, so a frame drawn from it differs.
@@ -111,7 +111,7 @@ fn other_camera() -> FrameBuffer {
 
 fn kept_cover() -> (FrameCover, FrameBuffer) {
     let camera = pattern(size(40, 30));
-    let mut cover = cover(camera.size(), keeping(CoverStyle::WholeFace));
+    let mut cover = cover(camera.size(), keeping(CoverStyle::Mosaic));
     let kept = keep(&mut cover, &camera, when(0));
     (cover, kept)
 }
@@ -125,11 +125,11 @@ fn a_frozen_picture_is_the_last_covered_one_byte_for_byte() {
 }
 
 /// With a kept frame the flag is clear and the output is that frame;
-/// without one the flag is set and every pixel is the cover colour.
+/// without one the flag is set and every pixel is the whole-frame black.
 #[test]
 fn with_no_kept_frame_the_solid_fill_is_drawn_and_reported() {
     let camera = pattern(size(40, 30));
-    let mut cover = cover(camera.size(), keeping(CoverStyle::WholeFace));
+    let mut cover = cover(camera.size(), keeping(CoverStyle::Mosaic));
     assert_solid(freeze(&mut cover, &camera, when(0)));
     let kept = keep(&mut cover, &camera, when(10));
     assert_frozen(freeze(&mut cover, &camera, when(20)), &kept);
@@ -148,10 +148,7 @@ fn the_kept_frame_is_written_only_from_covered_output_with_every_face_detected()
         (PolicyOutput::FaceNotFound(ShowAsIs), vec![]),
         (PolicyOutput::NoPerson, vec![]),
         (PolicyOutput::FaceNotFound(StrongBlur), vec![]),
-        (
-            PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Solid)),
-            vec![],
-        ),
+        (PolicyOutput::FaceNotFound(WholeFrameCover), vec![]),
         (PolicyOutput::Neutral, vec![detected(FACE)]),
     ];
     for (i, (policy, regions)) in not_kept.iter().enumerate() {
@@ -167,11 +164,24 @@ fn a_frame_sent_as_is_is_never_kept() {
         PolicyOutput::NoPerson,
     ] {
         let camera = pattern(size(40, 30));
-        let mut cover = cover(camera.size(), keeping(CoverStyle::WholeFace));
+        let mut cover = cover(camera.size(), keeping(CoverStyle::Mosaic));
         let (out, _) = drawn(&mut cover, &camera, when(0), policy, &[]);
         assert_camera(&out.unwrap(), &camera, whole(&camera));
         assert_solid(freeze(&mut cover, &camera, when(10)));
     }
+}
+
+#[test]
+fn a_not_covering_frame_is_never_kept() {
+    let camera = pattern(size(40, 30));
+    let mut cover = cover(camera.size(), keeping(CoverStyle::Mosaic));
+    let (out, _) = drawn(&mut cover, &camera, when(0), NOT_COVERING, &[]);
+    assert_camera(&out.unwrap(), &camera, whole(&camera));
+    assert_solid(freeze(&mut cover, &camera, when(10)));
+    // Nor does it replace a frame kept before it.
+    let (mut cover, kept) = kept_cover();
+    let _ = drawn(&mut cover, &other_camera(), when(10), NOT_COVERING, &[]);
+    assert_frozen(freeze(&mut cover, &other_camera(), when(20)), &kept);
 }
 
 #[test]
@@ -182,7 +192,7 @@ fn a_kept_frame_older_than_the_bound_is_not_drawn() {
         time: CaptureTime::from_duration(time),
     };
     let start = Duration::from_secs(5);
-    let mut cover = cover(camera.size(), keeping(CoverStyle::WholeFace));
+    let mut cover = cover(camera.size(), keeping(CoverStyle::Mosaic));
     let kept = keep(&mut cover, &camera, at_time(start));
     let limit = start + FREEZE_BOUND;
     assert_frozen(freeze(&mut cover, &camera, at_time(limit)), &kept);
@@ -199,7 +209,7 @@ fn a_kept_frame_older_than_the_bound_is_not_drawn() {
 fn the_freeze_reads_no_camera_pixel() {
     const POISON: [u8; 4] = [0x99, 0x98, 0x97, 0xFF];
     let poisoned = uniform(size(40, 30), POISON);
-    let mut cover = cover(poisoned.size(), keeping(CoverStyle::WholeFace));
+    let mut cover = cover(poisoned.size(), keeping(CoverStyle::Mosaic));
     let (fresh, _) = freeze(&mut cover, &poisoned, when(0));
     let kept = keep(&mut cover, &pattern(size(40, 30)), when(10));
     let (frozen, _) = freeze(&mut cover, &poisoned, when(20));
@@ -230,7 +240,7 @@ fn a_cover_that_fails_keeps_nothing() {
 #[test]
 fn without_the_setting_nothing_is_kept() {
     let camera = pattern(size(40, 30));
-    let mut cover = cover(camera.size(), settings(CoverStyle::WholeFace));
+    let mut cover = cover(camera.size(), settings(CoverStyle::Mosaic));
     keep(&mut cover, &camera, when(0));
     assert_solid(freeze(&mut cover, &camera, when(10)));
 }
@@ -239,7 +249,7 @@ fn without_the_setting_nothing_is_kept() {
 fn turning_the_setting_off_forgets_the_kept_frame() {
     let (mut cover, _) = kept_cover();
     let camera = other_camera();
-    cover.set_settings(settings(CoverStyle::WholeFace));
+    cover.set_settings(settings(CoverStyle::Mosaic));
     assert_solid(freeze(&mut cover, &camera, when(10)));
     keep(&mut cover, &camera, when(20));
     assert_solid(freeze(&mut cover, &camera, when(30)));
@@ -251,8 +261,8 @@ fn turning_the_setting_off_forgets_the_kept_frame() {
 #[test]
 fn turning_the_setting_on_in_place_keeps_nothing() {
     let camera = pattern(size(40, 30));
-    let mut cover = cover(camera.size(), settings(CoverStyle::WholeFace));
-    cover.set_settings(keeping(CoverStyle::WholeFace));
+    let mut cover = cover(camera.size(), settings(CoverStyle::Mosaic));
+    cover.set_settings(keeping(CoverStyle::Mosaic));
     keep(&mut cover, &camera, when(0));
     assert_solid(freeze(&mut cover, &camera, when(10)));
 }

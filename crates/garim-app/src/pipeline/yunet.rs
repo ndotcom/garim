@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The real face detector behind the loop's [`Detect`] seam, and the
 //! factory that loads ONNX Runtime and the YuNet model for it. Its runtime
-//! load and its hash check are shared with the landmark factory
-//! (`landmarks.rs`), which passes its own stage and model name.
+//! load, its hash check and its build timing are shared with the landmark
+//! and segmenter factories (`landmarks.rs`, `segment.rs`), which pass their
+//! own stage and model name.
 //!
 //! Every load failure is `Fatal` for the pipeline that met it: the loop
 //! keeps the neutral frame, reports the failure, and never builds again; a
@@ -23,6 +24,7 @@
 //! directory contains the user's name, or another library's words.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use garim_core::{Frame, Recovery, Stage, StageError};
 use garim_vision::runtime::{OnnxRuntime, RuntimeError};
@@ -87,8 +89,8 @@ pub fn yunet_factory(
 }
 
 /// The process's ONNX Runtime from `library` (loaded once per process;
-/// `onnx_runtime` keeps it). Shared by the detector's and the landmarker's
-/// factories, so both load the one runtime the same way.
+/// `onnx_runtime` keeps it). Shared by the detector's, the landmarker's and
+/// the segmenter's factories, so all load the one runtime the same way.
 ///
 /// # Errors
 ///
@@ -120,14 +122,35 @@ pub(super) fn loaded_runtime(
     })
 }
 
+/// Runs `build` and, when it succeeds, returns what it built with how many
+/// milliseconds it took (the runtime's load, the model's read and hash, and
+/// the build), read from `clock` (a monotonic time) before and after it.
+/// Logs nothing: each factory logs its own line with the figure. The
+/// factories hand it the real clock: it is not policy code, the build's own
+/// length is what is measured, and nothing decides by it.
+///
+/// # Errors
+///
+/// `build`'s error, unchanged.
+pub(super) fn timed<T>(
+    mut clock: impl FnMut() -> Duration,
+    build: impl FnOnce() -> Result<T, StageError>,
+) -> Result<(T, u64), StageError> {
+    let started = clock();
+    let built = build()?;
+    let took = clock().saturating_sub(started);
+    let build_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+    Ok((built, build_ms))
+}
+
 /// The bytes of the file at `path`, only when their SHA-256 is `expected`.
 /// Returning the bytes rather than a verdict means a model can be built
 /// only from what was checked: there is no window between the check and
 /// the load in which the file could be replaced. The file is read at build
 /// time, not per frame (the larger, the landmark model, is about 4.9 MB).
 ///
-/// `model` names which model failed in the log line ("detector" or
-/// "landmarks"). Neither digest is logged on a mismatch (neither helps
+/// `model` names which model failed in the log line ("detector",
+/// "landmarks" or "segmenter"). Neither digest is logged on a mismatch (neither helps
 /// anyone); an unreadable file logs its `io::ErrorKind`, never the path.
 ///
 /// # Errors
@@ -307,6 +330,29 @@ mod tests {
             assert_eq!(logged, expected);
             assert!(!logged.contains(['/', '\\']), "{logged}");
         }
+    }
+
+    /// A build that succeeds returns its value and its milliseconds, read
+    /// before and after it; one that fails returns its error. Nothing is
+    /// logged here: each factory logs its own line. The real factories need
+    /// the runtime, which unit tests do not load, so the wrapper is driven
+    /// with stand-ins.
+    #[test]
+    fn a_successful_build_returns_its_time_and_a_failed_one_its_error() {
+        // A stepped clock: the stand-in build moves it on by 250 ms, so the
+        // figure is 250 only if the clock is read before and after it.
+        let now = std::cell::Cell::new(Duration::from_secs(10));
+        let clock = || now.get();
+        let build = || {
+            now.set(now.get() + Duration::from_millis(250));
+            Ok::<u8, _>(7)
+        };
+        let mut result = None;
+        let text = crate::test_log::captured(|| result = Some(timed(clock, build)));
+        assert_eq!(result, Some(Ok((7, 250))));
+        assert!(text.is_empty(), "{text}");
+        let failing = || Err::<u8, _>(DETECT_FATAL);
+        assert_eq!(timed(clock, failing), Err(EXPECTED));
     }
 
     fn bundled_model() -> PathBuf {

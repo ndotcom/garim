@@ -32,7 +32,7 @@ use garim_app::keeper::{Keeper, LoopSource, LoopView, PASS_LEASE, Phase, Started
 use garim_app::pipeline::{Limits, Settings};
 use garim_app::view_model::{Picture, Row, Tone};
 use garim_app::window::pass::{PassOutput, Preview};
-use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput, StageError, WholeFrameFill};
+use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput, StageError};
 use garim_vcam::{ReaderCount, SessionState};
 use support::*;
 
@@ -267,7 +267,7 @@ fn nothing() -> Script<Step> {
 
 #[test]
 fn preview_follows_cover_policy_when_model_returns_nothing() {
-    let solid = FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid);
+    let solid = FaceLostSetting::WholeFrameCover;
     for (face_lost, row) in [
         (FaceLostSetting::StrongBlur, Row::FaceNotFoundBlurred),
         (solid, Row::FaceNotFoundSolid),

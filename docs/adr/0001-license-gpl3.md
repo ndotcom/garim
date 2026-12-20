@@ -27,6 +27,10 @@ forced us to re-implement all of that from scratch.
 - Compatibility with the permissive crates (MIT/Apache-2.0/BSD) that make up
   the Rust stack, and with Apache-2.0 ML assets (MediaPipe).
 - Ability to bundle GPL-3.0 weights (RVM) as the high-quality matting path.
+  (Note, 2026-12-14: this does not hold for RVM's released weights, whose
+  training data's agreement limits models trained on it to non-commercial
+  use; ADR-0028, amendment of 2026-12-14. GPL-3.0 weights without such a
+  limit can still be bundled.)
 
 ## Considered Options
 
@@ -48,6 +52,10 @@ every permissive dependency and Apache-2.0 model asset we plan to bundle.
   OBS/softcam/cameraextension code with attribution instead of a rewrite.
 - Good, because RVM (GPL-3.0 code and weights) can be bundled and selected
   automatically when a GPU execution provider is present.
+  (Note, 2026-12-14: this does not hold for RVM's released weights, whose
+  training data's agreement limits models trained on it to non-commercial
+  use; ADR-0028, amendment of 2026-12-14. GPL-3.0 weights without such a
+  limit can still be bundled.)
 - Bad, because GPL-2.0-**only** code and AGPL (Ultralytics) models remain
   unusable, and non-commercial weights (InsightFace, CrowdHuman heads) are
   unusable regardless of our license.

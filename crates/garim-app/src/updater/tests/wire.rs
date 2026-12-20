@@ -3,12 +3,13 @@
 //! the configuration it builds.
 
 use std::collections::BTreeSet;
+use std::io::Read as _;
 use std::time::Duration;
 
 use super::recorder::{OneAddress, Recorder};
 use crate::updater::fetch::{Fetch, body_error_kind, config};
 use crate::updater::redirect::{FIRST, next_uri};
-use crate::updater::{FailureKind, Get, Reply};
+use crate::updater::{FailureKind, Get, GetBody, Opened, Reply};
 
 fn fetch_first(recorder: &Recorder) -> Reply {
     let mut fetch = Fetch::through(recorder.clone(), OneAddress);
@@ -78,6 +79,49 @@ fn at_most_one_byte_past_the_bound_is_read() {
     reply.resize(reply.len() + 6000, b'x');
     let recorder = Recorder::replying(&reply);
     assert_eq!(fetch_first(&recorder).body.len(), 4097);
+}
+
+fn open_first(recorder: &Recorder) -> Opened {
+    let mut fetch = Fetch::through(recorder.clone(), OneAddress);
+    fetch
+        .open(&next_uri(FIRST).unwrap(), Duration::from_secs(30))
+        .unwrap()
+}
+
+#[test]
+fn open_sends_the_same_request_as_get() {
+    let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi";
+    let by_get = Recorder::replying(reply);
+    let by_open = Recorder::replying(reply);
+    fetch_first(&by_get);
+    open_first(&by_open);
+    let sent = |recorder: &Recorder| recorder.sent.lock().unwrap().clone();
+    assert!(!sent(&by_get).is_empty());
+    assert_eq!(sent(&by_open), sent(&by_get));
+}
+
+#[test]
+fn open_gives_the_declared_length_and_the_body() {
+    let recorder = Recorder::replying(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello");
+    let mut opened = open_first(&recorder);
+    assert_eq!((opened.status, opened.length), (200, Some(5)));
+    let mut body = Vec::new();
+    opened.body.read_to_end(&mut body).unwrap();
+    assert_eq!(body, b"hello");
+}
+
+#[test]
+fn open_follows_no_redirect() {
+    let recorder = Recorder::replying(
+        b"HTTP/1.1 302 Found\r\nlocation: https://objects.githubusercontent.com/x\r\ncontent-length: 0\r\n\r\n",
+    );
+    let opened = open_first(&recorder);
+    assert_eq!(opened.status, 302);
+    assert_eq!(
+        opened.location.as_deref(),
+        Some("https://objects.githubusercontent.com/x")
+    );
+    assert_eq!(*recorder.connections.lock().unwrap(), 1);
 }
 
 #[test]

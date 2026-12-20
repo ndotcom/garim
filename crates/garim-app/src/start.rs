@@ -9,13 +9,14 @@
 //! takes the one-instance lock, logs one line about itself and ends, with
 //! no window. A release build accepts no other argument. A
 //! build with debug assertions also accepts `--self-check`, which loads
-//! the runtime and builds the detector and the landmarker, so the order of
-//! `main`'s first actions can be observed from outside (ADR-0007), and
-//! `--onnxruntime <absolute path>` with `--model <path>` (ADR-0019), always
-//! together, and optionally with them `--landmark-model <path>`: with
-//! `--self-check` the self-check loads all three; without it the window's
-//! camera loop loads the runtime and the detector's model, and the landmark
-//! model's path is carried in `Paths` and read by no one else. Any other
+//! the runtime and builds the detector, the landmarker and the background
+//! model, so the order of `main`'s first actions can be observed from
+//! outside (ADR-0007), and `--onnxruntime <absolute path>` with
+//! `--model <path>` (ADR-0019), always together, and optionally with them
+//! `--landmark-model <path>` and `--segmenter-model <path>`: with
+//! `--self-check` the self-check loads every one given; without it the
+//! window's camera loop loads the runtime and the detector's model, and the
+//! landmark model when the Mask style's hold asks for landmarks. Any other
 //! start opens the window, through the opener
 //! `main` passes in, once the one-instance lock `main` also passes in is
 //! taken; no mode here opens a camera itself. A window start or a
@@ -34,8 +35,10 @@ use garim_core::{Stage, StageError};
 use crate::harden::{Outcome, Report};
 use crate::i18n::{self, LanguageChoice, Locale, Strings};
 use crate::install::{self, Paths};
-use crate::instance::{InstanceLock, Refusal};
-use crate::pipeline::{landmark_factory, yunet_factory};
+use crate::instance::{InstanceLock, Refusal, SharedLock};
+use garim_vision::SegmenterKind;
+
+use crate::pipeline::{landmark_factory, multiclass_shape_check, segmenter_factory, yunet_factory};
 use crate::platform::{Settled, StartEnvironment};
 
 /// The ids of `i18n/<locale>/start.ftl`: the lines [`run`] writes when
@@ -54,13 +57,14 @@ pub enum Mode {
     /// No `--self-check`: open the window, whose loop loads the runtime
     /// and the detector's model from the paths of `--onnxruntime` and
     /// `--model`, or, without them, from the installation
-    /// (`install::installed`). The loop does not read the landmark model's
-    /// path; only the self-check does.
+    /// (`install::installed`). The loop reads the landmark model's path
+    /// when the Mask style's hold first asks for landmarks.
     Idle(Option<Paths>),
     /// Load the runtime and build the detector and, when the paths name
-    /// one, the landmarker, then exit: from the paths of `--onnxruntime`,
-    /// `--model` and `--landmark-model`, or, without them, from the
-    /// installation (`install::installed`).
+    /// them, the landmarker and the background model, then exit: from the
+    /// paths of `--onnxruntime`, `--model`, `--landmark-model` and
+    /// `--segmenter-model`, or, without them, from the installation
+    /// (`install::installed`).
     SelfCheck(Option<Paths>),
     /// Started by a camera reader (ADR-0012 item 2): the one argument
     /// `garim_vcam::STARTED_BY_CAMERA_ARGUMENT`, alone, in every build.
@@ -150,8 +154,10 @@ pub fn report(hardened: &Report) {
 /// [`UsageError`] for any other argument when `accept_development` is
 /// false; else for an unknown, repeated or value-less argument (the camera
 /// reader's among them when it is not alone), for `--onnxruntime` or
-/// `--model` without the other one, or for `--landmark-model` without both
-/// of them (it is optional: without it the paths name no landmark model).
+/// `--model` without the other one, or for `--landmark-model` or
+/// `--segmenter-model` without both of them (each is optional: without it
+/// the paths name no such model). `--segmenter-model` also reaches
+/// [`Mode::Idle`], whose window names the model in its paths.
 pub fn parse(
     args: impl IntoIterator<Item = OsString>,
     accept_development: bool,
@@ -163,7 +169,8 @@ pub fn parse(
         return Ok(Mode::ByCamera);
     }
     let mut args = first.into_iter().chain(second).chain(args).zip(1..);
-    let (mut self_check, mut runtime, mut model, mut landmark) = (false, None, None, None);
+    let (mut self_check, mut runtime, mut model) = (false, None, None);
+    let (mut landmark, mut segmenter) = (None, None);
     // Where the first path argument stood, for the error when the other
     // path does not follow.
     let mut first_path = None;
@@ -182,6 +189,7 @@ pub fn parse(
             Some("--onnxruntime") => &mut runtime,
             Some("--model") => &mut model,
             Some("--landmark-model") => &mut landmark,
+            Some("--segmenter-model") => &mut segmenter,
             _ => return Err(error),
         };
         if slot.is_some() {
@@ -201,6 +209,10 @@ pub fn parse(
                 runtime_library,
                 model,
                 landmark_model: landmark,
+                segmenter_model: segmenter,
+                // No development flag for it (the multiclass model runs
+                // only from the macOS installation).
+                multiclass_model: None,
             });
             Ok(if self_check {
                 Mode::SelfCheck(paths)
@@ -209,7 +221,7 @@ pub fn parse(
             })
         }
         // One path without the other (ADR-0019: a development build takes
-        // both), or the landmark model's without both of them.
+        // both), or the landmark or background model's without both of them.
         (_, Some(position), ..) => Err(UsageError { position }),
     }
 }
@@ -230,8 +242,8 @@ pub enum Start {
 
 /// Runs the mode the arguments choose and returns the process's exit code:
 /// 0 when it succeeded, 1 when the start or the self-check failed (the
-/// detector or the landmarker was not built, or a step of `hardened`
-/// failed), 2 for a usage
+/// detector, the landmarker or the background model was not built, or a
+/// step of `hardened` failed), 2 for a usage
 /// error, and the window's own code when it opened.
 ///
 /// `environment` is what `platform::settle_start_environment` returned.
@@ -293,7 +305,7 @@ pub fn run(
     accept_development: bool,
     hardened: &Report,
     environment: &StartEnvironment,
-    open_window: impl FnOnce(&Settled, Option<Paths>) -> ExitCode,
+    open_window: impl FnOnce(&Settled, Option<Paths>, SharedLock) -> ExitCode,
     lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>,
     messages: &mut dyn Write,
 ) -> ExitCode {
@@ -366,11 +378,14 @@ fn by_camera(lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>) -> ExitC
 }
 
 /// Takes the one-instance lock and opens the window while holding it; the
-/// window does not open without the lock.
+/// window does not open without the lock. The window is given a second
+/// handle to the same lock (to release it for a successor and retake it);
+/// this function keeps its own until `open_window` has returned, so the
+/// lock outlives the window on every path, a failed window's included.
 fn open_locked(
     settled: &Settled,
     paths: Option<Paths>,
-    open_window: impl FnOnce(&Settled, Option<Paths>) -> ExitCode,
+    open_window: impl FnOnce(&Settled, Option<Paths>, SharedLock) -> ExitCode,
     lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>,
     messages: &mut dyn Write,
 ) -> ExitCode {
@@ -394,7 +409,8 @@ fn open_locked(
             return ExitCode::FAILURE;
         }
     };
-    let code = open_window(settled, paths);
+    let instance = SharedLock::new(std::cell::RefCell::new(instance));
+    let code = open_window(settled, paths, SharedLock::clone(&instance));
     drop(instance);
     code
 }
@@ -412,18 +428,23 @@ fn tell(messages: &mut dyn Write, locale: Locale, id: &str) {
     let _ = writeln!(messages, "{}", Strings::new(locale).label(id));
 }
 
-/// Builds the detector and, when the paths name one, the landmarker,
-/// through the pipeline's factories, from the given paths or else the
-/// installation's. An installation always names the landmark model, so
-/// only a development start without `--landmark-model` skips it, and says
-/// so. Each failure is logged where it happens.
+/// Builds the detector and, when the paths name them, the landmarker and
+/// the background model, through the pipeline's factories, from the given
+/// paths or else the installation's. An installation always names the
+/// landmark and background models, so only a development start without
+/// `--landmark-model` or `--segmenter-model` skips one, and says so; a
+/// named model whose file is missing or cannot be built fails the check.
+/// Last, the multiclass model where it is installed ([`check_multiclass`]).
+/// Each failure is logged where it happens; each model built is dropped at
+/// once.
 fn build_models(paths: Option<Paths>) -> Result<(), StageError> {
     let paths = match paths {
         Some(paths) => paths,
         None => install::installed()?,
     };
     let landmarks = install::landmark_source(&paths);
-    yunet_factory(install::detector_source(paths))()?;
+    let segmenter = install::segmenter_source(&paths);
+    yunet_factory(install::detector_source(paths.clone()))()?;
     tracing::info!("self-check: runtime loaded and detector ready");
     match landmarks {
         Some(source) => {
@@ -432,18 +453,46 @@ fn build_models(paths: Option<Paths>) -> Result<(), StageError> {
         }
         None => tracing::info!("self-check: no landmark model was given; not checked"),
     }
+    match segmenter {
+        Some(source) => {
+            segmenter_factory(source)()?;
+            tracing::info!("self-check: background model ready");
+        }
+        None => tracing::info!("self-check: no background model was given; not checked"),
+    }
+    check_multiclass(&paths)
+}
+
+/// The multiclass model, when it is installed (`install::segmenter_start`:
+/// the macOS layout and the file present): its digest and one build on the
+/// CPU provider, no run and no CoreML cache; logs its line when it is
+/// ready. Not installed: nothing, no line.
+///
+/// # Errors
+///
+/// `stage: Segment`, `Fatal`, as `pipeline::multiclass_shape_check`.
+fn check_multiclass(paths: &Paths) -> Result<(), StageError> {
+    if install::segmenter_start(paths) != SegmenterKind::Multiclass {
+        return Ok(());
+    }
+    let Some(source) = install::multiclass_source(paths) else {
+        return Ok(());
+    };
+    multiclass_shape_check(&paths.runtime_library, &source)?;
+    tracing::info!("self-check: multiclass background model ready");
     Ok(())
 }
 
 /// The self-check's exit code: 0 only when the models were built and no
 /// step of `hardened` failed (plan H4). A failure of the landmarker (stage
-/// `Pose`) and one of the detector (any other stage) log their own lines.
+/// `Pose`), of the background model (stage `Segment`) and of the detector
+/// (any other stage) log their own lines.
 fn self_check_exit(models: Result<(), StageError>, hardened: &Report) -> ExitCode {
     if let Err(error) = models {
-        if error.stage == Stage::Pose {
-            tracing::error!("self-check failed: no landmarker");
-        } else {
-            tracing::error!("self-check failed: no detector");
+        match error.stage {
+            Stage::Pose => tracing::error!("self-check failed: no landmarker"),
+            Stage::Segment => tracing::error!("self-check failed: no background model"),
+            _ => tracing::error!("self-check failed: no detector"),
         }
         return ExitCode::FAILURE;
     }
@@ -494,6 +543,8 @@ mod tests {
             runtime_library: PathBuf::from("/lib/ort"),
             model: PathBuf::from("m.onnx"),
             landmark_model: None,
+            segmenter_model: None,
+            multiclass_model: None,
         })));
         assert_eq!(
             parsed(&[
@@ -563,6 +614,8 @@ mod tests {
                 runtime_library: PathBuf::from("/lib/ort"),
                 model: PathBuf::from("m.onnx"),
                 landmark_model: Some(PathBuf::from("l.onnx")),
+                segmenter_model: None,
+                multiclass_model: None,
             })))
         );
         assert_eq!(
@@ -587,6 +640,56 @@ mod tests {
             panic!("{without:?}");
         };
         assert_eq!(paths.landmark_model, None);
+    }
+
+    /// The background model's path is optional, and taken only together
+    /// with both of ADR-0019's paths, as the landmark model's is.
+    #[test]
+    fn the_segmenter_model_is_taken_only_with_both_other_paths() {
+        let all = [
+            "--self-check",
+            "--segmenter-model",
+            "s.onnx",
+            "--onnxruntime",
+            "/lib/ort",
+            "--model",
+            "m.onnx",
+        ];
+        assert_eq!(
+            parsed(&all),
+            Ok(Mode::SelfCheck(Some(Paths {
+                runtime_library: PathBuf::from("/lib/ort"),
+                model: PathBuf::from("m.onnx"),
+                landmark_model: None,
+                segmenter_model: Some(PathBuf::from("s.onnx")),
+                multiclass_model: None,
+            })))
+        );
+        assert_eq!(
+            parsed(&["--self-check", "--segmenter-model", "s.onnx"]),
+            at(2)
+        );
+        assert_eq!(parsed(&["--segmenter-model", "s.onnx"]), at(1));
+        assert_eq!(
+            parsed(&["--onnxruntime", "/lib/ort", "--segmenter-model", "s.onnx"]),
+            at(1)
+        );
+        assert_eq!(parsed(&["--segmenter-model"]), at(2));
+        assert_eq!(
+            parsed(&["--segmenter-model", "a", "--segmenter-model", "b"]),
+            at(3)
+        );
+        assert_eq!(parse(args(&["--segmenter-model", "s.onnx"]), false), at(1));
+        let window = parsed(&all[1..]);
+        let Ok(Mode::Idle(Some(paths))) = window else {
+            panic!("{window:?}");
+        };
+        assert_eq!(paths.segmenter_model, Some(PathBuf::from("s.onnx")));
+        let without = parsed(&["--onnxruntime", "/lib/ort", "--model", "m.onnx"]);
+        let Ok(Mode::Idle(Some(paths))) = without else {
+            panic!("{without:?}");
+        };
+        assert_eq!(paths.segmenter_model, None);
     }
 
     #[test]
@@ -621,6 +724,8 @@ mod tests {
             runtime_library: PathBuf::from("/lib/ort"),
             model: PathBuf::from("m.onnx"),
             landmark_model: None,
+            segmenter_model: None,
+            multiclass_model: None,
         };
         assert_eq!(parsed(&list), Ok(Mode::Idle(Some(paths.clone()))));
         assert_eq!(parsed(&["--onnxruntime", "/lib/ort"]), at(1));
@@ -694,7 +799,7 @@ mod tests {
     ) -> Ran {
         let mut opened = None;
         let mut messages = Vec::new();
-        let opener = |settled: &Settled, paths: Option<Paths>| {
+        let opener = |settled: &Settled, paths: Option<Paths>, _: SharedLock| {
             assert!(opened.is_none(), "the opener runs at most once");
             opened = Some((settled.clone(), paths));
             ExitCode::from(OPENED)
@@ -744,7 +849,7 @@ mod tests {
         );
         let scratch = Scratch::new("idle");
         let idle = |code: u8| {
-            let opener = |_: &Settled, _| ExitCode::from(code);
+            let opener = |_: &Settled, _, _| ExitCode::from(code);
             let lock = a_lock(&scratch);
             run(
                 args(&[]),
@@ -810,6 +915,9 @@ mod tests {
                     "self-check: runtime loaded and detector ready",
                     "self-check: landmarker ready",
                     "self-check: no landmark model was given; not checked",
+                    "self-check failed: no background model",
+                    "self-check: background model ready",
+                    "self-check: no background model was given; not checked",
                 ] {
                     assert!(!text.contains(line), "{text}");
                 }
@@ -884,7 +992,7 @@ mod tests {
         let done = Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None]);
         let failed = StartEnvironment::Failed(Failure::Exec);
         for environment in [&NO_DISPLAY, &failed] {
-            let opener = |_: &Settled, _| ExitCode::SUCCESS;
+            let opener = |_: &Settled, _, _| ExitCode::SUCCESS;
             let lock = |_| Err(Refusal::Held);
             let code = run(
                 args(&[]),
@@ -935,20 +1043,29 @@ mod tests {
             stage: garim_core::Stage::Pose,
             recovery: garim_core::Recovery::Fatal,
         });
+        let segment = Err(StageError {
+            stage: garim_core::Stage::Segment,
+            recovery: garim_core::Recovery::Fatal,
+        });
         assert_eq!(self_check_exit(Ok(()), &done), ExitCode::SUCCESS);
         assert_eq!(self_check_exit(Ok(()), &failed), ExitCode::from(1));
+        let no_detector = "self-check failed: no detector";
+        let no_landmarker = "self-check failed: no landmarker";
+        let no_background = "self-check failed: no background model";
+        let lines = [no_detector, no_landmarker, no_background];
         for report in [&done, &failed] {
-            let no_detector = "self-check failed: no detector";
-            let no_landmarker = "self-check failed: no landmarker";
-            for (models, line, other) in [
-                (detect, no_detector, no_landmarker),
-                (pose, no_landmarker, no_detector),
+            for (models, line) in [
+                (detect, no_detector),
+                (pose, no_landmarker),
+                (segment, no_background),
             ] {
                 let mut code = None;
                 let text = logged(|| code = Some(self_check_exit(models, report)));
                 assert_eq!(code, Some(ExitCode::from(1)), "{models:?}");
                 assert!(text.contains(line), "{text}");
-                assert!(!text.contains(other), "{text}");
+                for other in lines.iter().filter(|other| **other != line) {
+                    assert!(!text.contains(other), "{text}");
+                }
             }
         }
     }
@@ -957,6 +1074,93 @@ mod tests {
     /// event per line.
     fn logged(body: impl FnOnce()) -> String {
         crate::test_log::captured(body)
+    }
+
+    const MULTICLASS_READY: &str = "self-check: multiclass background model ready";
+
+    /// Paths with the test's ONNX Runtime library and `multiclass` as the
+    /// installed multiclass model; the other models are not looked at.
+    fn with_multiclass(multiclass: Option<PathBuf>) -> Paths {
+        let library = std::env::var_os("GARIM_ONNXRUNTIME_TEST_LIBRARY")
+            .map(PathBuf::from)
+            .expect("GARIM_ONNXRUNTIME_TEST_LIBRARY");
+        Paths {
+            runtime_library: library,
+            model: PathBuf::from("unused.onnx"),
+            landmark_model: None,
+            segmenter_model: None,
+            multiclass_model: multiclass,
+        }
+    }
+
+    fn bundled_multiclass() -> PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/selfie_multiclass")
+            .join(install::MULTICLASS_FILE)
+    }
+
+    #[test]
+    fn the_self_check_builds_the_installed_multiclass_model() {
+        let paths = with_multiclass(Some(bundled_multiclass()));
+        let mut result = None;
+        let text = logged(|| result = Some(check_multiclass(&paths)));
+        assert_eq!(result, Some(Ok(())));
+        assert_eq!(text.matches(MULTICLASS_READY).count(), 1, "{text}");
+    }
+
+    #[test]
+    fn a_damaged_multiclass_file_fails_the_self_check() {
+        let scratch = Scratch::new("self-check-multiclass");
+        std::fs::create_dir_all(scratch.dir()).unwrap();
+        let damaged = scratch.dir().join(install::MULTICLASS_FILE);
+        std::fs::write(&damaged, b"not the bundled model").unwrap();
+        let paths = with_multiclass(Some(damaged));
+        let mut result = None;
+        let text = logged(|| result = Some(check_multiclass(&paths)));
+        assert_eq!(
+            result,
+            Some(Err(StageError {
+                stage: Stage::Segment,
+                recovery: garim_core::Recovery::Fatal,
+            }))
+        );
+        assert!(!text.contains(MULTICLASS_READY), "{text}");
+    }
+
+    /// A broken multiclass file fails the self-check command only, as a
+    /// broken model of the installation does: a release build refuses
+    /// `--self-check` (a real start never builds the models here; there the
+    /// pipeline falls back to the landscape model and the cover goes on),
+    /// and the command's failure is exit 1 with the background model's line.
+    #[test]
+    fn a_broken_multiclass_file_fails_only_the_self_check_command() {
+        assert_eq!(parse(args(&["--self-check"]), false), at(1));
+        let done = Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None]);
+        let failed = Err(StageError {
+            stage: Stage::Segment,
+            recovery: garim_core::Recovery::Fatal,
+        });
+        let mut code = None;
+        let text = logged(|| code = Some(self_check_exit(failed, &done)));
+        assert_eq!(code, Some(ExitCode::FAILURE));
+        assert!(
+            text.contains("self-check failed: no background model"),
+            "{text}"
+        );
+    }
+
+    /// Not installed (another layout, a development start, or no file): no
+    /// build, no line, no failure.
+    #[test]
+    fn the_self_check_skips_a_multiclass_model_that_is_not_installed() {
+        let scratch = Scratch::new("self-check-no-multiclass");
+        for multiclass in [None, Some(scratch.dir().join("missing.onnx"))] {
+            let paths = with_multiclass(multiclass);
+            let mut result = None;
+            let text = logged(|| result = Some(check_multiclass(&paths)));
+            assert_eq!(result, Some(Ok(())));
+            assert_eq!(text, "", "{paths:?}");
+        }
     }
 
     #[test]
@@ -1295,6 +1499,50 @@ mod tests {
         }
     }
 
+    /// Nothing before the one-instance lock step may touch AppKit or
+    /// Launch Services: macOS counts a started Garim as launched only at
+    /// a step after the lock step, and a Garim that restarts itself tells
+    /// a living successor by the lock being held. So `run`, up to its call
+    /// of `open_locked(`, names nothing of `platform` but the two types
+    /// this file imports from it, and the import names only those.
+    #[test]
+    fn run_reaches_the_lock_step_without_a_system_call() {
+        let text = include_str!("start.rs").replace("\r\n", "\n");
+        let product: Vec<&str> = text
+            .lines()
+            .take_while(|line| line.trim() != "#[cfg(test)]")
+            .collect();
+        let imports: Vec<&&str> = product
+            .iter()
+            .filter(|line| line.starts_with("use crate::platform"))
+            .collect();
+        assert_eq!(
+            imports,
+            [&"use crate::platform::{Settled, StartEnvironment};"],
+            "a new name from `platform` in start.rs"
+        );
+        let Some(start) = product.iter().position(|l| l.starts_with("pub fn run(")) else {
+            panic!("start.rs has no line starting with `pub fn run(`");
+        };
+        let Some(length) = product[start..]
+            .iter()
+            .position(|l| l.contains("open_locked("))
+        else {
+            panic!("`run` has no call of `open_locked(`");
+        };
+        for line in &product[start..start + length] {
+            let code = line.trim();
+            if code.starts_with("//") {
+                continue;
+            }
+            assert!(
+                !code.contains("platform::"),
+                "`{code}` in `run` before the lock step: nothing before the one-instance lock \
+                 step may touch AppKit or Launch Services"
+            );
+        }
+    }
+
     /// ADR-0021, "Who may feed": a start whose lock answers
     /// [`Refusal::BelowMedium`] ends with exit 1 and no window. This test
     /// proves what a start does with the refusal; its other half,
@@ -1343,7 +1591,7 @@ mod tests {
         let dir = scratch.dir();
         let (_, settled) = settled();
         let mut second = None;
-        let opener = |_: &Settled, _| {
+        let opener = |_: &Settled, _, _| {
             second = Some(instance::acquire(Some(&dir), 1, &mut || {}).err());
             ExitCode::from(OPENED)
         };
@@ -1359,6 +1607,67 @@ mod tests {
         assert_eq!(code, ExitCode::from(OPENED));
         assert_eq!(second, Some(Some(Refusal::Held)));
         assert!(instance::acquire(Some(&dir), 1, &mut || {}).is_ok());
+    }
+
+    /// The window releases and retakes the lock through the handle it is
+    /// given, so that handle must be the one `run` took, held while the
+    /// opener runs.
+    #[test]
+    fn the_window_opener_is_given_the_lock() {
+        let scratch = Scratch::new("given");
+        let dir = scratch.dir();
+        let (_, settled) = settled();
+        let mut seen = None;
+        let opener = |_: &Settled, _, lock: SharedLock| {
+            let held_by_other = instance::acquire(Some(&dir), 1, &mut || {}).err();
+            // Released through the handle given, another handle takes it:
+            // the handle is the one that holds the lock.
+            let released = lock.borrow_mut().release().is_ok();
+            let free = instance::acquire(Some(&dir), 1, &mut || {}).is_ok();
+            seen = Some((held_by_other, released, free));
+            ExitCode::from(OPENED)
+        };
+        let code = run(
+            args(&[]),
+            true,
+            &done(),
+            &settled,
+            opener,
+            a_lock(&scratch),
+            &mut Vec::new(),
+        );
+        assert_eq!(code, ExitCode::from(OPENED));
+        assert_eq!(seen, Some((Some(Refusal::Held), true, true)));
+    }
+
+    /// Whatever the opener returns, the lock outlives it: the opener's
+    /// clone is dropped when it returns, `run`'s own handle only after.
+    #[test]
+    fn the_lock_is_held_until_the_window_opener_has_returned() {
+        for returned in [ExitCode::from(OPENED), ExitCode::FAILURE] {
+            let scratch = Scratch::new("held-until-returned");
+            let dir = scratch.dir();
+            let (_, settled) = settled();
+            let mut during = None;
+            let opener = |_: &Settled, _, lock: SharedLock| {
+                drop(lock);
+                during = Some(instance::acquire(Some(&dir), 1, &mut || {}).err());
+                returned
+            };
+            let code = run(
+                args(&[]),
+                true,
+                &done(),
+                &settled,
+                opener,
+                a_lock(&scratch),
+                &mut Vec::new(),
+            );
+            assert_eq!(code, returned);
+            assert_eq!(during, Some(Some(Refusal::Held)), "{returned:?}");
+            let after = instance::acquire(Some(&dir), 1, &mut || {});
+            assert!(after.is_ok(), "{returned:?}: {after:?}");
+        }
     }
 
     // The library names below are built from `updater::QUIET_LOG_TARGETS`

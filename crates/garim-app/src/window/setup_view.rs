@@ -12,10 +12,19 @@
 //! - Nothing takes the keyboard focus by itself; the button is the one
 //!   focusable control, and its focus ring shows only while it has the
 //!   focus (egui gives none on a click).
+//! - The still-missing screen (a restarted Garim still does not list Garim
+//!   Camera) has two steps, each with one button: switch Garim Camera off
+//!   and on in System Settings, then, once Garim saw it switched off, quit
+//!   and open again; on macOS 14 only the second ([`still_missing_step`]).
 //! - The button acts once per click and once per first press of Enter or
 //!   Space, never on a held key's repeats ([`pressed`]).
+//! - The ring of the waiting frames is drawn with the painter, has no
+//!   accessibility node (the sentence, the frame's live region, carries
+//!   the status) and reads no clock: its turn comes in as [`Ring`].
 
+use std::f32::consts::PI;
 use std::sync::Arc;
+use std::time::Duration;
 
 use egui::accesskit::{Live, Role};
 use egui::epaint::PathShape;
@@ -40,6 +49,7 @@ const STEP_2_ID: &str = "setup-step-2";
 const PROGRESS_1_ID: &str = "setup-progress-1";
 const PROGRESS_2_ID: &str = "setup-progress-2";
 const CHECKING_ID: &str = "setup-checking";
+const CHECKING_UPDATE_ID: &str = "setup-checking-update";
 const INSTALL_TITLE_ID: &str = "setup-install-title";
 const INSTALL_BODY_15_ID: &str = "setup-install-body-15";
 const INSTALL_BODY_14_ID: &str = "setup-install-body-14";
@@ -49,6 +59,13 @@ const SWITCH_ON_BODY_15_ID: &str = "setup-switch-on-body-15";
 const SWITCH_ON_BODY_14_ID: &str = "setup-switch-on-body-14";
 const RESTART_GARIM_TITLE_ID: &str = "setup-restart-garim-title";
 const RESTART_GARIM_BODY_ID: &str = "setup-restart-garim-body";
+const RESTART_ID: &str = "setup-restart";
+const STILL_MISSING_TITLE_ID: &str = "setup-still-missing-title";
+const STILL_MISSING_BODY_ID: &str = "setup-still-missing-body";
+const REOPEN_TITLE_ID: &str = "setup-reopen-title";
+const REOPEN_BODY_ID: &str = "setup-reopen-body";
+const REOPEN_BODY_14_ID: &str = "setup-reopen-body-14";
+const RESTART_FAILED_BODY_ID: &str = "setup-restart-failed-body";
 const QUIT_ID: &str = "setup-quit";
 const RESTART_MAC_TITLE_ID: &str = "setup-restart-mac-title";
 const RESTART_MAC_BODY_ID: &str = "setup-restart-mac-body";
@@ -76,6 +93,7 @@ pub(crate) const SETUP_IDS: &[&str] = &[
     PROGRESS_1_ID,
     PROGRESS_2_ID,
     CHECKING_ID,
+    CHECKING_UPDATE_ID,
     INSTALL_TITLE_ID,
     INSTALL_BODY_15_ID,
     INSTALL_BODY_14_ID,
@@ -85,6 +103,13 @@ pub(crate) const SETUP_IDS: &[&str] = &[
     SWITCH_ON_BODY_14_ID,
     RESTART_GARIM_TITLE_ID,
     RESTART_GARIM_BODY_ID,
+    RESTART_ID,
+    STILL_MISSING_TITLE_ID,
+    STILL_MISSING_BODY_ID,
+    REOPEN_TITLE_ID,
+    REOPEN_BODY_ID,
+    REOPEN_BODY_14_ID,
+    RESTART_FAILED_BODY_ID,
     QUIT_ID,
     RESTART_MAC_TITLE_ID,
     RESTART_MAC_BODY_ID,
@@ -107,6 +132,88 @@ pub(crate) struct SetupOutput {
     /// The step's button was activated (a click, or a first press of Enter
     /// or Space while it had the focus).
     pub(crate) primary_clicked: bool,
+}
+
+/// What the waiting frames show beyond their step: which sentence the
+/// checking frame says, and the ring once it is due.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Waiting {
+    /// An update's replacement of Garim Camera is not finished: the
+    /// checking frame says the update is being finished. Words only.
+    pub(crate) replacing: bool,
+    /// The ring's turn; `None` before it is due. Drawn only on the
+    /// checking and the finding frames ([`waiting_frame`]).
+    pub(crate) ring: Option<Ring>,
+}
+
+/// The ring's turn as the caller reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Ring {
+    /// Since the waiting frame began.
+    pub(crate) elapsed: Duration,
+    /// The system's "Reduce motion" is on: the ring turns at half speed.
+    /// Slowed, not stopped: a still indicator reads as a stalled process
+    /// (Apple's guideline on progress indicators), and Bootstrap halves its
+    /// spinner's speed under `prefers-reduced-motion`.
+    pub(crate) reduce_motion: bool,
+}
+
+/// Whether `step` is a frame that waits by itself (checking, or the
+/// finding frame): the frames with a ring.
+pub(crate) fn waiting_frame(step: SetupStep) -> bool {
+    matches!(
+        step,
+        SetupStep::Checking | SetupStep::Driver(DriverStep::Finding)
+    )
+}
+
+/// The ring's outer diameter: `.spinner` (`design/components.css`).
+const RING: f32 = 24.0;
+/// The ring's stroke. No design token gives a stroke width, so this is
+/// the ring's own: egui's own `Spinner` strokes 3 points (egui 0.37,
+/// `spinner.rs`), and this ring is a little lighter at 24 points.
+const RING_WIDTH: f32 = 2.5;
+/// The ring's arc: three quarters of a turn, of constant length.
+const RING_SWEEP: f32 = 1.5 * PI;
+/// The points the arc is flattened to, ends included: one every 10
+/// degrees, which keeps each chord within a twentieth of a point of the
+/// circle at this size.
+const RING_POINTS: usize = 28;
+
+/// The ring's start angle after `ring.elapsed`, in radians clockwise from
+/// twelve o'clock: one turn a second (as egui's `Spinner` and Primer's),
+/// half that under "Reduce motion". A pure function of the time, so a
+/// test can pin the turn.
+pub(crate) fn ring_angle(ring: Ring) -> f32 {
+    let turns_per_second = if ring.reduce_motion { 0.5 } else { 1.0 };
+    let turns = (ring.elapsed.as_secs_f64() * turns_per_second).fract();
+    (turns * std::f64::consts::TAU) as f32
+}
+
+/// Which of its two steps the still-missing screen (a restarted Garim
+/// still does not list Garim Camera) shows: each says one act.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StillMissingStep {
+    /// Switch Garim Camera off and on again in System Settings; its button
+    /// opens the switch's pane.
+    FixFirst,
+    /// Quit Garim and open it again, then a restart of the Mac; its button
+    /// quits.
+    Reopen,
+}
+
+/// The still-missing screen's step in System Settings' `layout`, once
+/// Garim has `seen_off` the extension switched off after the first step
+/// was drawn: the switch first, on macOS 15 and later only (nobody has
+/// measured whether macOS 14's page can switch an approved camera
+/// extension off and on); quit and open again after a seen switch-off, and
+/// on macOS 14 from the start. The one place that decides it: the view,
+/// the button and the log all read its answer.
+pub(super) fn still_missing_step(layout: SettingsLayout, seen_off: bool) -> StillMissingStep {
+    match (layout, seen_off) {
+        (SettingsLayout::SequoiaOrLater, false) => StillMissingStep::FixFirst,
+        _ => StillMissingStep::Reopen,
+    }
 }
 
 /// The side of the mask's square place, whose width the glyph's 16 units
@@ -132,8 +239,14 @@ struct Content {
 
 /// The content of `step`, with the sentence of System Settings' `settings`
 /// layout where the path to the switch differs (ui-spec 4.1, the Garim
-/// Camera step).
-fn content(step: SetupStep, settings: SettingsLayout) -> Content {
+/// Camera step), on the checking frame the update's sentence while
+/// `replacing`, and on the still-missing screen `still_missing`'s.
+fn content(
+    step: SetupStep,
+    settings: SettingsLayout,
+    replacing: bool,
+    still_missing: StillMissingStep,
+) -> Content {
     use DriverStep as S;
     let by_layout = |newer, sonoma| match settings {
         SettingsLayout::Sonoma => sonoma,
@@ -149,7 +262,11 @@ fn content(step: SetupStep, settings: SettingsLayout) -> Content {
         SetupStep::CameraAccess => screen(ACCESS_TITLE_ID, ACCESS_BODY_ID, Some(ACCESS_BUTTON_ID)),
         SetupStep::Checking => Content {
             title: None,
-            body: CHECKING_ID,
+            body: if replacing {
+                CHECKING_UPDATE_ID
+            } else {
+                CHECKING_ID
+            },
             button: None,
             mask: false,
         },
@@ -164,7 +281,20 @@ fn content(step: SetupStep, settings: SettingsLayout) -> Content {
                 by_layout(SWITCH_ON_BODY_15_ID, SWITCH_ON_BODY_14_ID),
                 Some(OPEN_SETTINGS_ID),
             ),
-            S::RestartGarim => screen(RESTART_GARIM_TITLE_ID, RESTART_GARIM_BODY_ID, Some(QUIT_ID)),
+            S::RestartGarim => screen(
+                RESTART_GARIM_TITLE_ID,
+                RESTART_GARIM_BODY_ID,
+                Some(RESTART_ID),
+            ),
+            S::StillMissing => {
+                let (title, body, button) = still_missing_ids(still_missing, settings);
+                screen(title, body, Some(button))
+            }
+            S::RestartFailed => screen(
+                RESTART_GARIM_TITLE_ID,
+                RESTART_FAILED_BODY_ID,
+                Some(QUIT_ID),
+            ),
             S::RestartMac => screen(RESTART_MAC_TITLE_ID, RESTART_MAC_BODY_ID, None),
             S::MoveToApplications => screen(MOVE_TITLE_ID, MOVE_BODY_ID, Some(QUIT_ID)),
             S::Blocked => screen(BLOCKED_TITLE_ID, BLOCKED_BODY_ID, None),
@@ -175,6 +305,28 @@ fn content(step: SetupStep, settings: SettingsLayout) -> Content {
     }
 }
 
+/// The still-missing screen's headline, sentence and button at `step` in
+/// `settings`' layout. On macOS 14 the screen starts at the second step:
+/// its headline states the fact and its sentence carries both acts.
+fn still_missing_ids(
+    step: StillMissingStep,
+    settings: SettingsLayout,
+) -> (&'static str, &'static str, &'static str) {
+    match (step, settings) {
+        (StillMissingStep::FixFirst, _) => (
+            STILL_MISSING_TITLE_ID,
+            STILL_MISSING_BODY_ID,
+            OPEN_SETTINGS_ID,
+        ),
+        (StillMissingStep::Reopen, SettingsLayout::SequoiaOrLater) => {
+            (REOPEN_TITLE_ID, REOPEN_BODY_ID, QUIT_ID)
+        }
+        (StillMissingStep::Reopen, SettingsLayout::Sonoma) => {
+            (STILL_MISSING_TITLE_ID, REOPEN_BODY_14_ID, QUIT_ID)
+        }
+    }
+}
+
 /// Draws `step` into `ui`, whose whole rect is the block under the top bar
 /// less its side margins: from the top, 24 points down, the progress bar
 /// and the step label when `progress` is given, then the mask (in the
@@ -182,17 +334,22 @@ fn content(step: SetupStep, settings: SettingsLayout) -> Content {
 /// jump between screens), the headline and the sentence
 /// centred as one column, and the step's button, if it has one, the
 /// block's width at its bottom, 16 points up. Where the path in System
-/// Settings differs, the sentence is `settings`'. Never fails.
+/// Settings differs, the sentence is `settings`'. The still-missing screen
+/// shows `still_missing` ([`still_missing_step`]); every other screen
+/// ignores it. On the checking and the finding frames `waiting` gives the
+/// checking sentence and the ring, one gap below the sentence. Never fails.
 pub(crate) fn setup_view(
     ui: &mut Ui,
     step: SetupStep,
     progress: Option<(u8, u8)>,
     settings: SettingsLayout,
+    still_missing: StillMissingStep,
     strings: &Strings,
+    waiting: Waiting,
 ) -> SetupOutput {
     let palette = tokens::palette(ui.ctx().theme());
     let area = ui.max_rect();
-    let content = content(step, settings);
+    let content = content(step, settings, waiting.replacing, still_missing);
     let top = match progress {
         Some(progress) => progress_bar(ui, area, progress, strings, palette) + space::X6,
         None => area.top() + space::X6,
@@ -205,13 +362,17 @@ pub(crate) fn setup_view(
             palette,
         );
     }
-    text_block(
+    let text_bottom = text_block(
         ui,
         (area, top + MASK + space::X6),
         &content,
         strings,
         palette,
     );
+    if let Some(turn) = waiting.ring.filter(|_| waiting_frame(step)) {
+        let centre = pos2(area.center().x, text_bottom + space::X6 + RING / 2.0);
+        ring(ui.painter(), centre, ring_angle(turn), palette);
+    }
     let primary_clicked = content
         .button
         .is_some_and(|id| bottom_button(ui, area, &strings.label(id), palette));
@@ -223,14 +384,14 @@ pub(crate) fn setup_view(
 /// live region, and so is the sentence of the checking frame, which has no
 /// headline: a step that changes by itself (checking to a Garim Camera
 /// screen, or to the camera access step) is announced without moving the
-/// focus.
+/// focus. Returns the bottom of the sentence.
 fn text_block(
     ui: &Ui,
     (area, top): (Rect, f32),
     content: &Content,
     strings: &Strings,
     palette: &Palette,
-) {
+) -> f32 {
     let title = content
         .title
         .map(|id| (id, &tokens::T8_BOLD, palette.fg_neutral, Role::Heading));
@@ -241,6 +402,7 @@ fn text_block(
         Role::Label,
     );
     let mut y = top;
+    let mut last_bottom = top;
     for (index, (id, token, colour, role)) in title.into_iter().chain([body]).enumerate() {
         let text = strings.label(id);
         let galley = layout(ui, &text, token, colour, area.width());
@@ -250,8 +412,45 @@ fn text_block(
             ui.ctx()
                 .accesskit_node_builder(node, |node| node.set_live(Live::Polite));
         }
+        last_bottom = bottom;
         y = bottom + space::X2;
     }
+    last_bottom
+}
+
+/// The waiting frames' ring centred on `centre`: a three-quarter arc
+/// starting `angle` radians clockwise from twelve o'clock, stroked in the
+/// accent colour (`bg-brand-solid`, as the mask above it). An accent mark
+/// beside the sentence that says the status: its contrast with the block
+/// is the recorded exception of its row in `theme::contrast`. No node.
+fn ring(painter: &Painter, centre: Pos2, angle: f32, palette: &Palette) {
+    let radius = (RING - RING_WIDTH) / 2.0;
+    let points = (0..RING_POINTS)
+        .map(|step| {
+            let at = angle + RING_SWEEP * step as f32 / (RING_POINTS - 1) as f32;
+            // Clockwise on screen, where y grows downwards.
+            centre + radius * vec2(at.sin(), -at.cos())
+        })
+        .collect();
+    let stroke = Stroke::new(RING_WIDTH, palette.bg_brand_solid.color32());
+    painter.add(PathShape::line(points, stroke));
+}
+
+/// The points of each ring a pass painted: its open paths stroked
+/// [`RING_WIDTH`] wide in `bg-brand-solid` (the mask's ear loops are
+/// wider).
+#[cfg(test)]
+pub(crate) fn painted_rings(tree: &crate::window::test_support::Tree) -> Vec<Vec<Pos2>> {
+    let brand = tokens::palette(egui::Theme::Light).bg_brand_solid.color32();
+    let mut rings = Vec::new();
+    crate::window::test_support::each_shape(tree, &mut |shape| {
+        let Shape::Path(path) = shape else { return };
+        let stroked = matches!(path.stroke.color, egui::epaint::ColorMode::Solid(c) if c == brand);
+        if !path.closed && stroked && path.stroke.width == RING_WIDTH {
+            rings.push(path.points.clone());
+        }
+    });
+    rings
 }
 
 /// The step's button named `name`, `area`'s width at its bottom, 16
@@ -491,7 +690,34 @@ mod tests {
     fn showing(
         ui: &mut Ui,
         strings: &Strings,
+        shown: (SetupStep, Option<(u8, u8)>, SettingsLayout),
+    ) -> SetupOutput {
+        showing_with(ui, strings, shown, Waiting::default())
+    }
+
+    /// [`showing`] with `waiting`'s sentence and ring.
+    fn showing_with(
+        ui: &mut Ui,
+        strings: &Strings,
+        shown: (SetupStep, Option<(u8, u8)>, SettingsLayout),
+        waiting: Waiting,
+    ) -> SetupOutput {
+        showing_as(ui, strings, shown, first_shown(shown.2), waiting)
+    }
+
+    /// The still-missing screen's step every helper shows unless a test
+    /// names one: what a successor shows before any switch-off was seen.
+    fn first_shown(layout: SettingsLayout) -> StillMissingStep {
+        still_missing_step(layout, false)
+    }
+
+    /// [`showing_with`] with the still-missing screen at `still_missing`.
+    fn showing_as(
+        ui: &mut Ui,
+        strings: &Strings,
         (step, progress, layout): (SetupStep, Option<(u8, u8)>, SettingsLayout),
+        still_missing: StillMissingStep,
+        waiting: Waiting,
     ) -> SetupOutput {
         let full = ui.max_rect();
         let inner = Rect::from_min_max(
@@ -499,9 +725,185 @@ mod tests {
             pos2(full.right() - space::X4, full.bottom()),
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-            setup_view(ui, step, progress, layout, strings)
+            setup_view(ui, step, progress, layout, still_missing, strings, waiting)
         })
         .inner
+    }
+
+    /// The tree of one pass showing `step` without progress, with `waiting`.
+    fn waiting_tree(strings: &Strings, step: SetupStep, waiting: Waiting) -> Tree {
+        frame(&themed(), Vec::new(), |ui| {
+            let shown = (step, None, SettingsLayout::SequoiaOrLater);
+            showing_with(ui, strings, shown, waiting);
+        })
+    }
+
+    /// A ring turned `ms` milliseconds since its frame began.
+    fn ring_at(ms: u64, reduce_motion: bool) -> Ring {
+        Ring {
+            elapsed: Duration::from_millis(ms),
+            reduce_motion,
+        }
+    }
+
+    const FINDING: SetupStep = SetupStep::Driver(DriverStep::Finding);
+
+    /// The checking frame says the update while the driver replaces Garim
+    /// Camera, and the ordinary sentence otherwise; either is the frame's
+    /// polite live region.
+    #[test]
+    fn the_checking_frame_says_the_update_while_replacing() {
+        let strings = english();
+        for (replacing, said, unsaid) in [
+            (false, CHECKING_ID, CHECKING_UPDATE_ID),
+            (true, CHECKING_UPDATE_ID, CHECKING_ID),
+        ] {
+            let waiting = Waiting {
+                replacing,
+                ring: None,
+            };
+            let tree = waiting_tree(&strings, SetupStep::Checking, waiting);
+            let texts = tree.texts();
+            assert!(texts.contains(&strings.label(said)), "{replacing}");
+            assert!(!texts.contains(&strings.label(unsaid)), "{replacing}");
+            let sentence = node(&tree, &strings, said);
+            assert_eq!(sentence.live(), Some(Live::Polite), "{replacing}");
+            assert_eq!(sentence.role(), Role::Label, "{replacing}");
+        }
+        assert_ne!(
+            strings.label(CHECKING_ID),
+            strings.label(CHECKING_UPDATE_ID)
+        );
+    }
+
+    /// The finding frame keeps its headline and sentence whatever
+    /// `replacing` says.
+    #[test]
+    fn the_finding_frame_keeps_its_words() {
+        let strings = english();
+        for replacing in [false, true] {
+            let waiting = Waiting {
+                replacing,
+                ring: Some(ring_at(1_500, false)),
+            };
+            let tree = waiting_tree(&strings, FINDING, waiting);
+            let title = node(&tree, &strings, FINDING_TITLE_ID);
+            assert_eq!(title.role(), Role::Heading, "{replacing}");
+            let body = node(&tree, &strings, FINDING_BODY_ID);
+            assert_eq!(body.role(), Role::Label, "{replacing}");
+            let texts = tree.texts();
+            for id in [CHECKING_ID, CHECKING_UPDATE_ID] {
+                assert!(!texts.contains(&strings.label(id)), "{replacing} {id}");
+            }
+        }
+    }
+
+    /// The centre of the circle through `a`, `b` and `c`.
+    fn circumcentre(a: Pos2, b: Pos2, c: Pos2) -> Pos2 {
+        let d = 2.0 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
+        let sq = |p: Pos2| p.x * p.x + p.y * p.y;
+        let x = (sq(a) * (b.y - c.y) + sq(b) * (c.y - a.y) + sq(c) * (a.y - b.y)) / d;
+        let y = (sq(a) * (c.x - b.x) + sq(b) * (a.x - c.x) + sq(c) * (b.x - a.x)) / d;
+        pos2(x, y)
+    }
+
+    /// The angle of `point` about `centre` in degrees, clockwise on screen
+    /// from twelve o'clock, in 0..360.
+    fn clockwise_degrees(centre: Pos2, point: Pos2) -> f32 {
+        let offset = point - centre;
+        offset.x.atan2(-offset.y).to_degrees().rem_euclid(360.0)
+    }
+
+    /// The painted ring of the checking frame at `ring`: its centre and
+    /// the clockwise angles of its first and last points.
+    fn drawn_ring(ring: Ring) -> (Pos2, f32, f32) {
+        let strings = english();
+        let waiting = Waiting {
+            replacing: false,
+            ring: Some(ring),
+        };
+        let tree = waiting_tree(&strings, SetupStep::Checking, waiting);
+        let rings = painted_rings(&tree);
+        let [points] = &rings[..] else {
+            panic!("one ring: {rings:?}")
+        };
+        let (first, last) = (points[0], points[points.len() - 1]);
+        let centre = circumcentre(first, points[points.len() / 2], last);
+        let start = clockwise_degrees(centre, first);
+        (centre, start, clockwise_degrees(centre, last))
+    }
+
+    /// The ring at 1.1 s and 1.35 s after its frame began: its start angle
+    /// (the pure function's and the painted arc's first point) is
+    /// `expected_at_first` degrees, then `turn` degrees further clockwise.
+    fn assert_turn(reduce_motion: bool, expected_at_first: f32, turn: f32) {
+        let degrees = |ms| ring_angle(ring_at(ms, reduce_motion)).to_degrees();
+        let (first, second) = (degrees(1_100), degrees(1_350));
+        assert!((first - expected_at_first).abs() < 0.01, "{first}");
+        let turned = (second - first).rem_euclid(360.0);
+        assert!((turned - turn).abs() < 0.01, "{turned}");
+        let (_, first, last) = drawn_ring(ring_at(1_100, reduce_motion));
+        assert!((first - expected_at_first).abs() < 1.0, "drawn {first}");
+        // Three quarters, clockwise from the start.
+        let sweep = (last - first).rem_euclid(360.0);
+        assert!((sweep - 270.0).abs() < 1.0, "sweep {sweep}");
+        let (_, second, _) = drawn_ring(ring_at(1_350, reduce_motion));
+        let turned = (second - first).rem_euclid(360.0);
+        assert!((turned - turn).abs() < 1.0, "drawn {turned}");
+    }
+
+    #[test]
+    fn the_ring_turns_a_quarter_in_a_quarter_second() {
+        // 1.1 turns: 36 degrees past twelve.
+        assert_turn(false, 36.0, 90.0);
+    }
+
+    #[test]
+    fn under_reduce_motion_the_ring_turns_an_eighth_in_a_quarter_second() {
+        // 0.55 turns: 198 degrees past twelve.
+        assert_turn(true, 198.0, 45.0);
+    }
+
+    /// Given a ring, the view draws it on checking and on the finding frame
+    /// only: 24 points across, centred, one gap below the sentence, in the
+    /// window, with no node of its own.
+    #[test]
+    fn the_view_draws_a_ring_only_on_the_waiting_and_finding_frames() {
+        let strings = english();
+        let window =
+            Rect::from_min_size(Pos2::ZERO, vec2(size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT));
+        for (step, progress, layout, [_, body, _]) in every_screen() {
+            let mut centre_x = f32::NAN;
+            let tree = frame(&themed(), Vec::new(), |ui| {
+                centre_x = ui.max_rect().center().x;
+                let waiting = Waiting {
+                    replacing: false,
+                    ring: Some(ring_at(1_500, false)),
+                };
+                showing_with(ui, &strings, (step, progress, layout), waiting);
+            });
+            let rings = painted_rings(&tree);
+            let case = format!("{step:?} {progress:?} {layout:?}");
+            if !matches!(step, SetupStep::Checking | FINDING) {
+                assert!(rings.is_empty(), "{case}");
+                continue;
+            }
+            assert_eq!(rings.len(), 1, "{case}");
+            let points = &rings[0];
+            let last = points.len() - 1;
+            let centre = circumcentre(points[0], points[last / 2], points[last]);
+            let outer = centre.distance(points[0]) + RING_WIDTH / 2.0;
+            assert!((outer - 12.0).abs() < 0.25, "{case}: {outer}");
+            assert!((centre.x - centre_x).abs() < 0.5, "{case}: {centre:?}");
+            let drawn = Rect::from_center_size(centre, vec2(2.0 * outer, 2.0 * outer));
+            let sentence = bounds(node(&tree, &strings, body.expect("a sentence")));
+            let gap = drawn.top() - sentence.bottom();
+            assert!((gap - space::X6).abs() < 0.5, "{case}: {gap}");
+            assert!(window.contains_rect(drawn), "{case}: {drawn:?}");
+            for node in &tree.nodes {
+                assert!(!drawn.contains_rect(bounds(node)), "{case}: {node:?}");
+            }
+        }
     }
 
     /// The tree of one pass showing `step` (a Garim Camera screen) in step
@@ -570,6 +972,120 @@ mod tests {
             DriverStep::RestartGarim,
             RESTART_GARIM_TITLE_ID,
             RESTART_GARIM_BODY_ID,
+            Some(RESTART_ID),
+        );
+    }
+
+    const STILL_MISSING: SetupStep = SetupStep::Driver(DriverStep::StillMissing);
+
+    /// The still-missing screen in `layout` at `still_missing` draws
+    /// `title` as its heading, `body` as its sentence and `button` as its
+    /// one focusable control.
+    fn assert_still_missing(
+        layout: SettingsLayout,
+        still_missing: StillMissingStep,
+        [title, body, button]: [&str; 3],
+    ) {
+        let strings = english();
+        let tree = frame(&themed(), Vec::new(), |ui| {
+            let shown = (STILL_MISSING, Some((1, 2)), layout);
+            showing_as(ui, &strings, shown, still_missing, Waiting::default());
+        });
+        let case = format!("{layout:?} {still_missing:?}");
+        let heading = tree.of_role(Role::Heading).expect("a heading");
+        assert_eq!(
+            heading.label(),
+            Some(strings.label(title).as_str()),
+            "{case}"
+        );
+        assert_eq!(heading.live(), Some(Live::Polite), "{case}");
+        assert_eq!(node(&tree, &strings, body).role(), Role::Label, "{case}");
+        let names: Vec<_> = focusable(&tree).iter().filter_map(|n| n.label()).collect();
+        assert_eq!(names, [strings.label(button).as_str()], "{case}");
+        assert_eq!(node(&tree, &strings, button).role(), Role::Button, "{case}");
+    }
+
+    /// Before a switch-off was seen, on macOS 15 and later: the fact, the
+    /// switch, and System Settings' button.
+    #[test]
+    fn still_missing_first_shows_the_fact_the_switch_and_open_settings() {
+        assert_eq!(
+            still_missing_step(SettingsLayout::SequoiaOrLater, false),
+            StillMissingStep::FixFirst
+        );
+        assert_still_missing(
+            SettingsLayout::SequoiaOrLater,
+            StillMissingStep::FixFirst,
+            [
+                STILL_MISSING_TITLE_ID,
+                STILL_MISSING_BODY_ID,
+                OPEN_SETTINGS_ID,
+            ],
+        );
+    }
+
+    /// After a switch-off was seen, on macOS 15 and later: quit and open
+    /// again, a Mac restart if that fails, and the quit button.
+    #[test]
+    fn still_missing_after_a_seen_off_shows_reopen_and_quit() {
+        assert_eq!(
+            still_missing_step(SettingsLayout::SequoiaOrLater, true),
+            StillMissingStep::Reopen
+        );
+        assert_still_missing(
+            SettingsLayout::SequoiaOrLater,
+            StillMissingStep::Reopen,
+            [REOPEN_TITLE_ID, REOPEN_BODY_ID, QUIT_ID],
+        );
+    }
+
+    /// On macOS 14 the switch is never asked for: the screen is the second
+    /// step from the start, under the fact's headline, with one sentence.
+    #[test]
+    fn on_macos_14_the_screen_starts_at_the_second_step() {
+        for seen_off in [false, true] {
+            let step = still_missing_step(SettingsLayout::Sonoma, seen_off);
+            assert_eq!(step, StillMissingStep::Reopen, "{seen_off}");
+        }
+        assert_still_missing(
+            SettingsLayout::Sonoma,
+            StillMissingStep::Reopen,
+            [STILL_MISSING_TITLE_ID, REOPEN_BODY_14_ID, QUIT_ID],
+        );
+        let strings = english();
+        let tree = frame(&themed(), Vec::new(), |ui| {
+            let shown = (STILL_MISSING, Some((1, 2)), SettingsLayout::Sonoma);
+            showing_as(
+                ui,
+                &strings,
+                shown,
+                StillMissingStep::Reopen,
+                Waiting::default(),
+            );
+        });
+        let texts = tree.texts();
+        for id in [REOPEN_TITLE_ID, REOPEN_BODY_ID, STILL_MISSING_BODY_ID] {
+            assert!(!texts.contains(&strings.label(id)), "{id}");
+        }
+    }
+
+    /// The two steps' headlines differ, so the change between them is
+    /// announced by the headline's live region as any screen change is.
+    #[test]
+    fn the_two_steps_have_different_headlines() {
+        let strings = english();
+        assert_ne!(
+            strings.label(STILL_MISSING_TITLE_ID),
+            strings.label(REOPEN_TITLE_ID)
+        );
+    }
+
+    #[test]
+    fn restart_failed_shows_the_restart_headline_its_sentence_and_quit() {
+        assert_screen(
+            DriverStep::RestartFailed,
+            RESTART_GARIM_TITLE_ID,
+            RESTART_FAILED_BODY_ID,
             Some(QUIT_ID),
         );
     }
@@ -890,6 +1406,19 @@ mod tests {
                     DriverStep::RestartGarim,
                     RESTART_GARIM_TITLE_ID,
                     RESTART_GARIM_BODY_ID,
+                    Some(RESTART_ID),
+                ),
+                // As shown before any switch-off was seen ([`first_shown`]).
+                (
+                    DriverStep::StillMissing,
+                    STILL_MISSING_TITLE_ID,
+                    pick(STILL_MISSING_BODY_ID, REOPEN_BODY_14_ID),
+                    Some(pick(OPEN_SETTINGS_ID, QUIT_ID)),
+                ),
+                (
+                    DriverStep::RestartFailed,
+                    RESTART_GARIM_TITLE_ID,
+                    RESTART_FAILED_BODY_ID,
                     Some(QUIT_ID),
                 ),
                 (
@@ -948,39 +1477,104 @@ mod tests {
         for system in [System::Macos, System::Windows, System::Linux] {
             for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
                 let strings = Strings::for_system(locale, system);
-                for (step, progress, layout, [title, body, button]) in every_screen() {
-                    // As the window paints it: the frame, the bar, the block.
-                    let tree = frame(&themed(), Vec::new(), |ui| {
-                        crate::window::app::paint_setup(
-                            ui,
-                            system,
-                            &strings,
-                            (step, progress, layout),
-                        );
-                    });
-                    let case = format!("{locale:?} {system:?} {step:?} {progress:?} {layout:?}");
-                    let bottom = match button {
-                        Some(id) => {
-                            let button = bounds(node(&tree, &strings, id));
-                            assert!(screen.contains_rect(button), "{case}: {button:?}");
-                            assert!(button.top() >= size::TOPBAR, "{case}");
-                            // The label on one row inside the button.
-                            let label = painted_texts(&tree, &strings.label(id));
-                            assert_eq!(label.len(), 1, "{case}");
-                            assert_eq!(label[0].galley.rows.len(), 1, "{case}");
-                            assert!(label[0].galley.size().x <= button.width(), "{case}");
-                            button.top()
-                        }
-                        None => screen.bottom(),
-                    };
-                    for id in [title, body].into_iter().flatten() {
-                        let text = bounds(node(&tree, &strings, id));
-                        assert!(screen.contains_rect(text), "{case} {id}: {text:?}");
-                        assert!(text.top() >= size::TOPBAR, "{case} {id}");
-                        assert!(text.bottom() <= bottom, "{case} {id}");
-                    }
+                for screen in every_screen() {
+                    assert_fits(&strings, screen, first_shown(screen.2));
                 }
             }
+        }
+    }
+
+    /// The second step on macOS 15 and later, which [`every_screen`] does
+    /// not hold, fits as every other screen does.
+    #[test]
+    fn the_second_step_fits_the_window_in_every_locale() {
+        let layout = SettingsLayout::SequoiaOrLater;
+        let ids = [Some(REOPEN_TITLE_ID), Some(REOPEN_BODY_ID), Some(QUIT_ID)];
+        for system in [System::Macos, System::Windows, System::Linux] {
+            for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+                let strings = Strings::for_system(locale, system);
+                let screen = (STILL_MISSING, Some((1, 2)), layout, ids);
+                assert_fits(&strings, screen, StillMissingStep::Reopen);
+            }
+        }
+    }
+
+    /// `screen` painted as the window paints it (the frame, the bar, the
+    /// block), the still-missing screen at `still_missing`: its button, if
+    /// any, inside the window below the bar with its label on one row; its
+    /// headline and sentence inside the window, below the bar and above
+    /// the button; its ring, if any, as [`assert_ring_fits`] says.
+    fn assert_fits(strings: &Strings, screen: Screen, still_missing: StillMissingStep) {
+        let window =
+            Rect::from_min_size(Pos2::ZERO, vec2(size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT));
+        let system = strings.system();
+        let (step, progress, layout, [title, body, button]) = screen;
+        let tree = frame(&themed(), Vec::new(), |ui| {
+            let shown = (step, progress, layout);
+            crate::window::app::paint_setup(
+                ui,
+                system,
+                strings,
+                shown,
+                still_missing,
+                ringing(step),
+            );
+        });
+        let locale = strings.locale();
+        let case =
+            format!("{locale:?} {system:?} {step:?} {progress:?} {layout:?} {still_missing:?}");
+        let bottom = match button {
+            Some(id) => {
+                let button = bounds(node(&tree, strings, id));
+                assert!(window.contains_rect(button), "{case}: {button:?}");
+                assert!(button.top() >= size::TOPBAR, "{case}");
+                // The label on one row inside the button.
+                let label = painted_texts(&tree, &strings.label(id));
+                assert_eq!(label.len(), 1, "{case}");
+                assert_eq!(label[0].galley.rows.len(), 1, "{case}");
+                assert!(label[0].galley.size().x <= button.width(), "{case}");
+                button.top()
+            }
+            None => window.bottom(),
+        };
+        for id in [title, body].into_iter().flatten() {
+            let text = bounds(node(&tree, strings, id));
+            assert!(window.contains_rect(text), "{case} {id}: {text:?}");
+            assert!(text.top() >= size::TOPBAR, "{case} {id}");
+            assert!(text.bottom() <= bottom, "{case} {id}");
+        }
+        assert_ring_fits(&tree, step, bottom, &case);
+    }
+
+    /// What the fit tests give the view: a turning ring on the waiting
+    /// frames, nothing on the others.
+    fn ringing(step: SetupStep) -> Waiting {
+        Waiting {
+            replacing: false,
+            ring: waiting_frame(step).then_some(ring_at(1_500, false)),
+        }
+    }
+
+    /// A waiting frame painted its one ring, stroke included, inside the
+    /// block (below the bar, within the side margins) and above `bottom`;
+    /// any other frame painted none.
+    fn assert_ring_fits(tree: &Tree, step: SetupStep, bottom: f32, case: &str) {
+        let rings = painted_rings(tree);
+        if !waiting_frame(step) {
+            assert!(rings.is_empty(), "{case}");
+            return;
+        }
+        assert_eq!(rings.len(), 1, "{case}");
+        let block = Rect::from_min_max(
+            pos2(space::X4, size::TOPBAR),
+            pos2(size::WINDOW_WIDTH - space::X4, bottom),
+        );
+        let inner = block.shrink(RING_WIDTH / 2.0);
+        for point in &rings[0] {
+            assert!(
+                inner.contains(*point),
+                "{case}: {point:?} outside {block:?}"
+            );
         }
     }
 
@@ -1072,7 +1666,8 @@ mod tests {
                 matches!(path.stroke.color, egui::epaint::ColorMode::Solid(c) if c == brand);
             if path.fill == brand {
                 found.bodies.push(path.visual_bounding_rect());
-            } else if !path.closed && stroked {
+            } else if !path.closed && stroked && path.stroke.width != RING_WIDTH {
+                // The waiting frames' ring is not part of the mask.
                 let width = path.stroke.width;
                 found.loops.push((path.visual_bounding_rect(), width));
             }
@@ -1222,9 +1817,12 @@ mod tests {
                             system,
                             &strings,
                             (step, progress, layout),
+                            first_shown(layout),
+                            ringing(step),
                         );
                     });
                     let case = format!("{locale:?} {system:?} {step:?} {progress:?} {layout:?}");
+                    assert_ring_fits(&tree, step, window.bottom(), &case);
                     let upper = match progress {
                         Some((reached, _)) => {
                             let label = if reached <= 1 { STEP_1_ID } else { STEP_2_ID };

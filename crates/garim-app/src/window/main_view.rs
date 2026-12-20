@@ -14,8 +14,10 @@
 //!   whether a strip is shown.
 //! - The badge is one row; only an application name too long for the
 //!   frame can be cut there, with an ellipsis.
-//! - Text drawn on the picture sits on opaque fills (the badge, the strip),
-//!   so it never depends on what the picture shows.
+//! - Text drawn on the picture sits on a fill that does not depend on what
+//!   the picture shows enough to lose it: the badge is opaque; the strip is
+//!   black at a fixed opacity under white text, which holds its contrast
+//!   over a white picture (the contrast table measures that case).
 //! - The accessibility tree carries formatted strings only: the frame is one
 //!   `Image` node with no name or value of its own, labelled by the badge's
 //!   node and the strip's (for a panel: its title's and body's), as egui
@@ -46,6 +48,7 @@ use crate::theme::fonts;
 use crate::theme::tokens::{self, Palette, TextToken, radius, size, space};
 use crate::view_model::{Action, Picture, STRIP_CLOSE_ID, StateView, Tone, strip_can_close};
 use crate::window::group::{focus_ring, pressed};
+use crate::window::icons::{self, Icon};
 use crate::window::pass::PassOutput;
 
 /// What the user did in the preview block on this pass.
@@ -259,19 +262,49 @@ fn trailing_for(ui: &Ui, view: &StateView, strings: &Strings, palette: &Palette)
         _ if strip_can_close(view.row) || view.guide_strip() => Trailing::Close,
         Some(action @ (Action::TryAgain | Action::ChooseCamera)) => {
             let name = strings.label(action.label_id());
-            let label = button_label(ui, &name, palette);
+            let colours = ButtonColours::on_picture_band(palette);
+            let label = button_label(ui, &name, colours.text);
             Trailing::Button(action, name, label)
         }
         _ => Trailing::Nothing,
     }
 }
 
-/// A solid button's label: one row at its full width, never cut; the text
-/// beside or above it wraps instead (the window's width is fixed).
-fn button_label(ui: &Ui, name: &str, palette: &Palette) -> Arc<Galley> {
+/// The colours of a solid button: they depend on the ground it stands on.
+#[derive(Clone, Copy)]
+struct ButtonColours {
+    fill: Color32,
+    pressed: Color32,
+    text: Color32,
+}
+
+impl ButtonColours {
+    /// On the window's surfaces (the panel): the theme's inverted surface.
+    fn on_surface(palette: &Palette) -> Self {
+        Self {
+            fill: palette.bg_neutral_solid.color32(),
+            pressed: palette.bg_neutral_solid_pressed.color32(),
+            text: palette.fg_neutral_inverted.color32(),
+        }
+    }
+
+    /// On the picture band (the strip): light in both themes.
+    fn on_picture_band(palette: &Palette) -> Self {
+        Self {
+            fill: palette.palette_static_white.color32(),
+            pressed: palette.bg_on_picture_band_pressed.color32(),
+            text: palette.palette_static_black.color32(),
+        }
+    }
+}
+
+/// A solid button's label in `colour`: one row at its full width, never
+/// cut; the text beside or above it wraps instead (the window's width is
+/// fixed).
+fn button_label(ui: &Ui, name: &str, colour: Color32) -> Arc<Galley> {
     let style = Style {
         token: &tokens::T4_BOLD,
-        colour: palette.fg_neutral_inverted.color32(),
+        colour,
         width: f32::INFINITY,
         one_row: false,
         halign: Align::Min,
@@ -294,7 +327,7 @@ fn strip(
 ) -> (Id, MainOutput) {
     let style = Style {
         token: &tokens::T4_REGULAR,
-        colour: palette.fg_neutral.color32(),
+        colour: palette.palette_static_white.color32(),
         width: frame.width() - 2.0 * space::X4 - trailing.width(),
         one_row: false,
         halign: Align::Min,
@@ -312,7 +345,7 @@ fn strip(
         se: r3,
     };
     ui.painter()
-        .rect_filled(rect, corners, palette.bg_layer_floating.color32());
+        .rect_filled(rect, corners, palette.bg_picture_band.color32());
     let pos = rect.min + vec2(space::X4, space::X3 + (inner - text_height) / 2.0);
     let key = ui.scope_id().with("garim-strip");
     let id = text_node(ui, ui.painter(), (key, pos), galley, Role::Label, text);
@@ -364,29 +397,32 @@ fn strip_button(
         _ => "garim-strip-try-again",
     };
     let key = ui.scope_id().with(name_of_key);
-    solid_button(ui, (key, rect), (name, label), palette)
+    let colours = ButtonColours::on_picture_band(palette);
+    solid_button(ui, (key, rect), (name, label), colours, palette)
 }
 
 /// `.btn.solid.s` at `rect` (the strip's 다시 시도; the panel's 카메라
 /// 설정 열기 under its body): a focusable button with the accessible name
-/// `name`, its fill the pressed token while hovered or held (the design
-/// system has no hover rule of its own), its focus ring the controls'. It
-/// never takes the focus by itself. Whether it was pressed ([`pressed`]).
+/// `name`, filled with `colours`' pressed fill while hovered or held (the
+/// design system has no hover rule of its own), its focus ring the
+/// controls'. It never takes the focus by itself. Whether it was pressed
+/// ([`pressed`]).
 fn solid_button(
     ui: &Ui,
     (key, rect): (Id, Rect),
     (name, label): (&str, Arc<Galley>),
+    colours: ButtonColours,
     palette: &Palette,
 ) -> bool {
     let response = ui.interact(rect, key, Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
     let fill = if response.hovered() || response.is_pointer_button_down_on() {
-        palette.bg_neutral_solid_pressed
+        colours.pressed
     } else {
-        palette.bg_neutral_solid
+        colours.fill
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(radius::R2 as u8), fill.color32());
+    painter.rect_filled(rect, CornerRadius::same(radius::R2 as u8), fill);
     painter.galley(
         rect.center() - label.size() / 2.0,
         label,
@@ -399,8 +435,8 @@ fn solid_button(
 }
 
 /// `.iconbtn` at the strip's right end: a focusable button named by
-/// [`STRIP_CLOSE_ID`], its cross painted as two segments as egui paints its
-/// own window close button (`egui/src/containers/window.rs`).
+/// [`STRIP_CLOSE_ID`], its cross Lucide's `x` in an 18-pt box, white on the
+/// picture band in both themes.
 fn close_button(ui: &Ui, strip: Rect, strings: &Strings, palette: &Palette) -> bool {
     let side = size::BUTTON_SMALL;
     let centre = pos2(strip.right() - space::X2 - side / 2.0, strip.center().y);
@@ -415,16 +451,13 @@ fn close_button(ui: &Ui, strip: Rect, strings: &Strings, palette: &Palette) -> b
         let ring = Stroke::new(2.0, palette.stroke_focus_ring.color32());
         painter.rect_stroke(rect, corners, ring, StrokeKind::Inside);
     }
-    let arm = 6.0;
-    let stroke = Stroke::new(1.5, palette.fg_neutral.color32());
-    for (from, to) in [
-        (vec2(-arm, -arm), vec2(arm, arm)),
-        (vec2(arm, -arm), vec2(-arm, arm)),
-    ] {
-        painter.line_segment([centre + from, centre + to], stroke);
-    }
+    let white = palette.palette_static_white.color32();
+    icons::paint(painter, Icon::Close, centre, CROSS_BOX, white);
     response.clicked()
 }
+
+/// The box the strip's cross is drawn in: the bar's icon box.
+const CROSS_BOX: f32 = 18.0;
 
 /// The gap between the panel's title and its body.
 const TEXT_GAP: f32 = space::X1;
@@ -450,7 +483,7 @@ fn panel_button(
     let offered = view.action == Some(Action::OpenCameraSettings) && system == System::Macos;
     offered.then(|| {
         let name = strings.label(Action::OpenCameraSettings.label_id());
-        let label = button_label(ui, &name, palette);
+        let label = button_label(ui, &name, ButtonColours::on_surface(palette).text);
         (name, label)
     })
 }
@@ -496,7 +529,8 @@ fn panel(
         let min = pos2(x - size.x / 2.0, y - TEXT_GAP + ACTION_GAP);
         let key = ui.scope_id().with("garim-panel-open-camera-settings");
         let rect = Rect::from_min_size(min, size);
-        solid_button(ui, (key, rect), (&name, label), palette)
+        let colours = ButtonColours::on_surface(palette);
+        solid_button(ui, (key, rect), (&name, label), colours, palette)
     });
     (ids, pressed)
 }
@@ -552,7 +586,9 @@ mod tests {
             chosen_camera_not_found: false,
             camera_outdated: false,
             mask_note: None,
+            background_note: None,
             guide: false,
+            own_note: None,
         }
     }
 
@@ -1137,6 +1173,11 @@ mod tests {
     /// The strip's fill: the one rectangle rounded at its bottom corners
     /// only, which is how the strip is painted. `None` without a strip.
     fn strip_fill(tree: &Tree) -> Option<Rect> {
+        strip_shape(tree).map(|shape| shape.rect)
+    }
+
+    /// The shape [`strip_fill`] finds, with its colour.
+    fn strip_shape(tree: &Tree) -> Option<RectShape> {
         let r3 = radius::R3 as u8;
         let strip = CornerRadius {
             nw: 0,
@@ -1149,11 +1190,200 @@ mod tests {
             if let Shape::Rect(rect) = shape
                 && rect.corner_radius == strip
             {
-                found.push(rect.rect);
+                found.push(rect.clone());
             }
         });
         assert!(found.len() <= 1, "{} strip fills", found.len());
-        found.first().copied()
+        found.into_iter().next()
+    }
+
+    /// A context as [`themed`] builds it, drawing in the dark theme: both
+    /// styles are installed as the window installs them, and the theme is
+    /// set before the first pass.
+    fn dark() -> egui::Context {
+        let ctx = themed();
+        ctx.set_theme(egui::Theme::Dark);
+        ctx
+    }
+
+    /// Each theme with a context that draws in it.
+    fn both_themes() -> [(egui::Theme, egui::Context); 2] {
+        [(egui::Theme::Light, themed()), (egui::Theme::Dark, dark())]
+    }
+
+    /// The colours of the one galley that reads `text`, one per section.
+    fn text_colours(tree: &Tree, text: &str, case: &str) -> Vec<Color32> {
+        let galley = one_galley(tree, text, case);
+        galley.job.sections.iter().map(|s| s.format.color).collect()
+    }
+
+    #[test]
+    fn the_strip_is_the_picture_band_in_both_themes() {
+        let strings = english();
+        let shown = pass(&other_feeder(), None, true);
+        for (theme, ctx) in both_themes() {
+            assert_eq!(ctx.theme(), theme);
+            let (tree, _) = draw(&ctx, Vec::new(), &shown, &strings);
+            let fill = strip_shape(&tree).expect("no strip").fill;
+            let band = tokens::palette(theme).bg_picture_band.color32();
+            assert_eq!(fill, band, "{theme:?}");
+            assert_eq!(fill.a(), 204, "{theme:?}");
+        }
+    }
+
+    #[test]
+    fn the_strip_sentence_and_cross_are_white_in_both_themes() {
+        let strings = english();
+        let view = other_feeder();
+        let sentence = strings.text(view.strip().expect("a strip"));
+        let shown = pass(&view, None, true);
+        for (theme, ctx) in both_themes() {
+            let white = tokens::palette(theme).palette_static_white.color32();
+            let (tree, _) = draw(&ctx, Vec::new(), &shown, &strings);
+            let case = format!("{theme:?}");
+            let colours = text_colours(&tree, &sentence, &case);
+            assert!(!colours.is_empty(), "{case}");
+            assert!(colours.iter().all(|c| *c == white), "{case}: {colours:?}");
+            // Opaque, as the icon's round ends need.
+            assert_eq!(white.a(), 255, "{case}");
+            let close = tree.named(&strings.label(STRIP_CLOSE_ID)).expect("a cross");
+            let centre = bounds(close).center();
+            assert!(
+                icons::is_painted(&tree, Icon::Close, centre, 18.0, white),
+                "{case}"
+            );
+        }
+    }
+
+    /// The fill of the solid button painted at `rect`.
+    fn button_fill(tree: &Tree, rect: Rect, case: &str) -> Color32 {
+        let mut found = Vec::new();
+        each_shape(tree, &mut |shape| {
+            if let Shape::Rect(shape) = shape
+                && shape.rect == rect
+                && shape.corner_radius == CornerRadius::same(radius::R2 as u8)
+                && shape.fill != Color32::TRANSPARENT
+            {
+                found.push(shape.fill);
+            }
+        });
+        let [fill] = found[..] else {
+            panic!("{case}: {} button fills", found.len());
+        };
+        fill
+    }
+
+    #[test]
+    fn the_strip_button_is_light_in_both_themes_and_darker_while_hovered_or_held() {
+        let strings = english();
+        let name = try_again_label(&strings);
+        let [cannot_open, ..] = try_again_views();
+        let shown = pass(&cannot_open, None, true);
+        let press = |at| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (theme, ctx) in both_themes() {
+            let palette = tokens::palette(theme);
+            let case = format!("{theme:?}");
+            let (tree, _) = draw(&ctx, Vec::new(), &shown, &strings);
+            let rect = try_again_bounds(&tree, &strings, &case);
+            let white = palette.palette_static_white.color32();
+            assert_eq!(button_fill(&tree, rect, &case), white, "{case}");
+            let black = palette.palette_static_black.color32();
+            assert_eq!(text_colours(&tree, &name, &case), [black], "{case}");
+            let at = rect.center();
+            draw(&ctx, vec![egui::Event::PointerMoved(at)], &shown, &strings);
+            let (tree, _) = draw(&ctx, vec![press(at)], &shown, &strings);
+            let held = palette.bg_on_picture_band_pressed.color32();
+            assert_eq!(button_fill(&tree, rect, &case), held, "{case}");
+        }
+        // A touch-style press: no pointer move comes before it.
+        for (theme, ctx) in both_themes() {
+            let case = format!("{theme:?}, touch");
+            let (tree, _) = draw(&ctx, Vec::new(), &shown, &strings);
+            let rect = try_again_bounds(&tree, &strings, &case);
+            let (tree, _) = draw(&ctx, vec![press(rect.center())], &shown, &strings);
+            let held = tokens::palette(theme).bg_on_picture_band_pressed.color32();
+            assert_eq!(button_fill(&tree, rect, &case), held, "{case}");
+        }
+    }
+
+    /// The rectangles stroked in `theme`'s focus-ring colour.
+    fn focus_rings(tree: &Tree, theme: egui::Theme) -> Vec<RectShape> {
+        let ring = tokens::palette(theme).stroke_focus_ring.color32();
+        let mut found = Vec::new();
+        each_shape(tree, &mut |shape| {
+            if let Shape::Rect(rect) = shape
+                && rect.stroke.width > 0.0
+                && rect.stroke.color == ring
+            {
+                found.push(rect.clone());
+            }
+        });
+        found
+    }
+
+    #[test]
+    fn the_strip_buttons_focus_ring_is_the_controls_ring_in_both_themes() {
+        let strings = english();
+        let [cannot_open, ..] = try_again_views();
+        let shown = pass(&cannot_open, None, true);
+        for (theme, ctx) in both_themes() {
+            let case = format!("{theme:?}");
+            draw(&ctx, Vec::new(), &shown, &strings);
+            let (tree, _) = draw(&ctx, key(Key::Tab), &shown, &strings);
+            let focused = tree.focus.as_ref().and_then(|node| node.label());
+            assert_eq!(focused, Some(try_again_label(&strings).as_str()), "{case}");
+            let (tree, _) = draw(&ctx, Vec::new(), &shown, &strings);
+            let button = try_again_bounds(&tree, &strings, &case);
+            let rings = focus_rings(&tree, theme);
+            let [ring] = &rings[..] else {
+                panic!("{case}: {} rings", rings.len());
+            };
+            assert_eq!(ring.rect, button.expand(2.0), "{case}");
+            assert_eq!(ring.stroke_kind, StrokeKind::Outside, "{case}");
+        }
+    }
+
+    #[test]
+    fn the_close_marks_focus_ring_is_the_controls_ring_inside_it_in_both_themes() {
+        let strings = english();
+        let shown = pass(&other_feeder(), None, true);
+        let close = strings.label(STRIP_CLOSE_ID);
+        for (theme, ctx) in both_themes() {
+            let case = format!("{theme:?}");
+            draw(&ctx, Vec::new(), &shown, &strings);
+            let (tree, _) = draw(&ctx, key(Key::Tab), &shown, &strings);
+            let focused = tree.focus.as_ref().and_then(|node| node.label());
+            assert_eq!(focused, Some(close.as_str()), "{case}");
+            let (tree, _) = draw(&ctx, Vec::new(), &shown, &strings);
+            let button = bounds(tree.named(&close).expect("no close"));
+            let rings = focus_rings(&tree, theme);
+            let [ring] = &rings[..] else {
+                panic!("{case}: {} rings", rings.len());
+            };
+            assert_eq!(ring.rect, button, "{case}");
+            assert_eq!(ring.stroke_kind, StrokeKind::Inside, "{case}");
+        }
+    }
+
+    #[test]
+    fn the_panel_button_keeps_the_themes_solid_colours() {
+        let (strings, shown) = macos_panel(Locale::En);
+        let name = settings_label(&strings);
+        for (theme, ctx) in both_themes() {
+            let palette = tokens::palette(theme);
+            let case = format!("{theme:?}");
+            let (tree, _) = draw(&ctx, Vec::new(), &shown, &strings);
+            let (_, node) = settings_node(&tree, &strings).expect("no button");
+            let fill = button_fill(&tree, bounds(node), &case);
+            assert_eq!(fill, palette.bg_neutral_solid.color32(), "{case}");
+            let text = palette.fg_neutral_inverted.color32();
+            assert_eq!(text_colours(&tree, &name, &case), [text], "{case}");
+        }
     }
 
     // 다시 시도.
@@ -1170,10 +1400,11 @@ mod tests {
         }
     }
 
-    /// The five views that offer 다시 시도: the camera that could not be
-    /// opened, no camera listed, the cover that did not start, stopped, and
-    /// the last bare frame sent, each after a failed start.
-    fn try_again_views() -> [StateView; 5] {
+    /// The six views that offer 다시 시도: the camera that could not be
+    /// opened, no camera listed, the cover that did not start, stopped, the
+    /// last bare frame sent, and the last frame sent with covering off, each
+    /// after a failed start.
+    fn try_again_views() -> [StateView; 6] {
         let as_is = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
         let views = [
             window_view(&failed(Some(StartFailure::CameraUnavailable))),
@@ -1184,6 +1415,10 @@ mod tests {
                 published: Some(as_is),
                 ..failed(None)
             }),
+            window_view(&Facts {
+                published: Some(PolicyOutput::NotCovering),
+                ..failed(None)
+            }),
         ];
         let rows = views.each_ref().map(|view| view.row);
         let expected = [
@@ -1192,6 +1427,7 @@ mod tests {
             Row::CoverNotStarted,
             Row::Stopped,
             Row::BareFaceLastSent,
+            Row::NotCoveringLastSent,
         ];
         assert_eq!(rows, expected);
         for view in &views {
@@ -1306,7 +1542,7 @@ mod tests {
         }
     }
 
-    /// The five strips with the button, in the pseudo-locale (the longest
+    /// The six strips with the button, in the pseudo-locale (the longest
     /// label) worded for each system: the sentence and the label are whole,
     /// the label on one row, both inside the strip, apart by `space::X2`.
     #[test]
@@ -1350,7 +1586,7 @@ mod tests {
                     tallest = Some((fill, badge, case));
                 }
             }
-            let (fill, badge, case) = tallest.expect("five strips");
+            let (fill, badge, case) = tallest.expect("six strips");
             // More than one row, so the button made the text wrap here.
             assert!(
                 fill.height() > size::BUTTON_SMALL + 2.0 * space::X3,
@@ -1398,11 +1634,14 @@ mod tests {
     #[test]
     fn the_bare_face_strip_with_the_button_still_has_no_close() {
         let strings = english();
-        let [.., bare] = try_again_views();
-        assert!(bare.bare_output_warning().is_some());
-        let tree = shown(&bare, &strings);
-        assert!(try_again_node(&tree, &strings).is_some(), "no button");
-        assert!(tree.named(&strings.label(STRIP_CLOSE_ID)).is_none());
+        let [.., bare, not_covering] = try_again_views();
+        for view in [bare, not_covering] {
+            assert!(view.bare_output_warning().is_some(), "{:?}", view.row);
+            let tree = shown(&view, &strings);
+            assert!(try_again_node(&tree, &strings).is_some(), "{:?}", view.row);
+            let close = tree.named(&strings.label(STRIP_CLOSE_ID));
+            assert!(close.is_none(), "{:?}", view.row);
+        }
     }
 
     #[test]

@@ -11,9 +11,10 @@ use garim_core::CoverStyle;
 pub struct RenderSettings {
     /// How each face region is covered (가리는 방식).
     pub style: CoverStyle,
-    /// The cover colour, used by every fill, by the whole-frame cover and
-    /// as the dental mask's base colour ([`MASK_WHITE`] draws its own
-    /// off-white).
+    /// The cover colour, used by every region fill, by the background
+    /// effect's backdrop when it has no picture, and as the dental mask's
+    /// base colour ([`MASK_WHITE`] draws its own off-white). The
+    /// whole-frame cover does not use it: it is black.
     pub colour: Bgr,
     /// The block size of [`CoverStyle::Mosaic`].
     pub mosaic: MosaicSize,
@@ -37,11 +38,75 @@ pub struct RenderSettings {
     /// [`crate::FrameCover::set_settings`] keeps nothing for standing until
     /// a new cover is built.
     pub mask_hold: bool,
+    /// 배경 (ADR-0028): what is drawn behind the person before any cover.
+    /// The buffers an effect needs are made only by
+    /// [`crate::FrameCover::new`]; a cover built with
+    /// [`BackgroundEffect::None`] and given another effect with
+    /// [`crate::FrameCover::set_settings`] refuses every frame (stage
+    /// `Render`, `Retry`: the neutral frame) until a new cover is built,
+    /// so it never draws the camera picture the user chose to hide.
+    pub background: BackgroundEffect,
+    /// Which bundled background picture is asked for, as a number the
+    /// application assigns. `None`: the picture the cover was built with,
+    /// whichever it is. The cover does not read it: it is part of the
+    /// settings so that asking for another picture is a change of settings,
+    /// which the loop answers by building a cover with that picture.
+    pub picture: Option<std::num::NonZeroU8>,
+    /// The mask's shape. Read by the trust test of the frame planned under
+    /// these settings and by the cover that draws that frame
+    /// ([`crate::FrameCover::with_own_mask`]), so the two use one shape.
+    pub mask_kind: MaskKind,
+}
+
+/// Which mask shape the health-mask style draws and its trust test reads
+/// (ADR-0025, amendment of 2026-12-13). [`crate::MaskShape::of`] is the one
+/// place a kind becomes a shape.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum MaskKind {
+    /// The dental health mask ([`crate::MaskShape::dental`]); the default.
+    #[default]
+    Dental,
+    /// The three-panel folded mask ([`crate::MaskShape::three_panel`]).
+    ThreePanel,
+}
+
+/// 배경: 그대로, 흐림 or 이미지 (ADR-0028). With an effect, the camera
+/// picture is composited under the frame's person matte
+/// ([`garim_core::CoverInput::matte`]) over the background before the face
+/// covers are drawn, and a face's blur samples that composite. With no
+/// usable matte, 흐림 draws the whole frame strongly blurred with the covers
+/// over it, and 이미지 draws the picture alone, with no camera pixel and no
+/// cover (ADR-0028, item 4).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BackgroundEffect {
+    /// 그대로: no effect; the default.
+    #[default]
+    None,
+    /// 흐림: the camera picture strongly blurred behind the person.
+    Blur,
+    /// 이미지: the whole-frame picture ([`crate::CoverArtwork::whole_frame`])
+    /// behind the person; the mask colour when there is none.
+    Picture,
+}
+
+/// One pick of the user's own picture: a number the application assigns,
+/// never reused within a process, so that a new pick is a change of
+/// settings (the loop then builds a cover that holds the new picture), as
+/// [`RenderSettings::picture`] is for the background.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OwnPick(pub std::num::NonZeroU32);
+
+impl OwnPick {
+    /// The pick the user's stored choice names: "my picture", whichever is
+    /// held. The application numbers the picks it installs from 2 on, so
+    /// this differs from every one of them.
+    pub const STORED: OwnPick = OwnPick(std::num::NonZeroU32::MIN);
 }
 
 /// The six emoji of 이모지, in the order of [`crate::CoverArtwork::emoji`]:
 /// Noto Emoji's `emoji_u1f600`, `1f602`, `1f60e`, `1f431`, `1f436` and
-/// `1f43c` (ADR-0015).
+/// `1f43c` (ADR-0015); and the user's own picture in their place
+/// ([`crate::CoverArtwork::own`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum EmojiChoice {
     /// 😀, U+1F600; the default.
@@ -57,18 +122,23 @@ pub enum EmojiChoice {
     Dog,
     /// 🐼, U+1F43C.
     Panda,
+    /// The user's own picture ([`crate::CoverArtwork::own`]); a face is
+    /// blurred over its region while the cover holds none.
+    Own(OwnPick),
 }
 
 impl EmojiChoice {
-    /// The index of this emoji in [`crate::CoverArtwork::emoji`].
-    pub(crate) const fn index(self) -> usize {
+    /// The index of this emoji in [`crate::CoverArtwork::emoji`]; `None`
+    /// for [`EmojiChoice::Own`], which is not in that array.
+    pub(crate) const fn index(self) -> Option<usize> {
         match self {
-            EmojiChoice::Grinning => 0,
-            EmojiChoice::Joy => 1,
-            EmojiChoice::Sunglasses => 2,
-            EmojiChoice::Cat => 3,
-            EmojiChoice::Dog => 4,
-            EmojiChoice::Panda => 5,
+            EmojiChoice::Grinning => Some(0),
+            EmojiChoice::Joy => Some(1),
+            EmojiChoice::Sunglasses => Some(2),
+            EmojiChoice::Cat => Some(3),
+            EmojiChoice::Dog => Some(4),
+            EmojiChoice::Panda => Some(5),
+            EmojiChoice::Own(_) => None,
         }
     }
 }
@@ -131,5 +201,44 @@ impl MosaicSize {
             MosaicSize::Medium => 8,
             MosaicSize::Coarse => 5,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_mask_kind_is_dental() {
+        assert_eq!(MaskKind::default(), MaskKind::Dental);
+    }
+
+    fn with_emoji(emoji: EmojiChoice) -> RenderSettings {
+        RenderSettings {
+            style: CoverStyle::Emoji,
+            colour: MASK_WHITE,
+            mosaic: MosaicSize::Medium,
+            emoji,
+            keep_covered: false,
+            mask_hold: false,
+            background: BackgroundEffect::None,
+            picture: None,
+            mask_kind: MaskKind::Dental,
+        }
+    }
+
+    #[test]
+    fn another_pick_is_another_setting() {
+        let pick = |n| EmojiChoice::Own(OwnPick(std::num::NonZeroU32::new(n).unwrap()));
+        assert_ne!(with_emoji(pick(2)), with_emoji(pick(3)));
+        assert_eq!(with_emoji(pick(2)), with_emoji(pick(2)));
+        assert_eq!(OwnPick::STORED.0.get(), 1);
+    }
+
+    #[test]
+    fn the_emoji_array_is_not_indexed_for_own() {
+        assert_eq!(EmojiChoice::Own(OwnPick::STORED).index(), None);
+        assert_eq!(EmojiChoice::Grinning.index(), Some(0));
+        assert_eq!(EmojiChoice::Panda.index(), Some(5));
     }
 }

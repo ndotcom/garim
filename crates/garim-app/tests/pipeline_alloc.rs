@@ -19,9 +19,9 @@ mod support;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use garim_app::pipeline::Preview;
+use garim_app::pipeline::{BackgroundState, Preview};
 use garim_core::{CaptureErrorKind, CoverStyle, RegionDraw, Slot, StageError};
-use garim_render::{FrameCover, RenderSettings};
+use garim_render::{BackgroundEffect, FrameCover, RenderSettings};
 use support::*;
 
 thread_local! {
@@ -360,7 +360,7 @@ fn the_cover_factory_allocates_no_mask_drawing_with_the_hold_off() {
         ..render(COLOUR)
     };
     let other_hold = RenderSettings {
-        style: CoverStyle::WholeFace,
+        style: CoverStyle::Mosaic,
         mask_hold: true,
         ..render(COLOUR)
     };
@@ -451,4 +451,278 @@ fn the_loop_allocates_nothing_per_frame_with_the_preview_wanted() {
         assert!(harness.take_preview().is_some(), "frame {n} not copied");
     }
     assert_no_allocation_between_readings(&harness);
+}
+
+/// [`Setup::default`] with the background effect `background`.
+fn with_background(background: BackgroundEffect) -> Setup {
+    let mut setup = Setup {
+        counter: Some(thread_allocations),
+        ..Setup::default()
+    };
+    setup.settings.render.background = background;
+    setup
+}
+
+/// With the effect on and the segmenter answering, nothing is allocated
+/// per frame on the inference, output or matte thread. Each frame waits
+/// until the matte thread entered its run (the first input is only built),
+/// so every counted frame was run.
+#[test]
+fn the_loop_allocates_nothing_per_frame_with_the_background_on() {
+    let mut harness = with_background(BackgroundEffect::Blur).start();
+    harness.next();
+    for n in 1..=LAST {
+        harness.deliver(n, 100 * u64::from(n));
+        if n >= 2 {
+            harness.segmenter.wait_frame(n);
+        }
+        harness.next();
+        if n == 1 {
+            // The build takes the waiting input unrun: frame 2 after it.
+            harness.segmenter.wait_built(1);
+        }
+    }
+    assert_no_allocation_between_readings(&harness);
+    let matte = harness.segmenter.reading(LAST) - harness.segmenter.reading(WARM);
+    assert_eq!(matte, 0, "allocations on the matte thread");
+}
+
+/// The segmenter fails `Retry` on frames 8 and 12, inside the counted
+/// window, and answers every other frame: the stage stays open and reads
+/// "running" on every counted frame (no status change, so no log line),
+/// and nothing is allocated per frame on the inference, output or matte
+/// thread.
+///
+/// A failure unread holds the next input back, and the input waiting when
+/// it was written is discarded, so after a failing frame the test does not
+/// wait for the next frames' runs: it waits again only once the
+/// segmenter's call count shows a run after the failure (the failure was
+/// read). The window ends at the first frame from `LAST` on whose run it
+/// waited after the second failure was read.
+#[test]
+fn the_loop_allocates_nothing_per_frame_while_the_segmenter_fails_and_recovers() {
+    let failing = |n: u32| n == 8 || n == 12;
+    let mut harness = Setup {
+        segment: script(move |n| {
+            if failing(n) {
+                SegmentStep::Fail(SEGMENT_RETRY)
+            } else {
+                SegmentStep::Probabilities(1.0)
+            }
+        }),
+        ..with_background(BackgroundEffect::Blur)
+    }
+    .start();
+    harness.next();
+    // The calls when a failing run was entered, until a later run is.
+    let mut unread: Option<u64> = None;
+    let mut last = None;
+    for n in 1..48 {
+        harness.deliver(n, 100 * u64::from(n));
+        let waits = n >= 2 && unread.is_none();
+        assert!(
+            !failing(n) || waits,
+            "frame {n}: the failure before is unread"
+        );
+        if waits {
+            harness.segmenter.wait_frame(n);
+        }
+        harness.next();
+        if n == 1 {
+            // The build takes the waiting input unrun: frame 2 after it.
+            harness.segmenter.wait_built(1);
+        }
+        let calls = harness.segmenter.calls();
+        if failing(n) {
+            unread = Some(calls);
+        } else if unread.is_some_and(|at| calls > at) {
+            unread = None;
+        }
+        if n >= WARM {
+            let status = harness.status_now();
+            assert_eq!(status.background, BackgroundState::Running, "{n}");
+            assert!(!status.background_waiting, "{n}");
+        }
+        // From `LAST` on, past frame 12: a wait means its failure was read.
+        if n >= LAST && waits {
+            last = Some(n);
+            break;
+        }
+    }
+    let last = last.expect("the second failure was never read");
+    assert_eq!(harness.segmenter.builds(), 1);
+    assert_no_allocation_up_to(&harness, last);
+    let matte = harness.segmenter.reading(last) - harness.segmenter.reading(WARM);
+    assert_eq!(matte, 0, "allocations on the matte thread");
+}
+
+/// The picture background with a segmenter that stops answering at frame
+/// 2: frames 100 ms apart, so the counted window crosses the bound from
+/// starting into not answering. The matte thread is blocked; the inference
+/// and output threads allocate nothing.
+#[test]
+fn the_loop_allocates_nothing_per_frame_with_the_background_on_and_no_matte() {
+    let mut harness = Setup {
+        segment: script(|n| {
+            if n >= 2 {
+                SegmentStep::Hold
+            } else {
+                SegmentStep::Probabilities(1.0)
+            }
+        }),
+        ..with_background(BackgroundEffect::Picture)
+    }
+    .start();
+    harness.next();
+    for n in 1..=LAST {
+        harness.send(n, 100 * u64::from(n));
+        if n == 1 {
+            // The build takes the waiting input unrun: frame 2 after it.
+            harness.segmenter.wait_built(1);
+        }
+        if n == 2 {
+            harness.segmenter.wait_held(1);
+        }
+    }
+    assert_eq!(
+        harness.status_now().background,
+        BackgroundState::NotAnswering
+    );
+    assert_no_allocation_between_readings(&harness);
+}
+
+/// A segmenter that cannot be built: the stage is closed, and the
+/// inference and output threads allocate nothing per frame.
+#[test]
+fn the_loop_allocates_nothing_per_frame_while_the_segmenter_is_unavailable() {
+    let mut harness = Setup {
+        segmenter_builds: script(|_| SegmentBuild::Fail(SEGMENT_FATAL)),
+        ..with_background(BackgroundEffect::Blur)
+    }
+    .start();
+    harness.next();
+    for n in 1..=LAST {
+        harness.send(n, 100 * u64::from(n));
+    }
+    // The matte thread's report of the failed build is read only at a
+    // frame, and nothing orders it before frame `LAST`: more frames, past
+    // the counted ones, until it was read.
+    let mut n = LAST;
+    while harness.status_now().background != BackgroundState::CannotRun {
+        n += 1;
+        assert!(n <= LAST + 200, "the background never read cannot run");
+        harness.send(n, 100 * u64::from(n));
+    }
+    assert_no_allocation_between_readings(&harness);
+}
+
+/// The switch itself allocates nothing: on the matte thread the slot's
+/// first take, the drop of the landscape segmenter and the smoothing's
+/// reset; on the inference and
+/// output threads the ask (at the switch-on, frame `ON`) and the move to
+/// multiclass. The effect is switched on after the warm-up; the
+/// preparation is held until the landscape model has run. The inference
+/// thread's window runs from frame `WARM` (the effect still off) to two
+/// frames after the first one composed with a multiclass matte; the output
+/// thread's from the frame after the switch-on (the effect's first frame
+/// allocates on that thread, which is not the switch's and not measured
+/// here); the matte thread's from its first run after the build. (Here
+/// and not in the library's tests: those have no counting allocator, and
+/// the library denies `unsafe`.) This does not pin `PreparedSlot::new`'s
+/// lock-once: the worker's put, on its own thread, always locks the slot
+/// before the matte thread's first take, so the take finds the mutex made
+/// either way.
+#[test]
+fn the_slot_allocates_nothing_at_its_first_take() {
+    const ON: u32 = WARM + 3;
+    let mut harness = with_background(BackgroundEffect::None)
+        .preparation(script(|_| PrepareStep::Hold))
+        .start();
+    harness.next();
+    let run = |harness: &mut Harness, n: u32| {
+        harness.deliver(n, 100 * u64::from(n));
+        if n > ON {
+            harness.segmenter.wait_frame(n);
+        }
+        harness.next();
+        harness.wait_status(|status| status.sent == u64::from(n) + 1)
+    };
+    let mut n = 1;
+    loop {
+        if n == ON {
+            let on = with_background(BackgroundEffect::Blur).settings;
+            harness.pipeline().set_settings(on);
+        }
+        let status = run(&mut harness, n);
+        if n == ON {
+            harness.preparation.wait_held(1);
+            // The build takes the waiting input unrun: frame ON + 1 after it.
+            harness.segmenter.wait_built(1);
+        } else if n == ON + 3 {
+            harness.preparation.release();
+        }
+        if status.timing.matte_frames[1] > 0 {
+            break;
+        }
+        n += 1;
+        assert!(n < 40, "never switched");
+    }
+    let last = n + 2;
+    for n in n + 1..=last {
+        run(&mut harness, n);
+    }
+    let between = |probe: &Probe, from: u32| probe.reading(last) - probe.reading(from);
+    assert_eq!(
+        (
+            between(&harness.detector, WARM),
+            between(&harness.cover, ON + 1),
+            between(&harness.segmenter, ON + 1)
+        ),
+        (0, 0, 0),
+        "allocations (inference, output, matte) through the ask and the switch"
+    );
+}
+
+/// After a switch to the multiclass model (a scripted preparation, ready at
+/// once), nothing is allocated per frame on the inference, output or matte
+/// thread. The window starts at the frame after the first one composed
+/// with a multiclass matte, so the switch frame (its take, the smoothing's
+/// reset) is outside it; each frame waits for its own run.
+#[test]
+fn a_switch_allocates_nothing_in_the_steady_state_after_it() {
+    let mut harness = with_background(BackgroundEffect::Blur)
+        .preparation(script(|_| PrepareStep::Ready))
+        .start();
+    harness.next();
+    let run = |harness: &mut Harness, n: u32| {
+        harness.deliver(n, 100 * u64::from(n));
+        if n >= 2 {
+            harness.segmenter.wait_frame(n);
+        }
+        harness.next();
+        if n == 1 {
+            // The build takes the waiting input unrun: frame 2 after it.
+            harness.segmenter.wait_built(1);
+        }
+        harness.wait_status(|status| status.sent == u64::from(n) + 1)
+    };
+    let mut n = 1;
+    while run(&mut harness, n).timing.matte_frames[1] == 0 {
+        n += 1;
+        assert!(n < 30, "never switched");
+    }
+    let (from, last) = (n + 1, n + 12);
+    for n in from..=last {
+        run(&mut harness, n);
+    }
+    let between = |probe: &Probe| probe.reading(last) - probe.reading(from);
+    assert_eq!(
+        (
+            between(&harness.detector),
+            between(&harness.cover),
+            between(&harness.segmenter)
+        ),
+        (0, 0, 0),
+        "allocations (inference, output, matte) from frame {from}"
+    );
 }

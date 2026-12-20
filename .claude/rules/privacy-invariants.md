@@ -5,15 +5,47 @@ that weakens one needs an ADR and explicit user approval.
 
 ## Cover policy (ADR-0004)
 - One state machine (`garim-core`) with states `Covered`, `Holding`,
-  `FaceNotFound`, `NoPerson`, `Neutral`.
-- `Covered`: every detected face is covered. Under the health-mask
+  `FaceNotFound`, `NoPerson`, `NotCovering`, `Neutral`.
+- `Covered`: every detected face is covered, except, under every style,
+  a candidate at the first detection of a track that is not confirmed,
+  in a frame that holds a detected face confirmed by that frame: it gets
+  no region in that frame. (The policy keeps the ids of the tracks it
+  has taken a detection from: at most 32; an id goes when the tracker no
+  longer reports it, with the capture generation, and when the policy is
+  made anew. A detection inside a neutral window, or on the first frame
+  after the policy was made anew or a new capture generation began, is
+  never a first one.) (The candidate rule; ADR-0004's amendment of
+  2026-12-20, approved that day.) Under the health-mask
   style (ADR-0004's amendment of 2026-12-05, approved that day) a found
-  face is covered by its mask (nose and mouth, and the chin down to the
+  face (except as the candidate rule says) is covered by its mask (nose and mouth, and the chin down to the
   mask's lower edge, which may leave the chin's lower end uncovered; the
   eyes are left uncovered, though the mask's upper edge can cover the
   inner corners of the eyes, more often at a raised chin), or by a blur
   over its region, or the
-  picture stands on a frame in which it was masked or blurred. One limit
+  picture stands on a frame in which it was masked or blurred. Under
+  the second mask shape, pixels inside the mask's outline can be left
+  partly or wholly uncovered at a few poses, measured at the poses of a
+  sweep at 1280 × 720 with the test camera (the head model's origin
+  from 9 to 16 cm from the camera in steps of 0.5 cm, frontal, and
+  turned 10 and 20 degrees either way at 10 cm; at 10 cm the eyes are
+  about 6.5 cm from the camera and about 570 px apart: a face that
+  fills far more than the frame):
+  at 10 cm up to 81 pixels are partly covered, of them 35 not covered
+  at all, as two slivers where the mask's side edge meets its upper
+  panel; at 10.5 cm four pixels are partly covered and none is bare; at
+  the sweep's other poses none (pitch and roll at close range, other
+  resolutions and a real face at that distance were not measured); and
+  at one pose of a lowered, folded head one pixel is partly covered
+  (the fold of ADR-0025's limit 1 at this seat: seven pixels at the
+  fold pose before, accepted on 2026-12-13). On small faces (about 23
+  to 36 px between the eyes) the lower lip's lower points can lie below
+  the mask's edge.
+  (ADR-0025's amendment of 2026-12-18; the maintainer, that day: "10cm
+  틈은 받아들일게", "응 받아들임"; of the mask's fit on small and
+  long faces "마스크 사이징 이슈는 일단 이번 버전에서는 통과"; and,
+  asked whether the lower lip's lower end lying outside the mask's
+  edge on small faces is accepted as a limit of this shape: "응"; entered
+  by the coordinator; wording to be reviewed by them.) One limit
   of this style was accepted by the maintainer on 2026-12-07 ("멈춰도
   괜찮아 얼마나 있다고"; ADR-0025): a mask kept on a turned face can
   leave the nose uncovered. Such a frame is drawn so; it may stand for up
@@ -26,33 +58,75 @@ that weakens one needs an ADR and explicit user approval.
   does not bound it, and only one such frame under 38 degrees was looked
   at; that no mask starts on such a frame was measured on those
   recordings, not shown in general; ten other recordings with larger
-  faces do not show it absent. It is not on purpose: "show as is" stays
-  the only setting under which a bare face is sent on purpose.
+  faces do not show it absent. It is not on purpose: a bare face is sent
+  on purpose only under "show as is", under 비활성 (below), and by the
+  candidate rule (under `Covered` and `Holding`).
+  Under the 이모지 style (ADR-0015's amendments of 2026-12-11 and
+  2026-12-15, each approved that day) a found face (except as the
+  candidate rule says) is covered by its emoji, or by the picture the user chose in its place, with nothing
+  under it, and a part of the face the emoji or picture does not reach,
+  lags behind or leaves transparent stays visible; a face whose emoji
+  or picture cannot be drawn, or whose picture is not held, is blurred
+  over its region. The user's own picture is not measured as the six
+  bundled ones were: one whose fully opaque centre is smaller than the
+  least of theirs makes the status line say so while it covers. A frame
+  so drawn is a covered frame, not the raw frame.
+- `NotCovering`: the user has chosen 비활성 (ADR-0004's amendment of
+  2026-12-13, approved that day). No face is covered; the camera picture
+  is sent with the background effect, if one is chosen. The status line
+  says so for as long as it holds. It lasts until Garim quits: a restart
+  of the loop keeps it, and Garim never starts in it. Detection, tracking
+  and the policy's records go on meanwhile, so that the first frame
+  planned after covering is switched on again is covered (with the
+  candidate rule's exception). Every cause of
+  `Neutral` below still gives the neutral frame. The one control that
+  sets it is the fourth choice under 가리는 방식 in the window; a test
+  reads the sources for any other.
 - `Holding`: detector miss, landmark `presence` below threshold or tracker
   lost-track buffer running. Keep the cover at the predicted pose and grow
   it by a safety margin for the grace period.
+  An unconfirmed track of which the cover policy has taken in one
+  detection only since it was last made anew, and which is missed, is
+  not held while a confirmed face is detected, or a confirmed record is
+  held whose last detection is not older than its own: it has no region,
+  whether or not its one detection was covered; it is held again if that
+  face's regions leave the frame; it is covered at its track's next
+  detection (the candidate rule; ADR-0004's amendment of 2026-12-20,
+  approved that day).
   Under the health-mask style the enlarged region of a briefly lost
-  face is blurred, not filled; or the picture stands.
-- `FaceNotFound`: a person is still segmented after the grace period. The
+  face (except as the candidate rule says) is blurred, not filled; or
+  the picture stands.
+  Under the 이모지 style the enlarged region of a held or remembered
+  face carries the emoji or the user's picture, which follows its
+  enlargement, with nothing under it, or is blurred when no picture is
+  held.
+- `FaceNotFound`: no face is detected or held after the grace period and
+  the person signal does not say nobody is there (`Unknown` today). The
   output follows the user's setting: strong blur of the whole frame
-  (default); a whole-frame cover (a solid frame, or a picture: a bundled
-  default or one the user chose; with no pixel of the camera picture);
+  (default); a whole-frame cover (a solid black frame, with no pixel of
+  the camera picture; maintainer, 2026-12-14: "검은색으로", "순수검정";
+  ADR-0004's amendment of that day; until then also a picture);
   the last covered frame held still; or show as is.
   "The last covered frame held still" sends again a frame Garim's cover
   already drew covered: only a frame in which every cover region came
   from a detection in that same frame (none held or remembered), never
-  one sent under "show as is", never one older than 60 seconds; with no such frame the solid cover is sent and the
+  one sent under "show as is" or under 비활성, never one older than 60 seconds; with no such frame the solid cover is sent and the
   status says that. A face, or part of a face, that the frame did not
   cover stays visible while it is held, which is the stated limit of
   this setting.
   This includes a face that was detected earlier and, lost past the
   grace period without its track being confirmed, was not remembered
   (ADR-0004, amendment of 2026-12-05).
+  A frame in which a candidate was withheld or a released candidate is
+  alive is never the frame held still (ADR-0004's amendment of
+  2026-12-20).
   The standing picture (the health-mask style only; ADR-0004's
   amendment of 2026-12-05): while a face that was shown masked a moment
   ago has a mask that cannot be trusted, the output may stand on an
   earlier frame instead of blurring that face: a frame that was drawn
-  with every face masked or blurred (it may never have been sent), of
+  with every face masked or blurred, except a candidate withheld or
+  released under the candidate rule (it may never have been sent; never
+  a frame planned without covering), of
   the same capture generation, for at most 11 seconds when that face is
   the only masked one (60 until 2026-12-06; changed on the maintainer's
   word of that day: "응 고쳐도 됨") and at most 1 second when there are
@@ -64,17 +138,30 @@ that weakens one needs an ADR and explicit user approval.
   bound (the maintainer, 2026-12-09: asked "찍힌 시각 / 내보낸 시각",
   they chose the first; measured that day: stands of at most 10.956 s,
   the kept frame at most 11.028 s old at its send). A found
-  face is never sent bare by this, and this style never blurs the whole
+  face is never sent bare by this, beyond that exception, and this style
+  never blurs the whole
   frame for a face that is found. The frame that may stand is kept
   under every face-lost setting while this style is chosen, in memory
   only, never logged or written.
-  "Show as is" is the only setting under which a bare face is sent on
-  purpose, and the status line says so while it happens.
+  A bare face is sent on purpose in two cases only by the user's own
+  choice, each said in the status line while it happens: "show as is"
+  while a face is not found, and 비활성; and in two cases only by rule,
+  which no status line says: a face at the first detection of a track
+  that is not confirmed (the first the cover policy has taken in since
+  it was last made anew), beside a detected face confirmed by that
+  frame, in that frame; and a face on an unconfirmed track of which the
+  cover policy has taken in one detection only since it was last made
+  anew, while it is missed and not held because a confirmed face is
+  detected or held since no earlier (the candidate rule under `Covered`
+  and `Holding`).
   On Windows, while Garim's window is not shown (hidden to the tray, or
   minimised: the keeper's "not shown" counts both today; a design will
-  define it), a loop sends no bare face under this setting: it sends
+  define it), a loop sends no bare face under "show as is" (bare faces
+  sent by a setting; the candidate rule's are not marked): it sends
   what the default setting would, until the window is shown again; the
-  same while the tray's presence is lost. There Garim cannot know that
+  same while the tray's presence is lost. (Whether 비활성 is bound by the
+  same rule on Windows is decided with its control there; nothing sets
+  it before.) There Garim cannot know that
   a surface which says so is visible (a new tray icon sits in the
   notification area's overflow by default on Windows 11) (the
   maintainer, 2026-12-09: "네 생각대로 해", to the coordinator's
@@ -82,8 +169,35 @@ that weakens one needs an ADR and explicit user approval.
   Windows tray's presence and reader demand on Windows; wording to be
   reviewed by them). (Entered by the coordinator on 2026-12-09 on the
   maintainer's word of 2026-12-09; wording to be reviewed by them.)
-- `NoPerson`: nobody in the picture; the scene passes through with the
-  background effect.
+- `NoPerson`: nobody in the picture; the scene passes through; with 배경
+  흐림 or 이미지, composited as under "show as is" (not reached until a
+  person detector exists).
+- Background effect (ADR-0028): With 배경 흐림 or 이미지 the camera
+  picture is composited, before any cover is drawn, under a person matte
+  run on that frame or on the one before it, or on an earlier one less
+  than 200 ms of capture time and at most six frames older, of the same
+  capture generation (ADR-0028's amendment of 2026-12-20; maintainer,
+  that day: "응 해보자"); each matte is made from the run on
+  the one frame it was run on, and no other frame's run or matte weighs
+  in it. (Entered by the coordinator on 2026-12-17 on the maintainer's
+  word of 2026-12-17, "누적을 없앰"; wording to be reviewed by them.) The
+  face covers are drawn over the
+  composite and a face's blur samples it (the coordinator's decision, to be reviewed by
+  the maintainer with ADR-0028). Under `FaceNotFound` with the strong
+  blur the camera picture is strongly blurred first and then composited
+  under the matte over the chosen background (maintainer, 2026-12-11:
+  "전부 응"). With no such matte (after a start, a switch-on of the
+  effect or a new capture generation, a frame whose only matte is older
+  than that rule allows, or a fault of the background model) 흐림 blurs
+  the whole
+  frame, with the covers over it, and 이미지 sends the picture alone, with
+  no camera pixel and no cover; the whole-frame covers, the freeze and
+  the neutral frame are unchanged (maintainer, 2026-12-10: "배경분리를
+  아직 못했을 때 / * 흐림: 전체를 흐리게 / * 이미지: 이미지만 보이게";
+  2026-12-11: "전부 응"). A frame drawn without a matte is never kept for
+  the freeze or the standing picture, and a stand asked after it does
+  not stand on a frame kept before it (the coordinator's decision, to be
+  reviewed by the maintainer with ADR-0028).
 - `Neutral`: start-up, device switch, resolution change, wake from sleep
   or any `Err` on the hot path send a neutral frame until the next
   processed frame. An error never falls through to the raw frame.
@@ -91,11 +205,21 @@ that weakens one needs an ADR and explicit user approval.
   means (ADR-0024: a face whose pose cannot be computed gets no mask and
   is blurred, or the picture stands) is not an `Err` on the hot path in
   this sense; a failed model run is, and sends the neutral frame
-  (maintainer, 2026-12-05).
+  (maintainer, 2026-12-05). A fault of the background model alone (an
+  error, no answer within one second of capture time, counted while
+  frames keep arriving from the later of the step's start and the first
+  frame after a switch-on, a gap in capture or a new capture generation,
+  or a panic of its
+  own thread) is not an `Err` on the hot path in this sense: the frame
+  is drawn as having no matte and the status says why (maintainer,
+  2026-12-11: "전부 응"; for the panic, the same day: "그림만";
+  ADR-0028).
   A loop that is late (no processed frame in time, and no error) may
   send a frame that is at most one second old by its capture: either
   again the last frame it already sent, unchanged, or a late frame
-  composed under the plan made for that same frame. It sends nothing by
+  composed under the plan made for that same frame. A matte is not part
+  of the plan: a late frame uses the newest matte within the bound
+  counted from its own capture, or none. It sends nothing by
   this that the cover policy had not decided for that very frame. A
   frame that shows the kept frame of "the last covered frame held still",
   or the standing picture of the health-mask style,
@@ -114,6 +238,15 @@ that weakens one needs an ADR and explicit user approval.
   on every system; sending the last frame again is built for macOS and
   Windows and not for Linux (issue #327), where a loop with no new
   frame goes neutral at the output limit as before.
+  After covering is switched on again, no frame planned without covering
+  is sent once the output has read the change: such frames still on
+  their way are skipped, nothing is sent in their place, and the last
+  frame sent (a bare one) stays until the next frame planned with
+  covering on is sent, or the neutral frame at the output limit. A frame
+  sent without covering is never sent again after the change. One frame
+  can still go out bare when the change lands in the instant between the
+  output's last look at the setting and its send (ADR-0004's amendment
+  of 2026-12-13).
   A process that dies (an abort inside a capture backend, ADR-0008) is an
   allowed outcome only because the driver then shows its "Garim is not
   running" frame and core dumps and error reports are switched off at
@@ -143,14 +276,32 @@ that weakens one needs an ADR and explicit user approval.
   allocation; what other programs wrote to the device is theirs and
   stays outside Garim's reach. The exception excuses nothing else: no
   path of Garim's own code may send the raw frame.
-- Every detected face is covered; there is no "only my face" mode, because
-  telling faces apart would be recognition.
+- While covering is on every detected face is covered, with the one
+  exception stated under `Covered` and `Holding`; there is no "only my
+  face" mode, because telling faces apart would be recognition. So a
+  real face at the first detection of its track beside a confirmed,
+  detected face (a second person entering; the user's own face when it
+  returns under a new track beside a confirmed picture or person, or
+  sits down before a camera that already holds one) is not covered in
+  that frame, which a late output loop may send again for up to a second
+  and which under 마스크 may be the standing picture for up to 11
+  seconds; if it is missed at once it is not covered until its next
+  detection; a face the tracker gives a new id each time is withheld
+  once per id; after the policy is reset within a capture generation, an
+  unconfirmed track seen before the reset counts as new again at the
+  first detection the policy takes after it, so that detection can be
+  withheld and, missed, released (so can one whose only detection fell
+  on a refused frame); and a face covered at its one detection (one
+  since the policy was last made anew) and then missed loses its held
+  cover when a confirmed face is detected or is held since no earlier
+  (ADR-0004's amendment of 2026-12-20, approved that day).
 - Tests for every new vision/render feature include a "model returns
   nothing" case (expects the cover policy above) and a "model errors or
   reports a timeout" case (expects the neutral frame at once); the
   output loop's hold of an already sent frame while the model does not
   answer, and the neutral frame after the bound, are tested once in
-  `garim-app`'s pipeline tests.
+  `garim-app`'s pipeline tests. For the background model the second
+  case expects the no-matte output and its status (ADR-0028).
 - What the cover is for (maintainer, 2026-12-03): Garim exists for how
   its user looks in front of others. A cover on something that is not a
   face, a cover that flickers, or a grey flash is a failure of that
@@ -177,6 +328,19 @@ that weakens one needs an ADR and explicit user approval.
   capture generation, freed with the track, never logged, written,
   compared with anything or matched across faces or time (maintainer,
   2026-12-05).
+  A third one is the scene light's of ADR-0025's amendment of
+  2026-12-19: per capture generation, one number: the left-to-right
+  brightness slope of the skin of the faces given landmarks, scaled and
+  averaged slowly, and its averaging state; from faces' pixels; carried
+  to the drawing by the frame's plan as its mask poses are; cleared on
+  a new capture generation and whenever the cover policy is made anew
+  (a start, a capture error other than a timeout, the rebuild after a
+  panic, and every other reset of the policy), and held otherwise;
+  never logged or written by the product, never compared with anything
+  or matched across faces or time (the development example that
+  replays clips prints it; shown to the maintainer in plain words and
+  approved on 2026-12-20: "응"; entered by the coordinator on
+  2026-12-19; wording to be reviewed by them).
 - The freeze of ADR-0004's amendment keeps one covered output frame in
   memory for re-sending, dropped in another capture generation and
   never logged or written.
@@ -185,20 +349,160 @@ that weakens one needs an ADR and explicit user approval.
   when it was shown masked, when it was last tried and whether it was
   refused: bits and times, no geometry, cleared with every Neutral
   cause.
+- The candidate rule keeps, per face record, two bits (the first of its
+  track; released) and, in the policy, the ids of at most 32 tracks from
+  which a detection was taken; no geometry; the bits go with the record;
+  the ids go as the tracker stops reporting them, with the capture
+  generation, and when the policy is made anew (ADR-0004's amendment of
+  2026-12-20, approved that day).
 - For each masked face a pose (a rotation, a translation and a scale)
   travels with that frame's plan to the output thread; it is used only
   to draw its own frame, cleared when the plan is reused or a capture
   generation ends, overwritten when the plan is next built, and never
   read for another frame, logged, written or compared (ADR-0025).
+- The background effect (ADR-0028) keeps the matte thread's
+  probabilities and working matte (an outline, not a camera
+  picture), the matte store's four mattes, the output thread's one copy
+  and the mailbox's three input buffers (camera pictures downscaled to
+  256x144): bounded, zeroed when the effect is switched off (the output's
+  copy at that thread's next attempt to send, as on a new generation),
+  freed with the loop (a matte thread left behind keeps its own until
+  its step returns or the process ends; an inference thread left behind
+  inside a detection that does not return keeps its own input buffer as
+  it keeps the frame it is detecting), never logged, written or compared. On the first frame of a new
+  capture generation the store, the waiting input and the inference
+  thread's input are zeroed at once; the output's copy at that thread's
+  next attempt to send; the matte thread's input,
+  probabilities and working matte when that thread next waits, after a
+  step in flight returns. Under 그대로, once the matte thread has taken
+  the switch-off (at once when it is idle; when its step returns when
+  one is in flight), no background model is loaded and none of these
+  buffers holds a camera picture. A step that never returns keeps the
+  model and its one input for the rest of the loop, and a matte thread
+  left behind when a loop stops keeps them until its step returns or the
+  process ends.
 
 ## No network, no persistence
 - Only `garim-app`'s updater module may use IP networking (TCP, UDP, DNS,
-  HTTP clients), gated behind a user-visible opt-in: one press of the
-  button that checks once. The updater never downloads or installs
-  anything and never checks without a press; a change to either needs its
-  own ADR, under which the updater first stops trusting the CI-held key (a
-  new key, held offline by the maintainer, compiled in; the CI key removed
-  from the accepted list) (ADR-0026; maintainer, 2026-12-08). Outside the
+  HTTP clients), for one thing: the update check. A press of the button
+  checks once, on every system (ADR-0026). On macOS Garim also checks by
+  itself, about once a day, while the setting 자동 업데이트 is on (it is on
+  by default and shown in Settings) and the running Garim's check of its
+  own signature at start has passed; on Windows and Linux it never
+  checks without a press (a value of the setting that cannot be read counts as off; a missing
+  one as on) (ADR-0029; maintainer, 2026-12-11: "자동업데이트
+  기본 활성화"; this sentence shown to them and accepted on 2026-12-13:
+  "오케이"). A check is one request for the signed release file; it
+  carries nothing about the user or the machine, and nothing is stored
+  about when it was made, so under those conditions every start of
+  Garim asks once, 30 seconds in. One more kind of request, on macOS,
+  and only on the user's press of 지금 설치: the updater fetches the
+  update file that a signature-verified release file named, from
+  `https://github.com/ndotcom/garim/releases/download/v<version>/<file>`
+  and its redirects under the check's host rule, with `User-Agent:
+  Garim` and no identifier; like the check it tells GitHub that this
+  address runs a version below the newest. One attempt per press, never
+  repeated by itself; it ends after 20 minutes in all, and a read that
+  stalls ends after 60 seconds (that bound does not cover the name
+  lookup and the connection, which only the 20 minutes bound). With
+  automatic update off, nothing is fetched or installed without a
+  press (ADR-0029, section 11, and its second amendment of 2026-12-17;
+  entered by the coordinator on 2026-12-17 for slice G9b2; wording to
+  be reviewed by them).
+  With automatic update on (macOS only; the default; ADR-0029's
+  amendment of 2026-12-19; shown to the maintainer in plain words and
+  approved on 2026-12-19: "응"; entered by the coordinator that day
+  for slice G9e; wording to be reviewed by them): a check that ended
+  with a newer version makes ONE download owed; a failed check, one
+  that ended while the setting was off, or one that ended while a
+  download of that version was already running, owes none; an owed
+  download not yet started is dropped when the setting goes off. Garim
+  starts that download by itself only when the Version screen would
+  offer it (where it could install; the start's sweep clean; the
+  extension known on; the file not refused; no stop made in this run;
+  the install neither spent nor already tried for that version), while
+  no download runs, no file rests ready and no install is pending or
+  running. It is the same request as a pressed download (the same
+  address, bounds and no identifier), made at most once per such check
+  and never repeated by itself: after a failure the next attempt is
+  the next check that finds the version, or the user's press. While a
+  file rests ready nothing is fetched, not even a newer version: the
+  ready one is the one installed.
+  An unattended install begins only after five unbroken minutes in
+  which the count of Garim Camera's readers is known and zero, the
+  window is not shown (hidden to the tray counts; minimised does not)
+  and every other condition of an unattended install holds, with a
+  ready file the run may still install; and then only after one read
+  of the camera extension's state, asked at that moment, is served and
+  answers that it is on. A read that fails, is not served within its
+  bound, or is overtaken by a wake, the window being asked to show, a
+  press, a quit, the setting going off or any condition ceasing to
+  hold begins nothing, and five new minutes are counted. It is done as
+  a pressed install is and is ended by the same things where they
+  apply (it has no screen to leave: the window being asked to show
+  ends it), and by the setting going off; it fetches nothing and opens
+  no connection; the new Garim is started behind and, where its
+  menu-bar item is there, without a window. A press always comes
+  before it. After an install that failed, nothing more is fetched or
+  installed in that run, except that after a wrong file, or a refused
+  bundle whose unpacked copy was cleared away, only that version is
+  barred. Garim's own restart (the camera set-up's) is held while an
+  install is in hand. Nothing is told of an unattended update: no
+  notice before, during or after, no change of the tray, no log line
+  beyond fixed words; except the last window, shown when a failed
+  install left no Garim in its place. Stated limits: a download
+  already started by itself when the setting is switched off finishes
+  and rests ready, and nothing installs it without a press; a window
+  on another Space, and Garim hidden as a whole application, count as
+  shown (nothing installs); a locked screen does not hold it
+  back; a metered network is not detected; a Garim left running after
+  a failed install stays on its version until it is started again;
+  where the driver never serves a read, one read is asked every five
+  idle minutes; while the restart is held for an install's worker that
+  never answers, a Garim that is not shown shows nothing and Garim
+  Camera starts no loop until Garim is quit from the tray.
+  The pressed install (macOS only; ADR-0029's amendments of 2026-12-12
+  and 2026-12-17 and of 2026-12-18; entered by the coordinator on
+  2026-12-18 for slice G9d; wording to be reviewed by the maintainer):
+  it begins only on the user's press of 지금 설치 on a ready file, or
+  at the end of a pressed download while the window is visible and
+  focused on the Version screen and no wake came since the press; and
+  only on a read of the camera extension's state that was asked after
+  the press and answered. Garim does it itself, with no helper and no
+  password prompt: it writes any pending settings once and then writes
+  no setting more, blocks reader starts and runs no loop; under the
+  update directory it unpacks the verified file into `new/Garim.app`
+  with `/usr/bin/ditto`, removes and proves absent the quarantine mark
+  with `/usr/bin/xattr` and reads four keys with `/usr/bin/plutil`
+  (each run with no environment variable at all), and checks the
+  unpacked bundle's signature inside its own process, without going
+  online; it renames `/Applications/Garim.app` to `old/Garim.app` and
+  `new/Garim.app` to `/Applications/Garim.app`; when the second rename
+  fails, the old one is renamed back; when the new bundle in place
+  fails its check, it is moved to `refused/` and the old one renamed
+  back; it removes the update file (also when the file or the unpacked
+  bundle is refused, and after a put-back), and `new/` when an install
+  stops early; then it releases its
+  one-instance lock, starts `/Applications/Garim.app` through Launch
+  Services and exits. It fetches nothing beyond the earlier download,
+  opens no connection, and logs fixed words only: never a tool's
+  output, a path under the home folder or the team identifier. Until
+  the swap begins it is ended by a counted reader of Garim Camera, by
+  the user leaving the Version screen or opening the window, by a wake
+  and by a quit; from the moment the swap begins nothing ends it (a
+  quit then is kept, and Garim exits after the swap without starting
+  the new version); a swap that fails is undone as said; once the new
+  version is started nothing is rolled back. One state has no time
+  limit: when the swap failed and the old version could not be put
+  back, no usable Garim is at the installed path, or Garim cannot tell
+  what is there; Garim then shows a last window
+  saying so and exits when the user closes it; until then reader
+  starts stay blocked and the tray is gone, and an app that opens
+  Garim Camera gets the extension's own "Garim is not running" frame,
+  never a camera frame (no loop exists). (The earlier sentence
+  that such an updater must first stop trusting the CI-held key was
+  removed on the maintainer's word of 2026-12-11: ADR-0029, item 5.)
+  Outside the
   app, one more: the Windows setup program may make one request, to
   Microsoft's documented address for the C++ runtime of its architecture,
   only when its runtime check failed and only after the user pressed the
@@ -238,13 +542,23 @@ that weakens one needs an ADR and explicit user approval.
 - `tracing` only: no `println!`/`dbg!` in library crates; never log pixels.
 
 ## Review checklist (used by the privacy-reviewer subagent)
-1. Can any path send the raw frame outside the two allowed cases (`NoPerson`;
+1. Can any path send the raw frame outside the three allowed cases (`NoPerson`;
    `FaceNotFound` with the setting "show as is", on Windows only while
-   Garim's window is shown)? Can the held frame of
+   Garim's window is shown; `NotCovering`, planned for a frame whose
+   settings said 비활성)? After covering is switched on again, can a frame
+   planned without covering still be sent, or sent again? Can the held frame of
    "the last covered frame held still", or the standing picture of the
    health-mask style, ever be a frame that was not drawn
-   covered (the limit ADR-0025
-   records for a mask kept on a turned face aside), or be older than its bound? Name the state transition.
+   covered (aside from the limit ADR-0025 records for a mask kept on a
+   turned face and, for the standing picture only, a candidate the
+   candidate rule withheld or released), or be older than its bound?
+   Name the state transition. Can a withheld or released candidate ever
+   be in the frame held still (it must not), and is the withholding
+   limited to the first detection of an unconfirmed track (the first the
+   cover policy has taken in since it was last made anew) beside a face
+   detected and confirmed by that frame, and the release to an
+   unconfirmed track of which the cover policy has taken in one
+   detection only since it was last made anew?
 2. Does any new dependency open an IP socket, use local IPC outside the
    forms ADR-0010 names, or open files outside the config dir? (The
    updater's TLS verifier reading the system's certificate store (on
@@ -255,6 +569,13 @@ that weakens one needs an ADR and explicit user approval.
    attributes about them, such as `/dev/video*`, `/sys/class/video4linux`
    and `/sys/module/v4l2loopback` on Linux, which is what capture and the
    virtual camera are; maintainer, 2026-12-02.)
+   Also allowed (maintainer, 2026-12-15: "승인"; ADR-0030): reading the
+   one file the user picks in the system's open panel, when they pick
+   it (macOS and Windows), and writing and reading `own-cover.png` in
+   the configuration directory, written through a sibling file
+   `own-cover.png.<pid>.tmp` that exists only until it is renamed over
+   it (removed on failure, and a left-over one of a killed process
+   removed at the next write or start).
    One file outside the config dir is written by Garim itself, on Linux
    only: the autostart entry
    `<configuration home>/autostart/garim-camera-helper.desktop`, written
@@ -270,8 +591,89 @@ that weakens one needs an ADR and explicit user approval.
    killed process removed at the next write), so that a desktop never
    reads half an entry (entered by the coordinator on 2026-12-02 on the
    maintainer's word to proceed; to be reviewed by them).
+   Garim also deletes in one place outside the config dir, on macOS: its
+   update directory, `<the user's cache directory>/<Garim's bundle
+   identifier>/update` (maintainer, 2026-12-14: "응", to this sentence
+   as it was shown to them; the clause on a listing that fails was added
+   after, as a precision the privacy reviewer found, and removes nothing
+   more). It does so at a start that has taken the one-instance lock and
+   opens the window (the only such start today; a start with no window,
+   when one is built, sweeps too), and only when its program runs from
+   `/Applications/Garim.app`. It deletes there: an entry named `new`,
+   `old` or `refused` (in any ASCII letter case): a directory with
+   everything under it, anything that is not a directory by itself (a
+   link is removed, never followed); and anything that is not a
+   directory whose name ends in `.zip` (in lower case) and consists only
+   of ASCII letters, digits, `.`, `_` and `-` (at most 250 bytes), or
+   such a name followed by `.part` (a directory of such a name is left).
+   Everything else there is left and counted (a listing that fails
+   partway ends the sweep: what was removed stays removed, and one
+   warning is logged without counts). The update directory itself and
+   the directories above it are never removed. When removing such a
+   directory fails, Garim gives every directory of that tree that it can
+   reach, its top included, mode 0700 and tries once more; the modes
+   stay if that fails too. It also writes there, only for a pressed
+   download (ADR-0029's second amendment of 2026-12-17; entered by the
+   coordinator on 2026-12-17 for slice G9b2; wording to be reviewed by
+   the maintainer): the update directory and its parent are made, mode
+   0700, when missing; `<file>.part` while a download runs, renamed to
+   `<file>` only when its length and SHA-256 are the signed ones. A
+   download removes its own `<file>.part` after its own failed attempt,
+   not after it was stopped; everything else is removed only by a
+   start's sweep, as above. After a failure of the directory's own
+   check an empty `<file>.part` (mode 0600) and empty directories (mode
+   0700) can remain where a link at the update directory or its parent
+   pointed, which can be outside the update directory; only the same
+   user can plant such a link. Nothing else is written through it: the
+   file is created empty and the check refuses before a byte of the
+   update is written, and nothing is removed by a path that may have
+   been swapped. A
+   download is stopped before a restart releases the one-instance lock,
+   and at quit; once stopped it creates, renames and removes nothing
+   more, though its thread and connection can live until its next read
+   returns (at most 60 seconds in a stalled body, at most the rest of
+   the 20 minutes while it resolves or connects) or the process ends.
+   Never a frame, an image, a landmark or a log is written there. Garim
+   also asks, once per run when its check at start has passed, whether
+   the user may write `/Applications` and the installed bundle: two
+   questions that open and change nothing and raise no prompt. It
+   writes nothing else there. Nothing is swept unless the update directory,
+   its parent and that parent's parent are real directories of one owner
+   whose mode bits give neither group nor others write, the update
+   directory's mode has no group or other bit at all, and its path holds
+   no `..`; access control lists are not read. A log line gives counts
+   only, never a name or a path.
+   One more place holds files that Garim causes to be written outside
+   the config dir, on macOS, while the background effect's multiclass
+   model is used: Garim's own cache directory, `<the user's cache
+   directory>/<Garim's bundle identifier>/coreml/` (maintainer,
+   2026-12-14: "응 승인", to the sentence then shown; the final wording
+   shown to them before the change that carries it merged: see ADR-0007's
+   amendment of 2026-12-14). Garim creates that directory and its parent
+   when they are missing, private to the user, and in it ONE entry whose
+   name is formed from the bundled model's hash, the settings and the
+   versions of the runtime, of the `ort` crate and of Garim. Into that
+   entry ONNX Runtime's CoreML provider writes the bundled model's
+   converted and compiled form (its graph and weights, about 32 MB): no
+   frame, crop, matte or landmark, and nothing of the user's. The entry is
+   kept and reused across runs. Before a build Garim removes everything
+   else directly under `coreml/` (an entry of another version, and any
+   file or link a user put there; a link is removed, never followed), and
+   it removes the one entry after each build that failed (at most two in
+   one call: it tries once more, and the second failure is final). It lists and removes nothing unless `coreml/` and its
+   parent are real directories, and it never names or removes anything
+   outside `coreml/`. Apple's runtime keeps a cache of its own for the
+   same compiled model, which Garim neither names nor removes (its place
+   and size in an installed Garim are measured on the test build and
+   recorded in the amendment). None of this is removed when Garim is
+   removed by dragging the app to the bin. A log line gives kinds, counts
+   and times only, never a name or a path.
 3. Is any biometric-looking data computed, stored or sent?
-4. Do new error paths go to `Neutral` or `Holding`, never to pass-through?
+4. Do new error paths go to `Neutral` or `Holding`, never to pass-through,
+   with covering on and with it off?
+   (A fault of the background model alone is a stated exception, as the
+   per-face check of ADR-0024 is: it
+   gives the no-matte output of ADR-0028, which is never the raw frame.)
 5. Is ONNX Runtime still initialised in one place, behind the two
    environment switches and with `with_telemetry(false)`, and do the CI
    telemetry checks still run with their control?
