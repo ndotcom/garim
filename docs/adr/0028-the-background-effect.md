@@ -1286,6 +1286,189 @@ carries this amendment.
 probabilities; its redesign onto the probabilities (the amendment of
 2026-12-17) takes that into account.
 
+## Amendment, 2026-12-20: an older matte, less than 200 ms and at most six frames older
+
+Entered by the coordinator; the decision is the maintainer's; wording to
+be reviewed by them.
+
+**What was seen, and why.** The maintainer, on the real screen
+(2026-12-20): under 이미지 the sent picture alternated several times a
+second between the background picture alone and the covered person.
+Section 3 used a matte only when it was run on that frame or on the one
+before; with none, section 4 sends the picture alone; and the
+multiclass model's run takes about one frame interval, so a run that
+ends a little late leaves a frame without a matte.
+
+**The figures before this change** (Apple M1, release builds of the
+product's code, a camera at 1280 × 720 and 30 fps; the share of effect
+frames without a matte):
+- 2026-12-14, a signed build of the multiclass model's draft (CPUAndGPU),
+  Garim's window closed and one reader unless said: no added load 0.5 %,
+  0.06 %, 0.2 %; CPU load 0.3 %; GPU load 33.3 %, 9.6 %, 16.6 %; a
+  reader encoding H.264 with a second reader 5.2 %; Garim's own window
+  open and no reader 34.7 % (one 39 s run, not a clean one).
+- 2026-12-20, live, Garim's window open and no reader: 31.5 % and
+  45.1 % under the mask style, 49.5 % under emoji (so not the mask
+  stage).
+- 2026-12-20, the product's effect path replayed at 30 fps over four
+  clips, the machine idle, two runs each: the landscape model one frame
+  per run (the first); the multiclass model 0.9 % to 25.3 %, its run
+  25.0 to 33.4 ms at the median and 56.9 to 107.1 ms at most, the runs
+  with a median near 33 ms being those with 12 % to 25 %.
+
+The amendment of 2026-12-14's "through CoreML it costs 18.7 ms and no
+frame was without one at 30 frames a second" is a standalone probe's
+row for CoreML's compute units ALL; the product asks for CPUAndGPU,
+which the same probe gave as 20.2 ms and 4.1 % without a matte, and
+later probe runs as 0 to 0.4 %. The share moves with the condition. The
+hypothesis that fits both days, not measured (nothing logged a live
+run's time): work that shares the GPU with the model, Garim's own window
+drawing the preview or another GPU load such as a meeting app's, slows
+the run past the frame interval. It is likely not a regression since the
+model went in: the live figures of 2026-12-20 are the size of the
+2026-12-14 window-open row, the only like-for-like figure (one unclean
+run, on a draft before #824 and #834).
+
+**The decision.** Asked "사람 영역의 나이 한도를 '한 프레임'에서 '약
+0.2초'로 늘려도 됩니까?", with section 3's sentence, its reason, the
+precedents, the cost and the other routes, the maintainer answered:
+"응 해보자" (2026-12-20).
+
+**The rule** (`garim-core`, `Matte::usable_for`). A matte is usable for
+a frame when it is stamped, of the same capture generation, not run on
+a later frame, and either
+- run on that frame or on the one before it (`MATTE_FRAME_BEFORE`, 1),
+  whatever their capture times; or
+- captured less than 200 ms before the frame (`MATTE_AGE_TIME`,
+  strictly less) and at most six frames earlier in the capture sequence
+  (`MATTE_AGE_CAP_FRAMES`, 6).
+
+When the frame's capture time is earlier than the matte's (time gone
+back), only the first clause applies. Past the rule the frame has no
+matte and section 4 applies as before. The first clause is section 3's
+rule, kept: time alone would refuse the frame before on a feed slower
+than 5 fps, where the person shows today. The second is bounded by time
+because a count of frames alone stretches at low frame rates (six
+frames are 0.4 s at 15 fps). Its cap of six frames, 200 ms at Garim's
+target of 30 fps, is there because capture times are arrival times:
+frames that arrive in a burst after a stall, or stamps that repeat,
+could make an old matte look young. In a steady state the oldest matte
+used is about the wait for the matte thread to take the newest input
+plus two consecutive runs, less the output's own latency, so 200 ms
+covers steady runs up to about 90 ms, not more.
+
+**The earlier decisions it touches.** The amendment of 2026-12-14 took
+route B "under section 3's bound of one frame, which stays", and did not
+take C, a larger age bound; route B stands, and the bound is changed on
+the maintainer's word above. The amendment of 2026-12-17 answered their
+request about the room showing where the person moved; an older matte
+brings back a cost of that kind. Inside the old outline where the person
+no longer is, the current camera pixels show: the room where the person
+was, at full opacity, for as long as the rule allows. A part of the
+person that moved outside the old outline is hidden by the picture;
+under the mask style that can be the eyes and forehead, with the mask
+drawn over the picture. No face is uncovered by it: the face covers are
+drawn after the composite from the frame's own plan, and no policy
+reads the matte.
+
+**Considered, with precedent.** Fifteen projects and vendors were read:
+the seven of section 3, and on 2026-12-20 obs-backgroundremoval 1.1.13
+and its main, LiveKit's track processors, Linux-Fake-Background-Webcam,
+BigBlueButton, Apple Vision's and NVIDIA Maxine's documentation, and
+Google Meet's post of 2020. One states an age bound, in time: Cap,
+750 ms on its Linux camera path. The others reuse a mask with no bound
+(every 2nd, 3rd or 6th frame, or a user's choice of 1 to 300), never
+pair a frame with an older mask (MediaPipe drops frames; LiveKit and
+BigBlueButton segment every frame synchronously and lose frame rate),
+or end reuse on a change (obs-backgroundremoval's main: a motion gate,
+and any skipped frame ends it). None states an age bound as a frame
+count. Not opened: Chromium's video-effects service, ChromeOS, Firefox,
+Windows Studio Effects, Teams. Garim follows Cap in bounding by time,
+far tighter, because section 3's reason stands, and keeps the
+frame-before clause. Not taken now: falling back to the landscape model
+when the multiclass one cannot keep up (Google Meet switches to lighter
+models on low-end devices by a rule it has not published; no other
+project read does it automatically), the next route if the figures
+after this change call for one; CoreML's compute units ALL (the probe's
+fastest row; CPUAndGPU was chosen for cold starts and pacing under
+load); lowering the preview's own GPU cost, which the hypothesis points
+to for the window-open condition and which would not help under a
+meeting app's load; waiting for a matte; a blur in place of the picture
+alone (section 4 is the maintainer's and is not reopened).
+
+**What is recorded.** The "loop stopped" line gains, after
+`matte_frames_1`: `matte_gaps`, the runs of effect frames without a
+matte that follow one with a matte, each run counted once; `matte_ages`,
+the effect frames with a matte by how many frames older the matte is (0
+to 6), with one cell for a matte of the frame before that only the first
+clause allows; `matte_runs_0` and `matte_runs_1`, the matte thread's
+runs by model and by time (under 20, 33, 50, 66 and 90 ms, and 90 ms or
+more). They are counts only. The replay tool's summary prints the same.
+
+**Stated limits.**
+- At 60 fps the second clause reaches 100 ms (six frames), less than
+  the time allows.
+- At 30 fps the sixth older frame sits on the 200 ms boundary and is in
+  or out with the camera's exact rate.
+- After a failed run or a closed stage the last good matte serves until
+  the rule refuses it (at most six frames and 200 ms).
+- A frame kept for the standing picture or the freeze may carry an
+  older outline.
+- The window's note that no matte applies (section 4) can come up to
+  about 200 ms later.
+
+**Measured after the change.**
+
+On the live camera on 2026-12-20, a release host of the branch
+(c91e2ee9), the mask style, 배경 = 이미지, the maintainer in front of it;
+two loops of one run, read from the "loop stopped" lines:
+
+- Garim's window open, no reader, about two minutes: 3650 effect
+  frames, none without a matte (31.5 %, 45.1 % and 49.5 % before);
+  `matte_gaps` 0 (about 3.8 runs of matte-less frames a second before).
+  The matte used was of the same frame 15 times, one frame older 2830,
+  two 780, three 23, four 2, five or six 0: under the earlier rule the
+  805 frames of the last four cells (22 %) would have had none.
+  Multiclass runs: 1022 under 33 ms, 2293 under 50 ms, 88 under 66 ms,
+  5 under 90 ms, none longer: with the window open two runs in three
+  take longer than a frame interval, the first measurement of the run's
+  time in the live product.
+- A second loop of 46 seconds in the same run (which of the planned
+  conditions it was is not recorded): 1340 effect frames, one without a
+  matte (the first), `matte_gaps` 0; the matte one frame older 928
+  times, two 326, three 39, four 2; multiclass runs 412 under 33 ms,
+  704 under 50 ms, 81 under 66 ms, 10 under 90 ms, none longer.
+
+Not measured: the window on Settings with a reader, the window closed
+with a reader, and a meeting app, each as its own loop (the run was
+ended before they were kept apart); a recording with fast movement.
+The figures of 2026-12-14 for those conditions stand as the only ones.
+
+The maintainer, watching that run: "좋아 일단 이렇게 가자". The value is
+theirs to revisit; nothing was said of the trailing edge under fast
+movement.
+
+**Lines of this ADR it changes.**
+- Section 3, "one at most `MATTE_AGE_BOUND` frames earlier … The bound's
+  value, one frame, is the maintainer's": the bound is the rule above.
+- Section 5, "With the bound of item 3 a hung run already leaves every
+  frame after the next without a matte": every frame past the rule's
+  reach from the last matte.
+- Section 5, "its own matte is discarded by the bound": still so; a run
+  declared hung returns at least a second late, past the rule.
+- Section 8's copy of the invariant sentence, "on one at most
+  `MATTE_AGE_BOUND` frames earlier of the same capture generation":
+  reads as `privacy-invariants.md` now has it.
+- Stated limits, "(0.2 % of live frames in the load step": the landscape
+  model's figure in the replay under load of "Numbers"; the multiclass
+  model's are above.
+- The amendment of 2026-12-14, "which stays": no longer.
+- The amendment of 2026-12-17, "`MATTE_AGE_BOUND` frames earlier": the
+  rule above.
+
+The constant `MATTE_AGE_BOUND` no longer exists; wherever this ADR names
+it, or a matte's age bound, it is read as this rule.
+
 ## B. `docs/adr/0019-where-the-host-finds-its-runtime-and-model.md`: a new section after "Amendment, 2026-12-11: the background model (ADR-0028)"
 
 ## Amendment, 2026-12-14: the second background model (ADR-0028)
