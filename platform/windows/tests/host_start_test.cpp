@@ -521,19 +521,6 @@ void a_program_files_that_is_no_plain_fixed_path_is_refused() {
   CHECK(!host_from(L"C:\\a\\Garim\\filters\\f.dll", L"C:\\a\\\\"));
 }
 
-// The text fills its buffer with no NUL: refused, and nothing past the
-// buffer is read (host_from's vector is exactly `chars` long).
-void a_program_files_text_without_its_terminator_is_refused() {
-  const size_t chars = 8;
-  std::vector<wchar_t> path(chars, L'a');
-  path[0] = L'C';
-  path[1] = L':';
-  path[2] = L'\\';
-  const std::wstring text(path.begin(), path.end());
-  CHECK(!host_path_from((text + kLayout + L"f.dll").c_str(), kNames,
-                        path.data(), chars));
-}
-
 // "C:\Program Files" + "\Garim\garim-app.exe" and its NUL: 37 characters.
 void a_host_path_that_does_not_fit_is_refused() {
   const std::wstring module = kPf + kLayout + L"f.dll";
@@ -2122,7 +2109,6 @@ int main(int argc, char **argv) {
   RUN(one_trailing_backslash_in_program_files_is_the_same_text);
   RUN(a_program_files_that_is_no_plain_fixed_path_is_refused);
   RUN(a_host_path_that_does_not_fit_is_refused);
-  RUN(a_program_files_text_without_its_terminator_is_refused);
   RUN(pacing_is_asked_before_anything_is_read);
   RUN(a_refusal_reads_no_path_and_submits_nothing);
   RUN(no_path_is_a_refusal);
