@@ -91,8 +91,11 @@ obs-backgroundremoval) but it does **not** make non-free weights usable.
   is never described as a drawing made by hand or as having no
   third-party origin. `license-auditor` reviews the terms and the
   wording before the file is committed, and the person who made the
-  image states its origin themselves in the pull request (maintainer,
-  2026-12-08: "응"; the first such asset is the application icon).
+  image, or, for an image an agent generated at a person's request, that
+  person, states its origin themselves in the pull request, saying that
+  an agent made it and what they did not see themselves (maintainer,
+  2026-12-08: "응"; the first such asset is the application icon; the
+  clause on an agent's image: maintainer, 2026-12-20: "응", ADR-0031).
 
 ## Distribution artifacts
 - The Microsoft C++ runtime and toolchain libraries a Windows build links
