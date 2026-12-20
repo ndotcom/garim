@@ -1012,9 +1012,18 @@ A screen in the same window, like Settings: back arrow and the title
 - A user's own image shows a remove button on hover and on keyboard focus.
   Garim keeps a copy of chosen images in its config directory and nothing
   else: camera frames are never stored (invariant 4).
-- The defaults and the "내 사진" tile fill three rows of four, which fit in
-  the 588 px window; with own images the grid scrolls and the preview
-  stays in place.
+- The grid scrolls under the preview, which stays in place, when its
+  rows do not fit. Page Up and Page Down move the cursor by the rows in
+  view; Home and End move it to the first and the last picture (on every
+  system; on macOS this departs from the system's document keys, which
+  only scroll). The chosen picture is in view when the screen opens.
+  At the default 420 × 588 window the grid's area is 277.75 points high:
+  four whole rows and about two thirds of a fifth (measured on
+  2026-12-20 with a temporary test of the layout, not kept, in every
+  state of the main view; the warning row and the strip are drawn over
+  the preview and take no height). Nothing keeps a part of a row in
+  view: the window can be made taller, and a reopening with the chosen
+  picture below the first view puts its row at the area's lower edge.
 
 The picker as first built (ADR-0028; entered by the coordinator on
 2026-12-12 from the UI lane's closed design; every string a draft for
@@ -1054,7 +1063,11 @@ this is what the product does until the later slices:
   decided on the legible text each shows; ADR-0028, correction 12). No
   own images and no "내 사진" tile yet.
 - Keys: the grid is one tab stop. The arrow keys move a cursor by one
-  tile or one row, Home and End go to the row's ends, nothing wraps;
+  tile or one row, Page Up and Page Down by the rows in view, Home and
+  End go to the first and the last picture, nothing wraps (the nine
+  pictures are three rows, so at the default size nothing scrolls yet
+  and no scroll bar shows: the scrolling is seen through these keys
+  only, until there are more pictures);
   Enter, Space or a click applies the tile under the cursor at once.
   Arrows alone choose nothing: a choice changes what others see, and the
   WAI-ARIA practice is that selection does not follow focus when a

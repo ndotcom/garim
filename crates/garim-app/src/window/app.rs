@@ -1872,6 +1872,9 @@ struct App {
     /// The screen left [`Screen::Main`] and the window's demand has not
     /// been ended since: the next drawn pass of a sub-screen ends it.
     left_main: bool,
+    /// The screen changed to the picker and no pass has drawn it since:
+    /// that pass puts the chosen picture in view.
+    picker_opening: bool,
     /// The widget that had the keyboard focus at the end of the last drawn
     /// pass; Escape goes back only when it is `None`.
     focused_at_end: Option<Id>,
@@ -2253,6 +2256,7 @@ impl App {
             guarded_press: false,
             ring_withheld: None,
             left_main: false,
+            picker_opening: false,
             focused_at_end: None,
             cameras: Cameras::default(),
             focus_camera_group: false,
@@ -2784,6 +2788,11 @@ impl App {
         ];
         self.guard_until = None;
         self.guarded_press = false;
+        // Only a change to the picker is an opening; a pass that draws
+        // nothing leaves it for the first that draws the picker.
+        if next == Screen::Picker && self.screen != Screen::Picker {
+            self.picker_opening = true;
+        }
         self.screen = next;
         ctx.memory_mut(|memory| {
             if let Some(id) = memory.focused() {
@@ -2936,7 +2945,8 @@ impl App {
     /// act as on the other sub-screens. Another pass is asked for while a
     /// thumbnail is still to be made.
     fn draw_picker(&mut self, ui: &mut Ui, shown: &PassOutput, now: Instant) -> MainOutput {
-        let choices = (&self.saved.user, &mut self.thumbs);
+        let opening = std::mem::take(&mut self.picker_opening);
+        let choices = (&self.saved.user, &mut self.thumbs, opening);
         let (bar, main, picked) = paint_picker(ui, self.system, &self.strings, shown, choices);
         if bar.close_clicked {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
@@ -5340,15 +5350,15 @@ fn block<R>(ui: &mut Ui, system: System, inside: impl FnOnce(&mut Ui) -> R) -> R
 /// Paints the picker for one pass from `shown` alone: the frame, the
 /// sub-screen bar with its title, the resize zones, the preview block as
 /// [`paint`] draws it and, under it, the grid of pictures with `user`'s
-/// picture chosen, making at most one thumbnail of `thumbs` first. Returns
-/// what the user did in the bar and in the block, and the picture
-/// activated, if any.
+/// picture chosen, making at most one thumbnail of `thumbs` first; on an
+/// `opening` pass the chosen picture is put in view. Returns what the user
+/// did in the bar and in the block, and the picture activated, if any.
 fn paint_picker(
     ui: &mut Ui,
     system: System,
     strings: &Strings,
     shown: &PassOutput,
-    (user, thumbs): (&UserSettings, &mut BackgroundThumbs),
+    (user, thumbs, opening): (&UserSettings, &mut BackgroundThumbs, bool),
 ) -> (BarOutput, MainOutput, Option<BackgroundPicture>) {
     chrome::frame(ui, system);
     let title = strings.label(picker_view::TITLE_ID);
@@ -5357,7 +5367,7 @@ fn paint_picker(
     thumbs.make_one(ui.ctx());
     let (main, picked) = block(ui, system, |ui| {
         let main = main_view(ui, shown, system, strings);
-        let picked = picker_view::picker(ui, strings, user.background_picture, thumbs);
+        let picked = picker_view::picker(ui, strings, user.background_picture, thumbs, opening);
         (main, picked)
     });
     (bar, main, picked)
