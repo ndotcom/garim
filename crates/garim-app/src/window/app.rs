@@ -923,6 +923,7 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
                 stall_bound: platform::stall_bound(platform::SYSTEM),
                 reader_gone_after: platform::reader_gone_after(platform::SYSTEM),
                 reader_unknown_after: platform::reader_unknown_after(platform::SYSTEM),
+                needs_shown: platform::needs_shown(platform::SYSTEM),
                 ..Timing::default()
             };
             let stored = (parts.source, parts.user, parts.camera, parts.save_path);
@@ -2856,17 +2857,21 @@ impl App {
 
     /// One full pass at `now`: the preview's pass, the window painted from
     /// its output, then what the user did. Returns the output painted.
-    fn draw(&mut self, ui: &mut Ui, now: (Instant, SystemTime)) -> PassOutput {
+    /// `count_shown` false: the keeper is not told the window is shown and
+    /// no picture is taken ([`Preview::pass_with`]).
+    fn draw(&mut self, ui: &mut Ui, now: (Instant, SystemTime), count_shown: bool) -> PassOutput {
         self.preview.set_guide(self.guide.shown());
         self.preview.set_own_note(self.own_note());
         self.preview.set_hold(self.hold());
         let (keeper, cameras, stored) = (&self.keeper, &mut self.cameras, &self.saved.camera);
         // The camera-format row offers 카메라 선택 only where Settings would
         // show the group, read from this pass's view of the keeper.
-        let shown = self.preview.pass_with(ui.ctx(), keeper, now, |view| {
-            cameras.refresh(keeper, view.cameras_listed);
-            cameras.group_shown(stored)
-        });
+        let shown = self
+            .preview
+            .pass_with(ui.ctx(), keeper, now, count_shown, |view| {
+                cameras.refresh(keeper, view.cameras_listed);
+                cameras.group_shown(stored)
+            });
         // The two main-like screens share this pass and differ only in what
         // is painted under the preview and what is done with it.
         let main = if self.screen == Screen::Picker {
@@ -4254,7 +4259,16 @@ impl App {
         // this pass did run the preview's pass, so its tray says so.
         let wanted = self.wanted(reported);
         self.window_asked = true;
-        let shown = self.draw(ui, now);
+        // Where a setting needs the window shown (`platform::needs_shown`),
+        // a pass drawn while the toolkit reports the window not visible does
+        // not count as shown: the logic pass before it said "not shown", and
+        // the last call would otherwise flip the loop's settings back twice
+        // a frame. Elsewhere such a pass counts as shown, as it always has,
+        // so a wrong report of the toolkit's cannot take the camera away.
+        let needs = platform::needs_shown(self.system);
+        let gated = needs.as_is || needs.covering_off;
+        let count_shown = !(gated && self.visible(reported) == Some(false));
+        let shown = self.draw(ui, now, count_shown);
         self.after_facts(&shown.facts, wanted, now.0, self.setup());
         self.refusal_dialog(ui.ctx());
         ui.ctx().request_repaint_after(REPAINT);

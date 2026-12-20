@@ -41,16 +41,16 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use garim_app::keeper::{
-    CameraChoice, Keeper, Listing, LockHandle, LoopSignals, LoopSource, LoopView, PASS_LEASE,
-    Phase, QuitOutcome, READER_START_SPACING, RetryCause, RetryHandle, START_ALLOWANCE, StartError,
-    Started, TICK, Timing,
+    CameraChoice, Keeper, Listing, LockHandle, LoopSignals, LoopSource, LoopView, NeedsShown,
+    PASS_LEASE, Phase, QuitOutcome, READER_START_SPACING, RetryCause, RetryHandle, START_ALLOWANCE,
+    StartError, Started, TICK, Timing,
 };
 use garim_app::pipeline::{InferenceState, Limits, Settings};
 use garim_capture::{Access, Device, DeviceId};
 use garim_core::{
     CaptureErrorKind, FaceLostSetting, FrameSize, PolicyOutput, Recovery, Stage, StageError,
 };
-use garim_vcam::fake::{FakeCamera, FakeDriver};
+use garim_vcam::fake::{FakeCamera, FakeDriver, SentObserver};
 use garim_vcam::{ReaderCount, SessionState};
 use support::*;
 
@@ -179,6 +179,8 @@ struct Faults {
     /// The source's drop panics after it told the test: the keeper thread
     /// unwinds out of its last statement.
     source_drop_panics: bool,
+    /// The keeper's [`Timing::needs_shown`]; both switches off unless set.
+    needs_shown: NeedsShown,
 }
 
 type Asks = Arc<dyn Fn(u64) -> Option<Access> + Send + Sync>;
@@ -559,6 +561,7 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
             .unwrap_or(Timing::default().outdated_replace_after),
         reader_gone_after: faults.reader_gone_after,
         reader_unknown_after: faults.reader_unknown_after,
+        needs_shown: faults.needs_shown,
         ..Timing::default()
     };
     let camera = faults.camera.clone().unwrap_or(CameraChoice::Automatic);
@@ -7231,4 +7234,565 @@ fn an_outdated_choice_replaces_a_loop_whose_detector_is_gone_with_one_new_loop_a
     assert_eq!(rig.stopped_with_record(), Some(STOPPED_ON_DETECTOR));
     rig.turns(3);
     assert_eq!(rig.starts(), 2);
+}
+
+// The gate of the window's settings (`Timing::needs_shown`): what a running
+// loop is given while the window does not count as shown. These tests never
+// call `show` (its pass is dated an hour ahead): every pass is dated on the
+// rig's clock with `full_pass` and `logic_pass_after`. The source answers
+// no reader count, and each loop's signals count one reader, so a loop runs
+// on while the window is not shown, kept by its signals. The detector finds
+// nothing and never holds, so after the grace period every frame is
+// `FaceNotFound` under the face-lost setting the loop holds: the policy of
+// the next frame sent says which setting reached the loop.
+
+/// What a frame is sent under once the loop holds the strong blur.
+const BLURRED: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+
+/// How far apart in capture time the gate tests' frames are: past the
+/// grace period, so every frame after the first is `FaceNotFound`.
+const FRAME_GAP_MS: u64 = 600;
+
+/// A rig for the gate, its keeper spawned with `initial`, on `faults` with
+/// the source answering no count and the loops' signals counting one
+/// reader (unless `faults.readers` gives a cell of its own).
+fn gate_rig(initial: Settings, faults: Faults) -> Rig {
+    gate_rig_with(starting(), Arc::new(|_| finding_nothing()), initial, faults)
+}
+
+/// A setup whose detector finds nothing and never holds.
+fn finding_nothing() -> Setup {
+    Setup {
+        detect: script(|_| NOTHING),
+        ..Setup::default()
+    }
+}
+
+/// [`gate_rig`] with the source's `attempts` and `setups`.
+fn gate_rig_with(attempts: Attempts, setups: Setups, initial: Settings, faults: Faults) -> Rig {
+    let readers = faults
+        .readers
+        .clone()
+        .unwrap_or_else(|| Arc::new(Mutex::new(ReaderCount::Known(1))));
+    rig_faulty(
+        attempts,
+        setups,
+        initial,
+        Faults {
+            readers: Some(readers),
+            ..faults
+        },
+    )
+}
+
+impl Rig {
+    /// Delivers the current loop's next frame, [`FRAME_GAP_MS`] of capture
+    /// time after the one before (the first at 0), waits for its send and
+    /// returns the policy it was sent under. The loop must have sent its
+    /// start's neutral frame.
+    fn next_frame_policy(&mut self) -> PolicyOutput {
+        let observer = self.last_feed().observer();
+        self.next_policy_on(&observer)
+    }
+
+    /// [`Rig::next_frame_policy`] read through `observer`, the last loop's
+    /// virtual camera's, for a loop the keeper has not published yet.
+    fn next_policy_on(&mut self, observer: &SentObserver) -> PolicyOutput {
+        let sent = observer.sent();
+        assert!(sent >= 1, "the loop has not sent its start's frame");
+        let n = u32::try_from(sent).unwrap();
+        self.last_feed().deliver(n, FRAME_GAP_MS * (sent - 1));
+        observer.wait_for(sent + 1, GUARD).unwrap();
+        observer.record(sent).unwrap().policy
+    }
+
+    /// Loop `generation` runs and has sent its start's frame and one frame
+    /// past the grace period's start, so the next frame is `FaceNotFound`.
+    fn gated_loop_runs(&mut self, generation: u64) {
+        self.running(generation);
+        self.feed();
+        self.wait_sent(1);
+        self.next_frame_policy();
+    }
+
+    /// A drawn pass, then loop 1 runs past its first frame.
+    fn begin_gated(&mut self) {
+        self.full_pass();
+        self.gated_loop_runs(1);
+    }
+}
+
+/// The rig's premise: the next frame's policy names the face-lost setting
+/// the loop holds, so a test can see "show as is" become the strong blur.
+#[test]
+fn the_gate_rig_tells_show_as_is_from_strong_blur() {
+    for (face_lost, expected) in [
+        (FaceLostSetting::ShowAsIs, AS_IS),
+        (FaceLostSetting::StrongBlur, BLURRED),
+    ] {
+        let mut rig = gate_rig(settings(face_lost), Faults::default());
+        rig.begin_gated();
+        assert_eq!(rig.next_frame_policy(), expected, "{face_lost:?}");
+        assert_eq!(rig.next_frame_policy(), expected, "{face_lost:?}");
+    }
+}
+
+/// Windows' switches without the covering one: "show as is" only.
+const AS_IS_SWITCH: NeedsShown = NeedsShown {
+    as_is: true,
+    covering_off: false,
+};
+
+/// The covering switch alone.
+const COVERING_SWITCH: NeedsShown = NeedsShown {
+    as_is: false,
+    covering_off: true,
+};
+
+const NOT_COVERING: PolicyOutput = PolicyOutput::NotCovering;
+
+/// A gate rig under "show as is" with the "show as is" switch on and a
+/// gate in the source's listing, so a test can hold the keeper's thread.
+fn as_is_gate(faults: Faults) -> Rig {
+    gate_rig(
+        settings(FaceLostSetting::ShowAsIs),
+        Faults {
+            needs_shown: AS_IS_SWITCH,
+            listing_hold: Some(Gate::default()),
+            ..faults
+        },
+    )
+}
+
+/// The default settings with covering off.
+fn covering_off() -> Settings {
+    Settings {
+        covering: garim_core::Covering::Off,
+        ..settings(FaceLostSetting::StrongBlur)
+    }
+}
+
+/// A count cell for the source's `readers` (`Faults::demand`).
+fn count(readers: u32) -> Option<Arc<Mutex<ReaderCount>>> {
+    Some(Arc::new(Mutex::new(ReaderCount::Known(readers))))
+}
+
+impl Rig {
+    /// Holds the keeper's thread inside a listing of the cameras (the
+    /// rig's `listing_hold`), so no turn runs until the rig drops: what a
+    /// frame shows after a call of the window's was written by that call.
+    /// Once per rig: the gate stays open once opened.
+    fn hold_keeper(&self) {
+        self.keeper().list_cameras();
+        self.faults
+            .listing_hold
+            .as_ref()
+            .expect("a rig with a listing gate")
+            .wait_entered();
+    }
+}
+
+#[test]
+fn a_signals_kept_loop_gets_the_default_when_the_window_says_it_is_not_shown() {
+    let mut rig = as_is_gate(Faults::default());
+    rig.begin_gated();
+    assert_eq!(rig.next_frame_policy(), AS_IS, "premise");
+    rig.keeper().not_shown();
+    rig.wait_turn();
+    assert_eq!(
+        rig.view().phase,
+        Phase::Running,
+        "premise: the signals keep it"
+    );
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+#[test]
+fn a_signals_kept_loop_gets_the_default_when_the_session_locks() {
+    let mut rig = as_is_gate(Faults::default());
+    rig.begin_gated();
+    assert_eq!(rig.next_frame_policy(), AS_IS, "premise");
+    rig.hold_keeper();
+    rig.keeper().set_locked(true);
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+/// A listing on Windows can take about 20 s; the call itself closes the
+/// gate meanwhile.
+#[test]
+fn the_gate_closes_in_the_call_while_the_keeper_is_listing_cameras() {
+    let mut rig = as_is_gate(Faults::default());
+    rig.begin_gated();
+    assert_eq!(rig.next_frame_policy(), AS_IS, "premise");
+    rig.hold_keeper();
+    rig.keeper().not_shown();
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+/// The window's own order: entering Settings asks for the list
+/// (`set_screen`), then Settings' first pass begins and reports the window
+/// not shown.
+#[test]
+fn opening_settings_then_the_first_pass_of_settings_gates_while_the_list_is_being_made() {
+    let mut rig = as_is_gate(Faults::default());
+    rig.begin_gated();
+    assert_eq!(rig.next_frame_policy(), AS_IS, "premise");
+    rig.hold_keeper();
+    rig.alive(rig.now());
+    rig.keeper().not_shown();
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+#[test]
+fn a_drawn_pass_opens_the_gate_in_that_call() {
+    let mut rig = as_is_gate(Faults::default());
+    rig.begin_gated();
+    rig.keeper().not_shown();
+    rig.wait_turn();
+    assert_eq!(rig.next_frame_policy(), BLURRED, "premise");
+    rig.hold_keeper();
+    rig.full_pass();
+    assert_eq!(rig.next_frame_policy(), AS_IS);
+}
+
+/// An unlock forgets the window's passes: only the next drawn pass opens
+/// the gate again.
+#[test]
+fn an_unlock_keeps_the_gate_closed_until_the_next_drawn_pass() {
+    let mut rig = as_is_gate(Faults::default());
+    rig.begin_gated();
+    rig.keeper().set_locked(true);
+    rig.wait_turn();
+    assert_eq!(rig.next_frame_policy(), BLURRED, "premise");
+    rig.keeper().set_locked(false);
+    rig.wait_turn();
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+    rig.hold_keeper();
+    rig.full_pass();
+    assert_eq!(rig.next_frame_policy(), AS_IS);
+}
+
+/// No pass at all and no call: inside the stall bound the window still
+/// counts as shown (a reading of the lease alone would gate at once); past
+/// it, the next turn gates.
+#[test]
+fn a_stall_bound_lapse_with_no_call_gates_the_loop_on_the_next_turn() {
+    let mut rig = as_is_gate(Faults {
+        stall_bound: Some(STALL),
+        ..Faults::default()
+    });
+    rig.begin_gated();
+    rig.advance(SIXTEEN);
+    rig.wait_turn();
+    assert_eq!(rig.next_frame_policy(), AS_IS, "inside the bound");
+    rig.advance(STALL - SIXTEEN + Duration::from_millis(1));
+    rig.wait_turn();
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+/// Passes that draw nothing for a lease release the window (the stall
+/// rule); no call says so, and the next turn gates.
+#[test]
+fn a_lease_lapse_with_logic_passes_gates_the_loop() {
+    let mut rig = as_is_gate(Faults {
+        stall_bound: Some(STALL),
+        ..Faults::default()
+    });
+    rig.begin_gated();
+    for _ in 0..4 {
+        rig.logic_pass_after(LOGIC_GAP);
+    }
+    rig.wait_turn();
+    assert_eq!(rig.next_frame_policy(), AS_IS, "premise: within the lease");
+    rig.logic_pass_after(LOGIC_GAP);
+    rig.wait_turn();
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+/// The window changes the user's settings while the gate is closed: the
+/// loop gets the new render settings (its cover is built again for them)
+/// and still the strong blur.
+#[test]
+fn settings_changed_by_the_window_while_the_gate_is_closed_stay_gated() {
+    let mut rig = as_is_gate(Faults::default());
+    rig.begin_gated();
+    rig.keeper().not_shown();
+    rig.wait_turn();
+    assert_eq!(rig.next_frame_policy(), BLURRED, "premise");
+    let builds = rig.last_feed().cover.builds();
+    rig.hold_keeper();
+    rig.keeper().set_settings(Settings {
+        render: render(OTHER_COLOUR),
+        ..settings(FaceLostSetting::ShowAsIs)
+    });
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+    assert!(
+        rig.last_feed().cover.builds() > builds,
+        "the new render settings did not reach the loop"
+    );
+}
+
+/// A reader starts a loop while the window was never shown: the start
+/// itself is given the default.
+#[test]
+fn a_loop_started_while_the_window_is_not_shown_gets_the_default_from_its_start() {
+    let mut rig = as_is_gate(Faults {
+        demand: count(1),
+        ..Faults::default()
+    });
+    rig.gated_loop_runs(1);
+    let given = rig.starts.lock().unwrap()[0];
+    assert_eq!(given.face_lost, FaceLostSetting::StrongBlur);
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+/// The source's count keeps the loop once the window goes (the loop's own
+/// signals may not have a count yet when the start returns); no reader
+/// starts one.
+fn slow_start_rig(needs_shown: NeedsShown, faults: Faults) -> Rig {
+    gate_rig_with(
+        Arc::new(|k| {
+            if k == 0 {
+                Attempt::HoldThenStart
+            } else {
+                Attempt::Start
+            }
+        }),
+        Arc::new(|_| finding_nothing()),
+        settings(FaceLostSetting::ShowAsIs),
+        Faults {
+            needs_shown,
+            demand: count(1),
+            reader_starts_off: true,
+            ..faults
+        },
+    )
+}
+
+#[test]
+fn a_window_gone_during_a_slow_start_gates_the_first_frame() {
+    let mut rig = slow_start_rig(AS_IS_SWITCH, Faults::default());
+    rig.full_pass();
+    rig.gate.wait_entered();
+    rig.keeper().not_shown();
+    rig.gate.open();
+    rig.gated_loop_runs(1);
+    assert_eq!(
+        rig.starts.lock().unwrap()[0].face_lost,
+        FaceLostSetting::ShowAsIs,
+        "premise: the start was given the user's value"
+    );
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+/// A regression test: today's path for a change made inside a start.
+#[test]
+fn settings_changed_during_a_slow_start_reach_the_loop_when_it_returns() {
+    let mut rig = slow_start_rig(NeedsShown::default(), Faults::default());
+    rig.full_pass();
+    rig.gate.wait_entered();
+    rig.keeper()
+        .set_settings(settings(FaceLostSetting::StrongBlur));
+    rig.gate.open();
+    rig.gated_loop_runs(1);
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+/// The loop is published only after the access state is read, so the test
+/// holds that read and reads the frames through the virtual camera's own
+/// observer, which the camera's script hands out once it is made.
+#[test]
+fn a_window_gone_during_a_start_is_gated_before_the_access_state_is_read() {
+    let (observers, made) = mpsc::channel::<SentObserver>();
+    let access = Gate::default();
+    let mut rig = gate_rig_with(
+        Arc::new(|k| {
+            if k == 0 {
+                Attempt::HoldThenStart
+            } else {
+                Attempt::Start
+            }
+        }),
+        Arc::new(move |_| {
+            let observers = observers.clone();
+            Setup {
+                camera: Box::new(move |camera: &mut FakeCamera| {
+                    let _ = observers.send(camera.observer());
+                }),
+                ..finding_nothing()
+            }
+        }),
+        settings(FaceLostSetting::ShowAsIs),
+        Faults {
+            needs_shown: AS_IS_SWITCH,
+            demand: count(1),
+            reader_starts_off: true,
+            access_hold: Some(access.clone()),
+            ..Faults::default()
+        },
+    );
+    rig.full_pass();
+    rig.gate.wait_entered();
+    rig.keeper().not_shown();
+    rig.gate.open();
+    access.wait_entered();
+    rig.feed();
+    let observer = made.recv_timeout(GUARD).expect("the camera was not made");
+    observer.wait_for(1, GUARD).unwrap();
+    rig.next_policy_on(&observer);
+    assert_eq!(rig.next_policy_on(&observer), BLURRED);
+    let view = rig.answers(Keeper::view);
+    assert_eq!(view.phase, Phase::Starting, "premise: the access is held");
+}
+
+/// A start that failed while the window was shown, given "show as is",
+/// leaves no record for the next start, made for a reader while the
+/// window is not shown: that start's settings are the default. Runs on a
+/// source that answers a count (a known zero, then one), with reader starts
+/// allowed (the rig's default) and their spacing zero, so a reader carries
+/// the second start while the window is not shown.
+#[test]
+fn a_failed_start_while_shown_does_not_leave_its_value_for_a_start_made_while_not_shown() {
+    let rig = gate_rig_with(
+        Arc::new(|k| {
+            if k == 0 {
+                Attempt::Fail(ABSENT)
+            } else {
+                Attempt::Start
+            }
+        }),
+        Arc::new(|_| finding_nothing()),
+        settings(FaceLostSetting::ShowAsIs),
+        Faults {
+            needs_shown: AS_IS_SWITCH,
+            demand: count(0),
+            spacing: Some(Duration::ZERO),
+            ..Faults::default()
+        },
+    );
+    rig.full_pass();
+    rig.wait(|view| view.start_error == Some(start_failed(ABSENT)));
+    rig.keeper().not_shown();
+    rig.readers_now(ReaderCount::Known(1));
+    rig.running(1);
+    let starts = rig.starts.lock().unwrap().clone();
+    assert_eq!(starts[0].face_lost, FaceLostSetting::ShowAsIs, "premise");
+    assert_eq!(starts[1].face_lost, FaceLostSetting::StrongBlur);
+}
+
+/// A frame "show as is" sent and held for sending again is not sent again
+/// once the gate closed: the settings it was drawn under are no longer the
+/// loop's. The loop sends the last frame again every 0.9 s while it may,
+/// and times its capture out after 1.9 s; a frame sent again after the
+/// call is at the second send from it on (the first may be one whose check
+/// came before the call, which the rule allows).
+#[test]
+fn a_held_as_is_frame_is_not_resent_after_the_gate_closes() {
+    let mut rig = gate_rig_with(
+        starting(),
+        Arc::new(|_| Setup {
+            limits: Limits {
+                capture_timeout: Duration::from_millis(1_900),
+                output_limit: Duration::from_secs(2),
+            },
+            ..finding_nothing()
+        }),
+        settings(FaceLostSetting::ShowAsIs),
+        Faults {
+            needs_shown: AS_IS_SWITCH,
+            listing_hold: Some(Gate::default()),
+            ..Faults::default()
+        },
+    );
+    rig.begin_gated();
+    assert_eq!(rig.next_frame_policy(), AS_IS, "premise");
+    rig.hold_keeper();
+    rig.keeper().not_shown();
+    let observer = rig.last_feed().observer();
+    let after = observer.sent();
+    observer.wait_for(after + 2, GUARD).unwrap();
+    let second = observer.record(after + 1).unwrap();
+    let resent = observer.was_resent(after + 1).unwrap();
+    assert!(
+        !(resent && second.policy == AS_IS),
+        "the bare frame was sent again after the gate closed"
+    );
+}
+
+#[test]
+fn a_drawn_pass_behind_the_lock_keeps_the_gate_closed() {
+    let mut rig = as_is_gate(Faults::default());
+    rig.begin_gated();
+    rig.keeper().set_locked(true);
+    rig.wait_turn();
+    assert_eq!(rig.next_frame_policy(), BLURRED, "premise");
+    rig.hold_keeper();
+    rig.full_pass();
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+/// macOS and Linux: no switch, so the loop gets the user's setting whether
+/// the window is shown, not shown or locked.
+#[test]
+fn without_the_switch_the_loop_gets_show_as_is_throughout() {
+    let mut rig = gate_rig(settings(FaceLostSetting::ShowAsIs), Faults::default());
+    rig.begin_gated();
+    assert_eq!(rig.next_frame_policy(), AS_IS);
+    rig.keeper().not_shown();
+    rig.wait_turn();
+    assert_eq!(rig.next_frame_policy(), AS_IS);
+    rig.keeper().set_locked(true);
+    rig.wait_turn();
+    assert_eq!(rig.next_frame_policy(), AS_IS);
+}
+
+/// A loop the source's count keeps is gated as one its signals keep.
+#[test]
+fn a_counted_reader_kept_loop_is_gated_alike() {
+    let mut rig = as_is_gate(Faults {
+        demand: count(1),
+        reader_starts_off: true,
+        ..Faults::default()
+    });
+    rig.begin_gated();
+    assert_eq!(rig.next_frame_policy(), AS_IS, "premise");
+    rig.hold_keeper();
+    rig.keeper().not_shown();
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+#[test]
+fn under_the_covering_switch_covering_off_becomes_on_while_not_shown_and_off_again_when_shown() {
+    let mut rig = gate_rig(
+        covering_off(),
+        Faults {
+            needs_shown: COVERING_SWITCH,
+            listing_hold: Some(Gate::default()),
+            ..Faults::default()
+        },
+    );
+    rig.begin_gated();
+    assert_eq!(rig.next_frame_policy(), NOT_COVERING, "premise");
+    rig.hold_keeper();
+    rig.keeper().not_shown();
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+    rig.full_pass();
+    assert_eq!(rig.next_frame_policy(), NOT_COVERING);
+}
+
+#[test]
+fn with_only_the_as_is_switch_covering_off_is_left_alone() {
+    let mut rig = gate_rig(
+        covering_off(),
+        Faults {
+            needs_shown: AS_IS_SWITCH,
+            listing_hold: Some(Gate::default()),
+            ..Faults::default()
+        },
+    );
+    rig.begin_gated();
+    assert_eq!(rig.next_frame_policy(), NOT_COVERING, "premise");
+    rig.hold_keeper();
+    rig.keeper().not_shown();
+    assert_eq!(rig.next_frame_policy(), NOT_COVERING);
 }

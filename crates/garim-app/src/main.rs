@@ -424,9 +424,10 @@ mod tests {
             let whole = run.contains("keeper_and_saved(") && run.contains("Box::new(app)");
             assert!(whole, "{ending:?}: not run's whole body: {run}");
             // A slice that missed run's closing line runs on to the end of
-            // the file: `run` is about 50 lines long.
+            // the file. `run` is about a hundred lines long; the bound only
+            // shows that the slice did not run on into the rest of the file.
             let count = run.lines().count();
-            assert!(count < 100, "{ending:?}: {count} lines, not run's alone");
+            assert!(count < 150, "{ending:?}: {count} lines, not run's alone");
             assert!(!run.contains("load_camera"), "run reads the file: {run}");
         }
     }

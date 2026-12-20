@@ -302,8 +302,8 @@ impl NeutralCounts {
 }
 
 /// Counts for the log of how late the loop runs, and of the pairs it did
-/// not send because covering was switched on again; kept by the output
-/// thread. It also carries the background effect's two frame counts for
+/// not send because covering was switched on again or "show as is" no
+/// longer held; kept by the output thread. It also carries the background effect's two frame counts for
 /// the "loop stopped" line.
 /// Buckets are by length: [up to 0.5 s, up to 1 s, longer or not computable].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,6 +333,12 @@ pub struct Timing {
     /// and before the frame left (`output.rs`, `send_pair`). Not logged:
     /// up to three per switch, read by tests.
     pub skipped_not_covering: u64,
+    /// Pairs planned "show as is" that were not sent because the output
+    /// thread read another face-lost setting: before the draw, or after it
+    /// and before the frame left (`output.rs`, `send_pair`). On the "loop
+    /// stopped" line: on Windows it counts what the window's going away
+    /// withheld.
+    pub skipped_as_is: u64,
     /// Composed frames the driver took while the background effect was on,
     /// the neutral frame not counted: a frame the plan sends neutral while
     /// the effect is on (a plan too old, the neutral frame owed after a send
@@ -382,6 +388,7 @@ impl Timing {
         resent: 0,
         sent_late: 0,
         skipped_not_covering: 0,
+        skipped_as_is: 0,
         effect_frames: 0,
         matte_frames: [0; 2],
         matte_gaps: 0,
@@ -437,6 +444,12 @@ impl Status {
     /// covering was read on again (`Timing::skipped_not_covering`).
     pub(super) fn count_not_covering_skip(&mut self) {
         self.timing.skipped_not_covering += 1;
+    }
+
+    /// Counts one pair planned "show as is" that was not sent because
+    /// another face-lost setting was read (`Timing::skipped_as_is`).
+    pub(super) fn count_as_is_skip(&mut self) {
+        self.timing.skipped_as_is += 1;
     }
 
     /// Counts one send's outcome in `refused_runs` and `refused_in_run`:
@@ -570,6 +583,7 @@ fn log_stop(after: &Status) {
         late_sends = after.timing.late_sends,
         resent = after.timing.resent,
         sent_late = after.timing.sent_late,
+        skipped_as_is = after.timing.skipped_as_is,
         effect_frames = after.timing.effect_frames,
         // By the matte's size, in `garim_render::MATTE_SIZES`' order.
         matte_frames_0 = after.timing.matte_frames[0],
@@ -629,6 +643,7 @@ mod tests {
                 resent: 1,
                 sent_late: 1,
                 skipped_not_covering: 1,
+                skipped_as_is: 1,
                 effect_frames: 1,
                 matte_frames: [1, 0],
                 matte_gaps: 1,
@@ -647,6 +662,7 @@ mod tests {
         resent: 9,
         sent_late: 10,
         skipped_not_covering: 11,
+        skipped_as_is: 36,
         effect_frames: 12,
         matte_frames: [13, 14],
         matte_gaps: 15,
@@ -1011,6 +1027,7 @@ mod tests {
             ["loop stopped sent=11 neutral_sent=5 \
                  neutral_causes=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0] not_sent=6 late=7 dropped_pairs=8 capture_timeouts=9 \
                  gaps=[2, 3, 4] late_ages=[5, 6, 7] late_sends=8 resent=9 sent_late=10 \
+                 skipped_as_is=36 \
                  effect_frames=12 matte_frames_0=13 matte_frames_1=14 matte_gaps=15 \
                  matte_ages=[16, 17, 18, 19, 20, 21, 22, 23] \
                  matte_runs_0=[24, 25, 26, 27, 28, 29] matte_runs_1=[30, 31, 32, 33, 34, 35]"]
