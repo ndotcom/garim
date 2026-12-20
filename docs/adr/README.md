@@ -36,4 +36,4 @@ the `/adr` skill.
 | [0028](0028-the-background-effect.md) | The background effect: blur or a picture behind the person, from MediaPipe's landscape Selfie Segmenter converted by Garim, on a thread of its own | accepted |
 | [0029](0029-garim-updates-itself.md) | Garim updates itself: on macOS it checks, downloads and installs by itself, on by default | accepted |
 | [0030](0030-the-users-own-picture-as-the-cover.md) | The user's own picture as the cover: the system's open panel on macOS and Windows, a bounded reader, one stored copy | accepted |
-| [0031](0031-generated-default-backgrounds.md) | The default backgrounds are 24 generated pictures, bundled under the rule for generated images | proposed |
+| [0031](0031-generated-default-backgrounds.md) | The default backgrounds are 24 generated pictures, bundled under the rule for generated images | accepted |
