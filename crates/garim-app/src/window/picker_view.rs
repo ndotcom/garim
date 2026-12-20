@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The background picker's screen (`docs/ui-spec.md` section 4.4): the
-//! nine bundled pictures as thumbnails.
+//! bundled pictures as thumbnails, in a grid that scrolls under the preview.
 //!
 //! Invariants:
 //! - A thumbnail is made on the window's thread, at most one per pass, and
 //!   never on a loop's thread: a photograph's decode took 21 to 26 ms in a
 //!   release build on an Apple M1, so the first open of the picker spreads
-//!   the nine over nine passes, with a placeholder in each tile until its
-//!   picture is ready.
+//!   the pictures over as many passes, with a placeholder in each tile
+//!   until its picture is ready.
 //! - A picture that does not decode is tried once: its tile keeps the
 //!   placeholder, and the decoder's one warning names it.
-//! - The nine thumbnails, 182 × 102 RGBA each, hold about 0.7 MB.
+//! - The thumbnails are 182 × 102 RGBA each: about 74 kB a picture.
+//! - The grid takes the height left under the preview and no more; when
+//!   the screen opens, the chosen picture's row is in view.
 
 use egui::{
     Color32, ColorImage, CornerRadius, Id, Painter, Pos2, Rect, Sense, TextureHandle,
@@ -21,8 +23,11 @@ use crate::artwork::{BackgroundPicture, Encoded, bgra_pixels, encoded};
 use crate::i18n::Strings;
 use crate::theme::tokens::{self, radius, space};
 use crate::window::controls::badge;
-use crate::window::group::focus_ring;
+use crate::window::group::{RING, focus_ring};
 use crate::window::picture_grid::{COLUMNS, Tile, TileLook, picture_grid};
+
+/// How many pictures the picker shows.
+const COUNT: usize = BackgroundPicture::ALL.len();
 
 /// The picker's title in its top bar.
 pub(crate) const TITLE_ID: &str = "picker-title";
@@ -42,7 +47,8 @@ pub(crate) const PICTURE_IDS: [&str; 9] = [
     "picker-picture-studio",
 ];
 
-/// The grid under the preview: the nine pictures, `chosen` badged, at the
+/// The grid under the preview, in a vertical scroll area that takes the
+/// height `ui` has left and no more: the pictures, `chosen` badged, at the
 /// window's side margins `space-x4` below what `ui` has placed; four tiles
 /// to a row, `space-x2` apart, each 16:9. Returns the picture activated in
 /// this pass, if any (it may be `chosen`). A tile whose thumbnail is not
@@ -52,15 +58,66 @@ pub(crate) fn picker(
     strings: &Strings,
     chosen: BackgroundPicture,
     thumbs: &BackgroundThumbs,
+    opening: bool,
+) -> Option<BackgroundPicture> {
+    let at = BackgroundPicture::ALL
+        .iter()
+        .position(|picture| *picture == chosen)
+        .unwrap_or(0);
+    // Not animated, as Settings' list: an animated area lands a keyboard
+    // move a pass late. egui's floor of 64 points for a scrolled area
+    // would run past the room left under the preview.
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt(SCROLL_SALT)
+        .auto_shrink([false; 2])
+        .animated(false)
+        .min_scrolled_height(0.0);
+    if opening {
+        let viewport = ui.available_height();
+        let tile = tile_size(ui.available_width());
+        let lead = lead(ui.spacing());
+        // A fresh state, as the area derives its id: the last visit's
+        // bounds and velocity would move the offset after this pass's
+        // layout. The offset itself can be given only through the builder.
+        let id = ui.make_persistent_id(egui::IdSalt::new(SCROLL_SALT));
+        egui::scroll_area::State::default().store(ui.ctx(), id);
+        area = area.vertical_scroll_offset(opening_offset(at / COLUMNS, tile.y, lead, viewport));
+    }
+    area.show(ui, |ui| grid(ui, strings, at, thumbs)).inner
+}
+
+/// The id salt of the picker's scroll area.
+const SCROLL_SALT: &str = "garim-picker-grid-scroll";
+
+/// The room the focus ring needs under the last row: it is drawn [`RING`]
+/// out and [`RING`] wide, and the area clips at its edge.
+const TAIL: f32 = 2.0 * RING;
+
+/// The scroll that puts row `row` of tiles `tile` high, under `lead`, in a
+/// view `viewport` high by the least from the top: none for a row in the
+/// first view, the row's lower edge and [`TAIL`] at the view's lower edge
+/// for a lower row, the row's top for a view lower than the row.
+fn opening_offset(row: usize, tile: f32, lead: f32, viewport: f32) -> f32 {
+    let top = lead + row as f32 * (tile + space::X2);
+    let bottom = top + tile + TAIL;
+    // An offset past the content's end is clamped by egui.
+    (bottom - viewport).max(0.0).min(top)
+}
+
+/// The grid itself, laid out from the top of `ui`, with the picture at
+/// `at` chosen; as [`picker`].
+fn grid(
+    ui: &mut Ui,
+    strings: &Strings,
+    at: usize,
+    thumbs: &BackgroundThumbs,
 ) -> Option<BackgroundPicture> {
     let palette = tokens::palette(ui.ctx().theme());
-    let lead = (space::X4 - ui.spacing().item_spacing.y).max(0.0);
+    let lead = lead(ui.spacing());
     let width = ui.available_width();
-    let inner = width - 2.0 * space::X4;
-    let side = (inner - (COLUMNS as f32 - 1.0) * space::X2) / COLUMNS as f32;
-    let tile = vec2(side, (side * 9.0 / 16.0).round());
+    let tile = tile_size(width);
     let rows = BackgroundPicture::ALL.len().div_ceil(COLUMNS) as f32;
-    let height = lead + rows * tile.y + (rows - 1.0) * space::X2;
+    let height = lead + rows * tile.y + (rows - 1.0) * space::X2 + TAIL;
     let (whole, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let origin = pos2(whole.left() + space::X4, whole.top() + lead);
     let names = PICTURE_IDS.map(|id| strings.label(id));
@@ -75,10 +132,6 @@ pub(crate) fn picker(
     let area = tiles
         .iter()
         .fold(Rect::NOTHING, |area, tile| area.union(tile.rect));
-    let at = BackgroundPicture::ALL
-        .iter()
-        .position(|picture| *picture == chosen)
-        .unwrap_or(0);
     let label = strings.label(GRID_ID);
     let id = Id::unique("garim-picker-grid");
     let picked = picture_grid(
@@ -93,6 +146,20 @@ pub(crate) fn picker(
         },
     );
     picked.and_then(|index| BackgroundPicture::ALL.get(index).copied())
+}
+
+/// The room above the first row: `space-x4` under what `ui` placed, less
+/// the item spacing egui already leaves there.
+fn lead(spacing: &egui::style::Spacing) -> f32 {
+    (space::X4 - spacing.item_spacing.y).max(0.0)
+}
+
+/// A tile's size in a picker `width` wide: four to a row inside the
+/// window's side margins, `space-x2` apart, 16:9 with a whole height.
+fn tile_size(width: f32) -> egui::Vec2 {
+    let inner = width - 2.0 * space::X4;
+    let side = (inner - (COLUMNS as f32 - 1.0) * space::X2) / COLUMNS as f32;
+    vec2(side, (side * 9.0 / 16.0).round())
 }
 
 /// The rectangle of the tile at `index` of a grid whose first tile is at
@@ -145,11 +212,11 @@ enum Thumb {
     Ready(TextureHandle),
 }
 
-/// The thumbnails of the nine background pictures, in
+/// The thumbnails of the background pictures, in
 /// [`BackgroundPicture::ALL`]'s order, made lazily ([`Self::make_one`]).
 pub(crate) struct BackgroundThumbs {
-    sources: [Encoded; 9],
-    thumbs: [Thumb; 9],
+    sources: [Encoded; COUNT],
+    thumbs: [Thumb; COUNT],
 }
 
 impl BackgroundThumbs {
@@ -160,7 +227,7 @@ impl BackgroundThumbs {
 
     /// Thumbnails of `sources`, named in the logs as the bundled pictures
     /// at their places are; none made yet.
-    pub(crate) fn from_sources(sources: [Encoded; 9]) -> BackgroundThumbs {
+    pub(crate) fn from_sources(sources: [Encoded; COUNT]) -> BackgroundThumbs {
         BackgroundThumbs {
             sources,
             thumbs: std::array::from_fn(|_| Thumb::NotTried),

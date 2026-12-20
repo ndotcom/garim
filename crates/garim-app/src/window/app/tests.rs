@@ -21694,6 +21694,153 @@ fn a_tile_clicked_on_the_picker_is_chosen() {
     rig.finish();
 }
 
+/// A window lower than the product allows (its least height is
+/// [`tokens::WINDOW_HEIGHT`]). The preview and the bars above the grid take
+/// 310.25 points at any height, so this leaves the grid about 100: one
+/// whole row of pictures and part of the next. It stands in for more
+/// pictures than the picker holds, which is sound because the grid's
+/// layout depends only on the height left under the preview.
+const PICKER_SHORT: f32 = 410.0;
+
+/// One pass of `app` with `events` in the [`PICKER_SHORT`] window.
+fn picker_short_pass(ctx: &egui::Context, app: &mut App, events: Vec<Event>) -> Tree {
+    frame_high(ctx, (PICKER_SHORT, true), events, |ui| app.both(ui))
+}
+
+/// A click at `at`, as the events of three passes (move, press, release).
+fn picker_short_click(at: Pos2) -> [Vec<Event>; 3] {
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    [
+        vec![Event::PointerMoved(at)],
+        vec![button(true)],
+        vec![button(false)],
+    ]
+}
+
+/// A tile of the last row, out of view in the [`PICKER_SHORT`] window, is
+/// scrolled into view with the wheel and chosen by a click.
+#[test]
+fn a_tile_reached_by_scrolling_is_picked_like_any_other() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    let backgrounds = app.backgrounds.clone().expect("pictures");
+    let rig = picks_on(&mut app, &backgrounds, |_| None);
+    picker_short_pass(&ctx, &mut app, Vec::new());
+    app.set_screen(&ctx, Screen::Picker);
+    let mut tree = picker_short_pass(&ctx, &mut app, Vec::new());
+    let seen = bounds(tree.of_role(Role::ListBox).expect("no grid"));
+    let studio = app.strings.label("picker-picture-studio");
+    let tile = |tree: &Tree| bounds(tree.named(&studio).expect("no tile"));
+    assert!(
+        tile(&tree).top() >= PICKER_SHORT,
+        "premise: {:?}",
+        tile(&tree)
+    );
+    for _ in 0..20 {
+        if seen.contains_rect(tile(&tree)) {
+            break;
+        }
+        tree = picker_short_pass(&ctx, &mut app, wheel_at(seen.center(), -40.0));
+    }
+    assert!(
+        seen.contains_rect(tile(&tree)),
+        "{seen:?} {:?}",
+        tile(&tree)
+    );
+    for events in picker_short_click(tile(&tree).center()) {
+        picker_short_pass(&ctx, &mut app, events);
+    }
+    assert_eq!(app.saved.user.background_picture, BackgroundPicture::Studio);
+    rig.began(BackgroundPicture::Studio);
+    rig.finish();
+}
+
+/// An app with pictures storing `chosen`, after one main pass in the
+/// [`PICKER_SHORT`] window.
+fn short_with(chosen: BackgroundPicture) -> (egui::Context, App) {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    let user = UserSettings {
+        background_picture: chosen,
+        ..under_the_picture()
+    };
+    app.saved = Saved::new(user, CameraChoice::Automatic, None);
+    picker_short_pass(&ctx, &mut app, Vec::new());
+    (ctx, app)
+}
+
+/// Whether the tile of `picture` lies whole inside the grid's visible part
+/// in `tree`.
+fn tile_in_view(app: &App, tree: &Tree, picture: BackgroundPicture) -> bool {
+    let seen = bounds(tree.of_role(Role::ListBox).expect("no grid"));
+    let name = app
+        .strings
+        .label(&format!("picker-picture-{}", picture.name()));
+    seen.contains_rect(bounds(tree.named(&name).expect("no tile")))
+}
+
+/// The picker opened with a picture of the last row chosen shows it on its
+/// first drawn pass.
+#[test]
+fn the_chosen_tile_is_in_view_when_the_picker_opens() {
+    let (ctx, mut app) = short_with(BackgroundPicture::Studio);
+    app.set_screen(&ctx, Screen::Picker);
+    let tree = picker_short_pass(&ctx, &mut app, Vec::new());
+    assert!(tile_in_view(&app, &tree, BackgroundPicture::Studio));
+}
+
+/// The bounds of the tile of `picture` in `tree`.
+fn tile_bounds(app: &App, tree: &Tree, picture: BackgroundPicture) -> Rect {
+    let name = app
+        .strings
+        .label(&format!("picker-picture-{}", picture.name()));
+    bounds(tree.named(&name).expect("no tile"))
+}
+
+/// Hiding the window to the tray and showing it again on the picker is not
+/// an opening: the grid stays where the wheel left it.
+#[test]
+fn showing_the_window_again_on_the_picker_keeps_the_grids_position() {
+    let (ctx, mut app) = short_with(START);
+    app.set_screen(&ctx, Screen::Picker);
+    let tree = picker_short_pass(&ctx, &mut app, Vec::new());
+    let opened = tile_bounds(&app, &tree, BackgroundPicture::Studio);
+    let over = bounds(tree.of_role(Role::ListBox).expect("no grid")).center();
+    picker_short_pass(&ctx, &mut app, wheel_at(over, -40.0));
+    for _ in 0..10 {
+        picker_short_pass(&ctx, &mut app, Vec::new());
+    }
+    let tree = picker_short_pass(&ctx, &mut app, Vec::new());
+    let wheeled = tile_bounds(&app, &tree, BackgroundPicture::Studio);
+    assert!(
+        wheeled.top() < opened.top(),
+        "premise: {opened:?} {wheeled:?}"
+    );
+    app.hide(&ctx);
+    picker_short_pass(&ctx, &mut app, Vec::new());
+    app.show_window(&ctx);
+    let tree = picker_short_pass(&ctx, &mut app, Vec::new());
+    assert_eq!(tile_bounds(&app, &tree, BackgroundPicture::Studio), wheeled);
+}
+
+/// The picker opened while the window is hidden: the passes that draw
+/// nothing leave the opening to the first pass that draws the picker.
+#[test]
+fn an_opening_asked_while_the_window_is_hidden_shows_the_chosen_tile_when_it_is_shown() {
+    let (ctx, mut app) = short_with(BackgroundPicture::Studio);
+    app.hide(&ctx);
+    app.set_screen(&ctx, Screen::Picker);
+    picker_short_pass(&ctx, &mut app, Vec::new());
+    app.show_window(&ctx);
+    let tree = picker_short_pass(&ctx, &mut app, Vec::new());
+    assert!(tile_in_view(&app, &tree, BackgroundPicture::Studio));
+}
+
 /// The strip's 다시 시도 on the picker, clicked by an assistive client,
 /// starts again as on the main screen.
 #[test]
@@ -21855,7 +22002,13 @@ fn the_picker_shows_what_the_main_view_shows() {
         });
         let mut thumbs = crate::window::picker_view::BackgroundThumbs::new();
         let picker = frame(&themed(), Vec::new(), |ui| {
-            paint_picker(ui, System::Macos, &strings, &shown, (&user, &mut thumbs));
+            paint_picker(
+                ui,
+                System::Macos,
+                &strings,
+                &shown,
+                (&user, &mut thumbs, false),
+            );
         });
         if let Some(warning) = shown.view.bare_output_warning() {
             let warning = strings.text(warning);

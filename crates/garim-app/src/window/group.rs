@@ -47,7 +47,7 @@ use crate::theme::tokens::Palette;
 /// The focus ring's width and its distance from the item: `.app
 /// :focus-visible` in `design/components.css` (`outline: 2px`,
 /// `outline-offset: 2px`).
-const RING: f32 = 2.0;
+pub(crate) const RING: f32 = 2.0;
 
 /// One item of a group: its accessible name, which is also the name shown,
 /// and where it is.
