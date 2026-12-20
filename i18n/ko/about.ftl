@@ -146,10 +146,10 @@ licences-fluent-pseudo = fluent-pseudo
 # draft (licences screen): not yet confirmed by the maintainer
 licences-fluent-pseudo-licence = Apache-2.0 또는 MIT
 # draft (licences screen): not yet confirmed by the maintainer
-licences-photographs = 배경 사진
-# A licence line in words; keep "CC0 1.0" and "Wikimedia Commons" as they are.
+licences-backgrounds = 기본 배경 이미지
+# A licence line in words; keep the identifiers as they are.
 # draft (licences screen): not yet confirmed by the maintainer
-licences-photographs-licence = CC0 1.0 (Wikimedia Commons에 게시된 대로)
+licences-backgrounds-licence = OpenAI 이미지 생성으로 만든 이미지예요. 저작권이 미치는 범위에서 GPL-3.0-or-later
 # A name.
 licences-libdshowcapture = libdshowcapture
 # A name.

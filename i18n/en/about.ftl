@@ -162,10 +162,10 @@ licences-fluent-pseudo = fluent-pseudo
 # draft (licences screen): not yet confirmed by the maintainer
 licences-fluent-pseudo-licence = Apache-2.0 or MIT
 # draft (licences screen): not yet confirmed by the maintainer
-licences-photographs = Background photographs
-# A licence line in words; keep "CC0 1.0" and "Wikimedia Commons" as they are.
+licences-backgrounds = Default background images
+# A licence line in words; keep the identifiers as they are.
 # draft (licences screen): not yet confirmed by the maintainer
-licences-photographs-licence = CC0 1.0, as published on Wikimedia Commons
+licences-backgrounds-licence = Generated with OpenAI image generation; GPL-3.0-or-later, to the extent they are subject to copyright
 # A name.
 licences-libdshowcapture = libdshowcapture
 # A name.

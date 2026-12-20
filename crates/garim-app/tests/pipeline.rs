@@ -6004,8 +6004,10 @@ fn a_pick_during_a_stand_blurs_that_face() {
     }
     .start();
     stood_after_the_first_run(&mut harness);
-    let sea = BackgroundPicture::Sea;
-    harness.pipeline().set_settings(picture_named(sea.id()));
+    let cool_living = BackgroundPicture::CoolLiving;
+    harness
+        .pipeline()
+        .set_settings(picture_named(cool_living.id()));
     let live_at = STOOD + 1;
     let live = harness.send(live_at, time_of(live_at));
     assert!(harness.cover.stand_requested(live_at), "premise");

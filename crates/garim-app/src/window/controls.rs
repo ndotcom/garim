@@ -163,6 +163,21 @@ pub(crate) const CONTROLS_IDS: &[&str] = &[
     crate::window::picker_view::PICTURE_IDS[6],
     crate::window::picker_view::PICTURE_IDS[7],
     crate::window::picker_view::PICTURE_IDS[8],
+    crate::window::picker_view::PICTURE_IDS[9],
+    crate::window::picker_view::PICTURE_IDS[10],
+    crate::window::picker_view::PICTURE_IDS[11],
+    crate::window::picker_view::PICTURE_IDS[12],
+    crate::window::picker_view::PICTURE_IDS[13],
+    crate::window::picker_view::PICTURE_IDS[14],
+    crate::window::picker_view::PICTURE_IDS[15],
+    crate::window::picker_view::PICTURE_IDS[16],
+    crate::window::picker_view::PICTURE_IDS[17],
+    crate::window::picker_view::PICTURE_IDS[18],
+    crate::window::picker_view::PICTURE_IDS[19],
+    crate::window::picker_view::PICTURE_IDS[20],
+    crate::window::picker_view::PICTURE_IDS[21],
+    crate::window::picker_view::PICTURE_IDS[22],
+    crate::window::picker_view::PICTURE_IDS[23],
 ];
 
 const STYLE_ID: &str = "controls-style";

@@ -163,7 +163,7 @@ const COVERS: [(&str, &[&str]); 14] = [
     ),
     ("seed", &["design/tokens.json"]),
     ("fluent-pseudo", &["crates/garim-app/src/i18n.rs"]),
-    ("photographs", &["assets/backgrounds/photos/*.jpg"]),
+    ("backgrounds", &["assets/backgrounds/*.jpg"]),
     ("libdshowcapture", &["platform/windows/src/media_types.cpp"]),
     ("splitmix", &["platform/windows/src/reader_record.cpp"]),
     ("inno-setup", &["Inno Setup"]),
@@ -466,7 +466,7 @@ fn the_translated_licence_lines_name_their_identifiers() {
         ("onnxruntime", &["MIT"]),
         ("lucide", &["ISC", "MIT"]),
         ("fluent-pseudo", &["Apache-2.0", "MIT"]),
-        ("photographs", &["CC0 1.0"]),
+        ("backgrounds", &["GPL-3.0-or-later"]),
     ];
     for locale in [Locale::En, Locale::Ko] {
         let strings = Strings::new(locale);
@@ -479,17 +479,26 @@ fn the_translated_licence_lines_name_their_identifiers() {
     }
 }
 
-/// The photographs show no attribution (CC0 asks none, and the site is no
-/// author); their licence line names CC0 1.0 and where they were
-/// published, in both languages.
+/// The default backgrounds' licence line says they are generated and
+/// names the tool and the licence, in both languages (ADR-0031): a
+/// "generated" alone could be read as Garim drawing them.
 #[test]
-fn the_photographs_show_no_attribution_and_their_licence_names_the_site() {
-    let photographs = entry("photographs");
-    assert!(photographs.attribution.is_empty(), "an attribution");
-    for locale in [Locale::En, Locale::Ko] {
-        let line = licence_text(photographs, &Strings::new(locale));
-        assert!(line.contains("CC0 1.0"), "{locale:?}: {line}");
-        assert!(line.contains("Wikimedia Commons"), "{locale:?}: {line}");
+fn the_default_backgrounds_are_said_to_be_generated_with_a_tool() {
+    assert!(keys().contains("backgrounds"), "{:?}", keys());
+    let expected = [
+        (Locale::En, "Generated with OpenAI image generation"),
+        (Locale::Ko, "OpenAI 이미지 생성"),
+    ];
+    for (locale, tool) in expected {
+        let strings = Strings::new(locale);
+        let id = "licences-backgrounds-licence";
+        assert_ne!(strings.label(id), id, "{locale:?}: no message");
+        let line = licence_text(entry("backgrounds"), &strings);
+        assert!(line.contains(tool), "{locale:?}: {line}");
+        assert!(line.contains("GPL-3.0-or-later"), "{locale:?}: {line}");
+        for gone in ["CC0", "Wikimedia"] {
+            assert!(!line.contains(gone), "{locale:?}: {line}");
+        }
     }
 }
 
