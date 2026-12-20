@@ -7,19 +7,24 @@
 // COM call. The decision would run on the streaming thread, once per run
 // and only after the pacing gap allowed it: the token's facts (the shell
 // window's process among them; the first such read loads user32 on that
-// thread and makes it a GUI thread), one registry read and one allocation
-// of the request.
+// thread and makes it a GUI thread), one registry read, the module's own
+// path and one allocation of the request.
 //
 // What decides, in order: one start per kStartGapMs per process (one word
 // shared by every filter of the process, as launchd spawns a job at most
 // once per ThrottleInterval, 10 s, launchd.plist(5)); then the consumer's
-// own token, row by row (first_refusal); then the host's path, a REG_SZ
-// value under HKLM in the 64-bit view whose names the generated header
-// holds, naming a file on a fixed local disk. A refusal starts nothing and
-// the placeholder says "Garim is not running".
+// own token, row by row (first_refusal); then the host's path: only when
+// this module sits in <Program Files>\Garim\filters, the host
+// <Program Files>\Garim\garim-app.exe, where Program Files is Windows'
+// REG_SZ value ProgramFilesDir under HKLM in the 64-bit view and the names
+// are the generated header's, on a fixed local disk (ADR-0021, "Where the
+// host is"). A refusal starts nothing and the placeholder says "Garim is
+// not running".
 //
-// No product code calls this step until the conditions ADR-0019 lists
-// hold; from then on both a call and the value are needed for a start.
+// No product code calls this step until every condition in ADR-0019's list
+// ("Note, 2026-12-02": the call is added only once ALL of these hold) is
+// met; with no value of Garim's to write, that call is the switch: every
+// installation would start the host from the moment it exists.
 // The call is absent, not behind a build option or a run-time switch: a
 // run-time switch is something outside the build that can turn a start
 // on, and an option nobody builds with would be code no compiler checks.
@@ -84,8 +89,10 @@ struct FactSource {
 // token's elevated half; with UAC off the type is Default and is not
 // refused, as Firefox tells the two apart,
 // browser/app/winlauncher/LaunchUnelevated.cpp L214-235 @124a6f50); a
-// restricted token; registry virtualization enabled (such a process reads a
-// value it planted itself ahead of HKLM's).
+// restricted token; virtualization enabled (such a process reads a registry
+// value it planted itself ahead of HKLM's, and a legacy 32-bit one may read
+// files under its own VirtualStore in place of those under Program Files,
+// the place whose writers keep the started file the installation's).
 Refusal first_refusal(const FactSource &facts) noexcept;
 
 // The product's readers over `token` (TOKEN_QUERY) and `session` (the
@@ -122,11 +129,59 @@ struct StartRequest {
   std::atomic<uint64_t> *under_way = nullptr;
 };
 
+// The product's names (product_target(): HKLM,
+// SOFTWARE\Microsoft\Windows\CurrentVersion, ProgramFilesDir and the
+// generated header's names): where Windows keeps Program Files (root, key
+// and value), and the three names of the installed layout
+// <Program Files>\<directory>\<file> and
+// <Program Files>\<directory>\<filters>\<the filter>.
+struct ProductTarget {
+  HKEY root;
+  const wchar_t *key;
+  const wchar_t *value;
+  const wchar_t *directory_name;
+  const wchar_t *filters_name;
+  const wchar_t *file_name;
+};
+
+// The text rule. `path` (of `chars` characters) holds the Program Files text
+// on entry: one trailing backslash is taken off; then it must be `X:\`
+// (an ASCII letter) followed by at least one character, with no `/`, no
+// doubled backslash and no component `.` or `..`, and the host's path must
+// fit `chars`. `module_path` must then be exactly that text, `\`,
+// directory, `\`, filters, `\` and a file part that is not empty, not `.`
+// or `..` and holds none of `\ / :`; everything up to the file part is
+// compared ignoring case (CompareStringOrdinal) and nothing else, so a
+// module path spelled otherwise than the Program Files text (`\\?\`, an
+// 8.3 name where the text has the long one) is refused; a `~` is not
+// refused by itself, since Windows' text may be a short name. On true `path`
+// holds <Program Files>\<directory>\<file>, built from the Program Files
+// text and never from the module's path; on false it holds nothing the
+// caller may use.
+bool host_path_from(const wchar_t *module_path, const ProductTarget &names,
+                    wchar_t *path, size_t chars) noexcept;
+
 // REG_SZ only, from `key` opened in the 64-bit view, into request.path.
 // False: missing, another type (REG_EXPAND_SZ too), or longer than the
 // buffer. A value stored without its terminator is read terminated.
-bool read_host_path(HKEY root, const wchar_t *key, const wchar_t *value,
-                    StartRequest &request) noexcept;
+bool read_machine_text(HKEY root, const wchar_t *key, const wchar_t *value,
+                       StartRequest &request) noexcept;
+
+// The full path of the module that holds this code (module_instance(): the
+// filter's DLL; the executable when the code is linked into one), into
+// `buffer` of `chars` characters. No reference to the module is taken.
+// False: the call failed, or the result fills the buffer (Windows then
+// truncates it and says nothing else).
+bool own_module_path(wchar_t *buffer, DWORD chars) noexcept;
+
+// The whole read of the product's path: Windows' Program Files text
+// (read_machine_text with the target's root, key and value) into
+// request.path, the module's own path into request.line (as scratch),
+// host_path_from with the target's names, then build_command_line with the
+// target's file name and `is_fixed`. False at the first step that fails.
+bool read_installed_host(const ProductTarget &target,
+                         bool (*is_fixed)(const wchar_t *root),
+                         StartRequest &request) noexcept;
 
 // The product's drive lookup: GetDriveTypeW of `root` (`X:\`) is
 // DRIVE_FIXED.
@@ -143,7 +198,7 @@ bool drive_is_fixed(const wchar_t *root) noexcept;
 // while readers run); or the line with its NUL exceeds kLineChars. The
 // check reads the path's text and the drive's type only: a link (a
 // junction, a symbolic link) inside the path is not followed. Only an
-// administrator writes the value and the directory it names. The directory
+// administrator writes under Program Files. The directory
 // is the path up to its last backslash, keeping that backslash when what is
 // left is the drive's root.
 bool build_command_line(StartRequest &request, const wchar_t *file_name,
@@ -192,14 +247,9 @@ StepOutcome start_step(uint64_t now, uint64_t gap_ticks,
                        uint64_t &stamp, Refusal &reason) noexcept;
 
 // The product's dependencies: the process token, opened by the session row
-// (so a step inside the pacing gap opens nothing), HKLM with the generated
-// names, drive_is_fixed, submit_start, the module's two words.
-struct ProductTarget {
-  HKEY root;
-  const wchar_t *key;
-  const wchar_t *value;
-  const wchar_t *file_name;
-};
+// (so a step inside the pacing gap opens nothing), read_installed_host with
+// product_target() and drive_is_fixed, submit_start, the module's two
+// words.
 ProductTarget product_target() noexcept;
 StepOutcome product_start_step(uint64_t now, uint64_t gap_ticks,
                                uint64_t &stamp, Refusal &reason) noexcept;

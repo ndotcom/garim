@@ -236,31 +236,32 @@ pub(crate) const WAKE_NAME: &str = "Local\\GarimCamera.2.Wake";
 )]
 pub(crate) const CAMERA_CLSID: &str = "{D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}";
 
-/// The key under `HKEY_LOCAL_MACHINE`, read in the 64-bit view, whose value
-/// [`HOST_PATH_VALUE`] holds the host's full path for the filter to start
-/// (ADR-0012 item 2, ADR-0021 "Starting the host"). Provisional until
-/// ADR-0019's installer design, which writes it; the header repeats it from
-/// `cbindgen.toml`, and a test compares the two. Not part of the layout.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the filter reads it through the header")
-)]
-pub(crate) const HOST_PATH_KEY: &str = "SOFTWARE\\Garim";
-/// The `REG_SZ` value under [`HOST_PATH_KEY`]: the host executable's full
-/// path. Provisional as the key is.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the filter reads it through the header")
-)]
-pub(crate) const HOST_PATH_VALUE: &str = "HostPath";
-/// The last component the filter requires of that path: the name of the
-/// `garim-app` crate's binary today. Nothing ties it to that crate from
-/// here; the installer's design (ADR-0019) settles it.
+/// The host's file name, the last component the filter requires of the
+/// path it starts (ADR-0012 item 2, ADR-0021 "Starting the host" and
+/// "Where the host is"): the name of the `garim-app` crate's binary. The
+/// header repeats it and the two directory names below from
+/// `cbindgen.toml`, and a test compares them. Not part of the layout.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "the filter reads it through the header")
 )]
 pub(crate) const HOST_FILE_NAME: &str = "garim-app.exe";
+/// The installation's directory under Program Files: the filter starts the
+/// host only when its own module sits in
+/// `<Program Files>\<this>\<FILTERS_DIRECTORY_NAME>`, and starts
+/// `<Program Files>\<this>\<HOST_FILE_NAME>` (ADR-0021, "Where the host
+/// is"). Setup installs there; a test pins its script to these names.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the filter reads it through the header")
+)]
+pub(crate) const INSTALL_DIRECTORY_NAME: &str = "Garim";
+/// The directory of the filters inside the installation.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the filter reads it through the header")
+)]
+pub(crate) const FILTERS_DIRECTORY_NAME: &str = "filters";
 
 /// DirectShow's video input device category, `CLSID_VideoInputDeviceCategory`
 /// of the Windows SDK's `uuids.h`: the filter registers its instance under
@@ -1535,9 +1536,9 @@ mod tests {
     /// layout (ADR-0021, "Starting the host").
     const START_NAMES: [&str; 4] = [
         "STARTED_BY_CAMERA_ARGUMENT",
-        "HOST_PATH_KEY",
-        "HOST_PATH_VALUE",
         "HOST_FILE_NAME",
+        "INSTALL_DIRECTORY_NAME",
+        "FILTERS_DIRECTORY_NAME",
     ];
 
     #[test]
@@ -1545,9 +1546,9 @@ mod tests {
         let header = include_str!("../../../../platform/windows/src/garim_transport.h");
         let expected = [
             crate::STARTED_BY_CAMERA_ARGUMENT,
-            HOST_PATH_KEY,
-            HOST_PATH_VALUE,
             HOST_FILE_NAME,
+            INSTALL_DIRECTORY_NAME,
+            FILTERS_DIRECTORY_NAME,
         ];
         for (name, rust) in START_NAMES.iter().zip(expected) {
             let prefix = format!("#define GARIM_{name} ");
