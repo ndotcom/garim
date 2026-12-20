@@ -1788,25 +1788,41 @@ fn sequence() -> Vec<(u64, [Option<garim_core::PixelRect>; 2])> {
     frames
 }
 
-/// The number, from 1, of the first frame of `sequence()` in which B is
-/// detected beside A.
-fn first_frame_of_b_beside_a() -> u32 {
-    let frames = sequence();
-    let both = frames
-        .iter()
-        .position(|(_, [a, b])| a.is_some() && b.is_some());
-    u32::try_from(both.expect("A and B together")).unwrap() + 1
+/// The frames of `sequence()`, numbered from 1, on which B is detected and
+/// does not count yet: B is first seen after A's track was confirmed (A's
+/// first four frames). See [`frames_of_b_not_counting_in`].
+fn frames_of_b_not_counting() -> std::ops::Range<u32> {
+    frames_of_b_not_counting_in(&sequence())
 }
 
-/// "Required" excludes one case: B's first detection, beside A confirmed
-/// and detected, is the first detection of an unconfirmed track beside a
-/// confirmed face, which the candidate rule leaves uncovered in that frame
-/// (ADR-0004's amendment of 2026-12-20).
+/// The frames of `frames` (each frame's time and faces A and B), numbered
+/// from 1, from B's first detection up to the frame on which the tracker
+/// confirms B's own track, once its detections span 0.3 s (three or more,
+/// with no two frames missed in a row; the scripts' B frames are
+/// consecutive). For a script in which B is first seen after A's track was
+/// confirmed, B does not count on these frames.
+fn frames_of_b_not_counting_in(
+    frames: &[(u64, [Option<garim_core::PixelRect>; 2])],
+) -> std::ops::Range<u32> {
+    let with_b =
+        |(_, (_, [_, b])): &(usize, &(u64, [Option<garim_core::PixelRect>; 2]))| b.is_some();
+    let mut b_frames = frames.iter().enumerate().filter(with_b);
+    let (first, (first_time, _)) = b_frames.next().expect("B in the script");
+    let confirming = b_frames.find(|(_, (time, _))| time - first_time >= 300);
+    let (confirmed, _) = confirming.expect("B confirmed in the script");
+    let number = |index: usize| u32::try_from(index).unwrap() + 1;
+    number(first)..number(confirmed)
+}
+
+/// "Required" excludes one case: B before its track is confirmed, a face
+/// that does not count (ADR-0004's second amendment of 2026-12-20), which is
+/// left uncovered beside A on those frames.
 #[test]
 fn scripted_sequences_keep_every_required_face_covered_under_each_face_lost_setting() {
     use FaceLostSetting::*;
     let grace = PolicyConfig::default().grace_period().as_millis() as u64;
-    let withheld = first_frame_of_b_beside_a();
+    let not_counting = frames_of_b_not_counting();
+    assert!(!not_counting.is_empty(), "the script shows B not counting");
     for face_lost in [StrongBlur, WholeFrameCover, ShowAsIs] {
         let frames = sequence();
         let script_frames = frames.clone();
@@ -1839,13 +1855,13 @@ fn scripted_sequences_keep_every_required_face_covered_under_each_face_lost_sett
                 PolicyOutput::FaceNotFound(face_lost)
             };
             assert_eq!(sent.policy, expected, "{face_lost:?}, frame {n}");
-            if n == withheld {
+            if not_counting.contains(&n) {
                 let bare_b = bare_pixels(&sent, n, face_b());
                 assert_eq!(bare_b, pixel_count(face_b()), "{face_lost:?}, frame {n}");
             }
             for (seen, face) in last_seen.iter().zip([face_a(), face_b()]) {
                 let Some(seen) = seen else { continue };
-                if n == withheld && face == face_b() {
+                if not_counting.contains(&n) && face == face_b() {
                     continue;
                 }
                 let bare = bare_pixels(&sent, n, face);
@@ -3191,11 +3207,11 @@ fn the_hold_ends_exactly_at_the_bound() {
     harness.wait_status(|status| status.inference == InferenceState::Unavailable);
 }
 
-/// Face A alone on frames 1 to 11, 33 ms apart, so the tracker confirms it;
-/// face B's first detection beside it on frame 12, which the candidate rule
-/// withholds (ADR-0004's amendment of 2026-12-20); frame 13 and later wait
-/// in the detector.
-fn withheld_on_frame_12(n: u32) -> Step {
+/// Face A alone on frames 1 to 11, 33 ms apart, so the tracker confirms it
+/// on frame 11; face B first seen beside it on frame 12, after A closed the
+/// exemption, so B does not count (ADR-0004's second amendment of
+/// 2026-12-20); frame 13 and later wait in the detector.
+fn b_first_seen_on_frame_12(n: u32) -> Step {
     let both = [Some(face_a()), Some(face_b())];
     match n {
         ..=11 => one(face_a()),
@@ -3204,13 +3220,13 @@ fn withheld_on_frame_12(n: u32) -> Step {
     }
 }
 
-/// A frame whose plan withheld a candidate's region is an ordinary
+/// A frame with a face that does not count, uncovered, is an ordinary
 /// `Covered` frame for the hold: a late loop sends it again until it is
 /// older than the hold bound by its capture, and not after.
 #[test]
-fn a_withheld_frame_may_be_sent_again_only_within_the_hold_bound() {
+fn a_frame_with_a_face_that_does_not_count_may_be_sent_again_only_within_the_hold_bound() {
     let mut harness = Setup {
-        detect: script(withheld_on_frame_12),
+        detect: script(b_first_seen_on_frame_12),
         limits: WATCHDOG,
         frame_wait: FrameWait::Quiet,
         ..Setup::default()
@@ -3234,7 +3250,11 @@ fn a_withheld_frame_may_be_sent_again_only_within_the_hold_bound() {
         assert_eq!(frame_number(&sent.bytes), Some(12));
         assert_eq!(sent.policy, PolicyOutput::Covered);
         assert_eq!(bare_pixels(&sent, 12, face_a()), 0);
-        assert_eq!(bare_pixels(&sent, 12, face_b()), whole_b, "B not withheld");
+        assert_eq!(
+            bare_pixels(&sent, 12, face_b()),
+            whole_b,
+            "B is not wholly bare"
+        );
     }
     harness.set_clock(captured + bound + 1);
     harness.skip_sent();
@@ -4455,12 +4475,15 @@ fn the_frame_on_which_the_landmarker_build_fails_is_neutral() {
 }
 
 /// The detector's faces in the frames of the unavailable-landmarker test:
-/// face A, both faces, nobody, then face A on every other frame.
+/// face A alone to frame 5 (with the hold frame 1 never reaches the
+/// detector, so the tracker confirms A on frame 5, 0.3 s after frame 2),
+/// both faces on frames 6 to 9, nobody on 10 and 11, then face A on every
+/// other frame.
 fn unavailable_faces(n: u32) -> Step {
     match n {
-        ..=4 => one(face_a()),
-        5..=6 => Step::Faces([Some(face_a()), Some(face_b())]),
-        7..=8 => NOTHING,
+        ..=5 => one(face_a()),
+        6..=9 => Step::Faces([Some(face_a()), Some(face_b())]),
+        10..=11 => NOTHING,
         _ if n.is_multiple_of(2) => one(face_a()),
         _ => NOTHING,
     }
@@ -4478,20 +4501,39 @@ fn policies_without_the_hold(faces: fn(u32) -> Step, last: u32) -> Vec<PolicyOut
     sent.map(|sent| sent.policy).collect()
 }
 
-/// The first frame of `unavailable_faces` in which B is detected: beside A,
-/// confirmed and detected, the first detection of an unconfirmed track,
-/// which the candidate rule leaves uncovered in that frame (ADR-0004's
-/// amendment of 2026-12-20).
-fn first_frame_of_b_in_unavailable_faces() -> u32 {
-    let with_b = |n: &u32| matches!(unavailable_faces(*n), Step::Faces([_, Some(_)]));
-    (1..).find(with_b).expect("B in the script")
+/// The faces of `faces`' frame `n`: none for a frame with no face.
+fn faces_of(faces: fn(u32) -> Step, n: u32) -> [Option<garim_core::PixelRect>; 2] {
+    match faces(n) {
+        Step::Faces(faces) => faces,
+        step => panic!("frame {n}: {step:?}"),
+    }
 }
 
+/// `unavailable_faces` as the detector sees them with the hold: frame 1
+/// fails before the detector, so it brings no face.
+fn unavailable_faces_after_the_failing_frame(n: u32) -> Step {
+    if n == 1 {
+        NOTHING
+    } else {
+        unavailable_faces(n)
+    }
+}
+
+/// B is first seen on frame 6, after the frame on which the tracker
+/// confirms A, so it does not count (ADR-0004's second amendment of
+/// 2026-12-20) until the tracker confirms B's own track: wholly bare until
+/// then, blurred from then on, and held after it leaves. A is covered
+/// throughout. The run without the hold is given the same faces, frame 1
+/// empty, so that its tracker confirms A on the same frame.
 #[test]
 fn an_unavailable_landmarker_blurs_every_covered_face_and_is_neutral_only_on_the_failing_frame() {
-    const LAST: u32 = 14;
-    let withheld = first_frame_of_b_in_unavailable_faces();
-    let without = policies_without_the_hold(unavailable_faces, LAST);
+    const LAST: u32 = 17;
+    let frames: Vec<_> = (1..=LAST)
+        .map(|n| (time_of(n), faces_of(unavailable_faces, n)))
+        .collect();
+    let not_counting = frames_of_b_not_counting_in(&frames);
+    assert_eq!(not_counting, 6..9, "B bare on 6 to 8, blurred from 9");
+    let without = policies_without_the_hold(unavailable_faces_after_the_failing_frame, LAST);
     let mut harness = mask_hold(Setup {
         detect: script(unavailable_faces),
         landmarker_builds: script(|_| Some(POSE_FATAL)),
@@ -4510,26 +4552,76 @@ fn an_unavailable_landmarker_blurs_every_covered_face_and_is_neutral_only_on_the
         }
         // Never neutral, also when the face drops out every other frame.
         assert!(!is_neutral(&sent), "frame {n}: {sent:?}");
-        let faces = match unavailable_faces(n) {
-            Step::Faces(faces) => faces,
-            step => panic!("frame {n}: {step:?}"),
-        };
         // As without the hold: faces covered, a lost face held.
         assert_eq!(sent.policy, without[n as usize - 1], "frame {n}");
         assert_eq!(frame_number(&sent.bytes), Some(n));
-        if faces == [None, None] {
-            assert_eq!(bare_pixels(&sent, n, face_a()), 0, "frame {n}");
-        }
-        for face in faces.into_iter().flatten() {
-            let expected = if n == withheld && face == face_b() {
-                pixel_count(face)
-            } else {
-                0
-            };
-            assert_eq!(bare_pixels(&sent, n, face), expected, "frame {n}");
+        assert_eq!(bare_pixels(&sent, n, face_a()), 0, "frame {n}");
+        let b = bare_pixels(&sent, n, face_b());
+        if not_counting.contains(&n) {
+            assert_eq!(b, pixel_count(face_b()), "B wholly bare on frame {n}");
+        } else if n >= not_counting.end && n <= 11 {
+            assert_eq!(b, 0, "B blurred or held on frame {n}");
         }
     }
     assert_eq!(harness.landmarker.builds(), 1);
+    assert_eq!(harness.landmarker.calls(), 0);
+}
+
+/// The script of the unavailable-landmarker test as it was before B was
+/// moved: A alone to frame 4, both faces on frames 5 and 6, nobody on 7
+/// and 8, then A on every other frame.
+fn b_on_the_confirming_frame(n: u32) -> Step {
+    match n {
+        ..=4 => one(face_a()),
+        5..=6 => Step::Faces([Some(face_a()), Some(face_b())]),
+        7..=8 => NOTHING,
+        _ if n.is_multiple_of(2) => one(face_a()),
+        _ => NOTHING,
+    }
+}
+
+/// `b_on_the_confirming_frame` as the detector sees it with the hold.
+fn b_on_the_confirming_frame_after_the_failing_frame(n: u32) -> Step {
+    if n == 1 {
+        NOTHING
+    } else {
+        b_on_the_confirming_frame(n)
+    }
+}
+
+/// Frame 1 fails before the detector, so the tracker confirms A only on
+/// frame 5, the frame B arrives: B is made in the frame that closes the
+/// exemption and counts (ADR-0004's second amendment of 2026-12-20), so
+/// every face is covered and B is held after it leaves. The run without
+/// the hold is given the same faces, frame 1 empty.
+#[test]
+fn an_unavailable_landmarker_blurs_a_face_made_on_the_confirming_frame() {
+    const LAST: u32 = 14;
+    let without =
+        policies_without_the_hold(b_on_the_confirming_frame_after_the_failing_frame, LAST);
+    let mut harness = mask_hold(Setup {
+        detect: script(b_on_the_confirming_frame),
+        landmarker_builds: script(|_| Some(POSE_FATAL)),
+        ..Setup::default()
+    });
+    harness.next();
+    for n in 1..=LAST {
+        let sent = harness.send(n, time_of(n));
+        harness.wait_status(|status| {
+            status.sent == u64::from(n) + 1 && status.inference == InferenceState::Running
+        });
+        if n == 1 {
+            assert!(is_neutral(&sent), "the failing frame: {sent:?}");
+            continue;
+        }
+        assert_eq!(sent.policy, without[n as usize - 1], "frame {n}");
+        for face in faces_of(b_on_the_confirming_frame, n).into_iter().flatten() {
+            assert_eq!(bare_pixels(&sent, n, face), 0, "frame {n}");
+        }
+        if (7..=8).contains(&n) {
+            assert_eq!(bare_pixels(&sent, n, face_b()), 0, "B held on frame {n}");
+        }
+    }
     assert_eq!(harness.landmarker.calls(), 0);
 }
 

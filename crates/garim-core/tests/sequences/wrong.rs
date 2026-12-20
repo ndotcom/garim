@@ -149,9 +149,9 @@ impl Policy for HoldsOnlyWhatTheTrackerPredicts {
     }
 }
 
-/// Takes no confirmation from a prediction: a candidate the tracker
-/// confirms while it is missed stays released by the candidate rule
-/// (ADR-0004's amendment of 2026-12-20) instead of being held again.
+/// Takes no confirmation from a prediction: a face that does not count
+/// (ADR-0004's second amendment of 2026-12-20), which the tracker confirms
+/// while it is missed, stays not counting instead of being held.
 #[derive(Default)]
 pub struct IgnoresAConfirmingPrediction {
     inner: CoverPolicy,
@@ -170,6 +170,68 @@ impl Policy for IgnoresAConfirmingPrediction {
                     }
                 })
                 .collect(),
+            Err(_) => Vec::new(),
+        };
+        let input = PolicyInput {
+            inference: input.inference.map(|_| tracks.as_slice()),
+            ..*input
+        };
+        self.inner.update(&input, &config(), plan);
+    }
+
+    fn reset(&mut self, plan: &mut CoverPlan) {
+        self.inner.reset(plan);
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
+    }
+}
+
+/// Takes no confirmation from a held face (ADR-0004's second amendment of
+/// 2026-12-20): an unconfirmed track it has not passed on before, detected
+/// while a confirmed track detected within the grace period is not
+/// detected, is kept from the inner policy until the tracker confirms it,
+/// so it gets no record and no region, as a face that does not count.
+#[derive(Default)]
+pub struct IgnoresHeldInheritance {
+    inner: CoverPolicy,
+    /// Track ids passed on to the inner policy.
+    passed: Vec<TrackId>,
+    /// Each confirmed track's last detection time, in ms.
+    confirmed_at: Vec<(TrackId, u64)>,
+}
+
+impl Policy for IgnoresHeldInheritance {
+    fn update(&mut self, _: Frame<'_>, input: &PolicyInput<'_>, plan: &mut CoverPlan) {
+        let now = u64::try_from(input.stamp.time().as_duration().as_millis()).unwrap_or(u64::MAX);
+        let tracks: Vec<FaceTrack> = match input.inference {
+            Ok(tracks) => {
+                let detected_now =
+                    |id: &TrackId| tracks.iter().any(|t| t.id() == *id && is_detected(t));
+                let held = self
+                    .confirmed_at
+                    .iter()
+                    .any(|(id, at)| now.saturating_sub(*at) <= GRACE_MS && !detected_now(id));
+                let kept: Vec<FaceTrack> = tracks
+                    .iter()
+                    .filter(|t| {
+                        let new = !self.passed.contains(&t.id());
+                        !(held && new && is_detected(t) && !t.confirmed())
+                    })
+                    .copied()
+                    .collect();
+                for t in &kept {
+                    if !self.passed.contains(&t.id()) {
+                        self.passed.push(t.id());
+                    }
+                    if t.confirmed() && is_detected(t) {
+                        self.confirmed_at.retain(|(id, _)| *id != t.id());
+                        self.confirmed_at.push((t.id(), now));
+                    }
+                }
+                kept
+            }
             Err(_) => Vec::new(),
         };
         let input = PolicyInput {

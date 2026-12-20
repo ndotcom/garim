@@ -8,8 +8,10 @@ use std::time::Duration;
 
 use garim_core::test_support::{fake_plan, fixed_generation, run_cover_reporting};
 use garim_core::{
-    CaptureGeneration, CaptureTime, CoverRegion, CoverStyle, FREEZE_BOUND, FaceLandmarks,
-    FaceLostSetting, FrameBuffer, LandmarkPoint, PixelRect, PolicyOutput, StageError, TrackId,
+    CaptureGeneration, CaptureTime, CoverMargin, CoverPlan, CoverPolicy, CoverRegion, CoverStyle,
+    Covering, FREEZE_BOUND, FaceLandmarks, FaceLostSetting, FaceTrack, FrameBuffer, LandmarkPoint,
+    Observation, PersonSignal, PixelRect, PolicyConfig, PolicyInput, PolicyOutput, StageError,
+    TrackId,
 };
 use garim_render::FrameCover;
 
@@ -305,4 +307,108 @@ fn the_freeze_writes_every_byte_from_a_kept_frame() {
         &plan,
         garim_core::PixelFormat::Bgra8,
     );
+}
+
+// Through the real policy: a frame in which a face that does not count was
+// in view, detected or within its grace, is never the one frozen
+// (ADR-0004's second amendment of 2026-12-20).
+
+/// The real policy under the freeze's setting, and a cover that keeps.
+struct PolicyRig {
+    policy: CoverPolicy,
+    plan: CoverPlan,
+    cover: FrameCover,
+}
+
+impl PolicyRig {
+    fn new(size: garim_core::FrameSize) -> PolicyRig {
+        PolicyRig {
+            policy: CoverPolicy::new(),
+            plan: CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS),
+            cover: cover(size, keeping(CoverStyle::Mosaic)),
+        }
+    }
+
+    /// Plans `camera`'s frame at `millis` from `tracks` and draws it.
+    fn step(
+        &mut self,
+        camera: &FrameBuffer,
+        millis: u64,
+        tracks: &[FaceTrack],
+    ) -> (PolicyOutput, FrameBuffer, bool) {
+        let frame = camera.frame(fixed_generation(1), millis, at(millis));
+        let input = PolicyInput {
+            stamp: frame.stamp(),
+            inference: Ok(tracks),
+            person: PersonSignal::Present,
+            face_lost: FaceLostSetting::Freeze,
+            margin: CoverMargin::Generous,
+            covering: Covering::On,
+        };
+        let config = PolicyConfig::default();
+        let output = self.policy.update(&input, &config, &mut self.plan);
+        let mut out = uniform(camera.size(), [0xEE; 4]);
+        let (result, solid) =
+            run_cover_reporting(&mut self.cover, frame, &self.plan, out.frame_mut());
+        result.unwrap();
+        (output, out, solid)
+    }
+}
+
+/// A detected face of track `id` with its box at (`x`, 8), 8x8, confirmed
+/// by the tracker or not.
+fn track(id: u32, x: i32, confirmed: bool) -> FaceTrack {
+    let landmarks = detected(rect(x, 8, 8, 8)).landmarks().unwrap();
+    let observation = Observation::Detected(landmarks);
+    let track = FaceTrack::new(TrackId(id), rect(x, 8, 8, 8), 0.9, observation).unwrap();
+    track.with_confirmed(confirmed)
+}
+
+/// Face B, unconfirmed, at x 28: clear of face A's held region (A's box at
+/// x 4, 8 wide; B over two and a half box widths away).
+fn face_b_missed(lost_ms: u64) -> FaceTrack {
+    let observation = Observation::Predicted {
+        lost_for: Duration::from_millis(lost_ms),
+    };
+    let track = FaceTrack::new(TrackId(2), rect(28, 8, 8, 8), 0.5, observation).unwrap();
+    track.with_confirmed(false)
+}
+
+/// A third camera picture, unlike `pattern` and `other_camera`.
+fn third_camera() -> FrameBuffer {
+    filled(size(40, 30), |x, y| {
+        [(7 * y) as u8, 0x21, (x * 9) as u8, 0x80]
+    })
+}
+
+#[test]
+fn a_frame_with_a_detected_face_that_does_not_count_is_never_frozen() {
+    let camera = pattern(size(40, 30));
+    let mut rig = PolicyRig::new(camera.size());
+    let (a, b) = (track(1, 4, true), track(2, 28, false));
+    let (output, kept, _) = rig.step(&camera, 0, &[a]);
+    assert_eq!(output, PolicyOutput::Covered);
+    for (millis, camera) in [(33, other_camera()), (66, third_camera())] {
+        let (output, _, _) = rig.step(&camera, millis, &[a, b]);
+        assert_eq!(output, PolicyOutput::Covered, "at {millis}");
+        assert_eq!(rig.plan.regions().len(), 1, "B has no region at {millis}");
+    }
+    let (output, frozen, solid) = rig.step(&third_camera(), 600, &[]);
+    assert_eq!(output, FREEZE);
+    assert_frozen((frozen, solid), &kept);
+}
+
+#[test]
+fn a_frame_with_a_missed_face_that_does_not_count_is_never_frozen() {
+    let camera = pattern(size(40, 30));
+    let mut rig = PolicyRig::new(camera.size());
+    let (a, b) = (track(1, 4, true), track(2, 28, false));
+    let (_, kept, _) = rig.step(&camera, 0, &[a]);
+    rig.step(&other_camera(), 33, &[a, b]);
+    let (output, _, _) = rig.step(&third_camera(), 66, &[a, face_b_missed(33)]);
+    assert_eq!(output, PolicyOutput::Covered);
+    assert_eq!(rig.plan.regions().len(), 1, "A's region only");
+    let (output, frozen, solid) = rig.step(&camera, 600, &[]);
+    assert_eq!(output, FREEZE);
+    assert_frozen((frozen, solid), &kept);
 }

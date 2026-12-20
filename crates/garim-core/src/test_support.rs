@@ -279,9 +279,9 @@ pub fn set_mask_light(plan: &mut CoverPlan, x: f32) {
     plan.set_mask_light(x);
 }
 
-/// Marks `plan` as one the policy withheld a candidate's region from (or
-/// holds a released record in), so [`crate::CoverInput::may_freeze`] is
-/// `false` for it, whatever its regions.
+/// Marks `plan` as one made while the policy held a record that does not
+/// count, so [`crate::CoverInput::may_freeze`] is `false` for it, whatever
+/// its regions.
 pub fn set_not_for_freeze(plan: &mut CoverPlan) {
     plan.set_not_for_freeze();
 }

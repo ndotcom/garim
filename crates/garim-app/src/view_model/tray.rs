@@ -11,10 +11,10 @@
 //! - A bare face, or a frame planned with covering off, that is sent, may
 //!   be held by a reader, or is shown never gets a mask glyph, and its
 //!   sentence is the window's bare-face warning. One exception, by the
-//!   candidate rule's decision (ADR-0004's amendment of 2026-12-20): while
-//!   a candidate's region is withheld or released by that rule, the tray
-//!   shows the mask glyph with a detection uncovered in the picture; the
-//!   glyph does not change for it.
+//!   decision that only a face that counts is covered (ADR-0004's second
+//!   amendment of 2026-12-20): a detected face that does not count yet,
+//!   beside a covered face, is uncovered for as long as it does not count,
+//!   and the tray shows the mask glyph; the glyph does not change for it.
 
 use garim_core::CaptureErrorKind;
 

@@ -11,6 +11,10 @@
 //! forgotten, a track that inherits confirmation, the inherited table read
 //! for a prediction and an unreported id dropped from it, and
 //! `capture_silence` and `reset` each of a begun and of a never-begun plan.
+//! A face that does not count (ADR-0004's second amendment of 2026-12-20),
+//! detected and missed, the exemption closed, and a track inheriting from
+//! a held record allocate nothing either, through `update` and through
+//! the health-mask style.
 //! `compose` allocates nothing for a `Covered` plan it applies or a
 //! `Neutral` plan it refuses, nor `compose_with_matte` handing a cover a
 //! matte that was made before counting.
@@ -636,31 +640,35 @@ fn assert_the_mask_script_allocates_nothing(poses: [Option<FacePose>; 2]) {
     assert_eq!(counted, (0, 0), "(allocations, reallocations)");
 }
 
-/// One frame of the candidate script: time, tracks, and the expected
+/// One frame of the counting script: time, tracks, and the expected
 /// output and number of regions.
-type CandidateStep = (u64, Vec<FaceTrack>, (PolicyOutput, usize));
+type CountingStep = (u64, Vec<FaceTrack>, (PolicyOutput, usize));
 
-/// The candidate rule's script (ADR-0004's amendment of 2026-12-20): face 1
-/// confirmed; unconfirmed track 5 first detected beside it (withheld), then
-/// missed (released), then detected again (covered), then missed (held as
-/// any face, its record no longer first of its track).
-fn candidate_script() -> [CandidateStep; 6] {
+/// The script of a face that does not count (ADR-0004's second amendment
+/// of 2026-12-20): face 1 confirmed closes the exemption; unconfirmed track
+/// 5 detected, missed, detected, missed: no region; face 1 missed: held,
+/// 5 still no region; the tracker confirms 5: covered; face 1 missed again
+/// and a new unconfirmed track 6 inside its held region: 6 inherits.
+fn counting_script() -> [CountingStep; 8] {
     use PolicyOutput::{Covered, Holding};
     let one = || detected(1, 30, 30);
     let five = || detected(5, 600, 300).with_confirmed(false);
     let missed = |lost| predicted_unconfirmed(5, 600, 300, lost);
+    let six = detected(6, 52, 30).with_confirmed(false);
     [
         (0, vec![one()], (Covered, 1)),
         (33, vec![one(), five()], (Covered, 1)),
         (66, vec![one(), missed(33)], (Covered, 1)),
-        (99, vec![one(), five()], (Covered, 2)),
-        (132, vec![one(), missed(33)], (Holding, 2)),
-        (165, vec![missed(66)], (Holding, 2)),
+        (99, vec![one(), five()], (Covered, 1)),
+        (132, vec![one(), missed(33)], (Covered, 1)),
+        (165, vec![missed(66)], (Holding, 1)),
+        (198, vec![one(), detected(5, 600, 300)], (Covered, 2)),
+        (231, vec![detected(5, 600, 300), six], (Holding, 3)),
     ]
 }
 
-/// The candidate script's inputs, stamped from `buffer`.
-fn candidate_inputs<'a>(buffer: &FrameBuffer, script: &'a [CandidateStep]) -> Vec<PolicyInput<'a>> {
+/// The counting script's inputs, stamped from `buffer`.
+fn counting_inputs<'a>(buffer: &FrameBuffer, script: &'a [CountingStep]) -> Vec<PolicyInput<'a>> {
     let stamp = |millis: u64| {
         let generation = fixed_generation(9);
         buffer.frame(generation, millis, at(millis)).stamp()
@@ -679,14 +687,14 @@ fn candidate_inputs<'a>(buffer: &FrameBuffer, script: &'a [CandidateStep]) -> Ve
 }
 
 #[test]
-fn the_candidate_rule_withholds_and_releases_with_no_allocation() {
+fn a_face_that_does_not_count_allocates_nothing() {
     let buffer = frame_720p();
-    let script = candidate_script();
-    let inputs = candidate_inputs(&buffer, &script);
+    let script = counting_script();
+    let inputs = counting_inputs(&buffer, &script);
     let config = PolicyConfig::default();
     let mut policy = CoverPolicy::new();
     let mut plan = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
-    let mut results = [(PolicyOutput::Neutral, 0); 6];
+    let mut results = [(PolicyOutput::Neutral, 0); 8];
 
     let counted = allocations_in(|| {
         for (input, result) in inputs.iter().zip(results.iter_mut()) {
@@ -700,16 +708,16 @@ fn the_candidate_rule_withholds_and_releases_with_no_allocation() {
     assert_eq!(counted, (0, 0), "(allocations, reallocations)");
 }
 
-/// As `the_candidate_rule_withholds_and_releases_with_no_allocation`,
-/// through the health-mask style's two phases, face 1 masked.
+/// As `a_face_that_does_not_count_allocates_nothing`, through the
+/// health-mask style's two phases, face 1 masked.
 #[test]
-fn the_candidate_rule_under_the_mask_hold_allocates_nothing() {
+fn a_face_that_does_not_count_under_the_mask_hold_allocates_nothing() {
     let buffer = frame_720p();
-    let script = candidate_script();
-    let inputs = candidate_inputs(&buffer, &script);
+    let script = counting_script();
+    let inputs = counting_inputs(&buffer, &script);
     let mut policy = CoverPolicy::new();
     let mut plan = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
-    let mut results = [(PolicyOutput::Neutral, 0); 6];
+    let mut results = [(PolicyOutput::Neutral, 0); 8];
 
     let counted = allocations_in(|| {
         for (input, result) in inputs.iter().zip(results.iter_mut()) {

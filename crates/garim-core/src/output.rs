@@ -289,10 +289,10 @@ impl<'a> CoverInput<'a> {
         self.plan.stand()
     }
 
-    /// `false` when the policy withheld a detected candidate's region from
-    /// this plan or holds a released record (the candidate rule, ADR-0004's
-    /// amendment of 2026-12-20): such a frame is never kept for "the last
-    /// covered frame held still"; it may still stand. `true` for every plan
+    /// `false` while the policy holds a record that does not count
+    /// (ADR-0004's second amendment of 2026-12-20), detected or within its
+    /// grace: such a frame, which may show that face bare, is never kept for
+    /// "the last covered frame held still"; it may still stand. `true` for every plan
     /// the policy did not mark, `Neutral` included.
     pub fn may_freeze(&self) -> bool {
         self.plan.may_freeze()
@@ -379,8 +379,8 @@ pub trait Cover {
     /// fits, and no other: composed from a `Covered` or `Holding` plan of
     /// this style that carried no request (never the drawn part of a plan
     /// with a request, never a `FaceNotFound` frame of any setting, never
-    /// `NoPerson` or `NotCovering`), drawn with every face masked or blurred (but a candidate
-    /// the candidate rule withheld or released, whose plan is not for the
+    /// `NoPerson` or `NotCovering`), drawn with every face that counted masked or blurred (a face
+    /// that did not count has no region, and its plan is not for the
     /// freeze yet may stand), kept only after
     /// the whole draw succeeded, of this capture generation, captured at or
     /// after the request's `not_before` and at most

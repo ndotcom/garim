@@ -767,3 +767,349 @@ held, is read with this exception and holds.
 sentences (S1 to S22, the help text included)?"), they answered "응 넣어"
 ("yes, put it in").
 
+## Amendment, 2026-12-20 (second): only a face that counts is covered
+
+This amendment lets a detected face go uncovered in more cases than the
+amendment before it, so it needs the maintainer's explicit approval
+(`privacy-invariants.md`). The line "Approval" at its end records it.
+(Entered by the coordinator on 2026-12-20; wording to be reviewed by
+the maintainer.)
+
+**The maintainer's words, in order (2026-12-20).**
+1. "마스크 모드일 때, 얼굴 못찾으면 블러박스로 가리는 기능 그냥 없애자.
+   얼굴이 잠깐 보이는거 허용하는걸로 하자." ("In the mask mode, let us
+   just remove covering with a blur box when the face is not found; let
+   us allow a face to show for a moment.")
+2. "그래 추천대로 해보자" ("All right, let us try it as recommended.")
+3. "측정은 따로 하지 말고 그냥 내가 직접 움직여보면서 확인할게" ("Do not
+   measure it separately; I will check it myself by moving around.")
+4. "그럼 하는김에 이모지 뿌리는 곳도 같은 기준 적용해줄래?" ("Then, while
+   at it, will you apply the same standard where the emoji are put?")
+5. "내 그림으로 가리기와 모자이크도 전부" ("Covering with my picture and
+   the mosaic too, all of them.")
+
+This amendment builds the part common to every style: a cover is drawn
+only on a face that counts. The mask style's blur boxes (a lost face's,
+and a found face's whose mask cannot be drawn) are a second change,
+decided on its own; nothing here depends on it, and every sentence of
+this ADR on the blur of a face that counts, on the standing picture's
+bounds and on `Holding`'s blur stands as written.
+
+**The rule** (every cover style).
+- A face *counts* when its record is confirmed (the amendment of
+  2026-12-05: a run of at least 0.3 seconds with three detections, or
+  confirmation inherited from a remembered place or, by this amendment,
+  from the region of a held confirmed face; the record's confirmation,
+  so an inherited one counts although the tracker's own run has not
+  confirmed the track), or when its record is *exempt*.
+- *Inherited from a held face*: a detection that makes a new record in
+  this frame, whose box meets the region of a confirmed face that is
+  being held within its grace period, is made a confirmed record at
+  once. Held means here that the confirmed face's own track is not
+  detected in this frame: a new id beside a face that is detected in
+  that frame does not inherit. Only a detection that makes a new record
+  in this frame inherits (a reused id whose box is away from its record
+  included): a face already in view that does not count does not. The
+  held record is not ended by it: if its own track is detected again,
+  both are covered; at its grace's end it becomes remembered, and is
+  ended there when a detected box meets its region, as before.
+  The reason: the tracker links detections by overlap with the last box
+  and has no motion model, so a quick move gives the same face a new
+  id, and without this the user's own face would be bare beside its own
+  held cover. The test is place, as for remembered regions; the
+  tracker's ids are not read as identity. It only adds cover: a second
+  person whose face first appears inside a confirmed face's held region
+  counts at once. The cover it adds can sit on a thing that is no face,
+  and stay there once that thing is lost (cost 13). Precedent: the project's own inheritance by place for
+  remembered regions (the amendment of 2026-12-05), extended to the
+  grace period; the trackers read continue a recently lost track by
+  association with its predicted or last box within their buffer (SORT,
+  ByteTrack), the same idea done by the tracker rather than the policy.
+  No outside source was read that confers confirmation by place across
+  ids.
+- *Exempt*: the policy's run has one flag, the exemption, open or
+  closed. It opens at a start (the first frame, a new capture
+  generation, the policy made anew) and again at a capture silence. It
+  closes in a frame the policy takes in (one inside a neutral window
+  included; a frame it refuses, such as one with too many faces, does
+  not close it) in which a confirmed record is detected; a confirmed
+  record that is only held or remembered does not close it. It closes on such
+  a detection whether or not its region lies inside the frame, where the
+  first amendment of this day asked of its qualifying face a region
+  inside the frame. A record takes the flag's value when it is made and
+  keeps it until it is freed; records that arrive in the closing frame
+  are made before it closes, so they are exempt. A capture silence
+  reopens the flag for records made after it; it does not make exempt a
+  record made before it that survives it.
+- A face that counts is covered, held, remembered and decided exactly as
+  before this amendment.
+- A face that does not count is treated as not in the picture: it gets
+  no cover region when it is detected, no held region when it is
+  missed, and it is not a found or held face for the decision of the
+  frame. It is still tracked: it can become confirmed, and it is
+  covered from that frame on; its record is freed at the end of its
+  grace period, as before.
+- *The freeze guard*: a frame drawn while a record that does not count
+  is alive (detected in that frame, or missed and within its grace
+  period) is never kept for "the last covered frame held still". An
+  exempt record never bars a frame.
+
+So from a start, and again from a capture silence, everything first
+detected is covered as before until a confirmed face is detected; what first
+appears after that is covered only once it is confirmed.
+
+State kept: per record one bit (exempt); per run one flag (the
+exemption); bits only, no geometry, cleared with the run. The
+policy's records, confirmations and remembered places are kept across a
+capture silence as before (the note of 2026-12-03); only the flag
+reopens.
+
+**A frame whose only faces do not count** is decided as a frame with no
+face: the face-lost setting while the person signal does not say that
+nobody is there, the scene as it is when it does (not reached in the
+product today: the signal is `Unknown`), `NotCovering` with covering
+off. The wait at a start keeps its condition: a frame is neutral for
+that wait only while no face at all is detected or held, counting every
+record whether or not it counts, where the first amendment of this day
+left released records out; a frame in the wait whose only faces do not
+count goes to the face-lost rows, never to the neutral frame, so that a
+short capture silence with a surviving record that does not count
+brings no grey frame. Every error and every refused frame still gives
+the neutral frame; no path reaches the raw frame beyond `NoPerson` and
+"show as is".
+
+**What a viewer gets.**
+1. A face that first appears after a confirmed face has been detected
+   is not covered until it is confirmed: at least 0.3 seconds and three
+   detections. Beside a covered face it is bare for that time. Alone in
+   the picture (the earlier face gone) the frame is what Garim sends
+   when no face is found: the face-lost setting (by default the whole
+   frame blurred; "show as is" shows it), or the scene as it is when the
+   person signal says nobody is there (not reached today).
+2. Such a face that is detected only now and then never confirms (two
+   misses in a row end a run) and stays so for as long as that lasts:
+   bare beside a covered face; alone, the face-lost setting for the
+   whole frame, where under the rule before it was covered at each
+   detection and held between.
+3. A face covered since a start under the exemption whose record lapses
+   once (a gap longer than the 0.5-second grace period) after a
+   confirmed face has been detected comes back not exempt: cost 1 or 2
+   from then on. So does an exempt record that the policy freed and made
+   again from the tracker's prediction after frames it did not take: it
+   loses the exemption and its held region although the tracker still
+   holds the track.
+4. Until a confirmed face has been detected (at a start; after a capture
+   silence) covers on things that are no face appear as before, and
+   such a record stays covered while it is renewed within its grace
+   period.
+5. A place remembered for a confirmed face is no longer kept covered
+   merely because a face that does not count is in view: the frame is
+   decided as if that face were not there.
+6. With a confirmed face detected, or held, wholly outside the frame
+   and only a face that does not count inside it, the frame is the neutral one (no
+   cover region lies in the frame), as it already is for that confirmed
+   face alone.
+7. After a tracker error (too many faces included) every track starts again
+   unconfirmed while the exemption does not reopen: a face that moved
+   off its held or remembered place during the half-second neutral
+   window and has not confirmed by its end gets cost 1.
+8. "The last covered frame held still": no frame is kept while a record
+   that does not count is alive, so with a face-like thing detected now
+   and then a lost face gets the solid cover and its status instead.
+9. Under the mask style the standing picture may be a frame in which a
+   face that did not count was bare, for up to its bound: up to 11
+   seconds when one face is masked, with that second person in view,
+   while the status says faces are covered, and after that person has
+   since been confirmed and is covered live. It needs two people.
+10. A late output loop may send such a frame again for up to one second
+    (the rule of the amendment of 2026-12-03).
+11. Alone, after a confirmed face has been detected, the user's own
+    face is a new record that does not count when the tracker gives it
+    a new id outside its held or remembered region: the first detection
+    after its last one comes within the 0.5-second grace period and
+    outside the held region's reach (a quick move, or a head turned
+    away for 0.4 seconds while moving sideways), or a return away from
+    the remembered place after the grace period. The held region of a
+    still face is 3.2 times its box under the snug and generous
+    margins and 4 times under the very generous one, so a new box of
+    the same size meets it while its centre is within about 2.1 (2.5)
+    box widths; a new id arises from about 0.54 box widths (overlap
+    under 0.3). Until it confirms (at
+    least 0.3 seconds), under mosaic, emoji and the other styles it is
+    bare beside its own held cover while the status says faces are
+    covered, or, after the grace period, the frame is the face-lost
+    setting's (by default the whole frame blurred; "show as is" shows
+    the face); under the mask style the picture may stand meanwhile.
+    The rule before covered it from its first frame. Costs 1, 2 and 3
+    can likewise fall on the user's own face. A held record that is
+    exempt but not confirmed confers nothing: if something else (a
+    poster) closed the exemption first, the user's own quick move is
+    bare even inside its held region until its record confirms.
+12. While a face that does not count is in view uncovered, the window
+    and the tray go on saying that faces are covered. No row is added:
+    the policy treats such a face as not there because it cannot tell a
+    face from a thing that is none, so a row would light for a poster
+    beside a covered user, and a warning that is mostly false teaches
+    the user to ignore the true one ("show as is"); it would also need a
+    new fact carried from the policy to the window's status.
+13. A thing that is no face (a hand, a false detection) detected once
+    inside a confirmed face's held region while that face is missed
+    becomes a confirmed record at once; when it is lost it is
+    remembered without a time limit, as any confirmed face, and its
+    place stays covered while another face is in view, where the rule
+    before forgot such a thing at the end of its grace period. Unlike
+    inheritance from a remembered place, this adds a confirmed record
+    instead of replacing one; the bound is the table of records, and
+    with the table full the frame is neutral, as before.
+
+**What this supersedes in the first amendment of this day.** Its *Q*
+and *P*, "first of its track", the table of at most 32 track ids and
+its limits 1 to 5 are removed: what they did is a subset of this rule
+(a first detection beside a confirmed face is now bare until it is
+confirmed, not for one frame; a released record is now any missed
+record that does not count). Its state (two bits per record and the
+table) is replaced by the bit and the flag above. Its paragraphs "On
+the safe side" and "Two departures from what was measured" fall with Q
+and P. Its freeze guard is kept and widened, from a withheld region or
+a released record to any record that does not count. Its "No bar on the
+standing picture" is kept, for its measured reason; but what it
+measured was a candidate bare for one frame, and a face that does not
+count is now bare in every frame until it is confirmed, or for as long
+as it never is, so what the standing picture may show is wider than
+what was measured there (cost 9). Its "Nothing in the product says when
+this happens" holds and widens (cost 12); the help text's parenthesis
+(a face that appears beside one already covered may show for a moment
+first) understates this rule and is rewritten with the second change.
+
+**Considered options and precedent** (read at source; ideas only,
+nothing is copied).
+- *Showing a tentative track.* The trackers hide it: SORT `min_hits` 3
+  (abewley/sort@2236dff, `sort.py` L200, L245), DeepSORT `n_init` 3
+  (nwojke/deep_sort@f08cf1d, `tracker.py` L40; `deep_sort_app.py` L195
+  skips unconfirmed tracks), ByteTrack (a new track activates on its
+  second match and only activated tracks are output;
+  ifzhang/ByteTrack@d1bf019, `byte_tracker.py` L287), Norfair
+  `initialization_delay` (tryolabs/norfair v2.3.0, `tracker.py`
+  L272-283, L505; its docstring, L44-45, gives a flicker reason: objects
+  "appearing and immediately dissapearing"). The overlay tools draw a
+  detection at once: MediaPipe Face Landmarker (v0.10.21,
+  `face_landmarker_graph.cc` L462-478: a face found again appears in
+  that frame; its face effect, google-ai-edge/mediapipe@e9957c0b,
+  `effect_renderer_calculator.cc` L57-61, draws nothing when no face is
+  found), Streamlabs facemask-plugin
+  (stream-labs/facemask-plugin@ac4808aa, `smll/DetectionResults.cpp`
+  L192-200), blurcam (r3dg0d/blurcam@9a282f90, `src/tracking.cpp`
+  L135-137), obs-detect (locaal-ai/obs-detect@a4f4928e,
+  `src/detect-filter.cpp` l.431-433), RTFace
+  (cmusatyalab/rtface@03a3b090, `rtface.py` l.141-188, 273-283). They
+  disagree. deface's issue #8 (https://github.com/ORB-HD/deface/issues/8)
+  names both costs, "a false positive just blinks in 1 frame" and "the
+  face slips into 1 or 2 frames", and ranks the slip as the worse.
+  Garim follows the trackers and takes the other order, on the
+  maintainer's word (items 1 and 2 above). It departs from
+  `reports/가림 캠 필터 공개코드 조사.md` l.359 ("가리기 시작은 빠르게":
+  start covering quickly).
+- *Keeping the first amendment's one-frame rule.* Superseded on the
+  maintainer's words above: a face may show for a moment, by one
+  standard under every style.
+- *The exemption at a start, per record.* ByteTrack activates tracks
+  born on the first frame at once (`byte_tracker.py` L53-54), each
+  track by itself; Garim follows it. Not followed: SORT's exemption is run-wide by frame
+  count (`sort.py` L245), so a track whose hit streak breaks after the
+  first frames is no longer shown; Norfair has none; blurcam's opt-in
+  fail-safe (`src/pipeline.cpp` L104-116; `include/blurcam/config.hpp`
+  L15, L22) blacks out the whole frame with no time bound until two
+  confirmed detection passes; MediaPipe starts bare. Ending the
+  exemption at the first confirmed face detected, rather than at a frame
+  count, is Garim's own: its start has no fixed frame at which a face is
+  in view.
+- *After a capture silence.* The sources read carry their tracking state
+  across a stall, and none treats the resumption as a new start: Frigate
+  (blakeblackshear/frigate@4389c9b0, `frigate/video/detect.py`
+  L303-311), Norfair (v2.3.0, `tracker.py` L543, L628), SORT
+  (`sort.py` L143, L219, L245, L249), ByteTrack (`byte_tracker.py`
+  L160, L272), MediaPipe's face landmark graph
+  (`mediapipe/modules/face_landmark/face_landmark_front_cpu.pbtxt`
+  L238-247). DeepStream and OpenCV's tracking samples were not read.
+  Garim keeps its records, confirmations and remembered places likewise.
+  The reopening of the exemption is a different thing, with no outside
+  precedent found (searched: Frigate's `detect.py` and `ffmpeg.py` for
+  tracker, reset, restart; Norfair for `period`; SORT's and ByteTrack's
+  ageing lines; MediaPipe's front graph for loopback, gate, time): it
+  only keeps what the rule before sent after a silence, a face first
+  seen after it covered at once, so that this amendment adds no grey or
+  whole-frame-blur frame there. The alternative, no reopening, was
+  considered and not taken for that reason.
+- *A status row for a face that does not count.* The project's own
+  precedent only (the first amendment of this day kept the rows as they
+  were for its candidate); no outside precedent was read. Not added, for
+  the reasons of cost 12.
+- *The standing picture.* The project's own measurement in the first
+  amendment of this day ("No bar on the standing picture, and why").
+- *A new id for a face that is held* (the rule's "Inherited from a held
+  face"). Not taken: curing it in the tracker (a looser association
+  gate, or a motion model as SORT and ByteTrack have): the right place
+  in the long run, but a larger change with its own measurement, not
+  this one; inheriting also for an existing unconfirmed record: it would
+  confirm a neighbour who was already in view; ending the held record
+  and passing its confirmation to the new id: if the old track is only
+  missed and is detected again, its face would have no record that
+  counts. Searches behind "no outside source confers confirmation by
+  place across ids": the trackers listed in the amendment of 2026-12-05
+  (SORT, OC-SORT, DeepSORT, ByteTrack, Norfair, Frigate), read for
+  association and re-identification; none confers confirmation by
+  place.
+
+**How it was judged.** No measurement over clips, on the maintainer's
+word (item 3 above): the costs are read from the rule and pinned by
+tests, not counted on recordings. The maintainer's live look: a release
+host of this change's branch (0b4d71d2) was started for
+them twice on 2026-12-21 (98 and 38 seconds, each ended by them; the
+mask style and a background picture, their own settings); asked what
+they saw, they answered "좋아 이 정도면 충분해". They did not say which of
+the cases below they tried. The look asked of them included moving the
+head quickly sideways and across the picture under the mosaic style, and
+stepping out of view for two seconds and coming back on the other side
+of the picture (cost 11); cost 9 needs two people.
+
+**Earlier lines of this ADR that this amendment changes.** Every line
+the first amendment of this day listed as changed by its exception is
+now read with this rule in its place: "a found face", "every detected
+face" and "every face" mean a face that counts, and a lost face is held
+only if it counts. Among them: the table's row "Mask (or the chosen
+cover) on every detected face"; the amendment of 2026-12-05 on confirmed
+faces: "every detected face is covered in its frame" and "A face that is
+not confirmed is covered while it is detected and held for the grace
+period, as before" (now only while it is exempt), and its definition of
+inheritance, "A detection that ends a confirmed remembered face (its
+box meets that face's remembered region) passes the confirmation to its
+own track" and "passing confirmation from a remembered face to the
+track whose detection ends it" (now also from the region of a held
+confirmed face, to a detection that makes a new record, without ending the
+held face); the health-mask
+amendment's rule 1 "a found face is never sent bare", rule 3 "A face
+found later is a new face, blurred until its mask fits" (one that does
+not count is bare until it counts), rule 4 "any frame in which every
+face was masked or blurred" (every face that counted), cost 3's "a
+newcomer … is blurred where it is" and the start score's "none is sent
+bare"; the amendment of 2026-12-13: "This is the second case in which a
+bare face is sent on purpose" and "the first frame planned after the
+switch back is covered" (it covers every face that counts). In the first
+amendment of this day: "The rule" (Q, P, "first of its track", the
+table), "State kept", "The limits, in plain words" 1 to 5, "On the safe
+side", "Two departures from what was measured", and in "Nothing in the
+product says when this happens" the help text's "may show for a moment
+first".
+
+**Approval.** Explicit approval of the sentences of this amendment and
+of the rule files' sentences that carry it is recorded here when given.
+Asked on 2026-12-21, with the rule (which faces count; that every
+other detection is treated as not in the picture, under every style)
+and the costs in their own language (a face that appears later is not
+covered until confirmed; one detected only now and then stays
+uncovered; the window and the tray go on saying that faces are covered;
+under the mask style the picture may stand on such a frame for up to
+11 seconds; the user's own face can be such a face after a large move
+or a return elsewhere; a thing detected inside a briefly lost face's
+region may keep a cover), "이 규칙과 위의 비용으로 병합해도 됩니까?",
+the maintainer answered: "응" (2026-12-21).
