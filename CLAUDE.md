@@ -21,7 +21,9 @@ open (the preview), and sleeps afterwards.
    than the frame (the head 10 cm from the camera), and on small faces the lower lip's lower points can lie
    below the mask's edge: `privacy-invariants.md`), or a blur over its
    region, or the picture standing on a
-   frame in which it was masked or blurred; a mask kept on a turned face
+   frame in which it was masked or blurred (a candidate withheld or
+   released by the exception below may be in that frame); a mask kept on
+   a turned face
    can leave the nose uncovered; such a frame may stand for up to 11
    seconds (1 second beside other masked faces) or be held for up to 60
    seconds under "the last covered frame held still"; this is not on
@@ -29,7 +31,24 @@ open (the preview), and sleeps afterwards.
    Under the emoji style a found face is covered by its emoji or by the
    picture the user chose in its place (or blurred when that cannot be
    drawn or no picture is held), and what the emoji or picture does not
-   reach, lags behind or leaves transparent stays visible. A brief loss (head turn, hand, partial exit) holds and enlarges the cover for a grace period. When a person is present but
+   reach, lags behind or leaves transparent stays visible.
+   One stated exception, under every style above: in a frame that holds
+   a detected face confirmed by that frame, the first detection of a
+   track that is not confirmed (the first the cover policy has taken in
+   since it was last made anew) is not covered. An unconfirmed track of
+   which the cover policy has taken in one detection only since it was
+   last made anew, and which is then missed, has no cover while a
+   confirmed face is detected, or held since no earlier than it, even if
+   its one detection was covered; at its next detection it is covered as
+   any face. A late output loop may send such a frame again for at most
+   one second by its capture, and under the health-mask style such a
+   frame may stand as the standing picture for its bound (11 seconds)
+   (ADR-0004's amendment of 2026-12-20).
+   A brief loss (head turn, hand, partial exit) holds and enlarges the
+   cover for a grace period, except for an unconfirmed track of which the
+   cover policy has taken in one detection only since it was last made
+   anew, which is not held while a confirmed face is detected, or while a
+   confirmed face is held that was last detected no earlier than it. When a person is present but
    the face stays lost, the output follows the user's setting: strong blur
    (default), a whole-frame cover (a solid black frame), the last
    covered frame held still (for at most 60 seconds, then the solid

@@ -131,7 +131,8 @@ six when Garim cannot tell), and until then the glyph and the row say
 what is being sent, not "resting" (ADR-0012's amendment of 2026-12-04).
 
 While a bare face is being sent (the setting "show as is" with the face
-lost and an application reading, or the last frame sent that way), the
+lost and an application reading, or the last frame sent that way) (bare
+faces sent by a setting; the candidate rule's are not marked), the
 tray shows the Camera glyph, never a mask: it already means "your face is
 going out". The tooltip and the menu's first line carry the bare-face
 warning first (maintainer, 2026-12-02).
@@ -1295,10 +1296,14 @@ camera reads as not connected and is chosen again. The group's strings
 are drafts (English: "Camera", "Default camera", "Default camera
 (<name>)", "· not connected", "The camera in use changes after the
 video app disconnects").
-A brief face loss keeps the face covered under every style: under 마스크
+A brief face loss keeps the face covered under every style (not an
+unconfirmed track of which the cover policy has taken in one detection
+only since it was last made anew, once a confirmed face is detected or
+held since no earlier): under 마스크
 the briefly lost face's region is blurred, a little larger, or the
 picture stands on an earlier frame drawn with every face masked or
-blurred (at most 11 seconds when that face is the only masked one,
+blurred (a candidate withheld or released by the exception above may be
+in that frame; at most 11 seconds when that face is the only masked one,
 1 second when others are masked); under the other styles the cover is
 held at the predicted place and enlarged. The grace period is not a
 setting.
@@ -1348,12 +1353,17 @@ next save.
 ### 7.0 Choosing 그대로 보여주기
 
 "그대로 보여주기" is the only setting under which a bare face is sent on
-purpose, so it is never chosen by moving through the list. A found face
-is always covered; under 마스크 by its mask (nose and mouth, and the
-chin down to the mask's lower edge, which may leave the chin's lower
-end uncovered; the eyes stay visible by design), or by a blur over its
-region, or the picture stands on a frame in which it was masked or
-blurred. Choosing it by an arrow
+purpose, so it is never chosen by moving through the list; apart from
+it, the candidate rule (a face at the first detection of an unconfirmed
+track (the first the cover policy has taken in since it was last made
+anew) beside a confirmed one, and an unconfirmed track of which the
+cover policy has taken in one detection only since it was last made
+anew, while missed); otherwise a found face is always covered; under
+마스크 by its mask (nose and mouth, and the chin down to the mask's
+lower edge, which may leave the chin's lower end uncovered; the eyes
+stay visible by design), or by a blur over its region, or the picture
+stands on a frame in which it was masked or blurred (a candidate
+withheld or released by that rule may be in that frame). Choosing it by an arrow
 key, a click or an assistive action opens a confirmation; the choice
 is stored and sent only by the dialog's own button. Only this
 direction asks: leaving 그대로 보여주기 for another option applies at
@@ -1765,8 +1775,8 @@ fixed value as the camera select's guard in 7.)
 | Situation | Picture |
 | --- | --- |
 | Start-up (also while Garim is being started by an app reading the camera), device change, error | Neutral frame, no text |
-| Face found | Scene with the cover on every face |
-| Brief loss | Cover held and enlarged |
+| Face found | Scene with the cover on every face, except a face at the first detection of a track that is not confirmed (the first the cover policy has taken in since it was last made anew), beside a detected confirmed face, in that frame (the candidate rule) |
+| Brief loss | Cover held and enlarged (not for an unconfirmed track of which the cover policy has taken in one detection only since it was last made anew, while a confirmed face is detected or held since no earlier) |
 | Person present, face not found | Whole picture strongly blurred (default); a solid frame or a background image, with nothing from the camera; or as is |
 | Nobody in the picture | The scene with the background effect |
 | Garim not running and not being started, or not started within the start-up allowance | Icon and "가림이 실행 중이 아니에요", in the system's language |

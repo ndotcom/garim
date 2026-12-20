@@ -16,7 +16,7 @@ const BLUR: RegionDraw = RegionDraw::Blur;
 
 /// What the landmark side says of one track: (`ready`, `ready_to_start`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Fit {
+pub(super) enum Fit {
     /// Neither fact.
     No,
     /// `ready` only: the mask may be kept, not started.
@@ -80,8 +80,8 @@ fn pose_error() -> StageError {
 
 /// The policy rig driven through the two phases, with its configuration
 /// and the targets the last observed frame listed.
-struct MaskRig {
-    rig: Rig,
+pub(super) struct MaskRig {
+    pub(super) rig: Rig,
     config: PolicyConfig,
     targets: [Option<TrackId>; 2],
     /// The poses `run_at` gives phase two, by slot.
@@ -91,7 +91,7 @@ struct MaskRig {
 }
 
 impl MaskRig {
-    fn new() -> MaskRig {
+    pub(super) fn new() -> MaskRig {
         MaskRig::with_config(PolicyConfig::default())
     }
 
@@ -157,7 +157,12 @@ impl MaskRig {
         output
     }
 
-    fn step(&mut self, millis: u64, tracks: &[FaceTrack], fits: &[(u32, Fit)]) -> PolicyOutput {
+    pub(super) fn step(
+        &mut self,
+        millis: u64,
+        tracks: &[FaceTrack],
+        fits: &[(u32, Fit)],
+    ) -> PolicyOutput {
         self.run_at(at(millis), Ok(tracks), |t| Ok(answer(t, fits)))
     }
 
@@ -1523,6 +1528,31 @@ impl RefusedPair {
             return Ok(());
         }
         Err(format!("{real:?} != {forced:?}"))
+    }
+}
+
+/// The candidate rule (ADR-0004's amendment of 2026-12-20) needs nothing of
+/// the hold: a slot goes only to a confirmed record, so a withheld or
+/// released candidate takes none and is never counted among the masked.
+#[test]
+fn a_withheld_candidate_takes_no_mask_slot_and_is_not_counted_among_the_masked() {
+    let mut m = MaskRig::new();
+    let fits = [(1, Fit::Yes), (5, Fit::Yes)];
+    let missed = predicted_unconfirmed(5, face_at(300), 33);
+    m.step(0, &[face(1, 40)], &fits);
+    for (millis, five, why) in [
+        (33, unconfirmed(5, face_at(300)), "withheld"),
+        (66, missed, "released"),
+    ] {
+        m.step(millis, &[face(1, 40), five], &fits);
+        assert_eq!(m.draws(), [(Some(1), FIRST)], "{why}");
+        assert!(!m.targets().contains(&Some(5)), "{why}");
+        assert_eq!(m.mask(5), MaskState::NONE, "{why}");
+        let masks = m.masks();
+        let shown = masks
+            .iter()
+            .filter(|mask| matches!(mask.shown, Shown::Since(_)));
+        assert_eq!(shown.count(), 1, "{why}");
     }
 }
 

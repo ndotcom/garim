@@ -149,6 +149,45 @@ impl Policy for HoldsOnlyWhatTheTrackerPredicts {
     }
 }
 
+/// Takes no confirmation from a prediction: a candidate the tracker
+/// confirms while it is missed stays released by the candidate rule
+/// (ADR-0004's amendment of 2026-12-20) instead of being held again.
+#[derive(Default)]
+pub struct IgnoresAConfirmingPrediction {
+    inner: CoverPolicy,
+}
+
+impl Policy for IgnoresAConfirmingPrediction {
+    fn update(&mut self, _: Frame<'_>, input: &PolicyInput<'_>, plan: &mut CoverPlan) {
+        let tracks: Vec<FaceTrack> = match input.inference {
+            Ok(tracks) => tracks
+                .iter()
+                .map(|t| {
+                    if is_detected(t) {
+                        *t
+                    } else {
+                        t.with_confirmed(false)
+                    }
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        let input = PolicyInput {
+            inference: input.inference.map(|_| tracks.as_slice()),
+            ..*input
+        };
+        self.inner.update(&input, &config(), plan);
+    }
+
+    fn reset(&mut self, plan: &mut CoverPlan) {
+        self.inner.reset(plan);
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
+    }
+}
+
 /// Follows the face-lost setting once a face is remembered, though another
 /// face is detected.
 #[derive(Default)]

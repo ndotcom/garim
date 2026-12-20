@@ -289,6 +289,15 @@ impl<'a> CoverInput<'a> {
         self.plan.stand()
     }
 
+    /// `false` when the policy withheld a detected candidate's region from
+    /// this plan or holds a released record (the candidate rule, ADR-0004's
+    /// amendment of 2026-12-20): such a frame is never kept for "the last
+    /// covered frame held still"; it may still stand. `true` for every plan
+    /// the policy did not mark, `Neutral` included.
+    pub fn may_freeze(&self) -> bool {
+        self.plan.may_freeze()
+    }
+
     /// Whether [`CoverInput::drew_solid_instead`] was called.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn reported_solid(&self) -> bool {
@@ -349,7 +358,8 @@ pub trait Cover {
     /// written, over the background picture under 이미지; under `FaceNotFound(WholeFrameCover)` no camera pixel
     /// is written; under `FaceNotFound(Freeze)` the cover writes either a
     /// frame it drew earlier under that rule (a `Covered` frame in which
-    /// every region was a detected face, of the same capture generation, at
+    /// every region was a detected face and the plan allowed the freeze,
+    /// [`CoverInput::may_freeze`], of the same capture generation, at
     /// most [`FREEZE_BOUND`](crate::FREEZE_BOUND) older by capture time) or
     /// the solid fill, and no pixel of the current camera frame. It calls
     /// [`CoverInput::drew_solid_instead`] only after it has written the
@@ -369,7 +379,9 @@ pub trait Cover {
     /// fits, and no other: composed from a `Covered` or `Holding` plan of
     /// this style that carried no request (never the drawn part of a plan
     /// with a request, never a `FaceNotFound` frame of any setting, never
-    /// `NoPerson` or `NotCovering`), drawn with every face masked or blurred, kept only after
+    /// `NoPerson` or `NotCovering`), drawn with every face masked or blurred (but a candidate
+    /// the candidate rule withheld or released, whose plan is not for the
+    /// freeze yet may stand), kept only after
     /// the whole draw succeeded, of this capture generation, captured at or
     /// after the request's `not_before` and at most
     /// [`FREEZE_BOUND`](crate::FREEZE_BOUND) before this frame. It never

@@ -5,7 +5,9 @@
 
 use std::time::Duration;
 
-use garim_core::test_support::{fake_plan, fake_plan_standing, fixed_generation, region_drawn};
+use garim_core::test_support::{
+    fake_plan, fake_plan_standing, fixed_generation, region_drawn, set_not_for_freeze,
+};
 use garim_core::{
     CaptureTime, CoverRegion, CoverStyle, FaceLandmarks, Fallback, FrameBuffer, LandmarkPoint,
     OutputLoan, PixelRect, PolicyConfig, PolicyOutput, RegionDraw, Slot, TrackId, compose,
@@ -98,12 +100,36 @@ pub fn shot(
     regions: &[CoverRegion],
     not_before: Option<Duration>,
 ) -> Shot {
+    shot_of(cover, camera, at, (policy, regions, not_before), false)
+}
+
+/// As `shot`, with the plan marked as one the policy withheld a
+/// candidate's region from (the candidate rule's freeze guard), so it may
+/// never be frozen.
+pub fn guarded_shot(
+    cover: &mut FrameCover,
+    camera: &FrameBuffer,
+    at: At,
+    policy: PolicyOutput,
+    regions: &[CoverRegion],
+    not_before: Option<Duration>,
+) -> Shot {
+    shot_of(cover, camera, at, (policy, regions, not_before), true)
+}
+
+fn shot_of(
+    cover: &mut FrameCover,
+    camera: &FrameBuffer,
+    at: At,
+    (policy, regions, not_before): (PolicyOutput, &[CoverRegion], Option<Duration>),
+    guarded: bool,
+) -> Shot {
     let frame = camera.frame(
         fixed_generation(at.generation),
         0,
         CaptureTime::from_duration(at.time),
     );
-    let plan = match not_before {
+    let mut plan = match not_before {
         Some(t) => fake_plan_standing(
             frame.stamp(),
             policy,
@@ -112,6 +138,9 @@ pub fn shot(
         ),
         None => fake_plan(frame.stamp(), policy, regions),
     };
+    if guarded {
+        set_not_for_freeze(&mut plan);
+    }
     let mut slot = uniform(camera.size(), [0; 4]);
     let output = compose(
         frame,

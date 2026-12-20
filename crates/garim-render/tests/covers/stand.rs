@@ -517,6 +517,43 @@ fn freeze_setting_uses_only_an_all_detected_kept_frame_else_solid() {
     );
 }
 
+/// The candidate rule's freeze guard (ADR-0004's amendment of 2026-12-20):
+/// an all-detected `Covered` frame whose plan the policy marked is not
+/// frozen (the freeze sends the solid cover), and a later stand request
+/// may still stand on it.
+#[test]
+fn a_guarded_frame_is_not_frozen_and_may_still_stand() {
+    let camera = camera();
+    let other = other_camera(camera.size());
+    let mut cover = cover(camera.size(), hold_and_freeze());
+    let all = all_detected();
+    let guarded = guarded_shot(&mut cover, &camera, at_ms(20), COVERED, &all, None);
+    assert_eq!((guarded.fallback, guarded.stood), (None, false));
+    let (_, solid) = freeze_at(&mut cover, &other, 30);
+    assert!(solid, "a guarded frame was frozen");
+    let got = shot(&mut cover, &other, at_ms(40), COVERED, &all, Some(time(20)));
+    assert_stood_on(&got, &guarded);
+}
+
+/// Under a style without the hold a guarded frame is not kept at all: the
+/// all-detected frame kept before it is still the one the freeze sends.
+#[test]
+fn under_another_style_a_guarded_frame_leaves_the_earlier_kept_frame_for_the_freeze() {
+    let camera = camera();
+    let other = other_camera(camera.size());
+    let mut cover = cover(camera.size(), keeping(CoverStyle::Mosaic));
+    let all = as_style(&all_detected());
+    let kept = shot(&mut cover, &camera, at_ms(20), COVERED, &all, None);
+    let guarded = guarded_shot(&mut cover, &other, at_ms(40), COVERED, &all, None);
+    assert!(guarded.pixels != kept.pixels, "the two frames must differ");
+    let (out, solid) = freeze_at(&mut cover, &other, 50);
+    assert!(!solid, "the earlier kept frame was lost");
+    let frozen: Vec<[u8; 4]> = positions(whole(&out))
+        .map(|(x, y)| pixel(&out, x, y))
+        .collect();
+    assert!(frozen == kept.pixels, "froze another frame");
+}
+
 /// 마스크 with the hold and the freeze's setting: one buffer serves both.
 fn hold_and_freeze() -> RenderSettings {
     RenderSettings {

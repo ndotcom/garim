@@ -73,6 +73,31 @@
 //! confirmed remembered face is marked as having met memory: the policy may
 //! have passed confirmation to it where the ledger does not.
 //!
+//! The candidate rule (ADR-0004's amendment of 2026-12-20), restated from
+//! the scenario's input: the ledger keeps the ids of the tracks detected on
+//! accepted frames (not refused, not an error) and reported on every
+//! accepted frame since; a run's first frame forgets them. A detection is a
+//! candidate when its track's id is not kept, the frame is neither the
+//! run's first nor inside the neutral window, and the face is not confirmed
+//! as [`Ledger::detected_entry`] computes it (the strict reading). A
+//! candidate beside another face detected in the same frame that is
+//! confirmed or met memory (the lenient reading of the qualifier) may be
+//! bare in that frame: it is listed as withheld. A candidate face that is
+//! then held, not confirmed since (a confirmed prediction of its track
+//! confirms it), while a face that is confirmed or met memory is detected,
+//! or is held and was last detected no earlier, may be bare too: it is
+//! listed as released and is not held for the state; its next detection
+//! ends this.
+//! Neither list is counted among the residuals; the scenarios state how
+//! many withholdings they expect. The two readings are chosen so that the
+//! ledger never demands a cover the policy may withhold. What it excuses
+//! beyond the policy is pinned by the policy's unit tests: a candidate
+//! beside a face that inherits its confirmation in that very frame
+//! (`a_first_detection_beside_a_face_that_inherits_in_this_frame_is_covered`),
+//! and beside a face whose region lies wholly outside the frame, which the
+//! ledger does not test
+//! (`a_first_detection_beside_a_confirmed_face_whose_region_is_outside_the_frame_is_covered`).
+//!
 //! The ledger is more lenient than the policy in one place: it ends a
 //! remembered face on its re-detection anywhere, where the policy keeps the
 //! old region unless the detection lies on it. It is stricter than the
@@ -82,7 +107,7 @@
 //! camera pixels under `Covered` and `Holding`. It inherits confirmation
 //! only where the policy must, and is otherwise lenient.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use garim_core::{
     Covering, FaceLostSetting, FrameSize, OutputFrame, PersonSignal, PixelRect, PolicyOutput, Stage,
@@ -179,12 +204,19 @@ struct Seen {
     confirmed: bool,
     /// A detection of it met the footprint of a confirmed remembered face.
     met_memory: bool,
+    /// Its last detection was a candidate's (see the module's doc).
+    candidate: bool,
 }
 
 impl Seen {
     /// Lost for longer than the grace period at `now`.
     fn remembered_at(&self, now: u64) -> bool {
         now.saturating_sub(self.at_ms) > GRACE_MS
+    }
+
+    /// Whether the policy may count it as a qualifying face.
+    fn may_qualify(&self) -> bool {
+        self.confirmed || self.met_memory
     }
 }
 
@@ -199,8 +231,14 @@ enum Class {
 pub struct Ledger {
     run: Option<Run>,
     seen: BTreeMap<u32, Seen>,
+    /// The track ids of the candidate rule (see the module's doc).
+    tracks: BTreeSet<u32>,
+    /// The identities withheld on the frame being judged.
+    withheld_now: BTreeSet<u32>,
     excuses_used: BTreeMap<u32, u64>,
     residuals: Vec<(u32, u64)>,
+    withheld: Vec<(u32, u64)>,
+    released: Vec<(u32, u64)>,
 }
 
 fn must_be_neutral(observed: &Observed<'_>, why: &str) -> Result<(), String> {
@@ -213,6 +251,15 @@ fn must_be_neutral(observed: &Observed<'_>, why: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// A face the frame must hold no camera pixel of for its class, or that
+/// the candidate rule lets go bare: `Withheld` and `Released`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Excuse {
+    None,
+    Withheld,
+    Released,
 }
 
 fn check_state(
@@ -245,15 +292,21 @@ impl Ledger {
         Ledger {
             run: None,
             seen: BTreeMap::new(),
+            tracks: BTreeSet::new(),
+            withheld_now: BTreeSet::new(),
             excuses_used: BTreeMap::new(),
             residuals: Vec::new(),
+            withheld: Vec::new(),
+            released: Vec::new(),
         }
     }
 
-    /// A new generation or a reset: every face and the run are forgotten.
+    /// A new generation or a reset: every face, every kept track id and the
+    /// run are forgotten.
     pub fn forget(&mut self) {
         self.run = None;
         self.seen.clear();
+        self.tracks.clear();
     }
 
     /// Judges the frame sent for a capture error: the run ends, the frame is
@@ -285,6 +338,18 @@ impl Ledger {
         &self.residuals
     }
 
+    /// Each bare face the candidate rule withheld at its first detection,
+    /// as (identity, capture time).
+    pub fn withheld(&self) -> &[(u32, u64)] {
+        &self.withheld
+    }
+
+    /// Each bare held face the candidate rule released, as (identity,
+    /// capture time).
+    pub fn released(&self) -> &[(u32, u64)] {
+        &self.released
+    }
+
     /// Whether the policy may hold `who` confirmed: the ledger knows it as
     /// confirmed, or one of its detections met a confirmed remembered face
     /// (from which the policy may have passed confirmation on). The model
@@ -298,6 +363,7 @@ impl Ledger {
     /// Judges the output of `step`, after which the ledger holds `step`'s
     /// detections.
     pub fn judge(&mut self, step: &FrameStep, observed: &Observed<'_>) -> Result<(), String> {
+        self.withheld_now.clear();
         if let Some(why) = self.admit(step) {
             return must_be_neutral(observed, why);
         }
@@ -309,8 +375,12 @@ impl Ledger {
         }
         self.apply_excuses(step);
         let faces = self.classes(step);
+        let excuses = self.excuses(&faces);
         let detected = faces.iter().any(|(_, class, _)| *class == Class::Detected);
-        let held = faces.iter().any(|(_, class, _)| *class == Class::Held);
+        let held = faces
+            .iter()
+            .zip(&excuses)
+            .any(|((_, class, _), excuse)| *class == Class::Held && *excuse == Excuse::None);
         let started = self.run.and_then(|run| run.started).unwrap_or(step.at_ms);
         if !detected && !held && step.at_ms - started <= GRACE_MS {
             return must_be_neutral(observed, "start-up with no face detected or held");
@@ -327,9 +397,35 @@ impl Ledger {
             return Ok(());
         }
         check_state(step, observed.policy, detected, held)?;
-        check_required_faces(step, observed, &faces, detected || held)?;
+        check_required_faces(step, observed, &faces, &excuses, detected || held)?;
         check_unconfirmed_faces(observed, &faces)?;
-        self.check_other_faces(step, observed)
+        self.check_other_faces(step, observed, &faces, &excuses)
+    }
+
+    /// What the candidate rule lets go bare, face by face in `faces`'
+    /// order: a candidate withheld at its detection in this frame, or a
+    /// held candidate not confirmed since, beside a face that may qualify,
+    /// detected now or held and last detected no earlier.
+    fn excuses(&self, faces: &[(u32, Class, Seen)]) -> Vec<Excuse> {
+        let qualifies = |who: u32, since: u64| {
+            faces.iter().any(|(other, class, seen)| {
+                *other != who
+                    && seen.may_qualify()
+                    && match class {
+                        Class::Detected => true,
+                        Class::Held => seen.at_ms >= since,
+                        Class::Remembered => false,
+                    }
+            })
+        };
+        let excuse = |(who, class, seen): &(u32, Class, Seen)| match class {
+            Class::Detected if self.withheld_now.contains(who) => Excuse::Withheld,
+            Class::Held if seen.candidate && !seen.confirmed && qualifies(*who, seen.at_ms) => {
+                Excuse::Released
+            }
+            _ => Excuse::None,
+        };
+        faces.iter().map(excuse).collect()
     }
 
     /// The rules that make a frame neutral, in the order they apply, with
@@ -341,6 +437,7 @@ impl Ledger {
             return Some("an inference error");
         }
         let now = step.at_ms;
+        let first_frame = self.run.is_none();
         let run = self.run.get_or_insert(Run {
             started: None,
             last: now,
@@ -364,11 +461,12 @@ impl Ledger {
         let in_window = run.neutral_until.is_some_and(|until| now <= until);
         // Every new entry is worked out from the entries before this frame,
         // so a face detected now still counts as remembered for the others.
-        let detected: Vec<(u32, Seen)> = step
+        let mut detected: Vec<(u32, Seen)> = step
             .faces
             .iter()
             .filter_map(|face| Some((face.who, self.detected_entry(face, now)?)))
             .collect();
+        self.take_tracks(step, first_frame || in_window, &mut detected);
         self.seen.extend(detected);
         for face in step.faces.iter().filter(|f| f.detected.is_none()) {
             if let Some(seen) = self.seen.get_mut(&face.who)
@@ -380,6 +478,33 @@ impl Ledger {
         }
         in_window
             .then_some("one grace period after a frame with too many tracks or a tracker error")
+    }
+
+    /// The candidate rule's step for an accepted frame: drops the kept ids
+    /// no track reports, marks each detection in `detected` that is a
+    /// candidate, notes the candidates withheld beside a face that may
+    /// qualify, and keeps the ids of the detected tracks. `no_first` is set
+    /// on a run's first frame (whose ids `forget` cleared) and inside the
+    /// neutral window.
+    fn take_tracks(&mut self, step: &FrameStep, no_first: bool, detected: &mut [(u32, Seen)]) {
+        let reported: BTreeSet<u32> = step.tracks.iter().map(|t| t.id().0).collect();
+        self.tracks.retain(|id| reported.contains(id));
+        for (_, seen) in detected.iter_mut() {
+            seen.candidate = !no_first
+                && !seen.confirmed
+                && seen.track.is_some_and(|id| !self.tracks.contains(&id));
+        }
+        for (who, seen) in detected.iter() {
+            let beside = detected
+                .iter()
+                .any(|(other, s)| other != who && s.may_qualify());
+            if seen.candidate && beside {
+                self.withheld_now.insert(*who);
+            }
+        }
+        for (_, seen) in detected.iter() {
+            self.tracks.extend(seen.track);
+        }
     }
 
     /// The entry for `face` detected at `now`, or `None` if it is not
@@ -411,6 +536,7 @@ impl Ledger {
             track: face.track,
             confirmed: face.confirmed || inherited || carried,
             met_memory,
+            candidate: false,
         })
     }
 
@@ -458,6 +584,8 @@ impl Ledger {
         &mut self,
         step: &FrameStep,
         observed: &Observed<'_>,
+        faces: &[(u32, Class, Seen)],
+        excuses: &[Excuse],
     ) -> Result<(), String> {
         let shows_camera = matches!(
             observed.policy,
@@ -478,7 +606,13 @@ impl Ledger {
                     face.who, observed.policy
                 ));
             }
-            self.residuals.push((face.who, step.at_ms));
+            let at = faces.iter().position(|(who, _, _)| *who == face.who);
+            let list = match at.and_then(|at| excuses.get(at)) {
+                Some(Excuse::Withheld) => &mut self.withheld,
+                Some(Excuse::Released) => &mut self.released,
+                Some(Excuse::None) | None => &mut self.residuals,
+            };
+            list.push((face.who, step.at_ms));
         }
         Ok(())
     }
@@ -507,9 +641,13 @@ fn check_required_faces(
     step: &FrameStep,
     observed: &Observed<'_>,
     faces: &[(u32, Class, Seen)],
+    excuses: &[Excuse],
     someone_covered: bool,
 ) -> Result<(), String> {
-    for (who, class, seen) in faces {
+    for ((who, class, seen), excuse) in faces.iter().zip(excuses) {
+        if *excuse != Excuse::None {
+            continue;
+        }
         if *class == Class::Held
             && let Some(truth) = moved_within_reach(step, *who, seen)
             && observed.bare(truth)

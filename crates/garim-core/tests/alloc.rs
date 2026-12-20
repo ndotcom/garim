@@ -635,3 +635,91 @@ fn assert_the_mask_script_allocates_nothing(poses: [Option<FacePose>; 2]) {
     assert_eq!((updated, plan.stand()), (Holding, None));
     assert_eq!(counted, (0, 0), "(allocations, reallocations)");
 }
+
+/// One frame of the candidate script: time, tracks, and the expected
+/// output and number of regions.
+type CandidateStep = (u64, Vec<FaceTrack>, (PolicyOutput, usize));
+
+/// The candidate rule's script (ADR-0004's amendment of 2026-12-20): face 1
+/// confirmed; unconfirmed track 5 first detected beside it (withheld), then
+/// missed (released), then detected again (covered), then missed (held as
+/// any face, its record no longer first of its track).
+fn candidate_script() -> [CandidateStep; 6] {
+    use PolicyOutput::{Covered, Holding};
+    let one = || detected(1, 30, 30);
+    let five = || detected(5, 600, 300).with_confirmed(false);
+    let missed = |lost| predicted_unconfirmed(5, 600, 300, lost);
+    [
+        (0, vec![one()], (Covered, 1)),
+        (33, vec![one(), five()], (Covered, 1)),
+        (66, vec![one(), missed(33)], (Covered, 1)),
+        (99, vec![one(), five()], (Covered, 2)),
+        (132, vec![one(), missed(33)], (Holding, 2)),
+        (165, vec![missed(66)], (Holding, 2)),
+    ]
+}
+
+/// The candidate script's inputs, stamped from `buffer`.
+fn candidate_inputs<'a>(buffer: &FrameBuffer, script: &'a [CandidateStep]) -> Vec<PolicyInput<'a>> {
+    let stamp = |millis: u64| {
+        let generation = fixed_generation(9);
+        buffer.frame(generation, millis, at(millis)).stamp()
+    };
+    script
+        .iter()
+        .map(|(millis, tracks, _)| PolicyInput {
+            stamp: stamp(*millis),
+            inference: Ok(tracks.as_slice()),
+            person: PersonSignal::Unknown,
+            face_lost: FaceLostSetting::StrongBlur,
+            margin: CoverMargin::Generous,
+            covering: Covering::On,
+        })
+        .collect()
+}
+
+#[test]
+fn the_candidate_rule_withholds_and_releases_with_no_allocation() {
+    let buffer = frame_720p();
+    let script = candidate_script();
+    let inputs = candidate_inputs(&buffer, &script);
+    let config = PolicyConfig::default();
+    let mut policy = CoverPolicy::new();
+    let mut plan = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
+    let mut results = [(PolicyOutput::Neutral, 0); 6];
+
+    let counted = allocations_in(|| {
+        for (input, result) in inputs.iter().zip(results.iter_mut()) {
+            let output = policy.update(input, &config, &mut plan);
+            *result = (output, plan.regions().len());
+        }
+    });
+
+    let expected: Vec<_> = script.iter().map(|(_, _, expected)| *expected).collect();
+    assert_eq!(results.as_slice(), expected.as_slice());
+    assert_eq!(counted, (0, 0), "(allocations, reallocations)");
+}
+
+/// As `the_candidate_rule_withholds_and_releases_with_no_allocation`,
+/// through the health-mask style's two phases, face 1 masked.
+#[test]
+fn the_candidate_rule_under_the_mask_hold_allocates_nothing() {
+    let buffer = frame_720p();
+    let script = candidate_script();
+    let inputs = candidate_inputs(&buffer, &script);
+    let mut policy = CoverPolicy::new();
+    let mut plan = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
+    let mut results = [(PolicyOutput::Neutral, 0); 6];
+
+    let counted = allocations_in(|| {
+        for (input, result) in inputs.iter().zip(results.iter_mut()) {
+            let ready = Answer::Ready([1, 0]);
+            let (output, _) = plan_masked(&mut policy, &mut plan, input, ready, [None; 2]);
+            *result = (output, plan.regions().len());
+        }
+    });
+
+    let expected: Vec<_> = script.iter().map(|(_, _, expected)| *expected).collect();
+    assert_eq!(results.as_slice(), expected.as_slice());
+    assert_eq!(counted, (0, 0), "(allocations, reallocations)");
+}

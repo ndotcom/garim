@@ -20,7 +20,9 @@ box and five points (eyes, nose tip, mouth corners), no mesh.
 
 ## Decision Drivers
 
-- Invariant 1: while a face is found it is covered, whatever the artwork.
+- Invariant 1: while a face is found it is covered, whatever the artwork
+  (note of 2026-12-20: with the exception of ADR-0004's amendment of
+  2026-12-20, a candidate first seen beside a confirmed face).
 - Invariant 5: every bundled file has a licence Garim may redistribute.
 - The default cover must not jump or flicker, and must hold when the head
   turns.
@@ -153,7 +155,8 @@ the rule's sentence must change)". Answered: "1. 이모지 뒤 아무것도
   that misses the frame; none comes from the detector's regions today)
   is blurred over its
   region by the same blur the health-mask style uses for a face that gets
-  no mask, so a found face is never left with no cover at all. It is
+  no mask, so a found face is never left with no cover at all (note of
+  2026-12-20: except as ADR-0004's amendment of 2026-12-20 says). It is
   never triggered by how much of the face the emoji covers. This is the
   coordinator's own choice, not the maintainer's.
 - A frame so drawn is a covered frame, not the raw frame. The rule text

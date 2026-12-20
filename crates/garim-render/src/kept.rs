@@ -18,8 +18,10 @@ use garim_core::{CaptureGeneration, CaptureTime, FREEZE_BOUND, FrameMut};
 pub(crate) struct KeptFrom {
     pub(crate) generation: CaptureGeneration,
     pub(crate) time: CaptureTime,
-    /// Drawn `Covered` with every region a face detected in that frame:
-    /// only such a frame may be frozen.
+    /// Drawn `Covered` with every region a face detected in that frame,
+    /// from a plan that allows the freeze (no candidate withheld or
+    /// released by the candidate rule, ADR-0004's amendment of
+    /// 2026-12-20): only such a frame may be frozen.
     pub(crate) all_detected: bool,
 }
 

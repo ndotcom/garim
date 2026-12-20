@@ -264,6 +264,12 @@ pub struct MaskOutcome {
     pub outcome: Outcome,
     /// Each frame's plan.
     pub plans: Vec<PlanSeen>,
+    /// Each bare face the candidate rule withheld at its first detection,
+    /// as (identity, capture time) (see the ledger).
+    pub withheld: Vec<(u32, u64)>,
+    /// Each bare held face the candidate rule released, as (identity,
+    /// capture time) (see the ledger).
+    pub released: Vec<(u32, u64)>,
 }
 
 impl Outcome {
@@ -454,5 +460,10 @@ pub fn run_masked(
         excuses_used: ledger.excuses_used().clone(),
         residuals: ledger.residuals().to_vec(),
     };
-    MaskOutcome { outcome, plans }
+    MaskOutcome {
+        outcome,
+        plans,
+        withheld: ledger.withheld().to_vec(),
+        released: ledger.released().to_vec(),
+    }
 }

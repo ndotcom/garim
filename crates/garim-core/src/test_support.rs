@@ -278,6 +278,13 @@ pub fn set_mask_light(plan: &mut CoverPlan, x: f32) {
     plan.set_mask_light(x);
 }
 
+/// Marks `plan` as one the policy withheld a candidate's region from (or
+/// holds a released record in), so [`crate::CoverInput::may_freeze`] is
+/// `false` for it, whatever its regions.
+pub fn set_not_for_freeze(plan: &mut CoverPlan) {
+    plan.set_not_for_freeze();
+}
+
 /// The mask poses `plan` holds, by slot (index 0 for [`Slot::First`]),
 /// whatever frame it is drawn for; for tests that check a pose was cleared.
 pub fn mask_poses(plan: &CoverPlan) -> [Option<FacePose>; 2] {

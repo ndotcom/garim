@@ -1788,10 +1788,25 @@ fn sequence() -> Vec<(u64, [Option<garim_core::PixelRect>; 2])> {
     frames
 }
 
+/// The number, from 1, of the first frame of `sequence()` in which B is
+/// detected beside A.
+fn first_frame_of_b_beside_a() -> u32 {
+    let frames = sequence();
+    let both = frames
+        .iter()
+        .position(|(_, [a, b])| a.is_some() && b.is_some());
+    u32::try_from(both.expect("A and B together")).unwrap() + 1
+}
+
+/// "Required" excludes one case: B's first detection, beside A confirmed
+/// and detected, is the first detection of an unconfirmed track beside a
+/// confirmed face, which the candidate rule leaves uncovered in that frame
+/// (ADR-0004's amendment of 2026-12-20).
 #[test]
 fn scripted_sequences_keep_every_required_face_covered_under_each_face_lost_setting() {
     use FaceLostSetting::*;
     let grace = PolicyConfig::default().grace_period().as_millis() as u64;
+    let withheld = first_frame_of_b_beside_a();
     for face_lost in [StrongBlur, WholeFrameCover, ShowAsIs] {
         let frames = sequence();
         let script_frames = frames.clone();
@@ -1824,8 +1839,15 @@ fn scripted_sequences_keep_every_required_face_covered_under_each_face_lost_sett
                 PolicyOutput::FaceNotFound(face_lost)
             };
             assert_eq!(sent.policy, expected, "{face_lost:?}, frame {n}");
+            if n == withheld {
+                let bare_b = bare_pixels(&sent, n, face_b());
+                assert_eq!(bare_b, pixel_count(face_b()), "{face_lost:?}, frame {n}");
+            }
             for (seen, face) in last_seen.iter().zip([face_a(), face_b()]) {
                 let Some(seen) = seen else { continue };
+                if n == withheld && face == face_b() {
+                    continue;
+                }
                 let bare = bare_pixels(&sent, n, face);
                 let held = time - seen <= grace;
                 if held || face_lost != ShowAsIs {
@@ -3169,6 +3191,62 @@ fn the_hold_ends_exactly_at_the_bound() {
     harness.wait_status(|status| status.inference == InferenceState::Unavailable);
 }
 
+/// Face A alone on frames 1 to 11, 33 ms apart, so the tracker confirms it;
+/// face B's first detection beside it on frame 12, which the candidate rule
+/// withholds (ADR-0004's amendment of 2026-12-20); frame 13 and later wait
+/// in the detector.
+fn withheld_on_frame_12(n: u32) -> Step {
+    let both = [Some(face_a()), Some(face_b())];
+    match n {
+        ..=11 => one(face_a()),
+        12 => Step::Faces(both),
+        _ => Step::Hold(both),
+    }
+}
+
+/// A frame whose plan withheld a candidate's region is an ordinary
+/// `Covered` frame for the hold: a late loop sends it again until it is
+/// older than the hold bound by its capture, and not after.
+#[test]
+fn a_withheld_frame_may_be_sent_again_only_within_the_hold_bound() {
+    let mut harness = Setup {
+        detect: script(withheld_on_frame_12),
+        limits: WATCHDOG,
+        frame_wait: FrameWait::Quiet,
+        ..Setup::default()
+    }
+    .start();
+    for n in 1..=12 {
+        harness.deliver(n, 33 * u64::from(n - 1));
+        harness.next_matching(|sent| frame_number(&sent.bytes) == Some(n));
+    }
+    let captured = 33 * 11;
+    let whole_b = pixel_count(face_b());
+    harness.deliver(13, captured + 33);
+    // Frame 13 is the first frame the detector holds.
+    harness.detector.wait_held(1);
+    let bound = u64::try_from(WATCHDOG.hold_bound().as_millis()).unwrap();
+    harness.set_clock(captured + bound);
+    harness.skip_sent();
+    for _ in 0..2 {
+        let (sent, resent) = harness.next_resent();
+        assert!(resent, "frame 12 was not sent again at the bound: {sent:?}");
+        assert_eq!(frame_number(&sent.bytes), Some(12));
+        assert_eq!(sent.policy, PolicyOutput::Covered);
+        assert_eq!(bare_pixels(&sent, 12, face_a()), 0);
+        assert_eq!(bare_pixels(&sent, 12, face_b()), whole_b, "B not withheld");
+    }
+    harness.set_clock(captured + bound + 1);
+    harness.skip_sent();
+    expect_hold_ended(&mut harness);
+}
+
+/// The pixels of `area`: what `bare_pixels` counts there when none of them
+/// is covered.
+fn pixel_count(area: garim_core::PixelRect) -> usize {
+    usize::try_from(area.width * area.height).unwrap()
+}
+
 /// The camera says nothing while the detector is stuck in a run: no
 /// capture error reaches the output, because only the inference thread
 /// reads the capture, so the hold runs on and ends at the bound.
@@ -4400,9 +4478,19 @@ fn policies_without_the_hold(faces: fn(u32) -> Step, last: u32) -> Vec<PolicyOut
     sent.map(|sent| sent.policy).collect()
 }
 
+/// The first frame of `unavailable_faces` in which B is detected: beside A,
+/// confirmed and detected, the first detection of an unconfirmed track,
+/// which the candidate rule leaves uncovered in that frame (ADR-0004's
+/// amendment of 2026-12-20).
+fn first_frame_of_b_in_unavailable_faces() -> u32 {
+    let with_b = |n: &u32| matches!(unavailable_faces(*n), Step::Faces([_, Some(_)]));
+    (1..).find(with_b).expect("B in the script")
+}
+
 #[test]
-fn an_unavailable_landmarker_blurs_every_face_and_is_neutral_only_on_the_failing_frame() {
+fn an_unavailable_landmarker_blurs_every_covered_face_and_is_neutral_only_on_the_failing_frame() {
     const LAST: u32 = 14;
+    let withheld = first_frame_of_b_in_unavailable_faces();
     let without = policies_without_the_hold(unavailable_faces, LAST);
     let mut harness = mask_hold(Setup {
         detect: script(unavailable_faces),
@@ -4433,7 +4521,12 @@ fn an_unavailable_landmarker_blurs_every_face_and_is_neutral_only_on_the_failing
             assert_eq!(bare_pixels(&sent, n, face_a()), 0, "frame {n}");
         }
         for face in faces.into_iter().flatten() {
-            assert_eq!(bare_pixels(&sent, n, face), 0, "frame {n}");
+            let expected = if n == withheld && face == face_b() {
+                pixel_count(face)
+            } else {
+                0
+            };
+            assert_eq!(bare_pixels(&sent, n, face), expected, "frame {n}");
         }
     }
     assert_eq!(harness.landmarker.builds(), 1);
