@@ -4665,6 +4665,7 @@ mod tests {
             fallback: None,
             published_stood: false,
             published_mask_blurred: false,
+            published_unmasked: false,
             background: garim_app::pipeline::BackgroundState::Off,
             matte_available: false,
             background_waiting: false,

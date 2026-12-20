@@ -156,8 +156,8 @@ impl Span {
 /// most twice), the region gets its blur instead and the cover calls
 /// [`CoverInput::blurred_instead_of_mask`]. A masked face's region is not
 /// blurred under its mask. Under a plan with [`CoverInput::masks_from_model`]
-/// (the hold made it with the landmark model's answers, for this very
-/// frame) a cover with its mask drawing draws no blur at all (ADR-0004's
+/// (the hold made it with the landmark model's answers after its first
+/// mask, for this very frame) a cover with its mask drawing draws no blur at all (ADR-0004's
 /// amendment of 2026-12-21): a `Blur` region, and a `Mask` region in any
 /// of the cases above, is left as the picture is, and the cover calls
 /// [`CoverInput::left_undrawn`], except over the whole strong blur (흐림
@@ -396,12 +396,16 @@ impl FrameCover {
     }
 
     /// Whether this draw leaves its `Blur` regions, and each `Mask` region
-    /// whose mask it cannot draw, as the frame is: the hold's effective
-    /// switch and a plan the hold made with the landmark model's answers
-    /// for this very frame (ADR-0004's amendment of 2026-12-21). The caller
-    /// also needs the mask drawing; without it every region is blurred.
-    fn leaves_undrawn(&self, input: &CoverInput<'_>) -> bool {
-        hold_switch(self.settings) && input.masks_from_model()
+    /// whose mask it cannot draw, as the frame is: a plan the hold made
+    /// with the landmark model's answers, after its first mask, for this
+    /// very frame (ADR-0004's
+    /// amendment of 2026-12-21). Asked only by `draw_live`, after it has
+    /// returned for a cover whose hold switch is off (the test
+    /// `under_the_mask_style_with_the_hold_off_a_cover_with_its_drawing_leaves_nothing_undrawn`
+    /// pins that), and only with the mask drawing; without it every region
+    /// is blurred.
+    fn leaves_undrawn(input: &CoverInput<'_>) -> bool {
+        input.masks_from_model()
     }
 
     /// Draws the plan, or stands; returns what it did.
@@ -503,7 +507,9 @@ impl FrameCover {
             self.draw_regions(source, input, out, &Masks::NONE, (false, false))?;
             return Ok(Drew::LIVE);
         }
-        let leave = self.masks.is_some() && self.leaves_undrawn(input);
+        // The hold switch is on here: the return above took every other
+        // cover.
+        let leave = self.masks.is_some() && Self::leaves_undrawn(input);
         // Taken out for the draw, so that the prepared masks (borrowing its
         // slots) and `self`'s other buffers can be used together; put back
         // on every return, an `Err` included. A panic between the take and

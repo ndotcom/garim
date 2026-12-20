@@ -60,6 +60,10 @@ struct Seen {
     /// The frame shows at least one face masked ([`mask_drawn`]); false
     /// for the neutral frame.
     masked: bool,
+    /// The cover left a region undrawn, or the frame stood on a kept frame
+    /// with one (`Published::left_undrawn`, `Published::stood_with_undrawn`);
+    /// false for the neutral frame.
+    unmasked: bool,
     /// A matte usable for this frame was offered to the compose and the
     /// frame is not neutral (`Status::matte_available`). It does not say
     /// the background was replaced: a whole-frame cover, a held or a stood
@@ -92,6 +96,7 @@ impl Seen {
             stood: proof.stood(),
             mask_blurred,
             masked,
+            unmasked: proof.left_undrawn() || proof.stood_with_undrawn(),
             matte,
             effect,
             matte_index: offered.map(|(index, _)| index),
@@ -1242,6 +1247,7 @@ where
             match result {
                 Ok(SendOutcome::Sent) => {
                     status.published_mask_blurred = seen.is_some_and(|seen| seen.mask_blurred);
+                    status.published_unmasked = seen.is_some_and(|seen| seen.unmasked);
                     status.matte_available = seen.is_some_and(|seen| seen.matte);
                     if let Some(seen) = seen {
                         status.published = Some(seen.policy);
@@ -2290,6 +2296,55 @@ mod tests {
         let pair = marked_pair_of(&mut frames, RegionDraw::Blur, false);
         output.send_pair(&context, &pair);
         assert_eq!(facts(&mut reader), Some((false, MaskHint::Blurred)));
+    }
+
+    /// The status's flag `published_unmasked` follows the cover's reports
+    /// on each frame the driver took, the stood one included, and is logged
+    /// once per change.
+    #[test]
+    fn an_unmasked_face_is_logged_once_per_change() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        let mut output = started(&context, || LeavesUndrawn, None);
+        let mut frames = Frames::new(size);
+        let flag = |context: &Context| status_of(context).published_unmasked;
+        let sends = [(true, false), (true, false), (false, false), (true, true)];
+        let mut flags = Vec::new();
+        let text = crate::test_log::captured(|| {
+            for (marked, stand) in sends {
+                let pair = if marked {
+                    marked_pair_of(&mut frames, mask_region(), stand)
+                } else {
+                    pair_of(&mut frames, RegionDraw::AsStyle, false)
+                };
+                output.send_pair(&context, &pair);
+                flags.push(flag(&context));
+            }
+        });
+        // The unmarked pair's report is refused: the neutral frame.
+        assert_eq!(flags, [true, true, false, true], "{text}");
+        let changes: Vec<bool> = text
+            .lines()
+            .filter(|line| line.contains("output changed"))
+            .map(|line| line.contains(" unmasked=true "))
+            .collect();
+        assert_eq!(changes, [true, false, true], "{text}");
+    }
+
+    /// The twin of [`a_frame_sent_again_leaves_the_flag_as_it_was`].
+    #[test]
+    fn a_frame_sent_again_leaves_the_unmasked_flag_as_it_was() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        let mut output = started(&context, || LeavesUndrawn, None);
+        let mut frames = Frames::new(size);
+        output.send_pair(&context, &marked_pair_of(&mut frames, mask_region(), false));
+        let before = status_of(&context);
+        assert!(before.published_unmasked, "premise: set");
+        assert!(output.refresh_tick(&context), "premise: sent again");
+        let after = status_of(&context);
+        assert_eq!(after.timing.resent, before.timing.resent + 1, "premise");
+        assert!(after.published_unmasked, "the resend changed the flag");
     }
 
     /// A frame with a face left without its mask is not a masked frame for

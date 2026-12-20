@@ -222,7 +222,8 @@ pub struct CoverPlan {
     /// other plans are never kept for the freeze and are not marked.
     may_freeze: bool,
     /// The mask hold made this `Covered` or `Holding` plan with the landmark
-    /// model's answers (ADR-0004's amendment of 2026-12-21); read through
+    /// model's answers after the hold's first mask (ADR-0004's amendment of
+    /// 2026-12-21); read through
     /// [`crate::CoverInput::masks_from_model`]. `false` from `begin` on and
     /// after `clear_mask_poses`.
     masks_from_model: bool,

@@ -44,7 +44,7 @@ state-strip-mask-blurred = 아직 마스크를 씌우지 못해서 얼굴을 흐
 # draft (mask hold): not yet confirmed by the maintainer
 state-strip-mask-unavailable = 마스크 방식을 쓸 수 없어서 얼굴을 흐리게 가렸어요
 # draft (mask hold): not yet confirmed by the maintainer
-state-strip-mask-unmasked = 아직 마스크를 씌우지 못한 얼굴이 그대로 보이고 있어요
+state-strip-mask-unmasked = 지금 마스크를 씌우지 못한 얼굴이 그대로 보이고 있어요
 # draft (background): not yet confirmed by the maintainer
 state-strip-background-waiting-blur = 배경을 준비하고 있어서 영상 전체를 흐리게 했어요
 # draft (background): not yet confirmed by the maintainer

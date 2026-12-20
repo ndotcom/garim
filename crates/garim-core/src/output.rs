@@ -256,11 +256,13 @@ impl<'a> CoverInput<'a> {
     }
 
     /// Whether the mask hold made this plan with the landmark model's
-    /// answers AND the plan was made for this very frame (its stamp equals
-    /// the frame's, as for [`CoverInput::mask_pose`]). Only then may a cover
-    /// of the mask style with the hold leave a `Blur` region, and a `Mask`
-    /// region whose mask it cannot draw, as the frame is (ADR-0004's
-    /// amendment of 2026-12-21). `false` for a plan made while the landmark
+    /// answers after the first mask of the hold was placed (in an earlier
+    /// live plan), AND the plan was made for this very frame (its stamp
+    /// equals the frame's, as for [`CoverInput::mask_pose`]). Only then may
+    /// a cover of the mask style with the hold leave a `Blur` region, and a
+    /// `Mask` region whose mask it cannot draw, as the frame is (ADR-0004's
+    /// amendment of 2026-12-21). `false` before the hold's first mask (the
+    /// plan that places it included), for a plan made while the landmark
     /// model is not available ([`crate::Observed::plan_without_model`]),
     /// for a plan that is not `Covered` or `Holding`, and for a plan of an
     /// earlier frame.

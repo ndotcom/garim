@@ -42,6 +42,17 @@ fn covered(sent: &Sent, n: u32, face: garim_core::PixelRect) -> bool {
         && bare_pixels(sent, n, face) == 0
 }
 
+/// Frame `n` sent live under `Covered` with every pixel of `face` the
+/// camera's: a face left without its mask after the hold's first mask
+/// (ADR-0004's amendment of 2026-12-21).
+fn left_as_the_frame(sent: &Sent, n: u32, face: garim_core::PixelRect) -> bool {
+    let whole = (face.width * face.height) as usize;
+    sent.policy == PolicyOutput::Covered
+        && sent.fallback.is_none()
+        && frame_number(&sent.bytes) == Some(n)
+        && bare_pixels(sent, n, face) == whole
+}
+
 fn whole_frame() -> garim_core::PixelRect {
     garim_core::PixelRect {
         x: 0,
@@ -4168,13 +4179,41 @@ fn time_of(n: u32) -> u64 {
 /// confirmed tracks as landmark targets.
 const FIRST_RUN: u32 = 4;
 
-/// Sends the start-up frame and frames 1 to `last` with face A, each
-/// covered, under a paced harness; face A has runs from [`FIRST_RUN`].
+/// Sends the start-up frame and frames 1 to `last` with face A under a
+/// paced harness; face A has runs from [`FIRST_RUN`]. Up to and including
+/// the hold's first mask (the first frame whose plan draws face A `Mask`)
+/// face A is covered, blurred when not ready, with no camera pixel, and no
+/// frame is reported unmasked. After it (ADR-0004's amendment of
+/// 2026-12-21) the plans are marked; the scripted gate's masks carry no
+/// pose, so the cover cannot draw them: face A's region is sent as the
+/// frame is, live, and the frame is reported unmasked.
 fn followed_through(harness: &mut Harness, last: u32) {
     harness.next();
+    let whole = (face_a().width * face_a().height) as usize;
+    let mut first_mask = None;
     for n in 1..=last {
         let sent = harness.send(n, time_of(n));
-        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+        let unmasked = status_of_frame(harness, n).published_unmasked;
+        if first_mask.is_none() {
+            assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+            assert!(!unmasked, "frame {n}: reported unmasked before a mask");
+            let draws = harness.cover.draws(n);
+            if draws.contains(&RegionDraw::Mask(Slot::First)) {
+                first_mask = Some(n);
+            } else {
+                assert_eq!(draws, [RegionDraw::Blur], "frame {n}: not a blur");
+            }
+            continue;
+        }
+        assert_eq!(sent.policy, PolicyOutput::Covered, "frame {n}: {sent:?}");
+        assert_eq!(sent.fallback, None, "frame {n}");
+        assert_eq!(frame_number(&sent.bytes), Some(n), "frame {n}: stood");
+        assert_eq!(
+            bare_pixels(&sent, n, face_a()),
+            whole,
+            "frame {n}: drawn over"
+        );
+        assert!(unmasked, "frame {n}: not reported unmasked");
     }
     assert_eq!(
         harness.landmarker.crops_of(last).len(),
@@ -5854,8 +5893,9 @@ fn a_frame_long_after_the_last_followed_one_starts_from_its_detection() {
 // the face is planned masked, and so whether the picture stands. The product
 // answers every face not ready; these tests script the verdicts
 // (`Setup.verdicts`) and read the plans the cover was handed from its probe.
-// The renderer draws a `Mask` region as a blur, so the pixels of a masked
-// face and a blurred one are alike.
+// The scripted gate gives no pose, so the renderer draws a `Mask` region as
+// a blur up to the hold's first mask, and leaves it as the frame after it
+// (ADR-0004's amendment of 2026-12-21).
 
 /// Face A answered ready on its first run, not ready on every other frame:
 /// masked on frame [`FIRST_RUN`], then the policy asks to stand.
@@ -6054,8 +6094,11 @@ fn a_stand_pair_drawn_live_may_be_held() {
     harness.pipeline().set_settings(other);
     let live = harness.send(live_at, time_of(live_at));
     assert!(harness.cover.stand_requested(live_at));
-    assert!(covered(&live, live_at, face_a()), "{live:?}");
-    harness.wait_status(|status| !status.published_stood);
+    // After the hold's first mask (frame 4) face A, not ready, is left as
+    // the frame (ADR-0004's amendment of 2026-12-21).
+    assert!(left_as_the_frame(&live, live_at, face_a()), "{live:?}");
+    let status = harness.wait_status(|status| !status.published_stood);
+    assert!(status.published_unmasked, "not reported unmasked");
     harness.deliver(live_at + 1, time_of(live_at + 1));
     harness.detector.wait_held(1);
     let (again, resent) = harness.next_resent();
@@ -6083,10 +6126,14 @@ fn picture_named(id: std::num::NonZeroU8) -> Settings {
 
 /// A picture picked in the window while one is in use changes the render
 /// settings, so the loop builds a new cover, which has no kept frame: the
-/// frame after the pick is live, with the face that stood covered by the
-/// blur the renderer draws for it, never the kept picture.
+/// frame after the pick is live, never the kept picture. Face A, masked
+/// on the hold's first mask and not ready since, is left as the frame
+/// there and reported unmasked: the closed design's cost 3 ("the picture
+/// cannot stand, and such a face is bare at once, when no kept frame fits:
+/// after a change of the look's settings", ADR-0004's amendment of
+/// 2026-12-21).
 #[test]
-fn a_pick_during_a_stand_blurs_that_face() {
+fn a_pick_during_a_stand_shows_that_face_as_the_frame() {
     use garim_app::artwork::BackgroundPicture;
     let first = BackgroundPicture::default().id();
     let mut harness = Setup {
@@ -6103,8 +6150,9 @@ fn a_pick_during_a_stand_blurs_that_face() {
     let live_at = STOOD + 1;
     let live = harness.send(live_at, time_of(live_at));
     assert!(harness.cover.stand_requested(live_at), "premise");
-    assert!(covered(&live, live_at, face_a()), "{live:?}");
-    harness.wait_status(|status| !status.published_stood);
+    assert!(left_as_the_frame(&live, live_at, face_a()), "{live:?}");
+    let status = harness.wait_status(|status| !status.published_stood);
+    assert!(status.published_unmasked, "not reported unmasked");
 }
 
 #[test]
@@ -6800,29 +6848,43 @@ fn the_hint_says_blurred_when_the_cover_blurred_a_mask() {
 }
 
 /// A gate (a fake one; the product's needs the pose) that says ready on
-/// points no pose fits: the `Mask` region is planned without a pose, and
-/// the cover blurs the whole face and reports it. First, so that a cover
-/// with no shape cannot pass it, the harness's cover is shown to mask a
-/// face that has a pose.
+/// points no pose fits: the `Mask` region is planned without a pose. On
+/// the hold's first mask (frame [`FIRST_RUN`]) the cover blurs the whole
+/// face and reports the blur; after it (ADR-0004's amendment of
+/// 2026-12-21) the cover leaves the face as the frame is and reports it
+/// unmasked, and the window's picture says so. First, so that a cover with
+/// no shape cannot pass it, the harness's cover is shown to mask a face
+/// that has a pose.
 #[test]
-fn a_mask_region_without_a_pose_is_blurred_and_reported() {
+fn a_mask_region_without_a_pose_is_blurred_before_the_first_mask_and_shown_after_it() {
     drop(masked_through_the_first_run(ready_face_setup()));
     let mut harness = mask_hold(Setup {
         verdicts: script(|_| [GateStep::Ready; 2]),
-        ..Setup::default()
+        ..previewed()
     });
-    harness.next();
+    hinted_start(&mut harness);
+    let whole = (face_a().width * face_a().height) as usize;
     for n in 1..=REAL_LAST {
-        let sent = harness.send(n, time_of(n));
-        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
-        if n >= FIRST_RUN {
-            assert_eq!(harness.gate.verdict(n), Verdict::ReadyToStart, "premise");
-            let draws = harness.cover.draws(n);
-            assert_eq!(draws, [RegionDraw::Mask(Slot::First)], "frame {n}: premise");
-            assert!(
-                status_of_frame(&harness, n).published_mask_blurred,
-                "frame {n}"
-            );
+        let (sent, hint) = send_hinted(&mut harness, n, time_of(n));
+        let status = status_of_frame(&harness, n);
+        if n < FIRST_RUN {
+            assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+            continue;
+        }
+        assert_eq!(harness.gate.verdict(n), Verdict::ReadyToStart, "premise");
+        let draws = harness.cover.draws(n);
+        assert_eq!(draws, [RegionDraw::Mask(Slot::First)], "frame {n}: premise");
+        if n == FIRST_RUN {
+            assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+            assert!(status.published_mask_blurred, "frame {n}: not reported");
+            assert!(!status.published_unmasked, "frame {n}");
+            assert_eq!(hint, MaskHint::Blurred, "frame {n}");
+        } else {
+            assert_eq!((sent.policy, sent.fallback), (PolicyOutput::Covered, None));
+            assert_eq!(bare_pixels(&sent, n, face_a()), whole, "frame {n}");
+            assert!(status.published_unmasked, "frame {n}: not reported");
+            assert!(!status.published_mask_blurred, "frame {n}");
+            assert_eq!(hint, MaskHint::Unmasked, "frame {n}");
         }
     }
 }
@@ -7265,6 +7327,44 @@ fn landmarks_absent_while_masked_follow_the_cover_policy() {
     }
 }
 
+/// After the hold's first mask (ADR-0004's amendment of 2026-12-21), a face
+/// the landmark model no longer finds (turned away): the picture stands on
+/// a masked frame for the stand's bound, then the face is sent as the frame
+/// is, not blurred, and the window's picture says it is unmasked.
+#[test]
+fn after_the_first_mask_a_face_turned_away_is_unmasked_not_blurred() {
+    let mut harness = masked_through_the_first_run(Setup {
+        landmarks: script(|n| {
+            if n <= FIRST_RUN {
+                LandmarkStep::Generated(0)
+            } else {
+                LandmarkStep::Absent
+            }
+        }),
+        preview: Preview::On,
+        ..ready_face_setup()
+    });
+    let area = READY_FACE.rect;
+    let whole = (area.width * area.height) as usize;
+    let mut live = Vec::new();
+    for n in FIRST_RUN + 1..=FIRST_RUN + 200 {
+        let (sent, hint) = send_hinted(&mut harness, n, time_of(n));
+        assert!(!is_neutral(&sent), "frame {n}: {sent:?}");
+        if status_of_frame(&harness, n).published_stood {
+            assert!(live.is_empty(), "stood at {n} after a live frame");
+            continue;
+        }
+        assert_eq!(sent.policy, PolicyOutput::Covered, "frame {n}");
+        assert_eq!(bare_pixels(&sent, n, area), whole, "frame {n}: drawn over");
+        assert_eq!(hint, MaskHint::Unmasked, "frame {n}");
+        live.push(n);
+        if live.len() == 3 {
+            break;
+        }
+    }
+    assert_eq!(live.len(), 3, "the stand never ended: {live:?}");
+}
+
 // One mask kind per frame (ADR-0025, amendment of 2026-12-13): the gate
 // tests the kind of the settings a frame is planned under, and the output
 // draws that pair with a cover of the same kind, whatever kind is current
@@ -7419,20 +7519,25 @@ fn live_after_a_stand_and(change: fn(&mut Settings)) -> (Sent, MaskHint) {
     let live_at = STOOD + 1;
     let (live, hint) = send_hinted(&mut harness, live_at, time_of(live_at));
     assert!(harness.cover.stand_requested(live_at), "premise");
-    assert!(covered(&live, live_at, face_a()), "{live:?}");
-    harness.wait_status(|status| !status.published_stood);
+    assert!(left_as_the_frame(&live, live_at, face_a()), "{live:?}");
+    let status = harness.wait_status(|status| !status.published_stood);
+    assert!(status.published_unmasked, "not reported unmasked");
     (live, hint)
 }
 
 /// The rebuild drops the kept frame, as a colour change does: the frame
-/// that asks to stand is drawn live with the face blurred, and the hint
-/// says so.
+/// that asks to stand is drawn live, face A left as the frame (the hold's
+/// first mask was placed on frame 4; ADR-0004's amendment of 2026-12-21),
+/// and the hint says so. This also pins that a change of the mask's shape
+/// starts no new hold: the landmarker is not rebuilt for a kind (the kind
+/// travels with each frame to the gate, `inference.rs`
+/// `TrackedFrame::kind`), no neutral frame comes, and so no blur returns.
 #[test]
 fn a_change_of_kind_ends_a_standing_picture_as_a_colour_change_does() {
     let (by_kind, kind_hint) = live_after_a_stand_and(|settings| {
         settings.render.mask_kind = MaskKind::ThreePanel;
     });
-    assert_eq!(kind_hint, MaskHint::Blurred);
+    assert_eq!(kind_hint, MaskHint::Unmasked);
     let (by_colour, colour_hint) = live_after_a_stand_and(|settings| {
         settings.render.colour = OTHER_COLOUR;
     });

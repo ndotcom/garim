@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Under the health-mask style with the hold, a plan the hold made with the
-//! landmark model's answers (`CoverInput::masks_from_model`) has its `Blur`
+//! landmark model's answers after its first mask (`CoverInput::masks_from_model`;
+//! here the marked fixture `fake_plan_from_model`, the hold's own marking
+//! being tested in `garim-core` and in `mask_hold.rs`) has its `Blur`
 //! regions, and each `Mask` region whose mask the cover cannot draw, left
 //! as the frame is (ADR-0004's amendment of 2026-12-21), reported as
 //! `left_undrawn`; a frame kept with such a region stands reported as
@@ -364,12 +366,14 @@ fn under_the_mask_style_with_the_hold_off_a_cover_with_its_drawing_leaves_nothin
         mask_hold: false,
         ..mask_hold()
     };
+    let built_off = || shaped(off, MaskShape::dental());
     let turned_off = || {
         let mut cover = dental();
         cover.set_settings(off);
         cover
     };
-    for make in [|| shaped(off, MaskShape::dental()), turned_off] {
+    let makers: [&dyn Fn() -> FrameCover; 2] = [&built_off, &turned_off];
+    for make in makers {
         let marked = drawn(&mut make(), &camera, 0, &regions, &[], MARKED);
         let unmarked = drawn(&mut make(), &camera, 0, &regions, &[], UNMARKED);
         assert_plain(&marked);

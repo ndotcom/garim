@@ -3,7 +3,10 @@
 //! `Observed::plan`), `compose` and a `FrameCover` with the switch: the two
 //! mandatory failure-mode tests (`testing.md`), where "the model" is the
 //! landmark model whose answer `Observed::plan` takes, and the pairs the
-//! output side drops (planned, never composed).
+//! output side drops (planned, never composed). The hold marks its plans
+//! as made with the model's answers only after its first mask was placed
+//! (ADR-0004's amendment of 2026-12-21), so a face is blurred until then
+//! and left as the frame after it.
 //!
 //! `Rig::new`'s cover has no mask drawing (the cover-level fault: every
 //! region is blurred, marked plan or not), so there "masked" means "planned
@@ -13,8 +16,8 @@
 use garim_core::{
     CoverMargin, CoverPlan, CoverPolicy, FaceLandmarks, FaceLostSetting, FacePose, FaceTrack,
     FrameBuffer, LandmarkPoint, LandmarkTarget, MaskReadiness, Observation, OutputFrame,
-    OutputLoan, PersonSignal, PolicyConfig, PolicyInput, PolicyOutput, Recovery, RegionDraw, Stage,
-    StageError, TrackId, compose,
+    OutputLoan, PersonSignal, PixelRect, PolicyConfig, PolicyInput, PolicyOutput, Recovery,
+    RegionDraw, Stage, StageError, TrackId, compose,
 };
 use garim_render::{FrameCover, MaskShape};
 
@@ -173,35 +176,86 @@ fn output_pixel(output: &OutputFrame<'_>, x: u32, y: u32) -> [u8; 4] {
         .unwrap()
 }
 
-/// Nothing ready. With the landmark model (`Observed::plan`, which marks
-/// the plan) and a cover with its mask drawing: the live frame with
-/// nothing drawn over the face, reported. Without the model
-/// (`Observed::plan_without_model`), or with a cover without its mask
-/// drawing: every face region is blurred and holds no camera pixel. After
-/// masked live frames and a lapse: the frame stands on the last one kept.
-/// With no face at all past the start-up wait: the face-lost setting,
-/// never a stand.
+/// Every pixel of `region` in `output` differs from `camera`'s: blurred.
+fn assert_no_camera_pixel(output: &OutputFrame<'_>, camera: &FrameBuffer, region: PixelRect) {
+    for (x, y) in positions(region) {
+        let camera_pixel = opaque(pixel(camera, x, y));
+        assert_ne!(output_pixel(output, x, y), camera_pixel, "({x}, {y})");
+    }
+}
+
+/// The model answers for track 1 only: its mask fits.
+fn first_only(targets: [Option<TrackId>; 2]) -> Result<MaskReadiness, StageError> {
+    let entry = |t: Option<TrackId>| {
+        t.filter(|track| *track == TrackId(1))
+            .map(|track| LandmarkTarget {
+                track,
+                ready: true,
+                ready_to_start: true,
+            })
+    };
+    Ok(MaskReadiness {
+        targets: [entry(targets[0]), entry(targets[1])],
+    })
+}
+
+/// Nothing ready, before the hold's first mask (ADR-0004's amendment of
+/// 2026-12-21): with the landmark model and a cover with its mask drawing,
+/// every face region is blurred and holds no camera pixel, as it is without
+/// the model (`Observed::plan_without_model`) and with a cover without its
+/// mask drawing. With a second face whose mask is placed from frame 0, the
+/// first face is blurred on that frame and left as the frame from the next.
+/// With no face at all past the start-up wait: the face-lost setting, never
+/// a stand.
 #[test]
-fn mask_hold_follows_cover_policy_when_model_returns_nothing() {
+fn mask_hold_blurs_until_the_first_mask_when_model_returns_nothing() {
     let camera = pattern(size(64, 36));
-    let other = other_camera(camera.size());
     let faces = [face()];
     let mut slot = uniform(camera.size(), [0; 4]);
 
     let mut rig = Rig::drawing(&camera);
-    for millis in [0, 33] {
+    for millis in (0..=600).step_by(33) {
         let output = rig
             .step(&camera, millis, Ok(&faces), nothing, Some(&mut slot))
             .unwrap();
-        assert_eq!(
-            (output.policy(), output.stood()),
-            (PolicyOutput::Covered, false)
+        assert!(
+            matches!(
+                output.policy(),
+                PolicyOutput::Covered | PolicyOutput::Holding
+            ),
+            "at {millis}"
         );
-        assert!(output.left_undrawn(), "not reported at {millis}");
-        let regions = rig.plan.regions();
-        assert!(regions.iter().all(|r| r.draw() == RegionDraw::Blur));
-        assert!(pixels(&output) == camera_pixels(&camera), "drawn over");
+        assert!(!output.left_undrawn(), "left undrawn at {millis}");
+        assert_no_camera_pixel(&output, &camera, face().rect());
     }
+
+    // Face 1 gets its mask at 0 (the hold's first); face 2 (a confirmed
+    // copy of `other_face`, from frame 0), never answered, is blurred at 0
+    // and left as the frame from 33.
+    let mut rig = Rig::drawing(&camera);
+    let both = [face(), other_face().with_confirmed(true)];
+    let output = rig
+        .step(&camera, 0, Ok(&both), first_only, Some(&mut slot))
+        .unwrap();
+    assert!(!output.left_undrawn(), "the first mask's frame");
+    assert_eq!(output.fallback(), None);
+    let draw_of = |rig: &Rig, id| {
+        rig.plan
+            .regions()
+            .iter()
+            .find(|r| r.track() == Some(TrackId(id)))
+            .map(|r| r.draw())
+    };
+    assert_eq!(draw_of(&rig, 2), Some(RegionDraw::Blur), "premise");
+    assert!(
+        matches!(draw_of(&rig, 1), Some(RegionDraw::Mask(_))),
+        "premise"
+    );
+    assert_no_camera_pixel(&output, &camera, other_face().rect());
+    let output = rig
+        .step(&camera, 33, Ok(&both), first_only, Some(&mut slot))
+        .unwrap();
+    assert!(output.left_undrawn(), "the frame after the first mask");
 
     for mut rig in [
         Rig {
@@ -227,23 +281,6 @@ fn mask_hold_follows_cover_policy_when_model_returns_nothing() {
                 }
             }
         }
-    }
-
-    for mut rig in [Rig::drawing(&camera), Rig::new(&camera)] {
-        rig.step(&camera, 0, Ok(&faces), ready, Some(&mut slot));
-        let live = rig
-            .step(&camera, 33, Ok(&faces), ready, Some(&mut slot))
-            .unwrap();
-        assert!(!live.left_undrawn(), "premise: the face masked");
-        let kept = pixels(&live);
-        let output = rig
-            .step(&other, 66, Ok(&faces), nothing, Some(&mut slot))
-            .unwrap();
-        assert!(rig.plan.stand().is_some(), "the policy asked no stand");
-        assert!(output.stood(), "drawn, not stood");
-        assert!(!output.stood_with_undrawn());
-        assert_eq!(output.policy(), PolicyOutput::Covered);
-        assert!(pixels(&output) == kept);
     }
 
     let mut rig = Rig::new(&camera);
@@ -279,6 +316,67 @@ fn mask_hold_follows_cover_policy_when_model_returns_nothing() {
             assert_eq!(got, camera_pixel, "({x}, {y}) at {millis}");
         }
     }
+}
+
+/// Nothing ready after the hold's first mask. The face masked at 0 and 33
+/// ms (the commit at 0 places the first mask; 33 is the first marked plan
+/// and the last live one); then nothing every 33 ms with the face detected:
+/// the picture stands on the last kept frame while the stand's bound runs
+/// (with either cover), and the first live frame past it, and the one
+/// after, leave the face as the frame is and report it.
+#[test]
+fn mask_hold_after_the_first_mask_leaves_the_face_as_the_frame_when_model_returns_nothing() {
+    let camera = pattern(size(64, 36));
+    let other = other_camera(camera.size());
+    let faces = [face()];
+    let mut slot = uniform(camera.size(), [0; 4]);
+
+    for mut rig in [Rig::drawing(&camera), Rig::new(&camera)] {
+        rig.step(&camera, 0, Ok(&faces), ready, Some(&mut slot));
+        let live = rig
+            .step(&camera, 33, Ok(&faces), ready, Some(&mut slot))
+            .unwrap();
+        assert!(!live.left_undrawn(), "premise: the face masked");
+        let kept = pixels(&live);
+        let output = rig
+            .step(&other, 66, Ok(&faces), nothing, Some(&mut slot))
+            .unwrap();
+        assert!(rig.plan.stand().is_some(), "the policy asked no stand");
+        assert!(output.stood(), "drawn, not stood");
+        assert!(!output.stood_with_undrawn());
+        assert_eq!(output.policy(), PolicyOutput::Covered);
+        assert!(pixels(&output) == kept);
+    }
+
+    let mut rig = Rig::drawing(&camera);
+    rig.step(&camera, 0, Ok(&faces), ready, Some(&mut slot));
+    rig.step(&camera, 33, Ok(&faces), ready, Some(&mut slot));
+    let mut stood_before = false;
+    let mut past_the_bound = None;
+    for millis in (66..=20_000).step_by(33) {
+        let output = rig
+            .step(&camera, millis, Ok(&faces), nothing, Some(&mut slot))
+            .unwrap();
+        let asks = rig.plan.stand().is_some();
+        if stood_before && !asks {
+            past_the_bound = Some(millis);
+            assert_eq!(output.policy(), PolicyOutput::Covered, "at {millis}");
+            assert!(!output.stood(), "at {millis}");
+            assert!(output.left_undrawn(), "not reported at {millis}");
+            assert!(pixels(&output) == camera_pixels(&camera), "drawn over");
+            break;
+        }
+        stood_before = asks;
+    }
+    let Some(past) = past_the_bound else {
+        panic!("no stand, or the stand never ended");
+    };
+    let output = rig
+        .step(&camera, past + 33, Ok(&faces), nothing, Some(&mut slot))
+        .unwrap();
+    assert_eq!(rig.plan.stand(), None, "premise: live");
+    assert!(output.left_undrawn(), "the next frame");
+    assert!(pixels(&output) == camera_pixels(&camera), "the next frame");
 }
 
 /// An unconfirmed face clear of [`face`]'s held region: more than two and

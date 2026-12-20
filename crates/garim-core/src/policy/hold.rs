@@ -136,12 +136,20 @@ pub(super) struct Hold {
     pub(super) last_live: Option<CaptureTime>,
     /// The stand running, if the last plan asked to stand.
     pub(super) stand: Option<StandRun>,
+    /// A live plan of this hold has had a trusted face: the hold's first
+    /// mask was placed. From the next plan on, a plan made with the
+    /// landmark model's answers is marked so (ADR-0004's amendment of
+    /// 2026-12-21: no blur box after the hold's first mask). Goes with the
+    /// hold, so every Neutral cause, `update`, `reset`, `capture_silence`,
+    /// covering off and a new generation clear it.
+    pub(super) first_mask_shown: bool,
 }
 
 impl Hold {
     const FRESH: Hold = Hold {
         last_live: None,
         stand: None,
+        first_mask_shown: false,
     };
 }
 
@@ -484,9 +492,11 @@ impl Observed<'_, '_> {
     /// `[None; 2]`, so every `Mask` region is planned without a pose. The
     /// plan is made with the landmark model's answers, `Ok` with no entry
     /// included, and a `Covered` or `Holding` one is marked so
-    /// ([`crate::CoverInput::masks_from_model`]): a cover of the style may
-    /// leave its `Blur` regions and its masks without a pose as the frame
-    /// is. While the landmark model is not available the caller plans with
+    /// ([`crate::CoverInput::masks_from_model`]) once the hold has placed
+    /// its first mask in an earlier live plan (never the plan that places
+    /// it): a cover of the style may then leave its `Blur` regions and its
+    /// masks without a pose as the frame is; before that it blurs them.
+    /// While the landmark model is not available the caller plans with
     /// [`Observed::plan_without_model`] instead.
     pub fn plan(self, landmarks: Result<MaskReadiness, StageError>) -> PolicyOutput {
         self.finish(landmarks, [None; 2], true)
@@ -519,7 +529,8 @@ impl Observed<'_, '_> {
     /// with no region wherever `update` gives it), every region of a `Covered` or
     /// `Holding` plan drawn `Mask` or `Blur`, with a stand request when the
     /// rules call for one, marked as made with the landmark model's answers
-    /// ([`Observed::plan`]). Consumes the token. Never panics; allocates
+    /// after the hold's first mask, as [`Observed::plan`] says. Consumes the
+    /// token. Never panics; allocates
     /// nothing with a plan of [`CoverPolicy::MAX_REGIONS`] capacity.
     pub fn plan_with_poses(
         self,
@@ -618,9 +629,12 @@ impl CoverPolicy {
         let stand = self.stand_condition(&trusted, frame.now());
         let output = self.fill_masked(frame, base, &trusted, plan);
         // Only here, after `checked_live` kept the plan covering: a plan of
-        // the rows above, and a `Neutral` one, is never marked.
+        // the rows above, and a `Neutral` one, is never marked. The hold's
+        // first mask is read before this frame's commit: the frame that
+        // places it is not marked, the next is.
         let covering = matches!(output, PolicyOutput::Covered | PolicyOutput::Holding);
-        if covering && frame.from_model {
+        let first_mask_shown = self.hold.is_some_and(|hold| hold.first_mask_shown);
+        if covering && frame.from_model && first_mask_shown {
             plan.set_masks_from_model();
         }
         match (output, stand) {
@@ -861,6 +875,8 @@ impl CoverPolicy {
     fn commit_live(&mut self, frame: &Frame<'_>, trusted: &Trusted) {
         self.commit_refusals(frame, trusted);
         let now = frame.now();
+        let first_mask_shown = self.hold.is_some_and(|hold| hold.first_mask_shown)
+            || trusted.iter().any(Option::is_some);
         for ((_, mask), trusted) in self.records_mut_with(trusted) {
             if trusted.is_some() {
                 mask.shown = Shown::Since(mask.shown.since().unwrap_or(now));
@@ -874,6 +890,7 @@ impl CoverPolicy {
         self.hold = Some(Hold {
             last_live: Some(now),
             stand: None,
+            first_mask_shown,
         });
     }
 
