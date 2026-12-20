@@ -54,8 +54,10 @@ Needs Visual Studio 2022 17.11 or later, or a later Visual Studio (linker
 14.41 or later, for the Arm64X link), with the C++ tools for x64, x86, ARM64
 and ARM64EC, and the CMake that ships with it. `build.ps1` takes the newest
 installed Visual Studio, the generator its CMake lists for that major
-version, and prints both. The guest builds with 17.14; the CI runners have
-Visual Studio 18. The Windows SDK and the C++ standard library are the only
+version, and prints both. The guest builds with 17.14; the CI runners
+`windows-latest` and `windows-11-arm` have Visual Studio 18, and
+`windows-2022` has Visual Studio 2022, which builds all four trees there
+too. The Windows SDK and the C++ standard library are the only
 dependencies. The CRT is
 linked statically (`/MT`), so the DLLs need no runtime installed into the
 consumer's process. Flags: C++17, `/W4 /WX /permissive- /guard:cf`, and
@@ -557,13 +559,17 @@ What is tested where:
   reader (a token with virtualization enabled cannot be built by a test);
   the guest asserts it in a process started with such a token
   (`host_start_test --expect-virtualized`).
-- Where the rows are read. The hosted CI runners (`windows-latest`,
-  `windows-11-arm`) are a logged-on desktop (session 2, a shell window, in a
+- Where the rows are read. The hosted CI runners `windows-latest` and
+  `windows-11-arm` are a logged-on desktop (session 2, a shell window, in a
   job that kills on close and allows breakaway) with account control off:
   high integrity, elevation type Default, the session's user; no row
   refuses there, and the Full type and a filtered medium token are not
-  present. The test guest runs the tests over SSH in session 0 (no shell
-  window: the session row, and the shell-less "another user"), and on a
+  present. The third hosted runner, `windows-2022` (Windows Server 2022,
+  x64), runs the same tests with `CI` set; its session, shell window, job,
+  integrity and account control have not been read there, so the
+  description above is not claimed for it. The test guest runs the tests
+  over SSH in session 0 (no shell window: the session row, and the
+  shell-less "another user"), and on a
   logged-on desktop through an interactive scheduled task: as a standard
   user (medium, elevation type Default, the session's user, no
   refusal; a copy with virtualization enabled refuses at that row), and as
@@ -940,7 +946,7 @@ timings and HRESULTs only; they are development tools and are not translated.
 | `a_host_started_below_medium_exits_before_the_instance_check` | `garim-app`: `start.rs`'s test of that name (a start refused below medium exits with 1 and opens no window) and `main.rs`'s `the_lock_is_not_tried_below_medium` (the refusal comes before the lock is tried) |
 | `a_filter_below_medium_starts_no_host` | `host_start_test` |
 | `a_killed_readers_record_is_freed_and_a_slow_reader_claims_again` | in two parts (ADR-0021's amendment): the probe's `a_killed_readers_record_is_freed`, and `reader_record_test`'s `a_freed_record_is_claimed_anew_with_wake`; a slow reader is not freed in a graph, which the probe's `a_graph_at_one_frame_a_second_is_never_freed` asserts |
-| the test graph in CI that reads frames a test host writes | the `windows-dshow` job's "graph with the test host": x64 and x86 on Intel; ARM64, x64 (ARM64EC in the Arm64X DLL) and x86 emulated on ARM |
+| the test graph in CI that reads frames a test host writes | the `windows-dshow` job's "graph with the test host": x64 and x86 on Intel (`windows-latest`) and on `windows-2022`; ARM64, x64 (ARM64EC in the Arm64X DLL) and x86 emulated on ARM |
 
 ## What was shown
 
