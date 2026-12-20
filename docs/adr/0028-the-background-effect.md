@@ -1439,10 +1439,27 @@ two loops of one run, read from the "loop stopped" lines:
   times, two 326, three 39, four 2; multiclass runs 412 under 33 ms,
   704 under 50 ms, 81 under 66 ms, 10 under 90 ms, none longer.
 
-Not measured: the window on Settings with a reader, the window closed
-with a reader, and a meeting app, each as its own loop (the run was
-ended before they were kept apart); a recording with fast movement.
-The figures of 2026-12-14 for those conditions stand as the only ones.
+Two more runs of the same bundle that evening, to tell whether Garim's
+own preview is what slows the run:
+
+- Garim's window on the main screen, no reader, 55 seconds: 1572 effect
+  frames, `matte_gaps` 0; multiclass runs 45 % under 33 ms, 46 % under
+  50 ms, 9 % under 90 ms, none longer.
+- A reader app showing Garim Camera, Garim's window on Settings nearly
+  throughout (the maintainer's word; the log does not mark the screen),
+  130 seconds in one loop: 3703 effect frames, `matte_gaps` 0; runs
+  39 % under 33 ms, 51 % under 50 ms, 10 % under 90 ms, three longer.
+
+With the preview not drawn the run was no faster, so the hypothesis
+above found no support as far as the preview goes. The two runs differ
+in two things (the preview, and a reader drawing the picture itself), so
+they show that the preview is not needed for a slow run, not what it
+costs alone. Why the window-closed runs of 2026-12-14 did so much
+better is not explained.
+
+Not measured: the window closed with a reader, and a meeting app, each
+as its own loop; a recording with fast movement. The figures of
+2026-12-14 for those conditions stand as the only ones.
 
 The maintainer, watching that run: "좋아 일단 이렇게 가자". The value is
 theirs to revisit; nothing was said of the trailing edge under fast
