@@ -28,7 +28,7 @@ toml = "1.2.3"
 # what it uses; the same versions as garim-app's.
 garim-render = { path = "../crates/garim-render", version = "0.0.0" }
 png = "0.18"
-zune-jpeg = "=0.5.15"
+zune-jpeg = "=0.5.17"
 tracing = "0.1"
 
 [[bin]]
