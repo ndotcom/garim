@@ -48,7 +48,8 @@ fn area_of(count: usize) -> Rect {
 /// scroll area of that height, between a focusable widget before it and
 /// one after it; `shift` is where the content's origin was on the last
 /// pass (the tiles are laid out from it), `offset` the area's scroll and
-/// `view` where the area showed its content.
+/// `view` where the area showed its content; `keys_left` the key presses
+/// still in the pass's input after the grid ran (those it did not take).
 struct Window {
     ctx: egui::Context,
     chosen: usize,
@@ -59,6 +60,7 @@ struct Window {
     shift: egui::Vec2,
     offset: f32,
     view: Rect,
+    keys_left: Vec<Key>,
 }
 
 fn window(chosen: usize) -> Window {
@@ -72,6 +74,7 @@ fn window(chosen: usize) -> Window {
         shift: egui::Vec2::ZERO,
         offset: 0.0,
         view: Rect::NOTHING,
+        keys_left: Vec::new(),
     }
 }
 
@@ -89,6 +92,18 @@ impl Window {
             None => self.draw_grid(ui, &NAMES),
             Some(height) => self.draw_scrolled(ui, height),
         }
+        self.keys_left = ui.input(|input| {
+            input
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Key {
+                        key, pressed: true, ..
+                    } => Some(*key),
+                    _ => None,
+                })
+                .collect()
+        });
         if self.modal {
             egui::Modal::new(Id::unique("test-modal")).show(ui.ctx(), |ui| ui.label("modal"));
         }
@@ -690,4 +705,39 @@ fn no_page_home_or_end_key_chooses_a_tile() {
     }
     assert!(window.returned.is_empty(), "{:?}", window.returned);
     assert_eq!(window.chosen, 5);
+}
+
+/// A view exactly two rows and the gap between them high (30 + 10 + 30)
+/// holds two whole rows: the page counts the gap under the last row as the
+/// view's (`floor((view + gap) / pitch)`). Dividing the view alone by the
+/// pitch gives one row here, and the same as this rule at every other
+/// height the tests use (90, 130 and 20 over 40).
+#[test]
+fn a_view_of_exactly_two_rows_pages_by_two() {
+    let mut window = scrolled(1, 70.0).focused();
+    assert_eq!(paged(&mut window, Key::PageDown).0, [1 + 2 * COLUMNS]);
+}
+
+/// Shift+Page Down on the focused grid moves no cursor and is left in the
+/// input for others; the control, a plain Page Down, moves and is taken.
+#[test]
+fn a_page_key_with_a_modifier_is_left_alone() {
+    let mut window = scrolled(1, TWO_ROWS).focused();
+    let shifted = [true, false]
+        .into_iter()
+        .map(|pressed| Event::Key {
+            key: Key::PageDown,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        })
+        .collect();
+    window.pass(shifted);
+    assert!(window.keys_left.contains(&Key::PageDown), "taken");
+    window.pass(Vec::new());
+    assert_eq!(window.rings(), [1]);
+    window.pass(key(Key::PageDown));
+    assert!(!window.keys_left.contains(&Key::PageDown), "control: left");
+    assert_eq!(window.rings(), [1 + 2 * COLUMNS], "control: no move");
 }
