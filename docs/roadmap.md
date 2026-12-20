@@ -2077,9 +2077,10 @@ maintainer.) Windows is not in 0.1.0 (the maintainer, 2026-12-09; section
    and healthy in the same boots. Why the window opened in that morning's
    boots is not found. A new graphics dependency needs an ADR and the
    maintainer's word.
-5. **Camera starts Garim**: the installer writes `HostPath` and the host
-   accepts `--started-by-camera` (ADR-0019, ADR-0021; the filter's half is
-   on main since #256).
+5. **Camera starts Garim**: the call of the start step is added to the
+   filter when ADR-0019's conditions hold; the filter finds the host under
+   Program Files (ADR-0021) and the host accepts `--started-by-camera`; the
+   step is on main and not called since #619.
 
 What cannot be checked without a real PC or a person (the Windows lane,
 2026-12-09):
