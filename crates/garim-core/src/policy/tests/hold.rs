@@ -16,7 +16,7 @@ const BLUR: RegionDraw = RegionDraw::Blur;
 
 /// What the landmark side says of one track: (`ready`, `ready_to_start`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Fit {
+enum Fit {
     /// Neither fact.
     No,
     /// `ready` only: the mask may be kept, not started.
@@ -136,7 +136,7 @@ impl MaskRig {
 
     /// Observes the frame at `time`, answers its targets with `answer`, and
     /// plans it.
-    fn run_at(
+    pub(super) fn run_at(
         &mut self,
         time: CaptureTime,
         inference: Result<&[FaceTrack], StageError>,
@@ -157,12 +157,7 @@ impl MaskRig {
         output
     }
 
-    pub(super) fn step(
-        &mut self,
-        millis: u64,
-        tracks: &[FaceTrack],
-        fits: &[(u32, Fit)],
-    ) -> PolicyOutput {
+    fn step(&mut self, millis: u64, tracks: &[FaceTrack], fits: &[(u32, Fit)]) -> PolicyOutput {
         self.run_at(at(millis), Ok(tracks), |t| Ok(answer(t, fits)))
     }
 
@@ -670,17 +665,17 @@ fn a_track_confirmed_this_frame_is_a_target_this_frame() {
     m.step(600, &[face(5, 40).with_confirmed(false)], &[(5, Fit::Yes)]);
     assert_eq!(m.targets(), [Some(5), None]);
     assert_eq!(m.draw_of(5), Some(FIRST));
-    // An id switch: the new track is confirmed when it ends the old record.
+    // An id switch: the new track takes the confirmation of the old record
+    // it lies on while that record is held, and the second slot, the first
+    // being kept for the held face.
     let mut m = MaskRig::new();
     m.step(0, &[face(1, 40)], &[(1, Fit::Yes)]);
     let switched = [face(6, 40).with_confirmed(false)];
     for millis in [33, 266, 500] {
         m.step(millis, &switched, &[(6, Fit::Yes)]);
-        assert!(!m.targets().contains(&Some(6)), "at {millis}");
+        assert_eq!(m.targets(), [None, Some(6)], "at {millis}");
+        assert_eq!(m.draw_of(6), Some(SECOND), "at {millis}");
     }
-    m.step(533, &switched, &[(6, Fit::Yes)]);
-    assert_eq!(m.targets(), [Some(6), None]);
-    assert_eq!(m.draw_of(6), Some(FIRST));
 }
 
 #[test]
@@ -1531,18 +1526,20 @@ impl RefusedPair {
     }
 }
 
-/// The candidate rule (ADR-0004's amendment of 2026-12-20) needs nothing of
-/// the hold: a slot goes only to a confirmed record, so a withheld or
-/// released candidate takes none and is never counted among the masked.
+/// The rule that only a face that counts is covered (ADR-0004's second
+/// amendment of 2026-12-20) needs nothing of the hold: a slot goes only to
+/// a confirmed record, so a face that does not count, detected or missed,
+/// takes none and is never counted among the masked.
 #[test]
-fn a_withheld_candidate_takes_no_mask_slot_and_is_not_counted_among_the_masked() {
+fn a_face_that_does_not_count_takes_no_mask_slot_and_is_not_counted_among_the_masked() {
     let mut m = MaskRig::new();
     let fits = [(1, Fit::Yes), (5, Fit::Yes)];
     let missed = predicted_unconfirmed(5, face_at(300), 33);
     m.step(0, &[face(1, 40)], &fits);
     for (millis, five, why) in [
-        (33, unconfirmed(5, face_at(300)), "withheld"),
-        (66, missed, "released"),
+        (33, unconfirmed(5, face_at(300)), "detected"),
+        (66, missed, "missed"),
+        (99, unconfirmed(5, face_at(300)), "detected again"),
     ] {
         m.step(millis, &[face(1, 40), five], &fits);
         assert_eq!(m.draws(), [(Some(1), FIRST)], "{why}");
@@ -2050,9 +2047,13 @@ fn every_region_outside(policy: &CoverPolicy, input: &PolicyInput<'_>, size: Fra
     let (now, margin) = (input.stamp.time(), input.margin);
     let grace = PolicyConfig::default().grace_period();
     let outside = |rect: PixelRect| rect.is_empty() || rect.clamped_to(size).is_none();
-    let detected = tracks.iter().filter(|t| is_detected(t));
+    // Only a face that counts has a region (ADR-0004's second amendment of
+    // 2026-12-20).
+    let detected = tracks
+        .iter()
+        .filter(|t| is_detected(t) && !policy.detected_does_not_count(t));
     let others = policy.faces.iter().flatten();
-    let others = others.filter(|f| f.class(now, grace) != Class::Detected);
+    let others = others.filter(|f| f.counts() && f.class(now, grace) != Class::Detected);
     detected
         .map(|t| cover_region_for(t.rect(), margin))
         .chain(others.map(|f| f.region(margin)))

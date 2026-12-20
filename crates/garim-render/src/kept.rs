@@ -19,9 +19,9 @@ pub(crate) struct KeptFrom {
     pub(crate) generation: CaptureGeneration,
     pub(crate) time: CaptureTime,
     /// Drawn `Covered` with every region a face detected in that frame,
-    /// from a plan that allows the freeze (no candidate withheld or
-    /// released by the candidate rule, ADR-0004's amendment of
-    /// 2026-12-20): only such a frame may be frozen.
+    /// from a plan that allows the freeze (no record that does not count
+    /// alive, ADR-0004's second amendment of 2026-12-20): only such a frame
+    /// may be frozen.
     pub(crate) all_detected: bool,
 }
 

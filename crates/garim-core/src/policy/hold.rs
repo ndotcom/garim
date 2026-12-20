@@ -354,10 +354,10 @@ impl CoverPolicy {
     /// `update`'s rows before it decides: the guards, the record step and
     /// the neutral window. Returns `false` when the frame is `Neutral`.
     fn take_in(&mut self, input: &PolicyInput<'_>, grace: Duration) -> bool {
-        let Some((tracks, first_frame)) = self.guard(input, grace) else {
+        let Some(tracks) = self.guard(input, grace) else {
             return false;
         };
-        if !self.record(tracks, input, grace, first_frame) {
+        if !self.record(tracks, input, grace) {
             self.open_neutral_window(input.stamp.time(), grace);
             return false;
         }
@@ -704,11 +704,11 @@ impl CoverPolicy {
     /// `Blur` (each detected face not trusted, each held or remembered
     /// record), then every `Mask` (each trusted face, with its slot's pose
     /// when one was given and the region was kept), so a mask is drawn
-    /// over any blurred region it overlaps; except a region the candidate
-    /// rule withholds or releases (a trusted face is confirmed, so never
-    /// one), which marks the plan as never kept for the freeze. A plan left
-    /// with no region, or with a region that has no draw choice, is
-    /// `Neutral`.
+    /// over any blurred region it overlaps; no region for a record that does
+    /// not count (a trusted face is confirmed, so never one), and the plan
+    /// is marked as never kept for the freeze while such a record is alive.
+    /// A plan left with no region, or with a region that has no draw
+    /// choice, is `Neutral`.
     fn fill_masked(
         &self,
         frame: &Frame<'_>,
@@ -718,27 +718,22 @@ impl CoverPolicy {
     ) -> PolicyOutput {
         let (now, margin) = (frame.now(), frame.input.margin);
         plan.begin(frame.input.stamp, base);
-        let (may_withhold, mut withheld_any) = (self.may_withhold(), false);
         for (track, landmarks) in detected(frame.tracks) {
-            if self.trusted_slot(track, trusted).is_some() {
-                continue;
-            }
-            if may_withhold && self.withheld(track) {
-                withheld_any = true;
+            if self.trusted_slot(track, trusted).is_some() || self.detected_does_not_count(track) {
                 continue;
             }
             let rect = cover_region_for(track.rect(), margin);
             let region = CoverRegion::new(rect, Some(track.id()), Some(landmarks));
             push(plan, region.map(|r| r.with_draw(RegionDraw::Blur)));
         }
-        for face in self.faces.iter().flatten().filter(|f| !f.released) {
+        for face in self.faces.iter().flatten().filter(|f| f.counts()) {
             let class = face.class(now, frame.grace);
             if class != Class::Detected {
                 let region = CoverRegion::new(face.region(margin), face.region_track(class), None);
                 push(plan, region.map(|r| r.with_draw(RegionDraw::Blur)));
             }
         }
-        if self.not_for_freeze(withheld_any) {
+        if self.not_for_freeze() {
             plan.set_not_for_freeze();
         }
         for (track, landmarks) in detected(frame.tracks) {

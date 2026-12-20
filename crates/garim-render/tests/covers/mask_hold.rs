@@ -191,6 +191,53 @@ fn mask_hold_follows_cover_policy_when_model_returns_nothing() {
         .unwrap();
     let blur = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
     assert_eq!((output.policy(), output.stood()), (blur, false));
+
+    // A face that does not count (ADR-0004's second amendment of
+    // 2026-12-20): first seen after the confirmed face closed the
+    // exemption, unconfirmed. It gets no region and its pixels are the
+    // camera's; the confirmed face beside it is blurred as above.
+    let mut rig = Rig::new(&camera);
+    rig.step(&camera, 0, Ok(&faces), nothing, Some(&mut slot));
+    let both = [face(), other_face()];
+    for millis in [33, 66, 99] {
+        let output = rig
+            .step(&camera, millis, Ok(&both), nothing, Some(&mut slot))
+            .unwrap();
+        assert_eq!(
+            (output.policy(), output.stood()),
+            (PolicyOutput::Covered, false),
+            "at {millis}"
+        );
+        let regions = rig.plan.regions();
+        let tracks: Vec<_> = regions.iter().map(|r| r.track()).collect();
+        assert_eq!(tracks, [Some(TrackId(1))], "at {millis}");
+        for (x, y) in positions(other_face().rect()) {
+            let camera_pixel = opaque(pixel(&camera, x, y));
+            let got = output_pixel(&output, x, y);
+            assert_eq!(got, camera_pixel, "({x}, {y}) at {millis}");
+        }
+    }
+}
+
+/// An unconfirmed face clear of [`face`]'s held region: more than two and
+/// a half box widths away.
+fn other_face() -> FaceTrack {
+    let point = LandmarkPoint { x: 49, y: 15 };
+    let landmarks = FaceLandmarks {
+        right_eye: point,
+        left_eye: point,
+        nose_tip: point,
+        mouth_right: point,
+        mouth_left: point,
+    };
+    FaceTrack::new(
+        TrackId(2),
+        rect(44, 10, 10, 12),
+        0.9,
+        Observation::Detected(landmarks),
+    )
+    .unwrap()
+    .with_confirmed(false)
 }
 
 /// An error from the landmark model, or from the detector (a timeout),
@@ -228,6 +275,24 @@ fn mask_hold_sends_neutral_frame_when_model_errors_or_times_out() {
             assert_eq!(output.fallback(), None, "at {millis}");
             assert_eq!(output.policy(), PolicyOutput::Covered, "at {millis}");
         }
+    }
+    // With a face that does not count in view: the neutral frame at once,
+    // as with the confirmed face alone.
+    let both = [face(), other_face()];
+    for detector_fails in [false, true] {
+        let mut rig = Rig::new(&camera);
+        rig.step(&camera, 0, Ok(&faces), ready, Some(&mut slot));
+        rig.step(&camera, 33, Ok(&both), ready, Some(&mut slot));
+        let (inference, answer): (Result<&[FaceTrack], _>, Answer) = if detector_fails {
+            (Err(timed_out), ready)
+        } else {
+            (Ok(&both), landmark_error)
+        };
+        let output = rig
+            .step(&other, 66, inference, answer, Some(&mut slot))
+            .unwrap();
+        assert!(output.is_neutral());
+        assert!(pixels(&output).iter().all(|px| *px == NEUTRAL));
     }
 }
 

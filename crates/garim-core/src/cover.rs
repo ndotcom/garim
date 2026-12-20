@@ -215,10 +215,11 @@ pub struct CoverPlan {
     /// The scene light's value for this plan's masks, set beside a mask
     /// pose; 0 otherwise. Never printed; cleared with the poses.
     mask_light: f32,
-    /// `false` when the policy withheld a detected candidate's region from
-    /// this plan or holds a released record (the candidate rule, ADR-0004's
-    /// amendment of 2026-12-20): such a frame is never kept for "the last
-    /// covered frame held still". `true` from `begin` on.
+    /// `false` for a `Covered` or `Holding` plan made while the policy holds
+    /// a record that does not count (ADR-0004's second amendment of
+    /// 2026-12-20), detected or within its grace: such a frame is never kept
+    /// for "the last covered frame held still". `true` from `begin` on;
+    /// other plans are never kept for the freeze and are not marked.
     may_freeze: bool,
 }
 
@@ -261,8 +262,8 @@ impl CoverPlan {
     }
 
     /// Marks the plan as one that is never kept for "the last covered frame
-    /// held still": the policy withheld a candidate's region from it or
-    /// holds a released record. Until the next `begin`.
+    /// held still": the policy holds a record that does not count. Until the
+    /// next `begin`.
     pub(crate) fn set_not_for_freeze(&mut self) {
         self.may_freeze = false;
     }
