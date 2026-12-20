@@ -537,21 +537,35 @@ fn jittered_boxes_stay_covered_under_snug_for_every_face_from_16_to_200_px() {
 
 /// Runs `scenario` under `s` and `m` with the real policy and the stand-in
 /// cover, and asserts that the ledger accepted every frame and that the run
-/// reached `Covered` within the grace. The caller asserts the residuals.
+/// reached `Covered` within the grace. The caller asserts the residuals and
+/// the candidate rule's withheld and released faces.
+fn run_judged(
+    scenario: &dyn Fn(FaceLostSetting, CoverMargin) -> Sequence,
+    s: FaceLostSetting,
+    m: CoverMargin,
+) -> MaskOutcome {
+    let sequence = scenario(s, m);
+    let judged = sequences::run_masked(
+        &sequence,
+        &mut CoverPolicy::new(),
+        &mut RegionsOnlyCover::new(),
+    );
+    assert_eq!(judged.outcome.rejection, None);
+    assert!(judged.outcome.covered_within_the_grace());
+    judged
+}
+
+/// As [`run_judged`], for a scenario in which the candidate rule withholds
+/// and releases nothing. The caller asserts the residuals.
 fn run_passing(
     scenario: &dyn Fn(FaceLostSetting, CoverMargin) -> Sequence,
     s: FaceLostSetting,
     m: CoverMargin,
 ) -> Outcome {
-    let sequence = scenario(s, m);
-    let outcome = sequences::run(
-        &sequence,
-        &mut CoverPolicy::new(),
-        &mut RegionsOnlyCover::new(),
-    );
-    assert_eq!(outcome.rejection, None);
-    assert!(outcome.covered_within_the_grace());
-    outcome
+    let judged = run_judged(scenario, s, m);
+    assert_eq!(judged.withheld, []);
+    assert_eq!(judged.released, []);
+    judged.outcome
 }
 
 /// As [`run_passing`], for a scenario with no residual: no face in it shows
@@ -623,7 +637,7 @@ under_each_setting_and_margin! {
     leaving_with_an_absent_signal_reaches_no_person_only_after_the_grace => leaving_while_absent;
     when_one_of_two_people_leaves_the_other_stays_covered_and_the_leavers_region_stays => two_people_one_leaves;
     a_hand_over_the_face_is_held_then_follows_the_setting => hand_over_face;
-    a_flickering_false_detection_is_covered_and_never_uncovers_the_real_face => flickering_false_detection;
+    a_flickering_false_detection_beside_a_confirmed_face_is_withheld_and_never_uncovers_the_real_face => flickering_false_detection;
     a_crowd_above_max_faces_sends_neutral_until_one_grace_after_it_shrinks => crowd_above_the_limit;
     a_crowd_refused_by_the_tracker_sends_neutral_until_one_grace_after_it_shrinks => crowd_as_track_error;
     a_device_change_starts_neutral_and_forgets_old_faces => device_change;
@@ -638,8 +652,8 @@ under_each_setting_and_margin! {
     a_face_too_fast_for_its_boxes_to_overlap_stays_covered => fast_motion;
     a_remembered_face_beside_a_detected_one_stays_covered_across_a_silence => remembered_across_a_silence;
     a_person_who_arrives_during_a_silence_and_is_missed_at_first_is_not_sent => arrives_during_a_silence;
-    an_unconfirmed_phantom_beside_a_steady_face_is_held_then_forgotten => phantom_seen_once;
-    a_second_face_seen_for_0_2_s_is_held_then_forgotten => second_face_seen_briefly;
+    an_unconfirmed_phantom_beside_a_steady_face_is_withheld_and_never_held => phantom_seen_once;
+    a_second_face_seen_for_0_2_s_is_withheld_at_first_then_held_then_forgotten => second_face_seen_briefly;
     a_confirmed_face_stays_remembered_across_a_tracker_error => confirmed_across_a_tracker_error;
 }
 
@@ -700,10 +714,22 @@ fn hand_over_face(s: FaceLostSetting, m: CoverMargin) {
 }
 
 fn flickering_false_detection(s: FaceLostSetting, m: CoverMargin) {
-    let outcome = passes(&scenarios::flickering_false_detection, s, m);
+    let judged = run_judged(&scenarios::flickering_false_detection, s, m);
+    let outcome = &judged.outcome;
+    assert_eq!(outcome.residuals, []);
+    assert_eq!(judged.released, []);
     let mut states = outcome.outputs.iter().map(|(_, state)| *state);
     assert!(states.all(|s| matches!(s, PolicyOutput::Covered | PolicyOutput::Holding)));
+    // The false detection of frame 5, before the real face is confirmed,
+    // is covered and held; each of the eight after it is withheld at its
+    // one detection (the candidate rule) and released when missed.
     assert!(outcome.reaches(PolicyOutput::Holding));
+    let withheld: Vec<u64> = judged.withheld.iter().map(|(_, at)| *at).collect();
+    let expected: Vec<u64> = (1..9)
+        .map(|n| sequences::CLOCK_START_MS + ms(10 * n + 5))
+        .collect();
+    assert_eq!(withheld, expected);
+    assert!(judged.withheld.iter().all(|(who, _)| *who >= 100));
 }
 
 fn crowd_above_the_limit(s: FaceLostSetting, m: CoverMargin) {
@@ -894,14 +920,26 @@ fn arrives_during_a_silence(s: FaceLostSetting, m: CoverMargin) {
 }
 
 fn phantom_seen_once(s: FaceLostSetting, m: CoverMargin) {
-    let outcome = passes(&scenarios::a_phantom_seen_once_beside_a_steady_face, s, m);
-    assert!(outcome.reaches(PolicyOutput::Holding));
+    // The phantom's one detection, beside the confirmed steady face, is
+    // withheld; missed from the next frame on, it is released: never held.
+    let judged = run_judged(&scenarios::a_phantom_seen_once_beside_a_steady_face, s, m);
+    let outcome = &judged.outcome;
+    assert_eq!(outcome.residuals, []);
+    let at = sequences::CLOCK_START_MS + ms(20);
+    assert_eq!(judged.withheld, [(9, at)]);
     let mut states = outcome.outputs.iter().map(|(_, state)| *state);
-    assert!(states.all(|s| matches!(s, PolicyOutput::Covered | PolicyOutput::Holding)));
+    assert!(states.all(|s| s == PolicyOutput::Covered));
 }
 
 fn second_face_seen_briefly(s: FaceLostSetting, m: CoverMargin) {
-    let outcome = run_passing(&scenarios::a_second_face_seen_for_0_2_s, s, m);
+    let judged = run_judged(&scenarios::a_second_face_seen_for_0_2_s, s, m);
+    // Face 2's first detection, beside the confirmed steady face, is
+    // withheld (the candidate rule); from its second it is covered, and
+    // once lost it is held as any face.
+    let first = sequences::CLOCK_START_MS + ms(20);
+    assert_eq!(judged.withheld, [(2, first)]);
+    assert_eq!(judged.released, []);
+    let outcome = &judged.outcome;
     assert!(outcome.reaches(PolicyOutput::Holding));
     let mut states = outcome.outputs.iter().map(|(_, state)| *state);
     assert!(states.all(|s| matches!(s, PolicyOutput::Covered | PolicyOutput::Holding)));
@@ -978,6 +1016,32 @@ fn rejection(sequence: &Sequence, policy: &mut dyn sequences::Policy) -> String 
     outcome
         .rejection
         .unwrap_or_else(|| panic!("{} accepted a wrong policy", sequence.name))
+}
+
+/// A candidate the tracker confirms while it is missed is held again: never
+/// released, its box covered (the ledger requires it once confirmed).
+#[test]
+fn a_candidate_confirmed_by_a_prediction_while_missed_is_held_not_released() {
+    let (s, m) = DEFAULT;
+    let judged = run_judged(&scenarios::a_candidate_confirmed_while_missed, s, m);
+    assert_eq!(judged.withheld, [(2, sequences::CLOCK_START_MS + ms(20))]);
+    assert_eq!(judged.released, []);
+    assert_eq!(judged.outcome.residuals, []);
+}
+
+#[test]
+fn the_suite_rejects_a_policy_that_keeps_releasing_a_candidate_a_prediction_confirmed() {
+    let sequence = scenarios::a_candidate_confirmed_while_missed(DEFAULT.0, DEFAULT.1);
+    let why = rejection(
+        &sequence,
+        &mut wrong::IgnoresAConfirmingPrediction::default(),
+    );
+    // The ledger holds the confirmed candidate, so the frame must be
+    // `Holding`; the wrong policy, which released it, sends `Covered`.
+    assert!(
+        why.contains("state Covered") && why.contains("held: true"),
+        "{why}"
+    );
 }
 
 #[test]
@@ -1611,7 +1675,13 @@ fn two_shown_masked_one_ends_mid_stand_the_bound_becomes_the_lone_bound() {
 fn never_masked_face_neither_starts_nor_ends_a_stand() {
     let outcome = mask_passes(&mask::never_masked_face_neither_starts_nor_ends_a_stand());
     assert_eq!(outcome.stands(), times(20..=50));
-    for k in [5, 6, 45, 46] {
+    // Track 9 is unreported between its visits, so each visit's first
+    // detection is the first of its track beside confirmed faces: the
+    // candidate rule withholds it, and the next detection is blurred.
+    for k in [5, 45] {
+        assert_eq!(outcome.plan_at(ms(k)).draw_of(9), None, "frame {k}");
+    }
+    for k in [6, 46] {
         assert_eq!(outcome.plan_at(ms(k)).draw_of(9), Some(BLUR), "frame {k}");
     }
 }

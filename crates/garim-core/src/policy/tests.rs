@@ -10,7 +10,7 @@ use crate::output::{OutputLoan, compose};
 use crate::test_support::{FakeCover, fixed_generation};
 use crate::track::{FaceLandmarks, LandmarkPoint};
 use proptest::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const WIDTH: u32 = 640;
 const HEIGHT: u32 = 480;
@@ -1121,8 +1121,17 @@ struct Judged<'a> {
     person: PersonSignal,
     face_seen_or_held: bool,
     /// The oracle's last detected box of every face detected within the
-    /// grace period.
-    held_boxes: &'a [PixelRect],
+    /// grace period, with whether the candidate rule may release it (see
+    /// `Table`).
+    held_boxes: &'a [Held],
+    /// Per detected track of an accepted frame: whether, by the event
+    /// history, it may be first of its track (see `Table`).
+    may_be_first: &'a HashMap<u32, bool>,
+    /// Whether, by the event history, a qualifying face may be detected in
+    /// the frame beside each detected track (see `Table`).
+    beside_qualifier: &'a HashMap<u32, bool>,
+    /// The plan of the reference policy without the candidate rule.
+    reference: &'a CoverPlan,
     generation: u64,
     now: u64,
     margin: CoverMargin,
@@ -1142,6 +1151,163 @@ struct Oracle {
     last: Option<u64>,
     seen: HashMap<u32, u64>,
     boxes: HashMap<u32, (u64, PixelRect)>,
+    table: Table,
+}
+
+/// A held face of the oracle: its id, its last detected box, and whether
+/// the candidate rule may have released its record.
+#[derive(Clone, Copy, Debug)]
+struct Held {
+    id: u32,
+    last: PixelRect,
+    may_be_released: bool,
+}
+
+/// The candidate rule's table as the event history shows it, never read
+/// from the policy (ADR-0004's amendment of 2026-12-20). An id goes into
+/// the policy's table when a frame that passed rows T1 and C1 is taken in
+/// with the id detected, and leaves it when such a frame does not report
+/// it, or at a run's first frame. The harness cannot see a frame refused
+/// for a full table (C2) apart from a neutral one, so it keeps two sets:
+/// `known`, ids surely in the policy's table (taken in on a frame whose
+/// plan was not `Neutral`), and `maybe`, ids that may be. It follows the
+/// neutral window that refused frames (C1) open, in which no record is
+/// first of its track; a window a C2 frame opens it cannot see. Every
+/// derivation below is never stricter than the policy: it may excuse more,
+/// never less.
+#[derive(Default)]
+struct Table {
+    known: HashSet<u32>,
+    maybe: HashSet<u32>,
+    /// Ids whose record may be first of its track and unconfirmed now,
+    /// with the earliest last detection that record may have.
+    candidates: HashMap<u32, u64>,
+    /// As `candidates`, for a record a detection of its id under 2x2 may
+    /// have left behind (an empty box meets no record's region, so it makes
+    /// a record of its own and the earlier one loses the id). Later reports
+    /// of the id may go to the new record, so nothing here is removed
+    /// before the run ends.
+    orphans: HashMap<u32, u64>,
+    /// The latest time each id was detected, or lost since by a prediction
+    /// (`now - lost_for`), over every frame that passed T1 and C1: never
+    /// earlier than the last detection of a record the policy holds for it.
+    reported_at: HashMap<u32, u64>,
+    /// The end of the neutral window a C1 frame opened, if one did.
+    window_until: Option<u64>,
+}
+
+/// What the harness derives for one accepted frame.
+#[derive(Default)]
+struct Derived {
+    may_be_first: HashMap<u32, bool>,
+    beside_qualifier: HashMap<u32, bool>,
+}
+
+impl Table {
+    /// Rows G1 and C1 for a frame at `now` that passed T1: a run's first
+    /// frame forgets everything; a frame that does not `fit` (C1) opens the
+    /// neutral window for one grace period.
+    fn guard(&mut self, first_frame: bool, fits: bool, now: u64) {
+        if first_frame {
+            *self = Table::default();
+        }
+        if !fits {
+            self.window_until = Some(now + GRACE);
+        }
+    }
+
+    /// Takes in a frame that passed T1 and C1 at `now`, `first_frame` when
+    /// it was the run's first (row G1), whose plan was `output`. Call
+    /// `guard` first.
+    fn frame(
+        &mut self,
+        first_frame: bool,
+        tracks: &[FaceTrack],
+        output: PolicyOutput,
+        now: u64,
+        region_inside: impl Fn(&FaceTrack) -> bool,
+    ) -> Derived {
+        // A record made inside the window is never first of its track; if a
+        // full table refused the frame (C2) no record was made, and the
+        // window then runs past every frame that could judge its box held.
+        let in_window = self.window_until.is_some_and(|until| now <= until);
+        let reported = |id: &u32| tracks.iter().any(|t| t.id().0 == *id);
+        self.known.retain(reported);
+        self.maybe.retain(reported);
+        let known = self.known.clone();
+        let in_table = |id: u32| known.contains(&id) || self.maybe.contains(&id);
+        let qualifiers: Vec<u32> = tracks
+            .iter()
+            .filter(|t| is_detected(t) && (t.confirmed() || in_table(t.id().0)) && region_inside(t))
+            .map(|t| t.id().0)
+            .collect();
+        let mut derived = Derived::default();
+        let sure = output != PolicyOutput::Neutral;
+        for track in tracks {
+            let (id, flag) = (track.id().0, track.confirmed());
+            let at = match track.observation() {
+                Observation::Detected(_) => now,
+                Observation::Predicted { lost_for } => {
+                    now.saturating_sub(u64::try_from(lost_for.as_millis()).unwrap())
+                }
+            };
+            let latest = self.reported_at.entry(id).or_insert(at);
+            *latest = (*latest).max(at);
+            if !is_detected(track) {
+                if sure && flag {
+                    self.candidates.remove(&id);
+                }
+                continue;
+            }
+            let first = !first_frame && !in_window && !known.contains(&id);
+            derived.may_be_first.insert(id, first);
+            let beside = qualifiers.iter().any(|q| *q != id);
+            derived.beside_qualifier.insert(id, beside);
+            // A detection under 2x2 does not move the oracle's held box, and
+            // it may make a record of its own (an empty box meets no
+            // region): the earlier record's candidate entry stays, as an
+            // orphan.
+            let r = track.rect();
+            let tiny = r.width < 2 || r.height < 2;
+            if let (true, Some(since)) = (tiny, self.candidates.get(&id).copied()) {
+                let orphan = self.orphans.entry(id).or_insert(since);
+                *orphan = (*orphan).min(since);
+            }
+            match (sure && !tiny, first && !flag) {
+                (true, true) => _ = self.candidates.insert(id, now),
+                (true, false) => _ = self.candidates.remove(&id),
+                (false, true) => _ = self.candidates.entry(id).or_insert(now),
+                (false, false) => {}
+            }
+        }
+        for track in tracks.iter().filter(|t| is_detected(t)) {
+            let id = track.id().0;
+            if sure {
+                self.known.insert(id);
+                self.maybe.remove(&id);
+            } else if !self.known.contains(&id) {
+                self.maybe.insert(id);
+            }
+        }
+        derived
+    }
+
+    /// Whether the record of `id` may be released at `now`: it may be first
+    /// of its track and unconfirmed, and another id was reported no earlier
+    /// than it and within the grace (a qualifying face detected now, or a
+    /// confirmed one held).
+    fn may_be_released(&self, id: u32, now: u64) -> bool {
+        let since = match (self.candidates.get(&id), self.orphans.get(&id)) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => return false,
+        };
+        self.reported_at.iter().any(|(other, at)| {
+            // An orphan's qualifier may be the record that took its id.
+            let another = *other != id || self.orphans.contains_key(&id);
+            another && at >= since && now.saturating_sub(*at) <= GRACE
+        })
+    }
 }
 
 impl Oracle {
@@ -1174,7 +1340,7 @@ impl Oracle {
     /// The last detected box of every held face: not detected in `tracks`,
     /// this frame's, and with a box detected within the grace period before
     /// `now`. A face detected in the frame is covered by its current box.
-    fn held_boxes(&self, now: u64, tracks: &[FaceTrack]) -> Vec<PixelRect> {
+    fn held_boxes(&self, now: u64, tracks: &[FaceTrack]) -> Vec<Held> {
         let within = |t: u64| now.checked_sub(t).is_some_and(|e| e <= GRACE);
         let detected_now = |id: u32| {
             let mut detected = tracks.iter().filter(|t| is_detected(t));
@@ -1184,7 +1350,12 @@ impl Oracle {
             .boxes
             .iter()
             .filter(|(id, (t, _))| within(*t) && !detected_now(**id));
-        held.map(|(_, (_, r))| *r).collect()
+        held.map(|(id, (_, r))| Held {
+            id: *id,
+            last: *r,
+            may_be_released: self.table.may_be_released(*id, now),
+        })
+        .collect()
     }
 }
 
@@ -1317,6 +1488,9 @@ fn run_events(size: FrameSize, events: &[Event], mut check: impl FnMut(&Judged<'
     let buffer = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
     let mut policy = CoverPolicy::new();
     let mut plan = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
+    let mut reference = CoverPolicy::new();
+    reference.without_candidate_rule = true;
+    let mut reference_plan = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
     let (mut generation, mut sequence, mut now) = (1, 0, 10_000_i64);
     let mut oracle = Oracle::default();
     for event in events {
@@ -1373,11 +1547,29 @@ fn run_events(size: FrameSize, events: &[Event], mut check: impl FnMut(&Judged<'
         };
         let output = policy.update(&input, &PolicyConfig::default(), &mut plan);
         assert_eq!(output, plan.policy());
+        reference.update(&input, &PolicyConfig::default(), &mut reference_plan);
         let Some(tracks) = tracks else {
             assert_eq!(output, PolicyOutput::Neutral);
             continue;
         };
         let in_order = oracle.last.is_none_or(|last| millis >= last);
+        let first_frame = oracle.last.is_none();
+        let fits = tracks.len() <= CoverPolicy::MAX_FACES && !has_repeated_id(&tracks);
+        let inside = |t: &FaceTrack| {
+            cover_region_for(t.rect(), margin)
+                .clamped_to(size)
+                .is_some()
+        };
+        if in_order {
+            oracle.table.guard(first_frame, fits, millis);
+        }
+        let derived = if in_order && fits {
+            oracle
+                .table
+                .frame(first_frame, &tracks, output, millis, inside)
+        } else {
+            Derived::default()
+        };
         let face_seen_or_held = oracle.frame(millis, &tracks);
         let held_boxes = oracle.held_boxes(millis, &tracks);
         let judged = Judged {
@@ -1387,6 +1579,9 @@ fn run_events(size: FrameSize, events: &[Event], mut check: impl FnMut(&Judged<'
             person,
             face_seen_or_held,
             held_boxes: &held_boxes,
+            may_be_first: &derived.may_be_first,
+            beside_qualifier: &derived.beside_qualifier,
+            reference: &reference_plan,
             generation,
             now: millis,
             margin,
@@ -1398,6 +1593,49 @@ fn run_events(size: FrameSize, events: &[Event], mut check: impl FnMut(&Judged<'
 
 fn events() -> impl Strategy<Value = Vec<Event>> {
     prop::collection::vec(event(), 1..40)
+}
+
+/// Events in which no track is confirmed: no table frame (its faces are
+/// confirmed) and every drawn track unconfirmed.
+fn unconfirmed_events() -> impl Strategy<Value = Vec<Event>> {
+    let unconfirm = |draws: &mut Vec<Draw>| draws.iter_mut().for_each(|d| d.confirmed = false);
+    prop::collection::vec(small_event(), 1..40).prop_map(move |mut events| {
+        for event in &mut events {
+            match event {
+                Event::Frame { draws, .. } | Event::Crowd(_, draws) => unconfirm(draws),
+                Event::Table { .. } | Event::Error(_) | Event::NewGeneration => {}
+            }
+        }
+        events
+    })
+}
+
+/// Whether the plan has a region of detected `track` holding its clamped
+/// box; a box wholly outside the frame counts as covered.
+fn has_its_region(j: &Judged<'_>, track: &FaceTrack, size: FrameSize) -> bool {
+    let Some(face) = track.rect().clamped_to(size) else {
+        return true;
+    };
+    j.plan
+        .regions()
+        .iter()
+        .any(|r| r.track() == Some(track.id()) && contains(r.rect(), face))
+}
+
+type PlanView = (
+    PolicyOutput,
+    Option<FrameStamp>,
+    Vec<(PixelRect, Option<TrackId>, bool)>,
+    bool,
+);
+
+/// What a plan says, for comparing two policies' plans.
+fn plan_view(plan: &CoverPlan) -> PlanView {
+    let regions = plan.regions().iter();
+    let regions = regions
+        .map(|r| (r.rect(), r.track(), r.landmarks().is_some()))
+        .collect();
+    (plan.policy(), plan.stamp(), regions, plan.may_freeze())
 }
 
 fn table_frame() -> FrameSize {
@@ -1431,7 +1669,9 @@ proptest! {
     }
 
     #[test]
-    fn every_detected_face_is_covered_in_every_plan(events in events()) {
+    fn every_detected_face_not_first_of_its_track_or_confirmed_is_covered_in_every_plan(
+        events in events(),
+    ) {
         let size = table_frame();
         run_events(size, &events, |j, _| {
             if j.face_seen_or_held {
@@ -1444,26 +1684,100 @@ proptest! {
                 return;
             }
             for track in j.tracks.iter().filter(|t| is_detected(t)) {
-                let Some(face) = track.rect().clamped_to(size) else { continue };
-                let covered = j.plan.regions().iter().any(|r| {
-                    r.track() == Some(track.id()) && contains(r.rect(), face)
-                });
-                assert!(covered, "{track:?} not covered");
+                let first = j.may_be_first.get(&track.id().0).copied().unwrap_or(true);
+                if first && !track.confirmed() {
+                    continue;
+                }
+                assert!(has_its_region(j, track, size), "{track:?} not covered");
             }
         });
     }
 
     #[test]
-    fn every_held_face_is_covered_in_every_plan(events in events()) {
+    fn a_detected_face_has_no_region_only_as_an_unconfirmed_first_beside_a_qualifying_face(
+        events in events(),
+    ) {
+        let size = table_frame();
+        run_events(size, &events, |j, _| {
+            if !matches!(j.output, PolicyOutput::Covered | PolicyOutput::Holding) {
+                return;
+            }
+            for track in j.tracks.iter().filter(|t| is_detected(t)) {
+                if has_its_region(j, track, size) {
+                    continue;
+                }
+                let id = track.id().0;
+                let first = j.may_be_first.get(&id).copied().unwrap_or(true);
+                let beside = j.beside_qualifier.get(&id).copied().unwrap_or(true);
+                assert!(first && !track.confirmed() && beside, "{track:?} withheld");
+            }
+        });
+    }
+
+    #[test]
+    fn every_held_face_is_covered_in_every_plan_unless_the_candidate_rule_released_it(
+        events in events(),
+    ) {
         let size = table_frame();
         run_events(size, &events, |j, _| {
             if j.output == PolicyOutput::Neutral {
                 return;
             }
             for held in j.held_boxes {
-                let Some(last) = held.clamped_to(size) else { continue };
+                let Some(last) = held.last.clamped_to(size) else { continue };
                 let covered = j.plan.regions().iter().any(|r| contains(r.rect(), last));
-                assert!(covered, "held {held:?} not covered under {:?}", j.output);
+                assert!(
+                    covered || held.may_be_released,
+                    "held face {} {held:?} not covered under {:?}", held.id, j.output,
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn with_no_confirmed_face_every_plan_equals_the_reference_without_the_candidate_rule(
+        events in unconfirmed_events(),
+    ) {
+        run_events(table_frame(), &events, |j, _| {
+            assert_eq!(plan_view(j.plan), plan_view(j.reference));
+        });
+    }
+
+    #[test]
+    fn no_plan_uncovers_where_the_reference_without_the_candidate_rule_covers_or_holds(
+        events in events(),
+    ) {
+        run_events(table_frame(), &events, |j, _| {
+            let covering = |o| matches!(o, PolicyOutput::Covered | PolicyOutput::Holding);
+            if covering(j.reference.policy()) {
+                assert!(covering(j.output), "{:?} where the reference holds {:?}", j.output, j.reference.policy());
+            }
+        });
+    }
+
+    #[test]
+    fn a_plan_that_withholds_a_region_or_holds_a_released_record_may_not_freeze(
+        events in events(),
+    ) {
+        let size = table_frame();
+        run_events(size, &events, |j, _| {
+            if !matches!(j.output, PolicyOutput::Covered | PolicyOutput::Holding) {
+                assert!(j.plan.may_freeze(), "{:?}", j.output);
+                return;
+            }
+            let mut detected = j.tracks.iter().filter(|t| is_detected(t));
+            let withheld = detected.any(|t| {
+                t.rect().clamped_to(size).is_some() && !has_its_region(j, t, size)
+            });
+            // A held face left without a region: by the property above, only
+            // one the candidate rule may have released.
+            let released = j.held_boxes.iter().any(|held| {
+                let last = held.last.clamped_to(size);
+                let covered = |last| j.plan.regions().iter().any(|r| contains(r.rect(), last));
+                held.may_be_released && last.is_some_and(|last| !covered(last))
+            });
+            if withheld || released {
+                assert!(!j.plan.may_freeze(), "withheld {withheld}, released {released}");
             }
         });
     }
@@ -2792,4 +3106,5 @@ fn a_not_covering_plan_carries_no_region_and_no_stand() {
     );
 }
 
+mod candidate;
 mod hold;

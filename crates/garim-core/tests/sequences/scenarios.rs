@@ -203,7 +203,9 @@ pub fn hand_over_face(s: FaceLostSetting, m: CoverMargin) -> Sequence {
 
 /// The real face, and a false detection for one frame in every ten, in the
 /// next corner each time, under a new track id. A false detection that
-/// comes back to a corner keeps that corner's identity.
+/// comes back to a corner keeps that corner's identity. From frame 10 on the
+/// real face is confirmed, so each later false detection is the first of
+/// its track beside a confirmed face: the candidate rule withholds it.
 pub fn flickering_false_detection(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     let mut script = Script::new("flickering_false_detection", s, m);
     script.confirmed_from(1, ms(10));
@@ -508,8 +510,9 @@ pub fn fast_motion(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     script.build().unwrap()
 }
 
-/// A steady face, and a false detection at a corner on frame 20 only: held
-/// for the grace period (frames 21 to 35), then forgotten, its box bare.
+/// A steady face, and a false detection at a corner on frame 20 only: the
+/// first of its track beside the confirmed steady face, so withheld, then
+/// released while missed (no hold) until forgotten, its box bare.
 pub fn a_phantom_seen_once_beside_a_steady_face(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     let mut script = Script::new("a_phantom_seen_once_beside_a_steady_face", s, m);
     script.confirmed_from(1, ms(10));
@@ -525,7 +528,8 @@ pub fn a_phantom_seen_once_beside_a_steady_face(s: FaceLostSetting, m: CoverMarg
 }
 
 /// A steady face, and a second face detected for 198 ms (frames 20 to 26),
-/// too short for the tracker to confirm; then predicted while the tracker
+/// too short for the tracker to confirm (its first detection, beside the
+/// confirmed steady face, is withheld); then predicted while the tracker
 /// keeps it (to frame 53, 0.9 s after its last detection) and unreported to
 /// frame 60. It sits outside the steady face's footprint.
 pub fn a_second_face_seen_for_0_2_s(s: FaceLostSetting, m: CoverMargin) -> Sequence {
@@ -538,6 +542,26 @@ pub fn a_second_face_seen_for_0_2_s(s: FaceLostSetting, m: CoverMargin) -> Seque
             20..27 => script.frame(ms(k), &[steady, Face::detected(2, 2, second)]),
             27..54 => script.frame(ms(k), &[steady, Face::lost(2, 2, Some(second))]),
             54.. => script.frame(ms(k), &[steady, Face::unreported(2, second)]),
+            _ => script.frame(ms(k), &[steady]),
+        }
+    }
+    script.build().unwrap()
+}
+
+/// A steady face, and a second face first detected on frame 20 (withheld by
+/// the candidate rule, beside the confirmed steady face), then missed from
+/// frame 21 on, its track confirmed by the tracker from that frame: its
+/// record is confirmed by the prediction and held, never released.
+pub fn a_candidate_confirmed_while_missed(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("a_candidate_confirmed_while_missed", s, m);
+    script.confirmed_from(1, ms(10));
+    script.confirmed_from(2, ms(21));
+    let second = face(180, 57);
+    for k in 0..36 {
+        let steady = Face::detected(1, 1, still());
+        match k {
+            20 => script.frame(ms(k), &[steady, Face::detected(2, 2, second)]),
+            21.. => script.frame(ms(k), &[steady, Face::lost(2, 2, Some(second))]),
             _ => script.frame(ms(k), &[steady]),
         }
     }

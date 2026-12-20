@@ -215,6 +215,11 @@ pub struct CoverPlan {
     /// The scene light's value for this plan's masks, set beside a mask
     /// pose; 0 otherwise. Never printed; cleared with the poses.
     mask_light: f32,
+    /// `false` when the policy withheld a detected candidate's region from
+    /// this plan or holds a released record (the candidate rule, ADR-0004's
+    /// amendment of 2026-12-20): such a frame is never kept for "the last
+    /// covered frame held still". `true` from `begin` on.
+    may_freeze: bool,
 }
 
 impl CoverPlan {
@@ -234,12 +239,13 @@ impl CoverPlan {
             stand: None,
             mask_poses: [None; 2],
             mask_light: 0.0,
+            may_freeze: true,
         }
     }
 
     /// Starts the plan for the frame `stamp` came from, under `policy`.
     /// Clears the regions, keeping their capacity, the stand request, the
-    /// mask poses and the mask light.
+    /// mask poses and the mask light, and lets the plan freeze again.
     ///
     /// Regions are in the stamped frame's pixel space, so a plan computed on
     /// a downscaled inference picture is stamped from, and expressed in, the
@@ -251,6 +257,20 @@ impl CoverPlan {
         self.stand = None;
         self.mask_poses = [None; 2];
         self.mask_light = 0.0;
+        self.may_freeze = true;
+    }
+
+    /// Marks the plan as one that is never kept for "the last covered frame
+    /// held still": the policy withheld a candidate's region from it or
+    /// holds a released record. Until the next `begin`.
+    pub(crate) fn set_not_for_freeze(&mut self) {
+        self.may_freeze = false;
+    }
+
+    /// Whether a frame drawn from this plan may be kept for the freeze;
+    /// read through [`crate::CoverInput::may_freeze`].
+    pub(crate) fn may_freeze(&self) -> bool {
+        self.may_freeze
     }
 
     /// Stores `pose` as `slot`'s mask pose. Only the policy stores one, and
@@ -376,6 +396,7 @@ impl fmt::Debug for CoverPlan {
             .field("regions", &self.regions.len())
             .field("stamp", &self.stamp)
             .field("stand", &self.stand)
+            .field("may_freeze", &self.may_freeze)
             .finish()
     }
 }

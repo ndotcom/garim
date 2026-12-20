@@ -1416,7 +1416,8 @@ where
     }
 
     /// Closes the stage: no landmarker is built again while the style stays
-    /// on, and every face is blurred (ADR-0004's amendment of 2026-12-05).
+    /// on, and every face is blurred (ADR-0004's amendment of 2026-12-05),
+    /// except a region the candidate rule withholds or releases.
     fn close(&mut self) {
         self.landmarker = None;
         self.closed = true;
@@ -1514,8 +1515,9 @@ where
 /// The one place that decides what is planned while the landmarker is not
 /// available (its build failed for good, its back-off is running, or the
 /// stage was closed): no face can have a trusted mask, so every face the
-/// policy finds is covered by a blur, with no mask and no stand (ADR-0004's
-/// amendment of 2026-12-05). The follower is not called; the clear site
+/// policy finds is covered by a blur, except a region the candidate rule
+/// withholds or releases, with no mask and no stand (ADR-0004's amendment
+/// of 2026-12-05). The follower is not called; the clear site
 /// frees it.
 fn unavailable(
     policy: &mut CoverPolicy,

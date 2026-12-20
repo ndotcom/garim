@@ -10,7 +10,11 @@
 //!   resting rule, and "nobody reads" while the window shows a picture.
 //! - A bare face, or a frame planned with covering off, that is sent, may
 //!   be held by a reader, or is shown never gets a mask glyph, and its
-//!   sentence is the window's bare-face warning.
+//!   sentence is the window's bare-face warning. One exception, by the
+//!   candidate rule's decision (ADR-0004's amendment of 2026-12-20): while
+//!   a candidate's region is withheld or released by that rule, the tray
+//!   shows the mask glyph with a detection uncovered in the picture; the
+//!   glyph does not change for it.
 
 use garim_core::CaptureErrorKind;
 

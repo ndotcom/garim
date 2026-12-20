@@ -11,7 +11,11 @@
 //!   listed in [`STATE_IDS`] (ui-spec section 8).
 //! - While a bare face is on screen, or may be held by a reader of the Garim
 //!   Camera, the window says so and no other row can hide it
-//!   (`privacy-invariants.md`, ADR-0004).
+//!   (`privacy-invariants.md`, ADR-0004). One exception, by the candidate
+//!   rule's decision (ADR-0004's amendment of 2026-12-20): while a
+//!   candidate's region is withheld or released by that rule, the row stays
+//!   [`Row::FaceCovered`] with a detection uncovered in the picture; the
+//!   row does not change for it.
 //!
 //! The window reads the policy of the picture on its screen; the tray will
 //! read the policy of the last frame a reader took. For a frame they can
@@ -761,7 +765,9 @@ pub const fn own_note(
 
 /// Why the picture on screen, under the face-covered row, is not the live
 /// masked picture. None changes the row, its badge or the tray: in such a
-/// picture every face detected in that frame was masked or blurred.
+/// picture every face detected in that frame was masked or blurred, except
+/// a candidate the candidate rule withheld or released (ADR-0004's
+/// amendment of 2026-12-20).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MaskNote {
     /// The picture is a kept frame the cover sends again while the mask
@@ -959,7 +965,9 @@ pub enum Row {
     /// Nothing is sent to anyone: the tray's reading when no application
     /// reads Garim Camera. The window never shows it.
     Resting,
-    /// Every face is covered (or held).
+    /// Every face is covered (or held), except a candidate's region the
+    /// candidate rule withholds or releases (ADR-0004's amendment of
+    /// 2026-12-20), for which this row does not change.
     FaceCovered,
     /// Face not found; the whole frame is blurred.
     FaceNotFoundBlurred,

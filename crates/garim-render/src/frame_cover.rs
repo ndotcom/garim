@@ -619,7 +619,7 @@ impl FrameCover {
     /// With the hold: every live `Covered` or `Holding` frame of a plan
     /// without a request, which clears the sticky flag. Without it: a
     /// `Covered` frame with every region a face detected in this frame,
-    /// when the freeze's setting asks for it.
+    /// whose plan allows the freeze, when the freeze's setting asks for it.
     fn keep(&mut self, input: &CoverInput<'_>, out: &mut FrameMut<'_>) {
         let policy = input.policy();
         let live = matches!(policy, PolicyOutput::Covered | PolicyOutput::Holding);
@@ -632,7 +632,8 @@ impl FrameCover {
             return;
         }
         let all_detected = policy == PolicyOutput::Covered
-            && input.regions().iter().all(|r| r.landmarks().is_some());
+            && input.regions().iter().all(|r| r.landmarks().is_some())
+            && input.may_freeze();
         let hold = self.may_stand();
         let wanted = if hold {
             matches!(policy, PolicyOutput::Covered | PolicyOutput::Holding)

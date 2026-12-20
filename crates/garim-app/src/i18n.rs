@@ -2205,13 +2205,13 @@ mod tests {
         ),
         (
             "help-mask-blur-1",
-            "마스크 방식에서는 마스크를 제대로 씌울 수 있을 때까지 그 얼굴을 흐리게 가려요. 씌운 마스크를 믿을 수 없게 되면 몇 초 동안 조금 전 영상을 그대로 보내기도 해요.",
-            "With the Mask style, Garim blurs a face until it can place the mask. If a mask can no longer be trusted, it may send an earlier picture for a few seconds.",
+            "마스크 방식에서는 마스크를 제대로 씌울 수 있을 때까지 그 얼굴을 흐리게 가려요(이미 가려진 얼굴 옆에 새로 나타난 얼굴은 잠깐 먼저 보일 수 있어요). 씌운 마스크를 믿을 수 없게 되면 몇 초 동안 조금 전 영상을 그대로 보내기도 해요.",
+            "With the Mask style, Garim blurs a face until it can place the mask (a face that appears beside one already covered may show for a moment first). If a mask can no longer be trusted, it may send an earlier picture for a few seconds.",
         ),
         (
             "help-mask-blur-2",
-            "마스크를 아예 쓸 수 없으면 얼굴은 계속 흐리게 가려져요. 다른 방식을 골랐다가 '마스크'를 다시 고르면 다시 시도해요. 가림 창을 닫아 둔 동안에는 영상 위의 안내가 보이지 않아요.",
-            "If masks can't be used at all, faces stay blurred. Choose another style and then \"Mask\" again, and Garim tries again. While Garim's window is closed, nothing on screen tells you this.",
+            "마스크를 아예 쓸 수 없으면 얼굴은 계속 흐리게 가려져요(이미 가려진 얼굴 옆에 새로 나타난 얼굴은 잠깐 먼저 보일 수 있어요). 다른 방식을 골랐다가 '마스크'를 다시 고르면 다시 시도해요. 가림 창을 닫아 둔 동안에는 영상 위의 안내가 보이지 않아요.",
+            "If masks can't be used at all, faces stay blurred (a face that appears beside one already covered may show for a moment first). Choose another style and then \"Mask\" again, and Garim tries again. While Garim's window is closed, nothing on screen tells you this.",
         ),
         (
             "help-bare-title",

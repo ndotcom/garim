@@ -35,7 +35,9 @@ the sentences of the rules that change with it.
 ## Decision Drivers
 
 - Invariant 1: a found face is covered whatever the background does; an
-  error never shows the raw frame.
+  error never shows the raw frame (note of 2026-12-20: a found face with
+  the exception of ADR-0004's amendment of 2026-12-20, a candidate first
+  seen beside a confirmed face).
 - The maintainer's words on the time before the background is separated
   (2026-12-10): "배경분리를 아직 못했을 때 / * 흐림: 전체를 흐리게 /
   * 이미지: 이미지만 보이게".
@@ -876,7 +878,10 @@ designed. The sentences they correct are left above as accepted.
     glyph stay exactly as they are, and in that state the window and the
     tray say that a bare face goes out when a blur or the picture does.
     Over-warning is the safe side of the rule that a bare face is never
-    sent without the status saying so. The exact row needs a status field
+    sent without the status saying so (note of 2026-12-20: the rule that
+    a bare face sent by a setting is never sent without the status saying
+    so (the candidate rule's, ADR-0004's amendment of 2026-12-20, are not
+    said)). The exact row needs a status field
     saying the frame was drawn under the effect with no matte: a change
     to the pipeline, its own slice, not planned for 0.1.0.
 12. **Section 9, how the default pictures ship: compiled in** (decided

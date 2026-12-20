@@ -22,8 +22,9 @@ pub enum PersonSignal {
 /// covered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Covering {
-    /// Every found face is covered; the default, and what every start
-    /// begins with.
+    /// Every found face is covered (but for the candidate rule's exception,
+    /// ADR-0004's amendment of 2026-12-20); the default, and what every
+    /// start begins with.
     #[default]
     On,
     /// The user chose to cover no face: every output but `Neutral` becomes
@@ -83,10 +84,13 @@ pub(crate) const BLUR_DWELL: Duration = Duration::from_millis(300);
 /// The cover policy's decision for one frame (ADR-0004).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PolicyOutput {
-    /// Every detected face is covered.
+    /// Every detected face is covered, except the first detection of a
+    /// track that is not confirmed (the first the cover policy has taken in
+    /// since it was last made anew) beside a detected confirmed face (the
+    /// candidate rule, ADR-0004's amendment of 2026-12-20).
     Covered,
     /// A face was lost briefly; the cover is held at the predicted position,
-    /// enlarged.
+    /// enlarged (except a record the candidate rule releases).
     Holding,
     /// A person is present but the face stayed lost; output follows the
     /// setting.
