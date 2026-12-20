@@ -143,6 +143,12 @@ and its draft is removed only on the maintainer's word (item 5 there).
      rehearsal Mac; otherwise said as not looked at;
    - five strings of the Version screen are drafts and are read on the
      real screen then.
+   One more look on the real screen, for the background picker (#851;
+   a key an agent sends is the virtual key itself, so only a person's
+   keyboard shows it):
+   - on the Mac's own keyboard: in the background picker, Fn+Down moves
+     the cursor a page and Fn+Left goes to the first picture; the picker
+     scrolls with the wheel, the bar and the keys, in both themes.
 6. The first release is 0.1.0. A tag is public and is never moved.
 
 ## What the maintainer sets on GitHub (no agent enters a secret)
