@@ -411,25 +411,51 @@ tick would take it after its own beat, outside every lock. The decision then rea
    no shell window); `TokenElevationTypeFull` (an elevated consumer; with
    UAC off the type is Default and is not refused); a restricted token;
    registry virtualization enabled;
-3. the host's path: `HKLM\SOFTWARE\Garim`, value `HostPath`, `REG_SZ` only,
-   read in the 64-bit view (also from the x86 DLL); a drive-letter path
-   (`X:\...`) on a fixed local disk (`GetDriveTypeW` of `X:\` is
-   `DRIVE_FIXED`), no quote, ending in `garim-app.exe`. Nothing starting
+3. the host's path, from the installed layout (ADR-0021, "Where the host
+   is"). Program Files is Windows' value `ProgramFilesDir` under
+   `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion`, `REG_SZ` only, read
+   in the 64-bit view (also from the x86 DLL) with no expansion; its text,
+   with at most one trailing backslash taken off, must be a drive-letter
+   path `X:\` and more, with no `/`, no doubled backslash and no `.` or
+   `..` component. A start is tried only when the full path of the
+   filter's own module (`GetModuleFileNameW`) is exactly
+   `<Program Files>\Garim\filters\<file>`, compared ignoring case and in no
+   other spelling (no `\\?\`, no 8.3 name where Windows' text has the long
+   one); a copy of the filter anywhere else (a development build, a
+   per-user registration of a copy) starts nothing. The host started is
+   `<Program Files>\Garim\garim-app.exe`, built from Windows' value and
+   never from the module's path, and that path must be on a fixed local
+   disk (`GetDriveTypeW` of `X:\` is `DRIVE_FIXED`), with no quote, ending
+   in `garim-app.exe`. Nothing starting
    with `\\` (a share, `\\?\`, `\\.\`), no mapped network drive and no
    removable drive: a host on a share would make the consumer open a
    network connection, and the path must name the same file for as long as
    the installation lasts, which a removable drive does not promise (it can
    go, or come back under another letter, while readers run). The check
    reads the path's text and the drive's type only: a link (a junction, a
-   symbolic link) inside the path is not followed. Only an administrator
-   writes the value and the directory it names. The names are `GARIM_HOST_PATH_KEY`,
-   `GARIM_HOST_PATH_VALUE` and `GARIM_HOST_FILE_NAME` in the generated
-   header, provisional until ADR-0019's installer design.
+   symbolic link) inside the path is not followed. What keeps the started
+   file Garim's is that only an administrator writes under Program Files,
+   with two limits. Windows keeps drive letters per logon session, and a
+   program already running as the user may be able to change what `C:\`
+   means for that user's own programs (the documented call refuses to
+   redefine an existing name outside LocalSystem; a direct way was
+   described by Project Zero in 2015 and was not verified on current
+   Windows); such a program can start any program itself. And file
+   virtualization applies to legacy 32-bit programs, which is one reason
+   row 2 refuses a token with virtualization enabled. Setup installs into
+   `{commonpf64}\Garim`, Inno Setup's name for the same value, with
+   `UsePreviousAppDir=no` and `DisableDirPage=yes`, and refuses a
+   directory given by `/DIR=` (its refusal `dir`); it writes nothing for
+   this. The names are `GARIM_INSTALL_DIRECTORY_NAME`,
+   `GARIM_FILTERS_DIRECTORY_NAME` and `GARIM_HOST_FILE_NAME` in the
+   generated header, and `setup_installs_where_the_filter_looks` pins
+   `garim.iss` to them. A value Setup accepts and the filter refuses
+   (`REG_EXPAND_SZ`, another spelling) means no start and nothing else.
 
 The pacing word is asked first, and the process token is opened only by the
 session row, so a run inside another filter's gap reads nothing. The
-decision (token facts, the shell window's process, one registry read, one
-allocation) would run on the streaming thread once per run; the first look at
+decision (token facts, the shell window's process, one registry read, the
+module's own path, one allocation) would run on the streaming thread once per run; the first look at
 the shell window loads user32 there and makes that thread a GUI thread.
 Only the creation of the process would run off it, on the thread pool.
 
@@ -456,8 +482,7 @@ one-instance lock, writes one log line and ends at once, with no window and
 nothing shown: exit code 0 whether it took the lock or another Garim holds
 it, 1 when the lock could not be tried. So a reader whose filter started the
 host would show the neutral frame for the allowance and then "Garim is not
-running". The installer
-writes the value only once every gate ADR-0019 lists for it is met (its note
+running". The call is added only once ADR-0019's conditions hold (its note
 of 2026-12-02 on where the host is). userenv and user32 are loaded from System32
 when first needed; the DLLs import neither.
 
@@ -512,11 +537,12 @@ look: if the host has gone to rest meanwhile, the consumer may keep the last
 host frame of the run before for up to the freshness limit plus one tick
 more.
 
-No switch. The shipped filter makes no call to the step, so no value, no
-setting and no build option turns a start on; with the call restored, both
-that call and the HKLM value would be needed, and nothing writes the value
-until the installer does. There is no seam in any build: the tests pass
-their own registry key, facts and submitter to the same functions.
+No switch but the call. The shipped filter makes no call to the step, so
+no value, no setting and no build option turns a start on; with no value
+of Garim's to write, the call is the switch, and every installation would
+start the host from the moment it exists. There is no seam in any build:
+the tests pass their own registry key, facts, drive lookup and submitter
+to the same functions.
 
 What is tested where:
 
@@ -539,19 +565,34 @@ What is tested where:
   `CI` set, a missing variable, no shell window, an AppContainer that
   cannot be made, an HKLM key that cannot be written or a job that allows
   no breakaway fails the test instead of skipping it.
-- `host_start_test`, the product's whole step, on a GitHub-hosted runner
-  only (`CI` set, `GITHUB_ACTIONS` `true` and `RUNNER_ENVIRONMENT`
-  `github-hosted`; elsewhere it prints "NOT TESTED here" with the condition
-  that does not hold, and where it runs and passes it prints "RAN here"; CI
-  shows that line with `ctest -V`). A test killed from outside leaves the
-  key, and the next run then fails at "exists already" without writing,
-  which is why only a runner thrown away after the job runs it. It
-  creates `HKLM\SOFTWARE\Garim` with `HostPath` naming the copied child,
-  failing without writing anything if the key exists already, and deletes
-  both on every exit path; `product_start_step` must submit, the child must
-  report the argument alone and this process as its parent, the word must
-  hold the stamp, and a second step inside the gap must be "not yet" and
-  leave the process's handle count as it was. It is the only test that uses the module's process-wide pacing word.
+- `host_start_test`, the installed layout: the text rule on its own
+  (accepted, case, other places, other spellings, the file part, Windows'
+  text, a host path that does not fit); `ProgramFilesDir` as the product
+  reads it, equal to `%ProgramW6432%` (else `%ProgramFiles%`) and, in a
+  WOW64 process, not the 32-bit view's; and the whole read from
+  `garim-start-probe.dll`, a DLL with the filter's code and one export,
+  copied as `%TEMP%\garim-probe-<pid>\pf\Garim\filters\`, with a test
+  key in HKLM's 64-bit view standing for Windows' value: accepted with the
+  value in lower case and the probe loaded by its path in upper case (the
+  module path Windows reports is printed), with a trailing backslash; refused
+  for a sibling folder, with the environment's Program Files variables
+  naming the probe's folder, and with a drive lookup that says "not fixed".
+  A run killed from outside leaves the test key
+  `HKLM\SOFTWARE\GarimTest-<pid>-probe` (one value, a path under the
+  temporary directory) and the tree under `%TEMP%`: the next run removes
+  the tree, and the key stays until it is removed by hand, as the HKLM
+  test key of the 64-bit view test does (a test key is deleted only by
+  the test that made it, when it returns).
+- `host_start_test`, the product's own step, on every machine: the test's
+  image is not under Program Files, so it refuses (`NoPath`, or the
+  refusal of this process's token), submits nothing, leaves the word at
+  zero, and a second step inside the gap is "not yet" and leaves the
+  process's handle count as it was. It is the only test that uses the
+  module's process-wide pacing word. A start through the product's own
+  step is not run by any test until the call is added (one of ADR-0019's
+  conditions); `start_step` with fakes, `submit_start` and the real starts
+  above stand for it, and `installer_scripts.tests.ps1` holds the three
+  product functions' bodies to their expected text.
 - `frame_source_test`: when a run wants a start, and what decides it
   (absence, served, decided, a new run); `frame_reader_test`: which
   placeholder, over the wait state and the word.

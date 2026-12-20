@@ -90,11 +90,6 @@
 #else
   #define VersionInfoNumbers AppVersion + ".0"
 #endif
-; The registry value through which the camera would start Garim is not
-; written until the app can be started that way (ADR-0019).
-#ifdef WriteHostPath
-  #error WriteHostPath is not built yet
-#endif
 
 #if Arch == "x64"
   #define NativeFilter "garim-camera-x64.dll"

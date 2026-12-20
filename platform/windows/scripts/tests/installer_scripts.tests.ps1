@@ -686,7 +686,8 @@ Test-Case 'the_import_rule_sees_every_function_through_the_callers_form' {
 # va_start(, restart( and a member's .start( or ->start( are not one.
 function Get-StartStepMentions([string]$Leaf, [string[]]$Lines) {
     if ($Leaf -eq 'host_start.cpp' -or $Leaf -eq 'host_start.h') { return }
-    $needles = @('start_step', 'submit_start', 'run_start', 'run_queued', 'garim::start(', 'product_target(', 'read_host_path(')
+    $needles = @('start_step', 'submit_start', 'run_start', 'run_queued', 'garim::start(', 'product_target(', 'read_machine_text(',
+        'read_installed_host(')
     if ($Leaf -ne 'frame_source.cpp' -and $Leaf -ne 'frame_source.h') { $needles += 'take_start_wish(' }
     $hits = @()
     for ($i = 0; $i -lt $Lines.Count; $i++) {
@@ -701,7 +702,11 @@ function Get-StartStepMentions([string]$Leaf, [string[]]$Lines) {
 Test-Case 'nothing_in_the_filter_calls_the_start_step' {
     # The shipped filter does not start the host (host_start.h says why).
     # The guard is the check of the built filters' imports (check_binaries.ps1,
-    # Assert-Imports); this is the early notice, in the sources.
+    # Assert-Imports); this is the early notice, in the sources. The call is
+    # added only once every condition in ADR-0019's list holds ("Note,
+    # 2026-12-02"): with no value of Garim's to write, the call is the
+    # switch, and every installation starts the host from the moment it
+    # exists. Whoever changes this test to let the call in reads that list.
     $src = Join-Path $repository 'platform\windows\src'
     $files = @(Get-ChildItem -LiteralPath $src -File)
     Assert-True ($files.Count -gt 0) "no files under $src"
@@ -710,7 +715,8 @@ Test-Case 'nothing_in_the_filter_calls_the_start_step' {
     Assert-Equal '' ($hits -join ' | ') 'mentions of the start step'
     foreach ($planted in 'product_start_step(now, gap, stamp, reason);', 'submit_start(request);', 'run_start(context);',
         'run_queued(instance, context);', 'garim::start(request);', 'source_.take_start_wish(run, epoch);',
-        'const ProductTarget target = product_target();', 'read_host_path(target.root, target.key, target.value, request);',
+        'const ProductTarget target = product_target();', 'read_machine_text(target.root, target.key, target.value, request);',
+        'read_installed_host(target, drive_is_fixed, *request);',
         '  start(*request);', 'if (!start(request)) {') {
         Assert-Equal 1 @(Get-StartStepMentions 'filter.cpp' @('// a line', $planted)).Count "planted: $planted"
     }
@@ -720,6 +726,105 @@ Test-Case 'nothing_in_the_filter_calls_the_start_step' {
     }
     Assert-Equal 0 @(Get-StartStepMentions 'frame_source.cpp' @('bool FrameSource::take_start_wish(uint64_t run) {')).Count 'the wish in its own file'
     Assert-Equal 0 @(Get-StartStepMentions 'host_start.cpp' @('StepOutcome start_step(')).Count 'the step in its own file'
+}
+
+# The body of the one C++ function in $Lines whose definition begins with
+# $Signature (the return type and name as written, e.g. 'bool f('): the
+# signature runs from that line through the first line that ends in "{",
+# and the body is every line after it up to the first line that is exactly
+# "}". Returned as one line: every run of white space one space, no space
+# beside ( ) { } , or ;, trimmed, so that only the layout clang-format
+# chooses is left out of a comparison; comments in the body stay in it.
+# No such line, or more than one: an error.
+function Get-CppFunctionBody([string[]]$Lines, [string]$Signature) {
+    $starts = @(for ($i = 0; $i -lt $Lines.Count; $i++) {
+            if ($Lines[$i].StartsWith($Signature, [StringComparison]::Ordinal)) { $i }
+        })
+    if ($starts.Count -ne 1) { throw "$($starts.Count) lines begin with '$Signature'" }
+    $i = $starts[0]
+    while ($i -lt $Lines.Count -and -not $Lines[$i].EndsWith('{')) { $i++ }
+    $body = New-Object Collections.Generic.List[string]
+    for ($i++; $i -lt $Lines.Count -and $Lines[$i] -cne '}'; $i++) { $body.Add($Lines[$i]) }
+    if ($i -ge $Lines.Count) { throw "the body of '$Signature' has no closing line" }
+    return ((($body -join ' ') -replace '\s+', ' ') -replace ' ?([(){},;]) ?', '$1').Trim()
+}
+
+Test-Case 'a_cpp_function_body_is_read_across_a_two_line_signature' {
+    $lines = @('int before() {', '}', 'StepOutcome product_start_step(uint64_t now,',
+        '                               Refusal &reason) noexcept {', '  int a = 1;  // one',
+        '  if (a) {', '    a = 2 ;', '  }', '}', 'int after() {', '  return 0;', '}')
+    Assert-Equal 'int a = 1;// one if(a){a = 2;}' (Get-CppFunctionBody $lines 'StepOutcome product_start_step(') 'the body'
+    Assert-Throws { Get-CppFunctionBody $lines 'bool missing(' } '0 lines begin with'
+    Assert-Throws { Get-CppFunctionBody ($lines + $lines) 'int after(' } '2 lines begin with'
+    Assert-Throws { Get-CppFunctionBody @('int open() {', '  return 0;') 'int open(' } 'no closing line'
+}
+
+# The body of $Signature in host_start.cpp is $Expected, and every planted
+# body (the lines of a whole function) differs from it.
+function Assert-ProductBody([string]$Test, [string]$Signature, [string]$Expected, [object[]]$Planted) {
+    $hint = "$Test`: a legitimate change of the function changes the expected body in this test in the same commit"
+    foreach ($lines in $Planted) {
+        $body = Get-CppFunctionBody ([string[]]$lines) $Signature
+        Assert-True ($body -cne $Expected) "$Test`: a planted body passed: $body"
+    }
+    $real = Get-CppFunctionBody (Read-SourceLines (Join-Path $repository 'platform\windows\src\host_start.cpp')) $Signature
+    Assert-Equal $Expected $real $hint
+}
+
+# These three bodies are what no test runs of the product's step: which
+# read, which submit and which words it hands to start_step. The texts are
+# an early notice in the sources, as the .iss tests are, not a run.
+Test-Case 'the_product_read_is_one_call_of_the_whole_read' {
+    $signature = 'bool product_read_path('
+    $head = 'bool product_read_path(void *, StartRequest &request) noexcept {'
+    $call = '  return garim::read_installed_host(garim::product_target(),'
+    $tail = '                                    garim::drive_is_fixed, request);'
+    Assert-ProductBody 'the_product_read_is_one_call_of_the_whole_read' $signature `
+        'return garim::read_installed_host(garim::product_target(),garim::drive_is_fixed,request);' @(
+        , @($head, '  return garim::read_installed_host(garim::other_target(),', $tail, '}')
+        , @($head, '  _wgetenv(L"ProgramFiles");', $call, $tail, '}')
+        , @($head, '  return true;', '}')
+        , @($head, $call, $tail, '  log_read(request);', '}')
+        , @($head, '  return read_installed_host(product_target(), drive_is_fixed, request);', '}')
+        , @($head, '  return garim::read_other_host(garim::product_target(),', $tail, '}'))
+}
+
+Test-Case 'the_product_submit_is_one_call_of_submit_start' {
+    $signature = 'bool product_submit('
+    $head = 'bool product_submit(void *, StartRequest *request) noexcept {'
+    Assert-ProductBody 'the_product_submit_is_one_call_of_submit_start' $signature 'return submit_start(request);' @(
+        , @($head, '  return run_start_now(request);', '}')
+        , @($head, '  log_start(request);', '  return submit_start(request);', '}')
+        , @($head, '  return true;', '}'))
+}
+
+Test-Case 'the_product_step_is_the_body_it_is_today' {
+    $signature = 'StepOutcome product_start_step('
+    $expected = 'TokenFacts token{nullptr,0};const TokenCloser closer{token};FactSource facts = token_fact_source(token);' +
+        'facts.session = open_and_read_session;const StartDeps deps{facts,nullptr,product_read_path,product_submit};' +
+        'const StepOutcome outcome = start_step(now,gap_ticks,g_start_pacing,g_start_under_way,deps,stamp,reason);' +
+        '#ifndef NDEBUG if(outcome != StepOutcome::NotYet){debug_log(L"host start: outcome %d,refusal %d",' +
+        'static_cast<int>(outcome),static_cast<int>(reason));}#endif return outcome;'
+    $head = @('StepOutcome product_start_step(uint64_t now, uint64_t gap_ticks,',
+        '                               uint64_t &stamp, Refusal &reason) noexcept {',
+        '  TokenFacts token{nullptr, 0};', '  const TokenCloser closer{token};',
+        '  FactSource facts = token_fact_source(token);', '  facts.session = open_and_read_session;')
+    $call = @('  const StepOutcome outcome = start_step(',
+        '      now, gap_ticks, g_start_pacing, g_start_under_way, deps, stamp, reason);')
+    $debug = @('#ifndef NDEBUG', '  if (outcome != StepOutcome::NotYet) {',
+        '    debug_log(L"host start: outcome %d, refusal %d", static_cast<int>(outcome),',
+        '              static_cast<int>(reason));', '  }', '#endif', '  return outcome;', '}')
+    $deps = '  const StartDeps deps{facts, nullptr, product_read_path, product_submit};'
+    $other = @('  const StartDeps again{facts, nullptr, other_read, product_submit};',
+        '  start_step(now, gap_ticks, g_start_pacing, g_start_under_way, again, stamp, reason);')
+    Assert-ProductBody 'the_product_step_is_the_body_it_is_today' $signature $expected @(
+        , ($head[0..1] + @('  return StepOutcome::NotYet;', '}'))
+        , ($head + @('  const StartDeps deps{facts, nullptr, other_read, product_submit};') + $call + $debug)
+        , ($head + @('  const StartDeps deps{facts, nullptr, product_read_path, other_submit};') + $call + $debug)
+        , ($head + @($deps) + @('  const StepOutcome outcome = start_step(',
+                '      now, gap_ticks, g_start_pacing, g_other_word, deps, stamp, reason);') + $debug)
+        , ($head + @('  const auto product_read_path = other_read;', $deps) + $call + $debug)
+        , ($head + @($deps) + $call + $debug[0..1] + $other + $debug[2..7]))
 }
 
 # What the lines before the first #include of a source file say about the
@@ -996,7 +1101,7 @@ Test-Case 'the_compiler_defines_name_every_input' {
         '/DRuntimeMinMajor=14|/DRuntimeMinMinor=44|/DMessagesFile=C:\m.inc') ($defines -join '|') 'release defines'
     $test = Get-IsccDefines '0.1.0-test' 'x64' 'C:\s' '{X}' 14 44 'C:\m.inc' $true
     Assert-Equal '/DTestHooks=1' $test[-1] 'test hooks last'
-    Assert-Equal 0 @($defines | Where-Object { $_ -like '/DWriteHostPath*' -or $_ -like '/DRuntimeMin=*' }).Count 'no host path, no one-string runtime'
+    Assert-Equal 0 @($defines | Where-Object { $_ -like '/DRuntimeMin=*' }).Count 'no one-string runtime'
 }
 
 Test-Case 'replace_native_is_refused_without_test_hooks' {
@@ -2018,6 +2123,47 @@ Test-Case 'the_filters_are_listed_first_x86_before_native' {
     }
     Assert-Equal '{#StageDir}\filters\garim-camera-x86.dll|{#StageDir}\filters\{#NativeFilter}|{#StageDir}\*' ($sources -join '|') 'sources in order'
     Assert-True (@($lines | Where-Object { $_ -like 'Source: "{#StageDir}\*";*Excludes: "\filters\*";*' }).Count -eq 1) 'the stage entry leaves out the filters'
+}
+
+# A name the generated header garim_transport.h defines as a wide string.
+function Get-HeaderWideName([string]$Name) {
+    $header = Read-SourceLines (Join-Path $repository 'platform\windows\src\garim_transport.h')
+    $pattern = '^#define GARIM_' + $Name + ' L"([^"\\]+)"$'
+    $found = @($header | ForEach-Object { [regex]::Match($_, $pattern) } | Where-Object { $_.Success })
+    if ($found.Count -ne 1) { throw "garim_transport.h defines GARIM_$Name $($found.Count) times" }
+    return $found[0].Groups[1].Value
+}
+
+# The filter starts the host only from <Program Files>\<directory>\<filters>
+# and only <Program Files>\<directory>\<host file> (host_start.h), with the
+# generated header's names; Setup must install exactly there.
+Test-Case 'setup_installs_where_the_filter_looks' {
+    $why = 'a filter installed elsewhere than the filter''s names say does not start the host'
+    $directory = Get-HeaderWideName 'INSTALL_DIRECTORY_NAME'
+    $filters = Get-HeaderWideName 'FILTERS_DIRECTORY_NAME'
+    $hostFile = Get-HeaderWideName 'HOST_FILE_NAME'
+    $all = @((Read-SourceLines $issPath) | ForEach-Object { $_.Trim() })
+    foreach ($line in @("DefaultDirName={commonpf64}\$directory", 'UsePreviousAppDir=no', 'DisableDirPage=yes')) {
+        Assert-Equal 1 @($all | Where-Object { $_ -ceq $line }).Count "$line ($why)"
+    }
+    $named = @($all | ForEach-Object { [regex]::Match($_, "^HostFile = '([^']+)';") } | Where-Object { $_.Success })
+    Assert-Equal 1 $named.Count "one HostFile constant ($why)"
+    Assert-Equal $hostFile $named[0].Groups[1].Value "HostFile ($why)"
+    Assert-Equal 1 @($all | Where-Object { $_ -clike 'Source: "{#StageDir}\`*"; DestDir: "{app}"; *' }).Count "the host's destination {app} ($why)"
+    $expected = @(
+        'Source: "{#StageDir}\<f>\garim-camera-x86.dll"; DestDir: "{app}\<f>"; Flags: ignoreversion regserver 32bit',
+        'Source: "{#StageDir}\<f>\{#NativeFilter}"; DestDir: "{app}\<f>"; Flags: ignoreversion regserver 64bit',
+        'Source: "{#StageDir}\*"; DestDir: "{app}"; Excludes: "\<f>\*"; Flags: ignoreversion recursesubdirs createallsubdirs',
+        'Type: files; Name: "{app}\<f>\*.tmp"',
+        "1: Result := GuardedDir + '\<f>\garim-camera-x86.dll';",
+        "2: Result := GuardedDir + '\<f>\' + NativeFilter;",
+        "Result := ExpandConstant('{app}\<f>\garim-camera-x86.dll')",
+        "Result := ExpandConstant('{app}\<f>\') + NativeFilter;") | ForEach-Object { $_.Replace('<f>', $filters) }
+    $spelled = @($all | Where-Object { $_.IndexOf('\' + $filters, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+    Assert-Equal ($expected -join ' | ') ($spelled -join ' | ') "every line that spells the filters' directory ($why)"
+    $fixed = Get-IssFunction (Read-SourceLines $issPath) 'function FixedDir: String;'
+    Assert-Equal 1 @($fixed | Where-Object { $_ -ceq "Result := ExpandConstant('{commonpf64}\$directory');" }).Count `
+        "FixedDir, which the refusal of another directory compares with ($why)"
 }
 
 Test-Case 'garim_is_recognised_by_the_hosts_staged_file_name' {
