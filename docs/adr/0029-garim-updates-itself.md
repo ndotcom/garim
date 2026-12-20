@@ -418,7 +418,10 @@ design's; note, D3):
   replaced the extension and then died; the user's own Quit of the old
   Garim, or its crash, in the seconds the successor is still trying the
   lock.
-- **R5. The chain ends, and nothing sits unseen.** An update start is
+- **R5. The chain ends, and nothing sits unseen.** [Changed 2026-12-16:
+  see the amendment 'an update that leaves the extension alone': the
+  chain below runs only when the update start replaced the extension,
+  and its last frame is another.] An update start is
   blind to Garim Camera once (measured on the development Mac: six of
   six) and restarts itself once with NO WINDOW. A start with no window
   does not exist in Garim today (every start opens its window, and a
@@ -749,8 +752,7 @@ be reviewed by them.** It changes decisions of section 7 that were the
 coordinator's own, not the maintainer's ten items.
 
 Why. The macOS lane planned the path from a checked update file to a
-running new version (four drafts, three red-team readings; the notes
-`macos-update-install-path-draft.md` and `-research.md` of 2026-12-12).
+running new version (four drafts, three red-team readings, 2026-12-12).
 The roll-back that R4 to R7 described was the source of the plan's
 worst failures: an old process that retakes the lock in the gap of the
 new version's restart moves the new bundle out and finds the old one
@@ -763,11 +765,11 @@ its `Documentation/Installation.md:117` says "The target application is
 not ever relaunched on failure."; Squirrel.Mac logs "Could not launch
 application at %@: %@" and exits with success
 (`Squirrel/ShipIt-main.m:303`, `:308`); Tauri logs "failed to restart
-app" (`crates/tauri/src/process.rs:152`); the one Firefox file read
+app" (`crates/tauri/src/process.rs:152`, in tauri-apps/tauri); the one Firefox file read
 (`toolkit/mozapps/update/updater/launchchild_osx.mm:183`) logs "Failed
 to run application" and does no more. Every restore they have is for a
-failed swap, which is kept here and tightened. (Commits: the research
-note, parts G2 and J.)
+failed swap, which is kept here and tightened. (Each file at the commit
+of its project in the table of sources below.)
 
 What is lost, stated: after a hand-over that fails, no Garim runs until
 the user starts it, and it is then the new version; a release that
@@ -788,7 +790,8 @@ that is about to be signed is started once and seen to process a frame.
   (`toolkit/mozapps/update/UpdateService.sys.mjs:7640-7643`: "Window
   opened. Cancelling"); Sparkle's silent updates are "installed after
   the app terminates" (`documentation/gentle-reminders/index.md:22`, in
-  Sparkle's documentation repository, not its source tree);
+  Sparkle's documentation repository, not its source tree, at the commit
+  of the table below);
   Squirrel aborts when the app runs again
   (`Squirrel/SQRLInstaller.m:369`). Sparkle and Squirrel wait for a
   quit, which a tray app that lives for weeks cannot follow; Garim
@@ -839,12 +842,16 @@ that is about to be signed is started once and seen to process a frame.
   No time and no version is written to the settings file, and no state
   file is added.
 - **R5, one clause changed.** An update start holds the starts of
-  readers "until this process lists the camera again or decides its one
-  restart", not "until its first verdict": the source's gate also
-  opens, with the old device still listed, when the request is
-  unanswered for 5 s, when the first answer is "needs approval", and at
-  the setup's 11 s clock exit. The roll-back start, its marker value,
-  and the test `a_rollback_start_that_is_blind_restarts_once_with_no_window`
+  readers until the driver says the listed camera is the one that
+  stays (`listed_stays`, ADR-0012), or decides its one restart, or its
+  bound passes; not "until its first verdict". [Changed 2026-12-17:
+  until then the clause read "until this process lists the camera
+  again or decides its one restart"; a listing alone can be the old
+  device still listed while the replacement has not happened. The
+  hold itself is built with slice G9c1; until then this clause states
+  what that slice will do.] The
+  roll-back start, its marker value, and the test
+  `a_rollback_start_that_is_blind_restarts_once_with_no_window`
   go with the roll-back.
 - **R6, replaced. The hand-over.** When the check in place has passed,
   the old process releases the instance lock, launches
@@ -873,8 +880,166 @@ that is about to be signed is started once and seen to process a frame.
 - **Quarantine (correction 4 of 2026-12-11 left it to the design):
   removed, then proved absent, and the update refused only if it is
   still carried.** Sparkle, Squirrel.Mac and Firefox remove it; none
-  refuses a quarantined download (the research note, parts A, C and D,
-  summed up in E).
+  refuses a quarantined download. Sparkle removes the attribute from
+  the root and every item without following links and goes on after a
+  failure (`Sparkle/SUFileManager.m:120-164`), its caller only logging one:
+  "Not big enough of a deal to fail the entire installation"
+  (`Autoupdate/SUPlainInstaller.m:48-53`). Squirrel.Mac removes it from every item
+  before its second signature check, and an error other than "no such
+  attribute" fails the install (`Squirrel/SQRLInstaller.m:655-695`,
+  called at `:257`). Firefox runs `/usr/bin/xattr -dr
+  com.apple.quarantine` on the installed bundle just before the
+  relaunch and ignores the result
+  (`toolkit/mozapps/update/updater/launchchild_osx.mm:76-81`, called at
+  `:159`). They differ in when (before the swap, before the check,
+  after the swap) and in whether a failed removal matters. Proving the
+  attribute absent and refusing only an update that still carries it is
+  stricter than all three and is Garim's own choice, with no precedent
+  of its own. (Each file at its project's commit in the table of
+  sources below.)
+
+**Ten points of the app side, settled on 2026-12-12** (found by the UI
+lane's fact check of its plan against this ADR; the coordinator's own):
+
+- Section 7 lists "writable by the user" as a condition, and About tells
+  the user when it does not hold. So writability is READ before a
+  download and before an install, and a Mac that fails it is never
+  sealed; the first rename's failure is still handled.
+- Section 5's "deleted after each attempt" and section 11's "after the
+  install, after a refusal, and at each start": an install postponed
+  under R2 (a reader's demand, the user's Open, a condition that stopped
+  holding) is not the end of an attempt: the verified zip stays for this
+  run only. A refusal deletes it, and every start sweeps the directory.
+- The update directory also holds the download while it is partial,
+  `<name>.part`, renamed to the zip's name only after its size and hash
+  are right; the sweep removes it by that exact name.
+- With the switch off (section 10): the first press checks and offers;
+  the second downloads, verifies and installs as a pressed install, with
+  no third press when the conditions hold; nothing is fetched before the
+  user asks. Sparkle with automatic downloads off and Firefox with
+  `app.update.auto` false both fetch nothing before the user's action
+  (`SPUUIBasedUpdateDriver.m:268-277`; `UpdateService.sys.mjs:4048-4056`).
+- The update file's name (section 3 (a) says it "must match
+  `[A-Za-z0-9._-]+`"): it must also END IN `.zip`, lower case: every
+  character in `[A-Za-z0-9._-]` and the suffix, in the app's reader and
+  in `scripts/update-manifest.sh` alike. The file is downloaded under
+  its signed name into the update directory, beside that directory's own
+  `new/`, `old/` and `refused/`; a signed name equal to one of them, or
+  `.` or `..`, would break the unpack and the sweep, and with the suffix
+  none can be signed. A bare `.zip` passes both, only so that the two say
+  the same; the workflow names the file itself. Length: the reader refuses a name above 250 bytes,
+  a bound derived and not chosen (the file system keeps a name of up to
+  255 bytes, `NAME_MAX`, and the download writes `<name>.part`); the
+  script refuses above 128, a margin of about four times a release's
+  name (27 bytes today). The signer is the stricter of the two on
+  purpose: everything it signs lies inside what the reader accepts. The
+  character set and the suffix are the same in both and tested with the
+  same names; the length is tested at 128 and 129 in the script's tests
+  and at 250 and 251 in the reader's.
+- The manifest's format, for whoever changes it later: new keys only,
+  written in TOML 1.0; a key's type and meaning never change, and a
+  change of shape goes through `format` and `min_reader`. An installed
+  Garim ignores keys and tables it does not know; the reader of the
+  macOS table (the UI lane's slice of the app side) must keep to that for keys inside its table and for other
+  platforms' tables. Its OWN table: when it is ABSENT, Garim tells of
+  the version only (section 3 (a)); when it is PRESENT AND MALFORMED the
+  check fails as a whole (#693, 2026-12-12; the UI lane's decision in
+  its plan, with what it read at source: Sparkle fails the whole appcast
+  on an item that cannot be built, `SUAppcast.m:218-229`; Tauri fails
+  the response on a platform entry lacking `url` or `signature`,
+  `updater.rs:82-87, 626-638`; python-tuf rejects the whole targets
+  metadata, `_payload.py:1573-1574`; against: Velopack reads it as "no
+  update", electron-updater announces and then errors). That is why the
+  format rule above matters: a key whose type changed would make every
+  older macOS Garim show a failed check each day.
+- The check at start (section 3 (b) says "checks itself against the
+  requirement once (`SecCode::for_self`)"): that call alone cannot
+  carry the strictness of the release script's check. Read by the UI
+  lane on 2026-12-12 in Apple's open-source Security
+  (`apple-oss-distributions/Security`, tag `Security-61901.120.67`,
+  commit 97c3a4296c1ea06b0fe1877a7e616aa84450b5b2, under
+  `OSX/libsecurity_codesigning/lib/`): `SecCodeCopySelf` accepts no flag
+  (`SecCode.cpp:71-75`); the validity check of running code accepts the
+  strict and no-network flags but neither "all architectures" nor
+  "nested code" (`SecCode.cpp:254-268`), and a flag outside the accepted
+  set is an error, not ignored (`cs.h:160-166`); those two are flags of
+  the static check of a path (`SecStaticCode.h:143-153`:
+  `kSecCSCheckAllArchitectures`, "By default, only the native
+  architecture is validated."; `kSecCSCheckNestedCode`). The no-network
+  flag on running code needs macOS 11.3 (`CSCommon.h:229-234`), below
+  Garim's minimum system. So the start makes BOTH checks, each against the requirement:
+  the dynamic one of the running code (strict, no network), which shows
+  that this process is the signed one; and the static one of its own
+  bundle (`SecCode::for_self` → its path → `SecStaticCode::from_path` →
+  the check with all four flags), which is the check the install makes
+  of the successor in place, so the two agree. Through the two crates
+  item 9 names, by their safe API: no `unsafe`, no `codesign` spawn. The
+  check runs on its own thread, off the start path; a failure, a panic
+  inside it, or no verdict yet all read as "does not update itself".
+  AS BUILT (#696, 2026-12-12): the running code's path is first turned
+  into the bundle's path (the path itself if it ends in `.app`, else the
+  walk up from the executable), since no source says which of the two
+  the system returns for an app; "not a bundle" reads as off. The
+  verdict is pending, passed (carrying the team for the install's later
+  check; the team is never logged and its debug text is a fixed word) or
+  off with a kind; only "passed" permits anything; one log line, a fixed
+  word and a status code. Started from the window's start only; on
+  Windows and Linux nothing runs and the verdict stays pending. MEASURED
+  on the development Mac with a scratch probe on the installed 0.0.3
+  (68 MB, online): the static check passes in 260 to 400 ms in twelve
+  runs, a wrong team fails in about 90 ms, the four flags are accepted
+  together; NOT measured: the running code's passing check, the first
+  check after a restart of the Mac, and `notarized` with the network
+  off, which stay rehearsal rows. The licence auditor's note: the
+  `security-framework` crate says its DOCUMENTATION is adapted from
+  Apple's under APSL-2.0 (doc comments only; nothing of it is compiled
+  in); its declared licence, `MIT OR Apache-2.0`, is what `cargo deny`
+  and the licence page read.
+- The schedule (section 6), as #698 built it (2026-12-12; the UI lane's
+  design, two red-team readings): the check 30 s after the scheduler is
+  made is day 1's; from then one check in each 24-hour window, at a
+  fraction of the window drawn once per window; a check that is due is
+  held until it is taken; a take sets the next one in the window after
+  the present. Nothing is stored, and a scheduler exists only while the
+  setting is on. A WAKE from sleep is a pass in which the wall clock has
+  run more than 1 s ahead of the monotonic clock (the amount Signal
+  Desktop's detector of a suspended process flags; Tailscale uses 150 %
+  of its tick; ordinary clock steps stay below it); a sleep that passes
+  several due moments gives one check, for the window that holds the
+  present. A STRETCHED pass, after which the idle time is counted anew,
+  is a monotonic gap above 5 s: a margin, not a measured threshold,
+  against a worst gap of 607 ms in 154,991 hidden passes over 21.6 hours
+  on the development Mac (median 502 ms). That run's limits: the Mac
+  was kept from sleeping, it was unattended, the host had a tray item,
+  and the monotonic clock would not show a sleep; a Mac that may
+  idle-sleep is a rehearsal row. The next due moment is computed with
+  checked arithmetic and "never due" is a state of its own: with
+  saturating arithmetic a check would have come due on every pass once
+  the values reached the type's limit.
+- The automatic check as built (the UI lane's slice F2, 2026-12-13):
+  one in-memory schedule lives for the run on macOS; it is asked only
+  while the setting is on, the system is macOS and the check at start
+  has passed. Time spent with the setting off counts: an overdue check
+  runs soon after it is turned on, and the toggle never adds a check
+  inside an interval (Sparkle `SPUUpdater.m` l.505-512, 555-586,
+  985-1032; WinSparkle `updatechecker.cpp` l.307-331; Firefox's timer
+  manager: as the UI lane read them). A check that finishes while the
+  day's check is due takes it; a press earlier in the day does not move
+  the schedule (Firefox's timer ignores a check from About), so a day
+  can have one small request more: a stated limit. Nothing is stored,
+  so every start asks once, 30 seconds in. A failed scheduled check
+  waits for the next day. The rule sentences (invariant 3;
+  `privacy-invariants.md`) say the check only; the maintainer accepted
+  them on 2026-12-13 ("오케이"); the download and the install are added
+  to them, and shown again, with the install.
+- A compiled-in ceiling of 256 MiB on the signed size of the update
+  file; above it Garim tells only. No full precedent: TUF clients
+  compile in maxima for metadata only and bound a target by its signed
+  length (python-tuf `tuf/ngclient/config.py:54-57`), electron-updater
+  caps a download at the declared size, Velopack and WinSparkle have no
+  cap. The cap guards the disk against a manifest signed by a
+  compromised CI (section 2's actor); it is raised one release before a
+  file would outgrow it.
 
 **Citations of this ADR that said more than their sources** (found by
 the macOS lane; each with the line that corrects it):
@@ -901,8 +1066,11 @@ the macOS lane; each with the line that corrects it):
    changes to EdDSA keys."). Garim's order, the signed hash before the
    unpack, is stricter than both, not the same as Sparkle's.
 
-The other seven sentences the lane lists (the research note, part G)
-touch no decision and are corrected when the design cites them.
+Seven more sentences of this ADR say slightly more than their sources
+(on Sparkle's either-or of its two signatures, Squirrel's restore,
+Tauri's renames, Sparkle's helper, where Sparkle reads the requirement,
+Sparkle's prompt, and one line number in Firefox's updater); they touch
+no decision and are corrected when the design cites them.
 
 **Stated limits, added.**
 
@@ -937,6 +1105,713 @@ against the readers' hold; the sealed time's unknown terms. Described
 and NOT planned for 0.1.0: what macOS grants a bundle of another
 signer left at Garim's path (it needs such a bundle planted on the
 development Mac).
+
+### Amendment, 2026-12-14: what "it holds the running architecture" means, and how the unpacked bundle is read
+
+Entered by the coordinator from the UI lane's closed design of the
+checks on an unpacked bundle (slice G3, #733) and the macOS lane's
+change of the release checker (#730); wording to be reviewed by the
+maintainer.
+
+- **The architecture.** Section 7's "it holds the running architecture"
+  means: the bundle's main executable is a THIN Mach-O file for the
+  architecture this process was built for. A universal file is refused,
+  also one that holds exactly one slice: for a universal file the
+  kernel picks the best-graded slice of the family, not a named one, so
+  "holds a slice for this architecture" would not say which code runs.
+  The check reads the file's first bytes itself (the 64-bit
+  little-endian magic, the processor type, the file type "executable")
+  and also requires what the kernel requires of a main executable:
+  dynamic linking and position independence. It runs no `lipo`: on a
+  Mac without the developer tools that name is a stub that raises the
+  system's install dialog.
+- **The release side holds the same rule.** `check-bundle.sh`'s rule
+  `arch` refuses every Mach-O file that is not thin (#730), so that a
+  release the installed Garim would refuse does not pass the checker.
+- **The property list.** The keys the checks need from the bundle's
+  property list (its version and minimum system version among them)
+  are read by `/usr/bin/plutil` in the form the release scripts
+  already use (`-extract <key> xml1 -o -`, a five-line answer whose
+  shape is checked), because none of the crates this ADR names reads a
+  property list safely and a new dependency is not taken for a few keys.
+  A tool is run on a bundle whose signature and notarisation were
+  already checked (section 3 (b)), with a fixed path and fixed
+  arguments.
+- **One entry.** `platform::check_update_bundle_at(app, &UpdateExpected)`
+  is what the later slices call; nothing calls it yet.
+- **Where the bundle is unpacked.** The directory is `new/` under the
+  update's work directory (the amendment of 2026-12-12 says where that
+  is).
+
+New rehearsal rows: `plutil -extract … xml1` gives the same five-line
+answer on macOS 14 (not verified there); no tool the
+install path runs raises the developer-tools dialog on a Mac without
+them; `ditto` refuses or strips an archive entry whose path climbs out
+with `..`. The two macOS 14 rows need a machine that runs it; whether
+one exists is asked of the maintainer.
+
+### Amendment, 2026-12-14 (second): after a put-back; two stated limits; one rehearsal row
+
+Entered by the coordinator as this ADR's owner, on questions from the
+UI lane's design of the swap (slice G4); the coordinator's own, wording
+to be reviewed by the maintainer.
+
+- **"Not trying again in that run" (R3) means nothing more is installed
+  in that run.** After a put-back (the second rename failed and the old
+  bundle was renamed back, or the check in place refused the new bundle
+  and it was moved out) the process installs nothing more until it is
+  started again: no later release found in the same run and no pressed
+  install; About says that the next start tries again. Why: a process
+  that has just seen its own swap fail, or a bundle change between two
+  checks, stops installing; and it is the smaller mechanism (what could
+  not be tidied in the update directory needs no report, since the next
+  start's sweep clears `new/`, `old/` and `refused/`).
+  This DEPARTS from the four updaters read, none of which records "do
+  not try again" (read at source by the UI lane; where a copy's commit
+  could not be confirmed it is said): Sparkle drops the resumable
+  update and schedules its next check as usual
+  (`Sparkle/SPUCoreBasedUpdateDriver.m` l.243-247, l.353, l.388 and
+  `SPUInstallerDriver.m:148` at ab7d71291238; `SPUUpdater.m:872,
+  888-889`, commit of the copy not confirmed; `Autoupdate/AppInstaller.m`
+  not read); Squirrel.Mac goes back to idle and its check loop goes on
+  (`Squirrel/SQRLUpdater.m` l.396-399, l.409-413, l.454-456, l.534-539
+  at 4ad097499fab; its replacement runs after the app has quit, so it
+  cannot fail in the same run); Tauri's plugin keeps no failure state
+  and leaves a retry to the host app (`plugins/updater/src/updater.rs`
+  l.921-925, l.933-941, commit of the copy not confirmed); Chromium's
+  `keystone_install.sh` has failure exit codes and one unused code "try
+  installation again later" (l.31-54, revision of the copy unknown).
+  Garim follows none of them here, for the reason above.
+- **A stated limit: a stop between the refusal in place and the
+  moving out.** If the process is killed or the power fails after the
+  check in place has refused the new bundle and before that bundle is
+  moved out, the refused bundle stays at `/Applications/Garim.app` and
+  the old one in `old/`. If the refused bundle can start (a refusal for
+  a file with more than one link, or for a version that is not the
+  release's, leaves a validly signed Garim), it runs, and its sweep at
+  start-up deletes the parked old bundle. It needs a bundle that passed
+  every check before the swap and is refused in place, and a stop
+  within that moment; where a program did the changing it is the limit
+  about a program running as the user, stated above. No marker is added
+  for it.
+- **A stated limit: refused in place and not movable.** If the bundle
+  is refused in place and cannot be moved out (the update directory
+  became unwritable between two steps, or `refused/` could not be made),
+  the outcome is R4's "no app in place" with the refused bundle still
+  at the path and the good one in `old/`: the old process shows its
+  window and exits. If the user then starts what is at the path and it
+  starts, its sweep deletes the parked old bundle. No mechanism is added.
+- **A rehearsal row:** the check in place, run by the old process on
+  its own former path after the swap, passes a good bundle and refuses
+  a changed one. None of the four updaters checks after its swap, and
+  nothing read says whether the system's signature check answers from
+  the files now at the path or from the running program. What is at
+  stake: the process holds only the team; an answer from the old
+  running bundle (the same team, valid) would be a FALSE PASS of the
+  signature step. Until the row is measured, the swap's design says
+  that it assumes the files at the path are read, and its tests cannot
+  prove that part.
+
+### Amendment, 2026-12-14 (third): the install's sequence
+
+Entered by the coordinator as this ADR's owner, on questions from the UI
+lane's design of the sequence (slice G6); the coordinator's own, wording
+to be reviewed by the maintainer. Sources were read raw by the UI lane at
+the revisions given (its record: the lane's precedents note of
+2026-12-14; where a file was not read it says so).
+
+- **The point of no return** is the hand-over of the swap job to its
+  worker, moments before the first rename; R2's "before the first
+  rename" is read so, because the machine that takes inputs cannot see
+  the rename itself. A reader of Garim Camera, or any other demand, that
+  arrives between the hand-over and the rename is not served until the
+  swap's outcome (that reader gets the driver's own frame for the
+  moment, as it does from the first rename on). Only Sparkle names such
+  a point, and puts it earlier, before any file is moved
+  (`Autoupdate/AppInstaller.m:527`, `_willCompleteInstallation = YES` at
+  the start of `startInstallation`, tag 2.6.4; before it a dropped
+  connection ends the install, after it the drop is ignored); Squirrel.Mac
+  makes the whole install one transaction (`SQRLInstaller.m:401, 420`,
+  commit 4ad0974) and Firefox keeps persisted states and retries from
+  "pending" (`UpdateService.sys.mjs:133-143`): they disagree.
+- **"Read again immediately before the first rename" (R2)** means: a
+  known zero of the reader count that is at most 11 seconds old at the
+  hand-over of the swap (the watch's published bound of 10 s plus the
+  last look's slack of 1 s), whatever the spacing of the passes; the
+  stamp is the keeper's clock taken before the turn asks the source. A
+  reader that began inside that bound can be missed, and then meets the
+  driver's own frame during the swap: the limit this ADR already states
+  from the first rename on, moved earlier by the bound.
+- **A quit after the point of no return.** The swap is finished first.
+  After a put-back or "nothing moved" the quit is then carried out; after
+  a good swap the lock is released and the process exits WITHOUT
+  launching the new Garim (the user asked it to stop; the new bundle
+  starts at the next start, which is a plain start: section 7's hold of
+  readers and its windowless restart do not run for it). From the start
+  of an install until its end the tray's Quit, and any quit Garim itself
+  decides, is an input to the machine in an ordinary pass and does not
+  close the window's viewport: a requirement on the slice that wires the
+  sequence, with a test. The exit path waits for the swap's outcome and
+  for nothing else, with no bound of its own; nothing is shown meanwhile.
+- **A quit the toolkit cannot defer.** winit implements no
+  `applicationShouldTerminate:` (0.30.13,
+  `src/platform_impl/apple/appkit/app_state.rs:63-73, 166-171`), so a
+  Cmd-Q, a system quit and a logout reach Garim only when its loop is
+  already exiting. The exit path then still waits for the swap; a logout
+  or shutdown that does not wait that long is the kill row. How long the
+  system waits is not in Apple's documentation that was read (TN2083:
+  loginwindow sends each GUI process a quit Apple event and halts the
+  logout if one refuses; the AppKit pages for `applicationShouldTerminate:`,
+  `terminate(_:)` and sudden termination: no number of seconds).
+- **After a failure that is not a refusal** (the hash cannot be taken
+  again; an unpack error; the swap's "nothing moved"; a job that could not
+  be started) that version is not tried again in that run, as after a
+  refusal; after a postponement it may be. This departs from the four
+  updaters of the second amendment, none of which keeps such a state, for
+  that amendment's reason; the next start tries again.
+- **A swap that panicked** leaves the disk in a state the process cannot
+  describe: it is read as "what is at the path is unknown", the lock is
+  released and the last window is shown. That window must not state as
+  fact that no Garim is installed: it says that the update was
+  interrupted, that Garim may or may not be in place, and what to do if
+  it does not start. It can so ask a user to install again while the old
+  Garim is in place (a panic before the first rename); the alternative
+  is a sealed Garim that never exits. R4 gains this case beside the
+  failed undo.
+- **The last window and a quit.** With no app in place the last window
+  is shown whatever quit was asked through Garim (a tray Quit during the
+  swap gives way to it). When the loop is already exiting (Cmd-Q, a
+  system quit, a logout) no window can be drawn and the process ends
+  without it, with nothing at `/Applications/Garim.app`: a stated limit
+  beside the kill row.
+- **A lock that cannot be released after a good swap.** Nothing is
+  launched and the process exits, the new bundle in place; the user's
+  next start is the new version. The lock's own contract asks this (a
+  caller that gets an error must not start a successor) and the restart
+  obeys it. It departs from the projects read, which cannot see a failed
+  release and rely on the system dropping the lock at exit and on a
+  successor that waits or takes over: Firefox's `releaseUpdateMutex`
+  "returns nothing and checks nothing" and its profile lock's `Unlock`
+  always returns success (`UpdateService.sys.mjs` l.573-580;
+  `nsProfileLock.cpp:531-567`); Chromium only logs and Tauri's
+  single-instance plugin discards the error (the UI lane's note, Q7; one
+  Chromium file and one Firefox file were not found and not read);
+  Sparkle and Squirrel have no such lock. A release that failed has shown
+  the lock's file to be in a state the code does not understand; starting
+  a process on the hope that an exit mends it is not taken. Cost: one
+  start by the user on an event that should not occur.
+
+New rehearsal rows: how long macOS waits for Garim at a logout and at a
+shutdown before it kills it, and whether a process may block in its exit
+handler on the main thread for the length of a swap.
+
+### Amendment, 2026-12-14 (fourth): which start sweeps the update directory
+
+Entered by the coordinator as this ADR's owner, on a question from the
+UI lane's design of the sweep (slice G7); wording to be reviewed by the
+maintainer.
+
+R7 ("deleted by the next Garim that holds the lock and runs from
+`/Applications/Garim.app`, at its start") and the sentence "every start
+sweeps the directory" are narrowed: the sweep runs in a start that
+opens the window, and in the start with no window when that one is
+built; the start caused by a camera's use does NOT sweep. That start
+takes the lock and drops it on the next line and exists to end at once:
+a sweep on a thread would be cut off a moment later, and a sweep in line
+would hold that start up with the lock held. Garim's own start already
+keeps its check of itself out of that start for the same reason.
+Outside Garim the precedent is partial and Firefox's alone: one function
+(`nsAppRunner.cpp`, `ShouldNotProcessUpdates`) skips update processing
+in a background-task start when another instance runs, and on
+`--first-startup` leaves a stale update to the update service: kinds of
+start that leave update work to a later ordinary run; it is about
+applying an update, not about clean-up, and its first rule does not
+cover a start that holds the lock. No second, independent precedent is
+claimed; the other files read by the UI lane (Chromium's
+`setup_main.cc`, Sparkle's `SPUBasicUpdateDriver.m` and `SUHost.m`,
+Squirrel's `SQRLUpdater.m` and `SQRLInstaller.m`) show no clean-up kept
+out of a kind of start, and no wider search was run. Cost: left-overs
+wait for the next start that opens the window; the swap refuses to
+install over them.
+
+Required of later slices: the start with no window calls the same
+entry; no download or install begins before a start's sweep has ended;
+a download is stopped before a restart releases the lock. The sweep
+never lists or touches the update directory's siblings (another
+directory of Garim's, the CoreML cache of ADR-0028, lies beside it).
+
+### Amendment, 2026-12-15: no pressed install without a switched-on camera extension; one line in About
+
+Entered by the coordinator as this ADR's owner, on two questions from
+the UI lane's design of what About shows of an install (slice G8);
+self-approved under the maintainer's delegation of 2026-12-02 and
+reported to them; wording to be reviewed by the maintainer.
+
+1. **Section 7, the camera extension (the paragraph "An update whose
+   camera extension would need the user's approval").** Its last clause
+   said that without a switched-on extension About "waits for a press".
+   It does not: a press installs under the same conditions as an
+   unattended install in this respect. While no switched-on camera
+   extension of Garim's own exists, About offers no install button; it
+   says that a newer version exists and that it can be installed once
+   Garim Camera is switched on (`about-install-camera-off`). Why: the
+   reason of that paragraph holds for a press as well. An install that
+   replaces the app while its extension is not switched on leaves the
+   new extension waiting for the user's approval in System Settings, at
+   a moment the user did not choose and from a start that shows only a
+   window; the set-up screen already leads the user through that
+   approval, and after it the update installs as any other. This makes
+   the pressed install stricter, never looser. The switch off
+   (section 10) changes nothing here: a press offers the install only
+   when the extension is switched on.
+2. **Section 8, what About shows.** "About shows this run's last check,
+   its result and the version found" stays, and an install's states
+   (offered, downloading, ready, installing, failed, not possible on
+   this copy) are shown in the SAME one line under the version, not in
+   a second one: the first state that applies is shown, an install's
+   state before the check's result. One line has one announcement for
+   assistive technology and cannot contradict itself (a second line
+   could say "up to date" beside "installing"). The exact order and
+   texts are `docs/ui-spec.md` 7.1's.
+
+### Amendment, 2026-12-16: an update that leaves the extension alone; the blind chain's last frame
+
+Entered by the coordinator as this ADR's owner; self-approved under the
+maintainer's delegation of 2026-12-02 where it is the coordinator's own,
+and on the maintainer's word where one is quoted; wording to be reviewed
+by the maintainer.
+
+1. **R5 and the extension's own version.** An update start replaces the
+   camera extension only when the extension's version differs from the
+   installed one's (ADR-0019's and ADR-0012's amendments of this day).
+   Between releases it only rises; the updater installs only newer
+   versions, so an older extension comes back only when a user puts an
+   older Garim in by hand, and only if that Garim's extension version
+   differs. When the version does not differ the start is EXPECTED not
+   to be blind and not to restart: measured once, for a manual start of
+   a newer host over a kept extension, on one Mac (2026-12-16: the
+   camera found at the first look, no restart). That an automatic update
+   start behaves the same, and that an open reader keeps its picture
+   across such an update, are owed by rehearsal rows.
+2. **An update that changes the extension is installed unattended like
+   any other.** Asked whether such an update should install only on a
+   press, the maintainer answered "자동업데이트가 낫지 않을까"
+   (2026-12-16), read by the coordinator as: decision B stands whole.
+3. **R5's last frame.** When an update start did replace the extension
+   and the restarted Garim still does not list the camera, it shows its
+   window as R5 says, and the frame it shows is the last set-up screen
+   as ADR-0012's amendment of this day changes it (switch Garim Camera
+   off and on; quit and open Garim; restart the Mac), not the earlier
+   "open Garim again". This is one of two cases in which an unattended
+   update ends with a window the user did not ask for (the other: R4's
+   failed undo); without it a user would learn that the camera is gone
+   inside a call. The fault behind it (macOS not starting a replaced
+   camera extension) is a stated limit of the automatic update; a
+   release that changes the extension says so in its notes, with the
+   cures in their order and the last resort.
+
+### Amendment, 2026-12-16 (second): the disk image and the update file are signed and notarised in the tag's run
+
+Entered by the coordinator as this ADR's owner, on the maintainer's word
+where one is quoted; wording to be reviewed by the maintainer.
+
+Section 4 fixed who signs the MANIFEST. This fixes who signs the
+application. Until now the signed, notarised image and the update file
+were made on the maintainer's Mac and attached by hand, so a release
+needed that Mac. Asked whether it must, the maintainer chose signing in
+GitHub's CI with secrets and no approval per run (2026-12-15: "나로 해").
+
+1. **How.** The release workflow builds an unsigned bundle in one job
+   and signs it in another that builds nothing: the bundle's archive is
+   handed over with its SHA-256, compared before any secret is in a
+   step's environment and again by the release script before it looks
+   for the identity. The signing job runs for a `v*` tag only, in a
+   second environment, `developer-id` (tag rule `v*`, administrator
+   bypass off, no required reviewer), with a read-only token, a
+   temporary keychain and seven secrets (the Developer ID identity and
+   its export password, the two provisioning profiles, an App Store
+   Connect API key with its identifiers). A third job, which holds a
+   write token and no environment, attaches the four files to the draft.
+   No job holds both an environment and a write token; convention tests
+   pin every step of the three jobs verbatim.
+2. **What this changes, said plainly.** A GitHub log-in with admin
+   rights on the repository is now enough to produce a signed, notarised
+   Garim; before, the Mac's keychain was needed as well. What stands
+   between: who may create `v*` tags (repository admins, by the tag
+   ruleset) and the environment's tag rule. The sessions that work on
+   this repository use the maintainer's `gh` log-in; they create a tag
+   only on the maintainer's word, which is a rule, not a barrier.
+3. **An exposure the maintainer accepted (2026-12-15: "괜찮아").** The
+   archives travel between jobs as workflow artifacts kept for one day;
+   the repository is public, so for that day anyone signed in to GitHub
+   can download the signed, notarised image from the run's page, before
+   the maintainer has looked at it and whether or not the draft is
+   published. "A draft only the maintainer sees" no longer describes a
+   tag's run exactly. Removing the artifacts in the attaching job would
+   need a second write permission there, and signing and attaching in
+   one job would put the environment and a write token together; both
+   were rejected.
+4. **Considered.** *Signing stays on the Mac:* a release needs that
+   Mac. *A required reviewer on the environment:* the maintainer chose
+   no approval per run. *An Apple ID with an app-specific password for
+   the notary service:* an API key is narrower and can be revoked alone.
+   *A self-hosted runner on the Mac:* not allowed here. Precedents, read
+   at the projects' own workflow files: the keychain's mechanics are
+   GitHub's own guide ("Installing an Apple certificate on macOS
+   runners"); for the notary credential Ghostty uses an API key and OBS
+   and WezTerm an Apple ID with an app-specific password (they disagree;
+   Garim takes the key); OBS, Ghostty and WezTerm keep their secrets as
+   plain repository secrets and none uses an environment, of which
+   GitHub says that any user with write access can read them through a
+   workflow: Garim departs from them with an environment limited to
+   `v*` tags and a signing job that builds nothing.
+5. **Not verified until the first tag's run that uses it** (the next
+   rehearsal): that the seven values are right and the notary key's role
+   is enough; whether the hosted image holds Apple's Developer ID
+   intermediate certificate (the job fetches it from Apple and compares
+   a pinned SHA-256 if not); whether an archive downloaded inside a job
+   carries a quarantine attribute; what a hosted runner's environment
+   sets that the release script refuses. The one-run form on the
+   maintainer's Mac stays as the fallback.
+
+### Amendment, 2026-12-17: what an unattended update start shows, the third word of the marker, and the readers' hold
+
+Entered by the coordinator as this ADR's owner; self-approved under the
+maintainer's delegation of 2026-12-02; wording to be reviewed by the
+maintainer. Built by slice G9c1; nothing sets an update word before the
+slice that installs, and until the start with no window exists (G9c2)
+every product start opens its window shown, so the rule's new input is
+exercised by tests only. The hold of item 4 is the one part that is live
+for a forged word.
+
+1. **A third word in the one variable.** The restart of an unattended
+   update start that never showed its window hands on `back-silent`.
+   That process is a successor (it never restarts) and has no window.
+   A forged `back-silent` gives a Garim that never restarts and (from
+   G9c2) sits in the tray, reachable by the tray, a second start or the
+   system's reopen.
+2. **When Garim has something to tell the user, the window is shown.**
+   An unattended update start, and the process restarted after it, have
+   no window until the restart rule ends in ask, give up, failed or
+   still missing: then the window is shown on that screen. It is also
+   shown when the camera's set-up needs the user: its screens for
+   approval, a restart of the Mac, or a failure (the screens "refused
+   by a policy", "Garim is not in Applications" and "the extension's
+   state cannot be read" among them). A launch that failed
+   shows it too. In every other case Garim stays in the tray. A window
+   Garim shows by this rule does not take the focus. Stated limit: a
+   set-up screen exists only while Garim Camera is not listed; while the
+   old device is still listed and an approval waits, there is no screen,
+   Garim shows nothing and runs on the old device, as ADR-0012's limit
+   says for a start with a window; the window is shown when the old
+   device goes and the step appears. The state "not requested" shows no
+   window: an unattended install happens only where a switched-on
+   extension exists (section 7), so it is not expected after one.
+3. **Once this process's window has been shown** (by item 2, or because
+   the user opened it: the tray, a second start, the system's reopen),
+   the start is an ordinary one: all of ADR-0012's guards apply and its
+   restart hands on `front` or `back`. For an unattended update start
+   whose window has never been shown, the restart rule does not ask that
+   the window be shown; every other condition of ADR-0012 stands (the
+   frontmost guard and the unsaved-settings guard included). Precedent
+   for keeping the frontmost guard: ADR-0012's own (a restart must not
+   take the screen from what the user is doing).
+4. **The readers' hold has three ends and its own clock.** An update
+   start (pressed or unattended) holds only the START of readers, from
+   its first pass, until the first of: the driver says the listed camera
+   is the one that stays (`listed_stays`, ADR-0012); a restart attempt
+   was made; its bound. It stops only readers' starts: a loop the
+   window starts (the window shown) runs during the hold as always, so
+   until the start with no window exists the hold bites only once the
+   user hides the window. Once ended, the hold does not return in that
+   process, though the driver's fact may turn false again. There is no
+   hold where there is no camera extension. Everything else waits for
+   the bound, the cases with no camera found included: with no Garim
+   Camera device a reader has nothing to open, and a set-up that needs
+   the user shows its window by item 2 whatever the hold does. Who
+   reaches the bound: a driver whose facts never settle; an approval
+   waiting behind the old device; a request that failed or was given up
+   beside the old device; an "after a restart of the Mac" answer; a
+   blind start whose restart rule asks without an attempt (the ordinary
+   block then still holds readers; a give-up counts as a failed attempt
+   and so ends the hold, as in an ordinary start); a run in which a
+   lagging read made the driver's fact false for good (the safe
+   direction). At the bound one log line with no field is written.
+5. **The bound is built from parts,** not chosen: the launch step's
+   limit (11 s on macOS), an allowance of 2 s from the driver's "may
+   open" to the reader watch's first look in a start with no window,
+   the value `garim-vcam` exports for "from the first look to the
+   latest ordinary verdict" (35 s on macOS; ADR-0012), and a margin of a
+   quarter of that sum (for a read asked from outside the driver's
+   schedule that is still in flight, and for what the driver's test
+   cannot prove about a late queue): 60 s on macOS. Tests tie the
+   constant to its parts. An ordinary update start ends its hold long
+   before: at about the second listed look after the read, or at the
+   restart's decision. A forged update word therefore costs one start
+   that holds readers for at most the bound and restarts at most once.
+6. **Not measured.** How long the driver's fact takes to turn true on an
+   ordinary start, and how long the old device stays listed after the
+   read in a process that saw it, are by the code and not measured; they
+   are rows of the first rehearsal that runs this hold on a release
+   host. Whether one look after the read could suffice in place of two
+   is held until then (ADR-0012's fact is built on two).
+7. **The start with no window (added with slice G9c2).** From that
+   slice a start whose marker says it follows an unattended update, or
+   is that start's successor, opens no window on macOS, where the
+   menu-bar item is there to reach Garim by: the window is made clear
+   and hidden where it is created, with its animation off, and is shown
+   only by item 2 or when the user opens it (item 3). Elsewhere, or
+   with no tray, the window opens as in any start, with one log line
+   (a silent word is produced on macOS only; a forged one elsewhere
+   gives an ordinary window). So the preface's "every product start opens
+   its window shown" holds only until that slice. Measured on the
+   development Mac on 2026-12-17: twelve recorded starts with no pixel
+   of Garim's on screen, the front never taken; they were starts of a
+   scratch build held one or two seconds before its window was made,
+   not installed and not following a real update; the screen capture
+   was not shown to see a Garim window standing for less than about
+   0.3 s, and the window list, which caught opaque windows of about
+   70 ms, cannot see a clear one: so no instrument used can show that
+   nothing of the clear window is on screen for an instant; and
+   whether hiding alone, without making the window clear, would do was
+   not measured. A person's look at the real screen is therefore a gate
+   before the release that first carries an unattended update
+   (`docs/release.md`).
+
+### Amendment, 2026-12-17 (second): the pressed download
+
+Entered by the coordinator for slice G9b2 (the UI lane's closed design);
+the rule sentences that follow from it are entered in the same change
+and shown to the maintainer before the integration branch merges to
+main.
+
+- **What is fetched, and when.** Until the unattended slice nothing is
+  fetched by itself: a press of 지금 설치 is the only cause (a press on
+  a file that is ready begins the install with the slice that installs;
+  before it, it does nothing). One attempt
+  per press; no retry by itself. The numbers: 20 minutes in all for one
+  download; 60 seconds for one read that stalls (the client's per-read
+  timeout: it does not cover the name lookup and the TCP connection,
+  which only the 20 minutes bound).
+- **When a download is stopped.** Before a restart releases the
+  one-instance lock (the fourth amendment of 2026-12-14), and also at
+  quit. After the stop it creates, renames and removes nothing more; its
+  thread and connection can live until its next read returns or the
+  process ends.
+- **A refusal is by file.** A fetched file that is refused is refused
+  as that file (version, name, size, SHA-256), and that file is not
+  fetched again in the run; the same version signed again is another
+  file and is offered afresh. Only a file whose length or SHA-256 is
+  not the signed one is refused (and a caller's error). Every other
+  failure (no connection, TLS, the deadline or the 60 second bound, a
+  status, a redirect, a short body, the file system, a failed thread)
+  bars nothing: the button may be pressed again, any number of times,
+  and nothing is retried by itself.
+- **While the camera extension's state is unknown** the Version screen
+  shows nothing that offers or promises an install: no offer, no
+  "ready", no camera-off line. This departs from the two-valued reading
+  of the amendment of 2026-12-15, item 1, so that no line stands on a
+  fact that was not read. The Version screen asks for a new read at
+  once and then at most every 5 seconds, while the window is not hidden
+  to the tray and the extension's answer decides what the screen shows
+  (a file is ready, or no lasting reason stands, no download runs and
+  nothing bars the offer for the run: a file refused in this run, a
+  sweep at this start that did not end clean, a download that was
+  stopped); otherwise nothing is asked.
+  A window that is minimised, covered or on another Space counts as not
+  hidden to the tray: a stated cost.
+
+### Amendment, 2026-12-17 (third): the pressed install: readings and decisions
+
+The coordinator's own readings of this ADR for slice G9d (the UI lane's
+closed plan), dated here so that the sections they read stay as they
+were written. Nothing installs by itself until the unattended slice: a
+pressed install only.
+
+- **The where-froms sentence** of correction 6 ("what the update file
+  holds") speaks of the release side's checker
+  (`platform/macos/scripts/check-bundle.sh`). The install's own check
+  owes no refusal for where-froms.
+- **The own-version refusal** of the first R6 went with R6's
+  replacement: the check in place verifies the signature and the
+  version, and the launch is by path after it.
+- **How a failed install is told.** A refused bundle of any kind (its
+  place, unreadable, signature, team, version, minimum system,
+  architecture), and a zip that no longer has its signed hash when it
+  is hashed again: "by hand" (the releases row), and that file is not
+  fetched again in the run. Every other failure (a put-back, nothing
+  moved, an unpack error, the worker, the discard): "again after a
+  restart", with no releases row; for a pressed install the line
+  `about-install-failed-again` (the `-automatic` line belongs to the
+  unattended slice). A postponement: back to ready. After anything
+  that spends the run (a put-back and four rarer cases) nothing more
+  is installed or offered in that run, also when a later check finds a
+  newer version. "About says that the next start tries again" (the
+  second amendment of 2026-12-14) is read so until the unattended
+  slice.
+- **What ends a pressed install before its hand-over** (the
+  coordinator's decision of 2026-12-17): every change of screen and
+  every opening ends it and is served: Back and Escape from the Version
+  screen, a bar button, the tray's Open, Settings and Help, every
+  "opened again" notice. Hiding the window to the tray does not. A
+  reader of Garim Camera is seen as the reader count, not as a start
+  (reader starts are blocked while the install is sealed); a wake and
+  a quit end it too. Back and Escape and the tray's Help go beyond the
+  four acts R2 names; they are read as "the user's opening of the
+  window" in its sense. While a press is pending or the install is
+  sealed, the Version screen says that leaving it stops the
+  installation. After the hand-over nothing ends it.
+- **One press fetches and then installs, while the user is on the
+  screen** (the coordinator's decision of 2026-12-17, on the UI lane's
+  amendment of its plan). The ten points say that a press "downloads,
+  verifies and installs as a pressed install, with no third press when
+  the conditions hold". That is read so: a pressed download that ends
+  "ready" goes on to install by itself only if, in the pass that reads
+  its end, the window is visible, has the keyboard focus and shows the
+  Version screen, and no wake (or jump of the clock) was seen since the
+  press and no restart is launching; and this going-on is dropped if
+  the window is hidden or loses the focus before the install begins;
+  a report of visibility or focus that is not yet known counts as "no"
+  in both. Otherwise, and when a condition of the install does not hold (a
+  reader counted, the extension not known to be on), the file rests at
+  ready with its button, and a press installs it. From the moment the
+  install is sealed it is a pressed install like any other: leaving the
+  Version screen or opening the window ends it; hiding the window or
+  turning to another application does not. Precedents (read at source
+  by the UI lane, 2026-12-17; they disagree, and none does this): the
+  two that have a window ask again when a user-started download ends
+  and wait for the press: Sparkle's status window ("Ready to Install",
+  the button "Install and Relaunch"; `SPUStandardUserDriver.m`) and
+  Firefox's About dialog ("Restart to update";
+  `aboutDialog-appUpdater.js:285-302`). Squirrel.Mac and
+  electron-updater have no window and install after the app has quit;
+  Tauri's `download_and_install` runs to the end with no question. No
+  project read uses the state of a window in place of a press: Garim
+  does so only for the instant described, and otherwise does what
+  Sparkle and Firefox do. Stated limits: the rule knows that the window
+  is in use, not that a person is at the Mac; a locked session is not
+  known on macOS; after the seal, turning to another application stops
+  nothing and the new version's window comes up in front.
+- **The launch wait's starting value** is the restart's own launch
+  deadline, 5 seconds, until the rehearsal row that R6 names (the
+  measured first launch of a new notarised bundle) decides it.
+
+### Amendment, 2026-12-18: the pressed install as built (slice G9d, #837)
+
+What the second and third amendments of 2026-12-17 decided is built on
+the integration branch. Recorded here as built, with what the reviews
+found:
+
+- **One press.** A press of 지금 설치 fetches and then installs while,
+  at the download's end, the window is visible, focused and on the
+  Version screen and no wake came since the press; otherwise the file
+  rests at Ready and a further press installs it. From the seal on, an
+  install that followed a download is a pressed install like any other.
+- **A fresh read.** The install begins only on a read of the extension's
+  state submitted after the press and answered (`refresh()`'s ticket,
+  #832; within 11 s, the driver's `FRESH_READ_WITHIN`). Three stricter
+  readings stand: nothing begins while the latest read is `Failed`;
+  "nothing read" beside an extension shown on begins nothing; a
+  quitting window close while sealed is a quit first. It waits once for
+  a set-up request to end and once for a loop to end, each bounded: at
+  most 38 s of "installing" before it begins.
+- **What it runs and writes.** Three spawned tools with an empty
+  environment (`/usr/bin/ditto`, `/usr/bin/xattr`, `/usr/bin/plutil`);
+  the signature check is made inside the process. `new/`, `old/` and
+  `refused/` under the update directory, two renames; when the second
+  rename fails the old bundle is renamed back; when the new bundle in
+  place fails its check it is moved to `refused/` and the old one
+  renamed back (`refused/` is removed after a working undo). No input
+  acts from the moment the swap begins.
+- **Limits, stated.** (1) When the swap failed and the old bundle could
+  not be put back, or Garim cannot tell what is at the installed path
+  (the swap's worker ended without an answer, or the undo could not
+  read the path), a last window stands with no time limit: reader
+  starts stay blocked and the tray is gone until the user closes it; a
+  logout or a system Quit that arrives as a close request there is
+  cancelled like any close, so it waits for the user. An app that opens
+  Garim Camera meanwhile gets the extension's "not running" frame.
+  (2) A test-only hook (`told_unseal`) is compiled into the product, as
+  two earlier ones are: the repository's source scan refuses
+  `#[cfg(test)]` on a field; nothing in product code sets it.
+- **Reviews.** The design: five red teams. The implementation: one
+  blocker (a pending press after an earlier failed attempt showed the
+  earlier version as "installing" for up to 38 s: a leftover record),
+  fixed and read again; a mutation round of 48 faults (40 caught, one
+  after a helper was strengthened, six given new tests, one not
+  observable). CI found five tests that read the driver's bound from
+  the host, which is zero off macOS; the bound became a value of the
+  install's seam and the zero case is pinned on every system. The
+  privacy reviewer: no blocker.
+
+### Amendment, 2026-12-19: the unattended update (slice G9e): what was left open, decided
+
+The maintainer on 2026-12-19: the automatic download starts at once
+after a check that found a newer version, except where it could not be
+installed; the button 지금 설치 stays at Ready with the setting on;
+nothing is told ("셋다 추천대로"); and, shown the rule sentences in
+plain words, "응". Decided here with the precedents read at source
+(Sparkle 2.x `47be06c3` and `ab7d71291238`; Firefox `2161b67e` and
+`c2d0c09e1578`, `toolkit/mozapps/update/UpdateService.sys.mjs`;
+electron-updater 6.8.9 `bed3a9c4`; Zed `cb38974d`; VS Code `b03a339a`;
+Tailscale `7e37d321`):
+
+1. **When the download starts and when it is withheld.** Sparkle and
+   electron-updater download at once after a check; Firefox does too
+   but withholds the download when the update cannot be applied
+   (`getCanApplyUpdates`). Garim follows Firefox, further: withheld
+   while any lasting condition of an install fails, since Garim never
+   asks for a password.
+2. **A failed automatic download.** Sparkle, electron-updater and Zed
+   do not retry; the next scheduled check is the retry. Firefox alone
+   retries socket errors and turns to the user after two failed
+   attempts. Garim: never repeated by itself; the next check that finds
+   the version is the next attempt; the button 지금 설치 stays beside
+   the line (the coordinator, 2026-12-19, by the maintainer's reason for
+   the button at Ready).
+3. **The extension's state without a press.** No other updater has such
+   a gate; the general question (is a gate outside the process read
+   fresh at the moment of a silent install, and what if no answer
+   comes) is answered alike by Firefox (its no-window timer reads the
+   update's state, write access and the windows afresh; a failed gate
+   means no restart), Sparkle's installer (gives up after 8 s without
+   an answer) and VS Code (a blocker that does not answer in 10 s
+   counts as blocking). Garim: one fresh read asked when the five
+   minutes are full; no answer within its bound begins nothing.
+4. **A set-up request alive or a loop ending at that moment.** VS Code's
+   unattended restart does not wait inside an attempt; it looks again
+   after a minute. Firefox's timer (`RestartOnLastWindowClosed`, prefs
+   `app.update.noWindowAutoRestart.enabled` and `.delayMs` 300000,
+   macOS only) is cancelled by a window opening and starts from zero.
+   Garim: no waiting phases on the unattended path; a condition that
+   does not hold starts the five minutes anew.
+5. **After a postponement.** Firefox, VS Code and Tailscale try again in
+   the same run with no cap. Garim: again after the next full five
+   minutes, no cap; a FAILURE, unlike a postponement, is not repeated
+   in the run (VS Code remembers a failed version likewise).
+6. **A newer version found while an older one rests ready.** Sparkle
+   and electron-updater discard the ready one; VS Code keeps it until
+   the newer is verified; Firefox, for a complete update, fetches
+   nothing more until the ready one is installed. Garim follows
+   Firefox's rule for a complete update, the only kind it has.
+
+Also decided in the design: Garim's own restart is held while an
+install is in hand (without it the restart could fire in the pass a
+sealed install is ended, with its worker still writing). Stated limits:
+a locked screen does not hold an unattended install back; metered
+networks are not detected; after an install that failed with the
+"start Garim again" answer a Garim left running stays on its version
+until it is started again, also when a newer one appears (the line
+shown promises a restart, and Garim does what it says; after a wrong
+file, or a refused bundle whose unpacked copy was cleared away, only
+that version is barred and a newer one is fetched and installed in the
+same run); while the restart is held for a worker that never answers,
+nothing is shown and no loop starts until Garim is quit: a bound on
+the install's worker jobs is a follow-up. A gate before the release
+that first carries this: a person's look at the real screen
+(`docs/release.md`), and inside the slice a measurement that a hidden
+Garim's passes stay under five seconds apart on a Mac with default
+energy settings.
 
 ## Pros and Cons of the Options
 
@@ -1010,6 +1885,7 @@ decisions lean on, at these commits:
 | [Sparkle's documentation](https://github.com/sparkle-project/sparkle-project.github.io/tree/961b2683a383) | 961b2683a383 | (not recorded) | 5, 6, 7 |
 | [Squirrel/Squirrel.Mac](https://github.com/Squirrel/Squirrel.Mac/tree/4ad097499fab) | 4ad097499fab | MIT | 3 (b), 5, R1, R3, 8 |
 | [tauri-apps/plugins-workspace](https://github.com/tauri-apps/plugins-workspace/tree/dbddc283052e) | dbddc283052e | MIT/Apache-2.0 | 3 (a), 5, R1, R3, 9 |
+| [tauri-apps/tauri](https://github.com/tauri-apps/tauri/tree/96a0dd931573) | 96a0dd931573 | MIT/Apache-2.0 | R4, R6 (the amendment of 2026-12-12) |
 | [mozilla-firefox/firefox](https://github.com/mozilla-firefox/firefox/tree/c2d0c09e1578) | c2d0c09e1578 | MPL-2.0 (ideas only) | 3 (a), 6, 7, R3, R5, 8 |
 | [signalapp/Signal-Desktop](https://github.com/signalapp/Signal-Desktop/tree/9ba3cfacff19) | 9ba3cfacff19 | AGPL-3.0 (ideas only) | 3 (a), 6, 8, 9 |
 | [chromium/chromium](https://github.com/chromium/chromium/tree/7de1c8e612b0) | 7de1c8e612b0 | BSD-3-Clause | 6 |

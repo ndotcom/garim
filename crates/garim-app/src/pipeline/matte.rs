@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The background effect's matte thread and what it shares (ADR-0028): the
 //! mailbox between the inference thread and the matte thread, the store of
-//! the last four mattes the output thread composes with, and the temporal
-//! smoothing of the model's probabilities.
+//! the last four mattes the output thread composes with, and the matte made
+//! from each run's probabilities.
 //!
 //! The mailbox holds at most one waiting input, and the newest replaces it.
 //! Three input boxes rotate between the inference thread, the mailbox and
@@ -20,33 +20,91 @@
 //! Every buffer is made in a constructor; nothing here allocates after it.
 //! No buffer, weight or stamp is logged or printed.
 //!
-//! The matte thread reaches only a [`MatteLink`]: the mailbox, the store
-//! and the loop's halt flags, never the loop's shared state, so a thread
+//! The matte thread reaches only a [`MatteLink`] (the mailbox, the store
+//! and the loop's halt flags) and the loop's [`PreparedSlot`] (where a
+//! prepared multiclass segmenter waits), never the loop's shared state, so a thread
 //! left inside a hung build or run keeps no camera frame, plan or status of
 //! a stopped loop alive. Its own input box is zeroed after every step,
-//! outside the lock, so it holds no picture while it waits; its smoothing
-//! state, probabilities and working matte are zeroed on a drop, on a new
-//! capture generation and after every failure.
+//! outside the lock, so it holds no picture while it waits; its
+//! probabilities and working mattes are zeroed on a drop, on a new capture
+//! generation and after every failure.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use garim_core::{FrameStamp, Matte, Recovery, StageError};
-use garim_vision::{SEGMENT_HEIGHT, SEGMENT_INPUT_LEN, SEGMENT_LEN, SEGMENT_WIDTH};
+use garim_vision::{SEGMENT_MAX_INPUT_LEN, SEGMENT_MAX_LEN, SEGMENT_WIDTH, SegmenterKind};
 
-use super::{Halt, Segment};
+use super::switch::PreparedSlot;
+use super::{Clock, Halt, Segment};
 use crate::platform::{self, LoopThread};
 
+/// Drops a segmenter the matte thread no longer runs: a multiclass one
+/// through [`super::switch::dropped_after`], whose one line carries how
+/// long the drop took and the kind (also the drop after a counted
+/// multiclass `Restart` or `Panic`).
+fn dropped<S: Segment>(segmenter: Option<S>) {
+    match segmenter {
+        Some(multiclass) if multiclass.kind() == SegmenterKind::Multiclass => {
+            super::switch::dropped_after(Some(multiclass));
+        }
+        other => drop(other),
+    }
+}
+
+/// The two kinds, in the order of every pair of mattes here: a kind's
+/// matte is at its index in this list.
+const KINDS: [SegmenterKind; 2] = [SegmenterKind::Landscape, SegmenterKind::Multiclass];
+
+/// Whether the compositor draws a matte of `kind`'s size.
+const fn composited(kind: SegmenterKind) -> bool {
+    let sizes = garim_render::MATTE_SIZES;
+    let mut i = 0;
+    while i < sizes.len() {
+        if sizes[i].0 == kind.width() && sizes[i].1 == kind.height() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 // The compositor refuses a matte of any other size (`garim_render`'s
-// `checked`), so the model's matte size and the compositor's must be one;
+// `checked`), so each model's matte size must be one the compositor draws;
 // a mismatch is a build error, not a runtime path.
 const _: () = assert!(
-    garim_render::MATTE_WIDTH == garim_vision::SEGMENT_WIDTH
-        && garim_render::MATTE_HEIGHT == garim_vision::SEGMENT_HEIGHT,
-    "the segmenter's matte size differs from the compositor's"
+    composited(KINDS[0]) && composited(KINDS[1]),
+    "a segmenter's matte size is not one the compositor draws"
 );
+
+/// The index in a pair of mattes of `matte`'s size; `None` for a size of
+/// neither kind.
+fn size_index(matte: &Matte) -> Option<usize> {
+    KINDS
+        .iter()
+        .position(|kind| kind.width() == matte.width() && kind.height() == matte.height())
+}
+
+/// The index of `kind`'s matte in a pair.
+pub(super) fn kind_index(kind: SegmenterKind) -> usize {
+    match kind {
+        SegmenterKind::Landscape => 0,
+        SegmenterKind::Multiclass => 1,
+    }
+}
+
+/// Two empty mattes, one of each kind's size, in [`KINDS`]' order. `None`
+/// only when one cannot be made.
+pub(super) fn mattes() -> Option<[Matte; 2]> {
+    let [first, second] = KINDS;
+    Some([
+        Matte::new(first.width(), first.height())?,
+        Matte::new(second.width(), second.height())?,
+    ])
+}
 
 /// The mailbox between the inference thread, which posts inputs and reads
 /// reports, and the matte thread, which takes inputs and writes reports.
@@ -60,10 +118,10 @@ pub(super) struct Mailbox {
 }
 
 struct Mail {
-    /// The waiting input's stamp; `None`: nothing waits and `waiting_box`
-    /// is all zero.
-    waiting: Option<FrameStamp>,
-    /// `SEGMENT_INPUT_LEN` values, made in [`Mailbox::new`].
+    /// The waiting input's stamp and kind; `None`: nothing waits and
+    /// `waiting_box` is all zero.
+    waiting: Option<Posted>,
+    /// `SEGMENT_MAX_INPUT_LEN` values, made in [`Mailbox::new`].
     waiting_box: Box<[f32]>,
     /// The input the matte thread took and is building or running for.
     in_flight: Option<InFlight>,
@@ -89,11 +147,22 @@ impl Mail {
     }
 }
 
-/// The input the matte thread took: its frame and the switch count then.
+/// A posted input: its frame, and the kind it was filled for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Posted {
+    stamp: FrameStamp,
+    kind: SegmenterKind,
+}
+
+/// The input the matte thread took: its frame, the switch count then, the
+/// kind it was filled for, and whether the matte thread held no segmenter
+/// when it took it (so the step builds one).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct InFlight {
     pub(super) stamp: FrameStamp,
     pub(super) switches: u64,
+    pub(super) kind: SegmenterKind,
+    pub(super) build: bool,
 }
 
 /// What the matte thread reported since the inference thread last read.
@@ -101,22 +170,26 @@ pub(super) struct InFlight {
 pub(super) struct Report {
     /// A segmenter was built, at the input of this stamp.
     pub(super) built: Option<FrameStamp>,
-    /// Runs that answered (saturating).
-    pub(super) successes: u32,
+    /// Runs that answered (saturating), by the kind that ran
+    /// ([`kind_index`]): one unread report can hold both across a switch.
+    pub(super) successes: [u32; 2],
+    /// A multiclass input met an empty slot: no segmenter was ready.
+    pub(super) not_ready: bool,
     /// A step that failed. While it is unread no input is taken.
     pub(super) failure: Option<Failure>,
 }
 
-/// A failed step and the input it was taken for.
+/// A failed step, the input it was taken for, and that input's kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Failure {
     pub(super) kind: FailureKind,
     pub(super) stamp: FrameStamp,
+    pub(super) segmenter: SegmenterKind,
 }
 
 /// How a step failed: a run's `WaitForUser`/`WaitForDevice` is `Retry`; a
-/// build's error or panic is `Build`; a panic in the run, the smoothing or
-/// the store's `put` is `Panic`.
+/// build's error or panic is `Build`; a panic in the run, in making the
+/// matte or in the store's `put` is `Panic`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FailureKind {
     Retry,
@@ -132,14 +205,19 @@ pub(super) enum FailureKind {
 pub(super) enum Next {
     /// End the thread.
     Stop,
-    /// Drop the segmenter and zero the smoothing state.
+    /// Drop the segmenter and zero the probabilities and working mattes.
     DropAll,
-    /// A new capture generation: zero the smoothing state, keep the
-    /// segmenter.
+    /// A new capture generation: zero the probabilities and working
+    /// mattes, keep the segmenter.
     Forget,
-    /// An input is in the thread's own box; `store_count` is the store's
-    /// count read in the same section, for [`MatteStore::put`].
-    Input { stamp: FrameStamp, store_count: u64 },
+    /// An input filled for `kind` is in the thread's own box;
+    /// `store_count` is the store's count read in the same section, for
+    /// [`MatteStore::put`].
+    Input {
+        stamp: FrameStamp,
+        kind: SegmenterKind,
+        store_count: u64,
+    },
 }
 
 /// How a step taken by [`Mailbox::next`] ended.
@@ -148,6 +226,9 @@ pub(super) enum Outcome {
     Built,
     Ran,
     Failed(FailureKind),
+    /// A multiclass input found no ready segmenter in the slot; what the
+    /// thread holds is untouched.
+    NotReady,
 }
 
 /// The inference thread's view of the mailbox inside one critical section.
@@ -190,14 +271,15 @@ impl Desk<'_> {
         self.mail.discard();
     }
 
-    /// Asks the matte thread to drop its segmenter and smoothing state.
+    /// Asks the matte thread to drop its segmenter and zero its
+    /// probabilities and working mattes.
     pub(super) fn drop_all(&mut self) {
         self.mail.drop_all = true;
         self.notify = true;
     }
 
-    /// Asks the matte thread to zero its smoothing state and keep its
-    /// segmenter (a new capture generation).
+    /// Asks the matte thread to zero its probabilities and working mattes
+    /// and keep its segmenter (a new capture generation).
     pub(super) fn forget(&mut self) {
         self.mail.forget = true;
         self.notify = true;
@@ -215,30 +297,35 @@ impl Desk<'_> {
         self.notify = true;
     }
 
-    /// Swaps `own` in as the waiting input of `stamp`, replacing one that
-    /// waits; `own` gets the old waiting box back (all zero unless it held
-    /// an input the matte thread never took). False, and nothing moved,
-    /// after [`Mailbox::stop`].
-    pub(super) fn post(&mut self, own: &mut Box<[f32]>, stamp: FrameStamp) -> bool {
+    /// Swaps `own` in as the waiting input of `stamp`, filled for `kind`,
+    /// replacing one that waits; `own` gets the old waiting box back (all
+    /// zero unless it held an input the matte thread never took). False,
+    /// and nothing moved, after [`Mailbox::stop`].
+    pub(super) fn post(
+        &mut self,
+        own: &mut Box<[f32]>,
+        stamp: FrameStamp,
+        kind: SegmenterKind,
+    ) -> bool {
         if self.mail.stop {
             return false;
         }
         std::mem::swap(&mut self.mail.waiting_box, own);
-        self.mail.waiting = Some(stamp);
+        self.mail.waiting = Some(Posted { stamp, kind });
         self.notify = true;
         true
     }
 }
 
 impl Mailbox {
-    /// An empty mailbox with its waiting box (`SEGMENT_INPUT_LEN` zeros).
-    /// Locks and notifies once, so Apple systems box the primitives here and
-    /// not per frame.
+    /// An empty mailbox with its waiting box (`SEGMENT_MAX_INPUT_LEN`
+    /// zeros). Locks and notifies once, so Apple systems box the primitives
+    /// here and not per frame.
     pub(super) fn new() -> Mailbox {
         let mailbox = Mailbox {
             mail: Mutex::new(Mail {
                 waiting: None,
-                waiting_box: vec![0.0; SEGMENT_INPUT_LEN].into_boxed_slice(),
+                waiting_box: vec![0.0; SEGMENT_MAX_INPUT_LEN].into_boxed_slice(),
                 in_flight: None,
                 report: Report::default(),
                 stop: false,
@@ -285,15 +372,16 @@ impl Mailbox {
     /// `forget`, or a waiting input with no unread failure. Then, in that
     /// order: `Stop`; `DropAll` (consumed, and a pending `forget` with it);
     /// `Forget` (consumed); or takes the input: swaps `own` (zero) with the
-    /// waiting box, sets it in flight under the current switch count, and
-    /// reads `store.count()` in the same section. A poisoned lock gives
-    /// `Stop`.
-    pub(super) fn next(&self, own: &mut Box<[f32]>, store: &MatteStore) -> Next {
+    /// waiting box, sets it in flight under the current switch count with
+    /// its kind and `build: !holds` (`holds`: the matte thread holds a
+    /// segmenter), and reads `store.count()` in the same section. A
+    /// poisoned lock gives `Stop`.
+    pub(super) fn next(&self, own: &mut Box<[f32]>, store: &MatteStore, holds: bool) -> Next {
         let Ok(mut mail) = self.mail.lock() else {
             return Next::Stop;
         };
         loop {
-            if let Some(next) = decide(&mut mail, own, store) {
+            if let Some(next) = decide(&mut mail, own, store, holds) {
                 return next;
             }
             mail = match self.changed.wait(mail) {
@@ -306,16 +394,21 @@ impl Mailbox {
     /// The same decision as [`Mailbox::next`] without the wait: `None`
     /// where `next` would wait.
     #[cfg(test)]
-    pub(super) fn try_next(&self, own: &mut Box<[f32]>, store: &MatteStore) -> Option<Next> {
+    pub(super) fn try_next(
+        &self,
+        own: &mut Box<[f32]>,
+        store: &MatteStore,
+        holds: bool,
+    ) -> Option<Next> {
         let Ok(mut mail) = self.mail.lock() else {
             return Some(Next::Stop);
         };
-        decide(&mut mail, own, store)
+        decide(&mut mail, own, store, holds)
     }
 
     /// After a step: clears the step in flight and, when no switch-off edge
     /// came since it was taken, writes `outcome` into the report (`built`,
-    /// one more success, or the failure with the step's stamp). On a
+    /// one more success, or the failure with the step's stamp and kind). On a
     /// failure, written or not, also discards the waiting input. Writes
     /// through the inner value of a poisoned lock.
     pub(super) fn finish(&self, outcome: Outcome) {
@@ -325,11 +418,16 @@ impl Mailbox {
         let report = &mut mail.report;
         match (outcome, current) {
             (Outcome::Built, Some(step)) => report.built = Some(step.stamp),
-            (Outcome::Ran, Some(_)) => report.successes = report.successes.saturating_add(1),
+            (Outcome::Ran, Some(step)) => {
+                let ran = &mut report.successes[kind_index(step.kind)];
+                *ran = ran.saturating_add(1);
+            }
+            (Outcome::NotReady, Some(_)) => report.not_ready = true,
             (Outcome::Failed(kind), Some(step)) => {
                 report.failure = Some(Failure {
                     kind,
                     stamp: step.stamp,
+                    segmenter: step.kind,
                 });
             }
             (_, None) => {}
@@ -384,7 +482,7 @@ impl Mailbox {
 }
 
 /// The one decision of [`Mailbox::next`] and `try_next`, under the lock.
-fn decide(mail: &mut Mail, own: &mut Box<[f32]>, store: &MatteStore) -> Option<Next> {
+fn decide(mail: &mut Mail, own: &mut Box<[f32]>, store: &MatteStore, holds: bool) -> Option<Next> {
     if mail.stop {
         return Some(Next::Stop);
     }
@@ -400,14 +498,19 @@ fn decide(mail: &mut Mail, own: &mut Box<[f32]>, store: &MatteStore) -> Option<N
     if mail.report.failure.is_some() {
         return None;
     }
-    let stamp = mail.waiting.take()?;
+    let Posted { stamp, kind } = mail.waiting.take()?;
     std::mem::swap(&mut mail.waiting_box, own);
+    // Only a landscape input is ever a build: a multiclass segmenter comes
+    // from the loop's slot, prepared on its own thread.
     mail.in_flight = Some(InFlight {
         stamp,
         switches: mail.switches,
+        kind,
+        build: !holds && kind == SegmenterKind::Landscape,
     });
     Some(Next::Input {
         stamp,
+        kind,
         store_count: store.count(),
     })
 }
@@ -432,11 +535,12 @@ impl fmt::Debug for Mail {
     }
 }
 
-/// The last four mattes the matte thread made, for the output thread to
-/// find the one for its frame (ADR-0028, item 3).
+/// The last four mattes of each size the matte thread made, for the output
+/// thread to find the one for its frame (ADR-0028, item 3).
 pub(super) struct MatteStore {
-    /// Four mattes of the model's size, made in [`MatteStore::new`].
-    slots: Mutex<[Matte; 4]>,
+    /// Four mattes of each kind's size, in [`KINDS`]' order, made in
+    /// [`MatteStore::new`].
+    slots: Mutex<[[Matte; 4]; 2]>,
     /// Moved by every [`MatteStore::clear`], under the slots' lock: a matte
     /// run on an input taken before a clear is refused.
     count: AtomicU64,
@@ -448,12 +552,13 @@ pub(super) struct MatteStore {
 }
 
 impl MatteStore {
-    /// Four empty mattes. Locks once, so Apple systems box the primitive
-    /// here. `None` only when a matte of the model's size cannot be made.
+    /// Four empty mattes of each size. Locks once, so Apple systems box the
+    /// primitive here. `None` only when a matte cannot be made.
     pub(super) fn new() -> Option<MatteStore> {
-        let matte = || Matte::new(SEGMENT_WIDTH, SEGMENT_HEIGHT);
+        let [a, b, c, d] = [mattes()?, mattes()?, mattes()?, mattes()?];
+        let [[a0, a1], [b0, b1], [c0, c1], [d0, d1]] = [a, b, c, d];
         let store = MatteStore {
-            slots: Mutex::new([matte()?, matte()?, matte()?, matte()?]),
+            slots: Mutex::new([[a0, b0, c0, d0], [a1, b1, c1, d1]]),
             count: AtomicU64::new(0),
             locks: AtomicU64::new(0),
         };
@@ -462,7 +567,7 @@ impl MatteStore {
     }
 
     /// Asks for the slots' lock, counting the request.
-    fn slots(&self) -> LockResult<MutexGuard<'_, [Matte; 4]>> {
+    fn slots(&self) -> LockResult<MutexGuard<'_, [[Matte; 4]; 2]>> {
         self.locks.fetch_add(1, Ordering::Relaxed);
         self.slots.lock()
     }
@@ -478,17 +583,21 @@ impl MatteStore {
         self.count.load(Ordering::Acquire)
     }
 
-    /// Stores a copy of `matte`. False, and nothing stored, when the lock is
-    /// poisoned, `count` is not the store's (the input was taken before a
-    /// clear), or `matte` is unstamped. It compares `count` under the slots'
+    /// Stores a copy of `matte` among the slots of its size. False, and
+    /// nothing stored, when the lock is poisoned, `count` is not the
+    /// store's (the input was taken before a clear), `matte` is unstamped
+    /// or of a size of neither kind. It compares `count` under the slots'
     /// lock, the one `clear` takes, so no clear falls between the check and
     /// the copy. Overwrites an unstamped slot or one of another generation
     /// first, otherwise the one of the lowest sequence.
     pub(super) fn put(&self, matte: &Matte, count: u64) -> bool {
-        let Some(stamp) = matte.stamp() else {
+        let (Some(stamp), Some(size)) = (matte.stamp(), size_index(matte)) else {
             return false;
         };
-        let Ok(mut slots) = self.slots() else {
+        let Ok(mut all) = self.slots() else {
+            return false;
+        };
+        let Some(slots) = all.get_mut(size) else {
             return false;
         };
         if self.count.load(Ordering::Acquire) != count {
@@ -508,32 +617,38 @@ impl MatteStore {
             .is_some_and(|slot| slot.copy_from(matte))
     }
 
-    /// True: `out` holds the newest kept matte usable for `frame`
-    /// (`Matte::usable_for`: same generation, at most `MATTE_AGE_BOUND`
-    /// frames older, never a later frame's). False when none is, or the
-    /// lock is poisoned: `out` is then cleared, and only if stamped (an
+    /// `Some(i)`: `out[i]`, of the same size, holds the newest kept matte of
+    /// either size usable for `frame` (`Matte::usable_for`: same
+    /// generation, within that function's rule of age, never a later
+    /// frame's). `None` when none is, or the lock is poisoned. Every `out`
+    /// other than the one written is cleared, and only if stamped (an
     /// unstamped copy is all zero by construction, so clearing it is a
     /// check, not a write).
-    pub(super) fn copy_for(&self, frame: FrameStamp, out: &mut Matte) -> bool {
-        let found = self.slots().is_ok_and(|slots| {
-            slots
+    pub(super) fn copy_for(&self, frame: FrameStamp, out: &mut [Matte; 2]) -> Option<usize> {
+        let found = self.slots().ok().and_then(|all| {
+            let kept = all
                 .iter()
-                .filter(|slot| slot.usable_for(frame))
-                .max_by_key(|slot| slot.stamp().map(FrameStamp::sequence))
-                .is_some_and(|slot| out.copy_from(slot))
+                .enumerate()
+                .flat_map(|(size, slots)| slots.iter().map(move |slot| (size, slot)));
+            let (size, slot) = kept
+                .filter(|(_, slot)| slot.usable_for(frame))
+                .max_by_key(|(_, slot)| slot.stamp().map(FrameStamp::sequence))?;
+            out.get_mut(size)?.copy_from(slot).then_some(size)
         });
-        if !found && out.stamp().is_some() {
-            out.clear();
+        for (size, matte) in out.iter_mut().enumerate() {
+            if found != Some(size) && matte.stamp().is_some() {
+                matte.clear();
+            }
         }
         found
     }
 
-    /// Clears every slot and moves the count; a poisoned lock is cleared
-    /// through its inner value. Never fails.
+    /// Clears every slot of both sizes and moves the count; a poisoned lock
+    /// is cleared through its inner value. Never fails.
     pub(super) fn clear(&self) {
         let mut slots = self.slots().unwrap_or_else(PoisonError::into_inner);
         self.count.fetch_add(1, Ordering::AcqRel);
-        slots.iter_mut().for_each(Matte::clear);
+        slots.iter_mut().flatten().for_each(Matte::clear);
     }
 }
 
@@ -544,80 +659,89 @@ impl fmt::Debug for MatteStore {
     }
 }
 
-/// The weight kept from the previous state per period (ADR-0028, item 7):
-/// 0.25 for the new probabilities at 30 frames a second, as Jitsi's.
-const KEPT_PER_PERIOD: f64 = 0.75;
-/// Periods per second of capture time: `T` is a thirtieth of a second.
-const PERIODS_PER_SECOND: f64 = 30.0;
 /// The smoothstep's bounds (ADR-0028, item 7; Jitsi's): at or below the
 /// lower a model pixel is background, at or above the upper the person.
 const SMOOTHSTEP_LOW: f32 = 0.10;
 const SMOOTHSTEP_HIGH: f32 = 0.50;
 
-/// What one input does to the smoothing state.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Smoothing {
-    /// s = p: no previous input, another generation, or a gap that is
-    /// negative or not finite.
-    Reset,
-    /// dt == 0: the state unchanged and no matte made.
-    Unchanged,
-    /// s = (1 - w) p + w s_prev, w = 0.75^(dt / T), T = 1/30 s.
-    Blend(f32),
-}
-
-/// The step for `input` after the input `previous` was smoothed in, by the
-/// capture time between them (ADR-0028, item 7): the weight decays with
-/// time, not with runs, so a starved thread keeps no old outline. The other
-/// resets (a fault, a drop, a new generation) are the caller's, by passing
-/// `None`.
-pub(super) fn smoothing(previous: Option<FrameStamp>, input: FrameStamp) -> Smoothing {
-    let Some(previous) = previous else {
-        return Smoothing::Reset;
-    };
-    if previous.generation() != input.generation() {
-        return Smoothing::Reset;
-    }
-    let Some(gap) = input.time().checked_duration_since(previous.time()) else {
-        return Smoothing::Reset;
-    };
-    if gap.is_zero() {
-        return Smoothing::Unchanged;
-    }
-    let kept = KEPT_PER_PERIOD.powf(gap.as_secs_f64() * PERIODS_PER_SECOND);
-    if kept.is_finite() {
-        Smoothing::Blend(kept as f32)
-    } else {
-        Smoothing::Reset
+/// The smoothstep's bounds for `kind`'s weights. The multiclass kind's are
+/// to be fixed by measurement over the clips before a slice that runs it
+/// merges (the design's §6); until then they are the landscape kind's.
+pub(super) fn smoothstep_bounds(kind: SegmenterKind) -> (f32, f32) {
+    match kind {
+        SegmenterKind::Landscape | SegmenterKind::Multiclass => (SMOOTHSTEP_LOW, SMOOTHSTEP_HIGH),
     }
 }
 
-/// Applies `step` to `state` from `probabilities`, value by value; false
-/// for `Unchanged` (no matte this input). Slices of unequal length are
-/// walked to the shorter, never a panic.
-pub(super) fn smooth(step: Smoothing, probabilities: &[f32], state: &mut [f32]) -> bool {
-    let pairs = state.iter_mut().zip(probabilities);
-    match step {
-        Smoothing::Unchanged => return false,
-        Smoothing::Reset => pairs.for_each(|(s, &p)| *s = p),
-        Smoothing::Blend(kept) => pairs.for_each(|(s, &p)| *s = (1.0 - kept) * p + kept * *s),
-    }
-    true
-}
-
-/// `smoothstep(0.10, 0.50)` of each state value, times 255 and rounded,
-/// into `alpha`: exactly 0 at or below 0.10, 255 at or above 0.50; NaN
-/// gives 0.
-pub(super) fn matte_alpha(state: &[f32], alpha: &mut [u8]) {
-    for (a, &s) in alpha.iter_mut().zip(state) {
-        *a = if s.is_nan() || s <= SMOOTHSTEP_LOW {
+/// `smoothstep(low, high)` of each probability, times 255 and rounded, into
+/// `alpha`: exactly 0 at or below `low`, 255 at or above `high`; NaN gives
+/// 0. `(low, high)` is [`smoothstep_bounds`] of the kind. The caller hands
+/// slices of one kind's length: a debug build asserts it; a release build
+/// walks unequal slices to the shorter, never a panic.
+pub(super) fn matte_alpha(probabilities: &[f32], alpha: &mut [u8], (low, high): (f32, f32)) {
+    debug_assert_eq!(probabilities.len(), alpha.len());
+    for (a, &s) in alpha.iter_mut().zip(probabilities) {
+        *a = if s.is_nan() || s <= low {
             0
-        } else if s >= SMOOTHSTEP_HIGH {
+        } else if s >= high {
             255
         } else {
-            let t = (s - SMOOTHSTEP_LOW) / (SMOOTHSTEP_HIGH - SMOOTHSTEP_LOW);
+            let t = (s - low) / (high - low);
             (t * t * (3.0 - 2.0 * t) * 255.0).round() as u8
         };
+    }
+}
+
+/// Blurs `probabilities`, a plane `width` wide and `height` high row by
+/// row, in place with the 3 x 3 binomial kernel (1 2 1 across, then down;
+/// past the plane's edges its edge values repeat), so the smoothstep that
+/// follows draws a ramp rather than a step (ADR-0028, amendment of
+/// 2026-12-18). First every value is cleaned: NaN becomes 0 and the rest
+/// are clamped to [0, 1] (so -inf 0, +inf 1), which is what
+/// [`matte_alpha`] makes of them anyway; the passes then neither overflow
+/// nor make a value that is not finite. Two rows of `SEGMENT_WIDTH` on the
+/// stack hold the row above's and the current row's probabilities, only
+/// for the call; nothing is allocated or kept. A plane that is empty, wider
+/// than `SEGMENT_WIDTH`, or whose slice is not `width * height` long is
+/// the caller's error: a debug build asserts it; a release build leaves
+/// the slice as it is (the smoothstep then reads it unblurred), never a
+/// panic.
+fn blur_probabilities(probabilities: &mut [f32], width: usize, height: usize) {
+    const {
+        assert!(SegmenterKind::Landscape.width() <= SEGMENT_WIDTH);
+        assert!(SegmenterKind::Multiclass.width() <= SEGMENT_WIDTH);
+    }
+    debug_assert!(width > 0 && height > 0 && width <= SEGMENT_WIDTH);
+    debug_assert_eq!(probabilities.len(), width * height);
+    if width == 0 || height == 0 || width > SEGMENT_WIDTH || probabilities.len() != width * height {
+        return;
+    }
+    for p in probabilities.iter_mut() {
+        *p = if p.is_nan() { 0.0 } else { p.clamp(0.0, 1.0) };
+    }
+    for row in probabilities.chunks_exact_mut(width) {
+        let mut left = row[0];
+        for x in 0..width {
+            let centre = row[x];
+            let right = row[(x + 1).min(width - 1)];
+            row[x] = (left + 2.0 * centre + right) * 0.25;
+            left = centre;
+        }
+    }
+    let (mut above, mut centre) = ([0.0_f32; SEGMENT_WIDTH], [0.0_f32; SEGMENT_WIDTH]);
+    above[..width].copy_from_slice(&probabilities[..width]);
+    for y in 0..height {
+        centre[..width].copy_from_slice(&probabilities[y * width..(y + 1) * width]);
+        let below_y = (y + 1).min(height - 1);
+        for x in 0..width {
+            let below = if below_y == y {
+                centre[x]
+            } else {
+                probabilities[below_y * width + x]
+            };
+            probabilities[y * width + x] = (above[x] + 2.0 * centre[x] + below) * 0.25;
+        }
+        above[..width].copy_from_slice(&centre[..width]);
     }
 }
 
@@ -630,18 +754,64 @@ pub(super) struct MatteLink {
     pub(super) store: MatteStore,
     pub(super) halt: Arc<Mutex<Halt>>,
     pub(super) halt_changed: Arc<Condvar>,
+    /// How long the matte thread's runs took, for the "loop stopped" line.
+    pub(super) runs: RunTimes,
 }
 
 impl MatteLink {
-    /// The mailbox and the store, beside the loop's halt flags. `None` only
-    /// when a matte of the model's size cannot be made.
+    /// The mailbox, the store and no run times yet, beside the loop's halt
+    /// flags. `None` only when a matte of the model's size cannot be made.
     pub(super) fn new(halt: Arc<Mutex<Halt>>, halt_changed: Arc<Condvar>) -> Option<MatteLink> {
         Some(MatteLink {
             mailbox: Mailbox::new(),
             store: MatteStore::new()?,
             halt,
             halt_changed,
+            runs: RunTimes::default(),
         })
+    }
+}
+
+/// The upper ends (exclusive) of [`RunTimes`]' cells but the last.
+const RUN_BOUNDS: [Duration; 5] = [
+    Duration::from_millis(20),
+    Duration::from_millis(33),
+    Duration::from_millis(50),
+    Duration::from_millis(66),
+    Duration::from_millis(90),
+];
+
+/// How long the matte thread's runs took, by the segmenter's kind (in
+/// [`KINDS`]' order) and by time: under 20, 33, 50, 66 and 90 ms, and 90 ms
+/// or more. Every run that returned is noted once, a failed one included;
+/// a run that panicked, a build, a step that was not ready and a run whose
+/// clock read earlier after it than before it are not. Made with the
+/// loop's [`MatteLink`] and read once, when the loop's output thread ends:
+/// a run that returns after that is not in the loop's record. Relaxed
+/// counters: counts, not an order between threads.
+#[derive(Default)]
+pub(super) struct RunTimes {
+    counts: [[AtomicU64; 6]; 2],
+}
+
+impl RunTimes {
+    /// Counts one run of `kind` that took `run`.
+    pub(super) fn note(&self, kind: SegmenterKind, run: Duration) {
+        let cell = RUN_BOUNDS
+            .iter()
+            .position(|&bound| run < bound)
+            .unwrap_or(RUN_BOUNDS.len());
+        let row = self.counts.get(kind_index(kind));
+        if let Some(count) = row.and_then(|row| row.get(cell)) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The counts so far, by kind, then by cell.
+    pub(super) fn snapshot(&self) -> [[u64; 6]; 2] {
+        self.counts
+            .each_ref()
+            .map(|kind| kind.each_ref().map(|count| count.load(Ordering::Relaxed)))
     }
 }
 
@@ -655,33 +825,32 @@ impl fmt::Debug for MatteLink {
 /// The matte thread's own buffers, all made before the loop's threads
 /// start.
 pub(super) struct MatteBuffers {
-    /// `SEGMENT_INPUT_LEN` values; all zero whenever the thread waits.
+    /// `SEGMENT_MAX_INPUT_LEN` values; all zero whenever the thread waits.
     own: Box<[f32]>,
-    /// `SEGMENT_LEN` probabilities of the last run.
+    /// `SEGMENT_MAX_LEN` values; the last run's probabilities in its
+    /// kind's leading part, blurred in place after the run
+    /// ([`blur_probabilities`]).
     probabilities: Box<[f32]>,
-    /// `SEGMENT_LEN` values: the smoothing state.
-    state: Box<[f32]>,
-    /// The matte written from the state, then stored.
-    work: Matte,
+    /// The mattes written from the probabilities, one of each kind's size,
+    /// then stored.
+    work: [Matte; 2],
 }
 
 impl MatteBuffers {
-    /// Zeroed buffers of the model's sizes. `None` only when a matte of
-    /// the model's size cannot be made.
+    /// Zeroed buffers of the largest kind's sizes and a working matte of
+    /// each. `None` only when a matte cannot be made.
     pub(super) fn new() -> Option<MatteBuffers> {
         Some(MatteBuffers {
-            own: vec![0.0; SEGMENT_INPUT_LEN].into_boxed_slice(),
-            probabilities: vec![0.0; SEGMENT_LEN].into_boxed_slice(),
-            state: vec![0.0; SEGMENT_LEN].into_boxed_slice(),
-            work: Matte::new(SEGMENT_WIDTH, SEGMENT_HEIGHT)?,
+            own: vec![0.0; SEGMENT_MAX_INPUT_LEN].into_boxed_slice(),
+            probabilities: vec![0.0; SEGMENT_MAX_LEN].into_boxed_slice(),
+            work: mattes()?,
         })
     }
 
-    /// Zeroes the smoothing state, the probabilities and the working matte.
+    /// Zeroes the whole of the probabilities and both working mattes.
     fn forget(&mut self) {
-        self.state.fill(0.0);
         self.probabilities.fill(0.0);
-        self.work.clear();
+        self.work.iter_mut().for_each(Matte::clear);
     }
 }
 
@@ -692,13 +861,18 @@ impl fmt::Debug for MatteBuffers {
     }
 }
 
-/// Marks the matte thread ended when it drops, however the thread ends: the
-/// mailbox says so (the inference thread then closes the stage) and the
-/// stop's wait is woken.
-struct MatteDone<'a>(&'a MatteLink);
+/// Marks the matte thread ended when it drops, however the thread ends (a
+/// panic included): first the loop's slot is closed, so no prepared
+/// segmenter can be put after its last emptying; then the mailbox says so
+/// (the inference thread then closes the stage) and the stop's wait is
+/// woken.
+struct MatteDone<'a, S>(&'a MatteLink, Option<&'a PreparedSlot<S>>);
 
-impl Drop for MatteDone<'_> {
+impl<S> Drop for MatteDone<'_, S> {
     fn drop(&mut self) {
+        if let Some(slot) = self.1 {
+            slot.close();
+        }
         self.0.mailbox.end();
         super::lock(&self.0.halt).matte_done = true;
         self.0.halt_changed.notify_all();
@@ -706,24 +880,29 @@ impl Drop for MatteDone<'_> {
 }
 
 /// Starts the matte thread, `garim-matte`, on `link` alone. It builds its
-/// segmenter with `make` only when it is handed an input while it holds
-/// none, and runs until the mailbox says stop.
+/// landscape segmenter with `make` only when it is handed a landscape input
+/// while it holds none, takes a multiclass one from `slot` at a multiclass
+/// input, and runs until the mailbox says stop. `clock` is the loop's
+/// capture clock, read around each run for the link's [`RunTimes`].
 ///
 /// # Errors
 ///
 /// The loop's start error when the thread cannot be spawned.
-pub(super) fn spawn_matte<S: Segment + 'static>(
+pub(super) fn spawn_matte<S: Segment + Send + 'static>(
     link: Arc<MatteLink>,
     make: impl FnMut() -> Result<S, StageError> + Send + 'static,
     buffers: MatteBuffers,
+    slot: Option<Arc<PreparedSlot<S>>>,
+    clock: Clock,
 ) -> Result<JoinHandle<()>, StageError> {
     super::spawn("garim-matte", move || {
-        let _done = MatteDone(&link);
+        let slot = slot.as_deref();
+        let _done = MatteDone(&link, slot);
         // The inference thread's class: the matte is made beside detection,
         // for the output thread to compose the same frame with.
         let raised = platform::raise_loop_thread(LoopThread::Inference);
         tracing::debug!(?raised, "matte thread raised");
-        drop(run(&link, make, buffers));
+        drop(run(&link, make, buffers, slot, &clock));
     })
 }
 
@@ -733,35 +912,45 @@ fn run<S: Segment>(
     link: &MatteLink,
     mut make: impl FnMut() -> Result<S, StageError>,
     mut buffers: MatteBuffers,
+    slot: Option<&PreparedSlot<S>>,
+    clock: &Clock,
 ) -> MatteBuffers {
     let mut segmenter: Option<S> = None;
-    let mut previous: Option<FrameStamp> = None;
     loop {
-        match link.mailbox.next(&mut buffers.own, &link.store) {
+        match link
+            .mailbox
+            .next(&mut buffers.own, &link.store, segmenter.is_some())
+        {
             Next::Stop => return buffers,
             Next::DropAll => {
-                segmenter = None;
+                dropped(segmenter.take());
                 buffers.forget();
-                previous = None;
+                if let Some(slot) = slot {
+                    slot.empty();
+                }
             }
             // A new capture generation: the segmenter is the same model.
             Next::Forget => {
                 buffers.forget();
-                previous = None;
             }
-            Next::Input { stamp, store_count } => {
+            Next::Input {
+                stamp,
+                kind,
+                store_count,
+            } => {
                 let mut taken = Taken {
                     segmenter: &mut segmenter,
-                    previous: &mut previous,
                     buffers: &mut buffers,
+                    slot,
+                    clock,
+                    runs: &link.runs,
                 };
-                let outcome = taken.step(&link.store, &mut make, stamp, store_count);
+                let outcome = taken.step(&link.store, &mut make, (stamp, kind), store_count);
                 buffers.own.fill(0.0);
                 if let Outcome::Failed(kind) = outcome {
-                    previous = None;
                     buffers.forget();
                     if kind != FailureKind::Retry {
-                        segmenter = None;
+                        dropped(segmenter.take());
                     }
                 }
                 link.mailbox.finish(outcome);
@@ -773,23 +962,40 @@ fn run<S: Segment>(
 /// What one step of the matte thread works on.
 struct Taken<'a, S> {
     segmenter: &'a mut Option<S>,
-    previous: &'a mut Option<FrameStamp>,
     buffers: &'a mut MatteBuffers,
+    /// The loop's slot, where a prepared multiclass segmenter waits.
+    slot: Option<&'a PreparedSlot<S>>,
+    /// The loop's capture clock, read before and after each run.
+    clock: &'a Clock,
+    /// Where each run's time is noted.
+    runs: &'a RunTimes,
 }
 
 impl<S: Segment> Taken<'_, S> {
-    /// Builds the segmenter (the input is not run) or runs it on the own
-    /// box, smooths and stores the matte. The whole step is under one
-    /// catch: a panic in the build is `Build`, one in the run, the
-    /// smoothing or the store's `put` is `Panic`.
+    /// Builds the landscape segmenter (the input is not run) or runs what
+    /// is held on the own box, makes and stores the matte, after
+    /// [`Taken::hold_for`] made what is held the input's kind: a take is
+    /// followed by the run in the same step. The build and the run are
+    /// under one catch: a panic in the build is `Build`, one in the run, in
+    /// making the matte or in the store's `put` is `Panic`.
     fn step(
         &mut self,
         store: &MatteStore,
         make: &mut impl FnMut() -> Result<S, StageError>,
-        stamp: FrameStamp,
+        (stamp, kind): (FrameStamp, SegmenterKind),
         store_count: u64,
     ) -> Outcome {
+        if !self.hold_for(kind) {
+            return Outcome::NotReady;
+        }
+        debug_assert!(
+            self.segmenter
+                .as_ref()
+                .is_none_or(|held| held.kind() == kind)
+        );
+        // After the drop: a panic in the build that follows is `Build`.
         let building = self.segmenter.is_none();
+        debug_assert!(!building || kind == SegmenterKind::Landscape);
         let caught = super::catch(|| match self.segmenter.as_mut() {
             None => match make() {
                 Ok(segmenter) => {
@@ -800,10 +1006,16 @@ impl<S: Segment> Taken<'_, S> {
             },
             Some(segmenter) => {
                 let buffers = &mut *self.buffers;
-                match segmenter.segment(&buffers.own, &mut buffers.probabilities) {
+                let before = (self.clock)();
+                let ran = segmenter.segment(&buffers.own, &mut buffers.probabilities);
+                // A run that returned, failed or not; a clock that went back
+                // gives no time, and nothing is noted.
+                if let Some(took) = (self.clock)().checked_duration_since(before) {
+                    self.runs.note(segmenter.kind(), took);
+                }
+                match ran {
                     Ok(()) => {
-                        *self.previous =
-                            smooth_and_store(buffers, store, *self.previous, stamp, store_count);
+                        matte_and_store(buffers, store, stamp, segmenter.kind(), store_count);
                         Outcome::Ran
                     }
                     Err(error) => Outcome::Failed(failure_of(error.recovery)),
@@ -816,30 +1028,72 @@ impl<S: Segment> Taken<'_, S> {
             FailureKind::Panic
         }))
     }
+
+    /// Makes what is held the input's kind, before a step. At a multiclass
+    /// input while not holding a multiclass segmenter: the ready one is
+    /// taken from the slot, what was held dropped after it and the leftover
+    /// probabilities and working mattes zeroed; a prepared segmenter of
+    /// another kind is dropped. False ("not ready") when none of that kind
+    /// waits: nothing held is touched. At a landscape input while holding a
+    /// multiclass segmenter: that one is dropped and the leftover
+    /// probabilities and working mattes zeroed.
+    fn hold_for(&mut self, kind: SegmenterKind) -> bool {
+        let held_kind = self.segmenter.as_ref().map(Segment::kind);
+        if kind == SegmenterKind::Multiclass && held_kind != Some(kind) {
+            let Some((ready, waited)) = self.slot.and_then(PreparedSlot::take_timed) else {
+                return false;
+            };
+            if ready.kind() != kind {
+                dropped(Some(ready));
+                return false;
+            }
+            dropped(self.segmenter.replace(ready));
+            self.buffers.forget();
+            // From the start of the worker's turn that prepared it, not from
+            // the ask (the inference thread's, with no time stored).
+            let after_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+            tracing::info!(
+                after_ms,
+                kind = "multiclass",
+                "the background effect switched model"
+            );
+        } else if kind == SegmenterKind::Landscape && held_kind == Some(SegmenterKind::Multiclass) {
+            dropped(self.segmenter.take());
+            self.buffers.forget();
+        }
+        true
+    }
 }
 
-/// After a run: smooths the probabilities into the state and, unless the
-/// gap was zero, writes the matte and stores it (a `put` the store refuses
-/// is still a run that answered). Returns the new `previous`.
-fn smooth_and_store(
+/// Makes the matte of `stamp`'s frame from this run's probabilities and
+/// stores it: the probabilities are blurred in place
+/// ([`blur_probabilities`]), then the smoothstep of each is the matte
+/// ([`matte_alpha`]). Each matte is made from the run on the one frame it
+/// was run on; no other frame's run or matte weighs in it (ADR-0028, item
+/// 7; the blur reaches only within this run's plane). A `put` the store
+/// refuses is still a run that answered.
+fn matte_and_store(
     buffers: &mut MatteBuffers,
     store: &MatteStore,
-    previous: Option<FrameStamp>,
     stamp: FrameStamp,
+    kind: SegmenterKind,
     store_count: u64,
-) -> Option<FrameStamp> {
+) {
     after_run_seam();
-    let step = smoothing(previous, stamp);
-    if smooth(step, &buffers.probabilities, &mut buffers.state) {
-        matte_alpha(&buffers.state, buffers.work.alpha_mut());
-        buffers.work.commit(stamp);
-        store.put(&buffers.work, store_count);
-    }
-    if step == Smoothing::Unchanged {
-        previous
-    } else {
-        Some(stamp)
-    }
+    let length = kind.len();
+    blur_probabilities(
+        &mut buffers.probabilities[..length],
+        kind.width(),
+        kind.height(),
+    );
+    let work = &mut buffers.work[kind_index(kind)];
+    matte_alpha(
+        &buffers.probabilities[..length],
+        work.alpha_mut(),
+        smoothstep_bounds(kind),
+    );
+    work.commit(stamp);
+    store.put(work, store_count);
 }
 
 /// The test seam right after a run that answered: in tests it can panic, to
@@ -869,8 +1123,10 @@ mod tests {
 
     use garim_core::test_support::fixed_generation;
     use garim_core::{CaptureTime, FrameBuffer, FrameSize, FrameStamp, Matte, PixelFormat};
-    use garim_vision::{SEGMENT_HEIGHT, SEGMENT_INPUT_LEN, SEGMENT_WIDTH};
+    use garim_vision::{SEGMENT_HEIGHT, SEGMENT_WIDTH};
 
+    use super::super::SegmenterChoice;
+    use super::super::switch::{Flags, PreparedSlot, Preparing};
     use super::*;
 
     /// The stamp of frame `sequence` of generation `generation`, captured
@@ -890,7 +1146,7 @@ mod tests {
     }
 
     fn input_of(value: f32) -> Box<[f32]> {
-        vec![value; SEGMENT_INPUT_LEN].into_boxed_slice()
+        vec![value; SEGMENT_MAX_INPUT_LEN].into_boxed_slice()
     }
 
     fn all(values: &[f32], value: f32) -> bool {
@@ -903,7 +1159,16 @@ mod tests {
     }
 
     fn post(mailbox: &Mailbox, own: &mut Box<[f32]>, at: FrameStamp) -> bool {
-        mailbox.section(|desk| desk.post(own, at))
+        post_kind(mailbox, own, at, SegmenterKind::Landscape)
+    }
+
+    fn post_kind(
+        mailbox: &Mailbox,
+        own: &mut Box<[f32]>,
+        at: FrameStamp,
+        kind: SegmenterKind,
+    ) -> bool {
+        mailbox.section(|desk| desk.post(own, at, kind))
     }
 
     /// Posts an input of `value` for `at` and takes it, as the matte thread
@@ -912,7 +1177,7 @@ mod tests {
         let mut own = input_of(0.5);
         assert!(post(mailbox, &mut own, at), "premise: posted");
         let mut matte_own = input_of(0.0);
-        let next = mailbox.try_next(&mut matte_own, store);
+        let next = mailbox.try_next(&mut matte_own, store, false);
         assert!(
             matches!(next, Some(Next::Input { stamp: taken, .. }) if taken ==at),
             "premise: taken"
@@ -937,17 +1202,22 @@ mod tests {
         assert_eq!(second.as_ptr(), first_box, "the first box came back");
         assert!(all(&second, 1.0));
         let mut own = input_of(0.0);
-        let next = mailbox.try_next(&mut own, &store);
+        let next = mailbox.try_next(&mut own, &store, false);
         assert_eq!(
             next,
             Some(Next::Input {
                 stamp: stamp(1, 2),
+                kind: SegmenterKind::Landscape,
                 store_count: store.count()
             })
         );
         assert_eq!(own.as_ptr(), second_box);
         assert!(all(&own, 2.0));
-        assert_eq!(mailbox.try_next(&mut own, &store), None, "one input only");
+        assert_eq!(
+            mailbox.try_next(&mut own, &store, false),
+            None,
+            "one input only"
+        );
         assert_eq!(mailbox.sections(), 2);
     }
 
@@ -965,8 +1235,8 @@ mod tests {
         let mut own = input_of(0.0);
         let own_box = own.as_ptr();
         // `next` returns at once: a control and an input wait.
-        assert_eq!(mailbox.next(&mut own, &store), Next::DropAll);
-        let next = mailbox.next(&mut own, &store);
+        assert_eq!(mailbox.next(&mut own, &store, false), Next::DropAll);
+        let next = mailbox.next(&mut own, &store, false);
         assert!(matches!(next, Next::Input { stamp: taken, .. } if taken == stamp(1, 4)));
         assert_eq!(own.as_ptr(), posted_box);
         assert!(all(&own, 3.0));
@@ -978,7 +1248,9 @@ mod tests {
             mail.in_flight,
             Some(InFlight {
                 stamp: stamp(1, 4),
-                switches: 1
+                switches: 1,
+                kind: SegmenterKind::Landscape,
+                build: true,
             })
         );
     }
@@ -1018,25 +1290,29 @@ mod tests {
         mailbox.finish(Outcome::Failed(FailureKind::Retry));
         let mut input = input_of(1.0);
         assert!(post(&mailbox, &mut input, stamp(1, 2)));
-        assert_eq!(mailbox.try_next(&mut own, &store), None);
+        assert_eq!(mailbox.try_next(&mut own, &store, false), None);
         mailbox.section(|desk| desk.drop_all());
-        assert_eq!(mailbox.try_next(&mut own, &store), Some(Next::DropAll));
-        assert_eq!(mailbox.try_next(&mut own, &store), None);
+        assert_eq!(
+            mailbox.try_next(&mut own, &store, false),
+            Some(Next::DropAll)
+        );
+        assert_eq!(mailbox.try_next(&mut own, &store, false), None);
         let report = mailbox.section(|desk| desk.take_report());
         assert_eq!(
             report.failure,
             Some(Failure {
                 kind: FailureKind::Retry,
-                stamp: stamp(1, 1)
+                stamp: stamp(1, 1),
+                segmenter: SegmenterKind::Landscape,
             })
         );
-        let next = mailbox.try_next(&mut own, &store);
+        let next = mailbox.try_next(&mut own, &store, false);
         assert!(matches!(next, Some(Next::Input { stamp: taken, .. }) if taken ==stamp(1, 2)));
         mailbox.finish(Outcome::Failed(FailureKind::Restart));
         assert!(post(&mailbox, &mut input, stamp(1, 3)));
-        assert_eq!(mailbox.try_next(&mut own, &store), None);
+        assert_eq!(mailbox.try_next(&mut own, &store, false), None);
         mailbox.stop();
-        assert_eq!(mailbox.try_next(&mut own, &store), Some(Next::Stop));
+        assert_eq!(mailbox.try_next(&mut own, &store, false), Some(Next::Stop));
     }
 
     /// The order at the wait: stop, drop_all (which consumes a pending
@@ -1055,21 +1331,30 @@ mod tests {
             desk.forget();
             desk.drop_all();
         });
-        assert_eq!(mailbox.try_next(&mut own, &store), Some(Next::DropAll));
         assert_eq!(
-            mailbox.try_next(&mut own, &store),
+            mailbox.try_next(&mut own, &store, false),
+            Some(Next::DropAll)
+        );
+        assert_eq!(
+            mailbox.try_next(&mut own, &store, false),
             None,
             "the forget went with the drop, and the input waits"
         );
         mailbox.section(|desk| desk.forget());
-        assert_eq!(mailbox.try_next(&mut own, &store), Some(Next::Forget));
-        assert_eq!(mailbox.try_next(&mut own, &store), None);
+        assert_eq!(
+            mailbox.try_next(&mut own, &store, false),
+            Some(Next::Forget)
+        );
+        assert_eq!(mailbox.try_next(&mut own, &store, false), None);
         mailbox.section(|desk| {
             desk.take_report();
             desk.forget();
         });
-        assert_eq!(mailbox.try_next(&mut own, &store), Some(Next::Forget));
-        let next = mailbox.try_next(&mut own, &store);
+        assert_eq!(
+            mailbox.try_next(&mut own, &store, false),
+            Some(Next::Forget)
+        );
+        let next = mailbox.try_next(&mut own, &store, false);
         assert!(matches!(next, Some(Next::Input { stamp: taken, .. }) if taken ==stamp(1, 2)));
         mailbox.finish(Outcome::Ran);
         assert!(post(&mailbox, &mut input, stamp(1, 3)));
@@ -1078,8 +1363,8 @@ mod tests {
             desk.drop_all();
         });
         mailbox.stop();
-        assert_eq!(mailbox.try_next(&mut own, &store), Some(Next::Stop));
-        assert_eq!(mailbox.try_next(&mut own, &store), Some(Next::Stop));
+        assert_eq!(mailbox.try_next(&mut own, &store, false), Some(Next::Stop));
+        assert_eq!(mailbox.try_next(&mut own, &store, false), Some(Next::Stop));
     }
 
     /// A step taken before the switch-off edge reports nothing after it.
@@ -1122,8 +1407,11 @@ mod tests {
         let mut own = input_of(0.0);
         let mut input = input_of(1.0);
         assert!(post(&mailbox, &mut input, stamp(1, 4)));
-        assert_eq!(mailbox.try_next(&mut own, &store), Some(Next::DropAll));
-        let next = mailbox.try_next(&mut own, &store);
+        assert_eq!(
+            mailbox.try_next(&mut own, &store, false),
+            Some(Next::DropAll)
+        );
+        let next = mailbox.try_next(&mut own, &store, false);
         assert!(matches!(next, Some(Next::Input { stamp: taken, .. }) if taken ==stamp(1, 4)));
     }
 
@@ -1153,7 +1441,7 @@ mod tests {
         assert!(poison.is_err(), "premise: poisoned");
         assert!(mailbox.section(|desk| desk.poisoned()));
         let mut own = input_of(0.0);
-        assert_eq!(mailbox.next(&mut own, &store), Next::Stop);
+        assert_eq!(mailbox.next(&mut own, &store, false), Next::Stop);
         mailbox.finish(Outcome::Ran);
         mailbox.end();
         assert!(mailbox.section(|desk| desk.ended() && desk.in_flight().is_none()));
@@ -1175,10 +1463,16 @@ mod tests {
     /// What `copy_for(frame)` gives: the stamp's sequence and the first
     /// weight, or `None`.
     fn given_for(store: &MatteStore, frame: FrameStamp) -> Option<(u64, u8)> {
-        let mut out = empty_matte();
+        let mut out = empty_pair();
         let found = store.copy_for(frame, &mut out);
-        assert_eq!(found, out.stamp().is_some());
-        found.then(|| (out.stamp().map_or(0, FrameStamp::sequence), out.alpha()[0]))
+        let stamped = out.iter().filter(|matte| matte.stamp().is_some()).count();
+        assert_eq!(
+            stamped,
+            usize::from(found.is_some()),
+            "only the one written is stamped"
+        );
+        let out = &out[found?];
+        Some((out.stamp().map_or(0, FrameStamp::sequence), out.alpha()[0]))
     }
 
     #[test]
@@ -1190,10 +1484,10 @@ mod tests {
             panic!("poisoning the store");
         }));
         assert!(poison.is_err(), "premise: poisoned");
-        let mut out = matte_of(1, 5, 9);
-        assert!(!store.copy_for(stamp(1, 5), &mut out));
-        assert_eq!(out.stamp(), None);
-        assert!(out.alpha().iter().all(|&a| a == 0));
+        let mut out = [matte_of(1, 5, 9), empty_matte()];
+        assert_eq!(store.copy_for(stamp(1, 5), &mut out), None);
+        assert_eq!(out[0].stamp(), None);
+        assert!(out[0].alpha().iter().all(|&a| a == 0));
         assert!(!store.put(&matte_of(1, 6, 9), store.count()));
         let count = store.count();
         store.clear();
@@ -1225,15 +1519,6 @@ mod tests {
     }
 
     #[test]
-    fn copy_for_clears_its_destination_when_it_finds_none() {
-        let store = MatteStore::new().unwrap();
-        let mut out = matte_of(1, 5, 9);
-        assert!(!store.copy_for(stamp(1, 5), &mut out));
-        assert_eq!(out.stamp(), None);
-        assert!(out.alpha().iter().all(|&a| a == 0));
-    }
-
-    #[test]
     fn a_put_evicts_another_generation_first_then_the_oldest() {
         let store = MatteStore::new().unwrap();
         assert!(store.put(&matte_of(1, 9, 19), store.count()));
@@ -1255,94 +1540,157 @@ mod tests {
         }
     }
 
+    /// A matte of `kind`'s size for frame `sequence`, every weight `value`.
+    fn matte_of_kind(kind: SegmenterKind, sequence: u64, value: u8) -> Matte {
+        let mut matte = Matte::new(kind.width(), kind.height()).unwrap();
+        matte.alpha_mut().fill(value);
+        matte.commit(stamp(1, sequence));
+        matte
+    }
+
+    /// Two empty mattes, one of each size, as the output thread holds them.
+    fn empty_pair() -> [Matte; 2] {
+        mattes().unwrap()
+    }
+
+    /// What `copy_for(frame)` gives into a pair: the index, the stamp's
+    /// sequence and the first weight of the matte found, and whether the
+    /// other matte of the pair is unstamped and all zero.
+    fn pair_for(
+        store: &MatteStore,
+        frame: FrameStamp,
+        out: &mut [Matte; 2],
+    ) -> Option<(usize, u64, u8)> {
+        let found = store.copy_for(frame, out)?;
+        let other = &out[1 - found];
+        assert!(other.stamp().is_none() && other.alpha().iter().all(|&a| a == 0));
+        let matte = &out[found];
+        Some((
+            found,
+            matte.stamp().map_or(0, FrameStamp::sequence),
+            matte.alpha()[0],
+        ))
+    }
+
+    /// Each size keeps its own four slots: four square mattes do not push
+    /// a landscape one out; the newest usable over both sizes is given, in
+    /// the slot of its own size, and the other slot of `out` is cleared.
     #[test]
-    fn smoothed_matte_older_than_bound_is_absent() {
+    fn the_store_keeps_each_size_apart_and_gives_the_newest_usable() {
         let store = MatteStore::new().unwrap();
-        assert!(store.put(&matte_of(1, 5, 9), store.count()));
-        assert_eq!(given_for(&store, stamp(1, 6)), Some((5, 9)));
-        assert_eq!(given_for(&store, stamp(1, 7)), None);
+        let (landscape, multiclass) = (SegmenterKind::Landscape, SegmenterKind::Multiclass);
+        assert!(store.put(&matte_of_kind(landscape, 4, 40), store.count()));
+        for sequence in [1, 2, 3, 5] {
+            assert!(store.put(&matte_of_kind(multiclass, sequence, 50), store.count()));
+        }
+        let mut out = empty_pair();
+        assert_eq!(pair_for(&store, stamp(1, 4), &mut out), Some((0, 4, 40)));
+        assert_eq!(pair_for(&store, stamp(1, 5), &mut out), Some((1, 5, 50)));
+        assert_eq!(pair_for(&store, stamp(1, 4), &mut out), Some((0, 4, 40)));
+        let mut odd = Matte::new(64, 64).unwrap();
+        odd.commit(stamp(1, 6));
+        assert!(!store.put(&odd, store.count()), "a third size is refused");
     }
 
-    // --- The smoothing ---
-
-    /// A thirtieth of a second, to the nanosecond.
-    const PERIOD_NANOS: u64 = 33_333_333;
-
-    fn weight(previous_nanos: u64, input_nanos: u64) -> Smoothing {
-        smoothing(
-            Some(stamp_at(1, 1, previous_nanos)),
-            stamp_at(1, 2, input_nanos),
-        )
-    }
-
-    fn blend_weight(step: Smoothing) -> f32 {
-        match step {
-            Smoothing::Blend(w) => w,
-            other => panic!("not a blend: {other:?}"),
+    /// With nothing usable both destinations are cleared.
+    #[test]
+    fn copy_for_clears_both_when_it_finds_none() {
+        let store = MatteStore::new().unwrap();
+        let mut out = [
+            matte_of_kind(SegmenterKind::Landscape, 5, 9),
+            matte_of_kind(SegmenterKind::Multiclass, 5, 9),
+        ];
+        assert_eq!(store.copy_for(stamp(1, 5), &mut out), None);
+        for matte in &out {
+            assert_eq!(matte.stamp(), None);
+            assert!(matte.alpha().iter().all(|&a| a == 0));
         }
     }
 
-    fn close(a: f32, b: f32) -> bool {
-        (a - b).abs() < 1e-5
+    /// A clear empties the slots of both sizes.
+    #[test]
+    fn a_clear_empties_both_sizes() {
+        let store = MatteStore::new().unwrap();
+        assert!(store.put(
+            &matte_of_kind(SegmenterKind::Landscape, 5, 9),
+            store.count()
+        ));
+        assert!(store.put(
+            &matte_of_kind(SegmenterKind::Multiclass, 5, 9),
+            store.count()
+        ));
+        store.clear();
+        assert_eq!(store.copy_for(stamp(1, 5), &mut empty_pair()), None);
     }
 
+    /// The forget zeroes the whole of both long buffers and clears both
+    /// working mattes.
     #[test]
-    fn the_smoothing_weight_decays_with_the_gap() {
-        let start = 1_000_000_000;
-        let one = blend_weight(weight(start, start + PERIOD_NANOS));
-        assert!(close(one, 0.75), "{one}");
-        let two = blend_weight(weight(start, start + 2 * PERIOD_NANOS));
-        assert!(close(two, 0.5625), "{two}");
-        let thirty = blend_weight(weight(start, start + 1_000_000_000));
-        assert!(close(thirty, 0.75_f32.powi(30)), "{thirty}");
-        assert!((1.7e-4..1.9e-4).contains(&thirty), "{thirty}");
-        assert_eq!(weight(start, start), Smoothing::Unchanged);
-        // 15 frames a second: one frame is two periods.
-        let fifteen = blend_weight(weight(start, start + 66_666_667));
-        assert!(close(fifteen, 0.5625), "{fifteen}");
-        // A gap split in two composes to the weight of the whole gap.
-        let (a, b) = (12_345_678, 45_678_901);
-        let whole = blend_weight(weight(start, start + a + b));
-        let parts = blend_weight(weight(start, start + a)) * blend_weight(weight(start, start + b));
-        assert!(close(whole, parts), "{whole} {parts}");
+    fn forget_zeroes_both_sizes() {
+        let mut buffers = MatteBuffers::new().unwrap();
+        assert_eq!(buffers.probabilities.len(), SEGMENT_MAX_LEN);
+        assert_eq!(buffers.own.len(), SEGMENT_MAX_INPUT_LEN);
+        buffers.probabilities.fill(0.5);
+        buffers.work = [
+            matte_of_kind(SegmenterKind::Landscape, 1, 7),
+            matte_of_kind(SegmenterKind::Multiclass, 1, 7),
+        ];
+        buffers.forget();
+        assert!(all(&buffers.probabilities, 0.0));
+        for matte in &buffers.work {
+            assert_eq!(matte.stamp(), None);
+            assert!(matte.alpha().iter().all(|&a| a == 0));
+        }
     }
 
+    /// Both kinds use Jitsi's bounds until the multiclass kind's are
+    /// measured (the design's §6).
     #[test]
-    fn the_smoothing_resets_on_a_negative_gap_and_another_generation() {
-        assert_eq!(weight(2_000_000_000, 1_000_000_000), Smoothing::Reset);
-        let other = smoothing(Some(stamp(1, 1)), stamp(2, 2));
-        assert_eq!(other, Smoothing::Reset);
-        assert_eq!(smoothing(None, stamp(1, 2)), Smoothing::Reset);
+    fn the_smoothstep_bounds_are_the_landscape_ones_for_both_kinds() {
+        for kind in [SegmenterKind::Landscape, SegmenterKind::Multiclass] {
+            assert_eq!(smoothstep_bounds(kind), (0.10, 0.50), "{kind:?}");
+        }
     }
 
-    /// A second without a run leaves nothing of the old outline: the
-    /// weight is by time, not by run.
-    #[test]
-    fn a_starved_matte_thread_does_not_show_an_old_outline() {
-        let mut state = [1.0_f32; 8];
-        let probabilities = [0.0_f32; 8];
-        let step = weight(1_000_000_000, 2_000_000_000);
-        assert!(smooth(step, &probabilities, &mut state));
-        let mut alpha = [7_u8; 8];
-        matte_alpha(&state, &mut alpha);
-        assert_eq!(alpha, [0; 8]);
+    /// The stamp of frame `sequence` of generation 1 captured at `millis`.
+    fn stamp_ms(sequence: u64, millis: u64) -> FrameStamp {
+        stamp_at(1, sequence, millis * 1_000_000)
     }
 
+    /// A stored matte of frame 5 at 1000 ms: the frame before at any time;
+    /// an older one under 200 ms and six frames; not at 200 ms, nor seven
+    /// frames back however near in time.
     #[test]
-    fn smooth_resets_blends_and_leaves_alone() {
-        let mut state = [0.2_f32, 0.8];
-        assert!(smooth(Smoothing::Reset, &[0.6, 0.4], &mut state));
-        assert_eq!(state, [0.6, 0.4]);
-        assert!(smooth(Smoothing::Blend(0.75), &[1.0, 0.0], &mut state));
-        assert!(close(state[0], 0.25 + 0.75 * 0.6) && close(state[1], 0.75 * 0.4));
-        let before = state;
-        assert!(!smooth(Smoothing::Unchanged, &[1.0, 1.0], &mut state));
-        assert_eq!(state, before);
+    fn a_matte_past_the_rule_is_absent() {
+        let store = MatteStore::new().unwrap();
+        let mut matte = matte_of(1, 5, 9);
+        matte.commit(stamp_ms(5, 1000));
+        assert!(store.put(&matte, store.count()));
+        assert_eq!(given_for(&store, stamp_ms(6, 1600)), Some((5, 9)));
+        assert_eq!(given_for(&store, stamp_ms(7, 1066)), Some((5, 9)));
+        assert_eq!(given_for(&store, stamp_ms(7, 1200)), None);
+        assert_eq!(given_for(&store, stamp_ms(12, 1007)), None);
+    }
+
+    /// Of mattes 4 and 5 (1000 and 1033 ms), the newest the rule allows:
+    /// 5 for frame 7 and for frame 10 at 165 ms after it; none for frame
+    /// 11 at 200 ms after 5 (and seven frames after 4).
+    #[test]
+    fn the_store_gives_the_newest_matte_the_rule_allows() {
+        let store = MatteStore::new().unwrap();
+        for (sequence, millis, value) in [(4, 1000, 44), (5, 1033, 45)] {
+            let mut matte = matte_of(1, sequence, value);
+            matte.commit(stamp_ms(sequence, millis));
+            assert!(store.put(&matte, store.count()));
+        }
+        assert_eq!(given_for(&store, stamp_ms(7, 1099)), Some((5, 45)));
+        assert_eq!(given_for(&store, stamp_ms(10, 1198)), Some((5, 45)));
+        assert_eq!(given_for(&store, stamp_ms(11, 1233)), None);
     }
 
     #[test]
     fn the_smoothstep_is_exact_at_its_bounds() {
-        let state = [
+        let probabilities = [
             f32::NEG_INFINITY,
             -1.0,
             0.0,
@@ -1356,7 +1704,11 @@ mod tests {
             0.40,
         ];
         let mut alpha = [9_u8; 11];
-        matte_alpha(&state, &mut alpha);
+        matte_alpha(
+            &probabilities,
+            &mut alpha,
+            smoothstep_bounds(SegmenterKind::Landscape),
+        );
         assert_eq!(alpha[..9], [0, 0, 0, 0, 255, 255, 255, 255, 0]);
         // Off the rounding edge (39.84 and 215.16), by the formula itself.
         let exact = |x: f32| {
@@ -1365,6 +1717,168 @@ mod tests {
         };
         assert_eq!(alpha[9..], [exact(0.20), exact(0.40)]);
         assert_eq!(alpha[9..], [40, 215]);
+    }
+
+    // --- The blur of the probabilities ---
+
+    /// The landscape kind's plane size, 256 x 144.
+    const W: usize = SEGMENT_WIDTH;
+    const H: usize = SEGMENT_HEIGHT;
+
+    /// A `width` x `height` plane holding `value(x, y)`.
+    fn plane(width: usize, height: usize, value: impl Fn(usize, usize) -> f32) -> Vec<f32> {
+        (0..width * height)
+            .map(|i| value(i % width, i / width))
+            .collect()
+    }
+
+    /// The landscape matte of `probabilities` blurred in place.
+    fn blurred_matte(probabilities: &mut [f32]) -> Vec<u8> {
+        blur_probabilities(probabilities, W, H);
+        let mut alpha = vec![0_u8; probabilities.len()];
+        matte_alpha(
+            probabilities,
+            &mut alpha,
+            smoothstep_bounds(SegmenterKind::Landscape),
+        );
+        alpha
+    }
+
+    /// A single 1.0 spreads as the kernel in sixteenths: inside the plane,
+    /// at the top-left and bottom-right corners and on the top edge, where
+    /// the edge values repeat past the plane.
+    #[test]
+    fn the_blur_of_a_single_one_is_the_kernel() {
+        let check = |(at_x, at_y): (usize, usize), sixteenths: &[(usize, usize, f32)]| {
+            let mut p = plane(W, H, |x, y| f32::from(u8::from((x, y) == (at_x, at_y))));
+            blur_probabilities(&mut p, W, H);
+            let mut expected = vec![0.0_f32; W * H];
+            for &(x, y, n) in sixteenths {
+                expected[y * W + x] = n / 16.0;
+            }
+            assert_eq!(p, expected, "a one at ({at_x}, {at_y})");
+        };
+        check(
+            (100, 50),
+            &[
+                (99, 49, 1.0),
+                (100, 49, 2.0),
+                (101, 49, 1.0),
+                (99, 50, 2.0),
+                (100, 50, 4.0),
+                (101, 50, 2.0),
+                (99, 51, 1.0),
+                (100, 51, 2.0),
+                (101, 51, 1.0),
+            ],
+        );
+        check(
+            (0, 0),
+            &[(0, 0, 9.0), (1, 0, 3.0), (0, 1, 3.0), (1, 1, 1.0)],
+        );
+        check(
+            (255, 143),
+            &[
+                (255, 143, 9.0),
+                (254, 143, 3.0),
+                (255, 142, 3.0),
+                (254, 142, 1.0),
+            ],
+        );
+        check(
+            (10, 0),
+            &[
+                (9, 0, 3.0),
+                (10, 0, 6.0),
+                (11, 0, 3.0),
+                (9, 1, 1.0),
+                (10, 1, 2.0),
+                (11, 1, 1.0),
+            ],
+        );
+    }
+
+    /// A constant plane keeps every value bit for bit, at both sizes.
+    #[test]
+    fn a_constant_plane_is_unchanged_bit_for_bit() {
+        for kind in [SegmenterKind::Landscape, SegmenterKind::Multiclass] {
+            let mut p = vec![0.3_f32; kind.len()];
+            blur_probabilities(&mut p, kind.width(), kind.height());
+            assert!(
+                p.iter().all(|v| v.to_bits() == 0.3_f32.to_bits()),
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// A step 0, 0, 1, 1 across gives the bytes 0, 81, 255, 255 across
+    /// every row; the same step down gives them down every column.
+    #[test]
+    fn a_vertical_and_a_horizontal_step_edge_give_these_bytes() {
+        let across = blurred_matte(&mut plane(W, H, |x, _| f32::from(u8::from(x >= 128))));
+        for (i, &a) in across.iter().enumerate() {
+            let want = match i % W {
+                ..127 => 0,
+                127 => 81,
+                _ => 255,
+            };
+            assert_eq!(a, want, "a column edge, texel {i}");
+        }
+        let down = blurred_matte(&mut plane(W, H, |_, y| f32::from(u8::from(y >= 72))));
+        for (i, &a) in down.iter().enumerate() {
+            let want = match i / W {
+                ..71 => 0,
+                71 => 81,
+                _ => 255,
+            };
+            assert_eq!(a, want, "a row edge, texel {i}");
+        }
+    }
+
+    /// Ones on both sides of a gap one texel wide close it (255); a gap two
+    /// texels wide is tinted (81, 81): the blur's stated cost.
+    #[test]
+    fn a_one_texel_gap_closes_and_a_two_texel_gap_is_tinted() {
+        let one = blurred_matte(&mut plane(W, H, |x, _| f32::from(u8::from(x != 100))));
+        assert!(one.iter().all(|&a| a == 255), "the one-texel gap closes");
+        let two = blurred_matte(&mut plane(W, H, |x, _| {
+            f32::from(u8::from(x != 100 && x != 101))
+        }));
+        for (i, &a) in two.iter().enumerate() {
+            let want = if matches!(i % W, 100 | 101) { 81 } else { 255 };
+            assert_eq!(a, want, "texel {i}");
+        }
+    }
+
+    /// NaN and -inf at the centre of a plane of 1.0 are read as 0.0 there
+    /// (the whole matte 255); +inf and 2.0 at the centre of a plane of 0.0
+    /// as 1.0 there (81 at the centre, 3 beside it, 0 elsewhere).
+    #[test]
+    fn the_blur_cleans_non_finite_and_out_of_range_values() {
+        let (cx, cy) = (100, 50);
+        let with = |around: f32, centre: f32| {
+            blurred_matte(&mut plane(W, H, |x, y| {
+                if (x, y) == (cx, cy) { centre } else { around }
+            }))
+        };
+        let reference = with(1.0, 0.0);
+        assert!(reference.iter().all(|&a| a == 255), "premise");
+        for centre in [f32::NAN, f32::NEG_INFINITY] {
+            assert_eq!(with(1.0, centre), reference, "{centre} in ones");
+        }
+        let reference = with(0.0, 1.0);
+        for (i, &a) in reference.iter().enumerate() {
+            let (x, y) = (i % W, i / W);
+            let want = match (x.abs_diff(cx), y.abs_diff(cy)) {
+                (0, 0) => 81,
+                (0, 1) | (1, 0) => 3,
+                _ => 0,
+            };
+            assert_eq!(a, want, "({x}, {y})");
+        }
+        for centre in [f32::INFINITY, 2.0] {
+            assert_eq!(with(0.0, centre), reference, "{centre} in zeros");
+        }
     }
 
     // --- The matte thread ---
@@ -1396,11 +1910,24 @@ mod tests {
         alive: usize,
         /// Whether the probabilities were all zero as each run began.
         zero_on_entry: Vec<bool>,
+        /// Each build's kind in turn; landscape once they run out.
+        kinds: std::collections::VecDeque<SegmenterKind>,
+        /// The build (counted from 1) that panics, if any.
+        panics_at_build: Option<usize>,
+        /// A multiclass segmenter's run writes this, by index, in place of
+        /// the run's script: outputs that are not uniform, per kind.
+        multiclass_pattern: Option<fn(usize) -> f32>,
+        /// A landscape segmenter's run writes this, by index over the whole
+        /// buffer (its kind's part and past it), in place of the run's
+        /// script.
+        landscape_pattern: Option<fn(usize) -> f32>,
+        /// A multiclass segmenter's next run panics.
+        multiclass_run_panics: bool,
     }
 
     type Shared = Arc<Mutex<Script>>;
 
-    struct Fake(Shared);
+    struct Fake(Shared, SegmenterKind);
 
     impl Drop for Fake {
         fn drop(&mut self) {
@@ -1412,10 +1939,36 @@ mod tests {
         fn segment(&mut self, _: &[f32], probabilities: &mut [f32]) -> Result<(), StageError> {
             let mut script = super::super::lock(&self.0);
             script.zero_on_entry.push(all(probabilities, 0.0));
+            if self.1 == SegmenterKind::Multiclass {
+                if std::mem::take(&mut script.multiclass_run_panics) {
+                    drop(script);
+                    panic!("the fake multiclass run panics");
+                }
+                if let Some(pattern) = script.multiclass_pattern {
+                    for (i, p) in probabilities.iter_mut().enumerate() {
+                        *p = pattern(i);
+                    }
+                    return Ok(());
+                }
+            }
+            if self.1 == SegmenterKind::Landscape
+                && let Some(pattern) = script.landscape_pattern
+            {
+                for (i, p) in probabilities.iter_mut().enumerate() {
+                    *p = pattern(i);
+                }
+                return Ok(());
+            }
             if let Some(p) = script.runs.pop_front().unwrap_or(Ok(Some(1.0)))? {
                 probabilities.fill(p);
             }
+            // `Ok(None)` breaks `Segment::segment`'s contract on purpose, to
+            // show what a forget leaves behind.
             Ok(())
+        }
+
+        fn kind(&self) -> SegmenterKind {
+            self.1
         }
     }
 
@@ -1441,11 +1994,41 @@ mod tests {
     }
 
     /// Runs `run` on a thread of its own, with the test seam set when
-    /// `panic_after_run`.
+    /// `panic_after_run`, and no preparation slot.
     fn start(
         link: &Arc<MatteLink>,
         script: &Shared,
         panic_after_run: bool,
+    ) -> std::thread::JoinHandle<MatteBuffers> {
+        start_with_slot(link, script, panic_after_run, None)
+    }
+
+    /// The flags of a loop of a fresh source whose choice allows the
+    /// multiclass model, the effect on.
+    fn wanted_flags() -> Arc<Flags> {
+        let flags = Arc::new(Flags::new(
+            Arc::new(Preparing::new()),
+            Arc::new(SegmenterChoice::new(SegmenterKind::Multiclass)),
+        ));
+        flags.set_wanted(true);
+        flags
+    }
+
+    /// A slot holding a ready multiclass fake of `script`.
+    fn ready_slot(script: &Shared) -> Arc<PreparedSlot<Fake>> {
+        let slot = Arc::new(PreparedSlot::new(wanted_flags()));
+        super::super::lock(script).alive += 1;
+        slot.put(Fake(Arc::clone(script), SegmenterKind::Multiclass));
+        assert!(slot.flags.waits(), "premise: ready");
+        slot
+    }
+
+    /// As [`start`], with the loop's preparation slot.
+    fn start_with_slot(
+        link: &Arc<MatteLink>,
+        script: &Shared,
+        panic_after_run: bool,
+        slot: Option<Arc<PreparedSlot<Fake>>>,
     ) -> std::thread::JoinHandle<MatteBuffers> {
         let (link, script) = (Arc::clone(link), Arc::clone(script));
         std::thread::spawn(move || {
@@ -1453,12 +2036,19 @@ mod tests {
             let make = || {
                 let mut shared = super::super::lock(&script);
                 shared.built += 1;
+                if shared.panics_at_build == Some(shared.built) {
+                    drop(shared);
+                    panic!("the fake segmenter's build panics");
+                }
                 shared.builds.pop_front().unwrap_or(Ok(()))?;
                 shared.alive += 1;
-                Ok(Fake(Arc::clone(&script)))
+                let kind = shared.kinds.pop_front().unwrap_or(SegmenterKind::Landscape);
+                Ok(Fake(Arc::clone(&script), kind))
             };
-            let _done = MatteDone(&link);
-            run(&link, make, MatteBuffers::new().unwrap())
+            let slot = slot.as_deref();
+            let _done = MatteDone(&link, slot);
+            let clock = stepping_clock(0, 0);
+            run(&link, make, MatteBuffers::new().unwrap(), slot, &clock)
         })
     }
 
@@ -1477,9 +2067,17 @@ mod tests {
     /// reads (so an unread failure holds nothing back). Returns the report
     /// and the box it posted.
     fn step(link: &MatteLink, at: FrameStamp) -> (Report, *const f32) {
+        step_kind(link, at, SegmenterKind::Landscape)
+    }
+
+    /// As [`step`], for an input of `kind`.
+    fn step_kind(link: &MatteLink, at: FrameStamp, kind: SegmenterKind) -> (Report, *const f32) {
         let mut own = input_of(0.5);
         let posted = own.as_ptr();
-        assert!(post(&link.mailbox, &mut own, at), "premise: posted");
+        assert!(
+            post_kind(&link.mailbox, &mut own, at, kind),
+            "premise: posted"
+        );
         wait_until(link, |mail| {
             mail.waiting.is_none() && mail.in_flight.is_none() && mail.report != Report::default()
         });
@@ -1552,10 +2150,60 @@ mod tests {
         assert!(all(&buffers.own, 0.0));
     }
 
+    /// A run of 1.0 everywhere, then one period later a run of 0.3: the
+    /// second matte is exactly the smoothstep of 0.3, so nothing of the
+    /// earlier run weighs in it.
+    #[test]
+    fn a_matte_is_made_from_its_own_frames_probabilities_whatever_came_before() {
+        let link = link();
+        let script = Shared::default();
+        super::super::lock(&script)
+            .runs
+            .extend([Ok(Some(1.0)), Ok(Some(0.3))]);
+        let thread = start(&link, &script, false);
+        assert!(step(&link, stamp(1, 1)).0.built.is_some(), "premise: built");
+        assert_eq!(step(&link, stamp(1, 2)).0.successes, [1, 0]);
+        assert_eq!(step(&link, stamp(1, 3)).0.successes, [1, 0]);
+        let kind = SegmenterKind::Landscape;
+        let mut expected = Matte::new(kind.width(), kind.height()).unwrap();
+        matte_alpha(
+            &vec![0.3; kind.len()],
+            expected.alpha_mut(),
+            smoothstep_bounds(kind),
+        );
+        let mut out = empty_pair();
+        assert_eq!(link.store.copy_for(stamp(1, 3), &mut out), Some(0));
+        assert_eq!(out[0].stamp(), Some(stamp(1, 3)));
+        assert_eq!(out[0].alpha(), expected.alpha());
+        stop(&link, thread);
+    }
+
+    /// Two inputs of one generation with the same capture time each make
+    /// their matte: the frame of the second is given the second's.
+    #[test]
+    fn two_inputs_with_equal_capture_time_each_make_their_matte() {
+        const AT: u64 = 1_000_000_000;
+        let link = link();
+        let script = Shared::default();
+        super::super::lock(&script)
+            .runs
+            .extend([Ok(Some(1.0)), Ok(Some(0.0))]);
+        let thread = start(&link, &script, false);
+        let built = step(&link, stamp_at(1, 1, AT - 33_333_333)).0;
+        assert!(built.built.is_some(), "premise: built");
+        assert_eq!(step(&link, stamp_at(1, 2, AT)).0.successes, [1, 0]);
+        assert_eq!(step(&link, stamp_at(1, 3, AT)).0.successes, [1, 0]);
+        let mut out = empty_pair();
+        assert_eq!(link.store.copy_for(stamp_at(1, 3, AT), &mut out), Some(0));
+        assert_eq!(out[0].stamp(), Some(stamp_at(1, 3, AT)));
+        assert!(out[0].alpha().iter().all(|&a| a == 0), "the second's matte");
+        stop(&link, thread);
+    }
+
     /// The seam's panic after a run that answered is caught as `Panic`, a
     /// counted failure, and the segmenter is dropped.
     #[test]
-    fn a_panic_in_the_smoothing_is_a_counted_failure() {
+    fn a_panic_in_making_the_matte_is_a_counted_failure() {
         let link = link();
         let script = Shared::default();
         let thread = start(&link, &script, true);
@@ -1565,69 +2213,753 @@ mod tests {
             report.failure,
             Some(Failure {
                 kind: FailureKind::Panic,
-                stamp: stamp(1, 2)
+                stamp: stamp(1, 2),
+                segmenter: SegmenterKind::Landscape,
             })
         );
-        assert_eq!(report.successes, 0);
+        assert_eq!(report.successes, [0, 0]);
         assert_eq!(super::super::lock(&script).alive, 0, "dropped");
         let buffers = stop(&link, thread);
         assert!(all(&buffers.own, 0.0), "no picture kept after the panic");
-        assert!(all(&buffers.state, 0.0) && all(&buffers.probabilities, 0.0));
-        assert_eq!(buffers.work.stamp(), None);
+        assert!(all(&buffers.probabilities, 0.0));
+        assert!(buffers.work.iter().all(|matte| matte.stamp().is_none()));
     }
 
     #[test]
-    fn drop_all_zeroes_the_state_the_probabilities_and_the_working_matte() {
+    fn drop_all_zeroes_the_probabilities_and_the_working_matte() {
         let link = link();
         let script = Shared::default();
         let thread = start(&link, &script, false);
         step(&link, stamp(1, 1));
-        assert_eq!(step(&link, stamp(1, 2)).0.successes, 1);
+        assert_eq!(step(&link, stamp(1, 2)).0.successes, [1, 0]);
         assert!(
-            link.store.copy_for(stamp(1, 2), &mut empty_matte()),
+            link.store
+                .copy_for(stamp(1, 2), &mut empty_pair())
+                .is_some(),
             "premise"
         );
         link.mailbox.section(|desk| desk.drop_all());
         // The next input is built, not run: the drop came first and the
-        // build writes none of the three.
+        // build writes neither.
         assert_eq!(step(&link, stamp(1, 3)).0.built, Some(stamp(1, 3)));
         assert_eq!(super::super::lock(&script).built, 2);
         assert_eq!(super::super::lock(&script).alive, 1);
         let buffers = stop(&link, thread);
-        assert!(all(&buffers.state, 0.0), "state");
         assert!(all(&buffers.probabilities, 0.0), "probabilities");
-        assert_eq!(buffers.work.stamp(), None, "working matte");
-        assert!(buffers.work.alpha().iter().all(|&a| a == 0));
+        for matte in &buffers.work {
+            assert_eq!(matte.stamp(), None, "working matte");
+            assert!(matte.alpha().iter().all(|&a| a == 0));
+        }
     }
 
-    /// A forget zeroes the probabilities (the next run finds them zero) and
-    /// the smoothing's past (the next run resets instead of blending in
-    /// the old outline), and keeps the segmenter (no build).
+    /// A forget zeroes the probabilities (the next run finds them zero, so
+    /// a run that answers without writing makes no outline of an earlier
+    /// frame) and keeps the segmenter (no build).
     #[test]
-    fn forget_zeroes_the_state_the_probabilities_and_the_working_matte_and_keeps_the_segmenter() {
+    fn forget_zeroes_the_probabilities_and_the_working_matte_and_keeps_the_segmenter() {
         let link = link();
         let script = Shared::default();
-        // The third run writes no probabilities: what it smooths is what the
-        // forget left.
+        // The third run writes no probabilities: its matte is made from
+        // what the forget left.
         super::super::lock(&script)
             .runs
             .extend([Ok(Some(1.0)), Ok(None)]);
         let thread = start(&link, &script, false);
         step(&link, stamp(1, 1));
-        assert_eq!(step(&link, stamp(1, 2)).0.successes, 1);
+        assert_eq!(step(&link, stamp(1, 2)).0.successes, [1, 0]);
         link.mailbox.section(|desk| desk.forget());
-        assert_eq!(step(&link, stamp(1, 3)).0.successes, 1, "run, not built");
+        assert_eq!(
+            step(&link, stamp(1, 3)).0.successes,
+            [1, 0],
+            "run, not built"
+        );
         {
             let script = super::super::lock(&script);
             assert_eq!((script.built, script.alive), (1, 1), "the segmenter kept");
             assert_eq!(script.zero_on_entry, [true, true], "probabilities zeroed");
         }
         let buffers = stop(&link, thread);
-        assert_eq!(buffers.work.stamp(), Some(stamp(1, 3)));
+        assert_eq!(buffers.work[0].stamp(), Some(stamp(1, 3)));
         assert!(
-            buffers.work.alpha().iter().all(|&a| a == 0),
-            "no blend with the outline from before the forget"
+            buffers.work[0].alpha().iter().all(|&a| a == 0),
+            "no outline from before the forget"
         );
-        assert!(all(&buffers.state, 0.0));
+    }
+
+    // --- Two kinds ---
+
+    /// A take records the posted kind, and the step builds only for a
+    /// landscape input while the thread holds no segmenter: a multiclass
+    /// input is never a build (its segmenter comes from the slot).
+    #[test]
+    fn a_build_is_only_ever_a_landscape_input() {
+        let mailbox = Mailbox::new();
+        let store = MatteStore::new().unwrap();
+        let mut own = input_of(0.0);
+        for (sequence, kind, holds, build) in [
+            (1, SegmenterKind::Multiclass, false, false),
+            (2, SegmenterKind::Multiclass, true, false),
+            (3, SegmenterKind::Landscape, false, true),
+            (4, SegmenterKind::Landscape, true, false),
+        ] {
+            let mut input = input_of(1.0);
+            assert!(post_kind(&mailbox, &mut input, stamp(1, sequence), kind));
+            let next = mailbox.try_next(&mut own, &store, holds);
+            assert!(
+                matches!(next, Some(Next::Input { kind: taken, .. }) if taken == kind),
+                "{next:?}"
+            );
+            let in_flight = mailbox.section(|desk| desk.in_flight()).unwrap();
+            assert_eq!(
+                (in_flight.kind, in_flight.build),
+                (kind, build),
+                "{sequence}"
+            );
+            mailbox.finish(Outcome::Ran);
+        }
+    }
+
+    /// One unread report holding a landscape run and a multiclass run (a
+    /// switch between two reads) counts each by its kind.
+    #[test]
+    fn successes_are_counted_by_the_kind_that_ran() {
+        let mailbox = Mailbox::new();
+        let store = MatteStore::new().unwrap();
+        let mut own = input_of(0.0);
+        for (sequence, kind) in [
+            (1, SegmenterKind::Landscape),
+            (2, SegmenterKind::Multiclass),
+            (3, SegmenterKind::Multiclass),
+        ] {
+            let mut input = input_of(1.0);
+            assert!(post_kind(&mailbox, &mut input, stamp(1, sequence), kind));
+            assert!(mailbox.try_next(&mut own, &store, true).is_some());
+            mailbox.finish(Outcome::Ran);
+        }
+        let report = mailbox.section(|desk| desk.take_report());
+        assert_eq!(report.successes, [1, 2]);
+    }
+
+    /// A multiclass input meeting an empty slot is "not ready": the step
+    /// touches nothing it holds, and the report says so.
+    #[test]
+    fn a_multiclass_input_with_an_empty_slot_is_not_ready_and_keeps_what_is_held() {
+        let store = MatteStore::new().unwrap();
+        let script = Shared::default();
+        super::super::lock(&script).alive = 1;
+        let mut segmenter = Some(Fake(Arc::clone(&script), SegmenterKind::Landscape));
+        let mut buffers = MatteBuffers::new().unwrap();
+        let slot = PreparedSlot::new(wanted_flags());
+        let mut make = || -> Result<Fake, StageError> { panic!("not a build") };
+        let mut taken = Taken {
+            segmenter: &mut segmenter,
+            buffers: &mut buffers,
+            slot: Some(&slot),
+            clock: &stepping_clock(0, 0),
+            runs: &RunTimes::default(),
+        };
+        let input = (stamp(1, 2), SegmenterKind::Multiclass);
+        let outcome = taken.step(&store, &mut make, input, store.count());
+        assert_eq!(outcome, Outcome::NotReady);
+        assert_eq!(
+            segmenter.as_ref().map(Segment::kind),
+            Some(SegmenterKind::Landscape)
+        );
+        let mailbox = Mailbox::new();
+        let mut own = input_of(1.0);
+        assert!(post_kind(
+            &mailbox,
+            &mut own,
+            stamp(1, 2),
+            SegmenterKind::Multiclass
+        ));
+        assert!(mailbox.try_next(&mut input_of(0.0), &store, true).is_some());
+        mailbox.finish(Outcome::NotReady);
+        let report = mailbox.section(|desk| desk.take_report());
+        assert!(report.not_ready && report.failure.is_none(), "{report:?}");
+    }
+
+    /// At a multiclass input the ready segmenter is taken from the slot
+    /// and that very input runs in the same step: a success of the
+    /// multiclass kind, no build, the slot emptied, the landscape one gone.
+    #[test]
+    fn a_multiclass_input_takes_the_ready_segmenter_and_runs_it_in_that_step() {
+        let link = link();
+        let script = Shared::default();
+        let slot = ready_slot(&script);
+        let thread = start_with_slot(&link, &script, false, Some(Arc::clone(&slot)));
+        assert!(step(&link, stamp(1, 1)).0.built.is_some(), "premise");
+        assert_eq!(step(&link, stamp(1, 2)).0.successes, [1, 0]);
+        let switched = step_kind(&link, stamp(1, 3), SegmenterKind::Multiclass).0;
+        assert_eq!((switched.built, switched.successes), (None, [0, 1]));
+        assert!(!slot.flags.waits() && slot.take().is_none());
+        {
+            let script = super::super::lock(&script);
+            assert_eq!((script.built, script.alive), (1, 1), "one built, one alive");
+        }
+        let mut out = empty_pair();
+        assert_eq!(link.store.copy_for(stamp(1, 3), &mut out), Some(1));
+        stop(&link, thread);
+    }
+
+    /// A column edge, the person from column 128 on, in the landscape
+    /// kind's part; zero past it.
+    fn landscape_edge(i: usize) -> f32 {
+        f32::from(u8::from(
+            i < SegmenterKind::Landscape.len() && i % SEGMENT_WIDTH >= 128,
+        ))
+    }
+
+    /// [`landscape_edge`] with 1.0 past the landscape kind's part.
+    fn landscape_edge_ones_past(i: usize) -> f32 {
+        if i < SegmenterKind::Landscape.len() {
+            landscape_edge(i)
+        } else {
+            1.0
+        }
+    }
+
+    /// The matte of [`landscape_edge`] blurred, by hand: 0, 81, 255, 255
+    /// across columns 126 to 129 of every row.
+    fn landscape_edge_bytes() -> Vec<u8> {
+        (0..SegmenterKind::Landscape.len())
+            .map(|i| match i % SEGMENT_WIDTH {
+                ..127 => 0,
+                127 => 81,
+                _ => 255,
+            })
+            .collect()
+    }
+
+    /// The multiclass kind's pattern (256 x 256): in columns 64 on, a
+    /// column edge over every row (the person from column 192 on); in
+    /// columns below 64, a row edge near the bottom (the person from row
+    /// 254 on).
+    fn multiclass_edges(i: usize) -> f32 {
+        let (x, y) = (i % 256, i / 256);
+        f32::from(u8::from(if x < 64 { y >= 254 } else { x >= 192 }))
+    }
+
+    /// The matte of [`multiclass_edges`] blurred, by hand: each edge's
+    /// bytes 0, 81, 255. Where the row edge's band ends (columns 63 and
+    /// 64), rows 254 and 255 hold a short column edge 1 | 0; the pass
+    /// across makes them 0.75 at column 63 and 0.25 at column 64, and the
+    /// pass down gives three bytes off the one-dimensional rule:
+    /// (63, 253) = (0 + 2 * 0 + 0.75) / 4 = 0.1875; (64, 254) =
+    /// (0 + 2 * 0.25 + 0.25) / 4 = 0.1875; (64, 255) = (0.25 + 2 * 0.25 +
+    /// 0.25) / 4 = 0.25 (the bottom row repeats itself). The smoothstep
+    /// (0.10, 0.50) of 0.1875 is 0.1226 * 255 = 31.27, so 31; of 0.25 is
+    /// 0.3164 * 255 = 80.68, so 81.
+    fn multiclass_edges_bytes() -> Vec<u8> {
+        (0..SegmenterKind::Multiclass.len())
+            .map(|i| match (i % 256, i / 256) {
+                (63, 253) | (64, 254) => 31,
+                (64, 255) => 81,
+                (..64, 253) => 81,
+                (..64, 254..) => 255,
+                (..64, _) => 0,
+                (191, _) => 81,
+                (192.., _) => 255,
+                _ => 0,
+            })
+            .collect()
+    }
+
+    /// The matte one [`Taken::step`] stores for a run of `kind` whose fake
+    /// segmenter writes `pattern` by index (a multiclass one taken from
+    /// the slot).
+    fn stepped_matte(kind: SegmenterKind, pattern: fn(usize) -> f32) -> Vec<u8> {
+        let store = MatteStore::new().unwrap();
+        let script = Shared::default();
+        let (mut segmenter, slot) = match kind {
+            SegmenterKind::Landscape => {
+                let mut shared = super::super::lock(&script);
+                (shared.landscape_pattern, shared.alive) = (Some(pattern), 1);
+                drop(shared);
+                (Some(Fake(Arc::clone(&script), kind)), None)
+            }
+            SegmenterKind::Multiclass => {
+                super::super::lock(&script).multiclass_pattern = Some(pattern);
+                (None, Some(ready_slot(&script)))
+            }
+        };
+        let mut buffers = MatteBuffers::new().unwrap();
+        let mut make = || -> Result<Fake, StageError> { panic!("not a build") };
+        let mut taken = Taken {
+            segmenter: &mut segmenter,
+            buffers: &mut buffers,
+            slot: slot.as_deref(),
+            clock: &stepping_clock(0, 0),
+            runs: &RunTimes::default(),
+        };
+        let at = stamp(1, 2);
+        let outcome = taken.step(&store, &mut make, (at, kind), store.count());
+        assert_eq!(outcome, Outcome::Ran, "{kind:?}");
+        let mut out = empty_pair();
+        assert_eq!(store.copy_for(at, &mut out), Some(kind_index(kind)));
+        out[kind_index(kind)].alpha().to_vec()
+    }
+
+    /// Through the step, the stored matte is the smoothstep of the run's
+    /// own probabilities blurred, for both kinds.
+    #[test]
+    fn a_matte_is_the_smoothstep_of_its_own_runs_blurred_probabilities() {
+        assert_eq!(
+            stepped_matte(SegmenterKind::Landscape, landscape_edge),
+            landscape_edge_bytes()
+        );
+        assert_eq!(
+            stepped_matte(SegmenterKind::Multiclass, multiclass_edges),
+            multiclass_edges_bytes()
+        );
+    }
+
+    /// A landscape run whose buffer holds 1.0 past the kind's part gives
+    /// the same matte as one with zeros there: the blur reads within the
+    /// kind's plane only.
+    #[test]
+    fn the_blur_reads_nothing_past_the_kinds_part() {
+        let matte = stepped_matte(SegmenterKind::Landscape, landscape_edge_ones_past);
+        assert_eq!(matte, landscape_edge_bytes());
+        assert_eq!(
+            matte,
+            stepped_matte(SegmenterKind::Landscape, landscape_edge)
+        );
+    }
+
+    /// The switch frame's matte is the multiclass run's own: the stored
+    /// matte equals the hand-written matte of the run's probabilities
+    /// blurred, and the take's `forget()` clears the landscape working
+    /// matte held before it.
+    #[test]
+    fn the_switch_frame_matte_is_the_multiclass_runs_own() {
+        let store = MatteStore::new().unwrap();
+        let script = Shared::default();
+        super::super::lock(&script).multiclass_pattern = Some(multiclass_edges);
+        super::super::lock(&script).alive = 1;
+        let mut segmenter = Some(Fake(Arc::clone(&script), SegmenterKind::Landscape));
+        let mut buffers = MatteBuffers::new().unwrap();
+        buffers.work[0] = matte_of_kind(SegmenterKind::Landscape, 1, 7);
+        buffers.probabilities.fill(0.5);
+        let slot = ready_slot(&script);
+        let mut make = || -> Result<Fake, StageError> { panic!("not a build") };
+        let mut taken = Taken {
+            segmenter: &mut segmenter,
+            buffers: &mut buffers,
+            slot: Some(&slot),
+            clock: &stepping_clock(0, 0),
+            runs: &RunTimes::default(),
+        };
+        let at = stamp_at(1, 2, 10_000_000);
+        let outcome = taken.step(
+            &store,
+            &mut make,
+            (at, SegmenterKind::Multiclass),
+            store.count(),
+        );
+        assert_eq!(outcome, Outcome::Ran);
+        let mut out = empty_pair();
+        assert_eq!(store.copy_for(at, &mut out), Some(1));
+        assert_eq!(out[1].alpha(), multiclass_edges_bytes());
+        assert!(
+            buffers.work[0].stamp().is_none(),
+            "the landscape working matte cleared at the take"
+        );
+    }
+
+    /// The first run of the taken segmenter panics: a counted `Panic`, not
+    /// a `Build` (the take is not a build).
+    #[test]
+    fn the_first_multiclass_run_panicking_is_a_panic_not_a_build() {
+        let link = link();
+        let script = Shared::default();
+        super::super::lock(&script).multiclass_run_panics = true;
+        let slot = ready_slot(&script);
+        let thread = start_with_slot(&link, &script, false, Some(slot));
+        assert!(step(&link, stamp(1, 1)).0.built.is_some(), "premise");
+        let failed = step_kind(&link, stamp(1, 2), SegmenterKind::Multiclass).0;
+        assert_eq!(
+            failed.failure,
+            Some(Failure {
+                kind: FailureKind::Panic,
+                stamp: stamp(1, 2),
+                segmenter: SegmenterKind::Multiclass,
+            })
+        );
+        stop(&link, thread);
+    }
+
+    /// "Drop everything" also empties the slot.
+    #[test]
+    fn drop_everything_empties_the_slot() {
+        let link = link();
+        let script = Shared::default();
+        let slot = ready_slot(&script);
+        let thread = start_with_slot(&link, &script, false, Some(Arc::clone(&slot)));
+        link.mailbox.section(|desk| desk.drop_all());
+        wait_until(&link, |mail| !mail.drop_all);
+        assert!(
+            step(&link, stamp(1, 1)).0.built.is_some(),
+            "the drop was handled"
+        );
+        assert!(!slot.flags.waits() && slot.take().is_none());
+        stop(&link, thread);
+    }
+
+    /// A preparation that handed over a segmenter of another kind than the
+    /// multiclass input's: it is dropped and the step is "not ready"; what
+    /// is held is untouched, and nothing panics.
+    #[test]
+    fn a_prepared_segmenter_of_the_wrong_kind_is_refused() {
+        let store = MatteStore::new().unwrap();
+        let script = Shared::default();
+        super::super::lock(&script).alive = 2;
+        let mut segmenter = Some(Fake(Arc::clone(&script), SegmenterKind::Landscape));
+        let mut buffers = MatteBuffers::new().unwrap();
+        let slot = PreparedSlot::new(wanted_flags());
+        slot.put(Fake(Arc::clone(&script), SegmenterKind::Landscape));
+        let mut make = || -> Result<Fake, StageError> { panic!("not a build") };
+        let mut taken = Taken {
+            segmenter: &mut segmenter,
+            buffers: &mut buffers,
+            slot: Some(&slot),
+            clock: &stepping_clock(0, 0),
+            runs: &RunTimes::default(),
+        };
+        let at = stamp_at(1, 2, 10_000_000);
+        let outcome = taken.step(
+            &store,
+            &mut make,
+            (at, SegmenterKind::Multiclass),
+            store.count(),
+        );
+        assert_eq!(outcome, Outcome::NotReady);
+        assert_eq!(
+            super::super::lock(&script).alive,
+            1,
+            "the wrong one dropped"
+        );
+        assert!(segmenter.is_some(), "what is held kept");
+        assert_eq!(slot.take().map(|_| ()), None);
+    }
+
+    /// Drops: records whether the loop already read the matte thread as
+    /// done when it is dropped.
+    struct SeesHalt(Arc<MatteLink>, Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for SeesHalt {
+        fn drop(&mut self) {
+            let done = super::super::lock(&self.0.halt).matte_done;
+            self.1.store(done, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// The matte thread's end closes the slot BEFORE the loop is told the
+    /// thread is done: the segmenter waiting in the slot is dropped by the
+    /// close while `matte_done` is still false.
+    #[test]
+    fn the_slot_is_closed_before_the_thread_is_read_as_done() {
+        let link = self::link();
+        let slot = PreparedSlot::new(wanted_flags());
+        let seen = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        slot.put(SeesHalt(Arc::clone(&link), Arc::clone(&seen)));
+        drop(MatteDone(&link, Some(&slot)));
+        assert!(
+            !seen.load(std::sync::atomic::Ordering::SeqCst),
+            "the close came first"
+        );
+        assert!(super::super::lock(&link.halt).matte_done);
+    }
+
+    /// The thread's end closes the slot, also when the thread panics: a
+    /// put after it is refused.
+    #[test]
+    fn the_thread_ending_closes_the_slot_also_by_a_panic() {
+        let link = link();
+        let script = Shared::default();
+        let slot = ready_slot(&script);
+        // With a worker, `closed` is what makes `may_ask` false below.
+        slot.flags.set_worker(std::thread::current());
+        let thread = start_with_slot(&link, &script, false, Some(Arc::clone(&slot)));
+        stop(&link, thread);
+        assert!(!slot.flags.may_ask());
+        super::super::lock(&script).alive += 1;
+        slot.put(Fake(Arc::clone(&script), SegmenterKind::Multiclass));
+        assert!(slot.take().is_none(), "refused after the end");
+        let (link, slot) = (self::link(), ready_slot(&script));
+        slot.flags.set_worker(std::thread::current());
+        let shared = (Arc::clone(&link), Arc::clone(&slot));
+        let panicked = std::thread::spawn(move || {
+            let _done = MatteDone(&shared.0, Some(&shared.1));
+            panic!("the matte thread panics");
+        })
+        .join();
+        assert!(panicked.is_err(), "premise");
+        assert!(slot.take().is_none() && !slot.flags.may_ask());
+        assert!(super::super::lock(&link.halt).matte_done);
+    }
+
+    /// A failure names the kind of the input its step was taken for.
+    #[test]
+    fn a_failure_names_the_segmenter_kind_of_its_step() {
+        let mailbox = Mailbox::new();
+        let store = MatteStore::new().unwrap();
+        let mut own = input_of(1.0);
+        assert!(post_kind(
+            &mailbox,
+            &mut own,
+            stamp(1, 1),
+            SegmenterKind::Multiclass
+        ));
+        assert!(
+            mailbox
+                .try_next(&mut input_of(0.0), &store, false)
+                .is_some()
+        );
+        mailbox.finish(Outcome::Failed(FailureKind::Fatal));
+        let report = mailbox.section(|desk| desk.take_report());
+        assert_eq!(
+            report.failure,
+            Some(Failure {
+                kind: FailureKind::Fatal,
+                stamp: stamp(1, 1),
+                segmenter: SegmenterKind::Multiclass,
+            })
+        );
+    }
+
+    /// A held multiclass segmenter (taken at a switch) meeting a landscape
+    /// input is dropped and a landscape one built for that input, which is
+    /// not run; the next landscape input runs and stores a matte of its size.
+    #[test]
+    fn a_held_multiclass_segmenter_meeting_a_landscape_input_is_dropped_and_landscape_built() {
+        let link = link();
+        let script = Shared::default();
+        let slot = ready_slot(&script);
+        let thread = start_with_slot(&link, &script, false, Some(slot));
+        assert!(step(&link, stamp(1, 1)).0.built.is_some(), "premise");
+        let switched = step_kind(&link, stamp(1, 2), SegmenterKind::Multiclass).0;
+        assert_eq!(switched.successes, [0, 1], "premise: multiclass held");
+        let rebuilt = step_kind(&link, stamp(1, 3), SegmenterKind::Landscape).0;
+        assert_eq!(rebuilt.built, Some(stamp(1, 3)), "{rebuilt:?}");
+        {
+            let script = super::super::lock(&script);
+            assert_eq!((script.built, script.alive), (2, 1));
+        }
+        let ran = step_kind(&link, stamp(1, 4), SegmenterKind::Landscape).0;
+        assert_eq!(ran.successes, [1, 0]);
+        let mut out = empty_pair();
+        assert_eq!(link.store.copy_for(stamp(1, 4), &mut out), Some(0));
+        stop(&link, thread);
+    }
+
+    /// The build that follows a drop for another kind is a build: its panic
+    /// is a `Build` failure of the posted kind, not a `Panic`.
+    #[test]
+    fn a_panic_in_the_build_after_a_mismatch_drop_is_a_build_failure() {
+        let link = link();
+        let script = Shared::default();
+        super::super::lock(&script).panics_at_build = Some(2);
+        let slot = ready_slot(&script);
+        let thread = start_with_slot(&link, &script, false, Some(slot));
+        assert!(step(&link, stamp(1, 0)).0.built.is_some(), "premise");
+        let switched = step_kind(&link, stamp(1, 1), SegmenterKind::Multiclass).0;
+        assert_eq!(switched.successes, [0, 1], "premise: multiclass held");
+        let failed = step_kind(&link, stamp(1, 2), SegmenterKind::Landscape).0;
+        assert_eq!(
+            failed.failure,
+            Some(Failure {
+                kind: FailureKind::Build,
+                stamp: stamp(1, 2),
+                segmenter: SegmenterKind::Landscape,
+            })
+        );
+        assert_eq!(super::super::lock(&script).alive, 0, "the old one dropped");
+        stop(&link, thread);
+    }
+
+    /// A segmenter of another kind than its input is dropped, and the step
+    /// itself zeroes the probabilities and both working mattes, whatever
+    /// its callers do around it.
+    #[test]
+    fn a_mismatch_drop_zeroes_the_probabilities_and_the_working_mattes() {
+        let store = MatteStore::new().unwrap();
+        let script = Shared::default();
+        super::super::lock(&script).alive = 1;
+        let mut segmenter = Some(Fake(Arc::clone(&script), SegmenterKind::Multiclass));
+        let mut buffers = MatteBuffers::new().unwrap();
+        buffers.probabilities.fill(0.5);
+        buffers.work[1] = matte_of_kind(SegmenterKind::Multiclass, 1, 7);
+        let mut make = || {
+            super::super::lock(&script).alive += 1;
+            Ok(Fake(Arc::clone(&script), SegmenterKind::Landscape))
+        };
+        let mut taken = Taken {
+            segmenter: &mut segmenter,
+            buffers: &mut buffers,
+            slot: None,
+            clock: &stepping_clock(0, 0),
+            runs: &RunTimes::default(),
+        };
+        let input = (stamp(1, 2), SegmenterKind::Landscape);
+        let outcome = taken.step(&store, &mut make, input, store.count());
+        assert_eq!(outcome, Outcome::Built);
+        assert!(all(&buffers.probabilities, 0.0));
+        assert!(buffers.work.iter().all(|matte| matte.stamp().is_none()));
+        assert_eq!(
+            segmenter.as_ref().map(Segment::kind),
+            Some(SegmenterKind::Landscape)
+        );
+    }
+
+    // --- Run times ---
+
+    /// A capture clock for a test: it reads `start` ms first and moves by
+    /// `step` ms (which may be negative) after each reading.
+    fn stepping_clock(start: u64, step: i64) -> super::super::Clock {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(start));
+        Arc::new(move || {
+            let read = now.load(std::sync::atomic::Ordering::SeqCst);
+            let next = read.saturating_add_signed(step);
+            now.store(next, std::sync::atomic::Ordering::SeqCst);
+            CaptureTime::from_duration(Duration::from_millis(read))
+        })
+    }
+
+    /// One real [`Taken::step`] of a segmenter of `kind` (a multiclass one
+    /// taken from the slot) under `clock`, the fake's run doing what
+    /// `script` says: the outcome and the run times noted.
+    fn timed_step(
+        kind: SegmenterKind,
+        clock: &super::super::Clock,
+        script: &Shared,
+    ) -> (Outcome, [[u64; 6]; 2]) {
+        let store = MatteStore::new().unwrap();
+        let runs = RunTimes::default();
+        let (mut segmenter, slot) = match kind {
+            SegmenterKind::Landscape => {
+                super::super::lock(script).alive = 1;
+                (Some(Fake(Arc::clone(script), kind)), None)
+            }
+            SegmenterKind::Multiclass => (None, Some(ready_slot(script))),
+        };
+        let mut buffers = MatteBuffers::new().unwrap();
+        let mut make = || -> Result<Fake, StageError> { panic!("not a build") };
+        let mut taken = Taken {
+            segmenter: &mut segmenter,
+            buffers: &mut buffers,
+            slot: slot.as_deref(),
+            clock,
+            runs: &runs,
+        };
+        let outcome = taken.step(&store, &mut make, (stamp(1, 2), kind), store.count());
+        (outcome, runs.snapshot())
+    }
+
+    /// One count in `kind`'s cell `bucket`, none elsewhere.
+    fn one_run(kind: SegmenterKind, bucket: usize) -> [[u64; 6]; 2] {
+        let mut runs = [[0; 6]; 2];
+        runs[kind_index(kind)][bucket] = 1;
+        runs
+    }
+
+    /// Through the real step and the clock it is handed: a run of 19 ms is
+    /// under 20, one of 20 is not; one of 89 under 90, one of 90 in the
+    /// last cell; each in its kind's row.
+    #[test]
+    fn each_run_is_counted_in_its_time_bucket() {
+        for kind in [SegmenterKind::Landscape, SegmenterKind::Multiclass] {
+            for (millis, bucket) in [(19, 0), (20, 1), (89, 4), (90, 5)] {
+                let clock = stepping_clock(1000, millis);
+                let (outcome, runs) = timed_step(kind, &clock, &Shared::default());
+                assert_eq!(outcome, Outcome::Ran, "{kind:?} {millis}");
+                assert_eq!(runs, one_run(kind, bucket), "{kind:?} {millis}");
+            }
+        }
+    }
+
+    /// `note`'s cells: under 20, 33, 50, 66 and 90 ms, and 90 ms or more.
+    #[test]
+    fn a_run_is_noted_in_its_time_bucket_by_kind() {
+        let cases = [
+            (0, 0),
+            (19, 0),
+            (20, 1),
+            (32, 1),
+            (33, 2),
+            (49, 2),
+            (50, 3),
+            (65, 3),
+            (66, 4),
+            (89, 4),
+            (90, 5),
+            (10_000, 5),
+        ];
+        for kind in [SegmenterKind::Landscape, SegmenterKind::Multiclass] {
+            for (millis, bucket) in cases {
+                let runs = RunTimes::default();
+                runs.note(kind, Duration::from_millis(millis));
+                assert_eq!(runs.snapshot(), one_run(kind, bucket), "{kind:?} {millis}");
+            }
+        }
+    }
+
+    /// A run whose clock reads earlier after it than before it has no
+    /// duration: it is not noted, not even as zero.
+    #[test]
+    fn a_run_whose_clock_went_back_is_not_noted() {
+        let clock = stepping_clock(1000, -10);
+        let (outcome, runs) = timed_step(SegmenterKind::Landscape, &clock, &Shared::default());
+        assert_eq!(outcome, Outcome::Ran, "premise");
+        assert_eq!(runs, [[0; 6]; 2]);
+    }
+
+    /// A run that fails is noted by its time; one that panics is not.
+    #[test]
+    fn a_failed_run_is_noted_and_a_panicked_one_is_not() {
+        let script = Shared::default();
+        super::super::lock(&script).runs.push_back(Err(RETRY));
+        let clock = stepping_clock(1000, 40);
+        let (outcome, runs) = timed_step(SegmenterKind::Landscape, &clock, &script);
+        assert_eq!(outcome, Outcome::Failed(FailureKind::Retry), "premise");
+        assert_eq!(runs, one_run(SegmenterKind::Landscape, 2));
+
+        let script = Shared::default();
+        super::super::lock(&script).multiclass_run_panics = true;
+        let (outcome, runs) = timed_step(SegmenterKind::Multiclass, &clock, &script);
+        assert_eq!(outcome, Outcome::Failed(FailureKind::Panic), "premise");
+        assert_eq!(runs, [[0; 6]; 2]);
+    }
+
+    /// On the matte thread: a build, three runs that answer, one that
+    /// fails and a multiclass input with no prepared segmenter ("not
+    /// ready"). The run times hold the three answers and the failure, all
+    /// of the landscape kind, and nothing for the build or the not-ready
+    /// step.
+    #[test]
+    fn every_completed_run_is_noted_once() {
+        let link = link();
+        let script = Shared::default();
+        super::super::lock(&script).runs.extend([
+            Ok(Some(1.0)),
+            Ok(Some(1.0)),
+            Err(RETRY),
+            Ok(Some(1.0)),
+        ]);
+        let thread = start(&link, &script, false);
+        assert!(step(&link, stamp(1, 1)).0.built.is_some(), "premise: built");
+        let mut successes = [0, 0];
+        for sequence in 2..=5 {
+            let report = step(&link, stamp(1, sequence)).0;
+            successes[0] += report.successes[0];
+            successes[1] += report.successes[1];
+        }
+        let report = step_kind(&link, stamp(1, 6), SegmenterKind::Multiclass).0;
+        assert!(report.not_ready && report.successes == [0, 0], "premise");
+        stop(&link, thread);
+        assert_eq!(successes, [3, 0], "premise");
+        let runs = link.runs.snapshot();
+        let noted = runs.map(|kind| kind.iter().sum::<u64>());
+        assert_eq!(noted, [u64::from(successes[0]) + 1, 0], "{runs:?}");
     }
 }

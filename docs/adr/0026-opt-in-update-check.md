@@ -6,6 +6,12 @@ consulted: [research note updater-precedents-2026-12-08 (~/.garim-notes), ADR-00
 informed: [contributors]
 ---
 
+> **Amended by ADR-0029 (2026-12-11) as built on 2026-12-13:** on macOS
+> Garim also checks by itself, about once a day, while the setting
+> 자동 업데이트 is on (on by default). "Never checks by itself" below is
+> true of Windows and Linux, and of macOS with the setting off. Nothing
+> is downloaded or installed until ADR-0029's install is built.
+
 # A manual update check that only tells: one signed file from GitHub Releases, and the releases page opened by the user
 
 ## Context and Problem Statement
@@ -75,7 +81,7 @@ its asset host before; the file is signed). Timeout 30 s, own thread. Any failur
 never the body, no retry.
 
 **The file.** `garim-update.txt`: its first four lines are a minisign signature (Ed25519 `.minisig`
-form; `minisign-verify` does not read minisign 2's `.minisig2`); everything after the fourth line feed
+form; `minisign-verify` 0.3.0 did not read minisign 2's `.minisig2`, and 0.3.2, taken on 2026-12-14, reads it but refuses a signature whose scheme is not the key's, see the note at the end of this section); everything after the fourth line feed
 is the signed manifest in TOML (`toml` is already a `garim-app` dependency): `format = 1`,
 `version = "0.1.1"`, `released` (a date, shown with the version), `min_reader = "0.1.0"`. In order, each
 failure ending as "could not check":
@@ -96,7 +102,8 @@ update, as dropping the request can (TUF 5.3's threats, accepted). The key signs
 tag object `7fa5ae2`, commit `418af7b`). Its README (at `3bbc582`): "Minisign 0.12 and earlier can't
 verify signatures made with this key pair. If your users have not upgraded yet, create an Ed25519 key pair instead:
 `minisign -G -E`"; its release notes: "`-E` picks the Ed25519 key when you have both". Plain `-G` now
-makes an SLH-DSA key (`.minisig2`), which `minisign-verify` cannot read, so both keys are made with `-E`.
+makes an SLH-DSA key (`.minisig2`), which `minisign-verify` 0.3.0 could not read, so both keys are made with `-E`.
+(Note of 2026-12-14: `minisign-verify` 0.3.2, in both lock files since #725 and #726, verifies SLH-DSA too. Nothing changes for Garim: both embedded keys are Ed25519; `PublicKey::verify` refuses first when the key and the signature differ on being SLH-DSA (`src/lib.rs` l.408-412 of the published 0.3.2 archive, whose hash is the lock file's checksum), and Garim calls it with `allow_legacy` false. The crate has no dependency and no feature. A well-formed signature of that scheme (7,856 bytes, 10,488 characters of base64) is refused earlier still, by the reader's limit of 4,096 characters on the signature's body; a test pins both refusals, #739.)
 The signing step names the key file with `-s` and so cannot take `-E`: 2.0.0 refuses it ("-E can only
 be used with -G, or with -S, -R and -C without -s", `src/minisign.c` L1175); the Ed25519 key file makes
 an Ed25519 `.minisig` by itself. One job, `sign`, writes the manifest, runs

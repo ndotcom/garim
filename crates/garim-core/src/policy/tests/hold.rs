@@ -6,6 +6,7 @@
 use super::*;
 use crate::cover::{RegionDraw, Slot, StandRequest};
 use crate::policy::hold::{Shown, StandRun};
+use crate::policy::light::{LightSample, SceneLight};
 use crate::pose::FacePose;
 use crate::test_support::{mask_poses, policy_config, set_mask_pose};
 
@@ -15,7 +16,7 @@ const BLUR: RegionDraw = RegionDraw::Blur;
 
 /// What the landmark side says of one track: (`ready`, `ready_to_start`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Fit {
+pub(super) enum Fit {
     /// Neither fact.
     No,
     /// `ready` only: the mask may be kept, not started.
@@ -79,16 +80,18 @@ fn pose_error() -> StageError {
 
 /// The policy rig driven through the two phases, with its configuration
 /// and the targets the last observed frame listed.
-struct MaskRig {
-    rig: Rig,
+pub(super) struct MaskRig {
+    pub(super) rig: Rig,
     config: PolicyConfig,
     targets: [Option<TrackId>; 2],
     /// The poses `run_at` gives phase two, by slot.
     poses: [Option<FacePose>; 2],
+    /// The scene-light samples `run_at` feeds the token, by slot.
+    light: [Option<LightSample>; 2],
 }
 
 impl MaskRig {
-    fn new() -> MaskRig {
+    pub(super) fn new() -> MaskRig {
         MaskRig::with_config(PolicyConfig::default())
     }
 
@@ -103,6 +106,7 @@ impl MaskRig {
             config,
             targets: [None; 2],
             poses: [None; 2],
+            light: [None; 2],
         }
     }
 
@@ -126,6 +130,7 @@ impl MaskRig {
             person: self.rig.person,
             face_lost: self.rig.face_lost,
             margin: self.rig.margin,
+            covering: self.rig.covering,
         }
     }
 
@@ -139,11 +144,12 @@ impl MaskRig {
     ) -> PolicyOutput {
         let stamp = self.stamp_at(time);
         let input = self.input(stamp, inference);
-        let token = self
+        let mut token = self
             .rig
             .policy
             .observe(&input, &self.config, &mut self.rig.plan);
         let targets = token.targets();
+        token.feed_light(self.light);
         let output = token.plan_with_poses(answer(targets), self.poses);
         self.targets = targets;
         assert_eq!(output, self.rig.plan.policy());
@@ -151,7 +157,12 @@ impl MaskRig {
         output
     }
 
-    fn step(&mut self, millis: u64, tracks: &[FaceTrack], fits: &[(u32, Fit)]) -> PolicyOutput {
+    pub(super) fn step(
+        &mut self,
+        millis: u64,
+        tracks: &[FaceTrack],
+        fits: &[(u32, Fit)],
+    ) -> PolicyOutput {
         self.run_at(at(millis), Ok(tracks), |t| Ok(answer(t, fits)))
     }
 
@@ -1314,6 +1325,7 @@ impl Input {
             person: self.person,
             face_lost: self.face_lost,
             margin: self.margin,
+            covering: Covering::On,
         }
     }
 }
@@ -1470,6 +1482,7 @@ proptest! {
                     person: PersonSignal::Unknown,
                     face_lost: FaceLostSetting::StrongBlur,
                     margin: CoverMargin::Generous,
+                    covering: Covering::On,
                 };
                 prop_assert_eq!(pair.plan(&input, (ready, ready)), Ok(()), "at {}", now);
             }
@@ -1515,6 +1528,31 @@ impl RefusedPair {
             return Ok(());
         }
         Err(format!("{real:?} != {forced:?}"))
+    }
+}
+
+/// The candidate rule (ADR-0004's amendment of 2026-12-20) needs nothing of
+/// the hold: a slot goes only to a confirmed record, so a withheld or
+/// released candidate takes none and is never counted among the masked.
+#[test]
+fn a_withheld_candidate_takes_no_mask_slot_and_is_not_counted_among_the_masked() {
+    let mut m = MaskRig::new();
+    let fits = [(1, Fit::Yes), (5, Fit::Yes)];
+    let missed = predicted_unconfirmed(5, face_at(300), 33);
+    m.step(0, &[face(1, 40)], &fits);
+    for (millis, five, why) in [
+        (33, unconfirmed(5, face_at(300)), "withheld"),
+        (66, missed, "released"),
+    ] {
+        m.step(millis, &[face(1, 40), five], &fits);
+        assert_eq!(m.draws(), [(Some(1), FIRST)], "{why}");
+        assert!(!m.targets().contains(&Some(5)), "{why}");
+        assert_eq!(m.mask(5), MaskState::NONE, "{why}");
+        let masks = m.masks();
+        let shown = masks
+            .iter()
+            .filter(|mask| matches!(mask.shown, Shown::Since(_)));
+        assert_eq!(shown.count(), 1, "{why}");
     }
 }
 
@@ -1657,6 +1695,7 @@ fn steady_input(stamp: FrameStamp, tracks: &[FaceTrack]) -> PolicyInput<'_> {
         person: PersonSignal::Unknown,
         face_lost: FaceLostSetting::StrongBlur,
         margin: CoverMargin::Generous,
+        covering: Covering::On,
     }
 }
 
@@ -1831,5 +1870,356 @@ fn plan_with_poses_swaps_nothing() {
             // B, the larger, takes the first slot and the first pose.
             assert_eq!(posed.draw_of(2), Some(FIRST));
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Covering switched off (ADR-0004, amendment of 2026-12-13): the records go
+// on, the hold is told in every off frame that no face is shown masked, and
+// every Neutral cause keeps its meaning.
+
+/// The hold of a face never shown masked: no live plan, no stand.
+const NOT_SHOWN: Hold = Hold {
+    last_live: None,
+    stand: None,
+};
+
+#[test]
+fn covering_off_marks_no_face_as_shown_masked() {
+    let a = face(1, 40);
+    for (fit, expected) in [(Fit::Keep, BLUR), (Fit::Yes, FIRST)] {
+        let (mut on, mut m) = (MaskRig::new(), MaskRig::new());
+        for rig in [&mut on, &mut m] {
+            rig.step(0, &[a], &[(1, Fit::Yes)]);
+            assert_eq!(rig.draw_of(1), Some(FIRST));
+        }
+        m.rig.covering = Covering::Off;
+        for frame in 1..=100 {
+            let millis = 33 * frame;
+            on.step(millis, &[a], &[(1, Fit::Yes)]);
+            let output = m.step(millis, &[a], &[(1, Fit::Yes)]);
+            assert_eq!(output, PolicyOutput::NotCovering);
+            assert_eq!(m.mask(1), MaskState::NONE, "at {millis}");
+        }
+        m.rig.covering = Covering::On;
+        let back = 33 * 101;
+        on.step(back, &[a], &[(1, fit)]);
+        assert_eq!(on.draw_of(1), Some(FIRST), "the premise: kept under `On`");
+        assert_eq!(m.step(back, &[a], &[(1, fit)]), PolicyOutput::Covered);
+        assert_eq!(m.targets(), [Some(1), None]);
+        assert_eq!(m.draws(), [(Some(1), expected)], "{fit:?}");
+        assert_eq!(m.stand(), None);
+    }
+}
+
+#[test]
+fn a_quick_off_and_on_does_not_dwell() {
+    let a = face(1, 40);
+    let mut m = MaskRig::new();
+    m.step(0, &[a], &[(1, Fit::Yes)]);
+    m.step(33, &[a], &[(1, Fit::Yes)]);
+    assert_eq!(m.draw_of(1), Some(FIRST));
+    m.rig.covering = Covering::Off;
+    let output = m.step(66, &[a], &[(1, Fit::Yes)]);
+    assert_eq!(output, PolicyOutput::NotCovering);
+    assert!(!matches!(m.mask(1).shown, Shown::DwellUntil(_)));
+    m.rig.covering = Covering::On;
+    assert_eq!(m.step(100, &[a], &[(1, Fit::Yes)]), PolicyOutput::Covered);
+    assert_eq!(m.draws(), [(Some(1), FIRST)]);
+}
+
+#[test]
+fn covering_off_releases_the_slots_and_drops_the_stand() {
+    let (a, b) = (face(1, 40), face(2, 200));
+    let both = [(1, Fit::Yes), (2, Fit::Yes)];
+    let mut m = MaskRig::new();
+    m.step(0, &[a, b], &both);
+    m.step(33, &[a, b], &[(2, Fit::Yes)]);
+    assert!(m.stand().is_some(), "the premise: a stand runs");
+    assert!(m.hold().and_then(|h| h.stand).is_some());
+    m.rig.covering = Covering::Off;
+    assert_eq!(m.step(66, &[a, b], &both), PolicyOutput::NotCovering);
+    assert_eq!(m.stand(), None);
+    assert!(m.masks().iter().all(|mask| *mask == MaskState::NONE));
+    assert_eq!(m.hold(), Some(NOT_SHOWN));
+}
+
+#[test]
+fn the_hold_asks_for_no_landmarks_while_covering_is_off() {
+    let (a, b) = (face(1, 40), face(2, 200));
+    let both = [(1, Fit::Yes), (2, Fit::Yes)];
+    let mut m = MaskRig::new();
+    m.step(0, &[a, b], &both);
+    assert_eq!(m.targets(), [Some(1), Some(2)]);
+    m.rig.covering = Covering::Off;
+    for millis in [33, 66, 100, 133] {
+        let output = m.run_at(at(millis), Ok(&[a, b]), |targets| {
+            assert_eq!(targets, [None, None], "at {millis}");
+            Ok(answer(targets, &both))
+        });
+        assert_eq!(output, PolicyOutput::NotCovering);
+    }
+}
+
+#[test]
+fn covering_off_keeps_the_start_up_neutral_under_both_paths() {
+    let mut rig = Rig::new();
+    rig.covering = Covering::Off;
+    let mut m = MaskRig::new();
+    m.rig.covering = Covering::Off;
+    for start in [0, 3 * GRACE] {
+        for millis in [start, start + GRACE] {
+            assert_eq!(rig.step(millis, &[]), PolicyOutput::Neutral, "at {millis}");
+            assert_eq!(
+                m.step(millis, &[], &[]),
+                PolicyOutput::Neutral,
+                "at {millis}"
+            );
+        }
+        let after = start + GRACE + 1;
+        assert_eq!(rig.step(after, &[]), PolicyOutput::NotCovering);
+        assert_eq!(m.step(after, &[], &[]), PolicyOutput::NotCovering);
+        // A new generation opens a new start-up wait.
+        rig.new_generation();
+        m.rig.new_generation();
+    }
+}
+
+#[test]
+fn the_records_advance_under_covering_off_as_under_on() {
+    let a = face(1, 40);
+    // (i) A face detected during the stretch and lost three frames before
+    // its end, still inside the grace: both hold it with the same region.
+    let held = |rig: &mut Rig, stretch| {
+        rig.step(0, &[]);
+        rig.covering = stretch;
+        for millis in (33..=600).step_by(33) {
+            let tracks: &[FaceTrack] = if (100..=500).contains(&millis) {
+                &[a]
+            } else {
+                &[]
+            };
+            rig.step(millis, tracks);
+        }
+        rig.covering = Covering::On;
+        let first = (rig.step(633, &[]), rig.rects());
+        (first, (rig.step(1200, &[]), rig.rects()))
+    };
+    let on = held(&mut Rig::new(), Covering::On);
+    assert_eq!(on.0.0, PolicyOutput::Holding);
+    assert_eq!(held(&mut Rig::new(), Covering::Off), on);
+    // (ii) No detection in the first frame after the stretch, outside the
+    // start-up wait: both give the face-lost output.
+    let lost = |rig: &mut Rig, stretch| {
+        rig.step(0, &[]);
+        rig.covering = stretch;
+        for millis in (33..=1000).step_by(33) {
+            rig.step(millis, &[]);
+        }
+        rig.covering = Covering::On;
+        rig.step(1033, &[])
+    };
+    let on = lost(&mut Rig::new(), Covering::On);
+    assert_eq!(on, PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur));
+    assert_eq!(lost(&mut Rig::new(), Covering::Off), on);
+    // (iii) Under the mask style a face first seen, and confirmed, only
+    // during the stretch is a target in the first frame after it and, ready
+    // to start, is masked there.
+    let (mut on, mut m) = (MaskRig::new(), MaskRig::new());
+    for rig in [&mut on, &mut m] {
+        rig.step(0, &[], &[]);
+    }
+    m.rig.covering = Covering::Off;
+    for millis in (100..=330).step_by(33) {
+        on.step(millis, &[a], &[(1, Fit::Yes)]);
+        m.step(millis, &[a], &[(1, Fit::Yes)]);
+    }
+    assert_eq!(on.draw_of(1), Some(FIRST), "the premise");
+    m.rig.covering = Covering::On;
+    assert_eq!(m.step(363, &[a], &[(1, Fit::Yes)]), PolicyOutput::Covered);
+    assert_eq!(m.targets(), [Some(1), None]);
+    assert_eq!(m.draws(), [(Some(1), FIRST)]);
+}
+
+/// Whether every region `fill` would push for `input`'s frame lies wholly
+/// outside the frame (R10), read from `policy` after it took the frame in.
+fn every_region_outside(policy: &CoverPolicy, input: &PolicyInput<'_>, size: FrameSize) -> bool {
+    let Ok(tracks) = input.inference else {
+        return false;
+    };
+    let (now, margin) = (input.stamp.time(), input.margin);
+    let grace = PolicyConfig::default().grace_period();
+    let outside = |rect: PixelRect| rect.is_empty() || rect.clamped_to(size).is_none();
+    let detected = tracks.iter().filter(|t| is_detected(t));
+    let others = policy.faces.iter().flatten();
+    let others = others.filter(|f| f.class(now, grace) != Class::Detected);
+    detected
+        .map(|t| cover_region_for(t.rect(), margin))
+        .chain(others.map(|f| f.region(margin)))
+        .all(outside)
+}
+
+fn switches() -> impl Strategy<Value = Vec<bool>> {
+    prop::collection::vec(any::<bool>(), 40)
+}
+
+proptest! {
+    // Each case runs up to 40 frames through four policies.
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn covering_off_is_not_covering_exactly_where_on_would_not_be_neutral(
+        events in events(), bits in bits(), switches in switches(),
+    ) {
+        let buffer = FrameBuffer::new(PixelFormat::Bgra8, table_frame()).unwrap();
+        let config = PolicyConfig::default();
+        for masked in [false, true] {
+            let (mut on, mut mixed) = (CoverPolicy::new(), CoverPolicy::new());
+            let mut on_plan = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
+            let mut mixed_plan = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
+            for (at, input) in inputs_of(&buffer, &events).iter().enumerate() {
+                let on_input = input.policy_input();
+                let covering = if switches[at] { Covering::Off } else { Covering::On };
+                let mixed_input = PolicyInput { covering, ..on_input };
+                let (expected, output) = if masked {
+                    (
+                        plan_masked(&mut on, &mut on_plan, &on_input, bits[at]),
+                        plan_masked(&mut mixed, &mut mixed_plan, &mixed_input, bits[at]),
+                    )
+                } else {
+                    (
+                        on.update(&on_input, &config, &mut on_plan),
+                        mixed.update(&mixed_input, &config, &mut mixed_plan),
+                    )
+                };
+                prop_assert_eq!(table_of(&mixed), table_of(&on), "frame {}", at);
+                match (covering, expected) {
+                    (Covering::On, _) => prop_assert_eq!(output, expected, "frame {}", at),
+                    (Covering::Off, PolicyOutput::Neutral) if output != PolicyOutput::Neutral => {
+                        // R10, the one stated exception.
+                        prop_assert_eq!(output, PolicyOutput::NotCovering, "frame {}", at);
+                        let r10 = every_region_outside(&on, &on_input, table_frame());
+                        prop_assert!(r10, "frame {}", at);
+                    }
+                    (Covering::Off, PolicyOutput::Neutral) => {}
+                    (Covering::Off, _) => {
+                        prop_assert_eq!(output, PolicyOutput::NotCovering, "frame {}", at);
+                    }
+                }
+                if output == PolicyOutput::NotCovering {
+                    prop_assert!(mixed_plan.regions().is_empty());
+                    prop_assert_eq!(mixed_plan.stand(), None);
+                }
+                if !masked && covering == Covering::On {
+                    prop_assert_eq!(snapshot(&mixed_plan), snapshot(&on_plan), "frame {}", at);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The scene light (ADR-0025's amendment): fed through the token, kept in the
+// policy, carried by the plan beside a mask pose.
+
+/// The policy's scene-light value for the rig's generation.
+fn light_of(m: &MaskRig) -> f32 {
+    let generation = fixed_generation(m.rig.generation);
+    m.rig.policy.light.value_for(generation)
+}
+
+/// A posed rig that has planned A masked at 0 ms with one contribution,
+/// and feeds nothing after it.
+fn lit_rig() -> (MaskRig, FaceTrack) {
+    let a = face(1, 40);
+    let mut m = posed_rig();
+    m.light = [
+        Some(LightSample {
+            slope: 0.5,
+            yaw_degrees: 0.0,
+        }),
+        None,
+    ];
+    m.step(0, &[a], &[(1, Fit::Yes)]);
+    assert_eq!(m.draws(), [(Some(1), FIRST)]);
+    assert!(light_of(&m) > 0.0);
+    m.light = [None; 2];
+    (m, a)
+}
+
+#[test]
+fn a_new_generation_clears_the_scene_light_without_a_feed() {
+    // The style off in the new generation: nothing feeds the light there.
+    let (mut m, a) = lit_rig();
+    m.rig.new_generation();
+    m.update(0, &[a]);
+    assert!(m.rig.policy.light == SceneLight::new());
+}
+
+#[test]
+fn the_value_is_cleared_when_the_policy_is_made_anew() {
+    let (mut m, _) = lit_rig();
+    m.rig.policy.reset(&mut m.rig.plan);
+    assert_eq!(light_of(&m), 0.0);
+    assert!(m.rig.policy.light == SceneLight::new());
+}
+
+#[test]
+fn the_value_is_held_through_an_error_a_capture_silence_and_the_style_off() {
+    let (mut m, a) = lit_rig();
+    let held = light_of(&m).to_bits();
+    assert_eq!(m.rig.feed(33, Err(pose_error())), PolicyOutput::Neutral);
+    assert_eq!(light_of(&m).to_bits(), held, "a tracker error");
+    m.run_at(at(66), Ok(&[a]), |_| Err(pose_error()));
+    assert_eq!(light_of(&m).to_bits(), held, "a landmark error");
+    observe_and_drop(&mut m, 100, &[a], Dropped::AtOnce);
+    assert_eq!(light_of(&m).to_bits(), held, "a dropped token");
+    m.rig.policy.capture_silence(&mut m.rig.plan);
+    assert_eq!(light_of(&m).to_bits(), held, "a capture silence");
+    m.update(133, &[a]);
+    assert_eq!(light_of(&m).to_bits(), held, "the style off");
+}
+
+#[test]
+fn the_plan_carries_the_value_beside_a_mask_pose_and_zero_otherwise() {
+    let (mut m, a) = lit_rig();
+    assert_eq!(m.rig.plan.mask_light(), light_of(&m));
+    // Masked without a pose: no light.
+    m.poses = [None; 2];
+    m.step(33, &[a], &[(1, Fit::Yes)]);
+    assert_eq!(m.draws(), [(Some(1), FIRST)]);
+    assert_eq!(m.rig.plan.mask_light(), 0.0);
+    // Blurred beside a pose given for its slot: no light.
+    let (mut m, a) = lit_rig();
+    m.step(33, &[a], &[]);
+    assert_eq!(m.draws(), [(Some(1), BLUR)]);
+    assert_eq!(pose_scales(&m), NO_POSE);
+    assert_eq!(m.rig.plan.mask_light(), 0.0);
+    // A neutral plan: no light.
+    let (mut m, a) = lit_rig();
+    m.run_at(at(33), Ok(&[a]), |_| Err(pose_error()));
+    assert_eq!(m.rig.plan.mask_light(), 0.0);
+}
+
+#[test]
+fn a_value_of_an_earlier_generation_never_reaches_a_plan_of_a_new_one() {
+    let (mut m, a) = lit_rig();
+    m.rig.new_generation();
+    m.step(0, &[a], &[(1, Fit::Yes)]);
+    assert_eq!(m.draws(), [(Some(1), FIRST)]);
+    assert_eq!(pose_scales(&m), [Some(1.0), None]);
+    assert_eq!(m.rig.plan.mask_light(), 0.0);
+}
+
+#[test]
+fn the_debug_text_of_the_policy_and_the_plan_holds_no_light_value() {
+    let (m, _) = lit_rig();
+    let x = light_of(&m);
+    let printed = format!(
+        "{:?} {:#?} {:?} {:#?}",
+        m.rig.policy, m.rig.policy, m.rig.plan, m.rig.plan
+    );
+    for number in [format!("{x}"), format!("{x:?}")] {
+        assert!(!printed.contains(&number), "{number} in {printed}");
     }
 }

@@ -30,7 +30,7 @@ use crate::error::{Recovery, Stage, StageError};
 use crate::frame::{Frame, FrameMut};
 use crate::matte::Matte;
 use crate::pose::FacePose;
-use crate::signal::{FaceLostSetting, PolicyConfig, PolicyOutput, WholeFrameFill};
+use crate::signal::{FaceLostSetting, PolicyConfig, PolicyOutput};
 
 pub use sealed::{OutputFrame, Published};
 
@@ -118,7 +118,8 @@ pub struct CoverInput<'a> {
     pub(crate) frame: Frame<'a>,
     pub(crate) plan: &'a CoverPlan,
     /// The person matte offered with this frame, unfiltered;
-    /// [`CoverInput::matte`] gives it only within the bound.
+    /// [`CoverInput::matte`] gives it only within [`Matte::usable_for`]'s
+    /// rule.
     matte: Option<&'a Matte>,
     /// What the cover reported, set by [`CoverInput::drew_solid_instead`],
     /// [`CoverInput::stood`] and [`CoverInput::blurred_instead_of_mask`]. A `Cell` makes the input `!Sync`; it lives
@@ -200,7 +201,7 @@ impl<'a> CoverInput<'a> {
     /// Says that the cover drew the solid whole-frame cover over every pixel
     /// in place of what the plan asked. [`compose`] honours it only for a
     /// plan of `FaceNotFound(Freeze)`, sealing the frame as
-    /// `FaceNotFound(WholeFrameCover(Solid))`; under any other plan it sends
+    /// `FaceNotFound(WholeFrameCover)`; under any other plan it sends
     /// the neutral frame with [`Fallback::CoverFailed`] (stage `Render`,
     /// `Retry`). An `Err` from the same call wins over it.
     pub fn drew_solid_instead(&self) {
@@ -252,13 +253,31 @@ impl<'a> CoverInput<'a> {
         self.plan.mask_pose(slot).filter(|_| this_frame)
     }
 
+    /// The scene light's value for this frame's masks (ADR-0025's
+    /// amendment): the plan's value when the plan was made for this very
+    /// frame (its stamp equals the frame's, as for
+    /// [`CoverInput::mask_pose`]), else 0, the base light; a late plan
+    /// draws no mask anyway. Always finite and within
+    /// ±[`MASK_LIGHT_X_MAX`](crate::MASK_LIGHT_X_MAX): 0 before the scene
+    /// light has a contribution in this capture generation and for a plan
+    /// with no mask pose. The value has meaning only beside a
+    /// [`CoverInput::mask_pose`] of the same plan: the drawing reads it
+    /// only there. Never logged.
+    pub fn mask_light(&self) -> f32 {
+        let this_frame = self.plan.stamp() == Some(self.frame.stamp());
+        if this_frame {
+            self.plan.mask_light()
+        } else {
+            0.0
+        }
+    }
+
     /// The person matte to composite this frame under (ADR-0028): `Some`
     /// only when one was offered and [`Matte::usable_for`] this very frame
-    /// (stamped, of its capture generation, run on it or on one at most
-    /// [`MATTE_AGE_BOUND`](crate::MATTE_AGE_BOUND) frames earlier). The
-    /// bound is checked here, where the frame is, so no caller can use an
-    /// older outline. Its size is not checked: the cover checks it against
-    /// what it scales.
+    /// (stamped, of its capture generation, and within that function's
+    /// rule of age). The rule is checked here, where the frame is, so no
+    /// caller can use an older outline than it allows. Its size is not
+    /// checked: the cover checks it against what it scales.
     pub fn matte(&self) -> Option<&'a Matte> {
         let frame = self.frame.stamp();
         self.matte.filter(|matte| matte.usable_for(frame))
@@ -268,6 +287,15 @@ impl<'a> CoverInput<'a> {
     /// ([`CoverPlan::stand`]).
     pub fn stand(&self) -> Option<StandRequest> {
         self.plan.stand()
+    }
+
+    /// `false` when the policy withheld a detected candidate's region from
+    /// this plan or holds a released record (the candidate rule, ADR-0004's
+    /// amendment of 2026-12-20): such a frame is never kept for "the last
+    /// covered frame held still"; it may still stand. `true` for every plan
+    /// the policy did not mark, `Neutral` included.
+    pub fn may_freeze(&self) -> bool {
+        self.plan.may_freeze()
     }
 
     /// Whether [`CoverInput::drew_solid_instead`] was called.
@@ -320,16 +348,18 @@ pub trait Cover {
     /// returns `Err` when it cannot draw.
     ///
     /// Privacy obligation (ADR-0004): the camera picture is copied unchanged
-    /// over the whole frame only under `NoPerson` and
-    /// `FaceNotFound(ShowAsIs)` with no background effect; with one, its
-    /// composite instead (ADR-0028). Under `Covered` and `Holding` the
+    /// over the whole frame only under `NoPerson`,
+    /// `FaceNotFound(ShowAsIs)` and `NotCovering` (the user switched
+    /// covering off) with no background effect; with one, its composite
+    /// instead (ADR-0028). Under `Covered` and `Holding` the
     /// picture (the camera picture, or its composite) is copied unchanged
     /// only outside the regions, and every pixel of every region is drawn
     /// over; under `FaceNotFound(StrongBlur)` only blurred camera pixels are
-    /// written, over the background picture under 이미지; under `FaceNotFound(WholeFrameCover(_))` no camera pixel
+    /// written, over the background picture under 이미지; under `FaceNotFound(WholeFrameCover)` no camera pixel
     /// is written; under `FaceNotFound(Freeze)` the cover writes either a
     /// frame it drew earlier under that rule (a `Covered` frame in which
-    /// every region was a detected face, of the same capture generation, at
+    /// every region was a detected face and the plan allowed the freeze,
+    /// [`CoverInput::may_freeze`], of the same capture generation, at
     /// most [`FREEZE_BOUND`](crate::FREEZE_BOUND) older by capture time) or
     /// the solid fill, and no pixel of the current camera frame. It calls
     /// [`CoverInput::drew_solid_instead`] only after it has written the
@@ -349,7 +379,9 @@ pub trait Cover {
     /// fits, and no other: composed from a `Covered` or `Holding` plan of
     /// this style that carried no request (never the drawn part of a plan
     /// with a request, never a `FaceNotFound` frame of any setting, never
-    /// `NoPerson`), drawn with every face masked or blurred, kept only after
+    /// `NoPerson` or `NotCovering`), drawn with every face masked or blurred (but a candidate
+    /// the candidate rule withheld or released, whose plan is not for the
+    /// freeze yet may stand), kept only after
     /// the whole draw succeeded, of this capture generation, captured at or
     /// after the request's `not_before` and at most
     /// [`FREEZE_BOUND`](crate::FREEZE_BOUND) before this frame. It never
@@ -463,7 +495,7 @@ fn refusal(
 /// cover errs, all of `out` is filled again and the error is recorded as
 /// [`Fallback::CoverFailed`]. A cover that reports the solid fill
 /// ([`CoverInput::drew_solid_instead`]) under a `FaceNotFound(Freeze)` plan
-/// has its frame sealed as `FaceNotFound(WholeFrameCover(Solid))`; a cover
+/// has its frame sealed as `FaceNotFound(WholeFrameCover)`; a cover
 /// that reports it stood ([`CoverInput::stood`]) under a `Covered` or
 /// `Holding` plan with a stand request has its frame sealed with the plan's
 /// policy and [`OutputFrame::stood`]; any other report, or two different
@@ -539,8 +571,7 @@ const COVER_REPORT_REFUSED: StageError = StageError {
 /// machine still decides every frame; a note relabels nothing.
 fn policy_drawn(plan: &CoverPlan, drawn: Drawn) -> Result<(PolicyOutput, Note), StageError> {
     const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
-    const SOLID: PolicyOutput =
-        PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+    const SOLID: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
     let planned = plan.policy();
     let covering = matches!(planned, PolicyOutput::Covered | PolicyOutput::Holding);
     let stand = plan.stand().is_some();
@@ -577,7 +608,7 @@ mod tests {
     };
     use crate::geometry::PixelRect;
     use crate::pose::FacePose;
-    use crate::signal::{FaceLostSetting, PolicyOutput, WholeFrameFill};
+    use crate::signal::{FaceLostSetting, PolicyOutput};
     use crate::test_support::{FakeCover, fake_plan, fake_plan_standing, fixed_generation};
     use crate::track::{FaceLandmarks, FaceTrack, LandmarkPoint, Observation, TrackId};
     use proptest::prelude::*;
@@ -1046,8 +1077,7 @@ mod tests {
     fn compose_calls_cover_for_every_face_not_found_setting() {
         for setting in [
             FaceLostSetting::StrongBlur,
-            FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
-            FaceLostSetting::WholeFrameCover(WholeFrameFill::Image),
+            FaceLostSetting::WholeFrameCover,
             FaceLostSetting::ShowAsIs,
             FaceLostSetting::Freeze,
         ] {
@@ -1061,8 +1091,7 @@ mod tests {
     }
 
     const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
-    const SOLID: PolicyOutput =
-        PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+    const SOLID: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
 
     /// The marker cover, which then says it drew the solid cover when
     /// `reports` and returns `result`.
@@ -1124,7 +1153,6 @@ mod tests {
             PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur),
             PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs),
             PolicyOutput::NoPerson,
-            PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image)),
             SOLID,
         ] {
             let expected = (PolicyOutput::Neutral, Some(CLAIMED), false);
@@ -1149,8 +1177,7 @@ mod tests {
             PolicyOutput::Covered,
             PolicyOutput::Holding,
             PolicyOutput::FaceNotFound(StrongBlur),
-            PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Solid)),
-            PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Image)),
+            PolicyOutput::FaceNotFound(WholeFrameCover),
             PolicyOutput::FaceNotFound(ShowAsIs),
             PolicyOutput::FaceNotFound(Freeze),
             PolicyOutput::NoPerson,
@@ -1241,14 +1268,13 @@ mod tests {
         stood: true,
     };
 
-    fn every_policy() -> [PolicyOutput; 9] {
+    fn every_policy() -> [PolicyOutput; 8] {
         use FaceLostSetting::{Freeze, ShowAsIs, StrongBlur, WholeFrameCover};
         [
             PolicyOutput::Covered,
             PolicyOutput::Holding,
             PolicyOutput::FaceNotFound(StrongBlur),
-            PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Solid)),
-            PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Image)),
+            PolicyOutput::FaceNotFound(WholeFrameCover),
             PolicyOutput::FaceNotFound(ShowAsIs),
             PolicyOutput::FaceNotFound(Freeze),
             PolicyOutput::NoPerson,
@@ -1579,6 +1605,32 @@ mod tests {
     }
 
     #[test]
+    fn cover_input_gives_the_light_for_its_own_frame_only() {
+        let mut f = Fixture::new();
+        let planned = f.input.frame(generation(), 5, at(50));
+        let mut plan = plan_with_a_pose(&planned);
+        crate::test_support::set_mask_light(&mut plan, -0.125);
+        assert_eq!(CoverInput::new(planned, &plan).mask_light(), -0.125);
+        let later = f.input.frame(generation(), 6, at(83));
+        assert!(refusal(&later, &plan, &config(), &f.slot.frame_mut()).is_none());
+        let other_generation = f.input.frame(fixed_generation(2), 5, at(50));
+        for frame in [later, other_generation] {
+            assert_eq!(CoverInput::new(frame, &plan).mask_light(), 0.0);
+        }
+    }
+
+    #[test]
+    fn a_late_plan_gives_no_light() {
+        let mut f = Fixture::new();
+        let planned = f.input.frame(generation(), 5, at(50));
+        let mut plan = plan_with_a_pose(&planned);
+        crate::test_support::set_mask_light(&mut plan, 0.25);
+        let late = f.input.frame(generation(), 7, at(116));
+        assert!(refusal(&late, &plan, &config(), &f.slot.frame_mut()).is_none());
+        assert_eq!(CoverInput::new(late, &plan).mask_light(), 0.0);
+    }
+
+    #[test]
     fn cover_input_debug_prints_no_pose() {
         let f = Fixture::new();
         let frame = f.input.frame(generation(), 5, at(50));
@@ -1819,26 +1871,21 @@ mod tests {
         }
     }
 
-    /// A matte run on frame `sequence` of the test generation.
-    fn matte_run_on(input: &FrameBuffer, sequence: u64) -> crate::matte::Matte {
+    /// A matte run on frame `sequence` of the test generation, captured at
+    /// `millis`.
+    fn matte_run_on(input: &FrameBuffer, sequence: u64, millis: u64) -> crate::matte::Matte {
         let mut matte = crate::matte::Matte::new(4, 3).unwrap();
         matte.alpha_mut().fill(255);
-        matte.commit(
-            input
-                .frame(generation(), sequence, at(sequence * 33))
-                .stamp(),
-        );
+        matte.commit(input.frame(generation(), sequence, at(millis)).stamp());
         matte
     }
 
-    /// Whether a cover drawing frame `frame_sequence` through
-    /// `compose_with_matte` is given the matte run on `matte_sequence`.
-    fn cover_sees_matte(matte_sequence: u64, frame_sequence: u64) -> bool {
+    /// Whether a cover drawing frame 5 + `d`, captured `millis` after frame
+    /// 5, through `compose_with_matte` is given the matte run on frame 5.
+    fn cover_sees_matte(d: u64, millis: u64) -> bool {
         let mut f = Fixture::new();
-        let matte = matte_run_on(&f.input, matte_sequence);
-        let frame = f
-            .input
-            .frame(generation(), frame_sequence, at(frame_sequence * 33));
+        let matte = matte_run_on(&f.input, 5, 165);
+        let frame = f.input.frame(generation(), 5 + d, at(165 + millis));
         let plan = plan_for(&frame, PolicyOutput::Covered);
         let mut cover = SeesMatte::default();
         let slot = lend(&mut f.slot);
@@ -1847,19 +1894,19 @@ mod tests {
     }
 
     #[test]
-    fn cover_input_gives_the_matte_only_within_the_bound() {
-        assert!(cover_sees_matte(5, 5), "this frame's matte");
-        assert!(
-            cover_sees_matte(5, 5 + crate::MATTE_AGE_BOUND),
-            "within the bound"
-        );
-        assert!(
-            !cover_sees_matte(5, 6 + crate::MATTE_AGE_BOUND),
-            "past the bound"
-        );
-        assert!(!cover_sees_matte(6, 5), "from a later frame");
+    fn cover_input_gives_the_matte_only_within_the_rule() {
+        assert!(cover_sees_matte(0, 0), "this frame's matte");
+        assert!(cover_sees_matte(1, 600), "the frame before");
+        assert!(cover_sees_matte(6, 198), "six frames, under 200 ms");
+        assert!(!cover_sees_matte(2, 200), "at 200 ms");
+        assert!(!cover_sees_matte(7, 7), "seven frames");
         let mut f = Fixture::new();
-        let matte = matte_run_on(&f.input, 0);
+        let matte = matte_run_on(&f.input, 6, 198);
+        let earlier = f.input.frame(generation(), 5, at(231));
+        let plan = plan_for(&earlier, PolicyOutput::Covered);
+        let input = CoverInput::with_matte(earlier, &plan, Some(&matte));
+        assert!(input.matte().is_none(), "from a later frame");
+        let matte = matte_run_on(&f.input, 0, 0);
         let other = f.input.frame(fixed_generation(9), 0, at(0));
         let plan = plan_for(&other, PolicyOutput::Covered);
         let input = CoverInput::with_matte(other, &plan, Some(&matte));

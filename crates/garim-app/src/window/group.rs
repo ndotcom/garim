@@ -47,7 +47,7 @@ use crate::theme::tokens::Palette;
 /// The focus ring's width and its distance from the item: `.app
 /// :focus-visible` in `design/components.css` (`outline: 2px`,
 /// `outline-offset: 2px`).
-const RING: f32 = 2.0;
+pub(crate) const RING: f32 = 2.0;
 
 /// One item of a group: its accessible name, which is also the name shown,
 /// and where it is.
@@ -121,6 +121,27 @@ pub(crate) fn group_asking(
     reason = "group_asking's arguments plus the one predicate; a struct for two callers would only rename them"
 )]
 pub(crate) fn group_enabled(
+    ui: &mut Ui,
+    id: Id,
+    area: Rect,
+    label: &str,
+    items: &[Item<'_>],
+    chosen: usize,
+    asks_first: impl Fn(usize) -> bool,
+    enabled: impl Fn(usize) -> bool,
+    paint: impl FnMut(&Painter, usize, &Item<'_>, ItemLook),
+) -> Option<usize> {
+    run_group(
+        ui, id, area, label, items, chosen, asks_first, enabled, paint,
+    )
+}
+
+/// The body of every group: [`group_enabled`]'s contract over `area`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "group_enabled's arguments; a struct for the entry points would only rename them"
+)]
+fn run_group(
     ui: &mut Ui,
     id: Id,
     area: Rect,
@@ -303,7 +324,8 @@ pub(crate) fn bring_into_view(ui: &Ui, rect: Rect) {
 /// primary pointer button, by an assistive client's click, or by a first
 /// press of Enter or Space while it has the focus. Shared by the window's
 /// controls whose action must not repeat while a key is held (the strip's
-/// 다시 시도, About's address rows). `Response::clicked` is not used: it
+/// 다시 시도, 만든이's address rows, Settings' information rows).
+/// `Response::clicked` is not used: it
 /// counts a held key's repeats too, and a control can stay on screen with
 /// the focus after it acted (a start that fails before the next pass, an
 /// address handed to the system), so each repeat would act once more.

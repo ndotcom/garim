@@ -3,9 +3,15 @@
 //! clock the test moves itself.
 
 mod check;
+mod conditions;
+mod download;
 mod fixtures;
 mod handle;
+mod install;
+mod payload;
 mod reader;
 mod recorder;
 mod redirect;
+mod schedule;
+mod self_check;
 mod wire;

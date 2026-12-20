@@ -10,9 +10,10 @@ use super::*;
 use crate::i18n::{LanguageChoice, Locale};
 use crate::keeper::{LoopSignals, PASS_LEASE, Started, TICK, Timing};
 use crate::pipeline::{self, Detect, Limits, Pipeline};
+use crate::platform::SweepState;
 use crate::settings::FaceLost;
 use crate::theme::contrast::ratio;
-use crate::updater::{FailureKind, Version};
+use crate::updater::{FailureKind, InstallNotHere, InstallRetry, SelfOff, SelfVerdict, Version};
 use crate::view_model::tray::Glyph;
 use crate::view_model::{AppName, Liveness, Row, STRIP_CLOSE_ID};
 use crate::window::test_support::{
@@ -31,7 +32,6 @@ use garim_capture::fake::{FakePicture, Layout};
 use garim_core::{
     CaptureErrorKind, CaptureTime, Cover, CoverInput, CoverMargin, CoverStyle, FaceLostSetting,
     Frame, FrameMut, FrameSize, PolicyConfig, PolicyOutput, Recovery, Stage, StageError,
-    WholeFrameFill,
 };
 use garim_render::{EmojiChoice, MosaicSize};
 use garim_vcam::{ReaderCount, SessionState};
@@ -124,6 +124,10 @@ fn counted(system: System) -> (App, Arc<AtomicU64>) {
     counted_with(system, CaptureErrorKind::Other)
 }
 
+/// The app's download thread is never started: a find that meets the
+/// automatic download (the setting is on by default) counts one spawn and
+/// rests as a failure in passing (`FetchFailed`), and no test reaches the
+/// product's fetch. A test that downloads gives its own spawn.
 fn counted_with(system: System, kind: CaptureErrorKind) -> (App, Arc<AtomicU64>) {
     let starts = Arc::new(AtomicU64::new(0));
     let source = Box::new(NoCamera {
@@ -132,18 +136,17 @@ fn counted_with(system: System, kind: CaptureErrorKind) -> (App, Arc<AtomicU64>)
     });
     let keeper = spawn(source, settings());
     let strings = Strings::for_system(Locale::En, system);
-    (
-        on_guard(App::new(
-            keeper,
-            strings,
-            english_start(),
-            recording(system).0,
-            None,
-            unsaved(),
-            false,
-        )),
-        starts,
-    )
+    let mut app = on_guard(App::new(
+        keeper,
+        strings,
+        english_start(),
+        recording(system).0,
+        None,
+        unsaved(),
+        false,
+    ));
+    app.download_seam.spawn = download_no_thread;
+    (app, starts)
 }
 
 /// The addresses an app was asked to open, in order.
@@ -155,7 +158,18 @@ fn recording(system: System) -> (Desktop, Asked) {
     let asked = Asked::default();
     let sink = Rc::clone(&asked);
     let open = Box::new(move |address| sink.borrow_mut().push(address));
-    (Desktop { system, open }, asked)
+    // No test opens the real panel; one that asks for it gives its own.
+    let pick_picture = Box::new(
+        |_: Option<&eframe::Frame>, _: &str, _: SpawnFn<'_>, done: PickDone| {
+            done(None);
+        },
+    );
+    let desktop = Desktop {
+        system,
+        open,
+        pick_picture,
+    };
+    (desktop, asked)
 }
 
 /// Gives `app` a fresh recording opener; what it records.
@@ -195,7 +209,12 @@ struct ReadingSource {
     /// What each loop's `reopen` and `reopening` are wired to; with `None`
     /// loops come with neither, as on a backend that cannot reopen.
     reopens: Option<Reopens>,
+    /// The picture the settings of the cover last built name.
+    built: Built,
 }
+
+/// The picture the render settings of a loop's last cover build named.
+type Built = Arc<Mutex<Option<NonZeroU8>>>;
 
 /// The test's side of [`Started::reopen`] and [`Started::reopening`]: every
 /// cause a loop's `reopen` is called with is sent on `causes`, and every
@@ -346,6 +365,7 @@ impl ReadingSource {
         let clock = Arc::clone(&self.clock);
         let driver = Arc::clone(&self.driver);
         let found = self.found.clone();
+        let built = Arc::clone(&self.built);
         let asked = match &self.found {
             Found::NoFaces => None,
             Found::OneFace { landmarker_asked } => Some(Arc::clone(landmarker_asked)),
@@ -375,13 +395,25 @@ impl ReadingSource {
                 Err(FATAL)
             },
             || -> Result<garim_vision::Segmenter, StageError> { Err(FATAL) },
-            pipeline::MaskReady::dental(),
-            |_| Ok(Grey),
+            std::sync::Arc::new(pipeline::SegmenterChoice::new(
+                garim_vision::SegmenterKind::Landscape,
+            )),
+            pipeline::MaskReady::new(),
+            move |render: garim_render::RenderSettings| {
+                *built.lock().map_err(|_| FATAL)? = render.picture;
+                Ok(Grey)
+            },
             settings,
             // Tests here read `composed_frames` growing as "a new frame was
-            // composed". That holds only because under this long limit no
+            // composed". That holds only because under these long limits no
             // frame is sent again inside a test (a resend raises that count
-            // too); do not shorten it without revisiting those waits.
+            // too; it comes 27 s, `Limits::refresh`, after the last attempt),
+            // no capture timeout is handed over as a pair (30 s without a
+            // frame) and no neutral frame is sent at the output limit (60 s);
+            // do not shorten them without revisiting those waits. The one
+            // other frame composed is the start-up neutral frame, which the
+            // output thread sends as it starts: `deliver_and_pass_until`'s
+            // callers wait for it first (`startup_settled`).
             Limits {
                 capture_timeout: Duration::from_secs(30),
                 output_limit: Duration::from_secs(60),
@@ -425,6 +457,7 @@ fn demanding_app() -> (App, Arc<Mutex<ReaderCount>>) {
         clock: Arc::new(AtomicU64::new(0)),
         keep_unknown: false,
         reopens: None,
+        built: Arc::default(),
     }));
     let keeper = Keeper::spawn(source, settings()).expect("the keeper starts");
     let app = on_guard(App::new(
@@ -554,7 +587,7 @@ fn reading_wrapped(
     found: (ReaderCount, bool, Found),
     wrap: fn(ReadingSource) -> Box<dyn LoopSource>,
 ) -> Reading {
-    reading_saved(settings, found, wrap, (unsaved(), false))
+    reading_saved(settings, found, wrap, (unsaved(), false, Arc::default()))
 }
 
 /// A shown [`Reading`] app on the default source, one known reader and one
@@ -563,6 +596,12 @@ fn reading_wrapped(
 /// what those settings give the loop. `user`'s style must ask for no
 /// landmarks (see [`Found::OneFace`]).
 fn reading_stored(user: UserSettings, whole_frame_picture: bool) -> Reading {
+    reading_stored_into(user, whole_frame_picture, Arc::default())
+}
+
+/// As [`reading_stored`], its loops' covers recording into `built` the
+/// picture their settings name.
+fn reading_stored_into(user: UserSettings, whole_frame_picture: bool, built: Built) -> Reading {
     let plain: fn(ReadingSource) -> Box<dyn LoopSource> = |source| Box::new(source);
     let saved = Saved::new(user, CameraChoice::Automatic, None);
     let found = Found::OneFace {
@@ -572,17 +611,18 @@ fn reading_stored(user: UserSettings, whole_frame_picture: bool) -> Reading {
         user.pipeline(whole_frame_picture),
         (ReaderCount::Known(1), false, found),
         plain,
-        (saved, whole_frame_picture),
+        (saved, whole_frame_picture, built),
     )
 }
 
-/// As [`reading_wrapped`], with the app's stored settings and whether its
-/// installation has a whole-frame picture.
+/// As [`reading_wrapped`], with the app's stored settings, whether its
+/// installation has a whole-frame picture, and where its covers record the
+/// picture their settings name.
 fn reading_saved(
     settings: pipeline::Settings,
     (readers, keep_unknown, found): (ReaderCount, bool, Found),
     wrap: fn(ReadingSource) -> Box<dyn LoopSource>,
-    (saved, whole_frame_picture): (Saved, bool),
+    (saved, whole_frame_picture, built): (Saved, bool, Built),
 ) -> Reading {
     let count = Arc::new(Mutex::new(readers));
     let camera = CameraSlot::default();
@@ -596,6 +636,7 @@ fn reading_saved(
         clock: Arc::clone(&clock),
         keep_unknown,
         reopens: None,
+        built,
     });
     let keeper = spawn(source, settings);
     let strings = Strings::for_system(Locale::En, System::Macos);
@@ -870,7 +911,15 @@ fn commands(ctx: &egui::Context, app: &mut App, events: Vec<Event>) -> Vec<Viewp
 
 #[test]
 fn the_window_installs_the_theme_its_parts_carry() {
-    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+    // The fallback and the forced theme differ (or no theme is forced), so an
+    // `install_theme` that passed one for the other would fail here.
+    let pairs = [
+        (egui::Theme::Light, Some(egui::Theme::Dark)),
+        (egui::Theme::Dark, Some(egui::Theme::Light)),
+        (egui::Theme::Light, None),
+        (egui::Theme::Dark, None),
+    ];
+    for (fallback, forced) in pairs {
         let parts = Parts {
             strings: Strings::for_system(Locale::En, System::Linux),
             system_languages: Vec::new(),
@@ -881,19 +930,30 @@ fn the_window_installs_the_theme_its_parts_carry() {
             user: UserSettings::default(),
             camera: CameraChoice::Automatic,
             save_path: None,
-            fallback_theme: theme,
+            fallback_theme: fallback,
+            forced_theme: forced,
+            start: StartScreen::Main,
             whole_frame_picture: false,
+            backgrounds: None,
+            own: None,
+            own_refused: None,
             has_segmenter: false,
             guide: crate::settings::Guide::Done,
             access: CameraAccess::granted(),
             driver: DriverSetupSeam::not_applicable(),
             updates: UpdateSeam::unavailable(),
+            install_shown: None,
             restart: RestartSeam::never(),
             event_loop_hook: None,
+            silent_successor: false,
+            update_start: None,
+            sweep: SweepHandle::ended(SweepState::Clean),
         };
         let ctx = egui::Context::default();
         install_theme(&ctx, &parts);
-        assert_eq!(ctx.options(|o| o.fallback_theme), theme);
+        assert_eq!(ctx.options(|o| o.fallback_theme), fallback);
+        let preference = forced.map_or(egui::ThemePreference::System, egui::ThemePreference::from);
+        assert_eq!(ctx.options(|o| o.theme_preference), preference);
     }
 }
 
@@ -1082,6 +1142,7 @@ fn covered_facts() -> Facts {
         mask_note: None,
         background_note: None,
         guide: false,
+        own_note: None,
     }
 }
 
@@ -1098,7 +1159,14 @@ fn the_window_paints_exactly_the_pass_it_was_given() {
         let shown = output_of(covered_facts(), false);
         let (user, mut pictures) = (UserSettings::default(), EmojiPictures::new());
         let tree = frame(&themed(), Vec::new(), |ui| {
-            paint(ui, system, &strings, &shown, (&user, &mut pictures, false));
+            paint(
+                ui,
+                system,
+                &strings,
+                &shown,
+                ((&user, Covering::On), (&mut pictures, &OwnRow::default())),
+                (false, false, true),
+            );
         });
         let expected = strings.text(&shown.view.badge);
         assert_eq!(badge_of(&tree), Some(expected), "{system:?}");
@@ -1437,9 +1505,11 @@ fn every_pass_reports_alive_and_only_a_drawn_one_renews() {
 }
 
 /// The keeper is spawned with this system's stall bound and reader-wait
-/// bounds: the one call each of `platform::stall_bound`,
-/// `platform::reader_gone_after` and `platform::reader_unknown_after`
-/// outside tests is in [`run`]'s spawn, given [`platform::SYSTEM`]. The
+/// bounds: the one call each of `platform::stall_bound` and
+/// `platform::reader_gone_after` outside tests is in [`run`]'s spawn,
+/// given [`platform::SYSTEM`]; `platform::reader_unknown_after` is called
+/// there and once more by the pressed install, whose wait for a loop to
+/// end is built on the keeper's own wait. The
 /// values per system are pinned by `the_stall_bound_is_for_windows_only`
 /// and `the_reader_wait_bounds_by_system`. Read by lines, so it holds for
 /// a checkout with either line ending; both are checked.
@@ -1448,12 +1518,16 @@ fn the_app_gives_the_keeper_the_systems_stall_bound() {
     for ending in ["\n", "\r\n"] {
         let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
         let calls = [
-            concat!("platform::stall", "_bound("),
-            concat!("platform::reader_gone", "_after("),
-            concat!("platform::reader_unknown", "_after("),
+            (concat!("platform::stall", "_bound("), 1),
+            (concat!("platform::reader_gone", "_after("), 1),
+            (concat!("platform::reader_unknown", "_after("), 2),
         ];
-        for call in calls {
-            assert_eq!(calls_outside_tests(call, &with), 1, "{call} outside tests");
+        for (call, count) in calls {
+            assert_eq!(
+                calls_outside_tests(call, &with),
+                count,
+                "{call} outside tests"
+            );
         }
         the_timing_reaches_the_spawn(&compact_outside_tests(&with(include_str!("../app.rs"))));
     }
@@ -2151,8 +2225,12 @@ fn the_refusal_dialog_leaves_a_bare_face_strip_in_place() {
     let warning = bare.view.bare_output_warning().expect("a bare-face row");
     let warning = app.strings.text(warning);
     let tree = shown_twice(&themed(), |ui| {
-        let choices = (&app.saved.user, &mut app.pictures, app.has_segmenter);
-        paint(ui, System::Macos, &app.strings, &bare, choices);
+        let choices = (
+            (&app.saved.user, Covering::On),
+            (&mut app.pictures, &OwnRow::default()),
+        );
+        let flags = (app.has_segmenter, false, true);
+        paint(ui, System::Macos, &app.strings, &bare, choices, flags);
         app.refusal_dialog(ui.ctx());
     });
     let texts = tree.texts();
@@ -2271,8 +2349,12 @@ fn the_strips_close_button_is_not_named_like_the_windows() {
                 true,
             );
             let tree = frame(&themed(), Vec::new(), |ui| {
-                let choices = (&app.saved.user, &mut app.pictures, app.has_segmenter);
-                paint(ui, system, &app.strings, &feeder, choices);
+                let choices = (
+                    (&app.saved.user, Covering::On),
+                    (&mut app.pictures, &OwnRow::default()),
+                );
+                let flags = (app.has_segmenter, false, true);
+                paint(ui, system, &app.strings, &feeder, choices, flags);
             });
             let strip = app.strings.label(STRIP_CLOSE_ID);
             let window = app.strings.label("window-close");
@@ -2289,49 +2371,55 @@ fn the_strips_close_button_is_not_named_like_the_windows() {
 }
 
 /// The bar's title node keeps one id from the main screen to Settings to
-/// About and back; it is a polite heading named by the screen's title on a
-/// sub-screen, so opening one is announced, and a plain label, not live,
-/// on the main screen.
+/// each information screen and back; it is a polite heading named by the
+/// screen's title on a sub-screen, so opening one is announced, and a
+/// plain label, not live, on the main screen.
 #[test]
-fn opening_settings_and_about_announces_their_title() {
+fn opening_settings_and_an_info_screen_announces_their_title() {
     let ctx = themed();
     let mut app = app(System::Macos);
     let name = app.strings.label("window-app-name");
     let settings = app.strings.label(settings_view::TITLE_ID);
-    let about = app.strings.label(about_view::TITLE_ID);
+    let titles = INFO_SCREENS.map(|screen| app.strings.label(info_title(screen)));
     let mut ids = Vec::new();
     for (screen, text, live) in [
         (Screen::Main, &name, None),
         (Screen::Settings, &settings, Some(Live::Polite)),
-        (Screen::About, &about, Some(Live::Polite)),
+        (Screen::Story, &titles[0], Some(Live::Polite)),
+        (Screen::Maker, &titles[1], Some(Live::Polite)),
+        (Screen::Version, &titles[2], Some(Live::Polite)),
+        (Screen::Licences, &titles[3], Some(Live::Polite)),
         (Screen::Main, &name, None),
     ] {
         app.set_screen(&ctx, screen);
         let tree = frame(&ctx, Vec::new(), |ui| app.both(ui));
-        let at = tree
-            .nodes
-            .iter()
-            .position(|node| node.label().or(node.value()) == Some(text.as_str()))
-            .unwrap_or_else(|| panic!("{screen:?}: no title"));
-        let node = &tree.nodes[at];
-        assert_eq!(node.live(), live, "{screen:?}");
         let role = if live.is_some() {
             Role::Heading
         } else {
             Role::Label
         };
-        assert_eq!(node.role(), role, "{screen:?}");
+        // 버전's row bears the title's text too, as a label under the bar.
+        let at = tree
+            .nodes
+            .iter()
+            .position(|node| {
+                node.role() == role && node.label().or(node.value()) == Some(text.as_str())
+            })
+            .unwrap_or_else(|| panic!("{screen:?}: no title"));
+        let node = &tree.nodes[at];
+        assert_eq!(node.live(), live, "{screen:?}");
+        assert!(bounds(node).bottom() <= tokens::size::TOPBAR, "{screen:?}");
         ids.push(tree.ids[at]);
     }
     assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
 }
 
-/// The bare-face warning on Settings, About and Help is a polite live
+/// The bare-face warning on Settings, its screens and Help is a polite live
 /// region.
 #[test]
 fn the_bare_face_warning_is_a_polite_live_region() {
     let strings = Strings::for_system(Locale::En, System::Macos);
-    for screen in [Screen::Settings, Screen::About, Screen::Help] {
+    for screen in SUB_SCREENS {
         for (row, facts) in bare_facts() {
             let view = window_view(&facts);
             let warning = strings.text(view.bare_output_warning().expect("a warning"));
@@ -2348,17 +2436,17 @@ fn the_bare_face_warning_is_a_polite_live_region() {
     }
 }
 
-/// On Settings, About and Help the live nodes are exactly the bar's title
-/// and, while a bare face is sent, the warning: nothing else is live.
+/// On Settings, its screens and Help the live nodes are exactly the bar's
+/// title and, while a bare face is sent, the warning: nothing else is live.
 #[test]
-fn only_the_title_and_the_warning_are_live_on_settings_and_about() {
+fn only_the_title_and_the_warning_are_live_on_settings_and_its_screens() {
     let strings = Strings::for_system(Locale::En, System::Macos);
     let (_, bare) = bare_facts()[0].clone();
-    for screen in [Screen::Settings, Screen::About, Screen::Help] {
+    for screen in SUB_SCREENS {
         let title_id = match screen {
             Screen::Settings => settings_view::TITLE_ID,
             Screen::Help => help_view::TITLE_ID,
-            _ => about_view::TITLE_ID,
+            _ => info_title(screen),
         };
         let title = strings.label(title_id);
         for (facts, warned) in [(covered_facts(), false), (bare.clone(), true)] {
@@ -2384,30 +2472,31 @@ fn only_the_title_and_the_warning_are_live_on_settings_and_about() {
     }
 }
 
-/// About's two section headers are headings, their text the name.
+/// The headings of each information screen, their text the name: the
+/// bar's title, and on 오픈소스 라이선스 the heading of what is shipped.
 #[test]
-fn abouts_section_headers_are_headings() {
+fn the_info_screens_headings_are_headings() {
     let strings = Strings::for_system(Locale::En, System::Macos);
-    let tree = sub_tree(&strings, Screen::About, &covered_facts());
-    let headings: Vec<&Node> = tree
-        .nodes
-        .iter()
-        .filter(|node| node.role() == Role::Heading)
-        .collect();
-    let about = strings.label(about_view::TITLE_ID);
-    let story = strings.label("about-story");
-    let author = strings.label("about-author");
-    // The tree's order is not the drawing order.
-    let mut labels: Vec<Option<&str>> = headings.iter().map(|node| node.label()).collect();
-    labels.sort_unstable();
-    let mut expected = [
-        Some(about.as_str()),
-        Some(story.as_str()),
-        Some(author.as_str()),
-    ];
-    expected.sort_unstable();
-    assert_eq!(labels, expected);
-    assert!(headings.iter().all(|node| node.value().is_none()));
+    for screen in INFO_SCREENS {
+        let tree = sub_tree(&strings, screen, &covered_facts());
+        let headings: Vec<&Node> = tree
+            .nodes
+            .iter()
+            .filter(|node| node.role() == Role::Heading)
+            .collect();
+        let title = strings.label(info_title(screen));
+        let shipped = strings.label("licences-heading");
+        // The tree's order is not the drawing order.
+        let mut labels: Vec<Option<&str>> = headings.iter().map(|node| node.label()).collect();
+        labels.sort_unstable();
+        let mut expected = vec![Some(title.as_str())];
+        if screen == Screen::Licences {
+            expected.push(Some(shipped.as_str()));
+        }
+        expected.sort_unstable();
+        assert_eq!(labels, expected, "{screen:?}");
+        assert!(headings.iter().all(|node| node.value().is_none()));
+    }
 }
 
 #[test]
@@ -2802,6 +2891,373 @@ fn a_choice_reaches_the_keeper_in_the_same_pass() {
     );
 }
 
+// Covering switched off (비활성): held in memory by the App, sent to the
+// keeper with every settings snapshot, never written.
+
+/// Every settings snapshot `app` sends to the keeper from now on, in order.
+fn told_settings(app: &mut App) -> Rc<RefCell<Vec<pipeline::Settings>>> {
+    let told = Rc::new(RefCell::new(Vec::new()));
+    let list = Rc::clone(&told);
+    app.told_settings = Some(Box::new(move |sent| list.borrow_mut().push(sent)));
+    told
+}
+
+/// `user`'s snapshot as `app` would send it, with covering as `covering`.
+fn sent_as(app: &App, user: UserSettings, covering: Covering) -> pipeline::Settings {
+    pipeline::Settings {
+        covering,
+        ..user.pipeline_with(app.ready, None)
+    }
+}
+
+/// Clicks the 가리는 방식 segment named `name` in a pass of `app`.
+fn press_segment(ctx: &egui::Context, app: &mut App, name: &str) {
+    let at = item_at(ctx, app, name);
+    click(ctx, at, |ui| app.both(ui));
+}
+
+#[test]
+fn choosing_off_sends_covering_off_to_the_keeper_once() {
+    let ctx = themed();
+    let mut app = saving(styled(CoverStyle::Mosaic), None);
+    item_at(&ctx, &mut app, "Off");
+    let told = told_settings(&mut app);
+    press_segment(&ctx, &mut app, "Off");
+    let off = sent_as(&app, styled(CoverStyle::Mosaic), Covering::Off);
+    assert_eq!(*told.borrow(), [off]);
+    assert_eq!(app.covering, Covering::Off);
+    assert_eq!(
+        app.saved.user,
+        styled(CoverStyle::Mosaic),
+        "a stored value changed"
+    );
+    assert!(!app.saved.unsaved && app.saved.due.is_none());
+}
+
+/// A press of the second shape is one settings snapshot sent to the keeper,
+/// with covering as it was, and is written to the file as the shape.
+#[test]
+fn a_shape_press_is_one_settings_send_and_is_saved() {
+    let scratch = Scratch::new("mask-shape");
+    let ctx = themed();
+    let mut app = saving(UserSettings::default(), Some(scratch.file()));
+    item_at(&ctx, &mut app, "Second");
+    let told = told_settings(&mut app);
+    let at = item_at(&ctx, &mut app, "Second");
+    click(&ctx, at, |ui| app.both(ui));
+    let expected = UserSettings {
+        mask_shape: garim_render::MaskKind::ThreePanel,
+        ..UserSettings::default()
+    };
+    assert_eq!(*told.borrow(), [sent_as(&app, expected, Covering::On)]);
+    eframe::App::on_exit(&mut app, None);
+    let text = fs::read_to_string(scratch.file()).expect("the settings file");
+    let normalised = text.replace("\r\n", "\n");
+    let line = "mask-shape = \"second\"";
+    assert!(normalised.lines().any(|it| it == line), "{text}");
+    assert_eq!(written(&scratch.file()), Some(expected));
+}
+
+#[test]
+fn a_style_press_while_off_sends_once_with_covering_on() {
+    let ctx = themed();
+    let mut app = saving(UserSettings::default(), None);
+    press_segment(&ctx, &mut app, "Off");
+    let told = told_settings(&mut app);
+    press_segment(&ctx, &mut app, "Mosaic");
+    let mosaic = sent_as(&app, styled(CoverStyle::Mosaic), Covering::On);
+    assert_eq!(*told.borrow(), [mosaic]);
+    assert_eq!(app.covering, Covering::On);
+    // The stored style's own segment while off: nothing stored changes,
+    // and covering comes on with one send all the same.
+    press_segment(&ctx, &mut app, "Off");
+    told.borrow_mut().clear();
+    press_segment(&ctx, &mut app, "Mosaic");
+    assert_eq!(*told.borrow(), [mosaic]);
+    assert_eq!(app.covering, Covering::On);
+}
+
+#[test]
+fn the_current_style_pressed_while_on_sends_nothing() {
+    let ctx = themed();
+    let mut app = saving(UserSettings::default(), None);
+    item_at(&ctx, &mut app, "Mask");
+    let told = told_settings(&mut app);
+    press_segment(&ctx, &mut app, "Mask");
+    assert!(told.borrow().is_empty(), "{:?}", told.borrow());
+    assert_eq!(app.covering, Covering::On);
+}
+
+/// A colour, a background or a picture chosen while covering is off keeps
+/// it off: through the controls, through `choose` and through the picture
+/// installed by `drain_picks`.
+#[test]
+fn a_colour_or_background_change_while_off_keeps_covering_off() {
+    let mut run = picking(|_| None);
+    // The background model is usable, so 흐림 can be pressed.
+    run.app.has_segmenter = true;
+    let ctx = run.ctx.clone();
+    press_segment(&ctx, &mut run.app, "Off");
+    let told = told_settings(&mut run.app);
+    press_segment(&ctx, &mut run.app, "Blur");
+    let colour = UserSettings {
+        colour: crate::settings::Swatch::Pink,
+        ..run.app.saved.user
+    };
+    run.app.choose(colour, Instant::now());
+    run.pick(BackgroundPicture::CoolLiving);
+    run.rig.release(BackgroundPicture::CoolLiving);
+    run.logic();
+    assert_eq!(
+        run.app.ready,
+        Some(BackgroundPicture::CoolLiving.id()),
+        "not installed"
+    );
+    let sent = told.borrow().clone();
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert!(
+        sent.iter().all(|it| it.covering == Covering::Off),
+        "{sent:?}"
+    );
+    assert_eq!(
+        sent[3],
+        sent_as(&run.app, run.app.saved.user, Covering::Off)
+    );
+    assert_eq!(next_start(&run.app, &run.seen).covering, Covering::Off);
+}
+
+#[test]
+fn a_choice_made_in_settings_while_off_keeps_covering_off() {
+    let (ctx, mut app, seen) = on_settings(UserSettings::default());
+    app.set_screen(&ctx, Screen::Main);
+    press_segment(&ctx, &mut app, "Off");
+    app.set_screen(&ctx, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    // As `a_setting_chosen_with_no_loop_running_reaches_the_next_loop`: a
+    // mouse user scrolls to the item first.
+    let name = app.strings.label("settings-margin-very-generous");
+    wheel_until_node_inside(&ctx, &mut app, Role::RadioButton, &name);
+    let told = told_settings(&mut app);
+    choose_item(&ctx, &mut app, "settings-margin-very-generous");
+    let chosen = sent_as(&app, margin(CoverMargin::VeryGenerous), Covering::Off);
+    assert_eq!(*told.borrow(), [chosen]);
+    assert_eq!(next_start(&app, &seen), chosen);
+}
+
+#[test]
+fn the_fourth_segment_pressed_while_not_free_changes_nothing_and_sends_nothing() {
+    let mut run = reading();
+    let off = item_at(&run.ctx, &mut run.app, "Off");
+    let told = told_settings(&mut run.app);
+    // The refused Quit opens the dialog in the very pass of the press.
+    run.record.borrow_mut().queued.push(TrayEvent::Quit);
+    click(&run.ctx, off, |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    click(&run.ctx, off, |ui| run.app.both(ui));
+    assert_eq!(run.app.covering, Covering::On);
+    assert!(told.borrow().is_empty(), "{:?}", told.borrow());
+}
+
+/// Delivers a frame, waits until the loop has composed a frame after it
+/// ([`composed_at`]), and runs a pass, from `from` ms on, 300 ms apart,
+/// until the pass shows every text of `texts`; the time to deliver the next
+/// frame at. Panics after 40 tries, and as [`composed_at`] does when the
+/// loop composes nothing after a delivery.
+///
+/// When this returns no frame it delivered is in flight, provided that
+/// when it began nothing was in flight and the start-up neutral frame had
+/// been composed ([`startup_settled`]), and that no frame it delivers is
+/// skipped uncounted. Under the rig's limits (`ReadingSource::start_loop`)
+/// the only frames composed are then those delivered here, so each wait is
+/// met by its own frame. A frame planned with covering off and taken after
+/// the loop has read covering on is skipped without being counted as
+/// composed: so the covering a frame is planned under must not change
+/// while it is in flight, which the callers make sure of by waiting for a
+/// keeper turn after each press of the control. A caller may then change a
+/// setting knowing that every frame it delivered was planned before the
+/// change; a frame still in flight could be planned under the new one.
+fn deliver_and_pass_until(run: &mut Reading, from: u64, texts: &[String]) -> u64 {
+    for step in 0..40 {
+        let millis = from + step * 300;
+        composed_at(run, millis);
+        let tree = pass_of(&run.ctx, &mut run.app);
+        let shown = tree.texts();
+        if texts.iter().all(|text| shown.contains(text)) {
+            return millis + 300;
+        }
+    }
+    panic!("the window never showed {texts:?}");
+}
+
+/// A shown app whose loop finds one face and has a reader, covering by
+/// mosaic (a style that asks for no landmarks).
+fn reading_one_face() -> Reading {
+    reading_stored(styled(CoverStyle::Mosaic), false)
+}
+
+/// Waits until the loop's output thread has composed its start-up neutral
+/// frame, which it sends as it starts with no frame delivered and no pass
+/// (`pipeline::output::run`), on its own thread: until then a compose
+/// [`composed_at`] waits for may be that frame and not the one delivered.
+fn startup_settled(run: &Reading) {
+    let seen = run
+        .app
+        .keeper
+        .wait_for_view(|view| composed_frames(view) >= 1, 50);
+    assert!(
+        seen.is_some(),
+        "the start-up neutral frame was not composed"
+    );
+}
+
+/// Presses the 가리는 방식 segment `name`, then waits for a keeper turn:
+/// the press only stores the settings for the keeper
+/// (`Keeper::set_settings`), which hands them to the running loop at the
+/// end of a turn. A frame planned with covering off and taken after the
+/// loop has covering on is skipped without being counted as composed, so
+/// no frame is delivered before the loop has the new covering.
+fn press_and_hand_over(run: &mut Reading, name: &str) {
+    let ctx = run.ctx.clone();
+    press_segment(&ctx, &mut run.app, name);
+    assert!(run.app.keeper.wait_for_turn(GUARD), "no keeper turn");
+}
+
+/// The badge and the strip of the not-covering row sent to a reader.
+fn not_covering_sent_texts(app: &App) -> [String; 2] {
+    [
+        app.strings.label("state-badge-not-covering"),
+        app.strings.label("state-strip-not-covering-sent"),
+    ]
+}
+
+#[test]
+fn pressing_off_with_a_reader_turns_the_main_row_yellow() {
+    let mut run = reading_one_face();
+    startup_settled(&run);
+    let covered = [run.app.strings.label("state-badge-face-covered")];
+    let next = deliver_and_pass_until(&mut run, 0, &covered);
+    press_and_hand_over(&mut run, "Off");
+    // The badge and the strip of `Row::NotCoveringSent`, and no other row's:
+    // shown only once a frame planned with covering off was published.
+    let texts = not_covering_sent_texts(&run.app);
+    // The row follows what was published, not the switch: nothing is in
+    // flight and the last frame published is still the covered one.
+    let shown = pass_of(&run.ctx, &mut run.app).texts();
+    assert!(!texts.iter().any(|text| shown.contains(text)), "{shown:?}");
+    deliver_and_pass_until(&mut run, next, &texts);
+    let shown = pass_of(&run.ctx, &mut run.app).texts();
+    assert!(!shown.contains(&covered[0]), "{shown:?}");
+}
+
+#[test]
+fn switching_back_on_in_the_window_stays_yellow_until_a_covered_frame_is_published() {
+    let mut run = reading_one_face();
+    startup_settled(&run);
+    let covered = [run.app.strings.label("state-badge-face-covered")];
+    let next = deliver_and_pass_until(&mut run, 0, &covered);
+    press_and_hand_over(&mut run, "Off");
+    let texts = not_covering_sent_texts(&run.app);
+    let next = deliver_and_pass_until(&mut run, next, &texts);
+    // The helper saw each frame it delivered composed, so none is in
+    // flight: none can be planned with covering on after the press below
+    // and be published covered before the pass after it. The press's keeper
+    // turn hands covering on to the loop before the next frame is delivered.
+    press_and_hand_over(&mut run, "Mosaic");
+    assert_eq!(run.app.covering, Covering::On);
+    // One pass with no frame delivered since the press: the loop has
+    // published nothing new, so the last frame a reader took is still the
+    // one planned with covering off.
+    let ctx = run.ctx.clone();
+    let tree = pass_of(&ctx, &mut run.app);
+    let shown = tree.texts();
+    assert!(texts.iter().all(|text| shown.contains(text)), "{shown:?}");
+    deliver_and_pass_until(&mut run, next, &covered);
+    let shown = pass_of(&ctx, &mut run.app).texts();
+    assert!(!texts.iter().any(|text| shown.contains(text)), "{shown:?}");
+}
+
+#[test]
+fn the_settings_screen_shows_the_off_note_after_off_is_pressed() {
+    let ctx = themed();
+    let mut app = saving(UserSettings::default(), None);
+    let note = app.strings.label("settings-face-lost-off-note");
+    press_segment(&ctx, &mut app, "Off");
+    app.set_screen(&ctx, Screen::Settings);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(tree.texts().contains(&note), "no note while off");
+    app.set_screen(&ctx, Screen::Main);
+    press_segment(&ctx, &mut app, "Emoji");
+    app.set_screen(&ctx, Screen::Settings);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(!tree.texts().contains(&note), "the note stayed");
+}
+
+/// The keys of the TOML file at `path`.
+fn keys_of(path: &Path) -> std::collections::BTreeSet<String> {
+    let text = fs::read_to_string(path).expect("the file");
+    let table: toml::Table = text.parse().expect("TOML");
+    table.keys().cloned().collect()
+}
+
+#[test]
+fn choosing_off_writes_nothing_to_the_settings_file() {
+    let scratch = Scratch::new("covering-off");
+    let path = scratch.file();
+    crate::settings::save(&path, &UserSettings::default(), &CameraChoice::Automatic)
+        .expect("the first file");
+    let before = fs::read(&path).expect("the file");
+    let ctx = themed();
+    let mut app = saving(UserSettings::default(), Some(path.clone()));
+    press_segment(&ctx, &mut app, "Off");
+    assert_eq!(app.covering, Covering::Off, "the premise");
+    logic_at(&ctx, &mut app, Some(true), Instant::now() + SAVE_AFTER);
+    app.saved.flush();
+    assert_eq!(
+        fs::read(&path).expect("the file"),
+        before,
+        "the file changed"
+    );
+    // A stored choice is written, with no key the settings have not
+    // always had: the keys of a file `save` writes for the same choice.
+    press_segment(&ctx, &mut app, "Mosaic");
+    app.saved.flush();
+    assert_eq!(written(&path), Some(styled(CoverStyle::Mosaic)));
+    let reference = scratch.0.join("reference.toml");
+    let mosaic = styled(CoverStyle::Mosaic);
+    crate::settings::save(&reference, &mosaic, &CameraChoice::Automatic).expect("a file");
+    assert_eq!(keys_of(&path), keys_of(&reference));
+}
+
+#[test]
+fn a_start_always_covers() {
+    let stored = [
+        UserSettings::default(),
+        styled(CoverStyle::Mosaic),
+        styled(CoverStyle::Emoji),
+        face_lost(FaceLost::AsIs),
+        UserSettings {
+            background: BackgroundEffect::Picture,
+            ..face_lost(FaceLost::Freeze)
+        },
+    ];
+    for user in stored {
+        let ctx = themed();
+        let mut app = saving(user, None);
+        assert_eq!(app.covering, Covering::On, "{user:?}");
+        assert_eq!(app.pipeline_settings(), user.pipeline_with(app.ready, None));
+        // The first settings the app sends say covering is on.
+        let told = told_settings(&mut app);
+        let other = if user.style == CoverStyle::Mask {
+            "Emoji"
+        } else {
+            "Mask"
+        };
+        press_segment(&ctx, &mut app, other);
+        let first = told.borrow().first().copied().expect("a send");
+        assert_eq!(first.covering, Covering::On, "{user:?}");
+    }
+}
+
 #[test]
 fn a_choice_made_while_the_loop_is_stopped_reaches_the_next_start() {
     let ctx = themed();
@@ -3009,7 +3465,6 @@ fn the_saved_file_loads_back_as_the_choice() {
     let scratch = Scratch::new("round-trip");
     let loaded = UserSettings {
         face_lost: FaceLost::AsIs,
-        face_lost_fill: garim_core::WholeFrameFill::Image,
         margin: CoverMargin::VeryGenerous,
         ..UserSettings::default()
     };
@@ -3046,8 +3501,16 @@ fn the_controls_are_present_and_respond_in_every_state_row() {
         // bottom margin follows the controls.
         let painted_bottom = std::cell::Cell::new(f32::INFINITY);
         let mut draw = |ui: &mut Ui| {
-            let choices = (&user, &mut pictures, false);
-            let (_, _, choice) = paint(ui, System::Macos, &strings, &shown, choices);
+            let choices = ((&user, Covering::On), (&mut pictures, &OwnRow::default()));
+            let (_, _, output) = paint(
+                ui,
+                System::Macos,
+                &strings,
+                &shown,
+                choices,
+                (false, false, true),
+            );
+            let choice = output.chosen;
             chosen = chosen.or(choice);
             painted_bottom.set(ui.min_rect().bottom());
         };
@@ -3059,7 +3522,8 @@ fn the_controls_are_present_and_respond_in_every_state_row() {
             .filter(|node| node.role() == Role::RadioGroup)
             .map(bounds)
             .collect();
-        assert_eq!(groups.len(), 3, "{row:?}");
+        // Under 마스크, the default: style, mask shape, mask colour, 배경.
+        assert_eq!(groups.len(), 4, "{row:?}");
         // The controls end the frame's bottom margin above the window's
         // first height: the frame (controls plus margin) fits, and the
         // groups end above the margin.
@@ -3082,7 +3546,38 @@ fn the_controls_are_present_and_respond_in_every_state_row() {
     }
 }
 
-// Settings and About.
+// Settings and its information screens.
+
+/// The four screens Settings' information rows open, in the list's order.
+const INFO_SCREENS: [Screen; 4] = [
+    Screen::Story,
+    Screen::Maker,
+    Screen::Version,
+    Screen::Licences,
+];
+
+/// Every screen drawn by `draw_sub`.
+const SUB_SCREENS: [Screen; 7] = [
+    Screen::Settings,
+    Screen::Story,
+    Screen::Maker,
+    Screen::Version,
+    Screen::Licences,
+    Screen::LicenceText,
+    Screen::Help,
+];
+
+/// The message that names the information `screen`'s row in Settings and
+/// titles the screen; for the licence's full text, its title.
+fn info_title(screen: Screen) -> &'static str {
+    match screen {
+        Screen::Story => settings_view::STORY_ID,
+        Screen::Maker => info_view::AUTHOR_ID,
+        Screen::Licences => info_view::LICENCES_ID,
+        Screen::LicenceText => licence_text::TITLE_ID,
+        _ => info_view::VERSION_ID,
+    }
+}
 
 /// One drawn pass of `app` with no input; its tree.
 fn pass_of(ctx: &egui::Context, app: &mut App) -> Tree {
@@ -3126,27 +3621,32 @@ fn the_settings_button_opens_settings_and_back_returns() {
 }
 
 #[test]
-fn back_on_about_returns_to_settings() {
-    let ctx = themed();
-    let mut app = app(System::Linux);
-    app.set_screen(&ctx, Screen::About);
-    let tree = pass_of(&ctx, &mut app);
-    assert!(tree.texts().contains(&app.strings.label("about-title")));
-    press(&ctx, &mut app, "window-back");
-    assert_eq!(app.screen, Screen::Settings);
+fn back_on_each_info_screen_returns_to_settings() {
+    for screen in INFO_SCREENS {
+        let ctx = themed();
+        let mut app = app(System::Linux);
+        app.set_screen(&ctx, screen);
+        let tree = pass_of(&ctx, &mut app);
+        let title = app.strings.label(info_title(screen));
+        assert!(tree.texts().contains(&title), "{screen:?}");
+        press(&ctx, &mut app, "window-back");
+        assert_eq!(app.screen, Screen::Settings, "{screen:?}");
+    }
 }
 
 #[test]
-fn escape_goes_back_from_settings_and_from_about() {
+fn escape_goes_back_from_each_info_screen() {
     for system in SYSTEMS {
-        let ctx = themed();
-        let mut app = app(system);
-        app.set_screen(&ctx, Screen::About);
-        pass_of(&ctx, &mut app);
-        escape(&ctx, &mut app);
-        assert_eq!(app.screen, Screen::Settings, "{system:?}");
-        escape(&ctx, &mut app);
-        assert_eq!(app.screen, Screen::Main, "{system:?}");
+        for screen in INFO_SCREENS {
+            let ctx = themed();
+            let mut app = app(system);
+            app.set_screen(&ctx, screen);
+            pass_of(&ctx, &mut app);
+            escape(&ctx, &mut app);
+            assert_eq!(app.screen, Screen::Settings, "{system:?} {screen:?}");
+            escape(&ctx, &mut app);
+            assert_eq!(app.screen, Screen::Main, "{system:?} {screen:?}");
+        }
     }
 }
 
@@ -3333,7 +3833,7 @@ fn sub_tree(strings: &Strings, screen: Screen, facts: &Facts) -> Tree {
             (strings, &english_start()),
             screen,
             facts,
-            (&UserSettings::default(), None),
+            (&UserSettings::default(), None, true, Covering::On),
             None,
         );
     })
@@ -3357,10 +3857,16 @@ fn deliver_until(run: &Reading, from: u64, until: impl Fn(Option<PolicyOutput>) 
 }
 
 #[test]
-fn settings_and_about_show_the_bare_face_warning_while_it_is_sent() {
+fn each_info_screen_shows_the_bare_face_warning_while_it_is_sent() {
     let strings = Strings::for_system(Locale::En, System::Macos);
     let close = strings.label(STRIP_CLOSE_ID);
-    for screen in [Screen::Settings, Screen::About] {
+    let screens = [
+        Screen::Settings,
+        Screen::Story,
+        Screen::Maker,
+        Screen::Version,
+    ];
+    for screen in screens {
         for (row, facts) in bare_facts() {
             assert_eq!(crate::view_model::window_row(&facts), row);
             let view = window_view(&facts);
@@ -3375,7 +3881,7 @@ fn settings_and_about_show_the_bare_face_warning_while_it_is_sent() {
         face_lost: FaceLostSetting::ShowAsIs,
         ..settings()
     };
-    for screen in [Screen::Settings, Screen::About] {
+    for screen in screens {
         let mut run = reading_with(as_is);
         run.app.set_screen(&run.ctx, screen);
         let warning = run.app.strings.label("state-strip-face-lost-as-is");
@@ -3388,6 +3894,38 @@ fn settings_and_about_show_the_bare_face_warning_while_it_is_sent() {
         let tree = pass_of(&run.ctx, &mut run.app);
         assert!(!tree.texts().contains(&warning), "{screen:?}: stayed");
         assert_eq!(run.app.screen, screen);
+    }
+}
+
+/// Frames planned with covering off and published to a reader: Settings and
+/// its screens say so under their bar, as for "show as is", with no close;
+/// once covering is on again the sentence leaves at the first covered frame
+/// published, not before.
+#[test]
+fn settings_and_its_screens_show_the_not_covering_warning() {
+    let off = pipeline::Settings {
+        covering: Covering::Off,
+        ..settings()
+    };
+    for screen in [
+        Screen::Settings,
+        Screen::Story,
+        Screen::Maker,
+        Screen::Version,
+    ] {
+        let mut run = reading_with(off);
+        run.app.set_screen(&run.ctx, screen);
+        let warning = run.app.strings.label("state-strip-not-covering-sent");
+        let close = run.app.strings.label(STRIP_CLOSE_ID);
+        let not_covering = Some(PolicyOutput::NotCovering);
+        let next = deliver_until(&run, 0, |published| published == not_covering);
+        let tree = pass_of(&run.ctx, &mut run.app);
+        assert!(tree.texts().contains(&warning), "{screen:?}: no warning");
+        assert!(tree.named(&close).is_none(), "{screen:?}: closable");
+        run.app.keeper.set_settings(settings());
+        deliver_until(&run, next, |published| published != not_covering);
+        let tree = pass_of(&run.ctx, &mut run.app);
+        assert!(!tree.texts().contains(&warning), "{screen:?}: stayed");
     }
 }
 
@@ -3407,6 +3945,7 @@ fn a_reader_arriving_while_settings_is_up_starts_the_loop_and_the_warning_shows(
         clock: Arc::clone(&clock),
         keep_unknown: false,
         reopens: None,
+        built: Arc::default(),
     }));
     let as_is = pipeline::Settings {
         face_lost: FaceLostSetting::ShowAsIs,
@@ -3473,6 +4012,7 @@ fn a_bare_face_sent_for_a_reader_with_the_window_never_shown_is_said_by_the_tray
         clock: Arc::clone(&clock),
         keep_unknown: false,
         reopens: None,
+        built: Arc::default(),
     }));
     let as_is = pipeline::Settings {
         face_lost: FaceLostSetting::ShowAsIs,
@@ -3570,6 +4110,16 @@ fn back_to_main_shows_no_picture_taken_before_settings() {
     run.app.set_screen(&run.ctx, Screen::Main);
     pass_of(&run.ctx, &mut run.app);
     assert_eq!(run.app.preview.picture_policy(), None, "an old picture");
+    // A keeper turn that read "not shown" while Settings was open may still
+    // end the preview's demand after the pass above asked again. The wait
+    // returns only when a turn that began after this call has ended; that
+    // turn read "shown", and every older turn has ended with it. So the
+    // pass below asks for pictures after the last possible stop. The window
+    // has the same order: after coming back from Settings the preview may
+    // show up to one pass late, and nothing stale is shown.
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    pass_of(&run.ctx, &mut run.app);
+    assert_eq!(run.app.preview.picture_policy(), None, "an old picture");
     deliver(&run, 900);
     pass_of(&run.ctx, &mut run.app);
     assert!(run.app.preview.picture_policy().is_some(), "no new picture");
@@ -3632,7 +4182,7 @@ fn hold_escape(ctx: &egui::Context, app: &mut App, after_first: impl Fn(&App)) {
 fn held_escape_goes_back_one_screen() {
     let ctx = themed();
     let mut app = app(System::Macos);
-    app.set_screen(&ctx, Screen::About);
+    app.set_screen(&ctx, Screen::Version);
     pass_of(&ctx, &mut app);
     hold_escape(&ctx, &mut app, |app| {
         assert_eq!(app.screen, Screen::Settings);
@@ -3945,7 +4495,12 @@ fn command_comma_opens_settings_on_macos_only() {
 fn command_comma_does_nothing_under_a_dialog_or_on_a_sub_screen() {
     // A fresh context each: egui counts a second press with no release
     // between as a repeat.
-    for screen in [Screen::Settings, Screen::About] {
+    for screen in [
+        Screen::Settings,
+        Screen::Story,
+        Screen::Maker,
+        Screen::Version,
+    ] {
         let ctx = themed();
         let mut app = app(System::Macos);
         app.set_screen(&ctx, screen);
@@ -4101,7 +4656,7 @@ fn command_w_closes_from_every_screen() {
     assert!(shows_step(&stepping, &tree), "the premise: a setup frame");
     let (sent, _) = keyed_pass(&ctx, &mut stepping, command_w());
     assert_eq!(closes(&sent), 1, "a setup frame: {sent:?}");
-    for screen in [Screen::Main, Screen::Settings, Screen::About, Screen::Help] {
+    for screen in [Screen::Main].into_iter().chain(SUB_SCREENS) {
         let ctx = themed();
         let mut app = app(System::Macos);
         app.set_screen(&ctx, screen);
@@ -4352,9 +4907,9 @@ const AS_IS_ID: &str = "settings-face-lost-as-is";
 const FREEZE_ID: &str = "settings-face-lost-freeze";
 const FACE_LOST_GROUP: &str = "When no face is found";
 
-/// Tab until the node named `name` has the focus; panics after eight.
+/// Tab until the node named `name` has the focus; panics after twelve.
 fn tab_to(ctx: &egui::Context, app: &mut App, name: &str) {
-    for _ in 0..8 {
+    for _ in 0..12 {
         let tree = frame(ctx, key(Key::Tab), |ui| app.both(ui));
         if tree.focus.as_ref().and_then(|node| node.label()) == Some(name) {
             return;
@@ -4416,6 +4971,10 @@ fn choosing_a_margin_reaches_the_keeper_in_the_same_pass_and_the_file() {
         CameraChoice::Automatic,
         Some(scratch.file()),
     );
+    // The list is taller than the 588-point window and this item lies
+    // below it in English: a mouse user scrolls to it first.
+    let name = app.strings.label("settings-margin-snug");
+    wheel_until_node_at_rest(&ctx, &mut app, Role::RadioButton, &name);
     choose_item(&ctx, &mut app, "settings-margin-snug");
     assert_eq!(app.saved.user, margin(CoverMargin::Snug));
     assert_eq!(
@@ -4451,7 +5010,9 @@ fn nothing_is_chosen_in_settings_under_the_refusal_dialog() {
     for (id, role) in [
         ("settings-margin-snug", Role::RadioButton),
         (AS_IS_ID, Role::RadioButton),
-        ("settings-about", Role::Link),
+        (settings_view::STORY_ID, Role::Link),
+        (info_view::AUTHOR_ID, Role::Link),
+        (info_view::VERSION_ID, Role::Link),
     ] {
         run.app.refusal = None;
         // The list is longer than the window: the click must land on the row.
@@ -4470,38 +5031,52 @@ fn nothing_is_chosen_in_settings_under_the_refusal_dialog() {
     }
 }
 
+/// Each information row is a link; Enter, Space and a click each open its
+/// screen, whose bar's title is the row's own name, announced.
 #[test]
-fn the_about_row_is_a_link_and_enter_opens_it() {
-    let ctx = themed();
-    let mut app = app(System::Linux);
-    app.set_screen(&ctx, Screen::Settings);
-    let tree = pass_of(&ctx, &mut app);
-    let name = app.strings.label("settings-about");
-    let (_, link) = node_of(&tree, Role::Link, &name).expect("no link");
-    assert_eq!(link.description(), Some(env!("CARGO_PKG_VERSION")));
-    for activate in [Key::Enter, Key::Space] {
-        tab_to(&ctx, &mut app, &name);
-        frame(&ctx, key(activate), |ui| app.both(ui));
-        assert_eq!(app.screen, Screen::About, "{activate:?}");
-        press(&ctx, &mut app, "window-back");
-        assert_eq!(app.screen, Screen::Settings, "{activate:?}");
+fn each_info_row_opens_its_screen_with_its_title() {
+    for screen in INFO_SCREENS {
+        let ctx = themed();
+        let mut app = app(System::Linux);
+        app.set_screen(&ctx, Screen::Settings);
+        let tree = pass_of(&ctx, &mut app);
+        let id = info_title(screen);
+        let name = app.strings.label(id);
+        let (_, link) = node_of(&tree, Role::Link, &name).expect("no link");
+        let described = match screen {
+            Screen::Version => Some(env!("CARGO_PKG_VERSION")),
+            Screen::Licences => Some(LICENCE),
+            _ => None,
+        };
+        assert_eq!(link.description(), described, "{screen:?}");
+        for activate in [Key::Enter, Key::Space] {
+            tab_to(&ctx, &mut app, &name);
+            frame(&ctx, key(activate), |ui| app.both(ui));
+            assert_eq!(app.screen, screen, "{activate:?}");
+            let tree = pass_of(&ctx, &mut app);
+            let title = tree
+                .nodes
+                .iter()
+                .find(|node| node.role() == Role::Heading && node.label() == Some(name.as_str()));
+            let title = title.unwrap_or_else(|| panic!("{screen:?}: no title"));
+            assert_eq!(title.live(), Some(Live::Polite), "{screen:?}");
+            assert!(bounds(title).bottom() <= tokens::size::TOPBAR, "{screen:?}");
+            press(&ctx, &mut app, "window-back");
+            assert_eq!(app.screen, Screen::Settings, "{activate:?}");
+        }
+        // With four face-lost options and 언어 the rows sit below the
+        // 588-point window, as in the pseudo locale: a mouse user scrolls to
+        // them first. The keyboard above did not need to.
+        wheel_until_node_at_rest(&ctx, &mut app, Role::Link, &name);
+        let at = centre_of(&ctx, &mut app, id);
+        click(&ctx, at, |ui| app.both(ui));
+        assert_eq!(app.screen, screen);
     }
-    // With four face-lost options and 언어 the link sits below the
-    // 588-point window, as in the pseudo locale: a mouse user scrolls to it
-    // first. The keyboard above did not need to.
-    wheel_until_inside(&ctx, &mut app, &name);
-    let at = centre_of(&ctx, &mut app, "settings-about");
-    click(&ctx, at, |ui| app.both(ui));
-    assert_eq!(app.screen, Screen::About);
 }
 
-/// Turns the mouse wheel over the list until the link named `name` lies
-/// wholly between the top bar and the window's bottom; panics after 20.
-fn wheel_until_inside(ctx: &egui::Context, app: &mut App, name: &str) {
-    wheel_until_node_inside(ctx, app, Role::Link, name);
-}
-
-/// As [`wheel_until_inside`], for the node of `role` named `name`.
+/// Turns the mouse wheel over the list until the node of `role` named
+/// `name` lies wholly between the top bar and the window's bottom; panics
+/// after 20.
 fn wheel_until_node_inside(ctx: &egui::Context, app: &mut App, role: Role, name: &str) {
     for _ in 0..20 {
         let tree = pass_of(ctx, app);
@@ -4513,6 +5088,44 @@ fn wheel_until_node_inside(ctx: &egui::Context, app: &mut App, role: Role, name:
         frame(ctx, wheel(-120.0), |ui| app.both(ui));
     }
     panic!("{name} cannot be reached");
+}
+
+/// Turns the mouse wheel over the list until the node of `role` named
+/// `name` lies inside the window, then lets the list come to rest (egui
+/// spreads a wheel's scroll over the passes after it, so a click aimed
+/// earlier falls where the row was). Panics unless the node came to rest
+/// wholly between the top bar and the window's bottom.
+fn wheel_until_node_at_rest(ctx: &egui::Context, app: &mut App, role: Role, name: &str) {
+    let rect_now = |app: &mut App| {
+        let tree = pass_of(ctx, app);
+        let (_, node) = node_of(&tree, role, name).unwrap_or_else(|| panic!("no {name}"));
+        bounds(node)
+    };
+    let inside =
+        |rect: Rect| rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT;
+    for _ in 0..20 {
+        if inside(rect_now(app)) {
+            break;
+        }
+        frame(ctx, wheel(-120.0), |ui| app.both(ui));
+    }
+    let mut last = rect_now(app);
+    let mut rested = false;
+    for _ in 0..60 {
+        let now = rect_now(app);
+        if now == last {
+            rested = true;
+            break;
+        }
+        last = now;
+    }
+    assert!(rested, "{name} never came to rest: last at {last:?}");
+    assert!(
+        inside(last),
+        "{name} came to rest at {last:?}, not inside the window's content {}..{}",
+        tokens::size::TOPBAR,
+        tokens::WINDOW_HEIGHT
+    );
 }
 
 #[test]
@@ -4530,22 +5143,27 @@ fn escape_that_drops_group_focus_does_not_leave_settings() {
 }
 
 #[test]
-fn keyboard_only_main_to_settings_to_about_and_back() {
-    let ctx = themed();
-    let mut app = app(System::Windows);
-    pass_of(&ctx, &mut app);
-    let settings = app.strings.label("window-settings");
-    tab_to(&ctx, &mut app, &settings);
-    frame(&ctx, key(Key::Enter), |ui| app.both(ui));
-    assert_eq!(app.screen, Screen::Settings);
-    let about = app.strings.label("settings-about");
-    tab_to(&ctx, &mut app, &about);
-    frame(&ctx, key(Key::Enter), |ui| app.both(ui));
-    assert_eq!(app.screen, Screen::About);
-    escape(&ctx, &mut app);
-    assert_eq!(app.screen, Screen::Settings);
-    escape(&ctx, &mut app);
-    assert_eq!(app.screen, Screen::Main);
+fn keyboard_only_main_to_settings_to_each_info_screen_and_back() {
+    for screen in INFO_SCREENS {
+        let ctx = themed();
+        let mut app = app(System::Windows);
+        pass_of(&ctx, &mut app);
+        let settings = app.strings.label("window-settings");
+        tab_to(&ctx, &mut app, &settings);
+        frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+        assert_eq!(app.screen, Screen::Settings);
+        let row = app.strings.label(info_title(screen));
+        tab_to(&ctx, &mut app, &row);
+        frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+        assert_eq!(app.screen, screen);
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Settings, "{screen:?}");
+        // The return gave the row the focus: one Escape drops it.
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Settings, "{screen:?}");
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Main, "{screen:?}");
+    }
 }
 
 /// The mouse wheel over the list, `points` up (negative: the content moves
@@ -4579,20 +5197,16 @@ fn settings_fits_and_scrolls_at_588_points_in_the_pseudo_locale() {
     let tree = pass_of(&ctx, &mut app);
     let note = app.strings.label("settings-language-note");
     assert!(tree.texts().contains(&note), "no language note");
-    let group = app.strings.label("settings-language");
-    assert!(
-        node_of(&tree, Role::RadioGroup, &group).is_some(),
-        "no 언어"
-    );
+    assert!(tree.of_role(Role::ComboBox).is_some(), "no language select");
     let width = tokens::size::WINDOW_WIDTH;
     for node in &tree.nodes {
         let rect = bounds(node);
         assert!(rect.right() <= width + 0.5, "{:?} {rect:?}", node.label());
     }
-    let about = app.strings.label("settings-about");
+    // The last line is the copyright under the licence row.
+    let last = app.strings.label(info_view::COPYRIGHT_ID);
     let inside = |tree: &Tree| {
-        let (_, link) = node_of(tree, Role::Link, &about).expect("no link");
-        let rect = bounds(link);
+        let rect = bounds(showing(tree, &last).expect("no copyright"));
         rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT
     };
     let mut tree = tree;
@@ -4603,10 +5217,10 @@ fn settings_fits_and_scrolls_at_588_points_in_the_pseudo_locale() {
         frame(&ctx, wheel(-120.0), |ui| app.both(ui));
         tree = pass_of(&ctx, &mut app);
     }
-    assert!(inside(&tree), "the last row cannot be reached");
-    let at = centre_of(&ctx, &mut app, "settings-about");
+    assert!(inside(&tree), "the last line cannot be reached");
+    let at = centre_of(&ctx, &mut app, info_view::VERSION_ID);
     click(&ctx, at, |ui| app.both(ui));
-    assert_eq!(app.screen, Screen::About);
+    assert_eq!(app.screen, Screen::Version);
 }
 
 #[test]
@@ -4632,14 +5246,6 @@ fn the_settings_list_names_its_groups_and_items_for_a_screen_reader() {
                 "settings-margin-very-generous",
             ],
         ),
-        (
-            "settings-language",
-            vec![
-                "settings-language-system",
-                "language-name-en",
-                "language-name-ko",
-            ],
-        ),
     ];
     let mut above = f32::NEG_INFINITY;
     for (group_id, item_ids) in groups {
@@ -4658,15 +5264,34 @@ fn the_settings_list_names_its_groups_and_items_for_a_screen_reader() {
             .collect();
         assert_eq!(names, expected, "{group_id}");
     }
+    // 언어 after them: a select labelled by its heading, showing the stored
+    // choice.
+    let combo = tree.of_role(Role::ComboBox).expect("no language select");
+    assert!(
+        bounds(combo).top() >= above,
+        "the language select out of order"
+    );
+    above = bounds(combo).bottom();
+    let heading = combo.labelled_by().first().and_then(|id| tree.node(*id));
+    assert_eq!(heading.and_then(Node::value), Some("Language"));
+    let follow = label("settings-language-system");
+    assert_eq!(combo.value(), Some(follow.as_str()));
     let (_, as_is) = node_of(&tree, Role::RadioButton, &label(AS_IS_ID)).expect("no item");
     let detail = label("settings-as-is-detail");
     assert_eq!(as_is.description(), Some(detail.as_str()));
     let (_, freeze) = node_of(&tree, Role::RadioButton, &label(FREEZE_ID)).expect("no item");
     let detail = label("settings-freeze-detail");
     assert_eq!(freeze.description(), Some(detail.as_str()));
-    assert!(tree.texts().contains(&label("settings-face-lost-note")));
-    let (_, link) = node_of(&tree, Role::Link, &label("settings-about")).expect("no link");
-    assert!(bounds(link).top() >= above, "the link is not last");
+    // The four information links after it, in order, the licence row last
+    // and described by the licence's identifier.
+    for screen in INFO_SCREENS {
+        let name = label(info_title(screen));
+        let (_, link) = node_of(&tree, Role::Link, &name).expect("no link");
+        assert!(bounds(link).top() >= above, "{name} out of order");
+        above = bounds(link).bottom();
+    }
+    let (_, licence) = node_of(&tree, Role::Link, &label(info_view::LICENCES_ID)).expect("no row");
+    assert_eq!(licence.description(), Some(info_view::LICENCE));
 }
 
 #[test]
@@ -4682,17 +5307,135 @@ fn no_warning_strip_on_settings_for_a_covered_state() {
 
 // 언어.
 
-/// Scrolls the radio item named by the message `id` into view and clicks it.
+/// The bounds of the language select's field in `tree`.
+fn language_field(tree: &Tree) -> Rect {
+    bounds(tree.of_role(Role::ComboBox).expect("no language select"))
+}
+
+/// Whether the language select's list is open.
+fn language_open(ctx: &egui::Context) -> bool {
+    select::is_open(ctx, settings_view::language_select())
+}
+
+/// Turns the wheel over the list until the language select's field lies
+/// wholly between the top bar and the window's bottom, then lets the list
+/// come to rest; the field's bounds at rest.
+fn language_field_at_rest(ctx: &egui::Context, app: &mut App) -> Rect {
+    for _ in 0..20 {
+        let rect = language_field(&pass_of(ctx, app));
+        if rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT {
+            break;
+        }
+        frame(ctx, wheel(-120.0), |ui| app.both(ui));
+    }
+    let mut last = Rect::NOTHING;
+    for _ in 0..60 {
+        let now = language_field(&pass_of(ctx, app));
+        if now == last {
+            break;
+        }
+        last = now;
+    }
+    assert!(
+        in_view(last),
+        "the language select cannot be reached: {last:?}"
+    );
+    last
+}
+
+/// Passes of `app` until the language field stops moving; its bounds.
+fn language_field_still(ctx: &egui::Context, app: &mut App) -> Rect {
+    let mut last = Rect::NOTHING;
+    for _ in 0..60 {
+        let now = language_field(&pass_of(ctx, app));
+        if now == last {
+            break;
+        }
+        last = now;
+    }
+    last
+}
+
+/// Settings from its top, scrolled by small wheel turns until the
+/// language field is cut by the window's bottom: a click on its visible
+/// part opens the list within three passes, and the field is then wholly in
+/// view.
+#[test]
+fn a_click_on_the_language_field_cut_by_the_bottom_opens_the_list() {
+    let (ctx, mut app) = settings_at_the_top();
+    let mut field = language_field_still(&ctx, &mut app);
+    // The list's clip ends 16 above the window's bottom (the block's
+    // padding): the click aims at least 6 inside it.
+    let clip_bottom = tokens::WINDOW_HEIGHT - space::X4;
+    for _ in 0..60 {
+        if field.top() < clip_bottom - 12.0 {
+            break;
+        }
+        frame(&ctx, wheel(-10.0), |ui| app.both(ui));
+        field = language_field_still(&ctx, &mut app);
+    }
+    assert!(field.top() < clip_bottom - 12.0, "{field:?}");
+    assert!(field.bottom() > clip_bottom, "not cut: {field:?}");
+    click(&ctx, pos2(field.center().x, field.top() + 6.0), |ui| {
+        app.both(ui)
+    });
+    let mut seen = Vec::new();
+    let opened = (0..3).any(|_| {
+        let now = language_field(&pass_of(&ctx, &mut app));
+        seen.push((language_open(&ctx), now));
+        language_open(&ctx) && in_view(now)
+    });
+    assert!(
+        opened,
+        "the click did not open the list: {field:?} {seen:?}"
+    );
+    assert_eq!(app.saved.user.language, LanguageChoice::System);
+}
+
+/// Opens the language select's list with a click on its field, scrolled
+/// into view first; the tree of the pass after the opening one.
+fn open_language_by_click(ctx: &egui::Context, app: &mut App) -> Tree {
+    let field = language_field_at_rest(ctx, app);
+    click(ctx, field.center(), |ui| app.both(ui));
+    pass_of(ctx, app)
+}
+
+/// Opens the language select and clicks its entry named by the message
+/// `id`.
 fn choose_language(ctx: &egui::Context, app: &mut App, id: &str) {
     let name = app.strings.label(id);
+    let tree = open_language_by_click(ctx, app);
+    let (_, row) = node_of(&tree, Role::ListBoxOption, &name).unwrap_or_else(|| panic!("no {id}"));
+    click(ctx, bounds(row).center(), |ui| app.both(ui));
+    assert!(!language_open(ctx), "the list stayed open after {id}");
+}
+
+/// Scrolls the radio item named by the message `id` into view and clicks it.
+fn choose_row(ctx: &egui::Context, app: &mut App, id: &str) {
+    let name = app.strings.label(id);
     wheel_until_node_inside(ctx, app, Role::RadioButton, &name);
+    // egui spreads a wheel's scroll over the passes after it: let the list
+    // come to rest, or the click falls where the row was a pass before.
+    let mut last = None;
+    for _ in 0..60 {
+        let tree = pass_of(ctx, app);
+        let (_, node) = node_of(&tree, Role::RadioButton, &name).expect("no item");
+        let now = bounds(node);
+        if last == Some(now) {
+            break;
+        }
+        last = Some(now);
+    }
     choose_item(ctx, app, id);
 }
 
-/// Every name and value in a pass of `app`, sorted.
+/// Every name and value in a pass of `app`, sorted, each once: a label in
+/// view carries its text as its name and its value, one scrolled out of
+/// view as one of them.
 fn sorted_texts(ctx: &egui::Context, app: &mut App) -> Vec<String> {
     let mut texts = pass_of(ctx, app).texts();
     texts.sort();
+    texts.dedup();
     texts
 }
 
@@ -4708,8 +5451,12 @@ fn choosing_a_language_changes_no_string_in_this_run_and_shows_the_note() {
     assert_eq!(app.saved.user.pipeline(false), settings());
     let mut after = sorted_texts(&ctx, &mut app);
     assert!(after.contains(&note), "no note");
-    // A label node names its text and holds it as its value too.
-    after.retain(|text| *text != note);
+    // A label node names its text and holds it as its value too. The
+    // select's value is the choice: 한국어 in place of the follow entry.
+    after.retain(|text| *text != note && text != "한국어");
+    let follow = app.strings.label("settings-language-system");
+    let mut before = before;
+    before.retain(|text| *text != follow);
     // The title, the bar's names, the groups and their items: all as before.
     assert_eq!(after, before);
     assert_eq!(app.strings.label("settings-title"), "Settings");
@@ -4741,31 +5488,137 @@ fn the_note_is_absent_when_the_choice_resolves_to_the_running_locale() {
     }
 }
 
+/// Under the refused Quit's dialog and under the confirmation, an open
+/// language list closes without a choice, a click on the field opens
+/// nothing, and the select does not keep the keyboard focus, so no key
+/// reaches it.
 #[test]
-fn nothing_is_chosen_in_the_language_group_under_a_dialog() {
+fn nothing_opens_or_is_chosen_in_the_language_select_under_a_dialog() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
-    let name = run.app.strings.label("language-name-ko");
-    wheel_until_node_inside(&run.ctx, &mut run.app, Role::RadioButton, &name);
-    click_as_quit_is_refused(&mut run, "language-name-ko");
-    assert_eq!(run.app.saved.user, UserSettings::default());
+    let field = language_field_at_rest(&run.ctx, &mut run.app);
+    click(&run.ctx, field.center(), |ui| run.app.both(ui));
+    assert!(language_open(&run.ctx), "the list did not open");
+    run.quit(Some(true));
     shown_twice(&run.ctx, |ui| run.app.both(ui));
-    let at = centre_of(&run.ctx, &mut run.app, "language-name-ko");
-    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(!language_open(&run.ctx), "open under the refusal");
+    click(&run.ctx, field.center(), |ui| run.app.both(ui));
+    pass_of(&run.ctx, &mut run.app);
+    assert!(!language_open(&run.ctx), "opened under the refusal");
     assert_eq!(run.app.saved.user, UserSettings::default());
     // Under the confirmation, opened as a click on 그대로 보여주기 opens it,
-    // with the language row in view.
+    // with the language select in view and focused, its list open.
     let (ctx, mut app, _) = on_settings(UserSettings::default());
-    wheel_until_node_inside(&ctx, &mut app, Role::RadioButton, &name);
+    open_language_by_click(&ctx, &mut app);
+    assert!(language_open(&ctx), "the list did not open");
     app.confirm = Some(Confirm {
         focus_pending: true,
         shown_at: None,
     });
     shown_twice(&ctx, |ui| app.both(ui));
-    let at = centre_of(&ctx, &mut app, "language-name-ko");
-    assert!(at.y < tokens::WINDOW_HEIGHT, "the row is out of view");
-    click(&ctx, at, |ui| app.both(ui));
+    assert!(!language_open(&ctx), "open under the confirmation");
+    let select = settings_view::language_select();
+    assert!(
+        !ctx.memory(|memory| memory.has_focus(select)),
+        "still focused"
+    );
+    let field = language_field(&pass_of(&ctx, &mut app));
+    assert!(in_view(field), "the field is out of view");
+    click(&ctx, field.center(), |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert!(!language_open(&ctx), "opened under the confirmation");
     assert_eq!(app.saved.user, UserSettings::default());
+}
+
+/// The language select focused by Tab, on Settings scrolled to the top.
+fn tab_to_language(ctx: &egui::Context, app: &mut App) {
+    let id = settings_view::language_select();
+    for _ in 0..8 {
+        frame(ctx, key(Key::Tab), |ui| app.both(ui));
+        if ctx.memory(|memory| memory.has_focus(id)) {
+            return;
+        }
+    }
+    panic!("Tab never reached the language select");
+}
+
+/// After an open list's Escape: the list is closed and the screen is still
+/// Settings; the next Escape drops the focus and stays; the one after goes
+/// back to the main screen.
+fn assert_escape_closes_then_drops_then_goes_back(ctx: &egui::Context, app: &mut App) {
+    let id = settings_view::language_select();
+    escape(ctx, app);
+    assert!(!language_open(ctx), "Escape left the list open");
+    assert_eq!(app.screen, Screen::Settings, "Escape went back");
+    pass_of(ctx, app);
+    assert!(ctx.memory(|memory| memory.has_focus(id)), "the focus left");
+    escape(ctx, app);
+    assert_eq!(app.screen, Screen::Settings, "the second Escape went back");
+    pass_of(ctx, app);
+    assert_eq!(ctx.memory(|memory| memory.focused()), None);
+    escape(ctx, app);
+    assert_eq!(app.screen, Screen::Main, "the third Escape stayed");
+}
+
+#[test]
+fn escape_closes_a_list_opened_by_keys_before_it_goes_back() {
+    let (ctx, mut app) = settings_at_the_top();
+    tab_to_language(&ctx, &mut app);
+    frame(&ctx, key(Key::ArrowDown), |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert!(language_open(&ctx), "Down did not open the list");
+    assert_escape_closes_then_drops_then_goes_back(&ctx, &mut app);
+}
+
+#[test]
+fn escape_closes_a_list_opened_by_a_click_before_it_goes_back() {
+    let (ctx, mut app) = settings_at_the_top();
+    assert_eq!(ctx.memory(|memory| memory.focused()), None);
+    open_language_by_click(&ctx, &mut app);
+    assert!(language_open(&ctx), "the click did not open the list");
+    assert_escape_closes_then_drops_then_goes_back(&ctx, &mut app);
+}
+
+/// The window's Escape rule asks the select itself, not only the focus:
+/// with the list open and no focus recorded at the end of the last pass,
+/// Escape still does not go back. That state is set up by hand: a user
+/// cannot reach it today, as every opening focuses the control. The guard
+/// is kept so that the rule does not depend on that.
+#[test]
+fn escape_does_not_go_back_while_the_language_list_is_open() {
+    let (ctx, mut app) = settings_at_the_top();
+    open_language_by_click(&ctx, &mut app);
+    assert!(language_open(&ctx));
+    app.focused_at_end = None;
+    escape(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+}
+
+/// Leaving Settings, hiding the window and the tray's Open each close an
+/// open language list, and it is closed when Settings shows again.
+#[test]
+fn a_screen_change_hiding_and_the_trays_open_close_the_language_list() {
+    let (ctx, mut app) = settings_at_the_top();
+    open_language_by_click(&ctx, &mut app);
+    app.set_screen(&ctx, Screen::Story);
+    pass_of(&ctx, &mut app);
+    assert!(!language_open(&ctx), "open after leaving Settings");
+    app.set_screen(&ctx, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    assert!(!language_open(&ctx), "open again on Settings");
+    open_language_by_click(&ctx, &mut app);
+    app.hide(&ctx);
+    pass_of(&ctx, &mut app);
+    assert!(!language_open(&ctx), "open after hiding");
+    let mut run = reading();
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    open_language_by_click(&run.ctx, &mut run.app);
+    assert!(language_open(&run.ctx), "the list did not open");
+    run.record.borrow_mut().queued.push(TrayEvent::Open);
+    shown_twice(&run.ctx, |ui| run.app.both(ui));
+    assert_eq!(run.app.screen, Screen::Main);
+    assert!(!language_open(&run.ctx), "open after the tray's Open");
 }
 
 // Keyboard focus below the fold.
@@ -4793,55 +5646,63 @@ fn settings_at_the_top() -> (egui::Context, App) {
 #[test]
 fn tab_to_the_language_group_scrolls_it_into_view() {
     let (ctx, mut app) = settings_at_the_top();
-    let group = app.strings.label("settings-language");
     let tree = pass_of(&ctx, &mut app);
-    assert!(
-        !in_view(bounds_of(&tree, Role::RadioGroup, &group)),
-        "already in view"
-    );
-    tab_to(&ctx, &mut app, &group);
-    let tree = pass_of(&ctx, &mut app);
-    let rect = bounds_of(&tree, Role::RadioGroup, &group);
+    assert!(!in_view(language_field(&tree)), "already in view");
+    tab_to_language(&ctx, &mut app);
+    let rect = language_field(&pass_of(&ctx, &mut app));
     assert!(in_view(rect), "{rect:?}");
 }
 
 #[test]
-fn tab_to_the_about_row_scrolls_it_into_view() {
-    let (ctx, mut app) = settings_at_the_top();
-    let about = app.strings.label("settings-about");
-    let tree = pass_of(&ctx, &mut app);
-    assert!(
-        !in_view(bounds_of(&tree, Role::Link, &about)),
-        "already in view"
-    );
-    tab_to(&ctx, &mut app, &about);
-    let tree = pass_of(&ctx, &mut app);
-    let rect = bounds_of(&tree, Role::Link, &about);
-    assert!(in_view(rect), "{rect:?}");
+fn tab_to_each_info_row_scrolls_it_into_view() {
+    for screen in INFO_SCREENS {
+        let (ctx, mut app) = settings_at_the_top();
+        let row = app.strings.label(info_title(screen));
+        let tree = pass_of(&ctx, &mut app);
+        assert!(
+            !in_view(bounds_of(&tree, Role::Link, &row)),
+            "{row} already in view"
+        );
+        tab_to(&ctx, &mut app, &row);
+        let tree = pass_of(&ctx, &mut app);
+        let rect = bounds_of(&tree, Role::Link, &row);
+        assert!(in_view(rect), "{row}: {rect:?}");
+    }
 }
 
 /// Tab from the top bar through the whole list, four face-lost options and
-/// 언어 included, to 가림 정보: every stop in the list is wholly in view in
-/// the pass after the Tab that reached it.
+/// 언어 included, to 오픈소스 라이선스: every stop in the list is wholly in
+/// view in the pass after the Tab that reached it.
 #[test]
 fn every_tab_stop_in_the_settings_list_is_in_view() {
     let (ctx, mut app) = settings_at_the_top();
     let label = |id: &str| app.strings.label(id);
     let groups = ["settings-face-lost", "settings-margin", "settings-language"].map(label);
-    let about = label("settings-about");
+    let rows = INFO_SCREENS.map(|screen| label(info_title(screen)));
+    let about = rows[3].clone();
     let tree = pass_of(&ctx, &mut app);
     let (_, face_lost) = node_of(&tree, Role::RadioGroup, &groups[0]).expect("no group");
     assert_eq!(face_lost.children().len(), 4, "four face-lost options");
     // Below the window before any Tab, so the loop proves Tab scrolls it in.
-    let (_, about_row) = node_of(&tree, Role::Link, &about).expect("no about row");
-    assert!(!in_view(bounds(about_row)), "the about row starts in view");
+    let (_, version_row) = node_of(&tree, Role::Link, &about).expect("no version row");
+    assert!(
+        !in_view(bounds(version_row)),
+        "the version row starts in view"
+    );
     let mut stops = Vec::new();
     for _ in 0..15 {
         frame(&ctx, key(Key::Tab), |ui| app.both(ui));
         let tree = pass_of(&ctx, &mut app);
         let focus = tree.focus.as_ref().expect("nothing has the focus");
-        let name = focus.label().unwrap_or_default().to_owned();
-        let in_list = focus.role() == Role::RadioGroup || name == about;
+        // The language select has no name of its own: its heading's text.
+        let heading = focus.labelled_by().first().and_then(|id| tree.node(*id));
+        let name = focus
+            .label()
+            .or(heading.and_then(Node::value))
+            .unwrap_or_default()
+            .to_owned();
+        let in_list =
+            matches!(focus.role(), Role::RadioGroup | Role::ComboBox) || rows.contains(&name);
         if in_list {
             let rect = bounds(focus);
             assert!(in_view(rect), "{name}: {rect:?}");
@@ -4851,14 +5712,14 @@ fn every_tab_stop_in_the_settings_list_is_in_view() {
             break;
         }
     }
-    let expected: Vec<String> = groups.iter().cloned().chain([about]).collect();
+    let expected: Vec<String> = groups.iter().chain(&rows).cloned().collect();
     assert_eq!(stops, expected);
 }
 
 /// With a bare-face warning above the list, the row Tab reaches is shown
 /// below the strip, not under it.
 #[test]
-fn tab_to_the_about_row_scrolls_it_below_the_warning_strip() {
+fn tab_to_the_version_row_scrolls_it_below_the_warning_strip() {
     let strings = Strings::for_system(Locale::En, System::Macos);
     let (_, facts) = bare_facts().into_iter().next().expect("a row");
     let warning = strings.text(
@@ -4866,7 +5727,7 @@ fn tab_to_the_about_row_scrolls_it_below_the_warning_strip() {
             .bare_output_warning()
             .expect("a warning"),
     );
-    let about = strings.label("settings-about");
+    let about = strings.label(info_view::VERSION_ID);
     let ctx = themed();
     let start = english_start();
     let mut paint = |ui: &mut Ui| {
@@ -4877,13 +5738,13 @@ fn tab_to_the_about_row_scrolls_it_below_the_warning_strip() {
             (&strings, &start),
             Screen::Settings,
             &facts,
-            (&user, None),
+            (&user, None, true, Covering::On),
             None,
         );
     };
     frame(&ctx, Vec::new(), &mut paint);
     let mut reached = false;
-    for _ in 0..10 {
+    for _ in 0..14 {
         let tree = frame(&ctx, key(Key::Tab), &mut paint);
         if tree.focus.as_ref().and_then(|node| node.label()) == Some(about.as_str()) {
             reached = true;
@@ -4934,77 +5795,53 @@ fn the_group_refocused_after_the_confirmation_is_in_view() {
     assert!(in_view(rect), "{rect:?}");
 }
 
-/// The 언어 group has the focus with its later rows below the window's
-/// bottom: an arrow brings the row it chooses into view.
+/// The 가리는 범위 group has the focus with its last row below the window's
+/// bottom: the arrows bring the row they choose into view.
 #[test]
 fn an_arrow_in_a_group_keeps_the_chosen_item_in_view() {
     let (ctx, mut app) = settings_at_the_top();
-    let group = app.strings.label("settings-language");
+    let group = app.strings.label("settings-margin");
     tab_to(&ctx, &mut app, &group);
-    let english = app.strings.label("language-name-en");
-    // The wheel moves the list back up until 'English' is below the fold;
-    // the group keeps the focus, as the pointer presses nothing.
+    let last = app.strings.label("settings-margin-very-generous");
+    // The wheel moves the list back up until the last row is below the
+    // fold; the group keeps the focus, as the pointer presses nothing.
     for _ in 0..20 {
         let tree = pass_of(&ctx, &mut app);
-        if bounds_of(&tree, Role::RadioButton, &english).bottom() > tokens::WINDOW_HEIGHT {
+        if bounds_of(&tree, Role::RadioButton, &last).bottom() > tokens::WINDOW_HEIGHT {
             break;
         }
         frame(&ctx, wheel(40.0), |ui| app.both(ui));
     }
     let tree = pass_of(&ctx, &mut app);
-    assert!(!in_view(bounds_of(&tree, Role::RadioButton, &english)));
+    assert!(!in_view(bounds_of(&tree, Role::RadioButton, &last)));
     frame(&ctx, key(Key::ArrowDown), |ui| app.both(ui));
-    assert_eq!(app.saved.user.language, LanguageChoice::En);
+    frame(&ctx, key(Key::ArrowDown), |ui| app.both(ui));
+    assert_eq!(app.saved.user.margin, CoverMargin::VeryGenerous);
     let tree = pass_of(&ctx, &mut app);
-    let rect = bounds_of(&tree, Role::RadioButton, &english);
+    let rect = bounds_of(&tree, Role::RadioButton, &last);
     assert!(in_view(rect), "{rect:?}");
 }
 
+/// A click on a row that shows of a group partly below the fold does not
+/// bring the whole group into view.
 #[test]
 fn a_click_in_the_list_does_not_scroll_it() {
     let (ctx, mut app) = settings_at_the_top();
-    // Stored English, so the click on 시스템 언어 따르기 below chooses.
-    app.saved.user.language = LanguageChoice::En;
-    let group = app.strings.label("settings-language");
-    let follow = app.strings.label("settings-language-system");
-    // The wheel brings the group's first row on screen and leaves the rest
-    // of the group below the fold.
-    for _ in 0..40 {
-        let tree = pass_of(&ctx, &mut app);
-        let row = bounds_of(&tree, Role::RadioButton, &follow);
-        if row.center().y < tokens::WINDOW_HEIGHT - 8.0 {
-            break;
-        }
-        frame(&ctx, wheel(-20.0), |ui| app.both(ui));
-    }
-    // egui smooths a wheel turn over several passes, its tail in steps of
-    // less than a point: wait until it stops, five passes alike.
-    let mut before = Rect::NOTHING;
-    let mut alike = 0;
-    for _ in 0..120 {
-        let tree = pass_of(&ctx, &mut app);
-        let now = bounds_of(&tree, Role::RadioGroup, &group);
-        alike = if now == before { alike + 1 } else { 0 };
-        before = now;
-        if alike == 5 {
-            break;
-        }
-    }
-    assert_eq!(alike, 5, "the list never stopped moving");
+    let group = app.strings.label("settings-margin");
+    // At the top, the 가리는 범위 group's last row is below the fold.
+    let tree = pass_of(&ctx, &mut app);
+    let before = bounds_of(&tree, Role::RadioGroup, &group);
     assert!(before.bottom() > tokens::WINDOW_HEIGHT, "{before:?}");
-    for id in ["settings-margin-snug", "settings-language-system"] {
-        // The 언어 group is partly below the fold: a click on a row of it
-        // that shows must not bring the whole group into view.
-        let name = app.strings.label(id);
-        let tree = pass_of(&ctx, &mut app);
-        let rect = bounds_of(&tree, Role::RadioButton, &name);
-        let at = pos2(rect.center().x, rect.top().max(tokens::size::TOPBAR) + 4.0);
-        assert!(at.y < tokens::WINDOW_HEIGHT - 1.0, "{id} is not on screen");
-        click(&ctx, at, |ui| app.both(ui));
-        let tree = pass_of(&ctx, &mut app);
-        assert_eq!(bounds_of(&tree, Role::RadioGroup, &group), before, "{id}");
-    }
-    assert_eq!(app.saved.user.language, LanguageChoice::System);
+    let name = app.strings.label("settings-margin-snug");
+    let rect = bounds_of(&tree, Role::RadioButton, &name);
+    let at = pos2(rect.center().x, rect.top().max(tokens::size::TOPBAR) + 4.0);
+    assert!(
+        at.y < tokens::WINDOW_HEIGHT - 1.0,
+        "the row is not on screen"
+    );
+    click(&ctx, at, |ui| app.both(ui));
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(bounds_of(&tree, Role::RadioGroup, &group), before);
     assert_eq!(app.saved.user.margin, CoverMargin::Snug);
 }
 
@@ -5051,30 +5888,27 @@ fn choosing_blur_or_cover_asks_nothing_and_reaches_the_keeper() {
     );
 }
 
-/// With a picture, a stored 배경 이미지 reaches the keeper as the image fill;
-/// without one (every other test here), as the solid fill.
+/// 영상을 끄기 reaches the keeper as the solid cover, with a picture ready
+/// or not; a picture is named only under the 이미지 background with one
+/// ready.
 #[test]
-fn choosing_cover_sends_the_stored_image_only_when_the_picture_exists() {
-    let user = UserSettings {
-        face_lost_fill: WholeFrameFill::Image,
-        ..UserSettings::default()
-    };
-    let chosen = UserSettings {
-        face_lost: FaceLost::Cover,
-        ..user
-    };
-    for (picture, fill) in [
-        (true, WholeFrameFill::Image),
-        (false, WholeFrameFill::Solid),
-    ] {
-        let (ctx, mut app, seen) = on_settings(user);
-        app.whole_frame_picture = picture;
-        choose_item(&ctx, &mut app, "settings-face-lost-cover");
-        assert_eq!(app.saved.user, chosen);
-        assert_eq!(
-            next_start(&app, &seen).face_lost,
-            FaceLostSetting::WholeFrameCover(fill)
-        );
+fn choosing_cover_asks_for_the_solid_cover() {
+    for background in [BackgroundEffect::None, BackgroundEffect::Picture] {
+        for picture in [true, false] {
+            let user = UserSettings {
+                background,
+                ..UserSettings::default()
+            };
+            let (ctx, mut app, seen) = on_settings(user);
+            app.ready = picture.then(|| app.saved.user.background_picture.id());
+            choose_item(&ctx, &mut app, "settings-face-lost-cover");
+            let case = format!("{background:?} {picture}");
+            assert_eq!(app.saved.user.face_lost, FaceLost::Cover, "{case}");
+            let asked = next_start(&app, &seen);
+            assert_eq!(asked.face_lost, FaceLostSetting::WholeFrameCover, "{case}");
+            let named = background == BackgroundEffect::Picture && picture;
+            assert_eq!(asked.render.picture.is_some(), named, "{case}");
+        }
     }
 }
 
@@ -5309,6 +6143,8 @@ fn the_confirmation_and_the_refusal_dialog_never_show_together() {
     assert_eq!(run.app.saved.user, UserSettings::default());
 }
 
+/// The click on a row under the dialog is taken by the modal's backdrop,
+/// which closes the dialog; the list never sees it.
 #[test]
 fn nothing_navigates_or_is_chosen_under_the_confirmation() {
     let (ctx, mut app, _) = on_settings(UserSettings::default());
@@ -5319,6 +6155,11 @@ fn nothing_navigates_or_is_chosen_under_the_confirmation() {
     escape(&ctx, &mut app);
     assert!(app.confirm.is_none(), "Escape did not close it");
     assert_eq!(app.screen, Screen::Settings, "Escape went on to leave");
+    // The list is taller than the 588-point window and the row lies below
+    // it: it is scrolled into view, and let come to rest, while no dialog
+    // stands, so the click under the dialog lands where the row is.
+    let snug = app.strings.label("settings-margin-snug");
+    wheel_until_node_at_rest(&ctx, &mut app, Role::RadioButton, &snug);
     open_confirmation(&ctx, &mut app);
     choose_item(&ctx, &mut app, "settings-margin-snug");
     assert_eq!(app.saved.user, UserSettings::default());
@@ -5998,6 +6839,10 @@ fn the_list_is_ignored_in_the_pass_that_first_shows_the_confirmation() {
     // accessibility client in the pass of the press.
     let (ctx, mut app, seen) = on_settings(UserSettings::default());
     let snug = app.strings.label("settings-margin-snug");
+    // The list is taller than the 588-point window and the row lies below
+    // it: it is scrolled into view, and let come to rest, before the press,
+    // so the release lands where the row is.
+    wheel_until_node_at_rest(&ctx, &mut app, Role::RadioButton, &snug);
     let at = item_at(&ctx, &mut app, &snug);
     let tree = frame(&ctx, vec![Event::PointerMoved(at)], |ui| app.both(ui));
     let (target, _) =
@@ -6067,16 +6912,21 @@ fn hiding_right_after_the_confirmation_closed_does_not_refocus_on_a_later_visit(
     assert_eq!(ctx.memory(|memory| memory.focused()), None);
 }
 
-// About.
+// The information screens' bodies.
 
-/// An app on About on `system` in `locale`, after one drawn pass.
-fn on_about(system: System, locale: Locale) -> (egui::Context, App) {
+/// An app on `screen` on `system` in `locale`, after one drawn pass.
+fn on_screen(screen: Screen, system: System, locale: Locale) -> (egui::Context, App) {
     let ctx = themed();
     let mut app = app(system);
     app.strings = Strings::for_system(locale, system);
-    app.set_screen(&ctx, Screen::About);
+    app.set_screen(&ctx, screen);
     pass_of(&ctx, &mut app);
     (ctx, app)
+}
+
+/// An app on 만든이 on `system` in `locale`, after one drawn pass.
+fn on_maker(system: System, locale: Locale) -> (egui::Context, App) {
+    on_screen(Screen::Maker, system, locale)
 }
 
 /// The first node whose name, value or description is `text`.
@@ -6119,9 +6969,9 @@ fn click_all(ctx: &egui::Context, app: &mut App, pos: Pos2) -> Vec<Tree> {
 }
 
 #[test]
-fn about_shows_the_builds_own_version() {
+fn the_version_screen_shows_the_builds_own_version() {
     for system in SYSTEMS {
-        let (ctx, mut app) = on_about(system, Locale::En);
+        let (ctx, mut app) = on_screen(Screen::Version, system, Locale::En);
         let tree = pass_of(&ctx, &mut app);
         let name = app.strings.label("about-version");
         assert!(tree.texts().contains(&name), "{system:?}");
@@ -6131,22 +6981,9 @@ fn about_shows_the_builds_own_version() {
 }
 
 /// ui-spec 7.1's Korean, character for character.
-const ABOUT_KOREAN: [(&str, &str); 11] = [
-    ("about-story", "가림을 만든 이야기"),
-    (
-        "about-story-1",
-        "소개팅에서 만난 분이 계세요. 하루에 일곱 시간씩 화상 수업을 듣는데, 수업 내내 마스크를 쓰고 있다 보니 피부가 자꾸 상한다고 하시더라고요.",
-    ),
-    (
-        "about-story-2",
-        "그 얘기를 듣고 참 안타까웠어요. 마스크를 직접 쓰지 않아도 화면에서는 쓴 것처럼 보이면 되지 않을까 싶어서 가림을 만들었어요.",
-    ),
-    (
-        "about-story-3",
-        "같은 고민을 하는 분이 분명 더 계실 것 같아, 누구나 무료로 쓸 수 있게 했어요. 편하게 써 주세요.",
-    ),
+const ABOUT_KOREAN: [(&str, &str); 7] = [
     ("about-author", "만든이"),
-    ("about-author-name", "윤성훈"),
+    ("about-author-name", "윤성훈(Sunghoon Yoon)"),
     (
         "about-author-line",
         "웹사이트와 응용프로그램 개발, 컨설팅을 하고 있어요. 개발 문의는 언제든 환영해요.",
@@ -6157,22 +6994,37 @@ const ABOUT_KOREAN: [(&str, &str); 11] = [
     ("about-copyright", "Copyright © 2026 Netwalk Studio"),
 ];
 
+/// Each of [`ABOUT_KOREAN`]'s messages is drawn on one of the information
+/// screens or in Settings, in English and Korean, and its Korean is
+/// ui-spec 7.1's; 만든이 shows and paints its three addresses.
 #[test]
-fn about_shows_the_story_the_author_and_the_two_addresses() {
+fn the_info_screens_show_the_author_and_the_addresses() {
     for (system, locale) in [
         (System::Macos, Locale::En),
         (System::Macos, Locale::Ko),
         (System::Windows, Locale::En),
     ] {
-        let (ctx, mut app) = on_about(system, locale);
-        let tree = pass_of(&ctx, &mut app);
-        let texts = tree.texts();
+        let texts: Vec<String> = [
+            Screen::Settings,
+            Screen::Story,
+            Screen::Maker,
+            Screen::Version,
+        ]
+        .into_iter()
+        .flat_map(|screen| {
+            let (ctx, mut app) = on_screen(screen, system, locale);
+            pass_of(&ctx, &mut app).texts()
+        })
+        .collect();
+        let strings = Strings::for_system(locale, system);
         for (id, _) in ABOUT_KOREAN {
-            let text = app.strings.label(id);
+            let text = strings.label(id);
             assert_ne!(text, id, "{locale:?}");
             assert!(texts.contains(&text), "{locale:?} {id}");
         }
-        for data in [about_view::HOMEPAGE, about_view::EMAIL] {
+        let (ctx, mut app) = on_maker(system, locale);
+        let tree = pass_of(&ctx, &mut app);
+        for data in [info_view::GITHUB, info_view::HOMEPAGE, info_view::EMAIL] {
             assert!(showing(&tree, data).is_some(), "{locale:?} {data}");
             // A link only describes itself by its address: it must also be
             // drawn.
@@ -6184,6 +7036,290 @@ fn about_shows_the_story_the_author_and_the_two_addresses() {
     for (id, text) in ABOUT_KOREAN {
         assert_eq!(korean.label(id), text, "{id}");
     }
+}
+
+/// The three paragraphs that follow `heading` in `readme`, read by lines:
+/// the lines after the heading up to the next line that starts a heading
+/// or a bold paragraph, blank lines between them dropped.
+fn readme_paragraphs<'r>(readme: &'r str, heading: &str) -> Vec<&'r str> {
+    readme
+        .lines()
+        .skip_while(|line| *line != heading)
+        .skip(1)
+        .take_while(|line| !line.starts_with('#') && !line.starts_with("**"))
+        .filter(|line| !line.trim().is_empty())
+        .collect()
+}
+
+/// The top of the node that shows `text` in `tree`.
+fn top_of(tree: &Tree, text: &str) -> f32 {
+    bounds(showing(tree, text).unwrap_or_else(|| panic!("no {text}"))).top()
+}
+
+/// The texts of `tree`'s labels below the top bar, `warning` left out,
+/// top to bottom (the tree's order is not the drawing order).
+fn body_texts(tree: &Tree, warning: Option<&str>) -> Vec<String> {
+    let mut labels: Vec<(f32, String)> = tree
+        .nodes
+        .iter()
+        .filter(|node| node.role() == Role::Label)
+        .filter(|node| bounds(node).top() >= tokens::size::TOPBAR)
+        .filter_map(|node| node.label().or(node.value()).map(|text| (node, text)))
+        .filter(|(_, text)| Some(*text) != warning)
+        .map(|(node, text)| (bounds(node).top(), text.to_owned()))
+        .collect();
+    labels.sort_by(|a, b| a.0.total_cmp(&b.0));
+    labels.into_iter().map(|(_, text)| text).collect()
+}
+
+/// 가림을 만든 이유 shows the README's three paragraphs of its language,
+/// as the README has them (read by lines, with LF or CRLF line ends, the
+/// typographic characters intact), top to bottom, and nothing else under
+/// the bar, with or without the bare-face warning; its only heading is the
+/// bar's title.
+#[test]
+fn the_story_is_the_readmes_three_paragraphs() {
+    let readme = include_str!("../../../../../README.md");
+    let crlf = readme.replace("\r\n", "\n").replace('\n', "\r\n");
+    let (_, bare) = bare_facts().into_iter().next().expect("a row");
+    for (locale, heading) in [
+        (Locale::Ko, "## 가림을 만든 이야기"),
+        (Locale::En, "## The Story Behind Garim"),
+    ] {
+        let paragraphs = readme_paragraphs(readme, heading);
+        assert_eq!(paragraphs, readme_paragraphs(&crlf, heading), "{locale:?}");
+        assert_eq!(paragraphs.len(), 3, "{locale:?}");
+        let strings = Strings::for_system(locale, System::Macos);
+        let title = strings.label(settings_view::STORY_ID);
+        for (facts, warned) in [(covered_facts(), false), (bare.clone(), true)] {
+            let warning = window_view(&facts)
+                .bare_output_warning()
+                .map(|message| strings.text(message));
+            assert_eq!(warning.is_some(), warned, "{locale:?}: the warning");
+            let tree = sub_tree(&strings, Screen::Story, &facts);
+            let texts = body_texts(&tree, warning.as_deref());
+            assert_eq!(texts, paragraphs, "{locale:?} warned {}", warning.is_some());
+            let headings: Vec<Option<&str>> = tree
+                .nodes
+                .iter()
+                .filter(|node| node.role() == Role::Heading)
+                .map(|node| node.label())
+                .collect();
+            assert_eq!(headings, [Some(title.as_str())], "{locale:?}");
+        }
+    }
+    let english = Strings::for_system(Locale::En, System::Macos);
+    assert!(english.label("about-readme-1").contains('\u{2014}'));
+    assert!(english.label("about-readme-2").contains('\u{2019}'));
+}
+
+/// 만든이 shows, top to bottom, the rows 이름 and 닉네임 (the name at the
+/// left, the value at the right, on one centre), the sentence about the
+/// maker's work, and the GitHub, homepage and e-mail rows; the name is the
+/// maintainer's one form in both languages.
+#[test]
+fn the_maker_screen_shows_the_name_the_nickname_the_line_and_three_addresses() {
+    for system in SYSTEMS {
+        for locale in [Locale::En, Locale::Ko] {
+            let case = format!("{system:?} {locale:?}");
+            let (ctx, mut app) = on_maker(system, locale);
+            let tree = pass_of(&ctx, &mut app);
+            let label = |id: &str| app.strings.label(id);
+            let rows = [
+                ("about-name-label", "about-author-name"),
+                ("about-nickname-label", "about-nickname"),
+            ];
+            for (name, value) in rows {
+                let (name, value) = (label(name), label(value));
+                let name = bounds(showing(&tree, &name).expect("no name"));
+                let value = bounds(showing(&tree, &value).expect("no value"));
+                assert!((name.center().y - value.center().y).abs() < 1.0, "{case}");
+                assert!(name.right() <= value.left(), "{case}");
+            }
+            assert_eq!(
+                label("about-author-name"),
+                "윤성훈(Sunghoon Yoon)",
+                "{case}"
+            );
+            assert_eq!(label("about-nickname"), "N.com", "{case}");
+            let order = [
+                label("about-name-label"),
+                label("about-nickname-label"),
+                label("about-author-line"),
+                info_view::GITHUB.to_owned(),
+                info_view::HOMEPAGE.to_owned(),
+                info_view::EMAIL.to_owned(),
+            ];
+            let tops: Vec<f32> = order.iter().map(|text| top_of(&tree, text)).collect();
+            assert!(
+                tops.windows(2).all(|pair| pair[0] < pair[1]),
+                "{case} {tops:?}"
+            );
+        }
+    }
+}
+
+/// A frozen list of `about.ftl` messages, each of which must be drawn
+/// somewhere.
+const DRAWN_ABOUT: [&str; 18] = [
+    "about-author",
+    "about-author-name",
+    "about-author-line",
+    "about-homepage",
+    "about-email",
+    "about-version",
+    "about-update-check",
+    "about-update-sentence",
+    "about-update-sentence-automatic",
+    "about-update-not-automatic",
+    "about-update-checking",
+    "about-update-latest",
+    "about-update-newer",
+    "about-update-failed",
+    "about-update-releases",
+    "about-licences",
+    "about-licences-note",
+    "about-copyright",
+];
+
+/// A frozen list of messages whose Korean and English must not change:
+/// the message, its Korean and its English.
+const FROZEN_TEXTS: [(&str, &str, &str); 6] = [
+    (
+        "about-author-line",
+        "웹사이트와 응용프로그램 개발, 컨설팅을 하고 있어요. 개발 문의는 언제든 환영해요.",
+        "I build websites and applications and do consulting. Development enquiries are always welcome.",
+    ),
+    (
+        "about-licences-note",
+        "가림은 GNU General Public License 버전 3 또는 그 이후 버전으로 배포되고, 보증은 없어요. 가림에 포함된 다른 구성 요소는 각자의 라이선스를 따라요.",
+        "Garim is released under the GNU General Public License, version 3 or later, and comes with no warranty. The parts it includes keep their own licences.",
+    ),
+    (
+        "about-copyright",
+        "Copyright © 2026 Netwalk Studio",
+        "Copyright © 2026 Netwalk Studio",
+    ),
+    (
+        "about-update-sentence",
+        "누르면 GitHub에 새 버전이 있는지 한 번 물어봐요. 이때 GitHub와 인증서를 확인해 주는 곳은 이 컴퓨터의 IP 주소를, 네트워크의 이름 서버는 어느 사이트를 묻는지를 알 수 있어요.",
+        "Pressing this asks GitHub once whether a newer version exists. GitHub and the services that vouch for its certificate can see this computer's IP address, and the network's name service can see which site is asked.",
+    ),
+    (
+        "about-update-sentence-automatic",
+        "가림은 하루에 한 번쯤 GitHub에 새 버전이 있는지 물어봐요. 이때 GitHub와 인증서를 확인해 주는 곳은 이 컴퓨터의 IP 주소를, 네트워크의 이름 서버는 어느 사이트를 묻는지를 알 수 있어요. 설정에서 끌 수 있어요.",
+        "Garim asks GitHub about once a day whether a newer version exists. GitHub and the services that vouch for its certificate can see this computer's IP address, and the network's name service can see which site is asked. You can turn this off in Settings.",
+    ),
+    (
+        "about-update-not-automatic",
+        "이 가림은 스스로 확인하지 않아요.",
+        "This copy of Garim does not check by itself.",
+    ),
+];
+
+/// Every tree Settings and the three screens draw on `system` in `locale`:
+/// 버전 over no update check, and over a scripted one in each state and
+/// under each note.
+fn every_info_tree(system: System, locale: Locale) -> Vec<Tree> {
+    let mut trees: Vec<Tree> = [
+        Screen::Settings,
+        Screen::Story,
+        Screen::Maker,
+        Screen::Version,
+    ]
+    .into_iter()
+    .map(|screen| {
+        let (ctx, mut app) = on_screen(screen, system, locale);
+        pass_of(&ctx, &mut app)
+    })
+    .collect();
+    let states = [
+        UpdateState::Idle,
+        UpdateState::Checking,
+        UpdateState::UpToDate,
+        newer(),
+        UpdateState::Failed(FailureKind::Connect),
+    ];
+    for state in states {
+        for (setting, verdict) in every_note() {
+            let (ctx, mut app, script) = version_updating(system, locale, state.clone());
+            app.saved.user.auto_update = setting;
+            script.set_verdict(verdict);
+            trees.push(pass_of(&ctx, &mut app));
+        }
+    }
+    trees
+}
+
+/// Each message of [`DRAWN_ABOUT`] is carried by a node of one of the
+/// three screens or of Settings, in some state, in English and Korean, on
+/// every system (the automatic sentence and the line under it only on
+/// macOS, the only system that draws them); the texts that must not
+/// change are as frozen; and the version (on 버전, without and with the update check),
+/// the licence's identifier (in Settings), the homepage and the e-mail
+/// address (on 만든이) and the releases address (on 버전 with a newer
+/// release) are painted where they stand.
+#[test]
+fn every_listed_about_message_is_drawn_on_an_info_screen_or_in_settings() {
+    let macos_only = [
+        "about-update-sentence-automatic",
+        "about-update-not-automatic",
+    ];
+    for system in SYSTEMS {
+        for locale in [Locale::En, Locale::Ko] {
+            let trees = every_info_tree(system, locale);
+            let drawn = |text: &str| trees.iter().any(|tree| showing(tree, text).is_some());
+            let strings = Strings::for_system(locale, system);
+            for id in DRAWN_ABOUT {
+                if system != System::Macos && macos_only.contains(&id) {
+                    continue;
+                }
+                let text = if id == crate::i18n::UPDATE_NEWER_ID {
+                    strings.update_newer(&newer_version(), "2026-12-31")
+                } else {
+                    strings.label(id)
+                };
+                assert!(drawn(&text), "{system:?} {locale:?}: {id} not drawn");
+            }
+            assert_values_painted(system, locale);
+        }
+    }
+    let (korean, english) = (
+        Strings::for_system(Locale::Ko, System::Macos),
+        Strings::for_system(Locale::En, System::Macos),
+    );
+    for (id, ko, en) in FROZEN_TEXTS {
+        assert_eq!(korean.label(id), ko, "{id}");
+        assert_eq!(english.label(id), en, "{id}");
+    }
+}
+
+/// The version, the licence's identifier, the homepage, the e-mail address
+/// and the releases address are painted, each on the screen that shows it,
+/// on `system` in `locale`.
+fn assert_values_painted(system: System, locale: Locale) {
+    let case = format!("{system:?} {locale:?}");
+    let version = env!("CARGO_PKG_VERSION");
+    let (ctx, mut app) = on_screen(Screen::Version, system, locale);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(painted(&tree, version).len(), 1, "{case}: version, no key");
+    let (ctx, mut app, _) = version_updating(system, locale, UpdateState::Idle);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(painted(&tree, version).len(), 1, "{case}: version, a key");
+    let (ctx, mut app, _) = version_updating(system, locale, newer());
+    let tree = pass_of(&ctx, &mut app);
+    let releases = painted(&tree, info_view::RELEASES_SHOWN);
+    assert_eq!(releases.len(), 1, "{case}: releases");
+    let (ctx, mut app) = on_maker(system, locale);
+    let tree = pass_of(&ctx, &mut app);
+    for address in [info_view::HOMEPAGE, info_view::EMAIL] {
+        assert_eq!(painted(&tree, address).len(), 1, "{case}: {address}");
+    }
+    let (ctx, mut app) = on_screen(Screen::Settings, system, locale);
+    wheel_until_shown_inside(&ctx, &mut app, info_view::LICENCE);
+    let tree = pass_of(&ctx, &mut app);
+    let licence = painted(&tree, info_view::LICENCE);
+    assert_eq!(licence.len(), 1, "{case}: licence");
 }
 
 /// What a drag from `from` to `to` and then the copy key put on the
@@ -6213,22 +7349,68 @@ fn copied(ctx: &egui::Context, app: &mut App, from: Pos2, to: Pos2) -> Vec<Strin
         .collect()
 }
 
+/// A drag across each text of the four screens (on the licence screen the
+/// notice, a work's name and an attribution), of the licence's full text
+/// (the header's copyright line and a heading), and across the licence note and the copyright
+/// line in Settings, then the copy key, copies nothing.
 #[test]
-fn nothing_on_about_can_be_selected_or_copied() {
+fn nothing_on_the_info_screens_can_be_selected_or_copied() {
     for system in SYSTEMS {
-        let (ctx, mut app) = on_about(system, Locale::En);
-        let tree = pass_of(&ctx, &mut app);
-        let texts = [
-            about_view::HOMEPAGE.to_owned(),
-            about_view::EMAIL.to_owned(),
-            env!("CARGO_PKG_VERSION").to_owned(),
-            app.strings.label("about-story-1"),
+        let strings = Strings::for_system(Locale::En, system);
+        let cases = [
+            (
+                Screen::Story,
+                vec![
+                    strings.label("about-readme-1"),
+                    strings.label("about-readme-3"),
+                ],
+            ),
+            (
+                Screen::Maker,
+                vec![
+                    strings.label("about-author-name"),
+                    strings.label("about-nickname"),
+                    strings.label("about-author-line"),
+                    info_view::GITHUB.to_owned(),
+                    info_view::HOMEPAGE.to_owned(),
+                    info_view::EMAIL.to_owned(),
+                ],
+            ),
+            (Screen::Version, vec![env!("CARGO_PKG_VERSION").to_owned()]),
+            (
+                Screen::Licences,
+                vec![
+                    strings.label("licences-notice-terms"),
+                    strings.label("licences-yunet"),
+                    "Copyright (c) 2020 Shiqi Yu".to_owned(),
+                ],
+            ),
+            (
+                Screen::LicenceText,
+                vec![
+                    "Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/>"
+                        .to_owned(),
+                    "0. Definitions.".to_owned(),
+                ],
+            ),
+            (
+                Screen::Settings,
+                vec![
+                    strings.label(info_view::LICENCES_NOTE_ID),
+                    strings.label(info_view::COPYRIGHT_ID),
+                ],
+            ),
         ];
-        for text in texts {
-            let rect = bounds(showing(&tree, &text).expect("no text"));
-            let (from, to) = (rect.left_center() + vec2(1.0, 0.0), rect.right_center());
-            let got = copied(&ctx, &mut app, from, to);
-            assert_eq!(got, Vec::<String>::new(), "{system:?} {text}");
+        for (screen, texts) in cases {
+            let (ctx, mut app) = on_screen(screen, system, Locale::En);
+            for text in texts {
+                wheel_until_shown_inside(&ctx, &mut app, &text);
+                let tree = pass_of(&ctx, &mut app);
+                let rect = bounds(showing(&tree, &text).expect("no text"));
+                let (from, to) = (rect.left_center() + vec2(1.0, 0.0), rect.right_center());
+                let got = copied(&ctx, &mut app, from, to);
+                assert_eq!(got, Vec::<String>::new(), "{system:?} {screen:?} {text}");
+            }
         }
     }
 }
@@ -6236,18 +7418,17 @@ fn nothing_on_about_can_be_selected_or_copied() {
 /// The licences row's value as the workspace's manifest gives it.
 const LICENCE: &str = "GPL-3.0-or-later";
 
-/// The licences row's name, its value, the sentence under it and the
-/// copyright line under that, in `app`'s language.
-fn licences_texts(app: &App) -> [String; 4] {
+/// The licences row's name, the sentence under it and the copyright line
+/// under that, in `app`'s language.
+fn licences_texts(app: &App) -> [String; 3] {
     [
         app.strings.label("about-licences"),
-        LICENCE.to_owned(),
         app.strings.label("about-licences-note"),
         app.strings.label("about-copyright"),
     ]
 }
 
-/// Scrolls About until the node showing `text` lies inside the window.
+/// Scrolls the screen until the node showing `text` lies inside the window.
 fn wheel_until_shown_inside(ctx: &egui::Context, app: &mut App, text: &str) {
     for _ in 0..40 {
         let tree = pass_of(ctx, app);
@@ -6260,35 +7441,43 @@ fn wheel_until_shown_inside(ctx: &egui::Context, app: &mut App, text: &str) {
     panic!("{text} never came inside the window");
 }
 
+/// Settings has the licence row, a link described by the licence's
+/// identifier, with its note and copyright line as labels under it, and
+/// no diagnostics row; a click on the note or the copyright line asks for
+/// nothing and moves nothing.
 #[test]
-fn about_has_a_licences_row_and_no_diagnostics_row() {
+fn settings_has_a_licence_link_and_no_diagnostics_row() {
     for system in SYSTEMS {
         for locale in [Locale::En, Locale::Ko] {
-            let (ctx, mut app) = on_about(system, locale);
+            let (ctx, mut app) = on_screen(Screen::Settings, system, locale);
             let asked = opener_on(&mut app);
             let tree = pass_of(&ctx, &mut app);
-            for text in licences_texts(&app) {
+            let roles = [Role::Link, Role::Label, Role::Label];
+            for (text, role) in licences_texts(&app).into_iter().zip(roles) {
                 assert_ne!(text, "", "{system:?} {locale:?}");
                 let nodes: Vec<&Node> = tree.nodes.iter().filter(|n| shows(n, &text)).collect();
                 assert_eq!(nodes.len(), 1, "{system:?} {locale:?} {text}");
-                assert_eq!(nodes[0].role(), Role::Label, "{system:?} {locale:?} {text}");
+                assert_eq!(nodes[0].role(), role, "{system:?} {locale:?} {text}");
             }
-            for text in tree.texts() {
-                let lower = text.to_lowercase();
-                for absent in ["문제 진단", "diagnos"] {
-                    assert!(!lower.contains(absent), "{system:?} {locale:?}: {text}");
+            let row = showing(&tree, LICENCE).expect("no identifier");
+            assert_eq!(row.role(), Role::Link, "{system:?} {locale:?}");
+            for screen in SUB_SCREENS {
+                let (ctx, mut other) = on_screen(screen, system, locale);
+                for text in pass_of(&ctx, &mut other).texts() {
+                    let lower = text.to_lowercase();
+                    for absent in ["문제 진단", "diagnos"] {
+                        assert!(!lower.contains(absent), "{system:?} {locale:?}: {text}");
+                    }
                 }
             }
-            // A click on the value, the name or the sentence asks for
-            // nothing and moves nothing.
-            for text in licences_texts(&app) {
+            for text in licences_texts(&app).into_iter().skip(1) {
                 wheel_until_shown_inside(&ctx, &mut app, &text);
                 let tree = pass_of(&ctx, &mut app);
                 let at = bounds(showing(&tree, &text).expect("no node")).center();
                 let trees = click_all(&ctx, &mut app, at);
                 assert_eq!(opened(&trees), Vec::<String>::new(), "{system:?} {text}");
                 assert!(asked.borrow().is_empty(), "{system:?} {locale:?} {text}");
-                assert_eq!(app.screen, Screen::About, "{system:?} {text}");
+                assert_eq!(app.screen, Screen::Settings, "{system:?} {text}");
                 let focus = trees.last().and_then(|tree| tree.focus.clone());
                 let focus = focus.filter(|node| node.role() != Role::Window);
                 assert!(focus.is_none(), "{system:?} {text}: {focus:?}");
@@ -6303,7 +7492,7 @@ fn the_licences_row_is_the_same_on_every_system() {
         let shown: Vec<Vec<(Role, f32, f32)>> = SYSTEMS
             .iter()
             .map(|&system| {
-                let (ctx, mut app) = on_about(system, locale);
+                let (ctx, mut app) = on_screen(Screen::Settings, system, locale);
                 let tree = pass_of(&ctx, &mut app);
                 licences_texts(&app)
                     .iter()
@@ -6320,7 +7509,7 @@ fn the_licences_row_is_the_same_on_every_system() {
             "{locale:?} {shown:?}"
         );
         // The texts themselves: the same message for every system.
-        let texts: Vec<[String; 4]> = SYSTEMS
+        let texts: Vec<[String; 3]> = SYSTEMS
             .iter()
             .map(|&system| {
                 let mut app = app(system);
@@ -6340,7 +7529,7 @@ fn the_licences_row_is_the_same_on_every_system() {
 fn the_copyright_line_is_the_maintainers_and_follows_the_sentence() {
     for system in SYSTEMS {
         for locale in [Locale::En, Locale::Ko] {
-            let (ctx, mut app) = on_about(system, locale);
+            let (ctx, mut app) = on_screen(Screen::Settings, system, locale);
             let case = format!("{system:?} {locale:?}");
             let copyright = app.strings.label("about-copyright");
             assert_eq!(copyright, "Copyright © 2026 Netwalk Studio", "{case}");
@@ -6353,7 +7542,7 @@ fn the_copyright_line_is_the_maintainers_and_follows_the_sentence() {
             let line = bounds(nodes[0]);
             let above = bounds(showing(&tree, &note).expect("no licences sentence")).bottom();
             let gap = line.top() - above;
-            let rows = about_view::ROW.sum().y;
+            let rows = info_view::ROW.sum().y;
             assert!((gap - rows).abs() < 0.5, "{case}: gap {gap}, not {rows}");
             let between = tree.nodes.iter().filter(|node| {
                 let rect = bounds(node);
@@ -6378,45 +7567,59 @@ fn the_copyright_line_is_the_maintainers_and_follows_the_sentence() {
     }
 }
 
+/// The licence's identifier is painted on one line in the licence row,
+/// whole, in every language and the pseudo locale.
 #[test]
 fn the_licence_value_is_one_line_in_every_language_and_the_pseudo_locale() {
     for system in SYSTEMS {
         for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
-            let (ctx, mut app) = on_about(system, locale);
+            let (ctx, mut app) = on_screen(Screen::Settings, system, locale);
+            // A text paints only while it is inside the window.
+            wheel_until_shown_inside(&ctx, &mut app, LICENCE);
             let tree = pass_of(&ctx, &mut app);
-            let value = bounds(showing(&tree, LICENCE).expect("no value"));
-            let line = tokens::T4_REGULAR.line_height;
-            assert!(
-                (value.height() - line).abs() < 1.0,
-                "{system:?} {locale:?}: {value:?}"
-            );
+            let shape = painted_text(&tree, LICENCE);
+            let case = format!("{system:?} {locale:?}");
+            assert_eq!(shape.galley.rows.len(), 1, "{case}");
+            assert!(!shape.galley.elided, "{case}");
         }
     }
 }
 
+/// On 가림을 만든 이유 on every system, and on 만든이 on Linux, Tab reaches
+/// only the bar's buttons and, where the text is taller than its view,
+/// the screen's scrolling region: no control inside the text.
 #[test]
-fn tab_on_about_reaches_only_the_bars_buttons_on_linux() {
-    let (ctx, mut app) = on_about(System::Linux, Locale::En);
-    let mut reached = 0;
-    for _ in 0..12 {
-        let tree = frame(&ctx, key(Key::Tab), |ui| app.both(ui));
-        // With nothing focused, AccessKit reports the window itself.
-        let Some(node) = tree.focus.filter(|node| node.role() != Role::Window) else {
-            continue;
-        };
-        reached += 1;
-        assert_eq!(node.role(), Role::Button, "{:?}", node.label());
-        let rect = bounds(&node);
-        assert!(rect.bottom() <= tokens::size::TOPBAR, "{rect:?}");
+fn tab_on_the_story_and_on_linuxs_maker_reaches_only_the_bar_and_the_region() {
+    let cases = SYSTEMS
+        .map(|system| (Screen::Story, system))
+        .into_iter()
+        .chain([(Screen::Maker, System::Linux)]);
+    for (screen, system) in cases {
+        let (ctx, mut app) = on_screen(screen, system, Locale::En);
+        let mut reached = 0;
+        for _ in 0..12 {
+            let tree = frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+            // With nothing focused, AccessKit reports the window itself.
+            let Some(node) = tree.focus.filter(|node| node.role() != Role::Window) else {
+                continue;
+            };
+            reached += 1;
+            if node.role() == Role::ScrollView {
+                continue;
+            }
+            assert_eq!(node.role(), Role::Button, "{:?}", node.label());
+            let rect = bounds(&node);
+            assert!(rect.bottom() <= tokens::size::TOPBAR, "{rect:?}");
+        }
+        assert!(reached > 0, "{screen:?} {system:?}: Tab reached nothing");
+        assert_eq!(app.screen, screen);
     }
-    assert!(reached > 0, "Tab reached nothing");
-    assert_eq!(app.screen, Screen::About);
 }
 
 #[test]
-fn tab_on_about_reaches_only_the_bars_buttons_and_the_address_links() {
+fn tab_on_the_maker_screen_reaches_only_the_bars_buttons_and_the_address_links() {
     for system in LINKING {
-        let (ctx, mut app) = on_about(system, Locale::En);
+        let (ctx, mut app) = on_maker(system, Locale::En);
         let names = ADDRESS_ROWS.map(|(id, _, _)| app.strings.label(id));
         let mut links = Vec::new();
         for _ in 0..16 {
@@ -6436,25 +7639,26 @@ fn tab_on_about_reaches_only_the_bars_buttons_and_the_address_links() {
         for name in &names {
             assert!(links.contains(name), "{system:?}: Tab never reached {name}");
         }
-        assert_eq!(app.screen, Screen::About, "{system:?}");
+        assert_eq!(app.screen, Screen::Maker, "{system:?}");
     }
 }
 
-/// The systems on which About's addresses are links.
+/// The systems on which 만든이's addresses are links.
 const LINKING: [System; 2] = [System::Macos, System::Windows];
 
-/// About's two address rows: the message naming each, the address shown
+/// 만든이's three address rows: the message naming each, the address shown
 /// and what it asks to open.
-const ADDRESS_ROWS: [(&str, &str, Address); 2] = [
-    ("about-homepage", about_view::HOMEPAGE, Address::Homepage),
-    ("about-email", about_view::EMAIL, Address::Email),
+const ADDRESS_ROWS: [(&str, &str, Address); 3] = [
+    ("about-github", info_view::GITHUB, Address::Github),
+    ("about-homepage", info_view::HOMEPAGE, Address::Homepage),
+    ("about-email", info_view::EMAIL, Address::Email),
 ];
 
-/// An app on About on `system` with a recording opener, scrolled until
+/// An app on 만든이 on `system` with a recording opener, scrolled until
 /// the address row named by the message `id` lies inside the window; the
 /// recorder and the row's name.
 fn at_address_row(system: System, id: &str) -> (egui::Context, App, Asked, String) {
-    let (ctx, mut app) = on_about(system, Locale::En);
+    let (ctx, mut app) = on_maker(system, Locale::En);
     let asked = opener_on(&mut app);
     let name = app.strings.label(id);
     wheel_until_node_inside(&ctx, &mut app, Role::Link, &name);
@@ -6468,10 +7672,12 @@ fn link_of(ctx: &egui::Context, app: &mut App, name: &str) -> (NodeId, Rect) {
     (id, bounds(node))
 }
 
+/// The GitHub, homepage and e-mail rows are links on macOS and Windows and
+/// text on Linux; nothing else on 만든이 is a link.
 #[test]
-fn the_about_addresses_are_links_on_macos_and_windows_and_text_on_linux() {
+fn the_github_row_is_a_link_on_macos_and_windows_and_text_on_linux() {
     for system in SYSTEMS {
-        let (ctx, mut app) = on_about(system, Locale::En);
+        let (ctx, mut app) = on_maker(system, Locale::En);
         let tree = pass_of(&ctx, &mut app);
         for (id, shown, _) in ADDRESS_ROWS {
             let name = app.strings.label(id);
@@ -6492,10 +7698,11 @@ fn the_about_addresses_are_links_on_macos_and_windows_and_text_on_linux() {
                 assert_eq!(showing(&tree, shown).map(Node::role), Some(Role::Link));
             }
         }
-        let version = showing(&tree, env!("CARGO_PKG_VERSION")).expect("no version");
-        assert_eq!(version.role(), Role::Label, "{system:?}");
+        let name = app.strings.label("about-author-name");
+        let name = showing(&tree, &name).expect("no name");
+        assert_eq!(name.role(), Role::Label, "{system:?}");
         let links = tree.nodes.iter().filter(|node| node.role() == Role::Link);
-        let expected = if system == System::Linux { 0 } else { 2 };
+        let expected = if system == System::Linux { 0 } else { 3 };
         assert_eq!(links.count(), expected, "{system:?}");
     }
 }
@@ -6514,6 +7721,11 @@ fn a_click_asks_once(id: &str, address: Address) {
 }
 
 #[test]
+fn clicking_the_github_row_asks_for_github_once() {
+    a_click_asks_once("about-github", Address::Github);
+}
+
+#[test]
 fn clicking_the_homepage_row_asks_for_the_homepage_once() {
     a_click_asks_once("about-homepage", Address::Homepage);
 }
@@ -6527,7 +7739,7 @@ fn clicking_the_email_row_asks_for_the_email_once() {
 fn enter_and_space_on_a_focused_address_row_ask_once_each() {
     for system in LINKING {
         for (id, _, address) in ADDRESS_ROWS {
-            let (ctx, mut app) = on_about(system, Locale::En);
+            let (ctx, mut app) = on_maker(system, Locale::En);
             let asked = opener_on(&mut app);
             let name = app.strings.label(id);
             tab_to(&ctx, &mut app, &name);
@@ -6535,7 +7747,7 @@ fn enter_and_space_on_a_focused_address_row_ask_once_each() {
             assert_eq!(*asked.borrow(), [address], "{system:?} Enter");
             frame(&ctx, key(Key::Space), |ui| app.both(ui));
             assert_eq!(*asked.borrow(), [address; 2], "{system:?} Space");
-            assert_eq!(app.screen, Screen::About, "{system:?}");
+            assert_eq!(app.screen, Screen::Maker, "{system:?}");
         }
     }
 }
@@ -6543,56 +7755,65 @@ fn enter_and_space_on_a_focused_address_row_ask_once_each() {
 #[test]
 fn a_held_enter_on_an_address_row_asks_once() {
     for system in LINKING {
-        let (ctx, mut app) = on_about(system, Locale::En);
-        let asked = opener_on(&mut app);
-        let name = app.strings.label("about-homepage");
-        tab_to(&ctx, &mut app, &name);
-        frame(&ctx, pressed(Key::Enter, false), |ui| app.both(ui));
-        for _ in 0..3 {
-            frame(&ctx, pressed(Key::Enter, true), |ui| app.both(ui));
+        for (id, _, address) in ADDRESS_ROWS {
+            let (ctx, mut app) = on_maker(system, Locale::En);
+            let asked = opener_on(&mut app);
+            let name = app.strings.label(id);
+            tab_to(&ctx, &mut app, &name);
+            frame(&ctx, pressed(Key::Enter, false), |ui| app.both(ui));
+            for _ in 0..3 {
+                frame(&ctx, pressed(Key::Enter, true), |ui| app.both(ui));
+            }
+            assert_eq!(*asked.borrow(), [address], "{system:?} {id}");
         }
-        assert_eq!(*asked.borrow(), [Address::Homepage], "{system:?}");
     }
 }
 
 #[test]
 fn an_accessibility_click_on_an_address_row_asks_once() {
     for system in LINKING {
-        let (ctx, mut app) = on_about(system, Locale::En);
-        let asked = opener_on(&mut app);
-        let name = app.strings.label("about-email");
-        // No scrolling: an assistive client acts on a node out of view too.
-        let (target, _) = link_of(&ctx, &mut app, &name);
-        let request = egui::accesskit::ActionRequest {
-            action: egui::accesskit::Action::Click,
-            target_tree: egui::accesskit::TreeId::ROOT,
-            target_node: target,
-            data: None,
-        };
-        frame(&ctx, vec![Event::AccessKitActionRequest(request)], |ui| {
-            app.both(ui)
-        });
-        shown_twice(&ctx, |ui| app.both(ui));
-        assert_eq!(*asked.borrow(), [Address::Email], "{system:?}");
+        for (id, _, address) in ADDRESS_ROWS {
+            let (ctx, mut app) = on_maker(system, Locale::En);
+            let asked = opener_on(&mut app);
+            let name = app.strings.label(id);
+            // No scrolling: an assistive client acts on a node out of view too.
+            let (target, _) = link_of(&ctx, &mut app, &name);
+            let request = egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: target,
+                data: None,
+            };
+            frame(&ctx, vec![Event::AccessKitActionRequest(request)], |ui| {
+                app.both(ui)
+            });
+            shown_twice(&ctx, |ui| app.both(ui));
+            assert_eq!(*asked.borrow(), [address], "{system:?} {id}");
+        }
     }
 }
 
 #[test]
 fn a_double_click_on_an_address_row_asks_twice() {
     for system in LINKING {
-        let (ctx, mut app, asked, name) = at_address_row(system, "about-homepage");
-        let (_, rect) = link_of(&ctx, &mut app, &name);
-        // Two clicks well inside egui's double-click time.
-        click(&ctx, rect.center(), |ui| app.both(ui));
-        click(&ctx, rect.center(), |ui| app.both(ui));
-        assert_eq!(*asked.borrow(), [Address::Homepage; 2], "{system:?}");
+        for (id, _, address) in ADDRESS_ROWS {
+            let (ctx, mut app, asked, name) = at_address_row(system, id);
+            let (_, rect) = link_of(&ctx, &mut app, &name);
+            // Two clicks well inside egui's double-click time.
+            click(&ctx, rect.center(), |ui| app.both(ui));
+            click(&ctx, rect.center(), |ui| app.both(ui));
+            assert_eq!(*asked.borrow(), [address; 2], "{system:?} {id}");
+        }
     }
 }
 
 #[test]
 fn a_secondary_click_on_an_address_row_asks_nothing() {
-    for system in LINKING {
-        let (ctx, mut app, asked, name) = at_address_row(system, "about-email");
+    for (system, (id, _, _)) in LINKING
+        .into_iter()
+        .flat_map(|system| ADDRESS_ROWS.map(|row| (system, row)))
+    {
+        let (ctx, mut app, asked, name) = at_address_row(system, id);
         let (_, rect) = link_of(&ctx, &mut app, &name);
         let at = rect.center();
         let button = |pressed| Event::PointerButton {
@@ -6619,7 +7840,12 @@ fn passes_without_input_ask_nothing() {
         let mut app = app(system);
         let asked = opener_on(&mut app);
         shown_twice(&ctx, |ui| app.both(ui));
-        for screen in [Screen::Settings, Screen::About] {
+        for screen in [
+            Screen::Settings,
+            Screen::Story,
+            Screen::Maker,
+            Screen::Version,
+        ] {
             app.set_screen(&ctx, screen);
             shown_twice(&ctx, |ui| app.both(ui));
         }
@@ -6629,10 +7855,19 @@ fn passes_without_input_ask_nothing() {
 
 #[test]
 fn nothing_is_opened_under_a_dialog() {
+    for (id, _, _) in ADDRESS_ROWS {
+        nothing_is_opened_under_a_dialog_from(id);
+    }
+}
+
+/// A click on, and Enter on, the address row named by the message `id`,
+/// in the pass the refused Quit's dialog opens and while it is open, ask
+/// nothing.
+fn nothing_is_opened_under_a_dialog_from(id: &str) {
     let mut run = reading();
-    run.app.set_screen(&run.ctx, Screen::About);
+    run.app.set_screen(&run.ctx, Screen::Maker);
     let asked = opener_on(&mut run.app);
-    let name = run.app.strings.label("about-homepage");
+    let name = run.app.strings.label(id);
     wheel_until_node_inside(&run.ctx, &mut run.app, Role::Link, &name);
     let (_, rect) = link_of(&run.ctx, &mut run.app, &name);
     let at = rect.center();
@@ -6671,8 +7906,8 @@ fn nothing_is_opened_under_a_dialog() {
     assert_eq!(*asked.borrow(), Vec::<Address>::new(), "Enter");
 }
 
-/// Clicks, on Main, Settings and About on `system`, every node whose name,
-/// value or description is one of the two addresses, and on About each
+/// Clicks, on Main, Settings and 만든이 on `system`, every node whose name,
+/// value or description is one of the three addresses, and on 만든이 each
 /// address link by its role and name; how many clicks were made, the
 /// addresses egui was asked to open, and what the opener was asked for on
 /// each screen.
@@ -6680,8 +7915,8 @@ fn click_every_address(system: System) -> (usize, Vec<String>, Vec<(Screen, Addr
     let mut clicks = 0;
     let mut urls = Vec::new();
     let mut asked = Vec::new();
-    for screen in [Screen::Main, Screen::Settings, Screen::About] {
-        let (ctx, mut app) = on_about(system, Locale::En);
+    for screen in [Screen::Main, Screen::Settings, Screen::Maker] {
+        let (ctx, mut app) = on_maker(system, Locale::En);
         let recorder = opener_on(&mut app);
         app.set_screen(&ctx, screen);
         let tree = pass_of(&ctx, &mut app);
@@ -6691,7 +7926,7 @@ fn click_every_address(system: System) -> (usize, Vec<String>, Vec<(Screen, Addr
             .filter(|node| ADDRESS_ROWS.iter().any(|(_, text, _)| shows(node, text)))
             .map(|node| bounds(node).center())
             .collect();
-        if screen == Screen::About && system != System::Linux {
+        if screen == Screen::Maker && system != System::Linux {
             centres.clear();
             for (id, _, _) in ADDRESS_ROWS {
                 let name = app.strings.label(id);
@@ -6718,46 +7953,61 @@ fn no_screen_emits_an_open_url() {
             Vec::new()
         } else {
             vec![
-                (Screen::About, Address::Homepage),
-                (Screen::About, Address::Email),
+                (Screen::Maker, Address::Github),
+                (Screen::Maker, Address::Homepage),
+                (Screen::Maker, Address::Email),
             ]
         };
         assert_eq!(asked, expected, "{system:?}");
     }
 }
 
+/// A window short enough that 만든이's address rows start below its view:
+/// shorter than the product allows, so the tests drawn at this height are
+/// mechanism tests of the scroll, not of a size a user can have.
+const MAKER_SHORT: f32 = 220.0;
+
+/// A mechanism test in a window shorter than the product allows
+/// ([`MAKER_SHORT`]): the e-mail row starts below the view; Tab reaches
+/// each address row and it is wholly in view after it.
 #[test]
 fn tab_reaches_the_address_rows_and_brings_them_into_view() {
-    let inside =
-        |rect: Rect| rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT;
+    let inside = |rect: Rect| rect.top() >= tokens::size::TOPBAR && rect.bottom() <= MAKER_SHORT;
+    let pass = |ctx: &egui::Context, app: &mut App, events: Vec<Event>| {
+        frame_high(ctx, (MAKER_SHORT, true), events, |ui| app.both(ui))
+    };
     for system in LINKING {
-        // In the pseudo locale the story pushes the rows below the window.
-        let (ctx, mut app) = on_about(system, Locale::Pseudo);
+        let (ctx, mut app) = on_maker(system, Locale::Pseudo);
+        let email = app.strings.label("about-email");
+        let tree = pass(&ctx, &mut app, Vec::new());
+        let before = bounds_of(&tree, Role::Link, &email);
+        assert!(!inside(before), "{system:?}: in view already: {before:?}");
         for (id, _, _) in ADDRESS_ROWS {
             let name = app.strings.label(id);
-            if id == "about-homepage" {
-                let (_, rect) = link_of(&ctx, &mut app, &name);
-                assert!(
-                    !inside(rect),
-                    "{system:?}: in view already, this proves nothing"
-                );
+            let mut reached = false;
+            for _ in 0..8 {
+                let tree = pass(&ctx, &mut app, key(Key::Tab));
+                if focus_of(&tree).as_deref() == Some(name.as_str()) {
+                    reached = true;
+                    break;
+                }
             }
-            tab_to(&ctx, &mut app, &name);
-            let (_, rect) = link_of(&ctx, &mut app, &name);
+            assert!(reached, "{system:?}: Tab never reached {name}");
+            let rect = bounds_of(&pass(&ctx, &mut app, Vec::new()), Role::Link, &name);
             assert!(inside(rect), "{system:?} {name}: {rect:?}");
         }
-        assert_eq!(app.screen, Screen::About, "{system:?}");
+        assert_eq!(app.screen, Screen::Maker, "{system:?}");
     }
 }
 
 #[test]
 fn escape_on_a_focused_address_row_drops_the_focus_first() {
     for system in LINKING {
-        let (ctx, mut app) = on_about(system, Locale::En);
+        let (ctx, mut app) = on_maker(system, Locale::En);
         let name = app.strings.label("about-email");
         tab_to(&ctx, &mut app, &name);
         escape(&ctx, &mut app);
-        assert_eq!(app.screen, Screen::About, "{system:?}");
+        assert_eq!(app.screen, Screen::Maker, "{system:?}");
         assert_eq!(ctx.memory(|memory| memory.focused()), None, "{system:?}");
         escape(&ctx, &mut app);
         assert_eq!(app.screen, Screen::Settings, "{system:?}");
@@ -6767,7 +8017,7 @@ fn escape_on_a_focused_address_row_drops_the_focus_first() {
 #[test]
 fn the_address_rows_fit_in_the_pseudo_locale() {
     for system in LINKING {
-        let (ctx, mut app) = on_about(system, Locale::Pseudo);
+        let (ctx, mut app) = on_maker(system, Locale::Pseudo);
         for (id, _, _) in ADDRESS_ROWS {
             let name = app.strings.label(id);
             wheel_until_node_inside(&ctx, &mut app, Role::Link, &name);
@@ -6802,9 +8052,16 @@ fn painted(tree: &Tree, text: &str) -> Vec<(Rect, bool)> {
 /// names press on the address from the left.
 #[test]
 fn at_the_narrowest_width_the_address_and_glyph_are_whole() {
-    let width = tokens::size::WINDOW_WIDTH;
-    for system in LINKING {
-        let (ctx, mut app) = on_about(system, Locale::Pseudo);
+    use crate::window::icons::{self, Icon};
+    let cases = LINKING
+        .into_iter()
+        .flat_map(|system| [(system, egui::Theme::Light), (system, egui::Theme::Dark)]);
+    for (system, theme) in cases {
+        let (ctx, mut app) = on_maker(system, Locale::Pseudo);
+        ctx.set_theme(theme);
+        let colour = tokens::palette(theme).fg_neutral.color32();
+        // Opaque, as the icon's round ends need.
+        assert_eq!(colour.a(), 255, "{theme:?}");
         for (id, shown, _) in ADDRESS_ROWS {
             let name = app.strings.label(id);
             wheel_until_node_inside(&ctx, &mut app, Role::Link, &name);
@@ -6815,23 +8072,19 @@ fn at_the_narrowest_width_the_address_and_glyph_are_whole() {
                 panic!("{system:?}: {shown} is not painted once");
             };
             assert!(!cut, "{system:?}: {shown} cut");
-            // The glyph's box lies between the address and the row's end.
-            let glyph =
-                Rect::from_x_y_ranges(address.right()..=width - tokens::space::X4, row.y_range());
-            assert!(glyph.width() >= 12.0, "{system:?}: no room for the glyph");
-            let strokes = tree
-                .shapes
-                .iter()
-                .map(|clipped| &clipped.shape)
-                .filter(|shape| {
-                    matches!(
-                        shape,
-                        egui::Shape::Path(_) | egui::Shape::LineSegment { .. }
-                    )
-                })
-                .filter(|shape| glyph.contains_rect(shape.visual_bounding_rect()))
-                .count();
-            assert_eq!(strokes, 3, "{system:?}: the glyph's strokes");
+            // Between the address and the row's end padding: the gap the
+            // row keeps before the glyph, then the glyph's 18-pt box. The
+            // address's painted rect is its ink, which may reach a fraction
+            // of a point past its advance, hence the half point of slack
+            // the window's other painted-rect checks allow.
+            let room = row.right() - tokens::space::X4 - address.right();
+            let wanted = 18.0 + tokens::space::X1 - 0.5;
+            assert!(room >= wanted, "{system:?}: {room} for the gap and glyph");
+            let centre = egui::pos2(row.right() - tokens::space::X4 - 9.0, row.center().y);
+            assert!(
+                icons::is_painted(&tree, Icon::ExternalLink, centre, 18.0, colour),
+                "{system:?} {theme:?}: the glyph"
+            );
             for (rect, _) in painted(&tree, &name) {
                 assert!(
                     rect.right() <= address.left(),
@@ -6842,20 +8095,29 @@ fn at_the_narrowest_width_the_address_and_glyph_are_whole() {
     }
 }
 
-/// About scrolls to its last line, the copyright line, in every
-/// language; in the pseudo-locale the text is taller than the window, so
-/// the scrolling is proved there.
+/// Each information screen fits the window's one width and scrolls to its
+/// last line (the story's last paragraph, the e-mail row, the version) in
+/// every language; in the pseudo locale the story is taller than the
+/// window, so the scrolling is proved there.
 #[test]
-fn about_scrolls_in_the_pseudo_locale() {
-    for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
-        let (ctx, mut app) = on_about(System::Windows, locale);
-        let last = app.strings.label("about-copyright");
+fn each_info_screen_fits_and_scrolls_to_its_last_line() {
+    for (screen, locale) in INFO_SCREENS
+        .into_iter()
+        .flat_map(|screen| [Locale::En, Locale::Ko, Locale::Pseudo].map(|locale| (screen, locale)))
+    {
+        let (ctx, mut app) = on_screen(screen, System::Windows, locale);
+        let last = match screen {
+            Screen::Story => app.strings.label("about-readme-3"),
+            Screen::Maker => info_view::EMAIL.to_owned(),
+            Screen::Licences => app.strings.label("licences-rust-libraries-licence"),
+            _ => env!("CARGO_PKG_VERSION").to_owned(),
+        };
         let inside = |tree: &Tree| {
-            let rect = bounds(showing(tree, &last).expect("no copyright line"));
+            let rect = bounds(showing(tree, &last).expect("no last line"));
             rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT
         };
         let mut tree = pass_of(&ctx, &mut app);
-        if locale == Locale::Pseudo {
+        if screen == Screen::Story && locale == Locale::Pseudo {
             assert!(!inside(&tree), "the text fits: this test proves nothing");
         }
         let width = tokens::size::WINDOW_WIDTH;
@@ -6870,18 +8132,17 @@ fn about_scrolls_in_the_pseudo_locale() {
             frame(&ctx, wheel(-120.0), |ui| app.both(ui));
             tree = pass_of(&ctx, &mut app);
         }
-        assert!(inside(&tree), "{locale:?}: the last line cannot be reached");
-        let bottom = |tree: &Tree| bounds(showing(tree, &last).expect("no line")).bottom();
-        let lowest = tree
-            .nodes
-            .iter()
-            .filter(|node| node.role() == Role::Label)
-            .map(|node| bounds(node).bottom())
-            .fold(f32::MIN, f32::max);
         assert!(
-            bottom(&tree) >= lowest - 0.5,
-            "{locale:?}: not the last line"
+            inside(&tree),
+            "{screen:?} {locale:?}: the last line cannot be reached"
         );
+        // Nothing starts below the last line (its row's name beside it may
+        // reach a little lower).
+        let bottom = bounds(showing(&tree, &last).expect("no line")).bottom();
+        let below = tree.nodes.iter().any(|node| {
+            matches!(node.role(), Role::Label | Role::Link) && bounds(node).top() >= bottom - 0.5
+        });
+        assert!(!below, "{screen:?} {locale:?}: not the last line");
     }
 }
 
@@ -6891,8 +8152,8 @@ fn the_warning_strip_stays_above_the_scrolling_text() {
     let (_, facts) = bare_facts().into_iter().next().expect("a row");
     let view = window_view(&facts);
     let warning = strings.text(view.bare_output_warning().expect("a warning"));
-    let header = strings.label("about-story");
-    let version = env!("CARGO_PKG_VERSION");
+    let header = strings.label("about-readme-1");
+    let lower = strings.label("about-readme-3");
     let ctx = themed();
     let mut paint = |ui: &mut Ui| {
         let user = UserSettings::default();
@@ -6901,9 +8162,9 @@ fn the_warning_strip_stays_above_the_scrolling_text() {
             ui,
             System::Macos,
             strings,
-            Screen::About,
+            Screen::Story,
             &facts,
-            (&user, None),
+            (&user, None, true, Covering::On),
             None,
         );
     };
@@ -6917,7 +8178,7 @@ fn the_warning_strip_stays_above_the_scrolling_text() {
     let after = frame(&ctx, Vec::new(), &mut paint);
     let moved = bounds(showing(&after, &warning).expect("no warning"));
     assert_eq!(moved, strip, "the strip scrolled");
-    let probe = |tree: &Tree| bounds(showing(tree, version).expect("no version")).top();
+    let probe = |tree: &Tree| bounds(showing(tree, &lower).expect("no paragraph")).top();
     assert!(probe(&after) < probe(&before), "nothing scrolled");
 }
 
@@ -7008,6 +8269,7 @@ fn scripted_with(
         clock: Arc::clone(&clock),
         keep_unknown: false,
         reopens,
+        built: Arc::default(),
     };
     let source = Box::new(Scripted {
         steps: script,
@@ -7426,7 +8688,8 @@ fn the_running_camera_row_has_no_button() {
             System::Macos,
             &strings,
             &shown,
-            (&user, &mut pictures, false),
+            ((&user, Covering::On), (&mut pictures, &OwnRow::default())),
+            (false, false, true),
         );
     });
     let strip = strings.label("state-strip-cannot-open-camera");
@@ -8118,6 +9381,40 @@ fn settings_listed(ctx: &egui::Context, app: &mut App) -> Tree {
 
 const TWO: [(&str, &str); 2] = [("a", "Desk"), ("b", "Room")];
 
+/// The camera select's node in `tree`: the combo box labelled by the
+/// heading 카메라.
+fn camera_combo<'t>(tree: &'t Tree, app: &App) -> Option<&'t egui::accesskit::Node> {
+    let title = app.strings.label("settings-camera");
+    let heading = tree
+        .nodes
+        .iter()
+        .position(|node| node.role() == Role::Label && node.value() == Some(title.as_str()))
+        .map(|at| tree.ids[at])?;
+    tree.nodes
+        .iter()
+        .find(|node| node.role() == Role::ComboBox && node.labelled_by().contains(&heading))
+}
+
+/// The camera select's list opened by a click on its field; the centre of
+/// the option `name` in it.
+fn camera_option_at(ctx: &egui::Context, app: &mut App, name: &str) -> Pos2 {
+    let tree = frame(ctx, Vec::new(), |ui| app.both(ui));
+    let field = bounds(camera_combo(&tree, app).expect("no camera select"));
+    click(ctx, field.center(), |ui| app.both(ui));
+    let tree = frame(ctx, Vec::new(), |ui| app.both(ui));
+    let node = tree
+        .nodes
+        .iter()
+        .find(|node| node.role() == Role::ListBoxOption && node.label() == Some(name))
+        .unwrap_or_else(|| panic!("no option {name}"));
+    bounds(node).center()
+}
+
+/// Whether the camera select's list is open.
+fn camera_list_open(ctx: &egui::Context) -> bool {
+    select::is_open(ctx, settings_view::camera_group())
+}
+
 #[test]
 fn choosing_a_camera_tells_the_keeper_and_saves() {
     let scratch = Scratch::new("camera");
@@ -8127,7 +9424,7 @@ fn choosing_a_camera_tells_the_keeper_and_saves() {
     let (mut app, seen) = cams_app(twins, CameraChoice::Automatic, Some(scratch.file()));
     let ctx = themed();
     settings_listed(&ctx, &mut app);
-    let at = item_at(&ctx, &mut app, "Cam (2)");
+    let at = camera_option_at(&ctx, &mut app, "Cam (2)");
     click(&ctx, at, |ui| app.both(ui));
     assert_eq!(app.saved.camera, chosen_camera("b", "Cam"));
     logic_at(&ctx, &mut app, Some(true), Instant::now() + SAVE_AFTER);
@@ -8157,7 +9454,7 @@ fn choosing_the_default_removes_the_key() {
     let default = app
         .strings
         .with_camera_name("settings-camera-default-named", "Desk");
-    let at = item_at(&ctx, &mut app, &default);
+    let at = camera_option_at(&ctx, &mut app, &default);
     click(&ctx, at, |ui| app.both(ui));
     assert_eq!(app.saved.camera, CameraChoice::Automatic);
     logic_at(&ctx, &mut app, Some(true), Instant::now() + SAVE_AFTER);
@@ -8275,7 +9572,7 @@ fn a_stored_background_picture_survives_a_save_of_another_setting() {
     use crate::settings::Swatch;
     let scratch = Scratch::new("background-picture-kept");
     let stored = UserSettings {
-        background_picture: BackgroundPicture::Sky,
+        background_picture: BackgroundPicture::NightAmber,
         ..UserSettings::default()
     };
     crate::settings::save(&scratch.file(), &stored, &CameraChoice::Automatic).expect("saved");
@@ -8314,7 +9611,7 @@ fn a_stored_background_picture_survives_a_save_of_another_setting() {
     assert!(
         text.replace("\r\n", "\n")
             .lines()
-            .any(|line| line == "background-picture = \"sky\""),
+            .any(|line| line == "background-picture = \"night-amber\""),
         "{text}"
     );
 }
@@ -8512,6 +9809,7 @@ fn reading_on_settings(started_on: CameraChoice) -> Reading {
         clock: Arc::clone(&clock),
         keep_unknown: false,
         reopens: None,
+        built: Arc::default(),
     }));
     let timing = Timing {
         pass_lease: RIG_LEASE,
@@ -8582,7 +9880,7 @@ fn note_shown(run: &mut Reading) -> bool {
 fn the_note_shows_only_while_a_running_loop_stands_on_another_choice() {
     let mut run = reading_on_settings(CameraChoice::Automatic);
     assert!(!note_shown(&mut run), "nothing was changed");
-    let at = item_at(&run.ctx, &mut run.app, "Room");
+    let at = camera_option_at(&run.ctx, &mut run.app, "Room");
     click(&run.ctx, at, |ui| run.app.both(ui));
     assert!(
         run.app
@@ -8605,17 +9903,17 @@ fn the_note_shows_after_a_chosen_camera_is_changed_back_to_the_default_while_a_r
         .app
         .strings
         .with_camera_name("settings-camera-default-named", "Desk");
-    let at = item_at(&run.ctx, &mut run.app, &default);
+    let at = camera_option_at(&run.ctx, &mut run.app, &default);
     click(&run.ctx, at, |ui| run.app.both(ui));
     assert_eq!(run.app.saved.camera, CameraChoice::Automatic);
     assert!(note_shown(&mut run));
 }
 
 /// The chosen camera's row on the main screen: its 카메라 선택 opens
-/// Settings with the camera group focused, by click and by Enter; not
-/// under a dialog.
+/// Settings with the camera select's field focused, in view and its list
+/// closed, by click and by Enter; not under a dialog.
 #[test]
-fn choose_camera_opens_settings_with_the_camera_group_focused() {
+fn choose_camera_opens_settings_with_the_camera_select_focused() {
     let label = |app: &App| app.strings.label("state-action-choose-camera");
     let group = |app: &App| app.strings.label("settings-camera");
     let stored = chosen_camera("z", "Gone");
@@ -8637,8 +9935,19 @@ fn choose_camera_opens_settings_with_the_camera_group_focused() {
     assert!(listed.is_some());
     pass_of(&ctx, &mut app);
     let tree = pass_of(&ctx, &mut app);
-    let focus = tree.focus.as_ref().and_then(|node| node.label());
-    assert_eq!(focus, Some(group(&app).as_str()));
+    let focus = tree.focus.as_ref().expect("nothing has the focus");
+    assert_eq!(focus.role(), Role::ComboBox);
+    // The name is read through the node that labels the field.
+    let by = focus.labelled_by().first().and_then(|id| tree.node(*id));
+    let name = by.and_then(|node| node.label().or(node.value()));
+    assert_eq!(name, Some(group(&app).as_str()));
+    let field = bounds(focus);
+    let shown = Rect::from_min_max(
+        pos2(0.0, tokens::size::TOPBAR),
+        pos2(tokens::size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT),
+    );
+    assert!(shown.contains_rect(field), "not in view: {field:?}");
+    assert!(!camera_list_open(&ctx), "the list opened");
     // Enter on the focused button.
     let (mut app, _) = cams_app(TWO.to_vec(), stored.clone(), None);
     let ctx = themed();
@@ -8652,6 +9961,58 @@ fn choose_camera_opens_settings_with_the_camera_group_focused() {
     tab_to(&ctx, &mut app, &name);
     frame(&ctx, key(Key::Enter), |ui| app.both(ui));
     assert_eq!(app.screen, Screen::Settings);
+}
+
+/// 카메라 선택 asked for the camera select's focus, but the listing shows
+/// no group (one camera, the default stored): the wish ends at that pass,
+/// and a later listing that shows the group does not move the focus.
+#[test]
+fn the_camera_focus_wish_ends_when_a_listing_shows_no_group() {
+    let (mut app, _) = cams_app(vec![("a", "Desk")], CameraChoice::Automatic, None);
+    let ctx = themed();
+    // No start is asked for (no full pass of the main screen): a failed
+    // start would ask a listing of its own, which could land after the
+    // list planted below and replace it. Entering Settings asks the only
+    // one, and the keeper lists on no timer.
+    app.open_camera_group(&ctx);
+    pass_of(&ctx, &mut app);
+    let listed = app
+        .keeper
+        .wait_for_view(|view| view.cameras_listed == 1, 100);
+    assert!(listed.is_some(), "no listing was made");
+    let tree = pass_of(&ctx, &mut app);
+    assert!(camera_combo(&tree, &app).is_none(), "the group is shown");
+    assert!(!app.focus_camera_group, "the wish is still pending");
+    // A later listing shows the group: planted, as the window reads it,
+    // since this source lists one camera only.
+    let two = crate::keeper::camera_list(crate::keeper::Listing {
+        entries: TWO
+            .iter()
+            .map(|(id, name)| garim_capture::Device {
+                id: garim_capture::DeviceId((*id).to_owned()),
+                name: (*name).to_owned(),
+            })
+            .collect(),
+        default: None,
+    });
+    app.cameras.list = Some(Arc::new(two));
+    pass_of(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(
+        app.keeper.view().cameras_listed,
+        1,
+        "another listing landed"
+    );
+    assert!(
+        camera_combo(&tree, &app).is_some(),
+        "the group is not shown"
+    );
+    let focused = ctx.memory(|memory| memory.focused());
+    assert_ne!(
+        focused,
+        Some(settings_view::camera_group()),
+        "the focus moved"
+    );
 }
 
 /// A click at `at` whose release comes in the first pass after `open`
@@ -8701,11 +10062,254 @@ fn choose_camera_on_the_strip_under_the_refusal_dialog_opens_nothing() {
 }
 
 #[test]
+fn a_camera_picked_under_either_dialog_is_not_applied() {
+    let refusal = |app: &mut App| {
+        app.refusal = Some(Refusal {
+            text: String::new(),
+            focus_pending: false,
+        });
+    };
+    let confirm = |app: &mut App| {
+        app.confirm = Some(Confirm {
+            focus_pending: false,
+            shown_at: None,
+        });
+    };
+    let dialogs: [fn(&mut App); 2] = [refusal, confirm];
+    for (at_dialog, open) in dialogs.into_iter().enumerate() {
+        let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+        let ctx = themed();
+        settings_listed(&ctx, &mut app);
+        let at = camera_option_at(&ctx, &mut app, "Room");
+        click_as_a_dialog_opens(&ctx, &mut app, at, open);
+        pass_of(&ctx, &mut app);
+        assert_eq!(
+            app.saved.camera,
+            CameraChoice::Automatic,
+            "dialog {at_dialog}"
+        );
+        assert!(
+            !camera_list_open(&ctx),
+            "dialog {at_dialog}: the list is open"
+        );
+    }
+}
+
+/// Escape closes the open camera list and stays on Settings; the select
+/// keeps the focus, so the next Escape drops it (egui's rule) and the one
+/// after goes back.
+#[test]
+fn escape_with_the_camera_list_open_stays_on_settings() {
+    let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    let ctx = themed();
+    settings_listed(&ctx, &mut app);
+    camera_option_at(&ctx, &mut app, "Room");
+    assert!(camera_list_open(&ctx));
+    frame(&ctx, key(Key::Escape), |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    assert!(!camera_list_open(&ctx));
+    assert_eq!(app.saved.camera, CameraChoice::Automatic);
+    frame(&ctx, key(Key::Escape), |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert_eq!(
+        app.screen,
+        Screen::Settings,
+        "the Escape that drops the focus went back"
+    );
+    frame(&ctx, key(Key::Escape), |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Main, "the last Escape did not go back");
+}
+
+/// An app on Settings storing 영상을 끄기, its camera list open; the
+/// centre of the first choice row under the list that is not chosen and
+/// does not ask first, and the stored settings.
+fn camera_list_open_over_a_row(ctx: &egui::Context) -> (App, Pos2, UserSettings) {
+    let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    let user = UserSettings {
+        face_lost: FaceLost::Cover,
+        ..UserSettings::default()
+    };
+    app.saved = Saved::new(user, CameraChoice::Automatic, None);
+    settings_listed(ctx, &mut app);
+    camera_option_at(ctx, &mut app, "Room");
+    let tree = pass_of(ctx, &mut app);
+    let list = bounds(tree.of_role(Role::ListBox).expect("no list"));
+    let row = choice_row_in(&tree, &app, list).expect("no other choice row under the list");
+    (app, row, user)
+}
+
+/// The centre of the first choice row of `tree` inside `area` that is not
+/// chosen and does not ask first.
+fn choice_row_in(tree: &Tree, app: &App, area: Rect) -> Option<Pos2> {
+    let asks = app.strings.label("settings-face-lost-as-is");
+    tree.nodes
+        .iter()
+        .filter(|node| node.role() == Role::RadioButton)
+        .filter(|node| node.toggled() == Some(egui::accesskit::Toggled::False))
+        .filter(|node| node.label() != Some(asks.as_str()))
+        .map(|node| bounds(node).center())
+        .find(|centre| area.contains(*centre))
+}
+
+/// The same with the list opened by an accessibility Click on the field.
+#[test]
+fn escape_with_the_camera_list_opened_by_accessibility_stays_on_settings() {
+    let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    let ctx = themed();
+    settings_listed(&ctx, &mut app);
+    let request = egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: settings_view::camera_group().accesskit_id(),
+        data: None,
+    };
+    frame(&ctx, vec![Event::AccessKitActionRequest(request)], |ui| {
+        app.both(ui)
+    });
+    pass_of(&ctx, &mut app);
+    assert!(camera_list_open(&ctx), "the list did not open");
+    frame(&ctx, key(Key::Escape), |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    assert!(!camera_list_open(&ctx));
+}
+
+/// A new listing that lands under the open camera list closes it, and the
+/// click that follows where it stood, on another setting's row, chooses
+/// nothing.
+#[test]
+fn a_new_listing_under_an_open_camera_list_closes_it_and_chooses_nothing() {
+    let ctx = themed();
+    let (mut app, at, user) = camera_list_open_over_a_row(&ctx);
+    // The same cameras the other way round: the rows' places change.
+    let reversed = crate::keeper::camera_list(crate::keeper::Listing {
+        entries: TWO
+            .iter()
+            .rev()
+            .map(|(id, name)| garim_capture::Device {
+                id: garim_capture::DeviceId((*id).to_owned()),
+                name: (*name).to_owned(),
+            })
+            .collect(),
+        default: None,
+    });
+    app.cameras.list = Some(Arc::new(reversed));
+    pass_of(&ctx, &mut app);
+    assert!(!camera_list_open(&ctx), "the list stayed open");
+    click(&ctx, at, |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.saved.camera, CameraChoice::Automatic);
+    assert_eq!(app.saved.user, user, "another setting changed");
+    assert!(app.confirm.is_none(), "a dialog opened");
+}
+
+/// The control: the list closed by Escape, the same click at once is taken.
+#[test]
+fn a_click_where_the_camera_list_stood_after_escape_is_taken_in_the_app() {
+    let ctx = themed();
+    let (mut app, at, user) = camera_list_open_over_a_row(&ctx);
+    frame(&ctx, key(Key::Escape), |ui| app.both(ui));
+    assert!(!camera_list_open(&ctx), "Escape left the list open");
+    click(&ctx, at, |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert_ne!(app.saved.user, user, "the click was not taken");
+    assert!(app.confirm.is_none(), "a dialog opened");
+}
+
+/// Opening the language's list closes the camera's, which chose nothing.
+#[test]
+fn opening_the_language_list_closes_the_camera_list() {
+    let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    // 영상을 끄기 stored: the default's row, under the camera list, is
+    // another choice.
+    let user = UserSettings {
+        face_lost: FaceLost::Cover,
+        ..UserSettings::default()
+    };
+    app.saved = Saved::new(user, CameraChoice::Automatic, None);
+    let ctx = themed();
+    settings_listed(&ctx, &mut app);
+    camera_option_at(&ctx, &mut app, "Room");
+    assert!(camera_list_open(&ctx));
+    let tree = pass_of(&ctx, &mut app);
+    let camera_list = bounds(tree.of_role(Role::ListBox).expect("no camera list"));
+    let language = settings_view::language_select();
+    let request = egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: language.accesskit_id(),
+        data: None,
+    };
+    frame(&ctx, vec![Event::AccessKitActionRequest(request)], |ui| {
+        app.both(ui)
+    });
+    for _ in 0..4 {
+        if select::is_open(&ctx, language) {
+            break;
+        }
+        pass_of(&ctx, &mut app);
+    }
+    assert!(select::is_open(&ctx, language), "the language list is shut");
+    assert!(!camera_list_open(&ctx), "the camera list is still open");
+    assert_eq!(app.saved.camera, CameraChoice::Automatic);
+    // A close by the other list leaves no guard: with the language list
+    // closed by Escape, a click at once where the camera list stood, on
+    // another row, is taken.
+    frame(&ctx, key(Key::Escape), |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert!(
+        !select::is_open(&ctx, language),
+        "Escape left the list open"
+    );
+    // The language list's opening scrolled the page; the wheel, below the
+    // camera list's old place, scrolls it back. Its passes stay well within
+    // a guard's half second (thirty passes of the harness's clock).
+    let below = pos2(
+        tokens::size::WINDOW_WIDTH / 2.0,
+        tokens::WINDOW_HEIGHT - 60.0,
+    );
+    assert!(!camera_list.contains(below), "{camera_list:?}");
+    let wheel = vec![
+        Event::PointerMoved(below),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 4000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ];
+    frame(&ctx, wheel, |ui| app.both(ui));
+    let mut tree = pass_of(&ctx, &mut app);
+    for _ in 0..12 {
+        if choice_row_in(&tree, &app, camera_list).is_some() {
+            break;
+        }
+        tree = pass_of(&ctx, &mut app);
+    }
+    let before = app.saved.user;
+    let at = choice_row_in(&tree, &app, camera_list).unwrap_or_else(|| {
+        let rows: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|node| node.role() == Role::RadioButton)
+            .map(|node| (node.label(), node.toggled(), bounds(node).center()))
+            .collect();
+        panic!("no other row in {camera_list:?}: {rows:?}")
+    });
+    click(&ctx, at, |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    assert_ne!(app.saved.user, before, "the click was not taken");
+}
+
+#[test]
 fn a_camera_picked_under_the_confirm_dialog_is_not_applied() {
     let (mut app, seen) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
     let ctx = themed();
     settings_listed(&ctx, &mut app);
-    let at = item_at(&ctx, &mut app, "Room");
+    let at = camera_option_at(&ctx, &mut app, "Room");
     click_as_a_dialog_opens(&ctx, &mut app, at, |app| {
         app.confirm = Some(Confirm {
             focus_pending: false,
@@ -8824,7 +10428,7 @@ fn a_click_maps_over_the_items_drawn_in_that_pass_when_a_new_list_lands() {
         default: None,
     });
     app.cameras.list = Some(Arc::new(reversed));
-    let at = item_at(&ctx, &mut app, "Room");
+    let at = camera_option_at(&ctx, &mut app, "Room");
     click(&ctx, at, |ui| app.both(ui));
     assert_eq!(app.saved.camera, chosen_camera("b", "Room"));
 }
@@ -8870,6 +10474,7 @@ fn no_log_line_formats_a_camera_name_or_id_in_the_window() {
         include_str!("../pass.rs"),
         include_str!("../main_view.rs"),
         include_str!("../settings_view.rs"),
+        include_str!("../select.rs"),
         include_str!("../../settings.rs"),
         include_str!("../../view_model.rs"),
     ];
@@ -9594,6 +11199,7 @@ fn closing_a_notice_strip_does_not_close_the_guide() {
             clock: Arc::clone(&clock),
             keep_unknown: false,
             reopens: None,
+            built: Arc::default(),
         },
         Arc::clone(&owner),
     ));
@@ -11539,6 +13145,40 @@ fn the_seam_reads_the_driver_in_one_snapshot() {
     }
 }
 
+/// The seam over the driver hands out the driver's own ticket for a
+/// fresh read, and its facts carry the set-up's rest, the ticket served
+/// and how the last read ended, from the same snapshot.
+#[test]
+fn the_seam_carries_the_drivers_rest_and_its_served_read() {
+    let (handle, control) = fake_driver_setup();
+    let seam = DriverSetupSeam::of(handle);
+    let before = (seam.facts)();
+    assert!(!before.requests_at_rest);
+    assert_eq!(before.last_read, garim_vcam::LastRead::NothingRead);
+    let ticket = (seam.refresh)().expect("the driver's ticket");
+    assert_eq!(control.refreshes(), 1);
+    assert!((seam.facts)().refresh_served < Some(ticket));
+    control.set_requests_at_rest(true);
+    control.serve_refreshes(garim_vcam::LastRead::Answered);
+    let after = (seam.facts)();
+    assert!(after.requests_at_rest);
+    assert!(after.refresh_served >= Some(ticket));
+    assert_eq!(after.last_read, garim_vcam::LastRead::Answered);
+}
+
+/// Where there is no driver nothing can be read: no ticket is made up,
+/// and the facts say the set-up is at rest with nothing read.
+#[test]
+fn a_system_without_the_driver_hands_out_no_ticket() {
+    let seam = DriverSetupSeam::not_applicable();
+    assert_eq!((seam.refresh)(), None);
+    let facts = (seam.facts)();
+    assert_eq!(facts, DriverFacts::NOT_APPLICABLE);
+    assert!(facts.requests_at_rest);
+    assert_eq!(facts.refresh_served, None);
+    assert_eq!(facts.last_read, garim_vcam::LastRead::NothingRead);
+}
+
 // The top bar's lower edge.
 
 /// A drawn pass on `system` of the main view, of the access step and of
@@ -11563,7 +13203,7 @@ fn bar_views(system: System) -> Vec<(&'static str, Tree)> {
             (&strings, &english_start()),
             Screen::Settings,
             &covered_facts(),
-            (&UserSettings::default(), None),
+            (&UserSettings::default(), None, true, Covering::On),
             None,
         );
     });
@@ -11713,43 +13353,151 @@ fn the_block_keeps_the_windows_bottom_corners() {
     }
 }
 
-// The update check's row on About (ADR-0026).
+// The update check's row on 버전 (ADR-0026).
 
-/// A scripted update check: the state the test sets, every trigger the
-/// window asked with, and the wake the window gave. An ask moves the state
-/// to `Checking`, as the handle's `check` does on the caller's thread.
+/// A scripted update check: the state the test sets with the count of
+/// checks ended, in one cell as the handle keeps them, every ask that
+/// reached it (the trigger and the setting it carried), and the wake the
+/// window gave. It answers an ask as the product's handle does: through
+/// the gate with its own `offered` and verdict, then by the state; an ask
+/// it starts moves the state to `Checking`, as the handle's `check` does on
+/// the caller's thread.
 #[derive(Clone)]
 struct ScriptedUpdates {
-    state: Rc<RefCell<UpdateState>>,
-    asked: Rc<RefCell<Vec<Trigger>>>,
+    run: Rc<RefCell<(UpdateState, u64)>>,
+    asked: Rc<RefCell<Vec<(Trigger, bool)>>>,
     wake: Rc<RefCell<Option<Wake>>>,
+    offered: Rc<Cell<bool>>,
+    verdict: Rc<RefCell<SelfVerdict>>,
+    /// How many times the window read the check's state, and the verdict.
+    reads: Rc<Cell<(usize, usize)>>,
+    /// What the last verified check found, read with the state.
+    found: Rc<RefCell<Option<crate::updater::Found>>>,
 }
 
 impl ScriptedUpdates {
+    /// Offered the automatic check, its verdict pending.
     fn new(state: UpdateState) -> ScriptedUpdates {
         ScriptedUpdates {
-            state: Rc::new(RefCell::new(state)),
+            run: Rc::new(RefCell::new((state, 0))),
             asked: Rc::default(),
             wake: Rc::default(),
+            offered: Rc::new(Cell::new(true)),
+            verdict: Rc::default(),
+            reads: Rc::default(),
+            found: Rc::default(),
         }
     }
 
     /// The window's seam over this script.
     fn seam(&self) -> UpdateSeam {
-        let (state, asked) = (Rc::clone(&self.state), Rc::clone(&self.asked));
-        let (now, wake) = (Rc::clone(&self.state), Rc::clone(&self.wake));
+        let script = self.clone();
+        let (now, wake, found) = (
+            Rc::clone(&self.run),
+            Rc::clone(&self.wake),
+            Rc::clone(&self.found),
+        );
+        let (verdict, reads, verdict_reads) = (
+            Rc::clone(&self.verdict),
+            Rc::clone(&self.reads),
+            Rc::clone(&self.reads),
+        );
         UpdateSeam {
-            state: Box::new(move || now.borrow().clone()),
-            ask_update: Box::new(move |trigger| {
-                asked.borrow_mut().push(trigger);
-                *state.borrow_mut() = UpdateState::Checking;
+            snapshot: Box::new(move || {
+                let (state, verdicts) = reads.get();
+                reads.set((state + 1, verdicts));
+                let (state, finished) = now.borrow().clone();
+                (state, finished, found.borrow().clone())
+            }),
+            ask_update: Box::new(move |trigger, setting_on| script.answer(trigger, setting_on)),
+            verdict: Box::new(move || {
+                let (state, verdicts) = verdict_reads.get();
+                verdict_reads.set((state, verdicts + 1));
+                verdict.borrow().clone()
             }),
             set_wake: Box::new(move |given| *wake.borrow_mut() = Some(given)),
         }
     }
 
+    /// How many times the window read the check's state and the verdict
+    /// since the last call.
+    fn take_reads(&self) -> (usize, usize) {
+        self.reads.replace((0, 0))
+    }
+
+    /// Records the ask and answers it as the handle would.
+    fn answer(&self, trigger: Trigger, setting_on: bool) -> crate::updater::Asked {
+        use crate::updater::{Asked, Automatic, may_check};
+        self.asked.borrow_mut().push((trigger, setting_on));
+        let automatic = Automatic {
+            offered: self.offered.get(),
+            setting_on,
+            passed: matches!(*self.verdict.borrow(), SelfVerdict::Passed { .. }),
+        };
+        if !may_check(trigger, automatic) {
+            return Asked::Refused;
+        }
+        let mut run = self.run.borrow_mut();
+        match run.0 {
+            UpdateState::Unavailable => Asked::Unavailable,
+            UpdateState::Checking => Asked::InFlight,
+            _ => {
+                run.0 = UpdateState::Checking;
+                Asked::Started
+            }
+        }
+    }
+
+    /// The check at start's verdict as the seam reports it.
+    fn set_verdict(&self, verdict: SelfVerdict) {
+        *self.verdict.borrow_mut() = verdict;
+    }
+
+    /// The state the seam reports.
+    fn snapshot_state(&self) -> UpdateState {
+        self.run.borrow().0.clone()
+    }
+
+    /// The triggers of every ask that reached the seam, in order.
+    fn triggers(&self) -> Vec<Trigger> {
+        self.asked
+            .borrow()
+            .iter()
+            .map(|(trigger, _)| *trigger)
+            .collect()
+    }
+
+    /// How many asks of the schedule reached the seam.
+    fn scheduled_asks(&self) -> usize {
+        self.triggers().iter().filter(|it| !it.is_press()).count()
+    }
+
+    /// Sets the state and leaves the count of checks ended as it is.
     fn set(&self, state: UpdateState) {
-        *self.state.borrow_mut() = state;
+        self.run.borrow_mut().0 = state;
+    }
+
+    /// A check ends with `state`: the state and the count change together.
+    fn finish(&self, state: UpdateState) {
+        let mut run = self.run.borrow_mut();
+        run.0 = state;
+        run.1 += 1;
+    }
+
+    /// A verified check ends with a newer version: `found` is kept with it,
+    /// as the handle keeps it.
+    fn find(&self, found: crate::updater::Found) {
+        self.finish(UpdateState::Newer {
+            version: found.version,
+            released: found.released.clone(),
+        });
+        *self.found.borrow_mut() = Some(found);
+    }
+
+    /// A verified check ends up to date: what was found is cleared.
+    fn up_to_date(&self) {
+        self.finish(UpdateState::UpToDate);
+        *self.found.borrow_mut() = None;
     }
 
     /// How many times the window asked.
@@ -11766,9 +13514,9 @@ impl ScriptedUpdates {
     }
 }
 
-/// An app on About on `system` in `locale` over a scripted check in
+/// An app on 버전 on `system` in `locale` over a scripted check in
 /// `state`, its wake given as `run` gives it, after one drawn pass.
-fn about_updating(
+fn version_updating(
     system: System,
     locale: Locale,
     state: UpdateState,
@@ -11779,7 +13527,7 @@ fn about_updating(
     let script = ScriptedUpdates::new(state);
     app.updates = script.seam();
     (app.updates.set_wake)(Arc::from(waker(&ctx)));
-    app.set_screen(&ctx, Screen::About);
+    app.set_screen(&ctx, Screen::Version);
     pass_of(&ctx, &mut app);
     (ctx, app, script)
 }
@@ -11812,9 +13560,11 @@ const FAILURE_KINDS: [FailureKind; 12] = [
 ];
 
 /// The messages of the row, the newer-version sentence aside.
-const UPDATE_IDS: [&str; 6] = [
+const UPDATE_IDS: [&str; 8] = [
     "about-update-check",
     "about-update-sentence",
+    "about-update-sentence-automatic",
+    "about-update-not-automatic",
     "about-update-checking",
     "about-update-latest",
     "about-update-failed",
@@ -11892,13 +13642,13 @@ fn accessibility_click(ctx: &egui::Context, app: &mut App, target: NodeId) {
 }
 
 /// Over the default seam (no update check): no text of the row, the
-/// version a plain label, no button below the bar. That the rest of About
-/// is as it was is held by About's other tests, which run over this seam.
+/// version a plain label, no button below the bar: today's version part.
+/// Over a check, the update rows (the tests that follow).
 #[test]
-fn about_over_an_unavailable_seam_is_todays_about() {
+fn the_version_screen_is_todays_version_part() {
     for system in SYSTEMS {
         for locale in [Locale::En, Locale::Ko] {
-            let (ctx, mut app) = on_about(system, locale);
+            let (ctx, mut app) = on_screen(Screen::Version, system, locale);
             let tree = pass_of(&ctx, &mut app);
             for id in UPDATE_IDS {
                 let text = app.strings.label(id);
@@ -11933,11 +13683,11 @@ fn roles_and_texts(tree: &Tree) -> Vec<(Role, Option<String>, Option<String>)> {
 /// a seam that answers `Idle` does. It draws and never presses: in a test
 /// build a press on the product's handle panics before any client exists.
 #[test]
-fn about_over_the_products_keys_shows_the_idle_update_row() {
+fn version_over_the_products_keys_shows_the_idle_update_row() {
     for system in SYSTEMS {
         for locale in [Locale::En, Locale::Ko] {
-            let (ctx, mut app) = on_about(system, locale);
-            app.updates = UpdateSeam::of(UpdateHandle::new());
+            let (ctx, mut app) = on_screen(Screen::Version, system, locale);
+            app.updates = UpdateSeam::of(UpdateHandle::new(false));
             let product = pass_of(&ctx, &mut app);
             check_button(&product, &app);
             for text in every_result_text(&app) {
@@ -12005,11 +13755,11 @@ fn the_update_strings_are_the_specifications() {
 #[test]
 fn the_idle_row_shows_the_sentence_and_an_enabled_button_and_no_result() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         let tree = pass_of(&ctx, &mut app);
         let (_, button) = check_button(&tree, &app);
         assert!(!button.is_disabled(), "{system:?}");
-        let sentence = app.strings.label("about-update-sentence");
+        let sentence = shown_sentence(&app);
         assert_eq!(lines_showing(&tree, &sentence).len(), 1, "{system:?}");
         for text in every_result_text(&app) {
             assert!(!tree.texts().contains(&text), "{system:?} {text}");
@@ -12026,46 +13776,48 @@ fn label_bounds(tree: &Tree, text: &str) -> Rect {
     bounds(lines[0].1)
 }
 
-/// About's rows align by centre: in the version row that holds 지금 확인,
+/// 버전's rows align by centre: in the version row that holds 지금 확인,
 /// the name 버전 sits on the button's centre as the version does, and the
 /// row keeps its height (the update sentence a row's padding under the
 /// button). Without the update row the version row is a plain row: name
-/// and value share a centre, one plain row's height above the licences
-/// row's name.
+/// and value share a centre.
 #[test]
 fn the_version_rows_label_shares_its_values_centre() {
     for system in SYSTEMS {
         for locale in [Locale::En, Locale::Ko] {
             let case = format!("{system:?} {locale:?}");
-            let (ctx, mut app, _) = about_updating(system, locale, UpdateState::Idle);
+            let (ctx, mut app, _) = version_updating(system, locale, UpdateState::Idle);
             let tree = pass_of(&ctx, &mut app);
             let name = app.strings.label("about-version");
             let label = label_bounds(&tree, &name);
             let value = label_bounds(&tree, env!("CARGO_PKG_VERSION"));
             let button = bounds_of(&tree, Role::Button, &check_name(&app));
-            let sentence = label_bounds(&tree, &app.strings.label("about-update-sentence"));
+            let sentence = label_bounds(&tree, &shown_sentence(&app));
             let small = tokens::size::BUTTON_SMALL;
             assert!((button.height() - small).abs() < 0.5, "{case}: {button:?}");
             let centre = button.center().y;
             assert!((label.center().y - centre).abs() < 1.0, "{case}: {label:?}");
             assert!((value.center().y - centre).abs() < 1.0, "{case}: {value:?}");
             let gap = sentence.top() - button.bottom();
-            let rows = about_view::ROW.sum().y;
+            let rows = info_view::ROW.sum().y;
             assert!((gap - rows).abs() < 0.5, "{case}: gap {gap}, not {rows}");
 
-            let (ctx, mut app) = on_about(system, locale);
+            let (ctx, mut app) = on_screen(Screen::Version, system, locale);
             let tree = pass_of(&ctx, &mut app);
             let label = label_bounds(&tree, &name);
             let value = label_bounds(&tree, env!("CARGO_PKG_VERSION"));
-            let licences = label_bounds(&tree, &app.strings.label("about-licences"));
             let centre = label.center().y;
             assert!((value.center().y - centre).abs() < 1.0, "{case}: {value:?}");
-            let step = licences.center().y - centre;
-            let plain = tokens::size::ROW_MIN;
+            // The plain row is the first under the bar and the block's top
+            // padding, and a plain row's height: its centre half of that.
+            let top = tokens::size::TOPBAR + tokens::space::X4;
+            let expected = top + tokens::size::ROW_MIN / 2.0;
             assert!(
-                (step - plain).abs() < 0.5,
-                "{case}: step {step}, not {plain}"
+                (centre - expected).abs() < 1.0,
+                "{case}: centre {centre}, not {expected}"
             );
+            let below = label.bottom().max(value.bottom());
+            assert!(below <= top + tokens::size::ROW_MIN, "{case}: {below}");
         }
     }
 }
@@ -12074,9 +13826,9 @@ fn the_version_rows_label_shares_its_values_centre() {
 fn the_check_button_is_described_by_what_a_press_reveals() {
     for system in SYSTEMS {
         for locale in [Locale::En, Locale::Ko] {
-            let (ctx, mut app, _) = about_updating(system, locale, UpdateState::Idle);
+            let (ctx, mut app, _) = version_updating(system, locale, UpdateState::Idle);
             let tree = pass_of(&ctx, &mut app);
-            let sentence = app.strings.label("about-update-sentence");
+            let sentence = shown_sentence(&app);
             let (_, button) = check_button(&tree, &app);
             assert_eq!(button.description(), Some(sentence.as_str()), "{locale:?}");
         }
@@ -12086,19 +13838,19 @@ fn the_check_button_is_described_by_what_a_press_reveals() {
 #[test]
 fn a_click_on_check_now_asks_once() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         click_check(&ctx, &mut app);
-        assert_eq!(*script.asked.borrow(), [Trigger::Press], "{system:?}");
+        assert_eq!(script.triggers(), [Trigger::Press], "{system:?}");
         shown_twice(&ctx, |ui| app.both(ui));
         assert_eq!(script.asks(), 1, "{system:?}");
-        assert_eq!(app.screen, Screen::About, "{system:?}");
+        assert_eq!(app.screen, Screen::Version, "{system:?}");
     }
 }
 
 #[test]
 fn enter_and_space_ask_once_each() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         let name = check_name(&app);
         tab_to(&ctx, &mut app, &name);
         frame(&ctx, key(Key::Enter), |ui| app.both(ui));
@@ -12113,7 +13865,7 @@ fn enter_and_space_ask_once_each() {
 #[test]
 fn a_held_enter_across_a_fast_failure_asks_once() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         let name = check_name(&app);
         tab_to(&ctx, &mut app, &name);
         frame(&ctx, pressed(Key::Enter, false), |ui| app.both(ui));
@@ -12133,12 +13885,12 @@ fn a_held_enter_across_a_fast_failure_asks_once() {
 #[test]
 fn an_accessibility_click_asks_once() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         // No scrolling: an assistive client acts on a node out of view too.
         let (target, _) = check_button(&pass_of(&ctx, &mut app), &app);
         accessibility_click(&ctx, &mut app, target);
         shown_twice(&ctx, |ui| app.both(ui));
-        assert_eq!(*script.asked.borrow(), [Trigger::Press], "{system:?}");
+        assert_eq!(script.triggers(), [Trigger::Press], "{system:?}");
     }
 }
 
@@ -12147,7 +13899,7 @@ fn an_accessibility_click_asks_once() {
 #[test]
 fn nothing_is_asked_without_input() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         for pass in 0..200 {
             if pass % 10 == 0 {
                 script.wake();
@@ -12162,7 +13914,7 @@ fn nothing_is_asked_without_input() {
         let at = bounds_of(&pass_of(&ctx, &mut app), Role::Button, &name).center();
         frame(&ctx, vec![Event::PointerMoved(at)], |ui| app.both(ui));
         shown_twice(&ctx, |ui| app.both(ui));
-        for screen in [Screen::Settings, Screen::Main, Screen::About] {
+        for screen in [Screen::Settings, Screen::Main, Screen::Version] {
             app.set_screen(&ctx, screen);
             shown_twice(&ctx, |ui| app.both(ui));
         }
@@ -12175,7 +13927,7 @@ fn nothing_is_asked_under_a_dialog() {
     let mut run = reading();
     let script = ScriptedUpdates::new(UpdateState::Idle);
     run.app.updates = script.seam();
-    run.app.set_screen(&run.ctx, Screen::About);
+    run.app.set_screen(&run.ctx, Screen::Version);
     let name = check_name(&run.app);
     wheel_until_node_inside(&run.ctx, &mut run.app, Role::Button, &name);
     let at = bounds_of(&pass_of(&run.ctx, &mut run.app), Role::Button, &name).center();
@@ -12213,7 +13965,7 @@ fn nothing_is_asked_under_a_dialog() {
 #[test]
 fn the_button_is_disabled_while_checking_and_a_press_asks_nothing() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Checking);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Checking);
         let tree = pass_of(&ctx, &mut app);
         // Its name stays, so a screen reader still finds it.
         let (target, button) = check_button(&tree, &app);
@@ -12233,7 +13985,7 @@ fn the_button_is_disabled_while_checking_and_a_press_asks_nothing() {
 #[test]
 fn a_disabled_check_button_keeps_the_focus_and_an_accessibility_click_asks_nothing() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         let name = check_name(&app);
         tab_to(&ctx, &mut app, &name);
         frame(&ctx, key(Key::Enter), |ui| app.both(ui));
@@ -12255,7 +14007,7 @@ fn a_disabled_check_button_keeps_the_focus_and_an_accessibility_click_asks_nothi
 fn each_result_shows_its_line() {
     for locale in [Locale::En, Locale::Ko] {
         for system in SYSTEMS {
-            let (ctx, mut app, script) = about_updating(system, locale, UpdateState::Idle);
+            let (ctx, mut app, script) = version_updating(system, locale, UpdateState::Idle);
             click_check(&ctx, &mut app);
             let mut answers = vec![UpdateState::UpToDate, newer()];
             answers.extend(FAILURE_KINDS.map(UpdateState::Failed));
@@ -12281,15 +14033,15 @@ fn each_result_shows_its_line() {
     }
 }
 
-/// With the update row shown, idle and with a newer release, the licences
-/// row comes after the whole update block: once, as Labels, below the
-/// update sentence and the releases row, its copyright line under its
-/// sentence, and nothing below that line.
+/// With the update row shown, idle and with a newer release, 버전 ends
+/// with the update block: the licence row, its note and the copyright line
+/// are not drawn there (they stand in Settings), and nothing lies below
+/// the update sentence, or with a newer release below the releases row.
 #[test]
-fn the_licences_row_follows_the_update_block() {
+fn the_version_screen_ends_with_the_update_block() {
     for system in SYSTEMS {
         for is_newer in [false, true] {
-            let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+            let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
             if is_newer {
                 click_check(&ctx, &mut app);
                 script.set(newer());
@@ -12297,51 +14049,21 @@ fn the_licences_row_follows_the_update_block() {
             let case = format!("{system:?} newer: {is_newer}");
             let tree = pass_of(&ctx, &mut app);
             for text in licences_texts(&app) {
-                let lines = lines_showing(&tree, &text);
-                assert_eq!(lines.len(), 1, "{case} {text}");
                 let all = tree.nodes.iter().filter(|node| shows(node, &text)).count();
-                assert_eq!(all, 1, "{case} {text}: not only a Label");
+                assert_eq!(all, 0, "{case} {text}");
             }
-            let note = app.strings.label("about-licences-note");
-            let top = bounds(lines_showing(&tree, &note)[0].1).top();
-            let sentence = app.strings.label("about-update-sentence");
-            let [(_, update)] = lines_showing(&tree, &sentence)[..] else {
-                panic!("{case}: the update sentence is not one Label");
+            let last = if is_newer {
+                bounds(showing(&tree, info_view::RELEASES_SHOWN).expect("no releases"))
+            } else {
+                label_bounds(&tree, &shown_sentence(&app))
             };
-            assert!(
-                top >= bounds(update).bottom(),
-                "{case}: above the update sentence"
-            );
-            if is_newer {
-                let releases = showing(&tree, about_view::RELEASES_SHOWN).expect("no releases");
-                assert!(
-                    top >= bounds(releases).bottom(),
-                    "{case}: above the releases row"
-                );
-            }
-            let copyright = app.strings.label("about-copyright");
-            let note_bottom = bounds(lines_showing(&tree, &note)[0].1).bottom();
-            let copyright_top = bounds(lines_showing(&tree, &copyright)[0].1).top();
-            assert!(
-                copyright_top >= note_bottom - 0.5,
-                "{case}: the copyright line above the licences sentence"
-            );
-            wheel_until_shown_inside(&ctx, &mut app, &copyright);
-            for _ in 0..10 {
-                frame(&ctx, wheel(-120.0), |ui| app.both(ui));
-            }
-            let tree = pass_of(&ctx, &mut app);
-            let bottom = bounds(lines_showing(&tree, &copyright)[0].1).bottom();
-            let lowest = tree
+            // No node of any kind starts below the block's last line.
+            let below: Vec<&Node> = tree
                 .nodes
                 .iter()
-                .filter(|node| node.role() == Role::Label)
-                .map(|node| bounds(node).bottom())
-                .fold(f32::MIN, f32::max);
-            assert!(
-                bottom >= lowest - 0.5,
-                "{case}: a Label below the copyright line"
-            );
+                .filter(|node| bounds(node).top() >= last.bottom() - 0.5)
+                .collect();
+            assert!(below.is_empty(), "{case}: below the block: {below:?}");
         }
     }
 }
@@ -12349,7 +14071,7 @@ fn the_licences_row_follows_the_update_block() {
 #[test]
 fn the_newer_row_links_to_the_releases_page_on_macos_and_windows_and_shows_text_on_linux() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         let name = app.strings.label("about-update-releases");
         click_check(&ctx, &mut app);
         script.set(UpdateState::UpToDate);
@@ -12364,12 +14086,12 @@ fn the_newer_row_links_to_the_releases_page_on_macos_and_windows_and_shows_text_
         if system == System::Linux {
             assert_eq!(links.count(), 0);
             assert!(node_of(&tree, Role::Link, &name).is_none());
-            let shown = showing(&tree, about_view::RELEASES_SHOWN).expect("no address");
+            let shown = showing(&tree, info_view::RELEASES_SHOWN).expect("no address");
             assert_eq!(shown.role(), Role::Label);
         } else {
-            assert_eq!(links.count(), 3, "{system:?}");
+            assert_eq!(links.count(), 1, "{system:?}");
             let (_, link) = node_of(&tree, Role::Link, &name).expect("no link");
-            assert_eq!(link.description(), Some(about_view::RELEASES_SHOWN));
+            assert_eq!(link.description(), Some(info_view::RELEASES_SHOWN));
         }
     }
 }
@@ -12377,7 +14099,7 @@ fn the_newer_row_links_to_the_releases_page_on_macos_and_windows_and_shows_text_
 #[test]
 fn the_releases_link_asks_for_the_releases_address_once() {
     for system in LINKING {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         click_check(&ctx, &mut app);
         script.set(newer());
         let asked = opener_on(&mut app);
@@ -12396,7 +14118,7 @@ fn the_releases_link_asks_for_the_releases_address_once() {
 #[test]
 fn a_press_while_a_result_is_shown_goes_to_checking() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         click_check(&ctx, &mut app);
         script.set(newer());
         let newer_text = result_text(&app, &newer()).expect("a line");
@@ -12412,81 +14134,306 @@ fn a_press_while_a_result_is_shown_goes_to_checking() {
     }
 }
 
+/// The one result line that `state` shows in `tree`: its id and its live
+/// setting (`None`: no live property at all).
+fn the_line(tree: &Tree, app: &App, state: &UpdateState) -> (NodeId, Option<Live>) {
+    let text = result_text(app, state).expect("a line");
+    let [(id, node)] = lines_showing(tree, &text)[..] else {
+        panic!("{state:?}: not one line");
+    };
+    (id, node.live())
+}
+
+/// The check the visit returns to is not announced again; its answer,
+/// which comes during the visit, is.
 #[test]
 fn a_check_in_flight_on_return_shows_checking_then_its_answer() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         click_check(&ctx, &mut app);
-        app.go_back(&ctx);
+        app.go_back(&ctx, false);
         pass_of(&ctx, &mut app);
-        app.set_screen(&ctx, Screen::About);
-        let checking = app.strings.label("about-update-checking");
-        assert_eq!(lines_showing(&pass_of(&ctx, &mut app), &checking).len(), 1);
-        script.set(UpdateState::UpToDate);
+        app.set_screen(&ctx, Screen::Version);
+        let tree = pass_of(&ctx, &mut app);
+        let (_, live) = the_line(&tree, &app, &UpdateState::Checking);
+        assert_eq!(live, None, "{system:?}: checking");
+        script.finish(UpdateState::UpToDate);
         script.wake();
-        let latest = app.strings.label("about-update-latest");
-        assert_eq!(lines_showing(&pass_of(&ctx, &mut app), &latest).len(), 1);
+        let tree = pass_of(&ctx, &mut app);
+        let (_, live) = the_line(&tree, &app, &UpdateState::UpToDate);
+        assert_eq!(live, Some(Live::Polite), "{system:?}: the answer");
     }
 }
 
+/// An answer that came while the user was elsewhere is shown when 버전 is
+/// opened again, and not announced: the visit began with it.
 #[test]
-fn an_answer_that_arrived_while_away_is_not_shown_on_return() {
+fn an_answer_that_arrived_while_away_is_shown_on_return() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         click_check(&ctx, &mut app);
-        app.go_back(&ctx);
+        app.go_back(&ctx, false);
         pass_of(&ctx, &mut app);
-        script.set(UpdateState::UpToDate);
+        script.finish(UpdateState::UpToDate);
         script.wake();
         pass_of(&ctx, &mut app);
-        app.set_screen(&ctx, Screen::About);
+        app.set_screen(&ctx, Screen::Version);
         let tree = pass_of(&ctx, &mut app);
-        for text in every_result_text(&app) {
-            assert!(!tree.texts().contains(&text), "{system:?} {text}");
-        }
+        let (_, live) = the_line(&tree, &app, &UpdateState::UpToDate);
+        assert_eq!(live, None, "{system:?}");
         let (_, button) = check_button(&tree, &app);
         assert!(!button.is_disabled(), "{system:?}");
         assert_eq!(script.asks(), 1, "{system:?}");
     }
 }
 
+/// Under the refused Quit's dialog 버전 stays drawn: the result stays, and
+/// no pass changes its node or its live setting.
 #[test]
-fn a_dialog_over_about_does_not_end_the_visit() {
+fn a_result_stays_under_a_dialog() {
     let mut run = reading();
     let script = ScriptedUpdates::new(UpdateState::Idle);
     run.app.updates = script.seam();
-    run.app.set_screen(&run.ctx, Screen::About);
+    run.app.set_screen(&run.ctx, Screen::Version);
     click_check(&run.ctx, &mut run.app);
-    script.set(UpdateState::UpToDate);
-    let latest = run.app.strings.label("about-update-latest");
+    script.finish(UpdateState::UpToDate);
+    let latest = UpdateState::UpToDate;
+    let before = the_line(&pass_of(&run.ctx, &mut run.app), &run.app, &latest);
+    assert_eq!(before.1, Some(Live::Polite));
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
     assert!(run.app.refusal.is_some(), "the Quit was not refused");
-    assert_eq!(lines_showing(&tree, &latest).len(), 1, "under the dialog");
+    assert_eq!(
+        the_line(&tree, &run.app, &latest),
+        before,
+        "under the dialog"
+    );
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert_eq!(
+        the_line(&tree, &run.app, &latest),
+        before,
+        "under the dialog"
+    );
     run.app.refusal = None;
     let tree = pass_of(&run.ctx, &mut run.app);
-    assert_eq!(lines_showing(&tree, &latest).len(), 1, "after the dialog");
+    assert_eq!(
+        the_line(&tree, &run.app, &latest),
+        before,
+        "after the dialog"
+    );
 }
 
-/// Hiding the window ends the visit; the wake that arrives while it is
+/// A result survives hiding and showing the window; shown again it is a
+/// new visit's, not announced. The wake that arrives while the window is
 /// hidden only asks for a pass.
 #[test]
-fn hiding_the_window_ends_the_visit() {
+fn a_result_survives_hiding_the_window() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         let seen = repaints(&ctx);
         click_check(&ctx, &mut app);
         app.hide(&ctx);
-        script.set(UpdateState::UpToDate);
+        script.finish(UpdateState::UpToDate);
         script.wake();
         assert!(!seen.lock().expect("the list").is_empty(), "{system:?}");
         pass_of(&ctx, &mut app);
         assert_eq!(script.asks(), 1, "{system:?}");
         app.show_window(&ctx);
         let tree = pass_of(&ctx, &mut app);
-        let latest = app.strings.label("about-update-latest");
-        assert!(lines_showing(&tree, &latest).is_empty(), "{system:?}");
+        let (_, live) = the_line(&tree, &app, &UpdateState::UpToDate);
+        assert_eq!(live, None, "{system:?}");
         assert!(!check_button(&tree, &app).1.is_disabled(), "{system:?}");
+    }
+}
+
+/// When 버전 opens on a result, the result's node has no live property
+/// in the visit's first pass nor in later ones, and keeps its id.
+#[test]
+fn a_result_present_when_version_opens_is_never_live() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
+        app.set_screen(&ctx, Screen::Settings);
+        pass_of(&ctx, &mut app);
+        script.finish(newer());
+        app.set_screen(&ctx, Screen::Version);
+        let (first, live) = the_line(&pass_of(&ctx, &mut app), &app, &newer());
+        assert_eq!(live, None, "{system:?}: the first pass");
+        for pass in 0..3 {
+            script.wake();
+            let seen = the_line(&pass_of(&ctx, &mut app), &app, &newer());
+            assert_eq!(seen, (first, None), "{system:?}: pass {pass}");
+        }
+    }
+}
+
+/// A node that is not live carries no live property, not `Off`: the bar's
+/// title is then the only node with one.
+#[test]
+fn a_node_that_is_not_live_has_no_live_property() {
+    for system in SYSTEMS {
+        let ctx = themed();
+        let mut app = app(system);
+        let script = ScriptedUpdates::new(UpdateState::Idle);
+        script.finish(UpdateState::Failed(FailureKind::Timeout));
+        app.updates = script.seam();
+        app.set_screen(&ctx, Screen::Version);
+        let tree = pass_of(&ctx, &mut app);
+        let title = app.strings.label(info_view::VERSION_ID);
+        let live: Vec<Option<&str>> = tree
+            .nodes
+            .iter()
+            .filter(|node| node.live().is_some())
+            .map(|node| node.label().or(node.value()))
+            .collect();
+        assert_eq!(live, [Some(title.as_str())], "{system:?}");
+        let failed = UpdateState::Failed(FailureKind::Timeout);
+        assert_eq!(the_line(&tree, &app, &failed).1, None, "{system:?}");
+    }
+}
+
+/// The ids of the Label nodes in `tree` that show any result line.
+fn result_ids(tree: &Tree, app: &App) -> Vec<NodeId> {
+    every_result_text(app)
+        .iter()
+        .flat_map(|text| lines_showing(tree, text))
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// 버전 opened while a check runs: its "checking" node is the entry's,
+/// not announced, and the answer adds one polite node; no other result
+/// node appears in any pass.
+#[test]
+fn a_result_that_arrives_while_a_check_is_seen_running_adds_no_second_checking_node() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Checking);
+        let (checking, live) = the_line(&pass_of(&ctx, &mut app), &app, &UpdateState::Checking);
+        assert_eq!(live, None, "{system:?}");
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            script.wake();
+            seen.extend(result_ids(&pass_of(&ctx, &mut app), &app));
+        }
+        script.finish(UpdateState::UpToDate);
+        script.wake();
+        let tree = pass_of(&ctx, &mut app);
+        let (answer, live) = the_line(&tree, &app, &UpdateState::UpToDate);
+        assert_eq!(live, Some(Live::Polite), "{system:?}");
+        seen.extend(result_ids(&tree, &app));
+        seen.extend(result_ids(&pass_of(&ctx, &mut app), &app));
+        assert!(
+            seen.iter().all(|id| *id == checking || *id == answer),
+            "{system:?}: {seen:?}"
+        );
+    }
+}
+
+/// A result that comes while 버전 is open, without a press of this visit,
+/// is a polite node.
+#[test]
+fn a_result_that_arrives_while_version_is_open_is_a_polite_live_node() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
+        script.finish(UpdateState::UpToDate);
+        script.wake();
+        let tree = pass_of(&ctx, &mut app);
+        let (_, live) = the_line(&tree, &app, &UpdateState::UpToDate);
+        assert_eq!(live, Some(Live::Polite), "{system:?}");
+        assert_eq!(script.asks(), 0, "{system:?}");
+    }
+}
+
+/// A pressed check's "checking" and then its result are polite.
+#[test]
+fn a_pressed_checks_nodes_are_polite() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
+        click_check(&ctx, &mut app);
+        let tree = pass_of(&ctx, &mut app);
+        let (_, live) = the_line(&tree, &app, &UpdateState::Checking);
+        assert_eq!(live, Some(Live::Polite), "{system:?}: checking");
+        script.finish(UpdateState::UpToDate);
+        let tree = pass_of(&ctx, &mut app);
+        let (_, live) = the_line(&tree, &app, &UpdateState::UpToDate);
+        assert_eq!(live, Some(Live::Polite), "{system:?}: the result");
+    }
+}
+
+/// The same result after another check, with no press, is another node:
+/// its id names the count of checks ended.
+#[test]
+fn the_same_result_after_another_check_is_another_node() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
+        let failed = UpdateState::Failed(FailureKind::Connect);
+        script.finish(failed.clone());
+        let (first, live) = the_line(&pass_of(&ctx, &mut app), &app, &failed);
+        assert_eq!(live, Some(Live::Polite), "{system:?}: the first");
+        script.set(UpdateState::Checking);
+        pass_of(&ctx, &mut app);
+        script.finish(failed.clone());
+        let (second, live) = the_line(&pass_of(&ctx, &mut app), &app, &failed);
+        assert_eq!(live, Some(Live::Polite), "{system:?}: the second");
+        assert_ne!(first, second, "{system:?}");
+    }
+}
+
+/// The result the visit began with, given again by another check with no
+/// press, is that check's result: its text is the same, and it is polite.
+#[test]
+fn the_entrys_result_again_after_an_unasked_check_is_polite() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
+        let failed = UpdateState::Failed(FailureKind::Connect);
+        app.set_screen(&ctx, Screen::Settings);
+        pass_of(&ctx, &mut app);
+        script.finish(failed.clone());
+        app.set_screen(&ctx, Screen::Version);
+        let (_, live) = the_line(&pass_of(&ctx, &mut app), &app, &failed);
+        assert_eq!(live, None, "{system:?}: the entry's");
+        script.set(UpdateState::Checking);
+        pass_of(&ctx, &mut app);
+        script.finish(failed.clone());
+        let (_, live) = the_line(&pass_of(&ctx, &mut app), &app, &failed);
+        assert_eq!(live, Some(Live::Polite), "{system:?}: the next check's");
+        assert_eq!(script.asks(), 0, "{system:?}");
+    }
+}
+
+/// Leaving 버전 and coming back, and hiding and showing the window, each
+/// start a new visit, which begins with the result not announced.
+#[test]
+fn a_new_visit_starts_not_live_again() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
+        click_check(&ctx, &mut app);
+        script.finish(UpdateState::UpToDate);
+        let latest = UpdateState::UpToDate;
+        let (_, live) = the_line(&pass_of(&ctx, &mut app), &app, &latest);
+        assert_eq!(live, Some(Live::Polite), "{system:?}: in the visit");
+        app.set_screen(&ctx, Screen::Settings);
+        pass_of(&ctx, &mut app);
+        app.set_screen(&ctx, Screen::Version);
+        let (_, live) = the_line(&pass_of(&ctx, &mut app), &app, &latest);
+        assert_eq!(live, None, "{system:?}: back on 버전");
+        app.hide(&ctx);
+        pass_of(&ctx, &mut app);
+        app.show_window(&ctx);
+        let (_, live) = the_line(&pass_of(&ctx, &mut app), &app, &latest);
+        assert_eq!(live, None, "{system:?}: shown again");
+    }
+}
+
+/// The idle row draws no result node, in the first pass and later ones.
+#[test]
+fn the_idle_row_has_no_result_node() {
+    for system in SYSTEMS {
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
+        for _ in 0..3 {
+            script.wake();
+            let tree = pass_of(&ctx, &mut app);
+            assert!(result_ids(&tree, &app).is_empty(), "{system:?}");
+        }
     }
 }
 
@@ -12496,8 +14443,8 @@ fn hiding_the_window_ends_the_visit() {
 #[test]
 fn each_look_of_the_result_line_is_its_own_live_node() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
-        let title = app.strings.label(about_view::TITLE_ID);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
+        let title = app.strings.label(info_view::VERSION_ID);
         let live = |tree: &Tree| -> Vec<String> {
             let mut live: Vec<String> = tree
                 .nodes
@@ -12567,8 +14514,8 @@ fn result_node(
 #[test]
 fn a_second_identical_result_is_a_new_live_node() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
-        let title = app.strings.label(about_view::TITLE_ID);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
+        let title = app.strings.label(info_view::VERSION_ID);
         click_check(&ctx, &mut app);
         let failed = UpdateState::Failed(FailureKind::Timeout);
         let first = result_node(&ctx, &mut app, &script, &failed, &title);
@@ -12582,17 +14529,18 @@ fn a_second_identical_result_is_a_new_live_node() {
     }
 }
 
-/// A press of 지금 확인 and the bar's Back in one pass: the press is a
-/// press of this visit (one ask), and Back ends the visit, so the answer,
-/// arriving while the user is on Settings, is not shown on the next visit.
+/// A press of 지금 확인 and the bar's Back in one pass: the press is not
+/// swallowed (one ask), and the answer, arriving while the user is on
+/// Settings, is shown on the next visit, which begins with it and so does
+/// not announce it.
 /// The press is an assistive client's click: a pointer press on Back in
 /// the same pass takes the keyboard focus from the button before its Enter
 /// is read (egui drops the focus on a press elsewhere), so Enter cannot
 /// land in that pass, while a client's click needs no focus.
 #[test]
-fn a_press_in_the_pass_that_goes_back_does_not_carry_the_visit() {
+fn a_press_in_the_pass_that_goes_back_is_shown_on_return() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         let (target, _) = check_button(&pass_of(&ctx, &mut app), &app);
         let back = centre_of(&ctx, &mut app, "window-back");
         frame(&ctx, vec![Event::PointerMoved(back)], |ui| app.both(ui));
@@ -12621,13 +14569,12 @@ fn a_press_in_the_pass_that_goes_back_does_not_carry_the_visit() {
         );
         // The press is not swallowed: it asked once.
         assert_eq!(script.asks(), 1, "{system:?}");
-        script.set(UpdateState::UpToDate);
+        script.finish(UpdateState::UpToDate);
         pass_of(&ctx, &mut app);
-        app.set_screen(&ctx, Screen::About);
+        app.set_screen(&ctx, Screen::Version);
         let tree = pass_of(&ctx, &mut app);
-        for text in every_result_text(&app) {
-            assert!(!tree.texts().contains(&text), "{system:?} {text}");
-        }
+        let (_, live) = the_line(&tree, &app, &UpdateState::UpToDate);
+        assert_eq!(live, None, "{system:?}");
     }
 }
 
@@ -12636,14 +14583,16 @@ fn a_press_in_the_pass_that_goes_back_does_not_carry_the_visit() {
 #[test]
 fn enter_on_another_control_does_not_ask_for_a_check() {
     for system in SYSTEMS {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         let asked = opener_on(&mut app);
+        // A newer release that no press of this run found: its link stands.
+        script.set(newer());
         let (other, expected) = if system == System::Linux {
             (app.strings.label("window-close"), Vec::new())
         } else {
             (
-                app.strings.label("about-homepage"),
-                vec![Address::Homepage; 2],
+                app.strings.label("about-update-releases"),
+                vec![Address::Releases; 2],
             )
         };
         tab_to(&ctx, &mut app, &other);
@@ -12659,12 +14608,12 @@ fn enter_on_another_control_does_not_ask_for_a_check() {
     }
 }
 
-/// Tab goes through the bar's buttons, the two address links, the check
-/// button and, with a newer version, the releases link, in that order.
+/// Tab goes through the bar's buttons, the check button and, with a newer
+/// version, the releases link, in that order.
 #[test]
-fn tab_reaches_the_bar_the_links_the_button_and_the_releases_link_in_order() {
+fn tab_reaches_the_bar_the_button_and_the_releases_link_in_order() {
     for system in LINKING {
-        let (ctx, mut app, script) = about_updating(system, Locale::En, UpdateState::Idle);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
         click_check(&ctx, &mut app);
         script.set(newer());
         ctx.memory_mut(|memory| {
@@ -12686,21 +14635,16 @@ fn tab_reaches_the_bar_the_links_the_button_and_the_releases_link_in_order() {
                 order.push(name);
             }
         }
-        let expected = [
-            "about-homepage",
-            "about-email",
-            "about-update-check",
-            "about-update-releases",
-        ]
-        .map(|id| app.strings.label(id));
+        let expected =
+            ["about-update-check", "about-update-releases"].map(|id| app.strings.label(id));
         assert_eq!(order, expected, "{system:?}");
-        assert_eq!(app.screen, Screen::About, "{system:?}");
+        assert_eq!(app.screen, Screen::Version, "{system:?}");
     }
 }
 
 #[test]
-fn tab_on_about_with_an_update_row_on_linux_reaches_the_bar_and_the_button() {
-    let (ctx, mut app, _) = about_updating(System::Linux, Locale::En, UpdateState::Idle);
+fn tab_on_version_with_an_update_row_on_linux_reaches_the_bar_and_the_button() {
+    let (ctx, mut app, _) = version_updating(System::Linux, Locale::En, UpdateState::Idle);
     let name = check_name(&app);
     let mut reached = false;
     for _ in 0..12 {
@@ -12717,25 +14661,23 @@ fn tab_on_about_with_an_update_row_on_linux_reaches_the_bar_and_the_button() {
     assert!(reached, "Tab never reached {name}");
 }
 
-/// In the pseudo locale the row starts below the window; Tab to the
-/// button brings it and its sentence into view together.
+/// Tab to the button leaves it and its sentence in view together, in the
+/// pseudo locale. On 버전 the row stands at the top of every window tall
+/// enough for the bar and the button, so the scroll itself is held by
+/// `info_view`'s `the_check_button_reached_by_tab_is_brought_into_view_with_its_sentence`,
+/// which draws the rows under a filler.
 #[test]
 fn focusing_the_check_button_brings_its_sentence_into_view() {
     for system in SYSTEMS {
-        let (ctx, mut app, _) = about_updating(system, Locale::Pseudo, UpdateState::Idle);
+        let (ctx, mut app, _) = version_updating(system, Locale::Pseudo, UpdateState::Idle);
         let name = check_name(&app);
-        let sentence = app.strings.label("about-update-sentence");
+        let sentence = shown_sentence(&app);
         let rects = |tree: &Tree| {
             let [(_, line)] = lines_showing(tree, &sentence)[..] else {
                 panic!("not one sentence");
             };
             (bounds_of(tree, Role::Button, &name), bounds(line))
         };
-        let (button, _) = rects(&pass_of(&ctx, &mut app));
-        assert!(
-            !in_view(button),
-            "{system:?}: in view already, this proves nothing"
-        );
         tab_to(&ctx, &mut app, &name);
         let (button, line) = rects(&pass_of(&ctx, &mut app));
         assert!(in_view(button), "{system:?} {button:?}");
@@ -12743,15 +14685,32 @@ fn focusing_the_check_button_brings_its_sentence_into_view() {
     }
 }
 
+/// The three notes 버전 can be in, as the setting and the verdict give
+/// them on macOS: the setting off (today's sentence), on with a pending
+/// verdict (the automatic sentence), on with an off verdict (today's
+/// sentence and the line under it).
+fn every_note() -> [(AutoUpdate, SelfVerdict); 3] {
+    [
+        (AutoUpdate::Off, SelfVerdict::Pending),
+        (AutoUpdate::On, SelfVerdict::Pending),
+        (AutoUpdate::On, SelfVerdict::Off(SelfOff::NoTeamEntry)),
+    ]
+}
+
 /// Every look fits the window's width in English, Korean and the pseudo
-/// locale: the button, the version beside it and the result line, and the
-/// version is not drawn under the button.
+/// locale, under every note: the button, the version beside it and the
+/// result line, and the version is not drawn under the button.
 #[test]
 fn every_update_state_fits_in_every_language() {
     let width = tokens::size::WINDOW_WIDTH + 0.5;
     for system in SYSTEMS {
-        for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
-            let (ctx, mut app, script) = about_updating(system, locale, UpdateState::Idle);
+        for (locale, (setting, verdict)) in [Locale::En, Locale::Ko, Locale::Pseudo]
+            .into_iter()
+            .flat_map(|locale| every_note().map(|note| (locale, note)))
+        {
+            let (ctx, mut app, script) = version_updating(system, locale, UpdateState::Idle);
+            app.saved.user.auto_update = setting;
+            script.set_verdict(verdict);
             click_check(&ctx, &mut app);
             let version = env!("CARGO_PKG_VERSION");
             for answer in [UpdateState::Checking, UpdateState::UpToDate, newer()] {
@@ -12778,6 +14737,134 @@ fn every_update_state_fits_in_every_language() {
     }
 }
 
+/// The sentence under 지금 확인 that `app` shows over a rig whose verdict
+/// is pending: the automatic one on macOS with the setting on.
+fn shown_sentence(app: &App) -> String {
+    let automatic = app.system == System::Macos && app.saved.user.auto_update == AutoUpdate::On;
+    app.strings.label(if automatic {
+        "about-update-sentence-automatic"
+    } else {
+        "about-update-sentence"
+    })
+}
+
+/// 버전's sentence and the line under it: the automatic sentence on macOS
+/// with the setting on and a verdict passed or pending; today's sentence
+/// otherwise, with the line "does not check by itself" under it on macOS
+/// with the setting on and a verdict off. The button is described by the
+/// sentence shown.
+#[test]
+fn the_sentence_follows_the_setting_the_system_and_the_verdict() {
+    let verdicts = [
+        SelfVerdict::Pending,
+        passed_verdict(),
+        SelfVerdict::Off(SelfOff::NoTeamEntry),
+        SelfVerdict::Off(SelfOff::Bundle(-67062)),
+    ];
+    for system in SYSTEMS {
+        for locale in [Locale::En, Locale::Ko] {
+            for setting in [AutoUpdate::On, AutoUpdate::Off] {
+                for verdict in &verdicts {
+                    let case = format!("{system:?} {locale:?} {setting:?} {verdict:?}");
+                    let (ctx, mut app, script) =
+                        version_updating(system, locale, UpdateState::Idle);
+                    app.saved.user.auto_update = setting;
+                    script.set_verdict(verdict.clone());
+                    let tree = pass_of(&ctx, &mut app);
+                    let on = system == System::Macos && setting == AutoUpdate::On;
+                    let off = matches!(verdict, SelfVerdict::Off(_));
+                    let (sentence, other) = if on && !off {
+                        ("about-update-sentence-automatic", "about-update-sentence")
+                    } else {
+                        ("about-update-sentence", "about-update-sentence-automatic")
+                    };
+                    let (sentence, other) = (app.strings.label(sentence), app.strings.label(other));
+                    assert_eq!(lines_showing(&tree, &sentence).len(), 1, "{case}");
+                    assert!(!tree.texts().contains(&other), "{case}");
+                    let (_, button) = check_button(&tree, &app);
+                    assert_eq!(button.description(), Some(sentence.as_str()), "{case}");
+                    let line = app.strings.label("about-update-not-automatic");
+                    let lines = lines_showing(&tree, &line).len();
+                    assert_eq!(lines, usize::from(on && off), "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// The one painted text that shows exactly `text` in `tree`.
+fn painted_text<'t>(tree: &'t Tree, text: &str) -> &'t TextShape {
+    let [found] = painted_texts(tree, text)[..] else {
+        panic!("{text}: not painted once");
+    };
+    found
+}
+
+/// The line "does not check by itself" is information: a plain label with
+/// no live property, under the sentence and drawn exactly as it is (the
+/// same font and colour), with nothing else painted for it.
+#[test]
+fn the_not_automatic_line_is_plain() {
+    for locale in [Locale::En, Locale::Ko] {
+        let (ctx, mut app, script) = version_updating(System::Macos, locale, UpdateState::Idle);
+        script.set_verdict(SelfVerdict::Off(SelfOff::NoTeamEntry));
+        let line = app.strings.label("about-update-not-automatic");
+        let sentence = app.strings.label("about-update-sentence");
+        // Painted only once in view.
+        let mut tree = pass_of(&ctx, &mut app);
+        for _ in 0..20 {
+            let rect = label_bounds(&tree, &line);
+            if rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT {
+                break;
+            }
+            frame(&ctx, wheel(-120.0), |ui| app.both(ui));
+            tree = pass_of(&ctx, &mut app);
+        }
+        let [(_, node)] = lines_showing(&tree, &line)[..] else {
+            panic!("{locale:?}: not one line");
+        };
+        assert_eq!(node.role(), Role::Label, "{locale:?}");
+        assert_eq!(node.live(), None, "{locale:?}");
+        let [(_, above)] = lines_showing(&tree, &sentence)[..] else {
+            panic!("{locale:?}: not one sentence");
+        };
+        assert!(bounds(node).top() >= bounds(above).bottom(), "{locale:?}");
+        let (drawn, model) = (painted_text(&tree, &line), painted_text(&tree, &sentence));
+        assert_eq!(painted_colours(drawn), painted_colours(model), "{locale:?}");
+        let font = |shape: &TextShape| shape.galley.job.sections[0].format.font_id.clone();
+        assert_eq!(font(drawn), font(model), "{locale:?}");
+        let live = tree
+            .nodes
+            .iter()
+            .filter(|node| node.live().is_some())
+            .count();
+        assert_eq!(live, 1, "{locale:?}: only the bar's title is live");
+    }
+}
+
+/// A check the schedule started while 버전 is open ends in a new polite
+/// node, as a pressed one does: the window counts the checks ended.
+#[test]
+fn a_scheduled_result_while_version_is_open_is_a_new_polite_node() {
+    let (ctx, mut app, script) = version_updating(System::Macos, Locale::En, UpdateState::Idle);
+    script.set_verdict(passed_verdict());
+    app.take_updates(script.seam(), Arc::from(waker(&ctx)));
+    let mut clocks = Clocks::new();
+    schedule_at(&mut app, clocks.now);
+    logic_passes(&mut app, &mut clocks, 60, HALF_SECOND);
+    assert_eq!(script.scheduled_asks(), 1);
+    let tree = pass_of(&ctx, &mut app);
+    let (checking, live) = the_line(&tree, &app, &UpdateState::Checking);
+    assert_eq!(live, Some(Live::Polite), "checking");
+    script.finish(UpdateState::UpToDate);
+    script.wake();
+    let tree = pass_of(&ctx, &mut app);
+    let (result, live) = the_line(&tree, &app, &UpdateState::UpToDate);
+    assert_eq!(live, Some(Live::Polite), "the result");
+    assert_ne!(result, checking, "the result reuses the node it replaced");
+    assert_eq!(script.triggers(), [Trigger::Schedule]);
+}
+
 /// The examples' seam is `Idle` (or `Checking`) until it is asked, then
 /// shows its answer and wakes the window; it asks nothing by itself.
 #[test]
@@ -12793,14 +14880,17 @@ fn the_answering_seam_answers_only_after_it_is_asked() {
         (seam.set_wake)(Arc::new(move || {
             count.fetch_add(1, Ordering::SeqCst);
         }));
-        assert_eq!((seam.state)(), UpdateState::Idle);
+        assert_eq!((seam.snapshot)(), (UpdateState::Idle, 0, None));
         let before = woken.load(Ordering::SeqCst);
-        (seam.ask_update)(Trigger::Press);
-        assert_eq!((seam.state)(), answer);
+        (seam.ask_update)(Trigger::Press, true);
+        assert_eq!((seam.snapshot)(), (answer, 1, None));
         assert_eq!(woken.load(Ordering::SeqCst), before + 1);
     }
+    // An answer of `Checking` is not a check that ended: it does not count.
     let checking = UpdateSeam::answering(UpdateState::Checking);
-    assert_eq!((checking.state)(), UpdateState::Checking);
+    assert_eq!((checking.snapshot)(), (UpdateState::Checking, 0, None));
+    (checking.ask_update)(Trigger::Press, true);
+    assert_eq!((checking.snapshot)(), (UpdateState::Checking, 0, None));
 }
 
 /// The examples' newer answer parses its version and takes the date as
@@ -12808,9 +14898,9 @@ fn the_answering_seam_answers_only_after_it_is_asked() {
 #[test]
 fn the_answering_newer_seam_answers_the_parsed_version_after_it_is_asked() {
     let seam = UpdateSeam::answering_newer("0.2.0", "2026-12-31").expect("a seam");
-    assert_eq!((seam.state)(), UpdateState::Idle);
-    (seam.ask_update)(Trigger::Press);
-    assert_eq!((seam.state)(), newer());
+    assert_eq!((seam.snapshot)(), (UpdateState::Idle, 0, None));
+    (seam.ask_update)(Trigger::Press, true);
+    assert_eq!((seam.snapshot)(), (newer(), 1, None));
     for refused in ["0.2", "v0.2.0", "", "0.02.0"] {
         assert!(
             UpdateSeam::answering_newer(refused, "2026-12-31").is_none(),
@@ -12819,9 +14909,9 @@ fn the_answering_newer_seam_answers_the_parsed_version_after_it_is_asked() {
     }
 }
 
-/// `run` gives the window the parts' update seam and wires its wake to the
-/// context's repaint; `main` builds it over the product's handle. Read by
-/// lines, for either line ending.
+/// `run` gives the window the parts' update seam with the context's
+/// repaint as its wake, once, through `take_updates`; `main` builds it
+/// over the product's handle. Read by lines, for either line ending.
 #[test]
 fn run_gives_the_window_its_update_seam_and_the_wake() {
     for ending in ["\n", "\r\n"] {
@@ -12831,16 +14921,563 @@ fn run_gives_the_window_its_update_seam_and_the_wake() {
         let body = &file[start..];
         let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
         let made = body.find("letmutapp=App::new(").expect(body);
-        let given = body.find("app.updates=parts.updates;").expect(body);
-        let wired = body
-            .find("(app.updates.set_wake)(Arc::from(waker(&cc.egui_ctx)));")
+        let taken = body
+            .find("app.take_updates(parts.updates,Arc::from(waker(&cc.egui_ctx)));")
             .expect(body);
-        assert!(made < given && given < wired, "{body}");
+        assert!(made < taken, "{body}");
+        assert_eq!(body.matches("take_updates(").count(), 1, "{body}");
+        assert!(!body.contains("app.updates="), "{body}");
+        // A planted install state is shown as given; with none the window
+        // follows the checks, set where the parts' state was installed.
+        let install = body
+            .find(
+                "matchparts.install_shown{Some(state)=>app.set_install_shown(state),\
+                 None=>app.install_follows=true,}",
+            )
+            .expect(body);
+        assert!(taken < install, "{body}");
+        assert_eq!(body.matches("install_follows").count(), 1, "{body}");
+        assert_eq!(body.matches("set_install_shown(").count(), 1, "{body}");
         let main = compact_outside_tests(&with(include_str!("../../main.rs")));
         let start = main.find("fnopen_window(").expect("open_window");
-        let built =
-            "updates:garim_app::window::UpdateSeam::of(garim_app::updater::UpdateHandle::new()),";
-        assert!(main[start..].contains(built), "{}", &main[start..]);
+        let made = main[start..].find(
+            "letupdates=garim_app::updater::UpdateHandle::new(garim_app::platform::auto_update(",
+        );
+        let built = main[start..].find("updates:garim_app::window::UpdateSeam::of(updates),");
+        assert!(made.is_some() && made < built, "{}", &main[start..]);
+    }
+}
+
+/// `run` opens the window on the parts' start screen once, after every
+/// seam is installed, and then, as its last step before handing the app to
+/// eframe, decides whether the window shows. Read by lines, for either
+/// line ending.
+#[test]
+fn run_enters_the_start_screen_and_then_decides_whether_the_window_shows() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("pubfnrun(").expect("run");
+        let body = &file[start..];
+        let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
+        assert!(body.contains("letstart=parts.start;"), "{body}");
+        assert_eq!(body.matches("open_on(").count(), 1, "{body}");
+        let last = "app.open_on(&cc.egui_ctx,start);app.start_unseen(&cc.egui_ctx);";
+        assert!(body.ends_with(last), "{body}");
+        let taken = body.find("app.take_updates(").expect(body);
+        let opened = body.find("app.open_on(").expect(body);
+        assert!(taken < opened, "{body}");
+    }
+}
+
+// The automatic update check's schedule (ADR-0029, section 6).
+
+/// The verdict that permits the automatic check.
+fn passed_verdict() -> SelfVerdict {
+    SelfVerdict::Passed {
+        team: crate::updater::Team::parse("ABCDE12345").expect("a team"),
+    }
+}
+
+/// Every reason a run does not update itself.
+const SELF_OFFS: [SelfOff; 8] = [
+    SelfOff::NoTeamEntry,
+    SelfOff::BadTeamEntry,
+    SelfOff::RequirementText,
+    SelfOff::RunningCode(-67050),
+    SelfOff::NotABundle,
+    SelfOff::Bundle(-67062),
+    SelfOff::Panicked,
+    SelfOff::Spawn,
+];
+
+/// The two clocks a logic pass reads, stepped together or apart.
+struct Clocks {
+    now: (Instant, SystemTime),
+}
+
+impl Clocks {
+    fn new() -> Clocks {
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        Clocks {
+            now: (Instant::now(), wall),
+        }
+    }
+}
+
+/// One logic pass's schedule at `now`, as `logic` makes it: after the
+/// pass's one read of the check.
+fn schedule_at(app: &mut App, now: (Instant, SystemTime)) {
+    app.read_updates();
+    let gaps = app.measure_gaps(now);
+    app.pass_schedule(gaps);
+}
+
+/// Passes `count` times, each `period` later on both clocks.
+fn logic_passes(app: &mut App, clocks: &mut Clocks, count: u32, period: Duration) {
+    for _ in 0..count {
+        clocks.now.0 += period;
+        clocks.now.1 += period;
+        schedule_at(app, clocks.now);
+    }
+}
+
+const HALF_SECOND: Duration = Duration::from_millis(500);
+const MINUTE: Duration = Duration::from_secs(60);
+/// Minutes in a day.
+const DAY_MINUTES: u32 = 24 * 60;
+
+fn auto_update(on: bool) -> AutoUpdate {
+    if on { AutoUpdate::On } else { AutoUpdate::Off }
+}
+
+/// An app on `system` with 자동 업데이트 `on`, over a rig that is offered
+/// the check with a passed verdict, so only the app keeps an ask from
+/// reaching it; its updates taken as `run` takes them, the day's fraction
+/// 0.5, and its first logic pass made at the clocks' start.
+fn scheduled(system: System, on: bool) -> (App, ScriptedUpdates, Clocks) {
+    let mut app = app(system);
+    app.saved.user.auto_update = auto_update(on);
+    let script = ScriptedUpdates::new(UpdateState::Idle);
+    script.set_verdict(passed_verdict());
+    app.take_updates(script.seam(), Arc::new(|| {}));
+    app.fraction = Box::new(|| 0.5);
+    let clocks = Clocks::new();
+    schedule_at(&mut app, clocks.now);
+    (app, script, clocks)
+}
+
+/// One pass at `now` as eframe drives a shown window's: `logic` (the
+/// app's logic, then the schedule) and then `ui`.
+fn eframe_pass(ctx: &egui::Context, app: &mut App, now: (Instant, SystemTime)) {
+    frame(ctx, Vec::new(), |ui| {
+        let gaps = app.measure_gaps(now);
+        app.on_logic(ui.ctx(), now.0);
+        app.pass_schedule(gaps);
+        app.on_ui(ui, now);
+    });
+}
+
+/// A shown pass on 버전 with the setting on, where the schedule, the row
+/// and its note all want the check's state and the verdict, reads each
+/// once. A hidden pass (the logic alone) reads each once too: that half
+/// pins only that the count does not grow there.
+#[test]
+fn a_pass_reads_the_check_once_and_the_verdict_once() {
+    let ctx = themed();
+    let (mut app, script, clocks) = scheduled(System::Macos, true);
+    app.set_screen(&ctx, Screen::Version);
+    script.take_reads();
+    eframe_pass(&ctx, &mut app, clocks.now);
+    assert_eq!(script.take_reads(), (1, 1), "a shown pass");
+    let _ = ctx.run_logic(&input(Some(false), false, Vec::new()), |ctx| {
+        let gaps = app.measure_gaps(clocks.now);
+        app.on_logic(ctx, clocks.now.0);
+        app.pass_schedule(gaps);
+    });
+    assert_eq!(script.take_reads(), (1, 1), "a hidden pass");
+}
+
+/// From the first check, taken at 30 s, to the second at the fraction 0.5
+/// of the next window, in minutes.
+const TO_SECOND_CHECK: u32 = DAY_MINUTES + DAY_MINUTES / 2;
+
+#[test]
+fn the_first_scheduled_ask_is_thirty_seconds_after_start_and_not_before() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    logic_passes(&mut app, &mut clocks, 59, HALF_SECOND);
+    assert_eq!(script.asks(), 0, "before 30 s");
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    assert_eq!(*script.asked.borrow(), [(Trigger::Schedule, true)]);
+}
+
+#[test]
+fn one_ask_per_day_at_the_drawn_moment() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    logic_passes(&mut app, &mut clocks, 60, HALF_SECOND);
+    assert_eq!(script.scheduled_asks(), 1);
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, TO_SECOND_CHECK - 1, MINUTE);
+    assert_eq!(script.scheduled_asks(), 1, "before the drawn moment");
+    logic_passes(&mut app, &mut clocks, 1, MINUTE);
+    assert_eq!(script.scheduled_asks(), 2);
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, DAY_MINUTES - 1, MINUTE);
+    assert_eq!(script.scheduled_asks(), 2, "a second in the same day");
+    logic_passes(&mut app, &mut clocks, 1, MINUTE);
+    assert_eq!(script.scheduled_asks(), 3);
+}
+
+#[test]
+fn no_scheduled_ask_reaches_the_seam_while_the_setting_is_off() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, false);
+    logic_passes(&mut app, &mut clocks, 3 * DAY_MINUTES, MINUTE);
+    assert_eq!(script.asks(), 0);
+}
+
+#[test]
+fn no_scheduled_ask_reaches_the_seam_off_macos() {
+    for system in [System::Windows, System::Linux] {
+        let (mut app, script, mut clocks) = scheduled(system, true);
+        assert!(app.schedule.is_none(), "{system:?}: a schedule");
+        logic_passes(&mut app, &mut clocks, 3 * DAY_MINUTES, MINUTE);
+        assert_eq!(script.asks(), 0, "{system:?}");
+    }
+}
+
+#[test]
+fn a_pending_verdict_holds_the_first_check_and_does_not_lose_it() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    script.set_verdict(SelfVerdict::Pending);
+    logic_passes(&mut app, &mut clocks, 10, MINUTE);
+    assert_eq!(script.asks(), 0, "asked while pending");
+    script.set_verdict(passed_verdict());
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    assert_eq!(*script.asked.borrow(), [(Trigger::Schedule, true)]);
+}
+
+#[test]
+fn an_off_verdict_asks_nothing() {
+    for off in SELF_OFFS {
+        let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+        script.set_verdict(SelfVerdict::Off(off));
+        logic_passes(&mut app, &mut clocks, 3 * DAY_MINUTES, MINUTE);
+        assert_eq!(script.asks(), 0, "{off:?}");
+    }
+}
+
+#[test]
+fn a_scheduled_check_due_while_one_is_in_flight_is_not_started_and_stays_due() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    // A press's check, still running at 30 s.
+    script.set(UpdateState::Checking);
+    logic_passes(&mut app, &mut clocks, 60, HALF_SECOND);
+    assert_eq!(script.scheduled_asks(), 1, "not asked at 30 s");
+    logic_passes(&mut app, &mut clocks, 2, HALF_SECOND);
+    assert_eq!(script.scheduled_asks(), 3, "not asked again while due");
+    // That check finishes while the day's check is due: it takes it.
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, TO_SECOND_CHECK - 1, MINUTE);
+    assert_eq!(script.scheduled_asks(), 3, "asked after the check ended");
+    logic_passes(&mut app, &mut clocks, 1, MINUTE);
+    assert_eq!(script.scheduled_asks(), 4, "the next window's check");
+}
+
+#[test]
+fn a_pressed_check_that_finishes_while_one_is_due_takes_it() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    script.set_verdict(SelfVerdict::Pending);
+    logic_passes(&mut app, &mut clocks, 80, HALF_SECOND);
+    app.take_about(&egui::Context::default(), AboutAction::CheckForUpdates);
+    script.finish(UpdateState::UpToDate);
+    script.set_verdict(passed_verdict());
+    logic_passes(&mut app, &mut clocks, TO_SECOND_CHECK - 1, MINUTE);
+    assert_eq!(script.triggers(), [Trigger::Press]);
+    logic_passes(&mut app, &mut clocks, 1, MINUTE);
+    assert_eq!(script.scheduled_asks(), 1, "the next window's check");
+}
+
+#[test]
+fn a_press_finishing_while_off_takes_the_due_check() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, false);
+    logic_passes(&mut app, &mut clocks, 120, HALF_SECOND);
+    app.take_about(&egui::Context::default(), AboutAction::CheckForUpdates);
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    app.saved.user.auto_update = AutoUpdate::On;
+    logic_passes(&mut app, &mut clocks, TO_SECOND_CHECK - 2, MINUTE);
+    assert_eq!(*script.asked.borrow(), [(Trigger::Press, false)]);
+    logic_passes(&mut app, &mut clocks, 2, MINUTE);
+    assert_eq!(script.scheduled_asks(), 1, "the next window's check");
+}
+
+#[test]
+fn a_press_before_the_due_moment_does_not_move_the_schedule() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    logic_passes(&mut app, &mut clocks, 20, HALF_SECOND);
+    app.take_about(&egui::Context::default(), AboutAction::CheckForUpdates);
+    logic_passes(&mut app, &mut clocks, 37, HALF_SECOND);
+    // The press's check finishes at 29 s.
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    assert_eq!(script.triggers(), [Trigger::Press], "before 30 s");
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    assert_eq!(script.triggers(), [Trigger::Press, Trigger::Schedule]);
+}
+
+#[test]
+fn a_failed_scheduled_check_is_not_asked_again_before_the_next_day() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    logic_passes(&mut app, &mut clocks, 60, HALF_SECOND);
+    script.finish(UpdateState::Failed(FailureKind::Connect));
+    logic_passes(&mut app, &mut clocks, TO_SECOND_CHECK - 1, MINUTE);
+    assert_eq!(script.scheduled_asks(), 1);
+    logic_passes(&mut app, &mut clocks, 1, MINUTE);
+    assert_eq!(script.scheduled_asks(), 2);
+}
+
+#[test]
+fn a_refused_scheduled_ask_is_not_taken() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    script.offered.set(false);
+    logic_passes(&mut app, &mut clocks, 60, HALF_SECOND);
+    assert_eq!(script.scheduled_asks(), 1);
+    logic_passes(&mut app, &mut clocks, 3, HALF_SECOND);
+    assert_eq!(script.scheduled_asks(), 4, "taken though refused");
+    assert_eq!(script.snapshot_state(), UpdateState::Idle);
+}
+
+#[test]
+fn turning_the_setting_off_stops_the_asks_at_once() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    logic_passes(&mut app, &mut clocks, 60, HALF_SECOND);
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, 60, MINUTE);
+    app.saved.user.auto_update = AutoUpdate::Off;
+    logic_passes(&mut app, &mut clocks, 3 * DAY_MINUTES, MINUTE);
+    assert_eq!(script.asks(), 1);
+}
+
+#[test]
+fn turning_off_during_a_scheduled_check_lets_it_finish_and_asks_nothing_more() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    logic_passes(&mut app, &mut clocks, 60, HALF_SECOND);
+    assert_eq!(script.snapshot_state(), UpdateState::Checking);
+    app.saved.user.auto_update = AutoUpdate::Off;
+    logic_passes(&mut app, &mut clocks, 10, HALF_SECOND);
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, 3 * DAY_MINUTES, MINUTE);
+    assert_eq!(script.asks(), 1);
+    assert_eq!(script.snapshot_state(), UpdateState::UpToDate);
+}
+
+#[test]
+fn time_spent_off_counts_and_an_overdue_check_is_asked_when_turned_on() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, false);
+    logic_passes(&mut app, &mut clocks, 10, MINUTE);
+    assert_eq!(script.asks(), 0);
+    app.saved.user.auto_update = AutoUpdate::On;
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    assert_eq!(*script.asked.borrow(), [(Trigger::Schedule, true)]);
+}
+
+#[test]
+fn a_week_off_asks_once_when_turned_on() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, false);
+    logic_passes(&mut app, &mut clocks, 7 * DAY_MINUTES, MINUTE);
+    app.saved.user.auto_update = AutoUpdate::On;
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    assert_eq!(script.scheduled_asks(), 1);
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, 60, MINUTE);
+    assert_eq!(script.scheduled_asks(), 1);
+}
+
+#[test]
+fn off_and_on_again_within_a_day_asks_nothing_more() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    logic_passes(&mut app, &mut clocks, 60, HALF_SECOND);
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, 60, MINUTE);
+    app.saved.user.auto_update = AutoUpdate::Off;
+    logic_passes(&mut app, &mut clocks, 60, MINUTE);
+    app.saved.user.auto_update = AutoUpdate::On;
+    logic_passes(&mut app, &mut clocks, TO_SECOND_CHECK - 121, MINUTE);
+    assert_eq!(script.asks(), 1);
+}
+
+#[test]
+fn turned_on_before_the_due_moment_waits_out_the_rest() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, false);
+    logic_passes(&mut app, &mut clocks, 20, HALF_SECOND);
+    app.saved.user.auto_update = AutoUpdate::On;
+    logic_passes(&mut app, &mut clocks, 39, HALF_SECOND);
+    assert_eq!(script.asks(), 0, "before 30 s");
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    assert_eq!(*script.asked.borrow(), [(Trigger::Schedule, true)]);
+}
+
+#[test]
+fn a_sleep_of_days_asks_once() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    logic_passes(&mut app, &mut clocks, 60, HALF_SECOND);
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    // Asleep: the wall clock runs on, the monotonic one stands.
+    clocks.now.1 += Duration::from_secs(3 * 24 * 60 * 60);
+    schedule_at(&mut app, clocks.now);
+    assert_eq!(script.scheduled_asks(), 2);
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, 60, MINUTE);
+    assert_eq!(script.scheduled_asks(), 2);
+}
+
+#[test]
+fn a_wall_clock_set_back_does_not_stall_the_asks() {
+    let (mut app, script, mut clocks) = scheduled(System::Macos, true);
+    logic_passes(&mut app, &mut clocks, 60, HALF_SECOND);
+    script.finish(UpdateState::UpToDate);
+    logic_passes(&mut app, &mut clocks, 60, MINUTE);
+    clocks.now.1 -= Duration::from_secs(24 * 60 * 60);
+    logic_passes(&mut app, &mut clocks, TO_SECOND_CHECK - 61, MINUTE);
+    assert_eq!(script.scheduled_asks(), 1);
+    logic_passes(&mut app, &mut clocks, 1, MINUTE);
+    assert_eq!(script.scheduled_asks(), 2);
+}
+
+/// [`scheduled`] with the window's real wake, as `run` gives it, and a
+/// context to draw passes in.
+fn scheduled_drawn(on: bool) -> (egui::Context, App, ScriptedUpdates, Clocks) {
+    let ctx = themed();
+    let (mut app, script, clocks) = scheduled(System::Macos, on);
+    app.take_updates(script.seam(), Arc::from(waker(&ctx)));
+    pass_of(&ctx, &mut app);
+    (ctx, app, script, clocks)
+}
+
+/// The wake the check's thread calls, and the drawn pass it brings, start
+/// no check: with the setting off over three days (woken every minute and
+/// drawn every hour), and with it on before the first check is due.
+#[test]
+fn the_wake_never_asks() {
+    let (ctx, mut app, script, mut clocks) = scheduled_drawn(false);
+    for minute in 0..3 * DAY_MINUTES {
+        script.wake();
+        if minute % 60 == 0 {
+            pass_of(&ctx, &mut app);
+        }
+        logic_passes(&mut app, &mut clocks, 1, MINUTE);
+    }
+    assert_eq!(script.asks(), 0, "off");
+    let (ctx, mut app, script, mut clocks) = scheduled_drawn(true);
+    for _ in 0..58 {
+        for _ in 0..10 {
+            script.wake();
+        }
+        pass_of(&ctx, &mut app);
+        logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    }
+    assert_eq!(script.asks(), 0, "on, before 30 s");
+}
+
+/// 끄기 chosen on the Settings screen, as a user clicks it, keeps the
+/// schedule from asking and is the stored setting.
+#[test]
+fn turning_off_in_settings_stops_the_scheduled_ask() {
+    let (ctx, mut app, script, mut clocks) = scheduled_drawn(true);
+    app.strings = Strings::for_system(Locale::Ko, System::Macos);
+    app.set_screen(&ctx, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    choose_row(&ctx, &mut app, "settings-auto-update-off");
+    logic_passes(&mut app, &mut clocks, 3 * DAY_MINUTES, MINUTE);
+    assert_eq!(script.scheduled_asks(), 0);
+    assert_eq!(app.saved.user.auto_update, AutoUpdate::Off);
+}
+
+#[test]
+fn the_scripted_seams_refuse_the_schedule() {
+    use crate::updater::Asked as Answer;
+    let seams = [
+        UpdateSeam::answering(UpdateState::UpToDate),
+        UpdateSeam::answering_newer("0.2.0", "2026-12-31").expect("a seam"),
+    ];
+    for seam in seams {
+        let woken = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&woken);
+        (seam.set_wake)(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+        for setting_on in [false, true] {
+            assert_eq!(
+                (seam.ask_update)(Trigger::Schedule, setting_on),
+                Answer::Refused
+            );
+        }
+        assert_eq!((seam.snapshot)(), (UpdateState::Idle, 0, None));
+        assert_eq!(woken.load(Ordering::SeqCst), 0);
+        assert_eq!((seam.verdict)(), SelfVerdict::Pending);
+        assert_eq!((seam.ask_update)(Trigger::Press, true), Answer::Started);
+    }
+    let none = UpdateSeam::unavailable();
+    assert_eq!(
+        (none.ask_update)(Trigger::Schedule, true),
+        Answer::Unavailable
+    );
+    assert_eq!((none.verdict)(), SelfVerdict::Pending);
+}
+
+#[test]
+fn a_press_passes_the_live_setting() {
+    for system in SYSTEMS {
+        let (mut app, script, _) = scheduled(system, true);
+        let ctx = egui::Context::default();
+        app.take_about(&ctx, AboutAction::CheckForUpdates);
+        script.finish(UpdateState::UpToDate);
+        app.saved.user.auto_update = AutoUpdate::Off;
+        app.take_about(&ctx, AboutAction::CheckForUpdates);
+        let macos = system == System::Macos;
+        let expected = [(Trigger::Press, macos), (Trigger::Press, false)];
+        assert_eq!(*script.asked.borrow(), expected, "{system:?}");
+    }
+}
+
+#[test]
+fn choosing_on_off_macos_changes_nothing_but_the_stored_setting() {
+    for system in [System::Windows, System::Linux] {
+        let (mut app, script, mut clocks) = scheduled(system, false);
+        for on in [true, false, true] {
+            app.saved.user.auto_update = auto_update(on);
+            logic_passes(&mut app, &mut clocks, DAY_MINUTES, MINUTE);
+            assert!(app.schedule.is_none(), "{system:?}");
+        }
+        assert_eq!(script.asks(), 0, "{system:?}");
+        assert_eq!(app.saved.user.auto_update, AutoUpdate::On, "{system:?}");
+    }
+}
+
+#[test]
+fn take_updates_makes_a_schedule_only_where_offered() {
+    for system in SYSTEMS {
+        let mut app = app(system);
+        assert!(app.schedule.is_none(), "{system:?} before");
+        let script = ScriptedUpdates::new(UpdateState::Idle);
+        app.take_updates(script.seam(), Arc::new(|| {}));
+        assert_eq!(
+            app.schedule.is_some(),
+            system == System::Macos,
+            "{system:?}"
+        );
+    }
+}
+
+#[test]
+fn take_updates_makes_none_over_an_unavailable_seam() {
+    let mut app = app(System::Macos);
+    app.take_updates(UpdateSeam::unavailable(), Arc::new(|| {}));
+    assert!(app.schedule.is_none());
+    let script = ScriptedUpdates::new(UpdateState::Unavailable);
+    app.take_updates(script.seam(), Arc::new(|| {}));
+    assert!(app.schedule.is_none());
+}
+
+/// Settings draws the 자동 업데이트 group on macOS only, whatever is stored.
+#[test]
+fn the_auto_update_group_shows_on_macos_only() {
+    for system in SYSTEMS {
+        for stored in [AutoUpdate::On, AutoUpdate::Off] {
+            let ctx = themed();
+            let mut app = app(system);
+            app.saved.user.auto_update = stored;
+            app.set_screen(&ctx, Screen::Settings);
+            let tree = pass_of(&ctx, &mut app);
+            let group = app.strings.label("settings-auto-update");
+            let shown = tree
+                .nodes
+                .iter()
+                .any(|node| node.role() == Role::RadioGroup && node.label() == Some(&group));
+            assert_eq!(shown, system == System::Macos, "{system:?} {stored:?}");
+        }
     }
 }
 
@@ -12865,10 +15502,107 @@ fn help_region<'a>(tree: &'a Tree, app: &App) -> (NodeId, &'a Node) {
 /// The index of Help's last section.
 const LAST_SECTION: usize = help_view::SECTIONS.len() - 1;
 
-/// The bounds of the heading of section `index` of Help in `tree`.
-fn help_heading(tree: &Tree, app: &App, index: usize) -> Rect {
+/// The row of section `index` of Help in `tree`: the disclosure node named
+/// by the section's question, and its id.
+fn help_row<'a>(tree: &'a Tree, app: &App, index: usize) -> (NodeId, &'a Node) {
     let name = app.strings.label(help_view::SECTIONS[index].heading);
-    bounds_of(tree, Role::Heading, &name)
+    node_of(tree, Role::DisclosureTriangle, &name).unwrap_or_else(|| panic!("no row {index}"))
+}
+
+/// The bounds of Help's row `index` in `tree`.
+fn row_rect(tree: &Tree, app: &App, index: usize) -> Rect {
+    bounds(help_row(tree, app, index).1)
+}
+
+/// Whether Help's row `index` is open in `tree`, by its expanded state.
+fn is_open(tree: &Tree, app: &App, index: usize) -> bool {
+    help_row(tree, app, index).1.is_expanded() == Some(true)
+}
+
+/// Whether each of Help's rows is open in `tree`, in order.
+fn open_states(tree: &Tree, app: &App) -> Vec<bool> {
+    (0..help_view::SECTIONS.len())
+        .map(|index| is_open(tree, app, index))
+        .collect()
+}
+
+/// A click at the centre of Help's row `index`, then a settled pass; that
+/// pass's tree.
+fn open_row(ctx: &egui::Context, app: &mut App, index: usize) -> Tree {
+    let at = row_rect(&pass_of(ctx, app), app, index).center();
+    click(ctx, at, |ui| app.both(ui));
+    pass_of(ctx, app)
+}
+
+/// One pass in which an assistive client asks `action` of Help's row
+/// `index`, then a settled pass; that pass's tree.
+fn ask_row(
+    ctx: &egui::Context,
+    app: &mut App,
+    index: usize,
+    action: egui::accesskit::Action,
+) -> Tree {
+    let (target, _) = help_row(&pass_of(ctx, app), app, index);
+    let request = egui::accesskit::ActionRequest {
+        action,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: target,
+        data: None,
+    };
+    key_then_settle(ctx, app, vec![Event::AccessKitActionRequest(request)])
+}
+
+/// Opens every row of Help, last first, by an assistive client's Expand,
+/// which reaches a row out of view; each act brings its row into view, so
+/// the page ends at its top with the first row's. The last tree.
+fn open_every_row(ctx: &egui::Context, app: &mut App) -> Tree {
+    let mut tree = pass_of(ctx, app);
+    for index in (0..help_view::SECTIONS.len()).rev() {
+        tree = ask_row(ctx, app, index, egui::accesskit::Action::Expand);
+    }
+    assert!(open_states(&tree, app).iter().all(|open| *open));
+    tree
+}
+
+/// The ids under `root` in reading order (depth first, children in their
+/// order), `root` not included.
+fn reading_order(tree: &Tree, root: NodeId) -> Vec<NodeId> {
+    let children = |id: NodeId| {
+        tree.node(id)
+            .map_or(Vec::new(), |node| node.children().to_vec())
+    };
+    let mut stack: Vec<NodeId> = children(root).into_iter().rev().collect();
+    let mut order = Vec::new();
+    while let Some(id) = stack.pop() {
+        order.push(id);
+        stack.extend(children(id).into_iter().rev());
+    }
+    order
+}
+
+/// The id of the first node of `tree` that shows `text` ([`shows`]).
+fn id_showing(tree: &Tree, text: &str) -> Option<NodeId> {
+    let at = tree.nodes.iter().position(|node| shows(node, text))?;
+    Some(tree.ids[at])
+}
+
+/// Passes of `app` with no input until Help's first row stops moving: egui
+/// spreads a wheel's scroll over the passes after it. The last tree.
+fn help_at_rest(ctx: &egui::Context, app: &mut App) -> Tree {
+    let mut tree = pass_of(ctx, app);
+    for _ in 0..60 {
+        let before = row_rect(&tree, app, 0).top();
+        tree = pass_of(ctx, app);
+        if row_rect(&tree, app, 0).top() == before {
+            return tree;
+        }
+    }
+    panic!("Help never came to rest");
+}
+
+/// Whether `rect` lies wholly inside `area`, top to bottom.
+fn within(rect: Rect, area: Rect) -> bool {
+    rect.top() >= area.top() && rect.bottom() <= area.bottom()
 }
 
 /// One pass of `app` with `events`, then one with none; the second's tree,
@@ -12923,10 +15657,10 @@ fn escape_on_help_goes_to_main() {
 }
 
 #[test]
-fn escape_on_the_focused_help_region_unfocuses_then_goes_back() {
+fn escape_on_a_focused_help_row_unfocuses_then_goes_back() {
     let (ctx, mut app) = on_help(System::Windows, Locale::En);
-    let title = app.strings.label(help_view::TITLE_ID);
-    tab_to(&ctx, &mut app, &title);
+    let first = app.strings.label(help_view::SECTIONS[0].heading);
+    tab_to(&ctx, &mut app, &first);
     escape(&ctx, &mut app);
     assert_eq!(app.screen, Screen::Help);
     assert_eq!(ctx.memory(|memory| memory.focused()), None);
@@ -13000,20 +15734,23 @@ fn tray_help_while_hidden_shows_the_window_on_help() {
     assert_eq!(starts.load(Ordering::SeqCst), 1, "a loop for Help");
 }
 
-/// The tray's Help from About ends About's visit (its update result is not
-/// kept for a later visit), and Back from Help goes to the main screen.
+/// The tray's Help from 버전 ends 버전's visit (what the visit began with
+/// is dropped), and Back from Help goes to the main screen.
 #[test]
-fn tray_help_from_about_then_back_goes_to_main() {
+fn tray_help_from_version_then_back_goes_to_main() {
     let ctx = themed();
     let mut app = app(System::Macos);
     let record = tray_on(&mut app);
-    app.set_screen(&ctx, Screen::About);
-    app.update_shown_this_visit = true;
+    app.updates = ScriptedUpdates::new(UpdateState::Idle).seam();
+    app.set_screen(&ctx, Screen::Version);
     pass_of(&ctx, &mut app);
+    assert!(app.update_at_entry.is_some(), "no visit began");
+    assert!(app.install_at_entry.is_some(), "no visit began");
     record.borrow_mut().queued.push(TrayEvent::Help);
     pass_of(&ctx, &mut app);
     assert_eq!(app.screen, Screen::Help);
-    assert!(!app.update_shown_this_visit);
+    assert!(app.update_at_entry.is_none());
+    assert!(app.install_at_entry.is_none());
     press(&ctx, &mut app, "window-back");
     assert_eq!(app.screen, Screen::Main);
 }
@@ -13032,9 +15769,10 @@ fn tray_help_under_the_refusal_keeps_the_dialog_focused() {
 }
 
 /// The bar's title node keeps its id from the main screen to Help, where
-/// it is a polite heading named Help; it is the only live node there.
+/// it is a polite heading named Help; it is the only live node there, with
+/// the rows closed and with them open.
 #[test]
-fn the_help_title_is_announced_and_is_the_only_live_node() {
+fn the_help_title_is_still_the_only_live_node() {
     let ctx = themed();
     let mut app = app(System::Macos);
     let name = app.strings.label("window-app-name");
@@ -13045,51 +15783,447 @@ fn the_help_title_is_announced_and_is_the_only_live_node() {
         .position(|node| node.value() == Some(&name));
     let main = tree.ids[at.expect("no app name")];
     press(&ctx, &mut app, "window-help");
-    let tree = pass_of(&ctx, &mut app);
     let title = app.strings.label(help_view::TITLE_ID);
-    let live: Vec<(NodeId, Role, Option<&str>)> = tree
-        .ids
-        .iter()
-        .zip(&tree.nodes)
-        .filter(|(_, node)| node.live() == Some(Live::Polite))
-        .map(|(id, node)| (*id, node.role(), node.label()))
-        .collect();
-    assert_eq!(live, [(main, Role::Heading, Some(title.as_str()))]);
-    assert_eq!(tree.nodes.iter().filter(|n| n.live().is_some()).count(), 1);
+    let closed = pass_of(&ctx, &mut app);
+    let open = open_every_row(&ctx, &mut app);
+    for tree in [closed, open] {
+        let live: Vec<(NodeId, Role, Option<&str>)> = tree
+            .ids
+            .iter()
+            .zip(&tree.nodes)
+            .filter(|(_, node)| node.live() == Some(Live::Polite))
+            .map(|(id, node)| (*id, node.role(), node.label()))
+            .collect();
+        assert_eq!(live, [(main, Role::Heading, Some(title.as_str()))]);
+        assert_eq!(tree.nodes.iter().filter(|n| n.live().is_some()).count(), 1);
+    }
 }
 
 #[test]
-fn help_shows_its_sections_in_order_in_each_language() {
-    for locale in [Locale::En, Locale::Ko] {
-        let (ctx, mut app) = on_help(System::Windows, locale);
+fn help_opens_with_every_row_closed_and_no_answer_in_the_tree() {
+    let cases = SYSTEMS
+        .into_iter()
+        .flat_map(|system| [Locale::En, Locale::Ko].map(|locale| (system, locale)));
+    for (system, locale) in cases {
+        let (ctx, mut app) = on_help(system, locale);
         let tree = pass_of(&ctx, &mut app);
-        let count = help_view::SECTIONS.len();
-        let tops: Vec<f32> = (0..count)
-            .map(|i| help_heading(&tree, &app, i).top())
-            .collect();
-        assert!(tops.is_sorted_by(|a, b| a < b), "{locale:?}: {tops:?}");
-        for (index, section) in help_view::SECTIONS.iter().enumerate() {
-            let next = tops.get(index + 1).copied().unwrap_or(f32::INFINITY);
-            let mut below = tops[index];
-            for id in section.paragraphs {
-                let text = app.strings.label(id);
-                let node = showing(&tree, &text).unwrap_or_else(|| panic!("{locale:?} {id}"));
-                let top = bounds(node).top();
-                assert!(below < top && top < next, "{locale:?} {id}");
-                below = top;
-            }
+        let case = (system, locale);
+        assert_eq!(open_states(&tree, &app), [false; 9], "{case:?}");
+        for index in 0..help_view::SECTIONS.len() {
+            let height = row_rect(&tree, &app, index).height();
+            assert!(height >= tokens::size::ROW_MIN, "{case:?} {index}");
+        }
+        for id in help_view::SECTIONS.iter().flat_map(|s| s.paragraphs) {
+            let text = app.strings.label(id);
+            assert!(showing(&tree, &text).is_none(), "{case:?} {id} in the tree");
+            assert!(
+                painted_texts(&tree, &text).is_empty(),
+                "{case:?} {id} painted"
+            );
         }
     }
 }
 
 #[test]
-fn every_help_heading_is_a_heading_named_by_its_label() {
+fn every_row_is_a_disclosure_named_by_its_question_with_its_state() {
     let (ctx, mut app) = on_help(System::Macos, Locale::En);
+    let closed = pass_of(&ctx, &mut app);
+    let open = open_every_row(&ctx, &mut app);
+    for (tree, state) in [(closed, false), (open, true)] {
+        for (index, section) in help_view::SECTIONS.iter().enumerate() {
+            let (_, node) = help_row(&tree, &app, index);
+            assert_eq!(node.value(), None, "{}", section.heading);
+            assert_eq!(node.is_expanded(), Some(state), "{}", section.heading);
+            let name = app.strings.label(section.heading);
+            assert!(node_of(&tree, Role::Heading, &name).is_none(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn the_rows_advertise_expand_and_collapse() {
+    use egui::accesskit::Action;
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
     let tree = pass_of(&ctx, &mut app);
-    for section in &help_view::SECTIONS {
-        let name = app.strings.label(section.heading);
-        let (_, node) = node_of(&tree, Role::Heading, &name).expect(section.heading);
-        assert_eq!(node.value(), None, "{}", section.heading);
+    for index in 0..help_view::SECTIONS.len() {
+        let (_, node) = help_row(&tree, &app, index);
+        for action in [
+            Action::Focus,
+            Action::Click,
+            Action::Expand,
+            Action::Collapse,
+        ] {
+            assert!(node.supports_action(action), "{index} {action:?}");
+        }
+    }
+}
+
+/// Windows' bridge reports the expanded state; macOS's and Linux's carry
+/// only `toggled` for this role, so they are told the state there too,
+/// and Windows is not (it would add a Toggle pattern beside ExpandCollapse).
+#[test]
+fn each_system_is_told_the_state_in_the_field_its_bridge_reports() {
+    use egui::accesskit::Toggled;
+    for system in SYSTEMS {
+        let (ctx, mut app) = on_help(system, Locale::En);
+        let closed = pass_of(&ctx, &mut app);
+        let open = open_row(&ctx, &mut app, 0);
+        for (tree, state, toggled) in [(closed, false, Toggled::False), (open, true, Toggled::True)]
+        {
+            let (_, node) = help_row(&tree, &app, 0);
+            assert_eq!(node.is_expanded(), Some(state), "{system:?}");
+            let wanted = (system != System::Windows).then_some(toggled);
+            assert_eq!(node.toggled(), wanted, "{system:?} {state}");
+            assert_eq!(node.value(), None, "{system:?}");
+        }
+    }
+}
+
+/// Lucide's chevron at the row's end, as Settings' rows place theirs:
+/// pointing down while closed, the same shapes turned half a turn while
+/// open.
+#[test]
+fn the_chevron_points_down_closed_and_up_open_at_the_trailing_edge() {
+    use crate::window::icons::{self, Icon};
+    use crate::window::info_view::CHEVRON;
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    let colour = tokens::palette(egui::Theme::Light).fg_neutral.color32();
+    let centre = |rect: Rect| {
+        pos2(
+            rect.right() - tokens::space::X4 - CHEVRON / 2.0,
+            rect.center().y,
+        )
+    };
+    let tree = pass_of(&ctx, &mut app);
+    let at = centre(row_rect(&tree, &app, 0));
+    assert!(icons::is_painted(
+        &tree,
+        Icon::ChevronDown,
+        at,
+        CHEVRON,
+        colour
+    ));
+    assert!(!icons::is_painted_turned(
+        &tree,
+        Icon::ChevronDown,
+        at,
+        CHEVRON,
+        colour
+    ));
+    let tree = open_row(&ctx, &mut app, 0);
+    let at = centre(row_rect(&tree, &app, 0));
+    assert!(icons::is_painted_turned(
+        &tree,
+        Icon::ChevronDown,
+        at,
+        CHEVRON,
+        colour
+    ));
+    assert!(!icons::is_painted(
+        &tree,
+        Icon::ChevronDown,
+        at,
+        CHEVRON,
+        colour
+    ));
+}
+
+/// The answer's paragraphs lie between the row and the next one, which
+/// moves down by exactly their padded height: an answer clipped, or drawn
+/// over the next row, fails. No other row opens.
+#[test]
+fn a_click_on_a_row_opens_its_answer_under_it_and_only_its_own() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    let next_before = row_rect(&pass_of(&ctx, &mut app), &app, 1).top();
+    let tree = open_row(&ctx, &mut app, 0);
+    let mut wanted = vec![false; 9];
+    wanted[0] = true;
+    assert_eq!(open_states(&tree, &app), wanted);
+    let (row, next) = (row_rect(&tree, &app, 0), row_rect(&tree, &app, 1));
+    let mut height = 0.0;
+    for id in help_view::SECTIONS[0].paragraphs {
+        let text = app.strings.label(id);
+        let node = showing(&tree, &text).unwrap_or_else(|| panic!("no {id}"));
+        let rect = bounds(node);
+        assert!(
+            row.bottom() <= rect.top() && rect.bottom() <= next.top(),
+            "{id}"
+        );
+        height += rect.height() + 2.0 * tokens::space::X3;
+    }
+    assert!((next.top() - next_before - height).abs() < 0.5, "{height}");
+    for id in help_view::SECTIONS[1..].iter().flat_map(|s| s.paragraphs) {
+        assert!(showing(&tree, &app.strings.label(id)).is_none(), "{id}");
+    }
+}
+
+#[test]
+fn a_second_click_closes_it() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    let next_before = row_rect(&pass_of(&ctx, &mut app), &app, 1).top();
+    open_row(&ctx, &mut app, 0);
+    let tree = open_row(&ctx, &mut app, 0);
+    assert_eq!(open_states(&tree, &app), [false; 9]);
+    assert_eq!(row_rect(&tree, &app, 1).top(), next_before);
+    for id in help_view::SECTIONS[0].paragraphs {
+        assert!(showing(&tree, &app.strings.label(id)).is_none(), "{id}");
+    }
+}
+
+#[test]
+fn rows_open_independently() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    open_row(&ctx, &mut app, 0);
+    let tree = open_row(&ctx, &mut app, 2);
+    let mut wanted = vec![false; 9];
+    wanted[0] = true;
+    wanted[2] = true;
+    assert_eq!(open_states(&tree, &app), wanted);
+    let tree = open_row(&ctx, &mut app, 0);
+    wanted[0] = false;
+    assert_eq!(open_states(&tree, &app), wanted);
+}
+
+/// The tree of the very pass that handled a click, Enter, an assistive
+/// Expand or Collapse already tells the row's new state (`expanded`, and
+/// on macOS `toggled`) and holds the answer exactly when it is open: a
+/// screen reader hears the change from that pass, not from a later one.
+#[test]
+fn the_pass_that_toggles_a_row_already_tells_its_new_state() {
+    use egui::accesskit::{Action, Toggled};
+    let (ctx, mut app) = on_help(System::Macos, Locale::En);
+    let check = |tree: &Tree, app: &App, open: bool, how: &str| {
+        let (_, node) = help_row(tree, app, 0);
+        assert_eq!(node.is_expanded(), Some(open), "{how}");
+        let toggled = if open { Toggled::True } else { Toggled::False };
+        assert_eq!(node.toggled(), Some(toggled), "{how}");
+        for id in help_view::SECTIONS[0].paragraphs {
+            let shown = showing(tree, &app.strings.label(id)).is_some();
+            assert_eq!(shown, open, "{how} {id}");
+        }
+    };
+    // `click` returns the tree of its last pass, the release's, which is
+    // the pass that handles the click.
+    let at = row_rect(&pass_of(&ctx, &mut app), &app, 0).center();
+    let tree = click(&ctx, at, |ui| app.both(ui));
+    check(&tree, &app, true, "click");
+    let first = app.strings.label(help_view::SECTIONS[0].heading);
+    tab_to(&ctx, &mut app, &first);
+    let tree = frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+    check(&tree, &app, false, "Enter");
+    for (action, open) in [(Action::Expand, true), (Action::Collapse, false)] {
+        let (target, _) = help_row(&pass_of(&ctx, &mut app), &app, 0);
+        let request = egui::accesskit::ActionRequest {
+            action,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: target,
+            data: None,
+        };
+        let events = vec![Event::AccessKitActionRequest(request)];
+        let tree = frame(&ctx, events, |ui| app.both(ui));
+        check(&tree, &app, open, &format!("{action:?}"));
+    }
+}
+
+/// A first press of Enter or Space toggles the focused row; a held key's
+/// repeat does not, and Enter and Space in one pass toggle once.
+#[test]
+fn enter_and_space_toggle_the_focused_row_once_per_press() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    let first = app.strings.label(help_view::SECTIONS[0].heading);
+    tab_to(&ctx, &mut app, &first);
+    let mut wanted = vec![false; 9];
+    let mut press_and_check = |app: &mut App, events: Vec<Event>, open: bool| {
+        let tree = key_then_settle(&ctx, app, events);
+        wanted[0] = open;
+        assert_eq!(open_states(&tree, app), wanted);
+    };
+    press_and_check(&mut app, key(Key::Enter), true);
+    press_and_check(&mut app, key(Key::Space), false);
+    let mut both = key(Key::Enter);
+    both.extend(key(Key::Space));
+    press_and_check(&mut app, both, true);
+    // Held down: the first press, then the system's repeats, no release.
+    press_and_check(&mut app, pressed(Key::Enter, false), false);
+    for _ in 0..3 {
+        press_and_check(&mut app, pressed(Key::Enter, true), false);
+    }
+}
+
+/// The region keeps its group node named by the title, round the rows,
+/// but it is no Tab stop of its own.
+#[test]
+fn the_help_region_is_a_group_named_by_the_title_and_no_tab_stop() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    let title = app.strings.label(help_view::TITLE_ID);
+    let tree = pass_of(&ctx, &mut app);
+    let (_, region) = help_region(&tree, &app);
+    assert_eq!(region.role(), Role::Group);
+    assert!(!region.supports_action(egui::accesskit::Action::Focus));
+    for _ in 0..14 {
+        let tree = frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+        let focused = tree.focus.as_ref().and_then(|node| node.label());
+        assert_ne!(focused, Some(title.as_str()), "Tab landed on the region");
+    }
+}
+
+#[test]
+fn tab_goes_through_the_bar_then_the_nine_rows_in_order() {
+    for system in SYSTEMS {
+        let (ctx, mut app) = on_help(system, Locale::En);
+        let names: Vec<String> = help_view::SECTIONS
+            .iter()
+            .map(|section| app.strings.label(section.heading))
+            .collect();
+        let mut reached = false;
+        for _ in 0..12 {
+            let tree = frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+            let focus = tree.focus.as_ref().expect("Tab left nothing focused");
+            if focus.label() == Some(names[0].as_str()) {
+                reached = true;
+                break;
+            }
+            assert_eq!(focus.role(), Role::Button, "{system:?}");
+            assert!(bounds(focus).bottom() <= tokens::size::TOPBAR, "{system:?}");
+        }
+        assert!(reached, "{system:?}: Tab never reached the first row");
+        for name in &names[1..] {
+            let tree = frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+            assert_eq!(focused_name(&tree).as_ref(), Some(name), "{system:?}");
+        }
+        // Tab from the last stop: egui hands the focus to the first stop
+        // that asks for it in the next pass (`Focus::interested_in_focus`).
+        frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+        let tree = pass_of(&ctx, &mut app);
+        let back = app.strings.label("window-back");
+        assert_eq!(focused_name(&tree), Some(back), "{system:?}");
+    }
+}
+
+/// The ring follows the row's focus, as on every other row of the window:
+/// a click alone gives no focus and so no ring; a row focused by Tab and
+/// then clicked keeps both.
+#[test]
+fn a_focused_row_shows_the_ring_and_a_click_alone_shows_none() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    let first = app.strings.label(help_view::SECTIONS[0].heading);
+    let tree = pass_of(&ctx, &mut app);
+    let row = row_rect(&tree, &app, 0);
+    assert!(!ring_round(&tree, row), "a ring without focus");
+    let trees = click_all(&ctx, &mut app, row.center());
+    assert!(
+        !trees.iter().any(|tree| ring_round(tree, row)),
+        "a click's ring"
+    );
+    assert!(
+        !ring_round(&pass_of(&ctx, &mut app), row),
+        "a ring after a click"
+    );
+    tab_to(&ctx, &mut app, &first);
+    let tree = pass_of(&ctx, &mut app);
+    let row = row_rect(&tree, &app, 0);
+    assert!(
+        row_ring(&tree, row),
+        "no ring after Tab, or not at the inset"
+    );
+    click(&ctx, row.center(), |ui| app.both(ui));
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(focused_name(&tree), Some(first));
+    assert!(row_ring(&tree, row), "the click took the ring");
+}
+
+/// Whether `tree` paints the focus ring of a row at `row` exactly where the
+/// window's other rows paint theirs: round `row` shrunk by
+/// `settings_view::RING_INSET`, the stroke's rect 2 points out of that
+/// (`group::focus_ring` draws it 2 out, 2 wide).
+fn row_ring(tree: &Tree, row: Rect) -> bool {
+    use crate::window::settings_view::RING_INSET;
+    let ring = tokens::palette(egui::Theme::Light)
+        .stroke_focus_ring
+        .color32();
+    let wanted = row.shrink(RING_INSET).expand(2.0);
+    let near =
+        |a: Rect, b: Rect| (a.min - b.min).length() < 0.01 && (a.max - b.max).length() < 0.01;
+    every_shape(tree).into_iter().any(|shape| match shape {
+        egui::Shape::Rect(rect) => rect.stroke.color == ring && near(rect.rect, wanted),
+        _ => false,
+    })
+}
+
+#[test]
+fn help_shows_its_sections_in_order_in_each_language() {
+    let cases = SYSTEMS
+        .into_iter()
+        .flat_map(|system| [Locale::En, Locale::Ko].map(|locale| (system, locale)));
+    for (system, locale) in cases {
+        let (ctx, mut app) = on_help(system, locale);
+        let case = (system, locale);
+        let count = help_view::SECTIONS.len();
+        let tops = |tree: &Tree, app: &App| -> Vec<f32> {
+            (0..count).map(|i| row_rect(tree, app, i).top()).collect()
+        };
+        let closed = tops(&pass_of(&ctx, &mut app), &app);
+        assert!(closed.is_sorted_by(|a, b| a < b), "{case:?}: {closed:?}");
+        let tree = open_every_row(&ctx, &mut app);
+        let open = tops(&tree, &app);
+        let (region, _) = help_region(&tree, &app);
+        let mut expected = Vec::new();
+        for (index, section) in help_view::SECTIONS.iter().enumerate() {
+            let next = open.get(index + 1).copied().unwrap_or(f32::INFINITY);
+            let mut below = row_rect(&tree, &app, index).bottom();
+            expected.push(help_row(&tree, &app, index).0);
+            // The order expected is `HELP_IDS`'s, not the drawn list's own,
+            // so a reordered section fails.
+            let shown = help_view::HELP_IDS
+                .iter()
+                .filter(|id| section.paragraphs.contains(id))
+                .filter(|id| help_view::shown_on(id, system));
+            for id in shown {
+                let text = app.strings.label(id);
+                let node = showing(&tree, &text).unwrap_or_else(|| panic!("{case:?} {id}"));
+                let top = bounds(node).top();
+                assert!(below <= top && top < next, "{case:?} {id}");
+                below = top;
+                expected.extend(id_showing(&tree, &text));
+            }
+        }
+        // In the tree too: each open answer's nodes come right after its
+        // row's and before the next row's.
+        let order: Vec<NodeId> = reading_order(&tree, region)
+            .into_iter()
+            .filter(|id| expected.contains(id))
+            .collect();
+        assert_eq!(order, expected, "{case:?}");
+        // And nothing more: no paragraph this system is not given (nor any
+        // other text) stands under an open row.
+        for id in help_view::SECTIONS.iter().flat_map(|s| s.paragraphs) {
+            if !help_view::shown_on(id, system) {
+                let text = app.strings.label(id);
+                assert!(showing(&tree, &text).is_none(), "{case:?} {id}");
+            }
+        }
+        for id in reading_order(&tree, region) {
+            let label = tree.node(id).is_some_and(|node| node.role() == Role::Label);
+            assert!(!label || expected.contains(&id), "{case:?}: an extra text");
+        }
+    }
+}
+
+/// "Garim Camera is not in the list" has three paragraphs on macOS, the
+/// last two about Garim Camera's switch and a restart of the Mac, which
+/// are macOS's, and one elsewhere, once its row is open.
+#[test]
+fn the_missing_section_shows_its_mac_paragraphs_only_on_macos() {
+    let mac_only = ["help-missing-2", "help-missing-3"];
+    for system in SYSTEMS {
+        let (ctx, mut app) = on_help(system, Locale::En);
+        let tree = open_row(&ctx, &mut app, 1);
+        assert!(is_open(&tree, &app, 1), "{system:?}");
+        let shown = |id: &str| showing(&tree, &app.strings.label(id)).is_some();
+        assert!(shown("help-missing-1"), "{system:?}");
+        for id in mac_only {
+            assert_eq!(shown(id), system == System::Macos, "{system:?} {id}");
+        }
     }
 }
 
@@ -13108,38 +16242,43 @@ fn help_asks_no_address_and_has_no_link_or_button_below_the_bar() {
         }
         let mut trees = Vec::new();
         for index in 0..help_view::SECTIONS.len() {
-            let at = help_heading(&pass_of(&ctx, &mut app), &app, index).center();
+            let at = row_rect(&pass_of(&ctx, &mut app), &app, index).center();
             trees.extend(click_all(&ctx, &mut app, at));
         }
-        let title = app.strings.label(help_view::TITLE_ID);
-        tab_to(&ctx, &mut app, &title);
+        let first = app.strings.label(help_view::SECTIONS[0].heading);
+        tab_to(&ctx, &mut app, &first);
         for pressed in [Key::Enter, Key::Space] {
             trees.push(frame(&ctx, key(pressed), |ui| app.both(ui)));
         }
         assert!(opened(&trees).is_empty(), "{system:?}");
         assert_eq!(*asked.borrow(), Vec::<Address>::new(), "{system:?}");
         assert_eq!(app.screen, Screen::Help, "{system:?}");
+        // With answers open, still nothing below the bar is a link or a
+        // button: a disclosure is neither.
+        let tree = pass_of(&ctx, &mut app);
+        assert!(open_states(&tree, &app).iter().any(|open| *open));
+        assert!(tree.of_role(Role::Link).is_none(), "{system:?}");
+        for node in tree.nodes.iter().filter(|node| node.role() == Role::Button) {
+            assert!(bounds(node).bottom() <= tokens::size::TOPBAR, "{system:?}");
+        }
     }
 }
 
-/// Every text stays inside the window's width in each language, and in the
-/// pseudo-locale, whose page is taller than the area, the wheel reaches the
-/// last section.
+/// Every text stays inside the window's width in each language, every row
+/// open, and in the pseudo-locale, whose page is then taller than the
+/// area, the wheel reaches the last section.
 #[test]
 fn help_fits_in_every_language_and_scrolls_in_the_pseudo_locale() {
     for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
         let (ctx, mut app) = on_help(System::Windows, locale);
-        let mut tree = pass_of(&ctx, &mut app);
+        let mut tree = open_every_row(&ctx, &mut app);
         for node in &tree.nodes {
             let rect = bounds(node);
             let width = tokens::size::WINDOW_WIDTH;
             assert!(rect.right() <= width + 0.5, "{locale:?} {:?}", node.label());
         }
         let area = bounds(help_region(&tree, &app).1);
-        let inside = |tree: &Tree, app: &App| {
-            let rect = help_heading(tree, app, LAST_SECTION);
-            rect.top() >= area.top() && rect.bottom() <= area.bottom()
-        };
+        let inside = |tree: &Tree, app: &App| within(row_rect(tree, app, LAST_SECTION), area);
         if locale == Locale::Pseudo {
             assert!(
                 !inside(&tree, &app),
@@ -13159,94 +16298,66 @@ fn help_fits_in_every_language_and_scrolls_in_the_pseudo_locale() {
     }
 }
 
-/// Each heading's node lies inside the region's node, so a screen reader
-/// reads the page as the region's content.
-#[test]
-fn the_help_region_contains_its_headings() {
-    let (ctx, mut app) = on_help(System::Macos, Locale::En);
-    let tree = pass_of(&ctx, &mut app);
-    let (region, _) = help_region(&tree, &app);
-    let parent_of = |child: NodeId| {
-        tree.ids
-            .iter()
-            .zip(&tree.nodes)
-            .find(|(_, node)| node.children().contains(&child))
-            .map(|(id, _)| *id)
-    };
-    for section in &help_view::SECTIONS {
-        let name = app.strings.label(section.heading);
-        let (mut at, _) = node_of(&tree, Role::Heading, &name).expect(section.heading);
-        let mut reached = false;
-        while let Some(parent) = parent_of(at) {
-            if parent == region {
-                reached = true;
-                break;
-            }
-            at = parent;
-        }
-        assert!(reached, "{} is not inside the region", section.heading);
-    }
-}
-
 #[test]
 fn a_wheel_over_help_still_scrolls_it() {
     let (ctx, mut app) = on_help(System::Windows, Locale::Pseudo);
-    let before = help_heading(&pass_of(&ctx, &mut app), &app, 0).top();
+    let before = row_rect(&open_every_row(&ctx, &mut app), &app, 0).top();
     let tree = key_then_settle(&ctx, &mut app, wheel(-120.0));
-    assert!(help_heading(&tree, &app, 0).top() < before);
+    assert!(row_rect(&tree, &app, 0).top() < before);
 }
 
 #[test]
 fn help_can_be_scrolled_to_its_end_by_keyboard_alone() {
     let (ctx, mut app) = on_help(System::Windows, Locale::Pseudo);
-    let title = app.strings.label(help_view::TITLE_ID);
-    let tree = pass_of(&ctx, &mut app);
+    let first = app.strings.label(help_view::SECTIONS[0].heading);
+    let tree = open_every_row(&ctx, &mut app);
     let area = bounds(help_region(&tree, &app).1);
-    let inside = |rect: Rect| rect.top() >= area.top() && rect.bottom() <= area.bottom();
+    let inside = |rect: Rect| within(rect, area);
     assert!(
-        !inside(help_heading(&tree, &app, LAST_SECTION)),
+        !inside(row_rect(&tree, &app, LAST_SECTION)),
         "the page fits"
     );
-    tab_to(&ctx, &mut app, &title);
+    tab_to(&ctx, &mut app, &first);
     let mut tree = pass_of(&ctx, &mut app);
     for _ in 0..20 {
-        if inside(help_heading(&tree, &app, LAST_SECTION)) {
+        if inside(row_rect(&tree, &app, LAST_SECTION)) {
             break;
         }
         tree = key_then_settle(&ctx, &mut app, key(Key::PageDown));
     }
     assert!(
-        inside(help_heading(&tree, &app, LAST_SECTION)),
+        inside(row_rect(&tree, &app, LAST_SECTION)),
         "Page Down never reached the end"
     );
     let tree = key_then_settle(&ctx, &mut app, key(Key::Home));
-    assert!(inside(help_heading(&tree, &app, 0)));
+    assert!(inside(row_rect(&tree, &app, 0)));
 }
 
-/// Design's strict check, in the pseudo-locale whose page is taller than
-/// the area: the arrows move the page by 40 points and Page Up and Down by
-/// the area's height less 40, read one empty pass after each key; Up at the
-/// top does nothing; End shows the last section and Home the first; the
-/// focus stays on the region throughout.
+/// Design's strict check, in the pseudo-locale with every row open, whose
+/// page is then taller than the area: the arrows move the page by 40
+/// points and Page Up and Down by the area's height less 40, read one
+/// empty pass after each key; Up at the top does nothing; End shows the
+/// last row and Home the first; the focus stays on the first row
+/// throughout.
 #[test]
-fn the_arrow_keys_scroll_and_keep_the_focus_on_the_region() {
+fn the_arrow_keys_scroll_and_keep_the_focus_on_the_row() {
     let (ctx, mut app) = on_help(System::Windows, Locale::Pseudo);
-    let title = app.strings.label(help_view::TITLE_ID);
-    let tree = pass_of(&ctx, &mut app);
+    let first = app.strings.label(help_view::SECTIONS[0].heading);
+    let tree = open_every_row(&ctx, &mut app);
     let area = bounds(help_region(&tree, &app).1);
     assert!(
-        help_heading(&tree, &app, LAST_SECTION).bottom() > area.bottom(),
+        row_rect(&tree, &app, LAST_SECTION).bottom() > area.bottom(),
         "the page fits"
     );
-    tab_to(&ctx, &mut app, &title);
-    let top = help_heading(&pass_of(&ctx, &mut app), &app, 0).top();
+    tab_to(&ctx, &mut app, &first);
+    let top = row_rect(&pass_of(&ctx, &mut app), &app, 0).top();
     let page = area.height() - 40.0;
     let step = |app: &mut App, pressed: Key| {
         let tree = key_then_settle(&ctx, app, key(pressed));
-        assert_eq!(focused_name(&tree), Some(title.clone()), "{pressed:?}");
+        assert_eq!(focused_name(&tree), Some(first.clone()), "{pressed:?}");
         (
-            help_heading(&tree, app, 0).top(),
-            help_heading(&tree, app, 7),
+            row_rect(&tree, app, 0).top(),
+            row_rect(&tree, app, LAST_SECTION),
         )
     };
     assert_eq!(step(&mut app, Key::ArrowUp).0, top);
@@ -13264,33 +16375,13 @@ fn the_arrow_keys_scroll_and_keep_the_focus_on_the_region() {
 }
 
 #[test]
-fn the_arrow_and_paging_keys_do_nothing_on_help_without_focus_on_the_region() {
+fn the_arrow_and_paging_keys_do_nothing_on_help_without_focus_on_a_row() {
     let (ctx, mut app) = on_help(System::Windows, Locale::Pseudo);
-    let top = help_heading(&pass_of(&ctx, &mut app), &app, 0).top();
+    let top = row_rect(&open_every_row(&ctx, &mut app), &app, 0).top();
     for pressed in [Key::ArrowDown, Key::PageDown, Key::End] {
         let tree = key_then_settle(&ctx, &mut app, key(pressed));
-        assert_eq!(help_heading(&tree, &app, 0).top(), top, "{pressed:?}");
+        assert_eq!(row_rect(&tree, &app, 0).top(), top, "{pressed:?}");
     }
-}
-
-#[test]
-fn the_region_shows_its_ring_only_for_keyboard_focus() {
-    let (ctx, mut app) = on_help(System::Windows, Locale::En);
-    let title = app.strings.label(help_view::TITLE_ID);
-    let tree = pass_of(&ctx, &mut app);
-    let area = bounds(help_region(&tree, &app).1);
-    assert!(!ring_round(&tree, area), "a ring without focus");
-    tab_to(&ctx, &mut app, &title);
-    assert!(
-        ring_round(&pass_of(&ctx, &mut app), area),
-        "no ring after Tab"
-    );
-    let trees = click_all(&ctx, &mut app, area.center());
-    assert!(!trees.iter().skip(1).any(|tree| ring_round(tree, area)));
-    assert!(
-        !ring_round(&pass_of(&ctx, &mut app), area),
-        "a ring after a click"
-    );
 }
 
 /// A press and release of `pressed` with `modifiers`, in one pass.
@@ -13307,13 +16398,14 @@ fn key_with(pressed: Key, modifiers: egui::Modifiers) -> Vec<Event> {
         .collect()
 }
 
-/// Help in the pseudo-locale on Windows with its region focused by Tab;
-/// the first heading's top there.
+/// Help in the pseudo-locale on Windows with every row open and the first
+/// row focused by Tab; that row's top there.
 fn help_focused() -> (egui::Context, App, f32) {
     let (ctx, mut app) = on_help(System::Windows, Locale::Pseudo);
-    let title = app.strings.label(help_view::TITLE_ID);
-    tab_to(&ctx, &mut app, &title);
-    let top = help_heading(&pass_of(&ctx, &mut app), &app, 0).top();
+    open_every_row(&ctx, &mut app);
+    let first = app.strings.label(help_view::SECTIONS[0].heading);
+    tab_to(&ctx, &mut app, &first);
+    let top = row_rect(&pass_of(&ctx, &mut app), &app, 0).top();
     (ctx, app, top)
 }
 
@@ -13322,84 +16414,385 @@ fn a_modified_arrow_does_not_scroll_help() {
     let (ctx, mut app, top) = help_focused();
     for modifiers in [egui::Modifiers::SHIFT, CMD] {
         let tree = key_then_settle(&ctx, &mut app, key_with(Key::ArrowDown, modifiers));
-        assert_eq!(help_heading(&tree, &app, 0).top(), top, "{modifiers:?}");
+        assert_eq!(row_rect(&tree, &app, 0).top(), top, "{modifiers:?}");
     }
 }
 
 #[test]
-fn left_and_right_keep_the_focus_on_the_help_region() {
+fn left_and_right_keep_the_focus_on_the_help_row() {
     let (ctx, mut app, top) = help_focused();
-    let title = app.strings.label(help_view::TITLE_ID);
+    let first = app.strings.label(help_view::SECTIONS[0].heading);
     for pressed in [Key::ArrowLeft, Key::ArrowRight] {
         let tree = key_then_settle(&ctx, &mut app, key(pressed));
-        assert_eq!(focused_name(&tree), Some(title.clone()), "{pressed:?}");
-        assert_eq!(help_heading(&tree, &app, 0).top(), top, "{pressed:?}");
+        assert_eq!(focused_name(&tree), Some(first.clone()), "{pressed:?}");
+        assert_eq!(row_rect(&tree, &app, 0).top(), top, "{pressed:?}");
     }
 }
 
-/// Each paragraph's node lies inside the region's node, as the headings'.
+/// No arrow, Home or End moves the focus from one row to another: they
+/// scroll the page (APG's accordion as it stands).
 #[test]
-fn the_help_region_contains_its_paragraphs() {
+fn no_arrow_moves_the_focus_between_rows() {
+    let (ctx, mut app, _) = help_focused();
+    let first = app.strings.label(help_view::SECTIONS[0].heading);
+    let keys = [
+        Key::ArrowDown,
+        Key::ArrowRight,
+        Key::ArrowUp,
+        Key::ArrowLeft,
+        Key::End,
+        Key::Home,
+    ];
+    for pressed in keys {
+        let tree = key_then_settle(&ctx, &mut app, key(pressed));
+        assert_eq!(focused_name(&tree), Some(first.clone()), "{pressed:?}");
+    }
+}
+
+/// Each row's node and each open paragraph's node lie inside the region's
+/// node, so a screen reader reads the page as the region's content.
+#[test]
+fn the_help_region_contains_its_rows_and_open_paragraphs() {
     let (ctx, mut app) = on_help(System::Macos, Locale::En);
-    let tree = pass_of(&ctx, &mut app);
+    let tree = open_every_row(&ctx, &mut app);
     let (region, _) = help_region(&tree, &app);
-    let parent_of = |child: NodeId| {
-        tree.ids
-            .iter()
-            .zip(&tree.nodes)
-            .find(|(_, node)| node.children().contains(&child))
-            .map(|(id, _)| *id)
-    };
+    let inside = reading_order(&tree, region);
+    for index in 0..help_view::SECTIONS.len() {
+        let (row, _) = help_row(&tree, &app, index);
+        assert!(
+            inside.contains(&row),
+            "row {index} is not inside the region"
+        );
+    }
     for id in help_view::SECTIONS.iter().flat_map(|s| s.paragraphs) {
         let text = app.strings.label(id);
-        let at = tree.nodes.iter().position(|node| shows(node, &text));
-        let mut at = tree.ids[at.unwrap_or_else(|| panic!("no {id}"))];
-        let mut reached = false;
-        while let Some(parent) = parent_of(at) {
-            if parent == region {
-                reached = true;
-                break;
-            }
-            at = parent;
-        }
-        assert!(reached, "{id} is not inside the region");
+        let at = id_showing(&tree, &text).unwrap_or_else(|| panic!("no {id}"));
+        assert!(inside.contains(&at), "{id} is not inside the region");
     }
 }
 
-/// With the region focused, the refused Quit's dialog opens and settles;
-/// Page Down then scrolls nothing behind it.
-#[test]
-fn keys_under_the_refusal_do_not_scroll_help() {
-    let mut run = reading();
+/// Help in the pseudo-locale on a reading app with every row open but the
+/// third, and the first row focused by Tab; then the refused Quit's dialog,
+/// which takes the focus. The first row's id.
+fn help_under_the_refusal(run: &mut Reading) -> egui::Id {
     run.app.strings = Strings::for_system(Locale::Pseudo, run.app.system);
     run.app.set_screen(&run.ctx, Screen::Help);
-    pass_of(&run.ctx, &mut run.app);
-    let title = run.app.strings.label(help_view::TITLE_ID);
-    tab_to(&run.ctx, &mut run.app, &title);
-    let tree = pass_of(&run.ctx, &mut run.app);
-    let top = help_heading(&tree, &run.app, 0).top();
+    open_every_row(&run.ctx, &mut run.app);
+    ask_row(&run.ctx, &mut run.app, 2, egui::accesskit::Action::Collapse);
+    let first = run.app.strings.label(help_view::SECTIONS[0].heading);
+    tab_to(&run.ctx, &mut run.app, &first);
+    let row = run.ctx.memory(|memory| memory.focused()).expect("no focus");
     run.quit(Some(true));
     shown_twice(&run.ctx, |ui| run.app.both(ui));
     assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    row
+}
+
+/// `pressed` under the dialog with the focus put back on `row` just before
+/// it. egui lets no focusable widget below a modal layer keep the focus:
+/// creating one there calls `Memory::ignore_focus`, which drops it
+/// (egui 0.37 `context.rs` l.1543-1546, `memory/mod.rs` l.946-951). So the
+/// focus lasts into the pass only until the row's `ui.interact`: the
+/// scrolling keys, read before the rows, still see it (and are refused by
+/// `taken_keys`' own layer check), but Enter and Space never reach a
+/// row's press. A test through this pins that behaviour (no key toggles a
+/// row under the dialog), not `asked`'s layer guard, without which it
+/// passes too. The settled tree.
+fn key_on_a_row_under_the_dialog(run: &mut Reading, row: egui::Id, pressed: Key) -> Tree {
+    run.ctx.memory_mut(|memory| memory.request_focus(row));
+    assert_eq!(run.ctx.memory(|memory| memory.focused()), Some(row));
+    assert!(
+        run.app.refusal.is_some(),
+        "the dialog went before {pressed:?}"
+    );
+    key_then_settle(&run.ctx, &mut run.app, key(pressed))
+}
+
+/// With a row focused under the refused Quit's dialog, Page Down scrolls
+/// nothing behind it.
+#[test]
+fn keys_under_the_refusal_do_not_scroll_help() {
+    let mut run = reading();
+    let row = help_under_the_refusal(&mut run);
+    let top = row_rect(&pass_of(&run.ctx, &mut run.app), &run.app, 0).top();
     for _ in 0..2 {
-        let tree = key_then_settle(&run.ctx, &mut run.app, key(Key::PageDown));
-        assert_eq!(help_heading(&tree, &run.app, 0).top(), top);
+        let tree = key_on_a_row_under_the_dialog(&mut run, row, Key::PageDown);
+        assert_eq!(row_rect(&tree, &run.app, 0).top(), top);
     }
 }
 
+/// Under the refused Quit's dialog nothing changes a row. The key half pins
+/// a behaviour (egui drops the focus of a row below the dialog before its
+/// press is read, see [`key_on_a_row_under_the_dialog`]), not `asked`'s
+/// guard. The assistive
+/// half pins the guard: egui filters no Click, Expand or Collapse by
+/// layer, so each of the three is refused by `asked` alone, and each is
+/// measured from the state it found and asserted on its own, so that
+/// every one of them fails without the guard.
 #[test]
-fn tab_from_the_help_region_returns_to_the_bar() {
-    for system in SYSTEMS {
-        let (ctx, mut app) = on_help(system, Locale::En);
-        let title = app.strings.label(help_view::TITLE_ID);
-        tab_to(&ctx, &mut app, &title);
-        // Tab from the last stop: egui hands the focus to the first stop
-        // that asks for it in the next pass (`Focus::interested_in_focus`).
-        frame(&ctx, key(Key::Tab), |ui| app.both(ui));
-        let tree = pass_of(&ctx, &mut app);
-        let back = app.strings.label("window-back");
-        assert_eq!(focused_name(&tree), Some(back), "{system:?}");
+fn under_the_refusal_dialog_no_key_and_no_accessibility_action_toggles_a_row() {
+    use egui::accesskit::Action;
+    let mut run = reading();
+    let row = help_under_the_refusal(&mut run);
+    let tree = pass_of(&run.ctx, &mut run.app);
+    let states = open_states(&tree, &run.app);
+    assert!(!states[2] && states[0] && states[1] && states[3]);
+    let top = row_rect(&tree, &run.app, 0).top();
+    for pressed in [Key::Enter, Key::Space, Key::PageDown] {
+        let tree = key_on_a_row_under_the_dialog(&mut run, row, pressed);
+        assert_eq!(open_states(&tree, &run.app), states, "{pressed:?}");
+        assert_eq!(row_rect(&tree, &run.app, 0).top(), top, "{pressed:?}");
     }
+    // Each act on a row of its own, so that what one unguarded act changed
+    // cannot hide another: rows 1 and 3 are open (a Click or a Collapse
+    // would close them), row 2 is closed (an Expand would open it).
+    let mut changed = Vec::new();
+    for (index, action) in [
+        (1, Action::Click),
+        (3, Action::Collapse),
+        (2, Action::Expand),
+    ] {
+        let before = pass_of(&run.ctx, &mut run.app);
+        let (was, was_top) = (
+            open_states(&before, &run.app),
+            row_rect(&before, &run.app, 0).top(),
+        );
+        let tree = ask_row(&run.ctx, &mut run.app, index, action);
+        let moved = row_rect(&tree, &run.app, 0).top() != was_top;
+        if open_states(&tree, &run.app) != was || moved {
+            changed.push(action);
+        }
+    }
+    assert!(changed.is_empty(), "acted on under the dialog: {changed:?}");
+}
+
+/// An assistive client's Expand opens a closed row and does nothing to an
+/// open one; Collapse closes an open row and does nothing to a closed
+/// one. No other row changes.
+#[test]
+fn an_accesskit_expand_opens_and_collapse_closes_once() {
+    use egui::accesskit::Action;
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    let mut wanted = vec![false; 9];
+    let steps = [
+        (Action::Collapse, false),
+        (Action::Expand, true),
+        (Action::Expand, true),
+        (Action::Collapse, false),
+        (Action::Collapse, false),
+    ];
+    for (action, open) in steps {
+        let tree = ask_row(&ctx, &mut app, 3, action);
+        wanted[3] = open;
+        assert_eq!(open_states(&tree, &app), wanted, "{action:?}");
+    }
+}
+
+/// An assistive client's Click toggles the row once: not once more by
+/// egui's own click for the same request.
+#[test]
+fn an_accesskit_click_toggles_once() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    let mut wanted = vec![false; 9];
+    for open in [true, false, true] {
+        let tree = ask_row(&ctx, &mut app, 3, egui::accesskit::Action::Click);
+        wanted[3] = open;
+        assert_eq!(open_states(&tree, &app), wanted);
+    }
+}
+
+/// Enter on the focused first row after the wheel scrolled it out of view:
+/// the row comes back into view in the same act that closes it.
+#[test]
+fn a_press_on_a_row_scrolled_out_of_view_brings_it_back_and_toggles_it() {
+    let (ctx, mut app, _) = help_focused();
+    let area = bounds(help_region(&pass_of(&ctx, &mut app), &app).1);
+    let mut tree = pass_of(&ctx, &mut app);
+    for _ in 0..10 {
+        if row_rect(&tree, &app, 0).bottom() < area.top() {
+            break;
+        }
+        frame(&ctx, wheel(-120.0), |ui| app.both(ui));
+        tree = help_at_rest(&ctx, &mut app);
+    }
+    assert!(
+        row_rect(&tree, &app, 0).bottom() < area.top(),
+        "still in view"
+    );
+    let tree = key_then_settle(&ctx, &mut app, key(Key::Enter));
+    assert!(!is_open(&tree, &app, 0));
+    assert!(within(row_rect(&tree, &app, 0), area), "out of view");
+}
+
+/// A screen reader's Click, Expand or Collapse on the last row while it is
+/// out of view, every other row open: each act brings the row into view.
+#[test]
+fn an_accessibility_action_on_a_row_out_of_view_brings_it_into_view() {
+    use egui::accesskit::Action;
+    let (ctx, mut app) = on_help(System::Windows, Locale::Pseudo);
+    let tree = open_every_row(&ctx, &mut app);
+    let area = bounds(help_region(&tree, &app).1);
+    for (action, open) in [
+        (Action::Collapse, false),
+        (Action::Expand, true),
+        (Action::Click, false),
+    ] {
+        let mut tree = pass_of(&ctx, &mut app);
+        for _ in 0..40 {
+            if within(row_rect(&tree, &app, 0), area) {
+                break;
+            }
+            frame(&ctx, wheel(120.0), |ui| app.both(ui));
+            tree = help_at_rest(&ctx, &mut app);
+        }
+        let last = row_rect(&tree, &app, LAST_SECTION);
+        assert!(!within(last, area), "{action:?}: the last row is in view");
+        let tree = ask_row(&ctx, &mut app, LAST_SECTION, action);
+        assert_eq!(is_open(&tree, &app, LAST_SECTION), open, "{action:?}");
+        let last = row_rect(&tree, &app, LAST_SECTION);
+        assert!(within(last, area), "{action:?}: {last:?}");
+    }
+}
+
+/// Every row open and the page at its end: a click closes the last row, the
+/// page grows shorter and its scroll is clamped, so the rows move down
+/// under the pointer; the next click at the same place acts on whatever
+/// row is now under it, and on no other.
+#[test]
+fn closing_a_long_answer_at_the_end_clamps_the_scroll_and_the_next_click_acts_on_the_row_under_the_pointer()
+ {
+    let (ctx, mut app) = on_help(System::Windows, Locale::Pseudo);
+    open_every_row(&ctx, &mut app);
+    let mut tree = pass_of(&ctx, &mut app);
+    for _ in 0..60 {
+        let before = row_rect(&tree, &app, 0).top();
+        frame(&ctx, wheel(-400.0), |ui| app.both(ui));
+        tree = help_at_rest(&ctx, &mut app);
+        if row_rect(&tree, &app, 0).top() == before {
+            break;
+        }
+    }
+    let at = row_rect(&tree, &app, LAST_SECTION).center();
+    let before = row_rect(&tree, &app, LAST_SECTION).top();
+    click(&ctx, at, |ui| app.both(ui));
+    let tree = pass_of(&ctx, &mut app);
+    assert!(!is_open(&tree, &app, LAST_SECTION));
+    assert!(
+        row_rect(&tree, &app, LAST_SECTION).top() > before,
+        "no clamp"
+    );
+    let states = open_states(&tree, &app);
+    let under = (0..help_view::SECTIONS.len()).find(|i| row_rect(&tree, &app, *i).contains(at));
+    click(&ctx, at, |ui| app.both(ui));
+    let tree = pass_of(&ctx, &mut app);
+    for (index, (was, now)) in states.iter().zip(open_states(&tree, &app)).enumerate() {
+        assert_eq!(*was != now, under == Some(index), "{index} {under:?}");
+    }
+}
+
+/// The pseudo-locale's longest question wraps: the row grows past 46
+/// points, and nothing is cut: the node's name is the whole question and
+/// the painted text has more than one line.
+#[test]
+fn a_long_question_wraps_and_the_row_grows() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::Pseudo);
+    let tree = pass_of(&ctx, &mut app);
+    let longest = (0..help_view::SECTIONS.len())
+        .max_by_key(|i| {
+            app.strings
+                .label(help_view::SECTIONS[*i].heading)
+                .chars()
+                .count()
+        })
+        .expect("sections");
+    let name = app.strings.label(help_view::SECTIONS[longest].heading);
+    let (_, node) = help_row(&tree, &app, longest);
+    assert_eq!(node.label(), Some(name.as_str()));
+    assert!(bounds(node).height() > tokens::size::ROW_MIN, "{name}");
+    let painted = painted_texts(&tree, &name);
+    assert!(
+        painted.iter().any(|text| text.galley.rows.len() > 1),
+        "{name}"
+    );
+    // It is laid out in the room `chevron_row` leaves its text: from the
+    // row's padding to the gap before the chevron, never over it.
+    use crate::window::info_view::CHEVRON;
+    use crate::window::settings_view::BODY_END;
+    let row = bounds(node);
+    let left = row.left() + tokens::space::X4;
+    let end = row.right() - tokens::space::X4 - CHEVRON - tokens::space::X1 - BODY_END;
+    assert_eq!(painted.len(), 1, "{name}");
+    let text = painted[0];
+    let (begins, ends) = (
+        text.pos.x + text.galley.rect.left(),
+        text.pos.x + text.galley.rect.right(),
+    );
+    assert!((begins - left).abs() < 0.01, "{begins} {left}");
+    assert!(ends <= end + 0.01, "{ends} past {end}");
+}
+
+/// Help opened, a row opened, the window hidden to the tray, the tray's
+/// Open and then the bar's Help: the row is still open.
+#[test]
+fn hiding_the_window_keeps_the_open_rows() {
+    let (ctx, mut app) = on_help(System::Macos, Locale::En);
+    let record = tray_on(&mut app);
+    open_row(&ctx, &mut app, 4);
+    logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden);
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Main);
+    press(&ctx, &mut app, "window-help");
+    let tree = pass_of(&ctx, &mut app);
+    let mut wanted = vec![false; 9];
+    wanted[4] = true;
+    assert_eq!(open_states(&tree, &app), wanted);
+}
+
+/// Help opened, a row opened, the window hidden, the tray's Help: the row
+/// is still open.
+#[test]
+fn the_trays_help_keeps_the_rows_opened_before() {
+    let (ctx, mut app) = on_help(System::Macos, Locale::En);
+    let record = tray_on(&mut app);
+    open_row(&ctx, &mut app, 5);
+    logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden);
+    record.borrow_mut().queued.push(TrayEvent::Help);
+    pass_of(&ctx, &mut app);
+    assert!(!app.hidden);
+    assert_eq!(app.screen, Screen::Help);
+    let tree = pass_of(&ctx, &mut app);
+    let mut wanted = vec![false; 9];
+    wanted[5] = true;
+    assert_eq!(open_states(&tree, &app), wanted);
+}
+
+/// The open state is kept by the section's place, not by its text: a row
+/// opened in English is open under its Korean question.
+#[test]
+fn a_change_of_language_keeps_the_open_rows() {
+    let (ctx, mut app) = on_help(System::Macos, Locale::En);
+    open_row(&ctx, &mut app, 3);
+    app.strings = Strings::for_system(Locale::Ko, System::Macos);
+    let tree = pass_of(&ctx, &mut app);
+    let mut wanted = vec![false; 9];
+    wanted[3] = true;
+    assert_eq!(open_states(&tree, &app), wanted);
+}
+
+#[test]
+fn leaving_help_and_coming_back_keeps_the_open_rows() {
+    let (ctx, mut app) = on_help(System::Windows, Locale::En);
+    open_row(&ctx, &mut app, 2);
+    press(&ctx, &mut app, "window-back");
+    assert_eq!(app.screen, Screen::Main);
+    press(&ctx, &mut app, "window-help");
+    let tree = pass_of(&ctx, &mut app);
+    let mut wanted = vec![false; 9];
+    wanted[2] = true;
+    assert_eq!(open_states(&tree, &app), wanted);
 }
 
 // Frames the driver refuses (`Facts::refused_long`). Time is stepped per
@@ -13733,9 +17126,8 @@ enum Call {
     Frontmost,
     Release,
     Retake,
-    Launch {
-        front: bool,
-    },
+    /// The launch, with the word it hands on.
+    Launch(Handed),
     ReaderStarts(bool),
     /// Put in by a test between two passes.
     Pass,
@@ -13816,8 +17208,8 @@ impl ScriptedRestart {
             Rc::clone(&self.panics),
         );
         let (inside, given) = (Rc::clone(&self.answers_inside), Rc::clone(&self.answer));
-        let launch = Box::new(move |front, wake: Wake| {
-            push(Call::Launch { front });
+        let launch = Box::new(move |handed, wake: Wake| {
+            push(Call::Launch(handed));
             *kept.borrow_mut() = Some(Arc::clone(&wake));
             assert!(!panics.get(), "the launch call");
             if let Some(answer) = inside.get() {
@@ -13867,7 +17259,7 @@ impl ScriptedRestart {
     }
 
     fn launches(&self) -> usize {
-        self.count(|call| matches!(call, Call::Launch { .. }))
+        self.count(|call| matches!(call, Call::Launch(_)))
     }
 
     fn releases(&self) -> usize {
@@ -14511,7 +17903,7 @@ fn the_lock_is_released_before_the_launch() {
     rig.fire(0);
     let calls = rig.script.calls();
     let released = calls.iter().position(|c| *c == Call::Release);
-    let launched = calls.iter().position(|c| matches!(c, Call::Launch { .. }));
+    let launched = calls.iter().position(|c| matches!(c, Call::Launch(_)));
     assert!(released.is_some() && released < launched, "{calls:?}");
     assert_eq!(rig.script.retakes(), 0, "{calls:?}");
 }
@@ -14695,7 +18087,8 @@ fn the_old_window_is_hidden_at_the_launch_and_shown_again_on_a_failure() {
         );
         assert!(!sent.contains(&ViewportCommand::Close), "{focused:?}");
         let front = focused == Some(true);
-        assert!(rig.script.calls().contains(&Call::Launch { front }));
+        let handed = if front { Handed::Front } else { Handed::Back };
+        assert!(rig.script.calls().contains(&Call::Launch(handed)));
         assert!(!rig.app.hidden, "not the tray's hiding");
         rig.script.lock.set(Retake::Taken);
         rig.script.answer(Launch::Refused);
@@ -14769,23 +18162,1104 @@ fn a_result_is_acted_on_after_the_state_left_and_a_failure_then_shows_the_main_v
 /// A successor sees screen 4 and never restarts, whatever the facts.
 #[test]
 fn a_successor_shows_still_missing_and_launches_nothing() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    for ms in [0, 1_000, 2_000] {
+        rig.drawn(ms);
+        assert_eq!(rig.step(), STILL_MISSING);
+    }
+    rig.reach_step_two(3_000);
+    assert_eq!(rig.script.reads(), 0, "nothing in front is asked");
+    assert_eq!(rig.script.releases(), 0);
+    assert_eq!(rig.script.launches(), 0);
+    rig.press(QUIT_GARIM, 4_000);
+    assert!(rig.app.quitting);
+}
+
+/// The examples' successor seam is `never()`'s but for the flag: the same
+/// inert answers, nothing released, launched or read as clear.
+#[test]
+fn never_as_successor_differs_from_never_only_in_the_flag() {
+    let (mut never, mut successor) = (RestartSeam::never(), RestartSeam::never_as_successor());
+    assert!(!never.successor);
+    assert!(successor.successor);
+    for seam in [&mut never, &mut successor] {
+        assert_eq!((seam.frontmost)(), Frontmost::Unknown);
+        assert!(!(seam.release)());
+        assert_eq!((seam.retake)(), Retake::Taken);
+        assert_eq!((seam.result)(), None);
+        assert!(!(seam.reduce_motion)());
+        (seam.launch)(Handed::Front, Arc::new(|| panic!("a wake")));
+        assert_eq!((seam.result)(), None, "a launch answered");
+    }
+}
+
+// An update's start: what an unseen one shows, and the readers' hold.
+
+/// The readers' hold's bound in the tests, on every system (the product's
+/// is [`READER_HOLD_BOUND`]).
+const TEST_HOLD: Duration = Duration::from_secs(60);
+
+/// The bound in milliseconds, for the rig's pass times.
+const TEST_HOLD_MS: u64 = 60_000;
+
+/// The restart rig in `state` for an update start `start` (`None`: a plain
+/// start), a tray present, the readers' hold bounded by [`TEST_HOLD`].
+/// `unseen` makes it as the hide decision at start leaves a silent start
+/// ([`App::start_unseen`]): hidden, its window never shown; its passes
+/// then report the window not visible.
+fn update_start_on(state: DriverSetup, start: Option<UpdateStart>, unseen: bool) -> Restarting {
+    let mut rig = restarting_on(themed(), app(System::Macos), state, false);
+    tray_on(&mut rig.app);
+    rig.app.update_start = start;
+    rig.app.ever_shown = !unseen;
+    rig.app.hidden = unseen;
+    rig.app.reader_hold_bound = Some(TEST_HOLD);
+    rig
+}
+
+/// An unattended update start in `state` whose window was never shown.
+fn unseen_on(state: DriverSetup) -> Restarting {
+    update_start_on(state, Some(UpdateStart::Unattended), true)
+}
+
+/// The successor of an unseen update start: hidden, never shown, marked
+/// silent, in the restart state.
+fn silent_successor() -> Restarting {
     let mut rig = restarting_on(
         themed(),
         app(System::Macos),
         DriverSetup::ApprovedNotVisible,
         true,
     );
+    tray_on(&mut rig.app);
+    rig.app.silent_successor = true;
+    rig.app.ever_shown = false;
+    rig.app.hidden = true;
+    rig
+}
+
+/// The commands of a show nobody asked for: the window comes back, in
+/// order, and takes no focus.
+fn shown_unasked(sent: &[ViewportCommand]) -> bool {
+    let minimised = sent
+        .iter()
+        .position(|c| *c == ViewportCommand::Minimized(false));
+    let visible = sent
+        .iter()
+        .position(|c| *c == ViewportCommand::Visible(true));
+    minimised.is_some() && minimised < visible && !sent.contains(&ViewportCommand::Focus)
+}
+
+/// Whether `sent` makes the window visible.
+fn shows_window(sent: &[ViewportCommand]) -> bool {
+    sent.contains(&ViewportCommand::Visible(true))
+}
+
+#[test]
+fn an_update_start_that_is_blind_restarts_once_with_no_window() {
+    let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+    for ms in (0..3_000).step_by(500) {
+        let sent = rig.logic(ms, Some(false));
+        assert!(!shows_window(&sent), "{ms}: {sent:?}");
+    }
+    assert_eq!(rig.script.launches(), 1);
+    assert!(
+        rig.script
+            .calls()
+            .contains(&Call::Launch(Handed::BackSilent))
+    );
+    assert!(!rig.app.ever_shown);
+}
+
+#[test]
+fn an_update_start_restarted_once_never_restarts_again() {
+    let mut rig = silent_successor();
     for ms in [0, 1_000, 2_000] {
-        rig.drawn(ms);
-        assert_eq!(
-            rig.step(),
-            Some(SetupStep::Driver(DriverStep::StillMissing))
+        rig.logic(ms, Some(false));
+        assert_eq!(rig.app.restart, Restart::StillMissing);
+    }
+    assert_eq!(rig.script.launches(), 0);
+    assert_eq!(rig.script.releases(), 0);
+}
+
+#[test]
+fn a_blind_restarted_one_after_an_update_shows_its_window() {
+    let mut rig = silent_successor();
+    let sent = rig.logic(0, Some(false));
+    assert!(shown_unasked(&sent), "{sent:?}");
+    assert!(rig.app.ever_shown);
+    assert!(!rig.app.hidden);
+    assert_eq!(rig.step(), STILL_MISSING);
+    // Shown once: later passes send it again no more.
+    let sent = rig.logic(1_000, Some(true));
+    assert!(!shows_window(&sent), "{sent:?}");
+}
+
+#[test]
+fn an_unattended_start_that_must_ask_shows_its_window() {
+    let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+    rig.script.front.set(Frontmost::Busy);
+    let sent = rig.logic(0, Some(false));
+    assert_eq!(rig.app.restart, Restart::Ask);
+    assert!(shown_unasked(&sent), "{sent:?}");
+    assert!(rig.app.ever_shown);
+    assert_eq!(rig.step(), SCREEN_3);
+    // The twin: an ordinary hidden start asks too, and shows nothing.
+    let mut twin = update_start_on(DriverSetup::ApprovedNotVisible, None, false);
+    twin.app.hidden = true;
+    let sent = twin.logic(0, Some(false));
+    assert_eq!(twin.app.restart, Restart::Ask);
+    assert!(!shows_window(&sent), "{sent:?}");
+}
+
+#[test]
+fn an_unattended_start_that_gives_up_shows_its_window() {
+    let (mut rig, _count) = restarting_alive();
+    rig.app.update_start = Some(UpdateStart::Unattended);
+    rig.app.ever_shown = false;
+    rig.app.hidden = true;
+    rig.app.reader_hold_bound = Some(TEST_HOLD);
+    let sent = rig.logic(0, Some(false));
+    assert_eq!(rig.app.restart, Restart::Hold, "the premise: a loop runs");
+    assert!(!shows_window(&sent), "{sent:?}");
+    assert_ne!(
+        rig.app.keeper.view().phase,
+        crate::keeper::Phase::Idle,
+        "the premise: the loop lives"
+    );
+    let sent = rig.logic(5_001, Some(false));
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    assert!(shown_unasked(&sent), "{sent:?}");
+    assert_eq!(rig.step(), SCREEN_5);
+    assert_eq!(rig.script.launches(), 0);
+}
+
+#[test]
+fn an_unattended_start_whose_launch_failed_shows_its_window() {
+    let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+    rig.logic(0, Some(false));
+    assert_eq!(rig.script.launches(), 1, "the premise: fired");
+    rig.script.lock.set(Retake::Taken);
+    rig.script.answer(Launch::Refused);
+    let sent = rig.logic(100, Some(false));
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    assert!(shown_unasked(&sent), "{sent:?}");
+    assert!(rig.app.ever_shown);
+    assert!(!rig.app.hidden);
+    assert_eq!(rig.step(), SCREEN_5);
+}
+
+#[test]
+fn an_unseen_start_whose_set_up_needs_the_user_shows_its_window() {
+    use DriverSetup as D;
+    for (state, step, title) in [
+        (D::AwaitingApproval, DriverStep::SwitchOn, SWITCH_ON_TITLE),
+        (
+            D::AfterRestart,
+            DriverStep::RestartMac,
+            "setup-restart-mac-title",
+        ),
+        (
+            D::Failed(SetupFailure::NotInstalledBundle),
+            DriverStep::MoveToApplications,
+            "setup-move-title",
+        ),
+        (
+            D::Failed(SetupFailure::BlockedByPolicy),
+            DriverStep::Blocked,
+            "setup-blocked-title",
+        ),
+        (
+            D::Failed(SetupFailure::InvalidBundle),
+            DriverStep::Failed,
+            "setup-failed-title",
+        ),
+        (
+            D::Failed(SetupFailure::Other),
+            DriverStep::Failed,
+            "setup-failed-title",
+        ),
+        (
+            D::Failed(SetupFailure::StateUnreadable),
+            DriverStep::Unreadable,
+            "setup-unreadable-title",
+        ),
+    ] {
+        let mut rig = unseen_on(state);
+        let sent = rig.logic(0, Some(false));
+        assert!(shown_unasked(&sent), "{state:?}: {sent:?}");
+        assert!(rig.app.ever_shown, "{state:?}");
+        assert_eq!(rig.step(), Some(SetupStep::Driver(step)), "{state:?}");
+        // The window, now shown, draws that step's own screen.
+        let tree = rig.drawn_tree(100);
+        assert!(shows_id(&rig.app, &tree, title), "{state:?}: {title}");
+    }
+}
+
+#[test]
+fn an_unseen_start_on_the_install_or_checking_screen_stays_hidden() {
+    let mut rig = unseen_on(DriverSetup::NotRequested);
+    let sent = rig.logic(0, Some(false));
+    assert_eq!(
+        rig.step(),
+        Some(SetupStep::Driver(DriverStep::Install)),
+        "the premise"
+    );
+    assert!(!shows_window(&sent), "{sent:?}");
+    rig.driver.set(DriverSetup::Unknown, None);
+    let sent = rig.logic(1_000, Some(false));
+    assert_eq!(rig.step(), WAITING, "the premise");
+    assert!(!shows_window(&sent), "{sent:?}");
+    assert!(!rig.app.ever_shown);
+}
+
+#[test]
+fn a_one_pass_failure_screen_shows_the_window() {
+    let mut rig = unseen_on(DriverSetup::Failed(SetupFailure::Other));
+    let sent = rig.logic(0, Some(false));
+    assert!(shown_unasked(&sent), "{sent:?}");
+    rig.driver.set(DriverSetup::Unknown, None);
+    let sent = rig.logic(1_000, Some(true));
+    assert!(!sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    assert!(rig.app.ever_shown);
+    assert!(!rig.app.hidden);
+}
+
+#[test]
+fn an_approval_waiting_behind_the_old_device_shows_nothing_and_releases_at_the_bound() {
+    let mut rig = unseen_on(DriverSetup::AwaitingApproval);
+    rig.driver.set(DriverSetup::AwaitingApproval, LISTED);
+    for ms in [0, 30_000, TEST_HOLD_MS - 1] {
+        let sent = rig.logic(ms, Some(false));
+        assert!(!shows_window(&sent), "{ms}: {sent:?}");
+        assert_eq!(rig.app.reader_starts_sent, Some(false), "{ms}");
+    }
+    let sent = rig.logic(TEST_HOLD_MS, Some(false));
+    assert!(!shows_window(&sent), "{sent:?}");
+    assert_eq!(rig.app.reader_starts_sent, Some(true));
+    assert!(!rig.app.ever_shown);
+}
+
+#[test]
+fn a_window_shown_by_the_rule_does_not_take_the_focus() {
+    let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+    rig.script.front.set(Frontmost::Busy);
+    let sent = rig.logic(0, Some(false));
+    assert!(shown_unasked(&sent), "{sent:?}");
+    assert!(!sent.contains(&ViewportCommand::Focus), "{sent:?}");
+}
+
+#[test]
+fn a_window_the_user_opens_takes_it() {
+    let mut rig = unseen_on(DriverSetup::Unknown);
+    let record = tray_on(&mut rig.app);
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    let sent = rig.logic(0, Some(false));
+    assert!(brought_forward(&sent), "{sent:?}");
+    assert!(rig.app.ever_shown);
+}
+
+#[test]
+fn the_window_is_marked_shown_by_each_way_it_appears() {
+    // The tray's Open (`show_on`).
+    let mut rig = unseen_on(DriverSetup::Unknown);
+    tray_on(&mut rig.app)
+        .borrow_mut()
+        .queued
+        .push(TrayEvent::Open);
+    rig.logic(0, Some(false));
+    assert!(rig.app.ever_shown, "the tray's Open");
+    // The system's reopen of a hidden window (`show_on`).
+    let mut rig = unseen_on(DriverSetup::Unknown);
+    let reopen = opened_again_on(&mut rig.app);
+    reopen.send(()).expect("the notice");
+    rig.logic(0, Some(false));
+    assert!(rig.app.ever_shown, "the reopen");
+    // `show_window` itself (a refused Quit, a reopen in place).
+    let mut rig = unseen_on(DriverSetup::Unknown);
+    rig.app.show_window(&rig.ctx);
+    assert!(rig.app.ever_shown, "show_window");
+    // The way back after a failed launch (`await_launch`).
+    let mut rig = update_start_on(DriverSetup::ApprovedNotVisible, None, false);
+    rig.app.ever_shown = false;
+    rig.fire(0);
+    rig.script.lock.set(Retake::Taken);
+    rig.script.answer(Launch::Refused);
+    rig.logic(100, Some(false));
+    assert!(rig.app.ever_shown, "await_launch");
+}
+
+#[test]
+fn an_unseen_start_quitting_from_the_tray_shows_nothing() {
+    let mut rig = unseen_on(DriverSetup::Unknown);
+    let record = tray_on(&mut rig.app);
+    record.borrow_mut().queued.push(TrayEvent::Quit);
+    rig.logic(0, Some(false));
+    assert!(rig.app.quitting, "the premise");
+    rig.driver.set(DriverSetup::AwaitingApproval, UNLISTED);
+    let sent = rig.logic(100, Some(false));
+    assert!(!shows_window(&sent), "{sent:?}");
+    assert!(!rig.app.ever_shown);
+}
+
+#[test]
+fn an_unasked_show_asks_for_a_repaint() {
+    let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+    rig.script.front.set(Frontmost::Busy);
+    let seen = repaints(&rig.ctx);
+    let sent = rig.logic(0, Some(false));
+    assert!(shown_unasked(&sent), "the premise: {sent:?}");
+    assert!(asked(&seen, Duration::ZERO));
+}
+
+#[test]
+fn an_unattended_start_opened_from_the_tray_before_its_verdict_restarts_by_the_ordinary_rule() {
+    let mut rig = unseen_on(DriverSetup::Unknown);
+    let record = tray_on(&mut rig.app);
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    rig.logic(0, Some(false));
+    assert!(rig.app.ever_shown, "the premise");
+    // Hidden again before the verdict: the "window shown" guard is back.
+    let close = rig
+        .ctx
+        .run_logic(&input(Some(true), true, Vec::new()), |ctx| {
+            rig.app
+                .on_logic(ctx, rig.start + Duration::from_millis(100));
+        });
+    drop(close);
+    assert!(rig.app.hidden);
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    for ms in [1_000, 2_000] {
+        let sent = rig.logic(ms, Some(true));
+        assert_eq!(rig.app.restart, Restart::Ask);
+        assert!(!shows_window(&sent), "{sent:?}");
+    }
+    assert_eq!(rig.script.launches(), 0);
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    rig.logic(3_000, Some(true));
+    rig.drawn(3_100);
+    assert!(rig.script.calls().contains(&Call::Launch(Handed::Front)));
+}
+
+#[test]
+fn fire_from_an_unseen_start_asks_for_back_silent() {
+    let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+    let sent = rig.logic(0, Some(false));
+    assert_eq!(rig.script.launches(), 1, "the premise: fired");
+    assert!(
+        rig.script
+            .calls()
+            .contains(&Call::Launch(Handed::BackSilent))
+    );
+    assert!(!shows_window(&sent), "{sent:?}");
+}
+
+#[test]
+fn fire_after_the_window_was_shown_hands_on_front_or_back() {
+    for start in [UpdateStart::Unattended, UpdateStart::Pressed] {
+        for (focused, handed) in [(Some(true), Handed::Front), (Some(false), Handed::Back)] {
+            let mut rig = update_start_on(DriverSetup::ApprovedNotVisible, Some(start), false);
+            rig.drawn_as(0, Some(true), focused);
+            assert_eq!(rig.script.launches(), 1, "{start:?} {focused:?}");
+            assert!(
+                rig.script.calls().contains(&Call::Launch(handed)),
+                "{start:?} {focused:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_window_shown_by_the_rule_then_restarts_hands_on_front_or_back() {
+    for (focused, handed) in [(Some(true), Handed::Front), (Some(false), Handed::Back)] {
+        let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+        rig.script.front.set(Frontmost::Busy);
+        let sent = rig.logic(0, Some(false));
+        assert!(shown_unasked(&sent), "the premise: {sent:?}");
+        rig.script.front.set(Frontmost::Clear);
+        rig.drawn_as(1_000, Some(true), focused);
+        assert_eq!(rig.script.launches(), 1, "{focused:?}");
+        assert!(
+            rig.script.calls().contains(&Call::Launch(handed)),
+            "{focused:?}"
         );
     }
-    assert_eq!(rig.script.reads(), 0, "nothing in front is asked");
-    assert_eq!(rig.script.releases(), 0);
-    rig.press(QUIT_GARIM, 3_000);
+}
+
+#[test]
+fn the_hold_ends_when_the_camera_stays() {
+    let mut rig = update_start_on(DriverSetup::Approved, Some(UpdateStart::Unattended), false);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    for ms in [0, 1_000] {
+        rig.logic(ms, Some(true));
+        assert_eq!(rig.app.reader_starts_sent, Some(false), "{ms}");
+    }
+    rig.driver.set_listed_stays(true);
+    rig.logic(2_000, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(true));
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Ended));
+}
+
+#[test]
+fn a_listed_camera_that_may_be_replaced_keeps_readers_held() {
+    let mut rig = update_start_on(DriverSetup::Approved, Some(UpdateStart::Unattended), false);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    rig.driver.set_replacing(true);
+    rig.logic(0, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(false));
+    rig.driver.set_replacing(false);
+    for ms in [1_000, 30_000, TEST_HOLD_MS - 1] {
+        rig.logic(ms, Some(true));
+        assert_eq!(rig.app.reader_starts_sent, Some(false), "{ms}");
+    }
+    rig.logic(TEST_HOLD_MS, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(true));
+}
+
+#[test]
+fn the_hold_ends_when_the_restart_was_tried() {
+    let mut rig = update_start_on(
+        DriverSetup::ApprovedNotVisible,
+        Some(UpdateStart::Unattended),
+        false,
+    );
+    rig.fire(0);
+    assert!(
+        matches!(rig.app.reader_hold, ReaderHold::Ended),
+        "launching"
+    );
+    assert_eq!(rig.app.reader_starts_sent, Some(false), "launching blocks");
+    rig.script.lock.set(Retake::Taken);
+    rig.script.answer(Launch::Refused);
+    // The failure's own pass releases readers.
+    rig.logic(100, Some(false));
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    assert_eq!(rig.app.reader_starts_sent, Some(true), "failed");
+}
+
+#[test]
+fn an_update_start_that_gives_up_releases_readers_as_an_ordinary_start_does() {
+    let (mut rig, _count) = restarting_alive();
+    rig.app.update_start = Some(UpdateStart::Unattended);
+    rig.app.reader_hold_bound = Some(TEST_HOLD);
+    rig.drawn(0);
+    assert_eq!(rig.app.restart, Restart::Hold, "the premise: a loop runs");
+    assert_eq!(rig.app.reader_starts_sent, Some(false));
+    // The give-up's own pass releases readers.
+    rig.drawn(5_001);
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    assert_eq!(rig.app.reader_starts_sent, Some(true));
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Ended));
+}
+
+/// Every state the fake can show with the fact false, but `NotApplicable`
+/// (no hold) and `ApprovedNotVisible` (the restart state's own block:
+/// [`a_blind_start_keeps_readers_held_until_its_attempt`]).
+#[test]
+fn every_state_without_the_fact_keeps_readers_held() {
+    use DriverSetup as D;
+    for state in [
+        D::Unknown,
+        D::NotRequested,
+        D::AwaitingApproval,
+        D::Approved,
+        D::AfterRestart,
+        D::Failed(SetupFailure::NotInstalledBundle),
+        D::Failed(SetupFailure::BlockedByPolicy),
+        D::Failed(SetupFailure::InvalidBundle),
+        D::Failed(SetupFailure::Other),
+        D::Failed(SetupFailure::StateUnreadable),
+        D::Finding,
+    ] {
+        for listed in [None, UNLISTED, LISTED] {
+            let mut rig = update_start_on(state, Some(UpdateStart::Unattended), false);
+            rig.driver.set(state, listed);
+            for ms in [0, 30_000, TEST_HOLD_MS - 1] {
+                rig.logic(ms, Some(true));
+                assert_eq!(
+                    rig.app.reader_starts_sent,
+                    Some(false),
+                    "{state:?} {listed:?} {ms}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_blind_start_keeps_readers_held_until_its_attempt() {
+    let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+    rig.script.front.set(Frontmost::Busy);
+    for ms in [0, 1_000, 2_000] {
+        rig.logic(ms, Some(false));
+        assert_eq!(rig.app.reader_starts_sent, Some(false), "{ms}");
+        assert!(matches!(rig.app.reader_hold, ReaderHold::Holding { .. }));
+    }
+    rig.script.front.set(Frontmost::Clear);
+    rig.drawn(3_000);
+    assert_eq!(rig.script.launches(), 1, "the premise: fired");
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Ended));
+    assert_eq!(rig.app.reader_starts_sent, Some(false), "launching blocks");
+}
+
+#[test]
+fn an_update_start_that_must_ask_keeps_readers_held_until_its_attempt_or_the_bound() {
+    // Until the bound.
+    let mut rig = update_start_on(
+        DriverSetup::ApprovedNotVisible,
+        Some(UpdateStart::Unattended),
+        false,
+    );
+    rig.script.front.set(Frontmost::Busy);
+    for ms in [0, 30_000, TEST_HOLD_MS - 1] {
+        rig.drawn(ms);
+        assert_eq!(rig.app.restart, Restart::Ask, "{ms}");
+        assert!(matches!(rig.app.reader_hold, ReaderHold::Holding { .. }));
+    }
+    rig.drawn(TEST_HOLD_MS);
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Ended));
+    // Until its attempt: the press.
+    let mut rig = update_start_on(
+        DriverSetup::ApprovedNotVisible,
+        Some(UpdateStart::Unattended),
+        false,
+    );
+    rig.script.front.set(Frontmost::Busy);
+    rig.drawn(0);
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Holding { .. }));
+    rig.press(RESTART_BUTTON, 1_000);
+    assert_eq!(rig.script.launches(), 1, "the premise: fired");
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Ended));
+}
+
+#[test]
+fn the_hold_once_ended_does_not_return() {
+    let mut rig = update_start_on(DriverSetup::Unknown, Some(UpdateStart::Unattended), false);
+    rig.logic(0, Some(true));
+    rig.logic(TEST_HOLD_MS, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(true), "the premise");
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    rig.driver.set_listed_stays(true);
+    rig.logic(TEST_HOLD_MS + 1_000, Some(true));
+    rig.driver.set_listed_stays(false);
+    for ms in [2_000, 60_000, 600_000] {
+        rig.logic(TEST_HOLD_MS + ms, Some(true));
+        assert_eq!(rig.app.reader_starts_sent, Some(true), "{ms}");
+        assert!(matches!(rig.app.reader_hold, ReaderHold::Ended));
+    }
+}
+
+#[test]
+fn listed_stays_turning_false_after_the_hold_ended_holds_nothing_again() {
+    let mut rig = update_start_on(DriverSetup::Approved, Some(UpdateStart::Unattended), false);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    rig.logic(0, Some(true));
+    rig.driver.set_listed_stays(true);
+    rig.logic(1_000, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(true), "the premise");
+    rig.driver.set_listed_stays(false);
+    for ms in [2_000, 3_000, TEST_HOLD_MS - 1] {
+        rig.logic(ms, Some(true));
+        assert_eq!(rig.app.reader_starts_sent, Some(true), "{ms}");
+    }
+}
+
+#[test]
+fn no_extension_no_hold() {
+    // At start.
+    let mut rig = update_start_on(
+        DriverSetup::NotApplicable,
+        Some(UpdateStart::Unattended),
+        false,
+    );
+    rig.logic(0, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(true));
+    // Turning so mid-run.
+    let mut rig = update_start_on(DriverSetup::Unknown, Some(UpdateStart::Unattended), false);
+    rig.logic(0, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(false), "the premise");
+    rig.driver.set(DriverSetup::NotApplicable, None);
+    rig.logic(1_000, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(true));
+}
+
+#[test]
+fn no_verdict_on_this_system_no_hold() {
+    let mut rig = update_start_on(DriverSetup::Unknown, Some(UpdateStart::Unattended), false);
+    rig.app.reader_hold_bound = None;
+    rig.logic(0, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(true));
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Off));
+}
+
+#[test]
+fn a_reader_arriving_just_before_the_bound_is_released_by_the_fact_not_the_bound() {
+    let mut rig = update_start_on(DriverSetup::Approved, Some(UpdateStart::Unattended), false);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    let log = traced(|| {
+        rig.logic(0, Some(true));
+        rig.driver.set_listed_stays(true);
+        rig.logic(TEST_HOLD_MS - 1, Some(true));
+    });
+    assert_eq!(rig.app.reader_starts_sent, Some(true));
+    assert!(!log.contains(BOUND_LINE), "{log}");
+}
+
+/// The one line the hold writes when its bound ends it.
+const BOUND_LINE: &str = "the hold of readers after an update ended at its bound";
+
+#[test]
+fn the_bound_releases_and_logs_one_line_with_no_field() {
+    let mut rig = update_start_on(DriverSetup::Unknown, Some(UpdateStart::Unattended), false);
+    let log = traced(|| {
+        for ms in [
+            0,
+            30_000,
+            TEST_HOLD_MS - 1,
+            TEST_HOLD_MS,
+            TEST_HOLD_MS + 1_000,
+        ] {
+            rig.logic(ms, Some(true));
+        }
+    });
+    assert_eq!(rig.app.reader_starts_sent, Some(true));
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains(BOUND_LINE))
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert!(lines[0].contains(" INFO "), "{log}");
+    assert!(lines[0].trim_end().ends_with(BOUND_LINE), "a field: {log}");
+}
+
+#[test]
+fn the_bound_does_not_release_in_the_restart_state() {
+    let mut rig = update_start_on(
+        DriverSetup::ApprovedNotVisible,
+        Some(UpdateStart::Unattended),
+        false,
+    );
+    rig.script.front.set(Frontmost::Busy);
+    for ms in [0, TEST_HOLD_MS, TEST_HOLD_MS + 10_000] {
+        rig.drawn(ms);
+        assert_eq!(rig.app.restart, Restart::Ask, "{ms}");
+        assert_eq!(rig.app.reader_starts_sent, Some(false), "{ms}");
+    }
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Ended));
+}
+
+#[test]
+fn the_hold_asks_for_a_pass_at_its_bound() {
+    let mut rig = update_start_on(DriverSetup::Unknown, Some(UpdateStart::Unattended), false);
+    let seen = repaints(&rig.ctx);
+    rig.logic(0, Some(true));
+    assert!(asked(&seen, TEST_HOLD), "{seen:?}");
+    rig.logic(20_000, Some(true));
+    assert!(
+        asked(&seen, TEST_HOLD - Duration::from_secs(20)),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn an_update_start_never_tells_the_keeper_yes_before_an_end() {
+    let mut rig = update_start_on(DriverSetup::Unknown, Some(UpdateStart::Unattended), false);
+    for ms in [0, 1_000, 30_000, TEST_HOLD_MS - 1] {
+        rig.logic(ms, Some(true));
+    }
+    let told: Vec<Call> = rig
+        .script
+        .calls()
+        .into_iter()
+        .filter(|call| matches!(call, Call::ReaderStarts(_)))
+        .collect();
+    assert_eq!(told, [Call::ReaderStarts(false)]);
+    rig.logic(TEST_HOLD_MS, Some(true));
+    assert!(rig.script.calls().contains(&Call::ReaderStarts(true)));
+}
+
+#[test]
+fn a_pressed_update_start_holds_too() {
+    let mut rig = update_start_on(DriverSetup::Unknown, Some(UpdateStart::Pressed), false);
+    rig.logic(0, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(false));
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Holding { .. }));
+}
+
+#[test]
+fn a_plain_start_and_a_successor_never_hold() {
+    let mut rig = update_start_on(DriverSetup::Unknown, None, false);
+    rig.logic(0, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(true), "a plain start");
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Off));
+    let mut rig = restarting_on(themed(), app(System::Macos), DriverSetup::Unknown, true);
+    tray_on(&mut rig.app);
+    rig.app.reader_hold_bound = Some(TEST_HOLD);
+    rig.logic(0, Some(true));
+    assert_eq!(rig.app.reader_starts_sent, Some(true), "a successor");
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Off));
+}
+
+#[test]
+fn the_reader_hold_bound_is_built_from_its_parts() {
+    assert_eq!(
+        READER_HOLD_BOUND,
+        reader_hold_bound(NOT_LISTED_VERDICT_WITHIN)
+    );
+    assert_eq!(
+        READER_HOLD_BOUND.is_none(),
+        NOT_LISTED_VERDICT_WITHIN.is_none()
+    );
+    assert_eq!(reader_hold_bound(None), None);
+    for verdict in [
+        Duration::ZERO,
+        Duration::from_secs(35),
+        Duration::from_millis(1_000),
+    ] {
+        let sum = LAUNCH_STEP_LIMIT + FIRST_LOOK_ALLOWANCE + verdict;
+        assert_eq!(
+            reader_hold_bound(Some(verdict)),
+            Some(sum + sum / 4),
+            "{verdict:?}"
+        );
+    }
+    assert_eq!(FIRST_LOOK_ALLOWANCE, Duration::from_secs(2));
+    assert_eq!(app(System::Macos).reader_hold_bound, READER_HOLD_BOUND);
+}
+
+/// Where the driver exports a verdict bound (macOS), the hold's bound is
+/// 60 s with today's parts (11 s, 2 s, 35 s and a quarter); elsewhere there
+/// is none. [`the_reader_hold_bound_is_built_from_its_parts`] ties the
+/// formula; this pins the number the ADR states.
+#[test]
+fn the_reader_hold_bound_is_sixty_seconds_where_there_is_one() {
+    assert!(READER_HOLD_BOUND.is_none_or(|bound| bound == Duration::from_secs(60)));
+}
+
+const STILL_MISSING: Option<SetupStep> = Some(SetupStep::Driver(DriverStep::StillMissing));
+const STILL_MISSING_TITLE: &str = "setup-still-missing-title";
+const REOPEN_TITLE: &str = "setup-reopen-title";
+
+/// A successor in the restart state on System Settings' `layout`, with no
+/// reader known (the tray's Quit is allowed).
+fn still_missing_on(layout: SettingsLayout) -> Restarting {
+    let mut rig = restarting_on(
+        themed(),
+        app(System::Macos),
+        DriverSetup::ApprovedNotVisible,
+        true,
+    );
+    rig.app.layout = layout;
+    rig
+}
+
+impl Restarting {
+    /// From `ms`, drawn passes 100 ms apart: step 1 of the still-missing
+    /// screen, the extension read switched off, the checking frame, and
+    /// the restart state again, which is step 2.
+    fn reach_step_two(&mut self, ms: u64) {
+        self.drawn(ms);
+        assert_eq!(self.step(), STILL_MISSING, "the premise");
+        assert_eq!(self.app.still_missing(), StillMissingStep::FixFirst);
+        self.driver.set(DriverSetup::AwaitingApproval, UNLISTED);
+        self.drawn(ms + 100);
+        self.driver.set(DriverSetup::Unknown, None);
+        self.drawn(ms + 200);
+        assert_eq!(self.step(), WAITING, "the premise: checking");
+        self.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+        self.drawn(ms + 300);
+        assert_eq!(self.step(), STILL_MISSING);
+        assert_eq!(self.app.still_missing(), StillMissingStep::Reopen);
+    }
+
+    /// The headline a drawn pass at `ms` shows.
+    fn headline(&mut self, ms: u64) -> Option<String> {
+        let tree = self.drawn_tree(ms);
+        tree.of_role(Role::Heading)
+            .and_then(Node::label)
+            .map(str::to_owned)
+    }
+
+    /// The string of `id`.
+    fn label(&self, id: &str) -> String {
+        self.app.strings.label(id)
+    }
+}
+
+/// Step 1's button opens the camera extensions' page, once, and nothing
+/// else in the press's pass: no quit, no refusal (a reader is known, which
+/// would refuse a quit), no request of the driver, nothing armed.
+#[test]
+fn a_press_on_step_one_opens_the_camera_extensions_page_and_nothing_else() {
+    let mut rig = restarting_read(true);
+    rig.app.layout = SettingsLayout::SequoiaOrLater;
+    let asked = opener_on(&mut rig.app);
+    rig.drawn(0);
+    assert_eq!(rig.step(), STILL_MISSING, "the premise");
+    let (requests, refreshes) = (rig.driver.requests(), rig.driver.refreshes());
+    rig.press(OPEN_SETTINGS, 100);
+    assert_eq!(*asked.borrow(), [Address::CameraExtensionSettings]);
+    assert!(!rig.app.quitting);
+    assert!(rig.app.refusal.is_none());
+    assert_eq!(rig.driver.requests(), requests, "a request");
+    assert_eq!(rig.driver.refreshes(), refreshes, "a refresh");
+    assert_eq!(rig.app.open_after_request, None, "an open armed");
+    assert_eq!(rig.app.still_missing(), StillMissingStep::FixFirst);
+}
+
+/// Step 2 shows once Garim read the extension switched off after step 1
+/// was drawn, and the restart state came back.
+#[test]
+fn step_two_shows_after_the_extension_was_seen_off_and_the_screen_returned() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    assert_eq!(rig.headline(0), Some(rig.label(STILL_MISSING_TITLE)));
+    rig.reach_step_two(100);
+    assert_eq!(rig.headline(500), Some(rig.label(REOPEN_TITLE)));
+    let tree = rig.drawn_tree(600);
+    assert!(tree.named(&rig.label(QUIT_GARIM)).is_some());
+    assert!(tree.named(&rig.label(OPEN_SETTINGS)).is_none());
+}
+
+/// A press of step 1's button and the window's focus lost and regained
+/// (the user back from System Settings) do not move the screen on.
+#[test]
+fn a_press_and_a_regained_focus_alone_keep_step_one() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    opener_on(&mut rig.app);
+    rig.drawn(0);
+    rig.press(OPEN_SETTINGS, 100);
+    rig.drawn_as(200, Some(true), Some(false));
+    rig.drawn_as(300, Some(true), Some(true));
+    rig.drawn(400);
+    assert_eq!(rig.step(), STILL_MISSING);
+    assert_eq!(rig.app.still_missing(), StillMissingStep::FixFirst);
+    assert_eq!(rig.headline(500), Some(rig.label(STILL_MISSING_TITLE)));
+}
+
+/// A switch-off read only on logic-only passes counts as one read on a
+/// drawn pass does.
+#[test]
+fn an_off_seen_only_on_a_logic_pass_counts() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    rig.drawn(0);
+    rig.driver.set(DriverSetup::AwaitingApproval, UNLISTED);
+    rig.logic(100, Some(true));
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    rig.logic(200, Some(true));
+    assert_eq!(rig.headline(300), Some(rig.label(REOPEN_TITLE)));
+}
+
+/// A driver whose state cannot be read is not a switch-off.
+#[test]
+fn an_unreadable_driver_by_itself_keeps_step_one() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    rig.drawn(0);
+    let unreadable = DriverSetup::Failed(SetupFailure::StateUnreadable);
+    rig.driver.set(unreadable, UNLISTED);
+    rig.drawn(100);
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    rig.drawn(200);
+    assert_eq!(rig.app.still_missing(), StillMissingStep::FixFirst);
+    assert_eq!(rig.headline(300), Some(rig.label(STILL_MISSING_TITLE)));
+}
+
+/// The frame's log word follows the step: the change to step 2 is one
+/// more line, and its headline is a new polite heading.
+#[test]
+fn the_change_to_step_two_is_logged_once_and_its_headline_is_a_new_polite_heading() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    let lines = frame_lines(|| {
+        rig.reach_step_two(0);
+        for ms in [400, 500, 600] {
+            rig.drawn(ms);
+        }
+    });
+    let names = [
+        "still-missing",
+        "switch-on",
+        "checking",
+        "still-missing-reopen",
+    ];
+    assert_eq!(lines.len(), names.len(), "{lines:?}");
+    for (line, name) in lines.iter().zip(names) {
+        assert!(
+            line.contains(&format!("frame=\"{name}\"")),
+            "{name}: {lines:?}"
+        );
+    }
+    let tree = rig.drawn_tree(700);
+    let heading = tree.of_role(Role::Heading).expect("a headline");
+    assert_eq!(heading.label(), Some(rig.label(REOPEN_TITLE).as_str()));
+    assert_eq!(heading.live(), Some(Live::Polite));
+}
+
+/// A switch-off read while step 1 was never drawn (the window hidden) is
+/// not counted.
+#[test]
+fn an_off_seen_before_step_one_was_drawn_keeps_step_one() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    rig.logic(0, Some(false));
+    assert_eq!(rig.step(), STILL_MISSING, "the premise");
+    rig.driver.set(DriverSetup::AwaitingApproval, UNLISTED);
+    rig.logic(100, Some(false));
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    rig.logic(200, Some(false));
+    assert_eq!(rig.headline(300), Some(rig.label(STILL_MISSING_TITLE)));
+}
+
+/// The install screen (the camera removed in System Settings) is not a
+/// switch-off.
+#[test]
+fn an_off_read_as_the_install_screen_keeps_step_one() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    rig.drawn(0);
+    rig.driver.set(DriverSetup::NotRequested, UNLISTED);
+    rig.drawn(100);
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    assert_eq!(rig.headline(200), Some(rig.label(STILL_MISSING_TITLE)));
+}
+
+/// The camera removed in System Settings and installed again: the
+/// install's own approval (the still-off screen) is not the user switching
+/// the camera off, so the restart state comes back at step 1.
+#[test]
+fn a_reinstall_after_a_removal_shows_step_one_again() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    rig.drawn(0);
+    assert_eq!(rig.step(), STILL_MISSING, "the premise");
+    rig.driver.set(DriverSetup::NotRequested, UNLISTED);
+    rig.drawn(100);
+    rig.driver.set(DriverSetup::AwaitingApproval, UNLISTED);
+    rig.drawn(200);
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    assert_eq!(rig.headline(300), Some(rig.label(STILL_MISSING_TITLE)));
+}
+
+/// Once Garim Camera was listed, a switch-off counts only after step 1 was
+/// drawn again: one read on logic passes alone does not mark step 2.
+#[test]
+fn an_off_after_the_camera_was_listed_needs_step_one_drawn_again() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    rig.reach_step_two(0);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    rig.drawn(400);
+    rig.driver.set(DriverSetup::AwaitingApproval, UNLISTED);
+    rig.logic(500, Some(true));
+    rig.logic(600, Some(true));
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    assert_eq!(rig.headline(700), Some(rig.label(STILL_MISSING_TITLE)));
+}
+
+/// On macOS 14 the screen is step 2 from the start: its button quits.
+#[test]
+fn on_macos_14_a_press_on_the_screen_quits() {
+    let mut rig = still_missing_on(SettingsLayout::Sonoma);
+    let asked = opener_on(&mut rig.app);
+    rig.drawn(0);
+    assert_eq!(rig.step(), STILL_MISSING, "the premise");
+    rig.press(QUIT_GARIM, 100);
     assert!(rig.app.quitting);
+    assert!(asked.borrow().is_empty());
+}
+
+#[test]
+fn on_macos_14_the_frame_is_logged_as_the_second_step() {
+    let mut rig = still_missing_on(SettingsLayout::Sonoma);
+    let lines = frame_lines(|| {
+        rig.drawn(0);
+        rig.drawn(100);
+    });
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("frame=\"still-missing-reopen\""),
+        "{lines:?}"
+    );
+}
+
+/// Hiding the window and showing it again keeps step 2.
+#[test]
+fn hiding_and_showing_the_window_keeps_step_two() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    rig.reach_step_two(0);
+    rig.app.hide(&rig.ctx);
+    rig.logic(400, Some(false));
+    rig.logic(500, Some(false));
+    rig.app.show_window(&rig.ctx);
+    assert_eq!(rig.headline(600), Some(rig.label(REOPEN_TITLE)));
+}
+
+/// A read that finds Garim Camera listed clears the mark whatever the
+/// guide shows next (here camera access, still pending): a later
+/// still-missing screen in the same process is step 1 again.
+#[test]
+fn the_cycle_that_ends_with_the_camera_listed_clears_the_mark() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    rig.app.access = CameraAccess {
+        status: Box::new(|| Access::Pending),
+        request: Box::new(|| {}),
+        set_wake: Box::new(drop),
+    };
+    rig.reach_step_two(0);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    rig.drawn(400);
+    assert_eq!(rig.step(), Some(SetupStep::CameraAccess), "the premise");
+    assert_eq!(rig.app.still_missing(), StillMissingStep::FixFirst);
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    assert_eq!(rig.headline(500), Some(rig.label(STILL_MISSING_TITLE)));
+}
+
+/// A process that Garim's restart did not start never shows step 1, so a
+/// switch-off it reads marks nothing.
+#[test]
+fn a_process_that_is_not_a_successor_never_marks() {
+    let mut rig = restarting();
+    rig.app.layout = SettingsLayout::SequoiaOrLater;
+    rig.script.front.set(Frontmost::Busy);
+    rig.drawn(0);
+    assert_eq!(rig.step(), SCREEN_3, "the premise");
+    rig.driver.set(DriverSetup::AwaitingApproval, UNLISTED);
+    rig.drawn(100);
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    rig.drawn(200);
+    assert_eq!(rig.step(), SCREEN_3);
+    assert!(!rig.app.seen_off);
+}
+
+/// Step 2's button is the tray's Quit: with no reader known it quits.
+#[test]
+fn a_press_on_step_two_quits_as_the_trays_quit_does() {
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    let asked = opener_on(&mut rig.app);
+    rig.reach_step_two(0);
+    rig.press(QUIT_GARIM, 400);
+    assert!(rig.app.quitting);
+    assert!(rig.app.refusal.is_none());
+    assert!(asked.borrow().is_empty());
+}
+
+/// The one warning of a restarted Garim that still does not list Garim
+/// Camera: fixed text, no field, once per process, on logic-only passes
+/// of a hidden window too.
+#[test]
+fn the_restarted_garims_line_is_logged_once_with_no_field() {
+    const LINE: &str = "a restarted Garim still does not list Garim Camera";
+    let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+    let text = crate::test_log::captured(|| {
+        for ms in [0, 100, 200] {
+            rig.logic(ms, Some(false));
+        }
+        rig.driver.set(DriverSetup::Unknown, None);
+        rig.logic(300, Some(false));
+        rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+        for ms in [400, 500] {
+            rig.logic(ms, Some(false));
+        }
+    });
+    assert_eq!(rig.step(), STILL_MISSING, "the premise");
+    let lines: Vec<&str> = text.lines().filter(|line| line.contains(LINE)).collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines[0].contains(" WARN "), "{lines:?}");
+    assert!(lines[0].trim_end().ends_with(LINE), "a field: {lines:?}");
 }
 
 impl Restarting {
@@ -15010,41 +19484,46 @@ fn a_failure_after_a_close_request_shows_a_window_that_draws() {
     assert!(tree.texts().contains(&title), "screen 5 is drawn");
 }
 
-/// "가림 종료" on screens 4 and 5 is the tray's Quit: refused while an
-/// application reads Garim Camera, with the refusal dialog.
+/// "가림 종료" on screens 4 (at its second step) and 5 is the tray's Quit:
+/// refused while an application reads Garim Camera, with the refusal
+/// dialog.
 #[test]
 fn quit_on_the_restart_failure_screens_is_refused_while_a_reader_is_known() {
     for successor in [true, false] {
         let mut rig = restarting_read(successor);
-        if !successor {
+        rig.app.layout = SettingsLayout::SequoiaOrLater;
+        if successor {
+            rig.reach_step_two(0);
+        } else {
             rig.app.attempt = Attempt::Failed;
         }
-        rig.drawn(0);
+        rig.drawn(400);
         let expected = if successor {
             DriverStep::StillMissing
         } else {
             DriverStep::RestartFailed
         };
         assert_eq!(rig.step(), Some(SetupStep::Driver(expected)));
-        rig.press(QUIT_GARIM, 100);
+        rig.press(QUIT_GARIM, 500);
         assert!(!rig.app.quitting, "{expected:?}");
         assert!(rig.app.refusal.is_some(), "{expected:?}");
     }
 }
 
-/// Nothing is pressed under the refused Quit's dialog on screens 4 and 5.
+/// Nothing is pressed under the refused Quit's dialog on screens 4 (at its
+/// second step) and 5.
 #[test]
 fn quit_on_the_restart_failure_screens_is_ignored_under_the_refusal_dialog() {
     for successor in [true, false] {
-        let mut rig = restarting_on(
-            themed(),
-            app(System::Macos),
-            DriverSetup::ApprovedNotVisible,
-            successor,
-        );
-        if !successor {
+        let mut rig = if successor {
+            let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
+            rig.reach_step_two(0);
+            rig
+        } else {
+            let mut rig = restarting();
             rig.app.attempt = Attempt::Failed;
-        }
+            rig
+        };
         let at = centre_of(&rig.ctx, &mut rig.app, QUIT_GARIM);
         let button = |pressed| Event::PointerButton {
             pos: at,
@@ -15218,9 +19697,10 @@ fn a_pass_that_neither_hides_nor_shows_sets_no_animation() {
 }
 
 /// The window is shown and hidden only through `App::set_window_visible`,
-/// so no path can show or hide it without the animation's switch. Read by
-/// lines, so it holds for a checkout with either line ending; both are
-/// checked.
+/// so no path can show or hide it without the animation's switch, and no
+/// path can show it without first making it opaque, in the same pass and
+/// before the command. Read by lines, so it holds for a checkout with
+/// either line ending; both are checked.
 #[test]
 fn every_visible_command_goes_through_the_one_helper() {
     for ending in ["\n", "\r\n"] {
@@ -15229,7 +19709,13 @@ fn every_visible_command_goes_through_the_one_helper() {
         assert_eq!(calls_outside_tests(call, &with), 1, "{call} outside tests");
         let file = compact_outside_tests(&with(include_str!("../app.rs")));
         let helper = concat!(
-            "fnset_window_visible(&self,ctx:&egui::Context,visible:bool){",
+            "fnset_window_visible(&mutself,ctx:&egui::Context,visible:bool){",
+            "ifvisible{",
+            "letrestored=(self.window_opaque)(true);",
+            "ifrestored>0{self.cleared=false;}",
+            "elseifself.cleared{",
+            "tracing::warn!(\"awindowwasshownbutnonewasmadeopaque\");",
+            "}}",
             "(self.animate_window)(visible);",
             "ctx.send_viewport_cmd(ViewportCommand::Visible",
             "(visible));}"
@@ -15253,6 +19739,412 @@ fn the_app_switches_the_animation_through_the_platform() {
             "app.animate_window=Box::new(platform::window",
             "_animation);"
         );
+        assert_eq!(body.matches(seam).count(), 1, "{body}");
+    }
+}
+
+// A start with no window: made clear, hidden and never shown, until a
+// show makes it opaque again.
+
+/// What an app's opacity seam was told, in order (`true`: opaque), and the
+/// count of windows it answers that it set.
+struct Opacity {
+    told: Rc<RefCell<Vec<bool>>>,
+    answer: Rc<std::cell::Cell<usize>>,
+}
+
+impl Opacity {
+    /// What the seam was told since the last take; taken after every
+    /// pass, one pass's calls.
+    fn take(&self) -> Vec<bool> {
+        self.told.borrow_mut().drain(..).collect()
+    }
+}
+
+/// Gives `app` a recording opacity seam that answers `answer`.
+fn opacity_on(app: &mut App, answer: usize) -> Opacity {
+    let told = Rc::new(RefCell::new(Vec::new()));
+    let answer = Rc::new(std::cell::Cell::new(answer));
+    let (sink, count) = (Rc::clone(&told), Rc::clone(&answer));
+    app.window_opaque = Box::new(move |opaque| {
+        sink.borrow_mut().push(opaque);
+        count.get()
+    });
+    Opacity { told, answer }
+}
+
+/// An app on `system` as its creator leaves it before the hide decision:
+/// a recording tray, an opacity seam that sets one window, its update
+/// start, and the time its passes count from.
+struct Starting {
+    ctx: egui::Context,
+    app: App,
+    tray: Rc<RefCell<Record>>,
+    opacity: Opacity,
+    start: Instant,
+}
+
+fn starting_on(system: System, update_start: Option<UpdateStart>) -> Starting {
+    let mut app = app(system);
+    let tray = tray_on(&mut app);
+    let opacity = opacity_on(&mut app, 1);
+    app.update_start = update_start;
+    Starting {
+        ctx: themed(),
+        app,
+        tray,
+        opacity,
+        start: Instant::now(),
+    }
+}
+
+impl Starting {
+    /// The hide decision, as the creator makes it after `open_on`.
+    fn decide(&mut self) {
+        self.app.start_unseen(&self.ctx);
+    }
+
+    /// A logic-only pass at `ms` with the window's visibility; the
+    /// commands it sent.
+    fn logic(&mut self, ms: u64, visible: Option<bool>) -> Vec<ViewportCommand> {
+        self.logic_closing(ms, visible, false)
+    }
+
+    fn logic_closing(
+        &mut self,
+        ms: u64,
+        visible: Option<bool>,
+        close: bool,
+    ) -> Vec<ViewportCommand> {
+        let at = self.start + Duration::from_millis(ms);
+        let app = &mut self.app;
+        let output = self
+            .ctx
+            .run_logic(&input(visible, close, Vec::new()), |ctx| {
+                app.on_logic(ctx, at)
+            });
+        output
+            .viewport_commands
+            .get(&ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// A drawn pass at `ms` with the window's visibility; the commands it
+    /// sent.
+    fn drawn(&mut self, ms: u64, visible: Option<bool>) -> Vec<ViewportCommand> {
+        let at = self.start + Duration::from_millis(ms);
+        let app = &mut self.app;
+        let mut output = self
+            .ctx
+            .run_ui(input(visible, false, Vec::new()), |ui| app.both_at(ui, at));
+        output.textures_delta.clear();
+        output
+            .viewport_output
+            .remove(&ViewportId::ROOT)
+            .map(|viewport| viewport.commands)
+            .unwrap_or_default()
+    }
+
+    /// The tray's Open, taken by a logic pass at `ms`; the commands.
+    fn open(&mut self, ms: u64) -> Vec<ViewportCommand> {
+        self.tray.borrow_mut().queued.push(TrayEvent::Open);
+        self.logic(ms, Some(false))
+    }
+
+    /// A close to the tray by a logic pass at `ms`.
+    fn close(&mut self, ms: u64) {
+        self.logic_closing(ms, Some(true), true);
+        assert!(self.app.hidden, "the premise: hidden to the tray");
+    }
+}
+
+/// The lines `run` logs on this thread that contain `text`.
+fn lines_containing(text: &str, run: impl FnOnce()) -> usize {
+    let logged = crate::test_log::captured(run);
+    logged.lines().filter(|line| line.contains(text)).count()
+}
+
+const OPENS_ITS_WINDOW: &str = "a silent start opens its window";
+
+#[test]
+fn a_silent_start_is_hidden_from_its_first_pass() {
+    let mut rig = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    rig.decide();
+    let sent = rig.drawn(0, None);
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    assert!(!shows_window(&sent), "{sent:?}");
+    assert!(!sent.contains(&ViewportCommand::Focus), "{sent:?}");
+    assert!(rig.app.hidden);
+    assert!(!rig.app.ever_shown);
+    // No camera is asked: the window's demand for a loop is false.
+    assert!(!rig.app.wanted(Some(true)), "the drawn path");
+    assert!(!rig.app.wanted(None), "the logic-only path");
+    // The twin: an ordinary start's window asks for one.
+    let mut twin = starting_on(System::Macos, None);
+    twin.decide();
+    twin.drawn(0, Some(true));
+    assert!(twin.app.wanted(Some(true)), "the twin's demand");
+}
+
+#[test]
+fn a_silent_start_makes_the_window_clear_before_its_first_pass() {
+    let mut rig = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    rig.decide();
+    assert_eq!(rig.opacity.take(), [false], "before any pass");
+    assert!(rig.app.cleared);
+    rig.drawn(0, None);
+    assert_eq!(rig.opacity.take(), Vec::<bool>::new());
+}
+
+#[test]
+fn an_ordinary_start_never_does() {
+    for start in [None, Some(UpdateStart::Pressed)] {
+        let mut rig = starting_on(System::Macos, start);
+        rig.decide();
+        rig.drawn(0, Some(true));
+        rig.logic(500, Some(true));
+        assert!(!rig.opacity.take().contains(&false), "{start:?}");
+        assert!(!rig.app.cleared, "{start:?}");
+    }
+}
+
+#[test]
+fn nothing_makes_a_silent_starts_window_opaque_before_it_is_shown() {
+    let mut rig = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    rig.decide();
+    assert_eq!(rig.opacity.take(), [false]);
+    for pass in 0..10_u64 {
+        let ms = pass * 500;
+        let sent = if pass % 2 == 0 {
+            rig.logic(ms, Some(false))
+        } else {
+            rig.drawn(ms, None)
+        };
+        assert!(!shows_window(&sent), "{pass}: {sent:?}");
+        assert_eq!(rig.opacity.take(), Vec::<bool>::new(), "{pass}");
+    }
+    let sent = rig.open(5_000);
+    assert_eq!(last_visible(&sent), Some(true), "{sent:?}");
+    assert_eq!(rig.opacity.take(), [true]);
+}
+
+#[test]
+fn a_show_that_restores_no_window_while_one_is_clear_warns() {
+    let mut rig = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    rig.decide();
+    assert!(rig.app.cleared, "the premise: one window made clear");
+    rig.opacity.answer.set(0);
+    for ms in [0, 2_000] {
+        let warned = warnings_during(|| {
+            rig.open(ms);
+        });
+        assert_eq!(warned, 1, "{ms}: one warning on each such show");
+        assert!(rig.app.cleared, "{ms}");
+        rig.close(ms + 1_000);
+    }
+    rig.opacity.answer.set(1);
+    let warned = warnings_during(|| {
+        rig.open(4_000);
+    });
+    assert_eq!(warned, 0, "a show that restores a window");
+    assert!(!rig.app.cleared);
+    // A start whose clear changed nothing has nothing clear to warn of.
+    let mut twin = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    twin.opacity.answer.set(0);
+    twin.decide();
+    assert!(!twin.app.cleared);
+    let warned = warnings_during(|| {
+        twin.open(0);
+    });
+    assert_eq!(warned, 0, "nothing was made clear");
+}
+
+/// The seam was told exactly one opaque call in the pass that sent
+/// `sent`, and that pass ends with the window shown.
+fn opaque_with_the_show(opacity: &Opacity, sent: &[ViewportCommand]) {
+    assert_eq!(opacity.take(), [true], "{sent:?}");
+    assert_eq!(last_visible(sent), Some(true), "{sent:?}");
+}
+
+/// On each show path the window is made opaque in the pass that shows it,
+/// after the start's clear. Within a pass the order of the opacity call and
+/// the command cannot be seen from outside (the toolkit applies the command
+/// after the paint); the order in the helper's body is pinned by
+/// `every_visible_command_goes_through_the_one_helper`.
+#[test]
+fn showing_a_window_makes_it_opaque_in_the_same_pass() {
+    // `show_window`, from the tray.
+    let mut rig = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    rig.decide();
+    assert_eq!(rig.opacity.take(), [false], "the clear");
+    rig.logic(0, Some(false));
+    assert_eq!(rig.opacity.take(), Vec::<bool>::new());
+    let sent = rig.open(500);
+    opaque_with_the_show(&rig.opacity, &sent);
+    // `show_unasked`, by the rule, a pass after the clear's.
+    let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+    rig.script.front.set(Frontmost::Busy);
+    let opacity = opacity_on(&mut rig.app, 1);
+    rig.app.start_unseen(&rig.ctx);
+    assert_eq!(opacity.take(), [false], "the clear");
+    let sent = rig.logic(0, Some(false));
+    assert!(shown_unasked(&sent), "{sent:?}");
+    opaque_with_the_show(&opacity, &sent);
+    // `show_after_failed_launch`, for a window never shown and for one
+    // shown before the launch.
+    let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+    let opacity = opacity_on(&mut rig.app, 1);
+    rig.app.start_unseen(&rig.ctx);
+    assert_eq!(opacity.take(), [false], "the clear");
+    rig.logic(0, Some(false));
+    assert_eq!(rig.script.launches(), 1, "the premise: fired");
+    assert_eq!(opacity.take(), Vec::<bool>::new());
+    rig.script.lock.set(Retake::Taken);
+    rig.script.answer(Launch::Refused);
+    let sent = rig.logic(100, Some(false));
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    opaque_with_the_show(&opacity, &sent);
+    let mut rig = restarting();
+    let opacity = opacity_on(&mut rig.app, 1);
+    rig.fire(0);
+    assert_eq!(opacity.take(), Vec::<bool>::new(), "a hide is not a clear");
+    rig.script.lock.set(Retake::Taken);
+    rig.script.answer(Launch::Refused);
+    let sent = rig.logic(100, Some(false));
+    assert_eq!(rig.app.attempt, Attempt::Failed);
+    opaque_with_the_show(&opacity, &sent);
+}
+
+#[test]
+fn a_silent_start_shown_by_the_rule_in_its_first_pass_is_opaque() {
+    let mut rig = silent_successor();
+    let opacity = opacity_on(&mut rig.app, 1);
+    rig.app.start_unseen(&rig.ctx);
+    let sent = rig.logic(0, Some(false));
+    let hidden = sent
+        .iter()
+        .position(|c| *c == ViewportCommand::Visible(false));
+    let shown = sent
+        .iter()
+        .position(|c| *c == ViewportCommand::Visible(true));
+    assert!(hidden.is_some() && hidden < shown, "{sent:?}");
+    assert_eq!(last_visible(&sent), Some(true), "{sent:?}");
+    assert_eq!(opacity.take().last(), Some(&true));
+    assert!(!rig.app.cleared);
+}
+
+/// After the hide decision: nothing made clear, not hidden, shown, and
+/// one line that says the window opens.
+fn opens_its_window(rig: &mut Starting, case: &str) {
+    let said = lines_containing(OPENS_ITS_WINDOW, || rig.decide());
+    assert_eq!(said, 1, "{case}");
+    assert_eq!(rig.opacity.take(), Vec::<bool>::new(), "{case}");
+    assert!(!rig.app.hidden, "{case}");
+    assert!(rig.app.ever_shown, "{case}");
+    assert!(!rig.app.cleared, "{case}");
+    let sent = rig.drawn(0, Some(true));
+    assert!(
+        !sent.contains(&ViewportCommand::Visible(false)),
+        "{case}: {sent:?}"
+    );
+}
+
+#[test]
+fn a_silent_start_without_a_tray_opens_its_window() {
+    let mut absent = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    absent.app.tray = None;
+    opens_its_window(&mut absent, "absent");
+    let mut unknown = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    unknown.tray.borrow_mut().unknown = true;
+    opens_its_window(&mut unknown, "unknown");
+}
+
+#[test]
+fn a_silent_start_off_macos_opens_its_window() {
+    for system in [System::Windows, System::Linux] {
+        let mut rig = starting_on(system, Some(UpdateStart::Unattended));
+        opens_its_window(&mut rig, &format!("{system:?}"));
+    }
+}
+
+#[test]
+fn a_silent_start_that_could_not_clear_its_window_says_so() {
+    let mut rig = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    rig.opacity.answer.set(0);
+    let warned = warnings_during(|| rig.decide());
+    assert_eq!(warned, 1);
+    assert!(rig.app.hidden);
+    assert!(!rig.app.ever_shown);
+    let sent = rig.drawn(0, None);
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+}
+
+#[test]
+fn a_pressed_update_start_opens_its_window() {
+    let mut rig = starting_on(System::Macos, Some(UpdateStart::Pressed));
+    rig.decide();
+    assert_eq!(rig.opacity.take(), Vec::<bool>::new());
+    assert!(!rig.app.hidden);
+    assert!(rig.app.ever_shown);
+    let sent = rig.drawn(0, Some(true));
+    assert!(!sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+}
+
+#[test]
+fn a_silent_successor_starts_unseen_too() {
+    let mut rig = starting_on(System::Macos, None);
+    // As `run` sets it from the parts.
+    rig.app.silent_successor = true;
+    rig.decide();
+    assert_eq!(rig.opacity.take(), [false]);
+    assert!(rig.app.hidden);
+    assert!(!rig.app.ever_shown);
+    let sent = rig.drawn(0, None);
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+}
+
+/// No harness runs the creator, so its order is read from `run`'s text:
+/// the hide decision is made exactly once, after the screen is entered
+/// and after the app is given both facts it reads, before the app is
+/// handed to eframe. Read by lines, for either line ending.
+#[test]
+fn the_creator_calls_the_hide_decision_once_after_the_app_knows_its_start() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("pubfnrun(").expect("run");
+        let run = &file[start..];
+        let returned = run.find("Ok(Box::new(app))").expect("the app");
+        let run = &run[..run[returned..]
+            .find('}')
+            .map_or(run.len(), |end| returned + end)];
+        assert_eq!(run.matches("start_unseen(").count(), 1, "{run}");
+        let decided = run.find("start_unseen(").expect(run);
+        for before in [
+            "app.open_on(",
+            "app.update_start=parts.update_start;",
+            "app.silent_successor=parts.silent_successor;",
+        ] {
+            let at = run.find(before);
+            assert!(at.is_some() && at < Some(decided), "{before}: {run}");
+        }
+        assert!(decided < returned, "{run}");
+    }
+}
+
+/// [`run`] gives the app the platform's opacity, once. This source-text
+/// test is the only guard of that wiring: every other test gives the app a
+/// recording seam, and the platform's needs a window on the main thread.
+#[test]
+fn the_app_makes_its_window_opaque_through_the_platform() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("pubfnrun(").expect("run");
+        let body = &file[start..];
+        let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
+        let seam = concat!("app.window_opaque=Box::new(platform::window", "_opaque);");
         assert_eq!(body.matches(seam).count(), 1, "{body}");
     }
 }
@@ -15693,4 +20585,10379 @@ fn the_frame_change_is_logged_once_per_change_with_its_name() {
     });
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains("frame=\"checking\""), "{lines:?}");
+}
+
+use crate::artwork::{BackgroundPicture, Backgrounds, PickFailed};
+
+/// The picture in use at the pick tests' start.
+const START: BackgroundPicture = BackgroundPicture::WarmLiving;
+
+/// The test's side of the pick worker: the picture of each decode as it
+/// begins, the gate that lets one decode return, the worker's wake, and how
+/// many decodes were made.
+struct PickRig {
+    calls: std::sync::mpsc::Receiver<BackgroundPicture>,
+    gate: std::sync::mpsc::Sender<()>,
+    woken: std::sync::mpsc::Receiver<()>,
+    decodes: Arc<AtomicU64>,
+}
+
+impl PickRig {
+    /// Waits for the decode of `picture` to begin, lets it return, and
+    /// waits for the worker's wake, which comes after its result is sent.
+    fn release(&self, picture: BackgroundPicture) {
+        self.began(picture);
+        self.finish();
+    }
+
+    /// Waits for the decode of `picture` to begin: the worker has taken it
+    /// from its mailbox.
+    fn began(&self, picture: BackgroundPicture) {
+        assert_eq!(self.calls.recv_timeout(GUARD), Ok(picture));
+    }
+
+    /// Lets the decode that began return, and waits for the worker's wake.
+    fn finish(&self) {
+        self.gate.send(()).expect("the decode waits");
+        self.woken.recv_timeout(GUARD).expect("the worker's wake");
+    }
+
+    fn decodes(&self) -> u64 {
+        self.decodes.load(Ordering::SeqCst)
+    }
+}
+
+/// A picture of one pixel whose width is `width`: the tests tell decodes
+/// apart by it in the current entry's print ([`current_entry`]).
+fn picture_of_width(width: u32) -> garim_render::CoverPicture {
+    let bgra = [0x10, 0x20, 0x30, 0xFF].repeat(width as usize);
+    garim_render::CoverPicture::new(width, 1, bgra.into()).expect("a picture")
+}
+
+/// The slot's current entry as its `Debug` prints it, read under the
+/// slot's lock: the window's pick worker takes that lock, and the derived
+/// `Debug` of `Backgrounds` prints no fields while it is held.
+fn current_entry(backgrounds: &Backgrounds) -> String {
+    backgrounds.current_entry_text()
+}
+
+/// Whether the slot's current picture is `picture`, from the decode whose
+/// picture is `width` wide.
+fn current_is(backgrounds: &Backgrounds, picture: BackgroundPicture, width: u32) -> bool {
+    let expected = format!(
+        "id: {}, decoded: Some(CoverPicture {{ width: {width},",
+        picture.id()
+    );
+    current_entry(backgrounds).contains(&expected)
+}
+
+/// Gives `app` the slot `backgrounds` (its current picture [`START`],
+/// ready), a decode that reports each call, waits for the rig's gate, then
+/// fails as `fails` says or returns a picture as wide as the decode's
+/// number (1 for the first), fitted to the size it is given; and a wake
+/// that signals the rig.
+fn picks_on(
+    app: &mut App,
+    backgrounds: &Backgrounds,
+    fails: fn(BackgroundPicture) -> Option<PickFailed>,
+) -> PickRig {
+    let (call, calls) = std::sync::mpsc::channel();
+    let (gate, opened) = std::sync::mpsc::channel::<()>();
+    let (wake, woken) = std::sync::mpsc::channel();
+    let opened = Mutex::new(opened);
+    let decodes = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&decodes);
+    app.backgrounds = Some(backgrounds.clone());
+    app.ready = Some(START.id());
+    app.decode = Arc::new(move |picture, size| {
+        let number = counted.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = call.send(picture);
+        let _ = opened.lock().expect("the gate").recv_timeout(GUARD);
+        if let Some(failed) = fails(picture) {
+            return Err(failed);
+        }
+        let decoded = picture_of_width(number as u32);
+        let fitted = size.map(|size| {
+            let fit = garim_render::FittedPicture::fit(&decoded, size).expect("a fit");
+            (size, fit)
+        });
+        Ok((decoded, fitted))
+    });
+    app.pick_wake = Arc::new(move || {
+        let _ = wake.send(());
+    });
+    PickRig {
+        calls,
+        gate,
+        woken,
+        decodes,
+    }
+}
+
+/// The stored settings of the pick tests: 배경 이미지, so the picture is in
+/// use and the settings name it.
+fn under_the_picture() -> UserSettings {
+    UserSettings {
+        background: garim_render::BackgroundEffect::Picture,
+        background_picture: START,
+        ..styled(CoverStyle::Mosaic)
+    }
+}
+
+/// An app on a [`Remembers`] source storing [`under_the_picture`], with a
+/// slot holding [`START`] and the pick rig; the slot and what the source
+/// remembers.
+fn picking(fails: fn(BackgroundPicture) -> Option<PickFailed>) -> Picking {
+    let (mut app, seen) = remembering();
+    app.saved = Saved::new(under_the_picture(), CameraChoice::Automatic, None);
+    let backgrounds = Backgrounds::of(START.id(), Some(picture_of_width(100)));
+    let rig = picks_on(&mut app, &backgrounds, fails);
+    Picking {
+        app,
+        seen,
+        backgrounds,
+        rig,
+        starts: 0,
+        ctx: themed(),
+    }
+}
+
+struct Picking {
+    app: App,
+    seen: Arc<Mutex<Vec<pipeline::Settings>>>,
+    backgrounds: Backgrounds,
+    rig: PickRig,
+    starts: usize,
+    ctx: egui::Context,
+}
+
+impl Picking {
+    /// The user picks `picture` in the window.
+    fn pick(&mut self, picture: BackgroundPicture) {
+        let next = UserSettings {
+            background_picture: picture,
+            ..self.app.saved.user
+        };
+        self.app.choose(next, Instant::now());
+    }
+
+    /// One logic pass: the worker's results are taken.
+    fn logic(&mut self) {
+        logic(&self.ctx, &mut self.app, Some(true), false);
+    }
+
+    /// The picture the keeper's settings name, read from a start it is
+    /// made to try.
+    fn keepers_picture(&mut self) -> Option<NonZeroU8> {
+        self.app.keeper.not_shown();
+        self.app.keeper.shown(Instant::now());
+        self.starts += 1;
+        start_number(&self.app, &self.seen, self.starts)
+            .render
+            .picture
+    }
+}
+
+/// The pick posts one decode; until it is ready the settings still name the
+/// old picture and the slot still holds it; then both name the new one.
+#[test]
+fn a_pick_posts_one_decode_and_keeps_the_old_picture_until_it_is_ready() {
+    let mut run = picking(|_| None);
+    run.pick(BackgroundPicture::CoolLiving);
+    assert_eq!(
+        run.app.saved.user.background_picture,
+        BackgroundPicture::CoolLiving
+    );
+    assert_eq!(run.keepers_picture(), Some(START.id()));
+    assert!(current_is(&run.backgrounds, START, 100));
+    run.rig.release(BackgroundPicture::CoolLiving);
+    assert_eq!(run.app.ready, Some(START.id()), "taken before a logic pass");
+    run.logic();
+    assert_eq!(run.app.ready, Some(BackgroundPicture::CoolLiving.id()));
+    assert!(current_is(
+        &run.backgrounds,
+        BackgroundPicture::CoolLiving,
+        1
+    ));
+    assert_eq!(
+        run.keepers_picture(),
+        Some(BackgroundPicture::CoolLiving.id())
+    );
+    assert_eq!(run.rig.decodes(), 1);
+}
+
+#[test]
+fn another_setting_changed_during_a_decode_sends_the_old_picture() {
+    use crate::settings::Swatch;
+    let mut run = picking(|_| None);
+    run.pick(BackgroundPicture::CoolLiving);
+    let recoloured = UserSettings {
+        colour: Swatch::Blue,
+        ..run.app.saved.user
+    };
+    run.app.choose(recoloured, Instant::now());
+    let start = {
+        run.app.keeper.not_shown();
+        run.app.keeper.shown(Instant::now());
+        run.starts += 1;
+        start_number(&run.app, &run.seen, run.starts)
+    };
+    assert_eq!(start.render.colour, Swatch::Blue.bgr());
+    assert_eq!(start.render.picture, Some(START.id()));
+    run.rig.release(BackgroundPicture::CoolLiving);
+    run.logic();
+    assert_eq!(
+        run.keepers_picture(),
+        Some(BackgroundPicture::CoolLiving.id())
+    );
+    assert_eq!(run.rig.decodes(), 1);
+}
+
+#[test]
+fn a_second_pick_during_a_decode_wins_and_the_first_never_shows() {
+    let mut run = picking(|_| None);
+    run.pick(BackgroundPicture::CoolLiving);
+    run.rig.began(BackgroundPicture::CoolLiving);
+    run.pick(BackgroundPicture::WarmDesk);
+    run.rig.finish();
+    run.logic();
+    assert_eq!(run.app.ready, Some(START.id()), "the first was taken");
+    assert!(current_is(&run.backgrounds, START, 100));
+    run.rig.release(BackgroundPicture::WarmDesk);
+    run.logic();
+    assert_eq!(run.app.ready, Some(BackgroundPicture::WarmDesk.id()));
+    assert!(current_is(&run.backgrounds, BackgroundPicture::WarmDesk, 2));
+    assert_eq!(
+        run.keepers_picture(),
+        Some(BackgroundPicture::WarmDesk.id())
+    );
+}
+
+#[test]
+fn choosing_the_ready_picture_posts_nothing() {
+    let mut run = picking(|_| None);
+    run.pick(BackgroundPicture::CoolLiving);
+    run.pick(START);
+    run.rig.release(BackgroundPicture::CoolLiving);
+    run.logic();
+    assert_eq!(run.app.ready, Some(START.id()));
+    assert!(current_is(&run.backgrounds, START, 100));
+    assert_eq!(run.rig.decodes(), 1);
+    assert!(run.rig.calls.try_recv().is_err(), "a second decode began");
+}
+
+/// A frame size and a tiny artwork, so a test can record a loop's start
+/// size in the slot as the source's factory does.
+fn record_a_loop_start(backgrounds: &Backgrounds, size: FrameSize) {
+    let grey = Arc::new(garim_render::Artwork::new(1, vec![0x80, 0x80, 0x80, 0xFF]).expect("art"));
+    let covers = garim_render::CoverArtwork {
+        mask: Arc::clone(&grey),
+        emoji: std::array::from_fn(|_| Arc::clone(&grey)),
+        own: None,
+        whole_frame: None,
+    };
+    let artwork = crate::artwork::BundledArtwork {
+        covers,
+        backgrounds: backgrounds.clone(),
+        own: crate::artwork::OwnCovers::default(),
+    };
+    let _factory = crate::artwork::cover_factory(Ok(artwork), size);
+}
+
+/// A loop started at another size while the decode ran: the result's fit
+/// is stale, nothing is installed, the picture is decoded again for the new
+/// size and then applied.
+#[test]
+fn a_result_fitted_for_a_stale_size_is_posted_again_and_then_applied() {
+    let mut run = picking(|_| None);
+    record_a_loop_start(&run.backgrounds, loop_size());
+    run.pick(BackgroundPicture::CoolLiving);
+    assert_eq!(
+        run.rig.calls.recv_timeout(GUARD),
+        Ok(BackgroundPicture::CoolLiving)
+    );
+    let other = FrameSize::new(32, 18).expect("a size");
+    record_a_loop_start(&run.backgrounds, other);
+    run.rig.gate.send(()).expect("the decode waits");
+    run.rig.woken.recv_timeout(GUARD).expect("the wake");
+    run.logic();
+    assert_eq!(run.app.ready, Some(START.id()));
+    assert!(current_is(&run.backgrounds, START, 100));
+    run.rig.release(BackgroundPicture::CoolLiving);
+    run.logic();
+    assert_eq!(run.app.ready, Some(BackgroundPicture::CoolLiving.id()));
+    assert!(current_is(
+        &run.backgrounds,
+        BackgroundPicture::CoolLiving,
+        2
+    ));
+    assert_eq!(run.rig.decodes(), 2);
+}
+
+fn decode_fails(picture: BackgroundPicture) -> Option<PickFailed> {
+    (picture == BackgroundPicture::CoolLiving).then_some(PickFailed::Decode)
+}
+
+fn fit_fails(picture: BackgroundPicture) -> Option<PickFailed> {
+    (picture == BackgroundPicture::CoolLiving).then_some(PickFailed::Fit)
+}
+
+/// A failed decode installs nothing, warns once naming the picture, and
+/// puts the chosen picture back to the ready one; nothing is retried.
+#[test]
+fn a_failed_decode_keeps_the_old_picture_and_puts_the_choice_back() {
+    let mut run = picking(decode_fails);
+    run.pick(BackgroundPicture::CoolLiving);
+    run.rig.release(BackgroundPicture::CoolLiving);
+    let ((), warnings) = crate::test_log::warnings_during(|| run.logic());
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("picture=\"cool-living\""),
+        "{warnings:?}"
+    );
+    assert_eq!(run.app.saved.user.background_picture, START);
+    assert_eq!(run.app.ready, Some(START.id()));
+    assert!(current_is(&run.backgrounds, START, 100));
+    assert_eq!(run.keepers_picture(), Some(START.id()));
+    run.logic();
+    assert_eq!(run.rig.decodes(), 1);
+}
+
+#[test]
+fn a_failed_fit_is_not_retried() {
+    let mut run = picking(fit_fails);
+    run.pick(BackgroundPicture::CoolLiving);
+    run.rig.release(BackgroundPicture::CoolLiving);
+    run.logic();
+    run.logic();
+    assert_eq!(run.app.saved.user.background_picture, START);
+    assert_eq!(run.rig.decodes(), 1);
+    assert!(run.rig.calls.try_recv().is_err(), "a second decode began");
+}
+
+/// A colour changed while a decode is held, and after a decode failed,
+/// posts no decode.
+#[test]
+fn a_setting_change_during_or_after_a_failed_decode_posts_nothing() {
+    use crate::settings::Swatch;
+    let mut run = picking(decode_fails);
+    run.pick(BackgroundPicture::CoolLiving);
+    let blue = UserSettings {
+        colour: Swatch::Blue,
+        ..run.app.saved.user
+    };
+    run.app.choose(blue, Instant::now());
+    run.rig.release(BackgroundPicture::CoolLiving);
+    run.logic();
+    let pink = UserSettings {
+        colour: Swatch::Pink,
+        ..run.app.saved.user
+    };
+    run.app.choose(pink, Instant::now());
+    run.logic();
+    assert_eq!(run.rig.decodes(), 1);
+    assert!(run.rig.calls.try_recv().is_err(), "a second decode began");
+}
+
+/// A result for the picture that is already ready is not installed again:
+/// the second decode of `CoolLiving` (posted while the first ran) is dropped.
+#[test]
+fn a_result_for_the_ready_picture_is_dropped() {
+    let mut run = picking(|_| None);
+    run.pick(BackgroundPicture::CoolLiving);
+    run.rig.began(BackgroundPicture::CoolLiving);
+    run.pick(BackgroundPicture::WarmDesk);
+    run.pick(BackgroundPicture::CoolLiving);
+    run.rig.finish();
+    run.logic();
+    assert_eq!(run.app.ready, Some(BackgroundPicture::CoolLiving.id()));
+    run.rig.release(BackgroundPicture::CoolLiving);
+    run.logic();
+    assert!(current_is(
+        &run.backgrounds,
+        BackgroundPicture::CoolLiving,
+        1
+    ));
+    assert_eq!(run.rig.decodes(), 2);
+}
+
+/// The pick is saved as any choice is: once it has stood for `SAVE_AFTER`.
+#[test]
+fn a_pick_is_saved_by_the_ordinary_rule() {
+    let scratch = Scratch::new("picked");
+    let mut run = picking(|_| None);
+    run.app.saved = Saved::new(
+        under_the_picture(),
+        CameraChoice::Automatic,
+        Some(scratch.file()),
+    );
+    run.pick(BackgroundPicture::UnderwaterWindow);
+    logic_at(&run.ctx, &mut run.app, Some(true), Instant::now());
+    assert_eq!(written(&scratch.file()), None, "written before it stood");
+    logic_at(
+        &run.ctx,
+        &mut run.app,
+        Some(true),
+        Instant::now() + SAVE_AFTER,
+    );
+    let stored = written(&scratch.file()).expect("the file");
+    assert_eq!(
+        stored.background_picture,
+        BackgroundPicture::UnderwaterWindow
+    );
+    run.rig.release(BackgroundPicture::UnderwaterWindow);
+}
+
+/// Drops its sender when dropped: the decode that holds it is gone.
+struct Guard(std::sync::mpsc::Sender<()>);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+#[test]
+fn the_worker_ends_when_the_app_is_dropped() {
+    let mut run = picking(|_| None);
+    let (gone, dropped) = std::sync::mpsc::channel();
+    let guard = Guard(gone);
+    let inner = Arc::clone(&run.app.decode);
+    run.app.decode = Arc::new(move |picture, size| {
+        let _held = &guard;
+        inner(picture, size)
+    });
+    run.pick(BackgroundPicture::CoolLiving);
+    run.rig.release(BackgroundPicture::CoolLiving);
+    drop(run.app);
+    assert_eq!(
+        dropped.recv_timeout(GUARD),
+        Ok(()),
+        "the worker kept its decode"
+    );
+}
+
+/// An app that was given no pictures (its artwork did not load) never
+/// decodes: the choice is stored, nothing is posted.
+#[test]
+fn without_pictures_a_pick_does_nothing() {
+    let mut run = picking(|_| None);
+    run.app.backgrounds = None;
+    run.pick(BackgroundPicture::CoolLiving);
+    run.logic();
+    assert_eq!(run.rig.decodes(), 0);
+    assert!(run.app.picks.is_none());
+    assert_eq!(run.app.ready, Some(START.id()));
+}
+
+#[test]
+fn a_worker_that_cannot_start_puts_the_choice_back() {
+    let mut run = picking(|_| None);
+    run.app.spawn = |_| Err(std::io::Error::other("no thread"));
+    let ((), warnings) =
+        crate::test_log::warnings_during(|| run.pick(BackgroundPicture::CoolLiving));
+    // The unsaved app also warns, once, that choices are not saved.
+    let about_the_picture = warnings
+        .iter()
+        .filter(|line| line.contains("picture=\"cool-living\""))
+        .count();
+    assert_eq!(about_the_picture, 1, "{warnings:?}");
+    assert_eq!(run.app.saved.user.background_picture, START);
+    assert_eq!(run.rig.decodes(), 0);
+    assert_eq!(run.app.ready, Some(START.id()));
+}
+
+/// A decode that panics ends the worker's thread. The thread's end wakes
+/// the window (after its sender is gone, so the next pass sees the channel
+/// closed): the choice is put back with one warning, and a later pick
+/// starts a fresh worker that applies it.
+#[test]
+fn a_worker_that_panics_puts_the_choice_back_and_a_later_pick_works() {
+    let mut run = picking(|_| None);
+    let panicked = Arc::new(AtomicBool::new(false));
+    let inner = Arc::clone(&run.app.decode);
+    run.app.decode = Arc::new(move |picture, size| {
+        if !panicked.swap(true, Ordering::SeqCst) {
+            panic!("a decode that panics");
+        }
+        inner(picture, size)
+    });
+    run.pick(BackgroundPicture::CoolLiving);
+    run.rig
+        .woken
+        .recv_timeout(GUARD)
+        .expect("the ended thread's wake");
+    let ((), warnings) = crate::test_log::warnings_during(|| run.logic());
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("picture=\"cool-living\""),
+        "{warnings:?}"
+    );
+    assert!(run.app.picks.is_none(), "the dead worker was kept");
+    assert_eq!(run.app.saved.user.background_picture, START);
+    assert_eq!(run.app.ready, Some(START.id()));
+    run.pick(BackgroundPicture::WarmDesk);
+    run.rig.release(BackgroundPicture::WarmDesk);
+    run.logic();
+    assert_eq!(run.app.ready, Some(BackgroundPicture::WarmDesk.id()));
+    assert!(current_is(&run.backgrounds, BackgroundPicture::WarmDesk, 1));
+    assert_eq!(
+        run.keepers_picture(),
+        Some(BackgroundPicture::WarmDesk.id())
+    );
+}
+
+/// Two picks before the first's result, on a running loop: with no further
+/// input after the decodes return, the loop's cover is built naming the
+/// second picture.
+#[test]
+fn two_quick_picks_end_on_the_second_picture_without_further_input() {
+    let built = Built::default();
+    let mut run = reading_stored_into(under_the_picture(), true, Arc::clone(&built));
+    let backgrounds = Backgrounds::of(START.id(), Some(picture_of_width(100)));
+    let rig = picks_on(&mut run.app, &backgrounds, |_| None);
+    let next = |picture| UserSettings {
+        background_picture: picture,
+        ..under_the_picture()
+    };
+    run.app
+        .choose(next(BackgroundPicture::CoolLiving), Instant::now());
+    rig.began(BackgroundPicture::CoolLiving);
+    run.app
+        .choose(next(BackgroundPicture::WarmDesk), Instant::now());
+    rig.finish();
+    logic(&run.ctx, &mut run.app, Some(true), false);
+    rig.release(BackgroundPicture::WarmDesk);
+    logic(&run.ctx, &mut run.app, Some(true), false);
+    assert_eq!(run.app.ready, Some(BackgroundPicture::WarmDesk.id()));
+    // A keeper turn after the last settings: they are the loop's.
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    let before = run
+        .app
+        .keeper
+        .view()
+        .status
+        .map_or(0, |status| status.composed_frames);
+    run.deliver(100);
+    await_view(&run, |view| {
+        view.status
+            .is_some_and(|status| status.composed_frames > before)
+    });
+    let warm_desk = Some(BackgroundPicture::WarmDesk.id());
+    assert_eq!(*built.lock().expect("the built settings"), warm_desk);
+}
+
+// The picker's screen.
+
+/// An app on the main screen storing 배경 이미지, with pictures to pick and
+/// the background model usable: the link 이미지 바꾸기 is shown.
+fn with_pictures(system: System) -> App {
+    let mut app = app(system);
+    give_pictures(&mut app);
+    app
+}
+
+fn give_pictures(app: &mut App) {
+    app.saved = Saved::new(under_the_picture(), CameraChoice::Automatic, None);
+    app.backgrounds = Some(Backgrounds::of(START.id(), Some(picture_of_width(100))));
+    app.has_segmenter = true;
+}
+
+/// `app` on the picker after one main pass.
+fn on_the_picker(ctx: &egui::Context, app: &mut App) -> Tree {
+    pass_of(ctx, app);
+    app.set_screen(ctx, Screen::Picker);
+    pass_of(ctx, app)
+}
+
+const LINK_ID: &str = "controls-background-change";
+
+#[test]
+fn the_link_opens_the_picker() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    press(&ctx, &mut app, LINK_ID);
+    assert_eq!(app.screen, Screen::Picker);
+}
+
+#[test]
+fn without_pictures_there_is_no_link() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    app.backgrounds = None;
+    let tree = pass_of(&ctx, &mut app);
+    assert!(tree.of_role(Role::Link).is_none());
+}
+
+#[test]
+fn the_link_does_nothing_under_the_refusal() {
+    let mut run = reading();
+    give_pictures(&mut run.app);
+    click_as_quit_is_refused(&mut run, LINK_ID);
+    assert_eq!(run.app.screen, Screen::Main);
+}
+
+#[test]
+fn the_picker_keeps_the_loop_wanted() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    on_the_picker(&ctx, &mut app);
+    assert!(!app.left_main, "the demand was ended");
+    assert!(app.wanted(Some(true)));
+    assert_eq!(app.screen, Screen::Picker);
+}
+
+#[test]
+fn leaving_the_picker_for_another_screen_ends_the_demand() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    on_the_picker(&ctx, &mut app);
+    app.set_screen(&ctx, Screen::Settings);
+    assert!(app.left_main);
+    assert!(!app.wanted(Some(true)));
+}
+
+#[test]
+fn back_returns_to_the_main_screen() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    on_the_picker(&ctx, &mut app);
+    assert_eq!(app.back_target(), Some(Screen::Main));
+    press(&ctx, &mut app, "window-back");
+    assert_eq!(app.screen, Screen::Main);
+    assert!(!app.left_main, "the main screen's demand was ended");
+}
+
+// Opening on a named screen (`App::open_on`).
+
+/// What a way to a screen leaves in the app: compared between the user's
+/// own path and [`App::open_on`].
+#[derive(Debug, PartialEq)]
+struct Arrival {
+    screen: Screen,
+    back: Option<Screen>,
+    left_main: bool,
+    entry_value_set: bool,
+    install_entry_set: bool,
+}
+
+fn arrival(app: &App) -> Arrival {
+    Arrival {
+        screen: app.screen,
+        back: app.back_target(),
+        left_main: app.left_main,
+        entry_value_set: app.update_at_entry.is_some(),
+        install_entry_set: app.install_at_entry.is_some(),
+    }
+}
+
+/// The listings the keeper has made once its thread finished two turns
+/// begun after this call, so a list asked for before it has been served.
+fn listed(app: &App) -> u64 {
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert!(app.keeper.wait_for_turn(GUARD));
+    app.keeper.view().cameras_listed
+}
+
+/// Passes `app` on the main screen until the window has seen its loop's
+/// start fail (the rig's source always fails) and the list that failure
+/// asks for is made; returns the listings then, so a later count above it
+/// holds only what a way to a screen asked for.
+fn settled_on_main(ctx: &egui::Context, app: &mut App) -> u64 {
+    for _ in 0..50 {
+        pass_of(ctx, app);
+        if app.start_failed_seen {
+            return listed(app);
+        }
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    panic!("the start never failed");
+}
+
+/// A rig for opening on `start`: pictures for the picker, and an update
+/// check that answers, so 버전's entry value can be set.
+fn rig_for(start: StartScreen) -> App {
+    let mut app = app(System::Macos);
+    if start == StartScreen::Picker {
+        give_pictures(&mut app);
+    }
+    app.updates = ScriptedUpdates::new(UpdateState::Idle).seam();
+    app
+}
+
+/// The user's own way to `start`, from the main screen.
+fn walk_to(ctx: &egui::Context, app: &mut App, start: StartScreen) {
+    match start {
+        StartScreen::Main => {}
+        StartScreen::Settings => press(ctx, app, "window-settings"),
+        StartScreen::Help => press(ctx, app, "window-help"),
+        StartScreen::Picker => press(ctx, app, LINK_ID),
+        StartScreen::Story | StartScreen::Maker | StartScreen::Version | StartScreen::Licences => {
+            let id = match start {
+                StartScreen::Story => settings_view::STORY_ID,
+                StartScreen::Maker => info_view::AUTHOR_ID,
+                StartScreen::Licences => info_view::LICENCES_ID,
+                _ => info_view::VERSION_ID,
+            };
+            press(ctx, app, "window-settings");
+            // The link sits below the window's first size: a mouse user
+            // scrolls to it first, and clicks once the list is at rest.
+            let name = app.strings.label(id);
+            wheel_until_node_at_rest(ctx, app, Role::Link, &name);
+            press(ctx, app, id);
+        }
+        StartScreen::LicenceText => {
+            walk_to(ctx, app, StartScreen::Licences);
+            // A click inside the pointer guard's interval would be dropped,
+            // as a user's second click of a double click is.
+            for _ in 0..40 {
+                pass_of(ctx, app);
+            }
+            press(ctx, app, "licences-full-text-link");
+        }
+        StartScreen::LanguageRow => {
+            press(ctx, app, "window-settings");
+            language_field_at_rest(ctx, app);
+        }
+        StartScreen::SettingsEnd => {
+            press(ctx, app, "window-settings");
+            let last = app.strings.label(info_view::COPYRIGHT_ID);
+            wheel_until_shown_inside(ctx, app, &last);
+        }
+        StartScreen::LanguageList => {
+            press(ctx, app, "window-settings");
+            open_language_by_click(ctx, app);
+        }
+        StartScreen::CameraRow => press(ctx, app, "window-settings"),
+        StartScreen::CameraList => {
+            press(ctx, app, "window-settings");
+            // The group shows only once a listing holds it.
+            let tree = frame(ctx, Vec::new(), |ui| app.both(ui));
+            if let Some(field) = camera_combo(&tree, app).map(bounds) {
+                click(ctx, field.center(), |ui| app.both(ui));
+            }
+        }
+    }
+}
+
+/// The example's start on the language list: Settings, scrolled so that
+/// the language select's field is in view, its list open by the third
+/// drawn pass, nothing chosen; Escape closes it before it goes back.
+#[test]
+fn opening_on_the_language_list_shows_settings_with_the_list_open() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.open_on(&ctx, StartScreen::LanguageList);
+    assert_eq!(app.screen, Screen::Settings);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(!in_view(language_field(&tree)), "in view before any pass");
+    pass_of(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(language_open(&ctx), "the list is not open");
+    assert!(in_view(language_field(&tree)), "the field is out of view");
+    assert_eq!(app.saved.user, UserSettings::default());
+    escape(&ctx, &mut app);
+    assert!(!language_open(&ctx));
+    assert_eq!(app.screen, Screen::Settings);
+}
+
+/// One drawn pass of `app` with no input, its window focused or not.
+fn pass_focused(ctx: &egui::Context, app: &mut App, focused: bool) -> Tree {
+    let size = (tokens::WINDOW_HEIGHT, focused);
+    frame_high(ctx, size, Vec::new(), |ui| app.both(ui))
+}
+
+/// The select acts only in a focused window: a start on the language list
+/// in a window that gets the focus three passes late still opens the list
+/// within a few passes after the focus arrives, and the wish then ends.
+#[test]
+fn the_language_list_start_waits_for_the_windows_focus() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.open_on(&ctx, StartScreen::LanguageList);
+    for _ in 0..3 {
+        pass_focused(&ctx, &mut app, false);
+    }
+    assert!(!language_open(&ctx), "open in an unfocused window");
+    let opened = (0..5).any(|_| {
+        pass_of(&ctx, &mut app);
+        language_open(&ctx)
+    });
+    assert!(opened, "the list did not open after the focus arrived");
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.list_wish, None, "the wish outlived the opening");
+    assert!(language_open(&ctx), "the list closed again");
+    assert_eq!(app.saved.user, UserSettings::default());
+}
+
+/// In a window that never gets the focus the start's wish ends at its
+/// bound, with the list closed and nothing chosen.
+#[test]
+fn the_language_list_start_ends_at_its_bound_in_a_window_never_focused() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.open_on(&ctx, StartScreen::LanguageList);
+    for _ in 0..=LIST_WISH_PASSES {
+        pass_focused(&ctx, &mut app, false);
+    }
+    assert_eq!(app.list_wish, None, "the wish outlived its bound");
+    assert!(!language_open(&ctx));
+    pass_of(&ctx, &mut app);
+    assert!(!language_open(&ctx), "the dropped wish opened the list");
+    assert_eq!(app.saved.user, UserSettings::default());
+}
+
+/// The example's start on Settings' end: Settings, scrolled so that its
+/// last line and the information rows show, nothing focused.
+#[test]
+fn opening_on_settings_end_shows_its_last_line_with_nothing_focused() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.open_on(&ctx, StartScreen::SettingsEnd);
+    assert_eq!(app.screen, Screen::Settings);
+    let last = app.strings.label(info_view::COPYRIGHT_ID);
+    let rows = INFO_SCREENS.map(|screen| app.strings.label(info_title(screen)));
+    let tree = pass_of(&ctx, &mut app);
+    assert!(
+        !in_view(bounds(showing(&tree, &last).expect("no line"))),
+        "premise"
+    );
+    let mut tree = tree;
+    for _ in 0..6 {
+        tree = pass_of(&ctx, &mut app);
+    }
+    let line = bounds(showing(&tree, &last).expect("no line"));
+    assert!(in_view(line), "the last line is out of view: {line:?}");
+    for row in &rows {
+        assert!(in_view(bounds_of(&tree, Role::Link, row)), "{row}");
+    }
+    assert_eq!(ctx.memory(|memory| memory.focused()), None, "a focus");
+    assert_eq!(app.list_wish, None, "the wish outlived the view");
+}
+
+/// The example's start on the language row: Settings, scrolled so that the
+/// language group's heading and field are both in view, with the list
+/// closed and nothing focused, so a picture shows neither a list nor a ring.
+#[test]
+fn opening_on_the_language_row_shows_the_heading_and_the_field_with_the_list_closed() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.open_on(&ctx, StartScreen::LanguageRow);
+    assert_eq!(app.screen, Screen::Settings);
+    let mut tree = pass_of(&ctx, &mut app);
+    assert!(!in_view(language_field(&tree)), "in view before any pass");
+    for _ in 0..4 {
+        tree = pass_of(&ctx, &mut app);
+    }
+    assert_eq!(app.screen, Screen::Settings);
+    // The heading is the Label node that names the select; its text is
+    // the node's value.
+    let combo = tree.of_role(Role::ComboBox).expect("no language select");
+    let heading = combo.labelled_by().first().and_then(|id| tree.node(*id));
+    let heading = heading.expect("no heading");
+    assert_eq!(
+        (heading.role(), heading.value()),
+        (Role::Label, Some("Language"))
+    );
+    let heading = bounds(heading);
+    assert!(in_view(heading), "the heading is out of view: {heading:?}");
+    assert!(in_view(language_field(&tree)), "the field is out of view");
+    assert!(!language_open(&ctx), "the list is open");
+    assert!(tree.of_role(Role::ListBox).is_none(), "a list is drawn");
+    assert_eq!(ctx.memory(|memory| memory.focused()), None, "a focus");
+    assert_eq!(app.list_wish, None, "the wish outlived the view");
+    assert_eq!(app.saved.user, UserSettings::default());
+}
+
+/// Opened on the camera list: once a listing shows the group, the camera
+/// select's list opens within a few passes, its field in view; nothing
+/// is chosen and the wish ends.
+#[test]
+fn opening_on_the_camera_list_shows_settings_with_the_list_open() {
+    let ctx = themed();
+    let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    app.open_on(&ctx, StartScreen::CameraList);
+    assert_eq!(app.screen, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    let listed = app
+        .keeper
+        .wait_for_view(|view| view.cameras_listed > 0, 100);
+    assert!(listed.is_some(), "no listing was made");
+    let opened = (0..6).any(|_| {
+        pass_of(&ctx, &mut app);
+        camera_list_open(&ctx)
+    });
+    assert!(opened, "the camera list did not open");
+    let tree = pass_of(&ctx, &mut app);
+    let field = bounds(camera_combo(&tree, &app).expect("no camera select"));
+    assert!(in_view(field), "the field is out of view: {field:?}");
+    assert!(camera_list_open(&ctx), "the list closed again");
+    assert_eq!(app.list_wish, None, "the wish outlived the opening");
+    assert_eq!(app.saved.camera, CameraChoice::Automatic);
+    assert_eq!(app.saved.user, UserSettings::default());
+}
+
+/// Opened on the camera row: once a listing shows the group, its heading
+/// and field are in view, the list closed and nothing focused.
+#[test]
+fn opening_on_the_camera_row_shows_the_heading_and_the_field_with_the_list_closed() {
+    let ctx = themed();
+    let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    app.open_on(&ctx, StartScreen::CameraRow);
+    assert_eq!(app.screen, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    let listed = app
+        .keeper
+        .wait_for_view(|view| view.cameras_listed > 0, 100);
+    assert!(listed.is_some(), "no listing was made");
+    let mut tree = pass_of(&ctx, &mut app);
+    for _ in 0..3 {
+        tree = pass_of(&ctx, &mut app);
+    }
+    let combo = camera_combo(&tree, &app).expect("no camera select");
+    let heading = combo.labelled_by().first().and_then(|id| tree.node(*id));
+    let heading = bounds(heading.expect("no heading"));
+    assert!(in_view(heading), "the heading is out of view: {heading:?}");
+    assert!(in_view(bounds(combo)), "the field is out of view");
+    assert!(!camera_list_open(&ctx), "the list is open");
+    assert!(tree.of_role(Role::ListBox).is_none(), "a list is drawn");
+    assert_eq!(ctx.memory(|memory| memory.focused()), None, "a focus");
+    assert_eq!(app.list_wish, None);
+}
+
+#[test]
+fn open_on_shows_the_named_screen() {
+    for (start, screen, left_main, lists) in [
+        (StartScreen::Settings, Screen::Settings, true, 1),
+        (StartScreen::Help, Screen::Help, true, 0),
+        (StartScreen::Picker, Screen::Picker, false, 0),
+        (StartScreen::Story, Screen::Story, true, 1),
+        (StartScreen::Maker, Screen::Maker, true, 1),
+        (StartScreen::Version, Screen::Version, true, 1),
+        (StartScreen::Licences, Screen::Licences, true, 1),
+        (StartScreen::LicenceText, Screen::LicenceText, true, 1),
+    ] {
+        let (walked_ctx, opened_ctx) = (themed(), themed());
+        let mut walked = rig_for(start);
+        let walked_base = settled_on_main(&walked_ctx, &mut walked);
+        walk_to(&walked_ctx, &mut walked, start);
+        let mut opened = rig_for(start);
+        let opened_base = settled_on_main(&opened_ctx, &mut opened);
+        opened.open_on(&opened_ctx, start);
+        // Before the opened app's next drawn pass, which ends a demand. The
+        // user's way to an information screen drew Settings, whose pass
+        // already ended it; the opened app's flag is checked against the
+        // table instead, and both are compared again after the pass.
+        let mut walked_now = arrival(&walked);
+        if matches!(
+            start,
+            StartScreen::Story
+                | StartScreen::Maker
+                | StartScreen::Version
+                | StartScreen::Licences
+                | StartScreen::LicenceText
+        ) {
+            walked_now.left_main = opened.left_main;
+        }
+        assert_eq!(arrival(&opened), walked_now, "{start:?}");
+        assert_eq!(opened.screen, screen, "{start:?}");
+        assert_eq!(opened.left_main, left_main, "{start:?}");
+        assert_eq!(listed(&opened) - opened_base, lists, "{start:?}: opened");
+        assert_eq!(listed(&walked) - walked_base, lists, "{start:?}: walked");
+        let walked_tree = pass_of(&walked_ctx, &mut walked);
+        let opened_tree = pass_of(&opened_ctx, &mut opened);
+        assert_eq!(arrival(&opened), arrival(&walked), "{start:?}: drawn");
+        let focus = (focused_name(&opened_tree), focused_name(&walked_tree));
+        assert_eq!(focus.0, focus.1, "{start:?}");
+    }
+    let ctx = themed();
+    let mut version = rig_for(StartScreen::Version);
+    version.open_on(&ctx, StartScreen::Version);
+    pass_of(&ctx, &mut version);
+    assert!(
+        version.update_at_entry.is_some(),
+        "버전's visit did not begin"
+    );
+    assert!(
+        version.install_at_entry.is_some(),
+        "버전's visit did not begin"
+    );
+}
+
+#[test]
+fn opening_on_main_changes_nothing() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let base = settled_on_main(&ctx, &mut app);
+    let held = egui::Id::unique("held");
+    ctx.memory_mut(|memory| memory.request_focus(held));
+    let wish = Some(ReturnWish {
+        ring: true,
+        to: ReturnTo::MainLink,
+    });
+    app.return_wish = wish;
+    app.open_on(&ctx, StartScreen::Main);
+    assert_eq!(ctx.memory(|memory| memory.focused()), Some(held));
+    assert_eq!(app.return_wish, wish);
+    assert_eq!(app.screen, Screen::Main);
+    assert!(!app.left_main);
+    assert_eq!(listed(&app), base);
+}
+
+#[test]
+fn back_from_a_picker_opened_at_start_returns_to_main() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    app.open_on(&ctx, StartScreen::Picker);
+    pass_of(&ctx, &mut app);
+    press(&ctx, &mut app, "window-back");
+    assert_eq!(app.screen, Screen::Main);
+}
+
+#[test]
+fn back_from_an_info_screen_opened_at_start_returns_to_settings() {
+    for start in [
+        StartScreen::Story,
+        StartScreen::Maker,
+        StartScreen::Version,
+        StartScreen::Licences,
+    ] {
+        let ctx = themed();
+        let mut app = app(System::Macos);
+        app.open_on(&ctx, start);
+        pass_of(&ctx, &mut app);
+        press(&ctx, &mut app, "window-back");
+        assert_eq!(app.screen, Screen::Settings, "{start:?}");
+    }
+}
+
+#[test]
+fn back_from_the_full_text_opened_at_start_returns_to_the_licence_screen() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.open_on(&ctx, StartScreen::LicenceText);
+    pass_of(&ctx, &mut app);
+    press(&ctx, &mut app, "window-back");
+    assert_eq!(app.screen, Screen::Licences);
+    press(&ctx, &mut app, "window-back");
+    assert_eq!(app.screen, Screen::Settings);
+}
+
+#[test]
+fn any_setup_step_sends_the_picker_to_the_main_screen() {
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, _) = stepped(&ctx, &script);
+    app.set_screen(&ctx, Screen::Picker);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Main);
+    assert!(shows_step(&app, &tree));
+}
+
+#[test]
+fn a_refusal_on_the_picker_shows_its_dialog() {
+    let mut run = reading();
+    give_pictures(&mut run.app);
+    run.app.set_screen(&run.ctx, Screen::Picker);
+    run.quit(Some(true));
+    let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some());
+    assert!(tree.of_role(Role::Dialog).is_some(), "no dialog drawn");
+    assert_eq!(run.app.screen, Screen::Picker);
+}
+
+#[test]
+fn the_picker_repaints_at_the_camera_pace() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    on_the_picker(&ctx, &mut app);
+    let seen = repaints(&ctx);
+    pass_of(&ctx, &mut app);
+    assert!(asked(&seen, REPAINT));
+}
+
+/// The grid's names, in [`BackgroundPicture::ALL`]'s order, the chosen
+/// one selected; the grid inside the window.
+#[test]
+fn the_picker_shows_every_default_in_order_with_the_chosen_one_selected() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    let tree = on_the_picker(&ctx, &mut app);
+    let grid = tree.of_role(Role::ListBox).expect("no grid");
+    assert_eq!(
+        grid.label(),
+        Some(app.strings.label("picker-grid").as_str())
+    );
+    let options: Vec<_> = grid
+        .children()
+        .iter()
+        .filter_map(|id| tree.node(*id))
+        .collect();
+    let names: Vec<_> = options.iter().filter_map(|node| node.label()).collect();
+    let expected: Vec<String> = BackgroundPicture::ALL
+        .iter()
+        .map(|picture| {
+            app.strings
+                .label(&format!("picker-picture-{}", picture.name()))
+        })
+        .collect();
+    assert_eq!(names, expected);
+    let selected: Vec<_> = options
+        .iter()
+        .filter(|node| node.is_selected() == Some(true))
+        .filter_map(|node| node.label())
+        .collect();
+    assert_eq!(selected, [expected[0].as_str()]);
+    let area = bounds(grid);
+    assert!(area.bottom() <= tokens::WINDOW_HEIGHT, "{area:?}");
+    assert!(area.right() <= tokens::size::WINDOW_WIDTH, "{area:?}");
+}
+
+/// A tile clicked on the picker is chosen as the controls' choices are.
+#[test]
+fn a_tile_clicked_on_the_picker_is_chosen() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    let backgrounds = app.backgrounds.clone().expect("pictures");
+    let rig = picks_on(&mut app, &backgrounds, |_| None);
+    let tree = on_the_picker(&ctx, &mut app);
+    let warm_desk = app.strings.label("picker-picture-warm-desk");
+    let at = bounds(tree.named(&warm_desk).expect("no tile")).center();
+    click(&ctx, at, |ui| app.both(ui));
+    assert_eq!(
+        app.saved.user.background_picture,
+        BackgroundPicture::WarmDesk
+    );
+    rig.began(BackgroundPicture::WarmDesk);
+    rig.finish();
+}
+
+/// A window lower than the product allows (its least height is
+/// [`tokens::WINDOW_HEIGHT`]). The preview and the bars above the grid take
+/// 310.25 points at any height, so this leaves the grid about 100: one
+/// whole row of pictures in view and part of the next, so the grid's six
+/// rows overflow it by five. It stands in for a grid much taller than its
+/// room, which is sound because the grid's layout depends only on the
+/// height left under the preview.
+const PICKER_SHORT: f32 = 410.0;
+
+/// One pass of `app` with `events` in the [`PICKER_SHORT`] window.
+fn picker_short_pass(ctx: &egui::Context, app: &mut App, events: Vec<Event>) -> Tree {
+    frame_high(ctx, (PICKER_SHORT, true), events, |ui| app.both(ui))
+}
+
+/// A click at `at`, as the events of three passes (move, press, release).
+fn picker_short_click(at: Pos2) -> [Vec<Event>; 3] {
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    [
+        vec![Event::PointerMoved(at)],
+        vec![button(true)],
+        vec![button(false)],
+    ]
+}
+
+/// A tile of the last row, out of view in the [`PICKER_SHORT`] window, is
+/// scrolled into view with the wheel and chosen by a click.
+#[test]
+fn a_tile_reached_by_scrolling_is_picked_like_any_other() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    let backgrounds = app.backgrounds.clone().expect("pictures");
+    let rig = picks_on(&mut app, &backgrounds, |_| None);
+    picker_short_pass(&ctx, &mut app, Vec::new());
+    app.set_screen(&ctx, Screen::Picker);
+    let mut tree = picker_short_pass(&ctx, &mut app, Vec::new());
+    let seen = bounds(tree.of_role(Role::ListBox).expect("no grid"));
+    let underwater_window = app.strings.label("picker-picture-underwater-window");
+    let tile = |tree: &Tree| bounds(tree.named(&underwater_window).expect("no tile"));
+    assert!(
+        tile(&tree).top() >= PICKER_SHORT,
+        "premise: {:?}",
+        tile(&tree)
+    );
+    for _ in 0..20 {
+        if seen.contains_rect(tile(&tree)) {
+            break;
+        }
+        tree = picker_short_pass(&ctx, &mut app, wheel_at(seen.center(), -40.0));
+    }
+    assert!(
+        seen.contains_rect(tile(&tree)),
+        "{seen:?} {:?}",
+        tile(&tree)
+    );
+    for events in picker_short_click(tile(&tree).center()) {
+        picker_short_pass(&ctx, &mut app, events);
+    }
+    assert_eq!(
+        app.saved.user.background_picture,
+        BackgroundPicture::UnderwaterWindow
+    );
+    rig.began(BackgroundPicture::UnderwaterWindow);
+    rig.finish();
+}
+
+/// An app with pictures storing `chosen`, after one main pass in the
+/// [`PICKER_SHORT`] window.
+fn short_with(chosen: BackgroundPicture) -> (egui::Context, App) {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    let user = UserSettings {
+        background_picture: chosen,
+        ..under_the_picture()
+    };
+    app.saved = Saved::new(user, CameraChoice::Automatic, None);
+    picker_short_pass(&ctx, &mut app, Vec::new());
+    (ctx, app)
+}
+
+/// Whether the tile of `picture` lies whole inside the grid's visible part
+/// in `tree`.
+fn tile_in_view(app: &App, tree: &Tree, picture: BackgroundPicture) -> bool {
+    let seen = bounds(tree.of_role(Role::ListBox).expect("no grid"));
+    let name = app
+        .strings
+        .label(&format!("picker-picture-{}", picture.name()));
+    seen.contains_rect(bounds(tree.named(&name).expect("no tile")))
+}
+
+/// The picker opened with a picture of the last row chosen shows it on its
+/// first drawn pass.
+#[test]
+fn the_chosen_tile_is_in_view_when_the_picker_opens() {
+    let (ctx, mut app) = short_with(BackgroundPicture::UnderwaterWindow);
+    app.set_screen(&ctx, Screen::Picker);
+    let tree = picker_short_pass(&ctx, &mut app, Vec::new());
+    assert!(tile_in_view(
+        &app,
+        &tree,
+        BackgroundPicture::UnderwaterWindow
+    ));
+}
+
+/// The bounds of the tile of `picture` in `tree`.
+fn tile_bounds(app: &App, tree: &Tree, picture: BackgroundPicture) -> Rect {
+    let name = app
+        .strings
+        .label(&format!("picker-picture-{}", picture.name()));
+    bounds(tree.named(&name).expect("no tile"))
+}
+
+/// Hiding the window to the tray and showing it again on the picker is not
+/// an opening: the grid stays where the wheel left it.
+#[test]
+fn showing_the_window_again_on_the_picker_keeps_the_grids_position() {
+    let (ctx, mut app) = short_with(START);
+    app.set_screen(&ctx, Screen::Picker);
+    let tree = picker_short_pass(&ctx, &mut app, Vec::new());
+    let opened = tile_bounds(&app, &tree, BackgroundPicture::UnderwaterWindow);
+    let over = bounds(tree.of_role(Role::ListBox).expect("no grid")).center();
+    picker_short_pass(&ctx, &mut app, wheel_at(over, -40.0));
+    for _ in 0..10 {
+        picker_short_pass(&ctx, &mut app, Vec::new());
+    }
+    let tree = picker_short_pass(&ctx, &mut app, Vec::new());
+    let wheeled = tile_bounds(&app, &tree, BackgroundPicture::UnderwaterWindow);
+    assert!(
+        wheeled.top() < opened.top(),
+        "premise: {opened:?} {wheeled:?}"
+    );
+    app.hide(&ctx);
+    picker_short_pass(&ctx, &mut app, Vec::new());
+    app.show_window(&ctx);
+    let tree = picker_short_pass(&ctx, &mut app, Vec::new());
+    assert_eq!(
+        tile_bounds(&app, &tree, BackgroundPicture::UnderwaterWindow),
+        wheeled
+    );
+}
+
+/// The picker opened while the window is hidden: the passes that draw
+/// nothing leave the opening to the first pass that draws the picker.
+#[test]
+fn an_opening_asked_while_the_window_is_hidden_shows_the_chosen_tile_when_it_is_shown() {
+    let (ctx, mut app) = short_with(BackgroundPicture::UnderwaterWindow);
+    app.hide(&ctx);
+    app.set_screen(&ctx, Screen::Picker);
+    picker_short_pass(&ctx, &mut app, Vec::new());
+    app.show_window(&ctx);
+    let tree = picker_short_pass(&ctx, &mut app, Vec::new());
+    assert!(tile_in_view(
+        &app,
+        &tree,
+        BackgroundPicture::UnderwaterWindow
+    ));
+}
+
+/// The strip's 다시 시도 on the picker, clicked by an assistive client,
+/// starts again as on the main screen.
+#[test]
+fn the_strips_buttons_work_on_the_picker() {
+    let (mut run, steps, starts) = scripted(System::Macos, settings());
+    give_pictures(&mut run.app);
+    run.app.set_screen(&run.ctx, Screen::Picker);
+    steps
+        .send(Step::Fail(CaptureErrorKind::Busy))
+        .expect("sent");
+    show(&mut run);
+    await_failure(&run);
+    let tree = pass_run(&mut run);
+    assert_eq!(run.app.screen, Screen::Picker);
+    let name = run.app.strings.label("state-action-try-again");
+    let (target, _) = node_of(&tree, Role::Button, &name).expect("no 다시 시도");
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "retried by itself");
+    steps.send(Step::Start).expect("sent");
+    accessibility_click(&run.ctx, &mut run.app, target);
+    await_running(&run);
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    assert_eq!(run.app.screen, Screen::Picker);
+}
+
+#[test]
+fn close_on_the_picker_closes_the_window_as_on_the_main_screen() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Linux);
+    app.set_screen(&ctx, Screen::Picker);
+    let tree = frame(&ctx, Vec::new(), |ui| {
+        app.draw(ui, now());
+    });
+    let label = app.strings.label("window-close");
+    let at = bounds(tree.named(&label).expect("no close button")).center();
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mut sent = Vec::new();
+    for events in [
+        vec![Event::PointerMoved(at)],
+        vec![button(true)],
+        vec![button(false)],
+    ] {
+        sent.extend(commands(&ctx, &mut app, events));
+    }
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert_eq!(app.screen, Screen::Picker);
+}
+
+#[test]
+fn escape_on_the_picker_goes_back_to_the_main_screen() {
+    for system in SYSTEMS {
+        let ctx = themed();
+        let mut app = with_pictures(system);
+        on_the_picker(&ctx, &mut app);
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Main, "{system:?}");
+        assert!(!app.left_main, "{system:?}: the demand was ended");
+    }
+}
+
+/// One pass in which an assistive client clicks each of `targets`, in
+/// order.
+fn accessibility_clicks(ctx: &egui::Context, app: &mut App, targets: &[NodeId]) {
+    let events = targets
+        .iter()
+        .map(|target| {
+            Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: *target,
+                data: None,
+            })
+        })
+        .collect();
+    frame(ctx, events, |ui| app.both(ui));
+}
+
+/// The link acts only under the effect of its own pass: clicked in the
+/// pass that switches the effect to 흐리게, it opens nothing (and the
+/// effect is chosen). The control: the link alone opens the picker.
+#[test]
+fn a_click_on_the_link_in_the_pass_the_effect_changes_away_opens_nothing() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    let tree = pass_of(&ctx, &mut app);
+    let link_name = app.strings.label(LINK_ID);
+    let (link, _) = node_of(&tree, Role::Link, &link_name).expect("no link");
+    let blur_name = app.strings.label("controls-background-blur");
+    let (blur, _) = node_of(&tree, Role::RadioButton, &blur_name).expect("no 흐리게");
+    accessibility_clicks(&ctx, &mut app, &[link, blur]);
+    assert_eq!(app.screen, Screen::Main);
+    assert_eq!(app.saved.user.background, BackgroundEffect::Blur);
+
+    let ctx = themed();
+    let mut control = with_pictures(System::Macos);
+    let tree = pass_of(&ctx, &mut control);
+    let (link, _) = node_of(&tree, Role::Link, &link_name).expect("no link");
+    accessibility_clicks(&ctx, &mut control, &[link]);
+    assert_eq!(
+        control.screen,
+        Screen::Picker,
+        "the request did not reach it"
+    );
+}
+
+#[test]
+fn the_thumbnails_all_fill_without_input() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    let seen = repaints(&ctx);
+    on_the_picker(&ctx, &mut app);
+    assert!(
+        asked(&seen, Duration::ZERO),
+        "no pass asked for the next one"
+    );
+    let count = BackgroundPicture::ALL.len();
+    for _ in 0..count {
+        pass_of(&ctx, &mut app);
+    }
+    assert!(!app.thumbs.pending());
+    assert!((0..count).all(|index| app.thumbs.texture(index).is_some()));
+}
+
+/// The node that carries `text` as its label or value, as (role, live).
+fn node_carrying(tree: &Tree, text: &str) -> Option<(Role, Option<Live>)> {
+    tree.nodes
+        .iter()
+        .find(|node| node.label().or(node.value()) == Some(text))
+        .map(|node| (node.role(), node.live()))
+}
+
+/// The main view's texts (state row, badge, strip) are drawn on the picker
+/// from the same pass, for each state swept; while a bare face is sent
+/// ("show as is"), its warning is the same node (role and live region) on
+/// the picker as on the main view.
+#[test]
+fn the_picker_shows_what_the_main_view_shows() {
+    let strings = Strings::for_system(Locale::En, System::Macos);
+    let user = under_the_picture();
+    let mut facts = vec![covered_facts()];
+    facts.push(Facts {
+        readers: Readers::NoReader,
+        ..covered_facts()
+    });
+    facts.push(Facts {
+        liveness: Liveness::Stopped,
+        picture: None,
+        start_failed: true,
+        ..covered_facts()
+    });
+    facts.extend(bare_facts().into_iter().map(|(_, facts)| facts));
+    for facts in facts {
+        let shown = output_of(facts, true);
+        let alone = frame(&themed(), Vec::new(), |ui| {
+            main_view(ui, &shown, System::Macos, &strings);
+        });
+        let mut thumbs = crate::window::picker_view::BackgroundThumbs::new();
+        let picker = frame(&themed(), Vec::new(), |ui| {
+            paint_picker(
+                ui,
+                System::Macos,
+                &strings,
+                &shown,
+                (&user, &mut thumbs, false),
+            );
+        });
+        if let Some(warning) = shown.view.bare_output_warning() {
+            let warning = strings.text(warning);
+            let main = node_carrying(&alone, &warning).expect("no warning on the main view");
+            let node = node_carrying(&picker, &warning);
+            assert_eq!(node, Some(main), "the warning's node on the picker");
+        }
+        let drawn = picker.texts();
+        for text in alone.texts() {
+            assert!(drawn.contains(&text), "{text:?} missing on the picker");
+        }
+    }
+}
+
+// Settings' face-lost rows, and the return from the picker.
+
+/// `app`, on the main screen showing the link, on the picker opened by
+/// it, after one pass there.
+fn picker_by_link(ctx: &egui::Context, app: &mut App) {
+    press(ctx, app, LINK_ID);
+    assert_eq!(app.screen, Screen::Picker, "the link opened nothing");
+    pass_of(ctx, app);
+}
+
+fn focus_of(tree: &Tree) -> Option<String> {
+    tree.focus
+        .as_ref()
+        .and_then(|node| node.label())
+        .map(str::to_owned)
+}
+
+/// A setup step (camera access not yet answered) is pending from now on.
+fn step_pending(app: &mut App) {
+    app.access_now = Some(Access::Pending);
+    assert!(app.setup().is_some(), "no step");
+}
+
+#[test]
+fn choosing_a_setting_asks_for_another_pass() {
+    for chosen in [false, true] {
+        let (ctx, mut app, _) = on_settings(UserSettings::default());
+        let list = SettingsOutput {
+            chosen: chosen.then_some(face_lost(FaceLost::Cover)),
+            ..SettingsOutput::default()
+        };
+        let seen = repaints(&ctx);
+        // No input in this pass, so egui itself asks for nothing.
+        frame(&ctx, Vec::new(), |ui| {
+            app.take_settings(ui.ctx(), list, None, Instant::now());
+        });
+        assert_eq!(asked(&seen, Duration::ZERO), chosen, "{chosen}");
+    }
+}
+
+#[test]
+fn a_screen_change_and_a_hide_clear_the_link_focus_flags() {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    let wish = ReturnWish {
+        ring: false,
+        to: ReturnTo::MainLink,
+    };
+    let link = controls::background_link();
+    app.return_wish = Some(wish);
+    app.ring_withheld = Some(link);
+    app.set_screen(&ctx, Screen::Settings);
+    assert!(app.return_wish.is_none());
+    assert_eq!(app.ring_withheld, None);
+    app.return_wish = Some(wish);
+    app.ring_withheld = Some(link);
+    app.hide(&ctx);
+    assert!(app.return_wish.is_none());
+    assert_eq!(app.ring_withheld, None);
+}
+
+/// A window short enough that the face-lost group's rows do not all fit
+/// in the list's view.
+const SHORT: f32 = 180.0;
+
+fn short_pass(ctx: &egui::Context, app: &mut App, events: Vec<Event>) -> Tree {
+    frame_high(ctx, (SHORT, true), events, |ui| app.both(ui))
+}
+
+fn in_short_view(rect: Rect) -> bool {
+    rect.top() >= tokens::size::TOPBAR && rect.bottom() <= SHORT
+}
+
+/// An app with pictures on Settings in the short window, storing 영상
+/// 전체를 흐리게 하기, its face-lost group focused by Tab.
+fn short_settings_focused() -> (egui::Context, App) {
+    let ctx = themed();
+    let mut app = with_pictures(System::Macos);
+    let user = UserSettings {
+        face_lost: FaceLost::Blur,
+        ..UserSettings::default()
+    };
+    app.saved = Saved::new(user, CameraChoice::Automatic, None);
+    app.set_screen(&ctx, Screen::Settings);
+    short_pass(&ctx, &mut app, Vec::new());
+    for _ in 0..8 {
+        let tree = short_pass(&ctx, &mut app, key(Key::Tab));
+        if focus_of(&tree).as_deref() == Some(FACE_LOST_GROUP) {
+            return (ctx, app);
+        }
+    }
+    panic!("Tab never reached the face-lost group");
+}
+
+#[test]
+fn after_a_face_lost_change_the_chosen_row_is_brought_into_view() {
+    let (ctx, mut app) = short_settings_focused();
+    let steps = [
+        ("settings-face-lost-cover", FaceLost::Cover),
+        (FREEZE_ID, FaceLost::Freeze),
+    ];
+    for (id, value) in steps {
+        let name = app.strings.label(id);
+        let tree = short_pass(&ctx, &mut app, Vec::new());
+        let before = bounds_of(&tree, Role::RadioButton, &name);
+        assert!(!in_short_view(before), "premise: {id} already in view");
+        short_pass(&ctx, &mut app, key(Key::ArrowDown));
+        assert_eq!(app.saved.user.face_lost, value);
+        short_pass(&ctx, &mut app, Vec::new());
+        let tree = short_pass(&ctx, &mut app, Vec::new());
+        let row = bounds_of(&tree, Role::RadioButton, &name);
+        assert!(in_short_view(row), "{id}: {row:?}");
+    }
+}
+
+/// In a window too short to show the list, an arrow held from 영상을 끄기
+/// to 마지막 장면에서 멈추기 leaves the stepped row in view on every pass
+/// after the one that took the arrow: no rows open or close under it.
+#[test]
+fn a_held_arrow_keeps_the_stepped_row_in_view() {
+    let (ctx, mut app) = short_settings_focused();
+    short_pass(&ctx, &mut app, key(Key::ArrowDown));
+    assert_eq!(app.saved.user.face_lost, FaceLost::Cover);
+    let freeze = app.strings.label(FREEZE_ID);
+    short_pass(&ctx, &mut app, key(Key::ArrowDown));
+    assert_eq!(app.saved.user.face_lost, FaceLost::Freeze);
+    for pass in 0..2 {
+        let tree = short_pass(&ctx, &mut app, Vec::new());
+        let row = bounds_of(&tree, Role::RadioButton, &freeze);
+        assert!(in_short_view(row), "pass {pass}: {row:?}");
+    }
+}
+
+// The return from the picker: the focus on the link that opened it, its
+// ring withheld only after a return made with the pointer.
+
+/// How the picker is left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Return {
+    Escape,
+    /// The bar's Back, reached by Tab and activated by Enter.
+    KeyboardBack,
+    /// The bar's Back, clicked by an assistive client.
+    AssistiveBack,
+    /// The bar's Back, clicked with the pointer.
+    PointerBack,
+}
+
+const RETURNS: [Return; 4] = [
+    Return::Escape,
+    Return::KeyboardBack,
+    Return::AssistiveBack,
+    Return::PointerBack,
+];
+
+/// An app on `system` with pictures, on the picker opened from the main
+/// screen's link, after one pass there.
+fn picker_on(system: System) -> (egui::Context, App) {
+    let ctx = themed();
+    let mut app = with_pictures(system);
+    app.saved = Saved::new(under_the_picture(), CameraChoice::Automatic, None);
+    pass_of(&ctx, &mut app);
+    picker_by_link(&ctx, &mut app);
+    (ctx, app)
+}
+
+/// Tab until the bar's Back has the focus (at most 40 Tabs), then Enter.
+fn activate_back_by_keyboard(ctx: &egui::Context, app: &mut App) {
+    let back = app.strings.label("window-back");
+    for _ in 0..40 {
+        let tree = frame(ctx, key(Key::Tab), |ui| app.both(ui));
+        if focus_of(&tree).as_deref() == Some(back.as_str()) {
+            frame(ctx, key(Key::Enter), |ui| app.both(ui));
+            return;
+        }
+    }
+    panic!("Tab never reached Back");
+}
+
+/// Leaves the picker `how`.
+fn return_by(ctx: &egui::Context, app: &mut App, how: Return) {
+    match how {
+        Return::Escape => escape(ctx, app),
+        Return::KeyboardBack => activate_back_by_keyboard(ctx, app),
+        Return::AssistiveBack => {
+            let tree = pass_of(ctx, app);
+            let back = app.strings.label("window-back");
+            let (target, _) = node_of(&tree, Role::Button, &back).expect("no Back");
+            accessibility_clicks(ctx, app, &[target]);
+        }
+        Return::PointerBack => press(ctx, app, "window-back"),
+    }
+}
+
+/// Whether `tree` focuses the link and paints a ring round it.
+fn link_focus_and_ring(tree: &Tree, app: &App) -> (bool, bool) {
+    let link = app.strings.label(LINK_ID);
+    let focused = focus_of(tree).as_ref() == Some(&link);
+    let ring =
+        node_of(tree, Role::Link, &link).is_some_and(|(_, node)| ring_round(tree, bounds(node)));
+    (focused, ring)
+}
+
+#[test]
+fn returning_from_the_picker_focuses_the_main_link_on_macos() {
+    returning_from_the_picker_focuses_the_main_link_on(System::Macos);
+}
+
+#[test]
+fn returning_from_the_picker_focuses_the_main_link_on_windows() {
+    returning_from_the_picker_focuses_the_main_link_on(System::Windows);
+}
+
+#[test]
+fn returning_from_the_picker_focuses_the_main_link_on_linux() {
+    returning_from_the_picker_focuses_the_main_link_on(System::Linux);
+}
+
+/// Every kind of return from the picker focuses the main screen's link on
+/// `system`: the check of the three tests above, one per system since each
+/// case builds its own context and app. A system added to `SYSTEMS` is
+/// checked only once a test of its own calls this.
+fn returning_from_the_picker_focuses_the_main_link_on(system: System) {
+    for how in RETURNS {
+        let (ctx, mut app) = picker_on(system);
+        return_by(&ctx, &mut app, how);
+        assert_eq!(app.screen, Screen::Main, "{system:?} {how:?}");
+        let tree = pass_of(&ctx, &mut app);
+        let (focused, _) = link_focus_and_ring(&tree, &app);
+        assert!(focused, "{system:?} {how:?}: {:?}", focus_of(&tree));
+    }
+}
+
+#[test]
+fn a_return_to_the_main_screen_shows_no_ring_only_after_the_pointer_on_macos() {
+    a_return_to_the_main_screen_shows_no_ring_only_after_the_pointer_on(System::Macos);
+}
+
+#[test]
+fn a_return_to_the_main_screen_shows_no_ring_only_after_the_pointer_on_windows() {
+    a_return_to_the_main_screen_shows_no_ring_only_after_the_pointer_on(System::Windows);
+}
+
+#[test]
+fn a_return_to_the_main_screen_shows_no_ring_only_after_the_pointer_on_linux() {
+    a_return_to_the_main_screen_shows_no_ring_only_after_the_pointer_on(System::Linux);
+}
+
+/// Every kind of return to the main screen on `system`: the link has the
+/// focus, with the ring unless the return was made with the pointer, and
+/// keeps both in the pass after. The check of the three tests above, one
+/// per system; a system added to `SYSTEMS` is checked only once a test of
+/// its own calls this.
+fn a_return_to_the_main_screen_shows_no_ring_only_after_the_pointer_on(system: System) {
+    for how in RETURNS {
+        let case = format!("{system:?} {how:?}");
+        let (ctx, mut app) = picker_on(system);
+        return_by(&ctx, &mut app, how);
+        let tree = pass_of(&ctx, &mut app);
+        let (focused, ring) = link_focus_and_ring(&tree, &app);
+        assert!(focused, "{case}");
+        assert_eq!(ring, how != Return::PointerBack, "{case}");
+        // And in the passes after, while nothing is pressed.
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(link_focus_and_ring(&tree, &app), (true, ring), "{case}");
+    }
+}
+
+#[test]
+fn tab_after_a_pointer_return_goes_on_from_the_link() {
+    for system in SYSTEMS {
+        let case = format!("{system:?}");
+        // Where Tab goes from the link focused by a keyboard return.
+        let (ctx, mut app) = picker_on(system);
+        return_by(&ctx, &mut app, Return::Escape);
+        pass_of(&ctx, &mut app);
+        let after_key = focus_of(&frame(&ctx, key(Key::Tab), |ui| app.both(ui)));
+        let (ctx, mut app) = picker_on(system);
+        return_by(&ctx, &mut app, Return::PointerBack);
+        pass_of(&ctx, &mut app);
+        let after_pointer = focus_of(&frame(&ctx, key(Key::Tab), |ui| app.both(ui)));
+        assert!(after_pointer.is_some(), "{case}");
+        assert_ne!(after_pointer, Some(app.strings.label(LINK_ID)), "{case}");
+        assert_eq!(after_pointer, after_key, "{case}");
+    }
+}
+
+#[test]
+fn tabbing_away_and_back_shows_the_ring() {
+    for system in SYSTEMS {
+        let case = format!("{system:?}");
+        let (ctx, mut app) = picker_on(system);
+        return_by(&ctx, &mut app, Return::PointerBack);
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(link_focus_and_ring(&tree, &app), (true, false), "{case}");
+        frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+        frame(&ctx, shift_tab(), |ui| app.both(ui));
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(link_focus_and_ring(&tree, &app), (true, true), "{case}");
+    }
+}
+
+#[test]
+fn a_key_press_after_a_pointer_return_shows_the_ring() {
+    for system in SYSTEMS {
+        let case = format!("{system:?}");
+        let (ctx, mut app) = picker_on(system);
+        return_by(&ctx, &mut app, Return::PointerBack);
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(link_focus_and_ring(&tree, &app), (true, false), "{case}");
+        // A lone Shift: neither activates the link nor moves the focus.
+        let tree = frame(&ctx, key(Key::ShiftLeft), |ui| app.both(ui));
+        assert_eq!(link_focus_and_ring(&tree, &app), (true, true), "{case}");
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(link_focus_and_ring(&tree, &app), (true, true), "{case}");
+    }
+}
+
+#[test]
+fn returning_to_a_main_screen_without_the_link_focuses_nothing_on_macos() {
+    returning_to_a_main_screen_without_the_link_focuses_nothing_on(System::Macos);
+}
+
+#[test]
+fn returning_to_a_main_screen_without_the_link_focuses_nothing_on_windows() {
+    returning_to_a_main_screen_without_the_link_focuses_nothing_on(System::Windows);
+}
+
+#[test]
+fn returning_to_a_main_screen_without_the_link_focuses_nothing_on_linux() {
+    returning_to_a_main_screen_without_the_link_focuses_nothing_on(System::Linux);
+}
+
+/// The background is not 이미지, there is no background model, or a setup
+/// step is pending: on `system` the main screen draws no link, nothing is
+/// focused, and the wish is gone after the first pass that would have
+/// drawn it. The check of the three tests above, one per system; a system
+/// added to `SYSTEMS` is checked only once a test of its own calls this.
+fn returning_to_a_main_screen_without_the_link_focuses_nothing_on(system: System) {
+    for case in ["blur", "no segmenter", "setup step"] {
+        let returns: &[Return] = if case == "setup step" {
+            &[Return::Escape]
+        } else {
+            &[Return::Escape, Return::PointerBack]
+        };
+        for &how in returns {
+            let label = format!("{system:?} {case} {how:?}");
+            let (ctx, mut app) = picker_on(system);
+            match case {
+                "blur" => {
+                    let user = UserSettings {
+                        background: BackgroundEffect::Blur,
+                        ..app.saved.user
+                    };
+                    app.saved = Saved::new(user, CameraChoice::Automatic, None);
+                }
+                "no segmenter" => app.has_segmenter = false,
+                _ => step_pending(&mut app),
+            }
+            return_by(&ctx, &mut app, how);
+            assert_eq!(app.screen, Screen::Main, "{label}");
+            if how == Return::PointerBack {
+                pass_of(&ctx, &mut app);
+            }
+            assert!(
+                app.return_wish.is_none(),
+                "{label}: the wish outlived the pass"
+            );
+            let tree = pass_of(&ctx, &mut app);
+            assert_eq!(focus_of(&tree), None, "{label}");
+            assert_eq!(ctx.memory(|memory| memory.focused()), None, "{label}");
+        }
+    }
+}
+
+/// Escape from the picker lands on a setup step: the wish is dropped then,
+/// and when the step ends minutes later nothing takes the focus.
+#[test]
+fn a_setup_step_met_on_the_return_drops_the_wish_for_good() {
+    for system in SYSTEMS {
+        let (ctx, mut app) = picker_on(system);
+        step_pending(&mut app);
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Main, "{system:?}");
+        for _ in 0..3 {
+            pass_of(&ctx, &mut app);
+        }
+        app.access_now = Some(Access::Granted);
+        assert!(app.setup().is_none(), "{system:?}: still a step");
+        pass_of(&ctx, &mut app);
+        let tree = pass_of(&ctx, &mut app);
+        assert!(node_of(&tree, Role::Link, &app.strings.label(LINK_ID)).is_some());
+        assert_eq!(focus_of(&tree), None, "{system:?}");
+        assert!(app.return_wish.is_none(), "{system:?}");
+    }
+}
+
+/// Under the refused Quit's dialog neither Escape nor Back leaves the
+/// picker, and no wish arises. The refusal needs a running loop with a
+/// reader, which the test rig builds for macOS only; the dialog's gate
+/// (`App::dialog_open`) is the same on every system.
+#[test]
+fn no_return_and_no_wish_under_a_dialog() {
+    for how in [Return::Escape, Return::AssistiveBack, Return::PointerBack] {
+        let mut run = reading();
+        give_pictures(&mut run.app);
+        run.app.set_screen(&run.ctx, Screen::Picker);
+        run.quit(Some(true));
+        shown_twice(&run.ctx, |ui| run.app.both(ui));
+        assert!(run.app.refusal.is_some(), "{how:?}: no refusal");
+        return_by(&run.ctx, &mut run.app, how);
+        assert_eq!(run.app.screen, Screen::Picker, "{how:?}");
+        assert!(run.app.return_wish.is_none(), "{how:?}");
+    }
+}
+
+/// Hidden to the tray between Back and the next drawn pass: shown again,
+/// the main screen focuses nothing.
+#[test]
+fn hiding_the_window_drops_the_wish() {
+    for system in SYSTEMS {
+        let (ctx, mut app) = picker_on(system);
+        let record = tray_on(&mut app);
+        return_by(&ctx, &mut app, Return::PointerBack);
+        assert!(app.return_wish.is_some(), "{system:?}: no wish");
+        app.hide(&ctx);
+        assert!(app.return_wish.is_none(), "{system:?}");
+        record.borrow_mut().queued.push(TrayEvent::Open);
+        pass_of(&ctx, &mut app);
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Main, "{system:?}");
+        assert_eq!(focus_of(&tree), None, "{system:?}");
+    }
+}
+
+/// The tray's Open while the picker is shown goes to the main screen.
+#[test]
+fn tray_open_during_the_picker_goes_to_the_main_screen() {
+    let (ctx, mut app) = picker_on(System::Macos);
+    assert_eq!(app.screen, Screen::Picker, "premise");
+    let record = tray_on(&mut app);
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Main);
+}
+
+/// A setup step closes the picker without going back: no wish, and when
+/// the step ends nothing takes the focus.
+#[test]
+fn a_picker_closed_by_a_setup_step_focuses_nothing() {
+    for system in SYSTEMS {
+        let (ctx, mut app) = picker_on(system);
+        step_pending(&mut app);
+        pass_of(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Main, "{system:?}");
+        assert!(app.return_wish.is_none(), "{system:?}");
+        app.access_now = Some(Access::Granted);
+        pass_of(&ctx, &mut app);
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(focus_of(&tree), None, "{system:?}");
+    }
+}
+
+// The return from an information screen: the focus on its row, with the
+// ring, only after an open and a Back that were both made without the
+// pointer.
+
+/// How an information screen is opened from Settings' list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Open {
+    /// The row reached by Tab and activated by Enter.
+    Keyboard,
+    /// The row clicked by an assistive client.
+    Assistive,
+    /// The row clicked with the pointer, the list at rest.
+    Pointer,
+}
+
+/// Tab until the node named `name` has the focus; panics after 24.
+fn tab_until(ctx: &egui::Context, app: &mut App, name: &str) {
+    for _ in 0..24 {
+        let tree = frame(ctx, key(Key::Tab), |ui| app.both(ui));
+        if focus_of(&tree).as_deref() == Some(name) {
+            return;
+        }
+    }
+    panic!("Tab never reached {name}");
+}
+
+/// An app on `system` on Settings, after a few passes (the camera listing
+/// asked on entering has landed).
+fn on_settings_settled(system: System) -> (egui::Context, App) {
+    let ctx = themed();
+    let mut app = app(system);
+    app.set_screen(&ctx, Screen::Settings);
+    for _ in 0..3 {
+        pass_of(&ctx, &mut app);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    pass_of(&ctx, &mut app);
+    (ctx, app)
+}
+
+/// Opens `screen` from Settings' list `how`, then draws one pass of it.
+fn open_info(ctx: &egui::Context, app: &mut App, screen: Screen, how: Open) {
+    let id = info_title(screen);
+    let name = app.strings.label(id);
+    match how {
+        Open::Keyboard => {
+            tab_until(ctx, app, &name);
+            frame(ctx, key(Key::Enter), |ui| app.both(ui));
+        }
+        Open::Assistive => {
+            let tree = pass_of(ctx, app);
+            let (target, _) = node_of(&tree, Role::Link, &name).expect("no row");
+            accessibility_clicks(ctx, app, &[target]);
+        }
+        Open::Pointer => {
+            wheel_until_node_at_rest(ctx, app, Role::Link, &name);
+            press(ctx, app, id);
+        }
+    }
+    assert_eq!(app.screen, screen, "{how:?}");
+    pass_of(ctx, app);
+}
+
+/// Opened without the pointer (Enter, or an assistive client's click) and
+/// left without it (Escape, Enter on Back, an assistive client's click on
+/// Back): Settings' row of that screen has the focus, with its ring, and is
+/// in view.
+#[test]
+fn back_from_a_screen_opened_by_keyboard_focuses_its_row_with_the_ring() {
+    let backs = [Return::Escape, Return::KeyboardBack, Return::AssistiveBack];
+    for screen in INFO_SCREENS {
+        for open in [Open::Keyboard, Open::Assistive] {
+            for back in backs {
+                let case = format!("{screen:?} {open:?} {back:?}");
+                let (ctx, mut app) = on_settings_settled(System::Windows);
+                open_info(&ctx, &mut app, screen, open);
+                return_by(&ctx, &mut app, back);
+                assert_eq!(app.screen, Screen::Settings, "{case}");
+                // The pass that grants the focus asks the scroll; the list
+                // lands it in the next.
+                pass_of(&ctx, &mut app);
+                let tree = pass_of(&ctx, &mut app);
+                let row = app.strings.label(info_title(screen));
+                assert_eq!(focus_of(&tree), Some(row.clone()), "{case}");
+                let rect = bounds_of(&tree, Role::Link, &row);
+                assert!(ring_round(&tree, rect), "{case}: no ring");
+                assert!(in_view(rect), "{case}: {rect:?}");
+            }
+        }
+    }
+}
+
+/// Opened by keyboard but left by a click on Back: nothing is focused, and
+/// one Escape then reaches the main screen.
+#[test]
+fn back_by_pointer_after_a_keyboard_open_focuses_nothing() {
+    for screen in INFO_SCREENS {
+        let (ctx, mut app) = on_settings_settled(System::Windows);
+        open_info(&ctx, &mut app, screen, Open::Keyboard);
+        return_by(&ctx, &mut app, Return::PointerBack);
+        assert_eq!(app.screen, Screen::Settings, "{screen:?}");
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(focus_of(&tree), None, "{screen:?}");
+        assert!(app.return_wish.is_none(), "{screen:?}");
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Main, "{screen:?}");
+    }
+}
+
+/// Opened by a click: whatever way Back comes, nothing is focused on
+/// Settings, and one Escape then reaches the main screen.
+#[test]
+fn back_from_a_screen_opened_by_pointer_focuses_nothing() {
+    for screen in INFO_SCREENS {
+        for back in RETURNS {
+            let case = format!("{screen:?} {back:?}");
+            let (ctx, mut app) = on_settings_settled(System::Windows);
+            open_info(&ctx, &mut app, screen, Open::Pointer);
+            return_by(&ctx, &mut app, back);
+            assert_eq!(app.screen, Screen::Settings, "{case}");
+            let tree = pass_of(&ctx, &mut app);
+            assert_eq!(focus_of(&tree), None, "{case}");
+            escape(&ctx, &mut app);
+            assert_eq!(app.screen, Screen::Main, "{case}");
+        }
+    }
+}
+
+/// After a keyboard return the row has the focus: the next Escape drops
+/// it, the one after goes back to the main screen.
+#[test]
+fn after_a_keyboard_return_escape_drops_the_focus_then_goes_back() {
+    for screen in INFO_SCREENS {
+        let (ctx, mut app) = on_settings_settled(System::Windows);
+        open_info(&ctx, &mut app, screen, Open::Keyboard);
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Settings, "{screen:?}");
+        pass_of(&ctx, &mut app);
+        assert!(
+            ctx.memory(|memory| memory.focused()).is_some(),
+            "{screen:?}"
+        );
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Settings, "{screen:?}");
+        assert_eq!(ctx.memory(|memory| memory.focused()), None, "{screen:?}");
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Main, "{screen:?}");
+    }
+}
+
+/// A screen opened by keyboard and then left by the tray's Help, or kept
+/// while the window is hidden and shown again, leaves no return: back on
+/// Settings nothing is focused.
+#[test]
+fn the_trays_help_or_hiding_the_window_leaves_no_return() {
+    for screen in INFO_SCREENS {
+        let (ctx, mut app) = on_settings_settled(System::Windows);
+        let record = tray_on(&mut app);
+        open_info(&ctx, &mut app, screen, Open::Keyboard);
+        record.borrow_mut().queued.push(TrayEvent::Help);
+        pass_of(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Help, "{screen:?}");
+        assert_eq!(app.opened_by_keyboard, [false; 2], "{screen:?}: help");
+        app.set_screen(&ctx, Screen::Settings);
+        pass_of(&ctx, &mut app);
+        open_info(&ctx, &mut app, screen, Open::Keyboard);
+        app.hide(&ctx);
+        assert_eq!(app.opened_by_keyboard, [false; 2], "{screen:?}: hidden");
+        app.show_window(&ctx);
+        pass_of(&ctx, &mut app);
+        assert_eq!(app.screen, screen, "{screen:?}");
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Settings, "{screen:?}");
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(focus_of(&tree), None, "{screen:?}");
+    }
+}
+
+/// Settings' scroll is kept across a visit to an information screen: a row
+/// already in view stays where it was after a return, by pointer and by
+/// keyboard; the keyboard's return moves the list only to reveal a row
+/// that is not. (A camera listing that lands after the return could move
+/// the rows once more; the passes before the open let it land first.)
+#[test]
+fn back_keeps_settings_scroll_and_moves_it_only_to_reveal_the_row() {
+    for screen in INFO_SCREENS {
+        let row = |app: &App| app.strings.label(info_title(screen));
+        // By pointer: the list scrolled to rest with the row in view.
+        let (ctx, mut app) = on_settings_settled(System::Windows);
+        open_info(&ctx, &mut app, screen, Open::Pointer);
+        return_by(&ctx, &mut app, Return::PointerBack);
+        pass_of(&ctx, &mut app);
+        let name = row(&app);
+        let before = bounds_of(&pass_of(&ctx, &mut app), Role::Link, &name);
+        assert!(in_view(before), "{screen:?}: {before:?}");
+        open_info(&ctx, &mut app, screen, Open::Pointer);
+        return_by(&ctx, &mut app, Return::PointerBack);
+        pass_of(&ctx, &mut app);
+        let after = bounds_of(&pass_of(&ctx, &mut app), Role::Link, &name);
+        assert_eq!(after, before, "{screen:?}: pointer");
+        // By keyboard: Tab brought the row into view; the return leaves it.
+        open_info(&ctx, &mut app, screen, Open::Keyboard);
+        return_by(&ctx, &mut app, Return::Escape);
+        let kept = bounds_of(&pass_of(&ctx, &mut app), Role::Link, &name);
+        open_info(&ctx, &mut app, screen, Open::Keyboard);
+        return_by(&ctx, &mut app, Return::Escape);
+        let again = bounds_of(&pass_of(&ctx, &mut app), Role::Link, &name);
+        assert_eq!(again, kept, "{screen:?}: keyboard");
+        assert!(in_view(again), "{screen:?}: {again:?}");
+    }
+}
+
+/// Enter held on Back: the first press goes back and the row takes the
+/// focus; the key's repeats do not open the screen again.
+#[test]
+fn a_held_enter_on_back_does_not_reopen_the_screen() {
+    for screen in INFO_SCREENS {
+        let (ctx, mut app) = on_settings_settled(System::Windows);
+        open_info(&ctx, &mut app, screen, Open::Keyboard);
+        let back = app.strings.label("window-back");
+        tab_until(&ctx, &mut app, &back);
+        frame(&ctx, pressed(Key::Enter, false), |ui| app.both(ui));
+        assert_eq!(app.screen, Screen::Settings, "{screen:?}");
+        for _ in 0..4 {
+            frame(&ctx, pressed(Key::Enter, true), |ui| app.both(ui));
+            assert_eq!(app.screen, Screen::Settings, "{screen:?}");
+        }
+        let tree = pass_of(&ctx, &mut app);
+        let row = app.strings.label(info_title(screen));
+        assert_eq!(focus_of(&tree), Some(row), "{screen:?}");
+    }
+}
+
+/// After a pointer return, a pointer click on empty space beside the link
+/// (the left of its label row) takes the focus from the link at the click,
+/// as egui gives up the focus on a click that lands elsewhere (its default
+/// `SurrenderFocusOn`); no ring is drawn in the click's passes, the press's
+/// (the link still focused) among them, or in the two after.
+#[test]
+fn the_link_shows_no_ring_after_a_pointer_click_elsewhere() {
+    for system in SYSTEMS {
+        let case = format!("{system:?}");
+        let (ctx, mut app) = picker_on(system);
+        return_by(&ctx, &mut app, Return::PointerBack);
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(link_focus_and_ring(&tree, &app), (true, false), "{case}");
+        let link = app.strings.label(LINK_ID);
+        let (_, node) = node_of(&tree, Role::Link, &link).expect("no link");
+        let rect = bounds(node);
+        let at = pos2(rect.left() - 8.0, rect.center().y);
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let steps = [
+            vec![Event::PointerMoved(at)],
+            vec![button(true)],
+            vec![button(false)],
+        ];
+        let mut seen = Vec::new();
+        for events in steps {
+            seen.push(link_focus_and_ring(
+                &frame(&ctx, events, |ui| app.both(ui)),
+                &app,
+            ));
+        }
+        for _ in 0..2 {
+            seen.push(link_focus_and_ring(&pass_of(&ctx, &mut app), &app));
+        }
+        // Focused through the press, unfocused from the click (the
+        // release) on; never a ring, the press's pass included.
+        let expected = [
+            (true, false),
+            (true, false),
+            (false, false),
+            (false, false),
+            (false, false),
+        ];
+        assert_eq!(seen, expected, "{case}");
+        assert_eq!(ctx.memory(|memory| memory.focused()), None, "{case}");
+    }
+}
+
+#[test]
+fn refocus_after_as_is_lands_on_the_face_lost_group() {
+    let user = UserSettings {
+        face_lost: FaceLost::Cover,
+        ..UserSettings::default()
+    };
+    let (ctx, mut app, _) = on_settings(user);
+    pass_of(&ctx, &mut app);
+    open_confirmation(&ctx, &mut app);
+    press_button(&ctx, &mut app, "confirm-as-is-keep");
+    pass_of(&ctx, &mut app);
+    pass_of(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(focus_of(&tree).as_deref(), Some(FACE_LOST_GROUP));
+}
+
+/// Settings draws no picture under any face-lost choice, so it makes no
+/// thumbnail.
+#[test]
+fn settings_makes_no_thumbnail() {
+    for face_lost in [
+        FaceLost::Blur,
+        FaceLost::Cover,
+        FaceLost::Freeze,
+        FaceLost::AsIs,
+    ] {
+        let ctx = themed();
+        let mut app = with_pictures(System::Macos);
+        let user = UserSettings {
+            face_lost,
+            ..under_the_picture()
+        };
+        app.saved = Saved::new(user, CameraChoice::Automatic, None);
+        app.set_screen(&ctx, Screen::Settings);
+        for _ in 0..3 {
+            pass_of(&ctx, &mut app);
+        }
+        let made: Vec<usize> = (0..BackgroundPicture::ALL.len())
+            .filter(|index| app.thumbs.texture(*index).is_some())
+            .collect();
+        assert_eq!(made, Vec::<usize>::new(), "{face_lost:?}");
+    }
+}
+
+// The pointer guard after an information screen is opened by the pointer:
+// every pass below carries an explicit input time.
+
+/// The input time one clocked pass adds: 0.6 s is 12 passes, so a guard
+/// that counted passes instead of time would not end in time.
+const STEP: f64 = 0.05;
+
+/// One drawn pass of `app`, `height` tall at the window's width, at input
+/// time `time` (seconds) with `events`; its tree, as `test_support::frame`
+/// makes it.
+fn timed_pass(
+    ctx: &egui::Context,
+    app: &mut App,
+    (time, height): (f64, f32),
+    events: Vec<Event>,
+) -> Tree {
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(
+            Pos2::ZERO,
+            vec2(tokens::size::WINDOW_WIDTH, height),
+        )),
+        events,
+        time: Some(time),
+        focused: true,
+        ..RawInput::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| app.both(ui));
+    // No renderer takes the uploads here; egui asserts in debug builds that
+    // an unhandled texture update is cleared, not dropped.
+    output.textures_delta.clear();
+    let update = output.platform_output.accesskit_update.take();
+    let (pairs, focus): (Vec<(NodeId, Node)>, _) = update.map_or((Vec::new(), None), |update| {
+        (update.nodes, Some(update.focus))
+    });
+    let focus = pairs
+        .iter()
+        .find(|(id, _)| Some(*id) == focus)
+        .map(|(_, node)| node.clone());
+    let (ids, nodes) = pairs.into_iter().unzip();
+    Tree {
+        nodes,
+        ids,
+        uploads: Vec::new(),
+        focus,
+        shapes: output.shapes,
+        commands: output.platform_output.commands,
+    }
+}
+
+/// A window drawn at explicit input times, [`STEP`] apart unless a pass
+/// names its own.
+struct Clocked {
+    ctx: egui::Context,
+    time: f64,
+    height: f32,
+}
+
+impl Clocked {
+    fn new(height: f32) -> Clocked {
+        Clocked {
+            ctx: themed(),
+            time: 10.0,
+            height,
+        }
+    }
+
+    /// One pass [`STEP`] after the last.
+    fn pass(&mut self, app: &mut App, events: Vec<Event>) -> Tree {
+        self.time += STEP;
+        timed_pass(&self.ctx, app, (self.time, self.height), events)
+    }
+
+    /// One pass at `time`.
+    fn at(&mut self, app: &mut App, time: f64, events: Vec<Event>) -> Tree {
+        self.time = time;
+        timed_pass(&self.ctx, app, (self.time, self.height), events)
+    }
+}
+
+/// An app on Windows with a scripted update check, on Settings in
+/// `clock`'s window.
+fn guarded_rig(clock: &mut Clocked) -> (App, ScriptedUpdates) {
+    let mut app = app(System::Windows);
+    let script = ScriptedUpdates::new(UpdateState::Idle);
+    app.updates = script.seam();
+    app.set_screen(&clock.ctx, Screen::Settings);
+    for _ in 0..3 {
+        clock.pass(&mut app, Vec::new());
+    }
+    (app, script)
+}
+
+/// The centre of 지금 확인 on 버전 in `clock`'s window.
+fn check_centre(clock: &mut Clocked, app: &mut App) -> Pos2 {
+    app.set_screen(&clock.ctx, Screen::Version);
+    clock.pass(app, Vec::new());
+    let tree = clock.pass(app, Vec::new());
+    let (_, button) = check_button(&tree, app);
+    bounds(button).center()
+}
+
+/// Scrolls Settings, in small steps, until the row named by the message
+/// `id` lies under `at` within the list's view; panics after 400 passes.
+fn row_under(clock: &mut Clocked, app: &mut App, id: &str, at: Pos2) {
+    let name = app.strings.label(id);
+    let visible = |y: f32, height: f32| y > tokens::size::TOPBAR && y < height;
+    for _ in 0..400 {
+        let tree = clock.pass(app, Vec::new());
+        let row = bounds_of(&tree, Role::Link, &name);
+        if row.contains(at) && visible(at.y, clock.height) {
+            // Let the list come to rest, then check again.
+            let mut last = row;
+            for _ in 0..30 {
+                let now = bounds_of(&clock.pass(app, Vec::new()), Role::Link, &name);
+                if now == last {
+                    break;
+                }
+                last = now;
+            }
+            if last.contains(at) {
+                return;
+            }
+        }
+        clock.pass(app, wheel_at(at, -6.0));
+    }
+    panic!("{name} never came under {at:?}");
+}
+
+/// The mouse wheel at `at`, `points` up.
+fn wheel_at(at: Pos2, points: f32) -> Vec<Event> {
+    vec![
+        Event::PointerMoved(at),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, points),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
+}
+
+/// Opens 버전 by a click on its row, the list scrolled to rest with the
+/// row in view; the input time of the click's release.
+fn open_version_by_click(clock: &mut Clocked, app: &mut App) -> f64 {
+    let name = app.strings.label(info_view::VERSION_ID);
+    for _ in 0..40 {
+        let tree = clock.pass(app, Vec::new());
+        if in_view(bounds_of(&tree, Role::Link, &name)) {
+            break;
+        }
+        clock.pass(app, wheel(-120.0));
+    }
+    let mut at = Rect::NOTHING;
+    for _ in 0..60 {
+        let now = bounds_of(&clock.pass(app, Vec::new()), Role::Link, &name);
+        if now == at {
+            break;
+        }
+        at = now;
+    }
+    let centre = at.center();
+    clock.pass(app, vec![Event::PointerMoved(centre)]);
+    clock.pass(app, vec![primary(centre, true)]);
+    clock.pass(app, vec![primary(centre, false)]);
+    assert_eq!(app.screen, Screen::Version, "the row did not open 버전");
+    clock.time
+}
+
+/// A mechanism test of the guard on 지금 확인, in a window shorter than the
+/// product allows, chosen because in it Settings can be scrolled so that
+/// 버전's row lies over where 지금 확인 stands, for certain: a double click
+/// on the row there; the first click opens 버전; the second, 350 ms after
+/// the first and two passes after the screen's first draw, falls on 지금
+/// 확인 and presses nothing.
+#[test]
+fn a_double_click_on_an_info_row_opens_its_screen_and_presses_nothing_on_it() {
+    let mut clock = Clocked::new(220.0);
+    let (mut app, script) = guarded_rig(&mut clock);
+    let button = check_centre(&mut clock, &mut app);
+    app.set_screen(&clock.ctx, Screen::Settings);
+    row_under(&mut clock, &mut app, info_view::VERSION_ID, button);
+    clock.pass(&mut app, vec![Event::PointerMoved(button)]);
+    clock.pass(&mut app, vec![primary(button, true)]);
+    let start = clock.time;
+    clock.at(&mut app, start + STEP, vec![primary(button, false)]);
+    assert_eq!(app.screen, Screen::Version, "the first click");
+    clock.at(&mut app, start + 0.15, Vec::new());
+    let tree = clock.at(&mut app, start + 0.25, Vec::new());
+    let (_, node) = check_button(&tree, &app);
+    assert!(bounds(node).contains(button), "premise: not on 지금 확인");
+    clock.at(&mut app, start + 0.35, vec![primary(button, true)]);
+    clock.at(&mut app, start + 0.4, vec![primary(button, false)]);
+    clock.pass(&mut app, Vec::new());
+    assert_eq!(script.asks(), 0, "the second click pressed 지금 확인");
+    assert_eq!(app.screen, Screen::Version);
+}
+
+/// Scrolls Settings, in `clock`'s window, until its last line is in view
+/// and the list is at rest; the centre of the row named by the message
+/// `id` then.
+fn settings_at_its_end(clock: &mut Clocked, app: &mut App, id: &str) -> Pos2 {
+    let last = app.strings.label(info_view::COPYRIGHT_ID);
+    let name = app.strings.label(id);
+    for _ in 0..40 {
+        let tree = clock.pass(app, Vec::new());
+        if in_view(bounds(showing(&tree, &last).expect("no last line"))) {
+            break;
+        }
+        clock.pass(app, wheel(-120.0));
+    }
+    let mut at = Rect::NOTHING;
+    for _ in 0..60 {
+        let now = bounds_of(&clock.pass(app, Vec::new()), Role::Link, &name);
+        if now == at {
+            break;
+        }
+        at = now;
+    }
+    assert!(in_view(at), "{name} out of view: {at:?}");
+    at.center()
+}
+
+/// A double click, at the window's real size, on the information row at
+/// `at` (Settings scrolled to its end): the first click opens `screen`, the
+/// second comes 350 ms after the first, two passes after the screen's
+/// first draw.
+fn double_click_at(clock: &mut Clocked, app: &mut App, at: Pos2, screen: Screen) {
+    clock.pass(app, vec![Event::PointerMoved(at)]);
+    clock.pass(app, vec![primary(at, true)]);
+    let start = clock.time;
+    clock.at(app, start + STEP, vec![primary(at, false)]);
+    assert_eq!(app.screen, screen, "the first click");
+    clock.at(app, start + 0.15, Vec::new());
+    clock.at(app, start + 0.25, Vec::new());
+    clock.at(app, start + 0.35, vec![primary(at, true)]);
+    clock.at(app, start + 0.4, vec![primary(at, false)]);
+    clock.pass(app, Vec::new());
+}
+
+/// At the window's normal size with Settings scrolled to its end, the
+/// second click of a double click on 만든이's row lands on an address row
+/// of the screen it opens, and asks for nothing.
+#[test]
+fn a_double_click_on_the_maker_row_opens_nothing_on_an_address_row() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, _) = guarded_rig(&mut clock);
+    let asked = opener_on(&mut app);
+    let at = settings_at_its_end(&mut clock, &mut app, info_view::AUTHOR_ID);
+    app.set_screen(&clock.ctx, Screen::Maker);
+    clock.pass(&mut app, Vec::new());
+    let tree = clock.pass(&mut app, Vec::new());
+    let under = ADDRESS_ROWS.iter().find(|(id, _, _)| {
+        let name = app.strings.label(id);
+        node_of(&tree, Role::Link, &name).is_some_and(|(_, node)| bounds(node).contains(at))
+    });
+    assert!(under.is_some(), "premise: no address row lies at {at:?}");
+    app.set_screen(&clock.ctx, Screen::Settings);
+    let again = settings_at_its_end(&mut clock, &mut app, info_view::AUTHOR_ID);
+    assert_eq!(again, at, "the list moved");
+    double_click_at(&mut clock, &mut app, at, Screen::Maker);
+    assert_eq!(*asked.borrow(), Vec::<Address>::new());
+}
+
+/// The same for 버전's row with a newer version shown, at the window's
+/// normal size with Settings scrolled to its end, in the one case this rig
+/// draws (Windows, English, no warning strip, the note its default
+/// settings give): there the row lies below the whole update block of the screen
+/// it opens (the releases link ends above it), so the second click lands
+/// on no control, and nothing is asked, neither an address nor a check.
+/// What lies there is asserted first; the guard's own work on 지금 확인 is
+/// pinned by the mechanism test in a shorter window.
+#[test]
+fn a_double_click_on_the_version_row_lands_on_no_control_at_the_real_size() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, script) = guarded_rig(&mut clock);
+    script.set(newer());
+    let asked = opener_on(&mut app);
+    let at = settings_at_its_end(&mut clock, &mut app, info_view::VERSION_ID);
+    app.set_screen(&clock.ctx, Screen::Version);
+    clock.pass(&mut app, Vec::new());
+    let tree = clock.pass(&mut app, Vec::new());
+    let releases = app.strings.label("about-update-releases");
+    let (_, link) = node_of(&tree, Role::Link, &releases).expect("no releases link");
+    let controls: Vec<(Role, Option<&str>)> = tree
+        .nodes
+        .iter()
+        .filter(|node| matches!(node.role(), Role::Link | Role::Button))
+        .filter(|node| bounds(node).contains(at))
+        .map(|node| (node.role(), node.label()))
+        .collect();
+    assert!(controls.is_empty(), "premise: {at:?} on {controls:?}");
+    assert!(
+        bounds(link).bottom() <= at.y,
+        "premise: the link reaches {at:?}"
+    );
+    app.set_screen(&clock.ctx, Screen::Settings);
+    let again = settings_at_its_end(&mut clock, &mut app, info_view::VERSION_ID);
+    assert_eq!(again, at, "the list moved");
+    double_click_at(&mut clock, &mut app, at, Screen::Version);
+    assert_eq!(*asked.borrow(), Vec::<Address>::new());
+    assert_eq!(script.asks(), 0);
+}
+
+/// The same for 오픈소스 라이선스's row: at the window's real size the
+/// second click lands below the screen's one link, on no control; it stays
+/// open, asks for nothing and focuses nothing.
+#[test]
+fn a_double_click_on_the_licence_row_opens_its_screen_and_asks_nothing() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, script) = guarded_rig(&mut clock);
+    let asked = opener_on(&mut app);
+    let at = settings_at_its_end(&mut clock, &mut app, info_view::LICENCES_ID);
+    double_click_at(&mut clock, &mut app, at, Screen::Licences);
+    assert_eq!(app.screen, Screen::Licences);
+    assert_eq!(*asked.borrow(), Vec::<Address>::new());
+    assert_eq!(script.asks(), 0);
+    let tree = clock.pass(&mut app, Vec::new());
+    assert_eq!(focus_of(&tree), None);
+}
+
+/// A press on 지금 확인 inside the interval, released after it, presses
+/// nothing.
+#[test]
+fn a_press_inside_the_interval_released_after_it_presses_nothing() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, script) = guarded_rig(&mut clock);
+    let button = check_centre(&mut clock, &mut app);
+    app.set_screen(&clock.ctx, Screen::Settings);
+    let opened = open_version_by_click(&mut clock, &mut app);
+    clock.at(&mut app, opened + 0.1, vec![Event::PointerMoved(button)]);
+    clock.at(&mut app, opened + 0.2, vec![primary(button, true)]);
+    for step in 1..8 {
+        clock.at(&mut app, opened + 0.2 + f64::from(step) * STEP, Vec::new());
+    }
+    clock.at(&mut app, opened + 0.6, vec![primary(button, false)]);
+    clock.pass(&mut app, Vec::new());
+    assert_eq!(script.asks(), 0);
+}
+
+/// A click on 지금 확인 that begins after the interval is taken.
+#[test]
+fn a_click_after_the_interval_is_taken() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, script) = guarded_rig(&mut clock);
+    let button = check_centre(&mut clock, &mut app);
+    app.set_screen(&clock.ctx, Screen::Settings);
+    let opened = open_version_by_click(&mut clock, &mut app);
+    clock.at(&mut app, opened + 0.3, vec![Event::PointerMoved(button)]);
+    clock.at(&mut app, opened + 0.6, vec![primary(button, true)]);
+    clock.at(&mut app, opened + 0.65, vec![primary(button, false)]);
+    assert_eq!(script.triggers(), [Trigger::Press]);
+}
+
+/// The toolkit's rule, pinned: a press made on 지금 확인 and held while
+/// Escape goes back and Enter opens 버전 again from its row (no guard
+/// then) is no click when it is released there: egui drops its click
+/// candidate once the pressed widget is gone from a pass. No check is
+/// asked.
+#[test]
+fn a_press_held_across_a_screen_change_is_no_click() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, script) = guarded_rig(&mut clock);
+    let button = check_centre(&mut clock, &mut app);
+    app.set_screen(&clock.ctx, Screen::Settings);
+    let opened = open_version_by_click(&mut clock, &mut app);
+    clock.at(&mut app, opened + 0.1, vec![Event::PointerMoved(button)]);
+    clock.at(&mut app, opened + 0.2, vec![primary(button, true)]);
+    clock.pass(&mut app, key(Key::Escape));
+    assert_eq!(app.screen, Screen::Settings, "Escape");
+    let row = app.strings.label(info_view::VERSION_ID);
+    for _ in 0..24 {
+        let tree = clock.pass(&mut app, key(Key::Tab));
+        if focus_of(&tree).as_deref() == Some(row.as_str()) {
+            break;
+        }
+    }
+    clock.pass(&mut app, key(Key::Enter));
+    assert_eq!(app.screen, Screen::Version, "the keyboard's reopen");
+    assert_eq!(app.guard_until, None, "a keyboard open sets no guard");
+    clock.pass(&mut app, Vec::new());
+    clock.pass(&mut app, Vec::new());
+    clock.pass(&mut app, vec![primary(button, false)]);
+    clock.pass(&mut app, Vec::new());
+    assert_eq!(script.asks(), 0);
+}
+
+/// A press guarded on 버전, held through Escape to Settings and to the
+/// main screen and released there, leaves nothing behind: 버전 opened
+/// again from its row by the keyboard takes a later click on 지금 확인,
+/// which asks once.
+#[test]
+fn a_guarded_press_released_on_the_main_screen_drops_no_later_click() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, script) = guarded_rig(&mut clock);
+    let button = check_centre(&mut clock, &mut app);
+    app.set_screen(&clock.ctx, Screen::Settings);
+    let opened = open_version_by_click(&mut clock, &mut app);
+    clock.at(&mut app, opened + 0.1, vec![Event::PointerMoved(button)]);
+    clock.at(&mut app, opened + 0.2, vec![primary(button, true)]);
+    clock.pass(&mut app, key(Key::Escape));
+    assert_eq!(app.screen, Screen::Settings, "the first Escape");
+    clock.pass(&mut app, Vec::new());
+    clock.pass(&mut app, key(Key::Escape));
+    assert_eq!(app.screen, Screen::Main, "the second Escape");
+    clock.pass(&mut app, vec![primary(button, false)]);
+    clock.pass(&mut app, Vec::new());
+    app.set_screen(&clock.ctx, Screen::Settings);
+    clock.pass(&mut app, Vec::new());
+    let row = app.strings.label(info_view::VERSION_ID);
+    let mut reached = false;
+    for _ in 0..24 {
+        let tree = clock.pass(&mut app, key(Key::Tab));
+        if focus_of(&tree).as_deref() == Some(row.as_str()) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab never reached {row}");
+    clock.pass(&mut app, key(Key::Enter));
+    assert_eq!(app.screen, Screen::Version, "the keyboard's open");
+    clock.pass(&mut app, Vec::new());
+    clock.pass(&mut app, vec![Event::PointerMoved(button)]);
+    clock.pass(&mut app, vec![primary(button, true)]);
+    clock.pass(&mut app, vec![primary(button, false)]);
+    assert_eq!(script.triggers(), [Trigger::Press]);
+}
+
+/// The bar's Back is not guarded: a click on it inside the interval goes
+/// back.
+#[test]
+fn back_clicked_within_the_interval_goes_back() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, _) = guarded_rig(&mut clock);
+    let opened = open_version_by_click(&mut clock, &mut app);
+    let tree = clock.pass(&mut app, Vec::new());
+    let back = app.strings.label("window-back");
+    let at = bounds_of(&tree, Role::Button, &back).center();
+    clock.at(&mut app, opened + 0.15, vec![Event::PointerMoved(at)]);
+    clock.at(&mut app, opened + 0.2, vec![primary(at, true)]);
+    clock.at(&mut app, opened + 0.25, vec![primary(at, false)]);
+    assert_eq!(app.screen, Screen::Settings);
+}
+
+/// Keys are not held back: Tab to 지금 확인 and Enter, inside the interval
+/// and in passes that carry no pointer release, ask once.
+#[test]
+fn a_key_on_a_screen_just_opened_by_pointer_is_taken() {
+    let mut clock = Clocked::new(tokens::WINDOW_HEIGHT);
+    let (mut app, script) = guarded_rig(&mut clock);
+    let opened = open_version_by_click(&mut clock, &mut app);
+    let name = check_name(&app);
+    let mut reached = false;
+    for _ in 0..6 {
+        let tree = clock.pass(&mut app, key(Key::Tab));
+        if focus_of(&tree).as_deref() == Some(name.as_str()) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab never reached {name}");
+    clock.pass(&mut app, key(Key::Enter));
+    assert!(clock.time < opened + POINTER_GUARD, "the key came too late");
+    assert_eq!(script.triggers(), [Trigger::Press]);
+}
+
+// A text-only screen taller than its view: its area is one Tab stop that
+// scrolls by keys.
+
+/// One drawn pass of `app` in a window `height` tall; its tree.
+fn pass_tall(ctx: &egui::Context, app: &mut App, height: f32, events: Vec<Event>) -> Tree {
+    frame_high(ctx, (height, true), events, |ui| app.both(ui))
+}
+
+/// The scroll-view nodes of `tree`.
+fn regions(tree: &Tree) -> Vec<&Node> {
+    tree.nodes
+        .iter()
+        .filter(|node| node.role() == Role::ScrollView)
+        .collect()
+}
+
+/// Tabs, in a window `height` tall, until the scroll-view node has the
+/// focus; panics after 8.
+fn tab_to_region(ctx: &egui::Context, app: &mut App, height: f32) {
+    for _ in 0..8 {
+        let tree = pass_tall(ctx, app, height, key(Key::Tab));
+        if tree.focus.as_ref().map(Node::role) == Some(Role::ScrollView) {
+            return;
+        }
+    }
+    panic!("Tab never reached the region");
+}
+
+/// Whether the node showing `text` lies wholly between the bar and the
+/// bottom of a window `height` tall.
+fn shown_in(tree: &Tree, text: &str, height: f32) -> bool {
+    let rect = bounds(showing(tree, text).unwrap_or_else(|| panic!("no {text}")));
+    rect.top() >= tokens::size::TOPBAR - 0.5 && rect.bottom() <= height + 0.5
+}
+
+/// 가림을 만든 이유 in the pseudo locale is taller than the window: Tab
+/// reaches its region; End shows its last paragraph, Home its first, and
+/// Page Down and Down from the top reach the last one too.
+#[test]
+fn the_story_screen_reaches_its_last_line_by_keyboard_alone() {
+    let height = tokens::WINDOW_HEIGHT;
+    let (ctx, mut app) = on_screen(Screen::Story, System::Windows, Locale::Pseudo);
+    let (first, last) = (
+        app.strings.label("about-readme-1"),
+        app.strings.label("about-readme-3"),
+    );
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(!shown_in(&tree, &last, height), "premise: the story fits");
+    tab_to_region(&ctx, &mut app, height);
+    pass_tall(&ctx, &mut app, height, key(Key::End));
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(shown_in(&tree, &last, height), "End");
+    pass_tall(&ctx, &mut app, height, key(Key::Home));
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(shown_in(&tree, &first, height), "Home");
+    let mut reached = false;
+    for step in 0..60 {
+        let press = if step % 2 == 0 {
+            Key::PageDown
+        } else {
+            Key::ArrowDown
+        };
+        pass_tall(&ctx, &mut app, height, key(press));
+        if shown_in(
+            &pass_tall(&ctx, &mut app, height, Vec::new()),
+            &last,
+            height,
+        ) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Page Down and Down never reached the last line");
+    assert_eq!(app.screen, Screen::Story);
+}
+
+/// A mechanism test in a window shorter than the product allows
+/// ([`MAKER_SHORT`]): on Linux 만든이 is all text; in a window too short for
+/// it, its region is a Tab stop, and End shows its last line.
+#[test]
+fn the_maker_screen_reaches_its_last_line_by_keyboard_alone_on_linux() {
+    let height = MAKER_SHORT;
+    let (ctx, mut app) = on_screen(Screen::Maker, System::Linux, Locale::Pseudo);
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(
+        !shown_in(&tree, info_view::EMAIL, height),
+        "premise: it fits"
+    );
+    tab_to_region(&ctx, &mut app, height);
+    pass_tall(&ctx, &mut app, height, key(Key::End));
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(shown_in(&tree, info_view::EMAIL, height), "End");
+}
+
+/// 오픈소스 라이선스 is taller than the window on every system and holds
+/// one link: Tab passes the link and reaches the region, named by the
+/// screen's title; End shows its last line, Home its notice, and Page Down
+/// from the top reaches the last line too.
+#[test]
+fn the_licence_screen_still_reaches_its_last_line_by_keyboard_alone() {
+    let height = tokens::WINDOW_HEIGHT;
+    for system in SYSTEMS {
+        let (ctx, mut app) = on_screen(Screen::Licences, system, Locale::En);
+        let (first, last) = (
+            app.strings.label("licences-notice-terms"),
+            app.strings.label("licences-rust-libraries-licence"),
+        );
+        let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+        assert!(
+            !shown_in(&tree, &last, height),
+            "{system:?}: premise broken: the last line is in view before any key"
+        );
+        let title = app.strings.label(info_view::LICENCES_ID);
+        let found = regions(&tree);
+        assert_eq!(found.len(), 1, "{system:?}: {found:?}");
+        assert_eq!(found[0].label(), Some(title.as_str()), "{system:?}");
+        tab_to_region(&ctx, &mut app, height);
+        pass_tall(&ctx, &mut app, height, key(Key::End));
+        let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+        assert!(shown_in(&tree, &last, height), "{system:?}: End");
+        pass_tall(&ctx, &mut app, height, key(Key::Home));
+        let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+        assert!(shown_in(&tree, &first, height), "{system:?}: Home");
+        let reached = (0..40).any(|_| {
+            pass_tall(&ctx, &mut app, height, key(Key::PageDown));
+            shown_in(
+                &pass_tall(&ctx, &mut app, height, Vec::new()),
+                &last,
+                height,
+            )
+        });
+        assert!(reached, "{system:?}: Page Down never reached the last line");
+        assert_eq!(app.screen, Screen::Licences, "{system:?}");
+    }
+}
+
+// The link to the licence's full text, and the full text.
+
+/// The role and name of each node Tab gives the focus to on 오픈소스
+/// 라이선스 from nothing focused, over `tabs` Tabs, in a window of the
+/// first height; a Tab that focuses nothing is left out.
+fn licence_tab_order(app: &mut App, ctx: &egui::Context, tabs: usize) -> Vec<(Role, String)> {
+    let height = tokens::WINDOW_HEIGHT;
+    (0..tabs)
+        .filter_map(|_| {
+            let tree = pass_tall(ctx, app, height, key(Key::Tab));
+            let focus = tree.focus.filter(|node| node.role() != Role::Window)?;
+            Some((focus.role(), focus.label().unwrap_or_default().to_owned()))
+        })
+        .collect()
+}
+
+/// Tab on 오픈소스 라이선스 reaches the bar's buttons, then the link, then
+/// the region, then the bar again: the link and the region are its two
+/// stops below the bar.
+#[test]
+fn the_licence_screens_tab_order_is_the_bar_the_link_then_the_region() {
+    for system in SYSTEMS {
+        let (ctx, mut app) = on_screen(Screen::Licences, system, Locale::En);
+        let order = licence_tab_order(&mut app, &ctx, 10);
+        let link = app.strings.label("licences-full-text-link");
+        let title = app.strings.label(info_view::LICENCES_ID);
+        let at = |wanted: &(Role, String)| order.iter().position(|stop| stop == wanted);
+        let link_at = at(&(Role::Link, link)).unwrap_or_else(|| panic!("{system:?}: {order:?}"));
+        let region_at = at(&(Role::ScrollView, title)).expect("no region stop");
+        assert_eq!(region_at, link_at + 1, "{system:?}: {order:?}");
+        let before: Vec<Role> = order[..link_at].iter().map(|(role, _)| *role).collect();
+        assert!(
+            before.iter().all(|role| *role == Role::Button),
+            "{system:?}: {order:?}"
+        );
+        let below = order[..region_at + 1]
+            .iter()
+            .filter(|(role, _)| *role != Role::Button)
+            .count();
+        assert_eq!(below, 2, "{system:?}: {order:?}");
+    }
+}
+
+/// Enter, Space, an assistive client's click and a pointer click on the
+/// link each open the full text, whose bar's title is the licence's name,
+/// announced.
+#[test]
+fn the_link_opens_the_full_text_with_its_title() {
+    let name_of = |app: &App| app.strings.label("licences-full-text-link");
+    for activate in [Key::Enter, Key::Space] {
+        let (ctx, mut app) = on_screen(Screen::Licences, System::Windows, Locale::En);
+        let name = name_of(&app);
+        tab_until(&ctx, &mut app, &name);
+        frame(&ctx, key(activate), |ui| app.both(ui));
+        assert_eq!(app.screen, Screen::LicenceText, "{activate:?}");
+        let tree = pass_of(&ctx, &mut app);
+        let title = app.strings.label(licence_text::TITLE_ID);
+        assert_eq!(title, "GNU General Public License");
+        let heading = tree
+            .nodes
+            .iter()
+            .find(|node| node.role() == Role::Heading && node.label() == Some(title.as_str()))
+            .unwrap_or_else(|| panic!("{activate:?}: no title"));
+        assert_eq!(heading.live(), Some(Live::Polite), "{activate:?}");
+        assert!(bounds(heading).bottom() <= tokens::size::TOPBAR);
+    }
+    let (ctx, mut app) = on_screen(Screen::Licences, System::Windows, Locale::En);
+    let tree = pass_of(&ctx, &mut app);
+    let (target, _) = node_of(&tree, Role::Link, &name_of(&app)).expect("no link");
+    accessibility_clicks(&ctx, &mut app, &[target]);
+    assert_eq!(app.screen, Screen::LicenceText, "an assistive click");
+    let (ctx, mut app) = on_screen(Screen::Licences, System::Windows, Locale::En);
+    press(&ctx, &mut app, "licences-full-text-link");
+    assert_eq!(app.screen, Screen::LicenceText, "a click");
+}
+
+/// Back from the full text returns to 오픈소스 라이선스 where it was
+/// scrolled: its offset is kept, as Settings' is.
+#[test]
+fn back_from_the_full_text_returns_to_the_licence_screen_where_it_was() {
+    let (ctx, mut app) = on_screen(Screen::Licences, System::Windows, Locale::En);
+    let heading = app.strings.label("licences-heading");
+    let top_of = |app: &mut App| {
+        let tree = pass_of(&ctx, app);
+        bounds(showing(&tree, &heading).expect("no heading")).top()
+    };
+    let first = top_of(&mut app);
+    frame(&ctx, wheel(-60.0), |ui| app.both(ui));
+    // The wheel's scroll eases out by less than a point a pass at its end,
+    // so two equal readings do not yet mean it has stopped: ten do.
+    let (mut before, mut same) = (top_of(&mut app), 0);
+    for _ in 0..200 {
+        let now = top_of(&mut app);
+        if now == before {
+            same += 1;
+            if same == 10 {
+                break;
+            }
+        } else {
+            (before, same) = (now, 0);
+        }
+    }
+    assert_eq!(same, 10, "premise: the list never came to rest");
+    assert!(before < first - 1.0, "premise: the wheel scrolled nothing");
+    let tree = pass_of(&ctx, &mut app);
+    let link = app.strings.label("licences-full-text-link");
+    let (target, _) = node_of(&tree, Role::Link, &link).expect("no link");
+    accessibility_clicks(&ctx, &mut app, &[target]);
+    assert_eq!(app.screen, Screen::LicenceText);
+    pass_of(&ctx, &mut app);
+    press(&ctx, &mut app, "window-back");
+    assert_eq!(app.screen, Screen::Licences);
+    let after = top_of(&mut app);
+    assert!(
+        (after - before).abs() < 0.5,
+        "the offset moved: {before} to {after}"
+    );
+}
+
+/// Escape on the full text, nothing focused, goes back to 오픈소스
+/// 라이선스; the next Escape to Settings.
+#[test]
+fn escape_goes_back_from_the_full_text() {
+    for system in SYSTEMS {
+        let ctx = themed();
+        let mut app = app(system);
+        app.open_on(&ctx, StartScreen::LicenceText);
+        pass_of(&ctx, &mut app);
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Licences, "{system:?}");
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Settings, "{system:?}");
+    }
+}
+
+/// Opens the full text from 오픈소스 라이선스 `how`, then draws one pass of
+/// it.
+fn open_text(ctx: &egui::Context, app: &mut App, how: Open) {
+    let name = app.strings.label("licences-full-text-link");
+    match how {
+        Open::Keyboard => {
+            tab_until(ctx, app, &name);
+            frame(ctx, key(Key::Enter), |ui| app.both(ui));
+        }
+        Open::Assistive => {
+            let tree = pass_of(ctx, app);
+            let (target, _) = node_of(&tree, Role::Link, &name).expect("no link");
+            accessibility_clicks(ctx, app, &[target]);
+        }
+        Open::Pointer => {
+            // Past the guard's interval that the open of 오픈소스 라이선스
+            // by a click may have armed.
+            for _ in 0..40 {
+                pass_of(ctx, app);
+            }
+            press(ctx, app, "licences-full-text-link");
+        }
+    }
+    assert_eq!(app.screen, Screen::LicenceText, "{how:?}");
+    pass_of(ctx, app);
+}
+
+/// Whether the link to the full text has the focus, and a ring round it.
+fn text_link_focus_and_ring(tree: &Tree, app: &App) -> (bool, bool) {
+    let link = app.strings.label("licences-full-text-link");
+    let focused = focus_of(tree).as_ref() == Some(&link);
+    let ring =
+        node_of(tree, Role::Link, &link).is_some_and(|(_, node)| ring_round(tree, bounds(node)));
+    (focused, ring)
+}
+
+/// The focus-return table for the link: opened without the pointer and
+/// left without it, the link has the focus, with its ring, in view;
+/// opened by a click, or left by one, nothing is focused.
+#[test]
+fn back_from_the_full_text_focuses_the_link_only_after_a_keyboard_open_and_back() {
+    for open in [Open::Keyboard, Open::Assistive, Open::Pointer] {
+        for back in RETURNS {
+            let case = format!("{open:?} {back:?}");
+            let (ctx, mut app) = on_screen(Screen::Licences, System::Windows, Locale::En);
+            open_text(&ctx, &mut app, open);
+            return_by(&ctx, &mut app, back);
+            assert_eq!(app.screen, Screen::Licences, "{case}");
+            pass_of(&ctx, &mut app);
+            let tree = pass_of(&ctx, &mut app);
+            let kept = open != Open::Pointer && back != Return::PointerBack;
+            let expected = if kept { (true, true) } else { (false, false) };
+            assert_eq!(text_link_focus_and_ring(&tree, &app), expected, "{case}");
+            if kept {
+                let link = app.strings.label("licences-full-text-link");
+                assert!(in_view(bounds_of(&tree, Role::Link, &link)), "{case}");
+            } else {
+                assert_eq!(focus_of(&tree), None, "{case}");
+            }
+        }
+    }
+}
+
+/// Settings to 오픈소스 라이선스 by keyboard, to the full text by keyboard,
+/// then the bar's Back by keyboard twice: the link has the focus, then
+/// Settings' row.
+#[test]
+fn keyboard_open_text_back_back_returns_focus_to_the_link_then_to_settings_row() {
+    let (ctx, mut app) = on_settings_settled(System::Windows);
+    open_info(&ctx, &mut app, Screen::Licences, Open::Keyboard);
+    open_text(&ctx, &mut app, Open::Keyboard);
+    activate_back_by_keyboard(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Licences);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(text_link_focus_and_ring(&tree, &app), (true, true));
+    activate_back_by_keyboard(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    let row = app.strings.label(info_view::LICENCES_ID);
+    assert_eq!(focus_of(&tree), Some(row.clone()));
+    assert!(ring_round(&tree, bounds_of(&tree, Role::Link, &row)));
+}
+
+/// 오픈소스 라이선스 by keyboard, the full text by a click, then the bar's
+/// Back by keyboard twice: nothing is focused on 오픈소스 라이선스, and
+/// Settings' row is: each level keeps its own way of opening.
+#[test]
+fn pointer_open_text_keyboard_back_back_focuses_nothing_then_the_row() {
+    let (ctx, mut app) = on_settings_settled(System::Windows);
+    open_info(&ctx, &mut app, Screen::Licences, Open::Keyboard);
+    open_text(&ctx, &mut app, Open::Pointer);
+    activate_back_by_keyboard(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Licences);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(text_link_focus_and_ring(&tree, &app), (false, false));
+    activate_back_by_keyboard(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    let row = app.strings.label(info_view::LICENCES_ID);
+    assert_eq!(focus_of(&tree), Some(row));
+}
+
+/// 오픈소스 라이선스 by keyboard, the full text by keyboard, the tray's
+/// Help, the tray's Settings, 오픈소스 라이선스 by a click, Back by
+/// keyboard: no row is focused, since the tray's moves cleared both
+/// levels.
+#[test]
+fn help_from_the_full_text_clears_both_levels() {
+    let (ctx, mut app) = on_settings_settled(System::Windows);
+    let record = tray_on(&mut app);
+    open_info(&ctx, &mut app, Screen::Licences, Open::Keyboard);
+    open_text(&ctx, &mut app, Open::Keyboard);
+    record.borrow_mut().queued.push(TrayEvent::Help);
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Help);
+    assert_eq!(app.opened_by_keyboard, [false; 2], "help");
+    record.borrow_mut().queued.push(TrayEvent::Settings);
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    open_info(&ctx, &mut app, Screen::Licences, Open::Pointer);
+    activate_back_by_keyboard(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(focus_of(&tree), None);
+}
+
+/// 오픈소스 라이선스 by keyboard, the full text by keyboard, then the
+/// window hidden and shown again: hiding cleared both levels, so Back by
+/// keyboard twice focuses neither the link nor Settings' row.
+#[test]
+fn hiding_the_window_on_the_full_text_clears_both_levels() {
+    let (ctx, mut app) = on_settings_settled(System::Windows);
+    open_info(&ctx, &mut app, Screen::Licences, Open::Keyboard);
+    open_text(&ctx, &mut app, Open::Keyboard);
+    app.hide(&ctx);
+    assert_eq!(app.opened_by_keyboard, [false; 2], "hidden");
+    app.show_window(&ctx);
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::LicenceText);
+    activate_back_by_keyboard(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Licences);
+    pass_of(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(focus_of(&tree), None, "오픈소스 라이선스");
+    activate_back_by_keyboard(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(focus_of(&tree), None, "Settings");
+}
+
+/// With the region focused and scrolled to its end, Shift+Tab gives the
+/// link the focus and brings it into view with its ring.
+#[test]
+fn shift_tab_from_the_region_brings_the_link_into_view_with_its_ring() {
+    let height = tokens::WINDOW_HEIGHT;
+    let (ctx, mut app) = on_screen(Screen::Licences, System::Windows, Locale::En);
+    tab_to_region(&ctx, &mut app, height);
+    pass_tall(&ctx, &mut app, height, key(Key::End));
+    let link = app.strings.label("licences-full-text-link");
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(
+        !in_view(bounds_of(&tree, Role::Link, &link)),
+        "premise: the link is in view at the end"
+    );
+    pass_tall(&ctx, &mut app, height, shifted(Key::Tab));
+    pass_tall(&ctx, &mut app, height, Vec::new());
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert_eq!(text_link_focus_and_ring(&tree, &app), (true, true));
+    assert!(in_view(bounds_of(&tree, Role::Link, &link)));
+}
+
+/// An arrow on the focused link moves the focus as on Settings' rows, by
+/// the toolkit's own rule; it never leaves the window with nothing
+/// focused.
+#[test]
+fn an_arrow_on_the_link_never_loses_the_focus() {
+    for arrow in [
+        Key::ArrowDown,
+        Key::ArrowUp,
+        Key::ArrowLeft,
+        Key::ArrowRight,
+    ] {
+        let (ctx, mut app) = on_screen(Screen::Licences, System::Windows, Locale::En);
+        let link = app.strings.label("licences-full-text-link");
+        tab_until(&ctx, &mut app, &link);
+        frame(&ctx, key(arrow), |ui| app.both(ui));
+        let tree = pass_of(&ctx, &mut app);
+        let focus = tree.focus.filter(|node| node.role() != Role::Window);
+        assert!(focus.is_some(), "{arrow:?}: the focus is lost");
+        assert_eq!(app.screen, Screen::Licences, "{arrow:?}");
+    }
+}
+
+/// The second click of a double click on Settings' 오픈소스 라이선스 row,
+/// landing on the link of the screen it opened, does not open the full
+/// text: the pointer guard filters the link's action.
+#[test]
+fn a_double_click_on_the_licence_row_does_not_open_the_full_text() {
+    // At the window's real size Settings' row, at its end, lies below the
+    // link; a window shorter than the product allows lets Settings be
+    // scrolled until the row lies over the link, whose place does not
+    // depend on the window's height.
+    let mut clock = Clocked::new(300.0);
+    let (mut app, _) = guarded_rig(&mut clock);
+    let link = app.strings.label("licences-full-text-link");
+    app.set_screen(&clock.ctx, Screen::Licences);
+    clock.pass(&mut app, Vec::new());
+    let tree = clock.pass(&mut app, Vec::new());
+    let at = bounds_of(&tree, Role::Link, &link).center();
+    assert!(at.y < clock.height, "premise: the link is out of view");
+    app.set_screen(&clock.ctx, Screen::Settings);
+    row_under(&mut clock, &mut app, info_view::LICENCES_ID, at);
+    double_click_at(&mut clock, &mut app, at, Screen::Licences);
+    assert_eq!(
+        app.screen,
+        Screen::Licences,
+        "the second click opened the text"
+    );
+    let tree = clock.pass(&mut app, Vec::new());
+    assert!(
+        bounds_of(&tree, Role::Link, &link).contains(at),
+        "premise: the second click was not on the link"
+    );
+}
+
+/// The full text is taller than the window: Tab reaches its region; End
+/// shows its last block, Home its first line.
+#[test]
+fn the_full_text_reaches_its_last_line_by_keyboard_alone() {
+    let height = tokens::WINDOW_HEIGHT;
+    let (ctx, mut app) = on_screen(Screen::LicenceText, System::Windows, Locale::En);
+    // The licence's own first line; the bar's title is set in other case.
+    let first = "GNU GENERAL PUBLIC LICENSE";
+    // The file's last paragraph, read from a pass tall enough to paint it.
+    let last_block = painted_starting(
+        &pass_tall(&ctx, &mut app, 60_000.0, Vec::new()),
+        "The GNU General Public License does not permit",
+    );
+    assert!(last_block.ends_with("<https://www.gnu.org/licenses/why-not-lgpl.html>."));
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(
+        !painted_in_view(&tree, &last_block),
+        "premise broken: the end is in view before any key"
+    );
+    tab_to_region(&ctx, &mut app, height);
+    pass_tall(&ctx, &mut app, height, key(Key::End));
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(painted_in_view(&tree, &last_block), "End");
+    pass_tall(&ctx, &mut app, height, key(Key::Home));
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(shown_in(&tree, first, height), "Home");
+    assert_eq!(app.screen, Screen::LicenceText);
+}
+
+/// The painted text that starts with `start`; panics when none.
+fn painted_starting(tree: &Tree, start: &str) -> String {
+    let mut found = None;
+    each_shape(tree, &mut |shape| {
+        if let egui::Shape::Text(text) = shape
+            && text.galley.job.text.starts_with(start)
+        {
+            found = Some(text.galley.job.text.clone());
+        }
+    });
+    found.unwrap_or_else(|| panic!("nothing painted starts with {start}"))
+}
+
+/// No region stop where the area holds a Tab stop (만든이 on macOS and
+/// Windows, 버전 with its button) or fits its view (버전 without a key,
+/// 만든이 on Linux in a full window, 가림을 만든 이유 in a very tall one).
+/// The cases with tab stops are drawn in [`MAKER_SHORT`], shorter than the
+/// product allows, where their text would otherwise make a region.
+#[test]
+fn a_screen_with_tab_stops_inside_or_that_fits_has_no_region_stop() {
+    let short = MAKER_SHORT;
+    for system in LINKING {
+        let (ctx, mut app) = on_maker(system, Locale::Pseudo);
+        let tree = pass_tall(&ctx, &mut app, short, Vec::new());
+        assert!(regions(&tree).is_empty(), "{system:?}: 만든이");
+    }
+    let (ctx, mut app, _) = version_updating(System::Linux, Locale::Pseudo, UpdateState::Idle);
+    let tree = pass_tall(&ctx, &mut app, short, Vec::new());
+    assert!(regions(&tree).is_empty(), "버전 with its button");
+    let (ctx, mut app) = on_screen(Screen::Version, System::Linux, Locale::Pseudo);
+    let tree = pass_tall(&ctx, &mut app, short, Vec::new());
+    assert!(regions(&tree).is_empty(), "버전 without a key");
+    let (ctx, mut app) = on_maker(System::Linux, Locale::En);
+    let tree = pass_tall(&ctx, &mut app, tokens::WINDOW_HEIGHT, Vec::new());
+    assert!(regions(&tree).is_empty(), "만든이 that fits");
+    let (ctx, mut app) = on_screen(Screen::Story, System::Linux, Locale::En);
+    pass_tall(&ctx, &mut app, 4000.0, Vec::new());
+    let tree = pass_tall(&ctx, &mut app, 4000.0, Vec::new());
+    assert!(regions(&tree).is_empty(), "가림을 만든 이유 that fits");
+}
+
+/// The story's region is a scroll view named by the screen's title; with
+/// the region focused, Escape drops the focus first, and the next one goes
+/// back.
+#[test]
+fn the_story_region_is_named_by_the_title_and_escape_drops_its_focus_first() {
+    let height = tokens::WINDOW_HEIGHT;
+    let (ctx, mut app) = on_screen(Screen::Story, System::Macos, Locale::Pseudo);
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    let title = app.strings.label(settings_view::STORY_ID);
+    let found = regions(&tree);
+    let [region] = found[..] else {
+        panic!("not one region: {found:?}");
+    };
+    assert_eq!(region.label(), Some(title.as_str()));
+    tab_to_region(&ctx, &mut app, height);
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    let focused = tree.focus.as_ref().expect("no focus");
+    assert!(ring_round(&tree, bounds(focused)), "no ring on the region");
+    pass_tall(&ctx, &mut app, height, key(Key::Escape));
+    assert_eq!(app.screen, Screen::Story);
+    assert_eq!(ctx.memory(|memory| memory.focused()), None);
+    pass_tall(&ctx, &mut app, height, key(Key::Escape));
+    assert_eq!(app.screen, Screen::Settings);
+}
+
+/// With the story's region focused, no arrow moves the focus off it.
+#[test]
+fn no_arrow_moves_the_focus_off_the_story_region() {
+    let height = tokens::WINDOW_HEIGHT;
+    let (ctx, mut app) = on_screen(Screen::Story, System::Windows, Locale::Pseudo);
+    tab_to_region(&ctx, &mut app, height);
+    for arrow in [
+        Key::ArrowDown,
+        Key::ArrowUp,
+        Key::ArrowLeft,
+        Key::ArrowRight,
+    ] {
+        pass_tall(&ctx, &mut app, height, key(arrow));
+        let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+        let role = tree.focus.as_ref().map(Node::role);
+        assert_eq!(role, Some(Role::ScrollView), "{arrow:?}");
+    }
+}
+
+/// The story in the pseudo locale with its region focused by Tab; the
+/// first paragraph's text, to watch the scroll by.
+fn story_region_focused() -> (egui::Context, App, String) {
+    let (ctx, mut app) = on_screen(Screen::Story, System::Windows, Locale::Pseudo);
+    tab_to_region(&ctx, &mut app, tokens::WINDOW_HEIGHT);
+    let first = app.strings.label("about-readme-1");
+    (ctx, app, first)
+}
+
+/// The first paragraph's top after one pass with `events` and one after.
+fn top_after(ctx: &egui::Context, app: &mut App, first: &str, events: Vec<Event>) -> f32 {
+    let height = tokens::WINDOW_HEIGHT;
+    pass_tall(ctx, app, height, events);
+    let tree = pass_tall(ctx, app, height, Vec::new());
+    bounds(showing(&tree, first).expect("no paragraph")).top()
+}
+
+/// Shift and a key pressed together, then released.
+fn shifted(key: Key) -> Vec<Event> {
+    [true, false]
+        .into_iter()
+        .map(|pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        })
+        .collect()
+}
+
+/// With the region focused, Space scrolls a page down, Shift+Space a page
+/// back up, and Page Up after Page Down back to the top.
+#[test]
+fn space_shift_space_and_page_up_scroll_the_story_region() {
+    let (ctx, mut app, first) = story_region_focused();
+    let top = top_after(&ctx, &mut app, &first, Vec::new());
+    let down = top_after(&ctx, &mut app, &first, key(Key::Space));
+    assert!(down < top - 1.0, "Space: {top} to {down}");
+    let up = top_after(&ctx, &mut app, &first, shifted(Key::Space));
+    assert!((up - top).abs() < 0.5, "Shift+Space: {top} to {up}");
+    let paged = top_after(&ctx, &mut app, &first, key(Key::PageDown));
+    assert!(paged < top - 1.0, "Page Down: {top} to {paged}");
+    let back = top_after(&ctx, &mut app, &first, key(Key::PageUp));
+    assert!((back - top).abs() < 0.5, "Page Up: {top} to {back}");
+}
+
+/// Space on the focused region activates nothing: the screen stays, the
+/// focus stays on the region, and no address is asked for.
+#[test]
+fn space_on_the_focused_region_activates_nothing() {
+    let (ctx, mut app, first) = story_region_focused();
+    let asked = opener_on(&mut app);
+    top_after(&ctx, &mut app, &first, key(Key::Space));
+    let tree = pass_tall(&ctx, &mut app, tokens::WINDOW_HEIGHT, Vec::new());
+    assert_eq!(app.screen, Screen::Story);
+    assert_eq!(tree.focus.as_ref().map(Node::role), Some(Role::ScrollView));
+    assert_eq!(*asked.borrow(), Vec::<Address>::new());
+}
+
+/// The mouse wheel scrolls the story while its region has the focus, and
+/// the focus stays.
+#[test]
+fn the_wheel_scrolls_while_the_region_has_the_focus() {
+    let (ctx, mut app, first) = story_region_focused();
+    let top = top_after(&ctx, &mut app, &first, Vec::new());
+    let over = pos2(
+        tokens::size::WINDOW_WIDTH / 2.0,
+        tokens::WINDOW_HEIGHT / 2.0,
+    );
+    pass_tall(
+        &ctx,
+        &mut app,
+        tokens::WINDOW_HEIGHT,
+        wheel_at(over, -120.0),
+    );
+    let mut moved = top;
+    for _ in 0..10 {
+        moved = top_after(&ctx, &mut app, &first, Vec::new());
+    }
+    assert!(moved < top - 1.0, "the wheel: {top} to {moved}");
+    let tree = pass_tall(&ctx, &mut app, tokens::WINDOW_HEIGHT, Vec::new());
+    assert_eq!(tree.focus.as_ref().map(Node::role), Some(Role::ScrollView));
+}
+
+/// A click on the story's text takes no focus when the region has none,
+/// and does not drop the region's focus when it has it.
+#[test]
+fn a_click_on_the_storys_text_neither_takes_nor_drops_the_regions_focus() {
+    let height = tokens::WINDOW_HEIGHT;
+    let (ctx, mut app) = on_screen(Screen::Story, System::Windows, Locale::Pseudo);
+    let first = app.strings.label("about-readme-1");
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    let at = bounds(showing(&tree, &first).expect("no paragraph")).center();
+    let click_at = |ctx: &egui::Context, app: &mut App| {
+        for events in [
+            vec![Event::PointerMoved(at)],
+            vec![primary(at, true)],
+            vec![primary(at, false)],
+        ] {
+            pass_tall(ctx, app, height, events);
+        }
+        pass_tall(ctx, app, height, Vec::new())
+    };
+    let tree = click_at(&ctx, &mut app);
+    assert_eq!(focus_of(&tree), None, "the click took the focus");
+    tab_to_region(&ctx, &mut app, height);
+    let tree = click_at(&ctx, &mut app);
+    let role = tree.focus.as_ref().map(Node::role);
+    assert_eq!(role, Some(Role::ScrollView), "the click dropped the focus");
+}
+
+/// Back by Enter on the bar's Back from a screen opened by keyboard, and
+/// the refused Quit's dialog opening before Settings' first pass: the
+/// return is dropped, so nothing is focused once the dialog is gone.
+#[test]
+fn the_info_rows_return_is_dropped_under_a_dialog() {
+    let mut run = reading();
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    for _ in 0..3 {
+        pass_of(&run.ctx, &mut run.app);
+    }
+    open_info(&run.ctx, &mut run.app, Screen::Version, Open::Keyboard);
+    let back = run.app.strings.label("window-back");
+    tab_until(&run.ctx, &mut run.app, &back);
+    frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
+    assert_eq!(run.app.screen, Screen::Settings);
+    assert!(run.app.return_wish.is_some(), "premise: no return asked");
+    run.record.borrow_mut().queued.push(TrayEvent::Quit);
+    pass_of(&run.ctx, &mut run.app);
+    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(
+        run.app.return_wish.is_none(),
+        "the return outlived the dialog"
+    );
+    let row = settings_view::info_row(InfoRow::Version);
+    let focused = run.ctx.memory(|memory| memory.focused());
+    assert_ne!(
+        focused,
+        Some(row),
+        "the row took the focus under the dialog"
+    );
+    run.app.refusal = None;
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert_eq!(focus_of(&tree), None);
+}
+
+// 버전 read to its end by keyboard.
+
+/// A window short enough that 버전's update block does not fit under the
+/// bar: shorter than the product allows (mechanism tests only).
+const VERSION_SHORT: f32 = 260.0;
+
+/// A mechanism test, in a window shorter than the product allows: in the
+/// pseudo locale with a newer release shown, Tab to 지금 확인 keeps it in
+/// view (the block below it as far as the view holds), and Tab to the
+/// releases row brings that into view.
+#[test]
+fn in_a_window_too_short_for_the_block_the_button_stays_in_view_and_tab_reaches_the_releases_row() {
+    let height = VERSION_SHORT;
+    let (ctx, mut app, script) = version_updating(System::Macos, Locale::Pseudo, UpdateState::Idle);
+    script.finish(newer());
+    let releases = app.strings.label("about-update-releases");
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(
+        !shown_in(&tree, &releases, height),
+        "premise: the block fits"
+    );
+    let name = check_name(&app);
+    let mut reached = false;
+    for _ in 0..8 {
+        let tree = pass_tall(&ctx, &mut app, height, key(Key::Tab));
+        if focus_of(&tree).as_deref() == Some(name.as_str()) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab never reached {name}");
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert!(shown_in(&tree, &name, height), "the button left the view");
+    // The line under the button too, so a scroll to the button alone fails.
+    let (_, button) = node_of(&tree, Role::Button, &name).expect("no button");
+    let sentence = button.description().expect("no sentence");
+    assert!(
+        painted_in_view(&tree, sentence),
+        "the sentence is out of view"
+    );
+    pass_tall(&ctx, &mut app, height, key(Key::Tab));
+    let tree = pass_tall(&ctx, &mut app, height, Vec::new());
+    assert_eq!(focus_of(&tree), Some(releases.clone()));
+    assert!(shown_in(&tree, &releases, height), "the releases row");
+}
+
+/// The last painted text reading `text`: where it lies, and the clip it was
+/// painted under (for a line in a scroll area, the area's visible rect).
+fn painted_at(tree: &Tree, text: &str) -> Option<(Rect, Rect)> {
+    fn find(shape: &egui::Shape, text: &str) -> Option<Rect> {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().rev().find_map(|shape| find(shape, text)),
+            egui::Shape::Text(shape) if shape.galley.job.text == text => {
+                Some(shape.galley.rect.translate(shape.pos.to_vec2()))
+            }
+            _ => None,
+        }
+    }
+    tree.shapes
+        .iter()
+        .rev()
+        .find_map(|clipped| find(&clipped.shape, text).map(|rect| (rect, clipped.clip_rect)))
+}
+
+/// Whether `text` is painted wholly inside the clip it was painted under.
+fn painted_in_view(tree: &Tree, text: &str) -> bool {
+    painted_at(tree, text).is_some_and(|(rect, clip)| {
+        rect.top() >= clip.top() - 0.5 && rect.bottom() <= clip.bottom() + 0.5
+    })
+}
+
+/// The notes 버전 can show, each with what lies under the button.
+const NOTES: [UpdateNote; 3] = [
+    UpdateNote::Pressed,
+    UpdateNote::Automatic,
+    UpdateNote::NotByItself,
+];
+
+/// 버전 at the window's minimum inner size (`chrome::viewport`'s minimum:
+/// the window's one width by its first height), drawn by `paint_sub` on
+/// `system` in the pseudo locale with the bare-face warning strip shown and
+/// a newer release shown under `note`, after Tab has given 지금 확인 the
+/// focus; the tree of the pass after, the strip's bottom, and the texts
+/// painted on the block's lines (the row's label and the button's name
+/// first).
+fn version_at_the_minimum(system: System, note: UpdateNote) -> (Tree, f32, Vec<String>) {
+    let strings = Strings::for_system(Locale::Pseudo, system);
+    let shown = ResultShown {
+        look: UpdateLook::Newer {
+            version: newer_version(),
+            released: "2026-12-31".to_owned(),
+        },
+        presses: 1,
+        finished: 1,
+        live: false,
+        note,
+        install: InstallShown::Nothing,
+        install_presses: 0,
+        install_changes: 0,
+        install_live: false,
+        leaving_note: false,
+    };
+    let (tree, strip) = shown_at_the_minimum(system, &strings, &shown);
+    let name = strings.label("about-update-check");
+    let sentence = match note {
+        UpdateNote::Automatic => "about-update-sentence-automatic",
+        UpdateNote::Pressed | UpdateNote::NotByItself => "about-update-sentence",
+    };
+    let mut lines = vec![
+        strings.label(info_view::VERSION_ID),
+        name,
+        env!("CARGO_PKG_VERSION").to_owned(),
+        strings.label(sentence),
+        strings.update_newer(&newer_version(), "2026-12-31"),
+        strings.label("about-update-releases"),
+        info_view::RELEASES_SHOWN.to_owned(),
+    ];
+    if note == UpdateNote::NotByItself {
+        lines.push(strings.label("about-update-not-automatic"));
+    }
+    (tree, strip, lines)
+}
+
+/// 버전 showing `shown` at the window's minimum inner size, drawn by
+/// `paint_sub` on `system` in `strings` with the bare-face warning strip
+/// shown, after Tab has given 지금 확인 the focus; the tree of the pass
+/// after, and the strip's bottom.
+fn shown_at_the_minimum(system: System, strings: &Strings, shown: &ResultShown) -> (Tree, f32) {
+    let (_, facts) = bare_facts().into_iter().next().expect("a row");
+    let warning = strings.text(
+        window_view(&facts)
+            .bare_output_warning()
+            .expect("a warning"),
+    );
+    let start = english_start();
+    let user = UserSettings::default();
+    let mut paint = |ui: &mut Ui| {
+        paint_sub(
+            ui,
+            system,
+            (strings, &start),
+            Screen::Version,
+            &facts,
+            (&user, None, true, Covering::On),
+            Some(shown),
+        );
+    };
+    let ctx = themed();
+    let name = strings.label("about-update-check");
+    frame(&ctx, Vec::new(), &mut paint);
+    let mut reached = false;
+    for _ in 0..8 {
+        let tree = frame(&ctx, key(Key::Tab), &mut paint);
+        if focus_of(&tree).as_deref() == Some(name.as_str()) {
+            reached = true;
+            break;
+        }
+    }
+    let note = shown.note;
+    assert!(reached, "{system:?} {note:?}: Tab never reached {name}");
+    frame(&ctx, Vec::new(), &mut paint);
+    let tree = frame(&ctx, Vec::new(), &mut paint);
+    let strip = bounds(showing(&tree, &warning).expect("no warning")).bottom();
+    (tree, strip)
+}
+
+/// At the window's minimum size, in the pseudo locale, with the warning
+/// strip and a newer release shown, under every note: after Tab to 지금
+/// 확인 every line of the update block (the row, the sentence, the line
+/// "does not check by itself" where it is drawn, the result line, the
+/// releases row's name and address) is painted wholly inside the scroll
+/// area's visible rect, under the strip.
+#[test]
+fn at_the_minimum_window_size_the_whole_update_block_is_in_view_with_the_button() {
+    for system in SYSTEMS {
+        for note in NOTES {
+            let (tree, strip, lines) = version_at_the_minimum(system, note);
+            for text in &lines {
+                let (rect, clip) = painted_at(&tree, text)
+                    .unwrap_or_else(|| panic!("{system:?} {note:?}: {text} not painted"));
+                let case =
+                    format!("{system:?} {note:?} {text}: {rect:?} in {clip:?}, strip {strip}");
+                assert!(clip.top() >= strip - 0.5, "{case}");
+                assert!(rect.top() >= clip.top() - 0.5, "{case}");
+                assert!(rect.bottom() <= clip.bottom() + 0.5, "{case}");
+            }
+        }
+    }
+}
+
+/// 버전 is read to its last line by keyboard at its minimum size, the
+/// hardest case (a taller window, at the one width, holds more of the
+/// screen): Tab to 지금 확인 shows the whole block down to the releases
+/// row, the screen's last line.
+#[test]
+fn the_version_screen_reaches_its_last_line_by_keyboard_alone() {
+    for system in SYSTEMS {
+        let (tree, _, _) = version_at_the_minimum(system, UpdateNote::NotByItself);
+        let shown = painted_in_view(&tree, info_view::RELEASES_SHOWN);
+        assert!(shown, "{system:?}: the releases row is out of view");
+    }
+}
+
+// What 버전 shows of a newer version's install (ADR-0029): one status line,
+// 지금 설치, and the releases row. Nothing here makes a state: the tests set
+// it as the product's later slice will.
+
+/// Every install state the view draws, every reason and both retries,
+/// about the scripted newer version.
+fn install_states() -> Vec<InstallShown> {
+    let version = newer_version();
+    let reasons = [
+        InstallNotHere::NotThisMac,
+        InstallNotHere::NotInApplications,
+        InstallNotHere::CameraOff,
+        InstallNotHere::CannotChange,
+        InstallNotHere::NotThisCopy,
+    ];
+    let mut states: Vec<InstallShown> = reasons
+        .into_iter()
+        .map(|reason| InstallShown::NotHere(reason, version))
+        .collect();
+    states.extend([
+        InstallShown::Offered(version),
+        InstallShown::Downloading(version),
+        InstallShown::Ready(version),
+        InstallShown::ReadyHeld(version),
+        InstallShown::Installing(version),
+    ]);
+    for retry in [InstallRetry::Again, InstallRetry::ByHand] {
+        states.push(InstallShown::Failed(retry, version));
+        states.push(InstallShown::FetchFailed(retry, version));
+    }
+    states
+}
+
+/// The design's table for `state` under `note`: its line's message, 지금
+/// 설치 (`None`: not drawn; otherwise whether it is enabled while no check
+/// runs), and whether the releases row stands.
+fn install_table(state: InstallShown, note: UpdateNote) -> (&'static str, Option<bool>, bool) {
+    // Only the line splits by note, and only for the three rows where
+    // Garim installs or fetches again by itself; the button and the
+    // releases row are the same under every note.
+    let auto = note == UpdateNote::Automatic;
+    match state {
+        InstallShown::Ready(_) if auto => ("about-install-ready-automatic", Some(true), false),
+        InstallShown::Failed(InstallRetry::Again, _) if auto => {
+            ("about-install-failed-again-automatic", None, false)
+        }
+        InstallShown::FetchFailed(InstallRetry::Again, _) if auto => {
+            ("about-install-fetch-failed-again", Some(true), true)
+        }
+        InstallShown::Nothing => panic!("no line for nothing"),
+        InstallShown::NotHere(InstallNotHere::NotThisMac, _) => {
+            ("about-install-not-this-mac", None, true)
+        }
+        InstallShown::NotHere(InstallNotHere::NotInApplications, _) => {
+            ("about-install-not-applications", None, true)
+        }
+        InstallShown::NotHere(InstallNotHere::CameraOff, _) => {
+            ("about-install-camera-off", None, true)
+        }
+        InstallShown::NotHere(InstallNotHere::CannotChange, _) => {
+            ("about-install-cannot-change", None, true)
+        }
+        InstallShown::NotHere(InstallNotHere::NotThisCopy, _) => {
+            ("about-install-not-this-copy", None, true)
+        }
+        InstallShown::Offered(_) => ("about-install-offered", Some(true), true),
+        InstallShown::Downloading(_) => ("about-install-downloading", None, false),
+        InstallShown::Ready(_) => ("about-install-ready", Some(true), false),
+        InstallShown::ReadyHeld(_) => ("about-install-ready-held", Some(true), false),
+        InstallShown::Installing(_) => ("about-install-installing", Some(false), false),
+        InstallShown::Failed(InstallRetry::Again, _) => ("about-install-failed-again", None, false),
+        InstallShown::Failed(InstallRetry::ByHand, _) => {
+            ("about-install-failed-by-hand", None, true)
+        }
+        InstallShown::FetchFailed(InstallRetry::Again, _) => {
+            ("about-install-fetch-failed-press", Some(true), true)
+        }
+        InstallShown::FetchFailed(InstallRetry::ByHand, _) => {
+            ("about-install-fetch-failed-by-hand", None, true)
+        }
+    }
+}
+
+/// Whether a download or an install runs in `state`.
+fn busy_state(state: InstallShown) -> bool {
+    matches!(
+        state,
+        InstallShown::Downloading(_) | InstallShown::Installing(_)
+    )
+}
+
+/// The setting and the verdict that give `note` on macOS.
+fn set_note(app: &mut App, script: &ScriptedUpdates, note: UpdateNote) {
+    let (setting, verdict) = match note {
+        UpdateNote::Pressed => (AutoUpdate::Off, SelfVerdict::Pending),
+        UpdateNote::Automatic => (AutoUpdate::On, SelfVerdict::Pending),
+        UpdateNote::NotByItself => (AutoUpdate::On, SelfVerdict::Off(SelfOff::NoTeamEntry)),
+    };
+    app.saved.user.auto_update = setting;
+    script.set_verdict(verdict);
+}
+
+/// An app on macOS in `locale`, over a scripted check in `look`, with
+/// `note` and the install's `state` set before 버전 is entered; after the
+/// visit's first drawn pass.
+fn version_under(
+    locale: Locale,
+    look: UpdateState,
+    state: InstallShown,
+    note: UpdateNote,
+) -> (egui::Context, App, ScriptedUpdates) {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.strings = Strings::for_system(locale, System::Macos);
+    let script = ScriptedUpdates::new(look);
+    set_note(&mut app, &script, note);
+    app.updates = script.seam();
+    (app.updates.set_wake)(Arc::from(waker(&ctx)));
+    app.set_install_shown(state);
+    app.set_screen(&ctx, Screen::Version);
+    pass_of(&ctx, &mut app);
+    (ctx, app, script)
+}
+
+/// The line `state` shows under `note`, in `app`'s language.
+fn install_text(app: &App, state: InstallShown, note: UpdateNote) -> String {
+    let (id, _, _) = install_table(state, note);
+    app.strings.install_line(id, &newer_version())
+}
+
+/// The one Label node showing `text` in `tree`: its id and live setting.
+fn one_line(tree: &Tree, text: &str) -> (NodeId, Option<Live>) {
+    let [(id, node)] = lines_showing(tree, text)[..] else {
+        panic!("{text}: not one line");
+    };
+    (id, node.live())
+}
+
+/// The name of 지금 설치.
+fn install_name(app: &App) -> String {
+    app.strings.label("about-install-now")
+}
+
+/// 지금 설치's node in `tree`, if drawn.
+fn install_button<'a>(tree: &'a Tree, app: &App) -> Option<&'a Node> {
+    node_of(tree, Role::Button, &install_name(app)).map(|(_, node)| node)
+}
+
+/// Scrolls 지금 설치 into the window and clicks it.
+fn click_install(ctx: &egui::Context, app: &mut App) {
+    let name = install_name(app);
+    wheel_until_node_inside(ctx, app, Role::Button, &name);
+    let tree = pass_of(ctx, app);
+    let at = bounds_of(&tree, Role::Button, &name).center();
+    click(ctx, at, |ui| app.both(ui));
+}
+
+/// The names of the nodes that carry a polite live property.
+fn polite(tree: &Tree) -> Vec<String> {
+    tree.nodes
+        .iter()
+        .filter(|node| node.live() == Some(Live::Polite))
+        .filter_map(|node| node.label().or(node.value()).map(str::to_owned))
+        .collect()
+}
+
+/// The names of the nodes that carry any live property, sorted.
+fn with_live(tree: &Tree) -> Vec<String> {
+    let mut names: Vec<String> = tree
+        .nodes
+        .iter()
+        .filter(|node| node.live().is_some())
+        .filter_map(|node| node.label().or(node.value()).map(str::to_owned))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Asserts that the bar's title and `line` are the only nodes of `tree`
+/// with a live property: one line, and no live ancestor of it.
+fn only_title_and(tree: &Tree, app: &App, line: &str) {
+    let mut expected = vec![app.strings.label(info_view::VERSION_ID), line.to_owned()];
+    expected.sort();
+    assert_eq!(with_live(tree), expected, "{line}");
+}
+
+/// Every state, under every note and in both languages: its one line (the
+/// message and its version), 지금 설치 drawn and enabled as the design's
+/// table says, the releases row, and 지금 확인 disabled only while a
+/// download or an install runs. No result line of the check stands beside
+/// it.
+#[test]
+fn each_install_state_draws_its_line_button_and_rows() {
+    for locale in [Locale::En, Locale::Ko] {
+        for note in NOTES {
+            for state in install_states() {
+                let case = format!("{locale:?} {note:?} {state:?}");
+                let (ctx, mut app, _) = version_under(locale, newer(), state, note);
+                let tree = pass_of(&ctx, &mut app);
+                let (_, install, releases) = install_table(state, note);
+                one_line(&tree, &install_text(&app, state, note));
+                for text in every_result_text(&app) {
+                    assert!(lines_showing(&tree, &text).is_empty(), "{case}: {text}");
+                }
+                let drawn = install_button(&tree, &app).map(|node| !node.is_disabled());
+                assert_eq!(drawn, install, "{case}");
+                let name = app.strings.label("about-update-releases");
+                assert_eq!(showing(&tree, &name).is_some(), releases, "{case}");
+                let (_, check) = check_button(&tree, &app);
+                assert_eq!(check.is_disabled(), busy_state(state), "{case}");
+            }
+        }
+    }
+}
+
+/// A download's or an install's line stays while a check runs.
+#[test]
+fn the_busy_lines_win_over_a_check() {
+    let version = newer_version();
+    let note = UpdateNote::Automatic;
+    for state in [
+        InstallShown::Downloading(version),
+        InstallShown::Installing(version),
+    ] {
+        let (ctx, mut app, _) = version_under(Locale::En, UpdateState::Checking, state, note);
+        let tree = pass_of(&ctx, &mut app);
+        one_line(&tree, &install_text(&app, state, note));
+        let checking = app.strings.label("about-update-checking");
+        assert!(lines_showing(&tree, &checking).is_empty(), "{state:?}");
+    }
+}
+
+/// Under every other state a running check shows the checking line alone,
+/// 지금 설치 (where drawn) disabled and the releases row as the state has
+/// it; once the check ends, whatever it found, the state's line is back.
+#[test]
+fn the_checking_line_wins_under_every_state_but_the_busy_two_and_the_state_returns() {
+    let note = UpdateNote::Pressed;
+    let answers = [
+        UpdateState::UpToDate,
+        newer(),
+        UpdateState::Failed(FailureKind::Connect),
+    ];
+    for state in install_states().into_iter().filter(|it| !busy_state(*it)) {
+        for answer in &answers {
+            let case = format!("{state:?} {answer:?}");
+            let (ctx, mut app, script) = version_under(Locale::En, newer(), state, note);
+            script.set(UpdateState::Checking);
+            let tree = pass_of(&ctx, &mut app);
+            let line = install_text(&app, state, note);
+            one_line(&tree, &app.strings.label("about-update-checking"));
+            assert!(lines_showing(&tree, &line).is_empty(), "{case}");
+            let (_, install, releases) = install_table(state, note);
+            let drawn = install_button(&tree, &app).map(|node| !node.is_disabled());
+            assert_eq!(drawn, install.map(|_| false), "{case}");
+            let name = app.strings.label("about-update-releases");
+            assert_eq!(showing(&tree, &name).is_some(), releases, "{case}");
+            script.finish(answer.clone());
+            let tree = pass_of(&ctx, &mut app);
+            one_line(&tree, &line);
+            for text in every_result_text(&app) {
+                assert!(lines_showing(&tree, &text).is_empty(), "{case}: {text}");
+            }
+        }
+    }
+}
+
+/// A state's line stands under every look but `Checking`, as the one line;
+/// under `Idle`, which shows no result, it has its node too.
+#[test]
+fn a_state_line_stands_under_every_other_look() {
+    let note = UpdateNote::Pressed;
+    let looks = [
+        UpdateState::Idle,
+        UpdateState::UpToDate,
+        newer(),
+        UpdateState::Failed(FailureKind::Tls),
+    ];
+    for state in install_states() {
+        for look in &looks {
+            let (ctx, mut app, _) = version_under(Locale::En, look.clone(), state, note);
+            let tree = pass_of(&ctx, &mut app);
+            let line = install_text(&app, state, note);
+            one_line(&tree, &line);
+            only_title_and(&tree, &app, &line);
+        }
+    }
+}
+
+/// 지금 확인 is disabled while a check runs and while a download or an
+/// install runs; enabled under every other state.
+#[test]
+fn check_now_is_disabled_only_while_checking_downloading_or_installing() {
+    let note = UpdateNote::Pressed;
+    for state in install_states() {
+        for look in [UpdateState::Idle, UpdateState::Checking, newer()] {
+            let checking = look == UpdateState::Checking;
+            let (ctx, mut app, _) = version_under(Locale::En, look.clone(), state, note);
+            let tree = pass_of(&ctx, &mut app);
+            let (_, check) = check_button(&tree, &app);
+            let disabled = checking || busy_state(state);
+            assert_eq!(check.is_disabled(), disabled, "{state:?} {look:?}");
+        }
+    }
+}
+
+/// Under a standing state a press of 지금 확인 asks once: with the switch
+/// off it is the only check there is.
+#[test]
+fn a_press_on_check_under_a_standing_state_asks_once() {
+    for state in install_states().into_iter().filter(|it| !busy_state(*it)) {
+        let (ctx, mut app, script) = version_under(Locale::En, newer(), state, UpdateNote::Pressed);
+        click_check(&ctx, &mut app);
+        shown_twice(&ctx, |ui| app.both(ui));
+        assert_eq!(script.triggers(), [Trigger::Press], "{state:?}");
+    }
+}
+
+/// 지금 설치 drawn disabled (offered or ready while a check runs, or while
+/// it installs) reports no press, by pointer or by keyboard, and keeps its
+/// place and its focus.
+#[test]
+fn install_now_is_disabled_and_reports_no_press_while_checking_or_installing() {
+    let version = newer_version();
+    let cases = [
+        (UpdateState::Checking, InstallShown::Offered(version)),
+        (UpdateState::Checking, InstallShown::Ready(version)),
+        (UpdateState::Checking, InstallShown::ReadyHeld(version)),
+        (newer(), InstallShown::Installing(version)),
+    ];
+    for (look, state) in cases {
+        let (ctx, mut app, script) =
+            version_under(Locale::En, look.clone(), state, UpdateNote::Pressed);
+        let node = install_button(&pass_of(&ctx, &mut app), &app).map(Node::is_disabled);
+        assert_eq!(node, Some(true), "{state:?}");
+        click_install(&ctx, &mut app);
+        let name = install_name(&app);
+        tab_to(&ctx, &mut app, &name);
+        frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(focus_of(&tree), Some(name), "{state:?}");
+        assert_eq!(app.install_presses, 0, "{state:?}");
+        assert_eq!(script.asks(), 0, "{state:?}");
+    }
+}
+
+/// A click on the enabled 지금 설치 counts one press, asks the update check
+/// nothing and leaves the state as it was: nothing is begun yet.
+#[test]
+fn install_now_counts_one_press_and_begins_nothing() {
+    let version = newer_version();
+    for state in [
+        InstallShown::Offered(version),
+        InstallShown::Ready(version),
+        InstallShown::ReadyHeld(version),
+    ] {
+        let (ctx, mut app, script) = version_under(Locale::En, newer(), state, UpdateNote::Pressed);
+        click_install(&ctx, &mut app);
+        shown_twice(&ctx, |ui| app.both(ui));
+        assert_eq!(app.install_presses, 1, "{state:?}");
+        assert_eq!(script.asks(), 0, "{state:?}");
+        assert_eq!(app.install_shown, state, "{state:?}");
+        assert_eq!(app.screen, Screen::Version, "{state:?}");
+    }
+}
+
+/// 지금 설치 is described by the status line as it is shown, which 지금
+/// 확인 is not: under `Ready` the ready line (지금 확인 keeps the
+/// sentence); under `Offered` while a check runs, the checking line.
+#[test]
+fn the_install_buttons_description_is_the_status_line_as_shown() {
+    let version = newer_version();
+    let note = UpdateNote::Pressed;
+    let ready = InstallShown::Ready(version);
+    let (ctx, mut app, _) = version_under(Locale::En, newer(), ready, note);
+    let tree = pass_of(&ctx, &mut app);
+    let line = install_text(&app, ready, note);
+    let install = install_button(&tree, &app).expect("지금 설치 drawn");
+    assert_eq!(install.description(), Some(line.as_str()));
+    let sentence = app.strings.label("about-update-sentence");
+    let (_, check) = check_button(&tree, &app);
+    assert_eq!(check.description(), Some(sentence.as_str()));
+    let offered = InstallShown::Offered(version);
+    let (ctx, mut app, _) = version_under(Locale::En, UpdateState::Checking, offered, note);
+    let tree = pass_of(&ctx, &mut app);
+    let checking = app.strings.label("about-update-checking");
+    let install = install_button(&tree, &app).expect("지금 설치 drawn");
+    assert_eq!(install.description(), Some(checking.as_str()));
+}
+
+/// The lines that say Garim installs or tries by itself are drawn under the
+/// automatic note only; the other two notes draw the pressed line.
+#[test]
+fn the_automatic_messages_are_shown_under_the_automatic_note_only() {
+    let version = newer_version();
+    let pairs = [
+        (
+            InstallShown::Ready(version),
+            "about-install-ready-automatic",
+            "about-install-ready",
+        ),
+        (
+            InstallShown::Failed(InstallRetry::Again, version),
+            "about-install-failed-again-automatic",
+            "about-install-failed-again",
+        ),
+        (
+            InstallShown::FetchFailed(InstallRetry::Again, version),
+            "about-install-fetch-failed-again",
+            "about-install-fetch-failed-press",
+        ),
+    ];
+    for (state, automatic, other) in pairs {
+        for note in NOTES {
+            let (ctx, mut app, _) = version_under(Locale::Ko, newer(), state, note);
+            let tree = pass_of(&ctx, &mut app);
+            let text = |id| app.strings.install_line(id, &version);
+            let (shown, hidden) = if note == UpdateNote::Automatic {
+                (automatic, other)
+            } else {
+                (other, automatic)
+            };
+            one_line(&tree, &text(shown));
+            assert!(lines_showing(&tree, &text(hidden)).is_empty(), "{note:?}");
+        }
+    }
+}
+
+/// The design's table, pure: every state under every note gives its
+/// line, its button (drawn, and enabled when no check runs) and its
+/// releases row, as `install_table` says.
+#[test]
+fn every_state_has_its_line_button_and_releases_row_under_each_note() {
+    for note in NOTES {
+        for state in install_states() {
+            let (id, button, releases) = install_table(state, note);
+            let shown = ResultShown {
+                look: UpdateLook::Idle,
+                presses: 0,
+                finished: 0,
+                live: false,
+                note,
+                install: state,
+                install_presses: 0,
+                install_changes: 0,
+                install_live: false,
+                leaving_note: false,
+            };
+            let case = format!("{note:?} {state:?}");
+            let line = info_view::install_line_id(state, note).map(|(id, _)| id);
+            assert_eq!(line, Some(id), "{case}");
+            assert_eq!(info_view::install_enabled(&shown), button, "{case}");
+            assert_eq!(info_view::releases_shown(&shown), releases, "{case}");
+        }
+    }
+}
+
+/// Each of the seventeen lines names its version once, directly after ": ",
+/// in English and Korean, so no particle follows the number.
+#[test]
+fn every_state_names_its_version_after_a_colon() {
+    let version = newer_version();
+    for locale in [Locale::En, Locale::Ko] {
+        let strings = Strings::for_system(locale, System::Macos);
+        for id in info_view::INSTALL_LINE_IDS {
+            let text = strings.install_line(id, &version);
+            assert_eq!(text.matches("0.2.0").count(), 1, "{locale:?} {id}: {text}");
+            let after = text.contains(": 0.2.0.") || text.ends_with(": 0.2.0");
+            assert!(after, "{locale:?} {id}: {text}");
+        }
+        for state in install_states() {
+            let (id, _, _) = install_table(state, UpdateNote::Pressed);
+            assert!(info_view::INSTALL_LINE_IDS.contains(&id), "{state:?}");
+        }
+    }
+}
+
+/// A change of state under one look removes the line's node and adds a
+/// polite one.
+#[test]
+fn a_state_change_under_one_look_is_a_new_node() {
+    let version = newer_version();
+    let note = UpdateNote::Pressed;
+    let first = InstallShown::Offered(version);
+    let (ctx, mut app, _) = version_under(Locale::En, newer(), first, note);
+    let mut ids = vec![one_line(&pass_of(&ctx, &mut app), &install_text(&app, first, note)).0];
+    for state in [
+        InstallShown::Downloading(version),
+        InstallShown::Ready(version),
+        InstallShown::Installing(version),
+    ] {
+        app.set_install_shown(state);
+        let tree = pass_of(&ctx, &mut app);
+        let line = install_text(&app, state, note);
+        let (id, live) = one_line(&tree, &line);
+        assert_eq!(live, Some(Live::Polite), "{state:?}");
+        only_title_and(&tree, &app, &line);
+        assert!(!ids.contains(&id), "{state:?}");
+        ids.push(id);
+    }
+}
+
+/// `Ready` again after `Installing` (a postponed install) is a new node,
+/// announced, though the visit began under `Ready`.
+#[test]
+fn a_return_to_ready_after_installing_is_announced() {
+    let version = newer_version();
+    let note = UpdateNote::Automatic;
+    let ready = InstallShown::Ready(version);
+    let (ctx, mut app, _) = version_under(Locale::En, newer(), ready, note);
+    let line = install_text(&app, ready, note);
+    let (first, live) = one_line(&pass_of(&ctx, &mut app), &line);
+    assert_eq!(live, Some(Live::Off));
+    app.set_install_shown(InstallShown::Installing(version));
+    pass_of(&ctx, &mut app);
+    app.set_install_shown(ready);
+    let (again, live) = one_line(&pass_of(&ctx, &mut app), &line);
+    assert_eq!(live, Some(Live::Polite));
+    assert_ne!(again, first);
+}
+
+/// A scheduled check under a state (no press in the visit) changes neither
+/// the state's node nor its live setting: under `Downloading` the line
+/// stays the same node throughout; under `Offered` the checking line comes
+/// live-off and the state's node returns as it was, live-off.
+#[test]
+fn a_scheduled_check_under_a_state_never_changes_the_state_nodes_id_or_live_setting() {
+    let version = newer_version();
+    let note = UpdateNote::Automatic;
+    for state in [
+        InstallShown::Downloading(version),
+        InstallShown::Offered(version),
+    ] {
+        let (ctx, mut app, script) = version_under(Locale::En, newer(), state, note);
+        let line = install_text(&app, state, note);
+        let first = one_line(&pass_of(&ctx, &mut app), &line);
+        assert_eq!(first.1, Some(Live::Off), "{state:?}");
+        script.set(UpdateState::Checking);
+        let tree = pass_of(&ctx, &mut app);
+        if busy_state(state) {
+            assert_eq!(one_line(&tree, &line), first, "{state:?}: checking");
+        } else {
+            let checking = app.strings.label("about-update-checking");
+            assert_eq!(one_line(&tree, &checking).1, Some(Live::Off), "{state:?}");
+        }
+        script.finish(newer());
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(one_line(&tree, &line), first, "{state:?}: after");
+        assert_eq!(script.asks(), 0, "{state:?}");
+    }
+}
+
+/// A press of 지금 확인 under a standing state: the checking line and then
+/// the state's line are new polite nodes, whether the check finds the same
+/// version or fails.
+#[test]
+fn a_pressed_check_under_a_standing_state_ends_on_a_new_live_node() {
+    let version = newer_version();
+    let note = UpdateNote::Pressed;
+    let state = InstallShown::Offered(version);
+    for answer in [newer(), UpdateState::Failed(FailureKind::Timeout)] {
+        let (ctx, mut app, script) = version_under(Locale::En, newer(), state, note);
+        let line = install_text(&app, state, note);
+        let (first, _) = one_line(&pass_of(&ctx, &mut app), &line);
+        click_check(&ctx, &mut app);
+        let tree = pass_of(&ctx, &mut app);
+        let checking = app.strings.label("about-update-checking");
+        assert_eq!(one_line(&tree, &checking).1, Some(Live::Polite));
+        only_title_and(&tree, &app, &checking);
+        script.finish(answer.clone());
+        let tree = pass_of(&ctx, &mut app);
+        let (id, live) = one_line(&tree, &line);
+        assert_eq!(live, Some(Live::Polite), "{answer:?}");
+        assert_ne!(id, first, "{answer:?}");
+        only_title_and(&tree, &app, &line);
+    }
+}
+
+/// A press of 지금 설치 that leaves the state as it was is answered: the
+/// same line, a new polite node.
+#[test]
+fn a_press_of_install_that_changes_nothing_announces_the_line_again() {
+    let state = InstallShown::ReadyHeld(newer_version());
+    let note = UpdateNote::Pressed;
+    let (ctx, mut app, _) = version_under(Locale::En, newer(), state, note);
+    let line = install_text(&app, state, note);
+    let (first, _) = one_line(&pass_of(&ctx, &mut app), &line);
+    click_install(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    let (id, live) = one_line(&tree, &line);
+    assert_eq!(live, Some(Live::Polite));
+    assert_ne!(id, first);
+}
+
+/// A state the visit returns to is part of the page: live-off, though it
+/// came during the earlier visit.
+#[test]
+fn leaving_and_returning_under_the_same_state_is_not_live() {
+    let version = newer_version();
+    let note = UpdateNote::Pressed;
+    let (ctx, mut app, _) =
+        version_under(Locale::En, newer(), InstallShown::Offered(version), note);
+    let state = InstallShown::Downloading(version);
+    app.set_install_shown(state);
+    let line = install_text(&app, state, note);
+    assert_eq!(
+        one_line(&pass_of(&ctx, &mut app), &line).1,
+        Some(Live::Polite)
+    );
+    app.go_back(&ctx, false);
+    pass_of(&ctx, &mut app);
+    app.set_screen(&ctx, Screen::Version);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(one_line(&tree, &line).1, Some(Live::Off));
+    assert_eq!(polite(&tree), [app.strings.label(info_view::VERSION_ID)]);
+}
+
+/// Hiding the window ends 버전's visit for the install's line as leaving
+/// the screen does: a state that came during the visit is, once the window
+/// is shown again on 버전, part of the page and live-off.
+#[test]
+fn hiding_the_window_ends_the_install_keys_visit() {
+    let version = newer_version();
+    let note = UpdateNote::Pressed;
+    let (ctx, mut app, _) =
+        version_under(Locale::En, newer(), InstallShown::Offered(version), note);
+    let state = InstallShown::Downloading(version);
+    app.set_install_shown(state);
+    let line = install_text(&app, state, note);
+    assert_eq!(
+        one_line(&pass_of(&ctx, &mut app), &line).1,
+        Some(Live::Polite)
+    );
+    app.hide(&ctx);
+    app.show_window(&ctx);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Version);
+    assert_eq!(one_line(&tree, &line).1, Some(Live::Off));
+}
+
+/// A visit that began with no state and an idle look: a newer version and
+/// its offer arriving in one pass are one node, polite.
+#[test]
+fn a_state_set_during_a_visit_that_began_with_none_is_live() {
+    let note = UpdateNote::Pressed;
+    let (ctx, mut app, script) =
+        version_under(Locale::En, UpdateState::Idle, InstallShown::Nothing, note);
+    let state = InstallShown::Offered(newer_version());
+    script.finish(newer());
+    app.set_install_shown(state);
+    let tree = pass_of(&ctx, &mut app);
+    let line = install_text(&app, state, note);
+    assert_eq!(one_line(&tree, &line).1, Some(Live::Polite));
+    only_title_and(&tree, &app, &line);
+}
+
+/// With no press of 지금 확인 in the visit, a scheduled check under a
+/// standing state is announced neither at its start nor at its end: entered
+/// while it runs, or begun during the visit. Its checking line is
+/// live-off.
+#[test]
+fn a_scheduled_check_under_a_standing_state_is_silent_at_both_ends() {
+    let state = InstallShown::Offered(newer_version());
+    let note = UpdateNote::Automatic;
+    let checking = |app: &App| app.strings.label("about-update-checking");
+    for entered_checking in [true, false] {
+        let look = if entered_checking {
+            UpdateState::Checking
+        } else {
+            newer()
+        };
+        let (ctx, mut app, script) = version_under(Locale::En, look, state, note);
+        let title = app.strings.label(info_view::VERSION_ID);
+        let mut trees = vec![pass_of(&ctx, &mut app)];
+        if !entered_checking {
+            script.set(UpdateState::Checking);
+            trees.push(pass_of(&ctx, &mut app));
+        }
+        let during = trees.last().expect("a pass");
+        assert_eq!(one_line(during, &checking(&app)).1, Some(Live::Off));
+        script.finish(newer());
+        trees.push(pass_of(&ctx, &mut app));
+        for tree in &trees {
+            assert_eq!(
+                polite(tree),
+                std::slice::from_ref(&title),
+                "{entered_checking}"
+            );
+        }
+    }
+}
+
+/// The stated limit: once 지금 확인 was pressed in the visit, a later
+/// scheduled check under a standing state is announced at both ends, as one
+/// with no state is.
+#[test]
+fn after_a_press_in_the_visit_a_later_scheduled_check_is_announced() {
+    let state = InstallShown::Offered(newer_version());
+    let note = UpdateNote::Automatic;
+    let (ctx, mut app, script) = version_under(Locale::En, newer(), state, note);
+    click_check(&ctx, &mut app);
+    script.finish(newer());
+    pass_of(&ctx, &mut app);
+    script.set(UpdateState::Checking);
+    let tree = pass_of(&ctx, &mut app);
+    let checking = app.strings.label("about-update-checking");
+    assert_eq!(one_line(&tree, &checking).1, Some(Live::Polite));
+    script.finish(newer());
+    let tree = pass_of(&ctx, &mut app);
+    let line = install_text(&app, state, note);
+    assert_eq!(one_line(&tree, &line).1, Some(Live::Polite));
+    assert_eq!(script.triggers(), [Trigger::Press]);
+}
+
+/// The keyboard's focus on 지금 설치 moves to 지금 확인 when the state no
+/// longer has the button, even while 지금 확인 is disabled.
+#[test]
+fn focus_on_install_moves_to_check_when_the_button_goes() {
+    let version = newer_version();
+    let note = UpdateNote::Pressed;
+    let (ctx, mut app, _) =
+        version_under(Locale::En, newer(), InstallShown::Offered(version), note);
+    let name = install_name(&app);
+    tab_to(&ctx, &mut app, &name);
+    app.set_install_shown(InstallShown::Downloading(version));
+    pass_of(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(install_button(&tree, &app).is_none());
+    assert_eq!(focus_of(&tree), Some(check_name(&app)));
+}
+
+/// Every state fits the window's width in English, Korean and the pseudo
+/// locale, under every note: no node reaches past the window's edge.
+#[test]
+fn every_install_state_fits_in_every_language() {
+    let width = tokens::size::WINDOW_WIDTH + 0.5;
+    for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+        for note in NOTES {
+            for state in install_states() {
+                let (ctx, mut app, _) = version_under(locale, newer(), state, note);
+                let tree = pass_of(&ctx, &mut app);
+                for node in &tree.nodes {
+                    let rect = bounds(node);
+                    let name = node.label();
+                    let case = format!("{locale:?} {note:?} {state:?} {name:?} {rect:?}");
+                    assert!(rect.right() <= width, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// At the window's minimum size, in the pseudo locale, with the warning
+/// strip, under every note and every state (a newer version found): after
+/// Tab to 지금 확인 every line of the update block (the row, the sentence,
+/// the line under it where drawn, the state's line, 지금 설치 where drawn,
+/// the releases row where it stands) is painted wholly inside the scroll
+/// area's visible rect, under the strip.
+#[test]
+fn at_the_minimum_window_size_every_install_state_is_in_view_with_the_button() {
+    for system in SYSTEMS {
+        let strings = Strings::for_system(Locale::Pseudo, system);
+        for note in NOTES {
+            for state in install_states() {
+                let shown = ResultShown {
+                    look: UpdateLook::Newer {
+                        version: newer_version(),
+                        released: "2026-12-31".to_owned(),
+                    },
+                    presses: 1,
+                    finished: 1,
+                    live: false,
+                    note,
+                    install: state,
+                    install_presses: 0,
+                    install_changes: 1,
+                    install_live: false,
+                    leaving_note: false,
+                };
+                let (tree, strip) = shown_at_the_minimum(system, &strings, &shown);
+                for text in install_block_lines(&strings, &shown) {
+                    let (rect, clip) = painted_at(&tree, &text).unwrap_or_else(|| {
+                        panic!("{system:?} {note:?} {state:?}: {text} not painted")
+                    });
+                    let case = format!(
+                        "{system:?} {note:?} {state:?} {text}: {rect:?} in {clip:?}, strip {strip}"
+                    );
+                    assert!(clip.top() >= strip - 0.5, "{case}");
+                    assert!(rect.top() >= clip.top() - 0.5, "{case}");
+                    assert!(rect.bottom() <= clip.bottom() + 0.5, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// The texts painted on the update block's lines for `shown`, which holds
+/// an install state.
+fn install_block_lines(strings: &Strings, shown: &ResultShown) -> Vec<String> {
+    let sentence = match shown.note {
+        UpdateNote::Automatic => "about-update-sentence-automatic",
+        UpdateNote::Pressed | UpdateNote::NotByItself => "about-update-sentence",
+    };
+    let (id, install, releases) = install_table(shown.install, shown.note);
+    let mut lines = vec![
+        strings.label(info_view::VERSION_ID),
+        strings.label("about-update-check"),
+        env!("CARGO_PKG_VERSION").to_owned(),
+        strings.label(sentence),
+        strings.install_line(id, &newer_version()),
+    ];
+    if shown.note == UpdateNote::NotByItself {
+        lines.push(strings.label("about-update-not-automatic"));
+    }
+    if install.is_some() {
+        lines.push(strings.label("about-install-now"));
+    }
+    if releases {
+        lines.push(strings.label("about-update-releases"));
+        lines.push(info_view::RELEASES_SHOWN.to_owned());
+    }
+    lines
+}
+
+// The user's own picture: the panel, the read on its thread, the landing
+// under the one lock, 지우기, and the row's note. No test opens the real
+// panel or reads a user's file: the panel is a recorder, the reader a
+// script or the product's on temporary files.
+
+/// Each `done` the recorded panel was handed, to answer when a test says.
+type Panels = Rc<RefCell<Vec<PickDone>>>;
+
+/// Gives `app` a panel that records each ask and answers nothing by
+/// itself; what it records. The parent is always `None` in tests.
+fn panels_on(app: &mut App) -> Panels {
+    let panels = Panels::default();
+    let sink = Rc::clone(&panels);
+    app.pick_picture = Box::new(move |parent, _, _, done| {
+        assert!(parent.is_none());
+        sink.borrow_mut().push(done);
+    });
+    panels
+}
+
+/// Runs a thread's job on the calling thread, so a read's log lines are
+/// the test's own and its result is there at once.
+fn inline(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    job();
+    Ok(())
+}
+
+/// The reading threads [`joinable`] started, for [`join_readers`].
+static READERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Starts a job on a thread of its own that [`join_readers`] waits for.
+fn joinable(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    let handle = std::thread::Builder::new().spawn(job)?;
+    READERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(handle);
+    Ok(())
+}
+
+/// Waits for every thread [`joinable`] started; whether one panicked.
+fn join_readers() -> bool {
+    let handles = std::mem::take(&mut *READERS.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut panicked = false;
+    for handle in handles {
+        panicked |= handle.join().is_err();
+    }
+    panicked
+}
+
+/// An opaque square of side 2, and its picture: a picture that draws.
+fn own_square() -> own_cover::Square {
+    own_cover::Square::new(2, vec![255; 16]).expect("a square")
+}
+
+fn own_picture() -> artwork::OwnPicture {
+    artwork::OwnPicture::new(&own_square()).expect("a picture that draws")
+}
+
+/// The pick the slot holds, if any.
+fn held_pick(app: &App) -> Option<OwnPick> {
+    app.own.tile().map(|(pick, _, _)| pick)
+}
+
+/// A scripted reader: each call counts and returns what `answer` says
+/// for that call's number (1 for the first).
+fn own_reader(
+    app: &mut App,
+    answer: impl Fn(u64) -> Result<(), own_cover::Refused> + Send + Sync + 'static,
+) -> Arc<AtomicU64> {
+    let reads = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&reads);
+    app.read_own = Arc::new(move |_| {
+        let number = counted.fetch_add(1, Ordering::SeqCst) + 1;
+        answer(number).map(|()| (own_square(), own_picture()))
+    });
+    reads
+}
+
+/// A reader that, for a picked file named as one of `names`, waits for
+/// that name's gate (opened by the test in any order) and then returns a
+/// picture; any other file is a picture at once. Gated by name, not by
+/// the order of the calls, which the reading threads race for.
+fn gated(app: &mut App, names: &[&'static str]) -> Vec<std::sync::mpsc::Sender<()>> {
+    let (senders, receivers): (Vec<_>, Vec<_>) = names
+        .iter()
+        .map(|_| std::sync::mpsc::channel::<()>())
+        .unzip();
+    let names = names.to_vec();
+    let receivers = Mutex::new(receivers.into_iter().map(Some).collect::<Vec<_>>());
+    app.read_own = Arc::new(move |path| {
+        let name = path.file_name().and_then(|name| name.to_str());
+        let at = names.iter().position(|gated| Some(*gated) == name);
+        let gate = at.and_then(|at| receivers.lock().ok()?.get_mut(at)?.take());
+        if let Some(gate) = gate {
+            let _ = gate.recv_timeout(GUARD);
+        }
+        Ok((own_square(), own_picture()))
+    });
+    senders
+}
+
+/// An app under 이모지 saving into a scratch directory, with a recorded
+/// panel, threads run inline and a reader that returns a picture.
+struct OwnRig {
+    app: App,
+    ctx: egui::Context,
+    panels: Panels,
+    told: Rc<RefCell<Vec<pipeline::Settings>>>,
+    reads: Arc<AtomicU64>,
+    scratch: Scratch,
+}
+
+fn own_rig() -> OwnRig {
+    let scratch = Scratch::new("own");
+    let mut app = saving(styled(CoverStyle::Emoji), Some(scratch.file()));
+    app.spawn = inline;
+    let panels = panels_on(&mut app);
+    let reads = own_reader(&mut app, |_| Ok(()));
+    let told = told_settings(&mut app);
+    OwnRig {
+        app,
+        ctx: themed(),
+        panels,
+        told,
+        reads,
+        scratch,
+    }
+}
+
+impl OwnRig {
+    /// One drawn pass with `events`, then the panel asked at its end, as
+    /// eframe's `ui` does; its tree.
+    fn pass_with(&mut self, events: Vec<Event>) -> Tree {
+        let tree = frame(&self.ctx, events, |ui| self.app.both(ui));
+        self.app.ask_panel(None);
+        tree
+    }
+
+    /// Clicks the link named by the message `id`, then the pass's end.
+    fn click_link(&mut self, id: &str) {
+        press(&self.ctx, &mut self.app, id);
+        self.app.ask_panel(None);
+    }
+
+    /// The oldest open panel answers `path`, and the app takes what
+    /// arrived.
+    fn answer(&mut self, path: Option<std::path::PathBuf>) {
+        let done = self.panels.borrow_mut().remove(0);
+        done(path);
+        self.app.drain_own(Instant::now());
+    }
+
+    /// The add link pressed and its panel answered with `path`.
+    fn pick(&mut self, path: &str) {
+        self.app.panel_wanted = true;
+        self.app.ask_panel(None);
+        self.answer(Some(self.scratch.0.join(path)));
+    }
+
+    fn copy(&self) -> std::path::PathBuf {
+        self.scratch.0.join("own-cover.png")
+    }
+
+    fn note(&self) -> Option<OwnNote> {
+        self.app.own_note()
+    }
+}
+
+#[test]
+fn a_pick_request_asks_the_panel_once_at_the_end_of_the_pass() {
+    let mut rig = own_rig();
+    rig.pass_with(Vec::new());
+    press(&rig.ctx, &mut rig.app, "controls-own-add");
+    assert_eq!(rig.panels.borrow().len(), 0, "not inside the pass");
+    rig.app.ask_panel(None);
+    assert_eq!(rig.panels.borrow().len(), 1);
+    rig.app.ask_panel(None);
+    rig.pass_with(Vec::new());
+    assert_eq!(rig.panels.borrow().len(), 1, "once");
+}
+
+#[test]
+fn the_panel_is_given_the_filter_name_of_the_strings_shown_when_it_is_asked() {
+    let mut rig = own_rig();
+    let names = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&names);
+    rig.app.pick_picture = Box::new(move |_, filter, _, done| {
+        sink.borrow_mut().push(filter.to_owned());
+        done(None);
+    });
+    let ask = |rig: &mut OwnRig| {
+        rig.app.panel_wanted = true;
+        rig.app.ask_panel(None);
+        rig.app.drain_own(Instant::now());
+    };
+    ask(&mut rig);
+    rig.app.strings = Strings::for_system(Locale::Ko, System::Macos);
+    ask(&mut rig);
+    let korean = rig.app.strings.label(OWN_FILTER_ID);
+    let english = Strings::for_system(Locale::En, System::Macos).label(OWN_FILTER_ID);
+    assert_ne!(korean, english, "premise: the two names differ");
+    assert_eq!(*names.borrow(), [english, korean]);
+}
+
+#[test]
+fn a_second_press_while_the_panel_is_open_asks_nothing() {
+    let mut rig = own_rig();
+    rig.pass_with(Vec::new());
+    rig.click_link("controls-own-add");
+    rig.click_link("controls-own-add");
+    assert_eq!(rig.panels.borrow().len(), 1);
+    rig.answer(None);
+    rig.click_link("controls-own-add");
+    assert_eq!(
+        rig.panels.borrow().len(),
+        1,
+        "a closed panel may be asked again"
+    );
+}
+
+#[test]
+fn a_cancelled_panel_spawns_nothing_and_calls_no_reader() {
+    let mut rig = own_rig();
+    rig.app.spawn = |_| panic!("nothing is started for a cancel");
+    rig.app.panel_wanted = true;
+    rig.app.ask_panel(None);
+    rig.answer(None);
+    assert!(!rig.app.panel_open);
+    assert_eq!(rig.reads.load(Ordering::SeqCst), 0);
+    assert!(rig.told.borrow().is_empty());
+    assert!(!rig.copy().exists());
+    assert_eq!(held_pick(&rig.app), None);
+}
+
+#[test]
+fn a_good_pick_installs_then_stores_own_then_sends_settings() {
+    let mut rig = own_rig();
+    // Told from inside the send: the slot already holds the pick.
+    let slot = rig.app.own.clone();
+    let list = Rc::clone(&rig.told);
+    rig.app.told_settings = Some(Box::new(move |sent| {
+        let held = slot.current().map(|(pick, _)| pick);
+        assert!(held.is_some(), "sent before the install");
+        assert_eq!(
+            sent.render.emoji,
+            EmojiChoice::Own(held.unwrap_or(OwnPick::STORED))
+        );
+        list.borrow_mut().push(sent);
+    }));
+    rig.pick("picked.png");
+    assert!(held_pick(&rig.app).is_some());
+    assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Own(OwnPick::STORED));
+    assert_eq!(rig.told.borrow().len(), 1);
+    assert!(rig.copy().is_file());
+    assert_eq!(rig.note(), None);
+}
+
+#[test]
+fn a_second_pick_while_own_is_chosen_sends_settings_again() {
+    let mut rig = own_rig();
+    rig.pick("first.png");
+    let first = held_pick(&rig.app);
+    rig.pick("second.png");
+    let second = held_pick(&rig.app);
+    assert_ne!(first, second);
+    let told = rig.told.borrow();
+    assert_eq!(told.len(), 2);
+    let second = second.unwrap_or(OwnPick::STORED);
+    assert_eq!(told[1].render.emoji, EmojiChoice::Own(second));
+}
+
+#[test]
+fn pipeline_settings_carry_the_slots_pick() {
+    let mut rig = own_rig();
+    rig.app.saved.user.emoji = EmojiChoice::Own(OwnPick::STORED);
+    let pick = rig.app.own.install(own_picture());
+    assert_eq!(
+        rig.app.pipeline_settings().render.emoji,
+        EmojiChoice::Own(pick)
+    );
+}
+
+#[test]
+fn pipeline_settings_with_an_empty_slot_carry_the_stored_pick() {
+    let mut rig = own_rig();
+    rig.app.saved.user.emoji = EmojiChoice::Own(OwnPick::STORED);
+    assert_eq!(
+        rig.app.pipeline_settings().render.emoji,
+        EmojiChoice::Own(OwnPick::STORED)
+    );
+}
+
+/// Every refusal of the reader: nothing written, installed or chosen,
+/// the note set, and no line of the window's own beside the reader's.
+#[test]
+fn a_refusal_from_the_reader_is_warned_once() {
+    use own_cover::Refused;
+    let kinds = [
+        Refused::Unreadable,
+        Refused::TooLarge,
+        Refused::TooWide,
+        Refused::NotAPicture,
+        Refused::Empty,
+    ];
+    for kind in kinds {
+        let mut rig = own_rig();
+        own_reader(&mut rig.app, move |_| {
+            tracing::warn!(?kind, "the reader's own line");
+            Err(kind)
+        });
+        let ((), warnings) = crate::test_log::warnings_during(|| rig.pick("refused.png"));
+        assert_eq!(warnings.len(), 1, "{kind:?}: {warnings:?}");
+        assert!(!rig.copy().exists(), "{kind:?}");
+        assert_eq!(held_pick(&rig.app), None, "{kind:?}");
+        assert_eq!(rig.app.saved.user.emoji, UserSettings::default().emoji);
+        assert!(rig.told.borrow().is_empty(), "{kind:?}");
+        let refused = OwnNote::Refused(OwnFailure::Refused(kind));
+        assert_eq!(rig.note(), Some(refused), "{kind:?}");
+    }
+}
+
+#[test]
+fn a_refusal_of_the_windows_own_is_warned_once() {
+    // A directory picked: the product's reader refuses it unopened.
+    let mut rig = own_rig();
+    rig.app.read_own = Arc::new(own::read_own);
+    let ((), warnings) = crate::test_log::warnings_during(|| rig.pick(""));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("NotAPicture"), "{warnings:?}");
+    let refused = OwnNote::Refused(OwnFailure::Refused(own_cover::Refused::NotAPicture));
+    assert_eq!(rig.note(), Some(refused));
+    // A save that fails: a file stands where the settings' directory is.
+    let mut rig = own_rig();
+    let blocked = rig.scratch.0.join("a-file");
+    fs::write(&blocked, b"").expect("a file");
+    rig.app.saved.path = Some(blocked.join("settings.toml"));
+    let ((), warnings) = crate::test_log::warnings_during(|| rig.pick("picked.png"));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("could not be kept"), "{warnings:?}");
+    assert_eq!(rig.note(), Some(OwnNote::Refused(OwnFailure::NotKept)));
+    assert_eq!(held_pick(&rig.app), None);
+    assert!(rig.told.borrow().is_empty());
+}
+
+/// What `run` logs on this thread at every level, TRACE included, as
+/// `tracing_subscriber::fmt` lines without colour and without a time, so
+/// that no assertion on the text can depend on the clock. A subscriber of
+/// its own for this thread, since `test_log`'s shared one keeps INFO and
+/// above.
+fn traced(run: impl FnOnce()) -> String {
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+    impl io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            kept.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let lines = Lines::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, run);
+    let kept = lines.0.lock().unwrap_or_else(PoisonError::into_inner);
+    String::from_utf8_lossy(&kept).into_owned()
+}
+
+#[test]
+fn a_traced_line_carries_no_time() {
+    let text = traced(|| tracing::info!("a line"));
+    let line = text.lines().next().expect(&text);
+    assert_eq!(line.split_whitespace().next(), Some("INFO"), "{text}");
+}
+
+#[test]
+fn no_log_line_holds_the_picked_path() {
+    let mut rig = own_rig();
+    rig.app.read_own = Arc::new(own::read_own);
+    let pictures = rig.scratch.0.join("secret-holiday");
+    own_cover::save(&pictures, &own_square()).expect("a picture file");
+    fs::rename(
+        pictures.join("own-cover.png"),
+        pictures.join("secret-holiday.png"),
+    )
+    .expect("named");
+    let text = traced(|| {
+        tracing::trace!("the lowest level reaches the capture");
+        rig.pick("secret-holiday/secret-holiday.png");
+        rig.pick("secret-holiday/missing-holiday.png");
+        rig.pick("secret-holiday");
+    });
+    assert!(text.contains("lowest level"), "TRACE is captured: {text}");
+    assert!(held_pick(&rig.app).is_some(), "the good pick landed");
+    assert!(text.contains(" WARN "), "the refusals were logged: {text}");
+    assert!(!text.contains("holiday"), "{text}");
+    let scratch = rig.scratch.0.to_string_lossy().into_owned();
+    assert!(!text.contains(&scratch), "{text}");
+}
+
+#[test]
+fn with_no_settings_directory_a_pick_is_refused_and_nothing_installed() {
+    let mut rig = own_rig();
+    rig.app.saved.path = None;
+    rig.pick("picked.png");
+    assert_eq!(rig.note(), Some(OwnNote::Refused(OwnFailure::NotKept)));
+    assert_eq!(held_pick(&rig.app), None);
+    assert_eq!(rig.app.saved.user.emoji, UserSettings::default().emoji);
+}
+
+#[test]
+fn a_newer_pick_supersedes_an_older_one_still_reading() {
+    let mut rig = own_rig();
+    rig.app.spawn = joinable;
+    let gates = gated(&mut rig.app, &["older.png", "newer.png"]);
+    rig.pick("older.png");
+    rig.pick("newer.png");
+    // The older read ends first: it lands nothing, and sends nothing.
+    let _ = gates[0].send(());
+    let _ = gates[1].send(());
+    assert!(!join_readers());
+    rig.app.drain_own(Instant::now());
+    assert_eq!(rig.told.borrow().len(), 1, "one landing");
+    let held = held_pick(&rig.app);
+    assert!(held.is_some());
+    let sent = rig.told.borrow()[0].render.emoji;
+    assert_eq!(sent, EmojiChoice::Own(held.unwrap_or(OwnPick::STORED)));
+}
+
+#[test]
+fn a_newer_pick_that_lands_first_leaves_the_older_nothing() {
+    let mut rig = own_rig();
+    rig.app.spawn = joinable;
+    let gates = gated(&mut rig.app, &["older.png"]);
+    let woken = wakes_on(&mut rig.app);
+    rig.pick("older.png");
+    rig.pick("newer.png");
+    // Only the newer one's thread can end while the older one waits.
+    let newer_landed = until_landed(&mut rig, &woken);
+    assert_eq!(rig.told.borrow().len(), 1);
+    assert!(newer_landed.is_some());
+    let _ = gates[0].send(());
+    assert!(!join_readers());
+    rig.app.drain_own(Instant::now());
+    assert_eq!(
+        held_pick(&rig.app),
+        newer_landed,
+        "the older installed nothing"
+    );
+    assert_eq!(rig.told.borrow().len(), 1);
+}
+
+#[test]
+fn a_landed_pick_superseded_by_a_refused_newer_pick_is_still_sent() {
+    let mut rig = own_rig();
+    rig.app.saved.user.emoji = EmojiChoice::Own(OwnPick::STORED);
+    rig.app.spawn = joinable;
+    let (open, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    rig.app.read_own = Arc::new(move |path| {
+        if path.ends_with("b.png") {
+            return Err(own_cover::Refused::TooLarge);
+        }
+        let _ = gate.lock().map(|gate| gate.recv_timeout(GUARD));
+        Ok((own_square(), own_picture()))
+    });
+    rig.pick("a.png");
+    let _ = open.send(());
+    assert!(!join_readers());
+    // a.png has landed (saved and installed); its result waits untaken
+    // while b.png's answer arrives and supersedes it, then is refused.
+    rig.pick("b.png");
+    assert!(!join_readers());
+    rig.app.drain_own(Instant::now());
+    let held = held_pick(&rig.app);
+    assert!(held.is_some(), "a.png is held");
+    let last = rig.told.borrow().last().map(|sent| sent.render.emoji);
+    assert_eq!(last, held.map(EmojiChoice::Own), "the pipeline has a.png");
+}
+
+/// Gives `app` a wake that the test can wait on; set before the picks, so
+/// the reading threads carry it.
+fn wakes_on(app: &mut App) -> std::sync::mpsc::Receiver<()> {
+    let (wake, woken) = std::sync::mpsc::channel();
+    let wake = Mutex::new(wake);
+    app.pick_wake = Arc::new(move || {
+        let _ = wake.lock().map(|wake| wake.send(()));
+    });
+    woken
+}
+
+/// Takes the app's results on each wake until one landed and was taken;
+/// the pick held then. Each wait is bounded by [`GUARD`].
+fn until_landed(rig: &mut OwnRig, woken: &std::sync::mpsc::Receiver<()>) -> Option<OwnPick> {
+    rig.app.drain_own(Instant::now());
+    while rig.told.borrow().is_empty() && woken.recv_timeout(GUARD).is_ok() {
+        rig.app.drain_own(Instant::now());
+    }
+    held_pick(&rig.app)
+}
+
+#[test]
+fn a_reader_that_never_returns_does_not_stop_later_picks() {
+    let mut rig = own_rig();
+    rig.app.spawn = joinable;
+    let gates = gated(&mut rig.app, &["stalled.png"]);
+    let woken = wakes_on(&mut rig.app);
+    rig.pick("stalled.png");
+    rig.pick("later.png");
+    assert!(until_landed(&mut rig, &woken).is_some());
+    assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Own(OwnPick::STORED));
+    // Let the stalled thread go, so the test leaves nothing behind.
+    drop(gates);
+    assert!(!join_readers());
+}
+
+#[test]
+fn the_read_runs_only_through_the_spawn_seam() {
+    let mut rig = own_rig();
+    rig.app.spawn = |_| Err(io::Error::other("no thread"));
+    rig.pick("picked.png");
+    assert_eq!(rig.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(held_pick(&rig.app), None);
+}
+
+#[test]
+fn a_reading_thread_that_cannot_start_is_refused_as_unreadable() {
+    let mut rig = own_rig();
+    rig.app.spawn = |_| Err(io::Error::other("no thread"));
+    let ((), warnings) = crate::test_log::warnings_during(|| rig.pick("picked.png"));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let refused = OwnNote::Refused(OwnFailure::Refused(own_cover::Refused::Unreadable));
+    assert_eq!(rig.note(), Some(refused));
+}
+
+#[test]
+fn a_panic_in_the_reading_thread_is_unreadable_and_leaves_the_app_usable() {
+    let mut rig = own_rig();
+    rig.app.spawn = joinable;
+    own_reader(&mut rig.app, |number| {
+        assert_ne!(number, 1, "the first read fails");
+        Ok(())
+    });
+    rig.pick("first.png");
+    assert!(join_readers(), "the thread panicked");
+    rig.app.drain_own(Instant::now());
+    let refused = OwnNote::Refused(OwnFailure::Refused(own_cover::Refused::Unreadable));
+    assert_eq!(rig.note(), Some(refused));
+    rig.pick("second.png");
+    assert!(!join_readers());
+    rig.app.drain_own(Instant::now());
+    assert!(held_pick(&rig.app).is_some());
+    assert_eq!(rig.note(), None);
+}
+
+#[test]
+fn a_panel_waiter_that_cannot_start_clears_the_open_panel() {
+    let mut rig = own_rig();
+    // What `platform::pick_picture` does when its waiting thread cannot
+    // start: `done` answers "nothing chosen" at once.
+    rig.app.pick_picture = Box::new(|_, _, _, done| done(None));
+    rig.pass_with(Vec::new());
+    rig.click_link("controls-own-add");
+    rig.app.drain_own(Instant::now());
+    assert!(!rig.app.panel_open);
+    let panels = panels_on(&mut rig.app);
+    rig.click_link("controls-own-add");
+    assert_eq!(panels.borrow().len(), 1, "a press asks again");
+}
+
+#[test]
+fn a_remove_before_the_read_lands_wins_and_nothing_is_saved_or_installed() {
+    let mut rig = own_rig();
+    rig.app.spawn = joinable;
+    let gates = gated(&mut rig.app, &["picked.png"]);
+    rig.pick("picked.png");
+    rig.app.remove_own(&rig.ctx, false, Instant::now());
+    let _ = gates[0].send(());
+    assert!(!join_readers());
+    rig.app.drain_own(Instant::now());
+    assert_eq!(held_pick(&rig.app), None);
+    assert!(!rig.copy().exists());
+    assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Grinning);
+}
+
+#[test]
+fn a_remove_after_the_read_landed_leaves_no_file_and_an_empty_slot() {
+    let mut rig = own_rig();
+    rig.app.spawn = joinable;
+    rig.pick("picked.png");
+    assert!(!join_readers());
+    assert!(rig.copy().is_file(), "landed before the remove");
+    rig.app.remove_own(&rig.ctx, false, Instant::now());
+    rig.app.drain_own(Instant::now());
+    assert_eq!(held_pick(&rig.app), None);
+    assert!(!rig.copy().exists());
+    assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Grinning);
+}
+
+/// `app`'s choice of the bundled tile `emoji`, as the controls report it.
+fn choose_tile(app: &mut App, emoji: EmojiChoice) {
+    let next = UserSettings {
+        emoji,
+        ..app.saved.user
+    };
+    let output = ControlsOutput {
+        chosen: Some(next),
+        ..ControlsOutput::default()
+    };
+    app.apply_controls(output, Instant::now());
+}
+
+#[test]
+fn a_tile_chosen_before_the_read_lands_supersedes_it() {
+    let mut rig = own_rig();
+    rig.app.spawn = joinable;
+    let gates = gated(&mut rig.app, &["picked.png"]);
+    rig.pick("picked.png");
+    choose_tile(&mut rig.app, EmojiChoice::Joy);
+    let _ = gates[0].send(());
+    assert!(!join_readers());
+    rig.app.drain_own(Instant::now());
+    assert_eq!(held_pick(&rig.app), None);
+    assert!(!rig.copy().exists());
+    assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Joy);
+}
+
+#[test]
+fn a_tile_chosen_after_it_landed_keeps_the_new_picture_unchosen() {
+    let mut rig = own_rig();
+    rig.app.spawn = joinable;
+    rig.pick("picked.png");
+    assert!(!join_readers());
+    choose_tile(&mut rig.app, EmojiChoice::Joy);
+    rig.app.drain_own(Instant::now());
+    assert!(held_pick(&rig.app).is_some());
+    assert!(rig.copy().is_file());
+    assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Joy);
+}
+
+#[test]
+fn a_style_change_during_a_read_does_not_drop_the_pick() {
+    let mut rig = own_rig();
+    rig.app.spawn = joinable;
+    let gates = gated(&mut rig.app, &["picked.png"]);
+    rig.pick("picked.png");
+    let next = styled(CoverStyle::Mosaic);
+    let output = ControlsOutput {
+        chosen: Some(next),
+        ..ControlsOutput::default()
+    };
+    rig.app.apply_controls(output, Instant::now());
+    let _ = gates[0].send(());
+    assert!(!join_readers());
+    rig.app.drain_own(Instant::now());
+    assert!(held_pick(&rig.app).is_some());
+    assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Own(OwnPick::STORED));
+    assert_eq!(rig.app.saved.user.style, CoverStyle::Mosaic);
+}
+
+#[test]
+fn remove_puts_the_first_emoji_deletes_the_copy_clears_the_slot_and_sends_settings() {
+    let mut rig = own_rig();
+    rig.pick("picked.png");
+    rig.pass_with(Vec::new());
+    rig.click_link("controls-own-remove-name");
+    assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Grinning);
+    assert!(!rig.copy().exists());
+    assert_eq!(held_pick(&rig.app), None);
+    let last = rig.told.borrow().last().map(|sent| sent.render.emoji);
+    assert_eq!(last, Some(EmojiChoice::Grinning));
+    assert_eq!(rig.note(), None);
+}
+
+#[test]
+fn remove_with_a_bundled_choice_keeps_the_choice() {
+    let mut rig = own_rig();
+    rig.pick("picked.png");
+    choose_tile(&mut rig.app, EmojiChoice::Joy);
+    let told = rig.told.borrow().len();
+    rig.app.remove_own(&rig.ctx, false, Instant::now());
+    assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Joy);
+    assert!(!rig.copy().exists());
+    assert_eq!(held_pick(&rig.app), None);
+    assert_eq!(rig.told.borrow().len(), told + 1, "the settings are sent");
+}
+
+#[test]
+fn a_failed_remove_is_warned_and_said() {
+    let mut rig = own_rig();
+    rig.pick("picked.png");
+    // A directory with something in it where the copy is: it cannot be
+    // removed as a file.
+    fs::remove_file(rig.copy()).expect("the copy goes");
+    fs::create_dir_all(rig.copy().join("inside")).expect("a directory");
+    let ((), warnings) = crate::test_log::warnings_during(|| {
+        rig.app.remove_own(&rig.ctx, false, Instant::now());
+    });
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("could not be removed"), "{warnings:?}");
+    assert_eq!(rig.note(), Some(OwnNote::NotRemoved));
+    assert_eq!(
+        held_pick(&rig.app),
+        None,
+        "the slot is cleared all the same"
+    );
+    assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Grinning);
+}
+
+#[test]
+fn nothing_is_asked_of_the_panel_under_the_quit_refusal() {
+    let mut rig = own_rig();
+    let add = rig.app.strings.label("controls-own-add");
+    tab_to(&rig.ctx, &mut rig.app, &add);
+    let text = rig.app.strings.quit_refused(None);
+    rig.app.refusal = Some(Refusal {
+        text,
+        focus_pending: true,
+    });
+    // Enter on the focused link in the pass that opens the dialog, a drawn
+    // pass alone (with no reader, `logic` would close the dialog first):
+    // egui blocks the underlay only from the next pass, and the dialog
+    // takes the focus only once it has been measured, so here the app's
+    // own state must refuse.
+    frame(&rig.ctx, key(Key::Enter), |ui| rig.app.on_ui(ui, now()));
+    rig.app.ask_panel(None);
+    assert!(rig.panels.borrow().is_empty());
+    assert!(!rig.app.panel_open);
+}
+
+#[test]
+fn focus_stays_on_the_add_link_through_a_pick() {
+    let mut rig = own_rig();
+    let add = rig.app.strings.label("controls-own-add");
+    tab_to(&rig.ctx, &mut rig.app, &add);
+    rig.pass_with(key(Key::Enter));
+    rig.answer(Some(rig.scratch.0.join("picked.png")));
+    let tree = rig.pass_with(Vec::new());
+    let change = rig.app.strings.label("controls-own-change-name");
+    let focused = tree.focus.as_ref().and_then(|node| node.label());
+    assert_eq!(focused, Some(change.as_str()));
+}
+
+#[test]
+fn remove_moves_focus_to_the_add_link() {
+    let mut rig = own_rig();
+    rig.pick("picked.png");
+    let remove = rig.app.strings.label("controls-own-remove-name");
+    tab_to(&rig.ctx, &mut rig.app, &remove);
+    rig.pass_with(key(Key::Enter));
+    let tree = rig.pass_with(Vec::new());
+    let add = rig.app.strings.label("controls-own-add");
+    let focused = tree.focus.as_ref().and_then(|node| node.label());
+    assert_eq!(focused, Some(add.as_str()));
+}
+
+#[test]
+fn a_pointer_remove_moves_no_focus() {
+    let mut rig = own_rig();
+    rig.pick("picked.png");
+    rig.pass_with(Vec::new());
+    rig.click_link("controls-own-remove-name");
+    assert_eq!(held_pick(&rig.app), None, "removed");
+    let tree = rig.pass_with(Vec::new());
+    let add = rig.app.strings.label("controls-own-add");
+    let focused = tree.focus.as_ref().and_then(|node| node.label());
+    assert_ne!(focused, Some(add.as_str()));
+}
+
+#[test]
+fn a_refusal_note_stands_until_the_next_act_on_the_row() {
+    let refused = Some(OwnNote::Refused(OwnFailure::Refused(
+        own_cover::Refused::TooLarge,
+    )));
+    let refuse = |rig: &mut OwnRig| {
+        own_reader(&mut rig.app, |_| Err(own_cover::Refused::TooLarge));
+        rig.pick("refused.png");
+        assert_eq!(rig.note(), refused);
+        own_reader(&mut rig.app, |_| Ok(()));
+    };
+    let mut rig = own_rig();
+    refuse(&mut rig);
+    rig.pass_with(Vec::new());
+    assert_eq!(rig.note(), refused, "a pass changes nothing");
+    rig.pick("picked.png");
+    assert_eq!(rig.note(), None, "a pick");
+    refuse(&mut rig);
+    rig.app.remove_own(&rig.ctx, false, Instant::now());
+    assert_eq!(rig.note(), None, "a remove");
+    refuse(&mut rig);
+    choose_tile(&mut rig.app, EmojiChoice::Cat);
+    assert_eq!(rig.note(), None, "a tile");
+    refuse(&mut rig);
+    let output = ControlsOutput {
+        chosen: Some(UserSettings {
+            style: CoverStyle::Mask,
+            ..rig.app.saved.user
+        }),
+        ..ControlsOutput::default()
+    };
+    rig.app.apply_controls(output, Instant::now());
+    assert_eq!(rig.app.own_answer, None, "a style");
+}
+
+#[test]
+fn with_no_artwork_the_window_has_an_empty_slot_of_its_own() {
+    let mut rig = own_rig();
+    assert_eq!(held_pick(&rig.app), None);
+    rig.pick("picked.png");
+    assert!(held_pick(&rig.app).is_some());
+}
+
+#[test]
+fn a_stored_own_with_no_copy_shows_missing() {
+    let mut rig = own_rig();
+    rig.app.saved.user.emoji = EmojiChoice::Own(OwnPick::STORED);
+    let mut shown = None;
+    frame(&rig.ctx, Vec::new(), |ui| {
+        shown = Some(rig.app.draw(ui, now()))
+    });
+    let facts = shown.map(|shown| shown.facts);
+    assert_eq!(
+        facts.and_then(|facts| facts.own_note),
+        Some(OwnNote::Missing)
+    );
+}
+
+// What 버전 shows of a found version's install (ADR-0029), computed from
+// the checks.
+
+thread_local! {
+    /// How many times this test's app started the place's read.
+    static PLACE_SPAWNS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many times the place's read was started since the last call.
+fn take_place_spawns() -> usize {
+    PLACE_SPAWNS.with(|spawns| spawns.replace(0))
+}
+
+/// Starts the place's read on the calling thread, counted.
+fn place_inline(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    PLACE_SPAWNS.with(|spawns| spawns.set(spawns.get() + 1));
+    job();
+    Ok(())
+}
+
+/// A place's read whose thread cannot be started, counted.
+fn place_no_thread(_job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    PLACE_SPAWNS.with(|spawns| spawns.set(spawns.get() + 1));
+    Err(io::Error::other("no thread"))
+}
+
+/// In Applications with the update directory on another volume: the one
+/// place that names a reason.
+fn other_volume() -> Place {
+    Place {
+        in_applications: true,
+        same_volume: Some(false),
+        writable: false,
+    }
+}
+
+/// A verified find of `text`, with a file for this Mac or with none.
+fn found(text: &str, file: bool) -> crate::updater::Found {
+    crate::updater::Found::scripted(Version::parse(text).expect("a version"), file)
+}
+
+fn cannot_change(text: &str) -> InstallShown {
+    InstallShown::NotHere(
+        InstallNotHere::CannotChange,
+        Version::parse(text).expect("a version"),
+    )
+}
+
+/// An app on macOS that follows the checks, as `run` sets it for the
+/// product, on `host`, over a scripted check whose verdict is `verdict`;
+/// its place read on the calling thread as `place`, and its spawns
+/// counted from zero.
+fn following(
+    host: Host,
+    verdict: SelfVerdict,
+    place: Option<Place>,
+) -> (egui::Context, App, ScriptedUpdates) {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.host = host;
+    app.install_follows = true;
+    app.place_spawn = place_inline;
+    app.read_place = Arc::new(move || place);
+    let script = ScriptedUpdates::new(UpdateState::Idle);
+    script.set_verdict(verdict);
+    app.take_updates(script.seam(), Arc::new(|| {}));
+    take_place_spawns();
+    (ctx, app, script)
+}
+
+/// `count` logic passes of a shown window.
+fn logic_shown(ctx: &egui::Context, app: &mut App, count: usize) {
+    for _ in 0..count {
+        logic(ctx, app, Some(true), false);
+    }
+}
+
+/// A wake that counts its calls, and the count.
+fn counting_wake() -> (Wake, Arc<AtomicU64>) {
+    let woken = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&woken);
+    let wake: Wake = Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    (wake, woken)
+}
+
+#[test]
+fn the_host_for_updates_follows_the_system_and_the_build() {
+    assert_eq!(app(System::Windows).host, Host::Other);
+    assert_eq!(app(System::Linux).host, Host::Other);
+    let mac = if platform::update_offered(System::Macos) {
+        Host::MacOffered
+    } else {
+        Host::MacNotOffered
+    };
+    assert_eq!(app(System::Macos).host, mac);
+}
+
+/// A state a development build plants is shown as given: the checks never
+/// replace it and no place is read for it. Following the checks, the same
+/// app names the reason.
+#[test]
+fn the_install_state_follows_the_checks_only_when_it_is_not_planted() {
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    app.install_follows = false;
+    let planted = InstallShown::Offered(newer_version());
+    app.set_install_shown(planted);
+    script.find(found("0.2.0", true));
+    logic_shown(&ctx, &mut app, 3);
+    assert_eq!(app.install_shown, planted);
+    assert_eq!(take_place_spawns(), 0);
+    app.install_follows = true;
+    logic_shown(&ctx, &mut app, 2);
+    assert_eq!(app.install_shown, cannot_change("0.2.0"));
+}
+
+#[test]
+fn the_place_is_read_once_the_check_at_start_passes_before_any_find() {
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, SelfVerdict::Pending, Some(other_volume()));
+    logic_shown(&ctx, &mut app, 3);
+    assert_eq!(
+        take_place_spawns(),
+        0,
+        "while the check at start is pending"
+    );
+    script.set_verdict(passed_verdict());
+    logic_shown(&ctx, &mut app, 1);
+    assert!(matches!(app.place, PlaceRead::Reading(_)));
+    logic_shown(&ctx, &mut app, 1);
+    assert!(matches!(app.place, PlaceRead::Read(place) if place == other_volume()));
+    logic_shown(&ctx, &mut app, 3);
+    assert_eq!(take_place_spawns(), 1);
+    assert_eq!(
+        app.install_shown,
+        InstallShown::Nothing,
+        "nothing found yet"
+    );
+    let others = [
+        (Host::MacNotOffered, passed_verdict()),
+        (Host::Other, passed_verdict()),
+        (Host::MacOffered, SelfVerdict::Off(SelfOff::Bundle(-67062))),
+    ];
+    for (host, verdict) in others {
+        let (ctx, mut app, _script) = following(host, verdict, Some(other_volume()));
+        logic_shown(&ctx, &mut app, 3);
+        assert_eq!(take_place_spawns(), 0, "{host:?}");
+    }
+}
+
+#[test]
+fn a_mac_that_is_not_offered_updates_names_not_this_mac_and_reads_no_place() {
+    let (ctx, mut app, script) = following(
+        Host::MacNotOffered,
+        SelfVerdict::Pending,
+        Some(other_volume()),
+    );
+    script.find(found("0.2.0", true));
+    logic_shown(&ctx, &mut app, 1);
+    assert_eq!(
+        app.install_shown,
+        InstallShown::NotHere(InstallNotHere::NotThisMac, newer_version())
+    );
+    script.set_verdict(passed_verdict());
+    logic_shown(&ctx, &mut app, 3);
+    assert_eq!(take_place_spawns(), 0);
+}
+
+/// With the place read before the find, one pass shows "newer" and its
+/// reason together, so the line changes once.
+#[test]
+fn a_found_version_with_the_place_already_read_names_its_reason_in_the_same_pass_as_newer() {
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    logic_shown(&ctx, &mut app, 2);
+    app.set_screen(&ctx, Screen::Version);
+    pass_of(&ctx, &mut app);
+    let changes = app.install_changes;
+    script.find(found("0.2.0", true));
+    let tree = pass_of(&ctx, &mut app);
+    // The drawn pass itself holds the reason's line: a state computed
+    // after the row was built would show it only on the next pass.
+    let line = install_text(&app, cannot_change("0.2.0"), app.update_note());
+    one_line(&tree, &line);
+    assert!(matches!(
+        app.update_look().map(|row| row.look),
+        Some(UpdateLook::Newer { .. })
+    ));
+    assert_eq!(app.install_shown, cannot_change("0.2.0"));
+    assert_eq!(app.install_changes, changes + 1);
+}
+
+#[test]
+fn the_place_arriving_wakes_the_window() {
+    let (ctx, mut app, _script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    let (wake, woken) = counting_wake();
+    app.pick_wake = wake;
+    app.place_spawn = joinable;
+    logic_shown(&ctx, &mut app, 1);
+    assert!(!join_readers(), "the reader does not panic");
+    assert_eq!(woken.load(Ordering::SeqCst), 1);
+    logic_shown(&ctx, &mut app, 1);
+    assert!(matches!(app.place, PlaceRead::Read(place) if place == other_volume()));
+}
+
+#[test]
+fn a_reader_that_panics_ends_unread_after_one_woken_pass() {
+    let (ctx, mut app, _script) = following(Host::MacOffered, passed_verdict(), None);
+    let (wake, woken) = counting_wake();
+    app.pick_wake = wake;
+    app.place_spawn = joinable;
+    app.read_place = Arc::new(|| panic!("the place's reader panics"));
+    logic_shown(&ctx, &mut app, 1);
+    assert!(join_readers(), "the reader panicked");
+    assert_eq!(woken.load(Ordering::SeqCst), 1);
+    logic_shown(&ctx, &mut app, 1);
+    assert!(matches!(app.place, PlaceRead::Unread));
+}
+
+/// At the wake the channel is already closed, for a reader that answers
+/// and for one that panics: the woken pass never waits on an open channel
+/// that nothing will fill.
+#[test]
+fn the_place_job_closes_the_channel_before_it_wakes() {
+    type Read = Arc<dyn Fn() -> Option<Place> + Send + Sync>;
+    let answers: Read = Arc::new(|| Some(other_volume()));
+    let panics: Read = Arc::new(|| panic!("the place's reader panics"));
+    for read in [answers, panics] {
+        let (sender, receiver) = mpsc::channel();
+        let receiver = Arc::new(Mutex::new(receiver));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (looked, kept) = (Arc::clone(&receiver), Arc::clone(&seen));
+        let wake: Wake = Arc::new(move || {
+            let receiver = looked.lock().expect("the receiver");
+            let last = loop {
+                if let Err(error) = receiver.try_recv() {
+                    break error;
+                }
+            };
+            kept.lock().expect("the list").push(last);
+        });
+        let job = std::thread::spawn(move || place_job(read, sender, wake));
+        let _ = job.join();
+        assert_eq!(
+            *seen.lock().expect("the list"),
+            [mpsc::TryRecvError::Disconnected]
+        );
+    }
+}
+
+/// A failed check, or one in flight, leaves what was found, so the reason
+/// stays under those looks.
+#[test]
+fn a_check_that_fails_or_runs_after_a_find_keeps_the_reason() {
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    script.find(found("0.2.0", true));
+    logic_shown(&ctx, &mut app, 2);
+    assert_eq!(app.install_shown, cannot_change("0.2.0"));
+    script.set(UpdateState::Checking);
+    logic_shown(&ctx, &mut app, 1);
+    assert_eq!(app.install_shown, cannot_change("0.2.0"), "checking");
+    script.finish(UpdateState::Failed(FailureKind::Timeout));
+    logic_shown(&ctx, &mut app, 1);
+    assert_eq!(app.install_shown, cannot_change("0.2.0"), "failed");
+}
+
+#[test]
+fn a_failed_spawn_never_names_a_place_reason() {
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    app.place_spawn = place_no_thread;
+    script.find(found("0.2.0", true));
+    logic_shown(&ctx, &mut app, 4);
+    assert_eq!(app.install_shown, InstallShown::Nothing);
+    assert!(matches!(app.place, PlaceRead::Unread));
+    assert_eq!(take_place_spawns(), 1, "not asked again");
+}
+
+#[test]
+fn a_reader_that_answers_nothing_never_names_a_place_reason() {
+    let (ctx, mut app, script) = following(Host::MacOffered, passed_verdict(), None);
+    script.find(found("0.2.0", true));
+    logic_shown(&ctx, &mut app, 4);
+    assert_eq!(app.install_shown, InstallShown::Nothing);
+    assert!(matches!(app.place, PlaceRead::Unread));
+    assert_eq!(take_place_spawns(), 1, "not asked again");
+}
+
+#[test]
+fn the_install_state_changes_while_hidden() {
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    for _ in 0..2 {
+        logic(&ctx, &mut app, Some(false), false);
+    }
+    script.find(found("0.2.0", true));
+    logic(&ctx, &mut app, Some(false), false);
+    assert_eq!(app.install_shown, cannot_change("0.2.0"));
+}
+
+#[test]
+fn up_to_date_clears_a_standing_reason() {
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    script.find(found("0.2.0", true));
+    logic_shown(&ctx, &mut app, 2);
+    assert_eq!(app.install_shown, cannot_change("0.2.0"));
+    script.up_to_date();
+    logic_shown(&ctx, &mut app, 1);
+    assert_eq!(app.install_shown, InstallShown::Nothing);
+}
+
+#[test]
+fn a_newer_find_replaces_the_version_of_a_standing_reason() {
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    script.find(found("0.2.0", true));
+    logic_shown(&ctx, &mut app, 2);
+    assert_eq!(app.install_shown, cannot_change("0.2.0"));
+    script.find(found("0.3.0", true));
+    logic_shown(&ctx, &mut app, 1);
+    assert_eq!(app.install_shown, cannot_change("0.3.0"));
+}
+
+/// The line says the kind as a fixed word, once per found version, and
+/// never the version.
+#[test]
+fn a_missing_file_is_logged_once_for_each_version() {
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    let text = traced(|| {
+        script.find(found("0.2.0", false));
+        logic_shown(&ctx, &mut app, 3);
+        script.find(found("0.3.0", false));
+        logic_shown(&ctx, &mut app, 3);
+    });
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("the newer version has no file this Mac can install"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    for line in lines {
+        assert!(line.contains("kind=\"none\""), "{line}");
+        assert!(!line.contains("0.2") && !line.contains("0.3"), "{line}");
+    }
+    assert_eq!(app.install_shown, InstallShown::Nothing);
+}
+
+/// How many lines of `text` say that a found version has no file.
+fn missing_file_lines(text: &str) -> usize {
+    text.lines()
+        .filter(|line| line.contains("the newer version has no file this Mac can install"))
+        .count()
+}
+
+/// "Once" is once per run of the same found version: a version found
+/// again after another one is logged again.
+#[test]
+fn a_missing_file_is_logged_again_when_another_version_came_between() {
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    let text = traced(|| {
+        for version in ["0.2.0", "0.3.0", "0.2.0"] {
+            script.find(found(version, false));
+            logic_shown(&ctx, &mut app, 2);
+        }
+    });
+    assert_eq!(missing_file_lines(&text), 3, "{text}");
+}
+
+#[test]
+fn a_missing_file_is_not_logged_where_updates_are_not_offered() {
+    for host in [Host::MacNotOffered, Host::Other] {
+        let (ctx, mut app, script) = following(host, passed_verdict(), Some(other_volume()));
+        let text = traced(|| {
+            script.find(found("0.2.0", false));
+            logic_shown(&ctx, &mut app, 3);
+        });
+        assert_eq!(missing_file_lines(&text), 0, "{host:?}: {text}");
+    }
+}
+
+// A press of 지금 설치 downloads the found version's file (ADR-0029), up to
+// "ready"; a restart and the exit stop it; 버전 reads the extension again
+// while it decides what is shown.
+
+thread_local! {
+    /// How many times this test's app started a download's thread.
+    static DOWNLOAD_SPAWNS: Cell<usize> = const { Cell::new(0) };
+    /// The download job a held spawn kept.
+    static HELD_DOWNLOAD: RefCell<Option<Box<dyn FnOnce() + Send>>> = RefCell::new(None);
+}
+
+fn take_download_spawns() -> usize {
+    DOWNLOAD_SPAWNS.with(|spawns| spawns.replace(0))
+}
+
+fn count_download_spawn() {
+    DOWNLOAD_SPAWNS.with(|spawns| spawns.set(spawns.get() + 1));
+}
+
+/// Runs the download's job on the calling thread, counted.
+fn download_inline(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    count_download_spawn();
+    job();
+    Ok(())
+}
+
+/// Keeps the download's job until [`run_held_download`], counted.
+fn download_held(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    count_download_spawn();
+    HELD_DOWNLOAD.with(|held| *held.borrow_mut() = Some(job));
+    Ok(())
+}
+
+fn run_held_download() {
+    let job = HELD_DOWNLOAD.with(|held| held.borrow_mut().take());
+    job.expect("a held download")();
+}
+
+/// A download's thread that cannot be started, counted.
+fn download_no_thread(_job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    count_download_spawn();
+    Err(io::Error::other("no thread"))
+}
+
+/// Runs the download's job on a thread [`join_readers`] waits for, counted.
+fn download_joinable(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    count_download_spawn();
+    joinable(job)
+}
+
+/// What the scripted server answers a download's request with.
+#[derive(Clone)]
+enum Answer {
+    /// A 200 with this body, its length declared.
+    Body(Vec<u8>),
+    /// The request fails before the headers.
+    Fail(FailureKind),
+}
+
+/// A request that answers with the rig's [`Answer`] and records the
+/// addresses asked.
+struct Served {
+    answer: Answer,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl crate::updater::GetBody for Served {
+    fn open(
+        &mut self,
+        uri: &crate::updater::BodyUri,
+        _remaining: Duration,
+    ) -> Result<crate::updater::Opened, FailureKind> {
+        self.asked.lock().expect("the list").push(uri.to_string());
+        match &self.answer {
+            Answer::Fail(kind) => Err(*kind),
+            Answer::Body(body) => Ok(crate::updater::Opened {
+                status: 200,
+                location: None,
+                length: Some(u64::try_from(body.len()).expect("a length")),
+                body: Box::new(io::Cursor::new(body.clone())),
+            }),
+        }
+    }
+}
+
+/// In Applications, on the bundle's volume, writable: every lasting
+/// condition holds.
+fn holds() -> Place {
+    Place {
+        in_applications: true,
+        same_volume: Some(true),
+        writable: true,
+    }
+}
+
+/// The body every signed rig file holds.
+const SERVED: &[u8] = b"garim!!";
+
+/// A find of `text` whose file is [`SERVED`], signed.
+fn signed_find(text: &str) -> crate::updater::Found {
+    crate::updater::Found::scripted_signed(Version::parse(text).expect("a version"), SERVED)
+}
+
+fn version_of(text: &str) -> Version {
+    Version::parse(text).expect("a version")
+}
+
+/// An app that follows the checks on a Mac offered updates, its check at
+/// start passed, its place holding, its sweep ended clean, the extension
+/// switched on (approved, listed, in place), and its download's seam
+/// scripted: a held spawn, the scratch's update directory, the rig's
+/// [`Answer`] (the signed body unless changed) and a clock that stands.
+struct DownloadRig {
+    ctx: egui::Context,
+    app: App,
+    script: ScriptedUpdates,
+    driver: FakeDriverSetup,
+    answer: Arc<Mutex<Answer>>,
+    asked: Arc<Mutex<Vec<String>>>,
+    dir: PathBuf,
+    _scratch: crate::instance::tests::Scratch,
+    start: Instant,
+}
+
+fn download_rig(name: &str) -> DownloadRig {
+    let (ctx, mut app, script) = following(Host::MacOffered, passed_verdict(), Some(holds()));
+    let driver = driver_on(&ctx, &mut app, DriverSetup::Approved, LISTED);
+    app.sweep = SweepHandle::ended(SweepState::Clean);
+    // The pressed path's rig: with the setting off a find starts nothing by
+    // itself, so the pressed download's and install's tests meet only what
+    // a press starts. A test of the unattended path turns it on.
+    app.saved.user.auto_update = AutoUpdate::Off;
+    let scratch = crate::instance::tests::Scratch::new(&format!("window-download-{name}"));
+    fs::create_dir_all(scratch.dir()).expect("the scratch");
+    let dir = scratch.dir().join("cache").join("update");
+    let answer = Arc::new(Mutex::new(Answer::Body(SERVED.to_vec())));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let start = Instant::now();
+    let (served, recorded, at) = (Arc::clone(&answer), Arc::clone(&asked), dir.clone());
+    app.download_seam = DownloadSeam {
+        spawn: download_held,
+        dir: Arc::new(move || Some(at.clone())),
+        get: Arc::new(move || -> Box<dyn crate::updater::GetBody> {
+            Box::new(Served {
+                answer: served.lock().expect("the answer").clone(),
+                asked: Arc::clone(&recorded),
+            })
+        }),
+        now: Arc::new(move || start),
+    };
+    take_download_spawns();
+    DownloadRig {
+        ctx,
+        app,
+        script,
+        driver,
+        answer,
+        asked,
+        dir,
+        _scratch: scratch,
+        start,
+    }
+}
+
+impl DownloadRig {
+    /// `count` logic passes of a shown window.
+    fn passes(&mut self, count: usize) {
+        logic_shown(&self.ctx, &mut self.app, count);
+    }
+
+    /// The rig with `found` found and the passes that show it.
+    fn found(&mut self, found: crate::updater::Found) {
+        self.script.find(found);
+        self.passes(2);
+    }
+
+    /// A logic pass at `ms` after the rig's start, the window's visibility
+    /// and focus as given.
+    fn logic_at(&mut self, ms: u64, visible: Option<bool>, focused: Option<bool>) {
+        let at = self.start + Duration::from_millis(ms);
+        let app = &mut self.app;
+        let _ = self
+            .ctx
+            .run_logic(&input_focused(visible, false, focused, Vec::new()), |ctx| {
+                app.on_logic(ctx, at)
+            });
+    }
+
+    fn switch_off(&self) {
+        self.driver.set_in_place(false);
+        self.driver.set(DriverSetup::AwaitingApproval, UNLISTED);
+    }
+
+    fn switch_on(&self) {
+        self.driver.set(DriverSetup::Approved, LISTED);
+        self.driver.set_in_place(true);
+    }
+}
+
+/// A running download of `found`'s file, put in place by the test: its
+/// verdict's sender and its stop.
+fn planted_download(
+    app: &mut App,
+    found: &crate::updater::Found,
+) -> (mpsc::Sender<Result<PathBuf, DownloadError>>, Stop) {
+    let file = crate::updater::update_file(found).expect("a file");
+    let (sender, verdict) = mpsc::channel();
+    let stop = Stop::new();
+    app.download = Download::Running {
+        file,
+        verdict,
+        stop: stop.clone(),
+    };
+    (sender, stop)
+}
+
+#[test]
+fn a_press_under_an_offer_starts_one_download_and_shows_downloading_in_that_pass() {
+    let mut rig = download_rig("press");
+    rig.found(signed_find("0.2.0"));
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+    rig.app.ask_install();
+    assert_eq!(take_download_spawns(), 1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Downloading(version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn a_second_press_in_the_same_pass_or_while_downloading_starts_nothing() {
+    let mut rig = download_rig("second-press");
+    rig.found(signed_find("0.2.0"));
+    rig.app.ask_install();
+    rig.app.ask_install();
+    rig.passes(2);
+    rig.app.ask_install();
+    assert_eq!(take_download_spawns(), 1);
+    assert_eq!(rig.app.install_presses, 3);
+}
+
+#[test]
+fn a_press_after_a_passing_failure_fetches_again() {
+    let mut rig = download_rig("again");
+    rig.app.download_seam.spawn = download_inline;
+    *rig.answer.lock().expect("the answer") = Answer::Fail(FailureKind::Timeout);
+    rig.found(signed_find("0.2.0"));
+    rig.app.ask_install();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::FetchFailed(InstallRetry::Again, version_of("0.2.0"))
+    );
+    *rig.answer.lock().expect("the answer") = Answer::Body(SERVED.to_vec());
+    rig.app.ask_install();
+    rig.passes(1);
+    assert_eq!(take_download_spawns(), 2);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn a_file_system_refusal_may_be_pressed_again() {
+    let mut rig = download_rig("no-dir");
+    rig.app.download_seam.spawn = download_inline;
+    rig.app.download_seam.dir = Arc::new(|| None);
+    rig.found(signed_find("0.2.0"));
+    rig.app.ask_install();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::FetchFailed(InstallRetry::Again, version_of("0.2.0"))
+    );
+    rig.app.ask_install();
+    assert_eq!(take_download_spawns(), 2);
+}
+
+/// A press on `Ready` is counted, fetches nothing again, and shows
+/// `Installing` while its fresh read is awaited.
+#[test]
+fn a_press_on_ready_is_counted_and_fetches_nothing_again() {
+    let mut rig = download_rig("ready-press");
+    rig.app.download_seam.spawn = download_inline;
+    rig.found(signed_find("0.2.0"));
+    rig.app.ask_install();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+    let presses = rig.app.install_presses;
+    rig.app.ask_install();
+    assert_eq!(rig.app.install_presses, presses + 1);
+    assert_eq!(take_download_spawns(), 1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Installing(version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn a_press_while_a_restart_is_launching_starts_nothing() {
+    let mut rig = download_rig("launching");
+    rig.found(signed_find("0.2.0"));
+    rig.app.attempt = Attempt::Launching;
+    rig.app.ask_install();
+    assert_eq!(take_download_spawns(), 0);
+    assert!(matches!(rig.app.download, Download::None));
+}
+
+#[test]
+fn a_press_on_a_scripted_install_state_starts_nothing() {
+    let mut rig = download_rig("planted");
+    rig.found(signed_find("0.2.0"));
+    rig.app.install_follows = false;
+    rig.app
+        .set_install_shown(InstallShown::Offered(version_of("0.2.0")));
+    rig.app.ask_install();
+    assert_eq!(take_download_spawns(), 0);
+    assert!(rig.asked.lock().expect("the list").is_empty());
+}
+
+#[test]
+fn a_finished_download_is_ready_and_wakes_a_hidden_window() {
+    let mut rig = download_rig("ready");
+    rig.app.download_seam.spawn = download_joinable;
+    rig.found(signed_find("0.2.0"));
+    // After the place's read, whose job wakes the same window.
+    let (wake, woken) = counting_wake();
+    rig.app.pick_wake = wake;
+    rig.app.ask_install();
+    assert!(!join_readers(), "the download does not panic");
+    assert_eq!(woken.load(Ordering::SeqCst), 1);
+    logic(&rig.ctx, &mut rig.app, Some(false), false);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+    let name = "Garim-0.2.0-macos-arm64.zip";
+    match &rig.app.download {
+        Download::Ready { path, .. } => assert_eq!(*path, rig.dir.join(name)),
+        _ => panic!("not ready"),
+    }
+    assert_eq!(fs::read(rig.dir.join(name)).expect("the file"), SERVED);
+}
+
+/// The release address of the found version and its signed name.
+#[test]
+fn the_window_asks_for_the_found_versions_signed_file() {
+    let mut rig = download_rig("address");
+    rig.app.download_seam.spawn = download_inline;
+    rig.found(signed_find("0.2.0"));
+    rig.app.ask_install();
+    assert_eq!(
+        *rig.asked.lock().expect("the list"),
+        ["https://github.com/ndotcom/garim/releases/download/v0.2.0/Garim-0.2.0-macos-arm64.zip"]
+    );
+}
+
+#[test]
+fn a_wrong_file_is_by_hand_and_that_file_is_never_fetched_again_in_this_run() {
+    let mut rig = download_rig("wrong");
+    rig.app.download_seam.spawn = download_inline;
+    // The scripted find signs seven zero-hash bytes: the served file's hash differs.
+    rig.found(found("0.2.0", true));
+    rig.app.ask_install();
+    rig.passes(1);
+    let by_hand = InstallShown::FetchFailed(InstallRetry::ByHand, version_of("0.2.0"));
+    assert_eq!(rig.app.install_shown, by_hand);
+    rig.app.ask_install();
+    rig.script.up_to_date();
+    rig.passes(1);
+    rig.found(found("0.2.0", true));
+    assert_eq!(rig.app.install_shown, by_hand);
+    rig.app.ask_install();
+    assert_eq!(take_download_spawns(), 1);
+}
+
+#[test]
+fn the_same_version_signed_with_another_hash_is_offered_afresh() {
+    let mut rig = download_rig("resigned");
+    rig.app.download_seam.spawn = download_inline;
+    rig.found(found("0.2.0", true));
+    rig.app.ask_install();
+    rig.passes(1);
+    rig.found(signed_find("0.2.0"));
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn a_failed_spawn_is_a_passing_failure() {
+    let mut rig = download_rig("no-thread");
+    rig.app.download_seam.spawn = download_no_thread;
+    rig.found(signed_find("0.2.0"));
+    rig.app.ask_install();
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::FetchFailed(InstallRetry::Again, version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn a_download_thread_that_ends_without_a_verdict_is_a_passing_failure() {
+    let mut rig = download_rig("panics");
+    rig.app.download_seam.spawn = download_joinable;
+    rig.app.download_seam.get = Arc::new(|| panic!("the client panics"));
+    rig.found(signed_find("0.2.0"));
+    rig.app.ask_install();
+    assert!(join_readers(), "the download panicked");
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::FetchFailed(InstallRetry::Again, version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn a_failure_is_logged_by_kind_without_a_path() {
+    let mut rig = download_rig("logged");
+    rig.app.download_seam.spawn = download_inline;
+    rig.found(found("0.2.0", true));
+    let text = traced(|| {
+        rig.app.ask_install();
+        rig.passes(1);
+    });
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("the update's download failed"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines[0].contains("Hash"), "{text}");
+    let dir = rig.dir.to_string_lossy();
+    assert!(!lines[0].contains(dir.as_ref()), "{text}");
+    assert!(!lines[0].contains("garim-instance-test"), "{text}");
+}
+
+#[test]
+fn the_restart_stops_the_download_before_it_releases_the_lock() {
+    let mut rig = restarting();
+    let (_sender, stop) = planted_download(&mut rig.app, &signed_find("0.2.0"));
+    let stopped_at_release = Rc::new(Cell::new(false));
+    let (seen, probe_stop) = (Rc::clone(&stopped_at_release), stop.clone());
+    *rig.script.on_release.borrow_mut() = Some(Box::new(move || {
+        seen.set(probe_stop.stopped());
+    }));
+    for ms in (0..12_000).step_by(500) {
+        rig.drawn(ms);
+    }
+    assert_eq!(rig.script.releases(), 1);
+    assert!(stopped_at_release.get());
+    assert!(rig.app.download_stopped);
+}
+
+#[test]
+fn the_exit_stops_the_download() {
+    let mut app = app(System::Macos);
+    let (_sender, stop) = planted_download(&mut app, &signed_find("0.2.0"));
+    eframe::App::on_exit(&mut app, None);
+    assert!(stop.stopped());
+}
+
+/// Whether, in `source` with every space removed, `on_exit` stops the
+/// download before it tells the keeper to quit and waits for it.
+fn exit_stops_before_the_quit(source: &str) -> bool {
+    let code: String = code_above_the_test_module(&source.replace("\r\n", "\n"))
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let Some(start) = code.find("fnon_exit(") else {
+        return false;
+    };
+    let body = &code[start..];
+    let stop = body.find("self.stop_download();");
+    let quit = body.find("quit_and_wait(");
+    stop.is_some() && quit.is_some() && stop < quit
+}
+
+/// The exit's stop comes before the keeper's quit and its wait, which can
+/// take the whole exit bound: in both line endings; a copy with the two
+/// swapped is refused.
+#[test]
+fn the_exit_stops_the_download_before_the_keeper_quits() {
+    let source = include_str!("../app.rs").replace("\r\n", "\n");
+    for text in [source.clone(), source.replace('\n', "\r\n")] {
+        assert!(exit_stops_before_the_quit(&text));
+    }
+    let planted = source
+        .replacen(
+            "        self.stop_download();\n        // Before the flushes",
+            "        // Before the flushes",
+            1,
+        )
+        .replacen(
+            "match self.keeper.quit_and_wait(self.exit_wait) {",
+            "match self.keeper.quit_and_wait(self.exit_wait) {\n            _ if { self.stop_download(); false } => {}",
+            1,
+        );
+    assert_ne!(planted, source);
+    assert!(!exit_stops_before_the_quit(&planted));
+}
+
+#[test]
+fn a_verdict_reported_before_the_stop_is_kept() {
+    let find = signed_find("0.2.0");
+    let mut app = app(System::Macos);
+    let (sender, _stop) = planted_download(&mut app, &find);
+    sender.send(Ok(PathBuf::from("ready.zip"))).expect("sent");
+    app.stop_download();
+    assert!(matches!(app.download, Download::Ready { .. }));
+    assert!(!app.download_stopped);
+    let (sender, _stop) = planted_download(&mut app, &find);
+    sender.send(Err(DownloadError::Hash)).expect("sent");
+    app.stop_download();
+    assert!(matches!(app.download, Download::None));
+    assert_eq!(app.refused.len(), 1);
+    assert!(!app.download_stopped);
+}
+
+#[test]
+fn a_stopped_download_is_neither_refused_nor_passing() {
+    let mut app = app(System::Macos);
+    let (_sender, stop) = planted_download(&mut app, &signed_find("0.2.0"));
+    app.stop_download();
+    assert!(stop.stopped());
+    assert!(matches!(app.download, Download::None));
+    assert!(app.download_stopped);
+    assert!(app.refused.is_empty());
+}
+
+#[test]
+fn a_verdict_reported_after_the_pre_stop_read_is_ignored() {
+    let mut rig = download_rig("late-verdict");
+    rig.found(signed_find("0.2.0"));
+    let (sender, _stop) = planted_download(&mut rig.app, &signed_find("0.2.0"));
+    rig.app.stop_download();
+    assert!(sender.send(Ok(PathBuf::from("late.zip"))).is_err());
+    rig.passes(2);
+    assert_eq!(rig.app.install_shown, InstallShown::Nothing);
+}
+
+#[test]
+fn a_restart_with_no_download_running_bars_nothing() {
+    let mut rig = download_rig("no-download");
+    rig.found(signed_find("0.2.0"));
+    rig.app.stop_download();
+    assert!(!rig.app.download_stopped);
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn after_a_stop_and_a_failed_restart_nothing_is_offered_in_that_run() {
+    let mut rig = download_rig("stop-then-fail");
+    rig.found(signed_find("0.2.0"));
+    rig.app.ask_install();
+    rig.app.stop_download();
+    rig.passes(2);
+    assert_eq!(rig.app.install_shown, InstallShown::Nothing);
+    rig.app.ask_install();
+    assert_eq!(take_download_spawns(), 1);
+}
+
+#[test]
+fn a_stopped_verdict_without_a_stop_is_a_passing_failure() {
+    let mut app = app(System::Macos);
+    let (sender, _stop) = planted_download(&mut app, &signed_find("0.2.0"));
+    sender.send(Err(DownloadError::Stopped)).expect("sent");
+    app.pass_download();
+    assert!(matches!(app.download, Download::FailedPassing { .. }));
+    assert!(!app.download_stopped);
+}
+
+#[test]
+fn a_download_thread_gone_without_a_verdict_at_the_stop_is_stopped() {
+    let mut app = app(System::Macos);
+    let (sender, _stop) = planted_download(&mut app, &signed_find("0.2.0"));
+    drop(sender);
+    app.stop_download();
+    assert!(matches!(app.download, Download::None));
+    assert!(app.download_stopped);
+}
+
+#[test]
+fn a_download_that_ends_while_the_extension_is_unknown_shows_nothing_until_it_is_known() {
+    let mut rig = download_rig("unknown-end");
+    rig.found(signed_find("0.2.0"));
+    rig.app.ask_install();
+    rig.driver.set(DriverSetup::Unknown, LISTED);
+    run_held_download();
+    rig.passes(1);
+    assert_eq!(rig.app.install_shown, InstallShown::Nothing);
+    rig.switch_on();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+}
+
+/// The switch-off is read in the pass that shows the state: the offer goes
+/// in that pass.
+#[test]
+fn the_shown_state_uses_this_passes_driver_facts() {
+    let mut rig = download_rig("same-pass");
+    rig.found(signed_find("0.2.0"));
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+    rig.switch_off();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::NotHere(InstallNotHere::CameraOff, version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn an_offer_or_a_ready_button_goes_once_the_user_switched_the_extension_off() {
+    let mut rig = download_rig("off");
+    rig.app.download_seam.spawn = download_inline;
+    rig.found(signed_find("0.2.0"));
+    rig.switch_off();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::NotHere(InstallNotHere::CameraOff, version_of("0.2.0"))
+    );
+    rig.switch_on();
+    rig.passes(1);
+    rig.app.ask_install();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+    rig.switch_off();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::NotHere(InstallNotHere::CameraOff, version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn a_camera_off_line_goes_once_the_user_switched_the_extension_on() {
+    let mut rig = download_rig("on");
+    rig.switch_off();
+    rig.found(signed_find("0.2.0"));
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::NotHere(InstallNotHere::CameraOff, version_of("0.2.0"))
+    );
+    rig.switch_on();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn a_failed_read_shows_nothing_until_the_next_read_answers() {
+    let mut rig = download_rig("failed-read");
+    rig.found(signed_find("0.2.0"));
+    rig.driver.set(DriverSetup::Unknown, LISTED);
+    rig.passes(1);
+    assert_eq!(rig.app.install_shown, InstallShown::Nothing);
+    rig.switch_on();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+}
+
+/// One failed read leaves the driver's state as it was (the driver's
+/// rule), so the offer stays; an unreadable state shows nothing; the next
+/// read that answers ends it.
+#[test]
+fn one_failed_read_keeps_the_last_known_value_and_the_next_answer_ends_an_unreadable_state() {
+    let mut rig = download_rig("unreadable");
+    rig.found(signed_find("0.2.0"));
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+    rig.driver
+        .set(DriverSetup::Failed(SetupFailure::StateUnreadable), UNLISTED);
+    rig.passes(1);
+    assert_eq!(rig.app.install_shown, InstallShown::Nothing);
+    rig.switch_on();
+    rig.passes(1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn the_version_screen_reads_the_extension_again_when_first_drawn_and_every_period_while_visible() {
+    for case in ["offer", "camera off", "ready"] {
+        let mut rig = download_rig("reread");
+        rig.app.download_seam.spawn = download_inline;
+        rig.found(signed_find("0.2.0"));
+        match case {
+            "camera off" => rig.switch_off(),
+            "ready" => {
+                rig.app.ask_install();
+                rig.passes(1);
+            }
+            _ => {}
+        }
+        rig.app.screen = Screen::Version;
+        let base = rig.driver.refreshes();
+        rig.logic_at(0, Some(true), Some(false));
+        assert_eq!(rig.driver.refreshes(), base + 1, "{case}: at once");
+        rig.logic_at(1_000, Some(true), Some(false));
+        assert_eq!(
+            rig.driver.refreshes(),
+            base + 1,
+            "{case}: within the period"
+        );
+        rig.logic_at(5_000, Some(true), Some(false));
+        assert_eq!(rig.driver.refreshes(), base + 2, "{case}: one period on");
+    }
+}
+
+#[test]
+fn the_version_screen_asks_for_no_read_while_hidden_or_while_a_lasting_reason_is_shown() {
+    let mut rig = download_rig("no-reread");
+    rig.found(signed_find("0.2.0"));
+    rig.app.screen = Screen::Version;
+    rig.app.hidden = true;
+    let base = rig.driver.refreshes();
+    rig.logic_at(0, Some(false), None);
+    rig.logic_at(6_000, Some(false), None);
+    assert_eq!(rig.driver.refreshes(), base, "hidden");
+    let (ctx, mut app, script) =
+        following(Host::MacOffered, passed_verdict(), Some(other_volume()));
+    let driver = driver_on(&ctx, &mut app, DriverSetup::Approved, LISTED);
+    app.sweep = SweepHandle::ended(SweepState::Clean);
+    script.find(signed_find("0.2.0"));
+    app.screen = Screen::Version;
+    logic_shown(&ctx, &mut app, 3);
+    assert_eq!(app.install_shown, cannot_change("0.2.0"));
+    assert_eq!(driver.refreshes(), 0, "a lasting reason");
+}
+
+#[test]
+fn a_window_hidden_to_the_tray_reads_nothing_and_a_minimised_one_reads_on() {
+    let mut rig = download_rig("minimised");
+    rig.found(signed_find("0.2.0"));
+    rig.app.screen = Screen::Version;
+    let base = rig.driver.refreshes();
+    rig.logic_at(0, Some(false), Some(false));
+    rig.logic_at(5_000, Some(false), Some(false));
+    assert_eq!(rig.driver.refreshes(), base + 2, "minimised");
+    rig.app.hidden = true;
+    rig.logic_at(10_000, Some(false), None);
+    rig.logic_at(15_000, Some(false), None);
+    assert_eq!(rig.driver.refreshes(), base + 2, "hidden to the tray");
+}
+
+/// The main screen's read under a held gate still waits one period before
+/// its first read.
+#[test]
+fn the_main_screens_reread_under_a_held_gate_is_unchanged() {
+    let mut rig = download_rig("held-gate");
+    rig.driver.set(DriverSetup::Unknown, UNLISTED);
+    rig.driver.set_may_open(false);
+    rig.app.screen = Screen::Main;
+    let base = rig.driver.refreshes();
+    rig.logic_at(0, Some(true), Some(true));
+    assert_eq!(rig.driver.refreshes(), base, "not at once");
+    rig.logic_at(5_000, Some(true), Some(true));
+    assert_eq!(rig.driver.refreshes(), base + 1, "one period on");
+}
+
+/// The window reaches the install only through the updater's re-exports:
+/// neither of its files names the library's module.
+#[test]
+fn the_window_reaches_the_install_only_through_the_re_exports() {
+    for source in [include_str!("../app.rs"), include_str!("install.rs")] {
+        let source = source.replace("\r\n", "\n");
+        let code = code_above_the_test_module(&source);
+        let module = concat!("updater::", "install");
+        assert!(!code.lines().any(|line| line.contains(module)));
+    }
+}
+
+/// Every file the update directory holds is removed by the library's own
+/// clean-up or by the sweep, never by the window.
+#[test]
+fn nothing_in_the_window_removes_a_file_of_the_update_directory() {
+    let window = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/window");
+    let mut stack = vec![window];
+    let mut read = 0;
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).expect("the window's files") {
+            let path = entry.expect("an entry").path();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if path.is_dir() {
+                if name != "tests" {
+                    stack.push(path);
+                }
+            } else if name.ends_with(".rs") && name != "tests.rs" {
+                let source = fs::read_to_string(&path)
+                    .expect("a file")
+                    .replace("\r\n", "\n");
+                let code = code_above_the_test_module(&source);
+                for removal in ["remove_file", "remove_dir", "remove_tree"] {
+                    assert!(!code.contains(removal), "{}: {removal}", path.display());
+                }
+                read += 1;
+            }
+        }
+    }
+    assert!(read > 10, "{read}");
+}
+
+// ---- the pressed install's parts ----
+
+use super::install::AppParts;
+use crate::platform::AtPath;
+use crate::updater::{Blocked, Install, InstallAsked, InstallParts, Job, Outcome, Zip};
+
+/// One logic pass in which `act` is given the app's install parts; the
+/// commands the pass sent.
+fn with_parts(
+    ctx: &egui::Context,
+    app: &mut App,
+    mut act: impl FnMut(&mut AppParts<'_>),
+) -> Vec<ViewportCommand> {
+    let output = ctx.run_logic(&input(Some(true), false, Vec::new()), |ctx| {
+        let mut parts = AppParts {
+            app: &mut *app,
+            ctx: Some(ctx),
+        };
+        act(&mut parts);
+    });
+    output
+        .viewport_commands
+        .get(&ViewportId::ROOT)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// An app for the install's parts: the main screen, the restart's and the
+/// update's seams inert.
+fn parts_app() -> (egui::Context, App) {
+    (themed(), app(System::Macos))
+}
+
+#[test]
+fn the_seal_seals_the_writers_blocks_reader_starts_and_asks_no_loop_and_the_unseal_undoes_it() {
+    let (ctx, mut app) = parts_app();
+    with_parts(&ctx, &mut app, |parts| parts.seal(true));
+    assert!(app.saved.sealed && app.guide.sealed);
+    assert!(app.installing.sealed);
+    assert!(app.blocks_reader_starts);
+    assert!(!app.wanted(Some(true)), "a sealed window asks for no loop");
+    with_parts(&ctx, &mut app, |parts| parts.seal(false));
+    assert!(!app.saved.sealed && !app.guide.sealed);
+    assert!(!app.installing.sealed);
+    assert!(!app.blocks_reader_starts);
+}
+
+/// `hide_window` hides a visible window and records whether it had the
+/// focus; `seal(false)` shows only a window the hand-over hid, taking the
+/// focus only when it had it (never `show_window`); a window the user had
+/// hidden stays hidden.
+#[test]
+fn seal_false_after_the_hand_over_shows_only_a_window_the_hand_over_hid_and_does_not_take_the_focus()
+ {
+    for (hidden, focused) in [
+        (false, Some(true)),
+        (false, Some(false)),
+        (false, None),
+        (true, Some(true)),
+    ] {
+        let (ctx, mut app) = parts_app();
+        app.hidden = hidden;
+        app.focused_now = focused;
+        with_parts(&ctx, &mut app, |parts| parts.seal(true));
+        let hid = with_parts(&ctx, &mut app, |parts| parts.hide_window());
+        assert!(app.hidden && app.installing.handed_over);
+        let hid_now = hid.contains(&ViewportCommand::Visible(false));
+        assert_eq!(hid_now, !hidden, "{hidden} {focused:?}");
+        let shown = with_parts(&ctx, &mut app, |parts| parts.seal(false));
+        assert!(!app.installing.handed_over);
+        assert_eq!(app.hidden, hidden, "{hidden} {focused:?}");
+        let visible = shown.contains(&ViewportCommand::Visible(true));
+        assert_eq!(visible, !hidden, "{hidden} {focused:?}");
+        let focus = shown.contains(&ViewportCommand::Focus);
+        assert_eq!(
+            focus,
+            !hidden && focused == Some(true),
+            "{hidden} {focused:?}"
+        );
+        assert!(!shown.contains(&ViewportCommand::Minimized(false)));
+    }
+}
+
+thread_local! {
+    /// The jobs the scripted install worker was given: job, directory,
+    /// verdict, and the abandon flag as the job saw it.
+    static INSTALL_JOBS: RefCell<Vec<(Job, PathBuf, SelfVerdict, bool)>> =
+        const { RefCell::new(Vec::new()) };
+    /// The zips the scripted removal was given.
+    static REMOVED_ZIPS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs the install's job on the calling thread.
+fn install_inline(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    job();
+    Ok(())
+}
+
+/// Takes the install's job and drops it unrun: its thread ended with no
+/// answer.
+fn install_dropped(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    drop(job);
+    Ok(())
+}
+
+fn install_no_thread(_job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    Err(io::Error::other("no thread"))
+}
+
+fn record_removal(zip: &Path) {
+    REMOVED_ZIPS.with(|removed| removed.borrow_mut().push(zip.to_path_buf()));
+}
+
+/// The scripted worker: records each job on the test's thread and answers
+/// `answer`; the update directory is `dir`.
+fn scripted_jobs(app: &mut App, dir: Option<PathBuf>, answer: Outcome) {
+    INSTALL_JOBS.with(|jobs| jobs.borrow_mut().clear());
+    app.download_seam.dir = Arc::new(move || dir.clone());
+    app.install_seam.run = Arc::new(move |job, dir, verdict, abandoned| {
+        let seen = (
+            job,
+            dir.to_path_buf(),
+            verdict.clone(),
+            abandoned.load(Ordering::SeqCst),
+        );
+        INSTALL_JOBS.with(|jobs| jobs.borrow_mut().push(seen));
+        answer.clone()
+    });
+}
+
+fn install_jobs() -> Vec<(Job, PathBuf, SelfVerdict, bool)> {
+    INSTALL_JOBS.with(|jobs| jobs.borrow().clone())
+}
+
+fn rig_zip() -> Zip {
+    Zip {
+        path: PathBuf::from("/update/Garim-0.2.0-macos-arm64.zip"),
+        version: version_of("0.2.0"),
+        sha256: "0".repeat(64),
+    }
+}
+
+#[test]
+fn a_job_runs_with_the_download_directory_and_the_held_verdict_and_is_answered_once() {
+    let (ctx, mut app) = parts_app();
+    app.verdict_seen = passed_verdict();
+    app.install_seam.spawn = install_inline;
+    scripted_jobs(
+        &mut app,
+        Some(PathBuf::from("/update")),
+        Outcome::Discarded(true),
+    );
+    with_parts(&ctx, &mut app, |parts| parts.start(Job::Discard));
+    let jobs = install_jobs();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].0, Job::Discard);
+    assert_eq!(jobs[0].1, PathBuf::from("/update"));
+    assert_eq!(jobs[0].2, passed_verdict());
+    let mut answers = Vec::new();
+    with_parts(&ctx, &mut app, |parts| {
+        answers.push(parts.finished());
+        answers.push(parts.finished());
+    });
+    assert_eq!(answers, [Some(Outcome::Discarded(true)), None]);
+    assert!(app.installing.job.is_none());
+}
+
+/// A job that could not be started, for want of a thread or of the update
+/// directory, is answered `NotStarted` and leaves no job out.
+#[test]
+fn a_job_that_never_started_is_answered_not_started_and_leaves_no_job_out() {
+    for (spawn, dir) in [
+        (install_no_thread as Spawn, Some(PathBuf::from("/update"))),
+        (install_inline as Spawn, None),
+    ] {
+        let (ctx, mut app) = parts_app();
+        app.install_seam.spawn = spawn;
+        scripted_jobs(&mut app, dir, Outcome::Discarded(true));
+        with_parts(&ctx, &mut app, |parts| parts.start(Job::Discard));
+        assert!(install_jobs().is_empty());
+        assert!(app.installing.job.is_none());
+        let mut answers = Vec::new();
+        with_parts(&ctx, &mut app, |parts| {
+            answers.push(parts.finished());
+            answers.push(parts.finished());
+        });
+        assert_eq!(answers, [Some(Outcome::NotStarted), None]);
+    }
+}
+
+#[test]
+fn a_worker_that_ends_without_an_answer_is_answered_panicked() {
+    let (ctx, mut app) = parts_app();
+    app.install_seam.spawn = install_dropped;
+    scripted_jobs(
+        &mut app,
+        Some(PathBuf::from("/update")),
+        Outcome::Discarded(true),
+    );
+    let mut answers = Vec::new();
+    with_parts(&ctx, &mut app, |parts| {
+        parts.start(Job::Discard);
+        answers.push(parts.finished());
+        answers.push(parts.finished());
+    });
+    assert_eq!(answers, [Some(Outcome::Panicked), None]);
+    assert!(app.installing.job.is_none());
+}
+
+/// `abandon` sets the flag the running prepare looks at; a new prepare
+/// starts with it cleared.
+#[test]
+fn abandon_sets_the_flag_and_a_new_prepare_clears_it() {
+    let (ctx, mut app) = parts_app();
+    app.install_seam.spawn = install_inline;
+    scripted_jobs(
+        &mut app,
+        Some(PathBuf::from("/update")),
+        Outcome::NotStarted,
+    );
+    with_parts(&ctx, &mut app, |parts| {
+        parts.abandon();
+        parts.start(Job::Discard);
+        parts.finished();
+        parts.start(Job::Prepare(rig_zip()));
+    });
+    let seen: Vec<bool> = install_jobs().iter().map(|job| job.3).collect();
+    assert_eq!(seen, [true, false]);
+}
+
+/// The launch's callback may run at once and more than once: the first
+/// answer is kept, and the start's word and the front are handed on.
+#[test]
+fn the_launch_keeps_the_first_answer_whether_it_comes_at_once_or_twice() {
+    let (ctx, mut app) = parts_app();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&asked);
+    app.install_seam.launch = Box::new(move |start, front, done| {
+        recorded.lock().expect("the list").push((start, front));
+        done(Launch::Refused);
+        done(Launch::Launched);
+    });
+    let mut answer = None;
+    with_parts(&ctx, &mut app, |parts| {
+        assert_eq!(parts.launched(), None);
+        parts.launch(UpdateStart::Pressed, true);
+        answer = parts.launched();
+    });
+    assert_eq!(answer, Some(Launch::Refused));
+    assert_eq!(
+        *asked.lock().expect("the list"),
+        [(UpdateStart::Pressed, true)]
+    );
+}
+
+/// An answer that comes later, from another thread, is kept as it comes.
+#[test]
+fn a_launch_answered_later_is_kept_from_then() {
+    let (ctx, mut app) = parts_app();
+    let held: Arc<Mutex<Option<super::install::LaunchDone>>> = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&held);
+    app.install_seam.launch = Box::new(move |_, _, done| {
+        *slot.lock().expect("the slot") = Some(done);
+    });
+    let mut before = Some(Launch::Refused);
+    with_parts(&ctx, &mut app, |parts| {
+        parts.launch(UpdateStart::Pressed, true);
+        before = parts.launched();
+    });
+    assert_eq!(before, None);
+    let done = held.lock().expect("the slot").take().expect("the callback");
+    std::thread::spawn(move || done(Launch::Launched))
+        .join()
+        .expect("the answer's thread");
+    let mut after = None;
+    with_parts(&ctx, &mut app, |parts| after = parts.launched());
+    assert_eq!(after, Some(Launch::Launched));
+}
+
+/// The zip goes through the seam (the window removes nothing itself); a
+/// ready file that was this zip ends, and with it the held bit.
+#[test]
+fn removing_the_zip_goes_through_the_seam_and_ends_the_ready_file() {
+    let (ctx, mut app) = parts_app();
+    REMOVED_ZIPS.with(|removed| removed.borrow_mut().clear());
+    app.install_seam.remove_zip = record_removal;
+    let file = crate::updater::update_file(&signed_find("0.2.0")).expect("a file");
+    let path = PathBuf::from("/update/ready.zip");
+    app.download = Download::Ready {
+        file,
+        path: path.clone(),
+    };
+    app.installing.held = true;
+    with_parts(&ctx, &mut app, |parts| {
+        parts.remove_zip(Path::new("/update/other.zip"));
+    });
+    assert!(matches!(app.download, Download::Ready { .. }));
+    assert!(app.installing.held);
+    with_parts(&ctx, &mut app, |parts| parts.remove_zip(&path));
+    assert!(matches!(app.download, Download::None));
+    assert!(!app.installing.held);
+    let removed = REMOVED_ZIPS.with(|removed| removed.borrow().clone());
+    assert_eq!(removed, [PathBuf::from("/update/other.zip"), path]);
+}
+
+/// The lock is released only after a running download was stopped, and
+/// the release's answer is handed back.
+#[test]
+fn the_lock_is_released_only_after_the_download_is_stopped() {
+    let (ctx, mut app) = parts_app();
+    let (_sender, stop) = planted_download(&mut app, &signed_find("0.2.0"));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (recorded, stopped) = (Arc::clone(&seen), stop.clone());
+    app.restart_seam.release = Box::new(move || {
+        recorded.lock().expect("the list").push(stopped.stopped());
+        true
+    });
+    let mut released = false;
+    with_parts(&ctx, &mut app, |parts| released = parts.release_lock());
+    assert!(released);
+    assert_eq!(*seen.lock().expect("the list"), [true]);
+}
+
+/// The last window drops the tray and shows and focuses the window;
+/// while the process exits it shows nothing; `exit` is a real quit, once.
+#[test]
+fn the_last_window_drops_the_tray_and_is_shown_and_exit_quits_once() {
+    let (ctx, mut app) = parts_app();
+    app.hidden = true;
+    let shown = with_parts(&ctx, &mut app, |parts| parts.last_window(AtPath::Nothing));
+    assert!(app.tray.is_none());
+    assert_eq!(app.installing.last_window, Some(AtPath::Nothing));
+    assert!(!app.hidden);
+    assert!(shown.contains(&ViewportCommand::Visible(true)));
+    assert!(shown.contains(&ViewportCommand::Focus));
+    let mut closed = vec![true];
+    with_parts(&ctx, &mut app, |parts| {
+        closed[0] = parts.last_window_closed()
+    });
+    assert_eq!(closed, [false]);
+    app.installing.last_window_closed = true;
+    with_parts(&ctx, &mut app, |parts| {
+        closed[0] = parts.last_window_closed()
+    });
+    assert_eq!(closed, [true]);
+    let quit = with_parts(&ctx, &mut app, |parts| parts.exit());
+    assert!(app.quitting && app.installing.exiting);
+    assert!(quit.contains(&ViewportCommand::Close));
+    let again = with_parts(&ctx, &mut app, |parts| parts.exit());
+    assert!(!again.contains(&ViewportCommand::Close));
+}
+
+/// On the exit path there is no window context: the calls that would
+/// show a window show nothing and do not fail.
+#[test]
+fn the_parts_show_nothing_without_a_window_context() {
+    let (_ctx, mut app) = parts_app();
+    app.installing.exiting = true;
+    let mut parts = AppParts {
+        app: &mut app,
+        ctx: None,
+    };
+    parts.seal(true);
+    parts.hide_window();
+    parts.seal(false);
+    parts.last_window(AtPath::Unknown);
+    parts.exit();
+    assert_eq!(app.installing.last_window, Some(AtPath::Unknown));
+    assert!(app.hidden, "nothing is shown again while the process exits");
+}
+
+/// `standing` asks the conditions over this pass's facts: the host, the
+/// check at start, the place (unread: not in Applications), the
+/// extension's fold and the set-up's rest from the driver's facts; and
+/// `stale_after` is the seam's.
+#[test]
+fn standing_reads_this_passes_facts() {
+    let (ctx, mut app) = parts_app();
+    let now = Instant::now();
+    let ask = |app: &mut App| {
+        let mut answer = Ok(());
+        with_parts(&ctx, app, |parts| {
+            answer = parts.standing(InstallAsked::Pressed, now);
+        });
+        answer
+    };
+    app.host = Host::MacNotOffered;
+    assert_eq!(ask(&mut app), Err(Blocked::NotOffered));
+    app.host = Host::MacOffered;
+    assert_eq!(ask(&mut app), Err(Blocked::NotPassed));
+    app.verdict_seen = passed_verdict();
+    assert_eq!(ask(&mut app), Err(Blocked::NotInApplications));
+    app.place = PlaceRead::Read(holds());
+    assert_eq!(ask(&mut app), Err(Blocked::NoExtension));
+    app.driver_now = DriverFacts {
+        state: DriverSetup::Approved,
+        in_place: true,
+        requests_at_rest: false,
+        ..DriverFacts::NOT_APPLICABLE
+    };
+    assert_eq!(ask(&mut app), Err(Blocked::Setup));
+    app.driver_now.requests_at_rest = true;
+    assert!(!matches!(
+        ask(&mut app),
+        Err(Blocked::Setup | Blocked::NoExtension)
+    ));
+    app.install_seam.stale_after = || Some(Duration::from_secs(3));
+    let mut bound = None;
+    with_parts(&ctx, &mut app, |parts| bound = parts.stale_after());
+    assert_eq!(bound, Some(Duration::from_secs(3)));
+}
+
+// ---- the press and the pending phases ----
+
+use super::install::{Next, Pending, Phase, after_try, expired};
+use garim_vcam::LastRead;
+
+thread_local! {
+    /// The keeper's copy of the reader count as the install's rig answers it.
+    static INSTALL_READERS: std::cell::Cell<(ReaderCount, Option<Instant>)> =
+        const { std::cell::Cell::new((ReaderCount::Unknown, None)) };
+}
+
+fn rig_readers(_keeper: &Keeper) -> (ReaderCount, Option<Instant>) {
+    INSTALL_READERS.with(std::cell::Cell::get)
+}
+
+/// The rig's keeper answers `count`, copied at `at`.
+fn readers_at(count: ReaderCount, at: Option<Instant>) {
+    INSTALL_READERS.with(|readers| readers.set((count, at)));
+}
+
+/// A download rig with the set-up at rest, a known zero copied at the
+/// start, no loop, and the install's seams scripted: no job thread is
+/// started, no zip removed, nothing launched.
+fn scripted_install(name: &str) -> DownloadRig {
+    let mut rig = download_rig(name);
+    rig.driver.set_requests_at_rest(true);
+    rig.app.install_seam.stale_after = || Some(RIG_STALE_AFTER);
+    rig.app.install_seam.fresh_read_within = RIG_FRESH_READ_WITHIN;
+    rig.app.install_seam.readers = rig_readers;
+    rig.app.install_seam.no_loop = |_| true;
+    rig.app.install_seam.spawn = install_no_thread;
+    rig.app.install_seam.run = Arc::new(|_, _, _, _| Outcome::NotStarted);
+    rig.app.install_seam.launch = Box::new(|_, _, done| done(Launch::Refused));
+    rig.app.install_seam.remove_zip = record_removal;
+    readers_at(ReaderCount::Known(0), Some(rig.start));
+    rig
+}
+
+/// The published bound the install's rig gives.
+const RIG_STALE_AFTER: Duration = Duration::from_secs(5);
+
+/// The wait for a served read the install's rig gives, whatever the
+/// system the tests run on (the product's is zero off macOS).
+const RIG_FRESH_READ_WITHIN: Duration = Duration::from_secs(11);
+
+/// A download rig whose found version's file is ready (planted) and shown
+/// `Ready` on a first pass at 0, with the set-up at rest, a known zero
+/// copied at the start, and the install's seams scripted: no job thread
+/// is started, no zip removed, nothing launched.
+fn install_rig(name: &str) -> DownloadRig {
+    let mut rig = scripted_install(name);
+    rig.found(signed_find("0.2.0"));
+    let file = crate::updater::update_file(&signed_find("0.2.0")).expect("a file");
+    let path = rig.dir.join(&file.name);
+    rig.app.download = Download::Ready { file, path };
+    rig.logic_at(0, Some(true), Some(true));
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+    rig
+}
+
+impl DownloadRig {
+    /// A shown, focused pass at `ms`.
+    fn at(&mut self, ms: u64) {
+        self.logic_at(ms, Some(true), Some(true));
+    }
+
+    fn instant(&self, ms: u64) -> Instant {
+        self.start + Duration::from_millis(ms)
+    }
+}
+
+#[test]
+fn a_press_on_ready_reads_the_extension_again_before_it_seals() {
+    let mut rig = install_rig("press-reads");
+    let before = rig.driver.refreshes();
+    rig.app.ask_install();
+    assert_eq!(rig.driver.refreshes(), before + 1);
+    assert!(rig.app.installing.pending.is_some());
+    rig.at(100);
+    assert!(
+        !rig.app.installing.sealed,
+        "nothing seals before the read is served"
+    );
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.sealed);
+    assert!(rig.app.installing.pending.is_none());
+    let begun = rig.app.installing.zip.as_ref().map(|zip| zip.version);
+    assert_eq!(begun, Some(version_of("0.2.0")));
+}
+
+/// A read that finds the extension off, a read that failed, and a read
+/// that says nothing was read while the extension still shows on: nothing
+/// is sealed and no press stays.
+#[test]
+fn a_press_begins_nothing_while_the_extension_is_off_or_unknown() {
+    for case in ["off", "failed", "nothing-read"] {
+        let mut rig = install_rig(&format!("press-{case}"));
+        rig.app.ask_install();
+        match case {
+            "off" => {
+                rig.switch_off();
+                rig.driver.serve_refreshes(LastRead::Answered);
+            }
+            "failed" => rig.driver.serve_refreshes(LastRead::Failed),
+            _ => rig.driver.serve_refreshes(LastRead::NothingRead),
+        }
+        rig.at(100);
+        assert!(rig.app.installing.pending.is_none(), "{case}");
+        assert!(!rig.app.installing.sealed, "{case}");
+        assert!(rig.app.installing.zip.is_none(), "{case}");
+    }
+}
+
+/// A press whose own read came back failed is dropped by the read itself,
+/// before `begin` is asked: its log line names the failed read.
+#[test]
+fn a_press_whose_read_failed_is_dropped_by_the_read_before_begin_is_asked() {
+    let mut rig = install_rig("press-read-failed-word");
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Failed);
+    let text = traced(|| rig.at(100));
+    assert!(rig.app.installing.pending.is_none());
+    assert!(text.contains("why=\"read-failed\""), "{text}");
+    assert!(!text.contains("why=\"extension\""), "{text}");
+}
+
+/// The driver's latest read is what counts: a failed one before the press
+/// does not stop the press's own answered read.
+#[test]
+fn a_later_answered_read_after_a_failed_one_lets_the_press_begin() {
+    let mut rig = install_rig("failed-then-answered");
+    rig.driver.serve_refreshes(LastRead::Failed);
+    rig.at(50);
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(100);
+    assert!(rig.app.installing.sealed);
+}
+
+#[test]
+fn a_pending_read_that_meets_its_bound_begins_nothing() {
+    let mut rig = install_rig("read-bound");
+    rig.app.ask_install();
+    let bound = u64::try_from(RIG_FRESH_READ_WITHIN.as_millis()).expect("ms");
+    rig.at(bound);
+    assert!(
+        rig.app.installing.pending.is_some(),
+        "not past its bound yet"
+    );
+    rig.at(bound + 1);
+    assert!(rig.app.installing.pending.is_none());
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(bound + 2);
+    assert!(
+        !rig.app.installing.sealed,
+        "an answer after the bound seals nothing"
+    );
+}
+
+/// With a wait of zero for a served read, the bound where there is no
+/// camera extension, a press whose read is not served in its own pass
+/// begins nothing and keeps nothing pending after the next pass, also
+/// once an answer comes.
+#[test]
+fn with_no_wait_for_a_read_a_press_not_served_in_its_own_pass_begins_nothing() {
+    let mut rig = install_rig("read-bound-zero");
+    rig.app.install_seam.fresh_read_within = Duration::ZERO;
+    rig.app.ask_install();
+    assert!(
+        rig.app.installing.pending.is_some(),
+        "pending in its own pass"
+    );
+    rig.at(100);
+    assert!(rig.app.installing.pending.is_none());
+    assert!(!rig.app.installing.sealed);
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.pending.is_none());
+    assert!(
+        !rig.app.installing.sealed,
+        "an answer after the bound seals nothing"
+    );
+}
+
+/// A known reader at the press ends it at once, remembered; a known zero
+/// clears what was remembered.
+#[test]
+fn a_reader_counted_at_the_press_is_remembered_and_a_known_zero_clears_it() {
+    let mut rig = install_rig("press-reader");
+    readers_at(ReaderCount::Known(1), Some(rig.start));
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(100);
+    assert!(rig.app.installing.pending.is_none());
+    assert!(!rig.app.installing.sealed);
+    assert!(rig.app.installing.held);
+    readers_at(ReaderCount::Unknown, None);
+    rig.at(150);
+    assert!(rig.app.installing.held, "an unknown count keeps it");
+    readers_at(ReaderCount::Known(0), Some(rig.instant(180)));
+    rig.at(200);
+    assert!(!rig.app.installing.held);
+}
+
+/// While a request of the set-up is alive `begin` is never asked; at rest
+/// a second read is asked, and only its answer seals.
+#[test]
+fn a_setup_wait_that_ends_at_rest_seals_only_after_a_second_served_read() {
+    let mut rig = install_rig("setup-wait");
+    rig.driver.set_requests_at_rest(false);
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(100);
+    let waiting = rig.app.installing.pending.as_ref().map(|p| p.phase);
+    assert!(
+        matches!(waiting, Some(Phase::SetupWait { .. })),
+        "{waiting:?}"
+    );
+    let asked = rig.driver.refreshes();
+    rig.at(200);
+    assert_eq!(rig.driver.refreshes(), asked);
+    rig.driver.set_requests_at_rest(true);
+    rig.at(300);
+    assert_eq!(rig.driver.refreshes(), asked + 1, "a second read");
+    assert!(!rig.app.installing.sealed, "begin is not asked at rest");
+    rig.at(400);
+    assert!(
+        !rig.app.installing.sealed,
+        "nor before the second read is served"
+    );
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(500);
+    assert!(rig.app.installing.sealed);
+}
+
+#[test]
+fn a_reader_seen_during_the_setup_wait_ends_it_held() {
+    let mut rig = install_rig("setup-reader");
+    rig.driver.set_requests_at_rest(false);
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(100);
+    readers_at(ReaderCount::Known(2), Some(rig.instant(150)));
+    rig.at(200);
+    assert!(rig.app.installing.pending.is_none());
+    assert!(rig.app.installing.held);
+}
+
+/// No driver: nothing can be read, so no ticket is asked and no press is
+/// kept. The press is tried once in that pass; with the no-driver facts
+/// (`DriverFacts::NOT_APPLICABLE`: the extension is not known ON)
+/// `try_begin`'s extension line drops it before the library is asked, so
+/// nothing is sealed and the machine gets no attempt.
+#[test]
+fn a_press_with_no_driver_begins_nothing_and_keeps_nothing_pending() {
+    let mut rig = install_rig("no-driver");
+    rig.app.driver = DriverSetupSeam::not_applicable();
+    rig.app.driver_now = DriverFacts::NOT_APPLICABLE;
+    let before = rig.driver.refreshes();
+    rig.app.begin_pending(false, rig.instant(10));
+    assert!(rig.app.installing.pending.is_none());
+    assert!(!rig.app.installing.sealed);
+    assert!(rig.app.installing.zip.is_none(), "no attempt was made");
+    assert_eq!(rig.driver.refreshes(), before);
+}
+
+#[test]
+fn a_wake_drops_a_pending_press() {
+    let mut rig = install_rig("wake");
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.app.woke_now = true;
+    rig.at(100);
+    assert!(rig.app.installing.pending.is_none());
+    assert!(!rig.app.installing.sealed);
+}
+
+#[test]
+fn a_stale_count_is_not_a_known_count() {
+    let mut rig = install_rig("stale");
+    let start = rig.start;
+    readers_at(ReaderCount::Known(0), Some(start));
+    assert_eq!(rig.app.readers_known(start + RIG_STALE_AFTER), Some(0));
+    let stale = start + RIG_STALE_AFTER + Duration::from_millis(1);
+    assert_eq!(rig.app.readers_known(stale), None);
+    readers_at(ReaderCount::Known(0), None);
+    assert_eq!(rig.app.readers_known(start), None, "no stamp");
+    readers_at(ReaderCount::Unknown, Some(start));
+    assert_eq!(rig.app.readers_known(start), None);
+    readers_at(ReaderCount::Known(3), Some(start));
+    rig.app.install_seam.stale_after = || None;
+    assert_eq!(rig.app.readers_known(start), None, "no published bound");
+}
+
+/// A press that has not begun, at `phase`, having waited for nothing.
+fn pending_at(phase: Phase) -> Pending {
+    Pending {
+        hand_on: false,
+        phase,
+        waited_for_setup: false,
+        waited_for_loop: false,
+    }
+}
+
+/// Each wait is entered at most once per press, in either order.
+#[test]
+fn the_setup_wait_and_the_loop_wait_are_each_entered_once() {
+    let t0 = Instant::now();
+    let later = t0 + Duration::from_secs(1);
+    let loop_first = after_try(
+        pending_at(Phase::LoopWait { since: t0 }),
+        Next::WaitForSetup,
+        later,
+    )
+    .expect("the setup wait is entered");
+    assert!(matches!(loop_first.phase, Phase::SetupWait { since } if since == later));
+    let reading = Pending {
+        phase: Phase::LoopWait { since: t0 },
+        waited_for_loop: true,
+        ..loop_first
+    };
+    assert!(
+        after_try(reading, Next::WaitForSetup, later).is_none(),
+        "the setup wait again"
+    );
+    let fresh = pending_at(Phase::SetupWait { since: t0 });
+    let looped = after_try(fresh, Next::WaitForLoop, later).expect("the loop wait is entered");
+    assert!(looped.waited_for_loop);
+    let staying = after_try(looped, Next::WaitForLoop, later + Duration::from_secs(1))
+        .expect("a loop wait stays");
+    assert!(matches!(staying.phase, Phase::LoopWait { since } if since == later));
+    let again = Pending {
+        phase: Phase::SetupWait { since: t0 },
+        ..staying
+    };
+    assert!(
+        after_try(again, Next::WaitForLoop, later).is_none(),
+        "the loop wait again"
+    );
+    assert!(
+        after_try(
+            pending_at(Phase::LoopWait { since: t0 }),
+            Next::Ended,
+            later
+        )
+        .is_none()
+    );
+}
+
+/// Each phase has its own bound, counted from its own `since`.
+#[test]
+fn each_phase_has_its_own_bound() {
+    let t0 = Instant::now();
+    let fresh = Duration::from_secs(11);
+    let ask_again = Duration::from_secs(8);
+    let (ticket, _) = {
+        let (handle, _control) = fake_driver_setup();
+        (handle.refresh(), ())
+    };
+    let reading = Phase::Reading { ticket, since: t0 };
+    assert!(!expired(&reading, t0 + fresh, fresh, ask_again));
+    assert!(expired(
+        &reading,
+        t0 + fresh + Duration::from_millis(1),
+        fresh,
+        ask_again
+    ));
+    for phase in [
+        Phase::SetupWait { since: t0 },
+        Phase::LoopWait { since: t0 },
+    ] {
+        assert!(!expired(&phase, t0 + ask_again, fresh, ask_again));
+        let past = t0 + ask_again + Duration::from_millis(1);
+        assert!(expired(&phase, past, fresh, ask_again));
+    }
+}
+
+// ---- the machine's steps, its ends and what 버전 shows ----
+
+thread_local! {
+    /// The answers the scripted worker gives, in order.
+    static INSTALL_ANSWERS: RefCell<std::collections::VecDeque<Outcome>> =
+        const { RefCell::new(std::collections::VecDeque::new()) };
+    /// The install's job a held spawn kept.
+    static HELD_INSTALL: RefCell<Option<Box<dyn FnOnce() + Send>>> = RefCell::new(None);
+}
+
+/// Keeps the install's job until [`run_held_install`].
+fn install_held(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    HELD_INSTALL.with(|held| *held.borrow_mut() = Some(job));
+    Ok(())
+}
+
+fn run_held_install() {
+    let job = HELD_INSTALL.with(|held| held.borrow_mut().take());
+    job.expect("a held install job")();
+}
+
+/// The worker answers `answers` in order (then `NotStarted`), recording
+/// each job; started by `spawn`.
+fn queued_jobs(app: &mut App, spawn: Spawn, answers: Vec<Outcome>) {
+    INSTALL_JOBS.with(|jobs| jobs.borrow_mut().clear());
+    INSTALL_ANSWERS.with(|queue| *queue.borrow_mut() = answers.into());
+    app.install_seam.spawn = spawn;
+    app.install_seam.run = Arc::new(|job, dir, verdict, abandoned| {
+        let seen = (
+            job,
+            dir.to_path_buf(),
+            verdict.clone(),
+            abandoned.load(Ordering::SeqCst),
+        );
+        INSTALL_JOBS.with(|jobs| jobs.borrow_mut().push(seen));
+        INSTALL_ANSWERS.with(|queue| {
+            queue
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(Outcome::NotStarted)
+        })
+    });
+}
+
+/// The install rig pressed, its read served and sealed at 200 ms.
+fn sealed_rig(name: &str, spawn: Spawn, answers: Vec<Outcome>) -> DownloadRig {
+    let mut rig = install_rig(name);
+    queued_jobs(&mut rig.app, spawn, answers);
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.sealed);
+    rig
+}
+
+/// A known zero copied after the seal's bound, and the pass at 5300 ms
+/// that hands the prepare job over.
+fn to_prepare(rig: &mut DownloadRig) {
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5300)));
+    rig.at(5300);
+    assert!(rig.app.installing.job.is_some(), "the prepare job is out");
+}
+
+fn leaving(app: &mut App) -> bool {
+    app.update_look().is_some_and(|shown| shown.leaving_note)
+}
+
+#[test]
+fn installing_is_shown_from_the_press_and_the_version_screen_says_that_leaving_stops_it() {
+    let mut rig = install_rig("installing-shown");
+    let version = version_of("0.2.0");
+    rig.app.set_screen(&rig.ctx, Screen::Version);
+    rig.app.ask_install();
+    assert_eq!(rig.app.install_shown, InstallShown::Installing(version));
+    assert!(leaving(&mut rig.app));
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.sealed);
+    assert_eq!(rig.app.install_shown, InstallShown::Installing(version));
+    assert!(leaving(&mut rig.app));
+}
+
+#[test]
+fn a_reader_counted_shows_ready_held_and_a_known_zero_brings_ready_back() {
+    let mut rig = install_rig("ready-held");
+    let version = version_of("0.2.0");
+    readers_at(ReaderCount::Known(1), Some(rig.start));
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(100);
+    assert_eq!(rig.app.install_shown, InstallShown::ReadyHeld(version));
+    readers_at(ReaderCount::Unknown, None);
+    rig.at(150);
+    assert_eq!(rig.app.install_shown, InstallShown::ReadyHeld(version));
+    readers_at(ReaderCount::Known(0), Some(rig.instant(180)));
+    rig.at(200);
+    assert_eq!(rig.app.install_shown, InstallShown::Ready(version));
+}
+
+#[test]
+fn the_machine_is_stepped_while_the_window_is_hidden() {
+    let mut rig = sealed_rig("hidden-step", install_inline, vec![]);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5300)));
+    rig.app.hidden = true;
+    rig.logic_at(5300, Some(false), Some(false));
+    assert!(matches!(install_jobs().last(), Some((Job::Prepare(_), ..))));
+}
+
+/// A refused bundle is by hand: the failure is shown, its file is barred
+/// for the run and the ready download ends.
+#[test]
+fn a_refused_bundle_is_by_hand_and_that_file_is_not_fetched_again() {
+    use crate::platform::BundleRefusal;
+    let refused = Outcome::Prepared(crate::updater::Prepared::Refused(
+        BundleRefusal::Signature,
+        true,
+    ));
+    let mut rig = sealed_rig("refused", install_inline, vec![refused]);
+    to_prepare(&mut rig);
+    rig.at(5400);
+    let version = version_of("0.2.0");
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Failed(InstallRetry::ByHand, version)
+    );
+    assert!(matches!(rig.app.download, Download::None));
+    assert_eq!(rig.app.refused.len(), 1);
+    assert!(!rig.app.installing.sealed);
+}
+
+/// After a postponement the machine drains the job it started: `Installing`
+/// stands until it is idle, without the leaving sentence; then `Ready`.
+#[test]
+fn after_a_postponement_installing_is_shown_until_the_machine_is_idle() {
+    let abandoned = Outcome::Prepared(crate::updater::Prepared::Abandoned { discarded: true });
+    let mut rig = sealed_rig("drain", install_held, vec![abandoned]);
+    to_prepare(&mut rig);
+    rig.app.woke_now = true;
+    rig.at(5350);
+    let version = version_of("0.2.0");
+    assert!(!rig.app.installing.sealed);
+    assert_eq!(rig.app.install_shown, InstallShown::Installing(version));
+    assert!(!leaving(&mut rig.app));
+    rig.app.ask_install();
+    assert!(
+        rig.app.installing.pending.is_none(),
+        "no press while draining"
+    );
+    run_held_install();
+    rig.at(5400);
+    assert_eq!(rig.app.install_shown, InstallShown::Ready(version));
+}
+
+/// The abandoned job's own failure is reported a second time and shown.
+#[test]
+fn a_second_report_from_the_drain_is_shown() {
+    let failed = Outcome::Prepared(crate::updater::Prepared::Unpack(
+        crate::platform::UnpackError::Tool,
+    ));
+    let mut rig = sealed_rig("drain-report", install_held, vec![failed]);
+    to_prepare(&mut rig);
+    rig.app.woke_now = true;
+    rig.at(5350);
+    run_held_install();
+    rig.at(5400);
+    let version = version_of("0.2.0");
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Failed(InstallRetry::Again, version)
+    );
+}
+
+// ---- demands, the quit, the exit, the restart, the driver, the wake ----
+
+impl DownloadRig {
+    /// A logic pass at `ms` in which `act` runs with the window's context
+    /// after `on_logic`; the commands the pass sent.
+    fn acting(
+        &mut self,
+        ms: u64,
+        mut act: impl FnMut(&mut App, &egui::Context, Instant),
+    ) -> Vec<ViewportCommand> {
+        let at = self.instant(ms);
+        let app = &mut self.app;
+        let output = self.ctx.run_logic(
+            &input_focused(Some(true), false, Some(true), Vec::new()),
+            |ctx| {
+                app.on_logic(ctx, at);
+                act(app, ctx, at);
+            },
+        );
+        output
+            .viewport_commands
+            .get(&ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+/// A sealed rig on 버전: entered before the press, as a user does.
+fn sealed_on_version(name: &str) -> DownloadRig {
+    let mut rig = install_rig(name);
+    rig.app.set_screen(&rig.ctx, Screen::Version);
+    queued_jobs(&mut rig.app, install_inline, vec![]);
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.sealed);
+    rig
+}
+
+/// Leaving 버전 while sealed: the machine is stepped with the demand and
+/// unseals in that same call, before the screen changes.
+#[test]
+fn a_demand_steps_the_machine_at_once_and_then_the_screen_changes() {
+    let mut rig = sealed_on_version("demand-screen");
+    let ctx = rig.ctx.clone();
+    let at_unseal = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&at_unseal);
+    rig.app.installing.told_unseal = Some(Box::new(move |screen| {
+        recorded.borrow_mut().push(screen);
+    }));
+    rig.app.set_screen(&ctx, Screen::Settings);
+    assert_eq!(*at_unseal.borrow(), [Screen::Version], "unsealed on 버전");
+    assert!(!rig.app.installing.sealed);
+    assert!(!rig.app.saved.sealed);
+    assert_eq!(rig.app.screen, Screen::Settings);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+}
+
+/// The three places a screen or the window is asked for each report a
+/// demand: a change of screen, `show_on` with the same screen, and the
+/// reopen notice that shows the window where it is.
+#[test]
+fn the_three_places_report_a_demand() {
+    for place in ["set_screen", "show_on", "reopen"] {
+        let mut rig = sealed_on_version(&format!("demand-{place}"));
+        let (sender, notices) = mpsc::channel();
+        rig.app.opened_again = notices;
+        rig.acting(300, |app, ctx, _| match place {
+            "set_screen" => app.set_screen(ctx, Screen::Main),
+            "show_on" => app.show_on(ctx, Screen::Version),
+            _ => {
+                sender.send(()).expect("the notice");
+                app.drain_opened_again(ctx, false);
+            }
+        });
+        assert!(!rig.app.installing.sealed, "{place}");
+    }
+}
+
+/// A pending press is dropped by a screen change, the reopen notice and a
+/// quit; the read's answer afterwards seals nothing.
+#[test]
+fn a_pending_press_is_dropped_by_a_screen_change_the_reopen_notice_or_a_quit_and_begins_nothing() {
+    for place in ["set_screen", "reopen", "quit"] {
+        let mut rig = install_rig(&format!("pending-{place}"));
+        rig.app.set_screen(&rig.ctx, Screen::Version);
+        let (sender, notices) = mpsc::channel();
+        rig.app.opened_again = notices;
+        rig.app.ask_install();
+        rig.acting(100, |app, ctx, now| match place {
+            "set_screen" => app.set_screen(ctx, Screen::Settings),
+            "reopen" => {
+                sender.send(()).expect("the notice");
+                app.drain_opened_again(ctx, false);
+            }
+            _ => app.tray_quit(ctx, now),
+        });
+        assert!(rig.app.installing.pending.is_none(), "{place}");
+        rig.driver.serve_refreshes(LastRead::Answered);
+        rig.at(200);
+        assert!(!rig.app.installing.sealed, "{place}");
+    }
+}
+
+/// A reopen notice in a closing pass still ends a sealed install.
+#[test]
+fn a_reopen_notice_in_a_closing_pass_still_ends_a_sealed_install() {
+    let mut rig = sealed_on_version("reopen-closing");
+    let (sender, notices) = mpsc::channel();
+    rig.app.opened_again = notices;
+    rig.acting(300, |app, ctx, _| {
+        sender.send(()).expect("the notice");
+        app.drain_opened_again(ctx, true);
+    });
+    assert!(!rig.app.installing.sealed);
+}
+
+/// After the hand-over the reopen notice shows nothing and ends nothing.
+#[test]
+fn after_the_hand_over_no_reopen_acts() {
+    let mut rig = sealed_on_version("after-hand-over");
+    rig.app.installing.handed_over = true;
+    rig.app.hidden = true;
+    let (sender, notices) = mpsc::channel();
+    rig.app.opened_again = notices;
+    let sent = rig.acting(300, |app, ctx, _| {
+        sender.send(()).expect("the notice");
+        app.drain_opened_again(ctx, false);
+    });
+    assert!(rig.app.installing.sealed);
+    assert!(rig.app.hidden);
+    assert!(!sent.contains(&ViewportCommand::Visible(true)));
+}
+
+/// After the hand-over the tray's Open, Settings and Help show nothing:
+/// no input of the window exists while the swap runs.
+#[test]
+fn after_the_hand_over_the_trays_open_settings_and_help_show_nothing() {
+    let mut rig = sealed_on_version("tray-after-hand-over");
+    let record = tray_on(&mut rig.app);
+    rig.app.installing.handed_over = true;
+    rig.app.hidden = true;
+    let sent = rig.acting(300, |app, ctx, now| {
+        for event in [TrayEvent::Open, TrayEvent::Settings, TrayEvent::Help] {
+            record.borrow_mut().queued.push(event);
+        }
+        app.drain_tray(ctx, now);
+    });
+    assert!(rig.app.hidden);
+    assert_eq!(rig.app.screen, Screen::Version);
+    assert!(!sent.contains(&ViewportCommand::Visible(true)));
+}
+
+/// The tray's Quit before the hand-over postpones the install, then the
+/// ordinary quit runs; after it, the quit is only recorded for the machine
+/// and no viewport is closed.
+#[test]
+fn the_trays_quit_during_an_install_is_an_input_and_closes_no_viewport() {
+    let mut rig = sealed_on_version("tray-quit-sealed");
+    let sent = rig.acting(300, |app, ctx, now| app.tray_quit(ctx, now));
+    assert!(!rig.app.installing.sealed);
+    assert!(rig.app.quitting);
+    assert!(sent.contains(&ViewportCommand::Close));
+
+    let mut rig = sealed_on_version("tray-quit-handed-over");
+    rig.app.installing.handed_over = true;
+    let sent = rig.acting(300, |app, ctx, now| app.tray_quit(ctx, now));
+    assert!(rig.app.installing.quit);
+    assert!(!rig.app.quitting);
+    assert!(!sent.contains(&ViewportCommand::Close));
+}
+
+/// With no tray a close quits: while sealed it is first given to the
+/// machine as a quit, which unseals, and then the quit goes ahead.
+#[test]
+fn a_close_that_quits_while_sealed_is_a_quit_to_the_machine() {
+    let mut rig = sealed_on_version("close-quits");
+    assert!(rig.app.tray.is_none());
+    rig.acting(300, |app, ctx, _| app.on_close_request(ctx));
+    assert!(!rig.app.installing.sealed);
+    assert!(rig.app.quitting);
+}
+
+/// Starts the install's job on a thread of its own.
+fn install_thread(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    std::thread::spawn(job);
+    Ok(())
+}
+
+/// The exit path, during the swap, waits for the swap's answer on the
+/// worker and steps the machine with the quit: the new bundle is in place
+/// and nothing is launched.
+#[test]
+fn on_exit_waits_for_the_swap_and_steps_with_the_quit() {
+    let ready = Outcome::Prepared(crate::updater::Prepared::Ready);
+    let mut rig = sealed_rig("exit-swap", install_inline, vec![ready]);
+    to_prepare(&mut rig);
+    rig.at(5400);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5450)));
+    rig.app.install_seam.spawn = install_thread;
+    rig.app.install_seam.run = Arc::new(|job, _, _, _| match job {
+        Job::Swap(_) => Outcome::Swapped(crate::platform::Swapped::Done { touched: true }),
+        _ => Outcome::NotStarted,
+    });
+    let launches = Arc::new(Mutex::new(0));
+    let counted = Arc::clone(&launches);
+    rig.app.install_seam.launch = Box::new(move |_, _, done| {
+        *counted.lock().expect("the count") += 1;
+        done(Launch::Launched);
+    });
+    rig.app.restart_seam.release = Box::new(|| true);
+    rig.at(5450);
+    assert!(rig.app.installing.handed_over, "the swap is handed over");
+    eframe::App::on_exit(&mut rig.app, None);
+    let holds = rig
+        .app
+        .installing
+        .machine
+        .as_ref()
+        .is_some_and(Install::holds_exit);
+    assert!(!holds);
+    assert_eq!(*launches.lock().expect("the count"), 0);
+}
+
+/// A rig whose swap job was handed over at 5450 ms, started by `spawn` and
+/// answered by `swap`; its launches are counted, and the lock's release
+/// succeeds.
+fn swapping_rig(name: &str, spawn: Spawn, swap: Outcome) -> (DownloadRig, Arc<Mutex<u32>>) {
+    let ready = Outcome::Prepared(crate::updater::Prepared::Ready);
+    let mut rig = sealed_rig(name, install_inline, vec![ready]);
+    to_prepare(&mut rig);
+    rig.at(5400);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5450)));
+    rig.app.install_seam.spawn = spawn;
+    rig.app.install_seam.run = Arc::new(move |job, _, _, _| match job {
+        Job::Swap(_) => swap.clone(),
+        _ => Outcome::NotStarted,
+    });
+    let launches = Arc::new(Mutex::new(0));
+    let counted = Arc::clone(&launches);
+    rig.app.install_seam.launch = Box::new(move |_, _, done| {
+        *counted.lock().expect("the count") += 1;
+        done(Launch::Launched);
+    });
+    rig.app.restart_seam.release = Box::new(|| true);
+    rig.at(5450);
+    assert!(rig.app.installing.handed_over, "the swap is handed over");
+    (rig, launches)
+}
+
+fn holds_exit(app: &App) -> bool {
+    app.installing
+        .machine
+        .as_ref()
+        .is_some_and(Install::holds_exit)
+}
+
+/// The swap's worker ends with no answer during the exit: the step answers
+/// `Panicked`, what is at the path is unknown, the last window is recorded
+/// but nothing is shown, the loop ends and nothing is launched.
+#[test]
+fn a_swap_worker_gone_without_an_answer_at_exit_ends_the_wait_and_shows_nothing() {
+    let swap = Outcome::Swapped(crate::platform::Swapped::Done { touched: true });
+    let (mut rig, launches) = swapping_rig("exit-dropped", install_dropped, swap);
+    eframe::App::on_exit(&mut rig.app, None);
+    assert!(!holds_exit(&rig.app));
+    assert_eq!(rig.app.installing.last_window, Some(AtPath::Unknown));
+    assert!(rig.app.hidden, "nothing is shown");
+    assert_eq!(*launches.lock().expect("the count"), 0);
+}
+
+/// A swap that could not be started leaves its answer held: the exit path
+/// steps it with no receive on an absent job, and the wait ends.
+#[test]
+fn a_swap_not_started_at_exit_is_stepped_with_no_receive() {
+    let swap = Outcome::Swapped(crate::platform::Swapped::Done { touched: true });
+    let (mut rig, launches) = swapping_rig("exit-not-started", install_no_thread, swap);
+    assert_eq!(rig.app.installing.held_answer, Some(Outcome::NotStarted));
+    assert!(rig.app.installing.job.is_none());
+    eframe::App::on_exit(&mut rig.app, None);
+    assert!(!holds_exit(&rig.app));
+    assert_eq!(*launches.lock().expect("the count"), 0);
+}
+
+/// The exit path has no window context: it steps the machine to the
+/// swap's end, and the last window it would show is recorded only.
+#[test]
+fn the_exit_path_steps_without_a_window_context() {
+    let at_path = crate::platform::AtPath::Nothing;
+    let swap = Outcome::Swapped(crate::platform::Swapped::NoAppInPlace { at_path });
+    let (mut rig, launches) = swapping_rig("exit-no-context", install_thread, swap);
+    eframe::App::on_exit(&mut rig.app, None);
+    assert!(!holds_exit(&rig.app));
+    assert_eq!(rig.app.installing.last_window, Some(at_path));
+    assert!(rig.app.hidden, "nothing is shown");
+    assert!(rig.app.tray.is_none());
+    assert_eq!(*launches.lock().expect("the count"), 0);
+}
+
+/// A restart drops a pending press before it releases the lock: a guard,
+/// built by setting the state directly (the restart rule cannot reach it).
+#[test]
+fn fire_drops_a_pending_press_first() {
+    let mut rig = install_rig("fire");
+    rig.app.ask_install();
+    assert!(rig.app.installing.pending.is_some());
+    rig.acting(100, |app, ctx, now| {
+        assert!(
+            app.installing.pending.is_some(),
+            "still pending before the restart"
+        );
+        app.fire(ctx, now);
+    });
+    assert!(rig.app.installing.pending.is_none());
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(!rig.app.installing.sealed);
+}
+
+/// From the seal on, the driver is asked neither for a request nor for a
+/// read, though 버전 is shown longer than its own re-read period.
+#[test]
+fn the_driver_is_asked_nothing_from_the_seal_to_the_end() {
+    let mut rig = sealed_on_version("driver-alone");
+    rig.app.install_seam.spawn = install_held;
+    let (requests, refreshes) = (rig.driver.requests(), rig.driver.refreshes());
+    for ms in [300, 2_000, 5_250, 5_400, 6_000] {
+        readers_at(ReaderCount::Known(0), Some(rig.instant(ms)));
+        rig.at(ms);
+    }
+    assert!(rig.app.installing.job.is_some(), "the prepare job is out");
+    assert!(rig.app.installing.current());
+    assert_eq!(rig.driver.requests(), requests);
+    assert_eq!(rig.driver.refreshes(), refreshes);
+}
+
+/// The gaps are measured once per pass, before the logic pass, and the
+/// same measure feeds the wake and the schedule. Read by lines from text
+/// with either line ending.
+#[test]
+fn one_measure_of_the_gaps_feeds_the_wake_and_the_schedule() {
+    let text = include_str!("../app.rs").replace("\r\n", "\n");
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let body = |signature: &str| -> Vec<&str> {
+        let start = lines
+            .iter()
+            .position(|line| line.starts_with(signature))
+            .unwrap_or_else(|| panic!("{signature}"));
+        lines[start..]
+            .iter()
+            .take_while(|line| **line != "}")
+            .copied()
+            .collect()
+    };
+    let logic = body("fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame)");
+    let at = |needle: &str| logic.iter().position(|line| line.contains(needle));
+    let measured = at("measure_gaps(").expect("one measure");
+    assert_eq!(
+        logic
+            .iter()
+            .filter(|line| line.contains("measure_gaps("))
+            .count(),
+        1
+    );
+    let woke = at("schedule::woke(gaps)").expect("the wake from it");
+    let pass = at("on_logic(").expect("the logic pass");
+    let schedule = at("pass_schedule(gaps)").expect("the schedule from it");
+    assert!(measured < woke && woke < pass && pass < schedule);
+    // The idle count reads the same measure, stored for the logic pass.
+    let stored = at("self.gaps_now = gaps;").expect("the count's gaps from it");
+    assert!(measured < stored && stored < pass);
+    let scheduled = body("fn pass_schedule(");
+    assert!(!scheduled.iter().any(|line| line.contains("clocks.replace")));
+}
+
+// ---- the loop's wait ----
+
+thread_local! {
+    /// Whether the rig's keeper has no loop.
+    static NO_LOOP: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+fn rig_no_loop(_keeper: &Keeper) -> bool {
+    NO_LOOP.with(std::cell::Cell::get)
+}
+
+/// An install rig whose keeper's loop is `alive` (scripted), pressed and
+/// its read served, after the pass at 100 ms that meets the loop.
+fn loop_rig(name: &str) -> DownloadRig {
+    let mut rig = install_rig(name);
+    rig.app.install_seam.no_loop = rig_no_loop;
+    NO_LOOP.with(|no_loop| no_loop.set(false));
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(100);
+    let phase = rig.app.installing.pending.as_ref().map(|p| p.phase);
+    assert!(matches!(phase, Some(Phase::LoopWait { .. })), "{phase:?}");
+    assert!(!rig.app.installing.sealed);
+    rig
+}
+
+#[test]
+fn a_loop_still_ending_is_waited_for_and_then_the_install_begins() {
+    let mut rig = loop_rig("loop-wait");
+    rig.at(200);
+    assert!(!rig.app.installing.sealed, "the loop still ends");
+    NO_LOOP.with(|no_loop| no_loop.set(true));
+    rig.at(300);
+    assert!(rig.app.installing.sealed);
+}
+
+/// A read the driver made by itself during the wait publishes FAILED with
+/// no new ticket: nothing begins, also once the loop is gone.
+#[test]
+fn a_failed_read_published_during_the_loop_wait_begins_nothing() {
+    let mut rig = loop_rig("loop-failed");
+    rig.driver.serve_refreshes(LastRead::Failed);
+    NO_LOOP.with(|no_loop| no_loop.set(true));
+    rig.at(200);
+    assert!(rig.app.installing.pending.is_none());
+    assert!(!rig.app.installing.sealed);
+}
+
+/// The driver's latest read counts: one that failed after the press's
+/// answered read drops the press while the loop still ends.
+#[test]
+fn a_failed_read_after_the_answered_one_drops_the_press() {
+    let mut rig = loop_rig("loop-failed-later");
+    rig.driver.serve_refreshes(LastRead::Failed);
+    rig.at(200);
+    assert!(rig.app.installing.pending.is_none());
+    NO_LOOP.with(|no_loop| no_loop.set(true));
+    rig.at(300);
+    assert!(!rig.app.installing.sealed);
+}
+
+#[test]
+fn the_loop_wait_ends_at_its_bound() {
+    let mut rig = loop_rig("loop-bound");
+    let bound = super::install::ask_again_bound(System::Macos);
+    let bound = u64::try_from(bound.as_millis()).expect("ms");
+    rig.at(100 + bound);
+    assert!(
+        rig.app.installing.pending.is_some(),
+        "not past its bound yet"
+    );
+    rig.at(100 + bound + 1);
+    assert!(rig.app.installing.pending.is_none());
+    NO_LOOP.with(|no_loop| no_loop.set(true));
+    rig.at(100 + bound + 2);
+    assert!(!rig.app.installing.sealed);
+}
+
+// ---- the hand-on ----
+
+/// A scripted install rig on 버전 under an offer, whose press started a
+/// held download at 0 ms; the window shown and focused.
+fn hand_on_rig(name: &str) -> DownloadRig {
+    let mut rig = scripted_install(name);
+    rig.found(signed_find("0.2.0"));
+    rig.app.set_screen(&rig.ctx, Screen::Version);
+    rig.at(0);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+    rig.app.ask_install();
+    assert_eq!(take_download_spawns(), 1);
+    assert!(rig.app.installing.pressed_download);
+    rig
+}
+
+/// The download's verdict is read in the pass at `ms`, the window as given.
+fn verdict_at(rig: &mut DownloadRig, ms: u64, visible: Option<bool>, focused: Option<bool>) {
+    run_held_download();
+    rig.logic_at(ms, visible, focused);
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+}
+
+fn handed_on(rig: &DownloadRig) -> bool {
+    rig.app
+        .installing
+        .pending
+        .is_some_and(|pending| pending.hand_on)
+}
+
+#[test]
+fn a_pressed_download_that_ends_ready_goes_on_to_install_without_another_press() {
+    let mut rig = hand_on_rig("hand-on");
+    let presses = rig.app.install_presses;
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    assert!(handed_on(&rig));
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.sealed);
+    assert_eq!(rig.app.install_presses, presses);
+}
+
+#[test]
+fn the_hand_on_reads_the_extension_again_before_it_seals() {
+    let mut rig = hand_on_rig("hand-on-read");
+    let before = rig.driver.refreshes();
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    assert_eq!(rig.driver.refreshes(), before + 1);
+    rig.at(150);
+    assert!(!rig.app.installing.sealed);
+}
+
+#[test]
+fn ready_is_never_shown_between_downloading_and_installing_in_a_hand_on() {
+    let mut rig = hand_on_rig("hand-on-shown");
+    let version = version_of("0.2.0");
+    assert_eq!(rig.app.install_shown, InstallShown::Downloading(version));
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    assert_eq!(rig.app.install_shown, InstallShown::Installing(version));
+}
+
+/// The verdict's pass withholds the hand-on unless the window is visible,
+/// focused, on 버전 and Garim launches no successor; the file then rests
+/// at `Ready`.
+fn rests_at_ready(
+    name: &str,
+    set_up: impl FnOnce(&mut DownloadRig),
+    visible: Option<bool>,
+    focused: Option<bool>,
+) {
+    let mut rig = hand_on_rig(name);
+    set_up(&mut rig);
+    // A hand-on begun and dropped in the same pass would still have
+    // cleared the reader end; with the count unknown nothing else does.
+    readers_at(ReaderCount::Unknown, None);
+    rig.app.installing.held = true;
+    verdict_at(&mut rig, 100, visible, focused);
+    assert!(rig.app.installing.held, "{name}: no hand-on was begun");
+    assert!(rig.app.installing.pending.is_none(), "{name}");
+    assert!(
+        !rig.app.installing.pressed_download,
+        "{name}: the mark is taken"
+    );
+    let shown = rig.app.install_shown;
+    assert!(
+        !matches!(shown, InstallShown::Installing(_)),
+        "{name}: {shown:?}"
+    );
+}
+
+#[test]
+fn a_download_that_ends_while_another_screen_is_shown_rests_at_ready() {
+    rests_at_ready(
+        "other-screen",
+        |rig| rig.app.set_screen(&rig.ctx, Screen::Settings),
+        Some(true),
+        Some(true),
+    );
+}
+
+#[test]
+fn a_download_that_ends_behind_a_window_hidden_to_the_tray_rests_at_ready() {
+    rests_at_ready(
+        "hidden",
+        |rig| rig.app.hidden = true,
+        Some(true),
+        Some(true),
+    );
+}
+
+#[test]
+fn a_download_that_ends_while_the_window_is_not_visible_or_its_visibility_is_unknown_rests_at_ready()
+ {
+    rests_at_ready("not-visible", |_| {}, Some(false), Some(true));
+    rests_at_ready("visibility-unknown", |_| {}, None, Some(true));
+}
+
+#[test]
+fn a_download_that_ends_while_the_window_has_no_focus_or_its_focus_is_unknown_rests_at_ready() {
+    rests_at_ready("no-focus", |_| {}, Some(true), Some(false));
+    rests_at_ready("focus-unknown", |_| {}, Some(true), None);
+}
+
+/// The reports of the verdict's own pass are read, not the pass before.
+#[test]
+fn a_verdict_read_in_the_pass_the_window_loses_the_focus_rests_at_ready() {
+    rests_at_ready("focus-lost", |rig| rig.at(50), Some(true), Some(false));
+}
+
+#[test]
+fn a_verdict_read_while_a_restart_is_launching_begins_nothing() {
+    rests_at_ready(
+        "launching",
+        |rig| rig.app.attempt = Attempt::Launching,
+        Some(true),
+        Some(true),
+    );
+}
+
+#[test]
+fn a_restart_that_failed_earlier_in_the_run_does_not_withhold() {
+    let mut rig = hand_on_rig("restart-failed");
+    rig.app.attempt = Attempt::Failed;
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    assert!(handed_on(&rig));
+}
+
+#[test]
+fn a_wake_seen_in_the_verdicts_own_pass_withholds() {
+    rests_at_ready(
+        "wake-same-pass",
+        |rig| rig.app.woke_now = true,
+        Some(true),
+        Some(true),
+    );
+}
+
+/// A wake in the verdict's own pass withholds the hand-on before it is
+/// decided: no read of the extension is asked for it, and the remembered
+/// reader end stays.
+#[test]
+fn a_wake_seen_in_the_verdicts_own_pass_asks_no_read_and_keeps_the_reader_end() {
+    let mut rig = hand_on_rig("wake-no-read");
+    // Unknown, so that only a hand-on could clear the reader end.
+    readers_at(ReaderCount::Unknown, None);
+    rig.app.installing.held = true;
+    let before = rig.driver.refreshes();
+    rig.app.woke_now = true;
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    assert_eq!(rig.driver.refreshes(), before, "no read is asked");
+    assert!(rig.app.installing.held, "the reader end stays");
+}
+
+#[test]
+fn a_wake_during_the_download_leaves_ready() {
+    rests_at_ready(
+        "wake-before",
+        |rig| {
+            rig.app.woke_now = true;
+            rig.at(50);
+        },
+        Some(true),
+        Some(true),
+    );
+}
+
+#[test]
+fn leaving_and_returning_to_the_version_screen_before_the_verdict_still_goes_on() {
+    let mut rig = hand_on_rig("leave-return");
+    rig.app.set_screen(&rig.ctx, Screen::Settings);
+    rig.at(50);
+    rig.app.set_screen(&rig.ctx, Screen::Version);
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    assert!(handed_on(&rig));
+}
+
+/// A hand-on's pending press is dropped in any pass before `begin` in
+/// which the window is hidden, not reported visible or without the focus
+/// (each, also a report that turns unknown); a press's own is not.
+#[test]
+fn a_hand_ons_pending_press_is_dropped_when_the_window_is_hidden_is_no_longer_reported_visible_or_loses_the_focus_before_begin()
+ {
+    let cases: [(&str, Option<bool>, Option<bool>, bool); 5] = [
+        ("hidden", Some(true), Some(true), true),
+        ("not-visible", Some(false), Some(true), false),
+        ("visibility-unknown", None, Some(true), false),
+        ("no-focus", Some(true), Some(false), false),
+        ("focus-unknown", Some(true), None, false),
+    ];
+    for (case, visible, focused, hide) in cases {
+        let mut rig = hand_on_rig(&format!("hand-on-drop-{case}"));
+        verdict_at(&mut rig, 100, Some(true), Some(true));
+        assert!(handed_on(&rig), "{case}");
+        rig.app.hidden = hide;
+        rig.logic_at(150, visible, focused);
+        assert!(rig.app.installing.pending.is_none(), "{case}");
+    }
+    let mut rig = install_rig("press-kept");
+    rig.app.ask_install();
+    rig.logic_at(150, Some(true), Some(false));
+    assert!(
+        rig.app.installing.pending.is_some(),
+        "a press's own is kept"
+    );
+}
+
+/// From the seal on, a hand-on is a pressed install like any other: the
+/// focus lost keeps it, leaving 버전 ends it.
+#[test]
+fn after_the_seal_a_hand_on_is_ended_and_kept_by_the_same_acts_as_any_pressed_install() {
+    let mut rig = hand_on_rig("hand-on-sealed");
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.sealed);
+    rig.logic_at(300, Some(true), Some(false));
+    assert!(rig.app.installing.sealed, "losing the focus keeps it");
+    rig.app.set_screen(&rig.ctx, Screen::Settings);
+    assert!(!rig.app.installing.sealed, "leaving 버전 ends it");
+}
+
+#[test]
+fn a_hand_on_that_could_not_begin_is_not_tried_again_and_a_new_press_gets_its_own_hand_on() {
+    let mut rig = hand_on_rig("hand-on-once");
+    rig.switch_off();
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.pending.is_none());
+    rig.switch_on();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    for ms in [300, 400] {
+        rig.at(ms);
+        assert!(rig.app.installing.pending.is_none(), "{ms}");
+    }
+    rig.app.ask_install();
+    let own = rig.app.installing.pending.expect("a press of its own");
+    assert!(!own.hand_on);
+}
+
+#[test]
+fn a_hand_on_that_cannot_begin_ends_as_a_press_on_ready_would() {
+    let version = version_of("0.2.0");
+    let mut rig = hand_on_rig("hand-on-reader");
+    readers_at(ReaderCount::Known(1), Some(rig.start));
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(150);
+    assert_eq!(rig.app.install_shown, InstallShown::ReadyHeld(version));
+    let mut rig = hand_on_rig("hand-on-off");
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    rig.switch_off();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(150);
+    let off = InstallShown::NotHere(InstallNotHere::CameraOff, version);
+    assert_eq!(rig.app.install_shown, off);
+}
+
+#[test]
+fn a_file_left_ready_by_a_postponement_or_a_withheld_hand_on_is_not_begun_again_by_itself() {
+    let mut rig = hand_on_rig("withheld");
+    verdict_at(&mut rig, 100, Some(true), Some(false));
+    for ms in [200, 300, 400] {
+        rig.at(ms);
+        assert!(rig.app.installing.pending.is_none(), "{ms}");
+    }
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+}
+
+/// A restart drops a hand-on's pending press before the lock's release: a
+/// guard, built by setting the state directly.
+#[test]
+fn a_restart_drops_a_pending_press_before_it_releases_the_lock() {
+    let mut rig = hand_on_rig("hand-on-restart");
+    verdict_at(&mut rig, 100, Some(true), Some(true));
+    assert!(handed_on(&rig));
+    rig.acting(150, |app, ctx, now| app.fire(ctx, now));
+    assert!(rig.app.installing.pending.is_none());
+}
+
+#[test]
+fn a_verdict_read_on_the_stop_path_takes_the_mark_and_begins_nothing() {
+    let mut rig = hand_on_rig("stop-path");
+    run_held_download();
+    rig.app.stop_download();
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+    assert!(!rig.app.installing.pressed_download);
+    rig.at(100);
+    assert!(rig.app.installing.pending.is_none());
+}
+
+#[test]
+fn the_mark_is_set_by_the_press_and_not_where_a_download_starts() {
+    let mut rig = scripted_install("mark");
+    rig.found(signed_find("0.2.0"));
+    rig.app.start_download();
+    assert!(matches!(rig.app.download, Download::Running { .. }));
+    assert!(!rig.app.installing.pressed_download);
+}
+
+#[test]
+fn downloading_never_shows_the_leaving_sentence() {
+    let mut rig = hand_on_rig("downloading-sentence");
+    assert!(!leaving(&mut rig.app));
+}
+
+// ---- the last window ----
+
+/// An app on the main screen whose machine has shown the last window for
+/// `at_path`, after one drawn pass: its tree.
+fn last_window_app(at_path: AtPath) -> (egui::Context, App, Tree) {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.installing.last_window = Some(at_path);
+    let tree = pass_of(&ctx, &mut app);
+    (ctx, app, tree)
+}
+
+fn drawn_text(tree: &Tree, app: &App, id: &str) -> bool {
+    tree.texts().contains(&app.strings.label(id))
+}
+
+#[test]
+fn the_last_window_is_drawn_instead_of_any_screen_and_its_close_exits() {
+    let at_path = AtPath::Nothing;
+    let swap = Outcome::Swapped(crate::platform::Swapped::NoAppInPlace { at_path });
+    let (mut rig, _) = swapping_rig("last-window", install_inline, swap);
+    rig.at(5500);
+    assert_eq!(rig.app.installing.last_window, Some(at_path));
+    let tree = pass_of(&rig.ctx, &mut rig.app);
+    assert!(drawn_text(&tree, &rig.app, "about-last-title"));
+    assert!(!shows_main(&rig.app, &tree), "no screen is drawn");
+    assert!(
+        drawn_text(&tree, &rig.app, "about-update-releases"),
+        "the releases row"
+    );
+    let commands_of = |rig: &mut DownloadRig, ms: u64, close: bool| {
+        let at = rig.instant(ms);
+        let app = &mut rig.app;
+        rig.ctx
+            .run_logic(&input(Some(true), close, Vec::new()), |ctx| {
+                app.on_logic(ctx, at)
+            })
+            .viewport_commands
+            .get(&ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let closed = commands_of(&mut rig, 5600, true);
+    assert!(rig.app.installing.last_window_closed);
+    assert!(closed.contains(&ViewportCommand::CancelClose));
+    assert!(!rig.app.quitting, "the machine exits, not the close");
+    let exited = commands_of(&mut rig, 5700, false);
+    assert!(rig.app.installing.exiting && rig.app.quitting);
+    assert!(exited.contains(&ViewportCommand::Close));
+}
+
+#[test]
+fn nothing_or_a_refused_bundle_at_the_path_shows_the_install_again_text() {
+    use crate::platform::InPlaceRefusal;
+    for at_path in [
+        AtPath::Nothing,
+        AtPath::RefusedBundle(InPlaceRefusal::Links),
+    ] {
+        let (_, app, tree) = last_window_app(at_path);
+        for id in ["about-last-title", "about-last-body"] {
+            assert!(drawn_text(&tree, &app, id), "{at_path:?}: {id}");
+        }
+        for id in ["about-last-unknown-title", "about-last-unknown-body"] {
+            assert!(!drawn_text(&tree, &app, id), "{at_path:?}: {id}");
+        }
+    }
+}
+
+/// The unknown path's window says that the update was interrupted, that
+/// Garim may or may not be in place and what to do, and not the other
+/// text, which states that Garim must be installed again.
+#[test]
+fn the_unknown_path_window_says_interrupted_may_or_may_not_be_in_place_and_what_to_do() {
+    let (_, app, tree) = last_window_app(AtPath::Unknown);
+    for id in ["about-last-unknown-title", "about-last-unknown-body"] {
+        assert!(drawn_text(&tree, &app, id), "{id}");
+    }
+    for id in ["about-last-title", "about-last-body"] {
+        assert!(!drawn_text(&tree, &app, id), "{id}");
+    }
+}
+
+#[test]
+fn command_w_and_escape_close_the_last_window() {
+    let command_w = vec![Event::Key {
+        key: Key::W,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::MAC_CMD,
+    }];
+    for events in [command_w, pressed(Key::Escape, false)] {
+        let (ctx, mut app, _) = last_window_app(AtPath::Nothing);
+        assert!(!app.installing.last_window_closed);
+        frame(&ctx, events, |ui| app.both(ui));
+        assert!(app.installing.last_window_closed);
+    }
+}
+
+/// With no tray a close would quit at once: the last window's close is
+/// seen by the machine first, and a close Garim's own exit sent passes.
+#[test]
+fn closing_the_last_window_is_seen_by_the_machine_before_anything_quits() {
+    let (ctx, mut app, _) = last_window_app(AtPath::Unknown);
+    assert!(app.tray.is_none());
+    let _ = ctx.run_logic(&input(Some(true), false, Vec::new()), |ctx| {
+        app.on_close_request(ctx);
+    });
+    assert!(app.installing.last_window_closed);
+    assert!(!app.quitting);
+    app.quitting = true;
+    let sent = ctx
+        .run_logic(&input(Some(true), false, Vec::new()), |ctx| {
+            app.on_close_request(ctx);
+        })
+        .viewport_commands
+        .get(&ViewportId::ROOT)
+        .cloned()
+        .unwrap_or_default();
+    assert!(!sent.contains(&ViewportCommand::CancelClose));
+}
+
+// ---- the red team's cases ----
+
+/// A rig whose attempt on 0.2.0 failed at its unreadable zip (tried 0.2.0,
+/// "again"), and whose newer 0.3.0 file is then ready and shown `Ready`.
+fn after_a_failed_attempt(name: &str) -> DownloadRig {
+    let unreadable = Outcome::Prepared(crate::updater::Prepared::Unreadable);
+    let mut rig = sealed_rig(name, install_inline, vec![unreadable]);
+    to_prepare(&mut rig);
+    rig.at(5400);
+    let old = version_of("0.2.0");
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Failed(InstallRetry::Again, old)
+    );
+    rig.script.find(signed_find("0.3.0"));
+    let file = crate::updater::update_file(&signed_find("0.3.0")).expect("a file");
+    let path = rig.dir.join(&file.name);
+    rig.app.download = Download::Ready { file, path };
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5500)));
+    rig.at(5500);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.3.0"))
+    );
+    rig
+}
+
+#[test]
+fn a_pending_press_after_an_earlier_attempt_shows_the_ready_files_version() {
+    let mut rig = after_a_failed_attempt("pending-after-failure");
+    rig.app.ask_install();
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Installing(version_of("0.3.0"))
+    );
+    rig.at(5600);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Installing(version_of("0.3.0"))
+    );
+}
+
+/// A hand-on that pends while an earlier attempt still drains (its file
+/// record kept for the drain's report) is about the ready file: the
+/// version shown is the ready one, not the drained attempt's.
+#[test]
+fn a_hand_on_pending_during_an_earlier_drain_shows_the_ready_files_version() {
+    let mut rig = sealed_rig("pending-during-drain", install_held, vec![]);
+    to_prepare(&mut rig);
+    rig.app.woke_now = true;
+    rig.at(5400);
+    assert!(!rig.app.installing.sealed);
+    assert!(rig.app.installing.job.is_some(), "the prepare drains");
+    let drained = rig.app.installing.zip.as_ref().map(|zip| zip.version);
+    assert_eq!(drained, Some(version_of("0.2.0")));
+    rig.script.find(signed_find("0.3.0"));
+    let file = crate::updater::update_file(&signed_find("0.3.0")).expect("a file");
+    let path = rig.dir.join(&file.name);
+    rig.app.download = Download::Ready { file, path };
+    let now = rig.instant(5450);
+    rig.app.begin_pending(true, now);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Installing(version_of("0.3.0"))
+    );
+    run_held_install();
+}
+
+/// v1 failed and shown; v2 pressed, sealed and left: while the machine
+/// drains, `Installing` stands, never a button a press would meet `Busy` on.
+#[test]
+fn a_failure_of_an_earlier_version_does_not_open_a_later_drain() {
+    let mut rig = after_a_failed_attempt("later-drain");
+    queued_jobs(&mut rig.app, install_held, vec![]);
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5600)));
+    rig.at(5600);
+    assert!(rig.app.installing.sealed);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(10_700)));
+    rig.at(10_700);
+    assert!(rig.app.installing.job.is_some(), "the prepare job is out");
+    rig.app.woke_now = true;
+    rig.at(10_750);
+    assert!(!rig.app.installing.sealed);
+    let shown = rig.app.install_shown;
+    assert_eq!(shown, InstallShown::Installing(version_of("0.3.0")));
+}
+
+/// A wait for a loop past its bound is dropped before `begin` is asked
+/// again, though the loop has just gone.
+#[test]
+fn a_loop_wait_past_its_bound_begins_nothing() {
+    let mut rig = loop_rig("loop-past-bound");
+    let bound = super::install::ask_again_bound(System::Macos);
+    let bound = u64::try_from(bound.as_millis()).expect("ms");
+    NO_LOOP.with(|no_loop| no_loop.set(true));
+    readers_at(ReaderCount::Known(0), Some(rig.instant(100 + bound + 1)));
+    rig.at(100 + bound + 1);
+    assert!(rig.app.installing.pending.is_none());
+    assert!(!rig.app.installing.sealed);
+}
+
+/// A wait for the set-up past its bound is dropped before a new read is
+/// asked, though the set-up has just come to rest.
+#[test]
+fn a_setup_wait_past_its_bound_takes_no_new_read() {
+    let mut rig = install_rig("setup-past-bound");
+    rig.driver.set_requests_at_rest(false);
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(100);
+    let bound = super::install::ask_again_bound(System::Macos);
+    let bound = u64::try_from(bound.as_millis()).expect("ms");
+    let asked = rig.driver.refreshes();
+    rig.driver.set_requests_at_rest(true);
+    rig.at(100 + bound + 1);
+    assert_eq!(rig.driver.refreshes(), asked, "no new read");
+    assert!(rig.app.installing.pending.is_none());
+}
+
+/// The remembered reader end is cleared by a known zero, by a failure and
+/// by the ready file's end; an unknown count keeps it.
+#[test]
+fn held_is_cleared_by_a_known_zero_a_failure_and_the_files_end() {
+    // In a pass a known zero clears the bit before any end is read (and
+    // while sealed only a known zero lets the install go on), so a
+    // failure's own clearing is seen at the end's application, with the
+    // count unknown.
+    let mut rig = install_rig("held-failure");
+    readers_at(ReaderCount::Unknown, None);
+    rig.app.installing.held = true;
+    let put_back = crate::updater::Ended::PutBack(crate::platform::PutBackFor::SecondRename);
+    let now = rig.instant(100);
+    rig.app.after_end(&put_back, now);
+    assert!(!rig.app.installing.held, "a failure clears it");
+
+    let mut rig = install_rig("held-file-end");
+    rig.app.installing.held = true;
+    let path = match &rig.app.download {
+        Download::Ready { path, .. } => path.clone(),
+        _ => panic!("a ready file"),
+    };
+    rig.acting(100, |app, ctx, _| {
+        let mut parts = AppParts {
+            app,
+            ctx: Some(ctx),
+        };
+        parts.remove_zip(&path);
+    });
+    assert!(!rig.app.installing.held, "the file's end clears it");
+
+    let mut rig = install_rig("held-zero");
+    rig.app.installing.held = true;
+    readers_at(ReaderCount::Known(0), Some(rig.instant(100)));
+    rig.at(100);
+    assert!(!rig.app.installing.held, "a known zero clears it");
+}
+
+/// The seal writes a choice still owed before the writers are sealed: a
+/// choice made before the install is not lost to it.
+#[test]
+fn the_seal_writes_an_owed_choice_before_it_seals_the_writers() {
+    let scratch = Scratch::new("seal-flush");
+    let path = scratch.file();
+    let mut rig = install_rig("seal-flush");
+    rig.app.saved.path = Some(path.clone());
+    let choice = styled(CoverStyle::Emoji);
+    rig.app.choose(choice, rig.instant(50));
+    rig.acting(100, |app, ctx, _| {
+        let mut parts = AppParts {
+            app,
+            ctx: Some(ctx),
+        };
+        parts.seal(true);
+    });
+    assert!(rig.app.saved.sealed);
+    assert_eq!(written(&path), Some(choice));
+}
+
+/// A failing end that comes when no file record is left has no version to
+/// name: the failure already shown stays rather than being wiped.
+#[test]
+fn a_failing_end_with_no_file_record_keeps_the_remembered_failure() {
+    let mut rig = install_rig("failure-no-record");
+    readers_at(ReaderCount::Unknown, None);
+    let remembered = (InstallRetry::Again, version_of("0.2.0"));
+    rig.app.installing.failed = Some(remembered);
+    rig.app.installing.zip = None;
+    let put_back = crate::updater::Ended::PutBack(crate::platform::PutBackFor::SecondRename);
+    let now = rig.instant(100);
+    rig.app.after_end(&put_back, now);
+    assert_eq!(rig.app.installing.failed, Some(remembered));
+}
+
+/// A discard that cannot be started after the unseal leaves only a held
+/// answer: the machine is still stepped and its report is shown.
+#[test]
+fn a_discard_that_cannot_be_started_after_an_unseal_still_reaches_its_report() {
+    let ready = Outcome::Prepared(crate::updater::Prepared::Ready);
+    let mut rig = sealed_rig("discard-not-started", install_inline, vec![ready]);
+    to_prepare(&mut rig);
+    rig.at(5400);
+    rig.app.install_seam.spawn = install_no_thread;
+    rig.app.woke_now = true;
+    rig.at(5420);
+    assert!(!rig.app.installing.sealed);
+    assert_eq!(rig.app.installing.held_answer, Some(Outcome::NotStarted));
+    rig.at(5450);
+    let failed = InstallShown::Failed(InstallRetry::Again, version_of("0.2.0"));
+    assert_eq!(rig.app.install_shown, failed);
+}
+
+/// The unread place is logged once per press, where the press ends on it,
+/// and the conditions' snapshot logs nothing (it is built every step).
+#[test]
+fn the_unread_place_is_logged_once_per_press() {
+    let mut rig = install_rig("unread-place");
+    rig.app.place = PlaceRead::Unread;
+    let lines = crate::test_log::captured(|| {
+        rig.app.ask_install();
+        rig.driver.serve_refreshes(LastRead::Answered);
+        for ms in [100, 200, 300] {
+            rig.at(ms);
+        }
+    });
+    let count = lines.matches("the install place was not read").count();
+    assert_eq!(count, 1, "{lines}");
+    let source = include_str!("install.rs").replace("\r\n", "\n");
+    let start = source.find("fn snapshot(").expect("the snapshot");
+    let end = start + source[start..].find("\n    }\n").expect("its end");
+    assert!(!source[start..end].contains("tracing::"));
+}
+
+/// While the machine only drains (unsealed, a discard still out) leaving
+/// 버전 stops nothing, so the sentence that says it would is not shown.
+#[test]
+fn a_drain_alone_does_not_say_that_leaving_stops_the_installation() {
+    let unmoved = crate::platform::Unmoved::Place;
+    let swap = Outcome::Swapped(crate::platform::Swapped::NothingMoved(unmoved));
+    let (mut rig, _) = swapping_rig("drain-no-leaving", install_inline, swap.clone());
+    rig.app.install_seam.spawn = install_held;
+    rig.app.install_seam.run = Arc::new(move |job, _, _, _| match job {
+        Job::Discard => Outcome::Discarded(true),
+        _ => swap.clone(),
+    });
+    rig.at(5500);
+    assert!(rig.app.installing.job.is_some(), "the discard drains");
+    assert!(!rig.app.installing.sealed && !rig.app.installing.handed_over);
+    assert!(!rig.app.installing.leaving_stops());
+    // Set directly: a change of screen is a demand of its own.
+    rig.app.screen = Screen::Version;
+    assert!(
+        rig.app.update_look().is_some(),
+        "the version screen is drawn"
+    );
+    assert!(!leaving(&mut rig.app));
+    run_held_install();
+}
+
+/// After a swap that moved nothing the machine drains its discard: a newer
+/// version made ready meanwhile shows the failure and no button (a press
+/// would meet `Busy`); once the drain ends, the newer version's state.
+#[test]
+fn a_newer_version_ready_while_the_drain_runs_shows_the_failure_and_no_button() {
+    let unmoved = crate::platform::Unmoved::Place;
+    let swap = Outcome::Swapped(crate::platform::Swapped::NothingMoved(unmoved));
+    let (mut rig, _) = swapping_rig("drain-newer", install_inline, swap.clone());
+    rig.app.install_seam.spawn = install_held;
+    rig.app.install_seam.run = Arc::new(move |job, _, _, _| match job {
+        Job::Discard => Outcome::Discarded(true),
+        _ => swap.clone(),
+    });
+    rig.at(5500);
+    let failed = InstallShown::Failed(InstallRetry::Again, version_of("0.2.0"));
+    assert_eq!(rig.app.install_shown, failed);
+    assert!(rig.app.installing.job.is_some(), "the discard drains");
+    rig.script.find(signed_find("0.3.0"));
+    let file = crate::updater::update_file(&signed_find("0.3.0")).expect("a file");
+    let path = rig.dir.join(&file.name);
+    rig.app.download = Download::Ready { file, path };
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5550)));
+    rig.at(5550);
+    assert_eq!(rig.app.install_shown, failed, "no button while it drains");
+    run_held_install();
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5600)));
+    rig.at(5600);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.3.0"))
+    );
+}
+
+// ---- the unattended update: the automatic download and the idle count ----
+
+/// Each end of a check, as `read_updates` sees it, owes or clears the one
+/// automatic download as the design's rules say: a find with a file owes
+/// it with the setting on; an end up to date, a find with no file for
+/// this system, an end with the setting off and an end that meets a
+/// running download of the found version clear it; a failed end leaves
+/// it; and nothing changes while no check ended.
+#[test]
+fn the_owed_download_follows_each_end_of_a_check() {
+    let mut rig = download_rig("owed-rules");
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    let end = |rig: &mut DownloadRig| {
+        rig.app.read_updates();
+        rig.app.download_owed
+    };
+    rig.script.find(signed_find("0.2.0"));
+    assert!(end(&mut rig), "a find with a file owes");
+    assert!(rig.app.check_ended);
+    assert!(end(&mut rig), "no end: kept");
+    assert!(!rig.app.check_ended);
+    rig.script.finish(UpdateState::Failed(FailureKind::Connect));
+    assert!(end(&mut rig), "a failed end leaves it");
+    rig.script.up_to_date();
+    assert!(!end(&mut rig), "an end up to date clears it");
+    rig.script.find(signed_find("0.2.0"));
+    assert!(end(&mut rig));
+    rig.script.find(found("0.2.0", false));
+    assert!(!end(&mut rig), "a find with no file clears it");
+    rig.script.find(signed_find("0.2.0"));
+    assert!(end(&mut rig));
+    rig.app.saved.user.auto_update = AutoUpdate::Off;
+    rig.script.find(signed_find("0.2.0"));
+    assert!(!end(&mut rig), "an end with the setting off clears it");
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    let _running = planted_download(&mut rig.app, &signed_find("0.2.0"));
+    rig.script.find(signed_find("0.2.0"));
+    assert!(
+        !end(&mut rig),
+        "a running download of the version uses it up"
+    );
+    rig.script.find(signed_find("0.3.0"));
+    assert!(
+        end(&mut rig),
+        "a running download of another version does not"
+    );
+}
+
+/// A download that runs is never replaced: a second start answers that it
+/// started nothing, spawns nothing, and the running download keeps its
+/// channel.
+#[test]
+fn start_download_while_one_runs_changes_nothing() {
+    let mut rig = download_rig("start-while-running");
+    rig.found(signed_find("0.2.0"));
+    let (sender, _stop) = planted_download(&mut rig.app, &signed_find("0.2.0"));
+    take_download_spawns();
+    assert!(!rig.app.start_download());
+    assert_eq!(take_download_spawns(), 0);
+    let delivered = sender.send(Err(DownloadError::Stopped));
+    assert!(delivered.is_ok(), "the planted download's channel is kept");
+    assert!(matches!(rig.app.download, Download::Running { .. }));
+}
+
+/// The install's rig with 자동 업데이트 on: a find starts the download by
+/// itself (held until `run_held_download`). Shown passes are made first,
+/// at the rig's start, so the place is read before any find.
+fn auto_rig(name: &str) -> DownloadRig {
+    let rig = auto_rig_with(name, |_| {});
+    assert!(rig.app.place_read().is_some(), "the place is read");
+    rig
+}
+
+/// [`auto_rig`] with `before` applied before its first pass.
+fn auto_rig_with(name: &str, before: impl FnOnce(&mut DownloadRig)) -> DownloadRig {
+    let mut rig = scripted_install(name);
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    before(&mut rig);
+    // Two, at the rig's start: the first asks for the place, the second
+    // takes its answer.
+    rig.logic_at(0, Some(true), Some(true));
+    rig.logic_at(0, Some(true), Some(true));
+    take_download_spawns();
+    rig
+}
+
+impl DownloadRig {
+    /// A pass at `ms` of a window hidden to the tray as the product hides
+    /// it (hidden first when it is not), reported not visible, unfocused.
+    /// A window only reported not visible (minimised, covered) is not
+    /// hidden.
+    fn hidden_at(&mut self, ms: u64) {
+        if !self.app.hidden {
+            let ctx = self.ctx.clone();
+            self.app.hide(&ctx);
+        }
+        self.logic_at(ms, Some(false), Some(false));
+    }
+
+    /// Hidden passes at each of `ms`; the downloads started meanwhile.
+    fn spawns_over(&mut self, ms: &[u64]) -> usize {
+        for at in ms {
+            self.hidden_at(*at);
+        }
+        take_download_spawns()
+    }
+}
+
+/// [`auto_rig`] with x's file (0.2.0) planted ready before x is found, so
+/// no download starts, then one hidden pass that shows it `Ready`.
+fn ready_auto_rig(name: &str) -> DownloadRig {
+    let mut rig = auto_rig(name);
+    let file = crate::updater::update_file(&signed_find("0.2.0")).expect("a file");
+    let path = rig.dir.join(&file.name);
+    rig.app.download = Download::Ready { file, path };
+    rig.script.find(signed_find("0.2.0"));
+    rig.hidden_at(0);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+    assert_eq!(take_download_spawns(), 0);
+    rig
+}
+
+/// A pressed install of 0.2.0 sealed and ended by the prepare's `answer`
+/// (or the swap's, when `swap`), then the setting turned on and 0.3.0
+/// found: the downloads started in the hidden passes after.
+fn fetched_after_an_end(name: &str, answer: Outcome, swap: bool) -> (DownloadRig, usize) {
+    let mut rig = if swap {
+        let (mut rig, _) = swapping_rig(name, install_inline, answer);
+        rig.at(5480);
+        rig
+    } else {
+        let mut rig = sealed_rig(name, install_inline, vec![answer]);
+        to_prepare(&mut rig);
+        rig.at(5400);
+        rig
+    };
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    take_download_spawns();
+    rig.script.find(signed_find("0.3.0"));
+    let spawns = rig.spawns_over(&[5500, 5600, 5700]);
+    (rig, spawns)
+}
+
+/// The download Garim started by itself and a stale `Offered` press in one
+/// pass start one download; it is not marked pressed, so when it ends
+/// ready on 버전 with the window in use nothing goes on to install.
+#[test]
+fn the_trigger_and_a_stale_offered_press_in_one_pass_start_one_download_not_marked_pressed_and_no_hand_on_follows()
+ {
+    let mut rig = auto_rig("trigger-and-press");
+    rig.app.set_screen(&rig.ctx.clone(), Screen::Version);
+    rig.script.find(signed_find("0.2.0"));
+    rig.at(100);
+    rig.app
+        .set_install_shown(InstallShown::Offered(version_of("0.2.0")));
+    rig.app.ask_install();
+    assert_eq!(take_download_spawns(), 1);
+    assert!(!rig.app.installing.pressed_download);
+    run_held_download();
+    rig.at(200);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+    assert!(rig.app.installing.pending.is_none(), "no hand-on");
+}
+
+#[test]
+fn a_check_that_finds_a_newer_version_starts_one_download_at_once_with_the_setting_on() {
+    let mut rig = auto_rig("auto-start");
+    rig.script.find(signed_find("0.2.0"));
+    rig.logic_at(100, Some(false), Some(false));
+    assert_eq!(take_download_spawns(), 1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Downloading(version_of("0.2.0"))
+    );
+    assert!(!rig.app.installing.pressed_download);
+    for ms in [200, 300, 400] {
+        rig.logic_at(ms, Some(false), Some(false));
+    }
+    assert_eq!(take_download_spawns(), 0, "one download per end");
+}
+
+#[test]
+fn a_failed_check_after_one_that_found_a_version_owes_no_download() {
+    let mut rig = auto_rig("failed-after-find");
+    rig.app.download_seam.spawn = download_inline;
+    *rig.answer.lock().expect("the answer") = Answer::Fail(FailureKind::Timeout);
+    rig.script.find(signed_find("0.2.0"));
+    rig.logic_at(100, Some(false), Some(false));
+    assert_eq!(take_download_spawns(), 1);
+    rig.script.finish(UpdateState::Failed(FailureKind::Connect));
+    for ms in [200, 300, 400] {
+        rig.logic_at(ms, Some(false), Some(false));
+    }
+    assert_eq!(take_download_spawns(), 0);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::FetchFailed(InstallRetry::Again, version_of("0.2.0"))
+    );
+}
+
+/// With the setting off, finds on three days with hidden passes between
+/// them fetch nothing: the version stays offered for a press.
+#[test]
+fn nothing_is_fetched_by_itself_with_the_setting_off_over_simulated_days() {
+    let mut rig = download_rig("off-days");
+    rig.logic_at(0, Some(true), Some(true));
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+    for day in 0..3 {
+        rig.script.find(signed_find("0.2.0"));
+        let at = day * DAY_MS;
+        assert_eq!(rig.spawns_over(&[at + 100, at + 600, at + 1100]), 0);
+    }
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+}
+
+/// Each lasting condition closed withholds the download: the table does
+/// not offer the version, so nothing is fetched.
+#[test]
+fn nothing_is_fetched_by_itself_under_each_lasting_condition_closed() {
+    let not_applications = Place {
+        in_applications: false,
+        same_volume: Some(true),
+        writable: true,
+    };
+    let not_writable = Place {
+        writable: false,
+        ..holds()
+    };
+    let place = |place: Place| {
+        move |rig: &mut DownloadRig| {
+            rig.app.read_place = Arc::new(move || Some(place));
+        }
+    };
+    type Before = Box<dyn FnOnce(&mut DownloadRig)>;
+    let cases: Vec<(&str, Before)> = vec![
+        ("applications", Box::new(place(not_applications))),
+        ("volume", Box::new(place(other_volume()))),
+        ("writable", Box::new(place(not_writable))),
+        (
+            "extension",
+            Box::new(|rig: &mut DownloadRig| rig.switch_off()),
+        ),
+        (
+            "verdict",
+            Box::new(|rig: &mut DownloadRig| {
+                rig.script
+                    .set_verdict(SelfVerdict::Off(SelfOff::NoTeamEntry));
+            }),
+        ),
+        (
+            "host",
+            Box::new(|rig: &mut DownloadRig| rig.app.host = Host::MacNotOffered),
+        ),
+    ];
+    for (case, before) in cases {
+        let mut rig = auto_rig_with(&format!("closed-{case}"), before);
+        rig.script.find(signed_find("0.2.0"));
+        assert_eq!(rig.spawns_over(&[100, 200, 300]), 0, "{case}");
+    }
+}
+
+#[test]
+fn nothing_is_fetched_while_the_sweep_runs_or_after_it_ended_not_clean() {
+    for state in [SweepState::Running, SweepState::NotClean] {
+        let mut rig = auto_rig_with(&format!("sweep-{state:?}"), |rig| {
+            rig.app.sweep = SweepHandle::ended(state);
+        });
+        rig.script.find(signed_find("0.2.0"));
+        assert_eq!(rig.spawns_over(&[100, 200, 300]), 0, "{state:?}");
+    }
+}
+
+/// A development build that plants the screen's state follows no check:
+/// nothing is fetched by itself.
+#[test]
+fn nothing_is_fetched_and_nothing_begins_by_itself_when_the_screen_state_was_planted() {
+    let mut rig = auto_rig("planted");
+    rig.app.install_follows = false;
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[100, 200, 300]), 0);
+    let mut rig = ready_auto_rig("planted-ready");
+    rig.app.install_follows = false;
+    let before = rig.driver.refreshes();
+    rig.hidden_until(500, 2 * FIVE_MINUTES_MS, 500);
+    assert_eq!(rig.driver.refreshes(), before, "no read is asked");
+}
+
+#[test]
+fn nothing_is_fetched_before_a_check_found_a_newer_version() {
+    let mut rig = auto_rig("before-find");
+    assert_eq!(rig.spawns_over(&[100, 200, 300]), 0);
+    rig.script.up_to_date();
+    assert_eq!(rig.spawns_over(&[400, 500, 600]), 0);
+}
+
+/// A failed automatic download is not tried again pass after pass, nor
+/// after a failed check; the next end that finds the version fetches once.
+#[test]
+fn a_failed_automatic_download_is_tried_again_only_when_a_later_check_finds_the_version() {
+    let mut rig = auto_rig("failed-again");
+    rig.app.download_seam.spawn = download_inline;
+    *rig.answer.lock().expect("the answer") = Answer::Fail(FailureKind::Timeout);
+    rig.script.find(signed_find("0.2.0"));
+    let passes: Vec<u64> = (1..40).map(|it| it * 500).collect();
+    assert_eq!(rig.spawns_over(&passes), 1);
+    rig.script.finish(UpdateState::Failed(FailureKind::Connect));
+    assert_eq!(rig.spawns_over(&[30_000, 30_500]), 0);
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[31_000, 31_500, 32_000]), 1);
+}
+
+/// A file refused by its hash is not fetched again in the run.
+#[test]
+fn a_refused_file_is_not_fetched_again_in_the_run() {
+    let mut rig = auto_rig("refused-file");
+    rig.app.download_seam.spawn = download_inline;
+    *rig.answer.lock().expect("the answer") = Answer::Body(b"garim??".to_vec());
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[100, 200]), 1);
+    assert_eq!(rig.app.refused.len(), 1);
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[300, 400, 500]), 0);
+}
+
+#[test]
+fn after_a_stop_in_this_run_no_automatic_download_starts() {
+    let mut rig = auto_rig("after-stop");
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[100]), 1);
+    rig.app.stop_download();
+    assert!(rig.app.download_stopped);
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[200, 300, 400]), 0);
+}
+
+thread_local! {
+    /// The place's read a held spawn kept.
+    static HELD_PLACE: RefCell<Option<Box<dyn FnOnce() + Send>>> = RefCell::new(None);
+}
+
+/// Keeps the place's read until [`run_held_place`].
+fn place_held(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    HELD_PLACE.with(|held| *held.borrow_mut() = Some(job));
+    Ok(())
+}
+
+fn run_held_place() {
+    let job = HELD_PLACE.with(|held| held.borrow_mut().take());
+    job.expect("a held place read")();
+}
+
+/// A find before the place is read and while the extension is unknown
+/// keeps its owed download; the first pass that knows both starts it.
+#[test]
+fn a_check_that_ends_before_the_place_or_the_driver_is_known_starts_its_download_in_the_first_pass_that_knows_them()
+ {
+    let mut rig = scripted_install("unknown-first");
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    rig.app.place_spawn = place_held;
+    rig.driver.set_in_place(false);
+    take_download_spawns();
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[100, 200, 300]), 0);
+    run_held_place();
+    assert_eq!(rig.spawns_over(&[400, 500]), 0, "the extension unknown");
+    rig.driver.set_in_place(true);
+    assert_eq!(rig.spawns_over(&[600]), 1);
+}
+
+/// A check now during a running download of the found version uses the
+/// owed download up: when that download fails, nothing more is fetched.
+#[test]
+fn a_check_now_during_a_running_download_that_then_fails_buys_no_second_download() {
+    let mut rig = auto_rig("check-during");
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[100]), 1);
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[200]), 0);
+    *rig.answer.lock().expect("the answer") = Answer::Fail(FailureKind::Timeout);
+    run_held_download();
+    assert_eq!(rig.spawns_over(&[300, 400, 500]), 0);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::FetchFailed(InstallRetry::Again, version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn a_wake_during_an_automatic_download_starts_no_second_one() {
+    let mut rig = auto_rig("wake-during");
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[100]), 1);
+    rig.app.woke_now = true;
+    assert_eq!(rig.spawns_over(&[200, 300]), 0);
+}
+
+/// With x ready, a find of x + 1 fetches nothing and x stays ready.
+#[test]
+fn with_x_ready_a_check_that_finds_x_plus_one_fetches_nothing_and_the_install_that_follows_is_xs() {
+    let mut rig = ready_auto_rig("x-ready");
+    rig.script.find(signed_find("0.3.0"));
+    assert_eq!(rig.spawns_over(&[100, 200, 300]), 0);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+    let asked = until_read_asked(&mut rig, 500);
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_step(asked + 500, gaps_of(500));
+    let begun = rig.app.installing.zip.as_ref().map(|zip| zip.version);
+    assert_eq!(begun, Some(version_of("0.2.0")));
+    assert_eq!(take_download_spawns(), 0);
+}
+
+#[test]
+fn a_check_that_finds_x_plus_one_while_xs_install_is_sealed_fetches_nothing_nor_after_it_was_postponed()
+ {
+    let abandoned = Outcome::Prepared(crate::updater::Prepared::Abandoned { discarded: true });
+    let mut rig = sealed_rig("sealed-x", install_inline, vec![abandoned]);
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    take_download_spawns();
+    rig.script.find(signed_find("0.3.0"));
+    rig.at(300);
+    assert!(rig.app.installing.sealed);
+    assert_eq!(take_download_spawns(), 0);
+    rig.app.woke_now = true;
+    rig.at(400);
+    assert!(!rig.app.installing.sealed, "postponed by the wake");
+    for ms in [500, 600, 700] {
+        rig.at(ms);
+    }
+    assert_eq!(take_download_spawns(), 0);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+}
+
+/// An end while the setting is off owes nothing: turned on, the version
+/// stays offered with its button until the next end that finds it.
+#[test]
+fn a_check_that_ended_with_the_setting_off_owes_nothing_after_the_setting_is_turned_on() {
+    let mut rig = auto_rig("ended-off");
+    rig.app.saved.user.auto_update = AutoUpdate::Off;
+    rig.script.find(signed_find("0.2.0"));
+    rig.hidden_at(100);
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    assert_eq!(rig.spawns_over(&[200, 300, 400]), 0);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[500]), 1);
+}
+
+#[test]
+fn after_a_put_back_a_later_check_that_finds_the_version_fetches_nothing_and_no_read_is_asked_in_an_hour()
+ {
+    let put_back = crate::platform::PutBackFor::SecondRename;
+    let swap = Outcome::Swapped(crate::platform::Swapped::PutBack(put_back));
+    let (mut rig, spawns) = fetched_after_an_end("put-back", swap, true);
+    assert_eq!(spawns, 0);
+    assert!(matches!(rig.app.install_shown, InstallShown::Failed(_, _)));
+    let before = rig.driver.refreshes();
+    rig.hidden_until(6000, 6000 + 3_600_000, 500);
+    assert_eq!(rig.driver.refreshes(), before, "no read in an hour");
+}
+
+#[test]
+fn after_nothing_moved_a_check_that_finds_x_plus_one_fetches_nothing() {
+    let unmoved = crate::platform::Unmoved::Place;
+    let swap = Outcome::Swapped(crate::platform::Swapped::NothingMoved(unmoved));
+    let (rig, spawns) = fetched_after_an_end("nothing-moved", swap, true);
+    assert_eq!(spawns, 0);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Failed(InstallRetry::Again, version_of("0.2.0"))
+    );
+}
+
+#[test]
+fn after_a_wrong_file_a_check_that_finds_x_plus_one_fetches_it_and_the_unattended_begin_is_x_plus_ones()
+ {
+    let wrong = Outcome::Prepared(crate::updater::Prepared::WrongFile);
+    let (mut rig, spawns) = fetched_after_an_end("wrong-file", wrong, false);
+    assert_eq!(spawns, 1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Downloading(version_of("0.3.0"))
+    );
+    run_held_download();
+    let asked = until_read_asked(&mut rig, 5800);
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_step(asked + 500, gaps_of(500));
+    assert!(rig.app.installing.sealed);
+    let begun = rig.app.installing.zip.as_ref().map(|zip| zip.version);
+    assert_eq!(begun, Some(version_of("0.3.0")));
+}
+
+/// A refusal whose unpacked tree was cleared bars only x's file and does
+/// not spend the run: a check that finds x + 1 fetches it.
+#[test]
+fn after_a_refusal_whose_tree_was_cleared_a_check_that_finds_x_plus_one_fetches_it() {
+    use crate::platform::BundleRefusal;
+    let refused = Outcome::Prepared(crate::updater::Prepared::Refused(
+        BundleRefusal::Signature,
+        true,
+    ));
+    let (rig, spawns) = fetched_after_an_end("refused-cleared", refused, false);
+    assert_eq!(spawns, 1);
+    let spent = rig
+        .app
+        .installing
+        .machine
+        .as_ref()
+        .is_some_and(Install::spent);
+    assert!(!spent, "the run is not spent");
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Downloading(version_of("0.3.0"))
+    );
+}
+
+#[test]
+fn after_a_refusal_whose_tree_was_left_a_check_that_finds_x_plus_one_fetches_nothing() {
+    use crate::platform::BundleRefusal;
+    let refused = Outcome::Prepared(crate::updater::Prepared::Refused(
+        BundleRefusal::Signature,
+        false,
+    ));
+    let (rig, spawns) = fetched_after_an_end("refused-left", refused, false);
+    assert_eq!(spawns, 0);
+    assert!(matches!(
+        rig.app.install_shown,
+        InstallShown::Failed(InstallRetry::ByHand, _)
+    ));
+}
+
+/// The other failures that say "again" (the file unreadable, an unpack
+/// that failed not about the place) do not spend the run: nothing is
+/// fetched for x + 1 because x is tried and its file still rests ready,
+/// and no download starts while a ready file rests.
+#[test]
+fn after_an_unreadable_file_or_an_unpack_failure_a_check_that_finds_a_newer_version_fetches_nothing()
+ {
+    use crate::updater::Prepared;
+    let cases = [
+        ("unreadable", Outcome::Prepared(Prepared::Unreadable)),
+        (
+            "unpack",
+            Outcome::Prepared(Prepared::Unpack(crate::platform::UnpackError::Tool)),
+        ),
+    ];
+    for (case, answer) in cases {
+        let (rig, spawns) = fetched_after_an_end(&format!("again-{case}"), answer, false);
+        assert_eq!(spawns, 0, "{case}");
+        let spent = rig
+            .app
+            .installing
+            .machine
+            .as_ref()
+            .is_some_and(Install::spent);
+        assert!(!spent, "{case}: not spent");
+        assert!(
+            matches!(&rig.app.download, Download::Ready { file, .. } if file.version == version_of("0.2.0")),
+            "{case}: x's file rests ready"
+        );
+        assert_eq!(
+            rig.app.install_shown,
+            InstallShown::Failed(InstallRetry::Again, version_of("0.2.0")),
+            "{case}"
+        );
+    }
+}
+
+/// An unpack that failed about the place spends the run: a check that
+/// finds x + 1 fetches nothing.
+#[test]
+fn after_an_unpack_failure_about_the_place_a_check_that_finds_a_newer_version_fetches_nothing() {
+    let place = Outcome::Prepared(crate::updater::Prepared::Unpack(
+        crate::platform::UnpackError::Place,
+    ));
+    let (rig, spawns) = fetched_after_an_end("spent-place", place, false);
+    assert_eq!(spawns, 0);
+    let spent = rig
+        .app
+        .installing
+        .machine
+        .as_ref()
+        .is_some_and(Install::spent);
+    assert!(spent);
+    assert!(matches!(
+        rig.app.install_shown,
+        InstallShown::Failed(InstallRetry::Again, _)
+    ));
+}
+
+/// A find owed while the table cannot offer yet (the place unread), then
+/// the setting turned off: the owed download is dropped, so turning the
+/// setting on again fetches nothing until a later check finds the
+/// version again.
+#[test]
+fn an_owed_download_is_dropped_when_the_setting_is_turned_off_before_it_starts() {
+    let mut rig = scripted_install("owed-setting-off");
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    rig.app.place_spawn = place_held;
+    take_download_spawns();
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[100, 200]), 0, "the place unread");
+    rig.app.saved.user.auto_update = AutoUpdate::Off;
+    run_held_place();
+    assert_eq!(rig.spawns_over(&[300, 400]), 0, "the setting off");
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    assert_eq!(rig.spawns_over(&[500, 600, 700]), 0, "no check ended");
+    rig.script.find(signed_find("0.2.0"));
+    assert_eq!(rig.spawns_over(&[800]), 1, "a later find");
+}
+
+/// A run the machine has spent fetches nothing, also when no failure was
+/// recorded for the window to show (built directly: a put-back, whose
+/// record is then taken away), and the table would offer a newer version.
+/// No product path is known to reach this state: a failure record is
+/// cleared only by a begin that succeeds, and a spent machine refuses
+/// every begin. The test pins the guard against the record and the
+/// machine drifting apart.
+#[test]
+fn a_spent_run_fetches_nothing_even_with_no_failure_recorded() {
+    let put_back = crate::platform::PutBackFor::SecondRename;
+    let swap = Outcome::Swapped(crate::platform::Swapped::PutBack(put_back));
+    let (mut rig, _) = swapping_rig("spent-no-record", install_inline, swap);
+    rig.at(5480);
+    let spent = rig
+        .app
+        .installing
+        .machine
+        .as_ref()
+        .is_some_and(Install::spent);
+    assert!(spent, "the put-back spent the run");
+    assert!(matches!(rig.app.download, Download::None));
+    rig.app.installing.failed = None;
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    take_download_spawns();
+    rig.script.find(signed_find("0.3.0"));
+    assert_eq!(rig.spawns_over(&[5500, 5600, 5700]), 0);
+}
+
+/// Privacy: the download's seam is asked exactly once for each end of a
+/// check that finds the version, here three ends with a failing answer.
+#[test]
+fn the_download_seam_is_asked_exactly_once_per_qualifying_check_end() {
+    let mut rig = auto_rig("asked-once");
+    rig.app.download_seam.spawn = download_inline;
+    *rig.answer.lock().expect("the answer") = Answer::Fail(FailureKind::Connect);
+    for end in 0..3_u64 {
+        rig.script.find(signed_find("0.2.0"));
+        let at = 1000 * (end + 1);
+        rig.spawns_over(&[at, at + 100, at + 200]);
+    }
+    assert_eq!(rig.asked.lock().expect("the list").len(), 3);
+}
+
+// ---- the idle count and the unattended read ----
+
+/// A gap of `ms` on both clocks.
+fn gaps_of(ms: u64) -> Gaps {
+    Gaps {
+        monotonic: Duration::from_millis(ms),
+        wall: Duration::from_millis(ms),
+    }
+}
+
+impl DownloadRig {
+    /// Hidden passes from `from_ms` to `to_ms` (both included) every
+    /// `step_ms`, each given a gap of one step on both clocks and a known
+    /// zero copied at its own instant.
+    fn hidden_until(&mut self, from_ms: u64, to_ms: u64, step_ms: u64) {
+        let mut ms = from_ms;
+        while ms <= to_ms {
+            self.hidden_step(ms, gaps_of(step_ms));
+            ms += step_ms;
+        }
+    }
+
+    /// One hidden pass at `ms` given `gaps`, with a known zero copied then.
+    fn hidden_step(&mut self, ms: u64, gaps: Gaps) {
+        self.app.gaps_now = gaps;
+        readers_at(ReaderCount::Known(0), Some(self.instant(ms)));
+        self.hidden_at(ms);
+    }
+}
+
+/// Five minutes in milliseconds.
+const FIVE_MINUTES_MS: u64 = 300_000;
+
+/// A window minimised (or covered) is reported not visible but is not
+/// hidden to the tray: it counts as shown, so no idle minutes are counted,
+/// no read is asked and nothing begins.
+#[test]
+fn a_minimised_window_counts_as_shown_and_nothing_begins() {
+    let mut rig = auto_rig("minimised");
+    let file = crate::updater::update_file(&signed_find("0.2.0")).expect("a file");
+    let path = rig.dir.join(&file.name);
+    rig.app.download = Download::Ready { file, path };
+    rig.script.find(signed_find("0.2.0"));
+    let before = rig.driver.refreshes();
+    rig.reported_hidden_until(500, 500, 500);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0")),
+        "the premise: a file ready to install"
+    );
+    rig.reported_hidden_until(1000, 2 * FIVE_MINUTES_MS, 500);
+    assert!(!rig.app.hidden, "not hidden to the tray");
+    assert_eq!(rig.driver.refreshes(), before, "no read is asked");
+    assert!(!begun(&rig.app));
+    // The control: the same window hidden to the tray counts its minutes.
+    let hidden = 2 * FIVE_MINUTES_MS + 500;
+    rig.hidden_until(hidden, hidden + FIVE_MINUTES_MS, 500);
+    assert_eq!(rig.driver.refreshes(), before + 1, "hidden: one read");
+}
+
+impl DownloadRig {
+    /// Passes from `from_ms` to `to_ms` (both included) every `step_ms` of
+    /// a window reported not visible and unfocused, which the test does
+    /// not hide: each given a gap of one step and a known zero copied at
+    /// its own instant.
+    fn reported_hidden_until(&mut self, from_ms: u64, to_ms: u64, step_ms: u64) {
+        let mut ms = from_ms;
+        while ms <= to_ms {
+            self.app.gaps_now = gaps_of(step_ms);
+            readers_at(ReaderCount::Known(0), Some(self.instant(ms)));
+            self.logic_at(ms, Some(false), Some(false));
+            ms += step_ms;
+        }
+    }
+}
+
+/// The window closed with its close button, a tray present: the product's
+/// close hides it to the tray, and its idle minutes are counted.
+#[test]
+fn a_window_closed_with_its_close_button_counts_as_hidden() {
+    let mut rig = ready_auto_rig("closed-button");
+    let _tray = tray_on(&mut rig.app);
+    let ctx = rig.ctx.clone();
+    rig.app.show_window(&ctx);
+    rig.app.gaps_now = gaps_of(500);
+    rig.logic_at(500, Some(true), Some(true));
+    rig.app.on_close_request(&ctx);
+    assert!(rig.app.hidden, "hidden to the tray by the close");
+    let before = rig.driver.refreshes();
+    let first = 1000;
+    rig.reported_hidden_until(first, first + FIVE_MINUTES_MS - 500, 500);
+    assert_eq!(rig.driver.refreshes(), before, "299.5 s");
+    rig.reported_hidden_until(first + FIVE_MINUTES_MS, first + FIVE_MINUTES_MS, 500);
+    assert_eq!(rig.driver.refreshes(), before + 1, "300 s: one read");
+}
+
+/// A start with no window (an unattended update's successor on macOS with
+/// a tray) hides it as the product does: passes the test does not hide
+/// count their minutes, and one read is asked at five.
+#[test]
+fn a_start_with_no_window_counts_its_idle_minutes() {
+    let mut rig = auto_rig_with("no-window-start", |rig| {
+        rig.app.update_start = Some(UpdateStart::Unattended);
+        let _tray = tray_on(&mut rig.app);
+    });
+    let ctx = rig.ctx.clone();
+    rig.app.start_unseen(&ctx);
+    assert!(rig.app.hidden, "the start hid the window");
+    let file = crate::updater::update_file(&signed_find("0.2.0")).expect("a file");
+    let path = rig.dir.join(&file.name);
+    rig.app.download = Download::Ready { file, path };
+    rig.script.find(signed_find("0.2.0"));
+    let before = rig.driver.refreshes();
+    let first = 500;
+    rig.reported_hidden_until(first, first + FIVE_MINUTES_MS - 500, 500);
+    assert_eq!(rig.driver.refreshes(), before, "299.5 s");
+    rig.reported_hidden_until(first + FIVE_MINUTES_MS, first + FIVE_MINUTES_MS, 500);
+    assert_eq!(rig.driver.refreshes(), before + 1, "300 s: one read");
+}
+
+/// The window the restart rule or the set-up shows unasked (no demand)
+/// drops an outstanding read in the next pass, though its answer was
+/// served: nothing is sealed.
+#[test]
+fn a_window_shown_by_the_rule_drops_the_read() {
+    let mut rig = ready_auto_rig("shown-unasked");
+    let asked = until_read_asked(&mut rig, 500);
+    rig.driver.serve_refreshes(LastRead::Answered);
+    let ctx = rig.ctx.clone();
+    rig.app.show_unasked(&ctx);
+    assert!(!rig.app.hidden);
+    rig.app.gaps_now = gaps_of(500);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(asked + 500)));
+    rig.logic_at(asked + 500, Some(true), Some(false));
+    assert!(rig.app.installing.unattended_read.is_none());
+    assert!(!begun(&rig.app));
+}
+
+/// Under the automatic note a press of 지금 설치 after Garim's own
+/// download failed in passing starts a download marked pressed; the owed
+/// download is neither set nor used up by it.
+#[test]
+fn a_press_at_fetch_failed_again_under_the_automatic_note_is_marked_pressed_and_owes_nothing() {
+    for owed in [false, true] {
+        let mut rig = auto_rig(&format!("press-fetch-failed-{owed}"));
+        rig.app.download_seam.spawn = download_inline;
+        *rig.answer.lock().expect("the answer") = Answer::Fail(FailureKind::Timeout);
+        rig.script.find(signed_find("0.2.0"));
+        assert_eq!(rig.spawns_over(&[100, 200]), 1);
+        let version = version_of("0.2.0");
+        assert_eq!(
+            rig.app.install_shown,
+            InstallShown::FetchFailed(InstallRetry::Again, version)
+        );
+        assert_eq!(rig.app.update_note(), UpdateNote::Automatic);
+        assert!(!rig.app.download_owed, "the failed one used it up");
+        rig.app.download_owed = owed;
+        rig.app.download_seam.spawn = download_held;
+        rig.app.ask_install();
+        assert_eq!(take_download_spawns(), 1, "{owed}");
+        assert!(rig.app.installing.pressed_download, "{owed}");
+        assert_eq!(rig.app.download_owed, owed, "{owed}: neither set nor used");
+    }
+}
+
+/// Off macOS the setting on starts no download by itself: a find on
+/// Windows and on Linux (the system, and the host the product derives
+/// from it) fetches nothing. The second half keeps the host's facts of a
+/// Mac offered updates with the system off macOS: the product derives the
+/// host from the system, so that pair cannot happen there; it is set only
+/// to tell the two bars apart, and the system alone withholds.
+#[test]
+fn with_the_setting_on_a_find_on_windows_or_linux_starts_no_download() {
+    for host in [Host::Other, Host::MacOffered] {
+        for system in [System::Windows, System::Linux] {
+            let mut rig = auto_rig_with(&format!("find-{system:?}-{host:?}"), |rig| {
+                rig.app.system = system;
+                rig.app.host = host;
+            });
+            rig.script.find(signed_find("0.2.0"));
+            let spawns = rig.spawns_over(&[100, 200, 300]);
+            assert_eq!(spawns, 0, "{system:?} {host:?}");
+        }
+    }
+}
+
+#[test]
+fn a_ready_file_hidden_with_every_row_holding_asks_one_read_after_five_minutes() {
+    let mut rig = ready_auto_rig("one-read");
+    let before = rig.driver.refreshes();
+    rig.hidden_until(500, FIVE_MINUTES_MS - 1000, 500);
+    rig.hidden_step(FIVE_MINUTES_MS - 500, gaps_of(500));
+    assert_eq!(rig.driver.refreshes(), before, "at 299.5 s");
+    rig.hidden_step(FIVE_MINUTES_MS, gaps_of(500));
+    assert_eq!(rig.driver.refreshes(), before + 1, "at 300 s");
+    assert!(rig.app.installing.unattended_read.is_some());
+    rig.hidden_until(FIVE_MINUTES_MS + 500, 599_000, 500);
+    assert_eq!(rig.driver.refreshes(), before + 1, "at 599 s");
+}
+
+/// Four hidden minutes, then `broken` makes one pass at 240.5 s that
+/// breaks the count; four more minutes ask nothing, and five full minutes
+/// of counted gaps after the break ask one read. When the breaking pass
+/// does not hold (`holds_at_break` false), the next pass is the first
+/// that holds and its gap is not counted: the read comes one pass later.
+fn the_count_restarts_on(
+    name: &str,
+    holds_at_break: bool,
+    broken: impl FnOnce(&mut DownloadRig, u64),
+) {
+    let mut rig = ready_auto_rig(name);
+    let before = rig.driver.refreshes();
+    rig.hidden_until(500, 240_000, 500);
+    let at = 240_500;
+    broken(&mut rig, at);
+    let full = if holds_at_break {
+        at + FIVE_MINUTES_MS
+    } else {
+        at + 500 + FIVE_MINUTES_MS
+    };
+    rig.hidden_until(at + 500, at + 240_000, 500);
+    rig.hidden_until(at + 240_500, full - 500, 500);
+    assert_eq!(rig.driver.refreshes(), before, "{name}: no read yet");
+    rig.hidden_step(full, gaps_of(500));
+    assert_eq!(rig.driver.refreshes(), before + 1, "{name}: one read");
+}
+
+#[test]
+fn the_idle_count_is_restarted_by_a_shown_window() {
+    the_count_restarts_on("count-shown", false, |rig, at| {
+        rig.app.gaps_now = gaps_of(500);
+        readers_at(ReaderCount::Known(0), Some(rig.instant(at)));
+        rig.app.show_window(&rig.ctx.clone());
+        rig.logic_at(at, Some(true), Some(true));
+    });
+}
+
+#[test]
+fn the_idle_count_is_restarted_by_a_counted_reader() {
+    the_count_restarts_on("count-reader", false, |rig, at| {
+        rig.app.gaps_now = gaps_of(500);
+        readers_at(ReaderCount::Known(1), Some(rig.instant(at)));
+        rig.hidden_at(at);
+    });
+}
+
+#[test]
+fn the_idle_count_is_restarted_by_a_loop() {
+    the_count_restarts_on("count-loop", false, |rig, at| {
+        rig.app.install_seam.no_loop = |_| false;
+        rig.hidden_step(at, gaps_of(500));
+        rig.app.install_seam.no_loop = |_| true;
+    });
+}
+
+#[test]
+fn the_idle_count_is_restarted_by_a_setup_not_at_rest() {
+    the_count_restarts_on("count-setup", false, |rig, at| {
+        rig.driver.set_requests_at_rest(false);
+        rig.hidden_step(at, gaps_of(500));
+        rig.driver.set_requests_at_rest(true);
+    });
+}
+
+#[test]
+fn the_idle_count_is_restarted_by_a_wake() {
+    the_count_restarts_on("count-wake", true, |rig, at| {
+        let woke = Gaps {
+            monotonic: Duration::from_millis(500),
+            wall: Duration::from_millis(2600),
+        };
+        rig.hidden_step(at, woke);
+    });
+}
+
+#[test]
+fn the_idle_count_is_restarted_by_a_stretched_pass() {
+    the_count_restarts_on("count-stretched", true, |rig, at| {
+        rig.hidden_step(at, gaps_of(6000));
+    });
+}
+
+/// A download that ends ready after an hour of hidden passes is counted
+/// from its end: no read for five minutes, then one.
+#[test]
+fn a_download_that_ends_after_an_hour_of_hidden_passes_begins_nothing_before_five_more_minutes() {
+    let mut rig = auto_rig("hour-download");
+    rig.script.find(signed_find("0.2.0"));
+    rig.hidden_step(500, gaps_of(500));
+    assert_eq!(take_download_spawns(), 1);
+    let hour = 3_600_000;
+    rig.hidden_until(1000, hour, 500);
+    let before = rig.driver.refreshes();
+    run_held_download();
+    rig.hidden_step(hour + 500, gaps_of(500));
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+    // The pass that reads the download's end is the first that holds, and
+    // its own gap is not counted: the file became ready somewhere inside it.
+    let ready_at = hour + 500;
+    rig.hidden_until(ready_at + 500, ready_at + FIVE_MINUTES_MS - 500, 500);
+    assert_eq!(rig.driver.refreshes(), before, "at ready + 299.5 s");
+    rig.hidden_step(ready_at + FIVE_MINUTES_MS, gaps_of(500));
+    assert_eq!(rig.driver.refreshes(), before + 1, "at ready + 300 s");
+}
+
+/// The gap of the pass in which every row first holds was spent before
+/// they held: it is not counted, so five full minutes of holding passes
+/// follow it before the read.
+#[test]
+fn the_pass_in_which_the_conditions_first_hold_counts_nothing() {
+    let mut rig = ready_auto_rig("first-holding");
+    let before = rig.driver.refreshes();
+    rig.app.gaps_now = gaps_of(500);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(500)));
+    rig.app.show_window(&rig.ctx.clone());
+    rig.logic_at(500, Some(true), Some(true));
+    let first = 5400;
+    rig.hidden_step(first, gaps_of(4900));
+    rig.hidden_until(first + 500, first + FIVE_MINUTES_MS - 500, 500);
+    assert_eq!(rig.driver.refreshes(), before, "299.5 s counted");
+    rig.hidden_step(first + FIVE_MINUTES_MS, gaps_of(500));
+    assert_eq!(rig.driver.refreshes(), before + 1, "300 s counted");
+}
+
+/// A read past its bound unserved, and a read that failed, begin nothing
+/// and drop the read; the next read comes a full count after the drop.
+#[test]
+fn nothing_begins_on_a_failed_or_unserved_read_and_the_next_read_waits_a_full_count() {
+    for case in ["unserved", "failed"] {
+        let mut rig = ready_auto_rig(&format!("read-{case}"));
+        let before = rig.driver.refreshes();
+        rig.hidden_until(500, FIVE_MINUTES_MS, 500);
+        assert_eq!(rig.driver.refreshes(), before + 1, "{case}");
+        let bound = u64::try_from(RIG_FRESH_READ_WITHIN.as_millis()).expect("ms");
+        let dropped = if case == "failed" {
+            rig.driver.serve_refreshes(LastRead::Failed);
+            FIVE_MINUTES_MS + 500
+        } else {
+            rig.hidden_until(FIVE_MINUTES_MS + 500, FIVE_MINUTES_MS + bound, 500);
+            assert!(rig.app.installing.unattended_read.is_some(), "{case}");
+            FIVE_MINUTES_MS + bound + 500
+        };
+        rig.hidden_step(dropped, gaps_of(500));
+        assert!(rig.app.installing.unattended_read.is_none(), "{case}");
+        assert!(!rig.app.installing.sealed, "{case}");
+        assert!(rig.app.installing.zip.is_none(), "{case}");
+        // The pass after the drop is the first that holds again: its gap
+        // is not counted, so five full minutes end one pass later.
+        rig.hidden_until(dropped + 500, dropped + FIVE_MINUTES_MS, 500);
+        assert_eq!(
+            rig.driver.refreshes(),
+            before + 1,
+            "{case}: at drop + 300 s"
+        );
+        rig.hidden_step(dropped + FIVE_MINUTES_MS + 500, gaps_of(500));
+        assert_eq!(
+            rig.driver.refreshes(),
+            before + 2,
+            "{case}: at drop + 300.5 s"
+        );
+    }
+}
+
+/// The stated limit: a driver that never serves is asked one read per
+/// full count. Each read is dropped 11.5 s after it was asked (its bound),
+/// and the pass after the drop counts nothing, so the reads come at 300 s
+/// and then every 312 s: the sixth at 1 860 s, five by 1 859.5 s.
+#[test]
+fn a_driver_that_never_serves_is_asked_one_read_per_full_count() {
+    let mut rig = ready_auto_rig("never-serves");
+    let before = rig.driver.refreshes();
+    rig.hidden_until(500, 1_859_500, 500);
+    assert_eq!(rig.driver.refreshes(), before + 5);
+    rig.hidden_step(1_860_000, gaps_of(500));
+    assert_eq!(rig.driver.refreshes(), before + 6);
+}
+
+/// Off macOS the update is not offered: with the setting on, a find and a
+/// ready file, ten hidden minutes fetch nothing and ask no read. The host
+/// is set from the system as the product sets it, not the rig's.
+#[test]
+fn off_macos_nothing_is_fetched_and_no_read_is_asked_by_itself() {
+    let mut rig = auto_rig_with("off-macos", |rig| {
+        rig.app.system = System::Windows;
+        rig.app.host = Host::Other;
+    });
+    let file = crate::updater::update_file(&signed_find("0.2.0")).expect("a file");
+    let path = rig.dir.join(&file.name);
+    rig.app.download = Download::Ready { file, path };
+    let before = rig.driver.refreshes();
+    rig.script.find(signed_find("0.3.0"));
+    rig.hidden_until(500, 600_000, 500);
+    assert_eq!(take_download_spawns(), 0);
+    assert_eq!(rig.driver.refreshes(), before);
+}
+
+/// The seam's other value: with a zero bound (the product's off macOS,
+/// never with macOS facts) an unserved read is dropped in the next pass.
+#[test]
+fn under_a_zero_bound_an_unserved_read_is_dropped_in_the_next_pass_and_a_served_one_begins() {
+    let mut rig = ready_auto_rig("zero-bound");
+    rig.app.install_seam.fresh_read_within = Duration::ZERO;
+    rig.hidden_until(500, FIVE_MINUTES_MS, 500);
+    assert!(rig.app.installing.unattended_read.is_some());
+    rig.hidden_step(FIVE_MINUTES_MS + 500, gaps_of(500));
+    assert!(rig.app.installing.unattended_read.is_none());
+    assert!(!begun(&rig.app));
+
+    let mut rig = ready_auto_rig("zero-bound-served");
+    rig.app.install_seam.fresh_read_within = Duration::ZERO;
+    let asked = until_read_asked(&mut rig, 500);
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_step(asked + 500, gaps_of(500));
+    assert!(rig.app.installing.sealed, "served late, it still counts");
+}
+
+// ---- the unattended begin ----
+
+/// Hidden passes every 500 ms from `from_ms` until the unattended read is
+/// asked, within ten minutes; the instant of the pass that asked it.
+fn until_read_asked(rig: &mut DownloadRig, from_ms: u64) -> u64 {
+    let mut ms = from_ms;
+    while rig.app.installing.unattended_read.is_none() {
+        assert!(ms <= from_ms + 2 * FIVE_MINUTES_MS, "no read was asked");
+        rig.hidden_step(ms, gaps_of(500));
+        ms += 500;
+    }
+    ms - 500
+}
+
+/// The install's jobs run inline: the prepare answers ready, the swap
+/// done and a discard clean; the lock's release succeeds, and each launch
+/// is recorded with its start and whether it wants the front.
+fn unattended_launches(rig: &mut DownloadRig) -> Arc<Mutex<Vec<(UpdateStart, bool)>>> {
+    rig.app.install_seam.spawn = install_inline;
+    rig.app.install_seam.run = Arc::new(|job, _, _, _| match job {
+        Job::Prepare(_) => Outcome::Prepared(crate::updater::Prepared::Ready),
+        Job::Swap(_) => Outcome::Swapped(crate::platform::Swapped::Done { touched: true }),
+        Job::Discard => Outcome::Discarded(true),
+    });
+    let launches = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&launches);
+    rig.app.install_seam.launch = Box::new(move |start, front, done| {
+        recorded.lock().expect("the launches").push((start, front));
+        done(Launch::Launched);
+    });
+    rig.app.restart_seam.release = Box::new(|| true);
+    launches
+}
+
+/// A served read seals in the pass that takes the answer, and the machine
+/// launches the new Garim as an unattended start, behind.
+#[test]
+fn the_unattended_begin_passes_its_kind_to_the_machine() {
+    let mut rig = ready_auto_rig("unattended-kind");
+    let launches = unattended_launches(&mut rig);
+    let asked = until_read_asked(&mut rig, 500);
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_step(asked + 500, gaps_of(500));
+    assert!(rig.app.installing.sealed, "sealed in the answer's pass");
+    rig.hidden_until(asked + 1000, asked + 8000, 500);
+    assert_eq!(
+        *launches.lock().expect("the launches"),
+        [(UpdateStart::Unattended, false)]
+    );
+}
+
+/// [`ready_auto_rig`] whose unattended install began at the returned
+/// instant: its jobs as [`unattended_launches`] answers them, started by
+/// `spawn`.
+fn sealed_unattended(name: &str, spawn: Spawn) -> (DownloadRig, u64) {
+    let mut rig = ready_auto_rig(name);
+    let _ = unattended_launches(&mut rig);
+    rig.app.install_seam.spawn = spawn;
+    let asked = until_read_asked(&mut rig, 500);
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_step(asked + 500, gaps_of(500));
+    assert!(rig.app.installing.sealed, "the unattended install began");
+    (rig, asked + 500)
+}
+
+/// Whether the install was begun: sealed, or a file named for it.
+fn begun(app: &App) -> bool {
+    app.installing.sealed || app.installing.zip.is_some()
+}
+
+#[test]
+fn a_read_served_in_a_pass_seals_in_that_pass() {
+    let mut rig = ready_auto_rig("served-seals");
+    let asked = until_read_asked(&mut rig, 500);
+    let version = version_of("0.2.0");
+    assert_eq!(rig.app.install_shown, InstallShown::Ready(version));
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_step(asked + 500, gaps_of(500));
+    assert!(rig.app.installing.unattended_read.is_none());
+    assert!(rig.app.installing.sealed);
+    assert_eq!(rig.app.install_shown, InstallShown::Installing(version));
+}
+
+/// A pass in which a reader is counted drops the read: its answer, served
+/// afterwards, begins nothing.
+#[test]
+fn a_served_read_arriving_after_holds_broke_begins_nothing() {
+    let mut rig = ready_auto_rig("served-after-break");
+    let asked = until_read_asked(&mut rig, 500);
+    rig.app.gaps_now = gaps_of(500);
+    readers_at(ReaderCount::Known(1), Some(rig.instant(asked + 500)));
+    rig.hidden_at(asked + 500);
+    assert!(rig.app.installing.unattended_read.is_none());
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_step(asked + 1000, gaps_of(500));
+    rig.hidden_step(asked + 1500, gaps_of(500));
+    assert!(!begun(&rig.app));
+}
+
+/// The window opened while the read is outstanding drops it; nothing
+/// begins on its answer, 버전 shows the file ready under the automatic
+/// note with no leaving sentence, and no error is logged.
+#[test]
+fn the_window_opened_while_the_read_is_outstanding_drops_it_and_no_installing_line_was_drawn() {
+    let mut rig = ready_auto_rig("read-opened");
+    let asked = until_read_asked(&mut rig, 500);
+    let version = version_of("0.2.0");
+    let text = crate::test_log::captured(|| {
+        rig.acting(asked + 100, |app, ctx, _| app.show_on(ctx, Screen::Version));
+        assert!(rig.app.installing.unattended_read.is_none());
+        assert_eq!(rig.app.install_shown, InstallShown::Ready(version));
+        rig.driver.serve_refreshes(LastRead::Answered);
+        for ms in [asked + 500, asked + 1000] {
+            readers_at(ReaderCount::Known(0), Some(rig.instant(ms)));
+            rig.at(ms);
+            assert!(!begun(&rig.app), "{ms}");
+            let look = rig.app.update_look().expect("버전 is shown");
+            assert_eq!(look.install, InstallShown::Ready(version), "{ms}");
+            assert_eq!(look.note, UpdateNote::Automatic, "{ms}");
+            assert!(!look.leaving_note, "{ms}");
+        }
+    });
+    assert!(!text.contains(" ERROR "), "{text}");
+}
+
+/// The window opened during an unattended seal ends it at once; the
+/// first shown pass shows the file ready under the automatic note,
+/// without the leaving sentence.
+#[test]
+fn the_window_opened_during_an_unattended_seal_ends_it_and_shows_ready_under_the_automatic_note_without_the_leaving_sentence()
+ {
+    let (mut rig, sealed) = sealed_unattended("seal-opened", install_held);
+    // As the tray's Open does, after the hidden pass's own install step.
+    let ctx = rig.ctx.clone();
+    let text = traced(|| rig.app.show_on(&ctx, Screen::Version));
+    assert!(text.contains("end=\"postponed-demand\""), "{text}");
+    assert!(!rig.app.installing.sealed);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(sealed + 500)));
+    rig.at(sealed + 500);
+    let look = rig.app.update_look().expect("버전 is shown");
+    assert_eq!(look.install, InstallShown::Ready(version_of("0.2.0")));
+    assert_eq!(look.note, UpdateNote::Automatic);
+    assert!(!look.leaving_note);
+}
+
+/// A served answer in a pass that saw a wake begins nothing.
+#[test]
+fn a_wake_drops_the_outstanding_read() {
+    let mut rig = ready_auto_rig("read-wake");
+    let asked = until_read_asked(&mut rig, 500);
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.app.woke_now = true;
+    rig.hidden_step(asked + 500, gaps_of(500));
+    assert!(rig.app.installing.unattended_read.is_none());
+    rig.hidden_step(asked + 1000, gaps_of(500));
+    assert!(!begun(&rig.app));
+}
+
+#[test]
+fn a_demand_drops_the_outstanding_read() {
+    let mut rig = ready_auto_rig("read-demand");
+    let asked = until_read_asked(&mut rig, 500);
+    let ctx = rig.ctx.clone();
+    rig.app.demand_now(&ctx);
+    assert!(rig.app.installing.unattended_read.is_none());
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_step(asked + 500, gaps_of(500));
+    assert!(!begun(&rig.app));
+}
+
+/// The tray's Quit and the exit path each drop the read.
+#[test]
+fn a_quit_drops_the_outstanding_read() {
+    let mut rig = ready_auto_rig("read-tray-quit");
+    let asked = until_read_asked(&mut rig, 500);
+    let ctx = rig.ctx.clone();
+    rig.app.tray_quit(&ctx, rig.instant(asked + 100));
+    assert!(rig.app.installing.unattended_read.is_none(), "tray");
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_step(asked + 500, gaps_of(500));
+    assert!(!begun(&rig.app), "tray");
+
+    let mut rig = ready_auto_rig("read-exit");
+    until_read_asked(&mut rig, 500);
+    eframe::App::on_exit(&mut rig.app, None);
+    assert!(rig.app.installing.unattended_read.is_none(), "exit");
+    assert!(!begun(&rig.app), "exit");
+}
+
+/// A press of 지금 설치 while the read is outstanding drops it and goes
+/// the pressed way: a pending press of its own, and the new Garim
+/// launched in front as a pressed start.
+#[test]
+fn a_press_while_the_read_is_outstanding_goes_the_pressed_way() {
+    let mut rig = ready_auto_rig("read-press");
+    let launches = unattended_launches(&mut rig);
+    let asked = until_read_asked(&mut rig, 500);
+    rig.app.ask_install();
+    assert!(rig.app.installing.unattended_read.is_none());
+    assert!(rig.app.installing.pending.is_some_and(|p| !p.hand_on));
+    rig.driver.serve_refreshes(LastRead::Answered);
+    let mut ms = asked + 500;
+    while launches.lock().expect("the launches").is_empty() {
+        assert!(ms <= asked + 10_000, "no launch");
+        readers_at(ReaderCount::Known(0), Some(rig.instant(ms)));
+        rig.at(ms);
+        ms += 500;
+    }
+    assert_eq!(
+        *launches.lock().expect("the launches"),
+        [(UpdateStart::Pressed, true)]
+    );
+}
+
+/// After the machine postponed an unattended install (a wake), the next
+/// read comes after five full minutes of holding passes: the pass after
+/// the postponement is the first that holds and counts nothing.
+#[test]
+fn after_a_postponement_the_install_is_asked_again_only_after_another_full_five_minutes() {
+    let (mut rig, sealed) = sealed_unattended("postponed-again", install_held);
+    let before = rig.driver.refreshes();
+    let postponed = sealed + 500;
+    rig.app.woke_now = true;
+    let text = traced(|| rig.hidden_step(postponed, gaps_of(500)));
+    assert!(text.contains("end=\"postponed-woke\""), "{text}");
+    assert!(!rig.app.installing.sealed);
+    rig.hidden_until(postponed + 500, postponed + FIVE_MINUTES_MS, 500);
+    assert_eq!(rig.driver.refreshes(), before, "at postponed + 300 s");
+    rig.hidden_step(postponed + FIVE_MINUTES_MS + 500, gaps_of(500));
+    assert_eq!(rig.driver.refreshes(), before + 1, "at postponed + 300.5 s");
+}
+
+/// `begin` refused on the unattended path for a reader or a loop (not
+/// reachable from a pass, where the count does not run then): no pending
+/// phase, nothing remembered, nothing sealed. A press would be held, or
+/// wait for the loop.
+#[test]
+fn an_unattended_begin_refused_for_a_reader_or_a_loop_leaves_no_pending_phase_and_held_false() {
+    for case in ["reader", "loop"] {
+        let mut rig = ready_auto_rig(&format!("refused-{case}"));
+        rig.driver.serve_refreshes(LastRead::Answered);
+        rig.hidden_step(500, gaps_of(500));
+        let now = rig.instant(600);
+        if case == "reader" {
+            readers_at(ReaderCount::Known(1), Some(now));
+        } else {
+            readers_at(ReaderCount::Known(0), Some(now));
+            rig.app.install_seam.no_loop = |_| false;
+        }
+        let next = rig
+            .app
+            .try_begin(None, now, crate::updater::InstallAsked::Unattended);
+        assert_eq!(next, Next::Ended, "{case}");
+        assert!(rig.app.installing.pending.is_none(), "{case}");
+        assert!(!rig.app.installing.held, "{case}");
+        assert!(!begun(&rig.app), "{case}");
+    }
+}
+
+// ---- the ends of an unattended install, the setting, the pressed path ----
+
+/// A reader counted while an unattended install is sealed ends it held:
+/// 버전, opened while the reader is still counted, shows the held line;
+/// at a known zero the file is ready again under the automatic note.
+#[test]
+fn an_unattended_install_postponed_by_a_reader_shows_the_held_line_then_ready_with_its_button_at_a_known_zero()
+ {
+    let (mut rig, sealed) = sealed_unattended("held-by-reader", install_held);
+    let version = version_of("0.2.0");
+    rig.app.gaps_now = gaps_of(500);
+    readers_at(ReaderCount::Known(1), Some(rig.instant(sealed + 500)));
+    rig.hidden_at(sealed + 500);
+    assert!(!rig.app.installing.sealed);
+    assert!(rig.app.installing.held);
+    let ctx = rig.ctx.clone();
+    rig.app.show_on(&ctx, Screen::Version);
+    readers_at(ReaderCount::Known(1), Some(rig.instant(sealed + 1000)));
+    rig.at(sealed + 1000);
+    let look = rig.app.update_look().expect("버전 is shown");
+    assert_eq!(look.install, InstallShown::ReadyHeld(version));
+    readers_at(ReaderCount::Known(0), Some(rig.instant(sealed + 1500)));
+    rig.at(sealed + 1500);
+    let look = rig.app.update_look().expect("버전 is shown");
+    assert_eq!(look.install, InstallShown::Ready(version));
+    assert_eq!(look.note, UpdateNote::Automatic);
+    assert_eq!(
+        crate::window::info_view::install_enabled(&look),
+        Some(true),
+        "the button"
+    );
+}
+
+/// An unattended install whose prepare failed: a failure that leaves the
+/// run open (the version tried) and one that spends it are shown under the
+/// automatic note, and no read is asked for an hour after either.
+#[test]
+fn after_a_failure_spent_and_tried_hold_under_the_automatic_note() {
+    use crate::updater::Prepared;
+    let cases = [
+        ("tried", Outcome::Prepared(Prepared::Unreadable)),
+        (
+            "spent",
+            Outcome::Prepared(Prepared::Unpack(crate::platform::UnpackError::Place)),
+        ),
+    ];
+    for (case, answer) in cases {
+        let (mut rig, sealed) = sealed_unattended(&format!("failed-{case}"), install_inline);
+        rig.app.install_seam.run = Arc::new(move |job, _, _, _| match job {
+            Job::Prepare(_) => answer.clone(),
+            _ => Outcome::NotStarted,
+        });
+        rig.hidden_until(sealed + 500, sealed + 6000, 500);
+        assert!(!rig.app.installing.running(), "{case}");
+        let version = version_of("0.2.0");
+        assert_eq!(
+            rig.app.install_shown,
+            InstallShown::Failed(InstallRetry::Again, version),
+            "{case}"
+        );
+        assert_eq!(rig.app.update_note(), UpdateNote::Automatic, "{case}");
+        let before = rig.driver.refreshes();
+        rig.hidden_until(sealed + 6500, sealed + 6500 + 3_600_000, 500);
+        assert_eq!(rig.driver.refreshes(), before, "{case}: no read in an hour");
+        assert!(!begun(&rig.app), "{case}");
+    }
+}
+
+/// The setting planted off while the window stays hidden ends a sealed
+/// unattended install by the setting's row: 버전 then shows the file
+/// ready with the pressed line.
+#[test]
+fn the_setting_turned_off_ends_a_sealed_unattended_install() {
+    let (mut rig, sealed) = sealed_unattended("sealed-setting-off", install_held);
+    rig.app.saved.user.auto_update = AutoUpdate::Off;
+    let text = traced(|| rig.hidden_step(sealed + 500, gaps_of(500)));
+    assert!(
+        text.contains("end=\"postponed-blocked-setting-off\""),
+        "{text}"
+    );
+    assert!(!rig.app.installing.sealed);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+    assert_eq!(rig.app.update_note(), UpdateNote::Pressed);
+}
+
+/// The setting turned off while Garim's own download runs: the download
+/// finishes and rests ready under the pressed note, and nothing is asked
+/// by itself after.
+#[test]
+fn the_setting_turned_off_during_an_automatic_download_lets_it_finish_at_ready_with_the_pressed_line()
+ {
+    let mut rig = auto_rig("download-setting-off");
+    rig.script.find(signed_find("0.2.0"));
+    rig.hidden_step(500, gaps_of(500));
+    assert_eq!(take_download_spawns(), 1);
+    rig.app.saved.user.auto_update = AutoUpdate::Off;
+    run_held_download();
+    rig.hidden_step(1000, gaps_of(500));
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Ready(version_of("0.2.0"))
+    );
+    assert_eq!(rig.app.update_note(), UpdateNote::Pressed);
+    let before = rig.driver.refreshes();
+    rig.hidden_until(1500, 1500 + 2 * FIVE_MINUTES_MS, 500);
+    assert_eq!(rig.driver.refreshes(), before);
+}
+
+/// The setting planted off while the window stays hidden drops the
+/// outstanding read as not holding: its answer begins nothing, and no
+/// further read is asked in the ten minutes after.
+#[test]
+fn the_setting_turned_off_drops_the_outstanding_read() {
+    let mut rig = ready_auto_rig("read-setting-off");
+    let asked = until_read_asked(&mut rig, 500);
+    let before = rig.driver.refreshes();
+    rig.app.saved.user.auto_update = AutoUpdate::Off;
+    let text = traced(|| rig.hidden_step(asked + 500, gaps_of(500)));
+    assert!(text.contains("why=\"not-holding\""), "{text}");
+    assert!(rig.app.installing.unattended_read.is_none());
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_until(asked + 1000, asked + 1000 + 2 * FIVE_MINUTES_MS, 500);
+    assert!(!begun(&rig.app));
+    assert_eq!(rig.driver.refreshes(), before, "no read in ten minutes");
+}
+
+/// A press of 지금 설치 on 버전 with the setting on is a pressed install:
+/// the installing line and the leaving sentence while it runs, and the new
+/// Garim launched in front as a pressed start.
+#[test]
+fn a_pressed_install_with_the_setting_on_is_pressed_in_every_respect() {
+    let mut rig = ready_auto_rig("pressed-setting-on");
+    let launches = unattended_launches(&mut rig);
+    let version = version_of("0.2.0");
+    rig.app.show_on(&rig.ctx.clone(), Screen::Version);
+    assert!(!rig.app.hidden);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(500)));
+    rig.at(500);
+    assert_eq!(rig.app.update_note(), UpdateNote::Automatic);
+    rig.app.ask_install();
+    let look = rig.app.update_look().expect("버전 is shown");
+    assert_eq!(look.install, InstallShown::Installing(version));
+    assert!(look.leaving_note);
+    rig.driver.serve_refreshes(LastRead::Answered);
+    let mut ms = 1000;
+    while launches.lock().expect("the launches").is_empty() {
+        assert!(ms <= 10_000, "no launch");
+        readers_at(ReaderCount::Known(0), Some(rig.instant(ms)));
+        rig.at(ms);
+        ms += 500;
+    }
+    assert_eq!(
+        *launches.lock().expect("the launches"),
+        [(UpdateStart::Pressed, true)]
+    );
+}
+
+/// While a pressed install is pending, and while it is current (its
+/// prepare held for ten hidden minutes), the unattended path asks no read.
+#[test]
+fn the_unattended_path_asks_nothing_while_a_pressed_install_is_pending_or_current() {
+    let mut rig = ready_auto_rig("pressed-current");
+    queued_jobs(&mut rig.app, install_held, vec![]);
+    rig.app.ask_install();
+    let before = rig.driver.refreshes();
+    rig.hidden_until(500, 10_000, 500);
+    assert!(rig.app.installing.pending.is_some(), "pending");
+    assert_eq!(rig.driver.refreshes(), before, "while pending");
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.hidden_until(10_500, 10_500 + 2 * FIVE_MINUTES_MS, 500);
+    assert!(rig.app.installing.job.is_some(), "the prepare is held");
+    assert!(rig.app.installing.current());
+    assert_eq!(rig.driver.refreshes(), before, "while current");
+}
+
+/// The unattended path's one INFO line, over three reads a driver never
+/// serves: exactly one record per read, its fixed words alone, and no
+/// record at WARN or above on the whole path.
+#[test]
+fn the_unattended_paths_log_lines_carry_fixed_words_only() {
+    let mut rig = ready_auto_rig("log-words");
+    let before = rig.driver.refreshes();
+    let text = crate::test_log::captured(|| rig.hidden_until(500, 930_000, 500));
+    assert_eq!(rig.driver.refreshes(), before + 3, "three reads");
+    let line = "update install: an unattended read was asked";
+    let asked: Vec<&str> = text.lines().filter(|it| it.contains(line)).collect();
+    assert_eq!(asked.len(), 3, "{text}");
+    for record in asked {
+        assert!(record.trim_end().ends_with(line), "{record}");
+        assert!(record.contains(" INFO "), "{record}");
+    }
+    assert!(!text.contains(" WARN "), "{text}");
+    assert!(!text.contains(" ERROR "), "{text}");
+}
+
+/// The camera's set-up turns to the restart state while an unattended
+/// install prepares, in an unseen successor of an earlier unattended
+/// update (where the restart rule would fire at once): the install ends in
+/// that pass, but the abandoned prepare's worker, and the discard that
+/// follows its ready answer, keep the restart held until both answered;
+/// then it fires in the pass that takes the last answer.
+#[test]
+fn a_restart_waits_for_an_abandoned_prepare_to_drain() {
+    let (mut rig, sealed) = sealed_unattended("restart-drain", install_held);
+    let prepared = sealed + 5500;
+    rig.hidden_until(sealed + 500, prepared, 500);
+    assert!(rig.app.installing.job.is_some(), "the prepare job is out");
+    rig.app.update_start = Some(UpdateStart::Unattended);
+    rig.app.ever_shown = false;
+    rig.app.restart_seam.frontmost = Box::new(|| Frontmost::Clear);
+    rig.app.restart_seam.release = Box::new(|| true);
+    rig.app.saved.unsaved = false;
+    rig.app.guide.owed = false;
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    let text = traced(|| rig.hidden_step(prepared + 500, gaps_of(500)));
+    assert!(
+        text.contains("end=\"postponed-blocked-no-extension\""),
+        "{text}"
+    );
+    assert!(!rig.app.installing.sealed);
+    let held = |rig: &DownloadRig, at: u64| {
+        assert_eq!(rig.app.restart, Restart::Hold, "{at}");
+        assert_eq!(rig.app.attempt, Attempt::None, "{at}");
+    };
+    held(&rig, prepared + 500);
+    rig.hidden_step(prepared + 1000, gaps_of(500));
+    held(&rig, prepared + 1000);
+    // The prepare answers ready: the discard follows and is held too.
+    run_held_install();
+    rig.hidden_step(prepared + 1500, gaps_of(500));
+    assert!(rig.app.installing.job.is_some(), "the discard job is out");
+    held(&rig, prepared + 1500);
+    rig.hidden_step(prepared + 2000, gaps_of(500));
+    held(&rig, prepared + 2000);
+    run_held_install();
+    rig.hidden_step(prepared + 2500, gaps_of(500));
+    assert!(!rig.app.installing.running());
+    assert_eq!(rig.app.attempt, Attempt::Launching);
+}
+
+/// While the swap of an unattended update's install is under way, the
+/// restart the camera's set-up wants waits: it is held, not fired.
+#[test]
+fn a_restart_does_not_fire_while_the_swap_is_under_way() {
+    let swap = Outcome::Swapped(crate::platform::Swapped::Done { touched: true });
+    let (mut rig, _) = swapping_rig("restart-swap", install_held, swap);
+    rig.app.update_start = Some(UpdateStart::Unattended);
+    rig.app.ever_shown = false;
+    rig.app.restart_seam.frontmost = Box::new(|| Frontmost::Clear);
+    rig.app.saved.unsaved = false;
+    rig.app.guide.owed = false;
+    rig.driver.set(DriverSetup::ApprovedNotVisible, UNLISTED);
+    for ms in [5500, 6000, 6500, 7000] {
+        readers_at(ReaderCount::Known(0), Some(rig.instant(ms)));
+        rig.hidden_at(ms);
+        assert!(rig.app.installing.handed_over, "{ms}");
+        assert_eq!(rig.app.restart, Restart::Hold, "{ms}");
+        assert_eq!(rig.app.attempt, Attempt::None, "{ms}");
+    }
 }

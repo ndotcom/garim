@@ -9,6 +9,7 @@
 
 mod artwork;
 mod background;
+mod black_cover;
 mod common;
 mod failure_modes;
 mod fills;
@@ -18,6 +19,7 @@ mod hold;
 mod mask_drawn;
 mod mask_hold;
 mod mosaic;
+mod own;
 mod region_blur;
 mod stand;
 mod strong_blur;

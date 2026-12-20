@@ -35,14 +35,15 @@
 //! | --- | --- |
 //! | `style` | `mask`, `mosaic`, `emoji` |
 //! | `colour` | `white`, `beige`, `pink`, `blue`, `sky`, `black` |
+//! | `mask-shape` | `first`, `second` |
 //! | `mosaic` | `medium`, `fine`, `coarse` |
-//! | `emoji` | `grinning`, `joy`, `sunglasses`, `cat`, `dog`, `panda` |
+//! | `emoji` | `grinning`, `joy`, `sunglasses`, `cat`, `dog`, `panda`, `own` (the user's own picture; its copy is a file of its own, ADR-0030) |
 //! | `face-lost` | `blur`, `cover`, `freeze`, `as-is` |
-//! | `face-lost-fill` | `solid`, `image` |
 //! | `margin` | `generous`, `snug`, `very-generous` |
 //! | `background` | `none`, `blur`, `image` |
-//! | `background-picture` | `living-room`, `sea`, `lake`, `living`, `study`, `cafe`, `hills`, `sky`, `studio`; read at start, set only by editing the file |
+//! | `background-picture` | `warm-living`, `cool-living`, `warm-desk`, `blue-desk`, `warm-cafe`, `arch-cafe`, `forest-window`, `misty-lake`, `hanok-day`, `hanok-dusk`, `cream-wall`, `green-wall`, `blush-room`, `lilac-lake`, `flat-coral`, `flat-blue`, `night-amber`, `night-violet`, `pastel-glow`, `layered-waves`, `low-poly-room`, `pixel-room`, `space-window`, `underwater-window` |
 //! | `language` | `system`, `en`, `ko` |
+//! | `auto-update` | `on`, `off`; a missing key reads as `on`, any other value (another string, or not a string) as `off`; read and written on every system; shown and in effect on macOS only |
 //! | `guide` | `pending`, `done`; written only by [`save_guide_done`], read by [`load_guide`] |
 //! | `camera` | absent (the default camera); written as a `[camera]` section holding `id = "…"` and `name = "…"`, both non-empty, each at most 512 bytes; read from that section or from an inline table `camera = { id = "…", name = "…" }` alike |
 //!
@@ -58,11 +59,16 @@
 //! file lacks newer keys, as LinuxBroadcast's `#[serde(default)]` allows);
 //! a value of the wrong type or an unknown name gives the default and one
 //! warning naming the key, never the value (Ruffle: "Default values are used
-//! wherever an unknown or invalid value is found"). One name is an
-//! exception: `style = "whole-face"`, a cover style Garim does not have,
-//! reads as `mosaic`, with one warning naming the key (`read_style`). A
-//! file that is not TOML, not UTF-8, or longer than 64 KiB gives every
-//! default and one warning. A named pipe at the settings path would block
+//! wherever an unknown or invalid value is found"). Two keys are
+//! exceptions. `style = "whole-face"`, a cover style Garim does not have,
+//! reads as `mosaic`, with one warning naming the key (`read_style`). Any
+//! value of `auto-update` that is not `on` or `off` (another string, or not
+//! a string) reads as `off`, not as its default `on`, with one warning
+//! naming the key (`read_auto_update`), because an off-like hand edit must
+//! not let Garim connect. A file that is not TOML, not UTF-8, or longer
+//! than 64 KiB gives every default but `auto-update`, which reads as
+//! `off`, and one warning. A
+//! named pipe at the settings path would block
 //! `load`; that is not handled.
 //!
 //! Writing is atomic (cargo's `write_atomic`, Zed's `atomic_write`): the
@@ -71,10 +77,13 @@
 //! this process id left, is synced and renamed over the target, so a crash
 //! never leaves a partial file. Keys this build does not know are kept:
 //! `save` re-reads the file's table and overwrites only its own keys, so an
-//! older build does not drop what a newer one wrote. Comments and key order
-//! are not kept; the file is not meant for hand editing, except for
-//! `background-picture`, which no control offers and which is set only by
-//! editing the file. The file is read once, at start, and every save writes
+//! older build does not drop what a newer one wrote; the one exception is
+//! `face-lost-fill`, a retired key that nothing reads, which `save` removes
+//! (loading writes nothing, so it stays until the next save). `camera`, a
+//! key this build reads, is removed when the default camera is chosen.
+//! Comments and key order are not kept; the file is not meant for hand
+//! editing. The file is read
+//! once, at start, and every save writes
 //! the stored value back, so an edit made while Garim runs is overwritten
 //! by the next save: edit it while Garim is not running. `rename` replaces a
 //! symbolic link at the target, not what it points to. `load` removes temp
@@ -97,11 +106,14 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 
 use garim_capture::DeviceId;
-use garim_core::{CoverMargin, CoverStyle, FaceLostSetting, WholeFrameFill};
-use garim_render::{BackgroundEffect, Bgr, EmojiChoice, MosaicSize, RenderSettings};
+use garim_core::{CoverMargin, CoverStyle, Covering, FaceLostSetting};
+use garim_render::{
+    BackgroundEffect, Bgr, EmojiChoice, MaskKind, MosaicSize, OwnPick, RenderSettings,
+};
 use toml::{Table, Value};
 
 use crate::artwork::BackgroundPicture;
@@ -126,8 +138,8 @@ pub const MAX_CAMERA_BYTES: usize = 512;
 pub struct UserSettings {
     /// 가리는 방식; default 마스크.
     pub style: CoverStyle,
-    /// 마스크 색; the same colour fills the whole-frame solid cover and the
-    /// fallbacks.
+    /// 마스크 색상; the same colour is also the background effect's backdrop
+    /// when its picture cannot be drawn.
     pub colour: Swatch,
     /// 모자이크 크기.
     pub mosaic: MosaicSize,
@@ -135,22 +147,27 @@ pub struct UserSettings {
     pub emoji: EmojiChoice,
     /// 영상에서 얼굴을 못 찾을 때.
     pub face_lost: FaceLost,
-    /// 가릴 화면: the whole-frame cover's fill, kept while another
-    /// face-lost choice is made so it survives a switch away and back.
-    /// [`UserSettings::pipeline`] sends it as stored, except an image when
-    /// no picture exists.
-    pub face_lost_fill: WholeFrameFill,
     /// 가리는 범위.
     pub margin: CoverMargin,
     /// 배경: what is drawn behind the person (ADR-0028). Stored and sent as
     /// chosen, in the main view's 배경 row or in the settings file.
     pub background: BackgroundEffect,
-    /// 배경 이미지: which bundled picture the 이미지 background and the
-    /// face-lost cover's 이미지 fill draw. Read at start; no control offers
-    /// it, so only the settings file sets it.
+    /// 배경 이미지: which bundled picture the 이미지 background draws, and
+    /// nothing else. Chosen on the window's picker,
+    /// which the 배경 row's link 이미지 바꾸기 opens under 이미지.
     pub background_picture: BackgroundPicture,
     /// 언어: the locale of the next start.
     pub language: LanguageChoice,
+    /// 자동 업데이트: whether Garim asks about a newer version by itself.
+    /// Read and written on every system; shown and in effect on macOS only
+    /// (`platform::auto_update`). Not part of [`UserSettings::pipeline`].
+    /// A file without the key reads as on; a value that is not `on` or
+    /// `off` (any other string, or not a string) reads as off.
+    pub auto_update: AutoUpdate,
+    /// Which of the two mask designs the health-mask style draws (ADR-0025,
+    /// amendment of 2026-12-13). Read by the 마스크 style only; kept under
+    /// the others.
+    pub mask_shape: MaskKind,
 }
 
 impl Default for UserSettings {
@@ -161,11 +178,12 @@ impl Default for UserSettings {
             mosaic: MosaicSize::default(),
             emoji: EmojiChoice::default(),
             face_lost: FaceLost::Blur,
-            face_lost_fill: WholeFrameFill::default(),
             margin: CoverMargin::default(),
             background: BackgroundEffect::None,
             background_picture: BackgroundPicture::default(),
             language: LanguageChoice::default(),
+            auto_update: AutoUpdate::default(),
+            mask_shape: MaskKind::Dental,
         }
     }
 }
@@ -173,22 +191,40 @@ impl Default for UserSettings {
 impl UserSettings {
     /// What the pipeline takes. `whole_frame_picture` says whether the
     /// covers can draw the background picture
-    /// (`Source::has_whole_frame_picture`): a stored
-    /// [`WholeFrameFill::Image`] is sent only then, and the solid fill
-    /// otherwise, since that is what the cover draws without a picture;
-    /// asking for what is drawn keeps what the loop reports, and so the
-    /// window's strip, true. The stored fill is never changed. The
-    /// background is sent as stored, a picture or not: the effect has no
-    /// solid choice, "none" would send the room, and the cover draws the
-    /// solid colour for a picture it does not have (ADR-0028, item 5). The
-    /// picture itself is decoded by the source at start.
+    /// (`Source::has_whole_frame_picture`). 영상을 끄기 is the whole-frame
+    /// cover, a solid black frame, which draws no picture. The background is sent as
+    /// stored, a picture or not: the effect has no solid choice, "none"
+    /// would send the room, and the cover draws the mask colour for a
+    /// picture it does not have (ADR-0028, item 5). The picture itself is
+    /// decoded by the source at start. With a picture, the stored
+    /// [`UserSettings::background_picture`] is the one named:
+    /// [`UserSettings::pipeline_with`] its id.
     pub fn pipeline(&self, whole_frame_picture: bool) -> pipeline::Settings {
+        self.pipeline_with(
+            whole_frame_picture.then(|| self.background_picture.id()),
+            None,
+        )
+    }
+
+    /// [`UserSettings::pipeline`] with `ready`, the id of the picture the
+    /// covers can draw (`None`: none). `RenderSettings::picture` names it
+    /// while a picture is in use (the background effect is 이미지), and is
+    /// `None` otherwise, so a change of picture while none is drawn leaves the
+    /// settings equal and the loop builds nothing. `own` is the pick of the
+    /// user's own picture the covers hold (`OwnCovers::current`): when the
+    /// choice is the own picture the render settings name that pick, so a
+    /// new pick is a change of settings and the loop builds a cover that
+    /// holds it; with none held they name `OwnPick::STORED`, and the cover
+    /// blurs the face. Never fails.
+    pub fn pipeline_with(
+        &self,
+        ready: Option<NonZeroU8>,
+        own: Option<OwnPick>,
+    ) -> pipeline::Settings {
+        let in_use = self.background == BackgroundEffect::Picture;
         let face_lost = match self.face_lost {
             FaceLost::Blur => FaceLostSetting::StrongBlur,
-            FaceLost::Cover => FaceLostSetting::WholeFrameCover(match self.face_lost_fill {
-                WholeFrameFill::Image if whole_frame_picture => WholeFrameFill::Image,
-                _ => WholeFrameFill::Solid,
-            }),
+            FaceLost::Cover => FaceLostSetting::WholeFrameCover,
             FaceLost::Freeze => FaceLostSetting::Freeze,
             FaceLost::AsIs => FaceLostSetting::ShowAsIs,
         };
@@ -199,7 +235,10 @@ impl UserSettings {
                 style: self.style,
                 colour: self.colour.bgr(),
                 mosaic: self.mosaic,
-                emoji: self.emoji,
+                emoji: match self.emoji {
+                    EmojiChoice::Own(_) => EmojiChoice::Own(own.unwrap_or(OwnPick::STORED)),
+                    bundled => bundled,
+                },
                 // The cover holds a frame-sized copy only for the freeze.
                 keep_covered: self.face_lost == FaceLost::Freeze,
                 // The health-mask hold (ADR-0004's amendment of 2026-12-05,
@@ -208,24 +247,38 @@ impl UserSettings {
                 // frame-sized buffer a stand needs.
                 mask_hold: self.style == CoverStyle::Mask,
                 background: self.background,
+                picture: if in_use { ready } else { None },
+                mask_kind: self.mask_shape,
             },
+            covering: Covering::On,
         }
     }
 }
 
-/// The four choices of 영상에서 얼굴을 못 찾을 때 (ADR-0004), without the
-/// whole-frame cover's fill, which is [`UserSettings::face_lost_fill`].
+/// The four choices of 영상에서 얼굴을 못 찾을 때 (ADR-0004).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaceLost {
-    /// 화면 전체를 강하게 흐리기, the default.
+    /// 영상 전체를 흐리게 하기, the default.
     Blur,
-    /// 화면 전체를 가리기.
+    /// 영상을 끄기.
     Cover,
-    /// 마지막 화면에서 멈추기: the last covered frame, for at most
+    /// 마지막 장면에서 멈추기: the last covered frame, for at most
     /// `garim_core::FREEZE_BOUND`, then the solid cover.
     Freeze,
     /// 그대로 보여주기.
     AsIs,
+}
+
+/// The two choices of 자동 업데이트 (ADR-0029): whether Garim asks about a
+/// newer version by itself, about once a day. A press of the button on
+/// 버전 asks under either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AutoUpdate {
+    /// 켜기, the default.
+    #[default]
+    On,
+    /// 끄기: nothing is asked without a press.
+    Off,
 }
 
 /// The six cover colours of ui-spec section 4, by name; their values are
@@ -279,15 +332,25 @@ pub fn default_path() -> Option<PathBuf> {
 
 /// The settings in the file at `path`. Never fails: see the module doc for
 /// what a missing, invalid or oversized file or value gives. Also removes,
-/// best effort, temp files other processes left beside it.
+/// best effort, temp files other processes left beside it. A file that
+/// exists but cannot be read as a table gives the defaults with
+/// [`AutoUpdate::Off`]: it may be the user's own off-like edit
+/// (`auto-update = off` without quotes is not TOML), which must not let
+/// Garim connect.
 pub fn load(path: &Path) -> UserSettings {
     remove_stale_temp_files(path);
     match read_table(path) {
         Ok(Some(table)) => settings_from(&table),
         Ok(None) => UserSettings::default(),
         Err(()) => {
-            tracing::warn!("the settings file could not be read; using the defaults");
-            UserSettings::default()
+            tracing::warn!(
+                "the settings file could not be read; using the defaults, \
+                 with the automatic update check off"
+            );
+            UserSettings {
+                auto_update: AutoUpdate::Off,
+                ..UserSettings::default()
+            }
         }
     }
 }
@@ -336,9 +399,10 @@ fn camera_from(table: &Table) -> CameraChoice {
 /// Writes `settings` and `camera` to `path` atomically, creating its
 /// directory (`camera` as the key `camera`, removed for
 /// [`CameraChoice::Automatic`]), and keeps the keys of the existing file
-/// this build does not know and the existing file's permissions. On any error the old file is left as it
-/// was, no temp file is left, and the error is returned for the caller to
-/// report.
+/// this build does not know, but for the retired `face-lost-fill`, which it
+/// removes, and the existing file's permissions. On any error the old file
+/// is left as it was, no temp file is left, and the error is returned for
+/// the caller to report.
 pub fn save(path: &Path, settings: &UserSettings, camera: &CameraChoice) -> io::Result<()> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -467,13 +531,6 @@ fn settings_from(table: &Table) -> UserSettings {
             face_lost_name,
             defaults.face_lost,
         ),
-        face_lost_fill: read_key(
-            table,
-            "face-lost-fill",
-            &ALL_FILLS,
-            fill_name,
-            defaults.face_lost_fill,
-        ),
         margin: read_key(table, "margin", &ALL_MARGINS, margin_name, defaults.margin),
         background: read_key(
             table,
@@ -496,7 +553,38 @@ fn settings_from(table: &Table) -> UserSettings {
             language_name,
             defaults.language,
         ),
+        auto_update: read_auto_update(table, defaults.auto_update),
+        mask_shape: read_key(
+            table,
+            "mask-shape",
+            &ALL_MASK_SHAPES,
+            mask_shape_name,
+            defaults.mask_shape,
+        ),
     }
+}
+
+/// 자동 업데이트 of `table`: `default` when the key is missing, and off,
+/// with one warning naming the key, when its value is not `on` or `off`.
+/// An unreadable value is off rather than the default because a hand-typed
+/// `false` or `no` must not let Garim connect.
+fn read_auto_update(table: &Table, default: AutoUpdate) -> AutoUpdate {
+    const KEY: &str = "auto-update";
+    let Some(value) = table.get(KEY) else {
+        return default;
+    };
+    let found = value.as_str().and_then(|text| {
+        ALL_AUTO_UPDATES
+            .into_iter()
+            .find(|it| auto_update_name(*it) == text)
+    });
+    found.unwrap_or_else(|| {
+        tracing::warn!(
+            key = KEY,
+            "a settings value was not recognised; the automatic update check is off"
+        );
+        AutoUpdate::Off
+    })
 }
 
 /// The cover style of `table`. A file that names [`WHOLE_FACE`] reads as the
@@ -556,17 +644,21 @@ fn write_keys(table: &mut Table, settings: &UserSettings, camera: &CameraChoice)
             table.insert(CAMERA_KEY.to_owned(), Value::Table(stored));
         }
     }
+    // A retired key that nothing reads; as an unknown key it would otherwise
+    // be carried forward for ever.
+    table.remove("face-lost-fill");
     for (key, name) in [
         ("style", style_name(settings.style)),
         ("colour", swatch_name(settings.colour)),
+        ("mask-shape", mask_shape_name(settings.mask_shape)),
         ("mosaic", mosaic_name(settings.mosaic)),
         ("emoji", emoji_name(settings.emoji)),
         ("face-lost", face_lost_name(settings.face_lost)),
-        ("face-lost-fill", fill_name(settings.face_lost_fill)),
         ("margin", margin_name(settings.margin)),
         ("background", background_name(settings.background)),
         ("background-picture", settings.background_picture.name()),
         ("language", language_name(settings.language)),
+        ("auto-update", auto_update_name(settings.auto_update)),
     ] {
         table.insert(key.to_owned(), Value::String(name.to_owned()));
     }
@@ -656,13 +748,18 @@ const fn mosaic_name(mosaic: MosaicSize) -> &'static str {
     }
 }
 
-const ALL_EMOJI: [EmojiChoice; 6] = [
+// The six bundled choices and the user's own picture. The own choice is
+// stored by name only (`own`), never the pick or a path: it reads back as
+// `OwnPick::STORED`, and the pipeline's settings name the slot's pick
+// (`pipeline_with`).
+const ALL_EMOJI: [EmojiChoice; 7] = [
     EmojiChoice::Grinning,
     EmojiChoice::Joy,
     EmojiChoice::Sunglasses,
     EmojiChoice::Cat,
     EmojiChoice::Dog,
     EmojiChoice::Panda,
+    EmojiChoice::Own(OwnPick::STORED),
 ];
 
 const fn emoji_name(emoji: EmojiChoice) -> &'static str {
@@ -673,6 +770,7 @@ const fn emoji_name(emoji: EmojiChoice) -> &'static str {
         EmojiChoice::Cat => "cat",
         EmojiChoice::Dog => "dog",
         EmojiChoice::Panda => "panda",
+        EmojiChoice::Own(_) => "own",
     }
 }
 
@@ -689,15 +787,6 @@ const fn face_lost_name(face_lost: FaceLost) -> &'static str {
         FaceLost::Cover => "cover",
         FaceLost::Freeze => "freeze",
         FaceLost::AsIs => "as-is",
-    }
-}
-
-const ALL_FILLS: [WholeFrameFill; 2] = [WholeFrameFill::Solid, WholeFrameFill::Image];
-
-const fn fill_name(fill: WholeFrameFill) -> &'static str {
-    match fill {
-        WholeFrameFill::Solid => "solid",
-        WholeFrameFill::Image => "image",
     }
 }
 
@@ -740,6 +829,32 @@ const fn language_name(language: LanguageChoice) -> &'static str {
         LanguageChoice::System => "system",
         LanguageChoice::En => "en",
         LanguageChoice::Ko => "ko",
+    }
+}
+
+const ALL_AUTO_UPDATES: [AutoUpdate; 2] = [AutoUpdate::On, AutoUpdate::Off];
+
+const fn auto_update_name(auto_update: AutoUpdate) -> &'static str {
+    match auto_update {
+        AutoUpdate::On => "on",
+        AutoUpdate::Off => "off",
+    }
+}
+
+/// The two mask designs in the order the window shows them: the first, the
+/// second. The first is [`MaskKind`]'s default, what a file without the
+/// key `mask-shape` reads as.
+pub const ALL_MASK_SHAPES: [MaskKind; 2] = [MaskKind::Dental, MaskKind::ThreePanel];
+
+/// The file's word for `shape`: its position in the window, since the file
+/// is text the user opens and the designs have no name. The words are
+/// positions, so a new shape is appended to [`ALL_MASK_SHAPES`] and given
+/// the next word here, never inserted: an installed user's `first` must
+/// stay the shape drawn today.
+const fn mask_shape_name(shape: MaskKind) -> &'static str {
+    match shape {
+        MaskKind::Dental => "first",
+        MaskKind::ThreePanel => "second",
     }
 }
 

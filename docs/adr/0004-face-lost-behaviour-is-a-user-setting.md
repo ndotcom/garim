@@ -51,7 +51,7 @@ Behaviour by situation:
 | --- | --- |
 | Face found | Mask (or the chosen cover) on every detected face |
 | Face briefly lost (turn, hand, partial exit) | Hold the mask at the predicted position and enlarge it for a grace period |
-| Person present, face not found after the grace period | User setting: **strong blur (default)**, a whole-frame cover (solid frame or a chosen image), or show as is |
+| Person present, face not found after the grace period | User setting: **strong blur (default)**, a whole-frame cover (a solid black frame; until 2026-12-14 a solid colour or a chosen image: the amendment of that day), or show as is |
 | Nobody in the picture | Pass the scene through (with the background effect) |
 | Start-up, device or resolution change, pipeline error | Neutral frame until the first processed frame; an error never falls through to the raw frame. A loop that is only late holds its last sent frame up to a bound, then sends the neutral frame (amendment of 2026-12-03) |
 
@@ -126,6 +126,8 @@ neutral frame (amendment of 2026-12-03).
 - 2026-11-29: the whole-frame cover may show an image the user chose
   instead of a solid colour (`docs/ui-spec.md` section 7). It replaces the
   whole frame like the solid one, so the decision above is unchanged.
+  (Withdrawn on 2026-12-14: the whole-frame cover is a solid black frame
+  and takes no picture; the amendment of that day.)
 - 2026-11-30, a face lost among several past the grace period: while another
   face is detected or held, only its remembered region stays covered, under
   every setting and with no time limit, until a face is detected there or the
@@ -484,3 +486,284 @@ Precedents (read at the source; `min-hold-precedents-2026-12-04.md`, `mask-hold-
 **The start score (2026-12-08; decided by the coordinator under the maintainer's delegation of 2026-12-06, to be reviewed by the maintainer).** With one score bound of 0.6 for keeping and starting, a mask started on detections that were not faces: a toy helmet, a deeply bowed head (0.601; one look saw only the crown, the other was unsure whether part of the face shows at the box's lower edge), and a dark shape behind a person in a call. Start scores of 0.60, 0.80, 0.82, 0.84, 0.86, 0.88 and 0.90 were replayed over 50 windows of recorded clips through the product (every run valid; one window replayed twice gave identical output): mask starts 215, 199, 197, 194, 186, 180, 168; helmet frames masked 116, 34, 0, 0, 0, 0, 0; stands 142, 137, 137, 135, 128, 121, 113; a later first mask in 0, 1, 1, 1, 3, 4 windows, and at 0.90 four windows are never masked. The non-face detections were looked at (the dark shape twice, by lookers who did not know each other's verdicts: both were fairly sure that no face is visible in it; the second: cannot tell, leaning to an object): the highest score at which each could have started a mask was 0.816 and 0.798 (the helmet in two windows), 0.601 (the bowed head) and 0.824 (the dark shape). The bound was taken by a rule fixed before those scores were measured: the lowest measured candidate at or above which none of them can start, with 0.86 and above excluded for their measured cost: 0.84. Had the dark shape been a face, the same rule would give 0.82; the choice between the two rests on that look. At 0.84 against 0.60: 445 fewer masked track-rows of 19117: about 357 fewer on the helmet and the bowed head, 138 fewer on the other tracks (the dark shape among them), and 50 more on two real faces of one call clip; the first mask comes 6 frames later in one window; one real face that was masked for 8 rows is no longer masked; at most four of 92 starts on detections wider than 120 pixels scored below 0.84 and wait; in one crowd clip the stands rise from 7 to 8; on 17 windows of clips outside the 50 nothing changed but the stands (42 to 36). A face that gets no mask is blurred or the picture stands; none is sent bare. What this bound does not fix: a mask that sits wrongly on a real face (the four labelled cases that remain are real faces with start scores of 0.829 to 0.947; in one call clip the masked rows of two such tracks rise from 161 to 211 at 0.84); that is the trust test's subject. Not measured: non-face objects beyond these; clips the project had not used before; faces narrower than 40 pixels; starts at 0.84 and above were not looked at again (they rest on an earlier lookers' pass); 16 of 185 starts had no score in the measurement's dump. Precedent: ByteTrack starts a track only above its continuation bound plus 0.1 (`yolox/tracker/byte_tracker.py` at d1bf0191adff, L154, L266), where Garim's margin is 0.24; YuNet's authors' default score for a face is 0.9 (OpenCV Zoo `models/face_detection_yunet/demo.py` at 48b10fa505ae, L41-42; OpenCV `modules/objdetect/include/opencv2/objdetect/face.hpp` at 89c97170c1df, L88), and 0.84 is below it; MediaPipe's two confidences are equal at 0.5 and decide when detection runs again, not what is drawn.
 
 **Approval.** Approved by the maintainer on 2026-12-05. Asked what this amendment was ("389 첫번째 수정안은 뭔데"), they were given its content in plain words and answered "좋아" ("good"); asked whether that was the approval of this amendment, they answered: "응 389 맞아" ("yes, that is right for 389").
+
+## Amendment (proposed and approved by the maintainer on 2026-12-13): covering can be switched off (비활성)
+
+(Wording to be reviewed by the maintainer.)
+
+**What was asked.** After using a test build with a background effect, the maintainer: "가리기 안쓰는 선택지도 필요할 것 같아. 배경만 지우고 싶을 수 있어서", the choice to be called 비활성; told in several messages on 2026-12-13 what the plan does, they answered "1. 승인" (the direction and the behaviour; the exact rule sentences go to them again with the pull request, and it merges on their word). Whether the choice is remembered across starts they left open until they have used it ("일단 앱좀 써보고 정하자"); until then it is not.
+
+**The decision.** Covering is a switch of its own beside the style (`Covering`: on or off), a fourth choice under 가리는 방식 in the window. While it is off the policy answers `NotCovering` wherever it would not answer `Neutral`: no face is covered, and the camera picture is sent with the background effect, if one is chosen, exactly as a `NoPerson` frame is drawn. Every cause of `Neutral` (start-up, a device or resolution change, an error on the hot path, too many tracks) still gives the neutral frame. The window and the tray say for as long as it lasts that faces are not covered. It lasts until Garim quits; Garim never starts in it; nothing writes it to the settings file. This is the second case in which a bare face is sent on purpose (the first is "show as is" while a face is not found), and the third in which the camera picture passes uncovered (`NoPerson` has no face); like "show as is" it is the user's own choice, said in the status while it happens.
+
+**It is a switch, not a style.** A fourth style would stop the landmark stage and drop the health-mask hold, so that every face began again from a blur at the switch back, and a style arm that draws nothing could send a covered plan bare when a frame planned under another style is drawn after the change. With a switch beside it the style always names a covering style. Inside precedent: `mask_hold` beside `style` in the render settings. Outside: OBS Studio keeps a filter's `enabled` apart from the filter's own settings (`libobs/obs.c`, at 2c85e92), and so does webcamoid for each effect (`StandAlone/src/videoeffects.cpp`, at 88e4f8f).
+
+**The analysis goes on while covering is off.** What was unclear: whether the detector, the tracker and the policy's records run while nothing is covered, and what is sent right after the switch back. Read at source on 2026-12-13:
+- OBS Studio (GPL-2.0-or-later; 2c85e921): a disabled filter is still ticked (`libobs/obs-source.c:1406-1479`) but neither rendered (`:2972-2976`) nor given frames (`:3391-3392`); whether its analysis stops is each plugin's own.
+- obs-backgroundremoval (GPL-2.0; v1.1.5, 4b9a7ee6): the tick returns early when disabled (`src/background-filter.cpp:362-368`); after re-enabling, the mask from before the disable is drawn over the live picture until a new one exists (`:550-575`); its later code says it must not draw a frame from before it was hidden (`src/BackgroundRemoval/FilterContext.cpp:84-128`, at 0852775d).
+- Jitsi Meet (Apache-2.0; c2261165): switching the virtual background off detaches the effect and switching on builds a new one (`react/features/virtual-background/actions.ts:88-105`); until it is ready the raw frame is written (`pipeline/InsertableStreamsPipeline.ts:200-202`); for mute and unmute it keeps the backend alive to avoid a window in which raw frames pass (`JitsiStreamBackgroundEffect.ts:267-274`).
+- LiveKit track-processors (Apache-2.0; a67a4db1): the disabled mode keeps the segmenter loaded, skips the segmentation and enqueues the raw frame (`src/transformers/BackgroundTransformer.ts:172-181`); the first frame ever goes out raw (`:191-196`).
+
+Three of them stop the analysis while the effect is off (OBS itself leaves that to each filter, and obs-backgroundremoval stops it), and right after re-enabling obs-backgroundremoval shows a stale mask and Jitsi the raw camera (LiveKit's cited lines send the raw frame while disabled and for the first frame ever): for an effect that is an extra, that is the gentle choice. For Garim a raw frame after the user asked for covering is the one thing that must not be sent, and a grey frame on the user's own click is a fault they see. So Garim keeps the detector, the tracker and the records running while covering is off, and the first frame planned after the switch back is covered. Ideas only; nothing is copied. (Repositories: https://github.com/obsproject/obs-studio, https://github.com/locaal-ai/obs-backgroundremoval, the jitsi/jitsi-meet and livekit/track-processors-js repositories on GitHub; the files and lines above are at the commits named.) The cost: "background only" is not cheaper than covering. Stopping the analysis would need a warm-up at the switch back during which the neutral frame is sent; it is not built.
+
+**The switch back, exactly.**
+- A frame planned without covering that is still on its way when the output has read "on" is not sent: the output looks at the setting before it draws such a frame and again after drawing, before the preview and the send. Nothing is sent in its place; the last frame sent, a bare one, stays on the virtual camera until the next frame planned with covering on is sent, or the neutral frame at the output limit. Only the frames already on their way can be skipped (one to three: the one being drawn, the one waiting, and the one the inference thread is still planning from the earlier settings).
+- A frame sent without covering is never sent again after the change (the resend compares the whole settings).
+- STATED LIMIT: when the change lands in the instant between the output's second look and its send, that one frame goes out bare.
+- No kept frame is a bare one: "the last covered frame held still" and the standing picture keep only frames drawn covered, never a frame planned without covering; for "the last covered frame held still", a frame kept before covering was switched off may be shown again after the switch back within its own bound; a standing picture cannot reach back before the switch.
+- Under the health-mask style every off frame tells the hold that no face is shown masked: at the switch back a face that passes the test for starting a mask (one of the at most two given landmarks in that frame) is masked in that first frame, and one that does not is blurred. No mask is trusted from before the off stretch and no picture stands on a frame from it.
+
+**Remembering.** Read at source by the UI lane on 2026-12-13: remembered across starts: OBS (a filter's `enabled`, saved and restored), webcamoid (each effect's `enabled`), Zoom (its support article KB0060352: "Zoom will remember your preference"), Teams (its support text: the background persists "until you change it again"); not remembered: Linux-Fake-Background-Webcam (nothing changed while running is saved), and OBS's virtual camera at launch is a per-run flag. A warning that the picture is unfiltered was found in none. All are programs whose effect is an extra; none exists for the cover. Garim does not remember it for now, which is the maintainer's to change after using it; the warning in the window and the tray is Garim's own rule either way.
+
+**In the code from this amendment on, and what is not.** The policy, the drawing and the output's two looks exist; nothing in the product sets the switch off until the window's control is built (a test reads the sources for it). Until the window has a row of its own, a `NotCovering` frame reads in the window and the tray as a bare face shown does (whose present words speak of a face not found: they are not reached, since nothing sets the switch), and nothing keeps the switch across a restart of the loop; both come with the control.
+
+## Amendment, 2026-12-14: the whole-frame cover is black
+
+**What was asked.** Looking at Settings, the maintainer renamed the option
+"cover the whole frame" to 영상을 끄기 with the line "얼굴을 찾을 수 없으면
+화면 통째로 검은색으로 바꿔요" (2026-12-14). Told that the cover was then
+the chosen mask colour (white by default; under 모자이크 and 이모지 the
+colour row is not even shown, so a user could not see which colour would be
+sent) or one of the bundled pictures, and offered "change the behaviour:
+always black, the sub-choice removed" or "wording only", they answered:
+"검은색으로". Asked which black, the mask's swatch 블랙 being a dark grey
+(26282b): "순수검정".
+
+**What is decided.** The whole-frame solid cover is pure black, opaque
+(00 00 00), whatever the mask's colour. The frame that "the last covered
+frame held still" sends when it has no frame it may hold, or after its 60
+seconds, is that same cover (this record's "the solid whole-frame cover",
+reported as such), so it is black too, and the status stays true. The
+neutral frame is another thing and stays mid-grey; the drivers' own
+"not running" frames are grey as well, so a black frame is not confused
+with them, and a later "not running" picture should not be black either.
+The mask colour still colours the mask, the corner fallback of 모자이크 and
+the background effect's backdrop when its picture cannot be drawn
+(ADR-0028).
+
+**Against an earlier reason.** The UI specification records why the option
+had a picture choice: "a plain solid frame reads as a fault". The
+maintainer chose against that reason: the option's new name says what the
+frame is. A black frame is an ordinary thing for a camera to send: this
+record already notes that a muted track gives black frames.
+
+**In three changes.** This one: the renderer draws the two fills black
+(the option's old name and its 단색 / 이미지 rows are still in the window
+for a moment; no string promised the mask colour). Next: the window's
+option gets its new name and line, the 이미지 choice and its rows go, a
+stored choice of it is ignored and dropped at the next save, and the
+status says 검은 화면; the rule files' sentence "a whole-frame cover (a
+solid frame, or a picture …)" is narrowed to the solid black frame with
+that change, when it becomes true. Last: the picture fill is deleted from
+the policy's types.
+
+**The window, with the second change (2026-12-14).** The option is 영상을
+끄기 with the maintainer's line; its rows 가릴 화면 (단색 / 이미지) are gone,
+and a stored choice of that fill is not read and is removed from the file
+by name at the next save the user's own change causes (never at a start:
+the precedents the UI lane read at source: VS Code, Firefox, OBS and KDE's
+kconf_update retire a key by name with code written for it; Zed rewrites a
+user's file only on the user's act). The status says 검은 화면. The rule
+files say "a solid black frame" from this change on. Still in the code
+until the third change: the policy's picture fill (`WholeFrameFill::Image`),
+which nothing in the application can ask for any more, with the status row
+and string that belong to it.
+
+**The descriptions under the options (2026-12-14).** Each of the four
+options has one, in the maintainer's own words. The one of "the last
+covered frame held still" is their sentence alone ("그냥 내가 준것만 써"):
+it does NOT state this record's "stated limit" (a face or part of one the
+held frame did not cover stays visible; at most a minute, then the black
+frame), and does not say that under the mask style the option usually ends
+in the black frame. They were told both and kept the sentence. The limit
+remains a fact of the design, stated here and in `privacy-invariants.md`;
+no rule required the option's text to carry it. Do not put it back into
+that line without their word.
+
+**The third change (2026-12-14).** The policy's picture fill is deleted:
+`FaceLostSetting::WholeFrameCover` carries nothing any more, the renderer's
+whole-frame cover has one arm, and the status row and string for a picture
+cover are gone. The whole-frame cover is the solid black frame by
+construction. The bundled picture is still drawn by one path, the
+background effect 이미지 (ADR-0028); tests that looked at the picture
+through the cover now look through that effect with no matte, and the
+golden image of the fitted picture matched without being regenerated.
+
+## Amendment of 2026-12-20: a candidate first seen beside a confirmed face
+
+This amendment lets a detected face go uncovered in stated cases, so it
+needed the maintainer's explicit approval (`privacy-invariants.md`). The
+line "Approval" at its end quotes it. (Entered by the coordinator on
+2026-12-20; wording to be reviewed by the maintainer.)
+
+**What was unclear, and why the rule exists.** A detection that is not a
+face (a hand, an arm, a thing held up) got a blur box from its first
+frame, and after that single detection the box was held and enlarged for
+the grace period. A waved arm beside the user's masked face threw boxes
+over and around the user. The maintainer reported boxes appearing when
+the hands move fast (2026-12-18) and said that preventing false
+detections and reducing flashes matters, because a screen that looks odd
+also harms the user's dignity (2026-12-19: "오인식하는걸 막고 번쩍임을
+줄이는게 중요해. 화면이 이상하게 보이는 것도 품위에 위해가 발생하는거니까").
+By the purpose recorded on 2026-12-03 (`privacy-invariants.md`, "What the
+cover is for"), a cover on something that is not a face is a failure as a
+bare face is, and the two are weighed with both measured.
+
+**The rule** (the candidate rule; every cover style).
+- *Confirmed*, of a detected face in a frame: the tracker's confirmation
+  as of that frame, or a confirmation inherited before that frame (the
+  amendment of 2026-12-05). A *qualifying face*: detected in this frame,
+  confirmed so, with a cover region inside the frame.
+- *First of its track*: a record made from a detection of a track whose
+  id is not in the policy's table of ids it has taken a detection from,
+  on a frame that is neither inside a neutral window nor the first frame
+  the policy takes after it was made anew or a new capture generation
+  began. A record made from a prediction never is. The table holds at
+  most 32 ids (the most tracks a frame reports); an id leaves it when the
+  tracker no longer reports it, with the capture generation, and when the
+  policy is made anew.
+- *Q*: a record that is first of its track and not confirmed gets no
+  region in the frame of that detection when a qualifying face is in the
+  frame. A face with a trusted mask is confirmed and never withheld.
+  Alone, or beside unconfirmed faces only, a first detection is covered
+  at once and held as before.
+- *P*: a record that is first of its track, not confirmed, and not
+  detected in this frame gets no region ("released") in every frame in
+  which a qualifying face is detected, or a confirmed record is held, with
+  a region inside the frame, whose last detection is not older than its
+  own; whether or not its one detection was covered. This is read again
+  every frame: it is held again if that face's regions leave the frame. A
+  released record does not make the frame `Holding`, keeps its record so
+  that its track's predictions do not make it again, and is freed when its
+  grace ends. From its track's next detection the record is an ordinary
+  one: covered and held as before.
+- *The freeze guard*: a frame in which a region was withheld, or a
+  released record is alive, is never the frame of "the last covered frame
+  held still". Under the health-mask style such a frame may still stand as
+  the standing picture, and a late output loop may send it again within
+  the hold bound (one second by its capture).
+
+State kept: per record two bits (first of its track; released); in the
+policy the table of at most 32 track ids; one bit on the frame's plan
+read by the drawing (not to be frozen). No geometry.
+
+**No bar on the standing picture, and why.** A bar (a frame with a
+withheld or released candidate neither stands nor is kept) was built and
+measured: it turned 2,091 rows that stand today into live rows (in 20 web
+clips and two recordings; more than half only through the flag that the
+stand rule of 2026-12-05 requires, "the picture does not return to an
+older still afterwards"), raised box-seconds above today's and showed
+three fully visible faces for a frame each. A bar without that flag would
+let the picture jump back in time. So the standing picture is untouched
+and what it shows is a stated cost; the freeze, whose exposure is 60
+seconds, has its own guard.
+
+**Measured** (the health-mask style, the face-lost setting whole-frame
+blur unless said; replays in lockstep; two clips of an arm moved beside a
+masked face, four recordings, 53 openly licensed web clips). Box-seconds,
+before → with the rule: arm clips 42.15 → 11.87; four recordings 147.6 →
+135.1; 53 web clips 2006.3 → 1887.8. Flashes added: 0. What the rule
+withholds: 820 withheld detections in sent rows over the 59 clips; looked
+at one by one: not a face 382, a reflection 133 (one clip), a picture or
+screen 44, a real face partly visible 161, fully visible 31, not judged
+for the clips' terms 69. Of the 192 real faces, 42 were the clip's main
+person (13 fully visible, 29 partly). Other styles, on twelve clips: bare
+rows added beside a face: mask 114, Mosaic 161, Emoji 161 (those styles
+have no standing picture, so what the mask style's standing picture hid
+is shown live there). Not measured: the real loop's rate (replays in
+lockstep only); two people at the start; hours of use.
+
+**The limits, in plain words.**
+1. A real face first seen beside a confirmed, detected one is bare for
+   its first frame: a second person entering, and the user's own face
+   when it comes back under a new track beside something else that is
+   confirmed, or sits down before a camera that already holds a confirmed
+   picture or person. That frame can stay on screen up to one second if
+   the output loop is late, and up to 11 seconds as the standing picture
+   under 마스크.
+2. If it is missed right after, it stays bare until it is detected again.
+3. A face the tracker gives a new id each time is withheld once per id.
+4. A face covered at its one detection and then missed loses its held
+   cover the moment a confirmed face is detected (or is held since no
+   earlier).
+5. After a reset inside a capture generation, an unconfirmed track that
+   had been lost (its record freed) and is detected again later, or whose
+   only earlier detections fell on refused frames, counts as first
+   although it was seen before.
+
+On the safe side the rule's sentences overstate in four cases, where the
+face is covered: a record begun by a prediction; a first detection in a
+neutral window or on a first frame; a confirmed face whose region is
+outside the frame (it does not qualify); a neighbour that inherits its
+confirmation in that very frame.
+
+**Two departures from what was measured.**
+1. P is assigned again every frame; the measured form latched it. They
+   differ only when the qualifying face's regions clip out of the frame.
+   Reason: that is the rule as planned, and no output becomes `Neutral`
+   where the measured form's was `Holding`.
+2. A record made in a neutral window or on the first frame after a reset
+   or a new generation is never first; in the measured form it was, and
+   could be released after the window. Reason: nothing of such a frame
+   was shown, and after a reset the table is empty while the tracker may
+   still hold a confirmed track, so faces that were being covered would
+   look new.
+
+**Nothing in the product says when this happens.** No status line names
+it; the help text gained one parenthesis (a face that appears beside one
+already covered may show for a moment first).
+
+**Considered options and precedent.** Showing a track before it is
+confirmed: SORT (`min_hits` 3; abewley/sort@2236dff), ByteTrack (a new
+track activates on its second match; ifzhang/ByteTrack@d1bf019) and
+Norfair (`initialization_delay`; tryolabs/norfair v2.3.0, `tracker.py`
+l.272-284, 505) report nothing of a tentative track; obs-detect with
+tracking on (locaal-ai/obs-detect@a4f4928e, `src/sort/Sort.cpp`,
+`src/detect-filter.cpp` l.431-433) and RTFace
+(cmusatyalab/rtface@03a3b090, `rtface.py` l.141-188, 273-283) cover from
+the first detection; deface (ORB-HD/deface@09b670db) has no tracker. They
+disagree; Garim covers a lone first detection and follows the trackers'
+second-match rule only beside a detected confirmed face. That conditional
+form: no precedent found (searched the six projects' output steps for a
+display or cover rule conditional on another track: grep for confirm,
+tentative, min_hits and other tracks' use; RTFace's removal of a cover
+when other faces are found and this one is not is the nearest, and is
+about removal). Ending a hold early (P): RTFace removes at once in that
+case; obs-detect holds 10 frames; Garim releases only the first record
+of a track. The table's size is an existing constant (`MAX_FACES`).
+Ideas only; nothing is copied.
+
+**Earlier lines of this ADR that this amendment changes.** The Decision
+Drivers' "the mask must not come off when the face is partly hidden or
+briefly lost"; the outcome's "keeps the mask on through brief losses";
+the table's rows "Mask (or the chosen cover) on every detected face" and
+"Hold the mask at the predicted position and enlarge it"; the amendment
+of 2026-12-05 on confirmed faces: "every detected face is covered in its
+frame; a lost face is held and enlarged for the grace period" and "A face
+that is not confirmed is covered while it is detected and held for the
+grace period, as before"; the health-mask amendment: rule 1's "a found
+face is never sent bare", rule 3's "A face found later is a new face,
+blurred until its mask fits", rule 4's "any frame in which every face was
+masked or blurred", the Decision's "every other face (untrusted, not yet
+confirmed, …) blurred over its cover region", the rule texts "a found
+face is covered by its mask …, or by a blur over its region, or the
+picture stands", "the enlarged region of a briefly lost face is blurred"
+and "DRAWN with every face masked or blurred", cost 3's "a newcomer … is
+blurred where it is", cost 13's "that face is blurred for the blur
+dwell", the Consequences' "a found face is never bare", the landmark
+decision's "every found face is blurred over its region, with no mask
+and no stand", and the start score's "A face that gets no mask is
+blurred or the picture stands; none is sent bare"; the amendment of
+2026-12-13: "This is the second case in which a bare face is sent on
+purpose" (the candidate rule adds two cases by rule, which no status line
+says), "the first frame planned after the switch back is covered", "keep
+only frames drawn covered" (the standing picture may hold a withheld or
+released candidate) and "one that does not is blurred". Every other line
+of this ADR that says a found face is covered or blurred, or a lost one
+held, is read with this exception and holds.
+
+**Approval.** Approved by the maintainer on 2026-12-20. Asked alone
+"이 한계 다섯 가지와 이 문장들(S1~S22, 도움말 포함)로 후보 규칙을 넣어도
+됩니까?" ("may the candidate rule go in with these five limits and these
+sentences (S1 to S22, the help text included)?"), they answered "응 넣어"
+("yes, put it in").
+

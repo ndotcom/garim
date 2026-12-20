@@ -50,8 +50,19 @@ setup-restart-garim-title = Restart Garim
 setup-restart-garim-body = Garim Camera is on. Restart Garim to finish.
 # draft (FR-3): not yet confirmed by the maintainer
 setup-restart = Restart
+# A restarted Garim still does not list Garim Camera: first the switch in
+# System Settings, then (once it was seen off) quit and open again; on
+# macOS 14 only the second, under the first headline.
 # draft (FR-3): not yet confirmed by the maintainer
-setup-still-missing-body = Garim restarted but still cannot find Garim Camera. Quit Garim and open it again.
+setup-still-missing-title = Garim still can't find Garim Camera
+# draft (FR-3): not yet confirmed by the maintainer
+setup-still-missing-body = Garim restarted. Turn Garim Camera off and on again in System Settings.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-reopen-title = Quit Garim and open it again
+# draft (FR-3): not yet confirmed by the maintainer
+setup-reopen-body = If Garim Camera is still not found, restart your Mac.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-reopen-body-14 = Quit Garim and open it again. If it is still not found, restart your Mac.
 # draft (FR-3): not yet confirmed by the maintainer
 setup-restart-failed-body = Garim could not restart itself. Quit Garim and open it again.
 # draft (FR-3): not yet confirmed by the maintainer

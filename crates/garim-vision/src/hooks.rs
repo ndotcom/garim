@@ -4,8 +4,9 @@
 //! test; and a plausible synthetic face with its detection
 //! ([`plausible_face`]) for the gate's tests here and in `garim-app`; and
 //! the product's segmenter under the names the measuring tool uses
-//! ([`MatteRunner`], [`matte_input`]). Built only with the test-only
-//! `test-hooks` feature.
+//! ([`MatteRunner`], [`matte_input`]); and the multiclass segmenter's
+//! person weight ([`person_weights`]) for its benchmark. Built only with
+//! the test-only `test-hooks` feature.
 
 mod matte;
 #[cfg(test)]
@@ -87,6 +88,14 @@ impl Stages {
         .ok()?;
         Some(&self.detections)
     }
+}
+
+/// The multiclass segmenter's reduction of six logits a pixel to one
+/// person weight, as `MulticlassSegmenter::run` makes it after its run,
+/// for the benchmark. False, and `person` untouched, as there: a length is
+/// wrong or a logit is not finite.
+pub fn person_weights(logits: &[f32], person: &mut [f32]) -> bool {
+    crate::multiclass::person_weights(logits, person)
 }
 
 /// The number of `f32`s [`landmark_crop`] writes: 256 x 256 pixels, R, G, B.

@@ -24,11 +24,12 @@ windows-sys = { version = "0.61.2", default-features = false }
 # The bundled model's SHA-256, checked before every load (ADR-0019).
 sha2 = { version = "0.11", default-features = false }
 # An exact pin is an ADR decision (ADR-0007); Dependabot ignores it.
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "tracing"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "tracing", "coreml"] }
 # The macOS capture backend's bindings (ADR-0013), each limited to the
-# classes it uses.
+# classes it uses; `NSFileManager` for the update's question whether the
+# user may write the installed bundle (ADR-0029).
 objc2 = { version = "0.6", default-features = false, features = ["std", "exception"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "NSArray", "NSDictionary", "NSEnumerator", "NSError", "NSNotification", "NSObjCRuntime", "NSObject", "NSOperation", "NSProcessInfo", "NSString", "NSThread", "NSURL", "NSValue"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "NSArray", "NSDictionary", "NSEnumerator", "NSError", "NSFileManager", "NSNotification", "NSObjCRuntime", "NSObject", "NSOperation", "NSProcessInfo", "NSString", "NSThread", "NSURL", "NSValue"] }
 # The address opener's call on macOS (ADR-0007, the opener amendment).
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSAccessibility", "NSRunningApplication", "NSWorkspace"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString", "CFRunLoop"] }
@@ -43,6 +44,10 @@ objc2-core-media-io = { version = "0.3", default-features = false, features = ["
 objc2-system-extensions = { version = "0.3.2", default-features = false, features = ["std", "dispatch2"] }
 block2 = { version = "0.6", default-features = false, features = ["std"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
+# The macOS check at start of Garim's own signature (ADR-0029); both
+# already in the lock through the update check's TLS verifier.
+security-framework = { version = "3.7", default-features = false }
+core-foundation = "0.10"
 # Names winit's macOS event-loop option for garim-app; already in the lock through eframe.
 winit = { version = "0.30", default-features = false }
 # Pixel conversion (ADR-0016). Its default features are listed so a new
@@ -90,9 +95,14 @@ serde_json = "1.0.157"
 proptest = "1"
 insta = "1"
 criterion = "0.8"
-# Decodes the landmark fixtures in garim-vision's tests (ADR-0024); test
-# only, already in the lock through eframe.
+# Decodes the landmark fixtures in garim-vision's tests (ADR-0024), and
+# reads and writes the user's own picture in garim-app (ADR-0030); already
+# in the lock through eframe.
 png = "0.18"
+# The system's open panel for the user's own picture, asynchronous, on
+# macOS and Windows (ADR-0030, ADR-0010). No default features: no GTK or
+# portal backend, no async runtime.
+rfd = { version = "0.18", default-features = false }
 gungraun = "0.20"
 
 [workspace.lints.rust]

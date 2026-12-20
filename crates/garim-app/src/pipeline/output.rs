@@ -32,16 +32,17 @@ use std::time::Duration;
 
 use garim_capture::PooledFrame;
 use garim_core::{
-    CaptureErrorKind, CaptureGeneration, CaptureTime, Cover, CoverInput, CoverStyle,
-    FaceLostSetting, Fallback, FrameMut, Matte, OutputFrame, PolicyOutput, Published, Recovery,
-    RegionDraw, Stage, StageError, compose_with_matte,
+    CaptureErrorKind, CaptureGeneration, CaptureTime, Cover, CoverInput, CoverStyle, Covering,
+    FaceLostSetting, Fallback, FrameMut, FrameStamp, MATTE_AGE_CAP_FRAMES, MATTE_AGE_TIME, Matte,
+    OutputFrame, PolicyOutput, Published, Recovery, RegionDraw, Stage, StageError,
+    compose_with_matte,
 };
 use garim_render::{BackgroundEffect, RenderSettings};
 use garim_vcam::{SendOutcome, SessionState, Signals, VirtualCamera};
 
 use super::handoff::Pair;
 use super::preview::{MaskHint, PreviewTap};
-use super::status::{InferenceState, NeutralCause, Timing};
+use super::status::{InferenceState, NeutralCause, Status, Timing};
 use super::{Context, HOLD_BOUND, Limits, Settings, catch};
 
 /// What a sent frame was published as, read from its proof.
@@ -64,19 +65,60 @@ struct Seen {
     /// the background was replaced: a whole-frame cover, a held or a stood
     /// frame draws no composite.
     matte: bool,
+    /// The background effect was on when the pair was taken; false for the
+    /// neutral frame.
+    effect: bool,
+    /// The size index `copy_for` gave the offered matte (`MATTE_SIZES`'
+    /// order), only when `matte` is true.
+    matte_index: Option<usize>,
+    /// The offered matte's cell of `Timing::matte_ages`
+    /// ([`matte_age_cell`]), only when `matte` is true.
+    matte_age: Option<usize>,
 }
 
 impl Seen {
-    fn of(proof: &Published<'_>, mask_blurred: bool, masked: bool, had: bool) -> Seen {
+    /// `offered`: the offered matte's size index and age cell.
+    fn of(
+        proof: &Published<'_>,
+        (mask_blurred, masked): (bool, bool),
+        effect: bool,
+        offered: Option<(usize, usize)>,
+    ) -> Seen {
+        let matte = offered.is_some() && proof.policy() != PolicyOutput::Neutral;
+        let offered = offered.filter(|_| matte);
         Seen {
             policy: proof.policy(),
             fallback: proof.fallback(),
             stood: proof.stood(),
             mask_blurred,
             masked,
-            matte: had && proof.policy() != PolicyOutput::Neutral,
+            matte,
+            effect,
+            matte_index: offered.map(|(index, _)| index),
+            matte_age: offered.map(|(_, age)| age),
         }
     }
+}
+
+/// The cell of `Timing::matte_ages` for the matte of `matte`'s frame used
+/// for `frame`'s. Only a matte `Matte::usable_for` allows reaches here.
+/// Cells 0 to 6 are how many frames older the matte is: the same frame,
+/// the frame before captured less than [`MATTE_AGE_TIME`] before it, or an
+/// older one the time clause allows. Cell 7 is the frame before that only
+/// [`garim_core::MATTE_FRAME_BEFORE`]'s clause allows, where the time
+/// clause would refuse it (captured [`MATTE_AGE_TIME`] or more before the
+/// frame, or after it).
+fn matte_age_cell(frame: FrameStamp, matte: FrameStamp) -> usize {
+    const FRAME_BEFORE_ALONE: usize = 7;
+    let frames = frame.sequence().saturating_sub(matte.sequence());
+    let young = frame
+        .time()
+        .checked_duration_since(matte.time())
+        .is_some_and(|age| age < MATTE_AGE_TIME);
+    if frames > 0 && !young {
+        return FRAME_BEFORE_ALONE;
+    }
+    usize::try_from(frames.min(MATTE_AGE_CAP_FRAMES)).unwrap_or(FRAME_BEFORE_ALONE)
 }
 
 /// A live frame drawn as the picture alone (the picture background with
@@ -279,6 +321,15 @@ fn held_to_output_limit(pair: &Pair, current: Settings) -> bool {
     pair.plan.policy() == FROZEN || pair.plan.stand().is_some() || pair.settings != current
 }
 
+/// Whether `pair` was planned with covering off while `covering`, the
+/// settings this thread just read, says it is on: such a pair is skipped,
+/// never sent (ADR-0004, amendment of 2026-12-13). A pair planned with
+/// regions is drawn covered whatever is current, so the reverse needs no
+/// check.
+fn planned_bare_after_switch_back(pair: &Pair, covering: Covering) -> bool {
+    covering == Covering::On && pair.plan.policy() == PolicyOutput::NotCovering
+}
+
 /// The name of every bare neutral frame sent for a pair whose frame is a
 /// capture error, whichever branch sends it (an owed neutral frame, a cover
 /// that cannot be built, or the composed frame): the capture's answer is
@@ -344,22 +395,20 @@ where
             .ok_or(COVER_FATAL)
     }
 
-    /// The error that keeps the cover for `render` from being drawn, from
-    /// what the last build left (a cover failed with `Fatal` for these
-    /// settings, or a failed build in back-off); `None` while a cover for
-    /// `render` exists or none has failed. Builds nothing.
-    fn standing_error(&self, render: RenderSettings) -> Option<StageError> {
-        if self
-            .cover
-            .as_ref()
-            .is_some_and(|(built, _)| *built == render)
-        {
+    /// The error that keeps a cover from being drawn, from what the last
+    /// builds left, whatever settings they were tried with (a pair is drawn
+    /// under its own mask kind, so they need not be the current ones):
+    /// `None` while a cover is held; else the most recent failure: a failed
+    /// build in back-off (a `Fatal` build clears the back-off, so one that
+    /// stands beside a `Fatal` is the newer), else `COVER_FATAL` when a
+    /// build failed with `Fatal`; else `None`. Builds nothing.
+    fn standing_error(&self) -> Option<StageError> {
+        if self.cover.is_some() {
             return None;
         }
-        if self.fatal == Some(render) {
-            return Some(COVER_FATAL);
-        }
-        self.backoff.map(|(_, error)| error)
+        self.backoff
+            .map(|(_, error)| error)
+            .or(self.fatal.map(|_| COVER_FATAL))
     }
 
     fn build(
@@ -386,7 +435,9 @@ where
             }
             Err(error) => {
                 if error.recovery == Recovery::Fatal {
-                    self.fatal = Some(render);
+                    // The newer failure replaces a back-off's, so the
+                    // standing error is always the most recent one.
+                    (self.fatal, self.backoff) = (Some(render), None);
                 } else {
                     self.backoff = Some((now, error));
                 }
@@ -494,10 +545,15 @@ struct Output<V, C, F> {
     /// The last composed frame showed a face masked (`Seen::masked`), for
     /// the edge [`Output::note_mask`] logs. A bit, no geometry.
     mask_shown: bool,
-    /// The output's own copy of its pair's matte (ADR-0028): stamped only
-    /// between a pair composed with a matte and the next attempt to send;
-    /// all zero whenever unstamped.
-    matte: Matte,
+    /// The last pair taken was skipped as planned with covering off after
+    /// covering was read on again, for the one line
+    /// [`Output::note_not_covering_skip`] logs per run of skips. A bit.
+    skipping: bool,
+    /// The output's own copy of its pair's matte (ADR-0028), one matte of
+    /// each kind's size (`matte::mattes`): one is stamped only between a
+    /// pair composed with it and the next attempt to send; each is all zero
+    /// whenever unstamped.
+    matte: [Matte; 2],
     /// Capture time since which no frame with a matte available was sent
     /// while the effect is on; `None` while it is off and before the
     /// loop's first pair.
@@ -506,15 +562,21 @@ struct Output<V, C, F> {
     /// `Status::background_waiting`, written with every status update this
     /// thread makes.
     waiting: bool,
+    /// The last effect frame the driver took (not neutral) had a matte, for
+    /// `Timing::matte_gaps`. False at the loop's start and set false where
+    /// `matte_clock` starts again (the effect off, a new generation), so
+    /// frames without a matte before the first one are no gap. A bit.
+    had_matte_last: bool,
 }
 
-/// `matte` is the output's matte copy, made with the loop's other buffers.
+/// `matte` is the output's matte copy, one of each size, made with the
+/// loop's other buffers.
 pub(super) fn run<V, C, F>(
     context: &Context,
     make_camera: impl FnOnce() -> Result<V, StageError>,
     make_cover: F,
     preview: Option<PreviewTap>,
-    matte: Matte,
+    matte: [Matte; 2],
 ) where
     V: VirtualCamera,
     C: Cover,
@@ -586,7 +648,12 @@ where
     C: Cover,
     F: FnMut(RenderSettings) -> Result<C, StageError>,
 {
-    fn new(camera: V, make_cover: F, preview: Option<PreviewTap>, matte: Matte) -> Output<V, C, F> {
+    fn new(
+        camera: V,
+        make_cover: F,
+        preview: Option<PreviewTap>,
+        matte: [Matte; 2],
+    ) -> Output<V, C, F> {
         Output {
             signals: camera.signals(),
             camera,
@@ -604,10 +671,12 @@ where
             held: None,
             last_attempt: None,
             mask_shown: false,
+            skipping: false,
             matte,
             matte_clock: None,
             matte_generation: None,
             waiting: false,
+            had_matte_last: false,
         }
     }
 
@@ -676,8 +745,7 @@ where
     /// The start's error goes from the status in one update. The cover's
     /// own failure, if it stands, is again what makes the picture neutral.
     fn clear_start_error(&self, context: &Context, failed: StageError) {
-        let render = context.shared.settings().render;
-        let standing = self.covers.standing_error(render);
+        let standing = self.covers.standing_error();
         context.shared.update_status(|status| {
             status.transport_start = None;
             if status.output == Some(failed) {
@@ -800,19 +868,39 @@ where
             self.send_neutral(context, capture.unwrap_or(owed));
             return;
         }
+        // Check 1 of 2: once this thread has read covering on, a pair
+        // planned with it off is not composed, previewed, sent or held; the
+        // next pair planned with it on is sent (ADR-0004, amendment of
+        // 2026-12-13). After the two branches above, so a skip never puts
+        // off an owed neutral frame.
+        if planned_bare_after_switch_back(pair, current.covering) {
+            self.note_matte(effect_on, pair, false);
+            self.note_not_covering_skip(context);
+            return;
+        }
+        self.skipping = false;
         let taken = Taken {
             now,
             late: late_at_take && !immediate,
             current: pair.settings == current,
             capture,
         };
-        // The matte of this frame, or of the one before it, if the store
-        // keeps one; with none the frame is drawn as having no matte.
+        // The newest matte the store keeps that `Matte::usable_for` allows
+        // for this frame; with none the frame is drawn as having no matte.
         let store = &context.shared.background.store;
-        let had = effect_on
-            && matches!(&pair.frame, Ok(frame) if store.copy_for(frame.stamp(), &mut self.matte));
-        match self.compose_and_send(context, pair, current.render, now, limit, had) {
-            Some(Ok((result, seen))) => {
+        let had = match &pair.frame {
+            Ok(frame) if effect_on => store.copy_for(frame.stamp(), &mut self.matte),
+            _ => None,
+        };
+        // The kind is the one render field the pair's trust test read, so
+        // the pair is drawn with a cover of its own kind; every other field
+        // is the current style, so a colour click shows on the next frame.
+        let render = RenderSettings {
+            mask_kind: pair.settings.render.mask_kind,
+            ..current.render
+        };
+        match self.compose_and_send(context, pair, render, now, limit, had) {
+            Some(Ok((result, seen, skipped))) => {
                 // A capture error, a neutral plan (a new generation's first
                 // frames among them) and a frame `compose` refused all come
                 // out neutral here; with nothing published the cover's last
@@ -822,7 +910,12 @@ where
                 }
                 self.note_mask(seen.is_some_and(|seen| seen.masked));
                 self.note_matte(effect_on, pair, seen.is_some_and(|seen| seen.matte));
+                // A pair refused by check 2 is counted as composed and not
+                // sent, and leaves the published state as it was.
                 self.note_sent(context, pair, taken, result, seen);
+                if skipped {
+                    self.note_not_covering_skip(context);
+                }
             }
             Some(Err(error)) => {
                 context
@@ -843,8 +936,10 @@ where
     /// Clears the matte copy when it holds one; an unstamped copy is all
     /// zero, so this is a check, not a write.
     fn drop_matte(&mut self) {
-        if self.matte.stamp().is_some() {
-            self.matte.clear();
+        for matte in &mut self.matte {
+            if matte.stamp().is_some() {
+                matte.clear();
+            }
         }
     }
 
@@ -856,6 +951,7 @@ where
     fn note_matte(&mut self, effect_on: bool, pair: &Pair, matte_available: bool) {
         if !effect_on {
             (self.matte_clock, self.waiting) = (None, false);
+            self.had_matte_last = false;
             return;
         }
         let generation = pair
@@ -867,6 +963,9 @@ where
         if generation.is_some() {
             self.matte_generation = generation;
         }
+        if new_generation {
+            self.had_matte_last = false;
+        }
         if self.matte_clock.is_none() || new_generation || matte_available {
             self.matte_clock = Some(pair.captured);
         }
@@ -877,10 +976,46 @@ where
             .is_some_and(|age| age > HOLD_BOUND);
     }
 
+    /// Follows the runs of effect frames without a matte for
+    /// `Timing::matte_gaps`: true at a frame without one when the last
+    /// counted frame had one. Only an effect frame the driver took that is
+    /// not neutral counts or moves the flag; a frame sent again never
+    /// reaches here.
+    fn note_matte_lost(
+        &mut self,
+        result: &Result<SendOutcome, StageError>,
+        seen: Option<Seen>,
+    ) -> bool {
+        let sent = *result == Ok(SendOutcome::Sent);
+        let Some(seen) =
+            seen.filter(|seen| sent && seen.effect && seen.policy != PolicyOutput::Neutral)
+        else {
+            return false;
+        };
+        let lost = self.had_matte_last && !seen.matte;
+        self.had_matte_last = seen.matte;
+        lost
+    }
+
     /// Composes `pair` with its own plan under `render`, with the matte copy
-    /// when `had`, and hands it to the transport, inside the panic
+    /// `had` names (the one `copy_for` wrote), and hands it to the transport, inside the panic
     /// boundary: `None` after a panic, an `Err` when the cover cannot be
-    /// built.
+    /// built. The flag is check 2 of the covering rule: the shared settings
+    /// are read again after the draw, and a pair planned with covering off
+    /// is not offered to the preview or published once they say covering is
+    /// on (the transport then has nothing of it to send again). A change
+    /// that lands after this read lets that one frame out.
+    ///
+    /// The neutral frame's deadline after a skip, by either check: the
+    /// loop sets its real waiting time back to zero after every
+    /// `send_pair`, skipped or not, and with nothing held it then waits the
+    /// whole output limit before it sends the neutral frame, so the
+    /// deadline counts from the skip. Skips cannot put it off for long:
+    /// only pairs planned before the inference thread read covering on are
+    /// skipped, and at most three can be: the one being drawn, the one in
+    /// the hand-off's slot and the one the inference thread was planning
+    /// from its earlier snapshot. The capture-time `last_attempt`, moved
+    /// before the draw, feeds only `Timing::late_sends`.
     #[expect(
         clippy::type_complexity,
         reason = "the outcome of one boundary, read once by the caller"
@@ -892,8 +1027,8 @@ where
         render: RenderSettings,
         now: CaptureTime,
         limit: Duration,
-        had: bool,
-    ) -> Option<Result<(Result<SendOutcome, StageError>, Option<Seen>), StageError>> {
+        had: Option<usize>,
+    ) -> Option<Result<(Result<SendOutcome, StageError>, Option<Seen>, bool), StageError>> {
         let wait = context.limits.capture_timeout;
         catch(|| {
             let cover = self.covers.cover_for(render, now, wait)?;
@@ -903,9 +1038,20 @@ where
                 captured: pair.captured,
                 limit,
             };
-            let mut seen = None;
+            let (mut seen, mut skipped) = (None, false);
             let preview = &mut self.preview;
-            let matte = had.then_some(&self.matte);
+            let matte = had.and_then(|index| self.matte.get(index));
+            // The index and the age cell, kept before `had` names the
+            // presence alone.
+            let frame_stamp = pair.frame.as_ref().ok().map(PooledFrame::stamp);
+            let offered = had.zip(frame_stamp).and_then(|(index, frame)| {
+                let matte = matte.and_then(Matte::stamp)?;
+                Some((index, matte_age_cell(frame, matte)))
+            });
+            let had = matte.is_some();
+            // `render` is the current settings' style, read once with
+            // `send_pair`'s `effect_on`.
+            let effect = render.background != BackgroundEffect::None;
             note_attempt(&mut self.last_attempt, now, context.limits.output_limit);
             let result = self.camera.send_with(|loan| {
                 let id = loan.id();
@@ -921,17 +1067,34 @@ where
                     ),
                     Err(_) => OutputFrame::neutral(loan),
                 };
+                let covering = context.shared.settings().covering;
+                if planned_bare_after_switch_back(pair, covering) {
+                    skipped = true;
+                    return None;
+                }
                 if let Some(tap) = preview {
                     tap.offer(&frame, mask_hint(&frame, pair, render, had));
                 }
                 let mask_blurred = frame.blurred_instead_of_mask();
                 let masked = mask_drawn(&frame, pair, render, had);
                 let proof = frame.publish(id).ok()?;
-                seen = Some(Seen::of(&proof, mask_blurred, masked, had));
+                seen = Some(Seen::of(&proof, (mask_blurred, masked), effect, offered));
                 Some(proof)
             });
-            Ok((result, seen))
+            Ok((result, seen, skipped))
         })
+    }
+
+    /// Counts a pair skipped by either check of the covering rule, and logs
+    /// once per run of skips, never per frame.
+    fn note_not_covering_skip(&mut self, context: &Context) {
+        if !self.skipping {
+            tracing::debug!("covering is on again: pairs planned without it are not sent");
+        }
+        self.skipping = true;
+        context
+            .shared
+            .update_status(Status::count_not_covering_skip);
     }
 
     /// Logs "a mask started" when this composed frame shows a face masked
@@ -1024,7 +1187,7 @@ where
                 tap.offer(&frame, MaskHint::NoBlur);
             }
             let proof = frame.publish(id).ok()?;
-            seen = Some(Seen::of(&proof, false, false, false));
+            seen = Some(Seen::of(&proof, (false, false), false, None));
             Some(proof)
         });
         self.mask_shown = false;
@@ -1051,6 +1214,7 @@ where
             self.neutral_after_start = false;
         }
         let waiting = self.waiting;
+        let matte_lost = self.note_matte_lost(&result, seen);
         context.shared.update_status(|status| {
             status.background_waiting = waiting;
             status.composed_frames += 1;
@@ -1082,6 +1246,22 @@ where
                             status.neutral_at = status.sent;
                             status.neutral_causes.count(cause);
                         }
+                        if seen.effect && seen.policy != PolicyOutput::Neutral {
+                            status.timing.effect_frames += 1;
+                            let size = seen.matte_index;
+                            if let Some(slot) =
+                                size.and_then(|i| status.timing.matte_frames.get_mut(i))
+                            {
+                                *slot += 1;
+                            }
+                            let age = seen.matte_age;
+                            if let Some(cell) =
+                                age.and_then(|i| status.timing.matte_ages.get_mut(i))
+                            {
+                                *cell += 1;
+                            }
+                            status.timing.matte_gaps += u64::from(matte_lost);
+                        }
                     }
                     status.sent += 1;
                     if composed {
@@ -1111,15 +1291,15 @@ mod tests {
     use garim_core::{
         CaptureErrorKind, CaptureTime, Cover, CoverInput, CoverMargin, CoverPlan, CoverStyle,
         FaceLostSetting, Fallback, FrameMut, FrameSize, Matte, PixelRect, PolicyConfig,
-        PolicyOutput, Recovery, RegionDraw, Stage, StageError, WholeFrameFill,
+        PolicyOutput, Recovery, RegionDraw, Stage, StageError,
     };
     use garim_render::{FrameCover, RenderSettings};
     use garim_vcam::VirtualCamera as _;
     use garim_vcam::fake::FakeCamera;
 
     use super::{
-        Counts, Held, LATE, Output, Timeout, age_limit, gap, may_hold, next_wait, note_attempt,
-        on_timeout, too_old,
+        COVER_FATAL, Counts, Covers, Held, LATE, Output, Timeout, age_limit, gap, may_hold,
+        next_wait, note_attempt, on_timeout, too_old,
     };
     use crate::pipeline::handoff::{Pair, Slot};
     use crate::pipeline::preview::{self, MaskHint, PreviewReader, PreviewTap};
@@ -1151,6 +1331,64 @@ mod tests {
             epoch: 3,
             stood: false,
         }
+    }
+
+    const BUILD_RESTART: StageError = StageError {
+        stage: Stage::Render,
+        recovery: Recovery::Restart,
+    };
+
+    /// The error a cover build stands on is found without the settings it
+    /// was tried with: a `Fatal` build for one kind with no cover held is
+    /// `COVER_FATAL`; a back-off that follows it, for another kind, is the
+    /// more recent failure and is what stands; a cover held stands on
+    /// nothing.
+    #[test]
+    fn standing_error_reports_a_back_off_that_follows_a_fatal_build() {
+        let dental = settings().render;
+        let three_panel = RenderSettings {
+            mask_kind: garim_render::MaskKind::ThreePanel,
+            ..dental
+        };
+        let mut answers = [Err(COVER_FATAL), Err(BUILD_RESTART), Ok(())].into_iter();
+        let mut covers = Covers {
+            make_cover: move |_| answers.next().unwrap_or(Ok(())),
+            cover: None,
+            fatal: None,
+            backoff: None,
+        };
+        let wait = ms(100);
+        assert_eq!(covers.standing_error(), None, "nothing failed yet");
+        assert!(covers.cover_for(dental, at(0), wait).is_err());
+        assert_eq!(covers.standing_error(), Some(COVER_FATAL));
+        assert!(covers.cover_for(three_panel, at(0), wait).is_err());
+        assert_eq!(covers.standing_error(), Some(BUILD_RESTART));
+        assert!(covers.cover_for(three_panel, at(100), wait).is_ok());
+        assert_eq!(covers.standing_error(), None, "a cover is held");
+    }
+
+    /// The other order: a back-off, then a `Fatal` build for another kind
+    /// once the back-off allows a try. The `Fatal` failure is the more
+    /// recent one and is what stands, not the back-off before it.
+    #[test]
+    fn standing_error_reports_a_fatal_build_that_follows_a_back_off() {
+        let dental = settings().render;
+        let three_panel = RenderSettings {
+            mask_kind: garim_render::MaskKind::ThreePanel,
+            ..dental
+        };
+        let mut answers = [Err(BUILD_RESTART), Err(COVER_FATAL)].into_iter();
+        let mut covers = Covers {
+            make_cover: move |_| answers.next().unwrap_or(Ok(())),
+            cover: None,
+            fatal: None,
+            backoff: None,
+        };
+        let wait = ms(100);
+        assert!(covers.cover_for(dental, at(0), wait).is_err());
+        assert_eq!(covers.standing_error(), Some(BUILD_RESTART));
+        assert!(covers.cover_for(three_panel, at(100), wait).is_err());
+        assert_eq!(covers.standing_error(), Some(COVER_FATAL));
     }
 
     #[test]
@@ -1199,8 +1437,7 @@ mod tests {
     fn may_hold_refuses_each_condition_alone() {
         let (held, current) = (held(), settings());
         assert!(may_hold(&held, current, 3, false, false));
-        let solid =
-            PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+        let solid = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
         let solid = Held {
             policy: solid,
             ..held
@@ -1264,6 +1501,11 @@ mod tests {
         Matte::new(garim_vision::SEGMENT_WIDTH, garim_vision::SEGMENT_HEIGHT).unwrap()
     }
 
+    /// The output's copy: one matte of each size.
+    fn mattes() -> [Matte; 2] {
+        super::super::matte::mattes().unwrap()
+    }
+
     fn context(size: FrameSize) -> Context {
         let slot = Slot::new([CoverPlan::new(), CoverPlan::new()]);
         Context {
@@ -1288,7 +1530,7 @@ mod tests {
         let size = FrameSize::new(64, 48).unwrap();
         let context = context(size);
         let no_cover = |_| -> Result<FrameCover, StageError> { Err(SEND_FAILED) };
-        let mut output = Output::new(FakeCamera::new(size).unwrap(), no_cover, None, matte());
+        let mut output = Output::new(FakeCamera::new(size).unwrap(), no_cover, None, mattes());
         output.start(&context);
         output.send_neutral(&context, NeutralCause::StartUp);
         assert!(!output.force_neutral && !output.neutral_after_start);
@@ -1316,7 +1558,7 @@ mod tests {
         let size = FrameSize::new(64, 48).unwrap();
         let context = context(size);
         let no_cover = |_| -> Result<FrameCover, StageError> { Err(SEND_FAILED) };
-        let mut output = Output::new(FakeCamera::new(size).unwrap(), no_cover, None, matte());
+        let mut output = Output::new(FakeCamera::new(size).unwrap(), no_cover, None, mattes());
         output.start(&context);
         output.send_neutral(&context, NeutralCause::StartUp);
         output.held = Some(Held { epoch: 0, ..held() });
@@ -1360,7 +1602,7 @@ mod tests {
         let size = FrameSize::new(64, 48).unwrap();
         let context = context(size);
         let cover = |_| -> Result<NoDraw, StageError> { Ok(NoDraw) };
-        let mut output = Output::new(FakeCamera::new(size).unwrap(), cover, None, matte());
+        let mut output = Output::new(FakeCamera::new(size).unwrap(), cover, None, mattes());
         output.start(&context);
         output.send_neutral(&context, NeutralCause::StartUp);
         let pair = Pair {
@@ -1476,6 +1718,28 @@ mod tests {
         assert_eq!(age_limit(limits, &frozen, settings()), limits.output_limit);
     }
 
+    /// The covering switch is part of the settings both checks compare
+    /// whole: a frame held under one value is not sent again under the
+    /// other, and a pair made under the other value is held to the output
+    /// limit, as for any other change of settings.
+    #[test]
+    fn settings_with_another_covering_are_other_settings() {
+        let (held, current) = (held(), settings());
+        assert_eq!(current.covering, garim_core::Covering::On);
+        let off = Settings {
+            covering: garim_core::Covering::Off,
+            ..current
+        };
+        assert!(may_hold(&held, current, 3, false, false), "the premise");
+        assert!(!may_hold(&held, off, 3, false, false));
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        let limits = &context.limits;
+        let live = pair_of(&mut Frames::new(size), RegionDraw::AsStyle, false);
+        assert_eq!(age_limit(limits, &live, current), limits.hold_bound());
+        assert_eq!(age_limit(limits, &live, off), limits.output_limit);
+    }
+
     /// The output for `context`, with the neutral frame sent after its
     /// start, so the next pair the driver takes may be held. `cover` makes
     /// the cover for any render settings.
@@ -1487,7 +1751,7 @@ mod tests {
         let make = move |_| Ok(cover());
         // The ring lets a test read each sent frame's policy and fallback.
         let camera = FakeCamera::new(context.size).unwrap().with_ring(64);
-        let mut output = Output::new(camera, make, preview, matte());
+        let mut output = Output::new(camera, make, preview, mattes());
         output.start(context);
         output.send_neutral(context, NeutralCause::StartUp);
         output
@@ -1974,7 +2238,7 @@ mod tests {
     ) -> Output<FakeCamera, NoDraw, impl FnMut(RenderSettings) -> Result<NoDraw, StageError>> {
         let make = |_| Err(BUILD_FAILED);
         let camera = FakeCamera::new(context.size).unwrap().with_ring(64);
-        let mut output = Output::new(camera, make, None, matte());
+        let mut output = Output::new(camera, make, None, mattes());
         output.start(context);
         output.send_neutral(context, NeutralCause::StartUp);
         output
@@ -2154,7 +2418,7 @@ mod tests {
     fn the_start_up_neutral_not_delivered_makes_the_next_new_feed() {
         let context = context(FrameSize::new(64, 48).unwrap());
         let camera = FakeCamera::new(context.size).unwrap();
-        let mut output = Output::new(camera, |_| Ok(NoDraw), None, matte());
+        let mut output = Output::new(camera, |_| Ok(NoDraw), None, mattes());
         output.camera.set_room(false);
         output.start(&context);
         output.send_neutral(&context, NeutralCause::StartUp);
@@ -2213,7 +2477,7 @@ mod tests {
     fn both_owed_flags_name_after_send_error() {
         let context = context(FrameSize::new(64, 48).unwrap());
         let camera = FakeCamera::new(context.size).unwrap();
-        let mut output = Output::new(camera, |_| Ok(NoDraw), None, matte());
+        let mut output = Output::new(camera, |_| Ok(NoDraw), None, mattes());
         output.camera.set_room(false);
         output.start(&context);
         output.send_neutral(&context, NeutralCause::StartUp);
@@ -2637,11 +2901,32 @@ mod tests {
 
         /// Stores a matte of `value` for `stamp`.
         fn put(&self, stamp: FrameStamp, value: u8) {
-            let mut matte = matte();
+            self.put_matte(matte(), stamp, value);
+        }
+
+        /// Stores a matte of the second size (the multiclass model's,
+        /// 256 x 256) of `value` for `stamp`.
+        fn put_square(&self, stamp: FrameStamp, value: u8) {
+            let kind = garim_vision::SegmenterKind::Multiclass;
+            self.put_matte(
+                Matte::new(kind.width(), kind.height()).unwrap(),
+                stamp,
+                value,
+            );
+        }
+
+        fn put_matte(&self, mut matte: Matte, stamp: FrameStamp, value: u8) {
             matte.alpha_mut().fill(value);
             matte.commit(stamp);
             let store = &self.context.shared.background.store;
             assert!(store.put(&matte, store.count()), "premise: stored");
+        }
+
+        /// The background effect's two counts: frames, and frames with a
+        /// matte by size.
+        fn counts(&self) -> (u64, [u64; 2]) {
+            let timing = self.status().timing;
+            (timing.effect_frames, timing.matte_frames)
         }
 
         fn last_offered(&self) -> Option<(u64, u8)> {
@@ -2674,13 +2959,13 @@ mod tests {
         let first = rig.pair(0, PolicyOutput::Covered);
         rig.put(stamp_of(&first), 200);
         output.send_pair(&rig.context, &first);
-        assert!(output.matte.stamp().is_some(), "premise: a copy");
+        assert!(output.matte[0].stamp().is_some(), "premise: a copy");
         assert!(rig.status().matte_available);
         rig.set(BackgroundEffect::None);
         let second = rig.pair(33, PolicyOutput::Covered);
         output.send_pair(&rig.context, &second);
-        assert_eq!(output.matte.stamp(), None);
-        assert!(output.matte.alpha().iter().all(|&a| a == 0));
+        assert_eq!(output.matte[0].stamp(), None);
+        assert!(output.matte[0].alpha().iter().all(|&a| a == 0));
         assert!(!rig.status().matte_available);
     }
 
@@ -2695,7 +2980,7 @@ mod tests {
             let first = rig.pair(0, PolicyOutput::Covered);
             rig.put(stamp_of(&first), 200);
             output.send_pair(&rig.context, &first);
-            assert!(output.matte.stamp().is_some(), "premise: a copy");
+            assert!(output.matte[0].stamp().is_some(), "premise: a copy");
             if errors_only {
                 let error = Pair {
                     frame: Err(StageError::capture(CaptureErrorKind::NotFound)),
@@ -2709,8 +2994,8 @@ mod tests {
                 output.send_pair(&rig.context, &next);
                 assert_eq!(rig.last_offered(), None);
             }
-            assert_eq!(output.matte.stamp(), None, "{errors_only}");
-            assert!(output.matte.alpha().iter().all(|&a| a == 0));
+            assert_eq!(output.matte[0].stamp(), None, "{errors_only}");
+            assert!(output.matte[0].alpha().iter().all(|&a| a == 0));
         }
     }
 
@@ -2908,5 +3193,301 @@ mod tests {
         assert_eq!(rig.last_offered(), None);
         assert_eq!(store.locks(), locks, "the store's lock");
         assert!(!rig.status().matte_available);
+    }
+
+    // --- The background effect's counts for the "loop stopped" line ---
+
+    #[test]
+    fn the_effect_off_counts_no_effect_frame() {
+        let mut rig = MatteRig::new(BackgroundEffect::None);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        for k in 0..3 {
+            let pair = rig.pair(k * 33, PolicyOutput::Covered);
+            rig.put(stamp_of(&pair), 200);
+            output.send_pair(&context, &pair);
+        }
+        assert_eq!(
+            rig.status().sent,
+            4,
+            "premise: the start-up frame and three"
+        );
+        assert_eq!(rig.counts(), (0, [0, 0]));
+    }
+
+    #[test]
+    fn every_effect_frame_with_a_matte_is_counted_in_its_sizes_counter() {
+        for (square, expected) in [(false, [3, 0]), (true, [0, 3])] {
+            let mut rig = MatteRig::new(BackgroundEffect::Blur);
+            let context = rig.context.clone();
+            let mut output = records_output(&context, Arc::clone(&rig.offered));
+            for k in 0..3 {
+                let pair = rig.pair(k * 33, PolicyOutput::Covered);
+                if square {
+                    rig.put_square(stamp_of(&pair), 200);
+                } else {
+                    rig.put(stamp_of(&pair), 200);
+                }
+                output.send_pair(&context, &pair);
+            }
+            assert_eq!(rig.counts(), (3, expected), "{square}");
+        }
+    }
+
+    #[test]
+    fn an_effect_frame_without_a_matte_is_counted_only_as_an_effect_frame() {
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        // A new generation's frames find no matte: two without, then one with.
+        for k in 0..2 {
+            output.send_pair(&context, &rig.pair(k * 33, PolicyOutput::Covered));
+        }
+        let with = rig.pair(66, PolicyOutput::Covered);
+        rig.put(stamp_of(&with), 200);
+        output.send_pair(&context, &with);
+        let (effect, mattes) = rig.counts();
+        assert_eq!(effect, 3);
+        assert_eq!(effect - mattes.iter().sum::<u64>(), 2);
+    }
+
+    /// Not counted: the neutral frame of a neutral plan, a composed frame
+    /// whose compose fell back to neutral (fresh at the take, late after
+    /// its draw), and a frame the driver did not take.
+    #[test]
+    fn a_neutral_frame_and_a_frame_the_driver_did_not_take_are_not_counted() {
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        let neutral = rig.pair(0, PolicyOutput::Neutral);
+        rig.put(stamp_of(&neutral), 200);
+        output.send_pair(&context, &neutral);
+        assert_eq!(
+            rig.status().published,
+            Some(PolicyOutput::Neutral),
+            "premise"
+        );
+        output.camera.set_room(false);
+        let refused = rig.pair(33, PolicyOutput::Covered);
+        rig.put(stamp_of(&refused), 200);
+        output.send_pair(&context, &refused);
+        assert_eq!(rig.status().not_sent, 1, "premise: not taken");
+        assert_eq!(rig.counts(), (0, [0, 0]));
+
+        let now = Arc::clone(&rig.now);
+        let late = move || StandsLate {
+            now: Arc::clone(&now),
+            to: 5000,
+        };
+        let mut output = started(&context, late, None);
+        let fresh = rig.pair(100, PolicyOutput::Covered);
+        rig.put(stamp_of(&fresh), 200);
+        output.send_pair(&context, &fresh);
+        let status = rig.status();
+        assert_eq!(
+            (status.published, status.fallback),
+            (
+                Some(PolicyOutput::Neutral),
+                Some(Fallback::CoverFailed(LATE))
+            ),
+            "premise: the compose fell back"
+        );
+        assert_eq!(rig.counts(), (0, [0, 0]));
+    }
+
+    #[test]
+    fn a_frame_sent_again_is_not_counted() {
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        let pair = rig.pair(0, PolicyOutput::Covered);
+        rig.put(stamp_of(&pair), 200);
+        output.send_pair(&context, &pair);
+        assert!(output.held.is_some(), "premise: held");
+        let before = rig.status();
+        rig.now.store(150, Ordering::SeqCst);
+        assert!(output.refresh_tick(&context), "premise: sent again");
+        let after = rig.status();
+        assert_eq!((after.sent, after.timing.resent), (before.sent + 1, 1));
+        assert_eq!(rig.counts(), (1, [1, 0]));
+    }
+
+    /// The matte-age counts after a rig sends a frame at `millis[0]` with
+    /// its own matte stored, makes (and drops unsent) frames at the middle
+    /// times, and sends a frame at the last time with no matte of its own.
+    fn ages_after(millis: &[u64]) -> [u64; 8] {
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        let (first, rest) = millis.split_first().unwrap();
+        let (last, middle) = rest.split_last().unwrap();
+        let with = rig.pair(*first, PolicyOutput::Covered);
+        rig.put(stamp_of(&with), 200);
+        output.send_pair(&context, &with);
+        drop(with);
+        for &m in middle {
+            drop(rig.pair(m, PolicyOutput::Covered));
+        }
+        output.send_pair(&context, &rig.pair(*last, PolicyOutput::Covered));
+        rig.status().timing.matte_ages
+    }
+
+    /// Each frame sent with a matte is counted once, by how many frames
+    /// older its matte is (0 to 6), or in the last cell when only the frame
+    /// before's clause allows it (200 ms or more, or time gone back).
+    #[test]
+    fn the_age_of_the_matte_used_is_counted_once_per_frame() {
+        let one_at = |cell: usize| {
+            let mut ages = [1, 0, 0, 0, 0, 0, 0, 0];
+            ages[cell] += 1;
+            ages
+        };
+        assert_eq!(ages_after(&[0, 33, 66, 100]), one_at(3), "3 at 100 ms");
+        let six = [0, 33, 66, 99, 132, 165, 198];
+        assert_eq!(ages_after(&six), one_at(6), "6 at 198 ms");
+        assert_eq!(
+            ages_after(&[0, 600]),
+            one_at(7),
+            "the frame before at 600 ms"
+        );
+        assert_eq!(ages_after(&[600, 500]), one_at(7), "time gone back");
+        assert_eq!(
+            ages_after(&[0, 199]),
+            one_at(1),
+            "the frame before at 199 ms"
+        );
+        assert_eq!(
+            ages_after(&[0, 200]),
+            one_at(7),
+            "the frame before at 200 ms"
+        );
+    }
+
+    /// Makes a pair at each time and, as its [`Offer`] says, stores its own
+    /// matte and sends it, sends it alone, or drops it unsent. Returns the
+    /// rig's gap count.
+    fn gaps_after<C, F>(
+        rig: &mut MatteRig,
+        output: &mut Output<FakeCamera, C, F>,
+        steps: &[(u64, Offer)],
+    ) -> u64
+    where
+        C: Cover,
+        F: FnMut(RenderSettings) -> Result<C, StageError>,
+    {
+        let context = rig.context.clone();
+        for &(millis, step) in steps {
+            let pair = rig.pair(millis, PolicyOutput::Covered);
+            match step {
+                Offer::Skip => continue,
+                Offer::With => rig.put(stamp_of(&pair), 200),
+                Offer::Without => {}
+            }
+            output.send_pair(&context, &pair);
+        }
+        rig.status().timing.matte_gaps
+    }
+
+    /// How [`gaps_after`] treats a frame.
+    #[derive(Clone, Copy)]
+    enum Offer {
+        With,
+        Without,
+        Skip,
+    }
+
+    /// With, without, without, with, without: two runs without a matte,
+    /// each counted once (a frame two frames and 200 ms after the last
+    /// matte has none).
+    #[test]
+    fn a_run_of_matte_less_frames_counts_once() {
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        let steps = [
+            (0, Offer::With),
+            (100, Offer::Skip),
+            (200, Offer::Without),
+            (300, Offer::Without),
+            (400, Offer::With),
+            (500, Offer::Skip),
+            (600, Offer::Without),
+        ];
+        assert_eq!(gaps_after(&mut rig, &mut output, &steps), 2);
+        let (effect, mattes) = rig.counts();
+        assert_eq!((effect, mattes.iter().sum::<u64>()), (5, 2), "premise");
+    }
+
+    /// Frames without a matte before the loop's first matte are not yet a
+    /// matte lost: no gap.
+    #[test]
+    fn matte_less_frames_before_the_first_matte_are_no_gap() {
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        let steps = [(0, Offer::Without), (33, Offer::Without), (66, Offer::With)];
+        assert_eq!(gaps_after(&mut rig, &mut output, &steps), 0);
+    }
+
+    /// After the effect is switched off and on, and after a new capture
+    /// generation, the first frames without a matte are not yet a matte
+    /// lost.
+    #[test]
+    fn a_switch_off_and_on_starts_without_a_gap() {
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        assert_eq!(gaps_after(&mut rig, &mut output, &[(0, Offer::With)]), 0);
+        rig.set(BackgroundEffect::None);
+        assert_eq!(
+            gaps_after(&mut rig, &mut output, &[(100, Offer::Without)]),
+            0
+        );
+        rig.set(BackgroundEffect::Blur);
+        let after_on = [(300, Offer::Without), (400, Offer::With)];
+        assert_eq!(gaps_after(&mut rig, &mut output, &after_on), 0, "switch-on");
+        rig.frames = Frames::new(rig.context.size);
+        let new_feed = [(433, Offer::Without)];
+        assert_eq!(
+            gaps_after(&mut rig, &mut output, &new_feed),
+            0,
+            "new generation"
+        );
+    }
+
+    /// A frame sent again moves neither count: the ages and the gaps are
+    /// as before it, and the next frame without a matte is the one gap.
+    #[test]
+    fn a_frame_sent_again_counts_no_gap_and_no_age() {
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        assert_eq!(gaps_after(&mut rig, &mut output, &[(0, Offer::With)]), 0);
+        assert!(output.held.is_some(), "premise: held");
+        let before = rig.status();
+        rig.now.store(150, Ordering::SeqCst);
+        assert!(output.refresh_tick(&context), "premise: sent again");
+        let after = rig.status();
+        assert_eq!(after.timing.resent, before.timing.resent + 1, "premise");
+        assert_eq!(after.timing.matte_ages, before.timing.matte_ages);
+        assert_eq!(after.timing.matte_gaps, before.timing.matte_gaps);
+        let lost = [(200, Offer::Skip), (300, Offer::Without)];
+        assert_eq!(gaps_after(&mut rig, &mut output, &lost), 1);
+        assert_eq!(rig.status().timing.matte_ages, before.timing.matte_ages);
+    }
+
+    /// "Offered" is the matte's presence, not a composite drawn: a whole
+    /// frame cover with a matte in the store counts it.
+    #[test]
+    fn a_whole_frame_cover_with_a_matte_in_the_store_counts_as_offered() {
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        let cover = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
+        let pair = rig.pair(0, cover);
+        rig.put(stamp_of(&pair), 200);
+        output.send_pair(&context, &pair);
+        assert_eq!(rig.status().published, Some(cover), "premise");
+        assert_eq!(rig.counts(), (1, [1, 0]));
     }
 }

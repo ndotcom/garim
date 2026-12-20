@@ -63,6 +63,7 @@ mod output;
 mod preview;
 mod segment;
 mod status;
+mod switch;
 mod yunet;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -73,22 +74,26 @@ use std::time::Duration;
 
 use garim_capture::FrameReceiver;
 use garim_core::{
-    CaptureTime, Cover, CoverMargin, CoverPlan, CoverPolicy, FaceLandmarks, FaceLostSetting,
-    FaceTrack, Frame, FrameSize, LandmarkPoint, MESH_POINTS, Matte, MeshPoint, Observation,
-    PolicyConfig, Recovery, Stage, StageError,
+    CaptureTime, Cover, CoverMargin, CoverPlan, CoverPolicy, Covering, FaceLandmarks,
+    FaceLostSetting, FaceTrack, Frame, FrameSize, LandmarkPoint, MESH_POINTS, MeshPoint,
+    Observation, PolicyConfig, Recovery, Stage, StageError,
 };
-use garim_render::{MaskShape, MaskTestPoints, RenderSettings};
+use garim_render::{MaskKind, MaskShape, MaskTestPoints, RenderSettings};
 use garim_vcam::VirtualCamera;
-use garim_vision::{Detection, LandmarkCrop, SEGMENT_HEIGHT, SEGMENT_INPUT_LEN, SEGMENT_WIDTH};
+use garim_vision::{Detection, LandmarkCrop, SEGMENT_MAX_INPUT_LEN, SegmenterKind};
 
 use crate::platform::{self, LoopThread};
 use handoff::Slot;
 pub use landmarks::{LandmarkSource, landmark_factory, landmark_factory_or_none};
 use preview::PreviewTap;
 pub use preview::{MaskHint, Preview, PreviewImage, PreviewReader, PreviewStop};
-pub(crate) use segment::segmenter_file_ok;
-pub use segment::{SegmenterSource, segmenter_factory, segmenter_factory_or_none};
+pub use segment::{
+    AnySegmenter, MulticlassSource, SegmenterChoice, SegmenterSource, landscape_factory,
+    multiclass_preparation, segmenter_factory, segmenter_factory_or_none,
+};
+pub(crate) use segment::{multiclass_shape_check, segmenter_file_ok};
 pub use status::{BackgroundState, InferenceState, NeutralCause, NeutralCounts, Status, Timing};
+pub use switch::{Preparing, SegmenterSide};
 pub use yunet::{DetectorSource, yunet_factory};
 
 /// What the inference thread runs on each frame. Implemented by
@@ -129,14 +134,22 @@ pub trait Landmarks {
 
 /// The background model behind the loop (ADR-0028), as [`Detect`] is the
 /// detector's seam. Implemented by `garim_vision::Segmenter` (`segment.rs`).
-/// Owned by the matte thread, which builds it lazily from the factory given
-/// to [`Pipeline::start`] at an input it is handed while it holds none, and
-/// never on another thread.
+/// Owned by the matte thread, which builds a landscape one lazily from the
+/// factory given to [`Pipeline::start`] at a landscape input it is handed
+/// while it holds none; a multiclass one is built on the loop's preparation
+/// thread (`garim-matte-prepare`) and handed to the matte thread through
+/// the loop's slot, hence `Send`.
 pub trait Segment {
-    /// One run on `input` (`garim_vision::SEGMENT_INPUT_LEN` values, as
-    /// `garim_vision::segmenter_input` writes them): writes the
-    /// `garim_vision::SEGMENT_LEN` probabilities that each model pixel is
-    /// the person into `probabilities`.
+    /// One run on `input`: writes the probabilities that each model pixel
+    /// is the person into `probabilities`. Both are boxes of the largest
+    /// kind's length (`garim_vision::SEGMENT_MAX_INPUT_LEN` and
+    /// `garim_vision::SEGMENT_MAX_LEN`); a segmenter reads and writes its
+    /// own kind's leading part ([`Segment::kind`]; `input` as
+    /// `garim_vision::segmenter_input_for` writes it for that kind) and
+    /// nothing past it. On `Ok`, every value of that leading part of
+    /// `probabilities` has been written by this run: the matte is made from
+    /// it alone, so a value left from an earlier run would be drawn as this
+    /// frame's.
     ///
     /// # Errors
     ///
@@ -147,6 +160,11 @@ pub trait Segment {
     /// closes the stage until the effect is switched off and on.
     /// `probabilities` is not read after an `Err`.
     fn segment(&mut self, input: &[f32], probabilities: &mut [f32]) -> Result<(), StageError>;
+
+    /// Which model this is, and so the size of its input and its matte.
+    /// Required, with no default: a wrapper or a fake that forgot it would
+    /// otherwise be read as the landscape model whatever it holds.
+    fn kind(&self) -> SegmenterKind;
 }
 
 pub use garim_vision::Readiness;
@@ -167,9 +185,12 @@ pub use garim_vision::Readiness;
 /// not this trait's.
 pub trait MaskGate {
     /// The answer for `track`, whose landmarks in this frame are `points`,
-    /// in a frame of `size`.
+    /// in a frame of `size`, under the mask shape `kind`: the kind of the
+    /// settings this frame is planned under, which the output then draws
+    /// the frame's masks with.
     fn readiness(
         &self,
+        kind: MaskKind,
         track: &FaceTrack,
         points: &[MeshPoint; MESH_POINTS],
         size: FrameSize,
@@ -183,42 +204,61 @@ pub trait MaskGate {
 /// test refuses is answered not ready on both counts, so its mask neither
 /// starts nor stays: the face is blurred, or the picture stands; never bare.
 ///
-/// Without a shape (see [`MaskReady::dental`]) every face is answered not
-/// ready. Never an error and never a panic of its own: a pose that cannot
-/// be fitted, a predicted track and a mask that cannot be placed are each
-/// "not ready". Keeps nothing across frames, allocates nothing (the trust
-/// test's buffers, about 57 kB, live on the calling thread's stack) and
-/// logs nothing of what it is given.
+/// Without the shape of the kind asked for (see [`MaskReady::new`]) every
+/// face is answered not ready. Never an error and never a panic of its own:
+/// a pose that cannot be fitted, a predicted track and a mask that cannot
+/// be placed are each "not ready". Keeps nothing across frames, allocates
+/// nothing (the trust test's buffers, about 57 kB, live on the calling
+/// thread's stack) and logs nothing of what it is given.
 ///
 /// Public so that the crate's integration tests and the `replay_measure`
 /// example run the gate the product runs, not a copy of it (ADR-0025).
 pub struct MaskReady {
-    shape: Option<MaskShape>,
+    dental: Option<MaskShape>,
+    three_panel: Option<MaskShape>,
 }
 
 impl MaskReady {
-    /// The gate for the dental mask ([`MaskShape::dental`]). When that
-    /// shape cannot be built it logs one warning with a fixed message, and
-    /// the gate refuses every face. Never fails, never panics, reads no
+    /// The gate for both mask shapes, each built once here through
+    /// [`MaskShape::of`] (two values over tables compiled into
+    /// `garim-render`; nothing is built per frame). A shape that cannot be
+    /// built logs one warning with a fixed message, and faces asked about
+    /// under that kind are refused. Never fails, never panics, reads no
     /// file.
-    pub fn dental() -> MaskReady {
-        let shape = MaskShape::dental();
-        if shape.is_none() {
-            tracing::warn!("the mask's shape could not be built; every face is blurred");
+    #[expect(
+        clippy::new_without_default,
+        reason = "one constructor, so the one place that builds the product's gate is found by name"
+    )]
+    pub fn new() -> MaskReady {
+        let built = |kind| {
+            let shape = MaskShape::of(kind);
+            if shape.is_none() {
+                tracing::warn!("a mask's shape could not be built; faces under it are blurred");
+            }
+            shape
+        };
+        MaskReady {
+            dental: built(MaskKind::Dental),
+            three_panel: built(MaskKind::ThreePanel),
         }
-        MaskReady { shape }
     }
 
-    /// Whether the mask placed by the pose fitted to `points` covers the
-    /// detector's three points of this frame. False without a shape, on a
-    /// track with no detection this frame, and when no pose can be fitted.
+    /// Whether the mask of `kind` placed by the pose fitted to `points`
+    /// covers the detector's three points of this frame. False without
+    /// that shape, on a track with no detection this frame, and when no
+    /// pose can be fitted.
     fn covers(
         &self,
+        kind: MaskKind,
         track: &FaceTrack,
         points: &[MeshPoint; MESH_POINTS],
         size: FrameSize,
     ) -> bool {
-        let (Some(shape), Observation::Detected(five)) = (&self.shape, track.observation()) else {
+        let shape = match kind {
+            MaskKind::Dental => &self.dental,
+            MaskKind::ThreePanel => &self.three_panel,
+        };
+        let (Some(shape), Observation::Detected(five)) = (shape, track.observation()) else {
             return false;
         };
         garim_vision::face_pose(points, size)
@@ -229,6 +269,7 @@ impl MaskReady {
 impl MaskGate for MaskReady {
     fn readiness(
         &self,
+        kind: MaskKind,
         track: &FaceTrack,
         points: &[MeshPoint; MESH_POINTS],
         size: FrameSize,
@@ -236,7 +277,7 @@ impl MaskGate for MaskReady {
         let base = garim_vision::mask_ready(track, points, size);
         // `&&` first: a face `mask_ready` refuses, the common case at a
         // distance, is not posed a second time.
-        let covered = base.ready && self.covers(track, points, size);
+        let covered = base.ready && self.covers(kind, track, points, size);
         Readiness {
             ready: covered,
             ready_to_start: base.ready_to_start && covered,
@@ -270,6 +311,12 @@ pub struct Settings {
     /// How the cover draws; a change rebuilds the cover through the
     /// factory given to [`Pipeline::start`].
     pub render: RenderSettings,
+    /// The user's switch for covering (비활성 is `Off`), handed to the cover
+    /// policy with each frame. Not stored in the settings file:
+    /// `UserSettings::pipeline_with` always gives `On`, and only the window
+    /// sets it for a run. A pair planned with it `Off` is never sent once
+    /// the output has read it `On` again (`output.rs`, `send_pair`).
+    pub covering: Covering,
 }
 
 /// The loop's two time limits, both in real waiting time except where said.
@@ -311,6 +358,23 @@ pub struct Limits {
 /// macOS DAL plugin for 5 s.
 pub const HOLD_BOUND: Duration = Duration::from_secs(1);
 
+/// The bound, in capture time, of the multiclass model's build, which
+/// prepares it (verifies the file, builds the session and runs it once:
+/// the first run of a CoreML session is far slower than the rest,
+/// ADR-0028). It covers the whole factory call: reading and hashing the
+/// model, the sweep of stale CoreML cache entries (after several version
+/// changes a first run removes those first), and up to two builds (a
+/// failed one, its entry removed, and the one retry). Every other build
+/// and every run has [`HOLD_BOUND`]. Rule for its value: long enough to
+/// cover the worst preparation measured, as Kubernetes sets a startup
+/// probe's allowance ("long enough to cover the worst case startup
+/// time"); the margin on top (the worst seen, doubled, rounded up to a
+/// whole second) is Garim's own, and it is never above ten seconds without
+/// the maintainer. Five seconds: two builds without a cache entry, about
+/// 2.3 s measured, doubled and rounded up; to be confirmed on the test
+/// build, with the case of a first run after several version changes.
+pub const PREPARATION_BOUND: Duration = Duration::from_secs(5);
+
 impl Limits {
     /// The age limit, in capture time from a frame's capture, for sending a
     /// pair late and for sending a frame again: [`HOLD_BOUND`], or
@@ -336,6 +400,10 @@ pub struct Pipeline {
     output: Option<JoinHandle<()>>,
     inference: Option<JoinHandle<()>>,
     matte: Option<JoinHandle<()>>,
+    /// The preparation thread, `garim-matte-prepare`, when the loop was
+    /// given a preparation of the multiclass model; `stop` never waits for
+    /// it.
+    prepare: Option<JoinHandle<()>>,
     /// The inference thread's real wait for a frame; `stop` waits twice
     /// this for that thread and the matte thread, since nothing but the
     /// feed's close wakes the first and nothing but a run's return the
@@ -370,8 +438,15 @@ impl Pipeline {
     /// for the reader [`Pipeline::take_preview`] hands out, while that
     /// reader wants them; a frame sent again offers nothing.
     ///
-    /// The matte thread calls `make_segmenter` only when it is handed an
-    /// input while it holds no segmenter. Inputs are posted only while
+    /// The matte thread calls `make_segmenter` (landscape-only) only when
+    /// it is handed a landscape input while it holds no landscape segmenter.
+    /// `segmenter_side` carries the run's choice, made once per run and
+    /// shared by its loops (the inference thread alone moves it to the
+    /// landscape model), and, when the source has a multiclass model, its
+    /// preparation under the source's one-at-a-time mark: a thread of the
+    /// loop prepares it when asked, and the inference thread fills for the
+    /// multiclass kind once a prepared one waits. A bare
+    /// `Arc<SegmenterChoice>` is a side with no preparation. Inputs are posted only while
     /// `RenderSettings::background` is not `None`, the background stage is
     /// open and no back-off runs: the first input after a switch-on, after
     /// a `Restart`'s back-off, after a panic and after a reopen. A build
@@ -393,13 +468,14 @@ impl Pipeline {
         clippy::too_many_arguments,
         reason = "each factory goes to its own thread; a struct would only rename them"
     )]
-    pub fn start<D, L, S, M, C, V>(
+    pub fn start<D, L, S, P, M, C, V>(
         receiver: FrameReceiver,
         size: FrameSize,
         make_camera: impl FnOnce() -> Result<V, StageError> + Send + 'static,
         make_detector: impl FnMut() -> Result<D, StageError> + Send + 'static,
         make_landmarker: impl FnMut() -> Result<L, StageError> + Send + 'static,
         make_segmenter: impl FnMut() -> Result<S, StageError> + Send + 'static,
+        segmenter_side: impl Into<SegmenterSide<S, P>>,
         gate: M,
         make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
         settings: Settings,
@@ -411,7 +487,8 @@ impl Pipeline {
     where
         D: Detect + 'static,
         L: Landmarks + 'static,
-        S: Segment + 'static,
+        S: Segment + Send + 'static,
+        P: FnMut() -> Result<S, StageError> + Send + 'static,
         M: MaskGate + Send + 'static,
         C: Cover + 'static,
         V: VirtualCamera + 'static,
@@ -423,6 +500,7 @@ impl Pipeline {
             make_detector,
             make_landmarker,
             make_segmenter,
+            segmenter_side,
             gate,
             make_cover,
             settings,
@@ -448,13 +526,14 @@ impl Pipeline {
         clippy::too_many_arguments,
         reason = "`start`'s arguments and the wait; a struct would only rename them"
     )]
-    pub fn start_with_frame_wait<D, L, S, M, C, V>(
+    pub fn start_with_frame_wait<D, L, S, P, M, C, V>(
         receiver: FrameReceiver,
         size: FrameSize,
         make_camera: impl FnOnce() -> Result<V, StageError> + Send + 'static,
         make_detector: impl FnMut() -> Result<D, StageError> + Send + 'static,
         make_landmarker: impl FnMut() -> Result<L, StageError> + Send + 'static,
         make_segmenter: impl FnMut() -> Result<S, StageError> + Send + 'static,
+        segmenter_side: impl Into<SegmenterSide<S, P>>,
         gate: M,
         make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
         settings: Settings,
@@ -467,7 +546,8 @@ impl Pipeline {
     where
         D: Detect + 'static,
         L: Landmarks + 'static,
-        S: Segment + 'static,
+        S: Segment + Send + 'static,
+        P: FnMut() -> Result<S, StageError> + Send + 'static,
         M: MaskGate + Send + 'static,
         C: Cover + 'static,
         V: VirtualCamera + 'static,
@@ -475,25 +555,42 @@ impl Pipeline {
         if limits.capture_timeout >= limits.output_limit || limits.refresh().is_zero() {
             return Err(START_FAILED);
         }
+        let SegmenterSide {
+            choice: segmenter_choice,
+            preparation,
+            ..
+        } = segmenter_side.into();
+        let preparing = preparation
+            .as_ref()
+            .map_or_else(Arc::default, |(preparing, _)| Arc::clone(preparing));
+        let flags = Arc::new(switch::Flags::new(preparing, Arc::clone(&segmenter_choice)));
         let (tap, reader) = preview_ends(preview, size)?;
         let [first, second, third] =
             [(); 3].map(|()| CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS));
         // Every buffer of the background effect, made before any thread
         // starts (also while the effect is off), so none is made per frame.
-        let segment_box = vec![0.0f32; SEGMENT_INPUT_LEN].into_boxed_slice();
+        let segment_box = vec![0.0f32; SEGMENT_MAX_INPUT_LEN].into_boxed_slice();
         let matte_buffers = matte::MatteBuffers::new().ok_or(START_FAILED)?;
-        let output_matte = Matte::new(SEGMENT_WIDTH, SEGMENT_HEIGHT).ok_or(START_FAILED)?;
-        let shared =
-            Arc::new(Shared::new(settings, Slot::new([second, third])).ok_or(START_FAILED)?);
+        let output_mattes = matte::mattes().ok_or(START_FAILED)?;
+        let mut shared = Shared::new(settings, Slot::new([second, third])).ok_or(START_FAILED)?;
+        shared.flags = Arc::clone(&flags);
+        let shared = Arc::new(shared);
+        // The slot only when there is a preparation: without one the loop
+        // never asks and the matte thread never looks for one.
+        let slot = preparation
+            .is_some()
+            .then(|| Arc::new(switch::PreparedSlot::new(Arc::clone(&flags))));
         let mut pipeline = Pipeline {
             shared: Arc::clone(&shared),
             output: None,
             inference: None,
             matte: None,
+            prepare: None,
             frame_wait,
             preview: reader,
         };
         let link = Arc::clone(&shared.background);
+        let matte_clock = Arc::clone(&clock);
         let context = Context {
             shared,
             size,
@@ -507,7 +604,7 @@ impl Pipeline {
             let _done = OutputDone(&for_output.shared);
             let raised = platform::raise_loop_thread(LoopThread::Output);
             tracing::debug!(?raised, "output thread raised");
-            output::run(&for_output, make_camera, make_cover, tap, output_matte);
+            output::run(&for_output, make_camera, make_cover, tap, output_mattes);
         })?);
         pipeline.inference = Some(spawn("garim-inference", move || {
             let _done = InferenceDone(&context.shared);
@@ -520,10 +617,19 @@ impl Pipeline {
                 make_landmarker,
                 gate,
                 first,
-                segment_box,
+                (segment_box, segmenter_choice),
             );
         })?);
-        pipeline.matte = Some(matte::spawn_matte(link, make_segmenter, matte_buffers)?);
+        pipeline.matte = Some(matte::spawn_matte(
+            link,
+            make_segmenter,
+            matte_buffers,
+            slot.clone(),
+            matte_clock,
+        )?);
+        if let (Some(slot), Some((_, prepare))) = (slot, preparation) {
+            pipeline.prepare = spawn_preparation(slot, prepare, &flags);
+        }
         Ok(pipeline)
     }
 
@@ -652,6 +758,21 @@ impl Pipeline {
                 }
             }
         }
+        // Never waited for: the stop unparked it long before, so it has
+        // usually ended; one inside a preparation ends by itself, finds the
+        // slot closed or not wanted, and drops its result. When the matte
+        // thread hangs (so it never closed the slot) and the inference thread
+        // has not ended by this stop's deadline, whether it hangs or is
+        // merely late (so "wanted" is still set), its put is accepted and
+        // held until the matte thread's run returns and its end closes and
+        // empties the slot.
+        if let Some(prepare) = self.prepare.take() {
+            if !prepare.is_finished() {
+                tracing::debug!("preparation thread left to end by itself");
+            } else if prepare.join().is_err() {
+                tracing::error!("preparation thread ended by a panic");
+            }
+        }
         // Always, and after the wait: a `put` from a matte thread left
         // behind is refused by the moved count.
         shared.background.store.clear();
@@ -717,6 +838,32 @@ fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> Result<JoinHandle<
         .map_err(|_| START_FAILED)
 }
 
+/// Starts the loop's preparation thread, `garim-matte-prepare`, and
+/// publishes it as the loop's worker. A thread that cannot be started is
+/// one warning and no worker: the loop runs on the landscape model without
+/// a switch, not a start error.
+fn spawn_preparation<S: Send + 'static>(
+    slot: Arc<switch::PreparedSlot<S>>,
+    prepare: impl FnMut() -> Result<S, StageError> + Send + 'static,
+    flags: &switch::Flags,
+) -> Option<JoinHandle<()>> {
+    let started = std::thread::Builder::new()
+        .name("garim-matte-prepare".to_owned())
+        .spawn(move || switch::prepare_loop(slot, prepare));
+    match started {
+        Ok(handle) => {
+            flags.set_worker(handle.thread().clone());
+            Some(handle)
+        }
+        Err(_) => {
+            tracing::warn!(
+                "the preparation thread could not be started; this loop stays on the landscape model"
+            );
+            None
+        }
+    }
+}
+
 /// What both threads read.
 #[derive(Clone)]
 struct Context {
@@ -754,6 +901,9 @@ struct Shared {
     /// so no frame made before a panic is held after it.
     epoch: AtomicU64,
     slot: Slot,
+    /// The loop's switch flags (`switch.rs`): set by `start`; the value
+    /// `new` gives has no worker, so its loop never asks.
+    flags: Arc<switch::Flags>,
 }
 
 struct Halt {
@@ -780,6 +930,10 @@ impl Shared {
             status_changed: Condvar::new(),
             epoch: AtomicU64::new(0),
             slot,
+            flags: Arc::new(switch::Flags::new(
+                Arc::new(Preparing::new()),
+                Arc::new(SegmenterChoice::new(garim_vision::SegmenterKind::Landscape)),
+            )),
         };
         // On Apple systems std's `Mutex` and `Condvar` box their pthread
         // primitive on first use; using each once here keeps that
@@ -803,6 +957,7 @@ impl Shared {
         self.halt_changed.notify_all();
         self.slot.wake();
         self.background.mailbox.stop();
+        self.flags.stop();
     }
 
     /// Waits up to `timeout` or until stop is requested.
@@ -842,7 +997,13 @@ impl Drop for OutputDone<'_> {
         // flag set, or the inference thread can take one more frame, find
         // no stop, and wait a whole capture timeout in `next_frame`.
         self.0.request_stop();
-        self.0.update_status(|status| status.running = false);
+        // In the same update: whoever sees the loop stopped finds its run
+        // times.
+        let runs = self.0.background.runs.snapshot();
+        self.0.update_status(|status| {
+            status.running = false;
+            status.timing.matte_runs = runs;
+        });
     }
 }
 
@@ -884,16 +1045,21 @@ mod tests {
 
     use garim_core::CoverPlan;
 
+    use std::sync::Arc;
     use std::time::Duration;
 
     use garim_core::{
         FaceLandmarks, FacePose, FaceTrack, FrameSize, LandmarkPoint, MESH_POINTS, MeshPoint,
         Observation,
     };
-    use garim_render::{MaskShape, MaskTestPoints};
+    use garim_render::{MaskKind, MaskShape, MaskTestPoints};
+    use garim_vision::SegmenterKind;
     use garim_vision::hooks::{FaceSpec, plausible_face};
 
-    use super::{HOLD_BOUND, InferenceState, Limits, MaskGate, MaskReady, Readiness, Shared, Slot};
+    use super::{
+        HOLD_BOUND, InferenceState, Limits, MaskGate, MaskReady, Readiness, SegmenterChoice,
+        Shared, Slot,
+    };
 
     const READY: Readiness = Readiness {
         ready: true,
@@ -908,9 +1074,13 @@ mod tests {
         ready_to_start: false,
     };
 
+    /// Both mask kinds, for the tests of the gate's rules.
+    const KINDS: [MaskKind; 2] = [MaskKind::Dental, MaskKind::ThreePanel];
+
     /// How far the detector's nose point is moved up, in pixels, to leave
-    /// the mask on the 20 px face: measured on the shipped shape, the point
-    /// is uncovered from 14 px on, and 16 keeps it 1 px clear. The
+    /// the mask on the 20 px face: measured on the shipped shapes, the
+    /// point is uncovered from 14 px on under the dental mask and from 13
+    /// px on under the three-panel one, and 16 keeps it clear of both. The
     /// five-point error stays far under the start bound (0.17 of 0.283).
     const NOSE_OUT: [i32; 2] = [0, -16];
     /// The right mouth corner moved left (uncovered from 11 px on).
@@ -1000,48 +1170,65 @@ mod tests {
     /// answer (the first two covered), and the 20 px face with its
     /// detector's nose moved off the mask, which `mask_ready` still lets
     /// start a mask, is refused on both counts. Fails on an OR, on a test
-    /// that clears only one fact, and on no test.
+    /// that clears only one fact, and on no test. Under each kind, each
+    /// premise asserted on that kind's shape.
     #[test]
     fn the_product_gate_is_mask_ready_and_the_nose_test() {
-        let shape = MaskShape::dental().unwrap();
-        let gate = MaskReady::dental();
+        for kind in KINDS {
+            the_product_gate_is_mask_ready_and_the_nose_test_under(kind);
+        }
+    }
+
+    fn the_product_gate_is_mask_ready_and_the_nose_test_under(kind: MaskKind) {
+        let shape = MaskShape::of(kind).unwrap();
+        let gate = MaskReady::new();
         for (eye_distance, want) in [(20.0, READY), (16.2, KEEP), (14.0, REFUSED)] {
             let (points, track) = face(0.0, eye_distance);
             let base = garim_vision::mask_ready(&track, &points, size());
-            assert_eq!(base, want, "{eye_distance} px: premise");
+            assert_eq!(base, want, "{kind:?}, {eye_distance} px: premise");
             if want.ready {
                 let pose = pose(&points);
                 let covered = detector_points(&track)
                     .iter()
                     .all(|&p| clear_of_edge(&shape, &pose, p, true));
-                assert!(covered, "{eye_distance} px: premise, covered");
+                assert!(covered, "{kind:?}, {eye_distance} px: premise, covered");
             }
-            let answer = gate.readiness(&track, &points, size());
-            assert_eq!(answer, want, "{eye_distance} px");
+            let answer = gate.readiness(kind, &track, &points, size());
+            assert_eq!(answer, want, "{kind:?}, {eye_distance} px");
         }
         let (points, track) = face(0.0, 20.0);
         let track = moved(&track, |f| &mut f.nose_tip, NOSE_OUT);
         assert_eq!(garim_vision::mask_ready(&track, &points, size()), READY);
         let nose = detector_points(&track)[0];
-        assert!(clear_of_edge(&shape, &pose(&points), nose, false));
-        assert_eq!(gate.readiness(&track, &points, size()), REFUSED);
+        assert!(
+            clear_of_edge(&shape, &pose(&points), nose, false),
+            "{kind:?}: premise, the nose is off the mask"
+        );
+        assert_eq!(gate.readiness(kind, &track, &points, size()), REFUSED);
     }
 
     /// The gate tests the DETECTOR's points, not the landmarks': with one
     /// of the detector's three points moved off the mask while the
     /// landmarks' nose tip (1) and mouth corners (61, 291) stay under it,
     /// the face is refused. One case per point, so a point left out or
-    /// read twice fails one of them.
+    /// read twice fails one of them. Under each kind, each premise asserted
+    /// on that kind's shape.
     #[test]
     fn the_product_gate_reads_the_detectors_points() {
+        for kind in KINDS {
+            the_product_gate_reads_the_detectors_points_under(kind);
+        }
+    }
+
+    fn the_product_gate_reads_the_detectors_points_under(kind: MaskKind) {
         type Pick = fn(&mut FaceLandmarks) -> &mut LandmarkPoint;
         let cases: [(&str, usize, Pick, [i32; 2]); 3] = [
             ("nose", 0, |f| &mut f.nose_tip, NOSE_OUT),
             ("right corner", 1, |f| &mut f.mouth_right, MOUTH_RIGHT_OUT),
             ("left corner", 2, |f| &mut f.mouth_left, MOUTH_LEFT_OUT),
         ];
-        let shape = MaskShape::dental().unwrap();
-        let gate = MaskReady::dental();
+        let shape = MaskShape::of(kind).unwrap();
+        let gate = MaskReady::new();
         let (points, track) = face(0.0, 20.0);
         let pose = pose(&points);
         let landmarks_under = [1, 61, 291]
@@ -1049,47 +1236,58 @@ mod tests {
             .all(|&id| clear_of_edge(&shape, &pose, landmark(&points, id), true));
         assert!(
             landmarks_under,
-            "premise: the landmarks' points are covered"
+            "{kind:?}: premise: the landmarks' points are covered"
         );
         for (name, index, point, by) in cases {
             let track = moved(&track, point, by);
             let base = garim_vision::mask_ready(&track, &points, size());
-            assert_eq!(base, READY, "{name}: premise");
+            assert_eq!(base, READY, "{kind:?}, {name}: premise");
             for (k, p) in detector_points(&track).into_iter().enumerate() {
                 let under = k != index;
                 assert!(
                     clear_of_edge(&shape, &pose, p, under),
-                    "{name}: premise {k}"
+                    "{kind:?}, {name}: premise {k}"
                 );
             }
-            assert_eq!(gate.readiness(&track, &points, size()), REFUSED, "{name}");
+            assert_eq!(
+                gate.readiness(kind, &track, &points, size()),
+                REFUSED,
+                "{kind:?}, {name}"
+            );
         }
     }
 
     /// The gate does not check the eyes (ADR-0025 section 4): a face with
     /// its chin raised, whose landmarks' inner right eye corner (133) and
     /// detector's right eye point both lie under the mask, is answered as
-    /// any covered face. Fails if a check on an eye point returns.
+    /// any covered face. Fails if a check on an eye point returns. Dental
+    /// only: on this face the three-panel mask does not reach the
+    /// detector's eye point, so it has no face to show the rule on.
     #[test]
     fn the_product_gate_answers_alike_when_an_eye_corner_is_under_the_mask() {
-        let shape = MaskShape::dental().unwrap();
+        let kind = MaskKind::Dental;
+        let shape = MaskShape::of(kind).unwrap();
         let (points, track) = face(30.0, 28.0);
         let pose = pose(&points);
         assert_eq!(garim_vision::mask_ready(&track, &points, size()), READY);
         let corner = landmark(&points, 133);
         assert!(
             clear_of_edge(&shape, &pose, corner, true),
-            "premise: corner"
+            "{kind:?}: premise: corner"
         );
         let eye = pixel(five(&track).right_eye);
-        assert!(clear_of_edge(&shape, &pose, eye, true), "premise: eye");
+        assert!(
+            clear_of_edge(&shape, &pose, eye, true),
+            "{kind:?}: premise: eye"
+        );
         let covered = detector_points(&track)
             .iter()
             .all(|&p| clear_of_edge(&shape, &pose, p, true));
-        assert!(covered, "premise: nose and mouth covered");
+        assert!(covered, "{kind:?}: premise: nose and mouth covered");
         assert_eq!(
-            MaskReady::dental().readiness(&track, &points, size()),
-            READY
+            MaskReady::new().readiness(kind, &track, &points, size()),
+            READY,
+            "{kind:?}"
         );
     }
 
@@ -1099,22 +1297,110 @@ mod tests {
     fn a_gate_without_a_shape_is_never_ready() {
         let (points, track) = face(0.0, 20.0);
         assert_eq!(garim_vision::mask_ready(&track, &points, size()), READY);
-        let gate = MaskReady { shape: None };
-        assert_eq!(gate.readiness(&track, &points, size()), REFUSED);
+        let gate = MaskReady {
+            dental: None,
+            three_panel: None,
+        };
+        for kind in KINDS {
+            assert_eq!(gate.readiness(kind, &track, &points, size()), REFUSED);
+        }
+    }
+
+    /// The frame of the telling face, four times the gate tests' 128x72:
+    /// big enough that a nose point exists with at least 5 px to both
+    /// shapes' outlines. The one used lies beside the outer eye, where the
+    /// dental mask's side reaches higher than the three-panel one's;
+    /// measured margins at least 8 px (the search's cap) and 7 px.
+    fn telling_size() -> FrameSize {
+        FrameSize::new(512, 288).unwrap()
+    }
+
+    /// Whether `shape` answers `under` for `p`, all three tested points
+    /// set to it, and for `p` moved by every offset of up to 5 px in x and
+    /// y: the point is at least 5 px from that shape's outline.
+    fn clear_by_5px(shape: &MaskShape, pose: &FacePose, p: [f32; 2], under: bool) -> bool {
+        (-5..=5).all(|dx| {
+            (-5..=5).all(|dy| {
+                let at = [p[0] + dx as f32, p[1] + dy as f32];
+                let points = MaskTestPoints {
+                    nose_tip: at,
+                    mouth_right: at,
+                    mouth_left: at,
+                };
+                shape.covers(pose, telling_size(), &points) == under
+            })
+        })
+    }
+
+    /// The gate tests against the kind it is asked with. The telling face
+    /// is frontal, 80 px between the eyes, centred at (256, 120) in a
+    /// 512x288 frame; its detector's nose point (257, 128) moved by
+    /// (58, -29) to (315, 99), beside the outer eye, lies under the dental
+    /// mask and outside the three-panel one. No real face has its nose
+    /// there: the test proves which shape the gate judged, not that such a
+    /// face occurs. The move is the shortest of the ten best the search
+    /// printed: the moves with the largest margins to both outlines, the
+    /// nose searched up to 96 px each way and each mouth corner up to 48 px
+    /// down and outward.
+    /// Margins, measured as the largest r for which every offset of up to
+    /// r px in x and y keeps the shape's answer: at least 8 px to the
+    /// dental outline (the search's cap), 7 px to the three-panel one; 5
+    /// px is asserted. `mask_ready` alone answers ready to start for that
+    /// track (the five-point error 0.16 of 0.283), so only the shape
+    /// differs. A gate that always reads either shape fails one of the two
+    /// answers.
+    #[test]
+    fn the_gate_tests_against_the_frames_kind() {
+        let spec = FaceSpec {
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            centre: [256.0, 120.0],
+            eye_distance: 80.0,
+        };
+        let (points, track) = plausible_face(spec, telling_size()).unwrap();
+        let pose = garim_vision::face_pose(&points, telling_size()).unwrap();
+        let nose = detector_points(&track)[0];
+        assert_eq!(nose, [257.0, 128.0], "premise: the detector's nose");
+        let track = moved(&track, |f| &mut f.nose_tip, [58, -29]);
+        let telling = detector_points(&track)[0];
+        assert_eq!(
+            garim_vision::mask_ready(&track, &points, telling_size()),
+            READY,
+            "premise: mask_ready alone"
+        );
+        let dental = MaskShape::dental().unwrap();
+        let three_panel = MaskShape::three_panel().unwrap();
+        assert!(
+            clear_by_5px(&dental, &pose, telling, true),
+            "premise: dental covers"
+        );
+        assert!(
+            clear_by_5px(&three_panel, &pose, telling, false),
+            "premise: three-panel does not"
+        );
+        let gate = MaskReady::new();
+        let answer = |kind| gate.readiness(kind, &track, &points, telling_size());
+        assert_eq!(answer(MaskKind::Dental), READY);
+        assert_eq!(answer(MaskKind::ThreePanel), REFUSED);
     }
 
     /// One gate keeps nothing between the faces it is asked about: the
     /// covered face, then the one whose nose is off the mask, then the
-    /// covered one again.
+    /// covered one again. Under each kind (the two faces' premises under
+    /// each shape are asserted in `the_product_gate_is_mask_ready_and_the_nose_test`).
     #[test]
     fn one_gate_asked_about_two_faces_refuses_only_the_one_whose_nose_is_outside() {
-        let gate = MaskReady::dental();
+        let gate = MaskReady::new();
         let (points, track) = face(0.0, 20.0);
         let outside = moved(&track, |f| &mut f.nose_tip, NOSE_OUT);
         assert_eq!(garim_vision::mask_ready(&outside, &points, size()), READY);
-        assert_eq!(gate.readiness(&track, &points, size()), READY);
-        assert_eq!(gate.readiness(&outside, &points, size()), REFUSED);
-        assert_eq!(gate.readiness(&track, &points, size()), READY);
+        for kind in KINDS {
+            let answer = |track: &FaceTrack| gate.readiness(kind, track, &points, size());
+            assert_eq!(answer(&track), READY, "{kind:?}");
+            assert_eq!(answer(&outside), REFUSED, "{kind:?}");
+            assert_eq!(answer(&track), READY, "{kind:?}");
+        }
     }
 
     fn limits(output_limit: Duration) -> Limits {
@@ -1181,7 +1467,8 @@ mod tests {
             move || Err::<garim_vision::YunetDetector, _>(failed),
             move || Err::<garim_vision::Landmarker, _>(failed),
             move || Err::<garim_vision::Segmenter, _>(failed),
-            MaskReady::dental(),
+            Arc::new(SegmenterChoice::new(SegmenterKind::Landscape)),
+            MaskReady::new(),
             move |_| Err::<garim_render::FrameCover, _>(failed),
             crate::settings::UserSettings::default().pipeline(false),
             limits,
@@ -1239,7 +1526,8 @@ mod tests {
             || Ok(NoFaces),
             move || Err::<garim_vision::Landmarker, _>(failed),
             make_segmenter,
-            MaskReady::dental(),
+            Arc::new(SegmenterChoice::new(SegmenterKind::Landscape)),
+            MaskReady::new(),
             move |_| Err::<garim_render::FrameCover, _>(failed),
             settings,
             limits,
@@ -1262,6 +1550,23 @@ mod tests {
         release.send(()).unwrap();
     }
 
+    /// The output thread's end writes the loop's run times into the status
+    /// that says the loop no longer runs.
+    #[test]
+    fn the_output_threads_end_writes_the_run_times() {
+        let settings = crate::settings::UserSettings::default().pipeline(false);
+        let slot = Slot::new([CoverPlan::new(), CoverPlan::new()]);
+        let shared = Shared::new(settings, slot).unwrap();
+        let runs = &shared.background.runs;
+        runs.note(SegmenterKind::Landscape, Duration::from_millis(25));
+        runs.note(SegmenterKind::Multiclass, Duration::from_millis(95));
+        drop(super::OutputDone(&shared));
+        let status = super::lock(&shared.status).0;
+        assert!(!status.running, "premise");
+        let expected = [[0, 1, 0, 0, 0, 0], [0, 0, 0, 0, 0, 1]];
+        assert_eq!(status.timing.matte_runs, expected);
+    }
+
     /// A stop zeroes the waiting input at once and leaves the store empty.
     #[test]
     fn a_stop_zeroes_the_waiting_box_and_clears_the_store() {
@@ -1278,8 +1583,12 @@ mod tests {
                 garim_core::CaptureTime::from_duration(Duration::ZERO),
             )
             .stamp();
-        let mut input = vec![0.5; garim_vision::SEGMENT_INPUT_LEN].into_boxed_slice();
-        assert!(link.mailbox.section(|desk| desk.post(&mut input, stamp)));
+        let mut input = vec![0.5; garim_vision::SEGMENT_MAX_INPUT_LEN].into_boxed_slice();
+        assert!(link.mailbox.section(|desk| desk.post(
+            &mut input,
+            stamp,
+            SegmenterKind::Landscape
+        )));
         let mut matte =
             garim_core::Matte::new(garim_vision::SEGMENT_WIDTH, garim_vision::SEGMENT_HEIGHT)
                 .unwrap();
@@ -1293,10 +1602,12 @@ mod tests {
             output: None,
             inference: None,
             matte: None,
+            prepare: None,
             frame_wait: Duration::ZERO,
             preview: None,
         };
         pipeline.stop();
-        assert!(!link.store.copy_for(stamp, &mut matte));
+        let mut out = super::matte::mattes().unwrap();
+        assert_eq!(link.store.copy_for(stamp, &mut out), None);
     }
 }

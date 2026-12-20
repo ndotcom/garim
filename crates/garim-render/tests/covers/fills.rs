@@ -5,7 +5,7 @@
 use garim_core::test_support::{assert_cover_writes_every_byte, run_cover};
 use garim_core::{
     CoverRegion, CoverStyle, FaceLandmarks, FaceLostSetting, FrameMut, LandmarkPoint, PixelFormat,
-    PixelRect, PolicyOutput, Recovery, Stage, StageError, TrackId, WholeFrameFill,
+    PixelRect, PolicyOutput, Recovery, Stage, StageError, TrackId,
 };
 use garim_render::{Bgr, FrameCover};
 use proptest::prelude::*;
@@ -126,12 +126,10 @@ fn a_region_without_landmarks_or_track_is_still_covered() {
 #[test]
 fn whole_frame_cover_holds_no_camera_pixel() {
     let camera = pattern(size(96, 64));
-    for fill in [WholeFrameFill::Solid, WholeFrameFill::Image] {
-        for style in EVERY_STYLE {
-            let policy = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(fill));
-            let out = draw_with(settings(style), &camera, policy, &[]);
-            assert_all(&out, whole(&camera), COLOUR_PIXEL);
-        }
+    for style in EVERY_STYLE {
+        let policy = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
+        let out = draw_with(settings(style), &camera, policy, &[]);
+        assert_all(&out, whole(&camera), WHOLE_FRAME_BLACK);
     }
 }
 

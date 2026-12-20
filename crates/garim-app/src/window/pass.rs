@@ -27,8 +27,8 @@ use crate::keeper::{Keeper, LoopView, Phase, StartError};
 use crate::pipeline::{InferenceState, MaskHint, PreviewReader};
 use crate::view_model::{
     self, BackgroundNote, BackgroundNoteClock, Dismissed, Facts, Liveness, MaskNote, MaskNoteClock,
-    NoMatteOutput, Picture, Readers, RefusedClock, Row, STALE_AFTER, StartFailure, StateView,
-    StatusClock,
+    NoMatteOutput, OwnNote, Picture, Readers, RefusedClock, Row, STALE_AFTER, StartFailure,
+    StateView, StatusClock,
 };
 use crate::window::picture::{PictureFacts, PreviewTexture};
 
@@ -134,6 +134,7 @@ pub fn facts(
         mask_note: None,
         background_note: None,
         guide: false,
+        own_note: None,
     }
 }
 
@@ -284,6 +285,8 @@ pub struct Preview {
     last_view: Option<StateView>,
     /// [`Facts::guide`] of the drawn passes ([`Preview::set_guide`]).
     guide: bool,
+    /// [`Facts::own_note`] of the drawn passes ([`Preview::set_own_note`]).
+    own_note: Option<OwnNote>,
     /// The drawn passes hold the "Garim Camera missing" row back
     /// ([`Preview::set_hold`], [`view_model::held`]).
     hold: bool,
@@ -422,6 +425,12 @@ impl Preview {
         self.guide = shown;
     }
 
+    /// The own picture's note the passes from now on carry
+    /// ([`Facts::own_note`]); `None` until set. Unseen facts never carry it.
+    pub fn set_own_note(&mut self, note: Option<OwnNote>) {
+        self.own_note = note;
+    }
+
     /// Whether the passes from now on read their facts through the hold
     /// ([`view_model::held`]) before the row is chosen; `false` until set.
     pub fn set_hold(&mut self, hold: bool) {
@@ -547,7 +556,7 @@ impl Preview {
         // only the strip of three rows, never the row. The hold applies
         // here too, before the row is chosen, so a held row keeps its
         // picture rather than having it cleared below.
-        let (guide, hold) = (self.guide, self.hold);
+        let (guide, hold, own_note) = (self.guide, self.hold, self.own_note);
         // Fed once per pass, before the view is chosen: like the guide it
         // changes only the strip of three rows. A picture on screen stands
         // by its own flag; with none, by the last published frame's.
@@ -563,6 +572,7 @@ impl Preview {
             let joined = Facts {
                 guide,
                 background_note,
+                own_note,
                 ..facts(view, liveness, picture, refused_long)
             };
             view_model::held(joined, hold)

@@ -284,7 +284,8 @@ fn artwork_without_background() -> Result<BundledArtwork, StageError> {
         .get_or_init(|| {
             artwork::load().map(|artwork| BundledArtwork {
                 covers: artwork.covers,
-                background: None,
+                backgrounds: artwork::Backgrounds::none(),
+                own: artwork::OwnCovers::default(),
             })
         })
         .clone()

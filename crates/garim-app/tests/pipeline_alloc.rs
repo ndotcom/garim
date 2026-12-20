@@ -477,6 +477,10 @@ fn the_loop_allocates_nothing_per_frame_with_the_background_on() {
             harness.segmenter.wait_frame(n);
         }
         harness.next();
+        if n == 1 {
+            // The build takes the waiting input unrun: frame 2 after it.
+            harness.segmenter.wait_built(1);
+        }
     }
     assert_no_allocation_between_readings(&harness);
     let matte = harness.segmenter.reading(LAST) - harness.segmenter.reading(WARM);
@@ -524,6 +528,10 @@ fn the_loop_allocates_nothing_per_frame_while_the_segmenter_fails_and_recovers()
             harness.segmenter.wait_frame(n);
         }
         harness.next();
+        if n == 1 {
+            // The build takes the waiting input unrun: frame 2 after it.
+            harness.segmenter.wait_built(1);
+        }
         let calls = harness.segmenter.calls();
         if failing(n) {
             unread = Some(calls);
@@ -568,6 +576,10 @@ fn the_loop_allocates_nothing_per_frame_with_the_background_on_and_no_matte() {
     harness.next();
     for n in 1..=LAST {
         harness.send(n, 100 * u64::from(n));
+        if n == 1 {
+            // The build takes the waiting input unrun: frame 2 after it.
+            harness.segmenter.wait_built(1);
+        }
         if n == 2 {
             harness.segmenter.wait_held(1);
         }
@@ -602,4 +614,115 @@ fn the_loop_allocates_nothing_per_frame_while_the_segmenter_is_unavailable() {
         harness.send(n, 100 * u64::from(n));
     }
     assert_no_allocation_between_readings(&harness);
+}
+
+/// The switch itself allocates nothing: on the matte thread the slot's
+/// first take, the drop of the landscape segmenter and the smoothing's
+/// reset; on the inference and
+/// output threads the ask (at the switch-on, frame `ON`) and the move to
+/// multiclass. The effect is switched on after the warm-up; the
+/// preparation is held until the landscape model has run. The inference
+/// thread's window runs from frame `WARM` (the effect still off) to two
+/// frames after the first one composed with a multiclass matte; the output
+/// thread's from the frame after the switch-on (the effect's first frame
+/// allocates on that thread, which is not the switch's and not measured
+/// here); the matte thread's from its first run after the build. (Here
+/// and not in the library's tests: those have no counting allocator, and
+/// the library denies `unsafe`.) This does not pin `PreparedSlot::new`'s
+/// lock-once: the worker's put, on its own thread, always locks the slot
+/// before the matte thread's first take, so the take finds the mutex made
+/// either way.
+#[test]
+fn the_slot_allocates_nothing_at_its_first_take() {
+    const ON: u32 = WARM + 3;
+    let mut harness = with_background(BackgroundEffect::None)
+        .preparation(script(|_| PrepareStep::Hold))
+        .start();
+    harness.next();
+    let run = |harness: &mut Harness, n: u32| {
+        harness.deliver(n, 100 * u64::from(n));
+        if n > ON {
+            harness.segmenter.wait_frame(n);
+        }
+        harness.next();
+        harness.wait_status(|status| status.sent == u64::from(n) + 1)
+    };
+    let mut n = 1;
+    loop {
+        if n == ON {
+            let on = with_background(BackgroundEffect::Blur).settings;
+            harness.pipeline().set_settings(on);
+        }
+        let status = run(&mut harness, n);
+        if n == ON {
+            harness.preparation.wait_held(1);
+            // The build takes the waiting input unrun: frame ON + 1 after it.
+            harness.segmenter.wait_built(1);
+        } else if n == ON + 3 {
+            harness.preparation.release();
+        }
+        if status.timing.matte_frames[1] > 0 {
+            break;
+        }
+        n += 1;
+        assert!(n < 40, "never switched");
+    }
+    let last = n + 2;
+    for n in n + 1..=last {
+        run(&mut harness, n);
+    }
+    let between = |probe: &Probe, from: u32| probe.reading(last) - probe.reading(from);
+    assert_eq!(
+        (
+            between(&harness.detector, WARM),
+            between(&harness.cover, ON + 1),
+            between(&harness.segmenter, ON + 1)
+        ),
+        (0, 0, 0),
+        "allocations (inference, output, matte) through the ask and the switch"
+    );
+}
+
+/// After a switch to the multiclass model (a scripted preparation, ready at
+/// once), nothing is allocated per frame on the inference, output or matte
+/// thread. The window starts at the frame after the first one composed
+/// with a multiclass matte, so the switch frame (its take, the smoothing's
+/// reset) is outside it; each frame waits for its own run.
+#[test]
+fn a_switch_allocates_nothing_in_the_steady_state_after_it() {
+    let mut harness = with_background(BackgroundEffect::Blur)
+        .preparation(script(|_| PrepareStep::Ready))
+        .start();
+    harness.next();
+    let run = |harness: &mut Harness, n: u32| {
+        harness.deliver(n, 100 * u64::from(n));
+        if n >= 2 {
+            harness.segmenter.wait_frame(n);
+        }
+        harness.next();
+        if n == 1 {
+            // The build takes the waiting input unrun: frame 2 after it.
+            harness.segmenter.wait_built(1);
+        }
+        harness.wait_status(|status| status.sent == u64::from(n) + 1)
+    };
+    let mut n = 1;
+    while run(&mut harness, n).timing.matte_frames[1] == 0 {
+        n += 1;
+        assert!(n < 30, "never switched");
+    }
+    let (from, last) = (n + 1, n + 12);
+    for n in from..=last {
+        run(&mut harness, n);
+    }
+    let between = |probe: &Probe| probe.reading(last) - probe.reading(from);
+    assert_eq!(
+        (
+            between(&harness.detector),
+            between(&harness.cover),
+            between(&harness.segmenter)
+        ),
+        (0, 0, 0),
+        "allocations (inference, output, matte) from frame {from}"
+    );
 }

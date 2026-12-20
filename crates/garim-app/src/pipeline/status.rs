@@ -301,7 +301,10 @@ impl NeutralCounts {
     }
 }
 
-/// Counts for the log of how late the loop runs; kept by the output thread.
+/// Counts for the log of how late the loop runs, and of the pairs it did
+/// not send because covering was switched on again; kept by the output
+/// thread. It also carries the background effect's two frame counts for
+/// the "loop stopped" line.
 /// Buckets are by length: [up to 0.5 s, up to 1 s, longer or not computable].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timing {
@@ -325,6 +328,49 @@ pub struct Timing {
     /// Pairs the driver took that were older than `output_limit` when
     /// taken and did not turn older than their limit while drawn.
     pub sent_late: u64,
+    /// Pairs planned with covering off that were not sent because the
+    /// output thread read covering on again: before the draw, or after it
+    /// and before the frame left (`output.rs`, `send_pair`). Not logged:
+    /// up to three per switch, read by tests.
+    pub skipped_not_covering: u64,
+    /// Composed frames the driver took while the background effect was on,
+    /// the neutral frame not counted: a frame the plan sends neutral while
+    /// the effect is on (a plan too old, the neutral frame owed after a send
+    /// error or a new feed, a capture error), a frame whose compose fell
+    /// back to the neutral frame (a cover that failed, a pair that turned
+    /// late while drawn) and a frame sent again unchanged (it repeats a frame
+    /// already counted; `resent` counts those, not split by effect or matte,
+    /// so they cannot be folded back in) are outside this count.
+    pub effect_frames: u64,
+    /// Those of `effect_frames` for which a matte usable for the frame was
+    /// offered to the compose, by the matte's size in
+    /// `garim_render::MATTE_SIZES`' order. "Offered" as
+    /// [`Status::matte_available`] means it: the matte may be an earlier
+    /// frame's, within `garim_core::Matte::usable_for`'s rule, and under a
+    /// whole-frame cover, a held or a stood frame no background is drawn
+    /// from it. Frames without a matte are `effect_frames` less the sum of
+    /// these.
+    pub matte_frames: [u64; 2],
+    /// Runs of `effect_frames` without a matte that follow one with a
+    /// matte: each run counts once, at its first frame. Frames without a
+    /// matte before the first matte of a capture generation, or after the
+    /// effect is switched on, are not yet a matte lost and count nothing.
+    pub matte_gaps: u64,
+    /// Those of `effect_frames` with a matte, by how many frames older
+    /// than the frame the matte is: cell `d` for `d` = 0 to 6, and cell 7
+    /// for a matte of the frame before that only
+    /// `garim_core::MATTE_FRAME_BEFORE`'s clause allows (captured
+    /// `garim_core::MATTE_AGE_TIME` or more before the frame, or after it).
+    /// The cells sum to the sum of `matte_frames`.
+    pub matte_ages: [u64; 8],
+    /// How long the matte thread's runs took, by the segmenter's kind (in
+    /// `garim_render::MATTE_SIZES`' order) and by time: under 20, 33, 50, 66
+    /// and 90 ms, and 90 ms or more. Every run that returned is counted,
+    /// a failed one included; not a run that panicked, a build, or a run
+    /// whose clock went back. Written once, as the output thread ends, in
+    /// the update that sets `running` false; zero until then. A run that
+    /// returns after that is not counted.
+    pub matte_runs: [[u64; 6]; 2],
 }
 
 impl Timing {
@@ -335,6 +381,12 @@ impl Timing {
         late_sends: 0,
         resent: 0,
         sent_late: 0,
+        skipped_not_covering: 0,
+        effect_frames: 0,
+        matte_frames: [0; 2],
+        matte_gaps: 0,
+        matte_ages: [0; 8],
+        matte_runs: [[0; 6]; 2],
     };
 
     /// 0 for <= 500 ms, 1 for <= 1 s, 2 for longer or `None` (an age that
@@ -380,6 +432,12 @@ impl Status {
         transport_start: None,
         timing: Timing::ZERO,
     };
+
+    /// Counts one pair planned with covering off that was not sent because
+    /// covering was read on again (`Timing::skipped_not_covering`).
+    pub(super) fn count_not_covering_skip(&mut self) {
+        self.timing.skipped_not_covering += 1;
+    }
 
     /// Counts one send's outcome in `refused_runs` and `refused_in_run`:
     /// `refused` is whether the driver refused it for want of room.
@@ -512,6 +570,17 @@ fn log_stop(after: &Status) {
         late_sends = after.timing.late_sends,
         resent = after.timing.resent,
         sent_late = after.timing.sent_late,
+        effect_frames = after.timing.effect_frames,
+        // By the matte's size, in `garim_render::MATTE_SIZES`' order.
+        matte_frames_0 = after.timing.matte_frames[0],
+        matte_frames_1 = after.timing.matte_frames[1],
+        matte_gaps = after.timing.matte_gaps,
+        // By how many frames older the matte is; the last cell: the frame
+        // before's clause alone.
+        matte_ages = ?after.timing.matte_ages,
+        // The run times by kind, in `garim_render::MATTE_SIZES`' order.
+        matte_runs_0 = ?after.timing.matte_runs[0],
+        matte_runs_1 = ?after.timing.matte_runs[1],
         "loop stopped"
     );
 }
@@ -559,6 +628,12 @@ mod tests {
                 late_sends: 1,
                 resent: 1,
                 sent_late: 1,
+                skipped_not_covering: 1,
+                effect_frames: 1,
+                matte_frames: [1, 0],
+                matte_gaps: 1,
+                matte_ages: [1, 0, 0, 0, 0, 0, 0, 0],
+                matte_runs: [[1, 0, 0, 0, 0, 0], [0; 6]],
             },
             ..Status::STARTING
         }
@@ -571,6 +646,12 @@ mod tests {
         late_sends: 8,
         resent: 9,
         sent_late: 10,
+        skipped_not_covering: 11,
+        effect_frames: 12,
+        matte_frames: [13, 14],
+        matte_gaps: 15,
+        matte_ages: [16, 17, 18, 19, 20, 21, 22, 23],
+        matte_runs: [[24, 25, 26, 27, 28, 29], [30, 31, 32, 33, 34, 35]],
     };
 
     /// The lines `log_change` writes, each from its message on (the time,
@@ -929,7 +1010,10 @@ mod tests {
             logged(&before, &after),
             ["loop stopped sent=11 neutral_sent=5 \
                  neutral_causes=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0] not_sent=6 late=7 dropped_pairs=8 capture_timeouts=9 \
-                 gaps=[2, 3, 4] late_ages=[5, 6, 7] late_sends=8 resent=9 sent_late=10"]
+                 gaps=[2, 3, 4] late_ages=[5, 6, 7] late_sends=8 resent=9 sent_late=10 \
+                 effect_frames=12 matte_frames_0=13 matte_frames_1=14 matte_gaps=15 \
+                 matte_ages=[16, 17, 18, 19, 20, 21, 22, 23] \
+                 matte_runs_0=[24, 25, 26, 27, 28, 29] matte_runs_1=[30, 31, 32, 33, 34, 35]"]
         );
     }
 

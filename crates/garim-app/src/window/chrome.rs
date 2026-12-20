@@ -14,7 +14,7 @@
 //!   Settings and Help buttons at the trailing edge, before Close; a
 //!   sub-screen's ([`Bar::Sub`]) carries a back button at the leading edge,
 //!   then the screen's title, and neither Settings nor Help (ui-spec 4.3). Their icons are
-//!   own drawings, painted as strokes in code: no image file.
+//!   Lucide's, drawn by [`icons`].
 //!
 //! egui clips to rectangles only, so "content clipped to the rounded fill"
 //! means: everything is clipped to the window's rectangle, and the one
@@ -33,11 +33,12 @@
 
 use egui::accesskit::Live;
 use egui::{
-    Color32, CornerRadius, CursorIcon, FontSelection, Painter, PointerButton, Pos2, Rangef, Rect,
+    Color32, CornerRadius, CursorIcon, FontSelection, PointerButton, Pos2, Rangef, Rect,
     ResizeDirection, Role, Sense, Stroke, StrokeKind, TextWrapMode, Ui, ViewportBuilder,
     ViewportCommand, WidgetInfo, WidgetText, pos2, vec2,
 };
 
+use super::icons::{self, Icon};
 use crate::i18n::Strings;
 use crate::platform::System;
 use crate::theme::fonts;
@@ -59,7 +60,7 @@ pub(crate) const WINDOW_IDS: &[&str] = &[
 ];
 
 /// The app's name in the top bar and the window's title.
-const APP_NAME_ID: &str = "window-app-name";
+pub(crate) const APP_NAME_ID: &str = "window-app-name";
 /// The name of the close button (Windows and Linux).
 const CLOSE_ID: &str = "window-close";
 /// The name of the main bar's Settings button.
@@ -194,6 +195,11 @@ pub(crate) struct BarOutput {
     pub(crate) help_clicked: bool,
     /// The back button ([`Bar::Sub`] only).
     pub(crate) back_clicked: bool,
+    /// The back button was clicked with the primary pointer button; false
+    /// when it was activated by Enter or Space or by an assistive
+    /// technology, which click it without a pointer button. Lets a return
+    /// made with the pointer withhold the focus ring of what it focuses.
+    pub(crate) back_by_pointer: bool,
 }
 
 /// Paints the window's fill (`bg-layer-basement`) over `ui`'s whole rect,
@@ -240,15 +246,19 @@ pub(crate) fn top_bar(ui: &mut Ui, system: System, strings: &Strings, kind: Bar<
             let inset = (start, trailing_inset(help + 2));
             title(ui, (bar, inset), (&name, false), palette);
             let centre = trailing_centre(bar, help + 1);
-            output.settings_clicked = painted.button(ui, centre, SETTINGS_ID, gear);
+            output.settings_clicked = painted
+                .button(ui, centre, SETTINGS_ID, Icon::Settings)
+                .clicked();
             let centre = trailing_centre(bar, help);
-            output.help_clicked = painted.button(ui, centre, HELP_ID, question);
+            output.help_clicked = painted.button(ui, centre, HELP_ID, Icon::Help).clicked();
         }
         Bar::Sub { title: text } => {
             // `.topbar.back`: 8 before the back button, 8 after it.
             let left = leading_inset(system, space::X2);
             let centre = pos2(bar.left() + left + size::BUTTON_SMALL / 2.0, bar.center().y);
-            output.back_clicked = painted.button(ui, centre, BACK_ID, back_arrow);
+            let back = painted.button(ui, centre, BACK_ID, Icon::Back);
+            output.back_clicked = back.clicked();
+            output.back_by_pointer = back.clicked_by(PointerButton::Primary);
             let start = left + size::BUTTON_SMALL + space::X2;
             let end = if close { trailing_inset(1) } else { space::X4 };
             title(ui, (bar, (start, end)), (text, true), palette);
@@ -256,7 +266,7 @@ pub(crate) fn top_bar(ui: &mut Ui, system: System, strings: &Strings, kind: Bar<
     }
     if close {
         let centre = trailing_centre(bar, 0);
-        output.close_clicked = painted.button(ui, centre, CLOSE_ID, cross);
+        output.close_clicked = painted.button(ui, centre, CLOSE_ID, Icon::Close).clicked();
     }
     output
 }
@@ -339,7 +349,7 @@ fn paint_bar(ui: &Ui, bar: Rect, system: System, palette: &Palette) {
 /// ellipsis to end `inset.1` before its right edge. Its node is a plain
 /// label for the app's name (the window's name, not a section) and, for a
 /// sub-screen's title, a heading that is a polite live region: going from
-/// the main screen to Settings or About changes this one node's name, so
+/// the main screen to Settings or one of its screens changes this one node's name, so
 /// a screen reader announces the screen that opened. The node keeps one id
 /// in both bars for that reason.
 fn title(ui: &Ui, (bar, inset): (Rect, (f32, f32)), (text, sub): (&str, bool), palette: &Palette) {
@@ -371,12 +381,10 @@ struct Painted<'a> {
 
 impl Painted<'_> {
     /// `.iconbtn` centred on `centre`: a focusable button named by the
-    /// message `name`, with a focus ring when focused, its icon drawn by
-    /// `icon` in an 18-pt box with a 1.5-pt stroke in `fg-neutral`, as egui
-    /// paints its own window close button (`egui/src/containers/window.rs`).
-    /// The strip's close button in `main_view.rs` repeats the cross; it is
-    /// private to that module. Whether the button was activated.
-    fn button(&self, ui: &Ui, centre: Pos2, name: &str, icon: fn(&Painter, Pos2, Stroke)) -> bool {
+    /// message `name`, with a focus ring when focused, and `icon` drawn in
+    /// an 18-pt box in `fg-neutral`. The button's response, from which the
+    /// bar reads whether, and for Back how, it was activated.
+    fn button(&self, ui: &Ui, centre: Pos2, name: &str, icon: Icon) -> egui::Response {
         let side = size::BUTTON_SMALL;
         let rect = Rect::from_center_size(centre, vec2(side, side));
         // It takes drags too, so a press on it never makes the bar beneath
@@ -394,66 +402,19 @@ impl Painted<'_> {
             let ring = Stroke::new(2.0, self.palette.stroke_focus_ring.color32());
             painter.rect_stroke(rect, corners, ring, StrokeKind::Inside);
         }
-        let stroke = Stroke::new(1.5, self.palette.fg_neutral.color32());
-        icon(painter, centre, stroke);
-        response.clicked()
+        icons::paint(
+            painter,
+            icon,
+            centre,
+            ICON_BOX,
+            self.palette.fg_neutral.color32(),
+        );
+        response
     }
 }
 
-/// The close cross: two diagonals, 12 pt across.
-fn cross(painter: &Painter, centre: Pos2, stroke: Stroke) {
-    let arm = 6.0;
-    for (from, to) in [
-        (vec2(-arm, -arm), vec2(arm, arm)),
-        (vec2(arm, -arm), vec2(-arm, arm)),
-    ] {
-        painter.line_segment([centre + from, centre + to], stroke);
-    }
-}
-
-/// The Settings gear, an own drawing: a ring with a hole and eight teeth,
-/// whose ends lie 8 pt from the centre, inside the 18-pt box.
-fn gear(painter: &Painter, centre: Pos2, stroke: Stroke) {
-    painter.circle_stroke(centre, 5.0, stroke);
-    painter.circle_stroke(centre, 2.0, stroke);
-    for tooth in 0..8_u8 {
-        let angle = f32::from(tooth) * std::f32::consts::TAU / 8.0;
-        let along = vec2(angle.cos(), angle.sin());
-        painter.line_segment([centre + along * 5.0, centre + along * 8.0], stroke);
-    }
-}
-
-/// The Help mark, an own drawing: a question mark in a circle of radius
-/// 7, inside the 18-pt box (a stroked circle at the gear's outer radius of
-/// 8 looks heavier than the gear). The round button with a question mark is the
-/// help button's look Apple's AppKit documents
-/// (`NSButton.BezelStyle.helpButton`), which people know opens help. The
-/// mark is a hook (an arc of radius 2.2 from its left end over the top and
-/// round to the lower right) running into a short stem, and a dot below.
-fn question(painter: &Painter, centre: Pos2, stroke: Stroke) {
-    painter.circle_stroke(centre, 7.0, stroke);
-    let hook_centre = centre + vec2(0.0, -1.75);
-    let (from, to) = (std::f32::consts::PI, 2.25 * std::f32::consts::PI);
-    let mut path: Vec<Pos2> = (0..=8_u8)
-        .map(|step| {
-            let angle = from + (to - from) * f32::from(step) / 8.0;
-            hook_centre + 2.2 * vec2(angle.cos(), angle.sin())
-        })
-        .collect();
-    path.push(centre + vec2(0.0, 1.3));
-    painter.line(path, stroke);
-    painter.circle_filled(centre + vec2(0.0, 3.7), 0.9, stroke.color);
-}
-
-/// The back arrow, an own drawing: a 14-pt shaft pointing to the leading
-/// edge with a 6-pt head.
-fn back_arrow(painter: &Painter, centre: Pos2, stroke: Stroke) {
-    let tip = centre + vec2(-7.0, 0.0);
-    painter.line_segment([tip, centre + vec2(7.0, 0.0)], stroke);
-    for side in [-6.0, 6.0] {
-        painter.line_segment([tip, tip + vec2(6.0, side)], stroke);
-    }
-}
+/// The side of the box an icon is drawn in, inside its button.
+const ICON_BOX: f32 = 18.0;
 
 /// The invisible resize zones along the top and bottom edge of `ui`'s
 /// rect, on Windows and Linux only (macOS keeps the system's frame, which
@@ -754,6 +715,44 @@ mod tests {
         }
     }
 
+    /// Each bar button paints its Lucide icon in an 18-pt box on the
+    /// button's centre, in `fg-neutral`, which is opaque in both themes
+    /// (the round ends lie over the line and would darken a translucent
+    /// one).
+    #[test]
+    fn the_bar_buttons_paint_their_icons_in_fg_neutral_in_both_themes() {
+        use crate::window::icons::{self, Icon};
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let colour = tokens::palette(theme).fg_neutral.color32();
+            assert_eq!(colour.a(), 255, "{theme:?}");
+            for system in SYSTEMS {
+                let strings = english(system);
+                let ctx = themed();
+                ctx.set_theme(theme);
+                let (main, _) = bar(&ctx, Vec::new(), system, &strings);
+                let title = "Settings";
+                let (sub, _) = sub_bar(&ctx, Vec::new(), system, &strings, Bar::Sub { title });
+                let mut wanted = vec![
+                    (&main, SETTINGS_ID, Icon::Settings),
+                    (&main, HELP_ID, Icon::Help),
+                    (&sub, BACK_ID, Icon::Back),
+                ];
+                if system != System::Macos {
+                    wanted.push((&main, CLOSE_ID, Icon::Close));
+                    wanted.push((&sub, CLOSE_ID, Icon::Close));
+                }
+                for (tree, id, icon) in wanted {
+                    let node = tree.named(&strings.label(id)).expect("a button");
+                    let centre = bounds(node).center();
+                    assert!(
+                        icons::is_painted(tree, icon, centre, 18.0, colour),
+                        "{theme:?} {system:?} {id}"
+                    );
+                }
+            }
+        }
+    }
+
     /// With three buttons the pseudo-locale's app name is laid out in the
     /// room the bar leaves it: not cut, and ending before Settings.
     #[test]
@@ -823,6 +822,52 @@ mod tests {
                 let (tree, _) = sub_bar(&ctx, key(Key::Tab), system, &strings, kind);
                 assert_eq!(focused(&tree), Some(strings.label(CLOSE_ID)), "{system:?}");
             }
+        }
+    }
+
+    /// Back says it was clicked by the pointer only for a primary-button
+    /// click: Enter on the focused button and an assistive technology's
+    /// click activate it without the pointer.
+    #[test]
+    fn back_by_pointer_is_true_only_for_a_pointer_click() {
+        for system in SYSTEMS {
+            let strings = english(system);
+            let ctx = themed();
+            let kind = Bar::Sub { title: "Settings" };
+            let (tree, _) = sub_bar(&ctx, Vec::new(), system, &strings, kind);
+            let name = strings.label(BACK_ID);
+            let at = tree
+                .nodes
+                .iter()
+                .position(|node| node.label() == Some(&name));
+            let at = at.unwrap_or_else(|| panic!("{system:?}: no Back"));
+            let centre = bounds(&tree.nodes[at]).center();
+            let target = tree.ids[at];
+            let moved = vec![egui::Event::PointerMoved(centre)];
+            sub_bar(&ctx, moved, system, &strings, kind);
+            sub_bar(&ctx, vec![press(centre, true)], system, &strings, kind);
+            let released = vec![press(centre, false)];
+            let (_, output) = sub_bar(&ctx, released, system, &strings, kind);
+            assert!(output.back_clicked && output.back_by_pointer, "{system:?}");
+
+            let ctx = themed();
+            sub_bar(&ctx, Vec::new(), system, &strings, kind);
+            sub_bar(&ctx, key(Key::Tab), system, &strings, kind);
+            let (_, output) = sub_bar(&ctx, key(Key::Enter), system, &strings, kind);
+            assert!(output.back_clicked && !output.back_by_pointer, "{system:?}");
+
+            let ctx = themed();
+            sub_bar(&ctx, Vec::new(), system, &strings, kind);
+            let assisted = vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: target,
+                    data: None,
+                },
+            )];
+            let (_, output) = sub_bar(&ctx, assisted, system, &strings, kind);
+            assert!(output.back_clicked && !output.back_by_pointer, "{system:?}");
         }
     }
 

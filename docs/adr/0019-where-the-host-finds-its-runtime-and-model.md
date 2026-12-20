@@ -212,6 +212,16 @@ no tag between them and on the self-check are the coordinator's own,
 written when the model was added (the text first accepted said "from the
 slice that adds it", which is not what the macOS bundle scripts do).
 
+## Amendment, 2026-12-14: the second background model (ADR-0028)
+
+The multiclass selfie segmenter that ADR-0028's amendment of 2026-12-14 adds lies beside the other models, at `models/selfie_multiclass/`, and is refused before use when its hash differs from the one compiled in from `models/MANIFEST.toml`. It is optional in a way the landscape file is not: where it is missing, or refused, or the provider cannot run it, the landscape model runs and nothing is reported to the user; the window's refusal of 흐림 and 이미지 stays tied to the landscape file alone. The Windows packaging and the release archives carry the file from the change that adds it, since they carry every model of the manifest; the macOS bundle carries it from the change that names it in the bundle's list. No release tag is cut between the change that adds the model's files and that one: a macOS build from in between would pass the bundle's check without the model and run the landscape model unnoticed. Only the macOS installation layout offers the file to the pipeline until a provider is wired on another system: elsewhere the file is carried and not read. Where the layout offers the file and the file is there, the self-check checks it as it checks the landscape file (its hash and that it loads): a file that is found and refused fails the self-check, although at run time the same fault only leaves the landscape model running.
+
+Accepted with ADR-0028's amendment of 2026-12-14 (maintainer, 2026-12-14; "응 좋아 이렇게 하면 됨").
+
+## A2. `docs/adr/0001-license-gpl3.md`: a note line after each of the two sentences quoted above
+
+"(Note, 2026-12-14: this does not hold for RVM's released weights, whose training data's agreement limits models trained on it to non-commercial use; ADR-0028, amendment of 2026-12-14. GPL-3.0 weights without such a limit can still be bundled.)"
+
 ## More Information
 
 Relates to ADR-0003, ADR-0007, ADR-0009, ADR-0018 (proposed). Sources:
@@ -253,3 +263,124 @@ The value names a file on a fixed local disk by drive letter; the filter
 refuses anything else. The names are provisional until
 the installer's design, which may instead have the filter find the host
 beside its own module.
+
+## Amendment, 2026-12-16: the camera extension carries a version of its own
+
+Entered by the coordinator as this ADR's owner; self-approved under the
+maintainer's delegation of 2026-12-02 where it is the coordinator's own,
+and on the maintainer's word where one is quoted; wording to be reviewed
+by the maintainer.
+
+The maintainer's word: "응" (2026-12-16), to the proposal that the camera
+extension gets a version of its own, raised only when its contents
+change, the measurement first (ADR-0012's amendment of this day holds
+the measurement).
+
+**The decision.** The camera extension carries a version of its own,
+kept in `platform/macos/CameraExtension/VERSION`, not the app's; its
+first value is `1.0.0`, which differs from every copy installed before
+it. In a release bundle both of the extension's version strings are that
+version; the host's are the workspace version. A development build's
+extension takes the build number as its CFBundleVersion and the
+extension's version as its short string, so every development build is
+replaced by the next. The extension's version is raised when anything
+built into the extension changes and may be raised at any time; it is
+never lowered or reused.
+
+**Why.** When the version strings of the bundle's extension differ from
+the installed copy's, the system asks Garim and Garim answers "replace"
+(ADR-0012). From v0.0.1 to v0.0.4 they differed at every release,
+although the extension's sources did not change (one comment in its
+build file aside). Each replacement ends the running extension's process
+(a reader across a replacement, measured on the development Mac on
+2026-12-11 and recorded in ADR-0029: grey within 0.19 s, disconnected 14 ms after the request
+completed), makes Garim restart itself once, and exposes the user to a
+fault of macOS in which a replaced camera extension is not started
+(ADR-0012's amendment of this day).
+
+**What holds it.** A test fails when anything built into the extension
+changes without the version raised: a digest, recorded in the same file,
+over the sources the build compiles into the extension, its Info.plist
+template, its entitlements, the text written into it and the scripts
+that write it, the marked part of the build file and the deployment
+target's value; the test compares with the base commit, so that the
+digest cannot simply be refreshed, and the release script checks the
+digest again before any build. STATED LIMIT: the digest does not see the
+toolchain, the signing or the system's frameworks, so a change that
+comes only from rebuilding (a newer compiler, a renewed signature)
+never reaches a Mac that keeps its installed copy, unless the version
+is raised for it by hand.
+[Added 2026-12-17.] The digest does not see the provisioning profile
+embedded at signing either, and a kept copy keeps its profile: so the
+file records, beside the version and the digest, the day on which that
+profile ends (`profile-expires`), the release script's building forms
+refuse a release whose recorded day is less than five years away, and
+the signing forms refuse a profile that ends before the recorded day
+(`docs/release.md`, "Before a tag"). Limits of that: the day is held to
+its shape only; an earlier day than the profile's real end is accepted;
+what a Mac does with an installed extension whose profile has ended was
+not measured.
+
+**A newer host with an older extension.** This is new: until now the
+two always came from one build. What the two must agree on is pinned by
+seven tests that read the host's Rust against the extension's Swift: the
+device's identifier; the reader-count property with its scope and
+element; the frame's size and pixel format; the pixel buffers'
+attributes; the sink's direction; the clock of the presentation time;
+the cadence against the extension's placeholder time-out. A change to
+any of them is a change of the extension and raises its version. A
+protocol number exchanged between host and extension was considered and
+not taken: the extension's half of every item lives in its sources and
+the seven tests tie the host's half to it, so the extension's version,
+guarded by those tests, says what a protocol number would.
+
+**The profile an installed copy carries.** An installed copy now
+outlives the release that brought it, with the provisioning profile it
+was signed with. The file records the expiry of the profile the current
+version was released with. Two checks: a release is refused when that
+date is nearer than five years (then the version is raised with a newer
+profile); and the signing step refuses when the recorded date is later
+than the expiry of the profile it is signing with (after a renewal the
+recorded date is the older profile's until the version is raised). The
+five years are Garim's own number: none of the sources named in this
+amendment states a margin, and no search beyond them was made.
+A renewed certificate by itself raises nothing. Basis, and its limit:
+Apple's Developer ID page says, for apps, that an app signed while the
+certificate was valid keeps running after the certificate expires, and
+that an app whose Developer ID provisioning profile expires no longer
+launches; that the same holds for a system extension is inferred, not
+stated.
+
+**Considered, with the precedent.**
+
+- *The extension's version follows the app's (as until now).* OBS's
+  code always answers "replace" and compares no versions; its issue
+  10381 is the fault this amendment makes rare. Not taken.
+- *The extension has its own version (taken).* VTubeLeaf
+  (`moonrailgun/vtubeleaf`, commit 2e42e872, "fix(camera): preserve
+  extension versions and guide recovery") pins the extension's
+  Info.plist at its own version, no longer copies the app's ("app-only
+  releases must not replace a working CMIO service") and has a test for
+  it. The idea is taken; no code.
+- *The host deactivates and activates the extension by itself when it is
+  not started.* Not possible without an authorisation prompt (ADR-0012's
+  amendment of this day).
+- *A button with which the user reinstalls the extension.* VCam has one
+  ("Reinstall"); it treats the fault after it happened and needs the
+  same prompt. Not taken for 0.1.0; the last set-up screen's steps and
+  the help page cover the cure.
+
+**Owed as rehearsal rows before 0.1.0.** The first release of this form
+over an installed 0.0.x (one replacement, to `1.0.0`); an update that
+leaves the extension's version alone, with a restart of the Mac after
+it; an update that raises it; a second Mac; a Mac or a guest with System
+Integrity Protection fully on; whether Apple's notary service remarks on
+a bundle whose extension's version differs from the app's (not known;
+the first rehearsal of this form shows it). On the row with System
+Integrity Protection fully on: both Macs measured so far have the same
+custom state, no macOS guest exists in this project, and the maintainer,
+asked on 2026-12-16, offered no such Mac; the row stays owed, and a
+release without it would depart from the design and say so as a limit,
+which is the maintainer's to accept at that release. Stated as limits,
+not rows: macOS 12.3 to 15 (no such machine is used here).
+

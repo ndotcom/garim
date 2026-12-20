@@ -3,7 +3,7 @@
 # `window::setup_view::SETUP_IDS`.
 
 setup-access-title = 카메라 사용을 허용해 주세요
-setup-access-body = 허용하면 화면 속 얼굴에 마스크를 씌워 드려요.
+setup-access-body = 허용하면 영상 속 얼굴에 마스크를 씌워 드려요.
 setup-access-button = 시작하기
 
 # The step label and the progress bar's accessible name.
@@ -40,7 +40,19 @@ setup-switch-on-body-14 = 시스템 설정의 개인정보 보호 및 보안 > �
 setup-restart-garim-title = 가림을 다시 시작해 주세요
 setup-restart-garim-body = Garim Camera는 켜졌어요. 가림을 다시 시작하면 돼요.
 setup-restart = 다시 시작
-setup-still-missing-body = 다시 시작했지만 Garim Camera를 아직 찾지 못했어요. 가림을 종료한 뒤 다시 열어 주세요.
+# A restarted Garim still does not list Garim Camera: first the switch in
+# System Settings, then (once it was seen off) quit and open again; on
+# macOS 14 only the second, under the first headline.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-still-missing-title = Garim Camera를 아직 찾지 못했어요
+# draft (FR-3): not yet confirmed by the maintainer
+setup-still-missing-body = 가림을 다시 시작했어요. 시스템 설정에서 Garim Camera를 껐다가 다시 켜 주세요.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-reopen-title = 가림을 종료한 뒤 다시 열어 주세요
+# draft (FR-3): not yet confirmed by the maintainer
+setup-reopen-body = 그래도 Garim Camera를 찾지 못하면 Mac을 다시 시작해 주세요.
+# draft (FR-3): not yet confirmed by the maintainer
+setup-reopen-body-14 = 가림을 종료한 뒤 다시 열어 주세요. 그래도 찾지 못하면 Mac을 다시 시작해 주세요.
 setup-restart-failed-body = 가림을 다시 시작하지 못했어요. 가림을 종료한 뒤 다시 열어 주세요.
 # draft (FR-3): not yet confirmed by the maintainer
 setup-quit = 가림 종료

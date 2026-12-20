@@ -16,10 +16,10 @@ use criterion::measurement::WallTime;
 use criterion::{BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use garim_core::test_support::{FakeCover, fixed_generation};
 use garim_core::{
-    CaptureTime, CoverMargin, CoverPlan, CoverPolicy, FaceLandmarks, FaceLostSetting, FacePose,
-    FaceTrack, FrameBuffer, FrameSize, FrameStamp, LandmarkPoint, LandmarkTarget, MaskReadiness,
-    Observation, OutputLoan, PersonSignal, PixelFormat, PixelRect, PolicyConfig, PolicyInput,
-    PolicyOutput, TrackId, compose,
+    CaptureTime, CoverMargin, CoverPlan, CoverPolicy, Covering, FaceLandmarks, FaceLostSetting,
+    FacePose, FaceTrack, FrameBuffer, FrameSize, FrameStamp, LandmarkPoint, LandmarkTarget,
+    MaskReadiness, Observation, OutputLoan, PersonSignal, PixelFormat, PixelRect, PolicyConfig,
+    PolicyInput, PolicyOutput, TrackId, compose,
 };
 
 fn at(millis: u64) -> CaptureTime {
@@ -68,6 +68,7 @@ fn input<'a>(stamp: FrameStamp, tracks: &'a [FaceTrack]) -> PolicyInput<'a> {
         person: PersonSignal::Unknown,
         face_lost: FaceLostSetting::StrongBlur,
         margin: CoverMargin::Generous,
+        covering: Covering::On,
     }
 }
 

@@ -644,51 +644,700 @@ const COMPARING: [&str; 18] = [
 /// Whether a source file, by its path relative to `crates/`, is treated as
 /// test code: a `tests` module file or directory, or a `test_*` module
 /// (`test_support`, `test_log`).
-// ponytail: by file name, not by the `#[cfg(test)] mod x;` that declares
-// it. A test-only module named otherwise is checked as product code (it can
-// only add findings). A product file named `tests*` or `test_*` WOULD be
-// skipped: today the only such file outside `#[cfg(test)]` is
-// `garim-core/src/test_support.rs`, built only with the `test-support`
-// feature, which no normal dependency enables (checked above).
+// By file name, not by the `#[cfg(test)] mod x;` that declares it; the name
+// rule is proven by `every_file_skipped_as_test_code_is_declared_test_only`,
+// which fails for a file so named whose declaration is not test-only. A
+// test-only module named otherwise is checked as product code (it can only
+// add findings). `garim-core/src/test_support.rs` is also built with the
+// `test-support` feature, which no normal dependency enables (checked
+// above).
 fn is_test_module_file(path: &str) -> bool {
     path.split('/')
         .map(|part| part.strip_suffix(".rs").unwrap_or(part))
         .any(|part| part == "tests" || part.starts_with("test_"))
 }
 
-/// `text`'s lines that are product code: comment lines dropped, and every
-/// item under a `#[cfg(test)]` attribute (a module, a function, a `mod x;`
-/// line) skipped by brace matching. Line endings are normalised, so a
-/// checkout with CRLF reads as one with LF.
+/// `text`'s lines that are product code: comments removed (a comment after
+/// code on a line is not part of the line; a block comment joins the code on
+/// its two sides), every item marked exactly `#[cfg(test)]` that the scan can
+/// measure removed (a module, function, impl, trait, struct, enum, to
+/// its block or `;`; a use, const, static or type to its `;`), and anything
+/// else so marked KEPT with only the attribute dropped. Text inside string
+/// and character literals is kept as it stands. Lines are trimmed; empty
+/// lines are dropped; CRLF reads as LF.
 fn product_lines(text: &str) -> Vec<String> {
-    let text = text.replace("\r\n", "\n");
-    let mut kept = Vec::new();
-    let (mut skipping, mut depth, mut opened) = (false, 0_i64, false);
-    for line in text.lines() {
-        let code = line.trim();
-        if code.starts_with("//") {
-            continue;
-        }
-        if !skipping {
-            if code == "#[cfg(test)]" {
-                (skipping, depth, opened) = (true, 0, false);
-            } else {
-                kept.push(code.to_owned());
-            }
-            continue;
-        }
-        if code.starts_with("#[") && !opened {
-            continue;
-        }
-        let opens = i64::try_from(code.matches('{').count()).unwrap_or(i64::MAX);
-        let closes = i64::try_from(code.matches('}').count()).unwrap_or(i64::MAX);
-        depth += opens - closes;
-        opened |= opens > 0;
-        if (opened && depth <= 0) || (!opened && code.ends_with(';')) {
-            skipping = false;
+    let kept = scan::without_test_items(&scan::lex(text));
+    kept.iter()
+        .map(|&(c, _)| c)
+        .collect::<String>()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+// The scan lives in `scan/mod.rs`, a file of its own so that another crate's
+// tests can include it too.
+mod scan;
+/// The app scanner's own planted source (`crates/garim-app/src/main.rs`,
+/// `SYNTHETIC`): a marked test module in the middle, with braces in its
+/// literals and comments.
+const SCAN_SYNTHETIC: &str = concat!(
+    "fn a() { tracing::info!(n = 1, \"a\"); }\n",
+    "#[cfg(test)]\n",
+    "#[path = \"x.rs\"]\n",
+    "mod tests {\n",
+    "    const S: &str = \"}\"; const R: &str = r#\"}\"#; const C: char = '}';\n",
+    "    // } a comment\n",
+    "    fn t() { tracing::info!(%hidden); }\n",
+    "}\n",
+    "fn b() { warn!(%seen, \"see https://example.org/)\"); }\n",
+);
+
+#[test]
+fn a_test_module_in_the_middle_hides_only_itself() {
+    let lines = product_lines(SCAN_SYNTHETIC);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[1].starts_with("fn b() { warn!(%seen,"), "{lines:?}");
+    assert!(
+        !lines.iter().any(|line| line.contains("hidden")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_brace_inside_a_literal_does_not_end_a_block() {
+    let lines = product_lines(SCAN_SYNTHETIC);
+    // The `)` inside the message's address does not end anything either.
+    assert_eq!(
+        lines[1], "fn b() { warn!(%seen, \"see https://example.org/)\"); }",
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_crlf_source_reads_as_its_lf_form() {
+    let crlf = SCAN_SYNTHETIC.replace('\n', "\r\n");
+    assert_eq!(product_lines(&crlf), product_lines(SCAN_SYNTHETIC));
+    assert_eq!(product_lines(SCAN_SYNTHETIC).len(), 2);
+}
+
+#[test]
+fn a_marked_module_declaration_is_removed_to_its_semicolon() {
+    let source = "#[cfg(test)]\nmod x;\nfn a() { tracing::info!(after); }";
+    assert_eq!(product_lines(source), ["fn a() { tracing::info!(after); }"]);
+}
+
+#[test]
+fn a_marked_const_fn_and_impl_are_removed_whole() {
+    let source = concat!(
+        "#[cfg(test)]\npub(crate) const fn f() -> u8 { tracing::info!(one); 1 }\n",
+        "#[cfg(test)]\nimpl X { fn g() { tracing::info!(two); } }\n",
+        "fn b() { tracing::info!(kept); }",
+    );
+    assert_eq!(product_lines(source), ["fn b() { tracing::info!(kept); }"]);
+}
+
+/// Where the app's scanner panics on an item it cannot measure, this one
+/// keeps it with only the attribute dropped. A `struct`, the app's example,
+/// is measured here; a `union` is not.
+#[test]
+fn an_unknown_marked_item_is_kept() {
+    let source = "#[cfg(test)]\nunion S;\nfn a() { tracing::info!(n); }";
+    assert_eq!(
+        product_lines(source),
+        ["union S;", "fn a() { tracing::info!(n); }"]
+    );
+}
+
+/// A prefixed raw string read as a plain one would end at its inner quote
+/// and open a string that runs to the end, hiding the marker after it.
+#[test]
+fn c_and_byte_raw_strings_are_literals() {
+    for prefix in ["cr", "br", "r"] {
+        let source = format!(
+            "fn f() {{ let _ = {prefix}#\"a\"b\"#; }}\n#[cfg(test)]\nfn t() {{ SECRET_TEST_LINE }}\nfn g() {{}}\n"
+        );
+        let first = format!("fn f() {{ let _ = {prefix}#\"a\"b\"#; }}");
+        assert_eq!(
+            product_lines(&source),
+            [first.as_str(), "fn g() {}"],
+            "{prefix}"
+        );
+    }
+}
+
+/// Each of these, read wrongly, would hide the marker after it.
+#[test]
+fn literals_lifetimes_and_nested_comments_leave_the_marker_found() {
+    let source = concat!(
+        "fn f<'a>(s: &'a str) -> char {\n",
+        "    let _ = r#\"a\"b(\"#; let _ = cr#\"a\"(\"#; let _ = c\"(\";\n",
+        "    /* outer /* inner ( */ still ( */\n",
+        "    '\"'\n",
+        "}\n",
+        "#[cfg(test)]\nfn t() { SECRET_TEST_LINE }\n",
+        "fn g() { tracing::info!(n = 1); }\n",
+    );
+    let lines = product_lines(source);
+    assert!(
+        !lines.iter().any(|line| line.contains(PLANTED_TEST)),
+        "{lines:?}"
+    );
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("fn g() { tracing::info!(n = 1); }")
+    );
+}
+
+/// The product line the scan's self-tests plant after a marked thing, by a
+/// word of it; it must always be read.
+const PLANTED_PRODUCT: &str = "Covering::Off";
+/// The test-only line the scan's self-tests plant inside a marked thing.
+const PLANTED_TEST: &str = "SECRET_TEST_LINE";
+
+/// For `text` read as LF and as CRLF: a message for each form whose product
+/// lines miss a needle of `read` or hold a needle of `absent`.
+fn scan_case_failures(text: &str, read: &[&str], absent: &[&str]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for form in [text.to_owned(), text.replace('\n', "\r\n")] {
+        let lines = product_lines(&form);
+        let has = |needle: &&str| lines.iter().any(|line| line.contains(needle));
+        if !read.iter().all(has) || absent.iter().any(has) {
+            failures.push(format!("{form:?} gave {lines:?}"));
         }
     }
-    kept
+    failures
+}
+
+#[test]
+fn a_marked_struct_field_hides_nothing_after_it() {
+    let text =
+        "struct S {\n    #[cfg(test)]\n    SECRET_TEST_LINE: u8,\n}\nfn p() { Covering::Off }\n";
+    let expected = [
+        "struct S {",
+        "SECRET_TEST_LINE: u8,",
+        "}",
+        "fn p() { Covering::Off }",
+    ];
+    assert_eq!(product_lines(text), expected);
+    assert_eq!(product_lines(&text.replace('\n', "\r\n")), expected);
+}
+
+/// Marked things that are not items the scan measures: each keeps its own
+/// lines (only the attribute goes) and hides nothing after it.
+const MARKED_NON_ITEMS: [&str; 16] = [
+    "fn f() -> S {\n    S {\n        #[cfg(test)]\n        a: SECRET_TEST_LINE,\n        b: 2,\n    }\n}\nfn p() { Covering::Off }\n",
+    "fn f(v: u8) -> u8 {\n    match v {\n        #[cfg(test)]\n        0 => SECRET_TEST_LINE,\n        _ => 1,\n    }\n}\nfn p() { Covering::Off }\n",
+    "fn f(v: u8) -> u8 {\n    match v {\n        #[cfg(test)]\n        0 => { SECRET_TEST_LINE }\n        _ => 1,\n    }\n}\nfn p() { Covering::Off }\n",
+    "fn f() {\n    #[cfg(test)]\n    if cond { SECRET_TEST_LINE }\n}\nfn p() { Covering::Off }\n",
+    "fn f() {\n    #[cfg(test)]\n    let a = SECRET_TEST_LINE;\n}\nfn p() { Covering::Off }\n",
+    "struct S {\n    #[cfg(test)]\n    union: SECRET_TEST_LINE,\n}\nfn p() { Covering::Off }\n",
+    "struct S {\n    #[cfg(test)]\n    pub union: SECRET_TEST_LINE,\n}\nfn p() { Covering::Off }\n",
+    "fn f() {\n    #[cfg(test)]\n    union = SECRET_TEST_LINE;\n}\nfn p() { Covering::Off }\n",
+    // The scan does not step over the literal after `extern`.
+    "#[cfg(test)]\nconst extern \"C\" fn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+    "fn f() {\n    #[cfg(test)]\n    const { SECRET_TEST_LINE }\n}\nfn p() { Covering::Off }\n",
+    // A truncated file: the marked function never closes.
+    "#[cfg(test)]\nfn f() {\n    SECRET_TEST_LINE\nfn p() { Covering::Off }\n",
+    // The depth goes negative before the `use` finds its `;`.
+    "mod m {\n    #[cfg(test)]\n    use SECRET_TEST_LINE\n}\nfn p() { Covering::Off }\n",
+    "fn g<#[cfg(test)] const N: usize>() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\nstruct Y;\n",
+    // After an index expression's `]`: not an item position.
+    "fn h() {\n    let a = v[0]\n    #[cfg(test)]\n    fn f() { SECRET_TEST_LINE }\n}\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nunion U { a: SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nunion SECRET_TEST_LINE;\nfn p() { Covering::Off }\n",
+];
+
+#[test]
+fn a_marked_thing_that_is_not_a_measured_item_is_kept() {
+    let failures: Vec<String> = MARKED_NON_ITEMS
+        .iter()
+        .flat_map(|text| scan_case_failures(text, &[PLANTED_PRODUCT, PLANTED_TEST], &[]))
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Marked parameters, arms and statements whose text runs into product
+/// code: the needle after each must be read. Each is checked as written and
+/// with an attribute standing before the marker.
+const MARKED_RUNS_INTO_PRODUCT: [(&str, &str); 10] = [
+    (
+        "macro_rules! m { ($b:block) => { #[cfg(test)] fn f() $b fn g() { Covering::Off } }; }\n",
+        PLANTED_PRODUCT,
+    ),
+    (
+        "trait T {\n    fn g<#[cfg(test)] const N: usize>(\n        x: TcpStream,\n    );\n}\n",
+        "TcpStream",
+    ),
+    (
+        "struct S<#[cfg(test)] const N: usize>(\n    TcpStream,\n);\n",
+        "TcpStream",
+    ),
+    (
+        "type A<#[cfg(test)] const N: usize> = TcpStream;\n",
+        "TcpStream",
+    ),
+    (
+        "fn h() {\n    fn g<#[cfg(test)] const N: usize>() {\n        let s: TcpStream = x;\n    }\n    ;\n}\n",
+        "TcpStream",
+    ),
+    ("fn f(#[cfg(test)] x: u8, y: TcpStream) {}\n", "TcpStream"),
+    (
+        "fn h() {\n    let c = |#[cfg(test)] x: u8, y: TcpStream| y;\n}\n",
+        "TcpStream",
+    ),
+    (
+        "fn f(union: u8) -> u8 {\n    match union {\n        #[cfg(test)] union if union > 0 => 1,\n        _ => { Covering::Off }\n    }\n}\n",
+        PLANTED_PRODUCT,
+    ),
+    (
+        "fn f(union: u8) -> u8 {\n    match union {\n        #[cfg(test)] union if <S as T>::OK => 1,\n        _ => { Covering::Off }\n    }\n}\n",
+        PLANTED_PRODUCT,
+    ),
+    (
+        "fn f() {\n    #[cfg(test)] union as <u8 as Id>::T;\n    Covering::Off;\n}\n",
+        PLANTED_PRODUCT,
+    ),
+];
+
+#[test]
+fn a_marked_parameter_arm_or_statement_hides_no_product_text() {
+    let mut failures = Vec::new();
+    for (text, needle) in MARKED_RUNS_INTO_PRODUCT {
+        let after_attribute = text.replace("#[cfg(test)]", "#[allow(unused)] #[cfg(test)]");
+        failures.extend(scan_case_failures(text, &[needle], &[]));
+        failures.extend(scan_case_failures(&after_attribute, &[needle], &[]));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Marked items the scan measures, each followed by a product line: the
+/// item is gone, the product line is read.
+const MARKED_ITEMS: [&str; 18] = [
+    "#![allow(x)]\n#[cfg(test)]\nfn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+    "#[doc = \"]\"] #[cfg(test)] fn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]#[cfg(test)]mod t { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nmod tests {\n    const A: char = '{';\n    const B: &str = \"}\";\n    const C: &str = \"{{\";\n    const D: &str = r#\"}\"#;\n    /* } */\n    // }\n    fn SECRET_TEST_LINE() {}\n}\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nstruct T {\n    a: SECRET_TEST_LINE,\n}\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nstruct SECRET_TEST_LINE;\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nstruct SECRET_TEST_LINE(u8);\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nenum E {\n    SECRET_TEST_LINE,\n}\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nmod SECRET_TEST_LINE;\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\n#[path = \"x.rs\"]\npub(crate) mod SECRET_TEST_LINE;\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nconst unsafe fn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nconst X: S = S { a: SECRET_TEST_LINE };\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nuse a::{b, SECRET_TEST_LINE};\nfn p() { Covering::Off }\n",
+    "use a::b;\n#[cfg(test)]\nfn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+    "fn a() {}\n#[cfg(test)]\nfn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+    "mod m {\n    #[cfg(test)]\n    fn f() { SECRET_TEST_LINE }\n}\nfn p() { Covering::Off }\n",
+    "fn a() {}\n#[inline]\n#[cfg(test)]\nfn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+    "#[cfg(test)]\nfn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+];
+
+#[test]
+fn a_marked_item_is_removed_to_its_end() {
+    let mut failures = Vec::new();
+    for text in MARKED_ITEMS {
+        failures.extend(scan_case_failures(
+            text,
+            &[PLANTED_PRODUCT],
+            &[PLANTED_TEST, "'{'"],
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_marker_with_nothing_measurable_after_it_is_dropped_without_a_panic() {
+    assert_eq!(product_lines("#[cfg(test)]"), Vec::<String>::new());
+    assert_eq!(product_lines("#[cfg(test)] pub("), ["pub("]);
+}
+
+#[test]
+fn only_the_exact_marker_outside_literals_and_comments_marks() {
+    let mut failures = Vec::new();
+    for text in [
+        "#[cfg(any(test, feature = \"fake\"))]\nfn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+        "const M: &str = \"#[cfg(test)]\";\nfn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+        "// #[cfg(test)]\nfn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+        "/* #[cfg(test)] */ fn f() { SECRET_TEST_LINE }\nfn p() { Covering::Off }\n",
+    ] {
+        failures.extend(scan_case_failures(
+            text,
+            &[PLANTED_PRODUCT, PLANTED_TEST],
+            &[],
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn comments_are_not_part_of_product_lines() {
+    for (text, expected) in [
+        ("let a = 1; // Covering::Off\n", vec!["let a = 1;"]),
+        ("x /* a\nb */ y\n", vec!["x   y"]),
+        ("// a comment line alone\n", vec![]),
+    ] {
+        assert_eq!(product_lines(text), expected, "{text:?}");
+        let crlf = text.replace('\n', "\r\n");
+        assert_eq!(product_lines(&crlf), expected, "{crlf:?}");
+    }
+}
+
+/// Each place in the product files of `garim-app/src` among `sources` where
+/// a `#[cfg(test)]`, or another `#[cfg(…)]` naming `test`, marks something
+/// the scan keeps as product code, as `path: line`.
+fn app_kept_marks(sources: &[(String, String)]) -> Vec<String> {
+    sources
+        .iter()
+        .filter(|(path, _)| path.starts_with("garim-app/src/") && !is_test_module_file(path))
+        .flat_map(|(path, text)| {
+            let (_, kept) = scan::without_test_items_noting(&scan::lex(text));
+            kept.into_iter().map(move |line| format!("{path}: {line}"))
+        })
+        .collect()
+}
+
+/// `files` as the rules' `(path, text)` pairs.
+fn planted_sources(files: &[(&str, &str)]) -> Vec<(String, String)> {
+    files
+        .iter()
+        .map(|&(path, text)| (path.to_owned(), text.to_owned()))
+        .collect()
+}
+
+#[test]
+fn a_marked_field_in_the_app_is_noted_and_a_marked_item_is_not() {
+    let field = "struct S {\n    #[cfg(test)]\n    x: u8,\n}\n";
+    let sources = planted_sources(&[
+        ("garim-app/src/a.rs", field),
+        ("garim-app/src/b.rs", "#[cfg(test)]\nfn f() {}\n"),
+        ("garim-app/src/tests.rs", field),
+        ("garim-core/src/c.rs", field),
+    ]);
+    assert_eq!(app_kept_marks(&sources), ["garim-app/src/a.rs: x: u8,"]);
+}
+
+#[test]
+fn a_test_cfg_of_another_spelling_on_a_kept_thing_is_noted() {
+    let sources = planted_sources(&[
+        (
+            "garim-app/src/a.rs",
+            "struct S {\n    #[cfg(all(test, x))]\n    x: u8,\n}\n",
+        ),
+        (
+            "garim-app/src/b.rs",
+            "fn f(v: u8) -> u8 {\n    match v {\n        #[cfg(any(test, feature = \"fake\"))]\n        0 => 1,\n        _ => 2,\n    }\n}\n",
+        ),
+        (
+            "garim-app/src/c.rs",
+            "#[cfg(any(test, feature = \"fake\"))]\nfn f() {}\nstruct T {\n    #[cfg(windows)]\n    y: u8,\n}\n",
+        ),
+    ]);
+    assert_eq!(
+        app_kept_marks(&sources),
+        ["garim-app/src/a.rs: x: u8,", "garim-app/src/b.rs: 0 => 1,"]
+    );
+}
+
+/// The exact-list rules read only `garim-app`: there a test-only line that
+/// the scan keeps could equal an expected line and stand in for a product
+/// line that was removed. So the app marks only items the scan measures,
+/// with `#[cfg(test)]` or any other `#[cfg(…)]` naming `test` (`all(test,
+/// …)`, `any(test, …)`, `not(test)`); a field, arm, statement or other
+/// shape so marked fails here and is taught to the scan before it lands.
+#[test]
+fn the_app_marks_no_field_arm_or_statement_as_test_only() -> Result<(), Box<dyn std::error::Error>>
+{
+    let sources = crate_sources("garim-app/src")?;
+    assert!(
+        sources
+            .iter()
+            .any(|(path, _)| path == "garim-app/src/main.rs"),
+        "the walk did not find garim-app/src/main.rs"
+    );
+    let found = app_kept_marks(&sources);
+    assert!(found.is_empty(), "{}", found.join("\n"));
+    Ok(())
+}
+
+/// The attribute lines that make a module declaration test-only.
+const TEST_ONLY_CFGS: [&str; 2] = [
+    "#[cfg(test)]",
+    "#[cfg(any(test, feature = \"test-support\"))]",
+];
+
+/// One line of a source, comments gone and trimmed, and whether it starts
+/// at brace depth 0 outside a literal (a module's own level, not a nested
+/// inline module's, nor the inside of a string).
+struct LexedLine {
+    text: String,
+    top: bool,
+}
+
+/// `text`'s lines as [`LexedLine`]s; blank lines kept, so an index is a
+/// line number. A line's start is its first character that is not
+/// whitespace.
+fn lexed_lines(text: &str) -> Vec<LexedLine> {
+    let mut lines = Vec::new();
+    let (mut depth, mut line, mut top) = (0isize, String::new(), None);
+    for (c, literal) in scan::lex(text) {
+        if c == '\n' {
+            lines.push(LexedLine {
+                text: line.trim().to_owned(),
+                top: top.take().unwrap_or(depth == 0),
+            });
+            line.clear();
+            continue;
+        }
+        if top.is_none() && !c.is_whitespace() {
+            top = Some(depth == 0 && !literal);
+        }
+        match (c, literal) {
+            ('{', false) => depth += 1,
+            ('}', false) => depth -= 1,
+            _ => {}
+        }
+        line.push(c);
+    }
+    lines.push(LexedLine {
+        text: line.trim().to_owned(),
+        top: top.unwrap_or(depth == 0),
+    });
+    lines
+}
+
+/// The module that `line` declares (`mod name;` or `mod name {`, with an
+/// optional visibility), if it declares one.
+fn declared_module(line: &str) -> Option<&str> {
+    let rest = match line.strip_prefix("pub") {
+        Some(after) if after.starts_with('(') => after.split_once(')')?.1,
+        Some(after) if after.starts_with(char::is_whitespace) => after,
+        Some(_) => return None,
+        None => line,
+    };
+    let rest = rest.trim_start().strip_prefix("mod ")?.trim_start();
+    let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_'))?;
+    let (name, after) = rest.split_at(end);
+    let after = after.trim_start();
+    (after == ";" || after.starts_with('{')).then_some(name)
+}
+
+/// Whether an attribute line directly above line `at` of `lines` is a
+/// whole line of [`TEST_ONLY_CFGS`]. Blank lines (a removed comment leaves
+/// one) are stepped over; the run ends at the first other line that does
+/// not start with `#[` at the module's own level.
+fn marked_test_only(lines: &[LexedLine], at: usize) -> bool {
+    lines[..at]
+        .iter()
+        .rev()
+        .filter(|line| !line.text.is_empty())
+        .take_while(|line| line.top && line.text.starts_with("#["))
+        .any(|line| TEST_ONLY_CFGS.contains(&line.text.as_str()))
+}
+
+/// For each declaration of the module `name` at `text`'s own level (brace
+/// depth 0, outside literals), whether it is marked test-only.
+fn top_level_declarations(text: &str, name: &str) -> Vec<bool> {
+    let lines = lexed_lines(text);
+    (0..lines.len())
+        .filter(|&i| lines[i].top && declared_module(&lines[i].text) == Some(name))
+        .map(|i| marked_test_only(&lines, i))
+        .collect()
+}
+
+/// `target`, the value of a `#[path]` attribute in the file `file`, as a
+/// path relative to `crates/`: relative to the directory holding `file`.
+fn path_attribute_target(file: &str, target: &str) -> String {
+    let mut parts: Vec<&str> = file.split('/').collect();
+    parts.pop();
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+/// For a `#[path]` attribute in `path`'s crate naming `path`: whether the
+/// `mod` line it stands over is marked test-only. `None` when none names it.
+fn declared_through_path(sources: &[(String, String)], path: &str) -> Option<bool> {
+    let krate = path.split('/').next()?;
+    sources
+        .iter()
+        .filter(|(file, _)| file.split('/').next() == Some(krate))
+        .find_map(|(file, text)| {
+            let lines = lexed_lines(text);
+            let at = lines.iter().position(|line| {
+                line.top
+                    && line
+                        .text
+                        .strip_prefix("#[path = \"")
+                        .and_then(|rest| rest.strip_suffix("\"]"))
+                        .is_some_and(|target| path_attribute_target(file, target) == path)
+            })?;
+            let mod_line = (at + 1..lines.len())
+                .find(|&i| !lines[i].text.is_empty() && !lines[i].text.starts_with("#["))?;
+            let declares = lines[mod_line].top && declared_module(&lines[mod_line].text).is_some();
+            Some(declares && marked_test_only(&lines, mod_line))
+        })
+}
+
+/// Why the file at `path` (relative to `crates/`), which the name rule
+/// skips as test code, is not declared test-only in `sources`; `None` when
+/// it is. The first component of its path below `src` that has a test
+/// module's name is the module looked for, in its parent's module files
+/// (both roots, `lib.rs` and `main.rs`, at `src`), and only when none
+/// declares it, through a `#[path]` attribute. Every declaration of it at
+/// a parent's own level must be marked, in every parent that has one: a
+/// marked one beside an unmarked one would leave the file product code.
+fn undeclared_test_module(sources: &[(String, String)], path: &str) -> Option<String> {
+    let parts: Vec<&str> = path.split('/').collect();
+    let stem = |part: &str| part.strip_suffix(".rs").unwrap_or(part).to_owned();
+    let Some(k) = (2..parts.len()).find(|&k| is_test_module_file(&stem(parts[k]))) else {
+        return Some(format!("{path}: no part of it is a test module's name"));
+    };
+    let (name, parent) = (stem(parts[k]), parts[..k].join("/"));
+    let parents = if k == 2 {
+        [format!("{parent}/lib.rs"), format!("{parent}/main.rs")]
+    } else {
+        [format!("{parent}.rs"), format!("{parent}/mod.rs")]
+    };
+    let marks: Vec<bool> = sources
+        .iter()
+        .filter(|(file, _)| parents.contains(file))
+        .flat_map(|(_, text)| top_level_declarations(text, &name))
+        .collect();
+    let declared = if marks.is_empty() {
+        declared_through_path(sources, path)
+    } else {
+        Some(marks.iter().all(|&marked| marked))
+    };
+    match declared {
+        Some(true) => None,
+        Some(false) => Some(format!(
+            "{path}: its `mod` line has no `#[cfg(test)]` (or `{}`) on a line of its own \
+             directly above it; write the attribute on its own line",
+            TEST_ONLY_CFGS[1]
+        )),
+        None => Some(format!("{path}: no `mod` line declares it")),
+    }
+}
+
+#[test]
+fn a_test_module_file_must_be_declared_under_a_test_only_cfg() {
+    let file = ("c/src/test_pattern.rs", "fn a() {}\n");
+    let check = |lib: &str| {
+        undeclared_test_module(
+            &planted_sources(&[("c/src/lib.rs", lib), file]),
+            "c/src/test_pattern.rs",
+        )
+    };
+    assert!(check("mod test_pattern;\n").is_some());
+    assert!(check("#[cfg(any(test, feature = \"fake\"))]\nmod test_pattern;\n").is_some());
+    assert!(check("#[cfg(test)] mod test_pattern;\n").is_some());
+    assert!(check("\n").is_some());
+    assert_eq!(check("#[cfg(test)]\nmod test_pattern;\n"), None);
+    assert_eq!(
+        check("#[cfg(windows)]\n#[cfg(test)]\nmod test_pattern;\n"),
+        None
+    );
+    assert_eq!(check("#[cfg(test)]\n// why\n\nmod test_pattern;\n"), None);
+    let through_path = planted_sources(&[
+        (
+            "c/src/lib.rs",
+            "#[cfg(test)]\n#[path = \"helpers/test_pattern.rs\"]\nmod pattern;\n",
+        ),
+        ("c/src/helpers/test_pattern.rs", "fn a() {}\n"),
+    ]);
+    assert_eq!(
+        undeclared_test_module(&through_path, "c/src/helpers/test_pattern.rs"),
+        None
+    );
+    let restricted = planted_sources(&[
+        (
+            "c/src/macos.rs",
+            "#[cfg(test)]\npub(in crate::macos) mod tests;\n",
+        ),
+        ("c/src/macos/tests.rs", "fn a() {}\n"),
+    ]);
+    assert_eq!(
+        undeclared_test_module(&restricted, "c/src/macos/tests.rs"),
+        None
+    );
+}
+
+#[test]
+fn only_a_declaration_at_depth_zero_outside_literals_counts_and_each_must_be_marked() {
+    let file = ("c/src/tests.rs", "fn a() {}\n");
+    let check = |root: &str, text: &str| {
+        undeclared_test_module(&planted_sources(&[(root, text), file]), "c/src/tests.rs")
+    };
+    let nested = "mod inner {\n    #[cfg(test)]\n    mod tests {}\n}\nmod tests;\n";
+    assert!(check("c/src/lib.rs", nested).is_some());
+    let literal = "const S: &str = r#\"\n#[cfg(test)]\nmod tests;\n\"#;\nmod tests;\n";
+    assert!(check("c/src/lib.rs", literal).is_some());
+    let twice = "#[cfg(test)]\nmod tests;\n#[cfg(unix)]\nmod tests;\n";
+    assert!(check("c/src/lib.rs", twice).is_some());
+    let roots = planted_sources(&[
+        ("c/src/lib.rs", "#[cfg(test)]\nmod tests;\n"),
+        ("c/src/main.rs", "mod tests;\n"),
+        file,
+    ]);
+    assert!(undeclared_test_module(&roots, "c/src/tests.rs").is_some());
+}
+
+#[test]
+fn a_directory_component_and_a_main_root_are_looked_up() {
+    let hold = ("c/src/policy/tests/hold.rs", "fn a() {}\n");
+    for parent in ["c/src/policy.rs", "c/src/policy/mod.rs"] {
+        let sources = planted_sources(&[(parent, "#[cfg(test)]\nmod tests;\n"), hold]);
+        assert_eq!(
+            undeclared_test_module(&sources, "c/src/policy/tests/hold.rs"),
+            None,
+            "{parent}"
+        );
+        let sources = planted_sources(&[(parent, "mod tests;\n"), hold]);
+        assert!(undeclared_test_module(&sources, "c/src/policy/tests/hold.rs").is_some());
+    }
+    let main = planted_sources(&[
+        ("c/src/main.rs", "#[cfg(test)]\nmod test_log;\n"),
+        ("c/src/test_log.rs", "fn a() {}\n"),
+    ]);
+    assert_eq!(undeclared_test_module(&main, "c/src/test_log.rs"), None);
+}
+
+#[test]
+fn every_file_skipped_as_test_code_is_declared_test_only() -> Result<(), Box<dyn std::error::Error>>
+{
+    let sources = crate_sources("")?;
+    let checked: Vec<&str> = sources
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .filter(|path| path.split('/').nth(1) == Some("src") && is_test_module_file(path))
+        .collect();
+    for expected in [
+        "garim-app/src/window/test_support.rs",
+        "garim-core/src/policy/tests/hold.rs",
+        "garim-core/src/test_support.rs",
+    ] {
+        assert!(
+            checked.contains(&expected),
+            "the walk did not find {expected}"
+        );
+    }
+    let problems: Vec<String> = checked
+        .iter()
+        .filter_map(|path| undeclared_test_module(&sources, path))
+        .collect();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    Ok(())
 }
 
 /// The lines of `text`, a product source at `path` (relative to
@@ -1368,6 +2017,189 @@ fn the_image_job_skips_no_step() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The image step's script: form B of `release.sh` (the unsigned image and
+/// the bundle's archive for the signing job), after unsetting the one
+/// variable this workflow sets that form B's `check_rust_environment`
+/// refuses (the top-level `CARGO_INCREMENTAL`; `CARGO_TERM_COLOR` is
+/// allowed, and the job sets none of its own). An `env:` entry cannot
+/// unset a variable.
+const IMAGE_SCRIPT: [&str; 3] = [
+    "unset CARGO_INCREMENTAL",
+    r#"mkdir "$RUNNER_TEMP/dmg""#,
+    r#"platform/macos/scripts/release.sh --unsigned --for-signing --third-party-licences "$RUNNER_TEMP/THIRD_PARTY_LICENSES.html" --out "$RUNNER_TEMP/dmg""#,
+];
+
+/// The step right after it, `id: bundle`: the one archive form B left, its
+/// SHA-256 as the step's output `sha256` (which the job hands on as
+/// [`BUNDLE_OUTPUT`]; another job cannot write a job's output).
+const BUNDLE_HASH_SCRIPT: [&str; 10] = [
+    "set -euo pipefail",
+    "shopt -s nullglob",
+    r#"archives=("$RUNNER_TEMP"/dmg/*-unsigned-bundle*.zip)"#,
+    "if [[ ${#archives[@]} != 1 ]]; then",
+    r#"echo "::error::${#archives[@]} unsigned bundle archives in $RUNNER_TEMP/dmg, not one""#,
+    "exit 1",
+    "fi",
+    r#"sha256=$(shasum -a 256 "${archives[0]}" | cut -d ' ' -f 1)"#,
+    r#"echo "${archives[0]##*/}: sha256 $sha256""#,
+    r#"echo "sha256=$sha256" >> "$GITHUB_OUTPUT""#,
+];
+
+/// The image job's one output: the archive's SHA-256, which the hand-over
+/// and the signing job compare the downloaded archive with.
+const BUNDLE_OUTPUT: &str = "bundle_sha256: ${{ steps.bundle.outputs.sha256 }}";
+
+/// The upload of the bundle's archive: its lines after its `- uses:`
+/// line. Kept for a day (the smallest GitHub allows): the signing job
+/// takes it minutes later, and the archive is public while it is kept.
+const BUNDLE_UPLOAD: [&str; 5] = [
+    "with:",
+    "name: garim-macos-arm64-unsigned-bundle",
+    "path: ${{ runner.temp }}/dmg/*-unsigned-bundle*.zip",
+    "if-no-files-found: error",
+    "retention-days: 1",
+];
+
+/// What is wrong with how the image job (named `job_name`) hands the
+/// bundle to the signing job: its `outputs:` not exactly
+/// [`BUNDLE_OUTPUT`]; the step `the unsigned disk image` not
+/// [`IMAGE_SCRIPT`]; the step right after it not `id: bundle` with
+/// [`BUNDLE_HASH_SCRIPT`]; or not exactly one upload of the archive (by
+/// its artifact's name or its path), whose lines are [`BUNDLE_UPLOAD`].
+fn image_hand_over_problems(workflow: &str, job_name: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let jobs = named_jobs(&lines, job_name);
+    let [(at, job)] = jobs[..] else {
+        return vec![format!(
+            "{} jobs are named `{job_name}`, not one",
+            jobs.len()
+        )];
+    };
+    let mut problems = Vec::new();
+    let outputs = child(job, at + 2, "outputs:").map_or_else(Vec::new, step_code);
+    if outputs != ["outputs:", BUNDLE_OUTPUT] {
+        problems.push(format!(
+            "the image job's outputs are {outputs:?}, not [`{BUNDLE_OUTPUT}`]"
+        ));
+    }
+    let steps = job_steps(job, at);
+    let image = steps
+        .iter()
+        .position(|s| step_code(s)[0] == "- name: the unsigned disk image");
+    match image {
+        Some(i) if run_script(steps[i]) == IMAGE_SCRIPT => {}
+        _ => problems.push(format!(
+            "the step `the unsigned disk image` is not one with the script {IMAGE_SCRIPT:?}"
+        )),
+    }
+    let bundle = image.and_then(|i| steps.get(i + 1));
+    let hashes = bundle.is_some_and(|s| {
+        step_code(s)[0] == "- id: bundle"
+            && step_other_lines(s).is_empty()
+            && run_script(s) == BUNDLE_HASH_SCRIPT
+    });
+    if !hashes {
+        problems.push(format!(
+            "the step after the image's is not `- id: bundle` with the script {BUNDLE_HASH_SCRIPT:?}"
+        ));
+    }
+    let mut wanted = BUNDLE_UPLOAD.to_vec();
+    wanted.sort_unstable();
+    let uploads: Vec<&&[&str]> = steps
+        .iter()
+        .filter(|s| {
+            // By its name, or by what it uploads: a second copy of the
+            // archive under another name counts.
+            let with = step_with(s);
+            uses(s, "actions/upload-artifact")
+                && (with.contains(&BUNDLE_UPLOAD[1])
+                    || with
+                        .iter()
+                        .any(|w| w.starts_with("path:") && w.contains("unsigned-bundle")))
+        })
+        .collect();
+    let once = matches!(uploads[..], [upload]
+        if step_code(upload)[0].starts_with("- uses: actions/upload-artifact@")
+            && step_other_lines(upload) == wanted);
+    if !once {
+        problems.push(format!(
+            "the image job does not upload the bundle's archive exactly once as {BUNDLE_UPLOAD:?}"
+        ));
+    }
+    problems
+}
+
+/// The image job builds what the signing job signs (form B, with its
+/// refusals of stray Cargo variables and ignored files) and hands it on:
+/// the archive as an artifact for a day, its SHA-256 as the job's output.
+#[test]
+fn the_image_job_hands_over_the_bundle() -> Result<(), Box<dyn std::error::Error>> {
+    let job_name = image_job_name()?;
+    let workflow = release_text()?;
+    let problems = image_hand_over_problems(&workflow, &job_name);
+    assert!(problems.is_empty(), "release.yml: {problems:?}");
+
+    let good = workflow.replace("\r\n", "\n");
+    let line = |l: &str| format!("          {l}\n");
+    let failing = [
+        (
+            good.replace(&line("unset CARGO_INCREMENTAL"), ""),
+            "the step `the unsigned disk image` is not one",
+        ),
+        (
+            good.replace(" --for-signing", ""),
+            "the step `the unsigned disk image` is not one",
+        ),
+        (
+            good.replace(&line(BUNDLE_HASH_SCRIPT[3]), ""),
+            "the step after the image's is not `- id: bundle`",
+        ),
+        (
+            good.replace(
+                "      - id: bundle\n",
+                "      - id: bundle\n        if: false\n",
+            ),
+            "the step after the image's is not `- id: bundle`",
+        ),
+        (
+            good.replace(
+                BUNDLE_OUTPUT,
+                "bundle_sha256: ${{ steps.other.outputs.sha256 }}",
+            ),
+            "the image job's outputs are",
+        ),
+        (
+            // The bundle's upload is the file's first `retention-days`.
+            good.replacen("          retention-days: 1\n", "", 1),
+            "does not upload the bundle's archive exactly once",
+        ),
+        (
+            good.replace(
+                "name: garim-macos-arm64-unsigned-bundle",
+                "name: garim-macos-arm64-bundle",
+            ),
+            "does not upload the bundle's archive exactly once",
+        ),
+        // A second upload of the same archive under another name, kept
+        // longer.
+        (
+            good.replacen(
+                "          retention-days: 1\n",
+                "          retention-days: 1\n      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2\n        with:\n          name: kept\n          path: ${{ runner.temp }}/dmg/*-unsigned-bundle*.zip\n          if-no-files-found: error\n          retention-days: 90\n",
+                1,
+            ),
+            "does not upload the bundle's archive exactly once",
+        ),
+    ];
+    assert_cases(
+        |w| image_hand_over_problems(w, &job_name),
+        std::slice::from_ref(&good),
+        &failing,
+    );
+    Ok(())
+}
+
 /// What is wrong with where the generate lines sit: the plain one once in
 /// the job with key `build` and once in the job with key `windows-setup`,
 /// the `$RUNNER_TEMP` one once in the job named `job_name`.
@@ -1693,15 +2525,71 @@ fn permission_problems(workflow: &str, writers: &[&str]) -> Vec<String> {
     problems
 }
 
+/// The jobs of `release.yml` besides the releasing one that may write:
+/// `attach`, which attaches the signed files to the draft and holds no
+/// credential.
+const RELEASE_WRITERS: [&str; 1] = ["attach"];
+
+/// The keys of the jobs of `workflow` whose own `permissions` grant more
+/// than [`reads_only`] accepts, in order.
+fn writing_jobs(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    workflow_jobs(&lines)
+        .into_iter()
+        .filter(|(at, job)| {
+            blocks_at(&job[1..], at + 2)
+                .into_iter()
+                .filter(|b| code_of(b[0]).starts_with("permissions:"))
+                .flat_map(|b| b.iter().filter(|l| is_code(l)).map(|l| code_of(l)))
+                .any(|g| !reads_only(g))
+        })
+        .map(|(_, job)| job_key(job).to_owned())
+        .collect()
+}
+
 /// The token every job gets reads only; the job that makes the draft
-/// release is the one that may write, in this and every other workflow,
-/// and in the signing workflow the two jobs that hold no key
-/// ([`SIGN_WRITERS`]).
+/// release may write, and in `release.yml` the job that attaches the
+/// signed files ([`RELEASE_WRITERS`]); in the signing workflow the two jobs
+/// that hold no key ([`SIGN_WRITERS`]). No job that names an environment
+/// may write.
 #[test]
 fn only_the_releasing_job_may_write() -> Result<(), Box<dyn std::error::Error>> {
     let workflow = repo_lines(".github/workflows/release.yml")?.join("\n");
-    let problems = permission_problems(&workflow, &[]);
+    let problems = permission_problems(&workflow, &RELEASE_WRITERS);
     assert!(problems.is_empty(), "release.yml: {problems:?}");
+    assert_eq!(
+        writing_jobs(&workflow),
+        ["publish", "attach"],
+        "release.yml"
+    );
+    assert_eq!(
+        key_and_write_problems("release.yml", &workflow),
+        Vec::<String>::new()
+    );
+    let attach = format!(
+        "permissions:\n  contents: read\n{}  attach:\n    needs: [publish, sign]\n    {PUBLISH_IF}\n    permissions:\n      contents: write\n    steps:\n      - run: true\n",
+        release_fixture()
+    );
+    assert_cases(
+        |w| permission_problems(w, &RELEASE_WRITERS),
+        std::slice::from_ref(&attach),
+        &[(
+            attach.replace(
+                "      contents: write\n    steps:\n      - run: true\n",
+                "      contents: write\n      id-token: write\n    steps:\n      - run: true\n",
+            ),
+            "the job `attach:` may write",
+        )],
+    );
+    assert_cases(
+        |w| key_and_write_problems("release.yml", w),
+        std::slice::from_ref(&attach),
+        &[(
+            attach.replace("  attach:\n", "  attach:\n    environment: developer-id\n"),
+            "release.yml: the job `attach` names an environment and may write",
+        )],
+    );
 
     let file = |top: &str, build: &str| {
         format!(
@@ -2101,17 +2989,19 @@ fn only_the_updaters_fetch_names_the_http_client() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
-/// Where the one press of the About page's button is handled.
-const THE_PRESS: &str = "garim-app/src/window/app.rs";
+/// Where the two product lines that start an update check live: the press
+/// of the About page's button and the logic pass's scheduled ask.
+const THE_ASKS: &str = "garim-app/src/window/app.rs";
 
 /// What starts, or could start, an update check outside `updater`, read
 /// from `sources` (paths relative to `crates/`), as `path: line`: every
-/// product line naming `Trigger::Press`, every invocation of the window's
-/// seam `ask_update` (`ask_update)(` or `.ask_update(`), every
-/// `UpdateHandle::check(`, every `.check(` on a line naming `Trigger` or
-/// `updater`, and every call of the examples' seams `answering(` and
-/// `answering_newer(` outside `examples/` (their definitions aside). Test
-/// files ([`is_test_module_file`]) and `updater` itself are not read.
+/// product line naming `Trigger::Press` or `Trigger::Schedule`, every
+/// invocation of the window's seam `ask_update` (`ask_update)(` or
+/// `.ask_update(`), every `UpdateHandle::check(`, every `.check(` on a line
+/// naming `Trigger` or `updater`, and every call of the examples' seams
+/// `answering(` and `answering_newer(` outside `examples/` (their
+/// definitions aside). Test files ([`is_test_module_file`]) and `updater`
+/// itself are not read.
 fn update_check_starts(sources: &[(String, String)]) -> Vec<String> {
     let mut found = Vec::new();
     for (path, text) in sources {
@@ -2124,6 +3014,7 @@ fn update_check_starts(sources: &[(String, String)]) -> Vec<String> {
                 .iter()
                 .any(|name| line.contains(name) && !line.contains(&format!("fn {name}")));
             if line.contains("Trigger::Press")
+                || line.contains("Trigger::Schedule")
                 || line.contains("ask_update)(")
                 || line.contains(".ask_update(")
                 || line.contains("UpdateHandle::check(")
@@ -2138,27 +3029,43 @@ fn update_check_starts(sources: &[(String, String)]) -> Vec<String> {
     found
 }
 
-/// Exactly one product line outside `updater` starts an update check: in
-/// [`THE_PRESS`], the handling of a press of the About page's button, which
-/// names `Trigger::Press` and invokes the window's seam on that one line
-/// (ADR-0026). The seam's forwarder to the handle takes its trigger as an
-/// untyped parameter (`move |trigger| handle.check(trigger)`), so it names
-/// neither. A net for slips, by text: a trigger made on another line and
-/// handed to a renamed handle is not caught; the real gate is that
-/// `Trigger` has one variant, `Press`, and `may_check` is the one function
-/// every check passes.
+/// Exactly two product lines outside `updater` start an update check, both
+/// in [`THE_ASKS`], each naming its `Trigger` variant and invoking the
+/// window's seam on that one line: the press of the About page's button
+/// (`Trigger::Press`, ADR-0026) and the logic pass's ask when the schedule
+/// says a check is due (`Trigger::Schedule`, ADR-0029). Two, because a
+/// check has those two causes and no other; a third line would be a cause
+/// nobody decided. The seam's forwarder to the handle takes the trigger
+/// and the setting as untyped parameters (`move |trigger, setting_on|
+/// asker.check(trigger, setting_on)`), so it names neither a variant nor
+/// the seam. A net for slips, by text: a trigger made on another line and
+/// handed to a renamed handle is not caught. The real gate is
+/// `updater::may_check`, the one function every check passes: a press
+/// always may; a scheduled check only when this system offers the
+/// automatic check (`platform::auto_update`: macOS only), the setting
+/// 자동 업데이트 is on as it stands at the ask, and the check of Garim's own
+/// signature at start has passed (`SelfVerdict::Passed`).
 #[test]
-fn one_product_line_starts_an_update_check() -> Result<(), Box<dyn std::error::Error>> {
-    let press = "(self.updates.ask_update)(Trigger::Press);";
+fn two_product_lines_start_an_update_check() -> Result<(), Box<dyn std::error::Error>> {
+    let schedule = "if (self.updates.ask_update)(Trigger::Schedule, on) == Asked::Started {";
+    let press = "(self.updates.ask_update)(Trigger::Press, self.auto_on());";
     let planted = |path: &str, text: &str| {
         let sources = vec![
-            (THE_PRESS.to_owned(), format!("{press}\n")),
+            (THE_ASKS.to_owned(), format!("{schedule}\n{press}\n")),
             (path.to_owned(), text.to_owned()),
         ];
         update_check_starts(&sources).len()
     };
     let caught = [
         ("garim-app/src/window/about_view.rs", "x(Trigger::Press);\n"),
+        (
+            "garim-app/src/window/about_view.rs",
+            "x(Trigger::Schedule);\r\n",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "ask_update: Box::new(move |_, on| asker.check(Trigger::Schedule, on)),\n",
+        ),
         (
             "garim-app/src/window/about_view.rs",
             "(seam.ask_update)(t);\r\n",
@@ -2184,15 +3091,27 @@ fn one_product_line_starts_an_update_check() -> Result<(), Box<dyn std::error::E
             "let s = UpdateSeam::answering_newer(v, d);\n",
         ),
         ("garim-app/examples/fake_video.rs", "x(Trigger::Press);\n"),
+        (
+            "garim-app/examples/fake_video.rs",
+            "x(Trigger::Schedule);\n",
+        ),
     ];
     for (path, text) in caught {
-        assert_eq!(planted(path, text), 2, "not caught: {path}: {text}");
+        assert_eq!(planted(path, text), 3, "not caught: {path}: {text}");
     }
     let skipped = [
         ("garim-app/src/window/app/tests.rs", "x(Trigger::Press);\n"),
         (
+            "garim-app/src/window/app/tests.rs",
+            "x(Trigger::Schedule);\n",
+        ),
+        (
             "garim-app/src/updater/mod.rs",
             "handle.check(Trigger::Press);\n",
+        ),
+        (
+            "garim-app/src/updater/mod.rs",
+            "Trigger::Schedule => automatic.offered,\n",
         ),
         (
             "garim-app/examples/fake_video.rs",
@@ -2212,14 +3131,18 @@ fn one_product_line_starts_an_update_check() -> Result<(), Box<dyn std::error::E
         ),
         (
             "garim-app/src/window/app.rs",
-            "ask: Box::new(move |trigger| handle.check(trigger)),\n",
+            "ask_update: Box::new(move |trigger, setting_on| asker.check(trigger, setting_on)),\n",
         ),
     ];
     for (path, text) in skipped {
-        assert_eq!(planted(path, text), 1, "counted: {path}: {text}");
+        assert_eq!(planted(path, text), 2, "counted: {path}: {text}");
     }
     let found = update_check_starts(&crate_sources("garim-app")?);
-    assert_eq!(found, [format!("{THE_PRESS}: {press}")], "{found:?}");
+    let expected = [
+        format!("{THE_ASKS}: {schedule}"),
+        format!("{THE_ASKS}: {press}"),
+    ];
+    assert_eq!(found, expected, "{found:?}");
     Ok(())
 }
 
@@ -2507,6 +3430,27 @@ fn a_wrong_tag_builds_nothing() -> Result<(), Box<dyn std::error::Error>> {
         ),
     ];
     assert_cases(tag_guard_problems, &passing, &failing);
+
+    // The signing jobs: the hand-over runs on every run after the image;
+    // the signing job and the attach run only on a tag's push.
+    let signing = format!(
+        "  hand-over:\n    needs: macos-dmg\n    steps:\n      - run: true\n  sign:\n    needs: [macos-dmg, hand-over]\n    {PUBLISH_IF}\n    steps:\n      - run: true\n  attach:\n    needs: [publish, sign]\n    {PUBLISH_IF}\n    steps:\n      - run: true\n"
+    );
+    let with = |jobs: &str| format!("{}{jobs}", ok(needs));
+    assert_cases(
+        tag_guard_problems,
+        &[with(&signing)],
+        &[
+            (
+                with(&signing.replacen(&format!("    {PUBLISH_IF}\n"), "    if: always()\n", 1)),
+                "the job `sign` has the job-level `if: always()`",
+            ),
+            (
+                with(&signing.replace("    needs: macos-dmg\n", "")),
+                "the job `hand-over` does not reach tag",
+            ),
+        ],
+    );
     Ok(())
 }
 
@@ -2514,7 +3458,8 @@ fn a_wrong_tag_builds_nothing() -> Result<(), Box<dyn std::error::Error>> {
 /// in (ADR-0026), named literally in the workflow.
 const UPDATE_KEY_FILE: &str = "crates/garim-app/src/updater/keys/garim-update-1.pub";
 
-/// The one line in all workflows that names a secret.
+/// The one line in all workflows that names the update key (the signing
+/// job of `release.yml` names its seven credentials, [`SIGNING_SECRETS`]).
 const UPDATE_KEY_ENV: &str = "GARIM_UPDATE_KEY: ${{ secrets.GARIM_UPDATE_KEY }}";
 
 /// The two script lines that may read the key's variable: the check that
@@ -2528,22 +3473,43 @@ const UPDATE_KEY_READS: [&str; 2] = [
 const VERIFY_LINE: &str = r#""$MINISIGN" -V -H -p crates/garim-app/src/updater/keys/garim-update-1.pub -m check.toml -x check.minisig"#;
 
 /// The `sign` job's steps, in order: each step's first line (`uses:` by
-/// the action's name alone), and for the three scripts every code line
-/// after `run: |`, comments dropped and indentation trimmed. A script must
-/// equal its list, so no spelling of a skip, a trace or a leak can be
-/// added to it.
-const SIGN_STEPS: [(&str, &[&str]); 5] = [
-    ("- uses: actions/checkout@", &[]),
+/// the action's name alone), for the three scripts every code line after
+/// `run: |`, comments dropped and indentation trimmed, and each step's
+/// other lines. A script must equal its list, so no spelling of a skip, a
+/// trace or a leak can be added to it.
+const SIGN_STEPS: [StepSpec; 5] = [
+    (
+        "- uses: actions/checkout@",
+        &[],
+        &["with:", "persist-credentials: false"],
+    ),
     (
         "- name: the update key is in the repository",
         &KEY_CHECK_SCRIPT,
+        &[],
     ),
-    ("- name: minisign 2.0.0", &MINISIGN_SCRIPT),
+    ("- name: minisign 2.0.0", &MINISIGN_SCRIPT, &[]),
     (
         "- name: write, sign and check garim-update.txt",
         &SIGN_SCRIPT,
+        &[
+            "env:",
+            UPDATE_KEY_ENV,
+            "FILE_NAME: ${{ needs.check.outputs.name }}",
+            "FILE_SIZE: ${{ needs.check.outputs.size }}",
+            "FILE_SHA256: ${{ needs.check.outputs.sha256 }}",
+        ],
     ),
-    ("- uses: actions/upload-artifact@", &[]),
+    (
+        "- uses: actions/upload-artifact@",
+        &[],
+        &[
+            "with:",
+            "name: update-manifest",
+            "path: garim-update.txt",
+            "if-no-files-found: error",
+        ],
+    ),
 ];
 
 const KEY_CHECK_SCRIPT: [&str; 2] = [
@@ -2618,7 +3584,20 @@ fn workflow_files() -> Result<Vec<(String, String)>, Box<dyn std::error::Error>>
         let text = repo_lines(&format!(".github/workflows/{name}"))?.join("\n");
         files.push((name, text));
     }
+    files.sort();
     Ok(files)
+}
+
+/// The workflow files come in their names' order, whatever order the
+/// directory lists them in, so a check that compares what it found in them
+/// as a list does not depend on the file system.
+#[test]
+fn the_workflow_files_are_read_in_order() -> Result<(), Box<dyn std::error::Error>> {
+    let names: Vec<String> = workflow_files()?.into_iter().map(|(n, _)| n).collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted);
+    Ok(())
 }
 
 /// Whether `used` (a `uses:` value) is `owner/repo@<40 hex> # v…`.
@@ -2691,14 +3670,23 @@ fn every_release_action_is_pinned_by_commit() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-/// The job-level `environment` keys of every job in `files` (name, text):
-/// exactly one may exist, `environment: release` in sign-update.yml's
-/// `sign` (the environment holds the update key, ADR-0026).
+/// The job-level environments each workflow file may name, as
+/// `<job>: <key line>`: the update key's `release` in sign-update.yml's
+/// `sign` (ADR-0026), and the Developer ID identity's `developer-id` in
+/// release.yml's `sign` (ADR-0029). Any other file names none.
+const ENVIRONMENTS: [(&str, &[&str]); 2] = [
+    ("release.yml", &["sign: environment: developer-id"]),
+    ("sign-update.yml", &["sign: environment: release"]),
+];
+
+/// The job-level `environment` keys of every job in each of `files`
+/// (name, text), when they are not that file's [`ENVIRONMENTS`] entry.
 fn environment_problems(files: &[(String, String)]) -> Vec<String> {
-    let mut found = Vec::new();
+    let mut problems = Vec::new();
     for (file, text) in files {
         let lines = workflow_lines(text);
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut found = Vec::new();
         for (at, job) in workflow_jobs(&lines) {
             for key in keys_at(job, at + 2) {
                 // A quoted key is the same key to YAML.
@@ -2706,18 +3694,21 @@ fn environment_problems(files: &[(String, String)]) -> Vec<String> {
                     .trim_start_matches(['"', '\''])
                     .starts_with("environment")
                 {
-                    found.push(format!("{file}: {}: {key}", job_key(job)));
+                    found.push(format!("{}: {key}", job_key(job)));
                 }
             }
         }
+        let expected = ENVIRONMENTS
+            .iter()
+            .find(|(name, _)| name == file)
+            .map_or(&[][..], |(_, jobs)| *jobs);
+        if found != expected {
+            problems.push(format!(
+                "{file}: the job-level environments are {found:?}, not {expected:?}"
+            ));
+        }
     }
-    if found == ["sign-update.yml: sign: environment: release"] {
-        Vec::new()
-    } else {
-        vec![format!(
-            "the job-level environments are {found:?}, not only `environment: release` in `sign`"
-        )]
-    }
+    problems
 }
 
 /// A release workflow that passes every check on the `publish` job; the
@@ -2882,8 +3873,10 @@ jobs:
     )
 }
 
-/// One environment holds the update key, and one job names it: a second
-/// job naming it, in any workflow, would be given the key too.
+/// Each environment is named by one job: `release` (the update key) by
+/// sign-update.yml's `sign`, `developer-id` (the Developer ID identity) by
+/// release.yml's `sign`; a second job naming one, in any workflow, would be
+/// given what it holds too.
 #[test]
 fn only_the_sign_job_names_an_environment() -> Result<(), Box<dyn std::error::Error>> {
     let problems = environment_problems(&workflow_files()?);
@@ -2910,7 +3903,7 @@ fn only_the_sign_job_names_an_environment() -> Result<(), Box<dyn std::error::Er
                 upload_needs,
                 &format!("    environment: release\n{upload_needs}"),
             ),
-            "sign-update.yml: upload: environment: release",
+            "\"upload: environment: release\"",
         ),
         (good.replace("    environment: release\n", ""), "are []"),
         (
@@ -2923,7 +3916,7 @@ fn only_the_sign_job_names_an_environment() -> Result<(), Box<dyn std::error::Er
                 &format!("    \"environment\": release\n{upload_needs}"),
             ),
             // As `{:?}` prints it.
-            r#"sign-update.yml: upload: \"environment\": release"#,
+            r#"sign-update.yml: the job-level environments are ["sign: environment: release", "upload: \"environment\": release"]"#,
         ),
     ];
     assert_cases(
@@ -2939,8 +3932,47 @@ fn only_the_sign_job_names_an_environment() -> Result<(), Box<dyn std::error::Er
     assert!(
         problems
             .iter()
-            .any(|p| p.contains("release.yml: publish: environment: release")),
+            .any(|p| p.starts_with("release.yml:")
+                && p.contains("\"publish: environment: release\"")),
         "{problems:?}"
+    );
+
+    // release.yml's `sign` names `developer-id`, and nothing else there
+    // names an environment.
+    let signing = format!(
+        "{}  sign:\n    needs: macos-dmg\n    {PUBLISH_IF}\n    environment: developer-id\n    steps:\n      - run: true\n",
+        release_fixture()
+    );
+    let release_file = |w: &str| ("release.yml".to_owned(), w.to_owned());
+    assert_cases(
+        |w| environment_problems(&[sign_file(&good), release_file(w)]),
+        std::slice::from_ref(&signing),
+        &[
+            (
+                release_fixture(),
+                "release.yml: the job-level environments are []",
+            ),
+            (
+                signing.replace("developer-id", "release"),
+                "release.yml: the job-level environments are [\"sign: environment: release\"]",
+            ),
+            (
+                signing.replace(
+                    "    needs: macos-dmg\n    if:",
+                    "    environment: developer-id\n    needs: macos-dmg\n    if:",
+                ),
+                "publish: environment: developer-id",
+            ),
+        ],
+    );
+    // Another workflow file names none.
+    assert_cases(
+        |w| environment_problems(&[("other.yml".to_owned(), w.to_owned())]),
+        &["jobs:\n  a:\n    steps:\n      - run: true\n".to_owned()],
+        &[(
+            signing.clone(),
+            "other.yml: the job-level environments are [\"sign: environment: developer-id\"], not []",
+        )],
     );
     Ok(())
 }
@@ -2957,21 +3989,38 @@ fn key_step<'b, 'a>(lines: &'b [&'a str]) -> Option<&'b [&'a str]> {
 /// What could let the update key reach anything but the signing step's
 /// key file: the token `secrets` anywhere in `all` (every workflow file,
 /// `sign_update` among them; comments included, any case: expressions
-/// ignore case) other than once, on [`UPDATE_KEY_ENV`] in a step `env:`
-/// of `sign_update`'s `sign`; a job-level `uses:` in any file; a script
-/// line that reads the key other than [`UPDATE_KEY_READS`]; tracing
-/// (`set -x`); or a key file written before `umask 077` and the `trap`
-/// that removes it, or outside `$RUNNER_TEMP`.
+/// ignore case), outside the seven lines of [`SIGNING_SECRETS`] (each at
+/// most once; where they stand is [`secret_reach_problems`]'), other than
+/// once, on [`UPDATE_KEY_ENV`] in a step `env:` of `sign_update`'s `sign`;
+/// a job-level `uses:` in any file; a script line that reads the key other
+/// than [`UPDATE_KEY_READS`]; tracing (`set -x`); or a key file written
+/// before `umask 077` and the `trap` that removes it, or outside
+/// `$RUNNER_TEMP`.
 fn update_key_problems(sign_update: &str, all: &[String]) -> Vec<String> {
     let mut problems = Vec::new();
+    let signing = |l: &str| SIGNING_SECRETS.iter().any(|(s, _)| l.trim() == *s);
     let count: usize = all
         .iter()
-        .map(|t| t.to_lowercase().matches("secrets").count())
+        .flat_map(|t| t.lines())
+        .filter(|l| !signing(l))
+        .map(|l| l.to_lowercase().matches("secrets").count())
         .sum();
     if count != 1 {
         problems.push(format!(
             "the token `secrets` occurs {count} times in the workflows, not once"
         ));
+    }
+    for (line, _) in SIGNING_SECRETS {
+        let found = all
+            .iter()
+            .flat_map(|t| t.lines())
+            .filter(|l| l.trim() == line)
+            .count();
+        if found > 1 {
+            problems.push(format!(
+                "the line `{line}` occurs {found} times in the workflows, not at most once"
+            ));
+        }
     }
     for text in all {
         problems.extend(key_line_problems(text));
@@ -3026,12 +4075,13 @@ fn key_line_problems(workflow: &str) -> Vec<String> {
         {
             problems.push(format!("the line `{code}` reads the update key"));
         }
+        let words: Vec<&str> = code.split_whitespace().collect();
+        let short_x = |w: &str| w.starts_with('-') && !w.starts_with("--") && w.contains('x');
         let traces = code.contains("xtrace")
-            || code
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .windows(2)
-                .any(|w| w[0] == "set" && w[1].starts_with('-') && w[1].contains('x'));
+            || words.windows(2).any(|w| w[0] == "set" && short_x(w[1]))
+            // A shell that traces: `shell: bash -x {0}`, `- shell: bash -ex {0}`.
+            || (code.strip_prefix("- ").unwrap_or(code).starts_with("shell:")
+                && words.iter().copied().any(short_x));
         if traces {
             problems.push(format!("the line `{code}` traces the script"));
         }
@@ -3209,10 +4259,15 @@ fn the_update_key_is_named_once() -> Result<(), Box<dyn std::error::Error>> {
         "          draft: true\n          token: ${{ secrets.X }}\n",
     );
     let traced = "jobs:\n  x:\n    steps:\n      - run: set -x\n";
+    // A shell that traces, at job level or on a step.
+    let shell = "jobs:\n  x:\n    defaults:\n      run:\n        shell: bash -x {0}\n    steps:\n      - run: true\n";
+    let step_shell = "jobs:\n  x:\n    steps:\n      - shell: bash -ex {0}\n        run: true\n";
     for (second, expected) in [
         (other.to_owned(), twice),
         (release, twice),
         (traced.to_owned(), "traces the script"),
+        (shell.to_owned(), "traces the script"),
+        (step_shell.to_owned(), "traces the script"),
     ] {
         let problems = update_key_problems(&good, &[good.clone(), second]);
         assert!(
@@ -3220,6 +4275,38 @@ fn the_update_key_is_named_once() -> Result<(), Box<dyn std::error::Error>> {
             "{problems:?}"
         );
     }
+
+    // The signing job's seven lines are the other names the workflows may
+    // hold, each once.
+    let signing_env: String = SIGNING_SECRETS
+        .iter()
+        .map(|(line, _)| format!("          {line}\n"))
+        .collect();
+    let release = format!(
+        "{}  sign:\n    steps:\n      - name: x\n        env:\n{signing_env}        run: true\n",
+        release_fixture()
+    );
+    assert_eq!(
+        update_key_problems(&good, &[good.clone(), release.clone()]),
+        Vec::<String>::new()
+    );
+    let again = release.replace(
+        &format!("          {}\n", SIGNING_SECRETS[0].0),
+        &format!("          {0}\n          {0}\n", SIGNING_SECRETS[0].0),
+    );
+    let problems = update_key_problems(&good, &[good.clone(), again]);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("occurs 2 times in the workflows, not at most once")),
+        "{problems:?}"
+    );
+    let commented = release.replace(
+        &format!("          {}\n", SIGNING_SECRETS[0].0),
+        &format!("          {} # a note\n", SIGNING_SECRETS[0].0),
+    );
+    let problems = update_key_problems(&good, &[good.clone(), commented]);
+    assert!(problems.iter().any(|p| p.contains(twice)), "{problems:?}");
     Ok(())
 }
 
@@ -3440,10 +4527,18 @@ fn sign_job_problems(workflow: &str) -> Vec<String> {
     problems
 }
 
+/// A step as a steps constant gives it: the start of its first line, its
+/// script (the code lines of a `run: |` block, or a one-line `run:`'s
+/// value), and its other lines as [`step_other_lines`] gives them.
+type StepSpec<'a> = (&'a str, &'a [&'a str], &'a [&'a str]);
+
 /// Whether the steps of the job `job` are `expected` ([`SIGN_STEPS`],
-/// [`CHECK_STEPS`], [`UPLOAD_STEPS`]): as many, in order, each opening
-/// with its line and each script exactly its list.
-fn steps_problems(job: &str, steps: &[&[&str]], expected: &[(&str, &[&str])]) -> Vec<String> {
+/// [`CHECK_STEPS`], [`UPLOAD_STEPS`], [`HAND_OVER_STEPS`],
+/// [`MACOS_SIGN_STEPS`], [`ATTACH_STEPS`]): as many, in order, each opening
+/// with its line, each script exactly its list, and each step's other
+/// lines (`env:` and its entries, `id:`, `if:`, `with:` and its entries,
+/// a `uses:` cut after its `@`) exactly its third list, in any order.
+fn steps_problems(job: &str, steps: &[&[&str]], expected: &[StepSpec]) -> Vec<String> {
     if steps.len() != expected.len() {
         return vec![format!(
             "`{job}` has {} steps, not {}",
@@ -3452,24 +4547,57 @@ fn steps_problems(job: &str, steps: &[&[&str]], expected: &[(&str, &[&str])]) ->
         )];
     }
     let mut problems = Vec::new();
-    for (step, &(first, script)) in steps.iter().zip(expected) {
-        let code: Vec<&str> = step
-            .iter()
-            .filter(|l| is_code(l))
-            .map(|l| code_of(l))
-            .collect();
-        let found = code
-            .iter()
-            .position(|c| *c == "run: |")
-            .map_or(&[][..], |at| &code[at + 1..]);
-        if !code[0].starts_with(first) || found != script {
+    for (step, &(first, script, other)) in steps.iter().zip(expected) {
+        let first_line = step_code(step)[0];
+        let mut wanted: Vec<&str> = other.to_vec();
+        wanted.sort_unstable();
+        if !first_line.starts_with(first)
+            || run_script(step) != script
+            || step_other_lines(step) != wanted
+        {
             problems.push(format!(
-                "the step `{}` is not `{first}` with the script {script:?}",
-                code[0]
+                "the step `{first_line}` is not `{first}` with the script {script:?} and the other lines {wanted:?}"
             ));
         }
     }
     problems
+}
+
+/// A step's script: the code lines under its `run: |`, trimmed, comments
+/// dropped, or the value of a one-line `run:`; empty without `run:`.
+fn run_script<'a>(step: &[&'a str]) -> Vec<&'a str> {
+    let run = &step[run_range(step)];
+    let Some(first) = run.first() else {
+        return Vec::new();
+    };
+    let key = code_of(first);
+    let key = key.strip_prefix("- ").unwrap_or(key);
+    if key == "run: |" {
+        step_code(&run[1..])
+    } else {
+        vec![key.strip_prefix("run:").unwrap_or_default().trim()]
+    }
+}
+
+/// A step's code lines but its first line and its `run:` value, trimmed,
+/// a `uses:` line cut after its `@` (so a pin update changes nothing, as
+/// [`publish_step_lines`] does), sorted.
+fn step_other_lines<'a>(step: &[&'a str]) -> Vec<&'a str> {
+    let run = run_range(step);
+    let mut lines: Vec<&str> = step
+        .iter()
+        .enumerate()
+        .filter(|&(i, l)| i > 0 && !run.contains(&i) && is_code(l))
+        .map(|(_, l)| {
+            let code = code_of(l);
+            match (code.starts_with("uses:"), code.find('@')) {
+                (true, Some(pin)) => &code[..=pin],
+                _ => code,
+            }
+        })
+        .collect();
+    lines.sort_unstable();
+    lines
 }
 
 /// The checks of [`sign_job_problems`] that one step decides.
@@ -3568,6 +4696,29 @@ fn the_sign_job_skips_no_step() -> Result<(), Box<dyn std::error::Error>> {
         (
             good.replace("  upload:\n", "      - run: true\n  upload:\n"),
             "`sign` has 6 steps, not 5",
+        ),
+        // A step's other lines are pinned too: an `env:` entry, an `id:`
+        // or a `with:` entry added to a step is a change.
+        (
+            good.replace(
+                "      - name: the update key is in the repository\n",
+                "      - name: the update key is in the repository\n        env:\n          X: ${{ github.token }}\n",
+            ),
+            "the step `- name: the update key is in the repository` is not",
+        ),
+        (
+            good.replace(
+                "      - name: minisign 2.0.0\n",
+                "      - name: minisign 2.0.0\n        id: minisign\n",
+            ),
+            "the step `- name: minisign 2.0.0` is not",
+        ),
+        (
+            good.replace(
+                "          path: garim-update.txt\n",
+                "          path: garim-update.txt\n          retention-days: 90\n",
+            ),
+            "the step `- uses: actions/upload-artifact@",
         ),
         (
             good.replace("persist-credentials: false", "fetch-depth: 1"),
@@ -3834,8 +4985,8 @@ fn publish_steps_are_exactly_these() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// The `with:` of the release step: a draft, never published by the run,
-/// holding no file (the files are attached by hand, the manifest by
-/// sign-update.yml).
+/// holding no file when it is made (the signed files are attached by
+/// `attach`, the manifest by sign-update.yml).
 const RELEASE_WITH: [&str; 2] = ["draft: true", "generate_release_notes: true"];
 
 /// What could let `publish` make something other than an empty draft: its
@@ -3860,9 +5011,10 @@ fn release_step_problems(workflow: &str) -> Vec<String> {
     }
 }
 
-/// A tag's run makes a draft that holds no file; the files and the
-/// signed manifest are attached to it afterwards, and a person publishes
-/// it.
+/// A tag's run makes a draft that holds no file when it is made; `attach`
+/// then adds the signed image, the update file and their checksum files
+/// ([`ATTACH_STEPS`]), sign-update.yml the signed manifest, and a person
+/// publishes it.
 #[test]
 fn the_release_step_makes_a_draft() -> Result<(), Box<dyn std::error::Error>> {
     let release = repo_lines(".github/workflows/release.yml")?.join("\n");
@@ -4080,17 +5232,33 @@ const SIGN_EXPRESSION_LINES: [(&str, usize); 14] = [
 ];
 
 /// `check`'s steps, as [`SIGN_STEPS`] gives `sign`'s.
-const CHECK_STEPS: [(&str, &[&str]); 4] = [
+const CHECK_STEPS: [StepSpec; 4] = [
     (
         "- name: dispatched on a tag",
         DISPATCH_REF_CODE.split_at(2).1,
+        &[],
     ),
-    ("- uses: actions/checkout@", &[]),
+    (
+        "- uses: actions/checkout@",
+        &[],
+        &["with:", "persist-credentials: false"],
+    ),
     (
         "- name: the tag is the workspace's version",
         DISPATCH_GUARD_CODE.split_at(3).1,
+        &["id: version"],
     ),
-    ("- name: the draft and its update file", CHECK_DRAFT_SCRIPT),
+    (
+        "- name: the draft and its update file",
+        CHECK_DRAFT_SCRIPT,
+        &[
+            "id: draft",
+            "env:",
+            "GH_TOKEN: ${{ github.token }}",
+            "VERSION: ${{ steps.version.outputs.version }}",
+            INPUT_ENV,
+        ],
+    ),
 ];
 
 /// The draft step's script: the input checked, exactly one release with
@@ -4159,11 +5327,23 @@ const CHECK_DRAFT_SCRIPT: &[&str] = &[
 ];
 
 /// `upload`'s steps, as [`SIGN_STEPS`] gives `sign`'s.
-const UPLOAD_STEPS: [(&str, &[&str]); 2] = [
-    ("- uses: actions/download-artifact@", &[]),
+const UPLOAD_STEPS: [StepSpec; 2] = [
+    (
+        "- uses: actions/download-artifact@",
+        &[],
+        &["with:", "name: update-manifest", "path: artifacts"],
+    ),
     (
         "- name: attach garim-update.txt to the draft",
         UPLOAD_SCRIPT,
+        &[
+            "env:",
+            "GH_TOKEN: ${{ github.token }}",
+            "RELEASE_ID: ${{ needs.check.outputs.release_id }}",
+            "FILE_NAME: ${{ needs.check.outputs.name }}",
+            "FILE_SIZE: ${{ needs.check.outputs.size }}",
+            "FILE_SHA256: ${{ needs.check.outputs.sha256 }}",
+        ],
     ),
 ];
 
@@ -4200,6 +5380,965 @@ const UPLOAD_SCRIPT: &[&str] = &[
     "fi",
     r#"echo "garim-update.txt attached to the draft of $GITHUB_REF_NAME: sha256 $(sha256sum artifacts/garim-update.txt | cut -d ' ' -f 1)""#,
 ];
+
+/// The Xcode every macOS job of `release.yml` selects: the one script line
+/// of its step, the same in `macos-dmg`, `hand-over` and `sign`.
+const XCODE_LINE: &str = "sudo xcode-select --switch /Applications/Xcode_26.5.app";
+
+/// The archive's hash compared with the image job's output, in
+/// `hand-over` and `sign` alike, before anything else touches it (and in
+/// `sign` before any step names a credential).
+const HASH_STEP_SCRIPT: [&str; 17] = [
+    "set -euo pipefail",
+    "shopt -s nullglob",
+    r#"archives=("$RUNNER_TEMP"/in/*.zip)"#,
+    "if [[ ${#archives[@]} != 1 ]]; then",
+    r#"echo "::error::${#archives[@]} archives were downloaded, not one""#,
+    "exit 1",
+    "fi",
+    "if [[ ! $BUNDLE_SHA256 =~ ^[0-9a-f]{64}$ ]]; then",
+    r#"echo "::error::the image job's bundle_sha256 is not 64 lower-case hex digits""#,
+    "exit 1",
+    "fi",
+    r#"sha256=$(shasum -a 256 "${archives[0]}" | cut -d ' ' -f 1)"#,
+    r#"if [[ $sha256 != "$BUNDLE_SHA256" ]]; then"#,
+    r#"echo "::error::the downloaded archive has the SHA-256 $sha256, not the image job's $BUNDLE_SHA256""#,
+    "exit 1",
+    "fi",
+    r#"echo "${archives[0]##*/}: sha256 $sha256, as the image job made it""#,
+];
+
+/// The image job's output as a step's `env:` entry.
+const BUNDLE_SHA256_ENV: &str = "BUNDLE_SHA256: ${{ needs.macos-dmg.outputs.bundle_sha256 }}";
+
+/// `hand-over`'s steps: the secret-free head of `sign`, run on every run
+/// (a manual run from a branch proves the hand-over before any tag).
+const HAND_OVER_STEPS: [StepSpec; 4] = [
+    (
+        "- name: Check out",
+        &[],
+        &[
+            "uses: actions/checkout@",
+            "with:",
+            "persist-credentials: false",
+        ],
+    ),
+    ("- name: Select Xcode", &[XCODE_LINE], &[]),
+    (
+        "- name: Download the unsigned bundle",
+        &[],
+        &[
+            "uses: actions/download-artifact@",
+            "with:",
+            "name: garim-macos-arm64-unsigned-bundle",
+            "path: ${{ runner.temp }}/in",
+        ],
+    ),
+    (
+        "- name: Compare the bundle's hash",
+        &HASH_STEP_SCRIPT,
+        &["env:", BUNDLE_SHA256_ENV],
+    ),
+];
+
+/// `hand-over`'s job-level code lines, in order, to its `steps:`.
+const HAND_OVER_JOB_LINES: [&str; 8] = [
+    "hand-over:",
+    "name: the bundle's hand-over",
+    "needs: macos-dmg",
+    "runs-on: macos-26",
+    "timeout-minutes: 10",
+    "permissions:",
+    "contents: read",
+    "steps:",
+];
+
+/// The seven credentials the signing job reads (entered by the maintainer
+/// into the environment `developer-id`), each as the one `env:` line that
+/// names it, with the step that holds it.
+const SIGNING_SECRETS: [(&str, &str); 7] = [
+    (
+        "DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}",
+        "- name: Make the temporary keychain",
+    ),
+    (
+        "DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}",
+        "- name: Make the temporary keychain",
+    ),
+    (
+        "APP_PROFILE_BASE64: ${{ secrets.APP_PROFILE_BASE64 }}",
+        "- name: Write the profiles and the notary key",
+    ),
+    (
+        "EXTENSION_PROFILE_BASE64: ${{ secrets.EXTENSION_PROFILE_BASE64 }}",
+        "- name: Write the profiles and the notary key",
+    ),
+    (
+        "NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}",
+        "- name: Write the profiles and the notary key",
+    ),
+    (
+        "NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}",
+        "- name: Write the profiles and the notary key",
+    ),
+    (
+        "NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}",
+        "- name: Write the profiles and the notary key",
+    ),
+];
+
+/// The temporary keychain: made with a password made here (masked, never
+/// written down), the certificate imported non-exportable for `codesign`
+/// alone, its `.p12` removed at once, and the keychain put on the search
+/// list (`codesign` builds the chain from it). Every `security` call that
+/// could print the identity discards its output and fails with a fixed
+/// sentence; the search list's paths are read, not printed.
+const KEYCHAIN_SCRIPT: [&str; 17] = [
+    "set -euo pipefail",
+    r#"keychain="$RUNNER_TEMP/developer-id.keychain-db""#,
+    "password=$(openssl rand -hex 24)",
+    r#"echo "::add-mask::$password""#,
+    r#"security create-keychain -p "$password" "$keychain" >/dev/null 2>&1 || { echo "::error::the temporary keychain could not be made"; exit 1; }"#,
+    r#"security set-keychain-settings -lut 21600 "$keychain" >/dev/null 2>&1 || { echo "::error::the temporary keychain's settings could not be set"; exit 1; }"#,
+    r#"security unlock-keychain -p "$password" "$keychain" >/dev/null 2>&1 || { echo "::error::the temporary keychain could not be unlocked"; exit 1; }"#,
+    "umask 077",
+    r#"printf '%s' "$DEVELOPER_ID_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12" || { rm -f "$RUNNER_TEMP/cert.p12"; echo "::error::the certificate's value is not base64"; exit 1; }"#,
+    r#"security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$DEVELOPER_ID_P12_PASSWORD" -f pkcs12 -x -T /usr/bin/codesign >/dev/null 2>&1 || { rm -f "$RUNNER_TEMP/cert.p12"; echo "::error::the Developer ID certificate could not be imported"; exit 1; }"#,
+    r#"rm -f "$RUNNER_TEMP/cert.p12""#,
+    r#"security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null 2>&1 || { echo "::error::the key's partition list could not be set"; exit 1; }"#,
+    // Read first, so a failed read stops the step (inside `<( )` it would
+    // not); the paths are kept, never printed. Without `mapfile`, which
+    // the system's bash 3.2 lacks.
+    r#"listed="$(security list-keychains -d user)" || { echo "::error::the user's keychain search list could not be read"; exit 1; }"#,
+    "searched=()",
+    r#"while IFS= read -r path; do path=${path#*\"}; path=${path%\"}; if [[ -n $path ]]; then searched+=("$path"); fi; done <<< "$listed""#,
+    // `${a[@]+…}`: an empty array under `set -u` is an error in bash 3.2.
+    r#"security list-keychains -d user -s "$keychain" ${searched[@]+"${searched[@]}"} >/dev/null 2>&1 || { echo "::error::the temporary keychain could not be put on the search list"; exit 1; }"#,
+    r#"echo "the temporary keychain holds the Developer ID certificate""#,
+];
+
+/// The Developer ID intermediate (G2): used where the runner's image has it
+/// (its SHA-256 fingerprint among those `security` lists, none printed),
+/// else Apple's published file, fetched as sign-update.yml fetches its tool
+/// and taken only with the pinned SHA-256 (DER: the file's own hash; read
+/// from Apple's file on 2026-12-16 and equal to the fingerprint the macOS
+/// lane read from an installed signature), imported into the temporary
+/// keychain.
+const INTERMEDIATE_SCRIPT: [&str; 16] = [
+    "set -euo pipefail",
+    r#"keychain="$RUNNER_TEMP/developer-id.keychain-db""#,
+    "pin=f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a",
+    r#"found="$(security find-certificate -a -Z -c "Developer ID Certification Authority" 2>/dev/null || true)""#,
+    r#"hashes=$(printf '%s\n' "$found" | sed -n 's/^SHA-256 hash: //p' | tr 'A-F' 'a-f')"#,
+    r#"if grep -qx "$pin" <<< "$hashes"; then"#,
+    r#"echo "the Developer ID intermediate is on the search list""#,
+    "exit 0",
+    "fi",
+    r#"curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer"#,
+    r#"if [[ $(shasum -a 256 "$RUNNER_TEMP/DeveloperIDG2CA.cer" | cut -d ' ' -f 1) != "$pin" ]]; then"#,
+    r#"echo "::error::Apple's Developer ID intermediate does not have the pinned SHA-256""#,
+    "exit 1",
+    "fi",
+    r#"security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$keychain" >/dev/null 2>&1 || { echo "::error::the Developer ID intermediate could not be imported"; exit 1; }"#,
+    r#"echo "the Developer ID intermediate was imported from Apple's published file""#,
+];
+
+/// The two profiles written to files, and the notary credential stored in
+/// the temporary keychain under the profile name `garim-notary`, its `.p8`
+/// removed at once.
+const PROFILES_SCRIPT: [&str; 8] = [
+    "set -euo pipefail",
+    "umask 077",
+    r#"printf '%s' "$APP_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/app.provisionprofile" || { echo "::error::the app's profile is not base64"; exit 1; }"#,
+    r#"printf '%s' "$EXTENSION_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/extension.provisionprofile" || { echo "::error::the extension's profile is not base64"; exit 1; }"#,
+    r#"printf '%s\n' "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8""#,
+    r#"xcrun notarytool store-credentials garim-notary --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --keychain "$RUNNER_TEMP/developer-id.keychain-db" >/dev/null 2>&1 || { rm -f "$RUNNER_TEMP/notary.p8"; echo "::error::the notary credential could not be stored"; exit 1; }"#,
+    r#"rm -f "$RUNNER_TEMP/notary.p8""#,
+    r#"echo "the profiles are written and the notary credential is stored""#,
+];
+
+/// Form C of `release.sh` on the one downloaded archive: no credential in
+/// the step's environment; the key is reachable only through the keychain.
+const SIGN_BUNDLE_SCRIPT: [&str; 10] = [
+    "set -euo pipefail",
+    "shopt -s nullglob",
+    r#"archives=("$RUNNER_TEMP"/in/*.zip)"#,
+    "if [[ ${#archives[@]} != 1 ]]; then",
+    r#"echo "::error::${#archives[@]} archives were downloaded, not one""#,
+    "exit 1",
+    "fi",
+    "archive=${archives[0]}",
+    r#"mkdir "$RUNNER_TEMP/signed""#,
+    r#"platform/macos/scripts/release.sh --sign-bundle "$archive" --bundle-sha256 "$BUNDLE_SHA256" --app-profile "$RUNNER_TEMP/app.provisionprofile" --extension-profile "$RUNNER_TEMP/extension.provisionprofile" --notary-profile garim-notary --keychain "$RUNNER_TEMP/developer-id.keychain-db" --out "$RUNNER_TEMP/signed""#,
+];
+
+/// The update archive's SHA-256, read from the `.sha256` file form C wrote
+/// beside it, as the job's output `zip_sha256` (the value sign-update.yml
+/// is started with).
+const RECORD_SCRIPT: [&str; 14] = [
+    "set -euo pipefail",
+    "shopt -s nullglob",
+    r#"sums=("$RUNNER_TEMP"/signed/*.zip.sha256)"#,
+    "if [[ ${#sums[@]} != 1 ]]; then",
+    r#"echo "::error::${#sums[@]} update archive checksum files in $RUNNER_TEMP/signed, not one""#,
+    "exit 1",
+    "fi",
+    r#"zip_sha256=$(cut -d ' ' -f 1 < "${sums[0]}")"#,
+    "if [[ ! $zip_sha256 =~ ^[0-9a-f]{64}$ ]]; then",
+    r#"echo "::error::${sums[0]##*/} does not start with 64 lower-case hex digits""#,
+    "exit 1",
+    "fi",
+    r#"echo "${sums[0]##*/}: $zip_sha256""#,
+    r#"echo "zip_sha256=$zip_sha256" >> "$GITHUB_OUTPUT""#,
+];
+
+/// The clean-up, run whatever happened before it: the key files removed,
+/// the temporary keychain deleted where it exists.
+const CLEAN_UP_SCRIPT: [&str; 5] = [
+    "set -euo pipefail",
+    r#"rm -f "$RUNNER_TEMP/app.provisionprofile" "$RUNNER_TEMP/extension.provisionprofile" "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/notary.p8""#,
+    r#"if [[ -e "$RUNNER_TEMP/developer-id.keychain-db" ]]; then"#,
+    r#"security delete-keychain "$RUNNER_TEMP/developer-id.keychain-db" >/dev/null 2>&1 || { echo "::error::the temporary keychain could not be deleted"; exit 1; }"#,
+    "fi",
+];
+
+/// `sign`'s steps, in order: `hand-over`'s four, then the keychain, the
+/// intermediate, the profiles and the notary credential, form C, the
+/// update archive's hash, the upload (kept for a day), and the clean-up,
+/// the only step that may be skipped by a condition (it runs always).
+const MACOS_SIGN_STEPS: [StepSpec; 11] = [
+    HAND_OVER_STEPS[0],
+    HAND_OVER_STEPS[1],
+    HAND_OVER_STEPS[2],
+    HAND_OVER_STEPS[3],
+    (
+        "- name: Make the temporary keychain",
+        &KEYCHAIN_SCRIPT,
+        &["env:", SIGNING_SECRETS[0].0, SIGNING_SECRETS[1].0],
+    ),
+    (
+        "- name: Make sure the Developer ID intermediate is present",
+        &INTERMEDIATE_SCRIPT,
+        &[],
+    ),
+    (
+        "- name: Write the profiles and the notary key",
+        &PROFILES_SCRIPT,
+        &[
+            "env:",
+            SIGNING_SECRETS[2].0,
+            SIGNING_SECRETS[3].0,
+            SIGNING_SECRETS[4].0,
+            SIGNING_SECRETS[5].0,
+            SIGNING_SECRETS[6].0,
+        ],
+    ),
+    (
+        "- name: Sign, notarise and staple",
+        &SIGN_BUNDLE_SCRIPT,
+        &["env:", BUNDLE_SHA256_ENV],
+    ),
+    (
+        "- name: Record the update archive's hash",
+        &RECORD_SCRIPT,
+        &["id: sign"],
+    ),
+    (
+        "- name: Upload the signed image",
+        &[],
+        &[
+            "uses: actions/upload-artifact@",
+            "with:",
+            "name: garim-macos-arm64-signed",
+            "path: ${{ runner.temp }}/signed/*",
+            "if-no-files-found: error",
+            "retention-days: 1",
+        ],
+    ),
+    (
+        "- name: Remove the keychain and the key files",
+        &CLEAN_UP_SCRIPT,
+        &["if: always()"],
+    ),
+];
+
+/// `sign`'s job-level code lines, in order, to its `steps:`: only on a
+/// tag's push ([`PUBLISH_IF`]), after the hand-over, in the environment
+/// `developer-id`, reading only, 80 minutes (two notarisation waits of at
+/// most 30 minutes each, and the rest).
+const MACOS_SIGN_JOB_LINES: [&str; 12] = [
+    "sign:",
+    "name: macOS sign and notarise",
+    "needs: [macos-dmg, hand-over]",
+    PUBLISH_IF,
+    "runs-on: macos-26",
+    "timeout-minutes: 80",
+    "environment: developer-id",
+    "permissions:",
+    "contents: read",
+    "outputs:",
+    "zip_sha256: ${{ steps.sign.outputs.zip_sha256 }}",
+    "steps:",
+];
+
+/// `attach`'s draft check: exactly one release with the tag, and a draft
+/// (it never attaches to a published release).
+const FIND_DRAFT_SCRIPT: [&str; 13] = [
+    "set -euo pipefail",
+    r#"releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100")"#,
+    r#"tagged=$(jq -c --arg tag "$GITHUB_REF_NAME" '[.[] | select(.tag_name == $tag)]' <<< "$releases")"#,
+    r#"count=$(jq length <<< "$tagged")"#,
+    "if [[ $count != 1 ]]; then",
+    r#"echo "::error::$count releases carry the tag $GITHUB_REF_NAME, not one (docs/release.md: two drafts for one tag)""#,
+    "exit 1",
+    "fi",
+    r#"if [[ $(jq -r '.[0].draft' <<< "$tagged") != true ]]; then"#,
+    r#"echo "::error::the release of $GITHUB_REF_NAME is not a draft""#,
+    "exit 1",
+    "fi",
+    r#"echo "the draft of $GITHUB_REF_NAME is the one release with the tag""#,
+];
+
+/// `attach`'s upload: the four signed files, without `--clobber` (a second
+/// attach fails where it is seen).
+const ATTACH_SCRIPT: [&str; 8] = [
+    "set -euo pipefail",
+    "shopt -s nullglob",
+    "files=(signed/*)",
+    "if [[ ${#files[@]} != 4 ]]; then",
+    r#"echo "::error::${#files[@]} signed files were downloaded, not four""#,
+    "exit 1",
+    "fi",
+    r#"gh release upload --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "${files[@]}""#,
+];
+
+/// `attach`'s read-back: still one release with the tag, a draft, holding
+/// exactly the four files, each uploaded.
+const READ_BACK_SCRIPT: [&str; 9] = [
+    "set -euo pipefail",
+    r#"releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100")"#,
+    r#"tagged=$(jq -c --arg tag "$GITHUB_REF_NAME" '[.[] | select(.tag_name == $tag)]' <<< "$releases")"#,
+    r#"names=$(printf '%s\n' signed/* | sed 's|^signed/||' | jq -R . | jq -sc sort)"#,
+    r#"if [[ $(jq --argjson names "$names" 'length == 1 and .[0].draft == true and ([.[0].assets[] | select(.state == "uploaded") | .name] | sort) == $names' <<< "$tagged") != true ]]; then"#,
+    r#"echo "::error::after the upload the draft of $GITHUB_REF_NAME does not hold exactly the four signed files, uploaded; look at the tag's releases before anything is published""#,
+    "exit 1",
+    "fi",
+    r#"echo "the four signed files are attached to the draft of $GITHUB_REF_NAME""#,
+];
+
+/// The token's line in each step of `attach` that calls GitHub.
+const GH_TOKEN_ENV: &str = "GH_TOKEN: ${{ github.token }}";
+
+/// `attach`'s steps: the download, the draft check, the upload, the
+/// read-back. No `gh release edit`, no publishing call, no other action.
+const ATTACH_STEPS: [StepSpec; 4] = [
+    (
+        "- name: Download the signed image",
+        &[],
+        &[
+            "uses: actions/download-artifact@",
+            "with:",
+            "name: garim-macos-arm64-signed",
+            "path: signed",
+        ],
+    ),
+    (
+        "- name: Find the draft",
+        &FIND_DRAFT_SCRIPT,
+        &["env:", GH_TOKEN_ENV],
+    ),
+    (
+        "- name: Attach the files",
+        &ATTACH_SCRIPT,
+        &["env:", GH_TOKEN_ENV],
+    ),
+    (
+        "- name: Read the release back",
+        &READ_BACK_SCRIPT,
+        &["env:", GH_TOKEN_ENV],
+    ),
+];
+
+/// `attach`'s job-level code lines, in order, to its `steps:`: after the
+/// draft and the signed files, only on a tag's push, the one job of
+/// `release.yml` besides `publish` that may write, and only contents.
+const ATTACH_JOB_LINES: [&str; 9] = [
+    "attach:",
+    "name: attach the signed files",
+    "needs: [publish, sign]",
+    PUBLISH_IF,
+    "runs-on: ubuntu-24.04",
+    "timeout-minutes: 10",
+    "permissions:",
+    "contents: write",
+    "steps:",
+];
+
+/// What is wrong with the job `key` of `workflow`: its job-level code lines
+/// (to its `steps:`) not `job_lines`, or its steps not `steps`
+/// ([`steps_problems`]).
+fn pinned_job_problems(
+    workflow: &str,
+    key: &str,
+    job_lines: &[&str],
+    steps: &[StepSpec],
+) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((at, job)) = job_by_key(&lines, key) else {
+        return vec![format!("no job has the key `{key}`")];
+    };
+    let mut problems = Vec::new();
+    let head: Vec<&str> = step_code(job)
+        .into_iter()
+        .take_while(|c| *c != "steps:")
+        .chain(std::iter::once("steps:"))
+        .collect();
+    if head != job_lines {
+        problems.push(format!(
+            "the job `{key}`'s job-level lines are {head:?}, not {job_lines:?}"
+        ));
+    }
+    // A key after the step list (`defaults:`, `continue-on-error:`) would
+    // escape the comparison above.
+    let keys = keys_at(job, at + 2);
+    if keys.last() != Some(&"steps:") {
+        problems.push(format!(
+            "the job `{key}`'s keys are {keys:?}: `steps:` is not the last"
+        ));
+    }
+    problems.extend(steps_problems(key, &job_steps(job, at), steps));
+    problems
+}
+
+/// What is wrong with `workflow`'s top level: a `defaults:` key (quoted
+/// or not), whose shell would reach every job's scripts.
+fn top_level_defaults_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let defaults = blocks_at(&lines, 0).into_iter().any(|b| {
+        code_of(b[0])
+            .trim_start_matches(['"', '\''])
+            .starts_with("defaults")
+    });
+    if defaults {
+        vec!["release.yml has a top-level `defaults:`".to_owned()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// `workflow` with `from` replaced by `to` inside the job `key` alone (from
+/// its key line to the next line at the jobs' indentation that is not a
+/// comment); unchanged when no job has that key.
+fn replace_in_job(workflow: &str, key: &str, from: &str, to: &str) -> String {
+    let Some(start) = workflow.find(&format!("\n  {key}:\n")).map(|p| p + 1) else {
+        return workflow.to_owned();
+    };
+    let body = start + key.len() + 4;
+    let end = workflow[body..]
+        .match_indices('\n')
+        .map(|(i, _)| body + i + 1)
+        .find(|&i| {
+            let rest = &workflow[i..];
+            rest.starts_with("  ") && !rest.starts_with("   ") && !rest[2..].starts_with('#')
+        })
+        .unwrap_or(workflow.len());
+    format!(
+        "{}{}{}",
+        &workflow[..start],
+        workflow[start..end].replace(from, to),
+        &workflow[end..]
+    )
+}
+
+/// `hand-over` is exactly its four steps, none with a credential: the
+/// checkout without credentials, the Xcode, the download and the hash.
+#[test]
+fn the_hand_over_job_runs_exactly_these_steps() -> Result<(), Box<dyn std::error::Error>> {
+    let good = release_text()?.replace("\r\n", "\n");
+    let check =
+        |w: &str| pinned_job_problems(w, "hand-over", &HAND_OVER_JOB_LINES, &HAND_OVER_STEPS);
+    assert_eq!(check(&good), Vec::<String>::new(), "release.yml");
+
+    let edit = |from: &str, to: &str| replace_in_job(&good, "hand-over", from, to);
+    let hash = "the step `- name: Compare the bundle's hash` is not";
+    let failing = [
+        (
+            edit(
+                "      - name: Compare the bundle's hash\n",
+                "      - run: true\n      - name: Compare the bundle's hash\n",
+            ),
+            "`hand-over` has 5 steps, not 4",
+        ),
+        (
+            edit(&format!("          {}\n", HASH_STEP_SCRIPT[12]), ""),
+            hash,
+        ),
+        (
+            edit(
+                &format!("          {BUNDLE_SHA256_ENV}\n"),
+                &format!("          {BUNDLE_SHA256_ENV}\n          X: ${{{{ github.token }}}}\n"),
+            ),
+            hash,
+        ),
+        (
+            edit("persist-credentials: false", "persist-credentials: true"),
+            "the step `- name: Check out` is not",
+        ),
+        (
+            edit(XCODE_LINE, &XCODE_LINE.replace("26.5", "26.4")),
+            "the step `- name: Select Xcode` is not",
+        ),
+        (
+            edit(
+                "    timeout-minutes: 10\n",
+                "    timeout-minutes: 10\n    environment: developer-id\n",
+            ),
+            "the job `hand-over`'s job-level lines are",
+        ),
+    ];
+    assert_cases(check, std::slice::from_ref(&good), &failing);
+    Ok(())
+}
+
+/// `sign` is exactly its eleven steps: every line of every script pinned,
+/// so no print of the identity, no trace, no write of the job's
+/// environment and no skipped step can be added to it.
+#[test]
+fn the_macos_signing_job_runs_exactly_these_steps() -> Result<(), Box<dyn std::error::Error>> {
+    let good = release_text()?.replace("\r\n", "\n");
+    let check = |w: &str| pinned_job_problems(w, "sign", &MACOS_SIGN_JOB_LINES, &MACOS_SIGN_STEPS);
+    assert_eq!(check(&good), Vec::<String>::new(), "release.yml");
+
+    let edit = |from: &str, to: &str| replace_in_job(&good, "sign", from, to);
+    let line = |l: &str| format!("          {l}\n");
+    let keychain = "the step `- name: Make the temporary keychain` is not";
+    let failing = [
+        (
+            edit(
+                " --keychain \"$RUNNER_TEMP/developer-id.keychain-db\" --out",
+                " --out",
+            ),
+            "the step `- name: Sign, notarise and staple` is not",
+        ),
+        (
+            edit(
+                &line(KEYCHAIN_SCRIPT[11]),
+                &format!(
+                    "{}{}",
+                    line(KEYCHAIN_SCRIPT[11]),
+                    line("security find-identity -v -p codesigning")
+                ),
+            ),
+            keychain,
+        ),
+        (
+            // The import would print the identity's name.
+            edit(
+                KEYCHAIN_SCRIPT[9],
+                &KEYCHAIN_SCRIPT[9].replace(" >/dev/null 2>&1", ""),
+            ),
+            keychain,
+        ),
+        (
+            edit(
+                &line(KEYCHAIN_SCRIPT[1]),
+                &format!("{}{}", line(KEYCHAIN_SCRIPT[1]), line("set -x")),
+            ),
+            keychain,
+        ),
+        (edit(&line("umask 077"), ""), keychain),
+        (
+            edit(
+                &line(RECORD_SCRIPT[13]),
+                &format!(
+                    "{}{}",
+                    line(RECORD_SCRIPT[13]),
+                    line(r#"echo "X=1" >> "$GITHUB_ENV""#)
+                ),
+            ),
+            "the step `- name: Record the update archive's hash` is not",
+        ),
+        (
+            edit("        if: always()\n", ""),
+            "the step `- name: Remove the keychain and the key files` is not",
+        ),
+        (
+            edit(
+                "      - name: Sign, notarise and staple\n",
+                "      - name: Sign, notarise and staple\n        continue-on-error: true\n",
+            ),
+            "the step `- name: Sign, notarise and staple` is not",
+        ),
+        (
+            edit(
+                "          retention-days: 1\n",
+                "          retention-days: 90\n",
+            ),
+            "the step `- name: Upload the signed image` is not",
+        ),
+        (
+            edit(
+                "    environment: developer-id\n",
+                "    environment: release\n",
+            ),
+            "the job `sign`'s job-level lines are",
+        ),
+        (
+            edit("    timeout-minutes: 80\n", "    timeout-minutes: 600\n"),
+            "the job `sign`'s job-level lines are",
+        ),
+        (
+            edit("          pin=f16cd3c5", "          pin=e16cd3c5"),
+            "the step `- name: Make sure the Developer ID intermediate is present` is not",
+        ),
+        // A job-level key after the step list: a shell that traces every
+        // script of the job.
+        (
+            edit(
+                &format!("          {}\n          fi\n", CLEAN_UP_SCRIPT[3]),
+                &format!(
+                    "          {}\n          fi\n    defaults:\n      run:\n        shell: bash -x {{0}}\n",
+                    CLEAN_UP_SCRIPT[3]
+                ),
+            ),
+            "the job `sign`'s keys are",
+        ),
+        (
+            edit(
+                &format!("          {}\n          fi\n", CLEAN_UP_SCRIPT[3]),
+                &format!(
+                    "          {}\n          fi\n    continue-on-error: true\n",
+                    CLEAN_UP_SCRIPT[3]
+                ),
+            ),
+            "the job `sign`'s keys are",
+        ),
+    ];
+    assert_cases(check, std::slice::from_ref(&good), &failing);
+    Ok(())
+}
+
+/// `release.yml` sets no top-level `defaults:`: a default shell there (for
+/// example one that traces) would reach every job's scripts unseen by the
+/// steps' pins.
+#[test]
+fn the_release_workflow_has_no_top_level_defaults() -> Result<(), Box<dyn std::error::Error>> {
+    let good = release_text()?.replace("\r\n", "\n");
+    assert_eq!(top_level_defaults_problems(&good), Vec::<String>::new());
+    assert_cases(
+        top_level_defaults_problems,
+        std::slice::from_ref(&good),
+        &[
+            (
+                good.replace(
+                    "\njobs:\n",
+                    "\ndefaults:\n  run:\n    shell: bash -x {0}\n\njobs:\n",
+                ),
+                "release.yml has a top-level `defaults:`",
+            ),
+            (
+                good.replace("\njobs:\n", "\n\"defaults\": {}\n\njobs:\n"),
+                "release.yml has a top-level `defaults:`",
+            ),
+        ],
+    );
+    Ok(())
+}
+
+/// The lines of `workflow` that call `gh release`, trimmed: only
+/// `attach`'s upload, once.
+fn release_call_problems(workflow: &str) -> Vec<String> {
+    let calls: Vec<&str> = workflow
+        .lines()
+        .filter(|l| is_code(l) && code_of(l).contains("gh release"))
+        .map(code_of)
+        .collect();
+    if calls == [ATTACH_SCRIPT[7]] {
+        Vec::new()
+    } else {
+        vec![format!(
+            "the lines that call `gh release` are {calls:?}, not only [`{}`]",
+            ATTACH_SCRIPT[7]
+        )]
+    }
+}
+
+/// `attach` is exactly its four steps (download, the draft check, the
+/// upload, the read-back) and the only job of `release.yml` that calls
+/// `gh release`: the draft gets exactly the signed files, by this job
+/// alone, and stays a draft.
+#[test]
+fn the_attach_job_runs_exactly_these_steps() -> Result<(), Box<dyn std::error::Error>> {
+    let good = release_text()?.replace("\r\n", "\n");
+    let check = |w: &str| {
+        let mut problems = pinned_job_problems(w, "attach", &ATTACH_JOB_LINES, &ATTACH_STEPS);
+        problems.extend(release_call_problems(w));
+        problems
+    };
+    assert_eq!(check(&good), Vec::<String>::new(), "release.yml");
+
+    let edit = |from: &str, to: &str| replace_in_job(&good, "attach", from, to);
+    let upload = ATTACH_SCRIPT[7];
+    let failing = [
+        (
+            edit(upload, &format!("{upload} --clobber")),
+            "the step `- name: Attach the files` is not",
+        ),
+        (
+            edit(
+                &format!("          {upload}\n"),
+                &format!(
+                    "          {upload}\n          gh release edit --repo \"$GITHUB_REPOSITORY\" \"$GITHUB_REF_NAME\" --draft=false\n"
+                ),
+            ),
+            "the step `- name: Attach the files` is not",
+        ),
+        (
+            edit(&format!("          {}\n", FIND_DRAFT_SCRIPT[8]), ""),
+            "the step `- name: Find the draft` is not",
+        ),
+        (
+            edit(
+                "      contents: write\n",
+                "      contents: write\n      id-token: write\n",
+            ),
+            "the job `attach`'s job-level lines are",
+        ),
+        (
+            edit("    needs: [publish, sign]\n", "    needs: [publish]\n"),
+            "the job `attach`'s job-level lines are",
+        ),
+        (
+            // `attach` is the file's last job; the text has no final line
+            // break.
+            format!("{good}\n      - run: true\n"),
+            "`attach` has 5 steps, not 4",
+        ),
+        (
+            replace_in_job(
+                &good,
+                "publish",
+                "          generate_release_notes: true\n",
+                &format!("          generate_release_notes: true\n      - run: {upload}\n"),
+            ),
+            "the lines that call `gh release` are",
+        ),
+    ];
+    assert_cases(check, std::slice::from_ref(&good), &failing);
+    Ok(())
+}
+
+/// What is wrong with the order in `sign`: the hash step not before every
+/// step that names a credential, or naming one itself.
+fn hash_before_key_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((at, job)) = job_by_key(&lines, "sign") else {
+        return vec!["no job has the key `sign`".to_owned()];
+    };
+    let steps = job_steps(job, at);
+    let names_one = |s: &[&str]| s.iter().any(|l| l.to_lowercase().contains("secrets"));
+    let hash = steps
+        .iter()
+        .position(|s| step_code(s)[0] == HAND_OVER_STEPS[3].0);
+    let key = steps.iter().position(|s| names_one(s));
+    match (hash, key) {
+        (Some(h), Some(k)) if h < k => Vec::new(),
+        _ => vec![format!(
+            "in `sign` the hash step (step {hash:?}) does not come before the first step that names a credential (step {key:?})"
+        )],
+    }
+}
+
+/// In `sign` the downloaded archive is compared with the image job's
+/// output before any step holds a credential: a wrong archive fails while
+/// no credential is in any step's environment.
+#[test]
+fn the_hash_is_checked_before_the_key() -> Result<(), Box<dyn std::error::Error>> {
+    let good = release_text()?.replace("\r\n", "\n");
+    assert_eq!(hash_before_key_problems(&good), Vec::<String>::new());
+
+    let edit = |from: &str, to: &str| replace_in_job(&good, "sign", from, to);
+    let hash_step = format!("      {}\n", HAND_OVER_STEPS[3].0);
+    let late = "does not come before the first step that names a credential";
+    let failing = [
+        (
+            edit(
+                &hash_step,
+                &format!(
+                    "      - name: early\n        env:\n          {}\n        run: true\n{hash_step}",
+                    SIGNING_SECRETS[0].0
+                ),
+            ),
+            late,
+        ),
+        (
+            // The hash step itself names a credential.
+            edit(
+                &format!("{hash_step}        env:\n"),
+                &format!(
+                    "{hash_step}        env:\n          {}\n",
+                    SIGNING_SECRETS[0].0
+                ),
+            ),
+            late,
+        ),
+        (edit(&hash_step, "      - name: Compare\n"), late),
+    ];
+    assert_cases(
+        hash_before_key_problems,
+        std::slice::from_ref(&good),
+        &failing,
+    );
+    Ok(())
+}
+
+/// What is wrong with where `release.yml` names credentials: the token
+/// `secrets` (any case, comments included) anywhere but on the seven lines
+/// of [`SIGNING_SECRETS`], or one of them not in the `env:` of exactly its
+/// own step of `sign`.
+fn secret_reach_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut problems = Vec::new();
+    let total: usize = lines
+        .iter()
+        .map(|l| l.to_lowercase().matches("secrets").count())
+        .sum();
+    if total != SIGNING_SECRETS.len() {
+        problems.push(format!(
+            "the token `secrets` occurs {total} times in release.yml, not {}",
+            SIGNING_SECRETS.len()
+        ));
+    }
+    let Some((at, job)) = job_by_key(&lines, "sign") else {
+        problems.push("no job has the key `sign`".to_owned());
+        return problems;
+    };
+    let steps = job_steps(job, at);
+    for (line, step) in SIGNING_SECRETS {
+        let holders: Vec<&str> = steps
+            .iter()
+            .filter(|s| {
+                child(s, indent(s[0]) + 2, "env:")
+                    .is_some_and(|env| env[1..].iter().any(|l| code_of(l) == line))
+            })
+            .map(|s| step_code(s)[0])
+            .collect();
+        if holders != [step] {
+            problems.push(format!(
+                "`{line}` is in the `env:` of {holders:?}, not of [`{step}`]"
+            ));
+        }
+    }
+    problems
+}
+
+/// The seven credentials reach two steps of `sign` and no other: the
+/// certificate and its password the keychain's step, the profiles and the
+/// notary credential the step that writes them. The signing step, which
+/// runs the scripts, holds none.
+#[test]
+fn the_secrets_reach_two_steps_only() -> Result<(), Box<dyn std::error::Error>> {
+    let good = release_text()?.replace("\r\n", "\n");
+    assert_eq!(secret_reach_problems(&good), Vec::<String>::new());
+
+    let notary_id = SIGNING_SECRETS[5].0;
+    let failing = [
+        (
+            replace_in_job(
+                &good,
+                "sign",
+                "      - name: Sign, notarise and staple\n        env:\n",
+                &format!(
+                    "      - name: Sign, notarise and staple\n        env:\n          {notary_id}\n"
+                ),
+            ),
+            "`NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}` is in the `env:` of [\"- name: Write the profiles and the notary key\", \"- name: Sign, notarise and staple\"]",
+        ),
+        (
+            good.replace(&format!("          {notary_id}\n"), ""),
+            "the token `secrets` occurs 6 times",
+        ),
+        (
+            replace_in_job(
+                &good,
+                "attach",
+                "          GH_TOKEN: ${{ github.token }}\n",
+                "          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n",
+            ),
+            "occurs 10 times",
+        ),
+        (
+            good.replace("\njobs:\n", "\n# no secrets here\njobs:\n"),
+            "occurs 8 times",
+        ),
+    ];
+    assert_cases(secret_reach_problems, std::slice::from_ref(&good), &failing);
+    Ok(())
+}
+
+/// What is wrong with the Xcode the macOS jobs of `release.yml` select:
+/// in each of `macos-dmg`, `hand-over` and `sign`, not exactly one line
+/// that names `xcode-select`, whose script is [`XCODE_LINE`].
+fn xcode_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut problems = Vec::new();
+    for key in ["macos-dmg", "hand-over", "sign"] {
+        let Some((_, job)) = job_by_key(&lines, key) else {
+            problems.push(format!("no job has the key `{key}`"));
+            continue;
+        };
+        let selects: Vec<&str> = step_code(job)
+            .into_iter()
+            .filter(|c| c.contains("xcode-select"))
+            .collect();
+        let once = matches!(selects[..], [select]
+            if select.strip_prefix("- ").unwrap_or(select).strip_prefix("run: ") == Some(XCODE_LINE));
+        if !once {
+            problems.push(format!(
+                "the job `{key}` selects Xcode with {selects:?}, not once with `{XCODE_LINE}`"
+            ));
+        }
+    }
+    problems
+}
+
+/// The job that builds what is signed, the hand-over and the signing job
+/// select the same Xcode.
+#[test]
+fn every_macos_job_selects_the_same_xcode() -> Result<(), Box<dyn std::error::Error>> {
+    let good = release_text()?.replace("\r\n", "\n");
+    assert_eq!(xcode_problems(&good), Vec::<String>::new());
+    let older = XCODE_LINE.replace("26.5", "26.4");
+    assert_cases(
+        xcode_problems,
+        std::slice::from_ref(&good),
+        &[
+            (
+                replace_in_job(&good, "macos-dmg", XCODE_LINE, &older),
+                "the job `macos-dmg` selects Xcode with",
+            ),
+            (
+                replace_in_job(&good, "sign", XCODE_LINE, &older),
+                "the job `sign` selects Xcode with",
+            ),
+            (
+                replace_in_job(
+                    &good,
+                    "hand-over",
+                    &format!("        run: {XCODE_LINE}\n"),
+                    &format!("        run: {XCODE_LINE}\n      - run: sudo xcode-select --reset\n"),
+                ),
+                "the job `hand-over` selects Xcode with",
+            ),
+        ],
+    );
+    Ok(())
+}
 
 /// A step's code lines, trimmed, comments dropped.
 fn step_code<'a>(step: &[&'a str]) -> Vec<&'a str> {
@@ -4534,18 +6673,24 @@ fn whole_words(text: &str, word: &str) -> usize {
 
 /// A step's `run:` value: its `run:` line and every deeper line under it.
 fn run_value<'b, 'a>(step: &'b [&'a str]) -> &'b [&'a str] {
+    &step[run_range(step)]
+}
+
+/// Where in `step` its `run:` value lies ([`run_value`]); empty without
+/// `run:`.
+fn run_range(step: &[&str]) -> std::ops::Range<usize> {
     let key_indent = indent(step[0]) + 2;
     let Some(at) = step.iter().position(|l| {
         let code = code_of(l);
         code.starts_with("- run:") || (code.starts_with("run:") && indent(l) == key_indent)
     }) else {
-        return &[];
+        return 0..0;
     };
     let end = step[at + 1..]
         .iter()
         .position(|l| is_code(l) && indent(l) <= key_indent)
         .map_or(step.len(), |p| at + 1 + p);
-    &step[at..end]
+    at..end
 }
 
 /// What in the signing workflow could let an expression reach a shell:
@@ -5563,8 +7708,9 @@ fn clippy_names_the_network_entry_points() -> Result<(), Box<dyn std::error::Err
 }
 
 /// The product lines of the source at `path` that name a name lookup; a
-/// test file is not read. Comment lines are dropped by `product_lines`; a
-/// comment after code on the same line is read. The system's own lookup
+/// test file is not read. Comments are removed by `product_lines`, a
+/// comment after code on the same line too, so a name in a comment is not
+/// read. The system's own lookup
 /// is caught only as `getaddrinfo` or `GetAddrInfo`; one spelled otherwise
 /// is review's.
 fn name_lookup_lines(path: &str, text: &str) -> Vec<String> {
@@ -6406,5 +8552,856 @@ fn the_runtime_rule_paths_exist() -> Result<(), Box<dyn std::error::Error>> {
         std::slice::from_ref(&real),
         &failing,
     );
+    Ok(())
+}
+
+/// The files that may name a mask shape's own constructor in product code:
+/// the shape's module, where `MaskShape::of` turns a kind into a shape, and
+/// `hooks.rs`, built only under the `test-hooks` feature, whose
+/// `MaskBench::dental` and `three_panel` name a shape on purpose.
+const SHAPE_CONSTRUCTORS_ALLOWED_IN: [&str; 2] = [
+    "garim-render/src/mask_geometry/shape.rs",
+    "garim-render/src/hooks.rs",
+];
+
+/// The one product line of `pipeline/output.rs` that names `mask_kind`:
+/// the cover a pair is drawn with takes the pair's own kind.
+const PAIRS_KIND: &str = "mask_kind: pair.settings.render.mask_kind,";
+
+/// The product lines of `text`, a source at `path` (relative to `crates/`),
+/// that break "one mask kind per frame" (ADR-0025, amendment of
+/// 2026-12-13): a shape's own constructor (`MaskShape::dental(`,
+/// `MaskShape::three_panel(`) in `garim-app/src` or `garim-render/src`
+/// outside [`SHAPE_CONSTRUCTORS_ALLOWED_IN`]; in `garim-app/src`,
+/// `MaskShape::of(` outside `pipeline/mod.rs` (where the gate builds its
+/// two shapes), `.with_mask(` anywhere (a cover gets its mask from its own
+/// settings' kind, `with_own_mask`), `MaskReady::new(` outside
+/// `source.rs` (the one gate the product starts), and in
+/// `pipeline/output.rs` `mask_kind` on any line but [`PAIRS_KIND`] (the
+/// output draws a pair with the kind its trust test read, and no other).
+/// Test module files and `#[cfg(test)]` items are not read; neither are
+/// other crates, tests, benches or examples. By text, one line at a time:
+/// a net for slips.
+fn one_mask_kind_violations(path: &str, text: &str) -> Vec<String> {
+    let app = path.starts_with("garim-app/src/");
+    if !(app || path.starts_with("garim-render/src/")) || is_test_module_file(path) {
+        return Vec::new();
+    }
+    let output = path == "garim-app/src/pipeline/output.rs";
+    product_lines(text)
+        .into_iter()
+        .filter(|line| {
+            let constructor = (line.contains("MaskShape::dental(")
+                || line.contains("MaskShape::three_panel("))
+                && !SHAPE_CONSTRUCTORS_ALLOWED_IN.contains(&path);
+            let of = line.contains("MaskShape::of(") && path != "garim-app/src/pipeline/mod.rs";
+            let gate = line.contains("MaskReady::new(") && path != "garim-app/src/source.rs";
+            let kind = output && line.contains("mask_kind") && line != PAIRS_KIND;
+            constructor || kind || (app && (of || line.contains(".with_mask(") || gate))
+        })
+        .map(|line| format!("{path}: {line}"))
+        .collect()
+}
+
+/// The product lines of `garim-app/src` that name `pattern`, as `path: line`.
+fn app_product_lines_naming(sources: &[(String, String)], pattern: &str) -> Vec<String> {
+    sources
+        .iter()
+        .filter(|(path, _)| path.starts_with("garim-app/src/") && !is_test_module_file(path))
+        .flat_map(|(path, text)| {
+            product_lines(text)
+                .into_iter()
+                .filter(|line| line.contains(pattern))
+                .map(move |line| format!("{path}: {line}"))
+        })
+        .collect()
+}
+
+/// One mask kind per frame, by text: the drawing and the trust test get
+/// their shape from the frame's kind, so no product line names a shape's
+/// own constructor or hands a cover a shape beside its settings; the gate
+/// builds its shapes once, in `MaskReady::new`, which the product calls
+/// once (ADR-0025, amendment of 2026-12-13).
+#[test]
+fn one_mask_kind_per_frame_by_text() -> Result<(), Box<dyn std::error::Error>> {
+    // Each pattern caught on a planted line, with LF and with CRLF.
+    let planted = [
+        ("garim-app/src/artwork.rs", "let s = MaskShape::dental();"),
+        (
+            "garim-render/src/frame_cover.rs",
+            "let s = MaskShape::three_panel()?;",
+        ),
+        (
+            "garim-app/src/pipeline/inference.rs",
+            "let s = MaskShape::of(kind);",
+        ),
+        (
+            "garim-app/src/artwork.rs",
+            "FrameCover::new(size, render, covers)?.with_mask(shape)",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "let gate = pipeline::MaskReady::new();",
+        ),
+        (
+            "garim-app/src/pipeline/output.rs",
+            "let render = RenderSettings { mask_kind: current.render.mask_kind, ..current.render };",
+        ),
+    ];
+    for (path, line) in planted {
+        for ending in ["\n", "\r\n"] {
+            let text = format!("fn a() {{{ending}{line}{ending}}}{ending}");
+            assert_eq!(
+                one_mask_kind_violations(path, &text).len(),
+                1,
+                "{path}: {line:?}"
+            );
+        }
+    }
+    // Allowed: the named places, comments, test items and test files, and
+    // the crates the rule does not cover.
+    let allowed = [
+        (
+            "garim-render/src/mask_geometry/shape.rs",
+            "MaskKind::Dental => MaskShape::dental(),",
+        ),
+        (
+            "garim-render/src/hooks.rs",
+            "MaskBench::with_shape(MaskShape::dental()?, frame)",
+        ),
+        (
+            "garim-app/src/pipeline/mod.rs",
+            "let shape = MaskShape::of(kind);",
+        ),
+        ("garim-app/src/source.rs", "pipeline::MaskReady::new(),"),
+        (
+            "garim-app/src/artwork.rs",
+            "// MaskShape::dental() is named in a comment",
+        ),
+        (
+            "garim-app/src/pipeline/mod.rs",
+            "#[cfg(test)]\nfn t() { MaskReady::new(); }",
+        ),
+        (
+            "garim-app/src/window/app/tests.rs",
+            "pipeline::MaskReady::new(),",
+        ),
+        (
+            "garim-app/tests/pipeline/support.rs",
+            "x.with_mask(MaskShape::dental())",
+        ),
+        (
+            "garim-render/benches/cover.rs",
+            "x.with_mask(MaskShape::dental())",
+        ),
+        ("garim-render/src/frame_cover.rs", "self.with_mask(shape)"),
+        (
+            "garim-app/src/pipeline/output.rs",
+            "mask_kind: pair.settings.render.mask_kind,",
+        ),
+        (
+            "garim-app/src/pipeline/output.rs",
+            "#[cfg(test)]\nfn t() { let k = r.mask_kind; }",
+        ),
+    ];
+    for (path, line) in allowed {
+        let text = format!("{line}\n");
+        let found = one_mask_kind_violations(path, &text);
+        assert!(found.is_empty(), "{path}: {found:?}");
+    }
+    let mut sources = crate_sources("garim-app")?;
+    sources.extend(crate_sources("garim-render")?);
+    let found: Vec<_> = sources
+        .iter()
+        .flat_map(|(path, text)| one_mask_kind_violations(path, text))
+        .collect();
+    assert!(found.is_empty(), "{found:?}");
+    // The gate builds its shapes in one line, and the product makes one gate.
+    let of = app_product_lines_naming(&sources, "MaskShape::of(");
+    let expected_of = ["garim-app/src/pipeline/mod.rs: let shape = MaskShape::of(kind);"];
+    assert_eq!(of, expected_of, "{of:?}");
+    // The output names the kind once: where it reads the pair's.
+    let kinds = app_product_lines_naming(&sources, "mask_kind");
+    let in_output: Vec<_> = kinds
+        .iter()
+        .filter(|line| line.starts_with("garim-app/src/pipeline/output.rs: "))
+        .collect();
+    assert_eq!(
+        in_output,
+        [&format!("garim-app/src/pipeline/output.rs: {PAIRS_KIND}")],
+        "{in_output:?}"
+    );
+    let new = app_product_lines_naming(&sources, "MaskReady::new(");
+    assert_eq!(
+        new,
+        ["garim-app/src/source.rs: pipeline::MaskReady::new(),"],
+        "{new:?}"
+    );
+    Ok(())
+}
+
+/// The one product line that gives `Covering::Off` as a value: the window's
+/// 비활성 segment, the one control that switches covering off (ADR-0004,
+/// amendment of 2026-12-13).
+const COVERING_OFF_GIVEN: (&str, &str) = (
+    "garim-app/src/window/controls.rs",
+    "now_covering = Covering::Off;",
+);
+
+/// The one product assignment to a `covering` field: in `garim-app/src`,
+/// the only line with `.covering =` (not `==`) is this one, once, in
+/// `window/app.rs`, its right side the bare `covering` bound from the
+/// controls' report (`if let Some(covering) = output.covering`). The other
+/// writes text can see are refused everywhere in `garim-app/src`
+/// ([`writes_covering_otherwise`]): `&mut self.covering`, and a line naming
+/// `covering` with `mem::replace`, `mem::swap` or `mem::take`.
+const COVERING_ASSIGNED: (&str, &str) =
+    ("garim-app/src/window/app.rs", "self.covering = covering;");
+
+/// The product lines that give a `covering:` field a value: `On` where
+/// `UserSettings` builds `pipeline::Settings` (`pipeline_with`) and where
+/// `App::new` sets the window's switch; `App::pipeline_settings`, the one
+/// builder of the pipeline's snapshot, from that switch; the inference
+/// thread handing the snapshot's switch to the policy's `PolicyInput`; and
+/// the controls' report of a change.
+const COVERING_VALUES: [(&str, &str); 5] = [
+    (
+        "garim-app/src/pipeline/inference.rs",
+        "covering: settings.covering,",
+    ),
+    ("garim-app/src/settings.rs", "covering: Covering::On,"),
+    ("garim-app/src/window/app.rs", "covering: Covering::On,"),
+    ("garim-app/src/window/app.rs", "covering: self.covering,"),
+    (
+        "garim-app/src/window/controls.rs",
+        "covering: (now_covering != covering).then_some(now_covering),",
+    ),
+];
+
+/// The product lines of `text`, a source at `path` (relative to `crates/`),
+/// that could switch covering off other than by the window's control
+/// (ADR-0004, amendment of 2026-12-13): in every crate's `src`,
+/// `Covering::Off` named other than by reading it ([`gives_off`]), spelled
+/// another way ([`spells_off_otherwise`]), the type aliased
+/// ([`aliases_covering`]), and, in a file that defines or implements
+/// `Covering`, `Self::Off` given as a value; in `garim-app/src`, also every
+/// line of [`app_line_could_switch`]. A line of
+/// [`COVERING_OFF_GIVEN`], [`COVERING_ASSIGNED`] or [`COVERING_VALUES`] is
+/// allowed once in its own file; a second copy, or the same line in another
+/// file, is found, so a new way to the switch fails here and is looked at.
+/// Test module files and `#[cfg(test)]` items are not read; neither are
+/// tests, benches or examples. By text, one line at a time: a net for
+/// slips, not a proof.
+fn covering_off_violations(path: &str, text: &str) -> Vec<String> {
+    let product = path.split('/').nth(1) == Some("src") && !is_test_module_file(path);
+    if !product {
+        return Vec::new();
+    }
+    let app = path.starts_with("garim-app/src/");
+    let mut allowed: Vec<&str> = [COVERING_OFF_GIVEN, COVERING_ASSIGNED]
+        .iter()
+        .chain(COVERING_VALUES.iter())
+        .filter(|(file, _)| *file == path)
+        .map(|(_, line)| *line)
+        .collect();
+    let lines = product_lines(text);
+    // Inside `Covering`'s own definition or impls, `Self::Off` is the value.
+    let own_impl = path == "garim-core/src/signal.rs"
+        || lines
+            .iter()
+            .any(|line| line.contains("for Covering") || line.contains("impl Covering"));
+    let mut found = Vec::new();
+    for line in lines {
+        let self_off = own_impl
+            && line
+                .match_indices("Self::Off")
+                .any(|(at, found)| !reads_at(&line, at, found.len()));
+        let caught = gives_off(&line)
+            || spells_off_otherwise(&line)
+            || aliases_covering(&line)
+            || self_off
+            || (app && app_line_could_switch(&line));
+        if !caught {
+            continue;
+        }
+        // Each allowed line is used up by its first copy.
+        match allowed.iter().position(|allow| *allow == line) {
+            Some(at) => {
+                allowed.remove(at);
+            }
+            None => found.push(format!("{path}: {line}")),
+        }
+    }
+    found
+}
+
+/// Whether `line` names `Covering::Off` other than by reading it (a
+/// comparison, `== Covering::Off` or `!= Covering::Off`, or a `match` arm,
+/// `Covering::Off =>`), or brings `Covering`'s variants into scope
+/// (`Covering::*`, `Covering::{`), after which a bare `Off` could give the
+/// value unseen. Any other mention gives a field, a binding or an argument
+/// the value. For every crate's product code.
+fn gives_off(line: &str) -> bool {
+    let variants = line.contains("Covering::*") || line.contains("Covering::{");
+    variants
+        || line
+            .match_indices("Covering::Off")
+            .any(|(at, found)| !reads_at(line, at, found.len()))
+}
+
+/// Whether the `len` bytes at `at` of `line` are read, not given: after
+/// `==` or `!=`, or before `=>` (a `match` arm).
+fn reads_at(line: &str, at: usize, len: usize) -> bool {
+    let before = line[..at].trim_end();
+    let after = line[at + len..].trim_start();
+    before.ends_with("==") || before.ends_with("!=") || after.starts_with("=>")
+}
+
+/// Whether `line` names a variant `Off` through a path the type's name
+/// does not lead: a qualified path (`<Covering>::Off`, any `>::Off`) or a
+/// macro's (`$t::Off`, `$crate::…::Off`). Read or given alike: no product
+/// line spells a variant so, and one that does is looked at.
+fn spells_off_otherwise(line: &str) -> bool {
+    let path_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '$';
+    line.match_indices("::Off").any(|(at, found)| {
+        let next = line[at + found.len()..].chars().next();
+        if next.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return false;
+        }
+        let before = &line[..at];
+        let path = &before[before.trim_end_matches(path_char).len()..];
+        before.ends_with('>') || path.contains('$')
+    })
+}
+
+/// Whether `line` names `Covering` under another name, after which that
+/// name's `Off` gives the value unseen: a `type` whose path ends in
+/// `Covering` (`type C = garim_core::Covering;`), or `Covering as` in a
+/// `use` (on its line or in a group spread over lines). For every crate's
+/// product code; a plain `use … Covering;` or a group naming it stays
+/// allowed.
+fn aliases_covering(line: &str) -> bool {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let typed = line.split_whitespace().any(|word| word == "type")
+        && line.contains('=')
+        && line
+            .strip_suffix("Covering;")
+            .is_some_and(|head| !head.ends_with(ident));
+    let renamed = line
+        .match_indices("Covering as ")
+        .any(|(at, _)| !line[..at].ends_with(ident));
+    typed || renamed
+}
+
+/// Whether `line`, product code of `garim-app/src`, could set covering
+/// off: `Covering::Off` named at all, `Covering`'s variants imported whole
+/// or in a group, the type re-exported (a `pub use` line naming it), a
+/// `covering` field given a value ([`gives_covering_value`]), assigned
+/// ([`assigns_covering`]), written another way
+/// ([`writes_covering_otherwise`]) or named bare ([`names_covering_bare`]).
+fn app_line_could_switch(line: &str) -> bool {
+    let named = ["Covering::Off", "Covering::*", "Covering::{"]
+        .iter()
+        .any(|pattern| line.contains(pattern));
+    let reexport = line.starts_with("pub") && line.contains(" use ") && line.contains("Covering");
+    named
+        || reexport
+        || gives_covering_value(line)
+        || assigns_covering(line)
+        || writes_covering_otherwise(line)
+        || names_covering_bare(line)
+}
+
+/// Whether `line` could write `App`'s switch other than by assignment: a
+/// mutable borrow (`&mut self.covering`), or the standard library's
+/// `mem::replace`, `mem::swap` or `mem::take` on a line naming `covering`.
+fn writes_covering_otherwise(line: &str) -> bool {
+    let swaps = ["mem::replace", "mem::swap", "mem::take"]
+        .iter()
+        .any(|call| line.contains(call));
+    line.contains("&mut self.covering") || (swaps && line.contains("covering"))
+}
+
+/// Whether the `covering` found at byte `at` of `line` is the name itself,
+/// not the end of another (`skipped_not_covering`, `now_covering`) nor a
+/// field read (`settings.covering`).
+fn own_covering(line: &str, at: usize) -> bool {
+    let before = line[..at].chars().next_back();
+    !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
+
+/// Whether `line` gives a `covering:` field a value. A declaration
+/// (`covering: Covering,`, `covering: Option<Covering>,`, a parameter
+/// `covering: Covering)`) names a type and gives none.
+fn gives_covering_value(line: &str) -> bool {
+    line.match_indices("covering:").any(|(at, found)| {
+        let rest = line[at + found.len()..].trim_start();
+        let declared = (rest.starts_with("Covering") && !rest.starts_with("Covering::"))
+            || rest.starts_with("Option<Covering>");
+        own_covering(line, at) && !declared
+    })
+}
+
+/// Whether `line` assigns a `covering` field (`.covering =`, not `==`).
+fn assigns_covering(line: &str) -> bool {
+    line.match_indices(".covering =")
+        .any(|(at, found)| !line[at + found.len()..].starts_with('='))
+}
+
+/// Whether `line` names `covering` bare before `,`, `}` or the line's end:
+/// a shorthand field init, which can hand a `covering` field any binding of
+/// that name. Text cannot tell it from a tuple element or a pattern in the
+/// same place, so all are refused; the product's parameters and tuples
+/// named `covering` end in `)`, `:` or `;`, which a shorthand init cannot.
+fn names_covering_bare(line: &str) -> bool {
+    line.match_indices("covering").any(|(at, found)| {
+        let rest = line[at + found.len()..].trim_start();
+        own_covering(line, at)
+            && (rest.starts_with(',') || rest.starts_with('}') || rest.is_empty())
+    })
+}
+
+/// The product lines of `sources` (`src`, outside test modules) that
+/// `test` picks, as `path: line`.
+fn product_src_lines(sources: &[(String, String)], test: fn(&str) -> bool) -> Vec<String> {
+    sources
+        .iter()
+        .filter(|(path, _)| path.split('/').nth(1) == Some("src") && !is_test_module_file(path))
+        .flat_map(|(path, text)| {
+            product_lines(text)
+                .into_iter()
+                .filter(|line| test(line))
+                .map(move |line| format!("{path}: {line}"))
+        })
+        .collect()
+}
+
+/// Only the window's control switches covering off (ADR-0004, amendment of
+/// 2026-12-13): `Covering::Off` is given as a value on one product line, in
+/// `window/controls.rs`; `App`'s switch is assigned only from the controls'
+/// report and starts `On`; and `covering:` is given a value only on the
+/// lines of [`COVERING_VALUES`].
+#[test]
+fn only_the_windows_control_switches_covering_off() -> Result<(), Box<dyn std::error::Error>> {
+    // Each pattern caught on a planted line, with LF and with CRLF, in a
+    // file that also holds that file's allowed lines.
+    let planted = [
+        // (1) `Covering::Off` as a value: a second copy of the control's
+        // line, another line in its file, and any other file or crate.
+        (
+            "garim-app/src/window/controls.rs",
+            "now_covering = Covering::Off;",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "let off = Covering::Off;",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "now_covering = Covering::Off;",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "settings.covering = Covering::Off;",
+        ),
+        ("garim-app/src/settings.rs", "covering: Covering::Off,"),
+        (
+            "garim-render/src/frame_cover.rs",
+            "draw(frame, Covering::Off)",
+        ),
+        (
+            "garim-core/src/policy.rs",
+            "let input = PolicyInput { covering: Covering::Off, ..*input };",
+        ),
+        ("garim-core/src/policy/hold.rs", "let off = Covering::Off;"),
+        (
+            "garim-vision/src/tracker.rs",
+            "input.covering = Covering::Off;",
+        ),
+        (
+            "garim-vcam/src/lib.rs",
+            "let c = if a { Covering::Off } else { b };",
+        ),
+        // `matches!` on the line does not make `Covering::Off` a read.
+        (
+            "garim-core/src/policy.rs",
+            "let c = matches!(a, B).then_some(Covering::Off);",
+        ),
+        // Variant imports, aliases and re-exports.
+        (
+            "garim-app/src/window/app.rs",
+            "use garim_core::Covering::*;",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "use garim_core::Covering::{Off, On};",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "use garim_core::Covering as C;",
+        ),
+        (
+            "garim-render/src/frame_cover.rs",
+            "use garim_core::Covering::*;",
+        ),
+        (
+            "garim-vision/src/lib.rs",
+            "use garim_core::Covering::{Off, On};",
+        ),
+        (
+            "garim-core/src/policy.rs",
+            "use crate::signal::Covering::{Off};",
+        ),
+        ("garim-app/src/pipeline/mod.rs", "type Switch = Covering;"),
+        (
+            "garim-app/src/pipeline/mod.rs",
+            "pub use garim_core::Covering;",
+        ),
+        (
+            "garim-app/src/pipeline/mod.rs",
+            "pub(crate) use garim_core::{Covering, PolicyOutput};",
+        ),
+        // (2) `App`'s switch: another value, a second copy, another file.
+        (
+            "garim-app/src/window/app.rs",
+            "self.covering = Covering::Off;",
+        ),
+        ("garim-app/src/window/app.rs", "self.covering = covering;"),
+        (
+            "garim-app/src/window/controls.rs",
+            "self.covering = covering;",
+        ),
+        (
+            "garim-app/src/window/settings_view.rs",
+            "self.covering = other;",
+        ),
+        // (3) A `covering:` value other than the listed lines, a second
+        // copy of one, or one in another file.
+        ("garim-app/src/settings.rs", "covering: off,"),
+        ("garim-app/src/keeper.rs", "covering: Covering::On,"),
+        ("garim-app/src/window/app.rs", "covering: Covering::On,"),
+        ("garim-app/src/window/app.rs", "covering: self.covering,"),
+        (
+            "garim-app/src/pipeline/output.rs",
+            "covering: settings.covering,",
+        ),
+        (
+            "garim-app/src/keeper.rs",
+            "let s = Settings { covering: Default::default(), ..s };",
+        ),
+        (
+            "garim-app/src/keeper.rs",
+            "covering: if off { a } else { b },",
+        ),
+        // (4) Any other assignment, and a bare `covering` where a
+        // shorthand init could stand.
+        ("garim-app/src/window/app.rs", "s.covering = flipped;"),
+        (
+            "garim-app/src/window/app.rs",
+            "settings.covering = Covering::On;",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "next.covering = current.covering;",
+        ),
+        ("garim-app/src/window/controls.rs", "covering,"),
+        (
+            "garim-app/src/keeper.rs",
+            "let s = Settings { covering, ..s };",
+        ),
+        (
+            "garim-app/src/keeper.rs",
+            "Settings { face_lost, covering }",
+        ),
+        (
+            "garim-app/src/keeper.rs",
+            "let Settings { covering, .. } = s;",
+        ),
+        // Other spellings of the value, in any crate: an alias of the type
+        // under another name, a qualified path, `Self::Off` where
+        // `Covering` is defined or implemented, and a macro's `$t::Off`.
+        (
+            "garim-render/src/frame_cover.rs",
+            "type C = garim_core::Covering;",
+        ),
+        (
+            "garim-core/src/policy.rs",
+            "pub(crate) type Switch = crate::signal::Covering;",
+        ),
+        ("garim-vision/src/lib.rs", "use garim_core::Covering as C;"),
+        (
+            "garim-core/src/policy.rs",
+            "use crate::signal::{Covering as C, PolicyOutput};",
+        ),
+        ("garim-render/src/frame_cover.rs", "Covering as C,"),
+        (
+            "garim-render/src/frame_cover.rs",
+            "draw(frame, <Covering>::Off)",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "let c = <garim_core::Covering>::Off;",
+        ),
+        ("garim-core/src/policy.rs", "let c = <C>::Off;"),
+        ("garim-core/src/signal.rs", "let off = Self::Off;"),
+        (
+            "garim-core/src/policy.rs",
+            "impl Not for Covering { fn not(self) -> Self { Self::Off } }",
+        ),
+        ("garim-render/src/lib.rs", "let c = $t::Off;"),
+        ("garim-app/src/window/app.rs", "x == $crate::Covering::Off"),
+        // Other writes of `App`'s field: a mutable borrow, and the
+        // standard library's replace, swap and take.
+        ("garim-app/src/window/app.rs", "flip(&mut self.covering);"),
+        (
+            "garim-app/src/window/app.rs",
+            "let was = std::mem::replace(&mut self.covering, next);",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "mem::swap(&mut a.covering, &mut b);",
+        ),
+        (
+            "garim-app/src/window/settings_view.rs",
+            "let c = core::mem::take(&mut s.covering);",
+        ),
+    ];
+    let allowed_in = |path: &str| -> Vec<&str> {
+        [COVERING_OFF_GIVEN, COVERING_ASSIGNED]
+            .iter()
+            .chain(COVERING_VALUES.iter())
+            .filter(|(file, _)| *file == path)
+            .map(|(_, line)| *line)
+            .collect()
+    };
+    for (path, line) in planted {
+        for ending in ["\n", "\r\n"] {
+            let mut lines = allowed_in(path);
+            lines.push(line);
+            let text = format!("fn a() {{{ending}{}{ending}}}{ending}", lines.join(ending));
+            let found = covering_off_violations(path, &text);
+            assert_eq!(found, [format!("{path}: {line}")], "{path}: {line:?}");
+        }
+    }
+    // Allowed: the listed lines in their files, declarations, comparisons,
+    // the parameters, tuples and patterns named `covering` that the window
+    // has, comments, test items and test files.
+    let mut allowed: Vec<(&str, &str)> = [COVERING_OFF_GIVEN, COVERING_ASSIGNED]
+        .into_iter()
+        .chain(COVERING_VALUES)
+        .collect();
+    allowed.extend([
+        ("garim-app/src/pipeline/mod.rs", "pub covering: Covering,"),
+        (
+            "garim-app/src/pipeline/output.rs",
+            "fn planned_bare_after_switch_back(pair: &Pair, covering: Covering) -> bool {",
+        ),
+        (
+            "garim-app/src/pipeline/output.rs",
+            "covering == Covering::On && pair.plan.policy() == PolicyOutput::NotCovering",
+        ),
+        (
+            "garim-app/src/pipeline/output.rs",
+            "if planned_bare_after_switch_back(pair, current.covering) {",
+        ),
+        (
+            "garim-app/src/pipeline/output.rs",
+            "let covering = context.shared.settings().covering;",
+        ),
+        (
+            "garim-app/src/pipeline/status.rs",
+            "skipped_not_covering: 0,",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "pub(crate) covering: Option<Covering>,",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "(user, covering): (&UserSettings, Covering),",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "let mut now_covering = covering;",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "if let Some(index) = style_control(ui, strings, style_row, (user.style, covering)) {",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "now_covering = Covering::On;",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "middle_control(ui, strings, slot, (&mut next, now_covering), pictures);",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "(style, covering): (CoverStyle, Covering),",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "let chosen = if covering == Covering::On {",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "(next, covering): (&mut UserSettings, Covering),",
+        ),
+        ("garim-app/src/window/app.rs", "covering: Covering,"),
+        (
+            "garim-app/src/window/app.rs",
+            "if let Some(covering) = output.covering {",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "if output.covering.is_some() && !sent {",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "let choices = ((&self.saved.user, self.covering), &mut self.pictures);",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "let (screen, shown) = (self.screen, (&user, camera, fill, self.covering));",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "(choices, pictures): ((&UserSettings, Covering), &mut EmojiPictures),",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "(user, camera, fill, covering): (",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "let shown = (user, camera, fill, auto_update, covering);",
+        ),
+        (
+            "garim-app/src/window/settings_view.rs",
+            "(user, camera, fill, auto_update, covering): Shown<'_>,",
+        ),
+        ("garim-app/src/window/settings_view.rs", "Covering,"),
+        (
+            "garim-app/src/window/settings_view.rs",
+            "if covering == Covering::On {",
+        ),
+        ("garim-app/src/pipeline/mod.rs", "use garim_core::Covering;"),
+        (
+            "garim-app/src/settings.rs",
+            "// covering: Covering::Off in a comment",
+        ),
+        (
+            "garim-app/src/pipeline/output.rs",
+            "#[cfg(test)]\nfn t() { let s = Settings { covering: Covering::Off, ..s }; }",
+        ),
+        (
+            "garim-app/src/window/app/tests.rs",
+            "covering: Covering::Off,",
+        ),
+        ("garim-app/tests/pipeline.rs", "covering: Covering::Off,"),
+        ("garim-app/examples/demo.rs", "covering: Covering::Off,"),
+        // `garim-core/src` reads the value: the variant, comparisons and
+        // a `match` arm.
+        ("garim-core/src/signal.rs", "Off,"),
+        (
+            "garim-core/src/policy.rs",
+            "if input.covering == Covering::Off && output != PolicyOutput::Neutral {",
+        ),
+        (
+            "garim-core/src/policy/hold.rs",
+            "} else if input.covering == Covering::Off {",
+        ),
+        (
+            "garim-core/src/policy.rs",
+            "if input.covering != Covering::Off {",
+        ),
+        (
+            "garim-core/src/policy.rs",
+            "Covering::Off => PolicyOutput::NotCovering,",
+        ),
+        (
+            "garim-core/src/policy/tests/hold.rs",
+            "m.rig.covering = Covering::Off;",
+        ),
+        ("garim-core/tests/alloc.rs", "covering: Covering::Off,"),
+        // `Self::Off` read where `Covering` is defined, and given in a file
+        // of another enum (the Linux helper's own `Off`); a type whose
+        // name only ends in `Covering`; the imports the product has.
+        ("garim-core/src/signal.rs", "if self == Self::Off {"),
+        ("garim-core/src/signal.rs", "Self::Off => \"off\","),
+        ("garim-app/src/linux_env.rs", "Self::Off => \"Off\","),
+        ("garim-app/src/linux_env.rs", "let mode = Self::Off;"),
+        (
+            "garim-render/src/lib.rs",
+            "type Cover = garim_core::NotCovering;",
+        ),
+        (
+            "garim-core/src/policy.rs",
+            "use crate::signal::{Covering, FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput};",
+        ),
+        (
+            "garim-app/src/window/controls.rs",
+            "use garim_core::{CoverStyle, Covering};",
+        ),
+        (
+            "garim-core/src/lib.rs",
+            "Covering, FREEZE_BOUND, FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput,",
+        ),
+    ]);
+    for (path, line) in allowed {
+        for ending in ["\n", "\r\n"] {
+            let text = format!("{line}{ending}");
+            let found = covering_off_violations(path, &text);
+            assert!(found.is_empty(), "{path}: {found:?}");
+        }
+    }
+    let crates = [
+        "garim-app",
+        "garim-capture",
+        "garim-core",
+        "garim-render",
+        "garim-vcam",
+        "garim-vision",
+    ];
+    let mut everywhere = Vec::new();
+    for name in crates {
+        everywhere.extend(crate_sources(name)?);
+    }
+    let found: Vec<_> = everywhere
+        .iter()
+        .flat_map(|(path, text)| covering_off_violations(path, text))
+        .collect();
+    assert!(found.is_empty(), "{found:?}");
+    // The allowed lines are each there, once: the rule above alone would
+    // also pass if one of them were gone.
+    let entry = |(path, line): (&str, &str)| format!("{path}: {line}");
+    let off = product_src_lines(&everywhere, gives_off);
+    assert_eq!(off, [entry(COVERING_OFF_GIVEN)], "{off:?}");
+    let app = crate_sources("garim-app")?;
+    let assigned = product_src_lines(&app, assigns_covering);
+    assert_eq!(assigned, [entry(COVERING_ASSIGNED)], "{assigned:?}");
+    let mut values = product_src_lines(&app, gives_covering_value);
+    values.sort();
+    let expected = COVERING_VALUES.map(entry);
+    assert_eq!(values, expected, "{values:?}");
+    // The one-line imports that name `Covering`, all plain: a new one is
+    // looked at here (the alias rule above refuses a renaming one).
+    let imports_covering = |line: &str| {
+        let import = ["use ", "pub use ", "pub(crate) use "]
+            .iter()
+            .any(|start| line.starts_with(start));
+        import && line.contains("Covering")
+    };
+    let mut imports = product_src_lines(&everywhere, imports_covering);
+    imports.sort();
+    let expected_imports = [
+        "garim-app/src/settings.rs: use garim_core::{CoverMargin, CoverStyle, Covering, FaceLostSetting};",
+        "garim-app/src/window/app.rs: use garim_core::{Covering, FrameSize};",
+        "garim-app/src/window/controls.rs: use garim_core::{CoverStyle, Covering};",
+        "garim-app/src/window/settings_view.rs: use garim_core::{CoverMargin, Covering};",
+        "garim-core/src/policy.rs: use crate::signal::{Covering, FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput};",
+    ];
+    assert_eq!(imports, expected_imports, "{imports:?}");
     Ok(())
 }

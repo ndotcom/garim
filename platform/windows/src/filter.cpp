@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later AND LGPL-2.1-or-later
 //
 // Written from Microsoft's DirectShow documentation (IBaseFilter, IPin,
 // IAMStreamConfig, IKsPropertySet, "Filter States", "Live Sources"), except
@@ -28,10 +28,17 @@
 //   Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301
 //   USA
 //
-// That is LGPL-2.1-or-later; the full licence text is the COPYING file of
-// that repository at that commit (also at
-// https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html). The adapted
-// functions are listed in THIRD_PARTY.md.
+// That is LGPL-2.1-or-later; the licence text, that repository's COPYING
+// file at that commit, is platform/windows/LICENSES/LGPL-2.1-or-later.txt.
+// The adapted functions are listed in THIRD_PARTY.md.
+//
+// Garim takes the adapted code under version 3 of the GNU Lesser General
+// Public License, as "any later version" allows, and conveys it in this
+// GPL-3.0-or-later program with none of that version's additional
+// permissions (GPL-3.0 section 7); version 3's text is
+// platform/windows/LICENSES/LGPL-3.0-or-later.txt.
+//
+// Adapted for Garim on 2026-11-30.
 
 #include "filter.h"
 
@@ -987,8 +994,9 @@ STDMETHODIMP Filter::Pin::Set(REFGUID, DWORD, void *, DWORD, void *,
 }
 
 // Adapted from libdshowcapture's OutputPin::Get, Copyright (C) 2023 Lain
-// Bailey, LGPL-2.1-or-later: see the notice at the top of this file. Both
-// consumers need *returned == 16.
+// Bailey, LGPL-2.1-or-later: see the notice at the top of this file.
+// A change to this function adds a dated line under "Adapted for Garim on".
+// Both consumers need *returned == 16.
 STDMETHODIMP Filter::Pin::Get(REFGUID set, DWORD id, void *, DWORD, void *data,
                               DWORD data_size, DWORD *returned) noexcept {
   if (set != AMPROPSETID_Pin) {
@@ -1016,6 +1024,7 @@ STDMETHODIMP Filter::Pin::Get(REFGUID set, DWORD id, void *, DWORD, void *data,
 // Adapted from libdshowcapture's OutputPin::QuerySupported, Copyright (C)
 // 2023 Lain Bailey, LGPL-2.1-or-later: see the notice at the top of this
 // file.
+// A change to this function adds a dated line under "Adapted for Garim on".
 STDMETHODIMP Filter::Pin::QuerySupported(REFGUID set, DWORD id,
                                          DWORD *support) noexcept {
   if (set != AMPROPSETID_Pin) {

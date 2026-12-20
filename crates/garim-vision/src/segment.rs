@@ -30,6 +30,57 @@ pub const SEGMENT_LEN: usize = SEGMENT_WIDTH * SEGMENT_HEIGHT;
 /// model pixel, row by row (NHWC).
 pub const SEGMENT_INPUT_LEN: usize = 3 * SEGMENT_LEN;
 
+/// Which bundled segmentation model a matte came from, and so its size
+/// (ADR-0028, amendment of 2026-12-14). Every size of the background
+/// effect's buffers and mattes is read from here.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SegmenterKind {
+    /// The Selfie Segmenter's landscape file ([`Segmenter`]): 256 x 144,
+    /// input in [0, 1].
+    Landscape,
+    /// The multiclass selfie segmenter ([`crate::MulticlassSegmenter`]):
+    /// 256 x 256, input in [-1, 1].
+    Multiclass,
+}
+
+impl SegmenterKind {
+    /// The model's input and output width, in model pixels.
+    pub const fn width(self) -> usize {
+        256
+    }
+
+    /// The model's input and output height, in model pixels.
+    pub const fn height(self) -> usize {
+        match self {
+            SegmenterKind::Landscape => SEGMENT_HEIGHT,
+            SegmenterKind::Multiclass => 256,
+        }
+    }
+
+    /// The number of weights a run of this kind writes, one per model
+    /// pixel, row by row.
+    #[expect(
+        clippy::len_without_is_empty,
+        reason = "a model's size, never zero; `len` matches `SEGMENT_LEN`"
+    )]
+    pub const fn len(self) -> usize {
+        self.width() * self.height()
+    }
+
+    /// The number of `f32`s [`segmenter_input_for`] writes for this kind:
+    /// R, G, B per model pixel, row by row (NHWC).
+    pub const fn input_len(self) -> usize {
+        3 * self.len()
+    }
+}
+
+/// The larger kind's [`SegmenterKind::len`]: a buffer of weights this long
+/// holds either kind's in its leading part.
+pub const SEGMENT_MAX_LEN: usize = SegmenterKind::Multiclass.len();
+/// The larger kind's [`SegmenterKind::input_len`]: an input box this long
+/// holds either kind's input in its leading part.
+pub const SEGMENT_MAX_INPUT_LEN: usize = SegmenterKind::Multiclass.input_len();
+
 const INPUT: &str = "input_1";
 const OUTPUT: &str = "segment_back";
 
@@ -43,24 +94,39 @@ const OUTPUT: &str = "segment_back";
 /// False when `input` is not [`SEGMENT_INPUT_LEN`] long or a row of the
 /// frame cannot be read; `input` then holds no usable picture.
 pub fn segmenter_input(frame: &Frame<'_>, input: &mut [f32]) -> bool {
+    input.len() == SEGMENT_INPUT_LEN && segmenter_input_for(SegmenterKind::Landscape, frame, input)
+}
+
+/// As [`segmenter_input`], for `kind`: model pixel (i, j) is the bilinear
+/// sample of the frame at x = i W / `kind.width()`, y = j H /
+/// `kind.height()` (corners on corners), each channel rounded to 8 bits,
+/// then scaled to [0, 1] (landscape) or to [-1, 1] as `2 v - 1`
+/// (multiclass: the file's metadata gives mean and std 127.5). Writes
+/// `input[..kind.input_len()]` and nothing past it, so one box of
+/// [`SEGMENT_MAX_INPUT_LEN`] serves both kinds. Allocates nothing.
+///
+/// False when `input` is shorter than `kind.input_len()` or a row of the
+/// frame cannot be read; the leading part then holds no usable picture.
+pub fn segmenter_input_for(kind: SegmenterKind, frame: &Frame<'_>, input: &mut [f32]) -> bool {
     match frame.format() {
         PixelFormat::Bgra8 => {}
     }
-    if input.len() != SEGMENT_INPUT_LEN {
+    let Some(input) = input.get_mut(..kind.input_len()) else {
         return false;
-    }
+    };
+    // `v * 1 + 0` is `v` exactly, so the landscape input is unchanged.
+    let (scale, offset) = match kind {
+        SegmenterKind::Landscape => (1.0, 0.0),
+        SegmenterKind::Multiclass => (2.0, -1.0),
+    };
     let size = frame.size();
     let (width, height) = (size.width() as f32, size.height() as f32);
-    for (j, row) in input
-        .as_chunks_mut::<{ 3 * SEGMENT_WIDTH }>()
-        .0
-        .iter_mut()
-        .enumerate()
-    {
-        let y = j as f32 * height / SEGMENT_HEIGHT as f32;
+    let (columns, rows) = (kind.width() as f32, kind.height() as f32);
+    for (j, row) in input.chunks_exact_mut(3 * kind.width()).enumerate() {
+        let y = j as f32 * height / rows;
         for (i, rgb) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-            match sample(frame, [i as f32 * width / SEGMENT_WIDTH as f32, y]) {
-                Ok(value) => *rgb = value,
+            match sample(frame, [i as f32 * width / columns, y]) {
+                Ok(value) => *rgb = value.map(|v| v * scale + offset),
                 Err(_) => return false,
             }
         }
@@ -97,14 +163,15 @@ pub struct Segmenter {
     seams: Seams,
 }
 
-/// Seams for this crate's tests, built only with `test-hooks`.
+/// Seams for this crate's tests, built only with `test-hooks`; the
+/// multiclass segmenter has the same.
 #[cfg(feature = "test-hooks")]
 #[derive(Default)]
-struct Seams {
+pub(crate) struct Seams {
     /// Treat the next reset of the run options as failed.
-    fail_next_reset: bool,
+    pub(crate) fail_next_reset: bool,
     /// Called with `true` just before the run and `false` just after it.
-    around_run: Option<fn(bool)>,
+    pub(crate) around_run: Option<fn(bool)>,
 }
 
 impl Segmenter {
@@ -241,7 +308,7 @@ impl Segmenter {
     }
 }
 
-fn segment_error(recovery: Recovery) -> StageError {
+pub(crate) fn segment_error(recovery: Recovery) -> StageError {
     StageError {
         stage: Stage::Segment,
         recovery,
@@ -268,13 +335,17 @@ fn buffers() -> Result<(Tensor<f32>, RunOptions<HasSelectedOutputs>), ort::Error
 /// and one output, with the batch dynamic (-1) or 1.
 fn check_model(session: &Session) -> bool {
     let (height, width) = (SEGMENT_HEIGHT as i64, SEGMENT_WIDTH as i64);
-    let declares = |outlets: &[Outlet], name: &str, channels: i64| {
-        let [outlet] = outlets else { return false };
-        let dtype = outlet.dtype();
-        let shape = dtype.tensor_shape().map(|s| &**s);
-        outlet.name() == name
-            && dtype.tensor_type() == Some(TensorElementType::Float32)
-            && matches!(shape, Some([-1 | 1, dims @ ..]) if dims == [height, width, channels])
-    };
-    declares(session.inputs(), INPUT, 3) && declares(session.outputs(), OUTPUT, 1)
+    declares(session.inputs(), INPUT, [height, width, 3])
+        && declares(session.outputs(), OUTPUT, [height, width, 1])
+}
+
+/// Whether `outlets` is exactly one f32 tensor named `name` of shape
+/// `[n, dims...]` with the batch `n` dynamic (-1) or 1.
+pub(crate) fn declares(outlets: &[Outlet], name: &str, dims: [i64; 3]) -> bool {
+    let [outlet] = outlets else { return false };
+    let dtype = outlet.dtype();
+    let shape = dtype.tensor_shape().map(|s| &**s);
+    outlet.name() == name
+        && dtype.tensor_type() == Some(TensorElementType::Float32)
+        && matches!(shape, Some([-1 | 1, rest @ ..]) if rest == dims)
 }

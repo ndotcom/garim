@@ -81,11 +81,12 @@ pub use macos::{SinkCamera, SystemUsage};
 pub use no_driver::NoDriver as SystemCamera;
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub use no_driver::system_camera;
-pub use reader_watch::ReaderWatch;
 #[cfg(not(any(target_os = "macos", windows)))]
 pub use reader_watch::system_reader_watch;
+pub use reader_watch::{ReaderWatch, reader_count_stale_after};
 pub use setup::{
-    DriverSetup, DriverSetupHandle, LAUNCH_STEP_LIMIT, SetupFailure, SetupSnapshot, Wake,
+    DriverSetup, DriverSetupHandle, FRESH_READ_WITHIN, LAUNCH_STEP_LIMIT, LastRead,
+    NOT_LISTED_VERDICT_WITHIN, RefreshTicket, SetupFailure, SetupSnapshot, Wake,
     system_driver_setup,
 };
 pub use start::STARTED_BY_CAMERA_ARGUMENT;

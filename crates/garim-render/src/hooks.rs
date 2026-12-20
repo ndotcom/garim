@@ -279,6 +279,14 @@ impl MaskBench {
         MaskBench::with_shape(MaskShape::dental()?, frame)
     }
 
+    /// The same on the three-panel mask (`MaskShape::three_panel()`),
+    /// cords included. `None` when `MaskShape::three_panel()` is `None`
+    /// (its compiled asset fails its checks, which the crate's tests
+    /// exclude) or a buffer's size overflows.
+    pub fn three_panel(frame: FrameSize) -> Option<MaskBench> {
+        MaskBench::with_shape(MaskShape::three_panel()?, frame)
+    }
+
     fn with_shape(shape: MaskShape, frame: FrameSize) -> Option<MaskBench> {
         let slots = [MaskSlot::new(shape.draw()), MaskSlot::new(shape.draw())];
         Some(MaskBench {
@@ -294,15 +302,16 @@ impl MaskBench {
     /// plan, never from the pose) into `out`, which holds the picture they
     /// are drawn over. Returns the pixels drawn fully covered. A refused
     /// mask is skipped, without the region's blur the product draws in its
-    /// place. `Err` as the draw returns it: a frame of another size or
-    /// format than `new`'s.
+    /// place. The masks are lit with the scene light's value 0, the
+    /// product's before any contribution. `Err` as the draw returns it: a
+    /// frame of another size or format than `new`'s.
     pub fn draw(&mut self, poses: &[FacePose], out: &mut FrameMut<'_>) -> Result<u32, StageError> {
         let size = out.size();
         let [first, second] = &mut self.slots;
         let mut prepared = [first, second]
             .into_iter()
             .zip(poses)
-            .map(|(slot, pose)| prepare_mask(&self.shape, pose, size, slot).ok());
+            .map(|(slot, pose)| prepare_mask(&self.shape, pose, size, 0.0, slot).ok());
         let masks = [prepared.next().flatten(), prepared.next().flatten()];
         let mut opaque = 0;
         let colour = mask_colour(MASK_WHITE);
@@ -318,7 +327,24 @@ impl MaskBench {
 /// bottom), 255 inside, 0 outside, ramped over about a seventh of its
 /// radius. No outline of a person.
 pub fn soft_edge_matte() -> Matte {
-    let mut matte = flat_matte(0);
+    soft_edge(flat_matte(0))
+}
+
+/// [`soft_edge_matte`] at the multiclass model's size (256 x 256): the
+/// same ellipse, its centre and vertical radius scaled by 256 / 144, so it
+/// covers the same part of a frame. Unstamped.
+pub fn soft_edge_matte_square() -> Matte {
+    let Some(matte) = Matte::new(256, 256) else {
+        unreachable!("a fixed nonzero size");
+    };
+    soft_edge(matte)
+}
+
+/// The ellipse of [`soft_edge_matte`] drawn into `matte`, 256 wide, its
+/// vertical measures scaled by the matte's height over 144 (exactly 1 for
+/// the landscape size, so that matte is unchanged).
+fn soft_edge(mut matte: Matte) -> Matte {
+    let scale = matte.height() as f64 / 144.0;
     let rows = matte
         .alpha_mut()
         .as_chunks_mut::<256>()
@@ -328,7 +354,7 @@ pub fn soft_edge_matte() -> Matte {
     for (y, row) in rows {
         for (x, weight) in row.iter_mut().enumerate() {
             let dx = (x as f64 - 128.0) / 56.0;
-            let dy = (y as f64 - 84.0) / 72.0;
+            let dy = (y as f64 - 84.0 * scale) / (72.0 * scale);
             let inside = (1.0 - (dx * dx + dy * dy).sqrt()) * 7.0;
             *weight = (inside.clamp(0.0, 1.0) * 255.0).round() as u8;
         }

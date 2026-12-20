@@ -4,19 +4,25 @@
 # Tests for release.sh on fixture repositories, with stand-ins only.
 #
 # Each fixture repository holds a Cargo.toml at its version, a
-# models/MANIFEST.toml, a scripts/fetch_onnxruntime.py, and real copies of
-# release.sh, notarize.sh, make-dmg.sh, lib-identity.sh, workspace-version.sh
-# and fetch-licence-page.sh, beside recording stand-ins for sign.sh and
+# models/MANIFEST.toml, a scripts/fetch_onnxruntime.py, a small camera
+# extension tree (the inputs extension-inputs.sh reads, and a VERSION file
+# at 1.0.0 with their digest), and real copies of release.sh, notarize.sh,
+# make-dmg.sh, lib-identity.sh, workspace-version.sh, extension-version.sh,
+# extension-inputs.sh and fetch-licence-page.sh, beside recording stand-ins for sign.sh and
 # check-bundle.sh (two repositories have the real check-bundle.sh instead).
 # It is committed and tagged as the case needs.
 #
 # First on PATH are stand-ins for security, codesign, xcrun, spctl, hdiutil
 # (an image is a tar of the -srcfolder; attaching unpacks it), cargo,
 # python3, cmake, xcodebuild (which copies a small fixture Garim.app that
-# the real check-bundle.sh accepts, gives it the workspace version, and
+# the real check-bundle.sh accepts, gives the host the workspace version and
+# the extension the version of the repository's VERSION file, and
 # writes the licence page and SOURCE.txt from cmake's arguments) and gh
-# (one run whose artifact is a fixture page). Every stand-in records its arguments
-# with printf %q. HOME is a fixture directory that holds the profiles.
+# (one run whose artifact is a fixture page), and date, which answers
+# `date -u +%Y-%m-%d` with $STUB_TODAY (2026-01-01 unless a case sets it) and
+# fails on any other arguments, so that no case reads the clock. Every
+# stand-in records its arguments with printf %q. HOME is a fixture directory
+# that holds the profiles.
 # Nothing is built, signed, notarised or fetched.
 #
 # usage: scripts/tests/release-test.sh     (macOS with git and the command-line tools)
@@ -76,7 +82,7 @@ contents=$fixture_app/Contents
 ext=$contents/Library/SystemExtensions/$extension_name.systemextension
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$ext/Contents/MacOS" \
     "$contents/Resources/models/yunet" "$contents/Resources/models/face_landmarks_detector" \
-    "$contents/Resources/models/selfie_segmenter_landscape"
+    "$contents/Resources/models/selfie_segmenter_landscape" "$contents/Resources/models/selfie_multiclass"
 # write_plist <file> <identifier> <executable>
 write_plist() {
     plutil -create xml1 "$1"
@@ -97,6 +103,9 @@ plutil -insert CFBundleIconFile -string Garim "$contents/Info.plist"
 mkdir -p "$contents/Resources"
 echo 'not an icon: a fixture for release-test.sh' >"$contents/Resources/Garim.icns"
 write_plist "$ext/Contents/Info.plist" "$extension_name" "$extension_name"
+# The extension's own version, the fixture repositories' VERSION file's.
+plutil -replace CFBundleShortVersionString -string 1.0.0 "$ext/Contents/Info.plist"
+plutil -replace CFBundleVersion -string 1.0.0 "$ext/Contents/Info.plist"
 plutil -insert NSSystemExtensionUsageDescription -string 'Fixture extension text.' "$ext/Contents/Info.plist"
 cp "$bin/main" "$contents/MacOS/Garim"
 cp "$bin/main" "$ext/Contents/MacOS/$extension_name"
@@ -107,11 +116,13 @@ echo '"NSCameraUsageDescription" = "Fixture camera text, Korean.";' >"$contents/
 printf 'not a model\n' >"$contents/Resources/models/yunet/fixture.onnx"
 printf 'not a landmark model\n' >"$contents/Resources/models/face_landmarks_detector/landmarks.onnx"
 printf 'not a segmentation model\n' >"$contents/Resources/models/selfie_segmenter_landscape/segmenter.onnx"
+printf 'not a multiclass segmentation model\n' >"$contents/Resources/models/selfie_multiclass/multiclass.onnx"
 for f in LICENSE THIRD_PARTY.md models/yunet/LICENSE models/face_landmarks_detector/LICENSE \
     models/yunet/MODEL_CARD.md models/face_landmarks_detector/MODEL_CARD.md \
     models/selfie_segmenter_landscape/LICENSE models/selfie_segmenter_landscape/MODEL_CARD.md \
+    models/selfie_multiclass/LICENSE models/selfie_multiclass/MODEL_CARD.md \
     assets/fonts/pretendard/OFL.txt assets/covers/emoji/LICENSE assets/covers/emoji/LICENSE-2.0.txt \
-    assets/covers/health-mask/LICENSE assets/covers/health-mask/LICENSE-2.0.txt \
+    assets/covers/health-mask/LICENSE assets/covers/health-mask/LICENSE-2.0.txt assets/icons/LICENSE \
     onnxruntime/LICENSE onnxruntime/ThirdPartyNotices.txt; do
     mkdir -p "$(dirname "$contents/Resources/licenses/$f")"
     echo "fixture stand-in for $f" >"$contents/Resources/licenses/$f"
@@ -129,7 +140,12 @@ sha256  = \"$(shasum -a 256 <"$contents/Resources/models/face_landmarks_detector
 [[model]]
 name    = \"selfie_segmenter_landscape\"
 file    = \"segmenter.onnx\"
-sha256  = \"$(shasum -a 256 <"$contents/Resources/models/selfie_segmenter_landscape/segmenter.onnx" | cut -c1-64)\""
+sha256  = \"$(shasum -a 256 <"$contents/Resources/models/selfie_segmenter_landscape/segmenter.onnx" | cut -c1-64)\"
+
+[[model]]
+name    = \"selfie_multiclass\"
+file    = \"multiclass.onnx\"
+sha256  = \"$(shasum -a 256 <"$contents/Resources/models/selfie_multiclass/multiclass.onnx" | cut -c1-64)\""
 
 # ---- stand-ins -----------------------------------------------------------------
 
@@ -141,10 +157,14 @@ stub() {
     printf '#!/bin/bash\n# release-test.sh'"'"'s stand-in for %s.\n%s\n%s\n' "$1" "$record" "$2" >"$tmp/stubs/$1"
     chmod +x "$tmp/stubs/$1"
 }
-stub security 'if [[ $* == "find-identity -v -p codesigning" ]]; then
+# security answers find-identity with or without a keychain file after its
+# arguments; the look without -v lists nothing.
+stub security 'if [[ ($# -eq 4 || $# -eq 5) && "$1 $2 $3 $4" == "find-identity -v -p codesigning" ]]; then
     for ((i = 0; i < ${STUB_IDENTITIES:-1}; i++)); do
         printf "  %d) %s \"Developer ID Application: Example Name (%s)\"\n" $((i + 1)) "$STUB_IDENTITY" "$STUB_TEAM"
     done
+elif [[ ($# -eq 3 || $# -eq 4) && "$1 $2 $3" == "find-identity -p codesigning" ]]; then
+    echo "     0 identities found"
 else exit 1; fi'
 # The codesign stand-in prints what the real one prints on signing and
 # verifying: the identity's name and hash (release.sh must redact them).
@@ -172,21 +192,27 @@ stub xcrun 'case "$1 $2" in
 "stapler validate") ;;
 *) exit 1 ;;
 esac'
-stub spctl ':'
+# spctl answers as for a notarised file, naming its origin (redacted).
+stub spctl 'printf "%s: accepted\nsource=Notarized Developer ID\norigin=Developer ID Application: Example Name (%s)\n" "${!#}" "$STUB_TEAM" >&2'
 # rustup answers as a directory override would, naming a path under HOME.
 stub rustup '[[ $* == "show active-toolchain" ]] || exit 1
 echo "stable-aarch64-apple-darwin (overridden by $HOME/elsewhere)"'
 stub cargo ':'
+stub date '[[ ${STUB_FAILS:-} != date && $# -eq 2 && $1 == -u && $2 == +%Y-%m-%d ]] || exit 1
+echo "$STUB_TODAY"'
 stub python3 '[[ ${STUB_FAILS:-} != python3 ]] || exit 1
 echo "$STUB_RUNTIME/libonnxruntime.dylib"'
 stub cmake '[[ ${STUB_FAILS:-} != cmake ]] || exit 1
 for ((i = 1; i < $#; i++)); do [[ ${!i} != -B ]] || { j=$((i + 1)); build=${!j}; }; done
 mkdir -p "$build"
 printf "%s\n" "$@" >"$build/cmake-args"'
-# The xcodebuild stand-in copies the fixture bundle, gives both plists the
-# workspace version of the repository cmake was pointed at (CFBundleVersion
-# $STUB_BUILD_NUMBER when set), and writes the page and SOURCE.txt cmake
-# was given.
+# The xcodebuild stand-in copies the fixture bundle, gives the host's plist
+# the workspace version of the repository cmake was pointed at and the
+# extension's the version of its VERSION file (as Config/Version.cmake does
+# with GARIM_RELEASE ON; the workspace version instead when
+# $STUB_EXTENSION_AS_HOST is set; CFBundleVersion $STUB_BUILD_NUMBER when
+# set), and writes the page and SOURCE.txt cmake was given; with
+# $STUB_BUILD_XATTR it gives one file of the bundle an attribute of that name.
 stub xcodebuild 'while [[ $# -gt 0 ]]; do [[ $1 != -project ]] || project=$2; shift; done
 build=$(dirname "$project")
 app=$build/HostBundle/Garim.app
@@ -197,12 +223,17 @@ page=$(sed -n "s/^-DGARIM_THIRD_PARTY_LICENCES=//p" "$build/cmake-args")
 source=$(sed -n "s/^-DGARIM_SOURCE=//p" "$build/cmake-args")
 macos=$(grep -A1 "^-S$" "$build/cmake-args" | tail -1)
 version=$("$macos/scripts/workspace-version.sh" "$macos/../../Cargo.toml")
-for plist in "$app/Contents/Info.plist" "$app/Contents/Library/SystemExtensions/"*/Contents/Info.plist; do
-    plutil -replace CFBundleShortVersionString -string "$version" "$plist"
-    plutil -replace CFBundleVersion -string "${STUB_BUILD_NUMBER:-$version}" "$plist"
+extension_version=$("$macos/scripts/extension-version.sh" "$macos/CameraExtension/VERSION")
+[[ -z ${STUB_EXTENSION_AS_HOST:-} ]] || extension_version=$version
+plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "${STUB_BUILD_NUMBER:-$version}" "$app/Contents/Info.plist"
+for plist in "$app/Contents/Library/SystemExtensions/"*/Contents/Info.plist; do
+    plutil -replace CFBundleShortVersionString -string "$extension_version" "$plist"
+    plutil -replace CFBundleVersion -string "${STUB_BUILD_NUMBER:-$extension_version}" "$plist"
 done
 [[ -n ${STUB_NO_PAGE:-} ]] || cp "$page" "$licenses/THIRD_PARTY_LICENSES.html"
-[[ -n ${STUB_NO_SOURCE:-} ]] || printf "%s\n" "$source" >"$licenses/SOURCE.txt"'
+[[ -n ${STUB_NO_SOURCE:-} ]] || printf "%s\n" "$source" >"$licenses/SOURCE.txt"
+[[ -z ${STUB_BUILD_XATTR:-} ]] || xattr -w "$STUB_BUILD_XATTR" fixture "$app/Contents/Resources/Garim.icns"'
 # The gh stand-in answers fetch-licence-page.sh: run 12, its macOS job
 # succeeded, and its artifact is $GH_PAGE.
 stub gh 'case "$1 $2" in
@@ -251,7 +282,30 @@ n=$(($(grep -c "^entry $label " "$STUB_SIDE") + 1))
 form=$(plutil -extract GarimDeveloperTeam xml1 -o - "$bundle/Contents/Info.plist" 2>/dev/null | tr "\n" "|")
 echo "entry $label $n: ${form:-none}" >>"$STUB_SIDE"'
 
+# extension_tree <repository>: the inputs extension-inputs.sh reads (a
+# fixture CMakeLists.txt, two Swift files and the rest), except release.sh
+# and the fluent file, which make_repo writes, and usage-string.sh where the
+# real one was copied in.
+extension_tree() {
+    local m=$1/platform/macos
+    mkdir -p "$m/CameraExtension"
+    printf '%s\n' 'include(Config/Version.cmake)' '# extension-inputs: begin' \
+        'add_library(TestPicture STATIC' '  CameraExtension/Library.swift)' \
+        'add_executable(CameraExtension' '  CameraExtension/main.swift)' '# extension-inputs: end' \
+        'add_dependencies(Garim CameraExtension)' >"$m/CMakeLists.txt"
+    echo 'let library = 1' >"$m/CameraExtension/Library.swift"
+    echo 'let provider = 1' >"$m/CameraExtension/main.swift"
+    echo '<plist/>' >"$m/CameraExtension/Info.plist.in"
+    echo '<plist/>' >"$m/CameraExtension/CameraExtension.entitlements"
+    printf '%s\n' '#!/usr/bin/env bash' 'extension_text=$(usage-string.sh --message extension-usage-description)' \
+        '# extension-inputs: begin' 'plutil -replace X' '# extension-inputs: end' >"$m/scripts/bundle-host.sh"
+    printf '%s\n' "cmake \\" '    -DCMAKE_OSX_DEPLOYMENT_TARGET=12.3' >"$m/scripts/build.sh"
+    [[ -e $m/scripts/usage-string.sh ]] || echo '# fixture' >"$m/scripts/usage-string.sh"
+}
+
 # make_repo <dir> <version> <tag: at | annotated | before | other | none> <check: stub | real>
+#           [stale: a Swift file changed after the VERSION file was written, or empty]
+#           [the VERSION file's profile-expires, default 2099-12-31]
 make_repo() {
     local repo=$1 macos=$1/platform/macos/scripts
     mkdir -p "$macos" "$repo/models" "$repo/scripts"
@@ -263,15 +317,23 @@ make_repo() {
     echo 'extension-usage-description = Fixture extension text.' >"$repo/i18n/en/macos-extension.ftl"
     echo '# fixture' >"$repo/scripts/fetch_onnxruntime.py"
     cp "$scripts/release.sh" "$scripts/notarize.sh" "$scripts/make-dmg.sh" "$scripts/lib-identity.sh" \
-        "$scripts/lib-update-entry.sh" "$scripts/workspace-version.sh" "$scripts/fetch-licence-page.sh" "$macos/"
+        "$scripts/lib-update-entry.sh" "$scripts/workspace-version.sh" "$scripts/fetch-licence-page.sh" \
+        "$scripts/extension-version.sh" "$scripts/extension-inputs.sh" "$macos/"
     # sign.sh records the bundle's GarimDeveloperTeam entry; it can replace
-    # the entry with another team, or give a file of the app an attribute.
-    recording_script sign.sh 'printf "profiles: %s %s, regular files: %s\n" "$([[ -L $3 ]] && echo link)" \
-        "$([[ -L $4 ]] && echo link)" "$(find "$(dirname "$3")" -type f | wc -l | tr -d " ")" >>"$STUB_SIDE"
-bundle=$2
+    # the entry with another team, give a file of the app an attribute, or
+    # put a symbolic link into it.
+    # The leading --host, --keychain <file> and --extension-profile-not-before
+    # <date> are recorded and then passed over.
+    recording_script sign.sh 'while [[ $1 == --host || $1 == --keychain || $1 == --extension-profile-not-before ]]; do
+    if [[ $1 == --host ]]; then shift; else shift 2; fi
+done
+printf "profiles: %s %s, regular files: %s\n" "$([[ -L $2 ]] && echo link)" \
+        "$([[ -L $3 ]] && echo link)" "$(find "$(dirname "$2")" -type f | wc -l | tr -d " ")" >>"$STUB_SIDE"
+bundle=$1
 '"$entry_record"'
-[[ -z $STUB_REWRITE_TEAM ]] || plutil -replace GarimDeveloperTeam -string "$STUB_REWRITE_TEAM" "$2/Contents/Info.plist"
-[[ -z $STUB_XATTR ]] || xattr -w "$STUB_XATTR" "0081;00000000;Safari;" "$2/Contents/Resources/Garim.icns"' \
+[[ -z $STUB_REWRITE_TEAM ]] || plutil -replace GarimDeveloperTeam -string "$STUB_REWRITE_TEAM" "$1/Contents/Info.plist"
+[[ -z $STUB_XATTR ]] || xattr -w "$STUB_XATTR" "0081;00000000;Safari;" "$1/Contents/Resources/Garim.icns"
+[[ -z $STUB_LINK ]] || ln -s Info.plist "$1/Contents/fixture-link"' \
         "$macos/sign.sh"
     if [[ $4 == real ]]; then
         cp "$scripts/check-bundle.sh" "$scripts/usage-string.sh" "$macos/"
@@ -285,6 +347,13 @@ echo \"page: \$(grep -o 'the tag run page' \"\$1/Contents/Resources/licenses/THI
 [[ -z \${STUB_SIGNAL_ON:-} || \$1 != *\"\$STUB_SIGNAL_ON\"* ]] || kill \"-\$STUB_SIGNAL\" \$PPID
 [[ -z \${STUB_CHECK_FAILS_ON:-} || \$1 != *\"\$STUB_CHECK_FAILS_ON\"* ]]" "$macos/check-bundle.sh"
     fi
+    extension_tree "$repo"
+    # The recorded date lies far beyond the fixtures' profiles (which end
+    # 2099-01-01) and never meets them: sign.sh is a stand-in here, and
+    # check-bundle-test.sh passes sign.sh its own date.
+    printf 'version = 1.0.0\ninputs = %s\nprofile-expires = %s\n' "$("$macos/extension-inputs.sh" "$repo")" \
+        "${6:-2099-12-31}" >"$repo/platform/macos/CameraExtension/VERSION"
+    [[ ${5:-} != stale ]] || echo 'let more = 2' >>"$repo/platform/macos/CameraExtension/main.swift"
     git -C "$repo" init -q
     git -C "$repo" add -A
     commit "$repo"
@@ -305,17 +374,35 @@ make_repo "$tmp/repo-other" 0.1.0 other stub
 make_repo "$tmp/repo-zero" 0.0.0 none stub
 make_repo "$tmp/repo-real" 0.1.0 before real
 make_repo "$tmp/repo-real-at" 0.1.0 at real
+make_repo "$tmp/repo-real-next" 0.2.0 at real
 make_repo "$tmp/repo-annotated" 0.1.0 annotated stub
+make_repo "$tmp/repo-stale-at" 0.1.0 at stub stale
+make_repo "$tmp/repo-stale-before" 0.1.0 before stub stale
+# Five years after a 29 February: the day before 1 March is refused.
+make_repo "$tmp/repo-leap-28" 0.1.0 at stub "" 2033-02-28
+make_repo "$tmp/repo-leap-01" 0.1.0 at stub "" 2033-03-01
 # A git that fails `status` and is the real one otherwise.
 real_git=$(command -v git)
 mkdir "$tmp/failing-git"
 printf '#!/bin/bash\nfor a; do [[ $a != status ]] || { echo "git: fixture failure" >&2; exit 128; }; done\nexec "%s" "$@"\n' \
     "$real_git" >"$tmp/failing-git/git"
 chmod +x "$tmp/failing-git/git"
-# A shasum that always fails.
+# A shasum that fails on what release.sh hashes itself (a file on its
+# standard input). extension-inputs.sh, which pipes its stream into it at
+# step 1, is handed to the real one, so that the run reaches the step it
+# names.
 mkdir "$tmp/failing-shasum"
-printf '#!/bin/bash\necho "shasum: fixture failure" >&2\nexit 1\n' >"$tmp/failing-shasum/shasum"
+printf '#!/bin/bash\n[[ ! -p /dev/stdin ]] || exec "%s" "$@"\necho "shasum: fixture failure" >&2\nexit 1\n' \
+    "$(command -v shasum)" >"$tmp/failing-shasum/shasum"
 chmod +x "$tmp/failing-shasum/shasum"
+# A mkdir that records its arguments, one call a line, in $STUB_STATE/mkdir-log.
+mkdir "$tmp/recording-mkdir"
+printf '#!/bin/bash\nprintf "%%s\\n" "$*" >>"$STUB_STATE/mkdir-log"\nexec /bin/mkdir "$@"\n' \
+    >"$tmp/recording-mkdir/mkdir"
+chmod +x "$tmp/recording-mkdir/mkdir"
+# An archive of the fixture app, for runs of the signing form before the
+# for-signing case has made one.
+/usr/bin/ditto -c -k --keepParent "$fixture_app" "$tmp/fixture-bundle.zip"
 
 # run_release <case> <repo> [arguments...]: release.sh with the stand-ins and
 # --out $tmp/out/<case> (made here; an --out in the arguments comes later
@@ -354,16 +441,19 @@ run_release() {
         STUB_SIGNAL="${STUB_SIGNAL:-TERM}" STUB_SIGNAL_AT_ATTACH="${STUB_SIGNAL_AT_ATTACH:-}" \
         STUB_IGNORE_TERM="${STUB_IGNORE_TERM:-}" \
         STUB_NOTARY_STATUS="${STUB_NOTARY_STATUS:-}" STUB_FAILS="${STUB_FAILS:-}" \
-        STUB_BUILD_NUMBER="${STUB_BUILD_NUMBER:-}" STUB_APPEAR="${STUB_APPEAR:-}" GH_PAGE="$gh_page" \
+        STUB_BUILD_NUMBER="${STUB_BUILD_NUMBER:-}" STUB_EXTENSION_AS_HOST="${STUB_EXTENSION_AS_HOST:-}" STUB_APPEAR="${STUB_APPEAR:-}" GH_PAGE="$gh_page" \
         STUB_REWRITE_TEAM="${STUB_REWRITE_TEAM:-}" STUB_XATTR="${STUB_XATTR:-}" STUB_MV_AT="${STUB_MV_AT:-}" \
+        STUB_BUILD_XATTR="${STUB_BUILD_XATTR:-}" STUB_LINK="${STUB_LINK:-}" \
         STUB_REQUIREMENT_FAILS_ON="${STUB_REQUIREMENT_FAILS_ON:-}" STUB_MV_ACTION="${STUB_MV_ACTION:-}" \
+        STUB_TODAY="${STUB_TODAY:-2026-01-01}" \
         ${extra_env[@]+"${extra_env[@]}"} ${runner[@]+"${runner[@]}"} \
         "$repo/platform/macos/scripts/release.sh" --out "$out_dir" "$@" 2>&1) || status=$?
     transcript=$(sed -e "s#$tmp/rtmp/garim-release\.[A-Za-z0-9]*#<WORK>#g" \
         -e "s#$tmp/rtmp/garim-dmg\.[A-Za-z0-9]*#<STAGE>#g" \
         -e "s#$tmp/rtmp/garim-notarize\.[A-Za-z0-9]*#<NTMP>#g" \
         -e "s#$tmp/rtmp/garim-page\.[A-Za-z0-9]*#<PAGEDL>#g" \
-        -e "s#$head#<SHA>#g" -e "s#$fixture_identity#<IDENTITY>#g" -e "s#$fixture_team#<TEAM>#g" -e "s#$tmp#<TMP>#g" "$log")
+        -e "s#$head#<SHA>#g" -e "s#$fixture_identity#<IDENTITY>#g" -e "s#$fixture_team#<TEAM>#g" \
+        -e "s#$keychain#<KEYCHAIN>#g" -e "s#$tmp#<TMP>#g" "$log")
     side=$(cat "$log.side")
 }
 # The page the gh stand-in hands over as the tag's run's artifact.
@@ -372,12 +462,17 @@ printf '<html><body><p>%s</p><p>the tag run page</p></body></html>\n' "$page_mar
 signed=(--app-profile "$tmp/home/profiles/app.provisionprofile"
     --extension-profile "$tmp/home/profiles/extension.provisionprofile" --notary-profile fixture-notary)
 unsigned=(--unsigned --third-party-licences "$page")
+# A keychain file outside the checkout for --keychain; no stand-in opens it.
+keychain=$tmp/home/signing.keychain-db
+printf 'fixture keychain\n' >"$keychain"
 # left_clean: no work directory, no attached volume.
 left_clean() { [[ -z $(ls -A "$tmp/rtmp") && ! -e $tmp/state/attached ]]; }
 # lines <prefix>: the transcript's lines that start with <prefix>.
 lines() { grep -E "^$1" <<<"$transcript" || true; }
-# check_lines_say <want --release: 1|0>: both check-bundle lines, each with
-# the manifests and the repository's i18n directory, and --release as wanted.
+# check_lines_say <want --release: 1|0> [count, default 2]: the check-bundle
+# lines (two unsigned; three signed: the bundle before and after its
+# developer team is written, and the mounted app), each with the manifests
+# and the repository's i18n directory, and --release as wanted.
 check_lines_say() {
     local line count=0
     while IFS= read -r line; do
@@ -387,7 +482,7 @@ check_lines_say() {
             return 1
         if (($1)); then [[ $line == *" --release" ]] || return 1; else [[ $line != *--release* ]] || return 1; fi
     done <<<"$(lines check-bundle.sh)"
-    ((count == 2))
+    ((count == ${2:-2}))
 }
 # source_line_is <text>: what cmake was given for SOURCE.txt.
 source_line_is() {
@@ -415,7 +510,7 @@ report the_signed_path_runs_the_designed_commands $ok \
 signed_transcript=$transcript signed_output=$output signed_side=$side
 
 ok=0
-[[ $status == 0 ]] && check_lines_say 1 && source_line_is "$url v0.1.0" &&
+[[ $status == 0 ]] && check_lines_say 1 3 && source_line_is "$url v0.1.0" &&
     [[ $output == "release.sh: signed release of v0.1.0 (HEAD is at its tag)"* &&
         $output == *"signed, notarised and stapled" ]] && ok=1
 report the_signed_path_checks_with_release_and_names_the_tag $ok
@@ -434,7 +529,7 @@ while IFS= read -r line; do
     target=""
     case $line in
     "xcrun stapler staple "*) stapled+=("${line#xcrun stapler staple }") ;;
-    "sign.sh "*) target=$(awk '{ for (i = 1; i < NF; i++) if ($i == "--host") print $(i + 1) }' <<<"$line") ;;
+    "sign.sh "*) target=$(awk '{ for (i = 1; i <= NF; i++) if ($i ~ /Garim\.app$/) { print $i; exit } }' <<<"$line") ;;
     "codesign "*" --sign "* | "codesign "*" -s "*) target=${line##* } ;;
     esac
     [[ -n $target ]] || continue
@@ -467,6 +562,20 @@ ok=0
     left_clean && ok=1
 report the_image_reaches_out_only_after_every_check $ok
 
+# With --keychain, each command that uses a key names the keychain and no
+# other command changes: the golden file with the keychain added to the
+# identity's look, sign.sh, both submissions and the image's signing.
+run_release keychain "$tmp/repo" "${signed[@]}" --keychain "$keychain"
+expected=$(tr -d '\r' <"$scripts/tests/release-signed-commands.golden" | sed \
+    -e 's#^security find-identity -v -p codesigning$#& <KEYCHAIN>#' \
+    -e 's#^sign\.sh --host #&--keychain <KEYCHAIN> #' \
+    -e 's#^\(xcrun notarytool submit .* --keychain-profile fixture-notary\) #\1 --keychain <KEYCHAIN> #' \
+    -e 's#^codesign --sign <IDENTITY> #&--keychain <KEYCHAIN> #')
+ok=0
+[[ $status == 0 && $(grep -c '<KEYCHAIN>' <<<"$expected") == 5 && $transcript == "$expected" ]] && ok=1
+report a_keychain_reaches_every_command_that_uses_a_key $ok \
+    "status $status; diff: $(diff <(printf '%s\n' "$expected") <(printf '%s\n' "$transcript") || true)"
+
 # The checksum file is the text-mode line of `shasum -a 256`: the digest, two
 # spaces, the image's name; one line with its newline (wc -l counts it).
 release_image=Garim-0.1.0-macos-arm64.dmg
@@ -494,10 +603,33 @@ ok=0
     ok=1
 report the_active_toolchain_is_printed_with_home_as_a_tilde $ok
 
+# A rustup that prints its first line and then about 1 MB, more than a
+# pipe holds: it models a program that ignores SIGPIPE and fails when a
+# write fails (rustup, a Rust program, gets EPIPE whatever the shell's
+# signals), so a reader that stops after the first line makes it exit 1.
+# Its own directory: the shared stand-in serves the other cases.
+mkdir "$tmp/long-rustup"
+printf '%s\n' '#!/bin/bash' 'trap "" PIPE' '[[ $* == "show active-toolchain" ]] || exit 1' \
+    'echo "stable-aarch64-apple-darwin (overridden by $HOME/elsewhere)" || exit 1' \
+    'filler=$(printf "%01000d" 0)' \
+    'for ((i = 0; i < 1000; i++)); do echo "$filler" || exit 1; done 2>/dev/null' \
+    >"$tmp/long-rustup/rustup"
+chmod +x "$tmp/long-rustup/rustup"
+extra_path=$tmp/long-rustup
+run_release long-rustup "$tmp/repo" "${signed[@]}"
+extra_path=""
+# The first line, and none of the stand-in's later lines.
+ok=0
+filler=$(printf '%01000d' 0)
+[[ $output == *$'\n'"release.sh: Rust toolchain: stable-aarch64-apple-darwin (overridden by ~/elsewhere)"$'\n'* &&
+    $(grep -cxF -- "$filler" <<<"$output" || true) == 0 ]] && ok=1
+report the_toolchain_line_is_rustups_first_line $ok "$(grep 'Rust toolchain' <<<"$output" || true)"
+
 # The entry's XML form as plutil prints it, joined as the stand-ins record it.
 entry_form="<?xml version=\"1.0\" encoding=\"UTF-8\"?>|<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">|<plist version=\"1.0\">|<string>$fixture_team</string>|</plist>|"
 ok=0
-grep -qxF "entry check-bundle.sh 1: $entry_form" <<<"$signed_side" &&
+grep -qxF "entry check-bundle.sh 1: none" <<<"$signed_side" &&
+    grep -qxF "entry check-bundle.sh 2: $entry_form" <<<"$signed_side" &&
     grep -qxF "entry sign.sh 1: $entry_form" <<<"$signed_side" && ok=1
 report the_signed_bundle_names_the_developer_team_before_it_is_checked_and_signed $ok \
     "$(grep '^entry ' <<<"$signed_side" | sed "s#$fixture_team#<TEAM>#g" || true)"
@@ -514,6 +646,13 @@ ok=0
     (cd "$tmp/out/signed" && shasum -a 256 --strict -c "$release_zip.sha256" >/dev/null) &&
     ! grep -qv '^Garim\.app/' <<<"$zip_listing" && ! grep -q '__MACOSX/' <<<"$zip_listing" && ok=1
 report the_signed_path_leaves_the_update_file_and_its_checksum $ok "$(ls -A "$tmp/out/signed")"
+
+# The bundle archive the one-run form packs and unpacks stays in its work
+# directory.
+ok=0
+out_dir=$tmp/out/signed
+release_in_out Garim-0.1.0-macos-arm64.dmg && ok=1
+report the_one_run_form_leaves_no_archive $ok "$(ls -A "$tmp/out/signed")"
 
 ok=0
 nine='^Garim-0\.1\.0-macos-arm64\.dmg
@@ -606,6 +745,15 @@ run_release failing-shasum "$tmp/repo" "${unsigned[@]}"
 extra_path=""
 [[ $status == 1 && $(grep -c '^release.sh: step 12 (move the image to --out) failed$' <<<"$output") == 1 ]] &&
     left_clean || ok=0
+extra_path=$tmp/failing-shasum
+run_release failing-shasum-signed "$tmp/repo" "${signed[@]}"
+[[ $status == 1 && $(grep -c '^release.sh: step 5b (pack the bundle) failed$' <<<"$output") == 1 ]] &&
+    left_clean || ok=0
+run_release failing-shasum-sign-bundle "$tmp/repo" --sign-bundle "$tmp/fixture-bundle.zip" \
+    --bundle-sha256 "$(shasum -a 256 <"$tmp/fixture-bundle.zip" | cut -c1-64)" "${signed[@]}"
+[[ $status == 1 && $(grep -c '^release.sh: step 5c (check the bundle archive) failed$' <<<"$output") == 1 ]] &&
+    left_clean || ok=0
+extra_path=""
 report a_failed_step_is_named_on_stderr $ok "status $status: $output"
 
 STUB_APPEAR=Garim-0.1.0-macos-arm64.dmg run_release appearing "$tmp/repo" "${signed[@]}"
@@ -728,13 +876,24 @@ report a_requirement_the_images_app_fails_fails_the_release $ok "status $status"
 # refusal guards against the attribute arriving later (notarising, stapling).
 STUB_XATTR=com.apple.quarantine run_release quarantined "$tmp/repo" "${signed[@]}"
 ok=0
-failed_empty && [[ $output == *$'\n'"update entry: "*"/build/HostBundle/Garim.app carries com.apple.quarantine"$'\n'* &&
+failed_empty && [[ $output == *$'\n'"update entry: "*"/signing/Garim.app carries com.apple.quarantine"$'\n'* &&
     $output == *$'\n'"release.sh: the app carries a quarantine attribute; the update file is not made from it"* ]] && ok=1
 report a_quarantined_app_makes_no_update_file $ok "status $status"
 STUB_XATTR=com.example.x run_release other-attribute "$tmp/repo" "${signed[@]}"
 ok=0
 [[ $status == 0 ]] && release_in_out Garim-0.1.0-macos-arm64.dmg && ok=1
 report another_attribute_does_not_stop_the_update_file $ok "status $status: $output"
+
+# A link in the signed app: the update file holding it is refused before it
+# is unpacked (the recording mkdir never made <WORK>/unpacked).
+rm -f "$tmp/state/mkdir-log"
+extra_path=$tmp/recording-mkdir
+STUB_LINK=1 run_release update-file-link "$tmp/repo" "${signed[@]}"
+extra_path=""
+ok=0
+failed_empty && [[ $output == *$'\n'"release.sh: the update file holds an entry that is not a plain file or directory"* && -s $tmp/state/mkdir-log ]] &&
+    ! grep -q '/unpacked$' "$tmp/state/mkdir-log" && ok=1
+report an_update_file_holding_a_link_is_refused_before_it_is_unpacked $ok "status $status: $output"
 
 # Another file appears under each of the four names in turn just before
 # its move: it is left as it is, named, and nothing of the run stays.
@@ -878,6 +1037,364 @@ ok=0
     grep -qxF "$(removed_line Garim-0.1.0-macos-arm64-unsigned.dmg)" <<<"$output" && ok=1
 report a_term_after_the_unsigned_images_move_leaves_nothing_of_the_run $ok "status $status: $output"
 
+# ---- the unsigned form that hands its bundle to a signing run -------------------
+
+for_signing=(--unsigned --for-signing --third-party-licences "$page")
+bundle_archive_name=Garim-0.1.0-macos-arm64-unsigned-bundle.zip
+run_release for-signing "$tmp/repo" "${for_signing[@]}"
+bundle_archive=$tmp/out/for-signing/$bundle_archive_name
+ok=0
+if [[ $status == 0 && -f $bundle_archive ]]; then
+    archive_lines=$bundle_archive_name$'\n'"size $(stat -f %z "$bundle_archive") bytes"$'\n'"sha256 $(shasum -a 256 <"$bundle_archive" | cut -c1-64)"
+    [[ -f $out_dir/Garim-0.1.0-macos-arm64-unsigned.dmg && -f $out_dir/$bundle_archive_name &&
+        $(find "$out_dir" -mindepth 1 | wc -l | tr -d ' ') == 2 &&
+        $(tail -n 7 <<<"$output" | head -n 1) == Garim-0.1.0-macos-arm64-unsigned.dmg &&
+        $(tail -n 4 <<<"$output") == "$archive_lines"$'\n'"UNSIGNED: not for distribution" &&
+        $(ls -A "$tmp/out/unsigned-at-tag") != *bundle* ]] && left_clean && ok=1
+fi
+report for_signing_leaves_the_bundle_archive $ok "status $status: $(ls -A "$out_dir")"
+run_release for-signing-off-tag "$tmp/repo-before" "${for_signing[@]}"
+head=$(git -C "$tmp/repo-before" rev-parse HEAD)
+ok=0
+[[ $status == 0 && -f $out_dir/Garim-0.1.0-macos-arm64-unsigned-${head:0:12}.dmg &&
+    -f $out_dir/Garim-0.1.0-macos-arm64-unsigned-bundle-${head:0:12}.zip &&
+    $(find "$out_dir" -mindepth 1 | wc -l | tr -d ' ') == 2 ]] &&
+    left_clean && ok=1
+report for_signing_off_the_tag_names_the_archive_by_the_commit $ok "status $status: $(ls -A "$out_dir")"
+
+# The archive, unpacked as the signing run unpacks it, is the image's app.
+mkdir -p "$tmp/archive-check/unpacked" "$tmp/archive-check/image"
+ok=0
+if [[ -f $bundle_archive ]]; then
+    /usr/bin/ditto -x -k "$bundle_archive" "$tmp/archive-check/unpacked"
+    tar -xf "$tmp/out/for-signing/Garim-0.1.0-macos-arm64-unsigned.dmg" -C "$tmp/archive-check/image"
+    unpacked_app=$tmp/archive-check/unpacked/Garim.app
+    archive_listing=$(zipinfo -1 "$bundle_archive")
+    diff -r "$unpacked_app" "$tmp/archive-check/image/Garim.app" >/dev/null &&
+        [[ -x $unpacked_app/Contents/MacOS/Garim &&
+            -x $unpacked_app/Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/MacOS/$extension_name ]] &&
+        ! grep -qE '(^|/)(\._|__MACOSX)' <<<"$archive_listing" &&
+        ! plutil -extract GarimDeveloperTeam raw -o - "$unpacked_app/Contents/Info.plist" >/dev/null 2>&1 && ok=1
+fi
+report the_archive_is_the_bundle_in_the_image $ok
+
+# The build stand-in gives one file an attribute; the archive carries none
+# of it (ditto --norsrc --noextattr --noqtn).
+STUB_BUILD_XATTR=com.example.x run_release for-signing-xattr "$tmp/repo" "${for_signing[@]}"
+mkdir "$tmp/archive-check/xattr"
+ok=0
+if [[ $status == 0 && -f $out_dir/$bundle_archive_name ]]; then
+    /usr/bin/ditto -x -k "$out_dir/$bundle_archive_name" "$tmp/archive-check/xattr"
+    [[ -f $tmp/archive-check/xattr/Garim.app/Contents/Resources/Garim.icns &&
+        $(xattr -rs "$tmp/archive-check/xattr") != *com.example.x* ]] && ok=1
+fi
+report the_archive_carries_no_extended_attribute $ok "status $status"
+
+# A failure, a signal and a take-back take the archive back like the image.
+STUB_CHECK_FAILS_ON=/mnt/ run_release for-signing-failing-mounted "$tmp/repo" "${for_signing[@]}"
+ok=0
+[[ $status == 1 && -z $(ls -A "$out_dir") ]] && left_clean && ok=1
+report for_signing_a_failure_while_mounted_leaves_nothing $ok "status $status"
+STUB_SIGNAL_ON=/mnt/ STUB_SIGNAL=TERM run_release for-signing-terminated "$tmp/repo" "${for_signing[@]}"
+ok=0
+signalled TERM 143 && ok=1
+report for_signing_a_terminated_run_leaves_nothing $ok "status $status"
+rm -f "$tmp/state/mv-count"
+extra_path=$tmp/acting-mv
+STUB_MV_AT=2 STUB_MV_ACTION=term-after run_release for-signing-term-after-move "$tmp/repo" "${for_signing[@]}"
+extra_path=""
+ok=0
+[[ $status == 143 && -z $(ls -A "$out_dir") ]] && left_clean &&
+    grep -qxF "$(removed_line Garim-0.1.0-macos-arm64-unsigned.dmg)" <<<"$output" &&
+    grep -qxF "$(removed_line "$bundle_archive_name")" <<<"$output" && ok=1
+report for_signing_a_term_after_the_archives_move_takes_both_back $ok "status $status: $output"
+rm -f "$tmp/state/mv-count"
+extra_path=$tmp/acting-mv
+STUB_MV_AT=1 STUB_MV_ACTION=term-after run_release for-signing-term-after-image "$tmp/repo" "${for_signing[@]}"
+extra_path=""
+ok=0
+[[ $status == 143 && -z $(ls -A "$out_dir") ]] && left_clean &&
+    grep -qxF "$(removed_line Garim-0.1.0-macos-arm64-unsigned.dmg)" <<<"$output" &&
+    [[ $output != *"$bundle_archive_name"* ]] && ok=1
+report for_signing_a_term_after_the_images_move_takes_the_image_back $ok "status $status: $output"
+STUB_SIGNAL_ON=/mnt/ STUB_SIGNAL=HUP run_release for-signing-hung-up "$tmp/repo" "${for_signing[@]}"
+ok=0
+signalled HUP 129 && ok=1
+report for_signing_a_hangup_leaves_nothing $ok "status $status"
+STUB_APPEAR=$bundle_archive_name run_release for-signing-appearing "$tmp/repo" "${for_signing[@]}"
+ok=0
+[[ $status == 1 && $(ls -A "$out_dir") == "$bundle_archive_name" && $(cat "$out_dir/$bundle_archive_name") == appeared &&
+    $output == *"$bundle_archive_name appeared in --out during the run"* ]] && left_clean && ok=1
+report for_signing_an_archive_that_appears_in_out_during_the_run_is_not_overwritten $ok "status $status: $output"
+
+# ---- signing a bundle built elsewhere (--sign-bundle) ---------------------------
+
+# The archive the for-signing case left, with the hash it printed.
+bundle_hex=$(shasum -a 256 <"$bundle_archive" 2>/dev/null | cut -c1-64 || true)
+sign_bundle=(--sign-bundle "$bundle_archive" --bundle-sha256 "$bundle_hex" "${signed[@]}")
+built_elsewhere="release.sh: signing a bundle built elsewhere: its origin is the caller's word"
+# stderr apart from stdout, for its first and last line.
+rm -f "$tmp/state/stderr"
+# shellcheck disable=SC2016 # expanded by the inner bash
+runner=(/bin/bash -c 'exec "$0" "$@" 2>"$STUB_STATE/stderr"')
+run_release sign-bundle "$tmp/repo" "${sign_bundle[@]}"
+runner=()
+sign_bundle_stderr=$(cat "$tmp/state/stderr" 2>/dev/null || true)
+golden=$(tr -d '\r' <"$scripts/tests/release-sign-bundle-commands.golden")
+ok=0
+[[ $status == 0 && $transcript == "$golden" ]] && ok=1
+report sign_bundle_runs_the_designed_commands $ok \
+    "status $status; diff: $(diff <(printf '%s\n' "$golden") <(printf '%s\n' "$transcript") || true); stderr: $sign_bundle_stderr"
+ok=0
+[[ $status == 0 && -n $transcript && -z $(lines '(cargo|rustup|python3|cmake|xcodebuild|gh) ') ]] && ok=1
+report sign_bundle_builds_nothing $ok "status $status"
+ok=0
+[[ $status == 0 ]] && release_in_out Garim-0.1.0-macos-arm64.dmg &&
+    [[ $(tail -n 9 <<<"$output") =~ $nine && $(head -n 1 <<<"$output") == "release.sh: signed release of v0.1.0 (HEAD is at its tag)" &&
+        $output != *"Cargo configuration"* && $output != *"Rust toolchain"* &&
+        $(head -n 1 <<<"$sign_bundle_stderr") == "$built_elsewhere" &&
+        $(tail -n 1 <<<"$sign_bundle_stderr") == "$built_elsewhere" ]] && left_clean && ok=1
+report sign_bundle_leaves_what_the_one_run_leaves $ok "status $status: $(ls -A "$out_dir")"
+
+run_release sign-bundle-keychain "$tmp/repo" "${sign_bundle[@]}" --keychain "$keychain"
+expected=$(tr -d '\r' <"$scripts/tests/release-sign-bundle-commands.golden" | sed \
+    -e 's#^security find-identity -v -p codesigning$#& <KEYCHAIN>#' \
+    -e 's#^sign\.sh --host #&--keychain <KEYCHAIN> #' \
+    -e 's#^\(xcrun notarytool submit .* --keychain-profile fixture-notary\) #\1 --keychain <KEYCHAIN> #' \
+    -e 's#^codesign --sign <IDENTITY> #&--keychain <KEYCHAIN> #')
+ok=0
+[[ $status == 0 && $(grep -c '<KEYCHAIN>' <<<"$expected") == 5 && $transcript == "$expected" ]] && ok=1
+report sign_bundle_a_keychain_reaches_every_command_that_uses_a_key $ok \
+    "status $status; diff: $(diff <(printf '%s\n' "$expected") <(printf '%s\n' "$transcript") || true)"
+
+# A wrong hash: nothing reaches a keychain, and nothing is unpacked (a
+# recording zipinfo, first on PATH, is never called).
+mkdir "$tmp/recording-zipinfo"
+printf '#!/bin/bash\necho called >>"$STUB_STATE/zipinfo-called"\nexec /usr/bin/zipinfo "$@"\n' \
+    >"$tmp/recording-zipinfo/zipinfo"
+chmod +x "$tmp/recording-zipinfo/zipinfo"
+rm -f "$tmp/state/zipinfo-called"
+extra_path=$tmp/recording-zipinfo
+run_release sign-bundle-wrong-hash "$tmp/repo" --sign-bundle "$bundle_archive" \
+    --bundle-sha256 "$(printf '%064d' 0)" "${signed[@]}"
+extra_path=""
+ok=0
+failed_empty && [[ $output == *"release.sh: the bundle archive is not the one the build made"* &&
+    -z $(lines '(security|codesign|xcrun) ') && ! -e $tmp/state/zipinfo-called ]] && ok=1
+report sign_bundle_refuses_a_wrong_hash $ok "status $status: $output"
+# The control: with the same stand-ins first on PATH, a good run calls
+# zipinfo and makes <WORK>/signing.
+rm -f "$tmp/state/zipinfo-called" "$tmp/state/mkdir-log"
+extra_path=$tmp/recording-zipinfo:$tmp/recording-mkdir
+run_release sign-bundle-recorded "$tmp/repo" "${sign_bundle[@]}"
+extra_path=""
+ok=0
+[[ $status == 0 && -e $tmp/state/zipinfo-called ]] && grep -q '/signing$' "$tmp/state/mkdir-log" && ok=1
+report sign_bundle_the_recording_stand_ins_see_a_good_run $ok "status $status"
+
+# Archives made here from the fixture app, each wrong in one way; each is
+# given with its true hash.
+# crafted <name>: a copy of the fixture app at $tmp/craft/<name>/Garim.app.
+crafted() {
+    mkdir -p "$tmp/craft/$1"
+    cp -R "$fixture_app" "$tmp/craft/$1/Garim.app"
+}
+# sign_crafted <case> <archive> <text>: the signing form on the archive
+# fails with <text>, signs nothing and leaves nothing.
+sign_crafted() {
+    local hex
+    hex=$(shasum -a 256 <"$2" | cut -c1-64)
+    run_release "$1" "$tmp/repo" --sign-bundle "$2" --bundle-sha256 "$hex" "${signed[@]}"
+    local ok=0
+    failed_empty && [[ $output == *"$3"* && -z $(lines '(cargo|xcodebuild|sign\.sh|codesign) ') ]] && ok=1
+    report "$1" $ok "status $status: $output"
+}
+mkdir "$tmp/archives"
+mkdir -p "$tmp/craft/outside"
+cp -R "$fixture_app" "$tmp/craft/outside/Other.app"
+/usr/bin/ditto -c -k --keepParent "$tmp/craft/outside/Other.app" "$tmp/archives/outside.zip"
+sign_crafted sign_bundle_refuses_an_entry_outside_the_app "$tmp/archives/outside.zip" \
+    "release.sh: the bundle archive holds an entry outside Garim.app"
+crafted second
+echo extra >"$tmp/craft/second/extra.txt"
+/usr/bin/ditto -c -k "$tmp/craft/second" "$tmp/archives/second.zip"
+sign_crafted sign_bundle_refuses_a_second_top_level_entry "$tmp/archives/second.zip" \
+    "release.sh: the bundle archive holds an entry outside Garim.app"
+crafted quarantined
+xattr -w com.apple.quarantine "0081;00000000;Safari;" "$tmp/craft/quarantined/Garim.app/Contents/Resources/Garim.icns"
+/usr/bin/ditto -c -k --keepParent "$tmp/craft/quarantined/Garim.app" "$tmp/archives/quarantined.zip"
+sign_crafted sign_bundle_refuses_a_quarantined_bundle "$tmp/archives/quarantined.zip" \
+    "release.sh: the unpacked bundle archive carries a quarantine attribute"
+crafted signed-already
+mkdir "$tmp/craft/signed-already/Garim.app/Contents/_CodeSignature"
+echo fixture >"$tmp/craft/signed-already/Garim.app/Contents/_CodeSignature/CodeResources"
+/usr/bin/ditto -c -k --keepParent "$tmp/craft/signed-already/Garim.app" "$tmp/archives/signed-already.zip"
+sign_crafted sign_bundle_refuses_a_signed_bundle "$tmp/archives/signed-already.zip" \
+    "release.sh: the bundle is already signed"
+crafted with-team
+plutil -insert GarimDeveloperTeam -string "$fixture_team" "$tmp/craft/with-team/Garim.app/Contents/Info.plist"
+/usr/bin/ditto -c -k --keepParent "$tmp/craft/with-team/Garim.app" "$tmp/archives/with-team.zip"
+sign_crafted sign_bundle_refuses_a_bundle_that_names_a_team "$tmp/archives/with-team.zip" \
+    "release.sh: the developer team could not be written into the host's Info.plist"
+crafted extension-signed
+extension_signature=$tmp/craft/extension-signed/Garim.app/Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/_CodeSignature
+mkdir "$extension_signature"
+echo fixture >"$extension_signature/CodeResources"
+/usr/bin/ditto -c -k --keepParent "$tmp/craft/extension-signed/Garim.app" "$tmp/archives/extension-signed.zip"
+sign_crafted sign_bundle_refuses_a_bundle_whose_extension_is_signed "$tmp/archives/extension-signed.zip" \
+    "release.sh: the bundle is already signed"
+# The archive file itself quarantined (as a download is): ditto -x puts the
+# attribute on what it unpacks, and the unpacked tree is refused.
+cp "$bundle_archive" "$tmp/archives/quarantined-file.zip"
+xattr -w com.apple.quarantine "0081;00000000;Safari;" "$tmp/archives/quarantined-file.zip"
+sign_crafted sign_bundle_refuses_a_quarantined_archive_file "$tmp/archives/quarantined-file.zip" \
+    "release.sh: the unpacked bundle archive carries a quarantine attribute"
+# A link entry: refused before anything is unpacked (no <WORK>/signing made).
+crafted with-link
+ln -s Info.plist "$tmp/craft/with-link/Garim.app/Contents/fixture-link"
+/usr/bin/ditto -c -k --keepParent "$tmp/craft/with-link/Garim.app" "$tmp/archives/with-link.zip"
+rm -f "$tmp/state/mkdir-log"
+extra_path=$tmp/recording-mkdir
+run_release sign-bundle-link "$tmp/repo" --sign-bundle "$tmp/archives/with-link.zip" \
+    --bundle-sha256 "$(shasum -a 256 <"$tmp/archives/with-link.zip" | cut -c1-64)" "${signed[@]}"
+extra_path=""
+ok=0
+failed_empty && [[ $output == *"release.sh: the bundle archive holds an entry that is not a plain file or directory"* && -s $tmp/state/mkdir-log &&
+    -z $(lines '(codesign|xcrun) ') ]] && ! grep -q '/signing$' "$tmp/state/mkdir-log" && ok=1
+report sign_bundle_refuses_a_link_entry $ok "status $status: $output"
+# A link entry marked as made on another host (version made by: 0, MS-DOS):
+# zipinfo shows it with a DOS attribute string, not as a link, and it is
+# refused all the same, before anything is unpacked.
+python3 - "$tmp/archives/other-host.zip" <<'PYTHON'
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1], "w") as archive:
+    folder = zipfile.ZipInfo("Garim.app/")
+    folder.create_system = 3
+    folder.external_attr = (0o40755 << 16) | 0x10
+    archive.writestr(folder, "")
+    link = zipfile.ZipInfo("Garim.app/Contents/fixture-link")
+    link.create_system = 0
+    link.external_attr = 0o120777 << 16
+    archive.writestr(link, "Info.plist")
+PYTHON
+rm -f "$tmp/state/mkdir-log"
+extra_path=$tmp/recording-mkdir
+run_release sign-bundle-other-host "$tmp/repo" --sign-bundle "$tmp/archives/other-host.zip" \
+    --bundle-sha256 "$(shasum -a 256 <"$tmp/archives/other-host.zip" | cut -c1-64)" "${signed[@]}"
+extra_path=""
+ok=0
+failed_empty && [[ $output == *"release.sh: the bundle archive holds an entry that is not a plain file or directory"* && -s $tmp/state/mkdir-log &&
+    -z $(lines '(codesign|xcrun) ') ]] && ! grep -q '/signing$' "$tmp/state/mkdir-log" && ok=1
+report sign_bundle_refuses_an_entry_from_another_host $ok "status $status: $output"
+
+# The real check-bundle.sh: a bundle built at 0.1.0 is not signed as 0.2.0.
+run_release real-for-signing "$tmp/repo-real-at" "${for_signing[@]}"
+real_archive=$out_dir/$bundle_archive_name
+real_hex=$(shasum -a 256 <"$real_archive" 2>/dev/null | cut -c1-64 || true)
+run_release sign-bundle-other-version "$tmp/repo-real-next" --sign-bundle "$real_archive" \
+    --bundle-sha256 "$real_hex" "${signed[@]}"
+ok=0
+failed_empty && [[ $output == *"check-bundle: version: Contents/Info.plist's CFBundleShortVersionString '0.1.0' is not the workspace version 0.2.0"* &&
+    -z $(lines '(sign\.sh|codesign) ') ]] && ok=1
+report sign_bundle_refuses_a_bundle_of_another_version $ok "status $status: $output"
+
+# A failure, a signal and a take-back, as in the one-run form.
+STUB_CHECK_FAILS_ON=/mnt/ run_release sign-bundle-failing-mounted "$tmp/repo" "${sign_bundle[@]}"
+ok=0
+failed_empty && ok=1
+report sign_bundle_a_failure_while_mounted_leaves_nothing $ok "status $status"
+STUB_SIGNAL_ON=/mnt/ STUB_SIGNAL=TERM run_release sign-bundle-terminated "$tmp/repo" "${sign_bundle[@]}"
+ok=0
+signalled TERM 143 && ok=1
+report sign_bundle_a_terminated_run_leaves_nothing $ok "status $status"
+rm -f "$tmp/state/mv-count"
+extra_path=$tmp/acting-mv
+STUB_MV_AT=4 STUB_MV_ACTION=term-after run_release sign-bundle-term-in-hand-over "$tmp/repo" "${sign_bundle[@]}"
+extra_path=""
+ok=0
+[[ $status == 143 && -z $(ls -A "$out_dir") ]] && left_clean && ok=1
+for f in Garim-0.1.0-macos-arm64.dmg Garim-0.1.0-macos-arm64.dmg.sha256 Garim-0.1.0-macos-arm64.zip \
+    Garim-0.1.0-macos-arm64.zip.sha256; do
+    grep -qxF "$(removed_line "$f")" <<<"$output" || ok=0
+done
+report sign_bundle_a_term_during_the_hand_over_leaves_nothing $ok "status $status: $output"
+STUB_SIGNAL_ON=/mnt/ STUB_SIGNAL=HUP run_release sign-bundle-hung-up "$tmp/repo" "${sign_bundle[@]}"
+ok=0
+signalled HUP 129 && ok=1
+report sign_bundle_a_hangup_leaves_nothing $ok "status $status"
+STUB_APPEAR=Garim-0.1.0-macos-arm64.dmg run_release sign-bundle-appearing "$tmp/repo" "${sign_bundle[@]}"
+ok=0
+[[ $status == 1 && $(ls -A "$out_dir") == Garim-0.1.0-macos-arm64.dmg &&
+    $(cat "$out_dir/Garim-0.1.0-macos-arm64.dmg") == appeared &&
+    $output == *"appeared in --out during the run"* ]] && left_clean && ok=1
+report sign_bundle_an_image_that_appears_in_out_during_the_run_is_not_overwritten $ok "status $status"
+STUB_NOTARY_STATUS=Invalid run_release sign-bundle-rejected "$tmp/repo" "${sign_bundle[@]}"
+ok=0
+failed_empty && [[ $output == *"notarisation was not accepted"* && -z $(lines 'xcrun stapler') ]] && ok=1
+report sign_bundle_a_rejected_notarisation_leaves_nothing $ok "status $status"
+
+# ---- the profile date: five years ahead of today, and passed to sign.sh ------
+
+# five_years <case> <today> <want status> <repo> [arguments...]: release.sh
+# with today's stand-in at <today>; a refusal names the date, leaves nothing,
+# and its transcript is the date stand-in's one line: before the check
+# release.sh runs only tools no stand-in records (git, shasum, the readers),
+# so anything else recorded (rustup, gh, security, a build command) would
+# be a step taken before the check.
+five_year_sentence="the installed camera extension's profile ends on"
+five_years() {
+    local name=$1 today=$2 want=$3 ok=0
+    shift 3
+    STUB_TODAY=$today run_release "${name//[^A-Za-z0-9_-]/_}" "$@"
+    if ((want == 0)); then
+        [[ $status == 0 && -n $(lines 'date -u \+%Y-%m-%d$') ]] && ok=1
+    else
+        [[ $status == "$want" && $output == *"$five_year_sentence"*": raise the extension's version with a new profile"* &&
+            $transcript == 'date -u +%Y-%m-%d' && -z $(ls -A "$out_dir") ]] && left_clean && ok=1
+    fi
+    report "$name" $ok "status $status: $output"
+}
+# The fixture's recorded date is 2099-12-31: five years to the day from
+# 2094-12-31; a day later it is nearer.
+five_years five_years_to_the_day_passes 2094-12-31 0 "$tmp/repo" "${unsigned[@]}"
+five_years a_day_short_of_five_years_is_refused 2095-01-01 1 "$tmp/repo" "${unsigned[@]}"
+five_years "a_leap_day_today (2033-02-28 refused)" 2028-02-29 1 "$tmp/repo-leap-28" "${unsigned[@]}"
+five_years "a_leap_day_today (2033-03-01 passes)" 2028-02-29 0 "$tmp/repo-leap-01" "${unsigned[@]}"
+five_years form_b_makes_the_five_year_check 2095-01-01 1 "$tmp/repo" "${for_signing[@]}"
+five_years form_d_makes_the_five_year_check 2095-01-01 1 "$tmp/repo" "${signed[@]}"
+
+# A date tool that prints no date, or fails: one sentence, and nothing is
+# compared or built; the unusable answer is not echoed.
+STUB_TODAY=garbage run_release date-garbage "$tmp/repo" "${unsigned[@]}"
+ok=0
+[[ $status == 1 && $output == *"release.sh: today's date could not be read"* && $output != *garbage* &&
+    -z $(lines cargo) ]] && left_clean && ok=1
+report a_date_tool_that_prints_no_date_is_refused $ok "status $status: $output"
+STUB_FAILS="date" run_release date-fails "$tmp/repo" "${unsigned[@]}"
+ok=0
+[[ $status == 1 && $output == *"release.sh: today's date could not be read"* && -z $(lines cargo) ]] && left_clean && ok=1
+report a_date_tool_that_fails_is_refused $ok "status $status: $output"
+
+# Form C builds nothing and makes no such check (its archive came from a
+# form that did): with today five years too late it still signs, and never
+# asks for the date.
+STUB_TODAY=2095-01-01 run_release form-c-no-check "$tmp/repo" "${sign_bundle[@]}"
+ok=0
+[[ $status == 0 && -z $(lines date) && -n $(lines sign.sh) ]] && ok=1
+report form_c_makes_no_five_year_check $ok "status $status: $output"
+
+# Both forms that sign pass the recorded date to sign.sh.
+run_release passed-d "$tmp/repo" "${signed[@]}"
+ok=0
+[[ $status == 0 && $(lines sign.sh) == "sign.sh --host --extension-profile-not-before 2099-12-31 "* ]] && ok=1
+report "the_recorded_date_is_passed_to_sign (form D)" $ok "status $status: $(lines sign.sh)"
+run_release passed-c "$tmp/repo-leap-01" --sign-bundle "$bundle_archive" --bundle-sha256 "$bundle_hex" "${signed[@]}"
+ok=0
+[[ $status == 0 && $(lines sign.sh) == "sign.sh --host --extension-profile-not-before 2033-03-01 "* ]] && ok=1
+report "the_recorded_date_is_passed_to_sign (form C)" $ok "status $status: $(lines sign.sh)"
+
 # The refusal of an existing checksum file is the signed form's only.
 mkdir -p "$tmp/out/unsigned-stray-sum"
 printf 'stray\n' >"$tmp/out/unsigned-stray-sum/Garim-0.1.0-macos-arm64-unsigned.dmg.sha256"
@@ -904,6 +1421,13 @@ ok=0
     left_clean && ok=1
 report an_unsigned_image_off_the_tag_with_another_build_number_fails $ok "status $status"
 
+STUB_EXTENSION_AS_HOST=1 run_release extension-as-host "$tmp/repo-before" "${unsigned[@]}"
+ok=0
+[[ $status == 1 &&
+    $output == *"me.netwalk.garim.camera-extension.systemextension/Contents/Info.plist's CFBundleVersion is not 1.0.0"* &&
+    $output != *"Contents/Info.plist's CFBundleVersion is not 0.1.0"* && -z $(ls -A "$out_dir") ]] && left_clean && ok=1
+report an_unsigned_image_off_the_tag_whose_extension_carries_the_workspace_version_fails $ok "status $status"
+
 run_release zero "$tmp/repo-zero" "${unsigned[@]}"
 head=$(git -C "$tmp/repo-zero" rev-parse HEAD)
 ok=0
@@ -921,7 +1445,8 @@ if [[ $status == 0 ]]; then
     cp -R "$fixture_app" "$commit_app"
     cp "$page" "$commit_app/Contents/Resources/licenses/"
     printf '%s %s\n' "$url" "$(git -C "$tmp/repo-real" rev-parse HEAD)" >"$commit_app/Contents/Resources/licenses/SOURCE.txt"
-    check=(--manifest "$tmp/repo-real/models/MANIFEST.toml" --workspace-manifest "$tmp/repo-real/Cargo.toml")
+    check=(--manifest "$tmp/repo-real/models/MANIFEST.toml" --workspace-manifest "$tmp/repo-real/Cargo.toml"
+        --extension-version "$tmp/repo-real/platform/macos/CameraExtension/VERSION")
     plain=0 release=0
     "$scripts/check-bundle.sh" "$commit_app" "${check[@]}" >/dev/null 2>&1 || plain=$?
     release_out=$("$scripts/check-bundle.sh" "$commit_app" "${check[@]}" --release 2>&1) || release=$?
@@ -945,6 +1470,17 @@ report the_entry_release_writes_passes_the_real_bundle_check $ok "status $status
 
 # ---- refusals: nothing is built ---------------------------------------------------
 
+# refused_before_signing <case> <status> <text> <repo> [arguments...]: as
+# refused, and no security, codesign or xcrun line was recorded.
+refused_before_signing() {
+    local name=$1 want=$2 text=$3
+    shift 3
+    run_release "$name" "$@"
+    local ok=0
+    [[ $status == "$want" && $output == *"$text"* && -z $(lines cargo) && -z $(lines '(security|codesign|xcrun) ') &&
+        -z $(ls -A "$out_dir") ]] && left_clean && ok=1
+    report "$name" $ok "status $status"
+}
 # refused <case> <status> <text> <repo> [arguments...]
 refused() {
     local name=$1 want=$2 text=$3
@@ -966,6 +1502,11 @@ refused a_failing_git_status_is_refused 1 "git status failed" "$tmp/repo" "${sig
 extra_path=""
 refused no_tag_at_head_is_refused 1 "HEAD is not the commit of the tag v0.1.0" "$tmp/repo-before" "${signed[@]}"
 refused a_tag_other_than_the_version_is_refused 1 "HEAD is not the commit of the tag v0.1.0" "$tmp/repo-other" "${signed[@]}"
+stale="the camera extension's inputs changed without its version: see platform/macos/CameraExtension/VERSION"
+refused a_stale_extension_version_is_refused_signed 1 "$stale" "$tmp/repo-stale-at" "${signed[@]}"
+refused a_stale_extension_version_is_refused_unsigned_at_the_tag 1 "$stale" "$tmp/repo-stale-at" "${unsigned[@]}"
+refused a_stale_extension_version_is_refused_unsigned_off_the_tag 1 "$stale" "$tmp/repo-stale-before" \
+    "${unsigned[@]}"
 refused version_0_0_0_is_refused_when_signing 1 "version 0.0.0 is not released" "$tmp/repo-zero" "${signed[@]}"
 refused a_release_takes_no_licence_page_option 64 "--third-party-licences is for --unsigned" "$tmp/repo" \
     "${signed[@]}" --third-party-licences "$page"
@@ -996,19 +1537,58 @@ ok=0
     $(ls -A "$out_dir") == Garim-0.1.0-macos-arm64.dmg.sha256 && $output == *".sha256 exists; it is not overwritten"* ]] &&
     left_clean && ok=1
 report an_existing_checksum_file_is_refused_before_anything_is_built $ok "status $status: $output"
-# refused_existing <case> <file>: <file> already in --out refuses a signed
-# run before anything is recorded, and is left as it was.
+# refused_existing <case> <file> <arguments...>: <file> already in --out
+# refuses a run before anything is recorded, and is left as it was.
 refused_existing() {
-    mkdir -p "$tmp/out/$1"
-    printf 'old\n' >"$tmp/out/$1/$2"
-    run_release "$1" "$tmp/repo" "${signed[@]}"
+    local name=$1 file=$2
+    shift 2
+    mkdir -p "$tmp/out/$name"
+    printf 'old\n' >"$tmp/out/$name/$file"
+    run_release "$name" "$tmp/repo" "$@"
+    set -- "$name" "$file"
     local ok=0
     [[ $status == 64 && -z $transcript && $(ls -A "$out_dir") == "$2" && $(cat "$out_dir/$2") == old &&
         $output == *"$out_dir/$2 exists; it is not overwritten"* ]] && left_clean && ok=1
     report "$1" $ok "status $status: $output"
 }
-refused_existing an_update_file_already_in_out_is_refused Garim-0.1.0-macos-arm64.zip
-refused_existing its_checksum_already_in_out_is_refused Garim-0.1.0-macos-arm64.zip.sha256
+refused_existing an_update_file_already_in_out_is_refused Garim-0.1.0-macos-arm64.zip "${signed[@]}"
+refused_existing its_checksum_already_in_out_is_refused Garim-0.1.0-macos-arm64.zip.sha256 "${signed[@]}"
+refused_existing for_signing_refuses_an_existing_archive_name "$bundle_archive_name" "${for_signing[@]}"
+refused for_signing_with_a_keychain_is_refused 64 "--keychain is for the signed form" "$tmp/repo" \
+    "${for_signing[@]}" --keychain "$keychain"
+refused sign_bundle_with_unsigned_is_refused 64 "--sign-bundle takes no --unsigned" "$tmp/repo" \
+    "${unsigned[@]}" --sign-bundle "$bundle_archive" --bundle-sha256 "$bundle_hex"
+refused sign_bundle_with_a_licence_page_is_refused 64 "--sign-bundle takes no licence page" "$tmp/repo" \
+    "${sign_bundle[@]}" --third-party-licences "$page"
+refused sign_bundle_without_a_hash_is_refused 64 "--sign-bundle needs --bundle-sha256" "$tmp/repo" \
+    --sign-bundle "$bundle_archive" "${signed[@]}"
+refused a_hash_without_sign_bundle_is_refused 64 "--bundle-sha256 is for --sign-bundle" "$tmp/repo" \
+    --bundle-sha256 "$bundle_hex" "${signed[@]}"
+upper_hex=$(tr 'a-f' 'A-F' <<<"$bundle_hex")
+refused a_hash_that_is_not_lower_case_hex_is_refused 64 "--bundle-sha256 is not 64 lower-case hex digits" "$tmp/repo" \
+    --sign-bundle "$bundle_archive" --bundle-sha256 "$upper_hex" "${signed[@]}"
+refused a_short_hash_is_refused 64 "--bundle-sha256 is not 64 lower-case hex digits" "$tmp/repo" \
+    --sign-bundle "$bundle_archive" --bundle-sha256 "${bundle_hex:0:63}" "${signed[@]}"
+ln -s "$bundle_archive" "$tmp/archives/link.zip"
+refused a_bundle_archive_that_is_a_link_is_refused 64 "--sign-bundle: a link is not taken" "$tmp/repo" \
+    --sign-bundle "$tmp/archives/link.zip" --bundle-sha256 "$bundle_hex" "${signed[@]}"
+: >"$tmp/archives/empty.zip"
+refused an_empty_bundle_archive_is_refused 64 "--sign-bundle: not a regular non-empty file" "$tmp/repo" \
+    --sign-bundle "$tmp/archives/empty.zip" --bundle-sha256 "$bundle_hex" "${signed[@]}"
+refused a_bundle_archive_inside_the_checkout_is_refused 64 "--sign-bundle lies inside the checkout" "$tmp/repo" \
+    --sign-bundle "$tmp/repo/Cargo.toml" --bundle-sha256 "$bundle_hex" "${signed[@]}"
+refused_before_signing sign_bundle_refuses_off_the_tag 1 "HEAD is not the commit of the tag v0.1.0" "$tmp/repo-before" \
+    "${sign_bundle[@]}"
+refused_before_signing sign_bundle_refuses_version_0_0_0 1 "version 0.0.0 is not released" "$tmp/repo-zero" "${sign_bundle[@]}"
+touch "$tmp/repo/untracked"
+refused_before_signing sign_bundle_refuses_a_checkout_with_a_change 1 "changes or untracked files" "$tmp/repo" "${sign_bundle[@]}"
+rm "$tmp/repo/untracked"
+refused for_signing_without_unsigned_is_refused 64 "--for-signing is for --unsigned" "$tmp/repo" \
+    "${signed[@]}" --for-signing
+extra_env=(CARGO_INCREMENTAL=0)
+refused for_signing_refuses_a_rust_variable 1 "unset these variables before a release: CARGO_INCREMENTAL" "$tmp/repo" \
+    "${for_signing[@]}"
+extra_env=()
 refused a_missing_profile_is_refused 64 "not a regular non-empty file" "$tmp/repo" \
     "${signed[@]}" --app-profile "$tmp/home/profiles/missing.provisionprofile"
 refused a_missing_notary_profile_is_refused 64 "usage:" "$tmp/repo" \
@@ -1021,8 +1601,23 @@ refused a_notary_profile_name_starting_with_a_dash_is_refused 64 "not a usable n
 refused unsigned_with_a_profile_is_refused 64 "--unsigned takes no profile" "$tmp/repo" \
     "${unsigned[@]}" --app-profile "$tmp/home/profiles/app.provisionprofile"
 refused an_unknown_option_is_bad_usage 64 "usage:" "$tmp/repo" "${signed[@]}" --frobnicate
+refused unsigned_with_a_keychain_is_refused 64 "--keychain is for the signed form" "$tmp/repo" \
+    "${unsigned[@]}" --keychain "$keychain"
+refused a_keychain_that_is_no_file_is_refused 64 "--keychain: not a regular non-empty file" "$tmp/repo" \
+    "${signed[@]}" --keychain "$tmp/home/missing.keychain-db"
+refused a_keychain_inside_the_checkout_is_refused 64 "--keychain lies inside the checkout" "$tmp/repo" \
+    "${signed[@]}" --keychain "$tmp/repo/Cargo.toml"
+ln -s "$tmp/repo/Cargo.toml" "$tmp/home/linked.keychain-db"
+refused a_keychain_linked_into_the_checkout_is_refused 64 "--keychain lies inside the checkout" "$tmp/repo" \
+    "${signed[@]}" --keychain "$tmp/home/linked.keychain-db"
+rm "$tmp/home/linked.keychain-db"
 STUB_IDENTITIES=2 refused two_identities_are_refused_before_building 1 \
     "expected one Developer ID Application identity in the keychain, found 2" "$tmp/repo" "${signed[@]}"
+# The look without -v is only for a count of none.
+ok=0
+grep -qx 'security find-identity -v -p codesigning' <<<"$transcript" &&
+    ! grep -q '^security find-identity -p codesigning' <<<"$transcript" && ok=1
+report two_identities_make_no_second_look $ok "$(lines security)"
 STUB_IDENTITIES=0 refused no_identity_is_refused_before_building 1 \
     "expected one Developer ID Application identity in the keychain, found 0" "$tmp/repo" "${signed[@]}"
 
@@ -1094,6 +1689,16 @@ run_release unsigned-ignored "$tmp/repo" "${unsigned[@]}"
 ok=0
 [[ $status == 0 ]] && image_in_out Garim-0.1.0-macos-arm64-unsigned.dmg && ok=1
 report the_unsigned_form_accepts_an_ignored_file $ok "status $status: $output"
+refused_before_signing sign_bundle_refuses_a_checkout_with_an_ignored_path 1 \
+    "ignored paths outside the build directories: .cargo/config" "$tmp/repo" "${sign_bundle[@]}"
+refused for_signing_refuses_an_ignored_path 1 \
+    "ignored paths outside the build directories: .cargo/config" "$tmp/repo" "${for_signing[@]}"
+extra_env=(CARGO_INCREMENTAL=0)
+run_release unsigned-tolerates-both "$tmp/repo" "${unsigned[@]}"
+extra_env=()
+ok=0
+[[ $status == 0 ]] && image_in_out Garim-0.1.0-macos-arm64-unsigned.dmg && ok=1
+report the_plain_unsigned_form_still_tolerates_both $ok "status $status: $output"
 cp "$tmp/exclude.saved" "$tmp/repo/.git/info/exclude"
 rm -r "$tmp/repo/.cargo"
 

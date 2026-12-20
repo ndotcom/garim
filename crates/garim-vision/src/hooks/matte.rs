@@ -10,11 +10,22 @@ pub use crate::segment::{
     SEGMENT_WIDTH as MATTE_WIDTH, segmenter_input as matte_input,
 };
 
-use crate::Segmenter;
-use crate::runtime::OnnxRuntime;
+use crate::runtime::{OnnxRuntime, Provider};
+use crate::{MulticlassSegmenter, Segmenter};
 
-/// [`Segmenter`] for the measuring tool.
-pub struct MatteRunner(Segmenter);
+/// [`Segmenter`], or [`MulticlassSegmenter`] on the CPU provider, for the
+/// measuring tool.
+pub struct MatteRunner(Runner);
+
+enum Runner {
+    Landscape(Segmenter),
+    Multiclass(MulticlassSegmenter),
+}
+
+const SEGMENT_FATAL: StageError = StageError {
+    stage: Stage::Segment,
+    recovery: Recovery::Fatal,
+};
 
 impl MatteRunner {
     /// [`Segmenter::new`].
@@ -25,19 +36,33 @@ impl MatteRunner {
     /// it does not say which.
     pub fn new(runtime: &OnnxRuntime, model: &[u8]) -> Result<MatteRunner, StageError> {
         Segmenter::new(runtime, model)
-            .map(MatteRunner)
-            .map_err(|_| StageError {
-                stage: Stage::Segment,
-                recovery: Recovery::Fatal,
-            })
+            .map(|segmenter| MatteRunner(Runner::Landscape(segmenter)))
+            .map_err(|_| SEGMENT_FATAL)
     }
 
-    /// [`Segmenter::run`].
+    /// [`MulticlassSegmenter::new`] on the CPU provider, not prepared (the
+    /// tool measures runs; the first run is counted as it comes).
     ///
     /// # Errors
     ///
-    /// As [`Segmenter::run`].
+    /// `StageError { Segment, Fatal }` for every [`MulticlassSegmenter::new`]
+    /// error; it does not say which.
+    pub fn new_multiclass(runtime: &OnnxRuntime, model: &[u8]) -> Result<MatteRunner, StageError> {
+        MulticlassSegmenter::new(runtime, model, Provider::Cpu)
+            .map(|segmenter| MatteRunner(Runner::Multiclass(segmenter)))
+            .map_err(|_| SEGMENT_FATAL)
+    }
+
+    /// [`Segmenter::run`], or [`MulticlassSegmenter::run`] (person weights),
+    /// with the lengths of the runner's kind.
+    ///
+    /// # Errors
+    ///
+    /// As the run of the runner's kind.
     pub fn run(&mut self, input: &[f32], matte: &mut [f32]) -> Result<(), StageError> {
-        self.0.run(input, matte)
+        match &mut self.0 {
+            Runner::Landscape(segmenter) => segmenter.run(input, matte),
+            Runner::Multiclass(segmenter) => segmenter.run(input, matte),
+        }
     }
 }

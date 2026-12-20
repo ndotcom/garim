@@ -22,7 +22,7 @@ use garim_core::test_support::{
 };
 use garim_core::{
     CaptureTime, CoverRegion, CoverStyle, FaceLandmarks, FaceLostSetting, FrameBuffer, FrameSize,
-    LandmarkPoint, PixelFormat, PixelRect, PolicyOutput, RegionDraw, Slot, TrackId, WholeFrameFill,
+    LandmarkPoint, PixelFormat, PixelRect, PolicyOutput, RegionDraw, Slot, TrackId,
 };
 use garim_render::{
     Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, MaskShape,
@@ -100,6 +100,7 @@ fn artwork() -> CoverArtwork {
     CoverArtwork {
         mask: Arc::clone(&picture),
         emoji: std::array::from_fn(|_| Arc::clone(&picture)),
+        own: None,
         whole_frame: None,
     }
 }
@@ -158,10 +159,12 @@ fn settings(style: CoverStyle, keep_covered: bool) -> RenderSettings {
         keep_covered,
         mask_hold: false,
         background: garim_render::BackgroundEffect::None,
+        picture: None,
+        mask_kind: garim_render::MaskKind::Dental,
     }
 }
 
-/// 마지막 화면에서 멈추기 at 720p with 모자이크: a covered frame of one
+/// 마지막 장면에서 멈추기 at 720p with 모자이크: a covered frame of one
 /// detected face with the frame kept (the copy into the kept frame on
 /// every call), and the freeze sending that kept frame.
 fn freeze(c: &mut Criterion) {
@@ -296,16 +299,37 @@ fn bench_in(
         mosaic,
         ..settings(style, false)
     };
-    let image = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
-    let whole_frame = (policy == image).then(|| FittedPicture::fit(&picture(), size).unwrap());
-    let artwork = CoverArtwork {
-        whole_frame,
-        ..artwork()
-    };
-    let mut cover = FrameCover::new(size, settings, artwork).unwrap();
+    let mut cover = FrameCover::new(size, settings, artwork()).unwrap();
     c.benchmark_group("cover").bench_function(name, |b| {
         b.iter(|| run_cover(&mut cover, black_box(frame), &plan, out.frame_mut()).unwrap());
     });
+}
+
+/// The background effect 이미지 with no matte under `NoPerson`: the fitted
+/// 1280x720 picture copied alone over the frame (ADR-0028, item 4).
+fn background_picture_no_matte(c: &mut Criterion) {
+    let size = size();
+    let camera = pattern(size);
+    let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+    let frame = camera.frame(
+        fixed_generation(1),
+        0,
+        CaptureTime::from_duration(Duration::ZERO),
+    );
+    let plan = fake_plan(frame.stamp(), PolicyOutput::NoPerson, &[]);
+    let settings = RenderSettings {
+        background: garim_render::BackgroundEffect::Picture,
+        ..settings(CoverStyle::Mosaic, false)
+    };
+    let artwork = CoverArtwork {
+        whole_frame: Some(FittedPicture::fit(&picture(), size).unwrap()),
+        ..artwork()
+    };
+    let mut cover = FrameCover::new(size, settings, artwork).unwrap();
+    c.benchmark_group("cover")
+        .bench_function("720p_background_picture_no_matte", |b| {
+            b.iter(|| run_cover(&mut cover, black_box(frame), &plan, out.frame_mut()).unwrap());
+        });
 }
 
 fn covers(c: &mut Criterion) {
@@ -326,10 +350,9 @@ fn covers(c: &mut Criterion) {
     );
     bench_one(c, "720p_strong_blur", Mosaic, blur, &[]);
     bench_one(c, "720p_pass_through", Mosaic, NoPerson, &[]);
-    let solid = FaceNotFound(WholeFrameCover(WholeFrameFill::Solid));
-    let image = FaceNotFound(WholeFrameCover(WholeFrameFill::Image));
+    let solid = FaceNotFound(WholeFrameCover);
     bench_one(c, "720p_whole_frame_solid", Mosaic, solid, &[]);
-    bench_one(c, "720p_whole_frame_image", Mosaic, image, &[]);
+    background_picture_no_matte(c);
     // Off the frame path: once per cover factory, not per frame.
     let picture = picture();
     c.benchmark_group("cover")
@@ -427,8 +450,8 @@ const CLOSE_CM: f32 = 16.0;
 /// Half the distance between the two near faces (cm).
 const TWO_APART_CM: f32 = 11.0;
 
-/// The `mask_draw/720p_*_dental` rows: the dental mask (2,415 vertices,
-/// 4,624 triangles, cords on) at the distances that give about the same
+/// The `mask_draw/720p_*_dental` rows: the dental mask (475 vertices,
+/// 864 triangles, cords on) at the distances that give about the same
 /// pixels as the synthetic rows (near face about 38,000 fully covered
 /// pixels, close face about 250,000); the two near faces side by side.
 fn dental_cases() -> [(&'static str, Vec<garim_core::FacePose>); 4] {
@@ -500,6 +523,8 @@ fn gate(c: &mut Criterion) {
 /// the masks prepared and drawn far to near, the frame kept), each face a
 /// `Mask` region with its pose, at the distances of the `mask_draw` dental
 /// rows. The two close faces stand 7 cm either side of the axis at 16 cm.
+/// `cover/720p_three_panel_mask_{1_face,2_faces,close_face}`: the same with
+/// the three-panel shape.
 fn mask_cover(c: &mut Criterion) {
     let ahead = (0.0, 1.0);
     let hold = RenderSettings {
@@ -537,8 +562,25 @@ fn mask_cover(c: &mut Criterion) {
         0,
         CaptureTime::from_duration(Duration::ZERO),
     );
+    // The three-panel rows: the same faces as the dental mask's first three
+    // rows, with `MaskShape::three_panel()` (its own ear cords, flat maps).
+    let three_panel = cases.iter().take(3).map(|(name, faces)| {
+        let name = name.replace("dental", "three_panel");
+        (name, MaskShape::three_panel as fn() -> _, faces.clone())
+    });
+    let rows: Vec<_> = cases
+        .iter()
+        .map(|(name, faces)| {
+            (
+                (*name).to_owned(),
+                MaskShape::dental as fn() -> _,
+                faces.clone(),
+            )
+        })
+        .chain(three_panel)
+        .collect();
     let mut group = c.benchmark_group("cover");
-    for (name, faces) in cases {
+    for (name, shape, faces) in rows {
         let slots = [Slot::First, Slot::Second];
         let regions: Vec<CoverRegion> = faces
             .iter()
@@ -553,7 +595,7 @@ fn mask_cover(c: &mut Criterion) {
         }
         let mut cover = FrameCover::new(size(), hold, artwork())
             .unwrap()
-            .with_mask(MaskShape::dental())
+            .with_mask(shape())
             .unwrap();
         group.bench_function(name, |b| {
             b.iter(|| run_cover(&mut cover, black_box(frame), &plan, out.frame_mut()).unwrap());
@@ -562,12 +604,14 @@ fn mask_cover(c: &mut Criterion) {
     group.finish();
 }
 
-/// The background effect's synthetic mattes (ADR-0028): soft-edged, flat
+/// The background effect's synthetic mattes (ADR-0028): soft-edged at the
+/// landscape model's size and at the multiclass model's (256 x 256), flat
 /// 128 (every pixel blended), empty and full.
-fn mattes() -> [(&'static str, garim_core::Matte); 4] {
-    use garim_render::hooks::{flat_matte, soft_edge_matte};
+fn mattes() -> [(&'static str, garim_core::Matte); 5] {
+    use garim_render::hooks::{flat_matte, soft_edge_matte, soft_edge_matte_square};
     [
         ("soft_edge", soft_edge_matte()),
+        ("soft_edge_square", soft_edge_matte_square()),
         ("half", flat_matte(128)),
         ("empty", flat_matte(0)),
         ("full", flat_matte(255)),

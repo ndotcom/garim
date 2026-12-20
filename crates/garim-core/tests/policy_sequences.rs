@@ -18,7 +18,7 @@
 mod sequences;
 
 use garim_core::{
-    CaptureGeneration, CaptureTime, CoverMargin, CoverPlan, CoverPolicy, CoverRegion,
+    CaptureGeneration, CaptureTime, CoverMargin, CoverPlan, CoverPolicy, CoverRegion, Covering,
     FaceLostSetting, Fallback, FrameBuffer, FrameSize, OutputLoan, PersonSignal, PixelFormat,
     PixelPoint, PixelRect, PolicyConfig, PolicyInput, PolicyOutput, Recovery, RegionDraw, Slot,
     Stage, StageError, StandRequest, TrackId, compose,
@@ -290,6 +290,7 @@ fn ledger_rejects_a_refused_plan() {
         person: step.person,
         face_lost: step.face_lost,
         margin: step.margin,
+        covering: Covering::On,
     };
     let config = PolicyConfig::default();
     assert_eq!(
@@ -515,6 +516,7 @@ fn jittered_boxes_stay_covered_under_snug_for_every_face_from_16_to_200_px() {
                 person: step.person,
                 face_lost: step.face_lost,
                 margin: step.margin,
+                covering: Covering::On,
             };
             policy.update(&input, &PolicyConfig::default(), &mut plan);
             let inside = plan
@@ -535,21 +537,35 @@ fn jittered_boxes_stay_covered_under_snug_for_every_face_from_16_to_200_px() {
 
 /// Runs `scenario` under `s` and `m` with the real policy and the stand-in
 /// cover, and asserts that the ledger accepted every frame and that the run
-/// reached `Covered` within the grace. The caller asserts the residuals.
+/// reached `Covered` within the grace. The caller asserts the residuals and
+/// the candidate rule's withheld and released faces.
+fn run_judged(
+    scenario: &dyn Fn(FaceLostSetting, CoverMargin) -> Sequence,
+    s: FaceLostSetting,
+    m: CoverMargin,
+) -> MaskOutcome {
+    let sequence = scenario(s, m);
+    let judged = sequences::run_masked(
+        &sequence,
+        &mut CoverPolicy::new(),
+        &mut RegionsOnlyCover::new(),
+    );
+    assert_eq!(judged.outcome.rejection, None);
+    assert!(judged.outcome.covered_within_the_grace());
+    judged
+}
+
+/// As [`run_judged`], for a scenario in which the candidate rule withholds
+/// and releases nothing. The caller asserts the residuals.
 fn run_passing(
     scenario: &dyn Fn(FaceLostSetting, CoverMargin) -> Sequence,
     s: FaceLostSetting,
     m: CoverMargin,
 ) -> Outcome {
-    let sequence = scenario(s, m);
-    let outcome = sequences::run(
-        &sequence,
-        &mut CoverPolicy::new(),
-        &mut RegionsOnlyCover::new(),
-    );
-    assert_eq!(outcome.rejection, None);
-    assert!(outcome.covered_within_the_grace());
-    outcome
+    let judged = run_judged(scenario, s, m);
+    assert_eq!(judged.withheld, []);
+    assert_eq!(judged.released, []);
+    judged.outcome
 }
 
 /// As [`run_passing`], for a scenario with no residual: no face in it shows
@@ -594,12 +610,9 @@ macro_rules! under_each_setting_and_margin {
                 whole_frame_cover_solid_snug: 1, 0;
                 whole_frame_cover_solid_generous: 1, 1;
                 whole_frame_cover_solid_very_generous: 1, 2;
-                whole_frame_cover_image_snug: 2, 0;
-                whole_frame_cover_image_generous: 2, 1;
-                whole_frame_cover_image_very_generous: 2, 2;
-                show_as_is_snug: 3, 0;
-                show_as_is_generous: 3, 1;
-                show_as_is_very_generous: 3, 2;
+                show_as_is_snug: 2, 0;
+                show_as_is_generous: 2, 1;
+                show_as_is_very_generous: 2, 2;
             }
         }
     )+};
@@ -624,7 +637,7 @@ under_each_setting_and_margin! {
     leaving_with_an_absent_signal_reaches_no_person_only_after_the_grace => leaving_while_absent;
     when_one_of_two_people_leaves_the_other_stays_covered_and_the_leavers_region_stays => two_people_one_leaves;
     a_hand_over_the_face_is_held_then_follows_the_setting => hand_over_face;
-    a_flickering_false_detection_is_covered_and_never_uncovers_the_real_face => flickering_false_detection;
+    a_flickering_false_detection_beside_a_confirmed_face_is_withheld_and_never_uncovers_the_real_face => flickering_false_detection;
     a_crowd_above_max_faces_sends_neutral_until_one_grace_after_it_shrinks => crowd_above_the_limit;
     a_crowd_refused_by_the_tracker_sends_neutral_until_one_grace_after_it_shrinks => crowd_as_track_error;
     a_device_change_starts_neutral_and_forgets_old_faces => device_change;
@@ -639,8 +652,8 @@ under_each_setting_and_margin! {
     a_face_too_fast_for_its_boxes_to_overlap_stays_covered => fast_motion;
     a_remembered_face_beside_a_detected_one_stays_covered_across_a_silence => remembered_across_a_silence;
     a_person_who_arrives_during_a_silence_and_is_missed_at_first_is_not_sent => arrives_during_a_silence;
-    an_unconfirmed_phantom_beside_a_steady_face_is_held_then_forgotten => phantom_seen_once;
-    a_second_face_seen_for_0_2_s_is_held_then_forgotten => second_face_seen_briefly;
+    an_unconfirmed_phantom_beside_a_steady_face_is_withheld_and_never_held => phantom_seen_once;
+    a_second_face_seen_for_0_2_s_is_withheld_at_first_then_held_then_forgotten => second_face_seen_briefly;
     a_confirmed_face_stays_remembered_across_a_tracker_error => confirmed_across_a_tracker_error;
 }
 
@@ -701,10 +714,22 @@ fn hand_over_face(s: FaceLostSetting, m: CoverMargin) {
 }
 
 fn flickering_false_detection(s: FaceLostSetting, m: CoverMargin) {
-    let outcome = passes(&scenarios::flickering_false_detection, s, m);
+    let judged = run_judged(&scenarios::flickering_false_detection, s, m);
+    let outcome = &judged.outcome;
+    assert_eq!(outcome.residuals, []);
+    assert_eq!(judged.released, []);
     let mut states = outcome.outputs.iter().map(|(_, state)| *state);
     assert!(states.all(|s| matches!(s, PolicyOutput::Covered | PolicyOutput::Holding)));
+    // The false detection of frame 5, before the real face is confirmed,
+    // is covered and held; each of the eight after it is withheld at its
+    // one detection (the candidate rule) and released when missed.
     assert!(outcome.reaches(PolicyOutput::Holding));
+    let withheld: Vec<u64> = judged.withheld.iter().map(|(_, at)| *at).collect();
+    let expected: Vec<u64> = (1..9)
+        .map(|n| sequences::CLOCK_START_MS + ms(10 * n + 5))
+        .collect();
+    assert_eq!(withheld, expected);
+    assert!(judged.withheld.iter().all(|(who, _)| *who >= 100));
 }
 
 fn crowd_above_the_limit(s: FaceLostSetting, m: CoverMargin) {
@@ -895,14 +920,26 @@ fn arrives_during_a_silence(s: FaceLostSetting, m: CoverMargin) {
 }
 
 fn phantom_seen_once(s: FaceLostSetting, m: CoverMargin) {
-    let outcome = passes(&scenarios::a_phantom_seen_once_beside_a_steady_face, s, m);
-    assert!(outcome.reaches(PolicyOutput::Holding));
+    // The phantom's one detection, beside the confirmed steady face, is
+    // withheld; missed from the next frame on, it is released: never held.
+    let judged = run_judged(&scenarios::a_phantom_seen_once_beside_a_steady_face, s, m);
+    let outcome = &judged.outcome;
+    assert_eq!(outcome.residuals, []);
+    let at = sequences::CLOCK_START_MS + ms(20);
+    assert_eq!(judged.withheld, [(9, at)]);
     let mut states = outcome.outputs.iter().map(|(_, state)| *state);
-    assert!(states.all(|s| matches!(s, PolicyOutput::Covered | PolicyOutput::Holding)));
+    assert!(states.all(|s| s == PolicyOutput::Covered));
 }
 
 fn second_face_seen_briefly(s: FaceLostSetting, m: CoverMargin) {
-    let outcome = run_passing(&scenarios::a_second_face_seen_for_0_2_s, s, m);
+    let judged = run_judged(&scenarios::a_second_face_seen_for_0_2_s, s, m);
+    // Face 2's first detection, beside the confirmed steady face, is
+    // withheld (the candidate rule); from its second it is covered, and
+    // once lost it is held as any face.
+    let first = sequences::CLOCK_START_MS + ms(20);
+    assert_eq!(judged.withheld, [(2, first)]);
+    assert_eq!(judged.released, []);
+    let outcome = &judged.outcome;
     assert!(outcome.reaches(PolicyOutput::Holding));
     let mut states = outcome.outputs.iter().map(|(_, state)| *state);
     assert!(states.all(|s| matches!(s, PolicyOutput::Covered | PolicyOutput::Holding)));
@@ -979,6 +1016,32 @@ fn rejection(sequence: &Sequence, policy: &mut dyn sequences::Policy) -> String 
     outcome
         .rejection
         .unwrap_or_else(|| panic!("{} accepted a wrong policy", sequence.name))
+}
+
+/// A candidate the tracker confirms while it is missed is held again: never
+/// released, its box covered (the ledger requires it once confirmed).
+#[test]
+fn a_candidate_confirmed_by_a_prediction_while_missed_is_held_not_released() {
+    let (s, m) = DEFAULT;
+    let judged = run_judged(&scenarios::a_candidate_confirmed_while_missed, s, m);
+    assert_eq!(judged.withheld, [(2, sequences::CLOCK_START_MS + ms(20))]);
+    assert_eq!(judged.released, []);
+    assert_eq!(judged.outcome.residuals, []);
+}
+
+#[test]
+fn the_suite_rejects_a_policy_that_keeps_releasing_a_candidate_a_prediction_confirmed() {
+    let sequence = scenarios::a_candidate_confirmed_while_missed(DEFAULT.0, DEFAULT.1);
+    let why = rejection(
+        &sequence,
+        &mut wrong::IgnoresAConfirmingPrediction::default(),
+    );
+    // The ledger holds the confirmed candidate, so the frame must be
+    // `Holding`; the wrong policy, which released it, sends `Covered`.
+    assert!(
+        why.contains("state Covered") && why.contains("held: true"),
+        "{why}"
+    );
 }
 
 #[test]
@@ -1612,7 +1675,13 @@ fn two_shown_masked_one_ends_mid_stand_the_bound_becomes_the_lone_bound() {
 fn never_masked_face_neither_starts_nor_ends_a_stand() {
     let outcome = mask_passes(&mask::never_masked_face_neither_starts_nor_ends_a_stand());
     assert_eq!(outcome.stands(), times(20..=50));
-    for k in [5, 6, 45, 46] {
+    // Track 9 is unreported between its visits, so each visit's first
+    // detection is the first of its track beside confirmed faces: the
+    // candidate rule withholds it, and the next detection is blurred.
+    for k in [5, 45] {
+        assert_eq!(outcome.plan_at(ms(k)).draw_of(9), None, "frame {k}");
+    }
+    for k in [6, 46] {
         assert_eq!(outcome.plan_at(ms(k)).draw_of(9), Some(BLUR), "frame {k}");
     }
 }
@@ -2163,4 +2232,181 @@ fn a_face_the_landmark_stage_returned_nothing_for_is_masked_again_only_when_read
         assert_eq!(draw, Some(BLUR), "frame {k}");
     }
     assert_eq!(live_at(&outcome, 61).draw_of(1), Some(FIRST));
+}
+
+// ---------------------------------------------------------------------------
+// Covering switched off (ADR-0004, amendment of 2026-12-13). The ledger
+// allows `NotCovering`, and a bare face under it, only on a frame whose
+// input says covering is off and that no rule makes neutral, and there it
+// requires it; its faces go on across the switch, so the frame after the
+// switch back must be covered at once.
+
+/// Runs `scenario` under every setting and margin through the real policy;
+/// each run must pass the ledger. Returns each run's states in frame order,
+/// keyed by frame number.
+fn covering_runs(
+    scenario: &dyn Fn(FaceLostSetting, CoverMargin) -> Sequence,
+) -> Vec<Vec<(u64, PolicyOutput)>> {
+    let mut runs = Vec::new();
+    for s in SETTINGS {
+        for m in MARGINS {
+            let sequence = scenario(s, m);
+            let outcome = sequences::run(
+                &sequence,
+                &mut CoverPolicy::new(),
+                &mut RegionsOnlyCover::new(),
+            );
+            assert_eq!(outcome.rejection, None, "{s:?} {m:?}");
+            let by_frame = outcome.outputs.iter().map(|(at, output)| {
+                let k = (at - CLOCK_START_MS) / sequences::FRAME_MS;
+                (k, *output)
+            });
+            runs.push(by_frame.collect());
+        }
+    }
+    runs
+}
+
+/// The state of frame `k` in `run`.
+fn state_of(run: &[(u64, PolicyOutput)], k: u64) -> PolicyOutput {
+    let found = run.iter().find(|(at, _)| *at == k);
+    found.map(|(_, output)| *output).unwrap()
+}
+
+#[test]
+fn covering_off_from_the_start_waits_out_the_start_up_then_covers_nothing() {
+    for run in covering_runs(&scenarios::covering_off_from_the_start) {
+        for &(k, output) in &run {
+            let expected = if ms(k) <= GRACE_MS {
+                PolicyOutput::Neutral
+            } else {
+                PolicyOutput::NotCovering
+            };
+            assert_eq!(output, expected, "frame {k}");
+        }
+    }
+}
+
+#[test]
+fn covering_on_off_on_covers_the_first_frame_after_the_switch_back() {
+    for run in covering_runs(&scenarios::covering_on_off_on) {
+        assert!(
+            run.iter()
+                .all(|(_, output)| *output != PolicyOutput::Neutral)
+        );
+        for k in 30..60 {
+            assert_eq!(state_of(&run, k), PolicyOutput::NotCovering, "frame {k}");
+        }
+        // Lost at frame 55 while covering was off: held, not searched for
+        // again, in the first frame after the switch.
+        assert_eq!(state_of(&run, 60), PolicyOutput::Holding);
+    }
+}
+
+#[test]
+fn a_face_appearing_while_covering_is_off_is_covered_at_the_switch_back() {
+    for run in covering_runs(&scenarios::a_face_appears_while_covering_is_off) {
+        assert_eq!(state_of(&run, 39), PolicyOutput::NotCovering);
+        assert_eq!(state_of(&run, 59), PolicyOutput::NotCovering);
+        assert_eq!(state_of(&run, 60), PolicyOutput::Covered);
+    }
+}
+
+#[test]
+fn covering_off_still_sends_the_neutral_frame_after_a_capture_error() {
+    for run in covering_runs(&scenarios::covering_off_with_a_capture_error) {
+        assert_eq!(state_of(&run, 29), PolicyOutput::NotCovering);
+        assert_eq!(state_of(&run, 30), PolicyOutput::Neutral);
+        assert_eq!(state_of(&run, 89), PolicyOutput::NotCovering);
+    }
+}
+
+#[test]
+fn covering_off_still_sends_the_neutral_frame_after_a_device_switch() {
+    for run in covering_runs(&scenarios::covering_off_with_a_device_switch) {
+        assert_eq!(state_of(&run, 29), PolicyOutput::NotCovering);
+        assert_eq!(state_of(&run, 30), PolicyOutput::Neutral);
+        assert_eq!(state_of(&run, 89), PolicyOutput::NotCovering);
+    }
+}
+
+#[test]
+fn the_suite_rejects_a_policy_that_goes_not_covering_while_the_input_says_on() {
+    let sequence = scenarios::covering_on_off_on(DEFAULT.0, DEFAULT.1);
+    let why = rejection(&sequence, &mut wrong::GoesNotCoveringWhileOn::default());
+    assert!(why.contains("step 0:"), "{why}");
+    assert!(why.contains("state NotCovering"), "{why}");
+}
+
+#[test]
+fn the_suite_rejects_a_policy_that_forgets_its_faces_while_off() {
+    let sequence = scenarios::covering_on_off_on(DEFAULT.0, DEFAULT.1);
+    let why = rejection(&sequence, &mut wrong::ForgetsItsFacesWhileOff::default());
+    assert!(why.contains("step 60:"), "{why}");
+    assert!(why.contains("state FaceNotFound"), "{why}");
+}
+
+/// Under the mask style: face 1 masked for 1 s, then covering off for
+/// 1 s, in which the face is lost for five frames and found again, then
+/// covering on with the face still there. It is masked again in the first
+/// frame after the switch, and when its mask lapses two frames later the
+/// picture may stand only on a frame from after the switch: nothing shown
+/// masked before covering was off may stand after it. The pixel ledger
+/// judges the off frames by its rule for covering off; the mask ledger
+/// forgets what was shown at a `NotCovering` plan, as at a `Neutral` one.
+#[test]
+fn covering_on_off_on_under_the_mask_style_passes_the_mask_ledger() {
+    let mut script = mask::masked("covering_on_off_on_under_the_mask_style");
+    script.confirmed_from(1, 0);
+    let seen = || Face::detected(1, 1, mask::place(1));
+    for k in 0..90 {
+        match k {
+            30 => script.covering(Covering::Off),
+            60 => script.covering(Covering::On),
+            _ => {}
+        }
+        let face = match k {
+            40..45 => Face::lost(1, 1, Some(mask::place(1))),
+            62..66 => seen(),
+            _ => seen().ready(),
+        };
+        script.frame(ms(k), &[face]);
+    }
+    let outcome = mask_passes(&script.build().unwrap());
+    for k in 30..60 {
+        let plan = outcome.plan_at(ms(k));
+        assert_eq!(plan.policy, PolicyOutput::NotCovering, "frame {k}");
+    }
+    assert_eq!(live_at(&outcome, 60).draw_of(1), Some(FIRST));
+    let switch_back = CaptureTime::from_duration(Duration::from_millis(CLOCK_START_MS + ms(60)));
+    let requests: Vec<_> = outcome.plans.iter().filter_map(|p| p.stand).collect();
+    assert!(
+        !requests.is_empty(),
+        "premise: the lapse at frame 62 stands"
+    );
+    for request in requests {
+        assert!(request.not_before >= switch_back, "{request:?}");
+    }
+}
+
+#[test]
+fn ledger_rejects_not_covering_while_the_input_says_on_and_accepts_it_while_off() {
+    let mut script = Script::new("ledger_not_covering", DEFAULT.0, DEFAULT.1);
+    script.confirmed_from(1, ms(10));
+    script.frame(ms(0), &[Face::detected(1, 1, still())]);
+    script.covering(Covering::Off);
+    script.frame(ms(1), &[Face::detected(1, 1, still())]);
+    let sequence = script.build().unwrap();
+    let off_bare = (PolicyOutput::NotCovering, Paint::Camera);
+    let on_bare = [(PolicyOutput::NotCovering, Paint::Camera), off_bare.clone()];
+    let why = judge_by_hand(&sequence, &on_bare).unwrap_err();
+    assert!(why.contains("state NotCovering"), "{why}");
+    let covered = (PolicyOutput::Covered, over_still());
+    assert_eq!(
+        judge_by_hand(&sequence, &[covered.clone(), off_bare]),
+        Ok(())
+    );
+    // Under `Off` a frame no rule makes neutral must be `NotCovering`.
+    let why = judge_by_hand(&sequence, &[covered.clone(), covered]).unwrap_err();
+    assert!(why.contains("requires NotCovering"), "{why}");
 }

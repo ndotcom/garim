@@ -13,6 +13,7 @@ mod cover;
 mod error;
 mod frame;
 mod geometry;
+mod lin_table;
 mod matte;
 mod one_euro;
 mod output;
@@ -31,18 +32,22 @@ pub use frame::{
     FrameSize, FrameStamp, PixelFormat,
 };
 pub use geometry::{PixelPoint, PixelRect};
-pub use matte::{MATTE_AGE_BOUND, Matte};
+pub use lin_table::SRGB_TO_LINEAR;
+pub use matte::{MATTE_AGE_CAP_FRAMES, MATTE_AGE_TIME, MATTE_FRAME_BEFORE, Matte};
 pub use one_euro::OneEuro;
 pub use output::{
     Cover, CoverInput, Fallback, OutputFrame, OutputLoan, Published, SlotId, WrongSlot, compose,
     compose_with_matte,
 };
-pub use policy::{CoverPolicy, LandmarkTarget, MaskReadiness, Observed, PolicyInput};
+pub use policy::{
+    CoverPolicy, LandmarkTarget, LightSample, MASK_LIGHT_X_MAX, MaskReadiness, Observed,
+    PolicyInput,
+};
 pub use pose::{
     CAMERA_NEAR_CM, CAMERA_TAN_HALF_FOV, FacePose, MESH_POINTS, MeshPoint, Projected, project,
 };
 pub use signal::{
-    FREEZE_BOUND, FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput, WholeFrameFill,
+    Covering, FREEZE_BOUND, FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput,
 };
 pub use track::{FaceLandmarks, FaceTrack, LandmarkPoint, Observation, TrackId};
 

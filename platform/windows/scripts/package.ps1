@@ -123,8 +123,25 @@ $InstalledRuntimeDlls = @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dl
 $RequiredAssetLicences = @(
     'assets/fonts/pretendard/OFL.txt', 'assets/covers/emoji/LICENSE',
     'assets/covers/emoji/LICENSE-2.0.txt', 'assets/covers/health-mask/LICENSE',
-    'assets/covers/health-mask/LICENSE-2.0.txt'
+    'assets/covers/health-mask/LICENSE-2.0.txt', 'assets/icons/LICENSE'
 )
+
+# The LGPL-2.1 text for the three functions the filter adapts from
+# libdshowcapture (THIRD_PARTY.md), upstream's COPYING byte for byte: where
+# it lies in the repository, where it is installed, and its SHA-256. The
+# two source files name the repository path; a test holds all of it.
+$LgplText = 'platform/windows/LICENSES/LGPL-2.1-or-later.txt'
+$LgplTextInstalled = 'licenses\LGPL-2.1-or-later.txt'
+$LgplTextSha256 = 'dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551'
+
+# The LGPL-3.0 text, of the version under which Garim takes that adapted
+# code (as "any later version" allows): gnulib's doc/COPYING.LESSERv3, the
+# FSF's text byte for byte. Where it lies, where it is installed, and its
+# SHA-256; the two source files name the repository path; a test holds all
+# of it.
+$Lgpl3Text = 'platform/windows/LICENSES/LGPL-3.0-or-later.txt'
+$Lgpl3TextInstalled = 'licenses\LGPL-3.0-or-later.txt'
+$Lgpl3TextSha256 = 'e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118'
 
 $Utf8NoBom = New-Object Text.UTF8Encoding($false)
 
@@ -208,10 +225,12 @@ function Get-NativeFilterName([string]$Arch) {
 # Step 1. What is installed, as (Source, Destination relative to the
 # installation directory). Of models\ only what MANIFEST.toml names is
 # installed: the manifest, each model's file, LICENSE, NOTICE (if any) and
-# MODEL_CARD.md. Licence texts lie under licenses\ at their repository
-# paths, as in the macOS bundle's Resources/licenses. $InnoSetupLicence is
-# empty when no installer is compiled (its notice travels with the Setup
-# program only).
+# MODEL_CARD.md. Licence texts lie under licenses\: the root's LICENSE,
+# THIRD_PARTY.md and THIRD_PARTY_LICENSES.html, the assets' and the models'
+# at their repository paths, as in the macOS bundle's Resources/licenses;
+# the LGPL texts, ONNX Runtime's and Inno Setup's at the places named below.
+# $InnoSetupLicence is empty when no installer is compiled (its notice
+# travels with the Setup program only).
 function Get-StageList([string]$Repository, [string]$Arch, [string]$HostExe, [string]$OnnxRuntimeDir,
     [string]$FiltersDir, [string]$InnoSetupLicence) {
     $native = Get-NativeFilterName $Arch
@@ -241,6 +260,8 @@ function Get-StageList([string]$Repository, [string]$Arch, [string]$HostExe, [st
     foreach ($name in 'LICENSE', 'THIRD_PARTY.md', 'THIRD_PARTY_LICENSES.html') {
         $list.Add((New-StageEntry (Join-Path $Repository $name) "licenses\$name"))
     }
+    $list.Add((New-StageEntry (Join-Path $Repository $LgplText) $LgplTextInstalled))
+    $list.Add((New-StageEntry (Join-Path $Repository $Lgpl3Text) $Lgpl3TextInstalled))
     foreach ($entry in @(Get-AssetLicences $Repository)) { $list.Add($entry) }
     foreach ($name in 'LICENSE', 'ThirdPartyNotices.txt') {
         $list.Add((New-StageEntry (Join-Path $OnnxRuntimeDir $name) "licenses\onnxruntime\$name"))

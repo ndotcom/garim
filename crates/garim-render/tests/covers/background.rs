@@ -8,7 +8,7 @@ use garim_core::test_support::{
 };
 use garim_core::{
     CaptureTime, CoverRegion, CoverStyle, FaceLostSetting, Frame, FrameBuffer, Matte, OutputLoan,
-    PolicyConfig, PolicyOutput, RegionDraw, StageError, WholeFrameFill, compose_with_matte,
+    PolicyConfig, PolicyOutput, RegionDraw, StageError, compose_with_matte,
 };
 use garim_render::hooks::{flat_matte, soft_edge_matte};
 use garim_render::{BackgroundEffect, FrameCover, RenderSettings};
@@ -96,11 +96,20 @@ fn strong_blur_of(camera: &FrameBuffer) -> FrameBuffer {
     draw_with(settings(CoverStyle::Mosaic), camera, BLUR, &[])
 }
 
-/// The fitted picture, as the whole-frame picture cover draws it.
+/// The fitted picture, as a separate cover of another style than the
+/// tests' draws it alone (마스크 with the hold off; the tests draw
+/// 모자이크, or 마스크 with the hold on): 이미지 under `NoPerson` with no
+/// matte. This is a cross-check between two paths of the renderer (the
+/// picture-alone copy against the backdrop of the matte composite), not an
+/// independent expectation: the picture's fitted bytes are not public. The
+/// independent proof of the picture-alone bytes is the golden
+/// `whole_frame_image`.
 fn the_picture() -> FrameBuffer {
-    let image = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
-    let mut cover = bg_cover(settings(CoverStyle::Mosaic));
-    draw_m(&mut cover, &camera(), image, &[], None)
+    let mut cover = bg_cover(with_effect(
+        settings(CoverStyle::Mask),
+        BackgroundEffect::Picture,
+    ));
+    draw_m(&mut cover, &camera(), PolicyOutput::NoPerson, &[], None)
 }
 
 /// The backdrop of `effect` alone: the strong blur or the picture.
@@ -113,6 +122,46 @@ fn backdrop_of(effect: BackgroundEffect) -> FrameBuffer {
 
 fn faces() -> [CoverRegion; 2] {
     [region(rect(20, 15, 40, 48)), region(rect(100, 30, 40, 50))]
+}
+
+/// Covering switched off draws exactly what `NoPerson` draws with the same
+/// settings: no effect (the camera), 흐림 or 이미지, with and without a
+/// matte (ADR-0028, section 4).
+#[test]
+fn a_not_covering_plan_is_drawn_as_no_person_is() {
+    let camera = camera();
+    let effects = [
+        BackgroundEffect::None,
+        BackgroundEffect::Blur,
+        BackgroundEffect::Picture,
+    ];
+    for effect in effects {
+        for with_matte in [false, true] {
+            let draw = |policy| {
+                let mut cover = bg_cover(with_effect(settings(CoverStyle::Mask), effect));
+                let matte = with_matte.then(soft_edge_matte);
+                draw_m(&mut cover, &camera, policy, &[], matte)
+            };
+            let expected = pixels(&draw(PolicyOutput::NoPerson));
+            let drawn = draw(PolicyOutput::NotCovering);
+            assert!(pixels(&drawn) == expected, "{effect:?}, matte {with_matte}");
+            if effect == BackgroundEffect::None {
+                assert_camera(&drawn, &camera, whole(&camera));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_covered_plan_with_no_regions_is_still_refused() {
+    let camera = camera();
+    for policy in [PolicyOutput::Covered, PolicyOutput::Holding] {
+        for effect in [BackgroundEffect::None, BackgroundEffect::Blur] {
+            let mut cover = bg_cover(with_effect(settings(CoverStyle::Mosaic), effect));
+            let drawn = try_draw_m(&mut cover, &camera, policy, &[], Some(flat_matte(255)));
+            assert!(drawn.is_err(), "{policy:?} {effect:?}");
+        }
+    }
 }
 
 #[test]
@@ -305,21 +354,95 @@ fn a_wrong_size_matte_sends_the_neutral_frame() {
     }
 }
 
-/// A matte run two frames before this one, past `MATTE_AGE_BOUND`, is no
-/// matte: under 이미지 and `Covered` the picture alone is drawn, though the
-/// matte says person everywhere.
+/// What `cover` draws for `camera` as frame `sequence` captured at
+/// `millis` (generation 1) under `policy` and `regions`, offered `matte`
+/// as it is stamped.
+fn draw_offered(
+    cover: &mut FrameCover,
+    camera: &FrameBuffer,
+    (sequence, millis): (u64, u64),
+    policy: PolicyOutput,
+    regions: &[CoverRegion],
+    matte: &Matte,
+) -> FrameBuffer {
+    let input = camera.frame(fixed_generation(1), sequence, at(millis));
+    let plan = fake_plan(input.stamp(), policy, regions);
+    let mut out = filled(camera.size(), |_, _| [0xEE; 4]);
+    run_cover_with_matte(cover, input, &plan, Some(matte), out.frame_mut()).unwrap();
+    out
+}
+
+/// A matte run seven frames and 231 ms before this one, past
+/// `Matte::usable_for`'s rule, is no matte: under 이미지 and `Covered` the
+/// picture alone is drawn, though the matte says person everywhere.
 #[test]
-fn a_matte_older_than_the_bound_draws_the_picture_alone() {
+fn a_matte_past_the_rule_draws_the_picture_alone() {
     let camera = camera();
     let mut old = flat_matte(255);
     old.commit(camera.frame(fixed_generation(1), 0, at(0)).stamp());
-    let input = camera.frame(fixed_generation(1), 2, at(67));
-    let plan = fake_plan(input.stamp(), PolicyOutput::Covered, &faces());
     let image = with_effect(settings(CoverStyle::Mosaic), BackgroundEffect::Picture);
     let mut cover = bg_cover(image);
-    let mut out = filled(camera.size(), |_, _| [0xEE; 4]);
-    run_cover_with_matte(&mut cover, input, &plan, Some(&old), out.frame_mut()).unwrap();
+    let out = draw_offered(
+        &mut cover,
+        &camera,
+        (7, 231),
+        PolicyOutput::Covered,
+        &faces(),
+        &old,
+    );
     assert!(pixels(&out) == pixels(&the_picture()));
+}
+
+/// A matte five frames and 165 ms older than its frame, whose person is
+/// the frame's left half, with one face in each half: under 모자이크, 이모지
+/// and 마스크 each face is drawn over the composite that older matte makes
+/// (so a face where the old matte says background is covered as one where
+/// it says person); outside the faces the camera stands in the left half
+/// and the picture in the right.
+#[test]
+fn an_older_matte_still_covers_every_face() {
+    let camera = camera();
+    let mut old = flat_matte(0);
+    for row in old.alpha_mut().as_chunks_mut::<256>().0 {
+        row[..128].fill(255);
+    }
+    old.commit(camera.frame(fixed_generation(1), 0, at(0)).stamp());
+    let now = (5, 165);
+    let [left, right] = faces().map(|face| face.rect());
+    let masked = [
+        detected_as(left, 1, crate::hold::MASK),
+        detected_as(right, 2, crate::hold::MASK),
+    ];
+    for (style, regions) in [
+        (settings(CoverStyle::Mosaic), &faces()[..]),
+        (settings(CoverStyle::Emoji), &faces()[..]),
+        (mask_hold(), &masked[..]),
+    ] {
+        let effect = BackgroundEffect::Picture;
+        let mut through = bg_cover(with_effect(style, effect));
+        let composite = draw_offered(&mut through, &camera, now, SHOW, &[], &old);
+        let mut cover = bg_cover(with_effect(style, effect));
+        let out = draw_offered(
+            &mut cover,
+            &camera,
+            now,
+            PolicyOutput::Covered,
+            regions,
+            &old,
+        );
+        let mut plain = cover_with(camera.size(), style, artwork());
+        let expected = draw_m(&mut plain, &composite, PolicyOutput::Covered, regions, None);
+        assert!(pixels(&out) == pixels(&expected), "{:?}", style.style);
+        if style.style != CoverStyle::Mask {
+            let over_camera = draw_m(&mut plain, &camera, PolicyOutput::Covered, regions, None);
+            assert!(pixels(&out) != pixels(&over_camera), "{:?}", style.style);
+        }
+        assert_camera(&out, &camera, rect(0, 70, 80, 20));
+        let picture = the_picture();
+        for (x, y) in positions(rect(80, 0, 80, 25)) {
+            assert_eq!(pixel(&out, x, y), pixel(&picture, x, y), "({x}, {y})");
+        }
+    }
 }
 
 /// Per region: outside every region the composite, a mosaic's blocks the
@@ -627,7 +750,7 @@ fn background_follows_cover_policy_when_model_returns_nothing() {
             let expected = match (policy, effect) {
                 (
                     PolicyOutput::FaceNotFound(
-                        FaceLostSetting::WholeFrameCover(_) | FaceLostSetting::Freeze,
+                        FaceLostSetting::WholeFrameCover | FaceLostSetting::Freeze,
                     ),
                     _,
                 ) => draw_m(&mut bg_cover(plain), &camera, policy, regions, None),
@@ -641,6 +764,44 @@ fn background_follows_cover_policy_when_model_returns_nothing() {
                 ),
             };
             assert!(pixels(&out) == pixels(&expected), "{effect:?} {policy:?}");
+        }
+    }
+}
+
+/// `picture` is the application's number for the picture it asks for; the
+/// cover does not read it. Settings that differ only there are unequal (so
+/// asking for another picture is a change of settings) and covers built
+/// from them draw byte for byte the same, under every state and effect.
+#[test]
+fn settings_that_differ_only_in_the_picture_are_unequal_and_draw_identically() {
+    let camera = camera();
+    let named = |settings: RenderSettings, id: u8| RenderSettings {
+        picture: std::num::NonZeroU8::new(id),
+        ..settings
+    };
+    let plain = settings(CoverStyle::Mosaic);
+    assert_ne!(plain, named(plain, 1));
+    assert_ne!(named(plain, 1), named(plain, 2));
+    for effect in [
+        BackgroundEffect::None,
+        BackgroundEffect::Blur,
+        BackgroundEffect::Picture,
+    ] {
+        for policy in every_policy() {
+            let regions = match policy {
+                PolicyOutput::Covered | PolicyOutput::Holding => &faces()[..],
+                _ => &[],
+            };
+            let base = with_effect(plain, effect);
+            let expected = draw_m(&mut bg_cover(base), &camera, policy, regions, None);
+            for id in [1, 9] {
+                let mut cover = bg_cover(named(base, id));
+                let out = draw_m(&mut cover, &camera, policy, regions, None);
+                assert!(
+                    pixels(&out) == pixels(&expected),
+                    "{effect:?} {policy:?} {id}"
+                );
+            }
         }
     }
 }

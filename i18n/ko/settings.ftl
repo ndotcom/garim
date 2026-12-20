@@ -14,24 +14,25 @@ settings-camera-absent = { $name } · 연결되지 않음
 # draft (camera picker): not yet confirmed by the maintainer
 settings-camera-note-in-use = 지금 쓰는 카메라는 화상 앱이 연결을 끝낸 뒤에 바뀌어요
 settings-face-lost = 영상에서 얼굴을 못 찾을 때
-settings-face-lost-blur = 화면 전체를 강하게 흐리기
-settings-face-lost-cover = 화면 전체를 가리기
-settings-face-lost-freeze = 마지막 화면에서 멈추기
+settings-face-lost-blur = 영상 전체를 흐리게 하기
+settings-face-lost-cover = 영상을 끄기
+settings-face-lost-freeze = 마지막 장면에서 멈추기
 settings-face-lost-as-is = 그대로 보여주기
-settings-face-lost-note = 잠깐 놓친 정도면 계속 가려 둬요.
-settings-mask-note = 마스크는 하관을 가려 줘요.
-# draft (F3): not yet confirmed by the maintainer
-settings-freeze-detail = 얼굴을 가린 마지막 화면에서 멈춰요. 그 화면에서 가려지지 않은 얼굴이나 얼굴 일부는 최대 1분 동안 그대로 보이고, 1분이 지나거나 가리기 설정을 바꾸면 화면 전체를 가려요.
-settings-as-is-detail = 얼굴을 못 찾으면 화면이 가려지지 않고 그대로 나가요.
-confirm-as-is-title = 얼굴을 못 찾으면 화면을 그대로 보여줄까요?
-confirm-as-is-body = 얼굴을 찾지 못하는 동안에는 얼굴이 가려지지 않은 화면이 회의 앱에 그대로 나가요.
+# draft (covering off): not yet confirmed by the maintainer
+settings-face-lost-off-note = 가리는 방식이 비활성인 동안에는 쓰이지 않아요
+settings-blur-detail = 얼굴을 찾을 수 없으면 전체를 강하게 흐리게 만들어요.
+settings-cover-detail = 얼굴을 찾을 수 없으면 영상 통째로 검은색으로 바꿔요.
+settings-freeze-detail = 너무 옆을 보는 등 얼굴 가리기가 안 되는 상황일 때는 얼굴이 마지막으로 가려졌던 장면으로 잠시 멈춰요.
+settings-as-is-detail = 얼굴을 찾을 수 없어도 지금 영상 그대로 나가요.
+confirm-as-is-title = 얼굴을 못 찾으면 영상을 그대로 보여줄까요?
+confirm-as-is-body = 얼굴을 찾지 못하는 동안에는 얼굴이 가려지지 않은 영상이 회의 앱에 그대로 나가요.
 confirm-as-is-keep = 가린 채로 두기
 confirm-as-is-show = 그대로 보여주기
 settings-margin = 가리는 범위
 settings-margin-generous = 넉넉하게
 settings-margin-snug = 딱 맞게
 settings-margin-very-generous = 아주 넉넉하게
-settings-language = 언어
+settings-language = Language
 settings-language-system = 시스템 언어 따르기
 # Each language by its own name, the same text in every locale: names, not
 # translations.
@@ -39,4 +40,10 @@ language-name-en = English
 language-name-ko = 한국어
 # draft (A4-6): not yet confirmed by the maintainer
 settings-language-note = 다음에 가림을 열 때 바뀌어요.
-settings-about = 가림 정보
+# 자동 업데이트 (ADR-0029), shown on macOS only.
+settings-auto-update = 자동 업데이트
+settings-auto-update-on = 켜기
+settings-auto-update-off = 끄기
+# The first of the list's last four rows, and the title of the screen it
+# opens; the other three are named in about.ftl.
+settings-story = 가림을 만든 이유

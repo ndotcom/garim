@@ -94,6 +94,7 @@ use garim_core::{CaptureErrorKind, FrameSize, PolicyConfig, Recovery, Stage, Sta
 use garim_vcam::{
     DriverSetupHandle, ReaderCount, ReaderWatch, SessionState, Signals, SystemCamera, VirtualCamera,
 };
+use garim_vision::SegmenterKind;
 
 use crate::artwork::{BundledArtwork, cover_factory};
 use crate::install::{self, DETECT_FATAL, Paths};
@@ -101,8 +102,9 @@ use crate::keeper::{
     CameraChoice, Listing, LoopSignals, LoopSource, RetryCause, RetryHandle, Started,
 };
 use crate::pipeline::{
-    self, DetectorSource, LandmarkSource, Limits, Pipeline, Preview, SegmenterSource,
-    landmark_factory_or_none, segmenter_factory_or_none, yunet_factory,
+    self, DetectorSource, LandmarkSource, Limits, MulticlassSource, Pipeline, Preview,
+    SegmenterChoice, SegmenterSource, landmark_factory_or_none, landscape_factory,
+    multiclass_preparation, yunet_factory,
 };
 
 /// The size every frame is captured, composed and sent at: Garim Camera's
@@ -176,7 +178,22 @@ pub struct Source<C: Capture, M> {
     /// none or could not be found, and then every segmenter build of the
     /// loop fails. Read only by `start`.
     segmenter: Option<SegmenterSource>,
-    /// Decoded once (`artwork::load`'s doc: once per process).
+    /// The multiclass model, from the same paths; `None` where the layout
+    /// does not offer it (every layout but macOS's) or no installation was
+    /// found. Read only by `start`.
+    multiclass: Option<MulticlassSource>,
+    /// The background model of this run, made once with the source and
+    /// shared by every loop it starts, so a fall-back holds for the run.
+    /// It starts at the landscape model; the real source starts it where
+    /// the installation says (`install::segmenter_start`).
+    segmenter_choice: Arc<SegmenterChoice>,
+    /// One preparation of the multiclass model at a time for this source,
+    /// shared by every loop it starts. A loop prepares only with a
+    /// multiclass source (`multiclass`), which `from_parts` leaves `None`.
+    preparing: Arc<pipeline::Preparing>,
+    /// Given by the caller (`RealSource::new`); its background slot is
+    /// shared with the window, so each start's covers fit the picture last
+    /// installed.
     artwork: Result<BundledArtwork, StageError>,
     make_camera: M,
     /// The process's reader watch, where this system has one.
@@ -399,6 +416,9 @@ impl<C: Capture, M> Source<C, M> {
             detector,
             landmarks: None,
             segmenter: None,
+            multiclass: None,
+            segmenter_choice: Arc::new(SegmenterChoice::new(SegmenterKind::Landscape)),
+            preparing: Arc::default(),
             artwork,
             make_camera,
             watch: None,
@@ -418,7 +438,8 @@ impl<C: Capture, M> Source<C, M> {
     /// Whether the covers this source's loops build can draw the
     /// background picture: its artwork loaded and holds one. The value to
     /// hand `UserSettings::pipeline`, so a stored 배경 이미지 is asked for
-    /// only when it is what the cover draws. Never fails.
+    /// only when the covers hold it and the background effect is 이미지.
+    /// Never fails.
     pub fn has_whole_frame_picture(&self) -> bool {
         self.artwork
             .as_ref()
@@ -688,9 +709,11 @@ impl<S: LoopSource> Gate<S> {
         self
     }
 
-    /// Whether the covers can draw the background picture
-    /// ([`Source::has_whole_frame_picture`]), known before the gate opens.
-    /// Never fails.
+    /// Whether the covers could draw the background picture when this gate
+    /// was made: the artwork it was given at start held one
+    /// ([`Source::has_whole_frame_picture`] reads the present). Known before
+    /// the gate opens; a picture installed later is not reflected. Never
+    /// fails.
     pub fn has_whole_frame_picture(&self) -> bool {
         self.whole_frame_picture
     }
@@ -899,12 +922,20 @@ fn open_real(
     let paths = paths.map_or_else(install::installed, Ok);
     let landmarks = paths.as_ref().ok().and_then(install::landmark_source);
     let segmenter = paths.as_ref().ok().and_then(install::segmenter_source);
+    let multiclass = paths.as_ref().ok().and_then(install::multiclass_source);
+    // One look at the multiclass file's presence, here, once per source:
+    // no read and no hash (the factory checks the bytes at the build).
+    let start = paths
+        .as_ref()
+        .map_or(SegmenterKind::Landscape, install::segmenter_start);
     let detector = paths.map(install::detector_source);
     let make_camera: MakeSystemCamera = garim_vcam::system_camera;
     let mut source = Source::from_parts(SystemCapture, detector, artwork, make_camera)
         .sharing_grants_with(access);
     source.landmarks = landmarks;
     source.segmenter = segmenter;
+    source.multiclass = multiclass;
+    source.segmenter_choice = Arc::new(SegmenterChoice::new(start));
     match garim_vcam::system_reader_watch() {
         // One per process, and kept until exit by the watch's own
         // contract, so leaking loses nothing; it also means the watch's
@@ -986,8 +1017,13 @@ where
             camera_maker(self.make_camera.clone(), size, Arc::clone(&slot)),
             yunet_factory(detector),
             landmark_factory_or_none(self.landmarks.clone()),
-            segmenter_factory_or_none(self.segmenter.clone()),
-            pipeline::MaskReady::dental(),
+            landscape_factory(self.segmenter.clone()),
+            pipeline::SegmenterSide::with_preparation(
+                Arc::clone(&self.segmenter_choice),
+                Arc::clone(&self.preparing),
+                multiclass_preparation(self.segmenter.as_ref(), self.multiclass.clone()),
+            ),
+            pipeline::MaskReady::new(),
             cover_factory(self.artwork.clone(), size),
             settings,
             self.limits,
@@ -1338,6 +1374,43 @@ mod tests {
         let source = source.with_limits(given);
         assert_eq!(source.limits.capture_timeout, given.capture_timeout);
         assert_eq!(source.limits.output_limit, given.output_limit);
+    }
+
+    /// The macOS camera extension's placeholder time-out, in nanoseconds,
+    /// from the one line of `FramePolicy.swift` that declares it. `lines`
+    /// takes LF and CRLF alike.
+    fn extension_timeout(source: &str) -> u64 {
+        let found: Vec<&str> = source
+            .lines()
+            .filter(|line| line.contains("static let timeout: UInt64 ="))
+            .collect();
+        assert_eq!(found.len(), 1, "timeout lines: {found:?}");
+        let (_, value) = found[0].rsplit_once('=').unwrap();
+        value.trim().replace('_', "").parse().unwrap()
+    }
+
+    #[test]
+    fn contract_the_timeout_line_is_read_alike_from_lf_and_crlf_text() {
+        let lf = "enum P {\n    public static let timeout: UInt64 = 1_000\n}\n";
+        assert_eq!(extension_timeout(lf), 1000);
+        assert_eq!(extension_timeout(&lf.replace('\n', "\r\n")), 1000);
+    }
+
+    /// Contract item 7 with the macOS camera extension, which an app update
+    /// may leave installed at an older version (ADR-0019, amendment of
+    /// 2026-12-16): the extension shows its placeholder when no frame came
+    /// within its time-out. Proved here: the output limit does not exceed
+    /// that time-out, and the re-send interval (`Limits::refresh`) is under
+    /// half of it, the margin the pipeline's own tests pin against the
+    /// output limit. Not covered: the time the system takes to wake the
+    /// loop, which comes on top of the output limit.
+    #[test]
+    fn contract_the_output_limit_is_within_the_extensions_timeout() {
+        let timeout = Duration::from_nanos(extension_timeout(include_str!(
+            "../../../platform/macos/CameraExtension/FramePolicy.swift"
+        )));
+        assert!(LIMITS.output_limit <= timeout);
+        assert!(LIMITS.refresh() < timeout / 2);
     }
 
     /// A held handle over a pending question whose asker counts its calls.

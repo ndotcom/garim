@@ -16,14 +16,20 @@ pub enum PersonSignal {
     Unknown,
 }
 
-/// What a whole-frame cover shows.
+/// Whether the user has covering switched on (ADR-0004, amendment of
+/// 2026-12-13). A separate switch beside the cover style, so the style
+/// always names a covering style and a plan with regions is always drawn
+/// covered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum WholeFrameFill {
-    /// A solid frame; the default.
+pub enum Covering {
+    /// Every found face is covered (but for the candidate rule's exception,
+    /// ADR-0004's amendment of 2026-12-20); the default, and what every
+    /// start begins with.
     #[default]
-    Solid,
-    /// An image the user chose; no pixel of the camera picture.
-    Image,
+    On,
+    /// The user chose to cover no face: every output but `Neutral` becomes
+    /// [`PolicyOutput::NotCovering`].
+    Off,
 }
 
 /// The user setting for a person present whose face stays lost after the
@@ -33,8 +39,8 @@ pub enum FaceLostSetting {
     /// Strong blur of the whole frame; the default.
     #[default]
     StrongBlur,
-    /// A whole-frame cover.
-    WholeFrameCover(WholeFrameFill),
+    /// A solid black frame; no pixel of the camera picture.
+    WholeFrameCover,
     /// The frame as it is, bare face included; the status line says so while
     /// it happens.
     ShowAsIs,
@@ -43,7 +49,7 @@ pub enum FaceLostSetting {
     /// old by capture time; otherwise the solid whole-frame cover. No pixel
     /// of the current camera frame is sent. The cover keeps the frame and
     /// judges its age; a frame it could not use is sealed as
-    /// `WholeFrameCover(Solid)` (`CoverInput::drew_solid_instead`). A frozen
+    /// `WholeFrameCover` (`CoverInput::drew_solid_instead`). A frozen
     /// frame can show a face, or part of one, that its own frame did not
     /// cover (ADR-0004).
     Freeze,
@@ -78,10 +84,13 @@ pub(crate) const BLUR_DWELL: Duration = Duration::from_millis(300);
 /// The cover policy's decision for one frame (ADR-0004).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PolicyOutput {
-    /// Every detected face is covered.
+    /// Every detected face is covered, except the first detection of a
+    /// track that is not confirmed (the first the cover policy has taken in
+    /// since it was last made anew) beside a detected confirmed face (the
+    /// candidate rule, ADR-0004's amendment of 2026-12-20).
     Covered,
     /// A face was lost briefly; the cover is held at the predicted position,
-    /// enlarged.
+    /// enlarged (except a record the candidate rule releases).
     Holding,
     /// A person is present but the face stayed lost; output follows the
     /// setting.
@@ -89,6 +98,11 @@ pub enum PolicyOutput {
     /// Nobody in the picture; the scene passes through with the background
     /// effect.
     NoPerson,
+    /// The user has switched covering off ([`Covering::Off`]): no face is
+    /// covered; the camera picture is sent with the background effect, if
+    /// one is chosen. Never carries a region and is never kept, held or
+    /// stood on.
+    NotCovering,
     /// The neutral frame: start-up, device or size change, wake, timeout or
     /// any error.
     Neutral,
@@ -180,10 +194,5 @@ mod tests {
     #[test]
     fn face_lost_setting_defaults_to_strong_blur() {
         assert_eq!(FaceLostSetting::default(), FaceLostSetting::StrongBlur);
-    }
-
-    #[test]
-    fn whole_frame_fill_defaults_to_solid() {
-        assert_eq!(WholeFrameFill::default(), WholeFrameFill::Solid);
     }
 }

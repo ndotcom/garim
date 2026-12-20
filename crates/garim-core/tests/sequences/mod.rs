@@ -55,10 +55,10 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use garim_core::{
-    CaptureGeneration, CaptureTime, Cover, CoverMargin, CoverPlan, CoverPolicy, FaceLostSetting,
-    FaceTrack, Frame, FrameBuffer, FrameSize, LandmarkTarget, MaskReadiness, OutputFrame,
-    OutputLoan, PersonSignal, PixelFormat, PixelRect, PolicyConfig, PolicyInput, PolicyOutput,
-    Recovery, RegionDraw, Stage, StageError, TrackId, compose,
+    CaptureGeneration, CaptureTime, Cover, CoverMargin, CoverPlan, CoverPolicy, Covering,
+    FaceLostSetting, FaceTrack, Frame, FrameBuffer, FrameSize, LandmarkTarget, MaskReadiness,
+    OutputFrame, OutputLoan, PersonSignal, PixelFormat, PixelRect, PolicyConfig, PolicyInput,
+    PolicyOutput, Recovery, RegionDraw, Stage, StageError, TrackId, compose,
 };
 
 pub use builder::{Face, Landmarks, Refusal, Script, jitter, jittered};
@@ -119,6 +119,8 @@ pub struct FrameStep {
     pub mask_hold: bool,
     /// What the landmark side answers, under the style.
     pub landmarks: Landmarks,
+    /// The user's covering switch in force.
+    pub covering: Covering,
 }
 
 /// One face on one frame, by its ground-truth identity.
@@ -262,6 +264,12 @@ pub struct MaskOutcome {
     pub outcome: Outcome,
     /// Each frame's plan.
     pub plans: Vec<PlanSeen>,
+    /// Each bare face the candidate rule withheld at its first detection,
+    /// as (identity, capture time) (see the ledger).
+    pub withheld: Vec<(u32, u64)>,
+    /// Each bare held face the candidate rule released, as (identity,
+    /// capture time) (see the ledger).
+    pub released: Vec<(u32, u64)>,
 }
 
 impl Outcome {
@@ -411,6 +419,7 @@ pub fn run_masked(
                     person: frame_step.person,
                     face_lost: frame_step.face_lost,
                     margin: frame_step.margin,
+                    covering: frame_step.covering,
                 };
                 if frame_step.mask_hold {
                     let landmarks = |targets| answer(frame_step, targets);
@@ -451,5 +460,10 @@ pub fn run_masked(
         excuses_used: ledger.excuses_used().clone(),
         residuals: ledger.residuals().to_vec(),
     };
-    MaskOutcome { outcome, plans }
+    MaskOutcome {
+        outcome,
+        plans,
+        withheld: ledger.withheld().to_vec(),
+        released: ledger.released().to_vec(),
+    }
 }

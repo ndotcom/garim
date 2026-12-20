@@ -23,9 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use garim_app::install::YUNET_SHA256;
 use garim_app::pipeline::{DetectorSource, InferenceState, yunet_factory};
-use garim_core::{
-    FaceLostSetting, FrameSize, PolicyOutput, Recovery, Stage, StageError, WholeFrameFill,
-};
+use garim_core::{FaceLostSetting, FrameSize, PolicyOutput, Recovery, Stage, StageError};
 use garim_vision::{DetectionRule, YunetDetector};
 use support::*;
 
@@ -161,7 +159,7 @@ fn the_real_detector_runs_in_the_loop_and_a_blank_scene_follows_the_face_lost_se
         "inside the start-up window"
     );
     assert_eq!(RUNS.load(Ordering::SeqCst), 1);
-    let face_lost_settings = [StrongBlur, WholeFrameCover(WholeFrameFill::Solid), ShowAsIs];
+    let face_lost_settings = [StrongBlur, WholeFrameCover, ShowAsIs];
     for (n, face_lost) in (2..).zip(face_lost_settings) {
         harness.pipeline().set_settings(settings(face_lost));
         RUNS.store(0, Ordering::SeqCst);

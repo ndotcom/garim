@@ -36,12 +36,16 @@ landmark_name=fixture_landmarks.onnx
 landmark_place=models/face_landmarks_detector
 segmenter_name=fixture_segmenter.onnx
 segmenter_place=models/selfie_segmenter_landscape
+multiclass_name=multiclass.onnx
+multiclass_place=models/selfie_multiclass
 licences=(LICENSE THIRD_PARTY.md models/yunet/LICENSE models/face_landmarks_detector/LICENSE
     models/yunet/MODEL_CARD.md models/face_landmarks_detector/MODEL_CARD.md
     models/selfie_segmenter_landscape/LICENSE models/selfie_segmenter_landscape/MODEL_CARD.md
+    models/selfie_multiclass/LICENSE models/selfie_multiclass/MODEL_CARD.md
     assets/fonts/pretendard/OFL.txt assets/covers/emoji/LICENSE
     assets/covers/emoji/LICENSE-2.0.txt
     assets/covers/health-mask/LICENSE assets/covers/health-mask/LICENSE-2.0.txt
+    assets/icons/LICENSE
     onnxruntime/LICENSE onnxruntime/ThirdPartyNotices.txt)
 # The line about.hbs writes on the licence page, which check-bundle.sh looks
 # for (the_page_mark_is_in_about_hbs pins the two together).
@@ -78,6 +82,10 @@ exe "$bin/main-x86-10.13" x86_64 10.13
 exe "$bin/main-x86-15" x86_64 15.0
 lipo -create "$bin/main" "$bin/main-x86-10.13" -output "$bin/main-fat-old"
 lipo -create "$bin/main" "$bin/main-x86-15" -output "$bin/main-fat-high"
+# Universal files that hold one arm64 slice: lipo -archs prints "arm64" for
+# them as for a thin file.
+lipo "$bin/main" -create -output "$bin/main-fat-one"
+lipo "$bin/main" -create -fat64 -output "$bin/main-fat64-one"
 exe "$bin/main-swift" arm64 13.0 -L"$(xcrun --show-sdk-path)/usr/lib/swift" -lswiftCore
 exe "$bin/main-foreign-rpath" arm64 13.0 -Wl,-rpath,/opt/fixture/lib
 xcrun vtool -set-build-version macos 15.0 15.0 -replace -output "$bin/ext-15" "$bin/main" 2>/dev/null
@@ -86,6 +94,10 @@ dylib "$bin/runtime" @rpath/libonnxruntime.1.dylib 13.0
 dylib "$bin/runtime-14" @rpath/libonnxruntime.1.dylib 14.0
 xcrun vtool -remove-build-version macos -output "$bin/runtime-unreadable" "$bin/runtime" 2>/dev/null
 dylib "$bin/runtime-x86" @rpath/libonnxruntime.1.dylib 13.0 -arch x86_64
+lipo "$bin/runtime" -create -output "$bin/runtime-fat-one"
+# A static archive of arm64 objects, which lipo reads as well.
+xcrun clang -arch arm64 -mmacosx-version-min=13.0 -c "$bin/lib.c" -o "$bin/lib.o"
+xcrun libtool -static "$bin/lib.o" -o "$bin/libfixture.a"
 dylib "$bin/libfixture.dylib" /usr/local/lib/libfixture.dylib 13.0
 dylib "$bin/libextra.dylib" @rpath/libextra.dylib 13.0
 dylib "$bin/runtime-foreign" @rpath/libonnxruntime.1.dylib 13.0 "$bin/libfixture.dylib"
@@ -99,6 +111,8 @@ printf 'not a landmark model: a fixture for check-bundle-test.sh\n' >"$bin/$land
 landmark_hash=$(shasum -a 256 "$bin/$landmark_name" | cut -d' ' -f1)
 printf 'not a segmentation model: a fixture for check-bundle-test.sh\n' >"$bin/$segmenter_name"
 segmenter_hash=$(shasum -a 256 "$bin/$segmenter_name" | cut -d' ' -f1)
+printf 'not a multiclass segmentation model: a fixture for check-bundle-test.sh\n' >"$bin/$multiclass_name"
+multiclass_hash=$(shasum -a 256 "$bin/$multiclass_name" | cut -d' ' -f1)
 
 # The commented entry ahead of the real ones must not be read. The landmark
 # entry comes first, as in the real manifest.
@@ -117,6 +131,11 @@ name    = \"selfie_segmenter_landscape\"
 license = \"Apache-2.0\"
 file    = \"$segmenter_name\"
 sha256  = \"$segmenter_hash\""
+multiclass_entry="[[model]]
+name    = \"selfie_multiclass\"
+license = \"Apache-2.0\"
+file    = \"$multiclass_name\"
+sha256  = \"$multiclass_hash\""
 manifest=$tmp/MANIFEST.toml
 cat >"$manifest" <<EOF
 # [[model]]
@@ -126,6 +145,8 @@ cat >"$manifest" <<EOF
 
 $landmark_entry
 
+$multiclass_entry
+
 $segmenter_entry
 
 $yunet_entry
@@ -134,12 +155,29 @@ EOF
 # CFBundleShortVersionString, 0.0.1.
 workspace=$tmp/Cargo.toml
 printf '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "0.0.1"\nedition = "2024"\n' >"$workspace"
-# Two copies of the manifest, one without the landmark entry and one
-# without the segmenter's.
+# The extension's own VERSION file (CameraExtension/VERSION's form), at the
+# repository's extension version: sign.sh --host checks with the
+# repository's file, so the fixture extension carries that version. It must
+# differ from the workspace's 0.0.1, as a real one does.
+ext_v=$("$scripts/extension-version.sh" "$scripts/../CameraExtension/VERSION") || {
+    echo "FAIL the repository's $scripts/../CameraExtension/VERSION cannot be read; no case is run"
+    exit 1
+}
+[[ $ext_v != 0.0.1 ]] || {
+    echo "FAIL the repository's extension version is the fixture workspace version 0.0.1; no case is run"
+    exit 1
+}
+extension_version=$tmp/VERSION
+printf 'version = %s\ninputs = %s\nprofile-expires = 2044-08-09\n' "$ext_v" "$(printf 'a%.0s' {1..64})" \
+    >"$extension_version"
+# Three copies of the manifest, each without one entry: the landmark's,
+# the segmenter's or the multiclass segmenter's.
 no_landmark_manifest=$tmp/no-landmark-MANIFEST.toml
-printf '%s\n\n%s\n' "$segmenter_entry" "$yunet_entry" >"$no_landmark_manifest"
+printf '%s\n\n%s\n\n%s\n' "$multiclass_entry" "$segmenter_entry" "$yunet_entry" >"$no_landmark_manifest"
 no_segmenter_manifest=$tmp/no-segmenter-MANIFEST.toml
-printf '%s\n\n%s\n' "$landmark_entry" "$yunet_entry" >"$no_segmenter_manifest"
+printf '%s\n\n%s\n\n%s\n' "$landmark_entry" "$multiclass_entry" "$yunet_entry" >"$no_segmenter_manifest"
+no_multiclass_manifest=$tmp/no-multiclass-MANIFEST.toml
+printf '%s\n\n%s\n\n%s\n' "$landmark_entry" "$segmenter_entry" "$yunet_entry" >"$no_multiclass_manifest"
 
 # write_plist <file> <identifier> <executable> <build number>
 write_plist() {
@@ -159,6 +197,8 @@ extension_src=$tmp/parts/$extension_name.systemextension
 mkdir -p "$extension_src/Contents/MacOS"
 cp "$bin/main" "$extension_src/Contents/MacOS/$extension_name"
 write_plist "$extension_src/Contents/Info.plist" "$extension_name" "$extension_name" 1
+# A development bundle's extension: the host's build number and its own version.
+plutil -replace CFBundleShortVersionString -string "$ext_v" "$extension_src/Contents/Info.plist"
 # The built extension carries CMakeLists.txt's development sentence, which
 # bundle-host.sh replaces in the host bundle's copy; read here by lines,
 # a carriage return dropped.
@@ -184,13 +224,15 @@ echo 'fixture notices' >"$runtime_dir/ThirdPartyNotices.txt"
 good=$tmp/good/Garim.app
 mkdir -p "$good/Contents/MacOS" "$good/Contents/Frameworks" \
     "$good/Contents/Resources/models/yunet" "$good/Contents/Resources/$landmark_place" \
-    "$good/Contents/Resources/$segmenter_place" "$good/Contents/Library/SystemExtensions"
+    "$good/Contents/Resources/$segmenter_place" "$good/Contents/Resources/$multiclass_place" \
+    "$good/Contents/Library/SystemExtensions"
 cp "$host_plist" "$good/Contents/Info.plist"
 cp "$bin/main" "$good/Contents/MacOS/Garim"
 cp "$bin/runtime" "$good/Contents/Frameworks/libonnxruntime.dylib"
 cp "$bin/$model_name" "$good/Contents/Resources/models/yunet/$model_name"
 cp "$bin/$landmark_name" "$good/Contents/Resources/$landmark_place/$landmark_name"
 cp "$bin/$segmenter_name" "$good/Contents/Resources/$segmenter_place/$segmenter_name"
+cp "$bin/$multiclass_name" "$good/Contents/Resources/$multiclass_place/$multiclass_name"
 for f in "${licences[@]}"; do
     mkdir -p "$(dirname "$good/Contents/Resources/licenses/$f")"
     echo "fixture stand-in for $f" >"$good/Contents/Resources/licenses/$f"
@@ -388,7 +430,7 @@ status=0
 out=$("$check" "$app" --manifest "$no_landmark_manifest" 2>&1) || status=$?
 verdict a_manifest_without_the_landmark_entry_fails 1 \
     "check-bundle: model-once: the manifest's face_landmarks_detector entry has no usable file and sha256" \
-    '!yunet entry' '!selfie_segmenter_landscape entry' '!models/yunet'
+    '!yunet entry' '!selfie_segmenter_landscape entry' '!selfie_multiclass entry' '!models/yunet'
 
 # An unusable entry of one model does not stop the check of the next one.
 fresh a_manifest_without_the_yunet_entry_still_checks_the_landmark_model
@@ -400,6 +442,7 @@ out=$("$check" "$app" --manifest "$tmp/landmark-only-MANIFEST.toml" 2>&1) || sta
 verdict a_manifest_without_the_yunet_entry_still_checks_the_landmark_model 1 \
     "the manifest's yunet entry has no usable file and sha256" \
     "the manifest's selfie_segmenter_landscape entry has no usable file and sha256" \
+    "the manifest's selfie_multiclass entry has no usable file and sha256" \
     "Contents/Resources/$landmark_place/$landmark_name does not have"
 
 # The third model, the person segmentation: each verdict names its own
@@ -423,7 +466,8 @@ status=0
 out=$("$check" "$app" --manifest "$no_segmenter_manifest" 2>&1) || status=$?
 verdict a_manifest_without_the_segmenter_entry_fails 1 \
     "check-bundle: model-once: the manifest's selfie_segmenter_landscape entry has no usable file and sha256" \
-    '!yunet entry' '!face_landmarks_detector entry' '!models/yunet' '!face_landmarks_detector/'
+    '!yunet entry' '!face_landmarks_detector entry' '!selfie_multiclass entry' '!models/yunet' \
+    '!face_landmarks_detector/'
 
 fresh a_missing_segmenter_licence_fails
 rm "$app/Contents/Resources/licenses/$segmenter_place/LICENSE"
@@ -431,6 +475,29 @@ run_check
 verdict a_missing_segmenter_licence_fails 1 \
     "check-bundle: licences: Contents/Resources/licenses/$segmenter_place/LICENSE is missing" \
     '!models/yunet' '!face_landmarks_detector/'
+
+# The fourth model, the multiclass person segmentation: each verdict names
+# its own place or entry and never the other models'.
+fresh a_bundle_without_the_multiclass_model_fails
+rm "$app/Contents/Resources/$multiclass_place/$multiclass_name"
+run_check
+verdict a_bundle_without_the_multiclass_model_fails 1 \
+    'check-bundle: model-once: no Contents/Resources/models/selfie_multiclass/multiclass.onnx' \
+    '!models/yunet' '!face_landmarks_detector/' '!selfie_segmenter_landscape/'
+
+fresh a_manifest_without_the_multiclass_entry_fails
+status=0
+out=$("$check" "$app" --manifest "$no_multiclass_manifest" 2>&1) || status=$?
+verdict a_manifest_without_the_multiclass_entry_fails 1 \
+    "check-bundle: model-once: the manifest's selfie_multiclass entry has no usable file and sha256" \
+    '!yunet entry' '!face_landmarks_detector entry' '!selfie_segmenter_landscape entry'
+
+fresh a_missing_multiclass_licence_fails
+rm "$app/Contents/Resources/licenses/$multiclass_place/LICENSE"
+run_check
+verdict a_missing_multiclass_licence_fails 1 \
+    'check-bundle: licences: Contents/Resources/licenses/models/selfie_multiclass/LICENSE is missing' \
+    '!models/yunet' '!face_landmarks_detector/' '!selfie_segmenter_landscape/'
 
 fresh a_wrong_identifier_fails
 plutil -replace CFBundleIdentifier -string me.netwalk.other "$app/Contents/Info.plist"
@@ -634,6 +701,40 @@ fresh an_x86_64_slice_in_the_runtime_fails
 cp "$bin/runtime-x86" "$app/Contents/Frameworks/libonnxruntime.dylib"
 run_check
 verdict an_x86_64_slice_in_the_runtime_fails 1 'check-bundle: arch:'
+
+# A universal file with one arm64 slice: lipo calls it "arm64", only its
+# first bytes tell it from a thin file.
+thin_magic='does not begin with the thin 64-bit Mach-O magic'
+
+fresh a_universal_host_executable_with_one_arm64_slice_fails
+cp "$bin/main-fat-one" "$app/Contents/MacOS/Garim"
+run_check
+verdict a_universal_host_executable_with_one_arm64_slice_fails 1 \
+    "$thin_magic" '!not arm64 only' '!check-bundle: layout:'
+
+fresh a_universal_64_host_executable_with_one_arm64_slice_fails
+cp "$bin/main-fat64-one" "$app/Contents/MacOS/Garim"
+run_check
+verdict a_universal_64_host_executable_with_one_arm64_slice_fails 1 \
+    "$thin_magic" '!not arm64 only' '!check-bundle: layout:'
+
+fresh a_universal_runtime_with_one_arm64_slice_fails
+cp "$bin/runtime-fat-one" "$app/Contents/Frameworks/libonnxruntime.dylib"
+run_check
+verdict a_universal_runtime_with_one_arm64_slice_fails 1 \
+    "$thin_magic" '!not arm64 only' '!check-bundle: layout:'
+
+fresh a_universal_extension_executable_with_one_arm64_slice_fails
+cp "$bin/main-fat-one" "$ext/Contents/MacOS/$extension_name"
+run_check
+verdict a_universal_extension_executable_with_one_arm64_slice_fails 1 \
+    "$thin_magic" '!not arm64 only' '!check-bundle: layout:'
+
+fresh an_arm64_static_archive_fails_arch
+cp "$bin/libfixture.a" "$app/Contents/Resources/fixture"
+run_check
+verdict an_arm64_static_archive_fails_arch 1 \
+    "$thin_magic" '!not arm64 only' '!check-bundle: layout:' '!check-bundle: minimum'
 
 fresh a_higher_minimum_fails
 cp "$bin/runtime-14" "$app/Contents/Frameworks/libonnxruntime.dylib"
@@ -945,7 +1046,7 @@ for number in 1.2.3.4 1a ''; do
 done
 
 fresh the_workspace_version_matching_both_plists_passes
-run_check --workspace-manifest "$workspace"
+run_check --workspace-manifest "$workspace" --extension-version "$extension_version"
 verdict the_workspace_version_matching_both_plists_passes 0 '!check-bundle: version:' '!check-bundle: note: version:'
 
 fresh a_host_short_version_other_than_the_workspace_fails
@@ -955,11 +1056,11 @@ verdict a_host_short_version_other_than_the_workspace_fails 1 \
     "check-bundle: version: Contents/Info.plist's CFBundleShortVersionString '0.0.2' is not the workspace version 0.0.1" \
     '!systemextension/Contents/Info.plist'
 
-fresh an_extension_short_version_other_than_the_workspace_fails
+fresh an_extension_short_version_other_than_its_own_version_fails
 plutil -replace CFBundleShortVersionString -string 0.0.2 "$ext/Contents/Info.plist"
-run_check --workspace-manifest "$workspace"
-verdict an_extension_short_version_other_than_the_workspace_fails 1 \
-    "check-bundle: version: Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/Info.plist's CFBundleShortVersionString '0.0.2'" \
+run_check --workspace-manifest "$workspace" --extension-version "$extension_version"
+verdict an_extension_short_version_other_than_its_own_version_fails 1 \
+    "check-bundle: version: Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/Info.plist's CFBundleShortVersionString '0.0.2' is not the extension's version $ext_v" \
     "!version: Contents/Info.plist's"
 
 fresh an_unusable_workspace_version_fails_the_version_rule
@@ -992,11 +1093,11 @@ run_check --workspace-manifest
 verdict a_workspace_manifest_option_without_a_value_is_bad_usage 64 '!check-bundle: '
 
 fresh release_without_a_workspace_manifest_is_bad_usage
-run_check --release
+run_check --release --extension-version "$extension_version"
 verdict release_without_a_workspace_manifest_is_bad_usage 64 '!check-bundle: '
 
 fresh release_with_minimum_report_is_bad_usage
-run_check --workspace-manifest "$workspace" --release --minimum report
+run_check --workspace-manifest "$workspace" --release --extension-version "$extension_version" --minimum report
 verdict release_with_minimum_report_is_bad_usage 64 '!check-bundle: '
 
 # check-bundle.sh finds workspace-version.sh beside itself; a copy of the
@@ -1009,15 +1110,101 @@ out=$("$tmp/lone-check/check-bundle.sh" "$app" --manifest "$manifest" --workspac
 verdict a_missing_workspace_version_script_fails_the_version_rule 1 'check-bundle: version: ' \
     'workspace-version.sh'
 
-# A release bundle's CFBundleVersion is the version string itself.
+# A release bundle's CFBundleVersion is the version string itself: the
+# workspace's for the host, the extension's own for the extension.
+# release_form: $app in the form release.sh builds (Config/Version.cmake
+# with GARIM_RELEASE ON).
+release_form() {
+    plutil -replace CFBundleVersion -string 0.0.1 "$app/Contents/Info.plist"
+    plutil -replace CFBundleVersion -string "$ext_v" "$ext/Contents/Info.plist"
+}
 fresh a_release_needs_cfbundleversion_to_be_the_version
-run_check --workspace-manifest "$workspace" --release
+run_check --workspace-manifest "$workspace" --release --extension-version "$extension_version"
 verdict "a_release_needs_cfbundleversion_to_be_the_version (1 fails)" 1 \
     "check-bundle: version: Contents/Info.plist's CFBundleVersion is not the workspace version 0.0.1 (a release bundle)" \
-    "check-bundle: version: Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/Info.plist's CFBundleVersion"
-set_build_number 0.0.1
-run_check --workspace-manifest "$workspace" --release
+    "check-bundle: version: Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/Info.plist's CFBundleVersion is not the extension's version $ext_v (a release bundle)"
+release_form
+run_check --workspace-manifest "$workspace" --release --extension-version "$extension_version"
 verdict "a_release_needs_cfbundleversion_to_be_the_version (0.0.1 passes)" 0 '!check-bundle: version:'
+
+# ---- cases: check-bundle.sh, the extension's own version -------------------
+
+ext_rel=Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/Info.plist
+fresh a_release_bundle_whose_extension_carries_its_own_version_passes
+release_form
+run_check --workspace-manifest "$workspace" --extension-version "$extension_version" --release
+verdict "a_release_bundle_whose_extension_carries_its_own_version_passes (--release)" 0 \
+    '!check-bundle: plist:' '!check-bundle: version:' '!check-bundle: note: plist:' '!check-bundle: note: version:'
+run_check --workspace-manifest "$workspace" --extension-version "$extension_version"
+verdict "a_release_bundle_whose_extension_carries_its_own_version_passes (without --release)" 0 \
+    '!check-bundle: plist:' '!check-bundle: version:' '!check-bundle: note: plist:' '!check-bundle: note: version:'
+
+fresh a_release_bundle_whose_extension_carries_the_hosts_version_fails
+release_form
+plutil -replace CFBundleVersion -string 0.0.1 "$ext/Contents/Info.plist"
+plutil -replace CFBundleShortVersionString -string 0.0.1 "$ext/Contents/Info.plist"
+run_check --workspace-manifest "$workspace" --extension-version "$extension_version"
+verdict a_release_bundle_whose_extension_carries_the_hosts_version_fails 1 \
+    "check-bundle: plist: $ext_rel's CFBundleVersion is not the extension's version $ext_v" \
+    "check-bundle: version: $ext_rel's CFBundleShortVersionString '0.0.1' is not the extension's version $ext_v"
+
+fresh release_without_an_extension_version_is_bad_usage
+release_form
+run_check --workspace-manifest "$workspace" --release
+verdict release_without_an_extension_version_is_bad_usage 64 '!check-bundle: '
+
+fresh a_development_bundle_whose_extension_carries_the_build_number_passes
+run_check --workspace-manifest "$workspace" --extension-version "$extension_version"
+verdict a_development_bundle_whose_extension_carries_the_build_number_passes 0 \
+    '!check-bundle: plist:' '!check-bundle: version:' '!check-bundle: note: plist:' '!check-bundle: note: version:'
+
+fresh a_development_bundle_whose_extension_carries_its_version_as_build_number_fails
+plutil -replace CFBundleVersion -string "$ext_v" "$ext/Contents/Info.plist"
+run_check --workspace-manifest "$workspace" --extension-version "$extension_version"
+verdict a_development_bundle_whose_extension_carries_its_version_as_build_number_fails 1 \
+    "check-bundle: plist: $ext_rel's CFBundleVersion differs from the host's (1)"
+
+fresh without_the_option_the_extension_version_is_noted_not_compared
+release_form
+plutil -replace CFBundleVersion -string 9.9.9 "$ext/Contents/Info.plist"
+plutil -replace CFBundleShortVersionString -string 9.9.9 "$ext/Contents/Info.plist"
+run_check --workspace-manifest "$workspace"
+verdict without_the_option_the_extension_version_is_noted_not_compared 0 \
+    "check-bundle: note: plist: the extension's CFBundleVersion is not compared in a release bundle (no --extension-version)" \
+    "check-bundle: note: version: the extension's CFBundleShortVersionString is not compared (no --extension-version)" \
+    '!check-bundle: plist:' '!check-bundle: version:'
+
+# The extension's CFBundleVersion is a build number in every form, also
+# when nothing compares it with a version.
+for bad in '' 1.x 1.2.3.4 missing; do
+    fresh "a_release_bundle_without_the_option_and_a_bad_extension_build_number_fails_${bad:-empty}"
+    release_form
+    if [[ $bad == missing ]]; then
+        plutil -remove CFBundleVersion "$ext/Contents/Info.plist"
+        shown=''
+    else
+        plutil -replace CFBundleVersion -string "$bad" "$ext/Contents/Info.plist"
+        shown=$bad
+    fi
+    run_check --workspace-manifest "$workspace"
+    verdict "a_release_bundle_without_the_option_and_a_bad_extension_build_number_fails (${bad:-empty})" 1 \
+        "check-bundle: plist: $ext_rel's CFBundleVersion '$shown' is not one to three integers separated by periods"
+done
+
+for place in "$tmp/absent-VERSION" "$tmp"; do
+    fresh "an_extension_version_that_is_not_a_file_is_bad_usage_$(basename "$place")"
+    run_check --extension-version "$place"
+    verdict "an_extension_version_that_is_not_a_file_is_bad_usage ($(basename "$place"))" 64 '!check-bundle: '
+done
+fresh an_extension_version_option_without_a_value_is_bad_usage
+run_check --extension-version
+verdict an_extension_version_option_without_a_value_is_bad_usage 64 '!check-bundle: '
+
+fresh an_unusable_extension_version_file_fails_the_version_rule
+printf 'version = %s\n' "$ext_v" >"$tmp/unusable-VERSION"
+run_check --extension-version "$tmp/unusable-VERSION"
+verdict an_unusable_extension_version_file_fails_the_version_rule 1 \
+    'check-bundle: version: extension-version: ' 'unusable-VERSION'
 
 # ---- cases: check-bundle.sh, the developer team (ADR-0029) ----------------
 
@@ -1109,16 +1296,16 @@ verdict an_unreadable_file_makes_the_attributes_unreadable 1 \
 # that only what a case breaks fails a release check.
 release_copy() {
     fresh "$1"
-    set_build_number 0.0.1
+    release_form
 }
 licenses_of() { echo "$app/Contents/Resources/licenses"; }
 
 release_copy a_release_check_requires_the_licence_page
-run_check --workspace-manifest "$workspace" --release
+run_check --workspace-manifest "$workspace" --release --extension-version "$extension_version"
 verdict "a_release_check_requires_the_licence_page (present passes)" 0 '!check-bundle: licences:' \
     '!check-bundle: note: licence files'
 rm "$(licenses_of)/THIRD_PARTY_LICENSES.html"
-run_check --workspace-manifest "$workspace" --release
+run_check --workspace-manifest "$workspace" --release --extension-version "$extension_version"
 verdict a_release_check_requires_the_licence_page 1 \
     'check-bundle: licences: Contents/Resources/licenses/THIRD_PARTY_LICENSES.html is missing (a release bundle carries it)'
 
@@ -1188,6 +1375,62 @@ for i in 0 1; do
     grep -qF -- "$mark" "${templates[i]}" || { status=999; out+="'$mark' is not in ${templates[i]}"$'\n'; }
 done
 verdict the_page_mark_is_in_about_hbs 0
+
+# listed_licences_of <checker source>: the entries of its LICENCES list, one
+# per line: the lines between the line `LICENCES=(` and the next line `)`,
+# read by lines without their carriage return and their indentation. The list
+# must stay one literal block: a later `LICENCES+=` for assets would not be
+# seen by this reader (the loop that adds the models' files is not part of it).
+listed_licences_of() {
+    local line inside=0
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        if ((inside)); then
+            [[ $line != ')' ]] || return 0
+            printf '%s\n' "${line#"${line%%[![:space:]]*}"}"
+        fi
+        [[ $line != 'LICENCES=(' ]] || inside=1
+    done <"$1"
+}
+# unlisted_of <listing>: the paths of the listing that the LICENCES list of
+# the check (LF or its CRLF copy) does not name, one per line.
+unlisted_of() {
+    local f source listed
+    while IFS= read -r f; do
+        for source in "${sources[@]}"; do
+            # Read whole first: with pipefail, grep -q closing the pipe early
+            # would fail the writer.
+            listed=$(listed_licences_of "$source")
+            if ! grep -qxF -- "$f" <<<"$listed"; then
+                printf '%s\n' "$f"
+                break
+            fi
+        done
+    done <<<"$1"
+}
+# Every licence file the copier delivers under assets/ is one the check
+# requires. The copier runs from the repository into $tmp; a second root made
+# from its own output plus a made-up assets/icons/NOTICE must then be refused
+# by the same check, so a check that names nothing cannot pass.
+status=0
+mkdir -p "$tmp/packaged"
+out=$(cd "$the_repository" && bash scripts/package_asset_licences.sh "$tmp/packaged" 2>&1) || status=999
+listing=$(cd "$tmp/packaged" && find assets -type f) || status=999
+[[ -n $listing ]] || { status=999; out+=$'\n'"the copier delivered nothing under assets/"; }
+while IFS= read -r f; do
+    [[ -z $f ]] || out+=$'\n'"$f is packaged but not in LICENCES"
+    [[ -z $f ]] || status=999
+done <<<"$(unlisted_of "$listing")"
+cp -R "$tmp/packaged" "$tmp/fake-root"
+mkdir -p "$tmp/fake-root/assets/icons"
+: >"$tmp/fake-root/assets/icons/NOTICE"
+extra=$(cd "$tmp/fake-root" && bash "$the_repository/scripts/package_asset_licences.sh" "$tmp/packaged-extra" 2>&1) ||
+    { status=999; out+=$'\n'"$extra"; }
+listing=$(cd "$tmp/packaged-extra" && find assets -type f) || status=999
+missing=$(unlisted_of "$listing")
+[[ $missing == assets/icons/NOTICE ]] ||
+    { status=999; out+=$'\n'"the negative did not fire: unlisted '$missing', wanted assets/icons/NOTICE"; }
+verdict every_packaged_asset_licence_is_checked 0
 
 # workspace_repository_of <Cargo.toml>: the value of a `repository = "..."`
 # line in its [workspace.package] table, read by lines without their
@@ -1266,13 +1509,83 @@ run_check
 verdict a_missing_health_mask_apache_text_fails 1 \
     'check-bundle: licences: Contents/Resources/licenses/assets/covers/health-mask/LICENSE-2.0.txt is missing'
 
-for model in yunet face_landmarks_detector selfie_segmenter_landscape; do
+fresh a_missing_icons_licence_fails
+rm "$(licenses_of)/assets/icons/LICENSE"
+run_check
+licence_lines=$(grep -c '^check-bundle: licences:' <<<"$out" || true)
+[[ $licence_lines -eq 1 ]] || { status=999; out+=$'\n'"$licence_lines lines begin check-bundle: licences:, wanted 1"; }
+verdict a_missing_icons_licence_fails 1 \
+    'check-bundle: licences: Contents/Resources/licenses/assets/icons/LICENSE is missing'
+
+for model in yunet face_landmarks_detector selfie_segmenter_landscape selfie_multiclass; do
     fresh "a_missing_model_card_fails_$model"
     rm "$(licenses_of)/models/$model/MODEL_CARD.md"
     run_check
     verdict "a_missing_model_card_fails ($model)" 1 \
         "check-bundle: licences: Contents/Resources/licenses/models/$model/MODEL_CARD.md is missing"
 done
+
+# A model's NOTICE is required in the bundle when the directory beside the
+# manifest holds <model>/NOTICE. The tree holds the fixture manifest and,
+# per case, one written NOTICE, removed again by its path when the cases
+# that need it are done. Its name holds a space, so a check that splits the
+# manifest's path fails these cases.
+notice_tree="$tmp/notice tree"
+mkdir -p "$notice_tree"
+cp "$manifest" "$notice_tree/MANIFEST.toml"
+# run_notice_check: the check on $app with the tree's manifest.
+run_notice_check() {
+    status=0
+    out=$("$check" "$app" --manifest "$notice_tree/MANIFEST.toml" 2>&1) || status=$?
+}
+notice_models=(yunet face_landmarks_detector selfie_segmenter_landscape selfie_multiclass)
+for model in "${notice_models[@]}"; do
+    mkdir -p "$notice_tree/$model"
+    echo "fixture notice of $model" >"$notice_tree/$model/NOTICE"
+    fresh "a_model_notice_in_the_tree_missing_from_the_bundle_fails_$model"
+    run_notice_check
+    others=()
+    for other in "${notice_models[@]}"; do
+        [[ $other == "$model" ]] || others+=("!models/$other/NOTICE")
+    done
+    verdict "a_model_notice_in_the_tree_missing_from_the_bundle_fails ($model)" 1 \
+        "check-bundle: licences: Contents/Resources/licenses/models/$model/NOTICE is missing" "${others[@]}"
+    rm "$notice_tree/$model/NOTICE"
+done
+
+echo 'fixture notice of yunet' >"$notice_tree/yunet/NOTICE"
+fresh an_empty_model_notice_in_the_bundle_fails
+: >"$(licenses_of)/models/yunet/NOTICE"
+run_notice_check
+verdict an_empty_model_notice_in_the_bundle_fails 1 \
+    'check-bundle: licences: Contents/Resources/licenses/models/yunet/NOTICE is empty'
+
+fresh a_model_notice_that_is_a_directory_in_the_bundle_fails
+mkdir "$(licenses_of)/models/yunet/NOTICE"
+run_notice_check
+verdict a_model_notice_that_is_a_directory_in_the_bundle_fails 1 \
+    'check-bundle: licences: Contents/Resources/licenses/models/yunet/NOTICE is missing'
+
+fresh a_model_notice_in_the_tree_and_the_bundle_passes
+echo 'fixture notice of yunet' >"$(licenses_of)/models/yunet/NOTICE"
+run_notice_check
+verdict a_model_notice_in_the_tree_and_the_bundle_passes 0 '!check-bundle: licences:'
+
+# A manifest named without a directory is read from the working directory,
+# and the NOTICE beside it is still required.
+fresh a_bare_manifest_name_reads_the_notice_beside_it
+status=0
+out=$(cd "$notice_tree" && "$check" "$app" --manifest MANIFEST.toml 2>&1) || status=$?
+verdict a_bare_manifest_name_reads_the_notice_beside_it 1 \
+    'check-bundle: licences: Contents/Resources/licenses/models/yunet/NOTICE is missing'
+rm "$notice_tree/yunet/NOTICE"
+
+# A NOTICE in the tree that is not a regular file is not one to ship.
+mkdir "$notice_tree/yunet/NOTICE"
+fresh a_notice_directory_in_the_tree_requires_nothing
+run_notice_check
+verdict a_notice_directory_in_the_tree_requires_nothing 0 '!NOTICE'
+rmdir "$notice_tree/yunet/NOTICE"
 
 fresh a_missing_copyright_fails
 plutil -remove NSHumanReadableCopyright "$app/Contents/Info.plist"
@@ -1314,7 +1627,7 @@ verdict a_stapled_ticket_at_contents_coderesources_passes 0 '!check-bundle: layo
 # SOURCE.txt: one line, "<repository URL> <tag v<version> or full commit id>".
 release_copy a_release_check_requires_source_txt
 rm "$(licenses_of)/SOURCE.txt"
-run_check --workspace-manifest "$workspace" --release
+run_check --workspace-manifest "$workspace" --release --extension-version "$extension_version"
 verdict a_release_check_requires_source_txt 1 \
     'check-bundle: licences: Contents/Resources/licenses/SOURCE.txt is missing (a release bundle carries it)'
 
@@ -1329,7 +1642,7 @@ source_case() {
     release_copy "$1"
     # shellcheck disable=SC2059 # the content is the case's format
     printf "$3" >"$(licenses_of)/SOURCE.txt"
-    run_check --workspace-manifest "$workspace" --release
+    run_check --workspace-manifest "$workspace" --release --extension-version "$extension_version"
     if [[ $2 == 0 ]]; then
         verdict "$1" 0 '!check-bundle: licences:'
     else
@@ -1406,7 +1719,7 @@ verdict bundle_host_writes_the_source_line 0
 
 status=0
 out=""
-for model in yunet face_landmarks_detector selfie_segmenter_landscape; do
+for model in yunet face_landmarks_detector selfie_segmenter_landscape selfie_multiclass; do
     cmp -s "$repository/models/$model/MODEL_CARD.md" "$with_page/models/$model/MODEL_CARD.md" || status=999
 done
 verdict bundle_host_copies_the_model_cards 0
@@ -1438,7 +1751,7 @@ verdict bundle_host_refuses_a_source_of_two_lines 64 'bundle-host: --source must
 two_onnx_tree=$tmp/two-onnx-tree
 mkdir -p "$two_onnx_tree/platform/macos/scripts"
 cp "$bundle" "$scripts/usage-string.sh" "$two_onnx_tree/platform/macos/scripts/"
-for model in yunet face_landmarks_detector selfie_segmenter_landscape; do
+for model in yunet face_landmarks_detector selfie_segmenter_landscape selfie_multiclass; do
     mkdir -p "$two_onnx_tree/models/$model"
     echo "fixture $model" >"$two_onnx_tree/models/$model/$model.onnx"
 done
@@ -1568,6 +1881,119 @@ run_bundle --host "$bin/main" --runtime-dir "$runtime_dir" --extension "$extensi
     --plist "$host_plist" --out "$tmp/linked-app/HostBundle"
 [[ -f $tmp/victim2/Garim.app/marker && -L $tmp/linked-app/HostBundle/Garim.app ]] || status=999
 verdict a_linked_garim_app_is_refused 64
+
+# ---- cases: bundle-host.sh carries a model's NOTICE -----------------------
+
+# What the real models/ holds as NOTICE, per model: its SHA-256, or a word.
+# Compared again after the cases, which must never write into it.
+real_notices() {
+    local model f
+    for model in "${notice_models[@]}"; do
+        f=$repository/models/$model/NOTICE
+        if [[ -f $f ]]; then
+            shasum -a 256 "$f"
+        elif [[ -e $f || -L $f ]]; then
+            echo "$f present, not a file"
+        else
+            echo "$f absent"
+        fi
+    done
+}
+real_notices_before=$(real_notices)
+
+# A tree of its own that bundle-host.sh takes for the repository: every
+# top-level entry linked to the real repository's except models/ and
+# assets/; assets/ is a copy (package_asset_licences.sh walks it with find,
+# which does not follow a starting link). models/ is a real directory, and
+# each model's a real directory whose entries link to the repository's
+# files, a NOTICE never linked, so a NOTICE written here can never land in
+# the real models/.
+mkdir "$tmp/notice-repo"
+notice_repo=$(cd "$tmp/notice-repo" && pwd)
+for entry in "$repository"/* "$repository"/.[!.]*; do
+    case $(basename "$entry") in models | assets) continue ;; esac
+    [[ -e $entry ]] || continue
+    ln -s "$entry" "$notice_repo/$(basename "$entry")"
+done
+cp -R "$repository/assets" "$notice_repo/assets"
+mkdir "$notice_repo/models"
+ln -s "$repository/models/MANIFEST.toml" "$notice_repo/models/MANIFEST.toml"
+notice_tree_ok=1
+for model in "${notice_models[@]}"; do
+    if [[ -L $notice_repo/models || -L $notice_repo/models/$model || -e $notice_repo/models/$model ]]; then
+        notice_tree_ok=0
+        continue
+    fi
+    mkdir "$notice_repo/models/$model"
+    for f in "$repository/models/$model"/*; do
+        [[ $(basename "$f") != NOTICE ]] || continue
+        ln -s "$f" "$notice_repo/models/$model/$(basename "$f")"
+    done
+done
+notice_model=face_landmarks_detector
+notice_target=$notice_repo/models/$notice_model/NOTICE
+# notice_writable: neither models/ nor the model's directory is a link.
+notice_writable() { [[ $notice_tree_ok -eq 1 && ! -L $notice_repo/models && ! -L $notice_repo/models/$notice_model ]]; }
+
+# assemble_notice_tree <.../HostBundle>: the tree's own bundle-host.sh,
+# called by the tree's spelling so that its root is the tree.
+assemble_notice_tree() {
+    status=0
+    out=$("$notice_repo/platform/macos/scripts/bundle-host.sh" --host "$bin/main" --runtime-dir "$runtime_dir" \
+        --extension "$extension_src" --plist "$host_plist" --out "$1" 2>&1) || status=$?
+}
+# check_notice_tree <Garim.app>: the check with the tree's manifest and i18n.
+check_notice_tree() {
+    status=0
+    out=$("$check" "$1" --manifest "$notice_repo/models/MANIFEST.toml" --i18n "$notice_repo/i18n" 2>&1) ||
+        status=$?
+}
+
+notice_app=$tmp/notice-out/HostBundle/Garim.app
+notice_licenses=$notice_app/Contents/Resources/licenses/models
+status=999
+out="the tree could not be written safely"
+if notice_writable && [[ ! -L $notice_target && ! -e $notice_target ]]; then
+    echo 'fixture notice' >"$notice_target"
+    assemble_notice_tree "$tmp/notice-out/HostBundle"
+    if [[ $status -eq 0 ]]; then
+        # cmp is what proves the assembly's root was the tree.
+        cmp -s "$notice_target" "$notice_licenses/$notice_model/NOTICE" || status=999
+        for model in "${notice_models[@]}"; do
+            [[ $model == "$notice_model" || ! -e $notice_licenses/$model/NOTICE ]] || status=999
+        done
+    fi
+    if [[ $status -eq 0 ]]; then check_notice_tree "$notice_app"; fi
+fi
+notice_copied=0
+[[ $status -ne 0 ]] || notice_copied=1
+verdict bundle_host_copies_a_model_notice_when_the_tree_has_one 0 '!check-bundle: licences:'
+
+# Meaningful only on the bundle the case above found good.
+if [[ $notice_copied -eq 1 && -f $notice_licenses/$notice_model/NOTICE ]]; then
+    rm "$notice_licenses/$notice_model/NOTICE"
+    check_notice_tree "$notice_app"
+else
+    status=999
+    out="the assembly case above did not pass"
+fi
+verdict "bundle_host_copies_a_model_notice_when_the_tree_has_one (removed from the bundle)" 1 \
+    "check-bundle: licences: Contents/Resources/licenses/models/$notice_model/NOTICE is missing"
+
+status=999
+out="the tree could not be written safely"
+if notice_writable && [[ ! -L $notice_target && -f $notice_target ]]; then
+    : >"$notice_target"
+    assemble_notice_tree "$tmp/notice-out-empty/HostBundle"
+    if [[ $status -eq 0 ]]; then check_notice_tree "$tmp/notice-out-empty/HostBundle/Garim.app"; fi
+fi
+verdict an_empty_notice_in_the_tree_fails_the_assembled_bundle 1 \
+    "check-bundle: licences: Contents/Resources/licenses/models/$notice_model/NOTICE is empty"
+
+status=0
+out=$(real_notices)
+[[ $out == "$real_notices_before" ]] || status=999
+verdict the_real_models_notices_are_untouched 0
 
 # ---- cases: usage-string.sh, the reader of the usage description ---------
 
@@ -1746,8 +2172,11 @@ verdict "the_refusals_name_the_message_asked_for (twice)" 1 "$named appears more
 # Every run of sign.sh below has $stubs first on PATH, so it never reaches
 # the real keychain, a real profile's signature or a signing identity.
 # The stand-ins append their name and arguments to $SIGN_STUB_LOG. The
-# `security` one answers find-identity with one made-up Developer ID
-# identity whose hash is the SHA-1 of a made-up certificate, and "decodes"
+# `security` one answers find-identity (with or without a keychain file
+# after it) with one made-up Developer ID identity whose hash is the SHA-1
+# of a made-up certificate; with SIGN_STUB_INVALID=listed it lists none as
+# valid and that one as present but not valid, with SIGN_STUB_INVALID=none
+# none at all; and it "decodes"
 # a fixture profile by printing it: the fixture profiles are the decoded
 # plists, listing that certificate. The `codesign` one signs nothing: it
 # remembers the entitlements each path was "signed" with and answers the
@@ -1764,9 +2193,21 @@ cat >"$stubs/security" <<'EOF'
 #!/bin/bash
 # check-bundle-test.sh's stand-in for security(1): reads no keychain.
 { printf security; printf ' %s' "$@"; echo; } >>"$SIGN_STUB_LOG"
-if [[ $# -eq 4 && $* == "find-identity -v -p codesigning" ]]; then
-    printf '  1) %s "Developer ID Application: Example Name (%s)"\n' "$SIGN_STUB_IDENTITY" "$SIGN_STUB_TEAM"
-    echo '     1 valid identities found'
+if [[ ($# -eq 4 || $# -eq 5) && "$1 $2 $3 $4" == "find-identity -v -p codesigning" ]]; then
+    if [[ -z $SIGN_STUB_INVALID ]]; then
+        printf '  1) %s "Developer ID Application: Example Name (%s)"\n' "$SIGN_STUB_IDENTITY" "$SIGN_STUB_TEAM"
+        echo '     1 valid identities found'
+    else
+        echo '     0 valid identities found'
+    fi
+elif [[ ($# -eq 3 || $# -eq 4) && "$1 $2 $3" == "find-identity -p codesigning" ]]; then
+    if [[ $SIGN_STUB_INVALID == listed ]]; then
+        printf '  1) %s "Developer ID Application: Example Name (%s)" (CSSMERR_TP_NOT_TRUSTED)\n' \
+            "$SIGN_STUB_IDENTITY" "$SIGN_STUB_TEAM"
+        echo '     1 identities found'
+    else
+        echo '     0 identities found'
+    fi
 elif [[ $# -eq 4 && "$1 $2 $3" == "cms -D -i" ]]; then
     cat "$4"
 else
@@ -1813,10 +2254,19 @@ case " $* " in
 *) exit 1 ;;
 esac
 EOF
-chmod +x "$stubs/security" "$stubs/codesign"
+# sign.sh compares a profile's end with today, which it asks date(1) for;
+# the stand-in answers that one question with a fixed day, so that no case
+# reads the clock, and fails on any other.
+cat >"$stubs/date" <<'EOF'
+#!/bin/bash
+# check-bundle-test.sh's stand-in for date(1): reads no clock.
+[[ $# -eq 2 && $1 == -u && $2 == +%Y-%m-%dT%H:%M:%SZ ]] || exit 1
+echo 2026-01-01T00:00:00Z
+EOF
+chmod +x "$stubs/security" "$stubs/codesign" "$stubs/date"
 
 # A guard on the guard: the stand-ins are what sign.sh will find.
-for program in security codesign; do
+for program in security codesign date; do
     [[ $(PATH="$stubs:$PATH" command -v "$program") == "$stubs/$program" ]] || {
         echo "FAIL the stand-in for $program is not first on PATH; no sign.sh case is run"
         exit 1
@@ -1825,13 +2275,13 @@ done
 
 # fixture_profile <file> <bundle id> [entitlement]: a decoded profile for
 # <team>.<bundle id> that lists the fixture certificate and grants
-# [entitlement].
+# [entitlement]; it ends at $profile_end (2099-01-01T00:00:00Z when unset).
 fixture_profile() {
     plutil -create xml1 "$1"
     plutil -insert Entitlements -dictionary "$1"
     plutil -insert Entitlements.com\\.apple\\.application-identifier -string "$fixture_team.$2" "$1"
     [[ $# -lt 3 ]] || plutil -insert "Entitlements.${3//./\\.}" -bool YES "$1"
-    plutil -insert ExpirationDate -date 2099-01-01T00:00:00Z "$1"
+    plutil -insert ExpirationDate -date "${profile_end:-2099-01-01T00:00:00Z}" "$1"
     plutil -insert DeveloperCertificates -array "$1"
     plutil -insert DeveloperCertificates.0 -data "$(base64 <"$tmp/fixture-certificate.der")" "$1"
 }
@@ -1849,19 +2299,24 @@ tool_extension_plist=$tool/Contents/Library/SystemExtensions/$extension_name.sys
 plutil -insert CMIOExtension -dictionary "$tool_extension_plist"
 plutil -insert CMIOExtension.CMIOExtensionMachServiceName -string fixture "$tool_extension_plist"
 
-# run_sign <case> [arguments...]: sign.sh with the stand-ins first on PATH;
+# A keychain file for --keychain; the stand-ins never open it.
+keychain=$tmp/signing.keychain-db
+printf 'fixture keychain\n' >"$keychain"
+
+# run_sign <case> [arguments...]: sign.sh with the stand-ins first on PATH,
+# run in $SIGN_RUN_IN when that is set;
 # $out is its output, $transcript what the stand-ins were asked, with the
-# temporary paths and the made-up identity replaced by names.
+# keychain, the temporary paths and the made-up identity replaced by names.
 run_sign() {
     local log=$tmp/stub-logs/$1
     shift
     mkdir -p "$tmp/stub-logs"
     : >"$log"
     status=0
-    out=$(PATH="$stubs:$PATH" TMPDIR=$tmp/signtmp SIGN_STUB_LOG=$log SIGN_STUB_STATE=$tmp/stub-state \
+    out=$(cd "${SIGN_RUN_IN:-.}" && PATH="$stubs:$PATH" TMPDIR=$tmp/signtmp SIGN_STUB_LOG=$log SIGN_STUB_STATE=$tmp/stub-state \
         SIGN_STUB_TEAM=$fixture_team SIGN_STUB_IDENTITY=$fixture_identity SIGN_STUB_BREAK=${SIGN_STUB_BREAK:-} \
-        "$scripts/sign.sh" "$@" 2>&1) || status=$?
-    transcript=$(sed -e "s#$tmp#<TMP>#g" -e 's#garim-sign\.[A-Za-z0-9]*#garim-sign.<RANDOM>#g' \
+        SIGN_STUB_INVALID=${SIGN_STUB_INVALID:-} "$scripts/sign.sh" "$@" 2>&1) || status=$?
+    transcript=$(sed -e "s#$keychain#<KEYCHAIN>#g" -e "s#$tmp#<TMP>#g" -e 's#garim-sign\.[A-Za-z0-9]*#garim-sign.<RANDOM>#g' \
         -e "s#$fixture_identity#<IDENTITY>#g" "$log")
 }
 
@@ -1960,8 +2415,9 @@ run_sign none
 no_identity_was_read
 verdict no_arguments_is_usage 64 'usage:' '--host'
 
-# The grammar: --host only first, --minimum report only last and only with
-# --host. Each row has real bundles and profiles, so only the order refuses.
+# The grammar: --host and --keychain <file> only before the bundle, each
+# once, --minimum report only last and only with --host. Each row has real
+# bundles and profiles, so only the order refuses.
 grammar_case() {
     local name=$1
     shift
@@ -1976,6 +2432,41 @@ grammar_case the_minimum_option_needs_the_host_option "$tool" "${profiles[@]}" -
 grammar_case the_minimum_option_is_accepted_only_last --host "$host_app" --minimum report "${profiles[@]}"
 grammar_case the_minimum_option_needs_its_value --host "$host_app" "${profiles[@]}" --minimum
 grammar_case the_minimum_option_takes_only_report --host "$host_app" "${profiles[@]}" --minimum x
+grammar_case the_keychain_option_needs_its_value --keychain
+grammar_case the_keychain_option_is_given_once --keychain "$keychain" --keychain "$keychain" "$tool" "${profiles[@]}"
+grammar_case the_keychain_option_after_the_bundle_is_usage "$tool" --keychain "$keychain" x
+grammar_case the_keychain_option_last_is_usage --host "$host_app" "${profiles[@]}" --keychain
+grammar_case the_keychain_option_in_place_of_a_profile_is_usage "$tool" --keychain "$keychain"
+grammar_case the_keychain_option_leaves_three_arguments --host --keychain "$keychain" "$host_app"
+grammar_case the_not_before_option_needs_the_host_option \
+    --extension-profile-not-before 2099-01-01 "$tool" "${profiles[@]}"
+grammar_case the_not_before_option_is_given_once --host --extension-profile-not-before 2099-01-01 \
+    --extension-profile-not-before 2099-01-01 "$host_app" "${profiles[@]}"
+for bad in 2099-1-01 20990101 2099-01-01T00:00:00Z ''; do
+    grammar_case "the_not_before_option_takes_a_date_of_its_shape ('$bad')" --host \
+        --extension-profile-not-before "$bad" "$host_app" "${profiles[@]}"
+done
+grammar_case the_not_before_option_needs_its_value --host --extension-profile-not-before
+grammar_case "the_not_before_option_needs_its_value (the bundle taken as the value)" --host \
+    --extension-profile-not-before "$host_app" "${profiles[@]}"
+grammar_case the_not_before_option_after_the_bundle_is_usage --host "$host_app" "${profiles[@]}" \
+    --extension-profile-not-before 2099-01-01
+
+# The keychain is used as given, so it must name a regular file by an
+# absolute path; refused before the bundle is looked at.
+for given in "$tmp/no-such.keychain-db" "$tmp"; do
+    run_sign none --host --keychain "$given" "$host_app" "${profiles[@]}"
+    no_identity_was_read
+    verdict "a_keychain_that_is_no_file_is_refused ($given)" 64 "sign.sh: --keychain: not a regular file: $given" \
+        "!$host_line"
+done
+# Refused as relative even where a regular file of that name lies in the
+# directory sign.sh runs in.
+mkdir "$tmp/relative-keychain"
+printf 'fixture keychain\n' >"$tmp/relative-keychain/signing.keychain-db"
+SIGN_RUN_IN=$tmp/relative-keychain run_sign none --host --keychain signing.keychain-db "$host_app" "${profiles[@]}"
+no_identity_was_read
+verdict a_relative_keychain_is_refused 64 'sign.sh: --keychain: not an absolute path: signing.keychain-db' "!$host_line"
 
 # ---- cases: sign.sh, which bundle (a guard before any identity) -----------
 
@@ -2081,6 +2572,81 @@ matches_golden "$scripts/tests/sign-host-commands.golden"
 first_line_is "$host_line"
 verdict the_host_path_runs_the_designed_commands 0 "signed: $app" com.apple.security.device.camera \
     "${no_rule_fails[@]}"
+
+# host_keychain_case <case> <words before the bundle...>: the host path with
+# a keychain runs the commands of sign-host-commands.golden, with the
+# keychain after find-identity's arguments and after --sign <IDENTITY> in
+# the three signing lines, and nothing else changed.
+host_keychain_case() {
+    local name=$1 expected
+    shift
+    host_copy "$name"
+    run_sign "$name" "$@" "$app" "${profiles[@]}"
+    after_run "$app"
+    expected=$(sed -e "s#/the_host_path_runs_the_designed_commands/#/$name/#g" \
+        -e 's#^security find-identity -v -p codesigning$#& <KEYCHAIN>#' \
+        -e 's# --sign <IDENTITY> # --sign <IDENTITY> --keychain <KEYCHAIN> #' \
+        "$scripts/tests/sign-host-commands.golden")
+    [[ $(grep -c '<KEYCHAIN>' <<<"$expected") -eq 4 ]] || { status=999; out="the golden file no longer has the four lines"; }
+    if ! diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$transcript") >"$tmp/golden.diff"; then
+        status=999
+        out=$(cat "$tmp/golden.diff")
+    fi
+    first_line_is "$host_line"
+    verdict "$name" 0 "signed: $app" "${no_rule_fails[@]}"
+}
+host_keychain_case the_host_path_with_a_keychain_runs_the_designed_commands --host --keychain "$keychain"
+host_keychain_case the_keychain_option_may_come_before_the_host_option --keychain "$keychain" --host
+
+# --extension-profile-not-before: the extension's profile may not end before
+# the date the VERSION file records; the app's profile is not held to it.
+host_copy the_not_before_option_beside_minimum_report_is_accepted
+run_sign not-before-minimum --host --extension-profile-not-before 2099-01-01 "$app" "${profiles[@]}" \
+    --minimum report
+verdict the_not_before_option_beside_minimum_report_is_accepted 0 "signed: $app"
+
+host_copy an_extension_profile_ending_before_the_date_is_refused
+run_sign not-before-later --host --extension-profile-not-before 2099-01-02 "$app" "${profiles[@]}"
+! grep -q "^codesign " <<<"$transcript" || status=999
+verdict an_extension_profile_ending_before_the_date_is_refused 1 \
+    "sign.sh: $tmp/extension.provisionprofile ends on 2099-01-01T00:00:00Z, before the recorded 2099-01-02: the VERSION file's profile-expires is later than this profile's end" \
+    '!signed: '
+
+host_copy an_extension_profile_ending_on_the_date_passes
+run_sign not-before-on --host --extension-profile-not-before 2099-01-01 "$app" "${profiles[@]}"
+verdict an_extension_profile_ending_on_the_date_passes 0 "signed: $app" \
+    'profile for <TEAM>.me.netwalk.garim.camera-extension valid until 2099-01-01T00:00:00Z'
+
+host_copy an_app_profile_ending_before_the_date_passes
+profile_end=2098-06-01T00:00:00Z fixture_profile "$tmp/early-app.provisionprofile" me.netwalk.garim \
+    com.apple.developer.system-extension.install
+run_sign not-before-app --host --extension-profile-not-before 2099-01-01 "$app" \
+    "$tmp/early-app.provisionprofile" "$tmp/extension.provisionprofile"
+verdict an_app_profile_ending_before_the_date_passes 0 "signed: $app"
+
+host_copy an_extension_profile_whose_expiration_is_not_a_date_is_refused
+cp "$tmp/extension.provisionprofile" "$tmp/garbage-extension.provisionprofile"
+plutil -replace ExpirationDate -string garbage "$tmp/garbage-extension.provisionprofile"
+run_sign not-before-garbage --host --extension-profile-not-before 2099-01-01 "$app" \
+    "$tmp/app.provisionprofile" "$tmp/garbage-extension.provisionprofile"
+! grep -q "^codesign " <<<"$transcript" || status=999
+verdict an_extension_profile_whose_expiration_is_not_a_date_is_refused 1 \
+    "sign.sh: $tmp/garbage-extension.provisionprofile has an expiration date of another form" '!signed: '
+
+# The identity is present but not valid (an incomplete chain, or expired):
+# named so, without the listing; the second look takes the keychain too.
+copy_bundle an_identity_that_is_not_valid_is_named_so "$tool"
+SIGN_STUB_INVALID=listed run_sign invalid --keychain "$keychain" "$app" "${profiles[@]}"
+[[ $transcript == *"security find-identity -p codesigning <KEYCHAIN>"* ]] || status=999
+verdict an_identity_that_is_not_valid_is_named_so 1 \
+    'found a Developer ID Application identity that is not valid: its certificate chain is incomplete (the Developer ID intermediate certificate is missing) or it has expired' \
+    '!Example Name' '!ABCDE12345' "!$fixture_identity" '!expected one'
+
+copy_bundle no_identity_at_all_keeps_its_sentence "$tool"
+SIGN_STUB_INVALID=none run_sign no-identity "$app" "${profiles[@]}"
+grep -qx 'security find-identity -p codesigning' <<<"$transcript" || status=999
+verdict no_identity_at_all_keeps_its_sentence 1 \
+    'expected one Developer ID Application identity in the keychain, found 0' '!not valid'
 
 # The check runs again on the signed bundle: the stand-in for codesign puts
 # a second file into Contents/MacOS when it "signs" the app.

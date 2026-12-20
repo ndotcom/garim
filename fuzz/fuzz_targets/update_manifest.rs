@@ -3,7 +3,10 @@
 //! may panic. `verify` gets the test public key, so a seed that is the
 //! signed fixture reaches the signature check's success path;
 //! `parse_verified` gets the same bytes directly, so the parser is fuzzed
-//! as if they had been verified. The reader's two files are compiled by
+//! as if they had been verified, and a newer verdict's file (the macOS
+//! table that `parse_verified` reads after the comparison) is read field by
+//! field; `macos_payload` also gets the raw bytes directly, so the table's
+//! reader is fuzzed whatever the verdict. The reader's two files are compiled by
 //! path: they use nothing from `garim-app`'s crate root, and depending on
 //! `garim-app` would pull its window and runtime into this build.
 
@@ -25,10 +28,17 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(signed) = manifest::verify(data, &keys) {
         let _ = manifest::parse_verified(signed, "0.1.0");
     }
-    if let Ok(manifest::Verdict::Newer { version, released }) =
-        manifest::parse_verified(data, "0.1.0")
+    if let Ok(manifest::Verdict::Newer {
+        version,
+        released,
+        file,
+    }) = manifest::parse_verified(data, "0.1.0")
     {
         let _ = (version.to_string(), released);
+        if let Ok(manifest::Payload::File { file, size, sha256 }) = file {
+            let _ = (file.len(), size, sha256.len());
+        }
     }
+    let _ = manifest::macos_payload(data);
     let _ = manifest::read(data, &keys, "0.1.0-dev");
 });

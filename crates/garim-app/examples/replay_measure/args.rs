@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use garim_app::settings::FaceLost;
 use garim_core::{FrameSize, Recovery};
-use garim_render::BackgroundEffect;
+use garim_render::{BackgroundEffect, MaskKind};
+use garim_vision::SegmenterKind;
 
 use crate::Failure;
 use crate::delay::{Delay, Delays, MOST_JITTER};
@@ -61,6 +62,9 @@ pub(crate) struct Options {
     pub(crate) matte: Option<MatteAsk>,
     /// `--background` and `--segmenter`; `None` unless both given.
     pub(crate) background: Option<BackgroundAsk>,
+    /// `--mask-kind`: the mask shape the run's gate tests and its cover
+    /// draws; the dental one unless asked.
+    pub(crate) mask_kind: MaskKind,
 }
 
 /// What `--background` and `--segmenter` asked: the product's background
@@ -72,6 +76,11 @@ pub(crate) struct BackgroundAsk {
     /// The segmenter's model file as given; read by the product's factory
     /// at each build, checked against the bundled model's digest.
     pub(crate) segmenter: String,
+    /// `--multiclass`: the multiclass model's file as given; the run then
+    /// starts at that model, built by the product's factory (CoreML where
+    /// the library has it), and falls back to `segmenter`'s as the product
+    /// does.
+    pub(crate) multiclass: Option<String>,
 }
 
 impl fmt::Debug for BackgroundAsk {
@@ -88,12 +97,11 @@ impl fmt::Debug for BackgroundAsk {
 /// frame finds a matte depends on real time, as `--matte-thread own`'s
 /// results do). `matte_given` is whether any matte flag was given.
 fn background_ask(
-    effect: Option<String>,
-    segmenter: Option<String>,
+    (effect, segmenter, multiclass): (Option<String>, Option<String>, Option<String>),
     matte_given: bool,
     lockstep: bool,
 ) -> Result<Option<BackgroundAsk>, String> {
-    if effect.is_none() && segmenter.is_none() {
+    if effect.is_none() && segmenter.is_none() && multiclass.is_none() {
         return Ok(None);
     }
     if matte_given {
@@ -110,6 +118,14 @@ fn background_ask(
                 .to_owned(),
         );
     }
+    if multiclass.is_some() {
+        if effect.is_none() {
+            return Err("--multiclass needs --background".to_owned());
+        }
+        if segmenter.is_none() {
+            return Err("--multiclass needs --segmenter".to_owned());
+        }
+    }
     let (effect, segmenter) = match (effect, segmenter) {
         (Some(effect), Some(segmenter)) => (effect, segmenter),
         (Some(_), None) => return Err("--background needs --segmenter".to_owned()),
@@ -120,7 +136,11 @@ fn background_ask(
         "image" => BackgroundEffect::Picture,
         word => return Err(format!("--background must be blur or image, not {word:?}")),
     };
-    Ok(Some(BackgroundAsk { effect, segmenter }))
+    Ok(Some(BackgroundAsk {
+        effect,
+        segmenter,
+        multiclass,
+    }))
 }
 
 /// What `--matte`, `--matte-every`, `--matte-thread` and `--composite`
@@ -136,6 +156,8 @@ pub(crate) struct MatteAsk {
     /// `--composite blur`: blend a whole-frame blur under the cover by the
     /// matte.
     pub(crate) composite: bool,
+    /// `--segmenter-kind`: which model's sizes the `--matte` model has.
+    pub(crate) kind: SegmenterKind,
 }
 
 impl fmt::Debug for MatteAsk {
@@ -144,6 +166,7 @@ impl fmt::Debug for MatteAsk {
             .field("every", &self.every)
             .field("thread", &self.thread)
             .field("composite", &self.composite)
+            .field("kind", &self.kind)
             .finish_non_exhaustive()
     }
 }
@@ -165,6 +188,7 @@ struct MatteWords {
     every: Option<String>,
     thread: Option<String>,
     composite: Option<String>,
+    kind: Option<String>,
 }
 
 impl MatteWords {
@@ -175,6 +199,7 @@ impl MatteWords {
             "--matte-every" => &mut self.every,
             "--matte-thread" => &mut self.thread,
             "--composite" => &mut self.composite,
+            "--segmenter-kind" => &mut self.kind,
             _ => return None,
         })
     }
@@ -187,6 +212,7 @@ impl MatteWords {
                 (self.every.is_some(), "--matte-every"),
                 (self.thread.is_some(), "--matte-thread"),
                 (self.composite.is_some(), "--composite"),
+                (self.kind.is_some(), "--segmenter-kind"),
             ];
             return match given.iter().find(|(given, _)| *given) {
                 Some((_, flag)) => Err(format!("{flag} needs --matte")),
@@ -217,11 +243,21 @@ impl MatteWords {
             Some("blur") => true,
             Some(word) => return Err(format!("--composite must be blur, not {word:?}")),
         };
+        let kind = match self.kind.as_deref() {
+            None | Some("landscape") => SegmenterKind::Landscape,
+            Some("multiclass") => SegmenterKind::Multiclass,
+            Some(word) => {
+                return Err(format!(
+                    "--segmenter-kind must be landscape or multiclass, not {word:?}"
+                ));
+            }
+        };
         Ok(Some(MatteAsk {
             model,
             every,
             thread,
             composite,
+            kind,
         }))
     }
 }
@@ -498,9 +534,9 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         mut times,
         mut list,
     ] = [const { None }; 7];
-    let [mut start_at, mut face_lost] = [const { None }; 2];
+    let [mut start_at, mut face_lost, mut mask_kind] = [const { None }; 3];
     let [mut export_dir, mut export_max] = [const { None }; 2];
-    let [mut background, mut segmenter] = [const { None }; 2];
+    let [mut background, mut segmenter, mut multiclass] = [const { None }; 3];
     let mut paths = Vec::new();
     let [mut frame_section, mut lockstep] = [false; 2];
     let mut delay_words = DelayWords::default();
@@ -530,10 +566,12 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             "--list" => &mut list,
             "--start-at" => &mut start_at,
             "--face-lost" => &mut face_lost,
+            "--mask-kind" => &mut mask_kind,
             "--export-dir" => &mut export_dir,
             "--export-max-frames" => &mut export_max,
             "--background" => &mut background,
             "--segmenter" => &mut segmenter,
+            "--multiclass" => &mut multiclass,
             word => match delay_words
                 .slot(word)
                 .or(fault_words.slot(word))
@@ -558,10 +596,11 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         &matte_words.every,
         &matte_words.thread,
         &matte_words.composite,
+        &matte_words.kind,
     ]
     .iter()
     .any(|word| word.is_some());
-    let background = background_ask(background, segmenter, matte_given, lockstep)?;
+    let background = background_ask((background, segmenter, multiclass), matte_given, lockstep)?;
     let matte = matte_words.ask(lockstep)?;
     // Checked where the export is read: nothing this tool composites may
     // reach disk, so the pair is refused whichever export flag is given.
@@ -592,6 +631,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         },
         matte,
         background,
+        mask_kind: mask_kind.map_or(Ok(MaskKind::Dental), |word| parse_mask_kind(&word))?,
     })
 }
 
@@ -647,6 +687,16 @@ fn parse_face_lost(word: &str) -> Result<FaceLost, String> {
         "show" => Ok(FaceLost::AsIs),
         _ => Err(format!(
             "--face-lost must be blur, freeze, cover or show, not {word:?}"
+        )),
+    }
+}
+
+fn parse_mask_kind(word: &str) -> Result<MaskKind, String> {
+    match word {
+        "dental" => Ok(MaskKind::Dental),
+        "three-panel" => Ok(MaskKind::ThreePanel),
+        _ => Err(format!(
+            "--mask-kind must be dental or three-panel, not {word:?}"
         )),
     }
 }
@@ -764,6 +814,28 @@ mod tests {
         for refused in ["--face-lost mosaic", "--start-at -1", "--pixels yes"] {
             let line = format!("{MODELS} --size 1280x720 --fps 30 {refused} a");
             assert!(parse_args(&args(&line)).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_mask_kind_option_is_read_and_an_unknown_value_refused() {
+        let base = format!("{MODELS} --size 1280x720 --fps 30");
+        let kind = |flags: &str| parse_args(&args(&format!("{base} {flags} a")));
+        assert_eq!(kind("").unwrap().mask_kind, MaskKind::Dental);
+        assert_eq!(
+            kind("--mask-kind dental").unwrap().mask_kind,
+            MaskKind::Dental
+        );
+        assert_eq!(
+            kind("--mask-kind three-panel").unwrap().mask_kind,
+            MaskKind::ThreePanel
+        );
+        for refused in [
+            "--mask-kind three_panel",
+            "--mask-kind",
+            "--mask-kind dental --mask-kind dental",
+        ] {
+            assert!(kind(refused).is_err(), "{refused}");
         }
     }
 
@@ -1140,6 +1212,30 @@ mod tests {
     }
 
     #[test]
+    fn the_segmenter_kind_parses_with_landscape_by_default() {
+        let kind = |line: &str| parsed(line).unwrap().matte.map(|ask| ask.kind);
+        assert_eq!(kind("--matte s"), Some(SegmenterKind::Landscape));
+        let given = kind("--matte s --segmenter-kind landscape");
+        assert_eq!(given, Some(SegmenterKind::Landscape));
+        let given = kind("--segmenter-kind multiclass --matte s");
+        assert_eq!(given, Some(SegmenterKind::Multiclass));
+        let twice = "--matte s --segmenter-kind multiclass --segmenter-kind multiclass";
+        assert!(parsed(twice).unwrap_err().ends_with("is given twice"));
+    }
+
+    #[test]
+    fn the_segmenter_kind_refuses_other_values_and_needs_matte() {
+        assert_eq!(
+            parsed("--matte s --segmenter-kind square").err(),
+            Some("--segmenter-kind must be landscape or multiclass, not \"square\"".to_owned())
+        );
+        assert_eq!(
+            parsed("--segmenter-kind multiclass").err(),
+            Some("--segmenter-kind needs --matte".to_owned())
+        );
+    }
+
+    #[test]
     fn matte_every_thread_or_composite_without_matte_is_refused() {
         for (flags, error) in [
             ("--matte-every 2", "--matte-every needs --matte"),
@@ -1312,6 +1408,75 @@ mod tests {
             let line = format!("--lockstep {background}");
             assert_eq!(parsed(&line).err(), refused, "{line}");
         }
+    }
+
+    /// A line that is valid with the multiclass model.
+    const MULTICLASS: &str = "--background blur --segmenter s --multiclass f";
+
+    #[test]
+    fn the_multiclass_file_parses_with_a_background_and_a_segmenter() {
+        let ask = parsed(MULTICLASS).unwrap().background.unwrap();
+        assert_eq!(ask.multiclass.as_deref(), Some("f"));
+        assert_eq!(ask.segmenter, "s");
+        let without = parsed("--background blur --segmenter s").unwrap();
+        assert_eq!(without.background.unwrap().multiclass, None);
+        assert!(
+            parsed(&format!("{MULTICLASS} --multiclass f"))
+                .unwrap_err()
+                .ends_with("is given twice")
+        );
+    }
+
+    #[test]
+    fn the_multiclass_file_is_refused_without_a_background() {
+        for line in ["--segmenter s --multiclass f", "--multiclass f"] {
+            assert_eq!(
+                parsed(line).err(),
+                Some("--multiclass needs --background".to_owned()),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_multiclass_file_is_refused_without_a_segmenter() {
+        assert_eq!(
+            parsed("--background blur --multiclass f").err(),
+            Some("--multiclass needs --segmenter".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_multiclass_file_is_refused_with_a_matte_flag() {
+        let refused = Some(
+            "--background and --segmenter cannot be used with --matte, --matte-every, \
+             --matte-thread or --composite: they run another segmenter"
+                .to_owned(),
+        );
+        for matte in ["--matte m", "--matte-every 2", "--composite blur"] {
+            let line = format!("{MULTICLASS} {matte}");
+            assert_eq!(parsed(&line).err(), refused, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_multiclass_file_is_refused_with_lockstep() {
+        assert_eq!(
+            parsed(&format!("--lockstep {MULTICLASS}")).err(),
+            Some(
+                "--background and --segmenter cannot run with --lockstep: their results \
+                 depend on real time"
+                    .to_owned()
+            )
+        );
+    }
+
+    /// The multiclass path, as the model's, stays out of `Debug`.
+    #[test]
+    fn the_multiclass_path_is_not_in_the_debug_text() {
+        let line = "--background blur --segmenter s --multiclass /home/person-name/mc.onnx";
+        let text = format!("{:?}", parsed(line).unwrap());
+        assert!(!text.contains("person-name"), "{text}");
     }
 
     #[test]

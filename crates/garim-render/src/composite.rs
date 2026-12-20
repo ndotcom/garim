@@ -2,11 +2,13 @@
 //! The background effect's composite (ADR-0028): the person over a
 //! background by the frame's person matte, drawn before any face cover.
 //!
-//! The matte, 256 x 144 weights from 0 (background) to 255 (person), is
-//! scaled to the frame bilinearly as the inverse of the segmenter's input
-//! mapping (`garim_vision::segmenter_input` samples model pixel `i` at
-//! frame `x = i W / 256`, so frame pixel `x` reads the matte at
-//! `u = x 256 / W`), in fixed point with weights in 256ths, rows first and
+//! The matte, 256 x 144 or 256 x 256 weights ([`MATTE_SIZES`], one per
+//! segmentation model) from 0 (background) to 255 (person), is scaled to
+//! the frame bilinearly as the inverse of the segmenter's input mapping
+//! (`garim_vision::segmenter_input_for` samples model pixel `i` at frame
+//! `x = i W / w`, so frame pixel `x` reads the matte at `u = x w / W`, and
+//! rows likewise with the matte's height), in fixed point with weights in
+//! 256ths, rows first and
 //! then columns. Each channel is then blended with the exact rounded
 //! division by 255 (`t = f a + b (255 - a) + 128; (t + (t >> 8)) >> 8`,
 //! Skia's `SkDiv255Round`), which is exact at both ends: a pixel whose
@@ -24,18 +26,26 @@ use garim_core::{Frame, FrameBuffer, FrameMut, FrameSize, Matte, PixelFormat, St
 use crate::blur::StrongBlur;
 use crate::frame_cover::RETRY;
 
-/// The width, in weights, of every matte the compositor takes (ADR-0028):
-/// the segmentation model's output width. `garim-app` asserts at compile
-/// time that it equals `garim_vision::SEGMENT_WIDTH`, which this crate
-/// cannot depend on. A matte of another size is refused (`Err`, the neutral
-/// frame; see `checked`).
+/// The width, in weights, of the landscape segmentation model's matte
+/// (ADR-0028). `garim-app` asserts at compile time that it equals
+/// `garim_vision::SEGMENT_WIDTH`, which this crate cannot depend on.
 pub const MATTE_WIDTH: usize = 256;
-/// The height, in weights, of every matte the compositor takes (ADR-0028):
-/// the segmentation model's output height. `garim-app` asserts at compile
-/// time that it equals `garim_vision::SEGMENT_HEIGHT`, which this crate
-/// cannot depend on. A matte of another size is refused (`Err`, the neutral
-/// frame; see `checked`).
+/// The height, in weights, of the landscape segmentation model's matte
+/// (ADR-0028). `garim-app` asserts at compile time that it equals
+/// `garim_vision::SEGMENT_HEIGHT`, which this crate cannot depend on.
 pub const MATTE_HEIGHT: usize = 144;
+/// Every matte size the compositor takes, as (width, height): the landscape
+/// model's and the multiclass model's (ADR-0028, amendment of 2026-12-14).
+/// Both are 256 wide, so one column table serves both. A matte of any other
+/// size is refused (`Err`, the neutral frame; see `checked`).
+pub const MATTE_SIZES: [(usize, usize); 2] = [(MATTE_WIDTH, MATTE_HEIGHT), (256, 256)];
+
+/// The one width of [`MATTE_SIZES`].
+const SIZES_WIDTH: usize = MATTE_SIZES[0].0;
+const _: () = assert!(
+    MATTE_SIZES[1].0 == SIZES_WIDTH,
+    "one column table serves every matte size"
+);
 
 /// Where one frame position reads the matte along one axis: the matte
 /// position at or before it and the weight of the next, in 256ths.
@@ -77,10 +87,11 @@ pub(crate) struct Composite {
 struct Mixer {
     /// The camera picture strongly blurred.
     blurred: FrameBuffer,
-    /// The matte column of every frame column.
+    /// The matte column of every frame column (every size is one width).
     columns: Box<[Tap]>,
-    /// The matte row of every frame row.
-    rows: Box<[Tap]>,
+    /// The matte row of every frame row, one table per size of
+    /// [`MATTE_SIZES`], in its order.
+    rows: [Box<[Tap]>; 2],
     /// Two matte rows blended for one frame row.
     matte_row: Box<[u8]>,
     /// The weight of every pixel of one frame row.
@@ -90,14 +101,20 @@ struct Mixer {
 }
 
 /// `matte` as given, after checking its size against the column and row
-/// tables. A matte of another size than the model's is a fault of the code
+/// tables. A matte of a size not in [`MATTE_SIZES`] is a fault of the code
 /// that handed it over, not of the model: `Err` (stage `Render`, `Retry`:
 /// the neutral frame). `None` (no matte for this frame) stays `None`.
 pub(crate) fn checked(matte: Option<&Matte>) -> Result<Option<&Matte>, StageError> {
     match matte {
-        Some(m) if (m.width(), m.height()) != (MATTE_WIDTH, MATTE_HEIGHT) => Err(RETRY),
+        Some(m) if size_index(m).is_none() => Err(RETRY),
         _ => Ok(matte),
     }
+}
+
+/// Which of [`MATTE_SIZES`] `matte` has, if any.
+fn size_index(matte: &Matte) -> Option<usize> {
+    let size = (matte.width(), matte.height());
+    MATTE_SIZES.iter().position(|&s| s == size)
 }
 
 impl Composite {
@@ -108,9 +125,9 @@ impl Composite {
         let height = usize::try_from(size.height()).ok()?;
         let mixer = Mixer {
             blurred: FrameBuffer::new(PixelFormat::Bgra8, size).ok()?,
-            columns: taps(width, MATTE_WIDTH),
-            rows: taps(height, MATTE_HEIGHT),
-            matte_row: vec![0; MATTE_WIDTH].into_boxed_slice(),
+            columns: taps(width, SIZES_WIDTH),
+            rows: MATTE_SIZES.map(|(_, rows)| taps(height, rows)),
+            matte_row: vec![0; SIZES_WIDTH].into_boxed_slice(),
             alpha_row: vec![0; width].into_boxed_slice(),
             solid_row: vec![0; width.checked_mul(4)?].into_boxed_slice(),
         };
@@ -220,9 +237,13 @@ impl Mixer {
         matte: &Matte,
         out: &mut FrameMut<'_>,
     ) -> Result<(), StageError> {
-        let row = *self.rows.get(y as usize).ok_or(RETRY)?;
+        let rows = self
+            .rows
+            .get(size_index(matte).ok_or(RETRY)?)
+            .ok_or(RETRY)?;
+        let row = *rows.get(y as usize).ok_or(RETRY)?;
         weights_of_row(
-            matte.alpha(),
+            (matte.alpha(), matte.width(), matte.height()),
             row,
             &self.columns,
             &mut self.matte_row,
@@ -287,26 +308,27 @@ fn lerp(a: u8, b: u8, weight: u8) -> u8 {
 }
 
 /// The weights of one frame row: the two matte rows around it blended
-/// into `matte_row`, then each frame column read from that. `Retry` when
-/// `alpha` lacks a row the tap reads.
+/// into `matte_row`, then each frame column read from that. `alpha` is a
+/// matte's weights, `width` by `height`. `Retry` when `alpha` lacks a row
+/// the tap reads.
 fn weights_of_row(
-    alpha: &[u8],
+    (alpha, width, height): (&[u8], usize, usize),
     row: Tap,
     columns: &[Tap],
     matte_row: &mut [u8],
     out: &mut [u8],
 ) -> Result<(), StageError> {
     let low = usize::from(row.low);
-    let high = (low + 1).min(MATTE_HEIGHT - 1);
-    let rows = alpha.as_chunks::<MATTE_WIDTH>().0;
-    let upper = rows.get(low).ok_or(RETRY)?;
-    let lower = rows.get(high).ok_or(RETRY)?;
+    let high = (low + 1).min(height.saturating_sub(1));
+    // `max(1)`: `chunks_exact` panics on 0; no matte has a zero side.
+    let row_at = |r: usize| alpha.chunks_exact(width.max(1)).nth(r).ok_or(RETRY);
+    let (upper, lower) = (row_at(low)?, row_at(high)?);
     for ((m, a), b) in matte_row.iter_mut().zip(upper).zip(lower) {
         *m = lerp(*a, *b, row.weight);
     }
     for (o, column) in out.iter_mut().zip(columns) {
         let low = usize::from(column.low);
-        let high = (low + 1).min(MATTE_WIDTH - 1);
+        let high = (low + 1).min(width.saturating_sub(1));
         *o = lerp(matte_row[low], matte_row[high], column.weight);
     }
     Ok(())
@@ -386,5 +408,83 @@ mod tests {
         let rows = taps(720, MATTE_HEIGHT);
         assert_eq!((rows[5].low, rows[5].weight), (1, 0));
         assert_eq!(rows[719].low, 143);
+    }
+
+    /// Both sizes' row taps follow the segmenter's mapping: frame row `y`
+    /// reads matte row `y h / H`, the last within the matte.
+    #[test]
+    fn the_taps_invert_the_mapping_for_both_sizes() {
+        let [(_, landscape), (_, square)] = MATTE_SIZES;
+        let landscape = taps(720, landscape);
+        assert_eq!((landscape[5].low, landscape[5].weight), (1, 0));
+        assert_eq!(landscape[719].low, 143);
+        // 720 rows onto 256: y = 45 reads row 16; y = 46 reads 16 and
+        // 256/720 of a row more, 91 in 256ths rounded down.
+        let square = taps(720, square);
+        assert_eq!((square[45].low, square[45].weight), (16, 0));
+        assert_eq!((square[46].low, square[46].weight), (16, 91));
+        assert_eq!(square[719].low, 255);
+    }
+
+    /// Only the two models' sizes are taken; any other is the fault of the
+    /// code that handed it over (`Err`, the neutral frame).
+    #[test]
+    fn a_matte_of_a_third_size_is_an_err() {
+        for (width, height) in MATTE_SIZES {
+            let matte = Matte::new(width, height).unwrap();
+            assert!(checked(Some(&matte)).is_ok(), "{width} x {height}");
+        }
+        for (width, height) in [(128, 72), (144, 256), (256, 255), (256, 257), (255, 256)] {
+            let matte = Matte::new(width, height).unwrap();
+            assert!(checked(Some(&matte)).is_err(), "{width} x {height}");
+        }
+        assert!(matches!(checked(None), Ok(None)));
+    }
+
+    /// `f` and `b` of a camera pixel and a solid backdrop, blended by a
+    /// matte of either size with every weight `a`: every output pixel.
+    fn flat_composite(size: (usize, usize), (f, b, a): (u8, u8, u8)) -> Vec<[u8; 4]> {
+        use garim_core::CaptureTime;
+        use garim_core::test_support::fixed_generation;
+        let frame_size = FrameSize::new(32, 18).unwrap();
+        let mut camera = FrameBuffer::new(PixelFormat::Bgra8, frame_size).unwrap();
+        let mut out = FrameBuffer::new(PixelFormat::Bgra8, frame_size).unwrap();
+        for y in 0..18 {
+            camera.frame_mut().row_mut(y).unwrap().fill(f);
+        }
+        let mut matte = Matte::new(size.0, size.1).unwrap();
+        matte.alpha_mut().fill(a);
+        let mut composite = Composite::new(frame_size).unwrap();
+        let mut blur = StrongBlur::new(32, 18).unwrap();
+        let time = CaptureTime::from_duration(std::time::Duration::ZERO);
+        let frame = camera.frame(fixed_generation(1), 0, time);
+        let layers = (Person::Camera, Backdrop::Solid([b, b, b, 0xFF]));
+        let mut view = out.frame_mut();
+        composite
+            .draw(layers, &frame, Some(&matte), &mut blur, &mut view)
+            .unwrap();
+        (0..18)
+            .flat_map(|y| {
+                out.frame_mut()
+                    .row_mut(y)
+                    .unwrap()
+                    .as_chunks::<4>()
+                    .0
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    proptest! {
+        /// A flat matte of either size gives every pixel the one blend:
+        /// the row and column reads take the matte's own height and width.
+        #[test]
+        fn a_flat_matte_of_either_size_composites_every_pixel_alike(
+            f in any::<u8>(), b in any::<u8>(), a in any::<u8>(), size in 0..MATTE_SIZES.len(),
+        ) {
+            let v = blend(f, b, a);
+            let pixels = flat_composite(MATTE_SIZES[size], (f, b, a));
+            prop_assert!(pixels.iter().all(|&p| p == [v, v, v, 0xFF]));
+        }
     }
 }

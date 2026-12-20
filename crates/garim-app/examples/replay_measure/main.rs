@@ -3,7 +3,7 @@
 //! prints what was sent: `Pipeline::start` with the fake capture
 //! (`garim_capture::fake`, whose delivery runs the product's newest-wins
 //! hand-off), the product's detector (`yunet_factory`), landmarker
-//! (`landmark_factory`), mask gate (`MaskReady::dental()`) and
+//! (`landmark_factory`), mask gate (`MaskReady::new()`, under the run's mask kind) and
 //! cover (`artwork::cover_factory`), the product's limits, and the fake
 //! virtual camera (`garim_vcam::fake`). A feeder thread delivers each frame
 //! at its recorded time on the capture clock; a reader thread reads each
@@ -16,7 +16,9 @@
 //! regions with each track's draw choice (a mask with its slot) and gate
 //! verdict, and where that gate call's landmark crop came from (the
 //! track's box or the face's last landmarks), why a neutral frame with no
-//! fallback was sent, whether it came after the last live frame), then
+//! fallback was sent, the scene light's value the cover drew its masks
+//! with (a number the plan carried, read through `CoverInput::mask_light`),
+//! whether it came after the last live frame), then
 //! totals and a verdict. The crop's source is
 //! recovered by order: the landmark wrapper keeps the current frame's runs
 //! (their crops and whether the face was present) under the gate's lock,
@@ -259,8 +261,9 @@
 //! the capture pool dropped, ends the run as not valid with exit status 5.
 //! The run ends by asking the pipeline to stop, closing the capture and
 //! stopping it. Rows' times are on the tool's clock; lateness and the load
-//! check print `-` or "not applicable". The paced mode starts through
-//! `Pipeline::start` as before, and its report does not change.
+//! check print `-` or "not applicable". The paced mode (without
+//! `--lockstep`) starts through `Pipeline::start` with the product's
+//! limits and the capture clock; nothing in this paragraph applies to it.
 //!
 //! The person matte (`matte.rs`, `--matte` with `--matte-every`,
 //! `--matte-thread` and `--composite blur`): a segmentation model run
@@ -306,11 +309,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use garim_app::artwork::{self, BundledArtwork};
-use garim_app::install::{LANDMARKS_SHA256, SEGMENTER_SHA256, YUNET_SHA256};
+use garim_app::install::{LANDMARKS_SHA256, MULTICLASS_SHA256, SEGMENTER_SHA256, YUNET_SHA256};
 use garim_app::pipeline::{
-    BackgroundState, Detect, DetectorSource, InferenceState, LandmarkSource, Landmarks, Limits,
-    MaskGate, MaskReady, NeutralCause, Pipeline, Preview, Readiness, Segment, SegmenterSource,
-    Settings, Status, StatusHandle, landmark_factory, segmenter_factory_or_none, yunet_factory,
+    AnySegmenter, BackgroundState, Detect, DetectorSource, InferenceState, LandmarkSource,
+    Landmarks, Limits, MaskGate, MaskReady, MulticlassSource, NeutralCause, Pipeline, Preparing,
+    Preview, Readiness, Segment, SegmenterChoice, SegmenterSide, SegmenterSource, Settings, Status,
+    StatusHandle, Timing, landmark_factory, landscape_factory, multiclass_preparation,
+    segmenter_factory_or_none, yunet_factory,
 };
 use garim_app::settings::{FaceLost, UserSettings};
 use garim_capture::fake::{FakeCamera as CaptureCamera, FakeCapture, open_fake};
@@ -320,7 +325,7 @@ use garim_core::{
     MESH_POINTS, MeshPoint, PixelFormat, PolicyConfig, Recovery, StageError,
 };
 use garim_vcam::fake::{FakeCamera as VirtualCamera, Sent, SentObserver};
-use garim_vision::{Detection, DetectionRule, LandmarkCrop};
+use garim_vision::{Detection, DetectionRule, LandmarkCrop, SegmenterKind};
 
 use args::{HEIGHT, Mode, Options, WIDTH};
 use delay::{Delayer, Delays, Pause, Slept, SleptByStage};
@@ -328,7 +333,7 @@ use export::{ExportResult, ExportSeen, Exporter, Finished, Offered, Writer, Writ
 use fault::{Fault, FaultPlan, FaultReport, Faults};
 use frames::{FrameCounts, FrameFacts};
 use garim_app::pipeline::Clock;
-use garim_render::RenderSettings;
+use garim_render::{MaskKind, RenderSettings};
 use lockstep::{OnPanic, Signals};
 use plan::{Calls, Composes, Crops, DetectTable, Detected, Detects, Runs, Verdicts};
 use rows::{Copies, Counts, Feed, Header, Plans, Read, Record, Totals, error_words};
@@ -338,6 +343,7 @@ const USAGE: &str = "usage: replay_measure --onnxruntime <absolute path> --model
          (--fps <f64> | --times <file, one time in seconds per frame>)
          (<frame path>... | --list <file, one frame path per line>)
          [--start-at <clip frame index>] [--face-lost blur|freeze|cover|show]
+         [--mask-kind dental|three-panel]
          [--frames] [--detect-delay <ms>] [--detect-jitter <ms>]
          [--landmark-delay <ms>] [--landmark-jitter <ms>]
          [--cover-delay <ms>] [--cover-jitter <ms>] [--seed <u64>]
@@ -346,25 +352,80 @@ const USAGE: &str = "usage: replay_measure --onnxruntime <absolute path> --model
          [--cover-error-at <frames>]
          [--export-dir <empty directory> --export-max-frames <n>] [--lockstep]
          [--matte <segmenter .onnx> [--matte-every <n>] [--matte-thread inference|own] [--composite blur]]
-         [--background blur|image --segmenter <selfie_segmenter_landscape .onnx>]
+         [--segmenter-kind landscape|multiclass (with --matte)]
+         [--background blur|image --segmenter <selfie_segmenter_landscape .onnx>
+          [--multiclass <selfie_multiclass_256x256 .onnx>]]
 Frames are raw BGRA, 1280x720, stride 4 x width. Run with --release.
 --background runs the product's background effect (blur, or image: the
 bundled picture) with the product's segmenter factory over the model
 given, checked against the bundled model's digest. The model is built
 twice: once by a check before the run, and again by the pipeline when the
 effect first runs. It is refused with a --matte flag and with --lockstep.
+--multiclass (with --background and --segmenter; for macOS) runs the
+product's switch: the run starts on the landscape model and switches to
+the multiclass model once the product's own preparation of it (its digest
+checked, then a CoreML session, built on a thread of its own) is ready,
+as the product does. Each opening of the effect prepares once, and a
+preparation is made again after a failure of the multiclass model, so
+the count can be above one within one opening; a clip is one opening
+unless the effect is switched off and on. A missing file
+stops the tool. QUIT GARIM FIRST: the run uses and sweeps Garim's own
+CoreML cache directory (on macOS ~/Library/Caches/me.netwalk.garim/coreml/),
+so the tool refuses the option while Garim runs, and HOLDS GARIM'S
+ONE-INSTANCE LOCK UNTIL IT EXITS (a preparation still building when the
+clip ends is left to end by itself as the process exits): Garim cannot be
+started meanwhile, and a
+run that is stuck blocks Garim's start: end it. Start such a run under a
+time bound and check afterwards that nothing is left running. Do not
+start the tool while Garim is restarting itself (after an update or a
+repair): a tool started in that moment takes the lock and the new Garim
+does not come up. Taking the lock as Garim does, the tool may create
+Garim's configuration directory and its lock file if they do not exist.
+The preparation is warm when the cache entry of this build exists, and
+otherwise spends its first seconds compiling the model. The end lines say
+which model the run ended on (multiclass: the choice still allows it and
+it drew; landscape (not switched): it never drew, so the preparation did
+not return in the run or its model never ran, and the preparations line
+tells the two apart (0: none returned; 1 or more: one returned and the
+model never drew); landscape (fell back): it
+failed and the run gave it up), and how many preparations returned, with
+the first one's time after the run's first delivered frame.
+How the run differs from the product: frames come
+from disk as BGRA; the sink is the tool's own and never blocks; no window
+draws on the GPU; no virtual camera and no reader; the preview is on.
 After the verdict it adds
   # background: <state at the end>
   # sends with a matte available: <count> of <known> read exactly
+  # effect frames: <n>; with a matte: landscape <n>, multiclass <n>; without: <n>
+  # matte gaps: <n>; matte ages: [<8 counts>]
+  # matte runs: landscape [<6 counts>], multiclass [<6 counts>]
+  # (counted at this run's pace: frames from disk and a sink that never blocks; ...)
+  # segmenter kind at the end: multiclass | landscape (not switched) | landscape (fell back)   (with --multiclass)
+  # multiclass preparations: <n>[ (first ready after <ms> ms)]   (with --multiclass)
   # first send with a matte available: <send|none>
-  # segmenter runs: <count>[, median <ms> ms, max <ms> ms]
+  # segmenter runs: <count>[, median <ms> ms, max <ms> ms]   (without --multiclass)
+  # segmenter runs, landscape: <count>[, median <ms> ms, max <ms> ms]   (with --multiclass)
+  # segmenter runs, multiclass: <count>[, median <ms> ms, max <ms> ms]   (with --multiclass)
+matte gaps counts the runs of effect frames without a matte that follow
+a frame with one, each run once.
+matte ages counts the effect frames with a matte by how many frames
+older their matte was, 0 to 6, and in the last cell a matte of the frame
+before captured 200 ms or more before it (or after it).
+matte runs counts the segmenter's runs in the pipeline by model and by
+time: under 20, 33, 50, 66 and 90 ms, and 90 ms or more.
 A send is known when the reader's status copy was exactly its own (the
 rule of <cover_blurred>); a frame sent again and a lost row are not
 known. Sends are numbered from 0, the neutral frame sent at start-up, so
 send n is the n-th after it. The runs are those of the segmenter's own
-call, at most one per replayed frame.
+call, at most one per replayed frame; with --multiclass they are counted
+by the model that ran: the landscape model's while a preparation runs,
+the multiclass model's after the switch.
 --matte runs a person-segmentation model (one input 256x144 RGB, one
 channel out) through garim-vision's test hook inside the real pipeline,
+on the CPU provider; --segmenter-kind multiclass runs the multiclass model
+instead (one input 256x256 RGB in [-1, 1], six channels out, reduced to
+one person weight), with its input, matte and blend sized for it
+(default landscape);
 to measure what it costs the face cover; nothing of it reaches the
 product's policy or cover. --matte-every counts the detect calls that
 reached the real detector and returned, a failed one included (it is
@@ -439,7 +500,7 @@ counts include calls that had not returned at the stop.
 Header lines start with #. One line per sent frame, tab-separated:
   <send> <seen ms> <kind> <policy> <fallback> <tag> <age ms>
   <planned> <corners> <stand> <regions> <plans> <cause> <cover_blurred>
-  <trailing|->
+  <mask_light> <trailing|->
 <kind> is live, stood, again, kept, whole, neutral, lost or ?;
 <cause> is why a neutral frame with no fallback was sent, as the
 pipeline's status named that very frame (the header's legend), - where
@@ -447,6 +508,9 @@ the reader's status copy did not name it, and on every other row;
 <cover_blurred> is blurred when the cover drew a mask region of the frame
 as its blur, no when it did not, - where the reader's status copy was not
 exactly that row's, on a lost row and on a frame sent again;
+<mask_light> is the scene light's value the cover drew the frame's masks
+with, four decimals (0 where the plan drew no mask by a pose), - for a
+send no cover call made, ? where the call cannot be told;
 <tag> is the clip frame shown (read from four corner tags), - where the
 policy keeps no camera picture, ? where it cannot be read; <planned> is
 the clip frame whose plan the cover drew (joined by the mark the example
@@ -637,6 +701,7 @@ struct ReplayGate {
 impl MaskGate for ReplayGate {
     fn readiness(
         &self,
+        kind: MaskKind,
         track: &FaceTrack,
         points: &[MeshPoint; MESH_POINTS],
         size: FrameSize,
@@ -647,7 +712,7 @@ impl MaskGate for ReplayGate {
         };
         // The product's answer first, then `mask_ready`'s, then every
         // count: a panic in either leaves the counts as they were.
-        let readiness = self.product.readiness(track, points, size);
+        let readiness = self.product.readiness(kind, track, points, size);
         let refused = nose_refused(garim_vision::mask_ready(track, points, size), readiness);
         bump(&self.counters.gate_calls, true);
         bump(&self.counters.gate_ready, readiness.ready);
@@ -1036,12 +1101,13 @@ fn check_models(
     }
 }
 
-/// The product's segmenter, timing each run into `runs` while it has room:
-/// the vector is made with the clip's frame count as its capacity, so a run
-/// never allocates (a poisoned lock is ignored).
+/// The product's segmenter, timing each run into `runs`, with the kind
+/// that ran, while it has room: the vector is made with the clip's frame
+/// count as its capacity, so a run never allocates (a poisoned lock is
+/// ignored).
 struct TimedSegmenter<S> {
     inner: S,
-    runs: Arc<Mutex<Vec<Duration>>>,
+    runs: Arc<Mutex<Vec<(SegmenterKind, Duration)>>>,
 }
 
 impl<S: Segment> Segment for TimedSegmenter<S> {
@@ -1051,26 +1117,151 @@ impl<S: Segment> Segment for TimedSegmenter<S> {
         let took = began.elapsed();
         let mut runs = locked(&self.runs);
         if runs.len() < runs.capacity() {
-            runs.push(took);
+            runs.push((self.inner.kind(), took));
         }
         result
     }
+
+    fn kind(&self) -> garim_vision::SegmenterKind {
+        self.inner.kind()
+    }
 }
 
-/// The product's segmenter factory over `source` (every build fails without
-/// one), each segmenter timed into `runs`.
-fn timed_segmenter(
-    source: Option<SegmenterSource>,
-    runs: &Arc<Mutex<Vec<Duration>>>,
-) -> impl FnMut() -> Result<TimedSegmenter<garim_vision::Segmenter>, StageError> + Send + 'static {
-    let mut make = segmenter_factory_or_none(source);
-    let runs = Arc::clone(runs);
-    move || {
-        make().map(|inner| TimedSegmenter {
+/// The multiclass model's source for `--multiclass`, with the bundled
+/// model's digest, as the product's installation names it.
+fn multiclass_source(options: &Options) -> Option<MulticlassSource> {
+    let file = options.background.as_ref()?.multiclass.as_ref()?;
+    Some(MulticlassSource {
+        model: PathBuf::from(file),
+        model_sha256: MULTICLASS_SHA256,
+    })
+}
+
+/// What the run keeps of its segmenter stage for the summary: the ONE
+/// choice (the very `Arc` `Pipeline::start` is handed), the timed runs of
+/// both models, and the preparations that returned.
+struct Kept {
+    choice: Arc<SegmenterChoice>,
+    runs: Arc<Mutex<Vec<(SegmenterKind, Duration)>>>,
+    prepared: Arc<Prepared>,
+}
+
+/// The multiclass preparations that returned a segmenter, and when the
+/// first did, on the capture clock (`garim_capture::capture_now`, the
+/// clock the run's start is read on). A first return before the first
+/// frame's time would print 0 ms; it does not happen, since nothing asks
+/// for a preparation before the effect has frames.
+#[derive(Debug, Default)]
+struct Prepared {
+    count: AtomicU32,
+    first: std::sync::OnceLock<CaptureTime>,
+}
+
+impl Prepared {
+    /// A preparation returned a segmenter at `at`.
+    fn returned(&self, at: CaptureTime) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        let _ = self.first.set(at);
+    }
+}
+
+/// The run's segmenter stage as the product builds it: the ONE choice
+/// (multiclass with `--multiclass`: the model is allowed; else landscape),
+/// the product's landscape-only factory over `landscape` for the matte
+/// thread, and with `--multiclass` the product's preparation of the
+/// multiclass model for the loop's worker. Neither holds a share of the
+/// choice. Every segmenter is timed into the kept runs, whose vector has
+/// room for `frames` runs, made here before the start, so a run never
+/// grows it; each preparation that returns is counted, the first timed.
+#[expect(
+    clippy::type_complexity,
+    reason = "the stage's two builders, named once for their one caller"
+)]
+fn segmenter_stage(
+    options: &Options,
+    landscape: Option<SegmenterSource>,
+    frames: usize,
+) -> (
+    impl FnMut() -> Result<TimedSegmenter<AnySegmenter>, StageError> + Send + 'static,
+    Option<impl FnMut() -> Result<TimedSegmenter<AnySegmenter>, StageError> + Send + 'static>,
+    Kept,
+) {
+    let multiclass = multiclass_source(options);
+    let start = if multiclass.is_some() {
+        SegmenterKind::Multiclass
+    } else {
+        SegmenterKind::Landscape
+    };
+    let kept = Kept {
+        choice: Arc::new(SegmenterChoice::new(start)),
+        runs: Arc::new(Mutex::new(Vec::with_capacity(frames))),
+        prepared: Arc::default(),
+    };
+    let timed = |runs: &Arc<Mutex<Vec<(SegmenterKind, Duration)>>>| {
+        let runs = Arc::clone(runs);
+        move |inner: AnySegmenter| TimedSegmenter {
             inner,
             runs: Arc::clone(&runs),
-        })
+        }
+    };
+    // Boxed at once: the preparation's type names the borrow of
+    // `landscape`, which the landscape factory then takes.
+    let preparation = multiclass_preparation(landscape.as_ref(), multiclass)
+        .map(
+            |prepare| -> Box<dyn FnMut() -> Result<AnySegmenter, StageError> + Send> {
+                Box::new(prepare)
+            },
+        )
+        .map(|mut prepare| {
+            let (prepared, timed) = (Arc::clone(&kept.prepared), timed(&kept.runs));
+            move || {
+                prepare().map(|inner| {
+                    prepared.returned(capture_now());
+                    timed(inner)
+                })
+            }
+        });
+    let mut make = landscape_factory(landscape);
+    let timed = timed(&kept.runs);
+    let factory = move || make().map(&timed);
+    (factory, preparation, kept)
+}
+
+/// A missing `--multiclass` file stops the tool before the run: a mistyped
+/// path must not end as a silent measurement of the landscape model. Its
+/// bytes are checked by the product's factory at the build.
+fn check_multiclass_file(options: &Options) -> Result<(), Failure> {
+    match multiclass_source(options) {
+        Some(source) if !source.model.is_file() => Err(Failure::Setup(
+            "the --multiclass file does not exist or is not a file".to_owned(),
+        )),
+        _ => Ok(()),
     }
+}
+
+/// Takes Garim's one-instance lock for a `--multiclass` run, as the app
+/// takes it, once and without a pause: the run shares and sweeps Garim's
+/// own CoreML cache directory, so it must not run beside Garim. Held until
+/// the run returns; Garim cannot start meanwhile.
+fn hold_garims_lock() -> Result<garim_app::instance::InstanceLock, Failure> {
+    let settings = garim_app::settings::default_path();
+    let dir = settings.as_deref().and_then(std::path::Path::parent);
+    garim_app::instance::acquire(dir, 1, &mut || {}).map_err(lock_refused)
+}
+
+/// The tool's refusal for a lock it could not take.
+fn lock_refused(refusal: garim_app::instance::Refusal) -> Failure {
+    use garim_app::instance::Refusal;
+    Failure::Setup(match refusal {
+        Refusal::Held => "--multiclass: Garim is running; quit it first".to_owned(),
+        Refusal::Unavailable(kind) => format!(
+            "--multiclass: Garim's one-instance lock could not be tried ({kind}); \
+             the run is refused, since it cannot tell that Garim is not running"
+        ),
+        // `instance::acquire` never gives this (only the product's start on
+        // Windows makes it, before the lock is tried); refused all the same.
+        Refusal::BelowMedium => "--multiclass: Garim's one-instance lock was not tried".to_owned(),
+    })
 }
 
 /// The product's settings for `face_lost`, with the health-mask hold on:
@@ -1083,6 +1274,17 @@ fn settings(face_lost: FaceLost, artwork: &BundledArtwork) -> Settings {
     }
     .pipeline(artwork.has_background());
     settings.render.mask_hold = true;
+    settings
+}
+
+/// The settings a run starts the pipeline with: [`settings`] for its
+/// `--face-lost`, with its `--background` effect and its `--mask-kind`.
+fn run_settings(options: &Options, artwork: &BundledArtwork) -> Settings {
+    let mut settings = settings(options.face_lost, artwork);
+    if let Some(ask) = &options.background {
+        settings.render.background = ask.effect;
+    }
+    settings.render.mask_kind = options.mask_kind;
     settings
 }
 
@@ -1631,11 +1833,12 @@ fn start<D, L, S, C>(
     >,
     recorders: &Recorders,
     (lockstep, matte): (Option<Clock>, Option<&matte::MatteRun>),
+    side: SegmenterSide<S, impl FnMut() -> Result<S, StageError> + Send + 'static>,
 ) -> Result<Started, Failure>
 where
     D: Detect + 'static,
     L: Landmarks + 'static,
-    S: Segment + 'static,
+    S: Segment + Send + 'static,
     C: Cover + 'static,
 {
     let (camera, receiver, virtual_camera) = open_cameras(size)?;
@@ -1644,7 +1847,7 @@ where
         counters: Arc::clone(&recorders.counters),
         verdicts: Arc::clone(&recorders.verdicts),
         current: Arc::clone(&recorders.current),
-        product: MaskReady::dental(),
+        product: MaskReady::new(),
         signals: recorders.signals.clone(),
     };
     let wrapped = Stages {
@@ -1668,8 +1871,8 @@ where
         ),
     };
     let camera_side = (receiver, move || Ok(virtual_camera));
-    let pipeline =
-        start_pipeline(size, camera_side, wrapped, gate, settings, lockstep).map_err(|error| {
+    let pipeline = start_pipeline(size, camera_side, wrapped, (gate, side), settings, lockstep)
+        .map_err(|error| {
             Failure::Setup(format!(
                 "the pipeline did not start ({})",
                 error_words(error)
@@ -1697,14 +1900,17 @@ fn start_pipeline<D, L, S, C>(
         impl FnMut() -> Result<S, StageError> + Send + 'static,
         impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
     >,
-    gate: ReplayGate,
+    (gate, side): (
+        ReplayGate,
+        SegmenterSide<S, impl FnMut() -> Result<S, StageError> + Send + 'static>,
+    ),
     settings: Settings,
     lockstep: Option<Clock>,
 ) -> Result<Pipeline, StageError>
 where
     D: Detect + 'static,
     L: Landmarks + 'static,
-    S: Segment + 'static,
+    S: Segment + Send + 'static,
     C: Cover + 'static,
 {
     let Stages {
@@ -1722,6 +1928,7 @@ where
             detector,
             landmarker,
             segmenter,
+            side,
             gate,
             cover,
             settings,
@@ -1737,6 +1944,9 @@ where
             detector,
             landmarker,
             segmenter,
+            // Unreachable with `--background` (refused with `--lockstep`):
+            // the run's one choice and preparation all the same.
+            side,
             gate,
             cover,
             settings,
@@ -1795,9 +2005,17 @@ struct Measured {
     /// The matte's counts, copied once after its thread stopped; `None`
     /// without `--matte`.
     matte: Option<matte::MatteReport>,
-    /// The product's segmenter's runs, timed, at most one per replayed
-    /// frame; empty without `--background`.
-    segmenter_runs: Vec<Duration>,
+    /// The product's segmenter's runs, timed, with the kind that ran, at
+    /// most one per replayed frame; empty without `--background`.
+    segmenter_runs: Vec<(SegmenterKind, Duration)>,
+    /// The run's one choice of segmenter, for the summary's line on the
+    /// kind at the end; `None` until `finished` sets it.
+    choice: Option<Arc<SegmenterChoice>>,
+    /// Multiclass preparations that returned a segmenter in the run.
+    preparations: u32,
+    /// From the run's first delivered frame to the first preparation's
+    /// return, on the tool's clock; `None` when none returned.
+    first_ready: Option<Duration>,
 }
 
 /// The frame lines and their totals; the lines are printed only with
@@ -1865,6 +2083,11 @@ fn report(options: &Options, frames: usize, measured: &Measured) -> String {
             clip_gaps: lockstep::clip_gaps(&measured.targets, LIMITS.capture_timeout),
         },
     );
+    // Only a kind other than the default is named, so a default run's
+    // report is what it was before the option existed.
+    if options.mask_kind == MaskKind::ThreePanel {
+        text.push_str("# mask kind: three-panel\n");
+    }
     let records = &measured.readings.records;
     let plans = Plans {
         composes: measured.composes.calls(),
@@ -1915,9 +2138,21 @@ fn report(options: &Options, frames: usize, measured: &Measured) -> String {
                 .map(|ask| (measured.matte.unwrap_or_default(), ask.composite)),
         },
     );
-    if options.background.is_some() {
+    if let Some(ask) = &options.background {
         let state = measured.status.background;
-        background_lines(&mut text, state, records, &measured.segmenter_runs);
+        // Only with `--multiclass`: the choice at the end and the
+        // preparations.
+        let end = ask
+            .multiclass
+            .as_ref()
+            .and(measured.choice.as_ref())
+            .map(|choice| MulticlassEnd {
+                kind: choice.kind(),
+                preparations: measured.preparations,
+                first_ready: measured.first_ready,
+            });
+        let effect = (&measured.status.timing, end);
+        background_lines(&mut text, state, records, &measured.segmenter_runs, effect);
     }
     text
 }
@@ -1934,7 +2169,8 @@ fn background_lines(
     text: &mut String,
     state: BackgroundState,
     records: &[Record],
-    runs: &[Duration],
+    runs: &[(SegmenterKind, Duration)],
+    (timing, end): (&Timing, Option<MulticlassEnd>),
 ) {
     let known: Vec<(usize, bool)> = records
         .iter()
@@ -1951,11 +2187,30 @@ fn background_lines(
         "# sends with a matte available: {with_matte} of {} read exactly\n",
         known.len()
     ));
+    effect_lines(text, timing, end);
     text.push_str(&match first {
         Some((send, _)) => format!("# first send with a matte available: {send}\n"),
         None => "# first send with a matte available: none\n".to_owned(),
     });
-    let mut sorted = runs.to_vec();
+    let of_kind = |kind| {
+        let kind_runs = runs.iter().filter(move |(ran, _)| *ran == kind);
+        kind_runs.map(|(_, took)| *took)
+    };
+    if end.is_some() {
+        let landscape = of_kind(SegmenterKind::Landscape);
+        runs_line(text, "# segmenter runs, landscape:", landscape);
+        let multiclass = of_kind(SegmenterKind::Multiclass);
+        runs_line(text, "# segmenter runs, multiclass:", multiclass);
+    } else {
+        let all = runs.iter().map(|(_, took)| *took);
+        runs_line(text, "# segmenter runs:", all);
+    }
+}
+
+/// One line of segmenter runs after `label`: the count, and with a run
+/// the median (of the middle two for an even count) and the maximum.
+fn runs_line(text: &mut String, label: &str, runs: impl Iterator<Item = Duration>) {
+    let mut sorted: Vec<Duration> = runs.collect();
     sorted.sort_unstable();
     let middle = sorted.len() / 2;
     let median = match sorted.len() {
@@ -1965,13 +2220,71 @@ fn background_lines(
     };
     text.push_str(&match (median, sorted.last()) {
         (Some(median), Some(max)) => format!(
-            "# segmenter runs: {}, median {} ms, max {} ms\n",
+            "{label} {}, median {} ms, max {} ms\n",
             sorted.len(),
             rows::ms(median),
             rows::ms(*max)
         ),
-        _ => "# segmenter runs: 0\n".to_owned(),
+        _ => format!("{label} 0\n"),
     });
+}
+
+/// What `--multiclass` reports at the end of a run: the choice's kind and
+/// the preparations that returned, with the first one's time after the
+/// run's first frame.
+#[derive(Clone, Copy, Debug)]
+struct MulticlassEnd {
+    kind: SegmenterKind,
+    preparations: u32,
+    first_ready: Option<Duration>,
+}
+
+/// The background effect's frame counts from the final status copy
+/// (`Timing::effect_frames` and `matte_frames`, the matte's sizes in
+/// `garim_render::MATTE_SIZES`' order: landscape, then multiclass), the
+/// caveat that they count this run's pace, and with `--multiclass`
+/// (`end`) the kind the run ended on and the preparations: "multiclass"
+/// when the choice still allows the model and a multiclass matte was
+/// drawn, "landscape (not switched)" when it allows it and none was,
+/// "landscape (fell back)" when the choice fell back.
+fn effect_lines(text: &mut String, timing: &Timing, end: Option<MulticlassEnd>) {
+    let [landscape, multiclass] = timing.matte_frames;
+    let without = timing
+        .effect_frames
+        .saturating_sub(landscape.saturating_add(multiclass));
+    text.push_str(&format!(
+        "# effect frames: {}; with a matte: landscape {landscape}, multiclass {multiclass}; \
+         without: {without}\n",
+        timing.effect_frames
+    ));
+    text.push_str(&format!(
+        "# matte gaps: {}; matte ages: {:?}\n",
+        timing.matte_gaps, timing.matte_ages
+    ));
+    let [landscape_runs, multiclass_runs] = timing.matte_runs;
+    text.push_str(&format!(
+        "# matte runs: landscape {landscape_runs:?}, multiclass {multiclass_runs:?}\n"
+    ));
+    text.push_str(
+        "# (counted at this run's pace: frames from disk and a sink that never blocks; \
+         not a camera under a meeting app's load)\n",
+    );
+    if let Some(end) = end {
+        let word = match (end.kind, multiclass > 0) {
+            (SegmenterKind::Multiclass, true) => "multiclass",
+            (SegmenterKind::Multiclass, false) => "landscape (not switched)",
+            (SegmenterKind::Landscape, _) => "landscape (fell back)",
+        };
+        text.push_str(&format!("# segmenter kind at the end: {word}\n"));
+        text.push_str(&match end.first_ready {
+            Some(first) if end.preparations > 0 => format!(
+                "# multiclass preparations: {} (first ready after {} ms)\n",
+                end.preparations,
+                rows::ms(first)
+            ),
+            _ => format!("# multiclass preparations: {}\n", end.preparations),
+        });
+    }
 }
 
 /// The background state as one word of the report.
@@ -1996,10 +2309,17 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), Failure> {
     let (paths, times) = args::paths_and_times(&options)?;
     let (detector, landmarks, background_model) = sources(&options);
     check_models(&detector, &landmarks, background_model.as_ref())?;
+    check_multiclass_file(&options)?;
+    // Only with `--multiclass`; held until this function returns, on every
+    // way out (`main` returns its exit code; nothing exits the process
+    // before this guard drops).
+    let _garims_lock = multiclass_source(&options)
+        .map(|_| hold_garims_lock())
+        .transpose()?;
     let segmenter = options
         .matte
         .as_ref()
-        .map(|ask| segmenter_factory(&options.library, &ask.model))
+        .map(|ask| segmenter_factory(&options.library, &ask.model, ask.kind))
         .transpose()?;
     let start = times[options.start_at];
     let offsets = times[options.start_at..]
@@ -2029,12 +2349,21 @@ fn read_matte_model(path: &str) -> Result<Arc<[u8]>, Failure> {
 /// detector's factory initialised from `library`; one runner is built and
 /// dropped here, so a model that does not load stops the tool before the
 /// run, as `check_models` does for the others.
-fn segmenter_factory(library: &str, model: &str) -> Result<matte::SegmenterFactory, Failure> {
+fn segmenter_factory(
+    library: &str,
+    model: &str,
+    kind: SegmenterKind,
+) -> Result<matte::SegmenterFactory, Failure> {
     let bytes = read_matte_model(model)?;
     let runtime = garim_vision::runtime::onnx_runtime(std::path::Path::new(library))
         .map_err(|_| Failure::Setup("the runtime for --matte did not load".to_owned()))?;
     let make: matte::SegmenterFactory = Arc::new(move || {
-        let mut runner = garim_vision::hooks::MatteRunner::new(runtime, &bytes)?;
+        let mut runner = match kind {
+            SegmenterKind::Landscape => garim_vision::hooks::MatteRunner::new(runtime, &bytes)?,
+            SegmenterKind::Multiclass => {
+                garim_vision::hooks::MatteRunner::new_multiclass(runtime, &bytes)?
+            }
+        };
         Ok(
             Box::new(move |input: &[f32], weights: &mut [f32]| runner.run(input, weights))
                 as matte::Segmenter,
@@ -2175,6 +2504,60 @@ fn replay(
     export: Option<Exporter>,
     segmenter: Option<matte::SegmenterFactory>,
 ) -> Result<Measured, Failure> {
+    let (replay, kept) = real_replay(options, (paths, offsets), segmenter)?;
+    let measured = replay_with(options, replay, export)?;
+    Ok(finished(measured, kept))
+}
+
+/// What a replay measured, with what the run kept of its segmenter: the
+/// timed runs, the preparations that returned and when the first did
+/// after the run's first delivered frame, and the run's one choice for
+/// the summary.
+fn finished(mut measured: Measured, kept: Kept) -> Measured {
+    measured.segmenter_runs = std::mem::take(&mut *locked(&kept.runs));
+    measured.preparations = kept.prepared.count.load(Ordering::Relaxed);
+    // A delivery is stored as its time after `t0` in nanoseconds plus one
+    // (0: not delivered).
+    let first_frame = measured
+        .delivered
+        .iter()
+        .filter(|&&at| at > 0)
+        .min()
+        .map_or(Duration::ZERO, |&at| Duration::from_nanos(at - 1));
+    measured.first_ready = kept.prepared.first.get().map(|ready| {
+        ready
+            .checked_duration_since(measured.t0)
+            .unwrap_or_default()
+            .saturating_sub(first_frame)
+    });
+    measured.choice = Some(kept.choice);
+    measured
+}
+
+/// The replay of the real stages, as the product builds them, and what the
+/// run keeps of its segmenter stage; `Replay::choice` is the very choice
+/// kept. Opens nothing and builds no model.
+#[expect(
+    clippy::type_complexity,
+    reason = "the real stages' factories, named once for their one caller"
+)]
+fn real_replay(
+    options: &Options,
+    (paths, offsets): (Vec<String>, Vec<Duration>),
+    segmenter: Option<matte::SegmenterFactory>,
+) -> Result<
+    (
+        Replay<
+            impl FnMut() -> Result<garim_vision::YunetDetector, StageError> + Send + 'static,
+            impl FnMut() -> Result<garim_vision::Landmarker, StageError> + Send + 'static,
+            impl FnMut() -> Result<TimedSegmenter<AnySegmenter>, StageError> + Send + 'static,
+            impl FnMut(RenderSettings) -> Result<garim_render::FrameCover, StageError> + Send + 'static,
+            impl FnMut() -> Result<TimedSegmenter<AnySegmenter>, StageError> + Send + 'static,
+        >,
+        Kept,
+    ),
+    Failure,
+> {
     let artwork = artwork::load().map_err(|error| {
         Failure::Setup(format!(
             "the bundled artwork did not decode ({})",
@@ -2182,13 +2565,10 @@ fn replay(
         ))
     })?;
     let (detector, landmarks, background_model) = sources(options);
-    let mut settings = settings(options.face_lost, &artwork);
-    if let Some(ask) = &options.background {
-        settings.render.background = ask.effect;
-    }
-    // Made before the start with room for one run per replayed frame, so a
-    // run on the matte thread never grows it (`TimedSegmenter`).
-    let runs = Arc::new(Mutex::new(Vec::with_capacity(offsets.len())));
+    let settings = run_settings(options, &artwork);
+    // One run per replayed frame fits without growing (`TimedSegmenter`).
+    let (segmenter_factory, preparation, kept) =
+        segmenter_stage(options, background_model, offsets.len());
     let composite = options.matte.as_ref().filter(|ask| ask.composite);
     let matte = segmenter.map(|make| matte::MatteSetup {
         make,
@@ -2209,22 +2589,24 @@ fn replay(
         stages: Stages {
             detector: yunet_factory(detector),
             landmarker: landmark_factory(landmarks),
-            segmenter: timed_segmenter(background_model, &runs),
+            segmenter: segmenter_factory,
             cover: artwork::cover_factory(Ok(artwork), options.size),
         },
         signals: Arc::default(),
         guard: lockstep::GUARD,
         matte,
+        choice: Arc::clone(&kept.choice),
+        // One run is one source: a mark of its own.
+        preparing: Arc::default(),
+        preparation,
     };
-    let mut measured = replay_with(options, replay, export)?;
-    measured.segmenter_runs = std::mem::take(&mut *locked(&runs));
-    Ok(measured)
+    Ok((replay, kept))
 }
 
 /// What one replay runs: the clip and each replayed frame's time after the
 /// start frame's, the stages, the settings, and what a lockstep feeder
 /// waits on and for how long per frame.
-struct Replay<FD, FL, FS, FC> {
+struct Replay<FD, FL, FS, FC, FP> {
     clip: Clip,
     offsets: Vec<Duration>,
     stages: Stages<FD, FL, FS, FC>,
@@ -2233,6 +2615,14 @@ struct Replay<FD, FL, FS, FC> {
     guard: Duration,
     /// `Some` with `--matte`.
     matte: Option<matte::MatteSetup>,
+    /// The run's one choice of segmenter, the very one kept for the
+    /// summary; handed to `Pipeline::start` with the mark and the
+    /// preparation.
+    choice: Arc<SegmenterChoice>,
+    /// The source's one-preparation-at-a-time mark.
+    preparing: Arc<Preparing>,
+    /// The multiclass model's preparation; `Some` with `--multiclass`.
+    preparation: Option<FP>,
 }
 
 /// Runs the replay and ends it in an order that leaves no send outside the
@@ -2249,13 +2639,14 @@ fn replay_with<D, L, S, C>(
         impl FnMut() -> Result<L, StageError> + Send + 'static,
         impl FnMut() -> Result<S, StageError> + Send + 'static,
         impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
+        impl FnMut() -> Result<S, StageError> + Send + 'static,
     >,
     export: Option<Exporter>,
 ) -> Result<Measured, Failure>
 where
     D: Detect + 'static,
     L: Landmarks + 'static,
-    S: Segment + 'static,
+    S: Segment + Send + 'static,
     C: Cover + 'static,
 {
     // Sends outnumber frames only by the neutral and repeated ones; each
@@ -2287,6 +2678,7 @@ where
         replay.stages,
         &recorders,
         (clock.clone(), matte_run.as_ref()),
+        SegmenterSide::with_preparation(replay.choice, replay.preparing, replay.preparation),
     )?;
     let status = started.pipeline.status_handle();
     let (t0, now): (CaptureTime, Clock) = match clock {
@@ -2392,7 +2784,7 @@ struct LockstepRun {
 impl LockstepRun {
     /// The clock is set to the base before the pipeline starts: the
     /// output thread reads it for its start-up frame.
-    fn new<FD, FL, FS, FC>(replay: &Replay<FD, FL, FS, FC>) -> LockstepRun {
+    fn new<FD, FL, FS, FC, FP>(replay: &Replay<FD, FL, FS, FC, FP>) -> LockstepRun {
         let base = lockstep::nanos_of(lockstep::LOCKSTEP_BASE);
         LockstepRun {
             nanos: Arc::new(AtomicU64::new(base)),
@@ -2493,6 +2885,9 @@ fn collect(
         export: None,
         matte: None,
         segmenter_runs: Vec::new(),
+        choice: None,
+        preparations: 0,
+        first_ready: None,
     }
 }
 
@@ -2659,13 +3054,60 @@ mod tests {
     }
 
     #[test]
+    fn the_usage_text_names_the_segmenter_kind() {
+        let usage = USAGE.replace("\r\n", "\n").replace('\n', " ");
+        for words in [
+            "[--segmenter-kind landscape|multiclass (with --matte)]",
+            "--segmenter-kind multiclass runs the multiclass model",
+        ] {
+            assert!(usage.contains(words), "{words}");
+        }
+    }
+
+    /// The `--matte` factory builds each kind from its own model on the CPU
+    /// provider, runs it on an input of that kind's length into weights in
+    /// [0, 1], and refuses the other kind's model.
+    #[test]
+    fn the_matte_factory_builds_each_kind_from_its_model() {
+        let Some(library) = std::env::var_os("GARIM_ONNXRUNTIME_TEST_LIBRARY") else {
+            panic!("GARIM_ONNXRUNTIME_TEST_LIBRARY is not set");
+        };
+        let library = library.to_str().unwrap().to_owned();
+        let models = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let landscape = models
+            .join("selfie_segmenter_landscape")
+            .join(garim_app::install::SEGMENTER_FILE);
+        let multiclass = models.join("selfie_multiclass/selfie_multiclass_256x256.onnx");
+        let path = |path: &PathBuf| path.to_str().unwrap().to_owned();
+        for (kind, model, other) in [
+            (SegmenterKind::Landscape, &landscape, &multiclass),
+            (SegmenterKind::Multiclass, &multiclass, &landscape),
+        ] {
+            let make = segmenter_factory(&library, &path(model), kind)
+                .unwrap_or_else(|_| panic!("{kind:?}"));
+            let mut run = make().unwrap();
+            let input = vec![0.5; kind.input_len()];
+            let mut weights = vec![-1.0; kind.len()];
+            run(&input, &mut weights).unwrap();
+            assert!(weights.iter().all(|w| (0.0..=1.0).contains(w)), "{kind:?}");
+            assert!(
+                segmenter_factory(&library, &path(other), kind).is_err(),
+                "{kind:?} with the other kind's model"
+            );
+        }
+    }
+
+    #[test]
     fn the_usage_text_names_the_cover_blurred_column() {
         let usage = USAGE.replace("\r\n", "\n").replace('\n', " ");
         for words in [
-            "<plans> <cause> <cover_blurred>   <trailing|->",
+            "<plans> <cause> <cover_blurred>   <mask_light> <trailing|->",
             "<cover_blurred> is blurred when the cover drew a mask region of the frame as its blur, no when \
              it did not, - where the reader's status copy was not exactly that row's, on a lost row and on a \
              frame sent again;",
+            "<mask_light> is the scene light's value the cover drew the frame's masks with, four decimals \
+             (0 where the plan drew no mask by a pose), - for a send no cover call made, ? where the call \
+             cannot be told;",
         ] {
             assert!(usage.contains(words), "{words}");
         }
@@ -3190,7 +3632,7 @@ mod tests {
             counters: Arc::clone(&recorders.counters),
             verdicts: Arc::clone(&recorders.verdicts),
             current: Arc::clone(&recorders.current),
-            product: MaskReady::dental(),
+            product: MaskReady::new(),
             signals: recorders.signals.clone(),
         };
         (detector, landmarker, gate)
@@ -3250,7 +3692,7 @@ mod tests {
             z: 0.0,
         };
         let size = FrameSize::new(10, 4).unwrap();
-        gate.readiness(track, &[origin; MESH_POINTS], size);
+        gate.readiness(MaskKind::Dental, track, &[origin; MESH_POINTS], size);
     }
 
     fn source_in(recorders: &Recorders, frame: u16, track: u32) -> Option<CropSource> {
@@ -3277,6 +3719,63 @@ mod tests {
         assert!(!nose_refused(keep, keep));
         // The product never answers ready where `mask_ready` does not.
         assert!(!nose_refused(start, keep));
+    }
+
+    /// `--mask-kind three-panel` reaches the settings the pipeline runs
+    /// with (the pipeline hands the gate the kind of the settings each
+    /// frame is planned under: `garim-app`'s inference tests), and the
+    /// tool's gate asks the product's under the kind it is given. The
+    /// face is the gate's telling face (`pipeline::tests`, frontal, 80 px
+    /// between the eyes, centred at (256, 120) in a 512x288 frame, its
+    /// detector's nose moved by (58, -29) to (315, 99), beside the outer
+    /// eye): under the dental mask and outside the three-panel one, so it
+    /// is ready under the first and refused, counted as a nose refusal,
+    /// under the second.
+    #[test]
+    fn the_mask_kind_option_reaches_the_gate() {
+        use garim_render::MaskKind;
+        use garim_vision::hooks::{FaceSpec, plausible_face};
+        let artwork = artwork::load().unwrap();
+        let options = |flags: &str| {
+            let line = format!(
+                "--onnxruntime /o --model m --landmarks l --size 1280x720 --fps 30 {flags} a"
+            );
+            let words: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            args::parse_args(&words).unwrap()
+        };
+        let default = run_settings(&options(""), &artwork).render.mask_kind;
+        assert_eq!(default, MaskKind::Dental);
+        let kind = run_settings(&options("--mask-kind three-panel"), &artwork)
+            .render
+            .mask_kind;
+        assert_eq!(kind, MaskKind::ThreePanel);
+        let size = FrameSize::new(512, 288).unwrap();
+        let spec = FaceSpec {
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            centre: [256.0, 120.0],
+            eye_distance: 80.0,
+        };
+        let (points, track) = plausible_face(spec, size).unwrap();
+        let garim_core::Observation::Detected(mut five) = track.observation() else {
+            panic!("a generated track is detected");
+        };
+        (five.nose_tip.x, five.nose_tip.y) = (315, 99);
+        let observation = garim_core::Observation::Detected(five);
+        let track = FaceTrack::new(track.id(), track.rect(), track.score(), observation).unwrap();
+        let recorders = test_recorders(8, 0);
+        let (_, _, gate) = crop_stages(&recorders, Vec::new());
+        recorders.current.store(0, Ordering::Relaxed);
+        let dental = gate.readiness(MaskKind::Dental, &track, &points, size);
+        assert_eq!((dental.ready, dental.ready_to_start), (true, true));
+        assert_eq!(recorders.counters.snapshot().gate_nose_refused, 0);
+        let three_panel = gate.readiness(kind, &track, &points, size);
+        assert_eq!(
+            (three_panel.ready, three_panel.ready_to_start),
+            (false, false)
+        );
+        assert_eq!(recorders.counters.snapshot().gate_nose_refused, 1);
     }
 
     /// The tool's gate asks the product's: the 20 px face of the generator
@@ -3309,7 +3808,7 @@ mod tests {
         let recorders = test_recorders(8, 0);
         let (_, _, gate) = crop_stages(&recorders, Vec::new());
         recorders.current.store(0, Ordering::Relaxed);
-        let answer = gate.readiness(&track, &points, size);
+        let answer = gate.readiness(MaskKind::Dental, &track, &points, size);
         assert_eq!((answer.ready, answer.ready_to_start), (false, false));
         let counts = recorders.counters.snapshot();
         assert_eq!((counts.gate_calls, counts.gate_ready), (1, 0));
@@ -3329,6 +3828,7 @@ mod tests {
             listed: [Some(region), None, None, None],
             inner_error: false,
             matte: None,
+            mask_light: 0.0,
         });
         measured.calls = composes.counts(1);
         measured.composes = composes;
@@ -4146,6 +4646,7 @@ mod tests {
             mode: args::Mode::Paced,
             matte: None,
             background: None,
+            mask_kind: MaskKind::Dental,
         }
     }
 
@@ -4216,6 +4717,7 @@ mod tests {
             listed: [None; plan::MOST_REGIONS],
             inner_error: false,
             matte: None,
+            mask_light: 0.0,
         });
         let calls = composes.counts(1);
         let table = plan::DetectTable::with_frames(3);
@@ -4258,6 +4760,9 @@ mod tests {
             export: None,
             matte: None,
             segmenter_runs: Vec::new(),
+            choice: None,
+            preparations: 0,
+            first_ready: None,
         }
     }
 
@@ -4267,7 +4772,7 @@ mod tests {
         let body: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
         assert_eq!(
             body,
-            ["0\t50.0\tlive\tcovered\t-\t0\t50.0\t0\t4\t0\t0\tnone\t-\t-\t-"]
+            ["0\t50.0\tlive\tcovered\t-\t0\t50.0\t0\t4\t0\t0\tnone\t-\t-\t0.0000\t-"]
         );
         assert!(!text.contains("# frame columns:"));
         let totals: Vec<&str> = text
@@ -4877,7 +5382,7 @@ mod tests {
             every: std::num::NonZeroU32::new(every).unwrap(),
             calls: Arc::new(AtomicU64::new(0)),
             sink: matte::MatteSink {
-                table: Arc::new(matte::MatteTable::new()),
+                table: Arc::new(matte::MatteTable::new(SegmenterKind::Landscape)),
                 totals: Arc::new(matte::MatteTotals::default()),
             },
             route: matte::RouteParts::Inline(make),
@@ -4980,7 +5485,9 @@ mod tests {
         blur: Option<Box<dyn Cover + Send>>,
     ) -> MarkingCover<C> {
         let size = FrameSize::new(40, 30).unwrap();
-        let compositor = blur.map(|blur| matte::Compositor::with_blur(blur, size).unwrap());
+        let compositor = blur.map(|blur| {
+            matte::Compositor::with_blur(blur, size, SegmenterKind::Landscape).unwrap()
+        });
         MarkingCover {
             inner,
             log: Arc::clone(&recorders.log),
@@ -5206,7 +5713,7 @@ mod tests {
     #[test]
     fn a_composited_frame_still_reads_its_corner_index_and_mark() {
         let recorders = test_recorders(0, 8);
-        let table = Arc::new(matte::MatteTable::new());
+        let table = Arc::new(matte::MatteTable::new(SegmenterKind::Landscape));
         // A matte of 0 everywhere: the whole picture is the background.
         put_matte(&table, 3, 0.0);
         let mut cover = matte_cover(ShowsFrame(3), &recorders, &table, Some(Box::new(Fill(50))));
@@ -5226,7 +5733,7 @@ mod tests {
         for blur in [None, Some(Box::new(Fill(50)) as Box<dyn Cover + Send>)] {
             let composite = blur.is_some();
             let recorders = test_recorders(0, 8);
-            let table = Arc::new(matte::MatteTable::new());
+            let table = Arc::new(matte::MatteTable::new(SegmenterKind::Landscape));
             put_matte(&table, 5, 0.0);
             // The output carries frame 2 for a plan made for frame 5.
             let mut cover = matte_cover(ShowsFrame(2), &recorders, &table, blur);
@@ -5254,7 +5761,7 @@ mod tests {
     #[test]
     fn an_unreadable_corner_reads_unknown_and_is_not_composited() {
         let recorders = test_recorders(0, 8);
-        let table = Arc::new(matte::MatteTable::new());
+        let table = Arc::new(matte::MatteTable::new(SegmenterKind::Landscape));
         put_matte(&table, 4, 0.0);
         // The marker fills every byte, the corners included.
         let mut cover = matte_cover(
@@ -5280,7 +5787,7 @@ mod tests {
     #[test]
     fn a_whole_frame_policy_reads_whole_and_is_not_composited() {
         let recorders = test_recorders(0, 8);
-        let table = Arc::new(matte::MatteTable::new());
+        let table = Arc::new(matte::MatteTable::new(SegmenterKind::Landscape));
         put_matte(&table, 4, 0.0);
         let mut cover = matte_cover(ShowsFrame(4), &recorders, &table, Some(Box::new(Fill(50))));
         let blur = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
@@ -5296,7 +5803,7 @@ mod tests {
     #[test]
     fn a_frame_with_no_matte_reads_none_and_is_left_as_drawn() {
         let recorders = test_recorders(0, 8);
-        let table = Arc::new(matte::MatteTable::new());
+        let table = Arc::new(matte::MatteTable::new(SegmenterKind::Landscape));
         // A matte of a later frame only.
         put_matte(&table, 6, 0.0);
         let mut cover = matte_cover(ShowsFrame(4), &recorders, &table, Some(Box::new(Fill(50))));
@@ -5315,7 +5822,7 @@ mod tests {
     #[test]
     fn a_composite_panic_is_caught_and_reads_panicked() {
         let recorders = test_recorders(0, 8);
-        let table = Arc::new(matte::MatteTable::new());
+        let table = Arc::new(matte::MatteTable::new(SegmenterKind::Landscape));
         put_matte(&table, 3, 0.0);
         let mut cover = matte_cover(ShowsFrame(3), &recorders, &table, Some(Box::new(Panicking)));
         let bytes = cover_at(&mut cover, 3, PolicyOutput::Covered);
@@ -5355,7 +5862,7 @@ mod tests {
         assert_eq!(cover_at(&mut plain, 3, PolicyOutput::Covered), expected);
         // The matte alone, with a matte found, looks it up and draws nothing.
         let recorders = test_recorders(0, 8);
-        let table = Arc::new(matte::MatteTable::new());
+        let table = Arc::new(matte::MatteTable::new(SegmenterKind::Landscape));
         put_matte(&table, 3, 0.0);
         let mut looked_up = matte_cover(ShowsFrame(3), &recorders, &table, None);
         assert_eq!(cover_at(&mut looked_up, 3, PolicyOutput::Covered), expected);
@@ -5371,6 +5878,7 @@ mod tests {
             every: std::num::NonZeroU32::MIN,
             thread: args::MatteThread::Inference,
             composite,
+            kind: SegmenterKind::Landscape,
         }
     }
 
@@ -5459,8 +5967,9 @@ mod tests {
 # a neutral row the policy planned prints neutral-policy, and a plan that compose refused prints its own word: both have a fallback and no cause
 # cause column: a word is exact (the status copy the reader took for that row named that very sent frame); - on a neutral row with no fallback means the copy no longer held, or after 1000 copies more did not yet hold, that row's cause: unknown, never guessed; on every other row - is the only value; the totals' neutral causes come from the final status, not from the reader; the totals' capture-timeout rows named can be fewer than the capture-timeout count when rows went unnamed; with --frames each of them also gets a t line (t, a tab, seen_ms) after the f lines
 # cover_blurred column: blurred when the cover drew a mask region of that frame as its blur (no pose, no shape, or the mask refused), no when it did not, both from the status copy the reader took for that row when it was exactly that row's (it had counted that frame and none after it); - otherwise, on a lost row and on a frame sent again: unknown, never guessed
-# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause cover_blurred trailing
-0	50.0	live	covered	-	0	50.0	0	4	0	0	none	-	-	-
+# mask_light column: the scene light's value the cover call drew that frame's masks with, as the plan gave it to the cover (0 before the light's first contribution, for a plan with no mask pose and for a late plan), four decimals; - for a send no cover call made, ? where the call cannot be told
+# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause cover_blurred mask_light trailing
+0	50.0	live	covered	-	0	50.0	0	4	0	0	none	-	-	0.0000	-
 # sends 1: again 0, live 1, stood 0, kept 0, neutral 0, whole 0, lost 0, ? 0
 # feed: delivered 2, skipped 0, unreadable 0, late max 0.0 ms, late mean 0.0 ms, late over a frame period 0
 # status: sent 1, neutral_sent 0, not_sent 0, dropped_pairs 0, late 0, composed_frames 0, resent 0, sent_late 0, late_sends 0
@@ -5681,7 +6190,7 @@ mod tests {
         );
         // The weights live in the table and are never handed to the report:
         // a table full of a sentinel value prints none of it.
-        let table = matte::MatteTable::new();
+        let table = matte::MatteTable::new(SegmenterKind::Landscape);
         put_matte(&table, 0, 0.123_456);
         assert!(!format!("{table:?}").contains("0.123"));
         assert!(!text.contains("0.123"));
@@ -5868,7 +6377,7 @@ mod tests {
     #[test]
     fn the_real_compositor_draws_a_frame() {
         let recorders = test_recorders(0, 8);
-        let table = Arc::new(matte::MatteTable::new());
+        let table = Arc::new(matte::MatteTable::new(SegmenterKind::Landscape));
         put_matte(&table, 3, 0.5);
         let parts = matte::CoverMatteParts {
             table: Arc::clone(&table),
@@ -5902,7 +6411,7 @@ mod tests {
         // (its downscale factor overflows) before anything is allocated.
         let too_wide = FrameSize::new(400_000, 1).unwrap();
         let parts = matte::CoverMatteParts {
-            table: Arc::new(matte::MatteTable::new()),
+            table: Arc::new(matte::MatteTable::new(SegmenterKind::Landscape)),
             composite: Some(real_composite_parts(too_wide)),
             totals: Arc::clone(&totals),
         };
@@ -5955,29 +6464,352 @@ mod tests {
             matte_row(Some(true), false),
         ];
         let mut text = String::new();
+        let timing = Timing {
+            effect_frames: 4,
+            matte_frames: [2, 0],
+            matte_gaps: 1,
+            matte_ages: [1, 0, 1, 0, 0, 0, 0, 0],
+            matte_runs: [[0, 2, 0, 0, 0, 1], [0; 6]],
+            ..Timing::ZERO
+        };
         background_lines(
             &mut text,
             BackgroundState::Running,
             &records,
-            &[ms(9), ms(4), ms(5)],
+            &[
+                (SegmenterKind::Landscape, ms(9)),
+                (SegmenterKind::Landscape, ms(4)),
+                (SegmenterKind::Landscape, ms(5)),
+            ],
+            (&timing, None),
         );
         assert_eq!(
             text,
             "# background: running\n\
              # sends with a matte available: 2 of 3 read exactly\n\
+             # effect frames: 4; with a matte: landscape 2, multiclass 0; without: 2\n\
+             # matte gaps: 1; matte ages: [1, 0, 1, 0, 0, 0, 0, 0]\n\
+             # matte runs: landscape [0, 2, 0, 0, 0, 1], multiclass [0, 0, 0, 0, 0, 0]\n\
+             # (counted at this run's pace: frames from disk and a sink that never blocks; \
+             not a camera under a meeting app's load)\n\
              # first send with a matte available: 3\n\
              # segmenter runs: 3, median 5.0 ms, max 9.0 ms\n"
         );
+    }
+
+    /// Options of a valid background run, with `--multiclass f` when asked.
+    fn background_options(multiclass: bool) -> Options {
+        let extra = if multiclass { " --multiclass f" } else { "" };
+        let line = format!(
+            "--onnxruntime /lib/ort --model y --landmarks l --size 1280x720 --fps 30 \
+             --background blur --segmenter s{extra} a"
+        );
+        let words: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        args::parse_args(&words).unwrap()
+    }
+
+    #[test]
+    fn the_multiclass_source_carries_the_bundled_hash_and_the_named_file() {
+        let source = multiclass_source(&background_options(true)).unwrap();
+        assert_eq!(source.model, PathBuf::from("f"));
+        assert_eq!(source.model_sha256, garim_app::install::MULTICLASS_SHA256);
+        assert!(multiclass_source(&background_options(false)).is_none());
+    }
+
+    /// The run's one choice: the `Replay` the real run starts carries the
+    /// very `Arc` kept for the summary (`ptr_eq`); neither the landscape
+    /// factory nor the preparation holds a share of it (the strong count is
+    /// the two: the replay's and the kept one); and `finished` hands that
+    /// same `Arc` to `Measured`. It starts at Multiclass with the option,
+    /// with a preparation, and at Landscape without, with none. The one link
+    /// left to the code is `replay_with` passing `Replay::choice`, its mark
+    /// and its preparation on to `Pipeline::start` (through `start` and
+    /// `start_pipeline`): reaching it would start a pipeline.
+    #[test]
+    fn one_choice_is_held_by_the_factory_the_replay_and_the_summary() {
+        for (multiclass, kind) in [
+            (true, garim_vision::SegmenterKind::Multiclass),
+            (false, garim_vision::SegmenterKind::Landscape),
+        ] {
+            let options = background_options(multiclass);
+            assert_eq!(multiclass_source(&options).is_some(), multiclass);
+            let clip = (vec!["a".to_owned()], vec![Duration::ZERO]);
+            let Ok((replay, kept)) = real_replay(&options, clip, None) else {
+                panic!("the replay was not built");
+            };
+            assert!(Arc::ptr_eq(&replay.choice, &kept.choice), "{multiclass}");
+            // Kept's and the replay's: the landscape-only factory and the
+            // preparation hold no choice.
+            assert_eq!(Arc::strong_count(&kept.choice), 2, "{multiclass}");
+            assert_eq!(replay.preparation.is_some(), multiclass);
+            assert_eq!(kept.choice.kind(), kind);
+            let choice = Arc::clone(&kept.choice);
+            drop(replay);
+            let measured = finished(measured(), kept);
+            let Some(summary) = measured.choice.as_ref() else {
+                panic!("no choice for the summary");
+            };
+            assert!(Arc::ptr_eq(summary, &choice), "{multiclass}");
+        }
+    }
+
+    #[test]
+    fn the_summary_names_the_effect_frames_by_matte_size() {
+        use garim_vision::SegmenterKind::{Landscape, Multiclass};
+        // The words follow `MATTE_SIZES`' order.
+        assert_eq!(
+            garim_render::MATTE_SIZES,
+            [
+                (Landscape.width(), Landscape.height()),
+                (Multiclass.width(), Multiclass.height())
+            ]
+        );
+        let timing = Timing {
+            effect_frames: 100,
+            matte_frames: [10, 85],
+            ..Timing::ZERO
+        };
+        let caveat = "# (counted at this run's pace: frames from disk and a sink that never \
+                      blocks; not a camera under a meeting app's load)\n";
+        let mut text = String::new();
+        effect_lines(&mut text, &timing, None);
+        assert_eq!(
+            text,
+            format!(
+                "# effect frames: 100; with a matte: landscape 10, multiclass 85; without: 5\n\
+                 # matte gaps: 0; matte ages: [0, 0, 0, 0, 0, 0, 0, 0]\n\
+                 # matte runs: landscape [0, 0, 0, 0, 0, 0], multiclass [0, 0, 0, 0, 0, 0]\n\
+                 {caveat}"
+            )
+        );
+        let end = MulticlassEnd {
+            kind: Multiclass,
+            preparations: 1,
+            first_ready: Some(Duration::from_millis(2500)),
+        };
+        let mut text = String::new();
+        effect_lines(&mut text, &timing, Some(end));
+        assert!(
+            text.ends_with(&format!(
+                "{caveat}# segmenter kind at the end: multiclass\n\
+                 # multiclass preparations: 1 (first ready after 2500.0 ms)\n"
+            )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_missing_multiclass_file_is_a_setup_failure() {
+        assert!(check_multiclass_file(&background_options(false)).is_ok());
+        assert!(matches!(
+            check_multiclass_file(&background_options(true)),
+            Err(Failure::Setup(_))
+        ));
+    }
+
+    #[test]
+    fn a_held_or_untried_lock_refuses_the_multiclass_run() {
+        use garim_app::instance::Refusal;
+        for (refusal, expected) in [
+            (
+                Refusal::Held,
+                "--multiclass: Garim is running; quit it first",
+            ),
+            (
+                Refusal::Unavailable(std::io::ErrorKind::NotFound),
+                "--multiclass: Garim's one-instance lock could not be tried (entity not \
+                 found); the run is refused, since it cannot tell that Garim is not running",
+            ),
+            (
+                Refusal::BelowMedium,
+                "--multiclass: Garim's one-instance lock was not tried",
+            ),
+        ] {
+            let Failure::Setup(words) = lock_refused(refusal) else {
+                panic!("{refusal:?}");
+            };
+            assert_eq!(words, expected, "{refusal:?}");
+        }
+    }
+
+    /// The end line: multiclass when the choice still allows it and a
+    /// multiclass matte was drawn; landscape (not switched) when it allows
+    /// it and none was; landscape (fell back) when the choice fell back,
+    /// whatever was drawn.
+    #[test]
+    fn the_end_line_says_multiclass_not_switched_or_fell_back() {
+        use garim_vision::SegmenterKind::{Landscape, Multiclass};
+        for (kind, multiclass_frames, word) in [
+            (Multiclass, 3, "multiclass"),
+            (Multiclass, 0, "landscape (not switched)"),
+            (Landscape, 3, "landscape (fell back)"),
+            (Landscape, 0, "landscape (fell back)"),
+        ] {
+            let timing = Timing {
+                effect_frames: 10,
+                matte_frames: [5, multiclass_frames],
+                ..Timing::ZERO
+            };
+            let end = MulticlassEnd {
+                kind,
+                preparations: 0,
+                first_ready: None,
+            };
+            let mut text = String::new();
+            effect_lines(&mut text, &timing, Some(end));
+            assert!(
+                text.contains(&format!("# segmenter kind at the end: {word}\n")),
+                "{text}"
+            );
+        }
+    }
+
+    /// The preparations line: none, one with the first ready time, several
+    /// with the first one's.
+    #[test]
+    fn the_preparations_line_counts_and_times_the_first() {
+        let ms = Duration::from_millis;
+        for (preparations, first_ready, line) in [
+            (0, None, "# multiclass preparations: 0\n"),
+            (
+                1,
+                Some(ms(1234)),
+                "# multiclass preparations: 1 (first ready after 1234.0 ms)\n",
+            ),
+            (
+                3,
+                Some(ms(250)),
+                "# multiclass preparations: 3 (first ready after 250.0 ms)\n",
+            ),
+        ] {
+            let end = MulticlassEnd {
+                kind: SegmenterKind::Multiclass,
+                preparations,
+                first_ready,
+            };
+            let mut text = String::new();
+            effect_lines(&mut text, &Timing::ZERO, Some(end));
+            assert!(text.ends_with(line), "{text}");
+        }
+    }
+
+    /// The first preparation's return is timed from the run's first
+    /// delivered frame, on the tool's clock: `finished` takes it from the
+    /// kept stage and the run's start and deliveries.
+    #[test]
+    fn the_first_preparation_is_timed_from_the_first_delivered_frame() {
+        let ms = Duration::from_millis;
+        let options = background_options(true);
+        let clip = (vec!["a".to_owned()], vec![Duration::ZERO]);
+        let Ok((_replay, kept)) = real_replay(&options, clip, None) else {
+            panic!("the replay was not built");
+        };
+        // The run starts at 0 (`measured()`'s `t0`); frame 0 was not
+        // delivered, frame 1 at 500 ms and frame 2, the first delivered,
+        // at 300 ms (a delivery is stored as nanoseconds plus one). Two
+        // preparations returned, at 900 and 4000 ms.
+        kept.prepared.returned(CaptureTime::from_duration(ms(900)));
+        kept.prepared.returned(CaptureTime::from_duration(ms(4000)));
+        let mut run = measured();
+        run.delivered = vec![0, 500_000_001, 300_000_001];
+        let measured = finished(run, kept);
+        assert_eq!(
+            (measured.preparations, measured.first_ready),
+            (2, Some(ms(600)))
+        );
+    }
+
+    #[test]
+    fn the_usage_text_names_the_multiclass_option() {
+        let usage = USAGE.replace("\r\n", "\n").replace('\n', " ");
+        for words in [
+            "--multiclass <selfie_multiclass_256x256 .onnx>",
+            "# effect frames:",
+            "# matte gaps: <n>; matte ages: [<8 counts>]",
+            "# matte runs: landscape [<6 counts>], multiclass [<6 counts>]",
+            "matte gaps counts the runs of effect frames without a matte",
+            "matte ages counts the effect frames with a matte",
+            "matte runs counts the segmenter's runs in the pipeline",
+            "# segmenter kind at the end:",
+            "# multiclass preparations:",
+            "starts on the landscape model and switches to the multiclass model",
+            "HOLDS GARIM'S ONE-INSTANCE LOCK UNTIL IT EXITS",
+            "for macOS",
+            "while Garim is restarting itself",
+            "may create Garim's configuration directory and its lock file",
+            "uses and sweeps Garim's own CoreML cache directory",
+            "made again after a failure of the multiclass model",
+            "left to end by itself as the process exits",
+            "the preparations line tells the two apart",
+            "# segmenter runs, landscape:",
+        ] {
+            assert!(usage.contains(words), "{words}");
+        }
     }
 
     #[test]
     fn the_background_lines_take_the_mean_of_the_middle_two_runs_of_an_even_count() {
         let ms = Duration::from_millis;
         let mut text = String::new();
-        let runs = [ms(8), ms(4), ms(6), ms(20)];
-        background_lines(&mut text, BackgroundState::Running, &[], &runs);
+        let runs = [ms(8), ms(4), ms(6), ms(20)].map(|run| (SegmenterKind::Landscape, run));
+        background_lines(
+            &mut text,
+            BackgroundState::Running,
+            &[],
+            &runs,
+            (&Timing::ZERO, None),
+        );
         assert!(
             text.ends_with("# segmenter runs: 4, median 7.0 ms, max 20.0 ms\n"),
+            "{text}"
+        );
+    }
+
+    /// With `--multiclass` the runs are told apart by the kind that ran:
+    /// one line per kind, each with the figures of the one line, a kind
+    /// with no run its count 0.
+    #[test]
+    fn with_the_multiclass_option_the_runs_are_split_by_kind() {
+        use garim_vision::SegmenterKind::{Landscape, Multiclass};
+        let ms = Duration::from_millis;
+        let end = MulticlassEnd {
+            kind: Multiclass,
+            preparations: 1,
+            first_ready: Some(ms(100)),
+        };
+        let lines = |runs: &[(SegmenterKind, Duration)]| {
+            let mut text = String::new();
+            background_lines(
+                &mut text,
+                BackgroundState::Running,
+                &[],
+                runs,
+                (&Timing::ZERO, Some(end)),
+            );
+            text
+        };
+        let both = [
+            (Landscape, ms(8)),
+            (Multiclass, ms(30)),
+            (Landscape, ms(4)),
+            (Multiclass, ms(50)),
+            (Multiclass, ms(40)),
+        ];
+        let text = lines(&both);
+        assert!(
+            text.ends_with(
+                "# segmenter runs, landscape: 2, median 6.0 ms, max 8.0 ms\n\
+                 # segmenter runs, multiclass: 3, median 40.0 ms, max 50.0 ms\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("# segmenter runs:"), "{text}");
+        let text = lines(&[(Landscape, ms(8))]);
+        assert!(
+            text.ends_with(
+                "# segmenter runs, landscape: 1, median 8.0 ms, max 8.0 ms\n\
+                 # segmenter runs, multiclass: 0\n"
+            ),
             "{text}"
         );
     }
@@ -5986,13 +6818,34 @@ mod tests {
     fn the_background_lines_with_no_matte_and_no_run() {
         let records = [matte_row(Some(false), false), matte_row(None, false)];
         let mut text = String::new();
-        background_lines(&mut text, BackgroundState::CannotRun, &records, &[]);
+        background_lines(
+            &mut text,
+            BackgroundState::CannotRun,
+            &records,
+            &[],
+            (
+                &Timing::ZERO,
+                Some(MulticlassEnd {
+                    kind: SegmenterKind::Landscape,
+                    preparations: 0,
+                    first_ready: None,
+                }),
+            ),
+        );
         assert_eq!(
             text,
             "# background: cannot-run\n\
              # sends with a matte available: 0 of 1 read exactly\n\
+             # effect frames: 0; with a matte: landscape 0, multiclass 0; without: 0\n\
+             # matte gaps: 0; matte ages: [0, 0, 0, 0, 0, 0, 0, 0]\n\
+             # matte runs: landscape [0, 0, 0, 0, 0, 0], multiclass [0, 0, 0, 0, 0, 0]\n\
+             # (counted at this run's pace: frames from disk and a sink that never blocks; \
+             not a camera under a meeting app's load)\n\
+             # segmenter kind at the end: landscape (fell back)\n\
+             # multiclass preparations: 0\n\
              # first send with a matte available: none\n\
-             # segmenter runs: 0\n"
+             # segmenter runs, landscape: 0\n\
+             # segmenter runs, multiclass: 0\n"
         );
     }
 

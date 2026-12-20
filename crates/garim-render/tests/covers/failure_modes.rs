@@ -7,8 +7,7 @@
 use garim_core::{
     CoverMargin, CoverPlan, CoverPolicy, CoverStyle, FaceLandmarks, FaceLostSetting, FaceTrack,
     Fallback, FrameBuffer, LandmarkPoint, Observation, OutputFrame, OutputLoan, PersonSignal,
-    PolicyConfig, PolicyInput, PolicyOutput, Recovery, Stage, StageError, TrackId, WholeFrameFill,
-    compose,
+    PolicyConfig, PolicyInput, PolicyOutput, Recovery, Stage, StageError, TrackId, compose,
 };
 
 use crate::common::*;
@@ -32,10 +31,14 @@ impl Pipeline {
     }
 
     fn with_style(camera: &FrameBuffer, style: CoverStyle) -> Pipeline {
+        Pipeline::with_cover(cover(camera.size(), settings(style)))
+    }
+
+    fn with_cover(cover: garim_render::FrameCover) -> Pipeline {
         Pipeline {
             policy: CoverPolicy::new(),
             plan: CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS),
-            cover: cover(camera.size(), settings(style)),
+            cover,
             person: PersonSignal::Present,
         }
     }
@@ -59,6 +62,7 @@ impl Pipeline {
             person: self.person,
             face_lost,
             margin: CoverMargin::Generous,
+            covering: garim_core::Covering::On,
         };
         let config = PolicyConfig::default();
         self.policy.update(&policy_input, &config, &mut self.plan);
@@ -101,16 +105,30 @@ fn emoji_follows_cover_policy_when_model_returns_nothing() {
     follows_cover_policy_when_model_returns_nothing(CoverStyle::Emoji);
 }
 
+/// The user's own picture under 이모지, held by the cover (ADR-0015,
+/// amendment of 2026-12-15).
+#[test]
+fn own_follows_cover_policy_when_model_returns_nothing() {
+    follows_cover_policy_with(own_cover);
+}
+
+fn own_cover(size: garim_core::FrameSize) -> garim_render::FrameCover {
+    cover_with(size, own_choice(), artwork_with_own(Some(own_picture())))
+}
+
 fn follows_cover_policy_when_model_returns_nothing(style: CoverStyle) {
+    follows_cover_policy_with(|size| cover(size, settings(style)));
+}
+
+fn follows_cover_policy_with(make: impl Fn(garim_core::FrameSize) -> garim_render::FrameCover) {
     let camera = pattern(size(64, 36));
     let settings_under_test = [
         FaceLostSetting::StrongBlur,
-        FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
-        FaceLostSetting::WholeFrameCover(WholeFrameFill::Image),
+        FaceLostSetting::WholeFrameCover,
         FaceLostSetting::ShowAsIs,
     ];
     for setting in settings_under_test {
-        let mut pipeline = Pipeline::with_style(&camera, style);
+        let mut pipeline = Pipeline::with_cover(make(camera.size()));
         let mut slot = uniform(camera.size(), [0; 4]);
         // The start-up wait: nothing found within one grace period is neutral.
         let first = pipeline.run(&camera, (0, 0), Ok(&[]), setting, &mut slot);
@@ -119,7 +137,7 @@ fn follows_cover_policy_when_model_returns_nothing(style: CoverStyle) {
         assert_eq!(output.policy(), PolicyOutput::FaceNotFound(setting));
         assert_eq!(output.fallback(), None);
         let expected = draw(
-            &mut cover(camera.size(), settings(style)),
+            &mut make(camera.size()),
             &camera,
             PolicyOutput::FaceNotFound(setting),
             &[],
@@ -130,7 +148,7 @@ fn follows_cover_policy_when_model_returns_nothing(style: CoverStyle) {
             let camera_pixel = opaque(pixel(&camera, x as u32, y as u32));
             equal_to_camera += usize::from(got == camera_pixel);
             match setting {
-                FaceLostSetting::WholeFrameCover(_) => assert_eq!(got, COLOUR_PIXEL),
+                FaceLostSetting::WholeFrameCover => assert_eq!(got, WHOLE_FRAME_BLACK),
                 FaceLostSetting::ShowAsIs => assert_eq!(got, camera_pixel),
                 FaceLostSetting::StrongBlur => {
                     assert_eq!(got, pixel(&expected, x as u32, y as u32));
@@ -148,9 +166,10 @@ fn follows_cover_policy_when_model_returns_nothing(style: CoverStyle) {
     }
 }
 
-/// A pipeline whose cover holds a whole-frame picture fitted to the
-/// camera's size: 8x6 blocks of two colours the pattern does not make
-/// uniform.
+/// A pipeline under the background effect 이미지 whose cover holds the
+/// picture fitted to the camera's size: 8x6 blocks of two colours the
+/// pattern does not make uniform. `compose` passes no matte, so a frame it
+/// draws live is the picture alone (ADR-0028, item 4).
 fn pipeline_with_picture(camera: &FrameBuffer) -> Pipeline {
     let picture = cover_picture(64, 36, |x, y| {
         if (x / 8 + y / 6) % 2 == 0 {
@@ -161,53 +180,63 @@ fn pipeline_with_picture(camera: &FrameBuffer) -> Pipeline {
     });
     let mut pipeline = Pipeline::new(camera);
     let artwork = artwork_with_picture(&picture, camera.size());
-    pipeline.cover = cover_with(camera.size(), settings(CoverStyle::Mosaic), artwork);
+    let effect = garim_render::RenderSettings {
+        background: garim_render::BackgroundEffect::Picture,
+        ..settings(CoverStyle::Mosaic)
+    };
+    pipeline.cover = cover_with(camera.size(), effect, artwork);
     pipeline
 }
 
-/// With 배경 이미지 and a picture, nothing found past the start-up wait
-/// draws the picture: every pixel is the fitted picture's, none the
-/// camera's.
+/// Under the background effect 이미지 with a picture, a face-model error
+/// after a covered frame is the neutral frame, not the picture and not the
+/// camera (ADR-0028, item 5: the face models' faults keep the neutral
+/// frame).
 #[test]
-fn image_cover_follows_cover_policy_when_model_returns_nothing() {
+fn background_picture_sends_neutral_frame_when_model_errors_or_times_out() {
     let camera = pattern(size(64, 36));
-    let setting = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
-    let mut pipeline = pipeline_with_picture(&camera);
-    let mut slot = uniform(camera.size(), [0; 4]);
-    let first = pipeline.run(&camera, (0, 0), Ok(&[]), setting, &mut slot);
-    assert!(first.is_neutral());
-    let output = pipeline.run(&camera, (1, 600), Ok(&[]), setting, &mut slot);
-    assert_eq!(output.policy(), PolicyOutput::FaceNotFound(setting));
-    for (x, y) in output_positions(&output) {
-        let block = (x / 8 + y / 6) % 2 == 0;
-        let expected = if block {
-            [0x30, 0x90, 0x50, 0xFF]
-        } else {
-            [0x90, 0x30, 0x70, 0xFF]
+    let setting = FaceLostSetting::StrongBlur;
+    let face = [detected_face()];
+    for recovery in [Recovery::Retry, Recovery::Restart] {
+        let error = StageError {
+            stage: Stage::Detect,
+            recovery,
         };
-        assert_eq!(output_pixel(&output, x, y), expected, "({x}, {y})");
+        let mut pipeline = pipeline_with_picture(&camera);
+        let mut slot = uniform(camera.size(), [0; 4]);
+        let covered = pipeline.run(&camera, (0, 0), Ok(&face), setting, &mut slot);
+        assert_eq!(covered.policy(), PolicyOutput::Covered);
+        let output = pipeline.run(&camera, (1, 33), Err(error), setting, &mut slot);
+        assert!(output.is_neutral(), "{recovery:?}");
+        assert_eq!(output.fallback(), Some(Fallback::NeutralPolicy));
+        for (x, y) in output_positions(&output) {
+            assert_eq!(output_pixel(&output, x, y), NEUTRAL, "({x}, {y})");
+        }
     }
 }
 
-/// With 배경 이미지 and a picture, an error after a covered frame is the
-/// neutral frame, not the picture and not the camera.
+/// Under the whole-frame cover, a face-model error after a covered frame
+/// is the neutral frame, not the black frame and not the camera.
 #[test]
-fn image_cover_sends_neutral_frame_when_model_errors_or_times_out() {
+fn whole_frame_cover_sends_neutral_frame_when_model_errors_or_times_out() {
     let camera = pattern(size(64, 36));
-    let setting = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
-    let timed_out = StageError {
-        stage: Stage::Detect,
-        recovery: Recovery::Restart,
-    };
-    let mut pipeline = pipeline_with_picture(&camera);
-    let mut slot = uniform(camera.size(), [0; 4]);
+    let setting = FaceLostSetting::WholeFrameCover;
     let face = [detected_face()];
-    let covered = pipeline.run(&camera, (0, 0), Ok(&face), setting, &mut slot);
-    assert_eq!(covered.policy(), PolicyOutput::Covered);
-    let output = pipeline.run(&camera, (1, 33), Err(timed_out), setting, &mut slot);
-    assert!(output.is_neutral());
-    for (x, y) in output_positions(&output) {
-        assert_eq!(output_pixel(&output, x, y), NEUTRAL, "({x}, {y})");
+    for recovery in [Recovery::Retry, Recovery::Restart] {
+        let error = StageError {
+            stage: Stage::Detect,
+            recovery,
+        };
+        let mut pipeline = Pipeline::new(&camera);
+        let mut slot = uniform(camera.size(), [0; 4]);
+        let covered = pipeline.run(&camera, (0, 0), Ok(&face), setting, &mut slot);
+        assert_eq!(covered.policy(), PolicyOutput::Covered);
+        let output = pipeline.run(&camera, (1, 33), Err(error), setting, &mut slot);
+        assert!(output.is_neutral(), "{recovery:?}");
+        assert_eq!(output.fallback(), Some(Fallback::NeutralPolicy));
+        for (x, y) in output_positions(&output) {
+            assert_eq!(output_pixel(&output, x, y), NEUTRAL, "({x}, {y})");
+        }
     }
 }
 
@@ -241,7 +270,16 @@ fn emoji_sends_neutral_frame_when_model_errors_or_times_out() {
     sends_neutral_frame_when_model_errors_or_times_out(CoverStyle::Emoji);
 }
 
+#[test]
+fn own_sends_neutral_frame_when_model_errors_or_times_out() {
+    sends_neutral_frame_with(own_cover);
+}
+
 fn sends_neutral_frame_when_model_errors_or_times_out(style: CoverStyle) {
+    sends_neutral_frame_with(|size| cover(size, settings(style)));
+}
+
+fn sends_neutral_frame_with(make: impl Fn(garim_core::FrameSize) -> garim_render::FrameCover) {
     let camera = pattern(size(64, 36));
     let face = [detected_face()];
     let errors = [
@@ -260,11 +298,16 @@ fn sends_neutral_frame_when_model_errors_or_times_out(style: CoverStyle) {
         },
     ];
     for error in errors {
-        let mut pipeline = Pipeline::with_style(&camera, style);
+        let mut pipeline = Pipeline::with_cover(make(camera.size()));
         let mut slot = uniform(camera.size(), [0; 4]);
         let setting = FaceLostSetting::ShowAsIs;
         let covered = pipeline.run(&camera, (0, 0), Ok(&face), setting, &mut slot);
         assert_eq!(covered.policy(), PolicyOutput::Covered);
+        // The face was covered before the error: not the camera picture.
+        let bare = output_positions(&covered).all(|(x, y)| {
+            output_pixel(&covered, x, y) == opaque(pixel(&camera, x as u32, y as u32))
+        });
+        assert!(!bare, "the covered frame is the camera picture");
         let output = pipeline.run(&camera, (1, 33), Err(error), setting, &mut slot);
         assert!(output.is_neutral());
         assert_eq!(output.fallback(), Some(Fallback::NeutralPolicy));
@@ -452,11 +495,10 @@ fn compose_sends_neutral_for_a_frame_of_another_size() {
 }
 
 const FREEZE: FaceLostSetting = FaceLostSetting::Freeze;
-const SOLID: PolicyOutput =
-    PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+const SOLID: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
 
 impl Pipeline {
-    /// 모자이크 with the frame kept for 마지막 화면에서 멈추기.
+    /// 모자이크 with the frame kept for 마지막 장면에서 멈추기.
     fn freezing(camera: &FrameBuffer) -> Pipeline {
         let mut pipeline = Pipeline::new(camera);
         pipeline.cover = cover(camera.size(), keeping(CoverStyle::Mosaic));
@@ -490,7 +532,7 @@ fn freeze_follows_cover_policy_when_model_returns_nothing() {
     );
     let output = pipeline.run(&camera, (1, 600), Ok(&[]), FREEZE, &mut slot);
     assert_eq!((output.policy(), output.fallback()), (SOLID, None));
-    assert!(pixels(&output).iter().all(|px| *px == COLOUR_PIXEL));
+    assert!(pixels(&output).iter().all(|px| *px == WHOLE_FRAME_BLACK));
 
     let mut pipeline = Pipeline::freezing(&camera);
     let face = [detected_face()];
@@ -566,7 +608,7 @@ fn a_lost_face_is_frozen_for_the_bound_then_covered_solid() {
             "{millis}"
         );
         assert!(
-            pixels(&output).iter().all(|px| *px == COLOUR_PIXEL),
+            pixels(&output).iter().all(|px| *px == WHOLE_FRAME_BLACK),
             "{millis}"
         );
     }

@@ -20,7 +20,9 @@ box and five points (eyes, nose tip, mouth corners), no mesh.
 
 ## Decision Drivers
 
-- Invariant 1: while a face is found it is covered, whatever the artwork.
+- Invariant 1: while a face is found it is covered, whatever the artwork
+  (note of 2026-12-20: with the exception of ADR-0004's amendment of
+  2026-12-20, a candidate first seen beside a confirmed face).
 - Invariant 5: every bundled file has a licence Garim may redistribute.
 - The default cover must not jump or flicker, and must hold when the head
   turns.
@@ -153,7 +155,8 @@ the rule's sentence must change)". Answered: "1. 이모지 뒤 아무것도
   that misses the frame; none comes from the detector's regions today)
   is blurred over its
   region by the same blur the health-mask style uses for a face that gets
-  no mask, so a found face is never left with no cover at all. It is
+  no mask, so a found face is never left with no cover at all (note of
+  2026-12-20: except as ADR-0004's amendment of 2026-12-20 says). It is
   never triggered by how much of the face the emoji covers. This is the
   coordinator's own choice, not the maintainer's.
 - A frame so drawn is a covered frame, not the raw frame. The rule text
@@ -259,3 +262,32 @@ on the sample clips.
 answer above).
 The defence blur and the reading of a stored `whole-face` as 모자이크 are
 the coordinator's own choices.
+
+## Amendment (2026-12-15, on the maintainer's answers of that day): the user's own picture
+
+The 이모지 row gains a seventh choice: a picture the user picked
+(ADR-0030). It is drawn exactly as an emoji is: the same square, roll
+and steadiness, with nothing under it. It is not one of the six bundled
+files and is held apart from them; with the choice made and no picture
+held, a found face is blurred over its region, as a face whose emoji
+cannot be drawn is.
+
+The six bundled pictures were measured (above: the opaque disc each one
+has). A user's picture is not: any picture with at least one pixel to
+draw is accepted (the maintainer's choice among three: refuse under a
+line, warn once, or accept and say so). Garim measures the largest
+fully opaque disc centred on the normalised picture, as a share of its
+side; the least of the six bundled ones is the cat's, 300 of its 512
+pixels (0.5859375; `OWN_LINE`), which a test holds equal to the measure
+of the bundled file. While a
+picture under that line covers a face, the status line says
+"내 그림이 얼굴을 다 가리지 못해요". The window derives this from the
+state "a face is covered", the stored choice and the measure taken when
+the picture was installed; it may also show on a frame in which the
+picture could not be drawn and the region was blurred, which errs
+toward saying more.
+
+The Confirmation's "every pixel opaque" speaks of the six bundled
+pictures. For an own picture the tests assert the draw, the blur when
+no picture is held, and that the line equals the least bundled measure.
+

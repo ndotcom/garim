@@ -89,7 +89,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-3-dev libayatana-appindicator3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+        run: |
+          # The image ships package sources Garim installs nothing from; a 403 from
+          # any of them fails the whole update (apt 2.7). Keep Ubuntu's own only.
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+            sudo find /etc/apt/sources.list.d -type f -not -name 'ubuntu.sources' -delete -print
+          fi
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-3-dev libayatana-appindicator3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -142,9 +148,21 @@ jobs:
     env:
       RUSTFLAGS: ${{ startsWith(matrix.os, 'windows') && '-D warnings -C target-feature=+crt-static' || '-D warnings' }}
     steps:
+      # Two commits: the macOS scripts' tests compare the camera extension's
+      # version with the base commit, HEAD^1 (the base's tip on a pull
+      # request, the queue's base in the merge queue, the previous main on a
+      # squash push).
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-3-dev libayatana-appindicator3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+        run: |
+          # The image ships package sources Garim installs nothing from; a 403 from
+          # any of them fails the whole update (apt 2.7). Keep Ubuntu's own only.
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+            sudo find /etc/apt/sources.list.d -type f -not -name 'ubuntu.sources' -delete -print
+          fi
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-3-dev libayatana-appindicator3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -215,7 +233,12 @@ jobs:
         if: runner.os == 'macOS'
         continue-on-error: true
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      # On macOS garim-vision's CoreML tests must build a CoreML session
+      # (the fetched osx-arm64 library has the provider): with the switch at
+      # 1 a session that does not build fails them instead of skipping.
       - id: nextest
+        env:
+          GARIM_REQUIRE_COREML: ${{ runner.os == 'macOS' && '1' || '0' }}
         run: cargo nextest run --locked --workspace --all-features --profile ci
       # The host links the C runtime statically (.cargo/config.toml), so the
       # installer ships no Visual C++ redistributable: the host the nextest
@@ -787,6 +810,10 @@ jobs:
       - name: the macOS scripts' tests
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         timeout-minutes: 20
+        # The base the extension's version is compared with: the commit
+        # before this one, which the checkout above fetched.
+        env:
+          GARIM_EXTENSION_BASE: HEAD^1
         run: platform/macos/scripts/tests/run-all.sh
       # Cargo builds a package's binaries for its integration tests
       # (garim-app's tests run CARGO_BIN_EXE_garim-app), so the nextest step
@@ -831,9 +858,11 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.host-build.outcome == 'success' }}
         run: >-
           platform/macos/scripts/check-bundle.sh platform/macos/build/HostBundle/Garim.app
-          --manifest models/MANIFEST.toml --workspace-manifest Cargo.toml --i18n i18n
+          --manifest models/MANIFEST.toml --workspace-manifest Cargo.toml
+          --extension-version platform/macos/CameraExtension/VERSION --i18n i18n
       # Loads ONNX Runtime and the models from the bundle's own places and
-      # builds the detector, the landmarker and the background model; no
+      # builds the detector, the landmarker and the two background models
+      # (the multiclass one on the CPU, as a shape check); no
       # camera, no window, no lock. The telemetry switches are in the
       # workflow's env (and main sets them itself). The self-check logs to
       # stderr, hence 2>&1 before tee.
@@ -842,7 +871,7 @@ jobs:
         run: |
           set -euo pipefail
           platform/macos/build/HostBundle/Garim.app/Contents/MacOS/Garim --self-check 2>&1 | tee "$RUNNER_TEMP/self-check.log"
-          for line in 'self-check: runtime loaded and detector ready' 'self-check: landmarker ready' 'self-check: background model ready'; do
+          for line in 'self-check: runtime loaded and detector ready' 'self-check: landmarker ready' 'self-check: background model ready' 'self-check: multiclass background model ready'; do
             if ! grep -qF "$line" "$RUNNER_TEMP/self-check.log"; then
               echo "::error::the bundle's self-check did not print '$line'"
               exit 1
