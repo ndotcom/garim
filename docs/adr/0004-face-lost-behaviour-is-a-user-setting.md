@@ -1062,9 +1062,13 @@ nothing is copied).
 
 **How it was judged.** No measurement over clips, on the maintainer's
 word (item 3 above): the costs are read from the rule and pinned by
-tests, not counted on recordings. The maintainer's live look: [TO FILL:
-what the maintainer saw and said]. The look includes moving the head
-quickly sideways and across the picture under the mosaic style, and
+tests, not counted on recordings. The maintainer's live look: a release
+host of this change's branch (0b4d71d2) was started for
+them twice on 2026-12-21 (98 and 38 seconds, each ended by them; the
+mask style and a background picture, their own settings); asked what
+they saw, they answered "좋아 이 정도면 충분해". They did not say which of
+the cases below they tried. The look asked of them included moving the
+head quickly sideways and across the picture under the mosaic style, and
 stepping out of view for two seconds and coming back on the other side
 of the picture (cost 11); cost 9 needs two people.
 
@@ -1099,5 +1103,13 @@ first".
 
 **Approval.** Explicit approval of the sentences of this amendment and
 of the rule files' sentences that carry it is recorded here when given.
-[TO FILL: the maintainer's approval, quoted, with the date]
-
+Asked on 2026-12-21, with the rule (which faces count; that every
+other detection is treated as not in the picture, under every style)
+and the costs in their own language (a face that appears later is not
+covered until confirmed; one detected only now and then stays
+uncovered; the window and the tray go on saying that faces are covered;
+under the mask style the picture may stand on such a frame for up to
+11 seconds; the user's own face can be such a face after a large move
+or a return elsewhere; a thing detected inside a briefly lost face's
+region may keep a cover), "이 규칙과 위의 비용으로 병합해도 됩니까?",
+the maintainer answered: "응" (2026-12-21).
