@@ -41,7 +41,8 @@ use crate::frame::{CaptureTime, FrameStamp};
 use crate::policy::light::LightSample;
 use crate::pose::FacePose;
 use crate::signal::{
-    BLUR_DWELL, Covering, MINIMUM_STAND, PolicyConfig, PolicyOutput, STAND_ALONE, STAND_WITH_OTHERS,
+    Covering, MASK_OFF_DWELL, MINIMUM_STAND, PolicyConfig, PolicyOutput, STAND_ALONE,
+    STAND_WITH_OTHERS,
 };
 use crate::track::{FaceTrack, Observation, TrackId};
 
@@ -98,13 +99,13 @@ pub(super) enum Shown {
     No,
     /// Masked in every live plan since this capture time.
     Since(CaptureTime),
-    /// Shown masked, then drawn blurred in a live plan: no slot and no
-    /// landmark run before this time.
+    /// Shown masked, then planned without its mask in a live plan: no slot
+    /// and no landmark run before this time.
     DwellUntil(CaptureTime),
 }
 
 impl Shown {
-    /// Whether the record is in its blur dwell at `now`; a dwell that has
+    /// Whether the record is in its mask-off dwell at `now`; a dwell that has
     /// ended reads as `No`.
     fn dwelling(self, now: CaptureTime) -> bool {
         matches!(self, Shown::DwellUntil(end) if now < end)
@@ -480,10 +481,28 @@ impl Observed<'_, '_> {
     }
 
     /// Phase two with no pose: [`Observed::plan_with_poses`] with
-    /// `[None; 2]`, so every `Mask` region is planned without a pose and a
-    /// cover of the style blurs it.
+    /// `[None; 2]`, so every `Mask` region is planned without a pose. The
+    /// plan is made with the landmark model's answers, `Ok` with no entry
+    /// included, and a `Covered` or `Holding` one is marked so
+    /// ([`crate::CoverInput::masks_from_model`]): a cover of the style may
+    /// leave its `Blur` regions and its masks without a pose as the frame
+    /// is. While the landmark model is not available the caller plans with
+    /// [`Observed::plan_without_model`] instead.
     pub fn plan(self, landmarks: Result<MaskReadiness, StageError>) -> PolicyOutput {
-        self.plan_with_poses(landmarks, [None; 2])
+        self.finish(landmarks, [None; 2], true)
+    }
+
+    /// Phase two while the landmark model is not available (its build
+    /// failed, its back-off runs, or its stage was closed): the plan
+    /// [`Observed::plan`] makes from an answer with no entry, the same
+    /// policy, regions, stand request and hold state, but never marked as
+    /// made with the model's answers, so a cover of the style blurs every
+    /// face region as its region's blur. Consumes the token. Never panics;
+    /// allocates nothing with a plan of [`CoverPolicy::MAX_REGIONS`]
+    /// capacity.
+    pub fn plan_without_model(self) -> PolicyOutput {
+        let no_answer = MaskReadiness { targets: [None; 2] };
+        self.finish(Ok(no_answer), [None; 2], false)
     }
 
     /// Phase two: plans this frame from the landmark results and returns
@@ -499,12 +518,24 @@ impl Observed<'_, '_> {
     /// Otherwise the plan is the one `update` would decide (`NotCovering`
     /// with no region wherever `update` gives it), every region of a `Covered` or
     /// `Holding` plan drawn `Mask` or `Blur`, with a stand request when the
-    /// rules call for one. Consumes the token. Never panics; allocates
+    /// rules call for one, marked as made with the landmark model's answers
+    /// ([`Observed::plan`]). Consumes the token. Never panics; allocates
     /// nothing with a plan of [`CoverPolicy::MAX_REGIONS`] capacity.
     pub fn plan_with_poses(
+        self,
+        landmarks: Result<MaskReadiness, StageError>,
+        poses: [Option<FacePose>; 2],
+    ) -> PolicyOutput {
+        self.finish(landmarks, poses, true)
+    }
+
+    /// The finishers' one body; `from_model` marks a `Covered` or `Holding`
+    /// plan as made with the landmark model's answers.
+    fn finish(
         mut self,
         landmarks: Result<MaskReadiness, StageError>,
         poses: [Option<FacePose>; 2],
+        from_model: bool,
     ) -> PolicyOutput {
         let (stamp, targets) = (self.input.stamp, self.targets);
         let output = match (landmarks, self.neutral, self.input.inference) {
@@ -516,6 +547,7 @@ impl Observed<'_, '_> {
                     entries: matched(targets, readiness),
                     targets,
                     poses,
+                    from_model,
                 };
                 self.policy.plan_masked(&frame, self.plan)
             }
@@ -549,6 +581,8 @@ struct Frame<'f> {
     targets: [Option<TrackId>; 2],
     /// The pose fitted to each slot's landmarks, per slot.
     poses: [Option<FacePose>; 2],
+    /// The answers came from the landmark model.
+    from_model: bool,
 }
 
 impl Frame<'_> {
@@ -583,6 +617,12 @@ impl CoverPolicy {
         }
         let stand = self.stand_condition(&trusted, frame.now());
         let output = self.fill_masked(frame, base, &trusted, plan);
+        // Only here, after `checked_live` kept the plan covering: a plan of
+        // the rows above, and a `Neutral` one, is never marked.
+        let covering = matches!(output, PolicyOutput::Covered | PolicyOutput::Holding);
+        if covering && frame.from_model {
+            plan.set_masks_from_model();
+        }
         match (output, stand) {
             (PolicyOutput::Neutral, _) => self.neutral_masked(frame.input.stamp, plan),
             (_, Some(not_before)) => {
@@ -827,7 +867,7 @@ impl CoverPolicy {
                 continue;
             }
             if mask.shown.since().is_some() {
-                mask.shown = Shown::DwellUntil(later(now, BLUR_DWELL));
+                mask.shown = Shown::DwellUntil(later(now, MASK_OFF_DWELL));
             }
             mask.slot = None;
         }

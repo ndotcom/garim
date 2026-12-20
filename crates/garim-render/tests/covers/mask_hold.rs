@@ -5,16 +5,18 @@
 //! landmark model whose answer `Observed::plan` takes, and the pairs the
 //! output side drops (planned, never composed).
 //!
-//! Until the mask drawing exists, a `Mask` region is blurred as a `Blur`
-//! region is, so "masked" below means "planned `Mask`".
+//! `Rig::new`'s cover has no mask drawing (the cover-level fault: every
+//! region is blurred, marked plan or not), so there "masked" means "planned
+//! `Mask`"; `Rig::drawing`'s cover has the dental shape and its plans carry
+//! a pose for every masked slot, as the product's do.
 
 use garim_core::{
-    CoverMargin, CoverPlan, CoverPolicy, FaceLandmarks, FaceLostSetting, FaceTrack, FrameBuffer,
-    LandmarkPoint, LandmarkTarget, MaskReadiness, Observation, OutputFrame, OutputLoan,
-    PersonSignal, PolicyConfig, PolicyInput, PolicyOutput, Recovery, RegionDraw, Stage, StageError,
-    TrackId, compose,
+    CoverMargin, CoverPlan, CoverPolicy, FaceLandmarks, FaceLostSetting, FacePose, FaceTrack,
+    FrameBuffer, LandmarkPoint, LandmarkTarget, MaskReadiness, Observation, OutputFrame,
+    OutputLoan, PersonSignal, PolicyConfig, PolicyInput, PolicyOutput, Recovery, RegionDraw, Stage,
+    StageError, TrackId, compose,
 };
-use garim_render::FrameCover;
+use garim_render::{FrameCover, MaskShape};
 
 use crate::common::*;
 use crate::hold::{mask_hold, other_camera};
@@ -58,6 +60,11 @@ struct Rig {
     plan: CoverPlan,
     cover: FrameCover,
     sequence: u64,
+    /// The pose given for each slot with the answer.
+    pose: Option<FacePose>,
+    /// Plan through `Observed::plan_without_model` (the landmark model not
+    /// available), whatever the answer.
+    without_model: bool,
 }
 
 impl Rig {
@@ -67,6 +74,21 @@ impl Rig {
             plan: CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS),
             cover: cover(camera.size(), mask_hold()),
             sequence: 0,
+            pose: None,
+            without_model: false,
+        }
+    }
+
+    /// As `new`, with the dental mask drawing and a frontal pose at 40 cm
+    /// for every masked slot.
+    fn drawing(camera: &FrameBuffer) -> Rig {
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        Rig {
+            cover: cover(camera.size(), mask_hold())
+                .with_mask(MaskShape::dental())
+                .unwrap(),
+            pose: Some(FacePose::new(identity, [0.0, 0.0, -40.0], 1.0).unwrap()),
+            ..Rig::new(camera)
         }
     }
 
@@ -94,7 +116,11 @@ impl Rig {
         let config = PolicyConfig::default();
         let token = self.policy.observe(&policy_input, &config, &mut self.plan);
         let targets = token.targets();
-        token.plan(answer(targets));
+        if self.without_model {
+            token.plan_without_model();
+        } else {
+            token.plan_with_poses(answer(targets), [self.pose; 2]);
+        }
         let slot = slot?;
         Some(compose(
             input,
@@ -133,6 +159,13 @@ fn pixels(output: &OutputFrame<'_>) -> Vec<[u8; 4]> {
         .collect()
 }
 
+/// `camera`'s pixels as a copy writes them, alpha opaque.
+fn camera_pixels(camera: &FrameBuffer) -> Vec<[u8; 4]> {
+    positions(whole(camera))
+        .map(|(x, y)| opaque(pixel(camera, x, y)))
+        .collect()
+}
+
 fn output_pixel(output: &OutputFrame<'_>, x: u32, y: u32) -> [u8; 4] {
     let (bytes, stride) = output.plane();
     bytes[y as usize * stride + 4 * x as usize..][..4]
@@ -140,10 +173,14 @@ fn output_pixel(output: &OutputFrame<'_>, x: u32, y: u32) -> [u8; 4] {
         .unwrap()
 }
 
-/// Nothing ready: every face region is blurred and holds no camera pixel.
-/// After masked live frames and a lapse: the frame stands on the last
-/// one kept. With no face at all past the start-up wait: the face-lost
-/// setting, never a stand.
+/// Nothing ready. With the landmark model (`Observed::plan`, which marks
+/// the plan) and a cover with its mask drawing: the live frame with
+/// nothing drawn over the face, reported. Without the model
+/// (`Observed::plan_without_model`), or with a cover without its mask
+/// drawing: every face region is blurred and holds no camera pixel. After
+/// masked live frames and a lapse: the frame stands on the last one kept.
+/// With no face at all past the start-up wait: the face-lost setting,
+/// never a stand.
 #[test]
 fn mask_hold_follows_cover_policy_when_model_returns_nothing() {
     let camera = pattern(size(64, 36));
@@ -151,7 +188,7 @@ fn mask_hold_follows_cover_policy_when_model_returns_nothing() {
     let faces = [face()];
     let mut slot = uniform(camera.size(), [0; 4]);
 
-    let mut rig = Rig::new(&camera);
+    let mut rig = Rig::drawing(&camera);
     for millis in [0, 33] {
         let output = rig
             .step(&camera, millis, Ok(&faces), nothing, Some(&mut slot))
@@ -160,29 +197,54 @@ fn mask_hold_follows_cover_policy_when_model_returns_nothing() {
             (output.policy(), output.stood()),
             (PolicyOutput::Covered, false)
         );
+        assert!(output.left_undrawn(), "not reported at {millis}");
         let regions = rig.plan.regions();
         assert!(regions.iter().all(|r| r.draw() == RegionDraw::Blur));
-        for region in regions {
-            for (x, y) in positions(region.rect()) {
-                let camera_pixel = opaque(pixel(&camera, x, y));
-                assert_ne!(output_pixel(&output, x, y), camera_pixel, "({x}, {y})");
+        assert!(pixels(&output) == camera_pixels(&camera), "drawn over");
+    }
+
+    for mut rig in [
+        Rig {
+            without_model: true,
+            ..Rig::drawing(&camera)
+        },
+        Rig::new(&camera),
+    ] {
+        for millis in [0, 33] {
+            let output = rig
+                .step(&camera, millis, Ok(&faces), nothing, Some(&mut slot))
+                .unwrap();
+            assert_eq!(
+                (output.policy(), output.stood(), output.left_undrawn()),
+                (PolicyOutput::Covered, false, false)
+            );
+            let regions = rig.plan.regions();
+            assert!(regions.iter().all(|r| r.draw() == RegionDraw::Blur));
+            for region in regions {
+                for (x, y) in positions(region.rect()) {
+                    let camera_pixel = opaque(pixel(&camera, x, y));
+                    assert_ne!(output_pixel(&output, x, y), camera_pixel, "({x}, {y})");
+                }
             }
         }
     }
 
-    let mut rig = Rig::new(&camera);
-    rig.step(&camera, 0, Ok(&faces), ready, Some(&mut slot));
-    let kept = pixels(
-        &rig.step(&camera, 33, Ok(&faces), ready, Some(&mut slot))
-            .unwrap(),
-    );
-    let output = rig
-        .step(&other, 66, Ok(&faces), nothing, Some(&mut slot))
-        .unwrap();
-    assert!(rig.plan.stand().is_some(), "the policy asked no stand");
-    assert!(output.stood(), "drawn, not stood");
-    assert_eq!(output.policy(), PolicyOutput::Covered);
-    assert!(pixels(&output) == kept);
+    for mut rig in [Rig::drawing(&camera), Rig::new(&camera)] {
+        rig.step(&camera, 0, Ok(&faces), ready, Some(&mut slot));
+        let live = rig
+            .step(&camera, 33, Ok(&faces), ready, Some(&mut slot))
+            .unwrap();
+        assert!(!live.left_undrawn(), "premise: the face masked");
+        let kept = pixels(&live);
+        let output = rig
+            .step(&other, 66, Ok(&faces), nothing, Some(&mut slot))
+            .unwrap();
+        assert!(rig.plan.stand().is_some(), "the policy asked no stand");
+        assert!(output.stood(), "drawn, not stood");
+        assert!(!output.stood_with_undrawn());
+        assert_eq!(output.policy(), PolicyOutput::Covered);
+        assert!(pixels(&output) == kept);
+    }
 
     let mut rig = Rig::new(&camera);
     rig.step(&camera, 0, Ok(&[]), nothing, Some(&mut slot));
@@ -253,8 +315,9 @@ fn mask_hold_sends_neutral_frame_when_model_errors_or_times_out() {
         recovery: Recovery::Restart,
     };
     let mut slot = uniform(camera.size(), [0; 4]);
-    for detector_fails in [false, true] {
-        let mut rig = Rig::new(&camera);
+    let rigs: [fn(&FrameBuffer) -> Rig; 2] = [Rig::new, Rig::drawing];
+    for (detector_fails, make) in [false, true].into_iter().flat_map(|d| rigs.map(|r| (d, r))) {
+        let mut rig = make(&camera);
         rig.step(&camera, 0, Ok(&faces), ready, Some(&mut slot));
         rig.step(&camera, 33, Ok(&faces), ready, Some(&mut slot));
         let (inference, answer): (Result<&[FaceTrack], _>, Answer) = if detector_fails {

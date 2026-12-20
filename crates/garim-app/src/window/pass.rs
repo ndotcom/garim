@@ -645,9 +645,12 @@ impl Preview {
         {
             self.strip_clock = Some((generation, MaskNoteClock::default()));
         }
-        // A stood picture says so whatever its hint: the pipeline gives a
+        // A face shown without its mask is said first, a stood picture
+        // included (it stood on a kept frame with such a face). Otherwise a
+        // stood picture says so whatever its hint: the pipeline gives a
         // stood frame the no-blur hint, and standing is what is on screen.
         let condition = match (picture.stood, picture.mask_hint) {
+            (_, MaskHint::Unmasked) => Some(MaskNote::Unmasked),
             (true, _) => Some(MaskNote::Standing),
             (false, MaskHint::Unavailable) => Some(MaskNote::Unavailable),
             (false, MaskHint::Blurred) => Some(MaskNote::Blurred),
@@ -1227,6 +1230,24 @@ mod tests {
                 STANDING_ID,
                 "{mask_hint:?}"
             );
+        }
+    }
+
+    const UNMASKED_ID: Option<&str> = Some("state-strip-mask-unmasked");
+
+    /// A frame that stood on a kept frame with a face left without its mask
+    /// is hinted `Unmasked` by the pipeline: that wins over standing, and a
+    /// live picture with the hint says it too.
+    #[test]
+    fn a_stood_picture_with_an_unmasked_face_says_unmasked_not_standing() {
+        let stood = PictureFacts {
+            stood: true,
+            ..hinted(MaskHint::Unmasked)
+        };
+        for picture in [stood, hinted(MaskHint::Unmasked)] {
+            let mut passes = Passes::new();
+            assert_eq!(passes.run(0, 900, Some(picture)), None, "{picture:?}");
+            assert_eq!(passes.at(1000, 1, Some(picture)), UNMASKED_ID);
         }
     }
 

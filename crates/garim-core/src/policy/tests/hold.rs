@@ -572,6 +572,12 @@ fn blur_dwell_0_3_s() {
     assert_eq!(m.draw_of(1), Some(FIRST));
 }
 
+/// The dwell's value, which the test above walks through.
+#[test]
+fn the_mask_off_dwell_is_300_ms() {
+    assert_eq!(crate::signal::MASK_OFF_DWELL, Duration::from_millis(300));
+}
+
 #[test]
 fn a_record_in_its_dwell_gets_no_slot_and_is_no_landmark_target() {
     let (mut m, tracks) = rig_with_a_dwelling_record();
@@ -2222,5 +2228,99 @@ fn the_debug_text_of_the_policy_and_the_plan_holds_no_light_value() {
     );
     for number in [format!("{x}"), format!("{x:?}")] {
         assert!(!printed.contains(&number), "{number} in {printed}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The mark of a plan made with the landmark model's answers.
+
+#[test]
+fn the_hold_marks_a_plan_made_with_answers() {
+    let a = face(1, 40);
+    let mut m = MaskRig::new();
+    assert_eq!(m.step(0, &[a], &[(1, Fit::Yes)]), PolicyOutput::Covered);
+    assert_eq!(m.stand(), None, "premise: a live plan");
+    assert!(m.rig.plan.masks_from_model(), "a live plan");
+    m.step(33, &[a], &[]);
+    assert!(m.stand().is_some(), "premise: a stand request");
+    assert!(m.rig.plan.masks_from_model(), "a plan with a stand request");
+    // A plan that does not cover, made with answers, is not marked.
+    for (person, lost) in [(PersonSignal::Present, true), (PersonSignal::Absent, false)] {
+        let mut m = MaskRig::new();
+        m.rig.person = person;
+        m.step(0, &[], &[]);
+        let output = m.step(600, &[], &[]);
+        let face_not_found = matches!(output, PolicyOutput::FaceNotFound(_));
+        assert_eq!(face_not_found, lost, "premise: {output:?}");
+        let covering = matches!(output, PolicyOutput::Covered | PolicyOutput::Holding);
+        assert!(!covering, "premise: {output:?}");
+        assert!(!m.rig.plan.masks_from_model(), "{output:?} marked");
+    }
+}
+
+/// Observes the frame at `millis` and plans it with no answer, through
+/// `Observed::plan_without_model` when `without_model`, else through
+/// `Observed::plan` with an answer that has no entry.
+fn plan_with_no_answer(
+    m: &mut MaskRig,
+    millis: u64,
+    tracks: &[FaceTrack],
+    without_model: bool,
+) -> PolicyOutput {
+    let stamp = m.stamp_at(at(millis));
+    let input = m.input(stamp, Ok(tracks));
+    let token = m.rig.policy.observe(&input, &m.config, &mut m.rig.plan);
+    if without_model {
+        token.plan_without_model()
+    } else {
+        token.plan(Ok(MaskReadiness {
+            targets: [None, None],
+        }))
+    }
+}
+
+/// The two finishers plan the same regions, policy, request and state; only
+/// the one that says the model answered marks the plan. The mark is never
+/// read off the answers' shape.
+#[test]
+fn the_hold_does_not_mark_a_plan_made_without_the_model() {
+    let (a, b) = (face(1, 40), face(2, 200));
+    // A face shown masked lapses (a stand request), beside a face never
+    // masked.
+    let mut planned = Vec::new();
+    for without_model in [false, true] {
+        let mut m = MaskRig::new();
+        m.step(0, &[a, b], &[(1, Fit::Yes)]);
+        let output = plan_with_no_answer(&mut m, 33, &[a, b], without_model);
+        let state = (output, m.draws(), m.stand(), m.masks(), m.hold());
+        planned.push((state, m.rig.plan.masks_from_model()));
+    }
+    let ((with_answer, marked), (without, unmarked)) = (&planned[0], &planned[1]);
+    assert_eq!(with_answer.0, PolicyOutput::Covered, "premise");
+    assert!(with_answer.2.is_some(), "premise: a stand request");
+    assert_eq!(with_answer, without);
+    assert!(*marked, "plan(Ok(no entry)) is made with the model");
+    assert!(!*unmarked, "plan_without_model marked its plan");
+}
+
+#[test]
+fn begin_clears_masks_from_model() {
+    let causes: [Cause; 3] = [
+        ("update", |m| {
+            m.update(33, &[face(1, 40)]);
+        }),
+        ("a landmark error", |m| {
+            m.run_at(at(33), Ok(&[face(1, 40)]), |_| Err(pose_error()));
+        }),
+        ("a dropped token", |m| {
+            observe_and_drop(m, 33, &[face(1, 40)], Dropped::AtOnce);
+        }),
+    ];
+    for (name, cause) in causes {
+        let mut m = MaskRig::new();
+        m.step(0, &[face(1, 40)], &[(1, Fit::Yes)]);
+        assert!(m.rig.plan.masks_from_model(), "premise: marked");
+        cause(&mut m);
+        assert!(!m.rig.plan.masks_from_model(), "{name} kept the mark");
     }
 }

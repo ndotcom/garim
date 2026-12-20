@@ -221,6 +221,11 @@ pub struct CoverPlan {
     /// for "the last covered frame held still". `true` from `begin` on;
     /// other plans are never kept for the freeze and are not marked.
     may_freeze: bool,
+    /// The mask hold made this `Covered` or `Holding` plan with the landmark
+    /// model's answers (ADR-0004's amendment of 2026-12-21); read through
+    /// [`crate::CoverInput::masks_from_model`]. `false` from `begin` on and
+    /// after `clear_mask_poses`.
+    masks_from_model: bool,
 }
 
 impl CoverPlan {
@@ -241,12 +246,14 @@ impl CoverPlan {
             mask_poses: [None; 2],
             mask_light: 0.0,
             may_freeze: true,
+            masks_from_model: false,
         }
     }
 
     /// Starts the plan for the frame `stamp` came from, under `policy`.
     /// Clears the regions, keeping their capacity, the stand request, the
-    /// mask poses and the mask light, and lets the plan freeze again.
+    /// mask poses, the mask light and the mark of the landmark model's
+    /// answers, and lets the plan freeze again.
     ///
     /// Regions are in the stamped frame's pixel space, so a plan computed on
     /// a downscaled inference picture is stamped from, and expressed in, the
@@ -259,6 +266,21 @@ impl CoverPlan {
         self.mask_poses = [None; 2];
         self.mask_light = 0.0;
         self.may_freeze = true;
+        self.masks_from_model = false;
+    }
+
+    /// Marks the plan as made by the mask hold with the landmark model's
+    /// answers. Only the hold marks, and only a `Covered` or `Holding` plan;
+    /// until the next `begin` or `clear_mask_poses`.
+    pub(crate) fn set_masks_from_model(&mut self) {
+        self.masks_from_model = true;
+    }
+
+    /// Whether the mask hold made this plan with the landmark model's
+    /// answers, whatever frame the caller is drawing; the check that it is
+    /// this plan's frame is [`crate::CoverInput::masks_from_model`]'s.
+    pub(crate) fn masks_from_model(&self) -> bool {
+        self.masks_from_model
     }
 
     /// Marks the plan as one that is never kept for "the last covered frame
@@ -311,14 +333,17 @@ impl CoverPlan {
         self.mask_light
     }
 
-    /// Forgets the plan's mask poses and its mask light (back to 0) and
-    /// nothing else: the policy, regions, stamp and stand request stay. The output loop calls it before a plan
+    /// Forgets the plan's mask poses, its mask light (back to 0) and its
+    /// mark of the landmark model's answers, and nothing else: the policy,
+    /// regions, stamp and stand request stay. The output loop calls it before a plan
     /// whose frame was drawn is shelved, and on a plan returned unused, so
     /// that a pose lives only in a plan whose frame is still to be drawn
-    /// (ADR-0025, section 2). Never fails, allocates nothing.
+    /// (ADR-0025, section 2); such a plan is not drawn, so clearing the
+    /// mark is the safe side. Never fails, allocates nothing.
     pub fn clear_mask_poses(&mut self) {
         self.mask_poses = [None; 2];
         self.mask_light = 0.0;
+        self.masks_from_model = false;
     }
 
     /// Asks for the standing picture on this plan. Only the policy asks, and
@@ -398,6 +423,7 @@ impl fmt::Debug for CoverPlan {
             .field("stamp", &self.stamp)
             .field("stand", &self.stand)
             .field("may_freeze", &self.may_freeze)
+            .field("masks_from_model", &self.masks_from_model)
             .finish()
     }
 }
@@ -580,6 +606,21 @@ mod tests {
         plan.set_mask_light(0.125);
         plan.begin(stamp(), PolicyOutput::Covered);
         assert_eq!(plan.mask_light(), 0.0);
+    }
+
+    /// `clear_mask_poses` is called only for a plan that will not be
+    /// drawn; it also clears the mark, the safe side.
+    #[test]
+    fn clear_mask_poses_and_begin_clear_masks_from_model() {
+        let mut plan = masked_plan();
+        plan.set_masks_from_model();
+        assert!(plan.masks_from_model());
+        plan.clear_mask_poses();
+        assert!(!plan.masks_from_model(), "clear_mask_poses kept the mark");
+        plan.set_masks_from_model();
+        plan.begin(stamp(), PolicyOutput::Covered);
+        assert!(!plan.masks_from_model(), "begin kept the mark");
+        assert!(!CoverPlan::with_capacity(4).masks_from_model());
     }
 
     #[test]

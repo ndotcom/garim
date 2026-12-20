@@ -56,6 +56,25 @@ pub(crate) const FATAL: StageError = StageError {
 /// `garim_core`).
 const WHOLE_FRAME_SOLID: [u8; 4] = [0x00, 0x00, 0x00, 0xFF];
 
+/// What one draw did, for `keep`.
+#[derive(Clone, Copy)]
+enum Drew {
+    /// A kept frame sent again at the plan's stand request.
+    Stood,
+    /// Drawn from this frame: `left_undrawn` when a region was left as the
+    /// frame is and reported so; `refused` when a `Mask` region was left
+    /// without its mask under [`FrameCover::leaves_undrawn`].
+    Live { left_undrawn: bool, refused: bool },
+}
+
+impl Drew {
+    /// Drawn from this frame, every region covered.
+    const LIVE: Drew = Drew::Live {
+        left_undrawn: false,
+        refused: false,
+    };
+}
+
 /// The columns `x0..x1` and rows `y0..y1` of a rectangle inside the frame.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Span {
@@ -136,7 +155,17 @@ impl Span {
 /// covers no pixel fully (the frame is then drawn again without it, at
 /// most twice), the region gets its blur instead and the cover calls
 /// [`CoverInput::blurred_instead_of_mask`]. A masked face's region is not
-/// blurred under its mask. A cover built with the switch keeps the last frame it drew
+/// blurred under its mask. Under a plan with [`CoverInput::masks_from_model`]
+/// (the hold made it with the landmark model's answers, for this very
+/// frame) a cover with its mask drawing draws no blur at all (ADR-0004's
+/// amendment of 2026-12-21): a `Blur` region, and a `Mask` region in any
+/// of the cases above, is left as the picture is, and the cover calls
+/// [`CoverInput::left_undrawn`], except over the whole strong blur (흐림
+/// with no matte) where no camera pixel shows. Such a frame is kept for a
+/// stand only, never for the freeze, and a stand on it calls
+/// [`CoverInput::stood_with_undrawn`]; a frame in which a `Mask` region
+/// was left without its mask is never kept, as a frame without a matte.
+/// A cover built with the switch keeps the last frame it drew
 /// live from a `Covered` or `Holding` plan without a stand request, after
 /// the whole draw succeeded; for a plan with a request it sends that frame
 /// again instead of drawing ([`CoverInput::stood`]) when it is of this
@@ -366,8 +395,17 @@ impl FrameCover {
         hold_switch(self.settings) && self.kept.as_ref().is_some_and(|k| k.for_standing)
     }
 
-    /// Draws the plan, or stands; returns whether it stood.
-    fn draw(&mut self, input: &CoverInput<'_>, out: &mut FrameMut<'_>) -> Result<bool, StageError> {
+    /// Whether this draw leaves its `Blur` regions, and each `Mask` region
+    /// whose mask it cannot draw, as the frame is: the hold's effective
+    /// switch and a plan the hold made with the landmark model's answers
+    /// for this very frame (ADR-0004's amendment of 2026-12-21). The caller
+    /// also needs the mask drawing; without it every region is blurred.
+    fn leaves_undrawn(&self, input: &CoverInput<'_>) -> bool {
+        hold_switch(self.settings) && input.masks_from_model()
+    }
+
+    /// Draws the plan, or stands; returns what it did.
+    fn draw(&mut self, input: &CoverInput<'_>, out: &mut FrameMut<'_>) -> Result<Drew, StageError> {
         let frame = input.frame();
         if self.settings.background != BackgroundEffect::None && self.background.is_none() {
             return Err(RETRY);
@@ -397,32 +435,34 @@ impl FrameCover {
             // `compose` never calls a cover for it.
             PolicyOutput::Neutral => Err(RETRY),
         };
-        drawn.map(|()| false)
+        drawn.map(|()| Drew::LIVE)
     }
 
     /// A `Covered` or `Holding` plan with regions: the kept frame when the
     /// plan's stand request may be honoured, else the plan drawn live.
-    /// Returns whether it stood.
     fn draw_covering(
         &mut self,
         input: &CoverInput<'_>,
         out: &mut FrameMut<'_>,
-    ) -> Result<bool, StageError> {
-        if let Some(pixels) = self.stood_frame(input) {
+    ) -> Result<Drew, StageError> {
+        if let Some((pixels, undrawn)) = self.stood_frame(input) {
             copy_rows(pixels, self.row_bytes, out)?;
-            input.stood();
-            return Ok(true);
+            if undrawn {
+                input.stood_with_undrawn();
+            } else {
+                input.stood();
+            }
+            return Ok(Drew::Stood);
         }
         if self.settings.background == BackgroundEffect::None {
-            self.draw_live(&input.frame(), input, out)?;
-            return Ok(false);
+            return self.draw_live(&input.frame(), input, out);
         }
         // Taken out so that its composite and `self`'s other buffers can be
         // used together; put back on every return, an `Err` included.
         let mut background = self.background.take().ok_or(RETRY)?;
         let drawn = self.draw_over_composite(&mut background, input, out);
         self.background = Some(background);
-        drawn.map(|()| false)
+        drawn
     }
 
     /// A live `Covered` or `Holding` frame with the background effect
@@ -434,29 +474,36 @@ impl FrameCover {
         background: &mut Composite,
         input: &CoverInput<'_>,
         out: &mut FrameMut<'_>,
-    ) -> Result<(), StageError> {
+    ) -> Result<Drew, StageError> {
         let frame = input.frame();
         let matte = composite::checked(input.matte())?;
         let backdrop = backdrop(self.settings, &self.artwork).ok_or(RETRY)?;
         let layers = (Person::Camera, backdrop);
         if matte.is_none() && !matches!(backdrop, Backdrop::Blur) {
-            return background.draw(layers, &frame, None, &mut self.blur, out);
+            background.draw(layers, &frame, None, &mut self.blur, out)?;
+            return Ok(Drew::LIVE);
         }
         let source = background.source(layers, &frame, matte, &mut self.blur)?;
         self.draw_live(&source, input, out)
     }
 
     /// The plan drawn live over `source`, the camera picture or its
-    /// composite: every region, with the hold's masks when it is on.
+    /// composite: every region, with the hold's masks when it is on. Under
+    /// [`FrameCover::leaves_undrawn`] with the mask drawing, a region left
+    /// undrawn is reported ([`CoverInput::left_undrawn`]) unless the source
+    /// is the whole strong blur (흐림 with no matte), where no camera pixel
+    /// shows and the frame counts as fully covered.
     fn draw_live(
         &mut self,
         source: &Frame<'_>,
         input: &CoverInput<'_>,
         out: &mut FrameMut<'_>,
-    ) -> Result<(), StageError> {
+    ) -> Result<Drew, StageError> {
         if !hold_switch(self.settings) {
-            return self.draw_regions(source, input, out, &Masks::NONE, false);
+            self.draw_regions(source, input, out, &Masks::NONE, (false, false))?;
+            return Ok(Drew::LIVE);
         }
+        let leave = self.masks.is_some() && self.leaves_undrawn(input);
         // Taken out for the draw, so that the prepared masks (borrowing its
         // slots) and `self`'s other buffers can be used together; put back
         // on every return, an `Err` included. A panic between the take and
@@ -464,12 +511,25 @@ impl FrameCover {
         // region is blurred, which is safe (and the app rebuilds a cover
         // after a panic).
         let mut drawing = self.masks.take();
-        let drawn = self.draw_held(drawing.as_mut(), source, input, out);
+        let drawn = self.draw_held(drawing.as_mut(), source, input, out, leave);
         self.masks = drawing;
-        if drawn? {
-            input.blurred_instead_of_mask();
+        let (any_left, unmasked) = drawn?;
+        if !leave {
+            if unmasked {
+                input.blurred_instead_of_mask();
+            }
+            return Ok(Drew::LIVE);
         }
-        Ok(())
+        let whole_blur =
+            self.settings.background == BackgroundEffect::Blur && input.matte().is_none();
+        let left_undrawn = any_left && !whole_blur;
+        if left_undrawn {
+            input.left_undrawn();
+        }
+        Ok(Drew::Live {
+            left_undrawn,
+            refused: unmasked,
+        })
     }
 
     /// `FaceNotFound(StrongBlur)`: the whole frame strongly blurred; under
@@ -517,17 +577,21 @@ impl FrameCover {
     /// The hold's live draw: masks prepared, then the picture, the blurs
     /// and the masks; a mask that covers no pixel fully is dropped and the
     /// frame drawn again from the picture (at most twice: each pass drops
-    /// one). Returns whether a `Mask` region was drawn as its blur.
+    /// one). With `leave` (and so a drawing) a `Blur` region, and a `Mask`
+    /// region without its mask, is left as the picture is instead of
+    /// blurred. Returns whether any region was left so, and whether a
+    /// `Mask` region is without its mask (blurred, or with `leave` left).
     fn draw_held(
         &mut self,
         drawing: Option<&mut MaskDrawing>,
         source: &Frame<'_>,
         input: &CoverInput<'_>,
         out: &mut FrameMut<'_>,
-    ) -> Result<bool, StageError> {
+        leave: bool,
+    ) -> Result<(bool, bool), StageError> {
         let Some(drawing) = drawing else {
-            self.draw_regions(source, input, out, &Masks::NONE, true)?;
-            return Ok(Masks::NONE.blurs_a_mask_region(input.regions()));
+            self.draw_regions(source, input, out, &Masks::NONE, (true, false))?;
+            return Ok((false, Masks::NONE.blurs_a_mask_region(input.regions())));
         };
         // Derived from the settings at every draw, so a colour given to
         // `new`, to `set_settings`, before or after `with_mask` is the one
@@ -535,30 +599,35 @@ impl FrameCover {
         let colour = mask_colour(self.settings.colour);
         let (mut masks, strip) = drawing.prepare(input, self.size);
         loop {
-            self.draw_regions(source, input, out, &masks, true)?;
+            self.draw_regions(source, input, out, &masks, (true, leave))?;
             if !masks.draw(colour, strip, out)? {
-                return Ok(masks.blurs_a_mask_region(input.regions()));
+                // After the loop: a mask the redraw dropped counts too.
+                let unmasked = masks.blurs_a_mask_region(input.regions());
+                let blurs = input.regions().iter().any(|r| r.draw() == RegionDraw::Blur);
+                return Ok((leave && (unmasked || blurs), unmasked));
             }
         }
     }
 
     /// `source` (the camera picture, or its composite), then every region
     /// that is not drawn as a mask: with the hold's switch (`by_choice`) a
-    /// `Blur` or `Mask` region as its blur, else the style's own cover.
-    /// Region blurs and mosaics sample `source` only (ADR-0028, item 6).
+    /// `Blur` or `Mask` region as its blur, or, with `leave` too, as
+    /// `source` is (nothing drawn); else the style's own cover. Region
+    /// blurs and mosaics sample `source` only (ADR-0028, item 6).
     fn draw_regions(
         &mut self,
         source: &Frame<'_>,
         input: &CoverInput<'_>,
         out: &mut FrameMut<'_>,
         masks: &Masks<'_>,
-        by_choice: bool,
+        (by_choice, leave): (bool, bool),
     ) -> Result<(), StageError> {
         copy_picture(source, out)?;
         for (index, region) in input.regions().iter().enumerate() {
             let span = Span::inside(region.rect(), self.size).ok_or(RETRY)?;
             match (by_choice, region.draw()) {
                 (true, draw) if masks.masks(index, draw) => {}
+                (true, RegionDraw::Blur | RegionDraw::Mask(_)) if leave => {}
                 (true, RegionDraw::Blur | RegionDraw::Mask(_)) => {
                     let rect = region.rect();
                     let longer = usize::try_from(rect.width.max(rect.height)).map_err(|_| RETRY)?;
@@ -575,8 +644,9 @@ impl FrameCover {
         Ok(())
     }
 
-    /// The kept pixels a stand request of this plan may send, if any.
-    fn stood_frame(&self, input: &CoverInput<'_>) -> Option<&[u8]> {
+    /// The kept pixels a stand request of this plan may send, if any, and
+    /// whether that frame had a region left undrawn.
+    fn stood_frame(&self, input: &CoverInput<'_>) -> Option<(&[u8], bool)> {
         if !self.may_stand() || self.drew_live_for_a_stand {
             return None;
         }
@@ -615,12 +685,23 @@ impl FrameCover {
         }
     }
 
-    /// Keeps `out`'s pixels after a draw that succeeded and did not stand.
+    /// Keeps `out`'s pixels after a draw that succeeded and did not stand;
+    /// `left_undrawn` and `refused` are what the live draw did.
     /// With the hold: every live `Covered` or `Holding` frame of a plan
-    /// without a request, which clears the sticky flag. Without it: a
+    /// without a request, which clears the sticky flag, except a frame in
+    /// which a `Mask` region was left without its mask (`refused`): it is
+    /// treated as a frame without a matte is, never kept and no stand
+    /// reaching back past it, so no stand shows a face whose mask was
+    /// refused. A frame with a region left undrawn is kept for the stand
+    /// only, never for the freeze. Without the hold: a
     /// `Covered` frame with every region a face detected in this frame,
     /// whose plan allows the freeze, when the freeze's setting asks for it.
-    fn keep(&mut self, input: &CoverInput<'_>, out: &mut FrameMut<'_>) {
+    fn keep(
+        &mut self,
+        input: &CoverInput<'_>,
+        out: &mut FrameMut<'_>,
+        (left_undrawn, refused): (bool, bool),
+    ) {
         let policy = input.policy();
         let live = matches!(policy, PolicyOutput::Covered | PolicyOutput::Holding);
         let without_matte =
@@ -631,9 +712,15 @@ impl FrameCover {
             self.drew_live_for_a_stand = true;
             return;
         }
+        if live && refused {
+            // The same treatment (ADR-0004's amendment of 2026-12-21).
+            self.drew_live_for_a_stand = true;
+            return;
+        }
         let all_detected = policy == PolicyOutput::Covered
             && input.regions().iter().all(|r| r.landmarks().is_some())
-            && input.may_freeze();
+            && input.may_freeze()
+            && !left_undrawn;
         let hold = self.may_stand();
         let wanted = if hold {
             matches!(policy, PolicyOutput::Covered | PolicyOutput::Holding)
@@ -649,6 +736,7 @@ impl FrameCover {
             generation: frame.generation(),
             time: frame.time(),
             all_detected,
+            undrawn: left_undrawn,
         };
         kept.write(out, self.row_bytes, from);
         if hold && kept.from.is_some() {
@@ -768,13 +856,17 @@ impl Cover for FrameCover {
         self.slots.end();
         // A render error is a Neutral cause the policy never sees: no
         // request stands on a frame kept before it.
-        let stood = drawn.inspect_err(|_| self.drew_live_for_a_stand = true)?;
+        let drew = drawn.inspect_err(|_| self.drew_live_for_a_stand = true)?;
         self.zero_non_pixel_bytes(&mut out);
-        if !stood {
+        if let Drew::Live {
+            left_undrawn,
+            refused,
+        } = drew
+        {
             if self.may_stand() && input.stand().is_some() {
                 self.drew_live_for_a_stand = true;
             }
-            self.keep(input, &mut out);
+            self.keep(input, &mut out, (left_undrawn, refused));
         }
         Ok(())
     }

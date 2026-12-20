@@ -89,7 +89,15 @@ impl<'a> OutputFrame<'a> {
     /// this capture's. `policy()` is then `Covered` or `Holding`; never true
     /// for a neutral frame.
     pub fn stood(&self) -> bool {
-        self.note == Note::Stood
+        matches!(self.note, Note::Stood { .. })
+    }
+
+    /// True when the frame stood ([`OutputFrame::stood`]) on a kept frame
+    /// that was drawn with a region left undrawn, so a face may show in it
+    /// without its mask ([`CoverInput::stood_with_undrawn`](crate::CoverInput::stood_with_undrawn)).
+    /// Implies `stood()`; never true for a neutral frame.
+    pub fn stood_with_undrawn(&self) -> bool {
+        self.note == Note::Stood { undrawn: true }
     }
 
     /// True when the cover drew at least one `Mask` region as its blur
@@ -98,6 +106,15 @@ impl<'a> OutputFrame<'a> {
     /// never true for a neutral frame or a frame that stood.
     pub fn blurred_instead_of_mask(&self) -> bool {
         self.note == Note::BlurredInsteadOfMask
+    }
+
+    /// True when the cover left at least one region of this live frame as
+    /// the frame is, so a face may show in it without its mask
+    /// ([`CoverInput::left_undrawn`](crate::CoverInput::left_undrawn)), for
+    /// the window's note. `policy()` is then `Covered` or `Holding`; never
+    /// true for a neutral frame or a frame that stood.
+    pub fn left_undrawn(&self) -> bool {
+        self.note == Note::LeftUndrawn
     }
 
     /// Consumes the frame and returns the proof that it may be sent from the
@@ -109,12 +126,16 @@ impl<'a> OutputFrame<'a> {
             return Err(WrongSlot);
         }
         let stood = self.stood();
+        let stood_with_undrawn = self.stood_with_undrawn();
+        let left_undrawn = self.left_undrawn();
         Ok(Published {
             bytes: self.frame.into_bytes(),
             slot,
             policy: self.policy,
             fallback: self.fallback,
             stood,
+            stood_with_undrawn,
+            left_undrawn,
         })
     }
 }
@@ -127,7 +148,9 @@ impl fmt::Debug for OutputFrame<'_> {
             .field("policy", &self.policy)
             .field("fallback", &self.fallback)
             .field("stood", &self.stood())
+            .field("stood_with_undrawn", &self.stood_with_undrawn())
             .field("blurred_instead_of_mask", &self.blurred_instead_of_mask())
+            .field("left_undrawn", &self.left_undrawn())
             .finish()
     }
 }
@@ -158,6 +181,8 @@ pub struct Published<'a> {
     policy: PolicyOutput,
     fallback: Option<Fallback>,
     stood: bool,
+    stood_with_undrawn: bool,
+    left_undrawn: bool,
 }
 
 impl<'a> Published<'a> {
@@ -187,6 +212,18 @@ impl<'a> Published<'a> {
     pub fn stood(&self) -> bool {
         self.stood
     }
+
+    /// Whether the kept frame sent again had a region left undrawn, as
+    /// [`OutputFrame::stood_with_undrawn`].
+    pub fn stood_with_undrawn(&self) -> bool {
+        self.stood_with_undrawn
+    }
+
+    /// Whether a region of this live frame was left undrawn, as
+    /// [`OutputFrame::left_undrawn`].
+    pub fn left_undrawn(&self) -> bool {
+        self.left_undrawn
+    }
 }
 
 /// Prints the length, never the bytes, and not the slot's addresses.
@@ -197,6 +234,8 @@ impl fmt::Debug for Published<'_> {
             .field("policy", &self.policy)
             .field("fallback", &self.fallback)
             .field("stood", &self.stood)
+            .field("stood_with_undrawn", &self.stood_with_undrawn)
+            .field("left_undrawn", &self.left_undrawn)
             .finish()
     }
 }

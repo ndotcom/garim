@@ -131,8 +131,10 @@ fn picture_alone(render: RenderSettings, had: bool) -> bool {
 /// Whether `frame` shows at least one face masked: it covers and did not
 /// stand, it is not the picture alone, the cover was built with the hold's
 /// switch on (`render`, as in [`mask_hint`]), the plan draws a region
-/// `Mask`, and the cover did not say it drew a `Mask` region as its blur.
-/// With two faces of which one was blurred in its mask's place this says
+/// `Mask`, and the cover did not say it drew a `Mask` region as its blur or
+/// left a region undrawn.
+/// With two faces of which one was blurred in its mask's place, or left
+/// without its mask, this says
 /// no mask, which can only delay the "a mask started" line, never repeat
 /// it.
 fn mask_drawn(frame: &OutputFrame<'_>, pair: &Pair, render: RenderSettings, had: bool) -> bool {
@@ -149,6 +151,7 @@ fn mask_drawn(frame: &OutputFrame<'_>, pair: &Pair, render: RenderSettings, had:
             .iter()
             .any(|region| matches!(region.draw(), RegionDraw::Mask(_)))
         && !frame.blurred_instead_of_mask()
+        && !frame.left_undrawn()
 }
 
 /// The window's hint for `frame` (`PreviewImage::mask_hint`). A face region
@@ -164,8 +167,14 @@ fn mask_drawn(frame: &OutputFrame<'_>, pair: &Pair, render: RenderSettings, had:
 /// closed for it, else [`MaskHint::Blurred`]; any other frame is
 /// [`MaskHint::NoBlur`]. The cover's report is read only under the switch,
 /// so with the hold off the hint can never say a blur was drawn. A frame
-/// drawn as the picture alone ([`picture_alone`]) drew no region.
+/// drawn as the picture alone ([`picture_alone`]) drew no region. Before
+/// all that, a frame whose cover left a region undrawn, or that stood on a
+/// kept frame with one, is [`MaskHint::Unmasked`], read from the cover's
+/// report alone (ADR-0004's amendment of 2026-12-21).
 fn mask_hint(frame: &OutputFrame<'_>, pair: &Pair, render: RenderSettings, had: bool) -> MaskHint {
+    if frame.left_undrawn() || frame.stood_with_undrawn() {
+        return MaskHint::Unmasked;
+    }
     let drew_blur = matches!(
         frame.policy(),
         PolicyOutput::Covered | PolicyOutput::Holding
@@ -2185,6 +2194,118 @@ mod tests {
         assert_eq!(after.timing.resent, before.timing.resent + 1, "premise");
         assert_eq!(after.sent, before.sent + 1, "premise: counted");
         assert!(after.published_mask_blurred, "the resend changed the flag");
+    }
+
+    // A face left without its mask (ADR-0004's amendment of 2026-12-21):
+    // the cover's reports `left_undrawn` and `stood_with_undrawn`, under a
+    // plan the hold made with the landmark model's answers.
+
+    /// As [`pair_of`], the plan marked as made with the landmark model's
+    /// answers, as the hold's plans are while the model is available.
+    fn marked_pair_of(frames: &mut Frames, draw: RegionDraw, stand: bool) -> Pair {
+        use garim_core::test_support::{fake_plan_from_model, fake_plan_from_model_standing};
+        let pair = pair_of(frames, draw, stand);
+        let stamp = pair.plan.stamp().unwrap();
+        let regions = pair.plan.regions();
+        let plan = if stand {
+            fake_plan_from_model_standing(stamp, PolicyOutput::Covered, regions, at(0))
+        } else {
+            fake_plan_from_model(stamp, PolicyOutput::Covered, regions)
+        };
+        Pair { plan, ..pair }
+    }
+
+    /// Stands at the plan's stand request on a frame with a face left
+    /// undrawn; otherwise says it left a region undrawn, drawing nothing.
+    struct LeavesUndrawn;
+
+    impl Cover for LeavesUndrawn {
+        fn cover(&mut self, input: &CoverInput<'_>, _: FrameMut<'_>) -> Result<(), StageError> {
+            if input.stand().is_some() {
+                input.stood_with_undrawn();
+            } else {
+                input.left_undrawn();
+            }
+            Ok(())
+        }
+    }
+
+    /// `Unmasked` for a live frame with a region left undrawn and for a
+    /// frame that stood on such a kept frame, under the cover's switch;
+    /// `Blurred` still for a mask the cover blurred, and nothing for a
+    /// fully masked frame.
+    #[test]
+    fn the_hint_says_unmasked_for_a_live_and_a_stood_frame_and_not_for_a_blurred_one() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        *lock(&context.shared.settings) = with_cover(CoverStyle::Mask, true);
+        let (tap, mut reader) = wanted(size);
+        let mut output = started(&context, || LeavesUndrawn, Some(tap));
+        let mut frames = Frames::new(size);
+        for draw in [RegionDraw::Blur, mask_region()] {
+            output.send_pair(&context, &marked_pair_of(&mut frames, draw, false));
+            let live = facts(&mut reader);
+            assert_eq!(live, Some((false, MaskHint::Unmasked)), "{draw:?}");
+        }
+        output.send_pair(&context, &marked_pair_of(&mut frames, mask_region(), true));
+        let stood = facts(&mut reader);
+        assert_eq!(stood, Some((true, MaskHint::Unmasked)), "a stood frame");
+        let (tap, mut reader) = wanted(size);
+        let mut blurring = started(&context, || StandsOrBlursMasks, Some(tap));
+        blurring.send_pair(&context, &marked_pair_of(&mut frames, mask_region(), false));
+        let blurred = facts(&mut reader);
+        assert_eq!(blurred, Some((false, MaskHint::Blurred)), "a blurred mask");
+    }
+
+    #[test]
+    fn a_fully_masked_frame_hint_is_not_unmasked() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        *lock(&context.shared.settings) = with_cover(CoverStyle::Mask, true);
+        let (tap, mut reader) = wanted(size);
+        let mut output = started(&context, || StandWhenAsked, Some(tap));
+        let mut frames = Frames::new(size);
+        output.send_pair(&context, &marked_pair_of(&mut frames, mask_region(), false));
+        assert_eq!(facts(&mut reader), Some((false, NO_BLUR)));
+    }
+
+    /// 흐림 with no matte: the cover draws the whole strong blur and
+    /// reports nothing (`garim-render`'s
+    /// `under_blur_with_no_matte_an_undrawn_region_is_not_reported_bare`);
+    /// the hint reads the plan's `Blur` region as today: blurred, which is
+    /// true of every face in that frame.
+    #[test]
+    fn under_blur_with_no_matte_the_hint_says_blurred_not_unmasked() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        let current = with_cover(CoverStyle::Mask, true);
+        let render = RenderSettings {
+            background: BackgroundEffect::Blur,
+            ..current.render
+        };
+        *lock(&context.shared.settings) = Settings { render, ..current };
+        let (tap, mut reader) = wanted(size);
+        let mut output = started(&context, || StandWhenAsked, Some(tap));
+        let mut frames = Frames::new(size);
+        let pair = marked_pair_of(&mut frames, RegionDraw::Blur, false);
+        output.send_pair(&context, &pair);
+        assert_eq!(facts(&mut reader), Some((false, MaskHint::Blurred)));
+    }
+
+    /// A frame with a face left without its mask is not a masked frame for
+    /// the "a mask started" line.
+    #[test]
+    fn a_mask_start_is_not_logged_for_a_frame_left_undrawn() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        let mut output = started(&context, || LeavesUndrawn, None);
+        let mut frames = Frames::new(size);
+        let text = crate::test_log::captured(|| {
+            for _ in 0..3 {
+                output.send_pair(&context, &marked_pair_of(&mut frames, mask_region(), false));
+            }
+        });
+        assert_eq!(text.matches("a mask started").count(), 0, "{text}");
     }
 
     const TIMEOUT: StageError = StageError::capture(CaptureErrorKind::Timeout);
