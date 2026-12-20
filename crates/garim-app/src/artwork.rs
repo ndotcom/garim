@@ -659,8 +659,8 @@ pub fn load() -> Result<BundledArtwork, StageError> {
 /// and emoji allocates about 7 MB and took 5 to 6 ms in a release build on
 /// an Apple M-series laptop (2026-12-01); an unoptimised build took about
 /// 0.4 s. A default background (1280x720) adds 3.7 MB, held for the
-/// process. The whole call, covers included, took 8.5 to 9.3 ms with a
-/// default in a release build on an Apple M1 (2026-12-20, one run each
+/// process. The whole call, covers included, took 8.5 to 17.7 ms with a
+/// default in a release build on an Apple M1 (2026-12-20, two runs each
 /// for `warm-living` and `underwater-window`).
 ///
 /// Fails with stage `Render`, `Fatal`, when a mask or emoji picture does
@@ -705,8 +705,9 @@ pub type Decoded = (CoverPicture, Option<(FrameSize, FittedPicture)>);
 /// Decodes `picture` and, when `size` is given (the size the last loop
 /// started at, [`Backgrounds::size`]), fits it to that size, ready for
 /// [`Backgrounds::install`]. Run off the window's and the loop's threads: a
-/// whole [`load_with`], a default's decode with the covers', took 8.5 to
-/// 9.3 ms in a release build on an Apple M1.
+/// default's decode alone took 3.9 to 4.8 ms in a release build on an
+/// Apple M1 (2026-12-20, one run each for `warm-living` and
+/// `underwater-window`).
 /// Fails as [`PickFailed`] says; a failed decode has logged one warning
 /// naming the picture.
 pub fn decode_for_pick(
@@ -1039,13 +1040,33 @@ mod tests {
         }
     }
 
+    /// The cover draws these pixels over the camera frame, so each must be
+    /// opaque; the equality tests compare the decoder with itself and
+    /// would not see a change of the alpha it writes.
+    #[test]
+    fn every_default_background_decodes_opaque() {
+        for picture in BackgroundPicture::ALL {
+            let name = picture.name();
+            let (_, _, pixels) = bgra_pixels(name, encoded(picture)).unwrap();
+            let opaque = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 0xFF);
+            assert!(opaque, "{name}");
+        }
+    }
+
     /// What in `bytes` is not the form the record names (ADR-0031): SOI,
-    /// one APP0 that is JFIF, DQT, one SOF0 (baseline), DHT and one SOS
-    /// before the scan, and after it nothing but the end marker as the
-    /// file's last two bytes. The scan has no length, so it is searched for
-    /// the first marker that is neither a stuffed `FF 00` nor a restart
-    /// (`D0` to `D7`). So a copied metadata segment (EXIF, C2PA, IPTC,
-    /// Adobe), a progressive encode and bytes after the end are refused.
+    /// one APP0 that is a bare JFIF header, DQT, one SOF0 (baseline), DHT
+    /// and one SOS before the scan, and after it nothing but the end marker
+    /// as the file's last two bytes. The APP0 is the header's 16 bytes and
+    /// nothing in it: a longer one carries an embedded thumbnail, a second
+    /// picture the record does not name. The scan has no length, so it is
+    /// searched for the first marker that is neither a stuffed `FF 00` nor
+    /// a restart (`D0` to `D7`). So a copied metadata segment (EXIF, C2PA,
+    /// IPTC, Adobe), a thumbnail, a progressive encode and bytes after the
+    /// end are refused.
     fn jpeg_fault(bytes: &[u8]) -> Option<&'static str> {
         if !bytes.starts_with(&[0xFF, 0xD8]) {
             return Some("no start of image");
@@ -1066,7 +1087,7 @@ mod tests {
                 return Some("a segment runs past the end");
             };
             match marker {
-                0xE0 if app0 == 0 && body.starts_with(b"JFIF\0") => app0 += 1,
+                0xE0 if app0 == 0 && length == 16 && body.starts_with(b"JFIF\0") => app0 += 1,
                 0xDB => dqt += 1,
                 0xC0 if sof0 == 0 => sof0 += 1,
                 0xC4 => dht += 1,
@@ -1120,6 +1141,20 @@ mod tests {
         }
         progressive[at + 1] = 0xC2;
         assert!(jpeg_fault(&progressive).is_some());
+        // A JFIF header lengthened to carry a 1x1 thumbnail: its size bytes
+        // say 1 by 1, three RGB bytes follow, and the length counts them,
+        // so the walk still reaches the scan.
+        assert_eq!(&base[2..6], &[0xFF, 0xE0, 0x00, 0x10], "premise");
+        let thumbnail = [
+            &base[..4],
+            &[0x00, 0x13],
+            &base[6..18],
+            &[0x01, 0x01],
+            &[0x10, 0x20, 0x30],
+            &base[20..],
+        ]
+        .concat();
+        assert!(jpeg_fault(&thumbnail).is_some());
     }
 
     #[test]
@@ -1192,7 +1227,12 @@ mod tests {
             let took = start.elapsed();
             assert!(artwork.has_background());
             let decoded = artwork.backgrounds.current_entry_text();
-            println!("{}: {took:?}; {decoded}", picture.name());
+            println!("{}: load_with {took:?}; {decoded}", picture.name());
+            let start = std::time::Instant::now();
+            let pixels = bgra_pixels(picture.name(), encoded(picture));
+            let took = start.elapsed();
+            assert!(pixels.is_some());
+            println!("{}: bgra_pixels alone {took:?}", picture.name());
         }
     }
 

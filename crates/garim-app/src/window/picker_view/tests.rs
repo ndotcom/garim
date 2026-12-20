@@ -374,7 +374,17 @@ fn says_how_it_was_made(text: &str) -> Option<String> {
         "handmade",
     ];
     const WORDS: [&str; 3] = ["hand", "paper", "papers"];
-    const KOREAN: [&str; 6] = ["사진", "그림", "일러스트", "유화", "수채화", "종이"];
+    const KOREAN: [&str; 9] = [
+        "사진",
+        "그림",
+        "일러스트",
+        "유화",
+        "수채화",
+        "종이",
+        "포토",
+        "드로잉",
+        "촬영",
+    ];
     let refused = text
         .split(|c: char| !c.is_ascii_alphabetic())
         .map(str::to_ascii_lowercase)
@@ -399,6 +409,7 @@ fn no_default_backgrounds_stem_name_or_licence_line_says_how_it_was_made() {
     assert_eq!(says_how_it_was_made("x-paper-y"), Some("paper".to_owned()));
     assert_eq!(says_how_it_was_made("handle"), None);
     assert_eq!(says_how_it_was_made("거실 사진"), Some("사진".to_owned()));
+    assert_eq!(says_how_it_was_made("포토 거실"), Some("포토".to_owned()));
     let mut shipped: Vec<String> = BackgroundPicture::ALL
         .iter()
         .map(|picture| picture.name().to_owned())

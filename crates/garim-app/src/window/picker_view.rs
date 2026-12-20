@@ -4,10 +4,10 @@
 //!
 //! Invariants:
 //! - A thumbnail is made on the window's thread, at most one per pass, and
-//!   never on a loop's thread: a decode of the covers and one default took
-//!   8.5 to 9.3 ms in a release build on an Apple M1, so the first open of
-//!   the picker spreads the pictures over as many passes, with a
-//!   placeholder in each tile until its picture is ready.
+//!   never on a loop's thread: one default's decode took 3.9 to 4.8 ms in
+//!   a release build on an Apple M1, so the first open of the picker
+//!   spreads the pictures over as many passes, with a placeholder in each
+//!   tile until its picture is ready.
 //! - A picture that does not decode is tried once: its tile keeps the
 //!   placeholder, and the decoder's one warning names it.
 //! - The thumbnails are 182 × 102 RGBA each: about 74 kB a picture.
