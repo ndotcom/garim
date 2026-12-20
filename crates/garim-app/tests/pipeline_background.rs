@@ -2138,3 +2138,157 @@ fn the_model_returns_nothing_during_a_preparation_follows_the_cover_policy() {
     assert_eq!(harness.choice.kind(), SegmenterKind::Multiclass);
     harness.preparation.release();
 }
+
+// --- An older matte, inside `Matte::usable_for`'s rule ---
+
+/// The capture time of frame 2 + `d` in [`older_matte_loop`], frame 2's
+/// run being the last that answered: 33 ms a frame to the fifth after it,
+/// the sixth at 200 ms and the seventh at 231 ms after it, then 33 ms a
+/// frame again.
+fn older_stamp(d: u32) -> u64 {
+    const T: u64 = 200;
+    let after = match d {
+        0..=5 => 33 * u64::from(d),
+        6 => 200,
+        _ => 231 + 33 * u64::from(d - 7),
+    };
+    T + after
+}
+
+/// Under the picture and 이모지, a loop whose segmenter answers only for
+/// frame 2 (1.0 everywhere: the person is the whole frame) and does
+/// `later` from frame 3 on. Frames 1 and 2 are sent; frame 3's detection
+/// waits until the matte thread entered frame 3's run, so frame 2's matte
+/// is stored when frame 3 is composed.
+fn older_matte_loop(later: SegmentStep) -> Harness {
+    let mut harness = Setup {
+        segment: script(move |n| match n {
+            2 => SegmentStep::Probabilities(1.0),
+            _ => later,
+        }),
+        detect: script(|_| Step::Hold([Some(face_a()), None])),
+        ..setup(BackgroundEffect::Picture)
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    older_frame(&mut harness, 1, 100);
+    // The build takes the waiting input unrun: frame 2 after it.
+    harness.segmenter.wait_built(1);
+    harness.deliver(2, older_stamp(0));
+    harness.segmenter.wait_frame(2);
+    harness.detector.release();
+    harness.next_composed();
+    harness.deliver(3, older_stamp(1));
+    harness.segmenter.wait_frame(3);
+    harness.detector.release();
+    let sent = harness.next_composed();
+    assert!(composed_with_a_matte(&harness, 3, &sent), "frame 3");
+    harness
+}
+
+/// Delivers frame `n` at `millis`, lets its detection go and returns the
+/// frame composed for it.
+fn older_frame(harness: &mut Harness, n: u32, millis: u64) -> Sent {
+    harness.deliver(n, millis);
+    harness.detector.release();
+    harness.next_composed()
+}
+
+/// Frame `n` was composed with a matte of the person over the whole frame:
+/// not neutral, not the picture alone, face A covered, no bare pixel in
+/// it, and the status says a matte was available.
+fn composed_with_a_matte(harness: &Harness, n: u32, sent: &Sent) -> bool {
+    !is_neutral(sent)
+        && !picture_alone(sent, PICTURE_PIXEL)
+        && face_covered(sent)
+        && bare_pixels(sent, n, face_a()) == 0
+        && status_of_last_sent(harness).matte_available
+}
+
+/// Frame `n` was drawn as having no matte under the picture: the picture
+/// alone, no bare pixel, and the status says no matte was available.
+fn the_picture_alone(harness: &Harness, n: u32, sent: &Sent) -> bool {
+    no_matte_output(sent, n, BackgroundEffect::Picture)
+        && bare_pixels(sent, n, face_a()) == 0
+        && !status_of_last_sent(harness).matte_available
+}
+
+/// A run held while five frames come, 33 ms apart: each is composed with
+/// the matte of the frame before the held one, not drawn as having none.
+#[test]
+fn a_matte_inside_the_rule_keeps_the_person_through_a_slow_run() {
+    let mut harness = older_matte_loop(SegmentStep::Hold);
+    harness.segmenter.wait_held(1);
+    for d in 2..=5 {
+        let n = 2 + d;
+        let sent = older_frame(&mut harness, n, older_stamp(d));
+        assert!(composed_with_a_matte(&harness, n, &sent), "{n}");
+    }
+    harness.finish();
+}
+
+/// Past the rule, the sixth frame at 200 ms and the seventh at 231 ms
+/// after the last matte, the picture alone is sent, with no bare pixel.
+#[test]
+fn past_the_rule_the_picture_alone_is_sent() {
+    let mut harness = older_matte_loop(SegmentStep::Hold);
+    harness.segmenter.wait_held(1);
+    for d in 2..=7 {
+        let n = 2 + d;
+        let sent = older_frame(&mut harness, n, older_stamp(d));
+        if d >= 6 {
+            assert!(the_picture_alone(&harness, n, &sent), "{n}");
+        }
+    }
+    harness.finish();
+}
+
+/// The mandatory "model returns nothing" case for an older matte: a model
+/// that answers once and then holds its run. The frames after are covered
+/// with that matte inside the rule and are the picture alone past it, never
+/// neutral and never with a bare pixel, for half a second.
+#[test]
+fn a_model_that_answers_once_and_then_holds_leaves_the_picture_alone_past_the_rule() {
+    let mut harness = older_matte_loop(SegmentStep::Hold);
+    harness.segmenter.wait_held(1);
+    for d in 2..=15 {
+        let n = 2 + d;
+        let sent = older_frame(&mut harness, n, older_stamp(d));
+        if d <= 5 {
+            assert!(composed_with_a_matte(&harness, n, &sent), "{n}");
+        } else {
+            assert!(the_picture_alone(&harness, n, &sent), "{n}");
+        }
+    }
+    harness.finish();
+}
+
+/// Runs that fail (`Retry`) after frame 2's answered: frames 3 to 7 (at
+/// most 165 ms after frame 2) are composed with frame 2's matte; frame 8,
+/// 200 ms after it, is the picture alone. None is neutral, none bare.
+///
+/// Why this does not depend on when the matte thread's failures are read:
+/// the third counted failure closes the stage by the rule, and that close
+/// discards the waiting input and has the matte thread drop its segmenter
+/// (`in_section` in `src/pipeline/inference.rs`), but it does not clear the
+/// store. The store is cleared only at a new capture generation, at the
+/// multiclass model's fall-back (no preparation here), at the switch-off
+/// and at the stop, none of which happens here; and only a run that
+/// answers puts a matte in it, which no run from frame 3 on does. So
+/// frame 2's matte is in the store for every frame here, close or no
+/// close, and the output takes it exactly as far as `Matte::usable_for`
+/// allows.
+#[test]
+fn a_failed_run_leaves_the_last_matte_only_within_the_rule() {
+    let mut harness = older_matte_loop(SegmentStep::Fail(SEGMENT_RETRY));
+    for d in 2..=6 {
+        let n = 2 + d;
+        let sent = older_frame(&mut harness, n, older_stamp(d));
+        if d <= 5 {
+            assert!(composed_with_a_matte(&harness, n, &sent), "{n}");
+        } else {
+            assert!(the_picture_alone(&harness, n, &sent), "{n}");
+        }
+    }
+    harness.finish();
+}

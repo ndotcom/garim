@@ -174,8 +174,10 @@ that weakens one needs an ADR and explicit user approval.
   person detector exists).
 - Background effect (ADR-0028): With 배경 흐림 or 이미지 the camera
   picture is composited, before any cover is drawn, under a person matte
-  run on that frame or on one at most `MATTE_AGE_BOUND` frames earlier of
-  the same capture generation; each matte is made from the run on
+  run on that frame or on the one before it, or on an earlier one less
+  than 200 ms of capture time and at most six frames older, of the same
+  capture generation (ADR-0028's amendment of 2026-12-20; maintainer,
+  that day: "응 해보자"); each matte is made from the run on
   the one frame it was run on, and no other frame's run or matte weighs
   in it. (Entered by the coordinator on 2026-12-17 on the maintainer's
   word of 2026-12-17, "누적을 없앰"; wording to be reviewed by them.) The
@@ -185,8 +187,9 @@ that weakens one needs an ADR and explicit user approval.
   blur the camera picture is strongly blurred first and then composited
   under the matte over the chosen background (maintainer, 2026-12-11:
   "전부 응"). With no such matte (after a start, a switch-on of the
-  effect or a new capture generation, a frame whose only matte is older,
-  or a fault of the background model) 흐림 blurs the whole
+  effect or a new capture generation, a frame whose only matte is older
+  than that rule allows, or a fault of the background model) 흐림 blurs
+  the whole
   frame, with the covers over it, and 이미지 sends the picture alone, with
   no camera pixel and no cover; the whole-frame covers, the freeze and
   the neutral frame are unchanged (maintainer, 2026-12-10: "배경분리를

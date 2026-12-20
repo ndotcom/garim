@@ -138,7 +138,8 @@ pub fn run_cover(
 }
 
 /// As [`run_cover`], offering `matte` with the frame; the cover sees it
-/// through [`CoverInput::matte`], so only within its bound.
+/// through [`CoverInput::matte`], so only within [`Matte::usable_for`]'s
+/// rule.
 pub fn run_cover_with_matte(
     cover: &mut dyn Cover,
     input: Frame<'_>,

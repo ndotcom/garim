@@ -33,12 +33,13 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use garim_core::{FrameStamp, Matte, Recovery, StageError};
 use garim_vision::{SEGMENT_MAX_INPUT_LEN, SEGMENT_MAX_LEN, SEGMENT_WIDTH, SegmenterKind};
 
 use super::switch::PreparedSlot;
-use super::{Halt, Segment};
+use super::{Clock, Halt, Segment};
 use crate::platform::{self, LoopThread};
 
 /// Drops a segmenter the matte thread no longer runs: a multiclass one
@@ -618,7 +619,7 @@ impl MatteStore {
 
     /// `Some(i)`: `out[i]`, of the same size, holds the newest kept matte of
     /// either size usable for `frame` (`Matte::usable_for`: same
-    /// generation, at most `MATTE_AGE_BOUND` frames older, never a later
+    /// generation, within that function's rule of age, never a later
     /// frame's). `None` when none is, or the lock is poisoned. Every `out`
     /// other than the one written is cleared, and only if stamped (an
     /// unstamped copy is all zero by construction, so clearing it is a
@@ -753,18 +754,64 @@ pub(super) struct MatteLink {
     pub(super) store: MatteStore,
     pub(super) halt: Arc<Mutex<Halt>>,
     pub(super) halt_changed: Arc<Condvar>,
+    /// How long the matte thread's runs took, for the "loop stopped" line.
+    pub(super) runs: RunTimes,
 }
 
 impl MatteLink {
-    /// The mailbox and the store, beside the loop's halt flags. `None` only
-    /// when a matte of the model's size cannot be made.
+    /// The mailbox, the store and no run times yet, beside the loop's halt
+    /// flags. `None` only when a matte of the model's size cannot be made.
     pub(super) fn new(halt: Arc<Mutex<Halt>>, halt_changed: Arc<Condvar>) -> Option<MatteLink> {
         Some(MatteLink {
             mailbox: Mailbox::new(),
             store: MatteStore::new()?,
             halt,
             halt_changed,
+            runs: RunTimes::default(),
         })
+    }
+}
+
+/// The upper ends (exclusive) of [`RunTimes`]' cells but the last.
+const RUN_BOUNDS: [Duration; 5] = [
+    Duration::from_millis(20),
+    Duration::from_millis(33),
+    Duration::from_millis(50),
+    Duration::from_millis(66),
+    Duration::from_millis(90),
+];
+
+/// How long the matte thread's runs took, by the segmenter's kind (in
+/// [`KINDS`]' order) and by time: under 20, 33, 50, 66 and 90 ms, and 90 ms
+/// or more. Every run that returned is noted once, a failed one included;
+/// a run that panicked, a build, a step that was not ready and a run whose
+/// clock read earlier after it than before it are not. Made with the
+/// loop's [`MatteLink`] and read once, when the loop's output thread ends:
+/// a run that returns after that is not in the loop's record. Relaxed
+/// counters: counts, not an order between threads.
+#[derive(Default)]
+pub(super) struct RunTimes {
+    counts: [[AtomicU64; 6]; 2],
+}
+
+impl RunTimes {
+    /// Counts one run of `kind` that took `run`.
+    pub(super) fn note(&self, kind: SegmenterKind, run: Duration) {
+        let cell = RUN_BOUNDS
+            .iter()
+            .position(|&bound| run < bound)
+            .unwrap_or(RUN_BOUNDS.len());
+        let row = self.counts.get(kind_index(kind));
+        if let Some(count) = row.and_then(|row| row.get(cell)) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The counts so far, by kind, then by cell.
+    pub(super) fn snapshot(&self) -> [[u64; 6]; 2] {
+        self.counts
+            .each_ref()
+            .map(|kind| kind.each_ref().map(|count| count.load(Ordering::Relaxed)))
     }
 }
 
@@ -835,7 +882,8 @@ impl<S> Drop for MatteDone<'_, S> {
 /// Starts the matte thread, `garim-matte`, on `link` alone. It builds its
 /// landscape segmenter with `make` only when it is handed a landscape input
 /// while it holds none, takes a multiclass one from `slot` at a multiclass
-/// input, and runs until the mailbox says stop.
+/// input, and runs until the mailbox says stop. `clock` is the loop's
+/// capture clock, read around each run for the link's [`RunTimes`].
 ///
 /// # Errors
 ///
@@ -845,6 +893,7 @@ pub(super) fn spawn_matte<S: Segment + Send + 'static>(
     make: impl FnMut() -> Result<S, StageError> + Send + 'static,
     buffers: MatteBuffers,
     slot: Option<Arc<PreparedSlot<S>>>,
+    clock: Clock,
 ) -> Result<JoinHandle<()>, StageError> {
     super::spawn("garim-matte", move || {
         let slot = slot.as_deref();
@@ -853,7 +902,7 @@ pub(super) fn spawn_matte<S: Segment + Send + 'static>(
         // for the output thread to compose the same frame with.
         let raised = platform::raise_loop_thread(LoopThread::Inference);
         tracing::debug!(?raised, "matte thread raised");
-        drop(run(&link, make, buffers, slot));
+        drop(run(&link, make, buffers, slot, &clock));
     })
 }
 
@@ -864,6 +913,7 @@ fn run<S: Segment>(
     mut make: impl FnMut() -> Result<S, StageError>,
     mut buffers: MatteBuffers,
     slot: Option<&PreparedSlot<S>>,
+    clock: &Clock,
 ) -> MatteBuffers {
     let mut segmenter: Option<S> = None;
     loop {
@@ -892,6 +942,8 @@ fn run<S: Segment>(
                     segmenter: &mut segmenter,
                     buffers: &mut buffers,
                     slot,
+                    clock,
+                    runs: &link.runs,
                 };
                 let outcome = taken.step(&link.store, &mut make, (stamp, kind), store_count);
                 buffers.own.fill(0.0);
@@ -913,6 +965,10 @@ struct Taken<'a, S> {
     buffers: &'a mut MatteBuffers,
     /// The loop's slot, where a prepared multiclass segmenter waits.
     slot: Option<&'a PreparedSlot<S>>,
+    /// The loop's capture clock, read before and after each run.
+    clock: &'a Clock,
+    /// Where each run's time is noted.
+    runs: &'a RunTimes,
 }
 
 impl<S: Segment> Taken<'_, S> {
@@ -950,7 +1006,14 @@ impl<S: Segment> Taken<'_, S> {
             },
             Some(segmenter) => {
                 let buffers = &mut *self.buffers;
-                match segmenter.segment(&buffers.own, &mut buffers.probabilities) {
+                let before = (self.clock)();
+                let ran = segmenter.segment(&buffers.own, &mut buffers.probabilities);
+                // A run that returned, failed or not; a clock that went back
+                // gives no time, and nothing is noted.
+                if let Some(took) = (self.clock)().checked_duration_since(before) {
+                    self.runs.note(segmenter.kind(), took);
+                }
+                match ran {
                     Ok(()) => {
                         matte_and_store(buffers, store, stamp, segmenter.kind(), store_count);
                         Outcome::Ran
@@ -1589,12 +1652,40 @@ mod tests {
         }
     }
 
+    /// The stamp of frame `sequence` of generation 1 captured at `millis`.
+    fn stamp_ms(sequence: u64, millis: u64) -> FrameStamp {
+        stamp_at(1, sequence, millis * 1_000_000)
+    }
+
+    /// A stored matte of frame 5 at 1000 ms: the frame before at any time;
+    /// an older one under 200 ms and six frames; not at 200 ms, nor seven
+    /// frames back however near in time.
     #[test]
-    fn a_matte_older_than_the_bound_is_absent() {
+    fn a_matte_past_the_rule_is_absent() {
         let store = MatteStore::new().unwrap();
-        assert!(store.put(&matte_of(1, 5, 9), store.count()));
-        assert_eq!(given_for(&store, stamp(1, 6)), Some((5, 9)));
-        assert_eq!(given_for(&store, stamp(1, 7)), None);
+        let mut matte = matte_of(1, 5, 9);
+        matte.commit(stamp_ms(5, 1000));
+        assert!(store.put(&matte, store.count()));
+        assert_eq!(given_for(&store, stamp_ms(6, 1600)), Some((5, 9)));
+        assert_eq!(given_for(&store, stamp_ms(7, 1066)), Some((5, 9)));
+        assert_eq!(given_for(&store, stamp_ms(7, 1200)), None);
+        assert_eq!(given_for(&store, stamp_ms(12, 1007)), None);
+    }
+
+    /// Of mattes 4 and 5 (1000 and 1033 ms), the newest the rule allows:
+    /// 5 for frame 7 and for frame 10 at 165 ms after it; none for frame
+    /// 11 at 200 ms after 5 (and seven frames after 4).
+    #[test]
+    fn the_store_gives_the_newest_matte_the_rule_allows() {
+        let store = MatteStore::new().unwrap();
+        for (sequence, millis, value) in [(4, 1000, 44), (5, 1033, 45)] {
+            let mut matte = matte_of(1, sequence, value);
+            matte.commit(stamp_ms(sequence, millis));
+            assert!(store.put(&matte, store.count()));
+        }
+        assert_eq!(given_for(&store, stamp_ms(7, 1099)), Some((5, 45)));
+        assert_eq!(given_for(&store, stamp_ms(10, 1198)), Some((5, 45)));
+        assert_eq!(given_for(&store, stamp_ms(11, 1233)), None);
     }
 
     #[test]
@@ -1956,7 +2047,8 @@ mod tests {
             };
             let slot = slot.as_deref();
             let _done = MatteDone(&link, slot);
-            run(&link, make, MatteBuffers::new().unwrap(), slot)
+            let clock = stepping_clock(0, 0);
+            run(&link, make, MatteBuffers::new().unwrap(), slot, &clock)
         })
     }
 
@@ -2263,6 +2355,8 @@ mod tests {
             segmenter: &mut segmenter,
             buffers: &mut buffers,
             slot: Some(&slot),
+            clock: &stepping_clock(0, 0),
+            runs: &RunTimes::default(),
         };
         let input = (stamp(1, 2), SegmenterKind::Multiclass);
         let outcome = taken.step(&store, &mut make, input, store.count());
@@ -2395,6 +2489,8 @@ mod tests {
             segmenter: &mut segmenter,
             buffers: &mut buffers,
             slot: slot.as_deref(),
+            clock: &stepping_clock(0, 0),
+            runs: &RunTimes::default(),
         };
         let at = stamp(1, 2);
         let outcome = taken.step(&store, &mut make, (at, kind), store.count());
@@ -2451,6 +2547,8 @@ mod tests {
             segmenter: &mut segmenter,
             buffers: &mut buffers,
             slot: Some(&slot),
+            clock: &stepping_clock(0, 0),
+            runs: &RunTimes::default(),
         };
         let at = stamp_at(1, 2, 10_000_000);
         let outcome = taken.step(
@@ -2525,6 +2623,8 @@ mod tests {
             segmenter: &mut segmenter,
             buffers: &mut buffers,
             slot: Some(&slot),
+            clock: &stepping_clock(0, 0),
+            runs: &RunTimes::default(),
         };
         let at = stamp_at(1, 2, 10_000_000);
         let outcome = taken.step(
@@ -2698,6 +2798,8 @@ mod tests {
             segmenter: &mut segmenter,
             buffers: &mut buffers,
             slot: None,
+            clock: &stepping_clock(0, 0),
+            runs: &RunTimes::default(),
         };
         let input = (stamp(1, 2), SegmenterKind::Landscape);
         let outcome = taken.step(&store, &mut make, input, store.count());
@@ -2708,5 +2810,156 @@ mod tests {
             segmenter.as_ref().map(Segment::kind),
             Some(SegmenterKind::Landscape)
         );
+    }
+
+    // --- Run times ---
+
+    /// A capture clock for a test: it reads `start` ms first and moves by
+    /// `step` ms (which may be negative) after each reading.
+    fn stepping_clock(start: u64, step: i64) -> super::super::Clock {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(start));
+        Arc::new(move || {
+            let read = now.load(std::sync::atomic::Ordering::SeqCst);
+            let next = read.saturating_add_signed(step);
+            now.store(next, std::sync::atomic::Ordering::SeqCst);
+            CaptureTime::from_duration(Duration::from_millis(read))
+        })
+    }
+
+    /// One real [`Taken::step`] of a segmenter of `kind` (a multiclass one
+    /// taken from the slot) under `clock`, the fake's run doing what
+    /// `script` says: the outcome and the run times noted.
+    fn timed_step(
+        kind: SegmenterKind,
+        clock: &super::super::Clock,
+        script: &Shared,
+    ) -> (Outcome, [[u64; 6]; 2]) {
+        let store = MatteStore::new().unwrap();
+        let runs = RunTimes::default();
+        let (mut segmenter, slot) = match kind {
+            SegmenterKind::Landscape => {
+                super::super::lock(script).alive = 1;
+                (Some(Fake(Arc::clone(script), kind)), None)
+            }
+            SegmenterKind::Multiclass => (None, Some(ready_slot(script))),
+        };
+        let mut buffers = MatteBuffers::new().unwrap();
+        let mut make = || -> Result<Fake, StageError> { panic!("not a build") };
+        let mut taken = Taken {
+            segmenter: &mut segmenter,
+            buffers: &mut buffers,
+            slot: slot.as_deref(),
+            clock,
+            runs: &runs,
+        };
+        let outcome = taken.step(&store, &mut make, (stamp(1, 2), kind), store.count());
+        (outcome, runs.snapshot())
+    }
+
+    /// One count in `kind`'s cell `bucket`, none elsewhere.
+    fn one_run(kind: SegmenterKind, bucket: usize) -> [[u64; 6]; 2] {
+        let mut runs = [[0; 6]; 2];
+        runs[kind_index(kind)][bucket] = 1;
+        runs
+    }
+
+    /// Through the real step and the clock it is handed: a run of 19 ms is
+    /// under 20, one of 20 is not; one of 89 under 90, one of 90 in the
+    /// last cell; each in its kind's row.
+    #[test]
+    fn each_run_is_counted_in_its_time_bucket() {
+        for kind in [SegmenterKind::Landscape, SegmenterKind::Multiclass] {
+            for (millis, bucket) in [(19, 0), (20, 1), (89, 4), (90, 5)] {
+                let clock = stepping_clock(1000, millis);
+                let (outcome, runs) = timed_step(kind, &clock, &Shared::default());
+                assert_eq!(outcome, Outcome::Ran, "{kind:?} {millis}");
+                assert_eq!(runs, one_run(kind, bucket), "{kind:?} {millis}");
+            }
+        }
+    }
+
+    /// `note`'s cells: under 20, 33, 50, 66 and 90 ms, and 90 ms or more.
+    #[test]
+    fn a_run_is_noted_in_its_time_bucket_by_kind() {
+        let cases = [
+            (0, 0),
+            (19, 0),
+            (20, 1),
+            (32, 1),
+            (33, 2),
+            (49, 2),
+            (50, 3),
+            (65, 3),
+            (66, 4),
+            (89, 4),
+            (90, 5),
+            (10_000, 5),
+        ];
+        for kind in [SegmenterKind::Landscape, SegmenterKind::Multiclass] {
+            for (millis, bucket) in cases {
+                let runs = RunTimes::default();
+                runs.note(kind, Duration::from_millis(millis));
+                assert_eq!(runs.snapshot(), one_run(kind, bucket), "{kind:?} {millis}");
+            }
+        }
+    }
+
+    /// A run whose clock reads earlier after it than before it has no
+    /// duration: it is not noted, not even as zero.
+    #[test]
+    fn a_run_whose_clock_went_back_is_not_noted() {
+        let clock = stepping_clock(1000, -10);
+        let (outcome, runs) = timed_step(SegmenterKind::Landscape, &clock, &Shared::default());
+        assert_eq!(outcome, Outcome::Ran, "premise");
+        assert_eq!(runs, [[0; 6]; 2]);
+    }
+
+    /// A run that fails is noted by its time; one that panics is not.
+    #[test]
+    fn a_failed_run_is_noted_and_a_panicked_one_is_not() {
+        let script = Shared::default();
+        super::super::lock(&script).runs.push_back(Err(RETRY));
+        let clock = stepping_clock(1000, 40);
+        let (outcome, runs) = timed_step(SegmenterKind::Landscape, &clock, &script);
+        assert_eq!(outcome, Outcome::Failed(FailureKind::Retry), "premise");
+        assert_eq!(runs, one_run(SegmenterKind::Landscape, 2));
+
+        let script = Shared::default();
+        super::super::lock(&script).multiclass_run_panics = true;
+        let (outcome, runs) = timed_step(SegmenterKind::Multiclass, &clock, &script);
+        assert_eq!(outcome, Outcome::Failed(FailureKind::Panic), "premise");
+        assert_eq!(runs, [[0; 6]; 2]);
+    }
+
+    /// On the matte thread: a build, three runs that answer, one that
+    /// fails and a multiclass input with no prepared segmenter ("not
+    /// ready"). The run times hold the three answers and the failure, all
+    /// of the landscape kind, and nothing for the build or the not-ready
+    /// step.
+    #[test]
+    fn every_completed_run_is_noted_once() {
+        let link = link();
+        let script = Shared::default();
+        super::super::lock(&script).runs.extend([
+            Ok(Some(1.0)),
+            Ok(Some(1.0)),
+            Err(RETRY),
+            Ok(Some(1.0)),
+        ]);
+        let thread = start(&link, &script, false);
+        assert!(step(&link, stamp(1, 1)).0.built.is_some(), "premise: built");
+        let mut successes = [0, 0];
+        for sequence in 2..=5 {
+            let report = step(&link, stamp(1, sequence)).0;
+            successes[0] += report.successes[0];
+            successes[1] += report.successes[1];
+        }
+        let report = step_kind(&link, stamp(1, 6), SegmenterKind::Multiclass).0;
+        assert!(report.not_ready && report.successes == [0, 0], "premise");
+        stop(&link, thread);
+        assert_eq!(successes, [3, 0], "premise");
+        let runs = link.runs.snapshot();
+        let noted = runs.map(|kind| kind.iter().sum::<u64>());
+        assert_eq!(noted, [u64::from(successes[0]) + 1, 0], "{runs:?}");
     }
 }

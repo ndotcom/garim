@@ -33,8 +33,9 @@ use std::time::Duration;
 use garim_capture::PooledFrame;
 use garim_core::{
     CaptureErrorKind, CaptureGeneration, CaptureTime, Cover, CoverInput, CoverStyle, Covering,
-    FaceLostSetting, Fallback, FrameMut, Matte, OutputFrame, PolicyOutput, Published, Recovery,
-    RegionDraw, Stage, StageError, compose_with_matte,
+    FaceLostSetting, Fallback, FrameMut, FrameStamp, MATTE_AGE_CAP_FRAMES, MATTE_AGE_TIME, Matte,
+    OutputFrame, PolicyOutput, Published, Recovery, RegionDraw, Stage, StageError,
+    compose_with_matte,
 };
 use garim_render::{BackgroundEffect, RenderSettings};
 use garim_vcam::{SendOutcome, SessionState, Signals, VirtualCamera};
@@ -70,16 +71,21 @@ struct Seen {
     /// The size index `copy_for` gave the offered matte (`MATTE_SIZES`'
     /// order), only when `matte` is true.
     matte_index: Option<usize>,
+    /// The offered matte's cell of `Timing::matte_ages`
+    /// ([`matte_age_cell`]), only when `matte` is true.
+    matte_age: Option<usize>,
 }
 
 impl Seen {
+    /// `offered`: the offered matte's size index and age cell.
     fn of(
         proof: &Published<'_>,
         (mask_blurred, masked): (bool, bool),
         effect: bool,
-        matte_index: Option<usize>,
+        offered: Option<(usize, usize)>,
     ) -> Seen {
-        let matte = matte_index.is_some() && proof.policy() != PolicyOutput::Neutral;
+        let matte = offered.is_some() && proof.policy() != PolicyOutput::Neutral;
+        let offered = offered.filter(|_| matte);
         Seen {
             policy: proof.policy(),
             fallback: proof.fallback(),
@@ -88,9 +94,31 @@ impl Seen {
             masked,
             matte,
             effect,
-            matte_index: matte_index.filter(|_| matte),
+            matte_index: offered.map(|(index, _)| index),
+            matte_age: offered.map(|(_, age)| age),
         }
     }
+}
+
+/// The cell of `Timing::matte_ages` for the matte of `matte`'s frame used
+/// for `frame`'s. Only a matte `Matte::usable_for` allows reaches here.
+/// Cells 0 to 6 are how many frames older the matte is: the same frame,
+/// the frame before captured less than [`MATTE_AGE_TIME`] before it, or an
+/// older one the time clause allows. Cell 7 is the frame before that only
+/// [`garim_core::MATTE_FRAME_BEFORE`]'s clause allows, where the time
+/// clause would refuse it (captured [`MATTE_AGE_TIME`] or more before the
+/// frame, or after it).
+fn matte_age_cell(frame: FrameStamp, matte: FrameStamp) -> usize {
+    const FRAME_BEFORE_ALONE: usize = 7;
+    let frames = frame.sequence().saturating_sub(matte.sequence());
+    let young = frame
+        .time()
+        .checked_duration_since(matte.time())
+        .is_some_and(|age| age < MATTE_AGE_TIME);
+    if frames > 0 && !young {
+        return FRAME_BEFORE_ALONE;
+    }
+    usize::try_from(frames.min(MATTE_AGE_CAP_FRAMES)).unwrap_or(FRAME_BEFORE_ALONE)
 }
 
 /// A live frame drawn as the picture alone (the picture background with
@@ -534,6 +562,11 @@ struct Output<V, C, F> {
     /// `Status::background_waiting`, written with every status update this
     /// thread makes.
     waiting: bool,
+    /// The last effect frame the driver took (not neutral) had a matte, for
+    /// `Timing::matte_gaps`. False at the loop's start and set false where
+    /// `matte_clock` starts again (the effect off, a new generation), so
+    /// frames without a matte before the first one are no gap. A bit.
+    had_matte_last: bool,
 }
 
 /// `matte` is the output's matte copy, one of each size, made with the
@@ -643,6 +676,7 @@ where
             matte_clock: None,
             matte_generation: None,
             waiting: false,
+            had_matte_last: false,
         }
     }
 
@@ -851,8 +885,8 @@ where
             current: pair.settings == current,
             capture,
         };
-        // The matte of this frame, or of the one before it, if the store
-        // keeps one; with none the frame is drawn as having no matte.
+        // The newest matte the store keeps that `Matte::usable_for` allows
+        // for this frame; with none the frame is drawn as having no matte.
         let store = &context.shared.background.store;
         let had = match &pair.frame {
             Ok(frame) if effect_on => store.copy_for(frame.stamp(), &mut self.matte),
@@ -917,6 +951,7 @@ where
     fn note_matte(&mut self, effect_on: bool, pair: &Pair, matte_available: bool) {
         if !effect_on {
             (self.matte_clock, self.waiting) = (None, false);
+            self.had_matte_last = false;
             return;
         }
         let generation = pair
@@ -928,6 +963,9 @@ where
         if generation.is_some() {
             self.matte_generation = generation;
         }
+        if new_generation {
+            self.had_matte_last = false;
+        }
         if self.matte_clock.is_none() || new_generation || matte_available {
             self.matte_clock = Some(pair.captured);
         }
@@ -936,6 +974,27 @@ where
             .matte_clock
             .and_then(|since| pair.captured.checked_duration_since(since))
             .is_some_and(|age| age > HOLD_BOUND);
+    }
+
+    /// Follows the runs of effect frames without a matte for
+    /// `Timing::matte_gaps`: true at a frame without one when the last
+    /// counted frame had one. Only an effect frame the driver took that is
+    /// not neutral counts or moves the flag; a frame sent again never
+    /// reaches here.
+    fn note_matte_lost(
+        &mut self,
+        result: &Result<SendOutcome, StageError>,
+        seen: Option<Seen>,
+    ) -> bool {
+        let sent = *result == Ok(SendOutcome::Sent);
+        let Some(seen) =
+            seen.filter(|seen| sent && seen.effect && seen.policy != PolicyOutput::Neutral)
+        else {
+            return false;
+        };
+        let lost = self.had_matte_last && !seen.matte;
+        self.had_matte_last = seen.matte;
+        lost
     }
 
     /// Composes `pair` with its own plan under `render`, with the matte copy
@@ -982,8 +1041,13 @@ where
             let (mut seen, mut skipped) = (None, false);
             let preview = &mut self.preview;
             let matte = had.and_then(|index| self.matte.get(index));
-            // The index, kept before `had` names the presence alone.
-            let matte_index = had.filter(|_| matte.is_some());
+            // The index and the age cell, kept before `had` names the
+            // presence alone.
+            let frame_stamp = pair.frame.as_ref().ok().map(PooledFrame::stamp);
+            let offered = had.zip(frame_stamp).and_then(|(index, frame)| {
+                let matte = matte.and_then(Matte::stamp)?;
+                Some((index, matte_age_cell(frame, matte)))
+            });
             let had = matte.is_some();
             // `render` is the current settings' style, read once with
             // `send_pair`'s `effect_on`.
@@ -1014,12 +1078,7 @@ where
                 let mask_blurred = frame.blurred_instead_of_mask();
                 let masked = mask_drawn(&frame, pair, render, had);
                 let proof = frame.publish(id).ok()?;
-                seen = Some(Seen::of(
-                    &proof,
-                    (mask_blurred, masked),
-                    effect,
-                    matte_index,
-                ));
+                seen = Some(Seen::of(&proof, (mask_blurred, masked), effect, offered));
                 Some(proof)
             });
             Ok((result, seen, skipped))
@@ -1155,6 +1214,7 @@ where
             self.neutral_after_start = false;
         }
         let waiting = self.waiting;
+        let matte_lost = self.note_matte_lost(&result, seen);
         context.shared.update_status(|status| {
             status.background_waiting = waiting;
             status.composed_frames += 1;
@@ -1194,6 +1254,13 @@ where
                             {
                                 *slot += 1;
                             }
+                            let age = seen.matte_age;
+                            if let Some(cell) =
+                                age.and_then(|i| status.timing.matte_ages.get_mut(i))
+                            {
+                                *cell += 1;
+                            }
+                            status.timing.matte_gaps += u64::from(matte_lost);
                         }
                     }
                     status.sent += 1;
@@ -3243,6 +3310,170 @@ mod tests {
         let after = rig.status();
         assert_eq!((after.sent, after.timing.resent), (before.sent + 1, 1));
         assert_eq!(rig.counts(), (1, [1, 0]));
+    }
+
+    /// The matte-age counts after a rig sends a frame at `millis[0]` with
+    /// its own matte stored, makes (and drops unsent) frames at the middle
+    /// times, and sends a frame at the last time with no matte of its own.
+    fn ages_after(millis: &[u64]) -> [u64; 8] {
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        let (first, rest) = millis.split_first().unwrap();
+        let (last, middle) = rest.split_last().unwrap();
+        let with = rig.pair(*first, PolicyOutput::Covered);
+        rig.put(stamp_of(&with), 200);
+        output.send_pair(&context, &with);
+        drop(with);
+        for &m in middle {
+            drop(rig.pair(m, PolicyOutput::Covered));
+        }
+        output.send_pair(&context, &rig.pair(*last, PolicyOutput::Covered));
+        rig.status().timing.matte_ages
+    }
+
+    /// Each frame sent with a matte is counted once, by how many frames
+    /// older its matte is (0 to 6), or in the last cell when only the frame
+    /// before's clause allows it (200 ms or more, or time gone back).
+    #[test]
+    fn the_age_of_the_matte_used_is_counted_once_per_frame() {
+        let one_at = |cell: usize| {
+            let mut ages = [1, 0, 0, 0, 0, 0, 0, 0];
+            ages[cell] += 1;
+            ages
+        };
+        assert_eq!(ages_after(&[0, 33, 66, 100]), one_at(3), "3 at 100 ms");
+        let six = [0, 33, 66, 99, 132, 165, 198];
+        assert_eq!(ages_after(&six), one_at(6), "6 at 198 ms");
+        assert_eq!(
+            ages_after(&[0, 600]),
+            one_at(7),
+            "the frame before at 600 ms"
+        );
+        assert_eq!(ages_after(&[600, 500]), one_at(7), "time gone back");
+        assert_eq!(
+            ages_after(&[0, 199]),
+            one_at(1),
+            "the frame before at 199 ms"
+        );
+        assert_eq!(
+            ages_after(&[0, 200]),
+            one_at(7),
+            "the frame before at 200 ms"
+        );
+    }
+
+    /// Makes a pair at each time and, as its [`Offer`] says, stores its own
+    /// matte and sends it, sends it alone, or drops it unsent. Returns the
+    /// rig's gap count.
+    fn gaps_after<C, F>(
+        rig: &mut MatteRig,
+        output: &mut Output<FakeCamera, C, F>,
+        steps: &[(u64, Offer)],
+    ) -> u64
+    where
+        C: Cover,
+        F: FnMut(RenderSettings) -> Result<C, StageError>,
+    {
+        let context = rig.context.clone();
+        for &(millis, step) in steps {
+            let pair = rig.pair(millis, PolicyOutput::Covered);
+            match step {
+                Offer::Skip => continue,
+                Offer::With => rig.put(stamp_of(&pair), 200),
+                Offer::Without => {}
+            }
+            output.send_pair(&context, &pair);
+        }
+        rig.status().timing.matte_gaps
+    }
+
+    /// How [`gaps_after`] treats a frame.
+    #[derive(Clone, Copy)]
+    enum Offer {
+        With,
+        Without,
+        Skip,
+    }
+
+    /// With, without, without, with, without: two runs without a matte,
+    /// each counted once (a frame two frames and 200 ms after the last
+    /// matte has none).
+    #[test]
+    fn a_run_of_matte_less_frames_counts_once() {
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        let steps = [
+            (0, Offer::With),
+            (100, Offer::Skip),
+            (200, Offer::Without),
+            (300, Offer::Without),
+            (400, Offer::With),
+            (500, Offer::Skip),
+            (600, Offer::Without),
+        ];
+        assert_eq!(gaps_after(&mut rig, &mut output, &steps), 2);
+        let (effect, mattes) = rig.counts();
+        assert_eq!((effect, mattes.iter().sum::<u64>()), (5, 2), "premise");
+    }
+
+    /// Frames without a matte before the loop's first matte are not yet a
+    /// matte lost: no gap.
+    #[test]
+    fn matte_less_frames_before_the_first_matte_are_no_gap() {
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        let steps = [(0, Offer::Without), (33, Offer::Without), (66, Offer::With)];
+        assert_eq!(gaps_after(&mut rig, &mut output, &steps), 0);
+    }
+
+    /// After the effect is switched off and on, and after a new capture
+    /// generation, the first frames without a matte are not yet a matte
+    /// lost.
+    #[test]
+    fn a_switch_off_and_on_starts_without_a_gap() {
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        assert_eq!(gaps_after(&mut rig, &mut output, &[(0, Offer::With)]), 0);
+        rig.set(BackgroundEffect::None);
+        assert_eq!(
+            gaps_after(&mut rig, &mut output, &[(100, Offer::Without)]),
+            0
+        );
+        rig.set(BackgroundEffect::Blur);
+        let after_on = [(300, Offer::Without), (400, Offer::With)];
+        assert_eq!(gaps_after(&mut rig, &mut output, &after_on), 0, "switch-on");
+        rig.frames = Frames::new(rig.context.size);
+        let new_feed = [(433, Offer::Without)];
+        assert_eq!(
+            gaps_after(&mut rig, &mut output, &new_feed),
+            0,
+            "new generation"
+        );
+    }
+
+    /// A frame sent again moves neither count: the ages and the gaps are
+    /// as before it, and the next frame without a matte is the one gap.
+    #[test]
+    fn a_frame_sent_again_counts_no_gap_and_no_age() {
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        assert_eq!(gaps_after(&mut rig, &mut output, &[(0, Offer::With)]), 0);
+        assert!(output.held.is_some(), "premise: held");
+        let before = rig.status();
+        rig.now.store(150, Ordering::SeqCst);
+        assert!(output.refresh_tick(&context), "premise: sent again");
+        let after = rig.status();
+        assert_eq!(after.timing.resent, before.timing.resent + 1, "premise");
+        assert_eq!(after.timing.matte_ages, before.timing.matte_ages);
+        assert_eq!(after.timing.matte_gaps, before.timing.matte_gaps);
+        let lost = [(200, Offer::Skip), (300, Offer::Without)];
+        assert_eq!(gaps_after(&mut rig, &mut output, &lost), 1);
+        assert_eq!(rig.status().timing.matte_ages, before.timing.matte_ages);
     }
 
     /// "Offered" is the matte's presence, not a composite drawn: a whole

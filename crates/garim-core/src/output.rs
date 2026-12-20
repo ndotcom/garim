@@ -118,7 +118,8 @@ pub struct CoverInput<'a> {
     pub(crate) frame: Frame<'a>,
     pub(crate) plan: &'a CoverPlan,
     /// The person matte offered with this frame, unfiltered;
-    /// [`CoverInput::matte`] gives it only within the bound.
+    /// [`CoverInput::matte`] gives it only within [`Matte::usable_for`]'s
+    /// rule.
     matte: Option<&'a Matte>,
     /// What the cover reported, set by [`CoverInput::drew_solid_instead`],
     /// [`CoverInput::stood`] and [`CoverInput::blurred_instead_of_mask`]. A `Cell` makes the input `!Sync`; it lives
@@ -273,11 +274,10 @@ impl<'a> CoverInput<'a> {
 
     /// The person matte to composite this frame under (ADR-0028): `Some`
     /// only when one was offered and [`Matte::usable_for`] this very frame
-    /// (stamped, of its capture generation, run on it or on one at most
-    /// [`MATTE_AGE_BOUND`](crate::MATTE_AGE_BOUND) frames earlier). The
-    /// bound is checked here, where the frame is, so no caller can use an
-    /// older outline. Its size is not checked: the cover checks it against
-    /// what it scales.
+    /// (stamped, of its capture generation, and within that function's
+    /// rule of age). The rule is checked here, where the frame is, so no
+    /// caller can use an older outline than it allows. Its size is not
+    /// checked: the cover checks it against what it scales.
     pub fn matte(&self) -> Option<&'a Matte> {
         let frame = self.frame.stamp();
         self.matte.filter(|matte| matte.usable_for(frame))
@@ -1871,26 +1871,21 @@ mod tests {
         }
     }
 
-    /// A matte run on frame `sequence` of the test generation.
-    fn matte_run_on(input: &FrameBuffer, sequence: u64) -> crate::matte::Matte {
+    /// A matte run on frame `sequence` of the test generation, captured at
+    /// `millis`.
+    fn matte_run_on(input: &FrameBuffer, sequence: u64, millis: u64) -> crate::matte::Matte {
         let mut matte = crate::matte::Matte::new(4, 3).unwrap();
         matte.alpha_mut().fill(255);
-        matte.commit(
-            input
-                .frame(generation(), sequence, at(sequence * 33))
-                .stamp(),
-        );
+        matte.commit(input.frame(generation(), sequence, at(millis)).stamp());
         matte
     }
 
-    /// Whether a cover drawing frame `frame_sequence` through
-    /// `compose_with_matte` is given the matte run on `matte_sequence`.
-    fn cover_sees_matte(matte_sequence: u64, frame_sequence: u64) -> bool {
+    /// Whether a cover drawing frame 5 + `d`, captured `millis` after frame
+    /// 5, through `compose_with_matte` is given the matte run on frame 5.
+    fn cover_sees_matte(d: u64, millis: u64) -> bool {
         let mut f = Fixture::new();
-        let matte = matte_run_on(&f.input, matte_sequence);
-        let frame = f
-            .input
-            .frame(generation(), frame_sequence, at(frame_sequence * 33));
+        let matte = matte_run_on(&f.input, 5, 165);
+        let frame = f.input.frame(generation(), 5 + d, at(165 + millis));
         let plan = plan_for(&frame, PolicyOutput::Covered);
         let mut cover = SeesMatte::default();
         let slot = lend(&mut f.slot);
@@ -1899,19 +1894,19 @@ mod tests {
     }
 
     #[test]
-    fn cover_input_gives_the_matte_only_within_the_bound() {
-        assert!(cover_sees_matte(5, 5), "this frame's matte");
-        assert!(
-            cover_sees_matte(5, 5 + crate::MATTE_AGE_BOUND),
-            "within the bound"
-        );
-        assert!(
-            !cover_sees_matte(5, 6 + crate::MATTE_AGE_BOUND),
-            "past the bound"
-        );
-        assert!(!cover_sees_matte(6, 5), "from a later frame");
+    fn cover_input_gives_the_matte_only_within_the_rule() {
+        assert!(cover_sees_matte(0, 0), "this frame's matte");
+        assert!(cover_sees_matte(1, 600), "the frame before");
+        assert!(cover_sees_matte(6, 198), "six frames, under 200 ms");
+        assert!(!cover_sees_matte(2, 200), "at 200 ms");
+        assert!(!cover_sees_matte(7, 7), "seven frames");
         let mut f = Fixture::new();
-        let matte = matte_run_on(&f.input, 0);
+        let matte = matte_run_on(&f.input, 6, 198);
+        let earlier = f.input.frame(generation(), 5, at(231));
+        let plan = plan_for(&earlier, PolicyOutput::Covered);
+        let input = CoverInput::with_matte(earlier, &plan, Some(&matte));
+        assert!(input.matte().is_none(), "from a later frame");
+        let matte = matte_run_on(&f.input, 0, 0);
         let other = f.input.frame(fixed_generation(9), 0, at(0));
         let plan = plan_for(&other, PolicyOutput::Covered);
         let input = CoverInput::with_matte(other, &plan, Some(&matte));

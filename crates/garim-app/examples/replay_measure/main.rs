@@ -397,6 +397,8 @@ After the verdict it adds
   # background: <state at the end>
   # sends with a matte available: <count> of <known> read exactly
   # effect frames: <n>; with a matte: landscape <n>, multiclass <n>; without: <n>
+  # matte gaps: <n>; matte ages: [<8 counts>]
+  # matte runs: landscape [<6 counts>], multiclass [<6 counts>]
   # (counted at this run's pace: frames from disk and a sink that never blocks; ...)
   # segmenter kind at the end: multiclass | landscape (not switched) | landscape (fell back)   (with --multiclass)
   # multiclass preparations: <n>[ (first ready after <ms> ms)]   (with --multiclass)
@@ -404,6 +406,13 @@ After the verdict it adds
   # segmenter runs: <count>[, median <ms> ms, max <ms> ms]   (without --multiclass)
   # segmenter runs, landscape: <count>[, median <ms> ms, max <ms> ms]   (with --multiclass)
   # segmenter runs, multiclass: <count>[, median <ms> ms, max <ms> ms]   (with --multiclass)
+matte gaps counts the runs of effect frames without a matte that follow
+a frame with one, each run once.
+matte ages counts the effect frames with a matte by how many frames
+older their matte was, 0 to 6, and in the last cell a matte of the frame
+before captured 200 ms or more before it (or after it).
+matte runs counts the segmenter's runs in the pipeline by model and by
+time: under 20, 33, 50, 66 and 90 ms, and 90 ms or more.
 A send is known when the reader's status copy was exactly its own (the
 rule of <cover_blurred>); a frame sent again and a lost row are not
 known. Sends are numbered from 0, the neutral frame sent at start-up, so
@@ -2247,6 +2256,14 @@ fn effect_lines(text: &mut String, timing: &Timing, end: Option<MulticlassEnd>) 
         "# effect frames: {}; with a matte: landscape {landscape}, multiclass {multiclass}; \
          without: {without}\n",
         timing.effect_frames
+    ));
+    text.push_str(&format!(
+        "# matte gaps: {}; matte ages: {:?}\n",
+        timing.matte_gaps, timing.matte_ages
+    ));
+    let [landscape_runs, multiclass_runs] = timing.matte_runs;
+    text.push_str(&format!(
+        "# matte runs: landscape {landscape_runs:?}, multiclass {multiclass_runs:?}\n"
     ));
     text.push_str(
         "# (counted at this run's pace: frames from disk and a sink that never blocks; \
@@ -6450,6 +6467,9 @@ mod tests {
         let timing = Timing {
             effect_frames: 4,
             matte_frames: [2, 0],
+            matte_gaps: 1,
+            matte_ages: [1, 0, 1, 0, 0, 0, 0, 0],
+            matte_runs: [[0, 2, 0, 0, 0, 1], [0; 6]],
             ..Timing::ZERO
         };
         background_lines(
@@ -6468,6 +6488,8 @@ mod tests {
             "# background: running\n\
              # sends with a matte available: 2 of 3 read exactly\n\
              # effect frames: 4; with a matte: landscape 2, multiclass 0; without: 2\n\
+             # matte gaps: 1; matte ages: [1, 0, 1, 0, 0, 0, 0, 0]\n\
+             # matte runs: landscape [0, 2, 0, 0, 0, 1], multiclass [0, 0, 0, 0, 0, 0]\n\
              # (counted at this run's pace: frames from disk and a sink that never blocks; \
              not a camera under a meeting app's load)\n\
              # first send with a matte available: 3\n\
@@ -6555,6 +6577,8 @@ mod tests {
             text,
             format!(
                 "# effect frames: 100; with a matte: landscape 10, multiclass 85; without: 5\n\
+                 # matte gaps: 0; matte ages: [0, 0, 0, 0, 0, 0, 0, 0]\n\
+                 # matte runs: landscape [0, 0, 0, 0, 0, 0], multiclass [0, 0, 0, 0, 0, 0]\n\
                  {caveat}"
             )
         );
@@ -6701,6 +6725,11 @@ mod tests {
         for words in [
             "--multiclass <selfie_multiclass_256x256 .onnx>",
             "# effect frames:",
+            "# matte gaps: <n>; matte ages: [<8 counts>]",
+            "# matte runs: landscape [<6 counts>], multiclass [<6 counts>]",
+            "matte gaps counts the runs of effect frames without a matte",
+            "matte ages counts the effect frames with a matte",
+            "matte runs counts the segmenter's runs in the pipeline",
             "# segmenter kind at the end:",
             "# multiclass preparations:",
             "starts on the landscape model and switches to the multiclass model",
@@ -6808,6 +6837,8 @@ mod tests {
             "# background: cannot-run\n\
              # sends with a matte available: 0 of 1 read exactly\n\
              # effect frames: 0; with a matte: landscape 0, multiclass 0; without: 0\n\
+             # matte gaps: 0; matte ages: [0, 0, 0, 0, 0, 0, 0, 0]\n\
+             # matte runs: landscape [0, 0, 0, 0, 0, 0], multiclass [0, 0, 0, 0, 0, 0]\n\
              # (counted at this run's pace: frames from disk and a sink that never blocks; \
              not a camera under a meeting app's load)\n\
              # segmenter kind at the end: landscape (fell back)\n\
