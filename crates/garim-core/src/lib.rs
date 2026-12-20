@@ -33,7 +33,7 @@ pub use frame::{
 };
 pub use geometry::{PixelPoint, PixelRect};
 pub use lin_table::SRGB_TO_LINEAR;
-pub use matte::{MATTE_AGE_BOUND, Matte};
+pub use matte::{MATTE_AGE_CAP_FRAMES, MATTE_AGE_TIME, MATTE_FRAME_BEFORE, Matte};
 pub use one_euro::OneEuro;
 pub use output::{
     Cover, CoverInput, Fallback, OutputFrame, OutputLoan, Published, SlotId, WrongSlot, compose,

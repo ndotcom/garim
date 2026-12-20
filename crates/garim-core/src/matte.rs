@@ -1,23 +1,36 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The person matte the background effect composites under (ADR-0028), and
-//! the bound on how old a matte may be for the frame it is used with.
+//! the rule for how old a matte may be for the frame it is used with.
 //!
 //! Invariants: a matte is usable only once it is stamped, and writing its
 //! weights clears the stamp first, so a half-written matte is never used; it
-//! is used for a frame only within [`MATTE_AGE_BOUND`] of the same capture
-//! generation. The weights live in memory only and are never logged, written
-//! or compared ([`Matte`]'s `Debug` prints its size and stamp, never them).
+//! is used for a frame only under [`Matte::usable_for`]'s rule, of the same
+//! capture generation and never a later frame's. The weights live in memory
+//! only and are never logged, written or compared ([`Matte`]'s `Debug`
+//! prints its size and stamp, never them).
 
 use std::fmt;
+use std::time::Duration;
 
 use crate::frame::FrameStamp;
 
 /// How many frames of the capture sequence a matte may lag the frame it is
-/// used for (ADR-0028): a matte is used for a frame only if it was run on
-/// that frame or on one at most this many earlier, of the same capture
-/// generation. A later frame gets no matte rather than an outline of where
-/// the person was.
-pub const MATTE_AGE_BOUND: u64 = 1;
+/// used for whatever their capture times (ADR-0028, §3): a matte run on the
+/// frame before is always usable, as on a slow feed it is the newest there
+/// is. The first clause of [`Matte::usable_for`].
+pub const MATTE_FRAME_BEFORE: u64 = 1;
+
+/// The capture time an older matte must be younger than (strictly) to be
+/// used for a frame further back than [`MATTE_FRAME_BEFORE`] (ADR-0028,
+/// amendment of 2026-12-20). The second clause of [`Matte::usable_for`].
+pub const MATTE_AGE_TIME: Duration = Duration::from_millis(200);
+
+/// How many frames of the capture sequence the second clause of
+/// [`Matte::usable_for`] reaches back at most (ADR-0028, amendment of
+/// 2026-12-20): [`MATTE_AGE_TIME`] at 30 fps. Capture times are arrival
+/// times, so frames that arrive in a burst, or repeat a stamp, could make an
+/// old matte look young; the cap bounds that by the sequence.
+pub const MATTE_AGE_CAP_FRAMES: u64 = 6;
 
 /// A person matte: one weight per matte pixel, rows tightly packed, 0 for
 /// background and 255 for the person; and the stamp of the frame it was run
@@ -69,7 +82,7 @@ impl Matte {
     /// The weights, `width * height` of them, row by row. They mean nothing
     /// while the matte is unstamped (being written, or left half-written);
     /// a cover gets a matte only through `CoverInput::matte`, which hands
-    /// out only stamped mattes within the bound.
+    /// out only stamped mattes [`Matte::usable_for`] the frame.
     pub fn alpha(&self) -> &[u8] {
         &self.alpha
     }
@@ -108,18 +121,37 @@ impl Matte {
     }
 
     /// Whether this matte may be used for the frame of `frame`: it is
-    /// stamped, of the same capture generation, run on that frame or on one
-    /// at most [`MATTE_AGE_BOUND`] earlier, never on a later one. Its size is
-    /// not checked here: the compositor checks it where it scales it.
+    /// stamped, of the same capture generation, run on that frame or an
+    /// earlier one (never a later one), and either at most
+    /// [`MATTE_FRAME_BEFORE`] frames earlier, or captured less than
+    /// [`MATTE_AGE_TIME`] before it and at most [`MATTE_AGE_CAP_FRAMES`]
+    /// frames earlier. A frame captured before the matte (time gone back)
+    /// meets only the first clause. Its size is not checked here: the
+    /// compositor checks it where it scales it.
+    ///
+    /// Each matte is judged alone: with time gone back an older matte can
+    /// be usable while a newer one is not, which a monotonic capture clock
+    /// does not produce.
     pub fn usable_for(&self, frame: FrameStamp) -> bool {
         self.stamp.is_some_and(|matte| {
-            matte.generation() == frame.generation()
-                && frame
-                    .sequence()
-                    .checked_sub(matte.sequence())
-                    .is_some_and(|age| age <= MATTE_AGE_BOUND)
+            matte.generation() == frame.generation() && within_age(matte, frame)
         })
     }
+}
+
+/// The age part of [`Matte::usable_for`]'s rule, for a matte and a frame of
+/// one generation.
+fn within_age(matte: FrameStamp, frame: FrameStamp) -> bool {
+    let Some(frames) = frame.sequence().checked_sub(matte.sequence()) else {
+        return false;
+    };
+    let young = || {
+        frame
+            .time()
+            .checked_duration_since(matte.time())
+            .is_some_and(|age| age < MATTE_AGE_TIME)
+    };
+    frames <= MATTE_FRAME_BEFORE || (frames <= MATTE_AGE_CAP_FRAMES && young())
 }
 
 /// Prints the size and the stamp, never a weight.
@@ -142,20 +174,36 @@ mod tests {
     use std::time::Duration;
 
     /// The stamp of frame `sequence` of generation `generation`, 2 x 2 BGRA,
-    /// captured `sequence` thirtieths of a second in.
-    fn stamp(generation: u64, sequence: u64) -> FrameStamp {
+    /// captured `millis` milliseconds in.
+    fn stamp_at(generation: u64, sequence: u64, millis: u64) -> FrameStamp {
         let buffer = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(2, 2).unwrap()).unwrap();
-        let time = CaptureTime::from_duration(Duration::from_millis(sequence.saturating_mul(33)));
+        let time = CaptureTime::from_duration(Duration::from_millis(millis));
         buffer
             .frame(fixed_generation(generation), sequence, time)
             .stamp()
     }
 
+    /// The stamp of frame `sequence` of generation `generation`, captured
+    /// `sequence` × 33 ms in.
+    fn stamp(generation: u64, sequence: u64) -> FrameStamp {
+        stamp_at(generation, sequence, sequence.saturating_mul(33))
+    }
+
     fn matte_of(generation: u64, sequence: u64) -> Matte {
+        matte_at(stamp(generation, sequence))
+    }
+
+    fn matte_at(stamp: FrameStamp) -> Matte {
         let mut matte = Matte::new(4, 3).unwrap();
         matte.alpha_mut().fill(200);
-        matte.commit(stamp(generation, sequence));
+        matte.commit(stamp);
         matte
+    }
+
+    /// The matte of frame 10 captured at 1000 ms, and whether it is usable
+    /// for frame `10 + d` captured `millis` after it.
+    fn usable_after(d: u64, millis: u64) -> bool {
+        matte_at(stamp_at(1, 10, 1000)).usable_for(stamp_at(1, 10 + d, 1000 + millis))
     }
 
     #[test]
@@ -176,24 +224,55 @@ mod tests {
         assert!(matte_of(1, 7).usable_for(stamp(1, 7)));
     }
 
-    /// ADR-0028: one frame behind is the most a matte may lag.
     #[test]
-    fn a_matte_older_than_the_bound_is_absent() {
-        let matte = matte_of(1, 7);
-        assert!(matte.usable_for(stamp(1, 7 + MATTE_AGE_BOUND)));
-        assert!(!matte.usable_for(stamp(1, 8 + MATTE_AGE_BOUND)));
-        assert!(!matte.usable_for(stamp(1, u64::MAX)));
-        // The same without the constant, so a change of its value fails here.
-        assert!(matte.usable_for(stamp(1, 7)));
-        assert!(matte.usable_for(stamp(1, 8)));
-        assert!(!matte.usable_for(stamp(1, 9)));
+    fn the_frame_before_is_usable_whatever_the_time() {
+        for millis in [33, 250, 600] {
+            assert!(usable_after(1, millis), "{millis}");
+        }
     }
 
-    /// The bound's value is decided in ADR-0028 (item 3): one frame. A larger
-    /// one is the maintainer's to decide, not a tuning knob.
     #[test]
-    fn the_bound_is_one_frame() {
-        assert_eq!(MATTE_AGE_BOUND, 1);
+    fn an_older_matte_is_usable_under_two_hundred_milliseconds_and_six_frames() {
+        for d in 2..=6 {
+            assert!(usable_after(d, 33 * d), "{d}");
+        }
+        assert!(usable_after(2, 199));
+    }
+
+    #[test]
+    fn an_older_matte_at_two_hundred_milliseconds_is_not_usable() {
+        assert!(!usable_after(2, 200));
+        assert!(!usable_after(2, 250));
+        assert!(!usable_after(6, 200));
+    }
+
+    /// Frames 1 ms apart (a burst after a stall, repeated stamps): the
+    /// sequence caps how far back the time clause reaches.
+    #[test]
+    fn a_matte_with_near_equal_stamps_is_capped_by_sequence() {
+        assert!(usable_after(6, 6));
+        assert!(!usable_after(7, 7));
+        assert!(!usable_after(u64::MAX - 10, 0));
+    }
+
+    /// A frame captured before its matte (time gone back): only the frame
+    /// before is usable.
+    #[test]
+    fn time_gone_back_allows_only_the_frame_before() {
+        let matte = matte_at(stamp_at(1, 10, 1000));
+        assert!(matte.usable_for(stamp_at(1, 11, 990)));
+        assert!(!matte.usable_for(stamp_at(1, 12, 990)));
+    }
+
+    /// The values decided in ADR-0028 (§3, and its amendment of 2026-12-20):
+    /// the frame before always, an older matte under 200 ms and at most six
+    /// frames older. A change is the maintainer's to decide, not a tuning
+    /// knob.
+    #[test]
+    fn the_age_constants_are_the_decided_values() {
+        assert_eq!(MATTE_FRAME_BEFORE, 1);
+        assert_eq!(MATTE_AGE_TIME, Duration::from_millis(200));
+        assert_eq!(MATTE_AGE_CAP_FRAMES, 6);
     }
 
     /// A matte of another capture generation is not used, whatever its
@@ -262,18 +341,20 @@ mod tests {
 
     proptest! {
         #[test]
-        fn matte_usable_iff_same_generation_and_age_within_bound(
+        fn matte_usable_iff_same_generation_and_the_frame_before_or_young_and_near(
             matte_generation in 1_u64..4, frame_generation in 1_u64..4,
-            matte_sequence in 0_u64..8, frame_sequence in 0_u64..8,
+            matte_sequence in 0_u64..8, frame_sequence in 0_u64..16,
+            matte_millis in 0_u64..400, frame_millis in 0_u64..400,
         ) {
-            let matte = matte_of(matte_generation, matte_sequence);
+            let matte = matte_at(stamp_at(matte_generation, matte_sequence, matte_millis));
+            // The rule with its decided numbers, written apart from the code.
+            let d = i128::from(frame_sequence) - i128::from(matte_sequence);
+            let age = i128::from(frame_millis) - i128::from(matte_millis);
             let expected = matte_generation == frame_generation
-                && frame_sequence >= matte_sequence
-                && frame_sequence - matte_sequence <= MATTE_AGE_BOUND;
-            prop_assert_eq!(
-                matte.usable_for(stamp(frame_generation, frame_sequence)),
-                expected
-            );
+                && d >= 0
+                && (d <= 1 || ((0..200).contains(&age) && d <= 6));
+            let frame = stamp_at(frame_generation, frame_sequence, frame_millis);
+            prop_assert_eq!(matte.usable_for(frame), expected);
         }
     }
 }

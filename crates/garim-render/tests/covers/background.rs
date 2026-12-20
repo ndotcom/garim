@@ -354,21 +354,95 @@ fn a_wrong_size_matte_sends_the_neutral_frame() {
     }
 }
 
-/// A matte run two frames before this one, past `MATTE_AGE_BOUND`, is no
-/// matte: under 이미지 and `Covered` the picture alone is drawn, though the
-/// matte says person everywhere.
+/// What `cover` draws for `camera` as frame `sequence` captured at
+/// `millis` (generation 1) under `policy` and `regions`, offered `matte`
+/// as it is stamped.
+fn draw_offered(
+    cover: &mut FrameCover,
+    camera: &FrameBuffer,
+    (sequence, millis): (u64, u64),
+    policy: PolicyOutput,
+    regions: &[CoverRegion],
+    matte: &Matte,
+) -> FrameBuffer {
+    let input = camera.frame(fixed_generation(1), sequence, at(millis));
+    let plan = fake_plan(input.stamp(), policy, regions);
+    let mut out = filled(camera.size(), |_, _| [0xEE; 4]);
+    run_cover_with_matte(cover, input, &plan, Some(matte), out.frame_mut()).unwrap();
+    out
+}
+
+/// A matte run seven frames and 231 ms before this one, past
+/// `Matte::usable_for`'s rule, is no matte: under 이미지 and `Covered` the
+/// picture alone is drawn, though the matte says person everywhere.
 #[test]
-fn a_matte_older_than_the_bound_draws_the_picture_alone() {
+fn a_matte_past_the_rule_draws_the_picture_alone() {
     let camera = camera();
     let mut old = flat_matte(255);
     old.commit(camera.frame(fixed_generation(1), 0, at(0)).stamp());
-    let input = camera.frame(fixed_generation(1), 2, at(67));
-    let plan = fake_plan(input.stamp(), PolicyOutput::Covered, &faces());
     let image = with_effect(settings(CoverStyle::Mosaic), BackgroundEffect::Picture);
     let mut cover = bg_cover(image);
-    let mut out = filled(camera.size(), |_, _| [0xEE; 4]);
-    run_cover_with_matte(&mut cover, input, &plan, Some(&old), out.frame_mut()).unwrap();
+    let out = draw_offered(
+        &mut cover,
+        &camera,
+        (7, 231),
+        PolicyOutput::Covered,
+        &faces(),
+        &old,
+    );
     assert!(pixels(&out) == pixels(&the_picture()));
+}
+
+/// A matte five frames and 165 ms older than its frame, whose person is
+/// the frame's left half, with one face in each half: under 모자이크, 이모지
+/// and 마스크 each face is drawn over the composite that older matte makes
+/// (so a face where the old matte says background is covered as one where
+/// it says person); outside the faces the camera stands in the left half
+/// and the picture in the right.
+#[test]
+fn an_older_matte_still_covers_every_face() {
+    let camera = camera();
+    let mut old = flat_matte(0);
+    for row in old.alpha_mut().as_chunks_mut::<256>().0 {
+        row[..128].fill(255);
+    }
+    old.commit(camera.frame(fixed_generation(1), 0, at(0)).stamp());
+    let now = (5, 165);
+    let [left, right] = faces().map(|face| face.rect());
+    let masked = [
+        detected_as(left, 1, crate::hold::MASK),
+        detected_as(right, 2, crate::hold::MASK),
+    ];
+    for (style, regions) in [
+        (settings(CoverStyle::Mosaic), &faces()[..]),
+        (settings(CoverStyle::Emoji), &faces()[..]),
+        (mask_hold(), &masked[..]),
+    ] {
+        let effect = BackgroundEffect::Picture;
+        let mut through = bg_cover(with_effect(style, effect));
+        let composite = draw_offered(&mut through, &camera, now, SHOW, &[], &old);
+        let mut cover = bg_cover(with_effect(style, effect));
+        let out = draw_offered(
+            &mut cover,
+            &camera,
+            now,
+            PolicyOutput::Covered,
+            regions,
+            &old,
+        );
+        let mut plain = cover_with(camera.size(), style, artwork());
+        let expected = draw_m(&mut plain, &composite, PolicyOutput::Covered, regions, None);
+        assert!(pixels(&out) == pixels(&expected), "{:?}", style.style);
+        if style.style != CoverStyle::Mask {
+            let over_camera = draw_m(&mut plain, &camera, PolicyOutput::Covered, regions, None);
+            assert!(pixels(&out) != pixels(&over_camera), "{:?}", style.style);
+        }
+        assert_camera(&out, &camera, rect(0, 70, 80, 20));
+        let picture = the_picture();
+        for (x, y) in positions(rect(80, 0, 80, 25)) {
+            assert_eq!(pixel(&out, x, y), pixel(&picture, x, y), "({x}, {y})");
+        }
+    }
 }
 
 /// Per region: outside every region the composite, a mosaic's blocks the

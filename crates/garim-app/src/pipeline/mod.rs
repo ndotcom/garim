@@ -590,6 +590,7 @@ impl Pipeline {
             preview: reader,
         };
         let link = Arc::clone(&shared.background);
+        let matte_clock = Arc::clone(&clock);
         let context = Context {
             shared,
             size,
@@ -624,6 +625,7 @@ impl Pipeline {
             make_segmenter,
             matte_buffers,
             slot.clone(),
+            matte_clock,
         )?);
         if let (Some(slot), Some((_, prepare))) = (slot, preparation) {
             pipeline.prepare = spawn_preparation(slot, prepare, &flags);
@@ -995,7 +997,13 @@ impl Drop for OutputDone<'_> {
         // flag set, or the inference thread can take one more frame, find
         // no stop, and wait a whole capture timeout in `next_frame`.
         self.0.request_stop();
-        self.0.update_status(|status| status.running = false);
+        // In the same update: whoever sees the loop stopped finds its run
+        // times.
+        let runs = self.0.background.runs.snapshot();
+        self.0.update_status(|status| {
+            status.running = false;
+            status.timing.matte_runs = runs;
+        });
     }
 }
 
@@ -1540,6 +1548,23 @@ mod tests {
         pipeline.stop();
         assert_eq!(std::sync::Arc::strong_count(&shared), 1);
         release.send(()).unwrap();
+    }
+
+    /// The output thread's end writes the loop's run times into the status
+    /// that says the loop no longer runs.
+    #[test]
+    fn the_output_threads_end_writes_the_run_times() {
+        let settings = crate::settings::UserSettings::default().pipeline(false);
+        let slot = Slot::new([CoverPlan::new(), CoverPlan::new()]);
+        let shared = Shared::new(settings, slot).unwrap();
+        let runs = &shared.background.runs;
+        runs.note(SegmenterKind::Landscape, Duration::from_millis(25));
+        runs.note(SegmenterKind::Multiclass, Duration::from_millis(95));
+        drop(super::OutputDone(&shared));
+        let status = super::lock(&shared.status).0;
+        assert!(!status.running, "premise");
+        let expected = [[0, 1, 0, 0, 0, 0], [0, 0, 0, 0, 0, 1]];
+        assert_eq!(status.timing.matte_runs, expected);
     }
 
     /// A stop zeroes the waiting input at once and leaves the store empty.

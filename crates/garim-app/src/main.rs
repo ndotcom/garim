@@ -1176,6 +1176,21 @@ mod tests {
         // "loop stopped" lines (the same fields both times).
         ("pipeline/status.rs", "gaps=?after.timing.gaps", 2),
         ("pipeline/status.rs", "late_ages=?after.timing.late_ages", 2),
+        (
+            "pipeline/status.rs",
+            "matte_ages=?after.timing.matte_ages",
+            1,
+        ),
+        (
+            "pipeline/status.rs",
+            "matte_runs_0=?after.timing.matte_runs[0]",
+            1,
+        ),
+        (
+            "pipeline/status.rs",
+            "matte_runs_1=?after.timing.matte_runs[1]",
+            1,
+        ),
     ];
 
     /// What is wrong with `call` (on its original spacing) in `file`, if
