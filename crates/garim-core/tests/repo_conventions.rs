@@ -8748,15 +8748,28 @@ const COVERING_OFF_GIVEN: (&str, &str) = (
     "now_covering = Covering::Off;",
 );
 
-/// The one product assignment to a `covering` field: in `garim-app/src`,
-/// the only line with `.covering =` (not `==`) is this one, once, in
-/// `window/app.rs`, its right side the bare `covering` bound from the
-/// controls' report (`if let Some(covering) = output.covering`). The other
-/// writes text can see are refused everywhere in `garim-app/src`
-/// ([`writes_covering_otherwise`]): `&mut self.covering`, and a line naming
-/// `covering` with `mem::replace`, `mem::swap` or `mem::take`.
-const COVERING_ASSIGNED: (&str, &str) =
-    ("garim-app/src/window/app.rs", "self.covering = covering;");
+/// The one product line that names `Covering::Off` to read it outside the
+/// window's control: `keeper.rs`'s `effective`, which, while Garim's window
+/// is not shown, reads `Off` only to replace it with `On`
+/// ([`COVERING_ASSIGNED`]'s line in that file).
+const COVERING_OFF_READ: (&str, &str) = (
+    "garim-app/src/keeper.rs",
+    "if needs.covering_off && given.covering == Covering::Off {",
+);
+
+/// The product assignments to a `covering` field: in `garim-app/src`, the
+/// only lines with `.covering =` (not `==`) are these, once each. In
+/// `keeper.rs`, `effective` may only turn covering on, the constant `On`
+/// on its right side. In `window/app.rs`, `App`'s switch takes the bare
+/// `covering` bound from the controls' report (`if let Some(covering) =
+/// output.covering`). The other writes text can see are refused everywhere
+/// in `garim-app/src` ([`writes_covering_otherwise`]): `&mut
+/// self.covering`, and a line naming `covering` with `mem::replace`,
+/// `mem::swap` or `mem::take`.
+const COVERING_ASSIGNED: [(&str, &str); 2] = [
+    ("garim-app/src/keeper.rs", "given.covering = Covering::On;"),
+    ("garim-app/src/window/app.rs", "self.covering = covering;"),
+];
 
 /// The product lines that give a `covering:` field a value: `On` where
 /// `UserSettings` builds `pipeline::Settings` (`pipeline_with`) and where
@@ -8786,24 +8799,19 @@ const COVERING_VALUES: [(&str, &str); 5] = [
 /// ([`aliases_covering`]), and, in a file that defines or implements
 /// `Covering`, `Self::Off` given as a value; in `garim-app/src`, also every
 /// line of [`app_line_could_switch`]. A line of
-/// [`COVERING_OFF_GIVEN`], [`COVERING_ASSIGNED`] or [`COVERING_VALUES`] is
-/// allowed once in its own file; a second copy, or the same line in another
-/// file, is found, so a new way to the switch fails here and is looked at.
-/// Test module files and `#[cfg(test)]` items are not read; neither are
-/// tests, benches or examples. By text, one line at a time: a net for
-/// slips, not a proof.
+/// [`COVERING_OFF_GIVEN`], [`COVERING_OFF_READ`], [`COVERING_ASSIGNED`] or
+/// [`COVERING_VALUES`] is allowed once in its own file; a second copy, or
+/// the same line in another file, is found, so a new way to the switch
+/// fails here and is looked at. Test module files and `#[cfg(test)]` items
+/// are not read; neither are tests, benches or examples. By text, one line
+/// at a time: a net for slips, not a proof.
 fn covering_off_violations(path: &str, text: &str) -> Vec<String> {
     let product = path.split('/').nth(1) == Some("src") && !is_test_module_file(path);
     if !product {
         return Vec::new();
     }
     let app = path.starts_with("garim-app/src/");
-    let mut allowed: Vec<&str> = [COVERING_OFF_GIVEN, COVERING_ASSIGNED]
-        .iter()
-        .chain(COVERING_VALUES.iter())
-        .filter(|(file, _)| *file == path)
-        .map(|(_, line)| *line)
-        .collect();
+    let mut allowed = covering_lines_allowed_in(path);
     let lines = product_lines(text);
     // Inside `Covering`'s own definition or impls, `Self::Off` is the value.
     let own_impl = path == "garim-core/src/signal.rs"
@@ -8833,6 +8841,18 @@ fn covering_off_violations(path: &str, text: &str) -> Vec<String> {
         }
     }
     found
+}
+
+/// The listed covering lines ([`covering_off_violations`]) of the file at
+/// `path`.
+fn covering_lines_allowed_in(path: &str) -> Vec<&'static str> {
+    [COVERING_OFF_GIVEN, COVERING_OFF_READ]
+        .iter()
+        .chain(COVERING_ASSIGNED.iter())
+        .chain(COVERING_VALUES.iter())
+        .filter(|(file, _)| *file == path)
+        .map(|(_, line)| *line)
+        .collect()
 }
 
 /// Whether `line` names `Covering::Off` other than by reading it (a
@@ -8978,9 +8998,12 @@ fn product_src_lines(sources: &[(String, String)], test: fn(&str) -> bool) -> Ve
 
 /// Only the window's control switches covering off (ADR-0004, amendment of
 /// 2026-12-13): `Covering::Off` is given as a value on one product line, in
-/// `window/controls.rs`; `App`'s switch is assigned only from the controls'
-/// report and starts `On`; and `covering:` is given a value only on the
-/// lines of [`COVERING_VALUES`].
+/// `window/controls.rs`; outside it, `garim-app/src` names `Off` only on
+/// [`COVERING_OFF_READ`]'s line, where `keeper.rs`'s `effective` reads it to
+/// turn covering on while Garim's window is not shown; a `covering` field
+/// is assigned only on [`COVERING_ASSIGNED`]'s lines (`App`'s switch from
+/// the controls' report, which starts `On`, and `effective`'s `On`); and
+/// `covering:` is given a value only on the lines of [`COVERING_VALUES`].
 #[test]
 fn only_the_windows_control_switches_covering_off() -> Result<(), Box<dyn std::error::Error>> {
     // Each pattern caught on a planted line, with LF and with CRLF, in a
@@ -9060,6 +9083,19 @@ fn only_the_windows_control_switches_covering_off() -> Result<(), Box<dyn std::e
         (
             "garim-app/src/pipeline/mod.rs",
             "pub(crate) use garim_core::{Covering, PolicyOutput};",
+        ),
+        // `effective` in `keeper.rs` may only turn covering on: giving it
+        // `Off` there, a second copy of its lines, or its read of `Off` in
+        // another file is found.
+        ("garim-app/src/keeper.rs", "given.covering = Covering::Off;"),
+        ("garim-app/src/keeper.rs", "given.covering = Covering::On;"),
+        (
+            "garim-app/src/keeper.rs",
+            "if needs.covering_off && given.covering == Covering::Off {",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "if needs.covering_off && given.covering == Covering::Off {",
         ),
         // (2) `App`'s switch: another value, a second copy, another file.
         (
@@ -9166,17 +9202,9 @@ fn only_the_windows_control_switches_covering_off() -> Result<(), Box<dyn std::e
             "let c = core::mem::take(&mut s.covering);",
         ),
     ];
-    let allowed_in = |path: &str| -> Vec<&str> {
-        [COVERING_OFF_GIVEN, COVERING_ASSIGNED]
-            .iter()
-            .chain(COVERING_VALUES.iter())
-            .filter(|(file, _)| *file == path)
-            .map(|(_, line)| *line)
-            .collect()
-    };
     for (path, line) in planted {
         for ending in ["\n", "\r\n"] {
-            let mut lines = allowed_in(path);
+            let mut lines = covering_lines_allowed_in(path);
             lines.push(line);
             let text = format!("fn a() {{{ending}{}{ending}}}{ending}", lines.join(ending));
             let found = covering_off_violations(path, &text);
@@ -9186,27 +9214,20 @@ fn only_the_windows_control_switches_covering_off() -> Result<(), Box<dyn std::e
     // Allowed: the listed lines in their files, declarations, comparisons,
     // the parameters, tuples and patterns named `covering` that the window
     // has, comments, test items and test files.
-    let mut allowed: Vec<(&str, &str)> = [COVERING_OFF_GIVEN, COVERING_ASSIGNED]
+    let mut allowed: Vec<(&str, &str)> = [COVERING_OFF_GIVEN, COVERING_OFF_READ]
         .into_iter()
+        .chain(COVERING_ASSIGNED)
         .chain(COVERING_VALUES)
         .collect();
     allowed.extend([
         ("garim-app/src/pipeline/mod.rs", "pub covering: Covering,"),
         (
             "garim-app/src/pipeline/output.rs",
-            "fn planned_bare_after_switch_back(pair: &Pair, covering: Covering) -> bool {",
-        ),
-        (
-            "garim-app/src/pipeline/output.rs",
             "covering == Covering::On && pair.plan.policy() == PolicyOutput::NotCovering",
         ),
         (
             "garim-app/src/pipeline/output.rs",
-            "if planned_bare_after_switch_back(pair, current.covering) {",
-        ),
-        (
-            "garim-app/src/pipeline/output.rs",
-            "let covering = context.shared.settings().covering;",
+            "if current.covering == Covering::On && policy == PolicyOutput::NotCovering {",
         ),
         (
             "garim-app/src/pipeline/status.rs",
@@ -9379,8 +9400,14 @@ fn only_the_windows_control_switches_covering_off() -> Result<(), Box<dyn std::e
     let off = product_src_lines(&everywhere, gives_off);
     assert_eq!(off, [entry(COVERING_OFF_GIVEN)], "{off:?}");
     let app = crate_sources("garim-app")?;
-    let assigned = product_src_lines(&app, assigns_covering);
-    assert_eq!(assigned, [entry(COVERING_ASSIGNED)], "{assigned:?}");
+    let mut named_off = product_src_lines(&app, |line| line.contains("Covering::Off"));
+    named_off.sort();
+    let expected_off = [entry(COVERING_OFF_READ), entry(COVERING_OFF_GIVEN)];
+    assert_eq!(named_off, expected_off, "{named_off:?}");
+    let mut assigned = product_src_lines(&app, assigns_covering);
+    assigned.sort();
+    let expected_assigned = COVERING_ASSIGNED.map(entry);
+    assert_eq!(assigned, expected_assigned, "{assigned:?}");
     let mut values = product_src_lines(&app, gives_covering_value);
     values.sort();
     let expected = COVERING_VALUES.map(entry);
@@ -9396,6 +9423,7 @@ fn only_the_windows_control_switches_covering_off() -> Result<(), Box<dyn std::e
     let mut imports = product_src_lines(&everywhere, imports_covering);
     imports.sort();
     let expected_imports = [
+        "garim-app/src/keeper.rs: use garim_core::{Covering, FaceLostSetting};",
         "garim-app/src/settings.rs: use garim_core::{CoverMargin, CoverStyle, Covering, FaceLostSetting};",
         "garim-app/src/window/app.rs: use garim_core::{Covering, FrameSize};",
         "garim-app/src/window/controls.rs: use garim_core::{CoverStyle, Covering};",
