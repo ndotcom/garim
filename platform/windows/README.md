@@ -577,6 +577,12 @@ What is tested where:
   module path Windows reports is printed), with a trailing backslash; refused
   for a sibling folder, with the environment's Program Files variables
   naming the probe's folder, and with a drive lookup that says "not fixed".
+  A run killed from outside leaves the test key
+  `HKLM\SOFTWARE\GarimTest-<pid>-probe` (one value, a path under the
+  temporary directory) and the tree under `%TEMP%`: the next run removes
+  the tree, and the key stays until it is removed by hand, as the HKLM
+  test key of the 64-bit view test does (a test key is deleted only by
+  the test that made it, when it returns).
 - `host_start_test`, the product's own step, on every machine: the test's
   image is not under Program Files, so it refuses (`NoPath`, or the
   refusal of this process's token), submits nothing, leaves the word at

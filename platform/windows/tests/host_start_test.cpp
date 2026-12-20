@@ -516,6 +516,22 @@ void a_program_files_that_is_no_plain_fixed_path_is_refused() {
       CHECK(false);
     }
   }
+  // The module path a rule that took off every trailing backslash would
+  // accept for two of them.
+  CHECK(!host_from(L"C:\\a\\Garim\\filters\\f.dll", L"C:\\a\\\\"));
+}
+
+// The text fills its buffer with no NUL: refused, and nothing past the
+// buffer is read (host_from's vector is exactly `chars` long).
+void a_program_files_text_without_its_terminator_is_refused() {
+  const size_t chars = 8;
+  std::vector<wchar_t> path(chars, L'a');
+  path[0] = L'C';
+  path[1] = L':';
+  path[2] = L'\\';
+  const std::wstring text(path.begin(), path.end());
+  CHECK(!host_path_from((text + kLayout + L"f.dll").c_str(), kNames,
+                        path.data(), chars));
 }
 
 // "C:\Program Files" + "\Garim\garim-app.exe" and its NUL: 37 characters.
@@ -1495,12 +1511,17 @@ void the_installed_layout_is_accepted_through_the_whole_read() {
     return;
   }
   std::printf("  the loader reported %ls\n", run.module);
+  CHECK(run.module[0] != L'\0');
   CHECK(std::wstring(run.module).compare(0, value.size(), value) != 0);
   CHECK(run.accepted);
   CHECK(std::wstring(run.request->line) == line_for(value));
 }
 
 void a_trailing_backslash_in_the_value_is_accepted_through_the_whole_read() {
+  if (!prepare_probe_tree()) {
+    CHECK(false);
+    return;
+  }
   ProbeRun run;
   if (!run_probe(g_probe.pf + L"\\", g_probe.file, says_fixed, run)) {
     return;
@@ -1512,6 +1533,10 @@ void a_trailing_backslash_in_the_value_is_accepted_through_the_whole_read() {
 // The read stopped at the rule: build_command_line, which writes the line
 // and the directory, did not run.
 void a_garim_filters_folder_the_value_does_not_name_is_refused() {
+  if (!prepare_probe_tree()) {
+    CHECK(false);
+    return;
+  }
   ProbeRun run;
   if (!run_probe(g_probe.pg, g_probe.file, says_fixed, run)) {
     return;
@@ -1547,6 +1572,10 @@ struct ProgramFilesVariables {
 // copies the environment is not stated), and name the folder the module is
 // in while the value names the sibling.
 void the_environment_is_not_read() {
+  if (!prepare_probe_tree()) {
+    CHECK(false);
+    return;
+  }
   ProbeRun run;
   const ProgramFilesVariables variables(g_probe.pf);
   if (!run_probe(g_probe.pg, g_probe.file, says_fixed, run)) {
@@ -1556,6 +1585,10 @@ void the_environment_is_not_read() {
 }
 
 void a_drive_that_is_not_fixed_is_refused_through_the_whole_read() {
+  if (!prepare_probe_tree()) {
+    CHECK(false);
+    return;
+  }
   ProbeRun run;
   if (!run_probe(g_probe.pf, g_probe.file, says_not_fixed, run)) {
     return;
@@ -2089,6 +2122,7 @@ int main(int argc, char **argv) {
   RUN(one_trailing_backslash_in_program_files_is_the_same_text);
   RUN(a_program_files_that_is_no_plain_fixed_path_is_refused);
   RUN(a_host_path_that_does_not_fit_is_refused);
+  RUN(a_program_files_text_without_its_terminator_is_refused);
   RUN(pacing_is_asked_before_anything_is_read);
   RUN(a_refusal_reads_no_path_and_submits_nothing);
   RUN(no_path_is_a_refusal);

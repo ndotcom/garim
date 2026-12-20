@@ -134,7 +134,8 @@ struct StartRequest {
 // generated header's names): where Windows keeps Program Files (root, key
 // and value), and the three names of the installed layout
 // <Program Files>\<directory>\<file> and
-// <Program Files>\<directory>\<filters>\<the filter>.
+// <Program Files>\<directory>\<filters>\<the filter>, none of the three
+// empty.
 struct ProductTarget {
   HKEY root;
   const wchar_t *key;
