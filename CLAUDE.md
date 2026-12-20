@@ -21,8 +21,8 @@ open (the preview), and sleeps afterwards.
    than the frame (the head 10 cm from the camera), and on small faces the lower lip's lower points can lie
    below the mask's edge: `privacy-invariants.md`), or a blur over its
    region, or the picture standing on a
-   frame in which it was masked or blurred (a candidate withheld or
-   released by the exception below may be in that frame); a mask kept on
+   frame in which it was masked or blurred (a face that did not count
+   then, below, may be bare in that frame); a mask kept on
    a turned face
    can leave the nose uncovered; such a frame may stand for up to 11
    seconds (1 second beside other masked faces) or be held for up to 60
@@ -32,23 +32,25 @@ open (the preview), and sleeps afterwards.
    picture the user chose in its place (or blurred when that cannot be
    drawn or no picture is held), and what the emoji or picture does not
    reach, lags behind or leaves transparent stays visible.
-   One stated exception, under every style above: in a frame that holds
-   a detected face confirmed by that frame, the first detection of a
-   track that is not confirmed (the first the cover policy has taken in
-   since it was last made anew) is not covered. An unconfirmed track of
-   which the cover policy has taken in one detection only since it was
-   last made anew, and which is then missed, has no cover while a
-   confirmed face is detected, or held since no earlier than it, even if
-   its one detection was covered; at its next detection it is covered as
-   any face. A late output loop may send such a frame again for at most
-   one second by its capture, and under the health-mask style such a
-   frame may stand as the standing picture for its bound (11 seconds)
-   (ADR-0004's amendment of 2026-12-20).
-   A brief loss (head turn, hand, partial exit) holds and enlarges the
-   cover for a grace period, except for an unconfirmed track of which the
-   cover policy has taken in one detection only since it was last made
-   anew, which is not held while a confirmed face is detected, or while a
-   confirmed face is held that was last detected no earlier than it. When a person is present but
+   Under every style above, a found face is one that counts: a detected
+   face whose record is confirmed (at least 0.3 seconds and three
+   detections, or confirmation inherited from a remembered place or,
+   for a new record, from the region of a held confirmed face), or
+   one whose record was made while the exemption was open: from a
+   start, or from a capture silence, up to and including the frame in
+   which a confirmed face is next detected; a record keeps this from its
+   making for as long as it lives, and a capture silence does not give
+   it to a record made before it. A detected
+   face that does not count is treated as not in the picture: beside a
+   covered face it is sent bare until it counts, and no status says so;
+   alone, the face-lost setting below decides the frame. A late output
+   loop may send such a frame again for at most one second by its
+   capture, and under the health-mask style it may stand as the standing
+   picture for its bound (11 seconds); it is never kept for "the last
+   covered frame held still" (ADR-0004's second amendment of
+   2026-12-20).
+   A brief loss (head turn, hand, partial exit) of a face that counts
+   holds and enlarges the cover for a grace period. When a person is present but
    the face stays lost, the output follows the user's setting: strong blur
    (default), a whole-frame cover (a solid black frame), the last
    covered frame held still (for at most 60 seconds, then the solid

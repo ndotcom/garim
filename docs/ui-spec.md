@@ -132,7 +132,9 @@ what is being sent, not "resting" (ADR-0012's amendment of 2026-12-04).
 
 While a bare face is being sent (the setting "show as is" with the face
 lost and an application reading, or the last frame sent that way) (bare
-faces sent by a setting; the candidate rule's are not marked), the
+faces sent by a setting; a face that does not count, bare beside a
+covered face, is not marked: the window and the tray go on saying that
+faces are covered, 7.0), the
 tray shows the Camera glyph, never a mask: it already means "your face is
 going out". The tooltip and the menu's first line carry the bare-face
 warning first (maintainer, 2026-12-02).
@@ -1343,14 +1345,12 @@ camera reads as not connected and is chosen again. The group's strings
 are drafts (English: "Camera", "Default camera", "Default camera
 (<name>)", "· not connected", "The camera in use changes after the
 video app disconnects").
-A brief face loss keeps the face covered under every style (not an
-unconfirmed track of which the cover policy has taken in one detection
-only since it was last made anew, once a confirmed face is detected or
-held since no earlier): under 마스크
+A brief face loss keeps a face that counts covered under every style (a
+face that does not count, 7.0, is not held): under 마스크
 the briefly lost face's region is blurred, a little larger, or the
-picture stands on an earlier frame drawn with every face masked or
-blurred (a candidate withheld or released by the exception above may be
-in that frame; at most 11 seconds when that face is the only masked one,
+picture stands on an earlier frame drawn with every face that counted
+masked or blurred (a face that did not count may be bare in that frame;
+at most 11 seconds when that face is the only masked one,
 1 second when others are masked); under the other styles the cover is
 held at the predicted place and enlarged. The grace period is not a
 setting.
@@ -1400,17 +1400,24 @@ next save.
 ### 7.0 Choosing 그대로 보여주기
 
 "그대로 보여주기" is the only setting under which a bare face is sent on
-purpose, so it is never chosen by moving through the list; apart from
-it, the candidate rule (a face at the first detection of an unconfirmed
-track (the first the cover policy has taken in since it was last made
-anew) beside a confirmed one, and an unconfirmed track of which the
-cover policy has taken in one detection only since it was last made
-anew, while missed); otherwise a found face is always covered; under
+purpose, so it is never chosen by moving through the list. Apart from
+it, a face that does not count is not covered (a face whose record was
+made after a confirmed face had been detected since the start or a
+capture silence (a new person, or the user's own face under a new
+track id outside its held or remembered region), until it is confirmed (at least
+0.3 seconds and three detections, or confirmation inherited from a
+remembered place or from the region of a held confirmed face); a
+capture silence does not change this for a record made before it
+(`privacy-invariants.md`, `Covered`); ADR-0004's second
+amendment of 2026-12-20): no status row marks it; beside a covered face it is bare
+for as long as it does not count, and the window and the tray go on
+saying that faces are covered; alone, the row is the face-not-found
+one. Otherwise a found face is always covered; under
 마스크 by its mask (nose and mouth, and the chin down to the mask's
 lower edge, which may leave the chin's lower end uncovered; the eyes
 stay visible by design), or by a blur over its region, or the picture
-stands on a frame in which it was masked or blurred (a candidate
-withheld or released by that rule may be in that frame). Choosing it by an arrow
+stands on a frame in which it was masked or blurred (a face that did
+not count may be bare in that frame). Choosing it by an arrow
 key, a click or an assistive action opens a confirmation; the choice
 is stored and sent only by the dialog's own button. Only this
 direction asks: leaving 그대로 보여주기 for another option applies at
@@ -1823,8 +1830,8 @@ fixed value as the camera select's guard in 7.)
 | Situation | Picture |
 | --- | --- |
 | Start-up (also while Garim is being started by an app reading the camera), device change, error | Neutral frame, no text |
-| Face found | Scene with the cover on every face, except a face at the first detection of a track that is not confirmed (the first the cover policy has taken in since it was last made anew), beside a detected confirmed face, in that frame (the candidate rule) |
-| Brief loss | Cover held and enlarged (not for an unconfirmed track of which the cover policy has taken in one detection only since it was last made anew, while a confirmed face is detected or held since no earlier) |
+| Face found | Scene with the cover on every face that counts; a face whose record was made after a confirmed face had been detected since the start or a capture silence is bare until it is confirmed (at least 0.3 seconds and three detections, or confirmation inherited from a remembered place or from the region of a held confirmed face), a capture silence not changing this for a record made before it; alone it is a face not found (7.0) |
+| Brief loss | Cover held and enlarged (for a face that counts) |
 | Person present, face not found | Whole picture strongly blurred (default); a solid frame or a background image, with nothing from the camera; or as is |
 | Nobody in the picture | The scene with the background effect |
 | Garim not running and not being started, or not started within the start-up allowance | Icon and "가림이 실행 중이 아니에요", in the system's language |
