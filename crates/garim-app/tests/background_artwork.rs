@@ -257,6 +257,18 @@ fn sources_faults(text: &str) -> Vec<String> {
     faults
 }
 
+/// `text` with its line ends as a CRLF checkout has them, whichever line
+/// ends it had.
+fn crlf(text: &str) -> String {
+    lf(text).replace('\n', "\r\n")
+}
+
+/// `text` with LF line ends, whichever line ends it had: a Windows runner
+/// checks the record out with CRLF.
+fn lf(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
 #[test]
 fn the_record_says_what_the_rule_asks() {
     assert_eq!(sources_faults(&sources_text()), Vec::<String>::new());
@@ -267,10 +279,14 @@ fn the_record_says_what_the_rule_asks() {
 /// an empty text lacks every required phrase.
 #[test]
 fn the_record_check_catches_a_placeholder_a_claim_and_reads_crlf() {
-    let text = std::fs::read_to_string(backgrounds_dir().join("SOURCES.md")).unwrap();
-    let crlf = text.replace('\n', "\r\n");
-    assert_eq!(sources_faults(&crlf), Vec::<String>::new());
-    assert_eq!(recorded_hashes(&crlf).len(), 24);
+    let text = lf(&std::fs::read_to_string(backgrounds_dir().join("SOURCES.md")).unwrap());
+    let crlf_text = crlf(&text);
+    assert_eq!(sources_faults(&crlf_text), Vec::<String>::new());
+    assert_eq!(recorded_hashes(&crlf_text).len(), 24);
+    // A checkout that is already CRLF (Windows runners) goes through the
+    // same conversion and comes out the same.
+    assert_eq!(crlf(&crlf(&text)), crlf(&text));
+    assert_eq!(recorded_hashes(&crlf(&crlf(&text))).len(), 24);
     let placeholder = format!("{text}\n[to be confirmed]\n");
     assert_eq!(
         sources_faults(&placeholder),
