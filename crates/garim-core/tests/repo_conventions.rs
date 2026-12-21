@@ -1885,8 +1885,19 @@ fn step_with<'a>(step: &[&'a str]) -> Vec<&'a str> {
 }
 
 /// Whether a key can skip a step or a job, or let it fail unseen.
+/// The key is read bare, as YAML reads it: `"if":`, `'continue-on-error':`
+/// and `if :` are those keys too (as `environment_problems` and
+/// `top_level_defaults_problems` read a quoted key).
 fn skips(key: &str) -> bool {
-    key.starts_with("if:") || key.starts_with("continue-on-error:")
+    let Some((name, _)) = key.split_once(':') else {
+        return false;
+    };
+    let name = name.trim_end();
+    let name = name
+        .strip_prefix(['"', '\''])
+        .and_then(|n| n.strip_suffix(['"', '\'']))
+        .unwrap_or(name);
+    matches!(name, "if" | "continue-on-error")
 }
 
 fn uses(step: &[&str], action: &str) -> bool {
@@ -6468,7 +6479,9 @@ const ATTACH_NEEDS: [&str; 4] = ["publish", "sign", "windows-setup", "release-fi
 /// `!cancelled()` would run them anyway), continued on a deeper line;
 /// `needs` not exactly [`PUBLISH_NEEDS`] and [`ATTACH_NEEDS`]; or a job
 /// `publish` needs with a job-level `if:` or `continue-on-error:` (a
-/// [`skips`] key), which would hide that build's failure from `publish`.
+/// [`skips`] key), which would hide that build's failure from `publish`,
+/// or whose `steps:` is not at the jobs' key indentation (keys indented
+/// deeper would escape that reading).
 fn status_function_problems(workflow: &str) -> Vec<String> {
     let lines = workflow_lines(workflow);
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
@@ -6506,10 +6519,13 @@ fn status_function_problems(workflow: &str) -> Vec<String> {
             problems.push(format!("no job has the key `{key}`"));
             continue;
         };
-        let found: Vec<&str> = keys_at(job, at + 2)
-            .into_iter()
-            .filter(|k| skips(k))
-            .collect();
+        let keys = keys_at(job, at + 2);
+        if !keys.contains(&"steps:") {
+            problems.push(format!(
+                "the job `{key}` has no `steps:` at the jobs' indentation"
+            ));
+        }
+        let found: Vec<&str> = keys.into_iter().filter(|k| skips(k)).collect();
         if !found.is_empty() {
             problems.push(format!(
                 "the job `{key}`, which `publish` needs, has {found:?}"
@@ -6593,7 +6609,34 @@ fn publish_and_attach_carry_no_status_function() -> Result<(), Box<dyn std::erro
             ),
             "the job `windows-setup`, which `publish` needs, has [\"continue-on-error: true\"]",
         ),
-    ];
+        // A job whose keys sit deeper than the jobs' indentation would
+        // hide them from the check above.
+        (
+            replace_in_job(&good, "macos-dmg", "\n    ", "\n      "),
+            "the job `macos-dmg` has no `steps:` at the jobs' indentation",
+        ),
+    ]
+    .into_iter()
+    .chain(
+        // YAML reads a quoted key, or one with a space before its colon,
+        // as the same key.
+        [("macos-dmg", "15"), ("windows-setup", "60")]
+            .into_iter()
+            .flat_map(|(key, minutes)| {
+                let timeout = format!("    timeout-minutes: {minutes}\n");
+                ["\"continue-on-error\": true", "'if': always()", "if : x"].map(|form| {
+                    (
+                        replace_in_job(&good, key, &timeout, &format!("{timeout}    {form}\n")),
+                        if key == "macos-dmg" {
+                            "the job `macos-dmg`, which `publish` needs, has"
+                        } else {
+                            "the job `windows-setup`, which `publish` needs, has"
+                        },
+                    )
+                })
+            }),
+    )
+    .collect::<Vec<_>>();
     assert_cases(
         status_function_problems,
         std::slice::from_ref(&good),
@@ -7778,7 +7821,30 @@ fn the_windows_setup_job_skips_no_step() -> Result<(), Box<dyn std::error::Error
             ),
             "the job `windows-setup` has `if: false`",
         ),
-    ];
+    ]
+    .into_iter()
+    .chain(
+        // YAML reads a quoted key, or one with a space before its colon,
+        // as the same key: at step level and at job level.
+        ["\"continue-on-error\": true", "'if': always()", "if : x"]
+            .into_iter()
+            .flat_map(|form| {
+                [
+                    (
+                        real.replace(fetch, &format!("{fetch}        {form}\n")),
+                        "the step `- name: fetch ONNX Runtime` has",
+                    ),
+                    (
+                        real.replace(
+                            "    timeout-minutes: 60\n",
+                            &format!("    timeout-minutes: 60\n    {form}\n"),
+                        ),
+                        "the job `windows-setup` has",
+                    ),
+                ]
+            }),
+    )
+    .collect::<Vec<_>>();
     assert_cases(windows_setup_skip_problems, &[real], &failing);
     Ok(())
 }
@@ -8845,7 +8911,19 @@ fn the_ci_installer_job_builds_the_arm64_setup() -> Result<(), Box<dyn std::erro
             edit(&tests, "      - name: installer tests\n        if: false\n"),
             "the step `- name: installer tests` has",
         ),
-    ];
+    ]
+    .into_iter()
+    .chain(
+        // YAML reads a quoted key, or one with a space before its colon,
+        // as the same key.
+        ["\"continue-on-error\": true", "'if': always()", "if : x"].map(|form| {
+            (
+                edit(&tests, &format!("{tests}        {form}\n")),
+                "the step `- name: installer tests` has",
+            )
+        }),
+    )
+    .collect::<Vec<_>>();
     assert_cases(ci_installer_problems, std::slice::from_ref(&good), &failing);
     Ok(())
 }
