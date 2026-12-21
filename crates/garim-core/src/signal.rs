@@ -77,9 +77,11 @@ pub(crate) const STAND_WITH_OTHERS: Duration = Duration::from_secs(1);
 /// that flickers does not flicker the picture (Garim's own value; the plan's
 /// precedent paragraph: OBS's noise gate hold, WebRTC's VAD hangover).
 pub(crate) const MINIMUM_STAND: Duration = Duration::from_millis(300);
-/// A face drawn blurred after it was shown masked stays untrusted at least
-/// this long (Garim's own value, the same precedents).
-pub(crate) const BLUR_DWELL: Duration = Duration::from_millis(300);
+/// After a face shown masked lost its mask in a live plan, it gets no mask
+/// slot and no landmark run for this long, so that its mask does not come
+/// and go (Garim's own value, the same precedents: OBS's noise gate hold,
+/// WebRTC's VAD hangover).
+pub(crate) const MASK_OFF_DWELL: Duration = Duration::from_millis(300);
 
 /// The cover policy's decision for one frame (ADR-0004).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

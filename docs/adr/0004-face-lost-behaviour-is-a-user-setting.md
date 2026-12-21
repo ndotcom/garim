@@ -1115,3 +1115,385 @@ under the mask style the picture may stand on such a frame for up to
 or a return elsewhere; a thing detected inside a briefly lost face's
 region may keep a cover), "이 규칙과 위의 비용으로 병합해도 됩니까?",
 the maintainer answered: "응" (2026-12-21).
+
+## Amendment, 2026-12-21: under the health-mask style a blur is drawn only until the hold's first mask
+
+This amendment lets a face that counts go uncovered under the
+health-mask style, on purpose, so it needs the maintainer's explicit
+approval (`privacy-invariants.md`). The line "Approval" at its end
+and the paragraph after it record it. (Entered by the coordinator on 2026-12-21; wording to be
+reviewed by the maintainer.)
+
+**The maintainer's words, in order.**
+1. 2026-12-20: "마스크 모드일 때, 얼굴 못찾으면 블러박스로 가리는 기능
+   그냥 없애자. 얼굴이 잠깐 보이는거 허용하는걸로 하자." ("In the mask
+   mode, let us just remove covering with a blur box when the face is not
+   found; let us allow a face to show for a moment.")
+2. 2026-12-20: "놓친 얼굴 블러박스도 빼버리자 그냥. 블러박스 자체가
+   불쾌한 것 같아." ("Let us just take out the lost face's blur box too.
+   The blur box itself seems unpleasant.") Asked whether that meant no
+   blur box at all under the mask style: "ㄴ". The coordinator told them
+   how it read that answer (no blur box at all under the mask style),
+   and they went on from that reading without correcting it; nothing
+   more than that is claimed for it.
+3. 2026-12-21, told that with no blur at all the user's face is wholly
+   bare for about 0.3 seconds at every start, and asked to choose between
+   no blur at all and a blur only until the first mask: "1. 라" (the
+   first mask).
+4. 2026-12-21: "임시빌드를 출근해서 내가 볼 수가 없어. 뭐가 바뀐거야?
+   네가 측정가능하면 그걸로 갈음해" ("I cannot look at a test build at
+   work. What changed? If you can measure it, let that stand in.")
+5. 2026-12-21, asked where a face shown without its mask is said (the
+   row too; the row and the tray; the preview's strip only): "ㄷ" (the
+   strip only).
+6. 2026-12-21, after the measurement, asked to choose between the rule
+   as built (another person who has no mask is not covered) and keeping
+   the blur on a detected face that has not worn a mask in this run
+   (recommended by the coordinator and the UI lane): "라" (as built).
+
+**Context.** The amendment of 2026-12-05 covers a face whose mask cannot
+be trusted by a blur over its region, or lets the picture stand. The
+second amendment of 2026-12-20 made every style cover only a face that
+counts, and said that the mask style's blur boxes were a second change,
+to be decided on its own. This is that change. The maintainer finds the
+blur box unpleasant to look at; at a start, though, removing it shows
+the user's own face bare until the first mask fits, so the blur stays
+until then.
+
+**The rule** (the health-mask style with the mask hold, while the
+landmark model is available).
+- Until the hold's first mask, nothing changes: a face that counts and
+  has no trusted mask is blurred over its region, or the picture
+  stands, as the amendment of 2026-12-05 says.
+- The *first mask* is the first frame whose plan masks some face (a
+  trusted mask planned and committed by the hold). It is the hold's
+  bookkeeping: a mask planned, not a mask drawn or sent.
+- From the frame after it, for as long as that hold lives, no blur is
+  drawn over a face region. Every region the plan would blur is left
+  as the frame is (the composite, with a background effect on), and a
+  mask region whose mask the cover cannot draw is left as the frame is
+  too. That is: the masked face itself when its mask cannot be trusted
+  (the picture stands first, within its bounds; after the bound the
+  face shows), or when the cover cannot draw a mask the policy trusted
+  (shown at once, live, with no standing picture, for as long as that
+  lasts); the enlarged region of a face that counts and
+  is not detected in this frame, within its grace period; a remembered
+  place of a face lost past its grace period; and a face detected now
+  that counts and has no mask (one that has just come to count, until
+  its mask is placed; a face beyond the two mask slots; a face too
+  small or too turned for a pose), for as long as that lasts.
+- The hold, and with it its first mask, is dropped by every Neutral
+  cause (an error on the hot path, a dropped token, a neutral window,
+  the start-up wait's neutral frame, covering switched off, a change to
+  another style or with the hold off), by a capture silence, a reset of
+  the policy and a new capture generation. The blur then returns until
+  the next first mask.
+- With the landmark model not available (it cannot be loaded, or its
+  stage is closed) no mask is ever planned, so faces stay blurred, as
+  "Decided on 2026-12-05" says. If it became unavailable inside a hold
+  that already had its first mask, faces would be blurred while it is
+  unavailable and the hold's bit would survive: from the first answered
+  frame no blur is drawn again without a new first mask (the test
+  `plan_without_model_after_the_first_mask_is_unmarked_and_the_next_answered_plan_is_marked`).
+  The product reaches the unavailable state only through a Neutral
+  cause or a reset, which drop the hold, as that test's comment says.
+- Under 흐림 with no matte the whole frame is strongly blurred, and
+  under 이미지 with no matte the picture alone is sent: a region left
+  undrawn there shows no unblurred camera pixel (under 이미지 none at
+  all) and the frame counts as covered.
+
+**Kept frames.** A frame in which a region was left as the frame is
+never kept for "the last covered frame held still". It may be kept for
+the standing picture and stood on within that picture's bounds (11
+seconds when the face whose mask lapsed is the only masked one, 1
+second with others), so the standing picture can show a face that
+counts without its mask. A live frame in which the cover could not
+draw a planned mask is not kept at all, and no stand follows on an
+earlier frame for it: that face shows at once (the policy, which
+trusted the mask, asks for no stand), unless the picture already stands
+for another face.
+
+**What is said.** While such a frame is sent, the strip under the
+picture in Garim's window says "A face isn't masked right now, so it
+is showing" (a draft), once the condition has lasted one second, and
+only while the window shows the picture. The main screen's row, its
+badge and the tray do not change: they go on saying faces are covered.
+The status records it as `published_unmasked`, and the log carries a
+field `unmasked` (a bool).
+
+**What stays.** Every other cover style; the hold switched off;
+`Neutral` and every `Err` path (the neutral frame at once, as before);
+"show as is"; 비활성; the start: no frame shows a face bare before a
+first mask that the rule before would have blurred. The policy's
+regions, outputs and stand requests are unchanged; it gains one bit per
+hold and one per plan, and the renderer decides what is drawn from the
+plan's bit.
+
+**State kept.** Per hold one more bit (whether its first mask has been
+planned), cleared with the hold; a bit on the plan (made with the
+landmark model's answers after the first mask) and a bit on a kept
+frame (a region was left undrawn in it). Bits only, no geometry, never
+logged or written.
+
+**What a viewer gets.**
+1. After the first mask, another person who counts and has no mask (a
+   face beyond the two slots, one whose mask does not pass its check)
+   is shown as is, for as long as that lasts, while the row and the
+   tray say faces are covered.
+2. The user's own face whose mask cannot be trusted (a head turned
+   aside, a hand): the picture stands first, up to 11 seconds alone or
+   1 second beside another masked face; then the face shows without
+   its mask until its mask passes the stricter start check again, and
+   for at least the 0.3-second dwell after it lost its mask in a live
+   frame.
+3. A face that has just come to count (a newcomer, after the 0.3
+   seconds of the second amendment of 2026-12-20) shows until its mask
+   is placed.
+4. A face that returns after no face was found. The hold and its first
+   mask survive frames decided `FaceNotFound` and `NoPerson` (the test
+   `the_bit_survives_no_person_and_face_not_found_frames`), and a face
+   lost past its grace period loses its mask (its record is no longer
+   shown masked and frees its slot). So when no face that counts was
+   detected for longer than the grace period (0.5 seconds,
+   `PolicyConfig::default` in `garim-core/src/signal.rs`), so none is held, and a face
+   then returns (the user looked down or away, or stepped out; someone
+   comes into a picture nobody was in), no blur is drawn and no picture
+   stands: the face is left as the frame is until its mask passes the
+   start check. While no face is found the output is the face-lost
+   setting's (the strong blur of the whole frame by default) (under
+   `NoPerson` the scene passes through with the background effect). Beside another face
+   that counts the same happens with no face-lost frame between: the
+   picture stands for at most the grace period, the remembered place is
+   left as the frame (cost 13), and the face that returns shows until
+   its mask passes the start check.
+5. The standing picture can be a frame in which a face that counted
+   was left without its mask; it is shown for up to its bound.
+6. The first mask is a planned one: if the pair that carries it is
+   dropped, or the cover cannot draw that mask, the next frame leaves
+   the face as the frame although no mask was ever seen (two tests pin
+   this).
+7. A trusted mask the cover cannot draw (no pose; a mask covering no
+   pixel fully) shows the face at once, with no standing picture,
+   unless the picture already stands for another face, after the first
+   mask; before this change it was blurred.
+8. A change of the mask's shape or colour while the picture stands
+   rebuilds the cover and ends the stand; the face then shows until its
+   mask is placed (until now it was blurred). The hold, and its first
+   mask, survive the change.
+9. Nothing says this while Garim's window is closed, which is how
+   Garim runs in a meeting, nor for a case shorter than one second.
+   The strip appears once the condition has lasted one second, with
+   gaps shorter than one second merged, and stays up to one second
+   after the condition ends.
+10. On Windows the rule that no bare face is sent by a setting while the
+    window is not shown (#874) does not reach it: this is not a setting.
+    This is a reading of #874's rule, "by a setting", not yet tried on
+    Windows.
+11. After an error, a camera reconnect, a capture silence or covering
+    switched off and on, the blur box returns until the next first mask.
+    A face lost and found again is not among these occasions (cost 4).
+    Before a capture silence or a device change is known, and while a
+    loop is late, the last sent frame, which may show a face left as the
+    frame, can be sent again (on macOS and Windows; sending the last
+    frame again is not built for Linux, issue #327) (for up to the capture timeout, or one
+    second when late), under the invariant's rule on sending a frame
+    again; after an error nothing is sent again.
+12. With the landmark model not available faces stay blurred.
+13. A held region or a remembered place left as the frame may hold a
+    face, a picture of one, or nothing: by the look below, about a third
+    of the time the user's own face, about a quarter nothing.
+14. A plan of `Covered` or `Holding` with no region inside the frame is
+    neutral and drops the hold: the blur returns until a mask.
+15. How often a capture timeout drops the hold in ordinary use is not
+    measured.
+
+**Considered options and precedent** (read at source on 2026-12-20,
+ideas only, nothing copied; the coordinator's note
+`mask-style-no-blur-box-precedent-2026-12-20.md`).
+- *No blur at all under the mask style* (the maintainer's first word,
+  item 2). Not taken: at every start the user's face is wholly bare for
+  about 0.3 seconds until its first mask (item 3).
+- *Only the lost face's blur removed.* Not taken: a found face would
+  still be blurred and the cover would switch between blur and nothing
+  (item 2).
+- *Keep the blur on a detected face that has not worn a mask in this
+  run* (recommended). Not taken, on the maintainer's word (item 6): it
+  needs a per-face bit in the policy's kept state and a new region
+  kind, and keeps a blur box for newcomers and third faces.
+- *What face overlays draw when the overlay cannot be placed.* Nothing:
+  MediaPipe's face effect renderer (google-ai-edge/mediapipe@e9957c0b,
+  `effect_renderer_calculator.cc` L57-61, the input frame copied out
+  unchanged), ARCore's Augmented Faces sample
+  (google-ar/arcore-android-sdk@a56a896d,
+  `AugmentedFacesActivity.java` L301-305, draws only while tracking),
+  the BytePlus Effects SDK's troubleshooting page (items 4 and 10),
+  blurcam's default mode (r3dg0d/blurcam@9a282f90, `src/tracking.cpp`
+  L141-159, `src/pipeline.cpp` L144), deface (ORB-HD/deface@09b670db,
+  `deface.py` L161-163) and EgoBlur (facebookresearch/EgoBlur@28133e56,
+  README L229-231: unblurred items are "expected"). Holding the overlay
+  for a while: Streamlabs facemask-plugin (stream-labs/facemask-plugin
+  @ac4808aa, `smll/DetectionResults.cpp` L26, L220-231: 30 detection
+  results), OpenSeeFace (5 frames), obs-detect (10 frames, tracking
+  on). A freeze as the user's choice: DeepFaceLive
+  (iperov/DeepFaceLive@fc7b787b, `StreamOutput.py` L38-45). Apart from
+  blurcam's opt-in fail-safe (a black box over the last known region or
+  a black frame while tracking is uncertain; next item), no source
+  read draws a substitute cover where the overlay cannot be placed:
+  Garim's blur box was its own. Garim now follows the overlays, with
+  its standing picture as its form of holding.
+- *Covering at a start until the effect is first good.* blurcam's
+  opt-in fail-safe (`src/pipeline.cpp` L104-116;
+  `include/blurcam/config.hpp` L15, L22) blacks out the whole frame
+  until two confirmed detection passes and does so again on any
+  uncertain frame; it is off by default. It agrees with covering the
+  start and disagrees with what follows: Garim does not cover again
+  after its first mask within the same hold. MediaPipe starts bare;
+  SORT and ByteTrack show the first frames' tracks at once. No source
+  read covers only until a first good overlay and never again in the
+  run: that shape is Garim's own, on the maintainer's word (item 3).
+- *Which failure is worse.* deface's issue #8
+  (https://github.com/ORB-HD/deface/issues/8) names flicker and a face
+  that slips through, and ranks the slip as worse; blurcam's README
+  (L10-12) warns "Never assume a missed face has been hidden" and keeps
+  its over-cover off by default. Garim takes the appearance side under
+  this style, as blurcam's default and the overlays do, and departs
+  from deface's ranking, on the maintainer's word (items 1 and 2).
+- This ADR's option "No fallback" was rejected because the mask would
+  drop on every turn of the head. This amendment moves the mask style
+  part of the way to it: a turned head still stands first.
+- Searches: those listed in the note (deface's issues for frames,
+  tracking, flicker; the clones above for lost, timeout, stale,
+  confirm, min_hits, hold, failsafe; Lens Studio and Effect House for a
+  lost face; ARKit's `isTracked`). No search aimed at "cover until the
+  first good overlay" beyond these.
+
+**How it was judged** (measured; the maintainer's item 4). 51 sample
+clips, 2022.3 seconds, replayed through the real pipeline in lockstep
+with this rule, the product's defaults (the mask style with its hold,
+the first mask shape, face lost set to strong blur, no background).
+The figures are of the direct count (at b0192c9b, from the
+measurement tool's per-frame flag; all 51 runs usable). Those marked
+"pass 1" come from an earlier pass that rebuilt the flag from the
+plans (at bd35fe2f); it undercounted three clips and, corrected,
+agrees with the direct count within three rows.
+- No row was left as the frame before a first mask, and no blur box
+  was drawn after one (the frame of the first mask itself is read from
+  the plans). Four clips never had a first mask and stayed blurred
+  throughout (one of extreme close-ups in which the landmark model
+  found no face).
+- A face region was left as the frame for 622.1 seconds (30.8 % of all
+  time; 17,222 rows), 493.9 seconds of it live and 128.1 seconds in a
+  standing picture, in 58 episodes: 2 under 0.3 seconds, 8 of 0.3 to 1
+  second, 14 of 1 to 3 seconds, 34 over 3 seconds; the longest 40.5
+  seconds. No table records how many people are in a clip; by clip
+  set, of the 10 ordinary clips 8 had 0 seconds, and of the 41 web
+  clips 13 had 80 to 99 % of the clip and 17 none (4 of these 17 never
+  had a first mask).
+- By cause, in rows (pass 1, corrected; a row can have several): a
+  face beyond the slots or one that has just come to count, 8,872; a
+  remembered place, 8,211; the face's own mask refused by its check,
+  1,882; a held region, 998; no pose, 5 (3 of them a misreading of a
+  pose that was there; at most 2).
+- The picture stood for 161.5 seconds in 199 stands, the longest 5.4
+  seconds; 133 of them stood on a frame kept with a region left as the
+  frame, in 3,348 stood rows (pass 1, corrected; the direct count
+  agrees on the 3,348 stood rows).
+- Looked at by eye, 78 sampled frames from the 23 clips that had pass-1
+  episodes and whose terms allow looking (two of them, 0.03 s each,
+  only by pass 1's misreading), weighted over 456.7 s of pass 1's
+  episodes before its correction (pass 1 then totalled 577.1 s; the
+  direct count is 622.1 s) (5 clips not looked at for their
+  no-derivatives or "internal measurement only" terms; they hold 136.6
+  seconds, 22 % of the direct total), so the shares are approximate:
+  of that time, about 34 % showed the user's own face
+  without its mask, about 29 % another real person's face only, about
+  13 % a picture, poster or reflection only, about 24 % no face at all.
+  Of 46 remembered places judged, 28 showed no face (an upper bound for
+  empty places), 11 a picture, 2 something that is not a face, 5 a
+  person still there.
+- Tables: the coordinator's notes, `first-mask-measure-2026-12-21/`
+  (`summary2.tsv`, `episodes2.tsv`; pass 1 corrected in `summary.tsv`,
+  the look in `look-tally.txt`).
+- Limits: lockstep cannot measure late or re-sent frames; the look was
+  by eye and without region coordinates; the stands were not compared
+  with main's. Only the first mask shape was measured; the trust test
+  refuses the second "about 1.7 times as often as the first (0.12 %
+  against 0.07 %; about four times before)" (ADR-0025), so under it
+  faces will be left as the frame more often. Some figures here were
+  corrected after the maintainer's approval, which was given on the
+  direct count (622.1 s, 30.8 %, 58 episodes), the single-speaker and
+  several-people summary as first written, and the by-eye shares: the
+  per-cause row counts, the count of stands on a frame kept with a
+  region left (133) and the number of clips looked at (23) are the
+  corrected ones.
+
+**Earlier lines of this ADR that this amendment changes.** Each holds
+until the hold's first mask, and while the landmark model is not
+available; after the first mask "blurred" reads "left as the frame",
+and "never bare" does not hold for a face whose mask is not drawn.
+- The amendment of 2026-12-05: rule 1, "A face without a trusted mask
+  is always covered by a blur over that face. … a found face is never
+  sent bare."; rule 2, "after that the picture is live again with that
+  face blurred"; rule 3, "A face found later is a new face, blurred
+  until its mask fits"; rule 4, "The picture may stand on any frame in
+  which every face was masked or blurred"; rule 5, "every other face is
+  blurred where it is"; rule 8, "and then that face is blurred"; the
+  Decision's "every other face (untrusted, not yet confirmed, beyond
+  the two, held, remembered) blurred over its cover region" and "A face
+  drawn blurred after wearing a mask stays blurred for at least 0.3
+  seconds" (it gets no mask for at least 0.3 seconds); "What this
+  changes in the rules": "or by a blur over its region", "the enlarged
+  region of a briefly lost face is blurred, not filled" and "one that
+  was DRAWN with every face masked or blurred"; costs 1 ("then is live
+  with a blur over that face until the mask fits"), 2 ("then the
+  blur"), 3, 12 ("A third face waits, blurred"), 13 ("that face is
+  blurred for the blur dwell"), 19 (the strip also says a face is
+  shown without its mask; still no row and no tray glyph) and 20
+  ("until then it is blurred"; the decided "then the face is
+  blurred"); the start score's "A face that gets no mask is blurred or
+  the picture stands; none is sent bare"; the Consequences' "a found
+  face is never bare".
+- Cost 11 of that amendment stands: a Neutral cause drops the hold, so
+  the frames after it are masked or blurred.
+- The amendment of 2026-12-13: "No kept frame is a bare one" (the
+  standing picture may keep a frame with a face left without its mask).
+  Its "one that does not is blurred" at the switch back stands: covering
+  off drops the hold.
+- The second amendment of 2026-12-20: "every sentence of this ADR on
+  the blur of a face that counts, on the standing picture's bounds and
+  on `Holding`'s blur stands as written" (the bounds stand; the blur
+  sentences are read as above).
+
+**Approval.** Approved by the maintainer on 2026-12-21: asked "이 규칙과
+위의 대가로 병합해도 됩니까?" with the rule, the costs then listed (see
+the next paragraph) and the measurement in their own language: "1. 응" (the "1." numbers the answer
+to the first of two questions asked together).
+
+**The maintainer's words after that approval** (2026-12-21). The list
+the maintainer was shown and approved with "1. 응" held ten costs:
+those numbered here 1, 2, 3, 5, 6, 8, 9, 10 and 12, and the first
+sentence of 11 (when the blur returns; its capture silence was not
+named in the list). The rule paragraph shown with
+that list also said that the place of a briefly lost face and a
+remembered place are not covered, which is what cost 13 restates. The
+red team of these sentences found costs 4 and 7 missing; they were put
+to the maintainer apart and answered as below. Costs 14 and 15 and cost
+11's sentence on a frame sent again were not put to the maintainer:
+they describe existing behaviour that this rule meets (a plan left with
+no region inside the frame; the unmeasured frequency of capture
+timeouts; the invariant's existing rule on sending a frame again), add
+no new kind of bare face, and were added by the coordinator for
+completeness.
+- Cost 4, a face that returns after no face was found. The coordinator
+  first asked with a wrong figure: it said the face had to be gone
+  "about 2 seconds"; the grace period is 0.5 seconds. On that figure
+  the maintainer chose to blur a return: "① ㄱ". Told the true figure,
+  and that the blur box would then come back at every look down or
+  away of more than half a second, and asked again to choose between
+  ㉠ blurring a return as a start is blurred (recommended by the
+  coordinator and the UI lane), ㉢ blurring it only when nobody was in
+  the picture, and ㉡ the rule as built ("돌아올 때 항상 얼굴이 잠깐
+  보입니다"), they answered "ㄴ", read as ㉡ and told back.
+- Cost 7, a trusted mask that cannot be drawn shows the face at once
+  with no standing picture (recommended to accept): "② 응".
+(Entered by the coordinator; wording to be reviewed by the maintainer.)

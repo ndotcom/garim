@@ -22,7 +22,10 @@ open (the preview), and sleeps afterwards.
    below the mask's edge: `privacy-invariants.md`), or a blur over its
    region, or the picture standing on a
    frame in which it was masked or blurred (a face that did not count
-   then, below, may be bare in that frame); a mask kept on
+   then, below, may be bare in that frame); from the frame after the
+   mask hold's first mask until the hold is dropped no blur is drawn
+   and a face whose mask is not drawn shows, on purpose, said only by
+   the window's strip (ADR-0004's amendment of 2026-12-21); a mask kept on
    a turned face
    can leave the nose uncovered; such a frame may stand for up to 11
    seconds (1 second beside other masked faces) or be held for up to 60
@@ -50,7 +53,9 @@ open (the preview), and sleeps afterwards.
    covered frame held still" (ADR-0004's second amendment of
    2026-12-20).
    A brief loss (head turn, hand, partial exit) of a face that counts
-   holds and enlarges the cover for a grace period. When a person is present but
+   holds and enlarges the cover for a grace period (under the
+   health-mask style after the hold's first mask, the picture stands
+   or the region is left as the frame). When a person is present but
    the face stays lost, the output follows the user's setting: strong blur
    (default), a whole-frame cover (a solid black frame), the last
    covered frame held still (for at most 60 seconds, then the solid

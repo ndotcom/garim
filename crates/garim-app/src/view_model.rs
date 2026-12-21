@@ -489,6 +489,7 @@ pub const STATE_IDS: &[&str] = &[
     "state-strip-mask-standing",
     "state-strip-mask-blurred",
     "state-strip-mask-unavailable",
+    "state-strip-mask-unmasked",
     "state-strip-background-waiting-blur",
     "state-strip-background-waiting-image",
     "state-strip-background-waiting-solid",
@@ -765,9 +766,10 @@ pub const fn own_note(
 
 /// Why the picture on screen, under the face-covered row, is not the live
 /// masked picture. None changes the row, its badge or the tray: in such a
-/// picture every face that counted in that frame was masked or blurred; a
-/// face that did not count was not (ADR-0004's second amendment of
-/// 2026-12-20).
+/// picture every face that counted in that frame was masked or blurred, or,
+/// under [`MaskNote::Unmasked`], is shown without its mask (ADR-0004's
+/// amendment of 2026-12-21); a face that did not count was not (ADR-0004's
+/// second amendment of 2026-12-20).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MaskNote {
     /// The picture is a kept frame the cover sends again while the mask
@@ -780,6 +782,10 @@ pub enum MaskNote {
     /// style and the landmark stage is closed: the mask style cannot be
     /// used until it is switched off and on or the camera starts again.
     Unavailable,
+    /// A face of the picture is shown as it is under the mask style while
+    /// the landmark stage works: its mask cannot be placed (yet), live or
+    /// in a kept frame the cover sends again.
+    Unmasked,
 }
 
 impl MaskNote {
@@ -790,6 +796,7 @@ impl MaskNote {
             MaskNote::Standing => "state-strip-mask-standing",
             MaskNote::Blurred => "state-strip-mask-blurred",
             MaskNote::Unavailable => "state-strip-mask-unavailable",
+            MaskNote::Unmasked => "state-strip-mask-unmasked",
         }
     }
 }
@@ -3299,6 +3306,7 @@ mod tests {
                 fallback: None,
                 published_stood: false,
                 published_mask_blurred: false,
+                published_unmasked: false,
                 background: crate::pipeline::BackgroundState::Off,
                 matte_available: false,
                 background_waiting: false,
@@ -3519,6 +3527,7 @@ mod tests {
                 fallback: None,
                 published_stood: false,
                 published_mask_blurred: false,
+                published_unmasked: false,
                 background: crate::pipeline::BackgroundState::Off,
                 matte_available: false,
                 background_waiting: false,
@@ -6183,6 +6192,7 @@ mod tests {
             fallback: None,
             published_stood: false,
             published_mask_blurred: false,
+            published_unmasked: false,
             background: crate::pipeline::BackgroundState::Off,
             matte_available: false,
             background_waiting: false,
@@ -6648,14 +6658,19 @@ mod tests {
     /// compiler enforces; the test beside them checks that the list and the
     /// match agree. A variant given an index and left out of the list still
     /// passes, so the list is kept by hand beside the match.
-    const MASK_NOTES: [MaskNote; 3] =
-        [MaskNote::Standing, MaskNote::Blurred, MaskNote::Unavailable];
+    const MASK_NOTES: [MaskNote; 4] = [
+        MaskNote::Standing,
+        MaskNote::Blurred,
+        MaskNote::Unavailable,
+        MaskNote::Unmasked,
+    ];
 
     fn mask_note_index(note: MaskNote) -> usize {
         match note {
             MaskNote::Standing => 0,
             MaskNote::Blurred => 1,
             MaskNote::Unavailable => 2,
+            MaskNote::Unmasked => 3,
         }
     }
 

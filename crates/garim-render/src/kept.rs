@@ -23,6 +23,10 @@ pub(crate) struct KeptFrom {
     /// alive, ADR-0004's second amendment of 2026-12-20): only such a frame
     /// may be frozen.
     pub(crate) all_detected: bool,
+    /// Drawn with a region left as the frame is (ADR-0004's amendment of
+    /// 2026-12-21), so a face may show in it without its mask: a stand on
+    /// it says so, and it is never `all_detected`.
+    pub(crate) undrawn: bool,
 }
 
 pub(crate) struct Kept {
@@ -61,15 +65,17 @@ impl Kept {
     /// `generation` captured at or after `not_before` and at most
     /// [`FREEZE_BOUND`] (the 60 s of `Cover`'s contract) before `time`; a
     /// frame captured after `time` has no known age and does not stand.
+    /// With the pixels, whether that frame had a region left undrawn.
     pub(crate) fn for_stand(
         &self,
         generation: CaptureGeneration,
         time: CaptureTime,
         not_before: CaptureTime,
-    ) -> Option<&[u8]> {
+    ) -> Option<(&[u8], bool)> {
         let from = self.from.filter(|from| from.time >= not_before)?;
         let age = time.checked_duration_since(from.time)?;
-        (from.generation == generation && age <= FREEZE_BOUND).then_some(&self.pixels[..])
+        let fits = from.generation == generation && age <= FREEZE_BOUND;
+        fits.then_some((&self.pixels[..], from.undrawn))
     }
 
     /// Copies `out`'s `rows` rows of `row_bytes` into the buffer and records
