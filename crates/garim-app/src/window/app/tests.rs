@@ -11497,25 +11497,34 @@ fn the_place_in_applications_shows_neither() {
 }
 
 /// Not asked (a Mac not offered the update, a check at start that did not
-/// pass), or asked of a reader that answers nothing: no place is read, so
-/// nothing is said.
+/// pass), or asked once of a reader that answers nothing: no place is read,
+/// so nothing is said. Each case says how many reads were asked and the
+/// state the place ends in.
 #[test]
 fn an_unread_place_shows_neither() {
     let cases = [
-        (Host::MacNotOffered, passed_verdict(), Some(elsewhere())),
+        (Host::MacNotOffered, passed_verdict(), Some(elsewhere()), 0),
         (
             Host::MacOffered,
             SelfVerdict::Off(SelfOff::Bundle(-67062)),
             Some(elsewhere()),
+            0,
         ),
-        (Host::MacOffered, passed_verdict(), None),
+        (Host::MacOffered, passed_verdict(), None, 1),
     ];
-    for (host, verdict, place) in cases {
+    for (host, verdict, place, asked) in cases {
         let mut run = one_face_unread().0;
         let _script = placed(&mut run, host, verdict.clone(), place);
         // Two covered passes, so a read that was asked has been taken.
         drawn_covered(&mut run);
         let tree = drawn_covered(&mut run);
+        let case = format!("{host:?} {verdict:?}");
+        assert_eq!(take_place_spawns(), asked, "{case}");
+        if asked == 0 {
+            assert!(matches!(run.app.place, PlaceRead::NotAsked), "{case}");
+        } else {
+            assert!(matches!(run.app.place, PlaceRead::Unread), "{case}");
+        }
         assert!(run.app.place_read().is_none(), "{host:?} {verdict:?}");
         assert!(!run.app.cannot_update_here(), "{host:?} {verdict:?}");
         assert!(!has_cannot_update(&run.app, &tree), "{host:?} {verdict:?}");
