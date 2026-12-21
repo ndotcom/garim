@@ -49,11 +49,7 @@ use garim_vision::{Detection, LandmarkCrop, SegmenterKind};
 
 /// Bounds every wait of the test thread; reaching it fails the test.
 /// Neither a `Probe` hold nor a scripted step's wait at a `Gate` is bounded
-/// by it; see `Probe::hold` and `Gate::wait`. One wait off the test thread
-/// is: with the preview on, `Setup::start`'s camera factory waits at most
-/// `GUARD` for the harness to ask for pictures; reaching it there fails
-/// nothing, the camera is made and the start-up frame goes out before the
-/// harness asked (why it is bounded: the comment there).
+/// by it; see `Probe::hold` and `Gate::wait`.
 pub const GUARD: Duration = Duration::from_secs(5);
 
 pub const WIDTH: u32 = 128;
@@ -2095,14 +2091,18 @@ impl Setup {
         // The output thread calls the camera factory first, and sends the
         // start-up neutral frame right after it. With the preview on, the
         // factory waits until the harness has asked for pictures, so that
-        // frame has one. The wait is bounded: if `Pipeline::start` fails
-        // after spawning the output thread, its drop joins that thread while
-        // the sender is still held here. `start_loop` does not come here.
+        // frame has one. Nothing bounds the wait: the harness's send ends it,
+        // and so does the sender's drop, which comes before the pipeline's
+        // on a test that unwinds after the start (see `release` below). One
+        // path is left to the runner's timeout: `Pipeline::start` failing
+        // after the output thread's spawn because a later thread cannot be
+        // spawned; its drop then joins that thread while the sender is
+        // still held here. `start_loop` does not come here.
         let (release, gate) = mpsc::channel::<()>();
         let gated = self.preview == Preview::On;
         let make_camera = move || {
             if gated {
-                let _ = gate.recv_timeout(GUARD);
+                let _ = gate.recv();
             }
             if let Some(report) = output_report {
                 let _ = report.send(("output", platform::current_thread_class()));
@@ -2149,6 +2149,10 @@ impl Setup {
             ),
         };
         let mut pipeline = started.unwrap();
+        // Declared after `pipeline`, so that on a test that unwinds here it
+        // drops first: the camera factory's wait ends before the pipeline's
+        // drop joins the output thread.
+        let release = release;
         let preview = pipeline.take_preview();
         if let Some(reader) = preview.as_ref().filter(|_| !self.preview_wanted_late) {
             reader.want(true);
