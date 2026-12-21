@@ -1121,7 +1121,7 @@ the maintainer answered: "응" (2026-12-21).
 This amendment lets a face that counts go uncovered under the
 health-mask style, on purpose, so it needs the maintainer's explicit
 approval (`privacy-invariants.md`). The line "Approval" at its end
-records it. (Entered by the coordinator on 2026-12-21; wording to be
+and the paragraph after it record it. (Entered by the coordinator on 2026-12-21; wording to be
 reviewed by the maintainer.)
 
 **The maintainer's words, in order.**
@@ -1254,14 +1254,14 @@ logged or written.
    `the_bit_survives_no_person_and_face_not_found_frames`), and a face
    lost past its grace period loses its mask (its record is no longer
    shown masked and frees its slot). So when no face that counts was
-   detected for longer than the grace period (so none is held) (0.5
-   seconds, `PolicyConfig::default` in `garim-core/src/signal.rs`) and a face
+   detected for longer than the grace period (0.5 seconds,
+   `PolicyConfig::default` in `garim-core/src/signal.rs`), so none is held, and a face
    then returns (the user looked down or away, or stepped out; someone
    comes into a picture nobody was in), no blur is drawn and no picture
    stands: the face is left as the frame is until its mask passes the
    start check. While no face is found the output is the face-lost
    setting's (the strong blur of the whole frame by default) (under
-   `NoPerson` the scene passes through as it is). Beside another face
+   `NoPerson` the scene passes through with the background effect). Beside another face
    that counts the same happens with no face-lost frame between: the
    picture stands for at most the grace period, the remembered place is
    left as the frame (cost 13), and the face that returns shows until
@@ -1294,7 +1294,8 @@ logged or written.
     A face lost and found again is not among these occasions (cost 4).
     Before a capture silence or a device change is known, and while a
     loop is late, the last sent frame, which may show a face left as the
-    frame, can be sent again (for up to the capture timeout, or one
+    frame, can be sent again (on macOS and Windows; sending the last
+    frame again is not built for Linux, issue #327) (for up to the capture timeout, or one
     second when late), under the invariant's rule on sending a frame
     again; after an error nothing is sent again.
 12. With the landmark model not available faces stay blurred.
@@ -1418,7 +1419,13 @@ agrees with the direct count within three rows.
   with main's. Only the first mask shape was measured; the trust test
   refuses the second "about 1.7 times as often as the first (0.12 %
   against 0.07 %; about four times before)" (ADR-0025), so under it
-  faces will be left as the frame more often.
+  faces will be left as the frame more often. Some figures here were
+  corrected after the maintainer's approval, which was given on the
+  direct count (622.1 s, 30.8 %, 58 episodes), the single-speaker and
+  several-people summary as first written, and the by-eye shares: the
+  per-cause row counts, the count of stands on a frame kept with a
+  region left (133) and the number of clips looked at (23) are the
+  corrected ones.
 
 **Earlier lines of this ADR that this amendment changes.** Each holds
 until the hold's first mask, and while the landmark model is not
@@ -1458,14 +1465,15 @@ and "never bare" does not hold for a face whose mask is not drawn.
   sentences are read as above).
 
 **Approval.** Approved by the maintainer on 2026-12-21: asked "이 규칙과
-위의 대가로 병합해도 됩니까?" with the rule, its costs and the
-measurement in their own language: "1. 응" (the "1." numbers the answer
+위의 대가로 병합해도 됩니까?" with the rule, the costs then listed (see
+the next paragraph) and the measurement in their own language: "1. 응" (the "1." numbers the answer
 to the first of two questions asked together).
 
 **The maintainer's words after that approval** (2026-12-21). The list
 the maintainer was shown and approved with "1. 응" held ten costs:
 those numbered here 1, 2, 3, 5, 6, 8, 9, 10 and 12, and the first
-sentence of 11 (when the blur returns). The rule paragraph shown with
+sentence of 11 (when the blur returns; its capture silence was not
+named in the list). The rule paragraph shown with
 that list also said that the place of a briefly lost face and a
 remembered place are not covered, which is what cost 13 restates. The
 red team of these sentences found costs 4 and 7 missing; they were put

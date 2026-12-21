@@ -199,12 +199,12 @@ that weakens one needs an ADR and explicit user approval.
   once, live. The hold and its first mask survive frames decided
   `FaceNotFound` and `NoPerson`, and a face lost past its grace period
   (0.5 seconds) loses its mask: so a face that returns after no face
-  that counts was detected for longer than that (so none is held) (the user
+  that counts was detected for longer than that, so none is held, (the user
   looked down or away, or stepped out; someone comes into a picture
   nobody was in) is left as the frame is, with no blur and no standing
   picture, until its mask passes the start check; while no face is
   found the output is the face-lost setting's (under `NoPerson` the
-  scene passes through as it is). Only the strip under
+  scene passes through with the background effect). Only the strip under
   the picture in Garim's window says so, after one second and while
   the window shows the picture; the row and the tray do not, and on
   Windows the rule for a window that is not shown does not replace it
