@@ -13,7 +13,8 @@
 //!
 //! Pacing (no sleep, no clock): deliver one frame, wait on the observer
 //! until one more frame was sent, assert, deliver the next. The guard of
-//! every wait only fails a test that would otherwise hang.
+//! every wait (the unbounded holds of the preparation and the segmenter
+//! aside) only fails a test that would otherwise hang.
 
 use std::num::NonZeroU8;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -45,7 +46,9 @@ use garim_vcam::{ReaderCount, SessionState, Signals, VirtualCamera as _};
 use garim_vision::hooks::{FaceSpec, eye_distances, plausible_face};
 use garim_vision::{Detection, LandmarkCrop, SegmenterKind};
 
-/// Bounds every wait; reaching it fails the test.
+/// Bounds every wait; reaching it fails the test. The holds of the
+/// preparation and of the segmenter are not bounded by it; see
+/// `Probe::hold_until_released`.
 pub const GUARD: Duration = Duration::from_secs(5);
 
 pub const WIDTH: u32 = 128;
