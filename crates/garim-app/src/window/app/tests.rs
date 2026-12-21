@@ -73,10 +73,10 @@ fn settings() -> pipeline::Settings {
 }
 
 /// The pass lease of the rigs' keepers. The rigs date their passes by the
-/// rig's clock ([`rig_pass`]), which falls behind the real clock the keeper
-/// reads, so on a loaded machine the last pass can lie more than
-/// [`PASS_LEASE`] behind the keeper's now: the keeper would then end the window's demand and
-/// renew it at the next pass, which re-arms a failed start, so a test that
+/// rig's clock ([`rig_pass`]), which does not follow the real clock the
+/// keeper reads, so the last pass can lie more than [`PASS_LEASE`] from the
+/// keeper's now: the keeper would then end the window's demand and renew
+/// it at the next pass, which re-arms a failed start, so a test that
 /// is not about the lapse would see a start it did not ask for. The lapse
 /// itself is pinned by `a_window_whose_passes_stop_ends_its_demand_after_the_lease`,
 /// on a clock only the test moves.
@@ -744,12 +744,14 @@ fn now() -> (Instant, SystemTime) {
 /// a second lies between the instants of its passes, and in the rig the
 /// composed-frame count moves only when a test delivers a frame; on the
 /// real clock a test that makes several passes after a delivery would
-/// lose its picture under load. The clock begins at the real now when
-/// first read; a plain pass moves it by the real time since the last
-/// plain pass, at most a millisecond, so that no load on the machine can
-/// put a second between two passes. Two passes can share an instant (a
-/// real gap of zero). A test that needs time to pass says how much, by
-/// arithmetic on [`rig_now`].
+/// lose its picture under load. A plain pass moves this clock by one
+/// millisecond, whatever the machine's speed: a thousand plain passes are
+/// a second of the rig's time, so a test that needs a live picture across
+/// more than that delivers a frame or steps explicitly. A test that needs
+/// time to pass says how much, by arithmetic on [`rig_now`]. The clock
+/// begins at the real now and wall time when first read, the only real
+/// reads it makes: an `Instant` cannot be made otherwise, and nothing
+/// asserts on their values.
 struct RigClock {
     /// The real instant the clock began at.
     base: Instant,
@@ -757,8 +759,6 @@ struct RigClock {
     wall: SystemTime,
     /// The clock's present instant.
     at: Instant,
-    /// The real instant of the last plain pass (or of the beginning).
-    real: Instant,
 }
 
 thread_local! {
@@ -766,34 +766,31 @@ thread_local! {
     static RIG_CLOCK: RefCell<Option<RigClock>> = const { RefCell::new(None) };
 }
 
-/// Runs `with` on this thread's clock, begun first if need be, given the
-/// real instant of the call.
-fn on_rig_clock<T>(with: impl FnOnce(&mut RigClock, Instant) -> T) -> T {
-    let real = Instant::now();
+/// Runs `with` on this thread's clock, begun first if need be.
+fn on_rig_clock<T>(with: impl FnOnce(&mut RigClock) -> T) -> T {
     RIG_CLOCK.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let clock = slot.get_or_insert_with(|| RigClock {
-            base: real,
-            wall: SystemTime::now(),
-            at: real,
-            real,
+        let clock = slot.get_or_insert_with(|| {
+            let base = Instant::now();
+            RigClock {
+                base,
+                wall: SystemTime::now(),
+                at: base,
+            }
         });
-        with(clock, real)
+        with(clock)
     })
 }
 
 /// The rig's present instant, without moving it.
 fn rig_now() -> Instant {
-    on_rig_clock(|clock, _| clock.at)
+    on_rig_clock(|clock| clock.at)
 }
 
-/// The instant of one more plain pass: the last one plus the real time
-/// since it, at most a millisecond.
+/// The instant of one more plain pass: the last one plus a millisecond.
 fn rig_pass() -> Instant {
-    on_rig_clock(|clock, real| {
-        let step = real.saturating_duration_since(clock.real);
-        clock.at += step.min(Duration::from_millis(1));
-        clock.real = real;
+    on_rig_clock(|clock| {
+        clock.at += Duration::from_millis(1);
         clock.at
     })
 }
@@ -802,22 +799,17 @@ fn rig_pass() -> Instant {
 /// distance from the base instant (the base wall for an earlier `at`), so
 /// that the monotonic and the wall gap the window compares are equal.
 fn wall_of(at: Instant) -> SystemTime {
-    on_rig_clock(|clock, _| clock.wall + at.saturating_duration_since(clock.base))
+    on_rig_clock(|clock| clock.wall + at.saturating_duration_since(clock.base))
 }
 
 #[test]
-fn a_plain_pass_never_moves_the_rigs_clock_back_or_by_more_than_a_millisecond() {
+fn a_plain_pass_moves_the_rigs_clock_by_one_millisecond() {
     let before = rig_now();
     let mut last = rig_pass();
-    assert!(last >= before, "the first pass went back");
-    for _ in 0..1000 {
+    assert_eq!(last, before + Duration::from_millis(1), "the first pass");
+    for _ in 0..5 {
         let next = rig_pass();
-        assert!(next >= last, "a pass went back");
-        assert!(
-            next.duration_since(last) <= Duration::from_millis(1),
-            "a pass moved the clock by {:?}",
-            next.duration_since(last)
-        );
+        assert_eq!(next, last + Duration::from_millis(1));
         last = next;
     }
 }
