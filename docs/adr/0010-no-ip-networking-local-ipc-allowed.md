@@ -88,6 +88,24 @@ running Garim the reopen event" is the coordinator's, in place of
 "activates": activation was not observed for a hidden accessory
 application).
 
+[Added 2026-12-21, by the maintainer's word of
+2026-12-21 (asked for their word on this event, one bit, "close now",
+from Setup to the Garim that started it, no data, with the limits of
+the update mode; answered "응"): a second named event on Windows, for the
+update only:
+`Local\me.netwalk.garim.update-<32 hexadecimal digits>`, made by the
+running Garim with the default security descriptor when it starts Setup
+for an update, its name passed to Setup on the command line. Setup's
+elevated instance of the same user opens it to set it and for nothing
+else (measured 2026-12-21: an elevated process of the same user set an
+event a non-elevated one had made; another account's process was not
+tried and is expected to be refused). It carries one bit, "close now";
+Garim reads nothing from it and acts on it only while it waits for a
+Setup it started itself. Garim makes it new: a name that already exists
+is an error and no update is started. Setup refuses a name without that
+prefix and form. (Entered by the coordinator; wording to be reviewed by
+the maintainer.)]
+
 Garim's two programs on Linux, the host and the camera helper
 (ADR-0022), read each other's presence from locks and from nothing
 else: beside the host's one-instance lock the configuration directory

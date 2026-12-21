@@ -132,8 +132,10 @@ such section says so.
 
 ### 1. Scope (the coordinator's own)
 
-macOS, in 0.1.0. Windows and Linux keep the manual check; every rule
-sentence below says "on macOS".
+macOS, in 0.1.0. Windows and Linux keep the manual check; [Changed
+2026-12-21 for Windows: see the amendment of that day below; Linux keeps
+the manual check. (Entered by the coordinator; wording to be reviewed by
+the maintainer.)] every rule sentence below says "on macOS".
 
 ### 2. Trust (the maintainer's, items 3 to 5)
 
@@ -1812,6 +1814,257 @@ that first carries this: a person's look at the real screen
 (`docs/release.md`), and inside the slice a measurement that a hidden
 Garim's passes stay under five seconds apart on a Mac with default
 energy settings.
+
+### Amendment, 2026-12-21: Windows updates inside the application
+
+Entered by the coordinator as this ADR's owner, on the maintainer's
+words of 2026-12-21 quoted below, from the UI lane's closed plan and
+design of the update path on Windows (`windows-update-path-plan-9.md`,
+`windows-update-path-design.md`, both in the maintainer's notes
+directory) and the Windows lane's Setup-side texts and notes
+(`win-update-setup-adr-texts.md`,
+`windows-update-setup-side-2026-12-21.md`). Section 1's "Windows and
+Linux keep the manual check" no longer holds for Windows; Linux keeps
+it.
+
+**The maintainer's words, 2026-12-21, verbatim, each with what was
+asked.**
+
+1. Asked how Windows updates (tell and open the releases page,
+   recommended; or install from inside Garim): "2. 일단 깃헙에서
+   자동으로 받아서 설치하게로만 러프하게 구현하고 나중에 서명들어가면
+   제대로 하는걸로 하자. 사용자 편의성은 그대로 유지".
+2. Asked what "자동으로" covers (with the setting on, an installed
+   release build checks and downloads by itself, and the install is one
+   press because Windows raises its own prompt): "1. 설치도 최대한
+   무클릭. 어쩔 수 없는것만 남김.". So nothing of Garim's own needs a
+   press; Windows' elevation prompt stays.
+3. Asked the default of 자동 업데이트 on Windows, with three choices
+   and the cost of "on" (an unsigned build connects, downloads and
+   raises the elevation prompt without the user ever having been
+   asked): "켜짐". A missing value counts as on; a value that cannot be
+   read counts as off.
+4. Asked whether an unpressed attempt is made once per version, the
+   version stored in the settings file: "2. 응". Asked for two to four
+   new `unsafe` exceptions (the direction; their sentences are shown
+   before the merge): "3. 응 괜찮아".
+5. Told of a notice line of 8 seconds before Windows' prompt: "1.
+   알았어", read as understood and as the recommendation taken, and told
+   back so.
+6. Asked about the release notes: "4. 그정도까지 빡세게 해야해? 적당히
+   안써도 될 것 같은데". The download page states the facts in short;
+   the full account of who could abuse the unsigned path stays in this
+   ADR and in the plan.
+7. On the first Windows release, earlier that day: "윈도우 첫 릴리즈는
+   서명없이".
+8. On a real Windows PC: "실제 윈은 일단 현재 상황에서 최대한 할 수
+   있는것만 하고 추후에 내가 별도 pc에서 테스트할게".
+
+**Two pieces.**
+
+- **Piece A (designed, being built): the pressed install.** The
+  manifest gains a table per target: `windows-x64` and `windows-arm64`
+  beside `macos-arm64`, each with the Setup file's name (ending in
+  `.exe`, the same character rule as the zip's), size and SHA-256. A
+  build reads its own target's table; an x64 build under emulation on
+  ARM64 Windows reads `windows-x64` (the Windows lane's Setup notes add
+  that the x64 Setup refuses an ARM64 machine, `ArchitecturesAllowed=x64os`,
+  so Setup cannot have installed such a build there). On Windows a
+  version is found by a press of "Check now", as today; a press of
+  Install downloads the Setup file the signature-verified release file
+  named, into `%LOCALAPPDATA%\me.netwalk.garim\update`, checks its size
+  and hash, and goes on to Setup under the conditions a pressed download
+  goes on under on macOS (the amendment of 2026-12-17 (third)); else the
+  file rests at Ready and a press starts Setup. Right before the start
+  the file is hashed AGAIN, on a thread of its own, through a handle
+  that shares only reading and is kept until Setup's first process has
+  ended. Garim then makes a new named event, starts Setup with
+  `/SILENT /SUPPRESSMSGBOXES /NORESTART /GARIMUPDATE=<event>
+  /GARIMHOST=<its process id>`, stays running, serves readers and shows
+  that Windows will ask for approval. Setup, approved at Windows'
+  prompt, makes its refusals, sets the event ("close now"), and Garim
+  closes itself unless it sees a known count of readers above zero.
+  After Setup has set the event, it starts `garim-app.exe
+  --update-outcome=<installed|in-use|failed>` at its end as the
+  original user, and that Garim opens on the Version screen with one
+  sentence for the outcome. A press is refused while a known count of
+  readers is above zero, and only in a release build that runs from
+  under Program Files (read from Windows' `ProgramFilesDir` value in the
+  64-bit view, as the filter reads it, ADR-0021); a copy elsewhere is
+  told a newer version exists and offered the releases page. One press
+  stores the version as tried (below). NOTHING happens by itself in
+  piece A.
+- **Piece B (design under way; not built): by itself.** The guard: an
+  installed release build under Program Files, and the setting
+  자동 업데이트, on by default (item 3); with any of these off nothing
+  connects or starts unasked. The schedule: macOS's (section 6 and its
+  amendments), with the download by macOS's rule. Before Setup is
+  started unasked: a line on the main screen for 8 seconds of being
+  drawn ("Version X is ready. Garim asks Windows to install it now"),
+  with one button, "Skip this version", begun only when the window
+  comes to be shown on its main screen with the input focus and a known
+  zero of readers that is fresh; every condition is asked again at the
+  end of the 8 seconds, and if one fails nothing is started and nothing
+  stored. One unpressed attempt per version, ever: the version is
+  stored in the settings file (`update-tried`) and read back before the
+  start, and is not started by itself again whatever the end (a
+  refusal, a failure, a decline at the prompt, "Skip this version");
+  a press still installs it. Not yet designed: where the line sits on
+  the main screen (the window has no measured room for it; a layout
+  decision for `docs/ui-spec.md`), and the freshness bound of the
+  reader count on Windows (piece B is briefed only after
+  `garim_vcam::reader_count_stale_after()` answers on Windows).
+
+**The new `unsafe` exceptions** (item 4): two, both in piece A, in
+`garim-app`'s `platform` module: the registry read of
+`ProgramFilesDir`; making, waiting on and closing the update event. The
+event needs no access list (measured, below), and the notice's length is
+a fixed constant, so the other two that were asked fall away. Their
+sentences in `rust.md` come with the pull request that builds them.
+
+**A second argument a release build accepts.** Section 3 (b) says release
+builds accept no `--self-check` argument "and none is added".
+`--update-outcome=<token>` is accepted by a release build on Windows: it
+is how Setup tells the restarted Garim what happened. The token is 1 to
+32 lowercase letters and hyphens and must be the only argument; three
+are known, a well-formed unknown one gives a general sentence, nothing
+else travels and no outcome runs a file found on disk. A start that
+carries a token and finds Garim already running exits quietly, without
+asking the running one to show its window. A forged token start can show
+an untrue sentence: a stated limit.
+
+**Where Windows differs from sections 2, 3 and 7, said plainly.** Until
+Setup is signed, the release file's signature is the ONLY check of the
+Setup on Windows: there is no counterpart of section 3 (b) (macOS has
+the system's signature check of the new app as a second), and "a release
+build" proves nothing about who built the file. So on Windows section
+2's sentence does not hold: a manifest alone, once signed, decides what
+is installed. The stated limits, from the plan and the Setup notes:
+
+- Whoever can get the release system to sign a manifest can have a
+  program run with administrator rights on every Windows PC on which the
+  user approves the prompt.
+- A program already running as the user can get administrator rights
+  behind a prompt Garim raised: by a library planted beside Setup in the
+  update directory, which the user can write (Inno's own defence against
+  it was not read); the held handle closes the swap of the Setup file
+  itself between the second hash and the elevated restart for the
+  running Garim's own start, and closes nothing else. Such a program can
+  also make the prompt appear (it can ask Garim to show its window, and
+  with piece B a shown window is what leads to the notice). The prompt
+  says "publisher not verified" for an honest update too, and comes at
+  every update.
+- With piece B the prompt can come during a call: on Windows no record
+  of a reader reads as a known zero, so a meeting that has chosen Garim
+  Camera with video off, a call on the physical camera, or one about to
+  start read as zero. What the rule gives is that it does not come while
+  a program is being fed Garim's picture.
+- The update mode exists only for a Garim not started elevated, on a
+  machine with account control on, and not under the built-in
+  Administrator account: Setup takes the mode only when it has a
+  non-elevated first process; otherwise it behaves as started by hand
+  and refuses (`in-use`, the host's own file held), and Garim tells the
+  user to run the installer. A standard user who approves with another
+  account's password cannot update this way (inferred, not measured).
+- A reader that takes a filter after Setup's last check: if it comes
+  after the probe and before Garim has closed, the install is refused
+  `in-use` after Garim has closed (the meeting saw "Garim is not
+  running" meanwhile; a Garim the filter started for that reader usually
+  holds the instance lock, so Setup's token start exits quietly, the old
+  version runs and nothing is said); if it comes during the copy, Inno
+  retries for about four seconds and stops with exit 5, and Setup starts
+  Garim with `failed`.
+- **A copy that stops part-way is not undone on Windows.** Inno's
+  roll-back undoes what that run created and does not restore files
+  already replaced (the Windows lane's reading, not confirmed at
+  source); the filters come first in Setup's file list, so a stop at the
+  second filter after the first was replaced can leave a mix of
+  versions. So this ADR's driver "a swap that fails must leave a working
+  Garim or none, never a broken one" does NOT hold on Windows. What the
+  user is told: Garim is started with `failed` and says that the update
+  did not finish and that the installer is to be run from the releases
+  page; if the mixed files do not start, nothing is said and the user
+  runs Setup.
+- A Setup that is killed or crashes after it has set the event leaves no
+  Garim running and no word. A Garim that only closed slowly past
+  Setup's 30-second wait is started with `failed`; one that holds the
+  lock through the token start's retries (about 3.5 s) and ends after
+  them leaves no Garim until it is started again.
+- If the user quits Garim while the prompt waits and approves later,
+  Setup installs and starts no Garim (it starts one only after it set
+  the event); a reused process id can turn that into `host-not-asked`
+  with nothing said.
+- Smart App Control, where it is on, may block the unsigned Setup; the
+  start then fails and Garim says the update was not installed.
+- Every Setup exit other than 0 and 7 reads as "not installed" (a
+  second Setup refused by its mutex: 1; the consent program ended from
+  outside: 1, measured; a cancel: 2 by Inno's source; a copy stopped:
+  5). The version stays stored.
+
+**What Setup does** is in ADR-0027's brackets of 2026-12-21 (the update
+mode, the session check, the three refusal tokens, the Inno Setup
+versions), and **the update event** in ADR-0010's bracket of that day;
+they are not repeated here.
+
+**The files and the directory.** The update directory on Windows is
+`%LOCALAPPDATA%\me.netwalk.garim\update` (the cache directory under
+Garim's bundle identifier, as on macOS). It holds the Setup file under
+its signed name and its `.part` while it downloads, created new (an
+existing file is refused); it is emptied by deleting the files that
+match the target's name rule, never by renaming, at each start that
+opens the window and again before each download; an emptying that fails
+skips that one download only. One key is added to the settings file,
+`update-tried`, written only by the updater and never by a save of the
+user's settings: a trace of update activity on disk. Nothing else is
+written. Garim starts Setup and nothing else; it does not start it
+inside a job that ends its processes when Garim exits.
+
+**Measured in the Windows lane's guest, 2026-12-21** (Windows 11 ARM64,
+build 26300, an Insider build; one measurement each unless said):
+
+- An elevated process of the same user opened, with `EVENT_MODIFY_STATE`
+  alone, and set a `Local\me.netwalk.garim.update-<32 hex>` event that a
+  medium process of an administrator account had made with default
+  security; the maker's wait returned. Another account was not
+  measurable there.
+- With the starting process holding the Setup file open for reading,
+  sharing only reading, for the whole run: Setup started, restarted
+  itself elevated, installed, exit 0.
+- While Setup runs from a user-writable folder, a same-user program's
+  DELETE of its file is refused, a write over it is refused, a RENAME
+  succeeds.
+- The loader lived until the elevated install ended and returned its
+  result (0 after 14 s; 7 for a refusal), with approval set to no
+  prompt.
+- With a scratch Inno script, `ExecAsOriginalUser` from Setup's last
+  step ran the program as the same user at medium integrity when Setup
+  had restarted itself from a non-elevated process, and at high
+  integrity when Setup was started already elevated (the difference the
+  mode's condition exists for); a custom `/NAME=value` switch survives
+  Setup's elevated restart.
+- The elevation prompt came at once with the asking program in front
+  (the consent program after about 1.7 s, the secure desktop about 0.5 s
+  later) and with Notepad in front (about 2.6 s and 3.8 s); nothing was
+  approved. The consent program ended from outside: Setup's first
+  process returned 1.
+- A scratch Setup waiting 20 s under `/SILENT`: Windows' hung-window
+  test said "not responding" from about 5 to 9 s on, while nothing on
+  screen changed, also after two clicks injected from an elevated
+  process.
+- Today's x64 host under emulation, no camera, asked to close: it ended
+  2.8 s later, exit 0 (one run).
+
+**Rows that need a person at a real PC** (the maintainer's separate PC,
+item 8): the exit code after "No" at the prompt; a person's click or
+drag on Setup's window while it waits; a prompt approved by the same
+user, and as whom Garim is then started; approval with another
+account's password. Not measured and relied on, in the plan's list:
+exit codes 2 and 5 and the suppressed boxes' defaults (source only); the
+roll-back's reach; the host not holding its filters while capturing;
+the host's worst exit time with a camera and a reader; how late Windows
+releases a dead process's instance lock.
+
+(Entered by the coordinator; wording to be reviewed by the maintainer.)
 
 ## Pros and Cons of the Options
 
