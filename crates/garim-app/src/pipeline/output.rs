@@ -1785,6 +1785,28 @@ mod tests {
         assert_eq!(age_limit(limits, &live, off), limits.output_limit);
     }
 
+    /// The face-lost setting is part of the settings `may_hold` compares
+    /// whole: a frame held under "show as is" is not sent again under
+    /// another face-lost setting.
+    #[test]
+    fn settings_with_another_face_lost_are_other_settings() {
+        let as_is = Settings {
+            face_lost: FaceLostSetting::ShowAsIs,
+            ..settings()
+        };
+        let held = Held {
+            policy: PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs),
+            settings: as_is,
+            ..held()
+        };
+        let blurred = Settings {
+            face_lost: FaceLostSetting::StrongBlur,
+            ..as_is
+        };
+        assert!(may_hold(&held, as_is, 3, false, false), "the premise");
+        assert!(!may_hold(&held, blurred, 3, false, false));
+    }
+
     /// The output for `context`, with the neutral frame sent after its
     /// start, so the next pair the driver takes may be held. `cover` makes
     /// the cover for any render settings.

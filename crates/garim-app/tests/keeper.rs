@@ -7743,7 +7743,10 @@ fn under_the_covering_switch_covering_off_becomes_on_while_not_shown_and_off_aga
 
 /// Windows' value, both switches on, with the user's covering off AND
 /// "show as is": while not shown the loop holds covering on and the strong
-/// blur; a drawn pass gives it the user's settings again.
+/// blur; a drawn pass gives it the user's settings again. After the drawn
+/// pass the frame shows only that covering is off again: the face-lost
+/// value is not visible under covering off (the "show as is" tests show
+/// its return).
 #[test]
 fn under_both_switches_covering_off_and_show_as_is_become_covering_on_and_strong_blur_while_not_shown()
  {

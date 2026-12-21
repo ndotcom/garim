@@ -4533,9 +4533,11 @@ mod tests {
         assert_eq!(crate::pipeline::tests::settings_of(&handle), marker);
     }
 
-    /// The call itself stores the default into the running loop: when
-    /// `not_shown` returns, the loop's settings already say the strong
-    /// blur, whatever the keeper's thread has done since.
+    /// When `not_shown` returns, the running loop's settings say the strong
+    /// blur: the call itself stores it. This test does not hold the
+    /// keeper's thread; the integration tests that hold it
+    /// (`tests/keeper.rs`, the gate's "in the call" tests) prove that no
+    /// turn is needed.
     #[test]
     fn not_shown_stores_the_default_into_the_loop_before_it_returns() {
         let mut user = crate::settings::UserSettings::default().pipeline(false);
