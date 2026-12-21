@@ -352,16 +352,28 @@ unsigned image from it, and uploads the page as the artifact
 "garim-macos-arm64-unsigned-dmg"; `fetch-licence-page.sh` finds the job
 and the page's artifact by those names, so a rename in the workflow breaks
 it. The workflow's jobs `publish`, `sign` and `attach` run only on a
-tag's push, never on a manual run. `publish` needs `macos-dmg` and makes
-the draft release with generated notes, holding no file; `attach` needs
-`publish` and `sign` and attaches the four signed files to the draft (the
-signed image, the update zip and their two `.sha256` files). The signed
-update manifest (`garim-update.txt`) is attached later by the workflow
-`sign-update.yml`, started by hand on the tag. The page and the unsigned
-image are never attached; the Linux archives and the Windows Setups are
-built as checks and not attached. What the draft must hold before it is
-published is checked as `docs/release.md` says ("Check the draft before
-publishing").
+tag's push, never on a manual run. `publish` needs `macos-dmg`,
+`windows-setup` and `release-files`, and makes the draft release with
+generated notes, holding no file; when one of the three failed, timed
+out or was cancelled, no draft is made. `attach` needs `publish`, `sign`,
+`windows-setup` and `release-files`. It downloads the signed macOS
+artifact ("garim-macos-arm64-signed") and the Windows artifact
+("archive-windows-x64") by name into one directory and, while the draft
+is still empty, checks the files with `scripts/check-draft.sh` (exactly
+the release's files, each `.sha256` right, the Setup the one
+`windows-setup` hashed). It then attaches the four signed macOS files
+(the signed image, the update zip and their two `.sha256` files) and the
+x64 Setup with its `.sha256` in one `gh release upload`, never with
+`--clobber`, and fails unless the draft read back holds every one of
+them. The signed update manifest (`garim-update.txt`) is attached later
+by the workflow `sign-update.yml`, started by hand on the tag with the
+inputs `zip_sha256` and `setup_x64_sha256`; it signs one manifest with a
+table for each target of `scripts/release-targets`. The page and the
+unsigned image are never attached; the Linux archives are built as
+checks and not attached, and an ARM64 Setup is not built by this
+workflow (CI's installer job builds and tests it). What the draft must
+hold before it is published is checked as `docs/release.md` says ("Check
+the draft before publishing").
 
 The signed image is made within 90 days of the tag's push, the default
 time GitHub keeps a run's artifacts. After that the page is gone, and the
