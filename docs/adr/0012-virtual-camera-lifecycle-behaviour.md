@@ -1309,3 +1309,45 @@ once and before the cure (the system's log of its extension daemon and
 of the launch service around the replacement); a day later it may be
 gone.
 
+
+## Amendment, 2026-12-21: a release Garim outside `/Applications/Garim.app` goes on and says so
+
+A release Garim that does not run from `/Applications/Garim.app` and
+finds a Garim Camera installed goes on with it (the gate's "the driver
+cannot say: not an installed bundle" case of the amendment of
+2026-12-09, written for development runs, is also the decided
+behaviour for such a copy) and says, on its main screen and on its
+Version screen, that it cannot update itself (`docs/ui-spec.md`).
+
+Found in the update rehearsal of that day: a quarantined Garim started
+from its disk image, or copied into Applications by anything but a
+drag in Finder, is run by macOS from a random read-only place
+(translocated); it covered, used the older installed extension, never
+replaced it, would never install an update, and its Version screen
+said "up to date". The rule that decides is the updater's own ("the
+install place was read and it is not `/Applications/Garim.app`"), so
+nothing new is detected; the set-up's wider rule (any `.app` under
+`/Applications`) is left as it is, because narrowing it would stop a
+renamed or nested Garim from installing its camera: such a copy is
+told on the Version screen.
+
+Considered: blocking the camera until Garim is moved, which the one
+precedent read on that point does (OBS blocks its virtual camera
+outside `/Applications`, even where an older extension would work);
+and moving itself (LetsMove, LuLu), which needs an administrator's
+password where `/Applications` cannot be written, and Garim asks for a
+password nowhere (ADR-0029). No precedent was found in favour of "the
+camera goes on"; Camo, NDI and Loopback were not searched. Decided by
+the coordinator against that precedent, for the product's purpose
+(maintainer, 2026-12-03: a cover that fails to appear is a failure as
+a bare face is): a user minutes before a call is served by a cover
+that works and a sentence. The cover policy is unchanged. The
+maintainer was told the same day and may reverse it.
+
+Costs: a new host runs with an older extension for as long as its user
+leaves it so (the amendment of 2026-12-10 already accepts that pairing
+during an update that waits for approval), so a release that changes
+what the two exchange must not rely on it (`docs/release.md`, "Before
+a tag"); the strip can be closed and the tray says nothing; a Garim at
+`/Applications/Garim.app` that its user cannot write also never
+updates and says so only when a newer version is found.

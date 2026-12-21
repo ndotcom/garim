@@ -732,6 +732,17 @@ the update rehearsal's list.)
   than 8 days. A schedule GitHub
   disabled after 60 days without activity in the repository is enabled
   again (Actions, the workflow, "Enable workflow") and run by hand.
+- If the release changes anything the host and the camera extension
+  exchange (the ring's header or layout, the status and settings
+  messages, a pixel format), it does not rely on an older installed
+  extension working with the new host: a Garim that does not run from
+  `/Applications/Garim.app` keeps the installed extension for as long
+  as its user leaves it there (ADR-0012's amendment of 2026-12-21), and
+  a user who approves the new extension late runs the same pairing
+  meanwhile. Such a release either keeps the old format readable by the
+  new host or makes the new host refuse an extension of the older
+  format and say so; that is decided in the release's ADR before the
+  tag.
 
 ## The weekly runtime-rule check
 
