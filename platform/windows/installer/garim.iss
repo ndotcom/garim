@@ -18,16 +18,19 @@
 ;                     address of their own, stand in for the exit code of
 ;                     Microsoft's installer, run the rule for Microsoft's
 ;                     package on a file of their choice, compare the
-;                     signer's name with another (never the root), and
-;                     adds log lines of their own
+;                     signer's name with another (never the root), stand
+;                     in for Inno Setup's non-elevated first process and
+;                     shorten the wait for Garim's end in the update mode,
+;                     and adds log lines of their own
 ; and names the output with ISCC's /F.
 ;
 ; What it does: installs into C:\Program Files\Garim and nowhere else,
 ; registers both filters through the regsvr32 of their architecture, reads
 ; both registry views back before the installation can no longer be rolled
 ; back, adds one Start-menu entry for every user, and starts no program of
-; Garim's. When Microsoft's C++ runtime is missing, a run with a window
-; offers a button; only after the user presses it does Setup download
+; Garim's except in an update started by Garim (below). When Microsoft's
+; C++ runtime is missing, a run with a window offers a button; only after
+; the user presses it does Setup download
 ; Microsoft's package from Microsoft's address, copy it into a directory
 ; of its own under Program Files, run it there if it is Microsoft's
 ; redistributable, and remove that directory (ADR-0010's amendment of
@@ -44,9 +47,31 @@
 ; programs of the user's own session. The uninstaller refuses in-use the
 ; same way, before it removes anything, with exit code 1. No program is
 ; ever closed. No log is written unless /LOG is given.
+;
+; An update started by Garim (ADR-0027, ADR-0029, ADR-0010): Garim passes
+; /GARIMUPDATE=<event name> and /GARIMHOST=<its process id> in a silent run
+; with /SUPPRESSMSGBOXES. Setup takes that mode only when it also has a
+; non-elevated first process (UpdateMode); otherwise the switches mean
+; nothing. In the mode it refuses update-arguments when the two are not
+; whole, right after close-applications; after the downgrade check it
+; probes the two filters (in-use, naming nobody), then, only for a process
+; of its own session whose program is the installed host, sets Garim's
+; event and waits up to 30 seconds for that process to end
+; (host-not-asked, host-stayed), and probes all three files as above.
+; Garim closes itself when its event is set; Setup closes nothing. When it
+; has set the event, Setup starts {app}\garim-app.exe
+; --update-outcome=installed|in-use|failed at its end, through Inno
+; Setup's non-elevated first process (StartGarimAfterUpdate).
 
 #if VER < EncodeVer(6,7,1)
   #error Inno Setup 6.7.1 or later is required
+#endif
+; The update mode rests on Inno Setup's own parameter /SPAWNWND= and on
+; how ExecAsOriginalUser uses it, read at tag is-6_7_1 and found the same
+; in 6.7.2, 6.7.3 and 6.7.4; a newer Inno Setup is refused until it has
+; been read too.
+#if VER >= EncodeVer(6,7,5)
+  #error Inno Setup above 6.7.4 has not been read for the update mode: the mode trusts Inno's /SPAWNWND= parameter (garim.iss, UpdateMode). Compare Setup.MainFunc.pas (RespawnSetupElevated, the parameter parse, ExpandParamConst) and Setup.SpawnClient.pas with tag is-6_7_4, run the update row on a logged-on desktop, then raise this bound.
 #endif
 
 #ifndef AppVersion
@@ -304,6 +329,24 @@ const
   // PROCESS_QUERY_LIMITED_INFORMATION: enough to read a process's image
   // path, and granted for more processes than a fuller right.
   ProcessQueryLimitedInformation = $1000;
+  // The update mode (UpdateMode): the two switches Garim passes, the form
+  // of its event's name (the prefix, then that many lowercase hexadecimal
+  // digits; ADR-0010) and the argument Garim is started with again.
+  UpdateEventSwitch = 'GARIMUPDATE';
+  UpdateHostSwitch = 'GARIMHOST';
+  UpdateEventPrefix = 'Local\me.netwalk.garim.update-';
+  UpdateEventDigits = 32;
+  UpdateOutcomeArgument = '--update-outcome=';
+  // How long Garim is given to end once asked: Mozilla's updater waits as
+  // long for its parent (PARENT_WAIT, updater.cpp L88-91 at 916acd6c), and
+  // Restart Manager's shutdown allows a program as much before it forces
+  // it (Microsoft's page of that function).
+  HostExitBoundMs = 30000;
+  // SYNCHRONIZE, EVENT_MODIFY_STATE, WAIT_OBJECT_0, ERROR_INVALID_PARAMETER.
+  ProcessSynchronize = $00100000;
+  EventModifyState = $0002;
+  WaitObject0 = 0;
+  ErrorInvalidParameter = 87;
 
 type
   // One program Restart Manager lists as holding a file, as
@@ -367,6 +410,11 @@ var
   // A removal of RunDir has failed and none has succeeded since, so the
   // log says when one does.
   RunDirRemovalFailed: Boolean;
+  // The update mode: Garim's event was set (AskHostToClose), so Garim is
+  // started again at the end; the last probe refused after that; the
+  // install step completed (ssPostInstall). RefusalToken cannot tell the
+  // end of the run the second: it is cleared when the page changes.
+  UpdateAsked, UpdateLastProbeHeld, InstallDone: Boolean;
 
 // Setup is a 32-bit program, so pointers are Cardinal.
 function GetNamedSecurityInfoW(ObjectName: String; ObjectType: Integer; SecurityInfo: Cardinal;
@@ -395,6 +443,13 @@ function OpenProcess(Access, Inherit, ProcessId: Cardinal): Cardinal;
   external 'OpenProcess@kernel32.dll stdcall';
 function QueryFullProcessImageNameW(Process, Flags: Cardinal; Name: String; var Size: Cardinal): Boolean;
   external 'QueryFullProcessImageNameW@kernel32.dll stdcall';
+// The update mode's event and the wait for Garim's end.
+function OpenEventW(Access, Inherit: Cardinal; Name: String): Cardinal;
+  external 'OpenEventW@kernel32.dll stdcall';
+function SetEvent(Event: Cardinal): Boolean;
+  external 'SetEvent@kernel32.dll stdcall';
+function WaitForSingleObject(Handle, Milliseconds: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
 // Restart Manager, delay-loaded so that Setup and the uninstaller start
 // without it: a call then raises an exception, which ReadHolders catches.
 // A String passed by value hands over its characters, which the callee
@@ -949,19 +1004,20 @@ begin
     Result := DLLGetLastError = ERROR_SHARING_VIOLATION;
 end;
 
-// Whether any guarded file stays held over the rounds Inno Setup's own
-// copy would wait, all three probed each round: a reader that shares no
-// write access and lets go within them is waited out, a loaded image is
-// not. The page does not repaint while it waits (a script cannot process
-// messages), about four seconds at most.
-function AnyHeld: Boolean;
+// Whether any guarded file from First (GuardedFile's numbers: 0 all three,
+// 1 the two filters) stays held over the rounds Inno Setup's own copy
+// would wait, each probed each round: a reader that shares no write access
+// and lets go within them is waited out, a loaded image is not. The page
+// does not repaint while it waits (a script cannot process messages),
+// about four seconds at most.
+function AnyHeld(First: Integer): Boolean;
 var
   Attempt, I: Integer;
 begin
   Result := False;
   for Attempt := 1 to ProbeRounds do begin
     Result := False;
-    for I := 0 to 2 do
+    for I := First to 2 do
       if IsHeld(GuardedFile(I)) then
         Result := True;
 #ifdef TestHooks
@@ -1206,6 +1262,24 @@ begin
   Result := Trim(Copy(Result, 1, 60));
 end;
 
+// Whether the process behind Process (a handle with at least the limited
+// query right) runs the installed host: the path Windows reports for it
+// equals the installed host's, ASCII case ignored. False when the path
+// cannot be read, as for a process that has ended. The one comparison,
+// for a holder (HolderIsGarim) and for the update mode (AskHostToClose);
+// the path is compared, never shown or logged.
+function IsInstalledHost(Process: Cardinal): Boolean;
+var
+  Size: Cardinal;
+  Buffer: String;
+begin
+  Result := False;
+  Buffer := StringOfChar(#0, 1024);
+  Size := 1024;
+  if QueryFullProcessImageNameW(Process, 0, Buffer, Size) and (Size < 1024) then
+    Result := CompareText(Copy(Buffer, 1, Size), GuardedDir + '\' + HostFile) = 0;
+end;
+
 // Whether Holder is Garim's host. Garim is recognised by where the
 // holder's program file lies, not by the name Restart Manager reports:
 // Windows documents that name only as "the user-friendly name for the
@@ -1232,8 +1306,7 @@ end;
 // No Exit stands inside the try..finally: the handle is always closed.
 function HolderIsGarim(const Holder: THolder): Boolean;
 var
-  Process, Size: Cardinal;
-  Buffer, ImagePath: String;
+  Process: Cardinal;
 begin
   Result := False;
   if Holder.ProcessId = 0 then
@@ -1242,14 +1315,7 @@ begin
   if Process = 0 then
     Exit;
   try
-    Buffer := StringOfChar(#0, 1024);
-    Size := 1024;
-    if QueryFullProcessImageNameW(Process, 0, Buffer, Size) then begin
-      if Size < 1024 then begin
-        ImagePath := Copy(Buffer, 1, Size);
-        Result := CompareText(ImagePath, GuardedDir + '\' + HostFile) = 0;
-      end;
-    end;
+    Result := IsInstalledHost(Process);
   finally
     CloseHandle(Process);
   end;
@@ -1370,6 +1436,224 @@ begin
   end;
 end;
 
+// --- The update mode ---
+
+// Whether Setup was given Inno Setup's own parameter /SPAWNWND=: the
+// elevated instance Inno Setup starts from a non-elevated first process
+// has it, and with it ExecAsOriginalUser asks that process to start a
+// program and never starts one in this process (at tag is-6_7_1:
+// Setup.MainFunc.pas L2726-2760 writes it, L3309-3316 parses it and starts
+// the spawn client; Setup.SpawnClient.pas L150-154 runs a program in the
+// current process only without one). ParamStr hides the parameter;
+// {param:} reads the whole command line (ExpandParamConst, L973-977). A
+// Setup started already elevated has none.
+function HasFirstProcess: Boolean;
+#ifdef TestHooks
+var
+  Hooked: Cardinal;
+#endif
+begin
+  Result := ExpandConstant('{param:SPAWNWND}') <> '';
+#ifdef TestHooks
+  // Test builds only: FirstProcessIs (1) stands in for the parameter, which
+  // a Setup the tests start from their elevated shell does not have.
+  if RegQueryDWordValue(HKLM64, 'SOFTWARE\GarimTest', 'FirstProcessIs', Hooked) and (Hooked = 1) then
+    Result := True;
+#endif
+end;
+
+// Whether /SUPPRESSMSGBOXES is among the parameters, compared as
+// AsksToClosePrograms compares its switches.
+function BoxesSuppressed: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/SUPPRESSMSGBOXES') = 0 then
+      Result := True;
+end;
+
+// Whether Garim asked for this run as an update: one of the two switches
+// is given with a value, the run is silent with message boxes suppressed,
+// and a non-elevated first process exists to start Garim again. Elsewhere
+// the switches mean nothing and Setup is the Setup a person starts.
+function UpdateMode: Boolean;
+begin
+  Result := ((ExpandConstant('{param:' + UpdateEventSwitch + '}') <> '') or
+    (ExpandConstant('{param:' + UpdateHostSwitch + '}') <> '')) and WizardSilent and BoxesSuppressed and HasFirstProcess;
+end;
+
+// Whether Name is the prefix and then exactly UpdateEventDigits lowercase
+// hexadecimal digits.
+function IsEventName(const Name: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := (Length(Name) = Length(UpdateEventPrefix) + UpdateEventDigits) and
+    (Copy(Name, 1, Length(UpdateEventPrefix)) = UpdateEventPrefix);
+  if Result then
+    for I := Length(UpdateEventPrefix) + 1 to Length(Name) do
+      if not (((Name[I] >= '0') and (Name[I] <= '9')) or ((Name[I] >= 'a') and (Name[I] <= 'f'))) then
+        Result := False;
+end;
+
+// Whether Id is 1 to 10 decimal digits, not all zeros, at most 4294967295:
+// a process id a Cardinal holds. Digits of equal length compare as text
+// as they do as numbers.
+function IsHostId(const Id: String): Boolean;
+var
+  I: Integer;
+  NonZero: Boolean;
+begin
+  Result := (Length(Id) >= 1) and (Length(Id) <= 10);
+  NonZero := False;
+  for I := 1 to Length(Id) do begin
+    if (Id[I] < '0') or (Id[I] > '9') then
+      Result := False
+    else if Id[I] <> '0' then
+      NonZero := True;
+  end;
+  if not NonZero then
+    Result := False;
+  if (Length(Id) = 10) and (Id > '4294967295') then
+    Result := False;
+end;
+
+// The mode's two arguments, checked: the event's name and Garim's process
+// id. False when a switch is missing or either fails its rule. Each is the
+// first such parameter, as {param:} reads it.
+function UpdateArguments(var EventName: String; var HostId: Cardinal): Boolean;
+var
+  Id: String;
+  I: Integer;
+begin
+  EventName := ExpandConstant('{param:' + UpdateEventSwitch + '}');
+  Id := ExpandConstant('{param:' + UpdateHostSwitch + '}');
+  HostId := 0;
+  Result := IsEventName(EventName) and IsHostId(Id);
+  if Result then
+    for I := 1 to Length(Id) do
+      HostId := HostId * 10 + Cardinal(Ord(Id[I]) - Ord('0'));
+end;
+
+// The session Setup runs in. Unlike OwnSession, which names nobody from
+// session 0, session 0 is a session here: it is compared with Garim's, and
+// a Setup started over SSH or by a service is in it.
+function SetupSession(var Session: Cardinal): Boolean;
+#ifdef TestHooks
+var
+  Hooked: Cardinal;
+#endif
+begin
+  Result := ProcessIdToSessionId(GetCurrentProcessId, Session);
+#ifdef TestHooks
+  // Test builds only: OwnSessionIs stands in for it, as for OwnSession.
+  if RegQueryDWordValue(HKLM64, 'SOFTWARE\GarimTest', 'OwnSessionIs', Hooked) then begin
+    Session := Hooked;
+    Result := True;
+  end;
+#endif
+end;
+
+// How long Garim is given to end once asked.
+function HostExitBound: Cardinal;
+#ifdef TestHooks
+var
+  Hooked: Cardinal;
+#endif
+begin
+  Result := HostExitBoundMs;
+#ifdef TestHooks
+  // Test builds only: HostExitBoundMs, so that a Garim that stays is
+  // waited for briefly.
+  if RegQueryDWordValue(HKLM64, 'SOFTWARE\GarimTest', 'HostExitBoundMs', Hooked) then
+    Result := Hooked;
+#endif
+end;
+
+// Whether the process behind Process has ended, without waiting.
+function HasEnded(Process: Cardinal): Boolean;
+begin
+  Result := WaitForSingleObject(Process, 0) = WaitObject0;
+end;
+
+// Asks Garim to close and waits for its end. '' when the files may now be
+// probed: Garim ended after it was asked, or had ended before (nothing is
+// asked then). Otherwise the refusal's token: host-not-asked (the id names
+// a process of another session, or a live program that is not the
+// installed host, or the process or the event cannot be opened while it
+// lives) or host-stayed (asked, and not ended within the bound). Sets
+// UpdateAsked when the event was set. Garim is closed by nobody: it closes
+// itself when its event is set (ADR-0010, ADR-0027).
+// A process of another session is never opened (ADR-0027): its session is
+// asked first, and again once the open handle keeps the id from being
+// reused. A failed first query is taken for a process that has gone (its
+// error is not known): nothing is asked or started, and if it lives the
+// last probe finds its file held. Wherever host-not-asked would be the
+// answer, a process that has ended meanwhile is gone instead. No Exit
+// stands anywhere in this function, so each handle's finally runs and the
+// process is closed before the last probe.
+function AskHostToClose(const EventName: String; HostId: Cardinal): String;
+var
+  Mine, HostSession, Process, Event: Cardinal;
+begin
+  Result := '';
+  if not ProcessIdToSessionId(HostId, HostSession) then
+    Result := ''
+  else if not SetupSession(Mine) or (HostSession <> Mine) then begin
+#ifdef TestHooks
+    Log('garim-test-update: other-session');
+#endif
+    Result := 'host-not-asked';
+  end else begin
+    Process := OpenProcess(ProcessSynchronize or ProcessQueryLimitedInformation, 0, HostId);
+    if Process = 0 then begin
+      if DLLGetLastError <> ErrorInvalidParameter then
+        Result := 'host-not-asked';
+    end else begin
+      try
+        if not ProcessIdToSessionId(HostId, HostSession) or (HostSession <> Mine) then begin
+#ifdef TestHooks
+          Log('garim-test-update: other-session');
+#endif
+          Result := 'host-not-asked';
+        end else if HasEnded(Process) then begin
+#ifdef TestHooks
+          Log('garim-test-update: ended-before');
+#endif
+        end else if not IsInstalledHost(Process) then begin
+#ifdef TestHooks
+          Log('garim-test-update: not-host');
+#endif
+          if not HasEnded(Process) then
+            Result := 'host-not-asked';
+        end else begin
+          Event := OpenEventW(EventModifyState, 0, EventName);
+          if Event = 0 then begin
+#ifdef TestHooks
+            Log('garim-test-update: no-event');
+#endif
+          end else begin
+            try
+              UpdateAsked := SetEvent(Event);
+            finally
+              CloseHandle(Event);
+            end;
+          end;
+          if UpdateAsked then begin
+            if WaitForSingleObject(Process, HostExitBound) <> WaitObject0 then
+              Result := 'host-stayed';
+          end else if not HasEnded(Process) then
+            Result := 'host-not-asked';
+        end;
+      finally
+        CloseHandle(Process);
+      end;
+    end;
+  end;
+end;
+
 // Whether a higher version of Garim is installed; Installed is its version.
 function IsDowngrade(var Installed: String): Boolean;
 begin
@@ -1386,8 +1670,9 @@ end;
 // PrepareToInstall, which asks again with the log.
 function Refusal(var Token: String; Quiet: Boolean): String;
 var
-  Problem, Found32, Found64, Installed, Holders: String;
+  Problem, Found32, Found64, Installed, Holders, EventName, Asked: String;
   Qualifies32, Qualifies64: Boolean;
+  HostId: Cardinal;
 begin
   Token := '';
   Result := '';
@@ -1396,6 +1681,17 @@ begin
     if not Quiet then
       Log('garim-refusal: close-applications');
     Result := CustomMessage('NoCloseApplications');
+    Exit;
+  end;
+  // The update mode exists only in a silent run with message boxes
+  // suppressed, so its own refusals are shown to nobody: their text is the
+  // token, which reaches only a log the caller asked for. Never empty,
+  // which would let the install go on.
+  if UpdateMode and not UpdateArguments(EventName, HostId) then begin
+    Token := 'update-arguments';
+    if not Quiet then
+      Log('garim-refusal: update-arguments');
+    Result := 'garim-update: update-arguments';
     Exit;
   end;
   if CompareText(RemoveBackslashUnlessRoot(WizardDirValue), RemoveBackslashUnlessRoot(FixedDir)) <> 0 then begin
@@ -1437,14 +1733,38 @@ begin
     Result := CustomMessage('Downgrade');
     Exit;
   end;
+  // The update mode, after every check that needs nothing free: the two
+  // filters are probed while Garim still runs, so that a held filter
+  // refuses before Garim is asked to close. Garim does not load a filter
+  // (it lists cameras through Media Foundation); a program that does is
+  // named by the Garim that stays, not here. Then Garim is asked to close
+  // and waited for; the last probe below finds its file free, or a
+  // program that holds it.
+  if UpdateMode then begin
+    if AnyHeld(1) then begin
+      Token := 'in-use';
+      Log('garim-refusal: in-use');
+      Result := 'garim-update: in-use';
+      Exit;
+    end;
+    Asked := AskHostToClose(EventName, HostId);
+    if Asked <> '' then begin
+      Token := Asked;
+      Log('garim-refusal: ' + Asked);
+      Result := 'garim-update: ' + Asked;
+      Exit;
+    end;
+  end;
   // Last: the only check that waits, and the others do not need the
   // files to be free. The holders' names reach the log the caller asked
   // for, and Inno Setup logs the sentence too ("PrepareToInstall failed").
-  if AnyHeld then begin
+  if AnyHeld(0) then begin
     Token := 'in-use';
     Log('garim-refusal: in-use');
     Result := HolderSentence(Holders);
     Log('garim-holders: ' + Holders);
+    if UpdateMode then
+      UpdateLastProbeHeld := True;
   end;
 end;
 
@@ -2378,6 +2698,8 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then
     CopyStarted := True;
+  if CurStep = ssPostInstall then
+    InstallDone := True;
 end;
 
 // Removes one view's class key and category entry unless its server value
@@ -2393,6 +2715,43 @@ begin
     Exit;
   RegDeleteKeyIncludingSubkeys(RootKey, ClassKey);
   RegDeleteKeyIncludingSubkeys(RootKey, CategoryEntry);
+end;
+
+// In the update mode, once Garim was asked to close: starts Garim again
+// with what happened, installed, in-use (the last probe found a file held)
+// or failed (anything else: Garim did not end in time, the copy or the
+// registration failed, or the run was cancelled), so the user is told.
+// CopyStarted is no sign of an install: it is set when the copy begins.
+// The start goes through Inno Setup's non-elevated first process, which
+// the mode requires (HasFirstProcess), so Garim runs at the level of
+// whoever started Setup, never elevated by it (ADR-0027). Visual Studio
+// Code's Inno Setup script starts Code again the same way, from a
+// postinstall entry that runs as the original user (build/win32/code.iss
+// L126 at 281d13b). By Inno Setup's help the call may raise when the
+// first process has gone: then, as when it fails, nothing is started.
+procedure StartGarimAfterUpdate;
+var
+  Token: String;
+  Started: Boolean;
+  Code: Integer;
+begin
+  if InstallDone then
+    Token := 'installed'
+  else if UpdateLastProbeHeld then
+    Token := 'in-use'
+  else
+    Token := 'failed';
+#ifdef TestHooks
+  Log('garim-test-start: ' + Token);
+#endif
+  try
+    Started := ExecAsOriginalUser(GuardedDir + '\' + HostFile, UpdateOutcomeArgument + Token, GuardedDir, SW_SHOWNORMAL,
+      ewNoWait, Code);
+  except
+    Started := False;
+  end;
+  if not Started then
+    Log('garim-update: start-failed');
 end;
 
 // A first install that reached the copy and did not finish leaves no
@@ -2413,6 +2772,8 @@ begin
     RemoveOwnCameraKeys(HKLM32, '32-bit');
     RemoveOwnCameraKeys(HKLM64, '64-bit');
   end;
+  if UpdateMode and UpdateAsked then
+    StartGarimAfterUpdate;
 end;
 
 // The uninstaller refuses as Setup does, before its confirmation and
@@ -2425,7 +2786,7 @@ function InitializeUninstall: Boolean;
 var
   Sentence, Holders: String;
 begin
-  Result := not AnyHeld;
+  Result := not AnyHeld(0);
   if Result then
     Exit;
   Log('garim-refusal: in-use');

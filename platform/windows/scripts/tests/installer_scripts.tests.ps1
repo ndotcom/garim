@@ -1277,7 +1277,16 @@ Test-Case 'close_applications_is_the_first_refusal' {
     for ($i = $start + 1; $i -lt $lines.Count -and $lines[$i] -ne 'end;'; $i++) {
         if ($lines[$i] -match "Token := '([a-z-]+)';") { $tokens.Add($Matches[1]) }
     }
-    Assert-Equal 'close-applications|dir|acl|runtime-missing|downgrade|in-use' ($tokens -join '|') 'the refusals in order'
+    Assert-Equal 'close-applications|update-arguments|dir|acl|runtime-missing|downgrade|in-use|in-use' ($tokens -join '|') 'the refusals in order'
+    Assert-Equal 1 @($lines | Where-Object { $_.Trim() -ceq 'Token := Asked;' }).Count 'the token of asking Garim to close'
+    # What asking Garim to close can answer: nothing in the way, or one of
+    # two tokens, each a literal where it is decided.
+    $askAt = [Array]::IndexOf($lines, 'function AskHostToClose(const EventName: String; HostId: Cardinal): String;')
+    Assert-True ($askAt -gt 0) 'the function AskHostToClose'
+    $ask = @(for ($i = $askAt + 1; $i -lt $lines.Count -and $lines[$i] -ne 'end;'; $i++) { $lines[$i] })
+    $results = @($ask | ForEach-Object { [regex]::Matches($_, "Result := '([a-z-]*)';") } | ForEach-Object { $_.Groups[1].Value } |
+            Sort-Object -Unique)
+    Assert-Equal '|host-not-asked|host-stayed' ($results -join '|') "AskHostToClose's results"
     foreach ($switch in '/CLOSEAPPLICATIONS', '/FORCECLOSEAPPLICATIONS') {
         Assert-True (@($lines | Where-Object { $_.Contains("'$switch'") }).Count -eq 1) "the switch $switch is matched"
     }
@@ -1302,7 +1311,7 @@ Test-Case 'the_test_hook_values_are_read_only_in_test_builds' {
         foreach ($value in [regex]::Matches($hook.Text, "'SOFTWARE\\GarimTest', '([A-Za-z]+)'")) { $named.Add($value.Groups[1].Value) }
     }
     foreach ($value in 'RuntimeKeyPrefix', 'ProgramFilesPath', 'HolderRecords', 'HoldersFail', 'SessionReadFails', 'OwnSessionIs',
-        'RuntimeUrl', 'RuntimeInstallerExitCode', 'VerifyOnly', 'ExpectedSigner') {
+        'RuntimeUrl', 'RuntimeInstallerExitCode', 'VerifyOnly', 'ExpectedSigner', 'FirstProcessIs', 'HostExitBoundMs') {
         Assert-True ($named -contains $value) "the hook value $value is read (found: $($named -join ', '))"
     }
     Assert-True ($testLines -ge 7) "the probe, record, own-session, tmp, run-directory and outcome lines are found ($testLines lines)"
@@ -1996,18 +2005,126 @@ Test-Case 'the_runtime_page_is_offered_only_in_a_window' {
 
 Test-Case 'the_command_line_is_read_only_where_it_must_be' {
     # A switch or a {param:} constant could steer the download or the run;
-    # the command line is read only for the close-applications refusal, and
-    # by test hooks.
+    # the command line is read only for the close-applications refusal, for
+    # the update mode's condition and its two arguments, and by test hooks.
+    $readers = @('AsksToClosePrograms', 'BoxesSuppressed', 'HasFirstProcess', 'UpdateArguments', 'UpdateMode')
     $all = Read-SourceLines $issPath
     $inHooks = Get-HookRegions $all
     $current = ''
+    $found = New-Object Collections.Generic.List[string]
     for ($i = 0; $i -lt $all.Count; $i++) {
         if ($all[$i] -match '^(function|procedure) ([A-Za-z]+)') { $current = $Matches[2] }
         if ($all[$i] -match '^\s*(;|//)') { continue }
         if ($all[$i] -match '(?i)\{param:|ParamStr|ParamCount|GetCmdTail') {
-            Assert-True ($inHooks[$i] -or $current -eq 'AsksToClosePrograms') "garim.iss:$($i + 1) reads the command line: $($all[$i])"
+            Assert-True ($inHooks[$i] -or $readers -contains $current) "garim.iss:$($i + 1) reads the command line: $($all[$i])"
+            if (-not $found.Contains($current)) { $found.Add($current) }
         }
     }
+    Assert-Equal ($readers -join ',') (@($found | Sort-Object) -join ',') 'the functions that read the command line'
+    $lines = Get-IssLines
+    Assert-Equal 0 @($lines | Where-Object { $_ -match '(?i)GetCmdTail' }).Count 'GetCmdTail'
+}
+
+Test-Case 'the_update_mode_needs_a_silent_run_suppressed_boxes_and_a_first_process' {
+    # Outside the mode the two switches mean nothing; Garim's start at the
+    # end goes through Inno Setup's non-elevated first process only when
+    # one exists, which its own /SPAWNWND= parameter tells.
+    $lines = Get-IssLines
+    $mode = (Get-IssFunction $lines 'function UpdateMode: Boolean;') -join ' '
+    foreach ($needed in "(ExpandConstant('{param:' + UpdateEventSwitch + '}') <> '')",
+        "(ExpandConstant('{param:' + UpdateHostSwitch + '}') <> '')", ') and WizardSilent and BoxesSuppressed and HasFirstProcess;') {
+        Assert-True ($mode.Contains($needed)) "UpdateMode lacks: $needed ($mode)"
+    }
+    $spawn = @($lines | Where-Object { $_.IndexOf('{param:SPAWNWND}', [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+    Assert-Equal 1 $spawn.Count "lines that read {param:SPAWNWND}: $($spawn -join ' | ')"
+    Assert-Equal 'HasFirstProcess' ((Get-FunctionsWith $lines '(?i)\{param:SPAWNWND\}') -join ',') 'the function that reads {param:SPAWNWND}'
+    $first = Get-IssFunction $lines 'function HasFirstProcess: Boolean;'
+    $release = @($first | Where-Object { $_ -match ':=' })
+    Assert-True ($release[0] -ceq "Result := ExpandConstant('{param:SPAWNWND}') <> '';") "HasFirstProcess starts from the parameter: $($release[0])"
+    $boxes = Get-IssFunction $lines 'function BoxesSuppressed: Boolean;'
+    Assert-Equal 1 @($boxes | Where-Object { $_ -ceq "if CompareText(ParamStr(I), '/SUPPRESSMSGBOXES') = 0 then" }).Count 'BoxesSuppressed compares each parameter'
+}
+
+Test-Case 'the_update_switches_and_the_event_prefix_are_constants' {
+    $lines = Get-IssLines
+    $constants = [ordered]@{
+        UpdateEventSwitch = "'GARIMUPDATE'"; UpdateHostSwitch = "'GARIMHOST'"; UpdateEventPrefix = "'Local\me.netwalk.garim.update-'"
+        UpdateEventDigits = '32'; UpdateOutcomeArgument = "'--update-outcome='"; HostExitBoundMs = '30000'
+        ProcessSynchronize = '$00100000'; EventModifyState = '$0002'; WaitObject0 = '0'; ErrorInvalidParameter = '87'
+    }
+    foreach ($name in $constants.Keys) {
+        $line = "$name = $($constants[$name]);"
+        Assert-Equal 1 @($lines | Where-Object { $_.Trim() -ceq $line }).Count "the constant line $line"
+    }
+    # The texts themselves are spelled in those lines and nowhere else.
+    foreach ($text in 'GARIMUPDATE', 'GARIMHOST', 'garim.update-', '--update-outcome') {
+        $hits = @($lines | Where-Object { $_.IndexOf($text, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+        Assert-Equal 1 $hits.Count "lines that spell ${text}: $($hits -join ' | ')"
+    }
+    # The arguments' rule: the prefix, then exactly that many lowercase
+    # hexadecimal digits; an id of 1 to 10 digits, not all zeros, at most
+    # 4294967295.
+    $name = Get-IssFunction $lines 'function IsEventName(const Name: String): Boolean;'
+    foreach ($needed in 'Result := (Length(Name) = Length(UpdateEventPrefix) + UpdateEventDigits) and',
+        '(Copy(Name, 1, Length(UpdateEventPrefix)) = UpdateEventPrefix);',
+        "if not (((Name[I] >= '0') and (Name[I] <= '9')) or ((Name[I] >= 'a') and (Name[I] <= 'f'))) then") {
+        Assert-True ($name -ccontains $needed) "IsEventName lacks: $needed"
+    }
+    $id = Get-IssFunction $lines 'function IsHostId(const Id: String): Boolean;'
+    foreach ($needed in 'Result := (Length(Id) >= 1) and (Length(Id) <= 10);', "if (Id[I] < '0') or (Id[I] > '9') then",
+        "if (Length(Id) = 10) and (Id > '4294967295') then") {
+        Assert-True ($id -ccontains $needed) "IsHostId lacks: $needed"
+    }
+}
+
+# The index in $Body of the one line that is exactly $Line; throws unless
+# there is exactly one.
+function Get-OnlyIndex([string[]]$Body, [string]$Line) {
+    $found = @(for ($i = 0; $i -lt $Body.Count; $i++) { if ($Body[$i] -ceq $Line) { $i } })
+    if ($found.Count -ne 1) { throw "expected one line '$Line', found $($found.Count)" }
+    return $found[0]
+}
+
+Test-Case 'the_host_is_asked_only_after_every_refusal_that_needs_nothing_free' {
+    # The mode's arguments are checked with the first refusals; the filters
+    # are probed, and Garim asked to close, only after the downgrade check,
+    # which comes after the quiet call's end (the wizard's quiet call never
+    # asks); the probe of all three files stays last.
+    $lines = Get-IssLines
+    $refusal = Get-IssFunction $lines 'function Refusal(var Token: String; Quiet: Boolean): String;'
+    $order = @(
+        (Get-OnlyIndex $refusal "Token := 'close-applications';"),
+        (Get-OnlyIndex $refusal 'if UpdateMode and not UpdateArguments(EventName, HostId) then begin'),
+        (Get-OnlyIndex $refusal 'if Quiet then'),
+        (Get-OnlyIndex $refusal 'if IsDowngrade(Installed) then begin'),
+        (Get-OnlyIndex $refusal 'if AnyHeld(1) then begin'),
+        (Get-OnlyIndex $refusal 'Asked := AskHostToClose(EventName, HostId);'),
+        (Get-OnlyIndex $refusal 'if AnyHeld(0) then begin'))
+    for ($i = 1; $i -lt $order.Count; $i++) {
+        Assert-True ($order[$i - 1] -lt $order[$i]) "Refusal's steps out of order: $($order -join ', ')"
+    }
+    Assert-Equal 'Exit;' $refusal[$order[2] + 1] 'the quiet call ends before the downgrade check'
+    # Every probe names where it starts: the filters alone (1), or all three
+    # files (0) for the last check and the uninstaller.
+    $calls = @($lines | Where-Object { $_ -match '\bAnyHeld\b' -and $_ -notmatch '^\s*function ' } | ForEach-Object { $_.Trim() })
+    Assert-Equal 'if AnyHeld(1) then begin|if AnyHeld(0) then begin|Result := not AnyHeld(0);' ($calls -join '|') 'the probes'
+    $probe = Get-IssFunction $lines 'function AnyHeld(First: Integer): Boolean;'
+    Assert-Equal 1 @($probe | Where-Object { $_ -ceq 'for I := First to 2 do' }).Count 'AnyHeld probes from First'
+}
+
+Test-Case 'setup_refuses_an_inno_setup_it_has_not_been_read_for' {
+    # The update mode trusts Inno Setup's own /SPAWNWND= parameter, read in
+    # 6.7.1 to 6.7.4 only. No test can make the bound fire without a newer
+    # Inno Setup; this holds it in place.
+    $lines = Read-SourceLines $issPath
+    $at = [Array]::IndexOf($lines, '#if VER >= EncodeVer(6,7,5)')
+    Assert-True ($at -gt 0) 'the upper bound #if VER >= EncodeVer(6,7,5)'
+    Assert-True ($lines[$at + 1].Trim().StartsWith('#error Inno Setup above 6.7.4 has not been read for the update mode: ')) "the bound's #error: $($lines[$at + 1])"
+    foreach ($needed in 'UpdateMode', 'Setup.MainFunc.pas', 'Setup.SpawnClient.pas', 'is-6_7_4', 'raise this bound') {
+        Assert-True ($lines[$at + 1].Contains($needed)) "the bound's #error does not name $needed"
+    }
+    Assert-Equal '#endif' $lines[$at + 2] 'the bound ends after its #error'
+    Assert-Equal 1 @($lines | Where-Object { $_ -ceq '#if VER < EncodeVer(6,7,1)' }).Count 'the lower bound'
 }
 
 Test-Case 'each_architecture_has_its_own_machine_and_windows_rules' {
@@ -2181,21 +2298,144 @@ Test-Case 'garim_is_recognised_by_its_process_path' {
     $issLines = Get-IssLines
     $byName = @($issLines | Where-Object { $_ -match '(?<!Holder)IsGarim\(' })
     Assert-Equal 0 $byName.Count "lines that call IsGarim: $($byName -join ' | ')"
-    $opens = @($issLines | Where-Object { $_ -match '\bOpenProcess\(' -and $_ -notmatch '^\s*function ' })
-    Assert-Equal 1 $opens.Count 'OpenProcess calls'
-    Assert-True ($opens[0].Contains('ProcessQueryLimitedInformation')) "the OpenProcess call asks for another right: $($opens[0])"
+    # Two opens: a holder's, to read its path; Garim's in the update mode,
+    # to wait for its end and read its path.
+    $opens = @($issLines | Where-Object { $_ -match '\bOpenProcess\(' -and $_ -notmatch '^\s*function ' } | ForEach-Object { $_.Trim() })
+    Assert-Equal ('Process := OpenProcess(ProcessQueryLimitedInformation, 0, Holder.ProcessId);|' +
+        'Process := OpenProcess(ProcessSynchronize or ProcessQueryLimitedInformation, 0, HostId);') ($opens -join '|') 'the OpenProcess calls'
+    Assert-Equal 'HolderIsGarim,AskHostToClose' ((Get-FunctionsWith $issLines '\bOpenProcess\(') -join ',') 'the functions that open a process'
+    # One comparison of the path, which both use.
+    Assert-Equal 'IsInstalledHost' ((Get-FunctionsWith $issLines '\bQueryFullProcessImageNameW\(') -join ',') 'the path is read in one place'
+    Assert-Equal 'HolderIsGarim,AskHostToClose' ((Get-FunctionsWith $issLines '\bIsInstalledHost\(') -join ',') 'the callers of IsInstalledHost'
+    $installed = Get-IssFunction $issLines 'function IsInstalledHost(Process: Cardinal): Boolean;'
+    Assert-Equal 1 @($installed | Where-Object { $_ -ceq "Result := CompareText(Copy(Buffer, 1, Size), GuardedDir + '\' + HostFile) = 0;" }).Count 'the comparison with the installed host'
     $body = Get-IssFunction $issLines 'function HolderIsGarim(const Holder: THolder): Boolean;'
     $try = [Array]::IndexOf($body, 'try')
     $finally = [Array]::IndexOf($body, 'finally')
     Assert-True ($try -gt 0 -and $finally -gt $try) 'HolderIsGarim has a try..finally'
+    Assert-Equal 'Result := IsInstalledHost(Process);' (@($body[($try + 1)..($finally - 1)]) -join '|') 'HolderIsGarim asks IsInstalledHost'
     $closes = @($body[($finally + 1)..($body.Count - 1)] | Where-Object { $_ -match '^CloseHandle\(' })
     Assert-Equal 1 $closes.Count 'CloseHandle calls after finally'
-    $exits = @($body[$try..$finally] | Where-Object { $_ -match '\bExit\b' })
-    Assert-Equal 0 $exits.Count 'Exit between try and finally'
-    foreach ($word in '.Name', 'Log(') {
-        $found = @($body | Where-Object { $_.Contains($word) })
-        Assert-Equal 0 $found.Count "HolderIsGarim lines with $word"
+    foreach ($function in $body, $installed) {
+        foreach ($word in '.Name', 'Log(') {
+            $found = @($function | Where-Object { $_.Contains($word) })
+            Assert-Equal 0 $found.Count "$($function[0]) lines with $word"
+        }
     }
+}
+
+# The lines of AskHostToClose, the one function that asks Garim to close.
+function Get-AskHostToClose {
+    return , (Get-IssFunction (Get-IssLines) 'function AskHostToClose(const EventName: String; HostId: Cardinal): String;')
+}
+
+Test-Case 'the_event_is_only_opened_to_be_set' {
+    $lines = Get-IssLines
+    Assert-Equal 'AskHostToClose' ((Get-FunctionsWith $lines '\bOpenEventW\(') -join ',') 'the functions that open an event'
+    Assert-Equal 'AskHostToClose' ((Get-FunctionsWith $lines '\bSetEvent\(') -join ',') 'the functions that set an event'
+    $ask = Get-AskHostToClose
+    $opens = @($ask | Where-Object { $_ -match '\bOpenEventW\(' })
+    Assert-Equal 'Event := OpenEventW(EventModifyState, 0, EventName);' ($opens -join '|') 'the one open of the event'
+    Assert-Equal 'UpdateAsked := SetEvent(Event);' (@($ask | Where-Object { $_ -match '\bSetEvent\(' }) -join '|') 'the one set of the event'
+    foreach ($word in 'ResetEvent', 'PulseEvent', 'CreateEvent', 'WaitForMultipleObjects') {
+        Assert-Equal 0 @($lines | Where-Object { $_.Contains($word) }).Count "garim.iss names $word"
+    }
+}
+
+Test-Case 'asking_the_host_leaks_no_handle' {
+    # No Exit anywhere in the function: each handle's try..finally runs to
+    # its end, and the process is closed before the last probe.
+    $ask = Get-AskHostToClose
+    Assert-Equal 0 @($ask | Where-Object { $_ -match '\bExit\b' }).Count 'Exit in AskHostToClose'
+    Assert-Equal 2 @($ask | Where-Object { $_ -ceq 'try' }).Count 'try in AskHostToClose'
+    Assert-Equal 2 @($ask | Where-Object { $_ -ceq 'finally' }).Count 'finally in AskHostToClose'
+    Assert-Equal 1 @($ask | Where-Object { $_ -ceq 'CloseHandle(Process);' }).Count 'CloseHandle(Process)'
+    Assert-Equal 1 @($ask | Where-Object { $_ -ceq 'CloseHandle(Event);' }).Count 'CloseHandle(Event)'
+    Assert-Equal 2 @($ask | Where-Object { $_ -match '\bCloseHandle\(' }).Count 'CloseHandle'
+    # Each close is the first line of its finally.
+    foreach ($at in @(for ($i = 0; $i -lt $ask.Count; $i++) { if ($ask[$i] -ceq 'finally') { $i } })) {
+        Assert-True ($ask[$at + 1] -match '^CloseHandle\((Process|Event)\);$') "after a finally: $($ask[$at + 1])"
+    }
+}
+
+Test-Case 'the_host_s_session_is_compared_before_it_is_opened' {
+    # A program of another session is never opened (ADR-0027): the session
+    # is asked before the open and again once the open handle holds the id.
+    $ask = Get-AskHostToClose
+    $queries = @(for ($i = 0; $i -lt $ask.Count; $i++) { if ($ask[$i] -match '\bProcessIdToSessionId\(HostId, HostSession\)') { $i } })
+    $open = Get-OnlyIndex $ask 'Process := OpenProcess(ProcessSynchronize or ProcessQueryLimitedInformation, 0, HostId);'
+    $path = @(for ($i = 0; $i -lt $ask.Count; $i++) { if ($ask[$i] -match '\bIsInstalledHost\(') { $i } })
+    Assert-Equal 2 $queries.Count "the host's session is asked twice"
+    Assert-True ($queries[0] -lt $open -and $open -lt $queries[1] -and $queries[1] -lt $path[0]) "session, open, session, path: $($queries -join ',') $open $($path -join ',')"
+    $compares = @($ask | Where-Object { $_.Contains('(HostSession <> Mine)') })
+    Assert-Equal 2 $compares.Count 'both answers are compared with Setup''s own session'
+    Assert-Equal 1 @($ask | Where-Object { $_.Contains('SetupSession(Mine)') }).Count 'Setup''s own session'
+    Assert-Equal 0 @($ask | Where-Object { $_.Contains('OwnSession(') }).Count 'OwnSession, which turns session 0 into unknown'
+    $own = Get-IssFunction (Get-IssLines) 'function SetupSession(var Session: Cardinal): Boolean;'
+    Assert-True (@($own | Where-Object { $_ -match ':=' })[0] -ceq 'Result := ProcessIdToSessionId(GetCurrentProcessId, Session);') 'SetupSession reads this process''s session'
+}
+
+Test-Case 'the_mode_s_own_refusals_say_garim_update' {
+    $refusal = Get-IssFunction (Get-IssLines) 'function Refusal(var Token: String; Quiet: Boolean): String;'
+    $texts = @($refusal | Where-Object { $_ -match "^Result := 'garim-update: " })
+    Assert-Equal "Result := 'garim-update: update-arguments';|Result := 'garim-update: in-use';|Result := 'garim-update: ' + Asked;" `
+        ($texts -join '|') 'the texts of the mode''s own refusals'
+}
+
+Test-Case 'garim_is_started_in_one_place_after_the_host_was_asked' {
+    # Setup starts a program of Garim's only in the update mode, once it
+    # has set Garim's event, through Inno Setup's non-elevated first
+    # process (ExecAsOriginalUser); never by Exec (the one Exec is the
+    # runtime installer's, the_runtime_installer_is_started_with_exec_from_the_run_directory)
+    # nor from a [Run] section (setup_contacts_one_address_only).
+    $lines = Get-IssLines
+    Assert-Equal 'StartGarimAfterUpdate' ((Get-FunctionsWith $lines '\bExecAsOriginalUser\(') -join ',') 'the function that starts Garim'
+    $start = Get-IssFunction $lines 'procedure StartGarimAfterUpdate;'
+    $exec = @(for ($i = 0; $i -lt $start.Count; $i++) { if ($start[$i] -match '\bExecAsOriginalUser\(') { $i } })
+    Assert-Equal 1 $exec.Count 'one ExecAsOriginalUser'
+    Assert-Equal 'try' $start[$exec[0] - 1] 'the start is inside try'
+    Assert-True ($start[$exec[0]] -ceq 'Started := ExecAsOriginalUser(GuardedDir + ''\'' + HostFile, UpdateOutcomeArgument + Token, GuardedDir, SW_SHOWNORMAL,') `
+        "the program, its argument and its directory: $($start[$exec[0]])"
+    Assert-Equal 'ewNoWait, Code);|except|Started := False;|end;|if not Started then|Log(''garim-update: start-failed'');' `
+        ($start[($exec[0] + 1)..($exec[0] + 6)] -join '|') 'a start that raises or fails starts nothing and says so'
+    $calls = @($lines | Where-Object { $_ -match '\bStartGarimAfterUpdate\b' -and $_ -notmatch '^procedure ' } | ForEach-Object { $_.Trim() })
+    Assert-Equal 'StartGarimAfterUpdate;' ($calls -join '|') 'one call'
+    $deinitialize = Get-IssFunction $lines 'procedure DeinitializeSetup;'
+    $at = Get-OnlyIndex $deinitialize 'StartGarimAfterUpdate;'
+    Assert-Equal 'if UpdateMode and UpdateAsked then' $deinitialize[$at - 1] 'the start only after the event was set'
+    Assert-Equal 'end;' $deinitialize[$at + 1] 'the start is the last step of DeinitializeSetup'
+    Assert-Equal 'UpdateAsked := SetEvent(Event);' (@($lines | Where-Object { $_ -match '\bUpdateAsked :=' } | ForEach-Object { $_.Trim() }) -join '|') 'UpdateAsked is set where the event is set'
+}
+
+Test-Case 'installed_means_the_install_step_completed' {
+    $lines = Get-IssLines
+    $done = @($lines | Where-Object { $_ -match '\bInstallDone :=' } | ForEach-Object { $_.Trim() })
+    Assert-Equal 'InstallDone := True;' ($done -join '|') 'InstallDone is set once'
+    $step = Get-IssFunction $lines 'procedure CurStepChanged(CurStep: TSetupStep);'
+    $at = Get-OnlyIndex $step 'InstallDone := True;'
+    Assert-Equal 'if CurStep = ssPostInstall then' $step[$at - 1] 'InstallDone after the install step'
+    $start = Get-IssFunction $lines 'procedure StartGarimAfterUpdate;'
+    Assert-Equal 'if InstallDone then|Token := ''installed''|else if UpdateLastProbeHeld then|Token := ''in-use''|else|Token := ''failed'';' `
+        (@($start | Where-Object { $_ -match "^(if InstallDone|else|Token := )" }) -join '|') 'the token'
+    Assert-Equal 0 @($start | Where-Object { $_.Contains('CopyStarted') }).Count 'the token does not read CopyStarted'
+    # The last probe's refusal is remembered for the end, in the mode only.
+    $refusal = Get-IssFunction $lines 'function Refusal(var Token: String; Quiet: Boolean): String;'
+    $last = Get-OnlyIndex $refusal 'if AnyHeld(0) then begin'
+    $held = Get-OnlyIndex $refusal 'UpdateLastProbeHeld := True;'
+    Assert-True ($held -gt $last) 'UpdateLastProbeHeld is set in the last probe''s refusal'
+    Assert-Equal 'if UpdateMode then' $refusal[$held - 1] 'UpdateLastProbeHeld in the mode only'
+}
+
+Test-Case 'the_host_exit_bound_is_thirty_seconds_in_a_release_build' {
+    $lines = Get-IssLines
+    $bound = Get-IssFunction $lines 'function HostExitBound: Cardinal;'
+    Assert-True (@($bound | Where-Object { $_ -match ':=' })[0] -ceq 'Result := HostExitBoundMs;') 'HostExitBound starts from the constant'
+    $ask = Get-AskHostToClose
+    $waits = @($ask | Where-Object { $_ -match '\bWaitForSingleObject\(' })
+    Assert-Equal 'if WaitForSingleObject(Process, HostExitBound) <> WaitObject0 then' ($waits -join '|') 'the one wait for Garim''s end'
+    $ended = Get-IssFunction $lines 'function HasEnded(Process: Cardinal): Boolean;'
+    Assert-Equal 1 @($ended | Where-Object { $_ -ceq 'Result := WaitForSingleObject(Process, 0) = WaitObject0;' }).Count 'HasEnded waits not at all'
+    Assert-Equal 'HasEnded,AskHostToClose' ((Get-FunctionsWith $lines '\bWaitForSingleObject\(') -join ',') 'the functions that wait'
 }
 
 Test-Case 'every_custom_message_the_script_reads_is_generated' {
