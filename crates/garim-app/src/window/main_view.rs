@@ -114,15 +114,8 @@ fn preview_frame(ui: &mut Ui, shown: &PassOutput, system: System, strings: &Stri
         .filter(|_| matches!(view.picture, Picture::Preview { .. }));
     fill(ui, rect, texture, &view.picture, palette);
     let mut labels = Vec::with_capacity(4);
-    let mut opened = false;
     let panel_shown = matches!(view.picture, Picture::Panel { .. });
-    if let Picture::Panel { title, body } = view.picture {
-        let (title, body) = (strings.label(title), strings.label(body));
-        let button = panel_button(ui, view, system, strings, palette);
-        let (ids, pressed) = panel(ui, rect, (&title, &body), button, palette);
-        labels.extend(ids);
-        opened = pressed;
-    }
+    let opened = panel_part(ui, (rect, view, system), strings, palette, &mut labels);
     let (badge_id, badge_rect) = badge(ui, rect, &strings.text(&view.badge), view.tone, palette);
     labels.insert(0, badge_id);
     let strip = view.strip().filter(|_| shown.strip_shown).map(|message| {
@@ -136,23 +129,59 @@ fn preview_frame(ui: &mut Ui, shown: &PassOutput, system: System, strings: &Stri
         .map_or(rect.bottom(), |strip| strip.rect.top());
     let place = (rect, badge_rect, floor, !panel_shown);
     let notice = shown.facts.update_notice;
-    let mut output = notice_part(ui, place, notice, strings, palette, &mut labels);
-    if let Some(strip) = strip {
-        let (label, strip_output) = strip_paint(ui, strip, strings, palette);
-        labels.push(label);
-        output = MainOutput {
-            strip_closed: strip_output.strip_closed,
-            try_again: strip_output.try_again,
-            choose_camera: strip_output.choose_camera,
-            ..output
-        };
-    }
+    let output = notice_part(ui, place, notice, strings, palette, &mut labels);
+    let mut output = strip_part(ui, strip, output, strings, palette, &mut labels);
     output.open_camera_settings = opened;
     frame.widget_info(|| WidgetInfo::new(Role::Image));
     labels
         .into_iter()
         .fold(frame, |frame, label| frame.labelled_by(label));
     output
+}
+
+/// The permission panel's part of the preview `frame`, when `view` shows
+/// it: its title and body, added to `labels`, and on `system` its button.
+/// Whether the button was pressed.
+fn panel_part(
+    ui: &Ui,
+    (frame, view, system): (Rect, &StateView, System),
+    strings: &Strings,
+    palette: &Palette,
+    labels: &mut Vec<Id>,
+) -> bool {
+    let Picture::Panel { title, body } = view.picture else {
+        return false;
+    };
+    let (title, body) = (strings.label(title), strings.label(body));
+    let button = panel_button(ui, view, system, strings, palette);
+    let (ids, pressed) = panel(ui, frame, (&title, &body), button, palette);
+    labels.extend(ids);
+    pressed
+}
+
+/// The strip's part of the preview, drawn from its measure when it is
+/// shown, after the notice row (so the row's button comes first in Tab
+/// order): its sentence added to `labels`, and what was activated on it
+/// set in `output`, which is returned.
+fn strip_part(
+    ui: &Ui,
+    strip: Option<StripLayout>,
+    output: MainOutput,
+    strings: &Strings,
+    palette: &Palette,
+    labels: &mut Vec<Id>,
+) -> MainOutput {
+    let Some(strip) = strip else {
+        return output;
+    };
+    let (label, strip_output) = strip_paint(ui, strip, strings, palette);
+    labels.push(label);
+    MainOutput {
+        strip_closed: strip_output.strip_closed,
+        try_again: strip_output.try_again,
+        choose_camera: strip_output.choose_camera,
+        ..output
+    }
 }
 
 /// The notice row's part of the preview `frame`, under `badge`, above

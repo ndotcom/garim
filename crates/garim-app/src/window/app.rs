@@ -3155,9 +3155,15 @@ impl App {
     }
 
     /// The version the notice row names in this drawn pass: the Setup
-    /// machine's notice, on the main screen of a window the system does not
-    /// report out of view (minimised or covered: egui's `visible()`);
-    /// `None` elsewhere, so the row is drawn nowhere else.
+    /// machine's notice, on the main screen of a window the viewport does
+    /// not report invisible; `None` elsewhere, so the row is drawn nowhere
+    /// else. The viewport says invisible for a minimised window and, where
+    /// the system reports it, a covered one; on Windows no occlusion is
+    /// reported, so there `visible()` is `Some(false)` only when minimised
+    /// and `None` otherwise, and `None` counts as visible so that a system
+    /// that reports nothing still installs. What keeps the notice from
+    /// counting in a window nobody sees on Windows is the input focus,
+    /// asked at every step of the notice (`Rows::focused`).
     fn notice_version(&self) -> Option<crate::updater::Version> {
         let main = self.screen == Screen::Main && self.reported_now != Some(false);
         match self.windows_install.phase() {

@@ -32583,6 +32583,7 @@ fn an_occluded_window_counts_no_notice_time() {
         let at = base + Duration::from_millis(100 + 500 * step);
         let mut input = input_focused(Some(true), false, Some(true), Vec::new());
         if let Some(info) = input.viewports.get_mut(&ViewportId::ROOT) {
+            // A value a system that reports occlusion gives; Windows reports only minimised.
             info.occluded = Some(true);
         }
         let app = &mut rig.app;

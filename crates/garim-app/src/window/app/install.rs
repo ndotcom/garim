@@ -1443,8 +1443,11 @@ impl App {
     fn setup_rows(&self, ready: Option<&UpdateFile>) -> Rows {
         let tried = ready.map_or(TriedThis::Unreadable, |file| self.tried_this(&file.version));
         // What the last `ui` drew of the main screen, and whether this
-        // pass's screen is still the main one in a window the system does
-        // not report out of view (minimised or covered).
+        // pass's screen is still the main one in a window the viewport does
+        // not report invisible (minimised, or covered where the system
+        // reports occlusion; Windows reports only minimised, and an
+        // unreported state counts as visible: there the focus row guards a
+        // window nobody sees).
         let seen = self.main_seen;
         let main_now = self.screen == Screen::Main && self.reported_now != Some(false);
         Rows {
