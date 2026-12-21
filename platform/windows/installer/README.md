@@ -106,17 +106,24 @@ names. Their build compiles `src/garim-camera.rc.in`
 
 ## Release builds
 
-The release workflow (`.github/workflows/release.yml`) builds the two setup
-programs in its job `windows-setup`, one row per architecture, runs the
-installer's tests on them (the same tests as CI's, without the compile-only
-step) and uploads the very files the tests installed, upgraded and removed,
-as the artifacts `archive-windows-x64` and `archive-windows-arm64`: a
-workflow artifact of every run, on a tag's push and on a manual run
-alike. The workflow's `publish` job does not attach them: the first
-release is macOS only (`docs/roadmap.md`), and when Windows is released its Setups are attached with
-a checksum written by the tool that made them (ADR-0003's amendment of
-2026-12-09). They are unsigned builds of whatever commit the run was
-started on.
+The release workflow (`.github/workflows/release.yml`) builds the x64
+setup program in its job `windows-setup`, runs the installer's tests on it
+(the same tests as CI's, without the compile-only step) and uploads the
+very file the tests installed, upgraded and removed, with its `.sha256`,
+as the artifact `archive-windows-x64`: a workflow artifact of every run,
+on a tag's push and on a manual run alike. The tests record the release
+Setup's SHA-256 right after they build it (`release-built.sha256`, beside
+`release\`), and the job's next step refuses a Setup whose hash differs
+from that record, writes the `.sha256` and hands the hash on as the job's
+output. On a tag's push the workflow's `attach` job compares the
+downloaded Setup with that output and attaches the Setup and its `.sha256`
+to the draft release with the macOS files; the hash is also the input
+`setup_x64_sha256` of `sign-update.yml`, which puts the Setup into the
+signed update manifest (`docs/release.md`; ADR-0003's amendment of
+2026-12-09). The ARM64 setup program is not released and not built by this
+workflow: CI's `installer` job builds and tests it on `windows-11-arm`,
+and `docs/release.md` says how that job's result is read before a tag.
+The Setup is an unsigned build of whatever commit the run was started on.
 
 The setup programs are not Authenticode-signed.
 
@@ -507,6 +514,50 @@ uninstaller shows the sentence in a message box when it runs with a
 window (from Windows' Installed apps); a silent uninstall (`/SILENT` or
 `/VERYSILENT`, as Windows' quiet uninstall runs it) shows nothing, logs
 and exits with 1.
+
+## What Setup deletes
+
+Every delete in Setup, its uninstaller and the tests, and what its path is
+built from:
+
+| Where | What it deletes | The path is built from | Can a caller choose it? |
+| --- | --- | --- | --- |
+| `DeleteCameraKeys`, called by `RemoveCameraKeys` (the uninstaller, after its removal) and `RemoveOwnCameraKeys` (Setup's end, after a first install that reached the copy and did not finish) | Garim Camera's class key and category entry with their subkeys (`RegDeleteKeyIncludingSubkeys`), in each registry view | The script's own class id and two constant prefixes | No: the id is a literal, and the procedure refuses one that is not a class id (below) |
+| The filters' `DllUnregisterServer` (Inno Setup runs `regsvr32 /u` on uninstall and on rollback) | `CLSID\<id>` with its subkeys (`RegDeleteTreeW`, `src/registration.cpp`) | `GARIM_CAMERA_CLSID_TEXT` in the generated `src/garim_transport.h` | No; `src/identity.h` asserts its length at compile time |
+| `RemoveRunDir` | The runtime button's run directory (`DelTree`) | `{commonpf64}`, `\Garim Setup ` and 16 random hexadecimal digits, set only once `CreateDirectoryW` has made it; nothing when it is empty | No |
+| `RemoveRunDirAfterInstaller`, `RemoveRunDirAtEnd` | One file, and the empty directory at the next restart (`DelayDeleteFile`, `RestartReplace`) | The run directory and a constant file name | No |
+| `[UninstallDelete]` | `{app}\*.tmp` and `{app}\filters\*.tmp`, files only | `{app}`, which Setup fixes (the `dir` refusal) and writes into the uninstall log at install time; the uninstaller's code and data come from `unins000.dat` in the directory only administrators can change | No |
+| Inno Setup's own uninstall | The uninstall entry (`..._is1`), the Start-menu entry, the installed files | The literal `AppGuid`, `[Icons]`, `[Files]` | No |
+| The tests | `Remove-Key` (`scripts/tests/installer.tests.ps1`), `tests/registration_test.cpp`'s `test-<pid>` key, `tests/host_start_test.cpp`'s `TestKey` (the one key it made, without subkeys: `RegDeleteKeyExW`), `delete_class_tree` in `garim-vcam`'s Windows tests | The tests' own names | `Remove-Key` refuses a path that `Test-DeletableKeyPath` does not allow (empty, an empty segment, or one that ends in `CLSID` or `Instance`), and `delete_class_tree` a name that is not a class id (`deletable_name`); the C++ tests' names are their own constants |
+
+The other inputs of the build (`AppVersion`, `Arch`, `StageDir`,
+`MessagesFile`, `RuntimeMinMajor` and `RuntimeMinMinor`) reach no path on
+the user's machine. `scripts/check_install.ps1` deletes nothing;
+`scripts/register.ps1` deletes nothing itself, and its `-Remove` runs the
+filters' `DllUnregisterServer` (the second row).
+
+Garim Camera's class id is a literal in `garim.iss` (`#define Clsid`), a
+copy of `GARIM_CAMERA_CLSID_TEXT` in `src/garim_transport.h` (ADR-0021).
+The text test `the_class_id_is_a_literal_equal_to_the_header_s`
+(`scripts/tests/installer_scripts.tests.ps1`) holds the two equal: case,
+braces and digits. It is not an input of the build: a build given `Clsid`
+in any form (`/DClsid=` with or without a text, `/DClsid` alone) stops at
+the script's `#error`, because the keys above are named by it and a text
+from outside could name their parent; an empty one names the class root.
+`DeleteCameraKeys`, the one place that deletes a registry key, deletes
+nothing unless the id is a class id in its registry form (`IsClassId`: 38
+characters, braces around 8-4-4-4-12 hexadecimal digits of either case)
+and logs `garim: the class id is not one; no registry key is removed`
+instead. A test build reads two values for this under
+`HKLM\SOFTWARE\GarimTest`, a release build neither:
+`ClassIdCase0`, `ClassIdCase1`, ... make Setup log
+`garim-test-classid: <n> yes` or `no` for each and end without installing
+or removing anything; `ClassIdIs` stands in for the class id wherever the
+keys are read or removed, but only when its text is no class id. A
+stand-in that is a class id is ignored, so no value there can name a key
+for a test build or its uninstaller to remove, and the removal refuses
+every text it does take. The tests set `ClassIdIs` only to `{1234}`, and a
+text test holds that.
 
 ## Known limits
 

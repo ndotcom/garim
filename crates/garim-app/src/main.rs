@@ -54,6 +54,8 @@ fn main() -> ExitCode {
     // the program starts again from the top with a corrected environment,
     // so nothing that must happen once per start may come before it.
     let environment = garim_app::platform::settle_start_environment();
+    // The lock step is inside `run`; nothing before it may touch AppKit or
+    // Launch Services (see `take_instance_lock`).
     garim_app::start::run(
         std::env::args_os().skip(1),
         cfg!(debug_assertions),
@@ -77,6 +79,12 @@ fn main() -> ExitCode {
 /// (`instance`); when the running Garim keeps it, the start ends
 /// there. Called only by a window start or a start by a camera reader,
 /// after the Linux restart, so the first process image never holds it.
+///
+/// Nothing before this step may touch AppKit or Launch Services: macOS
+/// counts a started Garim as launched only at a step after this one, so a
+/// Garim that restarts itself hears that its successor started only once
+/// the successor has tried the lock, and then reads whether a successor
+/// lives from the lock being held (a source-order test in this file).
 fn take_instance_lock(
     start: Start,
 ) -> Result<garim_app::instance::InstanceLock, garim_app::instance::Refusal> {
@@ -100,14 +108,29 @@ fn take_instance_lock(
 /// build's `--onnxruntime` and `--model`) or the installation's; returns 1
 /// when the window could not
 /// be opened, after telling the user where `platform::tell_window_failed`
-/// can.
+/// can. With the Windows installer's `outcome` it opens on 버전, which says
+/// it once.
 fn open_window(
     settled: &garim_app::platform::Settled,
     paths: Option<garim_app::install::Paths>,
+    lock: garim_app::instance::SharedLock,
+    outcome: Option<garim_app::start::Token>,
 ) -> ExitCode {
     use garim_app::i18n;
     use garim_app::keeper::CameraChoice;
     use garim_app::settings::{self, UserSettings};
+    // Read here, after the lock step: nothing before it may touch AppKit
+    // or Launch Services (see `take_instance_lock`).
+    let marker = garim_app::platform::restart_marker();
+    if marker.successor {
+        tracing::info!(
+            front = marker.activate,
+            "started by a Garim that restarted itself"
+        );
+    }
+    if let Some(start) = marker.update_start {
+        tracing::info!(start = ?start, "started by an install");
+    }
     let save_path = settings::default_path();
     let user = save_path
         .as_deref()
@@ -120,21 +143,79 @@ fn open_window(
         .map_or(settings::Guide::Pending, settings::load_guide);
     let system_languages = i18n::system_languages();
     let locale = i18n::resolve(user.language, &system_languages);
+    // Asked of the paths before the source takes them: whether the window
+    // may offer the background effects.
+    let has_segmenter = garim_app::install::has_segmenter(paths.as_ref());
+    // Decoded once, here, with the stored background picture and the
+    // stored copy of the user's own picture from the settings' directory;
+    // the source shares them with every cover it builds.
+    let own_dir = save_path.as_deref().and_then(std::path::Path::parent);
+    let artwork = garim_app::artwork::load_with(user.background_picture, own_dir);
+    // The one line for a choice that cannot be drawn (the face is blurred):
+    // `load` says nothing of a missing copy, which is the ordinary state of
+    // a user who never chose a picture.
+    if matches!(user.emoji, garim_render::EmojiChoice::Own(_))
+        && artwork
+            .as_ref()
+            .is_ok_and(|artwork| artwork.own.current().is_none())
+    {
+        tracing::warn!("the own picture is chosen and none is held; a found face is blurred");
+    }
+    // The window installs picked pictures in the same slot the source's
+    // covers read: taken before the artwork moves into the source.
+    let backgrounds = artwork
+        .as_ref()
+        .ok()
+        .map(|artwork| artwork.backgrounds.clone());
+    let own = artwork.as_ref().ok().map(|artwork| artwork.own.clone());
     // The system's answer is passed in as a value; the source does not ask
     // the `platform` module.
-    let source = garim_app::source::RealSource::new(paths).with_reader_demand(
+    let source = garim_app::source::RealSource::new(paths, artwork).with_reader_demand(
         garim_app::platform::reader_demand(garim_app::platform::SYSTEM),
     );
+    // Decodes the compiled-in keys and nothing else: no client, no
+    // connection; 버전 draws the row when the keys decode (ADR-0026). The
+    // system's answers on the automatic check and on which table of the
+    // manifest this build reads are passed in as values. Whether this copy
+    // runs from its installed place is read once, here: the handle's guard
+    // and the window's Windows install read the same answer.
+    let in_place = garim_app::platform::installed_place(garim_app::platform::SYSTEM) == Some(true);
+    let updates = garim_app::updater::UpdateHandle::new(
+        garim_app::platform::auto_update(garim_app::platform::SYSTEM),
+        garim_app::platform::manifest_target(
+            garim_app::platform::SYSTEM,
+            garim_app::platform::ARCH,
+        ),
+        garim_app::platform::unasked_by(
+            garim_app::platform::SYSTEM,
+            in_place,
+            !cfg!(debug_assertions),
+        ),
+    );
+    // Only a start that opens the window's loop reaches this, so a start by
+    // the camera that hands over never begins the check (ADR-0029).
+    garim_app::platform::start_self_check(updates.self_check());
+    // After the lock, and like the check above never in a start by the
+    // camera (ADR-0029, "Amendment, 2026-12-14 (fourth): which start sweeps
+    // the update directory"); on a thread of its own, so the window does
+    // not wait for it.
+    let sweep = garim_app::platform::clear_update_leftovers();
     let parts = garim_app::window::Parts {
         strings: i18n::Strings::new(locale),
         system_languages,
         whole_frame_picture: source.has_whole_frame_picture(),
+        has_segmenter,
+        backgrounds,
+        own,
         // Taken before the source moves into the keeper.
         access: garim_app::window::CameraAccess::of(source.access_handle()),
         driver: garim_app::window::DriverSetupSeam::of(source.driver_setup()),
-        // Decodes the compiled-in keys and nothing else: no client, no
-        // connection; About draws the row when the keys decode (ADR-0026).
-        updates: garim_app::window::UpdateSeam::of(garim_app::updater::UpdateHandle::new()),
+        updates: garim_app::window::UpdateSeam::of(updates),
+        in_place,
+        // The window releases and retakes the lock through it when Garim
+        // restarts itself.
+        restart: garim_app::window::RestartSeam::of(lock, marker),
+        event_loop_hook: garim_app::platform::event_loop_hook(marker),
         source: Box::new(source),
         user,
         camera,
@@ -144,6 +225,25 @@ fn open_window(
         // wait for the portal up to its bound, and a read that ran out of
         // time leaves its thread behind (ADR-0010's amendment).
         fallback_theme: fallback_theme_for(garim_app::platform::system_theme(settled)),
+        // The system's theme and no refusal said: the development example
+        // alone sets these otherwise. The main screen, or 버전 when the
+        // installer's outcome is carried, so that it is said there.
+        forced_theme: None,
+        start: if outcome.is_some() {
+            garim_app::window::StartScreen::Version
+        } else {
+            garim_app::window::StartScreen::Main
+        },
+        outcome,
+        own_refused: None,
+        install_shown: None,
+        // The marker's facts as they are: whether the start shows its
+        // window also needs the tray, which only the window knows
+        // (ADR-0029, the amendment on what an unattended update start
+        // shows).
+        silent_successor: marker.silent,
+        update_start: marker.update_start,
+        sweep,
     };
     // Resolved before `run` takes the strings, in the language the window
     // would have used: the message that says it could not be opened.
@@ -176,8 +276,23 @@ fn fallback_theme_for(scheme: garim_app::platform::Scheme) -> egui::Theme {
     }
 }
 
+// The repository's scanner of Rust source text (the same file `garim-core`'s
+// convention tests use): lexing, and the product code of a file with its
+// test-only items removed. A plain comment: the file has its own inner docs.
+#[cfg(test)]
+#[path = "../../garim-core/tests/scan/mod.rs"]
+#[expect(
+    dead_code,
+    reason = "`without_test_items` is used by `garim-core`'s convention tests; the log rule needs the noted places"
+)]
+mod scan;
+
 #[cfg(test)]
 mod tests {
+    use super::scan::{
+        Code, is_identifier, lex, past_group, skip_whitespace, without_test_items_noting, word_at,
+    };
+
     /// `main`'s body, without comments and whitespace, from its opening
     /// brace on.
     fn mains_body() -> String {
@@ -331,10 +446,149 @@ mod tests {
             let whole = run.contains("keeper_and_saved(") && run.contains("Box::new(app)");
             assert!(whole, "{ending:?}: not run's whole body: {run}");
             // A slice that missed run's closing line runs on to the end of
-            // the file: `run` is about 50 lines long.
+            // the file. `run` is about a hundred lines long; the bound only
+            // shows that the slice did not run on into the rest of the file.
             let count = run.lines().count();
-            assert!(count < 100, "{ending:?}: {count} lines, not run's alone");
+            assert!(count < 150, "{ending:?}: {count} lines, not run's alone");
             assert!(!run.contains("load_camera"), "run reads the file: {run}");
+        }
+    }
+
+    /// The window is given the lock it releases and retakes when Garim
+    /// restarts itself, in its parts, through the restart seam; the marker
+    /// and the event-loop hook are read inside `open_window`, after the
+    /// lock step. Nothing else in the build would notice a lock bound and
+    /// dropped instead.
+    #[test]
+    fn the_window_is_given_the_lock_through_the_restart_seam() {
+        for ending in ["\n", "\r\n"] {
+            let main = with_ending(include_str!("main.rs"), ending);
+            let file = compact_outside_tests(&main);
+            let start = file.find("fnopen_window(").unwrap();
+            let body = &file[start..];
+            for expected in [
+                "lock:garim_app::instance::SharedLock,",
+                "letmarker=garim_app::platform::restart_marker();",
+                "restart:garim_app::window::RestartSeam::of(lock,marker),",
+                "event_loop_hook:garim_app::platform::event_loop_hook(marker),",
+            ] {
+                assert_eq!(body.matches(expected).count(), 1, "{ending:?}: {body}");
+            }
+            let read = body.find("letmarker=").unwrap();
+            let given = body
+                .find("restart:garim_app::window::RestartSeam::of(")
+                .unwrap();
+            assert!(read < given, "{ending:?}");
+            assert_eq!(file.matches("restart_marker()").count(), 1, "{ending:?}");
+            assert_eq!(file.matches("event_loop_hook(").count(), 1, "{ending:?}");
+        }
+    }
+
+    /// A Garim started by one that restarted itself says so in one INFO
+    /// line, with whether it was asked to take the front, right after
+    /// `open_window` reads the marker (after the lock step), and nowhere
+    /// else.
+    #[test]
+    fn a_restarted_garim_says_so_once_after_reading_the_marker() {
+        for ending in ["\n", "\r\n"] {
+            let main = with_ending(include_str!("main.rs"), ending);
+            let file = compact_outside_tests(&main);
+            let line = concat!(
+                "ifmarker.successor{tracing::info!(front=marker.activate,",
+                "\"startedbyaGarimthatrestarteditself\");}"
+            );
+            assert_eq!(file.matches(line).count(), 1, "{ending:?}");
+            assert_eq!(file.matches("restarteditself\"").count(), 1, "{ending:?}");
+            let start = file.find("fnopen_window(").unwrap();
+            let body = &file[start..];
+            let read = body.find("letmarker=garim_app::platform::restart_marker();");
+            let said = body.find(line);
+            assert!(
+                read.is_some() && said.is_some() && read < said,
+                "{ending:?}"
+            );
+        }
+    }
+
+    /// Whether a start shows its window needs the tray's presence, which
+    /// only the window's creator knows, so `open_window` hands the window
+    /// the marker's two facts as they are, once each, and decides nothing
+    /// itself (ADR-0029). No field of the window's parts says the answer.
+    #[test]
+    fn the_product_passes_the_markers_two_facts_and_decides_nothing() {
+        // The removed field as a field or a read of one; a test's name may
+        // still say what it tests.
+        let removed = [concat!("starts", "_unseen:"), concat!(".starts", "_unseen")];
+        for ending in ["\n", "\r\n"] {
+            let main = with_ending(include_str!("main.rs"), ending);
+            let file = compact_outside_tests(&main);
+            let start = file.find("fnopen_window(").unwrap();
+            let body = &file[start..];
+            for pinned in [
+                "silent_successor:marker.silent,",
+                "update_start:marker.update_start,",
+            ] {
+                assert_eq!(body.matches(pinned).count(), 1, "{ending:?}: {pinned}");
+                assert_eq!(file.matches(pinned).count(), 1, "{ending:?}: {pinned}");
+            }
+            for text in [
+                main.as_str(),
+                include_str!("window/app.rs"),
+                include_str!("window/app/tests.rs"),
+                include_str!("../examples/fake_video.rs"),
+            ] {
+                let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+                for form in removed {
+                    assert!(!compact.contains(form), "{ending:?}: {form}");
+                }
+            }
+        }
+    }
+
+    /// An update's start says so in one INFO line with its kind (a
+    /// fieldless enum), right after the successor's line, and nowhere else.
+    #[test]
+    fn an_update_word_is_logged_once_by_kind() {
+        for ending in ["\n", "\r\n"] {
+            let main = with_ending(include_str!("main.rs"), ending);
+            let file = compact_outside_tests(&main);
+            let line = concat!(
+                "ifletSome(start)=marker.update_start{",
+                "tracing::info!(start=?start,\"startedbyaninstall\");}"
+            );
+            assert_eq!(file.matches(line).count(), 1, "{ending:?}");
+            assert_eq!(file.matches("byaninstall\"").count(), 1, "{ending:?}");
+            let successor = file.find("\"startedbyaGarimthatrestarteditself\");}");
+            let said = file.find(line);
+            assert!(
+                successor.is_some() && said.is_some() && successor < said,
+                "{ending:?}"
+            );
+        }
+    }
+
+    /// `run` gives the app which update start this is and whether it is
+    /// the successor of a silent start, before the first screen is
+    /// entered, and leaves the readers' hold its constant bound (only tests
+    /// assign another).
+    #[test]
+    fn run_gives_the_app_its_update_start_and_its_silent_successor() {
+        for ending in ["\n", "\r\n"] {
+            let window = with_ending(include_str!("window/app.rs"), ending);
+            let run: String = run_of(&window)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let opened = run.find("app.open_on(");
+            assert!(opened.is_some(), "{ending:?}: {run}");
+            for line in [
+                "app.update_start=parts.update_start;",
+                "app.silent_successor=parts.silent_successor;",
+            ] {
+                assert_eq!(run.matches(line).count(), 1, "{ending:?}: {line}");
+                assert!(run.find(line) < opened, "{ending:?}: {line}");
+            }
+            assert!(!run.contains("reader_hold_bound"), "{ending:?}: {run}");
         }
     }
 
@@ -432,6 +686,107 @@ mod tests {
         }
     }
 
+    /// Why nothing new may come before the lock step.
+    const BEFORE_THE_LOCK: &str = "nothing before the one-instance lock step may touch AppKit or \
+        Launch Services: macOS counts a started Garim as launched only at a step after the lock \
+        step, and a Garim that restarts itself tells a living successor by the lock being held";
+
+    /// The non-comment lines of main.rs outside tests, trimmed, from the
+    /// line that starts with `first` up to (not including) the first line
+    /// after it that contains `end`; LF-normalised, read by lines.
+    fn lines_before(first: &str, end: &str) -> Vec<String> {
+        let text = include_str!("main.rs").replace("\r\n", "\n");
+        let product: Vec<&str> = text
+            .lines()
+            .take_while(|line| line.trim() != "#[cfg(test)]")
+            .collect();
+        let Some(start) = product.iter().position(|l| l.starts_with(first)) else {
+            panic!("main.rs has no line starting with `{first}`");
+        };
+        let Some(length) = product[start + 1..].iter().position(|l| l.contains(end)) else {
+            panic!("no `{end}` after `{first}`");
+        };
+        product[start..=start + length]
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty() && !line.starts_with("//"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Every line in `lines` is one of `allowed`.
+    fn assert_only(lines: &[String], allowed: &[&str], place: &str) {
+        for line in lines {
+            assert!(
+                allowed.contains(&line.as_str()),
+                "`{line}` in {place}: {BEFORE_THE_LOCK}"
+            );
+        }
+    }
+
+    /// `main` up to its call of `start::run` (inside which the lock step
+    /// is taken) holds only the statements it holds today.
+    #[test]
+    fn main_does_only_its_known_steps_before_the_lock_step() {
+        let lines = lines_before("fn main()", "garim_app::start::run(");
+        let allowed = [
+            "fn main() -> ExitCode {",
+            "unsafe {",
+            "std::env::set_var(\"ORT_DISABLE_TELEMETRY\", \"1\");",
+            "std::env::set_var(\"ORT_RUNNING_UNIT_TESTS\", \"1\");",
+            "}",
+            "let hardened = garim_app::harden::harden();",
+            "if garim_app::start::parse(std::env::args_os().skip(1), false)",
+            "!= Ok(garim_app::start::Mode::ByCamera)",
+            "{",
+            "garim_app::platform::attach_parent_console();",
+            "garim_app::start::logging();",
+            "garim_app::start::report(&hardened);",
+            "let environment = garim_app::platform::settle_start_environment();",
+        ];
+        assert_only(&lines, &allowed, "`main` before the lock step");
+    }
+
+    /// `take_instance_lock` up to `instance::acquire(` holds only the
+    /// feed check, the ask of a window start, and the settings path.
+    #[test]
+    fn the_lock_step_does_only_its_known_steps_before_the_lock() {
+        let lines = lines_before("fn take_instance_lock(", "instance::acquire(");
+        let allowed = [
+            "fn take_instance_lock(",
+            "start: Start,",
+            ") -> Result<garim_app::instance::InstanceLock, garim_app::instance::Refusal> {",
+            "if !garim_vcam::may_feed() {",
+            "return Err(garim_app::instance::Refusal::BelowMedium);",
+            "}",
+            "if start == Start::Window {",
+            "garim_app::platform::ask_running_instance_to_show();",
+            "use garim_app::instance;",
+            "let settings = garim_app::settings::default_path();",
+            "let dir = settings.as_deref().and_then(std::path::Path::parent);",
+        ];
+        assert_only(&lines, &allowed, "`take_instance_lock` before the lock");
+    }
+
+    /// eframe's winit and the direct line `garim-app` names for its macOS
+    /// event-loop option must stay one crate: two would give the option to
+    /// an event loop eframe never builds.
+    #[test]
+    fn the_lock_holds_one_winit() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\r\n", "\n");
+        let entries = text
+            .lines()
+            .filter(|line| *line == "name = \"winit\"")
+            .count();
+        assert_eq!(
+            entries, 1,
+            "Cargo.lock must hold exactly one winit: eframe's and garim-app's direct line must stay one crate"
+        );
+    }
+
     /// `text` without `//` comments and whitespace, cut at `#[cfg(test)]`
     /// so no test's text counts.
     fn compact_outside_tests(text: &str) -> String {
@@ -474,6 +829,87 @@ mod tests {
         assert!(positions.iter().all(Option::is_some), "{body}");
         assert!(positions.is_sorted(), "{body}");
         assert!(!body.contains("/*"), "{body}");
+    }
+
+    /// The check at start is begun in `open_window`, once, with the holder
+    /// of the update handle the window is given, before the window's parts
+    /// are built. The names are assembled with `concat!` so this test's own
+    /// text names neither the handle nor the seam's constructor (the
+    /// updater's tests require that of `main.rs`'s tests).
+    #[test]
+    fn the_check_at_start_is_begun_with_the_update_handles_holder() {
+        for ending in ["\n", "\r\n"] {
+            let file = compact_outside_tests(&with_ending(include_str!("main.rs"), ending));
+            let start = file.find("fnopen_window(").unwrap();
+            let end = start + file[start..].find("fnfallback_theme_for(").unwrap();
+            let body = &file[start..end];
+            let place = body.find(concat!(
+                "letin_place=garim_app::platform::installed_place(",
+                "garim_app::platform::SYSTEM)==Some(true);"
+            ));
+            let bound = body.find(concat!(
+                "letupdates=garim_app::updater::Update",
+                "Handle::new(garim_app::platform::auto_update(garim_app::platform::SYSTEM),",
+                "garim_app::platform::manifest_target(garim_app::platform::SYSTEM,",
+                "garim_app::platform::ARCH,),",
+                "garim_app::platform::unasked_by(garim_app::platform::SYSTEM,",
+                "in_place,!cfg!(debug_assertions),),);"
+            ));
+            let started = body.find("garim_app::platform::start_self_check(updates.self_check());");
+            let parts = body.find("letparts=garim_app::window::Parts{");
+            let seam = body.find(concat!(
+                "updates:garim_app::window::UpdateSeam",
+                "::of(updates),"
+            ));
+            // The window is handed the same value (`Parts::in_place`).
+            let handed = parts.and_then(|at| body[at..].find("in_place,"));
+            let ordered = place.is_some()
+                && place < bound
+                && bound < started
+                && started < parts
+                && parts < seam
+                && handed.is_some();
+            assert!(ordered, "{ending:?}: {body}");
+            assert_eq!(file.matches("start_self_check(").count(), 1, "{file}");
+            assert_eq!(file.matches("installed_place(").count(), 1, "{file}");
+        }
+    }
+
+    /// Whether `main`, compacted, calls the sweep of the update directory
+    /// once, in `open_window`, after the marker is read (so after the lock
+    /// step) and before the window runs.
+    fn clears_leftovers_in_order(file: &str) -> bool {
+        let call = concat!("garim_app::platform::clear_update_", "leftovers();");
+        let Some(start) = file.find("fnopen_window(") else {
+            return false;
+        };
+        let Some(end) = file[start..].find("fnfallback_theme_for(") else {
+            return false;
+        };
+        let body = &file[start..start + end];
+        let read = body.find("letmarker=garim_app::platform::restart_marker();");
+        let cleared = body.find(call);
+        let run = body.find("garim_app::window::run(settled,parts)");
+        let once = file.matches(concat!("clear_update_", "leftovers(")).count() == 1;
+        once && read.is_some() && read < cleared && cleared < run
+    }
+
+    /// The window's start alone sweeps the update directory: after the lock
+    /// step (`open_window` is reached only with the lock taken, never by a
+    /// start by the camera) and before the window. A copy with the call
+    /// moved before the marker is read is refused.
+    #[test]
+    fn the_leftovers_are_cleared_in_the_window_start_after_the_marker_and_before_the_window() {
+        let call = concat!("garim_app::platform::clear_update_", "leftovers();");
+        let read = "letmarker=garim_app::platform::restart_marker();";
+        for ending in ["\n", "\r\n"] {
+            let file = compact_outside_tests(&with_ending(include_str!("main.rs"), ending));
+            assert!(clears_leftovers_in_order(&file), "{ending:?}: {file}");
+            let planted = file
+                .replacen(call, "", 1)
+                .replacen(read, &format!("{call}{read}"), 1);
+            assert!(!clears_leftovers_in_order(&planted), "{ending:?}");
+        }
     }
 
     /// The kinds a test can build (as `only_a_drawing_surface_never_made_is_told`
@@ -528,10 +964,6 @@ mod tests {
         texts
     }
 
-    /// One character of a source with its comments removed, and whether
-    /// it lies inside a string, raw-string or character literal.
-    type Code = Vec<(char, bool)>;
-
     /// Every `.rs` file under `src` that is not a whole test file
     /// (`tests.rs`, anything under a `tests` directory, `test_log.rs`), as
     /// its path from `src` with `/` separators and its text. A walk of the
@@ -559,221 +991,12 @@ mod tests {
         files
     }
 
-    fn is_identifier(c: char) -> bool {
-        c.is_alphanumeric() || c == '_'
-    }
-
-    /// `text`, read by lines from its normalised form (so CRLF and LF give
-    /// the same), with `//` and `/* */` comments removed outside literals
-    /// and every literal's characters marked.
-    fn lex(text: &str) -> Code {
-        let normal = text.replace("\r\n", "\n");
-        let chars: Vec<char> = normal
-            .lines()
-            .collect::<Vec<_>>()
-            .join("\n")
-            .chars()
-            .collect();
-        let mut code = Code::new();
-        let mut i = 0;
-        while i < chars.len() {
-            let at = |k: usize| chars.get(k).copied();
-            // `r` opens a raw string after no identifier, or after a lone
-            // `b` or `c` prefix (`br"…"`, `cr#"…"#`).
-            let previous = i.checked_sub(1).and_then(at);
-            let before_previous = i.checked_sub(2).and_then(at);
-            let raw_prefix =
-                matches!(previous, Some('b' | 'c')) && !before_previous.is_some_and(is_identifier);
-            let after_identifier = previous.is_some_and(is_identifier);
-            let raw = (chars[i] == 'r' && (!after_identifier || raw_prefix))
-                .then(|| raw_string_end(&chars, i))
-                .flatten();
-            let comment_end = match (chars[i], at(i + 1)) {
-                ('/', Some('/')) => Some(skip_line_comment(&chars, i)),
-                ('/', Some('*')) => Some(skip_block_comment(&chars, i)),
-                _ => None,
-            };
-            let literal_to = match (chars[i], at(i + 1)) {
-                ('"', _) => Some(literal_end(&chars, i)),
-                ('r', _) => raw,
-                ('\'', Some('\\')) => Some(literal_end(&chars, i)),
-                ('\'', Some(_)) if at(i + 2) == Some('\'') => Some(i + 3),
-                _ => None,
-            };
-            if let Some(end) = comment_end {
-                code.push((' ', false));
-                i = end;
-            } else if let Some(end) = literal_to {
-                code.extend(chars[i..end].iter().map(|&c| (c, true)));
-                i = end;
-            } else {
-                code.push((chars[i], false));
-                i += 1;
-            }
-        }
-        code
-    }
-
-    fn skip_line_comment(chars: &[char], start: usize) -> usize {
-        chars[start..]
-            .iter()
-            .position(|&c| c == '\n')
-            .map_or(chars.len(), |n| start + n)
-    }
-
-    /// Past the end of the block comment at `start`; block comments nest.
-    fn skip_block_comment(chars: &[char], start: usize) -> usize {
-        let (mut depth, mut i) = (0, start);
-        while i + 1 < chars.len() {
-            match (chars[i], chars[i + 1]) {
-                ('/', '*') => (depth, i) = (depth + 1, i + 2),
-                ('*', '/') if depth == 1 => return i + 2,
-                ('*', '/') => (depth, i) = (depth - 1, i + 2),
-                _ => i += 1,
-            }
-        }
-        chars.len()
-    }
-
-    /// Past the closing quote of the string or character literal whose
-    /// opening quote is at `start`, honouring backslash escapes.
-    fn literal_end(chars: &[char], start: usize) -> usize {
-        let quote = chars[start];
-        let mut i = start + 1;
-        while i < chars.len() {
-            match chars[i] {
-                '\\' => i += 2,
-                c if c == quote => return i + 1,
-                _ => i += 1,
-            }
-        }
-        chars.len()
-    }
-
-    /// Past the end of the raw string `r#…"…"#…` at `start`, or `None` if
-    /// no quote follows the hashes (then `r` was an identifier).
-    fn raw_string_end(chars: &[char], start: usize) -> Option<usize> {
-        let hashes = chars[start + 1..].iter().take_while(|&&c| c == '#').count();
-        let open = start + 1 + hashes;
-        (chars.get(open) == Some(&'"')).then_some(())?;
-        let closing: Vec<char> = std::iter::once('"')
-            .chain(std::iter::repeat_n('#', hashes))
-            .collect();
-        let found = chars[open + 1..]
-            .windows(closing.len())
-            .position(|w| w == closing.as_slice());
-        Some(found.map_or(chars.len(), |n| open + 1 + n + closing.len()))
-    }
-
-    /// Past the bracket group (`(`, `[` or `{`) that opens at `open`,
-    /// counting brackets outside literals only.
-    fn past_group(code: &[(char, bool)], open: usize) -> usize {
-        let mut depth = 0isize;
-        for (i, &(c, literal)) in code.iter().enumerate().skip(open) {
-            match c {
-                _ if literal => {}
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return i + 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-        code.len()
-    }
-
-    /// Past the item that starts at `at`: its `;` at depth 0, or, when
-    /// `block_ends`, the block of a `{` that opens at depth 0.
-    fn past_item(code: &[(char, bool)], at: usize, block_ends: bool) -> usize {
-        let mut depth = 0isize;
-        for (i, &(c, literal)) in code.iter().enumerate().skip(at) {
-            match c {
-                _ if literal => {}
-                '{' if block_ends && depth == 0 => return past_group(code, i),
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' => depth -= 1,
-                ';' if depth == 0 => return i + 1,
-                _ => {}
-            }
-        }
-        code.len()
-    }
-
-    /// The first index at or after `at` that is not whitespace.
-    fn skip_whitespace(code: &[(char, bool)], at: usize) -> usize {
-        at + code
-            .get(at..)
-            .unwrap_or_default()
-            .iter()
-            .take_while(|(c, _)| c.is_whitespace())
-            .count()
-    }
-
     /// Whether a word (an identifier or keyword) outside literals starts at
     /// `i`, read on the original spacing.
     fn is_word_start(code: &[(char, bool)], i: usize) -> bool {
         let (c, literal) = code[i];
         let joined = i > 0 && !code[i - 1].1 && is_identifier(code[i - 1].0);
         !literal && is_identifier(c) && !joined
-    }
-
-    /// The next word at or after `at` (whitespace skipped), and the index
-    /// past it.
-    fn word_at(code: &[(char, bool)], at: usize) -> (String, usize) {
-        let start = skip_whitespace(code, at);
-        let word: String = code[start..]
-            .iter()
-            .take_while(|&&(c, literal)| !literal && is_identifier(c))
-            .map(|&(c, _)| c)
-            .collect();
-        let end = start + word.chars().count();
-        (word, end)
-    }
-
-    /// Past the item marked by the `#[cfg(test)]` that ends at `at`: its
-    /// further attributes, its visibility and qualifiers, then a `mod`,
-    /// `fn`, `impl` or `trait` to its `;` or block, or a `use`, `const`,
-    /// `static` or `type` to its `;`. Any other item fails the test, so an
-    /// item this scan cannot measure is never removed by guess.
-    fn past_marked_item(code: &[(char, bool)], mut at: usize) -> usize {
-        loop {
-            let start = skip_whitespace(code, at);
-            if code.get(start) == Some(&('#', false)) {
-                at = past_group(code, start + 1);
-                continue;
-            }
-            let (word, end) = word_at(code, at);
-            match word.as_str() {
-                "pub" if code.get(end) == Some(&('(', false)) => at = past_group(code, end),
-                "pub" | "unsafe" | "async" | "extern" => at = end,
-                "const" if word_at(code, end).0 == "fn" => at = end,
-                "mod" | "fn" | "impl" | "trait" => return past_item(code, end, true),
-                "use" | "const" | "static" | "type" => return past_item(code, end, false),
-                other => {
-                    panic!("an item marked #[cfg(test)] that this scan cannot measure: {other:?}")
-                }
-            }
-        }
-    }
-
-    /// `code` without the items marked exactly `#[cfg(test)]`; everything
-    /// after each such item is kept.
-    fn without_test_items(code: &[(char, bool)]) -> Code {
-        let marker: Vec<(char, bool)> = "#[cfg(test)]".chars().map(|c| (c, false)).collect();
-        let mut kept = Code::new();
-        let mut i = 0;
-        while i < code.len() {
-            if code[i..].starts_with(&marker) {
-                i = past_marked_item(code, i + marker.len());
-            } else {
-                kept.push(code[i]);
-                i += 1;
-            }
-        }
-        kept
     }
 
     /// The tracing macros whose calls are scanned: the events and the
@@ -796,9 +1019,15 @@ mod tests {
     /// Every call of a `LOG_MACROS` name outside `#[cfg(test)]` items,
     /// qualified or bare, with `(`, `[` or `{`, from its opening delimiter
     /// to its balanced close, on the original spacing. The name must be a
-    /// whole word (`my_warn!` is not taken; `return error!(` is).
-    fn log_calls(source: &str) -> Vec<Code> {
-        let code = without_test_items(&lex(source));
+    /// whole word (`my_warn!` is not taken; `return error!(` is). Panics,
+    /// naming `path`, when the scan kept a test-only thing it could not
+    /// measure or a call does not end: what was not measured stops the test.
+    fn log_calls(path: &str, source: &str) -> Vec<Code> {
+        let (code, noted) = without_test_items_noting(&lex(source));
+        assert!(
+            noted.is_empty(),
+            "an item marked #[cfg(test)] that this scan cannot measure: {path}: {noted:?}"
+        );
         let mut calls = Vec::new();
         let mut i = 0;
         while i < code.len() {
@@ -812,7 +1041,12 @@ mod tests {
             let called = code.get(bang) == Some(&('!', false))
                 && matches!(code.get(open), Some(('(' | '[' | '{', false)));
             if called && LOG_MACROS.contains(&word.as_str()) {
-                let close = past_group(&code, open);
+                let Some(close) = past_group(&code, open) else {
+                    let start = code[..open].iter().rposition(|&(c, _)| c == '\n');
+                    let line = text(&code[start.map_or(0, |n| n + 1)..]);
+                    let line = line.lines().next().unwrap_or_default().trim();
+                    panic!("a log call that does not end: {path}: {line}")
+                };
                 calls.push(code[open..close].to_vec());
                 i = close;
             } else {
@@ -901,7 +1135,20 @@ mod tests {
         // `io::ErrorKind`: fieldless.
         ("install.rs", "kind=?error.kind()", 1),
         ("pipeline/yunet.rs", "kind=?error.kind()", 1),
-        ("window/app.rs", "?kind", 1),
+        // The settings' failed write, and the own picture's copy that could
+        // not be removed.
+        ("window/app.rs", "?kind", 2),
+        // `updater::DownloadError`: fieldless but `Fetch(FailureKind)`, and
+        // `FailureKind` is fieldless; never a path or an address.
+        ("window/app.rs", "kind=?error", 1),
+        // `own_cover::Refused` (fieldless) of a picked picture the window
+        // refused itself, and the `io::ErrorKind` (fieldless) of a reading
+        // thread that could not start and of a copy that could not be kept;
+        // never the picked path.
+        ("window/app/own.rs", "?kind", 3),
+        // `own_cover::Refused`: fieldless, in `read`'s and `load`'s
+        // refusals; never the file's path, name or size.
+        ("own_cover.rs", "?kind", 2),
         // Three calls: `platform::Failure` (fieldless) once, and
         // `Refusal::Unavailable`'s `io::ErrorKind` (fieldless) twice.
         ("start.rs", "?kind", 3),
@@ -916,6 +1163,14 @@ mod tests {
         ("platform/mod.rs", "?kind", 1),
         // `Address`: fieldless; never the address's text.
         ("platform/mod.rs", "kind=?address", 1),
+        // `io::ErrorKind` (fieldless) of the open panel's waiting thread
+        // that could not start; never the picked path.
+        ("platform/mod.rs", "kind=?err.kind()", 1),
+        // `Option<bool>`: whether the update directory lies on the
+        // installed bundle's volume; never a path.
+        ("platform/mod.rs", "same_volume=?place.same_volume", 1),
+        // `UpdateStart`: fieldless, the kind of an update's start.
+        ("main.rs", "start=?start", 1),
         // `Answer`: fieldless.
         ("platform/linux.rs", "?answer", 1),
         // `Option<bool>` twice.
@@ -924,17 +1179,20 @@ mod tests {
         // `Raised` in both calls (output and inference threads): two
         // `RaiseStep`s (fieldless, or an `i32` code).
         ("pipeline/mod.rs", "?raised", 2),
+        // `Raised` again, on the matte thread.
+        ("pipeline/matte.rs", "?raised", 1),
         // `garim_core::StageError`: `Stage` (fieldless, or a fieldless
         // `CaptureErrorKind`) and `Recovery` (fieldless).
         ("keeper.rs", "?error", 1),
         ("pipeline/output.rs", "?error", 1),
         // `InferenceState`: fieldless, or a `StageError`.
         ("pipeline/status.rs", "inference=?after.inference", 1),
+        // `BackgroundState`: fieldless.
+        ("pipeline/status.rs", "background=?after.background", 1),
         // `Option<CaptureErrorKind>`: fieldless.
         ("pipeline/status.rs", "standing=?after.capture_standing", 1),
-        // `Option<PolicyOutput>`: all `Copy`; `FaceLostSetting` and
-        // `WholeFrameFill` are fieldless but for each other (a chosen
-        // picture is a variant with no payload).
+        // `Option<PolicyOutput>`: all `Copy`; `FaceLostSetting` is
+        // fieldless.
         ("pipeline/status.rs", "published=?after.published", 1),
         // `Option<Fallback>`: fieldless, or a `StageError`.
         ("pipeline/status.rs", "fallback=?after.fallback", 1),
@@ -957,6 +1215,21 @@ mod tests {
         // "loop stopped" lines (the same fields both times).
         ("pipeline/status.rs", "gaps=?after.timing.gaps", 2),
         ("pipeline/status.rs", "late_ages=?after.timing.late_ages", 2),
+        (
+            "pipeline/status.rs",
+            "matte_ages=?after.timing.matte_ages",
+            1,
+        ),
+        (
+            "pipeline/status.rs",
+            "matte_runs_0=?after.timing.matte_runs[0]",
+            1,
+        ),
+        (
+            "pipeline/status.rs",
+            "matte_runs_1=?after.timing.matte_runs[1]",
+            1,
+        ),
     ];
 
     /// What is wrong with `call` (on its original spacing) in `file`, if
@@ -1014,7 +1287,7 @@ mod tests {
         let mut seen = std::collections::BTreeMap::new();
         let mut debug_uses = std::collections::BTreeMap::new();
         for (file, source) in product_sources() {
-            let calls = log_calls(&source);
+            let calls = log_calls(&file, &source);
             // A lexer thrown off anywhere in the file finds fewer calls
             // than a plain reading of its lines.
             let plain = plain_log_lines(&source);
@@ -1059,7 +1332,7 @@ mod tests {
 
     /// The calls `log_calls` finds in `source`, whitespace-free.
     fn call_texts(source: &str) -> Vec<String> {
-        log_calls(source)
+        log_calls("made_up.rs", source)
             .iter()
             .map(|call| text(&compact(call)))
             .collect()
@@ -1089,8 +1362,11 @@ mod tests {
     #[test]
     fn a_crlf_source_reads_as_its_lf_form() {
         let crlf = SYNTHETIC.replace('\n', "\r\n");
-        assert_eq!(log_calls(&crlf), log_calls(SYNTHETIC));
-        assert_eq!(log_calls(SYNTHETIC).len(), 2);
+        assert_eq!(
+            log_calls("made_up.rs", &crlf),
+            log_calls("made_up.rs", SYNTHETIC)
+        );
+        assert_eq!(log_calls("made_up.rs", SYNTHETIC).len(), 2);
     }
 
     #[test]
@@ -1113,11 +1389,14 @@ mod tests {
             "tracing::warn!(cause = c, \"m\");",
             "tracing::event!(Level::WARN, %x);",
         ] {
-            let calls = log_calls(call);
+            let calls = log_calls("made_up.rs", call);
             assert_eq!(calls.len(), 1, "{call}");
             assert!(!violations("x.rs", &calls[0]).is_empty(), "{call}");
         }
-        let fine = log_calls("tracing::error!(kind = \"load\", dynamic = 1, \"a dyn\");");
+        let fine = log_calls(
+            "made_up.rs",
+            "tracing::error!(kind = \"load\", dynamic = 1, \"a dyn\");",
+        );
         assert_eq!(violations("x.rs", &fine[0]), Vec::<String>::new());
     }
 
@@ -1154,7 +1433,87 @@ mod tests {
     #[test]
     #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
     fn an_unknown_marked_item_fails_the_scan() {
-        log_calls("#[cfg(test)]\nstruct S;\nfn a() { tracing::info!(n); }");
+        log_calls(
+            "made_up.rs",
+            "#[cfg(test)]\nunion S;\nfn a() { tracing::info!(n); }",
+        );
+    }
+
+    /// The product function after every planted marked thing below.
+    const KEPT: &str = "\nfn a() { tracing::info!(\"kept\"); }";
+
+    #[test]
+    fn a_marked_const_unsafe_fn_hides_no_log_call_after_it() {
+        let source = format!("#[cfg(test)]\nconst unsafe fn f() {{}}{KEPT}");
+        assert_eq!(call_texts(&source), ["(\"kept\")"]);
+    }
+
+    #[test]
+    fn a_marked_const_async_fn_hides_no_log_call_after_it() {
+        let source = format!("#[cfg(test)]\nconst async fn f() {{}}{KEPT}");
+        assert_eq!(call_texts(&source), ["(\"kept\")"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
+    fn a_marked_fn_without_an_end_stops_the_scan() {
+        call_texts(&format!("#[cfg(test)]\nfn f() {{{KEPT}"));
+    }
+
+    #[test]
+    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
+    fn a_marked_use_without_its_end_in_a_block_stops_the_scan() {
+        call_texts(&format!("fn m() {{ #[cfg(test)]\nuse x::y }}{KEPT}"));
+    }
+
+    #[test]
+    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
+    fn a_marked_const_generic_parameter_stops_the_scan() {
+        call_texts(&format!("fn g<#[cfg(test)] const N: usize>() {{}}{KEPT}"));
+    }
+
+    #[test]
+    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
+    fn a_marked_const_generic_parameter_behind_another_attribute_stops_the_scan() {
+        call_texts(&format!(
+            "fn g<#[allow(unused)] #[cfg(test)] const N: usize>() {{}}{KEPT}"
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
+    fn a_macro_body_with_a_metavariable_stops_the_scan() {
+        call_texts(&format!(
+            "macro_rules! m {{ ($x:expr) => {{ #[cfg(test)]\nconst A: u8 = $x; }}; }}{KEPT}"
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
+    fn a_marked_field_named_union_stops_the_scan() {
+        call_texts(&format!("struct S {{ #[cfg(test)]\nunion: u8 }}{KEPT}"));
+    }
+
+    #[test]
+    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
+    fn a_marked_arm_binding_union_stops_the_scan() {
+        call_texts(&format!(
+            "fn f(x: u8) {{ match x {{ #[cfg(test)]\nunion => {{}} }} }}{KEPT}"
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "a log call that does not end")]
+    fn a_log_call_that_does_not_end_stops_the_scan() {
+        call_texts("fn a() { tracing::info!(x");
+    }
+
+    /// The scanner notes the line where the marked thing starts, after
+    /// the marker: one substring holds the file and that line.
+    #[test]
+    #[should_panic(expected = "made_up.rs: [\"fn f() {\"]")]
+    fn the_stop_names_the_file_and_the_place() {
+        call_texts("#[cfg(test)]\nfn f() {");
     }
 
     /// A prefixed raw string read as a plain one would end at its inner
@@ -1218,21 +1577,10 @@ mod tests {
     fn the_source_is_given_the_systems_reader_demand() {
         let call = concat!(".with_reader", "_demand(");
         let path_call = concat!("::with_reader", "_demand(");
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut pending: Vec<_> = ["src", "examples", "benches"]
-            .iter()
-            .map(|dir| root.join(dir))
-            .collect();
         let (mut count, mut path_count) = (0, 0);
-        while let Some(path) = pending.pop() {
-            if path.is_dir() {
-                pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
-            } else if path.extension().is_some_and(|ext| ext == "rs") && !path.ends_with("tests.rs")
-            {
-                let text = compact_outside_tests(&std::fs::read_to_string(&path).unwrap());
-                count += text.matches(call).count();
-                path_count += text.matches(path_call).count();
-            }
+        for (_, text) in compact_sources_outside_tests(&["src", "examples", "benches"]) {
+            count += text.matches(call).count();
+            path_count += text.matches(path_call).count();
         }
         assert_eq!(count, 1, "{call} outside tests");
         assert_eq!(path_count, 0, "{path_call} outside tests");
@@ -1240,13 +1588,199 @@ mod tests {
         let start = file.find("fnopen_window(").unwrap();
         let end = start + file[start..].find("fnfallback_theme_for(").unwrap();
         let expected = concat!(
-            "letsource=garim_app::source::RealSource::new(paths)",
+            "letsource=garim_app::source::RealSource::new(paths,artwork)",
             ".with_reader",
             "_demand(garim_app::platform::reader_demand(garim_app::platform::SYSTEM));"
         );
         // rustfmt adds a trailing comma when it wraps the argument.
         let body = file[start..end].replace(",)", ")");
         assert!(body.contains(expected), "{body}");
+        // Whether the background model is usable is asked of the same
+        // paths before the source takes them, and handed to the window.
+        for ending in ["\n", "\r\n"] {
+            let file = compact_outside_tests(&with_ending(include_str!("main.rs"), ending));
+            let start = file.find("fnopen_window(").unwrap();
+            let end = start + file[start..].find("fnfallback_theme_for(").unwrap();
+            let body = &file[start..end];
+            let asked = "lethas_segmenter=garim_app::install::has_segmenter(paths.as_ref());";
+            let asked = body.find(asked);
+            let built = body.find("letsource=garim_app::source::RealSource::new(paths,artwork)");
+            assert!(asked.is_some() && asked < built, "{ending:?}: {body}");
+            // The settings are read before the artwork is decoded with the
+            // stored picture and the own picture's copy from the settings'
+            // directory, and the artwork before the source that is handed
+            // it.
+            let read = body.find("letuser=");
+            let own_dir =
+                body.find("letown_dir=save_path.as_deref().and_then(std::path::Path::parent);");
+            let decoded = body
+                .find("letartwork=garim_app::artwork::load_with(user.background_picture,own_dir);");
+            assert!(read.is_some() && read < own_dir, "{ending:?}: {body}");
+            assert!(own_dir.is_some() && own_dir < decoded, "{ending:?}: {body}");
+            assert!(decoded.is_some() && decoded < built, "{ending:?}: {body}");
+            // One warning when the own picture is chosen and none is held,
+            // asked of the artwork just decoded.
+            let warned = body.find(concat!(
+                "ifmatches!(user.emoji,garim_render::EmojiChoice::Own(_))",
+                "&&artwork.as_ref().is_ok_and(|artwork|artwork.own.current().is_none()){",
+                "tracing::warn!(\"theownpictureischosenandnoneisheld;",
+                "afoundfaceisblurred\");}"
+            ));
+            assert!(
+                warned.is_some() && decoded < warned && warned < built,
+                "{ending:?}: {body}"
+            );
+            // The window shares the artwork's pictures: taken after the
+            // decode and before the artwork moves into the source.
+            let shared = body.find(
+                "letbackgrounds=artwork.as_ref().ok().map(|artwork|artwork.backgrounds.clone());",
+            );
+            assert!(
+                shared.is_some() && decoded < shared && shared < built,
+                "{ending:?}: {body}"
+            );
+            assert_eq!(
+                body.matches("backgrounds,").count(),
+                1,
+                "{ending:?}: {body}"
+            );
+            // And the own picture's slot, so a pick lands where the covers
+            // read: taken in the same place, handed beside the pictures.
+            let own = body.find("letown=artwork.as_ref().ok().map(|artwork|artwork.own.clone());");
+            assert!(
+                own.is_some() && decoded < own && own < built,
+                "{ending:?}: {body}"
+            );
+            assert_eq!(
+                body.matches("backgrounds,own,").count(),
+                1,
+                "{ending:?}: {body}"
+            );
+            let handed = "whole_frame_picture:source.has_whole_frame_picture(),has_segmenter,";
+            assert_eq!(body.matches(handed).count(), 1, "{ending:?}: {body}");
+            // The product opens in the system's theme, and its install
+            // state follows the checks: only the development example sets
+            // these otherwise. `main` decides the first screen from one
+            // fact alone, whether the installer's outcome is carried: 버전
+            // with it, the main screen without it, and hands the outcome on.
+            for pinned in [
+                concat!(
+                    "start:ifoutcome.is_some(){garim_app::window::StartScreen::Version",
+                    "}else{garim_app::window::StartScreen::Main},"
+                ),
+                "outcome,",
+                "forced_theme:None,",
+                "own_refused:None,",
+                "install_shown:None,",
+            ] {
+                let count = body.matches(pinned).count();
+                assert_eq!(count, 1, "{ending:?}: {pinned}: {body}");
+            }
+            // The outcome is named three times: the parameter, the one
+            // choice above and the hand-on; nothing else in `open_window`
+            // reads it.
+            assert_eq!(body.matches("outcome").count(), 3, "{ending:?}: {body}");
+            // No other screen is chosen.
+            assert_eq!(
+                body.matches("StartScreen::").count(),
+                2,
+                "{ending:?}: {body}"
+            );
+        }
+    }
+
+    /// Every `.rs` file under the crate's directories `dirs` other than a
+    /// `tests.rs`, as its path and its text through
+    /// [`compact_outside_tests`] (cut at its first `#[cfg(test)]`).
+    fn compact_sources_outside_tests(dirs: &[&str]) -> Vec<(std::path::PathBuf, String)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut pending: Vec<_> = dirs.iter().map(|dir| root.join(dir)).collect();
+        let mut files = Vec::new();
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            } else if path.extension().is_some_and(|ext| ext == "rs") && !path.ends_with("tests.rs")
+            {
+                let text = compact_outside_tests(&std::fs::read_to_string(&path).unwrap());
+                files.push((path, text));
+            }
+        }
+        files
+    }
+
+    /// The bundled cover pictures are decoded in one place, `open_window`
+    /// (that it is before the source is made is pinned by
+    /// `the_source_is_given_the_systems_reader_demand`). Counted are calls,
+    /// in the text [`compact_sources_outside_tests`] gives, of every file
+    /// but `src/artwork.rs` (which holds the definitions and `load`'s call
+    /// of `load_with`): `load_with(` occurs once in `src`, `examples` and
+    /// `benches`, inside `open_window`, and the name `load_with` never
+    /// occurs there without a `(` right after it, so an import under another
+    /// name or a reference to the function fails; and no file under `src`
+    /// calls the artwork module's `load()`, by its path (`artwork::load(`)
+    /// or, where the file imports it, by its bare name. The examples may
+    /// call `artwork::load()`. What remains: `load` imported under another
+    /// name and called by it, or passed as a reference, is not seen. The
+    /// names are assembled with `concat!` so this test's own text does not
+    /// count.
+    #[test]
+    fn the_artwork_is_decoded_in_one_place() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let definitions = root.join("src").join("artwork.rs");
+        let decode = concat!("load", "_with(");
+        let path_load = concat!("artwork::", "load(");
+        let mut decodes = 0;
+        for (path, text) in compact_sources_outside_tests(&["src", "examples", "benches"]) {
+            if path == definitions {
+                continue;
+            }
+            decodes += text.matches(decode).count();
+            let name = concat!("load", "_with");
+            let not_called = text
+                .match_indices(name)
+                .filter(|&(at, _)| {
+                    let before = text[..at].chars().next_back();
+                    let after = text[at + name.len()..].chars().next();
+                    !before.is_some_and(is_identifier)
+                        && !after.is_some_and(is_identifier)
+                        && after != Some('(')
+                })
+                .count();
+            assert_eq!(not_called, 0, "{name} not called: {}", path.display());
+            if path.starts_with(root.join("src")) {
+                assert_eq!(text.matches(path_load).count(), 0, "{}", path.display());
+                if imports_artworks_load(&text) {
+                    let bare = text
+                        .match_indices(concat!("load", "()"))
+                        .filter(|&(at, _)| {
+                            !text[..at].chars().next_back().is_some_and(is_identifier)
+                        })
+                        .count();
+                    assert_eq!(bare, 0, "{}", path.display());
+                }
+            }
+        }
+        assert_eq!(decodes, 1, "{decode} outside tests");
+        let file = compact_outside_tests(include_str!("main.rs"));
+        let start = file.find("fnopen_window(").unwrap();
+        let end = start + file[start..].find("fnfallback_theme_for(").unwrap();
+        assert_eq!(file[start..end].matches(decode).count(), 1);
+    }
+
+    /// Whether a compact source (no whitespace) imports `load` from the
+    /// artwork module: `…artwork::load;`, or `load` (or `load as …`) in an
+    /// `…artwork::{…}` group.
+    fn imports_artworks_load(text: &str) -> bool {
+        if text.contains(concat!("artwork::", "load;")) {
+            return true;
+        }
+        text.match_indices("artwork::{").any(|(at, open)| {
+            let group = &text[at + open.len()..];
+            let group = &group[..group.find('}').unwrap_or(group.len())];
+            group
+                .split(',')
+                .any(|item| item == "load" || item.starts_with("loadas"))
+        })
     }
 
     /// [`occurrences_in`] for the crate's `src` directory.

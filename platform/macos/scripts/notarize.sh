@@ -5,7 +5,7 @@
 # (scripts/release.sh), staples the ticket and checks it with Gatekeeper.
 # Runs on the maintainer's Mac only.
 #
-# usage: scripts/notarize.sh <Garim.app | image.dmg> <notarytool keychain profile>
+# usage: scripts/notarize.sh <Garim.app | image.dmg> <notarytool keychain profile> [--keychain <file>]
 #
 # An app is submitted zipped; an image, a regular file ending in .dmg, is
 # submitted as it is and assessed as a file that is opened
@@ -15,15 +15,45 @@
 # their stapled images.
 #
 # The credentials stay in the keychain profile (`xcrun notarytool
-# store-credentials`). The output shows the team identifier and the signing
-# identity's name as <TEAM> and <NAME>. The zip lives in a directory under
-# $TMPDIR, removed on exit.
+# store-credentials`). --keychain names the keychain file that holds the
+# profile when it is not in the search list (a signing job's own keychain):
+# an absolute path to a regular file, passed to notarytool's submit and log
+# and to nothing else. The output shows the team identifier and the signing
+# identity's name as <TEAM> and <NAME>, and the submission's identifier as
+# <SUBMISSION> (any UUID-shaped string): the output may be kept in a shared
+# log, and the identifier opens the submission's records to whoever holds
+# the account. The zip lives in a directory under $TMPDIR, removed on exit.
+#
+# The wait for the notary service's answer ends after 30 minutes: without a
+# bound notarytool waits as long as the service takes. The submission goes
+# on at the service after the wait ends; this run staples only a result
+# that says Accepted, so a wait that ends without one fails.
+#
+# The assessment must say `source=Notarized Developer ID`: spctl can exit 0
+# for an image it did not assess (assessments disabled), and an app signed
+# but not notarised is accepted with another source.
 
 set -euo pipefail
 
-if [[ $# -ne 2 ]]; then
-    echo "usage: $0 <Garim.app | image.dmg> <notarytool keychain profile>" >&2
+usage() {
+    echo "usage: $0 <Garim.app | image.dmg> <notarytool keychain profile> [--keychain <file>]" >&2
     exit 64
+}
+keychain_option=()
+if [[ $# -eq 4 && $3 == --keychain ]]; then
+    # An absolute path, so that notarytool cannot find a file of the same
+    # name elsewhere than the one tested here.
+    if [[ $4 != /* ]]; then
+        echo "notarize.sh: --keychain: not an absolute path: $4" >&2
+        exit 64
+    fi
+    if [[ ! -f $4 ]]; then
+        echo "notarize.sh: --keychain: not a regular file: $4" >&2
+        exit 64
+    fi
+    keychain_option=(--keychain "$4")
+elif [[ $# -ne 2 ]]; then
+    usage
 fi
 app=${1%/}
 keychain_profile=$2
@@ -50,7 +80,8 @@ name=$(sed -n 's/^Authority=\(Developer ID Application: .*\)$/\1/p' <<<"$info")
 redact() {
     GARIM_TEAM=$team GARIM_NAME=$name perl -pe '
         s/\Q$ENV{GARIM_NAME}\E/<NAME>/g;
-        s/\Q$ENV{GARIM_TEAM}\E/<TEAM>/g;'
+        s/\Q$ENV{GARIM_TEAM}\E/<TEAM>/g;
+        s/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<SUBMISSION>/g;'
 }
 
 if [[ $app == *.dmg ]]; then
@@ -61,24 +92,32 @@ else
 fi
 
 # The submission's id and status are read from the result rather than from
-# the exit code, so a rejected upload still prints its log.
-xcrun notarytool submit "$upload" --keychain-profile "$keychain_profile" --wait \
+# the exit code, so a rejected upload still prints its log. PlistBuddy
+# prints its error on stdout, so a failed read is taken as empty.
+xcrun notarytool submit "$upload" --keychain-profile "$keychain_profile" \
+    ${keychain_option[@]+"${keychain_option[@]}"} --wait --timeout 30m \
     --output-format plist 2> >(redact >&2) >"$tmp/submit.plist" || true
-id=$(/usr/libexec/PlistBuddy -c 'Print :id' "$tmp/submit.plist" 2>/dev/null || true)
-status=$(/usr/libexec/PlistBuddy -c 'Print :status' "$tmp/submit.plist" 2>/dev/null || true)
-[[ -n $id ]] || fail "the submission did not start: $(redact <"$tmp/submit.plist")"
-echo "submission $id: $status"
+id=$(/usr/libexec/PlistBuddy -c 'Print :id' "$tmp/submit.plist" 2>/dev/null) || id=""
+status=$(/usr/libexec/PlistBuddy -c 'Print :status' "$tmp/submit.plist" 2>/dev/null) || status=""
+[[ -n $id ]] ||
+    fail "no result from the notary service: the submission did not start, or its wait ended without one: $(redact <"$tmp/submit.plist")"
+echo "submission <SUBMISSION>: $status"
 if [[ $status != Accepted ]]; then
     # A failing log fetch must not end the script before the fail line.
-    xcrun notarytool log "$id" --keychain-profile "$keychain_profile" 2>&1 | redact ||
+    xcrun notarytool log "$id" --keychain-profile "$keychain_profile" \
+        ${keychain_option[@]+"${keychain_option[@]}"} 2>&1 | redact ||
         echo "notarize.sh: could not fetch the notarisation log" >&2
     fail "notarisation was not accepted (status: ${status:-none})"
 fi
 
 xcrun stapler staple "$app" 2>&1 | redact || fail "stapler staple failed"
 xcrun stapler validate "$app" 2>&1 | redact || fail "stapler validate failed"
+assessment_status=0
 if [[ $app == *.dmg ]]; then
-    spctl -a -vv -t open --context context:primary-signature "$app" 2>&1 | redact || fail "spctl assessment failed"
+    assessment=$(spctl -a -vv -t open --context context:primary-signature "$app" 2>&1) || assessment_status=$?
 else
-    spctl -a -vv -t exec "$app" 2>&1 | redact || fail "spctl assessment failed"
+    assessment=$(spctl -a -vv -t exec "$app" 2>&1) || assessment_status=$?
 fi
+redact <<<"$assessment"
+((assessment_status == 0)) || fail "spctl assessment failed"
+grep -qx 'source=Notarized Developer ID' <<<"$assessment" || fail "the assessment did not say Notarized Developer ID"

@@ -29,7 +29,8 @@ pub(crate) const WAKE_TIMEOUT_MS: u32 = 1000;
 
 /// A count whose last scan is older than this reads `Unknown`: two scans
 /// missed, as the macOS watch's two missed looks (`STALE_AFTER`).
-const STALE_AFTER: Duration = Duration::from_millis(2 * WAKE_TIMEOUT_MS as u64);
+/// Published as [`reader_count_stale_after`](crate::reader_count_stale_after).
+pub(crate) const STALE_AFTER: Duration = Duration::from_millis(2 * WAKE_TIMEOUT_MS as u64);
 
 /// While a record is claimed, a timeout scans once this much has passed
 /// since the last scan: a second, less half a beat period of slack.

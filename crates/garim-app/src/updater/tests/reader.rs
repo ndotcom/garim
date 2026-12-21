@@ -5,7 +5,9 @@
 use minisign_verify::{PublicKey, Signature};
 
 use super::fixtures::{GOOD, LEGACY, OTHER_KEY, OTHER_TEST_KEY, TEST_KEY};
-use crate::updater::manifest::{MAX_BODY, ReadError, Verdict, parse_verified, read, verify};
+use crate::updater::manifest::{
+    MAX_BODY, Payload, Payloads, ReadError, Target, Verdict, parse_verified, read, verify,
+};
 use crate::updater::version::Version;
 
 fn test_key() -> PublicKey {
@@ -38,9 +40,26 @@ fn the_pinned_fixture_verifies_and_is_newer_than_0_1_0() {
         read(GOOD, &[test_key()], "0.1.0"),
         Ok(Verdict::Newer {
             version: version("0.1.1"),
-            released: "2026-12-08".to_owned()
+            released: "2026-12-08".to_owned(),
+            files: Payloads {
+                macos_arm64: Ok(Payload::None),
+                windows_x64: Ok(Payload::None),
+                windows_arm64: Ok(Payload::None),
+            },
         })
     );
+}
+
+#[test]
+fn read_parses_the_verified_text_not_the_whole_body() {
+    // The signature lines are not TOML: a reader of the whole body would
+    // carry `Err(NotToml)` here, or refuse the file.
+    let Ok(Verdict::Newer { files, .. }) = read(GOOD, &[test_key()], "0.1.0") else {
+        panic!("the fixture was not read as newer");
+    };
+    for target in Target::ALL {
+        assert_eq!(files.of(Some(target)), Ok(Payload::None), "{target:?}");
+    }
 }
 
 #[test]
@@ -109,6 +128,42 @@ fn a_legacy_signature_is_refused() {
     assert!(test_key().verify(signed, &signature, true).is_ok());
     assert!(test_key().verify(signed, &signature, false).is_err());
     assert_eq!(verify(LEGACY, &[test_key()]), Err(ReadError::Signature));
+}
+
+#[test]
+fn an_slh_dsa_signature_is_refused() {
+    // `GOOD`'s lines with line 2 replaced by an SLH-DSA signature line: `SL`,
+    // the test key's id and 7856 signature bytes (`U0z1` is `SL` plus the
+    // id's first byte; 10 472 `A`s are 7854 zero bytes). Assertions 1 and 2
+    // pin the behaviour of `minisign-verify` at the locked version.
+    let text = std::str::from_utf8(GOOD).unwrap();
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let literal = "U0z10eSkoK0IxM5Z";
+    // The same key id as `GOOD`'s: only the tag's characters differ.
+    assert_eq!(&lines[1][4..16], &literal[4..16]);
+    let line_2 = format!("{literal}{}\n", "A".repeat(10472));
+    let signature_lines = [lines[0], &line_2, lines[2], lines[3]].concat();
+    let manifest = lines[4..].concat();
+    let body = [signature_lines.as_str(), &manifest].concat();
+
+    let signature = Signature::decode(&signature_lines).unwrap();
+    // For a signature that decoded as SLH-DSA this error comes only from the
+    // comparison of key and signature scheme (the crate also gives it for a
+    // legacy signature when legacy is not allowed, which is not this case).
+    for allow_legacy in [false, true] {
+        assert!(matches!(
+            test_key().verify(manifest.as_bytes(), &signature, allow_legacy),
+            Err(minisign_verify::Error::UnexpectedAlgorithm)
+        ));
+    }
+    // The reader refuses such a file for its size, before the signature
+    // step: the signature line alone is longer than `MAX_BODY`. A tripwire:
+    // with a body limit above about 11 KB this file would reach the
+    // signature step, and the answer expected there is `Signature`.
+    assert_eq!(
+        verify(body.as_bytes(), &[test_key()]),
+        Err(ReadError::TooLong)
+    );
 }
 
 #[test]

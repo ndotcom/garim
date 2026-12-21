@@ -16,14 +16,20 @@ pub enum PersonSignal {
     Unknown,
 }
 
-/// What a whole-frame cover shows.
+/// Whether the user has covering switched on (ADR-0004, amendment of
+/// 2026-12-13). A separate switch beside the cover style, so the style
+/// always names a covering style and a plan with regions is always drawn
+/// covered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum WholeFrameFill {
-    /// A solid frame; the default.
+pub enum Covering {
+    /// Every found face that counts is covered (a face that does not count
+    /// yet is not, ADR-0004's second amendment of 2026-12-20); the default,
+    /// and what every start begins with.
     #[default]
-    Solid,
-    /// An image the user chose; no pixel of the camera picture.
-    Image,
+    On,
+    /// The user chose to cover no face: every output but `Neutral` becomes
+    /// [`PolicyOutput::NotCovering`].
+    Off,
 }
 
 /// The user setting for a person present whose face stays lost after the
@@ -33,8 +39,8 @@ pub enum FaceLostSetting {
     /// Strong blur of the whole frame; the default.
     #[default]
     StrongBlur,
-    /// A whole-frame cover.
-    WholeFrameCover(WholeFrameFill),
+    /// A solid black frame; no pixel of the camera picture.
+    WholeFrameCover,
     /// The frame as it is, bare face included; the status line says so while
     /// it happens.
     ShowAsIs,
@@ -43,7 +49,7 @@ pub enum FaceLostSetting {
     /// old by capture time; otherwise the solid whole-frame cover. No pixel
     /// of the current camera frame is sent. The cover keeps the frame and
     /// judges its age; a frame it could not use is sealed as
-    /// `WholeFrameCover(Solid)` (`CoverInput::drew_solid_instead`). A frozen
+    /// `WholeFrameCover` (`CoverInput::drew_solid_instead`). A frozen
     /// frame can show a face, or part of one, that its own frame did not
     /// cover (ADR-0004).
     Freeze,
@@ -71,17 +77,26 @@ pub(crate) const STAND_WITH_OTHERS: Duration = Duration::from_secs(1);
 /// that flickers does not flicker the picture (Garim's own value; the plan's
 /// precedent paragraph: OBS's noise gate hold, WebRTC's VAD hangover).
 pub(crate) const MINIMUM_STAND: Duration = Duration::from_millis(300);
-/// A face drawn blurred after it was shown masked stays untrusted at least
-/// this long (Garim's own value, the same precedents).
-pub(crate) const BLUR_DWELL: Duration = Duration::from_millis(300);
+/// After a face shown masked lost its mask in a live plan, it gets no mask
+/// slot and no landmark run for this long, so that its mask does not come
+/// and go (Garim's own value, the same precedents: OBS's noise gate hold,
+/// WebRTC's VAD hangover).
+pub(crate) const MASK_OFF_DWELL: Duration = Duration::from_millis(300);
 
 /// The cover policy's decision for one frame (ADR-0004).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PolicyOutput {
-    /// Every detected face is covered.
+    /// Every detected face that counts is covered: its record is confirmed
+    /// (the tracker confirmed its track, or it took confirmation by place
+    /// from a remembered or held confirmed face), or it was made while the
+    /// run's exemption was open: from the start, or from a capture silence,
+    /// up to and including the frame in which a confirmed record is next
+    /// detected; a silence does not give it to a record made before it
+    /// (ADR-0004's second amendment of 2026-12-20). A detected face that
+    /// does not count yet has no region.
     Covered,
-    /// A face was lost briefly; the cover is held at the predicted position,
-    /// enlarged.
+    /// A face that counts was lost briefly; the cover is held at the
+    /// predicted position, enlarged.
     Holding,
     /// A person is present but the face stayed lost; output follows the
     /// setting.
@@ -89,6 +104,11 @@ pub enum PolicyOutput {
     /// Nobody in the picture; the scene passes through with the background
     /// effect.
     NoPerson,
+    /// The user has switched covering off ([`Covering::Off`]): no face is
+    /// covered; the camera picture is sent with the background effect, if
+    /// one is chosen. Never carries a region and is never kept, held or
+    /// stood on.
+    NotCovering,
     /// The neutral frame: start-up, device or size change, wake, timeout or
     /// any error.
     Neutral,
@@ -180,10 +200,5 @@ mod tests {
     #[test]
     fn face_lost_setting_defaults_to_strong_blur() {
         assert_eq!(FaceLostSetting::default(), FaceLostSetting::StrongBlur);
-    }
-
-    #[test]
-    fn whole_frame_fill_defaults_to_solid() {
-        assert_eq!(WholeFrameFill::default(), WholeFrameFill::Solid);
     }
 }

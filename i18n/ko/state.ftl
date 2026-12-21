@@ -18,49 +18,86 @@ state-badge-preparing-with-app = 준비 중 · { $app }
 state-badge-no-person = 사람 없음
 state-badge-no-person-with-app = 사람 없음 · { $app }
 state-badge-cannot-cover = 가리기 안 됨
-state-badge-other-feeder = 다른 프로그램 화면
+state-badge-other-feeder = 다른 프로그램 영상
 state-badge-not-connected = 연결 안 됨
 state-badge-check-camera = 카메라 확인
 # draft (K2c): not yet confirmed by the maintainer
 state-badge-no-camera = 카메라 없음
 # draft (camera picker): not yet confirmed by the maintainer
 state-badge-chosen-camera-absent = 카메라 확인
+# draft (covering off): not yet confirmed by the maintainer
+state-badge-not-covering = 얼굴 안 가리는 중
+# draft (covering off): not yet confirmed by the maintainer
+state-badge-not-covering-with-app = 얼굴 안 가리는 중 · { $app }
 
 ## Strips
 
 state-strip-normal-camera = { $app }에는 얼굴이 그대로 보이고 있어요
-state-strip-face-lost-blurred = 얼굴을 못 찾아서 화면을 흐리게 했어요
-state-strip-face-lost-solid = 얼굴을 못 찾아서 단색 화면을 보내고 있어요
-state-strip-face-lost-image = 얼굴을 못 찾아서 배경 이미지를 보내고 있어요
-state-strip-face-lost-frozen = 얼굴을 못 찾아서 마지막 화면을 멈춰 보내고 있어요
-state-strip-face-lost-as-is = 얼굴을 못 찾아서 화면이 그대로 나가고 있어요
+state-strip-face-lost-blurred = 얼굴을 못 찾아서 영상을 흐리게 했어요
+state-strip-face-lost-solid = 얼굴을 못 찾아서 검은 영상을 보내고 있어요
+state-strip-face-lost-frozen = 얼굴을 못 찾아서 마지막 영상을 멈춰 보내고 있어요
+state-strip-face-lost-as-is = 얼굴을 못 찾아서 영상이 그대로 나가고 있어요
 # draft (mask hold): not yet confirmed by the maintainer
-state-strip-mask-standing = 지금은 마스크를 씌울 수 없어서 마지막 화면을 보내고 있어요
+state-strip-mask-standing = 지금은 마스크를 씌울 수 없어서 마지막 영상을 보내고 있어요
 # draft (mask hold): not yet confirmed by the maintainer
 state-strip-mask-blurred = 아직 마스크를 씌우지 못해서 얼굴을 흐리게 가렸어요
 # draft (mask hold): not yet confirmed by the maintainer
 state-strip-mask-unavailable = 마스크 방식을 쓸 수 없어서 얼굴을 흐리게 가렸어요
-state-strip-as-is-not-sent = 얼굴을 못 찾았어요. 지금 설정으로는 화면이 그대로 나가요
-state-strip-as-is-last-sent = 가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 화면이 남아 있을 수 있어요
-state-strip-stopped = 화면을 보내지 못하고 있어요
+# draft (mask hold): not yet confirmed by the maintainer
+state-strip-mask-unmasked = 지금 마스크를 씌우지 못한 얼굴이 그대로 보이고 있어요
+# draft (background): not yet confirmed by the maintainer
+state-strip-background-waiting-blur = 배경을 준비하고 있어서 영상 전체를 흐리게 했어요
+# draft (background): not yet confirmed by the maintainer
+state-strip-background-waiting-image = 배경을 준비하고 있어서 배경 이미지만 보내고 있어요
+# draft (background): not yet confirmed by the maintainer
+state-strip-background-waiting-solid = 배경을 준비하고 있어서 단색 영상만 보내고 있어요
+# draft (background): not yet confirmed by the maintainer
+state-strip-background-unavailable-blur = 배경 효과를 쓸 수 없어서 영상 전체를 흐리게 했어요
+# draft (background): not yet confirmed by the maintainer
+state-strip-background-unavailable-image = 배경 효과를 쓸 수 없어서 배경 이미지만 보내고 있어요
+# draft (background): not yet confirmed by the maintainer
+state-strip-background-unavailable-solid = 배경 효과를 쓸 수 없어서 단색 영상만 보내고 있어요
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-too-large = 15MB보다 큰 그림은 쓸 수 없어요
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-too-wide = 한 변이 4096픽셀보다 긴 그림은 쓸 수 없어요
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-unreadable = 이 파일은 PNG나 JPEG 그림으로 읽을 수 없어요
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-empty = 이 그림에는 그릴 부분이 없어요
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-not-kept = 내 그림을 저장하지 못해서 쓰지 않았어요
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-not-removed = 내 그림 파일을 지우지 못했어요
+state-strip-own-missing = 내 그림을 찾을 수 없어요. 다시 골라 주세요
+state-strip-own-covers-little = 내 그림이 얼굴을 다 가리지 못해요
+state-strip-as-is-not-sent = 얼굴을 못 찾았어요. 지금 설정으로는 영상이 그대로 나가요
+state-strip-as-is-last-sent = 가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 영상이 남아 있을 수 있어요
+# draft (covering off): not yet confirmed by the maintainer
+state-strip-not-covering-sent = 가리는 방식이 비활성이라 얼굴을 가리지 않고 보내고 있어요
+# draft (covering off): not yet confirmed by the maintainer
+state-strip-not-covering-not-sent = 가리는 방식이 비활성이에요. 얼굴을 가리지 않아요
+state-strip-stopped = 영상을 보내지 못하고 있어요
 # draft (detector given up): not yet confirmed by the maintainer
 state-strip-stopped-cannot-cover = 얼굴을 가릴 수 없어서 카메라를 껐어요
-state-strip-cannot-cover = 얼굴 가리기를 시작하지 못해서 빈 화면을 보내고 있어요
-state-strip-other-feeder = 다른 프로그램이 Garim Camera에 화면을 보내고 있어요. 가림의 화면이 아니에요
-state-strip-not-feeding = Garim Camera에 화면을 보내지 못하고 있어요. 회의 앱에는 나가지 않아요
+state-strip-cannot-cover = 얼굴 가리기를 시작하지 못해서 빈 영상을 보내고 있어요
+state-strip-other-feeder = 다른 프로그램이 Garim Camera에 영상을 보내고 있어요. 가림의 영상이 아니에요
+state-strip-not-feeding = Garim Camera에 영상을 보내지 못하고 있어요. 회의 앱에는 나가지 않아요
 state-strip-cannot-open-camera = 카메라를 열 수 없어요. 다른 앱이 쓰고 있거나 연결이 끊겼어요
 # draft (camera silent): not yet confirmed by the maintainer
-state-strip-camera-silent = 카메라에서 가림이 쓸 수 있는 화면이 오지 않아요
+state-strip-camera-silent = 카메라에서 가림이 쓸 수 있는 영상이 오지 않아요
 # draft (K2c): not yet confirmed by the maintainer
 state-strip-no-camera = 연결된 카메라가 없어요. 카메라를 연결한 뒤 다시 시도를 눌러 주세요
 # draft (A4-7): not yet confirmed by the maintainer
-state-strip-camera-format = 이 카메라의 화면 형식은 가림이 쓸 수 없어요
+state-strip-camera-format = 이 카메라의 영상 형식은 가림이 쓸 수 없어요
 state-strip-cover-not-started = 얼굴 가리기를 시작하지 못했어요. 카메라는 켜지 않았어요
 state-strip-camera-access-asking = 카메라 사용을 허용하면 바로 시작해요
 # draft (camera picker): not yet confirmed by the maintainer
 state-strip-chosen-camera-absent = 고른 카메라를 찾을 수 없어요. 연결하거나 다른 카메라를 골라 주세요
 # draft (FR-1): not yet confirmed by the maintainer
 state-strip-guide = 회의 앱의 카메라 설정에서 Garim Camera를 골라 주세요
+# draft (not in Applications): not yet confirmed by the maintainer
+state-strip-cannot-update = 이 가림은 스스로 업데이트할 수 없어요. 설정의 버전 화면에서 방법을 볼 수 있어요
 # draft (a11y): not yet confirmed by the maintainer
 state-strip-close = 안내 닫기
 

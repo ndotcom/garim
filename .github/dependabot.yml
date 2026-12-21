@@ -5,17 +5,27 @@ updates:
     schedule: { interval: weekly }
     groups:
       minor-and-patch: { update-types: [minor, patch] }
-    # An exact pin decided by ADR-0007 (ort); a bump is an ADR decision. Its
-    # advisories still reach CI through `cargo deny`.
+    # Exact pins. ort: decided by ADR-0007; a bump is an ADR decision.
+    # zune-jpeg: the version ADR-0016 measured for the Linux backend's
+    # Motion-JPEG decoder (its allocations per decode are recorded there and
+    # pinned by a test), also read by garim-app's readers of the user's own
+    # picture and of the artwork (ADR-0030); a bump re-measures the first and
+    # re-checks the others. Advisories against either are reported by
+    # `cargo deny` on the next CI run.
     ignore:
       - dependency-name: ort
+      - dependency-name: zune-jpeg
   # ADR-0014's fuzz workspace has its own lock file, which CI builds with
-  # `--locked` and checks with `cargo deny`.
+  # `--locked` and checks with `cargo deny`. Its zune-jpeg is pinned to the
+  # same exact version as the root workspace's (see above) and moves only
+  # with it.
   - package-ecosystem: cargo
     directory: /fuzz
     schedule: { interval: weekly }
     groups:
       minor-and-patch: { update-types: [minor, patch] }
+    ignore:
+      - dependency-name: zune-jpeg
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: monthly }

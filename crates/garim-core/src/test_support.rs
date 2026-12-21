@@ -13,6 +13,7 @@ use crate::frame::{
     plane_geometry,
 };
 use crate::geometry::PixelRect;
+use crate::matte::Matte;
 use crate::output::{Cover, CoverInput};
 use crate::pose::FacePose;
 use crate::signal::{PolicyConfig, PolicyOutput};
@@ -136,6 +137,19 @@ pub fn run_cover(
     cover.cover(&CoverInput::new(input, plan), out)
 }
 
+/// As [`run_cover`], offering `matte` with the frame; the cover sees it
+/// through [`CoverInput::matte`], so only within [`Matte::usable_for`]'s
+/// rule.
+pub fn run_cover_with_matte(
+    cover: &mut dyn Cover,
+    input: Frame<'_>,
+    plan: &CoverPlan,
+    matte: Option<&Matte>,
+    out: FrameMut<'_>,
+) -> Result<(), StageError> {
+    cover.cover(&CoverInput::with_matte(input, plan, matte), out)
+}
+
 /// As [`run_cover`], and also whether the cover called
 /// [`CoverInput::drew_solid_instead`], whatever it returned.
 pub fn run_cover_reporting(
@@ -251,11 +265,53 @@ pub fn fake_plan_standing(
     plan
 }
 
+/// As [`fake_plan`], marked as made by the mask hold with the landmark
+/// model's answers ([`crate::CoverInput::masks_from_model`] for a frame of
+/// `stamp`), whatever its policy: a plan the policy never makes when the
+/// policy is not `Covered` or `Holding`. The unmarked [`fake_plan`] is the
+/// plan of the model-unavailable path. Allocates.
+pub fn fake_plan_from_model(
+    stamp: FrameStamp,
+    policy: PolicyOutput,
+    regions: &[CoverRegion],
+) -> CoverPlan {
+    let mut plan = fake_plan(stamp, policy, regions);
+    plan.set_masks_from_model();
+    plan
+}
+
+/// As [`fake_plan_standing`], marked as [`fake_plan_from_model`] marks.
+/// Allocates.
+pub fn fake_plan_from_model_standing(
+    stamp: FrameStamp,
+    policy: PolicyOutput,
+    regions: &[CoverRegion],
+    not_before: crate::frame::CaptureTime,
+) -> CoverPlan {
+    let mut plan = fake_plan_standing(stamp, policy, regions, not_before);
+    plan.set_masks_from_model();
+    plan
+}
+
 /// Stores `pose` as `slot`'s mask pose in `plan`, whatever its regions:
 /// a plan the policy never makes when `plan` has no `Mask` region of that
 /// slot. Outside `garim-core` only this function stores a pose.
 pub fn set_mask_pose(plan: &mut CoverPlan, slot: Slot, pose: FacePose) {
     plan.set_mask_pose(slot, pose);
+}
+
+/// Stores `x` as `plan`'s mask light, whatever its regions and poses and
+/// whatever its size: a plan the policy never makes. Outside `garim-core`
+/// only this function stores a light.
+pub fn set_mask_light(plan: &mut CoverPlan, x: f32) {
+    plan.set_mask_light(x);
+}
+
+/// Marks `plan` as one made while the policy held a record that does not
+/// count, so [`crate::CoverInput::may_freeze`] is `false` for it, whatever
+/// its regions.
+pub fn set_not_for_freeze(plan: &mut CoverPlan) {
+    plan.set_not_for_freeze();
 }
 
 /// The mask poses `plan` holds, by slot (index 0 for [`Slot::First`]),

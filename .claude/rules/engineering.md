@@ -80,7 +80,11 @@ guess, or by picking the first thing that works.
   policy code, so the state machine is testable without sleeping.
 - Errors carry what the caller needs to decide (which stage, recoverable or
   not). The hot path never panics; a panic in inference is caught at the
-  thread boundary and becomes a transition to `Neutral`.
+  thread boundary and becomes a transition to `Neutral`; a panic on the
+  background model's own thread is caught around each of its steps and
+  is a fault of that model: the frame is drawn as having no matte; a
+  panic that ends that thread closes the stage, with no matte too
+  (ADR-0028; maintainer, 2026-12-11).
 - Names say what, not how: `cover_region_for(track)` not
   `compute_bbox_v2`. No abbreviations beyond `fps`, `roi`, `bgr`, `uv`.
 - Functions fit on a screen (~40 lines). If a function needs a comment to
@@ -100,13 +104,88 @@ guess, or by picking the first thing that works.
 - Integration tests feed recorded synthetic frame sequences through the
   whole pipeline and assert coverage on every output frame.
 - IPC and file parsers (driver ring header, update manifest,
-  `MANIFEST.toml`) get `cargo fuzz` targets; they read data from other
-  processes or the network.
+  `MANIFEST.toml`, the reader of the user's own picture) get
+  `cargo fuzz` targets; they read data from other processes, the
+  network or a file the user picked.
 - Benchmarks (`criterion`) for every hot-path function with a budget in
   `crates/garim-core/benches/BUDGETS.md`; a change that regresses a budget
   does not merge without a decision.
 - Tests are deterministic: no sleeps, no real camera, no network, no clock.
+  One exception (maintainer, 2026-12-16: "승인", to this sentence as it
+  was shown to them): where the thing under test is that a value IS the
+  system's time, a test may read the clock by ordered reads only
+  (before ≤ value ≤ after); it never sleeps and never bounds the time
+  that passed. A clock reading used only to make a temporary name, on
+  which no assertion rests, is allowed too.
   Flaky tests are fixed or deleted the same day, never retried into green.
+
+## How often to build and test (maintainer, 2026-12-15)
+
+The maintainer asked whether every task needs its own build and whether
+several could share one ("문서화도 필요해 보여", after the answer below).
+What was unclear: how much to run, by whom, and when. Precedents, read
+at the source: rust-lang/rust tells contributors to run `x check` while
+working and leaves the full suite to the merge queue ("it would take too
+many resources to run the full test suite for each commit on every PR",
+rustc-dev-guide, tests/ci); Servo and Tokio have authors run the tests
+of the area they changed and leave the rest to CI; rust-analyzer, the
+other way, expects the whole `cargo test` before a push. rust-lang
+batches small low-risk pull requests into one tested "rollup" and keeps
+risky ones out (`rollup=never`; forge.rust-lang.org/release/rollups);
+a failed batch has to be split by hand, and batching pays only "when
+most pull requests pass" (Mergify's batches page). sccache does not
+cache a workspace's own incremental crates and needs matching absolute
+paths (its `docs/Rust.md`), and the rustc guide calls a build directory
+shared between checkouts "not recommended". Cargo's own default is
+incremental compilation on for local work; CI guides turn it off
+(Swatinem/rust-cache). Garim follows rust-lang for the inner loop and
+rust-analyzer for one whole run before a merge, because a value one
+crate mirrors from another has been missed by narrow tests (#608).
+
+- **Per piece of a task: the narrowest test.** Written first, seen
+  failing, then passing (`cargo nextest run -p <crate> -E 'test(x)'`).
+  This is not what makes work slow and is never batched away.
+- **By the author, once, at the end of a task:** `cargo fmt --all
+  --check`, `cargo lint`, and the tests of the crates it changed and of
+  the crates that depend on them (`cargo nextest run -E
+  'rdeps(<crate>)'`). Not the whole workspace.
+- **By the orchestrator, once per pull request, at the head that will
+  merge (main merged in):** the whole workspace's tests, with the
+  output saved and read for failures, leaks and slow tests. This is the
+  one local whole run; it is not repeated by the worker before it or by
+  a reviewer after it. A reviewer agent reads; it does not build
+  (`workflow.md`). With it goes what a lane needs once per pull request
+  for code the Mac does not otherwise compile (the Windows-target lint).
+  When main moves again before the merge, the run is repeated only if
+  the new commits touch a crate the change touches or depends on.
+  Where a lane's code builds only on its system, that lane's whole run
+  is in its guest's standing tree; a change that touches nothing cargo
+  builds has its lane's own checks instead (script tests, shellcheck,
+  the filter's build and tests); and what cannot be run locally at all
+  is first run by CI, which the pull request says.
+- **CI is the gate**, on every system; a pull request merges on a real
+  `ci-ok` at its exact head.
+- **One build tree per lane, kept.** A worker builds in its lane's
+  standing worktree (the branch checked out there), not in a fresh
+  worktree with an empty `target`: a cold build costs about a quarter of
+  an hour and several gigabytes, and was the largest loss measured on
+  2026-12-15. A fresh worktree is for reading, for docs, and for work
+  that must not disturb the standing one. Build output is removed when
+  the disk needs it (`orchestration.md`), not as a habit.
+- **One compiling cargo at a time on the development Mac**, by explicit
+  hand-over between sessions; the shorter runs above are what keep the
+  queue short.
+- **Small changes of one kind go together.** Several docs or rule
+  edits, or several small fixes of one lane with no bearing on the
+  cover policy, are put into one branch and verified once. A change
+  that could let a face through uncovered, a new dependency, a driver
+  or IPC change (every change under a platform driver's sources, and an
+  installer change that alters what is installed or registered) is
+  never batched with others: when a batch fails, its
+  cause must be found by splitting it.
+- Incremental compilation locally: off today; a lane may measure it on
+  in its standing tree and report the times and the disk it costs
+  before it becomes the default.
 
 ## Performance method
 
@@ -167,7 +246,13 @@ as with a synthetic clip, without asking:
 - On the development Mac an agent may change system settings and click
   system permission and approval prompts (Garim's camera prompt, the
   camera extension's approval) where the work needs it. An agent types
-  no password, so a step that asks for one waits for the maintainer; a
+  no password, so a step that asks for one waits for the maintainer:
+  when a click of an agent's raises a password or Touch ID dialog, the
+  agent cancels that dialog and sees that it is gone before it does
+  anything else, and says so; a dialog left up is a switch waiting for
+  whoever next types the password (on 2026-12-09 one was left, and the
+  maintainer's password completed that click 31 hours later;
+  maintainer, 2026-12-11: "응"); a
   protection of the system is switched off only after the maintainer
   has been told which one; what was changed is recorded where the run
   is reported.

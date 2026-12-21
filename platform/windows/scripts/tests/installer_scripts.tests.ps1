@@ -86,7 +86,9 @@ function New-FakeTree([string]$Name) {
         'models\cache\downloaded.onnx', 'models\optional\extra.onnx',
         'assets\fonts\pretendard\OFL.txt', 'assets\fonts\pretendard\Pretendard.otf',
         'assets\covers\emoji\LICENSE', 'assets\covers\emoji\LICENSE-2.0.txt', 'assets\covers\emoji\mask.png',
-        'assets\covers\health-mask\LICENSE', 'assets\covers\health-mask\LICENSE-2.0.txt'
+        'assets\covers\health-mask\LICENSE', 'assets\covers\health-mask\LICENSE-2.0.txt',
+        'assets\icons\LICENSE', 'platform\windows\LICENSES\LGPL-2.1-or-later.txt',
+        'platform\windows\LICENSES\LGPL-3.0-or-later.txt'
     )
     foreach ($file in $files) { Write-TestFile (Join-Path $repo $file) $file }
     Write-TestFile (Join-Path $repo 'models\MANIFEST.toml') $FakeManifest
@@ -153,9 +155,11 @@ $expectedStage = @(
     'models\yunet\LICENSE', 'models\yunet\MODEL_CARD.md', 'models\yunet\yunet.onnx',
     'models\face\LICENSE', 'models\face\NOTICE', 'models\face\MODEL_CARD.md', 'models\face\face.onnx',
     'licenses\LICENSE', 'licenses\THIRD_PARTY.md', 'licenses\THIRD_PARTY_LICENSES.html',
+    'licenses\LGPL-2.1-or-later.txt', 'licenses\LGPL-3.0-or-later.txt',
     'licenses\assets\fonts\pretendard\OFL.txt',
     'licenses\assets\covers\emoji\LICENSE', 'licenses\assets\covers\emoji\LICENSE-2.0.txt',
     'licenses\assets\covers\health-mask\LICENSE', 'licenses\assets\covers\health-mask\LICENSE-2.0.txt',
+    'licenses\assets\icons\LICENSE',
     'licenses\models\yunet\LICENSE', 'licenses\models\yunet\MODEL_CARD.md',
     'licenses\models\face\LICENSE', 'licenses\models\face\NOTICE', 'licenses\models\face\MODEL_CARD.md',
     'licenses\onnxruntime\LICENSE', 'licenses\onnxruntime\ThirdPartyNotices.txt',
@@ -219,6 +223,14 @@ Test-Case 'stage_list_fails_on_a_missing_licence' {
     $tree = New-FakeTree 'missing runtime notice'
     Remove-Item -LiteralPath (Join-Path $tree.Ort 'ThirdPartyNotices.txt')
     Assert-Throws { Get-FakeStageList $tree 'x64' } 'ThirdPartyNotices\.txt'
+
+    $tree = New-FakeTree 'missing lgpl text'
+    Remove-Item -LiteralPath (Join-Path $tree.Repo 'platform\windows\LICENSES\LGPL-2.1-or-later.txt')
+    Assert-Throws { Get-FakeStageList $tree 'x64' } 'missing: .*LICENSES[\\/]LGPL-2\.1-or-later\.txt \(for'
+
+    $tree = New-FakeTree 'missing lgpl 3 text'
+    Remove-Item -LiteralPath (Join-Path $tree.Repo 'platform\windows\LICENSES\LGPL-3.0-or-later.txt')
+    Assert-Throws { Get-FakeStageList $tree 'x64' } 'missing: .*LICENSES[\\/]LGPL-3\.0-or-later\.txt \(for'
 }
 
 Test-Case 'the_required_asset_licences_match_the_release_script' {
@@ -228,6 +240,28 @@ Test-Case 'the_required_asset_licences_match_the_release_script' {
     Assert-Equal (@($RequiredAssetLicences | Sort-Object) -join '|') ($named -join '|') 'required asset licences'
 }
 
+Test-Case 'the_lgpl_texts_are_their_upstreams_files' {
+    $path = Join-Path $repository ($LgplText -replace '/', '\')
+    Assert-True (Test-Path -LiteralPath $path -PathType Leaf) "no file at $path"
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
+    Assert-Equal $LgplTextSha256 $hash 'SHA-256 of the LGPL text'
+    Assert-Equal ('licenses\' + [IO.Path]::GetFileName($LgplText)) $LgplTextInstalled 'installed name'
+
+    # Version 3's text: gnulib's doc/COPYING.LESSERv3, the FSF's text.
+    Assert-Equal 'platform/windows/LICENSES/LGPL-3.0-or-later.txt' $Lgpl3Text 'path of the LGPL-3.0 text'
+    Assert-Equal 'e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118' $Lgpl3TextSha256 'recorded SHA-256 of the LGPL-3.0 text'
+    $path3 = Join-Path $repository ($Lgpl3Text -replace '/', '\')
+    Assert-True (Test-Path -LiteralPath $path3 -PathType Leaf) "no file at $path3"
+    $hash3 = (Get-FileHash -Algorithm SHA256 -LiteralPath $path3).Hash.ToLowerInvariant()
+    Assert-Equal $Lgpl3TextSha256 $hash3 'SHA-256 of the LGPL-3.0 text'
+    Assert-Equal ('licenses\' + [IO.Path]::GetFileName($Lgpl3Text)) $Lgpl3TextInstalled 'installed name of the LGPL-3.0 text'
+    $lines3 = Read-SourceLines $path3
+    Assert-Equal 'GNU LESSER GENERAL PUBLIC LICENSE' $lines3[0].Trim() 'line 1 of the LGPL-3.0 text'
+    Assert-True ($lines3[1].Contains('Version 3, 29 June 2007')) "line 2 of the LGPL-3.0 text: '$($lines3[1])'"
+    Assert-True ($LgplText -cne $Lgpl3Text) 'the two LGPL texts have one path'
+    Assert-True ($LgplTextSha256 -cne $Lgpl3TextSha256) 'the two LGPL texts have one SHA-256'
+}
+
 Test-Case 'copy_stage_writes_the_source_notice_and_refuses_an_existing_directory' {
     $tree = New-FakeTree 'copy'
     $list = Get-FakeStageList $tree 'x64'
@@ -235,6 +269,11 @@ Test-Case 'copy_stage_writes_the_source_notice_and_refuses_an_existing_directory
     Copy-Stage $stage $list (Get-SourceNotice 'https://example.invalid/garim' 'v0.1.0' $false)
     Assert-Equal "https://example.invalid/garim v0.1.0`r`n" `
         ([IO.File]::ReadAllText((Join-Path $stage 'licenses\SOURCE.txt'))) 'SOURCE.txt'
+    # The fake tree writes each file's relative path as its content.
+    Assert-Equal 'platform\windows\LICENSES\LGPL-2.1-or-later.txt' `
+        ([IO.File]::ReadAllText((Join-Path $stage 'licenses\LGPL-2.1-or-later.txt'))) 'staged LGPL text'
+    Assert-Equal 'platform\windows\LICENSES\LGPL-3.0-or-later.txt' `
+        ([IO.File]::ReadAllText((Join-Path $stage 'licenses\LGPL-3.0-or-later.txt'))) 'staged LGPL-3.0 text'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $stage 'licenses\RUNTIME.txt'))) 'no runtime record'
     $runtimeFiles = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object { $_.Name -like 'vcruntime*' -or $_.Name -like 'msvcp*' })
     Assert-Equal 0 $runtimeFiles.Count 'no Microsoft runtime file staged'
@@ -647,7 +686,8 @@ Test-Case 'the_import_rule_sees_every_function_through_the_callers_form' {
 # va_start(, restart( and a member's .start( or ->start( are not one.
 function Get-StartStepMentions([string]$Leaf, [string[]]$Lines) {
     if ($Leaf -eq 'host_start.cpp' -or $Leaf -eq 'host_start.h') { return }
-    $needles = @('start_step', 'submit_start', 'run_start', 'run_queued', 'garim::start(', 'product_target(', 'read_host_path(')
+    $needles = @('start_step', 'submit_start', 'run_start', 'run_queued', 'garim::start(', 'product_target(', 'read_machine_text(',
+        'read_installed_host(')
     if ($Leaf -ne 'frame_source.cpp' -and $Leaf -ne 'frame_source.h') { $needles += 'take_start_wish(' }
     $hits = @()
     for ($i = 0; $i -lt $Lines.Count; $i++) {
@@ -662,7 +702,11 @@ function Get-StartStepMentions([string]$Leaf, [string[]]$Lines) {
 Test-Case 'nothing_in_the_filter_calls_the_start_step' {
     # The shipped filter does not start the host (host_start.h says why).
     # The guard is the check of the built filters' imports (check_binaries.ps1,
-    # Assert-Imports); this is the early notice, in the sources.
+    # Assert-Imports); this is the early notice, in the sources. The call is
+    # added only once every condition in ADR-0019's list holds ("Note,
+    # 2026-12-02"): with no value of Garim's to write, the call is the
+    # switch, and every installation starts the host from the moment it
+    # exists. Whoever changes this test to let the call in reads that list.
     $src = Join-Path $repository 'platform\windows\src'
     $files = @(Get-ChildItem -LiteralPath $src -File)
     Assert-True ($files.Count -gt 0) "no files under $src"
@@ -671,7 +715,8 @@ Test-Case 'nothing_in_the_filter_calls_the_start_step' {
     Assert-Equal '' ($hits -join ' | ') 'mentions of the start step'
     foreach ($planted in 'product_start_step(now, gap, stamp, reason);', 'submit_start(request);', 'run_start(context);',
         'run_queued(instance, context);', 'garim::start(request);', 'source_.take_start_wish(run, epoch);',
-        'const ProductTarget target = product_target();', 'read_host_path(target.root, target.key, target.value, request);',
+        'const ProductTarget target = product_target();', 'read_machine_text(target.root, target.key, target.value, request);',
+        'read_installed_host(target, drive_is_fixed, *request);',
         '  start(*request);', 'if (!start(request)) {') {
         Assert-Equal 1 @(Get-StartStepMentions 'filter.cpp' @('// a line', $planted)).Count "planted: $planted"
     }
@@ -681,6 +726,353 @@ Test-Case 'nothing_in_the_filter_calls_the_start_step' {
     }
     Assert-Equal 0 @(Get-StartStepMentions 'frame_source.cpp' @('bool FrameSource::take_start_wish(uint64_t run) {')).Count 'the wish in its own file'
     Assert-Equal 0 @(Get-StartStepMentions 'host_start.cpp' @('StepOutcome start_step(')).Count 'the step in its own file'
+}
+
+# The body of the one C++ function in $Lines whose definition begins with
+# $Signature (the return type and name as written, e.g. 'bool f('): the
+# signature runs from that line through the first line that ends in "{",
+# and the body is every line after it up to the first line that is exactly
+# "}". Returned as one line: every run of white space one space, no space
+# beside ( ) { } , or ;, trimmed, so that only the layout clang-format
+# chooses is left out of a comparison; comments in the body stay in it.
+# No such line, or more than one: an error.
+function Get-CppFunctionBody([string[]]$Lines, [string]$Signature) {
+    $starts = @(for ($i = 0; $i -lt $Lines.Count; $i++) {
+            if ($Lines[$i].StartsWith($Signature, [StringComparison]::Ordinal)) { $i }
+        })
+    if ($starts.Count -ne 1) { throw "$($starts.Count) lines begin with '$Signature'" }
+    $i = $starts[0]
+    while ($i -lt $Lines.Count -and -not $Lines[$i].EndsWith('{')) { $i++ }
+    $body = New-Object Collections.Generic.List[string]
+    for ($i++; $i -lt $Lines.Count -and $Lines[$i] -cne '}'; $i++) { $body.Add($Lines[$i]) }
+    if ($i -ge $Lines.Count) { throw "the body of '$Signature' has no closing line" }
+    return ((($body -join ' ') -replace '\s+', ' ') -replace ' ?([(){},;]) ?', '$1').Trim()
+}
+
+Test-Case 'a_cpp_function_body_is_read_across_a_two_line_signature' {
+    $lines = @('int before() {', '}', 'StepOutcome product_start_step(uint64_t now,',
+        '                               Refusal &reason) noexcept {', '  int a = 1;  // one',
+        '  if (a) {', '    a = 2 ;', '  }', '}', 'int after() {', '  return 0;', '}')
+    Assert-Equal 'int a = 1;// one if(a){a = 2;}' (Get-CppFunctionBody $lines 'StepOutcome product_start_step(') 'the body'
+    Assert-Throws { Get-CppFunctionBody $lines 'bool missing(' } '0 lines begin with'
+    Assert-Throws { Get-CppFunctionBody ($lines + $lines) 'int after(' } '2 lines begin with'
+    Assert-Throws { Get-CppFunctionBody @('int open() {', '  return 0;') 'int open(' } 'no closing line'
+}
+
+# The body of $Signature in host_start.cpp is $Expected, and every planted
+# body (the lines of a whole function) differs from it.
+function Assert-ProductBody([string]$Test, [string]$Signature, [string]$Expected, [object[]]$Planted) {
+    $hint = "$Test`: a legitimate change of the function changes the expected body in this test in the same commit"
+    foreach ($lines in $Planted) {
+        $body = Get-CppFunctionBody ([string[]]$lines) $Signature
+        Assert-True ($body -cne $Expected) "$Test`: a planted body passed: $body"
+    }
+    $real = Get-CppFunctionBody (Read-SourceLines (Join-Path $repository 'platform\windows\src\host_start.cpp')) $Signature
+    Assert-Equal $Expected $real $hint
+}
+
+# These three bodies are what no test runs of the product's step: which
+# read, which submit and which words it hands to start_step. The texts are
+# an early notice in the sources, as the .iss tests are, not a run.
+Test-Case 'the_product_read_is_one_call_of_the_whole_read' {
+    $signature = 'bool product_read_path('
+    $head = 'bool product_read_path(void *, StartRequest &request) noexcept {'
+    $call = '  return garim::read_installed_host(garim::product_target(),'
+    $tail = '                                    garim::drive_is_fixed, request);'
+    Assert-ProductBody 'the_product_read_is_one_call_of_the_whole_read' $signature `
+        'return garim::read_installed_host(garim::product_target(),garim::drive_is_fixed,request);' @(
+        , @($head, '  return garim::read_installed_host(garim::other_target(),', $tail, '}')
+        , @($head, '  _wgetenv(L"ProgramFiles");', $call, $tail, '}')
+        , @($head, '  return true;', '}')
+        , @($head, $call, $tail, '  log_read(request);', '}')
+        , @($head, '  return read_installed_host(product_target(), drive_is_fixed, request);', '}')
+        , @($head, '  return garim::read_other_host(garim::product_target(),', $tail, '}'))
+}
+
+Test-Case 'the_product_submit_is_one_call_of_submit_start' {
+    $signature = 'bool product_submit('
+    $head = 'bool product_submit(void *, StartRequest *request) noexcept {'
+    Assert-ProductBody 'the_product_submit_is_one_call_of_submit_start' $signature 'return submit_start(request);' @(
+        , @($head, '  return run_start_now(request);', '}')
+        , @($head, '  log_start(request);', '  return submit_start(request);', '}')
+        , @($head, '  return true;', '}'))
+}
+
+Test-Case 'the_product_step_is_the_body_it_is_today' {
+    $signature = 'StepOutcome product_start_step('
+    $expected = 'TokenFacts token{nullptr,0};const TokenCloser closer{token};FactSource facts = token_fact_source(token);' +
+        'facts.session = open_and_read_session;const StartDeps deps{facts,nullptr,product_read_path,product_submit};' +
+        'const StepOutcome outcome = start_step(now,gap_ticks,g_start_pacing,g_start_under_way,deps,stamp,reason);' +
+        '#ifndef NDEBUG if(outcome != StepOutcome::NotYet){debug_log(L"host start: outcome %d,refusal %d",' +
+        'static_cast<int>(outcome),static_cast<int>(reason));}#endif return outcome;'
+    $head = @('StepOutcome product_start_step(uint64_t now, uint64_t gap_ticks,',
+        '                               uint64_t &stamp, Refusal &reason) noexcept {',
+        '  TokenFacts token{nullptr, 0};', '  const TokenCloser closer{token};',
+        '  FactSource facts = token_fact_source(token);', '  facts.session = open_and_read_session;')
+    $call = @('  const StepOutcome outcome = start_step(',
+        '      now, gap_ticks, g_start_pacing, g_start_under_way, deps, stamp, reason);')
+    $debug = @('#ifndef NDEBUG', '  if (outcome != StepOutcome::NotYet) {',
+        '    debug_log(L"host start: outcome %d, refusal %d", static_cast<int>(outcome),',
+        '              static_cast<int>(reason));', '  }', '#endif', '  return outcome;', '}')
+    $deps = '  const StartDeps deps{facts, nullptr, product_read_path, product_submit};'
+    $other = @('  const StartDeps again{facts, nullptr, other_read, product_submit};',
+        '  start_step(now, gap_ticks, g_start_pacing, g_start_under_way, again, stamp, reason);')
+    Assert-ProductBody 'the_product_step_is_the_body_it_is_today' $signature $expected @(
+        , ($head[0..1] + @('  return StepOutcome::NotYet;', '}'))
+        , ($head + @('  const StartDeps deps{facts, nullptr, other_read, product_submit};') + $call + $debug)
+        , ($head + @('  const StartDeps deps{facts, nullptr, product_read_path, other_submit};') + $call + $debug)
+        , ($head + @($deps) + @('  const StepOutcome outcome = start_step(',
+                '      now, gap_ticks, g_start_pacing, g_other_word, deps, stamp, reason);') + $debug)
+        , ($head + @('  const auto product_read_path = other_read;', $deps) + $call + $debug)
+        , ($head + @($deps) + $call + $debug[0..1] + $other + $debug[2..7]))
+}
+
+# What the lines before the first #include of a source file say about the
+# code it adapts: Paths, every platform/windows/LICENSES/<name> its comment
+# lines name (a name does not end in a full stop, so a sentence's own is not
+# taken); Dated, whether the line "// Adapted for Garim on 2026-11-30." is
+# there with only "// Changed on YYYY-MM-DD: ..." comment lines after it;
+# Installed, the lines that name the installed place: licenses\ in any
+# letter case (Windows paths ignore case; an address has no backslash), or
+# licenses/ in small letters at the start of the line or after a space, a
+# backtick, a quote, ( or <, so neither the repository's LICENSES/ nor an
+# address such as gnu.org's /licenses/ counts.
+# Spdx, the first line trimmed ('' when there is none); Text, the comment
+# lines before the first #include without their // and the whitespace after
+# it, trimmed, blank ones dropped, joined with single spaces, so that a
+# sentence is found however it is wrapped.
+# A trailing CR (or space) on a line is ignored.
+function Get-AdaptationNotice([string[]]$Lines) {
+    $paths = New-Object Collections.Generic.List[string]
+    $installed = New-Object Collections.Generic.List[string]
+    $text = New-Object Collections.Generic.List[string]
+    $dated = $false
+    foreach ($raw in $Lines) {
+        $line = $raw.TrimEnd()
+        if ($line.StartsWith('#include', [StringComparison]::Ordinal)) { break }
+        if ($line -match 'licenses\\' -or $line -cmatch '(^|[\s`''"(<])licenses/') { $installed.Add($line) }
+        if (-not $line.StartsWith('//', [StringComparison]::Ordinal)) { continue }
+        $words = $line.Substring(2).Trim()
+        if ($words -ne '') { $text.Add($words) }
+        foreach ($match in [regex]::Matches($line, 'platform/windows/LICENSES/[A-Za-z0-9._-]*[A-Za-z0-9_-]')) {
+            $paths.Add($match.Value)
+        }
+        if ($line -ceq '// Adapted for Garim on 2026-11-30.') { $dated = $true }
+        elseif ($dated -and $line -cnotmatch '^// Changed on [0-9]{4}-[0-9]{2}-[0-9]{2}: ') { $dated = $false }
+    }
+    $spdx = ''
+    if ($Lines.Count -gt 0) { $spdx = $Lines[0].Trim() }
+    return [pscustomobject]@{
+        Paths = $paths.ToArray(); Dated = $dated; Installed = $installed.ToArray(); Spdx = $spdx; Text = $text -join ' '
+    }
+}
+
+# The sentence both adapted files hold: the licence version under which
+# Garim takes the adapted code, as their five comment lines read joined.
+$AdaptedCodeFooting = @(
+    'Garim takes the adapted code under version 3 of the GNU Lesser General',
+    'Public License, as "any later version" allows, and conveys it in this',
+    'GPL-3.0-or-later program with none of that version''s additional',
+    'permissions (GPL-3.0 section 7); version 3''s text is',
+    'platform/windows/LICENSES/LGPL-3.0-or-later.txt.'
+) -join ' '
+
+function Assert-AdaptationNotice([string[]]$Lines, [string]$Expected, [string]$Expected3, [string]$What) {
+    $notice = Get-AdaptationNotice $Lines
+    Assert-Equal "$Expected|$Expected3" (@($notice.Paths) -join '|') "${What}: licence paths in the header"
+    Assert-Equal '// SPDX-License-Identifier: GPL-3.0-or-later AND LGPL-2.1-or-later' $notice.Spdx "${What}: first line"
+    Assert-True ($notice.Text.Contains($AdaptedCodeFooting)) "${What}: no sentence '$AdaptedCodeFooting' in the header"
+    Assert-True $notice.Dated "${What}: no line '// Adapted for Garim on 2026-11-30.' ending the header"
+    Assert-Equal '' (@($notice.Installed) -join ' | ') "${What}: header lines naming the installed place"
+}
+
+Test-Case 'the_adapted_files_name_the_lgpl_texts_the_footing_and_the_date' {
+    $src = Join-Path $repository 'platform\windows\src'
+    foreach ($leaf in 'filter.cpp', 'media_types.cpp') {
+        $lines = Read-SourceLines (Join-Path $src $leaf)
+        Assert-AdaptationNotice $lines $LgplText $Lgpl3Text $leaf
+        Assert-AdaptationNotice @($lines | ForEach-Object { $_ + "`r" }) $LgplText $Lgpl3Text "$leaf with CR"
+    }
+    $twice = Get-AdaptationNotice @('// platform/windows/LICENSES/LGPL-2.1-or-later.txt and',
+        '// platform/windows/LICENSES/LGPL-2.1-or-later.txt', '#include "a.h"')
+    Assert-True ((@($twice.Paths) -join '|') -cne "$LgplText|$Lgpl3Text") 'planted: the 2.1 path twice'
+    $rewrapped = @('// SPDX-License-Identifier: GPL-3.0-or-later', '//',
+        '// Garim takes the adapted code under version 3 of the',
+        '//   GNU Lesser General Public License, as "any later version" allows, and',
+        '// conveys it in this GPL-3.0-or-later program with none of that',
+        '// version''s additional permissions (GPL-3.0 section 7); version 3''s text',
+        '// is platform/windows/LICENSES/LGPL-3.0-or-later.txt.', '#include "a.h"')
+    Assert-True ((Get-AdaptationNotice $rewrapped).Text.Contains($AdaptedCodeFooting)) 'planted: the sentence wrapped elsewhere'
+    $changed = [string[]]$rewrapped.Clone()
+    $changed[2] = $changed[2].Replace('Garim takes', 'Garim took')
+    Assert-True (-not (Get-AdaptationNotice $changed).Text.Contains($AdaptedCodeFooting)) 'planted: one changed word'
+    $notAnd = (Get-AdaptationNotice $rewrapped).Spdx
+    Assert-True ($notAnd -cne '// SPDX-License-Identifier: GPL-3.0-or-later AND LGPL-2.1-or-later') "planted: first line '$notAnd'"
+    $after = @('// SPDX-License-Identifier: GPL-3.0-or-later', '#include "a.h"') + $rewrapped[2..6]
+    Assert-True (-not (Get-AdaptationNotice $after).Text.Contains($AdaptedCodeFooting)) 'planted: the sentence after #include'
+    Assert-Equal '' (Get-AdaptationNotice @()).Spdx 'planted: no lines'
+    $planted = Get-AdaptationNotice @('// The text is platform/windows/LICENSES/Other-1.0.txt.', '//',
+        '// Adapted for Garim on 2026-11-30.', '', '#include "a.h"', '// platform/windows/LICENSES/After.txt')
+    Assert-Equal 'platform/windows/LICENSES/Other-1.0.txt' (@($planted.Paths) -join '|') 'planted: another path'
+    Assert-True $planted.Dated 'planted: dated'
+    Assert-True (-not (Get-AdaptationNotice @('// Adapted for Garim.', '#include "a.h"')).Dated) 'planted: no dated line'
+    Assert-True (Get-AdaptationNotice @('// Adapted for Garim on 2026-11-30.', '// Changed on 2027-01-02: why.')).Dated `
+        'planted: a changed line after it'
+    Assert-True (-not (Get-AdaptationNotice @('// Adapted for Garim on 2026-11-30.', '// Something else.')).Dated) `
+        'planted: another line after it'
+    # The two addresses are joined so that this file does not hold them
+    # (the_gating_tests_fetch_nothing_from_the_internet).
+    $counted = @('// as licenses\LGPL-2.1-or-later.txt', '// or licenses/LGPL-2.1-or-later.txt',
+        '// under Licenses\ beside the GPL text', '// installed as `licenses/LGPL-2.1-or-later.txt`')
+    $places = $counted + @(('// see <https:' + '//www.gnu.org/licenses/>.'),
+        '// platform/windows/LICENSES/LGPL-2.1-or-later.txt', ('// https:' + '//www.gnu.org/licenses/LGPL'))
+    $installed = @((Get-AdaptationNotice $places).Installed)
+    Assert-Equal 4 $installed.Count 'planted: lines naming the installed place'
+    Assert-Equal ($counted -join '|') ($installed -join '|') 'planted: the lines naming the installed place'
+}
+
+# Only the two files that hold adapted libdshowcapture code name the LGPL
+# in their SPDX line; every other source of the filter, the probe and the
+# tests is Garim's own.
+Test-Case 'only_the_adapted_files_are_labelled_lgpl' {
+    $windows = Join-Path $repository 'platform\windows'
+    $extensions = @('.cpp', '.h', '.rc', '.in', '.def', '.rs')
+    $labelled = 0
+    $lgpl = @()
+    foreach ($dir in 'src', 'probe', 'tests') {
+        foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $windows $dir) -Recurse -File)) {
+            if ($extensions -notcontains $file.Extension) { continue }
+            $first = (Read-SourceLines $file.FullName)[0]
+            if (-not $first.Contains('SPDX-License-Identifier')) { continue }
+            $labelled++
+            if ($first.Contains('LGPL')) { $lgpl += $file.FullName.Substring($windows.Length + 1) }
+        }
+    }
+    Assert-True ($labelled -ge 30) "only $labelled files under src, probe and tests carry an SPDX line"
+    Assert-Equal 'src\filter.cpp|src\media_types.cpp' (@($lgpl | Sort-Object) -join '|') 'files labelled LGPL'
+}
+
+# The strings of $Wanted that the one line of $Lines naming both
+# libdshowcapture and platform/windows/src/filter.cpp (THIRD_PARTY.md's row
+# for the adapted functions) does not contain, compared ordinally; or one
+# message when there is not exactly one such line.
+function Get-MissingInAdaptedRow([string[]]$Lines, [string[]]$Wanted) {
+    $rows = @($Lines | Where-Object { $_.Contains('libdshowcapture') -and $_.Contains('platform/windows/src/filter.cpp') })
+    if ($rows.Count -ne 1) { return @("$($rows.Count) rows name libdshowcapture and filter.cpp") }
+    return @($Wanted | Where-Object { -not $rows[0].Contains($_) })
+}
+
+Test-Case 'third_party_names_both_lgpl_texts' {
+    $wanted = @($LgplText, $Lgpl3Text, $LgplTextInstalled, $Lgpl3TextInstalled, 'GPL-3.0-or-later AND LGPL-2.1-or-later')
+    $lines = Read-SourceLines (Join-Path $repository 'THIRD_PARTY.md')
+    Assert-Equal '' (@(Get-MissingInAdaptedRow $lines $wanted) -join ' | ') 'THIRD_PARTY.md row of the adapted functions lacks'
+    $row = '| platform/windows/src/filter.cpp | libdshowcapture | platform/windows/LICENSES/LGPL-2.1-or-later.txt |'
+    Assert-Equal 'platform/windows/LICENSES/LGPL-3.0-or-later.txt' `
+        (@(Get-MissingInAdaptedRow @('# x', $row) @('platform/windows/LICENSES/LGPL-2.1-or-later.txt',
+                    'platform/windows/LICENSES/LGPL-3.0-or-later.txt')) -join '|') 'planted: a row without the 3.0 path'
+    Assert-Equal '2 rows name libdshowcapture and filter.cpp' (@(Get-MissingInAdaptedRow @($row, $row) @('x')) -join '|') `
+        'planted: two rows'
+    Assert-Equal '0 rows name libdshowcapture and filter.cpp' (@(Get-MissingInAdaptedRow @('# x', '| other |') @('x')) -join '|') `
+        'planted: no row'
+}
+
+# The first difference between upstream's quoted notice $Quoted and the
+# lines before the first #include of $Lines, or '' when the notice is there
+# line for line. Its first line must occur exactly once in that header. A
+# trailing CR (or space) on a line is ignored.
+function Get-QuotedNoticeDifference([string[]]$Lines, [string[]]$Quoted) {
+    $header = New-Object Collections.Generic.List[string]
+    foreach ($raw in $Lines) {
+        $line = $raw.TrimEnd()
+        if ($line.StartsWith('#include', [StringComparison]::Ordinal)) { break }
+        $header.Add($line)
+    }
+    $starts = @(for ($i = 0; $i -lt $header.Count; $i++) { if ($header[$i] -ceq $Quoted[0]) { $i } })
+    if ($starts.Count -ne 1) { return "the line '$($Quoted[0])' is in the header $($starts.Count) times" }
+    $start = $starts[0]
+    if ($start + $Quoted.Count -gt $header.Count) { return "the header ends before the quoted notice does" }
+    for ($i = 0; $i -lt $Quoted.Count; $i++) {
+        if ($header[$start + $i] -cne $Quoted[$i]) {
+            return "header line $($start + $i + 1): expected '$($Quoted[$i])', got '$($header[$start + $i])'"
+        }
+    }
+    return ''
+}
+
+Test-Case 'the_adapted_files_quote_upstreams_notice_unchanged' {
+    $quoted = @(
+        '//   Copyright (C) 2023 Lain Bailey <lain@obsproject.com>',
+        '//',
+        '//   This library is free software; you can redistribute it and/or',
+        '//   modify it under the terms of the GNU Lesser General Public',
+        '//   License as published by the Free Software Foundation; either',
+        '//   version 2.1 of the License, or (at your option) any later version.',
+        '//',
+        '//   This library is distributed in the hope that it will be useful,',
+        '//   but WITHOUT ANY WARRANTY; without even the implied warranty of',
+        '//   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU',
+        '//   Lesser General Public License for more details.',
+        '//',
+        '//   You should have received a copy of the GNU Lesser General Public',
+        '//   License along with this library; if not, write to the Free Software',
+        '//   Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301',
+        '//   USA'
+    )
+    $src = Join-Path $repository 'platform\windows\src'
+    foreach ($leaf in 'filter.cpp', 'media_types.cpp') {
+        $lines = Read-SourceLines (Join-Path $src $leaf)
+        Assert-Equal '' (Get-QuotedNoticeDifference $lines $quoted) "$leaf quotes upstream's notice"
+        Assert-Equal '' (Get-QuotedNoticeDifference @($lines | ForEach-Object { $_ + "`r" }) $quoted) "$leaf with CR"
+    }
+    $intact = @('// whose header reads:', '//') + $quoted + @('', '#include "a.h"')
+    Assert-Equal '' (Get-QuotedNoticeDifference $intact $quoted) 'planted: intact'
+    $changed = [string[]]$intact.Clone()
+    $changed[4] = $changed[4].Replace('free software', 'fine software')
+    Assert-True ((Get-QuotedNoticeDifference $changed $quoted) -like 'header line 5:*') 'planted: one changed word'
+    Assert-True ((Get-QuotedNoticeDifference $intact[0..9] $quoted) -like '*ends before*') 'planted: truncated'
+    Assert-True ((Get-QuotedNoticeDifference (@($quoted[0]) + $intact) $quoted) -like '* 2 times') 'planted: twice'
+    Assert-True ((Get-QuotedNoticeDifference @('// none', '#include "a.h"') $quoted) -like '* 0 times') 'planted: missing'
+}
+
+# Each line of $Lines that begins with $Signature, as (Line, Marked): Marked
+# when the contiguous // lines directly above it hold the line that asks a
+# change to the function to add a dated line. A trailing CR is ignored.
+function Get-AdaptedFunctionMarks([string[]]$Lines, [string]$Signature) {
+    $wanted = '// A change to this function adds a dated line under "Adapted for Garim on".'
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        if (-not $Lines[$i].StartsWith($Signature, [StringComparison]::Ordinal)) { continue }
+        $marked = $false
+        for ($j = $i - 1; $j -ge 0; $j--) {
+            $line = $Lines[$j].TrimEnd()
+            if (-not $line.StartsWith('//', [StringComparison]::Ordinal)) { break }
+            if ($line -ceq $wanted) { $marked = $true }
+        }
+        [pscustomobject]@{ Line = $i + 1; Marked = $marked }
+    }
+}
+
+Test-Case 'each_adapted_function_says_a_change_adds_its_date' {
+    $src = Join-Path $repository 'platform\windows\src'
+    $adapted = @{
+        'STDMETHODIMP Filter::Pin::Get(' = 'filter.cpp'
+        'STDMETHODIMP Filter::Pin::QuerySupported(' = 'filter.cpp'
+        'void fill_stream_caps(' = 'media_types.cpp'
+    }
+    foreach ($signature in $adapted.Keys) {
+        $leaf = $adapted[$signature]
+        $found = @(Get-AdaptedFunctionMarks (Read-SourceLines (Join-Path $src $leaf)) $signature)
+        Assert-Equal 1 $found.Count "definitions of $signature in $leaf"
+        Assert-True $found[0].Marked "${leaf}:$($found[0].Line): no dated-change line above $signature"
+    }
+    $line = '// A change to this function adds a dated line under "Adapted for Garim on".'
+    $planted = @($line, 'void other() {}', '// Adapted from x.', 'void fill_stream_caps(Format f) {',
+        '// Adapted from y.', $line, 'void fill_stream_caps(int) {')
+    foreach ($form in 'LF', 'CR') {
+        $lines = $planted
+        if ($form -eq 'CR') { $lines = @($planted | ForEach-Object { $_ + "`r" }) }
+        $marks = @(Get-AdaptedFunctionMarks $lines 'void fill_stream_caps(')
+        Assert-Equal 'False|True' (@($marks | ForEach-Object { $_.Marked }) -join '|') "planted ($form): marks"
+    }
 }
 
 Test-Case 'the_required_runtime_is_the_linker_of_onnxruntime' {
@@ -704,12 +1096,20 @@ Test-Case 'a_runtime_below_the_floor_or_of_another_major_stops_packaging' {
 }
 
 Test-Case 'the_compiler_defines_name_every_input' {
-    $defines = Get-IsccDefines '0.1.0' 'arm64' 'C:\stage dir\Garim' '{D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}' 14 44 'C:\m.inc' $false
-    Assert-Equal ('/DAppVersion=0.1.0|/DArch=arm64|/DStageDir=C:\stage dir\Garim|/DClsid={D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}|' +
+    $defines = Get-IsccDefines '0.1.0' 'arm64' 'C:\stage dir\Garim' 14 44 'C:\m.inc' $false
+    Assert-Equal ('/DAppVersion=0.1.0|/DArch=arm64|/DStageDir=C:\stage dir\Garim|' +
         '/DRuntimeMinMajor=14|/DRuntimeMinMinor=44|/DMessagesFile=C:\m.inc') ($defines -join '|') 'release defines'
-    $test = Get-IsccDefines '0.1.0-test' 'x64' 'C:\s' '{X}' 14 44 'C:\m.inc' $true
+    $test = Get-IsccDefines '0.1.0-test' 'x64' 'C:\s' 14 44 'C:\m.inc' $true
     Assert-Equal '/DTestHooks=1' $test[-1] 'test hooks last'
-    Assert-Equal 0 @($defines | Where-Object { $_ -like '/DWriteHostPath*' -or $_ -like '/DRuntimeMin=*' }).Count 'no host path, no one-string runtime'
+    Assert-Equal 0 @($defines | Where-Object { $_ -like '/DRuntimeMin=*' }).Count 'no one-string runtime'
+}
+
+Test-Case 'iscc_is_not_given_a_class_id' {
+    # garim.iss holds the class id itself and refuses a build given one.
+    foreach ($testHooks in $false, $true) {
+        $defines = Get-IsccDefines '0.1.0' 'x64' 'C:\s' 14 44 'C:\m.inc' $testHooks
+        Assert-Equal 0 @($defines | Where-Object { $_ -like '/DClsid*' }).Count "defines naming Clsid, test hooks $testHooks"
+    }
 }
 
 Test-Case 'replace_native_is_refused_without_test_hooks' {
@@ -910,9 +1310,12 @@ Test-Case 'the_test_hook_values_are_read_only_in_test_builds' {
         foreach ($value in [regex]::Matches($hook.Text, "'SOFTWARE\\GarimTest', '([A-Za-z]+)'")) { $named.Add($value.Groups[1].Value) }
     }
     foreach ($value in 'RuntimeKeyPrefix', 'ProgramFilesPath', 'HolderRecords', 'HoldersFail', 'SessionReadFails', 'OwnSessionIs',
-        'RuntimeUrl', 'RuntimeInstallerExitCode', 'VerifyOnly', 'ExpectedSigner') {
+        'RuntimeUrl', 'RuntimeInstallerExitCode', 'VerifyOnly', 'ExpectedSigner', 'ClassIdIs') {
         Assert-True ($named -contains $value) "the hook value $value is read (found: $($named -join ', '))"
     }
+    # ClassIdCase0, ClassIdCase1, ... are read by a name built at run time.
+    $cases = @($hookLines | Where-Object { $_.Text.Contains("'SOFTWARE\GarimTest', 'ClassIdCase' + IntToStr(") })
+    Assert-True ($cases.Count -eq 1 -and $cases[0].InHooks) "the ClassIdCase values are read once, in a test build ($($cases.Count) lines)"
     Assert-True ($testLines -ge 7) "the probe, record, own-session, tmp, run-directory and outcome lines are found ($testLines lines)"
 }
 
@@ -1642,6 +2045,140 @@ Test-Case 'no_code_line_begins_with_a_bracket' {
     }
 }
 
+# --- Garim Camera's class id and the registry keys named by it ---
+
+Test-Case 'the_class_id_is_a_literal_equal_to_the_header_s' {
+    # The script deletes registry keys named by this id, so it holds its own
+    # copy (ADR-0021) and a build cannot hand it another.
+    $all = Read-SourceLines $issPath
+    $at = @(for ($i = 0; $i -lt $all.Count; $i++) { if ($all[$i] -match '^\s*#\s*define\s+Clsid\b') { $i } })
+    Assert-Equal 1 $at.Count 'lines that define Clsid'
+    $define = [regex]::Match($all[$at[0]], '^#define Clsid "(.*)"$')
+    Assert-True $define.Success "the define is not '#define Clsid ""<text>""': $($all[$at[0]])"
+    $literal = $define.Groups[1].Value
+    $header = Read-SourceLines (Join-Path $repository 'platform\windows\src\garim_transport.h')
+    Assert-Equal (Get-TransportClsid $header) $literal "garim.iss's class id against GARIM_CAMERA_CLSID_TEXT"
+    Assert-True ($literal -cmatch '^\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}$') "the literal's form: $literal"
+    # A build given Clsid is refused first; the define follows unconditionally.
+    Assert-True ($at[0] -ge 3) 'the lines before the define'
+    Assert-Equal '#ifdef Clsid' $all[$at[0] - 3] 'three lines before the define'
+    Assert-True ($all[$at[0] - 2].Trim().StartsWith('#error Clsid is not a parameter')) "two lines before the define: $($all[$at[0] - 2])"
+    Assert-Equal '#endif' $all[$at[0] - 1].Trim() 'the line before the define'
+    Assert-Equal 0 @($all | Where-Object { $_ -match '^\s*#\s*ifndef\s+Clsid\b' }).Count '#ifndef Clsid lines'
+    $uses = @($all | Where-Object { $_.Contains('{#Clsid}') })
+    Assert-Equal 1 $uses.Count "lines that expand Clsid: $($uses -join ' | ')"
+    Assert-Equal "ClassId = '{#Clsid}';" $uses[0].Trim() 'the one expansion'
+}
+
+Test-Case 'registry_keys_are_deleted_in_one_place_after_the_form_check' {
+    $lines = Get-IssLines
+    Assert-Equal 'DeleteCameraKeys' ((Get-FunctionsWith $lines '\bRegDeleteKeyIncludingSubkeys\(') -join ',') 'functions that delete a registry key'
+    $delete = Get-IssFunction $lines 'procedure DeleteCameraKeys(RootKey: Integer);'
+    $begin = [Array]::IndexOf($delete, 'begin')
+    Assert-True ($begin -gt 0) 'the body of DeleteCameraKeys'
+    Assert-Equal ("Id := CameraClassId;|if not IsClassId(Id) then begin|Log('garim: the class id is not one; no registry key is removed');|" +
+        'Exit;|end;|RegDeleteKeyIncludingSubkeys(RootKey, ClassKeyPrefix + Id);|RegDeleteKeyIncludingSubkeys(RootKey, CategoryEntryPrefix + Id);|end;') `
+        ($delete[($begin + 1)..($delete.Count - 1)] -join '|') 'the body of DeleteCameraKeys'
+    # No other registry delete, and the one directory tree removed is the
+    # run directory.
+    $deletes = @($lines | Where-Object { $_ -match '(?i)\bReg\w*Delete|\bDelTree\b' } | ForEach-Object { $_.Trim() })
+    Assert-Equal ('RegDeleteKeyIncludingSubkeys(RootKey, ClassKeyPrefix + Id);|RegDeleteKeyIncludingSubkeys(RootKey, CategoryEntryPrefix + Id);|' +
+        'if DelTree(RunDir, True, True, True) then begin') ($deletes -join '|') 'the lines that delete a key or a tree'
+    Assert-Equal 'RemoveCameraKeys,RemoveOwnCameraKeys' ((Get-FunctionsWith $lines '\bDeleteCameraKeys\(') -join ',') 'callers of DeleteCameraKeys'
+    Assert-Equal 'procedure RemoveCameraKeys;|begin|DeleteCameraKeys(HKLM32);|DeleteCameraKeys(HKLM64);|end;' `
+        ((Get-IssFunction $lines 'procedure RemoveCameraKeys;') -join '|') 'RemoveCameraKeys'
+    $own = Get-IssFunction $lines 'procedure RemoveOwnCameraKeys(RootKey: Integer; const View: String);'
+    $exit = [Array]::IndexOf($own, 'Exit;')
+    Assert-True ($exit -gt 0 -and $own[$exit - 1] -ceq "if State = 'other' then") 'RemoveOwnCameraKeys keeps a foreign registration'
+    $calls = @(for ($i = 0; $i -lt $own.Count; $i++) { if ($own[$i] -ceq 'DeleteCameraKeys(RootKey);') { $i } })
+    Assert-True ($calls.Count -eq 1 -and $calls[0] -gt $exit -and $calls[0] -eq $own.Count - 2) 'RemoveOwnCameraKeys ends with one DeleteCameraKeys(RootKey) after its Exit'
+}
+
+Test-Case 'the_class_id_rule_is_the_registry_form' {
+    # The lines are pinned here; what the rule answers is the device tests'.
+    $rule = Get-IssFunction (Get-IssLines) 'function IsClassId(const S: String): Boolean;'
+    foreach ($needed in @('Result := Length(S) = 38;', "1: Result := Result and (C = '{');", "38: Result := Result and (C = '}');",
+            "10, 15, 20, 25: Result := Result and (C = '-');",
+            "Result := Result and (((C >= '0') and (C <= '9')) or ((C >= 'a') and (C <= 'f')) or ((C >= 'A') and (C <= 'F')));")) {
+        Assert-True ($rule -ccontains $needed) "IsClassId lacks: $needed"
+    }
+}
+
+Test-Case 'the_keys_are_named_from_the_checked_id' {
+    $lines = Get-IssLines
+    foreach ($constant in "ClassKeyPrefix = 'SOFTWARE\Classes\CLSID\';",
+        "CategoryEntryPrefix = 'SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\';") {
+        Assert-Equal 1 @($lines | Where-Object { $_.Trim() -ceq $constant }).Count "the constant $constant"
+    }
+    foreach ($pair in @(@('function ClassKey: String;', 'Result := ClassKeyPrefix + CameraClassId;'),
+            @('function CategoryEntry: String;', 'Result := CategoryEntryPrefix + CameraClassId;'))) {
+        $body = Get-IssFunction $lines $pair[0]
+        $assignments = @($body | Where-Object { $_ -match ':=' })
+        Assert-Equal $pair[1] ($assignments -join '|') "the assignments of $($pair[0])"
+    }
+    $body = Get-IssFunction $lines 'function CameraClassId: String;'
+    $id = @($body | Where-Object { $_ -match ':=' })
+    Assert-True ($id.Count -ge 1 -and $id[0] -ceq 'Result := ClassId;') "CameraClassId starts from ClassId: $($id -join ' | ')"
+    # A test build's stand-in is taken only when it is no class id, so no
+    # value can choose a real key to delete.
+    $standIn = "if RegQueryStringValue(HKLM64, 'SOFTWARE\GarimTest', 'ClassIdIs', StandIn) and not IsClassId(StandIn) then"
+    Assert-True ($body -ccontains $standIn) "CameraClassId lacks: $standIn"
+    Assert-Equal 'Result := ClassId;|Result := StandIn;' ($id -join '|') 'the assignments of CameraClassId'
+}
+
+Test-Case 'the_stand_in_class_id_is_only_ever_1234' {
+    # Under a test build the value ClassIdIs names the keys the build reads;
+    # it removes nothing by them. The device tests set it only to a text that
+    # is no class id.
+    $lines = Read-SourceLines (Join-Path $PSScriptRoot 'installer.tests.ps1')
+    $sets = @($lines | Where-Object { $_.Contains('ClassIdIs') })
+    Assert-Equal 1 $sets.Count "lines of installer.tests.ps1 that name ClassIdIs: $($sets -join ' | ')"
+    Assert-Equal "function Set-StandInClassId { Set-Value '64' 'SOFTWARE\GarimTest' 'ClassIdIs' '{1234}' 'String' }" $sets[0] 'the one line'
+}
+
+# The line of installer.tests.ps1 that records the release Setup's SHA-256.
+$ReleaseHashLine = "[IO.File]::WriteAllText((Join-Path `$OutDir 'release-built.sha256'), (Get-FileHash -LiteralPath `$release.Setup -Algorithm SHA256).Hash.ToLowerInvariant(), (New-Object Text.UTF8Encoding `$false))"
+
+# What is wrong in $Lines (installer.tests.ps1's) with that record, or ''
+# when nothing is: the first code line after the one line that builds the
+# release variant (blank and comment lines skipped) is exactly
+# $ReleaseHashLine.
+function Get-ReleaseHashFault([string[]]$Lines) {
+    $built = @(for ($i = 0; $i -lt $Lines.Count; $i++) { if ($Lines[$i] -cmatch "^\s*\`$release = New-Variant 'release' ") { $i } })
+    if ($built.Count -ne 1) { return "$($built.Count) lines build the release variant, not one" }
+    for ($i = $built[0] + 1; $i -lt $Lines.Count; $i++) {
+        $code = $Lines[$i].Trim()
+        if ($code -eq '' -or $code.StartsWith('#')) { continue }
+        if ($code -ceq $ReleaseHashLine) { return '' }
+        return "line $($i + 1), the first code line after the release variant is built, is not the hash record: $code"
+    }
+    return 'no code line follows the release variant'
+}
+
+Test-Case 'the_release_setup_is_hashed_right_after_it_is_built' {
+    # The release workflow's hash step (release.yml, setup_hash) requires
+    # <OutDir>\release-built.sha256 to hold exactly the 64 lower-case hex
+    # digits of the Setup it uploads, with no line end and no BOM. Each
+    # planted text breaks that and must be found: the line after an
+    # Invoke-Setup (the bytes hashed are no longer those built); another
+    # variant's Setup; Set-Content (it adds a line end); no
+    # ToLowerInvariant (Get-FileHash gives upper case); a path under
+    # release\ (the directory the workflow uploads).
+    $built = "    `$release = New-Variant 'release' `$Arch `$version"
+    $line = "    $ReleaseHashLine"
+    $setContent = "    Set-Content -LiteralPath (Join-Path `$OutDir 'release-built.sha256') -Value (Get-FileHash -LiteralPath `$release.Setup -Algorithm SHA256).Hash.ToLowerInvariant()"
+    foreach ($planted in @(
+            , @($built, '    Assert-ExitCode 0 (Invoke-Setup $release.Setup)', $line)
+            , @($built, $line.Replace('$release.Setup', '$test.Setup'))
+            , @($built, $setContent)
+            , @($built, $line.Replace('.ToLowerInvariant()', ''))
+            , @($built, $line.Replace("'release-built.sha256'", "'release\release-built.sha256'")))) {
+        Assert-True ((Get-ReleaseHashFault $planted) -ne '') "a planted text passed: $($planted -join ' | ')"
+    }
+    Assert-Equal '' (Get-ReleaseHashFault @($built, '', '    # a comment', $line)) 'a blank and a comment line between'
+    Assert-Equal '' (Get-ReleaseHashFault (Read-SourceLines (Join-Path $PSScriptRoot 'installer.tests.ps1'))) 'installer.tests.ps1'
+}
+
 # The addresses on a line that are not on $Allowed and not the loopback
 # listener's. An address is every run that starts with the scheme http
 # or https, its colon and two slashes, and goes on over the characters an
@@ -1731,6 +2268,47 @@ Test-Case 'the_filters_are_listed_first_x86_before_native' {
     }
     Assert-Equal '{#StageDir}\filters\garim-camera-x86.dll|{#StageDir}\filters\{#NativeFilter}|{#StageDir}\*' ($sources -join '|') 'sources in order'
     Assert-True (@($lines | Where-Object { $_ -like 'Source: "{#StageDir}\*";*Excludes: "\filters\*";*' }).Count -eq 1) 'the stage entry leaves out the filters'
+}
+
+# A name the generated header garim_transport.h defines as a wide string.
+function Get-HeaderWideName([string]$Name) {
+    $header = Read-SourceLines (Join-Path $repository 'platform\windows\src\garim_transport.h')
+    $pattern = '^#define GARIM_' + $Name + ' L"([^"\\]+)"$'
+    $found = @($header | ForEach-Object { [regex]::Match($_, $pattern) } | Where-Object { $_.Success })
+    if ($found.Count -ne 1) { throw "garim_transport.h defines GARIM_$Name $($found.Count) times" }
+    return $found[0].Groups[1].Value
+}
+
+# The filter starts the host only from <Program Files>\<directory>\<filters>
+# and only <Program Files>\<directory>\<host file> (host_start.h), with the
+# generated header's names; Setup must install exactly there.
+Test-Case 'setup_installs_where_the_filter_looks' {
+    $why = 'a filter installed elsewhere than the filter''s names say does not start the host'
+    $directory = Get-HeaderWideName 'INSTALL_DIRECTORY_NAME'
+    $filters = Get-HeaderWideName 'FILTERS_DIRECTORY_NAME'
+    $hostFile = Get-HeaderWideName 'HOST_FILE_NAME'
+    $all = @((Read-SourceLines $issPath) | ForEach-Object { $_.Trim() })
+    foreach ($line in @("DefaultDirName={commonpf64}\$directory", 'UsePreviousAppDir=no', 'DisableDirPage=yes')) {
+        Assert-Equal 1 @($all | Where-Object { $_ -ceq $line }).Count "$line ($why)"
+    }
+    $named = @($all | ForEach-Object { [regex]::Match($_, "^HostFile = '([^']+)';") } | Where-Object { $_.Success })
+    Assert-Equal 1 $named.Count "one HostFile constant ($why)"
+    Assert-Equal $hostFile $named[0].Groups[1].Value "HostFile ($why)"
+    Assert-Equal 1 @($all | Where-Object { $_ -clike 'Source: "{#StageDir}\`*"; DestDir: "{app}"; *' }).Count "the host's destination {app} ($why)"
+    $expected = @(
+        'Source: "{#StageDir}\<f>\garim-camera-x86.dll"; DestDir: "{app}\<f>"; Flags: ignoreversion regserver 32bit',
+        'Source: "{#StageDir}\<f>\{#NativeFilter}"; DestDir: "{app}\<f>"; Flags: ignoreversion regserver 64bit',
+        'Source: "{#StageDir}\*"; DestDir: "{app}"; Excludes: "\<f>\*"; Flags: ignoreversion recursesubdirs createallsubdirs',
+        'Type: files; Name: "{app}\<f>\*.tmp"',
+        "1: Result := GuardedDir + '\<f>\garim-camera-x86.dll';",
+        "2: Result := GuardedDir + '\<f>\' + NativeFilter;",
+        "Result := ExpandConstant('{app}\<f>\garim-camera-x86.dll')",
+        "Result := ExpandConstant('{app}\<f>\') + NativeFilter;") | ForEach-Object { $_.Replace('<f>', $filters) }
+    $spelled = @($all | Where-Object { $_.IndexOf('\' + $filters, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+    Assert-Equal ($expected -join ' | ') ($spelled -join ' | ') "every line that spells the filters' directory ($why)"
+    $fixed = Get-IssFunction (Read-SourceLines $issPath) 'function FixedDir: String;'
+    Assert-Equal 1 @($fixed | Where-Object { $_ -ceq "Result := ExpandConstant('{commonpf64}\$directory');" }).Count `
+        "FixedDir, which the refusal of another directory compares with ($why)"
 }
 
 Test-Case 'garim_is_recognised_by_the_hosts_staged_file_name' {

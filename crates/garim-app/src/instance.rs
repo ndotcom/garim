@@ -4,7 +4,9 @@
 //! A window start takes an exclusive lock on the empty file `garim.lock`
 //! in the local configuration directory, beside the settings file, and
 //! holds it until the window has closed and `start::run` returns (a
-//! process that ends earlier releases it with the file handle). A start
+//! process that ends earlier releases it with the file handle), except
+//! while a Garim that restarts itself has released it for its successor.
+//! A start
 //! by a camera reader takes the same lock and drops it before it ends.
 //! The file carries nothing and nothing is read from it or written to it
 //! (ADR-0010's row for this lock); no path is logged, only an error kind.
@@ -58,11 +60,64 @@ pub const PAUSE: Duration = Duration::from_millis(50);
 /// Holds the one-instance lock. `start::run` holds it until the window
 /// has closed and `run` returns; it ends when this is dropped, or earlier
 /// if the process ends (the system releases it with the file handle, also
-/// on an exit that skips `Drop`).
+/// on an exit that skips `Drop`), or while [`InstanceLock::release`] has
+/// let it go.
 #[derive(Debug)]
 pub struct InstanceLock {
-    _file: File,
+    file: File,
+    /// Whether this handle holds the lock now. Kept because Windows
+    /// refuses to unlock a file that is not locked, and refuses to lock
+    /// again through the handle that holds it.
+    held: bool,
 }
+
+impl InstanceLock {
+    /// Lets the lock go while keeping the file open, so that a successor
+    /// can take it. Releasing a lock already released does nothing.
+    ///
+    /// # Errors
+    ///
+    /// The system's error when the file cannot be unlocked. After an
+    /// `Err` the lock's state is not known to this value (it goes on
+    /// counting it as held); a caller that gets `Err` must not start a
+    /// successor.
+    pub fn release(&mut self) -> std::io::Result<()> {
+        if self.held {
+            self.file.unlock()?;
+            self.held = false;
+        }
+        Ok(())
+    }
+
+    /// Tries once, without a pause, to take the lock again through the
+    /// same open file. `Ok` also when this handle already holds it.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Held`] when another handle holds it;
+    /// [`Refusal::Unavailable`] with the error's kind when the lock cannot
+    /// be tried.
+    pub fn retake(&mut self) -> Result<(), Refusal> {
+        if self.held {
+            return Ok(());
+        }
+        match next_after(self.file.try_lock(), 1, 1) {
+            Next::Locked => {
+                self.held = true;
+                Ok(())
+            }
+            Next::Refuse(refusal) => Err(refusal),
+            Next::Retry | Next::Held => Err(Refusal::Held),
+        }
+    }
+}
+
+/// The one-instance lock with two holders: `start::open_locked`, for as
+/// long as the window runs, so the lock outlives the window on every
+/// path; and the window, which releases it for a successor when Garim
+/// restarts itself and retakes it when no successor took it. The lock
+/// ends when both have dropped it.
+pub type SharedLock = std::rc::Rc<std::cell::RefCell<InstanceLock>>;
 
 /// Why no lock was given or tried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,7 +165,7 @@ pub fn acquire(
     let attempts = attempts.max(1);
     for attempt in 1..=attempts {
         match next_after(file.try_lock(), attempt, attempts) {
-            Next::Locked => return Ok(InstanceLock { _file: file }),
+            Next::Locked => return Ok(InstanceLock { file, held: true }),
             Next::Retry => pause(),
             Next::Held => break,
             Next::Refuse(refusal) => return Err(refusal),
@@ -296,6 +351,77 @@ pub(crate) mod tests {
         drop(counted(&scratch.dir(), 1).0.unwrap());
         // Read after the drop: on Windows the lock is mandatory for other handles.
         assert_eq!(std::fs::read(&file).unwrap(), b"x");
+    }
+
+    #[test]
+    fn a_released_lock_can_be_taken_by_another_handle() {
+        let scratch = Scratch::new("released-other");
+        let mut first = counted(&scratch.dir(), 1).0.unwrap();
+        first.release().unwrap();
+        let (second, pauses) = counted(&scratch.dir(), 1);
+        assert!(second.is_ok(), "{second:?}");
+        assert_eq!(pauses, 0);
+        drop(first);
+    }
+
+    /// One try, no pause: `retake` has no pause to call, so a return
+    /// with `Held` is the proof that it did not wait for the holder.
+    #[test]
+    fn retake_tries_once_and_reports_held() {
+        let scratch = Scratch::new("retake-held");
+        let mut first = counted(&scratch.dir(), 1).0.unwrap();
+        first.release().unwrap();
+        let second = counted(&scratch.dir(), 1).0.unwrap();
+        assert_eq!(first.retake(), Err(Refusal::Held));
+        drop(second);
+        drop(first);
+    }
+
+    #[test]
+    fn retake_after_release_holds_again() {
+        let scratch = Scratch::new("retake-again");
+        let mut first = counted(&scratch.dir(), 1).0.unwrap();
+        first.release().unwrap();
+        assert_eq!(first.retake(), Ok(()));
+        let (second, pauses) = counted(&scratch.dir(), 1);
+        assert_eq!(second.err(), Some(Refusal::Held));
+        assert_eq!(pauses, 0);
+        drop(first);
+    }
+
+    #[test]
+    fn retake_while_held_is_ok_and_keeps_it() {
+        let scratch = Scratch::new("retake-while-held");
+        let mut first = counted(&scratch.dir(), 1).0.unwrap();
+        assert_eq!(first.retake(), Ok(()));
+        let (second, pauses) = counted(&scratch.dir(), 1);
+        assert_eq!(second.err(), Some(Refusal::Held));
+        assert_eq!(pauses, 0);
+        drop(first);
+    }
+
+    #[test]
+    fn a_failed_retake_leaves_it_retakeable() {
+        let scratch = Scratch::new("failed-retake");
+        let mut first = counted(&scratch.dir(), 1).0.unwrap();
+        first.release().unwrap();
+        let second = counted(&scratch.dir(), 1).0.unwrap();
+        assert_eq!(first.retake(), Err(Refusal::Held));
+        drop(second);
+        assert_eq!(first.retake(), Ok(()));
+        let (third, pauses) = counted(&scratch.dir(), 1);
+        assert_eq!(third.err(), Some(Refusal::Held));
+        assert_eq!(pauses, 0);
+        drop(first);
+    }
+
+    #[test]
+    fn releasing_twice_is_not_an_error() {
+        let scratch = Scratch::new("release-twice");
+        let mut first = counted(&scratch.dir(), 1).0.unwrap();
+        first.release().unwrap();
+        first.release().unwrap();
+        assert!(counted(&scratch.dir(), 1).0.is_ok());
     }
 
     #[test]

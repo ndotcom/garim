@@ -18,9 +18,9 @@
     <key>CFBundlePackageType</key>
     <string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
     <key>CFBundleShortVersionString</key>
-    <string>${GARIM_MARKETING_VERSION}</string>
+    <string>${GARIM_EXTENSION_MARKETING_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>${GARIM_BUILD_NUMBER}</string>
+    <string>${GARIM_EXTENSION_BUILD_NUMBER}</string>
     <key>LSMinimumSystemVersion</key>
     <string>$(MACOSX_DEPLOYMENT_TARGET)</string>
     <key>NSSystemExtensionUsageDescription</key>

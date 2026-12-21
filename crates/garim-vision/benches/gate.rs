@@ -5,8 +5,10 @@
 //! synthetic frontal landmarks turned by yaw 25, pitch -10, roll 5 degrees,
 //! 50 px between the eyes, 1280x720). For the yaw the pose is fitted once
 //! outside the measurement (`pose/face_pose` has its own bench);
-//! `mask_ready` fits it itself, so its time includes one `face_pose`. Synthetic input only;
-//! no model runs.
+//! `mask_ready` fits it itself, so its time includes one `face_pose`.
+//! `light/skin_slope`: the scene light's estimate on the same face and pose
+//! over a 1280x720 frame whose grey rises from left to right (every sample
+//! read, none near black). Synthetic input only; no model runs.
 
 #![expect(
     clippy::unwrap_used,
@@ -16,9 +18,12 @@
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use garim_core::FrameSize;
+use std::time::Duration;
+
+use garim_core::test_support::fixed_generation;
+use garim_core::{CaptureTime, Frame, FrameSize, PixelFormat};
 use garim_vision::hooks::{FaceSpec, plausible_face};
-use garim_vision::{face_pose, five_point_error, mask_ready, yaw_against_ray};
+use garim_vision::{face_pose, five_point_error, mask_ready, skin_slope, yaw_against_ray};
 
 fn gate_measures(c: &mut Criterion) {
     let size = FrameSize::new(1280, 720).unwrap();
@@ -42,6 +47,26 @@ fn gate_measures(c: &mut Criterion) {
     });
     group.bench_function("mask_ready", |b| {
         b.iter(|| mask_ready(black_box(&track), black_box(&points), black_box(size)))
+    });
+    group.finish();
+    let bytes: Vec<u8> = (0..720)
+        .flat_map(|_| (0..1280).flat_map(|x| [(40 + x / 8) as u8; 3].into_iter().chain([255])))
+        .collect();
+    let time = CaptureTime::from_duration(Duration::from_millis(1));
+    let plane = (&bytes[..], 1280 * 4);
+    let frame = Frame::new(
+        PixelFormat::Bgra8,
+        size,
+        fixed_generation(1),
+        1,
+        time,
+        plane,
+    )
+    .unwrap();
+    assert!(skin_slope(&pose, &points, &frame).is_some_and(|slope| slope > 0.0));
+    let mut group = c.benchmark_group("light");
+    group.bench_function("skin_slope", |b| {
+        b.iter(|| skin_slope(black_box(&pose), black_box(&points), black_box(&frame)))
     });
     group.finish();
 }

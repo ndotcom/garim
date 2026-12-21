@@ -41,8 +41,8 @@ use std::sync::Arc;
 use garim_app::pipeline::{Detect, Settings};
 use garim_capture::{ColourRange, Plane, SourcePicture, SourcePlanes};
 use garim_core::{
-    CaptureErrorKind, CoverMargin, FaceLostSetting, Frame, FrameSize, PersonSignal, PixelRect,
-    PolicyOutput, Recovery, Stage, StageError,
+    CaptureErrorKind, CoverMargin, Covering, FaceLostSetting, Frame, FrameSize, PersonSignal,
+    PixelRect, PolicyOutput, Recovery, Stage, StageError,
 };
 use garim_vcam::fake::Sent;
 use garim_vision::Detection;
@@ -166,7 +166,7 @@ fn keeps_the_tag(sent: &Sent) -> bool {
         sent.policy,
         PolicyOutput::Neutral
             | PolicyOutput::FaceNotFound(
-                FaceLostSetting::StrongBlur | FaceLostSetting::WholeFrameCover(_)
+                FaceLostSetting::StrongBlur | FaceLostSetting::WholeFrameCover
             )
     );
     !whole_frame && sent.bytes[..3] != [sequences::MARKER; 3]
@@ -183,6 +183,7 @@ fn settings(face_lost: FaceLostSetting, margin: CoverMargin) -> Settings {
         face_lost,
         margin,
         render: render(COLOUR),
+        covering: Covering::On,
     }
 }
 
@@ -282,6 +283,7 @@ fn through_the_loop(sequence: &Sequence, lag: usize) -> (Outcome, Vec<bool>) {
         rejection,
         excuses_used: ledger.excuses_used().clone(),
         residuals: ledger.residuals().to_vec(),
+        uncounted: ledger.uncounted().to_vec(),
     };
     (outcome, corners)
 }
@@ -300,6 +302,8 @@ fn run_passing(
     outcome
 }
 
+/// For a scenario in which every face that is bare under `Covered` or
+/// `Holding` counts: no residual, and no face left bare for not counting.
 fn passes(
     scenario: &dyn Fn(FaceLostSetting, CoverMargin) -> Sequence,
     s: FaceLostSetting,
@@ -307,6 +311,7 @@ fn passes(
 ) -> Outcome {
     let outcome = run_passing(scenario, s, m);
     assert_eq!(outcome.residuals, [], "{s:?}, {m:?}");
+    assert_eq!(outcome.uncounted, [], "{s:?}, {m:?}");
     outcome
 }
 
@@ -346,6 +351,7 @@ fn sitting_still_through_the_loop() {
         assert_eq!(outcome.rejection, None);
         assert!(outcome.covered_within_the_grace(), "{s:?}, {m:?}");
         assert_eq!(outcome.residuals, [], "{s:?}, {m:?}");
+        assert_eq!(outcome.uncounted, [], "{s:?}, {m:?}");
         let mut states = outcome.outputs.iter().map(|(_, state)| *state);
         assert!(
             states.all(|state| state == PolicyOutput::Covered),
@@ -422,13 +428,31 @@ fn hand_over_face_through_the_loop() {
     });
 }
 
-/// The real tracker never confirms a phantom seen on one frame, so each is
-/// held for the grace period and then forgotten; past the grace the shared
-/// ledger requires its box to show camera pixels.
+/// The real tracker never confirms a phantom seen on one frame. The one of
+/// frame 5, before the real face is confirmed (frame 10), is exempt: held
+/// for the grace period and then forgotten. Each later one does not count
+/// (ADR-0004's second amendment of 2026-12-20): bare on its one frame and
+/// never held. Past the grace the shared ledger requires each phantom's box
+/// to show camera pixels.
 #[test]
 fn flickering_false_detection_through_the_loop() {
+    // Written out from the script: phantom 100 + corner on frame k, the
+    // corner (k / 10) mod 4, at 33 ms a frame from the run's clock start.
+    let at = |k: u64| sequences::CLOCK_START_MS + 33 * k;
+    let expected = [
+        (101, at(15)),
+        (102, at(25)),
+        (103, at(35)),
+        (100, at(45)),
+        (101, at(55)),
+        (102, at(65)),
+        (103, at(75)),
+        (100, at(85)),
+    ];
     under_each_setting_and_margin(|s, m| {
-        let outcome = passes(&scenarios::flickering_false_detection, s, m);
+        let outcome = run_passing(&scenarios::flickering_false_detection, s, m);
+        assert_eq!(outcome.residuals, [], "{s:?}, {m:?}");
+        assert_eq!(outcome.uncounted, expected, "{s:?}, {m:?}");
         assert!(only_covered_or_holding(&outcome), "{s:?}, {m:?}");
         assert!(outcome.reaches(PolicyOutput::Holding), "{s:?}, {m:?}");
     });
@@ -561,6 +585,7 @@ fn a_neighbour_over_a_lost_face_through_the_loop() {
     under_each_setting_and_margin(|s, m| {
         let past = |s, m| scenarios::a_neighbour_over_a_lost_face(s, m, Arrival::PastTheGrace);
         let outcome = run_passing(&past, s, m);
+        assert_eq!(outcome.uncounted, [], "{s:?}, {m:?}");
         let excused_from = outcome.excuses_used[&2];
         let after_excuse = outcome.outputs.iter().filter(|(at, _)| *at >= excused_from);
         assert!(!outcome.residuals.is_empty(), "{s:?}, {m:?}");

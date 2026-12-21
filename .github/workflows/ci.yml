@@ -89,7 +89,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-3-dev libayatana-appindicator3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+        run: |
+          # The image ships package sources Garim installs nothing from; a 403 from
+          # any of them fails the whole update (apt 2.7). Keep Ubuntu's own only.
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+            sudo find /etc/apt/sources.list.d -type f -not -name 'ubuntu.sources' -delete -print
+          fi
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-3-dev libayatana-appindicator3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -129,6 +135,15 @@ jobs:
           - { os: ubuntu-24.04-arm, rid: linux-arm64 }
           - { os: macos-26, rid: osx-arm64 }
           - { os: windows-latest, rid: win-x64 }
+          # windows-2022 is Windows Server 2022 (build 20348), the oldest Windows GitHub hosts as a
+          # runner: between the x64 Setup's minimum (19044) and Windows 11 (22000). It is a server
+          # edition, not Windows 10, and stands for nothing else. If this leg is red for a reason of
+          # the image, not of Garim (named from the log by the Windows lane), a pull request removes
+          # this entry and the two like it (windows-dshow, installer) and says why; it is put back
+          # when the cause is gone. A failing test of Garim's is not such a reason.
+          # Its Visual Studio is 2022, not windows-latest's; a compile failure there is Garim's,
+          # not the image's.
+          - { os: windows-2022, rid: win-x64 }
           - { os: windows-11-arm, rid: win-arm64 }
     runs-on: ${{ matrix.os }}
     # One limit for the whole job, so a hung step fails in 30 minutes
@@ -142,13 +157,30 @@ jobs:
     env:
       RUSTFLAGS: ${{ startsWith(matrix.os, 'windows') && '-D warnings -C target-feature=+crt-static' || '-D warnings' }}
     steps:
+      # Two commits: the macOS scripts' tests compare the camera extension's
+      # version with the base commit, HEAD^1 (the base's tip on a pull
+      # request, the queue's base in the merge queue, the previous main on a
+      # squash push).
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-3-dev libayatana-appindicator3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+        run: |
+          # The image ships package sources Garim installs nothing from; a 403 from
+          # any of them fails the whole update (apt 2.7). Keep Ubuntu's own only.
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+            sudo find /etc/apt/sources.list.d -type f -not -name 'ubuntu.sources' -delete -print
+          fi
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-3-dev libayatana-appindicator3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      # The default key holds the job id, the OS type and the architecture and
+      # no matrix value, so the two x64 Windows legs would share one cache; an
+      # empty key leaves the default as it is.
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os == 'windows-2022' && 'windows-2022' || '' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -171,7 +203,7 @@ jobs:
           echo "GARIM_ONNXRUNTIME_TEST_LIBRARY=$lib" >> "$GITHUB_ENV"
           GARIM_ORT_NUPKG="$RUNNER_TEMP/onnxruntime/microsoft.ml.onnxruntime.1.31.0.nupkg" python scripts/test_fetch_onnxruntime.py
       # The capture backend's tests call Media Foundation (ADR-0016).
-      # windows-latest is Windows Server, where it is an optional feature
+      # windows-latest and windows-2022 are Windows Server, where it is an optional feature
       # its image does not install; OpenNOW's
       # ensure-windows-media-foundation.ps1 and google/flutter-mediapipe's
       # windows-camera.yaml install it the same way. windows-11-arm is a
@@ -182,7 +214,7 @@ jobs:
       # compatibility layer. Either way, the step's behaviour on the runner
       # is proven only by CI's first run.
       - name: install Media Foundation
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-latest' || matrix.os == 'windows-2022'
         shell: powershell
         run: |
           $start = Get-Date
@@ -215,7 +247,12 @@ jobs:
         if: runner.os == 'macOS'
         continue-on-error: true
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      # On macOS garim-vision's CoreML tests must build a CoreML session
+      # (the fetched osx-arm64 library has the provider): with the switch at
+      # 1 a session that does not build fails them instead of skipping.
       - id: nextest
+        env:
+          GARIM_REQUIRE_COREML: ${{ runner.os == 'macOS' && '1' || '0' }}
         run: cargo nextest run --locked --workspace --all-features --profile ci
       # The host links the C runtime statically (.cargo/config.toml), so the
       # installer ships no Visual C++ redistributable: the host the nextest
@@ -699,21 +736,39 @@ jobs:
 
           # The host itself, linked with the static C runtime beside ONNX
           # Runtime's dynamic one: its self-check loads the library and builds
-          # the detector and the landmarker in a child pwsh without the two
-          # switches, so only main's own set_var can have set them (the loader
-          # refuses otherwise, garim_vision::runtime).
+          # the detector, the landmarker and the background model in a child
+          # pwsh without the two switches, so only main's own set_var can
+          # have set them (the loader refuses otherwise, garim_vision::runtime).
           $hostExe = 'target\debug\garim-app.exe'
           if (-not (Test-Path $hostExe)) { throw "no ${hostExe}: the nextest step was expected to build it" }
+          # A background model that does not exist must fail the self-check:
+          # this proves that --segmenter-model reaches the factory (the file
+          # is missing, so nothing is built); the measured run below is what
+          # proves the host builds the model. Outside Measure-Trace, so it
+          # adds nothing to the trace's counts.
+          $missingOutput = @(pwsh -NoProfile -NonInteractive -Command {
+              Remove-Item Env:ORT_DISABLE_TELEMETRY, Env:ORT_RUNNING_UNIT_TESTS -ErrorAction SilentlyContinue
+              & $args[0] --self-check --onnxruntime $args[1] --model models\yunet\face_detection_yunet_2023mar.onnx --segmenter-model models\selfie_segmenter_landscape\missing.onnx 2>&1 | ForEach-Object { "$_" }
+              exit $LASTEXITCODE
+            } -args $hostExe, $lib)
+          $missingExit = $LASTEXITCODE
+          # The runner ends a pwsh step with the last native exit code; this
+          # run is meant to exit 1, so the code is cleared here.
+          $global:LASTEXITCODE = 0
+          $missingOutput | ForEach-Object { Write-Host "  | $_" }
+          if ($missingExit -ne 1 -or -not ($missingOutput -join "`n").Contains('self-check failed: no background model')) {
+            throw "a missing background model did not fail the host's self-check: exit $missingExit"
+          }
           $hostRun = Measure-Trace 'host' {
             pwsh -NoProfile -NonInteractive -Command {
               Remove-Item Env:ORT_DISABLE_TELEMETRY, Env:ORT_RUNNING_UNIT_TESTS -ErrorAction SilentlyContinue
-              & $args[0] --self-check --onnxruntime $args[1] --model models\yunet\face_detection_yunet_2023mar.onnx --landmark-model models\face_landmarks_detector\face_landmarks_detector.onnx 2>&1 | ForEach-Object { "$_" }
+              & $args[0] --self-check --onnxruntime $args[1] --model models\yunet\face_detection_yunet_2023mar.onnx --landmark-model models\face_landmarks_detector\face_landmarks_detector.onnx --segmenter-model models\selfie_segmenter_landscape\selfie_segmenter_landscape.onnx 2>&1 | ForEach-Object { "$_" }
               exit $LASTEXITCODE
             } -args $hostExe, $lib
           }
           $hostLog = $hostRun.Output -join "`n"
-          if ($hostRun.Exit -ne 0 -or -not $hostLog.Contains('self-check: runtime loaded and detector ready') -or -not $hostLog.Contains('self-check: landmarker ready')) {
-            throw "the host's self-check failed or did not build the detector and the landmarker: exit $($hostRun.Exit)"
+          if ($hostRun.Exit -ne 0 -or -not $hostLog.Contains('self-check: runtime loaded and detector ready') -or -not $hostLog.Contains('self-check: landmarker ready') -or -not $hostLog.Contains('self-check: background model ready')) {
+            throw "the host's self-check failed or did not build the detector, the landmarker and the background model: exit $($hostRun.Exit)"
           }
           if ($hostRun.Counts['telemetry'] -gt 0) { throw "ONNX Runtime emitted telemetry events in the host, with only main's switches" }
           if ($hostRun.Counts['logging'] -lt 1) { throw "the logging control captured no event in the host's run, so the trace proves nothing" }
@@ -769,6 +824,10 @@ jobs:
       - name: the macOS scripts' tests
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         timeout-minutes: 20
+        # The base the extension's version is compared with: the commit
+        # before this one, which the checkout above fetched.
+        env:
+          GARIM_EXTENSION_BASE: HEAD^1
         run: platform/macos/scripts/tests/run-all.sh
       # Cargo builds a package's binaries for its integration tests
       # (garim-app's tests run CARGO_BIN_EXE_garim-app), so the nextest step
@@ -813,14 +872,25 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.host-build.outcome == 'success' }}
         run: >-
           platform/macos/scripts/check-bundle.sh platform/macos/build/HostBundle/Garim.app
-          --manifest models/MANIFEST.toml --workspace-manifest Cargo.toml --i18n i18n
+          --manifest models/MANIFEST.toml --workspace-manifest Cargo.toml
+          --extension-version platform/macos/CameraExtension/VERSION --i18n i18n
       # Loads ONNX Runtime and the models from the bundle's own places and
-      # builds the detector and the landmarker; no camera, no window, no
-      # lock. The telemetry switches are in the workflow's env (and main sets
-      # them itself).
+      # builds the detector, the landmarker and the two background models
+      # (the multiclass one on the CPU, as a shape check); no
+      # camera, no window, no lock. The telemetry switches are in the
+      # workflow's env (and main sets them itself). The self-check logs to
+      # stderr, hence 2>&1 before tee.
       - name: host self-check from the bundle
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.host-build.outcome == 'success' }}
-        run: platform/macos/build/HostBundle/Garim.app/Contents/MacOS/Garim --self-check
+        run: |
+          set -euo pipefail
+          platform/macos/build/HostBundle/Garim.app/Contents/MacOS/Garim --self-check 2>&1 | tee "$RUNNER_TEMP/self-check.log"
+          for line in 'self-check: runtime loaded and detector ready' 'self-check: landmarker ready' 'self-check: background model ready' 'self-check: multiclass background model ready'; do
+            if ! grep -qF "$line" "$RUNNER_TEMP/self-check.log"; then
+              echo "::error::the bundle's self-check did not print '$line'"
+              exit 1
+            fi
+          done
       # The Mac spike script's real-camera gate, with stubs only (no camera).
       - name: spike S3 camera gate
         if: ${{ !cancelled() && runner.os == 'macOS' }}
@@ -909,6 +979,7 @@ jobs:
       - run: bash .claude/skills/license-check/scripts/test-check-model-licenses.sh
       - run: bash scripts/test_package_asset_licences.sh
       - run: bash scripts/test_update_manifest.sh
+      - run: bash scripts/test_check_draft.sh
       - run: bash .claude/skills/license-check/scripts/check-model-licenses.sh models
       # Here rather than in `changes`, so the heavy jobs do not wait for it.
       - run: bash scripts/test_ci_changes.sh
@@ -942,7 +1013,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, windows-11-arm]
+        # windows-2022: see the comment on that entry in the test job's matrix.
+        os: [windows-latest, windows-2022, windows-11-arm]
     runs-on: ${{ matrix.os }}
     # A bound on the whole job, above what its steps take together in a run
     # (each step also has its own limit); not the sum of those limits.
@@ -1018,13 +1090,18 @@ jobs:
       # ADR-0009: that Arm64X does not load on Intel and AMD is expected, not
       # documented; this records what happens and does not fail the job.
       - name: load_dll Arm64X on x64 (recorded only)
-        if: matrix.os == 'windows-latest' && steps.toolchain.outputs.arm64x == 'true'
+        if: matrix.os != 'windows-11-arm' && steps.toolchain.outputs.arm64x == 'true'
         continue-on-error: true
         run: build/x64/Release/load_dll.exe build/arm64ec/Release/garim-camera-arm64x.dll
       - name: dumpbin checks
         run: scripts/check_binaries.ps1
       - uses: dtolnay/rust-toolchain@stable
+      # The default key holds the job id, the OS type and the architecture and
+      # no matrix value, so the two x64 Windows legs would share one cache; an
+      # empty key leaves the default as it is.
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os == 'windows-2022' && 'windows-2022' || '' }}
       - name: build the test host
         working-directory: ${{ github.workspace }}
         timeout-minutes: 20
@@ -1156,6 +1233,8 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, arch: x64, rid: win-x64 }
+          # windows-2022: see the comment on that entry in the test job's matrix.
+          - { os: windows-2022, arch: x64, rid: win-x64 }
           - { os: windows-11-arm, arch: arm64, rid: win-arm64 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -1187,7 +1266,12 @@ jobs:
           if ('${{ steps.toolchain.outputs.arm64x }}' -eq 'true') { $arch += 'arm64x' }
           scripts/build.ps1 -Arch ($arch -join ',')
       - uses: dtolnay/rust-toolchain@stable
+      # The default key holds the job id, the OS type and the architecture and
+      # no matrix value, so the two x64 Windows legs would share one cache; an
+      # empty key leaves the default as it is.
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os == 'windows-2022' && 'windows-2022' || '' }}
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
@@ -1224,8 +1308,11 @@ jobs:
         if: matrix.os != 'windows-11-arm' || steps.toolchain.outputs.arm64x == 'true'
         timeout-minutes: 30
         run: scripts/tests/installer.tests.ps1 -Arch ${{ matrix.arch }} -SourceUrl "${{ github.server_url }}/${{ github.repository }}"
+      # One uploader per artifact name: the x64 Setup for the hands-on rows is
+      # the one built on windows-latest; the windows-2022 leg tests a Setup
+      # built there, not the released one.
       - name: the installer, for the hands-on rows
-        if: success() && github.event.pull_request.head.repo.fork != true && (matrix.os != 'windows-11-arm' || steps.toolchain.outputs.arm64x == 'true')
+        if: success() && github.event.pull_request.head.repo.fork != true && (matrix.os != 'windows-11-arm' || steps.toolchain.outputs.arm64x == 'true') && matrix.os != 'windows-2022'
         uses: actions/upload-artifact@v7
         with:
           name: garim-setup-${{ matrix.arch }}-unsigned-ci

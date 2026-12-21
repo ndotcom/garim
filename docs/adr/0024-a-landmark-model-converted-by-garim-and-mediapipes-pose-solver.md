@@ -148,7 +148,11 @@ Chosen option: 1.
 2. `privacy-invariants.md`: the state above as a second named exception to
    "landmarks live only in per-frame buffers"; and one sentence: a check on
    ONE face that fails and leaves that face covered by other means is not an
-   `Err` on the hot path in the sense of the Neutral paragraph. (A failed
+   `Err` on the hot path in the sense of the Neutral paragraph. [2026-12-21:
+   under the health-mask style after the hold's first mask such a face is
+   left as the frame is, not covered by other means; it is still not an
+   `Err` (ADR-0004's amendment of 2026-12-21). (Entered by the coordinator;
+   wording to be reviewed by the maintainer.)] (A failed
    model run is, and sends the neutral frame.)
 3. ADR-0019: the second model's place beside YuNet's and its hash check
    before use; the packaging scripts carry the file from the slice that
@@ -162,7 +166,10 @@ Chosen option: 1.
   remake the file (not to build Garim); a second kind of state across frames.
 - The presence value is not a face test (46 % of confidently detected
   tracks had a median presence below 0.5 in measurement): it may gate
-  whether a mask is drawn, never whether a face is covered.
+  whether a mask is drawn, never whether a face is covered. [2026-12-21:
+  after the hold's first mask a face without a mask is not covered, so the
+  presence value then gates that too (ADR-0004's amendment of 2026-12-21).
+  (Entered by the coordinator; wording to be reviewed by the maintainer.)]
 - License consequence: Apache-2.0 for the model and the ported code; rows in
   `THIRD_PARTY.md`; no NOTICE (upstream ships none); the model card's silence
   on training data is recorded as ADR-0006 recorded YuNet's.

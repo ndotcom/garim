@@ -32,7 +32,7 @@ use garim_app::keeper::{Keeper, LoopSource, LoopView, PASS_LEASE, Phase, Started
 use garim_app::pipeline::{Limits, Settings};
 use garim_app::view_model::{Picture, Row, Tone};
 use garim_app::window::pass::{PassOutput, Preview};
-use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput, StageError, WholeFrameFill};
+use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput, StageError};
 use garim_vcam::{ReaderCount, SessionState};
 use support::*;
 
@@ -73,7 +73,7 @@ struct Window {
     /// Frames the current loop's camera sent so far.
     sent: u64,
     now: (Instant, SystemTime),
-    keeper: Option<Keeper>,
+    keeper: Option<Arc<Keeper>>,
 }
 
 fn window_of(
@@ -106,7 +106,7 @@ fn window_on(
             Instant::now() + Duration::from_secs(3600),
             SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000),
         ),
-        keeper: Some(keeper),
+        keeper: Some(Arc::new(keeper)),
     }
 }
 
@@ -123,6 +123,21 @@ fn window(detect: Script<Step>, face_lost: FaceLostSetting) -> Window {
 impl Window {
     fn keeper(&self) -> &Keeper {
         self.keeper.as_ref().unwrap()
+    }
+
+    /// Runs `call` with the keeper on another thread and returns its
+    /// answer, failing when it takes longer than [`GUARD`]: a call that
+    /// waits for a held stage fails here, with a message, instead of
+    /// blocking the test thread until the runner ends it.
+    fn answers<T: Send + 'static>(&self, call: impl FnOnce(&Keeper) -> T + Send + 'static) -> T {
+        let keeper = Arc::clone(self.keeper.as_ref().unwrap());
+        let (answer, answered) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = answer.send(call(&keeper));
+        });
+        answered
+            .recv_timeout(GUARD)
+            .expect("the window's call waited behind the loop")
     }
 
     fn wait(&self, until: impl FnMut(&LoopView) -> bool) -> LoopView {
@@ -267,7 +282,7 @@ fn nothing() -> Script<Step> {
 
 #[test]
 fn preview_follows_cover_policy_when_model_returns_nothing() {
-    let solid = FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid);
+    let solid = FaceLostSetting::WholeFrameCover;
     for (face_lost, row) in [
         (FaceLostSetting::StrongBlur, Row::FaceNotFoundBlurred),
         (solid, Row::FaceNotFoundSolid),
@@ -443,7 +458,7 @@ fn a_stopped_loop_clears_the_picture_and_stops_wanting() {
     // Frame 2 holds the output, so the stop stays in `Stopping`.
     window.feed().deliver(2, 100);
     window.feed().cover.wait_held(1);
-    window.keeper().not_shown();
+    window.answers(Keeper::not_shown);
     window.wait(|view| view.phase == Phase::Stopping);
     let shown = window.pass();
     assert_eq!(shown.texture, None);
@@ -669,7 +684,9 @@ fn not_connected() -> (Window, Shown) {
             Setup {
                 camera: Box::new(move |camera| {
                     if let Some(wait) = wait {
-                        wait.recv_timeout(GUARD).unwrap();
+                        // Unbounded: the test's send ends it, and so does
+                        // the sender's drop when the test leaves another way.
+                        let _ = wait.recv();
                     }
                     camera.fail_next_start(OUTPUT_RETRY);
                 }),

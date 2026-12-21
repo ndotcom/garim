@@ -28,15 +28,13 @@ pub enum CoverMargin {
     VeryGenerous,
 }
 
-/// What the user chose to cover a face with (가리는 방식): 마스크, 얼굴 전체,
-/// 모자이크, 이모지. There is deliberately no default and no parameter here;
+/// What the user chose to cover a face with (가리는 방식): 마스크, 모자이크,
+/// 이모지. There is deliberately no default and no parameter here;
 /// tracks A3 and A4 decide both.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CoverStyle {
     /// A shaded mask over the face (마스크).
     Mask,
-    /// The whole face area drawn over (얼굴 전체).
-    WholeFace,
     /// A coarse mosaic over the face (모자이크).
     Mosaic,
     /// An emoji over the face (이모지).
@@ -90,9 +88,11 @@ pub struct StandRequest {
 ///
 /// The rectangle is the final area: already grown by [`CoverMargin`], and
 /// while `Holding` also the held, enlarged box. It is not smoothed; a cover
-/// may smooth what it draws, but its opaque fill contains this rectangle on
-/// every frame (ADR-0015). Smoothing state is keyed by [`CoverRegion::track`];
-/// a region without a track carries no smoothing state.
+/// may smooth what it draws, but what a cover draws in it is the style's: a
+/// fill or blocks that contain it, a blur over it, or, under the emoji
+/// style, the emoji alone (ADR-0015, amended 2026-12-11). Smoothing state
+/// is keyed by [`CoverRegion::track`]; a region without a track carries no
+/// smoothing state.
 #[derive(Clone, Copy)]
 pub struct CoverRegion {
     rect: PixelRect,
@@ -212,6 +212,21 @@ pub struct CoverPlan {
     /// plan (privacy-invariants, "No recognition, no templates"). Never
     /// printed, compared or kept past `begin`.
     mask_poses: [Option<FacePose>; 2],
+    /// The scene light's value for this plan's masks, set beside a mask
+    /// pose; 0 otherwise. Never printed; cleared with the poses.
+    mask_light: f32,
+    /// `false` for a `Covered` or `Holding` plan made while the policy holds
+    /// a record that does not count (ADR-0004's second amendment of
+    /// 2026-12-20), detected or within its grace: such a frame is never kept
+    /// for "the last covered frame held still". `true` from `begin` on;
+    /// other plans are never kept for the freeze and are not marked.
+    may_freeze: bool,
+    /// The mask hold made this `Covered` or `Holding` plan with the landmark
+    /// model's answers after the hold's first mask (ADR-0004's amendment of
+    /// 2026-12-21); read through
+    /// [`crate::CoverInput::masks_from_model`]. `false` from `begin` on and
+    /// after `clear_mask_poses`.
+    masks_from_model: bool,
 }
 
 impl CoverPlan {
@@ -230,12 +245,16 @@ impl CoverPlan {
             stamp: None,
             stand: None,
             mask_poses: [None; 2],
+            mask_light: 0.0,
+            may_freeze: true,
+            masks_from_model: false,
         }
     }
 
     /// Starts the plan for the frame `stamp` came from, under `policy`.
-    /// Clears the regions, keeping their capacity, the stand request and the
-    /// mask poses.
+    /// Clears the regions, keeping their capacity, the stand request, the
+    /// mask poses, the mask light and the mark of the landmark model's
+    /// answers, and lets the plan freeze again.
     ///
     /// Regions are in the stamped frame's pixel space, so a plan computed on
     /// a downscaled inference picture is stamped from, and expressed in, the
@@ -246,6 +265,36 @@ impl CoverPlan {
         self.policy = policy;
         self.stand = None;
         self.mask_poses = [None; 2];
+        self.mask_light = 0.0;
+        self.may_freeze = true;
+        self.masks_from_model = false;
+    }
+
+    /// Marks the plan as made by the mask hold with the landmark model's
+    /// answers. Only the hold marks, and only a `Covered` or `Holding` plan;
+    /// until the next `begin` or `clear_mask_poses`.
+    pub(crate) fn set_masks_from_model(&mut self) {
+        self.masks_from_model = true;
+    }
+
+    /// Whether the mask hold made this plan with the landmark model's
+    /// answers, whatever frame the caller is drawing; the check that it is
+    /// this plan's frame is [`crate::CoverInput::masks_from_model`]'s.
+    pub(crate) fn masks_from_model(&self) -> bool {
+        self.masks_from_model
+    }
+
+    /// Marks the plan as one that is never kept for "the last covered frame
+    /// held still": the policy holds a record that does not count. Until the
+    /// next `begin`.
+    pub(crate) fn set_not_for_freeze(&mut self) {
+        self.may_freeze = false;
+    }
+
+    /// Whether a frame drawn from this plan may be kept for the freeze;
+    /// read through [`crate::CoverInput::may_freeze`].
+    pub(crate) fn may_freeze(&self) -> bool {
+        self.may_freeze
     }
 
     /// Stores `pose` as `slot`'s mask pose. Only the policy stores one, and
@@ -272,13 +321,30 @@ impl CoverPlan {
         }
     }
 
-    /// Forgets the plan's mask poses and nothing else: the policy, regions,
-    /// stamp and stand request stay. The output loop calls it before a plan
+    /// Stores the scene light's value for this plan's masks. The policy
+    /// stores it beside a mask pose it has just stored; test support may
+    /// set it alone.
+    pub(crate) fn set_mask_light(&mut self, x: f32) {
+        self.mask_light = x;
+    }
+
+    /// The mask light, whatever frame the caller is drawing; the check that
+    /// it is this plan's frame is [`crate::CoverInput::mask_light`]'s.
+    pub(crate) fn mask_light(&self) -> f32 {
+        self.mask_light
+    }
+
+    /// Forgets the plan's mask poses, its mask light (back to 0) and its
+    /// mark of the landmark model's answers, and nothing else: the policy,
+    /// regions, stamp and stand request stay. The output loop calls it before a plan
     /// whose frame was drawn is shelved, and on a plan returned unused, so
     /// that a pose lives only in a plan whose frame is still to be drawn
-    /// (ADR-0025, section 2). Never fails, allocates nothing.
+    /// (ADR-0025, section 2); such a plan is not drawn, so clearing the
+    /// mark is the safe side. Never fails, allocates nothing.
     pub fn clear_mask_poses(&mut self) {
         self.mask_poses = [None; 2];
+        self.mask_light = 0.0;
+        self.masks_from_model = false;
     }
 
     /// Asks for the standing picture on this plan. Only the policy asks, and
@@ -300,13 +366,17 @@ impl CoverPlan {
     }
 
     /// Adds `region`, clipped to the stamped frame. Returns `false`, storing
-    /// nothing, when the plan was never begun or no part of the region lies
-    /// inside the frame. Never drops a region for lack of room: past the
-    /// capacity it grows, which allocates.
+    /// nothing, when the plan was never begun, is a `NotCovering` plan
+    /// (which never carries a region), or no part of the region lies inside
+    /// the frame. Never drops a region for lack of room: past the capacity
+    /// it grows, which allocates.
     pub(crate) fn push(&mut self, region: CoverRegion) -> bool {
         let Some(stamp) = self.stamp else {
             return false;
         };
+        if self.policy == PolicyOutput::NotCovering {
+            return false;
+        }
         let Some(rect) = region.rect.clamped_to(stamp.size()) else {
             return false;
         };
@@ -353,6 +423,8 @@ impl fmt::Debug for CoverPlan {
             .field("regions", &self.regions.len())
             .field("stamp", &self.stamp)
             .field("stand", &self.stand)
+            .field("may_freeze", &self.may_freeze)
+            .field("masks_from_model", &self.masks_from_model)
             .finish()
     }
 }
@@ -527,11 +599,61 @@ mod tests {
     }
 
     #[test]
+    fn begin_and_clear_mask_poses_return_the_light_to_zero() {
+        let mut plan = masked_plan();
+        plan.set_mask_light(0.125);
+        plan.clear_mask_poses();
+        assert_eq!(plan.mask_light(), 0.0);
+        plan.set_mask_light(0.125);
+        plan.begin(stamp(), PolicyOutput::Covered);
+        assert_eq!(plan.mask_light(), 0.0);
+    }
+
+    /// `clear_mask_poses` is called only for a plan that will not be
+    /// drawn; it also clears the mark, the safe side.
+    #[test]
+    fn clear_mask_poses_and_begin_clear_masks_from_model() {
+        let mut plan = masked_plan();
+        plan.set_masks_from_model();
+        assert!(plan.masks_from_model());
+        plan.clear_mask_poses();
+        assert!(!plan.masks_from_model(), "clear_mask_poses kept the mark");
+        plan.set_masks_from_model();
+        plan.begin(stamp(), PolicyOutput::Covered);
+        assert!(!plan.masks_from_model(), "begin kept the mark");
+        assert!(!CoverPlan::with_capacity(4).masks_from_model());
+    }
+
+    #[test]
+    fn cover_plan_debug_prints_no_light() {
+        let mut plan = masked_plan();
+        plan.set_mask_light(0.234_567);
+        let printed = format!("{plan:?} {plan:#?}");
+        assert!(!printed.contains("0.234567"), "{printed}");
+        assert!(!printed.contains("light"), "{printed}");
+    }
+
+    #[test]
     fn cover_plan_debug_prints_no_pose() {
         let printed = format!("{:?} {:#?}", masked_plan(), masked_plan());
         for number in ["12.5", "37.25", "61.75", "1.875", "0.6", "0.8", "FacePose"] {
             assert!(!printed.contains(number), "{number} in {printed}");
         }
+    }
+
+    #[test]
+    fn a_region_pushed_into_a_not_covering_plan_is_refused() {
+        let mut plan = CoverPlan::new();
+        plan.begin(stamp(), PolicyOutput::NotCovering);
+        assert!(!plan.push(region(rect(0, 0, 2, 2))));
+        assert!(plan.regions().is_empty());
+        plan.request_stand(StandRequest {
+            not_before: CaptureTime::from_duration(Duration::ZERO),
+        });
+        assert_eq!(plan.stand(), None);
+        // The same buffer begun again under another output takes regions.
+        plan.begin(stamp(), PolicyOutput::NoPerson);
+        assert!(plan.push(region(rect(0, 0, 2, 2))));
     }
 
     #[test]

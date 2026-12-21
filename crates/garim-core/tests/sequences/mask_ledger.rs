@@ -30,7 +30,13 @@
 //!   `shown_since`.
 //!
 //! It is lenient where the policy may be stricter: one identity can be two
-//! records in the policy (an id switch), and the ledger counts it once.
+//! records in the policy (an id switch), and the ledger counts it once. A
+//! new track of a face shown masked under another track is such a second
+//! record: it takes confirmation from the held record at once (ADR-0004's
+//! second amendment of 2026-12-20) and may be masked in the other slot
+//! while the held record keeps its own; the ledger does not count that mask
+//! as the face's, so the face stays lapsing until the new track is shown
+//! masked on a live plan.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -69,6 +75,8 @@ pub struct PlanSeen {
 struct Shown {
     since: u64,
     slot: Slot,
+    /// The track it was masked on.
+    track: Option<TrackId>,
 }
 
 /// The judge for one run of a sequence.
@@ -138,7 +146,12 @@ impl MaskLedger {
         if plan.stand.is_some() && !covering {
             return Err(format!("a stand request on a {:?} plan", plan.policy));
         }
-        if plan.policy == PolicyOutput::Neutral {
+        // Covering off shows no face masked, so nothing shown before it may
+        // stand after it, as after a Neutral plan.
+        if matches!(
+            plan.policy,
+            PolicyOutput::Neutral | PolicyOutput::NotCovering
+        ) {
             self.forget();
             return Ok(());
         }
@@ -173,12 +186,13 @@ impl MaskLedger {
         }
     }
 
-    /// The regions' draws; returns the faces masked, with their slots.
+    /// The regions' draws; returns the faces masked, with their slots and
+    /// tracks.
     fn check_regions(
         &mut self,
         step: &FrameStep,
         plan: &PlanSeen,
-    ) -> Result<BTreeMap<u32, Slot>, String> {
+    ) -> Result<BTreeMap<u32, (Slot, Option<TrackId>)>, String> {
         let mut masked = BTreeMap::new();
         for region in &plan.regions {
             match region.draw {
@@ -194,8 +208,11 @@ impl MaskLedger {
                     }
                 }
                 RegionDraw::Mask(slot) => {
-                    let who = self.check_mask(step, region, slot)?;
-                    if masked.values().any(|s| *s == slot) || masked.insert(who, slot).is_some() {
+                    let Some(who) = self.check_mask(step, region, slot)? else {
+                        continue;
+                    };
+                    let taken = masked.values().any(|(s, _)| *s == slot);
+                    if taken || masked.insert(who, (slot, region.track)).is_some() {
                         return Err(format!("two masks on slot {slot:?} or on face {who}"));
                     }
                 }
@@ -204,13 +221,15 @@ impl MaskLedger {
         Ok(masked)
     }
 
-    /// One `Mask` region: whose face it is, after the checks on it.
+    /// One `Mask` region: whose face it is, after the checks on it; `None`
+    /// for a second record of a face shown masked on another track (see the
+    /// module's doc).
     fn check_mask(
         &mut self,
         step: &FrameStep,
         region: &RegionSeen,
         slot: Slot,
-    ) -> Result<u32, String> {
+    ) -> Result<Option<u32>, String> {
         let Some(face) = face_of(step, region.track) else {
             return Err(format!(
                 "a mask on {:?}, which is no detected face",
@@ -231,15 +250,18 @@ impl MaskLedger {
                 "a mask on face {who}, blurred since its last mask, without ready to start"
             ));
         }
-        if let Some(shown) = self.shown.get(&who)
-            && shown.slot != slot
-        {
-            return Err(format!(
-                "face {who} shown masked in slot {:?} is masked in {slot:?}",
-                shown.slot
-            ));
+        if let Some(shown) = self.shown.get(&who) {
+            if shown.track != region.track {
+                return Ok(None);
+            }
+            if shown.slot != slot {
+                return Err(format!(
+                    "face {who} shown masked in slot {:?} is masked in {slot:?}",
+                    shown.slot
+                ));
+            }
         }
-        Ok(who)
+        Ok(Some(who))
     }
 
     /// A plan that asks to stand.
@@ -247,7 +269,7 @@ impl MaskLedger {
         &mut self,
         now: u64,
         request: StandRequest,
-        masked: &BTreeMap<u32, Slot>,
+        masked: &BTreeMap<u32, (Slot, Option<TrackId>)>,
     ) -> Result<(), String> {
         let Some(last_live) = self.last_live else {
             return Err("a stand request before any live plan since a Neutral plan".to_owned());
@@ -286,14 +308,15 @@ impl MaskLedger {
     }
 
     /// A live plan: the faces masked in it are shown masked.
-    fn live(&mut self, now: u64, masked: &BTreeMap<u32, Slot>) {
+    fn live(&mut self, now: u64, masked: &BTreeMap<u32, (Slot, Option<TrackId>)>) {
         self.last_live = Some(now);
         self.standing = false;
         self.shown.retain(|who, _| masked.contains_key(who));
-        for (who, slot) in masked {
+        for (who, (slot, track)) in masked {
             let shown = Shown {
                 since: now,
                 slot: *slot,
+                track: *track,
             };
             self.shown.entry(*who).or_insert(shown);
         }

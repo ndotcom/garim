@@ -11,12 +11,13 @@
 //! here, never a path or an error's text.
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use garim_core::{Frame, MESH_POINTS, MeshPoint, Recovery, Stage, StageError};
 use garim_vision::{LandmarkCrop, Landmarker, LandmarkerLoadError};
 
 use super::Landmarks;
-use super::yunet::{loaded_runtime, verified_model};
+use super::yunet::{loaded_runtime, timed, verified_model};
 
 /// Where [`landmark_factory`] loads the runtime and the model from, and the
 /// digest the model must have.
@@ -48,12 +49,23 @@ pub fn landmark_factory(
     source: LandmarkSource,
 ) -> impl FnMut() -> Result<Landmarker, StageError> + Send + 'static {
     move || {
-        let runtime = loaded_runtime(&source.runtime_library, POSE_FATAL)?;
-        let model = verified_model(&source.model, &source.model_sha256, "landmarks", POSE_FATAL)?;
-        Landmarker::new(runtime, &model).map_err(|error| {
-            let (kind, failed) = landmarker_failed(&error);
-            tracing::error!(kind, "the face landmarker could not be built");
-            failed
+        let origin = Instant::now();
+        timed(
+            || origin.elapsed(),
+            || {
+                let runtime = loaded_runtime(&source.runtime_library, POSE_FATAL)?;
+                let model =
+                    verified_model(&source.model, &source.model_sha256, "landmarks", POSE_FATAL)?;
+                Landmarker::new(runtime, &model).map_err(|error| {
+                    let (kind, failed) = landmarker_failed(&error);
+                    tracing::error!(kind, "the face landmarker could not be built");
+                    failed
+                })
+            },
+        )
+        .map(|(built, build_ms)| {
+            tracing::info!(build_ms, "the face landmarker was built");
+            built
         })
     }
 }
@@ -129,5 +141,39 @@ mod tests {
         let (kind, failed) = landmarker_failed(&LandmarkerLoadError::UnexpectedModel);
         assert_eq!((kind, failed), ("unexpected-model", expected));
         assert!(!kind.contains(['/', '\\']), "{kind}");
+    }
+
+    /// The product's factory builds through `timed`: inside
+    /// `landmark_factory`'s body a line starts with `timed(`, before the
+    /// lines that load the runtime, read the model and build. Read by lines
+    /// from text with either line ending, so a CRLF checkout reads alike.
+    #[test]
+    fn the_landmark_factory_builds_through_timed() {
+        let source = include_str!("landmarks.rs").replace("\r\n", "\n");
+        for ending in ["\n", "\r\n"] {
+            let text = source.replace('\n', ending);
+            let lines: Vec<&str> = text
+                .lines()
+                .map(|line| line.trim_end_matches('\r'))
+                .collect();
+            let start = lines
+                .iter()
+                .position(|line| line.starts_with("pub fn landmark_factory("))
+                .expect("the factory");
+            let length = lines[start..]
+                .iter()
+                .position(|line| *line == "}")
+                .expect("the factory's end");
+            let body = &lines[start..start + length];
+            let at = |part: &str| {
+                body.iter()
+                    .position(|line| line.trim_start().starts_with(part))
+            };
+            let timed = at("timed(").expect("no build through `timed(`");
+            for part in ["let runtime = ", "let model", "Landmarker::new("] {
+                let found = at(part).unwrap_or_else(|| panic!("{part} {ending:?}"));
+                assert!(timed < found, "{part} before `timed(` {ending:?}");
+            }
+        }
     }
 }

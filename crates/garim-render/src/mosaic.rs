@@ -92,8 +92,9 @@ impl Iterator for Blocks {
     }
 }
 
-/// Draws the mosaic of `span` with blocks of `side`, reading only the camera
-/// pixels inside `span` and writing only inside it.
+/// Draws the mosaic of `span` with blocks of `side`, reading only the pixels
+/// of `frame` (the camera picture, or its composite under the background
+/// effect) inside `span` and writing only inside it.
 pub(crate) fn draw(
     frame: &Frame<'_>,
     out: &mut FrameMut<'_>,

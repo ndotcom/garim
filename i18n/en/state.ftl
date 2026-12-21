@@ -40,6 +40,10 @@ state-badge-check-camera = Check camera
 state-badge-no-camera = No camera
 # draft (camera picker): not yet confirmed by the maintainer
 state-badge-chosen-camera-absent = Check camera
+# draft (covering off): not yet confirmed by the maintainer
+state-badge-not-covering = Not covering
+# draft (covering off): not yet confirmed by the maintainer
+state-badge-not-covering-with-app = Not covering · { $app }
 
 ## Strips
 
@@ -48,9 +52,7 @@ state-strip-normal-camera = Your face shows uncovered in { $app }
 # draft (M6): not yet confirmed by the maintainer
 state-strip-face-lost-blurred = No face found, so the picture is blurred
 # draft (M6): not yet confirmed by the maintainer
-state-strip-face-lost-solid = No face found, so a solid frame is being sent
-# draft (M6): not yet confirmed by the maintainer
-state-strip-face-lost-image = No face found, so the background image is being sent
+state-strip-face-lost-solid = No face found, so a black frame is being sent
 # draft (F3): not yet confirmed by the maintainer
 state-strip-face-lost-frozen = Can't find a face, so the last picture is being sent as a still
 # draft (M6): not yet confirmed by the maintainer
@@ -61,10 +63,44 @@ state-strip-mask-standing = The mask can't be placed right now, so the last pict
 state-strip-mask-blurred = The face isn't masked yet, so it is blurred
 # draft (mask hold): not yet confirmed by the maintainer
 state-strip-mask-unavailable = The Mask style can't be used, so faces are blurred
+# draft (mask hold): not yet confirmed by the maintainer
+state-strip-mask-unmasked = A face isn't masked right now, so it is showing
+# draft (background): not yet confirmed by the maintainer
+state-strip-background-waiting-blur = The background is getting ready, so the whole picture is blurred
+# draft (background): not yet confirmed by the maintainer
+state-strip-background-waiting-image = The background is getting ready, so only the background image is being sent
+# draft (background): not yet confirmed by the maintainer
+state-strip-background-waiting-solid = The background is getting ready, so only a solid frame is being sent
+# draft (background): not yet confirmed by the maintainer
+state-strip-background-unavailable-blur = The background effect can't run, so the whole picture is blurred
+# draft (background): not yet confirmed by the maintainer
+state-strip-background-unavailable-image = The background effect can't run, so only the background image is being sent
+# draft (background): not yet confirmed by the maintainer
+state-strip-background-unavailable-solid = The background effect can't run, so only a solid frame is being sent
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-too-large = Pictures larger than 15MB can't be used
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-too-wide = Pictures longer than 4096 pixels on a side can't be used
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-unreadable = This file can't be read as a PNG or JPEG picture
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-empty = There is nothing in this picture to draw
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-not-kept = Your picture couldn't be kept, so it isn't used
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-not-removed = The picture's copy could not be removed
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-missing = Your picture can't be found. Choose it again
+# draft (own picture): not yet confirmed by the maintainer
+state-strip-own-covers-little = Your picture doesn't cover the whole face
 # draft (M6): not yet confirmed by the maintainer
 state-strip-as-is-not-sent = No face found. With the current setting the picture goes out as it is
 # draft (M6): not yet confirmed by the maintainer
 state-strip-as-is-last-sent = Garim stopped. The meeting app may still show your last picture, with your face uncovered
+# draft (covering off): not yet confirmed by the maintainer
+state-strip-not-covering-sent = Cover style is Off, so faces are sent uncovered
+# draft (covering off): not yet confirmed by the maintainer
+state-strip-not-covering-not-sent = Cover style is Off. Faces are not covered
 # draft (M6): not yet confirmed by the maintainer
 state-strip-stopped = Garim isn't sending video
 # draft (detector given up): not yet confirmed by the maintainer
@@ -91,6 +127,8 @@ state-strip-camera-access-asking = Garim starts as soon as you allow camera acce
 state-strip-chosen-camera-absent = The camera you chose can't be found. Connect it or choose another
 # draft (FR-1): not yet confirmed by the maintainer
 state-strip-guide = Choose Garim Camera in your meeting app's camera settings
+# draft (not in Applications): not yet confirmed by the maintainer
+state-strip-cannot-update = This copy of Garim can't update itself. Settings, then Version, says what to do
 # draft (a11y): not yet confirmed by the maintainer
 state-strip-close = Close message
 

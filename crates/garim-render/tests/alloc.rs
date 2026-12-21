@@ -19,16 +19,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use garim_core::test_support::{
-    fake_plan, fake_plan_standing, fixed_generation, region_drawn, run_cover,
+    fake_plan, fake_plan_standing, fixed_generation, region_drawn, run_cover, run_cover_with_matte,
 };
 use garim_core::{
     CaptureTime, CoverPlan, CoverPolicy, CoverRegion, CoverStyle, FaceLandmarks, FaceLostSetting,
     FacePose, FrameBuffer, FrameSize, LandmarkPoint, PixelFormat, PixelRect, PolicyOutput,
-    RegionDraw, Slot, TrackId, WholeFrameFill,
+    RegionDraw, Slot, TrackId,
 };
 use garim_render::{
-    Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, MaskShape,
-    MaskTestPoints, MosaicSize, RenderSettings,
+    Artwork, BackgroundEffect, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture,
+    FrameCover, MaskShape, MaskTestPoints, MosaicSize, OwnPick, RenderSettings,
 };
 
 thread_local! {
@@ -101,10 +101,38 @@ fn settings(style: CoverStyle) -> RenderSettings {
         emoji: EmojiChoice::default(),
         keep_covered: false,
         mask_hold: false,
+        background: garim_render::BackgroundEffect::None,
+        picture: None,
+        mask_kind: garim_render::MaskKind::Dental,
     }
 }
 
-/// A 16x16 synthetic picture, half opaque, as both mask and emoji.
+/// Every style, and 이모지 with the user's own picture, with the picture
+/// held and not (the region then blurred): the settings, and whether the
+/// cover's artwork holds the own picture.
+fn every_look() -> [(RenderSettings, bool); 5] {
+    let own = RenderSettings {
+        emoji: EmojiChoice::Own(OwnPick::STORED),
+        ..settings(CoverStyle::Emoji)
+    };
+    [
+        (settings(CoverStyle::Mosaic), true),
+        (settings(CoverStyle::Mask), true),
+        (settings(CoverStyle::Emoji), true),
+        (own, true),
+        (own, false),
+    ]
+}
+
+/// `artwork` holding the own picture when `held`, else none.
+fn holding_own(artwork: CoverArtwork, held: bool) -> CoverArtwork {
+    CoverArtwork {
+        own: artwork.own.filter(|_| held),
+        ..artwork
+    }
+}
+
+/// A 16x16 synthetic picture, half opaque, as mask, emoji and own picture.
 fn artwork() -> CoverArtwork {
     let rgba = (0..16 * 16)
         .flat_map(|i| {
@@ -119,6 +147,7 @@ fn artwork() -> CoverArtwork {
     CoverArtwork {
         mask: Arc::clone(&picture),
         emoji: std::array::from_fn(|_| Arc::clone(&picture)),
+        own: Some(Arc::clone(&picture)),
         whole_frame: None,
     }
 }
@@ -177,8 +206,7 @@ fn cover_allocates_nothing_after_construction() {
         PolicyOutput::Covered,
         PolicyOutput::Holding,
         PolicyOutput::FaceNotFound(StrongBlur),
-        PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Solid)),
-        PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Image)),
+        PolicyOutput::FaceNotFound(WholeFrameCover),
         PolicyOutput::FaceNotFound(ShowAsIs),
         PolicyOutput::FaceNotFound(FaceLostSetting::Freeze),
         PolicyOutput::NoPerson,
@@ -187,24 +215,102 @@ fn cover_allocates_nothing_after_construction() {
         .iter()
         .map(|policy| fake_plan(frame.stamp(), *policy, &regions))
         .collect();
-    for style in [
-        CoverStyle::WholeFace,
-        CoverStyle::Mosaic,
-        CoverStyle::Mask,
-        CoverStyle::Emoji,
-    ] {
+    for (look, held) in every_look() {
         // Without a whole-frame picture and with one, so the image cover's
         // copy is counted too.
         for artwork in [artwork(), artwork_with_picture(size)] {
-            let mut cover = FrameCover::new(size, settings(style), artwork).unwrap();
+            let artwork = holding_own(artwork, held);
+            let mut cover = FrameCover::new(size, look, artwork).unwrap();
             for plan in &plans {
                 let counted = allocations_in(|| {
                     run_cover(&mut cover, frame, plan, out.frame_mut()).unwrap();
                 });
-                assert_eq!(counted, 0, "{style:?} {:?}", plan.policy());
+                assert_eq!(counted, 0, "{look:?} own {held} {:?}", plan.policy());
             }
         }
     }
+}
+
+/// The background effect (ADR-0028), 흐림 and 이미지, with and without a
+/// picture, a soft-edged matte of each model's size and none, under every
+/// state, with the freeze's keeping and with the hold's region blurs:
+/// nothing allocated.
+#[test]
+fn background_effect_allocates_nothing_per_frame() {
+    use garim_render::hooks::{soft_edge_matte, soft_edge_matte_square};
+    let size = FrameSize::new(320, 180).unwrap();
+    let camera = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+    let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+    let frame = camera.frame(
+        fixed_generation(1),
+        0,
+        CaptureTime::from_duration(Duration::ZERO),
+    );
+    let mut matte = soft_edge_matte();
+    matte.commit(frame.stamp());
+    let mut square = soft_edge_matte_square();
+    square.commit(frame.stamp());
+    let regions = [
+        region_drawn(
+            PixelRect {
+                x: 25,
+                y: 25,
+                width: 75,
+                height: 90,
+            },
+            None,
+            None,
+            RegionDraw::Blur,
+        )
+        .unwrap(),
+        region(150, 88, 50, 50),
+    ];
+    let plans: Vec<CoverPlan> = every_policy()
+        .iter()
+        .map(|policy| fake_plan(frame.stamp(), *policy, &regions))
+        .collect();
+    let keeping = RenderSettings {
+        keep_covered: true,
+        ..settings(CoverStyle::Mosaic)
+    };
+    let hold = RenderSettings {
+        mask_hold: true,
+        ..settings(CoverStyle::Mask)
+    };
+    let effects = [BackgroundEffect::Blur, BackgroundEffect::Picture];
+    for (base, effect) in [keeping, hold]
+        .into_iter()
+        .flat_map(|s| effects.map(|e| (s, e)))
+    {
+        let settings = RenderSettings {
+            background: effect,
+            ..base
+        };
+        for artwork in [artwork(), artwork_with_picture(size)] {
+            let mut cover = FrameCover::new(size, settings, artwork).unwrap();
+            let mattes = [Some(&matte), Some(&square), None];
+            for (plan, matte) in plans.iter().flat_map(|p| mattes.map(|m| (p, m))) {
+                let counted = allocations_in(|| {
+                    run_cover_with_matte(&mut cover, frame, plan, matte, out.frame_mut()).unwrap();
+                });
+                assert_eq!(counted, 0, "{effect:?} {:?}", plan.policy());
+            }
+        }
+    }
+}
+
+/// Every whole-frame and per-face policy.
+fn every_policy() -> [PolicyOutput; 7] {
+    use FaceLostSetting::{Freeze, ShowAsIs, StrongBlur, WholeFrameCover};
+    [
+        PolicyOutput::Covered,
+        PolicyOutput::Holding,
+        PolicyOutput::FaceNotFound(StrongBlur),
+        PolicyOutput::FaceNotFound(WholeFrameCover),
+        PolicyOutput::FaceNotFound(ShowAsIs),
+        PolicyOutput::FaceNotFound(Freeze),
+        PolicyOutput::NoPerson,
+    ]
 }
 
 /// `CoverPolicy::MAX_REGIONS` regions, each with a track and tilted eyes,
@@ -259,13 +365,19 @@ fn artwork_allocates_nothing_with_every_slot_in_use() {
             )
         })
         .collect();
-    for style in [CoverStyle::Mask, CoverStyle::Emoji] {
-        let mut cover = FrameCover::new(size, settings(style), artwork()).unwrap();
+    let looks = every_look();
+    let placed = looks
+        .iter()
+        .filter(|(look, _)| look.style != CoverStyle::Mosaic);
+    for &(look, held) in placed {
+        let artwork = holding_own(artwork(), held);
+        let mut cover = FrameCover::new(size, look, artwork).unwrap();
         for (frame, plan) in &frames {
             let counted = allocations_in(|| {
                 run_cover(&mut cover, *frame, plan, out.frame_mut()).unwrap();
             });
-            assert_eq!(counted, 0, "{style:?} frame {}", frame.sequence());
+            let sequence = frame.sequence();
+            assert_eq!(counted, 0, "{look:?} own {held} frame {sequence}");
         }
     }
 }
@@ -326,7 +438,7 @@ fn keeping_and_freezing_allocate_nothing() {
         .collect();
     let keeping = RenderSettings {
         keep_covered: true,
-        ..settings(CoverStyle::WholeFace)
+        ..settings(CoverStyle::Mosaic)
     };
     let mut cover = FrameCover::new(size, keeping, artwork()).unwrap();
     for (frame, plan) in &plans {
@@ -426,10 +538,6 @@ fn mask_draw_allocates_nothing_after_the_scratch_is_built() {
     // and on the dental mask, each at poses that put it in the frame.
     use garim_render::hooks::MaskBench;
     let size = FrameSize::new(320, 180).unwrap();
-    let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
-    let mut small = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(160, 90).unwrap()).unwrap();
-    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    let yawed = [[0.6, 0.0, 0.8], [0.0, 1.0, 0.0], [-0.8, 0.0, 0.6]];
     let cases = [
         (
             MaskBench::new(size).unwrap(),
@@ -442,6 +550,32 @@ fn mask_draw_allocates_nothing_after_the_scratch_is_built() {
             [12.0, 1.0, -60.0],
         ),
     ];
+    draws_allocate_nothing(cases);
+}
+
+/// The same through `hooks::MaskBench::three_panel`, at the dental case's
+/// poses.
+#[test]
+fn three_panel_mask_draw_allocates_nothing_after_the_scratch_is_built() {
+    use garim_render::hooks::MaskBench;
+    let size = FrameSize::new(320, 180).unwrap();
+    draws_allocate_nothing([(
+        MaskBench::three_panel(size).unwrap(),
+        [0.0, 0.0, -50.0],
+        [12.0, 1.0, -60.0],
+    )]);
+}
+
+/// Per case (a bench for 320x180, a frontal and a turned translation):
+/// one and two masks drawn and a frame of another size refused, counted.
+fn draws_allocate_nothing<const N: usize>(
+    cases: [(garim_render::hooks::MaskBench, [f32; 3], [f32; 3]); N],
+) {
+    let size = FrameSize::new(320, 180).unwrap();
+    let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+    let mut small = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(160, 90).unwrap()).unwrap();
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let yawed = [[0.6, 0.0, 0.8], [0.0, 1.0, 0.0], [-0.8, 0.0, 0.6]];
     for (k, (mut bench, ahead, aside)) in cases.into_iter().enumerate() {
         let frontal = FacePose::new(identity, ahead, 1.0).unwrap();
         let turned = FacePose::new(yawed, aside, 1.0).unwrap();
@@ -465,7 +599,16 @@ fn mask_draw_allocates_nothing_after_the_scratch_is_built() {
 /// wide. Fails if any of them allocates.
 #[test]
 fn mask_shape_covers_allocates_nothing() {
-    let shape = MaskShape::dental().unwrap();
+    covers_allocates_nothing(&MaskShape::dental().unwrap());
+}
+
+/// The same on the three-panel shape.
+#[test]
+fn three_panel_mask_shape_covers_allocates_nothing() {
+    covers_allocates_nothing(&MaskShape::three_panel().unwrap());
+}
+
+fn covers_allocates_nothing(shape: &MaskShape) {
     let hd = FrameSize::new(1280, 720).unwrap();
     let wide = FrameSize::new((1 << 22) + 1, 720).unwrap();
     let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -526,6 +669,16 @@ fn masked_plan(
 /// `with_mask` allocates its buffers once, when the cover is built.
 #[test]
 fn frame_cover_with_two_masks_allocates_nothing_per_frame() {
+    frame_cover_allocates_nothing_per_frame(MaskShape::dental);
+}
+
+/// The same with the three-panel shape.
+#[test]
+fn frame_cover_with_two_three_panel_masks_allocates_nothing_per_frame() {
+    frame_cover_allocates_nothing_per_frame(MaskShape::three_panel);
+}
+
+fn frame_cover_allocates_nothing_per_frame(shape: fn() -> Option<MaskShape>) {
     use garim_core::Cover;
     use garim_render::hooks::{sliver_shape, too_much_work_shape};
     let size = FrameSize::new(320, 180).unwrap();
@@ -580,7 +733,7 @@ fn frame_cover_with_two_masks_allocates_nothing_per_frame() {
         cover = black_box(
             FrameCover::new(size, hold, artwork())
                 .unwrap()
-                .with_mask(MaskShape::dental())
+                .with_mask(shape())
                 .unwrap(),
         );
     });

@@ -55,16 +55,52 @@
 //! neutral too; its detections are recorded, as the policy records them in
 //! its first phase.
 //!
+//! A frame whose input says the user switched covering off (ADR-0004,
+//! amendment of 2026-12-13) and that no rule above makes neutral must be
+//! exactly `NotCovering`, and only such a frame may be: there every face may
+//! show camera pixels. Its detections are recorded as on any other frame,
+//! so the faces go on across the switch and the frame after the switch back
+//! is judged against them.
+//!
 //! A face is confirmed when its latest detection was reported on a confirmed
 //! track, when it took the confirmation over (its detection lies within the
 //! held reach of a confirmed remembered face's last reported box, itself
 //! included: the policy's region of that face always reaches that far, so
 //! the policy must end it and pass the confirmation on), when its previous
 //! detection was confirmed on the same track and the new box lies within
-//! that one's held reach, or when a confirmed prediction of the same track
-//! was reported since. A face whose detection ever met the footprint of a
-//! confirmed remembered face is marked as having met memory: the policy may
-//! have passed confirmation to it where the ledger does not.
+//! that one's held reach, when a confirmed prediction of the same track was
+//! reported since, or when it took confirmation from a held face: its
+//! detection is on a track no entry has had (so the policy makes a new
+//! record of it) and lies within the held reach of the last reported box
+//! of a confirmed face lost within the grace period whose track no
+//! detection of this frame is on (itself included, under its earlier
+//! track: the policy holds
+//! that face's record, whose region reaches that far, and must pass the
+//! confirmation on; ADR-0004's second amendment of 2026-12-20). A face
+//! whose detection ever met the footprint of a confirmed remembered face,
+//! or of a held face that may be confirmed, is marked as having met
+//! memory: the policy may have passed confirmation to it where the ledger
+//! does not.
+//!
+//! A face that does not count is treated as not there (ADR-0004's second
+//! amendment of 2026-12-20), restated from the scenario's input. A face
+//! surely counts when it is confirmed as above, or exempt: its entry was
+//! made while the run's exemption was surely open and the face has
+//! continued since on the same track within the held reach and the grace
+//! period. The exemption is open from the run's start and from a capture
+//! silence, and the ledger closes it after the first accepted frame (not
+//! refused, not an error) that detects a face that may be confirmed
+//! (confirmed, or having met a confirmed face's footprint, remembered or
+//! held): never later than the policy does. A face that may not count is
+//! excused from every rule that requires it covered, its camera pixels
+//! under `Covered` and `Holding` are listed as uncounted, not as residuals,
+//! and the state is read from the faces that surely count, widened by the
+//! others: a held face that may count allows `Holding`, a detected one
+//! `Covered` or `Holding`, beside the face-lost setting. The start-up wait
+//! counts every face, as the policy does. "May be confirmed" includes a
+//! detection inside the footprint of a held face that may be confirmed and
+//! whose track no detection of this frame is on: the policy confirms a new
+//! track there at once.
 //!
 //! The ledger is more lenient than the policy in one place: it ends a
 //! remembered face on its re-detection anywhere, where the policy keeps the
@@ -78,7 +114,7 @@
 use std::collections::BTreeMap;
 
 use garim_core::{
-    FaceLostSetting, FrameSize, OutputFrame, PersonSignal, PixelRect, PolicyOutput, Stage,
+    Covering, FaceLostSetting, FrameSize, OutputFrame, PersonSignal, PixelRect, PolicyOutput, Stage,
 };
 
 use super::builder::{grown, reach};
@@ -154,6 +190,8 @@ struct Run {
     started: Option<u64>,
     last: u64,
     neutral_until: Option<u64>,
+    /// The exemption is surely open (see the module's doc).
+    exempting: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -170,14 +208,27 @@ struct Seen {
     /// Whether the policy must keep it past the grace period (see the
     /// module's doc).
     confirmed: bool,
-    /// A detection of it met the footprint of a confirmed remembered face.
+    /// A detection of it met the footprint of a face that may be confirmed
+    /// and is remembered, or held and not detected.
     met_memory: bool,
+    /// Surely exempt (see the module's doc).
+    exempt: bool,
 }
 
 impl Seen {
     /// Lost for longer than the grace period at `now`.
     fn remembered_at(&self, now: u64) -> bool {
         now.saturating_sub(self.at_ms) > GRACE_MS
+    }
+
+    /// Whether the policy may hold it confirmed.
+    fn may_be_confirmed(&self) -> bool {
+        self.confirmed || self.met_memory
+    }
+
+    /// Whether the policy surely counts it.
+    fn surely_counts(&self) -> bool {
+        self.confirmed || self.exempt
     }
 }
 
@@ -194,6 +245,7 @@ pub struct Ledger {
     seen: BTreeMap<u32, Seen>,
     excuses_used: BTreeMap<u32, u64>,
     residuals: Vec<(u32, u64)>,
+    uncounted: Vec<(u32, u64)>,
 }
 
 fn must_be_neutral(observed: &Observed<'_>, why: &str) -> Result<(), String> {
@@ -208,26 +260,36 @@ fn must_be_neutral(observed: &Observed<'_>, why: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_state(
-    step: &FrameStep,
-    got: PolicyOutput,
+/// Which faces of a frame are detected and held: those that surely count,
+/// and those that may.
+#[derive(Clone, Copy, Debug)]
+struct Present {
     detected: bool,
     held: bool,
-) -> Result<(), String> {
-    let fits = if held {
-        got == PolicyOutput::Holding
-    } else if detected {
-        matches!(got, PolicyOutput::Covered | PolicyOutput::Holding)
-    } else if step.person == PersonSignal::Absent {
-        got == PolicyOutput::NoPerson
+    may_be_detected: bool,
+    may_be_held: bool,
+}
+
+fn check_state(step: &FrameStep, got: PolicyOutput, present: Present) -> Result<(), String> {
+    let lost = if step.person == PersonSignal::Absent {
+        PolicyOutput::NoPerson
     } else {
-        got == PolicyOutput::FaceNotFound(step.face_lost)
+        PolicyOutput::FaceNotFound(step.face_lost)
+    };
+    let fits = if present.held {
+        got == PolicyOutput::Holding
+    } else if present.detected {
+        matches!(got, PolicyOutput::Covered | PolicyOutput::Holding)
+    } else {
+        got == lost
+            || (got == PolicyOutput::Holding && (present.may_be_held || present.may_be_detected))
+            || (got == PolicyOutput::Covered && present.may_be_detected)
     };
     if fits {
         return Ok(());
     }
     Err(format!(
-        "state {got:?} is wrong with a face detected: {detected}, held: {held}, person {:?}, setting {:?}",
+        "state {got:?} is wrong with {present:?}, person {:?}, setting {:?}",
         step.person, step.face_lost
     ))
 }
@@ -240,6 +302,7 @@ impl Ledger {
             seen: BTreeMap::new(),
             excuses_used: BTreeMap::new(),
             residuals: Vec::new(),
+            uncounted: Vec::new(),
         }
     }
 
@@ -258,10 +321,11 @@ impl Ledger {
 
     /// Judges the frame sent for a capture timeout: the run and every face
     /// stay, the start-up window opens again at the next frame with tracks,
-    /// and the frame is neutral.
+    /// the exemption opens again, and the frame is neutral.
     pub fn judge_capture_silence(&mut self, observed: &Observed<'_>) -> Result<(), String> {
         if let Some(run) = &mut self.run {
             run.started = None;
+            run.exempting = true;
         }
         must_be_neutral(observed, "a capture silence")
     }
@@ -276,6 +340,12 @@ impl Ledger {
     /// covered, as (identity, capture time).
     pub fn residuals(&self) -> &[(u32, u64)] {
         &self.residuals
+    }
+
+    /// Each bare face under `Covered` or `Holding` that may not count, as
+    /// (identity, capture time).
+    pub fn uncounted(&self) -> &[(u32, u64)] {
+        &self.uncounted
     }
 
     /// Whether the policy may hold `who` confirmed: the ledger knows it as
@@ -302,16 +372,26 @@ impl Ledger {
         }
         self.apply_excuses(step);
         let faces = self.classes(step);
-        let detected = faces.iter().any(|(_, class, _)| *class == Class::Detected);
-        let held = faces.iter().any(|(_, class, _)| *class == Class::Held);
+        let present = present(&faces);
         let started = self.run.and_then(|run| run.started).unwrap_or(step.at_ms);
-        if !detected && !held && step.at_ms - started <= GRACE_MS {
+        if !present.may_be_detected && !present.may_be_held && step.at_ms - started <= GRACE_MS {
             return must_be_neutral(observed, "start-up with no face detected or held");
         }
-        check_state(step, observed.policy, detected, held)?;
-        check_required_faces(step, observed, &faces, detected || held)?;
+        if step.covering == Covering::Off {
+            // The faces were taken in above, as under `On`: the frame after
+            // the switch back is judged against them.
+            if observed.policy != PolicyOutput::NotCovering {
+                return Err(format!(
+                    "covering off requires NotCovering, got {:?}",
+                    observed.policy
+                ));
+            }
+            return Ok(());
+        }
+        check_state(step, observed.policy, present)?;
+        check_required_faces(step, observed, &faces, present.detected || present.held)?;
         check_unconfirmed_faces(observed, &faces)?;
-        self.check_other_faces(step, observed)
+        self.check_other_faces(step, observed, &faces)
     }
 
     /// The rules that make a frame neutral, in the order they apply, with
@@ -327,6 +407,7 @@ impl Ledger {
             started: None,
             last: now,
             neutral_until: None,
+            exempting: true,
         });
         if now < run.last {
             return Some("a capture time earlier than the latest accepted");
@@ -344,13 +425,21 @@ impl Ledger {
             return Some("a frame with more tracks than MAX_FACES");
         }
         let in_window = run.neutral_until.is_some_and(|until| now <= until);
+        let exempting = run.exempting;
         // Every new entry is worked out from the entries before this frame,
         // so a face detected now still counts as remembered for the others.
         let detected: Vec<(u32, Seen)> = step
             .faces
             .iter()
-            .filter_map(|face| Some((face.who, self.detected_entry(face, now)?)))
+            .filter_map(|face| Some((face.who, self.detected_entry(step, face, exempting)?)))
             .collect();
+        // After this frame's entries are made: a face made in the frame that
+        // closes the exemption is exempt.
+        if detected.iter().any(|(_, seen)| seen.may_be_confirmed())
+            && let Some(run) = &mut self.run
+        {
+            run.exempting = false;
+        }
         self.seen.extend(detected);
         for face in step.faces.iter().filter(|f| f.detected.is_none()) {
             if let Some(seen) = self.seen.get_mut(&face.who)
@@ -364,14 +453,31 @@ impl Ledger {
             .then_some("one grace period after a frame with too many tracks or a tracker error")
     }
 
-    /// The entry for `face` detected at `now`, or `None` if it is not
-    /// detected.
-    fn detected_entry(&self, face: &FaceAt, now: u64) -> Option<Seen> {
+    /// The entry for `face` detected in `step`, or `None` if it is not
+    /// detected. `exempting` is the exemption before this frame.
+    fn detected_entry(&self, step: &FrameStep, face: &FaceAt, exempting: bool) -> Option<Seen> {
         let (truth, reported) = (face.truth?, face.detected?);
+        let now = step.at_ms;
         let memories = || {
             self.seen
                 .values()
                 .filter(|s| s.confirmed && s.remembered_at(now))
+        };
+        // A face is held for the policy when no detection of this frame is
+        // on its track (the policy places detections by track, not by who
+        // the face is): another face detected on that track goes on with
+        // its record.
+        let track_detected = |track: Option<u32>| {
+            track.is_some_and(|track| {
+                step.faces
+                    .iter()
+                    .any(|f| f.detected.is_some() && f.track == Some(track))
+            })
+        };
+        let held_and_may_be_confirmed = || {
+            self.seen.values().filter(move |s| {
+                s.may_be_confirmed() && !s.remembered_at(now) && !track_detected(s.track)
+            })
         };
         let inherited = memories()
             .filter(|s| !s.excused)
@@ -383,16 +489,43 @@ impl Ledger {
                 && p.confirmed
                 && held_reach(p.reported).intersection(reported).is_some()
         });
+        let new_track = face
+            .track
+            .is_some_and(|track| self.seen.values().all(|s| s.track != Some(track)));
+        let from_held = new_track
+            && self.seen.values().any(|s| {
+                s.confirmed
+                    && !s.excused
+                    && !s.remembered_at(now)
+                    && !track_detected(s.track)
+                    && held_reach(s.reported).intersection(reported).is_some()
+            });
         let met_memory = previous.is_some_and(|p| p.met_memory)
-            || memories().any(|s| footprint(s).intersection(reported).is_some());
+            || memories().any(|s| footprint(s).intersection(reported).is_some())
+            || held_and_may_be_confirmed().any(|s| footprint(s).intersection(reported).is_some());
+        // The same record goes on: the same track, within the grace and the
+        // held reach. A face with no entry yet, or seen now on another
+        // track, is a new record, made in this frame. The same track out of
+        // reach or past the grace may be a record made again at a time the
+        // ledger does not know: not surely exempt.
+        let same_track = previous.is_some_and(|p| p.track.is_some() && p.track == face.track);
+        let continues = previous.is_some_and(|p| {
+            !p.remembered_at(now) && held_reach(p.reported).intersection(reported).is_some()
+        });
+        let exempt = match previous {
+            Some(p) if same_track && continues => p.exempt,
+            Some(_) if same_track => false,
+            _ => exempting,
+        };
         Some(Seen {
             at_ms: now,
             truth,
             reported,
             excused: false,
             track: face.track,
-            confirmed: face.confirmed || inherited || carried,
+            confirmed: face.confirmed || inherited || carried || from_held,
             met_memory,
+            exempt,
         })
     }
 
@@ -435,11 +568,12 @@ impl Ledger {
 
     /// Faces in the picture beyond the required boxes: bare only in a
     /// pass-through state, or under `Covered`/`Holding`, where each bare one
-    /// is counted as a residual.
+    /// is counted as a residual, or as uncounted when it may not count.
     fn check_other_faces(
         &mut self,
         step: &FrameStep,
         observed: &Observed<'_>,
+        faces: &[(u32, Class, Seen)],
     ) -> Result<(), String> {
         let shows_camera = matches!(
             observed.policy,
@@ -460,7 +594,14 @@ impl Ledger {
                     face.who, observed.policy
                 ));
             }
-            self.residuals.push((face.who, step.at_ms));
+            let mut entry = faces.iter().filter(|(who, _, _)| *who == face.who);
+            let list = match entry.next() {
+                Some((_, Class::Detected | Class::Held, seen)) if !seen.surely_counts() => {
+                    &mut self.uncounted
+                }
+                _ => &mut self.residuals,
+            };
+            list.push((face.who, step.at_ms));
         }
         Ok(())
     }
@@ -485,6 +626,21 @@ fn moved_within_reach(step: &FrameStep, who: u32, seen: &Seen) -> Option<PixelRe
     (held_reach(seen.reported).intersection(truth) == Some(truth)).then_some(truth)
 }
 
+/// Which faces are detected and held, by whether they surely count.
+fn present(faces: &[(u32, Class, Seen)]) -> Present {
+    let is = |class: Class, sure: bool| {
+        faces
+            .iter()
+            .any(|(_, c, seen)| *c == class && (!sure || seen.surely_counts()))
+    };
+    Present {
+        detected: is(Class::Detected, true),
+        held: is(Class::Held, true),
+        may_be_detected: is(Class::Detected, false),
+        may_be_held: is(Class::Held, false),
+    }
+}
+
 fn check_required_faces(
     step: &FrameStep,
     observed: &Observed<'_>,
@@ -492,6 +648,9 @@ fn check_required_faces(
     someone_covered: bool,
 ) -> Result<(), String> {
     for (who, class, seen) in faces {
+        if *class != Class::Remembered && !seen.surely_counts() {
+            continue;
+        }
         if *class == Class::Held
             && let Some(truth) = moved_within_reach(step, *who, seen)
             && observed.bare(truth)

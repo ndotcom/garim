@@ -15,16 +15,23 @@ paths:
   `garim-capture` from its trait onward): no per-frame allocation, no `clone()` of frame buffers, no locks held across inference.
   Two exceptions: the Motion-JPEG decoder's own allocation inside the
   Linux backend (ADR-0016), and the allocations `ort` and ONNX Runtime
-  make inside a run (ADR-0007); Garim's own code around the run stays
+  make inside a run (ADR-0007), an execution provider's own threads and
+  buffers included; Garim's own code around the run stays
   allocation-free.
   Pass `&mut` scratch buffers; add a criterion benchmark when you change it.
 - Concurrency: one capture thread, one inference thread, one output thread,
+  and one matte thread, started with the loop and fed by the inference
+  thread through such a mailbox only while 배경 is not 그대로 (ADR-0028),
+  and one thread that prepares the background effect's second model,
+  started with the loop, waiting until the effect is wanted and
+  preparing one session at a time (ADR-0028's amendment of 2026-12-15;
+  maintainer, 2026-12-15: "승인"),
   connected by bounded channels; drop frames rather than queue them. A
   one-slot mailbox in which the newest frame replaces a waiting one is
   such a bounded hand-off.
 - `unsafe` only in FFI/driver glue (`garim-vcam`, `garim-capture`'s
   backends per ADR-0013, platform crates) with a
-  `// SAFETY:` comment naming the invariant. Thirteen exceptions, approved by
+  `// SAFETY:` comment naming the invariant. Fifteen exceptions, approved by
   the maintainer (the first two on 2026-11-30, the third on 2026-12-01,
   the fourth on 2026-12-02; the fifth and the sixth entered on
   2026-12-02 on their word to proceed; the seventh approved on
@@ -33,8 +40,10 @@ paths:
   that asks the first instance to show its window; the tenth on
   2026-12-04, with the log's destination on Windows; the eleventh on
   2026-12-04, the Windows half of that second start; the twelfth and
-  the thirteenth on 2026-12-08 ("응"); the wording of the last nine to
-  be reviewed by them):
+  the thirteenth on 2026-12-08 ("응"); the fourteenth and the fifteenth
+  on 2026-12-21 ("응"), with the update inside the application on Windows
+  (ADR-0029's amendment of 2026-12-21); the wording of the last eleven
+  to be reviewed by them):
   `garim-app`'s `main` may call
   `std::env::set_var` for `ORT_DISABLE_TELEMETRY` and
   `ORT_RUNNING_UNIT_TESTS` as its first action, before any thread exists
@@ -54,8 +63,10 @@ paths:
   binary (the camera-privacy settings page, the System Settings pane of
   the camera extension's switch, the homepage, `mailto:` the e-mail
   address, the GitHub releases page
-  `https://github.com/ndotcom/garim/releases/latest`; the second and the
-  last added on the maintainer's word of 2026-12-08, "응", ADR-0007) and
+  `https://github.com/ndotcom/garim/releases/latest`, the maker's GitHub
+  address `https://github.com/ndotcom`; the second and the releases page
+  added on the maintainer's word of 2026-12-08, "응", the maker's GitHub
+  address on their word of 2026-12-14, "열리게"; ADR-0007) and
   never one built from input or read from a file (issue #220); and the
   same module may tell the user that the window cannot be opened: one
   `MessageBoxW` call through `windows-sys`, on the main thread, once,
@@ -139,7 +150,30 @@ paths:
   function's own checks (ADR-0007) and from nowhere else; the handle is
   kept and never freed. And the same module may, on Windows, remove the
   current directory from the process's library search at start-up: one
-  `SetDllDirectoryW` call with an empty string.
+  `SetDllDirectoryW` call with an empty string. And `garim-app`'s
+  module `platform` may, on Windows, read where Windows keeps its Program
+  Files directory: one `RegGetValueW` call through `windows-sys` for
+  `HKEY_LOCAL_MACHINE`, the sub-key
+  `SOFTWARE\Microsoft\Windows\CurrentVersion`, the value
+  `ProgramFilesDir`, as a string in the 64-bit view (`RRF_RT_REG_SZ |
+  RRF_SUBKEY_WOW6464KEY`; the value the camera filter reads, ADR-0021),
+  into a buffer of 1024 UTF-16 units; a longer value, another type or a
+  failed read is "not known"; nothing is written; the result is used
+  only to tell whether Garim runs from its installed place. And the same
+  module may, on Windows, let the installer that Garim started tell it
+  to close, through one named event: in the running Garim,
+  `CreateEventW` (through the same private maker as the show-window
+  event's, with null security attributes) under the name
+  `Local\me.netwalk.garim.update-` followed by 32 random hexadecimal
+  digits, refused when the name already exists; one unnamed event that
+  stops the wait; on a thread of its own `WaitForMultipleObjects` on the
+  two, calling a closure fixed at creation at most once; when it is
+  dropped, `SetEvent` on the stop event and a join of the thread. Each
+  handle is taken into the standard library's owned handle once, which
+  closes it. Nothing is read from the event and nothing but the signal
+  passes through it; the installer sets it (ADR-0010, ADR-0027).
+  Windows-only tests make, set and wait on such events under names of
+  their own.
 - Dependencies: workspace-level `[workspace.dependencies]`, exact-enough
   semver, no git dependencies. Check the license with `cargo deny check
   licenses` before adding; prefer rustls over openssl.

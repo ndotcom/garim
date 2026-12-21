@@ -64,8 +64,15 @@ fn two_masked_until_frame_9(script: &mut Script) {
     });
 }
 
-pub fn unconfirmed_detected_face_is_blurred_never_bare_under_show_as_is() -> Sequence {
-    let mut script = masked("unconfirmed_detected_face_is_blurred_never_bare_under_show_as_is");
+/// The user, unconfirmed (exempt) until frame 10, then masked; lost from
+/// frame 21; a second face, never confirmed, from frame 41, after the user
+/// closed the exemption: it does not count, so alone it gets the face-lost
+/// setting, "show as is" here.
+pub fn an_unconfirmed_face_is_blurred_while_exempt_and_one_that_does_not_count_is_sent_as_is()
+-> Sequence {
+    let mut script = masked(
+        "an_unconfirmed_face_is_blurred_while_exempt_and_one_that_does_not_count_is_sent_as_is",
+    );
     script.set(FaceLostSetting::ShowAsIs, CoverMargin::Generous);
     script.confirmed_from(1, ms(10));
     frames(&mut script, 0..21, |_| vec![seen(1, 1).ready()]);

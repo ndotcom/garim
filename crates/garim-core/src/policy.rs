@@ -3,19 +3,36 @@
 //! person signal and user settings to that frame's [`CoverPlan`].
 //!
 //! Invariants:
-//! - Every face detected in a frame is covered in that frame's plan, or the
-//!   plan is `Neutral`. A face lost within the grace period is held, enlarged.
+//! - Only a face that counts is covered (ADR-0004's second amendment of
+//!   2026-12-20). A record counts when it is confirmed (see below) or
+//!   exempt: made while the run's exemption was open, which it is from the
+//!   run's start and from a capture silence up to and including the frame
+//!   in which a confirmed record is next detected. A record that does not
+//!   count is treated as not there: no region when detected, none when
+//!   held, and not a found or held face when the frame is decided; it is
+//!   still tracked, and counts from the frame it is confirmed. Every face
+//!   that counts and is detected in a frame is covered in that frame's
+//!   plan, or the plan is `Neutral`; one lost within the grace period is
+//!   held, enlarged.
+//! - Kept for this, per record one bit (exempt) and per run one flag; no
+//!   geometry. A plan in which a record that does not count is alive is
+//!   marked as never kept for the freeze ([`crate::CoverInput::may_freeze`]).
 //! - A face lost past the grace period is remembered at its last position,
-//!   with no time limit, only if its track is confirmed: the tracker
-//!   confirmed it (a run of detections spanning at least 0.3 s, with at
-//!   least 3 detections and never two processed frames in a row without
-//!   one), or a detection of it ended a confirmed remembered face. An
-//!   unconfirmed face is held for the grace period and then forgotten.
-//!   While another face is detected or held, a remembered face's region
-//!   stays covered under every face-lost setting; once no face is detected
-//!   or held, the setting decides the whole frame.
-//! - Camera pixels pass through (`NoPerson`, `FaceNotFound(ShowAsIs)`) only
-//!   while no face is detected or held.
+//!   with no time limit, only if its record is confirmed: the tracker
+//!   confirmed its track (a run of detections spanning at least 0.3 s, with
+//!   at least 3 detections and never two processed frames in a row without
+//!   one), or the track inherited confirmation by place: a detection of it
+//!   ended a confirmed remembered face, or, making a new record, met the
+//!   region of a confirmed face that is held (not detected in that frame).
+//!   An unconfirmed face is held for the grace period and then forgotten.
+//!   While another face that counts is detected or held, a remembered
+//!   face's region stays covered under every face-lost setting; once none
+//!   is, the setting decides the whole frame.
+//! - Camera pixels pass through the whole frame (`NoPerson`,
+//!   `FaceNotFound(ShowAsIs)`) only while no face that counts is detected or
+//!   held, or as `NotCovering` only while the input says the user switched
+//!   covering off; under `Covered` and `Holding` only outside the regions,
+//!   where a face that does not count may be.
 //! - Every error, every input that breaks the tracker's contract and every
 //!   frame the table cannot hold gives `Neutral`, never the raw frame.
 //! - Time comes only from the frames' stamps (ADR-0017); nothing here reads a
@@ -31,13 +48,16 @@ use crate::cover::{CoverMargin, CoverPlan, CoverRegion};
 use crate::error::{Stage, StageError};
 use crate::frame::{CaptureGeneration, CaptureTime, FrameStamp};
 use crate::geometry::PixelRect;
-use crate::signal::{FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput};
+use crate::signal::{Covering, FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput};
 use crate::track::{FaceTrack, Observation, TrackId};
 
 mod hold;
+mod light;
 
 use hold::{Hold, MaskState};
 pub use hold::{LandmarkTarget, MaskReadiness, Observed};
+use light::SceneLight;
+pub use light::{LightSample, MASK_LIGHT_X_MAX};
 
 /// Face records: tracks of this frame plus faces remembered past the grace
 /// period, which outlive their tracks.
@@ -85,6 +105,10 @@ pub struct PolicyInput<'a> {
     pub face_lost: FaceLostSetting,
     /// How far the cover reaches beyond each face box.
     pub margin: CoverMargin,
+    /// The user's switch for this frame. `Off` replaces every output but
+    /// `Neutral` by `NotCovering`; the records (and the health-mask style's
+    /// landmark targets aside, its hold) are kept exactly as under `On`.
+    pub covering: Covering,
 }
 
 /// The cover-policy state machine. One lives on the inference thread and is
@@ -103,7 +127,8 @@ pub struct CoverPolicy {
     run: Option<Run>,
     faces: [Option<Face>; RECORDS],
     /// The ids of tracks that took confirmation by inheritance (a detection
-    /// of the track ended a confirmed remembered record), each at most once.
+    /// of the track ended a confirmed remembered record, or, making a new
+    /// record, met the region of a confirmed held one), each at most once.
     /// An id stays while the tracker reports it; one no track of a frame
     /// reports is dropped at the start of `record`. At most `MAX_FACES`
     /// tracks are reported and the ids are unique, so the table cannot
@@ -129,6 +154,11 @@ pub struct CoverPolicy {
     /// record to another index must move `masks[i]` with it; today no code
     /// moves a record.
     masks: [MaskState; RECORDS],
+    /// The scene light (`light.rs`), fed through [`Observed::feed_light`]
+    /// and read by the health-mask style's plans. Cleared with the policy
+    /// (`new`, `reset`) and on a new capture generation; kept through an
+    /// error, a capture silence and the style's hold being dropped.
+    light: SceneLight,
     /// Test only: never set a record's `refused` bit, to show that with
     /// both readiness facts equal the bit changes no plan.
     #[cfg(test)]
@@ -145,6 +175,11 @@ struct Run {
     started: Option<CaptureTime>,
     /// The latest capture time accepted; never moved back.
     last: CaptureTime,
+    /// Whether a record made now is exempt: true from the run's start and
+    /// again from a capture silence, until a frame whose records were taken
+    /// in has a confirmed record detected (cleared in `record`, after the
+    /// frame's new records are made, so they are exempt).
+    exempting: bool,
     /// Frames up to this time are `Neutral`: one grace period after the
     /// last frame refused for its tracks (C1, C2) or the last tracker error,
     /// whose faces no record holds. `CaptureTime` of `Duration::MAX` when the sum overflowed, so
@@ -170,9 +205,14 @@ struct Face {
     this_frame: Report,
     /// Never cleared: on a frame the policy accepted, the record took in a
     /// report of a track confirmed for the policy (the tracker's flag, or
-    /// the track's id in `inherited`). Only a confirmed record is kept past
-    /// the grace period.
+    /// the track's id in `inherited`, which a detection takes from a
+    /// confirmed record by place). Only a confirmed record is kept past the
+    /// grace period; this bit, never the track's flag, says whether the
+    /// record counts as confirmed.
     confirmed: bool,
+    /// Made while the run's exemption was open; kept for the record's life
+    /// (a record freed and made again takes the flag's value anew).
+    exempt: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -214,7 +254,7 @@ impl Face {
     /// The record a track starts, confirmed when the track is confirmed for
     /// the policy. A face first seen as a prediction counts as lost since
     /// the tracker's `lost_for`.
-    fn first_seen(track: &FaceTrack, now: CaptureTime, confirmed: bool) -> Face {
+    fn first_seen(track: &FaceTrack, now: CaptureTime, confirmed: bool, exempt: bool) -> Face {
         let (last_detected, this_frame) = match track.observation() {
             Observation::Detected(_) => (now, Report::Detected),
             Observation::Predicted { lost_for } => {
@@ -231,6 +271,7 @@ impl Face {
             last_detected,
             this_frame,
             confirmed,
+            exempt,
         }
     }
 
@@ -250,6 +291,12 @@ impl Face {
         }
         self.last_detected = now;
         self.this_frame = Report::Detected;
+    }
+
+    /// Whether the record counts: confirmed, or exempt. One that does not is
+    /// treated as not there: no region, not a found or held face.
+    fn counts(&self) -> bool {
+        self.confirmed || self.exempt
     }
 
     /// The region covered while the face is held or remembered.
@@ -323,6 +370,7 @@ impl CoverPolicy {
             inherited: [None; CoverPolicy::MAX_FACES],
             hold: None,
             masks: [MaskState::NONE; RECORDS],
+            light: SceneLight::new(),
             #[cfg(test)]
             never_refused: false,
         }
@@ -330,7 +378,10 @@ impl CoverPolicy {
 
     /// Decides the plan for `input`'s frame, writes it into `plan` (begun
     /// with `input.stamp`) and returns its policy, which equals
-    /// `plan.policy()`.
+    /// `plan.policy()`. A face that does not count (see the module's
+    /// invariants) gets no region, detected or held, and is not a found or
+    /// held face for the rows below; a plan while such a record is alive is
+    /// marked as never kept for the freeze.
     ///
     /// Gives `Neutral`, changing no record, for an inference error and for a
     /// capture time earlier than the last accepted one in the same
@@ -343,17 +394,22 @@ impl CoverPolicy {
     /// face, ends that window and opens a start-up window of one grace
     /// period from its first frame with tracks, and again from the first
     /// frame with tracks after a [`CoverPolicy::capture_silence`], during
-    /// which a frame with no face detected or held is `Neutral`. A `Covered`
+    /// which a frame with no face detected or held (whether it counts or
+    /// not) is `Neutral`. A `Covered`
     /// or `Holding` plan whose regions all fall outside the frame becomes
     /// `Neutral`. A record whose track was never confirmed (see
-    /// [`FaceTrack::confirmed`], or a detection of the track that ended a
-    /// confirmed remembered face) is freed once lost past the grace period;
+    /// [`FaceTrack::confirmed`], or confirmation inherited by place) is
+    /// freed once lost past the grace period;
     /// if the tracker still predicts that track within its own count of the
     /// grace period (which can be shorter than the policy's after frames the
     /// policy did not take in), the prediction makes the record again and
     /// it is held for the rest of that grace. Plans without the health-mask
     /// style (every region [`RegionDraw::AsStyle`](crate::RegionDraw::AsStyle), no stand request) and
     /// forgets that style's hold, if [`CoverPolicy::observe`] began one.
+    /// With [`Covering::Off`] every output these rules decide other than
+    /// `Neutral` becomes `NotCovering`, a plan with no region, while the
+    /// records advance exactly as with `On`; a frame whose regions would
+    /// all fall outside the frame is then `NotCovering`, not `Neutral`.
     /// Never panics and, with a plan of `MAX_REGIONS` capacity, never
     /// allocates.
     pub fn update(
@@ -379,6 +435,11 @@ impl CoverPolicy {
             return neutral(input.stamp, plan);
         }
         let output = self.decide(tracks, input, grace);
+        // After `decide`, so every Neutral cause above and the start-up wait
+        // keep their meaning and the records advance as under `On`.
+        if input.covering == Covering::Off && output != PolicyOutput::Neutral {
+            return not_covering(input.stamp, plan);
+        }
         self.fill(tracks, input, grace, output, plan)
     }
 
@@ -387,7 +448,7 @@ impl CoverPolicy {
     /// camera, [`CoverPolicy::capture_silence`] keeps what is remembered
     /// instead). It forgets every record, remembered faces included, and
     /// every confirmation taken by inheritance, by ending the run, so the
-    /// next frame starts as a new generation does. If
+    /// next frame starts as a new generation does, its exemption open. If
     /// `plan` was begun, it is begun again as `Neutral` with its own stamp, so a frame
     /// that arrives before the next update cannot be composed with the plan
     /// from before the error; a plan never begun is neutral already.
@@ -431,6 +492,7 @@ impl CoverPolicy {
     pub fn capture_silence(&mut self, plan: &mut CoverPlan) {
         if let Some(run) = &mut self.run {
             run.started = None;
+            run.exempting = true;
         }
         self.drop_hold();
         plan.clear_mask_poses();
@@ -468,11 +530,16 @@ impl CoverPolicy {
                 if self.hold.take().is_some() {
                     self.masks = [MaskState::NONE; RECORDS];
                 }
+                // Also when no feed comes in this generation (the style
+                // off, every landmark run failing): the earlier value and
+                // its averaging state are not kept.
+                self.light = SceneLight::new();
                 self.run = Some(Run {
                     generation,
                     started: None,
                     last: now,
                     neutral_until: None,
+                    exempting: true,
                 });
             }
         }
@@ -520,10 +587,12 @@ impl CoverPolicy {
     /// Brings the records up to this frame: drops inherited ids no track
     /// reports, sets the frame's reports, frees unconfirmed records lost past
     /// the grace period, ends every remembered face a detected box meets,
-    /// then gives each track its record or a free slot. Returns `false` when
-    /// a new track finds no free slot (row C2). On that frame the frees and
-    /// the inherited-id drops have happened; nothing else changes beyond the
-    /// per-frame reports, which every frame rewrites before reading them.
+    /// then gives each track its record or a free slot, and closes the
+    /// run's exemption when a confirmed record is detected. Returns `false`
+    /// when a new track finds no free slot (row C2). On that frame the frees
+    /// and the dropped inherited ids have happened; nothing else changes
+    /// beyond the per-frame reports, which every frame rewrites before
+    /// reading them, and the exemption stays as it was.
     fn record(&mut self, tracks: &[FaceTrack], input: &PolicyInput<'_>, grace: Duration) -> bool {
         let (now, margin) = (input.stamp.time(), input.margin);
         self.drop_unreported_inherited(tracks);
@@ -552,10 +621,37 @@ impl CoverPolicy {
         if needed > free {
             return false;
         }
-        // Only on a frame that ends the records, and before `apply` frees
-        // them and reads the table for this frame's tracks.
-        self.add_inherited(tracks, &ended, margin);
-        self.apply(tracks, placements, &ended, now)
+        // Only on a frame that takes the records in, and before `apply`
+        // frees the ended ones and reads the table for this frame's tracks.
+        self.add_inherited(tracks, placements, &ended, margin);
+        if !self.apply(tracks, placements, &ended, now) {
+            return false;
+        }
+        self.close_exemption();
+        true
+    }
+
+    /// Whether detected `track`'s record exists and does not count: the
+    /// plan builders skip a detected track only then. A detected track
+    /// without a record does not arise once `record` has taken the frame in:
+    /// every detected track is placed `Kept` (its record updated as
+    /// detected) or `New` (a record made from it), and a frame `record`
+    /// refuses is `Neutral` before any plan is filled. Were one to arise,
+    /// `fill` would push its region, and `decide`, which reads the records,
+    /// would not count it as a detected face. The lookup scans the fixed
+    /// array, as the records' other scans do.
+    fn detected_does_not_count(&self, track: &FaceTrack) -> bool {
+        self.faces.iter().flatten().any(|f| {
+            f.track == Some(track.id()) && matches!(f.this_frame, Report::Detected) && !f.counts()
+        })
+    }
+
+    /// Whether the plan of this frame may not be kept for the freeze: a
+    /// record that does not count is alive. Such a record is detected or
+    /// within its grace, since an unconfirmed record lost past the grace is
+    /// freed before the plan is filled.
+    fn not_for_freeze(&self) -> bool {
+        self.faces.iter().flatten().any(|f| !f.counts())
     }
 
     /// Whether `track` is confirmed for the policy: the tracker's flag, or
@@ -581,12 +677,26 @@ impl CoverPolicy {
     fn add_inherited(
         &mut self,
         tracks: &[FaceTrack],
+        placements: &[Placement],
         ended: &[bool; RECORDS],
         margin: CoverMargin,
     ) {
-        for track in tracks {
+        // A record is detected in this frame when a detected track is
+        // placed on it; `class` cannot tell before `apply` writes the
+        // reports.
+        let mut detected = [false; RECORDS];
+        for (track, placement) in tracks.iter().zip(placements) {
+            if let (true, Placement::Kept(at)) = (is_detected(track), placement)
+                && let Some(detected) = detected.get_mut(*at)
+            {
+                *detected = true;
+            }
+        }
+        for (track, placement) in tracks.iter().zip(placements) {
             let id = Some(track.id());
-            if self.inherited.contains(&id) || !self.inherits(track, ended, margin) {
+            let new = matches!(placement, Placement::New);
+            if self.inherited.contains(&id) || !self.inherits(track, new, ended, &detected, margin)
+            {
                 continue;
             }
             if let Some(slot) = self.inherited.iter_mut().find(|slot| slot.is_none()) {
@@ -595,18 +705,34 @@ impl CoverPolicy {
         }
     }
 
-    /// Whether `track` is detected and its box meets the region of a record
-    /// in `ended` that is confirmed: it then takes over that confirmation.
-    /// The region is the one `remembered_hit_by` tests, so a track inherits
-    /// exactly from the records its detection ends.
-    fn inherits(&self, track: &FaceTrack, ended: &[bool; RECORDS], margin: CoverMargin) -> bool {
+    /// Whether `track` is detected and takes over a confirmation: its box
+    /// meets the region of a confirmed record in `ended` (the region
+    /// `remembered_hit_by` tests, so a track inherits exactly from the
+    /// records its detection ends), or, when it makes a `new` record, the
+    /// region of a confirmed record that is held: neither ended nor
+    /// `detected` in this frame. The held record goes on as it was; a
+    /// detection beside a detected confirmed face takes nothing from it.
+    fn inherits(
+        &self,
+        track: &FaceTrack,
+        new: bool,
+        ended: &[bool; RECORDS],
+        detected: &[bool; RECORDS],
+        margin: CoverMargin,
+    ) -> bool {
+        let source = |(face, (ended, detected)): (&Option<Face>, (&bool, &bool))| {
+            let held = new && !*ended && !*detected;
+            (*ended || held)
+                && face.is_some_and(|f| {
+                    f.confirmed && f.region(margin).intersection(track.rect()).is_some()
+                })
+        };
         is_detected(track)
-            && self.faces.iter().zip(ended).any(|(face, ended)| {
-                *ended
-                    && face.is_some_and(|f| {
-                        f.confirmed && f.region(margin).intersection(track.rect()).is_some()
-                    })
-            })
+            && self
+                .faces
+                .iter()
+                .zip(ended.iter().zip(detected))
+                .any(source)
     }
 
     /// Frees every record that is not confirmed and is lost past the grace
@@ -691,8 +817,9 @@ impl CoverPolicy {
     }
 
     /// Updates the kept records, frees the ended ones and gives the new
-    /// tracks free slots. Returns `false` if a slot was missing after all,
-    /// which the count in `record` rules out.
+    /// tracks free slots; a new record is exempt while the run's exemption
+    /// is open. Returns `false` if a slot was missing after all, which the
+    /// count in `record` rules out.
     fn apply(
         &mut self,
         tracks: &[FaceTrack],
@@ -719,6 +846,7 @@ impl CoverPolicy {
                 clear_mask(holding, &mut self.masks, at);
             }
         }
+        let exempting = self.run.is_some_and(|run| run.exempting);
         let new = tracks.iter().zip(placements);
         for (track, _) in new.filter(|(_, p)| matches!(p, Placement::New)) {
             let confirmed = self.confirmed_for_policy(track);
@@ -726,10 +854,23 @@ impl CoverPolicy {
             let Some((at, slot)) = slots.find(|(_, slot)| slot.is_none()) else {
                 return false;
             };
-            *slot = Some(Face::first_seen(track, now, confirmed));
+            *slot = Some(Face::first_seen(track, now, confirmed, exempting));
             clear_mask(holding, &mut self.masks, at);
         }
         true
+    }
+
+    /// Closes the run's exemption when a confirmed record is detected in
+    /// this frame. Called after `apply`, so the records it made are exempt.
+    fn close_exemption(&mut self) {
+        let detected_confirmed = self
+            .faces
+            .iter()
+            .flatten()
+            .any(|f| f.confirmed && matches!(f.this_frame, Report::Detected));
+        if let (true, Some(run)) = (detected_confirmed, &mut self.run) {
+            run.exempting = false;
+        }
     }
 
     /// A detected box away from the record that holds its id is a new face
@@ -746,10 +887,13 @@ impl CoverPolicy {
         }
     }
 
-    /// Rows R1 to R9. Any detected or held face keeps the frame `Covered` or
-    /// `Holding` (R1, R2, R6); the face-lost setting applies only once none
-    /// is left (R3, R4, R8, R9), and not inside the start-up window, which
-    /// stays `Neutral` even with a face remembered (R7).
+    /// Rows R1 to R9. Any detected or held face that counts keeps the frame
+    /// `Covered` or `Holding` (R1, R2, R6); the face-lost setting applies
+    /// only once none is left (R3, R4, R8, R9), and not inside the start-up
+    /// window, which stays `Neutral` even with a face remembered (R7) while
+    /// no track is detected and no record is held, whether it counts or
+    /// not: a face that does not count turns the wait to the face-lost rows,
+    /// never to a grey frame.
     fn decide(
         &self,
         tracks: &[FaceTrack],
@@ -757,15 +901,25 @@ impl CoverPolicy {
         grace: Duration,
     ) -> PolicyOutput {
         let now = input.stamp.time();
-        let mut classes = self.faces.iter().flatten().map(|f| f.class(now, grace));
-        let held = classes.any(|c| c == Class::Held);
+        let (mut held_any, mut held, mut detected) = (false, false, false);
+        for face in self.faces.iter().flatten() {
+            match face.class(now, grace) {
+                Class::Held => {
+                    held_any = true;
+                    held |= face.counts();
+                }
+                Class::Detected => detected |= face.counts(),
+                Class::Remembered => {}
+            }
+        }
         if held {
             return PolicyOutput::Holding;
         }
-        if tracks.iter().any(is_detected) {
+        if detected {
             return PolicyOutput::Covered;
         }
-        if self.in_start_up(now, grace) {
+        let none_at_all = !held_any && !tracks.iter().any(is_detected);
+        if none_at_all && self.in_start_up(now, grace) {
             return PolicyOutput::Neutral;
         }
         // `Unknown` counts as "maybe present": only `Absent` passes through.
@@ -788,10 +942,12 @@ impl CoverPolicy {
             .is_none_or(|elapsed| elapsed <= grace)
     }
 
-    /// Begins `plan` under `output` and pushes every face's region: detected
-    /// faces with their landmarks, held and remembered ones enlarged and
-    /// without. A `Covered` or `Holding` plan left with no region (all of
-    /// them outside the frame) is begun again as `Neutral` (R10).
+    /// Begins `plan` under `output` and pushes the region of every face that
+    /// counts: detected faces with their landmarks, held and remembered ones
+    /// enlarged and without. While a record that does not count is alive the
+    /// plan is marked as never kept for the freeze. A `Covered` or `Holding`
+    /// plan left with no region (all of them outside the frame) is begun
+    /// again as `Neutral` (R10).
     fn fill(
         &self,
         tracks: &[FaceTrack],
@@ -807,6 +963,9 @@ impl CoverPolicy {
         let (now, margin) = (input.stamp.time(), input.margin);
         for track in tracks {
             if let Observation::Detected(landmarks) = track.observation() {
+                if self.detected_does_not_count(track) {
+                    continue;
+                }
                 let rect = cover_region_for(track.rect(), margin);
                 push(
                     plan,
@@ -814,12 +973,15 @@ impl CoverPolicy {
                 );
             }
         }
-        for face in self.faces.iter().flatten() {
+        for face in self.faces.iter().flatten().filter(|f| f.counts()) {
             let class = face.class(now, grace);
             if class != Class::Detected {
                 let region = CoverRegion::new(face.region(margin), face.region_track(class), None);
                 push(plan, region);
             }
+        }
+        if self.not_for_freeze() {
+            plan.set_not_for_freeze();
         }
         if plan.regions().is_empty() {
             return neutral(input.stamp, plan);
@@ -918,6 +1080,12 @@ fn clear_mask(holding: bool, masks: &mut [MaskState; RECORDS], at: usize) {
 fn neutral(stamp: FrameStamp, plan: &mut CoverPlan) -> PolicyOutput {
     plan.begin(stamp, PolicyOutput::Neutral);
     PolicyOutput::Neutral
+}
+
+/// Begins `plan` as `NotCovering` for `stamp`'s frame: no region, no stand.
+fn not_covering(stamp: FrameStamp, plan: &mut CoverPlan) -> PolicyOutput {
+    plan.begin(stamp, PolicyOutput::NotCovering);
+    PolicyOutput::NotCovering
 }
 
 /// Pushes `region` if it covers anything. An empty region or one wholly

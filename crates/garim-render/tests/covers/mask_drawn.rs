@@ -10,7 +10,7 @@
 //! frame drawn over an all-black camera and one over an all-white camera.
 
 use garim_core::test_support::{
-    fake_plan, fake_plan_standing, fixed_generation, region_drawn, set_mask_pose,
+    fake_plan, fake_plan_standing, fixed_generation, region_drawn, set_mask_light, set_mask_pose,
 };
 use garim_core::{
     CoverMargin, CoverPlan, CoverPolicy, CoverRegion, FaceLandmarks, FaceLostSetting, FacePose,
@@ -41,6 +41,10 @@ fn dental() -> FrameCover {
     cover_drawing(MaskShape::dental())
 }
 
+fn three_panel() -> FrameCover {
+    cover_drawing(MaskShape::three_panel())
+}
+
 /// `dental()` with the mask drawn in `colour`, given to `new` before the
 /// shape is given to `with_mask`.
 fn dental_in(colour: Bgr) -> FrameCover {
@@ -52,6 +56,19 @@ fn dental_in(colour: Bgr) -> FrameCover {
         },
     )
     .with_mask(MaskShape::dental())
+    .unwrap()
+}
+
+/// `dental_in` with the three-panel shape.
+fn three_panel_in(colour: Bgr) -> FrameCover {
+    cover(
+        frame_size(),
+        RenderSettings {
+            colour,
+            ..mask_hold()
+        },
+    )
+    .with_mask(MaskShape::three_panel())
     .unwrap()
 }
 
@@ -259,6 +276,7 @@ fn mask_draw_sends_neutral_frame_when_model_errors_or_times_out() {
         person: PersonSignal::Present,
         face_lost: FaceLostSetting::StrongBlur,
         margin: CoverMargin::Generous,
+        covering: garim_core::Covering::On,
     };
     let config = PolicyConfig::default();
     let token = policy.observe(&policy_input, &config, &mut plan);
@@ -650,7 +668,18 @@ fn touched_box(on_black: &Sent, on_white: &Sent) -> PixelRect {
 /// size, at turns up to 45 degrees.
 #[test]
 fn every_point_the_trust_test_passes_is_opaque_in_the_drawn_frame() {
-    let shape = MaskShape::dental().unwrap();
+    trust_test_passes_are_opaque(&MaskShape::dental().unwrap(), dental);
+}
+
+/// The same on the three-panel shape.
+#[test]
+fn every_point_the_trust_test_passes_is_opaque_in_the_three_panel_frame() {
+    trust_test_passes_are_opaque(&MaskShape::three_panel().unwrap(), three_panel);
+}
+
+/// The checks of the tests above: `shape` is asked, a cover made by `make`
+/// (with the same shape) draws.
+fn trust_test_passes_are_opaque(shape: &MaskShape, make: fn() -> FrameCover) {
     let black = uniform(frame_size(), [0, 0, 0, 0xFF]);
     let white = uniform(frame_size(), [0xFF; 4]);
     let width = frame_size().width();
@@ -665,8 +694,8 @@ fn every_point_the_trust_test_passes_is_opaque_in_the_drawn_frame() {
             &[drawn_as(rect(30, 0, 100, 90), FIRST)],
             &[(Slot::First, pose)],
         );
-        let on_black = sent(&mut dental(), &black, &plan);
-        let on_white = sent(&mut dental(), &white, &plan);
+        let on_black = sent(&mut make(), &black, &plan);
+        let on_white = sent(&mut make(), &white, &plan);
         assert!(!on_black.blurred_instead_of_mask);
         let mut passed = 0;
         for (x, y) in positions(touched_box(&on_black, &on_white)) {
@@ -733,6 +762,45 @@ fn one_face_plan(camera: &FrameBuffer) -> CoverPlan {
         &[drawn_as(rect(50, 15, 60, 60), FIRST)],
         &[(Slot::First, yawed(0.0, [0.0, 0.0, -40.0]))],
     )
+}
+
+/// The mean 8-bit luma of the pixels `opaque` marks, left of column 78
+/// and right of column 82 (the mask of `one_face_plan` is centred on
+/// column 80).
+fn halves(sent: &Sent, opaque: &[bool]) -> (f64, f64) {
+    let width = frame_size().width() as usize;
+    let (mut left, mut right) = ((0.0, 0.0), (0.0, 0.0));
+    for (i, [b, g, r, _]) in sent.pixels.iter().enumerate() {
+        let luma = 0.0722 * f64::from(*b) + 0.7152 * f64::from(*g) + 0.2126 * f64::from(*r);
+        let side = match i % width {
+            x if opaque[i] && x < 78 => &mut left,
+            x if opaque[i] && x > 82 => &mut right,
+            _ => continue,
+        };
+        *side = (side.0 + luma, side.1 + 1.0);
+    }
+    (left.0 / left.1, right.0 / right.1)
+}
+
+/// The scene light's sign from the plan to the pixels: the plan's light at
+/// +0.25 (lit from the picture's right) makes the mask's right half
+/// brighter than at 0 and than its own left half; at -0.25 the reverse.
+#[test]
+fn a_positive_value_brightens_the_masks_right_half() {
+    let camera = pattern(frame_size());
+    let drawn_at = |x: f32| {
+        let mut plan = one_face_plan(&camera);
+        set_mask_light(&mut plan, x);
+        sent(&mut white_dental(), &camera, &plan)
+    };
+    let opaque = opaque_set(white_dental, &one_face_plan(&camera));
+    let (left_0, right_0) = halves(&drawn_at(0.0), &opaque);
+    let (left_plus, right_plus) = halves(&drawn_at(0.25), &opaque);
+    let (left_minus, right_minus) = halves(&drawn_at(-0.25), &opaque);
+    assert!(right_plus > right_0 + 1.0, "{right_plus} {right_0}");
+    assert!(right_plus > left_plus + 1.0, "{right_plus} {left_plus}");
+    assert!(left_minus > left_0 + 1.0, "{left_minus} {left_0}");
+    assert!(left_minus > right_minus + 1.0, "{left_minus} {right_minus}");
 }
 
 /// Which pixels `plan` leaves alone with a fresh cover made by `make`:
@@ -879,12 +947,18 @@ mod goldens {
 
     /// `golden` with the dental mask drawn in `colour`.
     fn golden_in(colour: Bgr, name: &str, regions: &[CoverRegion], poses: &[(Slot, FacePose)]) {
+        golden_with(dental_in(colour), name, regions, poses);
+    }
+
+    /// The golden of `cover`'s frame over the pattern.
+    fn golden_with(
+        mut cover: FrameCover,
+        name: &str,
+        regions: &[CoverRegion],
+        poses: &[(Slot, FacePose)],
+    ) {
         let camera = pattern(frame_size());
-        let drawn = sent(
-            &mut dental_in(colour),
-            &camera,
-            &plan_for(&camera, regions, poses),
-        );
+        let drawn = sent(&mut cover, &camera, &plan_for(&camera, regions, poses));
         assert_eq!(drawn.fallback, None, "{name}");
         insta::with_settings!({ snapshot_path => "../snapshots", prepend_module_to_snapshot => false }, {
             insta::assert_binary_snapshot!(&format!("{name}.pam"), pam(&drawn.pixels));
@@ -1015,5 +1089,73 @@ mod goldens {
     #[test]
     fn frame_cover_dental_swatch_black() {
         swatch_golden("frame_cover_dental_swatch_black", BLACK);
+    }
+
+    // The three-panel shape (its ear cords, flat maps) at the dental goldens'
+    // faces and poses, in the default colour and in each swatch.
+
+    fn three_panel_golden(name: &str, regions: &[CoverRegion], poses: &[(Slot, FacePose)]) {
+        golden_with(three_panel_in(COLOUR), name, regions, poses);
+    }
+
+    fn three_panel_swatch_golden(name: &str, hex: u32) {
+        let (regions, poses) = one_face();
+        golden_with(three_panel_in(swatch(hex)), name, &regions, &poses);
+    }
+
+    #[test]
+    fn frame_cover_three_panel_one_face() {
+        let (regions, poses) = one_face();
+        three_panel_golden("frame_cover_three_panel_one_face", &regions, &poses);
+    }
+
+    #[test]
+    fn frame_cover_three_panel_two_faces_overlapping() {
+        let (regions, poses) = two_faces_overlapping();
+        three_panel_golden(
+            "frame_cover_three_panel_two_faces_overlapping",
+            &regions,
+            &poses,
+        );
+    }
+
+    #[test]
+    fn frame_cover_three_panel_masked_beside_blurred() {
+        let (regions, poses) = masked_beside_blurred();
+        three_panel_golden(
+            "frame_cover_three_panel_masked_beside_blurred",
+            &regions,
+            &poses,
+        );
+    }
+
+    #[test]
+    fn frame_cover_three_panel_swatch_white() {
+        three_panel_swatch_golden("frame_cover_three_panel_swatch_white", WHITE);
+    }
+
+    #[test]
+    fn frame_cover_three_panel_swatch_beige() {
+        three_panel_swatch_golden("frame_cover_three_panel_swatch_beige", BEIGE);
+    }
+
+    #[test]
+    fn frame_cover_three_panel_swatch_pink() {
+        three_panel_swatch_golden("frame_cover_three_panel_swatch_pink", PINK);
+    }
+
+    #[test]
+    fn frame_cover_three_panel_swatch_blue() {
+        three_panel_swatch_golden("frame_cover_three_panel_swatch_blue", BLUE);
+    }
+
+    #[test]
+    fn frame_cover_three_panel_swatch_sky() {
+        three_panel_swatch_golden("frame_cover_three_panel_swatch_sky", SKY);
+    }
+
+    #[test]
+    fn frame_cover_three_panel_swatch_black() {
+        three_panel_swatch_golden("frame_cover_three_panel_swatch_black", BLACK);
     }
 }

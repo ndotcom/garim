@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The 3D mask drawn into the output: the raster of `mask_geometry`'s
-//! posed mesh, shaded with a fixed light at a constant level in the
-//! colour the user picked ([`mask_colour`]), with
+//! posed mesh, shaded at a constant level in the colour the user picked
+//! ([`mask_colour`]) under a key light that follows the scene's light
+//! ([`light_for`] of the plan's `CoverInput::mask_light`), with
 //! the folds its maps carry, blended into BGRA8 by its sub-sample
 //! coverage, and its ear cords.
 //!
@@ -28,7 +29,7 @@
 //!   and [`MaskStrip::new`].
 //! - `f32` with basic operations and `sqrt` only: no `powf`, `exp`, `powi`
 //!   or `mul_add` at run time (the tone curve is the table of
-//!   `tone_table.rs`, the sRGB decode that of `lin_table.rs`; x^8 is
+//!   `tone_table.rs`, the sRGB decode `garim_core::SRGB_TO_LINEAR`; x^8 is
 //!   three squarings), so the output is the same
 //!   on every platform.
 //! - No panicking index and no `unwrap`; a frame that does not match is
@@ -49,7 +50,6 @@
 //!   cover calls on a new capture generation and when it is told to forget
 //!   poses; ADR-0025).
 
-mod lin_table;
 mod tone_table;
 
 #[cfg(test)]
@@ -57,7 +57,8 @@ mod tone_table;
 mod tests;
 
 use garim_core::{
-    CAMERA_TAN_HALF_FOV, FacePose, FrameMut, FrameSize, PixelFormat, StageError, project,
+    CAMERA_TAN_HALF_FOV, FacePose, FrameMut, FrameSize, MASK_LIGHT_X_MAX, PixelFormat,
+    SRGB_TO_LINEAR as LIN, StageError, project,
 };
 
 use crate::frame_cover::RETRY;
@@ -68,7 +69,6 @@ use crate::mask_geometry::{
     Facing, HeadProxy, MaskMesh, MaskShape, PosedBuffers, PosedMask, Snapped, pose_mask,
 };
 use crate::settings::{Bgr, MASK_WHITE};
-use lin_table::LIN;
 use tone_table::{TONE, X_MAX};
 
 /// The dental mask's base colour for the picked colour `picked`: linear,
@@ -133,16 +133,64 @@ const BACK_ALBEDO: f32 = 0.85;
 const COLOUR: [f32; 3] = [0.854_99, 0.863_16, 0.879_62];
 /// Luma weights in B, G, R order.
 const LUMA: [f32; 3] = [0.0722, 0.7152, 0.2126];
-/// The fixed light, camera space (x right, y up, z to the viewer):
-/// (0.15, 0.7, 0.7) normalised. A light whose y is below `KEY_UP` would
-/// be raised to it and normalised again; this one is above it.
-const LIGHT: [f32; 3] = [0.149_812_85, 0.699_126_64, 0.699_126_64];
-/// The least elevation of the key light (see `LIGHT`).
+/// The least up part of the key light (camera space: x right, y up, z to
+/// the viewer), [`light_for`]'s floor.
 const KEY_UP: f32 = 0.35;
-const _: () = assert!(
-    LIGHT[1] >= KEY_UP,
-    "the fixed light is above its least elevation"
-);
+/// The mask's light, camera space, for the scene light's value `x` and a
+/// head at `translation_cm` (ADR-0025's amendment). A value that is not
+/// finite is taken as 0 and the rest clamped to ±`MASK_LIGHT_X_MAX`. The
+/// base light `[x, y, y]`, `y = sqrt((1 - x²) / 2)`, is lit as for a head
+/// on the camera's axis; it is turned by the shortest rotation that takes
+/// the axis (0, 0, -1) onto the ray to the head, so that a head facing the
+/// camera from anywhere in the frame is lit as one at the centre (no
+/// rotation when the translation is not finite, zero, or not in front of
+/// the camera). Then the floor: an up part under `KEY_UP` is raised to it
+/// and the other two scaled to keep the unit length. Always of unit length
+/// within rounding; basic operations and `sqrt` only.
+pub(crate) fn light_for(x: f32, translation_cm: [f32; 3]) -> [f32; 3] {
+    let x = if x.is_finite() { x } else { 0.0 };
+    let x = x.clamp(-MASK_LIGHT_X_MAX, MASK_LIGHT_X_MAX);
+    let y = ((1.0 - x * x) / 2.0).sqrt();
+    let base = [x, y, y];
+    let light = toward_the_ray(base, translation_cm).unwrap_or(base);
+    above_the_floor(light)
+}
+
+/// `light` turned by the shortest rotation taking the axis (0, 0, -1) onto
+/// the unit ray `b` to the head, in Rodrigues' form: with `v = axis × b`
+/// and `c = axis · b`, `R l = c l + v × l + v (v · l) / (1 + c)`. `None`
+/// when the translation is not finite, its length is zero or not finite,
+/// or the head is not in front of the camera (`t_z >= 0`, where `c <= 0`).
+fn toward_the_ray(light: [f32; 3], t: [f32; 3]) -> Option<[f32; 3]> {
+    let length = dot(t, t).sqrt();
+    let in_front = t[2] < 0.0;
+    if !(in_front && length > 0.0 && length.is_finite()) {
+        return None;
+    }
+    let b = t.map(|v| v / length);
+    let v = [b[1], -b[0], 0.0];
+    let c = -b[2];
+    let along = dot(v, light) / (1.0 + c);
+    Some(add(
+        add(scaled(light, c), cross(v, light)),
+        scaled(v, along),
+    ))
+}
+
+/// `light` with its up part at least `KEY_UP`, of unit length.
+fn above_the_floor(light: [f32; 3]) -> [f32; 3] {
+    let [a, up, b] = light;
+    if up >= KEY_UP {
+        return light;
+    }
+    let side = a * a + b * b;
+    let rest = 1.0 - KEY_UP * KEY_UP;
+    if side == 0.0 {
+        return [0.0, KEY_UP, rest.sqrt()];
+    }
+    let k = (rest / side).sqrt();
+    [a * k, KEY_UP, b * k]
+}
 /// The cord's flat colour factor: 0.9 x (AMBIENT x 1.1 + DIFFUSE x 0.6).
 const CORD_LEVEL: f32 = 0.9 * (AMBIENT * 1.1 + DIFFUSE * 0.6);
 
@@ -407,19 +455,24 @@ pub(crate) struct Prepared<'m, 'b> {
     size: FrameSize,
     area: PixelBox,
     scale: f32,
+    /// The key light, camera space, of unit length ([`light_for`]).
+    light: [f32; 3],
 }
 
 /// Poses `shape`'s mask by `pose` for a frame of `size` into `slot` (built
 /// for `shape.draw()`) and decides whether it can be drawn. Writes no
 /// pixel. The mesh and head proxy are those `MaskShape::covers` reads, so
-/// the drawn mask's coverage is the trust test's.
+/// the drawn mask's coverage is the trust test's. The mask is lit by
+/// [`light_for`] of the scene light's value `light_x` and the pose's
+/// translation, computed here once.
 pub(crate) fn prepare_mask<'b>(
     shape: &MaskShape,
     pose: &FacePose,
     size: FrameSize,
+    light_x: f32,
     slot: &'b mut MaskSlot,
 ) -> Result<Prepared<'static, 'b>, MaskRefused> {
-    prepare(shape.draw(), shape.proxy(), pose, size, slot)
+    prepare(shape.draw(), shape.proxy(), pose, size, light_x, slot)
 }
 
 /// [`prepare_mask`] on an asset and proxy given apart: for the tests' hand
@@ -429,6 +482,7 @@ fn prepare<'m, 'b>(
     proxy: &HeadProxy,
     pose: &FacePose,
     size: FrameSize,
+    light_x: f32,
     slot: &'b mut MaskSlot,
 ) -> Result<Prepared<'m, 'b>, MaskRefused> {
     let MaskSlot {
@@ -467,6 +521,7 @@ fn prepare<'m, 'b>(
         size,
         area,
         scale: pose.scale(),
+        light: light_for(light_x, pose.translation_cm()),
     })
 }
 
@@ -655,7 +710,7 @@ fn draw_strip(
             if corners.triangle != Some(hit.triangle) {
                 corners = Corners::of(asset, prepared, &hit);
             }
-            let shaded = shade(asset, colour, &corners, &hit);
+            let shaded = shade(asset, colour, prepared.light, &corners, &hit);
             let bytes = line.get_mut(4 * x..4 * x + 4).ok_or(RETRY)?;
             blend(bytes, shaded, hit.coverage);
             opaque = opaque.saturating_add(u32::from(hit.coverage == 4));
@@ -815,10 +870,17 @@ fn texel(maps: &MaskMaps<'_>, at: [f32; 2]) -> Texel {
 }
 
 /// The mask's colour at one fragment, as 8-bit sRGB in B, G, R order, for
-/// the base `colour` (linear, B, G, R): the prototype renderer's shading
-/// term by term (ambient with hemisphere and occlusion, wrapped diffuse
-/// with the horizon self-shadow, sheen, fuzz).
-fn shade(asset: &MaskAsset<'_>, colour: [f32; 3], corners: &Corners, hit: &Hit) -> [u8; 3] {
+/// the base `colour` (linear, B, G, R) under the key `light` (camera
+/// space, unit length): the prototype renderer's shading term by term
+/// (ambient with hemisphere and occlusion, wrapped diffuse with the horizon
+/// self-shadow, sheen, fuzz).
+fn shade(
+    asset: &MaskAsset<'_>,
+    colour: [f32; 3],
+    light: [f32; 3],
+    corners: &Corners,
+    hit: &Hit,
+) -> [u8; 3] {
     let s = surface(corners, hit);
     let t = texel(&asset.maps, s.map);
     let view = normalise(s.position.map(|v| -v));
@@ -833,12 +895,12 @@ fn shade(asset: &MaskAsset<'_>, colour: [f32; 3], corners: &Corners, hit: &Hit) 
         np = np.map(|v| -v);
         albedo *= BACK_ALBEDO;
     }
-    let vis = self_shadow(dot(ex, LIGHT), dot(ev, LIGHT), dot(n, LIGHT), t.horizon);
+    let vis = self_shadow(dot(ex, light), dot(ev, light), dot(n, light), t.horizon);
     let ao =
         (1.0 - FOLD_AO * (1.0 - t.fold.clamp(0.0, 1.0))) * (1.0 - BAKED_AO * (1.0 - s.occlusion));
     let hemi = 1.0 + HEMI * (1.25 * (0.55 + 0.45 * (0.5 + 0.5 * np[1])) - 1.0);
-    let diffuse = ((dot(np, LIGHT) + WRAP) / (1.0 + WRAP)).clamp(0.0, 1.0);
-    let half = normalise(add(LIGHT, view));
+    let diffuse = ((dot(np, light) + WRAP) / (1.0 + WRAP)).clamp(0.0, 1.0);
+    let half = normalise(add(light, view));
     let sheen = eighth(dot(np, half).clamp(0.0, 1.0));
     let grazing = 1.0 - dot(np, view).clamp(0.0, 1.0);
     let fuzz = grazing * grazing * grazing;

@@ -23,7 +23,11 @@ generated `src/garim_transport.h` (from `cbindgen.toml` in
 `crates/garim-vcam`, compared with the Rust constant `CAMERA_CLSID` by a
 garim-vcam test); `src/identity.h` writes the same GUID as `kCameraClsid`
 for COM, and `tests/transport_layout_test.cpp` checks that the two agree.
-`scripts/register.ps1` reads the text from the header.
+`scripts/register.ps1` reads the text from the header. The installer's
+script, `installer/garim.iss`, holds a copy of the text as a literal,
+which `the_class_id_is_a_literal_equal_to_the_header_s` in
+`scripts/tests/installer_scripts.tests.ps1` holds equal to the header's
+(case, braces and digits).
 
 ## Layout
 
@@ -54,8 +58,10 @@ Needs Visual Studio 2022 17.11 or later, or a later Visual Studio (linker
 14.41 or later, for the Arm64X link), with the C++ tools for x64, x86, ARM64
 and ARM64EC, and the CMake that ships with it. `build.ps1` takes the newest
 installed Visual Studio, the generator its CMake lists for that major
-version, and prints both. The guest builds with 17.14; the CI runners have
-Visual Studio 18. The Windows SDK and the C++ standard library are the only
+version, and prints both. The guest builds with 17.14; the CI runners
+`windows-latest` and `windows-11-arm` have Visual Studio 18, and
+`windows-2022` has Visual Studio 2022, which builds all four trees there
+too. The Windows SDK and the C++ standard library are the only
 dependencies. The CRT is
 linked statically (`/MT`), so the DLLs need no runtime installed into the
 consumer's process. Flags: C++17, `/W4 /WX /permissive- /guard:cf`, and
@@ -409,25 +415,51 @@ tick would take it after its own beat, outside every lock. The decision then rea
    no shell window); `TokenElevationTypeFull` (an elevated consumer; with
    UAC off the type is Default and is not refused); a restricted token;
    registry virtualization enabled;
-3. the host's path: `HKLM\SOFTWARE\Garim`, value `HostPath`, `REG_SZ` only,
-   read in the 64-bit view (also from the x86 DLL); a drive-letter path
-   (`X:\...`) on a fixed local disk (`GetDriveTypeW` of `X:\` is
-   `DRIVE_FIXED`), no quote, ending in `garim-app.exe`. Nothing starting
+3. the host's path, from the installed layout (ADR-0021, "Where the host
+   is"). Program Files is Windows' value `ProgramFilesDir` under
+   `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion`, `REG_SZ` only, read
+   in the 64-bit view (also from the x86 DLL) with no expansion; its text,
+   with at most one trailing backslash taken off, must be a drive-letter
+   path `X:\` and more, with no `/`, no doubled backslash and no `.` or
+   `..` component. A start is tried only when the full path of the
+   filter's own module (`GetModuleFileNameW`) is exactly
+   `<Program Files>\Garim\filters\<file>`, compared ignoring case and in no
+   other spelling (no `\\?\`, no 8.3 name where Windows' text has the long
+   one); a copy of the filter anywhere else (a development build, a
+   per-user registration of a copy) starts nothing. The host started is
+   `<Program Files>\Garim\garim-app.exe`, built from Windows' value and
+   never from the module's path, and that path must be on a fixed local
+   disk (`GetDriveTypeW` of `X:\` is `DRIVE_FIXED`), with no quote, ending
+   in `garim-app.exe`. Nothing starting
    with `\\` (a share, `\\?\`, `\\.\`), no mapped network drive and no
    removable drive: a host on a share would make the consumer open a
    network connection, and the path must name the same file for as long as
    the installation lasts, which a removable drive does not promise (it can
    go, or come back under another letter, while readers run). The check
    reads the path's text and the drive's type only: a link (a junction, a
-   symbolic link) inside the path is not followed. Only an administrator
-   writes the value and the directory it names. The names are `GARIM_HOST_PATH_KEY`,
-   `GARIM_HOST_PATH_VALUE` and `GARIM_HOST_FILE_NAME` in the generated
-   header, provisional until ADR-0019's installer design.
+   symbolic link) inside the path is not followed. What keeps the started
+   file Garim's is that only an administrator writes under Program Files,
+   with two limits. Windows keeps drive letters per logon session, and a
+   program already running as the user may be able to change what `C:\`
+   means for that user's own programs (the documented call refuses to
+   redefine an existing name outside LocalSystem; a direct way was
+   described by Project Zero in 2015 and was not verified on current
+   Windows); such a program can start any program itself. And file
+   virtualization applies to legacy 32-bit programs, which is one reason
+   row 2 refuses a token with virtualization enabled. Setup installs into
+   `{commonpf64}\Garim`, Inno Setup's name for the same value, with
+   `UsePreviousAppDir=no` and `DisableDirPage=yes`, and refuses a
+   directory given by `/DIR=` (its refusal `dir`); it writes nothing for
+   this. The names are `GARIM_INSTALL_DIRECTORY_NAME`,
+   `GARIM_FILTERS_DIRECTORY_NAME` and `GARIM_HOST_FILE_NAME` in the
+   generated header, and `setup_installs_where_the_filter_looks` pins
+   `garim.iss` to them. A value Setup accepts and the filter refuses
+   (`REG_EXPAND_SZ`, another spelling) means no start and nothing else.
 
 The pacing word is asked first, and the process token is opened only by the
 session row, so a run inside another filter's gap reads nothing. The
-decision (token facts, the shell window's process, one registry read, one
-allocation) would run on the streaming thread once per run; the first look at
+decision (token facts, the shell window's process, one registry read, the
+module's own path, one allocation) would run on the streaming thread once per run; the first look at
 the shell window loads user32 there and makes that thread a GUI thread.
 Only the creation of the process would run off it, on the thread pool.
 
@@ -454,8 +486,7 @@ one-instance lock, writes one log line and ends at once, with no window and
 nothing shown: exit code 0 whether it took the lock or another Garim holds
 it, 1 when the lock could not be tried. So a reader whose filter started the
 host would show the neutral frame for the allowance and then "Garim is not
-running". The installer
-writes the value only once every gate ADR-0019 lists for it is met (its note
+running". The call is added only once ADR-0019's conditions hold (its note
 of 2026-12-02 on where the host is). userenv and user32 are loaded from System32
 when first needed; the DLLs import neither.
 
@@ -510,11 +541,12 @@ look: if the host has gone to rest meanwhile, the consumer may keep the last
 host frame of the run before for up to the freshness limit plus one tick
 more.
 
-No switch. The shipped filter makes no call to the step, so no value, no
-setting and no build option turns a start on; with the call restored, both
-that call and the HKLM value would be needed, and nothing writes the value
-until the installer does. There is no seam in any build: the tests pass
-their own registry key, facts and submitter to the same functions.
+No switch but the call. The shipped filter makes no call to the step, so
+no value, no setting and no build option turns a start on; with no value
+of Garim's to write, the call is the switch, and every installation would
+start the host from the moment it exists. There is no seam in any build:
+the tests pass their own registry key, facts, drive lookup and submitter
+to the same functions.
 
 What is tested where:
 
@@ -537,19 +569,34 @@ What is tested where:
   `CI` set, a missing variable, no shell window, an AppContainer that
   cannot be made, an HKLM key that cannot be written or a job that allows
   no breakaway fails the test instead of skipping it.
-- `host_start_test`, the product's whole step, on a GitHub-hosted runner
-  only (`CI` set, `GITHUB_ACTIONS` `true` and `RUNNER_ENVIRONMENT`
-  `github-hosted`; elsewhere it prints "NOT TESTED here" with the condition
-  that does not hold, and where it runs and passes it prints "RAN here"; CI
-  shows that line with `ctest -V`). A test killed from outside leaves the
-  key, and the next run then fails at "exists already" without writing,
-  which is why only a runner thrown away after the job runs it. It
-  creates `HKLM\SOFTWARE\Garim` with `HostPath` naming the copied child,
-  failing without writing anything if the key exists already, and deletes
-  both on every exit path; `product_start_step` must submit, the child must
-  report the argument alone and this process as its parent, the word must
-  hold the stamp, and a second step inside the gap must be "not yet" and
-  leave the process's handle count as it was. It is the only test that uses the module's process-wide pacing word.
+- `host_start_test`, the installed layout: the text rule on its own
+  (accepted, case, other places, other spellings, the file part, Windows'
+  text, a host path that does not fit); `ProgramFilesDir` as the product
+  reads it, equal to `%ProgramW6432%` (else `%ProgramFiles%`) and, in a
+  WOW64 process, not the 32-bit view's; and the whole read from
+  `garim-start-probe.dll`, a DLL with the filter's code and one export,
+  copied as `%TEMP%\garim-probe-<pid>\pf\Garim\filters\`, with a test
+  key in HKLM's 64-bit view standing for Windows' value: accepted with the
+  value in lower case and the probe loaded by its path in upper case (the
+  module path Windows reports is printed), with a trailing backslash; refused
+  for a sibling folder, with the environment's Program Files variables
+  naming the probe's folder, and with a drive lookup that says "not fixed".
+  A run killed from outside leaves the test key
+  `HKLM\SOFTWARE\GarimTest-<pid>-probe` (one value, a path under the
+  temporary directory) and the tree under `%TEMP%`: the next run removes
+  the tree, and the key stays until it is removed by hand, as the HKLM
+  test key of the 64-bit view test does (a test key is deleted only by
+  the test that made it, when it returns).
+- `host_start_test`, the product's own step, on every machine: the test's
+  image is not under Program Files, so it refuses (`NoPath`, or the
+  refusal of this process's token), submits nothing, leaves the word at
+  zero, and a second step inside the gap is "not yet" and leaves the
+  process's handle count as it was. It is the only test that uses the
+  module's process-wide pacing word. A start through the product's own
+  step is not run by any test until the call is added (one of ADR-0019's
+  conditions); `start_step` with fakes, `submit_start` and the real starts
+  above stand for it, and `installer_scripts.tests.ps1` holds the three
+  product functions' bodies to their expected text.
 - `frame_source_test`: when a run wants a start, and what decides it
   (absence, served, decided, a new run); `frame_reader_test`: which
   placeholder, over the wait state and the word.
@@ -557,13 +604,17 @@ What is tested where:
   reader (a token with virtualization enabled cannot be built by a test);
   the guest asserts it in a process started with such a token
   (`host_start_test --expect-virtualized`).
-- Where the rows are read. The hosted CI runners (`windows-latest`,
-  `windows-11-arm`) are a logged-on desktop (session 2, a shell window, in a
+- Where the rows are read. The hosted CI runners `windows-latest` and
+  `windows-11-arm` are a logged-on desktop (session 2, a shell window, in a
   job that kills on close and allows breakaway) with account control off:
   high integrity, elevation type Default, the session's user; no row
   refuses there, and the Full type and a filtered medium token are not
-  present. The test guest runs the tests over SSH in session 0 (no shell
-  window: the session row, and the shell-less "another user"), and on a
+  present. The third hosted runner, `windows-2022` (Windows Server 2022,
+  x64), runs the same tests with `CI` set; its session, shell window, job,
+  integrity and account control have not been read there, so the
+  description above is not claimed for it. The test guest runs the tests
+  over SSH in session 0 (no shell window: the session row, and the
+  shell-less "another user"), and on a
   logged-on desktop through an interactive scheduled task: as a standard
   user (medium, elevation type Default, the session's user, no
   refusal; a copy with virtualization enabled refuses at that row), and as
@@ -585,9 +636,16 @@ elsewhere together and run there.
 
 - Written from Microsoft's DirectShow documentation, not the base classes.
   Three functions are adapted from libdshowcapture (LGPL-2.1-or-later, see
-  `THIRD_PARTY.md`; the upstream notice is repeated in the two source files):
+  `THIRD_PARTY.md`; the upstream notice is repeated in the two source files,
+  with the date of the adaptation):
   the `VIDEO_STREAM_CONFIG_CAPS` filling (with a 1 s maximum interval), the
-  `IKsPropertySet::Get` pin-category answer and `QuerySupported`.
+  `IKsPropertySet::Get` pin-category answer and `QuerySupported`. Garim
+  takes the adapted code under version 3 of that licence, as its "any later
+  version" allows, and conveys it in the GPL-3.0-or-later filter with none
+  of version 3's additional permissions; the two texts are
+  `platform/windows/LICENSES/LGPL-2.1-or-later.txt` and
+  `platform/windows/LICENSES/LGPL-3.0-or-later.txt`, installed under
+  `licenses\` by those file names.
 - Live source, as Microsoft's "Filter States" page describes it: no sample
   while paused, `GetState` answers `VFW_S_CANT_CUE`. The streaming thread
   exists from the first Run to Stop; a filter that is loaded but not run has
@@ -814,10 +872,14 @@ prepare and check it; none builds anything.
   (`-Filters`), what `models/MANIFEST.toml` names (the manifest, and for
   each model its file, `LICENSE`, `NOTICE` if any and `MODEL_CARD.md`;
   nothing else under `models/`), and the licence texts under `licenses\`
-  at their repository paths (`THIRD_PARTY_LICENSES.html` must have been
-  generated first). It also writes `licenses\SOURCE.txt`, one line
-  `<repository URL> <tag>` naming where this version's source is
-  (`-SourceUrl`, required, and the tag `v<version>`). No file of
+  (the assets' and the models' at their repository paths; `LICENSE`,
+  `THIRD_PARTY.md`, `THIRD_PARTY_LICENSES.html`, `LGPL-2.1-or-later.txt`
+  and `LGPL-3.0-or-later.txt` directly under it; ONNX Runtime's under
+  `onnxruntime\`; Inno Setup's under `inno-setup\` when a Setup program is
+  compiled; `THIRD_PARTY_LICENSES.html` must have been generated first).
+  It also writes `licenses\SOURCE.txt`, one line `<repository URL> <tag>`
+  naming where this version's source is (`-SourceUrl`, required, and the
+  tag `v<version>`). No file of
   Microsoft's C++ runtime is staged: the host must be built with the
   static C runtime (`+crt-static`), the filters already link theirs
   statically, and `onnxruntime.dll` needs the Microsoft C++ runtime
@@ -929,7 +991,7 @@ timings and HRESULTs only; they are development tools and are not translated.
 | `a_host_started_below_medium_exits_before_the_instance_check` | `garim-app`: `start.rs`'s test of that name (a start refused below medium exits with 1 and opens no window) and `main.rs`'s `the_lock_is_not_tried_below_medium` (the refusal comes before the lock is tried) |
 | `a_filter_below_medium_starts_no_host` | `host_start_test` |
 | `a_killed_readers_record_is_freed_and_a_slow_reader_claims_again` | in two parts (ADR-0021's amendment): the probe's `a_killed_readers_record_is_freed`, and `reader_record_test`'s `a_freed_record_is_claimed_anew_with_wake`; a slow reader is not freed in a graph, which the probe's `a_graph_at_one_frame_a_second_is_never_freed` asserts |
-| the test graph in CI that reads frames a test host writes | the `windows-dshow` job's "graph with the test host": x64 and x86 on Intel; ARM64, x64 (ARM64EC in the Arm64X DLL) and x86 emulated on ARM |
+| the test graph in CI that reads frames a test host writes | the `windows-dshow` job's "graph with the test host": x64 and x86 on Intel (`windows-latest`) and on `windows-2022`; ARM64, x64 (ARM64EC in the Arm64X DLL) and x86 emulated on ARM |
 
 ## What was shown
 

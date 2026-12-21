@@ -7,7 +7,6 @@ use super::*;
 use crate::error::{CaptureErrorKind, Recovery, Stage};
 use crate::frame::{Frame, FrameBuffer, FrameSize, PixelFormat};
 use crate::output::{OutputLoan, compose};
-use crate::signal::WholeFrameFill;
 use crate::test_support::{FakeCover, fixed_generation};
 use crate::track::{FaceLandmarks, LandmarkPoint};
 use proptest::prelude::*;
@@ -17,10 +16,9 @@ const WIDTH: u32 = 640;
 const HEIGHT: u32 = 480;
 const GRACE: u64 = 500;
 
-const SETTINGS: [FaceLostSetting; 5] = [
+const SETTINGS: [FaceLostSetting; 4] = [
     FaceLostSetting::StrongBlur,
-    FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
-    FaceLostSetting::WholeFrameCover(WholeFrameFill::Image),
+    FaceLostSetting::WholeFrameCover,
     FaceLostSetting::ShowAsIs,
     FaceLostSetting::Freeze,
 ];
@@ -94,6 +92,7 @@ struct Rig {
     person: PersonSignal,
     face_lost: FaceLostSetting,
     margin: CoverMargin,
+    covering: Covering,
 }
 
 impl Rig {
@@ -112,6 +111,7 @@ impl Rig {
             person: PersonSignal::Unknown,
             face_lost: FaceLostSetting::default(),
             margin: CoverMargin::default(),
+            covering: Covering::On,
         }
     }
 
@@ -135,6 +135,7 @@ impl Rig {
             person: self.person,
             face_lost: self.face_lost,
             margin: self.margin,
+            covering: self.covering,
         };
         let output = self
             .policy
@@ -1112,16 +1113,22 @@ fn tracks_of(draws: &[Draw]) -> Vec<FaceTrack> {
 }
 
 /// What a frame needs to be judged, with the oracle's own view of which
-/// faces were detected or are within their grace period.
+/// faces were detected or are within their grace period and which of them
+/// surely count (ADR-0004's second amendment of 2026-12-20).
 struct Judged<'a> {
     output: PolicyOutput,
     plan: &'a CoverPlan,
     tracks: &'a [FaceTrack],
     person: PersonSignal,
-    face_seen_or_held: bool,
-    /// The oracle's last detected box of every face detected within the
+    /// A face that surely counts is detected in the frame or within its
     /// grace period.
-    held_boxes: &'a [PixelRect],
+    counting_seen_or_held: bool,
+    /// The oracle's last detected box of every face detected within the
+    /// grace period, with whether it surely counts.
+    held_boxes: &'a [Held],
+    /// No earlier frame of the generation reported a confirmed track, so
+    /// every record the policy holds was made while its exemption was open.
+    surely_open: bool,
     generation: u64,
     now: u64,
     margin: CoverMargin,
@@ -1130,23 +1137,53 @@ struct Judged<'a> {
     in_order: bool,
 }
 
+impl Judged<'_> {
+    /// Whether the record of detected `track` surely counts: its track is
+    /// confirmed (the record takes that in on any frame the policy takes
+    /// in), or every record was made while the exemption was open.
+    fn surely_counts(&self, track: &FaceTrack) -> bool {
+        track.confirmed() || self.surely_open
+    }
+}
+
 /// The oracle's bookkeeping, from the input sequence alone: per id, the
 /// last detection time (or the one a first prediction implies), and the last
-/// detected box of at least 2x2 with its own detection time. A frame earlier
-/// than the last accepted one changes nothing (T1). Smaller boxes are not
-/// checked as held: no real detection is that small, and a region grown from
-/// one would cover next to nothing anyway.
+/// detected box of at least 2x2 with its own detection time and whether that
+/// detection surely counted. A frame earlier than the last accepted one
+/// changes nothing (T1). Smaller boxes are not checked as held: no real
+/// detection is that small, and a region grown from one would cover next to
+/// nothing anyway.
+///
+/// The exemption, read from the input alone: no record is confirmed before
+/// a frame reports a confirmed track (inheritance needs a confirmed record
+/// to inherit from), and the flag closes only after the new records of a
+/// frame with a confirmed record detected are made. So while no earlier
+/// frame of the generation reported a confirmed track, every record the
+/// policy holds is exempt. Frames the policy refused or took out of order
+/// are counted too: the oracle may close its view of the exemption earlier
+/// than the policy, never later, so it excuses more, never less.
 #[derive(Default)]
 struct Oracle {
     last: Option<u64>,
     seen: HashMap<u32, u64>,
-    boxes: HashMap<u32, (u64, PixelRect)>,
+    boxes: HashMap<u32, (u64, PixelRect, bool)>,
+    confirmed_reported: bool,
+}
+
+/// A held face of the oracle: its id, its last detected box, and whether
+/// the detection of that box surely counted.
+#[derive(Clone, Copy, Debug)]
+struct Held {
+    id: u32,
+    last: PixelRect,
+    surely_counts: bool,
 }
 
 impl Oracle {
     /// Records an accepted frame at `now`; returns whether a face is
-    /// detected in it or within its grace period.
-    fn frame(&mut self, now: u64, tracks: &[FaceTrack]) -> bool {
+    /// detected in it or within its grace period. `surely_open` is the
+    /// exemption as of this frame, read before it.
+    fn frame(&mut self, now: u64, tracks: &[FaceTrack], surely_open: bool) -> bool {
         if self.last.is_some_and(|last| now < last) {
             return false;
         }
@@ -1158,7 +1195,8 @@ impl Oracle {
                     self.seen.insert(id, now);
                     let r = track.rect();
                     if r.width >= 2 && r.height >= 2 {
-                        self.boxes.insert(id, (now, r));
+                        let counts = track.confirmed() || surely_open;
+                        self.boxes.insert(id, (now, r, counts));
                     }
                 }
                 Observation::Predicted { lost_for } => {
@@ -1173,7 +1211,7 @@ impl Oracle {
     /// The last detected box of every held face: not detected in `tracks`,
     /// this frame's, and with a box detected within the grace period before
     /// `now`. A face detected in the frame is covered by its current box.
-    fn held_boxes(&self, now: u64, tracks: &[FaceTrack]) -> Vec<PixelRect> {
+    fn held_boxes(&self, now: u64, tracks: &[FaceTrack]) -> Vec<Held> {
         let within = |t: u64| now.checked_sub(t).is_some_and(|e| e <= GRACE);
         let detected_now = |id: u32| {
             let mut detected = tracks.iter().filter(|t| is_detected(t));
@@ -1182,8 +1220,13 @@ impl Oracle {
         let held = self
             .boxes
             .iter()
-            .filter(|(id, (t, _))| within(*t) && !detected_now(**id));
-        held.map(|(_, (_, r))| *r).collect()
+            .filter(|(id, (t, _, _))| within(*t) && !detected_now(**id));
+        held.map(|(id, (_, r, counts))| Held {
+            id: *id,
+            last: *r,
+            surely_counts: *counts,
+        })
+        .collect()
     }
 }
 
@@ -1368,6 +1411,7 @@ fn run_events(size: FrameSize, events: &[Event], mut check: impl FnMut(&Judged<'
             person,
             face_lost,
             margin,
+            covering: Covering::On,
         };
         let output = policy.update(&input, &PolicyConfig::default(), &mut plan);
         assert_eq!(output, plan.policy());
@@ -1376,15 +1420,22 @@ fn run_events(size: FrameSize, events: &[Event], mut check: impl FnMut(&Judged<'
             continue;
         };
         let in_order = oracle.last.is_none_or(|last| millis >= last);
-        let face_seen_or_held = oracle.frame(millis, &tracks);
+        let surely_open = !oracle.confirmed_reported;
+        oracle.confirmed_reported |= tracks.iter().any(FaceTrack::confirmed);
+        let face_seen_or_held = oracle.frame(millis, &tracks, surely_open);
         let held_boxes = oracle.held_boxes(millis, &tracks);
+        let mut detected = tracks.iter().filter(|t| is_detected(t));
+        let counting_seen_or_held = (surely_open && face_seen_or_held)
+            || detected.any(|t| t.confirmed())
+            || held_boxes.iter().any(|held| held.surely_counts);
         let judged = Judged {
             output,
             plan: &plan,
             tracks: &tracks,
             person,
-            face_seen_or_held,
+            counting_seen_or_held,
             held_boxes: &held_boxes,
+            surely_open,
             generation,
             now: millis,
             margin,
@@ -1396,6 +1447,34 @@ fn run_events(size: FrameSize, events: &[Event], mut check: impl FnMut(&Judged<'
 
 fn events() -> impl Strategy<Value = Vec<Event>> {
     prop::collection::vec(event(), 1..40)
+}
+
+/// Events in which no track is confirmed: no table frame (its faces are
+/// confirmed) and every drawn track unconfirmed. No record is ever
+/// confirmed, so the exemption never closes.
+fn unconfirmed_events() -> impl Strategy<Value = Vec<Event>> {
+    let unconfirm = |draws: &mut Vec<Draw>| draws.iter_mut().for_each(|d| d.confirmed = false);
+    prop::collection::vec(small_event(), 1..40).prop_map(move |mut events| {
+        for event in &mut events {
+            match event {
+                Event::Frame { draws, .. } | Event::Crowd(_, draws) => unconfirm(draws),
+                Event::Table { .. } | Event::Error(_) | Event::NewGeneration => {}
+            }
+        }
+        events
+    })
+}
+
+/// Whether the plan has a region of detected `track` holding its clamped
+/// box; a box wholly outside the frame counts as covered.
+fn has_its_region(j: &Judged<'_>, track: &FaceTrack, size: FrameSize) -> bool {
+    let Some(face) = track.rect().clamped_to(size) else {
+        return true;
+    };
+    j.plan
+        .regions()
+        .iter()
+        .any(|r| r.track() == Some(track.id()) && contains(r.rect(), face))
 }
 
 fn table_frame() -> FrameSize {
@@ -1420,48 +1499,95 @@ proptest! {
     }
 
     #[test]
-    fn the_plan_passes_camera_pixels_only_with_no_face_detected_or_held(events in events()) {
+    fn the_plan_passes_camera_pixels_only_with_no_face_that_surely_counts_detected_or_held(
+        events in events(),
+    ) {
         run_events(table_frame(), &events, |j, _| {
             if passes_camera_pixels(j.output) {
-                assert!(!j.face_seen_or_held, "{:?} with a face", j.output);
+                assert!(!j.counting_seen_or_held, "{:?} with a face that counts", j.output);
             }
         });
     }
 
     #[test]
-    fn every_detected_face_is_covered_in_every_plan(events in events()) {
+    fn every_detected_face_that_surely_counts_is_covered_in_every_plan(events in events()) {
         let size = table_frame();
         run_events(size, &events, |j, _| {
-            if j.face_seen_or_held {
+            if j.counting_seen_or_held {
                 assert!(
                     matches!(j.output, PolicyOutput::Covered | PolicyOutput::Holding | PolicyOutput::Neutral),
-                    "{:?} with a face detected or held", j.output,
+                    "{:?} with a face that counts detected or held", j.output,
                 );
             }
             if !matches!(j.output, PolicyOutput::Covered | PolicyOutput::Holding) {
                 return;
             }
             for track in j.tracks.iter().filter(|t| is_detected(t)) {
-                let Some(face) = track.rect().clamped_to(size) else { continue };
-                let covered = j.plan.regions().iter().any(|r| {
-                    r.track() == Some(track.id()) && contains(r.rect(), face)
-                });
-                assert!(covered, "{track:?} not covered");
+                if j.surely_counts(track) {
+                    assert!(has_its_region(j, track, size), "{track:?} not covered");
+                }
             }
         });
     }
 
     #[test]
-    fn every_held_face_is_covered_in_every_plan(events in events()) {
+    fn every_held_face_that_surely_counts_is_covered_in_every_plan(events in events()) {
         let size = table_frame();
         run_events(size, &events, |j, _| {
             if j.output == PolicyOutput::Neutral {
                 return;
             }
-            for held in j.held_boxes {
-                let Some(last) = held.clamped_to(size) else { continue };
+            for held in j.held_boxes.iter().filter(|held| held.surely_counts) {
+                let Some(last) = held.last.clamped_to(size) else { continue };
                 let covered = j.plan.regions().iter().any(|r| contains(r.rect(), last));
-                assert!(covered, "held {held:?} not covered under {:?}", j.output);
+                assert!(covered, "held face {} {held:?} not covered under {:?}", held.id, j.output);
+            }
+        });
+    }
+
+    #[test]
+    fn with_no_confirmed_face_every_face_is_covered_and_every_plan_may_freeze(
+        events in unconfirmed_events(),
+    ) {
+        let size = table_frame();
+        run_events(size, &events, |j, _| {
+            assert!(j.surely_open);
+            assert!(j.plan.may_freeze(), "{:?}", j.output);
+            if !matches!(j.output, PolicyOutput::Covered | PolicyOutput::Holding) {
+                return;
+            }
+            for track in j.tracks.iter().filter(|t| is_detected(t)) {
+                assert!(has_its_region(j, track, size), "{track:?} not covered");
+            }
+            for held in j.held_boxes {
+                let Some(last) = held.last.clamped_to(size) else { continue };
+                let covered = j.plan.regions().iter().any(|r| contains(r.rect(), last));
+                assert!(covered, "held face {} {held:?} not covered", held.id);
+            }
+        });
+    }
+
+    #[test]
+    fn a_plan_with_a_face_left_without_its_region_may_not_freeze(events in events()) {
+        let size = table_frame();
+        run_events(size, &events, |j, _| {
+            if !matches!(j.output, PolicyOutput::Covered | PolicyOutput::Holding) {
+                assert!(j.plan.may_freeze(), "{:?}", j.output);
+                return;
+            }
+            let mut detected = j.tracks.iter().filter(|t| is_detected(t));
+            let bare = detected.any(|t| {
+                t.rect().clamped_to(size).is_some() && !has_its_region(j, t, size)
+            });
+            // A held face left without a region: by the property above, only
+            // one that may not count.
+            let bare_held = j.held_boxes.iter().any(|held| {
+                let last = held.last.clamped_to(size);
+                let covered = |last| j.plan.regions().iter().any(|r| contains(r.rect(), last));
+                last.is_some_and(|last| !covered(last))
+            });
+            if bare || bare_held {
+                assert!(!j.plan.may_freeze(), "detected {bare}, held {bare_held}");
             }
         });
     }
@@ -1595,6 +1721,7 @@ fn a_neutral_window_that_would_overflow_the_time_stays_neutral() {
             person: PersonSignal::Unknown,
             face_lost: FaceLostSetting::ShowAsIs,
             margin: CoverMargin::Generous,
+            covering: Covering::On,
         };
         let config = PolicyConfig::default();
         let output = rig.policy.update(&input, &config, &mut rig.plan);
@@ -2319,22 +2446,6 @@ fn a_tracked_unconfirmed_face_meeting_a_confirmed_remembered_region_inherits() {
 }
 
 #[test]
-fn a_detection_on_a_held_record_does_not_inherit() {
-    let mut rig = Rig::new();
-    rig.step(0, &[seen(1, face_at(50)), seen(3, face_at(450))]);
-    let inside = [unconfirmed(2, face_at(60)), seen(3, face_at(450))];
-    assert_eq!(rig.step(100, &inside), PolicyOutput::Holding);
-    assert_eq!(
-        rig.step(700, &[seen(3, face_at(450))]),
-        PolicyOutput::Covered
-    );
-    let tracks = record_tracks(&rig);
-    assert_eq!(tracks.len(), 2, "{tracks:?}");
-    assert!(tracks.contains(&Some(TrackId(1))) && tracks.contains(&Some(TrackId(3))));
-    assert!(!has_remembered_region_of(&rig, face_at(60)));
-}
-
-#[test]
 fn a_false_detection_inside_a_confirmed_remembered_region_inherits_and_is_remembered() {
     let mut rig = rig_with_face_1_remembered_beside_a_steady_face();
     let false_one = [unconfirmed(9, face_at(80)), steady()];
@@ -2654,4 +2765,140 @@ fn capture_silence_keeps_confirmation() {
     assert!(has_remembered_region_of(&rig, face_at(50)));
 }
 
+// ---------------------------------------------------------------------------
+// Covering switched off (ADR-0004, amendment of 2026-12-13).
+
+/// Runs `script` on two fresh rigs, its last frame under `On` and under
+/// `Off` (`script` sets `rig.covering` from its argument before that frame),
+/// and returns both outputs; a `NotCovering` plan is checked to carry no
+/// region and no stand.
+fn on_and_off(script: impl Fn(&mut Rig, Covering) -> PolicyOutput) -> (PolicyOutput, PolicyOutput) {
+    let on = script(&mut Rig::new(), Covering::On);
+    let mut rig = Rig::new();
+    let off = script(&mut rig, Covering::Off);
+    if off == PolicyOutput::NotCovering {
+        assert!(
+            rig.plan.regions().is_empty(),
+            "a not-covering plan with regions"
+        );
+        assert_eq!(rig.plan.stand(), None);
+    }
+    (on, off)
+}
+
+#[test]
+fn covering_off_replaces_every_output_but_neutral() {
+    let face = seen(1, face_at(100));
+    let covered = |rig: &mut Rig, covering| {
+        rig.covering = covering;
+        rig.step(0, &[face])
+    };
+    let holding = |rig: &mut Rig, covering| {
+        rig.step(0, &[face]);
+        rig.covering = covering;
+        rig.step(100, &[])
+    };
+    let no_person = |rig: &mut Rig, covering| {
+        rig.step(0, &[]);
+        rig.person = PersonSignal::Absent;
+        rig.covering = covering;
+        rig.step(GRACE + 1, &[])
+    };
+    let mut replaced = vec![
+        (on_and_off(covered), PolicyOutput::Covered),
+        (on_and_off(holding), PolicyOutput::Holding),
+        (on_and_off(no_person), PolicyOutput::NoPerson),
+    ];
+    for setting in SETTINGS {
+        let lost = move |rig: &mut Rig, covering| {
+            rig.face_lost = setting;
+            rig.step(0, &[]);
+            rig.covering = covering;
+            rig.step(GRACE + 1, &[])
+        };
+        replaced.push((on_and_off(lost), PolicyOutput::FaceNotFound(setting)));
+    }
+    for ((on, off), expected) in replaced {
+        assert_eq!(on, expected, "the premise");
+        assert_eq!(off, PolicyOutput::NotCovering, "{expected:?}");
+    }
+
+    let detect_error = StageError {
+        stage: Stage::Detect,
+        recovery: Recovery::Retry,
+    };
+    let crowd: Vec<_> = (0..=CoverPolicy::MAX_FACES)
+        .map(|i| {
+            seen(
+                u32::try_from(i).unwrap(),
+                face_at(10 * i32::try_from(i).unwrap()),
+            )
+        })
+        .collect();
+    let inference_error = |rig: &mut Rig, covering| {
+        rig.step(0, &[face]);
+        rig.covering = covering;
+        rig.feed(33, Err(detect_error))
+    };
+    let too_many = |rig: &mut Rig, covering| {
+        rig.step(0, &[face]);
+        rig.covering = covering;
+        rig.step(33, &crowd)
+    };
+    let earlier_time = |rig: &mut Rig, covering| {
+        rig.step(100, &[face]);
+        rig.covering = covering;
+        rig.step(50, &[face])
+    };
+    let neutral_window = |rig: &mut Rig, covering| {
+        rig.step(0, &[face]);
+        rig.step(33, &crowd);
+        rig.covering = covering;
+        rig.step(66, &[face])
+    };
+    let start_up = |rig: &mut Rig, covering| {
+        rig.covering = covering;
+        rig.step(0, &[])
+    };
+    for (name, kept) in [
+        ("inference error", on_and_off(inference_error)),
+        ("too many tracks", on_and_off(too_many)),
+        ("an earlier capture time", on_and_off(earlier_time)),
+        ("the neutral window", on_and_off(neutral_window)),
+        ("start-up with no face", on_and_off(start_up)),
+    ] {
+        assert_eq!(
+            kept,
+            (PolicyOutput::Neutral, PolicyOutput::Neutral),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_not_covering_plan_carries_no_region_and_no_stand() {
+    let mut rig = Rig::new();
+    rig.covering = Covering::Off;
+    let faces = [seen(1, face_at(100)), seen(2, face_at(300))];
+    assert_eq!(rig.step(0, &faces), PolicyOutput::NotCovering);
+    assert!(rig.rects().is_empty());
+    assert_eq!(rig.plan.stand(), None);
+    assert_eq!(rig.step(100, &faces[..1]), PolicyOutput::NotCovering);
+    assert!(rig.rects().is_empty());
+    // R10 under `Off`: a face wholly outside the frame. Under `On` its plan
+    // has no region left and is `Neutral`; under `Off` no region is made, so
+    // the frame is `NotCovering`: the one case in which `Off` gives
+    // `NotCovering` where `On` gives `Neutral`.
+    let outside = [seen(3, rect(-400, 100, 40, 40))];
+    let (on, off) = on_and_off(|rig, covering| {
+        rig.covering = covering;
+        rig.step(0, &outside)
+    });
+    assert_eq!(
+        (on, off),
+        (PolicyOutput::Neutral, PolicyOutput::NotCovering)
+    );
+}
+
+mod counts;
 mod hold;

@@ -23,8 +23,9 @@
 //! Inactive components are exempt: the disabled look (`fg-disabled`) is not
 //! held to a threshold.
 //!
-//! Not a row: egui's own scroll bar in Settings, About and Help (their
-//! `ScrollArea`). Its colours are egui's, not tokens, so the scan cannot see
+//! Not a row: egui's own scroll bar in Settings, its information screens
+//! and Help (their `ScrollArea`). Its colours are egui's, not tokens, so
+//! the scan cannot see
 //! it. Garim keeps egui 0.37's default, `ScrollStyle::floating`: the bar is
 //! not drawn (opacity 0) until the pointer is over the scroll area, then
 //! drawn at opacity 0.6 and in full while the pointer is on the bar; its
@@ -195,9 +196,9 @@ const ROWS: &[Row] = &[
         "fg-neutral",
         BLOCK,
         Text,
-        "chrome::title; settings_view::text; about_view::text; controls::chosen_name; the \
-         icons of chrome's Painted::button, settings_view::about_row and about_view::link_row \
-         (marks, held to the text's 4.5)",
+        "chrome::title; settings_view::text; info_view::text; the \
+         icons of chrome's Painted::button, settings_view::info_link_row and info_view::link_row, \
+         and controls::shape_outline (marks, held to the text's 4.5)",
     ),
     pair(
         "fg-neutral",
@@ -210,15 +211,124 @@ const ROWS: &[Row] = &[
         BLOCK,
         Text,
         "controls::label_row; settings_view::text and settings_view::note, muted; \
-         about_view::text, muted; setup_view::text_block's sentence; setup_view::progress_bar's \
+         info_view::text, muted; setup_view::text_block's sentence; setup_view::progress_bar's \
          step label",
     ),
     pair(
         "fg-neutral",
         "bg-layer-floating",
         Text,
-        "main_view::strip; settings_view::warning_strip; main_view::close_button's cross",
+        "settings_view::warning_strip; select::paint_row's label",
     ),
+    pair(
+        "fg-neutral",
+        "bg-layer-floating",
+        Mark,
+        "select::paint_row's tick on the chosen row",
+    ),
+    pair(
+        "stroke-focus-ring",
+        "bg-layer-floating",
+        Mark,
+        "group::focus_ring inside select::paint_row's highlighted row, against the list around it",
+    ),
+    pair(
+        "fg-neutral",
+        "bg-neutral-weak",
+        Text,
+        "select::paint_row's label on the highlighted row (its fill over the floating layer)",
+    ),
+    pair(
+        "fg-neutral",
+        "bg-neutral-weak",
+        Mark,
+        "select::paint_row's tick on the highlighted row",
+    ),
+    // 3.0002:1 in light, as the segment's ring on the track: it meets by
+    // that much.
+    pair(
+        "stroke-focus-ring",
+        "bg-neutral-weak",
+        Mark,
+        "group::focus_ring inside select::paint_row's highlighted row, against its fill",
+    ),
+    pair(
+        "fg-neutral",
+        "bg-neutral-weak-pressed",
+        Text,
+        "select::paint_field, hovered or held: the label and the chevron (a mark, held to the \
+         text's 4.5)",
+    ),
+    // The open list's edge: in the light theme the floating layer is the
+    // block's white and no shadow is drawn, so the edge is what sets the
+    // list apart (1.4.11's boundary).
+    pair(
+        "stroke-neutral-contrast",
+        BLOCK,
+        Mark,
+        "select::list's 1 pt edge against the block under it",
+    ),
+    pair(
+        "stroke-neutral-contrast",
+        "bg-layer-basement",
+        Mark,
+        "select::list's 1 pt edge against the band between Settings' groups, where the list \
+         lies over it",
+    ),
+    // The strip on the preview: a translucent band whose ground is the camera
+    // picture. Light text over a picture is measured where the picture gives
+    // the least contrast (WCAG failure F83), which for white text on a
+    // darkened band is a white picture. The band's alpha, 204,
+    // is the value WebVTT gives a cue's background (rgba(0,0,0,0.8)); the
+    // focus ring drawn on it would fall below 3:1 under about 0.78. As egui
+    // does, `over` blends in sRGB bytes; in linear light these ratios differ.
+    pair(
+        "palette-static-white",
+        "bg-picture-band",
+        Text,
+        "main_view::strip's sentence over the lightest picture",
+    )
+    .on("palette-static-white"),
+    pair(
+        "palette-static-white",
+        "bg-picture-band",
+        Mark,
+        "main_view::close_button's cross over the lightest picture",
+    )
+    .on("palette-static-white"),
+    pair(
+        "palette-static-black",
+        "palette-static-white",
+        Text,
+        "main_view::solid_button on the strip (main_view::button_label)",
+    ),
+    pair(
+        "palette-static-black",
+        "bg-on-picture-band-pressed",
+        Text,
+        "main_view::solid_button on the strip, hovered or held",
+    ),
+    pair(
+        "palette-static-white",
+        "bg-picture-band",
+        Mark,
+        "the strip's button against the band (main_view::solid_button)",
+    )
+    .on("palette-static-white"),
+    pair(
+        "bg-on-picture-band-pressed",
+        "bg-picture-band",
+        Mark,
+        "the strip's button against the band, hovered or held (main_view::solid_button)",
+    )
+    .on("palette-static-white"),
+    pair(
+        "stroke-focus-ring",
+        "bg-picture-band",
+        Mark,
+        "main_view::close_button and the strip's button, ring on the band",
+    )
+    .on("palette-static-white"),
     pair(
         "fg-on-positive-solid",
         "bg-positive-solid",
@@ -235,13 +345,14 @@ const ROWS: &[Row] = &[
         "fg-neutral-inverted",
         "bg-neutral-solid",
         Text,
-        "main_view::badge, neutral; main_view::solid_button (main_view::button_label)",
+        "main_view::badge, neutral; main_view::solid_button on the panel \
+         (main_view::button_label)",
     ),
     pair(
         "fg-neutral-inverted",
         "bg-neutral-solid-pressed",
         Text,
-        "main_view::solid_button, hovered or held",
+        "main_view::solid_button on the panel, hovered or held",
     ),
     pair(
         "fg-warning-contrast",
@@ -264,22 +375,25 @@ const ROWS: &[Row] = &[
     .on(BLOCK),
     pair(
         "fg-neutral",
+        TRACK,
+        Text,
+        "controls::paint_link, hovered: the link's text and its chevron (a mark, held to the \
+         text's 4.5) on the hover fill",
+    )
+    .on(BLOCK),
+    pair(
+        "fg-neutral",
         "bg-neutral-weak",
         Text,
-        "about_view::weak_button, enabled",
+        "info_view::weak_button, enabled; select::paint_field: the label and the chevron (a \
+         mark, held to the text's 4.5)",
     ),
     pair(
         "stroke-focus-ring",
         BLOCK,
         Mark,
         "group::focus_ring round rows, swatches, tiles, links and setup_view::brand_button; \
-         chrome's Painted::button",
-    ),
-    pair(
-        "stroke-focus-ring",
-        "bg-layer-floating",
-        Mark,
-        "main_view::close_button; main_view::solid_button on the strip",
+         chrome's Painted::button; select::paint_field",
     ),
     pair(
         "stroke-focus-ring",
@@ -322,6 +436,13 @@ const ROWS: &[Row] = &[
         BLOCK,
         Mark,
         "setup_view::progress_bar's reached segments",
+    )
+    .below((Some(2.94), None), "1.4.11", ACCENT_MARKS),
+    pair(
+        "bg-brand-solid",
+        BLOCK,
+        Mark,
+        "setup_view::ring, the waiting frames' ring",
     )
     .below((Some(2.94), None), "1.4.11", ACCENT_MARKS),
     pair(
@@ -535,14 +656,27 @@ const OWN_TEST: &[(&str, &str)] = &[
     ("mask-black", SWATCHES),
     (
         "palette-static-black",
-        "the dark swatch tick (controls::tick_colour); same test",
+        "the dark swatch tick (controls::tick_colour), held by \
+         each_swatch_tick_has_3_to_1_contrast; the strip's button text, held by rows here",
     ),
 ];
 
 /// Drawn tokens that no threshold applies to. The setup screen's mask
 /// picture (`setup_view::mask`, `bg-brand-solid` on the block) is
 /// decoration too, but its token is placed by other rows, so this list
-/// cannot hold it.
+/// cannot hold it. So is the mask-shape buttons' round edge
+/// (`controls::shape_group`, `stroke-neutral-weak` on the block): each
+/// button is identified by its outline in `fg-neutral`, which meets the
+/// text's 4.5 on the block, and WCAG's Understanding of 1.4.11 asks no 3:1
+/// of a boundary where the control is identified by its icon. So is the
+/// 1-point line of `controls::mask_row` (`stroke-neutral-weak` on the
+/// block): 1.4.11 asks 3:1 of user interface components and of graphics
+/// needed to understand the content, and a line between groups is
+/// neither: the shape buttons and the swatches identify themselves. So is
+/// the closed select's field (`select::paint_field`, `bg-neutral-weak` on
+/// the block, with no edge): it is identified by its icon, the chevron, and
+/// its text in `fg-neutral`, which meet the text's 4.5 on its fill; its
+/// fill's token is placed by other rows.
 const DECORATION: &[(&str, &str)] = &[
     (
         "palette-gray-300",
@@ -550,12 +684,13 @@ const DECORATION: &[(&str, &str)] = &[
     ),
     (
         "bg-layer-basement",
-        "chrome::frame and egui's panel fill, behind the bar and the block: \
-         nothing is drawn on it",
+        "chrome::frame and egui's panel fill, behind the bar and the block, and \
+         settings_view::divider, the band between Settings' groups: nothing is drawn on it \
+         (an open select's list may lie over it; its edge's row is above)",
     ),
     (
         "fg-disabled",
-        "about_view::weak_button, disabled: an inactive component is exempt",
+        "info_view::weak_button, disabled: an inactive component is exempt",
     ),
     (
         "bg-neutral-weak-alpha",

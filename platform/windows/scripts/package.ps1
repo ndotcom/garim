@@ -123,8 +123,25 @@ $InstalledRuntimeDlls = @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dl
 $RequiredAssetLicences = @(
     'assets/fonts/pretendard/OFL.txt', 'assets/covers/emoji/LICENSE',
     'assets/covers/emoji/LICENSE-2.0.txt', 'assets/covers/health-mask/LICENSE',
-    'assets/covers/health-mask/LICENSE-2.0.txt'
+    'assets/covers/health-mask/LICENSE-2.0.txt', 'assets/icons/LICENSE'
 )
+
+# The LGPL-2.1 text for the three functions the filter adapts from
+# libdshowcapture (THIRD_PARTY.md), upstream's COPYING byte for byte: where
+# it lies in the repository, where it is installed, and its SHA-256. The
+# two source files name the repository path; a test holds all of it.
+$LgplText = 'platform/windows/LICENSES/LGPL-2.1-or-later.txt'
+$LgplTextInstalled = 'licenses\LGPL-2.1-or-later.txt'
+$LgplTextSha256 = 'dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551'
+
+# The LGPL-3.0 text, of the version under which Garim takes that adapted
+# code (as "any later version" allows): gnulib's doc/COPYING.LESSERv3, the
+# FSF's text byte for byte. Where it lies, where it is installed, and its
+# SHA-256; the two source files name the repository path; a test holds all
+# of it.
+$Lgpl3Text = 'platform/windows/LICENSES/LGPL-3.0-or-later.txt'
+$Lgpl3TextInstalled = 'licenses\LGPL-3.0-or-later.txt'
+$Lgpl3TextSha256 = 'e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118'
 
 $Utf8NoBom = New-Object Text.UTF8Encoding($false)
 
@@ -208,10 +225,12 @@ function Get-NativeFilterName([string]$Arch) {
 # Step 1. What is installed, as (Source, Destination relative to the
 # installation directory). Of models\ only what MANIFEST.toml names is
 # installed: the manifest, each model's file, LICENSE, NOTICE (if any) and
-# MODEL_CARD.md. Licence texts lie under licenses\ at their repository
-# paths, as in the macOS bundle's Resources/licenses. $InnoSetupLicence is
-# empty when no installer is compiled (its notice travels with the Setup
-# program only).
+# MODEL_CARD.md. Licence texts lie under licenses\: the root's LICENSE,
+# THIRD_PARTY.md and THIRD_PARTY_LICENSES.html, the assets' and the models'
+# at their repository paths, as in the macOS bundle's Resources/licenses;
+# the LGPL texts, ONNX Runtime's and Inno Setup's at the places named below.
+# $InnoSetupLicence is empty when no installer is compiled (its notice
+# travels with the Setup program only).
 function Get-StageList([string]$Repository, [string]$Arch, [string]$HostExe, [string]$OnnxRuntimeDir,
     [string]$FiltersDir, [string]$InnoSetupLicence) {
     $native = Get-NativeFilterName $Arch
@@ -241,6 +260,8 @@ function Get-StageList([string]$Repository, [string]$Arch, [string]$HostExe, [st
     foreach ($name in 'LICENSE', 'THIRD_PARTY.md', 'THIRD_PARTY_LICENSES.html') {
         $list.Add((New-StageEntry (Join-Path $Repository $name) "licenses\$name"))
     }
+    $list.Add((New-StageEntry (Join-Path $Repository $LgplText) $LgplTextInstalled))
+    $list.Add((New-StageEntry (Join-Path $Repository $Lgpl3Text) $Lgpl3TextInstalled))
     foreach ($entry in @(Get-AssetLicences $Repository)) { $list.Add($entry) }
     foreach ($name in 'LICENSE', 'ThirdPartyNotices.txt') {
         $list.Add((New-StageEntry (Join-Path $OnnxRuntimeDir $name) "licenses\onnxruntime\$name"))
@@ -304,7 +325,8 @@ function Get-SourceNotice([string]$SourceUrl, [string]$Tag, [bool]$TestHooks) {
 }
 
 # Garim Camera's CLSID from the lines of platform/windows/src/garim_transport.h,
-# by the pattern register.ps1 uses, so there is no second copy to drift.
+# by the pattern register.ps1 uses. installer\garim.iss holds a copy, which
+# the tests hold equal to the header's text with this reader.
 function Get-TransportClsid([string[]]$Lines) {
     foreach ($line in $Lines) {
         if ($line.TrimEnd("`r") -match '^#define GARIM_CAMERA_CLSID_TEXT L"(\{[0-9A-F-]{36}\})"$') { return $Matches[1] }
@@ -622,12 +644,12 @@ function Write-InstalledList([string]$StageDir, [string]$ListFile) {
     return , $installed
 }
 
-# The /D defines ISCC compiles garim.iss with. WriteHostPath is never
-# passed: the host-path value stays off until the app can be started by the
-# camera (garim.iss says what it would add).
-function Get-IsccDefines([string]$Version, [string]$Arch, [string]$StageDir, [string]$Clsid,
+# The /D defines ISCC compiles garim.iss with.
+# Garim Camera's class id is not one: garim.iss holds it and refuses a build
+# given Clsid.
+function Get-IsccDefines([string]$Version, [string]$Arch, [string]$StageDir,
     [int]$RuntimeMinMajor, [int]$RuntimeMinMinor, [string]$MessagesFile, [bool]$TestHooks) {
-    $defines = @("/DAppVersion=$Version", "/DArch=$Arch", "/DStageDir=$StageDir", "/DClsid=$Clsid",
+    $defines = @("/DAppVersion=$Version", "/DArch=$Arch", "/DStageDir=$StageDir",
         "/DRuntimeMinMajor=$RuntimeMinMajor", "/DRuntimeMinMinor=$RuntimeMinMinor", "/DMessagesFile=$MessagesFile")
     if ($TestHooks) { $defines += '/DTestHooks=1' }
     return , $defines
@@ -729,7 +751,6 @@ function Invoke-Package {
         throw "the installer script $iss does not exist; pass -NoCompile to stage without compiling"
     }
     $names = Get-SetupNames $Version $Arch $TestHooks.IsPresent
-    $clsid = Get-TransportClsid (Read-TextLines (Join-Path $repository 'platform\windows\src\garim_transport.h'))
     $iscc = $null
     $innoLicence = ''
     if (-not $NoCompile) {
@@ -763,7 +784,7 @@ function Invoke-Package {
     Write-Output "staged $($installed.Count) files in $stage; list in $listFile"
     if ($NoCompile) { return }
 
-    $defines = Get-IsccDefines $names.Version $Arch $stage $clsid $runtimeMin.Major $runtimeMin.Minor $messages $TestHooks.IsPresent
+    $defines = Get-IsccDefines $names.Version $Arch $stage $runtimeMin.Major $runtimeMin.Minor $messages $TestHooks.IsPresent
     Write-Output "ISCC defines: $($defines -join ' ')"
     & $iscc @defines "/O$out" "/F$($names.OutputBaseName)" $iss
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }

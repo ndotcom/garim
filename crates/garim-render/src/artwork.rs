@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The pictures of 마스크 and 이모지 and how one is drawn over a cover's
-//! fill (ADR-0015).
+//! The pictures of 마스크 and 이모지 and how one is drawn: the 2D mask over
+//! a cover's fill, the emoji alone (ADR-0015, amended 2026-12-11).
 //!
 //! Pictures are held premultiplied, converted once when they are made, and
 //! sampled bilinearly and blended source-over on premultiplied values, as
@@ -9,10 +9,10 @@
 //! pixel back into the picture (inverse mapping, as MediaPipe's
 //! `affine_transformation_runner_opencv.cc` with `WARP_INVERSE_MAP`), with
 //! no minification filter, as MediaPipe and OpenCV's `warpAffine`: a large
-//! picture on a small face aliases, and the opaque fill under it is what
-//! covers. The arithmetic is integer, or `f32` with `+ − × ÷` and square
-//! root only, which IEEE 754 defines exactly, so the output is the same on
-//! every platform.
+//! picture on a small face aliases (under the 2D mask the opaque fill
+//! under it is what covers). The arithmetic is integer, or `f32` with
+//! `+ − × ÷` and square root only, which IEEE 754 defines exactly, so the
+//! output is the same on every platform.
 
 use std::fmt;
 use std::sync::Arc;
@@ -77,6 +77,42 @@ impl Artwork {
     pub(crate) fn side(&self) -> u32 {
         self.side
     }
+
+    /// The largest disc centred on the picture in which every pixel is
+    /// fully opaque (alpha 255), its diameter as a share of the side: 0.0
+    /// when the centre itself is not opaque. Measured from the centre pixel
+    /// `((side - 1) / 2, (side - 1) / 2)`: twice the distance to the
+    /// nearest pixel centre that is not opaque, the pixels just outside the
+    /// picture counting as not opaque, over the side. So a wholly opaque
+    /// picture measures 1 (or `1 + 1 / side` for an odd side). Visits every
+    /// pixel; made for a picture when it is chosen, not per frame.
+    #[must_use]
+    pub fn centred_opaque_disc(&self) -> f32 {
+        let side = i64::from(self.side);
+        let centre = (side - 1) / 2;
+        let outside = (centre + 1).min(side - centre);
+        let mut nearest = outside * outside;
+        let pixels = self.premultiplied.as_chunks::<4>().0;
+        for (y, row) in (0..).zip(pixels.chunks(self.side as usize)) {
+            for (x, px) in (0..).zip(row) {
+                if px[3] != 0xFF {
+                    nearest = nearest.min((x - centre).pow(2) + (y - centre).pow(2));
+                }
+            }
+        }
+        // At most 2 · 1024² as a squared distance: exact in an `f32`.
+        2.0 * (nearest as f32).sqrt() / self.side as f32
+    }
+
+    /// Whether any pixel has alpha above 0.
+    #[must_use]
+    pub fn draws_anything(&self) -> bool {
+        self.premultiplied
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[3] > 0)
+    }
 }
 
 /// Prints the size only.
@@ -88,7 +124,8 @@ impl fmt::Debug for Artwork {
     }
 }
 
-/// What [`crate::FrameCover`] draws over the fill for 마스크 and 이모지.
+/// What [`crate::FrameCover`] draws for 마스크 (over its fill) and 이모지
+/// (alone).
 /// Shared, so the app decodes the pictures once and every cover it builds
 /// uses the same pixels.
 #[derive(Clone, Debug)]
@@ -100,9 +137,14 @@ pub struct CoverArtwork {
     pub mask: Arc<Artwork>,
     /// The six emoji, in the order of [`crate::EmojiChoice`].
     pub emoji: [Arc<Artwork>; 6],
-    /// The picture of 화면 전체를 가리기 → 배경 이미지, fitted to the frame
-    /// size of the covers it is handed to. `None`, or a picture fitted to
-    /// another size than the cover's, draws the solid fill instead.
+    /// The user's own picture, when the application holds one: drawn for
+    /// [`crate::EmojiChoice::Own`] as an emoji is. `None` blurs the region
+    /// of every face instead, so a face is never left bare for want of it.
+    pub own: Option<Arc<Artwork>>,
+    /// The background effect's picture (배경 이미지, ADR-0028), fitted to
+    /// the frame size of the covers it is handed to. `None`, or a picture
+    /// fitted to another size than the cover's, draws the backdrop in the
+    /// mask colour instead. The whole-frame cover does not use it.
     pub whole_frame: Option<FittedPicture>,
 }
 
@@ -158,12 +200,19 @@ pub(crate) fn tint_into(mask: &Artwork, colour: Bgr, out: &mut [u8]) {
 
 /// Draws `picture` into `out` as a square placed by `at`, clipped to the
 /// frame. Every failure inside draws nothing more: there is no error, so
-/// the fill drawn before this stays whatever happens here. A square under
-/// two pixels a side draws nothing.
-pub(crate) fn draw(out: &mut FrameMut<'_>, picture: Picture<'_>, at: Placement) {
+/// what was drawn before this (the 2D mask's fill) stays whatever happens
+/// here. A square under two pixels a side draws nothing.
+///
+/// Returns whether the square met the frame: true when at least one frame
+/// pixel was visited, whatever the picture's alpha there (wholly
+/// transparent artwork still "drew"); false for a picture of side 0, a
+/// square under two pixels a side, or a square that misses the frame
+/// (a turned one can miss it while its bounding box meets it).
+#[must_use]
+pub(crate) fn draw(out: &mut FrameMut<'_>, picture: Picture<'_>, at: Placement) -> bool {
     let drawable = at.side >= 2.0 && picture.side > 0;
     if !drawable {
-        return;
+        return false;
     }
     let (ux, uy) = at.direction();
     let n = picture.side as f32;
@@ -173,11 +222,12 @@ pub(crate) fn draw(out: &mut FrameMut<'_>, picture: Picture<'_>, at: Placement) 
     let reach = at.side * 0.5 * (ux.abs() + uy.abs());
     let size = out.size();
     let Some((x0, x1)) = covered(at.centre_x, reach, size.width()) else {
-        return;
+        return false;
     };
     let Some((y0, y1)) = covered(at.centre_y, reach, size.height()) else {
-        return;
+        return false;
     };
+    let mut drew = false;
     let texels = picture.pixels.as_chunks::<4>().0;
     // One pixel to the right moves the sample by a constant step. Each
     // pixel's sample is the row's first, from the exact inverse mapping,
@@ -188,7 +238,7 @@ pub(crate) fn draw(out: &mut FrameMut<'_>, picture: Picture<'_>, at: Placement) 
     let count = x1 - x0;
     for y in y0..y1 {
         let Some(row) = out.row_mut(y) else {
-            return;
+            return drew;
         };
         let dy = y as f32 + 0.5 - at.centre_y;
         let row_ax = (first_dx * ux + dy * uy) * scale + n * 0.5;
@@ -204,9 +254,11 @@ pub(crate) fn draw(out: &mut FrameMut<'_>, picture: Picture<'_>, at: Placement) 
             let inside = ax >= 0.0 && ax < n && ay >= 0.0 && ay < n;
             if let (true, Some(px)) = (inside, pixels.get_mut((x0 + t) as usize)) {
                 blend(px, sample(texels, picture.side, ax, ay));
+                drew = true;
             }
         }
     }
+    drew
 }
 
 /// The offsets `t` in `0..count` at which `start + t · step` can lie in
@@ -428,7 +480,7 @@ mod tests {
             let mut slow = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
             background(&mut fast);
             background(&mut slow);
-            draw(&mut fast.frame_mut(), picture, at);
+            let _ = draw(&mut fast.frame_mut(), picture, at);
             reference_draw(&mut slow.frame_mut(), picture, at);
             let (a, b) = (
                 fast.frame_mut().plane_mut().0.to_vec(),
@@ -437,6 +489,30 @@ mod tests {
             let differing = a.iter().zip(&b).filter(|(x, y)| x != y).count();
             assert_eq!(differing, 0, "case {i}");
         }
+    }
+
+    #[test]
+    fn artwork_draw_reports_whether_it_drew() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let mut buffer = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+        let clear = [0_u8; 4 * 2 * 2];
+        let transparent = Picture::new(2, &clear);
+        let upright = (1.0, 0.0);
+        let mut drew = |picture, at| draw(&mut buffer.frame_mut(), picture, at);
+        // Transparent artwork still visits frame pixels: it drew.
+        assert!(drew(transparent, placement((10.0, 10.0), 4.0, upright)));
+        assert!(!drew(transparent, placement((10.0, 10.0), 1.9, upright)));
+        assert!(!drew(
+            Picture::new(0, &[]),
+            placement((10.0, 10.0), 4.0, upright)
+        ));
+        assert!(!drew(transparent, placement((-50.0, -50.0), 4.0, upright)));
+        // Turned 45 degrees about (-19, -19): the bounding box reaches
+        // 28.3 px and so meets the frame, the turned square does not (every
+        // frame pixel centre is at least 19.5 + 19.5 = 39 > 28.3 away along
+        // the diagonal).
+        let diamond = placement((-19.0, -19.0), 40.0, (1.0, 1.0));
+        assert!(!drew(transparent, diamond));
     }
 
     #[test]
@@ -485,6 +561,71 @@ mod tests {
             tint_into(&mask, colour, &mut out);
         }
         assert_eq!(out, [10, 20, 30, 0xFF]);
+    }
+
+    /// An artwork `side` a side whose alpha at (x, y) is `alpha(dx, dy)`,
+    /// with dx and dy the offsets from the centre pixel `(side - 1) / 2`.
+    fn alpha_by_offset(side: u32, alpha: impl Fn(i64, i64) -> u8) -> Artwork {
+        let centre = i64::from((side - 1) / 2);
+        let rgba = (0..side)
+            .flat_map(|y| (0..side).map(move |x| (x, y)))
+            .flat_map(|(x, y)| {
+                let a = alpha(i64::from(x) - centre, i64::from(y) - centre);
+                [0x40, 0x80, 0xC0, a]
+            })
+            .collect();
+        Artwork::new(side, rgba).unwrap()
+    }
+
+    #[test]
+    fn a_full_opaque_square_is_one() {
+        for side in [1, 7, 8, 512] {
+            let disc = alpha_by_offset(side, |_, _| 0xFF).centred_opaque_disc();
+            // Within one pixel: an odd side measures `1 + 1 / side`, which
+            // `f32` rounds a hair past the bound.
+            let pixel = 1.0 / side as f32 + f32::EPSILON;
+            assert!((disc - 1.0).abs() <= pixel, "{side}: {disc}");
+        }
+    }
+
+    #[test]
+    fn a_centred_disc_measures_its_diameter() {
+        let disc = alpha_by_offset(101, |dx, dy| {
+            if dx * dx + dy * dy <= 30 * 30 {
+                0xFF
+            } else {
+                0x80
+            }
+        });
+        let measured = disc.centred_opaque_disc();
+        assert!((measured - 60.0 / 101.0).abs() <= 2.0 / 101.0, "{measured}");
+    }
+
+    #[test]
+    fn a_transparent_centre_is_zero() {
+        let hole = alpha_by_offset(64, |dx, dy| if (dx, dy) == (0, 0) { 0xFE } else { 0xFF });
+        assert_eq!(hole.centred_opaque_disc(), 0.0);
+    }
+
+    /// The ring's hole is the centre.
+    #[test]
+    fn an_opaque_ring_measures_zero() {
+        let ring = alpha_by_offset(101, |dx, dy| {
+            let r2 = dx * dx + dy * dy;
+            if (10 * 10..=40 * 40).contains(&r2) {
+                0xFF
+            } else {
+                0
+            }
+        });
+        assert_eq!(ring.centred_opaque_disc(), 0.0);
+    }
+
+    #[test]
+    fn draws_anything() {
+        assert!(!alpha_by_offset(16, |_, _| 0).draws_anything());
+        let one = alpha_by_offset(16, |dx, dy| u8::from((dx, dy) == (7, 8)));
+        assert!(one.draws_anything());
     }
 
     #[test]

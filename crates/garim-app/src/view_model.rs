@@ -11,7 +11,11 @@
 //!   listed in [`STATE_IDS`] (ui-spec section 8).
 //! - While a bare face is on screen, or may be held by a reader of the Garim
 //!   Camera, the window says so and no other row can hide it
-//!   (`privacy-invariants.md`, ADR-0004).
+//!   (`privacy-invariants.md`, ADR-0004). One exception, by the decision
+//!   that only a face that counts is covered (ADR-0004's second amendment
+//!   of 2026-12-20): a detected face that does not count yet, beside a
+//!   covered face, is uncovered for as long as it does not count, and the
+//!   row stays [`Row::FaceCovered`]; the row does not change for it.
 //!
 //! The window reads the policy of the picture on its screen; the tray will
 //! read the policy of the last frame a reader took. For a frame they can
@@ -20,12 +24,16 @@
 use std::time::{Duration, Instant};
 
 use garim_capture::Access;
-use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput, WholeFrameFill};
-use garim_vcam::{DriverSetup, SessionState, SetupFailure};
+use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput};
+use garim_render::BackgroundEffect;
+use garim_vcam::{DriverSetup, LastRead, RefreshTicket, SessionState, SetupFailure};
 
-use crate::keeper::{CameraChoice, CameraEntry, CameraList, LABEL_CHARS};
-use crate::pipeline::Status;
+use crate::keeper::{CameraChoice, CameraEntry, CameraList, LABEL_CHARS, Phase};
+use crate::own_cover::Refused;
+use crate::pipeline::{BackgroundState, Status};
+use crate::platform::Frontmost;
 use crate::settings::MAX_CAMERA_BYTES;
+use crate::updater::Extension;
 
 pub mod tray;
 
@@ -68,6 +76,11 @@ pub enum DriverStep {
     Finding,
     /// The extension's state could not be read: the button reads it again.
     Unreadable,
+    /// A Garim that was started by a Garim restarting itself still cannot
+    /// see the camera: quit and open Garim again.
+    StillMissing,
+    /// Garim could not restart itself: quit and open Garim again.
+    RestartFailed,
 }
 
 /// The camera driver's facts as the window reads them on a pass: one
@@ -84,6 +97,30 @@ pub(crate) struct DriverFacts {
     /// `listed` stays unknown and the state alone decides the screen. Once
     /// `true` it stays `true` in the system's driver.
     pub(crate) may_open: bool,
+    /// An update's replacement of Garim Camera is not finished. It picks
+    /// the checking frame's sentence, and [`extension`] reads it as not on.
+    pub(crate) replacing: bool,
+    /// The driver's `listed_stays`: Garim Camera is listed and the copy the
+    /// system runs is this bundle's, with nothing of this run still able
+    /// to replace it. Read only by the hold of readers after an update; a
+    /// failed read leaves it as it was, so it does not say the state is
+    /// readable. Always `false` where there is no camera extension.
+    pub(crate) listed_stays: bool,
+    /// The driver's `in_place`: a switched-on copy of the extension is
+    /// known. `true` where there is no driver step, as the driver says.
+    pub(crate) in_place: bool,
+    /// The driver's `requests_at_rest`: "No activation request of this run
+    /// is outstanding, and the driver will submit none by itself … a
+    /// caller that acts on it must not call `request` in between." `true`
+    /// where there is no driver step.
+    pub(crate) requests_at_rest: bool,
+    /// The driver's `refresh_served`: every ticket up to this one has been
+    /// served by a read submitted after its call. `None` where there is no
+    /// driver (no ticket is ever made up: none is handed out there either),
+    /// so a ticket is served exactly when `refresh_served >= Some(ticket)`.
+    pub(crate) refresh_served: Option<RefreshTicket>,
+    /// How the driver's latest read of the extension's state ended.
+    pub(crate) last_read: LastRead,
 }
 
 impl DriverFacts {
@@ -92,7 +129,29 @@ impl DriverFacts {
         state: DriverSetup::NotApplicable,
         listed: None,
         may_open: true,
+        replacing: false,
+        listed_stays: false,
+        in_place: true,
+        requests_at_rest: true,
+        refresh_served: None,
+        last_read: LastRead::NothingRead,
     };
+}
+
+/// The camera extension for the update's install rows (the macOS lane's
+/// fold): ON = `in_place && state == Approved && !replacing`; OFF =
+/// `!in_place` and the state is `AwaitingApproval` or `NotRequested`;
+/// everything else UNKNOWN, so that no install line stands on a fact that
+/// is still being read.
+pub(crate) fn extension(facts: DriverFacts) -> Extension {
+    use DriverSetup as D;
+    if facts.in_place && facts.state == D::Approved && !facts.replacing {
+        Extension::On
+    } else if !facts.in_place && matches!(facts.state, D::AwaitingApproval | D::NotRequested) {
+        Extension::Off
+    } else {
+        Extension::Unknown
+    }
 }
 
 /// The setup step for `access`, the system's answer now, and `driver`, the
@@ -121,12 +180,23 @@ impl DriverFacts {
 /// 6. No driver step and access pending: the camera access step.
 /// 7. Otherwise none (a refused access: the main view and its permission
 ///    panel).
+///
+/// Before all of these, in the restart state ([`restart_state`]),
+/// `restart` (the pass's [`restart`] decision) picks the screen: the
+/// waiting frame while the restart fires or holds (decided before the
+/// give-way of rule 1, which does not apply to it: its own bounds are the
+/// app's), screen 3 when it asks, and the two failure screens; `No` is
+/// today's screen. Outside the restart state `restart` is ignored.
 pub(crate) fn setup_step(
     access: Access,
     driver: DriverFacts,
     after_step: bool,
     unsettled_long: bool,
+    restart: Restart,
 ) -> Option<SetupStep> {
+    if let Some(step) = restart_step(driver, restart) {
+        return Some(step);
+    }
     let pending = access == Access::Pending;
     match driver_step(driver, after_step || pending) {
         Some(SetupStep::Checking | SetupStep::Driver(DriverStep::Finding))
@@ -165,6 +235,196 @@ fn driver_step(driver: DriverFacts, after_step: bool) -> Option<SetupStep> {
     Some(SetupStep::Driver(screen))
 }
 
+/// How far this process's restart of itself has come. Never goes back to
+/// `None`: one attempt per process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Attempt {
+    /// Nothing was launched.
+    None,
+    /// The lock was released and a new instance asked for; its answer, or
+    /// the deadline, is awaited.
+    Launching,
+    /// The restart did not happen and this process holds the lock.
+    Failed,
+}
+
+/// What a pass knows for [`restart`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RestartFacts {
+    /// This process was started by a Garim that restarted itself.
+    pub(crate) successor: bool,
+    pub(crate) attempt: Attempt,
+    /// The window shows its main screen to the user: not hidden to the
+    /// tray, not reported invisible, not minimised, on the main screen.
+    pub(crate) shown: bool,
+    /// What is in front, read once per pass.
+    pub(crate) frontmost: Frontmost,
+    /// The tray's Quit would go ahead (`tray::quit_allowed`).
+    pub(crate) quit_allowed: bool,
+    /// The keeper's phase is anything but idle ([`loop_alive`]).
+    pub(crate) loop_alive: bool,
+    /// In the restart state with no attempt made, the keeper has not been
+    /// idle for longer than the app's hold limit.
+    pub(crate) held_long: bool,
+    /// Nothing is unsaved in the settings and nothing owed by the guide.
+    pub(crate) saved: bool,
+    /// An unattended update start whose window has never been shown: the
+    /// rule does not ask that the window be shown; every other guard
+    /// stands (ADR-0029).
+    pub(crate) unseen_update: bool,
+    /// The update's install is in the machine's hands (sealed, past its
+    /// hand-over, a job out or its answer waiting, or the last window): a
+    /// restart then would release the lock over a worker still writing in
+    /// the update directory, or cut the swap short.
+    pub(crate) install_running: bool,
+}
+
+/// What the restart rule decides on a pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Restart {
+    /// Not the restart state.
+    No,
+    /// Restart now.
+    Fire,
+    /// Wait on the waiting frame: a loop is stopping, or a launch is
+    /// awaited.
+    Hold,
+    /// Screen 3: the automatic restart may not fire on this pass.
+    Ask,
+    /// Screen 4: a restarted Garim still cannot see the camera.
+    StillMissing,
+    /// Screen 5: the attempt failed.
+    Failed,
+    /// Screen 5: the loop did not stop in time; nothing is launched.
+    GiveUp,
+}
+
+/// Whether `driver` is the restart state: the screen today's
+/// [`setup_step`] gives is "restart Garim" (switched on, the camera not
+/// listed to this process).
+pub(crate) fn restart_state(driver: DriverFacts) -> bool {
+    driver_step(driver, false) == Some(SetupStep::Driver(DriverStep::RestartGarim))
+}
+
+/// Whether a loop holds or may hold the camera: the keeper is starting,
+/// running or still stopping one.
+pub(crate) fn loop_alive(phase: Phase) -> bool {
+    phase != Phase::Idle
+}
+
+/// Whether the facts say a loop exists in any phase: equal to
+/// [`loop_alive`] of the phase the facts were made from. Starting and
+/// Running set [`Facts::loop_exists_or_starting`]; Stopping, and a running
+/// loop whose last frame has stood too long, are shown as
+/// [`Liveness::Stopped`]; Idle gives neither. Any liveness but
+/// `NotStarted` is read, not only `Stopped`: `Live` comes only from a
+/// running loop, so it changes nothing on facts the window builds, and it
+/// keeps every row that needs a live loop at the camera's pace whatever
+/// the flag says.
+fn loop_in_facts(facts: &Facts) -> bool {
+    facts.loop_exists_or_starting || facts.liveness != Liveness::NotStarted
+}
+
+/// Whether a drawn screen asks for the camera's pace (`REPAINT`) or leaves
+/// the next pass to the poll every pass asks for (`TRAY_POLL`). True while
+/// a loop exists in any phase, an app reads the Garim Camera, a bare face
+/// may be sent under the stored settings (`bare_may_be_sent`), the last
+/// frame a reader took went out bare, or the update notice is drawn on
+/// this pass (`notice_drawn`): every fact a row that says a bare frame is
+/// or was sent can be chosen from keeps the camera's pace, so no such row
+/// is shown later than the next camera-paced pass.
+pub(crate) fn camera_pace(facts: &Facts, bare_may_be_sent: bool, notice_drawn: bool) -> bool {
+    // The published patterns are those of `window_row`'s first two rules.
+    let sent_bare =
+        facts.published == Some(SHOW_AS_IS) || facts.published == Some(PolicyOutput::NotCovering);
+    loop_in_facts(facts)
+        || facts.readers == Readers::Reading
+        || bare_may_be_sent
+        || sent_bare
+        || notice_drawn
+}
+
+/// The restart rule for one pass; `pressed`: screen 3's button was pressed
+/// in this pass. `No` outside the restart state; else the first match:
+/// a successor never restarts (`StillMissing`); a failed attempt stays
+/// failed; a launch under way holds. With no attempt: unless pressed, a
+/// window not shown (but for an unseen update start) or anything but a
+/// clear front asks; a refused quit
+/// asks; a living loop holds, or gives up once held long; something
+/// unsaved asks unless pressed; else fire. Pure; every pass applies the
+/// guards again.
+pub(crate) fn restart(driver: DriverFacts, facts: RestartFacts, pressed: bool) -> Restart {
+    if !restart_state(driver) {
+        return Restart::No;
+    }
+    if facts.successor {
+        return Restart::StillMissing;
+    }
+    match facts.attempt {
+        Attempt::Failed => return Restart::Failed,
+        Attempt::Launching => return Restart::Hold,
+        Attempt::None => {}
+    }
+    let hidden_matters = !facts.unseen_update;
+    let guarded = (hidden_matters && !facts.shown) || facts.frontmost != Frontmost::Clear;
+    if guarded && !pressed || !facts.quit_allowed {
+        return Restart::Ask;
+    }
+    if facts.loop_alive {
+        return if facts.held_long {
+            Restart::GiveUp
+        } else {
+            Restart::Hold
+        };
+    }
+    if !facts.saved && !pressed {
+        return Restart::Ask;
+    }
+    // Last, so only a `Fire` becomes a wait: the install's own end (a
+    // drain's answer, the swap's exit, the last window's close) lets it go.
+    if facts.install_running {
+        return Restart::Hold;
+    }
+    Restart::Fire
+}
+
+/// Whether the camera's set-up shows a screen that needs the user, for
+/// which an unseen update start shows its window (ADR-0029): approval, a
+/// restart of the Mac, or a failure (including "Garim is not in
+/// Applications", a policy's refusal and an unreadable state). Not the
+/// install screen (not expected after an unattended install), not
+/// "restart Garim" (the restart rule's own) and not the checking or
+/// finding frames.
+pub(crate) fn driver_step_needs_the_user(driver: DriverFacts) -> bool {
+    matches!(
+        driver_step(driver, false),
+        Some(SetupStep::Driver(
+            DriverStep::SwitchOn
+                | DriverStep::RestartMac
+                | DriverStep::MoveToApplications
+                | DriverStep::Blocked
+                | DriverStep::Failed
+                | DriverStep::Unreadable
+        ))
+    )
+}
+
+/// The setup step `restart` gives in the restart state; `None` outside it
+/// and for `No`.
+fn restart_step(driver: DriverFacts, restart: Restart) -> Option<SetupStep> {
+    if !restart_state(driver) {
+        return None;
+    }
+    let screen = match restart {
+        Restart::No => return None,
+        Restart::Fire | Restart::Hold => return Some(SetupStep::Checking),
+        Restart::Ask => DriverStep::RestartGarim,
+        Restart::StillMissing => DriverStep::StillMissing,
+        Restart::Failed | Restart::GiveUp => DriverStep::RestartFailed,
+    };
+    Some(SetupStep::Driver(screen))
+}
+
 /// Whether `driver`'s facts are unsettled where the driver step exists:
 /// the state is `Unknown` or `Finding`, or the camera has not been looked
 /// for yet.
@@ -190,9 +450,10 @@ pub(crate) fn driver_hold(
 
 /// `facts` as the window reads them while `hold` applies: a driver
 /// reported absent reads as "feeding, not judged yet", so the row is the
-/// picture's own with its live preview, and with that rewrite the guide's
-/// sentence is not shown (it is never shown on "Garim Camera missing", and
-/// the hold is a missing camera not yet called missing). Any other session
+/// picture's own with its live preview, and with that rewrite neither the
+/// guide's sentence nor the one that this copy cannot update itself is
+/// shown (neither is ever shown on "Garim Camera missing", and the hold is
+/// a missing camera not yet called missing). Any other session
 /// keeps its facts, its first-run sentence included; so does every
 /// session without `hold`. Nor are refusals shown under the hold
 /// ([`Facts::refused_long`]): the hold reads as not judged yet. The one
@@ -204,6 +465,7 @@ pub(crate) fn held(facts: Facts, hold: bool) -> Facts {
     Facts {
         session: SessionState::Unknown,
         guide: false,
+        cannot_update: false,
         refused_long: false,
         ..facts
     }
@@ -251,17 +513,35 @@ pub const STATE_IDS: &[&str] = &[
     "state-badge-check-camera",
     "state-badge-no-camera",
     "state-badge-chosen-camera-absent",
+    "state-badge-not-covering",
+    "state-badge-not-covering-with-app",
     "state-strip-normal-camera",
     "state-strip-face-lost-blurred",
     "state-strip-face-lost-solid",
-    "state-strip-face-lost-image",
     "state-strip-face-lost-frozen",
     "state-strip-face-lost-as-is",
     "state-strip-mask-standing",
     "state-strip-mask-blurred",
     "state-strip-mask-unavailable",
+    "state-strip-mask-unmasked",
+    "state-strip-background-waiting-blur",
+    "state-strip-background-waiting-image",
+    "state-strip-background-waiting-solid",
+    "state-strip-background-unavailable-blur",
+    "state-strip-background-unavailable-image",
+    "state-strip-background-unavailable-solid",
+    "state-strip-own-too-large",
+    "state-strip-own-too-wide",
+    "state-strip-own-unreadable",
+    "state-strip-own-empty",
+    "state-strip-own-not-kept",
+    "state-strip-own-not-removed",
+    "state-strip-own-missing",
+    "state-strip-own-covers-little",
     "state-strip-as-is-not-sent",
     "state-strip-as-is-last-sent",
+    "state-strip-not-covering-sent",
+    "state-strip-not-covering-not-sent",
     "state-strip-stopped",
     "state-strip-stopped-cannot-cover",
     "state-strip-cannot-cover",
@@ -275,6 +555,7 @@ pub const STATE_IDS: &[&str] = &[
     "state-strip-camera-access-asking",
     "state-strip-chosen-camera-absent",
     GUIDE_STRIP_ID,
+    CANNOT_UPDATE_STRIP_ID,
     STRIP_CLOSE_ID,
     "state-panel-permission-title",
     "state-panel-permission-body",
@@ -291,6 +572,11 @@ pub const STRIP_CLOSE_ID: &str = "state-strip-close";
 /// The Fluent identifier of the guide's sentence, which says where Garim
 /// Camera is chosen (ui-spec section 4.1). Takes no argument.
 pub const GUIDE_STRIP_ID: &str = "state-strip-guide";
+
+/// The Fluent identifier of the sentence that this copy of Garim cannot
+/// update itself, which names the screen that says what to do. Takes no
+/// argument.
+pub const CANNOT_UPDATE_STRIP_ID: &str = "state-strip-cannot-update";
 
 const SHOW_AS_IS: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
 
@@ -401,8 +687,9 @@ pub struct Facts {
     /// A loop exists or is starting: the keeper's phase is `Starting` or
     /// `Running`; `Stopping` and `Idle` give false. Read from the same
     /// keeper view as `readers`, so the tray's Quit never pairs a count of
-    /// one turn with a phase of another. No row reads it; only the tray's
-    /// Quit does (`tray::quit_allowed`).
+    /// one turn with a phase of another. No row reads it; the tray's Quit
+    /// does (`tray::quit_allowed`), and so does the window's pace
+    /// ([`camera_pace`]).
     pub loop_exists_or_starting: bool,
     /// How many lists of cameras the keeper has made
     /// (`LoopView::cameras_listed`), whatever they held; 0 before the first.
@@ -424,17 +711,118 @@ pub struct Facts {
     /// while the clock holds the strip back, and on every row but
     /// [`Row::FaceCovered`], which is the only row that reads it.
     pub mask_note: Option<MaskNote>,
+    /// What the strip says while the background effect is on and no
+    /// person-matte applies. Set by the window's passes from the loop's
+    /// status and from what the stored settings send without a matte
+    /// ([`background_condition`], through a [`BackgroundNoteClock`]); read
+    /// only on [`Row::FaceCovered`], [`Row::NoPerson`] and
+    /// [`Row::FaceNotFoundBlurred`].
+    pub background_note: Option<BackgroundNote>,
     /// The guide's sentence may be shown: no application has been seen
     /// reading Garim Camera yet, and the user did not close the sentence in
     /// this run. Set by the window's pass, as `mask_note` is; no row reads
     /// it, only the strip of the two rows that have no sentence of their
     /// own, face covered and nobody ([`GUIDE_STRIP_ID`]).
     pub guide: bool,
+    /// This copy of Garim cannot update itself because of where it runs,
+    /// and the user did not close the sentence that says so in this run.
+    /// Set by the window's drawn pass, as `guide` is; read only by the strip
+    /// of the face-covered and nobody rows, after the picture's notes and
+    /// before the guide ([`CANNOT_UPDATE_STRIP_ID`]).
+    pub cannot_update: bool,
+    /// What the strip says about the user's own picture as the face cover
+    /// (ADR-0030). Set by the window's pass from the stored settings, the
+    /// slot and the last act's answer ([`own_note`]), so `None` under every
+    /// style but 이모지. Read on [`Row::FaceCovered`] (every note) and
+    /// [`Row::NoPerson`] (all but [`OwnNote::CoversLittle`]), after the
+    /// background note and before the guide.
+    pub own_note: Option<OwnNote>,
+    /// The version Garim is about to install by itself on Windows, while
+    /// the Setup machine's notice is up (`updater::setup::Phase::Notice`):
+    /// the main screen's row over the preview says so. Set by the window's
+    /// drawn pass of the main screen; `None` everywhere else. No row reads
+    /// it.
+    pub update_notice: Option<crate::updater::Version>,
+}
+
+/// Why a pick of the user's own picture was not taken.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OwnFailure {
+    /// The reader refused the file, or it is not a regular file, or it
+    /// could not be opened or read.
+    Refused(Refused),
+    /// The picture was read but its copy could not be kept (a failed save,
+    /// or no settings directory): nothing was installed.
+    NotKept,
+}
+
+/// The strip's sentence about the user's own picture.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OwnNote {
+    /// The last pick was not taken; until the next act on the row.
+    Refused(OwnFailure),
+    /// The last remove could not delete the picture's copy, so it would
+    /// load again at the next start.
+    NotRemoved,
+    /// The own picture is chosen and none is held: its face is blurred.
+    Missing,
+    /// The held own picture is chosen and covers less than the face.
+    CoversLittle,
+}
+
+impl OwnNote {
+    /// The Fluent identifier of the strip that says this note; takes no
+    /// argument. Unreadable and not-a-picture share one sentence.
+    pub const fn strip_id(self) -> &'static str {
+        match self {
+            OwnNote::Refused(OwnFailure::Refused(Refused::TooLarge)) => "state-strip-own-too-large",
+            OwnNote::Refused(OwnFailure::Refused(Refused::TooWide)) => "state-strip-own-too-wide",
+            OwnNote::Refused(OwnFailure::Refused(Refused::Unreadable | Refused::NotAPicture)) => {
+                "state-strip-own-unreadable"
+            }
+            OwnNote::Refused(OwnFailure::Refused(Refused::Empty)) => "state-strip-own-empty",
+            OwnNote::Refused(OwnFailure::NotKept) => "state-strip-own-not-kept",
+            OwnNote::NotRemoved => "state-strip-own-not-removed",
+            OwnNote::Missing => "state-strip-own-missing",
+            OwnNote::CoversLittle => "state-strip-own-covers-little",
+        }
+    }
+}
+
+/// The own picture's note for one pass: `None` unless the style is 이모지
+/// (`emoji`). Then, in this order: `answer`, the note of the user's last
+/// act on the row ([`OwnNote::Refused`] or [`OwnNote::NotRemoved`]), which
+/// the window clears at the next pick, remove, tile or style; `Missing`
+/// when the own picture is chosen (`own_chosen`) and none is `held`;
+/// `CoversLittle` when it is chosen and the held picture `covers_little`.
+/// The answer to an act comes first, then a state that blurs the face,
+/// then one that covers less.
+pub const fn own_note(
+    emoji: bool,
+    answer: Option<OwnNote>,
+    own_chosen: bool,
+    held: bool,
+    covers_little: bool,
+) -> Option<OwnNote> {
+    if !emoji {
+        None
+    } else if answer.is_some() {
+        answer
+    } else if own_chosen && !held {
+        Some(OwnNote::Missing)
+    } else if own_chosen && covers_little {
+        Some(OwnNote::CoversLittle)
+    } else {
+        None
+    }
 }
 
 /// Why the picture on screen, under the face-covered row, is not the live
 /// masked picture. None changes the row, its badge or the tray: in such a
-/// picture every face detected in that frame was masked or blurred.
+/// picture every face that counted in that frame was masked or blurred, or,
+/// under [`MaskNote::Unmasked`], is shown without its mask (ADR-0004's
+/// amendment of 2026-12-21); a face that did not count was not (ADR-0004's
+/// second amendment of 2026-12-20).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MaskNote {
     /// The picture is a kept frame the cover sends again while the mask
@@ -447,6 +835,10 @@ pub enum MaskNote {
     /// style and the landmark stage is closed: the mask style cannot be
     /// used until it is switched off and on or the camera starts again.
     Unavailable,
+    /// A face of the picture is shown as it is under the mask style while
+    /// the landmark stage works: its mask cannot be placed (yet), live or
+    /// in a kept frame the cover sends again.
+    Unmasked,
 }
 
 impl MaskNote {
@@ -457,8 +849,99 @@ impl MaskNote {
             MaskNote::Standing => "state-strip-mask-standing",
             MaskNote::Blurred => "state-strip-mask-blurred",
             MaskNote::Unavailable => "state-strip-mask-unavailable",
+            MaskNote::Unmasked => "state-strip-mask-unmasked",
         }
     }
+}
+
+/// What is sent while the background effect is on and no person-matte
+/// applies to the frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoMatteOutput {
+    /// 흐림: the whole frame blurred, with the covers over it.
+    Blurred,
+    /// 이미지 with a whole-frame picture installed: that picture alone.
+    Picture,
+    /// 이미지 without one: the mask colour alone.
+    Solid,
+}
+
+/// Why no person-matte applies while the background effect is on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BackgroundFault {
+    /// The effect is starting, running or waiting to retry, and no frame
+    /// with a matte has been sent for longer than the status's bound.
+    Waiting,
+    /// The effect is closed by its rule, or does not answer.
+    CannotRun,
+}
+
+/// The strip's sentence about the background effect: why no matte applies,
+/// and what is sent instead.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BackgroundNote {
+    /// Why no matte applies.
+    pub fault: BackgroundFault,
+    /// What is sent instead.
+    pub sent: NoMatteOutput,
+}
+
+impl BackgroundNote {
+    /// The Fluent identifier of the strip that says this note; takes no
+    /// argument.
+    pub const fn strip_id(self) -> &'static str {
+        use BackgroundFault::{CannotRun, Waiting};
+        use NoMatteOutput::{Blurred, Picture, Solid};
+        match (self.fault, self.sent) {
+            (Waiting, Blurred) => "state-strip-background-waiting-blur",
+            (Waiting, Picture) => "state-strip-background-waiting-image",
+            (Waiting, Solid) => "state-strip-background-waiting-solid",
+            (CannotRun, Blurred) => "state-strip-background-unavailable-blur",
+            (CannotRun, Picture) => "state-strip-background-unavailable-image",
+            (CannotRun, Solid) => "state-strip-background-unavailable-solid",
+        }
+    }
+}
+
+/// What the stored `background` sends with no matte; `None` while the
+/// effect is off. `whole_frame_picture`: whether the installation has a
+/// whole-frame picture for 이미지.
+pub(crate) const fn no_matte_output(
+    background: BackgroundEffect,
+    whole_frame_picture: bool,
+) -> Option<NoMatteOutput> {
+    match background {
+        BackgroundEffect::None => None,
+        BackgroundEffect::Blur => Some(NoMatteOutput::Blurred),
+        BackgroundEffect::Picture if whole_frame_picture => Some(NoMatteOutput::Picture),
+        BackgroundEffect::Picture => Some(NoMatteOutput::Solid),
+    }
+}
+
+/// The background note the loop's `status` calls for (pure), for an effect
+/// that sends `sent` with no matte (`None`: the effect is off). A closed
+/// effect says so when the last frame had no matte or the wait is past its
+/// bound; an open one only once the wait is past its bound
+/// ([`Status::background_waiting`]). A stand is the caller's to handle
+/// (`Preview::background_note`): while a kept frame is sent, this note does
+/// not describe what goes out.
+pub(crate) fn background_condition(
+    status: &Status,
+    sent: Option<NoMatteOutput>,
+) -> Option<BackgroundNote> {
+    let sent = sent?;
+    let fault = match status.background {
+        BackgroundState::Off => None,
+        BackgroundState::CannotRun | BackgroundState::NotAnswering => (!status.matte_available
+            || status.background_waiting)
+            .then_some(BackgroundFault::CannotRun),
+        BackgroundState::Starting | BackgroundState::Running | BackgroundState::WaitingToRetry => {
+            status
+                .background_waiting
+                .then_some(BackgroundFault::Waiting)
+        }
+    };
+    fault.map(|fault| BackgroundNote { fault, sent })
 }
 
 /// What a failed start, not a loop that ended by itself, says about why
@@ -486,6 +969,15 @@ pub enum Row {
     /// The picture on screen, or the last composed one when none is, goes
     /// as it is, but no reader takes it.
     BareFaceShownHere,
+    /// Covering is off by the user's choice and the frames go to a reader of
+    /// the running loop.
+    NotCoveringSent,
+    /// The loop is not live, and a reader may still hold its last frame,
+    /// which went out with covering off.
+    NotCoveringLastSent,
+    /// Covering is off by the user's choice; the picture on screen, or the
+    /// last composed one when none is, goes as it is, but no reader takes it.
+    NotCoveringShownHere,
     /// A meeting app uses the normal camera.
     NormalCameraInUse,
     /// Camera permission is off.
@@ -533,17 +1025,17 @@ pub enum Row {
     /// Nothing is sent to anyone: the tray's reading when no application
     /// reads Garim Camera. The window never shows it.
     Resting,
-    /// Every face is covered (or held).
+    /// Every face that counts is covered (or held); a detected face that
+    /// does not count yet, beside it, is not, and this row does not change
+    /// for it (ADR-0004's second amendment of 2026-12-20).
     FaceCovered,
     /// Face not found; the whole frame is blurred.
     FaceNotFoundBlurred,
-    /// Face not found; a solid frame is sent.
+    /// Face not found; a black frame is sent.
     FaceNotFoundSolid,
-    /// Face not found; the background image is sent.
-    FaceNotFoundImage,
     /// Face not found; the last frame the cover drew covered is sent again
-    /// as a still (마지막 화면에서 멈추기). Past its bound the frame is
-    /// published as the solid cover, which is [`Row::FaceNotFoundSolid`].
+    /// as a still (마지막 장면에서 멈추기). Past its bound the frame is
+    /// published as the black cover, which is [`Row::FaceNotFoundSolid`].
     FaceNotFoundFrozen,
     /// Nobody is in the picture.
     NoPerson,
@@ -663,14 +1155,21 @@ pub struct StateView {
 }
 
 impl StateView {
-    /// The text that says a bare face is shown or may be held by a reader:
-    /// for the rows [`Row::BareFaceSent`], [`Row::BareFaceLastSent`] and
-    /// [`Row::BareFaceShownHere`] their strip, otherwise `None`. It is also
-    /// `None` for a view assembled by hand without a strip, since there is
-    /// then no text to show.
+    /// The text that says a bare face, or a frame planned with covering off,
+    /// is shown or may be held by a reader: for the rows
+    /// [`Row::BareFaceSent`], [`Row::BareFaceLastSent`],
+    /// [`Row::BareFaceShownHere`], [`Row::NotCoveringSent`],
+    /// [`Row::NotCoveringLastSent`] and [`Row::NotCoveringShownHere`] their
+    /// strip, otherwise `None`. It is also `None` for a view assembled by
+    /// hand without a strip, since there is then no text to show.
     pub fn bare_output_warning(&self) -> Option<&Message> {
         match self.row {
-            Row::BareFaceSent | Row::BareFaceLastSent | Row::BareFaceShownHere => self.strip(),
+            Row::BareFaceSent
+            | Row::BareFaceLastSent
+            | Row::BareFaceShownHere
+            | Row::NotCoveringSent
+            | Row::NotCoveringLastSent
+            | Row::NotCoveringShownHere => self.strip(),
             _ => None,
         }
     }
@@ -692,6 +1191,14 @@ impl StateView {
     pub fn guide_strip(&self) -> bool {
         self.strip().is_some_and(|strip| strip.id == GUIDE_STRIP_ID)
     }
+
+    /// Whether the strip is the sentence that this copy cannot update
+    /// itself ([`CANNOT_UPDATE_STRIP_ID`]). Closed for the rest of the run
+    /// as the guide's is, and kept by the window in the same way.
+    pub fn cannot_update_strip(&self) -> bool {
+        self.strip()
+            .is_some_and(|strip| strip.id == CANNOT_UPDATE_STRIP_ID)
+    }
 }
 
 /// The state-table row for `facts`. Total over every input; the first
@@ -703,10 +1210,14 @@ impl StateView {
 ///    [`Row::BareFaceSent`] while the loop is live, else
 ///    [`Row::BareFaceLastSent`]. It also holds for a frame an earlier loop
 ///    sent and under `SessionState::NotOwner`, where it may overstate for a
-///    moment, which is the safe side.
+///    moment, which is the safe side. Else, the same for a last frame
+///    planned with covering off (`PolicyOutput::NotCovering`):
+///    [`Row::NotCoveringSent`] or [`Row::NotCoveringLastSent`].
 /// 2. The picture on screen of a live loop is "as is":
-///    [`Row::BareFaceShownHere`]. A loop that is not live shows no picture,
-///    so it falls through to the rules below and says that Garim stopped.
+///    [`Row::BareFaceShownHere`]; else it was planned with covering off:
+///    [`Row::NotCoveringShownHere`]. A loop that is not live shows no
+///    picture, so it falls through to the rules below and says that Garim
+///    stopped.
 /// 3. A meeting app uses the normal camera.
 /// 4. Camera permission is off. No frame is then captured, so a policy that
 ///    says "covered" is stale and must not win. While the system's prompt
@@ -763,6 +1274,14 @@ impl StateView {
 ///   warning stays until a newer frame is sent or the reader count is known
 ///   to be zero. With `Readers::Unknown` that can be a lasting false alarm,
 ///   which is the safe side.
+/// - Covering switched off has rows of its own beside the bare-face rows,
+///   decided in the same two rules: both say that a face goes out
+///   uncovered, for different reasons. Inside each rule "as is" is read
+///   first, and both published checks come before both picture checks,
+///   since what a reader holds outranks what is only shown. The rows read
+///   the published and shown policy, never the window's switch, so after
+///   covering is switched on again they stay until a covered frame has
+///   been published.
 /// - Rules 3 and 4 follow ui-spec section 3's order ("Normal camera in use
 ///   > Setup needed").
 /// - Inside rule 4, a prompt still up reads 준비 중 with one sentence and no
@@ -911,14 +1430,24 @@ impl StateView {
 pub fn window_row(facts: &Facts) -> Row {
     // A reader the keeper waits for may come back to what is being sent.
     let reader_may_hold = facts.readers != Readers::NoReader || facts.reader_lately;
+    let live = facts.liveness == Liveness::Live;
+    let not_covering = Some(PolicyOutput::NotCovering);
     if facts.published == Some(SHOW_AS_IS) && reader_may_hold {
-        if facts.liveness == Liveness::Live {
+        if live {
             Row::BareFaceSent
         } else {
             Row::BareFaceLastSent
         }
-    } else if facts.picture == Some(SHOW_AS_IS) && facts.liveness == Liveness::Live {
+    } else if facts.published == not_covering && reader_may_hold {
+        if live {
+            Row::NotCoveringSent
+        } else {
+            Row::NotCoveringLastSent
+        }
+    } else if facts.picture == Some(SHOW_AS_IS) && live {
         Row::BareFaceShownHere
+    } else if facts.picture == not_covering && live {
+        Row::NotCoveringShownHere
     } else if facts.normal_camera_in_use {
         Row::NormalCameraInUse
     } else if facts.capture_error == Some(CaptureErrorKind::Permission) {
@@ -1002,13 +1531,9 @@ fn row_for_policy(policy: Option<PolicyOutput>) -> Row {
     match policy {
         Some(PolicyOutput::Covered | PolicyOutput::Holding) => Row::FaceCovered,
         Some(PolicyOutput::FaceNotFound(StrongBlur)) => Row::FaceNotFoundBlurred,
-        Some(PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Solid))) => {
-            Row::FaceNotFoundSolid
-        }
-        Some(PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Image))) => {
-            Row::FaceNotFoundImage
-        }
+        Some(PolicyOutput::FaceNotFound(WholeFrameCover)) => Row::FaceNotFoundSolid,
         Some(PolicyOutput::FaceNotFound(ShowAsIs)) => Row::BareFaceShownHere,
+        Some(PolicyOutput::NotCovering) => Row::NotCoveringShownHere,
         Some(PolicyOutput::FaceNotFound(FaceLostSetting::Freeze)) => Row::FaceNotFoundFrozen,
         Some(PolicyOutput::NoPerson) => Row::NoPerson,
         Some(PolicyOutput::Neutral) | None => Row::Preparing,
@@ -1063,11 +1588,17 @@ fn badge_for(row: Row, facts: &Facts) -> Message {
         ),
         Row::FaceNotFoundBlurred
         | Row::FaceNotFoundSolid
-        | Row::FaceNotFoundImage
         | Row::FaceNotFoundFrozen
         | Row::BareFaceSent => named(looking, "state-badge-looking-for-face-with-app", garim_app),
         // No app takes this loop's frames, so no app is named.
         Row::BareFaceShownHere => Message::plain(looking),
+        Row::NotCoveringSent => named(
+            "state-badge-not-covering",
+            "state-badge-not-covering-with-app",
+            garim_app,
+        ),
+        // No app takes this loop's frames, so no app is named.
+        Row::NotCoveringShownHere => Message::plain("state-badge-not-covering"),
         Row::NoPerson => named(
             "state-badge-no-person",
             "state-badge-no-person-with-app",
@@ -1082,7 +1613,9 @@ fn badge_for(row: Row, facts: &Facts) -> Message {
         Row::CameraPermissionOff | Row::GarimCameraMissing => {
             Message::plain("state-badge-setup-needed")
         }
-        Row::Stopped | Row::BareFaceLastSent => Message::plain("state-badge-stopped"),
+        Row::Stopped | Row::BareFaceLastSent | Row::NotCoveringLastSent => {
+            Message::plain("state-badge-stopped")
+        }
         Row::OtherFeeder => Message::plain("state-badge-other-feeder"),
         // Nothing is connected, so no app is named.
         Row::NotFeeding => Message::plain("state-badge-not-connected"),
@@ -1107,6 +1640,9 @@ fn tone_for(row: Row) -> Tone {
         Row::BareFaceSent
         | Row::BareFaceLastSent
         | Row::BareFaceShownHere
+        | Row::NotCoveringSent
+        | Row::NotCoveringLastSent
+        | Row::NotCoveringShownHere
         | Row::NormalCameraInUse
         | Row::CameraPermissionOff
         | Row::Stopped
@@ -1124,7 +1660,6 @@ fn tone_for(row: Row) -> Tone {
         | Row::CameraAccessAsking
         | Row::FaceNotFoundBlurred
         | Row::FaceNotFoundSolid
-        | Row::FaceNotFoundImage
         | Row::FaceNotFoundFrozen
         | Row::NoPerson
         | Row::Preparing => Tone::Neutral,
@@ -1138,7 +1673,9 @@ fn picture_for(row: Row, facts: &Facts) -> Picture {
             title: "state-panel-permission-title",
             body: "state-panel-permission-body",
         },
-        Row::BareFaceLastSent => Picture::Nothing {
+        // The sentence holds for a frame sent with covering off too: Garim
+        // stopped, and the app may still show the face uncovered.
+        Row::BareFaceLastSent | Row::NotCoveringLastSent => Picture::Nothing {
             strip: plain("state-strip-as-is-last-sent"),
         },
         Row::Stopped => Picture::Nothing {
@@ -1156,6 +1693,9 @@ fn picture_for(row: Row, facts: &Facts) -> Picture {
         Row::BareFaceShownHere if facts.picture.is_none() => Picture::Nothing {
             strip: plain("state-strip-as-is-not-sent"),
         },
+        Row::NotCoveringShownHere if facts.picture.is_none() => Picture::Nothing {
+            strip: plain("state-strip-not-covering-not-sent"),
+        },
         // A loop that is not live has no picture to show: its last frame
         // must not stay on screen. The strip's text stays.
         _ if facts.liveness != Liveness::Live || facts.start_failed => Picture::Nothing {
@@ -1172,13 +1712,37 @@ fn picture_for(row: Row, facts: &Facts) -> Picture {
 /// The guide's sentence goes only on the two rows that have no sentence of
 /// their own, [`Row::FaceCovered`] and [`Row::NoPerson`] (a mask note wins
 /// on the first), and never on facts that read a reader: that pass is the
-/// one that ends the guide.
+/// one that ends the guide. The background note ([`Facts::background_note`])
+/// comes first on the three rows whose picture it describes,
+/// [`Row::FaceCovered`], [`Row::NoPerson`] and [`Row::FaceNotFoundBlurred`],
+/// and on no other: a bare-face or not-covering row keeps its warning.
+/// The own picture's note ([`Facts::own_note`]) comes after it and before
+/// the guide, on the face-covered row (every note) and the nobody row (all
+/// but [`OwnNote::CoversLittle`], which is said only while it covers); the
+/// face-lost row keeps its own sentence. The sentence that this copy cannot
+/// update itself ([`Facts::cannot_update`]) comes after the own note and
+/// before the guide, on the guide's two rows and under the guide's reader
+/// rule: a sentence about the picture matters more than one about the
+/// copy, and during a call the picture's own notes matter more still.
 fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
     let plain = |id| Some(Message::plain(id));
-    let guide = || {
-        (facts.guide && facts.readers != Readers::Reading).then(|| Message::plain(GUIDE_STRIP_ID))
+    let no_reader = facts.readers != Readers::Reading;
+    let guide = || (facts.guide && no_reader).then(|| Message::plain(GUIDE_STRIP_ID));
+    let cannot_update =
+        || (facts.cannot_update && no_reader).then(|| Message::plain(CANNOT_UPDATE_STRIP_ID));
+    let own = |row| {
+        facts
+            .own_note
+            .filter(|note| row == Row::FaceCovered || *note != OwnNote::CoversLittle)
+            .map(|note| Message::plain(note.strip_id()))
     };
+    let background = facts
+        .background_note
+        .map(|note| Message::plain(note.strip_id()));
     match row {
+        Row::FaceCovered | Row::NoPerson | Row::FaceNotFoundBlurred if background.is_some() => {
+            background
+        }
         // The only strip ui-spec gives this row names the app; a nameless
         // one is undecided, so without a name the row has no strip.
         Row::NormalCameraInUse => facts
@@ -1187,10 +1751,11 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
             .map(|app| Message::with_app("state-strip-normal-camera", app)),
         Row::FaceNotFoundBlurred => plain("state-strip-face-lost-blurred"),
         Row::FaceNotFoundSolid => plain("state-strip-face-lost-solid"),
-        Row::FaceNotFoundImage => plain("state-strip-face-lost-image"),
         Row::FaceNotFoundFrozen => plain("state-strip-face-lost-frozen"),
         Row::BareFaceSent => plain("state-strip-face-lost-as-is"),
         Row::BareFaceShownHere => plain("state-strip-as-is-not-sent"),
+        Row::NotCoveringSent => plain("state-strip-not-covering-sent"),
+        Row::NotCoveringShownHere => plain("state-strip-not-covering-not-sent"),
         Row::OtherFeeder => plain("state-strip-other-feeder"),
         Row::NotFeeding => plain("state-strip-not-feeding"),
         Row::InferenceUnavailable => plain("state-strip-cannot-cover"),
@@ -1209,14 +1774,17 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
         Row::FaceCovered => facts
             .mask_note
             .map(|note| Message::plain(note.strip_id()))
+            .or_else(|| own(row))
+            .or_else(cannot_update)
             .or_else(guide),
-        Row::NoPerson => guide(),
+        Row::NoPerson => own(row).or_else(cannot_update).or_else(guide),
         // `Resting` is the tray's word; the window never shows it.
         Row::GarimCameraMissing | Row::Preparing | Row::Resting => None,
         // Drawn without a live picture by `picture_for`.
         Row::CameraPermissionOff
         | Row::CameraAccessAsking
         | Row::BareFaceLastSent
+        | Row::NotCoveringLastSent
         | Row::Stopped
         | Row::Starting => None,
     }
@@ -1224,7 +1792,7 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
 
 /// The action `row` offers under `facts`. [`Action::TryAgain`] after a
 /// failed start (or a loop that ended by itself) with no live loop, on the
-/// five rows that say so; a stopping or silent loop is excluded by that
+/// six rows that say so; a stopping or silent loop is excluded by that
 /// condition, since it has no failed start. It is also on a live loop's
 /// camera row when that loop can reopen its camera ([`Facts::can_reopen`]);
 /// a loop that cannot has no button there, since a press would do nothing.
@@ -1246,6 +1814,7 @@ fn action_for(row: Row, facts: &Facts, camera_group: bool) -> Option<Action> {
         | Row::CoverNotStarted
         | Row::Stopped
         | Row::BareFaceLastSent
+        | Row::NotCoveringLastSent
             if failed_with_no_loop =>
         {
             Some(Action::TryAgain)
@@ -1613,6 +2182,47 @@ impl MaskNoteClock {
     }
 }
 
+/// When the background note shows, from the condition on each pass
+/// ([`background_condition`]). Fed the time; reads no clock. It has no show
+/// delay, since [`Status::background_waiting`] already waits its bound and
+/// a closed effect is said at once; it keeps the last note for
+/// [`MASK_NOTE_HIDE_DELAY`] after the condition last held, so one frame with
+/// a matte does not flash the strip off and on.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BackgroundNoteClock {
+    last: Option<(Instant, BackgroundNote)>,
+}
+
+impl BackgroundNoteClock {
+    /// Records the condition at `now` and returns the note to show: a
+    /// condition that holds is shown at once; with none, the last note is
+    /// shown until [`MASK_NOTE_HIDE_DELAY`] after it last held, then the
+    /// clock is cleared. A `now` earlier than the instant stored counts as
+    /// that instant.
+    pub(crate) fn seen(
+        &mut self,
+        condition: Option<BackgroundNote>,
+        now: Instant,
+    ) -> Option<BackgroundNote> {
+        if let Some(note) = condition {
+            let at = self.last.map_or(now, |(last, _)| now.max(last));
+            self.last = Some((at, note));
+            return Some(note);
+        }
+        let (last, note) = self.last?;
+        if now.saturating_duration_since(last) < MASK_NOTE_HIDE_DELAY {
+            return Some(note);
+        }
+        self.last = None;
+        None
+    }
+
+    /// Drops the note: the next pass shows one only if its condition holds.
+    pub(crate) fn clear(&mut self) {
+        self.last = None;
+    }
+}
+
 /// Whether the loop whose status is `status` is live, given that its
 /// composed-frame count has stood still for `still_for` (from
 /// [`StatusClock::seen`]). `None` is no loop. A loop whose last composed
@@ -1641,11 +2251,9 @@ mod tests {
 
     const AS_IS: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
     const BLUR: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
-    const SOLID: PolicyOutput =
-        PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
-    const IMAGE: PolicyOutput =
-        PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
+    const SOLID: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover);
     const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
+    const NOT_COVERING: PolicyOutput = PolicyOutput::NotCovering;
     const COVERED: Option<PolicyOutput> = Some(PolicyOutput::Covered);
     const READERS: [Readers; 3] = [Readers::NoReader, Readers::Reading, Readers::Unknown];
 
@@ -1688,7 +2296,11 @@ mod tests {
             chosen_camera_not_found: false,
             camera_outdated: false,
             mask_note: None,
+            background_note: None,
             guide: false,
+            cannot_update: false,
+            own_note: None,
+            update_notice: None,
         }
     }
 
@@ -1737,6 +2349,30 @@ mod tests {
             .iter()
             .map(|(facts, camera_group)| window_view(facts, *camera_group))
             .collect();
+        // Each background note on each row that says it, so the files, the
+        // pseudo-locale and the fit of strips are checked for its sentence.
+        // Added here rather than to `one_facts_per_row`, whose sweeps pin
+        // the mask notes' strips on the face-covered row.
+        for (_, input) in background_rows() {
+            for (note, _) in BACKGROUND_NOTES {
+                let with = Facts {
+                    background_note: Some(note),
+                    ..input.clone()
+                };
+                views.push(window_view(&with, false));
+            }
+        }
+        // Each own picture's note on the face-covered row, which says all
+        // of them, for the same checks.
+        for (note, _) in every_own_note() {
+            views.push(window_view(&owned(note, facts()), false));
+        }
+        // The sentence that this copy cannot update itself, on its two
+        // rows, for the same checks.
+        let nobody = showing(PolicyOutput::NoPerson);
+        for input in [facts(), nobody] {
+            views.push(window_view(&cannot_update(reader_less(input)), false));
+        }
         views.push(StateView {
             row: Row::Resting,
             badge: badge_for(Row::Resting, &facts()),
@@ -1772,6 +2408,21 @@ mod tests {
                 Facts {
                     picture: None,
                     composed: Some(AS_IS),
+                    ..base.clone()
+                },
+                Facts {
+                    published: Some(NOT_COVERING),
+                    ..base.clone()
+                },
+                Facts {
+                    published: Some(NOT_COVERING),
+                    liveness: Liveness::Stopped,
+                    ..base.clone()
+                },
+                Facts {
+                    picture: Some(NOT_COVERING),
+                    composed: Some(NOT_COVERING),
+                    readers: Readers::NoReader,
                     ..base.clone()
                 },
                 Facts {
@@ -1834,7 +2485,7 @@ mod tests {
                     ..no_loop(&base)
                 },
             ];
-            for policy in [AS_IS, BLUR, SOLID, IMAGE, FREEZE, PolicyOutput::NoPerson] {
+            for policy in [AS_IS, BLUR, SOLID, FREEZE, PolicyOutput::NoPerson] {
                 all.push(Facts {
                     picture: Some(policy),
                     ..base.clone()
@@ -2082,17 +2733,7 @@ mod tests {
         assert_eq!(view(&showing(SOLID)), expected);
     }
 
-    #[test]
-    fn face_not_found_image_cover_strip() {
-        let expected = face_not_found(
-            Row::FaceNotFoundImage,
-            Tone::Neutral,
-            "state-strip-face-lost-image",
-        );
-        assert_eq!(view(&showing(IMAGE)), expected);
-    }
-
-    /// A notice, as the blur's and the image's: neutral, the live picture,
+    /// A notice, as the blur's and the black cover's: neutral, the live picture,
     /// no close.
     #[test]
     fn face_not_found_freeze_strip() {
@@ -2436,6 +3077,184 @@ mod tests {
         assert_eq!(view(&input).bare_output_warning(), None);
     }
 
+    // The not-covering rows: covering switched off by the user.
+
+    #[test]
+    fn a_not_covering_frame_published_to_a_reader_is_the_yellow_sent_row() {
+        let input = Facts {
+            published: Some(NOT_COVERING),
+            ..showing(NOT_COVERING)
+        };
+        let expected = StateView {
+            row: Row::NotCoveringSent,
+            badge: with_app("state-badge-not-covering-with-app", "Zoom"),
+            tone: Tone::Warning,
+            picture: preview(Some("state-strip-not-covering-sent")),
+            action: None,
+        };
+        assert_eq!(view(&input), expected);
+        let nameless = Facts {
+            garim_camera_app: None,
+            ..input
+        };
+        assert_eq!(
+            view(&nameless).badge,
+            Message::plain("state-badge-not-covering")
+        );
+        assert_eq!(
+            view(&nameless).bare_output_warning(),
+            Some(&Message::plain("state-strip-not-covering-sent"))
+        );
+    }
+
+    #[test]
+    fn a_not_covering_frame_last_sent_by_a_stopped_loop_is_the_yellow_last_sent_row() {
+        for readers in [Readers::Reading, Readers::Unknown] {
+            let input = Facts {
+                liveness: Liveness::Stopped,
+                picture: None,
+                published: Some(NOT_COVERING),
+                readers,
+                ..facts()
+            };
+            let expected = plain_view(
+                Row::NotCoveringLastSent,
+                "state-badge-stopped",
+                Tone::Warning,
+                nothing(Some("state-strip-as-is-last-sent")),
+            );
+            let shown = view(&input);
+            assert_eq!(shown, expected, "{readers:?}");
+            assert!(shown.bare_output_warning().is_some(), "{readers:?}");
+        }
+    }
+
+    #[test]
+    fn a_not_covering_picture_shown_here_with_no_reader_is_the_yellow_shown_here_row() {
+        let input = Facts {
+            readers: Readers::NoReader,
+            ..showing(NOT_COVERING)
+        };
+        let expected = plain_view(
+            Row::NotCoveringShownHere,
+            "state-badge-not-covering",
+            Tone::Warning,
+            preview(Some("state-strip-not-covering-not-sent")),
+        );
+        assert_eq!(view(&input), expected);
+        assert!(view(&input).bare_output_warning().is_some());
+        assert_eq!(
+            row_for_policy(Some(NOT_COVERING)),
+            Row::NotCoveringShownHere
+        );
+        // No picture on screen, the last composed frame not covering: the
+        // row's strip on no picture, as the as-is case has it.
+        let composed_only = Facts {
+            picture: None,
+            composed: Some(NOT_COVERING),
+            ..input
+        };
+        let expected = StateView {
+            picture: nothing(Some("state-strip-not-covering-not-sent")),
+            ..expected
+        };
+        assert_eq!(view(&composed_only), expected);
+    }
+
+    /// The window never reads the switch: a frame published with covering
+    /// off keeps the row yellow whatever the picture on screen is, and a
+    /// covered frame published ends it.
+    #[test]
+    fn the_row_follows_the_published_policy_not_the_switch() {
+        let mut seen = 0_u64;
+        for input in every_facts() {
+            let reader = input.readers != Readers::NoReader || input.reader_lately;
+            if input.published != Some(NOT_COVERING) || !reader {
+                continue;
+            }
+            let expected = if input.liveness == Liveness::Live {
+                Row::NotCoveringSent
+            } else {
+                Row::NotCoveringLastSent
+            };
+            assert_eq!(window_row(&input), expected, "{input:?}");
+            seen += 1;
+        }
+        assert!(seen > 0);
+        let covered_again = Facts {
+            published: COVERED,
+            ..facts()
+        };
+        assert_eq!(window_row(&covered_again), Row::FaceCovered);
+    }
+
+    /// Covering switched on again: the picture on screen is covered at
+    /// once, but the last frame a reader took was planned with covering
+    /// off, so the row stays yellow; the first covered frame published
+    /// turns it green.
+    #[test]
+    fn switching_back_on_stays_yellow_until_a_covered_frame_is_published() {
+        let off = Facts {
+            published: Some(NOT_COVERING),
+            ..showing(NOT_COVERING)
+        };
+        assert_eq!(view(&off).tone, Tone::Warning);
+        let on_not_yet_published = Facts {
+            published: Some(NOT_COVERING),
+            ..facts()
+        };
+        let shown = view(&on_not_yet_published);
+        assert_eq!(shown.row, Row::NotCoveringSent);
+        assert_eq!(shown.tone, Tone::Warning);
+        let covered_published = facts();
+        assert_eq!(view(&covered_published).row, Row::FaceCovered);
+        assert_eq!(view(&covered_published).tone, Tone::Positive);
+    }
+
+    /// "Show as is" and covering switched off say different things, so the
+    /// one never reads as the other's row.
+    #[test]
+    fn as_is_and_not_covering_never_swap_rows() {
+        let sent = |policy| Facts {
+            published: Some(policy),
+            ..facts()
+        };
+        let last_sent = |policy| Facts {
+            published: Some(policy),
+            liveness: Liveness::Stopped,
+            ..facts()
+        };
+        let shown_here = |policy| Facts {
+            readers: Readers::NoReader,
+            ..showing(policy)
+        };
+        let rows =
+            |policy| [sent(policy), last_sent(policy), shown_here(policy)].map(|f| window_row(&f));
+        let bare = [
+            Row::BareFaceSent,
+            Row::BareFaceLastSent,
+            Row::BareFaceShownHere,
+        ];
+        let not_covering = [
+            Row::NotCoveringSent,
+            Row::NotCoveringLastSent,
+            Row::NotCoveringShownHere,
+        ];
+        assert_eq!(rows(AS_IS), bare);
+        assert_eq!(rows(NOT_COVERING), not_covering);
+        // What a reader may hold outranks what is only shown.
+        let both = Facts {
+            published: Some(AS_IS),
+            ..showing(NOT_COVERING)
+        };
+        assert_eq!(window_row(&both), Row::BareFaceSent);
+        let both = Facts {
+            published: Some(NOT_COVERING),
+            ..showing(AS_IS)
+        };
+        assert_eq!(window_row(&both), Row::NotCoveringSent);
+    }
+
     #[test]
     fn an_unknown_reader_counts_as_reading_for_the_warning() {
         let input = Facts {
@@ -2552,7 +3371,6 @@ mod tests {
             Row::FaceCovered,
             Row::FaceNotFoundBlurred,
             Row::FaceNotFoundSolid,
-            Row::FaceNotFoundImage,
             Row::FaceNotFoundFrozen,
             Row::NoPerson,
             Row::Preparing,
@@ -2563,6 +3381,10 @@ mod tests {
                 fallback: None,
                 published_stood: false,
                 published_mask_blurred: false,
+                published_unmasked: false,
+                background: crate::pipeline::BackgroundState::Off,
+                matte_available: false,
+                background_waiting: false,
                 capture: None,
                 capture_standing: None,
                 inference: InferenceState::Running,
@@ -2780,6 +3602,10 @@ mod tests {
                 fallback: None,
                 published_stood: false,
                 published_mask_blurred: false,
+                published_unmasked: false,
+                background: crate::pipeline::BackgroundState::Off,
+                matte_available: false,
+                background_waiting: false,
                 capture: Some(garim_core::StageError::capture(CaptureErrorKind::Timeout)),
                 capture_standing: None,
                 inference: InferenceState::Unavailable,
@@ -2997,7 +3823,6 @@ mod tests {
                 "state-strip-face-lost-blurred",
             ),
             (SOLID, Row::FaceNotFoundSolid, "state-strip-face-lost-solid"),
-            (IMAGE, Row::FaceNotFoundImage, "state-strip-face-lost-image"),
             (
                 FREEZE,
                 Row::FaceNotFoundFrozen,
@@ -3234,6 +4059,17 @@ mod tests {
     }
 
     #[test]
+    fn the_not_covering_strips_have_no_close() {
+        for row in [
+            Row::NotCoveringSent,
+            Row::NotCoveringLastSent,
+            Row::NotCoveringShownHere,
+        ] {
+            assert!(!strip_can_close(row), "{row:?}");
+        }
+    }
+
+    #[test]
     fn a_closed_strip_returns_after_another_app_used_the_camera() {
         let mut dismissed = Dismissed::default();
         let teams = normal_camera("Teams");
@@ -3402,7 +4238,6 @@ mod tests {
         for (policy, strip) in [
             (BLUR, "state-strip-face-lost-blurred"),
             (SOLID, "state-strip-face-lost-solid"),
-            (IMAGE, "state-strip-face-lost-image"),
             (FREEZE, "state-strip-face-lost-frozen"),
         ] {
             let input = guided(reader_less(showing(policy)));
@@ -3512,18 +4347,25 @@ mod tests {
     }
 
     #[test]
-    fn only_notice_strips_and_the_guide_can_be_closed() {
-        let mut guides = 0;
+    fn only_notice_strips_the_guide_and_the_cannot_update_strip_can_be_closed() {
+        let (mut guides, mut cannot_update) = (0, 0);
         for shown in one_view_per_row() {
-            let closable = strip_can_close(shown.row) || shown.guide_strip();
+            let own_close = shown.guide_strip() || shown.cannot_update_strip();
+            let closable = strip_can_close(shown.row) || own_close;
             let notice = matches!(shown.row, Row::NormalCameraInUse | Row::OtherFeeder);
-            assert_eq!(closable, notice || shown.guide_strip(), "{:?}", shown.row);
-            if shown.guide_strip() {
+            assert_eq!(closable, notice || own_close, "{:?}", shown.row);
+            assert!(
+                !(shown.guide_strip() && shown.cannot_update_strip()),
+                "{shown:?}"
+            );
+            if own_close {
                 assert!(!notice, "{:?}", shown.row);
-                guides += 1;
             }
+            guides += usize::from(shown.guide_strip());
+            cannot_update += usize::from(shown.cannot_update_strip());
         }
         assert!(guides > 0, "no view carried the guide");
+        assert!(cannot_update > 0, "no view carried the cannot-update strip");
     }
 
     fn guide_view() -> StateView {
@@ -3579,6 +4421,174 @@ mod tests {
         assert!(carried > 0);
     }
 
+    // The sentence that this copy cannot update itself.
+
+    const CANNOT_UPDATE: Option<&str> = Some(CANNOT_UPDATE_STRIP_ID);
+
+    fn cannot_update(facts: Facts) -> Facts {
+        Facts {
+            cannot_update: true,
+            ..facts
+        }
+    }
+
+    /// As the guide's: the two rows are reached only with a live loop and
+    /// no failed start, so this sentence is always on the live picture.
+    #[test]
+    fn a_view_with_the_cannot_update_strip_always_has_the_live_picture() {
+        let mut carried = 0_u64;
+        for input in every_facts().chain(recovery_sweep()).map(cannot_update) {
+            let shown = view(&input);
+            if shown.cannot_update_strip() {
+                carried += 1;
+                assert!(GUIDED_ROWS.contains(&shown.row), "{input:?}");
+                assert!(
+                    matches!(shown.picture, Picture::Preview { .. }),
+                    "{input:?}"
+                );
+            }
+        }
+        assert!(carried > 0);
+    }
+
+    #[test]
+    fn the_cannot_update_strip_is_given_to_nobody_and_face_covered_without_a_note() {
+        let input = cannot_update(reader_less(facts()));
+        assert!(input.mask_note.is_none() && input.own_note.is_none());
+        assert!(input.background_note.is_none() && !input.guide);
+        for row in ROWS {
+            let given = strip_id(row, &input) == CANNOT_UPDATE;
+            assert_eq!(given, GUIDED_ROWS.contains(&row), "{row:?}");
+        }
+        let shown = view(&input);
+        assert_eq!(shown.row, Row::FaceCovered);
+        assert_eq!(shown.picture, preview(CANNOT_UPDATE));
+        assert!(shown.cannot_update_strip() && !shown.guide_strip());
+        let nobody = view(&cannot_update(reader_less(showing(PolicyOutput::NoPerson))));
+        assert_eq!(nobody.row, Row::NoPerson);
+        assert!(nobody.cannot_update_strip());
+    }
+
+    /// As with the guide: while a program reads Garim Camera the picture's
+    /// own sentences matter more, so this one is not given. A count that is
+    /// not known does not count as a reader here, as for the guide.
+    #[test]
+    fn a_reader_takes_the_cannot_update_strip_away() {
+        let input = cannot_update(facts());
+        assert_eq!(input.readers, Readers::Reading);
+        for row in ROWS {
+            assert_ne!(strip_id(row, &input), CANNOT_UPDATE, "{row:?}");
+        }
+        assert!(!view(&input).cannot_update_strip());
+        let unknown = Facts {
+            readers: Readers::Unknown,
+            ..input
+        };
+        assert!(view(&unknown).cannot_update_strip());
+    }
+
+    /// Each note of the picture alone, on both rows, wins; with none of
+    /// them this strip wins over the guide. The mask note is read on the
+    /// face-covered row only, and the covers-little note is said on that row
+    /// only, so on the nobody row those two leave this strip in place.
+    #[test]
+    fn the_cannot_update_strip_comes_before_the_guide_and_after_the_notes() {
+        let base = guided(cannot_update(reader_less(facts())));
+        for row in GUIDED_ROWS {
+            for (note, id) in BACKGROUND_NOTES {
+                let with = Facts {
+                    background_note: Some(note),
+                    ..base.clone()
+                };
+                assert_eq!(strip_id(row, &with), Some(id), "{row:?} {note:?}");
+            }
+            for note in MASK_NOTES {
+                let with = Facts {
+                    mask_note: Some(note),
+                    ..base.clone()
+                };
+                let expected = match row {
+                    Row::FaceCovered => Some(note.strip_id()),
+                    _ => CANNOT_UPDATE,
+                };
+                assert_eq!(strip_id(row, &with), expected, "{row:?} {note:?}");
+            }
+            for (note, id) in every_own_note() {
+                let with = owned(note, base.clone());
+                let expected = if row == Row::NoPerson && note == OwnNote::CoversLittle {
+                    CANNOT_UPDATE
+                } else {
+                    Some(id)
+                };
+                assert_eq!(strip_id(row, &with), expected, "{row:?} {note:?}");
+            }
+            assert_eq!(strip_id(row, &base), CANNOT_UPDATE, "{row:?}");
+            let without = Facts {
+                cannot_update: false,
+                ..base.clone()
+            };
+            assert_eq!(strip_id(row, &without), GUIDE, "{row:?}");
+        }
+    }
+
+    #[test]
+    fn nobody_with_a_covers_little_note_shows_the_cannot_update_strip() {
+        let (note, _) = COVERS_LITTLE;
+        let input = owned(
+            note,
+            cannot_update(reader_less(showing(PolicyOutput::NoPerson))),
+        );
+        let shown = view(&input);
+        assert_eq!(shown.row, Row::NoPerson);
+        assert_eq!(shown.picture, preview(CANNOT_UPDATE));
+    }
+
+    #[test]
+    fn no_other_row_carries_the_cannot_update_strip() {
+        let mut carried = 0_u64;
+        for (input, camera_group) in one_facts_per_row() {
+            for readers in READERS {
+                let with = cannot_update(Facts {
+                    readers,
+                    ..input.clone()
+                });
+                let shown = window_view(&with, camera_group);
+                let carries = shown.strip().map(Message::id) == CANNOT_UPDATE;
+                assert_eq!(carries, shown.cannot_update_strip(), "{with:?}");
+                if carries {
+                    carried += 1;
+                    assert!(GUIDED_ROWS.contains(&shown.row), "{with:?}");
+                    assert_ne!(readers, Readers::Reading, "{with:?}");
+                    assert!(matches!(shown.picture, Picture::Preview { .. }), "{with:?}");
+                }
+                let without = window_view(&input, camera_group);
+                assert!(!without.cannot_update_strip(), "{input:?}");
+            }
+        }
+        assert!(carried > 0);
+    }
+
+    /// The tray says the normal camera's strip and nothing of the others:
+    /// this sentence is the window's alone.
+    #[test]
+    fn the_tray_never_shows_the_cannot_update_strip() {
+        let mut checked = 0_u64;
+        for (input, _) in one_facts_per_row() {
+            for readers in READERS {
+                let with = cannot_update(Facts {
+                    readers,
+                    ..input.clone()
+                });
+                for wanted in [false, true] {
+                    let tray = tray::tray_view(&with, wanted, None);
+                    assert_ne!(tray.sentence.id(), CANNOT_UPDATE_STRIP_ID, "{with:?}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
+
     // Every input.
 
     /// Picks the next option of a mixed-radix index.
@@ -3594,9 +4604,9 @@ mod tests {
         Some(PolicyOutput::Holding),
         Some(BLUR),
         Some(SOLID),
-        Some(IMAGE),
         Some(FREEZE),
         Some(AS_IS),
+        Some(NOT_COVERING),
         Some(PolicyOutput::NoPerson),
         Some(PolicyOutput::Neutral),
     ];
@@ -3616,8 +4626,8 @@ mod tests {
         pairs
     }
 
-    /// The inputs of the exhaustive test: 3 liveness x 33 (picture,
-    /// composed) pairs x 3 published x 3 readers x 2 waited-for reader
+    /// The inputs of the exhaustive test: 3 liveness x 37 (picture,
+    /// composed) pairs x 4 published x 3 readers x 2 waited-for reader
     /// (`reader_lately`) x 6 sessions x 3 capture
     /// errors (none, permission, busy) x 2 inference x 2 start x 2 transport
     /// start x 2 normal camera x 2 name pairs. The transport's failed start
@@ -3633,11 +4643,25 @@ mod tests {
     /// Refused and granted read as unknown does; the named tests
     /// `a_refusal_reads_the_panel` and
     /// `a_windows_permission_error_with_granted_access_reads_the_panel` pin
-    /// them, which keeps this run near six seconds in a debug build.
+    /// them, which keeps the sweep smaller; a test that walks it all with
+    /// several views per fact is split by [`facts_published`].
     fn every_facts() -> impl Iterator<Item = Facts> {
+        facts_published(&PUBLISHED)
+    }
+
+    /// Every value `every_facts` gives the last published frame's policy.
+    const PUBLISHED: [Option<PolicyOutput>; 4] = [None, COVERED, Some(AS_IS), Some(NOT_COVERING)];
+
+    /// How many facts `facts_published` gives for one published value:
+    /// `every_facts` gives four times as many.
+    const FACTS_PER_PUBLISHED: usize = 2 * 2 * 2 * 383_616;
+
+    /// The part of `every_facts` whose published policy is one of
+    /// `published`: the same facts in the same order, so the parts of a
+    /// split sweep cover exactly the whole.
+    fn facts_published(published: &[Option<PolicyOutput>]) -> impl Iterator<Item = Facts> {
         let pairs = picture_pairs();
         let liveness = [Liveness::NotStarted, Liveness::Stopped, Liveness::Live];
-        let published = [None, COVERED, Some(AS_IS)];
         let sessions = [
             SessionState::Owner,
             SessionState::NotOwner,
@@ -3653,7 +4677,21 @@ mod tests {
         ];
         let names = [(None, None), (Some(app("Zoom")), Some(app("Teams")))];
         let access = [None, Some(Access::Pending)];
-        let count = 3 * pairs.len() * 3 * 3 * sessions.len() * 3 * 2 * 2 * 2 * 2 * 2 * 4 * 2 * 2;
+        let count = 3
+            * pairs.len()
+            * published.len()
+            * 3
+            * sessions.len()
+            * 3
+            * 2
+            * 2
+            * 2
+            * 2
+            * 2
+            * 4
+            * 2
+            * 2;
+        assert_eq!(count, published.len() * FACTS_PER_PUBLISHED);
         (0..count).map(move |mut i| {
             let (garim_camera_app, normal_camera_app) = pick(&names, &mut i);
             let (picture, composed) = pick(&pairs, &mut i);
@@ -3663,7 +4701,7 @@ mod tests {
                 liveness: pick(&liveness, &mut i),
                 picture,
                 composed,
-                published: pick(&published, &mut i),
+                published: pick(published, &mut i),
                 readers: pick(&READERS, &mut i),
                 reader_lately: pick(&[false, true], &mut i),
                 session: pick(&sessions, &mut i),
@@ -3692,8 +4730,15 @@ mod tests {
                 camera_outdated: false,
                 // Changes the face-covered strip only; swept on its own.
                 mask_note: None,
+                // Changes three rows' strips only; swept on its own.
+                background_note: None,
                 // Changes two rows' strips only; swept on its own.
                 guide: false,
+                // Changes two rows' strips only; swept on its own.
+                cannot_update: false,
+                // Changes two rows' strips only; swept on its own.
+                own_note: None,
+                update_notice: None,
             }
         })
     }
@@ -3706,7 +4751,18 @@ mod tests {
     /// `window_row` disagrees with it.
     fn expected_row(f: &Facts) -> Row {
         let reader = f.readers != Readers::NoReader || f.reader_lately;
+        let live = f.liveness == Liveness::Live;
+        if f.published == Some(NOT_COVERING) && reader {
+            return if live {
+                Row::NotCoveringSent
+            } else {
+                Row::NotCoveringLastSent
+            };
+        }
         let sent_as_is = f.published == Some(AS_IS) && reader;
+        if !sent_as_is && f.picture == Some(NOT_COVERING) && live {
+            return Row::NotCoveringShownHere;
+        }
         let permission_off = f.capture_error == Some(CaptureErrorKind::Permission);
         match (
             sent_as_is,
@@ -3744,9 +4800,9 @@ mod tests {
         match policy {
             Some(Covered | Holding) => Row::FaceCovered,
             Some(FaceNotFound(StrongBlur)) => Row::FaceNotFoundBlurred,
-            Some(FaceNotFound(WholeFrameCover(WholeFrameFill::Solid))) => Row::FaceNotFoundSolid,
-            Some(FaceNotFound(WholeFrameCover(WholeFrameFill::Image))) => Row::FaceNotFoundImage,
+            Some(FaceNotFound(WholeFrameCover)) => Row::FaceNotFoundSolid,
             Some(FaceNotFound(ShowAsIs)) => Row::BareFaceShownHere,
+            Some(PolicyOutput::NotCovering) => Row::NotCoveringShownHere,
             Some(FaceNotFound(FaceLostSetting::Freeze)) => Row::FaceNotFoundFrozen,
             Some(NoPerson) => Row::NoPerson,
             Some(Neutral) | None => Row::Preparing,
@@ -3771,11 +4827,14 @@ mod tests {
             Row::Resting => ("state-badge-resting", None),
             Row::FaceNotFoundBlurred
             | Row::FaceNotFoundSolid
-            | Row::FaceNotFoundImage
             | Row::FaceNotFoundFrozen
             | Row::BareFaceSent => ("state-badge-looking-for-face", garim_app),
             Row::BareFaceShownHere => ("state-badge-looking-for-face", None),
-            Row::BareFaceLastSent | Row::Stopped => ("state-badge-stopped", None),
+            Row::NotCoveringSent => ("state-badge-not-covering", garim_app),
+            Row::NotCoveringShownHere => ("state-badge-not-covering", None),
+            Row::BareFaceLastSent | Row::NotCoveringLastSent | Row::Stopped => {
+                ("state-badge-stopped", None)
+            }
             Row::Starting | Row::CameraAccessAsking => ("state-badge-preparing", None),
             Row::Preparing => ("state-badge-preparing", garim_app),
             Row::NoPerson => ("state-badge-no-person", garim_app),
@@ -3832,18 +4891,21 @@ mod tests {
         }
     }
 
-    /// A bare face is on screen or may be held by a reader.
+    /// A bare face, or a frame planned with covering off, is on screen or
+    /// may be held by a reader.
     fn bare_face(input: &Facts, row: Row) -> bool {
         let reader = input.readers != Readers::NoReader || input.reader_lately;
         let rule_16_reached = expected_policy_row(input.composed) == row;
-        (input.published == Some(AS_IS) && reader)
-            || (input.picture == Some(AS_IS) && input.liveness == Liveness::Live)
-            || (input.picture.is_none() && input.composed == Some(AS_IS) && rule_16_reached)
+        let uncovered =
+            |policy: Option<PolicyOutput>| policy == Some(AS_IS) || policy == Some(NOT_COVERING);
+        (uncovered(input.published) && reader)
+            || (uncovered(input.picture) && input.liveness == Liveness::Live)
+            || (input.picture.is_none() && uncovered(input.composed) && rule_16_reached)
     }
 
     /// The action the design gives `row` under `input`, written out again:
     /// the permission row's and the normal camera's own, and 다시 시도 on
-    /// the five rows of a failed start with no live loop, and on a live
+    /// the six rows of a failed start with no live loop, and on a live
     /// loop's camera row when the loop can reopen its camera.
     fn expected_action(row: Row, input: &Facts) -> Option<Action> {
         let failed_with_no_loop = input.start_failed && input.liveness != Liveness::Live;
@@ -3856,6 +4918,7 @@ mod tests {
             | Row::CoverNotStarted
             | Row::Stopped
             | Row::BareFaceLastSent
+            | Row::NotCoveringLastSent
                 if failed_with_no_loop =>
             {
                 Some(Action::TryAgain)
@@ -3877,9 +4940,14 @@ mod tests {
         let expect_nothing = !panel
             && (matches!(
                 row,
-                Row::BareFaceLastSent | Row::Stopped | Row::Starting | Row::CameraAccessAsking
+                Row::BareFaceLastSent
+                    | Row::NotCoveringLastSent
+                    | Row::Stopped
+                    | Row::Starting
+                    | Row::CameraAccessAsking
             ) || !live
-                || (row == Row::BareFaceShownHere && input.picture.is_none()));
+                || (matches!(row, Row::BareFaceShownHere | Row::NotCoveringShownHere)
+                    && input.picture.is_none()));
         assert_eq!(nothing, expect_nothing, "{input:?}");
         if row == Row::CameraAccessAsking {
             let asking = Some(Message::plain(ASKING));
@@ -3913,6 +4981,9 @@ mod tests {
             Row::BareFaceSent,
             Row::BareFaceLastSent,
             Row::BareFaceShownHere,
+            Row::NotCoveringSent,
+            Row::NotCoveringLastSent,
+            Row::NotCoveringShownHere,
         ];
         let warned = shown.bare_output_warning().is_some();
         assert_eq!(warned, bare_rows.contains(&row), "{input:?}");
@@ -3948,7 +5019,7 @@ mod tests {
             returned.add_view(&shown);
             count += 1;
         }
-        assert_eq!(count, 2 * 2 * 4 * 2 * 287_712);
+        assert_eq!(count, 2 * 2 * 4 * 2 * 383_616);
         // The recovery rows' facts are swept on their own, below, with and
         // without the camera group shown.
         for input in recovery_facts(&facts()) {
@@ -3964,6 +5035,14 @@ mod tests {
             };
             returned.add_view(&window_view(&input, false));
         }
+        // The background notes are set by the window's pass, not swept above.
+        for (note, _) in BACKGROUND_NOTES {
+            let input = Facts {
+                background_note: Some(note),
+                ..facts()
+            };
+            returned.add_view(&window_view(&input, false));
+        }
         // The guide's sentence is set by the window's pass, not swept above.
         let guided = Facts {
             readers: Readers::NoReader,
@@ -3971,6 +5050,12 @@ mod tests {
             ..facts()
         };
         returned.add_view(&window_view(&guided, false));
+        // So is the sentence that this copy cannot update itself.
+        returned.add_view(&window_view(&cannot_update(guided), false));
+        // The own picture's notes are set by the window's pass too.
+        for (note, _) in every_own_note() {
+            returned.add_view(&window_view(&owned(note, facts()), false));
+        }
         // The detector's stop changes the stopped row's strip only.
         let on_detector = Facts {
             liveness: Liveness::Stopped,
@@ -4435,10 +5520,13 @@ mod tests {
     }
 
     /// Every row, in the order of [`Row`]'s declaration.
-    const ROWS: [Row; 24] = [
+    const ROWS: [Row; 26] = [
         Row::BareFaceSent,
         Row::BareFaceLastSent,
         Row::BareFaceShownHere,
+        Row::NotCoveringSent,
+        Row::NotCoveringLastSent,
+        Row::NotCoveringShownHere,
         Row::NormalCameraInUse,
         Row::CameraPermissionOff,
         Row::CameraAccessAsking,
@@ -4457,7 +5545,6 @@ mod tests {
         Row::FaceCovered,
         Row::FaceNotFoundBlurred,
         Row::FaceNotFoundSolid,
-        Row::FaceNotFoundImage,
         Row::NoPerson,
         Row::Preparing,
     ];
@@ -4467,16 +5554,17 @@ mod tests {
     /// The rows 다시 시도 may be offered on after a failed start; the
     /// camera-format row is not one (retrying fails the same way). A live
     /// loop's camera row has its own rule, which needs `can_reopen`.
-    const TRY_AGAIN_ROWS: [Row; 5] = [
+    const TRY_AGAIN_ROWS: [Row; 6] = [
         Row::CameraCannotOpen,
         Row::NoCamera,
         Row::CoverNotStarted,
         Row::Stopped,
         Row::BareFaceLastSent,
+        Row::NotCoveringLastSent,
     ];
 
     #[test]
-    fn try_again_is_offered_exactly_on_a_failed_start_of_the_five_rows() {
+    fn try_again_is_offered_exactly_on_a_failed_start_of_the_six_rows() {
         for row in ROWS {
             for start_failed in [false, true] {
                 for liveness in LIVENESS {
@@ -4606,7 +5694,6 @@ mod tests {
             PolicyOutput::Holding,
             BLUR,
             SOLID,
-            IMAGE,
             FREEZE,
             PolicyOutput::NoPerson,
         ];
@@ -4664,6 +5751,27 @@ mod tests {
                 shown.bare_output_warning(),
                 Some(&Message::plain("state-strip-as-is-last-sent"))
             );
+        }
+    }
+
+    /// The not-covering last-sent row outranks the rows that offer 다시 시도,
+    /// so after a failed start it offers the button itself, beside its
+    /// warning, which cannot be closed.
+    #[test]
+    fn a_failed_start_under_a_last_sent_not_covering_frame_keeps_the_warning_and_try_again() {
+        for failure in FAILURES {
+            let input = Facts {
+                published: Some(NOT_COVERING),
+                ..failed_start(failure)
+            };
+            let shown = view(&input);
+            assert_eq!(shown.row, Row::NotCoveringLastSent, "{failure:?}");
+            assert_eq!(
+                shown.bare_output_warning(),
+                Some(&Message::plain("state-strip-as-is-last-sent"))
+            );
+            assert_eq!(shown.action, Some(Action::TryAgain), "{failure:?}");
+            assert!(!strip_can_close(shown.row));
         }
     }
 
@@ -4841,7 +5949,6 @@ mod tests {
             PolicyOutput::Holding,
             BLUR,
             SOLID,
-            IMAGE,
             FREEZE,
             PolicyOutput::NoPerson,
         ];
@@ -4885,7 +5992,13 @@ mod tests {
     /// loop can reopen and is reopening.
     fn recovery_sweep() -> impl Iterator<Item = Facts> {
         let liveness = [Liveness::NotStarted, Liveness::Stopped, Liveness::Live];
-        let policies = [None, Some(AS_IS), COVERED, Some(PolicyOutput::Neutral)];
+        let policies = [
+            None,
+            Some(AS_IS),
+            Some(NOT_COVERING),
+            COVERED,
+            Some(PolicyOutput::Neutral),
+        ];
         let sessions = [
             SessionState::Owner,
             SessionState::NotOwner,
@@ -4907,7 +6020,7 @@ mod tests {
         // (`camera_unavailable`, `camera_silent`): the second only with the
         // first, as `window::pass::facts` sets them.
         let camera = [(false, false), (true, false), (true, true)];
-        let count = 3 * 4 * 4 * 4 * 3 * 4 * 3 * 2 * 2 * 5 * 3 * 4 * 2 * 2;
+        let count = 3 * 5 * 5 * 5 * 3 * 4 * 3 * 2 * 2 * 5 * 3 * 4 * 2 * 2;
         (0..count).map(move |mut i| {
             let session = pick(&sessions, &mut i);
             let (can_reopen, reopening) = pick(&REOPEN_FACTS, &mut i);
@@ -4942,24 +6055,37 @@ mod tests {
                 chosen_camera_not_found,
                 camera_outdated: false,
                 mask_note: None,
+                background_note: None,
                 guide: false,
+                cannot_update: false,
+                own_note: None,
+                update_notice: None,
             }
         })
     }
 
     /// The row the rules above the recovery rows give, from their own
-    /// conditions: the bare-face rows, the normal camera, the permission;
-    /// and the one bare-face row a rule below them gives.
+    /// conditions: the bare-face and not-covering rows, the normal camera,
+    /// the permission; and the two shown-here rows a rule below them gives.
     fn row_above_recovery(f: &Facts) -> Option<Row> {
         let live = f.liveness == Liveness::Live;
-        if f.published == Some(AS_IS) && (f.readers != Readers::NoReader || f.reader_lately) {
+        let reader = f.readers != Readers::NoReader || f.reader_lately;
+        if f.published == Some(AS_IS) && reader {
             Some(if live {
                 Row::BareFaceSent
             } else {
                 Row::BareFaceLastSent
             })
+        } else if f.published == Some(NOT_COVERING) && reader {
+            Some(if live {
+                Row::NotCoveringSent
+            } else {
+                Row::NotCoveringLastSent
+            })
         } else if f.picture == Some(AS_IS) && live {
             Some(Row::BareFaceShownHere)
+        } else if f.picture == Some(NOT_COVERING) && live {
+            Some(Row::NotCoveringShownHere)
         } else if f.normal_camera_in_use {
             Some(Row::NormalCameraInUse)
         } else if f.capture_error == Some(CaptureErrorKind::Permission) {
@@ -4967,6 +6093,9 @@ mod tests {
         } else if f.picture.is_none() && f.composed == Some(AS_IS) && reaches_rule_16(f) {
             // Rule 17: no picture on screen, the last composed frame as is.
             Some(Row::BareFaceShownHere)
+        } else if f.picture.is_none() && f.composed == Some(NOT_COVERING) && reaches_rule_16(f) {
+            // Rule 17 again, the last composed frame planned without covering.
+            Some(Row::NotCoveringShownHere)
         } else {
             None
         }
@@ -4975,8 +6104,8 @@ mod tests {
     /// Whether the sweep's facts pass rules 5 to 15 (the sweep never sets
     /// `inference_failed`): a live loop, no failed start, and the Garim
     /// Camera fed by Garim, or by another program while nothing reads it.
-    /// Rule 14 cannot apply here, since it is asked only with an as-is
-    /// composed frame.
+    /// Rule 14 cannot apply here, since it is asked only with an as-is or
+    /// not-covering composed frame.
     fn reaches_rule_16(f: &Facts) -> bool {
         let nobody_reads = f.readers == Readers::NoReader && !f.reader_lately;
         f.liveness == Liveness::Live
@@ -5040,6 +6169,9 @@ mod tests {
             Row::BareFaceSent,
             Row::BareFaceLastSent,
             Row::BareFaceShownHere,
+            Row::NotCoveringSent,
+            Row::NotCoveringLastSent,
+            Row::NotCoveringShownHere,
             Row::NormalCameraInUse,
             Row::CameraPermissionOff,
         ];
@@ -5062,7 +6194,7 @@ mod tests {
             assert_running_camera_row_is_reached(&f, row);
             count += 1;
         }
-        assert_eq!(count, 3 * 4 * 2 * 276_480);
+        assert_eq!(count, 3 * 4 * 2 * 540_000);
     }
 
     /// The strip of a camera that gives no usable picture shows exactly on
@@ -5249,7 +6381,6 @@ mod tests {
             PolicyOutput::Holding,
             BLUR,
             SOLID,
-            IMAGE,
             FREEZE,
             PolicyOutput::NoPerson,
         ];
@@ -5318,6 +6449,10 @@ mod tests {
             fallback: None,
             published_stood: false,
             published_mask_blurred: false,
+            published_unmasked: false,
+            background: crate::pipeline::BackgroundState::Off,
+            matte_available: false,
+            background_waiting: false,
             capture: None,
             capture_standing: None,
             inference: crate::pipeline::InferenceState::Running,
@@ -5342,12 +6477,11 @@ mod tests {
         }
     }
 
-    const PICTURE_STATES: [PolicyOutput; 8] = [
+    const PICTURE_STATES: [PolicyOutput; 7] = [
         PolicyOutput::Covered,
         PolicyOutput::Holding,
         BLUR,
         SOLID,
-        IMAGE,
         FREEZE,
         AS_IS,
         PolicyOutput::NoPerson,
@@ -5781,14 +6915,19 @@ mod tests {
     /// compiler enforces; the test beside them checks that the list and the
     /// match agree. A variant given an index and left out of the list still
     /// passes, so the list is kept by hand beside the match.
-    const MASK_NOTES: [MaskNote; 3] =
-        [MaskNote::Standing, MaskNote::Blurred, MaskNote::Unavailable];
+    const MASK_NOTES: [MaskNote; 4] = [
+        MaskNote::Standing,
+        MaskNote::Blurred,
+        MaskNote::Unavailable,
+        MaskNote::Unmasked,
+    ];
 
     fn mask_note_index(note: MaskNote) -> usize {
         match note {
             MaskNote::Standing => 0,
             MaskNote::Blurred => 1,
             MaskNote::Unavailable => 2,
+            MaskNote::Unmasked => 3,
         }
     }
 
@@ -5835,6 +6974,697 @@ mod tests {
         }
     }
 
+    // The background effect's note.
+
+    const SENT: [NoMatteOutput; 3] = [
+        NoMatteOutput::Blurred,
+        NoMatteOutput::Picture,
+        NoMatteOutput::Solid,
+    ];
+
+    /// The six notes, each with the identifier its strip must carry.
+    const BACKGROUND_NOTES: [(BackgroundNote, &str); 6] = [
+        (
+            waiting(NoMatteOutput::Blurred),
+            "state-strip-background-waiting-blur",
+        ),
+        (
+            waiting(NoMatteOutput::Picture),
+            "state-strip-background-waiting-image",
+        ),
+        (
+            waiting(NoMatteOutput::Solid),
+            "state-strip-background-waiting-solid",
+        ),
+        (
+            cannot_run(NoMatteOutput::Blurred),
+            "state-strip-background-unavailable-blur",
+        ),
+        (
+            cannot_run(NoMatteOutput::Picture),
+            "state-strip-background-unavailable-image",
+        ),
+        (
+            cannot_run(NoMatteOutput::Solid),
+            "state-strip-background-unavailable-solid",
+        ),
+    ];
+
+    const fn waiting(sent: NoMatteOutput) -> BackgroundNote {
+        BackgroundNote {
+            fault: BackgroundFault::Waiting,
+            sent,
+        }
+    }
+
+    const fn cannot_run(sent: NoMatteOutput) -> BackgroundNote {
+        BackgroundNote {
+            fault: BackgroundFault::CannotRun,
+            sent,
+        }
+    }
+
+    #[test]
+    fn no_matte_output_follows_the_effect_and_the_picture() {
+        use BackgroundEffect::{Blur, None as Off, Picture as Image};
+        let table = [
+            (Off, false, None),
+            (Off, true, None),
+            (Blur, false, Some(NoMatteOutput::Blurred)),
+            (Blur, true, Some(NoMatteOutput::Blurred)),
+            (Image, false, Some(NoMatteOutput::Solid)),
+            (Image, true, Some(NoMatteOutput::Picture)),
+        ];
+        for (effect, picture, expected) in table {
+            assert_eq!(
+                no_matte_output(effect, picture),
+                expected,
+                "{effect:?} {picture}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_background_note_ids_are_six_distinct_listed_ids() {
+        let mut seen = HashSet::new();
+        for (note, id) in BACKGROUND_NOTES {
+            assert_eq!(note.strip_id(), id, "{note:?}");
+            assert!(STATE_IDS.contains(&id), "{id}");
+            assert!(seen.insert(id), "{id}");
+        }
+    }
+
+    const BACKGROUND_STATES: [BackgroundState; 6] = [
+        BackgroundState::Off,
+        BackgroundState::Starting,
+        BackgroundState::Running,
+        BackgroundState::WaitingToRetry,
+        BackgroundState::CannotRun,
+        BackgroundState::NotAnswering,
+    ];
+
+    /// The fault the rule gives each state, written out by hand:
+    /// (state, matte available, waiting) to the fault, for a stored effect
+    /// that is on.
+    const FAULTS: [(BackgroundState, bool, bool, Option<BackgroundFault>); 24] = {
+        use BackgroundFault::{CannotRun as C, Waiting as W};
+        use BackgroundState as S;
+        [
+            (S::Off, false, false, None),
+            (S::Off, false, true, None),
+            (S::Off, true, false, None),
+            (S::Off, true, true, None),
+            (S::Starting, false, false, None),
+            (S::Starting, false, true, Some(W)),
+            (S::Starting, true, false, None),
+            (S::Starting, true, true, Some(W)),
+            (S::Running, false, false, None),
+            (S::Running, false, true, Some(W)),
+            (S::Running, true, false, None),
+            (S::Running, true, true, Some(W)),
+            (S::WaitingToRetry, false, false, None),
+            (S::WaitingToRetry, false, true, Some(W)),
+            (S::WaitingToRetry, true, false, None),
+            (S::WaitingToRetry, true, true, Some(W)),
+            (S::CannotRun, false, false, Some(C)),
+            (S::CannotRun, false, true, Some(C)),
+            (S::CannotRun, true, false, None),
+            (S::CannotRun, true, true, Some(C)),
+            (S::NotAnswering, false, false, Some(C)),
+            (S::NotAnswering, false, true, Some(C)),
+            (S::NotAnswering, true, false, None),
+            (S::NotAnswering, true, true, Some(C)),
+        ]
+    };
+
+    fn background_status(state: BackgroundState, matte: bool, waiting: bool) -> Status {
+        Status {
+            background: state,
+            matte_available: matte,
+            background_waiting: waiting,
+            ..running(COVERED)
+        }
+    }
+
+    #[test]
+    fn the_background_condition_table() {
+        let mut checked = 0;
+        for (state, matte, waiting, fault) in FAULTS {
+            let status = background_status(state, matte, waiting);
+            for sent in [None, Some(SENT[0]), Some(SENT[1]), Some(SENT[2])] {
+                let expected = match (sent, fault) {
+                    (Some(sent), Some(fault)) => Some(BackgroundNote { fault, sent }),
+                    _ => None,
+                };
+                let got = background_condition(&status, sent);
+                assert_eq!(got, expected, "{state:?} {matte} {waiting} {sent:?}");
+                checked += 1;
+            }
+        }
+        // Every state, each with every pair of flags, is in the table.
+        for state in BACKGROUND_STATES {
+            assert_eq!(FAULTS.iter().filter(|row| row.0 == state).count(), 4);
+        }
+        assert_eq!(checked, 6 * 4 * 4);
+    }
+
+    const WAITING_BLUR: Option<BackgroundNote> = Some(waiting(NoMatteOutput::Blurred));
+    const CANNOT_RUN_BLUR: Option<BackgroundNote> = Some(cannot_run(NoMatteOutput::Blurred));
+
+    /// Feeds `condition` at each of `millis` after `start`; what the last
+    /// one showed.
+    fn feed_background(
+        clock: &mut BackgroundNoteClock,
+        start: Instant,
+        condition: Option<BackgroundNote>,
+        millis: impl IntoIterator<Item = u64>,
+    ) -> Option<BackgroundNote> {
+        let mut shown = None;
+        for ms in millis {
+            shown = clock.seen(condition, start + Duration::from_millis(ms));
+        }
+        shown
+    }
+
+    #[test]
+    fn a_single_matte_frame_does_not_flash_the_note_off() {
+        let (mut clock, start) = (BackgroundNoteClock::default(), Instant::now());
+        assert_eq!(
+            feed_background(&mut clock, start, WAITING_BLUR, [0, 33]),
+            WAITING_BLUR
+        );
+        assert_eq!(feed_background(&mut clock, start, None, [66]), WAITING_BLUR);
+        assert_eq!(
+            feed_background(&mut clock, start, WAITING_BLUR, [99]),
+            WAITING_BLUR
+        );
+    }
+
+    #[test]
+    fn the_note_goes_after_the_hide_delay() {
+        let (mut clock, start) = (BackgroundNoteClock::default(), Instant::now());
+        feed_background(&mut clock, start, WAITING_BLUR, [0, 500]);
+        assert_eq!(
+            feed_background(&mut clock, start, None, [600, 1499]),
+            WAITING_BLUR
+        );
+        assert_eq!(feed_background(&mut clock, start, None, [1500]), None);
+        // Gone for good: a later `None` does not bring it back.
+        assert_eq!(feed_background(&mut clock, start, None, [1600]), None);
+    }
+
+    #[test]
+    fn a_cannot_run_note_shows_at_once() {
+        let (mut clock, start) = (BackgroundNoteClock::default(), Instant::now());
+        assert_eq!(
+            feed_background(&mut clock, start, CANNOT_RUN_BLUR, [0]),
+            CANNOT_RUN_BLUR
+        );
+    }
+
+    #[test]
+    fn the_latest_condition_replaces_the_note() {
+        let (mut clock, start) = (BackgroundNoteClock::default(), Instant::now());
+        feed_background(&mut clock, start, WAITING_BLUR, [0]);
+        assert_eq!(
+            feed_background(&mut clock, start, CANNOT_RUN_BLUR, [33]),
+            CANNOT_RUN_BLUR
+        );
+        assert_eq!(
+            feed_background(&mut clock, start, None, [500]),
+            CANNOT_RUN_BLUR
+        );
+        let image = Some(cannot_run(NoMatteOutput::Picture));
+        assert_eq!(feed_background(&mut clock, start, image, [600]), image);
+    }
+
+    #[test]
+    fn an_earlier_now_counts_as_the_instant_seen() {
+        let (mut clock, start) = (BackgroundNoteClock::default(), Instant::now());
+        let later = start + Duration::from_secs(5);
+        assert_eq!(clock.seen(WAITING_BLUR, later), WAITING_BLUR);
+        // An earlier instant than the one stored is no time after it.
+        assert_eq!(clock.seen(None, start), WAITING_BLUR);
+        assert_eq!(clock.seen(None, later + MASK_NOTE_HIDE_DELAY), None);
+    }
+
+    #[test]
+    fn feeding_the_background_clock_twice_at_one_instant_changes_nothing() {
+        let start = Instant::now();
+        for condition in [None, WAITING_BLUR, CANNOT_RUN_BLUR] {
+            let mut once = BackgroundNoteClock::default();
+            let mut twice = BackgroundNoteClock::default();
+            feed_background(&mut once, start, WAITING_BLUR, [0]);
+            feed_background(&mut twice, start, WAITING_BLUR, [0]);
+            let first = feed_background(&mut once, start, condition, [700]);
+            feed_background(&mut twice, start, condition, [700]);
+            assert_eq!(feed_background(&mut twice, start, condition, [700]), first);
+            for ms in [1000, 1699, 1700, 2000] {
+                assert_eq!(
+                    feed_background(&mut once, start, None, [ms]),
+                    feed_background(&mut twice, start, None, [ms]),
+                    "{condition:?} {ms}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clearing_the_clock_drops_the_note() {
+        let (mut clock, start) = (BackgroundNoteClock::default(), Instant::now());
+        feed_background(&mut clock, start, CANNOT_RUN_BLUR, [0]);
+        clock.clear();
+        assert_eq!(feed_background(&mut clock, start, None, [1]), None);
+    }
+
+    /// The three rows that say what is sent with no matte, with facts that
+    /// reach each.
+    fn background_rows() -> [(Row, Facts); 3] {
+        [
+            (Row::FaceCovered, facts()),
+            (Row::NoPerson, showing(PolicyOutput::NoPerson)),
+            (Row::FaceNotFoundBlurred, showing(BLUR)),
+        ]
+    }
+
+    #[test]
+    fn the_background_note_replaces_the_strip_on_its_three_rows() {
+        for (row, input) in background_rows() {
+            for (note, id) in BACKGROUND_NOTES {
+                let with = Facts {
+                    background_note: Some(note),
+                    ..input.clone()
+                };
+                let shown = view(&with);
+                assert_eq!(shown.row, row, "{note:?}");
+                assert_eq!(shown.picture, preview(Some(id)), "{row:?} {note:?}");
+            }
+        }
+        // On the face-covered row the note wins over every mask note and
+        // the guide.
+        let guided = Facts {
+            readers: Readers::NoReader,
+            guide: true,
+            ..facts()
+        };
+        for (note, id) in BACKGROUND_NOTES {
+            for mask_note in [None, STANDING, BLURRED, Some(MaskNote::Unavailable)] {
+                let with = Facts {
+                    background_note: Some(note),
+                    mask_note,
+                    ..guided.clone()
+                };
+                let shown = view(&with);
+                assert_eq!(shown.row, Row::FaceCovered);
+                assert_eq!(shown.picture, preview(Some(id)), "{mask_note:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_background_note_never_replaces_a_bare_face_row() {
+        let bare = [
+            (
+                Row::BareFaceSent,
+                Facts {
+                    published: Some(AS_IS),
+                    ..facts()
+                },
+            ),
+            (
+                Row::BareFaceLastSent,
+                Facts {
+                    published: Some(AS_IS),
+                    liveness: Liveness::Stopped,
+                    ..facts()
+                },
+            ),
+            (Row::BareFaceShownHere, showing(AS_IS)),
+        ];
+        assert_background_note_changes_nothing(bare);
+    }
+
+    #[test]
+    fn a_background_note_never_replaces_a_not_covering_row() {
+        let not_covering = [
+            (
+                Row::NotCoveringSent,
+                Facts {
+                    published: Some(NOT_COVERING),
+                    ..showing(NOT_COVERING)
+                },
+            ),
+            (
+                Row::NotCoveringLastSent,
+                Facts {
+                    published: Some(NOT_COVERING),
+                    liveness: Liveness::Stopped,
+                    ..facts()
+                },
+            ),
+            (
+                Row::NotCoveringShownHere,
+                Facts {
+                    readers: Readers::NoReader,
+                    ..showing(NOT_COVERING)
+                },
+            ),
+        ];
+        assert_background_note_changes_nothing(not_covering);
+    }
+
+    /// Each background note, and each own picture's note, leaves each
+    /// `(row, facts)` view, its warning included, as it is without the note.
+    fn assert_background_note_changes_nothing(cases: [(Row, Facts); 3]) {
+        for (row, input) in cases {
+            let without = view(&input);
+            assert_eq!(without.row, row);
+            for (note, _) in every_own_note() {
+                let shown = view(&owned(note, input.clone()));
+                assert_eq!(shown, without, "{row:?} {note:?}");
+                assert_eq!(
+                    shown.bare_output_warning(),
+                    without.bare_output_warning(),
+                    "{row:?} {note:?}"
+                );
+            }
+            for (note, _) in BACKGROUND_NOTES {
+                let with = Facts {
+                    background_note: Some(note),
+                    ..input.clone()
+                };
+                let shown = view(&with);
+                assert_eq!(shown, without, "{row:?} {note:?}");
+                assert_eq!(
+                    shown.bare_output_warning(),
+                    without.bare_output_warning(),
+                    "{row:?} {note:?}"
+                );
+            }
+        }
+    }
+
+    // A background note changes no row but its three, and on those only the
+    // strip. One sweep of `every_facts`, split by the published policy; each
+    // part asserts how many (fact, note) pairs fell on the three rows.
+
+    #[test]
+    fn a_background_note_changes_no_other_row_published_none() {
+        assert_a_background_note_changes_no_other_row(PUBLISHED[0], 79_872);
+    }
+
+    #[test]
+    fn a_background_note_changes_no_other_row_published_covered() {
+        assert_a_background_note_changes_no_other_row(PUBLISHED[1], 79_872);
+    }
+
+    #[test]
+    fn a_background_note_changes_no_other_row_published_as_is() {
+        assert_a_background_note_changes_no_other_row(PUBLISHED[2], 18_432);
+    }
+
+    #[test]
+    fn a_background_note_changes_no_other_row_published_not_covering() {
+        assert_a_background_note_changes_no_other_row(PUBLISHED[3], 18_432);
+    }
+
+    /// The four parts above cover `every_facts` exactly: one part per
+    /// published value, each asserting its own count; a fifth value changes
+    /// `PUBLISHED`'s length and fails this.
+    const _: () = assert!(PUBLISHED.len() * FACTS_PER_PUBLISHED == 2 * 2 * 4 * 2 * 383_616);
+
+    /// A part of `facts_published` is the whole's facts of that value, in
+    /// the whole's order: a part that decoded its value's digit with the
+    /// whole's radix would walk a quarter of itself four times, which no
+    /// count sees. The first 10,000 reach past the first block of the
+    /// published digit (1,776 facts). The whole is `facts_published` over
+    /// all four values, so this catches a wrong radix for the published
+    /// digit but not that digit moved to another position in the decoding
+    /// (part and whole would move together); its position is pinned by
+    /// nothing but reading.
+    #[test]
+    fn a_part_of_every_facts_is_the_wholes_facts_of_its_value() {
+        for value in PUBLISHED {
+            let whole = every_facts().filter(|facts| facts.published == value);
+            assert!(
+                facts_published(&[value])
+                    .take(10_000)
+                    .eq(whole.take(10_000)),
+                "{value:?}"
+            );
+        }
+    }
+
+    /// The check of the four tests above over the facts whose published
+    /// policy is `published`; asserts that the whole part was walked and
+    /// that exactly `on_rows` (fact, note) pairs fell on the three rows.
+    fn assert_a_background_note_changes_no_other_row(
+        published: Option<PolicyOutput>,
+        on_rows: usize,
+    ) {
+        let three = [Row::FaceCovered, Row::NoPerson, Row::FaceNotFoundBlurred];
+        let (mut walked, mut on_three) = (0_usize, 0_usize);
+        for input in facts_published(&[published]) {
+            assert_eq!(input.published, published, "{input:?}");
+            walked += 1;
+            let without = view(&input);
+            for (note, id) in BACKGROUND_NOTES {
+                let with = view(&Facts {
+                    background_note: Some(note),
+                    ..input.clone()
+                });
+                if three.contains(&without.row) {
+                    assert_eq!(
+                        StateView {
+                            picture: without.picture.clone(),
+                            ..with.clone()
+                        },
+                        without,
+                        "{input:?} {note:?}"
+                    );
+                    assert_eq!(with.strip(), Some(&Message::plain(id)), "{note:?}");
+                    on_three += 1;
+                } else {
+                    assert_eq!(with, without, "{input:?} {note:?}");
+                }
+            }
+        }
+        assert_eq!(walked, FACTS_PER_PUBLISHED, "{published:?}");
+        assert_eq!(on_three, on_rows, "{published:?}");
+    }
+
+    // The own picture's notes.
+
+    const OWN_NOTES: [(OwnNote, &str); 8] = [
+        (
+            OwnNote::Refused(OwnFailure::Refused(Refused::TooLarge)),
+            "state-strip-own-too-large",
+        ),
+        (
+            OwnNote::Refused(OwnFailure::Refused(Refused::TooWide)),
+            "state-strip-own-too-wide",
+        ),
+        (
+            OwnNote::Refused(OwnFailure::Refused(Refused::Unreadable)),
+            "state-strip-own-unreadable",
+        ),
+        (
+            OwnNote::Refused(OwnFailure::Refused(Refused::NotAPicture)),
+            "state-strip-own-unreadable",
+        ),
+        (
+            OwnNote::Refused(OwnFailure::Refused(Refused::Empty)),
+            "state-strip-own-empty",
+        ),
+        (
+            OwnNote::Refused(OwnFailure::NotKept),
+            "state-strip-own-not-kept",
+        ),
+        (OwnNote::NotRemoved, "state-strip-own-not-removed"),
+        (OwnNote::Missing, "state-strip-own-missing"),
+    ];
+
+    const COVERS_LITTLE: (OwnNote, &str) = (OwnNote::CoversLittle, "state-strip-own-covers-little");
+
+    /// Every own note with its strip's identifier: the answers to an act
+    /// and `Missing` ([`OWN_NOTES`]), then `CoversLittle`.
+    fn every_own_note() -> impl Iterator<Item = (OwnNote, &'static str)> {
+        OWN_NOTES.into_iter().chain([COVERS_LITTLE])
+    }
+
+    fn owned(note: OwnNote, facts: Facts) -> Facts {
+        Facts {
+            own_note: Some(note),
+            ..facts
+        }
+    }
+
+    /// The number of `Refused` kinds, pinned by an exhaustive match, so a
+    /// new kind fails here until [`OWN_NOTES`] lists it.
+    fn refused_kinds(kind: Refused) -> usize {
+        match kind {
+            Refused::Unreadable
+            | Refused::TooLarge
+            | Refused::TooWide
+            | Refused::NotAPicture
+            | Refused::Empty => 5,
+        }
+    }
+
+    #[test]
+    fn the_new_strip_ids_are_listed() {
+        let refusals = OWN_NOTES
+            .iter()
+            .filter(|(note, _)| matches!(note, OwnNote::Refused(OwnFailure::Refused(_))))
+            .count();
+        assert_eq!(refusals, refused_kinds(Refused::Empty));
+        for (note, id) in every_own_note() {
+            assert_eq!(note.strip_id(), id, "{note:?}");
+            assert!(id.starts_with("state-strip-own-"), "{id}");
+            assert!(STATE_IDS.contains(&id), "{id}");
+        }
+        let ids: HashSet<_> = every_own_note().map(|(_, id)| id).collect();
+        assert_eq!(ids.len(), 8);
+    }
+
+    #[test]
+    fn covers_little_only_on_face_covered() {
+        let (note, id) = COVERS_LITTLE;
+        let input = owned(note, facts());
+        for row in ROWS {
+            let given = strip_id(row, &input) == Some(id);
+            assert_eq!(given, row == Row::FaceCovered, "{row:?}");
+        }
+        assert_eq!(view(&input).picture, preview(Some(id)));
+    }
+
+    #[test]
+    fn refused_and_missing_on_face_covered_and_no_person() {
+        for (note, id) in OWN_NOTES {
+            let input = owned(note, facts());
+            for row in ROWS {
+                let given = strip_id(row, &input) == Some(id);
+                let expected = matches!(row, Row::FaceCovered | Row::NoPerson);
+                assert_eq!(given, expected, "{row:?} {note:?}");
+            }
+            let nobody = owned(note, showing(PolicyOutput::NoPerson));
+            assert_eq!(view(&nobody).picture, preview(Some(id)), "{note:?}");
+        }
+    }
+
+    #[test]
+    fn the_face_lost_blurred_row_keeps_its_own_sentence() {
+        for (note, _) in every_own_note() {
+            let input = owned(note, showing(BLUR));
+            let shown = view(&input);
+            assert_eq!(shown.row, Row::FaceNotFoundBlurred);
+            let strip = Some("state-strip-face-lost-blurred");
+            assert_eq!(shown.picture, preview(strip), "{note:?}");
+        }
+    }
+
+    #[test]
+    fn the_own_note_comes_before_the_guide() {
+        for (note, id) in every_own_note() {
+            let input = owned(note, guided(reader_less(facts())));
+            assert_eq!(strip_id(Row::FaceCovered, &input), Some(id), "{note:?}");
+            let on_nobody = if note == OwnNote::CoversLittle {
+                GUIDE
+            } else {
+                Some(id)
+            };
+            assert_eq!(strip_id(Row::NoPerson, &input), on_nobody, "{note:?}");
+        }
+    }
+
+    #[test]
+    fn the_background_note_wins_over_an_own_note() {
+        for (row, input) in background_rows() {
+            for (background, id) in BACKGROUND_NOTES {
+                for (note, _) in every_own_note() {
+                    let with = Facts {
+                        background_note: Some(background),
+                        ..owned(note, input.clone())
+                    };
+                    assert_eq!(view(&with).picture, preview(Some(id)), "{row:?} {note:?}");
+                }
+            }
+        }
+    }
+
+    /// Swept with one note of each rule `preview_strip` applies (said on
+    /// both rows; said on the face-covered row only): all nine over every
+    /// fact take minutes, and the notes of one rule differ only by id.
+    #[test]
+    fn an_own_note_changes_no_other_row_and_nothing_but_the_strip() {
+        let two = [Row::FaceCovered, Row::NoPerson];
+        let mut on_two = 0_u64;
+        for input in every_facts() {
+            let without = view(&input);
+            for (note, id) in [(OwnNote::Missing, "state-strip-own-missing"), COVERS_LITTLE] {
+                let with = view(&owned(note, input.clone()));
+                if two.contains(&without.row) {
+                    let picture = without.picture.clone();
+                    assert_eq!(
+                        StateView {
+                            picture,
+                            ..with.clone()
+                        },
+                        without
+                    );
+                    if with.strip() == Some(&Message::plain(id)) {
+                        on_two += 1;
+                    }
+                } else {
+                    assert_eq!(with, without, "{input:?} {note:?}");
+                }
+            }
+        }
+        assert!(on_two > 0);
+    }
+
+    #[test]
+    fn the_own_notes_follow_their_precedence_and_the_emoji_style() {
+        let refused = OwnNote::Refused(OwnFailure::NotKept);
+        for answer in [Some(refused), Some(OwnNote::NotRemoved)] {
+            for (own, held, little) in [(true, false, false), (true, true, true)] {
+                assert_eq!(own_note(true, answer, own, held, little), answer);
+            }
+        }
+        assert_eq!(
+            own_note(true, None, true, false, false),
+            Some(OwnNote::Missing)
+        );
+        assert_eq!(
+            own_note(true, None, true, true, true),
+            Some(OwnNote::CoversLittle)
+        );
+        assert_eq!(own_note(true, None, true, true, false), None);
+        // A bundled choice: the held picture's measure says nothing.
+        assert_eq!(own_note(true, None, false, true, true), None);
+        assert_eq!(own_note(true, None, false, false, false), None);
+        // Under another style nothing is said, not even an answer.
+        for answer in [None, Some(refused), Some(OwnNote::NotRemoved)] {
+            assert_eq!(own_note(false, answer, true, false, true), None);
+        }
+    }
+
+    /// The byte and side limits the refusal sentences name are the
+    /// reader's own (`MAX_BYTES` as MB, `MAX_SIDE`), in both languages.
+    #[test]
+    fn the_refusal_sentences_name_the_readers_limits() {
+        use crate::i18n::{Locale, Strings};
+        let megabytes = format!("{}MB", crate::own_cover::MAX_BYTES / (1024 * 1024));
+        let side = crate::own_cover::MAX_SIDE.to_string();
+        for locale in [Locale::En, Locale::Ko] {
+            let strings = Strings::new(locale);
+            let large = strings.label("state-strip-own-too-large");
+            assert!(large.contains(&megabytes), "{locale:?}: {large}");
+            let wide = strings.label("state-strip-own-too-wide");
+            assert!(wide.contains(&side), "{locale:?}: {wide}");
+        }
+    }
+
     // The setup steps (ui-spec 4.1).
 
     const ACCESSES: [Access; 3] = [Access::Granted, Access::Pending, Access::Refused];
@@ -5869,6 +7699,10 @@ mod tests {
             state,
             listed,
             may_open,
+            replacing: false,
+            listed_stays: false,
+            in_place: true,
+            ..DriverFacts::NOT_APPLICABLE
         }
     }
 
@@ -5935,7 +7769,7 @@ mod tests {
     fn the_setup_step_table() {
         for (access, facts, after, long) in every_setup_input() {
             assert_eq!(
-                setup_step(access, facts, after, long),
+                setup_step(access, facts, after, long, Restart::No),
                 expected_step(access, facts, after, long),
                 "{access:?} {facts:?} after {after} long {long}"
             );
@@ -5944,7 +7778,9 @@ mod tests {
         // checking, and a settled one on the main view or (access pending)
         // the access step, never a Garim Camera screen.
         for access in ACCESSES {
-            let step = |state, listed| setup_step(access, driver(state, listed), false, false);
+            let step = |state, listed| {
+                setup_step(access, driver(state, listed), false, false, Restart::No)
+            };
             let settled = (access == Access::Pending).then_some(SetupStep::CameraAccess);
             assert_eq!(
                 step(DriverSetup::NotRequested, None),
@@ -5974,7 +7810,8 @@ mod tests {
                 Access::Pending,
                 driver(DriverSetup::Unknown, Some(false)),
                 false,
-                false
+                false,
+                Restart::No
             ),
             Some(SetupStep::Checking)
         );
@@ -5984,8 +7821,15 @@ mod tests {
     /// first one.
     #[test]
     fn a_pending_access_waits_for_the_garim_camera_step() {
-        let pending =
-            |state, listed| setup_step(Access::Pending, driver(state, listed), false, false);
+        let pending = |state, listed| {
+            setup_step(
+                Access::Pending,
+                driver(state, listed),
+                false,
+                false,
+                Restart::No,
+            )
+        };
         assert_eq!(
             pending(DriverSetup::NotRequested, Some(false)),
             Some(SetupStep::Driver(DriverStep::Install))
@@ -6000,7 +7844,8 @@ mod tests {
                 Access::Pending,
                 driver(DriverSetup::Unknown, None),
                 true,
-                true
+                true,
+                Restart::No
             ),
             Some(SetupStep::CameraAccess)
         );
@@ -6011,7 +7856,7 @@ mod tests {
         for (access, facts, after, long) in every_setup_input() {
             if access == Access::Pending {
                 assert!(
-                    setup_step(access, facts, after, long).is_some(),
+                    setup_step(access, facts, after, long, Restart::No).is_some(),
                     "{facts:?} after {after} long {long}"
                 );
             }
@@ -6024,7 +7869,7 @@ mod tests {
             if facts.listed == Some(true) {
                 let expected = (access == Access::Pending).then_some(SetupStep::CameraAccess);
                 assert_eq!(
-                    setup_step(access, facts, after, long),
+                    setup_step(access, facts, after, long, Restart::No),
                     expected,
                     "{access:?} {facts:?}"
                 );
@@ -6036,10 +7881,13 @@ mod tests {
     fn an_unsettled_state_after_the_first_look_keeps_the_main_view() {
         let unsettled = driver(DriverSetup::Unknown, Some(false));
         assert!(driver_unsettled(unsettled));
-        assert_eq!(setup_step(Access::Granted, unsettled, false, false), None);
+        assert_eq!(
+            setup_step(Access::Granted, unsettled, false, false, Restart::No),
+            None
+        );
         // Right after a step the window waits on the checking frame.
         assert_eq!(
-            setup_step(Access::Granted, unsettled, true, false),
+            setup_step(Access::Granted, unsettled, true, false, Restart::No),
             Some(SetupStep::Checking)
         );
         // Not looked for yet is unsettled too; a settled state is not, and
@@ -6060,14 +7908,21 @@ mod tests {
         for (access, facts, after, long) in every_setup_input() {
             if access == Access::Refused {
                 assert_eq!(
-                    setup_step(access, facts, after, long),
+                    setup_step(access, facts, after, long, Restart::No),
                     expected_driver_step(facts, after, long),
                     "{facts:?} after {after} long {long}"
                 );
             }
         }
-        let refused =
-            |state, listed| setup_step(Access::Refused, driver(state, listed), false, false);
+        let refused = |state, listed| {
+            setup_step(
+                Access::Refused,
+                driver(state, listed),
+                false,
+                false,
+                Restart::No,
+            )
+        };
         assert_eq!(
             refused(DriverSetup::NotRequested, Some(false)),
             Some(SetupStep::Driver(DriverStep::Install))
@@ -6086,7 +7941,7 @@ mod tests {
                 && facts.state != DriverSetup::NotApplicable;
             if held {
                 assert!(
-                    setup_step(access, facts, after, long).is_some(),
+                    setup_step(access, facts, after, long, Restart::No).is_some(),
                     "{access:?} {facts:?} after {after} long {long}"
                 );
             }
@@ -6098,7 +7953,13 @@ mod tests {
     #[test]
     fn listed_unknown_is_checking_only_when_a_look_is_coming() {
         let step = |state, may_open| {
-            setup_step(Access::Granted, gated(state, None, may_open), false, false)
+            setup_step(
+                Access::Granted,
+                gated(state, None, may_open),
+                false,
+                false,
+                Restart::No,
+            )
         };
         let install = Some(SetupStep::Driver(DriverStep::Install));
         assert_eq!(
@@ -6119,7 +7980,7 @@ mod tests {
         // Under a held gate the wait does not give way.
         let held = gated(DriverSetup::Unknown, None, false);
         assert_eq!(
-            setup_step(Access::Granted, held, true, true),
+            setup_step(Access::Granted, held, true, true, Restart::No),
             Some(SetupStep::Checking)
         );
     }
@@ -6132,7 +7993,7 @@ mod tests {
                 for may_open in [false, true] {
                     let facts = gated(DriverSetup::Finding, listed, may_open);
                     assert_eq!(
-                        setup_step(access, facts, false, false),
+                        setup_step(access, facts, false, false, Restart::No),
                         finding,
                         "{facts:?}"
                     );
@@ -6141,11 +8002,17 @@ mod tests {
             }
             let listed = driver(DriverSetup::Finding, Some(true));
             let settled = (access == Access::Pending).then_some(SetupStep::CameraAccess);
-            assert_eq!(setup_step(access, listed, false, false), settled);
+            assert_eq!(
+                setup_step(access, listed, false, false, Restart::No),
+                settled
+            );
         }
         // It gives way past its wait, as checking does.
         let open = driver(DriverSetup::Finding, None);
-        assert_eq!(setup_step(Access::Granted, open, true, true), None);
+        assert_eq!(
+            setup_step(Access::Granted, open, true, true, Restart::No),
+            None
+        );
         assert!(driver_hold(Some(Access::Granted), open, false));
         assert!(!driver_hold(Some(Access::Granted), open, true));
     }
@@ -6156,25 +8023,32 @@ mod tests {
         let screen = Some(SetupStep::Driver(DriverStep::Unreadable));
         for may_open in [false, true] {
             let facts = gated(unreadable, Some(false), may_open);
-            assert_eq!(setup_step(Access::Granted, facts, false, false), screen);
+            assert_eq!(
+                setup_step(Access::Granted, facts, false, false, Restart::No),
+                screen
+            );
         }
         assert_eq!(
             setup_step(
                 Access::Granted,
                 gated(unreadable, None, false),
                 false,
-                false
+                false,
+                Restart::No
             ),
             screen
         );
         // A look on its way: checking; listed: none.
         let coming = driver(unreadable, None);
         assert_eq!(
-            setup_step(Access::Granted, coming, false, false),
+            setup_step(Access::Granted, coming, false, false, Restart::No),
             Some(SetupStep::Checking)
         );
         let listed = driver(unreadable, Some(true));
-        assert_eq!(setup_step(Access::Granted, listed, false, false), None);
+        assert_eq!(
+            setup_step(Access::Granted, listed, false, false, Restart::No),
+            None
+        );
     }
 
     /// Walks `snapshots` as the window reads them, one per pass, under
@@ -6182,7 +8056,7 @@ mod tests {
     fn walk(access: Access, snapshots: &[(DriverFacts, Option<SetupStep>)]) {
         let mut after = false;
         for (index, (facts, expected)) in snapshots.iter().enumerate() {
-            let step = setup_step(access, *facts, after, false);
+            let step = setup_step(access, *facts, after, false, Restart::No);
             assert_eq!(step, *expected, "{access:?} #{index} {facts:?}");
             after = step.is_some();
         }
@@ -6453,6 +8327,26 @@ mod tests {
         assert!(view(&present).guide_strip());
     }
 
+    #[test]
+    fn the_hold_shows_no_cannot_update_sentence() {
+        let input = cannot_update(Facts {
+            readers: Readers::Unknown,
+            ..driver_absent()
+        });
+        let shown = view(&held(input.clone(), true));
+        assert_eq!(shown.row, Row::FaceCovered);
+        assert!(!shown.cannot_update_strip(), "{shown:?}");
+        assert!(!held(input.clone(), true).cannot_update);
+        // Premise: the same picture without the absent driver carries it.
+        let present = Facts {
+            session: SessionState::Owner,
+            ..input.clone()
+        };
+        assert!(view(&present).cannot_update_strip());
+        // A session the hold does not rewrite keeps it.
+        assert_eq!(held(present.clone(), true), present);
+    }
+
     /// A working preview whose driver state is briefly unknown keeps its
     /// first-run sentence: only a session the hold rewrites loses it.
     #[test]
@@ -6499,10 +8393,800 @@ mod tests {
         }
         // Never one segment.
         for (access, facts, after, long) in every_setup_input() {
-            if let Some(step) = setup_step(access, facts, after, long) {
+            if let Some(step) = setup_step(access, facts, after, long, Restart::No) {
                 let progress = setup_progress(step, facts);
                 assert!(progress.is_none_or(|(_, total)| total == 2), "{step:?}");
             }
         }
+    }
+
+    /// The restart state: switched on, this process cannot see the camera.
+    fn restart_driver() -> DriverFacts {
+        driver(DriverSetup::ApprovedNotVisible, Some(false))
+    }
+
+    /// Facts under which the rule fires: shown, nothing in front, quit
+    /// allowed, no loop, nothing unsaved.
+    fn restart_facts() -> RestartFacts {
+        RestartFacts {
+            successor: false,
+            attempt: Attempt::None,
+            shown: true,
+            frontmost: Frontmost::Clear,
+            quit_allowed: true,
+            loop_alive: false,
+            held_long: false,
+            saved: true,
+            unseen_update: false,
+            install_running: false,
+        }
+    }
+
+    /// The facts of an unattended update start whose window was never
+    /// shown: hidden, otherwise as [`restart_facts`].
+    fn unseen_facts() -> RestartFacts {
+        RestartFacts {
+            shown: false,
+            unseen_update: true,
+            ..restart_facts()
+        }
+    }
+
+    #[test]
+    fn an_unseen_update_start_fires_while_hidden() {
+        assert_eq!(
+            restart(restart_driver(), unseen_facts(), false),
+            Restart::Fire
+        );
+        // An ordinary hidden start asks.
+        let hidden = RestartFacts {
+            unseen_update: false,
+            ..unseen_facts()
+        };
+        assert_eq!(restart(restart_driver(), hidden, false), Restart::Ask);
+    }
+
+    #[test]
+    fn an_unseen_update_start_does_not_fire_with_system_settings_in_front() {
+        for frontmost in [Frontmost::Busy, Frontmost::Unknown] {
+            let facts = RestartFacts {
+                frontmost,
+                ..unseen_facts()
+            };
+            assert_eq!(
+                restart(restart_driver(), facts, false),
+                Restart::Ask,
+                "{frontmost:?}"
+            );
+        }
+    }
+
+    /// A reader the keeper holds back starts no loop: with none alive the
+    /// rule fires (a refused quit is the tray's, below).
+    #[test]
+    fn an_unseen_update_start_fires_with_a_held_reader_and_no_loop() {
+        let facts = RestartFacts {
+            loop_alive: false,
+            quit_allowed: true,
+            ..unseen_facts()
+        };
+        assert_eq!(restart(restart_driver(), facts, false), Restart::Fire);
+    }
+
+    /// Once the hold has ended a reader's loop may run: the rule holds for
+    /// it, gives up when held long, and asks when the reader refuses the
+    /// tray's quit, as for every start.
+    #[test]
+    fn an_unseen_update_start_does_not_fire_with_a_reader_and_a_loop() {
+        let alive = RestartFacts {
+            loop_alive: true,
+            ..unseen_facts()
+        };
+        assert_eq!(restart(restart_driver(), alive, false), Restart::Hold);
+        let long = RestartFacts {
+            held_long: true,
+            ..alive
+        };
+        assert_eq!(restart(restart_driver(), long, false), Restart::GiveUp);
+        let refused = RestartFacts {
+            quit_allowed: false,
+            ..alive
+        };
+        assert_eq!(restart(restart_driver(), refused, false), Restart::Ask);
+    }
+
+    /// The guide's owed "done" counts as unsaved: a fresh update start
+    /// whose write failed asks (and so shows its window).
+    #[test]
+    fn an_unseen_update_start_does_not_fire_with_an_unsaved_choice() {
+        let unsaved = RestartFacts {
+            saved: false,
+            ..unseen_facts()
+        };
+        assert_eq!(restart(restart_driver(), unsaved, false), Restart::Ask);
+    }
+
+    /// `unseen_update` lifts the "window shown" guard and nothing else:
+    /// over every input the rule answers as for a shown window.
+    #[test]
+    fn the_rule_over_every_input_differs_only_by_the_shown_guard() {
+        let mut lifted = 0;
+        for facts in every_restart_facts() {
+            for pressed in [false, true] {
+                let unseen = RestartFacts {
+                    unseen_update: true,
+                    ..facts
+                };
+                let shown = RestartFacts {
+                    shown: true,
+                    ..facts
+                };
+                let rule = restart(restart_driver(), unseen, pressed);
+                assert_eq!(
+                    rule,
+                    restart(restart_driver(), shown, pressed),
+                    "{facts:?} {pressed}"
+                );
+                if rule != restart(restart_driver(), facts, pressed) {
+                    assert!(!facts.shown, "{facts:?} {pressed}");
+                    lifted += 1;
+                }
+            }
+        }
+        assert!(lifted > 0, "the guard was never lifted");
+    }
+
+    /// An install the machine has in hand holds the restart: over every
+    /// input, each answer that was `Fire` is `Hold` with it, and no other
+    /// answer changes.
+    #[test]
+    fn an_install_in_hand_turns_every_fire_into_a_hold_and_nothing_else() {
+        let mut held = 0;
+        for facts in every_restart_facts() {
+            for unseen_update in [false, true] {
+                for pressed in [false, true] {
+                    let facts = RestartFacts {
+                        unseen_update,
+                        ..facts
+                    };
+                    let running = RestartFacts {
+                        install_running: true,
+                        ..facts
+                    };
+                    let before = restart(restart_driver(), facts, pressed);
+                    let with = restart(restart_driver(), running, pressed);
+                    if before == Restart::Fire {
+                        assert_eq!(with, Restart::Hold, "{facts:?} {pressed}");
+                        held += 1;
+                    } else {
+                        assert_eq!(with, before, "{facts:?} {pressed}");
+                    }
+                }
+            }
+        }
+        assert!(held > 0, "no answer was Fire");
+    }
+
+    /// Every [`RestartFacts`] with `unseen_update` false.
+    fn every_restart_facts() -> Vec<RestartFacts> {
+        let flags = [false, true];
+        let mut all = Vec::new();
+        for (successor, attempt, shown) in flags.into_iter().flat_map(|s| {
+            ATTEMPTS
+                .into_iter()
+                .flat_map(move |a| flags.map(|v| (s, a, v)))
+        }) {
+            for frontmost in [Frontmost::Clear, Frontmost::Busy, Frontmost::Unknown] {
+                for bits in 0..16_u8 {
+                    all.push(RestartFacts {
+                        successor,
+                        attempt,
+                        shown,
+                        frontmost,
+                        quit_allowed: bits & 1 != 0,
+                        loop_alive: bits & 2 != 0,
+                        held_long: bits & 4 != 0,
+                        saved: bits & 8 != 0,
+                        unseen_update: false,
+                        install_running: false,
+                    });
+                }
+            }
+        }
+        all
+    }
+
+    /// Whether the set-up's `step` is one an unseen start shows its window
+    /// for: approval, a restart of the Mac, a failure (ADR-0029, the
+    /// amendment's item 2). Exhaustive, so a new screen must be placed.
+    fn needs_the_user(step: DriverStep) -> bool {
+        match step {
+            DriverStep::SwitchOn
+            | DriverStep::RestartMac
+            | DriverStep::MoveToApplications
+            | DriverStep::Blocked
+            | DriverStep::Failed
+            | DriverStep::Unreadable => true,
+            // Not requested is not expected after an unattended install;
+            // restart Garim is the restart rule's own; finding settles.
+            DriverStep::Install | DriverStep::RestartGarim | DriverStep::Finding => false,
+            // Never from the set-up's facts: the restart rule's screens.
+            DriverStep::StillMissing | DriverStep::RestartFailed => false,
+        }
+    }
+
+    /// A listed camera in `state`, with the two facts the fold reads besides
+    /// the state.
+    fn extension_facts(state: DriverSetup, in_place: bool, replacing: bool) -> DriverFacts {
+        DriverFacts {
+            in_place,
+            replacing,
+            ..driver(state, Some(true))
+        }
+    }
+
+    #[test]
+    fn the_extension_is_on_only_when_in_place_approved_and_not_replacing() {
+        for state in driver_states() {
+            for in_place in [false, true] {
+                for replacing in [false, true] {
+                    let on = in_place && state == DriverSetup::Approved && !replacing;
+                    let read = extension(extension_facts(state, in_place, replacing));
+                    assert_eq!(
+                        read == Extension::On,
+                        on,
+                        "{state:?} in_place {in_place} replacing {replacing}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_other_setup_state_is_unknown() {
+        use DriverSetup as D;
+        for state in driver_states() {
+            for in_place in [false, true] {
+                for replacing in [false, true] {
+                    let read = extension(extension_facts(state, in_place, replacing));
+                    let off = !in_place && matches!(state, D::AwaitingApproval | D::NotRequested);
+                    let on = in_place && state == D::Approved && !replacing;
+                    let expected = match (on, off) {
+                        (true, _) => Extension::On,
+                        (false, true) => Extension::Off,
+                        (false, false) => Extension::Unknown,
+                    };
+                    assert_eq!(
+                        read, expected,
+                        "{state:?} in_place {in_place} replacing {replacing}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn driver_step_needs_the_user_for_each_set_up_screen() {
+        use DriverSetup as D;
+        let unlisted = |state| driver(state, Some(false));
+        for (state, step) in [
+            (D::NotRequested, DriverStep::Install),
+            (D::AwaitingApproval, DriverStep::SwitchOn),
+            (D::ApprovedNotVisible, DriverStep::RestartGarim),
+            (D::AfterRestart, DriverStep::RestartMac),
+            (
+                D::Failed(SetupFailure::NotInstalledBundle),
+                DriverStep::MoveToApplications,
+            ),
+            (
+                D::Failed(SetupFailure::BlockedByPolicy),
+                DriverStep::Blocked,
+            ),
+            (D::Failed(SetupFailure::InvalidBundle), DriverStep::Failed),
+            (D::Failed(SetupFailure::Other), DriverStep::Failed),
+            (
+                D::Failed(SetupFailure::StateUnreadable),
+                DriverStep::Unreadable,
+            ),
+            (D::Finding, DriverStep::Finding),
+        ] {
+            assert_eq!(
+                driver_step(unlisted(state), false),
+                screen(step),
+                "{state:?}"
+            );
+            assert_eq!(
+                driver_step_needs_the_user(unlisted(state)),
+                needs_the_user(step),
+                "{state:?}"
+            );
+        }
+        // Every input: true exactly where the screen is one of those.
+        for state in driver_states() {
+            for listed in LISTED {
+                for may_open in [false, true] {
+                    let facts = gated(state, listed, may_open);
+                    let expected = match driver_step(facts, false) {
+                        Some(SetupStep::Driver(step)) => needs_the_user(step),
+                        Some(SetupStep::Checking | SetupStep::CameraAccess) | None => false,
+                    };
+                    assert_eq!(driver_step_needs_the_user(facts), expected, "{facts:?}");
+                }
+            }
+        }
+    }
+
+    const ATTEMPTS: [Attempt; 3] = [Attempt::None, Attempt::Launching, Attempt::Failed];
+    const EVERY_RESTART: [Restart; 7] = [
+        Restart::No,
+        Restart::Fire,
+        Restart::Hold,
+        Restart::Ask,
+        Restart::StillMissing,
+        Restart::Failed,
+        Restart::GiveUp,
+    ];
+
+    fn restart_step_of(rule: Restart) -> Option<SetupStep> {
+        setup_step(Access::Granted, restart_driver(), false, false, rule)
+    }
+
+    #[test]
+    fn restart_fires_when_shown_clear_and_idle() {
+        for pressed in [false, true] {
+            assert_eq!(
+                restart(restart_driver(), restart_facts(), pressed),
+                Restart::Fire
+            );
+        }
+        // Not shown: asks (the window's own reading of "shown" is the
+        // app's tests').
+        let unseen = RestartFacts {
+            shown: false,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), unseen, false), Restart::Ask);
+    }
+
+    #[test]
+    fn restart_asks_while_system_settings_or_the_password_dialog_is_frontmost() {
+        let busy = RestartFacts {
+            frontmost: Frontmost::Busy,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), busy, false), Restart::Ask);
+        // The guard comes before the loop's: a loop held too long does
+        // not fail the attempt while System Settings is in front.
+        let held = RestartFacts {
+            loop_alive: true,
+            held_long: true,
+            ..busy
+        };
+        assert_eq!(restart(restart_driver(), held, false), Restart::Ask);
+    }
+
+    #[test]
+    fn restart_does_not_fire_with_frontmost_unknown() {
+        let unknown = RestartFacts {
+            frontmost: Frontmost::Unknown,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), unknown, false), Restart::Ask);
+    }
+
+    #[test]
+    fn restart_holds_while_a_loop_runs() {
+        let alive = RestartFacts {
+            loop_alive: true,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), alive, false), Restart::Hold);
+        assert_eq!(restart(restart_driver(), alive, true), Restart::Hold);
+        for phase in [Phase::Starting, Phase::Running] {
+            assert!(loop_alive(phase), "{phase:?}");
+        }
+    }
+
+    /// A loop that is still closing the camera counts as alive, unlike
+    /// [`Facts::loop_exists_or_starting`].
+    #[test]
+    fn restart_holds_while_the_loop_is_stopping() {
+        assert!(loop_alive(Phase::Stopping));
+        assert!(!loop_alive(Phase::Idle));
+        let stopping = RestartFacts {
+            loop_alive: loop_alive(Phase::Stopping),
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), stopping, false), Restart::Hold);
+    }
+
+    #[test]
+    fn restart_gives_up_when_held_long() {
+        let long = RestartFacts {
+            loop_alive: true,
+            held_long: true,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), long, false), Restart::GiveUp);
+        assert_eq!(restart(restart_driver(), long, true), Restart::GiveUp);
+        assert_eq!(
+            restart_step_of(Restart::GiveUp),
+            screen(DriverStep::RestartFailed)
+        );
+        // With no loop the clock means nothing.
+        let idle = RestartFacts {
+            held_long: true,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), idle, false), Restart::Fire);
+    }
+
+    #[test]
+    fn restart_not_requested_when_quit_refused() {
+        let refused = RestartFacts {
+            quit_allowed: false,
+            ..restart_facts()
+        };
+        for pressed in [false, true] {
+            assert_eq!(restart(restart_driver(), refused, pressed), Restart::Ask);
+        }
+    }
+
+    #[test]
+    fn a_successor_never_restarts_and_shows_still_missing() {
+        for attempt in ATTEMPTS {
+            for pressed in [false, true] {
+                let facts = RestartFacts {
+                    successor: true,
+                    attempt,
+                    ..restart_facts()
+                };
+                let rule = restart(restart_driver(), facts, pressed);
+                assert_eq!(rule, Restart::StillMissing, "{attempt:?} {pressed}");
+            }
+        }
+        assert_eq!(
+            restart_step_of(Restart::StillMissing),
+            screen(DriverStep::StillMissing)
+        );
+    }
+
+    #[test]
+    fn a_failed_attempt_shows_its_screen_only_in_the_restart_state() {
+        let failed = RestartFacts {
+            attempt: Attempt::Failed,
+            ..restart_facts()
+        };
+        for pressed in [false, true] {
+            assert_eq!(restart(restart_driver(), failed, pressed), Restart::Failed);
+        }
+        assert_eq!(
+            restart_step_of(Restart::Failed),
+            screen(DriverStep::RestartFailed)
+        );
+        // The camera listed in the meantime: the main view.
+        let listed = driver(DriverSetup::ApprovedNotVisible, Some(true));
+        assert_eq!(restart(listed, failed, false), Restart::No);
+        for rule in EVERY_RESTART {
+            assert_eq!(
+                setup_step(Access::Granted, listed, false, false, rule),
+                None
+            );
+        }
+        // A launch under way holds the waiting frame in the state.
+        let launching = RestartFacts {
+            attempt: Attempt::Launching,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), launching, false), Restart::Hold);
+    }
+
+    #[test]
+    fn a_press_fires_without_the_shown_and_frontmost_guards() {
+        for frontmost in [Frontmost::Busy, Frontmost::Unknown, Frontmost::Clear] {
+            let facts = RestartFacts {
+                shown: false,
+                frontmost,
+                ..restart_facts()
+            };
+            assert_eq!(restart(restart_driver(), facts, true), Restart::Fire);
+            assert_eq!(restart(restart_driver(), facts, false), Restart::Ask);
+        }
+    }
+
+    #[test]
+    fn an_unsaved_choice_asks_instead_of_firing() {
+        let unsaved = RestartFacts {
+            saved: false,
+            ..restart_facts()
+        };
+        assert_eq!(restart(restart_driver(), unsaved, false), Restart::Ask);
+        assert_eq!(restart(restart_driver(), unsaved, true), Restart::Fire);
+    }
+
+    /// Everywhere but the restart state the rule says nothing and the
+    /// setup step is today's, whatever the facts and the rule given.
+    #[test]
+    fn the_rule_applies_only_to_approved_not_visible_unlisted() {
+        for (access, facts, after, long) in every_setup_input() {
+            let state = expected_driver_step(facts, false, false)
+                == screen(DriverStep::RestartGarim)
+                && facts.state == DriverSetup::ApprovedNotVisible;
+            let rule = restart(facts, restart_facts(), false);
+            assert_eq!(rule == Restart::Fire, state, "{facts:?}");
+            if !state {
+                assert_eq!(rule, Restart::No, "{facts:?}");
+                for given in EVERY_RESTART {
+                    assert_eq!(
+                        setup_step(access, facts, after, long, given),
+                        expected_step(access, facts, after, long),
+                        "{access:?} {facts:?} {given:?}"
+                    );
+                }
+            }
+        }
+        // In the state, "no" is today's screen.
+        assert_eq!(
+            restart_step_of(Restart::No),
+            screen(DriverStep::RestartGarim)
+        );
+        assert_eq!(
+            restart_step_of(Restart::Ask),
+            screen(DriverStep::RestartGarim)
+        );
+    }
+
+    #[test]
+    fn fire_and_hold_read_the_waiting_frame_and_the_tray_says_preparing() {
+        use tray::{Glyph, tray_view};
+        for rule in [Restart::Fire, Restart::Hold] {
+            let step = restart_step_of(rule);
+            assert_eq!(step, CHECKING_STEP, "{rule:?}");
+            let shown = tray_view(&facts(), false, step);
+            assert_eq!(shown.glyph, Glyph::HollowMask, "{rule:?}");
+            assert_eq!(shown.sentence, Message::plain("state-badge-preparing"));
+        }
+        for rule in [
+            Restart::No,
+            Restart::Ask,
+            Restart::StillMissing,
+            Restart::Failed,
+            Restart::GiveUp,
+        ] {
+            let shown = tray_view(&facts(), false, restart_step_of(rule));
+            assert_eq!(shown.glyph, Glyph::MaskWithDot, "{rule:?}");
+            assert_eq!(shown.sentence, Message::plain("state-badge-setup-needed"));
+        }
+    }
+
+    /// The waiting frame of a restart has its own bounds and stays past
+    /// the unsettled wait, under any access.
+    #[test]
+    fn hold_is_not_given_way_by_unsettled_long() {
+        for access in ACCESSES {
+            for rule in [Restart::Fire, Restart::Hold] {
+                for (after, long) in [(false, true), (true, true)] {
+                    assert_eq!(
+                        setup_step(access, restart_driver(), after, long, rule),
+                        CHECKING_STEP,
+                        "{access:?} {rule:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // The camera's pace.
+
+    /// Nothing that asks for the camera's pace: no loop, no reader, a
+    /// covered last frame.
+    fn still() -> Facts {
+        Facts {
+            liveness: Liveness::NotStarted,
+            picture: None,
+            composed: None,
+            published: COVERED,
+            readers: Readers::NoReader,
+            loop_exists_or_starting: false,
+            ..facts()
+        }
+    }
+
+    #[test]
+    fn camera_pace_is_for_a_loop_a_reader_a_bare_frame_or_the_notice() {
+        let base = still();
+        let table: [(&str, Facts, bool, bool, bool); 10] = [
+            (
+                "a loop is shown as live",
+                Facts {
+                    liveness: Liveness::Live,
+                    ..base.clone()
+                },
+                false,
+                false,
+                true,
+            ),
+            ("nothing", base.clone(), false, false, false),
+            (
+                "a loop exists or starts",
+                Facts {
+                    loop_exists_or_starting: true,
+                    ..base.clone()
+                },
+                false,
+                false,
+                true,
+            ),
+            (
+                "a loop is shown as stopped",
+                Facts {
+                    liveness: Liveness::Stopped,
+                    ..base.clone()
+                },
+                false,
+                false,
+                true,
+            ),
+            (
+                "an app reads",
+                Facts {
+                    readers: Readers::Reading,
+                    ..base.clone()
+                },
+                false,
+                false,
+                true,
+            ),
+            (
+                "readers unknown",
+                Facts {
+                    readers: Readers::Unknown,
+                    ..base.clone()
+                },
+                false,
+                false,
+                false,
+            ),
+            ("a bare face may be sent", base.clone(), true, false, true),
+            (
+                "the last frame went as it is",
+                Facts {
+                    published: Some(AS_IS),
+                    ..base.clone()
+                },
+                false,
+                false,
+                true,
+            ),
+            (
+                "the last frame went with covering off",
+                Facts {
+                    published: Some(NOT_COVERING),
+                    ..base.clone()
+                },
+                false,
+                false,
+                true,
+            ),
+            ("the notice is drawn", base.clone(), false, true, true),
+        ];
+        for (name, input, bare, notice, expected) in table {
+            assert_eq!(camera_pace(&input, bare, notice), expected, "{name}");
+        }
+    }
+
+    /// For every phase, with a fresh and a stale last frame, the facts
+    /// built by the window's own functions say a loop exists exactly when
+    /// [`loop_alive`] does.
+    #[test]
+    fn the_facts_say_a_loop_exists_exactly_when_the_phase_is_not_idle() {
+        use crate::keeper::LoopView;
+        use crate::window::pass;
+        use garim_vcam::ReaderCount;
+        let phases = [
+            Phase::Idle,
+            Phase::Starting,
+            Phase::Running,
+            Phase::Stopping,
+        ];
+        for phase in phases {
+            for status in [None, Some(running(COVERED))] {
+                for still_for in [Duration::ZERO, LONG] {
+                    let view = LoopView {
+                        phase,
+                        generation: 1,
+                        status,
+                        readers: ReaderCount::Known(0),
+                        session: SessionState::Owner,
+                        published: COVERED,
+                        start_error: None,
+                        can_reopen: false,
+                        reopening: false,
+                        access: None,
+                        camera_chosen: false,
+                        camera_outdated: false,
+                        cameras_listed: 0,
+                        reader_lately: false,
+                    };
+                    let liveness = pass::shown_liveness(&view, still_for);
+                    let built = pass::facts(&view, liveness, None, false);
+                    assert_eq!(
+                        loop_in_facts(&built),
+                        loop_alive(phase),
+                        "{phase:?} {status:?} {still_for:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whether a row tells the user that a bare frame is being, or was,
+    /// sent or shown. No wildcard arm: a new row must be classified here.
+    fn names_a_bare_frame(row: Row) -> bool {
+        match row {
+            Row::BareFaceSent
+            | Row::BareFaceLastSent
+            | Row::BareFaceShownHere
+            | Row::NotCoveringSent
+            | Row::NotCoveringLastSent
+            | Row::NotCoveringShownHere => true,
+            Row::NormalCameraInUse
+            | Row::CameraPermissionOff
+            | Row::CameraAccessAsking
+            | Row::Stopped
+            | Row::Starting
+            | Row::GarimCameraMissing
+            | Row::NotFeeding
+            | Row::OtherFeeder
+            | Row::CameraCannotOpen
+            | Row::ChosenCameraAbsent
+            | Row::NoCamera
+            | Row::CameraFormatUnusable
+            | Row::CoverNotStarted
+            | Row::InferenceUnavailable
+            | Row::Resting
+            | Row::FaceCovered
+            | Row::FaceNotFoundBlurred
+            | Row::FaceNotFoundSolid
+            | Row::FaceNotFoundFrozen
+            | Row::NoPerson
+            | Row::Preparing => false,
+        }
+    }
+
+    /// Over the window rows' sweep, whose loop flag is always false: the
+    /// liveness alone must keep the camera's pace where a row names a bare
+    /// frame.
+    #[test]
+    fn no_bare_frame_row_is_ever_at_the_still_pace() {
+        // Every row `names_a_bare_frame` answers true for: the sweep must reach
+        // each, or a row could keep a still pace unseen.
+        const BARE_ROWS: [Row; 6] = [
+            Row::BareFaceSent,
+            Row::BareFaceShownHere,
+            Row::BareFaceLastSent,
+            Row::NotCoveringSent,
+            Row::NotCoveringShownHere,
+            Row::NotCoveringLastSent,
+        ];
+        let mut seen: Vec<Row> = Vec::new();
+        for input in every_facts() {
+            let row = window_row(&input);
+            if names_a_bare_frame(row) {
+                if !seen.contains(&row) {
+                    seen.push(row);
+                }
+                assert!(camera_pace(&input, false, false), "{input:?}");
+            }
+        }
+        let missed: Vec<Row> = BARE_ROWS
+            .into_iter()
+            .filter(|row| !seen.contains(row))
+            .collect();
+        assert!(missed.is_empty(), "the sweep never reached {missed:?}");
+        assert!(
+            seen.iter().all(|row| BARE_ROWS.contains(row)),
+            "a bare row outside the list: {seen:?}"
+        );
     }
 }

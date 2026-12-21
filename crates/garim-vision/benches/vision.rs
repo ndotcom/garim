@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One criterion group per stage of detection and tracking: pre-processing,
-//! decoding with NMS, the tracker, and a full detect with the real model
-//! (which needs `GARIM_ONNXRUNTIME_TEST_LIBRARY`). Synthetic inputs only.
+//! the segmenter's input conversion, decoding with NMS, the tracker, and a
+//! full detect with the real model (which needs
+//! `GARIM_ONNXRUNTIME_TEST_LIBRARY`). Synthetic inputs only.
 
 #![expect(
     clippy::unwrap_used,
@@ -18,9 +19,12 @@ use garim_core::{
     CaptureTime, CoverPolicy, FaceLandmarks, FrameBuffer, FrameSize, LandmarkPoint, PixelFormat,
     PixelRect,
 };
-use garim_vision::hooks::Stages;
+use garim_vision::hooks::{self, Stages};
 use garim_vision::runtime::onnx_runtime;
-use garim_vision::{Detection, DetectionRule, FaceTracker, YunetDetector};
+use garim_vision::{
+    Detection, DetectionRule, FaceTracker, SEGMENT_INPUT_LEN, SEGMENT_MAX_INPUT_LEN, SegmenterKind,
+    YunetDetector, segmenter_input, segmenter_input_for,
+};
 
 /// A frame of `width` by `height` filled with a gradient, so no block is
 /// uniform.
@@ -46,6 +50,60 @@ fn preprocess(c: &mut Criterion) {
         let mut stages = Stages::new();
         group.bench_function(name, |b| b.iter(|| black_box(stages.preprocess(&frame))));
     }
+    group.finish();
+}
+
+fn segment_input(c: &mut Criterion) {
+    let mut group = c.benchmark_group("segment_input");
+    let buffer = gradient(1280, 720);
+    let frame = buffer.frame(fixed_generation(1), 0, at(0));
+    let mut input = vec![0.0_f32; SEGMENT_INPUT_LEN];
+    // A refusal returns early; measuring it would pass unnoticed.
+    assert!(segmenter_input(&frame, &mut input));
+    group.bench_function("720p", |b| {
+        b.iter(|| {
+            black_box(segmenter_input(
+                black_box(&frame),
+                black_box(&mut input[..]),
+            ))
+        })
+    });
+    // The multiclass kind's input, 256 x 256 in [-1, 1], into a box of the
+    // larger kind's length as the pipeline will hand it.
+    let kind = SegmenterKind::Multiclass;
+    let mut input = vec![0.0_f32; SEGMENT_MAX_INPUT_LEN];
+    assert!(segmenter_input_for(kind, &frame, &mut input));
+    group.bench_function("720p_multiclass", |b| {
+        b.iter(|| {
+            black_box(segmenter_input_for(
+                kind,
+                black_box(&frame),
+                black_box(&mut input[..]),
+            ))
+        })
+    });
+    group.finish();
+}
+
+/// `person_weights/256x256`: the multiclass segmenter's six logits a pixel
+/// reduced to one person weight, over one output of synthetic logits in
+/// the range the model was measured to give (about -2.4 to 4.2).
+fn person_weights(c: &mut Criterion) {
+    let mut group = c.benchmark_group("person_weights");
+    let kind = SegmenterKind::Multiclass;
+    let logits: Vec<f32> = (0..6 * kind.len())
+        .map(|k| (k % 67) as f32 / 10.0 - 2.4)
+        .collect();
+    let mut person = vec![0.0_f32; kind.len()];
+    assert!(hooks::person_weights(&logits, &mut person));
+    group.bench_function("256x256", |b| {
+        b.iter(|| {
+            black_box(hooks::person_weights(
+                black_box(&logits),
+                black_box(&mut person),
+            ))
+        })
+    });
     group.finish();
 }
 
@@ -141,5 +199,13 @@ fn detect_720p(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, preprocess, decode_nms, track_update, detect_720p);
+criterion_group!(
+    benches,
+    preprocess,
+    segment_input,
+    person_weights,
+    decode_nms,
+    track_update,
+    detect_720p
+);
 criterion_main!(benches);

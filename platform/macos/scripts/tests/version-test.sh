@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Tests for the bundles' one version source: Config/Version.cmake (what the
+# Tests for the bundles' version sources: Config/Version.cmake (what the
 # build reads) and scripts/workspace-version.sh (what check-bundle.sh reads)
-# both take `version` from the [workspace.package] table of a Cargo.toml.
-# Every manifest case runs through both, and a case fails when the two
-# disagree, so that the build and its check cannot drift apart.
+# both take `version` from the [workspace.package] table of a Cargo.toml;
+# Config/Version.cmake and scripts/extension-version.sh both read the camera
+# extension's own CameraExtension/VERSION file.
+# Every manifest and VERSION case runs through both readers, and a case
+# fails when the two disagree, so that the build and its check cannot drift
+# apart.
 #
 # CMake runs on a throwaway project, `project(VersionTest LANGUAGES NONE)`,
 # with the default generator: no Xcode and no compiler, but CMake's real
@@ -28,25 +31,29 @@ cleanup() {
 trap cleanup EXIT
 
 failures=0
-mkdir "$tmp/project" "$tmp/manifests" "$tmp/build" "$tmp/stubs"
+extension_reader=$macos/scripts/extension-version.sh
+mkdir "$tmp/project" "$tmp/manifests" "$tmp/versions" "$tmp/build" "$tmp/stubs"
 cat >"$tmp/project/CMakeLists.txt" <<EOF
 cmake_minimum_required(VERSION 3.28)
 project(VersionTest LANGUAGES NONE)
 include("$macos/Config/Version.cmake")
-message(STATUS "garim-version marketing=\${GARIM_MARKETING_VERSION} build=\${GARIM_BUILD_NUMBER}")
+message(STATUS "garim-version marketing=\${GARIM_MARKETING_VERSION} build=\${GARIM_BUILD_NUMBER} extension=\${GARIM_EXTENSION_MARKETING_VERSION} extension-build=\${GARIM_EXTENSION_BUILD_NUMBER}")
 EOF
 
-# configure <build dir> <manifest> [-D...]: $status, $out, and $marketing
-# and $build from the project's message (empty when it was not printed).
+# configure <build dir> <manifest> [-D...]: $status, $out, and $marketing,
+# $build, $extension and $extension_build from the project's message (empty
+# when it was not printed).
 configure() {
     local line
-    status=0 marketing="" build=""
+    status=0 marketing="" build="" extension="" extension_build=""
     out=$(cmake -S "$tmp/project" -B "$1" -DGARIM_WORKSPACE_MANIFEST="$2" "${@:3}" 2>&1) || status=$?
     while IFS= read -r line; do
         line=${line%$'\r'}
-        if [[ $line =~ garim-version\ marketing=([^ ]*)\ build=(.*)$ ]]; then
+        if [[ $line =~ garim-version\ marketing=([^ ]*)\ build=([^ ]*)\ extension=([^ ]*)\ extension-build=(.*)$ ]]; then
             marketing=${BASH_REMATCH[1]}
             build=${BASH_REMATCH[2]}
+            extension=${BASH_REMATCH[3]}
+            extension_build=${BASH_REMATCH[4]}
         fi
     done <<<"$out"
 }
@@ -229,6 +236,189 @@ ok=0
 [[ $first == 0 && $second != 0 && $status == 0 && $build == 5 ]] && ok=1
 report off_after_release_in_the_same_directory_does_not_inherit $ok \
     "release $first, off without a number $second, off with 5: $status, build '$build'"
+
+# ---- cases: the extension's VERSION file, both readers --------------------
+
+digest=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+expires=2044-08-09
+
+# version_file <name> <printf format> [arguments...]: $tmp/versions/<name>.
+version_file() {
+    local name=$1
+    shift
+    # shellcheck disable=SC2059 # the format is the fixture's text
+    printf "$@" >"$tmp/versions/$name"
+    path=$tmp/versions/$name
+}
+
+# extension_both <case> <VERSION file> <want | !refused>: CMake (through
+# the GARIM_EXTENSION_VERSION_FILE seam) and extension-version.sh must each
+# give <want>.
+extension_both() {
+    local shell_status=0 value
+    configure "$tmp/build/extension-$1" "$release_manifest" -DGARIM_BUILD_NUMBER=1 \
+        -DGARIM_EXTENSION_VERSION_FILE="$2"
+    if ((status == 0)); then by_cmake=$extension; else by_cmake='!refused'; fi
+    value=$("$extension_reader" "$2" 2>/dev/null) || shell_status=$?
+    value=${value%$'\r'}
+    if ((shell_status == 0)); then by_shell=$value; else by_shell='!refused'; fi
+    if ((shell_status != 0 && shell_status != 1)); then by_shell="exit $shell_status"; fi
+    ok=0
+    [[ $by_cmake == "$3" && $by_shell == "$3" ]] && ok=1
+    report "$1" $ok "wanted $3; cmake: $by_cmake; extension-version.sh: $by_shell"
+}
+
+manifest release_manifest '[workspace.package]\nversion = "1.2.3"\n'
+release_manifest=$path
+
+version_file good 'version = 1.0.0\ninputs = %s\nprofile-expires = %s\n' "$digest" "$expires"
+good=$path
+extension_both extension_version_reads_the_version "$good" 1.0.0
+version_file crlf 'version = 2.10.0\r\ninputs = %s\r\nprofile-expires = %s\r\n' "$digest" "$expires"
+extension_both extension_version_crlf_lines_read_the_same "$path" 2.10.0
+version_file no_last_newline 'version = 1.0.0\ninputs = %s\nprofile-expires = %s' "$digest" "$expires"
+extension_both extension_version_a_last_line_without_newline_reads_the_same "$path" 1.0.0
+
+extension_both extension_version_a_missing_file_is_refused "$tmp/versions/absent" '!refused'
+version_file only_version 'version = 1.0.0\n'
+extension_both extension_version_a_missing_inputs_line_is_refused "$path" '!refused'
+version_file only_inputs 'inputs = %s\n' "$digest"
+extension_both extension_version_a_missing_version_line_is_refused "$path" '!refused'
+# Each refusal below that is not about the number of lines has the three
+# lines, the date good, so that only its own fault refuses it.
+version_file doubled 'version = 1.0.0\nversion = 1.0.0\nprofile-expires = %s\n' "$expires"
+extension_both extension_version_a_doubled_line_is_refused "$path" '!refused'
+version_file swapped 'inputs = %s\nversion = 1.0.0\nprofile-expires = %s\n' "$digest" "$expires"
+extension_both extension_version_lines_in_the_other_order_are_refused "$path" '!refused'
+version_file third 'version = 1.0.0\ninputs = %s\ninputs = %s\n' "$digest" "$digest"
+extension_both a_third_line_that_is_not_the_date_is_refused "$path" '!refused'
+version_file fourth 'version = 1.0.0\ninputs = %s\nprofile-expires = %s\nprofile-expires = %s\n' \
+    "$digest" "$expires" "$expires"
+extension_both a_fourth_line_is_refused "$path" '!refused'
+version_file blank 'version = 1.0.0\ninputs = %s\nprofile-expires = %s\n\n' "$digest" "$expires"
+extension_both extension_version_a_blank_line_is_refused "$path" '!refused'
+version_file comment '# the extension\nversion = 1.0.0\ninputs = %s\nprofile-expires = %s\n' "$digest" "$expires"
+extension_both extension_version_a_comment_is_refused "$path" '!refused'
+version_file semicolon 'version = 1.0;0\ninputs = %s\nprofile-expires = %s\n' "$digest" "$expires"
+extension_both extension_version_a_semicolon_is_refused "$path" '!refused'
+for bad in 1.0 01.0.0 1.0.0-rc.1 1.0.0.0 '1.0.0 '; do
+    version_file "bad_version_${bad// /_}" 'version = %s\ninputs = %s\nprofile-expires = %s\n' "$bad" "$digest" "$expires"
+    extension_both "extension_version_a_bad_version_is_refused ('$bad')" "$path" '!refused'
+done
+for bad in "${digest:1}" "${digest}0" "${digest%f}F"; do
+    version_file "bad_digest_${#bad}_${bad: -1}" 'version = 1.0.0\ninputs = %s\nprofile-expires = %s\n' "$bad" "$expires"
+    extension_both "extension_version_a_bad_digest_is_refused (${#bad} characters, ends '${bad: -1}')" "$path" '!refused'
+done
+
+# The old form, two lines: the build and the strict reader refuse it; the
+# base mode, which only extension-version-test.sh's base check uses, reads it
+# and prints an empty date.
+version_file two_lines 'version = 1.0.0\ninputs = %s\n' "$digest"
+two_lines=$path
+extension_both two_lines_are_refused_by_both_and_read_in_base_mode "$two_lines" '!refused'
+s1=0 s2=0 s3=0
+v1=$("$extension_reader" --base "$two_lines" 2>&1) || s1=$?
+v2=$("$extension_reader" --base --inputs "$two_lines" 2>&1) || s2=$?
+v3=$("$extension_reader" --base --profile-expires "$two_lines" 2>&1) || s3=$?
+ok=0
+[[ $s1 == 0 && $v1 == 1.0.0 && $s2 == 0 && $v2 == "$digest" && $s3 == 0 && -z $v3 ]] && ok=1
+report "two_lines_are_refused_by_both_and_read_in_base_mode (base mode)" $ok \
+    "--base: $s1 '$v1'; --base --inputs: $s2 '$v2'; --base --profile-expires: $s3 '$v3'"
+
+# The date is held to its shape alone: nothing compares months or days, so
+# an impossible date passes and every other shape is refused.
+for date in 2044-08-09 2044-02-30; do
+    version_file "date_${date}" 'version = 1.0.0\ninputs = %s\nprofile-expires = %s\n' "$digest" "$date"
+    extension_both "the_date_is_held_to_its_shape_only ('$date' accepted)" "$path" 1.0.0
+done
+n=0
+for date in 2044-8-09 2044-08-9 20440809 '2044-08-09 ' '' 2044-Aug-09 abcd-ef-gh $'2044-08-0\xd9\xa9'; do
+    n=$((n + 1))
+    version_file "bad_date_$n" 'version = 1.0.0\ninputs = %s\nprofile-expires = %s\n' "$digest" "$date"
+    extension_both "the_date_is_held_to_its_shape_only ('$date' refused)" "$path" '!refused'
+done
+
+version_file base_bad_date 'version = 1.0.0\ninputs = %s\nprofile-expires = 2044-8-09\n' "$digest"
+s1=0 s2=0
+"$extension_reader" --base "$path" >/dev/null 2>&1 || s1=$?
+"$extension_reader" --base --profile-expires "$path" >/dev/null 2>&1 || s2=$?
+ok=0
+[[ $s1 == 1 && $s2 == 1 ]] && ok=1
+report a_malformed_date_is_refused_in_base_mode_too $ok "--base: exit $s1; --base --profile-expires: exit $s2"
+
+status=0
+value=$("$extension_reader" --profile-expires "$good" 2>/dev/null) || status=$?
+ok=0
+[[ $status == 0 && $value == "$expires" ]] && ok=1
+report extension_version_profile_expires_prints_the_date $ok "status $status, '$value'"
+
+status=0
+value=$("$extension_reader" --base "$good" 2>/dev/null) || status=$?
+ok=0
+[[ $status == 0 && $value == 1.0.0 ]] && ok=1
+report extension_version_base_mode_reads_three_lines_as_the_strict_reader_does $ok "status $status, '$value'"
+
+s1=0 s2=0 s3=0
+"$extension_reader" --inputs --profile-expires "$good" >/dev/null 2>&1 || s1=$?
+"$extension_reader" --profile-expires --base "$good" >/dev/null 2>&1 || s2=$?
+"$extension_reader" --base --base "$good" >/dev/null 2>&1 || s3=$?
+ok=0
+[[ $s1 == 64 && $s2 == 64 && $s3 == 64 ]] && ok=1
+report extension_version_options_in_another_combination_are_bad_usage $ok \
+    "--inputs --profile-expires: $s1; --profile-expires --base: $s2; --base twice: $s3"
+
+extension_both the_repository_extension_version_reads_as_x_y_z "$macos/CameraExtension/VERSION" \
+    "$("$extension_reader" "$macos/CameraExtension/VERSION" 2>/dev/null || echo '!refused')"
+ok=0
+[[ $by_cmake =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] && ok=1
+report the_repository_extension_version_is_x_y_z $ok "cmake: $by_cmake"
+
+status=0
+value=$("$extension_reader" --inputs "$good" 2>/dev/null) || status=$?
+ok=0
+[[ $status == 0 && $value == "$digest" ]] && ok=1
+report extension_version_inputs_prints_the_digest $ok "status $status, '$value'"
+
+s1=0 s2=0 s3=0
+"$extension_reader" >/dev/null 2>&1 || s1=$?
+"$extension_reader" "$good" "$good" >/dev/null 2>&1 || s2=$?
+"$extension_reader" --digest "$good" >/dev/null 2>&1 || s3=$?
+ok=0
+[[ $s1 == 64 && $s2 == 64 && $s3 == 64 ]] && ok=1
+report extension_version_bad_usage_is_64 $ok "none: $s1; two: $s2; unknown option: $s3"
+
+status=0
+message=$("$extension_reader" "$tmp/versions/third" 2>&1 >/dev/null) || status=$?
+ok=0
+[[ $status == 1 && $message == *"$tmp/versions/third"* && $message != *$'\n'* ]] && ok=1
+report extension_version_a_refusal_is_one_sentence_naming_the_file $ok "status $status: $message"
+
+# ---- cases: the four version strings --------------------------------------
+
+version_file table 'version = 2.5.0\ninputs = %s\nprofile-expires = %s\n' "$digest" "$expires"
+table=$path
+configure "$tmp/build/table-release" "$release_manifest" -DGARIM_RELEASE=ON -DGARIM_EXTENSION_VERSION_FILE="$table"
+ok=0
+[[ $status == 0 && $marketing/$build/$extension/$extension_build == 1.2.3/1.2.3/2.5.0/2.5.0 ]] && ok=1
+report release_gives_the_extension_its_own_version_twice $ok "status $status, $marketing/$build/$extension/$extension_build"
+
+configure "$tmp/build/table-development" "$release_manifest" -DGARIM_RELEASE=OFF -DGARIM_BUILD_NUMBER=42 \
+    -DGARIM_EXTENSION_VERSION_FILE="$table"
+ok=0
+[[ $status == 0 && $marketing/$build/$extension/$extension_build == 1.2.3/42/2.5.0/42 ]] && ok=1
+report development_gives_the_extension_the_build_number $ok "status $status, $marketing/$build/$extension/$extension_build"
+
+configure "$tmp/build/table-equal" "$release_manifest" -DGARIM_RELEASE=OFF -DGARIM_BUILD_NUMBER=1.2.3 \
+    -DGARIM_EXTENSION_VERSION_FILE="$table"
+ok=0
+[[ $status != 0 && $out == *'would read as a release'* ]] && ok=1
+report development_refuses_the_workspace_version_as_build_number $ok "status $status"
+
+configure "$tmp/build/table-equal-extension" "$release_manifest" -DGARIM_RELEASE=OFF -DGARIM_BUILD_NUMBER=2.5.0 \
+    -DGARIM_EXTENSION_VERSION_FILE="$table"
+ok=0
+[[ $status != 0 && $out == *"would equal a release's"* ]] && ok=1
+report development_refuses_the_extension_version_as_build_number $ok "status $status"
 
 # ---- cases: build.sh ------------------------------------------------------
 

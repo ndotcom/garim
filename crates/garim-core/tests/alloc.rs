@@ -11,8 +11,13 @@
 //! forgotten, a track that inherits confirmation, the inherited table read
 //! for a prediction and an unreported id dropped from it, and
 //! `capture_silence` and `reset` each of a begun and of a never-begun plan.
+//! A face that does not count (ADR-0004's second amendment of 2026-12-20),
+//! detected and missed, the exemption closed, and a track inheriting from
+//! a held record allocate nothing either, through `update` and through
+//! the health-mask style.
 //! `compose` allocates nothing for a `Covered` plan it applies or a
-//! `Neutral` plan it refuses.
+//! `Neutral` plan it refuses, nor `compose_with_matte` handing a cover a
+//! matte that was made before counting.
 //!
 //! The health-mask style's two phases (`observe`, then `Observed::plan`)
 //! allocate nothing either, over a script through each of their branches:
@@ -20,7 +25,10 @@
 //! its minimum, a live plan after the bound with a face blurred into its
 //! dwell, a candidate rotated, a frame phase one finds neutral, a landmark
 //! error, a dropped token, a plan left with no region, a face-lost frame,
-//! and `update` clearing the hold.
+//! and `update` clearing the hold. Every observed frame feeds the scene
+//! light one usable and one non-finite sample (`Observed::feed_light`), so
+//! its first contribution, its mean, a frame whose time went back and a new
+//! generation's clearing are counted too.
 //!
 //! A small counting allocator local to this test binary (the test-only
 //! exception in `rust.md`) counts the allocations and reallocations made on
@@ -40,10 +48,11 @@ use std::time::Duration;
 
 use garim_core::test_support::{FakeCover, fixed_generation};
 use garim_core::{
-    CaptureTime, CoverMargin, CoverPlan, CoverPolicy, FaceLandmarks, FaceLostSetting, FacePose,
-    FaceTrack, Fallback, FrameBuffer, FrameSize, FrameStamp, LandmarkPoint, LandmarkTarget,
-    MaskReadiness, Observation, OutputLoan, PersonSignal, PixelFormat, PixelRect, PolicyConfig,
-    PolicyInput, PolicyOutput, Recovery, Stage, StageError, TrackId, WholeFrameFill, compose,
+    CaptureTime, Cover, CoverInput, CoverMargin, CoverPlan, CoverPolicy, Covering, FaceLandmarks,
+    FaceLostSetting, FacePose, FaceTrack, Fallback, FrameBuffer, FrameMut, FrameSize, FrameStamp,
+    LandmarkPoint, LandmarkTarget, LightSample, MaskReadiness, Matte, Observation, OutputLoan,
+    PersonSignal, PixelFormat, PixelRect, PolicyConfig, PolicyInput, PolicyOutput, Recovery, Stage,
+    StageError, TrackId, compose, compose_with_matte,
 };
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -207,7 +216,7 @@ fn the_counter_sees_an_allocation() {
 fn policy_update_silence_and_reset_allocate_nothing_after_construction() {
     use FaceLostSetting::{ShowAsIs, StrongBlur, WholeFrameCover};
     use PolicyOutput::{Covered, FaceNotFound, Holding, Neutral, NoPerson};
-    const SOLID: FaceLostSetting = WholeFrameCover(WholeFrameFill::Solid);
+    const SOLID: FaceLostSetting = WholeFrameCover;
 
     let buffer = frame_720p();
     let stamp = |generation: u64, millis: u64| {
@@ -337,6 +346,7 @@ fn policy_update_silence_and_reset_allocate_nothing_after_construction() {
                 person: step.person,
                 face_lost: step.face_lost,
                 margin: CoverMargin::Generous,
+                covering: Covering::On,
             };
             let output = policy.update(&input, &config, &mut plan);
             *result = (output, plan.regions().len());
@@ -373,6 +383,7 @@ fn compose_with_fake_cover_allocates_nothing() {
         person: PersonSignal::Unknown,
         face_lost: FaceLostSetting::StrongBlur,
         margin: CoverMargin::Generous,
+        covering: Covering::On,
     };
     let mut covered = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
     assert_eq!(
@@ -411,6 +422,57 @@ fn compose_with_fake_cover_allocates_nothing() {
     assert_eq!(counted, (0, 0), "(allocations, reallocations)");
 }
 
+/// Asks for the matte, as a background cover will, and writes the marker.
+struct ReadsMatte {
+    saw: Option<bool>,
+    marker: FakeCover,
+}
+
+impl Cover for ReadsMatte {
+    fn cover(&mut self, input: &CoverInput<'_>, out: FrameMut<'_>) -> Result<(), StageError> {
+        self.saw = Some(input.matte().is_some());
+        self.marker.cover(input, out)
+    }
+}
+
+#[test]
+fn compose_with_a_matte_allocates_nothing() {
+    let input = frame_720p();
+    let mut output = frame_720p();
+    let frame = input.frame(fixed_generation(1), 0, at(0));
+    let config = PolicyConfig::default();
+    let tracks = [detected(1, 600, 300)];
+    let face = PolicyInput {
+        stamp: frame.stamp(),
+        inference: Ok(&tracks),
+        person: PersonSignal::Unknown,
+        face_lost: FaceLostSetting::StrongBlur,
+        margin: CoverMargin::Generous,
+        covering: Covering::On,
+    };
+    let mut plan = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
+    let covered = CoverPolicy::new().update(&face, &config, &mut plan);
+    assert_eq!(covered, PolicyOutput::Covered);
+    let mut matte = Matte::new(256, 144).unwrap();
+    matte.alpha_mut().fill(255);
+    matte.commit(frame.stamp());
+    let mut cover = ReadsMatte {
+        saw: None,
+        marker: FakeCover::marker(),
+    };
+    let mut composed = (PolicyOutput::Neutral, None);
+
+    let counted = allocations_in(|| {
+        let loan = OutputLoan::new(output.frame_mut());
+        let out = compose_with_matte(frame, &plan, Some(&matte), &config, &mut cover, loan);
+        composed = (out.policy(), out.fallback());
+    });
+
+    assert_eq!(composed, (PolicyOutput::Covered, None));
+    assert_eq!(cover.saw, Some(true), "the matte reached the cover");
+    assert_eq!(counted, (0, 0), "(allocations, reallocations)");
+}
+
 /// How the landmark side answers one frame of the mask-hold script.
 #[derive(Clone, Copy)]
 enum Answer {
@@ -432,7 +494,8 @@ fn plan_masked(
     poses: [Option<FacePose>; 2],
 ) -> (PolicyOutput, bool) {
     let config = PolicyConfig::default();
-    let token = policy.observe(input, &config, plan);
+    let mut token = policy.observe(input, &config, plan);
+    token.feed_light(LIGHT);
     let entry = |listed: Option<TrackId>, ready: [u32; 2]| {
         listed.map(|track| {
             let fits = ready.contains(&track.0);
@@ -463,6 +526,18 @@ fn plan_masked(
     };
     (output, plan.stand().is_some())
 }
+
+/// The scene-light samples every observed frame of the script feeds.
+const LIGHT: [Option<LightSample>; 2] = [
+    Some(LightSample {
+        slope: 0.3,
+        yaw_degrees: 10.0,
+    }),
+    Some(LightSample {
+        slope: f32::NAN,
+        yaw_degrees: 0.0,
+    }),
+];
 
 /// One frame of the mask-hold script: generation, time, tracks, the
 /// landmark answer, and the expected output and stand request.
@@ -540,6 +615,7 @@ fn assert_the_mask_script_allocates_nothing(poses: [Option<FacePose>; 2]) {
             person: PersonSignal::Unknown,
             face_lost: FaceLostSetting::StrongBlur,
             margin: CoverMargin::Generous,
+            covering: Covering::On,
         })
         .collect();
     let after = PolicyInput {
@@ -561,5 +637,97 @@ fn assert_the_mask_script_allocates_nothing(poses: [Option<FacePose>; 2]) {
     let expected: Vec<_> = script.iter().map(|step| step.4).collect();
     assert_eq!(results.as_slice(), expected.as_slice());
     assert_eq!((updated, plan.stand()), (Holding, None));
+    assert_eq!(counted, (0, 0), "(allocations, reallocations)");
+}
+
+/// One frame of the counting script: time, tracks, and the expected
+/// output and number of regions.
+type CountingStep = (u64, Vec<FaceTrack>, (PolicyOutput, usize));
+
+/// The script of a face that does not count (ADR-0004's second amendment
+/// of 2026-12-20): face 1 confirmed closes the exemption; unconfirmed track
+/// 5 detected, missed, detected, missed: no region; face 1 missed: held,
+/// 5 still no region; the tracker confirms 5: covered; face 1 missed again
+/// and a new unconfirmed track 6 inside its held region: 6 inherits.
+fn counting_script() -> [CountingStep; 8] {
+    use PolicyOutput::{Covered, Holding};
+    let one = || detected(1, 30, 30);
+    let five = || detected(5, 600, 300).with_confirmed(false);
+    let missed = |lost| predicted_unconfirmed(5, 600, 300, lost);
+    let six = detected(6, 52, 30).with_confirmed(false);
+    [
+        (0, vec![one()], (Covered, 1)),
+        (33, vec![one(), five()], (Covered, 1)),
+        (66, vec![one(), missed(33)], (Covered, 1)),
+        (99, vec![one(), five()], (Covered, 1)),
+        (132, vec![one(), missed(33)], (Covered, 1)),
+        (165, vec![missed(66)], (Holding, 1)),
+        (198, vec![one(), detected(5, 600, 300)], (Covered, 2)),
+        (231, vec![detected(5, 600, 300), six], (Holding, 3)),
+    ]
+}
+
+/// The counting script's inputs, stamped from `buffer`.
+fn counting_inputs<'a>(buffer: &FrameBuffer, script: &'a [CountingStep]) -> Vec<PolicyInput<'a>> {
+    let stamp = |millis: u64| {
+        let generation = fixed_generation(9);
+        buffer.frame(generation, millis, at(millis)).stamp()
+    };
+    script
+        .iter()
+        .map(|(millis, tracks, _)| PolicyInput {
+            stamp: stamp(*millis),
+            inference: Ok(tracks.as_slice()),
+            person: PersonSignal::Unknown,
+            face_lost: FaceLostSetting::StrongBlur,
+            margin: CoverMargin::Generous,
+            covering: Covering::On,
+        })
+        .collect()
+}
+
+#[test]
+fn a_face_that_does_not_count_allocates_nothing() {
+    let buffer = frame_720p();
+    let script = counting_script();
+    let inputs = counting_inputs(&buffer, &script);
+    let config = PolicyConfig::default();
+    let mut policy = CoverPolicy::new();
+    let mut plan = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
+    let mut results = [(PolicyOutput::Neutral, 0); 8];
+
+    let counted = allocations_in(|| {
+        for (input, result) in inputs.iter().zip(results.iter_mut()) {
+            let output = policy.update(input, &config, &mut plan);
+            *result = (output, plan.regions().len());
+        }
+    });
+
+    let expected: Vec<_> = script.iter().map(|(_, _, expected)| *expected).collect();
+    assert_eq!(results.as_slice(), expected.as_slice());
+    assert_eq!(counted, (0, 0), "(allocations, reallocations)");
+}
+
+/// As `a_face_that_does_not_count_allocates_nothing`, through the
+/// health-mask style's two phases, face 1 masked.
+#[test]
+fn a_face_that_does_not_count_under_the_mask_hold_allocates_nothing() {
+    let buffer = frame_720p();
+    let script = counting_script();
+    let inputs = counting_inputs(&buffer, &script);
+    let mut policy = CoverPolicy::new();
+    let mut plan = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
+    let mut results = [(PolicyOutput::Neutral, 0); 8];
+
+    let counted = allocations_in(|| {
+        for (input, result) in inputs.iter().zip(results.iter_mut()) {
+            let ready = Answer::Ready([1, 0]);
+            let (output, _) = plan_masked(&mut policy, &mut plan, input, ready, [None; 2]);
+            *result = (output, plan.regions().len());
+        }
+    });
+
+    let expected: Vec<_> = script.iter().map(|(_, _, expected)| *expected).collect();
+    assert_eq!(results.as_slice(), expected.as_slice());
     assert_eq!(counted, (0, 0), "(allocations, reallocations)");
 }

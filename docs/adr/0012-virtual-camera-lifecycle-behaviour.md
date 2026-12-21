@@ -74,6 +74,12 @@ and both macOS shapes; the spike only picks between them.
      no host runs; the race that leaves (an open delivered to a host
      that is just starting or exiting) is for B1's spike to close
      (added 2026-12-04, with the reopen handler).
+     [2026-12-09: with the orderly quit (#608, f9406d5) the window
+     for an open delivered to a host that is exiting is as long as the
+     stop (0.1 to 0.3 s measured on the development Mac, at most 3 s): a
+     reopen that reaches the quitting process is ignored; a known limit
+     of 0.1.0. (Entered by the coordinator on 2026-12-09; wording to be
+     reviewed by the maintainer.)]
    - Any local process can post that notification or start the host:
      accepted, since such a start opens no camera and ends after 30 s.
      A local process that asks LaunchServices to open Garim while it
@@ -674,6 +680,42 @@ delivery, plus a query of the session's state at start, which is
 Garim's own addition; the hands-on row for the notices is open). This
 ADR's "on sleep the host stops capture" is still not built either.
 
+[2026-12-21 (#874, b275c5dd): on Windows "not shown" also gates the
+loop's settings. While Garim's window does not count as shown by the
+keeper's rules above (minimised; the session locked; no preview drawn:
+a screen other than the main one or the picker, a set-up step, or while
+Garim is being launched; no drawn pass within the lease, or within the
+stall bound while the interface thread makes no pass), a loop that runs
+(a program reading Garim Camera keeps it) is given the strong blur in
+place of "show as is" and covering on in place of covering off (비활성);
+the user's settings return with the first drawn pass that counts. Where
+such a switch is on, a drawn pass the toolkit reports as not visible
+does not count as shown. A window covered by other windows, on another
+virtual desktop or on a display that is off counts as shown, as above.
+A running loop is given the replaced settings in the call that reports
+the window not shown or the session locked; a loop that is still being
+started, when its start returns (until then it sends under the settings
+it was started with); a lapse of the lease or of the stall bound is
+seen at the keeper's next turn, which can be up to about 20 seconds
+later while Garim is listing cameras. Pairs planned before are not sent
+after, except one that had passed the output's last check (one frame);
+a loop that is being stopped may complete one send; while pairs are
+skipped the reader keeps the last frame it was sent, which may be a
+bare one, until the next frame or the neutral frame at the output limit
+(ADR-0004's bracket of 2026-12-21). A lock the watch cannot read, or a
+watch that could not be made or has ended, is not seen (the lock
+amendment above), and a pass drawn behind such an unseen lock opens the
+gate. Measured in the Windows guest (emulated x64 release host, nothing
+painted, no camera): a minimise to "not shown" 40 to 746 ms, no drawn
+pass while minimised, shown again 21 to 276 ms after a restore; a lock
+to "locked" 745 ms (one repetition), no drawn pass in 89 s locked. Not
+measured: the unlock, the first seconds after an automatic log-on, a
+painted ARM64 window behind the lock. macOS and Linux: unchanged; a
+loop holds the user's settings. Approved by the maintainer on
+2026-12-21: "3. 한계승인, 둘 다 추천대로" (the limits; covering off under
+the same gate) and "2. 오케이" (limits G, J and K). (Entered by the
+coordinator; wording to be reviewed by the maintainer.)]
+
 ## Amendment, 2026-12-04 (maintainer): rule 3 waits for a reader that may be reconnecting
 
 Decided by the maintainer on 2026-12-04 ("전부 추천 혹은 알아서", answering the question put with its options; option D). Built by pull request #365.
@@ -777,6 +819,9 @@ The wording is to be reviewed by the maintainer.
 - **No device call before the answer.** [Changed 2026-12-09: see the
   amendment 'The gate waits for the extension'] Until the read and the request
   have answered (bounded at 5 s for the read and 5 s for the request's first answer;
+  a request with no answer at its cap is no longer waited for by the
+  launch step or the guide, but its delegate is kept, and it counts as
+  outstanding, until its last answer (2026-12-17);
   a request that has answered "needs the user's approval" stays alive
   until its last answer, however long the user takes;
   the answers measured on macOS 26.6.2 came within 0.14 s), the loop's
@@ -795,7 +840,11 @@ The wording is to be reviewed by the maintainer.
 - **Replacing an installed copy.** The replacement callback answers
   "replace" when the version strings differ and "cancel" when they are
   equal, so two builds of one version do not replace each other; a fix
-  needs a new version.
+  needs a new version. [Changed 2026-12-16: see the amendment
+  'equal versions keep the installed copy'. With System Extension
+  developer mode off the system does not ask when they are equal, so
+  "cancel" is answered only with that mode on; and the version meant
+  is the extension's own.]
 - **Record.** The measurement's record is the macOS lane's hands-on note
   of 2026-12-08.
 
@@ -835,7 +884,13 @@ The wording is to be reviewed by the maintainer.
   stands only while the failures do). An exit by the clock wakes nobody:
   the keeper sees it at its next `readers()`, every 100 ms.
 - **What the driver publishes.** One snapshot, read by one atomic load:
-  the state, "listed", "in place" and `may_open`. A new state, `Finding`:
+  the state, "listed", "in place", `may_open`, `replacing`,
+  `listed_stays` (added on 2026-12-17; its meaning is the item after
+  this one), `requests_at_rest` (added the same day; the item after
+  that, which also says where its reading takes a second load), and
+  `refresh_served` and `last_read` (added on 2026-12-18; the item after
+  that one; with them a reading takes three loads). A new
+  state, `Finding`:
   the extension came into place in this process after its launch step
   ended and before the process looked at the devices; it leaves for
   `Approved` when the camera is listed, for `ApprovedNotVisible` when the
@@ -844,6 +899,157 @@ The wording is to be reviewed by the maintainer.
   (off and on under an open gate ends in `ApprovedNotVisible`). New kind
   `SetupFailure::StateUnreadable`: the system did not answer about the
   extension's state three times running; a read that answers ends it.
+- **`listed_stays` (added 2026-12-17).** Garim Camera is listed to this
+  process, and the copy the system runs is the one this bundle carries, with
+  nothing of this run still able to replace it. True when the launch step has
+  ended and every activation request of this run has had its last answer (one
+  given up at its cap included); the last read that answered was submitted
+  after that and shows a switched-on copy, not being uninstalled, with both of
+  the bundled extension's version strings (read once at start from the
+  extension's `Info.plist` inside the bundle), no switched-on copy of other or
+  unknown versions, even one being uninstalled, and no copy of other or
+  unknown versions awaiting approval; since the first of the reads in a row
+  that showed this, the reader watch listed the camera at two looks in a row
+  (looks run one at a time, so the second began after that read had answered);
+  no look of this process listed the camera while the last read showed a
+  switched-on copy of other or unknown versions; no request of this run
+  answered "after a restart of the Mac"; and the bundled versions could be
+  read. A failed read, or a read that shows the same again, leaves it as it
+  was (so it can stay true after the system reports a change of the extension
+  if every read after that fails: a caller that needs "true and the state
+  readable" looks at both); a caught panic in the driver makes it false for
+  the rest of the process. A copy of other versions awaiting approval keeps it
+  false because its approval would replace the listed device without any
+  request of this run; a Mac with such a waiting copy therefore holds to the
+  app's bound at every unattended start until that copy is approved or removed
+  (whether such copies exist on real Macs is not measured). Stated limits: a
+  read that lags and still shows the old version when the new device is listed
+  makes that run hold to the bound; what the system does to a capped request
+  when the button submits a new one is not measured (the fact is false while
+  either is outstanding); the condition about a look that listed the camera
+  beside a switched-on copy of other versions sees only a read that has
+  answered: a look that lists the old device while no read has answered (the
+  launch read pending or failed) is not recorded; the fact still does not turn
+  true in such a run by the measured order (a process that saw the old device
+  never lists the replaced one, ADR-0029 R4, four of four), but that condition
+  is not what prevents it there. Always false where there is no camera
+  extension. Also always false in a Garim that does not run from an installed
+  bundle: the bundled versions are taken only from the bundle the
+  installed-bundle check accepted, so a development run outside
+  `/Applications` that reaches `Approved` through an installed extension has
+  it false. An update start happens only from an installed bundle, so R5's
+  hold does not meet this. Precedents, read at the commits named: Windscribe
+  Desktop (`aef38065`, `systemextensions_mac.mm`: the bundled
+  `CFBundleVersion` read from its own bundle and compared with the enabled
+  entry's; no trust in an answer taken while an activation is in flight; a
+  re-query after every terminal callback); DuckDuckGo (`26a6860f`,
+  `SystemExtensionManager.swift`: "already active" only for an enabled copy,
+  not awaiting and not uninstalling, of equal versions; a failed properties
+  request is unknown); sing-box for Apple (`142bbdc7`,
+  `SystemExtension.swift`: both version strings compared). Where Garim
+  differs: DuckDuckGo treats a waiting entry beside an enabled one as stale
+  because it decides whether to submit an activation; Garim asks whether the
+  listed device can be replaced without a request of this run, and the user's
+  approval of a waiting copy does exactly that. Windscribe puts no time-out on
+  an activation; Garim keeps its cap for the launch step and the guide, but
+  the cap no longer ends the request. The two looks rest on an ordering
+  argument from the code; no precedent was searched for them.
+- **`requests_at_rest` (added 2026-12-17, for the install of ADR-0029,
+  which must not seal while a request of this run may still act).** No
+  activation request of this run is outstanding, and the driver will
+  submit none by itself. On macOS, true exactly when all of these hold:
+  the launch step has ended (by its own end, not by its limit passing);
+  no activation request of this run is alive (one the system answered
+  "needs approval" stays alive until it ends, which may be never); none
+  that was given up at its 5 s cap is still without its last answer
+  (which may never come); every call of `DriverSetupHandle::request` so
+  far has been stepped by the driver (so it is `false` from the moment
+  such a call returns until the driver has dealt with it, whether or
+  not a request is submitted); and the driver has not been broken by a
+  panic (then `false` for the rest of the process). It holds for the
+  moment it is read: while it is `true`, an activation is submitted
+  only if `request` is called, so a caller that acts on it must not
+  call `request` in between. It speaks of this process's requests only:
+  what the system still holds from an earlier run of Garim (an entry
+  awaiting approval, seen only in a read of the extension's state) is
+  not in it. A change wakes as any other does, except that its turning
+  `false` by a call of `request` wakes nobody before that call is
+  stepped. `true` where there is no camera extension, and, in a Garim
+  that does not run from an installed bundle, once the launch step has
+  ended. Reading it takes two loads, not one: the count of calls of
+  `request` not yet stepped, then the published word; the snapshot's
+  other fields are still one value read at once. Publishing it means
+  more wakes: a step that changes only this bit now wakes (the
+  button's request being submitted, a request's last answer, a late
+  last answer of a capped request, the launch's end when the state
+  stays the same). The decision for the strict fact (a request given
+  up at its cap with no last answer leaves the run not at rest) is the
+  coordinator's, on the macOS lane's plan: no source says what the
+  system does with a request that got no callback before its cap
+  (Apple's "remain pending until user approves, or until the
+  application exits" speaks of the approval callback only); LuLu gates
+  on a prior request's last callback without a bound, DuckDuckGo gives
+  up after 120 s and submits again. Its stated cost: such a run, one
+  whose request awaits the user's approval, and (by the consumer's own
+  composition with `replacing`) one whose replaced copy's device is
+  never listed, end every press of 지금 설치 at "ready" until Garim is
+  started again. Not measured: what an exit does to a pending request
+  (the sources disagree), and how often a real Mac meets these cases:
+  rows of the update rehearsal (`docs/release.md`).
+- **A read the caller caused, and how it ended (added 2026-12-18, for the
+  install of ADR-0029, which reads the extension again before it seals).**
+  `DriverSetupHandle::refresh` returns a `RefreshTicket` (it returned
+  nothing): it asks for a read of the extension's state and returns the
+  call's ticket; if a read is in flight, one more is submitted when it has
+  ended (until now such a call was dropped). A caller that acts on the
+  answer waits, at most `FRESH_READ_WITHIN` from the call and looking at the
+  snapshot at least once, until `refresh_served` is at least its ticket, and
+  then reads `last_read` and the facts from that same snapshot; not served
+  in that time: the driver is held up or broken, and nothing may be
+  concluded. `RefreshTicket` is `Copy` and only compares; it has no
+  `Default` and no public constructor, so a ticket comes only from `refresh`
+  (it is not `#[must_use]`: callers that only want a read soon ignore it).
+  `SetupSnapshot::refresh_served`: every call of `refresh` up to this ticket
+  has been served: a read of the extension's state that was submitted after
+  the call has ended, however it ended, or there is nothing to read here; a
+  snapshot that shows a ticket served carries facts no older than the
+  publication of the read that served it; on macOS it stops rising once the
+  driver is broken by a panic; where there is no camera extension every
+  ticket is served from the start. `SetupSnapshot::last_read` is `LastRead`:
+  `NothingRead` (no read has ended: none was submitted, where there is no
+  camera extension or Garim does not run from an installed bundle, or the
+  first has not ended yet), `Answered` (the snapshot's facts are from that
+  answer or a later one) or `Failed` (failed, not submitted or out of its
+  bound; also when the bundle could not be checked at start; the facts are
+  older than the read). `FRESH_READ_WITHIN` is 11 s on macOS (twice the
+  read's bound of 5 s, for a read in flight and the one after it, and one
+  second of margin as the launch step's limit has) and zero elsewhere.
+  Decided, with what was read: a TICKET, over two published counts (the
+  caller must keep a two-step protocol and two numbers are published for
+  one), a stamp with a freshness window (a clock in a machine that reads
+  none; it answers "recent", not "after my call"), a completion per call
+  (the end apart from the snapshot) and one bit "no call is unserved" (it
+  starves with two callers): the shape of Kubernetes' `generation` and
+  `status.observedGeneration`. A failed read serves its ticket, as
+  DuckDuckGo's request resumes its caller with a failure as with a success
+  (`SystemExtensionManager.swift` l.326-342, l.361-362 at 517a4c66); a
+  caller that ACTS begins nothing on `Failed` (a failure is not evidence;
+  the three-failure rule that keeps the last state is a rule for what is
+  shown). The outcome has three values because two would stop every install
+  where nothing is read. A refresh that meets a read in flight asks one more
+  after it, as client-go's work queue marks an item re-added while it is
+  processed and queues it again (v0.30.0, `util/workqueue/queue.go`
+  l.124-127, l.219-221). The served ticket lives beside the published word,
+  stored after it and loaded before it, so a snapshot that shows a ticket
+  served never carries older facts. After a panic `refresh_served` stops, so
+  the one rule "not served within the bound: begin nothing" covers a broken
+  driver; in sleep both clocks stand still (read at the macOS SDK's
+  `dispatch/time.h`, whose default clock is based on `mach_absolute_time()`,
+  and at std's source, `CLOCK_UPTIME_RAW`; that the binding's "now" is that
+  default clock was inferred, not read; the rule holds whichever way the
+  clocks run). More wakes, intended: a publication that changes only
+  `last_read` or only serves a ticket wakes (a single failed read used to be
+  invisible).
 - **The fold's rules for an approval.** `Finding` has its own bound in
   the driver, twice the settle (30 s; its ordinary longest is the settle
   path, about 25 s: the first look, the settle, and the confirming read
@@ -955,7 +1161,7 @@ reported to the maintainer that day.
 - **What a forged record gains, and does not.**
   - Nothing new against the camera: Windows grants desktop applications the camera as a class ("Camera privacy settings for desktop apps can't be changed at an individual desktop app level", Microsoft's support page on app permissions for a camera); a desktop program of the user can open the real camera itself.
   - It can make Garim hold the camera, running or resting; ADR-0021 accepts this residual already (`0021:243-245`, `:507-514`). The system's camera indicator and privacy page should then name Garim: expected, not yet seen on a real PC (`docs/roadmap.md:1924`).
-  - What it can read is what any reader of Garim Camera gets: `Frames` grants the user read only (`crates/garim-vcam/src/windows/objects.rs:157-160`) and holds the host's finished `OutputFrame` (`0021:137-141`), the cover policy's output; a bare face only under "show as is", which the tray announces (`docs/ui-spec.md:92`). Never the raw camera frame.
+  - What it can read is what any reader of Garim Camera gets: `Frames` grants the user read only (`crates/garim-vcam/src/windows/objects.rs:157-160`) and holds the host's finished `OutputFrame` (`0021:137-141`), the cover policy's output; a bare face only under "show as is", which the tray announces (`docs/ui-spec.md:92`). [Corrected 2026-12-20: a bare face under "show as is" or 비활성, which the tray announces, and by the candidate rule (ADR-0004's amendment of 2026-12-20), which it does not.] Never the raw camera frame.
   - A process of the user can set `Wake` with no record at all (the filter opens it with `EVENT_MODIFY_STATE`, `platform/windows/src/frame_source.h:77`, and sets it at each claim, `frame_source.cpp:325`): that only makes the watch scan early; a scan that finds no counted record asks for nothing.
   - Who can write. The host creates the objects; the filter never creates a named object (it opens them, `frame_source.cpp:32,369,469`; its only creations are two unnamed events of its own thread, `filter.cpp:123-124`, and `CreateProcessW`, `host_start.cpp:417`). `Readers` and `Wake` are made by the reader watch once at start-up, `Frames` by the transport at each start (`0021:447-458`), each with an explicit descriptor (`sys.rs:205-226`, `:257-268`): owner the user, a protected DACL for the user, SYSTEM and OWNER RIGHTS (no `WRITE_DAC` for anyone), and a medium label with no-write-up, `S:(ML;;NW;;;ME)` (`objects.rs:157-179`; `0021:61-81`). Other users cannot open them; a low-integrity or AppContainer process cannot write `Readers` or set `Wake`: measured in the guest with default descriptors (`0021:78-81`, provisional) and in the descriptor's test (`0021:303`); an AppContainer writer against the product's descriptor is not verified (`0021:268-273`).
 - **Precedents** (read at source; none verifies the sender).
@@ -968,16 +1174,180 @@ reported to the maintainer that day.
 - **Decided** (option (a), the record as a hint):
   1. A readers record is a hint that a reader may be present, not a grant: it may ask the keeper for a loop, and the loop still starts only through the keeper's existing guards (camera access known to be granted, the tray icon present: `crates/garim-app/src/keeper.rs:609-614`), with the neutral frame first ("A reader's demand", above). [Corrected 2026-12-09: on Windows the guard "camera access known to be granted" holds nothing back: the status always answers granted (the trait's default, `crates/garim-capture/src/capture.rs:86-92`); Windows' own per-user switch refuses the open, the start fails and Garim sends nothing (`crates/garim-app/src/source.rs:944-995`); the reader sees the filter's own frame (`platform/windows/src/frame_reader.cpp:65-103`: for a run not yet served: grey while its start-up allowance of 10 s is counted, `platform/windows/src/frame_source.h:85`, then "not running").]
   2. The objects keep the security they have today: created by the host; the filter never creates a named object; owner the user; a protected DACL for the user, SYSTEM and OWNER RIGHTS; a medium label with no-write-up (`objects.rs:157-179`). No code change is needed for this; any change that widens it reopens this decision.
-  3. Garim holding the camera for a reader is always visible: in Garim's tray (row 7, solid mask, "얼굴 가리는 중 / Face covered" while an application reads Garim Camera, `docs/ui-spec.md:63,99`; row 1, the Camera glyph, when a bare face is sent, `:92`) and in the system's camera indicator. [Corrected 2026-12-09: on Windows 11 a new icon sits in the notification area's overflow by default, so it is visible only to a user who opens the overflow or has promoted the icon; the Windows lane measured that the shell answers the same for an overflow icon and a promoted one (build 26300). The maintainer was told and decided: on Windows a loop sends no bare face under "show as is" while the window is not shown. Beside ADR-0012's macOS limit on an icon that was built but cannot be seen.] An application reads Garim Camera while the filter's streaming thread beats its record, which it does only while the graph runs (`platform/windows/src/filter.cpp:650,657`): a graph left paused does not count, and one paused after running stops counting by the rule of sentence 5.
+  3. Garim holding the camera for a reader is always visible: in Garim's tray (row 7, solid mask, "얼굴 가리는 중 / Face covered" while an application reads Garim Camera, `docs/ui-spec.md:63,99`; row 1, the Camera glyph, when a bare face is sent, `:92` [Corrected 2026-12-20: bare faces sent by a setting; the candidate rule's, ADR-0004's amendment of 2026-12-20, are not marked.]) and in the system's camera indicator. [Corrected 2026-12-09: on Windows 11 a new icon sits in the notification area's overflow by default, so it is visible only to a user who opens the overflow or has promoted the icon; the Windows lane measured that the shell answers the same for an overflow icon and a promoted one (build 26300). The maintainer was told and decided: on Windows a loop sends no bare face under "show as is" while the window is not shown. Beside ADR-0012's macOS limit on an icon that was built but cannot be seen.] An application reads Garim Camera while the filter's streaming thread beats its record, which it does only while the graph runs (`platform/windows/src/filter.cpp:650,657`): a graph left paused does not count, and one paused after running stops counting by the rule of sentence 5.
   4. A record alone never changes a setting and never starts a process. (The filter, loaded in a real reader, may start the host; that is "camera starts Garim", a separate item.)
   5. A reader that stops normally clears its own record at once by compare-and-swap (`frame_source.cpp:174,244,252,262`, `:490`). The record of a reader that died or hangs stops counting when its heartbeat stands still: the host frees it after a second, judged at a scan; with the late-scan rule about three seconds at worst (`0021:202-216`, `:500-506`); a suspended or hung reader also stops counting and claims again when it resumes; so does a reader whose graph is paused. A process that keeps beating keeps counting: the residual already accepted (`0021:243-245`, `:507-514`).
   6. Option (b), verifying the reader, is not built. Cost: the record carries a random token and a heartbeat, "never derived from a process id" (`crates/garim-vcam/src/windows/layout.rs:348-353`), and ADR-0010 forbids the transport anything that names a reader, "no process id, no path" (`docs/adr/0010-no-ip-networking-local-ipc-allowed.md:53`); verifying would need an ADR-0010 amendment, a new layout version with new names (`0021:59-60`), and opening each reader's process, which an elevated reader would refuse to a medium host (not verified). Gain: little, since a forger of the same user can load Garim's filter DLL into itself and pass a "module loaded" check (reasoning, not measured), and could open the camera directly anyway.
 
   With these, `platform::reader_demand` may answer yes for Windows; its doc and the "Where" item are updated in the same change.
-- **Not decided here.** Camera starts Garim (`HostPath` written by the installer, `--started-by-camera`; roadmap 10, item 5). A host alive in the tray with no window (roadmap 10, item 3). The measurements with real meeting applications.
+- **Not decided here.** Camera starts Garim (`HostPath` written by the installer, `--started-by-camera`; roadmap 10, item 5). [2026-12-21: no `HostPath`; the filter's start step, ADR-0021. (Entered by the coordinator; wording to be reviewed by the maintainer.)] A host alive in the tray with no window (roadmap 10, item 3). The measurements with real meeting applications.
 - **The invariants.** (1) Cover: not touched; a reader's loop starts with the neutral frame and follows the cover policy; no path to the raw frame is added. (2) No recognition: not touched; the record holds a token and a heartbeat. (3) No network: not touched; the objects are ADR-0010's named forms, unchanged. (4) No persistence: not touched. (5) Licences: not touched; nothing copied, no dependency. None is weakened.
 - **Open facts, not verified.** An AppContainer writer against the product's descriptor (`0021:268-273`). The system's camera indicator and privacy page on a real PC (`docs/roadmap.md:1924`). Readers other than Edge 158 and Chrome 158 (L331-335): Teams, Zoom, Firefox. A reader's start with the screen locked. The guest's window has not opened in any boot since 2026-12-09 10:35, so the reader-demand rows may be CI-only (the two runners) for a while.
 
 Approved by the maintainer on 2026-12-09 ("승인", to the six sentences as put to them). Entered by the coordinator; wording to be reviewed by them. Nothing is built by this amendment: `platform::reader_demand` still answers no on Windows until the change that switches it, which also needs the Windows tray to report its presence: a reader's start passes only while the tray icon is present (`keeper.rs:2085-2089`), and the Windows tray reports "unknown" today (`crates/garim-app/src/platform/windows.rs:285-287`), so with `reader_demand` alone a reader would still start nothing. What holds the rules by test: the keeper's and the source's tests on every system, `garim-vcam`'s Windows watch tests on both runners, and the filter's own (a paused source opens nothing; the count returns to zero after pause and after stop). The end-to-end rows (a streaming probe and a minimised real host: its capture opens, and closes within the bounds after the probe stops (a scan, then the keeper's two seconds for a known zero, `crates/garim-app/src/platform/mod.rs:117-131`); a forged record: the host starts and the tray says so) need a machine whose window opens and that has a camera; no CI runner has either, so they are run by hand and recorded, not claimed. A stated limit: on Windows the host does not read the per-user switch that lets desktop applications use the camera before a reader's start; with it off the start ends as a capture error, that is the neutral frame. [Corrected 2026-12-09: Garim sends no frame then; the reader sees the filter's own frame (see the note to sentence 1).]
 
 Also switched on for Windows by reader demand, existing keeper logic (2026-12-09). A loop that died by itself while the window was hidden is not started again by a reader nor by the window's return; it waits for Retry or another hide-and-show (`crates/garim-app/src/keeper.rs:2152-2156`, `:1602-1609`). A record that keeps beating holds the tray's Quit as well as the camera (`quit_allowed`, `crates/garim-app/src/view_model/tray.rs:194`): the keeper lets go of a reader's loop only when the feed is stalled (`keeper.rs:2580-2583`), and the feed counts for a session that is the owner or not (`keeper.rs:1352`); on Windows the session reads as owner from the host's first frame on, whoever reads (`crates/garim-vcam/src/windows/camera.rs:425-428`), so with a count known above zero the loop is kept for as long as the record beats. A loop that only a reader wants stops once the count has read unknown for 6 s while the window is hidden (so today already; `keeper.rs:232-236`; `crates/garim-app/src/platform/mod.rs:149-153`); new with reader demand: a reader starts one again on a count known above zero (`keeper.rs:1259-1263`), with the window not shown at most once in 10 s (`READER_START_SPACING`, `keeper.rs:302`). (Entered by the coordinator on 2026-12-09 on the maintainer's word of 2026-12-09; wording to be reviewed by them.)
+
+## Amendment, 2026-12-10: a Garim that is blind to Garim Camera after the extension came into place restarts itself once
+
+### What was found
+At the second rehearsal (tag v0.0.2) the maintainer's Mac, updated from 0.0.1 by copying 0.0.2 over it and starting it from Finder, showed the checking line for 15 to 25 s and then "reopen Garim". No log exists from that Mac. The development Mac's rehearsal rows had passed the same update: every one of them had started the host as a child of a shell.
+
+### The fact (measured on the development Mac, M1, macOS 26, on 2026-12-10; the rows are in the macOS lane's note and the logs under `keep/rehearsal-0.0.2/macos-lane/`)
+- In a Garim started by Launch Services (`open`, as Finder starts an app) that replaces the installed extension, a first look at the device list (Core Media I/O, `kCMIOHardwarePropertyDevices`) made before the new device exists is answered "not listed", and the process is never told of the device afterwards: six of six natural starts (first looks 0.03 to 0.13 s after "the activation request ended: completed"; `ApprovedNotVisible` 15.5 to 15.9 s after it), with System Settings in front, with Finder in front, and started in the background.
+- A host started as a child of a shell is told about a second later: ten of ten (four on the builds of the Launch Services rows, three of those with a bare environment, no terminal streams, the working directory `/` and System Settings in front; six on the morning's measuring build).
+- A first look made after the device exists lists it, in both.
+- In a Launch Services host a notice of the held device's end arrived (one look off the watch's 5 s grid, one row); which of the two listeners on a held device fired is not shown, so the row does not show that device-list notices reach such a process; it then never lists the replacement. A process that held the old device never lists its replacement (two host rows, to 45 s and 147 s; fresh probes).
+- Ruled out as the difference between the two starts: the time of the first look, the streams, the working directory, which application is in front, foreground or background; the environment one way only (a bare environment under a shell still gains the device; a Launch Services environment under a shell was not tried). Not separated from it: being a child of a shell as such, and the camera grant (a Launch Services start of Garim had none on that Mac; the shell rows ran under the terminal's; the maintainer's Mac had the grant and went blind: one report, no log). The cause is not known.
+- After a replacement the new device is listed to a fresh look 0.93 to 1.34 s after "completed" (twenty host rows; twelve probe rows 1.02 to 1.52 s); 4 to 5 s once, with eighty probe processes holding the system's camera service busy. The read shows the new copy switched on 0.02 s before "completed" (extracted in nine rows): "in place" and "completed" both come about a second before the device.
+- With the gate delayed after "completed" (Launch Services starts, each replacing the extension): no delay: 6 of 6 blind; 250 ms: 1 of 2 blind; 500 and 750 ms: 4 of 4 listed, only because their first call waited inside the system and returned with the device; 1.0 to 3.0 s: 9 of 9 listed (one after its call had waited a quarter of a second); 3.0 s and 1.5 s under eight busy loops: listed.
+This ADR's earlier sentence stays for a first approval as inferred (its amendment of 2026-12-09 says so): a process that looked before the extension was approved does not gain its device (closeup's notes; one report: the first install of 0.0.1). What the rows add: the gate of "the gate waits for the extension" opens on "in place", about a second before the device exists, so it most likely opens a Launch Services host into the same gap after a first approval too: inferred from the order of events, not measured.
+Not measured: a first approval in the host; the camera's part of any Launch Services row; a camera plugged in under a running Launch Services host (the same arrival case); the maintainer's Mac itself; any Mac but the M1.
+
+### Decided
+0. CONSIDERED AND NOT TAKEN FOR 0.1.0: A HOLD BEFORE THE FIRST LOOK. Keeping the gate shut for about 3 s after the extension comes into place would have made the first look come after the new device exists: in the rows every Launch Services start that looked 1.0 s or more after "completed" listed the device at once (nine of nine; and four of four at 500 and 750 ms, only because their call waited), and every one that looked at once went blind (six of six). Three camera-extension hosts hold their first device look for a fixed time after the activation completes ("SimCam": CarGuo/iOS-Simulator-Camera-Extend, MIT, b8603fc, `Sources/SimCamApp/ExtensionActivator.swift` L80-104: 2.0 s; klotzbrocken/RetroMac, GPL-3.0, 1c051e2, `Sources/VirtualCamera/VirtualCameraManager.swift` L565-578: 1.5 s, then lookups 2 s apart; whether it also looks earlier was not read; sapoepsilon/lumix-remote, MIT, 9859776, `macos/App/ExtensionManager.swift` L71-81: 1.5 s). The maintainer chose the restart alone on 2026-12-10 ("가가 나을 것 같네"), as mosaico-cam, camtune and closeup do; so this ADR's "a background schedule or grace period of Garim's own: removed" stands as a decision; its sentence "No project was found that holds device calls back for a first approval" is corrected: SimCam and lumix-remote hold their first use of the device after any activation completes, a first approval included (they were not among the projects read then). The hold remains the first thing to take up if the restart on every update proves a nuisance; its rows are in the macOS lane's note.
+1. THE VERDICT. "The extension came into place in this run" is a recorded fact with no timer: set when the request that the replacement callback answered ends "completed", or, when the launch read showed no switched-on copy, the first time the extension is known to be switched on in this run (a read, or this run's request completing; a launch read that failed and later reads the copy as on counts too); an ordinary launch and a restarted Garim never set it. The gate opens exactly as before. The settle of 15 s is waived (the fold's one row still decides `ApprovedNotVisible`, with "in place" and a read of the episode) when the extension came into place in this run and Garim Camera was not listed at the watch's first look after the gate opened and is still not listed at a look after one watch period (5 s), no look in between having listed it, and the read shows the copy on (in either order: when the extension comes into place after the first look has already missed, the check arms then and needs a new look); or when a replacement answered in this run is followed, inside its window, by the loss of a listing the watch's first look had found, still lost a watch period later (the gate's other exits; an update that needs approval; an extension that dies right after an update). An update whose request ran into its cap never sets the fact (its late answer does not set it: since 2026-12-17 the request's delegate is kept at the cap until its last answer; that answer only ends the request's outstanding state, releases the delegate and asks one read. A replacement question that comes after the cap is answered by the kept delegate as any other, by the versions, and the driver does not record it: `replacing` stays as it was, no check is armed, and the "not listed" verdict comes by the settle. What the system did at such a question while the driver released the delegate at the cap, before this change, is not known.): it is judged by the second trigger or the settle. `Finding` does not begin in a replacement, so an update never shows the finding frame. Precedent: closeup judges "stale in this process" from a miss while `systemextensionsctl list` says the extension is on (`App.swift:879-893`, `docs/notes.md:44`); Garim adds one watch period before it judges, because in a replacement the extension reads as on while the device is absent for about a second, and a process that is told of the device (a child of a shell in the rows) lists it within that time. A Mac whose device arrives later than a watch period and would have been announced gets one needless restart: stated.
+2. THE RESTART. On the reopen state Garim restarts itself, once: automatically when its window shows its main screen (not Settings, About or Help; not hidden to the tray, not minimised), the frontmost application is neither System Settings nor the system's password dialog (when the frontmost application cannot be read: not on that pass), the keeper is idle, the tray's quit rule allows a quit, no settings choice is unsaved, and the process is neither a restarted one nor has attempted before; otherwise the screen stands with a button that does the same without waiting for the frontmost application or for an unsaved choice. From the first pass of the state, and through the restart, the keeper allows no reader start and the window asks for no loop; a loop of this Garim that has not stopped within five seconds fails the restart without a launch. The settings are flushed when the state is reached; the automatic restart waits while a choice is unsaved (a press goes on, and what cannot be written is lost as at an exit); from the release on, this process writes nothing to the settings file. The order on the one pass: record the attempt; seal the settings writers; release the one-instance lock; hide the old window; ask Launch Services for a new instance of Garim's own bundle (so that camera access is Garim's own), with a marker in the merged environment. The launch's answer is not believed (measured: the system answered success for a successor that had already ended): after any answer, or 5 s, the old Garim tries its lock once: held by another, it quits; free, it keeps the lock and says the restart failed. A restarted Garim that is blind never restarts itself: it asks to be reopened by hand. Measured: with the lock released first, 9 of 9 successors took the lock 41 to 100 ms after the call and listed Garim Camera at their first look; with the lock held, 7 of 7 successors ended and no Garim was left.
+3. "ONE GARIM PER USER" during a restart: two processes exist for some tenths of a second (the launch's deadline of 5 s, checked on the old process's passes, which come up to a second apart while its window is hidden, bounds it at about 5 to 6 s); only the new one can feed Garim Camera: the old one cannot see the camera, holds no loop, asks for none and allows no reader start; the settings file has one writer. Nothing before the one-instance lock step may touch AppKit or Launch Services.
+4. STATED LIMITS: after an update that replaces the extension, and after a first approval, a Garim started as an app goes blind (by the rows for an update, every time; inferred for a first approval) and restarts itself once: the waiting frame for about 5 s, then the window goes and a new one comes (EXPECTED, by the mechanism, since no host has yet run with the rule: `ApprovedNotVisible` about 5.1 to 5.6 s after "completed", against 15.5 to 15.9 s measured without it; the new window about 6 to 7 s after "completed"; worst, the verdict about 15 s after the first look and then the restart's own bounds; when the check's timer cannot be scheduled it fires at once and the verdict then rests on two looks with no time guaranteed between them); after a first approval the restart waits until System Settings is no longer in front; a restarted Garim is blind if the device came later than its own first look (it starts no earlier than one watch period after "completed"; the slowest arrival measured was 4 to 5 s, once, under eighty probe processes); an update that needs the user's approval while the old extension is on: Garim runs on the old device meanwhile; at the approval, perhaps minutes later, that device goes and this Garim is blind by the held-device case: the second trigger speaks about 5 s after the loss when no look had said "not listed" before, else the settle's 15 s; then the restart; the restart happens on every such update, so its own limits are met as often as they occur at all; a start that opened its gate after three failed reads cannot tell a flaky read from a first approval: a first-look miss there reaches the verdict in about 5 s instead of 15 s, and both end in the restart; a button request that replaces an older copy which was never switched on is a recorded replacement, so after its approval the frame reads the update sentence; a restarted Garim that took the lock and then died leaves no Garim; when the lock cannot be tried at that one try (an I/O error) the old Garim quits, and if the successor had died no Garim runs; the old Garim can find the lock free while a slow successor is still inside its 3.5 s of tries, and shows the failed-restart screen: if the user quits it from the tray within those seconds the successor takes the lock and its window opens after the user said Quit; the password dialog's identifier (`com.apple.SecurityAgent`, closeup's) was not seen on macOS 26 (System Settings' was): if it is wrong, a restart can fire while that dialog is in front and take the focus from it when Garim's window had it (nothing can be typed into Garim's setup screens); not seen in the measuring run: the tray with two Garims, a moved window, "Reduce motion" switched on, the camera's part of a restart from the main view; a process hung inside a Core Media I/O call is outside every bound here; a failed launch may show an alert of the system's own; an extension switched off and on under a running Garim (that process held the device): the settle and the restart.
+5. NOT TAKEN for 0.1.0, besides 0: holding the gate until fresh probe processes report the new device ( a hidden start argument against ADR-0019, a probe that must tell a failed call from "gone"). Not taken at all: making a blind process see the device without a restart (closeup logged seven attempts; this ADR's 13-minute measurement).
+
+### Precedents for the restart (read at source; `relaunch-precedent.md`)
+closeup (Apache-2.0): automatic, one attempt per process recorded before the call, not while System Settings or SecurityAgent is in front (`App.swift:900-925`). The order: Firefox (windows gone, the profile lock released, a new instance asked for, the result awaited: `nsAppRunner.cpp` L6179/L6196, `MacLaunchHelper.mm` L75/L86); Chromium and Sparkle use a waiter process. Launch Services so that the camera grant is the app's own: Chromium `base/process/launch.h:284-290`. Garim's own: the 5 s deadline; not believing the answer; the lock as the sign of life; hiding the old window instead of closing it. OBS does nothing and tells the user they may need to restart.
+
+### A dependency line (the maintainer's yes, 2026-12-10: "응")
+`garim-app` depends on winit 0.30 directly, on macOS only, for one builder option: the application is not activated at launch when a restarted Garim must stay behind (measured: it stays behind only with `setActivates(false)` AND winit's activation switched off). No feature beyond what eframe enables; the same crate version, one copy in the lock; no new crate, no new licence. A restarted Garim comes to the front only if Garim's window had the focus before.
+
+### The rehearsal's method (a finding)
+Every row of a rehearsal that tests a start launches Garim as a user does, by Launch Services, never as a child of a shell. The development Mac's pass of the 0.0.1 → 0.0.2 update at the second rehearsal is void for that reason.
+
+### Who decided what
+The maintainer, 2026-12-10, on the second rehearsal's finding: the restart alone, without a hold ("가가 나을 것 같네", after the account of what other projects do); the five sentences of the screens ("좋아"); the direct winit line ("응"). Entered by the coordinator; the figures were checked by the macOS lane against its rows and the restart's parts by the UI lane against its design; wording to be reviewed by the maintainer. Evidence outside the repository: the macOS lane's rows and logs, and the plans with every red team's findings (`~/.garim-notes/keep/rehearsal-0.0.2/`).
+
+### As built and as measured (2026-12-10; #635, #636, #637, #638)
+Where this paragraph and "Decided" above differ, this paragraph says what main does.
+
+- The verdict (#637). The check and the settle are counted from the completion of the replacing request: a check that came due before "completed" is dropped and one fresh period of the reader watch (5 s) is counted from the completion, so a replacement that waited for the user's approval is not judged before its device can be listed. Nothing is waived while the replacing request is still alive: a replacement that has not happened logs no verdict line and is not judged early; the settle time's own verdict is as before (a replacement whose request ended without completing can still show the state after the full settle time). `SetupSnapshot.replacing` is true from a replacement until Garim Camera has stayed listed for one period of the reader watch, counted from "completed" (or from the request's cap) when the camera is listed then, or from its listing when that comes later; false at once when the replacement did not happen (its request failed or ended "after a restart of the Mac"); always false where there is no camera extension. `replacing` false does not mean the listed camera is the new one: that is `listed_stays` (2026-12-17). Measured on the development Mac on 2026-12-11: old copies the system holds as "terminated, waiting to uninstall on reboot" read as not switched on (one switched-on copy beside 143 and then 144 being uninstalled), so such copies do not count as a switched-on copy of other versions.
+- The log (INFO, fixed words; the driver's lines have no fields; the restart's and the window's lines carry one field each, a boolean or a fixed word: `front`, `answer`, `frame`): "the first look found Garim Camera" or "the first look did not find Garim Camera", one of the two once per run; "Garim Camera is not listed after the extension came into place"; "the listed Garim Camera went away during the replacement"; "this process does not list Garim Camera" (the verdict: two looks a watch period apart did not list it; the state follows; the line can come once more per later episode while the camera stays unlisted). [Added 2026-12-16: where a restarted Garim reaches that verdict, the window's code writes one warning, once per process, with no field: "a restarted Garim still does not list Garim Camera".] The restart: `restart: the lock is released; a new Garim is asked for` and `restart: a new Garim holds the lock; quitting`. The window: `setup: the window's frame changed` with the frame's name, and, in a restarted Garim, `started by a Garim that restarted itself` (#638).
+- The keeper (#635). A start whose demand ended before it began is dropped: `start()` asks again, under the lock it takes to set `Starting`, what the turn asked. Without it the old Garim could have opened the camera after releasing its lock for a successor.
+- Measured on the development Mac, main at 823d384, started by Launch Services, the update from 0.0.2 three times: the first look 0.055 to 0.131 s after "completed" and not finding the camera; the verdict 5.305 to 5.319 s after "completed" (expected above: 5.1 to 5.6 s); the restart asked for 1 ms after the verdict and the new Garim holding the lock 0.16 to 0.27 s later; two processes for under half a second (the process list was sampled every 0.25 s); from the old Garim's start to the new one holding the lock about 7.4 to 8.5 s; the new one alone and alive about 50 s later; never a second restart; no WARN and no ERROR in the first Garim's log. An ordinary start, three times: the camera found at the first look, no restart. Against it stand the six rows of the unfixed 0.0.2 on the same Mac (15.5 to 15.9 s to the state the reopen screen shows, and no restart).
+- Not shown by those rows: the restarted Garim's own log lines (a Garim started by the restart writes its standard error nowhere; it is shown by the process count and by a fresh start afterwards finding the camera); the window itself (no session can see Garim's window on that Mac); the camera's part of a restart (a Garim started by Launch Services has no camera grant there); a first approval; a reader left on the old Garim Camera across an update (the new Garim can open its feed on the old device before the replacement takes it away: reachable by the code, never measured).
+- A further stated limit: at the slowest listing measured (4 to 5 s after "completed", once, with the system's camera service kept busy) the verdict can come just before the listing; the result is one needless restart, whose successor lists the camera.
+
+## Amendment, 2026-12-16: equal versions keep the installed copy; a replaced copy that macOS does not start
+
+Entered by the coordinator as this ADR's owner; self-approved under the
+maintainer's delegation of 2026-12-02 where it is the coordinator's own,
+and on the maintainer's word where one is quoted; wording to be reviewed
+by the maintainer.
+
+**Replacing an installed copy.** Garim's rule is unchanged: the two
+version strings differ, replace; equal, keep. What changes is how often
+they differ: in release bundles, only when a release carries an
+extension version different from the installed copy's (ADR-0019's
+amendment of this day); development builds still replace at every
+build. "A fix needs a new version" means the extension's version.
+
+Apple's reference says the delegate is asked when CFBundleVersion or
+CFBundleShortVersionString differ, and, with System Extension developer
+mode on, always; it says nothing of what the system does when they are
+equal. Measured on 2026-12-16 on the development Mac (Apple M1, macOS
+26.6.2; System Extension developer mode off; System Integrity Protection
+in a custom state; one Mac; no restart of the Mac between), with two
+notarised bundles from one toolchain whose extensions differ by one log
+word and have equal version strings: the system did not ask the
+delegate, staged nothing and kept the installed copy (its own log:
+"activateDecision found existing entry of same version"); a newer host,
+started by hand once by Launch Services (`open -n`), found the camera at
+its first look and did not restart; after the maintainer switched the
+extension off and on once in System Settings, the system started the
+kept copy again, not the bundle's, and one more start of the newer host
+found it. An automatic update start was not measured. The rows owed
+before 0.1.0, and what cannot be measured here, are listed in ADR-0019's
+amendment of this day.
+
+**A replaced copy that macOS does not start.** On 2026-12-15, on a
+second Mac of the same macOS and the same settings, the 0.0.4
+rehearsal's extension replaced an earlier one without a prompt, the
+system listed it as activated and enabled, and its process was not
+started: no Garim Camera. Garim waited, restarted itself once, and
+ended on its last set-up screen. The maintainer switched Garim Camera
+off and on in System Settings and then quit and opened Garim; that
+cured it, without a restart of the Mac. On the development Mac that
+afternoon the 0.0.4 extension replaced 0.0.0 and was replaced by it
+again; both times it was started. The cause is not known, and the
+second Mac's log held no line of the system's extension daemon for that
+hour when it was read a day later.
+
+The same state is reported by others. OBS issue 10381 (open since March
+2024; a contributor: "caused by the extension updating successfully, but
+macOS failing to start the updated version", with the advice to log out
+and in; reports there on macOS 14 and on 26.6, one of them cured when
+the reporter wrote "Removed OBS Virtual Camera. Enabled OBS Virtual
+Camera."). Apple Developer Forums thread 702066 (macOS 12.3; a launch
+error in that case; no reply from Apple) and thread 756234 (14.5 and
+26.3.1; Apple's engineer asks for a bug report). An OBS forum thread
+(196433; macOS 27.0), where nothing short of removing the extension in
+System Settings, restarting the Mac and installing again helped. So the
+cures differ by machine: the switch, logging out and in, a restart of
+the Mac, and in one report only removal, a restart and a new install.
+
+Garim cannot start the extension and does not do the cure itself: a
+deactivation request raises an authorisation prompt the app cannot
+avoid (Touch ID in the report of Developer Forums thread 756369; Apple's
+engineer there: it cannot be avoided) and may need a restart (Apple's
+reference for `deactivationRequest`); no host that was read deactivates
+and activates by itself. So: the driver's states stay as they are ("a
+copy is switched on and this process does not list the camera" is all
+it can know, whatever the reason); the last set-up screen, which told
+the user to quit and open Garim, tells what helps instead, in the order:
+switch Garim Camera off and on; quit and open Garim; restart the Mac;
+and the help page carries the last resort, removal, a restart and a new
+install
+(`docs/ui-spec.md`). A diagnostic for the next occurrence is taken at
+once and before the cure (the system's log of its extension daemon and
+of the launch service around the replacement); a day later it may be
+gone.
+
+
+## Amendment, 2026-12-21: a release Garim outside `/Applications/Garim.app` goes on and says so
+
+A release Garim that does not run from `/Applications/Garim.app` and
+finds a Garim Camera installed goes on with it (the gate's "the driver
+cannot say: not an installed bundle" case of the amendment of
+2026-12-09, written for development runs, is also the decided
+behaviour for such a copy) and says, on its main screen and on its
+Version screen, that it cannot update itself (`docs/ui-spec.md`).
+
+Found in the update rehearsal of that day: a quarantined Garim started
+from its disk image, or copied into Applications by anything but a
+drag in Finder, is run by macOS from a random read-only place
+(translocated); it covered, used the older installed extension, never
+replaced it, would never install an update, and its Version screen
+said "up to date". The rule that decides is the updater's own ("the
+install place was read and it is not `/Applications/Garim.app`"), so
+nothing new is detected; the set-up's wider rule (any `.app` under
+`/Applications`) is left as it is, because narrowing it would stop a
+renamed or nested Garim from installing its camera: such a copy is
+told on the Version screen.
+
+Considered: blocking the camera until Garim is moved, which the one
+precedent read on that point does (OBS blocks its virtual camera
+outside `/Applications`, even where an older extension would work);
+and moving itself (LetsMove, LuLu), which needs an administrator's
+password where `/Applications` cannot be written, and Garim asks for a
+password nowhere (ADR-0029). No precedent was found in favour of "the
+camera goes on"; Camo, NDI and Loopback were not searched. Decided by
+the coordinator against that precedent, for the product's purpose
+(maintainer, 2026-12-03: a cover that fails to appear is a failure as
+a bare face is): a user minutes before a call is served by a cover
+that works and a sentence. The cover policy is unchanged. The
+maintainer was told the same day and may reverse it.
+
+Costs: a new host runs with an older extension for as long as its user
+leaves it so (the amendment of 2026-12-10 already accepts that pairing
+during an update that waits for approval), so a release that changes
+what the two exchange must not rely on it (`docs/release.md`, "Before
+a tag"); the strip can be closed and the tray says nothing; a Garim at
+`/Applications/Garim.app` that its user cannot write also never
+updates and says so only when a newer version is found.

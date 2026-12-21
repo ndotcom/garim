@@ -74,21 +74,25 @@ impl ReaderWatch {
     /// `Known(n)` as the driver last published it; `Unknown` while Garim
     /// Camera is absent (on Windows only for a count above zero while no
     /// transport is started; see below), not alive, or its count could not be
-    /// read, and until the watch's first look has run. A count is never older
-    /// than 10 s. Any thread; never blocks.
+    /// read, and until the watch's first look has run. A count was read by
+    /// a look (macOS) or a scan (Windows) of the watch that began at most
+    /// [`reader_count_stale_after`] before the call. A fake watch applies
+    /// no bound.
+    /// Any thread; never blocks.
     ///
     /// On macOS: 5 s between looks, and unknown once two looks were
-    /// missed. The 10 s count the time the computer is awake: the count
-    /// from before a sleep stands until the first look after wake. A look
-    /// that takes longer than 5 s makes the count `Unknown` for that gap,
-    /// so the camera is not opened on it.
+    /// missed: that bound, 10 s, is [`reader_count_stale_after`], which
+    /// says what it is a bound of. On macOS it counts the time the computer
+    /// is awake: the count from before a sleep stands until the first look
+    /// after wake. A look that takes longer than 5 s makes the count `Unknown`
+    /// for that gap, so the camera is not opened on it.
     ///
     /// On Windows: the watch scans the readers table at once, whenever a
     /// reader sets `Wake`, and about once a second. The count is `Unknown`
-    /// once no scan has completed for two seconds; after a step of the
-    /// watch failed or the table's header was found damaged, until the next
-    /// scan; and while another program holds the table's names
-    /// ([`ReaderWatch::held`]). A scan that counts a reader while this
+    /// once the last completed scan began more than two seconds ago; after
+    /// a step of the watch failed or the table's header was found damaged,
+    /// until the next scan; and while another program holds the table's
+    /// names ([`ReaderWatch::held`]). A scan that counts a reader while this
     /// process has no started transport under the watch's names (for the
     /// system's watch: no started `SectionCamera` under the product's
     /// names) withholds the count (`Unknown`) when the last answer on the
@@ -172,6 +176,44 @@ impl ReaderWatch {
     }
 }
 
+/// How long ago the reader watch's last completed look may have begun
+/// before [`ReaderWatch::readers`] answers [`ReaderCount::Unknown`]: `Some`
+/// on macOS and Windows, `None` where there is no watch. A caller that gets
+/// `None` relies on no bound and does not proceed on one; it never
+/// substitutes zero.
+///
+/// What the bound gives: a known count was read at most this long before
+/// the call. Every read of the count runs on the watch's one queue (macOS)
+/// or its one worker (Windows), each look reads it, and a look is dated by
+/// its beginning. A look that began exactly this long ago is still fresh
+/// (on Windows to the microsecond: the watch stores a scan's time in
+/// microseconds, which can only make a count read `Unknown` earlier), so a
+/// caller that needs a count read after some instant waits strictly
+/// longer.
+///
+/// The age is counted in [`std::time::Instant`], which on macOS does not
+/// advance while the Mac sleeps: the count from before a sleep stands until
+/// the first look after wake. A caller measures its wait in `Instant` only.
+/// On macOS a wake neither shortens nor completes it; on Windows see
+/// [`ReaderWatch::readers`].
+///
+/// A fake watch applies no bound.
+#[must_use]
+pub fn reader_count_stale_after() -> Option<std::time::Duration> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(crate::macos::STALE_AFTER)
+    }
+    #[cfg(windows)]
+    {
+        Some(crate::windows::STALE_AFTER)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        None
+    }
+}
+
 /// This system's reader watch: `None` here, since this system has no
 /// watch yet (Linux gets its own with its host-start task, ADR-0012); the
 /// host then behaves as it did without one.
@@ -187,5 +229,12 @@ mod tests {
     #[test]
     fn system_reader_watch_is_none_here() {
         assert!(system_reader_watch().is_none());
+    }
+
+    /// Where there is no watch the crate publishes no staleness bound, so
+    /// no caller can rest on one.
+    #[test]
+    fn no_bound_is_published_here() {
+        assert_eq!(reader_count_stale_after(), None);
     }
 }
