@@ -95,6 +95,9 @@ two keys.
 | `fuzz/seeds/update_manifest/{signed,other-key,legacy}` | copies of the three signed files above |
 | `fuzz/seeds/update_manifest/manifest-only`, `cut-after-signature`, `cut-in-signature`, `cut-in-manifest`, `empty` | `garim-update.txt` without its signature, cut after the fourth line, inside the signature's second line, inside the manifest's second line, and nothing |
 | `fuzz/seeds/update_manifest/macos-table-good`, `macos-table-too-large`, `macos-table-malformed` | `manifest-only` plus a `[platforms.macos-arm64]` table: a valid one; a `size` one above `MAX_PAYLOAD`; a `sha256` that is not 64 hexadecimal digits. Own text, unsigned; pinned by the test `the_fuzz_seeds_with_a_macos_table_are_newer_with_their_file` |
+| `tests/fixtures/updater/garim-update-two-tables-unsigned.txt` | UNSIGNED text, not signed with the test key or any key: the output of `scripts/update-manifest.sh` with a macOS table and a `windows-x64` table, made on 2026-12-21 by `bash scripts/update-manifest.sh 0.1.1 2026-12-08 0.1.0 Garim-0.1.1-macos-arm64.zip 12345678 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef windows-x64 Garim-0.1.1-windows-x64-setup.exe 23456789 fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210`; made-up names, sizes and hashes; compared byte for byte by `scripts/test_update_manifest.sh` |
+| `tests/fixtures/updater/setup-names.txt` | own text: one Windows Setup name and the word `accept` or `refuse` per line, LF, as garim-app's `is_setup_name` decides it; `scripts/test_update_manifest.sh` asserts the script gives the same verdict on each line |
+| `fuzz/seeds/update_manifest/two-tables-good` | a copy of `garim-update-two-tables-unsigned.txt`; own text, unsigned |
 
 ## A real redirect chain (`crates/garim-app/src/updater/tests/redirect.rs`, ADR-0026)
 
