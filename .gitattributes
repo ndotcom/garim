@@ -10,3 +10,5 @@ tests/fixtures/updater/** -text
 fuzz/seeds/update_manifest/** -text
 # The update check's public keys: the app and the release job read the same bytes on every OS.
 crates/garim-app/src/updater/keys/* -text
+# The list of released targets: check-draft.sh refuses a carriage return, so it keeps LF on every checkout.
+scripts/release-targets -text
