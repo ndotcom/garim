@@ -49,7 +49,11 @@ use garim_vision::{Detection, LandmarkCrop, SegmenterKind};
 
 /// Bounds every wait of the test thread; reaching it fails the test.
 /// Neither a `Probe` hold nor a scripted step's wait at a `Gate` is bounded
-/// by it; see `Probe::hold` and `Gate::wait`.
+/// by it; see `Probe::hold` and `Gate::wait`. One wait off the test thread
+/// is: with the preview on, `Setup::start`'s camera factory waits at most
+/// `GUARD` for the harness to ask for pictures; reaching it there fails
+/// nothing, the camera is made and the start-up frame goes out before the
+/// harness asked (why it is bounded: the comment there).
 pub const GUARD: Duration = Duration::from_secs(5);
 
 pub const WIDTH: u32 = 128;
@@ -2345,9 +2349,10 @@ impl Gate {
     /// Blocks the scripted step's thread until the test opens the gate; no
     /// time ends the wait. A bound here would fire on a slow machine and
     /// hand the product a panic it catches and reacts to, so the test would
-    /// run another scenario than the one it scripted. A gate only the test's
-    /// body opens is also opened by an [`Opens`] on every other way out; a
-    /// test that reaches neither is ended by the test runner's timeout.
+    /// run another scenario than the one it scripted. A test whose body
+    /// opens a gate binds an [`Opens`] for it, so that the gate is also
+    /// opened when the test leaves another way; a test that is stuck before
+    /// either is ended by the test runner's timeout.
     pub fn wait(&self) {
         let mut state = self.lock();
         state.1 += 1;
