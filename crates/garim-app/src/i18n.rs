@@ -495,7 +495,8 @@ mod tests {
 
     /// 버전's install lines: `$version` alone.
     fn takes_version_alone(id: &str) -> bool {
-        INSTALL_LINE_IDS.contains(&id) || id == "about-update-outcome-installed"
+        INSTALL_LINE_IDS.contains(&id)
+            || ["about-update-outcome-installed", "about-update-notice"].contains(&id)
     }
 
     /// The address the tests format into the licence notice's second
@@ -1752,7 +1753,7 @@ mod tests {
     /// The Korean `about.ftl` messages that are not the maintainer's own text:
     /// the update check's and the install's (ADR-0026's and ADR-0029's draft
     /// wording) and the licences row's name and sentence.
-    const KO_ABOUT_DRAFTS: [&str; 43] = [
+    const KO_ABOUT_DRAFTS: [&str; 45] = [
         "about-update-check",
         "about-update-sentence",
         "about-update-sentence-automatic",
@@ -1790,6 +1791,8 @@ mod tests {
         "about-update-outcome-in-use",
         "about-update-outcome-failed",
         "about-update-outcome-unknown",
+        "about-update-notice",
+        "about-update-notice-skip",
         "about-last-title",
         "about-last-body",
         "about-last-unknown-title",

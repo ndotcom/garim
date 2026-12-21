@@ -137,10 +137,10 @@ use crate::start::Token;
 use crate::theme::tokens::{size, space};
 use crate::theme::{self, tokens};
 use crate::updater::schedule::{self, CheckSchedule, Gaps};
-use crate::updater::setup::{self, Setup, SetupLine};
+use crate::updater::setup::{self, Setup, SetupLine, TriedThis};
 use crate::updater::{
     Asked, DownloadError, Fetched, Found, GetBody, Host, Install, InstallRetry, InstallShown,
-    Place, RunFacts, SelfVerdict, Stop, Trigger, UpdateFile, UpdateHandle, UpdateState,
+    Place, RunFacts, SelfVerdict, Stop, Trigger, Unasked, UpdateFile, UpdateHandle, UpdateState,
     download_update, extension_decides, state_shown, update_file,
 };
 use crate::view_model::tray::{CloseAction, TrayPresence, close_action, quit_allowed, tray_view};
@@ -433,6 +433,10 @@ pub struct Parts {
     /// product's handle ([`UpdateSeam::of`]), [`UpdateSeam::unavailable`],
     /// or an example's [`UpdateSeam::answering`].
     pub updates: UpdateSeam,
+    /// Whether this copy runs from where the installer puts it
+    /// (`platform::installed_place`), read once by `main`, which gives the
+    /// update handle's guard the same answer. The examples pass `false`.
+    pub in_place: bool,
     /// What 버전 shows of a newer version's install (ADR-0029): `None`, as
     /// the product passes, computes it from the checks on every logic
     /// pass; `Some(state)`, as the development example passes, shows that
@@ -733,20 +737,25 @@ pub struct UpdateSeam {
     /// Gives the hook to call after a change of the state; the window's
     /// only asks for a pass.
     pub(crate) set_wake: Box<dyn Fn(Wake)>,
+    /// Whether this copy may check unasked, when that is fixed for the run
+    /// (`Some`, [`Unasked::Fixed`]); `None` when the verdict decides it
+    /// ([`Unasked::BySelfCheck`]).
+    pub(crate) unasked_fixed: Box<dyn Fn() -> Option<bool>>,
 }
 
 impl UpdateSeam {
     /// No update check: for examples and tests, and what a key that does
     /// not decode gives. Always [`UpdateState::Unavailable`] with no check
     /// ended, so 버전 draws no update row; an ask answers
-    /// [`Asked::Unavailable`], the verdict is pending, and a wake does
-    /// nothing. Never fails.
+    /// [`Asked::Unavailable`], the verdict is pending, nothing is checked
+    /// unasked, and a wake does nothing. Never fails.
     pub fn unavailable() -> UpdateSeam {
         UpdateSeam {
             snapshot: Box::new(|| (UpdateState::Unavailable, 0, None)),
             ask_update: Box::new(|_, _| Asked::Unavailable),
             verdict: Box::new(SelfVerdict::default),
             set_wake: Box::new(drop),
+            unasked_fixed: Box::new(|| Some(false)),
         }
     }
 
@@ -758,11 +767,16 @@ impl UpdateSeam {
     /// and gives it the wake. Opens nothing itself. Never fails.
     pub fn of(handle: UpdateHandle) -> UpdateSeam {
         let (asker, waker, holder) = (handle.clone(), handle.clone(), handle.self_check());
+        let fixed = match handle.unasked() {
+            Unasked::BySelfCheck => None,
+            Unasked::Fixed(allowed) => Some(allowed),
+        };
         UpdateSeam {
             snapshot: Box::new(move || handle.found()),
             ask_update: Box::new(move |trigger, setting_on| asker.check(trigger, setting_on)),
             verdict: Box::new(move || holder.verdict()),
             set_wake: Box::new(move |wake| waker.set_wake(wake)),
+            unasked_fixed: Box::new(move || fixed),
         }
     }
 
@@ -828,6 +842,9 @@ impl UpdateSeam {
             }),
             verdict: Box::new(SelfVerdict::default),
             set_wake: Box::new(move |wake| *given.borrow_mut() = Some(wake)),
+            // By the (pending) verdict, as the product's macOS handle: the
+            // note reads as it does there; the schedule is refused above.
+            unasked_fixed: Box::new(|| None),
         }
     }
 }
@@ -932,6 +949,9 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
                 needs_shown: platform::needs_shown(platform::SYSTEM),
                 ..Timing::default()
             };
+            // The window counts the notice row's drawn time on the keeper's
+            // own lease.
+            let pass_lease = timing.pass_lease;
             let stored = (parts.source, parts.user, parts.camera, parts.save_path);
             let (keeper, saved) = keeper_and_saved(stored, parts.whole_frame_picture, timing)?;
             // Started before the window's first pass; it does not wait for
@@ -971,6 +991,7 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
                 parts.whole_frame_picture,
             );
             app.lock_watch = lock_watch;
+            app.pass_lease = pass_lease;
             app.guide = GuideState::from(parts.guide);
             app.has_segmenter = parts.has_segmenter;
             app.backgrounds = parts.backgrounds;
@@ -1000,7 +1021,10 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             // The two facts the Windows install asks of the build and the
             // copy; tests set their own.
             app.release = !cfg!(debug_assertions);
-            app.in_place = platform::installed_place(platform::SYSTEM) == Some(true);
+            app.in_place = parts.in_place;
+            // What Garim's own download and start on Windows read; nothing
+            // is read elsewhere.
+            app.reload_tried();
             app.animate_window = Box::new(platform::window_animation);
             app.window_opaque = Box::new(platform::window_opaque);
             // Last but for the hide decision, which needs the screen and
@@ -2032,6 +2056,36 @@ struct App {
     /// A Windows download that waits for a sweep of the update directory
     /// before it starts ([`App::pass_download_sweep`]).
     download_sweep: install::DownloadSweep,
+    /// The version last stored as tried (`settings::load_update_tried`),
+    /// read at start and after each store ([`App::reload_tried`]);
+    /// unreadable with no settings path and off Windows.
+    tried: settings::Tried,
+    /// A version whose store, or its read-back, failed at Garim's own start
+    /// or at a skip in this run: it is not downloaded or started by itself
+    /// again in this run. Never written.
+    unattended_refused: Option<crate::updater::Version>,
+    /// The window went from hidden to shown since the last
+    /// [`App::pass_setup`] took it ([`App::set_hidden`]); a run whose
+    /// window starts shown begins with it set.
+    showing_began: bool,
+    /// The window went from shown to hidden since the last
+    /// [`App::pass_setup`] took it.
+    showing_ended: bool,
+    /// The keeper's pass lease, the same [`run`] gives the keeper's
+    /// `Timing`: the longest gap between two drawings of the notice row
+    /// that still counts as drawn time.
+    pass_lease: Duration,
+    /// What the last `ui` that drew the main screen measured of the
+    /// preview; `None` when the last `ui` drew another screen.
+    main_seen: Option<MainSeen>,
+    /// The gap the last `ui` counts for the notice row it drew, taken by the
+    /// next [`App::pass_setup`]; `None` when no `ui` drew the row since.
+    notice_drawn: Option<Duration>,
+    /// When a `ui` last drew the notice row; `None` once one did not.
+    notice_drawn_at: Option<Instant>,
+    /// The notice row's "Skip this version" was pressed, taken by the next
+    /// [`App::pass_setup`].
+    setup_skip: bool,
     /// How many presses of 지금 설치 the window has handled.
     install_presses: u64,
     /// The install key of the visit's first drawn pass of 버전, kept
@@ -2044,6 +2098,9 @@ struct App {
     seen: (UpdateState, u64, Option<Found>),
     /// This logic pass's one read of the check at start's verdict.
     verdict_seen: SelfVerdict,
+    /// This logic pass's read of [`UpdateSeam::unasked_fixed`], beside the
+    /// verdict: `None` when the verdict decides the unasked check.
+    unasked_seen: Option<bool>,
     /// The install state is computed from the checks on every logic pass
     /// ([`App::pass_install`]); set by [`run`] when the parts plant none.
     install_follows: bool,
@@ -2185,6 +2242,16 @@ struct App {
     /// The one warning that a restarted Garim still does not list Garim
     /// Camera was logged in this process ([`App::log_frame`]).
     still_missing_logged: bool,
+}
+
+/// What a `ui` that drew the main screen measured of its preview, for the
+/// Setup machine's rows of the next logic pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MainSeen {
+    /// The preview showed no panel of its own.
+    place_free: bool,
+    /// The notice row had room between the badge and the strip.
+    room: bool,
 }
 
 /// The keeper's list of cameras as the window last read it, and the
@@ -2347,10 +2414,21 @@ impl App {
             in_place: false,
             setup_seam: install::SetupSeam::product(),
             download_sweep: install::DownloadSweep::None,
+            tried: settings::Tried::Unreadable,
+            unattended_refused: None,
+            // The window starts shown (`hidden` false): that is a showing.
+            showing_began: true,
+            showing_ended: false,
+            pass_lease: crate::keeper::PASS_LEASE,
+            main_seen: None,
+            notice_drawn: None,
+            notice_drawn_at: None,
+            setup_skip: false,
             install_presses: 0,
             install_at_entry: None,
             seen: (UpdateState::Unavailable, 0, None),
             verdict_seen: SelfVerdict::Pending,
+            unasked_seen: None,
             install_follows: false,
             host,
             place: PlaceRead::NotAsked,
@@ -2420,6 +2498,7 @@ impl App {
         (updates.set_wake)(wake);
         self.seen = (updates.snapshot)();
         self.verdict_seen = (updates.verdict)();
+        self.unasked_seen = (updates.unasked_fixed)();
         self.finished_seen = self.seen.1;
         let checks = self.seen.0 != UpdateState::Unavailable;
         self.schedule = (platform::auto_update(self.system) && checks).then(CheckSchedule::new);
@@ -2439,6 +2518,7 @@ impl App {
     fn read_updates(&mut self) {
         self.seen = (self.updates.snapshot)();
         self.verdict_seen = (self.updates.verdict)();
+        self.unasked_seen = (self.updates.unasked_fixed)();
         self.check_ended = self.seen.1 != self.finished_seen;
         self.finished_seen = self.seen.1;
         if self.check_ended {
@@ -2555,10 +2635,13 @@ impl App {
     /// it is never marked for the going-on, which belongs to a press. The
     /// setting turned off drops what is owed: only a later check's end
     /// owes again. A run the machine has spent fetches nothing, whatever
-    /// failure the window recorded.
+    /// failure the window recorded. On Windows the download waits for a
+    /// sweep of the update directory, as a pressed one does
+    /// ([`App::owe_windows_download`]).
     fn pass_auto_download(&mut self) {
         if !self.auto_on() {
             self.download_owed = false;
+            self.download_sweep.drop_unpressed();
             return;
         }
         if !self.download_owed || !self.install_follows || self.windows_install.busy() {
@@ -2580,10 +2663,57 @@ impl App {
         ) {
             return;
         }
+        if self.host == Host::WindowsOffered {
+            return self.owe_windows_download();
+        }
         self.download_owed = false;
         if self.start_download() {
             tracing::info!("the update's download was started by Garim");
         }
+    }
+
+    /// Garim's own download on Windows, once every guard above held: a
+    /// pending sweep, pressed or not, is never replaced (it is tried again
+    /// next pass); a found version already tried, or one whose tried state
+    /// cannot be read, uses the owed download up and starts nothing; else
+    /// an unpressed download waits for its sweep
+    /// ([`App::pass_download_sweep`]).
+    fn owe_windows_download(&mut self) {
+        // The handle's own answer: a copy that may not check unasked does
+        // not download unasked either, and owes nothing.
+        if !self.unasked_allowed() {
+            self.download_owed = false;
+            return;
+        }
+        if !matches!(self.download_sweep, install::DownloadSweep::None) {
+            return;
+        }
+        self.download_owed = false;
+        let tried = self.seen.2.as_ref().map_or(TriedThis::Unreadable, |found| {
+            self.tried_this(&found.version)
+        });
+        if tried != TriedThis::No {
+            tracing::debug!("the update's download was not started by Garim: tried");
+            return;
+        }
+        self.download_sweep = install::DownloadSweep::AwaitStart { pressed: false };
+    }
+
+    /// Whether `version` counts as tried for Garim's own download and
+    /// start ([`setup::tried_this`]).
+    fn tried_this(&self, version: &crate::updater::Version) -> TriedThis {
+        setup::tried_this(&self.tried, version, self.unattended_refused.as_ref())
+    }
+
+    /// Reads the stored tried version again (at start and after each
+    /// store): on Windows from the settings file, through the seam; with no
+    /// settings path, and on every other system, unreadable (nothing is
+    /// read there).
+    pub(super) fn reload_tried(&mut self) {
+        self.tried = match &self.saved.path {
+            Some(path) if self.host == Host::WindowsOffered => (self.setup_seam.load_tried)(path),
+            _ => settings::Tried::Unreadable,
+        };
     }
 
     /// The place, once read.
@@ -2810,6 +2940,14 @@ impl App {
         }
     }
 
+    /// Whether this copy may check unasked, by this pass's reads: the
+    /// seam's fixed answer, or else whether the verdict passed (as the
+    /// handle's own gate decides, `UpdateHandle::unasked_allowed`).
+    fn unasked_allowed(&self) -> bool {
+        self.unasked_seen
+            .unwrap_or(matches!(self.verdict_seen, SelfVerdict::Passed { .. }))
+    }
+
     /// Whether the automatic check is in effect: offered on this system and
     /// the user's setting on.
     fn auto_on(&self) -> bool {
@@ -2841,7 +2979,7 @@ impl App {
     fn pass_schedule(&mut self, gaps: Gaps) {
         let ended = self.check_ended;
         let on = self.auto_on();
-        let passed = matches!(self.verdict_seen, SelfVerdict::Passed { .. });
+        let passed = self.unasked_allowed();
         let Some(schedule) = self.schedule.as_mut() else {
             return;
         };
@@ -2982,12 +3120,13 @@ impl App {
         let (keeper, cameras, stored) = (&self.keeper, &mut self.cameras, &self.saved.camera);
         // The camera-format row offers 카메라 선택 only where Settings would
         // show the group, read from this pass's view of the keeper.
-        let shown = self
+        let mut shown = self
             .preview
             .pass_with(ui.ctx(), keeper, now, count_shown, |view| {
                 cameras.refresh(keeper, view.cameras_listed);
                 cameras.group_shown(stored)
             });
+        shown.facts.update_notice = self.notice_version();
         // The two main-like screens share this pass and differ only in what
         // is painted under the preview and what is done with it.
         let main = if self.screen == Screen::Picker {
@@ -2995,6 +3134,7 @@ impl App {
         } else {
             self.draw_controls(ui, &shown, now.0)
         };
+        self.note_main(&main, now.0);
         if main.strip_closed {
             self.take_strip_close();
         }
@@ -3012,6 +3152,51 @@ impl App {
             self.open_camera_group(ui.ctx());
         }
         shown
+    }
+
+    /// The version the notice row names in this drawn pass: the Setup
+    /// machine's notice, on the main screen of a window the viewport does
+    /// not report invisible; `None` elsewhere, so the row is drawn nowhere
+    /// else. The viewport says invisible for a minimised window and, where
+    /// the system reports it, a covered one; on Windows no occlusion is
+    /// reported, so there `visible()` is `Some(false)` only when minimised
+    /// and `None` otherwise, and `None` counts as visible so that a system
+    /// that reports nothing still installs. What keeps the notice from
+    /// counting in a window nobody sees on Windows is the input focus,
+    /// asked at every step of the notice (`Rows::focused`).
+    fn notice_version(&self) -> Option<crate::updater::Version> {
+        let main = self.screen == Screen::Main && self.reported_now != Some(false);
+        match self.windows_install.phase() {
+            setup::Phase::Notice { file, .. } if main => Some(file.version),
+            _ => None,
+        }
+    }
+
+    /// What this drawn pass of a main-like screen measured, for the next
+    /// logic pass's Setup rows: on the main screen the preview's answers;
+    /// the notice row's drawn gap at `now` (the time since the last
+    /// drawing within the keeper's lease, else nothing, so a stall or a
+    /// first drawing counts zero); and a press of its button, not under a
+    /// dialog.
+    fn note_main(&mut self, main: &MainOutput, now: Instant) {
+        self.main_seen = (self.screen == Screen::Main).then_some(MainSeen {
+            place_free: main.picture_place_free,
+            room: main.notice_room,
+        });
+        if main.notice_drawn {
+            let gap = self
+                .notice_drawn_at
+                .map(|at| now.saturating_duration_since(at))
+                .filter(|gap| *gap <= self.pass_lease)
+                .unwrap_or_default();
+            self.notice_drawn = Some(gap);
+            self.notice_drawn_at = Some(now);
+        } else {
+            self.notice_drawn_at = None;
+        }
+        if main.skip_pressed && !self.dialog_open() {
+            self.setup_skip = true;
+        }
     }
 
     /// The main screen's paint of `shown` at `now`: the bar, the preview
@@ -3785,7 +3970,7 @@ impl App {
     /// focus stays where it is (System Settings may be in front exactly
     /// because the rule asks); a show the user asked for focuses.
     fn show_unasked(&mut self, ctx: &egui::Context) {
-        self.hidden = false;
+        self.set_hidden(false);
         self.ever_shown = true;
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         self.set_window_visible(ctx, true);
@@ -3879,7 +4064,7 @@ impl App {
             tracing::info!(cleared, "a start with no window");
         }
         self.cleared = cleared > 0;
-        self.hidden = true;
+        self.set_hidden(true);
         self.ever_shown = false;
         self.set_window_visible(ctx, false);
     }
@@ -3941,7 +4126,7 @@ impl App {
             self.show_unasked(ctx);
             return;
         }
-        self.hidden = false;
+        self.set_hidden(false);
         self.set_window_visible(ctx, true);
         if self.was_active {
             ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -4218,6 +4403,8 @@ impl App {
             if self.system == System::Macos && main && take_command_comma(ui) {
                 self.set_screen(ui.ctx(), Screen::Settings);
             }
+            // Set again only by a drawing of the main screen in this pass.
+            self.main_seen = None;
             match (self.screen, self.setup()) {
                 // A setup step shows on the main screen; the picker leaves
                 // for it, so it never holds the preview then.
@@ -4592,7 +4779,13 @@ impl App {
         let user = self.saved.user;
         let strings = (&self.strings, &self.language);
         let enabled = !self.dialog_open();
-        let (screen, shown) = (self.screen, (&user, camera, enabled, self.covering));
+        // How Garim updates by itself is said under 자동 업데이트 only where
+        // it is true: the system calls for it and this copy may check
+        // unasked (an installed release build).
+        let note = (platform::auto_update_note(self.system) && self.unasked_seen == Some(true))
+            .then_some(settings_view::AUTO_UPDATE_NOTE_ID);
+        let shown = (&user, camera, enabled, note, self.covering);
+        let screen = self.screen;
         let (bar, list, asked) = paint_sub(
             ui,
             self.system,
@@ -4916,10 +5109,17 @@ impl App {
     /// What 버전 says about who asks: only a press where the automatic
     /// check is not in effect; Garim itself while the check at start has
     /// passed or not yet finished; and that this copy does not check by
-    /// itself when that check said no (a development build's says no).
+    /// itself when that check said no (a development build's says no). A
+    /// copy whose unasked check is fixed for the run (Windows) by that
+    /// answer alone.
     fn update_note(&self) -> UpdateNote {
         if !self.auto_on() {
             return UpdateNote::Pressed;
+        }
+        match self.unasked_seen {
+            Some(true) => return UpdateNote::Automatic,
+            Some(false) => return UpdateNote::NotByItself,
+            None => {}
         }
         match self.verdict_seen {
             SelfVerdict::Passed { .. } | SelfVerdict::Pending => UpdateNote::Automatic,
@@ -5036,11 +5236,30 @@ impl App {
         self.hide(ctx);
     }
 
+    /// The one place `hidden` changes: a change to shown begins a showing,
+    /// a change to hidden ends it (both taken by the next
+    /// [`App::pass_setup`], the end first); setting the value it has
+    /// changes nothing.
+    fn set_hidden(&mut self, hidden: bool) {
+        if self.hidden == hidden {
+            return;
+        }
+        self.hidden = hidden;
+        if hidden {
+            // A showing not yet taken ends unseen: a hidden window holds no
+            // chance of a notice (a start with no window among them).
+            self.showing_began = false;
+            self.showing_ended = true;
+        } else {
+            self.showing_began = true;
+        }
+    }
+
     /// Hides the window to the tray and ends its demand in this pass, and
     /// writes a pending choice once: a hidden window may never be shown
     /// again before the session ends.
     fn hide(&mut self, ctx: &egui::Context) {
-        self.hidden = true;
+        self.set_hidden(true);
         self.refusal = None;
         self.confirm = None;
         self.refocus_face_lost = false;
@@ -5067,7 +5286,7 @@ impl App {
     /// (`window_delegate.rs`), so both are undone before `Focus`, and
     /// egui-winit applies commands in order.
     fn show_window(&mut self, ctx: &egui::Context) {
-        self.hidden = false;
+        self.set_hidden(false);
         self.ever_shown = true;
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         self.set_window_visible(ctx, true);
@@ -5646,7 +5865,8 @@ fn take_command_w(ui: &Ui) -> bool {
 /// its node is live) is given. Returns what the user did in the bar, in
 /// the Settings list (nothing elsewhere), and what was asked on 만든이,
 /// 버전 or 오픈소스 라이선스 (nothing elsewhere).
-/// Settings shows the camera group first when `camera` is given.
+/// Settings shows the camera group first when `camera` is given, and the
+/// note `note` (an id) under 자동 업데이트 when given.
 /// Paints nothing below the bar for [`Screen::Main`], which is
 /// never passed.
 fn paint_sub(
@@ -5656,7 +5876,13 @@ fn paint_sub(
     screen: Screen,
     facts: &Facts,
     // `covering` stands last: the repository's convention scan refuses it before a comma.
-    (user, camera, enabled, covering): (&UserSettings, Option<CameraSection<'_>>, bool, Covering),
+    (user, camera, enabled, note, covering): (
+        &UserSettings,
+        Option<CameraSection<'_>>,
+        bool,
+        Option<&'static str>,
+        Covering,
+    ),
     update: Option<&ResultShown>,
 ) -> (BarOutput, SettingsOutput, Option<AboutAction>) {
     chrome::frame(ui, system);
@@ -5693,7 +5919,7 @@ fn paint_sub(
                 Screen::Settings => {
                     // The 자동 업데이트 group where the system offers it.
                     let auto_update = platform::auto_update(system);
-                    let shown = (user, camera, auto_update, covering);
+                    let shown = (user, camera, auto_update, note, covering);
                     let warning = warning.as_deref();
                     let list = settings_view(ui, strings, shown, language, warning, enabled);
                     (list, None)

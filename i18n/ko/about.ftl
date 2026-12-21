@@ -105,6 +105,12 @@ about-update-outcome-in-use = 가림 카메라를 쓰는 프로그램이 있어�
 about-update-outcome-failed = 업데이트가 끝나지 않았어요. 릴리스 페이지의 설치 프로그램을 실행하세요.
 # draft (update on Windows): not yet confirmed by the maintainer
 about-update-outcome-unknown = 업데이트가 끝나지 않았어요.
+# The row over the preview before Garim installs an update by itself on
+# Windows, and its button.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-notice = { $version } 버전을 곧 설치해요.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-notice-skip = 이 버전 건너뛰기
 # The last window, shown when an update left no Garim at its path.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-last-title = 가림을 다시 설치해 주세요

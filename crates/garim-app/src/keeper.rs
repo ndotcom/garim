@@ -1858,6 +1858,14 @@ impl Keeper {
         }
     }
 
+    /// The lock state [`Keeper::set_locked`] last stored; `false` when no
+    /// call came (macOS and Linux, which do not watch the lock). A short
+    /// lock, as [`Keeper::readers_taken`]; never waits behind a start, a
+    /// stop or a join.
+    pub fn locked(&self) -> bool {
+        self.shared.lock().locked
+    }
+
     /// What the window needs for one pass. Never waits behind a start, a
     /// stop or a join: the status, the signals and the loop's `reopening`
     /// are read after the lock is released.
