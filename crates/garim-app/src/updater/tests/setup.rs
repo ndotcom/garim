@@ -81,7 +81,17 @@ fn open() -> Rows {
         release: true,
         setup_running: false,
         file_ready: true,
-        readers: ReaderCount::Known(0),
+        readers_now: ReaderCount::Known(0),
+        readers_last: ReaderCount::Known(0),
+    }
+}
+
+/// `open()` with both counts set to `readers`.
+fn reading(readers: ReaderCount) -> Rows {
+    Rows {
+        readers_now: readers,
+        readers_last: readers,
+        ..open()
     }
 }
 
@@ -121,10 +131,7 @@ fn waiting(fake: &mut Fake) -> Setup {
 /// A machine that stayed open on Setup's signal (a known reader).
 fn stayed(fake: &mut Fake) -> Setup {
     let mut setup = waiting(fake);
-    let rows = Rows {
-        readers: ReaderCount::Known(1),
-        ..open()
-    };
+    let rows = reading(ReaderCount::Known(1));
     setup.step(&rows, Some(&file()), signal(), fake);
     assert_eq!(setup.phase(), &Phase::Stayed { file: file() });
     setup
@@ -139,7 +146,7 @@ fn a_press_is_held_only_by_place_release_waiting_file_and_a_known_reader() {
         (|r| r.release = false, Held::NotRelease),
         (|r| r.setup_running = true, Held::Waiting),
         (|r| r.file_ready = false, Held::NoFile),
-        (|r| r.readers = ReaderCount::Known(1), Held::Reader),
+        (|r| r.readers_now = ReaderCount::Known(1), Held::Reader),
     ];
     for (at, (change, held)) in rows.iter().enumerate() {
         let mut alone = open();
@@ -156,10 +163,7 @@ fn a_press_is_held_only_by_place_release_waiting_file_and_a_known_reader() {
 
 #[test]
 fn an_unknown_count_does_not_hold_a_press() {
-    let rows = Rows {
-        readers: ReaderCount::Unknown,
-        ..open()
-    };
+    let rows = reading(ReaderCount::Unknown);
     assert_eq!(may_start(&rows), Ok(()));
     let mut fake = Fake::default();
     let mut setup = Setup::default();
@@ -212,10 +216,7 @@ fn a_press_with_no_ready_file_or_a_held_row_is_refused() {
         ..open()
     };
     setup.step(&no_file, None, press(), &mut fake);
-    let reader = Rows {
-        readers: ReaderCount::Known(2),
-        ..open()
-    };
+    let reader = reading(ReaderCount::Known(2));
     setup.step(&reader, Some(&file()), press(), &mut fake);
     assert_eq!(
         fake.calls,
@@ -252,7 +253,7 @@ fn the_signal_closes_on_zero_and_on_unknown_and_stays_on_a_known_reader() {
     for readers in [ReaderCount::Known(0), ReaderCount::Unknown] {
         let mut fake = Fake::default();
         let mut setup = waiting(&mut fake);
-        let rows = Rows { readers, ..open() };
+        let rows = reading(readers);
         setup.step(&rows, Some(&file()), signal(), &mut fake);
         assert_eq!(
             setup.phase(),
@@ -271,12 +272,47 @@ fn a_host_that_stayed_does_not_close_later() {
     let mut fake = Fake::default();
     let mut setup = stayed(&mut fake);
     for readers in [ReaderCount::Known(0), ReaderCount::Unknown] {
-        let rows = Rows { readers, ..open() };
+        let rows = reading(readers);
         setup.step(&rows, Some(&file()), signal(), &mut fake);
         setup.step(&rows, Some(&file()), Events::default(), &mut fake);
     }
     assert_eq!(setup.phase(), &Phase::Stayed { file: file() });
     assert!(fake.calls.is_empty());
+}
+
+/// The press reads `readers_now` only and the signal `readers_last` only:
+/// a reader known to one and not the other holds or keeps by that one.
+#[test]
+fn the_press_reads_the_aged_count_and_the_signal_the_last_one() {
+    let last_only = Rows {
+        readers_now: ReaderCount::Unknown,
+        readers_last: ReaderCount::Known(1),
+        ..open()
+    };
+    let now_only = Rows {
+        readers_now: ReaderCount::Known(1),
+        readers_last: ReaderCount::Known(0),
+        ..open()
+    };
+    assert_eq!(may_start(&last_only), Ok(()));
+    assert_eq!(may_start(&now_only), Err(Held::Reader));
+    let mut fake = Fake::default();
+    let mut setup = Setup::default();
+    setup.step(&last_only, Some(&file()), press(), &mut fake);
+    assert_eq!(setup.phase(), &Phase::Waiting { file: file() });
+    fake.calls.clear();
+    setup.step(&last_only, Some(&file()), signal(), &mut fake);
+    assert_eq!(setup.phase(), &Phase::Stayed { file: file() });
+    assert!(fake.calls.is_empty());
+    let mut setup = waiting(&mut fake);
+    let closes = Rows {
+        readers_now: ReaderCount::Known(1),
+        readers_last: ReaderCount::Unknown,
+        ..open()
+    };
+    setup.step(&closes, Some(&file()), signal(), &mut fake);
+    assert_eq!(setup.phase(), &Phase::Closing { file: file() });
+    assert_eq!(fake.calls, [Call::Exit]);
 }
 
 #[test]

@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use super::manifest::{MAX_PAYLOAD, Payload, Target, is_file_name, is_sha256};
 use super::setup::Ended as SetupEnded;
 use super::{FailureKind, Found, GetBody, MAX_REDIRECTS, Opened, Version, fetch, redirect};
-use crate::platform;
+use crate::platform::{self, OpenHeld};
 
 /// The size of one read of the body.
 const CHUNK: usize = 64 * 1024;
@@ -407,11 +407,14 @@ pub(crate) type SetupWait = Box<dyn FnOnce() -> std::io::Result<Option<i32>> + S
 /// Setup with the held handle; then the thread waits for it. Every system
 /// call comes in as `open` and `start` (`platform`'s, in the product).
 ///
-/// `Changed` when the file is gone, cannot be read through the handle, or
-/// is not the record's (it is then removed, best effort, after the handle
-/// is dropped); `StartFailed` when it cannot be opened for any other reason
-/// (another program holds it; the file is kept) and when Setup cannot be
-/// started; `Exited` with Setup's code
+/// The open: [`OpenHeld::Busy`] (another program has the file open, a
+/// sharing or lock violation on Windows) is `StartFailed` with the file
+/// kept, since a later press may find it free. [`OpenHeld::Gone`] and
+/// [`OpenHeld::Other`] (an error a later press would meet again, such as
+/// access denied) are `Changed`, the file removed if it can be. Then
+/// `Changed` when the file cannot be read through the handle or is not the
+/// record's (removed, best effort, after the handle is dropped);
+/// `StartFailed` when Setup cannot be started; `Exited` with Setup's code
 /// (`None` when the wait failed). `None` when `stop` was set: from then on
 /// nothing is started, removed or reported, since the window is quitting.
 /// The start is made inside the stop's lock, so a stop that returned has
@@ -419,7 +422,7 @@ pub(crate) type SetupWait = Box<dyn FnOnce() -> std::io::Result<Option<i32>> + S
 pub(crate) fn setup_job(
     path: &Path,
     file: &UpdateFile,
-    open: &dyn Fn(&Path) -> std::io::Result<File>,
+    open: &dyn Fn(&Path) -> Result<File, OpenHeld>,
     start: &dyn Fn(&File, &Path) -> std::io::Result<SetupWait>,
     stop: &Stop,
 ) -> Option<SetupEnded> {
@@ -428,11 +431,8 @@ pub(crate) fn setup_job(
             let same = open_file_matches(&mut held, &file.sha256).unwrap_or(false);
             same.then_some(held)
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => None,
-        // Another program holds the file (a scanner looking at a new
-        // file gives a sharing violation): nothing was learnt about its
-        // bytes, so it is kept and a press may try again.
-        Err(_) => return Some(SetupEnded::StartFailed),
+        Err(OpenHeld::Busy) => return Some(SetupEnded::StartFailed),
+        Err(OpenHeld::Gone | OpenHeld::Other) => None,
     };
     let Some(held) = held else {
         // The handle, if any, is closed above: a held file cannot be

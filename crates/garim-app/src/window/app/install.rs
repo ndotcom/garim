@@ -1370,7 +1370,8 @@ impl App {
             release: self.release,
             setup_running: false,
             file_ready: matches!(self.download, Download::Ready { .. }),
-            readers: self.setup_readers(),
+            readers_now: self.setup_readers_now(),
+            readers_last: self.setup_readers_last(),
         };
         let ready = match &self.download {
             Download::Ready { file, .. } => Some(file.clone()),

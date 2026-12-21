@@ -641,7 +641,8 @@ fn a_windows_file_name_ends_in_exe_and_a_macos_one_in_zip() {
 }
 
 /// Windows opens a device, not a file, for a name whose stem before the
-/// first dot is a device name, in any letter case: such a Setup name is
+/// first dot is a device name (COM and LPT with any one digit, 0 to 9), in
+/// any letter case: such a Setup name is
 /// refused. A zip's name is not Windows' and keeps its rule.
 #[test]
 fn a_windows_device_name_is_not_a_setup_name() {
@@ -650,6 +651,8 @@ fn a_windows_device_name_is_not_a_setup_name() {
         "NUL.exe",
         "COM1.exe",
         "com9.exe",
+        "COM0.exe",
+        "lpt0.exe",
         "lpt1.exe",
         "LPT9.exe",
         "con.setup.exe",

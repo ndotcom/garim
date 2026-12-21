@@ -31520,12 +31520,11 @@ fn closing_on_the_signal_does_not_ask_the_trays_quit_question() {
     ));
 }
 
-/// The reader count the Setup machine reads is the aged one: a known
-/// reader copied longer ago than the watch's bound is not known, so it
-/// neither holds a press nor keeps Garim open on Setup's signal; a fresh
-/// one holds the press.
+/// The press reads the aged count: a known reader copied longer ago than
+/// the watch's bound is not known and does not hold a press (Setup makes
+/// its own check); a fresh one holds it.
 #[test]
-fn a_stale_known_reader_does_not_hold_a_press_or_keep_the_host() {
+fn a_stale_known_reader_does_not_hold_a_press() {
     let bound = || Some(Duration::from_secs(2));
     let long_ago = Instant::now()
         .checked_sub(Duration::from_secs(60))
@@ -31537,9 +31536,6 @@ fn a_stale_known_reader_does_not_hold_a_press_or_keep_the_host() {
     rig.press();
     rig.pass();
     assert_eq!(take_setup_spawns(), 1);
-    rig.signal();
-    let sent = rig.pass();
-    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
     let mut fresh = windows_rig("fresh-reader");
     fresh.app.install_seam.stale_after = bound;
     fresh.ready();
@@ -31548,6 +31544,29 @@ fn a_stale_known_reader_does_not_hold_a_press_or_keep_the_host() {
     fresh.pass();
     assert_eq!(take_setup_spawns(), 0);
     assert_eq!(fresh.app.setup_line, Some(Line::ReaderHolds));
+}
+
+/// The signal reads the last count the keeper copied, whatever its age:
+/// while the keeper's turn is held up past the bound (a camera switch), a
+/// reader it last counted still keeps Garim open, since closing under a
+/// reader takes its picture away and staying costs only a refused install.
+#[test]
+fn a_known_reader_older_than_the_bound_still_keeps_the_host_on_the_signal() {
+    let long_ago = Instant::now()
+        .checked_sub(Duration::from_secs(60))
+        .expect("an earlier instant");
+    let mut rig = windows_rig("old-reader-signal");
+    rig.app.install_seam.stale_after = || Some(Duration::from_secs(2));
+    rig.ready();
+    readers_at(ReaderCount::Known(0), Some(Instant::now()));
+    rig.press();
+    rig.pass();
+    assert_eq!(take_setup_spawns(), 1);
+    readers_at(ReaderCount::Known(1), Some(long_ago));
+    rig.signal();
+    let sent = rig.pass();
+    assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert_eq!(rig.app.setup_line, Some(Line::Stayed));
 }
 
 /// Garim's exit sets the stop and does not wait for a Setup that runs:
@@ -31574,7 +31593,7 @@ fn an_exit_while_setup_runs_does_not_wait_for_setup() {
         crate::updater::setup_job(
             &job.path,
             &job.file,
-            &|path| fs::File::open(path),
+            &crate::platform::open_held,
             &start,
             &job.stop,
         )
@@ -31582,6 +31601,8 @@ fn an_exit_while_setup_runs_does_not_wait_for_setup() {
     rig.app.setup_seam.spawn = setup_joinable;
     rig.press();
     rig.pass();
+    // A Setup thread that was never spawned fails here, not in a hang below.
+    assert_eq!(take_setup_spawns(), 1);
     in_wait.recv().expect("Setup's wait began");
     // Setup waits with the stop's lock free, so the exit's stop does not
     // wait for it (it would hang here otherwise).
@@ -31593,28 +31614,30 @@ fn an_exit_while_setup_runs_does_not_wait_for_setup() {
 }
 
 /// A host that stayed on Setup's signal (a program read Garim Camera)
-/// says so, and when Setup then ends, says it refused, with the releases
-/// row and Install enabled for another press.
+/// says so, and when Setup then ends, with any code, says it refused, with
+/// the releases row and Install enabled for another press.
 #[test]
 fn a_host_that_stayed_shows_refused_with_the_releases_row_when_setup_ends() {
-    let mut rig = windows_rig("stayed");
-    rig.app.install_seam.stale_after = || Some(Duration::from_secs(2));
-    *rig.end.lock().expect("the end") = Some(SetupEnded::Exited(Some(7)));
-    rig.ready();
-    readers_at(ReaderCount::Known(0), Some(Instant::now()));
-    rig.press();
-    rig.pass();
-    readers_at(ReaderCount::Known(1), Some(Instant::now()));
-    rig.signal();
-    let sent = rig.pass();
-    assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
-    assert_eq!(rig.app.setup_line, Some(Line::Stayed));
-    run_held_setup();
-    rig.pass();
-    assert_eq!(rig.app.setup_line, Some(Line::Refused));
-    let shown = rig.app.update_look().expect("the rows");
-    assert!(info_view::releases_shown(&shown));
-    assert_eq!(info_view::install_enabled(&shown), Some(true));
+    for code in [7, 0] {
+        let mut rig = windows_rig(&format!("stayed-{code}"));
+        rig.app.install_seam.stale_after = || Some(Duration::from_secs(2));
+        *rig.end.lock().expect("the end") = Some(SetupEnded::Exited(Some(code)));
+        rig.ready();
+        readers_at(ReaderCount::Known(0), Some(Instant::now()));
+        rig.press();
+        rig.pass();
+        readers_at(ReaderCount::Known(1), Some(Instant::now()));
+        rig.signal();
+        let sent = rig.pass();
+        assert!(!sent.contains(&ViewportCommand::Close), "{code}: {sent:?}");
+        assert_eq!(rig.app.setup_line, Some(Line::Stayed), "{code}");
+        run_held_setup();
+        rig.pass();
+        assert_eq!(rig.app.setup_line, Some(Line::Refused), "{code}");
+        let shown = rig.app.update_look().expect("the rows");
+        assert!(info_view::releases_shown(&shown), "{code}");
+        assert_eq!(info_view::install_enabled(&shown), Some(true), "{code}");
+    }
 }
 
 /// A quit while the Setup thread is between its hash and its start: the
@@ -31631,7 +31654,7 @@ fn a_quit_during_the_second_hash_starts_no_setup() {
         let open = |path: &Path| {
             // Held here until the test has quit.
             let _ = gate_in.lock().expect("the gate").recv();
-            fs::File::open(path)
+            crate::platform::open_held(path)
         };
         let start = |_held: &fs::File, _path: &Path| {
             counted.fetch_add(1, Ordering::SeqCst);
@@ -31654,7 +31677,7 @@ fn a_file_that_is_gone_at_the_second_hash_is_changed() {
     let mut rig = windows_rig("gone");
     rig.ready();
     rig.app.setup_seam.run = Arc::new(|job| {
-        let open = |_: &Path| Err(io::ErrorKind::NotFound.into());
+        let open = |_: &Path| Err(crate::platform::OpenHeld::Gone);
         let start = |_: &fs::File, _: &Path| Err(io::Error::other("never"));
         crate::updater::setup_job(&job.path, &job.file, &open, &start, &job.stop)
     });
@@ -31668,14 +31691,14 @@ fn a_file_that_is_gone_at_the_second_hash_is_changed() {
 }
 
 /// A file another program holds open (a scanner looking at the new file)
-/// cannot be opened held: nothing is installed, the file stays ready and
-/// is not refused, and a press may try again.
+/// is busy: nothing is installed, the file stays ready and is not refused,
+/// and a press may try again.
 #[test]
-fn a_file_that_cannot_be_opened_is_not_installed_and_is_kept() {
+fn a_busy_file_is_not_installed_and_is_kept() {
     let mut rig = windows_rig("busy-file");
     rig.ready();
     rig.app.setup_seam.run = Arc::new(|job| {
-        let open = |_: &Path| Err(io::Error::other("a sharing violation"));
+        let open = |_: &Path| Err(crate::platform::OpenHeld::Busy);
         let start = |_: &fs::File, _: &Path| Err(io::Error::other("never"));
         crate::updater::setup_job(&job.path, &job.file, &open, &start, &job.stop)
     });

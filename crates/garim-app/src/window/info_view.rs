@@ -1399,7 +1399,7 @@ mod tests {
             run,
             phase,
             last,
-            readers,
+            readers_now: readers,
         };
         let none = ReaderCount::Known(0);
         let one = ReaderCount::Known(1);

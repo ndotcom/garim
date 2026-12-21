@@ -1360,6 +1360,9 @@ mod tests {
         let exe = std::env::current_exe().expect("the test binary");
         std::fs::copy(&exe, &copy).expect("a copy");
         let held = super::super::open_held(&copy).expect("held");
+        // The hold is in force: a write-open is a sharing violation.
+        let write = std::fs::OpenOptions::new().write(true).open(&copy);
+        assert_eq!(write.err().and_then(|error| error.raw_os_error()), Some(32));
         let output = setup_command(&copy, r"Local\me.netwalk.garim.update-held", 1)
             .arg("--exact")
             .arg("platform::windows::tests::setup_gets_its_five_arguments_in_order_each_as_one")

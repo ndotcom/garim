@@ -2134,25 +2134,51 @@ pub fn start_setup(file: &File, path: &Path, event: &str, host_pid: u32) -> io::
     }
 }
 
+/// Why [`open_held`] could not open a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenHeld {
+    /// The file is not there.
+    Gone,
+    /// Another program has it open (Windows' sharing or lock violation):
+    /// a later try may succeed.
+    Busy,
+    /// Any other error, one a later try would likely meet again.
+    Other,
+}
+
 /// Opens `path` for reading so that, on Windows, no other program may
 /// write, replace or remove it while the handle lives (only reading is
 /// shared); elsewhere a plain read-open.
 ///
 /// # Errors
 ///
-/// The system's error when the file cannot be opened, among them a
-/// sharing violation when another program has it open for writing.
-pub fn open_held(path: &Path) -> io::Result<File> {
+/// The system's error, classed: [`OpenHeld::Gone`] for a missing file,
+/// [`OpenHeld::Busy`] for a sharing or lock violation (Windows only),
+/// [`OpenHeld::Other`] for anything else.
+pub fn open_held(path: &Path) -> Result<File, OpenHeld> {
     #[cfg(windows)]
-    {
+    let opened = {
         use std::os::windows::fs::OpenOptionsExt as _;
         std::fs::OpenOptions::new()
             .read(true)
             .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
             .open(path)
-    }
+    };
     #[cfg(not(windows))]
-    File::open(path)
+    let opened = File::open(path);
+    opened.map_err(|error| open_held_class(&error))
+}
+
+/// [`open_held`]'s classing of `error`. Windows' `ERROR_SHARING_VIOLATION`
+/// (32) and `ERROR_LOCK_VIOLATION` (33) are `Busy` there only.
+fn open_held_class(error: &io::Error) -> OpenHeld {
+    if error.kind() == io::ErrorKind::NotFound {
+        OpenHeld::Gone
+    } else if cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)) {
+        OpenHeld::Busy
+    } else {
+        OpenHeld::Other
+    }
 }
 
 /// Whether, on `system`, this build may install an update itself: macOS
@@ -4244,6 +4270,32 @@ mod windows_update_tests {
         let path = dir.join("Garim-setup.exe");
         fs::write(&path, bytes).unwrap();
         (scratch, path)
+    }
+
+    /// A missing file is `Gone`; on Windows a sharing or lock violation
+    /// (raw errors 32 and 33) is `Busy`; everything else, and those two
+    /// numbers off Windows, is `Other`.
+    #[test]
+    fn an_open_error_is_classed_gone_busy_or_other() {
+        let class = |error: io::Error| open_held_class(&error);
+        assert_eq!(class(io::ErrorKind::NotFound.into()), OpenHeld::Gone);
+        assert_eq!(
+            class(io::ErrorKind::PermissionDenied.into()),
+            OpenHeld::Other
+        );
+        assert_eq!(class(io::Error::other("x")), OpenHeld::Other);
+        let busy = if cfg!(windows) {
+            OpenHeld::Busy
+        } else {
+            OpenHeld::Other
+        };
+        for code in [32, 33] {
+            assert_eq!(class(io::Error::from_raw_os_error(code)), busy, "{code}");
+        }
+        assert_eq!(class(io::Error::from_raw_os_error(5)), OpenHeld::Other);
+        let (_scratch, path) = file_holding("gone", b"x");
+        fs::remove_file(&path).unwrap();
+        assert_eq!(open_held(&path).err(), Some(OpenHeld::Gone));
     }
 
     #[test]

@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use ureq::http::Uri;
 
 use crate::instance::tests::Scratch;
+use crate::platform::OpenHeld;
 use crate::updater::download::{
     DOWNLOAD_DEADLINE, DownloadError, SetupWait, Stop, Wanted, download, download_update,
     file_matches, open_file_matches, setup_job, update_file,
@@ -1726,7 +1727,7 @@ fn run_setup(
     setup_job(
         path,
         file,
-        &|path| fs::File::open(path),
+        &crate::platform::open_held,
         &|held, path| fake.start(held, path),
         stop,
     )
@@ -1761,18 +1762,17 @@ fn a_changed_file_is_removed_and_reported_changed_without_a_start() {
     assert!(!path.exists());
 }
 
-/// Any open error but a missing file (another program holding the file:
-/// a sharing violation) is a start that failed: the file is kept, so a
-/// press may try again.
+/// A busy file (another program has it open: a sharing violation) is a
+/// start that failed: the file is kept, so a press may try again.
 #[test]
-fn an_open_that_fails_otherwise_starts_nothing_and_keeps_the_file() {
+fn a_busy_file_starts_nothing_and_is_kept() {
     let bytes = body(1000);
     let (_scratch, path) = file_holding("setup-busy", &bytes);
     let fake = FakeStart::new(Some(0));
     let ended = setup_job(
         &path,
         &setup_record(&bytes),
-        &|_| Err(io::ErrorKind::PermissionDenied.into()),
+        &|_| Err(OpenHeld::Busy),
         &|held, path| fake.start(held, path),
         &Stop::new(),
     );
@@ -1781,12 +1781,39 @@ fn an_open_that_fails_otherwise_starts_nothing_and_keeps_the_file() {
     assert!(path.exists());
 }
 
+/// An open refused for a reason that a later press would meet again
+/// (access denied, a scanner that blocks the file for good) is not a
+/// busy file: the file is removed if it can be and the answer is
+/// `Changed`, so no press answers "not installed" for ever.
+#[test]
+fn an_open_refused_for_good_is_changed() {
+    let bytes = body(1000);
+    let (_scratch, path) = file_holding("setup-refused", &bytes);
+    let fake = FakeStart::new(Some(0));
+    let ended = setup_job(
+        &path,
+        &setup_record(&bytes),
+        &|_| Err(OpenHeld::Other),
+        &|held, path| fake.start(held, path),
+        &Stop::new(),
+    );
+    assert_eq!(ended, Some(SetupEnded::Changed));
+    assert_eq!(fake.started.get(), 0);
+    assert!(!path.exists());
+}
+
 #[test]
 fn a_file_that_is_gone_is_changed() {
     let scratch = Scratch::new("setup-missing");
     let path = scratch.dir().join("Garim-0.2.0-windows-x64-setup.exe");
     let fake = FakeStart::new(Some(0));
-    let ended = run_setup(&path, &setup_record(b"x"), &fake, &Stop::new());
+    let ended = setup_job(
+        &path,
+        &setup_record(b"x"),
+        &|_| Err(OpenHeld::Gone),
+        &|held, path| fake.start(held, path),
+        &Stop::new(),
+    );
     assert_eq!(ended, Some(SetupEnded::Changed));
     assert_eq!(fake.started.get(), 0);
 }
@@ -1806,7 +1833,7 @@ fn the_setup_job_starts_setup_inside_the_stops_lock() {
     let ended = setup_job(
         &path,
         &setup_record(&bytes),
-        &|path| fs::File::open(path),
+        &crate::platform::open_held,
         &start,
         &stop,
     );

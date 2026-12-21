@@ -43,7 +43,15 @@ pub(crate) struct Rows {
     pub setup_running: bool,
     /// The found version's file is downloaded and verified.
     pub file_ready: bool,
-    pub readers: ReaderCount,
+    /// The count a PRESS reads: known only when copied within the watch's
+    /// bound. A stale known reader must not hold a press for good; Setup's
+    /// own check before it installs is the authority.
+    pub readers_now: ReaderCount,
+    /// The count SETUP'S SIGNAL reads: the last one copied, whatever its
+    /// age. Staying open wrongly costs a refused install; closing wrongly
+    /// takes a reader's picture away (the copy ages while the keeper's turn
+    /// is held up, as in a camera switch).
+    pub readers_last: ReaderCount,
 }
 
 /// Why a press does not start Setup: the first failing row, in this order.
@@ -65,7 +73,7 @@ pub(crate) fn may_start(rows: &Rows) -> Result<(), Held> {
         (rows.release, Held::NotRelease),
         (!rows.setup_running, Held::Waiting),
         (rows.file_ready, Held::NoFile),
-        (!known_reader(rows.readers), Held::Reader),
+        (!known_reader(rows.readers_now), Held::Reader),
     ];
     match rows_in_order.into_iter().find(|(passes, _)| !passes) {
         Some((_, held)) => Err(held),
@@ -74,8 +82,9 @@ pub(crate) fn may_start(rows: &Rows) -> Result<(), Held> {
 }
 
 /// Whether Garim stays open on Setup's signal: only when a program is
-/// known to be reading Garim Camera. An unknown count closes, as the
-/// signal comes after Setup's own check.
+/// known to be reading Garim Camera by the last count copied
+/// ([`Rows::readers_last`]). An unknown count closes, as the signal comes
+/// after Setup's own check.
 pub(crate) fn stays_on_signal(readers: ReaderCount) -> bool {
     known_reader(readers)
 }
@@ -170,7 +179,7 @@ impl Setup {
     ) {
         let left = events.ended.is_some_and(|ended| self.end(ended, parts));
         if events.signal && !left {
-            self.on_signal(rows.readers, parts);
+            self.on_signal(rows.readers_last, parts);
         }
         if events.install_pressed {
             self.press(rows, ready, parts);
@@ -291,7 +300,9 @@ pub(crate) struct Facts<'a> {
     pub run: &'a RunFacts<'a>,
     pub phase: &'a Phase,
     pub last: Option<Exit>,
-    pub readers: ReaderCount,
+    /// The press's count ([`Rows::readers_now`]): the reader row shows
+    /// what a press would meet.
+    pub readers_now: ReaderCount,
 }
 
 /// What 버전 shows, by the first rule that holds: not this copy; a start
@@ -361,7 +372,7 @@ fn ready_shown(version: Version, facts: &Facts<'_>) -> Shown {
             InstallShown::Failed(InstallRetry::Again, version),
             Some(SetupLine::Refused),
         )
-    } else if known_reader(facts.readers) {
+    } else if known_reader(facts.readers_now) {
         (
             InstallShown::ReadyHeld(version),
             Some(SetupLine::ReaderHolds),

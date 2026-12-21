@@ -331,9 +331,12 @@ mod tests {
         fs::create_dir(dir.join("stuck.exe")).unwrap();
         fs::write(dir.join("stuck.exe").join("inside"), b"x").unwrap();
         // macOS's names: nothing on Windows makes them, and the shared
-        // sweep removes such a directory with its tree there too.
-        fs::create_dir(dir.join("new")).unwrap();
-        fs::write(dir.join("new").join("inside"), b"x").unwrap();
+        // sweep removes such a directory with its tree there too, in any
+        // letter case.
+        for known in ["new", "OLD"] {
+            fs::create_dir(dir.join(known)).unwrap();
+            fs::write(dir.join(known).join("inside"), b"x").unwrap();
+        }
         #[cfg(windows)]
         let held = {
             fs::write(dir.join("held.exe"), b"x").unwrap();
@@ -344,10 +347,10 @@ mod tests {
         #[cfg(windows)]
         {
             drop(held);
-            assert_eq!(result, done(3, 2, 4));
+            assert_eq!(result, done(4, 2, 4));
         }
         #[cfg(not(windows))]
-        assert_eq!(result, done(3, 1, 4));
+        assert_eq!(result, done(4, 1, 4));
         let mut left = vec![
             "Garim-1.0.2-macos-arm64.zip",
             "a.EXE",
@@ -363,6 +366,7 @@ mod tests {
         assert_eq!(names(&dir), left);
         assert!(dir.join("stuck.exe").join("inside").is_file());
         assert!(!dir.join("new").exists());
+        assert!(!dir.join("OLD").exists());
     }
 
     /// The names in `dir`, sorted.

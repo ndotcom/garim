@@ -2522,22 +2522,28 @@ impl App {
             run: &run,
             phase: self.windows_install.phase(),
             last: self.windows_install.last(),
-            readers: self.setup_readers(),
+            readers_now: self.setup_readers_now(),
         })
     }
 
-    /// The reader count the Setup machine reads, before a press and as
-    /// Setup's signal comes: `Known` only when [`App::readers_known`]
-    /// answers at this pass's clock, so a count copied longer ago than the
-    /// watch's bound neither holds a press nor keeps Garim open. Before the
-    /// first pass, and where no bound is published (Linux), `Unknown`.
-    fn setup_readers(&self) -> garim_vcam::ReaderCount {
+    /// The count a press reads (`Rows::readers_now`): `Known` only when
+    /// [`App::readers_known`] answers at this pass's clock, so a count
+    /// copied longer ago than the watch's bound does not hold a press.
+    /// Before the first pass, and where no bound is published (Linux),
+    /// `Unknown`.
+    fn setup_readers_now(&self) -> garim_vcam::ReaderCount {
         self.now_of_pass
             .and_then(|now| self.readers_known(now))
             .map_or(
                 garim_vcam::ReaderCount::Unknown,
                 garim_vcam::ReaderCount::Known,
             )
+    }
+
+    /// The count Setup's signal reads (`Rows::readers_last`): the keeper's
+    /// last copy, whatever its age.
+    fn setup_readers_last(&self) -> garim_vcam::ReaderCount {
+        (self.install_seam.readers)(&self.keeper).0
     }
 
     /// The owed automatic download, started in the first pass in which the

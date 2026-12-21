@@ -321,7 +321,7 @@ pub(crate) fn is_zip_name(name: &str) -> bool {
 
 /// [`is_zip_name`]'s rule, ending in `.exe`: a Windows Setup's name. A name
 /// whose part before the first dot is a Windows device name (CON, PRN,
-/// AUX, NUL, COM1 to COM9, LPT1 to LPT9, in any case) is refused: Windows
+/// AUX, NUL, COM0 to COM9, LPT0 to LPT9, in any case) is refused: Windows
 /// opens the device for it, not a file in the update directory.
 pub(crate) fn is_setup_name(name: &str) -> bool {
     is_plain_name_ending(name, ".exe") && !is_device_stem(name)
@@ -335,8 +335,8 @@ fn is_device_stem(name: &str) -> bool {
             | b"PRN"
             | b"AUX"
             | b"NUL"
-            | [b'C', b'O', b'M', b'1'..=b'9']
-            | [b'L', b'P', b'T', b'1'..=b'9']
+            | [b'C', b'O', b'M', b'0'..=b'9']
+            | [b'L', b'P', b'T', b'0'..=b'9']
     )
 }
 
