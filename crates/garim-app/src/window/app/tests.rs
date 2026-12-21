@@ -11485,7 +11485,11 @@ fn version_line_shown(run: &mut Reading) -> bool {
 #[test]
 fn the_place_in_applications_shows_neither() {
     let (mut run, _script) = covered_placed(Some(in_applications()));
-    let tree = drawn_covered(&mut run);
+    // The place is read over two logic passes: waited for, since the first
+    // covered picture can come on the first pass.
+    let tree = drawn_delivering(&mut run, |app, tree| {
+        covered_and_drawn(app, tree) && app.place_read().is_some()
+    });
     assert!(matches!(run.app.place, PlaceRead::Read(place) if place == in_applications()));
     assert!(!run.app.cannot_update_here());
     assert!(!has_cannot_update(&run.app, &tree));
@@ -11616,7 +11620,11 @@ fn closing_a_notice_strip_or_the_guide_does_not_close_it() {
         Some(elsewhere()),
     );
     let notice = run.app.strings.label("state-strip-other-feeder");
-    let tree = drawn_until(&mut run, |_, tree| tree.texts().contains(&notice));
+    // The place is read over two logic passes: waited for, since the notice
+    // can be drawn on the first pass.
+    let tree = drawn_until(&mut run, |app, tree| {
+        tree.texts().contains(&notice) && app.place_read().is_some()
+    });
     assert!(run.app.cannot_update_here(), "the premise");
     let at = close_button(&run.app, &tree);
     click(&run.ctx, at, |ui| run.app.both(ui));
