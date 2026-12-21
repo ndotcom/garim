@@ -173,10 +173,15 @@ fn open_window(
     );
     // Decodes the compiled-in keys and nothing else: no client, no
     // connection; 버전 draws the row when the keys decode (ADR-0026). The
-    // system's answer on the automatic check is passed in as a value.
-    let updates = garim_app::updater::UpdateHandle::new(garim_app::platform::auto_update(
-        garim_app::platform::SYSTEM,
-    ));
+    // system's answers on the automatic check and on which table of the
+    // manifest this build reads are passed in as values.
+    let updates = garim_app::updater::UpdateHandle::new(
+        garim_app::platform::auto_update(garim_app::platform::SYSTEM),
+        garim_app::platform::manifest_target(
+            garim_app::platform::SYSTEM,
+            garim_app::platform::ARCH,
+        ),
+    );
     // Only a start that opens the window's loop reaches this, so a start by
     // the camera that hands over never begins the check (ADR-0029).
     garim_app::platform::start_self_check(updates.self_check());
@@ -823,7 +828,9 @@ mod tests {
             let body = &file[start..end];
             let bound = body.find(concat!(
                 "letupdates=garim_app::updater::Update",
-                "Handle::new(garim_app::platform::auto_update(garim_app::platform::SYSTEM,));"
+                "Handle::new(garim_app::platform::auto_update(garim_app::platform::SYSTEM),",
+                "garim_app::platform::manifest_target(garim_app::platform::SYSTEM,",
+                "garim_app::platform::ARCH,),);"
             ));
             let started = body.find("garim_app::platform::start_self_check(updates.self_check());");
             let parts = body.find("letparts=garim_app::window::Parts{");

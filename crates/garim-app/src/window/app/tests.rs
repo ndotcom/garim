@@ -13740,7 +13740,7 @@ fn version_over_the_products_keys_shows_the_idle_update_row() {
     for system in SYSTEMS {
         for locale in [Locale::En, Locale::Ko] {
             let (ctx, mut app) = on_screen(Screen::Version, system, locale);
-            app.updates = UpdateSeam::of(UpdateHandle::new(false));
+            app.updates = UpdateSeam::of(UpdateHandle::new(false, None));
             let product = pass_of(&ctx, &mut app);
             check_button(&product, &app);
             for text in every_result_text(&app) {

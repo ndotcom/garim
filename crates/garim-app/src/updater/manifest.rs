@@ -14,22 +14,45 @@ use minisign_verify::{PublicKey, Signature};
 use super::version::Version;
 
 /// The largest body read; a longer one is refused. A bound from the format:
-/// the signature block is under 400 bytes, the fields and the platform table
-/// under 600.
+/// the signature block is under 400 bytes, the fields and the three platform
+/// tables under 700.
 pub(crate) const MAX_BODY: usize = 4096;
 
-/// The largest signed size of the macOS file Garim will fetch: 256 MiB. A
-/// larger one is told, never fetched.
+/// The largest signed size of a file Garim will fetch: 256 MiB. A larger
+/// one is told, never fetched.
 pub(crate) const MAX_PAYLOAD: u64 = 256 * 1024 * 1024;
 
 /// The longest signed file name read, in bytes: one file name on macOS
 /// holds 255 bytes, and the download writes the name with `.part` after it.
 pub(crate) const MAX_FILE_NAME: usize = 250;
 
-/// What a verified manifest offers a Mac with Apple silicon.
+/// A build's table in the manifest: which file a build fetches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Target {
+    /// macOS; the one macOS file serves Apple silicon (an Intel Mac reads it
+    /// too, and is told it cannot install it).
+    MacosArm64,
+    /// Windows on x86-64.
+    WindowsX64,
+    /// Windows on ARM64.
+    WindowsArm64,
+}
+
+impl Target {
+    /// The table's name under `platforms`.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Target::MacosArm64 => "macos-arm64",
+            Target::WindowsX64 => "windows-x64",
+            Target::WindowsArm64 => "windows-arm64",
+        }
+    }
+}
+
+/// What a verified manifest offers one target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Payload {
-    /// No `[platforms.macos-arm64]` table: the version is told, nothing is fetched.
+    /// No table for the target: the version is told, nothing is fetched.
     None,
     /// The file to fetch, each field checked.
     File {
@@ -44,13 +67,13 @@ pub(crate) enum Payload {
     TooLarge,
 }
 
-/// Why a manifest's macOS table was not read.
+/// Why a target's table was not read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PayloadError {
     /// Not UTF-8 or not a TOML document (a duplicate key and an integer
     /// beyond 64 bits are refused by the parser as the whole document).
     NotToml,
-    /// `platforms`, or `macos-arm64` in it, holds something that is not a table.
+    /// `platforms`, or the target's key in it, holds something that is not a table.
     NotATable,
     /// `file` is missing, not a string, or breaks its rule.
     File,
@@ -70,16 +93,44 @@ pub(crate) enum ReadError {
     TooOldToRead,
 }
 
+/// Every target's table of one verified manifest, each read on its own, so
+/// that a malformed table of one target leaves the others' answers as they
+/// are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Payloads {
+    pub(crate) macos_arm64: Result<Payload, PayloadError>,
+    pub(crate) windows_x64: Result<Payload, PayloadError>,
+    pub(crate) windows_arm64: Result<Payload, PayloadError>,
+}
+
+impl Payloads {
+    /// `target`'s answer; with no target (a build that fetches nothing),
+    /// `Ok(Payload::None)`.
+    pub(crate) fn of(&self, target: Option<Target>) -> Result<Payload, PayloadError> {
+        match target {
+            None => Ok(Payload::None),
+            Some(Target::MacosArm64) => self.macos_arm64.clone(),
+            Some(Target::WindowsX64) => self.windows_x64.clone(),
+            Some(Target::WindowsArm64) => self.windows_arm64.clone(),
+        }
+    }
+}
+
 /// What a verified manifest says about the running version.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one verdict per check, moved once into what the check found"
+)]
 pub(crate) enum Verdict {
     UpToDate,
-    /// `file` is what [`macos_payload`] read from the same text; a bad
-    /// table is carried here, never turned into a refused manifest.
+    /// `files` is what [`payload_of`] read from the same text for each
+    /// target; a bad table is carried here, never turned into a refused
+    /// manifest.
     Newer {
         version: Version,
         released: String,
-        file: Result<Payload, PayloadError>,
+        files: Payloads,
     },
 }
 
@@ -120,8 +171,8 @@ pub(crate) fn verify<'a>(body: &'a [u8], keys: &[PublicKey]) -> Result<&'a [u8],
 /// [`Version`]s, and `released` a `YYYY-MM-DD` string. A running
 /// `x.y.z-anything` counts as `x.y.z` against `min_reader` and as below
 /// `x.y.z` against `version`; build metadata `+…` is dropped first. A
-/// newer verdict carries [`macos_payload`] of the same text, read after the
-/// comparison.
+/// newer verdict carries every target's [`payload_of`] of the same text,
+/// read after the comparison.
 pub(crate) fn parse_verified(manifest: &[u8], running: &str) -> Result<Verdict, ReadError> {
     let text = std::str::from_utf8(manifest).map_err(|_| ReadError::Malformed)?;
     let table: toml::Table = text.parse().map_err(|_| ReadError::Malformed)?;
@@ -152,49 +203,84 @@ pub(crate) fn parse_verified(manifest: &[u8], running: &str) -> Result<Verdict, 
         Ok(Verdict::Newer {
             version,
             released,
-            file: macos_payload(manifest),
+            files: payloads(manifest),
         })
     } else {
         Ok(Verdict::UpToDate)
     }
 }
 
-/// Reads `[platforms.macos-arm64]` from bytes [`verify`] returned; product
-/// code hands it nothing else, since the table names the file to fetch.
+/// [`payload_of`] for [`Target::MacosArm64`], from bytes [`verify`]
+/// returned (the fuzz target feeds it any bytes). Never panics, on any
+/// input.
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "the tests and the fuzz target read one table alone"
+    )
+)]
+pub(crate) fn macos_payload(verified: &[u8]) -> Result<Payload, PayloadError> {
+    payload_of(&toml_of(verified)?, Target::MacosArm64)
+}
+
+/// Every target's table of bytes [`verify`] returned, each read on its own.
+fn payloads(verified: &[u8]) -> Payloads {
+    let Ok(table) = toml_of(verified) else {
+        let not_toml = Err(PayloadError::NotToml);
+        return Payloads {
+            macos_arm64: not_toml.clone(),
+            windows_x64: not_toml.clone(),
+            windows_arm64: not_toml,
+        };
+    };
+    Payloads {
+        macos_arm64: payload_of(&table, Target::MacosArm64),
+        windows_x64: payload_of(&table, Target::WindowsX64),
+        windows_arm64: payload_of(&table, Target::WindowsArm64),
+    }
+}
+
+/// The bytes as one TOML document.
+fn toml_of(verified: &[u8]) -> Result<toml::Table, PayloadError> {
+    let text = std::str::from_utf8(verified).map_err(|_| PayloadError::NotToml)?;
+    text.parse().map_err(|_| PayloadError::NotToml)
+}
+
+/// Reads `[platforms.<target's key>]` of a verified manifest's `table`;
+/// product code hands it nothing else, since the table names the file to
+/// fetch.
 ///
 /// `Ok(Payload::None)` when there is no such table (or no `platforms`);
-/// `Ok(Payload::File)` when `file` is at most [`MAX_FILE_NAME`] bytes of
-/// ASCII letters, digits, `.`, `_` and `-` ending in `.zip`, `size` an
-/// integer above zero and at most [`MAX_PAYLOAD`], and `sha256` 64
-/// characters of `0-9a-f`; `Ok(Payload::TooLarge)` when all three are
-/// well-formed and `size` is above the ceiling. The keys are checked in the
-/// order `file`, `size`, `sha256` and the first failure is returned; the
-/// ceiling is compared last. Other tables under `platforms` and unknown keys
-/// in the table are ignored. Never panics, on any input.
-pub(crate) fn macos_payload(verified: &[u8]) -> Result<Payload, PayloadError> {
-    let text = std::str::from_utf8(verified).map_err(|_| PayloadError::NotToml)?;
-    let table: toml::Table = text.parse().map_err(|_| PayloadError::NotToml)?;
+/// `Ok(Payload::File)` when `file` passes [`is_file_name`] for `target`,
+/// `size` is an integer above zero and at most [`MAX_PAYLOAD`], and
+/// `sha256` 64 characters of `0-9a-f`; `Ok(Payload::TooLarge)` when all
+/// three are well-formed and `size` is above the ceiling. The keys are
+/// checked in the order `file`, `size`, `sha256` and the first failure is
+/// returned; the ceiling is compared last. Other tables under `platforms`
+/// and unknown keys in the table are ignored. Never panics, on any input.
+fn payload_of(table: &toml::Table, target: Target) -> Result<Payload, PayloadError> {
     let platforms = match table.get("platforms") {
         None => return Ok(Payload::None),
         Some(toml::Value::Table(platforms)) => platforms,
         Some(_) => return Err(PayloadError::NotATable),
     };
-    let mac = match platforms.get("macos-arm64") {
+    let own = match platforms.get(target.key()) {
         None => return Ok(Payload::None),
-        Some(toml::Value::Table(mac)) => mac,
+        Some(toml::Value::Table(own)) => own,
         Some(_) => return Err(PayloadError::NotATable),
     };
-    let file = match mac.get("file") {
-        Some(toml::Value::String(name)) if is_file_name(name) => name,
+    let file = match own.get("file") {
+        Some(toml::Value::String(name)) if is_file_name(name, target) => name,
         _ => return Err(PayloadError::File),
     };
-    let size = match mac.get("size") {
+    let size = match own.get("size") {
         Some(toml::Value::Integer(size)) if *size > 0 => {
             u64::try_from(*size).map_err(|_| PayloadError::Size)?
         }
         _ => return Err(PayloadError::Size),
     };
-    let sha256 = match mac.get("sha256") {
+    let sha256 = match own.get("sha256") {
         Some(toml::Value::String(hash)) if is_sha256(hash) => hash,
         _ => return Err(PayloadError::Sha256),
     };
@@ -209,12 +295,35 @@ pub(crate) fn macos_payload(verified: &[u8]) -> Result<Payload, PayloadError> {
     }
 }
 
+/// Whether `name` is a file name `target` may fetch: [`is_zip_name`] for
+/// macOS, [`is_setup_name`] for Windows.
+pub(crate) fn is_file_name(name: &str, target: Target) -> bool {
+    name_rule(target)(name)
+}
+
+/// [`is_file_name`]'s rule for `target`, as a function a caller can hold.
+pub(crate) const fn name_rule(target: Target) -> fn(&str) -> bool {
+    match target {
+        Target::MacosArm64 => is_zip_name,
+        Target::WindowsX64 | Target::WindowsArm64 => is_setup_name,
+    }
+}
+
 /// At most [`MAX_FILE_NAME`] bytes of ASCII letters, digits, `.`, `_` and
 /// `-`, ending in `.zip`: a name that cannot leave the update directory or
 /// meet one of its entries.
-pub(crate) fn is_file_name(name: &str) -> bool {
+pub(crate) fn is_zip_name(name: &str) -> bool {
+    is_plain_name_ending(name, ".zip")
+}
+
+/// [`is_zip_name`]'s rule, ending in `.exe`: a Windows Setup's name.
+pub(crate) fn is_setup_name(name: &str) -> bool {
+    is_plain_name_ending(name, ".exe")
+}
+
+fn is_plain_name_ending(name: &str, ending: &str) -> bool {
     name.len() <= MAX_FILE_NAME
-        && name.ends_with(".zip")
+        && name.ends_with(ending)
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))

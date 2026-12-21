@@ -53,6 +53,14 @@
 //! second. Any other failure to make the event ends the watch, and there
 //! is then no activation until Garim is started again. Nothing waits for
 //! the thread: dropping the watch sets its stop event and returns.
+//!
+//! The update event ([`update_event`]): made from the same pieces under a
+//! fresh name for each pressed install; a taken name is refused at once
+//! rather than waited for, the thread calls back once and ends, and
+//! dropping it waits for the thread so the name is free afterwards.
+//! Setup's command line ([`setup_command`]) needs no `unsafe`. The
+//! Program Files folder ([`program_files_dir`]) is one `RegGetValueW` for
+//! a string, into a bounded buffer.
 
 use std::iter;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -76,7 +84,10 @@ use windows_sys::Win32::System::Com::{
 use windows_sys::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE,
 };
-use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::Win32::System::Registry::{
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
+    RegGetValueW,
+};
 use windows_sys::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSFreeMemory, WTSINFOEXW,
     WTSQuerySessionInformationW, WTSSessionInfoEx,
@@ -85,8 +96,8 @@ use windows_sys::Win32::System::StationsAndDesktops::{
     GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForMultipleObjects,
-    WaitForSingleObject,
+    CREATE_DEFAULT_ERROR_MODE, CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -722,6 +733,143 @@ fn wait_for_signals(event: OwnedHandle, stop: &OwnedHandle, opened_again: &dyn F
     }
 }
 
+/// The update event's side here (`super::UpdateEvent` holds the contract):
+/// the event and the thread that waits on it. Dropping it sets the stop
+/// and waits for the thread, which closes the event as it ends, so the
+/// name is free once the drop returns.
+pub(super) struct UpdateWatch {
+    stop: OwnedHandle,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for UpdateWatch {
+    fn drop(&mut self) {
+        // SAFETY: `self.stop` is the live stop event, owned here until the
+        // end of this call; setting it only signals it.
+        let set = unsafe { SetEvent(self.stop.as_raw_handle()) };
+        if set == 0 {
+            // The thread would never wake: it is left to end with the
+            // process rather than waited for.
+            tracing::warn!("the update event's thread could not be told to stop");
+            return;
+        }
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::error!("the update event's thread panicked");
+        }
+    }
+}
+
+/// Makes the event `name` new (a name any object already holds is
+/// refused: Setup must set Garim's own event, never one another program
+/// made first) and starts "garim-update-event", which calls `on_signal`
+/// once when the event is set and then ends, or ends on the stop.
+pub(super) fn update_event(
+    name: &str,
+    on_signal: Box<dyn Fn() + Send>,
+) -> std::io::Result<UpdateWatch> {
+    let event = match make_event(name) {
+        Made::Ours(event) => event,
+        Made::Taken => return Err(std::io::ErrorKind::AlreadyExists.into()),
+        Made::Failed => return Err(std::io::Error::other("the update event could not be made")),
+    };
+    let stop = stop_event().ok_or_else(|| std::io::Error::other("no stop event"))?;
+    let thread_stop = stop.try_clone()?;
+    let thread = std::thread::Builder::new()
+        .name("garim-update-event".to_owned())
+        .spawn(move || wait_for_one_signal(&event, &thread_stop, &*on_signal))?;
+    Ok(UpdateWatch {
+        stop,
+        thread: Some(thread),
+    })
+}
+
+/// Waits on the stop and on `event`; calls `on_signal` once if `event`
+/// was set first. The stop is index 0, so with both set nothing is called.
+fn wait_for_one_signal(event: &OwnedHandle, stop: &OwnedHandle, on_signal: &dyn Fn()) {
+    let handles = [stop.as_raw_handle(), event.as_raw_handle()];
+    // SAFETY: both handles are live for the whole call (borrowed from the
+    // thread's own values), the count is the array's length, and the call
+    // only waits on them.
+    let woke = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+    if woke == WAIT_OBJECT_0 + 1 {
+        if catch_unwind(AssertUnwindSafe(on_signal)).is_err() {
+            tracing::error!("the update event's callback panicked");
+        }
+    } else if woke != WAIT_OBJECT_0 {
+        tracing::warn!("the update event's wait failed; it ends");
+    }
+}
+
+/// Setup's command line (`super::start_setup` holds the contract), built
+/// apart from the start so a test can add its own marker to it.
+pub(super) fn setup_command(
+    path: &std::path::Path,
+    event: &str,
+    host_pid: u32,
+) -> std::process::Command {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::Stdio;
+    let mut command = std::process::Command::new(path);
+    command
+        .args(super::SETUP_QUIET)
+        .arg(format!("/GARIMUPDATE={event}"))
+        .arg(format!("/GARIMHOST={host_pid}"))
+        // Not this process's error mode, which `harden` set to keep error
+        // reports from holding its memory: Setup is another program.
+        .creation_flags(CREATE_DEFAULT_ERROR_MODE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // The update directory is not left as Setup's working directory, so
+    // nothing holds it open and nothing resolves against it.
+    if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("windir")) {
+        command.current_dir(std::path::PathBuf::from(root).join("System32"));
+    }
+    command
+}
+
+/// The longest Program Files path read, in UTF-16 units with its NUL; a
+/// longer value is not read.
+const PROGRAM_FILES_UNITS: usize = 1024;
+
+/// The 64-bit Program Files folder, from the value `ProgramFilesDir` under
+/// `HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion` (the
+/// 64-bit view, so an x64 build under emulation on ARM64 reads the same
+/// folder as a native one); `None` when it cannot be read as a string that
+/// fits, or is not an absolute path.
+pub(super) fn program_files_dir() -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt as _;
+    let subkey = wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion");
+    let name = wide("ProgramFilesDir");
+    let mut buffer = [0u16; PROGRAM_FILES_UNITS];
+    let mut size = u32::try_from(size_of_val(&buffer)).ok()?;
+    // SAFETY: both names are locals, NUL-terminated, and outlive the call,
+    // which only reads them; `buffer` is a local of exactly `size` bytes,
+    // and the call writes at most that many (it answers `ERROR_MORE_DATA`
+    // rather than write more); `RRF_RT_REG_SZ` refuses any value that is
+    // not a string; the type pointer is null, which the call allows.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+            null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &raw mut size,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let written = buffer.get(..size as usize / 2)?;
+    let units = written.split(|unit| *unit == 0).next()?;
+    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(units));
+    path.is_absolute().then_some(path)
+}
+
 /// One look at the current session for the lock watch: locked, unlocked,
 /// or no answer (the call failed, or its reply was short, of another
 /// level, or neither locked nor unlocked).
@@ -1145,5 +1293,106 @@ mod tests {
         for tries in [21, 22, 1000, u32::MAX] {
             assert_eq!(pause_after(tries), Duration::from_secs(1), "{tries}");
         }
+    }
+
+    use std::io;
+
+    /// An update event on `name` with one message per callback.
+    fn update_watched(name: &str) -> io::Result<(UpdateWatch, mpsc::Receiver<()>)> {
+        let (call, calls) = mpsc::channel();
+        let on_signal = Box::new(move || {
+            let _ = call.send(());
+        });
+        update_event(name, on_signal).map(|watch| (watch, calls))
+    }
+
+    #[test]
+    fn the_update_event_is_made_new_and_a_taken_name_is_refused() {
+        let name = unique();
+        let held = an_event(&name);
+        let refused = update_watched(&name).err().map(|error| error.kind());
+        assert_eq!(refused, Some(io::ErrorKind::AlreadyExists));
+        drop(held);
+        let (first, _calls) = update_watched(&name).expect("a free name is made");
+        let again = update_watched(&name).err().map(|error| error.kind());
+        assert_eq!(again, Some(io::ErrorKind::AlreadyExists));
+        drop(first);
+        let _mutex = a_mutex(&name);
+        assert!(update_watched(&name).is_err());
+    }
+
+    #[test]
+    fn a_set_update_event_runs_the_callback_once() {
+        let name = unique();
+        let (watch, calls) = update_watched(&name).expect("an update event");
+        ask(&name);
+        assert_eq!(calls.recv_timeout(BOUND), Ok(()));
+        ask(&name);
+        drop(watch);
+        assert_eq!(calls.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn dropping_the_update_event_frees_the_name() {
+        let name = unique();
+        let (watch, _calls) = update_watched(&name).expect("an update event");
+        drop(watch);
+        assert!(matches!(make_event(&name), Made::Ours(_)));
+    }
+
+    #[test]
+    fn two_update_events_have_different_names() {
+        let first = super::super::make_update_event(Box::new(|| {})).expect("an update event");
+        let second = super::super::make_update_event(Box::new(|| {})).expect("an update event");
+        assert_ne!(first.name(), second.name());
+        // Each name is held while its event lives.
+        assert!(matches!(make_event(first.name()), Made::Taken));
+        assert!(matches!(make_event(second.name()), Made::Taken));
+    }
+
+    /// Set in the environment of the copy of this test binary that
+    /// [`setup_gets_its_five_arguments_in_order_each_as_one`] starts.
+    const ARGUMENTS_MARKER: &str = "GARIM_TEST_PRINT_SETUP_ARGUMENTS";
+
+    /// Starts this test binary again with Setup's command line and this
+    /// test's name: the copy, seeing the marker, writes its arguments (each
+    /// ended by a NUL) to standard error, which libtest leaves alone, and
+    /// returns; libtest reads the five as filters that match no test.
+    #[test]
+    fn setup_gets_its_five_arguments_in_order_each_as_one() {
+        use std::io::Write as _;
+        if std::env::var_os(ARGUMENTS_MARKER).is_some() {
+            let mut out = std::io::stderr();
+            for argument in std::env::args().skip(1) {
+                let _ = out.write_all(argument.as_bytes());
+                let _ = out.write_all(b"\0");
+            }
+            let _ = out.flush();
+            return;
+        }
+        let event = r"Local\me.netwalk.garim.update-with space";
+        let exe = std::env::current_exe().expect("the test binary");
+        let output = setup_command(&exe, event, 4321)
+            .arg("--exact")
+            .arg("platform::windows::tests::setup_gets_its_five_arguments_in_order_each_as_one")
+            .env(ARGUMENTS_MARKER, "1")
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .expect("the copy runs");
+        let text = String::from_utf8(output.stderr).expect("UTF-8");
+        let arguments: Vec<&str> = text.split('\0').collect();
+        assert_eq!(
+            arguments.get(..5),
+            Some(
+                &[
+                    "/SILENT",
+                    "/SUPPRESSMSGBOXES",
+                    "/NORESTART",
+                    r"/GARIMUPDATE=Local\me.netwalk.garim.update-with space",
+                    "/GARIMHOST=4321",
+                ][..]
+            ),
+            "{text:?}"
+        );
     }
 }

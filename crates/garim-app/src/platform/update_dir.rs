@@ -235,9 +235,10 @@ fn may_sweep(grandparent: &Path, parent: &Path, dir: &Path) -> bool {
     }
 }
 
-/// See the Unix arm. Here only that the three are real directories: no
-/// owner or mode is read, and no product path sweeps here (ADR-0029's
-/// update is macOS's).
+/// See the Unix arm. Here only that the three are real directories (a link
+/// or junction is not): no owner or access list is read. Windows' sweep
+/// comes here, for `%LOCALAPPDATA%\me.netwalk.garim\update` under the
+/// user's own profile.
 #[cfg(not(unix))]
 fn may_sweep(grandparent: &Path, parent: &Path, dir: &Path) -> bool {
     [grandparent, parent, dir]
@@ -303,7 +304,60 @@ mod tests {
     }
 
     fn swept(dir: &Path) -> Swept {
-        sweep(dir, crate::updater::is_update_file_name)
+        sweep(
+            dir,
+            crate::updater::update_file_rule(crate::updater::Target::MacosArm64),
+        )
+    }
+
+    /// Windows' sweep is this sweep with the Setup's name rule: it deletes
+    /// what carries a Setup's name (and `.part`), leaves every other name,
+    /// moves and renames nothing, and leaves the directory. A Setup's name
+    /// it cannot delete (here a directory under that name; on Windows also
+    /// a file held open) stays and makes the sweep not clean.
+    #[test]
+    fn the_windows_sweep_deletes_and_never_renames() {
+        let (_scratch, dir) = update_dir_in("windows");
+        for file in [
+            "Garim-1.0.2-windows-x64-setup.exe",
+            "Garim-1.0.2-windows-arm64-setup.exe.part",
+            "Garim-1.0.2-macos-arm64.zip",
+            "notes.txt",
+            "a.EXE",
+            "a.exe.part.part",
+        ] {
+            fs::write(dir.join(file), b"x").unwrap();
+        }
+        fs::create_dir(dir.join("stuck.exe")).unwrap();
+        fs::write(dir.join("stuck.exe").join("inside"), b"x").unwrap();
+        #[cfg(windows)]
+        let held = {
+            fs::write(dir.join("held.exe"), b"x").unwrap();
+            super::super::open_held(&dir.join("held.exe")).unwrap()
+        };
+        let rule = crate::updater::update_file_rule(crate::updater::Target::WindowsX64);
+        let result = sweep(&dir, rule);
+        #[cfg(windows)]
+        {
+            drop(held);
+            assert_eq!(result, done(2, 2, 4));
+        }
+        #[cfg(not(windows))]
+        assert_eq!(result, done(2, 1, 4));
+        let mut left = vec![
+            "Garim-1.0.2-macos-arm64.zip",
+            "a.EXE",
+            "a.exe.part.part",
+            "notes.txt",
+            "stuck.exe",
+        ];
+        if cfg!(windows) {
+            left.push("held.exe");
+            left.sort_unstable();
+        }
+        assert!(dir.is_dir());
+        assert_eq!(names(&dir), left);
+        assert!(dir.join("stuck.exe").join("inside").is_file());
     }
 
     /// The names in `dir`, sorted.

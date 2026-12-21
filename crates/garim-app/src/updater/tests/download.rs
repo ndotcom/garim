@@ -18,9 +18,9 @@ use ureq::http::Uri;
 use crate::instance::tests::Scratch;
 use crate::updater::download::{
     DOWNLOAD_DEADLINE, DownloadError, Stop, Wanted, download, download_update, file_matches,
-    update_file,
+    open_file_matches, update_file,
 };
-use crate::updater::manifest::MAX_PAYLOAD;
+use crate::updater::manifest::{MAX_PAYLOAD, Target};
 use crate::updater::{FailureKind, Found, GetBody, Opened, Version};
 
 const NAME: &str = "Garim-0.1.1-macos-arm64.zip";
@@ -189,12 +189,43 @@ fn signed(body: &[u8]) -> Signed {
 }
 
 fn wanted<'a>(file: &'a str, signed: &'a Signed) -> Wanted<'a> {
+    wanted_for(Target::MacosArm64, file, signed)
+}
+
+fn wanted_for<'a>(target: Target, file: &'a str, signed: &'a Signed) -> Wanted<'a> {
     Wanted {
         version: Version::parse("0.1.1").unwrap(),
         file,
         size: signed.size,
         sha256: &signed.sha256,
+        target,
     }
+}
+
+/// A Windows target wants a Setup's name and a Mac a zip's: the other
+/// ending is refused before anything is asked or made.
+#[test]
+fn each_target_wants_only_its_own_kind_of_file() {
+    let bytes = body(10);
+    let good = signed(&bytes);
+    let cases = [
+        (Target::MacosArm64, "Garim-0.1.1-windows-x64-setup.exe"),
+        (Target::WindowsX64, NAME),
+        (Target::WindowsArm64, NAME),
+    ];
+    for (at, (target, file)) in cases.into_iter().enumerate() {
+        let fixture = Fixture::new(&format!("target-{at}"));
+        let result = fixture.run(&wanted_for(target, file, &good), vec![served(&bytes)]);
+        assert_eq!(result, Err(DownloadError::Wanted), "{target:?} {file}");
+        assert!(fixture.asked().is_empty(), "{target:?} {file}");
+    }
+    let fixture = Fixture::new("target-windows");
+    let setup = "Garim-0.1.1-windows-x64-setup.exe";
+    let result = fixture.run(
+        &wanted_for(Target::WindowsX64, setup, &good),
+        vec![served(&bytes)],
+    );
+    assert_eq!(result, Ok(fixture.dir.join(setup)));
 }
 
 fn length(body: &[u8]) -> u64 {
@@ -825,6 +856,7 @@ fn the_signed_name_size_and_hash_are_what_is_asked_for() {
     let file = update_file(&Found::scripted(version, true)).unwrap();
     assert_eq!(file.version, version);
     assert_eq!(file.name, "Garim-0.3.0-macos-arm64.zip");
+    assert_eq!(file.target, Target::MacosArm64);
     assert_eq!(
         (file.size, file.sha256.as_str()),
         (7, "0".repeat(64).as_str())
@@ -1049,7 +1081,7 @@ fn the_scan_sees_a_caller() {
         "pub(crate) use conditions::{Asked as InstallAsked, Blocked, Snapshot, Wanted, standing};";
     let seam = format!(
         "mod fetch;\nmod download;\nmod install;\n\
-         pub(crate) use manifest::is_file_name as is_update_file_name;\n\
+         pub(crate) use manifest::name_rule as update_file_rule;\n\
          pub(crate) use conditions::{{Host, Place, shown as state_shown}};\n\
          pub(crate) use conditions::{{Extension, Fetched, RunFacts, extension_decides}};\n\
          pub(crate) use download::{{DownloadError, Stop, UpdateFile, download_update, update_file}};\n\
@@ -1075,7 +1107,7 @@ fn the_scan_sees_a_caller() {
     let reexported = "fn d() {\n    let swept = crate::platform::sweep(&dir, rule);\n}\n";
     let helper = "fn e() {\n    if !may_sweep(grandparent, parent, &dir) {}\n}\n";
     let dir = "fn f() {\n    let dir = update_dir();\n}\n";
-    let rule = "fn g() {\n    let rule = crate::updater::is_update_file_name;\n}\n";
+    let rule = "fn g() {\n    let rule = crate::updater::update_file_rule(target);\n}\n";
     let imported = "use super::update_dir::{sweep, Swept};\n";
     let unpacked = "fn h() {\n    let app = unpack_update(&zip, &dir, &mut tools)?;\n}\n";
     let ran = "fn i() {\n    let tools: &mut dyn RunTool = &mut SystemTools;\n}\n";
@@ -1232,7 +1264,7 @@ fn the_scan_sees_a_caller() {
             "start.rs: let swept = crate::platform::update_dir::sweep(&dir, rule);".to_owned(),
             "start.rs: let swept = crate::platform::sweep(&dir, rule);".to_owned(),
             "start.rs: let dir = update_dir();".to_owned(),
-            "start.rs: let rule = crate::updater::is_update_file_name;".to_owned(),
+            "start.rs: let rule = crate::updater::update_file_rule(target);".to_owned(),
             "platform/macos.rs: use super::update_dir::{sweep, Swept};".to_owned(),
             "start.rs: let app = unpack_update(&zip, &dir, &mut tools)?;".to_owned(),
             "start.rs: let tools: &mut dyn RunTool = &mut SystemTools;".to_owned(),
@@ -1353,7 +1385,7 @@ fn callers(files: &[(String, String)]) -> Vec<String> {
 /// window's download reaches the library through the fourth's, and the
 /// window's install reaches the conditions through the fifth's.
 const SEAM_LINES: [&str; 5] = [
-    "pub(crate) use manifest::is_file_name as is_update_file_name;",
+    "pub(crate) use manifest::name_rule as update_file_rule;",
     "pub(crate) use conditions::{Host, Place, shown as state_shown};",
     "pub(crate) use conditions::{Extension, Fetched, RunFacts, extension_decides};",
     "pub(crate) use download::{DownloadError, Stop, UpdateFile, download_update, update_file};",
@@ -1393,7 +1425,7 @@ fn calling_lines(text: &str, seam: bool, updater: bool) -> Vec<String> {
         "update_dir::",
         "::sweep(",
         "::sweep;",
-        "is_update_file_name",
+        "update_file_rule",
         "unpack_update",
         "RunTool",
         "SystemTools",
@@ -1619,4 +1651,22 @@ fn a_file_larger_than_one_read_piece_matches_only_its_whole_hash() {
     assert!(file_matches(&path, &signed(&bytes).sha256).unwrap());
     let first = signed(&bytes[..64 * 1024]).sha256;
     assert!(!file_matches(&path, &first).unwrap());
+}
+
+/// The second hash reads through the handle Garim holds, from its start
+/// wherever the handle stands, and the whole file each time.
+#[test]
+fn an_open_file_is_hashed_from_its_start() {
+    let bytes = body(2 * 64 * 1024 + 3);
+    let (_scratch, path) = file_holding("open", &bytes);
+    let mut file = fs::File::open(&path).unwrap();
+    let mut first = [0u8; 10];
+    file.read_exact(&mut first).unwrap();
+    let sha256 = signed(&bytes).sha256;
+    assert!(open_file_matches(&mut file, &sha256).unwrap());
+    assert!(open_file_matches(&mut file, &sha256).unwrap());
+    let mut changed = bytes.clone();
+    changed[70_000] ^= 1;
+    fs::write(&path, &changed).unwrap();
+    assert!(!open_file_matches(&mut file, &sha256).unwrap());
 }

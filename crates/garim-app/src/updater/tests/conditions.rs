@@ -388,6 +388,7 @@ fn find_with(text: &str, file: Result<Payload, PayloadError>) -> Found {
         version: version(text),
         released: "2026-12-08".to_owned(),
         file,
+        target: Some(crate::updater::manifest::Target::MacosArm64),
     }
 }
 

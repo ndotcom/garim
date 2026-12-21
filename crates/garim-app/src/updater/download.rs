@@ -18,14 +18,14 @@
 
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek as _, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use super::manifest::{MAX_PAYLOAD, Payload, is_file_name, is_sha256};
+use super::manifest::{MAX_PAYLOAD, Payload, Target, is_file_name, is_sha256};
 use super::{FailureKind, Found, GetBody, MAX_REDIRECTS, Opened, Version, fetch, redirect};
 use crate::platform;
 
@@ -88,18 +88,22 @@ pub(crate) struct UpdateFile {
     pub(crate) name: String,
     pub(crate) size: u64,
     pub(crate) sha256: String,
+    /// The target whose table named the file; its name rule is checked
+    /// again before the download.
+    pub(crate) target: Target,
 }
 
-/// `None` when the found version has no file for this Mac.
+/// `None` when the found version has no file for this build's target.
 pub(crate) fn update_file(found: &Found) -> Option<UpdateFile> {
-    match &found.file {
-        Ok(Payload::File { file, size, sha256 }) => Some(UpdateFile {
+    match (&found.file, found.target) {
+        (Ok(Payload::File { file, size, sha256 }), Some(target)) => Some(UpdateFile {
             version: found.version,
             name: file.clone(),
             size: *size,
             sha256: sha256.clone(),
+            target,
         }),
-        Ok(Payload::None | Payload::TooLarge) | Err(_) => None,
+        _ => None,
     }
 }
 
@@ -119,6 +123,7 @@ pub(crate) fn download_update(
         file: &file.name,
         size: file.size,
         sha256: &file.sha256,
+        target: file.target,
     };
     let result = download(dir, &wanted, get, now() + DOWNLOAD_DEADLINE, now, stop);
     if result == Err(DownloadError::Wanted) {
@@ -137,6 +142,8 @@ pub(crate) struct Wanted<'a> {
     pub(crate) size: u64,
     /// The signed SHA-256, 64 lower-case hexadecimal digits.
     pub(crate) sha256: &'a str,
+    /// The target whose name rule `file` must pass.
+    pub(crate) target: Target,
 }
 
 /// Why a download gave no file.
@@ -232,7 +239,7 @@ pub(crate) fn download(
 /// Step 0: `manifest`'s own rules, again, before anything is asked or made.
 fn check_wanted(wanted: &Wanted<'_>) -> Result<(), DownloadError> {
     let size = 0 < wanted.size && wanted.size <= MAX_PAYLOAD;
-    if is_file_name(wanted.file) && is_sha256(wanted.sha256) && size {
+    if is_file_name(wanted.file, wanted.target) && is_sha256(wanted.sha256) && size {
         Ok(())
     } else {
         Err(DownloadError::Wanted)
@@ -359,7 +366,15 @@ fn finish(out: File, part: &Path, target: &Path, stop: &Stop) -> Result<PathBuf,
 /// read in pieces of [`CHUNK`] bytes, so its size costs no memory. Fails
 /// when the file cannot be opened or read. Writes and logs nothing.
 pub(crate) fn file_matches(path: &Path, sha256_hex: &str) -> std::io::Result<bool> {
-    let mut file = File::open(path)?;
+    open_file_matches(&mut File::open(path)?, sha256_hex)
+}
+
+/// [`file_matches`] through a handle the caller holds, read from the
+/// file's start wherever the handle stands: the second hash before Setup
+/// starts reads the very bytes the held handle keeps from change. Fails
+/// when the handle cannot be moved or read.
+pub(crate) fn open_file_matches(file: &mut File, sha256_hex: &str) -> std::io::Result<bool> {
+    file.seek(std::io::SeekFrom::Start(0))?;
     let mut buffer = vec![0u8; CHUNK];
     let mut hasher = Sha256::new();
     loop {
