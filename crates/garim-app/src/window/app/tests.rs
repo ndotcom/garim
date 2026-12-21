@@ -17081,6 +17081,26 @@ fn row_ring(tree: &Tree, row: Rect) -> bool {
     })
 }
 
+/// Every Help message but the page's title is drawn: placed once in
+/// `SECTIONS`, as a heading or a paragraph, in `HELP_IDS`'s order. The
+/// drawing tests walk `SECTIONS` or filter `HELP_IDS` by it, so an id left
+/// out of every section would pass them unseen.
+#[test]
+fn every_help_id_is_placed_once_in_the_sections() {
+    let placed: Vec<&str> = help_view::SECTIONS
+        .iter()
+        .flat_map(|section| {
+            std::iter::once(section.heading).chain(section.paragraphs.iter().copied())
+        })
+        .collect();
+    let listed: Vec<&str> = help_view::HELP_IDS
+        .iter()
+        .copied()
+        .filter(|id| *id != help_view::TITLE_ID)
+        .collect();
+    assert_eq!(placed, listed);
+}
+
 #[test]
 fn help_shows_its_sections_in_order_in_each_language() {
     let cases = SYSTEMS
