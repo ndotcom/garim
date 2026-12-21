@@ -17081,10 +17081,11 @@ fn row_ring(tree: &Tree, row: Rect) -> bool {
     })
 }
 
-/// Every Help message but the page's title is drawn: placed once in
-/// `SECTIONS`, as a heading or a paragraph, in `HELP_IDS`'s order. The
-/// drawing tests walk `SECTIONS` or filter `HELP_IDS` by it, so an id left
-/// out of every section would pass them unseen.
+/// Every Help message but the page's title has its place: once in
+/// `SECTIONS`, as a heading or a paragraph, in `HELP_IDS`'s order (which of
+/// them a system draws is `shown_on`'s). The drawing tests walk `SECTIONS`
+/// or filter `HELP_IDS` by it, so an id left out of every section would
+/// pass them unseen.
 #[test]
 fn every_help_id_is_placed_once_in_the_sections() {
     let placed: Vec<&str> = help_view::SECTIONS
@@ -17098,6 +17099,12 @@ fn every_help_id_is_placed_once_in_the_sections() {
         .copied()
         .filter(|id| *id != help_view::TITLE_ID)
         .collect();
+    let distinct: std::collections::BTreeSet<&str> = listed.iter().copied().collect();
+    assert_eq!(
+        distinct.len(),
+        listed.len(),
+        "an id is listed twice: {listed:?}"
+    );
     assert_eq!(placed, listed);
 }
 
