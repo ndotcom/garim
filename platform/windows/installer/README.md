@@ -521,12 +521,13 @@ built from:
 | `RemoveRunDirAfterInstaller`, `RemoveRunDirAtEnd` | One file, and the empty directory at the next restart (`DelayDeleteFile`, `RestartReplace`) | The run directory and a constant file name | No |
 | `[UninstallDelete]` | `{app}\*.tmp` and `{app}\filters\*.tmp`, files only | `{app}`, which Setup fixes (the `dir` refusal) and writes into the uninstall log at install time; the uninstaller's code and data come from `unins000.dat` in the directory only administrators can change | No |
 | Inno Setup's own uninstall | The uninstall entry (`..._is1`), the Start-menu entry, the installed files | The literal `AppGuid`, `[Icons]`, `[Files]` | No |
-| The tests | `Remove-Key` (`scripts/tests/installer.tests.ps1`), `tests/registration_test.cpp`'s `test-<pid>` key, `delete_class_tree` in `garim-vcam`'s Windows tests | The tests' own names | `Remove-Key` refuses a path that `Test-DeletableKeyPath` does not allow (empty, an empty segment, or one that ends in `CLSID` or `Instance`), and `delete_class_tree` a name that is not a class id (`deletable_name`); the C++ test's name is a constant |
+| The tests | `Remove-Key` (`scripts/tests/installer.tests.ps1`), `tests/registration_test.cpp`'s `test-<pid>` key, `tests/host_start_test.cpp`'s `TestKey` (the one key it made, without subkeys: `RegDeleteKeyExW`), `delete_class_tree` in `garim-vcam`'s Windows tests | The tests' own names | `Remove-Key` refuses a path that `Test-DeletableKeyPath` does not allow (empty, an empty segment, or one that ends in `CLSID` or `Instance`), and `delete_class_tree` a name that is not a class id (`deletable_name`); the C++ tests' names are their own constants |
 
 The other inputs of the build (`AppVersion`, `Arch`, `StageDir`,
 `MessagesFile`, `RuntimeMinMajor` and `RuntimeMinMinor`) reach no path on
-the user's machine. `scripts/register.ps1` and `scripts/check_install.ps1`
-delete nothing.
+the user's machine. `scripts/check_install.ps1` deletes nothing;
+`scripts/register.ps1` deletes nothing itself, and its `-Remove` runs the
+filters' `DllUnregisterServer` (the second row).
 
 Garim Camera's class id is a literal in `garim.iss` (`#define Clsid`), a
 copy of `GARIM_CAMERA_CLSID_TEXT` in `src/garim_transport.h` (ADR-0021).
@@ -545,10 +546,11 @@ instead. A test build reads two values for this under
 `ClassIdCase0`, `ClassIdCase1`, ... make Setup log
 `garim-test-classid: <n> yes` or `no` for each and end without installing
 or removing anything; `ClassIdIs` stands in for the class id wherever the
-keys are read or removed, so a test build and its uninstaller remove the
-one class key and category entry an administrator names there. The tests
-set `ClassIdIs` only to `{1234}`, which is no class id, and a text test
-holds that.
+keys are read or removed, but only when its text is no class id. A
+stand-in that is a class id is ignored, so no value there can name a key
+for a test build or its uninstaller to remove, and the removal refuses
+every text it does take. The tests set `ClassIdIs` only to `{1234}`, and a
+text test holds that.
 
 ## Known limits
 

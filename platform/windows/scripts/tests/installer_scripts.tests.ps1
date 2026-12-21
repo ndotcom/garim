@@ -2119,6 +2119,11 @@ Test-Case 'the_keys_are_named_from_the_checked_id' {
     $body = Get-IssFunction $lines 'function CameraClassId: String;'
     $id = @($body | Where-Object { $_ -match ':=' })
     Assert-True ($id.Count -ge 1 -and $id[0] -ceq 'Result := ClassId;') "CameraClassId starts from ClassId: $($id -join ' | ')"
+    # A test build's stand-in is taken only when it is no class id, so no
+    # value can choose a real key to delete.
+    $standIn = "if RegQueryStringValue(HKLM64, 'SOFTWARE\GarimTest', 'ClassIdIs', StandIn) and not IsClassId(StandIn) then"
+    Assert-True ($body -ccontains $standIn) "CameraClassId lacks: $standIn"
+    Assert-Equal 'Result := ClassId;|Result := StandIn;' ($id -join '|') 'the assignments of CameraClassId'
 }
 
 Test-Case 'the_stand_in_class_id_is_only_ever_1234' {

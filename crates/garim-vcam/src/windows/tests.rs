@@ -1704,12 +1704,23 @@ fn a_class_tree_is_deleted_only_by_a_class_id() {
         "{1234}",
         "D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24",
         "{G75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}",
+        "0D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}",
+        "{D75DA6C3-A8AB-4E26-A7D9-52FCAD776E240",
+        "{g75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}",
     ] {
         assert!(!registry::deletable_name(name), "{name:?}");
     }
     assert!(registry::deletable_name(
         "{172FD441-446C-47E1-A382-F5F87481B158}"
     ));
+}
+
+/// The guard's wiring: the name is no class id, and `CLSID\{name}` does not
+/// exist, so even an unguarded delete would remove nothing.
+#[test]
+#[should_panic(expected = "only class ids")]
+fn a_class_tree_that_is_not_a_class_id_is_not_deleted() {
+    let _ = registry::delete_class_tree(View::Native64, "{garim-not-a-class-id}");
 }
 
 /// The instance in one view and the server in the other: no consumer can

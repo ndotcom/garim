@@ -500,7 +500,10 @@ begin
 end;
 
 // The class id the keys are named by: the script's own. Test builds
-// only: the value ClassIdIs stands in for it.
+// only: the value ClassIdIs stands in for it, and only when it is no
+// class id, so a test build removes nothing by it and no value there
+// can choose a real key (another class, or the video input category)
+// for the removal.
 function CameraClassId: String;
 #ifdef TestHooks
 var
@@ -509,7 +512,7 @@ var
 begin
   Result := ClassId;
 #ifdef TestHooks
-  if RegQueryStringValue(HKLM64, 'SOFTWARE\GarimTest', 'ClassIdIs', StandIn) then
+  if RegQueryStringValue(HKLM64, 'SOFTWARE\GarimTest', 'ClassIdIs', StandIn) and not IsClassId(StandIn) then
     Result := StandIn;
 #endif
 end;

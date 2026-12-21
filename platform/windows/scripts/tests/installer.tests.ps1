@@ -135,8 +135,11 @@ function Remove-Key([string]$View, [string]$Path) {
     try { $base.DeleteSubKeyTree($Path, $false) } finally { $base.Dispose() }
 }
 
-# Throws unless Test-DeletableKeyPath answers each case as expected. It
-# calls the predicate only and deletes nothing.
+# Throws unless Test-DeletableKeyPath answers each case as expected and
+# Remove-Key refuses a path the rule refuses. It calls the predicate, and
+# Remove-Key once with such a path, chosen so that even a Remove-Key
+# without the rule would delete nothing: the key does not exist and its
+# parent is the tests' own.
 function Assert-DeletableKeyPathRule {
     $category = 'SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}'
     $refused = @('', 'SOFTWARE\Classes\CLSID', 'SOFTWARE\Classes\CLSID\', 'software\classes\clsid', "$category\Instance",
@@ -148,6 +151,11 @@ function Assert-DeletableKeyPathRule {
     }
     foreach ($path in $allowed) {
         if (-not (Test-DeletableKeyPath $path)) { throw "Test-DeletableKeyPath refuses '$path'" }
+    }
+    $message = $null
+    try { Remove-Key '64' 'SOFTWARE\GarimTest\Instance' } catch { $message = $_.Exception.Message }
+    if (-not $message -or -not $message.StartsWith('Remove-Key refuses')) {
+        throw "Remove-Key did not refuse a path the rule refuses (got: '$message')"
     }
 }
 
@@ -926,6 +934,12 @@ function Invoke-CompileTests {
         $exit = (Invoke-Compile $release $out 'compiled').ExitCode
         if ($exit -ne 0) { throw "ISCC exit $exit" }
     }
+    # The code inside #ifdef TestHooks, which a release build leaves out.
+    Invoke-Test 'the_test_build_compiles' -NoReset {
+        $test = Get-IsccDefines '0.0.0-test' $Arch $standIn.Stage 14 44 $standIn.Messages $true
+        $exit = (Invoke-Compile $test $out 'compiled-test').ExitCode
+        if ($exit -ne 0) { throw "ISCC exit $exit" }
+    }
     $spoiled = [ordered]@{
         'a_missing_runtime_major_fails_to_compile'     = @($release | Where-Object { $_ -notlike '/DRuntimeMinMajor=*' })
         'an_empty_runtime_major_fails_to_compile'      = @($release | ForEach-Object { if ($_ -like '/DRuntimeMinMajor=*') { '/DRuntimeMinMajor=' } else { $_ } })
@@ -1150,10 +1164,10 @@ function New-Variant([string]$Name, [string]$ForArch, [string]$Version, [switch]
 
 function Set-RuntimePrefix([string]$Prefix) { Set-Value '64' 'SOFTWARE\GarimTest' 'RuntimeKeyPrefix' $Prefix 'String' }
 
-# Makes a test build read and remove Garim Camera's keys under the text
-# {1234} instead of the class id (installer\garim.iss, CameraClassId). It is
-# never set to anything else: {1234} is no class id, so the build must
-# remove nothing by it.
+# Makes a test build name Garim Camera's keys by the text {1234} instead of
+# the class id (installer\garim.iss, CameraClassId). The build takes only a
+# text that is no class id and removes nothing by it; the tests set no
+# other.
 function Set-StandInClassId { Set-Value '64' 'SOFTWARE\GarimTest' 'ClassIdIs' '{1234}' 'String' }
 
 $TestRuntimePrefix = 'SOFTWARE\GarimTest\Runtimes'
@@ -1770,6 +1784,11 @@ function Invoke-FullRun {
             # 38 characters.
             @(($Clsid.Substring(0, 9) + $Clsid[10] + '-' + $Clsid.Substring(11)), 'no'),
             @(($Clsid.Substring(0, 36) + '\}'), 'no'),
+            # 38 characters with a wrong first or last character, and a
+            # lower-case letter that is no hexadecimal digit.
+            @(('0' + $Clsid.Substring(1)), 'no'),
+            @(($Clsid.Substring(0, 37) + '0'), 'no'),
+            @(('{g' + $Clsid.Substring(2)), 'no'),
             @($Clsid, 'yes'),
             @($Clsid.ToLowerInvariant(), 'yes'))
         for ($i = 0; $i -lt $cases.Count; $i++) {
