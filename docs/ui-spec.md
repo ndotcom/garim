@@ -1146,6 +1146,54 @@ the grid's height happens to cut; no rule keeps a cut row in view, and
 a keyboard user learns of more rows by moving into them (the cursor's
 tile is brought into view).
 
+### 4.5 The update notice (Windows)
+
+Before Garim starts Setup without a press (ADR-0029's amendment of
+2026-12-21), it says so on the main screen. (Entered by the coordinator
+on 2026-12-21 from the UI lane's closed design; the sentences are drafts
+for the maintainer's wording review. Open with the maintainer: the
+row's place under the badge; their yes was to a row at the preview's top
+edge, which is where the badge is.)
+
+- **Where.** The main screen, Windows only. One row drawn over the
+  preview, 8 pt under the status badge, as wide as the preview, on the
+  bottom strips' own band (white text, the on-band button), four corners
+  rounded. 60 pt high at today's sizes: 27.5 % of the preview, from 18 %
+  to 46 % of its height. It never covers the badge, a strip at the
+  preview's bottom edge or a panel of the preview, and is drawn only
+  when it has room above the strip (the tallest strip leaves 37 pt of
+  picture between). The window's height and layout do not change: the
+  main screen has 30.75 pt of free height, less than a row beside the
+  preview needs.
+- **What it says.** "{version} 버전을 곧 설치해요." / "Installing
+  {version} in a moment." and one button, "이 버전 건너뛰기" / "Skip
+  this version". One row only: with "10.12.123" the English sentence and
+  button leave 11.8 pt to spare at the preview's width (the Korean
+  61.7), so a longer English text does not fit.
+- **When.** At most once per showing of the window (hidden to shown),
+  decided at that showing's first drawn pass with the input focus, and
+  only if that pass shows the main screen and: 자동 업데이트 is on; a
+  release build in its installed place; a Setup file ready; no Setup of
+  this Garim running; the version is not the stored one and the stored
+  value can be read; the count of readers is known, fresh and zero; the
+  window is not minimised; the session is not locked; none of Garim's
+  own dialogs is open; the preview shows no panel. Not at a start of
+  Garim. Not again in the same showing once it was broken.
+- **How long.** 8 seconds of time in which the row was actually drawn;
+  every condition is asked at every step, and when one fails the row
+  goes and nothing is stored.
+- **What follows.** At 8 seconds the version is stored and Setup is
+  started as a press starts it (Windows' own prompt follows). "Skip this
+  version" stores the version and starts nothing. A press of Install on
+  the Version screen during the notice starts Setup at once.
+- **Assistive technology and keyboard.** The sentence is a label
+  announced politely, as a strip's text is; focus is not moved to the
+  row; the button is named by its text and sits in the tab order after
+  the bar's controls and before the strip's control.
+- **Cost.** For those 8 seconds the user cannot check their own face in
+  the preview under the row; the badge above and the strip below still
+  tell; nothing of what is sent changes.
+
 ## 5. Tray menu (native, all platforms)
 
 State sentence (disabled item) · 가리는 방식 ▸ · 가림 열기 · 설정 · 도움말 ·
@@ -1229,7 +1277,7 @@ theme the band is black on the layer's #16171b.
 | Language (the group's title is the English word in every window language, with a globe mark before it: the maintainer's choice of 2026-12-14; a select, see "The select" under this table) | 시스템 언어 따르기 (default, first) / each shipped language by its own name, the same in every window language: "English", "한국어". The pseudo locale is never listed. A change applies the next time Garim opens: no string of the running window changes, and while the stored choice gives another language than the running one the note "다음에 가림을 열 때 바뀌어요." is shown under the group |
 | 가림을 트레이에 계속 두기 | off (default): Garim starts when an app reads Garim Camera and quits 30 s after the last one leaves, unless the user started it or opened its window. On: Garim starts at login and stays; registered only once Garim Camera is installed (ADR-0012) |
 | Garim Camera | status ("정상 작동 중") · 고치기 · 제거 (disabled while an app is connected) |
-| 자동 업데이트 (macOS only; after 언어) | 켜기 (default) / 끄기; "Automatic updates": "On" / "Off". While on, Garim asks about once a day whether a newer version exists (7.1; ADR-0029). The key `auto-update` is read and written on every system and has an effect on macOS only. Until the install is built it checks and tells only. (Entered by the coordinator on 2026-12-13; wording to be reviewed by the maintainer.) |
+| 자동 업데이트 (macOS and Windows; after 언어) | 켜기 (default) / 끄기; "Automatic updates": "On" / "Off". While on, Garim asks about once a day whether a newer version exists (7.1; ADR-0029). The key `auto-update` is read and written on every system and has an effect on macOS and, in a release build that runs from its installed place, on Windows; on Linux it has none. On Windows the row carries one sentence, drawn as the settings list's note: "가림이 새 버전을 스스로 받아요. 창을 열면 알려 드린 뒤 Windows에 설치를 요청해요." / "Garim downloads new versions by itself. When you open its window it says so, then asks Windows to install." (id `settings-auto-update-windows`; a draft), and what follows is in 4.5. (Entered by the coordinator on 2026-12-13; the Windows part on 2026-12-21; wording to be reviewed by the maintainer.) |
 | 가림을 만든 이유 | opens its screen (7.1); a chevron at its right |
 | 만든이 | opens its screen (7.1); a chevron |
 | 버전 | opens its screen (7.1); the version at its right, then the chevron |
@@ -1608,9 +1656,10 @@ view for the system's double-click interval after it is shown; the same
 fixed value as the camera select's guard in 7.)
 
 - The update check (ADR-0026, ADR-0029; Garim downloads and installs
-  nothing; on macOS it also checks by itself about once a day while the
-  setting 자동 업데이트 is on, see below; on Windows and Linux only a press
-  checks). At the end of the 버전 row stands one button,
+  nothing; on macOS, and on Windows in a release build that runs from
+  its installed place, it also checks by itself about once a day while
+  the setting 자동 업데이트 is on, see below and 4.5; on Linux, and on
+  any other Windows copy, only a press checks). At the end of the 버전 row stands one button,
   지금 확인 ("Check now"); one press makes one check. Under the row, the
   sentence that is also the button's accessible description: "누르면
   GitHub에 새 버전이 있는지 한 번 물어봐요. 이때 GitHub와 인증서를 확인해
