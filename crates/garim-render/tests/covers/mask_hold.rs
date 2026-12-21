@@ -413,9 +413,15 @@ fn mask_hold_sends_neutral_frame_when_model_errors_or_times_out() {
         recovery: Recovery::Restart,
     };
     let mut slot = uniform(camera.size(), [0; 4]);
-    let rigs: [fn(&FrameBuffer) -> Rig; 2] = [Rig::new, Rig::drawing];
-    for (detector_fails, make) in [false, true].into_iter().flat_map(|d| rigs.map(|r| (d, r))) {
-        let mut rig = make(&camera);
+    let cases = [false, true]
+        .into_iter()
+        .flat_map(|fails| [(fails, false), (fails, true)]);
+    for (detector_fails, drawing) in cases {
+        let mut rig = if drawing {
+            Rig::drawing(&camera)
+        } else {
+            Rig::new(&camera)
+        };
         rig.step(&camera, 0, Ok(&faces), ready, Some(&mut slot));
         rig.step(&camera, 33, Ok(&faces), ready, Some(&mut slot));
         let (inference, answer): (Result<&[FaceTrack], _>, Answer) = if detector_fails {
@@ -435,6 +441,12 @@ fn mask_hold_sends_neutral_frame_when_model_errors_or_times_out() {
             assert!(!output.stood(), "stood at {millis} on a pre-error frame");
             assert_eq!(output.fallback(), None, "at {millis}");
             assert_eq!(output.policy(), PolicyOutput::Covered, "at {millis}");
+            if drawing {
+                // The error dropped the hold and its first mask: the blur is
+                // back until a mask is placed again.
+                assert!(!output.left_undrawn(), "left undrawn at {millis}");
+                assert_no_camera_pixel(&output, &other, face().rect());
+            }
         }
     }
     // With a face that does not count in view: the neutral frame at once,
@@ -501,4 +513,138 @@ fn no_stand_on_a_pre_error_kept_frame_when_the_neutral_pair_was_dropped() {
     assert!(rig.plan.stand().is_some(), "the scenario needs a request");
     assert!(!output.stood(), "stood on the frame kept before the error");
     assert_eq!(output.fallback(), None);
+}
+
+/// A stated cost of ADR-0004's amendment of 2026-12-21: the policy's bit
+/// records a mask PLANNED, not one drawn or sent. Frame 0 blurred and sent;
+/// frame 33 plans the hold's first mask and its pair is dropped; frame 66,
+/// with nothing ready, cannot stand (no kept frame from 33 on) and is drawn
+/// live with the face left as the frame, though no mask was ever sent.
+#[test]
+fn a_dropped_first_mask_pair_is_followed_by_a_bare_face_with_no_mask_ever_sent() {
+    let camera = pattern(size(64, 36));
+    let other = other_camera(camera.size());
+    let faces = [face()];
+    let mut slot = uniform(camera.size(), [0; 4]);
+    let mut rig = Rig::drawing(&camera);
+    let blurred = rig
+        .step(&camera, 0, Ok(&faces), nothing, Some(&mut slot))
+        .unwrap();
+    assert!(!blurred.left_undrawn(), "premise: blurred");
+    assert_no_camera_pixel(&blurred, &camera, face().rect());
+    rig.step(&camera, 33, Ok(&faces), ready, None);
+    let output = rig
+        .step(&other, 66, Ok(&faces), nothing, Some(&mut slot))
+        .unwrap();
+    assert!(rig.plan.stand().is_some(), "premise: a stand request");
+    assert!(!output.stood(), "stood");
+    assert_eq!(output.policy(), PolicyOutput::Covered);
+    assert!(output.left_undrawn(), "not left as the frame");
+    assert!(pixels(&output) == camera_pixels(&other), "drawn over");
+}
+
+/// The same stated cost when the cover refuses the hold's first mask (here
+/// it has no pose to place it by): the policy's bit records a mask planned,
+/// not one drawn or sent. Frame 0 plans the first mask and the cover blurs
+/// it instead; frame 33's mask, refused again, is left as the frame.
+#[test]
+fn a_first_mask_the_cover_refuses_is_followed_by_a_bare_face() {
+    let camera = pattern(size(64, 36));
+    let faces = [face()];
+    let mut slot = uniform(camera.size(), [0; 4]);
+    let mut rig = Rig {
+        pose: None,
+        ..Rig::drawing(&camera)
+    };
+    let refused = rig
+        .step(&camera, 0, Ok(&faces), ready, Some(&mut slot))
+        .unwrap();
+    assert!(
+        matches!(rig.plan.regions()[0].draw(), RegionDraw::Mask(_)),
+        "premise: the first mask planned"
+    );
+    assert!(
+        refused.blurred_instead_of_mask(),
+        "premise: refused, blurred"
+    );
+    assert_no_camera_pixel(&refused, &camera, face().rect());
+    let output = rig
+        .step(&camera, 33, Ok(&faces), ready, Some(&mut slot))
+        .unwrap();
+    assert_eq!(output.policy(), PolicyOutput::Covered);
+    assert!(!output.stood());
+    assert!(output.left_undrawn(), "not left as the frame");
+    assert!(pixels(&output) == camera_pixels(&camera), "drawn over");
+}
+
+/// After the hold's first mask, a face that is held (not detected in this
+/// frame, within the grace period) has its enlarged region left as the
+/// frame (ADR-0004's amendment of 2026-12-21). Face 1 masked from frame 0;
+/// face 2 (a confirmed copy of `other_face`) never masked; at 66 face 2 is
+/// not detected while face 1 stays masked, so the plan is live.
+#[test]
+fn after_the_first_mask_a_held_face_s_enlarged_region_is_left_as_the_frame() {
+    let camera = pattern(size(64, 36));
+    let mut slot = uniform(camera.size(), [0; 4]);
+    let both = [face(), other_face().with_confirmed(true)];
+    let mut rig = Rig::drawing(&camera);
+    rig.step(&camera, 0, Ok(&both), first_only, Some(&mut slot));
+    rig.step(&camera, 33, Ok(&both), first_only, Some(&mut slot));
+    let output = rig
+        .step(&camera, 66, Ok(&[face()]), first_only, Some(&mut slot))
+        .unwrap();
+    assert_eq!(rig.plan.stand(), None, "premise: live");
+    let held = rig
+        .plan
+        .regions()
+        .iter()
+        .find(|r| r.track() == Some(TrackId(2)))
+        .copied();
+    let Some(held) = held else {
+        panic!("premise: face 2 held");
+    };
+    assert_eq!(held.draw(), RegionDraw::Blur, "premise");
+    assert!(held.landmarks().is_none(), "premise: not detected");
+    let detected = other_face().rect();
+    assert!(
+        held.rect().width > detected.width && held.rect().height > detected.height,
+        "premise: enlarged"
+    );
+    assert!(output.left_undrawn(), "not reported");
+    // Face 1's mask is placed by its pose and may reach into the held
+    // region: the reference is the same run with face 2 never in view, so
+    // every pixel of the held region is what face 1's frame alone gives
+    // there (the camera's, or face 1's mask over it).
+    let mut alone = Rig::drawing(&camera);
+    let mut other_slot = uniform(camera.size(), [0; 4]);
+    for millis in [0, 33] {
+        alone.step(
+            &camera,
+            millis,
+            Ok(&[face()]),
+            first_only,
+            Some(&mut other_slot),
+        );
+    }
+    let reference = alone
+        .step(
+            &camera,
+            66,
+            Ok(&[face()]),
+            first_only,
+            Some(&mut other_slot),
+        )
+        .unwrap();
+    let width = camera.size().width();
+    let (got, want) = (pixels(&output), pixels(&reference));
+    let mut camera_seen = 0;
+    for (x, y) in positions(held.rect()) {
+        let i = (y * width + x) as usize;
+        assert_eq!(got[i], want[i], "({x}, {y})");
+        camera_seen += usize::from(got[i] == opaque(pixel(&camera, x, y)));
+    }
+    assert!(
+        camera_seen > 0,
+        "no pixel of the held region is the camera's"
+    );
 }

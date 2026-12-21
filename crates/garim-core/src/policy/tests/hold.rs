@@ -2483,6 +2483,9 @@ fn a_stand_implies_the_bit() {
 
 #[test]
 fn plan_without_model_after_the_first_mask_is_unmarked_and_the_next_answered_plan_is_marked() {
+    // In the product every route into the unavailable model passes a
+    // Neutral or a reset first: this pins the policy's own rule, not a
+    // product sequence.
     let a = face(1, 40);
     let mut m = rig_after_the_first_mask();
     plan_with_no_answer(&mut m, 66, &[a], true);

@@ -7365,6 +7365,90 @@ fn after_the_first_mask_a_face_turned_away_is_unmasked_not_blurred() {
     assert_eq!(live.len(), 3, "the stand never ended: {live:?}");
 }
 
+// Every Neutral cause drops the hold and with it its first mask (ADR-0004's
+// amendment of 2026-12-21): after it the ready face is blurred again, never
+// shown as the frame, until a mask is placed anew.
+
+/// The ready face's gate: the product's, except not ready on frames
+/// `FIRST_RUN + 1` to `FIRST_RUN + 4`, so a cause there is followed by
+/// frames with no mask.
+fn not_ready_after_the_first_run(n: u32) -> [GateStep; 2] {
+    if (FIRST_RUN + 1..=FIRST_RUN + 4).contains(&n) {
+        [GateStep::NotReady; 2]
+    } else {
+        [GateStep::Real; 2]
+    }
+}
+
+/// From frame `from`, sends the ready face until its plan draws it `Mask`
+/// again (the hold's next first mask), at most 20 frames. Each frame
+/// before it is neutral or covered (blurred, no camera pixel), and none is
+/// reported unmasked; that frame shows the face masked and is not reported
+/// unmasked either. Returns the number of blurred frames before it.
+fn blurred_until_the_next_first_mask(harness: &mut Harness, from: u32) -> usize {
+    let track = READY_FACE.generate().1;
+    let mut blurred = 0;
+    for n in from..from + 20 {
+        let before = harness.status_now().sent;
+        let sent = harness.send(n, time_of(n));
+        let status = harness.wait_status(|status| status.sent > before);
+        assert!(!status.published_unmasked, "frame {n}: reported unmasked");
+        if is_neutral(&sent) {
+            continue;
+        }
+        if harness
+            .cover
+            .draws(n)
+            .contains(&RegionDraw::Mask(Slot::First))
+        {
+            assert!(masked(&sent, n, &track), "frame {n}: the mask not drawn");
+            return blurred;
+        }
+        assert!(covered(&sent, n, READY_FACE.rect), "frame {n}: {sent:?}");
+        blurred += 1;
+    }
+    panic!("no mask within 20 frames of frame {from}");
+}
+
+#[test]
+fn after_a_landmark_error_the_face_is_blurred_until_the_next_first_mask() {
+    let mut harness = masked_through_the_first_run(Setup {
+        landmarks: script(|n| {
+            if n == FIRST_RUN + 1 {
+                LandmarkStep::Fail(POSE_RETRY)
+            } else {
+                LandmarkStep::Generated(0)
+            }
+        }),
+        verdicts: script(not_ready_after_the_first_run),
+        ..ready_face_setup()
+    });
+    let error = harness.send(FIRST_RUN + 1, time_of(FIRST_RUN + 1));
+    assert!(is_neutral(&error), "{error:?}");
+    let blurred = blurred_until_the_next_first_mask(&mut harness, FIRST_RUN + 2);
+    assert!(blurred > 0, "premise: no frame without a mask");
+}
+
+/// The outcome only. The harness's timeout is the one a backend's reopen
+/// posts (`Harness::fail` → `Publisher::fail`, which ends the capture
+/// generation), so the hold is dropped twice: by `capture_silence`
+/// (`inference.rs`, the timeout arm of `plan_next`) and, on the next frame,
+/// by the new generation's clear in `CoverPolicy::guard`; no single fault
+/// leaves the bit set here. Each mechanism is pinned in `garim-core`:
+/// `capture_silence_drops_the_first_mask_bit` and
+/// `a_new_generation_drops_the_first_mask_bit`.
+#[test]
+fn after_a_capture_timeout_the_face_is_blurred_until_the_next_first_mask() {
+    let mut harness = masked_through_the_first_run(Setup {
+        verdicts: script(not_ready_after_the_first_run),
+        ..ready_face_setup()
+    });
+    harness.fail(TIMEOUT);
+    assert!(is_neutral(&harness.next()));
+    let blurred = blurred_until_the_next_first_mask(&mut harness, FIRST_RUN + 1);
+    assert!(blurred > 0, "premise: no frame without a mask");
+}
+
 // One mask kind per frame (ADR-0025, amendment of 2026-12-13): the gate
 // tests the kind of the settings a frame is planned under, and the output
 // draws that pair with a cover of the same kind, whatever kind is current
