@@ -1210,7 +1210,8 @@ second with others), so the standing picture can show a face that
 counts without its mask. A live frame in which the cover could not
 draw a planned mask is not kept at all, and no stand follows on an
 earlier frame for it: that face shows at once (the policy, which
-trusted the mask, asks for no stand).
+trusted the mask, asks for no stand), unless the picture already stands
+for another face.
 
 **What is said.** While such a frame is sent, the strip under the
 picture in Garim's window says "A face isn't masked right now, so it
@@ -1253,13 +1254,18 @@ logged or written.
    `the_bit_survives_no_person_and_face_not_found_frames`), and a face
    lost past its grace period loses its mask (its record is no longer
    shown masked and frees its slot). So when no face that counts was
-   detected or held for longer than the grace period (0.5 seconds,
-   `PolicyConfig::default` in `garim-core/src/signal.rs`) and a face
+   detected for longer than the grace period (so none is held) (0.5
+   seconds, `PolicyConfig::default` in `garim-core/src/signal.rs`) and a face
    then returns (the user looked down or away, or stepped out; someone
    comes into a picture nobody was in), no blur is drawn and no picture
    stands: the face is left as the frame is until its mask passes the
    start check. While no face is found the output is the face-lost
-   setting's (the strong blur of the whole frame by default).
+   setting's (the strong blur of the whole frame by default) (under
+   `NoPerson` the scene passes through as it is). Beside another face
+   that counts the same happens with no face-lost frame between: the
+   picture stands for at most the grace period, the remembered place is
+   left as the frame (cost 13), and the face that returns shows until
+   its mask passes the start check.
 5. The standing picture can be a frame in which a face that counted
    was left without its mask; it is shown for up to its bound.
 6. The first mask is a planned one: if the pair that carries it is
@@ -1267,8 +1273,9 @@ logged or written.
    the face as the frame although no mask was ever seen (two tests pin
    this).
 7. A trusted mask the cover cannot draw (no pose; a mask covering no
-   pixel fully) shows the face at once, with no standing picture, after
-   the first mask; before this change it was blurred.
+   pixel fully) shows the face at once, with no standing picture,
+   unless the picture already stands for another face, after the first
+   mask; before this change it was blurred.
 8. A change of the mask's shape or colour while the picture stands
    rebuilds the cover and ends the stand; the face then shows until its
    mask is placed (until now it was blurred). The hold, and its first
@@ -1285,10 +1292,11 @@ logged or written.
 11. After an error, a camera reconnect, a capture silence or covering
     switched off and on, the blur box returns until the next first mask.
     A face lost and found again is not among these occasions (cost 4).
-    After a cause that drops the hold, the last sent frame, which may
-    show a face left as the frame, can be sent again for up to the
-    capture timeout (or one second for a late loop) before the blur is
-    back, under the invariant's existing rule on sending a frame again.
+    Before a capture silence or a device change is known, and while a
+    loop is late, the last sent frame, which may show a face left as the
+    frame, can be sent again (for up to the capture timeout, or one
+    second when late), under the invariant's rule on sending a frame
+    again; after an error nothing is sent again.
 12. With the landmark model not available faces stay blurred.
 13. A held region or a remembered place left as the frame may hold a
     face, a picture of one, or nothing: by the look below, about a third
@@ -1383,16 +1391,19 @@ agrees with the direct count within three rows.
 - By cause, in rows (pass 1, corrected; a row can have several): a
   face beyond the slots or one that has just come to count, 8,872; a
   remembered place, 8,211; the face's own mask refused by its check,
-  1,882; a held region, 998; no pose, 5.
+  1,882; a held region, 998; no pose, 5 (3 of them a misreading of a
+  pose that was there; at most 2).
 - The picture stood for 161.5 seconds in 199 stands, the longest 5.4
   seconds; 133 of them stood on a frame kept with a region left as the
   frame, in 3,348 stood rows (pass 1, corrected; the direct count
   agrees on the 3,348 stood rows).
-- Looked at by eye, 78 sampled frames of the 23 clips whose terms allow
-  it (5 clips not looked at for their no-derivatives or "internal
-  measurement only" terms; they hold 136.6 seconds, 22 % of the direct
-  total), weighted by the episodes of pass 1 before its correction
-  (456.7 seconds, not the 622.1 above), so the shares are approximate:
+- Looked at by eye, 78 sampled frames from the 23 clips that had pass-1
+  episodes and whose terms allow looking (two of them, 0.03 s each,
+  only by pass 1's misreading), weighted over 456.7 s of pass 1's
+  episodes before its correction (pass 1 then totalled 577.1 s; the
+  direct count is 622.1 s) (5 clips not looked at for their
+  no-derivatives or "internal measurement only" terms; they hold 136.6
+  seconds, 22 % of the direct total), so the shares are approximate:
   of that time, about 34 % showed the user's own face
   without its mask, about 29 % another real person's face only, about
   13 % a picture, poster or reflection only, about 24 % no face at all.
@@ -1451,19 +1462,30 @@ and "never bare" does not hold for a face whose mask is not drawn.
 measurement in their own language: "1. 응" (the "1." numbers the answer
 to the first of two questions asked together).
 
-**The maintainer's words after that approval** (2026-12-21). The red
-team of these sentences found two costs missing from the list approved
-earlier that day: costs 4 and 7 above.
+**The maintainer's words after that approval** (2026-12-21). The list
+the maintainer was shown and approved with "1. 응" held ten costs:
+those numbered here 1, 2, 3, 5, 6, 8, 9, 10 and 12, and the first
+sentence of 11 (when the blur returns). The rule paragraph shown with
+that list also said that the place of a briefly lost face and a
+remembered place are not covered, which is what cost 13 restates. The
+red team of these sentences found costs 4 and 7 missing; they were put
+to the maintainer apart and answered as below. Costs 14 and 15 and cost
+11's sentence on a frame sent again were not put to the maintainer:
+they describe existing behaviour that this rule meets (a plan left with
+no region inside the frame; the unmeasured frequency of capture
+timeouts; the invariant's existing rule on sending a frame again), add
+no new kind of bare face, and were added by the coordinator for
+completeness.
 - Cost 4, a face that returns after no face was found. The coordinator
   first asked with a wrong figure: it said the face had to be gone
   "about 2 seconds"; the grace period is 0.5 seconds. On that figure
   the maintainer chose to blur a return: "① ㄱ". Told the true figure,
   and that the blur box would then come back at every look down or
   away of more than half a second, and asked again to choose between
-  blurring a return as a start is blurred (recommended by the
-  coordinator and the UI lane), blurring it only when nobody was in the
-  picture, and the rule as built ("돌아올 때 항상 얼굴이 잠깐
-  보입니다"), they chose the rule as built: "ㄴ".
+  ㉠ blurring a return as a start is blurred (recommended by the
+  coordinator and the UI lane), ㉢ blurring it only when nobody was in
+  the picture, and ㉡ the rule as built ("돌아올 때 항상 얼굴이 잠깐
+  보입니다"), they answered "ㄴ", read as ㉡ and told back.
 - Cost 7, a trusted mask that cannot be drawn shows the face at once
   with no standing picture (recommended to accept): "② 응".
 (Entered by the coordinator; wording to be reviewed by the maintainer.)
