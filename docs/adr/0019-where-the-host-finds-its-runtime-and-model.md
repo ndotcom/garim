@@ -310,6 +310,10 @@ extension's version as its short string, so every development build is
 replaced by the next. The extension's version is raised when anything
 built into the extension changes and may be raised at any time; it is
 never lowered or reused.
+[On 2026-12-21 the version was raised once, 1.0.0 to 1.0.1, with
+nothing built into the extension changed, on the maintainer's word, so
+that the update rehearsal before 0.1.0 replaces an installed extension
+(#884).]
 
 **Why.** When the version strings of the bundle's extension differ from
 the installed copy's, the system asks Garim and Garim answers "replace"
