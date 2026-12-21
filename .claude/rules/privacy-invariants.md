@@ -6,7 +6,10 @@ that weakens one needs an ADR and explicit user approval.
 ## Cover policy (ADR-0004)
 - One state machine (`garim-core`) with states `Covered`, `Holding`,
   `FaceNotFound`, `NoPerson`, `NotCovering`, `Neutral`.
-- `Covered`: under every style every face that counts is covered: a
+- `Covered`: under every style every face that counts is covered
+  (under the health-mask style after the hold's first mask, a face
+  whose mask is not drawn is not, below; maintainer, 2026-12-21;
+  wording to be reviewed): a
   detected face whose record is confirmed (a run of at least 0.3 s with
   three detections, or confirmation inherited from a remembered place
   or, for a new record, from the region of a held confirmed face), or
@@ -141,7 +144,8 @@ that weakens one needs an ADR and explicit user approval.
   earlier frame instead of blurring that face, or, after the hold's
   first mask, instead of showing it: a frame that was drawn
   with every face that counted masked or blurred, or, after the hold's
-  first mask, masked or left as the frame where no mask was drawn (a
+  first mask, masked or, where the face was not trusted, beyond the
+  two mask slots, held or remembered, left as the frame (a
   face that did not count may be bare in it; it may never have been
   sent; never a frame planned without covering, and never a live
   frame in which the cover could not draw a planned mask), of
@@ -159,7 +163,10 @@ that weakens one needs an ADR and explicit user approval.
   they chose the first; measured that day: stands of at most 10.956 s,
   the kept frame at most 11.028 s old at its send). A face that
   counted in the frame that stands is never bare in it, except, after
-  the hold's first mask, one whose mask was not drawn in that frame; a
+  the hold's first mask, one that was not trusted, beyond the two mask
+  slots, held or remembered in that frame and was left as the frame
+  was (a frame in which a trusted mask could not be drawn is never
+  kept); a
   face that did not count then may be, also after it has come to count
   (maintainer, 2026-12-21; wording to be reviewed). This style
   never blurs the
@@ -179,17 +186,31 @@ that weakens one needs an ADR and explicit user approval.
   maintainer).
   The second case by rule: under the health-mask style, from the
   frame after the mask hold's first mask until the hold is dropped (by
-  any Neutral cause, a capture silence, a reset or a new capture
+  any Neutral cause, covering switched off, a change of style or the
+  hold switched off, a capture silence, a reset or a new capture
   generation), a face that counts whose mask is not drawn (not
-  trusted, beyond the two mask slots, without a pose, or refused by
-  the cover), and the region of a held or remembered face, are left as
-  the frame is; the standing picture may stand on such a frame within
-  its bounds. Only the strip under the picture in Garim's window says
-  so, after one second and while the window shows the picture; the
-  row and the tray do not, and on Windows the rule for a window that
-  is not shown does not replace it (ADR-0004's amendment of
-  2026-12-21; maintainer, 2026-12-21: "ㄷ", "라"; wording to be
-  reviewed).
+  trusted, beyond the two mask slots, or a trusted mask the cover
+  cannot draw: no pose, or a mask that covers no pixel fully), and the
+  region of a held or remembered face, are left as the frame is. The
+  standing picture may stand, within its bounds, on a frame in which a
+  face that was not trusted, beyond the slots, held or remembered was
+  left so; a frame in which a trusted mask could not be drawn is never
+  kept, and no stand reaches back past it, so such a face shows at
+  once, live. The hold and its first mask survive frames decided
+  `FaceNotFound` and `NoPerson`, and a face lost past its grace period
+  (0.5 seconds) loses its mask: so a face that returns after no face
+  that counts was detected or held for longer than that (the user
+  looked down or away, or stepped out; someone comes into a picture
+  nobody was in) is left as the frame is, with no blur and no standing
+  picture, until its mask passes the start check; while no face is
+  found the output is the face-lost setting's. Only the strip under
+  the picture in Garim's window says so, after one second and while
+  the window shows the picture; the row and the tray do not, and on
+  Windows the rule for a window that is not shown does not replace it
+  (ADR-0004's amendment of 2026-12-21; maintainer, 2026-12-21: "ㄷ",
+  "라", and, asked "이 규칙과 위의 대가로 병합해도 됩니까?", "1. 응";
+  for the face that returns, "ㄴ", and for the trusted mask that
+  cannot be drawn, "응"; wording to be reviewed).
   On Windows, while Garim's window is not shown (hidden to the tray, or
   minimised: the keeper's "not shown" counts both today; a design will
   define it [defined 2026-12-21: the paragraph below]), a loop sends no bare face under "show as is" (bare faces
@@ -411,8 +432,13 @@ that weakens one needs an ADR and explicit user approval.
   when it was shown masked, when it was last tried and whether it was
   refused, and, per hold, one bit: whether its first mask has been
   planned (ADR-0004's amendment of 2026-12-21); bits and times, no
-  geometry, cleared with every Neutral cause (maintainer, 2026-12-21;
-  wording to be reviewed).
+  geometry, cleared with every Neutral cause, covering switched off, a
+  change of style or the hold switched off, a capture silence, a reset
+  and a new capture generation. With them go a bit on the plan (made
+  with the landmark model's answers after the hold's first mask) and a
+  bit on the kept frame (a region was left undrawn in it), each living
+  as long as its plan or kept frame; bits only, never logged or written
+  (maintainer, 2026-12-21; wording to be reviewed).
 - Which faces count keeps, per face record, one bit (whether it was
   made while the exemption was open) and, per run of the policy, one
   flag (whether the exemption is open); bits only, no geometry; the
