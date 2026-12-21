@@ -353,6 +353,10 @@ What 0.1.0 still needs is in section 9 ("What 0.1.0 still needs", and
 its scope as the maintainer widened it on 2026-12-11: "What 0.1.0
 includes"); the
 Windows work and its limits are in section 10. Linux stays unreleased.
+
+Superseded on 2026-12-21 (the maintainer; `docs/release.md`: "0.1.0
+releases macOS and Windows x64"): the two are released together. The paragraph
+above is kept as the record of the earlier decision.
 (Entered by the coordinator on 2026-12-09; wording to be reviewed by the
 maintainer.)
 
@@ -2060,6 +2064,10 @@ Added to later tasks by the work so far:
 (Entered by the coordinator on 2026-12-09; wording to be reviewed by the
 maintainer.) Windows is not in 0.1.0 (the maintainer, 2026-12-09; section
 9). Its work goes on to near-final quality in this order:
+
+(2026-12-22: the title and the sentence above are of 2026-12-09. Since the
+maintainer's decision of 2026-12-21, Windows x64 is in 0.1.0; the order
+below stands as the order of the Windows work.)
 
 1. **Version resources** of the executables and of the filter DLLs.
 2. **Reader demand on Windows** (ADR-0012, "Where"): two of its three
