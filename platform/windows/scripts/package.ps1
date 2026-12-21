@@ -325,7 +325,8 @@ function Get-SourceNotice([string]$SourceUrl, [string]$Tag, [bool]$TestHooks) {
 }
 
 # Garim Camera's CLSID from the lines of platform/windows/src/garim_transport.h,
-# by the pattern register.ps1 uses, so there is no second copy to drift.
+# by the pattern register.ps1 uses. installer\garim.iss holds a copy, which
+# the tests hold equal to the header's text with this reader.
 function Get-TransportClsid([string[]]$Lines) {
     foreach ($line in $Lines) {
         if ($line.TrimEnd("`r") -match '^#define GARIM_CAMERA_CLSID_TEXT L"(\{[0-9A-F-]{36}\})"$') { return $Matches[1] }
@@ -644,9 +645,11 @@ function Write-InstalledList([string]$StageDir, [string]$ListFile) {
 }
 
 # The /D defines ISCC compiles garim.iss with.
-function Get-IsccDefines([string]$Version, [string]$Arch, [string]$StageDir, [string]$Clsid,
+# Garim Camera's class id is not one: garim.iss holds it and refuses a build
+# given Clsid.
+function Get-IsccDefines([string]$Version, [string]$Arch, [string]$StageDir,
     [int]$RuntimeMinMajor, [int]$RuntimeMinMinor, [string]$MessagesFile, [bool]$TestHooks) {
-    $defines = @("/DAppVersion=$Version", "/DArch=$Arch", "/DStageDir=$StageDir", "/DClsid=$Clsid",
+    $defines = @("/DAppVersion=$Version", "/DArch=$Arch", "/DStageDir=$StageDir",
         "/DRuntimeMinMajor=$RuntimeMinMajor", "/DRuntimeMinMinor=$RuntimeMinMinor", "/DMessagesFile=$MessagesFile")
     if ($TestHooks) { $defines += '/DTestHooks=1' }
     return , $defines
@@ -748,7 +751,6 @@ function Invoke-Package {
         throw "the installer script $iss does not exist; pass -NoCompile to stage without compiling"
     }
     $names = Get-SetupNames $Version $Arch $TestHooks.IsPresent
-    $clsid = Get-TransportClsid (Read-TextLines (Join-Path $repository 'platform\windows\src\garim_transport.h'))
     $iscc = $null
     $innoLicence = ''
     if (-not $NoCompile) {
@@ -782,7 +784,7 @@ function Invoke-Package {
     Write-Output "staged $($installed.Count) files in $stage; list in $listFile"
     if ($NoCompile) { return }
 
-    $defines = Get-IsccDefines $names.Version $Arch $stage $clsid $runtimeMin.Major $runtimeMin.Minor $messages $TestHooks.IsPresent
+    $defines = Get-IsccDefines $names.Version $Arch $stage $runtimeMin.Major $runtimeMin.Minor $messages $TestHooks.IsPresent
     Write-Output "ISCC defines: $($defines -join ' ')"
     & $iscc @defines "/O$out" "/F$($names.OutputBaseName)" $iss
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }

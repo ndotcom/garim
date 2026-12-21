@@ -396,8 +396,9 @@ their command lines were not recorded either.
    and the same on the embedded extension's `Info.plist` (under
    `Contents/Library/SystemExtensions/`). Must print: the host's two
    strings equal `<v>`; the extension's two equal the `version` of
-   `platform/macos/CameraExtension/VERSION` at the tag. (At 0.0.5: host
-   0.0.5 / 0.0.5, extension 1.0.0 / 1.0.0.)
+   `platform/macos/CameraExtension/VERSION` at the tag. (At 0.0.5 and 0.0.6:
+   host `<v>` / `<v>`, extension 1.0.0 / 1.0.0; from 0.0.7: extension
+   1.0.1 / 1.0.1.)
 7. The tag's own bundle check, from a checkout at the tag:
    `platform/macos/scripts/check-bundle.sh <s>/mnt/Garim.app --manifest models/MANIFEST.toml --workspace-manifest Cargo.toml --extension-version platform/macos/CameraExtension/VERSION --i18n i18n --release --developer-team required`
    Must: exit 0. (At 0.0.5 its whole output was two notes about
@@ -595,7 +596,8 @@ the update rehearsal's list.)
   installed camera extension's profile ends on <date>: raise the
   extension's version with a new profile"), and the signing forms
   refuse an extension profile that ends before the recorded day. For
-  1.0.0 the day is 2044-11-24 (rehearsal 0.0.5's signing log). Stated
+  1.0.0 and 1.0.1 the day is 2044-11-24 (the signing logs of rehearsals
+  0.0.5 and 0.0.6; the profile is the same). Stated
   limits: the day is held to its shape, not to the calendar; nothing
   checks that the recorded day equals the profile's end (an earlier day
   is accepted); the form that only signs a bundle built elsewhere makes
