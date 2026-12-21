@@ -7992,3 +7992,247 @@ fn a_failed_landmark_build_under_covering_off_is_the_neutral_frame() {
     assert!(is_neutral(&sent), "{sent:?}");
     assert_eq!(harness.landmarker.builds(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// "Show as is" withdrawn while pairs planned under it wait (the keeper's gate
+// of the settings that need the window shown; ADR-0004, the extension of the
+// amendment of 2026-12-13). A pair planned "show as is" is not sent while the
+// loop's face-lost setting is another: checked when the pair is taken
+// and again before it is offered to the preview and published. Nothing is
+// detected, so every frame past the start-up wait is `FaceNotFound` under
+// the setting it was planned with.
+
+const AS_IS: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
+const BLURRED: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+
+/// A harness under "show as is" that detects nothing, with `cover` and
+/// `limits`, and no capture timeout unless a test publishes one: frame 1
+/// (the start-up wait) handed over, then frame 2, 600 ms later, sent bare.
+fn as_is_sent(cover: Script<CoverStep>, limits: Limits, preview: Preview) -> Harness {
+    let mut harness = Setup {
+        detect: script(|_| NOTHING),
+        cover,
+        settings: settings(FaceLostSetting::ShowAsIs),
+        limits,
+        preview,
+        frame_wait: FrameWait::Quiet,
+        ..Setup::default()
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    harness.deliver(1, 0);
+    harness.detector.wait_frame(1);
+    harness.deliver(2, 600);
+    let shown = harness.next_matching(|sent| frame_number(&sent.bytes) == Some(2));
+    assert_eq!(shown.policy, AS_IS, "premise: {shown:?}");
+    harness
+}
+
+/// [`as_is_sent`] under `limits`; then frame 3 held in its cover's draw
+/// and frame 4 planned under "show as is", the setting changed to the
+/// strong blur, and the cover released: frame 3 is skipped by the check
+/// after its draw and frame 4 by the check before it. The count of two is
+/// also the premise that frame 4 was planned under "show as is".
+fn as_is_skipped_twice(limits: Limits) -> Harness {
+    let hold = script(|n| {
+        if n == 3 {
+            CoverStep::Hold
+        } else {
+            CoverStep::Draw
+        }
+    });
+    let mut harness = as_is_sent(hold, limits, Preview::Off);
+    harness.deliver(3, 700);
+    harness.cover.wait_held(1);
+    harness.deliver(4, 800);
+    harness.detector.wait_frame(4);
+    harness
+        .pipeline()
+        .set_settings(settings(FaceLostSetting::StrongBlur));
+    harness.cover.release();
+    harness.wait_status(|status| status.timing.skipped_as_is == 2);
+    harness
+}
+
+/// Both pairs inside the output limit; neither is sent, both are counted
+/// as "show as is" skips and none as a covering one, and every frame after
+/// the change is the strong blur.
+#[test]
+fn a_pair_planned_as_is_is_not_sent_after_the_setting_changed() {
+    let mut harness = as_is_skipped_twice(PACED);
+    let status = harness.status_now();
+    assert!(status.timing.skipped_as_is >= 1);
+    assert_eq!(status.timing.skipped_not_covering, 0);
+    for n in 5..8 {
+        let sent = harness.send(n, 900 + 100 * u64::from(n - 5));
+        assert_eq!(sent.policy, BLURRED, "frame {n}: {sent:?}");
+        assert_eq!(bare_pixels(&sent, n, whole_frame()), 0, "frame {n}");
+    }
+}
+
+/// THE SECOND CHECK: the cover is held while it draws frame 3 itself, so
+/// the check before the draw read "show as is" and let the pair through;
+/// the setting changes before the draw ends. Frame 3 is composed, and
+/// neither offered to the preview nor sent.
+#[test]
+fn a_pair_taken_before_the_change_is_neither_previewed_nor_published() {
+    let hold = script(|n| {
+        if n == 3 {
+            CoverStep::Hold
+        } else {
+            CoverStep::Draw
+        }
+    });
+    let mut harness = as_is_sent(hold, PACED, Preview::On);
+    assert!(harness.take_preview().is_some(), "premise: a picture");
+    let before = harness.status_now();
+    harness.deliver(3, 700);
+    harness.cover.wait_held(1);
+    harness
+        .pipeline()
+        .set_settings(settings(FaceLostSetting::StrongBlur));
+    harness.cover.release();
+    let after = harness.wait_status(|status| status.timing.skipped_as_is == 1);
+    assert_eq!(after.sent, before.sent, "frame 3 was sent");
+    assert_eq!(after.composed_frames, before.composed_frames + 1);
+    assert!(harness.take_preview().is_none(), "frame 3 was previewed");
+    let sent = harness.send(4, 800);
+    assert_eq!(sent.policy, BLURRED, "{sent:?}");
+}
+
+#[test]
+fn a_pair_planned_as_is_is_sent_while_the_setting_stands() {
+    let mut harness = as_is_sent(script(|_| CoverStep::Draw), PACED, Preview::Off);
+    for n in 3..7 {
+        let sent = harness.send(n, 600 + 100 * u64::from(n - 2));
+        assert_eq!(sent.policy, AS_IS, "frame {n}: {sent:?}");
+        assert_eq!(frame_number(&sent.bytes), Some(n));
+    }
+    assert_eq!(harness.status_now().timing.skipped_as_is, 0);
+}
+
+/// Through the real inference thread: a capture error's pair is planned
+/// neutral whatever the settings, so neither check of the output can match
+/// it, after "show as is" or after covering off; it is sent neutral at once
+/// and counted as no skip.
+#[test]
+fn a_capture_error_pair_is_planned_neutral_after_show_as_is_and_after_covering_off() {
+    let runs = [
+        (
+            settings(FaceLostSetting::ShowAsIs),
+            settings(FaceLostSetting::StrongBlur),
+            AS_IS,
+        ),
+        (
+            covering(Covering::Off),
+            covering(Covering::On),
+            PolicyOutput::NotCovering,
+        ),
+    ];
+    for (bare, then, policy) in runs {
+        let mut harness = Setup {
+            detect: script(|_| NOTHING),
+            settings: bare,
+            frame_wait: FrameWait::Quiet,
+            ..Setup::default()
+        }
+        .start();
+        assert!(is_neutral(&harness.next()));
+        harness.send(1, 0);
+        assert_eq!(harness.send(2, 600).policy, policy, "premise");
+        harness.pipeline().set_settings(then);
+        harness.fail(NOT_FOUND);
+        let sent = harness.next();
+        assert!(is_neutral(&sent), "{policy:?}: {sent:?}");
+        let timing = harness.status_now().timing;
+        assert_eq!(
+            (timing.skipped_as_is, timing.skipped_not_covering),
+            (0, 0),
+            "{policy:?}"
+        );
+    }
+}
+
+/// The covering rule's two skips are counted as covering skips, and none
+/// as a "show as is" one.
+#[test]
+fn a_covering_skip_is_counted_as_a_covering_skip() {
+    let harness = switched_on_while_frame_k_waits();
+    let status = harness.wait_status(|status| status.timing.skipped_not_covering == 2);
+    assert_eq!(status.timing.skipped_as_is, 0);
+}
+
+/// After the skips the next pair, inside the output limit, is sent at once:
+/// the very next frame sent is frame 5's strong blur (whose blur leaves no
+/// frame tag to read), not the neutral frame.
+#[test]
+fn after_an_as_is_skip_the_next_pair_is_sent_without_a_neutral_frame_when_it_comes_within_the_output_limit()
+ {
+    let mut harness = as_is_skipped_twice(PACED);
+    let sent = harness.send(5, 900);
+    assert!(!is_neutral(&sent), "{sent:?}");
+    assert_eq!(sent.policy, BLURRED);
+}
+
+/// With no new pair, the output holds nothing after the skips and sends
+/// the neutral frame itself at the output limit, not the bare frame again.
+#[test]
+fn after_an_as_is_skip_the_neutral_frame_is_sent_when_it_does_not() {
+    let mut harness = as_is_skipped_twice(WATCHDOG);
+    harness.skip_sent();
+    let before = harness.status_now().sent;
+    let (sent, resent) = harness.next_resent();
+    assert!(is_neutral(&sent) && !resent, "{sent:?}");
+    let status = harness.wait_status(|status| status.sent > before);
+    assert_eq!(status.neutral_cause, Some(NeutralCause::NoPairInTime));
+    assert_eq!(status.timing.skipped_as_is, 2);
+}
+
+/// The mandatory "model returns nothing" case under the settings the gate
+/// hands a loop (the strong blur in place of "show as is"): restates the
+/// cover policy's existing behaviour under the handed settings. The whole
+/// frame is blurred, never the camera picture.
+#[test]
+fn handed_settings_follow_cover_policy_when_model_returns_nothing() {
+    let mut harness = as_is_sent(script(|_| CoverStep::Draw), PACED, Preview::Off);
+    harness
+        .pipeline()
+        .set_settings(settings(FaceLostSetting::StrongBlur));
+    let sent = harness.send(3, 700);
+    assert_eq!(sent.policy, BLURRED, "{sent:?}");
+    assert_eq!(bare_pixels(&sent, 3, whole_frame()), 0);
+}
+
+/// The mandatory "model errors or reports a timeout" case under the handed
+/// settings: the neutral frame at once, restating existing behaviour.
+#[test]
+fn handed_settings_send_neutral_frame_when_model_errors_or_times_out() {
+    let detect_error = StageError {
+        stage: Stage::Detect,
+        recovery: Recovery::Retry,
+    };
+    let mut harness = Setup {
+        detect: script(move |n| {
+            if n == 3 {
+                Step::Fail(detect_error)
+            } else {
+                NOTHING
+            }
+        }),
+        settings: settings(FaceLostSetting::ShowAsIs),
+        frame_wait: FrameWait::Quiet,
+        ..Setup::default()
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    harness.send(1, 0);
+    assert_eq!(harness.send(2, 600).policy, AS_IS, "premise");
+    harness
+        .pipeline()
+        .set_settings(settings(FaceLostSetting::StrongBlur));
+    let sent = harness.send(3, 700);
+    assert!(is_neutral(&sent), "{sent:?}");
+    harness.fail(StageError::capture(CaptureErrorKind::Timeout));
+    let sent = harness.next();
+    assert!(is_neutral(&sent), "a capture timeout: {sent:?}");
+}

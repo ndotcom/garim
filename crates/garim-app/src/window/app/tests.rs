@@ -814,7 +814,7 @@ fn full(
 impl App {
     fn draw_once(&mut self, ctx: &egui::Context) {
         frame(ctx, Vec::new(), |ui| {
-            self.draw(ui, now());
+            self.draw(ui, now(), true);
         });
     }
 
@@ -897,7 +897,7 @@ fn badge_of(tree: &Tree) -> Option<String> {
 /// The viewport commands one pass of [`App::draw`] sends with `events`.
 fn commands(ctx: &egui::Context, app: &mut App, events: Vec<Event>) -> Vec<ViewportCommand> {
     let mut output = ctx.run_ui(input(None, false, events), |ui| {
-        app.draw(ui, now());
+        app.draw(ui, now(), true);
     });
     output.textures_delta.clear();
     output
@@ -1084,7 +1084,9 @@ fn the_app_draws_the_bar_and_the_main_view_from_one_pass() {
     let mut app = app(System::Windows);
     let ctx = themed();
     let mut shown = None;
-    let tree = frame(&ctx, Vec::new(), |ui| shown = Some(app.draw(ui, now())));
+    let tree = frame(&ctx, Vec::new(), |ui| {
+        shown = Some(app.draw(ui, now(), true))
+    });
     let shown = shown.expect("a pass ran");
     let strings = &app.strings;
     // A label carries its text as its value.
@@ -1216,7 +1218,7 @@ fn a_close_click_sends_the_close_command() {
     let mut app = app(System::Linux);
     let ctx = themed();
     let tree = frame(&ctx, Vec::new(), |ui| {
-        app.draw(ui, now());
+        app.draw(ui, now(), true);
     });
     let label = app.strings.label("window-close");
     let at = bounds(tree.named(&label).expect("no close button")).center();
@@ -1533,6 +1535,56 @@ fn the_app_gives_the_keeper_the_systems_stall_bound() {
     }
 }
 
+/// The keeper is given this system's switches of the settings that need
+/// the window shown (`platform::needs_shown`) in the `Timing` [`run`]
+/// spawns it with; the one other call outside tests is `draw_main`'s, for
+/// the app's own system. Source text, read by lines with its line ends
+/// normalised and tried with both.
+#[test]
+fn the_app_gives_the_keeper_the_systems_needs_shown() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let call = concat!("platform::needs", "_shown(");
+        assert_eq!(calls_outside_tests(call, &with), 2, "{call} outside tests");
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let own = concat!("letneeds=platform::needs", "_shown(self.system);");
+        assert_eq!(file.matches(own).count(), 1, "draw_main's call");
+        the_timing_reaches_the_spawn(&file);
+    }
+}
+
+/// On a system with a switch of `platform::needs_shown` on (Windows), a
+/// pass that draws while the toolkit reports the window not visible does
+/// not tell the keeper the window is shown: no loop starts for it. The
+/// same app's next pass, reported visible, does start one, so the first
+/// pass reached the main screen's drawing.
+#[test]
+fn a_drawn_pass_reported_not_visible_does_not_open_the_gate_under_a_switch() {
+    let ctx = themed();
+    let (mut app, starts) = counted(System::Windows);
+    full(&ctx, &mut app, Some(false), false);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    full(&ctx, &mut app, Some(true), false);
+    assert_eq!(
+        settle(&app, &starts, 1),
+        1,
+        "premise: a visible pass starts"
+    );
+}
+
+/// With no switch on (macOS), such a pass counts as shown: a toolkit that
+/// wrongly reports a window in view as not visible does not take its
+/// camera away there.
+#[test]
+fn without_a_switch_a_drawn_pass_reported_not_visible_counts_as_shown() {
+    let ctx = themed();
+    let (mut app, starts) = counted(System::Macos);
+    full(&ctx, &mut app, Some(false), false);
+    assert_eq!(settle(&app, &starts, 1), 1);
+}
+
 /// The lock watch is started in [`run`]'s creator, once outside tests,
 /// after the keeper is spawned (it is given the keeper's lock handle), and
 /// the app keeps it for its life. This source-text test is the ONLY guard
@@ -1612,7 +1664,7 @@ fn calls_outside_tests(call: &str, with: &dyn Fn(&str) -> String) -> usize {
 }
 
 /// In `file` (compacted): [`run`] builds the keeper's `Timing` from the
-/// three platform values and hands it to `keeper_and_saved`, which spawns
+/// four platform values and hands it to `keeper_and_saved`, which spawns
 /// the keeper with it.
 fn the_timing_reaches_the_spawn(file: &str) {
     let start = file.find("pubfnrun(").expect("run");
@@ -1623,7 +1675,8 @@ fn the_timing_reaches_the_spawn(file: &str) {
         "lettiming=Timing{stall_bound:platform::stall",
         "_bound(platform::SYSTEM),reader_gone_after:platform::reader_gone",
         "_after(platform::SYSTEM),reader_unknown_after:platform::reader_unknown",
-        "_after(platform::SYSTEM),..Timing::default()};"
+        "_after(platform::SYSTEM),needs_shown:platform::needs",
+        "_shown(platform::SYSTEM),..Timing::default()};"
     );
     let timing_at = body.find(timing).expect(&body);
     let spawn_at = body.find("keeper_and_saved(stored,").expect(&body);
@@ -10843,7 +10896,7 @@ fn the_guide_close_is_ignored_under_the_refused_quit_dialog() {
             });
         }
         frame(&run.ctx, vec![button(false)], |ui| {
-            run.app.draw(ui, now());
+            run.app.draw(ui, now(), true);
         });
         assert_eq!(run.app.refusal.is_some(), refused, "the premise");
         run.app.refusal = None;
@@ -21924,7 +21977,7 @@ fn close_on_the_picker_closes_the_window_as_on_the_main_screen() {
     let mut app = with_pictures(System::Linux);
     app.set_screen(&ctx, Screen::Picker);
     let tree = frame(&ctx, Vec::new(), |ui| {
-        app.draw(ui, now());
+        app.draw(ui, now(), true);
     });
     let label = app.strings.label("window-close");
     let at = bounds(tree.named(&label).expect("no close button")).center();
@@ -25950,7 +26003,7 @@ fn a_stored_own_with_no_copy_shows_missing() {
     rig.app.saved.user.emoji = EmojiChoice::Own(OwnPick::STORED);
     let mut shown = None;
     frame(&rig.ctx, Vec::new(), |ui| {
-        shown = Some(rig.app.draw(ui, now()))
+        shown = Some(rig.app.draw(ui, now(), true))
     });
     let facts = shown.map(|shown| shown.facts);
     assert_eq!(

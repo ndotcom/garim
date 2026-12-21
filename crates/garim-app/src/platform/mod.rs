@@ -166,6 +166,22 @@ pub const fn stall_bound(system: System) -> Option<Duration> {
     }
 }
 
+/// Which settings that send a bare face apply, on `system`, only while
+/// Garim's window counts as shown (`Timing::needs_shown`): on Windows a
+/// loop that runs while the window does not count as shown (minimised,
+/// hidden, behind the lock, another screen than the main one) is given the
+/// strong blur in place of "show as is" and covering on in place of
+/// covering off, and the user's settings again once the window counts as
+/// shown. macOS and Linux: neither; every loop holds the user's settings.
+/// The window gives the answer to the keeper as a value.
+pub const fn needs_shown(system: System) -> crate::keeper::NeedsShown {
+    let windows = matches!(system, System::Windows);
+    crate::keeper::NeedsShown {
+        as_is: windows,
+        covering_off: windows,
+    }
+}
+
 /// 60 seconds: a judgement, not a measured value (see ADR-0012): long enough
 /// that a menu being read does not trip it; it is how long the camera stays
 /// on behind an interface thread that hung and a window that was then
@@ -3573,6 +3589,23 @@ mod tests {
             (System::Linux, None),
         ] {
             assert_eq!(stall_bound(system), bound, "{system:?}");
+        }
+    }
+
+    /// Windows only, both switches.
+    #[test]
+    fn needs_shown_table() {
+        use crate::keeper::NeedsShown;
+        let both = NeedsShown {
+            as_is: true,
+            covering_off: true,
+        };
+        for (system, needs) in [
+            (System::Macos, NeedsShown::default()),
+            (System::Windows, both),
+            (System::Linux, NeedsShown::default()),
+        ] {
+            assert_eq!(needs_shown(system), needs, "{system:?}");
         }
     }
 

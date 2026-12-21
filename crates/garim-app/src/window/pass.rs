@@ -315,29 +315,34 @@ impl Preview {
         keeper: &Keeper,
         now: (Instant, SystemTime),
     ) -> PassOutput {
-        self.pass_with(ctx, keeper, now, |_| false)
+        self.pass_with(ctx, keeper, now, true, |_| false)
     }
 
     /// [`Preview::pass`], where `camera_group` is asked once, with this
     /// pass's view of the keeper, whether Settings would show its camera
     /// group ([`view_model::camera_group`]), on which the view's action
-    /// depends.
+    /// depends. With `count_shown` false the keeper is not told the window
+    /// is shown and no picture is taken, so the preview's copies are not
+    /// asked for; everything else of the pass is as with it true.
     pub fn pass_with(
         &mut self,
         ctx: &egui::Context,
         keeper: &Keeper,
         now: (Instant, SystemTime),
+        count_shown: bool,
         camera_group: impl FnOnce(&LoopView) -> bool,
     ) -> PassOutput {
-        keeper.shown(now.0);
+        if count_shown {
+            keeper.shown(now.0);
+        }
         let view = keeper.view();
         self.adopt_reader(keeper, &view);
         let liveness = self.settle(&view, now);
         let refused_long = self.refused_long(&view, now.0);
-        if may_show_preview(&view, liveness, refused_long) {
-            self.take_picture(ctx, view.generation);
-        } else {
+        if !may_show_preview(&view, liveness, refused_long) {
             self.clear_picture();
+        } else if count_shown {
+            self.take_picture(ctx, view.generation);
         }
         let group = camera_group(&view);
         self.output(&view, liveness, refused_long, group, now.0)
