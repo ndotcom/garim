@@ -14,8 +14,8 @@
 //! Pacing (no sleep, no clock): deliver one frame, wait on the observer
 //! until one more frame was sent, assert, deliver the next. The guard of
 //! every wait of the test thread only fails a test that would otherwise
-//! hang; a scripted stage's hold has no guard and lasts until the test
-//! releases it.
+//! hang. A scripted stage's `Probe` hold has no guard and lasts until the
+//! test releases it; a scripted step's wait at a `Gate` keeps the guard.
 
 use std::num::NonZeroU8;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -47,9 +47,9 @@ use garim_vcam::{ReaderCount, SessionState, Signals, VirtualCamera as _};
 use garim_vision::hooks::{FaceSpec, eye_distances, plausible_face};
 use garim_vision::{Detection, LandmarkCrop, SegmenterKind};
 
-/// Bounds every wait of the test thread; reaching it fails the test. No
-/// hold of a scripted stage is bounded by it, or by anything else; see
-/// `Probe::hold`.
+/// Bounds every wait of the test thread, and a scripted step's wait at a
+/// `Gate` (`Gate::wait`); reaching it fails the test. No `Probe` hold is
+/// bounded by it; see `Probe::hold`.
 pub const GUARD: Duration = Duration::from_secs(5);
 
 pub const WIDTH: u32 = 128;
@@ -834,9 +834,9 @@ impl Probe {
     /// product catches a panic on its threads and answers it (a detector's
     /// or landmarker's restarts the stages and makes inference unavailable,
     /// a cover's drops the frame and rebuilds the cover, a preparation's
-    /// clears its mark, a segmenter's counts a failed run), so a time limit
-    /// here would turn a slow machine into another scenario than the one
-    /// the test scripted.
+    /// clears its mark, a segmenter's is taken as a failed run, or as a
+    /// failed build when it was building), so a time limit here would turn
+    /// a slow machine into another scenario than the one the test scripted.
     ///
     /// A test that never releases a hold still ends: its own next wait
     /// fails after [`GUARD`], and the harness's and the feed's drop then
