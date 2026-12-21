@@ -2127,9 +2127,9 @@ Test-Case 'the_keys_are_named_from_the_checked_id' {
 }
 
 Test-Case 'the_stand_in_class_id_is_only_ever_1234' {
-    # Under a test build the value ClassIdIs names the keys Setup and its
-    # uninstaller remove; the device tests set it only to a text that is no
-    # class id.
+    # Under a test build the value ClassIdIs names the keys the build reads;
+    # it removes nothing by them. The device tests set it only to a text that
+    # is no class id.
     $lines = Read-SourceLines (Join-Path $PSScriptRoot 'installer.tests.ps1')
     $sets = @($lines | Where-Object { $_.Contains('ClassIdIs') })
     Assert-Equal 1 $sets.Count "lines of installer.tests.ps1 that name ClassIdIs: $($sets -join ' | ')"
