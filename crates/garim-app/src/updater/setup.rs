@@ -225,13 +225,8 @@ pub(crate) enum Phase {
     #[default]
     Idle,
     /// The notice over the preview says Garim is about to install `file`;
-    /// `drawn` is the time it was drawn so far, `seen` whether it was drawn
-    /// at all.
-    Notice {
-        file: UpdateFile,
-        drawn: Duration,
-        seen: bool,
-    },
+    /// `drawn` is the time it was drawn so far.
+    Notice { file: UpdateFile, drawn: Duration },
     /// Setup was started for `file`; its signal has not come.
     Waiting { file: UpdateFile },
     /// The signal came while a program read Garim Camera: Garim stays open
@@ -313,6 +308,13 @@ impl Setup {
 
     pub(crate) fn last(&self) -> Option<Exit> {
         self.last
+    }
+
+    /// Whether this showing may still raise the notice. For the window's
+    /// tests.
+    #[cfg(test)]
+    pub(crate) fn chance(&self) -> bool {
+        self.chance
     }
 
     /// The notice is up, or Setup was started and Garim has not gone back
@@ -440,17 +442,15 @@ impl Setup {
                     self.phase = Phase::Notice {
                         file: file.clone(),
                         drawn: Duration::ZERO,
-                        seen: false,
                     };
                 }
             }
-            Phase::Notice { file, drawn, seen } => {
+            Phase::Notice { file, drawn } => {
                 let holds = ready == Some(&*file) && may_start_unattended(&rows).is_ok();
                 let Some(gap) = events.drawn.filter(|_| holds) else {
                     self.phase = Phase::Idle;
                     return;
                 };
-                *seen = true;
                 *drawn = drawn.saturating_add(gap);
                 if *drawn >= NOTICE {
                     let file = file.clone();

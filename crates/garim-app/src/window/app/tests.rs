@@ -3967,7 +3967,7 @@ fn sub_tree(strings: &Strings, screen: Screen, facts: &Facts) -> Tree {
             (strings, &english_start()),
             screen,
             facts,
-            (&UserSettings::default(), None, true, Covering::On),
+            (&UserSettings::default(), None, true, None, Covering::On),
             None,
         );
     })
@@ -5878,7 +5878,7 @@ fn tab_to_the_version_row_scrolls_it_below_the_warning_strip() {
             (&strings, &start),
             Screen::Settings,
             &facts,
-            (&user, None, true, Covering::On),
+            (&user, None, true, None, Covering::On),
             None,
         );
     };
@@ -8304,7 +8304,7 @@ fn the_warning_strip_stays_above_the_scrolling_text() {
             strings,
             Screen::Story,
             &facts,
-            (&user, None, true, Covering::On),
+            (&user, None, true, None, Covering::On),
             None,
         );
     };
@@ -13343,7 +13343,7 @@ fn bar_views(system: System) -> Vec<(&'static str, Tree)> {
             (&strings, &english_start()),
             Screen::Settings,
             &covered_facts(),
-            (&UserSettings::default(), None, true, Covering::On),
+            (&UserSettings::default(), None, true, None, Covering::On),
             None,
         );
     });
@@ -15790,24 +15790,35 @@ fn on_macos_a_pending_verdict_still_says_garim_checks() {
     assert_eq!(app.update_note(), UpdateNote::NotByItself);
 }
 
-/// On Windows the sentence of how Garim updates by itself is drawn under
-/// the 자동 업데이트 group, in English and Korean; on macOS and Linux it
-/// is drawn nowhere.
+/// The sentence of how Garim updates by itself is drawn under the 자동
+/// 업데이트 group, in English and Korean, only where it is true: on
+/// Windows, for a copy whose handle may check unasked (an installed release
+/// build, the seam's `Some(true)`). A Windows copy that may not (`Some(false)`),
+/// macOS and Linux draw it nowhere.
 #[test]
 fn the_windows_note_is_drawn_under_the_auto_update_group_and_nowhere_else() {
     use crate::window::settings_view::AUTO_UPDATE_NOTE_ID;
-    for system in SYSTEMS {
+    let cases = [
+        (System::Macos, None),
+        (System::Windows, Some(true)),
+        (System::Windows, Some(false)),
+        (System::Linux, Some(false)),
+    ];
+    for (system, unasked) in cases {
         for locale in [Locale::En, Locale::Ko] {
-            let case = format!("{system:?} {locale:?}");
+            let case = format!("{system:?} {unasked:?} {locale:?}");
             let ctx = themed();
             let mut app = app(system);
             app.strings = Strings::for_system(locale, system);
+            let script = ScriptedUpdates::new(UpdateState::Idle);
+            script.unasked.set(unasked);
+            app.take_updates(script.seam(), Arc::new(|| {}));
             app.set_screen(&ctx, Screen::Settings);
             let note = app.strings.label(AUTO_UPDATE_NOTE_ID);
             let group = app.strings.label("settings-auto-update");
             let tree = shown_twice(&ctx, |ui| app.both(ui));
             let notes = lines_showing(&tree, &note);
-            if system != System::Windows {
+            if (system, unasked) != (System::Windows, Some(true)) {
                 assert!(notes.is_empty(), "{case}");
                 continue;
             }
@@ -24604,7 +24615,7 @@ fn shown_at_the_minimum(system: System, strings: &Strings, shown: &ResultShown) 
             (strings, &start),
             Screen::Version,
             &facts,
-            (&user, None, true, Covering::On),
+            (&user, None, true, None, Covering::On),
             Some(shown),
         );
     };
@@ -32103,6 +32114,9 @@ fn on_macos_and_linux_the_setup_pass_is_never_entered() {
 /// (none stored: the scratch has no settings file).
 fn automatic_rig(name: &str) -> WindowsRig {
     let mut rig = windows_rig(name);
+    // The handle's answer for an installed release build, as the rig's two
+    // facts say it is (`platform::unasked_by`).
+    rig.script.unasked.set(Some(true));
     rig.app.saved.user.auto_update = AutoUpdate::On;
     rig.app.reload_tried();
     assert_eq!(rig.app.tried, crate::settings::Tried::No);
@@ -32503,16 +32517,133 @@ fn opening_settings_or_the_picker_during_the_notice_ends_it() {
 
 #[test]
 fn a_dialog_open_during_the_notice_ends_it() {
-    let (mut rig, base) = notice_rig("notice-dialog");
+    // The refused Quit's dialog, then the confirmation of 그대로 보여주기.
+    for dialog in ["refusal", "confirm"] {
+        let (mut rig, base) = notice_rig("notice-dialog");
+        raise_notice(&mut rig, base);
+        if dialog == "refusal" {
+            let text = rig.app.strings.quit_refused(None);
+            rig.app.refusal = Some(Refusal {
+                text,
+                focus_pending: true,
+            });
+        } else {
+            rig.app.confirm = Some(Confirm {
+                focus_pending: true,
+                shown_at: None,
+            });
+        }
+        rig.drawn(base, 600);
+        assert!(!rig.noticing(), "{dialog}");
+        assert!(TRIED.with(|tried| tried.borrow().is_empty()), "{dialog}");
+    }
+}
+
+/// The setting turned off by the App's own choice while the notice is up,
+/// the main screen staying: the notice ends and nothing is stored.
+#[test]
+fn turning_the_setting_off_during_the_notice_ends_it_and_stores_nothing() {
+    let (mut rig, base) = notice_rig("notice-setting-off");
     raise_notice(&mut rig, base);
-    let text = rig.app.strings.quit_refused(None);
-    rig.app.refusal = Some(Refusal {
-        text,
-        focus_pending: true,
-    });
-    rig.drawn(base, 600);
+    let off = UserSettings {
+        auto_update: AutoUpdate::Off,
+        ..rig.app.saved.user
+    };
+    rig.app.choose(off, base + Duration::from_millis(150));
+    for step in 1..=20 {
+        rig.drawn(base, 100 + 500 * step);
+    }
+    assert_eq!(rig.app.screen, Screen::Main);
     assert!(!rig.noticing());
+    assert_eq!(take_setup_spawns(), 0);
     assert!(TRIED.with(|tried| tried.borrow().is_empty()));
+}
+
+/// A notice is a busy machine: a pressed download's sweep pending when it
+/// is up is dropped, as under every busy state of the pressed install.
+#[test]
+fn a_notice_drops_a_pending_pressed_sweep_as_a_busy_machine_does() {
+    use super::install::DownloadSweep;
+    let (mut rig, base) = notice_rig("notice-pressed-sweep");
+    raise_notice(&mut rig, base);
+    rig.app.download_sweep = DownloadSweep::AwaitStart { pressed: true };
+    rig.drawn(base, 200);
+    assert!(rig.noticing());
+    assert!(matches!(rig.app.download_sweep, DownloadSweep::None));
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+}
+
+/// A window the system reports covered (occluded, not minimised, focused)
+/// counts no notice time: the notice ends, nothing is stored.
+#[test]
+fn an_occluded_window_counts_no_notice_time() {
+    let (mut rig, base) = notice_rig("notice-occluded");
+    raise_notice(&mut rig, base);
+    for step in 1..=30 {
+        let at = base + Duration::from_millis(100 + 500 * step);
+        let mut input = input_focused(Some(true), false, Some(true), Vec::new());
+        if let Some(info) = input.viewports.get_mut(&ViewportId::ROOT) {
+            info.occluded = Some(true);
+        }
+        let app = &mut rig.app;
+        let _ = rig.ctx.run_logic(&input, |ctx| app.on_logic(ctx, at));
+        frame(&rig.ctx, Vec::new(), |ui| {
+            app.on_ui(ui, (at, SystemTime::now()))
+        });
+    }
+    assert!(!rig.noticing());
+    assert_eq!(take_setup_spawns(), 0);
+    assert!(TRIED.with(|tried| tried.borrow().is_empty()));
+}
+
+/// A Windows handle that may not check unasked (a debug build, or a copy
+/// elsewhere, by the handle's own answer) owes no download by itself, even
+/// where the window's own two facts say an installed release build.
+#[test]
+fn a_handle_that_may_not_ask_unasked_owes_no_download_on_windows() {
+    let mut rig = automatic_rig("auto-unasked-false");
+    assert!(rig.app.release && rig.app.in_place);
+    rig.script.unasked.set(Some(false));
+    rig.found("0.2.0");
+    rig.pass();
+    rig.pass();
+    assert!(!rig.app.download_owed);
+    assert!(!awaits_unpressed(&rig.app));
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+}
+
+/// A version stored as tried while Garim's own download waits for its
+/// sweep (a press of Install elsewhere, a skip) is not fetched when the
+/// sweep ends clean.
+#[test]
+fn a_version_stored_during_the_unpressed_sweep_is_not_downloaded() {
+    let mut rig = automatic_rig("auto-stored-during-sweep");
+    rig.app.sweep = SweepHandle::ended(SweepState::Running);
+    rig.found("0.2.0");
+    assert!(awaits_unpressed(&rig.app));
+    let path = rig.app.saved.path.clone().expect("a settings path");
+    crate::settings::save_update_tried(&path, &version_of("0.2.0")).expect("stored");
+    rig.app.reload_tried();
+    rig.app.sweep = SweepHandle::ended(SweepState::Clean);
+    rig.pass();
+    rig.pass();
+    assert_eq!(take_download_spawns(), 0);
+}
+
+/// A start with no window (hidden at once) leaves the machine no chance;
+/// the first show gives one.
+#[test]
+fn a_start_hidden_gives_no_chance_until_the_window_is_shown() {
+    let mut rig = windows_rig("hidden-start");
+    let ctx = rig.ctx.clone();
+    rig.app.set_hidden(true);
+    for _ in 0..3 {
+        rig.pass_seen(Some(false), Some(false));
+        assert!(!rig.app.windows_install.chance());
+    }
+    rig.app.show_window(&ctx);
+    rig.pass();
+    assert!(rig.app.windows_install.chance());
 }
 
 #[test]

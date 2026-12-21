@@ -1401,52 +1401,12 @@ impl App {
     /// the machine is no longer busy, the event, the channels and the stop
     /// are let go.
     pub(super) fn pass_setup(&mut self, ctx: &egui::Context) {
-        let pressed = std::mem::take(&mut self.setup_pressed);
-        let (signal, ended) = match &self.setup_run {
-            Some(run) => (run.signal.try_recv().is_ok(), take_end(&run.ended)),
-            None => (false, None),
-        };
         let ready = match &self.download {
             Download::Ready { file, .. } => Some(file.clone()),
             _ => None,
         };
-        let tried = ready
-            .as_ref()
-            .map_or(TriedThis::Unreadable, |file| self.tried_this(&file.version));
-        // What the last `ui` drew of the main screen, and whether this
-        // pass's screen is still the main one in a window not minimised.
-        let seen = self.main_seen;
-        let main_now = self.screen == Screen::Main && self.minimized_now != Some(true);
-        let rows = Rows {
-            in_place: self.in_place,
-            release: self.release,
-            setup_running: false,
-            file_ready: ready.is_some(),
-            readers_now: self.setup_readers_now(),
-            readers_last: self.setup_readers_last(),
-            setting_on: self.auto_on(),
-            tried,
-            main_drawn: seen.is_some() && main_now,
-            focused: self.focused_now,
-            not_locked: !self.keeper.locked(),
-            no_dialog: !self.dialog_open(),
-            picture_place_free: seen.is_some_and(|seen| seen.place_free),
-            notice_room: seen.is_some_and(|seen| seen.room),
-        };
-        let began = std::mem::take(&mut self.showing_began);
-        let events = Events {
-            install_pressed: pressed,
-            signal,
-            ended,
-            showing_began: began,
-            showing_ended: std::mem::take(&mut self.showing_ended),
-            // A `ui` read in the pass that takes a new showing was drawn
-            // before it (a hide and a show between two passes): it is not
-            // this showing's.
-            ui_drawn: self.ui_ran && !began,
-            skip_pressed: std::mem::take(&mut self.setup_skip),
-            drawn: std::mem::take(&mut self.notice_drawn),
-        };
+        let rows = self.setup_rows(ready.as_ref());
+        let events = self.setup_events();
         let mut machine = std::mem::take(&mut self.windows_install);
         machine.step(
             &rows,
@@ -1463,6 +1423,71 @@ impl App {
             self.notice_drawn_at = None;
         }
         self.show_install();
+    }
+
+    /// Whether Garim's own download may start when its sweep ends clean:
+    /// the setting is on and the found version is not tried.
+    fn own_download_may_start(&self) -> bool {
+        let untried = self
+            .seen
+            .2
+            .as_ref()
+            .is_some_and(|found| self.tried_this(&found.version) == TriedThis::No);
+        self.auto_on() && untried
+    }
+
+    /// The Setup machine's rows for this pass, `ready` the downloaded file:
+    /// a press's from the copy and the reader counts, Garim's own start's
+    /// from the setting, the stored version, what the last `ui` drew of
+    /// the main screen and this pass's screen, focus, lock and dialogs.
+    fn setup_rows(&self, ready: Option<&UpdateFile>) -> Rows {
+        let tried = ready.map_or(TriedThis::Unreadable, |file| self.tried_this(&file.version));
+        // What the last `ui` drew of the main screen, and whether this
+        // pass's screen is still the main one in a window the system does
+        // not report out of view (minimised or covered).
+        let seen = self.main_seen;
+        let main_now = self.screen == Screen::Main && self.reported_now != Some(false);
+        Rows {
+            in_place: self.in_place,
+            release: self.release,
+            setup_running: false,
+            file_ready: ready.is_some(),
+            readers_now: self.setup_readers_now(),
+            readers_last: self.setup_readers_last(),
+            setting_on: self.auto_on(),
+            tried,
+            main_drawn: seen.is_some() && main_now,
+            focused: self.focused_now,
+            not_locked: !self.keeper.locked(),
+            no_dialog: !self.dialog_open(),
+            picture_place_free: seen.is_some_and(|seen| seen.place_free),
+            notice_room: seen.is_some_and(|seen| seen.room),
+        }
+    }
+
+    /// What happened since the last pass, each taken once: the press,
+    /// Setup's signal and end, the showing's changes, the last `ui`, the
+    /// skip and the notice row's drawn gap.
+    fn setup_events(&mut self) -> Events {
+        let (signal, ended) = match &self.setup_run {
+            Some(run) => (run.signal.try_recv().is_ok(), take_end(&run.ended)),
+            None => (false, None),
+        };
+        let began = std::mem::take(&mut self.showing_began);
+        Events {
+            install_pressed: std::mem::take(&mut self.setup_pressed),
+            signal,
+            ended,
+            showing_began: began,
+            showing_ended: std::mem::take(&mut self.showing_ended),
+            // The pass that takes a new showing does not count the last
+            // `ui` for it, so that a `ui` drawn before a hide cannot spend
+            // the new showing's chance; the chance is then used one pass
+            // later, at the showing's own first drawn, focused pass.
+            ui_drawn: self.ui_ran && !began,
+            skip_pressed: std::mem::take(&mut self.setup_skip),
+            drawn: std::mem::take(&mut self.notice_drawn),
+        }
     }
 
     /// One step of a Windows download that waits for its sweep: the start's
@@ -1488,8 +1513,10 @@ impl App {
             }
             DownloadSweep::Own { sweep, pressed } => match sweep.read() {
                 SweepState::Running => self.download_sweep = DownloadSweep::Own { sweep, pressed },
-                // Garim's own download only while the setting is still on.
-                SweepState::Clean if !pressed && !self.auto_on() => {}
+                // Garim's own download only while the setting is still on
+                // and the found version is still not stored as tried (a
+                // press or a skip may have stored it during the sweep).
+                SweepState::Clean if !pressed && !self.own_download_may_start() => {}
                 SweepState::Clean => {
                     if self.start_download() && pressed {
                         self.installing.pressed_download = true;

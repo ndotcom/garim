@@ -2075,9 +2075,6 @@ struct App {
     /// `Timing`: the longest gap between two drawings of the notice row
     /// that still counts as drawn time.
     pass_lease: Duration,
-    /// The toolkit's report that the window is minimised, as this pass's
-    /// `logic` read it.
-    minimized_now: Option<bool>,
     /// What the last `ui` that drew the main screen measured of the
     /// preview; `None` when the last `ui` drew another screen.
     main_seen: Option<MainSeen>,
@@ -2423,7 +2420,6 @@ impl App {
             showing_began: true,
             showing_ended: false,
             pass_lease: crate::keeper::PASS_LEASE,
-            minimized_now: None,
             main_seen: None,
             notice_drawn: None,
             notice_drawn_at: None,
@@ -2683,6 +2679,12 @@ impl App {
     /// an unpressed download waits for its sweep
     /// ([`App::pass_download_sweep`]).
     fn owe_windows_download(&mut self) {
+        // The handle's own answer: a copy that may not check unasked does
+        // not download unasked either, and owes nothing.
+        if !self.unasked_allowed() {
+            self.download_owed = false;
+            return;
+        }
         if !matches!(self.download_sweep, install::DownloadSweep::None) {
             return;
         }
@@ -3153,10 +3155,11 @@ impl App {
     }
 
     /// The version the notice row names in this drawn pass: the Setup
-    /// machine's notice, on the main screen of a window that is not
-    /// minimised; `None` elsewhere, so the row is drawn nowhere else.
+    /// machine's notice, on the main screen of a window the system does not
+    /// report out of view (minimised or covered: egui's `visible()`);
+    /// `None` elsewhere, so the row is drawn nowhere else.
     fn notice_version(&self) -> Option<crate::updater::Version> {
-        let main = self.screen == Screen::Main && self.minimized_now != Some(true);
+        let main = self.screen == Screen::Main && self.reported_now != Some(false);
         match self.windows_install.phase() {
             setup::Phase::Notice { file, .. } if main => Some(file.version),
             _ => None,
@@ -3640,17 +3643,15 @@ impl App {
         self.keeper.alive(now);
         self.now_of_pass = Some(now);
         self.read_updates();
-        let (reported, close_requested, focused, minimized) = ctx.input(|input| {
+        let (reported, close_requested, focused) = ctx.input(|input| {
             let viewport = input.viewport();
             (
                 viewport.visible(),
                 viewport.close_requested(),
                 viewport.focused,
-                viewport.minimized,
             )
         });
         self.focused_now = focused;
-        self.minimized_now = minimized;
         self.reported_now = reported;
         self.focus_lost |= focused != Some(true);
         self.read_setup(now);
@@ -4772,7 +4773,13 @@ impl App {
         let user = self.saved.user;
         let strings = (&self.strings, &self.language);
         let enabled = !self.dialog_open();
-        let (screen, shown) = (self.screen, (&user, camera, enabled, self.covering));
+        // How Garim updates by itself is said under 자동 업데이트 only where
+        // it is true: the system calls for it and this copy may check
+        // unasked (an installed release build).
+        let note = (platform::auto_update_note(self.system) && self.unasked_seen == Some(true))
+            .then_some(settings_view::AUTO_UPDATE_NOTE_ID);
+        let shown = (&user, camera, enabled, note, self.covering);
+        let screen = self.screen;
         let (bar, list, asked) = paint_sub(
             ui,
             self.system,
@@ -5233,6 +5240,9 @@ impl App {
         }
         self.hidden = hidden;
         if hidden {
+            // A showing not yet taken ends unseen: a hidden window holds no
+            // chance of a notice (a start with no window among them).
+            self.showing_began = false;
             self.showing_ended = true;
         } else {
             self.showing_began = true;
@@ -5849,7 +5859,8 @@ fn take_command_w(ui: &Ui) -> bool {
 /// its node is live) is given. Returns what the user did in the bar, in
 /// the Settings list (nothing elsewhere), and what was asked on 만든이,
 /// 버전 or 오픈소스 라이선스 (nothing elsewhere).
-/// Settings shows the camera group first when `camera` is given.
+/// Settings shows the camera group first when `camera` is given, and the
+/// note `note` (an id) under 자동 업데이트 when given.
 /// Paints nothing below the bar for [`Screen::Main`], which is
 /// never passed.
 fn paint_sub(
@@ -5859,7 +5870,13 @@ fn paint_sub(
     screen: Screen,
     facts: &Facts,
     // `covering` stands last: the repository's convention scan refuses it before a comma.
-    (user, camera, enabled, covering): (&UserSettings, Option<CameraSection<'_>>, bool, Covering),
+    (user, camera, enabled, note, covering): (
+        &UserSettings,
+        Option<CameraSection<'_>>,
+        bool,
+        Option<&'static str>,
+        Covering,
+    ),
     update: Option<&ResultShown>,
 ) -> (BarOutput, SettingsOutput, Option<AboutAction>) {
     chrome::frame(ui, system);
@@ -5896,10 +5913,6 @@ fn paint_sub(
                 Screen::Settings => {
                     // The 자동 업데이트 group where the system offers it.
                     let auto_update = platform::auto_update(system);
-                    // How Garim updates by itself, said under the group
-                    // where the system calls for it.
-                    let note = platform::auto_update_note(system)
-                        .then_some(settings_view::AUTO_UPDATE_NOTE_ID);
                     let shown = (user, camera, auto_update, note, covering);
                     let warning = warning.as_deref();
                     let list = settings_view(ui, strings, shown, language, warning, enabled);

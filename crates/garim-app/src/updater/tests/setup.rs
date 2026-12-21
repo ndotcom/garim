@@ -520,7 +520,6 @@ fn fresh_notice() -> Phase {
     Phase::Notice {
         file: file(),
         drawn: Duration::ZERO,
-        seen: false,
     }
 }
 
@@ -756,7 +755,11 @@ fn a_logic_only_pass_ends_a_notice() {
     let mut fake = Fake::default();
     let mut setup = noticing(&mut fake);
     setup.step(&open(), Some(&file()), drawn_for(500), &mut fake);
-    assert!(matches!(setup.phase(), Phase::Notice { seen: true, .. }));
+    let counted = Phase::Notice {
+        file: file(),
+        drawn: Duration::from_millis(500),
+    };
+    assert_eq!(setup.phase(), &counted);
     setup.step(&open(), Some(&file()), Events::default(), &mut fake);
     assert_eq!(setup.phase(), &Phase::Idle);
     assert!(fake.calls.is_empty());
@@ -772,7 +775,6 @@ fn the_notice_time_is_the_sum_of_the_gaps_given() {
     let counted = Phase::Notice {
         file: file(),
         drawn: Duration::from_millis(7999),
-        seen: true,
     };
     assert_eq!(setup.phase(), &counted);
     assert!(fake.calls.is_empty());

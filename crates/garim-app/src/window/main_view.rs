@@ -134,20 +134,9 @@ fn preview_frame(ui: &mut Ui, shown: &PassOutput, system: System, strings: &Stri
     let floor = strip
         .as_ref()
         .map_or(rect.bottom(), |strip| strip.rect.top());
-    let row = NoticeRow::layout(ui, rect, badge_rect, strings, palette);
-    let room = row.fits_above(floor);
-    let mut output = MainOutput {
-        notice_room: room,
-        picture_place_free: !panel_shown,
-        ..MainOutput::default()
-    };
-    if let Some(version) = shown.facts.update_notice.filter(|_| room && !panel_shown) {
-        let text = strings.install_line(NOTICE_ID, &version);
-        let (label, pressed) = row.paint(ui, &text, palette);
-        labels.push(label);
-        output.notice_drawn = true;
-        output.skip_pressed = pressed;
-    }
+    let place = (rect, badge_rect, floor, !panel_shown);
+    let notice = shown.facts.update_notice;
+    let mut output = notice_part(ui, place, notice, strings, palette, &mut labels);
     if let Some(strip) = strip {
         let (label, strip_output) = strip_paint(ui, strip, strings, palette);
         labels.push(label);
@@ -163,6 +152,37 @@ fn preview_frame(ui: &mut Ui, shown: &PassOutput, system: System, strings: &Stri
     labels
         .into_iter()
         .fold(frame, |frame, label| frame.labelled_by(label));
+    output
+}
+
+/// The notice row's part of the preview `frame`, under `badge`, above
+/// `floor` (the strip's top or the frame's bottom), where the picture's
+/// place is `free` (no panel): whether the row has room, answered on every
+/// pass, and the row itself for `notice`'s version when it has room and the
+/// place is free, its sentence added to `labels`. Returns the output's
+/// notice fields; the others are left at their defaults.
+fn notice_part(
+    ui: &Ui,
+    (frame, badge, floor, free): (Rect, Rect, f32, bool),
+    notice: Option<crate::updater::Version>,
+    strings: &Strings,
+    palette: &Palette,
+    labels: &mut Vec<Id>,
+) -> MainOutput {
+    let row = NoticeRow::layout(ui, frame, badge, strings, palette);
+    let room = row.fits_above(floor);
+    let mut output = MainOutput {
+        notice_room: room,
+        picture_place_free: free,
+        ..MainOutput::default()
+    };
+    if let Some(version) = notice.filter(|_| room && free) {
+        let text = strings.install_line(NOTICE_ID, &version);
+        let (label, pressed) = row.paint(ui, &text, palette);
+        labels.push(label);
+        output.notice_drawn = true;
+        output.skip_pressed = pressed;
+    }
     output
 }
 
