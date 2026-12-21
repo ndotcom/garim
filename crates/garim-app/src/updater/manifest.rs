@@ -39,6 +39,9 @@ pub enum Target {
 }
 
 impl Target {
+    /// Every target, each once.
+    pub const ALL: [Target; 3] = [Target::MacosArm64, Target::WindowsX64, Target::WindowsArm64];
+
     /// The table's name under `platforms`.
     pub const fn key(self) -> &'static str {
         match self {

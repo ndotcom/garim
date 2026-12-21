@@ -108,11 +108,13 @@ fn take_instance_lock(
 /// build's `--onnxruntime` and `--model`) or the installation's; returns 1
 /// when the window could not
 /// be opened, after telling the user where `platform::tell_window_failed`
-/// can.
+/// can. With the Windows installer's `outcome` it opens on 버전, which says
+/// it once.
 fn open_window(
     settled: &garim_app::platform::Settled,
     paths: Option<garim_app::install::Paths>,
     lock: garim_app::instance::SharedLock,
+    outcome: Option<garim_app::start::Token>,
 ) -> ExitCode {
     use garim_app::i18n;
     use garim_app::keeper::CameraChoice;
@@ -214,10 +216,16 @@ fn open_window(
         // wait for the portal up to its bound, and a read that ran out of
         // time leaves its thread behind (ADR-0010's amendment).
         fallback_theme: fallback_theme_for(garim_app::platform::system_theme(settled)),
-        // The system's theme, the main screen and no refusal said: the
-        // development example alone sets these otherwise.
+        // The system's theme and no refusal said: the development example
+        // alone sets these otherwise. The main screen, or 버전 when the
+        // installer's outcome is carried, so that it is said there.
         forced_theme: None,
-        start: garim_app::window::StartScreen::Main,
+        start: if outcome.is_some() {
+            garim_app::window::StartScreen::Version
+        } else {
+            garim_app::window::StartScreen::Main
+        },
+        outcome,
         own_refused: None,
         install_shown: None,
         // The marker's facts as they are: whether the start shows its
@@ -1627,11 +1635,17 @@ mod tests {
             );
             let handed = "whole_frame_picture:source.has_whole_frame_picture(),has_segmenter,";
             assert_eq!(body.matches(handed).count(), 1, "{ending:?}: {body}");
-            // The product opens on the main screen in the system's theme,
-            // and its install state follows the checks: only the
-            // development example sets these otherwise.
+            // The product opens in the system's theme, and its install
+            // state follows the checks: only the development example sets
+            // these otherwise. `main` decides the first screen from one
+            // fact alone, whether the installer's outcome is carried: 버전
+            // with it, the main screen without it, and hands the outcome on.
             for pinned in [
-                "start:garim_app::window::StartScreen::Main,",
+                concat!(
+                    "start:ifoutcome.is_some(){garim_app::window::StartScreen::Version",
+                    "}else{garim_app::window::StartScreen::Main},"
+                ),
+                "outcome,",
                 "forced_theme:None,",
                 "own_refused:None,",
                 "install_shown:None,",
@@ -1639,6 +1653,16 @@ mod tests {
                 let count = body.matches(pinned).count();
                 assert_eq!(count, 1, "{ending:?}: {pinned}: {body}");
             }
+            // The outcome is named three times: the parameter, the one
+            // choice above and the hand-on; nothing else in `open_window`
+            // reads it.
+            assert_eq!(body.matches("outcome").count(), 3, "{ending:?}: {body}");
+            // No other screen is chosen.
+            assert_eq!(
+                body.matches("StartScreen::").count(),
+                2,
+                "{ending:?}: {body}"
+            );
         }
     }
 

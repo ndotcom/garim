@@ -965,6 +965,8 @@ fn main() -> ExitCode {
         event_loop_hook: None,
         silent_successor: false,
         update_start: None,
+        // A development window was not started by the installer.
+        outcome: None,
         // A development window sweeps nothing.
         sweep: garim_app::platform::SweepHandle::none(),
     };

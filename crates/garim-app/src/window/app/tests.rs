@@ -947,6 +947,7 @@ fn the_window_installs_the_theme_its_parts_carry() {
             event_loop_hook: None,
             silent_successor: false,
             update_start: None,
+            outcome: None,
             sweep: SweepHandle::ended(SweepState::Clean),
         };
         let ctx = egui::Context::default();
@@ -13757,6 +13758,70 @@ fn version_over_the_products_keys_shows_the_idle_update_row() {
     }
 }
 
+/// An app on 버전 of Windows, over a check at rest, started with the
+/// installer's outcome `token`, and the sentence that outcome shows.
+fn outcome_app(token: crate::start::Token) -> (egui::Context, App, String) {
+    let (ctx, mut app) = on_screen(Screen::Version, System::Windows, Locale::En);
+    app.updates = UpdateSeam::answering(UpdateState::Idle);
+    app.outcome = Some(token);
+    let id = match token {
+        crate::start::Token::Installed => "about-update-outcome-installed",
+        crate::start::Token::InUse => "about-update-outcome-in-use",
+        crate::start::Token::Failed => "about-update-outcome-failed",
+        crate::start::Token::Unknown => "about-update-outcome-unknown",
+    };
+    let sentence = app.strings.update_outcome(id, env!("CARGO_PKG_VERSION"));
+    (ctx, app, sentence)
+}
+
+/// The installer's outcome is said on 버전 from its first drawing until the
+/// screen is left, the window hidden, or either button pressed, and never
+/// again in the run.
+#[test]
+fn a_token_start_shows_its_sentence_once_on_the_version_screen() {
+    use crate::start::Token;
+    for token in [
+        Token::Installed,
+        Token::InUse,
+        Token::Failed,
+        Token::Unknown,
+    ] {
+        let (ctx, mut app, sentence) = outcome_app(token);
+        assert!(
+            pass_of(&ctx, &mut app).texts().contains(&sentence),
+            "{token:?}"
+        );
+        assert!(
+            pass_of(&ctx, &mut app).texts().contains(&sentence),
+            "{token:?}"
+        );
+        app.set_screen(&ctx, Screen::Settings);
+        app.set_screen(&ctx, Screen::Version);
+        assert!(
+            !pass_of(&ctx, &mut app).texts().contains(&sentence),
+            "{token:?}"
+        );
+    }
+    let (ctx, mut app, sentence) = outcome_app(Token::Installed);
+    assert!(sentence.contains(env!("CARGO_PKG_VERSION")), "{sentence}");
+    assert!(pass_of(&ctx, &mut app).texts().contains(&sentence));
+    app.hide(&ctx);
+    app.show_window(&ctx);
+    assert!(!pass_of(&ctx, &mut app).texts().contains(&sentence));
+    for action in [AboutAction::CheckForUpdates, AboutAction::InstallNow] {
+        let (ctx, mut app, sentence) = outcome_app(Token::Failed);
+        assert!(
+            pass_of(&ctx, &mut app).texts().contains(&sentence),
+            "{action:?}"
+        );
+        app.take_about(&ctx, action);
+        assert!(
+            !pass_of(&ctx, &mut app).texts().contains(&sentence),
+            "{action:?}"
+        );
+    }
+}
+
 /// ui-spec 7.1's Korean and its English, character for character.
 #[test]
 fn the_update_strings_are_the_specifications() {
@@ -24251,6 +24316,8 @@ fn version_at_the_minimum(system: System, note: UpdateNote) -> (Tree, f32, Vec<S
         install_changes: 0,
         install_live: false,
         leaving_note: false,
+        setup_line: None,
+        outcome: None,
     };
     let (tree, strip) = shown_at_the_minimum(system, &strings, &shown);
     let name = strings.label("about-update-check");
@@ -24800,6 +24867,8 @@ fn every_state_has_its_line_button_and_releases_row_under_each_note() {
                 install_changes: 0,
                 install_live: false,
                 leaving_note: false,
+                setup_line: None,
+                outcome: None,
             };
             let case = format!("{note:?} {state:?}");
             let line = info_view::install_line_id(state, note).map(|(id, _)| id);
@@ -25131,6 +25200,8 @@ fn at_the_minimum_window_size_every_install_state_is_in_view_with_the_button() {
                     install_changes: 1,
                     install_live: false,
                     leaving_note: false,
+                    setup_line: None,
+                    outcome: None,
                 };
                 let (tree, strip) = shown_at_the_minimum(system, &strings, &shown);
                 for text in install_block_lines(&strings, &shown) {
@@ -26101,7 +26172,8 @@ fn counting_wake() -> (Wake, Arc<AtomicU64>) {
 
 #[test]
 fn the_host_for_updates_follows_the_system_and_the_build() {
-    assert_eq!(app(System::Windows).host, Host::Other);
+    // Every build of Windows has a table in the manifest.
+    assert_eq!(app(System::Windows).host, Host::WindowsOffered);
     assert_eq!(app(System::Linux).host, Host::Other);
     let mac = if platform::update_offered(System::Macos) {
         Host::MacOffered
@@ -26109,6 +26181,41 @@ fn the_host_for_updates_follows_the_system_and_the_build() {
         Host::MacNotOffered
     };
     assert_eq!(app(System::Macos).host, mac);
+    // The rule itself, over every system, architecture and macOS answer:
+    // Windows with a target is offered; Linux never is.
+    for arch in [platform::Arch::Aarch64, platform::Arch::X86_64] {
+        for offered in [false, true] {
+            let host = |system| host_for(system, arch, offered);
+            assert_eq!(host(System::Windows), Host::WindowsOffered, "{arch:?}");
+            assert_eq!(host(System::Linux), Host::Other, "{arch:?}");
+            let mac = if offered {
+                Host::MacOffered
+            } else {
+                Host::MacNotOffered
+            };
+            assert_eq!(host(System::Macos), mac, "{arch:?} {offered}");
+        }
+    }
+}
+
+/// `run` gives the app the two facts of the Windows install from the build
+/// and the copy, and nothing else does in product code.
+#[test]
+fn run_sets_release_and_in_place_from_the_build_and_the_copy() {
+    let source = include_str!("../app.rs").replace("\r\n", "\n");
+    let file = compact_outside_tests(&source);
+    let start = file.find("pubfnrun(").expect("run");
+    let body = &file[start..];
+    let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
+    for line in [
+        "app.release=!cfg!(debug_assertions);",
+        "app.in_place=platform::installed_place(platform::SYSTEM)==Some(true);",
+    ] {
+        assert_eq!(body.matches(line).count(), 1, "{line}: {body}");
+    }
+    for field in ["app.release=", "app.in_place="] {
+        assert_eq!(file.matches(field).count(), 1, "{field}");
+    }
 }
 
 /// A state a development build plants is shown as given: the checks never
@@ -31013,4 +31120,596 @@ fn a_restart_does_not_fire_while_the_swap_is_under_way() {
         assert_eq!(rig.app.restart, Restart::Hold, "{ms}");
         assert_eq!(rig.app.attempt, Attempt::None, "{ms}");
     }
+}
+
+// The pressed install on Windows (the Setup machine wired to the window).
+
+use crate::updater::setup::{Ended as SetupEnded, Phase as SetupPhase, SetupLine as Line};
+
+thread_local! {
+    static SETUP_SPAWNS: Cell<usize> = const { Cell::new(0) };
+    static HELD_SETUP: RefCell<Option<Box<dyn FnOnce() + Send>>> = RefCell::new(None);
+    static SWEEPS: Cell<usize> = const { Cell::new(0) };
+    static SWEEP_ENDS: Cell<SweepState> = const { Cell::new(SweepState::Clean) };
+    static TRIED: RefCell<Vec<Version>> = const { RefCell::new(Vec::new()) };
+    static WINDOWS_INSTALL_SPAWNS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Keeps the Setup thread's job until [`run_held_setup`], counted.
+fn setup_held(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    SETUP_SPAWNS.with(|spawns| spawns.set(spawns.get() + 1));
+    HELD_SETUP.with(|held| *held.borrow_mut() = Some(job));
+    Ok(())
+}
+
+/// Runs the Setup thread's job on the calling thread, counted.
+fn setup_inline(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    SETUP_SPAWNS.with(|spawns| spawns.set(spawns.get() + 1));
+    job();
+    Ok(())
+}
+
+/// Runs the Setup thread's job on a thread [`join_readers`] waits for.
+fn setup_joinable(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    SETUP_SPAWNS.with(|spawns| spawns.set(spawns.get() + 1));
+    joinable(job)
+}
+
+fn run_held_setup() {
+    let job = HELD_SETUP.with(|held| held.borrow_mut().take());
+    job.expect("a held Setup job")();
+}
+
+fn take_setup_spawns() -> usize {
+    SETUP_SPAWNS.with(|spawns| spawns.replace(0))
+}
+
+/// The sweep before a download: counted, ending as [`SWEEP_ENDS`] says.
+fn counted_sweep() -> SweepHandle {
+    SWEEPS.with(|sweeps| sweeps.set(sweeps.get() + 1));
+    SweepHandle::ended(SWEEP_ENDS.with(Cell::get))
+}
+
+fn take_sweeps() -> usize {
+    SWEEPS.with(|sweeps| sweeps.replace(0))
+}
+
+fn recorded_tried(_path: &Path, version: &Version) -> io::Result<()> {
+    TRIED.with(|tried| tried.borrow_mut().push(*version));
+    Ok(())
+}
+
+/// The macOS install's job thread, counted: it must never start here.
+fn counted_install_spawn(_job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    WINDOWS_INSTALL_SPAWNS.with(|spawns| spawns.set(spawns.get() + 1));
+    Ok(())
+}
+
+/// The update event's callback, kept as the fake event was given it.
+type KeptSignal = Arc<Mutex<Option<Box<dyn Fn() + Send>>>>;
+
+/// An app on Windows that follows the checks, a release copy in place, on
+/// 버전, its start's sweep ended clean, the setting off, its downloads run
+/// inline into a scratch update directory, and its Setup seams scripted:
+/// the event's callback kept, Setup's thread held, the tried version and
+/// the sweeps recorded, no reader known.
+struct WindowsRig {
+    ctx: egui::Context,
+    app: App,
+    script: ScriptedUpdates,
+    /// The event's callback, as Setup would set it.
+    signal: KeptSignal,
+    /// How many events were made.
+    events: Arc<AtomicU64>,
+    /// How Setup's thread ends each start, and how many it ran.
+    end: Arc<Mutex<Option<SetupEnded>>>,
+    runs: Arc<AtomicU64>,
+    _scratch: crate::instance::tests::Scratch,
+}
+
+fn windows_rig(name: &str) -> WindowsRig {
+    let ctx = themed();
+    let mut app = app(System::Windows);
+    assert_eq!(app.host, Host::WindowsOffered);
+    app.install_follows = true;
+    app.release = true;
+    app.in_place = true;
+    app.sweep = SweepHandle::ended(SweepState::Clean);
+    app.saved.user.auto_update = AutoUpdate::Off;
+    let script = ScriptedUpdates::new(UpdateState::Idle);
+    app.take_updates(script.seam(), Arc::new(|| {}));
+    let scratch = crate::instance::tests::Scratch::new(&format!("window-setup-{name}"));
+    fs::create_dir_all(scratch.dir()).expect("the scratch");
+    let dir = scratch.dir().join("cache").join("update");
+    app.saved.path = Some(scratch.dir().join("settings.toml"));
+    let start = Instant::now();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    app.download_seam = DownloadSeam {
+        spawn: download_inline,
+        dir: Arc::new(move || Some(dir.clone())),
+        get: Arc::new(move || -> Box<dyn crate::updater::GetBody> {
+            Box::new(Served {
+                answer: Answer::Body(SERVED.to_vec()),
+                asked: Arc::clone(&asked),
+            })
+        }),
+        now: Arc::new(move || start),
+    };
+    app.install_seam.readers = rig_readers;
+    app.install_seam.spawn = counted_install_spawn;
+    readers_at(ReaderCount::Unknown, None);
+    let signal: KeptSignal = Arc::default();
+    let events = Arc::new(AtomicU64::new(0));
+    let (kept, made) = (Arc::clone(&signal), Arc::clone(&events));
+    app.setup_seam.make_event = Box::new(move |on_signal| {
+        made.fetch_add(1, Ordering::SeqCst);
+        *kept.lock().expect("the callback") = Some(on_signal);
+        Ok((
+            r"Local\me.netwalk.garim.update-test".to_owned(),
+            Box::new(()) as super::install::EventGuard,
+        ))
+    });
+    let end = Arc::new(Mutex::new(Some(SetupEnded::Exited(Some(0)))));
+    let runs = Arc::new(AtomicU64::new(0));
+    let (answer, counted) = (Arc::clone(&end), Arc::clone(&runs));
+    app.setup_seam.run = Arc::new(move |_job| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        *answer.lock().expect("the end")
+    });
+    app.setup_seam.spawn = setup_held;
+    app.setup_seam.save_tried = recorded_tried;
+    app.setup_seam.sweep_now = counted_sweep;
+    app.set_screen(&ctx, Screen::Version);
+    take_download_spawns();
+    take_setup_spawns();
+    take_sweeps();
+    WindowsRig {
+        ctx,
+        app,
+        script,
+        signal,
+        events,
+        end,
+        runs,
+        _scratch: scratch,
+    }
+}
+
+impl WindowsRig {
+    /// One logic pass with the window's visibility and focus as given; the
+    /// commands it sent.
+    fn pass_seen(&mut self, visible: Option<bool>, focused: Option<bool>) -> Vec<ViewportCommand> {
+        let app = &mut self.app;
+        let output = self
+            .ctx
+            .run_logic(&input_focused(visible, false, focused, Vec::new()), |ctx| {
+                app.on_logic(ctx, Instant::now())
+            });
+        output
+            .viewport_commands
+            .get(&ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// One pass of a window that is shown and has the focus.
+    fn pass(&mut self) -> Vec<ViewportCommand> {
+        self.pass_seen(Some(true), Some(true))
+    }
+
+    fn found(&mut self, text: &str) {
+        self.script.find(signed_find(text));
+        self.pass();
+    }
+
+    fn press(&mut self) {
+        let ctx = self.ctx.clone();
+        self.app.take_about(&ctx, AboutAction::InstallNow);
+    }
+
+    /// Setup sets its event.
+    fn signal(&self) {
+        let signal = self.signal.lock().expect("the callback");
+        (signal.as_ref().expect("an event"))();
+    }
+
+    /// A ready file of 0.2.0, fetched by a press in a pass that did not go
+    /// on (the window not focused): it rests ready.
+    fn ready(&mut self) {
+        self.found("0.2.0");
+        self.press();
+        self.pass_seen(Some(true), Some(false));
+        self.pass_seen(Some(true), Some(false));
+        assert!(matches!(self.app.download, Download::Ready { .. }));
+        assert_eq!(
+            self.app.install_shown,
+            InstallShown::Ready(version_of("0.2.0"))
+        );
+        assert_eq!(take_setup_spawns(), 0);
+    }
+}
+
+#[test]
+fn one_press_downloads_and_then_starts_setup_on_windows() {
+    let mut rig = windows_rig("one-press");
+    rig.found("0.2.0");
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+    rig.press();
+    rig.pass();
+    assert_eq!(take_sweeps(), 1);
+    assert_eq!(take_download_spawns(), 1);
+    rig.pass();
+    assert_eq!(take_setup_spawns(), 1);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Installing(version_of("0.2.0"))
+    );
+    assert_eq!(rig.app.setup_line, Some(Line::Waiting));
+}
+
+#[test]
+fn a_press_on_ready_starts_setup() {
+    let mut rig = windows_rig("ready");
+    rig.ready();
+    rig.press();
+    rig.pass();
+    assert_eq!(take_setup_spawns(), 1);
+    run_held_setup();
+    assert_eq!(rig.runs.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_press_after_a_refusal_starts_setup_again() {
+    let mut rig = windows_rig("refused");
+    *rig.end.lock().expect("the end") = Some(SetupEnded::Exited(Some(7)));
+    rig.ready();
+    rig.press();
+    rig.pass();
+    run_held_setup();
+    rig.pass();
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Failed(InstallRetry::Again, version_of("0.2.0"))
+    );
+    assert_eq!(rig.app.setup_line, Some(Line::Refused));
+    rig.press();
+    rig.pass();
+    assert_eq!(take_setup_spawns(), 2);
+}
+
+/// A download a press started goes on only in a pass where the window is
+/// the one in use on 버전; else it rests ready for a press.
+fn a_pressed_download_waits_when(
+    arrange: impl FnOnce(&mut WindowsRig),
+    visible: Option<bool>,
+    focused: Option<bool>,
+) {
+    let mut rig = windows_rig("waits");
+    rig.found("0.2.0");
+    rig.press();
+    arrange(&mut rig);
+    rig.pass_seen(visible, focused);
+    rig.pass_seen(visible, focused);
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+    assert_eq!(take_setup_spawns(), 0);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_pressed_download_that_ends_unfocused_waits_for_a_press() {
+    a_pressed_download_waits_when(|_| {}, Some(true), Some(false));
+}
+
+#[test]
+fn a_pressed_download_that_ends_off_the_version_screen_waits_for_a_press() {
+    a_pressed_download_waits_when(
+        |rig| {
+            let ctx = rig.ctx.clone();
+            rig.app.set_screen(&ctx, Screen::Settings);
+        },
+        Some(true),
+        Some(true),
+    );
+}
+
+#[test]
+fn a_pressed_download_that_ends_after_a_wake_waits_for_a_press() {
+    let mut rig = windows_rig("wake");
+    rig.found("0.2.0");
+    rig.press();
+    rig.pass();
+    assert_eq!(take_download_spawns(), 1);
+    rig.app.woke_now = true;
+    rig.pass();
+    rig.pass();
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+    assert_eq!(take_setup_spawns(), 0);
+}
+
+#[test]
+fn a_pressed_download_that_ends_with_the_window_hidden_waits_for_a_press() {
+    a_pressed_download_waits_when(
+        |rig| {
+            let ctx = rig.ctx.clone();
+            rig.app.hide(&ctx);
+        },
+        Some(false),
+        Some(false),
+    );
+}
+
+#[test]
+fn a_pressed_install_starts_setup_and_shows_waiting() {
+    let mut rig = windows_rig("waiting");
+    rig.ready();
+    rig.press();
+    rig.pass();
+    assert_eq!(take_setup_spawns(), 1);
+    assert_eq!(
+        rig.app.windows_install.phase(),
+        &SetupPhase::Waiting {
+            file: crate::updater::update_file(&signed_find("0.2.0")).expect("a file")
+        }
+    );
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Installing(version_of("0.2.0"))
+    );
+    assert_eq!(rig.app.setup_line, Some(Line::Waiting));
+    assert_eq!(
+        TRIED.with(|tried| tried.borrow().clone()),
+        [version_of("0.2.0")]
+    );
+}
+
+/// A copy that does not run from under Program Files, or a development
+/// build, is offered the releases page and never an install: a press
+/// fetches nothing and starts nothing.
+fn offered_nothing_but_the_page(arrange: impl FnOnce(&mut App)) {
+    let mut rig = windows_rig("elsewhere");
+    arrange(&mut rig.app);
+    rig.found("0.2.0");
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::NotHere(
+            crate::updater::InstallNotHere::NotThisCopy,
+            version_of("0.2.0")
+        )
+    );
+    assert_eq!(rig.app.setup_line, Some(Line::NotThisCopy));
+    let shown = rig.app.update_look().expect("the rows");
+    assert!(info_view::releases_shown(&shown));
+    assert_eq!(info_view::install_enabled(&shown), None);
+    rig.press();
+    rig.pass();
+    rig.pass();
+    assert_eq!(take_sweeps(), 0);
+    assert_eq!(take_download_spawns(), 0);
+    assert_eq!(take_setup_spawns(), 0);
+}
+
+#[test]
+fn on_windows_a_copy_elsewhere_is_offered_the_releases_page_and_no_install() {
+    offered_nothing_but_the_page(|app| app.in_place = false);
+}
+
+#[test]
+fn a_debug_build_is_not_offered_the_install() {
+    offered_nothing_but_the_page(|app| app.release = false);
+}
+
+#[test]
+fn closing_on_the_signal_does_not_ask_the_trays_quit_question() {
+    let mut rig = windows_rig("signal");
+    rig.ready();
+    rig.press();
+    rig.pass();
+    readers_at(ReaderCount::Known(0), None);
+    rig.signal();
+    let sent = rig.pass();
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(rig.app.quitting);
+    assert!(rig.app.refusal.is_none());
+    assert!(matches!(
+        rig.app.windows_install.phase(),
+        SetupPhase::Closing { .. }
+    ));
+}
+
+/// A quit while the Setup thread is between its hash and its start: the
+/// exit's stop is set before the event goes, and Setup is never started.
+#[test]
+fn a_quit_during_the_second_hash_starts_no_setup() {
+    let mut rig = windows_rig("quit");
+    rig.ready();
+    let (gate, opened) = mpsc::channel::<()>();
+    let opened = Arc::new(Mutex::new(opened));
+    let started = Arc::new(AtomicU64::new(0));
+    let (gate_in, counted) = (Arc::clone(&opened), Arc::clone(&started));
+    rig.app.setup_seam.run = Arc::new(move |job| {
+        let open = |path: &Path| {
+            // Held here until the test has quit.
+            let _ = gate_in.lock().expect("the gate").recv();
+            fs::File::open(path)
+        };
+        let start = |_held: &fs::File, _path: &Path| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Err(io::Error::other("never"))
+        };
+        crate::updater::setup_job(&job.path, &job.file, &open, &start, &job.stop)
+    });
+    rig.app.setup_seam.spawn = setup_joinable;
+    rig.press();
+    rig.pass();
+    assert_eq!(take_setup_spawns(), 1);
+    eframe::App::on_exit(&mut rig.app, None);
+    gate.send(()).expect("the gate");
+    assert!(!join_readers());
+    assert_eq!(started.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_file_that_cannot_be_read_at_the_second_hash_is_changed() {
+    let mut rig = windows_rig("unreadable");
+    rig.ready();
+    rig.app.setup_seam.run = Arc::new(|job| {
+        let open = |_: &Path| Err(io::Error::other("gone"));
+        let start = |_: &fs::File, _: &Path| Err(io::Error::other("never"));
+        crate::updater::setup_job(&job.path, &job.file, &open, &start, &job.stop)
+    });
+    rig.app.setup_seam.spawn = setup_inline;
+    rig.press();
+    rig.pass();
+    rig.pass();
+    assert!(matches!(rig.app.download, Download::None));
+    assert_eq!(rig.app.refused.len(), 1);
+    assert_eq!(rig.app.windows_install.phase(), &SetupPhase::Idle);
+}
+
+#[test]
+fn a_changed_file_shows_the_fetch_failed_line_and_a_press_does_not_hash_again() {
+    let mut rig = windows_rig("changed");
+    *rig.end.lock().expect("the end") = Some(SetupEnded::Changed);
+    rig.app.setup_seam.spawn = setup_inline;
+    rig.ready();
+    rig.press();
+    rig.pass();
+    rig.pass();
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::FetchFailed(InstallRetry::ByHand, version_of("0.2.0"))
+    );
+    assert_eq!(rig.runs.load(Ordering::SeqCst), 1);
+    rig.press();
+    rig.pass();
+    rig.pass();
+    assert_eq!(rig.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(take_download_spawns(), 1);
+}
+
+#[test]
+fn while_waiting_nothing_is_downloaded_or_swept() {
+    let mut rig = windows_rig("busy");
+    rig.ready();
+    take_download_spawns();
+    take_sweeps();
+    rig.press();
+    rig.pass();
+    assert!(rig.app.windows_install.busy());
+    rig.script.find(signed_find("0.3.0"));
+    rig.app.download_owed = true;
+    rig.app.download_sweep = super::install::DownloadSweep::AwaitStart { pressed: true };
+    rig.press();
+    rig.pass();
+    rig.pass();
+    assert!(!rig.app.start_download());
+    assert_eq!(take_sweeps(), 0);
+    assert_eq!(take_download_spawns(), 0);
+}
+
+#[test]
+fn a_download_pressed_during_the_starts_sweep_waits_for_it() {
+    let mut rig = windows_rig("start-sweep");
+    rig.app.sweep = SweepHandle::ended(SweepState::Running);
+    rig.found("0.2.0");
+    rig.press();
+    rig.pass();
+    rig.pass();
+    assert_eq!(take_sweeps(), 0);
+    assert_eq!(take_download_spawns(), 0);
+    rig.app.sweep = SweepHandle::ended(SweepState::Clean);
+    rig.pass();
+    assert_eq!(take_sweeps(), 1);
+    assert_eq!(take_download_spawns(), 1);
+    // An own sweep that does not end clean skips that download only.
+    let mut rig = windows_rig("own-sweep");
+    SWEEP_ENDS.with(|ends| ends.set(SweepState::NotClean));
+    rig.found("0.2.0");
+    rig.press();
+    rig.pass();
+    assert_eq!(take_sweeps(), 1);
+    assert_eq!(take_download_spawns(), 0);
+    SWEEP_ENDS.with(|ends| ends.set(SweepState::Clean));
+    rig.press();
+    rig.pass();
+    assert_eq!(take_download_spawns(), 1);
+}
+
+#[test]
+fn on_windows_the_macos_install_machine_is_never_begun() {
+    let mut rig = windows_rig("no-mac-machine");
+    // A press macOS's machine took would ask the driver for a fresh read.
+    let ctx = rig.ctx.clone();
+    let driver = driver_on(&ctx, &mut rig.app, DriverSetup::Approved, LISTED);
+    let refreshes = driver.refreshes();
+    rig.found("0.2.0");
+    rig.press();
+    rig.pass();
+    rig.pass();
+    rig.press();
+    rig.pass();
+    run_held_setup();
+    rig.pass();
+    rig.press();
+    rig.pass();
+    assert!(rig.app.installing.pending.is_none());
+    assert!(!rig.app.installing.current());
+    assert_eq!(WINDOWS_INSTALL_SPAWNS.with(Cell::get), 0);
+    assert_eq!(driver.refreshes(), refreshes);
+}
+
+#[test]
+fn on_macos_and_linux_the_setup_pass_is_never_entered() {
+    for system in [System::Macos, System::Linux] {
+        let ctx = themed();
+        let mut app = app(system);
+        assert_ne!(app.host, Host::WindowsOffered);
+        app.install_follows = true;
+        app.release = true;
+        app.in_place = true;
+        let events = Arc::new(AtomicU64::new(0));
+        let made = Arc::clone(&events);
+        app.setup_seam.make_event = Box::new(move |_| {
+            made.fetch_add(1, Ordering::SeqCst);
+            Err(io::ErrorKind::Unsupported.into())
+        });
+        app.setup_seam.spawn = setup_inline;
+        app.setup_seam.sweep_now = counted_sweep;
+        let found = signed_find("0.2.0");
+        let file = crate::updater::update_file(&found).expect("a file");
+        app.download = Download::Ready {
+            file,
+            path: PathBuf::from("Garim-0.2.0-macos-arm64.zip"),
+        };
+        app.setup_pressed = true;
+        app.download_sweep = super::install::DownloadSweep::AwaitStart { pressed: true };
+        for _ in 0..3 {
+            logic(&ctx, &mut app, Some(true), false);
+        }
+        assert_eq!(events.load(Ordering::SeqCst), 0, "{system:?}");
+        assert_eq!(take_sweeps(), 0, "{system:?}");
+        assert_eq!(take_setup_spawns(), 0, "{system:?}");
+        assert_eq!(app.windows_install.phase(), &SetupPhase::Idle, "{system:?}");
+    }
+}
+
+/// An Intel Mac reads the macOS table, finds the file and is told this Mac
+/// cannot install it.
+#[test]
+fn an_intel_mac_still_says_not_this_mac() {
+    assert_eq!(
+        platform::manifest_target(System::Macos, platform::Arch::X86_64),
+        Some(crate::updater::Target::MacosArm64)
+    );
+    let (_ctx, mut app, script) = following(Host::MacNotOffered, passed_verdict(), Some(holds()));
+    script.find(signed_find("0.2.0"));
+    logic_shown(&_ctx, &mut app, 2);
+    assert_eq!(
+        app.install_shown,
+        InstallShown::NotHere(InstallNotHere::NotThisMac, version_of("0.2.0"))
+    );
 }

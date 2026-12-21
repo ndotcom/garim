@@ -262,6 +262,14 @@ impl Strings {
         self.format_with(id, &[("version", &version)])
     }
 
+    /// One of 버전's lines about a Windows update, `id`, with `version`
+    /// (the running build's, as shown) as `$version` where the message
+    /// takes it; it enters only as that argument and is shown as given.
+    /// Falls back as [`Strings::text`] does.
+    pub(crate) fn update_outcome(&self, id: &str, version: &str) -> String {
+        self.format_with(id, &[("version", version)])
+    }
+
     /// The licence screen's sentence that Garim's own licence text comes
     /// with it, with `address`, where the licence can also be read, as
     /// `$address`; it enters only as that argument and is shown as given.
@@ -487,7 +495,7 @@ mod tests {
 
     /// 버전's install lines: `$version` alone.
     fn takes_version_alone(id: &str) -> bool {
-        INSTALL_LINE_IDS.contains(&id)
+        INSTALL_LINE_IDS.contains(&id) || id == "about-update-outcome-installed"
     }
 
     /// The address the tests format into the licence notice's second
@@ -1744,7 +1752,7 @@ mod tests {
     /// The Korean `about.ftl` messages that are not the maintainer's own text:
     /// the update check's and the install's (ADR-0026's and ADR-0029's draft
     /// wording) and the licences row's name and sentence.
-    const KO_ABOUT_DRAFTS: [&str; 34] = [
+    const KO_ABOUT_DRAFTS: [&str; 43] = [
         "about-update-check",
         "about-update-sentence",
         "about-update-sentence-automatic",
@@ -1773,6 +1781,15 @@ mod tests {
         "about-install-fetch-failed-press",
         "about-install-fetch-failed-by-hand",
         "about-install-leaving",
+        "about-setup-waiting",
+        "about-setup-stayed",
+        "about-setup-reader",
+        "about-setup-refused",
+        "about-setup-not-installed",
+        "about-update-outcome-installed",
+        "about-update-outcome-in-use",
+        "about-update-outcome-failed",
+        "about-update-outcome-unknown",
         "about-last-title",
         "about-last-body",
         "about-last-unknown-title",
@@ -1905,6 +1922,75 @@ mod tests {
                 assert!(marked_install_draft(&crlf, id), "{id} CRLF");
             }
             assert!(!INSTALL_LINE_IDS.contains(&id), "{id} takes no version");
+        }
+    }
+
+    /// The Windows install's sentences and the installer's outcome lines are
+    /// the brief's texts in both languages, each a draft with its own mark
+    /// directly above it, read with LF and CRLF.
+    #[test]
+    fn the_windows_update_strings_are_the_drafts_given() {
+        let texts = [
+            (
+                "about-setup-waiting",
+                "가림이 설치 프로그램을 시작하고 있어요. Windows가 승인을 물어봐요.",
+                "Garim is starting the installer. Windows will ask for your approval.",
+            ),
+            (
+                "about-setup-stayed",
+                "가림 카메라를 쓰는 프로그램이 있어서 가림은 열린 채로 있고, 설치 프로그램은 설치하지 않고 끝나요.",
+                "A program is using Garim Camera, so Garim stays open and the installer will stop without installing.",
+            ),
+            (
+                "about-setup-reader",
+                "가림 카메라를 쓰는 프로그램이 있어요. 그 프로그램을 닫은 뒤 설치하세요.",
+                "A program is using Garim Camera. Close it, then install.",
+            ),
+            (
+                "about-setup-refused",
+                "업데이트를 설치하지 못했어요. 가림을 종료하고 릴리스 페이지의 설치 프로그램을 실행하세요. 가림 카메라를 쓰는 프로그램이 있으면 먼저 닫으세요.",
+                "The update could not be installed. Quit Garim and run the installer from the releases page; if a program is using Garim Camera, close it first.",
+            ),
+            (
+                "about-setup-not-installed",
+                "업데이트가 설치되지 않았어요.",
+                "The update was not installed.",
+            ),
+            (
+                "about-update-outcome-installed",
+                "가림이 0.2.0 버전으로 업데이트됐어요.",
+                "Garim was updated to 0.2.0.",
+            ),
+            (
+                "about-update-outcome-in-use",
+                "가림 카메라를 쓰는 프로그램이 있어서 업데이트를 설치하지 못했어요.",
+                "The update could not be installed because a program was using Garim Camera.",
+            ),
+            (
+                "about-update-outcome-failed",
+                "업데이트가 끝나지 않았어요. 릴리스 페이지의 설치 프로그램을 실행하세요.",
+                "The update did not finish. Run the installer from the releases page.",
+            ),
+            (
+                "about-update-outcome-unknown",
+                "업데이트가 끝나지 않았어요.",
+                "The update did not finish.",
+            ),
+        ];
+        let mark = "# draft (update on Windows): not yet confirmed by the maintainer";
+        let (korean, english) = (Strings::new(Locale::Ko), Strings::new(Locale::En));
+        for (id, ko, en) in texts {
+            assert_eq!(korean.update_outcome(id, "0.2.0"), ko, "{id}");
+            assert_eq!(english.update_outcome(id, "0.2.0"), en, "{id}");
+            for source in [EN_ABOUT, KO_ABOUT] {
+                // Read by lines from normalised text: a Windows checkout
+                // holds the files with CRLF.
+                let text = source.replace("\r\n", "\n");
+                let lines: Vec<&str> = text.lines().collect();
+                let at = lines.iter().position(|line| scanned_id(line) == Some(id));
+                let at = at.unwrap_or_else(|| panic!("{id} missing"));
+                assert!(at > 0 && lines[at - 1] == mark, "{id}");
+            }
         }
     }
 

@@ -532,6 +532,20 @@ fn target_table(target: Target, file: &str) -> String {
     )
 }
 
+/// `Target::ALL` holds each variant once. The match has no wildcard arm,
+/// so a new variant does not compile until it is placed here, and the test
+/// then fails until `ALL` lists it.
+#[test]
+fn all_lists_every_target_once() {
+    let place = |target: Target| match target {
+        Target::MacosArm64 => 0,
+        Target::WindowsX64 => 1,
+        Target::WindowsArm64 => 2,
+    };
+    let places: Vec<usize> = Target::ALL.into_iter().map(place).collect();
+    assert_eq!(places, [0, 1, 2]);
+}
+
 #[test]
 fn the_targets_are_the_manifests_table_names() {
     assert_eq!(Target::MacosArm64.key(), "macos-arm64");

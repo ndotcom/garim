@@ -17,10 +17,11 @@ use ureq::http::Uri;
 
 use crate::instance::tests::Scratch;
 use crate::updater::download::{
-    DOWNLOAD_DEADLINE, DownloadError, Stop, Wanted, download, download_update, file_matches,
-    open_file_matches, update_file,
+    DOWNLOAD_DEADLINE, DownloadError, SetupWait, Stop, Wanted, download, download_update,
+    file_matches, open_file_matches, setup_job, update_file,
 };
 use crate::updater::manifest::{MAX_PAYLOAD, Target};
+use crate::updater::setup::Ended as SetupEnded;
 use crate::updater::{FailureKind, Found, GetBody, Opened, Version};
 
 const NAME: &str = "Garim-0.1.1-macos-arm64.zip";
@@ -1383,13 +1384,15 @@ fn callers(files: &[(String, String)]) -> Vec<String> {
 /// The re-exports of `updater/mod.rs` the scan allows, each matched whole:
 /// what 버전 shows reaches the conditions through these names only, the
 /// window's download reaches the library through the fourth's, and the
-/// window's install reaches the conditions through the fifth's.
-const SEAM_LINES: [&str; 5] = [
+/// window's install reaches the conditions through the fifth's; the
+/// window's Windows Setup thread reaches its work through the sixth's.
+const SEAM_LINES: [&str; 6] = [
     "pub(crate) use manifest::name_rule as update_file_rule;",
     "pub(crate) use conditions::{Host, Place, shown as state_shown};",
     "pub(crate) use conditions::{Extension, Fetched, RunFacts, extension_decides};",
     "pub(crate) use download::{DownloadError, Stop, UpdateFile, download_update, update_file};",
     "pub(crate) use conditions::{Asked as InstallAsked, Blocked, Snapshot, standing};",
+    "pub(crate) use download::setup_job;",
 ];
 
 /// The trimmed lines of one file's `text` that name the library; `seam`
@@ -1669,4 +1672,164 @@ fn an_open_file_is_hashed_from_its_start() {
     changed[70_000] ^= 1;
     fs::write(&path, &changed).unwrap();
     assert!(!open_file_matches(&mut file, &sha256).unwrap());
+}
+
+// The Setup thread's job: every system call comes in as a parameter.
+
+/// A downloaded Setup's record for `bytes`, as the download left it.
+fn setup_record(bytes: &[u8]) -> crate::updater::UpdateFile {
+    let signed = signed(bytes);
+    crate::updater::UpdateFile {
+        version: Version::parse("0.2.0").unwrap(),
+        name: "Garim-0.2.0-windows-x64-setup.exe".to_owned(),
+        size: signed.size,
+        sha256: signed.sha256,
+        target: Target::WindowsX64,
+    }
+}
+
+/// What the fake start was given and how its Setup ends.
+struct FakeStart {
+    started: Cell<usize>,
+    answer: io::Result<Option<i32>>,
+    start_fails: bool,
+}
+
+impl FakeStart {
+    fn new(code: Option<i32>) -> FakeStart {
+        FakeStart {
+            started: Cell::new(0),
+            answer: Ok(code),
+            start_fails: false,
+        }
+    }
+
+    fn start(&self, _held: &fs::File, _path: &Path) -> io::Result<SetupWait> {
+        self.started.set(self.started.get() + 1);
+        if self.start_fails {
+            return Err(io::Error::other("no start"));
+        }
+        let answer = match &self.answer {
+            Ok(code) => Ok(*code),
+            Err(error) => Err(io::Error::new(error.kind(), "wait")),
+        };
+        Ok(Box::new(move || answer))
+    }
+}
+
+fn run_setup(
+    path: &Path,
+    file: &crate::updater::UpdateFile,
+    fake: &FakeStart,
+    stop: &Stop,
+) -> Option<SetupEnded> {
+    setup_job(
+        path,
+        file,
+        &|path| fs::File::open(path),
+        &|held, path| fake.start(held, path),
+        stop,
+    )
+}
+
+#[test]
+fn the_setup_job_starts_setup_on_a_matching_file_and_reports_its_exit() {
+    let bytes = body(1000);
+    let (_scratch, path) = file_holding("setup-good", &bytes);
+    for code in [Some(0), Some(7), None] {
+        let fake = FakeStart::new(code);
+        let ended = run_setup(&path, &setup_record(&bytes), &fake, &Stop::new());
+        assert_eq!(ended, Some(SetupEnded::Exited(code)), "{code:?}");
+        assert_eq!(fake.started.get(), 1);
+        assert!(path.exists());
+    }
+}
+
+#[test]
+fn a_changed_file_is_removed_and_reported_changed_without_a_start() {
+    let bytes = body(1000);
+    let record = setup_record(&bytes);
+    let mut other = bytes.clone();
+    other[10] ^= 1;
+    let (_scratch, path) = file_holding("setup-changed", &other);
+    let fake = FakeStart::new(Some(0));
+    assert_eq!(
+        run_setup(&path, &record, &fake, &Stop::new()),
+        Some(SetupEnded::Changed)
+    );
+    assert_eq!(fake.started.get(), 0);
+    assert!(!path.exists());
+}
+
+#[test]
+fn a_file_that_cannot_be_opened_is_changed() {
+    let scratch = Scratch::new("setup-missing");
+    let path = scratch.dir().join("Garim-0.2.0-windows-x64-setup.exe");
+    let fake = FakeStart::new(Some(0));
+    let ended = run_setup(&path, &setup_record(b"x"), &fake, &Stop::new());
+    assert_eq!(ended, Some(SetupEnded::Changed));
+    assert_eq!(fake.started.get(), 0);
+}
+
+/// Setup is started while the stop's lock is held, so a stop that returned
+/// has seen the start made or kept it from being made.
+#[test]
+fn the_setup_job_starts_setup_inside_the_stops_lock() {
+    let bytes = body(1000);
+    let (_scratch, path) = file_holding("setup-locked", &bytes);
+    let stop = Stop::new();
+    let held = Cell::new(None);
+    let start = |_: &fs::File, _: &Path| -> io::Result<SetupWait> {
+        held.set(Some(stop.held_now()));
+        Ok(Box::new(|| Ok(Some(0))))
+    };
+    let ended = setup_job(
+        &path,
+        &setup_record(&bytes),
+        &|path| fs::File::open(path),
+        &start,
+        &stop,
+    );
+    assert_eq!(ended, Some(SetupEnded::Exited(Some(0))));
+    assert_eq!(held.get(), Some(true));
+    assert!(!stop.held_now());
+}
+
+/// Once the stop is set nothing is started, removed or reported: the
+/// window is quitting.
+#[test]
+fn a_stopped_job_starts_nothing_and_reports_nothing() {
+    let bytes = body(1000);
+    let (_scratch, path) = file_holding("setup-stopped", &bytes);
+    let stop = Stop::new();
+    stop.stop();
+    let fake = FakeStart::new(Some(0));
+    assert_eq!(run_setup(&path, &setup_record(&bytes), &fake, &stop), None);
+    assert_eq!(fake.started.get(), 0);
+    let mut other = bytes.clone();
+    other[0] ^= 1;
+    let (_other_scratch, changed) = file_holding("setup-stopped-changed", &other);
+    assert_eq!(
+        run_setup(&changed, &setup_record(&bytes), &fake, &stop),
+        None
+    );
+    assert!(changed.exists(), "a stopped job removes nothing");
+}
+
+#[test]
+fn a_start_that_fails_reports_start_failed_and_a_failed_wait_no_code() {
+    let bytes = body(1000);
+    let (_scratch, path) = file_holding("setup-start-fails", &bytes);
+    let fails = FakeStart {
+        start_fails: true,
+        ..FakeStart::new(Some(0))
+    };
+    let ended = run_setup(&path, &setup_record(&bytes), &fails, &Stop::new());
+    assert_eq!(ended, Some(SetupEnded::StartFailed));
+    let wait_fails = FakeStart {
+        answer: Err(io::Error::other("wait")),
+        ..FakeStart::new(None)
+    };
+    let ended = run_setup(&path, &setup_record(&bytes), &wait_fails, &Stop::new());
+    assert_eq!(ended, Some(SetupEnded::Exited(None)));
 }

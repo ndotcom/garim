@@ -918,6 +918,20 @@ fn clear_leftovers_off_macos() -> SweepHandle {
     SweepHandle::none()
 }
 
+/// The sweep the Windows window runs before each download, after the
+/// start's own has ended: the same sweep as the start's on Windows (a copy
+/// under Program Files, a Setup's names, its own named thread), so that a
+/// Setup left by an earlier start or a killed run is gone before a new one
+/// is fetched. Returns at once with the sweep's handle. Every other system:
+/// [`SweepHandle::none`] (no window there downloads through it). Tests must
+/// not call it on Windows: it would delete in the real update directory.
+pub fn sweep_before_download() -> SweepHandle {
+    #[cfg(windows)]
+    return clear_leftovers_off_macos();
+    #[cfg(not(windows))]
+    SweepHandle::none()
+}
+
 /// What a sweep's job hands to: the thread builder in the product, a
 /// double in tests.
 type SweepSpawn = fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
@@ -2091,6 +2105,10 @@ impl SetupRun {
 /// each one argument, in that order; the system's default error mode (not
 /// this process's), no standard handles, and the system directory as its
 /// working directory when the environment names it.
+///
+/// The caller must not run Setup inside a job object that ends its
+/// processes when the host exits: Setup outlives the host by design (its
+/// first process starts Garim again after the install).
 ///
 /// # Errors
 ///

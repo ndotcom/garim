@@ -57,7 +57,7 @@ fn read_parses_the_verified_text_not_the_whole_body() {
     let Ok(Verdict::Newer { files, .. }) = read(GOOD, &[test_key()], "0.1.0") else {
         panic!("the fixture was not read as newer");
     };
-    for target in [Target::MacosArm64, Target::WindowsX64, Target::WindowsArm64] {
+    for target in Target::ALL {
         assert_eq!(files.of(Some(target)), Ok(Payload::None), "{target:?}");
     }
 }

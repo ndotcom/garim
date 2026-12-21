@@ -254,7 +254,11 @@ fn the_signal_closes_on_zero_and_on_unknown_and_stays_on_a_known_reader() {
         let mut setup = waiting(&mut fake);
         let rows = Rows { readers, ..open() };
         setup.step(&rows, Some(&file()), signal(), &mut fake);
-        assert_eq!(setup.phase(), &Phase::Closing, "{readers:?}");
+        assert_eq!(
+            setup.phase(),
+            &Phase::Closing { file: file() },
+            "{readers:?}"
+        );
         assert_eq!(fake.calls, [Call::Exit], "{readers:?}");
     }
     let mut fake = Fake::default();
@@ -315,7 +319,7 @@ fn an_end_after_the_signal_while_closing_changes_nothing() {
     }
     setup.step(&open(), Some(&file()), press(), &mut fake);
     setup.step(&open(), Some(&file()), signal(), &mut fake);
-    assert_eq!(setup.phase(), &Phase::Closing);
+    assert_eq!(setup.phase(), &Phase::Closing { file: file() });
     assert_eq!(setup.last(), None);
     assert!(fake.calls.is_empty());
 }

@@ -41,6 +41,9 @@ pub(crate) use conditions::{Asked as InstallAsked, Blocked, Snapshot, standing};
 /// it; the window reads the conditions through these names only.
 pub(crate) use conditions::{Extension, Fetched, RunFacts, extension_decides};
 pub(crate) use conditions::{Host, Place, shown as state_shown};
+/// The Windows Setup thread's work on the downloaded file: the window
+/// reaches it through this name only.
+pub(crate) use download::setup_job;
 /// The pressed download of the found version's file (ADR-0029); the window
 /// reaches the download through these names only.
 pub(crate) use download::{DownloadError, Stop, UpdateFile, download_update, update_file};
@@ -65,10 +68,6 @@ mod manifest;
 mod redirect;
 pub(crate) mod schedule;
 mod self_check;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the window's Setup pass drives it")
-)]
 pub(crate) mod setup;
 mod version;
 

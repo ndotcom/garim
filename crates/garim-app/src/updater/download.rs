@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use super::manifest::{MAX_PAYLOAD, Payload, Target, is_file_name, is_sha256};
+use super::setup::Ended as SetupEnded;
 use super::{FailureKind, Found, GetBody, MAX_REDIRECTS, Opened, Version, fetch, redirect};
 use crate::platform;
 
@@ -60,6 +61,13 @@ impl Stop {
     #[cfg(test)]
     pub(crate) fn stopped(&self) -> bool {
         self.is_set()
+    }
+
+    /// For tests: whether a step is being made under the lock right now
+    /// (the lock is held, by this thread or another).
+    #[cfg(test)]
+    pub(crate) fn held_now(&self) -> bool {
+        matches!(self.0.try_lock(), Err(std::sync::TryLockError::WouldBlock))
     }
 
     /// Whether it was stopped. A poisoned lock (a step panicked) reads as
@@ -386,6 +394,52 @@ pub(crate) fn open_file_matches(file: &mut File, sha256_hex: &str) -> std::io::R
         }
     }
     Ok(hex(&hasher.finalize()) == sha256_hex)
+}
+
+/// How a started Setup is waited for: its exit code, `None` when it has
+/// none.
+pub(crate) type SetupWait = Box<dyn FnOnce() -> std::io::Result<Option<i32>> + Send>;
+
+/// The Setup thread's work on the downloaded Setup at `path` with the
+/// record `file`, the twin of [`download_update`]: `open` opens the file
+/// held (no other program may change it while the handle lives), its bytes
+/// are hashed through that handle against the record, and `start` starts
+/// Setup with the held handle; then the thread waits for it. Every system
+/// call comes in as `open` and `start` (`platform`'s, in the product).
+///
+/// `Changed` when the file cannot be opened or read or is not the record's
+/// (it is then removed, best effort, after the handle is dropped);
+/// `StartFailed` when Setup cannot be started; `Exited` with Setup's code
+/// (`None` when the wait failed). `None` when `stop` was set: from then on
+/// nothing is started, removed or reported, since the window is quitting.
+/// The start is made inside the stop's lock, so a stop that returned has
+/// either seen it made or kept it from being made. Logs nothing.
+pub(crate) fn setup_job(
+    path: &Path,
+    file: &UpdateFile,
+    open: &dyn Fn(&Path) -> std::io::Result<File>,
+    start: &dyn Fn(&File, &Path) -> std::io::Result<SetupWait>,
+    stop: &Stop,
+) -> Option<SetupEnded> {
+    let held = open(path).ok().and_then(|mut held| {
+        let same = open_file_matches(&mut held, &file.sha256).unwrap_or(false);
+        same.then_some(held)
+    });
+    let Some(held) = held else {
+        // The handle, if any, is closed above: a held file cannot be
+        // removed on Windows.
+        // Best effort: a removal that fails leaves a file the next sweep
+        // removes; a stop set meanwhile reports nothing.
+        let _removed = stop.unless_stopped(|| fs::remove_file(path))?;
+        return Some(SetupEnded::Changed);
+    };
+    let started = stop.unless_stopped(|| start(&held, path))?;
+    let Ok(wait) = started else {
+        return Some(SetupEnded::StartFailed);
+    };
+    let code = wait().unwrap_or(None);
+    drop(held);
+    Some(SetupEnded::Exited(code))
 }
 
 /// Lower-case hexadecimal, two digits a byte.
