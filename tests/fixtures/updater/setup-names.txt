@@ -26,3 +26,7 @@ garim-0.0.8-windows-x64-setup.exe accept
 exe refuse
 aexe refuse
 garim.ZIP.exe accept
+a_b.exe accept
+a+b.exe refuse
+a~1.exe refuse
+a,b.exe refuse

@@ -138,8 +138,8 @@ run "${mac[@]}" windows-x64 Garim-0.1.1-windows-x64-setup.exe 23456789 "$xeh"
 if [ "$got" -ne 0 ]; then fail "two tables: want exit 0, got $got"
 elif ! cmp -s "$T/out" "$ROOT/tests/fixtures/updater/garim-update-two-tables-unsigned.txt"; then fail "two tables: output differs from the fixture"
 else pass "a windows-x64 group gives the two-table fixture"; fi
-# Two copies, because the fuzz target reads only fuzz/seeds/update_manifest
-# and the reader's tests read only tests/fixtures/updater; they must not drift.
+# Two copies: the fuzz target reads only fuzz/seeds/update_manifest; the
+# fixtures live in tests/fixtures/updater; this holds the two copies equal.
 if cmp -s "$ROOT/fuzz/seeds/update_manifest/two-tables-good" "$ROOT/tests/fixtures/updater/garim-update-two-tables-unsigned.txt"; then
   pass "the fuzz seed two-tables-good equals the two-table fixture"
 else : >"$T/err"; fail "the fuzz seed two-tables-good differs from the two-table fixture"; fi
