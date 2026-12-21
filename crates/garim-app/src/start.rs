@@ -69,6 +69,42 @@ pub enum Mode {
     /// Started by a camera reader (ADR-0012 item 2): the one argument
     /// `garim_vcam::STARTED_BY_CAMERA_ARGUMENT`, alone, in every build.
     ByCamera,
+    /// Started again by the Windows installer with what became of the
+    /// update: `--update-outcome=<token>`, alone, in every build. Opens the
+    /// window as [`Mode::Idle`] does, on 버전, which says the outcome once.
+    UpdateOutcome(Token),
+}
+
+/// What the installer says became of an update, read from
+/// `--update-outcome=<token>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Token {
+    /// `installed`: this Garim is the new version.
+    Installed,
+    /// `in-use`: a program was reading Garim Camera, so nothing was
+    /// installed.
+    InUse,
+    /// `failed`: the install did not finish.
+    Failed,
+    /// Any other well-formed token: the install did not finish, for a
+    /// reason this build does not know.
+    Unknown,
+}
+
+/// The argument's text before the token.
+const OUTCOME_PREFIX: &str = "--update-outcome=";
+
+/// The token of `text`: 1 to 32 lower-case ASCII letters and hyphens, read
+/// as a known token or [`Token::Unknown`]; `None` for any other text.
+fn token_of(text: &str) -> Option<Token> {
+    let well_formed =
+        (1..=32).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+    well_formed.then_some(match text {
+        "installed" => Token::Installed,
+        "in-use" => Token::InUse,
+        "failed" => Token::Failed,
+        _ => Token::Unknown,
+    })
 }
 
 /// The arguments are not ones this build accepts.
@@ -147,7 +183,9 @@ pub fn report(hardened: &Report) {
 /// Reads the arguments after the program's name.
 ///
 /// The camera reader's argument alone is [`Mode::ByCamera`] in every build;
-/// it is never taken together with another argument.
+/// it is never taken together with another argument. So is
+/// `--update-outcome=<token>` alone [`Mode::UpdateOutcome`]; a malformed
+/// token is a [`UsageError`] at position 1.
 ///
 /// # Errors
 ///
@@ -167,6 +205,16 @@ pub fn parse(
     let camera = std::ffi::OsStr::new(garim_vcam::STARTED_BY_CAMERA_ARGUMENT);
     if second.is_none() && first.as_deref() == Some(camera) {
         return Ok(Mode::ByCamera);
+    }
+    if second.is_none()
+        && let Some(token) = first
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str)
+            .and_then(|text| text.strip_prefix(OUTCOME_PREFIX))
+    {
+        return token_of(token)
+            .map(Mode::UpdateOutcome)
+            .ok_or(UsageError { position: 1 });
     }
     let mut args = first.into_iter().chain(second).chain(args).zip(1..);
     let (mut self_check, mut runtime, mut model) = (false, None, None);
@@ -238,6 +286,10 @@ pub enum Start {
     Window,
     /// A start by a camera reader (`Mode::ByCamera`).
     Camera,
+    /// A start by the Windows installer with its outcome
+    /// (`Mode::UpdateOutcome`): it opens the window, but asks no running
+    /// Garim to show, since that one is the old host.
+    Outcome,
 }
 
 /// Runs the mode the arguments choose and returns the process's exit code:
@@ -264,6 +316,10 @@ pub enum Start {
 /// ([`Refusal::BelowMedium`], ADR-0021: the lock was not tried), with
 /// its own line. With `NoLocalDisplay` `Mode::Idle` exits 1, since no
 /// window can be shown.
+///
+/// `Mode::UpdateOutcome` is a window start with no paths that asks the
+/// lock as [`Start::Outcome`] and hands its token to `open_window`; when
+/// the lock is held it exits 0 and writes nothing to `messages`.
 ///
 /// `Mode::ByCamera`, with `Settled` or `NoLocalDisplay` alike (it shows
 /// nothing, so it needs no display), calls `lock(Start::Camera)` and never
@@ -305,7 +361,7 @@ pub fn run(
     accept_development: bool,
     hardened: &Report,
     environment: &StartEnvironment,
-    open_window: impl FnOnce(&Settled, Option<Paths>, SharedLock) -> ExitCode,
+    open_window: impl FnOnce(&Settled, Option<Paths>, SharedLock, Option<Token>) -> ExitCode,
     lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>,
     messages: &mut dyn Write,
 ) -> ExitCode {
@@ -317,18 +373,15 @@ pub fn run(
     match parse(args, accept_development) {
         Ok(Mode::Idle(paths)) => match environment {
             StartEnvironment::Settled(settled) => {
-                open_locked(settled, paths, open_window, lock, messages)
+                open_locked(settled, paths, None, open_window, lock, messages)
             }
-            StartEnvironment::NoLocalDisplay => {
-                tracing::error!("no local display; the window cannot open");
-                tell(messages, system_locale(), "start-no-local-display");
-                ExitCode::FAILURE
+            _ => no_window(environment, messages),
+        },
+        Ok(Mode::UpdateOutcome(token)) => match environment {
+            StartEnvironment::Settled(settled) => {
+                open_locked(settled, None, Some(token), open_window, lock, messages)
             }
-            // Returned above; kept so a moved return never says "no display".
-            StartEnvironment::Failed(_) => {
-                tell(messages, system_locale(), "start-could-not-start");
-                ExitCode::FAILURE
-            }
+            _ => no_window(environment, messages),
         },
         Ok(Mode::SelfCheck(paths)) => self_check_exit(build_models(paths), hardened),
         Ok(Mode::ByCamera) => by_camera(lock),
@@ -340,6 +393,23 @@ pub fn run(
             ExitCode::from(USAGE_EXIT)
         }
     }
+}
+
+/// A window start in an environment that cannot show a window: one line
+/// for the user and exit 1.
+fn no_window(environment: &StartEnvironment, messages: &mut dyn Write) -> ExitCode {
+    match environment {
+        StartEnvironment::NoLocalDisplay => {
+            tracing::error!("no local display; the window cannot open");
+            tell(messages, system_locale(), "start-no-local-display");
+        }
+        // `run` returns before this; kept so a moved return never says "no
+        // display".
+        StartEnvironment::Failed(_) | StartEnvironment::Settled(_) => {
+            tell(messages, system_locale(), "start-could-not-start");
+        }
+    }
+    ExitCode::FAILURE
 }
 
 /// A start by a camera reader. Takes the one-instance lock; when another
@@ -382,15 +452,33 @@ fn by_camera(lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>) -> ExitC
 /// handle to the same lock (to release it for a successor and retake it);
 /// this function keeps its own until `open_window` has returned, so the
 /// lock outlives the window on every path, a failed window's included.
+/// With `token` the lock is asked as [`Start::Outcome`], and `open_window`
+/// is given the token.
 fn open_locked(
     settled: &Settled,
     paths: Option<Paths>,
-    open_window: impl FnOnce(&Settled, Option<Paths>, SharedLock) -> ExitCode,
+    token: Option<Token>,
+    open_window: impl FnOnce(&Settled, Option<Paths>, SharedLock, Option<Token>) -> ExitCode,
     lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>,
     messages: &mut dyn Write,
 ) -> ExitCode {
-    let instance = match lock(Start::Window) {
+    let start = if token.is_some() {
+        Start::Outcome
+    } else {
+        Start::Window
+    };
+    let instance = match lock(start) {
         Ok(instance) => instance,
+        // The installer may start Garim with its outcome also while the old
+        // host stayed open (a program read Garim Camera) or was slow to
+        // close: that Garim keeps running, says nothing new, and this start
+        // ends quietly, as a start nobody typed.
+        Err(Refusal::Held) if token.is_some() => {
+            tracing::info!(
+                "started with an update's outcome; Garim is already running; this start ends"
+            );
+            return ExitCode::SUCCESS;
+        }
         Err(Refusal::Held) => {
             tracing::info!("Garim is already running; this start ends");
             tell(messages, system_locale(), "start-already-running");
@@ -410,7 +498,7 @@ fn open_locked(
         }
     };
     let instance = SharedLock::new(std::cell::RefCell::new(instance));
-    let code = open_window(settled, paths, SharedLock::clone(&instance));
+    let code = open_window(settled, paths, SharedLock::clone(&instance), token);
     drop(instance);
     code
 }
@@ -767,6 +855,8 @@ mod tests {
         code: ExitCode,
         opened: Option<(Settled, Option<Paths>)>,
         messages: String,
+        /// The token the opener was given, when it was called.
+        outcome: Option<Option<Token>>,
     }
 
     fn ran(
@@ -798,10 +888,12 @@ mod tests {
         lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>,
     ) -> Ran {
         let mut opened = None;
+        let mut outcome = None;
         let mut messages = Vec::new();
-        let opener = |settled: &Settled, paths: Option<Paths>, _: SharedLock| {
+        let opener = |settled: &Settled, paths: Option<Paths>, _: SharedLock, token| {
             assert!(opened.is_none(), "the opener runs at most once");
             opened = Some((settled.clone(), paths));
+            outcome = Some(token);
             ExitCode::from(OPENED)
         };
         let code = run(
@@ -818,6 +910,7 @@ mod tests {
             code,
             opened,
             messages,
+            outcome,
         }
     }
 
@@ -849,7 +942,7 @@ mod tests {
         );
         let scratch = Scratch::new("idle");
         let idle = |code: u8| {
-            let opener = |_: &Settled, _, _| ExitCode::from(code);
+            let opener = |_: &Settled, _, _, _| ExitCode::from(code);
             let lock = a_lock(&scratch);
             run(
                 args(&[]),
@@ -992,7 +1085,7 @@ mod tests {
         let done = Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None]);
         let failed = StartEnvironment::Failed(Failure::Exec);
         for environment in [&NO_DISPLAY, &failed] {
-            let opener = |_: &Settled, _, _| ExitCode::SUCCESS;
+            let opener = |_: &Settled, _, _, _| ExitCode::SUCCESS;
             let lock = |_| Err(Refusal::Held);
             let code = run(
                 args(&[]),
@@ -1327,6 +1420,111 @@ mod tests {
         }
     }
 
+    fn outcome(token: &str) -> Vec<OsString> {
+        vec![OsString::from(format!("--update-outcome={token}"))]
+    }
+
+    /// The installer starts Garim again with its outcome; a release build
+    /// takes it, alone, as a development build does.
+    #[test]
+    fn an_update_outcome_is_accepted_in_a_release_build() {
+        for accept_development in [false, true] {
+            assert_eq!(
+                parse(outcome("installed"), accept_development),
+                Ok(Mode::UpdateOutcome(Token::Installed)),
+                "{accept_development}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_known_token_and_an_unknown_well_formed_one() {
+        let longest = "a".repeat(32);
+        for (token, read) in [
+            ("installed", Token::Installed),
+            ("in-use", Token::InUse),
+            ("failed", Token::Failed),
+            ("restarted-later", Token::Unknown),
+            ("-", Token::Unknown),
+            (longest.as_str(), Token::Unknown),
+        ] {
+            assert_eq!(
+                parse(outcome(token), false),
+                Ok(Mode::UpdateOutcome(read)),
+                "{token}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_token_and_an_extra_argument_are_refused() {
+        let too_long = "a".repeat(33);
+        for token in [
+            "",
+            "Installed",
+            "in_use",
+            "in use",
+            "faile1",
+            too_long.as_str(),
+            "é",
+        ] {
+            for accept_development in [false, true] {
+                assert_eq!(
+                    parse(outcome(token), accept_development),
+                    Err(UsageError { position: 1 }),
+                    "{token:?}"
+                );
+            }
+        }
+        for list in [
+            vec!["--update-outcome"],
+            vec!["--update-outcome", "installed"],
+            vec!["--update-outcome=installed", "--update-outcome=installed"],
+            vec!["--update-outcome=installed", "--self-check"],
+            vec!["--self-check", "--update-outcome=installed"],
+        ] {
+            assert!(parse(args(&list), false).is_err(), "{list:?}");
+            assert!(parse(args(&list), true).is_err(), "{list:?}");
+        }
+        let camera_too = vec![
+            OsString::from("--update-outcome=installed"),
+            OsString::from(garim_vcam::STARTED_BY_CAMERA_ARGUMENT),
+        ];
+        assert!(parse(camera_too, false).is_err());
+    }
+
+    /// The installer may start Garim with its outcome while the old host is
+    /// still open (it stayed, or was slow to close): that start asks the
+    /// lock as an outcome's start, so `main` asks no window to show, and
+    /// when the lock is held it ends with exit 0 and writes nothing.
+    #[test]
+    fn a_token_start_that_finds_the_lock_held_exits_without_asking_the_window_to_show() {
+        let (_, settled) = settled();
+        let mut given = Vec::new();
+        let lock = |start| {
+            given.push(start);
+            Err(Refusal::Held)
+        };
+        let result = ran_locked(outcome("installed"), false, &done(), &settled, lock);
+        assert_eq!(given, [Start::Outcome]);
+        assert_eq!(result.code, ExitCode::SUCCESS);
+        assert_eq!(result.opened, None);
+        assert_eq!(result.messages, "");
+    }
+
+    /// A start with an outcome opens the window as a window start does and
+    /// hands it the token; one without hands none.
+    #[test]
+    fn a_token_start_hands_its_token_to_the_window() {
+        let (_, settled) = settled();
+        for (list, token) in [(outcome("in-use"), Some(Token::InUse)), (args(&[]), None)] {
+            let scratch = Scratch::new("token-opened");
+            let result = ran_locked(list.clone(), false, &done(), &settled, a_lock(&scratch));
+            assert_eq!(result.code, ExitCode::from(OPENED), "{list:?}");
+            assert_eq!(result.outcome, Some(token), "{list:?}");
+        }
+    }
+
     #[test]
     fn the_camera_argument_alone_is_by_camera_in_every_build() {
         for accept_development in [true, false] {
@@ -1591,7 +1789,7 @@ mod tests {
         let dir = scratch.dir();
         let (_, settled) = settled();
         let mut second = None;
-        let opener = |_: &Settled, _, _| {
+        let opener = |_: &Settled, _, _, _| {
             second = Some(instance::acquire(Some(&dir), 1, &mut || {}).err());
             ExitCode::from(OPENED)
         };
@@ -1618,7 +1816,7 @@ mod tests {
         let dir = scratch.dir();
         let (_, settled) = settled();
         let mut seen = None;
-        let opener = |_: &Settled, _, lock: SharedLock| {
+        let opener = |_: &Settled, _, lock: SharedLock, _| {
             let held_by_other = instance::acquire(Some(&dir), 1, &mut || {}).err();
             // Released through the handle given, another handle takes it:
             // the handle is the one that holds the lock.
@@ -1649,7 +1847,7 @@ mod tests {
             let dir = scratch.dir();
             let (_, settled) = settled();
             let mut during = None;
-            let opener = |_: &Settled, _, lock: SharedLock| {
+            let opener = |_: &Settled, _, lock: SharedLock, _| {
                 drop(lock);
                 during = Some(instance::acquire(Some(&dir), 1, &mut || {}).err());
                 returned

@@ -1,0 +1,19 @@
+format = 1
+version = "0.1.1"
+released = "2026-12-08"
+min_reader = "0.1.0"
+
+[platforms.macos-arm64]
+file = "Garim-0.1.1-macos-arm64.zip"
+size = 11
+sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+[platforms.windows-x64]
+file = "Garim-0.1.1-windows-x64-setup.exe"
+size = 22
+sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+[platforms.windows-arm64]
+file = "Garim-0.1.1-windows-arm64-setup.exe"
+size = 33
+sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

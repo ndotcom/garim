@@ -388,6 +388,7 @@ fn find_with(text: &str, file: Result<Payload, PayloadError>) -> Found {
         version: version(text),
         released: "2026-12-08".to_owned(),
         file,
+        target: Some(crate::updater::manifest::Target::MacosArm64),
     }
 }
 
@@ -457,6 +458,27 @@ fn nothing_found_shows_nothing() {
                     "{host:?} {verdict:?} {place:?}"
                 );
             }
+        }
+    }
+}
+
+/// Windows' state is `setup::shown`'s: this table answers nothing for it,
+/// whatever the place and the verdict.
+#[test]
+fn the_macos_table_shows_no_install_state_for_a_windows_host() {
+    let holds = place(Some(true), true);
+    for verdict in [SelfVerdict::Pending, passed(), failed()] {
+        for place in [None, Some(&holds)] {
+            assert_eq!(
+                shown(
+                    Some(&find("0.2.0")),
+                    Host::WindowsOffered,
+                    &verdict,
+                    place,
+                    &quiet_run()
+                ),
+                InstallShown::Nothing
+            );
         }
     }
 }

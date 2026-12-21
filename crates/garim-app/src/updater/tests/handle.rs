@@ -12,7 +12,11 @@ use minisign_verify::PublicKey;
 use ureq::http::Uri;
 
 use super::fixtures::{GOOD, OTHER_KEY, OTHER_TEST_KEY, TEST_KEY};
-use crate::updater::manifest::{Payload, PayloadError, ReadError, Verdict, read};
+use crate::updater::manifest::{Payload, PayloadError, Payloads, ReadError, Target, Verdict, read};
+
+/// The target these tests' handles read: a Mac's, so that the macOS table
+/// is the one kept on every system the tests run on.
+const MAC: Option<Target> = Some(Target::MacosArm64);
 use crate::updater::{
     Asked, Automatic, FailureKind, Found, Get, KEYS, QUIET_LOG_TARGETS, Reply, SelfOff,
     SelfVerdict, Team, Trigger, UpdateHandle, UpdateState, Version, may_check, outcome,
@@ -69,6 +73,7 @@ fn handle_with(
     let counter = Arc::clone(&made);
     let handle = UpdateHandle::with(
         true,
+        MAC,
         keys,
         "0.1.0",
         Box::new(move || {
@@ -104,6 +109,7 @@ fn snapshots_on_wake(handle: &UpdateHandle) -> Receiver<(UpdateState, u64)> {
 fn answering(body: &'static [u8], running: &str) -> UpdateHandle {
     UpdateHandle::with(
         true,
+        MAC,
         keys(),
         running,
         Box::new(move || Box::new(Answer { body, gate: None })),
@@ -116,6 +122,7 @@ fn the_finished_count_starts_at_zero() {
     assert_eq!(answering(GOOD, "0.1.0").snapshot(), (UpdateState::Idle, 0));
     let none = UpdateHandle::with(
         true,
+        MAC,
         Vec::new(),
         "0.1.0",
         Box::new(|| Box::new(Panics)),
@@ -355,6 +362,7 @@ fn recorded(offered: bool) -> (UpdateHandle, Arc<Mutex<Vec<String>>>, Arc<Atomic
     let counter = Arc::clone(&made);
     let handle = UpdateHandle::with(
         offered,
+        MAC,
         keys(),
         "0.1.0",
         Box::new(move || {
@@ -691,13 +699,14 @@ fn the_products_keys_refuse_what_the_test_key_signed() {
 #[test]
 fn the_products_handle_starts_idle() {
     for offered in [false, true] {
-        assert_eq!(UpdateHandle::new(offered).state(), UpdateState::Idle);
+        assert_eq!(UpdateHandle::new(offered, MAC).state(), UpdateState::Idle);
     }
 }
 
 #[test]
 fn a_press_on_the_products_handle_in_a_test_panics() {
-    let pressed = std::panic::catch_unwind(|| UpdateHandle::new(false).check(Trigger::Press, true));
+    let pressed =
+        std::panic::catch_unwind(|| UpdateHandle::new(false, MAC).check(Trigger::Press, true));
     let payload = pressed.expect_err("a press on the product's handle went on");
     assert_eq!(
         payload.downcast_ref::<&str>(),
@@ -901,21 +910,58 @@ fn found(version: &str, file: Result<Payload, PayloadError>) -> Found {
         version: Version::parse(version).unwrap(),
         released: "2026-12-08".to_owned(),
         file,
+        target: MAC,
     }
 }
 
-/// A verified "newer" that found `version` with `file`.
+/// A verified "newer" that found `version` with `file` as its macOS table
+/// and no Windows table.
 fn newer(version: &str, file: Result<Payload, PayloadError>) -> Result<Verdict, FailureKind> {
-    let Found {
+    newer_with(
         version,
-        released,
-        file,
-    } = found(version, file);
+        Payloads {
+            macos_arm64: file,
+            windows_x64: Ok(Payload::None),
+            windows_arm64: Ok(Payload::None),
+        },
+    )
+}
+
+/// A verified "newer" that found `version` with `files`.
+fn newer_with(version: &str, files: Payloads) -> Result<Verdict, FailureKind> {
     Ok(Verdict::Newer {
-        version,
-        released,
-        file,
+        version: Version::parse(version).unwrap(),
+        released: "2026-12-08".to_owned(),
+        files,
     })
+}
+
+/// A handle keeps the table of its own target, and none without one.
+#[test]
+fn a_newer_check_keeps_the_file_of_the_handles_target() {
+    let files = Payloads {
+        macos_arm64: a_file("a.zip"),
+        windows_x64: a_file("x64.exe"),
+        windows_arm64: a_file("arm64.exe"),
+    };
+    for (target, file) in [
+        (MAC, a_file("a.zip")),
+        (Some(Target::WindowsX64), a_file("x64.exe")),
+        (Some(Target::WindowsArm64), a_file("arm64.exe")),
+        (None, Ok(Payload::None)),
+    ] {
+        let handle = UpdateHandle::with(
+            true,
+            target,
+            keys(),
+            "0.1.0",
+            Box::new(|| Box::new(Panics)),
+            spawn_thread,
+        );
+        handle.shared.finish(newer_with("0.2.0", files.clone()));
+        let kept = handle.found().2.expect("a find");
+        assert_eq!((kept.file, kept.target), (file, target), "{target:?}");
+    }
 }
 
 fn newer_state(version: &str) -> UpdateState {

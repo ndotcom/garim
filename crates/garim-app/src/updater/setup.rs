@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The pressed install on Windows, as a pure machine: a press of Install
+//! starts the downloaded Setup and waits; Setup's signal (set only after
+//! Windows' prompt and its own checks) closes Garim unless a program is
+//! known to be reading Garim Camera; Setup's end, while Garim is still
+//! open, is remembered for the Version screen.
+//!
+//! Nothing here starts by itself: every start is a press. The machine reads
+//! no clock and touches nothing; what it asks for goes through
+//! [`SetupParts`], which the window implements.
+//!
+//! Setup refuses with exit code 7 when it would end in a state it cannot
+//! keep, among them a Garim started "as administrator" or a machine with
+//! account control switched off; the host sees only the code
+//! ([`Exit::Refused`]) and has nothing of its own to test there.
+//!
+//! The event's name travels on the installer's command line, so a program
+//! of the same user can read it, set the event and make a waiting Garim
+//! close before anything is installed. Nothing is installed by that: the
+//! install is Setup's, behind Windows' prompt.
+//!
+//! [`shown`] says what 버전 shows for it, from the machine's phase and the
+//! run's download.
+
+use std::io;
+
+use garim_vcam::ReaderCount;
+
+use super::manifest::Payload;
+use super::{
+    Fetched, Found, InstallNotHere, InstallRetry, InstallShown, RunFacts, UpdateFile, Version,
+};
+
+/// What a press is checked against, read by the window for each pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Rows {
+    /// This copy runs from where the installer puts it (under Program Files).
+    pub in_place: bool,
+    /// A release build; a development build is never installed over.
+    pub release: bool,
+    /// Setup was started and has not ended. [`Setup::step`] fills this from
+    /// its own phase; the caller's value is not read there.
+    pub setup_running: bool,
+    /// The found version's file is downloaded and verified.
+    pub file_ready: bool,
+    /// The count a PRESS reads: known only when copied within the watch's
+    /// bound. A stale known reader must not hold a press for good; Setup's
+    /// own check before it installs is the authority.
+    pub readers_now: ReaderCount,
+    /// The count SETUP'S SIGNAL reads: the last one copied, whatever its
+    /// age. Staying open wrongly costs a refused install; closing wrongly
+    /// takes a reader's picture away (the copy ages while the keeper's turn
+    /// is held up, as in a camera switch).
+    pub readers_last: ReaderCount,
+}
+
+/// Why a press does not start Setup: the first failing row, in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Held {
+    NotInPlace,
+    NotRelease,
+    Waiting,
+    NoFile,
+    Reader,
+}
+
+/// Whether a press may start Setup. An unknown reader count does not hold
+/// it: Setup makes its own check before it installs, and the signal closes
+/// Garim only when no reader is known ([`stays_on_signal`]).
+pub(crate) fn may_start(rows: &Rows) -> Result<(), Held> {
+    let rows_in_order = [
+        (rows.in_place, Held::NotInPlace),
+        (rows.release, Held::NotRelease),
+        (!rows.setup_running, Held::Waiting),
+        (rows.file_ready, Held::NoFile),
+        (!known_reader(rows.readers_now), Held::Reader),
+    ];
+    match rows_in_order.into_iter().find(|(passes, _)| !passes) {
+        Some((_, held)) => Err(held),
+        None => Ok(()),
+    }
+}
+
+/// Whether Garim stays open on Setup's signal: only when a program is
+/// known to be reading Garim Camera by the last count copied
+/// ([`Rows::readers_last`]). An unknown count closes, as the signal comes
+/// after Setup's own check.
+pub(crate) fn stays_on_signal(readers: ReaderCount) -> bool {
+    known_reader(readers)
+}
+
+fn known_reader(readers: ReaderCount) -> bool {
+    matches!(readers, ReaderCount::Known(n) if n > 0)
+}
+
+/// What Setup's end means while Garim is still open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Exit {
+    /// Setup refused to install (its exit code 7).
+    Refused,
+    /// Any other end, 0 and a missing code included: Garim is still the
+    /// running copy, so nothing was installed over it.
+    NotInstalled,
+}
+
+/// Setup's exit code read as an [`Exit`].
+pub(crate) fn exit_of(code: Option<i32>) -> Exit {
+    match code {
+        Some(7) => Exit::Refused,
+        _ => Exit::NotInstalled,
+    }
+}
+
+/// How the Setup thread ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// Setup could not be started.
+    StartFailed,
+    /// The file could not be read or its hash was not the signed one.
+    Changed,
+    /// Setup ran and exited, with its code if it had one.
+    Exited(Option<i32>),
+}
+
+/// What happened since the last pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Events {
+    pub install_pressed: bool,
+    pub signal: bool,
+    pub ended: Option<Ended>,
+}
+
+/// Where the machine stands.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Phase {
+    #[default]
+    Idle,
+    /// Setup was started for `file`; its signal has not come.
+    Waiting { file: UpdateFile },
+    /// The signal came while a program read Garim Camera: Garim stays open
+    /// until Setup ends, and never closes for this start.
+    Stayed { file: UpdateFile },
+    /// Garim was asked to close on the signal for `file`; nothing changes
+    /// after.
+    Closing { file: UpdateFile },
+}
+
+/// What the machine asks of the window.
+pub(crate) trait SetupParts {
+    /// Stores the version a press tried to install.
+    fn store_tried(&mut self, v: &Version) -> io::Result<()>;
+    /// Makes the update event, then spawns the Setup thread for `file`;
+    /// an `Err` means nothing was started.
+    fn start_setup(&mut self, file: &UpdateFile) -> io::Result<()>;
+    /// `file` changed on disk: the window refuses it for the run.
+    fn changed(&mut self, file: &UpdateFile);
+    /// Closes Garim (no quit question: the user pressed Install).
+    fn exit(&mut self);
+    /// A press that was not allowed, and why.
+    fn refused(&mut self, held: Held);
+}
+
+/// The machine: its phase and how the last start ended.
+#[derive(Debug, Default)]
+pub(crate) struct Setup {
+    phase: Phase,
+    last: Option<Exit>,
+}
+
+impl Setup {
+    /// One pass: `ended` first, then `signal`, then `install_pressed`.
+    /// `ready` is the downloaded and verified file a press would start.
+    pub(crate) fn step(
+        &mut self,
+        rows: &Rows,
+        ready: Option<&UpdateFile>,
+        events: Events,
+        parts: &mut dyn SetupParts,
+    ) {
+        let left = events.ended.is_some_and(|ended| self.end(ended, parts));
+        if events.signal && !left {
+            self.on_signal(rows.readers_last, parts);
+        }
+        if events.install_pressed {
+            self.press(rows, ready, parts);
+        }
+    }
+
+    pub(crate) fn phase(&self) -> &Phase {
+        &self.phase
+    }
+
+    pub(crate) fn last(&self) -> Option<Exit> {
+        self.last
+    }
+
+    /// Setup was started and Garim has not gone back to idle.
+    pub(crate) fn busy(&self) -> bool {
+        self.phase != Phase::Idle
+    }
+
+    /// Whether the phase was left.
+    fn end(&mut self, ended: Ended, parts: &mut dyn SetupParts) -> bool {
+        match (&self.phase, ended) {
+            (Phase::Waiting { file }, Ended::Changed) => {
+                parts.changed(file);
+                self.last = None;
+            }
+            (Phase::Waiting { .. }, Ended::StartFailed) => self.last = Some(Exit::NotInstalled),
+            (Phase::Waiting { .. }, Ended::Exited(code)) => self.last = Some(exit_of(code)),
+            // Setup signalled and a reader kept Garim open: whatever its
+            // code, Setup had nothing to install over.
+            (Phase::Stayed { .. }, _) => self.last = Some(Exit::Refused),
+            (Phase::Idle | Phase::Closing { .. }, _) => return false,
+        }
+        self.phase = Phase::Idle;
+        true
+    }
+
+    fn on_signal(&mut self, readers: ReaderCount, parts: &mut dyn SetupParts) {
+        let Phase::Waiting { file } = &self.phase else {
+            return;
+        };
+        let file = file.clone();
+        if stays_on_signal(readers) {
+            self.phase = Phase::Stayed { file };
+        } else {
+            parts.exit();
+            self.phase = Phase::Closing { file };
+        }
+    }
+
+    fn press(&mut self, rows: &Rows, ready: Option<&UpdateFile>, parts: &mut dyn SetupParts) {
+        match self.phase {
+            Phase::Idle => {}
+            Phase::Waiting { .. } | Phase::Stayed { .. } => return parts.refused(Held::Waiting),
+            Phase::Closing { .. } => return,
+        }
+        let rows = Rows {
+            setup_running: false,
+            ..*rows
+        };
+        let file = match (may_start(&rows), ready) {
+            (Ok(()), Some(file)) => file,
+            (Ok(()), None) => return parts.refused(Held::NoFile),
+            (Err(held), _) => return parts.refused(held),
+        };
+        self.last = None;
+        if parts.store_tried(&file.version).is_err() {
+            tracing::warn!("the version tried could not be stored");
+        }
+        match parts.start_setup(file) {
+            Ok(()) => self.phase = Phase::Waiting { file: file.clone() },
+            Err(_) => {
+                tracing::warn!("the installer could not be started");
+                self.last = Some(Exit::NotInstalled);
+            }
+        }
+    }
+}
+
+/// The sentence 버전 shows in place of the install state's own line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SetupLine {
+    /// This copy does not run from where the installer puts it, or is not
+    /// a release build.
+    NotThisCopy,
+    /// A program reads Garim Camera: close it, then install.
+    ReaderHolds,
+    /// Setup was started; Windows will ask for approval.
+    Waiting,
+    /// A program reads Garim Camera, so Garim stayed open and Setup will
+    /// end without installing.
+    Stayed,
+    /// Setup refused to install.
+    Refused,
+    /// Setup ended and nothing was installed.
+    NotInstalled,
+}
+
+/// What 버전 shows of the Windows install: the state, and the sentence that
+/// replaces its line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Shown {
+    pub install: InstallShown,
+    pub line: Option<SetupLine>,
+}
+
+/// What [`shown`] reads. The camera extension, macOS's place and the sweep
+/// are not inputs: Windows has no extension, its place is `in_place`, and a
+/// sweep bars only downloads.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Facts<'a> {
+    /// What the last verified check found.
+    pub found: Option<&'a Found>,
+    pub in_place: bool,
+    pub release: bool,
+    /// The run's download (its `fetched`) and whether the found file was
+    /// refused in this run.
+    pub run: &'a RunFacts<'a>,
+    pub phase: &'a Phase,
+    pub last: Option<Exit>,
+    /// The press's count ([`Rows::readers_now`]): the reader row shows
+    /// what a press would meet.
+    pub readers_now: ReaderCount,
+}
+
+/// What 버전 shows, by the first rule that holds: not this copy; a start
+/// in its course; a download that runs; a ready download (refused, a known
+/// reader, not installed, ready); nothing found or no file; a fetch that
+/// failed; the offer. A download is named by its own version, whatever a
+/// later check found.
+pub(crate) fn shown(facts: &Facts<'_>) -> Shown {
+    let with = |install, line| Shown { install, line };
+    let own_version = match facts.run.fetched {
+        Fetched::Running(&version) | Fetched::Ready(&version) => Some(version),
+        Fetched::None | Fetched::FailedPassing(_) => None,
+    };
+    if !facts.in_place || !facts.release {
+        return match own_version.or(facts.found.map(|found| found.version)) {
+            Some(version) => with(
+                InstallShown::NotHere(InstallNotHere::NotThisCopy, version),
+                Some(SetupLine::NotThisCopy),
+            ),
+            None => with(InstallShown::Nothing, None),
+        };
+    }
+    match facts.phase {
+        Phase::Waiting { file } | Phase::Closing { file } => {
+            return with(
+                InstallShown::Installing(file.version),
+                Some(SetupLine::Waiting),
+            );
+        }
+        Phase::Stayed { file } => {
+            return with(
+                InstallShown::Installing(file.version),
+                Some(SetupLine::Stayed),
+            );
+        }
+        Phase::Idle => {}
+    }
+    match facts.run.fetched {
+        Fetched::Running(&version) => return with(InstallShown::Downloading(version), None),
+        Fetched::Ready(&version) => return ready_shown(version, facts),
+        Fetched::None | Fetched::FailedPassing(_) => {}
+    }
+    let Some(found) = facts.found else {
+        return with(InstallShown::Nothing, None);
+    };
+    if !matches!(found.file, Ok(Payload::File { .. })) {
+        return with(InstallShown::Nothing, None);
+    }
+    let version = found.version;
+    match facts.run.fetched {
+        Fetched::FailedPassing(&failed) if failed == version => with(
+            InstallShown::FetchFailed(InstallRetry::Again, version),
+            None,
+        ),
+        _ if facts.run.found_refused => with(
+            InstallShown::FetchFailed(InstallRetry::ByHand, version),
+            None,
+        ),
+        _ => with(InstallShown::Offered(version), None),
+    }
+}
+
+/// A ready download of `version`, by how the last start ended and who reads.
+fn ready_shown(version: Version, facts: &Facts<'_>) -> Shown {
+    let (install, line) = if facts.last == Some(Exit::Refused) {
+        (
+            InstallShown::Failed(InstallRetry::Again, version),
+            Some(SetupLine::Refused),
+        )
+    } else if known_reader(facts.readers_now) {
+        (
+            InstallShown::ReadyHeld(version),
+            Some(SetupLine::ReaderHolds),
+        )
+    } else if facts.last == Some(Exit::NotInstalled) {
+        (
+            InstallShown::Failed(InstallRetry::Again, version),
+            Some(SetupLine::NotInstalled),
+        )
+    } else {
+        (InstallShown::Ready(version), None)
+    };
+    Shown { install, line }
+}

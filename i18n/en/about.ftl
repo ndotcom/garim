@@ -97,6 +97,28 @@ about-install-fetch-failed-press = Could not download the new version: { $versio
 about-install-fetch-failed-by-hand = Could not download the new version: { $version }. Please download it from the releases page.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-leaving = Leaving this screen stops the installation.
+# The pressed install on Windows: the line in place of the install state's
+# own while the installer runs or after it ended.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-setup-waiting = Garim is starting the installer. Windows will ask for your approval.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-setup-stayed = A program is using Garim Camera, so Garim stays open and the installer will stop without installing.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-setup-reader = A program is using Garim Camera. Close it, then install.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-setup-refused = The update could not be installed. Quit Garim and run the installer from the releases page; if a program is using Garim Camera, close it first.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-setup-not-installed = The update was not installed.
+# What the installer said became of the update, once, when it started Garim
+# again; $version is the running version.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-outcome-installed = Garim was updated to { $version }.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-outcome-in-use = The update could not be installed because a program was using Garim Camera.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-outcome-failed = The update did not finish. Run the installer from the releases page.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-outcome-unknown = The update did not finish.
 # The last window, shown when an update left no Garim at its path.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-last-title = Please install Garim again

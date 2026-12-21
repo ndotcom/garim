@@ -5,8 +5,8 @@
 use proptest::prelude::*;
 
 use crate::updater::manifest::{
-    MAX_FILE_NAME, MAX_PAYLOAD, Payload, PayloadError, ReadError, Verdict, macos_payload,
-    parse_verified,
+    MAX_FILE_NAME, MAX_PAYLOAD, Payload, PayloadError, Payloads, ReadError, Target, Verdict,
+    is_file_name, is_setup_name, is_zip_name, macos_payload, parse_verified,
 };
 use crate::updater::version::Version;
 
@@ -329,14 +329,29 @@ fn a_duplicate_key_is_the_documents_error() {
     assert_eq!(macos_payload(text.as_bytes()), Err(PayloadError::NotToml));
 }
 
-/// `body`'s verdict for a running 0.1.0: newer, 0.1.1 of `body`'s date,
-/// with `file`.
-fn newer(file: Result<Payload, PayloadError>) -> Result<Verdict, ReadError> {
-    Ok(Verdict::Newer {
-        version: Version::parse("0.1.1").unwrap(),
-        released: "2026-12-08".to_owned(),
-        file,
+/// A newer verdict as a Mac with Apple silicon takes it: the version, the
+/// date and the macOS table's answer; `Ok(None)` up to date.
+type MacosView = Result<Option<(Version, String, Result<Payload, PayloadError>)>, ReadError>;
+
+fn macos_of(verdict: Result<Verdict, ReadError>) -> MacosView {
+    verdict.map(|verdict| match verdict {
+        Verdict::Newer {
+            version,
+            released,
+            files,
+        } => Some((version, released, files.of(Some(Target::MacosArm64)))),
+        Verdict::UpToDate => None,
     })
+}
+
+/// `body`'s verdict for a running 0.1.0, as a Mac takes it: newer, 0.1.1
+/// of `body`'s date, with `file`.
+fn newer(file: Result<Payload, PayloadError>) -> MacosView {
+    Ok(Some((
+        Version::parse("0.1.1").unwrap(),
+        "2026-12-08".to_owned(),
+        file,
+    )))
 }
 
 /// A read without the newer verdict's file: `Ok(Some)` the version and the
@@ -373,7 +388,7 @@ fn a_newer_manifest_with_a_macos_table_carries_its_file() {
         &format!("\"{HASH}\""),
     ));
     assert_eq!(
-        parse_verified(text.as_bytes(), "0.1.0"),
+        macos_of(parse_verified(text.as_bytes(), "0.1.0")),
         newer(Ok(file("Garim-0.1.1-macos-arm64.zip", 12_345_678)))
     );
 }
@@ -381,7 +396,7 @@ fn a_newer_manifest_with_a_macos_table_carries_its_file() {
 #[test]
 fn a_newer_manifest_without_a_table_carries_none() {
     assert_eq!(
-        parse_verified(body("").as_bytes(), "0.1.0"),
+        macos_of(parse_verified(body("").as_bytes(), "0.1.0")),
         newer(Ok(Payload::None))
     );
 }
@@ -398,7 +413,7 @@ fn a_bad_macos_table_keeps_newer_with_its_kind() {
     ];
     for (table, kind) in cases {
         assert_eq!(
-            parse_verified(body(&table).as_bytes(), "0.1.0"),
+            macos_of(parse_verified(body(&table).as_bytes(), "0.1.0")),
             newer(Err(kind)),
             "{table}"
         );
@@ -413,7 +428,7 @@ fn a_file_over_the_bound_is_too_large_not_an_error() {
         &format!("\"{HASH}\""),
     ));
     assert_eq!(
-        parse_verified(text.as_bytes(), "0.1.0"),
+        macos_of(parse_verified(text.as_bytes(), "0.1.0")),
         newer(Ok(Payload::TooLarge))
     );
 }
@@ -466,7 +481,7 @@ fn the_fuzz_seeds_with_a_macos_table_are_newer_with_their_file() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/update_manifest");
     for (name, text, file) in seed_texts() {
         assert_eq!(
-            parse_verified(text.as_bytes(), "0.1.0"),
+            macos_of(parse_verified(text.as_bytes(), "0.1.0")),
             newer(file),
             "{name}"
         );
@@ -476,6 +491,198 @@ fn the_fuzz_seeds_with_a_macos_table_are_newer_with_their_file() {
             .replace("\r\n", "\n");
         assert_eq!(seed, text, "{name}");
     }
+}
+
+/// A newer manifest with all three tables, as the release's manifest holds
+/// them: the macOS zip beside the two Windows Setup files.
+const THREE_TABLES: &str = "format = 1
+version = \"0.1.1\"
+released = \"2026-12-08\"
+min_reader = \"0.1.0\"
+
+[platforms.macos-arm64]
+file = \"Garim-0.1.1-macos-arm64.zip\"
+size = 11
+sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"
+
+[platforms.windows-x64]
+file = \"Garim-0.1.1-windows-x64-setup.exe\"
+size = 22
+sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"
+
+[platforms.windows-arm64]
+file = \"Garim-0.1.1-windows-arm64-setup.exe\"
+size = 33
+sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"
+";
+
+/// The tables of a newer `text` for a running 0.1.0.
+fn files_of(text: &str) -> Payloads {
+    match parse_verified(text.as_bytes(), "0.1.0") {
+        Ok(Verdict::Newer { files, .. }) => files,
+        other => panic!("not newer: {other:?}"),
+    }
+}
+
+/// A table for `target` with a well-formed size and hash and `file` as written.
+fn target_table(target: Target, file: &str) -> String {
+    format!(
+        "[platforms.{}]\nfile = {file}\nsize = 5\nsha256 = \"{HASH}\"\n",
+        target.key()
+    )
+}
+
+/// `Target::ALL` holds each variant once. The match has no wildcard arm,
+/// so a new variant does not compile until it is placed here, and the test
+/// then fails until `ALL` lists it.
+#[test]
+fn all_lists_every_target_once() {
+    let place = |target: Target| match target {
+        Target::MacosArm64 => 0,
+        Target::WindowsX64 => 1,
+        Target::WindowsArm64 => 2,
+    };
+    let places: Vec<usize> = Target::ALL.into_iter().map(place).collect();
+    assert_eq!(places, [0, 1, 2]);
+}
+
+#[test]
+fn the_targets_are_the_manifests_table_names() {
+    assert_eq!(Target::MacosArm64.key(), "macos-arm64");
+    assert_eq!(Target::WindowsX64.key(), "windows-x64");
+    assert_eq!(Target::WindowsArm64.key(), "windows-arm64");
+}
+
+#[test]
+fn each_target_reads_its_own_table() {
+    let files = files_of(THREE_TABLES);
+    for (target, name, size) in [
+        (Target::MacosArm64, "Garim-0.1.1-macos-arm64.zip", 11),
+        (Target::WindowsX64, "Garim-0.1.1-windows-x64-setup.exe", 22),
+        (
+            Target::WindowsArm64,
+            "Garim-0.1.1-windows-arm64-setup.exe",
+            33,
+        ),
+    ] {
+        assert_eq!(files.of(Some(target)), Ok(file(name, size)), "{target:?}");
+    }
+}
+
+#[test]
+fn a_target_with_no_table_has_no_file() {
+    let mac_only = files_of(&body(&target_table(Target::MacosArm64, "\"a.zip\"")));
+    assert_eq!(mac_only.of(Some(Target::MacosArm64)), Ok(file("a.zip", 5)));
+    assert_eq!(mac_only.of(Some(Target::WindowsX64)), Ok(Payload::None));
+    assert_eq!(mac_only.of(Some(Target::WindowsArm64)), Ok(Payload::None));
+    let x64_only = files_of(&body(&target_table(Target::WindowsX64, "\"a.exe\"")));
+    assert_eq!(x64_only.of(Some(Target::WindowsX64)), Ok(file("a.exe", 5)));
+    assert_eq!(x64_only.of(Some(Target::MacosArm64)), Ok(Payload::None));
+    assert_eq!(x64_only.of(Some(Target::WindowsArm64)), Ok(Payload::None));
+}
+
+#[test]
+fn a_malformed_table_of_another_target_does_not_spoil_this_one() {
+    let bad_windows = format!(
+        "[platforms]\nwindows-arm64 = 3\n\n{}\n{}",
+        target_table(Target::MacosArm64, "\"a.zip\""),
+        target_table(Target::WindowsX64, "1"),
+    );
+    let files = files_of(&body(&bad_windows));
+    assert_eq!(files.of(Some(Target::MacosArm64)), Ok(file("a.zip", 5)));
+    assert_eq!(files.of(Some(Target::WindowsX64)), Err(PayloadError::File));
+    assert_eq!(
+        files.of(Some(Target::WindowsArm64)),
+        Err(PayloadError::NotATable)
+    );
+    let bad_mac = format!(
+        "{}\n{}",
+        target_table(Target::MacosArm64, "\"a.exe\""),
+        target_table(Target::WindowsArm64, "\"a.exe\""),
+    );
+    let files = files_of(&body(&bad_mac));
+    assert_eq!(files.of(Some(Target::MacosArm64)), Err(PayloadError::File));
+    assert_eq!(files.of(Some(Target::WindowsArm64)), Ok(file("a.exe", 5)));
+}
+
+#[test]
+fn a_windows_file_name_ends_in_exe_and_a_macos_one_in_zip() {
+    for target in [Target::WindowsX64, Target::WindowsArm64] {
+        assert!(is_file_name("Garim-0.1.1-windows-x64-setup.exe", target));
+        assert!(!is_file_name("Garim-0.1.1-macos-arm64.zip", target));
+        let table = body(&target_table(target, "\"a.zip\""));
+        assert_eq!(
+            files_of(&table).of(Some(target)),
+            Err(PayloadError::File),
+            "{target:?}"
+        );
+    }
+    assert!(is_file_name("a.zip", Target::MacosArm64));
+    assert!(!is_file_name("a.exe", Target::MacosArm64));
+    // The same characters and length bound for both; only the ending differs.
+    for name in ["a.exe", ".exe", "a_b-c.D9.exe"] {
+        assert!(is_setup_name(name), "{name}");
+        assert!(!is_zip_name(name), "{name}");
+    }
+    let longest = format!("{}.exe", "a".repeat(MAX_FILE_NAME - 4));
+    assert!(is_setup_name(&longest));
+    assert!(!is_setup_name(&format!("a{longest}")));
+    for name in [
+        "a.EXE",
+        "a.exe.part",
+        "exe",
+        "a b.exe",
+        "a/b.exe",
+        "..\\a.exe",
+        "",
+    ] {
+        assert!(!is_setup_name(name), "{name:?}");
+    }
+}
+
+/// Windows opens a device, not a file, for a name whose stem before the
+/// first dot is a device name (COM and LPT with any one digit, 0 to 9), in
+/// any letter case: such a Setup name is
+/// refused. A zip's name is not Windows' and keeps its rule.
+#[test]
+fn a_windows_device_name_is_not_a_setup_name() {
+    let refused = [
+        "nul.exe",
+        "NUL.exe",
+        "COM1.exe",
+        "com9.exe",
+        "COM0.exe",
+        "lpt0.exe",
+        "lpt1.exe",
+        "LPT9.exe",
+        "con.setup.exe",
+        "Con.exe",
+        "prn.exe",
+        "aux.exe",
+    ];
+    for name in refused {
+        assert!(!is_setup_name(name), "{name}");
+    }
+    let accepted = [
+        "console.exe",
+        "garim-0.1.0-windows-x64-setup.exe",
+        "com10.exe",
+        "nuls.exe",
+        "auxiliary.setup.exe",
+    ];
+    for name in accepted {
+        assert!(is_setup_name(name), "{name}");
+    }
+    assert!(is_zip_name("nul.zip"));
+}
+
+#[test]
+fn no_target_reads_no_table() {
+    assert_eq!(files_of(THREE_TABLES).of(None), Ok(Payload::None));
+    assert_eq!(
+        files_of(&body("platforms = 1\n")).of(None),
+        Ok(Payload::None)
+    );
 }
 
 proptest! {

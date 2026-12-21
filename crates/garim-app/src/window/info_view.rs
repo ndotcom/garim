@@ -57,8 +57,10 @@ use egui::{
 
 use crate::i18n::Strings;
 use crate::platform::{Address, System};
+use crate::start::Token;
 use crate::theme::fonts;
 use crate::theme::tokens::{self, TextToken, radius, size, space};
+use crate::updater::setup::SetupLine;
 use crate::updater::{InstallNotHere, InstallRetry, InstallShown, Version};
 use crate::window::group::{bring_into_view, focus_ring, pressed};
 use crate::window::icons::{self, Icon};
@@ -109,6 +111,15 @@ pub(crate) const ABOUT_IDS: &[&str] = &[
     INSTALL_LINE_IDS[15],
     INSTALL_LINE_IDS[16],
     INSTALL_LEAVING_ID,
+    "about-setup-waiting",
+    "about-setup-stayed",
+    "about-setup-reader",
+    "about-setup-refused",
+    "about-setup-not-installed",
+    OUTCOME_IDS[0],
+    OUTCOME_IDS[1],
+    OUTCOME_IDS[2],
+    OUTCOME_IDS[3],
     LAST_IDS[0],
     LAST_IDS[1],
     LAST_IDS[2],
@@ -120,6 +131,25 @@ pub(crate) const ABOUT_IDS: &[&str] = &[
 
 /// The button 지금 설치.
 const INSTALL_NOW_ID: &str = "about-install-now";
+
+/// The installer's outcome lines, by [`Token`]: installed (it takes the
+/// running version), in use, failed, unknown.
+const OUTCOME_IDS: [&str; 4] = [
+    "about-update-outcome-installed",
+    "about-update-outcome-in-use",
+    "about-update-outcome-failed",
+    "about-update-outcome-unknown",
+];
+
+/// The message of the installer's outcome line for `token`.
+fn outcome_id(token: Token) -> &'static str {
+    match token {
+        Token::Installed => OUTCOME_IDS[0],
+        Token::InUse => OUTCOME_IDS[1],
+        Token::Failed => OUTCOME_IDS[2],
+        Token::Unknown => OUTCOME_IDS[3],
+    }
+}
 
 /// The sentence that leaving 버전 stops the installation.
 const INSTALL_LEAVING_ID: &str = "about-install-leaving";
@@ -260,6 +290,13 @@ pub(crate) struct ResultShown {
     /// install is sealed before its hand-over): the sentence that says so
     /// stands between the line and the button.
     pub(crate) leaving_note: bool,
+    /// The Windows install's sentence, shown in place of the install
+    /// state's own line; `None` elsewhere.
+    pub(crate) setup_line: Option<SetupLine>,
+    /// What the installer said became of the update, drawn above the rows
+    /// while the window still says it (the window's rule: once, until the
+    /// screen is left or a button pressed).
+    pub(crate) outcome: Option<Token>,
 }
 
 /// What 버전 says about who asks for a check (ADR-0029): information, no
@@ -616,6 +653,12 @@ fn update_rows(
     system: System,
     shown: &ResultShown,
 ) -> Option<AboutAction> {
+    if let Some(token) = shown.outcome {
+        padded(ui, ROW, |ui| {
+            let line = strings.update_outcome(outcome_id(token), VERSION);
+            text(ui, &line, &tokens::T4_REGULAR, true);
+        });
+    }
     // Read before anything is drawn: the focus of the last pass.
     let install_id = Id::unique(INSTALL_BUTTON);
     let install_focused = ui.ctx().memory(|memory| memory.has_focus(install_id));
@@ -745,7 +788,8 @@ fn install_row(
 
 /// Whether 지금 설치 is drawn for `shown`, and if so whether it is enabled:
 /// enabled while a version is offered or ready, or its download failed in
-/// passing, and no check runs; drawn disabled while it installs, not drawn
+/// passing, or a Windows start ended without installing (a retry is a
+/// press), and no check runs; drawn disabled while it installs, not drawn
 /// otherwise.
 pub(super) fn install_enabled(shown: &ResultShown) -> Option<bool> {
     match shown.install {
@@ -753,6 +797,9 @@ pub(super) fn install_enabled(shown: &ResultShown) -> Option<bool> {
         | InstallShown::Ready(_)
         | InstallShown::ReadyHeld(_)
         | InstallShown::FetchFailed(InstallRetry::Again, _) => {
+            Some(shown.look != UpdateLook::Checking)
+        }
+        InstallShown::Failed(InstallRetry::Again, _) if shown.setup_line.is_some() => {
             Some(shown.look != UpdateLook::Checking)
         }
         InstallShown::Installing(_) => Some(false),
@@ -772,8 +819,17 @@ fn busy(install: InstallShown) -> bool {
 /// Whether the releases page's row stands under the line: with no install
 /// state, for a newer version found; under a state, wherever the user
 /// might fetch the version by hand (not while it is fetched, ready or
-/// installed).
+/// installed), and where Windows' Setup refused or ended without installing:
+/// the page holds the installer to run by hand (a Setup of the wrong
+/// architecture, for one, ends with a code that says only "not
+/// installed").
 pub(super) fn releases_shown(shown: &ResultShown) -> bool {
+    if matches!(
+        shown.setup_line,
+        Some(SetupLine::Refused | SetupLine::NotInstalled)
+    ) {
+        return true;
+    }
     match shown.install {
         InstallShown::Nothing => matches!(shown.look, UpdateLook::Newer { .. }),
         InstallShown::NotHere(..)
@@ -909,7 +965,7 @@ fn status(strings: &Strings, shown: &ResultShown) -> Option<Status> {
 /// The line of the install's state, named and announced as [`status`]
 /// says.
 fn install_status(strings: &Strings, shown: &ResultShown) -> Option<Status> {
-    let (id, version) = install_line_id(shown.install, shown.note)?;
+    let (id, version) = status_line_id(shown)?;
     let key = (
         shown.install,
         shown.install_changes,
@@ -989,6 +1045,25 @@ pub(super) fn install_line_id(
             ("about-install-fetch-failed-by-hand", version)
         }
     })
+}
+
+/// The message of `shown`'s install line: the Windows sentence where one
+/// is given, else [`install_line_id`]'s; and the version it names.
+pub(super) fn status_line_id(shown: &ResultShown) -> Option<(&'static str, Version)> {
+    let (id, version) = install_line_id(shown.install, shown.note)?;
+    Some((shown.setup_line.map_or(id, setup_line_id), version))
+}
+
+/// The message of a Windows install's sentence.
+fn setup_line_id(line: SetupLine) -> &'static str {
+    match line {
+        SetupLine::NotThisCopy => "about-install-not-this-copy",
+        SetupLine::ReaderHolds => "about-setup-reader",
+        SetupLine::Waiting => "about-setup-waiting",
+        SetupLine::Stayed => "about-setup-stayed",
+        SetupLine::Refused => "about-setup-refused",
+        SetupLine::NotInstalled => "about-setup-not-installed",
+    }
 }
 
 /// The message that says why this copy cannot install a newer version.
@@ -1256,6 +1331,226 @@ mod tests {
             install_changes: 0,
             install_live: false,
             leaving_note: false,
+            setup_line: None,
+            outcome: None,
+        }
+    }
+
+    /// What 버전 draws for one pass of the Windows install: the line's
+    /// message, whether 지금 설치 is drawn and enabled, and whether the
+    /// releases page's row stands; under a found newer version, no check
+    /// running, the pressed note (Windows checks only on a press).
+    fn windows_row(
+        shown: crate::updater::setup::Shown,
+    ) -> (InstallShown, &'static str, Option<bool>, bool) {
+        let row = ResultShown {
+            look: UpdateLook::Newer {
+                version: Version::parse("0.2.0").expect("a version"),
+                released: "2026-12-31".to_owned(),
+            },
+            setup_line: shown.line,
+            ..with_install(shown.install, UpdateNote::Pressed)
+        };
+        let id = status_line_id(&row).map_or("", |(id, _)| id);
+        (row.install, id, install_enabled(&row), releases_shown(&row))
+    }
+
+    /// Each line of the Windows install's list, first match first, with
+    /// what 버전 draws for it.
+    #[test]
+    fn each_windows_state_shows_its_own_sentence() {
+        use crate::platform::SweepState;
+        use crate::updater::setup::{Exit, Facts, Phase, shown};
+        use crate::updater::{Fetched, Found, InstallNotHere, RunFacts, UpdateFile};
+        use garim_vcam::ReaderCount;
+        let v = |text: &str| Version::parse(text).expect("a version");
+        let (v1, v2) = (v("0.2.0"), v("0.3.0"));
+        let found_v1 = Found::scripted(v1, true);
+        let found_v2 = Found::scripted(v2, true);
+        let no_file = Found::scripted(v1, false);
+        let file = UpdateFile {
+            version: v1,
+            name: "Garim-0.2.0-windows-x64-setup.exe".to_owned(),
+            size: 7,
+            sha256: "0".repeat(64),
+            target: crate::updater::Target::WindowsX64,
+        };
+        let run = |fetched, found_refused| RunFacts {
+            extension: crate::updater::Extension::Unknown,
+            sweep: SweepState::NotClean,
+            fetched,
+            stopped: false,
+            found_refused,
+        };
+        let quiet = run(Fetched::None, false);
+        let ready = run(Fetched::Ready(&v1), false);
+        let running = run(Fetched::Running(&v1), false);
+        let passing = run(Fetched::FailedPassing(&v1), false);
+        let refused = run(Fetched::None, true);
+        let (idle, waiting) = (Phase::Idle, Phase::Waiting { file: file.clone() });
+        let (stayed, closing) = (
+            Phase::Stayed { file: file.clone() },
+            Phase::Closing { file: file.clone() },
+        );
+        let facts = |found, run, phase, last, readers| Facts {
+            found,
+            in_place: true,
+            release: true,
+            run,
+            phase,
+            last,
+            readers_now: readers,
+        };
+        let none = ReaderCount::Known(0);
+        let one = ReaderCount::Known(1);
+        use crate::updater::InstallRetry::{Again, ByHand};
+        use InstallShown as I;
+        type Drawn = (InstallShown, &'static str, Option<bool>, bool);
+        let rows: Vec<(&str, Facts<'_>, Drawn)> = vec![
+            (
+                "not in place",
+                Facts {
+                    in_place: false,
+                    ..facts(Some(&found_v1), &quiet, &idle, None, none)
+                },
+                (
+                    I::NotHere(InstallNotHere::NotThisCopy, v1),
+                    "about-install-not-this-copy",
+                    None,
+                    true,
+                ),
+            ),
+            (
+                "a debug build, named by its ready file",
+                Facts {
+                    release: false,
+                    ..facts(Some(&found_v2), &ready, &idle, None, none)
+                },
+                (
+                    I::NotHere(InstallNotHere::NotThisCopy, v1),
+                    "about-install-not-this-copy",
+                    None,
+                    true,
+                ),
+            ),
+            (
+                "not in place and nothing found",
+                Facts {
+                    in_place: false,
+                    ..facts(None, &quiet, &idle, None, none)
+                },
+                (I::Nothing, "", None, true),
+            ),
+            (
+                "waiting, with a ready download",
+                facts(Some(&found_v1), &ready, &waiting, None, none),
+                (I::Installing(v1), "about-setup-waiting", Some(false), false),
+            ),
+            (
+                "stayed",
+                facts(Some(&found_v1), &ready, &stayed, None, one),
+                (I::Installing(v1), "about-setup-stayed", Some(false), false),
+            ),
+            (
+                "closing",
+                facts(Some(&found_v2), &quiet, &closing, None, none),
+                (I::Installing(v1), "about-setup-waiting", Some(false), false),
+            ),
+            (
+                "downloading",
+                facts(Some(&found_v1), &running, &idle, None, one),
+                (I::Downloading(v1), "about-install-downloading", None, false),
+            ),
+            (
+                "refused, with the releases row",
+                facts(Some(&found_v1), &ready, &idle, Some(Exit::Refused), one),
+                (
+                    I::Failed(Again, v1),
+                    "about-setup-refused",
+                    Some(true),
+                    true,
+                ),
+            ),
+            (
+                "a known reader after a start that installed nothing",
+                facts(
+                    Some(&found_v1),
+                    &ready,
+                    &idle,
+                    Some(Exit::NotInstalled),
+                    one,
+                ),
+                (I::ReadyHeld(v1), "about-setup-reader", Some(true), false),
+            ),
+            (
+                "not installed",
+                facts(
+                    Some(&found_v1),
+                    &ready,
+                    &idle,
+                    Some(Exit::NotInstalled),
+                    none,
+                ),
+                (
+                    I::Failed(Again, v1),
+                    "about-setup-not-installed",
+                    Some(true),
+                    true,
+                ),
+            ),
+            (
+                "ready, an unknown count",
+                facts(Some(&found_v1), &ready, &idle, None, ReaderCount::Unknown),
+                (I::Ready(v1), "about-install-ready", Some(true), false),
+            ),
+            (
+                "a ready file of an older version is named and installed by its own record",
+                facts(Some(&found_v2), &ready, &idle, None, none),
+                (I::Ready(v1), "about-install-ready", Some(true), false),
+            ),
+            (
+                "nothing found",
+                facts(None, &quiet, &idle, None, none),
+                (I::Nothing, "", None, true),
+            ),
+            (
+                "no file for the target",
+                facts(Some(&no_file), &quiet, &idle, None, none),
+                (I::Nothing, "", None, true),
+            ),
+            (
+                "a fetch that failed in passing",
+                facts(Some(&found_v1), &passing, &idle, None, none),
+                (
+                    I::FetchFailed(Again, v1),
+                    "about-install-fetch-failed-press",
+                    Some(true),
+                    true,
+                ),
+            ),
+            (
+                "the found file refused in this run",
+                facts(Some(&found_v1), &refused, &idle, None, none),
+                (
+                    I::FetchFailed(ByHand, v1),
+                    "about-install-fetch-failed-by-hand",
+                    None,
+                    true,
+                ),
+            ),
+            (
+                "a changed v1 with v2 found",
+                facts(Some(&found_v2), &quiet, &idle, None, none),
+                (I::Offered(v2), "about-install-offered", Some(true), true),
+            ),
+            (
+                "offered",
+                facts(Some(&found_v1), &quiet, &idle, None, one),
+                (I::Offered(v1), "about-install-offered", Some(true), true),
+            ),
+        ];
+        for (name, facts, expected) in rows {
+            assert_eq!(windows_row(shown(&facts)), expected, "{name}");
         }
     }
 
@@ -1499,6 +1794,8 @@ mod tests {
             install_changes: 0,
             install_live: false,
             leaving_note: false,
+            setup_line: None,
+            outcome: None,
         };
         let clip = std::cell::Cell::new(egui::Rect::NOTHING);
         let mut draw = |ui: &mut Ui| {
@@ -1544,6 +1841,8 @@ mod tests {
             install_changes: 0,
             install_live: false,
             leaving_note: false,
+            setup_line: None,
+            outcome: None,
         };
         let plain = status(&strings, &shown).expect("the checking line");
         shown.install = InstallShown::Offered(version);
@@ -1576,6 +1875,8 @@ mod tests {
             install_changes: 1,
             install_live: false,
             leaving_note: false,
+            setup_line: None,
+            outcome: None,
         };
         let clip = std::cell::Cell::new(egui::Rect::NOTHING);
         let end = std::cell::Cell::new(0.0);

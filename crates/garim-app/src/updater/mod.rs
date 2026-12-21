@@ -41,6 +41,9 @@ pub(crate) use conditions::{Asked as InstallAsked, Blocked, Snapshot, standing};
 /// it; the window reads the conditions through these names only.
 pub(crate) use conditions::{Extension, Fetched, RunFacts, extension_decides};
 pub(crate) use conditions::{Host, Place, shown as state_shown};
+/// The Windows Setup thread's work on the downloaded file: the window
+/// reaches it through this name only.
+pub(crate) use download::setup_job;
 /// The pressed download of the found version's file (ADR-0029); the window
 /// reaches the download through these names only.
 pub(crate) use download::{DownloadError, Stop, UpdateFile, download_update, update_file};
@@ -49,9 +52,10 @@ pub(crate) use install::Prepared;
 pub(crate) use install::{AfterEnd, OverFacts, ended_shown, install_over};
 pub(crate) use install::{Ended, Inputs, Install, Job, NotBegun, Outcome, Zip};
 pub(crate) use install::{Parts as InstallParts, remove_update_zip, run_job};
-/// The signed file name's rule, for the sweep of the update directory
+pub use manifest::Target;
+/// A target's signed file-name rule, for the sweep of the update directory
 /// (`platform`), which takes it as a parameter.
-pub(crate) use manifest::is_file_name as is_update_file_name;
+pub(crate) use manifest::name_rule as update_file_rule;
 use manifest::{ReadError, Verdict};
 pub use self_check::{SelfCheck, SelfOff, SelfVerdict, Team};
 pub use version::Version;
@@ -64,6 +68,7 @@ mod manifest;
 mod redirect;
 pub(crate) mod schedule;
 mod self_check;
+pub(crate) mod setup;
 mod version;
 
 #[cfg(test)]
@@ -349,7 +354,7 @@ pub enum InstallRetry {
 }
 
 /// What the last verified check found: a version above the running one and
-/// what the manifest's macOS table offers, kept on every system. In memory
+/// what the manifest's table for this build's target offers. In memory
 /// only, never written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Found {
@@ -357,8 +362,11 @@ pub(crate) struct Found {
     pub(crate) version: Version,
     /// Its release date, as written.
     pub(crate) released: String,
-    /// The macOS table as read, or why it was not.
+    /// The target's table as read, or why it was not; `Payload::None` for
+    /// a build with no target.
     pub(crate) file: Result<manifest::Payload, manifest::PayloadError>,
+    /// The target whose table `file` is.
+    pub(crate) target: Option<Target>,
 }
 
 impl Found {
@@ -391,6 +399,7 @@ impl Found {
             version,
             released: "2026-12-31".to_owned(),
             file: Ok(payload),
+            target: Some(Target::MacosArm64),
         }
     }
 
@@ -442,6 +451,8 @@ struct Shared {
     self_check: SelfCheck,
     /// Whether this system offers the automatic check; fixed for the run.
     offered: bool,
+    /// Which table of a newer manifest this build keeps; fixed for the run.
+    target: Option<Target>,
 }
 
 impl Shared {
@@ -454,7 +465,7 @@ impl Shared {
                 Ok(Verdict::Newer {
                     version,
                     released,
-                    file,
+                    files,
                 }) => {
                     let state = UpdateState::Newer {
                         version,
@@ -463,7 +474,8 @@ impl Shared {
                     run.found = Some(Found {
                         version,
                         released,
-                        file,
+                        file: files.of(self.target),
+                        target: self.target,
                     });
                     state
                 }
@@ -502,15 +514,18 @@ pub struct UpdateHandle {
 impl UpdateHandle {
     /// The product's handle: its compiled-in keys, this build's version and
     /// the real client; `offered` says whether this system offers the
-    /// automatic check (`platform::auto_update`). Decodes the keys and
+    /// automatic check (`platform::auto_update`), and `target` which table
+    /// of a newer manifest this build keeps (`platform::manifest_target`;
+    /// `None` keeps none). Decodes the keys and
     /// nothing else: no client, provider or verifier is built until a check
     /// runs. A key that does not decode makes the handle
     /// [`UpdateState::Unavailable`]. In the crate's own test build its
     /// client and its thread start panic, so no unit test can reach the
     /// network through it.
-    pub fn new(offered: bool) -> UpdateHandle {
+    pub fn new(offered: bool, target: Option<Target>) -> UpdateHandle {
         UpdateHandle::build(
             offered,
+            target,
             product_keys(),
             env!("CARGO_PKG_VERSION"),
             product_make_get(),
@@ -522,16 +537,18 @@ impl UpdateHandle {
     #[cfg(test)]
     pub(crate) fn with(
         offered: bool,
+        target: Option<Target>,
         keys: Vec<PublicKey>,
         running: &str,
         make_get: MakeGet,
         spawn: Spawn,
     ) -> UpdateHandle {
-        UpdateHandle::build(offered, keys, running, make_get, spawn)
+        UpdateHandle::build(offered, target, keys, running, make_get, spawn)
     }
 
     fn build(
         offered: bool,
+        target: Option<Target>,
         keys: Vec<PublicKey>,
         running: &str,
         make_get: MakeGet,
@@ -555,6 +572,7 @@ impl UpdateHandle {
             spawn,
             self_check: SelfCheck::default(),
             offered,
+            target,
         };
         UpdateHandle {
             shared: Arc::new(shared),
