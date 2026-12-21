@@ -6465,8 +6465,10 @@ const ATTACH_NEEDS: [&str; 4] = ["publish", "sign", "windows-setup", "release-fi
 /// What could let `publish` or `attach` run after a job they need failed,
 /// timed out or was cancelled, or without one of them: a job-level `if:`
 /// not exactly [`PUBLISH_IF`] (a status function such as `always()` or
-/// `!cancelled()` would run them anyway), continued on a deeper line, or
-/// `needs` not exactly [`PUBLISH_NEEDS`] and [`ATTACH_NEEDS`].
+/// `!cancelled()` would run them anyway), continued on a deeper line;
+/// `needs` not exactly [`PUBLISH_NEEDS`] and [`ATTACH_NEEDS`]; or a job
+/// `publish` needs with a job-level `if:` or `continue-on-error:` (a
+/// [`skips`] key), which would hide that build's failure from `publish`.
 fn status_function_problems(workflow: &str) -> Vec<String> {
     let lines = workflow_lines(workflow);
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
@@ -6494,6 +6496,24 @@ fn status_function_problems(workflow: &str) -> Vec<String> {
         let want: std::collections::BTreeSet<&str> = want.iter().copied().collect();
         if needs.as_ref() != Some(&want) {
             problems.push(format!("the job `{key}` needs {needs:?}, not {want:?}"));
+        }
+    }
+    // None of the jobs `publish` needs has a job-level `if:` or
+    // `continue-on-error:` today; either would let a build that did not
+    // pass leave `publish` to run.
+    for key in PUBLISH_NEEDS {
+        let Some((at, job)) = job_by_key(&lines, key) else {
+            problems.push(format!("no job has the key `{key}`"));
+            continue;
+        };
+        let found: Vec<&str> = keys_at(job, at + 2)
+            .into_iter()
+            .filter(|k| skips(k))
+            .collect();
+        if !found.is_empty() {
+            problems.push(format!(
+                "the job `{key}`, which `publish` needs, has {found:?}"
+            ));
         }
     }
     problems
@@ -6543,6 +6563,35 @@ fn publish_and_attach_carry_no_status_function() -> Result<(), Box<dyn std::erro
                 "    needs: [macos-dmg, windows-setup]\n",
             ),
             "the job `publish` needs Some({\"macos-dmg\", \"windows-setup\"})",
+        ),
+        // A needed job that hides its failure would let the draft be made
+        // without that build.
+        (
+            replace_in_job(
+                &good,
+                "macos-dmg",
+                "    timeout-minutes: 15\n",
+                "    timeout-minutes: 15\n    continue-on-error: true\n",
+            ),
+            "the job `macos-dmg`, which `publish` needs, has [\"continue-on-error: true\"]",
+        ),
+        (
+            replace_in_job(
+                &good,
+                "release-files",
+                "    timeout-minutes: 10\n",
+                "    timeout-minutes: 10\n    if: false\n",
+            ),
+            "the job `release-files`, which `publish` needs, has [\"if: false\"]",
+        ),
+        (
+            replace_in_job(
+                &good,
+                "windows-setup",
+                "    timeout-minutes: 60\n",
+                "    timeout-minutes: 60\n    continue-on-error: true\n",
+            ),
+            "the job `windows-setup`, which `publish` needs, has [\"continue-on-error: true\"]",
         ),
     ];
     assert_cases(
@@ -8074,17 +8123,19 @@ const SETUP_HASH_OTHER: [&str; 3] = ["id: setup_hash", "env:", "ARCH: ${{ matrix
 
 /// The hash step's script (pwsh): exactly one Setup of the row in
 /// `release\`; its SHA-256 in lower case; `release-built.sha256`, which the
-/// installer tests wrote right after building the release variant, exactly
-/// 64 lower-case hex bytes equal to it (so the bytes did not change between
-/// the build and the upload); the `.sha256` beside the Setup as
-/// `<hex>  <name>` + LF without a BOM; the line `setup-sha256 <name> <hex>`;
-/// and the step's output.
-const SETUP_HASH_SCRIPT: [&str; 11] = [
+/// installer tests wrote right after building the release variant, present
+/// (a missing file stops the step with its own `::error::` line, not a .NET
+/// exception) and exactly 64 lower-case hex bytes equal to it (so the bytes
+/// did not change between the build and the upload); the `.sha256` beside
+/// the Setup as `<hex>  <name>` + LF without a BOM; the line
+/// `setup-sha256 <name> <hex>`; and the step's output.
+const SETUP_HASH_SCRIPT: [&str; 12] = [
     r#"$dir = Join-Path $env:RUNNER_TEMP 'garim-installer'"#,
     r#"$setups = @(Get-ChildItem -LiteralPath (Join-Path $dir 'release') -File | Where-Object { $_.Name -clike "garim-*-windows-$env:ARCH-setup.exe" })"#,
     r#"if ($setups.Count -ne 1) { Write-Output "::error::$($setups.Count) Setups of $env:ARCH in $dir/release, not one"; exit 1 }"#,
     r#"$setup = $setups[0]"#,
     r#"$hex = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()"#,
+    r#"if (-not (Test-Path -LiteralPath (Join-Path $dir 'release-built.sha256') -PathType Leaf)) { Write-Output '::error::release-built.sha256 is missing: the installer tests did not write it'; exit 1 }"#,
     r#"$built = [IO.File]::ReadAllBytes((Join-Path $dir 'release-built.sha256'))"#,
     r#"$text = [Text.Encoding]::ASCII.GetString($built)"#,
     r#"if ($built.Length -ne 64 -or $text -cnotmatch '^[0-9a-f]{64}$' -or $text -cne $hex) { Write-Output "::error::release-built.sha256 is not the 64 lower-case hex digits $hex of $($setup.Name): the Setup changed after the installer tests built it, or the tests did not record it"; exit 1 }"#,

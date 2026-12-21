@@ -214,8 +214,10 @@ push to `main` ("Before a tag", the read of CI's ARM64 job).
   uploaded. The tests write `release-built.sha256` right after they build
   the release variant; the step "the release Setup's SHA-256 (the
   sign-update input)" requires exactly one Setup, hashes it, requires
-  that hash to equal the file's (so the bytes did not change between the
-  build and the upload; it proves nothing about the build itself), writes
+  that hash to equal the 64 hex digits the installer tests wrote into
+  `release-built.sha256` right after they built the release Setup (so the
+  bytes did not change between the build and the upload; it proves
+  nothing about the build itself; a missing file stops the step), writes
   `<name>.sha256` beside it as `<hex>  <name>` and prints
   `setup-sha256 <name> <hex>`. The hash is the job's one output
   `setup_sha256`, which only that step writes. The artifact
@@ -266,8 +268,13 @@ push to `main` ("Before a tag", the read of CI's ARM64 job).
     downloaded Setup is not the one `windows-setup` hashed: nothing is
     uploaded, and the version is spent); uploads the six in one
     `gh release upload`, without `--clobber`; reads the release back with
-    the token; and, without it, requires the draft `complete`. No step
-    that holds the token runs `check-draft.sh`.
+    the token; and, without it, requires the draft `complete`. That
+    read-back checks the draft's names and that each is uploaded, not the
+    uploaded bytes' digests; those are compared in `sign-update.yml`
+    before anything is signed. No step that holds the token runs a script
+    from the checkout; an earlier step of the same job could still write
+    `GITHUB_ENV` or `GITHUB_PATH`, and the scripts are this repository's
+    own.
   - `attach`'s new steps run for the first time at the first tag that
     carries them (a manual run skips `attach`): a fault there spends that
     version, which is what a rehearsal number is for.

@@ -256,6 +256,7 @@ jobs:
           if ($setups.Count -ne 1) { Write-Output "::error::$($setups.Count) Setups of $env:ARCH in $dir/release, not one"; exit 1 }
           $setup = $setups[0]
           $hex = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if (-not (Test-Path -LiteralPath (Join-Path $dir 'release-built.sha256') -PathType Leaf)) { Write-Output '::error::release-built.sha256 is missing: the installer tests did not write it'; exit 1 }
           $built = [IO.File]::ReadAllBytes((Join-Path $dir 'release-built.sha256'))
           $text = [Text.Encoding]::ASCII.GetString($built)
           if ($built.Length -ne 64 -or $text -cnotmatch '^[0-9a-f]{64}$' -or $text -cne $hex) { Write-Output "::error::release-built.sha256 is not the 64 lower-case hex digits $hex of $($setup.Name): the Setup changed after the installer tests built it, or the tests did not record it"; exit 1 }
@@ -643,8 +644,10 @@ jobs:
 
   # Attaches the four signed macOS files and the Setup with its .sha256 to
   # the tag's draft, on a tag's push only. It holds no credential but this
-  # run's token, and no step that holds the token runs check-draft.sh: one
-  # step fetches with the token, the next checks without it. The artifacts
+  # run's token. One step fetches with the token, the next checks without
+  # it: no step that holds the token runs a script from the checkout (an
+  # earlier step of the same job could still write GITHUB_ENV or
+  # GITHUB_PATH, and the scripts are this repository's own). The artifacts
   # are downloaded by name only, into one directory; the files are checked
   # (exactly the release's, each .sha256 right, the Setup the one
   # `windows-setup` hashed) while the draft is still empty; all are

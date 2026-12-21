@@ -48,7 +48,9 @@ signing. What the installer does:
 - **One setup program per architecture** (x64; ARM64), each with the x86
   filter and its native one. The wrong machine is refused. [0.1.0
   releases the x64 Setup only; the ARM64 Setup is built and tested by
-  CI's installer job on every push to main and not released. Entered by
+  CI's installer job on pushes to main (a newer push cancels a running
+  one; `docs/release.md` says how a cancelled run is read) and not
+  released. Entered by
   the coordinator on 2026-12-21; wording to be reviewed by the
   maintainer.]
 - **Per machine, elevated, one fixed directory**, `Program Files\Garim`,
