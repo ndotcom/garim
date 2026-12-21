@@ -2300,7 +2300,7 @@ mod tests {
         assert_eq!(listed, HELP_IDS.iter().copied().collect());
     }
 
-    const HELP_TEXT: [(&str, &str, &str); 28] = [
+    const HELP_TEXT: [(&str, &str, &str); 29] = [
         ("help-title", "도움말", "Help"),
         (
             "help-choose-title",
@@ -2379,8 +2379,8 @@ mod tests {
         ),
         (
             "help-mask-blur-2",
-            "마스크를 아예 쓸 수 없으면 얼굴은 계속 흐리게 가려져요(이미 가려진 얼굴 옆에 새로 나타난 얼굴은 잠깐 먼저 보일 수 있어요). 다른 방식을 골랐다가 '마스크'를 다시 고르면 다시 시도해요. 가림 창을 닫아 둔 동안에는 영상 위의 안내가 보이지 않아요.",
-            "If masks can't be used at all, faces stay blurred (a face that appears beside one already covered may show for a moment first). Choose another style and then \"Mask\" again, and Garim tries again. While Garim's window is closed, nothing on screen tells you this.",
+            "마스크를 아예 쓸 수 없으면 얼굴은 계속 흐리게 가려져요. 다른 방식을 골랐다가 '마스크'를 다시 고르면 다시 시도해요. 가림 창을 닫아 둔 동안에는 영상 위의 안내가 보이지 않아요.",
+            "If masks can't be used at all, faces stay blurred. Choose another style and then \"Mask\" again, and Garim tries again. While Garim's window is closed, nothing on screen tells you this.",
         ),
         (
             "help-bare-title",
@@ -2401,6 +2401,11 @@ mod tests {
             "help-bare-off",
             "가리는 방식에서 '비활성'을 골랐다면, 얼굴을 가리지 않고 영상이 그대로 나가요.",
             "If \"Off\" is chosen as the cover style, the picture goes out with no face covered.",
+        ),
+        (
+            "help-bare-later",
+            "이미 가려진 얼굴이 있을 때 새로 나타난 얼굴(들어온 사람, 빠르게 움직인 내 얼굴)은 가림이 꾸준히 찾을 때까지 잠깐 가려지지 않을 수 있어요. 가림이 가끔씩만 찾는 얼굴은 계속 가려지지 않을 수 있어요. 그동안에도 가림은 얼굴을 가리고 있다고 표시해요.",
+            "When a face is already covered, a face that newly appears (someone who comes into the picture, or your own face after a quick move) may not be covered for a moment, until Garim has found it steadily. A face Garim finds only now and then may stay uncovered. Meanwhile Garim goes on saying that faces are covered.",
         ),
         (
             "help-show-title",
