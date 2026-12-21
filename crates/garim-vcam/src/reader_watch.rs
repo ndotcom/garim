@@ -222,14 +222,9 @@ mod tests {
     fn system_reader_watch_is_none_here() {
         assert!(system_reader_watch().is_none());
     }
-}
 
-#[cfg(all(test, not(target_os = "macos")))]
-mod bound_tests {
-    use super::*;
-
-    /// Off macOS the crate publishes no staleness bound, so no caller can
-    /// rest on one.
+    /// Where there is no watch the crate publishes no staleness bound, so
+    /// no caller can rest on one.
     #[test]
     fn no_bound_is_published_here() {
         assert_eq!(reader_count_stale_after(), None);
