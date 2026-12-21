@@ -1,16 +1,21 @@
 # Release skeleton: tag v* -> check that the tag is the workspace's version
-# -> build the Linux archives, the Windows setup programs and the unsigned
-# macOS image with the bundle to sign -> hand the bundle over -> make a
-# draft GitHub Release with generated notes and no file -> sign, notarise
-# and staple the macOS image and the update file (a zip of the app) in the
-# job `sign` -> attach the two and their checksum files to the draft in
-# the job `attach` (ADR-0003, ADR-0029; platform/macos/README.md
-# "Release"). The update manifest is then signed and attached by the
-# hand-started workflow sign-update.yml (ADR-0029, section 4). The Linux
-# archives and the Windows setup programs are built on every run as
-# checks and uploaded as workflow artifacts; they are not attached to the
-# draft. A manual run builds, hands the bundle over and uploads artifacts;
-# it never signs and never publishes.
+# -> build the Linux archives, the Windows x64 Setup with its SHA-256 and the
+# unsigned macOS image with the bundle to sign -> hand the bundle over and
+# check the Setup's files -> make a draft GitHub Release with generated notes
+# and no file -> sign, notarise and staple the macOS image and the update
+# file (a zip of the app) in the job `sign` -> attach the four macOS files
+# and the Setup with its checksum file to the draft in the job `attach`
+# (ADR-0003, ADR-0027, ADR-0029; platform/macos/README.md "Release";
+# docs/release.md). The targets released are scripts/release-targets'; a
+# test in garim-core's repo_conventions.rs ties them to `windows-setup`'s
+# rows. The update manifest is then signed and attached by the hand-started
+# workflow sign-update.yml (ADR-0029, section 4). The Linux archives are
+# built on every run as checks and uploaded as workflow artifacts; they are
+# not attached. The ARM64 Setup is not released and not built here: ci.yml's
+# installer job builds and tests it, and docs/release.md says how its result
+# is read before a tag. A manual run builds, hands the bundle over, checks
+# the Setup's files and uploads artifacts; it never signs and never
+# publishes.
 # Everything marked TODO is intentionally unfinished.
 #
 # Why not cargo-dist: it targets CLI tarballs/installers and does not produce
@@ -55,6 +60,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Runs on every run, so the script is exercised on this runner's awk
       # before a tag depends on it.
       - name: the workspace's version
@@ -85,6 +92,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # rustup itself, not an action by a moving ref (as uv and ruff do):
       # the toolchain is rust-toolchain.toml's, installed first.
       - run: rustup toolchain install
@@ -127,7 +136,7 @@ jobs:
           name: archive-${{ matrix.target }}
           path: "*.tar.gz"
 
-  # The Windows setup programs (ADR-0027), built and tested here: the tests
+  # The Windows Setup (ADR-0027), built and tested here: the tests
   # install, upgrade and remove the very file that is then uploaded, as Git
   # for Windows' git-artifacts workflow runs the installer it built before
   # it is published. The steps are ci.yml's `installer` job's, written out,
@@ -145,6 +154,13 @@ jobs:
   # The file is not Authenticode-signed, and a signing step never goes into
   # this job: the tests add a test root with its private key to this
   # runner's certificate store. A signing job would download the artifact.
+  # One row per Windows target in scripts/release-targets (x64 only for
+  # 0.1.0). Its one output is the SHA-256 of the Setup the installer tests
+  # built, which only this job's own step writes; `release-files` and
+  # `attach` compare the downloaded Setup with it, and it is the input
+  # `setup_x64_sha256` of sign-update.yml. When a second architecture is
+  # released, each row gets an output key of its own: two legs writing one
+  # key leave whichever finished last.
   # The timeout: CI's job took 13 to 19 minutes with a warm cache (runs
   # 48085367665, 48092851111) and a cold release build of the host under 3
   # minutes (manual run 48003747551), so about 25 minutes cold.
@@ -156,11 +172,12 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, arch: x64,   rid: win-x64,   triple: x86_64-pc-windows-msvc }
-          - { os: windows-11-arm, arch: arm64, rid: win-arm64, triple: aarch64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     permissions:
       contents: read
+    outputs:
+      setup_sha256: ${{ steps.setup_hash.outputs.sha256 }}
     defaults:
       run:
         shell: pwsh
@@ -172,8 +189,8 @@ jobs:
       - name: toolchain check
         id: toolchain
         run: scripts/check_toolchain.ps1
-      # The arm64 program ships the Arm64X filter, built from the ARM64 and
-      # ARM64EC objects.
+      # An arm64 program ships the Arm64X filter, built from the ARM64 and
+      # ARM64EC objects; in the x64 row this step does nothing.
       - name: the toolchain builds every filter this row ships
         run: |
           if ('${{ matrix.arch }}' -eq 'arm64' -and ('${{ steps.toolchain.outputs.arm64 }}' -ne 'true' -or '${{ steps.toolchain.outputs.arm64x }}' -ne 'true')) {
@@ -224,10 +241,33 @@ jobs:
       - name: installer tests
         timeout-minutes: 30
         run: scripts/tests/installer.tests.ps1 -Arch ${{ matrix.arch }} -SourceUrl "${{ github.server_url }}/${{ github.repository }}"
+      # The installer tests write release-built.sha256 (64 lower-case hex
+      # bytes, no line end) right after they build the release variant; the
+      # Setup uploaded must still have that hash. Its .sha256 goes beside it
+      # in the form release.sh writes the macOS ones, and its hash is the
+      # job's output and the line `setup-sha256 <name> <hex>`.
+      - name: the release Setup's SHA-256 (the sign-update input)
+        id: setup_hash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'garim-installer'
+          $setups = @(Get-ChildItem -LiteralPath (Join-Path $dir 'release') -File | Where-Object { $_.Name -clike "garim-*-windows-$env:ARCH-setup.exe" })
+          if ($setups.Count -ne 1) { Write-Output "::error::$($setups.Count) Setups of $env:ARCH in $dir/release, not one"; exit 1 }
+          $setup = $setups[0]
+          $hex = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $built = [IO.File]::ReadAllBytes((Join-Path $dir 'release-built.sha256'))
+          $text = [Text.Encoding]::ASCII.GetString($built)
+          if ($built.Length -ne 64 -or $text -cnotmatch '^[0-9a-f]{64}$' -or $text -cne $hex) { Write-Output "::error::release-built.sha256 is not the 64 lower-case hex digits $hex of $($setup.Name): the Setup changed after the installer tests built it, or the tests did not record it"; exit 1 }
+          [IO.File]::WriteAllText("$($setup.FullName).sha256", "$hex  $($setup.Name)`n", (New-Object Text.UTF8Encoding $false))
+          Write-Output "setup-sha256 $($setup.Name) $hex"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "sha256=$hex"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archive-windows-${{ matrix.arch }}
-          path: ${{ runner.temp }}/garim-installer/release/garim-*-windows-*-setup.exe
+          path: |
+            ${{ runner.temp }}/garim-installer/release/garim-*-windows-*-setup.exe
+            ${{ runner.temp }}/garim-installer/release/garim-*-windows-*-setup.exe.sha256
           if-no-files-found: error
 
   # The UNSIGNED macOS disk image, the bundle that the job `sign` signs,
@@ -251,6 +291,8 @@ jobs:
       bundle_sha256: ${{ steps.bundle.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # A tag that is not this workspace's version fails here instead of
       # building an image the release procedure would refuse later.
       - name: the tag is the workspace's version
@@ -548,13 +590,43 @@ jobs:
             security delete-keychain "$RUNNER_TEMP/developer-id.keychain-db" >/dev/null 2>&1 || { echo "::error::the temporary keychain could not be deleted"; exit 1; }
           fi
 
-  # The draft waits for the macOS image's build (the platform being
-  # released); a red Linux or Windows check does not hold it back. It is
-  # made holding no file: the signed image, the update file and their
-  # checksum files are attached by the job `attach`, garim-update.txt by
+  # The Setup's files as `attach` will take them, checked on every run (a
+  # manual run too, so the check is proved before a tag): the artifact holds
+  # exactly the Setup and its .sha256, the .sha256 is right, and the Setup is
+  # the one `windows-setup` hashed. No token, no upload.
+  release-files:
+    name: the release's Windows files
+    needs: windows-setup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the Windows Setup
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: archive-windows-x64
+          path: upload
+      - name: Check the Windows files
+        env:
+          SETUP_SHA256: ${{ needs.windows-setup.outputs.setup_sha256 }}
+        run: |
+          set -euo pipefail
+          version=$(platform/macos/scripts/workspace-version.sh Cargo.toml)
+          scripts/check-draft.sh files upload "$version" scripts/release-targets --windows --built "windows-x64=$SETUP_SHA256"
+
+  # The draft waits for the builds of every released target and the check
+  # of the Setup's files: with the implicit success(), a failed, timed-out or
+  # cancelled one of them skips this job, so a refusal leaves no draft. A
+  # red Linux check does not hold it back. It is made holding no file: the
+  # release's files are attached by the job `attach`, garim-update.txt by
   # sign-update.yml.
   publish:
-    needs: macos-dmg
+    needs: [macos-dmg, windows-setup, release-files]
     # Only a tag's push may create a release; a manual run builds and
     # uploads artifacts and never publishes (a manual run started on a tag
     # ref does not publish either).
@@ -569,26 +641,40 @@ jobs:
           draft: true
           generate_release_notes: true
 
-  # Attaches the signed image, the update file and their checksum files to
+  # Attaches the four signed macOS files and the Setup with its .sha256 to
   # the tag's draft, on a tag's push only. It holds no credential but this
-  # run's token; it finds the draft as sign-update.yml does, attaches only
-  # to a draft, never with `--clobber` (a second attach fails where it is
-  # seen; docs/release.md says how to clear a partial one), and reads the
-  # release back.
+  # run's token, and no step that holds the token runs check-draft.sh: one
+  # step fetches with the token, the next checks without it. The artifacts
+  # are downloaded by name only, into one directory; the files are checked
+  # (exactly the release's, each .sha256 right, the Setup the one
+  # `windows-setup` hashed) while the draft is still empty; all are
+  # attached in one call, never with `--clobber` (a second attach fails
+  # where it is seen; docs/release.md says how to clear a partial draft);
+  # and the draft read back must hold every file. A re-run of this job alone
+  # keeps `windows-setup`'s output of the earlier attempt.
   attach:
-    name: attach the signed files
-    needs: [publish, sign]
+    name: attach the release files
+    needs: [publish, sign, windows-setup, release-files]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - name: Download the signed image
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the signed macOS files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: garim-macos-arm64-signed
-          path: signed
+          path: upload
+      - name: Download the Windows Setup
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: archive-windows-x64
+          path: upload
       - name: Find the draft
         env:
           GH_TOKEN: ${{ github.token }}
@@ -605,18 +691,23 @@ jobs:
             echo "::error::the release of $GITHUB_REF_NAME is not a draft"
             exit 1
           fi
+          printf '%s\n' "$tagged" > "$RUNNER_TEMP/tagged.json"
           echo "the draft of $GITHUB_REF_NAME is the one release with the tag"
+      - name: Check the files
+        env:
+          SETUP_SHA256: ${{ needs.windows-setup.outputs.setup_sha256 }}
+        run: |
+          set -euo pipefail
+          version=$(platform/macos/scripts/workspace-version.sh Cargo.toml)
+          [[ $(scripts/check-draft.sh draft "$version" scripts/release-targets "$RUNNER_TEMP/tagged.json") == empty ]] || { echo "::error::the draft of $GITHUB_REF_NAME is not empty; nothing is attached"; exit 1; }
+          scripts/check-draft.sh files upload "$version" scripts/release-targets --built "windows-x64=$SETUP_SHA256"
       - name: Attach the files
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          files=(signed/*)
-          if [[ ${#files[@]} != 4 ]]; then
-            echo "::error::${#files[@]} signed files were downloaded, not four"
-            exit 1
-          fi
+          files=(upload/*)
           gh release upload --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "${files[@]}"
       - name: Read the release back
         env:
@@ -624,10 +715,10 @@ jobs:
         run: |
           set -euo pipefail
           releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100")
-          tagged=$(jq -c --arg tag "$GITHUB_REF_NAME" '[.[] | select(.tag_name == $tag)]' <<< "$releases")
-          names=$(printf '%s\n' signed/* | sed 's|^signed/||' | jq -R . | jq -sc sort)
-          if [[ $(jq --argjson names "$names" 'length == 1 and .[0].draft == true and ([.[0].assets[] | select(.state == "uploaded") | .name] | sort) == $names' <<< "$tagged") != true ]]; then
-            echo "::error::after the upload the draft of $GITHUB_REF_NAME does not hold exactly the four signed files, uploaded; look at the tag's releases before anything is published"
-            exit 1
-          fi
-          echo "the four signed files are attached to the draft of $GITHUB_REF_NAME"
+          jq -c --arg tag "$GITHUB_REF_NAME" '[.[] | select(.tag_name == $tag)]' <<< "$releases" > "$RUNNER_TEMP/tagged.json"
+      - name: Check the release read back
+        run: |
+          set -euo pipefail
+          version=$(platform/macos/scripts/workspace-version.sh Cargo.toml)
+          [[ $(scripts/check-draft.sh draft "$version" scripts/release-targets "$RUNNER_TEMP/tagged.json") == complete ]] || { echo "::error::after the upload the draft of $GITHUB_REF_NAME does not hold every file of the release, uploaded; look at the tag's releases before anything is published (docs/release.md: a partial draft)"; exit 1; }
+          echo "every file of the release is attached to the draft of $GITHUB_REF_NAME"

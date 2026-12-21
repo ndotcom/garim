@@ -46,7 +46,11 @@ after its red teams. Still open, to be amended here when decided:
 signing. What the installer does:
 
 - **One setup program per architecture** (x64; ARM64), each with the x86
-  filter and its native one. The wrong machine is refused.
+  filter and its native one. The wrong machine is refused. [0.1.0
+  releases the x64 Setup only; the ARM64 Setup is built and tested by
+  CI's installer job on every push to main and not released. Entered by
+  the coordinator on 2026-12-21; wording to be reviewed by the
+  maintainer.]
 - **Per machine, elevated, one fixed directory**, `Program Files\Garim`,
   resolved from the registry's 64-bit view and compared before anything is
   written; a `/DIR=` or a `/LOADINF=` directory that differs is refused,
@@ -241,6 +245,8 @@ signing. What the installer does:
 - **Unsigned for the first release unless the guest rows change that**
   (maintainer: see what Smart App Control blocks, then decide). ADR-0003
   and ADR-0019's Authenticode sentence are amended when that is decided.
+  [Decided 2026-12-21: unsigned. Entered by the coordinator; wording to
+  be reviewed by the maintainer.]
 - A failed first install is rolled back and the script removes the
   filter's keys of both views. The uninstaller removes both views' keys
   itself and leaves the user's settings; a downgrade is refused. Windows

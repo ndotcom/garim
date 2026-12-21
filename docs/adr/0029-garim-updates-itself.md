@@ -2148,6 +2148,12 @@ roll-back's reach; the host not holding its filters while capturing;
 the host's worst exit time with a camera and a reader; how late Windows
 releases a dead process's instance lock.
 
+[0.1.0's manifest has no `windows-arm64` table.] [For Windows the signed
+hash is `windows-setup`'s `setup_sha256`, compared by `release-files` and
+`attach`, given to `sign-update.yml` as `setup_x64_sha256`;
+`docs/release.md`.] (These two brackets entered by the coordinator on
+2026-12-21; wording to be reviewed by the maintainer.)
+
 (Entered by the coordinator; wording to be reviewed by the maintainer.)
 
 ## Pros and Cons of the Options

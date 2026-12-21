@@ -74,7 +74,10 @@ Places, resolved from `std::env::current_exe()` (canonicalised):
   and refuses a file whose hash differs from the one compiled in from
   `models/MANIFEST.toml` (`Fatal`, neutral output, reported). The
   library is covered by the platform's signature (the macOS bundle seal,
-  Authenticode with the installer) and is not hashed by the host.
+  Authenticode with the installer) and is not hashed by the host. [Not
+  for the first Windows release: unsigned, maintainer 2026-12-21;
+  ADR-0027. Entered by the coordinator on 2026-12-21; wording to be
+  reviewed by the maintainer.]
   Precedent is thin: obs-backgroundremoval and Cap check hashes at build
   or download time only and rely on the package at run time; Garim adds
   the model check because the file is small and the hash already exists.
