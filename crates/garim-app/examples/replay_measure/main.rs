@@ -500,7 +500,7 @@ counts include calls that had not returned at the stop.
 Header lines start with #. One line per sent frame, tab-separated:
   <send> <seen ms> <kind> <policy> <fallback> <tag> <age ms>
   <planned> <corners> <stand> <regions> <plans> <cause> <cover_blurred>
-  <mask_light> <trailing|->
+  <cover_unmasked> <mask_light> <trailing|->
 <kind> is live, stood, again, kept, whole, neutral, lost or ?;
 <cause> is why a neutral frame with no fallback was sent, as the
 pipeline's status named that very frame (the header's legend), - where
@@ -508,6 +508,17 @@ the reader's status copy did not name it, and on every other row;
 <cover_blurred> is blurred when the cover drew a mask region of the frame
 as its blur, no when it did not, - where the reader's status copy was not
 exactly that row's, on a lost row and on a frame sent again;
+<cover_unmasked> is unmasked when the cover left a face of the frame
+without its mask or blur (the health-mask style after the hold's first
+mask; also a standing picture kept with such a face), no when it did
+not, - on a lost row, when the frame was sent again, or when the row's
+status copy is not exact. In --lockstep the unknown count must be 0;
+otherwise the count is incomplete and the run is not used. In
+--lockstep, seconds are the sum, over the unmasked rows, of the gap
+from the row's <tag> frame to the next frame in the times file (rows x
+frame period only for a clip of constant rate); row 0 is the start-up
+row and belongs to no frame. In a paced run a frame sent again prints
+- though the face may still show, so the count is a lower bound there;
 <mask_light> is the scene light's value the cover drew the frame's masks
 with, four decimals (0 where the plan drew no mask by a pose), - for a
 send no cover call made, ? where the call cannot be told;
@@ -1583,6 +1594,23 @@ fn mask_blurred_for(n: u64, status: &Status) -> Option<bool> {
     (status.sent == n + 1).then_some(status.published_mask_blurred)
 }
 
+/// What a row reads from its status copy, each by name so that two of the
+/// three flags cannot change places unseen; every one is `None` when the
+/// copy was not the row's own.
+struct StatusWords {
+    cause: Option<NeutralCause>,
+    mask_blurred: Option<bool>,
+    unmasked: Option<bool>,
+    matte_available: Option<bool>,
+}
+
+/// Row `n`'s unmasked flag (`Status::published_unmasked`), under
+/// `mask_blurred_for`'s rule: the driver writes it with the blurred flag,
+/// so the copy with `sent == n + 1` holds the row's own. `None` otherwise.
+fn unmasked_for(n: u64, status: &Status) -> Option<bool> {
+    (status.sent == n + 1).then_some(status.published_unmasked)
+}
+
 impl Reader {
     fn run(self) -> Readings {
         let mut readings = Readings {
@@ -1619,10 +1647,16 @@ impl Reader {
             // The matte fact is written as the blurred flag is, so the same
             // rule says when the copy is the row's own.
             let matte_available = mask_blurred_for(n, &status).map(|_| status.matte_available);
+            let words = StatusWords {
+                cause,
+                mask_blurred: mask_blurred_for(n, &status),
+                unmasked: unmasked_for(n, &status),
+                matte_available,
+            };
             let record = self.take(
                 n,
                 seen_at,
-                (cause, mask_blurred_for(n, &status), matte_available),
+                words,
                 &mut readings.copies,
                 &mut readings.export,
             );
@@ -1647,7 +1681,12 @@ impl Reader {
         &self,
         n: u64,
         seen_at: Duration,
-        (cause, mask_blurred, matte_available): (Option<NeutralCause>, Option<bool>, Option<bool>),
+        StatusWords {
+            cause,
+            mask_blurred,
+            unmasked,
+            matte_available,
+        }: StatusWords,
         copies: &mut Copies,
         export: &mut ExportSeen,
     ) -> Record {
@@ -1660,6 +1699,7 @@ impl Reader {
             tags: tag::copy_tags(&sent.bytes, WIDTH as usize, HEIGHT as usize),
             cause,
             mask_blurred,
+            unmasked,
             matte_available,
         });
         if let Some(exporter) = &self.export {
@@ -3053,6 +3093,24 @@ mod tests {
         assert_eq!(mask_blurred_for(4, &flagged(4, true)), None);
     }
 
+    /// Row 4's unmasked word comes from `published_unmasked`, never from
+    /// its neighbour `published_mask_blurred`, under the same exactness
+    /// rule (`sent == n + 1`).
+    #[test]
+    fn unmasked_for_reads_published_unmasked_not_mask_blurred() {
+        let opposite = |sent, unmasked: bool| Status {
+            published_mask_blurred: !unmasked,
+            published_unmasked: unmasked,
+            ..status(sent)
+        };
+        assert_eq!(unmasked_for(4, &opposite(5, true)), Some(true));
+        assert_eq!(unmasked_for(4, &opposite(5, false)), Some(false));
+        for sent in [4, 6] {
+            assert_eq!(unmasked_for(4, &opposite(sent, true)), None);
+            assert_eq!(unmasked_for(4, &opposite(sent, false)), None);
+        }
+    }
+
     #[test]
     fn the_usage_text_names_the_segmenter_kind() {
         let usage = USAGE.replace("\r\n", "\n").replace('\n', " ");
@@ -3101,10 +3159,19 @@ mod tests {
     fn the_usage_text_names_the_cover_blurred_column() {
         let usage = USAGE.replace("\r\n", "\n").replace('\n', " ");
         for words in [
-            "<plans> <cause> <cover_blurred>   <mask_light> <trailing|->",
+            "<plans> <cause> <cover_blurred>   <cover_unmasked> <mask_light> <trailing|->",
             "<cover_blurred> is blurred when the cover drew a mask region of the frame as its blur, no when \
              it did not, - where the reader's status copy was not exactly that row's, on a lost row and on a \
              frame sent again;",
+            "<cover_unmasked> is unmasked when the cover left a face of the frame without its mask or blur \
+             (the health-mask style after the hold's first mask; also a standing picture kept with such a \
+             face), no when it did not, - on a lost row, when the frame was sent again, or when the row's \
+             status copy is not exact. In --lockstep the unknown count must be 0; otherwise the count is \
+             incomplete and the run is not used. In --lockstep, seconds are the sum, over the unmasked rows, \
+             of the gap from the row's <tag> frame to the next frame in the times file (rows x frame period \
+             only for a clip of constant rate); row 0 is the start-up row and belongs to no frame. In a paced \
+             run a frame sent again prints - though the face may still show, so the count is a lower bound \
+             there;",
             "<mask_light> is the scene light's value the cover drew the frame's masks with, four decimals \
              (0 where the plan drew no mask by a pose), - for a send no cover call made, ? where the call \
              cannot be told;",
@@ -4706,6 +4773,7 @@ mod tests {
             tags: Some(sent_tags(0, 0)),
             cause: None,
             mask_blurred: None,
+            unmasked: None,
             matte_available: None,
         };
         let mut composes = Composes::with_capacity(4);
@@ -4773,7 +4841,7 @@ mod tests {
         let body: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
         assert_eq!(
             body,
-            ["0\t50.0\tlive\tcovered\t-\t0\t50.0\t0\t4\t0\t0\tnone\t-\t-\t0.0000\t-"]
+            ["0\t50.0\tlive\tcovered\t-\t0\t50.0\t0\t4\t0\t0\tnone\t-\t-\t-\t0.0000\t-"]
         );
         assert!(!text.contains("# frame columns:"));
         let totals: Vec<&str> = text
@@ -4910,6 +4978,7 @@ mod tests {
             tags: Some(sent_tags(0, 0)),
             cause,
             mask_blurred: None,
+            unmasked: None,
             matte_available: None,
         })
     }
@@ -5968,15 +6037,17 @@ mod tests {
 # a neutral row the policy planned prints neutral-policy, and a plan that compose refused prints its own word: both have a fallback and no cause
 # cause column: a word is exact (the status copy the reader took for that row named that very sent frame); - on a neutral row with no fallback means the copy no longer held, or after 1000 copies more did not yet hold, that row's cause: unknown, never guessed; on every other row - is the only value; the totals' neutral causes come from the final status, not from the reader; the totals' capture-timeout rows named can be fewer than the capture-timeout count when rows went unnamed; with --frames each of them also gets a t line (t, a tab, seen_ms) after the f lines
 # cover_blurred column: blurred when the cover drew a mask region of that frame as its blur (no pose, no shape, or the mask refused), no when it did not, both from the status copy the reader took for that row when it was exactly that row's (it had counted that frame and none after it); - otherwise, on a lost row and on a frame sent again: unknown, never guessed
+# cover_unmasked column: unmasked when the cover left a face of that frame without its mask or blur (the health-mask style after the hold's first mask; also a standing picture kept with such a face), no when it did not, both from the status copy the reader took for that row when it was exactly that row's (it had counted that frame and none after it); - otherwise, on a lost row and on a frame sent again: unknown, never guessed; in --lockstep the unknown count must be 0; otherwise the count is incomplete and the run is not used
 # mask_light column: the scene light's value the cover call drew that frame's masks with, as the plan gave it to the cover (0 before the light's first contribution, for a plan with no mask pose and for a late plan), four decimals; - for a send no cover call made, ? where the call cannot be told
-# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause cover_blurred mask_light trailing
-0	50.0	live	covered	-	0	50.0	0	4	0	0	none	-	-	0.0000	-
+# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause cover_blurred cover_unmasked mask_light trailing
+0	50.0	live	covered	-	0	50.0	0	4	0	0	none	-	-	-	0.0000	-
 # sends 1: again 0, live 1, stood 0, kept 0, neutral 0, whole 0, lost 0, ? 0
 # feed: delivered 2, skipped 0, unreadable 0, late max 0.0 ms, late mean 0.0 ms, late over a frame period 0
 # status: sent 1, neutral_sent 0, not_sent 0, dropped_pairs 0, late 0, composed_frames 0, resent 0, sent_late 0, late_sends 0
 # capture timeouts: 0 (0 after the last delivery; the first of them may have ended just before it)
 # neutral causes: start-up 0, new-feed 0, after-send-error 0, too-old-output-limit 0, too-old-hold-bound 0, hold-ended 0, no-pair-in-time 0, capture-timeout 0, capture-error 0, cover-unavailable 0; rows named 0 of 0 bare neutral rows read; cause waits 0; capture-timeout rows named 0
 # cover blurred a mask: 0 rows; unknown 1 rows
+# cover left a face unmasked: 0 rows; unknown 1 rows
 # ring: overwritten 0; reader copies: sum 0.0 ms, max 0.0 ms
 # gate: asked 1, ready 0, ready_to_start 0, nose test refused 0, verdicts unrecorded 0
 # crops: detection 0, tracked 0, unrecorded 0, unpaired 0
@@ -6449,6 +6520,7 @@ mod tests {
             tags: None,
             cause: None,
             mask_blurred: None,
+            unmasked: None,
             matte_available,
         })
     }
