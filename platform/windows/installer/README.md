@@ -508,6 +508,48 @@ window (from Windows' Installed apps); a silent uninstall (`/SILENT` or
 `/VERYSILENT`, as Windows' quiet uninstall runs it) shows nothing, logs
 and exits with 1.
 
+## What Setup deletes
+
+Every delete in Setup, its uninstaller and the tests, and what its path is
+built from:
+
+| Where | What it deletes | The path is built from | Can a caller choose it? |
+| --- | --- | --- | --- |
+| `DeleteCameraKeys`, called by `RemoveCameraKeys` (the uninstaller, after its removal) and `RemoveOwnCameraKeys` (Setup's end, after a first install that reached the copy and did not finish) | Garim Camera's class key and category entry with their subkeys (`RegDeleteKeyIncludingSubkeys`), in each registry view | The script's own class id and two constant prefixes | No: the id is a literal, and the procedure refuses one that is not a class id (below) |
+| The filters' `DllUnregisterServer` (Inno Setup runs `regsvr32 /u` on uninstall and on rollback) | `CLSID\<id>` with its subkeys (`RegDeleteTreeW`, `src/registration.cpp`) | `GARIM_CAMERA_CLSID_TEXT` in the generated `src/garim_transport.h` | No; `src/identity.h` asserts its length at compile time |
+| `RemoveRunDir` | The runtime button's run directory (`DelTree`) | `{commonpf64}`, `\Garim Setup ` and 16 random hexadecimal digits, set only once `CreateDirectoryW` has made it; nothing when it is empty | No |
+| `RemoveRunDirAfterInstaller`, `RemoveRunDirAtEnd` | One file, and the empty directory at the next restart (`DelayDeleteFile`, `RestartReplace`) | The run directory and a constant file name | No |
+| `[UninstallDelete]` | `{app}\*.tmp` and `{app}\filters\*.tmp`, files only | `{app}`, which Setup fixes (the `dir` refusal) and writes into the uninstall log at install time; the uninstaller's code and data come from `unins000.dat` in the directory only administrators can change | No |
+| Inno Setup's own uninstall | The uninstall entry (`..._is1`), the Start-menu entry, the installed files | The literal `AppGuid`, `[Icons]`, `[Files]` | No |
+| The tests | `Remove-Key` (`scripts/tests/installer.tests.ps1`), `tests/registration_test.cpp`'s `test-<pid>` key, `delete_class_tree` in `garim-vcam`'s Windows tests | The tests' own names | `Remove-Key` refuses a path that `Test-DeletableKeyPath` does not allow (empty, an empty segment, or one that ends in `CLSID` or `Instance`), and `delete_class_tree` a name that is not a class id (`deletable_name`); the C++ test's name is a constant |
+
+The other inputs of the build (`AppVersion`, `Arch`, `StageDir`,
+`MessagesFile`, `RuntimeMinMajor` and `RuntimeMinMinor`) reach no path on
+the user's machine. `scripts/register.ps1` and `scripts/check_install.ps1`
+delete nothing.
+
+Garim Camera's class id is a literal in `garim.iss` (`#define Clsid`), a
+copy of `GARIM_CAMERA_CLSID_TEXT` in `src/garim_transport.h` (ADR-0021).
+The text test `the_class_id_is_a_literal_equal_to_the_header_s`
+(`scripts/tests/installer_scripts.tests.ps1`) holds the two equal: case,
+braces and digits. It is not an input of the build: a build given `Clsid`
+in any form (`/DClsid=` with or without a text, `/DClsid` alone) stops at
+the script's `#error`, because the keys above are named by it and a text
+from outside could name their parent; an empty one names the class root.
+`DeleteCameraKeys`, the one place that deletes a registry key, deletes
+nothing unless the id is a class id in its registry form (`IsClassId`: 38
+characters, braces around 8-4-4-4-12 hexadecimal digits of either case)
+and logs `garim: the class id is not one; no registry key is removed`
+instead. A test build reads two values for this under
+`HKLM\SOFTWARE\GarimTest`, a release build neither:
+`ClassIdCase0`, `ClassIdCase1`, ... make Setup log
+`garim-test-classid: <n> yes` or `no` for each and end without installing
+or removing anything; `ClassIdIs` stands in for the class id wherever the
+keys are read or removed, so a test build and its uninstaller remove the
+one class key and category entry an administrator names there. The tests
+set `ClassIdIs` only to `{1234}`, which is no class id, and a text test
+holds that.
+
 ## Known limits
 
 - Nothing of Garim has been run on Windows 10; the x64 setup program

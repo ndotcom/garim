@@ -45,7 +45,8 @@
 # Without -Only it builds every variant with package.ps1, each into its own
 # directory under -OutDir, and runs the tests. Before each test the machine
 # is forced to the state where no Garim is installed; this removes C:\Program
-# Files\Garim, Garim Camera's registration in both registry views,
+# Files\Garim, Garim Camera's registration in both registry views (and the
+# keys the tests plant for the stand-in class id {1234}),
 # HKLM\SOFTWARE\Garim, Garim's uninstall entry, its Start-menu entry and the
 # tests' HKLM\SOFTWARE\GarimTest, so run it only on a test machine. The
 # in-use tests start the test holders the filter build makes
@@ -117,9 +118,51 @@ function Open-View([string]$View) {
     return [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $registryView)
 }
 
+# Whether $Path may be deleted with its subkeys: not empty, no trailing
+# backslash, no empty segment, and its last segment is neither CLSID
+# nor Instance (compared ignoring case, as the registry does): the two
+# keys whose subkeys are every class and every video input device.
+function Test-DeletableKeyPath([string]$Path) {
+    # An empty path and a trailing backslash are empty segments too.
+    $segments = $Path.Split('\')
+    if ($segments -contains '') { return $false }
+    return $segments[-1] -notin 'CLSID', 'Instance'
+}
+
 function Remove-Key([string]$View, [string]$Path) {
+    if (-not (Test-DeletableKeyPath $Path)) { throw "Remove-Key refuses $Path" }
     $base = Open-View $View
     try { $base.DeleteSubKeyTree($Path, $false) } finally { $base.Dispose() }
+}
+
+# Throws unless Test-DeletableKeyPath answers each case as expected. It
+# calls the predicate only and deletes nothing.
+function Assert-DeletableKeyPathRule {
+    $category = 'SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}'
+    $refused = @('', 'SOFTWARE\Classes\CLSID', 'SOFTWARE\Classes\CLSID\', 'software\classes\clsid', "$category\Instance",
+        "$category\INSTANCE", "$category\Instance\", 'SOFTWARE\\Garim')
+    $allowed = @('SOFTWARE\Garim', 'SOFTWARE\GarimTest', 'SOFTWARE\GarimTest\Runtimes', 'SOFTWARE\Classes\CLSID\{1234}',
+        "$category\Instance\{1234}")
+    foreach ($path in $refused) {
+        if (Test-DeletableKeyPath $path) { throw "Test-DeletableKeyPath allows '$path'" }
+    }
+    foreach ($path in $allowed) {
+        if (-not (Test-DeletableKeyPath $path)) { throw "Test-DeletableKeyPath refuses '$path'" }
+    }
+}
+
+function Add-Key([string]$View, [string]$Path) {
+    $base = Open-View $View
+    try { $base.CreateSubKey($Path).Dispose() } finally { $base.Dispose() }
+}
+
+function Test-Key([string]$View, [string]$Path) {
+    $base = Open-View $View
+    try {
+        $key = $base.OpenSubKey($Path)
+        if ($key) { $key.Dispose(); return $true }
+        return $false
+    } finally { $base.Dispose() }
 }
 
 # Sets one value; $Kind is DWord or String.
@@ -435,6 +478,10 @@ function Get-HolderRecords($Run) {
 
 $Clsid = Get-TransportClsid (Read-TextLines (Join-Path $WindowsDir 'src\garim_transport.h'))
 $CategoryEntry = "SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\$Clsid"
+# The keys of the stand-in class id {1234} (Set-StandInClassId), which the
+# tests plant and a test build must leave: {1234} is no class id.
+$StandInClassKey = 'SOFTWARE\Classes\CLSID\{1234}'
+$StandInCategoryEntry = 'SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\{1234}'
 $AppGuid = & { . $CheckInstall; $AppGuid }
 $UninstallKey = "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{$AppGuid}_is1"
 $StartMenuEntry = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Garim.lnk'
@@ -495,6 +542,8 @@ function Reset-Machine {
     foreach ($view in '32', '64') {
         Remove-Key $view "SOFTWARE\Classes\CLSID\$Clsid"
         Remove-Key $view $CategoryEntry
+        Remove-Key $view $StandInClassKey
+        Remove-Key $view $StandInCategoryEntry
         Remove-Key $view 'SOFTWARE\Garim'
         Remove-Key $view $UninstallKey
         Remove-Key $view 'SOFTWARE\GarimTest'
@@ -560,6 +609,19 @@ function Test-CategoryEntry([string]$View) {
         if ($key) { $key.Dispose(); return $true }
         return $false
     } finally { $base.Dispose() }
+}
+
+# Every path of $Planted is still there in both views, and Garim Camera's own
+# keys are in neither.
+function Assert-StandInKeysKept([string[]]$Planted) {
+    foreach ($view in '32', '64') {
+        foreach ($path in $Planted) {
+            if (-not (Test-Key $view $path)) { throw "the $view-bit view lost $path" }
+        }
+        if ((Test-Key $view "SOFTWARE\Classes\CLSID\$Clsid") -or (Test-CategoryEntry $view)) {
+            throw "the $view-bit view still has Garim Camera's keys"
+        }
+    }
 }
 
 # The entries of an SDDL text's DACL part, each with its parentheses, found
@@ -822,8 +884,8 @@ function Write-Summary {
 
 # --- Compile ---
 
-# Compiles garim.iss with $Defines into $Out; returns ISCC's exit code and
-# prints its last lines.
+# Compiles garim.iss with $Defines into $Out; returns (ExitCode, Output):
+# ISCC's exit code and every line it wrote. Prints the last lines.
 function Invoke-Compile([string[]]$Defines, [string]$Out, [string]$Name) {
     $iscc = Find-Iscc
     # ISCC writes its errors to standard error, which must not stop the script.
@@ -832,7 +894,7 @@ function Invoke-Compile([string[]]$Defines, [string]$Out, [string]$Name) {
     $exit = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     $output | Select-Object -Last 4 | ForEach-Object { Say "  iscc: $_" }
-    return $exit
+    return [pscustomobject]@{ ExitCode = $exit; Output = $output }
 }
 
 # A stage ISCC can compile garim.iss against without a build: under $Root
@@ -857,11 +919,11 @@ function New-StandInStage([string]$Root) {
 function Invoke-CompileTests {
     $root = Join-Path $OutDir 'compile'
     $standIn = New-StandInStage $root
-    $release = Get-IsccDefines '0.0.0' $Arch $standIn.Stage $Clsid 14 44 $standIn.Messages $false
+    $release = Get-IsccDefines '0.0.0' $Arch $standIn.Stage 14 44 $standIn.Messages $false
     $out = Join-Path $root 'out'
 
     Invoke-Test 'the_installer_script_compiles' -NoReset {
-        $exit = Invoke-Compile $release $out 'compiled'
+        $exit = (Invoke-Compile $release $out 'compiled').ExitCode
         if ($exit -ne 0) { throw "ISCC exit $exit" }
     }
     $spoiled = [ordered]@{
@@ -876,8 +938,27 @@ function Invoke-CompileTests {
     foreach ($name in $spoiled.Keys) {
         $defines = $spoiled[$name]
         Invoke-Test $name -NoReset {
-            $exit = Invoke-Compile $defines $out 'spoiled'
+            $exit = (Invoke-Compile $defines $out 'spoiled').ExitCode
             if ($exit -ne 2) { throw "expected ISCC exit 2 (a compile error), got $exit" }
+        }
+    }
+    # garim.iss holds Garim Camera's class id and deletes registry keys named
+    # by it: a build given one, in any form, is refused by the script's own
+    # #error.
+    $given = [ordered]@{
+        'a_build_given_an_empty_class_id_is_refused'    = '/DClsid='
+        'a_build_given_a_valueless_class_id_is_refused' = '/DClsid'
+        'a_build_given_a_short_class_id_is_refused'     = '/DClsid={1234}'
+        'a_build_given_the_real_class_id_is_refused'    = "/DClsid=$Clsid"
+    }
+    foreach ($name in $given.Keys) {
+        $defines = @($release + $given[$name])
+        Invoke-Test $name -NoReset {
+            $compile = Invoke-Compile $defines $out 'given-class-id'
+            if ($compile.ExitCode -ne 2) { throw "expected ISCC exit 2 (a compile error), got $($compile.ExitCode)" }
+            if (@($compile.Output | Where-Object { $_.Contains('Clsid is not a parameter') }).Count -eq 0) {
+                throw "ISCC's output has no line with 'Clsid is not a parameter'"
+            }
         }
     }
 }
@@ -974,9 +1055,9 @@ function Test-RuntimePackage([string]$Package, [string]$WorkDir, $RuntimeMin) {
         # A value left by an interrupted run would be read as a hook.
         Remove-Key '64' 'SOFTWARE\GarimTest'
         $standIn = New-StandInStage $WorkDir
-        $defines = Get-IsccDefines '0.0.0-test' $Arch $standIn.Stage $Clsid $RuntimeMin.Major $RuntimeMin.Minor $standIn.Messages $true
+        $defines = Get-IsccDefines '0.0.0-test' $Arch $standIn.Stage $RuntimeMin.Major $RuntimeMin.Minor $standIn.Messages $true
         $out = Join-Path $WorkDir 'out'
-        $exit = Invoke-Compile $defines $out 'runtime-rule-setup'
+        $exit = (Invoke-Compile $defines $out 'runtime-rule-setup').ExitCode
         if ($exit -ne 0) { throw "ISCC exit $exit compiling the test Setup" }
         $setup = Join-Path $out 'runtime-rule-setup.exe'
         Say "test Setup $setup, runtime minimum $($RuntimeMin.Major).$($RuntimeMin.Minor)"
@@ -1068,6 +1149,12 @@ function New-Variant([string]$Name, [string]$ForArch, [string]$Version, [switch]
 }
 
 function Set-RuntimePrefix([string]$Prefix) { Set-Value '64' 'SOFTWARE\GarimTest' 'RuntimeKeyPrefix' $Prefix 'String' }
+
+# Makes a test build read and remove Garim Camera's keys under the text
+# {1234} instead of the class id (installer\garim.iss, CameraClassId). It is
+# never set to anything else: {1234} is no class id, so the build must
+# remove nothing by it.
+function Set-StandInClassId { Set-Value '64' 'SOFTWARE\GarimTest' 'ClassIdIs' '{1234}' 'String' }
 
 $TestRuntimePrefix = 'SOFTWARE\GarimTest\Runtimes'
 function Set-TestRuntime([string]$View, [string]$Name, $Major, $Minor, [string]$Kind = 'DWord') {
@@ -1652,6 +1739,78 @@ function Invoke-FullRun {
         Remove-Item -LiteralPath (Join-Path $InstallDir "filters\$(Get-NativeFilterName $Arch)")
         Invoke-Uninstall | Out-Null
         Assert-State Absent
+    }
+
+    # Before a Setup whose native registration writes nothing: that
+    # variant's native DLL unregisters nothing, so in the 64-bit view only
+    # the script's removal can take the planted keys away. In the 32-bit
+    # view the x86 filter's own rollback would, and would hide a script
+    # that removes nothing.
+    Invoke-Test 'a_failed_first_install_removes_keys_it_left' {
+        $planted = @("SOFTWARE\Classes\CLSID\$Clsid\Garbage", $CategoryEntry)
+        foreach ($path in $planted) { Add-Key '64' $path }
+        Assert-FailedDuringInstall (Invoke-Setup $silent.Setup)
+        Assert-State Absent
+        foreach ($path in $planted) {
+            if (Test-Key '64' $path) { throw "the 64-bit view still has $path" }
+        }
+    }
+
+    Invoke-Test 'the_class_id_rule_refuses_everything_but_a_class_id' {
+        # Each case's text and what IsClassId must answer.
+        $cases = @(
+            @('', 'no'),
+            @($Clsid.Substring(1, 36), 'no'),
+            @('{1234}', 'no'),
+            @(('{G' + $Clsid.Substring(2)), 'no'),
+            @("$Clsid\", 'no'),
+            @("$Clsid$Clsid", 'no'),
+            @(('{' + $Clsid.Substring(1, 36) + '0}'), 'no'),
+            # A hyphen moved one place, and the last digit a backslash: both
+            # 38 characters.
+            @(($Clsid.Substring(0, 9) + $Clsid[10] + '-' + $Clsid.Substring(11)), 'no'),
+            @(($Clsid.Substring(0, 36) + '\}'), 'no'),
+            @($Clsid, 'yes'),
+            @($Clsid.ToLowerInvariant(), 'yes'))
+        for ($i = 0; $i -lt $cases.Count; $i++) {
+            Set-Value '64' 'SOFTWARE\GarimTest' "ClassIdCase$i" $cases[$i][0] 'String'
+        }
+        $run = Invoke-Setup $test.Setup
+        Assert-ExitCode 1 $run
+        $expected = @(for ($i = 0; $i -lt $cases.Count; $i++) { "garim-test-classid: $i $($cases[$i][1])" })
+        $messages = Get-LogMessages $run.Log
+        $found = @($messages | Where-Object { $_.StartsWith('garim-test-classid: ') })
+        if (($found -join '|') -cne ($expected -join '|')) { throw "the rule answered '$($found -join ' | ')'" }
+        Assert-State Absent
+    }
+
+    # In both: the real filters register the real id and Inno Setup takes
+    # that away itself (rollback, or regsvr32 /u on uninstall); the keys
+    # under {1234} are the script's to remove, and it must refuse.
+    Invoke-Test 'a_class_id_that_is_not_one_is_not_removed_after_a_failed_first_install' {
+        Set-StandInClassId
+        # Not InprocServer32, so the read-back finds no server and the
+        # removal after the failed install is reached.
+        $planted = @("$StandInClassKey\Kept", $StandInCategoryEntry)
+        foreach ($view in '32', '64') { foreach ($path in $planted) { Add-Key $view $path } }
+        $run = Invoke-Setup $test.Setup
+        Assert-FailedDuringInstall $run
+        Assert-LogHas $run.Log 'garim: the class id is not one; no registry key is removed'
+        Assert-StandInKeysKept $planted
+    }
+
+    Invoke-Test 'a_class_id_that_is_not_one_is_not_removed_by_the_uninstaller' {
+        Set-StandInClassId
+        # Naming each view's wanted filter, so the read-back matches and the
+        # install succeeds.
+        Set-Value '32' "$StandInClassKey\InprocServer32" '' $x86Filter 'String'
+        Set-Value '64' "$StandInClassKey\InprocServer32" '' $nativeFilter 'String'
+        $planted = @("$StandInClassKey\InprocServer32", $StandInCategoryEntry)
+        foreach ($view in '32', '64') { Add-Key $view $StandInCategoryEntry }
+        Assert-ExitCode 0 (Invoke-Setup $test.Setup)
+        $run = Invoke-Uninstall
+        Assert-LogHas $run.Log 'garim: the class id is not one; no registry key is removed'
+        Assert-StandInKeysKept $planted
     }
 
     Invoke-Test 'an_upgrade_over_the_same_version_is_installed' {
@@ -2574,6 +2733,10 @@ function Invoke-FullRun {
         }
     }
 }
+
+# Before any mode, so a wrong rule ends the script before anything is
+# deleted.
+Assert-DeletableKeyPathRule
 
 $failed = 0
 try {

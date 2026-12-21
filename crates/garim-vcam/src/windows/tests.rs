@@ -1695,6 +1695,23 @@ fn a_missing_server_key_reads_absent() {
     assert_eq!(test.read(), (ViewAnswer::Absent, ViewAnswer::Absent));
 }
 
+/// The predicate only: nothing here deletes.
+#[test]
+fn a_class_tree_is_deleted_only_by_a_class_id() {
+    for name in [
+        "",
+        "\\",
+        "{1234}",
+        "D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24",
+        "{G75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}",
+    ] {
+        assert!(!registry::deletable_name(name), "{name:?}");
+    }
+    assert!(registry::deletable_name(
+        "{172FD441-446C-47E1-A382-F5F87481B158}"
+    ));
+}
+
 /// The instance in one view and the server in the other: no consumer can
 /// use that, since the listing and COM each resolve within one view.
 #[test]
