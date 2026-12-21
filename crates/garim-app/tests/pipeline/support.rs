@@ -2093,7 +2093,8 @@ impl Setup {
         // factory waits until the harness has asked for pictures, so that
         // frame has one. Nothing bounds the wait: the harness's send ends it,
         // and so does the sender's drop, which comes before the pipeline's
-        // on a test that unwinds after the start (see `release` below). One
+        // when a panic falls between the start and the send (see the
+        // re-binding of `release` below). One
         // path is left to the runner's timeout: `Pipeline::start` failing
         // after the output thread's spawn because a later thread cannot be
         // spawned; its drop then joins that thread while the sender is
@@ -2149,9 +2150,9 @@ impl Setup {
             ),
         };
         let mut pipeline = started.unwrap();
-        // Declared after `pipeline`, so that on a test that unwinds here it
-        // drops first: the camera factory's wait ends before the pipeline's
-        // drop joins the output thread.
+        // Declared after `pipeline`, so that when a panic falls between here
+        // and the send below it drops first and the camera factory's wait
+        // ends before the pipeline's drop joins the output thread.
         let release = release;
         let preview = pipeline.take_preview();
         if let Some(reader) = preview.as_ref().filter(|_| !self.preview_wanted_late) {
