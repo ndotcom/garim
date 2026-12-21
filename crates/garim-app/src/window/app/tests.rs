@@ -1149,6 +1149,7 @@ fn covered_facts() -> Facts {
         mask_note: None,
         background_note: None,
         guide: false,
+        cannot_update: false,
         own_note: None,
         update_notice: None,
     }
@@ -11324,6 +11325,29 @@ impl LoopSource for Fed {
 /// So the close is driven over two passes, the notice's first.
 #[test]
 fn closing_a_notice_strip_does_not_close_the_guide() {
+    let (run, owner, asked) = fed_unknown();
+    let mut run = guided(run, None);
+    let notice = run.app.strings.label("state-strip-other-feeder");
+    let tree = drawn_until(&mut run, |_, tree| tree.texts().contains(&notice));
+    assert!(!has_guide(&run.app, &tree), "the premise");
+    let at = close_button(&run.app, &tree);
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert!(!tree.texts().contains(&notice), "the notice stayed");
+    assert!(!run.app.guide.closed);
+    // Nobody reads, and Garim feeds its camera again: the guide's turn, on
+    // the covered picture.
+    *run.count.lock().expect("the count") = ReaderCount::Known(0);
+    owner.store(true, Ordering::SeqCst);
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
+    assert!(!asked.load(Ordering::SeqCst), "a landmarker was asked for");
+}
+
+/// A shown app whose loop finds one face under a style that asks for no
+/// landmarks, reports an unknown reader count, and whose Garim Camera is fed
+/// by another program until the flag returned is set; and the flag its
+/// landmarker factory sets if it is ever asked.
+fn fed_unknown() -> (Reading, Arc<AtomicBool>, Arc<AtomicBool>) {
     let count = Arc::new(Mutex::new(ReaderCount::Unknown));
     let owner = Arc::new(AtomicBool::new(false));
     let (camera, clock) = (CameraSlot::default(), Arc::new(AtomicU64::new(0)));
@@ -11365,21 +11389,361 @@ fn closing_a_notice_strip_does_not_close_the_guide() {
         record,
         ctx: themed(),
     };
+    (run, owner, asked)
+}
+
+// The sentence that this copy cannot update itself: on macOS, where the
+// install place was read and is not `/Applications/Garim.app`.
+
+use crate::view_model::CANNOT_UPDATE_STRIP_ID;
+
+/// Read, and not `/Applications/Garim.app` (a disk image, Downloads, a
+/// translocated or a renamed copy: the window sees only this).
+fn elsewhere() -> Place {
+    Place {
+        in_applications: false,
+        same_volume: Some(true),
+        writable: true,
+    }
+}
+
+/// `/Applications/Garim.app`, which the user may replace.
+fn in_applications() -> Place {
+    Place {
+        in_applications: true,
+        same_volume: Some(true),
+        writable: true,
+    }
+}
+
+/// Gives `run`'s app the checks of `host`, the check at start `verdict`,
+/// and the place's read `place` on the calling thread; the script.
+fn placed(
+    run: &mut Reading,
+    host: Host,
+    verdict: SelfVerdict,
+    place: Option<Place>,
+) -> ScriptedUpdates {
+    run.app.host = host;
+    run.app.install_follows = true;
+    run.app.place_spawn = place_inline;
+    run.app.read_place = Arc::new(move || place);
+    let script = ScriptedUpdates::new(UpdateState::Idle);
+    script.set_verdict(verdict);
+    run.app.take_updates(script.seam(), Arc::new(|| {}));
+    take_place_spawns();
+    script
+}
+
+/// A covered window nobody reads on an offered Mac whose check at start
+/// passed, its place read as `place`; the script.
+fn covered_placed(place: Option<Place>) -> (Reading, ScriptedUpdates) {
+    let mut run = one_face_unread().0;
+    let script = placed(&mut run, Host::MacOffered, passed_verdict(), place);
+    (run, script)
+}
+
+/// Whether `tree` holds the sentence that this copy cannot update itself.
+fn has_cannot_update(app: &App, tree: &Tree) -> bool {
+    tree.texts()
+        .contains(&app.strings.label(CANNOT_UPDATE_STRIP_ID))
+}
+
+/// Whether `tree` draws that sentence over a covered picture.
+fn cannot_update_on_a_covered_picture(app: &App, tree: &Tree) -> bool {
+    covered_and_drawn(app, tree) && has_cannot_update(app, tree)
+}
+
+/// Whether the first pass that reads 얼굴 가리는 중 over a drawn picture
+/// draws that sentence.
+fn cannot_update_on_covered(run: &mut Reading) -> bool {
+    let tree = drawn_covered(run);
+    has_cannot_update(&run.app, &tree)
+}
+
+#[test]
+fn a_read_place_outside_applications_shows_the_strip_and_the_version_line() {
+    let (mut run, _script) = covered_placed(Some(elsewhere()));
+    let tree = drawn_delivering(&mut run, cannot_update_on_a_covered_picture);
+    assert!(run.app.cannot_update_here());
+    assert_eq!(take_place_spawns(), 1);
+    let close = run.app.strings.label(STRIP_CLOSE_ID);
+    assert_eq!(tree.named(&close).map(Node::role), Some(Role::Button));
+    assert!(version_line_shown(&mut run));
+}
+
+/// Whether 버전, opened through Settings, draws the line that this copy
+/// cannot update itself; the window is left on the main screen again.
+fn version_line_shown(run: &mut Reading) -> bool {
+    run.app.open_from_settings(&run.ctx, InfoRow::Version);
+    let tree = pass_of(&run.ctx, &mut run.app);
+    let shown = tree.texts().contains(&cannot_here(&run.app));
+    run.app.set_screen(&run.ctx, Screen::Main);
+    shown
+}
+
+#[test]
+fn the_place_in_applications_shows_neither() {
+    let (mut run, _script) = covered_placed(Some(in_applications()));
+    let tree = drawn_covered(&mut run);
+    assert!(matches!(run.app.place, PlaceRead::Read(place) if place == in_applications()));
+    assert!(!run.app.cannot_update_here());
+    assert!(!has_cannot_update(&run.app, &tree));
+    assert!(!version_line_shown(&mut run));
+}
+
+/// Not asked (a Mac not offered the update, a check at start that did not
+/// pass), or asked of a reader that answers nothing: no place is read, so
+/// nothing is said.
+#[test]
+fn an_unread_place_shows_neither() {
+    let cases = [
+        (Host::MacNotOffered, passed_verdict(), Some(elsewhere())),
+        (
+            Host::MacOffered,
+            SelfVerdict::Off(SelfOff::Bundle(-67062)),
+            Some(elsewhere()),
+        ),
+        (Host::MacOffered, passed_verdict(), None),
+    ];
+    for (host, verdict, place) in cases {
+        let mut run = one_face_unread().0;
+        let _script = placed(&mut run, host, verdict.clone(), place);
+        // Two covered passes, so a read that was asked has been taken.
+        drawn_covered(&mut run);
+        let tree = drawn_covered(&mut run);
+        assert!(run.app.place_read().is_none(), "{host:?} {verdict:?}");
+        assert!(!run.app.cannot_update_here(), "{host:?} {verdict:?}");
+        assert!(!has_cannot_update(&run.app, &tree), "{host:?} {verdict:?}");
+        assert!(!version_line_shown(&mut run), "{host:?} {verdict:?}");
+    }
+}
+
+#[test]
+fn closing_the_cannot_update_strip_puts_it_away_for_the_run_and_the_version_line_stays() {
+    let (mut run, _script) = covered_placed(Some(elsewhere()));
+    let tree = drawn_delivering(&mut run, cannot_update_on_a_covered_picture);
+    let at = close_button(&run.app, &tree);
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert!(run.app.cannot_update_closed);
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert!(!has_cannot_update(&run.app, &tree));
+    assert!(!cannot_update_on_covered(&mut run));
+    // Hidden and shown again.
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(run.app.hidden);
+    run.app.show_window(&run.ctx);
+    assert!(!cannot_update_on_covered(&mut run));
+    // A round trip through Settings.
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    pass_of(&run.ctx, &mut run.app);
+    run.app.set_screen(&run.ctx, Screen::Main);
+    assert!(!cannot_update_on_covered(&mut run));
+    assert!(run.app.cannot_update_here(), "the rule still holds");
+    assert!(version_line_shown(&mut run), "the line went with the strip");
+}
+
+/// As the guide's: the app's own state keeps the close from acting under a
+/// dialog. The dialog is set by hand for the pass that releases the click,
+/// which runs `draw` alone so that nothing else closes it.
+#[test]
+fn the_cannot_update_close_is_ignored_under_a_dialog() {
+    let (mut run, _script) = covered_placed(Some(elsewhere()));
+    let tree = drawn_delivering(&mut run, cannot_update_on_a_covered_picture);
+    let at = close_button(&run.app, &tree);
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let release = |run: &mut Reading, refused: bool| {
+        frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
+            run.app.both(ui)
+        });
+        frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
+        if refused {
+            run.app.refusal = Some(Refusal {
+                text: String::new(),
+                focus_pending: false,
+            });
+        }
+        frame(&run.ctx, vec![button(false)], |ui| {
+            run.app.draw(ui, now(), true);
+        });
+        assert_eq!(run.app.refusal.is_some(), refused, "the premise");
+        run.app.refusal = None;
+    };
+    release(&mut run, true);
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert!(
+        has_cannot_update(&run.app, &tree),
+        "closed under the dialog"
+    );
+    assert!(!run.app.cannot_update_closed);
+    // The control: the same click with no dialog closes it.
+    release(&mut run, false);
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert!(
+        !has_cannot_update(&run.app, &tree),
+        "the click did not reach it"
+    );
+}
+
+#[test]
+fn closing_it_reveals_the_guide_when_the_guide_is_shown() {
+    let (run, _script) = covered_placed(Some(elsewhere()));
     let mut run = guided(run, None);
+    let tree = drawn_delivering(&mut run, cannot_update_on_a_covered_picture);
+    assert!(!has_guide(&run.app, &tree), "this sentence ranks first");
+    let at = close_button(&run.app, &tree);
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert!(run.app.cannot_update_closed);
+    assert!(!run.app.guide.closed);
+    let tree = drawn_delivering(&mut run, guide_on_a_covered_picture);
+    assert!(!has_cannot_update(&run.app, &tree));
+}
+
+/// A notice's close dismisses the notice; the guide's close (drawn while
+/// the place is not read yet) closes the guide; neither closes this one.
+#[test]
+fn closing_a_notice_strip_or_the_guide_does_not_close_it() {
+    let (mut run, owner, _asked) = fed_unknown();
+    let _script = placed(
+        &mut run,
+        Host::MacOffered,
+        passed_verdict(),
+        Some(elsewhere()),
+    );
     let notice = run.app.strings.label("state-strip-other-feeder");
     let tree = drawn_until(&mut run, |_, tree| tree.texts().contains(&notice));
-    assert!(!has_guide(&run.app, &tree), "the premise");
+    assert!(run.app.cannot_update_here(), "the premise");
     let at = close_button(&run.app, &tree);
     click(&run.ctx, at, |ui| run.app.both(ui));
     let tree = pass_of(&run.ctx, &mut run.app);
     assert!(!tree.texts().contains(&notice), "the notice stayed");
-    assert!(!run.app.guide.closed);
-    // Nobody reads, and Garim feeds its camera again: the guide's turn, on
-    // the covered picture.
+    assert!(!run.app.cannot_update_closed);
     *run.count.lock().expect("the count") = ReaderCount::Known(0);
     owner.store(true, Ordering::SeqCst);
-    drawn_delivering(&mut run, guide_on_a_covered_picture);
-    assert!(!asked.load(Ordering::SeqCst), "a landmarker was asked for");
+    drawn_delivering(&mut run, cannot_update_on_a_covered_picture);
+    // The guide's close, with the place read held back until it is done.
+    let mut run = guided(one_face_unread().0, None);
+    let _script = placed(
+        &mut run,
+        Host::MacOffered,
+        passed_verdict(),
+        Some(elsewhere()),
+    );
+    run.app.place_spawn = place_held;
+    let tree = drawn_delivering(&mut run, guide_on_a_covered_picture);
+    let at = close_button(&run.app, &tree);
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert!(run.app.guide.closed);
+    assert!(!run.app.cannot_update_closed);
+    run_held_place();
+    drawn_delivering(&mut run, cannot_update_on_a_covered_picture);
+}
+
+#[test]
+fn a_place_read_after_the_guide_was_closed_shows_the_strip_and_its_close_closes_only_it() {
+    let mut run = guided(one_face_unread().0, None);
+    let _script = placed(
+        &mut run,
+        Host::MacOffered,
+        passed_verdict(),
+        Some(elsewhere()),
+    );
+    run.app.place_spawn = place_held;
+    let tree = drawn_delivering(&mut run, guide_on_a_covered_picture);
+    assert!(
+        !has_cannot_update(&run.app, &tree),
+        "the place is not read yet"
+    );
+    let at = close_button(&run.app, &tree);
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert!(run.app.guide.closed);
+    run_held_place();
+    let tree = drawn_delivering(&mut run, cannot_update_on_a_covered_picture);
+    let at = close_button(&run.app, &tree);
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert!(run.app.cannot_update_closed);
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert!(!has_cannot_update(&run.app, &tree) && !has_guide(&run.app, &tree));
+}
+
+#[test]
+fn closing_the_cannot_update_strip_on_the_picker_works() {
+    let (mut run, _script) = covered_placed(Some(elsewhere()));
+    drawn_delivering(&mut run, cannot_update_on_a_covered_picture);
+    run.app.set_screen(&run.ctx, Screen::Picker);
+    // The picker makes one thumbnail per pass, each slow in a test build:
+    // made first, so that no slow pass falls between the drawing and the
+    // click, over which the picture would go stale.
+    for _ in 0..100 {
+        if !run.app.thumbs.pending() {
+            break;
+        }
+        pass_of(&run.ctx, &mut run.app);
+    }
+    assert!(!run.app.thumbs.pending(), "the thumbnails were not made");
+    let tree = drawn_delivering(&mut run, cannot_update_on_a_covered_picture);
+    assert_eq!(run.app.screen, Screen::Picker, "the premise");
+    // One pass, as the picker's other strip test clicks: the picture is
+    // live by the real clock, so the click must follow the drawing at once.
+    let close = run.app.strings.label(STRIP_CLOSE_ID);
+    let (target, _) = node_of(&tree, Role::Button, &close).expect("no close button");
+    accessibility_click(&run.ctx, &mut run.app, target);
+    assert!(run.app.cannot_update_closed);
+    assert_eq!(run.app.screen, Screen::Picker);
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert!(!has_cannot_update(&run.app, &tree));
+}
+
+/// Through the hosts the product gives Windows and Linux: no place is
+/// read there, so nothing is said, whatever the seam would answer.
+#[test]
+fn on_windows_and_linux_neither_is_shown() {
+    for system in [System::Windows, System::Linux] {
+        let mut app = app(system);
+        assert_ne!(app.host, Host::MacOffered, "{system:?}");
+        app.install_follows = true;
+        app.place_spawn = place_inline;
+        app.read_place = Arc::new(|| Some(elsewhere()));
+        let script = ScriptedUpdates::new(UpdateState::Idle);
+        script.set_verdict(passed_verdict());
+        app.take_updates(script.seam(), Arc::new(|| {}));
+        take_place_spawns();
+        let ctx = themed();
+        logic_shown(&ctx, &mut app, 3);
+        app.set_screen(&ctx, Screen::Version);
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(take_place_spawns(), 0, "{system:?}");
+        assert!(!app.cannot_update_here(), "{system:?}");
+        let line = app.strings.label("about-update-cannot-here");
+        assert!(!tree.texts().contains(&line), "{system:?}");
+    }
+}
+
+/// The gate the strip and the line lean on: a copy that fails the place
+/// rule never downloads, whatever is found and whether or not the
+/// setting is on.
+#[test]
+fn a_copy_that_cannot_update_here_downloads_nothing() {
+    let (ctx, mut app, script) = following(Host::MacOffered, passed_verdict(), Some(elsewhere()));
+    app.download_seam.spawn = download_inline;
+    take_download_spawns();
+    logic_shown(&ctx, &mut app, 2);
+    script.find(found("0.2.0", true));
+    logic_shown(&ctx, &mut app, 3);
+    assert_eq!(
+        app.install_shown,
+        InstallShown::NotHere(InstallNotHere::NotInApplications, newer_version())
+    );
+    app.ask_install();
+    logic_shown(&ctx, &mut app, 2);
+    assert_eq!(take_download_spawns(), 0);
+    assert!(matches!(app.download, Download::None));
+    assert!(app.cannot_update_here());
 }
 
 /// An app nobody told about the background model refuses its effects:
@@ -14293,6 +14657,92 @@ fn the_version_screen_ends_with_the_update_block() {
                 .collect();
             assert!(below.is_empty(), "{case}: below the block: {below:?}");
         }
+    }
+    // A copy that cannot update itself: with nothing newer, its line is the
+    // block's last.
+    let (ctx, mut app, _script) = version_placed(elsewhere());
+    let tree = pass_of(&ctx, &mut app);
+    let last = label_bounds(&tree, &cannot_here(&app));
+    let below: Vec<&Node> = tree
+        .nodes
+        .iter()
+        .filter(|node| bounds(node).top() >= last.bottom() - 0.5)
+        .collect();
+    assert!(
+        below.is_empty(),
+        "cannot update: below the block: {below:?}"
+    );
+}
+
+/// 버전 of a copy on a Mac offered the update whose check at start passed
+/// and whose place was read as `place`, after the visit's first pass.
+fn version_placed(place: Place) -> (egui::Context, App, ScriptedUpdates) {
+    let (ctx, mut app, script) = following(Host::MacOffered, passed_verdict(), Some(place));
+    logic_shown(&ctx, &mut app, 2);
+    app.set_screen(&ctx, Screen::Version);
+    pass_of(&ctx, &mut app);
+    (ctx, app, script)
+}
+
+/// The Version screen's line that this copy cannot update itself, with
+/// what to do.
+fn cannot_here(app: &App) -> String {
+    app.strings.label("about-update-cannot-here")
+}
+
+/// The line stands for as long as the place rule fails, whatever the
+/// check shows, whether the setting is on, and whether the main screen's
+/// strip was closed; never for `/Applications/Garim.app`.
+#[test]
+fn the_version_line_stands_while_checking_after_a_failed_check_and_with_the_setting_off() {
+    let looks = [
+        UpdateState::Idle,
+        UpdateState::Checking,
+        UpdateState::UpToDate,
+        UpdateState::Failed(FailureKind::Timeout),
+        newer(),
+    ];
+    for setting in [AutoUpdate::On, AutoUpdate::Off] {
+        let (ctx, mut app, script) = version_placed(elsewhere());
+        app.saved.user.auto_update = setting;
+        let line = cannot_here(&app);
+        for look in looks.clone() {
+            script.set(look.clone());
+            let tree = pass_of(&ctx, &mut app);
+            let count = lines_showing(&tree, &line).len();
+            assert_eq!(count, 1, "{setting:?} {look:?}");
+        }
+        app.cannot_update_closed = true;
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(lines_showing(&tree, &line).len(), 1, "after the close");
+    }
+    let (ctx, mut app, script) = version_placed(in_applications());
+    let line = cannot_here(&app);
+    for look in looks {
+        script.set(look.clone());
+        let tree = pass_of(&ctx, &mut app);
+        assert!(!tree.texts().contains(&line), "{look:?}");
+    }
+}
+
+/// With a newer version found the slot says that there is one and that
+/// this copy cannot install it; what to do stands in the line above it,
+/// and no button offers an install.
+#[test]
+fn with_a_newer_version_the_slot_says_this_copy_cannot_install_and_the_remedy_stands_above() {
+    for locale in [Locale::En, Locale::Ko] {
+        let (ctx, mut app, script) = version_placed(elsewhere());
+        app.strings = Strings::for_system(locale, System::Macos);
+        script.find(found("0.2.0", true));
+        logic_shown(&ctx, &mut app, 1);
+        let tree = pass_of(&ctx, &mut app);
+        let not_here = InstallShown::NotHere(InstallNotHere::NotInApplications, newer_version());
+        assert_eq!(app.install_shown, not_here, "{locale:?}");
+        let id = "about-install-not-this-copy";
+        let slot = label_bounds(&tree, &app.strings.install_line(id, &newer_version()));
+        let remedy = label_bounds(&tree, &cannot_here(&app));
+        assert!(remedy.bottom() <= slot.top() + 0.5, "{locale:?}");
+        assert!(install_button(&tree, &app).is_none(), "{locale:?}");
     }
 }
 
@@ -24573,6 +25023,7 @@ fn version_at_the_minimum(system: System, note: UpdateNote) -> (Tree, f32, Vec<S
         leaving_note: false,
         setup_line: None,
         outcome: None,
+        cannot_update: false,
     };
     let (tree, strip) = shown_at_the_minimum(system, &strings, &shown);
     let name = strings.label("about-update-check");
@@ -24675,6 +25126,69 @@ fn the_version_screen_reaches_its_last_line_by_keyboard_alone() {
     }
 }
 
+/// [`version_at_the_minimum`]'s case of a copy that cannot update itself:
+/// the automatic note (its sentence is the longest), a newer release whose
+/// slot says this copy cannot install it, and the line that says what to
+/// do. The texts are [`version_at_the_minimum`]'s list with the slot's line
+/// replaced and that line added after the sentence.
+fn cannot_update_at_the_minimum(system: System) -> (Tree, f32, Vec<String>) {
+    let strings = Strings::for_system(Locale::Pseudo, system);
+    let shown = ResultShown {
+        look: UpdateLook::Newer {
+            version: newer_version(),
+            released: "2026-12-31".to_owned(),
+        },
+        presses: 1,
+        finished: 1,
+        live: false,
+        note: UpdateNote::Automatic,
+        install: InstallShown::NotHere(InstallNotHere::NotInApplications, newer_version()),
+        install_presses: 0,
+        install_changes: 0,
+        install_live: false,
+        leaving_note: false,
+        setup_line: None,
+        outcome: None,
+        cannot_update: true,
+    };
+    let (tree, strip) = shown_at_the_minimum(system, &strings, &shown);
+    let lines = vec![
+        strings.label(info_view::VERSION_ID),
+        strings.label("about-update-check"),
+        env!("CARGO_PKG_VERSION").to_owned(),
+        strings.label("about-update-sentence-automatic"),
+        strings.label("about-update-cannot-here"),
+        strings.install_line("about-install-not-this-copy", &newer_version()),
+        strings.label("about-update-releases"),
+        info_view::RELEASES_SHOWN.to_owned(),
+    ];
+    (tree, strip, lines)
+}
+
+/// At the window's minimum size, in the pseudo locale, under the warning
+/// strip, after Tab to 지금 확인: every line of the block of a copy that
+/// cannot update itself, the line that says what to do included, is
+/// painted wholly inside the scroll area's visible rect.
+#[test]
+fn at_the_minimum_window_size_the_block_of_a_copy_that_cannot_update_is_in_view() {
+    // macOS alone: only there is the place read, so only there can the line exist.
+    for system in [System::Macos] {
+        let (tree, strip, lines) = cannot_update_at_the_minimum(system);
+        for text in &lines {
+            let (rect, clip) =
+                painted_at(&tree, text).unwrap_or_else(|| panic!("{system:?}: {text} not painted"));
+            let case = format!(
+                "{system:?} {text}: line {rect:?} (height {}) in clip {clip:?} (height {}), strip {strip}",
+                rect.height(),
+                clip.height()
+            );
+            assert!(clip.top() >= strip - 0.5, "{case}");
+            assert!(rect.top() >= clip.top() - 0.5, "{case}");
+            assert!(rect.bottom() <= clip.bottom() + 0.5, "{case}");
+        }
+    }
+}
+
 // What 버전 shows of a newer version's install (ADR-0029): one status line,
 // 지금 설치, and the releases row. Nothing here makes a state: the tests set
 // it as the product's later slice will.
@@ -24728,18 +25242,18 @@ fn install_table(state: InstallShown, note: UpdateNote) -> (&'static str, Option
         InstallShown::NotHere(InstallNotHere::NotThisMac, _) => {
             ("about-install-not-this-mac", None, true)
         }
-        InstallShown::NotHere(InstallNotHere::NotInApplications, _) => {
-            ("about-install-not-applications", None, true)
-        }
         InstallShown::NotHere(InstallNotHere::CameraOff, _) => {
             ("about-install-camera-off", None, true)
         }
         InstallShown::NotHere(InstallNotHere::CannotChange, _) => {
             ("about-install-cannot-change", None, true)
         }
-        InstallShown::NotHere(InstallNotHere::NotThisCopy, _) => {
-            ("about-install-not-this-copy", None, true)
-        }
+        // Outside `/Applications/Garim.app` the slot says only that this
+        // copy cannot install; the line above it says what to do.
+        InstallShown::NotHere(
+            InstallNotHere::NotInApplications | InstallNotHere::NotThisCopy,
+            _,
+        ) => ("about-install-not-this-copy", None, true),
         InstallShown::Offered(_) => ("about-install-offered", Some(true), true),
         InstallShown::Downloading(_) => ("about-install-downloading", None, false),
         InstallShown::Ready(_) => ("about-install-ready", Some(true), false),
@@ -25124,6 +25638,7 @@ fn every_state_has_its_line_button_and_releases_row_under_each_note() {
                 leaving_note: false,
                 setup_line: None,
                 outcome: None,
+                cannot_update: false,
             };
             let case = format!("{note:?} {state:?}");
             let line = info_view::install_line_id(state, note).map(|(id, _)| id);
@@ -25134,7 +25649,7 @@ fn every_state_has_its_line_button_and_releases_row_under_each_note() {
     }
 }
 
-/// Each of the seventeen lines names its version once, directly after ": ",
+/// Each of the sixteen lines names its version once, directly after ": ",
 /// in English and Korean, so no particle follows the number.
 #[test]
 fn every_state_names_its_version_after_a_colon() {
@@ -25457,6 +25972,7 @@ fn at_the_minimum_window_size_every_install_state_is_in_view_with_the_button() {
                     leaving_note: false,
                     setup_line: None,
                     outcome: None,
+                    cannot_update: false,
                 };
                 let (tree, strip) = shown_at_the_minimum(system, &strings, &shown);
                 for text in install_block_lines(&strings, &shown) {

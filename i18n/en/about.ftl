@@ -43,6 +43,10 @@ about-update-sentence-automatic = Garim asks GitHub about once a day whether a n
 # Information under the sentence when this copy does not check by itself.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-update-not-automatic = This copy of Garim does not check by itself.
+# Information under the sentence while this copy, by where it runs, cannot
+# update itself (macOS), with what to do; keep it whole.
+# draft (not in Applications): not yet confirmed by the maintainer
+about-update-cannot-here = This copy of Garim cannot update itself. Quit Garim, open the Garim disk image you downloaded, drag Garim from it into the Applications folder (replace the one there), then open it from there.
 # draft (ADR-0026): not yet confirmed by the maintainer
 about-update-checking = Checking for updates…
 # draft (ADR-0026): not yet confirmed by the maintainer
@@ -63,8 +67,6 @@ about-update-releases = Open the releases page
 about-install-now = Install now
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-not-this-mac = A new version is available: { $version }. Garim cannot install it on this Mac.
-# draft (ADR-0029): not yet confirmed by the maintainer
-about-install-not-applications = A new version is available: { $version }. It can be installed only while Garim is in the Applications folder.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-camera-off = A new version is available: { $version }. It can be installed once Garim Camera is turned on.
 # draft (ADR-0029): not yet confirmed by the maintainer

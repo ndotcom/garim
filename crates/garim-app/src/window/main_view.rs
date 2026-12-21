@@ -349,12 +349,15 @@ impl Trailing {
 }
 
 /// What the strip of `view` ends with: the close control when it may be
-/// closed (a notice's, or the guide's sentence), 다시 시도 or 카메라 선택
-/// when the row offers it. The view model's other actions are not drawn on
-/// the strip (the panel draws its own).
+/// closed (a notice's, the guide's sentence, or the sentence that this copy
+/// cannot update itself), 다시 시도 or 카메라 선택 when the row offers it.
+/// The view model's other actions are not drawn on the strip (the panel
+/// draws its own).
 fn trailing_for(ui: &Ui, view: &StateView, strings: &Strings, palette: &Palette) -> Trailing {
     match view.action {
-        _ if strip_can_close(view.row) || view.guide_strip() => Trailing::Close,
+        _ if strip_can_close(view.row) || view.guide_strip() || view.cannot_update_strip() => {
+            Trailing::Close
+        }
         Some(action @ (Action::TryAgain | Action::ChooseCamera)) => {
             let name = strings.label(action.label_id());
             let colours = ButtonColours::on_picture_band(palette);
@@ -785,6 +788,7 @@ mod tests {
             mask_note: None,
             background_note: None,
             guide: false,
+            cannot_update: false,
             own_note: None,
             update_notice: None,
         }
@@ -1076,19 +1080,21 @@ mod tests {
     }
 
     #[test]
-    fn only_the_notice_and_guide_strips_have_a_close_button() {
+    fn only_the_notice_guide_and_cannot_update_strips_have_a_close_button() {
         let strings = english();
         let close = strings.label(STRIP_CLOSE_ID);
         let mut closable = Vec::new();
-        let mut guides = 0;
+        let (mut guides, mut cannot_update) = (0, 0);
         for view in one_view_per_row() {
             let tree = shown(&view, &strings);
             let button = tree.named(&close);
-            if (strip_can_close(view.row) || view.guide_strip()) && view.strip().is_some() {
+            let own_close = view.guide_strip() || view.cannot_update_strip();
+            if (strip_can_close(view.row) || own_close) && view.strip().is_some() {
                 let role = button.map(Node::role);
                 assert_eq!(role, Some(Role::Button), "{:?}", view.row);
                 closable.push(view.row);
                 guides += usize::from(view.guide_strip());
+                cannot_update += usize::from(view.cannot_update_strip());
             } else {
                 assert!(button.is_none(), "{:?}", view.row);
             }
@@ -1096,6 +1102,64 @@ mod tests {
         assert!(closable.contains(&Row::OtherFeeder), "{closable:?}");
         assert!(closable.contains(&Row::NormalCameraInUse), "{closable:?}");
         assert!(guides > 0, "the guide's view was not visited");
+        assert!(cannot_update > 0, "the cannot-update view was not visited");
+    }
+
+    /// A covered picture or nobody, read by no program, in a copy that
+    /// cannot update itself.
+    fn cannot_update_views() -> [StateView; 2] {
+        let covered = Facts {
+            readers: Readers::NoReader,
+            cannot_update: true,
+            ..facts()
+        };
+        let nobody = Facts {
+            picture: Some(PolicyOutput::NoPerson),
+            composed: Some(PolicyOutput::NoPerson),
+            ..covered.clone()
+        };
+        [window_view(&covered), window_view(&nobody)]
+    }
+
+    #[test]
+    fn the_cannot_update_strip_has_a_close_button() {
+        let strings = english();
+        let ctx = themed();
+        let close = strings.label(STRIP_CLOSE_ID);
+        for view in cannot_update_views() {
+            assert!(view.cannot_update_strip(), "{:?}", view.row);
+            let shown = pass(&view, None, true);
+            let (tree, output) = draw(&ctx, Vec::new(), &shown, &strings);
+            assert!(!output.strip_closed);
+            let button = tree.named(&close).expect("no close");
+            assert_eq!(button.role(), Role::Button, "{:?}", view.row);
+            let mut closed = false;
+            click(&ctx, bounds(button).center(), |ui| {
+                closed |= main_view(ui, &shown, strings.system(), &strings).strip_closed;
+            });
+            assert!(closed, "{:?}", view.row);
+        }
+    }
+
+    /// In every locale (the pseudo one too) and worded for every system, on
+    /// both rows that carry it.
+    #[test]
+    fn the_cannot_update_strip_is_never_cut() {
+        let ctx = themed();
+        let mut measured = 0;
+        for locale in LOCALES {
+            for system in SYSTEMS {
+                let strings = Strings::for_system(locale, system);
+                for view in cannot_update_views() {
+                    let case = format!("{locale:?} {system:?} {:?}", view.row);
+                    assert!(view.cannot_update_strip(), "{case}");
+                    let tree = draw(&ctx, Vec::new(), &pass(&view, None, true), &strings).0;
+                    strip_fits(&tree, &view, &strings, &case);
+                    measured += 1;
+                }
+            }
+        }
+        assert_eq!(measured, LOCALES.len() * SYSTEMS.len() * 2);
     }
 
     #[test]

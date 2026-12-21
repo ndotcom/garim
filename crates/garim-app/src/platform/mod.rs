@@ -2424,6 +2424,29 @@ mod install_place_tests {
         }
     }
 
+    /// Every copy the window tells that it cannot update itself: one in a
+    /// folder of Applications, a renamed one, one on the opened disk image,
+    /// one in a home Applications, a translocated one, one started through
+    /// the data volume's spelling, a link at `/Applications/Garim.app`
+    /// (passed as its canonical path, elsewhere) and a bare executable.
+    #[test]
+    fn every_copy_that_cannot_update_itself_is_not_in_applications() {
+        for exe in [
+            "/Applications/Utilities/Garim.app/Contents/MacOS/garim-app",
+            "/Applications/Garim 2.app/Contents/MacOS/garim-app",
+            "/Volumes/Garim/Garim.app/Contents/MacOS/garim-app",
+            "/Users/someone/Applications/Garim.app/Contents/MacOS/garim-app",
+            "/private/var/folders/ab/xyz/T/AppTranslocation/0A1B2C3D-4E5F/d/Garim.app/Contents/MacOS/garim-app",
+            "/System/Volumes/Data/Applications/Garim.app/Contents/MacOS/garim-app",
+            "/Users/someone/Downloads/Garim.app/Contents/MacOS/garim-app",
+            "/Users/someone/garim/target/debug/garim-app",
+        ] {
+            assert!(!in_applications(Path::new(exe)), "{exe}");
+        }
+        let installed = "/Applications/Garim.app/Contents/MacOS/garim-app";
+        assert!(in_applications(Path::new(installed)));
+    }
+
     /// A made scratch directory and a file in it.
     fn dir_and_file(name: &str) -> (Scratch, PathBuf, PathBuf) {
         let scratch = Scratch::new(name);
