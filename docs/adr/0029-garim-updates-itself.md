@@ -1903,26 +1903,97 @@ asked.**
   told a newer version exists and offered the releases page. One press
   stores the version as tried (below). NOTHING happens by itself in
   piece A.
-- **Piece B (design under way; not built): by itself.** The guard: an
-  installed release build under Program Files, and the setting
-  자동 업데이트, on by default (item 3); with any of these off nothing
-  connects or starts unasked. The schedule: macOS's (section 6 and its
-  amendments), with the download by macOS's rule. Before Setup is
-  started unasked: a line on the main screen for 8 seconds of being
-  drawn ("Version X is ready. Garim asks Windows to install it now"),
-  with one button, "Skip this version", begun only when the window
-  comes to be shown on its main screen with the input focus and a known
-  zero of readers that is fresh; every condition is asked again at the
-  end of the 8 seconds, and if one fails nothing is started and nothing
-  stored. One unpressed attempt per version, ever: the version is
-  stored in the settings file (`update-tried`) and read back before the
-  start, and is not started by itself again whatever the end (a
-  refusal, a failure, a decline at the prompt, "Skip this version");
-  a press still installs it. Not yet designed: where the line sits on
-  the main screen (the window has no measured room for it; a layout
-  decision for `docs/ui-spec.md`), and the freshness bound of the
-  reader count on Windows (piece B is briefed only after
-  `garim_vcam::reader_count_stale_after()` answers on Windows).
+- **Piece B (designed; not built): by itself.** The guard: the setting
+  자동 업데이트, on by default (item 3), and an update handle that is
+  built with what allows an unasked check: on macOS the check of its
+  own signature, as before; on Windows a release build that runs from
+  its installed place (under Program Files, as in piece A); on Linux
+  never. With any of these off nothing connects or starts unasked. The
+  schedule: macOS's (section 6 and its amendments), with the download
+  by macOS's rule ("neither spent nor already tried for that
+  version"): on Windows a version that is the stored one (below) is
+  not downloaded by itself again, nor is one when the stored value
+  cannot be read. A download begun by itself that still waits for the
+  sweep is dropped when the setting goes off. An automatic download
+  waits for the
+  update directory's sweep, as a pressed one does, and never stands in
+  for a pressed one's sweep.
+  Before Setup is started unasked, Garim says so: **the notice row**,
+  one row drawn over the preview on the main screen, 8 pt under the
+  status badge, with the sentence "Installing {version} in a moment."
+  (a draft; it does not say that the install has begun, because a
+  notice can still be broken) and one button, "Skip this version". It
+  is never drawn over the badge, over a strip at the preview's bottom
+  edge or over a panel of the preview, and only when it has room above
+  the strip (measured in the layout tests' rig on 2026-12-21: the row
+  60 pt of the preview's 218.25, the tallest strip leaving 37 pt
+  between; the window has 30.75 pt of free height, which is why the
+  row is not beside the preview). The cost: for its 8 drawn seconds
+  the user cannot check their own face in the preview under the row;
+  the badge above and the strip below still tell; nothing of what is
+  sent changes. The maintainer, 2026-12-21, said "응" to the row over
+  the preview AT ITS TOP EDGE, shown with a sketch and the sentence
+  "8초 동안 미리보기의 위쪽 띠가 가려집니다 … 상대방에게 나가는
+  영상에는 영향이 없습니다". The row was then moved 8 pt under the
+  badge (18 % to 46 % of the preview's height, where a face usually
+  is). That lower place and its cost were told to them the same day
+  and they have not answered. By the coordinator's decision the work
+  goes on with the row under the badge. An objection reopens the row's
+  place as a design change (the badge's place, or the window's
+  height: the top edge is where the badge is, and beside the preview
+  there are 30.75 pt), and the pull request that builds it names the
+  point open and waits on it.
+  **The chance:** at most one notice per showing of the window,
+  decided at that showing's first drawn pass with the input focus,
+  whatever screen is shown then; a notice begins only on the main
+  screen. None at a start of Garim (the update directory is swept at
+  start and the first check comes 30 seconds in); none for a window
+  that was only minimised and restored; a window left open raises
+  nothing until it has been hidden and opened again.
+  **The conditions** (every condition of a press: the installed
+  place, a release build, a file ready, no Setup of this Garim
+  running; the setting on; the stored value readable and not this
+  version; the window shown on its main screen with the input focus
+  and not minimised; the session not locked (as the lock watch reads
+  it: ADR-0012's amendment of 2026-12-03; a lock the watch cannot read
+  is not seen); none of Garim's own dialogs open; no panel in the
+  preview; room for the row; a count of readers that is known, zero
+  and no older than the watch's own bound,
+  `garim_vcam::reader_count_stale_after()`, 2 seconds on Windows,
+  #875) are asked at the notice's beginning and
+  at every drawn pass of its 8 seconds; when one fails the notice goes,
+  nothing is started and nothing stored, and no second sentence says
+  so: the Version screen shows the version ready.
+  **The stored version:** before an unpressed start the version is
+  stored in the settings file (`update-tried`) and read back. An
+  unpressed start is not made for the version that is the stored one,
+  whatever its end was (a refusal, a failure, a decline at the prompt,
+  "Skip this version"); any other stored version does not hold a start
+  (the two are never compared for order); a press still installs it.
+  A version whose store or read-back failed, at a start or at a skip,
+  is not started by itself again in that run, nor downloaded by
+  itself.
+  **Limits of this piece:** one value is stored, so a version tried,
+  then a later one tried, then a release that goes back to the first,
+  gives the first a second unpressed attempt; a settings file that
+  could not be parsed and was rewritten by the user's own save has
+  lost the stored value; a "Skip this version" whose store fails is
+  not remembered across runs (within that run the version is not
+  started by itself again); the 8 seconds run also in a window that
+  another window covers; a user who only minimises Garim and never
+  hides it gets no notice; the drawn time counts a gap between drawn
+  passes only within the keeper's pass lease. The notice's 8 seconds
+  are fixed; with signing they follow the system's notification
+  duration, at least 8 seconds. An element with an action that acts when its time runs
+  out departs from current practice (Material's snackbar with an
+  action does not time out; WCAG 2.2.1 accepts a time limit the user
+  can turn off beforehand): what answers it is the setting, which
+  turns the whole thing off. The lock is read by the lock watch,
+  which looks once a second: a lock in the notice's last second may
+  not stop the start (the user has then seen the notice for more than
+  seven seconds). A running screen saver and Windows' own secure
+  desktop do not read as locked; a Remote Desktop disconnect reads as
+  locked; a reconnection to the same session is not measured.
 
 **The new `unsafe` exceptions** (item 4): two, both in piece A, in
 `garim-app`'s `platform` module: the registry read of
