@@ -161,6 +161,8 @@ check_files() {
   done
   expected=$(names_of "$version" "$list") || exit 2
   targets=$(targets_of "$list") || exit 2
+  # Before any problem is printed: exit 2 has one stderr line.
+  [[ $windows -eq 0 || $targets == *windows-* ]] || refuse "--windows with a list that names no Windows target"
 
   rest=$built
   while [[ -n $rest ]]; do
@@ -174,7 +176,6 @@ check_files() {
   done
 
   if [[ $windows -eq 1 ]]; then
-    [[ $targets == *windows-* ]] || refuse "--windows with a list that names no Windows target"
     rest=$expected$'\n' expected=
     while [[ -n $rest ]]; do
       name=${rest%%$'\n'*} rest=${rest#*$'\n'}
@@ -275,6 +276,8 @@ case $mode in
     ;;
   draft)
     [[ $# -eq 3 ]] || usage
+    # Without jq every JSON would read as malformed; say what is wrong.
+    command -v jq >/dev/null 2>&1 || refuse "jq is not on PATH"
     check_draft "$@"
     ;;
   asset)

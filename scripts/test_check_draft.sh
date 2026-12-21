@@ -204,7 +204,8 @@ rm "$D/$DMG"
 ln -s "$T/outside" "$D/$DMG"
 refused files_symlink_refused 1 "check-draft: $DMG is a symbolic link" files "$D" "$V" "$L1"
 make_files "$DMG" "$ZIP"
-cp "$D/$DMG.sha256" "$T/outside.sha256"
+# Junk behind the link: a check that read through it would add a second line.
+printf 'junk\n' >"$T/outside.sha256"
 rm "$D/$DMG.sha256"
 ln -s "$T/outside.sha256" "$D/$DMG.sha256"
 refused files_sha256_symlink_refused 1 "check-draft: $DMG.sha256 is a symbolic link" files "$D" "$V" "$L1"
@@ -216,6 +217,8 @@ make_files "$DMG" "$ZIP" "$X"
 printf '%s  %s\n' "$hd" "$X" >"$D/$X.sha256"
 refused files_exe_sha256_wrong_hex_refused 1 "check-draft: $X.sha256 gives $hd; the file's SHA-256 is $hx" \
   files "$D" "$V" "$L2" --built "windows-x64=$hx"
+refused files_windows_without_windows_target_and_built_is_one_line 2 "check-draft: --windows with a list that names no Windows target" \
+  files "$D" "$V" "$L1" --windows --built "windows-x64=$hx"
 refused files_windows_without_windows_target_exit_2 2 "check-draft: --windows with a list that names no Windows target" \
   files "$D" "$V" "$L1" --windows
 
@@ -310,6 +313,9 @@ release true "$SIX" garim-update.txt=starter | tagged
 accepted draft_manifest_not_uploaded_is_partial partial draft "$V" "$L2" "$J"
 release true "$SIX" | jq '.assets[0] |= del(.state)' | tagged
 accepted draft_state_missing_is_partial partial draft "$V" "$L2" "$J"
+mkdir "$T/nojq"
+for tool in cut wc; do ln -s "$(command -v "$tool")" "$T/nojq/$tool"; done
+RUN_PATH="$T/nojq" refused draft_without_jq_exit_2 2 "check-draft: jq is not on PATH" draft "$V" "$L2" "$J"
 refused draft_json_missing_exit_2 2 "check-draft: $T/absent.json cannot be read" draft "$V" "$L2" "$T/absent.json"
 refused draft_bad_version_exit_2 2 "check-draft: the version '0.0.08' is not x.y.z (digits, no leading zero)" draft 0.0.08 "$L2" "$J"
 
