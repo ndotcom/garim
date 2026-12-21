@@ -568,13 +568,18 @@ When Setup has set Garim's event, it starts Garim again at its end:
 `C:\Program Files\Garim\garim-app.exe --update-outcome=<token>`, in
 that directory, through Inno Setup's non-elevated first process (Inno
 Setup's `ExecAsOriginalUser`), so at the level of whoever started Setup
-and never elevated by it; measured on Windows 11 ARM64 (2026-12-21, a
-scratch script) at medium integrity as the same user. The token is
-`installed` when the install step completed, `in-use` when the last probe
-refused, and `failed` otherwise: Garim did not end within the bound
-(Garim's side is to exit quietly when it finds its own instance still running, ADR-0029; that side is not part of Setup), the
-copy or the registration failed (exit 5 or 4), or the user pressed Cancel
-on the progress window of a `/SILENT` run (exit 2 or 5). When the event
+and never elevated by it. Measured on Windows 11 ARM64 (2026-12-21) with
+a small Inno Setup script written for the measurement, started by a
+non-elevated desktop process of an administrator account with approval
+set to no prompt, calling `ExecAsOriginalUser` from `DeinitializeSetup`
+after an install and after a refusal: the program ran at medium
+integrity, as the same user. The token is `installed` when the install
+step completed, `in-use` when the last probe refused, and `failed`
+otherwise: Garim did not end within the bound (Garim's side is to exit
+quietly when it finds its own instance still running, ADR-0029; that
+side is not part of Setup), the copy or the registration failed (exit 5
+or 4), or the user pressed Cancel on the progress window of a `/SILENT`
+run (exit 2 or 5). When the event
 was not set (a refusal before it, a Garim that had gone, or outside the
 mode) nothing is started. A start that fails or raises starts nothing and
 logs `garim-update: start-failed`. No log line of the mode names a

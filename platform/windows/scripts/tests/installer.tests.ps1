@@ -2415,8 +2415,9 @@ function Invoke-FullRun {
 
     Invoke-Test 'a_host_that_has_gone_is_installed_over_and_nothing_is_started' {
         Assert-ExitCode 0 (Invoke-Setup $standInLow.Setup)
-        # Ids no process has (measured: no handle, error 87), the largest
-        # and one of ten digits with leading zeros among them: whole
+        # Ids no process has, the largest and one of ten digits with
+        # leading zeros among them: Windows cannot give their session, so
+        # Setup takes Garim for gone (garim.iss, AskHostToClose); whole
         # arguments, so no update-arguments refusal.
         foreach ($id in '4294967292', '4294967295', '0099999996') {
             $run = Invoke-Update $standInHigh.Setup (New-UpdateEventName) $id

@@ -1593,8 +1593,9 @@ end;
 // between that query and the open is opened and then only asked its
 // session.) A failed first query is taken for a process that has gone (its
 // error is not known): nothing is asked or started, and if it lives the
-// last probe finds its file held. Wherever host-not-asked would be the
-// answer, a process that has ended meanwhile is gone instead. No Exit
+// last probe finds its file held. Where the program is not the
+// installed host, or its event cannot be opened or set, a process that
+// has ended meanwhile is gone instead. No Exit
 // stands anywhere in this function, so each handle's finally runs and the
 // process is closed before the last probe.
 function AskHostToClose(const EventName: String; HostId: Cardinal): String;
@@ -2731,8 +2732,8 @@ end;
 // whoever started Setup, never elevated by it (ADR-0027). Visual Studio
 // Code's Inno Setup script starts Code again as the original user after
 // an install, from a postinstall entry (build/win32/code.iss L126 at
-// 281d13b). The start from DeinitializeSetup, also after a refusal or a
-// failed install, was measured (Windows 11 ARM64, Inno Setup 6.7.1,
+// 281d13b). The start from DeinitializeSetup after an install and after
+// a refusal was measured (Windows 11 ARM64, Inno Setup 6.7.1,
 // 2026-12-21): ExecAsOriginalUser there, in a Setup that had started
 // itself again elevated, started the program at medium integrity. By Inno
 // Setup's help the call may raise when the first process has gone: then,
