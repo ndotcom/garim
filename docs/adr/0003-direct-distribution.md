@@ -22,7 +22,9 @@ software without a revenue model to fund store fees and review cycles.
 - GPL source-availability duty is easiest to satisfy with release tags.
 - Opt-in, signature-verified update check (privacy invariant 3).
 - Still meet platform trust requirements: Developer ID + notarization on
-  macOS, Authenticode on Windows.
+  macOS, Authenticode on Windows. [Not for the first Windows release:
+  unsigned, maintainer 2026-12-21; ADR-0027. Entered by the coordinator
+  on 2026-12-21; wording to be reviewed by the maintainer.]
 
 ## Considered Options
 
@@ -91,6 +93,12 @@ needs `macos-dmg` alone and makes the draft holding no file, `attach` adds
 the four signed files, and the manifest is attached by `sign-update.yml`:
 ADR-0029's second amendment of that day and `docs/release.md`. What
 follows is the arrangement of 2026-12-09.]
+
+[Changed 2026-12-21: `publish` needs `macos-dmg`, `windows-setup` and
+`release-files`; `attach` adds the four macOS files and the x64 Setup with
+its `.sha256`; the manifest has a table per released target;
+`docs/release.md`. Entered by the coordinator; wording to be reviewed by
+the maintainer.]
 
 What a tag's run of `.github/workflows/release.yml` attaches: a DRAFT
 release that holds the signed update manifest `garim-update.txt` and

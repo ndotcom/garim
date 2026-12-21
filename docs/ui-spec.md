@@ -1146,6 +1146,94 @@ the grid's height happens to cut; no rule keeps a cut row in view, and
 a keyboard user learns of more rows by moving into them (the cursor's
 tile is brought into view).
 
+### 4.5 The update notice (Windows)
+
+Before Garim starts Setup without a press (ADR-0029's amendment of
+2026-12-21), it says so on the main screen. (Entered by the coordinator
+on 2026-12-21 from the UI lane's closed design; the sentences are drafts
+for the maintainer's wording review. Open with the maintainer: the
+row's place under the badge; their yes was to a row at the preview's top
+edge, which is where the badge is.)
+
+- **Where.** The main screen, Windows only. One row drawn over the
+  preview, 8 pt under the status badge, as wide as the preview, on the
+  bottom strips' own band (white text, the on-band button), four corners
+  rounded. 60 pt high at today's sizes: 27.5 % of the preview, from 18 %
+  to 46 % of its height. It never covers the badge, a strip at the
+  preview's bottom edge or a panel of the preview, and is drawn only
+  when it has room above the strip (the tallest strip leaves 37 pt of
+  picture between). The window's height and layout do not change: the
+  main screen has 30.75 pt of free height, less than a row beside the
+  preview needs.
+- **What it says.** "{version} 버전을 곧 설치해요." / "Installing
+  {version} in a moment." and one button, "이 버전 건너뛰기" / "Skip
+  this version". One row only: with "10.12.123" the English sentence and
+  button leave 11.8 pt to spare at the preview's width (the Korean
+  61.7), so a longer English text does not fit.
+- **When.** At most once per showing of the window (hidden to shown),
+  decided at that showing's first drawn pass with the input focus, and
+  only if that pass shows the main screen and: 자동 업데이트 is on; a
+  release build in its installed place; a Setup file ready; no Setup of
+  this Garim running; the version is not the stored one and the stored
+  value can be read; the count of readers is known, fresh and zero; the
+  window is not minimised; the session is not locked; none of Garim's
+  own dialogs is open; the preview shows no panel. A start of Garim
+  whose window is first drawn with the focus raises none (nothing is
+  ready then: the first check comes 30 seconds in); a window shown at a
+  start without the focus keeps its chance until it is first drawn with
+  the focus. Not again in the same showing once it was broken.
+- **How long.** 8 seconds of time in which the row was actually drawn;
+  every condition is asked at every step, and when one fails the row
+  goes and nothing is stored.
+- **What follows.** At 8 seconds the version is stored and Setup is
+  started as a press starts it (Windows' own prompt follows). "Skip this
+  version" stores the version and starts nothing. A press of Install on
+  the Version screen during the notice starts Setup at once.
+- **Assistive technology and keyboard.** The sentence is a label
+  announced politely, as a strip's text is; focus is not moved to the
+  row; the button is named by its text and sits in the tab order after
+  the bar's controls and before the strip's control.
+- **Cost.** For those 8 seconds the user cannot check their own face in
+  the preview under the row; the badge above and the strip below still
+  tell; nothing of what is sent changes.
+
+### 4.6 A copy that cannot update itself (macOS)
+
+A release Garim that does not run from `/Applications/Garim.app` goes
+on covering with the installed Garim Camera and says that it cannot
+update itself (ADR-0012's amendment of 2026-12-21; the alternatives and
+the precedent against are there). It is such a copy when macOS runs it
+from the disk image, or from a random read-only place because it was
+copied by anything but a drag in Finder, or under another name or in
+another folder. (Entered by the coordinator on 2026-12-21 from the UI
+lane's closed design; the sentences are drafts for the maintainer's
+wording review.)
+
+- **The strip** (`state-strip-cannot-update`), in the preview's strip:
+  "이 가림은 스스로 업데이트할 수 없어요. 설정의 버전 화면에서 방법을 볼 수
+  있어요" / "This copy of Garim can't update itself. Settings, then
+  Version, says what to do" (no final full stop, as every two-sentence
+  strip). Shown while the install place was read and is not
+  `/Applications/Garim.app`, on the rows "face covered" and "nobody",
+  after the background's, the mask's and the own-cover's notes and
+  before the guide (one strip at a time; a note about the picture comes
+  first); not while a program reads Garim Camera; cleared, as the guide
+  is, while the picture is held. Its close puts it away for the run.
+  It has a close and no button.
+- **Where it is not shown.** The place is read only on a Mac that is
+  offered the update and whose check of its own signature passed, so a
+  bare executable, a development bundle and an Intel Mac show nothing.
+  The tray says nothing.
+- **The Version screen's line** stands always while the rule holds
+  (7.1).
+- **Windows** already tells: a copy outside its installed place says on
+  its Version screen that it does not check by itself (7.1); nothing
+  changes there.
+- **Limits.** A user who closes the strip, or for whom another strip
+  lasts, sees only the Version line. A Garim at
+  `/Applications/Garim.app` that its user cannot write also never
+  updates and says so only when a newer version is found.
+
 ## 5. Tray menu (native, all platforms)
 
 State sentence (disabled item) · 가리는 방식 ▸ · 가림 열기 · 설정 · 도움말 ·
@@ -1229,7 +1317,7 @@ theme the band is black on the layer's #16171b.
 | Language (the group's title is the English word in every window language, with a globe mark before it: the maintainer's choice of 2026-12-14; a select, see "The select" under this table) | 시스템 언어 따르기 (default, first) / each shipped language by its own name, the same in every window language: "English", "한국어". The pseudo locale is never listed. A change applies the next time Garim opens: no string of the running window changes, and while the stored choice gives another language than the running one the note "다음에 가림을 열 때 바뀌어요." is shown under the group |
 | 가림을 트레이에 계속 두기 | off (default): Garim starts when an app reads Garim Camera and quits 30 s after the last one leaves, unless the user started it or opened its window. On: Garim starts at login and stays; registered only once Garim Camera is installed (ADR-0012) |
 | Garim Camera | status ("정상 작동 중") · 고치기 · 제거 (disabled while an app is connected) |
-| 자동 업데이트 (macOS only; after 언어) | 켜기 (default) / 끄기; "Automatic updates": "On" / "Off". While on, Garim asks about once a day whether a newer version exists (7.1; ADR-0029). The key `auto-update` is read and written on every system and has an effect on macOS only. Until the install is built it checks and tells only. (Entered by the coordinator on 2026-12-13; wording to be reviewed by the maintainer.) |
+| 자동 업데이트 (macOS and Windows; after 언어) | 켜기 (default) / 끄기; "Automatic updates": "On" / "Off". While on, Garim asks about once a day whether a newer version exists (7.1; ADR-0029). The key `auto-update` is read and written on every system and has an effect on macOS and, in a release build that runs from its installed place, on Windows; on Linux it has none. On Windows, in a release build that runs from its installed place, the row carries one sentence, drawn as the settings list's note: "가림이 새 버전을 스스로 받아요. 창을 열면 알려 드린 뒤 Windows에 설치를 요청해요." / "Garim downloads new versions by itself. When you open its window it says so, then asks Windows to install." (id `settings-auto-update-windows`; a draft), and what follows is in 4.5. (Entered by the coordinator on 2026-12-13; the Windows part on 2026-12-21; wording to be reviewed by the maintainer.) |
 | 가림을 만든 이유 | opens its screen (7.1); a chevron at its right |
 | 만든이 | opens its screen (7.1); a chevron |
 | 버전 | opens its screen (7.1); the version at its right, then the chevron |
@@ -1608,9 +1696,10 @@ view for the system's double-click interval after it is shown; the same
 fixed value as the camera select's guard in 7.)
 
 - The update check (ADR-0026, ADR-0029; Garim downloads and installs
-  nothing; on macOS it also checks by itself about once a day while the
-  setting 자동 업데이트 is on, see below; on Windows and Linux only a press
-  checks). At the end of the 버전 row stands one button,
+  nothing; on macOS, and on Windows in a release build that runs from
+  its installed place, it also checks by itself about once a day while
+  the setting 자동 업데이트 is on, see below and 4.5; on Linux, and on
+  any other Windows copy, only a press checks). At the end of the 버전 row stands one button,
   지금 확인 ("Check now"); one press makes one check. Under the row, the
   sentence that is also the button's accessible description: "누르면
   GitHub에 새 버전이 있는지 한 번 물어봐요. 이때 GitHub와 인증서를 확인해
@@ -1711,11 +1800,27 @@ fixed value as the camera select's guard in 7.)
   ending in the version after a colon where the sentence would need a
   particle on it:
   - Not possible here, no button: "새 버전이 나왔어요: <x.y.z>. 이
-    Mac에서는 가림이 설치할 수 없어요."; "… 응용 프로그램 폴더에 있을
-    때만 설치할 수 있어요."; "… Garim Camera를 켜면 설치할 수 있어요."
-    (no install button without a switched-on camera extension, also for
-    a press); "… 이 위치의 가림은 바꿀 수 없어요."; "… 이 가림은 새
-    버전을 설치할 수 없어요.".
+    Mac에서는 가림이 설치할 수 없어요."; "… Garim Camera를 켜면 설치할
+    수 있어요." (no install button without a switched-on camera
+    extension, also for a press); "… 이 위치의 가림은 바꿀 수 없어요.";
+    "… 이 가림은 새 버전을 설치할 수 없어요." (`about-install-not-this-copy`;
+    it is also the line of a Garim that does not run from
+    `/Applications/Garim.app`, whose own line (the next item) says what
+    to do; on the screen that line stands above the status line).
+  - A copy that cannot update itself (macOS; ADR-0012's amendment of
+    2026-12-21): while the install place was read and is not
+    `/Applications/Garim.app`, one line stands under the sentence about
+    checking, whatever the strip's close (4.6) and whether or not a
+    newer version was found: "이 가림은 스스로 업데이트할 수 없어요.
+    가림을 종료하고, 내려받은 Garim 디스크 이미지를 열어 거기 있는 가림을
+    응용 프로그램 폴더로 끌어 옮긴 뒤(이미 있으면 바꾸기) 거기서 다시
+    여세요." / "This copy of Garim cannot update itself. Quit Garim,
+    open the Garim disk image you downloaded, drag Garim from it into
+    the Applications folder (replace the one there), then open it from
+    there." It fits at the window's minimum height (32 pt to spare
+    under the bare-face strip, measured in the pseudo locale). (Entered
+    by the coordinator on 2026-12-21; drafts for the maintainer's
+    wording review.)
   - Offered, with the button (automatic update off, the extension
     switched on): "새 버전이 나왔어요: <x.y.z>. 지금 설치를 누르면
     받아서 설치해요.".

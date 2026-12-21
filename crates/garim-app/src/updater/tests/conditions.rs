@@ -51,6 +51,17 @@ fn both(snapshot: &Snapshot) -> (Result<(), Blocked>, Result<(), Blocked>) {
 }
 
 #[test]
+fn a_place_runs_from_applications_exactly_when_in_applications() {
+    for in_applications in [false, true] {
+        let place = Place {
+            in_applications,
+            ..holding().place
+        };
+        assert_eq!(place.runs_from_applications(), in_applications);
+    }
+}
+
+#[test]
 fn everything_holding_lets_both_go_on() {
     assert_eq!(both(&holding()), (Ok(()), Ok(())));
 }

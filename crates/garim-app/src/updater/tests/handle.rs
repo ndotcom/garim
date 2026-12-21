@@ -19,7 +19,7 @@ use crate::updater::manifest::{Payload, PayloadError, Payloads, ReadError, Targe
 const MAC: Option<Target> = Some(Target::MacosArm64);
 use crate::updater::{
     Asked, Automatic, FailureKind, Found, Get, KEYS, QUIET_LOG_TARGETS, Reply, SelfOff,
-    SelfVerdict, Team, Trigger, UpdateHandle, UpdateState, Version, may_check, outcome,
+    SelfVerdict, Team, Trigger, Unasked, UpdateHandle, UpdateState, Version, may_check, outcome,
     product_keys,
 };
 
@@ -74,6 +74,7 @@ fn handle_with(
     let handle = UpdateHandle::with(
         true,
         MAC,
+        Unasked::BySelfCheck,
         keys,
         "0.1.0",
         Box::new(move || {
@@ -110,6 +111,7 @@ fn answering(body: &'static [u8], running: &str) -> UpdateHandle {
     UpdateHandle::with(
         true,
         MAC,
+        Unasked::BySelfCheck,
         keys(),
         running,
         Box::new(move || Box::new(Answer { body, gate: None })),
@@ -123,6 +125,7 @@ fn the_finished_count_starts_at_zero() {
     let none = UpdateHandle::with(
         true,
         MAC,
+        Unasked::BySelfCheck,
         Vec::new(),
         "0.1.0",
         Box::new(|| Box::new(Panics)),
@@ -356,6 +359,14 @@ impl Get for Recorder {
 /// A handle that is `offered` the automatic check, whose requests are
 /// recorded, the record and the count of checks made.
 fn recorded(offered: bool) -> (UpdateHandle, Arc<Mutex<Vec<String>>>, Arc<AtomicUsize>) {
+    recorded_with(offered, Unasked::BySelfCheck)
+}
+
+/// [`recorded`] with the unasked check decided by `unasked`.
+fn recorded_with(
+    offered: bool,
+    unasked: Unasked,
+) -> (UpdateHandle, Arc<Mutex<Vec<String>>>, Arc<AtomicUsize>) {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let record = Arc::clone(&asked);
     let made = Arc::new(AtomicUsize::new(0));
@@ -363,6 +374,7 @@ fn recorded(offered: bool) -> (UpdateHandle, Arc<Mutex<Vec<String>>>, Arc<Atomic
     let handle = UpdateHandle::with(
         offered,
         MAC,
+        unasked,
         keys(),
         "0.1.0",
         Box::new(move || {
@@ -453,6 +465,58 @@ fn a_scheduled_ask_with_each_off_verdict_is_refused_and_sends_nothing() {
         refused_and_silent(&handle, &made, true);
         assert!(asked.lock().unwrap().is_empty(), "{off:?}");
     }
+}
+
+/// A started ask on `handle` ends: the state goes to `Checking`, then one
+/// check ends.
+fn started_and_ended(handle: &UpdateHandle, trigger: Trigger) {
+    let woken = snapshots_on_wake(handle);
+    assert_eq!(handle.check(trigger, true), Asked::Started);
+    assert_eq!(woken.recv().unwrap(), (UpdateState::Checking, 0));
+    assert_eq!(woken.recv().unwrap().1, 1);
+}
+
+/// A copy that may not check unasked (on Windows: one not in place, or a
+/// development build) refuses the schedule whatever the self-check says,
+/// and still takes a press.
+#[test]
+fn a_fixed_false_handle_refuses_a_scheduled_check_and_takes_a_pressed_one() {
+    let (handle, asked, made) = recorded_with(true, Unasked::Fixed(false));
+    handle.self_check().set(passed());
+    assert!(!handle.unasked_allowed());
+    refused_and_silent(&handle, &made, true);
+    assert!(asked.lock().unwrap().is_empty());
+    started_and_ended(&handle, Trigger::Press);
+    assert_eq!(made.load(Ordering::SeqCst), 1);
+}
+
+/// A copy fixed to check unasked takes the schedule with no self-check
+/// verdict at all (Windows has no self-check).
+#[test]
+fn a_fixed_true_handle_takes_a_scheduled_check() {
+    let (handle, _, made) = recorded_with(true, Unasked::Fixed(true));
+    assert_eq!(handle.self_check().verdict(), SelfVerdict::Pending);
+    assert!(handle.unasked_allowed());
+    started_and_ended(&handle, Trigger::Schedule);
+    assert_eq!(made.load(Ordering::SeqCst), 1);
+}
+
+/// By the self-check, the schedule is refused while the verdict is not
+/// `Passed` and taken once it is.
+#[test]
+fn by_self_check_the_handle_asks_the_verdict() {
+    let (handle, _, made) = recorded_with(true, Unasked::BySelfCheck);
+    assert!(!handle.unasked_allowed());
+    refused_and_silent(&handle, &made, true);
+    handle
+        .self_check()
+        .set(SelfVerdict::Off(SelfOff::NoTeamEntry));
+    assert!(!handle.unasked_allowed());
+    let (handle, _, made) = recorded_with(true, Unasked::BySelfCheck);
+    handle.self_check().set(passed());
+    assert!(handle.unasked_allowed());
+    started_and_ended(&handle, Trigger::Schedule);
+    assert_eq!(made.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -699,14 +763,16 @@ fn the_products_keys_refuse_what_the_test_key_signed() {
 #[test]
 fn the_products_handle_starts_idle() {
     for offered in [false, true] {
-        assert_eq!(UpdateHandle::new(offered, MAC).state(), UpdateState::Idle);
+        let handle = UpdateHandle::new(offered, MAC, Unasked::BySelfCheck);
+        assert_eq!(handle.state(), UpdateState::Idle);
     }
 }
 
 #[test]
 fn a_press_on_the_products_handle_in_a_test_panics() {
-    let pressed =
-        std::panic::catch_unwind(|| UpdateHandle::new(false, MAC).check(Trigger::Press, true));
+    let pressed = std::panic::catch_unwind(|| {
+        UpdateHandle::new(false, MAC, Unasked::BySelfCheck).check(Trigger::Press, true)
+    });
     let payload = pressed.expect_err("a press on the product's handle went on");
     assert_eq!(
         payload.downcast_ref::<&str>(),
@@ -953,6 +1019,7 @@ fn a_newer_check_keeps_the_file_of_the_handles_target() {
         let handle = UpdateHandle::with(
             true,
             target,
+            Unasked::BySelfCheck,
             keys(),
             "0.1.0",
             Box::new(|| Box::new(Panics)),

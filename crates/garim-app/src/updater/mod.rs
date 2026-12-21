@@ -11,8 +11,9 @@
 //! Invariant: nothing here connects unless [`UpdateHandle::check`] is
 //! called with a trigger [`may_check`] allows, and only after the key list
 //! holds keys. A press always may; the schedule only where the system
-//! offers the automatic check, while the user's setting is on and the
-//! check at start has passed. Nothing about a check is written anywhere;
+//! offers the automatic check, while the user's setting is on and this
+//! copy may check unasked ([`Unasked`]: on macOS the check at start has
+//! passed). Nothing about a check is written anywhere;
 //! the last verified answer (its version, its date and the signed macOS
 //! file's name, size and hash) is kept in memory for the run only. A
 //! check sends one GET of a fixed address (no version, no id), the same
@@ -247,8 +248,22 @@ pub struct Automatic {
     pub offered: bool,
     /// Whether the user's setting 자동 업데이트 is on, as it stands at the ask.
     pub setting_on: bool,
-    /// Whether the check at start has passed ([`SelfVerdict::Passed`]).
+    /// Whether this copy may check unasked
+    /// ([`UpdateHandle::unasked_allowed`]: on macOS, whether the check at
+    /// start has passed).
     pub passed: bool,
+}
+
+/// What decides whether this copy may check, and download, without a
+/// press (ADR-0029): fixed for the run when the handle is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unasked {
+    /// The check at start decides: only a [`SelfVerdict::Passed`] verdict
+    /// allows it (macOS, the one system whose signature that check reads).
+    BySelfCheck,
+    /// Decided by the copy itself, for the whole run (Windows: a release
+    /// build that runs from its installed place; Linux: never).
+    Fixed(bool),
 }
 
 /// Whether `trigger` may start a check. Every attempt passes this one
@@ -453,6 +468,8 @@ struct Shared {
     offered: bool,
     /// Which table of a newer manifest this build keeps; fixed for the run.
     target: Option<Target>,
+    /// What decides a check nobody pressed for; fixed for the run.
+    unasked: Unasked,
 }
 
 impl Shared {
@@ -516,16 +533,18 @@ impl UpdateHandle {
     /// the real client; `offered` says whether this system offers the
     /// automatic check (`platform::auto_update`), and `target` which table
     /// of a newer manifest this build keeps (`platform::manifest_target`;
-    /// `None` keeps none). Decodes the keys and
+    /// `None` keeps none), and `unasked` what decides a check nobody pressed
+    /// for (`platform::unasked_by`). Decodes the keys and
     /// nothing else: no client, provider or verifier is built until a check
     /// runs. A key that does not decode makes the handle
     /// [`UpdateState::Unavailable`]. In the crate's own test build its
     /// client and its thread start panic, so no unit test can reach the
     /// network through it.
-    pub fn new(offered: bool, target: Option<Target>) -> UpdateHandle {
+    pub fn new(offered: bool, target: Option<Target>, unasked: Unasked) -> UpdateHandle {
         UpdateHandle::build(
             offered,
             target,
+            unasked,
             product_keys(),
             env!("CARGO_PKG_VERSION"),
             product_make_get(),
@@ -538,17 +557,19 @@ impl UpdateHandle {
     pub(crate) fn with(
         offered: bool,
         target: Option<Target>,
+        unasked: Unasked,
         keys: Vec<PublicKey>,
         running: &str,
         make_get: MakeGet,
         spawn: Spawn,
     ) -> UpdateHandle {
-        UpdateHandle::build(offered, target, keys, running, make_get, spawn)
+        UpdateHandle::build(offered, target, unasked, keys, running, make_get, spawn)
     }
 
     fn build(
         offered: bool,
         target: Option<Target>,
+        unasked: Unasked,
         keys: Vec<PublicKey>,
         running: &str,
         make_get: MakeGet,
@@ -573,6 +594,7 @@ impl UpdateHandle {
             self_check: SelfCheck::default(),
             offered,
             target,
+            unasked,
         };
         UpdateHandle {
             shared: Arc::new(shared),
@@ -614,7 +636,7 @@ impl UpdateHandle {
         let automatic = Automatic {
             offered: self.shared.offered,
             setting_on,
-            passed: matches!(self.shared.self_check.verdict(), SelfVerdict::Passed { .. }),
+            passed: self.unasked_allowed(),
         };
         if !may_check(trigger, automatic) {
             return Asked::Refused;
@@ -648,6 +670,24 @@ impl UpdateHandle {
     /// check without end; it must not.
     pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
         *lock(&self.shared.wake) = Some(wake);
+    }
+
+    /// Whether this copy may check without a press, as the gate reads it
+    /// now: by [`Unasked::BySelfCheck`], whether the check at start's
+    /// verdict is [`SelfVerdict::Passed`] (pending or off: no); by
+    /// [`Unasked::Fixed`], its value. Never fails.
+    pub fn unasked_allowed(&self) -> bool {
+        match self.shared.unasked {
+            Unasked::BySelfCheck => {
+                matches!(self.shared.self_check.verdict(), SelfVerdict::Passed { .. })
+            }
+            Unasked::Fixed(allowed) => allowed,
+        }
+    }
+
+    /// What decides this handle's unasked check, as it was made.
+    pub(crate) fn unasked(&self) -> Unasked {
+        self.shared.unasked
     }
 
     /// The holder of the check at start's verdict: every handle cloned from

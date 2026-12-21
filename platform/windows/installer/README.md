@@ -108,17 +108,24 @@ names. Their build compiles `src/garim-camera.rc.in`
 
 ## Release builds
 
-The release workflow (`.github/workflows/release.yml`) builds the two setup
-programs in its job `windows-setup`, one row per architecture, runs the
-installer's tests on them (the same tests as CI's, without the compile-only
-step) and uploads the very files the tests installed, upgraded and removed,
-as the artifacts `archive-windows-x64` and `archive-windows-arm64`: a
-workflow artifact of every run, on a tag's push and on a manual run
-alike. The workflow's `publish` job does not attach them: the first
-release is macOS only (`docs/roadmap.md`), and when Windows is released its Setups are attached with
-a checksum written by the tool that made them (ADR-0003's amendment of
-2026-12-09). They are unsigned builds of whatever commit the run was
-started on.
+The release workflow (`.github/workflows/release.yml`) builds the x64
+setup program in its job `windows-setup`, runs the installer's tests on it
+(the same tests as CI's, without the compile-only step) and uploads the
+very file the tests installed, upgraded and removed, with its `.sha256`,
+as the artifact `archive-windows-x64`: a workflow artifact of every run,
+on a tag's push and on a manual run alike. The tests record the release
+Setup's SHA-256 right after they build it (`release-built.sha256`, beside
+`release\`), and the job's next step refuses a Setup whose hash differs
+from that record, writes the `.sha256` and hands the hash on as the job's
+output. On a tag's push the workflow's `attach` job compares the
+downloaded Setup with that output and attaches the Setup and its `.sha256`
+to the draft release with the macOS files; the hash is also the input
+`setup_x64_sha256` of `sign-update.yml`, which puts the Setup into the
+signed update manifest (`docs/release.md`; ADR-0003's amendment of
+2026-12-09). The ARM64 setup program is not released and not built by this
+workflow: CI's `installer` job builds and tests it on `windows-11-arm`,
+and `docs/release.md` says how that job's result is read before a tag.
+The Setup is an unsigned build of whatever commit the run was started on.
 
 The setup programs are not Authenticode-signed.
 

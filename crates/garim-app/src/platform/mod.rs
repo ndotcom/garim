@@ -179,11 +179,35 @@ pub const fn reader_demand(system: System) -> bool {
 
 /// Whether, on `system`, Garim offers to check for a newer version by
 /// itself (ADR-0029): the setting 자동 업데이트 is shown and the schedule
-/// runs. macOS: yes, the one system whose signature the check at start
-/// verifies. Windows and Linux: no; there only a press of the button on
-/// 버전 asks. The window and `main` pass the answer on as a value.
+/// runs. macOS and Windows: yes; whether this copy may then check without
+/// a press is [`unasked_by`]'s answer. Linux: no; there only a press of the
+/// button on 버전 asks. The window and `main` pass the answer on as a
+/// value.
 pub const fn auto_update(system: System) -> bool {
-    matches!(system, System::Macos)
+    matches!(system, System::Macos | System::Windows)
+}
+
+/// Whether, on `system`, Settings says under 자동 업데이트 how Garim
+/// updates by itself: Windows only, where it downloads by itself and, when
+/// its window is opened, says so and then asks Windows to install. The
+/// window passes the answer to the settings view as the note's id.
+pub const fn auto_update_note(system: System) -> bool {
+    matches!(system, System::Windows)
+}
+
+/// What decides, on `system`, whether this copy may check and download
+/// without a press (ADR-0029), given whether it runs from its installed
+/// place (`in_place`, [`installed_place`]) and is a `release` build. macOS:
+/// its check at start. Windows: a release build in its installed place,
+/// fixed for the run (no check at start runs there). Linux: never. `main`
+/// hands the answer to the update handle.
+pub const fn unasked_by(system: System, in_place: bool, release: bool) -> crate::updater::Unasked {
+    use crate::updater::Unasked;
+    match system {
+        System::Macos => Unasked::BySelfCheck,
+        System::Windows => Unasked::Fixed(in_place && release),
+        System::Linux => Unasked::Fixed(false),
+    }
 }
 
 /// How long a shown window may go without a drawn pass before the keeper
@@ -2185,7 +2209,7 @@ fn open_held_class(error: &io::Error) -> OpenHeld {
 /// on Apple silicon (ADR-0029). An x86-64 build, under Rosetta too, is
 /// not offered.
 pub(crate) fn update_offered(system: System) -> bool {
-    auto_update(system) && cfg!(target_arch = "aarch64")
+    matches!(system, System::Macos) && cfg!(target_arch = "aarch64")
 }
 
 /// The product's check of an unpacked or installed update bundle `app`
@@ -2398,6 +2422,29 @@ mod install_place_tests {
         ] {
             assert!(!in_applications(Path::new(exe)), "{exe}");
         }
+    }
+
+    /// Every copy the window tells that it cannot update itself: one in a
+    /// folder of Applications, a renamed one, one on the opened disk image,
+    /// one in a home Applications, a translocated one, one started through
+    /// the data volume's spelling, a link at `/Applications/Garim.app`
+    /// (passed as its canonical path, elsewhere) and a bare executable.
+    #[test]
+    fn every_copy_that_cannot_update_itself_is_not_in_applications() {
+        for exe in [
+            "/Applications/Utilities/Garim.app/Contents/MacOS/garim-app",
+            "/Applications/Garim 2.app/Contents/MacOS/garim-app",
+            "/Volumes/Garim/Garim.app/Contents/MacOS/garim-app",
+            "/Users/someone/Applications/Garim.app/Contents/MacOS/garim-app",
+            "/private/var/folders/ab/xyz/T/AppTranslocation/0A1B2C3D-4E5F/d/Garim.app/Contents/MacOS/garim-app",
+            "/System/Volumes/Data/Applications/Garim.app/Contents/MacOS/garim-app",
+            "/Users/someone/Downloads/Garim.app/Contents/MacOS/garim-app",
+            "/Users/someone/garim/target/debug/garim-app",
+        ] {
+            assert!(!in_applications(Path::new(exe)), "{exe}");
+        }
+        let installed = "/Applications/Garim.app/Contents/MacOS/garim-app";
+        assert!(in_applications(Path::new(installed)));
     }
 
     /// A made scratch directory and a file in it.
@@ -3793,13 +3840,52 @@ mod tests {
     }
 
     #[test]
-    fn only_macos_offers_the_automatic_update_check() {
+    fn auto_update_table() {
         for (system, on) in [
             (System::Macos, true),
-            (System::Windows, false),
+            (System::Windows, true),
             (System::Linux, false),
         ] {
             assert_eq!(auto_update(system), on, "{system:?}");
+        }
+    }
+
+    /// Only Windows says under 자동 업데이트 how Garim updates by itself.
+    #[test]
+    fn auto_update_note_table() {
+        for (system, on) in [
+            (System::Macos, false),
+            (System::Windows, true),
+            (System::Linux, false),
+        ] {
+            assert_eq!(auto_update_note(system), on, "{system:?}");
+        }
+    }
+
+    /// macOS asks its self-check whatever the copy; Windows checks unasked
+    /// only from its installed place in a release build; Linux never.
+    #[test]
+    fn unasked_by_table() {
+        use crate::updater::Unasked;
+        for in_place in [false, true] {
+            for release in [false, true] {
+                let at = (in_place, release);
+                assert_eq!(
+                    unasked_by(System::Macos, in_place, release),
+                    Unasked::BySelfCheck,
+                    "{at:?}"
+                );
+                assert_eq!(
+                    unasked_by(System::Windows, in_place, release),
+                    Unasked::Fixed(in_place && release),
+                    "{at:?}"
+                );
+                assert_eq!(
+                    unasked_by(System::Linux, in_place, release),
+                    Unasked::Fixed(false),
+                    "{at:?}"
+                );
+            }
         }
     }
 

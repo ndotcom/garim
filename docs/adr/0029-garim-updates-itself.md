@@ -1946,8 +1946,12 @@ asked.**
   **The chance:** at most one notice per showing of the window,
   decided at that showing's first drawn pass with the input focus,
   whatever screen is shown then; a notice begins only on the main
-  screen. None at a start of Garim (the update directory is swept at
-  start and the first check comes 30 seconds in); none for a window
+  screen. A start of Garim whose window is first drawn with the focus
+  raises none (the update directory is swept at start and the first
+  check comes 30 seconds in, so nothing is ready then); a window shown
+  at a start without the focus keeps its chance until it is first drawn
+  with the focus, so that a notice is never spent on a window nobody is
+  looking at; none for a window
   that was only minimised and restored; a window left open raises
   nothing until it has been hidden and opened again.
   **The conditions** (every condition of a press: the installed
@@ -2143,6 +2147,12 @@ exit codes 2 and 5 and the suppressed boxes' defaults (source only); the
 roll-back's reach; the host not holding its filters while capturing;
 the host's worst exit time with a camera and a reader; how late Windows
 releases a dead process's instance lock.
+
+[0.1.0's manifest has no `windows-arm64` table.] [For Windows the signed
+hash is `windows-setup`'s `setup_sha256`, compared by `release-files` and
+`attach`, given to `sign-update.yml` as `setup_x64_sha256`;
+`docs/release.md`.] (These two brackets entered by the coordinator on
+2026-12-21; wording to be reviewed by the maintainer.)
 
 (Entered by the coordinator; wording to be reviewed by the maintainer.)
 

@@ -13,7 +13,9 @@
 //!
 //! Pacing (no sleep, no clock): deliver one frame, wait on the observer
 //! until one more frame was sent, assert, deliver the next. The guard of
-//! every wait only fails a test that would otherwise hang.
+//! every wait of the test thread only fails a test that would otherwise
+//! hang. Neither a scripted stage's `Probe` hold nor a scripted step's wait
+//! at a `Gate` has a guard: each lasts until the test releases or opens it.
 
 use std::num::NonZeroU8;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -45,7 +47,9 @@ use garim_vcam::{ReaderCount, SessionState, Signals, VirtualCamera as _};
 use garim_vision::hooks::{FaceSpec, eye_distances, plausible_face};
 use garim_vision::{Detection, LandmarkCrop, SegmenterKind};
 
-/// Bounds every wait; reaching it fails the test.
+/// Bounds every wait of the test thread; reaching it fails the test.
+/// Neither a `Probe` hold nor a scripted step's wait at a `Gate` is bounded
+/// by it; see `Probe::hold` and `Gate::wait`.
 pub const GUARD: Duration = Duration::from_secs(5);
 
 pub const WIDTH: u32 = 128;
@@ -825,31 +829,22 @@ impl Probe {
         });
     }
 
-    /// Blocks until the test releases this hold.
+    /// Blocks the scripted stage's thread until the test releases this
+    /// hold ([`Probe::release`] or `release_all`); no time ends it. The
+    /// product catches a panic on its threads and answers it (a detector's
+    /// or landmarker's restarts the stages and makes inference unavailable,
+    /// a cover's drops the frame and rebuilds the cover, a preparation's
+    /// clears its mark, a segmenter's is taken as a failed run, or as a
+    /// failed build when it was building), so a time limit here would turn
+    /// a slow machine into another scenario than the one the test scripted.
+    ///
+    /// A test that never releases a hold still ends: its own next wait
+    /// fails after [`GUARD`], and the harness's and the feed's drop then
+    /// call `release_all` (also on an unwinding test). The one shape left
+    /// to the runner's timeout: a call on the test thread that joins the
+    /// output thread (a stop) while a cover is held and before it is
+    /// released, since the cover runs on the output thread.
     fn hold(&self) {
-        let mut state = self.lock();
-        let index = state.holds;
-        state.holds += 1;
-        self.changed.notify_all();
-        let (guard, wait) = self
-            .changed
-            .wait_timeout_while(state, GUARD, |state| state.releases <= index)
-            .unwrap_or_else(PoisonError::into_inner);
-        drop(guard);
-        assert!(!wait.timed_out(), "a held stage was never released");
-    }
-
-    /// [`Probe::hold`] with no time limit: the scripted PREPARATION's hold.
-    /// A held preparation's subject is often "it never returns", and the
-    /// guard's panic would END the preparation, which the product answers
-    /// (its mark cleared, a later loop asks again) and so changes what the
-    /// test observes once the test runs longer than the guard. Nothing is
-    /// left parked: the test releases it, or the harness's drop does
-    /// (`release_all`, also on an unwinding test). What is given up: a
-    /// regression in which a stop WAITS for a held preparation now fails at
-    /// nextest's slow-test limit, not after the guard. The other stages'
-    /// holds keep the guard.
-    fn hold_until_released(&self) {
         let mut state = self.lock();
         let index = state.holds;
         state.holds += 1;
@@ -2096,14 +2091,19 @@ impl Setup {
         // The output thread calls the camera factory first, and sends the
         // start-up neutral frame right after it. With the preview on, the
         // factory waits until the harness has asked for pictures, so that
-        // frame has one. The wait is bounded: if `Pipeline::start` fails
-        // after spawning the output thread, its drop joins that thread while
-        // the sender is still held here. `start_loop` does not come here.
+        // frame has one. Nothing bounds the wait: the harness's send ends it,
+        // and so does the sender's drop, which comes before the pipeline's
+        // when a panic falls between the start and the send (see the
+        // re-binding of `release` below). One
+        // path is left to the runner's timeout: `Pipeline::start` failing
+        // after the output thread's spawn because a later thread cannot be
+        // spawned; its drop then joins that thread while the sender is
+        // still held here. `start_loop` does not come here.
         let (release, gate) = mpsc::channel::<()>();
         let gated = self.preview == Preview::On;
         let make_camera = move || {
             if gated {
-                let _ = gate.recv_timeout(GUARD);
+                let _ = gate.recv();
             }
             if let Some(report) = output_report {
                 let _ = report.send(("output", platform::current_thread_class()));
@@ -2150,6 +2150,10 @@ impl Setup {
             ),
         };
         let mut pipeline = started.unwrap();
+        // Declared after `pipeline`, so that when a panic falls between here
+        // and the send below it drops first and the camera factory's wait
+        // ends before the pipeline's drop joins the output thread.
+        let release = release;
         let preview = pipeline.take_preview();
         if let Some(reader) = preview.as_ref().filter(|_| !self.preview_wanted_late) {
             reader.want(true);
@@ -2227,6 +2231,10 @@ pub struct Feed {
     pub made: Made,
     pub detector: Arc<Probe>,
     pub cover: Arc<Probe>,
+    /// Kept only to be released on close: a hold scripted on it would
+    /// otherwise park the inference thread until the process ends.
+    landmarker: Arc<Probe>,
+    segmenter: Arc<Probe>,
     clock: Arc<AtomicU64>,
 }
 
@@ -2289,8 +2297,10 @@ impl Feed {
     /// Releases every hold and closes the capture, so the loop's threads
     /// can end.
     pub fn close(&mut self) {
+        self.segmenter.release_all();
         self.detector.release_all();
         self.cover.release_all();
+        self.landmarker.release_all();
         self.capture.close();
     }
 }
@@ -2341,21 +2351,27 @@ impl Gate {
         self.state.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Blocks until the gate is open.
+    /// Blocks the scripted step's thread until the test opens the gate; no
+    /// time ends the wait. A bound here would fire on a slow machine and
+    /// hand the product a panic it catches and reacts to, so the test would
+    /// run another scenario than the one it scripted. A test whose body
+    /// opens a gate binds an [`Opens`] for it, so that the gate is also
+    /// opened when the test leaves another way; a test that is stuck before
+    /// either is ended by the test runner's timeout.
     pub fn wait(&self) {
         let mut state = self.lock();
         state.1 += 1;
         self.state.1.notify_all();
-        let (guard, wait) = self
-            .state
-            .1
-            .wait_timeout_while(state, GUARD, |state| !state.0)
-            .unwrap_or_else(PoisonError::into_inner);
-        drop(guard);
-        assert!(!wait.timed_out(), "a gate was never opened");
+        drop(
+            self.state
+                .1
+                .wait_while(state, |state| !state.0)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
     }
 
-    /// Waits until something waits at the gate.
+    /// Waits, on the test thread, until something waits at the gate;
+    /// bounded by [`GUARD`].
     pub fn wait_entered(&self) {
         let state = self.lock();
         let (guard, wait) = self
@@ -2370,6 +2386,28 @@ impl Gate {
     pub fn open(&self) {
         self.lock().0 = true;
         self.state.1.notify_all();
+    }
+}
+
+/// Opens its gates when dropped. A test that makes a gate only its body
+/// opens binds one (`let _opens = Opens::of([gate.clone()]);`) AFTER the
+/// rig, harness or pipeline it protects: locals drop in reverse order, so
+/// the gates open first and no thread is left waiting at one when the
+/// protected value is dropped, also when the body ends early.
+#[must_use]
+pub struct Opens(Vec<Gate>);
+
+impl Opens {
+    pub fn of(gates: impl IntoIterator<Item = Gate>) -> Opens {
+        Opens(gates.into_iter().collect())
+    }
+}
+
+impl Drop for Opens {
+    fn drop(&mut self) {
+        for gate in &self.0 {
+            gate.open();
+        }
     }
 }
 
@@ -2419,8 +2457,9 @@ impl Setup {
             Ok(virtual_camera)
         };
         let (clock, read_clock) = scripted_clock(self.clock_panics_at, self.inference_clock_panics);
+        let segmenter = Probe::new(None);
         let make_segmenter = segmenter_factory(
-            &Probe::new(None),
+            &segmenter,
             (Arc::clone(&self.segment), self.multiclass_segment.clone()),
             Arc::clone(&self.segmenter_builds),
         );
@@ -2445,6 +2484,8 @@ impl Setup {
             made,
             detector,
             cover,
+            landmarker,
+            segmenter,
             clock,
         };
         Ok((pipeline, feed))
@@ -2615,7 +2656,7 @@ pub enum PrepareStep {
     Fail,
     Panic,
     /// Wait until released (one of the preparation probe's holds), with no
-    /// time limit ([`Probe::hold_until_released`]), then a segmenter.
+    /// time limit ([`Probe::hold`]), then a segmenter.
     Hold,
     /// Wait until released as `Hold` does, then panic (counted on the
     /// preparation's probe first, [`Probe::wait_panics`]).
@@ -2647,9 +2688,9 @@ pub fn preparation_factory(
             PrepareStep::Ready => {}
             PrepareStep::Fail => return Err(SEGMENT_FATAL),
             PrepareStep::Panic => panic!("scripted preparation panic"),
-            PrepareStep::Hold => probe.hold_until_released(),
+            PrepareStep::Hold => probe.hold(),
             PrepareStep::HoldThenPanic => {
-                probe.hold_until_released();
+                probe.hold();
                 probe.change(|state| state.panics += 1);
                 panic!("scripted preparation panic after its hold");
             }

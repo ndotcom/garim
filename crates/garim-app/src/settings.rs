@@ -498,12 +498,13 @@ pub fn save_guide_done(path: &Path) -> io::Result<()> {
     replace_table(path, dir, name, &table)
 }
 
-/// The key that holds the version a press of Install last tried to install
-/// on Windows. Written and read only by [`save_update_tried`] and
+/// The key that holds the version Garim last tried to install on Windows,
+/// by a press of Install or by itself. Written and read only by
+/// [`save_update_tried`] and
 /// [`load_update_tried`]; [`save`] keeps it as a key it does not write.
 const UPDATE_TRIED_KEY: &str = "update-tried";
 
-/// The version a press of Install last tried (key `update-tried`).
+/// The version last tried, or skipped, on Windows (key `update-tried`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tried {
     /// No file, or no such key.
@@ -516,8 +517,9 @@ pub enum Tried {
 }
 
 /// The key `update-tried` of the file at `path`. Never fails and logs
-/// nothing; see [`Tried`] for what each answer means. This build has no
-/// unattended start on Windows; the stored version is for it.
+/// nothing; see [`Tried`] for what each answer means. On Windows Garim's
+/// own download and start read it at start and after every store: the very
+/// version stored, or an answer that cannot be read, is left to a press.
 pub fn load_update_tried(path: &Path) -> Tried {
     let table = match read_table(path) {
         Ok(Some(table)) => table,
@@ -535,9 +537,9 @@ pub fn load_update_tried(path: &Path) -> Tried {
 
 /// Writes `update-tried = "<version>"` into the file at `path` and nothing
 /// else, in [`save_guide_done`]'s way: re-reads the table, sets that one
-/// key, replaces the file atomically. Written by a press of Install on
-/// Windows. This build has no unattended start on Windows; the stored
-/// version is for it ([`load_update_tried`]).
+/// key, replaces the file atomically. Written on Windows by a press of
+/// Install, by Garim's own start of Setup (before it starts, then read back
+/// with [`load_update_tried`]) and by a press of "Skip this version".
 ///
 /// # Errors
 ///

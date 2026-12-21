@@ -1343,6 +1343,12 @@ function Invoke-FullRun {
 
     Say '::group::build the variants'
     $release = New-Variant 'release' $Arch $version
+    # The release Setup's SHA-256 as built, before any test runs or touches
+    # it: the release workflow's hash step (release.yml, setup_hash) compares
+    # the Setup it uploads with this, so its bytes cannot change between the
+    # build and the upload unseen. 64 lower-case hex bytes, no line end, no
+    # BOM, beside release\ and not in it (that directory is uploaded).
+    [IO.File]::WriteAllText((Join-Path $OutDir 'release-built.sha256'), (Get-FileHash -LiteralPath $release.Setup -Algorithm SHA256).Hash.ToLowerInvariant(), (New-Object Text.UTF8Encoding $false))
     $test = New-Variant 'test' $Arch $version -TestHooks
     $holderHost = New-Variant 'test-holder-host' $Arch $version -TestHooks -WithHost $bareHolder
     $lower = New-Variant 'test-lower' $Arch '0.9.0' -TestHooks

@@ -484,16 +484,23 @@ that weakens one needs an ADR and explicit user approval.
   checks once, on every system (ADR-0026). On macOS Garim also checks by
   itself, about once a day, while the setting 자동 업데이트 is on (it is on
   by default and shown in Settings) and the running Garim's check of its
-  own signature at start has passed; on Windows and Linux it never
+  own signature at start has passed; on Windows it does the same in a
+  release build that runs from its installed place (ADR-0029's
+  amendment of 2026-12-21; maintainer that day, asked whether automatic
+  update is on or off by default on Windows: "켜짐"; entered by the
+  coordinator; wording to be reviewed by them); on Linux, and in any
+  other Windows copy, it never
   checks without a press (a value of the setting that cannot be read counts as off; a missing
   one as on) (ADR-0029; maintainer, 2026-12-11: "자동업데이트
   기본 활성화"; this sentence shown to them and accepted on 2026-12-13:
   "오케이"). A check is one request for the signed release file; it
   carries nothing about the user or the machine, and nothing is stored
   about when it was made, so under those conditions every start of
-  Garim asks once, 30 seconds in. One more kind of request, on macOS,
-  and only on the user's press of 지금 설치: the updater fetches the
-  update file that a signature-verified release file named, from
+  Garim asks once, 30 seconds in. One more kind of request, on macOS
+  and on Windows (there the file is the Setup of the build's own
+  target; #882), and only on the user's press of 지금 설치: the updater
+  fetches the update file that a signature-verified release file named,
+  from
   `https://github.com/ndotcom/garim/releases/download/v<version>/<file>`
   and its redirects under the check's host rule, with `User-Agent:
   Garim` and no identifier; like the check it tells GitHub that this
@@ -505,6 +512,26 @@ that weakens one needs an ADR and explicit user approval.
   press (ADR-0029, section 11, and its second amendment of 2026-12-17;
   entered by the coordinator on 2026-12-17 for slice G9b2; wording to
   be reviewed by them).
+  With automatic update on, on Windows (the default; a release build
+  in its installed place only; ADR-0029's amendment of 2026-12-21,
+  "Piece B"; the maintainer's words of that day are quoted there: the
+  update inside the application, on by default, with as few presses as
+  Windows allows; entered by the coordinator on 2026-12-21; wording to
+  be reviewed by them): a check that found a newer version makes one
+  download owed, by macOS's rule below, of the Setup file the verified
+  release file names for this build's target; it is not made for the
+  version that is the stored one, nor when the stored value cannot be
+  read, and one that still waits is dropped when the setting goes off.
+  Garim starts that Setup by itself only after it has said so: one
+  notice row on the main screen for 8 seconds in which it was actually
+  drawn, begun only when the window comes to be shown with the input
+  focus, the session not locked, and a count of Garim Camera's readers
+  that is known, fresh and zero; every condition is asked again at
+  every drawn pass, and when one fails nothing is started. Windows' own
+  prompt for the install follows; Garim does not answer it. One version
+  is stored in the settings file before the start, and Setup is not
+  started by itself again for that version; a press still installs it.
+  Starting Setup opens no connection.
   With automatic update on (macOS only; the default; ADR-0029's
   amendment of 2026-12-19; shown to the maintainer in plain words and
   approved on 2026-12-19: "응"; entered by the coordinator that day

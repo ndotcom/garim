@@ -697,3 +697,72 @@ proptest! {
         let _ = read_table(&file, &size, &sha256);
     }
 }
+
+/// The signing script is held to `setup-names.txt` by its own test; this
+/// holds the reader to the same lines, so the two cannot drift apart while
+/// both stay green.
+#[test]
+fn setup_names_agree_with_the_signing_script() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/updater/setup-names.txt");
+    // A Windows checkout may hold the file with CRLF.
+    let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+    let (mut accepted, mut refused) = (0, 0);
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        let (name, word) = line
+            .rsplit_once(' ')
+            .unwrap_or_else(|| panic!("no word: {line}"));
+        let accept = match word {
+            "accept" => true,
+            "refuse" => false,
+            _ => panic!("neither accept nor refuse: {line}"),
+        };
+        assert_eq!(is_setup_name(name), accept, "{line}");
+        if accept {
+            accepted += 1;
+        } else {
+            refused += 1;
+        }
+    }
+    assert!(accepted + refused >= 25, "{accepted} + {refused} lines");
+    assert!(accepted >= 1 && refused >= 1, "{accepted} / {refused}");
+}
+
+#[test]
+fn the_two_table_fixture_gives_each_target_its_file() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/updater/garim-update-two-tables-unsigned.txt");
+    // A Windows checkout may hold the file with CRLF.
+    let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+    let files = files_of(&text);
+    let mac = file("Garim-0.1.1-macos-arm64.zip", 12_345_678);
+    assert_eq!(files.of(Some(Target::MacosArm64)), Ok(mac.clone()));
+    assert_eq!(
+        files.of(Some(Target::WindowsX64)),
+        Ok(Payload::File {
+            file: "Garim-0.1.1-windows-x64-setup.exe".to_owned(),
+            size: 23_456_789,
+            sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_owned(),
+        })
+    );
+    assert_eq!(files.of(Some(Target::WindowsArm64)), Ok(Payload::None));
+    assert_eq!(macos_payload(text.as_bytes()), Ok(mac));
+}
+
+/// The fuzz seed is the fixture's bytes, and stays a seed the reader takes.
+#[test]
+fn the_two_table_seed_is_the_fixture_and_the_reader_takes_it() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let seed = std::fs::read(root.join("fuzz/seeds/update_manifest/two-tables-good")).unwrap();
+    let fixture =
+        std::fs::read(root.join("tests/fixtures/updater/garim-update-two-tables-unsigned.txt"))
+            .unwrap();
+    assert_eq!(seed, fixture);
+    let files = files_of(&String::from_utf8(seed).unwrap().replace("\r\n", "\n"));
+    for target in [Target::MacosArm64, Target::WindowsX64] {
+        assert!(
+            matches!(files.of(Some(target)), Ok(Payload::File { .. })),
+            "{target:?}"
+        );
+    }
+}

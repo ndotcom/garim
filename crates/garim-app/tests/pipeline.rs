@@ -467,6 +467,7 @@ fn a_capture_timeout_keeps_the_neutral_window_of_a_refused_frame() {
         ..Setup::default()
     }
     .start_with_detector(make);
+    let _opens = Opens::of(gates.clone());
     // Refused: the policy's neutral window runs to 100 ms + the grace period.
     harness.deliver(2, 100);
     refused.recv_timeout(GUARD).unwrap();
@@ -2579,6 +2580,7 @@ fn asking_a_loop_to_stop_before_its_output_starts_sends_at_most_the_start_neutra
     }
     .start_loop()
     .unwrap();
+    let _opens = Opens::of([gate.clone()]);
     gate.wait_entered();
     pipeline.request_stop();
     gate.open();
@@ -3141,6 +3143,7 @@ fn a_detector_restart_is_neutral_at_once_and_ends_the_hold() {
         ..Setup::default()
     }
     .start_with_detector(make);
+    let _opens = Opens::of(gates.iter().cloned());
     harness.deliver(1, 0);
     gates[1].wait_entered();
     harness.deliver(2, 10);
@@ -3872,6 +3875,7 @@ fn a_pair_made_before_an_inference_panic_is_sent_but_not_held() {
         ..Setup::default()
     }
     .start_with_detector(make);
+    let _opens = Opens::of(gates.iter().cloned());
     harness.deliver(1, 0);
     harness.cover.wait_held(1);
     harness.deliver(2, 10);
@@ -3903,6 +3907,7 @@ fn an_inference_panic_ends_the_hold() {
         ..Setup::default()
     }
     .start_with_detector(make);
+    let _opens = Opens::of(gates.iter().cloned());
     harness.deliver(1, 0);
     gates[1].wait_entered();
     harness.deliver(2, 10);

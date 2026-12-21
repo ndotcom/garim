@@ -29,7 +29,9 @@ use crate::keeper::Keeper;
 use crate::platform::{self, Address, AtPath, Launch, SweepHandle, SweepState, UpdateStart};
 use crate::settings::AutoUpdate;
 use crate::updater::schedule::IdleMinutes;
-use crate::updater::setup::{Ended as SetupEnded, Events, Held, Rows, SetupParts};
+use crate::updater::setup::{
+    Ended as SetupEnded, Events, Held, Phase as SetupPhase, Rows, SetupParts, TriedThis,
+};
 use crate::updater::{
     AfterEnd, Blocked, Ended, Extension, Host, Inputs, Install, InstallAsked, InstallParts,
     InstallRetry, InstallShown, Job, NotBegun, Outcome, OverFacts, Place, SelfVerdict, Snapshot,
@@ -391,7 +393,7 @@ impl AppParts<'_> {
             return;
         };
         let ctx = ctx.clone();
-        self.app.hidden = false;
+        self.app.set_hidden(false);
         self.app.set_window_visible(&ctx, true);
         if had_focus {
             ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -498,7 +500,7 @@ impl InstallParts for AppParts<'_> {
         if app.hidden {
             return;
         }
-        app.hidden = true;
+        app.set_hidden(true);
         if let Some(ctx) = self.shown_ctx() {
             let ctx = ctx.clone();
             self.app.set_window_visible(&ctx, false);
@@ -1203,6 +1205,8 @@ pub(super) struct SetupSeam {
     pub(super) spawn: Spawn,
     /// Stores the version a press tried (`settings::save_update_tried`).
     pub(super) save_tried: fn(&Path, &Version) -> std::io::Result<()>,
+    /// Reads the version stored as tried (`settings::load_update_tried`).
+    pub(super) load_tried: fn(&Path) -> crate::settings::Tried,
     /// Sweeps the update directory before a download
     /// (`platform::sweep_before_download`).
     pub(super) sweep_now: fn() -> SweepHandle,
@@ -1219,6 +1223,7 @@ impl SetupSeam {
             run: Arc::new(product_setup),
             spawn: spawn_setup_thread,
             save_tried: crate::settings::save_update_tried,
+            load_tried: crate::settings::load_update_tried,
             sweep_now: platform::sweep_before_download,
         }
     }
@@ -1275,6 +1280,20 @@ pub(super) enum DownloadSweep {
     },
 }
 
+impl DownloadSweep {
+    /// Drops a pending sweep of Garim's own download (the setting went
+    /// off); a press's is left as it is.
+    pub(super) fn drop_unpressed(&mut self) {
+        if matches!(
+            self,
+            DownloadSweep::AwaitStart { pressed: false }
+                | DownloadSweep::Own { pressed: false, .. }
+        ) {
+            *self = DownloadSweep::None;
+        }
+    }
+}
+
 /// `SetupParts` over the app, for one step of the Setup machine.
 struct WindowsParts<'a> {
     app: &'a mut App,
@@ -1286,7 +1305,19 @@ impl SetupParts for WindowsParts<'_> {
         let Some(path) = self.app.saved.path.clone() else {
             return Err(std::io::ErrorKind::NotFound.into());
         };
-        (self.app.setup_seam.save_tried)(&path, v)
+        let stored = (self.app.setup_seam.save_tried)(&path, v);
+        // Read back after every store, a failed one too: Garim's own
+        // download and start go by what the file holds.
+        self.app.reload_tried();
+        stored
+    }
+
+    fn read_tried(&mut self) -> crate::settings::Tried {
+        self.app.tried
+    }
+
+    fn refuse_unattended(&mut self, v: &Version) {
+        self.app.unattended_refused = Some(*v);
     }
 
     fn start_setup(&mut self, file: &UpdateFile) -> std::io::Result<()> {
@@ -1349,6 +1380,16 @@ impl SetupParts for WindowsParts<'_> {
             Held::Waiting => "waiting",
             Held::NoFile => "no-file",
             Held::Reader => "reader",
+            // Rows of Garim's own start; a press is never held by them.
+            Held::SettingOff => "setting-off",
+            Held::Tried => "tried",
+            Held::ReadersUnknown => "readers-unknown",
+            Held::NotDrawn => "not-drawn",
+            Held::NoFocus => "no-focus",
+            Held::Locked => "locked",
+            Held::Dialog => "dialog",
+            Held::Panel => "panel",
+            Held::NoRoom => "no-room",
         };
         tracing::info!(why, "update setup: a press was refused");
     }
@@ -1360,28 +1401,12 @@ impl App {
     /// the machine is no longer busy, the event, the channels and the stop
     /// are let go.
     pub(super) fn pass_setup(&mut self, ctx: &egui::Context) {
-        let pressed = std::mem::take(&mut self.setup_pressed);
-        let (signal, ended) = match &self.setup_run {
-            Some(run) => (run.signal.try_recv().is_ok(), take_end(&run.ended)),
-            None => (false, None),
-        };
-        let rows = Rows {
-            in_place: self.in_place,
-            release: self.release,
-            setup_running: false,
-            file_ready: matches!(self.download, Download::Ready { .. }),
-            readers_now: self.setup_readers_now(),
-            readers_last: self.setup_readers_last(),
-        };
         let ready = match &self.download {
             Download::Ready { file, .. } => Some(file.clone()),
             _ => None,
         };
-        let events = Events {
-            install_pressed: pressed,
-            signal,
-            ended,
-        };
+        let rows = self.setup_rows(ready.as_ref());
+        let events = self.setup_events();
         let mut machine = std::mem::take(&mut self.windows_install);
         machine.step(
             &rows,
@@ -1393,7 +1418,79 @@ impl App {
         if !self.windows_install.busy() {
             self.setup_run = None;
         }
+        // A later notice's first drawing counts nothing.
+        if !matches!(self.windows_install.phase(), SetupPhase::Notice { .. }) {
+            self.notice_drawn_at = None;
+        }
         self.show_install();
+    }
+
+    /// Whether Garim's own download may start when its sweep ends clean:
+    /// the setting is on and the found version is not tried.
+    fn own_download_may_start(&self) -> bool {
+        let untried = self
+            .seen
+            .2
+            .as_ref()
+            .is_some_and(|found| self.tried_this(&found.version) == TriedThis::No);
+        self.auto_on() && untried
+    }
+
+    /// The Setup machine's rows for this pass, `ready` the downloaded file:
+    /// a press's from the copy and the reader counts, Garim's own start's
+    /// from the setting, the stored version, what the last `ui` drew of
+    /// the main screen and this pass's screen, focus, lock and dialogs.
+    fn setup_rows(&self, ready: Option<&UpdateFile>) -> Rows {
+        let tried = ready.map_or(TriedThis::Unreadable, |file| self.tried_this(&file.version));
+        // What the last `ui` drew of the main screen, and whether this
+        // pass's screen is still the main one in a window the viewport does
+        // not report invisible (minimised, or covered where the system
+        // reports occlusion; Windows reports only minimised, and an
+        // unreported state counts as visible: there the focus row guards a
+        // window nobody sees).
+        let seen = self.main_seen;
+        let main_now = self.screen == Screen::Main && self.reported_now != Some(false);
+        Rows {
+            in_place: self.in_place,
+            release: self.release,
+            setup_running: false,
+            file_ready: ready.is_some(),
+            readers_now: self.setup_readers_now(),
+            readers_last: self.setup_readers_last(),
+            setting_on: self.auto_on(),
+            tried,
+            main_drawn: seen.is_some() && main_now,
+            focused: self.focused_now,
+            not_locked: !self.keeper.locked(),
+            no_dialog: !self.dialog_open(),
+            picture_place_free: seen.is_some_and(|seen| seen.place_free),
+            notice_room: seen.is_some_and(|seen| seen.room),
+        }
+    }
+
+    /// What happened since the last pass, each taken once: the press,
+    /// Setup's signal and end, the showing's changes, the last `ui`, the
+    /// skip and the notice row's drawn gap.
+    fn setup_events(&mut self) -> Events {
+        let (signal, ended) = match &self.setup_run {
+            Some(run) => (run.signal.try_recv().is_ok(), take_end(&run.ended)),
+            None => (false, None),
+        };
+        let began = std::mem::take(&mut self.showing_began);
+        Events {
+            install_pressed: std::mem::take(&mut self.setup_pressed),
+            signal,
+            ended,
+            showing_began: began,
+            showing_ended: std::mem::take(&mut self.showing_ended),
+            // The pass that takes a new showing does not count the last
+            // `ui` for it, so that a `ui` drawn before a hide cannot spend
+            // the new showing's chance; the chance is then used one pass
+            // later, at the showing's own first drawn, focused pass.
+            ui_drawn: self.ui_ran && !began,
+            skip_pressed: std::mem::take(&mut self.setup_skip),
+            drawn: std::mem::take(&mut self.notice_drawn),
+        }
     }
 
     /// One step of a Windows download that waits for its sweep: the start's
@@ -1419,6 +1516,10 @@ impl App {
             }
             DownloadSweep::Own { sweep, pressed } => match sweep.read() {
                 SweepState::Running => self.download_sweep = DownloadSweep::Own { sweep, pressed },
+                // Garim's own download only while the setting is still on
+                // and the found version is still not stored as tried (a
+                // press or a skip may have stored it during the sweep).
+                SweepState::Clean if !pressed && !self.own_download_may_start() => {}
                 SweepState::Clean => {
                     if self.start_download() && pressed {
                         self.installing.pressed_download = true;

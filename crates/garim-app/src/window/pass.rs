@@ -62,7 +62,8 @@ pub fn gap(previous: (Instant, SystemTime), now: (Instant, SystemTime)) -> Durat
 /// [`Facts::background_note`] is `None`: the passes set it from their
 /// per-loop note clock ([`Preview::set_background_sent`]).
 /// [`Facts::guide`] is `false`: a drawn pass sets it
-/// ([`Preview::set_guide`]); unseen facts never carry it.
+/// ([`Preview::set_guide`]); unseen facts never carry it. So with
+/// [`Facts::cannot_update`] ([`Preview::set_cannot_update`]).
 /// Nothing reports the normal camera or application names before a later
 /// phase, so `normal_camera_in_use` is `false` and no name is set.
 /// `refused_long` is [`Facts::refused_long`] from the loop's refusal clock
@@ -134,7 +135,9 @@ pub fn facts(
         mask_note: None,
         background_note: None,
         guide: false,
+        cannot_update: false,
         own_note: None,
+        update_notice: None,
     }
 }
 
@@ -285,6 +288,9 @@ pub struct Preview {
     last_view: Option<StateView>,
     /// [`Facts::guide`] of the drawn passes ([`Preview::set_guide`]).
     guide: bool,
+    /// [`Facts::cannot_update`] of the drawn passes
+    /// ([`Preview::set_cannot_update`]).
+    cannot_update: bool,
     /// [`Facts::own_note`] of the drawn passes ([`Preview::set_own_note`]).
     own_note: Option<OwnNote>,
     /// The drawn passes hold the "Garim Camera missing" row back
@@ -430,6 +436,13 @@ impl Preview {
         self.guide = shown;
     }
 
+    /// Whether the sentence that this copy cannot update itself may be
+    /// shown on the passes from now on ([`Facts::cannot_update`]); `false`
+    /// until set. Unseen facts never carry it.
+    pub fn set_cannot_update(&mut self, shown: bool) {
+        self.cannot_update = shown;
+    }
+
     /// The own picture's note the passes from now on carry
     /// ([`Facts::own_note`]); `None` until set. Unseen facts never carry it.
     pub fn set_own_note(&mut self, note: Option<OwnNote>) {
@@ -461,6 +474,15 @@ impl Preview {
     /// ([`StateView::guide_strip`]), so a close of it is the guide's.
     pub fn last_strip_is_guide(&self) -> bool {
         self.last_view.as_ref().is_some_and(StateView::guide_strip)
+    }
+
+    /// Whether the strip of the view last returned says that this copy
+    /// cannot update itself ([`StateView::cannot_update_strip`]), so a close
+    /// of it is that sentence's.
+    pub fn last_strip_is_cannot_update(&self) -> bool {
+        self.last_view
+            .as_ref()
+            .is_some_and(StateView::cannot_update_strip)
     }
 
     /// The policy of the picture held, if any. For tests.
@@ -562,6 +584,7 @@ impl Preview {
         // here too, before the row is chosen, so a held row keeps its
         // picture rather than having it cleared below.
         let (guide, hold, own_note) = (self.guide, self.hold, self.own_note);
+        let cannot_update = self.cannot_update;
         // Fed once per pass, before the view is chosen: like the guide it
         // changes only the strip of three rows. A picture on screen stands
         // by its own flag; with none, by the last published frame's.
@@ -576,6 +599,7 @@ impl Preview {
         let guided = |picture| {
             let joined = Facts {
                 guide,
+                cannot_update,
                 background_note,
                 own_note,
                 ..facts(view, liveness, picture, refused_long)
@@ -1075,6 +1099,47 @@ mod tests {
         preview.set_guide(true);
         let facts = preview.unseen_facts(&keeper, Instant::now());
         assert!(!facts.guide);
+    }
+
+    #[test]
+    fn unseen_facts_never_carry_the_cannot_update_strip() {
+        let settings = crate::settings::UserSettings::default().pipeline(false);
+        let keeper = Keeper::spawn(Box::new(NoStart), settings).expect("the keeper starts");
+        let mut preview = Preview::new();
+        preview.set_cannot_update(true);
+        let facts = preview.unseen_facts(&keeper, Instant::now());
+        assert!(!facts.cannot_update);
+    }
+
+    #[test]
+    fn the_pass_gives_the_cannot_update_strip_to_the_view_only_when_set() {
+        let ctx = egui::Context::default();
+        let mut preview = Preview::new();
+        let rows = [[0_u8; 8]; 2];
+        let covered = PictureFacts::live(PolicyOutput::Covered);
+        preview
+            .texture
+            .upload(&ctx, [2, 2], rows.iter().map(|row| row.as_slice()), covered);
+        preview.set_guide(true);
+        let cannot = Some(view_model::CANNOT_UPDATE_STRIP_ID);
+        for shown in [false, true, false] {
+            preview.set_cannot_update(shown);
+            let output = preview.output(
+                &nobody_reads(),
+                Liveness::Live,
+                false,
+                false,
+                Instant::now(),
+            );
+            assert_eq!(output.facts.cannot_update, shown);
+            let strip = output.view.strip().map(view_model::Message::id);
+            let expected = cannot
+                .filter(|_| shown)
+                .or(Some(view_model::GUIDE_STRIP_ID));
+            assert_eq!(strip, expected, "{shown}");
+            assert_eq!(preview.last_strip_is_cannot_update(), shown);
+            assert_eq!(preview.last_strip_is_guide(), !shown);
+        }
     }
 
     // The face-covered row's strip, through the pass's own clock.
