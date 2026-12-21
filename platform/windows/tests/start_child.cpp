@@ -115,16 +115,26 @@ void fill(StartReport &r) {
 
 int wmain() {
   const unsigned long pid = test_pid();
-  wchar_t section_name[64];
-  wchar_t report_name[64];
-  wchar_t done_name[64];
-  garim::test::report_names(pid, section_name, report_name, done_name);
+  HANDLE test =
+      OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  unsigned long long test_created = 0;
+  unsigned long long created = 0;
+  // A test created after this child is another process that reuses the
+  // pid: the test that started this child is older than it.
+  if (test == nullptr || !garim::test::creation_time(test, test_created) ||
+      !garim::test::creation_time(GetCurrentProcess(), created) ||
+      test_created > created) {
+    return 2;
+  }
+  wchar_t section_name[garim::test::kNameLength];
+  wchar_t report_name[garim::test::kNameLength];
+  wchar_t done_name[garim::test::kNameLength];
+  garim::test::report_names(pid, test_created, section_name, report_name,
+                            done_name);
   HANDLE section = OpenFileMappingW(FILE_MAP_WRITE, FALSE, section_name);
   HANDLE report = OpenEventW(EVENT_MODIFY_STATE, FALSE, report_name);
   HANDLE done = OpenEventW(SYNCHRONIZE, FALSE, done_name);
-  HANDLE test = OpenProcess(SYNCHRONIZE, FALSE, pid);
-  if (section == nullptr || report == nullptr || done == nullptr ||
-      test == nullptr) {
+  if (section == nullptr || report == nullptr || done == nullptr) {
     return 2;
   }
   auto *r = static_cast<StartReport *>(

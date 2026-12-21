@@ -1344,7 +1344,9 @@ bool prepare_child_image() {
   if (!CreateDirectoryW(child_directory().c_str(), nullptr) ||
       !CopyFileW(beside_this_test(L"" GARIM_START_CHILD).c_str(),
                  child_image().c_str(), FALSE)) {
-    std::printf("  cannot copy the child: error %lu\n", GetLastError());
+    const DWORD error = GetLastError();
+    std::printf("  cannot copy the child: error %lu\n", error);
+    SetLastError(error); // the caller reads it after the print
     return false;
   }
   g_image_ready = true;
@@ -1615,29 +1617,75 @@ struct Children {
   test::StartReport *view = nullptr;
   std::vector<HANDLE> processes;
   uint32_t number = 0;
+  DWORD error = ERROR_SUCCESS; // the failing call's, when the set-up fails
 };
 Children g_children;
 
-bool set_up_children() {
-  wchar_t section_name[64];
-  wchar_t report_name[64];
-  wchar_t done_name[64];
-  test::report_names(GetCurrentProcessId(), section_name, report_name,
+// `handle`, from a create call for `name` whose GetLastError() is `error`:
+// false, printed, when the call failed or opened an object that existed
+// already (another process's, which this test must not share); such a
+// handle is closed and set to null.
+bool made_new(Children &c, HANDLE &handle, DWORD error, const wchar_t *name) {
+  if (handle != nullptr && error != ERROR_ALREADY_EXISTS) {
+    return true;
+  }
+  if (handle != nullptr) {
+    CloseHandle(handle);
+    handle = nullptr;
+  }
+  c.error = error;
+  std::printf("  cannot create %ls: error %lu\n", name, error);
+  return false;
+}
+
+// The named objects, made by this process alone; the unnamed inheritable
+// event; the child's image.
+bool create_children_objects(Children &c) {
+  unsigned long long created = 0;
+  if (!test::creation_time(GetCurrentProcess(), created)) {
+    c.error = GetLastError();
+    std::printf("  cannot read this process's creation time\n");
+    return false;
+  }
+  wchar_t section_name[test::kNameLength];
+  wchar_t report_name[test::kNameLength];
+  wchar_t done_name[test::kNameLength];
+  test::report_names(GetCurrentProcessId(), created, section_name, report_name,
                      done_name);
-  Children &c = g_children;
+  SetLastError(0);
   c.section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
                                  0, sizeof(test::StartReport), section_name);
+  if (!made_new(c, c.section, GetLastError(), section_name)) {
+    return false;
+  }
+  SetLastError(0);
   c.report = CreateEventW(nullptr, FALSE, FALSE, report_name);
+  if (!made_new(c, c.report, GetLastError(), report_name)) {
+    return false;
+  }
+  SetLastError(0);
   c.done = CreateEventW(nullptr, TRUE, FALSE, done_name);
+  if (!made_new(c, c.done, GetLastError(), done_name)) {
+    return false;
+  }
   SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
   c.inheritable = CreateEventW(&inherit, TRUE, FALSE, nullptr);
-  if (c.section == nullptr || c.report == nullptr || c.done == nullptr ||
-      c.inheritable == nullptr || !prepare_child_image()) {
+  if (c.inheritable == nullptr || !prepare_child_image()) {
+    c.error = GetLastError();
+    return false;
+  }
+  return true;
+}
+
+bool set_up_children() {
+  Children &c = g_children;
+  if (!create_children_objects(c)) {
     return false;
   }
   c.view = static_cast<test::StartReport *>(MapViewOfFile(
       c.section, FILE_MAP_WRITE, 0, 0, sizeof(test::StartReport)));
   if (c.view == nullptr) {
+    c.error = GetLastError();
     return false;
   }
   c.view->inherited_handle =
@@ -1653,6 +1701,10 @@ bool set_up_children() {
 // never reported.
 void print_unreported_children() {
   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) {
+    std::printf("  cannot list the processes: error %lu\n", GetLastError());
+    return;
+  }
   PROCESSENTRY32W entry{};
   entry.dwSize = sizeof(entry);
   for (BOOL more = Process32FirstW(snapshot, &entry); more;
@@ -1675,10 +1727,41 @@ void print_unreported_children() {
   CloseHandle(snapshot);
 }
 
+bool is_recorded_child(uint32_t pid) {
+  for (HANDLE child : g_children.processes) {
+    if (GetProcessId(child) == pid) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// A report that is not start `number`'s, with everything the record holds.
+void print_other_report(uint32_t number, const test::StartReport &r,
+                        ULONGLONG began) {
+  std::printf("  report for start %u holds another: start_number %u, "
+              "reported_number %u, pid %u (%s), parent %u (this test %lu), "
+              "directory %.1024ls, command line %.1024ls, after %llu ms\n",
+              number, r.start_number, r.reported_number, r.pid,
+              is_recorded_child(r.pid) ? "a child of this run"
+                                       : "no child of this run",
+              r.parent_pid, GetCurrentProcessId(), r.directory, r.command_line,
+              static_cast<unsigned long long>(GetTickCount64() - began));
+}
+
 // Waits (bounded: an event, not a sleep) for the report of start `number`
-// and keeps the child's handle; false, printed, when none came.
+// and keeps the child's handle; false, printed, when none came or the
+// report holds another number.
 bool await_report(uint32_t number, test::StartReport &out) {
-  if (WaitForSingleObject(g_children.report, 30000) != WAIT_OBJECT_0) {
+  const ULONGLONG began = GetTickCount64();
+  const DWORD waited = WaitForSingleObject(g_children.report, 30000);
+  if (waited == WAIT_FAILED) {
+    std::printf("  the wait for start %u's report failed: result 0x%lx, "
+                "error %lu\n",
+                number, waited, GetLastError());
+    return false;
+  }
+  if (waited != WAIT_OBJECT_0) {
     print_unreported_children();
     std::printf("  no report within 30 s: the child could not start on "
                 "winsta0\\Default or failed its DLL initialisation\n");
@@ -1686,17 +1769,27 @@ bool await_report(uint32_t number, test::StartReport &out) {
   }
   MemoryBarrier();
   out = *g_children.view;
+  // The record's pid is kept only when the report is this start's: another
+  // pid may be no child of this run, which the teardown cannot end.
+  if (out.reported_number != number) {
+    print_other_report(number, out, began);
+    return false;
+  }
   HANDLE child = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
                              FALSE, out.pid);
   if (child != nullptr) {
     g_children.processes.push_back(child);
   }
-  return out.reported_number == number;
+  return true;
 }
 
+// Clears what a child writes, so a record with `reported_number` 0 was
+// signalled with nothing written (the child writes it last).
 uint32_t next_start() {
   const uint32_t number = ++g_children.number;
   g_children.view->start_number = number;
+  g_children.view->reported_number = 0;
+  g_children.view->pid = 0;
   ResetEvent(g_children.report);
   return number;
 }
@@ -1718,6 +1811,28 @@ bool start_child(test::StartReport &out) {
     return false;
   }
   return await_report(number, out);
+}
+
+// A report that holds another number fails the wait at once, printed, and
+// its pid (here this test's own, which can be opened) is not kept. The line
+// it prints here is announced first, so a search of a log tells it from a
+// real one.
+void a_report_with_another_number_fails_the_wait() {
+  if (g_children.view == nullptr) {
+    std::printf("  the children's objects could not be set up\n");
+    CHECK(false);
+    return;
+  }
+  const uint32_t number = next_start();
+  g_children.view->reported_number = number + 100;
+  g_children.view->pid = GetCurrentProcessId();
+  const std::size_t kept = g_children.processes.size();
+  std::printf("self-check: the next \"report\" line is expected\n");
+  SetEvent(g_children.report);
+  test::StartReport r{};
+  CHECK(!await_report(number, r));
+  CHECK(r.reported_number == number + 100);
+  CHECK(g_children.processes.size() == kept);
 }
 
 void the_child_gets_only_the_argument() {
@@ -1915,6 +2030,7 @@ void the_product_step_refuses_outside_the_installation() {
 // for the copied child, and waits for it and for the child's report.
 bool start_through_helper(HANDLE job, test::StartReport &out) {
   if (g_children.view == nullptr) {
+    std::printf("  the children's objects could not be set up\n");
     return false;
   }
   const uint32_t number = next_start();
@@ -2136,9 +2252,10 @@ int main(int argc, char **argv) {
   const bool children = set_up_children();
   if (!children) {
     std::printf("cannot set up the children's objects: error %lu\n",
-                GetLastError());
+                g_children.error);
     CHECK(children);
   }
+  RUN(a_report_with_another_number_fails_the_wait);
   RUN(the_child_gets_only_the_argument);
   RUN(the_child_does_not_get_the_consumers_environment);
   RUN(the_child_gets_no_standard_handle_of_the_consumer);
