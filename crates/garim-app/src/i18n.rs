@@ -1461,11 +1461,11 @@ mod tests {
         }
     }
 
-    /// The install line a copy outside Applications once had is gone: the
-    /// slot says "this copy cannot install" instead, and the line above it
-    /// says what to do.
+    /// No install line names the Applications folder: a copy that does not
+    /// run from `/Applications/Garim.app` reads that it cannot install new
+    /// versions, and the line above the status says what to do.
     #[test]
-    fn the_not_in_applications_install_line_is_gone() {
+    fn no_install_line_names_the_applications_folder() {
         const GONE: &str = "about-install-not-applications";
         for (tag, source) in [("en", EN_ABOUT), ("ko", KO_ABOUT)] {
             let source = source.replace("\r\n", "\n");

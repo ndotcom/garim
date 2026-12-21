@@ -3131,11 +3131,7 @@ impl App {
     /// `count_shown` false: the keeper is not told the window is shown and
     /// no picture is taken ([`Preview::pass_with`]).
     fn draw(&mut self, ui: &mut Ui, now: (Instant, SystemTime), count_shown: bool) -> PassOutput {
-        self.preview.set_guide(self.guide.shown());
-        self.preview
-            .set_cannot_update(self.cannot_update_here() && !self.cannot_update_closed);
-        self.preview.set_own_note(self.own_note());
-        self.preview.set_hold(self.hold());
+        self.feed_preview();
         let (keeper, cameras, stored) = (&self.keeper, &mut self.cameras, &self.saved.camera);
         // The camera-format row offers 카메라 선택 only where Settings would
         // show the group, read from this pass's view of the keeper.
@@ -3171,6 +3167,15 @@ impl App {
             self.open_camera_group(ui.ctx());
         }
         shown
+    }
+
+    /// Hands the preview what the window decides before its pass.
+    fn feed_preview(&mut self) {
+        self.preview.set_guide(self.guide.shown());
+        self.preview
+            .set_cannot_update(self.cannot_update_here() && !self.cannot_update_closed);
+        self.preview.set_own_note(self.own_note());
+        self.preview.set_hold(self.hold());
     }
 
     /// The version the notice row names in this drawn pass: the Setup
