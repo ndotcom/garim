@@ -280,7 +280,8 @@ maintainer, 2026-12-13: "가리기 안쓰는 선택지도 필요할 것 같아. 
 covering styles are stored as before and the last one stays stored while
 비활성 is chosen; 비활성 itself is never written to the settings file and
 lasts until Garim quits (a restart of the loop keeps it; Garim never
-starts in it). While it is chosen no face is covered and the camera
+starts in it). While it is chosen (on Windows only while Garim's window
+is shown; `privacy-invariants.md`, 2026-12-21) no face is covered and the camera
 picture goes out with the background effect, if one is chosen; the
 window's badge and strip and the tray say so for as long as it lasts (the
 rows in the table of states below), and Settings notes under 얼굴을 못

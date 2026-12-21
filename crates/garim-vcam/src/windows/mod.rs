@@ -63,6 +63,8 @@ pub use camera::{SectionCamera, system_camera};
 pub(crate) use watch::Watch;
 #[cfg(windows)]
 pub use watch::system_reader_watch;
+#[cfg(windows)]
+pub(crate) use watch_plan::STALE_AFTER;
 
 /// Whether this process may be a host (ADR-0021, "Who may feed"): its
 /// token readable and at medium integrity or higher, and the calling

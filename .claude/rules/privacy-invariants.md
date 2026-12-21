@@ -81,7 +81,8 @@ that weakens one needs an ADR and explicit user approval.
   least of theirs makes the status line say so while it covers. A frame
   so drawn is a covered frame, not the raw frame.
 - `NotCovering`: the user has chosen 비활성 (ADR-0004's amendment of
-  2026-12-13, approved that day). No face is covered; the camera picture
+  2026-12-13, approved that day; on Windows only while Garim's window
+  is shown, see the Windows paragraph under `FaceNotFound`). No face is covered; the camera picture
   is sent with the background effect, if one is chosen. The status line
   says so for as long as it holds. It lasts until Garim quits: a restart
   of the loop keeps it, and Garim never starts in it. Detection, tracking
@@ -161,19 +162,48 @@ that weakens one needs an ADR and explicit user approval.
   maintainer).
   On Windows, while Garim's window is not shown (hidden to the tray, or
   minimised: the keeper's "not shown" counts both today; a design will
-  define it), a loop sends no bare face under "show as is" (bare faces
+  define it [defined 2026-12-21: the paragraph below]), a loop sends no bare face under "show as is" (bare faces
   sent by a setting; faces that do not count are not marked): it sends
   what the default setting would, until the window is shown again; the
   same while the tray's presence is lost. (Whether 비활성 is bound by the
   same rule on Windows is decided with its control there; nothing sets
-  it before.) There Garim cannot know that
+  it before. [Decided 2026-12-21: it is; the paragraph below.]) There Garim cannot know that
   a surface which says so is visible (a new tray icon sits in the
   notification area's overflow by default on Windows 11) (the
   maintainer, 2026-12-09: "네 생각대로 해", to the coordinator's
-  proposal; not built at this writing: a condition of merging the
+  proposal; not built at this writing [2026-12-21: built by #874 except
+  the clause on the tray's presence; the paragraph below]: a condition of merging the
   Windows tray's presence and reader demand on Windows; wording to be
   reviewed by them). (Entered by the coordinator on 2026-12-09 on the
   maintainer's word of 2026-12-09; wording to be reviewed by them.)
+  On Windows a loop sends no bare face by a setting while Garim's
+  window is not shown: "show as is" is replaced by the strong blur and
+  covering off (비활성) by on for that time, and the user's settings
+  return with the first drawn pass that counts (#874). "Not shown" is
+  what the keeper decides (ADR-0012): the window is minimised, the
+  session is locked, it draws no preview (a screen other than the main
+  one or the picker, a set-up step, or while Garim is being launched),
+  or no drawn pass came within the lease (within the stall bound, 60
+  seconds, while the interface thread makes no pass). A window covered
+  by other windows, on another virtual desktop or on a display that is
+  off counts as shown. A running loop is given the replaced settings in
+  the call that reports the window not shown or the session locked; a
+  loop that is still being started, when its start returns; a lapse of
+  the lease or of the stall bound is seen at the keeper's next turn,
+  which can be up to about 20 seconds later while Garim is listing
+  cameras. Pairs planned before are not sent after, except one that had
+  passed the last check (one frame); a loop that is being stopped may
+  complete one send. A lock that the lock watch cannot read, or a watch
+  that could not be made or has ended, is not seen (ADR-0012's amendment
+  on the lock). A loop that was being started when the window went away
+  sends under the settings it was started with until the keeper has it.
+  While pairs are skipped the reader keeps the last frame it was sent,
+  which may be a bare one, until the next frame or the neutral frame at
+  the output limit. On every system a pair planned "show as is" is not
+  sent once the loop's face-lost setting is something else (ADR-0004's
+  bracket of 2026-12-21). (maintainer, 2026-12-21: "한계승인, 둘 다
+  추천대로", "오케이"; entered by the coordinator; wording to be reviewed
+  by the maintainer)
 - `NoPerson`: nobody in the picture; the scene passes through; with 배경
   흐림 or 이미지, composited as under "show as is" (not reached until a
   person detector exists).

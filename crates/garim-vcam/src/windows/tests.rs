@@ -2129,14 +2129,23 @@ fn the_count_is_unknown_before_the_first_scan() {
     assert!(open_section(names.readers(), FILE_MAP_WRITE).is_ok());
 }
 
+/// The bound the crate publishes is the one the watch judges by: a scan
+/// exactly that old still gives the count, a microsecond later (the watch
+/// keeps its times in microseconds) `Unknown`. It fails if
+/// `reader_count_stale_after` answers a duration that differs by a
+/// microsecond or more or if the comparison were `>=`. The rig's clock
+/// stands still through a scan, so this does not show how a look is dated.
+/// The watch's bound is two scan intervals of a second.
 #[test]
-fn the_count_is_unknown_when_the_last_scan_is_older_than_the_bound() {
+fn the_published_bound_is_the_one_the_watch_judges_by() {
+    let bound = crate::reader_count_stale_after().unwrap();
+    assert_eq!(bound, Duration::from_secs(2));
     let watched = watched();
     watched.gate.next();
     let watch = &watched.watch;
-    watch.set_now(at(2000));
+    watch.set_now(at(0) + bound);
     assert_eq!(watch.readers(), ReaderCount::Known(0));
-    watch.set_now(at(2001));
+    watch.set_now(at(0) + bound + Duration::from_micros(1));
     assert_eq!(watch.readers(), ReaderCount::Unknown);
 }
 
