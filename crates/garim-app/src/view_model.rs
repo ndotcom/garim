@@ -690,6 +690,12 @@ pub struct Facts {
     /// [`Row::NoPerson`] (all but [`OwnNote::CoversLittle`]), after the
     /// background note and before the guide.
     pub own_note: Option<OwnNote>,
+    /// The version Garim is about to install by itself on Windows, while
+    /// the Setup machine's notice is up (`updater::setup::Phase::Notice`):
+    /// the main screen's row over the preview says so. Set by the window's
+    /// drawn pass of the main screen; `None` everywhere else. No row reads
+    /// it.
+    pub update_notice: Option<crate::updater::Version>,
 }
 
 /// Why a pick of the user's own picture was not taken.
@@ -2232,6 +2238,7 @@ mod tests {
             background_note: None,
             guide: false,
             own_note: None,
+            update_notice: None,
         }
     }
 
@@ -4486,6 +4493,7 @@ mod tests {
                 guide: false,
                 // Changes two rows' strips only; swept on its own.
                 own_note: None,
+                update_notice: None,
             }
         })
     }
@@ -5803,6 +5811,7 @@ mod tests {
                 background_note: None,
                 guide: false,
                 own_note: None,
+                update_notice: None,
             }
         })
     }

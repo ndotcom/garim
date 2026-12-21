@@ -176,12 +176,20 @@ fn open_window(
     // Decodes the compiled-in keys and nothing else: no client, no
     // connection; 버전 draws the row when the keys decode (ADR-0026). The
     // system's answers on the automatic check and on which table of the
-    // manifest this build reads are passed in as values.
+    // manifest this build reads are passed in as values. Whether this copy
+    // runs from its installed place is read once, here: the handle's guard
+    // and the window's Windows install read the same answer.
+    let in_place = garim_app::platform::installed_place(garim_app::platform::SYSTEM) == Some(true);
     let updates = garim_app::updater::UpdateHandle::new(
         garim_app::platform::auto_update(garim_app::platform::SYSTEM),
         garim_app::platform::manifest_target(
             garim_app::platform::SYSTEM,
             garim_app::platform::ARCH,
+        ),
+        garim_app::platform::unasked_by(
+            garim_app::platform::SYSTEM,
+            in_place,
+            !cfg!(debug_assertions),
         ),
     );
     // Only a start that opens the window's loop reaches this, so a start by
@@ -203,6 +211,7 @@ fn open_window(
         access: garim_app::window::CameraAccess::of(source.access_handle()),
         driver: garim_app::window::DriverSetupSeam::of(source.driver_setup()),
         updates: garim_app::window::UpdateSeam::of(updates),
+        in_place,
         // The window releases and retakes the lock through it when Garim
         // restarts itself.
         restart: garim_app::window::RestartSeam::of(lock, marker),
@@ -834,11 +843,17 @@ mod tests {
             let start = file.find("fnopen_window(").unwrap();
             let end = start + file[start..].find("fnfallback_theme_for(").unwrap();
             let body = &file[start..end];
+            let place = body.find(concat!(
+                "letin_place=garim_app::platform::installed_place(",
+                "garim_app::platform::SYSTEM)==Some(true);"
+            ));
             let bound = body.find(concat!(
                 "letupdates=garim_app::updater::Update",
                 "Handle::new(garim_app::platform::auto_update(garim_app::platform::SYSTEM),",
                 "garim_app::platform::manifest_target(garim_app::platform::SYSTEM,",
-                "garim_app::platform::ARCH,),);"
+                "garim_app::platform::ARCH,),",
+                "garim_app::platform::unasked_by(garim_app::platform::SYSTEM,",
+                "in_place,!cfg!(debug_assertions),),);"
             ));
             let started = body.find("garim_app::platform::start_self_check(updates.self_check());");
             let parts = body.find("letparts=garim_app::window::Parts{");
@@ -846,9 +861,17 @@ mod tests {
                 "updates:garim_app::window::UpdateSeam",
                 "::of(updates),"
             ));
-            let ordered = bound.is_some() && bound < started && started < parts && parts < seam;
+            // The window is handed the same value (`Parts::in_place`).
+            let handed = parts.and_then(|at| body[at..].find("in_place,"));
+            let ordered = place.is_some()
+                && place < bound
+                && bound < started
+                && started < parts
+                && parts < seam
+                && handed.is_some();
             assert!(ordered, "{ending:?}: {body}");
             assert_eq!(file.matches("start_self_check(").count(), 1, "{file}");
+            assert_eq!(file.matches("installed_place(").count(), 1, "{file}");
         }
     }
 

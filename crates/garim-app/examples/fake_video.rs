@@ -952,6 +952,8 @@ fn main() -> ExitCode {
         access,
         driver,
         updates,
+        // A development window is never an installed copy.
+        in_place: false,
         // `--install`'s state, planted so that it is shown as given:
         // nothing here changes it, and these seams carry no found version
         // the window could compute from.

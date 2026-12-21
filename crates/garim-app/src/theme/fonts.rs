@@ -97,6 +97,7 @@ mod tests {
     /// The installer's outcome line that takes the running version.
     const OUTCOME_INSTALLED_ID: &str = "about-update-outcome-installed";
     use crate::window::info_view::{ABOUT_IDS, INSTALL_LINE_IDS};
+    use crate::window::main_view::NOTICE_ID;
     use crate::window::settings_view::{SETTINGS_IDS, SETTINGS_NAME_IDS};
     use crate::window::setup_view::SETUP_IDS;
     use std::collections::BTreeSet;
@@ -234,6 +235,7 @@ mod tests {
             let plain_ids = ids.iter().filter(|id| {
                 **id != UPDATE_NEWER_ID
                     && **id != OUTCOME_INSTALLED_ID
+                    && **id != NOTICE_ID
                     && !INSTALL_LINE_IDS.contains(id)
             });
             texts.extend(plain_ids.map(|id| (*id, strings.label(id))));
@@ -247,6 +249,9 @@ mod tests {
         for id in INSTALL_LINE_IDS {
             texts.push((id, strings.install_line(id, &version)));
         }
+        // The notice row's sentence names the version Garim is about to
+        // install.
+        texts.push((NOTICE_ID, strings.install_line(NOTICE_ID, &version)));
         // The installer's outcome line names the running version.
         texts.push((
             OUTCOME_INSTALLED_ID,

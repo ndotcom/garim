@@ -340,6 +340,7 @@ mod tests {
             background_note: None,
             guide: false,
             own_note: None,
+            update_notice: None,
         }
     }
 
@@ -872,6 +873,7 @@ mod tests {
                 background_note: pick(&notes, &mut i),
                 guide: pick(&[false, true], &mut i),
                 own_note: None,
+                update_notice: None,
             };
             (facts, pick(&[false, true], &mut i))
         })

@@ -119,6 +119,12 @@ about-update-outcome-in-use = The update could not be installed because a progra
 about-update-outcome-failed = The update did not finish. Run the installer from the releases page.
 # draft (update on Windows): not yet confirmed by the maintainer
 about-update-outcome-unknown = The update did not finish.
+# The row over the preview before Garim installs an update by itself on
+# Windows, and its button.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-notice = Installing { $version } in a moment.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-notice-skip = Skip this version
 # The last window, shown when an update left no Garim at its path.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-last-title = Please install Garim again

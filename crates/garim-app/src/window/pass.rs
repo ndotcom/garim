@@ -135,6 +135,7 @@ pub fn facts(
         background_note: None,
         guide: false,
         own_note: None,
+        update_notice: None,
     }
 }
 

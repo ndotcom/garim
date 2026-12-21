@@ -66,6 +66,9 @@ settings-auto-update = Automatic updates
 settings-auto-update-on = On
 # draft (ADR-0029): not yet confirmed by the maintainer
 settings-auto-update-off = Off
+# Under the group, on Windows only: how Garim updates by itself there.
+# draft (update on Windows): not yet confirmed by the maintainer
+settings-auto-update-windows = Garim downloads new versions by itself. When you open its window it says so, then asks Windows to install.
 # The first of the list's last four rows, and the title of the screen it
 # opens; the other three are named in about.ftl.
 # draft (U4a): not yet confirmed by the maintainer

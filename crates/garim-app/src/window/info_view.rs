@@ -120,6 +120,9 @@ pub(crate) const ABOUT_IDS: &[&str] = &[
     OUTCOME_IDS[1],
     OUTCOME_IDS[2],
     OUTCOME_IDS[3],
+    // The main screen's notice row (`main_view`), kept in this file.
+    crate::window::main_view::NOTICE_ID,
+    crate::window::main_view::NOTICE_SKIP_ID,
     LAST_IDS[0],
     LAST_IDS[1],
     LAST_IDS[2],

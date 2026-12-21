@@ -146,6 +146,9 @@ fn counted_with(system: System, kind: CaptureErrorKind) -> (App, Arc<AtomicU64>)
         false,
     ));
     app.download_seam.spawn = download_no_thread;
+    // The lease the rig's keeper holds, as `run` gives the window its
+    // keeper's.
+    app.pass_lease = RIG_LEASE;
     (app, starts)
 }
 
@@ -942,6 +945,7 @@ fn the_window_installs_the_theme_its_parts_carry() {
             access: CameraAccess::granted(),
             driver: DriverSetupSeam::not_applicable(),
             updates: UpdateSeam::unavailable(),
+            in_place: false,
             install_shown: None,
             restart: RestartSeam::never(),
             event_loop_hook: None,
@@ -1146,6 +1150,7 @@ fn covered_facts() -> Facts {
         background_note: None,
         guide: false,
         own_note: None,
+        update_notice: None,
     }
 }
 
@@ -3600,6 +3605,81 @@ fn the_controls_are_present_and_respond_in_every_state_row() {
     }
 }
 
+/// [`the_controls_are_present_and_respond_in_every_state_row`] with the
+/// notice of Garim's own update up, on Windows: the same controls are
+/// present, inside the window and respond; the notice's button is drawn
+/// wherever the picture's place is free and responds too.
+#[test]
+fn the_controls_are_present_and_respond_in_every_state_row_with_the_notice_up() {
+    let ctx = themed();
+    let strings = Strings::for_system(Locale::En, System::Windows);
+    let skip = strings.label(crate::window::main_view::NOTICE_SKIP_ID);
+    let user = UserSettings::default();
+    let mut pictures = EmojiPictures::new();
+    for view in crate::view_model::one_view_per_row() {
+        let panel = matches!(view.picture, crate::view_model::Picture::Panel { .. });
+        let shown = PassOutput {
+            strip_shown: view.strip().is_some(),
+            view,
+            texture: None,
+            facts: crate::view_model::Facts {
+                update_notice: Some(version_of("0.2.0")),
+                ..covered_facts()
+            },
+        };
+        let mut chosen = None;
+        let skipped = std::cell::Cell::new(false);
+        let painted_bottom = std::cell::Cell::new(f32::INFINITY);
+        let mut draw = |ui: &mut Ui| {
+            let choices = ((&user, Covering::On), (&mut pictures, &OwnRow::default()));
+            let (_, main, output) = paint(
+                ui,
+                System::Windows,
+                &strings,
+                &shown,
+                choices,
+                (false, false, true),
+            );
+            chosen = chosen.or(output.chosen);
+            skipped.set(skipped.get() || main.skip_pressed);
+            painted_bottom.set(ui.min_rect().bottom());
+        };
+        let tree = frame(&ctx, Vec::new(), &mut draw);
+        let row = shown.view.row;
+        let groups: Vec<Rect> = tree
+            .nodes
+            .iter()
+            .filter(|node| node.role() == Role::RadioGroup)
+            .map(bounds)
+            .collect();
+        assert_eq!(groups.len(), 4, "{row:?}");
+        let limit = tokens::WINDOW_HEIGHT - space::X4;
+        let bottom = painted_bottom.get();
+        assert!(bottom <= tokens::WINDOW_HEIGHT, "{row:?}: {bottom}");
+        for group in &groups {
+            assert!(group.bottom() <= limit, "{row:?}: {group:?}");
+        }
+        let button = tree.named(&skip).map(bounds);
+        assert_eq!(button.is_some(), !panel, "{row:?}");
+        if let Some(button) = button {
+            click(&ctx, button.center(), &mut draw);
+            assert!(skipped.get(), "{row:?}");
+        }
+        let mosaic = tree
+            .nodes
+            .iter()
+            .find(|node| node.role() == Role::RadioButton && node.label() == Some("Mosaic"))
+            .map(bounds)
+            .expect("no Mosaic segment");
+        assert!(
+            mosaic.bottom() <= tokens::WINDOW_HEIGHT,
+            "{row:?}: {mosaic:?}"
+        );
+        click(&ctx, mosaic.center(), &mut draw);
+        assert_eq!(chosen, Some(styled(CoverStyle::Mosaic)), "{row:?}");
+    }
+}
+
 // Settings and its information screens.
 
 /// The four screens Settings' information rows open, in the list's order.
@@ -5724,14 +5804,20 @@ fn tab_to_each_info_row_scrolls_it_into_view() {
     }
 }
 
-/// Tab from the top bar through the whole list, four face-lost options and
-/// 언어 included, to 오픈소스 라이선스: every stop in the list is wholly in
+/// Tab from the top bar through the whole list, four face-lost options,
+/// 언어 and 자동 업데이트 included, to 오픈소스 라이선스: every stop in the list is wholly in
 /// view in the pass after the Tab that reached it.
 #[test]
 fn every_tab_stop_in_the_settings_list_is_in_view() {
     let (ctx, mut app) = settings_at_the_top();
     let label = |id: &str| app.strings.label(id);
-    let groups = ["settings-face-lost", "settings-margin", "settings-language"].map(label);
+    let groups = [
+        "settings-face-lost",
+        "settings-margin",
+        "settings-language",
+        "settings-auto-update",
+    ]
+    .map(label);
     let rows = INFO_SCREENS.map(|screen| label(info_title(screen)));
     let about = rows[3].clone();
     let tree = pass_of(&ctx, &mut app);
@@ -13427,10 +13513,14 @@ struct ScriptedUpdates {
     reads: Rc<Cell<(usize, usize)>>,
     /// What the last verified check found, read with the state.
     found: Rc<RefCell<Option<crate::updater::Found>>>,
+    /// The handle's unasked check as the seam reports it: `None` by the
+    /// verdict (macOS's), `Some` fixed for the run (`platform::unasked_by`).
+    unasked: Rc<Cell<Option<bool>>>,
 }
 
 impl ScriptedUpdates {
-    /// Offered the automatic check, its verdict pending.
+    /// Offered the automatic check, its verdict pending, its unasked check
+    /// decided by the verdict.
     fn new(state: UpdateState) -> ScriptedUpdates {
         ScriptedUpdates {
             run: Rc::new(RefCell::new((state, 0))),
@@ -13440,6 +13530,7 @@ impl ScriptedUpdates {
             verdict: Rc::default(),
             reads: Rc::default(),
             found: Rc::default(),
+            unasked: Rc::default(),
         }
     }
 
@@ -13470,6 +13561,10 @@ impl ScriptedUpdates {
                 verdict.borrow().clone()
             }),
             set_wake: Box::new(move |given| *wake.borrow_mut() = Some(given)),
+            unasked_fixed: {
+                let unasked = Rc::clone(&self.unasked);
+                Box::new(move || unasked.get())
+            },
         }
     }
 
@@ -13483,10 +13578,11 @@ impl ScriptedUpdates {
     fn answer(&self, trigger: Trigger, setting_on: bool) -> crate::updater::Asked {
         use crate::updater::{Asked, Automatic, may_check};
         self.asked.borrow_mut().push((trigger, setting_on));
+        let by_verdict = matches!(*self.verdict.borrow(), SelfVerdict::Passed { .. });
         let automatic = Automatic {
             offered: self.offered.get(),
             setting_on,
-            passed: matches!(*self.verdict.borrow(), SelfVerdict::Passed { .. }),
+            passed: self.unasked.get().unwrap_or(by_verdict),
         };
         if !may_check(trigger, automatic) {
             return Asked::Refused;
@@ -13569,7 +13665,9 @@ impl ScriptedUpdates {
 }
 
 /// An app on 버전 on `system` in `locale` over a scripted check in
-/// `state`, its wake given as `run` gives it, after one drawn pass.
+/// `state` whose unasked check answers as the system's handle would
+/// ([`seam_unasked`]), its wake given as `run` gives it, after one drawn
+/// pass.
 fn version_updating(
     system: System,
     locale: Locale,
@@ -13579,6 +13677,7 @@ fn version_updating(
     let mut app = app(system);
     app.strings = Strings::for_system(locale, system);
     let script = ScriptedUpdates::new(state);
+    script.unasked.set(seam_unasked(system));
     app.updates = script.seam();
     (app.updates.set_wake)(Arc::from(waker(&ctx)));
     app.set_screen(&ctx, Screen::Version);
@@ -13741,7 +13840,11 @@ fn version_over_the_products_keys_shows_the_idle_update_row() {
     for system in SYSTEMS {
         for locale in [Locale::En, Locale::Ko] {
             let (ctx, mut app) = on_screen(Screen::Version, system, locale);
-            app.updates = UpdateSeam::of(UpdateHandle::new(false, None));
+            app.updates = UpdateSeam::of(UpdateHandle::new(
+                false,
+                None,
+                crate::updater::Unasked::BySelfCheck,
+            ));
             let product = pass_of(&ctx, &mut app);
             check_button(&product, &app);
             for text in every_result_text(&app) {
@@ -14157,14 +14260,19 @@ fn each_result_shows_its_line() {
 /// the update sentence, or with a newer release below the releases row.
 #[test]
 fn the_version_screen_ends_with_the_update_block() {
-    for system in SYSTEMS {
+    let seams = SYSTEMS
+        .map(|system| (system, seam_unasked(system)))
+        .into_iter()
+        .chain([(System::Windows, Some(false))]);
+    for (system, unasked) in seams {
         for is_newer in [false, true] {
             let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
+            script.unasked.set(unasked);
             if is_newer {
                 click_check(&ctx, &mut app);
                 script.set(newer());
             }
-            let case = format!("{system:?} newer: {is_newer}");
+            let case = format!("{system:?} {unasked:?} newer: {is_newer}");
             let tree = pass_of(&ctx, &mut app);
             for text in licences_texts(&app) {
                 let all = tree.nodes.iter().filter(|node| shows(node, &text)).count();
@@ -14172,6 +14280,8 @@ fn the_version_screen_ends_with_the_update_block() {
             }
             let last = if is_newer {
                 bounds(showing(&tree, info_view::RELEASES_SHOWN).expect("no releases"))
+            } else if shows_not_automatic(&app) {
+                label_bounds(&tree, &app.strings.label("about-update-not-automatic"))
             } else {
                 label_bounds(&tree, &shown_sentence(&app))
             };
@@ -14855,10 +14965,41 @@ fn every_update_state_fits_in_every_language() {
     }
 }
 
-/// The sentence under 지금 확인 that `app` shows over a rig whose verdict
-/// is pending: the automatic one on macOS with the setting on.
+/// The unasked check a scripted seam of `system` answers, as the product's
+/// handle there would for an installed release build: macOS by its verdict
+/// (`None`), Windows fixed on (`Some(true)`), Linux fixed off.
+fn seam_unasked(system: System) -> Option<bool> {
+    match system {
+        System::Macos => None,
+        System::Windows => Some(true),
+        System::Linux => Some(false),
+    }
+}
+
+/// Whether `app`'s seam, as it answers now, lets Garim check by itself
+/// with the setting on: its fixed answer, or else a verdict not off.
+fn seam_checks_by_itself(app: &App) -> bool {
+    (app.updates.unasked_fixed)()
+        .unwrap_or_else(|| !matches!((app.updates.verdict)(), SelfVerdict::Off(_)))
+}
+
+/// Whether the automatic check is in effect for `app`: the system offers
+/// the setting (macOS, Windows) and it is on.
+fn setting_in_effect(app: &App) -> bool {
+    app.system != System::Linux && app.saved.user.auto_update == AutoUpdate::On
+}
+
+/// Whether `app` shows the line "does not check by itself" under the
+/// sentence: the setting in effect and the seam not checking by itself.
+fn shows_not_automatic(app: &App) -> bool {
+    setting_in_effect(app) && !seam_checks_by_itself(app)
+}
+
+/// The sentence under 지금 확인 that `app` shows, by the seam's answer:
+/// the automatic one with the setting in effect and the seam checking by
+/// itself.
 fn shown_sentence(app: &App) -> String {
-    let automatic = app.system == System::Macos && app.saved.user.auto_update == AutoUpdate::On;
+    let automatic = setting_in_effect(app) && seam_checks_by_itself(app);
     app.strings.label(if automatic {
         "about-update-sentence-automatic"
     } else {
@@ -14866,11 +15007,14 @@ fn shown_sentence(app: &App) -> String {
     })
 }
 
-/// 버전's sentence and the line under it: the automatic sentence on macOS
-/// with the setting on and a verdict passed or pending; today's sentence
-/// otherwise, with the line "does not check by itself" under it on macOS
-/// with the setting on and a verdict off. The button is described by the
-/// sentence shown.
+/// 버전's sentence and the line under it, as each system's handle answers
+/// (macOS by its verdict; Windows fixed: on for an installed release
+/// build, off for a copy elsewhere or a debug build; Linux off): the
+/// automatic sentence where the system offers the setting (macOS, Windows)
+/// with it on and the copy checks by itself (on macOS a verdict passed or
+/// pending); today's sentence otherwise, with the line "does not check by
+/// itself" under it there with the setting on and the copy not checking by
+/// itself. The button is described by the sentence shown.
 #[test]
 fn the_sentence_follows_the_setting_the_system_and_the_verdict() {
     let verdicts = [
@@ -14879,18 +15023,23 @@ fn the_sentence_follows_the_setting_the_system_and_the_verdict() {
         SelfVerdict::Off(SelfOff::NoTeamEntry),
         SelfVerdict::Off(SelfOff::Bundle(-67062)),
     ];
-    for system in SYSTEMS {
+    let seams = SYSTEMS
+        .map(|system| (system, seam_unasked(system)))
+        .into_iter()
+        .chain([(System::Windows, Some(false))]);
+    for (system, unasked) in seams {
         for locale in [Locale::En, Locale::Ko] {
             for setting in [AutoUpdate::On, AutoUpdate::Off] {
                 for verdict in &verdicts {
-                    let case = format!("{system:?} {locale:?} {setting:?} {verdict:?}");
+                    let case = format!("{system:?} {unasked:?} {locale:?} {setting:?} {verdict:?}");
                     let (ctx, mut app, script) =
                         version_updating(system, locale, UpdateState::Idle);
                     app.saved.user.auto_update = setting;
                     script.set_verdict(verdict.clone());
+                    script.unasked.set(unasked);
                     let tree = pass_of(&ctx, &mut app);
-                    let on = system == System::Macos && setting == AutoUpdate::On;
-                    let off = matches!(verdict, SelfVerdict::Off(_));
+                    let on = system != System::Linux && setting == AutoUpdate::On;
+                    let off = unasked.map_or(matches!(verdict, SelfVerdict::Off(_)), |b| !b);
                     let (sentence, other) = if on && !off {
                         ("about-update-sentence-automatic", "about-update-sentence")
                     } else {
@@ -15234,13 +15383,11 @@ fn no_scheduled_ask_reaches_the_seam_while_the_setting_is_off() {
 }
 
 #[test]
-fn no_scheduled_ask_reaches_the_seam_off_macos() {
-    for system in [System::Windows, System::Linux] {
-        let (mut app, script, mut clocks) = scheduled(system, true);
-        assert!(app.schedule.is_none(), "{system:?}: a schedule");
-        logic_passes(&mut app, &mut clocks, 3 * DAY_MINUTES, MINUTE);
-        assert_eq!(script.asks(), 0, "{system:?}");
-    }
+fn no_scheduled_ask_reaches_the_seam_on_linux() {
+    let (mut app, script, mut clocks) = scheduled(System::Linux, true);
+    assert!(app.schedule.is_none(), "a schedule");
+    logic_passes(&mut app, &mut clocks, 3 * DAY_MINUTES, MINUTE);
+    assert_eq!(script.asks(), 0);
 }
 
 #[test]
@@ -15534,24 +15681,22 @@ fn a_press_passes_the_live_setting() {
         script.finish(UpdateState::UpToDate);
         app.saved.user.auto_update = AutoUpdate::Off;
         app.take_about(&ctx, AboutAction::CheckForUpdates);
-        let macos = system == System::Macos;
-        let expected = [(Trigger::Press, macos), (Trigger::Press, false)];
+        let offered = system != System::Linux;
+        let expected = [(Trigger::Press, offered), (Trigger::Press, false)];
         assert_eq!(*script.asked.borrow(), expected, "{system:?}");
     }
 }
 
 #[test]
-fn choosing_on_off_macos_changes_nothing_but_the_stored_setting() {
-    for system in [System::Windows, System::Linux] {
-        let (mut app, script, mut clocks) = scheduled(system, false);
-        for on in [true, false, true] {
-            app.saved.user.auto_update = auto_update(on);
-            logic_passes(&mut app, &mut clocks, DAY_MINUTES, MINUTE);
-            assert!(app.schedule.is_none(), "{system:?}");
-        }
-        assert_eq!(script.asks(), 0, "{system:?}");
-        assert_eq!(app.saved.user.auto_update, AutoUpdate::On, "{system:?}");
+fn choosing_on_linux_changes_nothing_but_the_stored_setting() {
+    let (mut app, script, mut clocks) = scheduled(System::Linux, false);
+    for on in [true, false, true] {
+        app.saved.user.auto_update = auto_update(on);
+        logic_passes(&mut app, &mut clocks, DAY_MINUTES, MINUTE);
+        assert!(app.schedule.is_none());
     }
+    assert_eq!(script.asks(), 0);
+    assert_eq!(app.saved.user.auto_update, AutoUpdate::On);
 }
 
 #[test]
@@ -15563,7 +15708,7 @@ fn take_updates_makes_a_schedule_only_where_offered() {
         app.take_updates(script.seam(), Arc::new(|| {}));
         assert_eq!(
             app.schedule.is_some(),
-            system == System::Macos,
+            system != System::Linux,
             "{system:?}"
         );
     }
@@ -15579,9 +15724,108 @@ fn take_updates_makes_none_over_an_unavailable_seam() {
     assert!(app.schedule.is_none());
 }
 
-/// Settings draws the 자동 업데이트 group on macOS only, whatever is stored.
+/// On Windows the run's schedule is made and asks only for a copy that may
+/// check unasked: the handle's fixed answer (`platform::unasked_by`, from
+/// the copy's place and the build), read through the seam, whatever the
+/// verdict. Built in `run`'s order: the seam taken first, the copy's two
+/// facts set after it.
 #[test]
-fn the_auto_update_group_shows_on_macos_only() {
+fn on_windows_the_schedule_asks_only_where_unasked_is_allowed() {
+    use crate::updater::Unasked;
+    for in_place in [false, true] {
+        for release in [false, true] {
+            let at = (in_place, release);
+            let mut app = app(System::Windows);
+            app.saved.user.auto_update = AutoUpdate::On;
+            let script = ScriptedUpdates::new(UpdateState::Idle);
+            script.set_verdict(passed_verdict());
+            script.unasked.set(
+                match platform::unasked_by(System::Windows, in_place, release) {
+                    Unasked::BySelfCheck => None,
+                    Unasked::Fixed(allowed) => Some(allowed),
+                },
+            );
+            app.take_updates(script.seam(), Arc::new(|| {}));
+            app.release = release;
+            app.in_place = in_place;
+            assert!(app.schedule.is_some(), "{at:?}");
+            app.fraction = Box::new(|| 0.5);
+            let mut clocks = Clocks::new();
+            schedule_at(&mut app, clocks.now);
+            logic_passes(&mut app, &mut clocks, 3 * DAY_MINUTES, MINUTE);
+            let asked = script.scheduled_asks() > 0;
+            assert_eq!(asked, in_place && release, "{at:?}");
+        }
+    }
+}
+
+/// A Windows copy that may not check unasked is told so on 버전, the
+/// setting on; one that may is told Garim checks by itself.
+#[test]
+fn a_windows_copy_elsewhere_is_not_told_garim_checks_by_itself() {
+    let mut app = app(System::Windows);
+    app.saved.user.auto_update = AutoUpdate::On;
+    let script = ScriptedUpdates::new(UpdateState::Idle);
+    script.unasked.set(Some(false));
+    app.take_updates(script.seam(), Arc::new(|| {}));
+    app.read_updates();
+    assert_eq!(app.update_note(), UpdateNote::NotByItself);
+    script.unasked.set(Some(true));
+    app.read_updates();
+    assert_eq!(app.update_note(), UpdateNote::Automatic);
+}
+
+/// On macOS the note follows the verdict: a pending one still says Garim
+/// checks by itself, an off one that it does not.
+#[test]
+fn on_macos_a_pending_verdict_still_says_garim_checks() {
+    let mut app = app(System::Macos);
+    app.saved.user.auto_update = AutoUpdate::On;
+    let script = ScriptedUpdates::new(UpdateState::Idle);
+    app.take_updates(script.seam(), Arc::new(|| {}));
+    app.read_updates();
+    assert_eq!(app.update_note(), UpdateNote::Automatic);
+    script.set_verdict(SelfVerdict::Off(SelfOff::NoTeamEntry));
+    app.read_updates();
+    assert_eq!(app.update_note(), UpdateNote::NotByItself);
+}
+
+/// On Windows the sentence of how Garim updates by itself is drawn under
+/// the 자동 업데이트 group, in English and Korean; on macOS and Linux it
+/// is drawn nowhere.
+#[test]
+fn the_windows_note_is_drawn_under_the_auto_update_group_and_nowhere_else() {
+    use crate::window::settings_view::AUTO_UPDATE_NOTE_ID;
+    for system in SYSTEMS {
+        for locale in [Locale::En, Locale::Ko] {
+            let case = format!("{system:?} {locale:?}");
+            let ctx = themed();
+            let mut app = app(system);
+            app.strings = Strings::for_system(locale, system);
+            app.set_screen(&ctx, Screen::Settings);
+            let note = app.strings.label(AUTO_UPDATE_NOTE_ID);
+            let group = app.strings.label("settings-auto-update");
+            let tree = shown_twice(&ctx, |ui| app.both(ui));
+            let notes = lines_showing(&tree, &note);
+            if system != System::Windows {
+                assert!(notes.is_empty(), "{case}");
+                continue;
+            }
+            assert_eq!(notes.len(), 1, "{case}");
+            let (_, group_node) = node_of(&tree, Role::RadioGroup, &group).expect("the group");
+            let below = bounds(notes[0].1).top() - bounds(group_node).bottom();
+            assert!(
+                below >= -0.5,
+                "{case}: the note is above the group by {below}"
+            );
+        }
+    }
+}
+
+/// Settings draws the 자동 업데이트 group on macOS and Windows, whatever is
+/// stored; never on Linux.
+#[test]
+fn the_auto_update_group_shows_on_windows() {
     for system in SYSTEMS {
         for stored in [AutoUpdate::On, AutoUpdate::Off] {
             let ctx = themed();
@@ -15594,7 +15838,7 @@ fn the_auto_update_group_shows_on_macos_only() {
                 .nodes
                 .iter()
                 .any(|node| node.role() == Role::RadioGroup && node.label() == Some(&group));
-            assert_eq!(shown, system == System::Macos, "{system:?} {stored:?}");
+            assert_eq!(shown, system != System::Linux, "{system:?} {stored:?}");
         }
     }
 }
@@ -26209,13 +26453,16 @@ fn run_sets_release_and_in_place_from_the_build_and_the_copy() {
     let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
     for line in [
         "app.release=!cfg!(debug_assertions);",
-        "app.in_place=platform::installed_place(platform::SYSTEM)==Some(true);",
+        "app.in_place=parts.in_place;",
     ] {
         assert_eq!(body.matches(line).count(), 1, "{line}: {body}");
     }
     for field in ["app.release=", "app.in_place="] {
         assert_eq!(file.matches(field).count(), 1, "{field}");
     }
+    // The place is read once, by `main`, which hands the same value to the
+    // update handle's guard.
+    assert!(!file.contains("installed_place("), "{file}");
 }
 
 /// A state a development build plants is shown as given: the checks never
@@ -30345,24 +30592,23 @@ fn a_press_at_fetch_failed_again_under_the_automatic_note_is_marked_pressed_and_
     }
 }
 
-/// Off macOS the setting on starts no download by itself: a find on
-/// Windows and on Linux (the system, and the host the product derives
-/// from it) fetches nothing. The second half keeps the host's facts of a
-/// Mac offered updates with the system off macOS: the product derives the
-/// host from the system, so that pair cannot happen there; it is set only
-/// to tell the two bars apart, and the system alone withholds.
+/// On Linux the setting on starts no download by itself: a find (the
+/// system, and the host the product derives from it) fetches nothing. The
+/// second half keeps the host's facts of a Mac offered updates with the
+/// system Linux: the product derives the host from the system, so that
+/// pair cannot happen there; it is set only to tell the two bars apart,
+/// and the system alone withholds. Windows' own download is the sweep's
+/// (`an_automatic_download_on_windows_waits_for_its_sweep`).
 #[test]
-fn with_the_setting_on_a_find_on_windows_or_linux_starts_no_download() {
+fn with_the_setting_on_a_find_on_linux_starts_no_download() {
     for host in [Host::Other, Host::MacOffered] {
-        for system in [System::Windows, System::Linux] {
-            let mut rig = auto_rig_with(&format!("find-{system:?}-{host:?}"), |rig| {
-                rig.app.system = system;
-                rig.app.host = host;
-            });
-            rig.script.find(signed_find("0.2.0"));
-            let spawns = rig.spawns_over(&[100, 200, 300]);
-            assert_eq!(spawns, 0, "{system:?} {host:?}");
-        }
+        let mut rig = auto_rig_with(&format!("find-linux-{host:?}"), |rig| {
+            rig.app.system = System::Linux;
+            rig.app.host = host;
+        });
+        rig.script.find(signed_find("0.2.0"));
+        let spawns = rig.spawns_over(&[100, 200, 300]);
+        assert_eq!(spawns, 0, "{host:?}");
     }
 }
 
@@ -31533,6 +31779,11 @@ fn a_stale_known_reader_does_not_hold_a_press() {
     rig.app.install_seam.stale_after = bound;
     rig.ready();
     readers_at(ReaderCount::Known(1), Some(long_ago));
+    // 버전 says nothing of a program using Garim Camera, and offers Install.
+    rig.pass();
+    assert_ne!(rig.app.setup_line, Some(Line::ReaderHolds));
+    let shown = rig.app.update_look().expect("the rows");
+    assert_eq!(info_view::install_enabled(&shown), Some(true));
     rig.press();
     rig.pass();
     assert_eq!(take_setup_spawns(), 1);
@@ -31844,6 +32095,654 @@ fn on_macos_and_linux_the_setup_pass_is_never_entered() {
         assert_eq!(take_setup_spawns(), 0, "{system:?}");
         assert_eq!(app.windows_install.phase(), &SetupPhase::Idle, "{system:?}");
     }
+}
+
+// Garim's own download on Windows (the setting on; the update by itself).
+
+/// [`windows_rig`] with 자동 업데이트 on and its stored version read again
+/// (none stored: the scratch has no settings file).
+fn automatic_rig(name: &str) -> WindowsRig {
+    let mut rig = windows_rig(name);
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    rig.app.reload_tried();
+    assert_eq!(rig.app.tried, crate::settings::Tried::No);
+    rig
+}
+
+/// Whether a sweep that is not a press's waits.
+fn awaits_unpressed(app: &App) -> bool {
+    use super::install::DownloadSweep;
+    matches!(
+        app.download_sweep,
+        DownloadSweep::AwaitStart { pressed: false } | DownloadSweep::Own { pressed: false, .. }
+    )
+}
+
+#[test]
+fn an_automatic_download_on_windows_waits_for_its_sweep() {
+    // The start's sweep runs: nothing is swept or fetched.
+    let mut rig = automatic_rig("auto-start-sweep");
+    rig.app.sweep = SweepHandle::ended(SweepState::Running);
+    rig.found("0.2.0");
+    assert!(awaits_unpressed(&rig.app));
+    rig.pass();
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+    // Its own sweep is not clean: nothing is fetched, nothing is pressed,
+    // and nothing is swept again.
+    let mut rig = automatic_rig("auto-own-sweep");
+    SWEEP_ENDS.with(|ends| ends.set(SweepState::NotClean));
+    rig.found("0.2.0");
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (1, 0));
+    assert!(!rig.app.installing.pressed_download);
+    rig.pass();
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+    SWEEP_ENDS.with(|ends| ends.set(SweepState::Clean));
+    // Both clean: one download, not a press's, so nothing goes on to Setup.
+    let mut rig = automatic_rig("auto-clean");
+    rig.found("0.2.0");
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (1, 1));
+    assert!(!rig.app.installing.pressed_download);
+    rig.pass();
+    rig.pass();
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+    assert_eq!(take_setup_spawns(), 0);
+    assert_eq!(take_download_spawns(), 0);
+}
+
+#[test]
+fn an_automatic_download_does_not_replace_a_pressed_sweep() {
+    use super::install::DownloadSweep;
+    let mut rig = windows_rig("auto-pressed-sweep");
+    rig.app.sweep = SweepHandle::ended(SweepState::Running);
+    rig.found("0.2.0");
+    rig.press();
+    rig.pass();
+    assert!(matches!(
+        rig.app.download_sweep,
+        DownloadSweep::AwaitStart { pressed: true }
+    ));
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    rig.app.reload_tried();
+    rig.script.find(signed_find("0.2.0"));
+    rig.pass();
+    assert!(matches!(
+        rig.app.download_sweep,
+        DownloadSweep::AwaitStart { pressed: true }
+    ));
+    rig.app.sweep = SweepHandle::ended(SweepState::Clean);
+    rig.pass_seen(Some(true), Some(false));
+    assert_eq!((take_sweeps(), take_download_spawns()), (1, 1));
+    assert!(rig.app.installing.pressed_download);
+}
+
+#[test]
+fn a_tried_version_is_not_downloaded_by_itself_again() {
+    let mut rig = automatic_rig("auto-tried");
+    let path = rig.app.saved.path.clone().expect("a settings path");
+    crate::settings::save_update_tried(&path, &version_of("0.2.0")).expect("stored");
+    rig.app.reload_tried();
+    rig.found("0.2.0");
+    rig.pass();
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+    assert!(!rig.app.download_owed);
+    // A version whose store failed in this run holds as well.
+    rig.app.unattended_refused = Some(version_of("0.3.0"));
+    rig.found("0.3.0");
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+    // Any other version, older or newer than the stored one, is fetched.
+    rig.found("0.4.0");
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (1, 1));
+}
+
+#[test]
+fn turning_the_setting_off_during_an_automatic_downloads_sweep_starts_nothing() {
+    // Off while the start's sweep runs: dropped at once.
+    let mut rig = automatic_rig("auto-off-start");
+    rig.app.sweep = SweepHandle::ended(SweepState::Running);
+    rig.found("0.2.0");
+    rig.app.saved.user.auto_update = AutoUpdate::Off;
+    rig.pass();
+    assert!(!awaits_unpressed(&rig.app));
+    rig.app.sweep = SweepHandle::ended(SweepState::Clean);
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+    // Off in the very pass the start's sweep ends: its own sweep may run,
+    // and its clean end fetches nothing.
+    let mut rig = automatic_rig("auto-off-same-pass");
+    rig.app.sweep = SweepHandle::ended(SweepState::Running);
+    rig.found("0.2.0");
+    rig.app.sweep = SweepHandle::ended(SweepState::Clean);
+    rig.app.saved.user.auto_update = AutoUpdate::Off;
+    rig.pass();
+    assert_eq!(take_download_spawns(), 0);
+    take_sweeps();
+    // Off during its own sweep: dropped; on again, nothing until a check
+    // owes the download again.
+    let mut rig = automatic_rig("auto-off-own");
+    SWEEP_ENDS.with(|ends| ends.set(SweepState::Running));
+    rig.found("0.2.0");
+    rig.pass();
+    assert_eq!(take_sweeps(), 1);
+    rig.app.saved.user.auto_update = AutoUpdate::Off;
+    rig.pass();
+    assert!(!awaits_unpressed(&rig.app));
+    SWEEP_ENDS.with(|ends| ends.set(SweepState::Clean));
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    rig.pass();
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+    rig.found("0.2.0");
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (1, 1));
+}
+
+#[test]
+fn a_copy_elsewhere_after_a_pressed_check_downloads_nothing_by_itself() {
+    for (in_place, release) in [(false, true), (true, false)] {
+        let mut rig = automatic_rig("auto-elsewhere");
+        rig.app.in_place = in_place;
+        rig.app.release = release;
+        let ctx = rig.ctx.clone();
+        rig.app.take_about(&ctx, AboutAction::CheckForUpdates);
+        rig.found("0.2.0");
+        rig.pass();
+        rig.pass();
+        let at = (in_place, release);
+        assert_eq!((take_sweeps(), take_download_spawns()), (0, 0), "{at:?}");
+        assert!(!awaits_unpressed(&rig.app), "{at:?}");
+    }
+}
+
+#[test]
+fn with_the_setting_off_nothing_is_checked_downloaded_or_started_by_itself() {
+    let mut rig = windows_rig("auto-off");
+    rig.script.unasked.set(Some(true));
+    rig.app.read_updates();
+    rig.app.fraction = Box::new(|| 0.5);
+    let mut clocks = Clocks::new();
+    logic_passes(&mut rig.app, &mut clocks, 2 * DAY_MINUTES, MINUTE);
+    assert_eq!(rig.script.scheduled_asks(), 0);
+    rig.found("0.2.0");
+    rig.pass();
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+    assert_eq!(take_setup_spawns(), 0);
+}
+
+/// What Garim fetches by itself is what 버전's table offers: an offer, or a
+/// fetch that failed in passing; never over a ready file, nor a file
+/// refused in this run.
+#[test]
+fn the_windows_table_is_the_downloads_guard() {
+    let mut rig = automatic_rig("auto-table");
+    rig.found("0.2.0");
+    rig.pass();
+    rig.pass();
+    assert_eq!(take_download_spawns(), 1);
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+    take_sweeps();
+    // A ready file: the same find again fetches nothing.
+    rig.found("0.2.0");
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+    // A fetch that failed in passing is fetched again.
+    let file = crate::updater::update_file(&signed_find("0.2.0")).expect("a file");
+    rig.app.download = Download::FailedPassing { file: file.clone() };
+    rig.found("0.2.0");
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (1, 1));
+    // A file refused in this run is not.
+    rig.app.download = Download::None;
+    rig.app.refused.push(file);
+    rig.found("0.2.0");
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+}
+
+/// Without a settings path nothing can be stored or read back: Garim
+/// fetches and starts nothing by itself.
+#[test]
+fn without_a_settings_path_nothing_is_downloaded_or_started_by_itself() {
+    let mut rig = automatic_rig("auto-no-path");
+    rig.app.saved.path = None;
+    rig.app.reload_tried();
+    assert_eq!(rig.app.tried, crate::settings::Tried::Unreadable);
+    rig.found("0.2.0");
+    rig.pass();
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+    assert_eq!(take_setup_spawns(), 0);
+}
+
+// The notice over the preview, then Setup by itself (the window's part).
+
+/// Records the version and writes it to the settings file, as the
+/// product's store does.
+fn recorded_and_written(path: &Path, version: &Version) -> io::Result<()> {
+    recorded_tried(path, version)?;
+    crate::settings::save_update_tried(path, version)
+}
+
+/// A store that fails.
+fn failing_store(_path: &Path, _version: &Version) -> io::Result<()> {
+    Err(io::Error::other("store"))
+}
+
+/// An [`automatic_rig`] whose 0.2.0 Garim downloaded by itself and rests
+/// ready, its stored version written to the scratch settings file, no
+/// reader known now, the main screen shown; the rig's clock starts at
+/// `base`.
+fn notice_rig(name: &str) -> (WindowsRig, Instant) {
+    let mut rig = automatic_rig(name);
+    rig.app.setup_seam.save_tried = recorded_and_written;
+    rig.app.install_seam.stale_after = || Some(Duration::from_secs(3600));
+    readers_at(ReaderCount::Known(0), Some(Instant::now()));
+    rig.found("0.2.0");
+    rig.pass();
+    rig.pass();
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Main);
+    take_download_spawns();
+    take_sweeps();
+    (rig, Instant::now())
+}
+
+impl WindowsRig {
+    /// One drawn pass at `at`, `logic` then `ui` as eframe runs them, with
+    /// the window's visibility and focus as given.
+    fn drawn_seen(&mut self, at: Instant, visible: Option<bool>, focused: Option<bool>) -> Tree {
+        let app = &mut self.app;
+        let input = input_focused(visible, false, focused, Vec::new());
+        let _ = self.ctx.run_logic(&input, |ctx| app.on_logic(ctx, at));
+        frame(&self.ctx, Vec::new(), |ui| {
+            app.on_ui(ui, (at, SystemTime::now()))
+        })
+    }
+
+    /// A drawn pass of a shown, focused window `ms` after `base`.
+    fn drawn(&mut self, base: Instant, ms: u64) -> Tree {
+        self.drawn_seen(base + Duration::from_millis(ms), Some(true), Some(true))
+    }
+
+    /// Whether the machine shows the notice.
+    fn noticing(&self) -> bool {
+        matches!(self.app.windows_install.phase(), SetupPhase::Notice { .. })
+    }
+}
+
+/// The row's sentence on `app`'s screen for `text`'s version.
+fn notice_line(app: &App, text: &str) -> String {
+    app.strings
+        .install_line(crate::window::main_view::NOTICE_ID, &version_of(text))
+}
+
+/// Two drawn passes: the showing's first drawn pass, then the pass that
+/// raises the notice (the first `ui` it reads). The next pass is at 200 ms.
+fn raise_notice(rig: &mut WindowsRig, base: Instant) {
+    rig.drawn(base, 0);
+    rig.drawn(base, 100);
+    assert!(rig.noticing(), "{:?}", rig.app.windows_install.phase());
+}
+
+#[test]
+fn the_notice_then_setup_through_the_window() {
+    let (mut rig, base) = notice_rig("notice-setup");
+    raise_notice(&mut rig, base);
+    let tree = rig.drawn(base, 200);
+    assert!(tree.texts().contains(&notice_line(&rig.app, "0.2.0")));
+    let mut ms = 200;
+    while take_setup_spawns() == 0 {
+        assert!(ms < 9_500, "no Setup by {ms} ms");
+        assert!(TRIED.with(|tried| tried.borrow().is_empty()), "{ms}");
+        ms += 500;
+        rig.drawn(base, ms);
+    }
+    // The 8 s are counted from the first drawing at 100 ms; the logic pass
+    // after the drawing that reaches them starts Setup.
+    assert!(ms >= 8_100, "Setup at {ms} ms");
+    assert_eq!(
+        TRIED.with(|tried| tried.borrow().clone()),
+        [version_of("0.2.0")]
+    );
+    assert_eq!(
+        crate::settings::load_update_tried(rig.app.saved.path.as_deref().expect("a path")),
+        crate::settings::Tried::Version(version_of("0.2.0"))
+    );
+    assert!(matches!(
+        rig.app.windows_install.phase(),
+        SetupPhase::Waiting { .. }
+    ));
+}
+
+/// The drawn time is counted on the lease the window shares with its
+/// keeper: the rig's keeper and window both hold the rig's lease, under
+/// which a gap of 2 s (above the product's lease, within the rig's) counts.
+#[test]
+fn the_drawn_gap_is_the_lease_given_to_the_keeper() {
+    let (mut rig, base) = notice_rig("notice-lease");
+    assert_eq!(rig.app.pass_lease, RIG_LEASE);
+    assert!(Duration::from_secs(2) > PASS_LEASE && Duration::from_secs(2) < RIG_LEASE);
+    raise_notice(&mut rig, base);
+    for step in 1..=5 {
+        rig.drawn(base, 100 + 2_000 * step);
+    }
+    assert_eq!(take_setup_spawns(), 1);
+    // With the lease shorter than the gaps, nothing is counted.
+    let (mut rig, base) = notice_rig("notice-short-lease");
+    rig.app.pass_lease = PASS_LEASE;
+    raise_notice(&mut rig, base);
+    for step in 1..=20 {
+        rig.drawn(base, 100 + 2_000 * step);
+    }
+    assert_eq!(take_setup_spawns(), 0);
+    assert!(rig.noticing());
+    // `run` gives the window the lease it gives the keeper.
+    let source = include_str!("../app.rs").replace("\r\n", "\n");
+    let file = compact_outside_tests(&source);
+    let start = file.find("pubfnrun(").expect("run");
+    let body = &file[start..];
+    let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
+    let read = body.find("letpass_lease=timing.pass_lease;").expect(body);
+    let given = body.find("app.pass_lease=pass_lease;").expect(body);
+    assert!(read < given, "{body}");
+}
+
+/// Logic passes with no `ui` between them (the window stalled, or not
+/// painted) bring no drawn time: the notice ends, nothing is stored and
+/// Setup does not start.
+#[test]
+fn passes_without_a_ui_end_the_notice_in_the_window() {
+    let (mut rig, base) = notice_rig("notice-logic-only");
+    raise_notice(&mut rig, base);
+    rig.drawn(base, 200);
+    for _ in 0..30 {
+        rig.pass();
+    }
+    assert!(!rig.noticing());
+    assert_eq!(take_setup_spawns(), 0);
+    assert!(TRIED.with(|tried| tried.borrow().is_empty()));
+}
+
+#[test]
+fn a_minimised_window_counts_no_notice_time() {
+    let (mut rig, base) = notice_rig("notice-minimised");
+    raise_notice(&mut rig, base);
+    for step in 1..=30 {
+        let at = base + Duration::from_millis(100 + 500 * step);
+        rig.drawn_seen(at, Some(false), Some(true));
+    }
+    assert!(!rig.noticing());
+    assert_eq!(take_setup_spawns(), 0);
+    assert!(TRIED.with(|tried| tried.borrow().is_empty()));
+}
+
+#[test]
+fn opening_settings_or_the_picker_during_the_notice_ends_it() {
+    for screen in [Screen::Settings, Screen::Picker] {
+        let (mut rig, base) = notice_rig("notice-screen");
+        raise_notice(&mut rig, base);
+        let ctx = rig.ctx.clone();
+        rig.app.set_screen(&ctx, screen);
+        rig.drawn(base, 600);
+        assert!(!rig.noticing(), "{screen:?}");
+        for step in 1..=20 {
+            rig.drawn(base, 600 + 500 * step);
+        }
+        assert_eq!(take_setup_spawns(), 0, "{screen:?}");
+        assert!(TRIED.with(|tried| tried.borrow().is_empty()), "{screen:?}");
+    }
+}
+
+#[test]
+fn a_dialog_open_during_the_notice_ends_it() {
+    let (mut rig, base) = notice_rig("notice-dialog");
+    raise_notice(&mut rig, base);
+    let text = rig.app.strings.quit_refused(None);
+    rig.app.refusal = Some(Refusal {
+        text,
+        focus_pending: true,
+    });
+    rig.drawn(base, 600);
+    assert!(!rig.noticing());
+    assert!(TRIED.with(|tried| tried.borrow().is_empty()));
+}
+
+#[test]
+fn a_lock_during_the_notice_ends_it_and_stores_nothing() {
+    let (mut rig, base) = notice_rig("notice-lock");
+    raise_notice(&mut rig, base);
+    rig.app.keeper.set_locked(true);
+    for step in 1..=20 {
+        rig.drawn(base, 100 + 500 * step);
+    }
+    assert!(!rig.noticing());
+    assert_eq!(take_setup_spawns(), 0);
+    assert!(TRIED.with(|tried| tried.borrow().is_empty()));
+}
+
+/// The showing's chance is used at its first drawn, focused pass even
+/// while the session is locked: an unlock in the same showing raises
+/// nothing.
+#[test]
+fn no_notice_begins_while_the_session_is_locked() {
+    let (mut rig, base) = notice_rig("notice-locked");
+    rig.app.keeper.set_locked(true);
+    rig.drawn(base, 0);
+    rig.drawn(base, 100);
+    assert!(!rig.noticing());
+    rig.app.keeper.set_locked(false);
+    for step in 1..=5 {
+        rig.drawn(base, 100 + 500 * step);
+    }
+    assert!(!rig.noticing());
+}
+
+/// Showing a window already shown is no new showing: no new chance.
+#[test]
+fn show_window_on_a_shown_window_gives_no_new_chance() {
+    let (mut rig, base) = notice_rig("notice-show-shown");
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Settings);
+    rig.drawn(base, 0);
+    rig.drawn(base, 100);
+    rig.app.set_screen(&ctx, Screen::Main);
+    rig.app.show_window(&ctx);
+    for step in 1..=5 {
+        rig.drawn(base, 100 + 500 * step);
+    }
+    assert!(!rig.noticing());
+}
+
+/// A hide and a show between two passes is a new showing with a chance of
+/// its own.
+#[test]
+fn a_hide_and_a_show_between_two_passes_is_a_new_showing() {
+    let (mut rig, base) = notice_rig("notice-new-showing");
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Settings);
+    rig.drawn(base, 0);
+    rig.drawn(base, 100);
+    rig.app.set_screen(&ctx, Screen::Main);
+    rig.app.hide(&ctx);
+    rig.app.show_window(&ctx);
+    rig.drawn(base, 200);
+    rig.drawn(base, 300);
+    assert!(rig.noticing());
+}
+
+/// A store that fails at Garim's own start refuses the version for the
+/// run: no second notice in any later showing.
+#[test]
+fn a_failed_store_raises_no_second_notice_in_the_run() {
+    let (mut rig, base) = notice_rig("notice-store-fails");
+    rig.app.setup_seam.save_tried = failing_store;
+    raise_notice(&mut rig, base);
+    for step in 1..=20 {
+        rig.drawn(base, 100 + 500 * step);
+    }
+    assert_eq!(take_setup_spawns(), 0);
+    assert_eq!(rig.app.unattended_refused, Some(version_of("0.2.0")));
+    let ctx = rig.ctx.clone();
+    rig.app.hide(&ctx);
+    rig.app.show_window(&ctx);
+    for step in 0..10 {
+        rig.drawn(base, 20_000 + 500 * step);
+        assert!(!rig.noticing(), "{step}");
+    }
+    assert_eq!(take_setup_spawns(), 0);
+}
+
+/// "Skip this version" on the row stores the version and starts nothing;
+/// the next showing raises no notice for it.
+#[test]
+fn skip_on_the_row_stores_the_version_and_starts_nothing() {
+    let (mut rig, base) = notice_rig("notice-skip");
+    raise_notice(&mut rig, base);
+    let tree = rig.drawn(base, 200);
+    let skip = rig
+        .app
+        .strings
+        .label(crate::window::main_view::NOTICE_SKIP_ID);
+    let at = bounds(tree.named(&skip).expect("the skip button")).center();
+    let app = &mut rig.app;
+    click(&rig.ctx, at, |ui| {
+        app.on_ui(ui, (base + Duration::from_millis(300), SystemTime::now()))
+    });
+    rig.drawn(base, 400);
+    assert!(!rig.noticing());
+    assert_eq!(
+        TRIED.with(|tried| tried.borrow().clone()),
+        [version_of("0.2.0")]
+    );
+    for step in 1..=20 {
+        rig.drawn(base, 400 + 500 * step);
+    }
+    assert_eq!(take_setup_spawns(), 0);
+}
+
+/// On macOS and Linux nothing of the notice runs: no row, no store, no
+/// Setup, whatever is planted.
+#[test]
+fn on_macos_and_linux_nothing_of_the_notice_runs() {
+    for system in [System::Macos, System::Linux] {
+        let ctx = themed();
+        let mut app = app(system);
+        app.install_follows = true;
+        app.release = true;
+        app.in_place = true;
+        app.saved.user.auto_update = AutoUpdate::On;
+        app.tried = crate::settings::Tried::No;
+        app.setup_seam.save_tried = recorded_tried;
+        app.setup_seam.spawn = setup_inline;
+        let file = crate::updater::update_file(&signed_find("0.2.0")).expect("a file");
+        app.download = Download::Ready {
+            file,
+            path: PathBuf::from("Garim-0.2.0-setup.exe"),
+        };
+        let base = Instant::now();
+        for step in 0..30 {
+            let at = base + Duration::from_millis(500 * step);
+            let input = input_focused(Some(true), false, Some(true), Vec::new());
+            let _ = ctx.run_logic(&input, |ctx| app.on_logic(ctx, at));
+            let tree = frame(&ctx, Vec::new(), |ui| {
+                app.on_ui(ui, (at, SystemTime::now()))
+            });
+            let line = notice_line(&app, "0.2.0");
+            assert!(!tree.texts().contains(&line), "{system:?}");
+        }
+        assert_eq!(app.windows_install.phase(), &SetupPhase::Idle, "{system:?}");
+        assert_eq!(take_setup_spawns(), 0, "{system:?}");
+        assert!(TRIED.with(|tried| tried.borrow().is_empty()), "{system:?}");
+        assert!(app.notice_drawn.is_none(), "{system:?}");
+    }
+}
+
+/// The row's sentence and button are the brief's drafts in both languages,
+/// each with the draft mark directly above it, read by lines from
+/// normalised text (a Windows checkout holds the files with CRLF).
+#[test]
+fn the_windows_unattended_strings_are_the_drafts_given() {
+    use crate::window::main_view::{NOTICE_ID, NOTICE_SKIP_ID};
+    let texts = [
+        (
+            NOTICE_ID,
+            "0.2.0 버전을 곧 설치해요.",
+            "Installing 0.2.0 in a moment.",
+        ),
+        (NOTICE_SKIP_ID, "이 버전 건너뛰기", "Skip this version"),
+    ];
+    let mark = "# draft (update on Windows): not yet confirmed by the maintainer";
+    let (korean, english) = (Strings::new(Locale::Ko), Strings::new(Locale::En));
+    let version = version_of("0.2.0");
+    for (id, ko, en) in texts {
+        assert_eq!(korean.install_line(id, &version), ko, "{id}");
+        assert_eq!(english.install_line(id, &version), en, "{id}");
+        for source in [
+            include_str!("../../../../../i18n/en/about.ftl"),
+            include_str!("../../../../../i18n/ko/about.ftl"),
+        ] {
+            let text = source.replace("\r\n", "\n");
+            let lines: Vec<&str> = text.lines().collect();
+            let entry = format!("{id} =");
+            let at = lines.iter().position(|line| line.starts_with(&entry));
+            let at = at.unwrap_or_else(|| panic!("{id} missing"));
+            assert!(at > 0 && lines[at - 1] == mark, "{id}");
+        }
+    }
+    // The sentence under the setting in Settings, on Windows.
+    let id = crate::window::settings_view::AUTO_UPDATE_NOTE_ID;
+    assert_eq!(
+        korean.label(id),
+        "가림이 새 버전을 스스로 받아요. 창을 열면 알려 드린 뒤 Windows에 설치를 요청해요."
+    );
+    assert_eq!(
+        english.label(id),
+        "Garim downloads new versions by itself. When you open its window it says so, then asks Windows to install."
+    );
+    for source in [
+        include_str!("../../../../../i18n/en/settings.ftl"),
+        include_str!("../../../../../i18n/ko/settings.ftl"),
+    ] {
+        let text = source.replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let entry = format!("{id} =");
+        let at = lines.iter().position(|line| line.starts_with(&entry));
+        let at = at.unwrap_or_else(|| panic!("{id} missing"));
+        assert!(at > 0 && lines[at - 1] == mark, "{id}");
+    }
+}
+
+/// Outside test code, an assignment to a field named `hidden` appears in
+/// `app.rs` and `app/install.rs` only inside `set_hidden`. Read by lines,
+/// CRLF normalised.
+#[test]
+fn hidden_is_assigned_only_through_set_hidden() {
+    let app = compact_outside_tests(&include_str!("../app.rs").replace("\r\n", "\n"));
+    let install = compact_outside_tests(&include_str!("install.rs").replace("\r\n", "\n"));
+    let setter = app.find("fnset_hidden(").expect("set_hidden");
+    let end = setter + 3 + app[setter + 3..].find("fn").expect("a next item");
+    // An assignment, not a comparison (`==`).
+    let assignments = |text: &str| -> Vec<usize> {
+        text.match_indices(".hidden=")
+            .map(|(at, _)| at)
+            .filter(|at| !text[at + ".hidden=".len()..].starts_with('='))
+            .collect()
+    };
+    let in_app = assignments(&app);
+    assert!(!in_app.is_empty());
+    for at in in_app {
+        let before = app.get(at.saturating_sub(80)..at).unwrap_or_default();
+        assert!((setter..end).contains(&at), "app.rs: {before}");
+    }
+    assert!(assignments(&install).is_empty(), "install.rs");
 }
 
 /// An Intel Mac reads the macOS table, finds the file and is told this Mac
