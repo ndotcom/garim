@@ -1625,7 +1625,7 @@ Children g_children;
 // false, printed, when the call failed or opened an object that existed
 // already (another process's, which this test must not share); such a
 // handle is closed and set to null.
-bool made_new(HANDLE &handle, DWORD error, const wchar_t *name) {
+bool made_new(Children &c, HANDLE &handle, DWORD error, const wchar_t *name) {
   if (handle != nullptr && error != ERROR_ALREADY_EXISTS) {
     return true;
   }
@@ -1633,7 +1633,7 @@ bool made_new(HANDLE &handle, DWORD error, const wchar_t *name) {
     CloseHandle(handle);
     handle = nullptr;
   }
-  g_children.error = error;
+  c.error = error;
   std::printf("  cannot create %ls: error %lu\n", name, error);
   return false;
 }
@@ -1655,17 +1655,17 @@ bool create_children_objects(Children &c) {
   SetLastError(0);
   c.section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
                                  0, sizeof(test::StartReport), section_name);
-  if (!made_new(c.section, GetLastError(), section_name)) {
+  if (!made_new(c, c.section, GetLastError(), section_name)) {
     return false;
   }
   SetLastError(0);
   c.report = CreateEventW(nullptr, FALSE, FALSE, report_name);
-  if (!made_new(c.report, GetLastError(), report_name)) {
+  if (!made_new(c, c.report, GetLastError(), report_name)) {
     return false;
   }
   SetLastError(0);
   c.done = CreateEventW(nullptr, TRUE, FALSE, done_name);
-  if (!made_new(c.done, GetLastError(), done_name)) {
+  if (!made_new(c, c.done, GetLastError(), done_name)) {
     return false;
   }
   SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
@@ -1769,15 +1769,18 @@ bool await_report(uint32_t number, test::StartReport &out) {
   }
   MemoryBarrier();
   out = *g_children.view;
+  // The record's pid is kept only when the report is this start's: another
+  // pid may be no child of this run, which the teardown cannot end.
   if (out.reported_number != number) {
     print_other_report(number, out, began);
+    return false;
   }
   HANDLE child = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
                              FALSE, out.pid);
   if (child != nullptr) {
     g_children.processes.push_back(child);
   }
-  return out.reported_number == number;
+  return true;
 }
 
 // Clears what a child writes, so a record with `reported_number` 0 was
@@ -1810,9 +1813,10 @@ bool start_child(test::StartReport &out) {
   return await_report(number, out);
 }
 
-// A report that holds another number fails the wait at once, printed. The
-// line it prints here is announced first, so a search of a log tells it
-// from a real one.
+// A report that holds another number fails the wait at once, printed, and
+// its pid (here this test's own, which can be opened) is not kept. The line
+// it prints here is announced first, so a search of a log tells it from a
+// real one.
 void a_report_with_another_number_fails_the_wait() {
   if (g_children.view == nullptr) {
     std::printf("  the children's objects could not be set up\n");
@@ -1821,11 +1825,14 @@ void a_report_with_another_number_fails_the_wait() {
   }
   const uint32_t number = next_start();
   g_children.view->reported_number = number + 100;
+  g_children.view->pid = GetCurrentProcessId();
+  const std::size_t kept = g_children.processes.size();
   std::printf("self-check: the next \"report\" line is expected\n");
   SetEvent(g_children.report);
   test::StartReport r{};
   CHECK(!await_report(number, r));
   CHECK(r.reported_number == number + 100);
+  CHECK(g_children.processes.size() == kept);
 }
 
 void the_child_gets_only_the_argument() {
