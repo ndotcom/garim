@@ -34,16 +34,19 @@ x64**. Linux is not released.
    `garim-0.1.0-windows-x64-setup.exe.sha256` from the
    [releases page](https://github.com/ndotcom/garim/releases). In PowerShell,
    `Get-FileHash garim-0.1.0-windows-x64-setup.exe` prints the SHA-256 the
-   checksum file holds.
+   checksum file holds (upper or lower case makes no difference).
    <!-- pending: 0.1.0 published -->
 2. Run Setup. It is **not signed** in this release, so Windows may warn that
    the publisher is unknown, and Smart App Control, where it is on, may block
    it. <!-- pending: what SmartScreen and Smart App Control show for the published file -->
    Setup asks for administrator rights, installs Garim for the whole computer
    in `C:\Program Files\Garim`, and registers Garim Camera. If the Microsoft
-   Visual C++ runtime is missing, Setup shows where to get it from Microsoft.
-3. Open Garim from the Start menu and allow camera access for desktop apps
-   when Garim asks.
+   Visual C++ runtime is missing or too old, Setup offers to download it from
+   Microsoft and install it; nothing is downloaded until you press the
+   button.
+3. Open Garim from the Start menu. If the camera does not open, turn on
+   camera access for desktop apps in Windows Settings (Privacy & security >
+   Camera). <!-- pending: the UI lane confirms what Garim shows then -->
 4. In your meeting app or browser, choose **Garim Camera** as the camera.
 
 What to know on Windows:
@@ -58,11 +61,18 @@ What to know on Windows:
   window is minimised gets a plain grey picture until the window is shown.
 - While the window is not shown, **Show as is** and **Off** are not used:
   the whole picture is blurred, and faces are covered, instead.
-- ARM64 PCs are not supported in 0.1.0. Windows 10, a PC with its own
-  graphics hardware, Teams and Zoom were not tried before this release;
-  Garim on Windows was tested in a Windows 11 virtual machine with Edge and
-  Chrome. <!-- pending: restated after the last Windows checks -->
-- To remove Garim, use **Installed apps** in Windows Settings.
+- ARM64 PCs are not supported in 0.1.0: Setup refuses them.
+- **What was and was not tried before this release.** Setup was installed,
+  upgraded and removed only on automated test machines running Windows
+  Server 2022 and 2025. Garim's window and picture were looked at in a
+  Windows 11 virtual machine on ARM64, with Edge and Chrome and one camera.
+  No Windows 10 PC and no x64 Windows 11 PC ran this release before it was
+  published; neither did a user who is not an administrator, Teams or Zoom.
+  <!-- pending: restated when an x64 PC has run the released files -->
+- To remove Garim, use **Installed apps** (Windows 11) or **Apps &
+  features** (Windows 10) in Windows Settings. The uninstaller refuses while
+  Garim or an app using Garim Camera is running, and names the programs; it
+  leaves your settings file.
 
 ## What it does
 
@@ -143,7 +153,9 @@ Garim sends no identifier and nothing about you or your camera.
   app has used Garim Camera for five minutes.
 - On Windows, Garim shows "Installing {version} in a moment." over the
   preview for eight seconds, with **Skip this version**; then Setup starts
-  and Windows asks for administrator rights. If an upgrade fails half-way,
+  and Windows asks for administrator rights. Setup closes Garim and starts
+  it again afterwards, so an app using Garim Camera loses the picture for
+  that time. If an upgrade fails half-way,
   Setup does not put the old version back: install Garim again from the
   releases page.
 - To turn it off: Settings > Automatic updates > Off. "Check now" under
