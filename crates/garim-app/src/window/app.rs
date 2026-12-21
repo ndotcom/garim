@@ -1803,6 +1803,11 @@ struct App {
     /// The guide's sentence in the preview's strip; done until [`run`]
     /// gives it what the settings file says.
     guide: GuideState,
+    /// The user closed the sentence that this copy cannot update itself
+    /// ([`App::cannot_update_here`]): for this run only, written nowhere,
+    /// since a stored "never again" would hide an update that still cannot
+    /// happen. The Version screen's line is not affected.
+    cannot_update_closed: bool,
     pictures: EmojiPictures,
     /// The picker's thumbnails, made one per picker pass.
     thumbs: BackgroundThumbs,
@@ -2341,6 +2346,7 @@ impl App {
             covering: Covering::On,
             told_settings: None,
             guide: GuideState::from(settings::Guide::Done),
+            cannot_update_closed: false,
             pictures: EmojiPictures::new(),
             thumbs: BackgroundThumbs::new(),
             tray,
@@ -2722,6 +2728,17 @@ impl App {
             PlaceRead::Read(place) => Some(place),
             PlaceRead::NotAsked | PlaceRead::Reading(_) | PlaceRead::Unread => None,
         }
+    }
+
+    /// Whether this copy cannot update itself because of where it runs: the
+    /// place was read and it is not `/Applications/Garim.app`. The place is
+    /// read only on a Mac offered the update whose check at start passed, so
+    /// a bare executable, an unsigned build, an Intel Mac and every other
+    /// system never say so. Every install passes the same place rule, so
+    /// the sentence is true whatever else holds.
+    fn cannot_update_here(&self) -> bool {
+        self.place_read()
+            .is_some_and(|place| !place.runs_from_applications())
     }
 
     /// What of this run decides the install rows: the extension as this
@@ -3114,9 +3131,7 @@ impl App {
     /// `count_shown` false: the keeper is not told the window is shown and
     /// no picture is taken ([`Preview::pass_with`]).
     fn draw(&mut self, ui: &mut Ui, now: (Instant, SystemTime), count_shown: bool) -> PassOutput {
-        self.preview.set_guide(self.guide.shown());
-        self.preview.set_own_note(self.own_note());
-        self.preview.set_hold(self.hold());
+        self.feed_preview();
         let (keeper, cameras, stored) = (&self.keeper, &mut self.cameras, &self.saved.camera);
         // The camera-format row offers 카메라 선택 only where Settings would
         // show the group, read from this pass's view of the keeper.
@@ -3152,6 +3167,15 @@ impl App {
             self.open_camera_group(ui.ctx());
         }
         shown
+    }
+
+    /// Hands the preview what the window decides before its pass.
+    fn feed_preview(&mut self) {
+        self.preview.set_guide(self.guide.shown());
+        self.preview
+            .set_cannot_update(self.cannot_update_here() && !self.cannot_update_closed);
+        self.preview.set_own_note(self.own_note());
+        self.preview.set_hold(self.hold());
     }
 
     /// The version the notice row names in this drawn pass: the Setup
@@ -3274,12 +3298,17 @@ impl App {
     }
 
     /// The strip's close button was pressed in this pass. The strip closed
-    /// is the one drawn: the guide's is put away for this run (not under a
-    /// dialog, as the strip's actions in [`App::draw`]), a notice's is
-    /// dismissed for its occurrence.
+    /// is the one drawn: the guide's, and the sentence that this copy cannot
+    /// update itself, are put away for this run (not under a dialog, as the
+    /// strip's actions in [`App::draw`]), a notice's is dismissed for its
+    /// occurrence.
     fn take_strip_close(&mut self) {
         if self.preview.last_strip_is_guide() {
             self.guide.close(self.dialog_open());
+        } else if self.preview.last_strip_is_cannot_update() {
+            if !self.dialog_open() {
+                self.cannot_update_closed = true;
+            }
         } else {
             self.preview.close_strip();
         }
@@ -5000,6 +5029,8 @@ impl App {
             leaving_note: self.installing.leaving_stops(),
             setup_line: self.setup_line,
             outcome: self.take_outcome_seen(),
+            // The rule, not the strip's close: the line stands always.
+            cannot_update: self.cannot_update_here(),
         })
     }
 

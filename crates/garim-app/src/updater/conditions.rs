@@ -47,6 +47,12 @@ impl Place {
         same_volume: None,
         writable: false,
     };
+
+    /// Whether this copy runs from the one place an update can be installed
+    /// into: the window asks this and reads no part of the place.
+    pub(crate) fn runs_from_applications(&self) -> bool {
+        self.in_applications
+    }
 }
 
 /// What one pass knows. Every field is a value somebody else read.

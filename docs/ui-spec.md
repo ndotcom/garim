@@ -1197,6 +1197,43 @@ edge, which is where the badge is.)
   the preview under the row; the badge above and the strip below still
   tell; nothing of what is sent changes.
 
+### 4.6 A copy that cannot update itself (macOS)
+
+A release Garim that does not run from `/Applications/Garim.app` goes
+on covering with the installed Garim Camera and says that it cannot
+update itself (ADR-0012's amendment of 2026-12-21; the alternatives and
+the precedent against are there). It is such a copy when macOS runs it
+from the disk image, or from a random read-only place because it was
+copied by anything but a drag in Finder, or under another name or in
+another folder. (Entered by the coordinator on 2026-12-21 from the UI
+lane's closed design; the sentences are drafts for the maintainer's
+wording review.)
+
+- **The strip** (`state-strip-cannot-update`), in the preview's strip:
+  "이 가림은 스스로 업데이트할 수 없어요. 설정의 버전 화면에서 방법을 볼 수
+  있어요" / "This copy of Garim can't update itself. Settings, then
+  Version, says what to do" (no final full stop, as every two-sentence
+  strip). Shown while the install place was read and is not
+  `/Applications/Garim.app`, on the rows "face covered" and "nobody",
+  after the background's, the mask's and the own-cover's notes and
+  before the guide (one strip at a time; a note about the picture comes
+  first); not while a program reads Garim Camera; cleared, as the guide
+  is, while the picture is held. Its close puts it away for the run.
+  It has a close and no button.
+- **Where it is not shown.** The place is read only on a Mac that is
+  offered the update and whose check of its own signature passed, so a
+  bare executable, a development bundle and an Intel Mac show nothing.
+  The tray says nothing.
+- **The Version screen's line** stands always while the rule holds
+  (7.1).
+- **Windows** already tells: a copy outside its installed place says on
+  its Version screen that it does not check by itself (7.1); nothing
+  changes there.
+- **Limits.** A user who closes the strip, or for whom another strip
+  lasts, sees only the Version line. A Garim at
+  `/Applications/Garim.app` that its user cannot write also never
+  updates and says so only when a newer version is found.
+
 ## 5. Tray menu (native, all platforms)
 
 State sentence (disabled item) · 가리는 방식 ▸ · 가림 열기 · 설정 · 도움말 ·
@@ -1763,11 +1800,27 @@ fixed value as the camera select's guard in 7.)
   ending in the version after a colon where the sentence would need a
   particle on it:
   - Not possible here, no button: "새 버전이 나왔어요: <x.y.z>. 이
-    Mac에서는 가림이 설치할 수 없어요."; "… 응용 프로그램 폴더에 있을
-    때만 설치할 수 있어요."; "… Garim Camera를 켜면 설치할 수 있어요."
-    (no install button without a switched-on camera extension, also for
-    a press); "… 이 위치의 가림은 바꿀 수 없어요."; "… 이 가림은 새
-    버전을 설치할 수 없어요.".
+    Mac에서는 가림이 설치할 수 없어요."; "… Garim Camera를 켜면 설치할
+    수 있어요." (no install button without a switched-on camera
+    extension, also for a press); "… 이 위치의 가림은 바꿀 수 없어요.";
+    "… 이 가림은 새 버전을 설치할 수 없어요." (`about-install-not-this-copy`;
+    it is also the line of a Garim that does not run from
+    `/Applications/Garim.app`, whose own line (the next item) says what
+    to do; on the screen that line stands above the status line).
+  - A copy that cannot update itself (macOS; ADR-0012's amendment of
+    2026-12-21): while the install place was read and is not
+    `/Applications/Garim.app`, one line stands under the sentence about
+    checking, whatever the strip's close (4.6) and whether or not a
+    newer version was found: "이 가림은 스스로 업데이트할 수 없어요.
+    가림을 종료하고, 내려받은 Garim 디스크 이미지를 열어 거기 있는 가림을
+    응용 프로그램 폴더로 끌어 옮긴 뒤(이미 있으면 바꾸기) 거기서 다시
+    여세요." / "This copy of Garim cannot update itself. Quit Garim,
+    open the Garim disk image you downloaded, drag Garim from it into
+    the Applications folder (replace the one there), then open it from
+    there." It fits at the window's minimum height (32 pt to spare
+    under the bare-face strip, measured in the pseudo locale). (Entered
+    by the coordinator on 2026-12-21; drafts for the maintainer's
+    wording review.)
   - Offered, with the button (automatic update off, the extension
     switched on): "새 버전이 나왔어요: <x.y.z>. 지금 설치를 누르면
     받아서 설치해요.".

@@ -1315,7 +1315,8 @@ mod tests {
     /// one of `help-blurred-1`: "look straight at the screen"), in the
     /// maintainer's own story (`about-readme-2`, the README's text), and
     /// where it means a screen of Garim's window (`about-install-leaving`:
-    /// "leaving this screen", 버전, stops the installation). A new
+    /// "leaving this screen", 버전, stops the installation;
+    /// `state-strip-cannot-update`: "the 버전 screen of 설정"). A new
     /// 화면 fails here so that its author decides which it means. Every
     /// line that is not a comment counts for the message whose `id =` line
     /// came last, so continuation and variant lines count too; the total
@@ -1329,6 +1330,7 @@ mod tests {
             ("about-readme-2".to_owned(), 1),
             ("help-blurred-1".to_owned(), 1),
             ("start-no-local-display".to_owned(), 2),
+            ("state-strip-cannot-update".to_owned(), 1),
         ]);
         for ending in ["\n", "\r\n"] {
             let mut per_message: BTreeMap<String, usize> = BTreeMap::new();
@@ -1349,7 +1351,7 @@ mod tests {
                 }
             }
             assert_eq!(per_message, expected, "{ending:?}");
-            assert_eq!(total, 5, "{ending:?}");
+            assert_eq!(total, 6, "{ending:?}");
         }
     }
 
@@ -1396,6 +1398,87 @@ mod tests {
         );
         let ko = Strings::new(Locale::Ko).label(GUIDE_STRIP_ID);
         assert_eq!(ko, "회의 앱의 카메라 설정에서 Garim Camera를 골라 주세요");
+    }
+
+    /// The two sentences of a copy that cannot update itself, as written,
+    /// each a draft in both languages with its mark on the line directly
+    /// above it: the strip's in `state.ftl`, the Version screen's in
+    /// `about.ftl`. Read by lines from text with either line ending.
+    const CANNOT_UPDATE_STRINGS: [(&str, &str, &str); 2] = [
+        (
+            crate::view_model::CANNOT_UPDATE_STRIP_ID,
+            "이 가림은 스스로 업데이트할 수 없어요. 설정의 버전 화면에서 방법을 볼 수 있어요",
+            "This copy of Garim can't update itself. Settings, then Version, says what to do",
+        ),
+        (
+            "about-update-cannot-here",
+            "이 가림은 스스로 업데이트할 수 없어요. 가림을 종료하고, 내려받은 Garim 디스크 이미지를 열어 거기 있는 가림을 응용 프로그램 폴더로 끌어 옮긴 뒤(이미 있으면 바꾸기) 거기서 다시 여세요.",
+            "This copy of Garim cannot update itself. Quit Garim, open the Garim disk image you downloaded, drag Garim from it into the Applications folder (replace the one there), then open it from there.",
+        ),
+    ];
+
+    #[test]
+    fn the_cannot_update_strings_are_the_drafts_given() {
+        const MARK: &str = "# draft (not in Applications): not yet confirmed by the maintainer";
+        let (korean, english) = (Strings::new(Locale::Ko), Strings::new(Locale::En));
+        for (id, ko, en) in CANNOT_UPDATE_STRINGS {
+            assert_eq!(korean.label(id), ko, "{id}");
+            assert_eq!(english.label(id), en, "{id}");
+            let (en_source, ko_source) = if STATE_IDS.contains(&id) {
+                (EN_STATE, KO_STATE)
+            } else {
+                assert!(ABOUT_IDS.contains(&id), "{id} is listed nowhere");
+                (EN_ABOUT, KO_ABOUT)
+            };
+            for ending in ["\n", "\r\n"] {
+                for (tag, source) in [("en", en_source), ("ko", ko_source)] {
+                    let text = source.replace("\r\n", "\n").replace('\n', ending);
+                    let lines: Vec<&str> = text.lines().collect();
+                    let at = lines.iter().position(|line| scanned_id(line) == Some(id));
+                    let mark = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+                    assert_eq!(mark, Some(MARK), "{id} {tag} {ending:?}");
+                }
+            }
+        }
+    }
+
+    /// The strip names the way to the screen that says what to do by the
+    /// labels the window shows: the Settings button's and the Version
+    /// row's, in both languages.
+    #[test]
+    fn the_cannot_update_strip_names_the_settings_and_version_labels() {
+        use crate::view_model::CANNOT_UPDATE_STRIP_ID;
+        for locale in [Locale::En, Locale::Ko] {
+            let strings = Strings::new(locale);
+            let strip = strings.label(CANNOT_UPDATE_STRIP_ID);
+            for label in ["settings-title", "about-version"] {
+                let name = strings.label(label);
+                assert!(
+                    strip.contains(&name),
+                    "{locale:?} {label} {name:?}: {strip}"
+                );
+            }
+        }
+    }
+
+    /// No install line names the Applications folder: a copy that does not
+    /// run from `/Applications/Garim.app` reads that it cannot install new
+    /// versions, and the line above the status says what to do.
+    #[test]
+    fn no_install_line_names_the_applications_folder() {
+        const GONE: &str = "about-install-not-applications";
+        for (tag, source) in [("en", EN_ABOUT), ("ko", KO_ABOUT)] {
+            let source = source.replace("\r\n", "\n");
+            assert!(
+                !source.lines().any(|line| scanned_id(line) == Some(GONE)),
+                "{tag}"
+            );
+            assert!(!source.contains(GONE), "{tag}");
+        }
+        assert!(!INSTALL_LINE_IDS.contains(&GONE));
+        assert!(!ABOUT_IDS.contains(&GONE));
+        assert!(!KO_ABOUT_DRAFTS.contains(&GONE));
+        assert!(!STATE_IDS.contains(&GONE));
     }
 
     /// The strings of covering switched off (비활성), with their files and
@@ -1752,12 +1835,14 @@ mod tests {
 
     /// The Korean `about.ftl` messages that are not the maintainer's own text:
     /// the update check's and the install's (ADR-0026's and ADR-0029's draft
-    /// wording) and the licences row's name and sentence.
+    /// wording, and the line of a copy that cannot update itself) and the
+    /// licences row's name and sentence.
     const KO_ABOUT_DRAFTS: [&str; 45] = [
         "about-update-check",
         "about-update-sentence",
         "about-update-sentence-automatic",
         "about-update-not-automatic",
+        "about-update-cannot-here",
         "about-update-checking",
         "about-update-latest",
         UPDATE_NEWER_ID,
@@ -1765,7 +1850,6 @@ mod tests {
         "about-update-releases",
         "about-install-now",
         "about-install-not-this-mac",
-        "about-install-not-applications",
         "about-install-camera-off",
         "about-install-cannot-change",
         "about-install-not-this-copy",
@@ -1811,10 +1895,6 @@ mod tests {
             (
                 "about-install-not-this-mac",
                 "새 버전이 나왔어요: 0.2.0. 이 Mac에서는 가림이 설치할 수 없어요.",
-            ),
-            (
-                "about-install-not-applications",
-                "새 버전이 나왔어요: 0.2.0. 응용 프로그램 폴더에 있을 때만 설치할 수 있어요.",
             ),
             (
                 "about-install-camera-off",
