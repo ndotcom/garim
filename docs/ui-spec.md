@@ -1805,7 +1805,8 @@ fixed value as the camera select's guard in 7.)
     extension, also for a press); "… 이 위치의 가림은 바꿀 수 없어요.";
     "… 이 가림은 새 버전을 설치할 수 없어요." (`about-install-not-this-copy`;
     it is also the line of a Garim that does not run from
-    `/Applications/Garim.app`, whose own line, below, says what to do).
+    `/Applications/Garim.app`, whose own line (the next item) says what
+    to do; on the screen that line stands above the status line).
   - A copy that cannot update itself (macOS; ADR-0012's amendment of
     2026-12-21): while the install place was read and is not
     `/Applications/Garim.app`, one line stands under the sentence about
