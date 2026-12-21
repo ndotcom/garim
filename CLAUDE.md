@@ -205,7 +205,7 @@ Platform drivers are built separately and only on their OS:
   effect's multiclass model is run only through the CoreML execution
   provider (macOS); where that cannot run it, the landscape model runs on
   the CPU as before (ADR-0028's amendment of 2026-12-14).
-- `unsafe` only in FFI/driver glue, with a `// SAFETY:` comment (thirteen
+- `unsafe` only in FFI/driver glue, with a `// SAFETY:` comment (fifteen
   exceptions, in `main`, in a test-only counting allocator, in
   `garim-app`'s `harden` module (with two calls that narrow where
   Windows looks for libraries), and in its `platform` module one
@@ -213,8 +213,10 @@ Platform drivers are built separately and only on their OS:
   one call that raises a loop thread's scheduling class, one query
   of whether the session is locked, one handler for the system's
   "opened again" notice, one call that joins the starting terminal's
-  console and one named event by which a second start asks the first
-  to show its window, see `rust.md`).
+  console, one named event by which a second start asks the first
+  to show its window, one read of where Windows keeps Program Files and
+  one named event by which the installer Garim started tells it to
+  close, see `rust.md`).
 - Every `.rs` file starts with `// SPDX-License-Identifier: GPL-3.0-or-later`.
 - Tests: unit tests next to code; integration tests in `crates/*/tests/`;
   golden-image tests under `crates/garim-render/tests/snapshots/`.
