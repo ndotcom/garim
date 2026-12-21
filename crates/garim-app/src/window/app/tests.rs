@@ -34075,3 +34075,40 @@ fn the_drawn_notice_asks_for_the_camera_pace() {
     );
     assert!(failed(&rig.app.keeper.view()));
 }
+
+/// A notice that exists but is not drawn on this pass leaves the still row
+/// at the tray's pace: the pace follows the row drawn now, not the notice
+/// being up. The measured pass is drawn in a window too narrow for the row
+/// (as `main_view`'s narrow case), so the row has no room; its logic still
+/// read the wide pass before it, so the notice stays up while it is drawn.
+#[test]
+fn a_notice_that_is_not_drawn_leaves_a_still_row_at_the_tray_pace() {
+    let (mut rig, base) = notice_rig("notice-not-drawn");
+    raise_notice(&mut rig, base);
+    let failed = |view: &crate::keeper::LoopView| {
+        view.phase == crate::keeper::Phase::Idle && view.start_error.is_some()
+    };
+    assert!(rig.app.keeper.wait_for_view(failed, 100).is_some());
+    assert!(rig.app.keeper.wait_for_turn(GUARD));
+    let mut ms = 100;
+    let mut pass = |rig: &mut WindowsRig, width: f32| {
+        ms += 100;
+        let at = base + Duration::from_millis(ms);
+        let mut input = input_focused(Some(true), false, Some(true), Vec::new());
+        input.screen_rect = Some(Rect::from_min_size(
+            Pos2::ZERO,
+            vec2(width, tokens::WINDOW_HEIGHT),
+        ));
+        delay_of_input(&rig.ctx, &mut rig.app, at, input)
+    };
+    let wide = tokens::size::WINDOW_WIDTH;
+    let settled = (0..5).any(|_| !pass(&mut rig, wide).is_zero());
+    assert!(settled, "something pending asks for immediate passes");
+    assert!(rig.app.notice_drawn_at.is_some(), "the wide pass drew it");
+    let delay = pass(&mut rig, 160.0);
+    assert!(rig.noticing(), "{:?}", rig.app.windows_install.phase());
+    assert!(rig.app.notice_version().is_some(), "no notice to draw");
+    assert!(rig.app.notice_drawn_at.is_none(), "drawn on this pass");
+    assert_eq!(delay, TRAY_POLL);
+    assert!(failed(&rig.app.keeper.view()));
+}

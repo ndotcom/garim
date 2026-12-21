@@ -9159,13 +9159,34 @@ mod tests {
     /// frame.
     #[test]
     fn no_bare_frame_row_is_ever_at_the_still_pace() {
-        let mut bare_rows = 0_usize;
+        // Every row `names_a_bare_frame` answers true for: the sweep must reach
+        // each, or a row could keep a still pace unseen.
+        const BARE_ROWS: [Row; 6] = [
+            Row::BareFaceSent,
+            Row::BareFaceShownHere,
+            Row::BareFaceLastSent,
+            Row::NotCoveringSent,
+            Row::NotCoveringShownHere,
+            Row::NotCoveringLastSent,
+        ];
+        let mut seen: Vec<Row> = Vec::new();
         for input in every_facts() {
-            if names_a_bare_frame(window_row(&input)) {
-                bare_rows += 1;
+            let row = window_row(&input);
+            if names_a_bare_frame(row) {
+                if !seen.contains(&row) {
+                    seen.push(row);
+                }
                 assert!(camera_pace(&input, false, false), "{input:?}");
             }
         }
-        assert!(bare_rows > 0);
+        let missed: Vec<Row> = BARE_ROWS
+            .into_iter()
+            .filter(|row| !seen.contains(row))
+            .collect();
+        assert!(missed.is_empty(), "the sweep never reached {missed:?}");
+        assert!(
+            seen.iter().all(|row| BARE_ROWS.contains(row)),
+            "a bare row outside the list: {seen:?}"
+        );
     }
 }
