@@ -79,8 +79,9 @@ open (the preview), and sleeps afterwards.
    and logs never leave the machine. Only the updater module may open IP
    connections (local IPC is allowed in the forms ADR-0010 names). On
    macOS Garim asks by itself about once a day whether a newer version
-   exists, unless the user turns that off in Settings; on Windows and
-   Linux only when the user presses the button (ADR-0029). On macOS a
+   exists, unless the user turns that off in Settings; so does an
+   installed release build on Windows; on Linux only when the user
+   presses the button (ADR-0029). On macOS a
    press of 지금 설치 fetches the one update file that a verified
    release file names and then installs it: Garim itself replaces
    `/Applications/Garim.app` with the verified new version, with no
@@ -89,7 +90,11 @@ open (the preview), and sleeps afterwards.
    default; a switch in Settings) Garim on macOS also fetches a newer
    version by itself after a check has found one, and begins to install
    it by itself after five minutes in which nobody uses Garim: no app
-   reads Garim Camera and its window is not shown. With the switch off
+   reads Garim Camera and its window is not shown. On Windows a press
+   fetches the Setup file a verified release file names and starts it,
+   and with automatic update on Garim fetches it by itself and, when
+   its window is next opened, says so for 8 seconds and then starts
+   Setup; Windows' own prompt follows. With the switch off
    nothing is fetched or installed without a press. Release metadata is signature-verified
    (minisign) before use. Telemetry does not exist.
    One more connection, outside the app: the Windows setup program may
