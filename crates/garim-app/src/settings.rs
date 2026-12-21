@@ -516,7 +516,9 @@ pub enum Tried {
 }
 
 /// The key `update-tried` of the file at `path`. Never fails and logs
-/// nothing; see [`Tried`] for what each answer means.
+/// nothing; see [`Tried`] for what each answer means. The stored version
+/// is for the unattended start, which reads it; the pressed install does
+/// not, and Garim has no unattended start on Windows yet.
 pub fn load_update_tried(path: &Path) -> Tried {
     let table = match read_table(path) {
         Ok(Some(table)) => table,
@@ -534,7 +536,9 @@ pub fn load_update_tried(path: &Path) -> Tried {
 
 /// Writes `update-tried = "<version>"` into the file at `path` and nothing
 /// else, in [`save_guide_done`]'s way: re-reads the table, sets that one
-/// key, replaces the file atomically.
+/// key, replaces the file atomically. Written by a press of Install on
+/// Windows for the unattended start to read ([`load_update_tried`]), which
+/// Garim does not have yet.
 ///
 /// # Errors
 ///

@@ -31520,6 +31520,103 @@ fn closing_on_the_signal_does_not_ask_the_trays_quit_question() {
     ));
 }
 
+/// The reader count the Setup machine reads is the aged one: a known
+/// reader copied longer ago than the watch's bound is not known, so it
+/// neither holds a press nor keeps Garim open on Setup's signal; a fresh
+/// one holds the press.
+#[test]
+fn a_stale_known_reader_does_not_hold_a_press_or_keep_the_host() {
+    let bound = || Some(Duration::from_secs(2));
+    let long_ago = Instant::now()
+        .checked_sub(Duration::from_secs(60))
+        .expect("an earlier instant");
+    let mut rig = windows_rig("stale-reader");
+    rig.app.install_seam.stale_after = bound;
+    rig.ready();
+    readers_at(ReaderCount::Known(1), Some(long_ago));
+    rig.press();
+    rig.pass();
+    assert_eq!(take_setup_spawns(), 1);
+    rig.signal();
+    let sent = rig.pass();
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    let mut fresh = windows_rig("fresh-reader");
+    fresh.app.install_seam.stale_after = bound;
+    fresh.ready();
+    readers_at(ReaderCount::Known(1), Some(Instant::now()));
+    fresh.press();
+    fresh.pass();
+    assert_eq!(take_setup_spawns(), 0);
+    assert_eq!(fresh.app.setup_line, Some(Line::ReaderHolds));
+}
+
+/// Garim's exit sets the stop and does not wait for a Setup that runs:
+/// the stop's lock is not held across Setup's wait.
+#[test]
+fn an_exit_while_setup_runs_does_not_wait_for_setup() {
+    let mut rig = windows_rig("exit-waits-not");
+    rig.ready();
+    let (release, waiting) = mpsc::channel::<()>();
+    let waiting = Arc::new(Mutex::new(waiting));
+    let (started, in_wait) = mpsc::channel::<()>();
+    let started = Arc::new(Mutex::new(started));
+    rig.app.setup_seam.run = Arc::new(move |job| {
+        let (gate, told) = (Arc::clone(&waiting), Arc::clone(&started));
+        let start = move |_: &fs::File, _: &Path| -> io::Result<_> {
+            let (gate, told) = (Arc::clone(&gate), Arc::clone(&told));
+            let wait: Box<dyn FnOnce() -> io::Result<Option<i32>> + Send> = Box::new(move || {
+                let _ = told.lock().expect("the sender").send(());
+                let _ = gate.lock().expect("the gate").recv();
+                Ok(Some(0))
+            });
+            Ok(wait)
+        };
+        crate::updater::setup_job(
+            &job.path,
+            &job.file,
+            &|path| fs::File::open(path),
+            &start,
+            &job.stop,
+        )
+    });
+    rig.app.setup_seam.spawn = setup_joinable;
+    rig.press();
+    rig.pass();
+    in_wait.recv().expect("Setup's wait began");
+    // Setup waits with the stop's lock free, so the exit's stop does not
+    // wait for it (it would hang here otherwise).
+    let run = rig.app.setup_run.as_ref().expect("a started Setup");
+    assert!(!run.stop.held_now());
+    eframe::App::on_exit(&mut rig.app, None);
+    release.send(()).expect("the gate");
+    assert!(!join_readers());
+}
+
+/// A host that stayed on Setup's signal (a program read Garim Camera)
+/// says so, and when Setup then ends, says it refused, with the releases
+/// row and Install enabled for another press.
+#[test]
+fn a_host_that_stayed_shows_refused_with_the_releases_row_when_setup_ends() {
+    let mut rig = windows_rig("stayed");
+    rig.app.install_seam.stale_after = || Some(Duration::from_secs(2));
+    *rig.end.lock().expect("the end") = Some(SetupEnded::Exited(Some(7)));
+    rig.ready();
+    readers_at(ReaderCount::Known(0), Some(Instant::now()));
+    rig.press();
+    rig.pass();
+    readers_at(ReaderCount::Known(1), Some(Instant::now()));
+    rig.signal();
+    let sent = rig.pass();
+    assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert_eq!(rig.app.setup_line, Some(Line::Stayed));
+    run_held_setup();
+    rig.pass();
+    assert_eq!(rig.app.setup_line, Some(Line::Refused));
+    let shown = rig.app.update_look().expect("the rows");
+    assert!(info_view::releases_shown(&shown));
+    assert_eq!(info_view::install_enabled(&shown), Some(true));
+}
+
 /// A quit while the Setup thread is between its hash and its start: the
 /// exit's stop is set before the event goes, and Setup is never started.
 #[test]
@@ -31553,11 +31650,11 @@ fn a_quit_during_the_second_hash_starts_no_setup() {
 }
 
 #[test]
-fn a_file_that_cannot_be_read_at_the_second_hash_is_changed() {
-    let mut rig = windows_rig("unreadable");
+fn a_file_that_is_gone_at_the_second_hash_is_changed() {
+    let mut rig = windows_rig("gone");
     rig.ready();
     rig.app.setup_seam.run = Arc::new(|job| {
-        let open = |_: &Path| Err(io::Error::other("gone"));
+        let open = |_: &Path| Err(io::ErrorKind::NotFound.into());
         let start = |_: &fs::File, _: &Path| Err(io::Error::other("never"));
         crate::updater::setup_job(&job.path, &job.file, &open, &start, &job.stop)
     });
@@ -31568,6 +31665,35 @@ fn a_file_that_cannot_be_read_at_the_second_hash_is_changed() {
     assert!(matches!(rig.app.download, Download::None));
     assert_eq!(rig.app.refused.len(), 1);
     assert_eq!(rig.app.windows_install.phase(), &SetupPhase::Idle);
+}
+
+/// A file another program holds open (a scanner looking at the new file)
+/// cannot be opened held: nothing is installed, the file stays ready and
+/// is not refused, and a press may try again.
+#[test]
+fn a_file_that_cannot_be_opened_is_not_installed_and_is_kept() {
+    let mut rig = windows_rig("busy-file");
+    rig.ready();
+    rig.app.setup_seam.run = Arc::new(|job| {
+        let open = |_: &Path| Err(io::Error::other("a sharing violation"));
+        let start = |_: &fs::File, _: &Path| Err(io::Error::other("never"));
+        crate::updater::setup_job(&job.path, &job.file, &open, &start, &job.stop)
+    });
+    rig.app.setup_seam.spawn = setup_inline;
+    rig.press();
+    rig.pass();
+    rig.pass();
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+    assert!(rig.app.refused.is_empty());
+    assert_eq!(rig.app.windows_install.phase(), &SetupPhase::Idle);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Failed(InstallRetry::Again, version_of("0.2.0"))
+    );
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled));
+    rig.press();
+    rig.pass();
+    assert_eq!(take_setup_spawns(), 2);
 }
 
 #[test]

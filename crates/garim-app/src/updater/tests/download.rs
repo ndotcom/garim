@@ -1761,8 +1761,28 @@ fn a_changed_file_is_removed_and_reported_changed_without_a_start() {
     assert!(!path.exists());
 }
 
+/// Any open error but a missing file (another program holding the file:
+/// a sharing violation) is a start that failed: the file is kept, so a
+/// press may try again.
 #[test]
-fn a_file_that_cannot_be_opened_is_changed() {
+fn an_open_that_fails_otherwise_starts_nothing_and_keeps_the_file() {
+    let bytes = body(1000);
+    let (_scratch, path) = file_holding("setup-busy", &bytes);
+    let fake = FakeStart::new(Some(0));
+    let ended = setup_job(
+        &path,
+        &setup_record(&bytes),
+        &|_| Err(io::ErrorKind::PermissionDenied.into()),
+        &|held, path| fake.start(held, path),
+        &Stop::new(),
+    );
+    assert_eq!(ended, Some(SetupEnded::StartFailed));
+    assert_eq!(fake.started.get(), 0);
+    assert!(path.exists());
+}
+
+#[test]
+fn a_file_that_is_gone_is_changed() {
     let scratch = Scratch::new("setup-missing");
     let path = scratch.dir().join("Garim-0.2.0-windows-x64-setup.exe");
     let fake = FakeStart::new(Some(0));

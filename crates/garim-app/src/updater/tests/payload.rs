@@ -640,6 +640,39 @@ fn a_windows_file_name_ends_in_exe_and_a_macos_one_in_zip() {
     }
 }
 
+/// Windows opens a device, not a file, for a name whose stem before the
+/// first dot is a device name, in any letter case: such a Setup name is
+/// refused. A zip's name is not Windows' and keeps its rule.
+#[test]
+fn a_windows_device_name_is_not_a_setup_name() {
+    let refused = [
+        "nul.exe",
+        "NUL.exe",
+        "COM1.exe",
+        "com9.exe",
+        "lpt1.exe",
+        "LPT9.exe",
+        "con.setup.exe",
+        "Con.exe",
+        "prn.exe",
+        "aux.exe",
+    ];
+    for name in refused {
+        assert!(!is_setup_name(name), "{name}");
+    }
+    let accepted = [
+        "console.exe",
+        "garim-0.1.0-windows-x64-setup.exe",
+        "com10.exe",
+        "nuls.exe",
+        "auxiliary.setup.exe",
+    ];
+    for name in accepted {
+        assert!(is_setup_name(name), "{name}");
+    }
+    assert!(is_zip_name("nul.zip"));
+}
+
 #[test]
 fn no_target_reads_no_table() {
     assert_eq!(files_of(THREE_TABLES).of(None), Ok(Payload::None));

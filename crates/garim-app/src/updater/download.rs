@@ -407,9 +407,11 @@ pub(crate) type SetupWait = Box<dyn FnOnce() -> std::io::Result<Option<i32>> + S
 /// Setup with the held handle; then the thread waits for it. Every system
 /// call comes in as `open` and `start` (`platform`'s, in the product).
 ///
-/// `Changed` when the file cannot be opened or read or is not the record's
-/// (it is then removed, best effort, after the handle is dropped);
-/// `StartFailed` when Setup cannot be started; `Exited` with Setup's code
+/// `Changed` when the file is gone, cannot be read through the handle, or
+/// is not the record's (it is then removed, best effort, after the handle
+/// is dropped); `StartFailed` when it cannot be opened for any other reason
+/// (another program holds it; the file is kept) and when Setup cannot be
+/// started; `Exited` with Setup's code
 /// (`None` when the wait failed). `None` when `stop` was set: from then on
 /// nothing is started, removed or reported, since the window is quitting.
 /// The start is made inside the stop's lock, so a stop that returned has
@@ -421,10 +423,17 @@ pub(crate) fn setup_job(
     start: &dyn Fn(&File, &Path) -> std::io::Result<SetupWait>,
     stop: &Stop,
 ) -> Option<SetupEnded> {
-    let held = open(path).ok().and_then(|mut held| {
-        let same = open_file_matches(&mut held, &file.sha256).unwrap_or(false);
-        same.then_some(held)
-    });
+    let held = match open(path) {
+        Ok(mut held) => {
+            let same = open_file_matches(&mut held, &file.sha256).unwrap_or(false);
+            same.then_some(held)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        // Another program holds the file (a scanner looking at a new
+        // file gives a sharing violation): nothing was learnt about its
+        // bytes, so it is kept and a press may try again.
+        Err(_) => return Some(SetupEnded::StartFailed),
+    };
     let Some(held) = held else {
         // The handle, if any, is closed above: a held file cannot be
         // removed on Windows.

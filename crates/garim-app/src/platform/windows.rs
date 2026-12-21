@@ -1350,6 +1350,27 @@ mod tests {
         assert!(matches!(make_event(second.name()), Made::Taken));
     }
 
+    /// A Setup file held open as the Setup thread holds it (reading shared,
+    /// nothing else) can still be started, and waited for.
+    #[test]
+    fn a_held_setup_file_can_still_be_started() {
+        let scratch = crate::instance::tests::Scratch::new("held-start");
+        std::fs::create_dir_all(scratch.dir()).expect("the scratch");
+        let copy = scratch.dir().join("Garim-setup-copy.exe");
+        let exe = std::env::current_exe().expect("the test binary");
+        std::fs::copy(&exe, &copy).expect("a copy");
+        let held = super::super::open_held(&copy).expect("held");
+        let output = setup_command(&copy, r"Local\me.netwalk.garim.update-held", 1)
+            .arg("--exact")
+            .arg("platform::windows::tests::setup_gets_its_five_arguments_in_order_each_as_one")
+            .env(ARGUMENTS_MARKER, "1")
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .expect("the held file starts");
+        assert!(output.status.success(), "{:?}", output.status);
+        drop(held);
+    }
+
     /// Set in the environment of the copy of this test binary that
     /// [`setup_gets_its_five_arguments_in_order_each_as_one`] starts.
     const ARGUMENTS_MARKER: &str = "GARIM_TEST_PRINT_SETUP_ARGUMENTS";

@@ -2526,11 +2526,18 @@ impl App {
         })
     }
 
-    /// The reader count as the keeper last copied it: a count the machine
-    /// reads as Setup's signal comes and before a press (a stale known
-    /// count is still the count last known).
+    /// The reader count the Setup machine reads, before a press and as
+    /// Setup's signal comes: `Known` only when [`App::readers_known`]
+    /// answers at this pass's clock, so a count copied longer ago than the
+    /// watch's bound neither holds a press nor keeps Garim open. Before the
+    /// first pass, and where no bound is published (Linux), `Unknown`.
     fn setup_readers(&self) -> garim_vcam::ReaderCount {
-        (self.install_seam.readers)(&self.keeper).0
+        self.now_of_pass
+            .and_then(|now| self.readers_known(now))
+            .map_or(
+                garim_vcam::ReaderCount::Unknown,
+                garim_vcam::ReaderCount::Known,
+            )
     }
 
     /// The owed automatic download, started in the first pass in which the

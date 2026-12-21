@@ -14,6 +14,11 @@
 //! account control switched off; the host sees only the code
 //! ([`Exit::Refused`]) and has nothing of its own to test there.
 //!
+//! The event's name travels on the installer's command line, so a program
+//! of the same user can read it, set the event and make a waiting Garim
+//! close before anything is installed. Nothing is installed by that: the
+//! install is Setup's, behind Windows' prompt.
+//!
 //! [`shown`] says what 버전 shows for it, from the machine's phase and the
 //! run's download.
 

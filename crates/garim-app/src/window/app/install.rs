@@ -424,8 +424,9 @@ impl App {
             extension_on: view_model::extension(app.driver_now) == Extension::On,
             setup_at_rest: app.driver_now.requests_at_rest,
             readers: (count, stamp.map(|at| now.saturating_duration_since(at))),
-            // No bound published: no count is fresh, and `begin` answers
-            // `NoBound` once the earlier rows hold.
+            // On a system that publishes no bound (Linux): no count is
+            // fresh, and `begin` answers `NoBound` once the earlier rows
+            // hold.
             readers_fresh_for: (app.install_seam.stale_after)().unwrap_or(Duration::ZERO),
             no_loop: (app.install_seam.no_loop)(&app.keeper),
             // Only the hide to the tray counts as not shown: the system

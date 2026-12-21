@@ -883,9 +883,12 @@ pub fn clear_update_leftovers() -> SweepHandle {
 }
 
 /// [`clear_update_leftovers`] on Windows: only when this copy runs from
-/// under Program Files ([`installed_place`]), the files of a Setup's name
-/// (and with `.part`) in `%LOCALAPPDATA%\me.netwalk.garim\update`, by the
-/// same sweep and on the same named thread. The sweep deletes; it renames
+/// under Program Files ([`installed_place`]), in
+/// `%LOCALAPPDATA%\me.netwalk.garim\update`, by the same sweep and on the
+/// same named thread as macOS's: the files of a Setup's name (and with
+/// `.part`), and, since the sweep is shared, the directories named `new`,
+/// `old` or `refused` (any case) with their trees, which are macOS's
+/// names; nothing on Windows creates them. The sweep deletes; it renames
 /// and moves nothing, follows no link and leaves the directory. Tests must
 /// not call it: it would delete in the real update directory; they sweep
 /// scratch directories through `update_dir::sweep`.
@@ -1973,7 +1976,10 @@ pub(crate) fn lies_under(exe: &Path, root: &Path) -> bool {
 /// the registry; `None` when either cannot be read, and when asked for
 /// Windows on another system. macOS and Linux: `Some(false)` (macOS's own
 /// rows are `place_of_this_copy`'s). Reads the file system and the
-/// registry; opens and changes nothing.
+/// registry; opens and changes nothing. The folder is read in the
+/// registry's 64-bit view, whose flag exists from Windows 7 on; where that
+/// read fails the answer is `None` ("not known"), and no install is
+/// offered.
 pub fn installed_place(system: System) -> Option<bool> {
     match system {
         System::Windows => windows_installed_place(),
