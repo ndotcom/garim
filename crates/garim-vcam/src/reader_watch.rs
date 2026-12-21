@@ -74,10 +74,10 @@ impl ReaderWatch {
     /// `Known(n)` as the driver last published it; `Unknown` while Garim
     /// Camera is absent (on Windows only for a count above zero while no
     /// transport is started; see below), not alive, or its count could not be
-    /// read, and until the watch's first look has run. A count rests on a
-    /// look (macOS) or a scan (Windows) of the watch at most 10 s old; on
-    /// macOS the count itself was read at most that long before the call
-    /// (see [`reader_count_stale_after`]). A fake watch applies no bound.
+    /// read, and until the watch's first look has run. A count was read by
+    /// a look (macOS) or a scan (Windows) of the watch that began at most
+    /// [`reader_count_stale_after`] before the call. A fake watch applies
+    /// no bound.
     /// Any thread; never blocks.
     ///
     /// On macOS: 5 s between looks, and unknown once two looks were
@@ -89,10 +89,10 @@ impl ReaderWatch {
     ///
     /// On Windows: the watch scans the readers table at once, whenever a
     /// reader sets `Wake`, and about once a second. The count is `Unknown`
-    /// once no scan has completed for two seconds; after a step of the
-    /// watch failed or the table's header was found damaged, until the next
-    /// scan; and while another program holds the table's names
-    /// ([`ReaderWatch::held`]). A scan that counts a reader while this
+    /// once the last completed scan began more than two seconds ago; after
+    /// a step of the watch failed or the table's header was found damaged,
+    /// until the next scan; and while another program holds the table's
+    /// names ([`ReaderWatch::held`]). A scan that counts a reader while this
     /// process has no started transport under the watch's names (for the
     /// system's watch: no started `SectionCamera` under the product's
     /// names) withholds the count (`Unknown`) when the last answer on the
@@ -178,20 +178,22 @@ impl ReaderWatch {
 
 /// How long ago the reader watch's last completed look may have begun
 /// before [`ReaderWatch::readers`] answers [`ReaderCount::Unknown`]: `Some`
-/// on macOS, `None` where this crate publishes no such bound (the Windows
-/// watch keeps its own, unpublished). A caller that gets `None` relies on
-/// no bound and does not proceed on one; it never substitutes zero.
+/// on macOS and Windows, `None` where there is no watch. A caller that gets
+/// `None` relies on no bound and does not proceed on one; it never
+/// substitutes zero.
 ///
 /// What the bound gives: a known count was read at most this long before
-/// the call. Every read of the count runs on the watch's one queue, each
-/// look reads it, and a look is dated by its beginning. A look that began
-/// exactly this long ago is still fresh, so a caller that needs a count
-/// read after some instant waits strictly longer.
+/// the call. Every read of the count runs on the watch's one queue (macOS)
+/// or its one worker (Windows), each look reads it, and a look is dated by
+/// its beginning. A look that began exactly this long ago is still fresh,
+/// so a caller that needs a count read after some instant waits strictly
+/// longer.
 ///
 /// The age is counted in [`std::time::Instant`], which on macOS does not
 /// advance while the Mac sleeps: the count from before a sleep stands until
-/// the first look after wake. A caller measures its wait in `Instant` only;
-/// a wake neither shortens nor completes it.
+/// the first look after wake. A caller measures its wait in `Instant` only.
+/// On macOS a wake neither shortens nor completes it; on Windows see
+/// [`ReaderWatch::readers`].
 ///
 /// A fake watch applies no bound.
 #[must_use]
@@ -200,7 +202,11 @@ pub fn reader_count_stale_after() -> Option<std::time::Duration> {
     {
         Some(crate::macos::STALE_AFTER)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        Some(crate::windows::STALE_AFTER)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         None
     }
