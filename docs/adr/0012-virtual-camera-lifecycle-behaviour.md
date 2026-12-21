@@ -680,6 +680,42 @@ delivery, plus a query of the session's state at start, which is
 Garim's own addition; the hands-on row for the notices is open). This
 ADR's "on sleep the host stops capture" is still not built either.
 
+[2026-12-21 (#874, b275c5dd): on Windows "not shown" also gates the
+loop's settings. While Garim's window does not count as shown by the
+keeper's rules above (minimised; the session locked; no preview drawn:
+a screen other than the main one or the picker, a set-up step, or while
+Garim is being launched; no drawn pass within the lease, or within the
+stall bound while the interface thread makes no pass), a loop that runs
+(a program reading Garim Camera keeps it) is given the strong blur in
+place of "show as is" and covering on in place of covering off (비활성);
+the user's settings return with the first drawn pass that counts. Where
+such a switch is on, a drawn pass the toolkit reports as not visible
+does not count as shown. A window covered by other windows, on another
+virtual desktop or on a display that is off counts as shown, as above.
+A running loop is given the replaced settings in the call that reports
+the window not shown or the session locked; a loop that is still being
+started, when its start returns (until then it sends under the settings
+it was started with); a lapse of the lease or of the stall bound is
+seen at the keeper's next turn, which can be up to about 20 seconds
+later while Garim is listing cameras. Pairs planned before are not sent
+after, except one that had passed the output's last check (one frame);
+a loop that is being stopped may complete one send; while pairs are
+skipped the reader keeps the last frame it was sent, which may be a
+bare one, until the next frame or the neutral frame at the output limit
+(ADR-0004's bracket of 2026-12-21). A lock the watch cannot read, or a
+watch that could not be made or has ended, is not seen (the lock
+amendment above), and a pass drawn behind such an unseen lock opens the
+gate. Measured in the Windows guest (emulated x64 release host, nothing
+painted, no camera): a minimise to "not shown" 40 to 746 ms, no drawn
+pass while minimised, shown again 21 to 276 ms after a restore; a lock
+to "locked" 745 ms (one repetition), no drawn pass in 89 s locked. Not
+measured: the unlock, the first seconds after an automatic log-on, a
+painted ARM64 window behind the lock. macOS and Linux: unchanged; a
+loop holds the user's settings. Approved by the maintainer on
+2026-12-21: "3. 한계승인, 둘 다 추천대로" (the limits; covering off under
+the same gate) and "2. 오케이" (limits G, J and K). (Entered by the
+coordinator; wording to be reviewed by the maintainer.)]
+
 ## Amendment, 2026-12-04 (maintainer): rule 3 waits for a reader that may be reconnecting
 
 Decided by the maintainer on 2026-12-04 ("전부 추천 혹은 알아서", answering the question put with its options; option D). Built by pull request #365.
