@@ -143,7 +143,9 @@ use crate::updater::{
     Place, RunFacts, SelfVerdict, Stop, Trigger, Unasked, UpdateFile, UpdateHandle, UpdateState,
     download_update, extension_decides, state_shown, update_file,
 };
-use crate::view_model::tray::{CloseAction, TrayPresence, close_action, quit_allowed, tray_view};
+use crate::view_model::tray::{
+    CloseAction, TrayPresence, close_action, quit_cuts_a_reader, tray_view,
+};
 use crate::view_model::{
     self, Attempt, CameraItems, DriverFacts, DriverStep, Facts, OwnFailure, OwnNote, Readers,
     Restart, RestartFacts, SetupStep, window_view,
@@ -4051,7 +4053,7 @@ impl App {
             attempt: self.attempt,
             shown: self.visible(reported) != Some(false) && self.screen.main_like(),
             frontmost: self.frontmost_now,
-            quit_allowed: quit_allowed(facts.readers, facts.loop_exists_or_starting),
+            quit_cuts_a_reader: quit_cuts_a_reader(facts.readers, facts.loop_exists_or_starting),
             loop_alive: view_model::loop_alive(self.keeper.view().phase) || self.demand_just_ended,
             held_long: self
                 .hold_since
@@ -4734,10 +4736,10 @@ impl App {
             // refused, the press shows that refusal instead.
             SetupStep::Driver(DriverStep::RestartGarim) => {
                 let facts = self.unseen(now);
-                if quit_allowed(facts.readers, facts.loop_exists_or_starting) {
-                    self.press_restart(ctx, now);
-                } else {
+                if quit_cuts_a_reader(facts.readers, facts.loop_exists_or_starting) {
                     self.quit_from_tray(ctx, now);
+                } else {
+                    self.press_restart(ctx, now);
                 }
             }
             SetupStep::Driver(DriverStep::StillMissing) => match self.still_missing() {
@@ -5462,11 +5464,7 @@ impl App {
     /// close now rather than at the next poll.
     fn quit_from_tray(&mut self, ctx: &egui::Context, now: Instant) {
         let facts = self.unseen(now);
-        if quit_allowed(facts.readers, facts.loop_exists_or_starting) {
-            self.quitting = true;
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-            ctx.request_repaint();
-        } else {
+        if quit_cuts_a_reader(facts.readers, facts.loop_exists_or_starting) {
             self.show_window(ctx);
             // One dialog at a time: the question closes as "keep the cover".
             self.confirm = None;
@@ -5475,6 +5473,10 @@ impl App {
                 text,
                 focus_pending: true,
             });
+        } else {
+            self.quitting = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            ctx.request_repaint();
         }
     }
 

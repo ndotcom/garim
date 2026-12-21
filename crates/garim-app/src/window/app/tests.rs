@@ -20276,6 +20276,27 @@ fn a_press_while_quit_is_refused_shows_the_refusal_dialog() {
     assert_eq!(rig.script.launches(), 0);
 }
 
+/// With a reader known and a loop running, the automatic restart asks on
+/// every pass and never gives up: past the hold limit no attempt failed,
+/// nothing was launched and no quit question was raised. A caller that
+/// read the rule the wrong way round would hold for the living loop and
+/// end in `Attempt::Failed` past the limit.
+#[test]
+fn the_automatic_restart_with_a_reader_asks_and_never_gives_up() {
+    let mut rig = restarting_read(false);
+    rig.drawn(0);
+    assert!(rig.app.screen.main_like(), "the premise: the main screen");
+    assert_eq!(rig.app.frontmost_now, Frontmost::Clear, "the premise");
+    assert!(!rig.app.hidden, "the premise: the window is shown");
+    for ms in (100..=5_200).step_by(100) {
+        rig.drawn(ms);
+        assert_eq!(rig.app.restart, Restart::Ask, "at {ms} ms");
+    }
+    assert_eq!(rig.app.attempt, Attempt::None);
+    assert_eq!(rig.script.launches(), 0);
+    assert!(rig.app.refusal.is_none(), "no question");
+}
+
 /// A demand the window made on the pass before (its lease stands until
 /// the keeper's next look) could still start a loop after the release:
 /// the first restart pass after a pass that asked for a loop holds.
