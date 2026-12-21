@@ -1869,7 +1869,16 @@ asked.**
   build reads its own target's table; an x64 build under emulation on
   ARM64 Windows reads `windows-x64` (the Windows lane's Setup notes add
   that the x64 Setup refuses an ARM64 machine, `ArchitecturesAllowed=x64os`,
-  so Setup cannot have installed such a build there). On Windows a
+  so Setup cannot have installed such a build there). [Settled
+  2026-12-21 by the two lanes: Garim does not look at the machine's
+  architecture; it reads its own build's table. The in-app install is
+  offered only to a release build in its installed place, so it is never
+  offered to an x64 build on ARM64 Windows by Setup's doing. If someone
+  puts an x64 build under Program Files there by hand, a press downloads
+  the x64 Setup, Setup refuses the machine at its start (exit code 1,
+  ADR-0027; not yet measured for a quiet run), and Garim says the update
+  was not installed and shows the releases page's row, where the ARM64
+  Setup is.] On Windows a
   version is found by a press of "Check now", as today; a press of
   Install downloads the Setup file the signature-verified release file
   named, into `%LOCALAPPDATA%\me.netwalk.garim\update`, checks its size
