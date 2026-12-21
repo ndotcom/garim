@@ -112,7 +112,7 @@ use std::time::{Duration, Instant, SystemTime};
 use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
 use garim_capture::Access;
 use garim_core::CoverStyle;
-use garim_core::{Covering, FaceLostSetting, FrameSize};
+use garim_core::{Covering, FrameSize};
 use garim_render::{BackgroundEffect, EmojiChoice, OwnPick};
 use garim_vcam::{
     DriverSetup, DriverSetupHandle, LAUNCH_STEP_LIMIT, NOT_LISTED_VERDICT_WITHIN, RefreshTicket,
@@ -124,7 +124,7 @@ use crate::artwork::{
 use crate::i18n::Strings;
 use crate::instance::{Refusal as LockRefusal, SharedLock};
 use crate::keeper::{
-    CameraChoice, CameraList, Keeper, LoopSource, QuitOutcome, RetryCause, Timing,
+    self, CameraChoice, CameraList, Keeper, LoopSource, QuitOutcome, RetryCause, Timing,
 };
 use crate::own_cover;
 use crate::platform::{
@@ -4623,11 +4623,11 @@ impl App {
     }
 
     /// Whether the settings the window holds now let a bare face be sent:
-    /// "show as is", or covering off. Either can bring a bare-frame status
-    /// with the next frame, so the screen keeps the camera's pace.
+    /// "show as is", or covering off ([`keeper::bare_may_be_sent`]). Either
+    /// can bring a bare-frame status with the next frame, so the screen keeps
+    /// the camera's pace.
     fn bare_may_be_sent(&self) -> bool {
-        let settings = self.pipeline_settings();
-        settings.face_lost == FaceLostSetting::ShowAsIs || settings.covering == Covering::Off
+        keeper::bare_may_be_sent(&self.pipeline_settings())
     }
 
     /// A drawn pass of the main screen showing `step` at `now`, which

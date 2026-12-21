@@ -33629,12 +33629,21 @@ impl LoopSource for Failing {
 /// none started again (a failed start is re-armed only when the window's
 /// demand ends, and without a tray a reader starts nothing).
 fn failed_app(error: StageError, readers: Option<ReaderCount>) -> (egui::Context, App) {
+    failed_app_on(System::Macos, error, readers)
+}
+
+/// [`failed_app`] on `system`.
+fn failed_app_on(
+    system: System,
+    error: StageError,
+    readers: Option<ReaderCount>,
+) -> (egui::Context, App) {
     let keeper = spawn(Box::new(Failing { error, readers }), settings());
     let mut app = on_guard(App::new(
         keeper,
-        Strings::for_system(Locale::En, System::Macos),
+        Strings::for_system(Locale::En, system),
         english_start(),
-        recording(System::Macos).0,
+        recording(system).0,
         None,
         unsaved(),
         false,
@@ -33656,7 +33665,16 @@ fn failed_app(error: StageError, readers: Option<ReaderCount>) -> (egui::Context
 
 /// A start that found no camera.
 fn no_camera_app() -> (egui::Context, App) {
-    failed_app(StageError::capture(CaptureErrorKind::NoCamera), None)
+    no_camera_app_on(System::Macos)
+}
+
+/// [`no_camera_app`] on `system`.
+fn no_camera_app_on(system: System) -> (egui::Context, App) {
+    failed_app_on(
+        system,
+        StageError::capture(CaptureErrorKind::NoCamera),
+        None,
+    )
 }
 
 /// A [`Scripted`] app whose loop under `settings` ran with no reader, sent
@@ -33878,18 +33896,30 @@ fn a_reading_app_with_no_loop_asks_for_the_camera_pace() {
 
 #[test]
 fn show_as_is_keeps_the_camera_pace_on_a_still_row() {
-    let (ctx, mut app) = no_camera_app();
-    assert_eq!(pace_after(&ctx, &mut app), TRAY_POLL, "the premise");
-    app.saved.user.face_lost = FaceLost::AsIs;
-    assert_eq!(pace_after(&ctx, &mut app), REPAINT);
+    for system in SYSTEMS {
+        let (ctx, mut app) = no_camera_app_on(system);
+        assert_eq!(
+            pace_after(&ctx, &mut app),
+            TRAY_POLL,
+            "the premise, {system:?}"
+        );
+        app.saved.user.face_lost = FaceLost::AsIs;
+        assert_eq!(pace_after(&ctx, &mut app), REPAINT, "{system:?}");
+    }
 }
 
 #[test]
 fn covering_off_keeps_the_camera_pace_on_a_still_row() {
-    let (ctx, mut app) = no_camera_app();
-    assert_eq!(pace_after(&ctx, &mut app), TRAY_POLL, "the premise");
-    app.covering = Covering::Off;
-    assert_eq!(pace_after(&ctx, &mut app), REPAINT);
+    for system in SYSTEMS {
+        let (ctx, mut app) = no_camera_app_on(system);
+        assert_eq!(
+            pace_after(&ctx, &mut app),
+            TRAY_POLL,
+            "the premise, {system:?}"
+        );
+        app.covering = Covering::Off;
+        assert_eq!(pace_after(&ctx, &mut app), REPAINT, "{system:?}");
+    }
 }
 
 /// A loop sent a frame as it is and stopped; the stored setting is strong

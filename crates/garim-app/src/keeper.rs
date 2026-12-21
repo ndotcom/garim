@@ -1227,6 +1227,19 @@ pub(crate) fn effective(
     given
 }
 
+/// Whether a bare face may be sent under these settings: "show as is" as
+/// the face-lost setting, or covering off. On every system, with or without
+/// a loop. Defined through [`effective`] (true when it would replace a
+/// setting for a window not shown, with both switches on), so that the
+/// two cannot name different settings.
+pub(crate) fn bare_may_be_sent(settings: &pipeline::Settings) -> bool {
+    let both = NeedsShown {
+        as_is: true,
+        covering_off: true,
+    };
+    effective(*settings, false, both) != *settings
+}
+
 /// The one place that writes a running loop's settings: the user's, or the
 /// default in place of a setting the window must be shown for, by whether
 /// the window counts as shown at `now` ([`effective`]), stored into the
@@ -4478,6 +4491,32 @@ mod tests {
                 let got = effective(settings, false, needs).covering;
                 assert_eq!(got, expected, "{settings:?}, {needs:?}");
             }
+        }
+    }
+
+    #[test]
+    fn bare_may_be_sent_is_show_as_is_or_covering_off() {
+        use garim_core::Covering::{Off, On};
+        use garim_core::FaceLostSetting::{Freeze, ShowAsIs, StrongBlur, WholeFrameCover};
+        let base = crate::settings::UserSettings::default().pipeline(false);
+        let table = [
+            (StrongBlur, On, false),
+            (StrongBlur, Off, true),
+            (WholeFrameCover, On, false),
+            (WholeFrameCover, Off, true),
+            (ShowAsIs, On, true),
+            (ShowAsIs, Off, true),
+            (Freeze, On, false),
+            (Freeze, Off, true),
+        ];
+        assert_eq!(table.len(), FACE_LOST.len() * COVERINGS.len(), "every row");
+        for (face_lost, covering, expected) in table {
+            let settings = pipeline::Settings {
+                face_lost,
+                covering,
+                ..base
+            };
+            assert_eq!(bare_may_be_sent(&settings), expected, "{settings:?}");
         }
     }
 
