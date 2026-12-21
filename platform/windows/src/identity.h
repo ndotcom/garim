@@ -21,6 +21,11 @@ inline constexpr CLSID kCameraClsid = {
     0x4e26,
     {0xa7, 0xd9, 0x52, 0xfc, 0xad, 0x77, 0x6e, 0x24}};
 inline constexpr wchar_t kCameraClsidString[] = GARIM_CAMERA_CLSID_TEXT;
+// registration.cpp deletes CLSID\<this text> with its subkeys; a
+// text of another length could name another key, an empty one the
+// class root's subkeys.
+static_assert(sizeof(kCameraClsidString) / sizeof(kCameraClsidString[0]) == 39,
+              "the class id text is 38 characters");
 
 inline constexpr wchar_t kFriendlyName[] = L"Garim Camera";
 

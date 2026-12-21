@@ -7,7 +7,6 @@
 ;   AppVersion        x.y.z (x.y.z-test with TestHooks)
 ;   Arch              x64 | arm64
 ;   StageDir          the staged installation
-;   Clsid             Garim Camera's CLSID, with its braces
 ;   RuntimeMinMajor,
 ;   RuntimeMinMinor   the Microsoft C++ runtime version onnxruntime.dll needs
 ;   MessagesFile      the sentences, generated from i18n/*/installer.ftl
@@ -20,7 +19,8 @@
 ;                     package on a file of their choice, compare the
 ;                     signer's name with another (never the root), and
 ;                     adds log lines of their own
-; and names the output with ISCC's /F.
+; and names the output with ISCC's /F. Garim Camera's class id is not among
+; them: the script holds it, and a build given Clsid is refused.
 ;
 ; What it does: installs into C:\Program Files\Garim and nowhere else,
 ; registers both filters through the regsvr32 of their architecture, reads
@@ -58,9 +58,15 @@
 #ifndef StageDir
   #error StageDir is not defined
 #endif
-#ifndef Clsid
-  #error Clsid is not defined
+; Garim Camera's class id, a copy of GARIM_CAMERA_CLSID_TEXT in
+; src\garim_transport.h (ADR-0021), held equal to it by
+; scripts\tests\installer_scripts.tests.ps1. It is not a parameter:
+; the script deletes registry keys named by it, and a text handed in
+; from outside could name their parent.
+#ifdef Clsid
+  #error Clsid is not a parameter: garim.iss holds Garim Camera's class id itself
 #endif
+#define Clsid "{D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}"
 #ifndef MessagesFile
   #error MessagesFile is not defined
 #endif
@@ -200,8 +206,11 @@ Type: files; Name: "{app}\filters\*.tmp"
 [Code]
 const
   UninstallKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{{#AppGuid}}_is1';
-  ClassKey = 'SOFTWARE\Classes\CLSID\{#Clsid}';
-  CategoryEntry = 'SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\{#Clsid}';
+  ClassId = '{#Clsid}';
+  // The two keys of Garim Camera are these prefixes and the class id,
+  // joined in one place (ClassKey, CategoryEntry).
+  ClassKeyPrefix = 'SOFTWARE\Classes\CLSID\';
+  CategoryEntryPrefix = 'SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\';
   NativeFilter = '{#NativeFilter}';
   RuntimeMinMajor = {#RuntimeMinMajor};
   RuntimeMinMinor = {#RuntimeMinMinor};
@@ -466,14 +475,86 @@ begin
   Result := ExpandConstant('{commonpf64}\Garim');
 end;
 
+// Whether S is a class id in its registry form: 38 characters, braces
+// around 8-4-4-4-12 hexadecimal digits of either case with hyphens
+// between. Anything else, an empty text above all, would turn a key
+// of Garim Camera's into its parent.
+function IsClassId(const S: String): Boolean;
+var
+  I: Integer;
+  C: Char;
+begin
+  Result := Length(S) = 38;
+  if not Result then
+    Exit;
+  for I := 1 to 38 do begin
+    C := S[I];
+    case I of
+      1: Result := Result and (C = '{');
+      38: Result := Result and (C = '}');
+      10, 15, 20, 25: Result := Result and (C = '-');
+    else
+      Result := Result and (((C >= '0') and (C <= '9')) or ((C >= 'a') and (C <= 'f')) or ((C >= 'A') and (C <= 'F')));
+    end;
+  end;
+end;
+
+// The class id the keys are named by: the script's own. Test builds
+// only: the value ClassIdIs stands in for it, and only when it is no
+// class id, so a test build removes nothing by it and no value there
+// can choose a real key (another class, or the video input category)
+// for the removal.
+function CameraClassId: String;
+#ifdef TestHooks
+var
+  StandIn: String;
+#endif
+begin
+  Result := ClassId;
+#ifdef TestHooks
+  if RegQueryStringValue(HKLM64, 'SOFTWARE\GarimTest', 'ClassIdIs', StandIn) and not IsClassId(StandIn) then
+    Result := StandIn;
+#endif
+end;
+
+function ClassKey: String;
+begin
+  Result := ClassKeyPrefix + CameraClassId;
+end;
+
+function CategoryEntry: String;
+begin
+  Result := CategoryEntryPrefix + CameraClassId;
+end;
+
+// Removes Garim Camera's class key and category entry from one
+// registry view. The only place that deletes a registry key. It
+// deletes nothing unless the class id has its form: Inno Setup
+// guards its own [Registry] delete flags against a blank subkey
+// ("To prevent disasters", its help; IsDeletableSubkey in
+// Setup.Install.pas at tag is-6_7_1), and the function a script
+// calls refuses only an empty name; Microsoft's DirectShow base
+// classes refuse an empty subkey the same way (dllsetup.cpp,
+// EliminateSubKey).
+procedure DeleteCameraKeys(RootKey: Integer);
+var
+  Id: String;
+begin
+  Id := CameraClassId;
+  if not IsClassId(Id) then begin
+    Log('garim: the class id is not one; no registry key is removed');
+    Exit;
+  end;
+  RegDeleteKeyIncludingSubkeys(RootKey, ClassKeyPrefix + Id);
+  RegDeleteKeyIncludingSubkeys(RootKey, CategoryEntryPrefix + Id);
+end;
+
 // Removes Garim Camera's class key and category entry from both registry
 // views, whatever wrote them.
 procedure RemoveCameraKeys;
 begin
-  RegDeleteKeyIncludingSubkeys(HKLM32, ClassKey);
-  RegDeleteKeyIncludingSubkeys(HKLM32, CategoryEntry);
-  RegDeleteKeyIncludingSubkeys(HKLM64, ClassKey);
-  RegDeleteKeyIncludingSubkeys(HKLM64, CategoryEntry);
+  DeleteCameraKeys(HKLM32);
+  DeleteCameraKeys(HKLM64);
 end;
 
 // --- The directory's access rules ---
@@ -2230,6 +2311,25 @@ begin
     Log('garim-test-outcome: ' + RuntimeOutcome(Code, RuntimeIsInstalled));
   RemoveRunDir;
 end;
+
+// Test builds only: ClassIdCase0, ClassIdCase1, ... (texts) make Setup
+// log what IsClassId says of each, by its number, and end; nothing
+// is installed or removed.
+procedure ClassIdCases(var Found: Boolean);
+var
+  N: Integer;
+  CaseText: String;
+begin
+  N := 0;
+  while RegQueryStringValue(HKLM64, 'SOFTWARE\GarimTest', 'ClassIdCase' + IntToStr(N), CaseText) do begin
+    if IsClassId(CaseText) then
+      Log('garim-test-classid: ' + IntToStr(N) + ' yes')
+    else
+      Log('garim-test-classid: ' + IntToStr(N) + ' no');
+    N := N + 1;
+  end;
+  Found := N > 0;
+end;
 #endif
 
 // --- Events ---
@@ -2238,6 +2338,7 @@ function InitializeSetup: Boolean;
 #ifdef TestHooks
 var
   Sddl, Path: String;
+  Found: Boolean;
 #endif
 begin
   UninstallKeyAtStart := RegKeyExists(HKLM64, UninstallKey);
@@ -2251,6 +2352,9 @@ begin
     VerifyOnly(Path);
     Result := False;
   end;
+  ClassIdCases(Found);
+  if Found then
+    Result := False;
 #endif
 end;
 
@@ -2391,8 +2495,8 @@ begin
   Log('garim: ' + View + ' view after the failed first install: server ' + State);
   if State = 'other' then
     Exit;
-  RegDeleteKeyIncludingSubkeys(RootKey, ClassKey);
-  RegDeleteKeyIncludingSubkeys(RootKey, CategoryEntry);
+  // DeleteCameraKeys reads the id again and deletes what it checked.
+  DeleteCameraKeys(RootKey);
 end;
 
 // A first install that reached the copy and did not finish leaves no
