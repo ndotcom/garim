@@ -911,8 +911,9 @@ fn an_ordinary_stop_publishes_no_capture_error() {
     let baseline = rig.view().status.unwrap().neutral_sent;
     rig.keeper().not_shown();
     // The keeper is held inside its close, after the capture closed: the
-    // loop reads the closed feed while the stop is still under way. Fewer
-    // looks than the gate's own limit, so the gate cannot give up first.
+    // loop reads the closed feed while the stop is still under way. The
+    // gate has no limit of its own: it stays closed through every look
+    // until the test opens it below.
     let status = rig
         .keeper()
         .wait_for_view(
@@ -945,7 +946,8 @@ fn the_loop_has_ended_while_the_camera_is_still_closing() {
     rig.show();
     rig.running(1);
     rig.keeper().not_shown();
-    // 20 looks of at most `TICK` each: well inside the gate's own limit.
+    // 20 looks of at most `TICK` each; the gate has no limit of its own and
+    // stays closed through them until the test opens it below.
     rig.keeper()
         .wait_for_view(|view| view.status.is_some_and(|status| !status.running), 20)
         .expect("the loop runs on while the camera closes");
@@ -1564,6 +1566,7 @@ fn an_ordinary_stop_under_show_as_is_leaves_the_bare_frame_as_last_published() {
 fn a_restarted_loop_keeps_the_last_published_policy_until_a_newer_frame_is_sent() {
     let gate = Gate::default();
     let mut rig = as_is_rig(&gate);
+    let _opens = Opens::of([gate.clone()]);
     publish_as_is_and_stop(&mut rig);
     rig.show();
     rig.running(2);
@@ -1689,6 +1692,7 @@ fn signals_are_not_started_until_the_output_thread_made_the_camera() {
             ..Setup::default()
         }
     }));
+    let _opens = Opens::of([gate.clone()]);
     rig.show();
     rig.running(1);
     rig.feed();
