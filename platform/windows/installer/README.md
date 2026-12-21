@@ -143,7 +143,7 @@ Exit codes:
 | --- | --- |
 | 0 | Installed. |
 | 1 | Not this machine: the other architecture, or a Windows older than build 19044 (x64: Windows 10 21H2, the build of Windows 10 Enterprise LTSC 2021) or 22000 (arm64: Windows 11). Also a second Setup started while one is running, in a silent run (below). |
-| 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `close-applications` (the command line asks Setup to close programs: `/CLOSEAPPLICATIONS`, `/FORCECLOSEAPPLICATIONS`, or a `/LOADINF=` file whose `[Setup]` section sets `CloseApplications` or `ForceCloseApplications`, which turns closing on), `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory, or a directory under it, exists and someone other than an administrator could have made it, grants anyone but administrators more than read and execute, cannot be listed or read, or is a junction or a link; or Program Files itself grants others more than read and execute or has another owner), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs; a silent run never downloads it, below), `downgrade` (a newer Garim is installed), `in-use` (a running program holds Garim or one of its filters, below). In an update started by Garim (below) also `update-arguments`, `host-not-asked` and `host-stayed`; there `in-use` and `host-stayed` can come after Garim was asked to close, which is the one change such a refusal makes. Cancel on the Preparing page of a refused run in a window ends Setup with 7 too. |
+| 7 | Refused; nothing was changed. The log has one line `garim-refusal: <token>`: `close-applications` (the command line asks Setup to close programs: `/CLOSEAPPLICATIONS`, `/FORCECLOSEAPPLICATIONS`, or a `/LOADINF=` file whose `[Setup]` section sets `CloseApplications` or `ForceCloseApplications`, which turns closing on), `dir` (a directory other than `C:\Program Files\Garim` was given), `acl` (that directory, or a directory under it, exists and someone other than an administrator could have made it, grants anyone but administrators more than read and execute, cannot be listed or read, or is a junction or a link; or Program Files itself grants others more than read and execute or has another owner), `runtime-missing` (Microsoft's Visual C++ runtime is missing or older than ONNX Runtime needs; a silent run never downloads it, below), `downgrade` (a newer Garim is installed), `in-use` (a running program holds Garim or one of its filters, below). In an update started by Garim (below) also `update-arguments`, `host-not-asked` and `host-stayed`; there a refusal that comes after Garim's event was set (`host-stayed`, or `in-use` from the last probe) comes after Garim was asked to close, which is the one change such a refusal makes, and Setup then starts Garim again with `failed` or `in-use`. Cancel on the Preparing page of a refused run in a window ends Setup with 7 too. |
 | 2 | In a run with a window, the user left the runtime page (below) with Cancel, before a press, after a failed press or after a successful one: Inno Setup's code for "The user clicked Cancel in the wizard before the actual installation started" (its help, "Setup Exit Codes"). Nothing of Garim's was installed; Microsoft's runtime, if the button installed it, stays. Cancel on the Preparing page of a refusal gives 7, above. |
 | 5 or 4 | Failed during installation and rolled back. A registration that reports success but writes nothing logs `garim-readback`. In an update started by Garim this comes after Garim was asked to close, and Garim is started again with `failed`. |
 
@@ -572,7 +572,7 @@ and never elevated by it; measured on Windows 11 ARM64 (2026-12-21, a
 scratch script) at medium integrity as the same user. The token is
 `installed` when the install step completed, `in-use` when the last probe
 refused, and `failed` otherwise: Garim did not end within the bound
-(Garim, finding its own instance still running, then exits quietly), the
+(Garim's side is to exit quietly when it finds its own instance still running, ADR-0029; that side is not part of Setup), the
 copy or the registration failed (exit 5 or 4), or the user pressed Cancel
 on the progress window of a `/SILENT` run (exit 2 or 5). When the event
 was not set (a refusal before it, a Garim that had gone, or outside the
@@ -639,7 +639,7 @@ What the mode cannot do, or does not know:
   password: the elevated Setup is that other account, which by Windows'
   default access cannot set Garim's event (inferred, not measured):
   `host-not-asked`, nothing closed, nothing installed. This is every
-  standard user.
+  standard user (inferred, not measured).
 - The id of a live program that is not the installed host (a reused id,
   or a caller's mistake): `host-not-asked` at once, nothing waited for. A
   Garim started through a short (8.3) path or a link to its folder may be
@@ -654,6 +654,13 @@ What the mode cannot do, or does not know:
   Setup while one waits at the prompt, and for a refused prompt (1
   measured when the consent program ended; 2 by Inno Setup's source for
   "No").
+- While Setup waits for Garim to end (up to 30 seconds), the progress
+  window of a `/SILENT` run does not repaint or answer. Measured on
+  Windows 11 ARM64 (2026-12-21): Windows counted the window as hung after
+  5 to 9 seconds and showed no "(Not Responding)" title or ghost window,
+  also with clicks sent to it; a person's click or drag in that time is
+  not measured. If someone ends Setup then, it is the first limit above:
+  Garim has closed, and nothing starts it again.
 - Garim must not start Setup inside a job that ends its processes when
   Garim exits: Setup's first process has to outlive Garim to start it
   again.

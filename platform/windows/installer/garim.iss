@@ -1586,9 +1586,12 @@ end;
 // lives) or host-stayed (asked, and not ended within the bound). Sets
 // UpdateAsked when the event was set. Garim is closed by nobody: it closes
 // itself when its event is set (ADR-0010, ADR-0027).
-// A process of another session is never opened (ADR-0027): its session is
-// asked first, and again once the open handle keeps the id from being
-// reused. A failed first query is taken for a process that has gone (its
+// A process of another session is not waited on, its path is not read
+// and its event is not set (ADR-0027): its session is asked first, and
+// again once the open handle keeps the id from being reused. (Windows'
+// session query itself opens the process for query, and an id reused
+// between that query and the open is opened and then only asked its
+// session.) A failed first query is taken for a process that has gone (its
 // error is not known): nothing is asked or started, and if it lives the
 // last probe finds its file held. Wherever host-not-asked would be the
 // answer, a process that has ended meanwhile is gone instead. No Exit
@@ -1735,9 +1738,10 @@ begin
   end;
   // The update mode, after every check that needs nothing free: the two
   // filters are probed while Garim still runs, so that a held filter
-  // refuses before Garim is asked to close. Garim does not load a filter
-  // (it lists cameras through Media Foundation); a program that does is
-  // named by the Garim that stays, not here. Then Garim is asked to close
+  // refuses before Garim is asked to close. Garim is not expected to hold
+  // a filter: it lists cameras through Media Foundation (not measured while
+  // it captures); a program that does hold one is named by the Garim that
+  // stays, not here. Then Garim is asked to close
   // and waited for; the last probe below finds its file free, or a
   // program that holds it.
   if UpdateMode then begin
@@ -2725,10 +2729,14 @@ end;
 // The start goes through Inno Setup's non-elevated first process, which
 // the mode requires (HasFirstProcess), so Garim runs at the level of
 // whoever started Setup, never elevated by it (ADR-0027). Visual Studio
-// Code's Inno Setup script starts Code again the same way, from a
-// postinstall entry that runs as the original user (build/win32/code.iss
-// L126 at 281d13b). By Inno Setup's help the call may raise when the
-// first process has gone: then, as when it fails, nothing is started.
+// Code's Inno Setup script starts Code again as the original user after
+// an install, from a postinstall entry (build/win32/code.iss L126 at
+// 281d13b). The start from DeinitializeSetup, also after a refusal or a
+// failed install, was measured (Windows 11 ARM64, Inno Setup 6.7.1,
+// 2026-12-21): ExecAsOriginalUser there, in a Setup that had started
+// itself again elevated, started the program at medium integrity. By Inno
+// Setup's help the call may raise when the first process has gone: then,
+// as when it fails, nothing is started.
 procedure StartGarimAfterUpdate;
 var
   Token: String;

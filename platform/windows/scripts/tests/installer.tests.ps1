@@ -204,8 +204,11 @@ function Wait-Process2([string]$File, [string[]]$Arguments, [int]$Limit, [string
     return $process.ExitCode
 }
 
-function Get-SilentArguments([string]$Log) {
+# The quiet switches, $Quiet in place of the usual three when given, then
+# /LOG when $Log is given.
+function Get-SilentArguments([string]$Log, [string[]]$Quiet = @()) {
     $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+    if ($Quiet.Count -gt 0) { $arguments = @($Quiet) }
     if ($Log) { $arguments += "/LOG=`"$Log`"" }
     return , $arguments
 }
@@ -218,10 +221,11 @@ function New-LogPath([string]$What) {
     return Join-Path $logs ('{0:D3}-{1}.log' -f $script:LogNumber, $What)
 }
 
-# Runs a setup program silently; returns (ExitCode, Log).
-function Invoke-Setup([string]$Setup, [string[]]$Extra = @(), [switch]$NoLog) {
+# Runs a setup program silently; returns (ExitCode, Log). -Quiet replaces
+# the quiet switches (Get-SilentArguments).
+function Invoke-Setup([string]$Setup, [string[]]$Extra = @(), [switch]$NoLog, [string[]]$Quiet = @()) {
     $log = if ($NoLog) { '' } else { New-LogPath 'setup' }
-    $arguments = @(Get-SilentArguments $log) + $Extra
+    $arguments = @(Get-SilentArguments $log $Quiet) + $Extra
     $exit = Wait-Process2 $Setup $arguments $SetupLimit "Setup $(Split-Path -Leaf $Setup)"
     Say "Setup $(Split-Path -Leaf $Setup) $($Extra -join ' '): exit $exit$(if ($log) { ", log $log" })"
     return [pscustomobject]@{ ExitCode = $exit; Log = $log }
@@ -2303,11 +2307,14 @@ function Invoke-FullRun {
     }
 
     # Runs $Setup in the update mode with the two switches; FirstProcessIs
-    # is set first unless -NoFirstProcess.
-    function Invoke-Update([string]$Setup, [string]$EventName, [string]$HostId, [switch]$NoFirstProcess) {
+    # is set first unless -NoFirstProcess; -Quiet as for Invoke-Setup.
+    function Invoke-Update([string]$Setup, [string]$EventName, [string]$HostId, [switch]$NoFirstProcess, [string[]]$Quiet = @()) {
         if (-not $NoFirstProcess) { Set-Value '64' 'SOFTWARE\GarimTest' 'FirstProcessIs' 1 }
-        return Invoke-Setup $Setup @("/GARIMUPDATE=$EventName", "/GARIMHOST=$HostId")
+        return Invoke-Setup $Setup @("/GARIMUPDATE=$EventName", "/GARIMHOST=$HostId") -Quiet $Quiet
     }
+
+    # The quiet switches Garim itself passes (ADR-0029): a progress window.
+    $GarimQuiet = @('/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
 
     Invoke-Test 'update_arguments_are_refused_unless_whole' {
         $running = Start-InstalledStandIn
@@ -2315,10 +2322,15 @@ function Invoke-FullRun {
         # An upper-case hexadecimal digit at the end of the name.
         $upper = $running.Event.Substring(0, $running.Event.Length - 1) + 'A'
         Set-Value '64' 'SOFTWARE\GarimTest' 'FirstProcessIs' 1
-        $cases = @(@("/GARIMUPDATE=$($running.Event)"), @("/GARIMUPDATE=$upper", "/GARIMHOST=$id"),
-            @("/GARIMUPDATE=$($running.Event)", '/GARIMHOST=0'), @("/GARIMUPDATE=$($running.Event)", '/GARIMHOST=4294967296'))
+        # 31 and 33 digits after the prefix.
+        $short = $running.Event.Substring(0, $running.Event.Length - 1)
+        $long = $running.Event + '0'
+        $cases = @(@("/GARIMUPDATE=$($running.Event)"), @("/GARIMHOST=$id"), @("/GARIMUPDATE=$upper", "/GARIMHOST=$id"),
+            @("/GARIMUPDATE=$short", "/GARIMHOST=$id"), @("/GARIMUPDATE=$long", "/GARIMHOST=$id"),
+            @("/GARIMUPDATE=$($running.Event)", '/GARIMHOST=0'), @("/GARIMUPDATE=$($running.Event)", '/GARIMHOST=12a'),
+            @("/GARIMUPDATE=$($running.Event)", '/GARIMHOST=4294967296'))
         foreach ($extra in $cases) {
-            $run = Invoke-Setup $runningHigh.Setup $extra
+            $run = Invoke-Setup $standInHigh.Setup $extra
             Assert-Refused 'update-arguments' $run
             Assert-NotSignalled $running
             Assert-LogLacks $run.Log 'garim-test-start:'
@@ -2327,7 +2339,7 @@ function Invoke-FullRun {
 
     Invoke-Test 'a_setup_started_elevated_has_no_mode' {
         $running = Start-InstalledStandIn
-        $run = Invoke-Update $runningHigh.Setup $running.Event $running.Process.Id -NoFirstProcess
+        $run = Invoke-Update $standInHigh.Setup $running.Event $running.Process.Id -NoFirstProcess
         Assert-Refused 'in-use' $run
         Get-HoldersValue $run | Out-Null
         Assert-NotSignalled $running
@@ -2403,11 +2415,16 @@ function Invoke-FullRun {
 
     Invoke-Test 'a_host_that_has_gone_is_installed_over_and_nothing_is_started' {
         Assert-ExitCode 0 (Invoke-Setup $standInLow.Setup)
-        # An id no process has (measured: no handle, error 87).
-        $run = Invoke-Update $standInHigh.Setup (New-UpdateEventName) '4294967292'
-        Assert-ExitCode 0 $run
+        # Ids no process has (measured: no handle, error 87), the largest
+        # and one of ten digits with leading zeros among them: whole
+        # arguments, so no update-arguments refusal.
+        foreach ($id in '4294967292', '4294967295', '0099999996') {
+            $run = Invoke-Update $standInHigh.Setup (New-UpdateEventName) $id
+            Assert-ExitCode 0 $run
+            Assert-LogLacks $run.Log 'garim-refusal:'
+            Assert-LogLacks $run.Log 'garim-test-start:'
+        }
         Assert-State Installed $standInHigh.Version $standInHigh.FileList
-        Assert-LogLacks $run.Log 'garim-test-start:'
     }
 
     # The stand-in has ended, but this script keeps its process object and
@@ -2455,6 +2472,18 @@ function Invoke-FullRun {
         $written = Wait-UpdateRecord $record
         if ($written.Argument -cne '--update-outcome=installed') { throw "Garim was started with $($written.Argument)" }
         "  Garim was started again as $($written.User) at integrity $($written.Integrity)"
+    }
+
+    Invoke-Test 'an_update_with_garims_own_arguments_installs' {
+        $running = Start-InstalledStandIn
+        $record = New-UpdateRecord
+        $run = Invoke-Update $standInHigh.Setup $running.Event $running.Process.Id -Quiet $GarimQuiet
+        Assert-ExitCode 0 $run
+        Assert-Signalled $running
+        Assert-Ended $running
+        Assert-State Installed $standInHigh.Version $standInHigh.FileList
+        $written = Wait-UpdateRecord $record
+        if ($written.Argument -cne '--update-outcome=installed') { throw "Garim was started with $($written.Argument)" }
     }
 
     # The reader holds the host's file with read sharing only; the stand-in
