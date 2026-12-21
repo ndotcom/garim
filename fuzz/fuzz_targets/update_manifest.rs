@@ -25,15 +25,6 @@ mod version;
 /// The test public key of `tests/fixtures/updater/test.pub`.
 const TEST_KEY: &str = "RWT10eSkoK0IxMw97goZP9+vjKxv7QEod1zIj0XEeshoFQ9XxBs1PTDn";
 
-/// Every answer `Payloads::of` gives: no target, then each target. `Target`
-/// has no list of its own, so a new variant must be added here by hand.
-const TARGETS: [Option<manifest::Target>; 4] = [
-    None,
-    Some(manifest::Target::MacosArm64),
-    Some(manifest::Target::WindowsX64),
-    Some(manifest::Target::WindowsArm64),
-];
-
 fuzz_target!(|data: &[u8]| {
     let keys: Vec<PublicKey> = PublicKey::from_base64(TEST_KEY).into_iter().collect();
     if let Ok(signed) = manifest::verify(data, &keys) {
@@ -46,7 +37,8 @@ fuzz_target!(|data: &[u8]| {
     }) = manifest::parse_verified(data, "0.1.0")
     {
         let _ = (version.to_string(), released);
-        for target in TARGETS {
+        // Every answer `Payloads::of` gives: no target, then each of `Target::ALL`.
+        for target in std::iter::once(None).chain(manifest::Target::ALL.into_iter().map(Some)) {
             if let Ok(manifest::Payload::File { file, size, sha256 }) = files.of(target) {
                 let _ = (file.len(), size, sha256.len());
             }
