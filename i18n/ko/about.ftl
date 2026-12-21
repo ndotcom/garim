@@ -32,6 +32,8 @@ about-update-sentence = 누르면 GitHub에 새 버전이 있는지 한 번 물�
 about-update-sentence-automatic = 가림은 하루에 한 번쯤 GitHub에 새 버전이 있는지 물어봐요. 이때 GitHub와 인증서를 확인해 주는 곳은 이 컴퓨터의 IP 주소를, 네트워크의 이름 서버는 어느 사이트를 묻는지를 알 수 있어요. 설정에서 끌 수 있어요.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-update-not-automatic = 이 가림은 스스로 확인하지 않아요.
+# draft (not in Applications): not yet confirmed by the maintainer
+about-update-cannot-here = 이 가림은 스스로 업데이트할 수 없어요. 가림을 종료하고, 내려받은 Garim 디스크 이미지를 열어 거기 있는 가림을 응용 프로그램 폴더로 끌어 옮긴 뒤(이미 있으면 바꾸기) 거기서 다시 여세요.
 # draft (ADR-0026): not yet confirmed by the maintainer
 about-update-checking = 새 버전을 확인하고 있어요…
 # draft (ADR-0026): not yet confirmed by the maintainer
@@ -49,8 +51,6 @@ about-update-releases = 릴리스 페이지 열기
 about-install-now = 지금 설치
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-not-this-mac = 새 버전이 나왔어요: { $version }. 이 Mac에서는 가림이 설치할 수 없어요.
-# draft (ADR-0029): not yet confirmed by the maintainer
-about-install-not-applications = 새 버전이 나왔어요: { $version }. 응용 프로그램 폴더에 있을 때만 설치할 수 있어요.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-camera-off = 새 버전이 나왔어요: { $version }. Garim Camera를 켜면 설치할 수 있어요.
 # draft (ADR-0029): not yet confirmed by the maintainer

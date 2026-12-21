@@ -418,9 +418,10 @@ pub(crate) fn driver_hold(
 
 /// `facts` as the window reads them while `hold` applies: a driver
 /// reported absent reads as "feeding, not judged yet", so the row is the
-/// picture's own with its live preview, and with that rewrite the guide's
-/// sentence is not shown (it is never shown on "Garim Camera missing", and
-/// the hold is a missing camera not yet called missing). Any other session
+/// picture's own with its live preview, and with that rewrite neither the
+/// guide's sentence nor the one that this copy cannot update itself is
+/// shown (neither is ever shown on "Garim Camera missing", and the hold is
+/// a missing camera not yet called missing). Any other session
 /// keeps its facts, its first-run sentence included; so does every
 /// session without `hold`. Nor are refusals shown under the hold
 /// ([`Facts::refused_long`]): the hold reads as not judged yet. The one
@@ -432,6 +433,7 @@ pub(crate) fn held(facts: Facts, hold: bool) -> Facts {
     Facts {
         session: SessionState::Unknown,
         guide: false,
+        cannot_update: false,
         refused_long: false,
         ..facts
     }
@@ -521,6 +523,7 @@ pub const STATE_IDS: &[&str] = &[
     "state-strip-camera-access-asking",
     "state-strip-chosen-camera-absent",
     GUIDE_STRIP_ID,
+    CANNOT_UPDATE_STRIP_ID,
     STRIP_CLOSE_ID,
     "state-panel-permission-title",
     "state-panel-permission-body",
@@ -537,6 +540,11 @@ pub const STRIP_CLOSE_ID: &str = "state-strip-close";
 /// The Fluent identifier of the guide's sentence, which says where Garim
 /// Camera is chosen (ui-spec section 4.1). Takes no argument.
 pub const GUIDE_STRIP_ID: &str = "state-strip-guide";
+
+/// The Fluent identifier of the sentence that this copy of Garim cannot
+/// update itself, which names the screen that says what to do. Takes no
+/// argument.
+pub const CANNOT_UPDATE_STRIP_ID: &str = "state-strip-cannot-update";
 
 const SHOW_AS_IS: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
 
@@ -683,6 +691,12 @@ pub struct Facts {
     /// it, only the strip of the two rows that have no sentence of their
     /// own, face covered and nobody ([`GUIDE_STRIP_ID`]).
     pub guide: bool,
+    /// This copy of Garim cannot update itself because of where it runs,
+    /// and the user did not close the sentence that says so in this run.
+    /// Set by the window's drawn pass, as `guide` is; read only by the strip
+    /// of the face-covered and nobody rows, after the picture's notes and
+    /// before the guide ([`CANNOT_UPDATE_STRIP_ID`]).
+    pub cannot_update: bool,
     /// What the strip says about the user's own picture as the face cover
     /// (ADR-0030). Set by the window's pass from the stored settings, the
     /// slot and the last act's answer ([`own_note`]), so `None` under every
@@ -1143,6 +1157,14 @@ impl StateView {
     /// itself, not in [`Dismissed`].
     pub fn guide_strip(&self) -> bool {
         self.strip().is_some_and(|strip| strip.id == GUIDE_STRIP_ID)
+    }
+
+    /// Whether the strip is the sentence that this copy cannot update
+    /// itself ([`CANNOT_UPDATE_STRIP_ID`]). Closed for the rest of the run
+    /// as the guide's is, and kept by the window in the same way.
+    pub fn cannot_update_strip(&self) -> bool {
+        self.strip()
+            .is_some_and(|strip| strip.id == CANNOT_UPDATE_STRIP_ID)
     }
 }
 
@@ -1664,12 +1686,17 @@ fn picture_for(row: Row, facts: &Facts) -> Picture {
 /// The own picture's note ([`Facts::own_note`]) comes after it and before
 /// the guide, on the face-covered row (every note) and the nobody row (all
 /// but [`OwnNote::CoversLittle`], which is said only while it covers); the
-/// face-lost row keeps its own sentence.
+/// face-lost row keeps its own sentence. The sentence that this copy cannot
+/// update itself ([`Facts::cannot_update`]) comes after the own note and
+/// before the guide, on the guide's two rows and under the guide's reader
+/// rule: a sentence about the picture matters more than one about the
+/// copy, and during a call the picture's own notes matter more still.
 fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
     let plain = |id| Some(Message::plain(id));
-    let guide = || {
-        (facts.guide && facts.readers != Readers::Reading).then(|| Message::plain(GUIDE_STRIP_ID))
-    };
+    let no_reader = facts.readers != Readers::Reading;
+    let guide = || (facts.guide && no_reader).then(|| Message::plain(GUIDE_STRIP_ID));
+    let cannot_update =
+        || (facts.cannot_update && no_reader).then(|| Message::plain(CANNOT_UPDATE_STRIP_ID));
     let own = |row| {
         facts
             .own_note
@@ -1715,8 +1742,9 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
             .mask_note
             .map(|note| Message::plain(note.strip_id()))
             .or_else(|| own(row))
+            .or_else(cannot_update)
             .or_else(guide),
-        Row::NoPerson => own(row).or_else(guide),
+        Row::NoPerson => own(row).or_else(cannot_update).or_else(guide),
         // `Resting` is the tray's word; the window never shows it.
         Row::GarimCameraMissing | Row::Preparing | Row::Resting => None,
         // Drawn without a live picture by `picture_for`.
@@ -2237,6 +2265,7 @@ mod tests {
             mask_note: None,
             background_note: None,
             guide: false,
+            cannot_update: false,
             own_note: None,
             update_notice: None,
         }
@@ -2304,6 +2333,12 @@ mod tests {
         // of them, for the same checks.
         for (note, _) in every_own_note() {
             views.push(window_view(&owned(note, facts()), false));
+        }
+        // The sentence that this copy cannot update itself, on its two
+        // rows, for the same checks.
+        let nobody = showing(PolicyOutput::NoPerson);
+        for input in [facts(), nobody] {
+            views.push(window_view(&cannot_update(reader_less(input)), false));
         }
         views.push(StateView {
             row: Row::Resting,
@@ -4279,18 +4314,25 @@ mod tests {
     }
 
     #[test]
-    fn only_notice_strips_and_the_guide_can_be_closed() {
-        let mut guides = 0;
+    fn only_notice_strips_the_guide_and_the_cannot_update_strip_can_be_closed() {
+        let (mut guides, mut cannot_update) = (0, 0);
         for shown in one_view_per_row() {
-            let closable = strip_can_close(shown.row) || shown.guide_strip();
+            let own_close = shown.guide_strip() || shown.cannot_update_strip();
+            let closable = strip_can_close(shown.row) || own_close;
             let notice = matches!(shown.row, Row::NormalCameraInUse | Row::OtherFeeder);
-            assert_eq!(closable, notice || shown.guide_strip(), "{:?}", shown.row);
-            if shown.guide_strip() {
+            assert_eq!(closable, notice || own_close, "{:?}", shown.row);
+            assert!(
+                !(shown.guide_strip() && shown.cannot_update_strip()),
+                "{shown:?}"
+            );
+            if own_close {
                 assert!(!notice, "{:?}", shown.row);
-                guides += 1;
             }
+            guides += usize::from(shown.guide_strip());
+            cannot_update += usize::from(shown.cannot_update_strip());
         }
         assert!(guides > 0, "no view carried the guide");
+        assert!(cannot_update > 0, "no view carried the cannot-update strip");
     }
 
     fn guide_view() -> StateView {
@@ -4344,6 +4386,174 @@ mod tests {
             }
         }
         assert!(carried > 0);
+    }
+
+    // The sentence that this copy cannot update itself.
+
+    const CANNOT_UPDATE: Option<&str> = Some(CANNOT_UPDATE_STRIP_ID);
+
+    fn cannot_update(facts: Facts) -> Facts {
+        Facts {
+            cannot_update: true,
+            ..facts
+        }
+    }
+
+    /// As the guide's: the two rows are reached only with a live loop and
+    /// no failed start, so this sentence is always on the live picture.
+    #[test]
+    fn a_view_with_the_cannot_update_strip_always_has_the_live_picture() {
+        let mut carried = 0_u64;
+        for input in every_facts().chain(recovery_sweep()).map(cannot_update) {
+            let shown = view(&input);
+            if shown.cannot_update_strip() {
+                carried += 1;
+                assert!(GUIDED_ROWS.contains(&shown.row), "{input:?}");
+                assert!(
+                    matches!(shown.picture, Picture::Preview { .. }),
+                    "{input:?}"
+                );
+            }
+        }
+        assert!(carried > 0);
+    }
+
+    #[test]
+    fn the_cannot_update_strip_is_given_to_nobody_and_face_covered_without_a_note() {
+        let input = cannot_update(reader_less(facts()));
+        assert!(input.mask_note.is_none() && input.own_note.is_none());
+        assert!(input.background_note.is_none() && !input.guide);
+        for row in ROWS {
+            let given = strip_id(row, &input) == CANNOT_UPDATE;
+            assert_eq!(given, GUIDED_ROWS.contains(&row), "{row:?}");
+        }
+        let shown = view(&input);
+        assert_eq!(shown.row, Row::FaceCovered);
+        assert_eq!(shown.picture, preview(CANNOT_UPDATE));
+        assert!(shown.cannot_update_strip() && !shown.guide_strip());
+        let nobody = view(&cannot_update(reader_less(showing(PolicyOutput::NoPerson))));
+        assert_eq!(nobody.row, Row::NoPerson);
+        assert!(nobody.cannot_update_strip());
+    }
+
+    /// As with the guide: while a program reads Garim Camera the picture's
+    /// own sentences matter more, so this one is not given. A count that is
+    /// not known does not count as a reader here, as for the guide.
+    #[test]
+    fn a_reader_takes_the_cannot_update_strip_away() {
+        let input = cannot_update(facts());
+        assert_eq!(input.readers, Readers::Reading);
+        for row in ROWS {
+            assert_ne!(strip_id(row, &input), CANNOT_UPDATE, "{row:?}");
+        }
+        assert!(!view(&input).cannot_update_strip());
+        let unknown = Facts {
+            readers: Readers::Unknown,
+            ..input
+        };
+        assert!(view(&unknown).cannot_update_strip());
+    }
+
+    /// Each note of the picture alone, on both rows, wins; with none of
+    /// them this strip wins over the guide. The mask note is read on the
+    /// face-covered row only, and the covers-little note is said on that row
+    /// only, so on the nobody row those two leave this strip in place.
+    #[test]
+    fn the_cannot_update_strip_comes_before_the_guide_and_after_the_notes() {
+        let base = guided(cannot_update(reader_less(facts())));
+        for row in GUIDED_ROWS {
+            for (note, id) in BACKGROUND_NOTES {
+                let with = Facts {
+                    background_note: Some(note),
+                    ..base.clone()
+                };
+                assert_eq!(strip_id(row, &with), Some(id), "{row:?} {note:?}");
+            }
+            for note in MASK_NOTES {
+                let with = Facts {
+                    mask_note: Some(note),
+                    ..base.clone()
+                };
+                let expected = match row {
+                    Row::FaceCovered => Some(note.strip_id()),
+                    _ => CANNOT_UPDATE,
+                };
+                assert_eq!(strip_id(row, &with), expected, "{row:?} {note:?}");
+            }
+            for (note, id) in every_own_note() {
+                let with = owned(note, base.clone());
+                let expected = if row == Row::NoPerson && note == OwnNote::CoversLittle {
+                    CANNOT_UPDATE
+                } else {
+                    Some(id)
+                };
+                assert_eq!(strip_id(row, &with), expected, "{row:?} {note:?}");
+            }
+            assert_eq!(strip_id(row, &base), CANNOT_UPDATE, "{row:?}");
+            let without = Facts {
+                cannot_update: false,
+                ..base.clone()
+            };
+            assert_eq!(strip_id(row, &without), GUIDE, "{row:?}");
+        }
+    }
+
+    #[test]
+    fn nobody_with_a_covers_little_note_shows_the_cannot_update_strip() {
+        let (note, _) = COVERS_LITTLE;
+        let input = owned(
+            note,
+            cannot_update(reader_less(showing(PolicyOutput::NoPerson))),
+        );
+        let shown = view(&input);
+        assert_eq!(shown.row, Row::NoPerson);
+        assert_eq!(shown.picture, preview(CANNOT_UPDATE));
+    }
+
+    #[test]
+    fn no_other_row_carries_the_cannot_update_strip() {
+        let mut carried = 0_u64;
+        for (input, camera_group) in one_facts_per_row() {
+            for readers in READERS {
+                let with = cannot_update(Facts {
+                    readers,
+                    ..input.clone()
+                });
+                let shown = window_view(&with, camera_group);
+                let carries = shown.strip().map(Message::id) == CANNOT_UPDATE;
+                assert_eq!(carries, shown.cannot_update_strip(), "{with:?}");
+                if carries {
+                    carried += 1;
+                    assert!(GUIDED_ROWS.contains(&shown.row), "{with:?}");
+                    assert_ne!(readers, Readers::Reading, "{with:?}");
+                    assert!(matches!(shown.picture, Picture::Preview { .. }), "{with:?}");
+                }
+                let without = window_view(&input, camera_group);
+                assert!(!without.cannot_update_strip(), "{input:?}");
+            }
+        }
+        assert!(carried > 0);
+    }
+
+    /// The tray says the normal camera's strip and nothing of the others:
+    /// this sentence is the window's alone.
+    #[test]
+    fn the_tray_never_shows_the_cannot_update_strip() {
+        let mut checked = 0_u64;
+        for (input, _) in one_facts_per_row() {
+            for readers in READERS {
+                let with = cannot_update(Facts {
+                    readers,
+                    ..input.clone()
+                });
+                for wanted in [false, true] {
+                    let tray = tray::tray_view(&with, wanted, None);
+                    assert_ne!(tray.sentence.id(), CANNOT_UPDATE_STRIP_ID, "{with:?}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0);
     }
 
     // Every input.
@@ -4491,6 +4701,8 @@ mod tests {
                 background_note: None,
                 // Changes two rows' strips only; swept on its own.
                 guide: false,
+                // Changes two rows' strips only; swept on its own.
+                cannot_update: false,
                 // Changes two rows' strips only; swept on its own.
                 own_note: None,
                 update_notice: None,
@@ -4805,6 +5017,8 @@ mod tests {
             ..facts()
         };
         returned.add_view(&window_view(&guided, false));
+        // So is the sentence that this copy cannot update itself.
+        returned.add_view(&window_view(&cannot_update(guided), false));
         // The own picture's notes are set by the window's pass too.
         for (note, _) in every_own_note() {
             returned.add_view(&window_view(&owned(note, facts()), false));
@@ -5810,6 +6024,7 @@ mod tests {
                 mask_note: None,
                 background_note: None,
                 guide: false,
+                cannot_update: false,
                 own_note: None,
                 update_notice: None,
             }
@@ -8077,6 +8292,26 @@ mod tests {
             ..input
         };
         assert!(view(&present).guide_strip());
+    }
+
+    #[test]
+    fn the_hold_shows_no_cannot_update_sentence() {
+        let input = cannot_update(Facts {
+            readers: Readers::Unknown,
+            ..driver_absent()
+        });
+        let shown = view(&held(input.clone(), true));
+        assert_eq!(shown.row, Row::FaceCovered);
+        assert!(!shown.cannot_update_strip(), "{shown:?}");
+        assert!(!held(input.clone(), true).cannot_update);
+        // Premise: the same picture without the absent driver carries it.
+        let present = Facts {
+            session: SessionState::Owner,
+            ..input.clone()
+        };
+        assert!(view(&present).cannot_update_strip());
+        // A session the hold does not rewrite keeps it.
+        assert_eq!(held(present.clone(), true), present);
     }
 
     /// A working preview whose driver state is briefly unknown keeps its

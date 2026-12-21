@@ -87,6 +87,7 @@ pub(crate) const ABOUT_IDS: &[&str] = &[
     UPDATE_SENTENCE_ID,
     UPDATE_SENTENCE_AUTOMATIC_ID,
     UPDATE_NOT_AUTOMATIC_ID,
+    UPDATE_CANNOT_HERE_ID,
     UPDATE_CHECKING_ID,
     UPDATE_LATEST_ID,
     crate::i18n::UPDATE_NEWER_ID,
@@ -109,7 +110,6 @@ pub(crate) const ABOUT_IDS: &[&str] = &[
     INSTALL_LINE_IDS[13],
     INSTALL_LINE_IDS[14],
     INSTALL_LINE_IDS[15],
-    INSTALL_LINE_IDS[16],
     INSTALL_LEAVING_ID,
     "about-setup-waiting",
     "about-setup-stayed",
@@ -186,9 +186,8 @@ pub(crate) fn last_window(ui: &mut Ui, strings: &Strings, system: System, unknow
 /// The install's lines, each taking `$version` alone, for the tests that
 /// hold the files and [`install_line_id`] to the same list.
 #[cfg(test)]
-pub(crate) const INSTALL_LINE_IDS: [&str; 17] = [
+pub(crate) const INSTALL_LINE_IDS: [&str; 16] = [
     "about-install-not-this-mac",
-    "about-install-not-applications",
     "about-install-camera-off",
     "about-install-cannot-change",
     "about-install-not-this-copy",
@@ -214,6 +213,7 @@ const UPDATE_CHECK_ID: &str = "about-update-check";
 const UPDATE_SENTENCE_ID: &str = "about-update-sentence";
 const UPDATE_SENTENCE_AUTOMATIC_ID: &str = "about-update-sentence-automatic";
 const UPDATE_NOT_AUTOMATIC_ID: &str = "about-update-not-automatic";
+const UPDATE_CANNOT_HERE_ID: &str = "about-update-cannot-here";
 const UPDATE_CHECKING_ID: &str = "about-update-checking";
 const UPDATE_LATEST_ID: &str = "about-update-latest";
 const UPDATE_FAILED_ID: &str = "about-update-failed";
@@ -300,6 +300,11 @@ pub(crate) struct ResultShown {
     /// while the window still says it (the window's rule: once, until the
     /// screen is left or a button pressed).
     pub(crate) outcome: Option<Token>,
+    /// This copy cannot update itself because of where it runs (macOS: the
+    /// install place was read and is not `/Applications/Garim.app`): the
+    /// line that says so, with what to do, stands under the sentence for as
+    /// long as that holds, whatever the check shows.
+    pub(crate) cannot_update: bool,
 }
 
 /// What 버전 says about who asks for a check (ADR-0029): information, no
@@ -728,7 +733,8 @@ fn bring_block_into_view(
 }
 
 /// The version row with 지금 확인 at its end, enabled or not, then the
-/// sentence and, for [`UpdateNote::NotByItself`], the line under it. The
+/// sentence and, for [`UpdateNote::NotByItself`], the line under it, and
+/// for [`ResultShown::cannot_update`] the line that says so. The
 /// button's response and whether the keyboard gave it the focus in this
 /// pass (always given: the row's content is always laid out), and the
 /// sentence.
@@ -758,6 +764,14 @@ fn check_rows(
         // Drawn exactly as the sentence: information, not a warning.
         padded(ui, ROW, |ui| {
             let line = strings.label(UPDATE_NOT_AUTOMATIC_ID);
+            text(ui, &line, &tokens::T3_REGULAR, true);
+        });
+    }
+    if shown.cannot_update {
+        // Information as the line above; the slot below says only that a
+        // newer version exists, so what to do stands here.
+        padded(ui, ROW, |ui| {
+            let line = strings.label(UPDATE_CANNOT_HERE_ID);
             text(ui, &line, &tokens::T3_REGULAR, true);
         });
     }
@@ -1070,13 +1084,18 @@ fn setup_line_id(line: SetupLine) -> &'static str {
 }
 
 /// The message that says why this copy cannot install a newer version.
+/// Outside `/Applications/Garim.app` it says only that this copy cannot:
+/// such a copy may already lie in Applications to the user's eyes (a
+/// translocated one), and what to do stands in the line above
+/// ([`ResultShown::cannot_update`]).
 fn not_here_id(reason: InstallNotHere) -> &'static str {
     match reason {
         InstallNotHere::NotThisMac => "about-install-not-this-mac",
-        InstallNotHere::NotInApplications => "about-install-not-applications",
         InstallNotHere::CameraOff => "about-install-camera-off",
         InstallNotHere::CannotChange => "about-install-cannot-change",
-        InstallNotHere::NotThisCopy => "about-install-not-this-copy",
+        InstallNotHere::NotInApplications | InstallNotHere::NotThisCopy => {
+            "about-install-not-this-copy"
+        }
     }
 }
 
@@ -1336,6 +1355,7 @@ mod tests {
             leaving_note: false,
             setup_line: None,
             outcome: None,
+            cannot_update: false,
         }
     }
 
@@ -1799,6 +1819,7 @@ mod tests {
             leaving_note: false,
             setup_line: None,
             outcome: None,
+            cannot_update: false,
         };
         let clip = std::cell::Cell::new(egui::Rect::NOTHING);
         let mut draw = |ui: &mut Ui| {
@@ -1846,6 +1867,7 @@ mod tests {
             leaving_note: false,
             setup_line: None,
             outcome: None,
+            cannot_update: false,
         };
         let plain = status(&strings, &shown).expect("the checking line");
         shown.install = InstallShown::Offered(version);
@@ -1880,6 +1902,7 @@ mod tests {
             leaving_note: false,
             setup_line: None,
             outcome: None,
+            cannot_update: false,
         };
         let clip = std::cell::Cell::new(egui::Rect::NOTHING);
         let end = std::cell::Cell::new(0.0);

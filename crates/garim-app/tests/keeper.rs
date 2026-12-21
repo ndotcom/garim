@@ -55,8 +55,9 @@ use garim_vcam::{ReaderCount, SessionState};
 use support::*;
 
 /// How long a call of the window may take before it counts as waiting.
-/// Below the harness's hold guard, so a call that waits for a held stage
-/// cannot pass by outlasting the hold.
+/// The harness's holds are never released by time, so a call made through
+/// `Rig::answers` that waits for a held stage fails here, with a message,
+/// instead of blocking the test thread until the runner ends it.
 const BOUND: Duration = Duration::from_secs(2);
 
 /// Looks a wait for the keeper may take, each at most `TICK` long: the
@@ -882,7 +883,7 @@ fn not_shown_stops_the_camera_at_once() {
 fn stopping_closes_the_camera_before_the_loop_is_joined() {
     let rig = stuck_rig();
     assert_eq!(rig.closed(), 0);
-    rig.keeper().not_shown();
+    rig.answers(Keeper::not_shown);
     // Within the short bound: the hold below outlasts it, so a close that
     // waits for the join fails here.
     rig.wait_closed(BOUND);
@@ -910,8 +911,9 @@ fn an_ordinary_stop_publishes_no_capture_error() {
     let baseline = rig.view().status.unwrap().neutral_sent;
     rig.keeper().not_shown();
     // The keeper is held inside its close, after the capture closed: the
-    // loop reads the closed feed while the stop is still under way. Fewer
-    // looks than the gate's own limit, so the gate cannot give up first.
+    // loop reads the closed feed while the stop is still under way. The
+    // gate has no limit of its own: it stays closed through every look
+    // until the test opens it below.
     let status = rig
         .keeper()
         .wait_for_view(
@@ -944,7 +946,8 @@ fn the_loop_has_ended_while_the_camera_is_still_closing() {
     rig.show();
     rig.running(1);
     rig.keeper().not_shown();
-    // 20 looks of at most `TICK` each: well inside the gate's own limit.
+    // 20 looks of at most `TICK` each; the gate has no limit of its own and
+    // stays closed through them until the test opens it below.
     rig.keeper()
         .wait_for_view(|view| view.status.is_some_and(|status| !status.running), 20)
         .expect("the loop runs on while the camera closes");
@@ -1277,7 +1280,8 @@ fn quit_does_not_wait_for_the_pipeline() {
 /// loop stopped.
 const HOUR: Duration = Duration::from_secs(3600);
 
-/// A bound a held stop always outlasts, well below the harness's hold guard.
+/// A bound a held stop always outlasts (a hold ends only when the test
+/// releases it), well below [`BOUND`].
 const SHORT: Duration = Duration::from_millis(200);
 
 /// Starts loop 1 and waits until it has sent a frame.
@@ -1325,8 +1329,9 @@ fn a_second_quit_and_wait_is_stopped_at_once() {
 #[test]
 fn quit_and_wait_gives_up_at_its_bound_on_a_stuck_loop() {
     let mut rig = stuck_rig();
-    let outcome = rig.keeper().quit_and_wait(SHORT);
-    // At once: the harness's hold fails the test after its guard.
+    let outcome = rig.answers(|keeper| keeper.quit_and_wait(SHORT));
+    // At once: nothing else ends the held cover, and a stop that is still
+    // joining needs it ended.
     rig.last_feed().close();
     assert_eq!(outcome, QuitOutcome::StillStopping);
     assert_eq!(rig.keeper().quit_and_wait(GUARD), QuitOutcome::Stopped);
@@ -1348,10 +1353,10 @@ fn quit_and_wait_during_a_held_start_gives_up_and_the_started_loop_is_closed_lat
 #[test]
 fn a_quit_during_a_stop_already_running_gives_up_then_ends_on_release() {
     let mut rig = stuck_rig();
-    rig.keeper().not_shown();
+    rig.answers(Keeper::not_shown);
     // The stop has begun: the camera is closed, the join is held.
     rig.wait_closed(BOUND);
-    let outcome = rig.keeper().quit_and_wait(SHORT);
+    let outcome = rig.answers(|keeper| keeper.quit_and_wait(SHORT));
     rig.last_feed().close();
     assert_eq!(outcome, QuitOutcome::StillStopping);
     assert_eq!(rig.keeper().quit_and_wait(GUARD), QuitOutcome::Stopped);
@@ -1419,7 +1424,7 @@ fn begin_quit_returns_without_waiting() {
 #[test]
 fn view_does_not_wait_behind_a_stuck_stop() {
     let rig = stuck_rig();
-    rig.keeper().not_shown();
+    rig.answers(Keeper::not_shown);
     let view =
         rig.answers(|keeper| keeper.wait_for_view(|view| view.phase == Phase::Stopping, LOOKS));
     let view = view.expect("the keeper never began the stop");
@@ -1453,7 +1458,7 @@ fn a_frame_sent_during_a_stuck_stop_is_still_seen() {
     rig.last_feed().deliver(2, 100);
     rig.last_feed().detector.wait_held(1);
     assert_eq!(rig.view().published, Some(PolicyOutput::Neutral));
-    rig.keeper().not_shown();
+    rig.answers(Keeper::not_shown);
     rig.answers(|keeper| keeper.wait_for_view(|view| view.phase == Phase::Stopping, LOOKS))
         .expect("the keeper never began the stop");
     // Frame 1 finishes its send; the stop then waits for the inference
@@ -1561,6 +1566,7 @@ fn an_ordinary_stop_under_show_as_is_leaves_the_bare_frame_as_last_published() {
 fn a_restarted_loop_keeps_the_last_published_policy_until_a_newer_frame_is_sent() {
     let gate = Gate::default();
     let mut rig = as_is_rig(&gate);
+    let _opens = Opens::of([gate.clone()]);
     publish_as_is_and_stop(&mut rig);
     rig.show();
     rig.running(2);
@@ -1686,6 +1692,7 @@ fn signals_are_not_started_until_the_output_thread_made_the_camera() {
             ..Setup::default()
         }
     }));
+    let _opens = Opens::of([gate.clone()]);
     rig.show();
     rig.running(1);
     rig.feed();

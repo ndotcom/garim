@@ -127,6 +127,8 @@ state-strip-camera-access-asking = Garim starts as soon as you allow camera acce
 state-strip-chosen-camera-absent = The camera you chose can't be found. Connect it or choose another
 # draft (FR-1): not yet confirmed by the maintainer
 state-strip-guide = Choose Garim Camera in your meeting app's camera settings
+# draft (not in Applications): not yet confirmed by the maintainer
+state-strip-cannot-update = This copy of Garim can't update itself. Settings, then Version, says what to do
 # draft (a11y): not yet confirmed by the maintainer
 state-strip-close = Close message
 

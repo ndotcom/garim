@@ -2136,6 +2136,49 @@ Test-Case 'the_stand_in_class_id_is_only_ever_1234' {
     Assert-Equal "function Set-StandInClassId { Set-Value '64' 'SOFTWARE\GarimTest' 'ClassIdIs' '{1234}' 'String' }" $sets[0] 'the one line'
 }
 
+# The line of installer.tests.ps1 that records the release Setup's SHA-256.
+$ReleaseHashLine = "[IO.File]::WriteAllText((Join-Path `$OutDir 'release-built.sha256'), (Get-FileHash -LiteralPath `$release.Setup -Algorithm SHA256).Hash.ToLowerInvariant(), (New-Object Text.UTF8Encoding `$false))"
+
+# What is wrong in $Lines (installer.tests.ps1's) with that record, or ''
+# when nothing is: the first code line after the one line that builds the
+# release variant (blank and comment lines skipped) is exactly
+# $ReleaseHashLine.
+function Get-ReleaseHashFault([string[]]$Lines) {
+    $built = @(for ($i = 0; $i -lt $Lines.Count; $i++) { if ($Lines[$i] -cmatch "^\s*\`$release = New-Variant 'release' ") { $i } })
+    if ($built.Count -ne 1) { return "$($built.Count) lines build the release variant, not one" }
+    for ($i = $built[0] + 1; $i -lt $Lines.Count; $i++) {
+        $code = $Lines[$i].Trim()
+        if ($code -eq '' -or $code.StartsWith('#')) { continue }
+        if ($code -ceq $ReleaseHashLine) { return '' }
+        return "line $($i + 1), the first code line after the release variant is built, is not the hash record: $code"
+    }
+    return 'no code line follows the release variant'
+}
+
+Test-Case 'the_release_setup_is_hashed_right_after_it_is_built' {
+    # The release workflow's hash step (release.yml, setup_hash) requires
+    # <OutDir>\release-built.sha256 to hold exactly the 64 lower-case hex
+    # digits of the Setup it uploads, with no line end and no BOM. Each
+    # planted text breaks that and must be found: the line after an
+    # Invoke-Setup (the bytes hashed are no longer those built); another
+    # variant's Setup; Set-Content (it adds a line end); no
+    # ToLowerInvariant (Get-FileHash gives upper case); a path under
+    # release\ (the directory the workflow uploads).
+    $built = "    `$release = New-Variant 'release' `$Arch `$version"
+    $line = "    $ReleaseHashLine"
+    $setContent = "    Set-Content -LiteralPath (Join-Path `$OutDir 'release-built.sha256') -Value (Get-FileHash -LiteralPath `$release.Setup -Algorithm SHA256).Hash.ToLowerInvariant()"
+    foreach ($planted in @(
+            , @($built, '    Assert-ExitCode 0 (Invoke-Setup $release.Setup)', $line)
+            , @($built, $line.Replace('$release.Setup', '$test.Setup'))
+            , @($built, $setContent)
+            , @($built, $line.Replace('.ToLowerInvariant()', ''))
+            , @($built, $line.Replace("'release-built.sha256'", "'release\release-built.sha256'")))) {
+        Assert-True ((Get-ReleaseHashFault $planted) -ne '') "a planted text passed: $($planted -join ' | ')"
+    }
+    Assert-Equal '' (Get-ReleaseHashFault @($built, '', '    # a comment', $line)) 'a blank and a comment line between'
+    Assert-Equal '' (Get-ReleaseHashFault (Read-SourceLines (Join-Path $PSScriptRoot 'installer.tests.ps1'))) 'installer.tests.ps1'
+}
+
 # The addresses on a line that are not on $Allowed and not the loopback
 # listener's. An address is every run that starts with the scheme http
 # or https, its colon and two slashes, and goes on over the characters an
