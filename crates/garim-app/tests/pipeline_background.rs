@@ -728,6 +728,10 @@ fn a_build_panic_read_late_still_closes_the_stage() {
             no_matte_output(&sent, n, BackgroundEffect::Blur),
             "{n}: {sent:?}"
         );
+        assert!(
+            harness.status_now().background != BackgroundState::CannotRun,
+            "{n}: the stage closed while its build was still held"
+        );
     }
     harness.segmenter.release();
     build_panic_closes_the_stage(&mut harness, 11);
