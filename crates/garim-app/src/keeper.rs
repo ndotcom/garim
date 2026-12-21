@@ -109,7 +109,9 @@
 //! `PASS_LEASE + TICK` (under one, see the next paragraph); no release
 //! debounce is added on top (ADR-0012 rule 3). The lease works only if the
 //! window runs a full pass at least once per `PASS_LEASE` while it is
-//! shown; the window asks for a repaint about every 33 ms while shown. A
+//! shown; the window asks for a repaint at least every 500 ms while shown
+//! (the tray's poll, which every pass asks for; about every 33 ms while
+//! the camera's pace is needed), half the lease. A
 //! visible window that went idle without passes would stop the camera, and
 //! each pass after that would re-arm a failed start.
 //!
@@ -966,7 +968,13 @@ struct Shared {
     /// Whether a panic of the source's `readers` was logged: once for the
     /// keeper's life, since the source outlives every loop.
     readers_panic_logged: AtomicBool,
+    /// Called after every write of the phase, with no lock of the keeper
+    /// held ([`Keeper::set_wake`]); `None` until set.
+    wake: Mutex<Option<Wake>>,
 }
+
+/// The window's wake: it only asks for a repaint.
+type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// A loop's [`Started::reopening`].
 type Reopening = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -1666,6 +1674,21 @@ impl Keeper {
         }
     }
 
+    /// Replaces the hook called after every write of the loop's phase
+    /// (a start begins, runs or fails; a stop begins or ends), from the
+    /// keeper's thread, with no lock of the keeper held, whether or not the
+    /// phase differs from the one before: a failed start's Idle carries the
+    /// error the window shows. It must only ask for a repaint, so that a
+    /// window drawn at the tray's poll shows the new phase at once. Until
+    /// set, a phase change wakes nobody.
+    pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .shared
+            .wake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(wake);
+    }
+
     /// A pass of the window's user interface thread began at `now`, drawn
     /// or not; the window calls it at the top of every pass, before
     /// [`Keeper::shown`] or [`Keeper::not_shown`]. Under a stall bound
@@ -2059,6 +2082,7 @@ impl Shared {
             reopen_panic_logged: AtomicBool::new(false),
             reopening_panic_logged: AtomicBool::new(false),
             readers_panic_logged: AtomicBool::new(false),
+            wake: Mutex::new(None),
         }
     }
 
@@ -2136,6 +2160,21 @@ impl Shared {
         state.changes = state.changes.wrapping_add(1);
         drop(state);
         self.changed.notify_all();
+    }
+
+    /// [`Shared::announce`] for a write of the phase, then the window's
+    /// wake, if set, with no lock of the keeper held (the wake is copied out
+    /// under its own lock, which is released before the call).
+    fn announce_phase(&self, state: MutexGuard<'_, State>) {
+        self.announce(state);
+        let wake = self
+            .wake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(wake) = wake {
+            wake();
+        }
     }
 }
 
@@ -2900,7 +2939,7 @@ fn start(
         state.handed = Some(given);
         state.loop_settings = None;
         let copied = (given, state.retries, state.camera.clone(), carrier);
-        shared.announce(state);
+        shared.announce_phase(state);
         copied
     };
     let for_a_reader = carrier == Carrier::Reader;
@@ -3029,7 +3068,7 @@ fn publish(
     state.started_on = Some(started_on.clone());
     state.reader_last_known = reader_known_at;
     state.phase = Phase::Running;
-    shared.announce(state);
+    shared.announce_phase(state);
     Current {
         camera,
         reopen,
@@ -3087,7 +3126,7 @@ fn stop(shared: &Shared, running: Current) {
         }
         state.phase = Phase::Idle;
         let taken = (state.status.take(), state.loop_settings.take());
-        shared.announce(state);
+        shared.announce_phase(state);
         taken
     };
     drop((kept_handle, kept_settings, handle));
@@ -3116,7 +3155,7 @@ fn begin_stopping(shared: &Shared) -> TakenAtStop {
         state.signals.take(),
         state.reopening.take(),
     );
-    shared.announce(state);
+    shared.announce_phase(state);
     taken
 }
 
@@ -3168,7 +3207,7 @@ fn failed(
     if let Some(access) = access {
         state.access = access;
     }
-    shared.announce(state);
+    shared.announce_phase(state);
     failed
 }
 

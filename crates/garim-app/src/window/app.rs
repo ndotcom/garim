@@ -145,8 +145,8 @@ use crate::updater::{
 };
 use crate::view_model::tray::{CloseAction, TrayPresence, close_action, quit_allowed, tray_view};
 use crate::view_model::{
-    self, Attempt, CameraItems, DriverFacts, DriverStep, Facts, Liveness, OwnFailure, OwnNote,
-    Readers, Restart, RestartFacts, SetupStep, window_view,
+    self, Attempt, CameraItems, DriverFacts, DriverStep, Facts, OwnFailure, OwnNote, Readers,
+    Restart, RestartFacts, SetupStep, window_view,
 };
 use crate::window::chrome::{self, Bar, BarOutput};
 use crate::window::controls::{self, ControlsOutput, EmojiPictures, OwnAsk, OwnRow, controls};
@@ -166,8 +166,11 @@ use crate::window::setup_view::{
 };
 use crate::window::tray::{Shown, TRAY_POLL, TrayEvent, TrayHandle, TrayState};
 
-/// How often a shown window asks for a pass when nothing else wakes it:
-/// about one camera frame at 30 fps, well inside the keeper's lease.
+/// How often a shown window asks for a pass while the camera's pace is
+/// needed (`view_model::camera_pace`: a loop exists, an app reads, a bare
+/// face may be or was sent, or the update notice is drawn): about one
+/// camera frame at 30 fps, well inside the keeper's lease. Otherwise the
+/// screen is still and is drawn at the tray's poll ([`TRAY_POLL`]).
 /// LinuxBroadcast polls its loop the same way
 /// (`crates/app/src/ui/mod.rs`, `request_repaint_after`).
 const REPAINT: Duration = Duration::from_millis(33);
@@ -1008,6 +1011,9 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             // only asks for one.
             app.take_updates(parts.updates, Arc::from(waker(&cc.egui_ctx)));
             app.take_sweep(parts.sweep, Arc::from(waker(&cc.egui_ctx)));
+            // A still screen is drawn at the tray's poll: a change of the
+            // loop's phase asks for a pass at once.
+            app.keeper.set_wake(Arc::from(waker(&cc.egui_ctx)));
             match parts.install_shown {
                 Some(state) => app.set_install_shown(state),
                 None => app.install_follows = true,
@@ -4853,7 +4859,7 @@ impl App {
         if !blocked {
             self.take_settings(ui.ctx(), list, items.as_ref(), now);
         }
-        if facts.readers == Readers::Reading || facts.liveness == Liveness::Live {
+        if view_model::camera_pace(&facts, self.bare_may_be_sent(), false) {
             ui.ctx().request_repaint_after(REPAINT);
         }
     }

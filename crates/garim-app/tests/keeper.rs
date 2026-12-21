@@ -7796,3 +7796,120 @@ fn with_only_the_as_is_switch_covering_off_is_left_alone() {
     rig.keeper().not_shown();
     assert_eq!(rig.next_frame_policy(), NOT_COVERING);
 }
+
+// The window's wake: every write of the phase calls it once, with no lock
+// of the keeper held; nothing else does.
+
+/// Gives the rig's keeper a wake that counts its calls; the count.
+fn counted_wake(rig: &Rig) -> Arc<AtomicU64> {
+    let count = Arc::new(AtomicU64::new(0));
+    let calls = Arc::clone(&count);
+    rig.keeper().set_wake(Arc::new(move || {
+        calls.fetch_add(1, Ordering::SeqCst);
+    }));
+    count
+}
+
+/// Starting, then Idle with the error: two writes.
+#[test]
+fn a_failed_start_wakes_the_window_twice() {
+    let rig = rig_attempting(Arc::new(|_| Attempt::Fail(ABSENT)));
+    let wakes = counted_wake(&rig);
+    rig.show();
+    rig.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
+    rig.turns(2);
+    assert_eq!(rig.starts(), 1);
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+}
+
+/// Starting, then Running: two writes.
+#[test]
+fn a_start_that_runs_wakes_the_window_twice() {
+    let rig = rig();
+    let wakes = counted_wake(&rig);
+    rig.show();
+    rig.running(1);
+    rig.turns(2);
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+}
+
+/// Stopping, then Idle: two writes after the start's two.
+#[test]
+fn a_stop_asked_for_wakes_the_window_twice() {
+    let rig = rig();
+    let wakes = counted_wake(&rig);
+    rig.show();
+    rig.running(1);
+    rig.turns(2);
+    assert_eq!(wakes.load(Ordering::SeqCst), 2, "the start");
+    rig.keeper().not_shown();
+    rig.stopped();
+    rig.turns(2);
+    assert_eq!(wakes.load(Ordering::SeqCst), 4);
+}
+
+/// A loop that died: the stop's Stopping and Idle, then the record's Idle
+/// with the error (the second Idle turns the row into the error row), after
+/// the start's two. Nothing starts again: the user re-arms such a loop.
+#[test]
+fn a_loop_that_ends_by_itself_wakes_the_window_three_times() {
+    let mut rig = rig_of(Arc::new(|_| Setup {
+        camera_fails: Some(OUTPUT_FATAL),
+        ..Setup::default()
+    }));
+    let wakes = counted_wake(&rig);
+    rig.show();
+    rig.feed();
+    rig.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
+    rig.turns(2);
+    assert_eq!(rig.starts(), 1);
+    assert_eq!(wakes.load(Ordering::SeqCst), 2 + 3);
+}
+
+/// Settings handed over and a reader count that changes while a loop runs
+/// write no phase: nobody is woken.
+#[test]
+fn a_change_that_is_not_the_phase_wakes_nobody() {
+    let demand = Arc::new(Mutex::new(ReaderCount::Known(0)));
+    let rig = rig_with_faults(Faults {
+        demand: Some(Arc::clone(&demand)),
+        ..Faults::default()
+    });
+    let wakes = counted_wake(&rig);
+    rig.show();
+    rig.running(1);
+    rig.turns(2);
+    assert_eq!(wakes.load(Ordering::SeqCst), 2, "the start");
+    let mut changed = settings(FaceLostSetting::StrongBlur);
+    changed.render.mosaic = garim_render::MosaicSize::Coarse;
+    rig.keeper().set_settings(changed);
+    *demand.lock().unwrap() = ReaderCount::Known(1);
+    rig.turns(3);
+    let view = rig.view();
+    assert_eq!((view.phase, view.generation), (Phase::Running, 1));
+    assert_eq!(view.readers, ReaderCount::Known(1));
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+}
+
+/// The wake reads the keeper's view, which takes the keeper's lock: called
+/// under that lock it would never return, the keeper would turn no more,
+/// and the waits below would fail at their bound.
+#[test]
+fn no_wake_is_called_under_the_keepers_lock() {
+    let rig = rig();
+    let keeper = Arc::downgrade(rig.keeper.as_ref().unwrap());
+    let views = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&views);
+    rig.keeper().set_wake(Arc::new(move || {
+        if let Some(keeper) = keeper.upgrade() {
+            keeper.view();
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    rig.show();
+    rig.running(1);
+    rig.keeper().not_shown();
+    rig.stopped();
+    rig.turns(2);
+    assert_eq!(views.load(Ordering::SeqCst), 4);
+}

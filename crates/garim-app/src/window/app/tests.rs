@@ -22618,14 +22618,30 @@ fn a_refusal_on_the_picker_shows_its_dialog() {
     assert_eq!(run.app.screen, Screen::Picker);
 }
 
+/// The picker over a running loop with no reader: the loop alone keeps
+/// the camera's pace.
 #[test]
 fn the_picker_repaints_at_the_camera_pace() {
-    let ctx = themed();
-    let mut app = with_pictures(System::Macos);
-    on_the_picker(&ctx, &mut app);
-    let seen = repaints(&ctx);
-    pass_of(&ctx, &mut app);
-    assert!(asked(&seen, REPAINT));
+    let mut run = reading_counted(settings(), ReaderCount::Known(0));
+    await_running(&run);
+    give_pictures(&mut run.app);
+    run.app.set_screen(&run.ctx, Screen::Picker);
+    thumbnails_made(&run.ctx, &mut run.app);
+    assert_eq!(pace_after(&run.ctx, &mut run.app), REPAINT);
+    assert_eq!(run.app.screen, Screen::Picker);
+}
+
+/// The picker with no loop, no reader and nothing bare, once every
+/// thumbnail is made, is a still screen.
+#[test]
+fn a_still_picker_asks_for_exactly_the_tray_pace() {
+    let (ctx, mut app) = no_camera_app();
+    give_pictures(&mut app);
+    app.set_screen(&ctx, Screen::Picker);
+    thumbnails_made(&ctx, &mut app);
+    assert_eq!(pace_after(&ctx, &mut app), TRAY_POLL);
+    assert_eq!(app.screen, Screen::Picker);
+    assert_eq!(app.keeper.view().phase, crate::keeper::Phase::Idle);
 }
 
 /// The grid's names, in [`BackgroundPicture::ALL`]'s order, the chosen
@@ -33541,7 +33557,12 @@ fn an_intel_mac_still_says_not_this_mac() {
 /// The root viewport's delay after one full pass (`logic` then `ui` in one
 /// `run_ui`, as `full` runs them) dated `at`.
 fn delay_of_pass(ctx: &egui::Context, app: &mut App, at: Instant) -> Duration {
-    let mut output = ctx.run_ui(input(Some(true), false, Vec::new()), |ui| {
+    delay_of_input(ctx, app, at, input(Some(true), false, Vec::new()))
+}
+
+/// [`delay_of_pass`] with the pass's `input`.
+fn delay_of_input(ctx: &egui::Context, app: &mut App, at: Instant, input: RawInput) -> Duration {
+    let mut output = ctx.run_ui(input, |ui| {
         app.both_at(ui, at);
     });
     output.textures_delta.clear();
@@ -33553,17 +33574,32 @@ fn delay_of_pass(ctx: &egui::Context, app: &mut App, at: Instant) -> Duration {
 }
 
 /// The pace the screen asks for once settled: drawn passes until one asks
-/// for no immediate pass (egui asks for some after a layout change or a
-/// texture; at most five), then the delay of one more pass. Each pass is
-/// dated by `next`.
+/// for no immediate pass, then the delay of one more pass. Each pass is
+/// dated by `next`. egui asks for immediate passes after a layout change,
+/// a texture, and while its own animations run (Settings' scroll bar fades
+/// in over 13 passes): with no time in the input, egui moves its own clock
+/// by its predicted frame time (1/60 s) a pass, so they end within a fixed
+/// count of passes, bounded here at 30.
 fn pace_after_by(
     ctx: &egui::Context,
     app: &mut App,
     mut next: impl FnMut() -> Instant,
 ) -> Duration {
-    let settled = (0..5).any(|_| !delay_of_pass(ctx, app, next()).is_zero());
+    let settled = (0..30).any(|_| !delay_of_pass(ctx, app, next()).is_zero());
     assert!(settled, "something pending asks for immediate passes");
     delay_of_pass(ctx, app, next())
+}
+
+/// Full passes of the picker until it has made every thumbnail (one a
+/// pass, so at most one pass per picture and one more).
+fn thumbnails_made(ctx: &egui::Context, app: &mut App) {
+    for _ in 0..=BackgroundPicture::ALL.len() {
+        if !app.thumbs.pending() {
+            return;
+        }
+        delay_of_pass(ctx, app, rig_pass());
+    }
+    assert!(!app.thumbs.pending(), "a thumbnail is still to be made");
 }
 
 /// [`pace_after_by`] with plain passes on the rig's clock.
@@ -33780,6 +33816,29 @@ fn a_stopping_loop_asks_for_the_camera_pace() {
 }
 
 #[test]
+fn a_still_sub_screen_asks_for_exactly_the_tray_pace() {
+    let (ctx, mut app) = no_camera_app();
+    app.set_screen(&ctx, Screen::Settings);
+    assert_eq!(pace_after(&ctx, &mut app), TRAY_POLL);
+    assert_eq!(app.keeper.view().phase, crate::keeper::Phase::Idle);
+}
+
+/// A stop shows the loop as stopped, not live, and no app reads: the loop
+/// that still exists keeps the camera's pace on Settings too.
+#[test]
+fn a_sub_screen_over_a_stopping_loop_asks_for_the_camera_pace() {
+    let (ctx, mut app, gate) = stopping();
+    assert_eq!(app.screen, Screen::Settings);
+    assert_eq!(pace_after(&ctx, &mut app), REPAINT);
+    assert_eq!(
+        app.keeper.view().phase,
+        crate::keeper::Phase::Stopping,
+        "the stop was held throughout"
+    );
+    gate.send(()).expect("sent");
+}
+
+#[test]
 fn a_stalled_running_loop_asks_for_the_camera_pace() {
     let mut run = reading_counted(settings(), ReaderCount::Known(0));
     await_running(&run);
@@ -33870,4 +33929,149 @@ fn a_last_frame_sent_with_covering_off_keeps_the_camera_pace_after_covering_is_o
         Row::NotCoveringLastSent
     );
     assert_eq!(pace_after(&run.ctx, &mut run.app), REPAINT);
+}
+
+/// A [`counted_on`] app whose keeper has the product's lease on a clock
+/// only the test moves (as in
+/// `a_window_whose_passes_stop_ends_its_demand_after_the_lease`), its first
+/// start failed and settled, and its screen settled on the still row at the
+/// tray's pace; the clock and the time of the last pass.
+fn still_on_the_lease() -> (egui::Context, App, Arc<AtomicU64>, ClockAt) {
+    let base = rig_now();
+    let clock = ClockAt(Arc::new(Mutex::new(base)));
+    let read = clock.clone();
+    let timing = Timing {
+        now: Arc::new(move || read.now()),
+        ..Timing::default()
+    };
+    let (mut app, starts) = counted_on(timing);
+    app.download_seam.spawn = download_no_thread;
+    assert_eq!(app.pass_lease, PASS_LEASE);
+    let ctx = themed();
+    delay_of_pass(&ctx, &mut app, base);
+    assert_eq!(settle(&app, &starts, 1), 1);
+    // Passes a millisecond apart, within the lease, until the screen asks
+    // for no immediate pass.
+    let mut at = base;
+    let pace = pace_after_by(&ctx, &mut app, || {
+        at += Duration::from_millis(1);
+        at
+    });
+    assert_eq!(pace, TRAY_POLL, "not the still row");
+    clock.set(at);
+    (ctx, app, starts, clock)
+}
+
+/// The keeper's clock in [`still_on_the_lease`]: the time of the last pass.
+#[derive(Clone)]
+struct ClockAt(Arc<Mutex<Instant>>);
+
+impl ClockAt {
+    fn now(&self) -> Instant {
+        *self.0.lock().expect("the clock")
+    }
+
+    fn set(&self, at: Instant) {
+        *self.0.lock().expect("the clock") = at;
+    }
+}
+
+/// The keeper's clock moves `gap` on and the keeper takes a turn that
+/// looks at it; then a drawn pass at that time: its pace.
+fn looked_then_drawn(
+    ctx: &egui::Context,
+    app: &mut App,
+    clock: &ClockAt,
+    gap: Duration,
+) -> Duration {
+    let at = clock.now() + gap;
+    clock.set(at);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    delay_of_pass(ctx, app, at)
+}
+
+/// Drawn at the tray's poll, a still row keeps the window shown for the
+/// keeper: before every pass the keeper looks at the pass's time, which is
+/// within the lease of the last one, so the window's demand never ends and
+/// the failed start is not tried again.
+#[test]
+fn a_still_row_at_the_tray_pace_keeps_the_window_shown() {
+    let (ctx, mut app, starts, clock) = still_on_the_lease();
+    let gaps = [TRAY_POLL; 4]
+        .into_iter()
+        .chain([PASS_LEASE - Duration::from_millis(1); 4]);
+    for gap in gaps {
+        let pace = looked_then_drawn(&ctx, &mut app, &clock, gap);
+        assert_eq!(pace, TRAY_POLL, "{gap:?}");
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "{gap:?}");
+    }
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+}
+
+/// One pass later than the lease and one look of the keeper: the window's
+/// demand ended and the next drawn pass makes a new one, so the failed
+/// start is tried once more, and only once: the passes after it come
+/// within the lease.
+#[test]
+fn a_late_pass_on_a_failed_start_retries_once_and_only_once() {
+    let (ctx, mut app, starts, clock) = still_on_the_lease();
+    let late = PASS_LEASE + TICK + Duration::from_millis(1);
+    looked_then_drawn(&ctx, &mut app, &clock, late);
+    assert_eq!(settle(&app, &starts, 2), 2, "the late pass retried nothing");
+    for _ in 0..4 {
+        looked_then_drawn(&ctx, &mut app, &clock, TRAY_POLL);
+    }
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+}
+
+/// `run` hands the keeper a wake on the window's context, as it does the
+/// other wakes: a still screen drawn at the tray's poll sees a change of
+/// the loop's phase at once.
+#[test]
+fn run_gives_the_keeper_the_windows_wake() {
+    let source = include_str!("../app.rs").replace("\r\n", "\n");
+    let file = compact_outside_tests(&source);
+    let start = file.find("pubfnrun(").expect("run");
+    let body = &file[start..];
+    let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
+    assert!(
+        body.contains("app.keeper.set_wake(Arc::from(waker(&cc.egui_ctx)));"),
+        "{body}"
+    );
+}
+
+/// The notice over the preview keeps the camera's pace on a screen that
+/// is otherwise still: the rig's start failed and rests, no reader.
+#[test]
+fn the_drawn_notice_asks_for_the_camera_pace() {
+    let (mut rig, base) = notice_rig("notice-pace");
+    raise_notice(&mut rig, base);
+    let failed = |view: &crate::keeper::LoopView| {
+        view.phase == crate::keeper::Phase::Idle && view.start_error.is_some()
+    };
+    assert!(rig.app.keeper.wait_for_view(failed, 100).is_some());
+    assert!(rig.app.keeper.wait_for_turn(GUARD));
+    // Drawn passes of the shown, focused window from 200 ms on, until one
+    // asks for no immediate pass (at most five), then the measured one.
+    let mut ms = 100;
+    let mut pass = |rig: &mut WindowsRig| {
+        ms += 100;
+        let at = base + Duration::from_millis(ms);
+        let input = input_focused(Some(true), false, Some(true), Vec::new());
+        (at, delay_of_input(&rig.ctx, &mut rig.app, at, input))
+    };
+    let settled = (0..5).any(|_| !pass(&mut rig).1.is_zero());
+    assert!(settled, "something pending asks for immediate passes");
+    let (at, delay) = pass(&mut rig);
+    assert_eq!(rig.app.notice_drawn_at, Some(at), "not drawn on this pass");
+    assert_eq!(delay, REPAINT);
+    let facts = rig.app.preview.unseen_facts(&rig.app.keeper, at);
+    let bare = rig.app.bare_may_be_sent();
+    assert!(
+        !crate::view_model::camera_pace(&facts, bare, false),
+        "the notice alone holds the pace: {facts:?}"
+    );
+    assert!(failed(&rig.app.keeper.view()));
 }
