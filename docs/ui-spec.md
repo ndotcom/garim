@@ -1177,8 +1177,11 @@ edge, which is where the badge is.)
   this Garim running; the version is not the stored one and the stored
   value can be read; the count of readers is known, fresh and zero; the
   window is not minimised; the session is not locked; none of Garim's
-  own dialogs is open; the preview shows no panel. Not at a start of
-  Garim. Not again in the same showing once it was broken.
+  own dialogs is open; the preview shows no panel. A start of Garim
+  whose window is first drawn with the focus raises none (nothing is
+  ready then: the first check comes 30 seconds in); a window shown at a
+  start without the focus keeps its chance until it is first drawn with
+  the focus. Not again in the same showing once it was broken.
 - **How long.** 8 seconds of time in which the row was actually drawn;
   every condition is asked at every step, and when one fails the row
   goes and nothing is stored.
@@ -1277,7 +1280,7 @@ theme the band is black on the layer's #16171b.
 | Language (the group's title is the English word in every window language, with a globe mark before it: the maintainer's choice of 2026-12-14; a select, see "The select" under this table) | 시스템 언어 따르기 (default, first) / each shipped language by its own name, the same in every window language: "English", "한국어". The pseudo locale is never listed. A change applies the next time Garim opens: no string of the running window changes, and while the stored choice gives another language than the running one the note "다음에 가림을 열 때 바뀌어요." is shown under the group |
 | 가림을 트레이에 계속 두기 | off (default): Garim starts when an app reads Garim Camera and quits 30 s after the last one leaves, unless the user started it or opened its window. On: Garim starts at login and stays; registered only once Garim Camera is installed (ADR-0012) |
 | Garim Camera | status ("정상 작동 중") · 고치기 · 제거 (disabled while an app is connected) |
-| 자동 업데이트 (macOS and Windows; after 언어) | 켜기 (default) / 끄기; "Automatic updates": "On" / "Off". While on, Garim asks about once a day whether a newer version exists (7.1; ADR-0029). The key `auto-update` is read and written on every system and has an effect on macOS and, in a release build that runs from its installed place, on Windows; on Linux it has none. On Windows the row carries one sentence, drawn as the settings list's note: "가림이 새 버전을 스스로 받아요. 창을 열면 알려 드린 뒤 Windows에 설치를 요청해요." / "Garim downloads new versions by itself. When you open its window it says so, then asks Windows to install." (id `settings-auto-update-windows`; a draft), and what follows is in 4.5. (Entered by the coordinator on 2026-12-13; the Windows part on 2026-12-21; wording to be reviewed by the maintainer.) |
+| 자동 업데이트 (macOS and Windows; after 언어) | 켜기 (default) / 끄기; "Automatic updates": "On" / "Off". While on, Garim asks about once a day whether a newer version exists (7.1; ADR-0029). The key `auto-update` is read and written on every system and has an effect on macOS and, in a release build that runs from its installed place, on Windows; on Linux it has none. On Windows, in a release build that runs from its installed place, the row carries one sentence, drawn as the settings list's note: "가림이 새 버전을 스스로 받아요. 창을 열면 알려 드린 뒤 Windows에 설치를 요청해요." / "Garim downloads new versions by itself. When you open its window it says so, then asks Windows to install." (id `settings-auto-update-windows`; a draft), and what follows is in 4.5. (Entered by the coordinator on 2026-12-13; the Windows part on 2026-12-21; wording to be reviewed by the maintainer.) |
 | 가림을 만든 이유 | opens its screen (7.1); a chevron at its right |
 | 만든이 | opens its screen (7.1); a chevron |
 | 버전 | opens its screen (7.1); the version at its right, then the chevron |
