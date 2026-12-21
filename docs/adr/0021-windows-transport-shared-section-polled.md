@@ -628,7 +628,18 @@ user.
   32-bit and a 64-bit application must find the same one (ADR-0009). It
   is defined once, in `garim-vcam`'s layout module, and reaches the
   filter and its registration script through the generated header, which
-  a test compares. The identifier the filter carried during development
+  a test compares. [2026-12-21: the installer's script
+  (`platform/windows/installer/garim.iss`) is to hold a COPY of the
+  identifier as a literal, as the filter's `identity.h` already does
+  (`kCameraClsid`), and no longer takes it as an input of its build: a
+  Setup built with an empty identifier deleted under the class root in
+  the test guest that day (nothing was published). A text test in
+  `platform/windows/scripts/tests/installer_scripts.tests.ps1` holds the
+  script's literal equal to the generated header's text exactly (case,
+  braces and digits). The identifier is still defined once, in the
+  layout module; the copies are held to it by tests. (Entered by the
+  coordinator ahead of the Windows lane's change; wording to be reviewed
+  by the maintainer.)] The identifier the filter carried during development
   is retired; `platform/windows/README.md` says how to remove a
   registration made with it.
 - **The check.** Before each real try at starting (at most once a second,
