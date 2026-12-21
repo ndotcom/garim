@@ -6067,6 +6067,22 @@ pub(super) fn paint_setup(
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // SCRATCH, never merged: logic passes and drawn passes per second.
+        static TRIAL_PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static TRIAL_LAST: Mutex<Option<(Instant, u64, u64)>> = Mutex::new(None);
+        let logic_total = TRIAL_PASSES.fetch_add(1, Ordering::Relaxed) + 1;
+        let drawn_total = ctx.cumulative_pass_nr();
+        if let Ok(mut last) = TRIAL_LAST.lock() {
+            let (since, logic_then, drawn_then) = *last.get_or_insert((Instant::now(), 0, 0));
+            if since.elapsed() >= Duration::from_secs(1) {
+                tracing::info!(
+                    logic = logic_total.saturating_sub(logic_then),
+                    drawn = drawn_total.saturating_sub(drawn_then),
+                    "trial: passes in the last second"
+                );
+                *last = Some((Instant::now(), logic_total, drawn_total));
+            }
+        }
         let now = (Instant::now(), SystemTime::now());
         let gaps = self.measure_gaps(now);
         self.woke_now = schedule::woke(gaps);
