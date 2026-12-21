@@ -81,10 +81,10 @@ impl ReaderWatch {
     /// Any thread; never blocks.
     ///
     /// On macOS: 5 s between looks, and unknown once two looks were
-    /// missed: that bound is [`reader_count_stale_after`], which says what
-    /// it is a bound of. The 10 s count the time the computer is awake:
-    /// the count from before a sleep stands until the first look after
-    /// wake. A look that takes longer than 5 s makes the count `Unknown`
+    /// missed: that bound, 10 s, is [`reader_count_stale_after`], which
+    /// says what it is a bound of. On macOS it counts the time the computer
+    /// is awake: the count from before a sleep stands until the first look
+    /// after wake. A look that takes longer than 5 s makes the count `Unknown`
     /// for that gap, so the camera is not opened on it.
     ///
     /// On Windows: the watch scans the readers table at once, whenever a
@@ -185,8 +185,10 @@ impl ReaderWatch {
 /// What the bound gives: a known count was read at most this long before
 /// the call. Every read of the count runs on the watch's one queue (macOS)
 /// or its one worker (Windows), each look reads it, and a look is dated by
-/// its beginning. A look that began exactly this long ago is still fresh,
-/// so a caller that needs a count read after some instant waits strictly
+/// its beginning. A look that began exactly this long ago is still fresh
+/// (on Windows to the microsecond: the watch stores a scan's time in
+/// microseconds, which can only make a count read `Unknown` earlier), so a
+/// caller that needs a count read after some instant waits strictly
 /// longer.
 ///
 /// The age is counted in [`std::time::Instant`], which on macOS does not
