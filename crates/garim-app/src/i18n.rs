@@ -2200,13 +2200,13 @@ mod tests {
         ),
         (
             "help-mask-blur-title",
-            "얼굴 하나만 흐려지거나 영상이 잠깐 멈춰요",
-            "One face is blurred, or the picture stops for a moment",
+            "얼굴이 흐려지거나 마스크 없이 보이거나, 영상이 잠깐 멈춰요",
+            "A face is blurred or shows without a mask, or the picture stops for a moment",
         ),
         (
             "help-mask-blur-1",
-            "마스크 방식에서는 마스크를 제대로 씌울 수 있을 때까지 그 얼굴을 흐리게 가려요(이미 가려진 얼굴 옆에 새로 나타난 얼굴은 잠깐 먼저 보일 수 있어요). 씌운 마스크를 믿을 수 없게 되면 몇 초 동안 조금 전 영상을 그대로 보내기도 해요.",
-            "With the Mask style, Garim blurs a face until it can place the mask (a face that appears beside one already covered may show for a moment first). If a mask can no longer be trusted, it may send an earlier picture for a few seconds.",
+            "마스크 방식에서는 카메라가 켜진 뒤 첫 마스크를 씌울 수 있을 때까지 얼굴을 흐리게 가려요. 그 뒤로는 흐리게 가리지 않아요. 마스크를 씌우지 못한 얼굴(방금 들어온 사람, 세 번째 사람, 많이 돌린 얼굴)은 마스크 없이 보여요. 씌운 마스크를 믿을 수 없게 되면 먼저 몇 초 동안 조금 전 영상을 그대로 보내기도 해요.",
+            "With the Mask style, when the camera starts Garim blurs faces until it can place the first mask. After that it draws no blur: a face it can't mask (someone who has just come into the picture, a third person, a face turned too far) shows without one. If a mask can no longer be trusted, Garim may first send an earlier picture for a few seconds.",
         ),
         (
             "help-mask-blur-2",

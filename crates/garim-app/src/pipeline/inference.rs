@@ -1515,19 +1515,18 @@ where
 /// The one place that decides what is planned while the landmarker is not
 /// available (its build failed for good, its back-off is running, or the
 /// stage was closed): no face can have a trusted mask, so every face the
-/// policy finds and counts is covered by a blur, with no mask and no stand
-/// (ADR-0004's amendments of 2026-12-05 and, the second, of 2026-12-20).
-/// The follower is not called; the clear site frees it.
+/// policy finds and counts is planned without one, with no stand, through
+/// the finisher that never marks the plan as made with the landmark
+/// model's answers (`Observed::plan_without_model`): the cover blurs every
+/// such face (ADR-0004's amendments of 2026-12-05, of 2026-12-20 and of
+/// 2026-12-21). The follower is not called; the clear site frees it.
 fn unavailable(
     policy: &mut CoverPolicy,
     input: &PolicyInput<'_>,
     config: &PolicyConfig,
     plan: &mut CoverPlan,
 ) {
-    let no_answers = MaskReadiness {
-        targets: [None, None],
-    };
-    policy.observe(input, config, plan).plan(Ok(no_answers));
+    policy.observe(input, config, plan).plan_without_model();
 }
 
 /// The landmark stage of one frame under the style. `Ok(gave)`: whether
@@ -1665,8 +1664,8 @@ type Answers = (
 /// answered `ready`, and the scene light's sample ([`answer_one`]). Result
 /// `i` of `follow`, `listed.0[i]` (its track) and `points[i]` belong to the
 /// `i`-th listed target, whose slot is `slot_of[i]`. `NotPresent` or `None`
-/// gets no call, no entry and no sample; the policy draws that face
-/// blurred.
+/// gets no call, no entry and no sample; that face has no mask in this
+/// frame.
 fn answers<M: MaskGate>(
     frame: &TrackedFrame<'_, M>,
     listed: &Listed<'_>,

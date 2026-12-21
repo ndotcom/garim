@@ -134,8 +134,8 @@ pub enum Followed {
     Landmarks(CropSource),
     /// No landmarks: the model did not find the face present in its crop,
     /// or no crop could be made. There is no mask for this face in this
-    /// frame, and the caller keeps it covered by other means (the
-    /// detection's cover, or `Holding`); never a reason to show it.
+    /// frame: the caller treats the face as having no mask, as the cover
+    /// policy says for such a face.
     NotPresent,
 }
 
