@@ -52,7 +52,10 @@ pub(crate) struct Read {
     /// Whether the cover left a face of this frame without its mask or
     /// blur, or the frame stood on a kept frame with such a face
     /// (`Status::published_unmasked`), under the same rule as
-    /// `mask_blurred` (`unmasked_for` in `main.rs`); `None` otherwise.
+    /// `mask_blurred` (`unmasked_for` in `main.rs`); `None` otherwise. It
+    /// counts only a face the cover had a region for: a face shown under
+    /// "show as is", or one for which no region was planned, is not
+    /// counted.
     pub(crate) unmasked: Option<bool>,
     /// Whether a matte was available for this frame
     /// (`Status::matte_available`), under the same rule as `mask_blurred`:
@@ -985,8 +988,9 @@ fn cause_column_lines(out: &mut String, options: &Options) {
          (the health-mask style after the hold's first mask; also a standing picture kept with such a face), no \
          when it did not, both from the status copy the reader took for that row when it was exactly that row's \
          (it had counted that frame and none after it); - otherwise, on a lost row and on a frame sent again: \
-         unknown, never guessed; in --lockstep the unknown count must be 0; otherwise the count is incomplete \
-         and the run is not used\n",
+         unknown, never guessed; it counts only a face the cover had a region for: a face shown under \
+         \"show as is\", or one for which no region was planned, is not counted; in --lockstep the unknown \
+         count must be 0; otherwise the count is incomplete and the run is not used\n",
     );
     out.push_str(
         "# mask_light column: the scene light's value the cover call drew that frame's masks with, as the \
@@ -2986,8 +2990,10 @@ pub(crate) mod tests {
                  blur (the health-mask style after the hold's first mask; also a standing picture kept with such \
                  a face), no when it did not, both from the status copy the reader took for that row when it was \
                  exactly that row's (it had counted that frame and none after it); - otherwise, on a lost row and \
-                 on a frame sent again: unknown, never guessed; in --lockstep the unknown count must be 0; \
-                 otherwise the count is incomplete and the run is not used",
+                 on a frame sent again: unknown, never guessed; it counts only a face the cover had a region \
+                 for: a face shown under \"show as is\", or one for which no region was planned, is not counted; \
+                 in --lockstep the unknown count must be 0; otherwise the count is incomplete and the run is not \
+                 used",
                 "# mask_light column: the scene light's value the cover call drew that frame's masks with, as \
                  the plan gave it to the cover (0 before the light's first contribution, for a plan with no mask \
                  pose and for a late plan), four decimals; - for a send no cover call made, ? where the call \

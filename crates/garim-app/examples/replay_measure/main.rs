@@ -512,13 +512,16 @@ exactly that row's, on a lost row and on a frame sent again;
 without its mask or blur (the health-mask style after the hold's first
 mask; also a standing picture kept with such a face), no when it did
 not, - on a lost row, when the frame was sent again, or when the row's
-status copy is not exact. In --lockstep the unknown count must be 0;
+status copy is not exact. It counts only a face the cover had a region
+for: a face shown under \"show as is\", or one for which no region was
+planned, is not counted. In --lockstep the unknown count must be 0;
 otherwise the count is incomplete and the run is not used. In
 --lockstep, seconds are the sum, over the unmasked rows, of the gap
-from the row's <tag> frame to the next frame in the times file (rows x
-frame period only for a clip of constant rate); row 0 is the start-up
-row and belongs to no frame. In a paced run a frame sent again prints
-- though the face may still show, so the count is a lower bound there;
+from the row's own clip frame (row n is the clip's frame n-1; row 0 is
+the start-up row and belongs to no frame) to the next frame in the
+times file; rows x frame period only for a clip of constant rate. In a
+paced run a frame sent again prints - though the face may still show,
+so the count is a lower bound there;
 <mask_light> is the scene light's value the cover drew the frame's masks
 with, four decimals (0 where the plan drew no mask by a pose), - for a
 send no cover call made, ? where the call cannot be told;
@@ -1604,6 +1607,18 @@ struct StatusWords {
     matte_available: Option<bool>,
 }
 
+/// Row `n`'s words from the status copy the reader took for it.
+fn words_for(n: u64, status: &Status) -> StatusWords {
+    StatusWords {
+        cause: cause_for(n, status),
+        mask_blurred: mask_blurred_for(n, status),
+        unmasked: unmasked_for(n, status),
+        // The matte fact is written as the blurred flag is, so the same
+        // rule says when the copy is the row's own.
+        matte_available: mask_blurred_for(n, status).map(|_| status.matte_available),
+    }
+}
+
 /// Row `n`'s unmasked flag (`Status::published_unmasked`), under
 /// `mask_blurred_for`'s rule: the driver writes it with the blurred flag,
 /// so the copy with `sent == n + 1` holds the row's own. `None` otherwise.
@@ -1643,20 +1658,10 @@ impl Reader {
                 Some(_) => copy_until_counted(n, copy, lockstep::GUARD),
             };
             readings.cause_waits += extra;
-            let cause = cause_for(n, &status);
-            // The matte fact is written as the blurred flag is, so the same
-            // rule says when the copy is the row's own.
-            let matte_available = mask_blurred_for(n, &status).map(|_| status.matte_available);
-            let words = StatusWords {
-                cause,
-                mask_blurred: mask_blurred_for(n, &status),
-                unmasked: unmasked_for(n, &status),
-                matte_available,
-            };
             let record = self.take(
                 n,
                 seen_at,
-                words,
+                words_for(n, &status),
                 &mut readings.copies,
                 &mut readings.export,
             );
@@ -3111,6 +3116,26 @@ mod tests {
         }
     }
 
+    /// The row's words are wired each to its own flag: with the two cover
+    /// flags opposite, either way round, each lands in its own field.
+    #[test]
+    fn each_status_word_comes_from_its_own_flag() {
+        let flags = |blurred, unmasked| {
+            let words = words_for(
+                4,
+                &Status {
+                    published_mask_blurred: blurred,
+                    published_unmasked: unmasked,
+                    matte_available: false,
+                    ..status(5)
+                },
+            );
+            (words.mask_blurred, words.unmasked, words.matte_available)
+        };
+        assert_eq!(flags(true, false), (Some(true), Some(false), Some(false)));
+        assert_eq!(flags(false, true), (Some(false), Some(true), Some(false)));
+    }
+
     #[test]
     fn the_usage_text_names_the_segmenter_kind() {
         let usage = USAGE.replace("\r\n", "\n").replace('\n', " ");
@@ -3166,12 +3191,13 @@ mod tests {
             "<cover_unmasked> is unmasked when the cover left a face of the frame without its mask or blur \
              (the health-mask style after the hold's first mask; also a standing picture kept with such a \
              face), no when it did not, - on a lost row, when the frame was sent again, or when the row's \
-             status copy is not exact. In --lockstep the unknown count must be 0; otherwise the count is \
-             incomplete and the run is not used. In --lockstep, seconds are the sum, over the unmasked rows, \
-             of the gap from the row's <tag> frame to the next frame in the times file (rows x frame period \
-             only for a clip of constant rate); row 0 is the start-up row and belongs to no frame. In a paced \
-             run a frame sent again prints - though the face may still show, so the count is a lower bound \
-             there;",
+             status copy is not exact. It counts only a face the cover had a region for: a face shown under \
+             \"show as is\", or one for which no region was planned, is not counted. In --lockstep the unknown \
+             count must be 0; otherwise the count is incomplete and the run is not used. In --lockstep, \
+             seconds are the sum, over the unmasked rows, of the gap from the row's own clip frame (row n is \
+             the clip's frame n-1; row 0 is the start-up row and belongs to no frame) to the next frame in the \
+             times file; rows x frame period only for a clip of constant rate. In a paced run a frame sent \
+             again prints - though the face may still show, so the count is a lower bound there;",
             "<mask_light> is the scene light's value the cover drew the frame's masks with, four decimals \
              (0 where the plan drew no mask by a pose), - for a send no cover call made, ? where the call \
              cannot be told;",
@@ -6037,7 +6063,7 @@ mod tests {
 # a neutral row the policy planned prints neutral-policy, and a plan that compose refused prints its own word: both have a fallback and no cause
 # cause column: a word is exact (the status copy the reader took for that row named that very sent frame); - on a neutral row with no fallback means the copy no longer held, or after 1000 copies more did not yet hold, that row's cause: unknown, never guessed; on every other row - is the only value; the totals' neutral causes come from the final status, not from the reader; the totals' capture-timeout rows named can be fewer than the capture-timeout count when rows went unnamed; with --frames each of them also gets a t line (t, a tab, seen_ms) after the f lines
 # cover_blurred column: blurred when the cover drew a mask region of that frame as its blur (no pose, no shape, or the mask refused), no when it did not, both from the status copy the reader took for that row when it was exactly that row's (it had counted that frame and none after it); - otherwise, on a lost row and on a frame sent again: unknown, never guessed
-# cover_unmasked column: unmasked when the cover left a face of that frame without its mask or blur (the health-mask style after the hold's first mask; also a standing picture kept with such a face), no when it did not, both from the status copy the reader took for that row when it was exactly that row's (it had counted that frame and none after it); - otherwise, on a lost row and on a frame sent again: unknown, never guessed; in --lockstep the unknown count must be 0; otherwise the count is incomplete and the run is not used
+# cover_unmasked column: unmasked when the cover left a face of that frame without its mask or blur (the health-mask style after the hold's first mask; also a standing picture kept with such a face), no when it did not, both from the status copy the reader took for that row when it was exactly that row's (it had counted that frame and none after it); - otherwise, on a lost row and on a frame sent again: unknown, never guessed; it counts only a face the cover had a region for: a face shown under "show as is", or one for which no region was planned, is not counted; in --lockstep the unknown count must be 0; otherwise the count is incomplete and the run is not used
 # mask_light column: the scene light's value the cover call drew that frame's masks with, as the plan gave it to the cover (0 before the light's first contribution, for a plan with no mask pose and for a late plan), four decimals; - for a send no cover call made, ? where the call cannot be told
 # columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause cover_blurred cover_unmasked mask_light trailing
 0	50.0	live	covered	-	0	50.0	0	4	0	0	none	-	-	-	0.0000	-
