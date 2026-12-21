@@ -1843,10 +1843,13 @@ impl Keeper {
     /// there is no copy: before the first turn, and on a source that has
     /// never answered a count. Never asks the loop's signals. A short lock.
     ///
-    /// The clock does not advance while the machine sleeps, so in the first
-    /// turn after a wake the pair can be a count from before the sleep with
-    /// a small age; a caller that must not act on that counts its own time
-    /// from the wake.
+    /// The clock is `Instant`. On macOS it does not advance while the Mac
+    /// sleeps, so in the first turn after a wake the pair can be a count
+    /// from before the sleep with a small age; a caller that must not act
+    /// on that counts its own time from the wake. On Windows it counts time
+    /// asleep, so such a count reads old after a wake, and the watch itself
+    /// answers `Unknown` until its first scan after the wake
+    /// (`garim_vcam::ReaderWatch::readers`).
     pub fn readers_taken(&self) -> (ReaderCount, Option<Instant>) {
         let state = self.shared.lock();
         match (state.readers_copy, state.readers_copy_at) {

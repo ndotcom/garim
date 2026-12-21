@@ -62,7 +62,7 @@ extension leaves the installed one alone.
 `CameraExtension/VERSION` holds exactly three lines:
 
 ```
-version = 1.0.0
+version = 1.0.1
 inputs = <64 lower-case hex digits>
 profile-expires = <YYYY-MM-DD>
 ```

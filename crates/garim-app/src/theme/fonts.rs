@@ -93,6 +93,9 @@ mod tests {
     use crate::window::chrome::WINDOW_IDS;
     use crate::window::controls::CONTROLS_IDS;
     use crate::window::help_view::HELP_IDS;
+
+    /// The installer's outcome line that takes the running version.
+    const OUTCOME_INSTALLED_ID: &str = "about-update-outcome-installed";
     use crate::window::info_view::{ABOUT_IDS, INSTALL_LINE_IDS};
     use crate::window::settings_view::{SETTINGS_IDS, SETTINGS_NAME_IDS};
     use crate::window::setup_view::SETUP_IDS;
@@ -228,9 +231,11 @@ mod tests {
             HELP_IDS,
         ];
         for ids in plain {
-            let plain_ids = ids
-                .iter()
-                .filter(|id| **id != UPDATE_NEWER_ID && !INSTALL_LINE_IDS.contains(id));
+            let plain_ids = ids.iter().filter(|id| {
+                **id != UPDATE_NEWER_ID
+                    && **id != OUTCOME_INSTALLED_ID
+                    && !INSTALL_LINE_IDS.contains(id)
+            });
             texts.extend(plain_ids.map(|id| (*id, strings.label(id))));
         }
         // 버전's newer-version sentence and its install lines take a
@@ -242,6 +247,11 @@ mod tests {
         for id in INSTALL_LINE_IDS {
             texts.push((id, strings.install_line(id, &version)));
         }
+        // The installer's outcome line names the running version.
+        texts.push((
+            OUTCOME_INSTALLED_ID,
+            strings.update_outcome(OUTCOME_INSTALLED_ID, "0.2.0"),
+        ));
         for id in SETTINGS_NAME_IDS {
             for name in ["Desk Cam", "내장 카메라"] {
                 texts.push((*id, strings.with_camera_name(id, name)));

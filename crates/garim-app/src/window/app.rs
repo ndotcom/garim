@@ -133,9 +133,11 @@ use crate::platform::{
 };
 use crate::settings::{self, AutoUpdate, FaceLost, UserSettings};
 use crate::source::AccessHandle;
+use crate::start::Token;
 use crate::theme::tokens::{size, space};
 use crate::theme::{self, tokens};
 use crate::updater::schedule::{self, CheckSchedule, Gaps};
+use crate::updater::setup::{self, Setup, SetupLine};
 use crate::updater::{
     Asked, DownloadError, Fetched, Found, GetBody, Host, Install, InstallRetry, InstallShown,
     Place, RunFacts, SelfVerdict, Stop, Trigger, UpdateFile, UpdateHandle, UpdateState,
@@ -451,6 +453,10 @@ pub struct Parts {
     /// every other start. An update start holds the starts of readers
     /// for at most [`READER_HOLD_BOUND`] (ADR-0029).
     pub update_start: Option<UpdateStart>,
+    /// What the Windows installer said became of the update, when it
+    /// started this Garim with `--update-outcome`: 버전 says it once.
+    /// `None` for every other start.
+    pub outcome: Option<Token>,
     /// This start's sweep of the update directory
     /// ([`platform::clear_update_leftovers`]'s handle, or
     /// [`SweepHandle::none`]): no download starts before it reads clean
@@ -990,6 +996,11 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             app.restart_seam = parts.restart;
             app.update_start = parts.update_start;
             app.silent_successor = parts.silent_successor;
+            app.outcome = parts.outcome;
+            // The two facts the Windows install asks of the build and the
+            // copy; tests set their own.
+            app.release = !cfg!(debug_assertions);
+            app.in_place = platform::installed_place(platform::SYSTEM) == Some(true);
             app.animate_window = Box::new(platform::window_animation);
             app.window_opaque = Box::new(platform::window_opaque);
             // Last but for the hide decision, which needs the screen and
@@ -1182,6 +1193,21 @@ fn spawn_download_thread(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
 
 /// What a download's thread reports: the finished file's path, or why not.
 type DownloadVerdict = Result<PathBuf, DownloadError>;
+
+/// Which machine this is for the update, from the system, the build's
+/// architecture and whether macOS offers the install here
+/// (`platform::update_offered`): Windows where its target has a table in
+/// the manifest is [`Host::WindowsOffered`].
+fn host_for(system: System, arch: platform::Arch, mac_offered: bool) -> Host {
+    match system {
+        System::Macos if mac_offered => Host::MacOffered,
+        System::Macos => Host::MacNotOffered,
+        System::Windows if platform::manifest_target(system, arch).is_some() => {
+            Host::WindowsOffered
+        }
+        System::Windows | System::Linux => Host::Other,
+    }
+}
 
 /// No time on either clock: the first pass's measure, and what a pass that
 /// measured nothing gives the idle count.
@@ -1977,6 +2003,35 @@ struct App {
     /// How many times [`App::install_shown`] changed: a state that comes
     /// back is a new line, announced again.
     install_changes: u64,
+    /// The Windows install's sentence in place of the state's own line
+    /// ([`setup::shown`]); `None` elsewhere. A change of it alone counts
+    /// in [`App::install_changes`].
+    setup_line: Option<SetupLine>,
+    /// What the Windows installer said became of the update
+    /// ([`Parts::outcome`]); said on 버전 until [`App::end_outcome`].
+    outcome: Option<Token>,
+    /// [`App::outcome`] was drawn at least once.
+    outcome_seen: bool,
+    /// The pressed install on Windows ([`setup`]): its phase and how the
+    /// last start ended.
+    windows_install: Setup,
+    /// While a Setup was started and has not ended: its event, the
+    /// thread's channels and its stop ([`install::SetupRun`]).
+    setup_run: Option<install::SetupRun>,
+    /// A press of 지금 설치 for the Windows machine, taken by the next
+    /// [`App::pass_setup`].
+    setup_pressed: bool,
+    /// A release build (`!cfg!(debug_assertions)`), set by [`run`]; a
+    /// development build is never installed over.
+    release: bool,
+    /// This copy runs from where the installer puts it
+    /// (`platform::installed_place`), set by [`run`].
+    in_place: bool,
+    /// What the Windows install runs through; tests replace each part.
+    setup_seam: install::SetupSeam,
+    /// A Windows download that waits for a sweep of the update directory
+    /// before it starts ([`App::pass_download_sweep`]).
+    download_sweep: install::DownloadSweep,
     /// How many presses of 지금 설치 the window has handled.
     install_presses: u64,
     /// The install key of the visit's first drawn pass of 버전, kept
@@ -2204,11 +2259,7 @@ impl App {
             whole_frame_picture,
         ));
         let ready = whole_frame_picture.then(|| saved.user.background_picture.id());
-        let host = match system {
-            System::Macos if platform::update_offered(system) => Host::MacOffered,
-            System::Macos => Host::MacNotOffered,
-            System::Windows | System::Linux => Host::Other,
-        };
+        let host = host_for(system, platform::ARCH, platform::update_offered(system));
         App {
             keeper,
             preview,
@@ -2286,6 +2337,16 @@ impl App {
             update_presses: 0,
             install_shown: InstallShown::Nothing,
             install_changes: 0,
+            setup_line: None,
+            outcome: None,
+            outcome_seen: false,
+            windows_install: Setup::default(),
+            setup_run: None,
+            setup_pressed: false,
+            release: false,
+            in_place: false,
+            setup_seam: install::SetupSeam::product(),
+            download_sweep: install::DownloadSweep::None,
             install_presses: 0,
             install_at_entry: None,
             seen: (UpdateState::Unavailable, 0, None),
@@ -2421,14 +2482,27 @@ impl App {
     /// install's own states laid over it ([`App::install_over_table`]), and
     /// a found version with no file for this Mac logged once, by kind.
     fn show_install(&mut self) {
+        let line = if self.host == Host::WindowsOffered {
+            self.windows_shown().line
+        } else {
+            None
+        };
+        if line != self.setup_line {
+            self.setup_line = line;
+            self.install_changes = self.install_changes.wrapping_add(1);
+        }
         self.set_install_shown(self.install_state());
         self.log_missing_file();
     }
 
     /// The install row from this pass's reads: the one table the screen,
     /// the automatic download and the idle count all ask, so what is shown
-    /// and what Garim does by itself agree.
+    /// and what Garim does by itself agree. On Windows the Setup machine's
+    /// own table ([`setup::shown`]).
     fn install_state(&self) -> InstallShown {
+        if self.host == Host::WindowsOffered {
+            return self.windows_shown().install;
+        }
         self.install_over_table(state_shown(
             self.seen.2.as_ref(),
             self.host,
@@ -2436,6 +2510,40 @@ impl App {
             self.place_read(),
             &self.run_of(),
         ))
+    }
+
+    /// What 버전 shows of the Windows install, from this pass's reads.
+    fn windows_shown(&self) -> setup::Shown {
+        let run = self.run_of();
+        setup::shown(&setup::Facts {
+            found: self.seen.2.as_ref(),
+            in_place: self.in_place,
+            release: self.release,
+            run: &run,
+            phase: self.windows_install.phase(),
+            last: self.windows_install.last(),
+            readers_now: self.setup_readers_now(),
+        })
+    }
+
+    /// The count a press reads (`Rows::readers_now`): `Known` only when
+    /// [`App::readers_known`] answers at this pass's clock, so a count
+    /// copied longer ago than the watch's bound does not hold a press.
+    /// Before the first pass, and where no bound is published (Linux),
+    /// `Unknown`.
+    fn setup_readers_now(&self) -> garim_vcam::ReaderCount {
+        self.now_of_pass
+            .and_then(|now| self.readers_known(now))
+            .map_or(
+                garim_vcam::ReaderCount::Unknown,
+                garim_vcam::ReaderCount::Known,
+            )
+    }
+
+    /// The count Setup's signal reads (`Rows::readers_last`): the keeper's
+    /// last copy, whatever its age.
+    fn setup_readers_last(&self) -> garim_vcam::ReaderCount {
+        (self.install_seam.readers)(&self.keeper).0
     }
 
     /// The owed automatic download, started in the first pass in which the
@@ -2453,7 +2561,7 @@ impl App {
             self.download_owed = false;
             return;
         }
-        if !self.download_owed || !self.install_follows {
+        if !self.download_owed || !self.install_follows || self.windows_install.busy() {
             return;
         }
         let spent = self.installing.machine.as_ref().is_some_and(Install::spent);
@@ -2565,6 +2673,11 @@ impl App {
         if self.launching() || matches!(self.download, Download::Running { .. }) {
             return false;
         }
+        // A started Setup holds the update directory's file: nothing new
+        // is fetched beside it.
+        if self.windows_install.busy() {
+            return false;
+        }
         let Some(file) = self.seen.2.as_ref().and_then(update_file) else {
             return false;
         };
@@ -2622,10 +2735,12 @@ impl App {
     /// stand on a stale answer.
     fn reread_on_version(&mut self, now: Instant) {
         // An install current asks the driver nothing: the press asked its
-        // own read, and from the seal on the driver is left alone.
+        // own read, and from the seal on the driver is left alone. Windows'
+        // install reads no extension: its rows are `setup::shown`'s.
         let watching = !self.hidden
             && self.screen == Screen::Version
             && self.install_follows
+            && self.host != Host::WindowsOffered
             && !self.installing.current()
             && extension_decides(
                 self.seen.2.as_ref(),
@@ -2766,6 +2881,7 @@ impl App {
         if self.screen == Screen::Version && next != Screen::Version {
             self.update_at_entry = None;
             self.install_at_entry = None;
+            self.end_outcome(false);
         }
         if next != Screen::Settings {
             self.confirm = None;
@@ -3368,6 +3484,12 @@ impl App {
         // After the install's part, so a pending hand-on is seen; before the
         // screen is built, so it never shows an offer this pass fetches.
         if self.install_follows {
+            // Windows only: Setup's press, signal and end, then a download
+            // that waits for its sweep; each starts nothing elsewhere.
+            if self.host == Host::WindowsOffered {
+                self.pass_setup(ctx);
+                self.pass_download_sweep();
+            }
             self.pass_auto_download();
             self.pass_install();
         }
@@ -4592,10 +4714,14 @@ impl App {
             // The place a press of 지금 확인 asks; it carries the setting
             // as it stands, which a press does not need to pass the gate.
             AboutAction::CheckForUpdates => {
+                self.end_outcome(true);
                 self.update_presses = self.update_presses.wrapping_add(1);
                 (self.updates.ask_update)(Trigger::Press, self.auto_on());
             }
-            AboutAction::InstallNow => self.ask_install(),
+            AboutAction::InstallNow => {
+                self.end_outcome(true);
+                self.ask_install();
+            }
             AboutAction::OpenLicenceText { by_pointer } => {
                 self.set_screen(ctx, Screen::LicenceText);
                 // After `set_screen`, which clears both.
@@ -4679,7 +4805,25 @@ impl App {
             install_changes: self.install_changes,
             install_live,
             leaving_note: self.installing.leaving_stops(),
+            setup_line: self.setup_line,
+            outcome: self.take_outcome_seen(),
         })
+    }
+
+    /// The installer's outcome for this drawing of 버전, marked as seen: from
+    /// its first drawing it lasts until [`App::end_outcome`].
+    fn take_outcome_seen(&mut self) -> Option<Token> {
+        self.outcome_seen |= self.outcome.is_some();
+        self.outcome
+    }
+
+    /// The installer's outcome is said no more in this run: at a press of
+    /// either button (`pressed`), and once it was drawn, when 버전 is left
+    /// or the window hidden. Nothing of it is stored.
+    fn end_outcome(&mut self, pressed: bool) {
+        if pressed || self.outcome_seen {
+            self.outcome = None;
+        }
     }
 
     /// The install key of this pass of 버전, computed on every pass whatever
@@ -4720,6 +4864,10 @@ impl App {
         if !self.install_follows {
             return;
         }
+        if self.host == Host::WindowsOffered {
+            self.ask_windows_install();
+            return;
+        }
         match self.install_shown {
             InstallShown::Offered(_) | InstallShown::FetchFailed(InstallRetry::Again, _) => {
                 // Set here, in the press's path, and only by the call that
@@ -4742,6 +4890,25 @@ impl App {
                     self.begin_pending(false, now);
                 }
             }
+            _ => {}
+        }
+    }
+
+    /// A press of 지금 설치 on Windows: under an offer, or after a fetch that
+    /// failed in passing, the download, after a sweep of the update
+    /// directory ([`App::pass_download_sweep`]); on a ready file, or after
+    /// a start that installed nothing, a press for the Setup machine, which
+    /// the next logic pass takes ([`App::pass_setup`]).
+    fn ask_windows_install(&mut self) {
+        match self.install_shown {
+            InstallShown::Offered(_) | InstallShown::FetchFailed(InstallRetry::Again, _) => {
+                if !self.windows_install.busy() {
+                    self.download_sweep = install::DownloadSweep::AwaitStart { pressed: true };
+                }
+            }
+            InstallShown::Ready(_)
+            | InstallShown::ReadyHeld(_)
+            | InstallShown::Failed(InstallRetry::Again, _) => self.setup_pressed = true,
             _ => {}
         }
     }
@@ -4887,6 +5054,7 @@ impl App {
         self.open_after_request = None;
         self.update_at_entry = None;
         self.install_at_entry = None;
+        self.end_outcome(false);
         self.set_window_visible(ctx, false);
         self.preview.idle(&self.keeper, Some(false));
         self.saved.flush();
@@ -5683,7 +5851,13 @@ impl eframe::App for App {
     /// before the process exits. Cmd-Q and the Dock's Quit begin the stop
     /// here, with the window still on screen for the wait.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // First: a running download touches the update directory no more.
+        // First: a Setup not yet started is never started now, and only
+        // then is its event let go.
+        if let Some(run) = self.setup_run.take() {
+            run.stop.stop();
+            drop(run);
+        }
+        // Then: a running download touches the update directory no more.
         self.stop_download();
         // Before the flushes and the keeper's wait: a swap under way is
         // finished, stepped with the quit.

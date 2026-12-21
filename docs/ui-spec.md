@@ -62,14 +62,19 @@ behaviour are in section 10 and need ADRs.
    (Entered by the coordinator on 2026-12-08 under the maintainer's
    delegation; wording to be reviewed by them.)
    One row (question and answer) is about the Mask style, after the
-   row on a blurred picture; all four of its lines are drafts. Title: "얼굴 하나만
-   흐려지거나 영상이 잠깐 멈춰요" / "One face is blurred, or the picture
-   stops for a moment". First paragraph: "마스크 방식에서는 마스크를
-   제대로 씌울 수 있을 때까지 그 얼굴을 흐리게 가려요. 씌운 마스크를
-   믿을 수 없게 되면 몇 초 동안 조금 전 영상을 그대로 보내기도 해요." /
-   "With the Mask style, Garim blurs a face until it can place the mask.
-   If a mask can no longer be trusted, it may send an earlier picture
-   for a few seconds." Second paragraph: "마스크를 아예 쓸 수 없으면 얼굴은 계속
+   row on a blurred picture; all four of its lines are drafts. Title: "얼굴이
+   흐려지거나 마스크 없이 보이거나, 영상이 잠깐 멈춰요" / "A face is
+   blurred or shows without a mask, or the picture stops for a moment".
+   First paragraph: "마스크 방식에서는 카메라가 켜진 뒤 첫 마스크를 씌울
+   수 있을 때까지 얼굴을 흐리게 가려요. 그 뒤로는 흐리게 가리지 않아요.
+   마스크를 씌우지 못한 얼굴(방금 들어온 사람, 세 번째 사람, 많이 돌린
+   얼굴)은 마스크 없이 보여요. 씌운 마스크를 믿을 수 없게 되면 먼저 몇
+   초 동안 조금 전 영상을 그대로 보내기도 해요." / "With the Mask style,
+   when the camera starts Garim blurs faces until it can place the first
+   mask. After that it draws no blur: a face it can't mask (someone who
+   has just come into the picture, a third person, a face turned too far)
+   shows without one. If a mask can no longer be trusted, Garim may first
+   send an earlier picture for a few seconds." Second paragraph: "마스크를 아예 쓸 수 없으면 얼굴은 계속
    흐리게 가려져요. 다른 방식을 골랐다가 '마스크'를 다시 고르면 다시
    시도해요. 가림 창을 닫아 둔 동안에는 영상 위의 안내가 보이지 않아요."
    / "If masks can't be used at all, faces stay blurred. Choose another
@@ -161,7 +166,9 @@ said there too; no notification is added. With no reader the tray rests
 as rows 4 and 4a say. Wording to be reviewed by the maintainer.)
 
 Under "show as is", once such a frame was sent, a hidden Garim keeps row 1
-until it quits or a new loop sends. Where the reader count is unknown
+until a later frame replaces it or Garim quits: on macOS and Linux that is
+a new loop's frame; on Windows the running loop's own next frame, which is
+blurred while the window is not shown (ADR-0012). Where the reader count is unknown
 (Windows and Linux today), a shown window with a covered picture gives the
 solid mask though no reader is known: the over-claim is "an app reads",
 never "covered". A transient that lasts (a permission prompt, a repeating
@@ -467,7 +474,7 @@ The window in each state (the controls stay usable in all of them):
 | State | Badge on the preview | Preview area |
 | --- | --- | --- |
 | Face covered | green, "얼굴 가리는 중 · Zoom" | live processed picture |
-| Face covered, the mask style holding (ADR-0004's amendment on the health mask; the hold is on under the Mask style and no other) | green, "얼굴 가리는 중 · Zoom" | the picture that is sent, with a neutral strip that cannot be closed. While the last picture stands still: "지금은 마스크를 씌울 수 없어서 마지막 영상을 보내고 있어요" / "The mask can't be placed right now, so the last picture is being sent as a still". While a face is blurred instead of masked: "아직 마스크를 씌우지 못해서 얼굴을 흐리게 가렸어요" / "The face isn't masked yet, so it is blurred" (it gives no cause). While a face is blurred and masks cannot be used at all (the landmark model could not be loaded, or its stage was closed after repeated failures): "마스크 방식을 쓸 수 없어서 얼굴을 흐리게 가렸어요" / "The Mask style can't be used, so faces are blurred" (no cause and no word that promises an end; it replaces the sentence before it in that state, also for a face that is still held, and never shows over a picture that stands). All three strings are drafts for the maintainer's wording pass, and all three are texts of the one strip on the one clock. The strip is shown once its condition has itself lasted one second, breaks shorter than one second counted as part of it, and is hidden one second after the condition was last true; a break of one second or more ends it, and the next one must last its own second. A still of a third of a second is ordinary and raises no strip. A strip appears only after its condition has lasted one second, so a short still or a retry's pause shows none. The "can't be used" sentence appears only when the landmark stage is closed: the landmarker cannot be built, a run error that closes the stage at once, or the third counted failure of its run; a run error before that sends the neutral frame, which carries no strip. A user whose window is hidden is not told that masks cannot be used (the face is blurred; the reason is only in the window): a known limit of 0.1.0, accepted by the maintainer on 2026-12-09 |
+| Face covered, the mask style holding (ADR-0004's amendment on the health mask; the hold is on under the Mask style and no other) | green, "얼굴 가리는 중 · Zoom" | the picture that is sent, with a neutral strip that cannot be closed. While the last picture stands still: "지금은 마스크를 씌울 수 없어서 마지막 영상을 보내고 있어요" / "The mask can't be placed right now, so the last picture is being sent as a still". While a face is blurred instead of masked (before the hold's first mask only): "아직 마스크를 씌우지 못해서 얼굴을 흐리게 가렸어요" / "The face isn't masked yet, so it is blurred" (it gives no cause). While a face is shown without its mask (after the hold's first mask; ADR-0004's amendment of 2026-12-21), also over a picture that stands, where it replaces the still's sentence: "지금 마스크를 씌우지 못한 얼굴이 그대로 보이고 있어요" / "A face isn't masked right now, so it is showing". The row and the tray do not change for it (the maintainer, 2026-12-21: "ㄷ"). While a face is blurred and masks cannot be used at all (the landmark model could not be loaded, or its stage was closed after repeated failures): "마스크 방식을 쓸 수 없어서 얼굴을 흐리게 가렸어요" / "The Mask style can't be used, so faces are blurred" (no cause and no word that promises an end; it replaces the sentence before it in that state, also for a face that is still held, and never shows over a picture that stands). All four strings are drafts for the maintainer's wording pass, and all four are texts of the one strip on the one clock. The strip is shown once its condition has itself lasted one second, breaks shorter than one second counted as part of it, and is hidden one second after the condition was last true; a break of one second or more ends it, and the next one must last its own second. A still of a third of a second is ordinary and raises no strip. A strip appears only after its condition has lasted one second, so a short still or a retry's pause shows none. The "can't be used" sentence appears only when the landmark stage is closed: the landmarker cannot be built, a run error that closes the stage at once, or the third counted failure of its run; a run error before that sends the neutral frame, which carries no strip. A user whose window is hidden is not told that masks cannot be used (the face is blurred; the reason is only in the window): a known limit of 0.1.0, accepted by the maintainer on 2026-12-09 |
 | Setup needed (camera permission) | yellow, "설정 필요" | panel, worded per system. macOS: "카메라 권한이 꺼져 있어요" · "시스템 설정에서 가림의 카메라 사용을 켜 주세요. 켠 뒤에는 가림을 종료했다가 다시 열어 주세요" · 카메라 설정 열기 (the second sentence is a draft for the maintainer's wording pass; its English: "Turn on camera access for Garim in System Settings. Then quit Garim and open it again"; macOS itself asks to quit and reopen the application after the switch is turned on, seen by the maintainer on 2026-12-03, and a reopen always works; the button is drawn on macOS and opens the Camera pane of System Settings; on Windows it is drawn with K2b2a-2). Windows: "카메라 권한이 꺼져 있어요" · "설정에서 데스크톱 앱의 카메라 사용을 켜 주세요" · 카메라 설정 열기 (Windows has no switch for one desktop application). Linux: "카메라를 열 권한이 없어요" · "이 계정이 카메라를 쓸 수 있는지 확인해 주세요" (there is no permission switch for an application that is not sandboxed) |
 | The system is asking for camera access (its prompt is up and not yet answered; macOS) | dark grey, "준비 중" | no picture; one sentence, which cannot be closed: "카메라 사용을 허용하면 바로 시작해요." (accepted by the maintainer on 2026-12-02; its English, "Garim starts as soon as you allow camera access", is a draft). No action. The "카메라 권한이 꺼져 있어요" panel of the row above is shown only after a refusal (macOS: the system says refused or restricted; Windows and Linux: opening the camera was refused) |
 | A start found no camera listed, no loop live | "카메라 없음" / "No camera" | no picture; "연결된 카메라가 없어요. 카메라를 연결한 뒤 다시 시도를 눌러 주세요." / "No camera is connected. Connect one, then press Try again." Both strings are drafts: an interim, self-approved by the coordinator under the maintainer's delegation on 2026-12-02, in place of the sentence accepted earlier ("…카메라를 연결하면 바로 시작해요", no button), which promises a start that no arrival notice backs on Windows, that is unproven for an iPhone on macOS and only partly true on Linux; where an arrival is reported the start still happens by itself, and the accepted sentence can return on macOS once the hands-on rows show an iPhone's arrival. Not measured: whether Windows' listing is empty when its camera switch is off (the row would then say none is connected). A machine without a capture subsystem keeps the general stopped row. Action: 다시 시도. The tray: the dot glyph with the badge while a loop is wanted; resting otherwise |
@@ -1117,7 +1124,8 @@ this is what the product does until the later slices:
   any change of settings and so drops every kept frame: under "the last
   covered frame held still" the output falls to the solid cover until a
   face is found again, and under the health-mask style a face whose
-  picture stood is blurred instead.
+  picture stood is blurred instead, or, after the hold's first mask,
+  shown as the frame is.
 
 Stated limits: with the model unusable the 배경 row offers no link (Settings
 no longer has a way to the picker since 2026-12-14, so the picture cannot
@@ -1190,7 +1198,8 @@ operating-system notification needs a permission and can be switched off.
   coordinator on 2026-12-08 under the maintainer's delegation; wording
   to be reviewed by them); a strip that says a bare face is shown or sent
   cannot, and neither can the mask style's strip of section 4 (the
-  last picture stands, or a face is blurred instead of masked). A per-app "do not notify" list is added to Settings only if
+  last picture stands, a face is blurred instead of masked, or a face is
+  shown without its mask). A per-app "do not notify" list is added to Settings only if
   users ask.
 - The monitor observes device state only; it never opens another device.
 - The monitor runs only while Garim runs (ADR-0012). By default Garim
@@ -1348,9 +1357,10 @@ are drafts (English: "Camera", "Default camera", "Default camera
 video app disconnects").
 A brief face loss keeps a face that counts covered under every style (a
 face that does not count, 7.0, is not held): under 마스크
-the briefly lost face's region is blurred, a little larger, or the
-picture stands on an earlier frame drawn with every face that counted
-masked or blurred (a face that did not count may be bare in that frame;
+the briefly lost face's region is blurred, a little larger, until the
+hold's first mask and left as it is after it, or the picture stands on
+an earlier frame drawn with every face that counted masked, blurred or,
+after the first mask, left without its mask (a face that did not count may be bare in that frame;
 at most 11 seconds when that face is the only masked one,
 1 second when others are masked); under the other styles the cover is
 held at the predicted place and enlarged. The grace period is not a
@@ -1413,12 +1423,14 @@ capture silence does not change this for a record made before it
 amendment of 2026-12-20): no status row marks it; beside a covered face it is bare
 for as long as it does not count, and the window and the tray go on
 saying that faces are covered; alone, the row is the face-not-found
-one. Otherwise a found face is always covered; under
+one. Otherwise a found face is always covered, except under 마스크
+after the hold's first mask; under
 마스크 by its mask (nose and mouth, and the chin down to the mask's
 lower edge, which may leave the chin's lower end uncovered; the eyes
-stay visible by design), or by a blur over its region, or the picture
-stands on a frame in which it was masked or blurred (a face that did
-not count may be bare in that frame). Choosing it by an arrow
+stay visible by design), or, until that first mask, by a blur over its
+region, or the picture stands on a frame in which it was masked or
+blurred (a face that did not count may be bare in that frame); after
+the first mask a face whose mask is not drawn shows as it is. Choosing it by an arrow
 key, a click or an assistive action opens a confirmation; the choice
 is stored and sent only by the dialog's own button. Only this
 direction asks: leaving 그대로 보여주기 for another option applies at

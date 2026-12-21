@@ -23,7 +23,11 @@ generated `src/garim_transport.h` (from `cbindgen.toml` in
 `crates/garim-vcam`, compared with the Rust constant `CAMERA_CLSID` by a
 garim-vcam test); `src/identity.h` writes the same GUID as `kCameraClsid`
 for COM, and `tests/transport_layout_test.cpp` checks that the two agree.
-`scripts/register.ps1` reads the text from the header.
+`scripts/register.ps1` reads the text from the header. The installer's
+script, `installer/garim.iss`, holds a copy of the text as a literal,
+which `the_class_id_is_a_literal_equal_to_the_header_s` in
+`scripts/tests/installer_scripts.tests.ps1` holds equal to the header's
+(case, braces and digits).
 
 ## Layout
 

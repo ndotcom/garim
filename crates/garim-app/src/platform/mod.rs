@@ -69,8 +69,11 @@ mod tray_menu;
 )]
 mod update_bundle;
 #[cfg_attr(
-    all(not(target_os = "macos"), not(test)),
-    expect(dead_code, reason = "only macOS sweeps its update directory")
+    all(not(target_os = "macos"), not(windows), not(test)),
+    expect(
+        dead_code,
+        reason = "only macOS and Windows sweep their update directory"
+    )
 )]
 mod update_dir;
 #[cfg_attr(
@@ -86,7 +89,7 @@ mod update_unpack;
 #[cfg(windows)]
 #[expect(
     unsafe_code,
-    reason = "the taskbar theme's registry read, the address opener's and the failed window's message box's system calls, the session's lock query, joining the parent's console, and the show-window event (rust.md, the fourth, fifth, sixth, eighth, tenth and eleventh exceptions)"
+    reason = "the taskbar theme's registry read, the address opener's and the failed window's message box's system calls, the session's lock query, joining the parent's console, the show-window event and the update event (rust.md, the fourth, fifth, sixth, eighth, tenth and eleventh exceptions), and the read of Program Files (rust.md, the exception the coordinator enters for it)"
 )]
 mod windows;
 
@@ -122,6 +125,37 @@ pub const SYSTEM: System = if cfg!(target_os = "macos") {
 } else {
     System::Linux
 };
+
+/// The processor architecture a build is for, for what differs by it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Arch {
+    /// ARM64 (Apple silicon, Windows on ARM).
+    Aarch64,
+    /// x86-64, and any other architecture.
+    X86_64,
+}
+
+/// This build's architecture, passed on like [`SYSTEM`].
+pub const ARCH: Arch = if cfg!(target_arch = "aarch64") {
+    Arch::Aarch64
+} else {
+    Arch::X86_64
+};
+
+/// Which table of the update manifest a build of `system` for `arch` reads:
+/// macOS on either architecture the macOS table (an Intel Mac still finds
+/// the file and is told it cannot install it: whether an install is
+/// offered stays `update_offered`'s answer); Windows the table of its
+/// architecture; Linux none.
+pub const fn manifest_target(system: System, arch: Arch) -> Option<crate::updater::Target> {
+    use crate::updater::Target;
+    match (system, arch) {
+        (System::Macos, _) => Some(Target::MacosArm64),
+        (System::Windows, Arch::X86_64) => Some(Target::WindowsX64),
+        (System::Windows, Arch::Aarch64) => Some(Target::WindowsArm64),
+        (System::Linux, _) => None,
+    }
+}
 
 /// Whether, on `system`, an application that reads Garim Camera may start
 /// the frame loop while Garim's window is not shown (ADR-0012, amendment
@@ -168,9 +202,11 @@ pub const fn stall_bound(system: System) -> Option<Duration> {
 
 /// Which settings that send a bare face apply, on `system`, only while
 /// Garim's window counts as shown (`Timing::needs_shown`): on Windows a
-/// loop that runs while the window does not count as shown (minimised,
-/// hidden, behind the lock, another screen than the main one) is given the
-/// strong blur in place of "show as is" and covering on in place of
+/// loop that runs while the window does not count as shown (the window is
+/// minimised or hidden, the session is locked, it draws no preview (a
+/// screen other than the main one or the picker, a set-up step, or while
+/// Garim is being launched), or no drawn pass came within the keeper's
+/// lease) is given the strong blur in place of "show as is" and covering on in place of
 /// covering off, and the user's settings again once the window counts as
 /// shown. macOS and Linux: neither; every loop holds the user's settings.
 /// The window gives the answer to the keeper as a value.
@@ -794,8 +830,8 @@ pub(crate) enum SweepState {
     Running,
     /// Nothing of Garim's was left in the directory.
     #[cfg_attr(
-        all(not(target_os = "macos"), not(test)),
-        expect(dead_code, reason = "only macOS sweeps")
+        all(not(target_os = "macos"), not(windows), not(test)),
+        expect(dead_code, reason = "only macOS and Windows sweep")
     )]
     Clean,
     /// Something of Garim's stayed, the directory was refused, the sweep
@@ -812,13 +848,15 @@ pub(crate) enum SweepState {
 /// thread (the executable's canonical path and the cache directory's name;
 /// nothing is listed there), the sweep runs on the thread. A thread that
 /// cannot be started, or a sweep that panics, is one warning line; the
-/// start goes on. Where no Garim installs itself: nothing. Tests must not
-/// call it on macOS: it would look at the real cache directory.
+/// start goes on. On Windows the same, for a copy under Program Files and
+/// a Setup's names (`clear_leftovers_off_macos`). Where no Garim installs
+/// itself: nothing. Tests must not call it: it would look at, and on
+/// Windows delete in, the real update directory.
 ///
 /// The handle it returns says how the sweep stands, read without waiting
 /// (no download starts before it reads clean). A copy that sweeps nothing
-/// (not installed, no cache directory, every system but macOS) gets
-/// [`SweepHandle::none`]: no offer exists there anyway.
+/// (not installed, no cache directory, Linux) gets [`SweepHandle::none`]:
+/// no offer exists there anyway.
 pub fn clear_update_leftovers() -> SweepHandle {
     #[cfg(target_os = "macos")]
     {
@@ -840,8 +878,61 @@ pub fn clear_update_leftovers() -> SweepHandle {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        SweepHandle::none()
+        clear_leftovers_off_macos()
     }
+}
+
+/// [`clear_update_leftovers`] on Windows: only when this copy runs from
+/// under Program Files ([`installed_place`]), in
+/// `%LOCALAPPDATA%\me.netwalk.garim\update`, by the same sweep and on the
+/// same named thread as macOS's: the files of a Setup's name (and with
+/// `.part`), and, since the sweep is shared, the directories named `new`,
+/// `old` or `refused` (any case) with their trees, which are macOS's
+/// names; nothing on Windows creates them. The sweep deletes; it renames
+/// and moves nothing, follows no link and leaves the directory. Tests must
+/// not call it: it would delete in the real update directory; they sweep
+/// scratch directories through `update_dir::sweep`.
+#[cfg(windows)]
+fn clear_leftovers_off_macos() -> SweepHandle {
+    if installed_place(System::Windows) != Some(true) {
+        return SweepHandle::none();
+    }
+    let (Some(dir), Some(target)) = (
+        update_dir::update_dir(),
+        manifest_target(System::Windows, ARCH),
+    ) else {
+        return SweepHandle::none();
+    };
+    let rule = crate::updater::update_file_rule(target);
+    start_sweep(
+        move || sweep_by_rule_and_log(&dir, rule),
+        |job| {
+            std::thread::Builder::new()
+                .name("garim-update-sweep".to_owned())
+                .spawn(job)
+                .map(drop)
+        },
+    )
+}
+
+/// Linux sweeps nothing.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn clear_leftovers_off_macos() -> SweepHandle {
+    SweepHandle::none()
+}
+
+/// The sweep the Windows window runs before each download, after the
+/// start's own has ended: the same sweep as the start's on Windows (a copy
+/// under Program Files, a Setup's names, its own named thread), so that a
+/// Setup left by an earlier start or a killed run is gone before a new one
+/// is fetched. Returns at once with the sweep's handle. Every other system:
+/// [`SweepHandle::none`] (no window there downloads through it). Tests must
+/// not call it on Windows: it would delete in the real update directory.
+pub fn sweep_before_download() -> SweepHandle {
+    #[cfg(windows)]
+    return clear_leftovers_off_macos();
+    #[cfg(not(windows))]
+    SweepHandle::none()
 }
 
 /// What a sweep's job hands to: the thread builder in the product, a
@@ -873,8 +964,8 @@ impl SweepHandle {
 
     /// The state a sweep ends in; then the wake, with no lock held.
     #[cfg_attr(
-        all(not(target_os = "macos"), not(test)),
-        expect(dead_code, reason = "only macOS sweeps")
+        all(not(target_os = "macos"), not(windows), not(test)),
+        expect(dead_code, reason = "only macOS and Windows sweep")
     )]
     pub(crate) fn end(&self, ended: SweepState) {
         let wake = {
@@ -908,8 +999,8 @@ impl SweepHandle {
 /// the job ends it. A job that panics, and a spawn that fails, end it not
 /// clean, each with one warning line.
 #[cfg_attr(
-    all(not(target_os = "macos"), not(test)),
-    expect(dead_code, reason = "only macOS sweeps")
+    all(not(target_os = "macos"), not(windows), not(test)),
+    expect(dead_code, reason = "only macOS and Windows sweep")
 )]
 fn start_sweep(
     sweep: impl FnOnce() -> update_dir::Swept + Send + 'static,
@@ -939,8 +1030,8 @@ fn start_sweep(
 
 /// Ends `handle` in `ended`, with one line by kind when it is not clean.
 #[cfg_attr(
-    all(not(target_os = "macos"), not(test)),
-    expect(dead_code, reason = "only macOS sweeps")
+    all(not(target_os = "macos"), not(windows), not(test)),
+    expect(dead_code, reason = "only macOS and Windows sweep")
 )]
 fn end_sweep(handle: &SweepHandle, ended: SweepState) {
     if ended == SweepState::NotClean {
@@ -952,8 +1043,8 @@ fn end_sweep(handle: &SweepHandle, ended: SweepState) {
 /// How a sweep that ran ends: clean when nothing of Garim's stayed (entries
 /// that are not Garim's do not bar: they are not its files).
 #[cfg_attr(
-    all(not(target_os = "macos"), not(test)),
-    expect(dead_code, reason = "only macOS sweeps")
+    all(not(target_os = "macos"), not(windows), not(test)),
+    expect(dead_code, reason = "only macOS and Windows sweep")
 )]
 fn sweep_ended(swept: &update_dir::Swept) -> SweepState {
     match swept {
@@ -996,7 +1087,23 @@ fn dir_to_sweep(
     expect(dead_code, reason = "only macOS sweeps its update directory")
 )]
 fn sweep_and_log(dir: &Path) -> update_dir::Swept {
-    let swept = update_dir::sweep(dir, crate::updater::is_update_file_name);
+    sweep_by_rule_and_log(
+        dir,
+        crate::updater::update_file_rule(crate::updater::Target::MacosArm64),
+    )
+}
+
+/// [`sweep_and_log`] with the file-name rule of the build's target: a
+/// zip's on macOS, a Setup's on Windows.
+#[cfg_attr(
+    all(not(target_os = "macos"), not(windows), not(test)),
+    expect(
+        dead_code,
+        reason = "only macOS and Windows sweep their update directory"
+    )
+)]
+fn sweep_by_rule_and_log(dir: &Path, is_left_over: fn(&str) -> bool) -> update_dir::Swept {
+    let swept = update_dir::sweep(dir, is_left_over);
     match swept {
         update_dir::Swept::Done {
             removed,
@@ -1559,8 +1666,9 @@ pub(crate) fn make_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// See the Unix arm. No mode is set and no product path calls it here:
-/// ADR-0029's download is macOS's; Windows' updater gets its own decision.
+/// See the Unix arm. Here the two directories are made with the default
+/// access of the user's profile they lie in (`%LOCALAPPDATA%`); no mode
+/// is set. Windows' download makes its update directory through it.
 #[cfg(not(unix))]
 pub(crate) fn make_private_dir(dir: &Path) -> io::Result<()> {
     let (parent, named) = spelled_plainly(dir)?;
@@ -1601,7 +1709,8 @@ pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// See the Unix arm; no mode is set here.
+/// See the Unix arm; no mode is set here: the file takes the access of the
+/// directory it is made in, and is still made only where nothing is.
 #[cfg(not(unix))]
 pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
     std::fs::OpenOptions::new()
@@ -1646,9 +1755,11 @@ pub(crate) fn check_private_dir(dir: &Path, part: &Path, made: &File) -> io::Res
 
 /// See the Unix arm. Here only that `dir` and its parent are real
 /// directories and that `part` is a regular file: no owner, no mode and no
-/// file identity are checked (`std` has no stable file id on Windows), and
-/// no product path calls it. `dir` with no last name is `InvalidInput`;
-/// any other failure is `PermissionDenied`.
+/// file identity are checked (`std` has no stable file id on Windows); the
+/// directories lie in the user's own profile, which other users cannot
+/// write. Windows' download checks its update directory through it. `dir`
+/// with no last name is `InvalidInput`; any other failure is
+/// `PermissionDenied`.
 #[cfg(not(unix))]
 pub(crate) fn check_private_dir(dir: &Path, part: &Path, made: &File) -> io::Result<()> {
     let _ = made;
@@ -1830,6 +1941,244 @@ pub(crate) fn place_of_this_copy() -> Option<Place> {
     }
     #[cfg(not(target_os = "macos"))]
     None
+}
+
+/// Whether `exe` lies under `root`, both canonical paths the caller has
+/// already resolved: every component of `root` begins `exe`, compared
+/// without regard to ASCII case (Windows' file names), and `exe` has at
+/// least one component more, so `root` itself is not under it and a
+/// sibling whose name merely begins alike (`Program Files (x86)`) is not
+/// either. Pure. Two spellings of one place (a verbatim `\\?\C:\…` and a
+/// plain `C:\…`) are not taken as the same: the caller canonicalises both,
+/// and a mix answers "not under", which offers no install.
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(dead_code, reason = "only Windows reads where it is installed")
+)]
+pub(crate) fn lies_under(exe: &Path, root: &Path) -> bool {
+    let mut exe_parts = exe.components();
+    let mut root_parts = root.components().peekable();
+    if root_parts.peek().is_none() {
+        return false;
+    }
+    for root_part in root_parts {
+        match exe_parts.next() {
+            Some(part) if part.as_os_str().eq_ignore_ascii_case(root_part.as_os_str()) => {}
+            _ => return false,
+        }
+    }
+    exe_parts.next().is_some()
+}
+
+/// Whether this copy runs from where the installer puts it, on `system`.
+/// Windows: whether the executable's canonical path lies under the
+/// canonical Program Files folder ([`lies_under`]), the folder read from
+/// the registry; `None` when either cannot be read, and when asked for
+/// Windows on another system. macOS and Linux: `Some(false)` (macOS's own
+/// rows are `place_of_this_copy`'s). Reads the file system and the
+/// registry; opens and changes nothing. The folder is read in the
+/// registry's 64-bit view, whose flag exists from Windows 7 on; where that
+/// read fails the answer is `None` ("not known"), and no install is
+/// offered.
+pub fn installed_place(system: System) -> Option<bool> {
+    match system {
+        System::Windows => windows_installed_place(),
+        System::Macos | System::Linux => Some(false),
+    }
+}
+
+#[cfg(windows)]
+fn windows_installed_place() -> Option<bool> {
+    let exe = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .ok()?;
+    let root = std::fs::canonicalize(windows::program_files_dir()?).ok()?;
+    Some(lies_under(&exe, &root))
+}
+
+#[cfg(not(windows))]
+fn windows_installed_place() -> Option<bool> {
+    None
+}
+
+/// The start of every update event's name: the session's namespace
+/// (another session's Garim is never reached) and Garim's identifier.
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(dead_code, reason = "only Windows makes an update event")
+)]
+const UPDATE_EVENT_PREFIX: &str = r"Local\me.netwalk.garim.update-";
+
+/// A fresh update event's name: [`UPDATE_EVENT_PREFIX`] and 32 lower-case
+/// hexadecimal digits from two fresh `RandomState` hashers (the standard
+/// library seeds them from the system's randomness), so that another
+/// program cannot make the event first and hold it. A taken name is
+/// refused in any case.
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(dead_code, reason = "only Windows makes an update event")
+)]
+fn update_event_name() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let draw = || {
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
+    };
+    format!("{UPDATE_EVENT_PREFIX}{:016x}{:016x}", draw(), draw())
+}
+
+/// The event Setup sets once Windows' prompt was answered and its own
+/// checks passed: the sign that Garim may close for the install. While it
+/// lives, a thread "garim-update-event" waits on it; dropping it stops
+/// that thread, waits for it, and frees the name.
+pub struct UpdateEvent {
+    name: String,
+    #[cfg(windows)]
+    _watch: windows::UpdateWatch,
+}
+
+impl UpdateEvent {
+    /// The event's name, to be handed to Setup.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Makes a new update event under a fresh name and starts its thread,
+/// which calls `on_signal` at most once, when the event is set (a panic of
+/// it is caught and logged). The callback should only hand the signal on.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::AlreadyExists`] when the name is held by any object;
+/// another error when the event, its stop or its thread cannot be made;
+/// [`io::ErrorKind::Unsupported`] on every system but Windows.
+pub fn make_update_event(on_signal: Box<dyn Fn() + Send>) -> io::Result<UpdateEvent> {
+    #[cfg(windows)]
+    {
+        let name = update_event_name();
+        let watch = windows::update_event(&name, on_signal)?;
+        Ok(UpdateEvent {
+            name,
+            _watch: watch,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = on_signal;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// The switches that make Setup run without its own pages, boxes or
+/// restart. Setup also accepts `/VERYSILENT` in place of `/SILENT` (no
+/// progress window either); which to pass is the host's choice, and a
+/// pressed install shows its progress.
+pub const SETUP_QUIET: [&str; 3] = ["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"];
+
+/// A started Setup.
+pub struct SetupRun {
+    #[cfg(windows)]
+    child: std::process::Child,
+    #[cfg(not(windows))]
+    _not_built: (),
+}
+
+impl SetupRun {
+    /// Waits for Setup to end: its exit code, `None` when it has none.
+    ///
+    /// # Errors
+    ///
+    /// The system's error when the wait fails.
+    pub fn wait(self) -> io::Result<Option<i32>> {
+        #[cfg(windows)]
+        {
+            let mut child = self.child;
+            child.wait().map(|status| status.code())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = self;
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+    }
+}
+
+/// Starts the Setup at `path`, whose bytes `file` holds open
+/// ([`open_held`]) so they cannot change between the hash and the start,
+/// with [`SETUP_QUIET`], `/GARIMUPDATE=<event>` and `/GARIMHOST=<host_pid>`,
+/// each one argument, in that order; the system's default error mode (not
+/// this process's), no standard handles, and the system directory as its
+/// working directory when the environment names it.
+///
+/// The caller must not run Setup inside a job object that ends its
+/// processes when the host exits: Setup outlives the host by design (its
+/// first process starts Garim again after the install).
+///
+/// # Errors
+///
+/// The system's error when Setup cannot be started;
+/// [`io::ErrorKind::Unsupported`] on every system but Windows.
+pub fn start_setup(file: &File, path: &Path, event: &str, host_pid: u32) -> io::Result<SetupRun> {
+    let _ = file;
+    #[cfg(windows)]
+    {
+        let child = windows::setup_command(path, event, host_pid).spawn()?;
+        Ok(SetupRun { child })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, event, host_pid);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// Why [`open_held`] could not open a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenHeld {
+    /// The file is not there.
+    Gone,
+    /// Another program has it open (Windows' sharing or lock violation):
+    /// a later try may succeed.
+    Busy,
+    /// Any other error, one a later try would likely meet again.
+    Other,
+}
+
+/// Opens `path` for reading so that, on Windows, no other program may
+/// write, replace or remove it while the handle lives (only reading is
+/// shared); elsewhere a plain read-open.
+///
+/// # Errors
+///
+/// The system's error, classed: [`OpenHeld::Gone`] for a missing file,
+/// [`OpenHeld::Busy`] for a sharing or lock violation (Windows only),
+/// [`OpenHeld::Other`] for anything else.
+pub fn open_held(path: &Path) -> Result<File, OpenHeld> {
+    #[cfg(windows)]
+    let opened = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+            .open(path)
+    };
+    #[cfg(not(windows))]
+    let opened = File::open(path);
+    opened.map_err(|error| open_held_class(&error))
+}
+
+/// [`open_held`]'s classing of `error`. Windows' `ERROR_SHARING_VIOLATION`
+/// (32) and `ERROR_LOCK_VIOLATION` (33) are `Busy` there only.
+fn open_held_class(error: &io::Error) -> OpenHeld {
+    if error.kind() == io::ErrorKind::NotFound {
+        OpenHeld::Gone
+    } else if cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)) {
+        OpenHeld::Busy
+    } else {
+        OpenHeld::Other
+    }
 }
 
 /// Whether, on `system`, this build may install an update itself: macOS
@@ -3732,5 +4081,242 @@ mod tests {
                 assert!(!line.contains(shown), "{line}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod windows_update_tests {
+    use std::fs;
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::path::Path;
+
+    use super::*;
+    use crate::instance::tests::Scratch;
+
+    /// The component logic, with this system's own paths.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_lies_under_a_root_by_whole_components() {
+        for (exe, root, under) in [
+            ("/opt/Garim/garim-app", "/opt/Garim", true),
+            ("/opt/Garim/bin/garim-app", "/opt", true),
+            ("/opt/garim/garim-app", "/opt/GARIM", true),
+            ("/opt/Garim/garim-app", "/opt/Garim/", true),
+            ("/opt/Garim Two/garim-app", "/opt/Garim", false),
+            ("/opt/GarimX/garim-app", "/opt/Garim", false),
+            ("/opt/Garim", "/opt/Garim", false),
+            ("/opt", "/opt/Garim", false),
+            ("/elsewhere/garim-app", "/opt", false),
+            ("opt/Garim/garim-app", "/opt/Garim", false),
+            ("/opt/Garim/garim-app", "", false),
+        ] {
+            assert_eq!(
+                lies_under(Path::new(exe), Path::new(root)),
+                under,
+                "{exe} under {root}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_path_lies_under_program_files_by_whole_components() {
+        for (exe, root, under) in [
+            (
+                r"\\?\C:\Program Files\Garim\garim-app.exe",
+                r"\\?\C:\Program Files",
+                true,
+            ),
+            (
+                r"C:\Program Files\Garim\garim-app.exe",
+                r"C:\Program Files",
+                true,
+            ),
+            (
+                r"\\?\c:\program files\Garim\garim-app.exe",
+                r"\\?\C:\Program Files",
+                true,
+            ),
+            (
+                r"\\?\UNC\server\share\Apps\Garim\garim-app.exe",
+                r"\\?\UNC\server\share\Apps",
+                true,
+            ),
+            (
+                r"\\?\UNC\server\share\Program Files\Garim\garim-app.exe",
+                r"\\?\C:\Program Files",
+                false,
+            ),
+            (
+                r"\\?\C:\Program Files (x86)\Garim\garim-app.exe",
+                r"\\?\C:\Program Files",
+                false,
+            ),
+            (
+                r"\\?\C:\Program FilesX\garim-app.exe",
+                r"\\?\C:\Program Files",
+                false,
+            ),
+            (r"\\?\C:\Program Files", r"\\?\C:\Program Files", false),
+            (
+                r"\\?\D:\Program Files\Garim\garim-app.exe",
+                r"\\?\C:\Program Files",
+                false,
+            ),
+            // Two spellings of one place: the caller canonicalises both,
+            // so a mix is not taken as the same place.
+            (
+                r"C:\Program Files\Garim\garim-app.exe",
+                r"\\?\C:\Program Files",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                lies_under(Path::new(exe), Path::new(root)),
+                under,
+                "{exe} under {root}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_target_table() {
+        use crate::updater::Target;
+        for (system, arch, target) in [
+            (System::Macos, Arch::Aarch64, Some(Target::MacosArm64)),
+            (System::Macos, Arch::X86_64, Some(Target::MacosArm64)),
+            (System::Windows, Arch::X86_64, Some(Target::WindowsX64)),
+            (System::Windows, Arch::Aarch64, Some(Target::WindowsArm64)),
+            (System::Linux, Arch::X86_64, None),
+            (System::Linux, Arch::Aarch64, None),
+        ] {
+            assert_eq!(manifest_target(system, arch), target, "{system:?} {arch:?}");
+        }
+        let arch = if cfg!(target_arch = "aarch64") {
+            Arch::Aarch64
+        } else {
+            Arch::X86_64
+        };
+        assert_eq!(ARCH, arch);
+    }
+
+    #[test]
+    fn macos_and_linux_are_never_in_windows_installed_place() {
+        assert_eq!(installed_place(System::Macos), Some(false));
+        assert_eq!(installed_place(System::Linux), Some(false));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn off_windows_the_windows_place_is_not_known() {
+        assert_eq!(installed_place(System::Windows), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn program_files_dir_is_an_absolute_directory() {
+        let dir = windows::program_files_dir().expect("Program Files is read");
+        assert!(dir.is_absolute(), "{dir:?}");
+        assert!(dir.is_dir(), "{dir:?}");
+    }
+
+    #[test]
+    fn an_update_event_name_has_the_prefix_and_32_hex_digits() {
+        let name = update_event_name();
+        let digits = name
+            .strip_prefix(r"Local\me.netwalk.garim.update-")
+            .expect("the prefix");
+        assert_eq!(digits.len(), 32, "{name}");
+        assert!(
+            digits
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{name}"
+        );
+    }
+
+    #[test]
+    fn two_update_event_names_differ() {
+        assert_ne!(update_event_name(), update_event_name());
+    }
+
+    #[test]
+    fn the_quiet_switches_are_the_three_setup_takes() {
+        assert_eq!(SETUP_QUIET, ["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn off_windows_no_update_event_is_made_and_no_setup_is_started() {
+        let made = make_update_event(Box::new(|| {}));
+        assert_eq!(
+            made.err().map(|error| error.kind()),
+            Some(io::ErrorKind::Unsupported)
+        );
+        let (_scratch, path) = file_holding("unsupported", b"setup");
+        let file = open_held(&path).unwrap();
+        let started = start_setup(&file, &path, "Local\\x", 1);
+        assert_eq!(
+            started.err().map(|error| error.kind()),
+            Some(io::ErrorKind::Unsupported)
+        );
+    }
+
+    /// A scratch file holding `bytes`.
+    fn file_holding(name: &str, bytes: &[u8]) -> (Scratch, std::path::PathBuf) {
+        let scratch = Scratch::new(&format!("held-{name}"));
+        let dir = scratch.dir();
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Garim-setup.exe");
+        fs::write(&path, bytes).unwrap();
+        (scratch, path)
+    }
+
+    /// A missing file is `Gone`; on Windows a sharing or lock violation
+    /// (raw errors 32 and 33) is `Busy`; everything else, and those two
+    /// numbers off Windows, is `Other`.
+    #[test]
+    fn an_open_error_is_classed_gone_busy_or_other() {
+        let class = |error: io::Error| open_held_class(&error);
+        assert_eq!(class(io::ErrorKind::NotFound.into()), OpenHeld::Gone);
+        assert_eq!(
+            class(io::ErrorKind::PermissionDenied.into()),
+            OpenHeld::Other
+        );
+        assert_eq!(class(io::Error::other("x")), OpenHeld::Other);
+        let busy = if cfg!(windows) {
+            OpenHeld::Busy
+        } else {
+            OpenHeld::Other
+        };
+        for code in [32, 33] {
+            assert_eq!(class(io::Error::from_raw_os_error(code)), busy, "{code}");
+        }
+        assert_eq!(class(io::Error::from_raw_os_error(5)), OpenHeld::Other);
+        let (_scratch, path) = file_holding("gone", b"x");
+        fs::remove_file(&path).unwrap();
+        assert_eq!(open_held(&path).err(), Some(OpenHeld::Gone));
+    }
+
+    #[test]
+    fn a_held_file_reads_what_is_on_disk() {
+        let (_scratch, path) = file_holding("reads", b"signed bytes");
+        let mut file = open_held(&path).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut read = Vec::new();
+        file.read_to_end(&mut read).unwrap();
+        assert_eq!(read, b"signed bytes");
+    }
+
+    /// While Garim holds the file, nobody can write, replace or remove it.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_file_cannot_be_written_or_removed() {
+        let (_scratch, path) = file_holding("shared", b"signed bytes");
+        let held = open_held(&path).unwrap();
+        assert!(fs::OpenOptions::new().write(true).open(&path).is_err());
+        assert!(fs::remove_file(&path).is_err());
+        drop(held);
+        assert!(fs::remove_file(&path).is_ok());
     }
 }

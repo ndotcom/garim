@@ -83,6 +83,28 @@ about-install-fetch-failed-press = 새 버전을 받지 못했어요: { $version
 about-install-fetch-failed-by-hand = 새 버전을 받지 못했어요: { $version }. 릴리스 페이지에서 받아 주세요.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-leaving = 이 화면을 벗어나면 설치를 멈춰요.
+# The pressed install on Windows: the line in place of the install state's
+# own while the installer runs or after it ended.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-setup-waiting = 가림이 설치 프로그램을 시작하고 있어요. Windows가 승인을 물어봐요.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-setup-stayed = 가림 카메라를 쓰는 프로그램이 있어서 가림은 열린 채로 있고, 설치 프로그램은 설치하지 않고 끝나요.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-setup-reader = 가림 카메라를 쓰는 프로그램이 있어요. 그 프로그램을 닫은 뒤 설치하세요.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-setup-refused = 업데이트를 설치하지 못했어요. 가림을 종료하고 릴리스 페이지의 설치 프로그램을 실행하세요. 가림 카메라를 쓰는 프로그램이 있으면 먼저 닫으세요.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-setup-not-installed = 업데이트가 설치되지 않았어요.
+# What the installer said became of the update, once, when it started Garim
+# again; $version is the running version.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-outcome-installed = 가림이 { $version } 버전으로 업데이트됐어요.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-outcome-in-use = 가림 카메라를 쓰는 프로그램이 있어서 업데이트를 설치하지 못했어요.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-outcome-failed = 업데이트가 끝나지 않았어요. 릴리스 페이지의 설치 프로그램을 실행하세요.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-outcome-unknown = 업데이트가 끝나지 않았어요.
 # The last window, shown when an update left no Garim at its path.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-last-title = 가림을 다시 설치해 주세요

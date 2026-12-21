@@ -77,6 +77,12 @@ pub struct Status {
     /// new frame is counted (`sent` is that frame's number plus one) the
     /// flag is that frame's.
     pub published_mask_blurred: bool,
+    /// Whether the cover left a region of that frame as the frame is, or the
+    /// frame stood on a kept frame that had one, so a face may show without
+    /// its mask (`Published::left_undrawn`, `Published::stood_with_undrawn`;
+    /// ADR-0004's amendment of 2026-12-21). Written as
+    /// `published_mask_blurred` is; `false` for a neutral frame.
+    pub published_unmasked: bool,
     /// Whether the background effect can run; written by the inference
     /// thread with each hand-over.
     pub background: BackgroundState,
@@ -415,6 +421,7 @@ impl Status {
         fallback: None,
         published_stood: false,
         published_mask_blurred: false,
+        published_unmasked: false,
         background: BackgroundState::Off,
         matte_available: false,
         background_waiting: false,
@@ -504,6 +511,7 @@ pub(super) fn log_change(before: &Status, after: &Status) {
             status.fallback,
             status.published_stood,
             status.published_mask_blurred,
+            status.published_unmasked,
         )
     };
     if output(before) != output(after) {
@@ -550,6 +558,7 @@ fn log_output_change(after: &Status) {
         neutral_cause = ?after.neutral_cause,
         stood = after.published_stood,
         mask_blurred = after.published_mask_blurred,
+        unmasked = after.published_unmasked,
         matte_available = after.matte_available,
         capture = ?after.capture,
         output = ?after.output,
@@ -704,7 +713,8 @@ mod tests {
             logged(&before, &after),
             [
                 "output changed published=Some(Neutral) fallback=Some(PlanTooOld) \
-                 neutral_cause=None stood=true mask_blurred=true matte_available=false \
+                 neutral_cause=None stood=true mask_blurred=true unmasked=false \
+                 matte_available=false \
                  capture=Some(StageError { stage: Capture(Timeout), recovery: Retry }) \
                  output=Some(StageError { stage: Output, recovery: Retry }) \
                  late=5 dropped_pairs=6 capture_timeouts=7 \
@@ -724,7 +734,7 @@ mod tests {
         let line = |stood: bool, blurred: bool, capture_timeouts: u64| {
             format!(
                 "output changed published=Some(Covered) fallback=None neutral_cause=None \
-                 stood={stood} mask_blurred={blurred} matte_available=false \
+                 stood={stood} mask_blurred={blurred} unmasked=false matte_available=false \
                  capture=Some(StageError {{ stage: Capture(NotFound), recovery: WaitForDevice }}) \
                  output=Some(StageError {{ stage: Render, recovery: Restart }}) \
                  late=1 dropped_pairs=2 capture_timeouts={capture_timeouts} \
@@ -746,6 +756,26 @@ mod tests {
         };
         assert_eq!(logged(&before, &stood), [line(true, false, 7)]);
         assert!(logged(&stood, &stood).is_empty());
+    }
+
+    /// The twin for a face shown without its mask: the flag alone writes
+    /// the output line, once per change, with `unmasked` in it.
+    #[test]
+    fn log_change_writes_one_line_when_the_unmasked_flag_changes() {
+        let before = running();
+        let unmasked = Status {
+            published_unmasked: true,
+            ..before
+        };
+        let lines = logged(&before, &unmasked);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains(" mask_blurred=false unmasked=true "),
+            "{lines:?}"
+        );
+        let lines = logged(&unmasked, &before);
+        assert!(lines[0].contains(" unmasked=false "), "{lines:?}");
+        assert!(logged(&unmasked, &unmasked).is_empty());
     }
 
     #[test]

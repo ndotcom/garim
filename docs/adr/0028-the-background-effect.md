@@ -349,7 +349,10 @@ Under 그대로 everything is as before.
   matte under 흐림 or 이미지 is never kept for the freeze or the standing
   picture, and a stand asked after it does not stand on a frame kept
   before it (the rule's own words then hold: "the picture is live again
-  with that face blurred"). Changing 배경 rebuilds the cover, which drops
+  with that face blurred"). [2026-12-21: or, after the mask hold's first
+  mask, with that face as the frame shows it (ADR-0004's amendment of
+  2026-12-21). (Entered by the coordinator; wording to be reviewed by
+  the maintainer.)] Changing 배경 rebuilds the cover, which drops
   every kept frame; a freeze then sends the solid cover and the status
   says so. Without this, a frame showing the raw room could stand for up
   to 11 seconds, or be frozen for 60, after the user chose to hide it.
@@ -539,7 +542,10 @@ compositor's slice.**
 **`CoverInput::mask_pose`'s contract, with the compositor's slice.** "a
 cover that gets `None` for a `Mask` region must blur that region" gains
 "except in a frame drawn with no camera pixel (이미지 with no matte),
-where nothing is drawn over the picture".
+where nothing is drawn over the picture". [2026-12-21: and except under
+a plan made with the landmark model's answers after the hold's first
+mask, where the region is left as the frame is and reported. (Entered
+by the coordinator; wording to be reviewed by the maintainer.)]
 
 **ADR-0019, an amendment with the model's slice.** "The Selfie Segmenter
 (landscape) that ADR-0028 adds is found and checked as the detector's and
@@ -687,7 +693,10 @@ laptop, Windows or Linux.
   of live frames in the load step; after every start).
 - While no matte applies no frame is kept, so the health-mask style's
   standing picture does not stand then: a face whose mask cannot be
-  trusted is blurred live instead.
+  trusted is blurred live instead. [2026-12-21: after the hold's first
+  mask it is drawn live with nothing over it: under 흐림 inside the
+  whole-frame blur, under 이미지 not at all (the picture alone). (Entered
+  by the coordinator; wording to be reviewed by the maintainer.)]
 - A thread left inside a hung run keeps its ONNX Runtime session until
   the process ends: one per loop restart.
 - Hair is not matted strand by strand.
@@ -932,7 +941,9 @@ designed. The sentences they correct are left above as accepted.
     every kept frame: under "the last covered frame held still" the
     output falls from the frozen frame to the solid cover until a face is
     found again, and under the health-mask style a face whose picture
-    stood is blurred instead. Choosing a picture while none is in use
+    stood is blurred instead. [2026-12-21: or, after the hold's first
+    mask, shown as the frame is. (Entered by the coordinator; wording to
+    be reviewed by the maintainer.)] Choosing a picture while none is in use
     changes nothing that is sent. It falls only toward the stricter
     output; keeping the frame would show the old picture behind a frozen
     person after the user chose a new one.

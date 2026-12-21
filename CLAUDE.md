@@ -22,7 +22,10 @@ open (the preview), and sleeps afterwards.
    below the mask's edge: `privacy-invariants.md`), or a blur over its
    region, or the picture standing on a
    frame in which it was masked or blurred (a face that did not count
-   then, below, may be bare in that frame); a mask kept on
+   then, below, may be bare in that frame); from the frame after the
+   mask hold's first mask until the hold is dropped no blur is drawn
+   and a face whose mask is not drawn shows, on purpose, said only by
+   the window's strip (ADR-0004's amendment of 2026-12-21); a mask kept on
    a turned face
    can leave the nose uncovered; such a frame may stand for up to 11
    seconds (1 second beside other masked faces) or be held for up to 60
@@ -50,7 +53,9 @@ open (the preview), and sleeps afterwards.
    covered frame held still" (ADR-0004's second amendment of
    2026-12-20).
    A brief loss (head turn, hand, partial exit) of a face that counts
-   holds and enlarges the cover for a grace period. When a person is present but
+   holds and enlarges the cover for a grace period (under the
+   health-mask style after the hold's first mask, the picture stands
+   or the region is left as the frame). When a person is present but
    the face stays lost, the output follows the user's setting: strong blur
    (default), a whole-frame cover (a solid black frame), the last
    covered frame held still (for at most 60 seconds, then the solid
@@ -200,7 +205,7 @@ Platform drivers are built separately and only on their OS:
   effect's multiclass model is run only through the CoreML execution
   provider (macOS); where that cannot run it, the landscape model runs on
   the CPU as before (ADR-0028's amendment of 2026-12-14).
-- `unsafe` only in FFI/driver glue, with a `// SAFETY:` comment (thirteen
+- `unsafe` only in FFI/driver glue, with a `// SAFETY:` comment (fifteen
   exceptions, in `main`, in a test-only counting allocator, in
   `garim-app`'s `harden` module (with two calls that narrow where
   Windows looks for libraries), and in its `platform` module one
@@ -208,8 +213,10 @@ Platform drivers are built separately and only on their OS:
   one call that raises a loop thread's scheduling class, one query
   of whether the session is locked, one handler for the system's
   "opened again" notice, one call that joins the starting terminal's
-  console and one named event by which a second start asks the first
-  to show its window, see `rust.md`).
+  console, one named event by which a second start asks the first
+  to show its window, one read of where Windows keeps Program Files and
+  one named event by which the installer Garim started tells it to
+  close, see `rust.md`).
 - Every `.rs` file starts with `// SPDX-License-Identifier: GPL-3.0-or-later`.
 - Tests: unit tests next to code; integration tests in `crates/*/tests/`;
   golden-image tests under `crates/garim-render/tests/snapshots/`.

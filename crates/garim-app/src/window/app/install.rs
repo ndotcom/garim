@@ -13,7 +13,8 @@
 //! first answer is the one kept; while the process exits no window is
 //! shown and nothing is started.
 
-use std::path::Path;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -25,13 +26,14 @@ use garim_vcam::LastRead;
 
 use super::{App, Download, LAUNCH_DEADLINE, PlaceRead, Screen, Spawn, WakeOnDrop};
 use crate::keeper::Keeper;
-use crate::platform::{self, Address, AtPath, Launch, UpdateStart};
+use crate::platform::{self, Address, AtPath, Launch, SweepHandle, SweepState, UpdateStart};
 use crate::settings::AutoUpdate;
 use crate::updater::schedule::IdleMinutes;
+use crate::updater::setup::{Ended as SetupEnded, Events, Held, Rows, SetupParts};
 use crate::updater::{
     AfterEnd, Blocked, Ended, Extension, Host, Inputs, Install, InstallAsked, InstallParts,
     InstallRetry, InstallShown, Job, NotBegun, Outcome, OverFacts, Place, SelfVerdict, Snapshot,
-    Version, Zip, ended_shown, install_over, standing,
+    Stop, UpdateFile, Version, Zip, ended_shown, install_over, standing,
 };
 use crate::view_model;
 use crate::window::info_view;
@@ -422,8 +424,9 @@ impl App {
             extension_on: view_model::extension(app.driver_now) == Extension::On,
             setup_at_rest: app.driver_now.requests_at_rest,
             readers: (count, stamp.map(|at| now.saturating_duration_since(at))),
-            // No bound published: no count is fresh, and `begin` answers
-            // `NoBound` once the earlier rows hold.
+            // On a system that publishes no bound (Linux): no count is
+            // fresh, and `begin` answers `NoBound` once the earlier rows
+            // hold.
             readers_fresh_for: (app.install_seam.stale_after)().unwrap_or(Duration::ZERO),
             no_loop: (app.install_seam.no_loop)(&app.keeper),
             // Only the hide to the tray counts as not shown: the system
@@ -681,8 +684,17 @@ impl App {
         if let Some(ready) = settled {
             let marked = std::mem::take(&mut self.installing.pressed_download);
             if ready && marked && self.window_in_use() && self.screen == Screen::Version {
-                self.begin_pending(true, now);
+                if self.host == Host::WindowsOffered {
+                    // Windows' machine takes the press in this pass's
+                    // `pass_setup`; macOS's install is never begun here.
+                    self.setup_pressed = true;
+                } else {
+                    self.begin_pending(true, now);
+                }
             }
+        }
+        if self.host == Host::WindowsOffered {
+            return;
         }
         if let Some(pending) = self.installing.pending.take() {
             self.pass_pending(ctx, now, pending, woke);
@@ -1152,5 +1164,281 @@ impl App {
         let answer = call(&mut machine, &mut AppParts { app: self, ctx });
         self.installing.machine = Some(machine);
         Some(answer)
+    }
+}
+
+// The pressed install on Windows: the Setup machine (`updater::setup`)
+// wired to the window. Nothing here starts by itself: every start is a
+// press, and macOS's install machine is never begun for this host.
+
+/// What keeps the update event alive: dropping it stops its thread and
+/// frees its name (`platform::UpdateEvent` in the product).
+pub(super) type EventGuard = Box<dyn std::any::Any>;
+
+/// Makes the update event, with the callback its signal runs: its name and
+/// its guard.
+pub(super) type MakeEvent =
+    Box<dyn FnMut(Box<dyn Fn() + Send>) -> std::io::Result<(String, EventGuard)>>;
+
+/// The Setup thread's work for one job (`updater::setup_job` over
+/// `platform`'s opener and start, in the product); `None` when it was
+/// stopped.
+pub(super) type RunSetup = Arc<dyn Fn(SetupJob) -> Option<SetupEnded> + Send + Sync>;
+
+/// One start of Setup: the downloaded file, its record, the event's name
+/// and the stop the window sets at exit.
+pub(super) struct SetupJob {
+    pub(super) path: PathBuf,
+    pub(super) file: UpdateFile,
+    pub(super) event: String,
+    pub(super) stop: Stop,
+}
+
+/// What the Windows install needs from outside the window, as parameters:
+/// tests replace each.
+pub(super) struct SetupSeam {
+    pub(super) make_event: MakeEvent,
+    pub(super) run: RunSetup,
+    /// Starts the Setup thread ("garim-update-setup").
+    pub(super) spawn: Spawn,
+    /// Stores the version a press tried (`settings::save_update_tried`).
+    pub(super) save_tried: fn(&Path, &Version) -> std::io::Result<()>,
+    /// Sweeps the update directory before a download
+    /// (`platform::sweep_before_download`).
+    pub(super) sweep_now: fn() -> SweepHandle,
+}
+
+impl SetupSeam {
+    pub(super) fn product() -> SetupSeam {
+        SetupSeam {
+            make_event: Box::new(|on_signal| {
+                let event = platform::make_update_event(on_signal)?;
+                let name = event.name().to_owned();
+                Ok((name, Box::new(event) as EventGuard))
+            }),
+            run: Arc::new(product_setup),
+            spawn: spawn_setup_thread,
+            save_tried: crate::settings::save_update_tried,
+            sweep_now: platform::sweep_before_download,
+        }
+    }
+}
+
+/// The product's Setup thread: the held-file opener and Setup's start are
+/// `platform`'s; the host's process id goes to Setup, which waits for it.
+fn product_setup(job: SetupJob) -> Option<SetupEnded> {
+    let pid = std::process::id();
+    let event = job.event;
+    let start = |held: &File, path: &Path| {
+        let run = platform::start_setup(held, path, &event, pid)?;
+        let wait: Box<dyn FnOnce() -> std::io::Result<Option<i32>> + Send> =
+            Box::new(move || run.wait());
+        Ok(wait)
+    };
+    crate::updater::setup_job(
+        &job.path,
+        &job.file,
+        &platform::open_held,
+        &start,
+        &job.stop,
+    )
+}
+
+/// The Setup thread.
+fn spawn_setup_thread(job: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("garim-update-setup".to_owned())
+        .spawn(job)
+        .map(drop)
+}
+
+/// A started Setup's hold on the window: the event (its guard), its signal,
+/// the thread's end and the stop. Dropped when the machine leaves waiting.
+pub(super) struct SetupRun {
+    _event: EventGuard,
+    signal: mpsc::Receiver<()>,
+    ended: mpsc::Receiver<SetupEnded>,
+    pub(super) stop: Stop,
+}
+
+/// A Windows download that waits for a sweep of the update directory.
+pub(super) enum DownloadSweep {
+    None,
+    /// The start's own sweep still runs.
+    AwaitStart {
+        pressed: bool,
+    },
+    /// This download's own sweep runs.
+    Own {
+        sweep: SweepHandle,
+        pressed: bool,
+    },
+}
+
+/// `SetupParts` over the app, for one step of the Setup machine.
+struct WindowsParts<'a> {
+    app: &'a mut App,
+    ctx: &'a egui::Context,
+}
+
+impl SetupParts for WindowsParts<'_> {
+    fn store_tried(&mut self, v: &Version) -> std::io::Result<()> {
+        let Some(path) = self.app.saved.path.clone() else {
+            return Err(std::io::ErrorKind::NotFound.into());
+        };
+        (self.app.setup_seam.save_tried)(&path, v)
+    }
+
+    fn start_setup(&mut self, file: &UpdateFile) -> std::io::Result<()> {
+        let path = match &self.app.download {
+            Download::Ready { file: ready, path } if ready == file => path.clone(),
+            _ => return Err(std::io::ErrorKind::NotFound.into()),
+        };
+        let wake = Arc::clone(&self.app.pick_wake);
+        let (signal_sender, signal) = mpsc::channel();
+        let signalled = Arc::clone(&wake);
+        let on_signal = Box::new(move || {
+            let _ = signal_sender.send(());
+            signalled();
+        });
+        // The event first: Setup is started only with an event to set.
+        let (event, guard) = (self.app.setup_seam.make_event)(on_signal)?;
+        let (sender, ended) = mpsc::channel();
+        let stop = Stop::new();
+        let job = SetupJob {
+            path,
+            file: file.clone(),
+            event,
+            stop: stop.clone(),
+        };
+        let run = Arc::clone(&self.app.setup_seam.run);
+        (self.app.setup_seam.spawn)(Box::new(move || {
+            // The wake's guard before the sender is rebound, as in the
+            // place's thread: the sender drops first, so a woken pass finds
+            // the channel closed after an end or after a panic.
+            let _ended = WakeOnDrop(wake);
+            let sender = sender;
+            if let Some(end) = run(job) {
+                let _ = sender.send(end);
+            }
+        }))?;
+        self.app.setup_run = Some(SetupRun {
+            _event: guard,
+            signal,
+            ended,
+            stop,
+        });
+        Ok(())
+    }
+
+    fn changed(&mut self, file: &UpdateFile) {
+        self.app
+            .fail_download(file.clone(), Some(crate::updater::DownloadError::Hash));
+    }
+
+    fn exit(&mut self) {
+        self.app.quitting = true;
+        self.ctx.send_viewport_cmd(ViewportCommand::Close);
+        self.ctx.request_repaint();
+    }
+
+    fn refused(&mut self, held: Held) {
+        let why = match held {
+            Held::NotInPlace => "not-in-place",
+            Held::NotRelease => "not-release",
+            Held::Waiting => "waiting",
+            Held::NoFile => "no-file",
+            Held::Reader => "reader",
+        };
+        tracing::info!(why, "update setup: a press was refused");
+    }
+}
+
+impl App {
+    /// The Setup machine's part of a logic pass: this pass's press, Setup's
+    /// signal and the thread's end are stepped with the rows read now; when
+    /// the machine is no longer busy, the event, the channels and the stop
+    /// are let go.
+    pub(super) fn pass_setup(&mut self, ctx: &egui::Context) {
+        let pressed = std::mem::take(&mut self.setup_pressed);
+        let (signal, ended) = match &self.setup_run {
+            Some(run) => (run.signal.try_recv().is_ok(), take_end(&run.ended)),
+            None => (false, None),
+        };
+        let rows = Rows {
+            in_place: self.in_place,
+            release: self.release,
+            setup_running: false,
+            file_ready: matches!(self.download, Download::Ready { .. }),
+            readers_now: self.setup_readers_now(),
+            readers_last: self.setup_readers_last(),
+        };
+        let ready = match &self.download {
+            Download::Ready { file, .. } => Some(file.clone()),
+            _ => None,
+        };
+        let events = Events {
+            install_pressed: pressed,
+            signal,
+            ended,
+        };
+        let mut machine = std::mem::take(&mut self.windows_install);
+        machine.step(
+            &rows,
+            ready.as_ref(),
+            events,
+            &mut WindowsParts { app: self, ctx },
+        );
+        self.windows_install = machine;
+        if !self.windows_install.busy() {
+            self.setup_run = None;
+        }
+        self.show_install();
+    }
+
+    /// One step of a Windows download that waits for its sweep: the start's
+    /// sweep first (no download while it runs), then a sweep of this
+    /// download's own; one that ends clean starts the download, one that
+    /// does not skips this download only. Nothing while Setup is busy.
+    pub(super) fn pass_download_sweep(&mut self) {
+        if self.windows_install.busy() {
+            self.download_sweep = DownloadSweep::None;
+            return;
+        }
+        match std::mem::replace(&mut self.download_sweep, DownloadSweep::None) {
+            DownloadSweep::None => {}
+            DownloadSweep::AwaitStart { pressed } => {
+                if self.sweep.read() == SweepState::Running {
+                    self.download_sweep = DownloadSweep::AwaitStart { pressed };
+                    return;
+                }
+                let sweep = (self.setup_seam.sweep_now)();
+                sweep.set_wake(Arc::clone(&self.pick_wake));
+                self.download_sweep = DownloadSweep::Own { sweep, pressed };
+                self.pass_download_sweep();
+            }
+            DownloadSweep::Own { sweep, pressed } => match sweep.read() {
+                SweepState::Running => self.download_sweep = DownloadSweep::Own { sweep, pressed },
+                SweepState::Clean => {
+                    if self.start_download() && pressed {
+                        self.installing.pressed_download = true;
+                    }
+                    self.show_install();
+                }
+                SweepState::NotClean => {
+                    tracing::warn!("the update directory was not left clean; no download now");
+                }
+            },
+        }
+    }
+}
+
+/// The thread's end, once: a channel closed with nothing in it (the thread
+/// ended without a word, a panic among them) is an end with no code.
+fn take_end(ended: &mpsc::Receiver<SetupEnded>) -> Option<SetupEnded> {
+    match ended.try_recv() {
+        Ok(end) => Some(end),
+        Err(mpsc::TryRecvError::Empty) => None,
+        Err(mpsc::TryRecvError::Disconnected) => Some(SetupEnded::Exited(None)),
     }
 }

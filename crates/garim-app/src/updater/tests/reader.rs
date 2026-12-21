@@ -6,7 +6,7 @@ use minisign_verify::{PublicKey, Signature};
 
 use super::fixtures::{GOOD, LEGACY, OTHER_KEY, OTHER_TEST_KEY, TEST_KEY};
 use crate::updater::manifest::{
-    MAX_BODY, Payload, ReadError, Verdict, parse_verified, read, verify,
+    MAX_BODY, Payload, Payloads, ReadError, Target, Verdict, parse_verified, read, verify,
 };
 use crate::updater::version::Version;
 
@@ -41,7 +41,11 @@ fn the_pinned_fixture_verifies_and_is_newer_than_0_1_0() {
         Ok(Verdict::Newer {
             version: version("0.1.1"),
             released: "2026-12-08".to_owned(),
-            file: Ok(Payload::None),
+            files: Payloads {
+                macos_arm64: Ok(Payload::None),
+                windows_x64: Ok(Payload::None),
+                windows_arm64: Ok(Payload::None),
+            },
         })
     );
 }
@@ -50,10 +54,12 @@ fn the_pinned_fixture_verifies_and_is_newer_than_0_1_0() {
 fn read_parses_the_verified_text_not_the_whole_body() {
     // The signature lines are not TOML: a reader of the whole body would
     // carry `Err(NotToml)` here, or refuse the file.
-    let Ok(Verdict::Newer { file, .. }) = read(GOOD, &[test_key()], "0.1.0") else {
+    let Ok(Verdict::Newer { files, .. }) = read(GOOD, &[test_key()], "0.1.0") else {
         panic!("the fixture was not read as newer");
     };
-    assert_eq!(file, Ok(Payload::None));
+    for target in Target::ALL {
+        assert_eq!(files.of(Some(target)), Ok(Payload::None), "{target:?}");
+    }
 }
 
 #[test]

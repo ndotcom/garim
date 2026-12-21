@@ -864,6 +864,10 @@ mod runs {
                 read.mask_blurred.is_some(),
                 "row {send} had no exact status copy"
             );
+            assert!(
+                read.unmasked.is_some(),
+                "row {send} had no exact status copy for its unmasked flag"
+            );
         }
     }
 

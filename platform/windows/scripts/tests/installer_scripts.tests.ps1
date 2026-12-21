@@ -1096,12 +1096,20 @@ Test-Case 'a_runtime_below_the_floor_or_of_another_major_stops_packaging' {
 }
 
 Test-Case 'the_compiler_defines_name_every_input' {
-    $defines = Get-IsccDefines '0.1.0' 'arm64' 'C:\stage dir\Garim' '{D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}' 14 44 'C:\m.inc' $false
-    Assert-Equal ('/DAppVersion=0.1.0|/DArch=arm64|/DStageDir=C:\stage dir\Garim|/DClsid={D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}|' +
+    $defines = Get-IsccDefines '0.1.0' 'arm64' 'C:\stage dir\Garim' 14 44 'C:\m.inc' $false
+    Assert-Equal ('/DAppVersion=0.1.0|/DArch=arm64|/DStageDir=C:\stage dir\Garim|' +
         '/DRuntimeMinMajor=14|/DRuntimeMinMinor=44|/DMessagesFile=C:\m.inc') ($defines -join '|') 'release defines'
-    $test = Get-IsccDefines '0.1.0-test' 'x64' 'C:\s' '{X}' 14 44 'C:\m.inc' $true
+    $test = Get-IsccDefines '0.1.0-test' 'x64' 'C:\s' 14 44 'C:\m.inc' $true
     Assert-Equal '/DTestHooks=1' $test[-1] 'test hooks last'
     Assert-Equal 0 @($defines | Where-Object { $_ -like '/DRuntimeMin=*' }).Count 'no one-string runtime'
+}
+
+Test-Case 'iscc_is_not_given_a_class_id' {
+    # garim.iss holds the class id itself and refuses a build given one.
+    foreach ($testHooks in $false, $true) {
+        $defines = Get-IsccDefines '0.1.0' 'x64' 'C:\s' 14 44 'C:\m.inc' $testHooks
+        Assert-Equal 0 @($defines | Where-Object { $_ -like '/DClsid*' }).Count "defines naming Clsid, test hooks $testHooks"
+    }
 }
 
 Test-Case 'replace_native_is_refused_without_test_hooks' {
@@ -1311,9 +1319,12 @@ Test-Case 'the_test_hook_values_are_read_only_in_test_builds' {
         foreach ($value in [regex]::Matches($hook.Text, "'SOFTWARE\\GarimTest', '([A-Za-z]+)'")) { $named.Add($value.Groups[1].Value) }
     }
     foreach ($value in 'RuntimeKeyPrefix', 'ProgramFilesPath', 'HolderRecords', 'HoldersFail', 'SessionReadFails', 'OwnSessionIs',
-        'RuntimeUrl', 'RuntimeInstallerExitCode', 'VerifyOnly', 'ExpectedSigner', 'FirstProcessIs', 'HostExitBoundMs') {
+        'RuntimeUrl', 'RuntimeInstallerExitCode', 'VerifyOnly', 'ExpectedSigner', 'FirstProcessIs', 'HostExitBoundMs', 'ClassIdIs') {
         Assert-True ($named -contains $value) "the hook value $value is read (found: $($named -join ', '))"
     }
+    # ClassIdCase0, ClassIdCase1, ... are read by a name built at run time.
+    $cases = @($hookLines | Where-Object { $_.Text.Contains("'SOFTWARE\GarimTest', 'ClassIdCase' + IntToStr(") })
+    Assert-True ($cases.Count -eq 1 -and $cases[0].InHooks) "the ClassIdCase values are read once, in a test build ($($cases.Count) lines)"
     Assert-True ($testLines -ge 7) "the probe, record, own-session, tmp, run-directory and outcome lines are found ($testLines lines)"
 }
 
@@ -2149,6 +2160,97 @@ Test-Case 'no_code_line_begins_with_a_bracket' {
     for ($i = $code + 1; $i -lt $lines.Count; $i++) {
         Assert-True ($lines[$i] -notmatch '^\s*\[') "garim.iss:$($i + 1) begins with [: $($lines[$i])"
     }
+}
+
+# --- Garim Camera's class id and the registry keys named by it ---
+
+Test-Case 'the_class_id_is_a_literal_equal_to_the_header_s' {
+    # The script deletes registry keys named by this id, so it holds its own
+    # copy (ADR-0021) and a build cannot hand it another.
+    $all = Read-SourceLines $issPath
+    $at = @(for ($i = 0; $i -lt $all.Count; $i++) { if ($all[$i] -match '^\s*#\s*define\s+Clsid\b') { $i } })
+    Assert-Equal 1 $at.Count 'lines that define Clsid'
+    $define = [regex]::Match($all[$at[0]], '^#define Clsid "(.*)"$')
+    Assert-True $define.Success "the define is not '#define Clsid ""<text>""': $($all[$at[0]])"
+    $literal = $define.Groups[1].Value
+    $header = Read-SourceLines (Join-Path $repository 'platform\windows\src\garim_transport.h')
+    Assert-Equal (Get-TransportClsid $header) $literal "garim.iss's class id against GARIM_CAMERA_CLSID_TEXT"
+    Assert-True ($literal -cmatch '^\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}$') "the literal's form: $literal"
+    # A build given Clsid is refused first; the define follows unconditionally.
+    Assert-True ($at[0] -ge 3) 'the lines before the define'
+    Assert-Equal '#ifdef Clsid' $all[$at[0] - 3] 'three lines before the define'
+    Assert-True ($all[$at[0] - 2].Trim().StartsWith('#error Clsid is not a parameter')) "two lines before the define: $($all[$at[0] - 2])"
+    Assert-Equal '#endif' $all[$at[0] - 1].Trim() 'the line before the define'
+    Assert-Equal 0 @($all | Where-Object { $_ -match '^\s*#\s*ifndef\s+Clsid\b' }).Count '#ifndef Clsid lines'
+    $uses = @($all | Where-Object { $_.Contains('{#Clsid}') })
+    Assert-Equal 1 $uses.Count "lines that expand Clsid: $($uses -join ' | ')"
+    Assert-Equal "ClassId = '{#Clsid}';" $uses[0].Trim() 'the one expansion'
+}
+
+Test-Case 'registry_keys_are_deleted_in_one_place_after_the_form_check' {
+    $lines = Get-IssLines
+    Assert-Equal 'DeleteCameraKeys' ((Get-FunctionsWith $lines '\bRegDeleteKeyIncludingSubkeys\(') -join ',') 'functions that delete a registry key'
+    $delete = Get-IssFunction $lines 'procedure DeleteCameraKeys(RootKey: Integer);'
+    $begin = [Array]::IndexOf($delete, 'begin')
+    Assert-True ($begin -gt 0) 'the body of DeleteCameraKeys'
+    Assert-Equal ("Id := CameraClassId;|if not IsClassId(Id) then begin|Log('garim: the class id is not one; no registry key is removed');|" +
+        'Exit;|end;|RegDeleteKeyIncludingSubkeys(RootKey, ClassKeyPrefix + Id);|RegDeleteKeyIncludingSubkeys(RootKey, CategoryEntryPrefix + Id);|end;') `
+        ($delete[($begin + 1)..($delete.Count - 1)] -join '|') 'the body of DeleteCameraKeys'
+    # No other registry delete, and the one directory tree removed is the
+    # run directory.
+    $deletes = @($lines | Where-Object { $_ -match '(?i)\bReg\w*Delete|\bDelTree\b' } | ForEach-Object { $_.Trim() })
+    Assert-Equal ('RegDeleteKeyIncludingSubkeys(RootKey, ClassKeyPrefix + Id);|RegDeleteKeyIncludingSubkeys(RootKey, CategoryEntryPrefix + Id);|' +
+        'if DelTree(RunDir, True, True, True) then begin') ($deletes -join '|') 'the lines that delete a key or a tree'
+    Assert-Equal 'RemoveCameraKeys,RemoveOwnCameraKeys' ((Get-FunctionsWith $lines '\bDeleteCameraKeys\(') -join ',') 'callers of DeleteCameraKeys'
+    Assert-Equal 'procedure RemoveCameraKeys;|begin|DeleteCameraKeys(HKLM32);|DeleteCameraKeys(HKLM64);|end;' `
+        ((Get-IssFunction $lines 'procedure RemoveCameraKeys;') -join '|') 'RemoveCameraKeys'
+    $own = Get-IssFunction $lines 'procedure RemoveOwnCameraKeys(RootKey: Integer; const View: String);'
+    $exit = [Array]::IndexOf($own, 'Exit;')
+    Assert-True ($exit -gt 0 -and $own[$exit - 1] -ceq "if State = 'other' then") 'RemoveOwnCameraKeys keeps a foreign registration'
+    $calls = @(for ($i = 0; $i -lt $own.Count; $i++) { if ($own[$i] -ceq 'DeleteCameraKeys(RootKey);') { $i } })
+    Assert-True ($calls.Count -eq 1 -and $calls[0] -gt $exit -and $calls[0] -eq $own.Count - 2) 'RemoveOwnCameraKeys ends with one DeleteCameraKeys(RootKey) after its Exit'
+}
+
+Test-Case 'the_class_id_rule_is_the_registry_form' {
+    # The lines are pinned here; what the rule answers is the device tests'.
+    $rule = Get-IssFunction (Get-IssLines) 'function IsClassId(const S: String): Boolean;'
+    foreach ($needed in @('Result := Length(S) = 38;', "1: Result := Result and (C = '{');", "38: Result := Result and (C = '}');",
+            "10, 15, 20, 25: Result := Result and (C = '-');",
+            "Result := Result and (((C >= '0') and (C <= '9')) or ((C >= 'a') and (C <= 'f')) or ((C >= 'A') and (C <= 'F')));")) {
+        Assert-True ($rule -ccontains $needed) "IsClassId lacks: $needed"
+    }
+}
+
+Test-Case 'the_keys_are_named_from_the_checked_id' {
+    $lines = Get-IssLines
+    foreach ($constant in "ClassKeyPrefix = 'SOFTWARE\Classes\CLSID\';",
+        "CategoryEntryPrefix = 'SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\';") {
+        Assert-Equal 1 @($lines | Where-Object { $_.Trim() -ceq $constant }).Count "the constant $constant"
+    }
+    foreach ($pair in @(@('function ClassKey: String;', 'Result := ClassKeyPrefix + CameraClassId;'),
+            @('function CategoryEntry: String;', 'Result := CategoryEntryPrefix + CameraClassId;'))) {
+        $body = Get-IssFunction $lines $pair[0]
+        $assignments = @($body | Where-Object { $_ -match ':=' })
+        Assert-Equal $pair[1] ($assignments -join '|') "the assignments of $($pair[0])"
+    }
+    $body = Get-IssFunction $lines 'function CameraClassId: String;'
+    $id = @($body | Where-Object { $_ -match ':=' })
+    Assert-True ($id.Count -ge 1 -and $id[0] -ceq 'Result := ClassId;') "CameraClassId starts from ClassId: $($id -join ' | ')"
+    # A test build's stand-in is taken only when it is no class id, so no
+    # value can choose a real key to delete.
+    $standIn = "if RegQueryStringValue(HKLM64, 'SOFTWARE\GarimTest', 'ClassIdIs', StandIn) and not IsClassId(StandIn) then"
+    Assert-True ($body -ccontains $standIn) "CameraClassId lacks: $standIn"
+    Assert-Equal 'Result := ClassId;|Result := StandIn;' ($id -join '|') 'the assignments of CameraClassId'
+}
+
+Test-Case 'the_stand_in_class_id_is_only_ever_1234' {
+    # Under a test build the value ClassIdIs names the keys the build reads;
+    # it removes nothing by them. The device tests set it only to a text that
+    # is no class id.
+    $lines = Read-SourceLines (Join-Path $PSScriptRoot 'installer.tests.ps1')
+    $sets = @($lines | Where-Object { $_.Contains('ClassIdIs') })
+    Assert-Equal 1 $sets.Count "lines of installer.tests.ps1 that name ClassIdIs: $($sets -join ' | ')"
+    Assert-Equal "function Set-StandInClassId { Set-Value '64' 'SOFTWARE\GarimTest' 'ClassIdIs' '{1234}' 'String' }" $sets[0] 'the one line'
 }
 
 # The addresses on a line that are not on $Allowed and not the loopback
