@@ -812,7 +812,8 @@ mod tests {
         assert_eq!(g[1], [0, 0, 2]);
     }
 
-    /// The measuring blur equals the product's (its verbatim copy) in every
+    /// The measuring blur equals the product's (main's, through
+    /// `blur_for_measure`) in every
     /// value's bits, at both sizes, on the hand patterns (a single one, a
     /// column and a row edge, the gaps, a constant), on planes with NaN,
     /// both infinities, 2.0 and -1.0 scattered over a ramp, and on
@@ -854,8 +855,10 @@ mod tests {
             for p in set {
                 let mut measuring = p.clone();
                 blur_121_in_place(&mut measuring, w, h);
+                // Main's own `blur_probabilities`, through the wrapper, not
+                // the copy: the run that lets the copy go (matte-bounds).
                 let mut product = p.clone();
-                product_copy::blur_probabilities(&mut product, w, h);
+                garim_app::pipeline::matte_measure::blur_for_measure(&mut product, w, h);
                 assert!(
                     measuring
                         .iter()

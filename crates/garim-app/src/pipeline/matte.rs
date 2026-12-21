@@ -635,6 +635,10 @@ impl MatteStore {
                 .max_by_key(|(_, slot)| slot.stamp().map(FrameStamp::sequence))?;
             out.get_mut(size)?.copy_from(slot).then_some(size)
         });
+        // MEASURING BRANCH, never merged: the frame and the matte offered for it.
+        if let Some(hook) = measure::age_hook() {
+            hook(frame, found.and_then(|size| out.get(size)?.stamp()));
+        }
         for (size, matte) in out.iter_mut().enumerate() {
             if found != Some(size) && matte.stamp().is_some() {
                 matte.clear();
@@ -1065,6 +1069,262 @@ impl<S: Segment> Taken<'_, S> {
     }
 }
 
+/// MEASURING BRANCH (`measure/matte-bounds`, carried from
+/// `measure/matte-temporal`), never merged: two hooks through which
+/// `replay_measure` reads each matte step's raw probabilities and alpha and
+/// each composed frame's matte, and two wrappers that let it run the
+/// product's own blur and smoothstep. Hooks are plain function pointers set
+/// once before the loop starts. With no step hook set, nothing here is
+/// copied or timed; with one, the raw probabilities are copied into
+/// `measure::keep_raw`'s buffer (sized once, `SEGMENT_MAX_LEN`). The
+/// product's chain is main's (blur, then smoothstep; no temporal blend):
+/// the rule variables and their functions below are kept for the harness's
+/// earlier tables and tests and are not consulted by the chain, and
+/// `Step::today` is always `None`.
+#[expect(missing_docs, reason = "measurement branch, never merged")]
+pub mod measure {
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+    use std::time::Duration;
+
+    use garim_core::FrameStamp;
+    use garim_vision::{SEGMENT_MAX_LEN, SegmenterKind};
+
+    /// The temporal rule (`GARIM_MEASURE_MATTE_TEMPORAL`).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Rule {
+        /// `ema:k`: `s = (1 - w) p + w s_prev`, `w = k^(dt / T)`; today's
+        /// is `ema:0.75`. Held as the exponent that turns today's
+        /// `0.75^(dt / T)` into `k^(dt / T)`.
+        Ema { kept: f32, exponent: f32 },
+        /// `none`: `s = p`.
+        None,
+        /// `uncertain:r`: `s = p + (s_prev - p) u(p) r`, per run (no time
+        /// weighting), with `u = 1 - (1 - H)^2`: NOT what MediaPipe's code
+        /// runs (its polynomial is `H^2`); kept to repeat the first
+        /// measurement.
+        Uncertain(f32),
+        /// `entropy2:r`: `s = p + (s_prev - p) k`, `k = (H(p)^2 r)^(dt / T)`,
+        /// H the binary entropy in bits of p clamped to [0, 1] (MediaPipe's
+        /// `SegmentationSmoothingCalculator` computes `H^2` by a
+        /// polynomial; here it is computed directly).
+        Entropy2(f32),
+    }
+
+    /// The rule and the smoothstep's bounds of this process.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Config {
+        pub rule: Rule,
+        pub bounds: (f32, f32),
+    }
+
+    /// `ema:0.75` and `(0.10, 0.50)`: the rule of the first measurement.
+    const TODAY: Config = Config {
+        rule: Rule::Ema {
+            kept: 0.75,
+            exponent: 1.0,
+        },
+        bounds: (0.10, 0.50),
+    };
+
+    /// Parses the two variables' values (`None`: unset). An unparsable
+    /// value is the first measurement's default.
+    pub fn parse(temporal: Option<&str>, bounds: Option<&str>) -> Config {
+        let rule = match temporal.map(|word| word.split_once(':').unwrap_or((word, ""))) {
+            Some(("none", _)) => Rule::None,
+            Some(("ema", k)) => match k.parse::<f32>() {
+                Ok(kept) if kept > 0.0 && kept < 1.0 => Rule::Ema {
+                    kept,
+                    exponent: (f64::from(kept).ln() / 0.75f64.ln()) as f32,
+                },
+                _ => TODAY.rule,
+            },
+            Some(("uncertain", r)) => match r.parse::<f32>() {
+                Ok(ratio) if (0.0..=1.0).contains(&ratio) => Rule::Uncertain(ratio),
+                _ => TODAY.rule,
+            },
+            Some(("entropy2", r)) => match r.parse::<f32>() {
+                Ok(ratio) if (0.0..=1.0).contains(&ratio) => Rule::Entropy2(ratio),
+                _ => TODAY.rule,
+            },
+            _ => TODAY.rule,
+        };
+        let bounds = bounds
+            .and_then(|word| word.split_once(','))
+            .and_then(|(low, high)| Some((low.trim().parse().ok()?, high.trim().parse().ok()?)))
+            .filter(|&(low, high): &(f32, f32)| low < high)
+            .unwrap_or(TODAY.bounds);
+        Config { rule, bounds }
+    }
+
+    /// The variables as read once (printed in the harness's summary; not
+    /// consulted by the chain).
+    pub fn config() -> Config {
+        static CONFIG: OnceLock<Config> = OnceLock::new();
+        *CONFIG.get_or_init(|| {
+            let read = |name| std::env::var(name).ok();
+            let temporal = read("GARIM_MEASURE_MATTE_TEMPORAL");
+            let bounds = read("GARIM_MEASURE_MATTE_SMOOTHSTEP");
+            parse(temporal.as_deref(), bounds.as_deref())
+        })
+    }
+
+    /// The first measurement's uncertainty: `1 - (1 - e(p))^2` with `e`
+    /// the binary entropy in bits, so 1 at p = 0.5 and 0 at 0 and 1.
+    pub fn uncertainty(p: f32) -> f32 {
+        if p <= 0.0 || p >= 1.0 || p.is_nan() {
+            return 0.0;
+        }
+        let entropy = -(p * p.ln() + (1.0 - p) * (1.0 - p).ln()) / std::f32::consts::LN_2;
+        (1.0 - (1.0 - entropy) * (1.0 - entropy)).clamp(0.0, 1.0)
+    }
+
+    /// p clamped to [0, 1]; NaN reads as 0 (background).
+    pub fn clamped(p: f32) -> f32 {
+        if p.is_nan() { 0.0 } else { p.clamp(0.0, 1.0) }
+    }
+
+    /// `H(p)^2`, H the binary entropy in bits of `clamped(p)`: 1 at 0.5,
+    /// exactly 0 at 0 and 1.
+    pub fn entropy_squared(p: f32) -> f32 {
+        let p = clamped(p);
+        if p <= 0.0 || p >= 1.0 {
+            return 0.0;
+        }
+        let entropy = -(p * p.log2() + (1.0 - p) * (1.0 - p).log2());
+        entropy * entropy
+    }
+
+    /// One `entropy2:r` step of one value over `periods` periods of
+    /// 1/30 s: `s = p + (s_prev - p) (H(p)^2 r)^periods`, p clamped.
+    pub fn entropy2_step(p: f32, previous: f32, ratio: f32, periods: f32) -> f32 {
+        let p = clamped(p);
+        let kept = (entropy_squared(p) * ratio).powf(periods);
+        p + (previous - p) * kept
+    }
+
+    /// One matte step, as the hook sees it.
+    pub struct Step<'a> {
+        pub stamp: FrameStamp,
+        pub kind: SegmenterKind,
+        /// Always `None` on main's chain (no temporal blend).
+        pub today: Option<f32>,
+        /// The model's probabilities of this run as the model gave them,
+        /// BEFORE the product's blur (uncleaned), the kind's length.
+        pub probabilities: &'a [f32],
+        /// The product's matte: the blur, then the smoothstep at the kind's
+        /// bounds (on `measure/matte-temporal` it was unblurred), the
+        /// kind's length.
+        pub alpha: &'a [u8],
+        /// The blur and the smoothstep, not the model's run nor the copy.
+        pub took: Duration,
+    }
+
+    pub type StepHook = fn(&Step<'_>);
+    /// The frame composed and the matte offered for it (`None`: none).
+    pub type AgeHook = fn(FrameStamp, Option<FrameStamp>);
+
+    static STEP: OnceLock<StepHook> = OnceLock::new();
+    static AGE: OnceLock<AgeHook> = OnceLock::new();
+
+    /// Sets both hooks once, before any loop starts; a second call is
+    /// ignored.
+    pub fn set_hooks(step: StepHook, age: AgeHook) {
+        let _ = STEP.set(step);
+        let _ = AGE.set(age);
+    }
+
+    pub(super) fn step_hook() -> Option<StepHook> {
+        STEP.get().copied()
+    }
+
+    pub(super) fn age_hook() -> Option<AgeHook> {
+        AGE.get().copied()
+    }
+
+    /// The step hook's copy of the raw probabilities: the measuring
+    /// module's own buffer, so the product's `MatteBuffers` is unchanged.
+    static RAW: Mutex<Vec<f32>> = Mutex::new(Vec::new());
+
+    /// Copies `probabilities` into [`RAW`] and returns it locked. Sized to
+    /// `SEGMENT_MAX_LEN` on the first call (the one allocation); a slice
+    /// longer than that is cut to it. A poisoned lock (a hook that
+    /// panicked) is entered through its inner value.
+    pub(super) fn keep_raw(probabilities: &[f32]) -> MutexGuard<'static, Vec<f32>> {
+        let mut raw = RAW.lock().unwrap_or_else(PoisonError::into_inner);
+        if raw.len() < SEGMENT_MAX_LEN {
+            raw.resize(SEGMENT_MAX_LEN, 0.0);
+        }
+        let length = probabilities.len().min(SEGMENT_MAX_LEN);
+        raw[..length].copy_from_slice(&probabilities[..length]);
+        raw
+    }
+
+    /// The product's blur (`blur_probabilities`), in place, for the
+    /// measuring tool.
+    pub fn blur_for_measure(p: &mut [f32], width: usize, height: usize) {
+        super::blur_probabilities(p, width, height);
+    }
+
+    /// The product's smoothstep (`matte_alpha`) at any bounds, for the
+    /// measuring tool.
+    pub fn alpha_for_measure(p: &[f32], alpha: &mut [u8], (low, high): (f32, f32)) {
+        super::matte_alpha(p, alpha, (low, high));
+    }
+
+    /// Candidate C's blur (`matte-edge-product-plan.md`, draft 2): a
+    /// separable 1-2-1 kernel on the `width` by `height` field `p`, IN
+    /// PLACE, across then down, the borders clamped, every value
+    /// cleaned first as the product's `blur_probabilities` cleans it (NaN
+    /// 0, the rest clamped to [0, 1]) and under the same guard (a slice
+    /// that is not `width * height` long is left as it is). Each pass is
+    /// `(left + 2 * centre + right) * 0.25` (sums, then one
+    /// multiplication), the product's arithmetic in the product's order.
+    /// The scratch is two rows on the stack; nothing is allocated. To be
+    /// removed with `step1::product_copy` once the bit-for-bit test has run
+    /// against main's [`blur_for_measure`].
+    pub fn blur_121_in_place(p: &mut [f32], width: usize, height: usize) {
+        const ROW: usize = garim_vision::SEGMENT_WIDTH;
+        debug_assert!(width > 0 && height > 0 && width <= ROW);
+        debug_assert_eq!(p.len(), width * height);
+        if width == 0 || height == 0 || width > ROW || p.len() != width * height {
+            return;
+        }
+        for v in p.iter_mut() {
+            *v = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+        }
+        for row in p.chunks_exact_mut(width) {
+            let mut left = row[0];
+            for x in 0..width {
+                let centre = row[x];
+                let right = row[(x + 1).min(width - 1)];
+                row[x] = (left + 2.0 * centre + right) * 0.25;
+                left = centre;
+            }
+        }
+        let (mut above, mut centre) = ([0.0f32; ROW], [0.0f32; ROW]);
+        above[..width].copy_from_slice(&p[..width]);
+        for y in 0..height {
+            centre[..width].copy_from_slice(&p[y * width..(y + 1) * width]);
+            let below_y = (y + 1).min(height - 1);
+            for x in 0..width {
+                let below = if below_y == y {
+                    centre[x]
+                } else {
+                    p[below_y * width + x]
+                };
+                p[y * width + x] = (above[x] + 2.0 * centre[x] + below) * 0.25;
+            }
+            above[..width].copy_from_slice(&centre[..width]);
+        }
+    }
+
+    /// The product's `matte_alpha` with the product's bounds, for the
+    /// measuring branch's bench and harness.
+    pub fn matte_alpha_of(probabilities: &[f32], alpha: &mut [u8], kind: SegmenterKind) {
+        super::matte_alpha(probabilities, alpha, super::smoothstep_bounds(kind));
+    }
+}
+
 /// Makes the matte of `stamp`'s frame from this run's probabilities and
 /// stores it: the probabilities are blurred in place
 /// ([`blur_probabilities`]), then the smoothstep of each is the matte
@@ -1081,6 +1341,13 @@ fn matte_and_store(
 ) {
     after_run_seam();
     let length = kind.len();
+    // MEASURING BRANCH, never merged: only while a step hook is set, the raw
+    // probabilities are copied before the blur overwrites them, and the
+    // clock is read after the copy, so `took` is the blur and the smoothstep.
+    let measuring = measure::step_hook().map(|hook| {
+        let raw = measure::keep_raw(&buffers.probabilities[..length]);
+        (hook, raw, std::time::Instant::now())
+    });
     blur_probabilities(
         &mut buffers.probabilities[..length],
         kind.width(),
@@ -1092,6 +1359,16 @@ fn matte_and_store(
         work.alpha_mut(),
         smoothstep_bounds(kind),
     );
+    if let Some((hook, raw, began)) = measuring {
+        hook(&measure::Step {
+            stamp,
+            kind,
+            today: None,
+            probabilities: &raw[..length],
+            alpha: &work.alpha()[..length],
+            took: began.elapsed(),
+        });
+    }
     work.commit(stamp);
     store.put(work, store_count);
 }

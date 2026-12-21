@@ -287,6 +287,7 @@
 
 mod args;
 mod delay;
+mod edge;
 mod export;
 mod fault;
 mod frames;
@@ -295,7 +296,9 @@ mod matte;
 mod plan;
 mod rows;
 mod stands;
+mod step1;
 mod tag;
+mod temporal;
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -791,6 +794,9 @@ impl<D: Detect> Detect for SeeingDetector<D> {
         };
         let read = plan::index_of(frame);
         let index = read.map_or(u32::MAX, u32::from);
+        // MEASURING BRANCH, never merged: the capture sequence of each clip
+        // frame, read from its corner tag, for the edge stills.
+        temporal::note_frame(frame.sequence(), index);
         self.seen.current.store(index, Ordering::Relaxed);
         self.seen.runs.store(0, Ordering::Relaxed);
         // A crop is kept for the current frame only: the last frame's runs
@@ -2372,8 +2378,24 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), Failure> {
         .map(|time| time.saturating_sub(start))
         .collect();
     let frames = paths.len();
+    // MEASURING BRANCH, never merged: the matte's temporal step, with
+    // --background.
+    if options.background.is_some() {
+        temporal::start();
+    }
+    // MEASURING BRANCH, never merged: the frame files, for the edge stills.
+    let edge_paths = edge::asked().map(|_| paths.clone());
+    let step1_paths = step1::asked().map(|_| paths.clone());
     let measured = measure(&options, (paths, offsets), export_dir, segmenter)?;
-    out.write_all(report(&options, frames, &measured).as_bytes())?;
+    let text = report(&options, frames, &measured);
+    out.write_all(text.as_bytes())?;
+    out.write_all(temporal::finish().as_bytes())?;
+    if let Some(paths) = edge_paths {
+        out.write_all(temporal::edge_lines(&text, &paths, options.start_at).as_bytes())?;
+    }
+    if let Some(paths) = step1_paths {
+        out.write_all(temporal::step1_lines(&paths).as_bytes())?;
+    }
     // A stage that stopped the run is its cause, before a stall it led to.
     match (measured.readings.stopped_by, measured.feed.lockstep_end) {
         (Some(error), _) => Err(Failure::Stopped(error)),
