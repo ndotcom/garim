@@ -109,7 +109,9 @@
 //! `PASS_LEASE + TICK` (under one, see the next paragraph); no release
 //! debounce is added on top (ADR-0012 rule 3). The lease works only if the
 //! window runs a full pass at least once per `PASS_LEASE` while it is
-//! shown; the window asks for a repaint about every 33 ms while shown. A
+//! shown; the window asks for a repaint at least every 500 ms while shown
+//! (the tray's poll, which every pass asks for; about every 33 ms while
+//! the camera's pace is needed), half the lease. A
 //! visible window that went idle without passes would stop the camera, and
 //! each pass after that would re-arm a failed start.
 //!
@@ -966,7 +968,13 @@ struct Shared {
     /// Whether a panic of the source's `readers` was logged: once for the
     /// keeper's life, since the source outlives every loop.
     readers_panic_logged: AtomicBool,
+    /// Called after every write of the phase, with no lock of the keeper
+    /// held ([`Keeper::set_wake`]); `None` until set.
+    wake: Mutex<Option<Wake>>,
 }
+
+/// The window's wake: it only asks for a repaint.
+type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// A loop's [`Started::reopening`].
 type Reopening = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -1199,7 +1207,9 @@ pub struct NeedsShown {
 /// the window is `shown` or no switch of `needs` is on; else a copy with
 /// "show as is" replaced by the strong blur under `needs.as_is` and
 /// covering off by covering on under `needs.covering_off`. No other field
-/// is read or written. Pure.
+/// is read or written. Pure. [`bare_may_be_sent`] is defined by this
+/// function, so widening what it replaces widens that answer, and with it
+/// the window's pace, too.
 pub(crate) fn effective(
     settings: pipeline::Settings,
     shown: bool,
@@ -1217,6 +1227,19 @@ pub(crate) fn effective(
         given.covering = Covering::On;
     }
     given
+}
+
+/// Whether a bare face may be sent under these settings: "show as is" as
+/// the face-lost setting, or covering off. On every system, with or without
+/// a loop. Defined through [`effective`] (true when it would replace a
+/// setting for a window not shown, with both switches on), so that the
+/// two cannot name different settings.
+pub(crate) fn bare_may_be_sent(settings: &pipeline::Settings) -> bool {
+    let both = NeedsShown {
+        as_is: true,
+        covering_off: true,
+    };
+    effective(*settings, false, both) != *settings
 }
 
 /// The one place that writes a running loop's settings: the user's, or the
@@ -1666,6 +1689,21 @@ impl Keeper {
         }
     }
 
+    /// Replaces the hook called after every write of the loop's phase
+    /// (a start begins, runs or fails; a stop begins or ends), from the
+    /// keeper's thread, with no lock of the keeper held, whether or not the
+    /// phase differs from the one before: a failed start's Idle carries the
+    /// error the window shows. It must only ask for a repaint, so that a
+    /// window drawn at the tray's poll shows the new phase at once. Until
+    /// set, a phase change wakes nobody.
+    pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .shared
+            .wake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(wake);
+    }
+
     /// A pass of the window's user interface thread began at `now`, drawn
     /// or not; the window calls it at the top of every pass, before
     /// [`Keeper::shown`] or [`Keeper::not_shown`]. Under a stall bound
@@ -2059,6 +2097,7 @@ impl Shared {
             reopen_panic_logged: AtomicBool::new(false),
             reopening_panic_logged: AtomicBool::new(false),
             readers_panic_logged: AtomicBool::new(false),
+            wake: Mutex::new(None),
         }
     }
 
@@ -2136,6 +2175,21 @@ impl Shared {
         state.changes = state.changes.wrapping_add(1);
         drop(state);
         self.changed.notify_all();
+    }
+
+    /// [`Shared::announce`] for a write of the phase, then the window's
+    /// wake, if set, with no lock of the keeper held (the wake is copied out
+    /// under its own lock, which is released before the call).
+    fn announce_phase(&self, state: MutexGuard<'_, State>) {
+        self.announce(state);
+        let wake = self
+            .wake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(wake) = wake {
+            wake();
+        }
     }
 }
 
@@ -2900,7 +2954,7 @@ fn start(
         state.handed = Some(given);
         state.loop_settings = None;
         let copied = (given, state.retries, state.camera.clone(), carrier);
-        shared.announce(state);
+        shared.announce_phase(state);
         copied
     };
     let for_a_reader = carrier == Carrier::Reader;
@@ -3029,7 +3083,7 @@ fn publish(
     state.started_on = Some(started_on.clone());
     state.reader_last_known = reader_known_at;
     state.phase = Phase::Running;
-    shared.announce(state);
+    shared.announce_phase(state);
     Current {
         camera,
         reopen,
@@ -3087,7 +3141,7 @@ fn stop(shared: &Shared, running: Current) {
         }
         state.phase = Phase::Idle;
         let taken = (state.status.take(), state.loop_settings.take());
-        shared.announce(state);
+        shared.announce_phase(state);
         taken
     };
     drop((kept_handle, kept_settings, handle));
@@ -3116,7 +3170,7 @@ fn begin_stopping(shared: &Shared) -> TakenAtStop {
         state.signals.take(),
         state.reopening.take(),
     );
-    shared.announce(state);
+    shared.announce_phase(state);
     taken
 }
 
@@ -3168,7 +3222,7 @@ fn failed(
     if let Some(access) = access {
         state.access = access;
     }
-    shared.announce(state);
+    shared.announce_phase(state);
     failed
 }
 
@@ -4387,6 +4441,26 @@ mod tests {
     const COVERINGS: [garim_core::Covering; 2] =
         [garim_core::Covering::On, garim_core::Covering::Off];
 
+    /// A new variant fails to compile here until the lists and tables are updated.
+    fn index_in_lists(
+        face_lost: garim_core::FaceLostSetting,
+        covering: garim_core::Covering,
+    ) -> (usize, usize) {
+        use garim_core::Covering::{Off, On};
+        use garim_core::FaceLostSetting::{Freeze, ShowAsIs, StrongBlur, WholeFrameCover};
+        let face_lost = match face_lost {
+            StrongBlur => 0,
+            WholeFrameCover => 1,
+            ShowAsIs => 2,
+            Freeze => 3,
+        };
+        let covering = match covering {
+            On => 0,
+            Off => 1,
+        };
+        (face_lost, covering)
+    }
+
     /// Every face-lost setting with every covering value, on the default
     /// settings otherwise.
     fn every_setting() -> impl Iterator<Item = pipeline::Settings> {
@@ -4439,6 +4513,55 @@ mod tests {
                 let got = effective(settings, false, needs).covering;
                 assert_eq!(got, expected, "{settings:?}, {needs:?}");
             }
+        }
+    }
+
+    #[test]
+    fn bare_may_be_sent_is_show_as_is_or_covering_off() {
+        use garim_core::Covering::{Off, On};
+        use garim_core::FaceLostSetting::{Freeze, ShowAsIs, StrongBlur, WholeFrameCover};
+        let base = crate::settings::UserSettings::default().pipeline(false);
+        let table = [
+            (StrongBlur, On, false),
+            (StrongBlur, Off, true),
+            (WholeFrameCover, On, false),
+            (WholeFrameCover, Off, true),
+            (ShowAsIs, On, true),
+            (ShowAsIs, Off, true),
+            (Freeze, On, false),
+            (Freeze, Off, true),
+        ];
+        assert_eq!(table.len(), FACE_LOST.len() * COVERINGS.len(), "every row");
+        for (face_lost, covering, expected) in table {
+            let settings = pipeline::Settings {
+                face_lost,
+                covering,
+                ..base
+            };
+            assert_eq!(bare_may_be_sent(&settings), expected, "{settings:?}");
+        }
+        for (i, face_lost) in FACE_LOST.into_iter().enumerate() {
+            for (j, covering) in COVERINGS.into_iter().enumerate() {
+                assert_eq!(index_in_lists(face_lost, covering), (i, j));
+            }
+        }
+        // The answer reads only the two gated fields: other fields away
+        // from their defaults change nothing.
+        let mut other = base;
+        other.margin = garim_core::CoverMargin::VeryGenerous;
+        other.render.background = garim_render::BackgroundEffect::Blur;
+        assert_ne!(other, base);
+        for (face_lost, covering, expected) in [
+            (ShowAsIs, On, true),
+            (StrongBlur, On, false),
+            (StrongBlur, Off, true),
+        ] {
+            let settings = pipeline::Settings {
+                face_lost,
+                covering,
+                ..other
+            };
+            assert_eq!(bare_may_be_sent(&settings), expected, "{settings:?}");
         }
     }
 
