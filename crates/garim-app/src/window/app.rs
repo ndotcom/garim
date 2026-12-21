@@ -4263,8 +4263,8 @@ impl App {
         // a pass drawn while the toolkit reports the window not visible does
         // not count as shown: the logic pass before it said "not shown", and
         // the last call would otherwise flip the loop's settings back twice
-        // a frame. Elsewhere such a pass counts as shown, as it always has,
-        // so a wrong report of the toolkit's cannot take the camera away.
+        // a frame. With no switch on, such a pass counts as shown, so a
+        // wrong report of the toolkit's cannot take the camera away.
         let needs = platform::needs_shown(self.system);
         let gated = needs.as_is || needs.covering_off;
         let count_shown = !(gated && self.visible(reported) == Some(false));

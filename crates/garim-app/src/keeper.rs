@@ -4533,8 +4533,26 @@ mod tests {
         assert_eq!(crate::pipeline::tests::settings_of(&handle), marker);
     }
 
-    /// The margin and the render settings come out as they went in, under
-    /// every switch, shown or not.
+    /// The call itself stores the default into the running loop: when
+    /// `not_shown` returns, the loop's settings already say the strong
+    /// blur, whatever the keeper's thread has done since.
+    #[test]
+    fn not_shown_stores_the_default_into_the_loop_before_it_returns() {
+        let mut user = crate::settings::UserSettings::default().pipeline(false);
+        user.face_lost = garim_core::FaceLostSetting::ShowAsIs;
+        let keeper = running_idle(true, user, BOTH);
+        let handle = keeper.shared.lock().loop_settings.clone();
+        let handle = handle.expect("premise: the running loop's handle");
+        let before = crate::pipeline::tests::settings_of(&handle).face_lost;
+        assert_eq!(before, garim_core::FaceLostSetting::ShowAsIs, "premise");
+        keeper.not_shown();
+        let after = crate::pipeline::tests::settings_of(&handle).face_lost;
+        assert_eq!(after, garim_core::FaceLostSetting::StrongBlur);
+    }
+
+    /// Every field but the two gated ones comes out as it went in, under
+    /// every switch, shown or not: with those two put back to the user's
+    /// values, the result is the user's settings.
     #[test]
     fn effective_touches_no_other_field() {
         let mut user = crate::settings::UserSettings::default().pipeline(false);
@@ -4545,8 +4563,12 @@ mod tests {
         for needs in SWITCHES {
             for shown in [false, true] {
                 let got = effective(user, shown, needs);
-                assert_eq!(got.margin, user.margin, "{needs:?}, {shown}");
-                assert_eq!(got.render, user.render, "{needs:?}, {shown}");
+                let restored = pipeline::Settings {
+                    face_lost: user.face_lost,
+                    covering: user.covering,
+                    ..got
+                };
+                assert_eq!(restored, user, "{needs:?}, {shown}");
             }
         }
     }

@@ -302,9 +302,10 @@ impl NeutralCounts {
 }
 
 /// Counts for the log of how late the loop runs, and of the pairs it did
-/// not send because covering was switched on again or "show as is" no
-/// longer held; kept by the output thread. It also carries the background effect's two frame counts for
-/// the "loop stopped" line.
+/// not send because covering was switched on again or the face-lost
+/// setting was other than the "show as is" they were planned under; kept
+/// by the output thread. It also carries the background effect's two frame
+/// counts for the "loop stopped" line.
 /// Buckets are by length: [up to 0.5 s, up to 1 s, longer or not computable].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timing {

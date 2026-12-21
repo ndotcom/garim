@@ -1574,11 +1574,11 @@ fn a_drawn_pass_reported_not_visible_does_not_open_the_gate_under_a_switch() {
     );
 }
 
-/// With no switch on (macOS), such a pass counts as shown, as it always
-/// has: a toolkit that wrongly reports a window in view as not visible
-/// does not take its camera away there.
+/// With no switch on (macOS), such a pass counts as shown: a toolkit that
+/// wrongly reports a window in view as not visible does not take its
+/// camera away there.
 #[test]
-fn without_a_switch_a_drawn_pass_reported_not_visible_counts_as_shown_as_today() {
+fn without_a_switch_a_drawn_pass_reported_not_visible_counts_as_shown() {
     let ctx = themed();
     let (mut app, starts) = counted(System::Macos);
     full(&ctx, &mut app, Some(false), false);

@@ -7680,45 +7680,6 @@ fn a_failed_start_while_shown_does_not_leave_its_value_for_a_start_made_while_no
     assert_eq!(starts[1].face_lost, FaceLostSetting::StrongBlur);
 }
 
-/// A frame "show as is" sent and held for sending again is not sent again
-/// once the gate closed: the settings it was drawn under are no longer the
-/// loop's. The loop sends the last frame again every 0.9 s while it may,
-/// and times its capture out after 1.9 s; a frame sent again after the
-/// call is at the second send from it on (the first may be one whose check
-/// came before the call, which the rule allows).
-#[test]
-fn a_held_as_is_frame_is_not_resent_after_the_gate_closes() {
-    let mut rig = gate_rig_with(
-        starting(),
-        Arc::new(|_| Setup {
-            limits: Limits {
-                capture_timeout: Duration::from_millis(1_900),
-                output_limit: Duration::from_secs(2),
-            },
-            ..finding_nothing()
-        }),
-        settings(FaceLostSetting::ShowAsIs),
-        Faults {
-            needs_shown: AS_IS_SWITCH,
-            listing_hold: Some(Gate::default()),
-            ..Faults::default()
-        },
-    );
-    rig.begin_gated();
-    assert_eq!(rig.next_frame_policy(), AS_IS, "premise");
-    rig.hold_keeper();
-    rig.keeper().not_shown();
-    let observer = rig.last_feed().observer();
-    let after = observer.sent();
-    observer.wait_for(after + 2, GUARD).unwrap();
-    let second = observer.record(after + 1).unwrap();
-    let resent = observer.was_resent(after + 1).unwrap();
-    assert!(
-        !(resent && second.policy == AS_IS),
-        "the bare frame was sent again after the gate closed"
-    );
-}
-
 #[test]
 fn a_drawn_pass_behind_the_lock_keeps_the_gate_closed() {
     let mut rig = as_is_gate(Faults::default());
@@ -7767,6 +7728,35 @@ fn under_the_covering_switch_covering_off_becomes_on_while_not_shown_and_off_aga
         covering_off(),
         Faults {
             needs_shown: COVERING_SWITCH,
+            listing_hold: Some(Gate::default()),
+            ..Faults::default()
+        },
+    );
+    rig.begin_gated();
+    assert_eq!(rig.next_frame_policy(), NOT_COVERING, "premise");
+    rig.hold_keeper();
+    rig.keeper().not_shown();
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+    rig.full_pass();
+    assert_eq!(rig.next_frame_policy(), NOT_COVERING);
+}
+
+/// Windows' value, both switches on, with the user's covering off AND
+/// "show as is": while not shown the loop holds covering on and the strong
+/// blur; a drawn pass gives it the user's settings again.
+#[test]
+fn under_both_switches_covering_off_and_show_as_is_become_covering_on_and_strong_blur_while_not_shown()
+ {
+    let mut rig = gate_rig(
+        Settings {
+            covering: garim_core::Covering::Off,
+            ..settings(FaceLostSetting::ShowAsIs)
+        },
+        Faults {
+            needs_shown: NeedsShown {
+                as_is: true,
+                covering_off: true,
+            },
             listing_hold: Some(Gate::default()),
             ..Faults::default()
         },

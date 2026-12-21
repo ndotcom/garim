@@ -324,14 +324,14 @@ fn held_to_output_limit(pair: &Pair, current: Settings) -> bool {
 /// Why a pair planned to send a bare face is skipped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Skip {
-    /// Planned with covering off; covering is on now.
+    /// Planned with covering off; the current settings say covering on.
     NotCovering,
-    /// Planned "show as is"; the face-lost setting is no longer that.
+    /// Planned "show as is"; the current face-lost setting is another.
     AsIs,
 }
 
 /// Whether `pair` was planned to send a bare face under a setting that
-/// `current`, the settings this thread just read, no longer holds: planned
+/// `current`, the settings this thread just read, does not hold: planned
 /// with covering off while covering is on, or "show as is" while the
 /// face-lost setting is something else (whatever `covering` is). Such a
 /// pair is skipped, never sent (ADR-0004, amendment of 2026-12-13). A pair
@@ -1032,7 +1032,7 @@ where
     /// built. The third value is check 2 of the rule on bare pairs: the
     /// shared settings are read again after the draw, and a pair planned
     /// with covering off, or "show as is", is not offered to the preview or
-    /// published once they no longer hold that setting
+    /// published when they do not hold that setting
     /// ([`planned_bare_now_unwanted`]; the transport then has nothing of it
     /// to send again). A change that lands after this read lets that one
     /// frame out.

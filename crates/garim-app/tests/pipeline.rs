@@ -7996,8 +7996,8 @@ fn a_failed_landmark_build_under_covering_off_is_the_neutral_frame() {
 // ---------------------------------------------------------------------------
 // "Show as is" withdrawn while pairs planned under it wait (the keeper's gate
 // of the settings that need the window shown; ADR-0004, the extension of the
-// amendment of 2026-12-13). A pair planned "show as is" is not sent once the
-// loop's face-lost setting is no longer that: checked when the pair is taken
+// amendment of 2026-12-13). A pair planned "show as is" is not sent while the
+// loop's face-lost setting is another: checked when the pair is taken
 // and again before it is offered to the preview and published. Nothing is
 // detected, so every frame past the start-up wait is `FaceNotFound` under
 // the setting it was planned with.
@@ -8156,7 +8156,7 @@ fn a_capture_error_pair_is_planned_neutral_after_show_as_is_and_after_covering_o
 /// The covering rule's two skips are counted as covering skips, and none
 /// as a "show as is" one.
 #[test]
-fn the_covering_skip_counts_as_before() {
+fn a_covering_skip_is_counted_as_a_covering_skip() {
     let harness = switched_on_while_frame_k_waits();
     let status = harness.wait_status(|status| status.timing.skipped_not_covering == 2);
     assert_eq!(status.timing.skipped_as_is, 0);
