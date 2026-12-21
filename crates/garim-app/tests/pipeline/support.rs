@@ -13,8 +13,9 @@
 //!
 //! Pacing (no sleep, no clock): deliver one frame, wait on the observer
 //! until one more frame was sent, assert, deliver the next. The guard of
-//! every wait (the unbounded holds of the preparation and the segmenter
-//! aside) only fails a test that would otherwise hang.
+//! every wait of the test thread only fails a test that would otherwise
+//! hang; a scripted stage's hold has no guard and lasts until the test
+//! releases it.
 
 use std::num::NonZeroU8;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -46,9 +47,9 @@ use garim_vcam::{ReaderCount, SessionState, Signals, VirtualCamera as _};
 use garim_vision::hooks::{FaceSpec, eye_distances, plausible_face};
 use garim_vision::{Detection, LandmarkCrop, SegmenterKind};
 
-/// Bounds every wait; reaching it fails the test. The holds of the
-/// preparation and of the segmenter are not bounded by it; see
-/// `Probe::hold_until_released`.
+/// Bounds every wait of the test thread; reaching it fails the test. No
+/// hold of a scripted stage is bounded by it, or by anything else; see
+/// `Probe::hold`.
 pub const GUARD: Duration = Duration::from_secs(5);
 
 pub const WIDTH: u32 = 128;
@@ -828,37 +829,22 @@ impl Probe {
         });
     }
 
-    /// Blocks until the test releases this hold.
+    /// Blocks the scripted stage's thread until the test releases this
+    /// hold ([`Probe::release`] or `release_all`); no time ends it. The
+    /// product catches a panic on its threads and answers it (a detector's
+    /// or landmarker's restarts the stages and makes inference unavailable,
+    /// a cover's drops the frame and rebuilds the cover, a preparation's
+    /// clears its mark, a segmenter's counts a failed run), so a time limit
+    /// here would turn a slow machine into another scenario than the one
+    /// the test scripted.
+    ///
+    /// A test that never releases a hold still ends: its own next wait
+    /// fails after [`GUARD`], and the harness's and the feed's drop then
+    /// call `release_all` (also on an unwinding test). The one shape left
+    /// to the runner's timeout: a call on the test thread that joins the
+    /// output thread (a stop) while a cover is held and before it is
+    /// released, since the cover runs on the output thread.
     fn hold(&self) {
-        let mut state = self.lock();
-        let index = state.holds;
-        state.holds += 1;
-        self.changed.notify_all();
-        let (guard, wait) = self
-            .changed
-            .wait_timeout_while(state, GUARD, |state| state.releases <= index)
-            .unwrap_or_else(PoisonError::into_inner);
-        drop(guard);
-        assert!(!wait.timed_out(), "a held stage was never released");
-    }
-
-    /// [`Probe::hold`] with no time limit: the hold of the scripted
-    /// PREPARATION and of the scripted segmenter's run and build. A held
-    /// preparation's subject is often "it never returns", and the guard's
-    /// panic would END the preparation, which the product answers (its mark
-    /// cleared, a later loop asks again) and so changes what the test
-    /// observes once the test runs longer than the guard. A held segmenter
-    /// run or build is judged by the product from the frames' scripted
-    /// capture time, over many frames (a run is declared hung a second of
-    /// capture time after it began; a build's panic is read only once it
-    /// comes); a guard in real time would end the hold first on a slow
-    /// machine and turn the hang into a failed run, so what the test
-    /// observes would depend on the machine's speed. Nothing is left
-    /// parked: the test releases it, or the harness's and the feed's drop
-    /// does (`release_all`, also on an unwinding test). What is given up: a
-    /// regression in which nothing releases such a hold, or a stop WAITS
-    /// for one, fails at nextest's slow-test limit, not after the guard.
-    fn hold_until_released(&self) {
         let mut state = self.lock();
         let index = state.holds;
         state.holds += 1;
@@ -2236,6 +2222,9 @@ pub struct Feed {
     pub made: Made,
     pub detector: Arc<Probe>,
     pub cover: Arc<Probe>,
+    /// Kept only to be released on close: a hold scripted on it would
+    /// otherwise park the inference thread until the process ends.
+    landmarker: Arc<Probe>,
     segmenter: Arc<Probe>,
     clock: Arc<AtomicU64>,
 }
@@ -2302,6 +2291,7 @@ impl Feed {
         self.segmenter.release_all();
         self.detector.release_all();
         self.cover.release_all();
+        self.landmarker.release_all();
         self.capture.close();
     }
 }
@@ -2457,6 +2447,7 @@ impl Setup {
             made,
             detector,
             cover,
+            landmarker,
             segmenter,
             clock,
         };
@@ -2628,7 +2619,7 @@ pub enum PrepareStep {
     Fail,
     Panic,
     /// Wait until released (one of the preparation probe's holds), with no
-    /// time limit ([`Probe::hold_until_released`]), then a segmenter.
+    /// time limit ([`Probe::hold`]), then a segmenter.
     Hold,
     /// Wait until released as `Hold` does, then panic (counted on the
     /// preparation's probe first, [`Probe::wait_panics`]).
@@ -2660,9 +2651,9 @@ pub fn preparation_factory(
             PrepareStep::Ready => {}
             PrepareStep::Fail => return Err(SEGMENT_FATAL),
             PrepareStep::Panic => panic!("scripted preparation panic"),
-            PrepareStep::Hold => probe.hold_until_released(),
+            PrepareStep::Hold => probe.hold(),
             PrepareStep::HoldThenPanic => {
-                probe.hold_until_released();
+                probe.hold();
                 probe.change(|state| state.panics += 1);
                 panic!("scripted preparation panic after its hold");
             }
@@ -2758,7 +2749,7 @@ impl Segment for ScriptedSegmenter {
             SegmentStep::Fail(error) => return Err(error),
             SegmentStep::Panic => panic!("scripted segmenter panic on frame {n}"),
             SegmentStep::Hold => {
-                self.probe.hold_until_released();
+                self.probe.hold();
                 probabilities.fill(1.0);
             }
             SegmentStep::Pattern => {
@@ -2849,9 +2840,9 @@ pub fn segmenter_factory(
             SegmentBuild::Ok => {}
             SegmentBuild::Fail(error) => return Err(error),
             SegmentBuild::Panic => panic!("scripted segmenter build panic"),
-            SegmentBuild::Hold => probe.hold_until_released(),
+            SegmentBuild::Hold => probe.hold(),
             SegmentBuild::HoldThenPanic => {
-                probe.hold_until_released();
+                probe.hold();
                 panic!("scripted segmenter build panic after its hold");
             }
         }
