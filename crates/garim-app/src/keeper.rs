@@ -1207,7 +1207,9 @@ pub struct NeedsShown {
 /// the window is `shown` or no switch of `needs` is on; else a copy with
 /// "show as is" replaced by the strong blur under `needs.as_is` and
 /// covering off by covering on under `needs.covering_off`. No other field
-/// is read or written. Pure.
+/// is read or written. Pure. [`bare_may_be_sent`] is defined by this
+/// function, so widening what it replaces widens that answer, and with it
+/// the window's pace, too.
 pub(crate) fn effective(
     settings: pipeline::Settings,
     shown: bool,
@@ -4439,6 +4441,26 @@ mod tests {
     const COVERINGS: [garim_core::Covering; 2] =
         [garim_core::Covering::On, garim_core::Covering::Off];
 
+    /// A new variant fails to compile here until the lists and tables are updated.
+    fn index_in_lists(
+        face_lost: garim_core::FaceLostSetting,
+        covering: garim_core::Covering,
+    ) -> (usize, usize) {
+        use garim_core::Covering::{Off, On};
+        use garim_core::FaceLostSetting::{Freeze, ShowAsIs, StrongBlur, WholeFrameCover};
+        let face_lost = match face_lost {
+            StrongBlur => 0,
+            WholeFrameCover => 1,
+            ShowAsIs => 2,
+            Freeze => 3,
+        };
+        let covering = match covering {
+            On => 0,
+            Off => 1,
+        };
+        (face_lost, covering)
+    }
+
     /// Every face-lost setting with every covering value, on the default
     /// settings otherwise.
     fn every_setting() -> impl Iterator<Item = pipeline::Settings> {
@@ -4515,6 +4537,29 @@ mod tests {
                 face_lost,
                 covering,
                 ..base
+            };
+            assert_eq!(bare_may_be_sent(&settings), expected, "{settings:?}");
+        }
+        for (i, face_lost) in FACE_LOST.into_iter().enumerate() {
+            for (j, covering) in COVERINGS.into_iter().enumerate() {
+                assert_eq!(index_in_lists(face_lost, covering), (i, j));
+            }
+        }
+        // The answer reads only the two gated fields: other fields away
+        // from their defaults change nothing.
+        let mut other = base;
+        other.margin = garim_core::CoverMargin::VeryGenerous;
+        other.render.background = garim_render::BackgroundEffect::Blur;
+        assert_ne!(other, base);
+        for (face_lost, covering, expected) in [
+            (ShowAsIs, On, true),
+            (StrongBlur, On, false),
+            (StrongBlur, Off, true),
+        ] {
+            let settings = pipeline::Settings {
+                face_lost,
+                covering,
+                ..other
             };
             assert_eq!(bare_may_be_sent(&settings), expected, "{settings:?}");
         }
