@@ -643,9 +643,7 @@ function Write-InstalledList([string]$StageDir, [string]$ListFile) {
     return , $installed
 }
 
-# The /D defines ISCC compiles garim.iss with. WriteHostPath is never
-# passed: the host-path value stays off until the app can be started by the
-# camera (garim.iss says what it would add).
+# The /D defines ISCC compiles garim.iss with.
 function Get-IsccDefines([string]$Version, [string]$Arch, [string]$StageDir, [string]$Clsid,
     [int]$RuntimeMinMajor, [int]$RuntimeMinMinor, [string]$MessagesFile, [bool]$TestHooks) {
     $defines = @("/DAppVersion=$Version", "/DArch=$Arch", "/DStageDir=$StageDir", "/DClsid=$Clsid",

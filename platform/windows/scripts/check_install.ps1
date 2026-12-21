@@ -14,8 +14,8 @@
 #   uninstaller's unins000.exe and unins000.dat; Garim Camera's class key
 #   and video-input category entry name the installed x86 filter in the
 #   32-bit registry view and the native one in the 64-bit view;
-#   HKLM\SOFTWARE\Garim does not exist (the host-path value is not written
-#   yet); the uninstall entry is in the 64-bit view only, with -Version as
+#   HKLM\SOFTWARE\Garim does not exist (nothing of Garim's is written
+#   there); the uninstall entry is in the 64-bit view only, with -Version as
 #   DisplayVersion; the Start-menu entry is the machine's, not a user's;
 #   no compatibility layer asks Windows to raise the host; the directory
 #   and every directory under it can be listed, is no reparse point, has

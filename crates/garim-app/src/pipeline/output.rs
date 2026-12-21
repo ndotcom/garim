@@ -335,14 +335,37 @@ fn held_to_output_limit(pair: &Pair, current: Settings) -> bool {
     pair.plan.policy() == FROZEN || pair.plan.stand().is_some() || pair.settings != current
 }
 
-/// Whether `pair` was planned with covering off while `covering`, the
-/// settings this thread just read, says it is on: such a pair is skipped,
-/// never sent (ADR-0004, amendment of 2026-12-13). A pair planned with
-/// regions is drawn covered whatever is current, so the reverse needs no
-/// check.
-fn planned_bare_after_switch_back(pair: &Pair, covering: Covering) -> bool {
-    covering == Covering::On && pair.plan.policy() == PolicyOutput::NotCovering
+/// Why a pair planned to send a bare face is skipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Skip {
+    /// Planned with covering off; the current settings say covering on.
+    NotCovering,
+    /// Planned "show as is"; the current face-lost setting is another.
+    AsIs,
 }
+
+/// Whether `pair` was planned to send a bare face under a setting that
+/// `current`, the settings this thread just read, does not hold: planned
+/// with covering off while covering is on, or "show as is" while the
+/// face-lost setting is something else (whatever `covering` is). Such a
+/// pair is skipped, never sent (ADR-0004, amendment of 2026-12-13). A pair
+/// planned with regions is drawn covered whatever is current, so the
+/// reverse needs no check. A pair whose frame is a capture error is
+/// planned neutral (`inference.rs`, `plan_next`), so neither clause
+/// matches it and it goes out neutral.
+fn planned_bare_now_unwanted(pair: &Pair, current: Settings) -> Option<Skip> {
+    let policy = pair.plan.policy();
+    if current.covering == Covering::On && policy == PolicyOutput::NotCovering {
+        Some(Skip::NotCovering)
+    } else if policy == AS_IS && current.face_lost != FaceLostSetting::ShowAsIs {
+        Some(Skip::AsIs)
+    } else {
+        None
+    }
+}
+
+/// The policy of a frame the "show as is" setting sends bare.
+const AS_IS: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
 
 /// The name of every bare neutral frame sent for a pair whose frame is a
 /// capture error, whichever branch sends it (an owed neutral frame, a cover
@@ -559,10 +582,13 @@ struct Output<V, C, F> {
     /// The last composed frame showed a face masked (`Seen::masked`), for
     /// the edge [`Output::note_mask`] logs. A bit, no geometry.
     mask_shown: bool,
-    /// The last pair taken was skipped as planned with covering off after
-    /// covering was read on again, for the one line
-    /// [`Output::note_not_covering_skip`] logs per run of skips. A bit.
+    /// A pair was skipped as planned with covering off after covering was
+    /// read on again since the last pair that was not skipped, for the one
+    /// line [`Output::note_skip`] logs per run of such skips. A bit.
     skipping: bool,
+    /// The same for pairs skipped as planned "show as is" after the
+    /// face-lost setting was read as something else. A bit.
+    skipping_as_is: bool,
     /// The output's own copy of its pair's matte (ADR-0028), one matte of
     /// each kind's size (`matte::mattes`): one is stamped only between a
     /// pair composed with it and the next attempt to send; each is all zero
@@ -686,6 +712,7 @@ where
             last_attempt: None,
             mask_shown: false,
             skipping: false,
+            skipping_as_is: false,
             matte,
             matte_clock: None,
             matte_generation: None,
@@ -883,16 +910,18 @@ where
             return;
         }
         // Check 1 of 2: once this thread has read covering on, a pair
-        // planned with it off is not composed, previewed, sent or held; the
-        // next pair planned with it on is sent (ADR-0004, amendment of
+        // planned with it off is not composed, previewed, sent or held, and
+        // once it has read a face-lost setting other than "show as is", a
+        // pair planned "show as is" is not either; the next pair planned
+        // under what is current is sent (ADR-0004, amendment of
         // 2026-12-13). After the two branches above, so a skip never puts
         // off an owed neutral frame.
-        if planned_bare_after_switch_back(pair, current.covering) {
+        if let Some(skip) = planned_bare_now_unwanted(pair, current) {
             self.note_matte(effect_on, pair, false);
-            self.note_not_covering_skip(context);
+            self.note_skip(context, skip);
             return;
         }
-        self.skipping = false;
+        (self.skipping, self.skipping_as_is) = (false, false);
         let taken = Taken {
             now,
             late: late_at_take && !immediate,
@@ -927,8 +956,8 @@ where
                 // A pair refused by check 2 is counted as composed and not
                 // sent, and leaves the published state as it was.
                 self.note_sent(context, pair, taken, result, seen);
-                if skipped {
-                    self.note_not_covering_skip(context);
+                if let Some(skip) = skipped {
+                    self.note_skip(context, skip);
                 }
             }
             Some(Err(error)) => {
@@ -1014,11 +1043,13 @@ where
     /// Composes `pair` with its own plan under `render`, with the matte copy
     /// `had` names (the one `copy_for` wrote), and hands it to the transport, inside the panic
     /// boundary: `None` after a panic, an `Err` when the cover cannot be
-    /// built. The flag is check 2 of the covering rule: the shared settings
-    /// are read again after the draw, and a pair planned with covering off
-    /// is not offered to the preview or published once they say covering is
-    /// on (the transport then has nothing of it to send again). A change
-    /// that lands after this read lets that one frame out.
+    /// built. The third value is check 2 of the rule on bare pairs: the
+    /// shared settings are read again after the draw, and a pair planned
+    /// with covering off, or "show as is", is not offered to the preview or
+    /// published when they do not hold that setting
+    /// ([`planned_bare_now_unwanted`]; the transport then has nothing of it
+    /// to send again). A change that lands after this read lets that one
+    /// frame out.
     ///
     /// The neutral frame's deadline after a skip, by either check: the
     /// loop sets its real waiting time back to zero after every
@@ -1042,7 +1073,8 @@ where
         now: CaptureTime,
         limit: Duration,
         had: Option<usize>,
-    ) -> Option<Result<(Result<SendOutcome, StageError>, Option<Seen>, bool), StageError>> {
+    ) -> Option<Result<(Result<SendOutcome, StageError>, Option<Seen>, Option<Skip>), StageError>>
+    {
         let wait = context.limits.capture_timeout;
         catch(|| {
             let cover = self.covers.cover_for(render, now, wait)?;
@@ -1052,7 +1084,7 @@ where
                 captured: pair.captured,
                 limit,
             };
-            let (mut seen, mut skipped) = (None, false);
+            let (mut seen, mut skipped) = (None, None);
             let preview = &mut self.preview;
             let matte = had.and_then(|index| self.matte.get(index));
             // The index and the age cell, kept before `had` names the
@@ -1081,9 +1113,8 @@ where
                     ),
                     Err(_) => OutputFrame::neutral(loan),
                 };
-                let covering = context.shared.settings().covering;
-                if planned_bare_after_switch_back(pair, covering) {
-                    skipped = true;
+                skipped = planned_bare_now_unwanted(pair, context.shared.settings());
+                if skipped.is_some() {
                     return None;
                 }
                 if let Some(tap) = preview {
@@ -1099,16 +1130,30 @@ where
         })
     }
 
-    /// Counts a pair skipped by either check of the covering rule, and logs
-    /// once per run of skips, never per frame.
-    fn note_not_covering_skip(&mut self, context: &Context) {
-        if !self.skipping {
-            tracing::debug!("covering is on again: pairs planned without it are not sent");
+    /// Counts a pair skipped by either check of the rule on bare pairs, by
+    /// its kind, and logs once per run of skips of that kind, never per
+    /// frame.
+    fn note_skip(&mut self, context: &Context, skip: Skip) {
+        match skip {
+            Skip::NotCovering => {
+                if !self.skipping {
+                    tracing::debug!("covering is on again: pairs planned without it are not sent");
+                }
+                self.skipping = true;
+                context
+                    .shared
+                    .update_status(Status::count_not_covering_skip);
+            }
+            Skip::AsIs => {
+                if !self.skipping_as_is {
+                    tracing::debug!(
+                        "show as is no longer holds: pairs planned under it are not sent"
+                    );
+                }
+                self.skipping_as_is = true;
+                context.shared.update_status(Status::count_as_is_skip);
+            }
         }
-        self.skipping = true;
-        context
-            .shared
-            .update_status(Status::count_not_covering_skip);
     }
 
     /// Logs "a mask started" when this composed frame shows a face masked
@@ -1753,6 +1798,28 @@ mod tests {
         let live = pair_of(&mut Frames::new(size), RegionDraw::AsStyle, false);
         assert_eq!(age_limit(limits, &live, current), limits.hold_bound());
         assert_eq!(age_limit(limits, &live, off), limits.output_limit);
+    }
+
+    /// The face-lost setting is part of the settings `may_hold` compares
+    /// whole: a frame held under "show as is" is not sent again under
+    /// another face-lost setting.
+    #[test]
+    fn settings_with_another_face_lost_are_other_settings() {
+        let as_is = Settings {
+            face_lost: FaceLostSetting::ShowAsIs,
+            ..settings()
+        };
+        let held = Held {
+            policy: PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs),
+            settings: as_is,
+            ..held()
+        };
+        let blurred = Settings {
+            face_lost: FaceLostSetting::StrongBlur,
+            ..as_is
+        };
+        assert!(may_hold(&held, as_is, 3, false, false), "the premise");
+        assert!(!may_hold(&held, blurred, 3, false, false));
     }
 
     /// The output for `context`, with the neutral frame sent after its
@@ -3283,6 +3350,45 @@ mod tests {
             let expected = (!available).then_some(1100);
             assert_eq!(waiting_at, expected, "{available}");
         }
+    }
+
+    /// A pair planned "show as is" while the loop's setting is the strong
+    /// blur, and one planned with covering off while covering is on, are
+    /// each skipped and counted as their own kind. Each kind has its own
+    /// "logged in this run of skips" bit, which a pair that is sent clears
+    /// for both: two separate runs of one kind log twice, and the two kinds
+    /// alternating in one run log once each. The lines are DEBUG, below
+    /// what `test_log` captures, so the bits that decide them are read.
+    #[test]
+    fn each_kind_of_skip_is_logged_once_per_run_of_skips() {
+        let mut rig = MatteRig::new(BackgroundEffect::None);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        let as_is = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
+        let not_covering = PolicyOutput::NotCovering;
+        let covered = PolicyOutput::Covered;
+        // (the policy of the pair, the two bits after it: covering, as is)
+        let steps = [
+            (covered, (false, false)),
+            (as_is, (false, true)),
+            (as_is, (false, true)),
+            (covered, (false, false)),
+            (as_is, (false, true)),
+            (covered, (false, false)),
+            (not_covering, (true, false)),
+            (as_is, (true, true)),
+            (not_covering, (true, true)),
+            (as_is, (true, true)),
+            (covered, (false, false)),
+        ];
+        for (k, (policy, bits)) in steps.into_iter().enumerate() {
+            let millis = 100 * u64::try_from(k).unwrap();
+            output.send_pair(&context, &rig.pair(millis, policy));
+            let seen = (output.skipping, output.skipping_as_is);
+            assert_eq!(seen, bits, "step {k}, {policy:?}");
+        }
+        let timing = rig.status().timing;
+        assert_eq!((timing.skipped_as_is, timing.skipped_not_covering), (5, 2));
     }
 
     /// Frame n is composed after the mattes of n+1 and n+2 were stored: it
