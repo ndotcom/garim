@@ -54,13 +54,19 @@ What to know on Windows:
 - **Garim needs OpenGL 2.0.** On a computer whose graphics driver does not
   provide it (a PC without its graphics driver, some virtual machines, some
   remote-desktop sessions), Garim says that it cannot open its window and
-  does not run; Garim Camera then sends nothing. Updating the graphics
-  driver, or turning on the virtual machine's 3D acceleration, may fix it.
-- **Closing Garim's window quits Garim.** Keep the window open or minimised
-  while you are in a call. An app that starts using Garim Camera while the
-  window is minimised gets a plain grey picture until the window is shown.
-- While the window is not shown, **Show as is** and **Off** are not used:
-  the whole picture is blurred, and faces are covered, instead.
+  does not run; Garim Camera then shows only its plain grey picture.
+  Updating the graphics driver, or turning on the virtual machine's 3D
+  acceleration, may fix it.
+- **Closing Garim's window quits Garim**, also while an app is using Garim
+  Camera; that app then gets the plain grey picture. Keep the window open or
+  minimised while you are in a call. An app that starts using Garim Camera
+  while Garim's main screen is not shown (the window minimised, or open on
+  Settings) gets the plain grey picture until the main screen is shown.
+  <!-- pending: a close while an app is reading may come to be refused, as the tray's Quit is -->
+- While the window is not shown, **Show as is** acts as **Blur the whole
+  picture**, and **Off** as the cover style you chose before.
+- A left click on the tray icon opens the window; a right click opens the
+  menu.
 - ARM64 PCs are not supported in 0.1.0: Setup refuses them.
 - **What was and was not tried before this release.** Setup was installed,
   upgraded and removed only on automated test machines running Windows
@@ -93,11 +99,14 @@ Garim).
 Settings has what happens when no face is found, the cover size (roomy,
 snug, very roomy), the camera, the language and automatic updates.
 
-**Which faces are covered.** Garim covers a face once it has found it
-steadily (about a third of a second), and at start-up it covers what it
-finds at once. A face that appears later (someone who comes into the
+**Which faces are covered.** Faces already in the picture when the camera
+starts are covered at once (under Mask, blurred until the first mask).
+After that Garim covers a face once it has found it steadily (about a third
+of a second). So a face that appears later (someone who comes into the
 picture, or your own face after a quick move) may not be covered for a
 moment, and a face Garim finds only now and then may stay uncovered.
+Meanwhile Garim goes on saying that faces are covered. This holds under
+every cover style.
 
 **When no face is found**, the output follows the setting of that name:
 
@@ -105,9 +114,9 @@ moment, and a face Garim finds only now and then may stay uncovered.
 - **Turn the video off**: a black picture.
 - **Freeze on the last scene** in which faces were covered, for at most a
   minute; then the video is off.
-- **Show as is**. With **Off**, this is the only choice under which a bare
-  face is sent on purpose. Garim asks before switching to it, and its window
-  says so while it happens.
+- **Show as is**. Apart from **Off**, this is the only setting whose
+  purpose is to send a bare face. Garim asks before switching to it, and its
+  window says so while it happens.
 
 0.1.0 has no person detector, so an empty room is not passed through: it
 gets the "When no face is found" picture (by default, the whole picture
@@ -120,29 +129,33 @@ grey picture with no explanation.
 **The Mask style** works differently from the others, on purpose. When the
 camera starts, a face is blurred until its first mask is drawn. From then
 on Garim draws no blur box: a face that has no mask at that moment is sent
-as the camera sees it. That is a third person (Garim masks two faces), a
-face turned too far, a face that has just appeared, or a face that comes
-back after being out of sight. When your own mask cannot be trusted, the
+as the camera sees it. That is a third person (Garim masks at most two
+faces), a face turned too far, a face that has just appeared, or a face
+that comes back after being out of sight. When your own mask cannot be trusted, the
 picture first stands still on an earlier frame for up to 11 seconds (1
 second when another face is masked); after that the face shows without its
-mask until Garim can place it again. Garim's window says "A face isn't
-masked right now, so it is showing" while that lasts; the rest of the window
-and the tray go on saying faces are covered. Choose Mosaic or Emoji if a
-face must not show at such moments.
+mask until Garim can place it again. Once that has lasted a second, Garim's
+window says "A face isn't masked right now, so it is showing", and only
+while the window shows the picture; nothing says it while the window is
+closed, and the rest of the window and the tray go on saying faces are
+covered. With Mosaic or Emoji, a third face and a face whose mask could not
+be placed are covered too; a face that has just appeared can still show for
+a moment under every style.
 
 **Menu bar and tray**: Garim's icon shows its state. Its menu opens the
 window, Settings and Help, and quits Garim. While an app is known to be
 using Garim Camera, Quit asks you to stop the video in that app first. On
-macOS Garim opens your camera only while an app is reading Garim Camera or
-Garim's window is open.
+macOS a click on the icon opens the menu, and Garim opens your camera only
+while an app is reading Garim Camera or Garim's window shows its main
+screen.
 
 ## Updates
 
 Garim updates itself, and this is **on by default**, also on a fresh
 install before you have opened Settings. About once a day, and shortly after
 it starts, Garim asks GitHub whether a newer version exists; GitHub and the
-services that vouch for its certificate can see your computer's IP address.
-Garim sends no identifier and nothing about you or your camera.
+services that vouch for its certificate can see your computer's IP address,
+and your network's name service can see which site is asked. Garim sends no identifier and nothing about you or your camera.
 
 - What it downloads is checked against release information signed with
   Garim's update key before it is used. On macOS the new app must also be
@@ -151,13 +164,13 @@ Garim sends no identifier and nothing about you or your camera.
   information only.
 - On macOS a new version is installed while Garim's window is closed and no
   app has used Garim Camera for five minutes.
-- On Windows, Garim shows "Installing {version} in a moment." over the
-  preview for eight seconds, with **Skip this version**; then Setup starts
-  and Windows asks for administrator rights. Setup closes Garim and starts
-  it again afterwards, so an app using Garim Camera loses the picture for
-  that time. If an upgrade fails half-way,
-  Setup does not put the old version back: install Garim again from the
-  releases page.
+- On Windows, when you open Garim's window and no app is using Garim
+  Camera, a row over the preview says "Installing 0.1.1 in a moment." (with
+  the new version's number) for eight seconds, with **Skip this version**;
+  then Setup starts and Windows asks for administrator rights. Setup closes
+  Garim and starts it again afterwards. Each version is tried by itself
+  once. If an upgrade fails half-way, Setup does not put the old version
+  back: install Garim again from the releases page.
 - To turn it off: Settings > Automatic updates > Off. "Check now" under
   Version still works.
 
