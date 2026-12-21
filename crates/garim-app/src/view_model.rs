@@ -312,6 +312,38 @@ pub(crate) fn loop_alive(phase: Phase) -> bool {
     phase != Phase::Idle
 }
 
+/// Whether the facts say a loop exists in any phase: equal to
+/// [`loop_alive`] of the phase the facts were made from. Starting and
+/// Running set [`Facts::loop_exists_or_starting`]; Stopping, and a running
+/// loop whose last frame has stood too long, are shown as
+/// [`Liveness::Stopped`]; Idle gives neither. Any liveness but
+/// `NotStarted` is read, not only `Stopped`: `Live` comes only from a
+/// running loop, so it changes nothing on facts the window builds, and it
+/// keeps every row that needs a live loop at the camera's pace whatever
+/// the flag says.
+fn loop_in_facts(facts: &Facts) -> bool {
+    facts.loop_exists_or_starting || facts.liveness != Liveness::NotStarted
+}
+
+/// Whether a drawn screen asks for the camera's pace (`REPAINT`) or leaves
+/// the next pass to the poll every pass asks for (`TRAY_POLL`). True while
+/// a loop exists in any phase, an app reads the Garim Camera, a bare face
+/// may be sent under the stored settings (`bare_may_be_sent`), the last
+/// frame a reader took went out bare, or the update notice is drawn on
+/// this pass (`notice_drawn`): every fact a row that says a bare frame is
+/// or was sent can be chosen from keeps the camera's pace, so no such row
+/// is shown later than the next camera-paced pass.
+pub(crate) fn camera_pace(facts: &Facts, bare_may_be_sent: bool, notice_drawn: bool) -> bool {
+    // The published patterns are those of `window_row`'s first two rules.
+    let sent_bare =
+        facts.published == Some(SHOW_AS_IS) || facts.published == Some(PolicyOutput::NotCovering);
+    loop_in_facts(facts)
+        || facts.readers == Readers::Reading
+        || bare_may_be_sent
+        || sent_bare
+        || notice_drawn
+}
+
 /// The restart rule for one pass; `pressed`: screen 3's button was pressed
 /// in this pass. `No` outside the restart state; else the first match:
 /// a successor never restarts (`StillMissing`); a failed attempt stays
@@ -655,8 +687,9 @@ pub struct Facts {
     /// A loop exists or is starting: the keeper's phase is `Starting` or
     /// `Running`; `Stopping` and `Idle` give false. Read from the same
     /// keeper view as `readers`, so the tray's Quit never pairs a count of
-    /// one turn with a phase of another. No row reads it; only the tray's
-    /// Quit does (`tray::quit_allowed`).
+    /// one turn with a phase of another. No row reads it; the tray's Quit
+    /// does (`tray::quit_allowed`), and so does the window's pace
+    /// ([`camera_pace`]).
     pub loop_exists_or_starting: bool,
     /// How many lists of cameras the keeper has made
     /// (`LoopView::cameras_listed`), whatever they held; 0 before the first.
@@ -8941,5 +8974,198 @@ mod tests {
                 }
             }
         }
+    }
+
+    // The camera's pace.
+
+    /// Nothing that asks for the camera's pace: no loop, no reader, a
+    /// covered last frame.
+    fn still() -> Facts {
+        Facts {
+            liveness: Liveness::NotStarted,
+            picture: None,
+            composed: None,
+            published: COVERED,
+            readers: Readers::NoReader,
+            loop_exists_or_starting: false,
+            ..facts()
+        }
+    }
+
+    #[test]
+    fn camera_pace_is_for_a_loop_a_reader_a_bare_frame_or_the_notice() {
+        let base = still();
+        let table: [(&str, Facts, bool, bool, bool); 10] = [
+            (
+                "a loop is shown as live",
+                Facts {
+                    liveness: Liveness::Live,
+                    ..base.clone()
+                },
+                false,
+                false,
+                true,
+            ),
+            ("nothing", base.clone(), false, false, false),
+            (
+                "a loop exists or starts",
+                Facts {
+                    loop_exists_or_starting: true,
+                    ..base.clone()
+                },
+                false,
+                false,
+                true,
+            ),
+            (
+                "a loop is shown as stopped",
+                Facts {
+                    liveness: Liveness::Stopped,
+                    ..base.clone()
+                },
+                false,
+                false,
+                true,
+            ),
+            (
+                "an app reads",
+                Facts {
+                    readers: Readers::Reading,
+                    ..base.clone()
+                },
+                false,
+                false,
+                true,
+            ),
+            (
+                "readers unknown",
+                Facts {
+                    readers: Readers::Unknown,
+                    ..base.clone()
+                },
+                false,
+                false,
+                false,
+            ),
+            ("a bare face may be sent", base.clone(), true, false, true),
+            (
+                "the last frame went as it is",
+                Facts {
+                    published: Some(AS_IS),
+                    ..base.clone()
+                },
+                false,
+                false,
+                true,
+            ),
+            (
+                "the last frame went with covering off",
+                Facts {
+                    published: Some(NOT_COVERING),
+                    ..base.clone()
+                },
+                false,
+                false,
+                true,
+            ),
+            ("the notice is drawn", base.clone(), false, true, true),
+        ];
+        for (name, input, bare, notice, expected) in table {
+            assert_eq!(camera_pace(&input, bare, notice), expected, "{name}");
+        }
+    }
+
+    /// For every phase, with a fresh and a stale last frame, the facts
+    /// built by the window's own functions say a loop exists exactly when
+    /// [`loop_alive`] does.
+    #[test]
+    fn the_facts_say_a_loop_exists_exactly_when_the_phase_is_not_idle() {
+        use crate::keeper::LoopView;
+        use crate::window::pass;
+        use garim_vcam::ReaderCount;
+        let phases = [
+            Phase::Idle,
+            Phase::Starting,
+            Phase::Running,
+            Phase::Stopping,
+        ];
+        for phase in phases {
+            for status in [None, Some(running(COVERED))] {
+                for still_for in [Duration::ZERO, LONG] {
+                    let view = LoopView {
+                        phase,
+                        generation: 1,
+                        status,
+                        readers: ReaderCount::Known(0),
+                        session: SessionState::Owner,
+                        published: COVERED,
+                        start_error: None,
+                        can_reopen: false,
+                        reopening: false,
+                        access: None,
+                        camera_chosen: false,
+                        camera_outdated: false,
+                        cameras_listed: 0,
+                        reader_lately: false,
+                    };
+                    let liveness = pass::shown_liveness(&view, still_for);
+                    let built = pass::facts(&view, liveness, None, false);
+                    assert_eq!(
+                        loop_in_facts(&built),
+                        loop_alive(phase),
+                        "{phase:?} {status:?} {still_for:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whether a row tells the user that a bare frame is being, or was,
+    /// sent or shown. No wildcard arm: a new row must be classified here.
+    fn names_a_bare_frame(row: Row) -> bool {
+        match row {
+            Row::BareFaceSent
+            | Row::BareFaceLastSent
+            | Row::BareFaceShownHere
+            | Row::NotCoveringSent
+            | Row::NotCoveringLastSent
+            | Row::NotCoveringShownHere => true,
+            Row::NormalCameraInUse
+            | Row::CameraPermissionOff
+            | Row::CameraAccessAsking
+            | Row::Stopped
+            | Row::Starting
+            | Row::GarimCameraMissing
+            | Row::NotFeeding
+            | Row::OtherFeeder
+            | Row::CameraCannotOpen
+            | Row::ChosenCameraAbsent
+            | Row::NoCamera
+            | Row::CameraFormatUnusable
+            | Row::CoverNotStarted
+            | Row::InferenceUnavailable
+            | Row::Resting
+            | Row::FaceCovered
+            | Row::FaceNotFoundBlurred
+            | Row::FaceNotFoundSolid
+            | Row::FaceNotFoundFrozen
+            | Row::NoPerson
+            | Row::Preparing => false,
+        }
+    }
+
+    /// Over the window rows' sweep, whose loop flag is always false: the
+    /// liveness alone must keep the camera's pace where a row names a bare
+    /// frame.
+    #[test]
+    fn no_bare_frame_row_is_ever_at_the_still_pace() {
+        let mut bare_rows = 0_usize;
+        for input in every_facts() {
+            if names_a_bare_frame(window_row(&input)) {
+                bare_rows += 1;
+                assert!(camera_pace(&input, false, false), "{input:?}");
+            }
+        }
+        assert!(bare_rows > 0);
     }
 }

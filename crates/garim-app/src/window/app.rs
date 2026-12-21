@@ -112,7 +112,7 @@ use std::time::{Duration, Instant, SystemTime};
 use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
 use garim_capture::Access;
 use garim_core::CoverStyle;
-use garim_core::{Covering, FrameSize};
+use garim_core::{Covering, FaceLostSetting, FrameSize};
 use garim_render::{BackgroundEffect, EmojiChoice, OwnPick};
 use garim_vcam::{
     DriverSetup, DriverSetupHandle, LAUNCH_STEP_LIMIT, NOT_LISTED_VERDICT_WITHIN, RefreshTicket,
@@ -4609,7 +4609,19 @@ impl App {
         let shown = self.draw(ui, now, count_shown);
         self.after_facts(&shown.facts, wanted, now.0, self.setup());
         self.refusal_dialog(ui.ctx());
-        ui.ctx().request_repaint_after(REPAINT);
+        // `notice_drawn_at` was set by this pass's drawing (`note_main`).
+        let notice = self.notice_drawn_at.is_some();
+        if view_model::camera_pace(&shown.facts, self.bare_may_be_sent(), notice) {
+            ui.ctx().request_repaint_after(REPAINT);
+        }
+    }
+
+    /// Whether the settings the window holds now let a bare face be sent:
+    /// "show as is", or covering off. Either can bring a bare-frame status
+    /// with the next frame, so the screen keeps the camera's pace.
+    fn bare_may_be_sent(&self) -> bool {
+        let settings = self.pipeline_settings();
+        settings.face_lost == FaceLostSetting::ShowAsIs || settings.covering == Covering::Off
     }
 
     /// A drawn pass of the main screen showing `step` at `now`, which

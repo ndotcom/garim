@@ -33533,3 +33533,341 @@ fn an_intel_mac_still_says_not_this_mac() {
         InstallShown::NotHere(InstallNotHere::NotThisMac, version_of("0.2.0"))
     );
 }
+
+// The pace a drawn screen asks for: the camera's (`REPAINT`) only while a
+// status that says a bare frame is or was sent could be chosen, the tray's
+// poll (`TRAY_POLL`) otherwise.
+
+/// The root viewport's delay after one full pass (`logic` then `ui` in one
+/// `run_ui`, as `full` runs them) dated `at`.
+fn delay_of_pass(ctx: &egui::Context, app: &mut App, at: Instant) -> Duration {
+    let mut output = ctx.run_ui(input(Some(true), false, Vec::new()), |ui| {
+        app.both_at(ui, at);
+    });
+    output.textures_delta.clear();
+    output
+        .viewport_output
+        .remove(&ViewportId::ROOT)
+        .map(|viewport| viewport.repaint_delay)
+        .expect("the root viewport's output")
+}
+
+/// The pace the screen asks for once settled: drawn passes until one asks
+/// for no immediate pass (egui asks for some after a layout change or a
+/// texture; at most five), then the delay of one more pass. Each pass is
+/// dated by `next`.
+fn pace_after_by(
+    ctx: &egui::Context,
+    app: &mut App,
+    mut next: impl FnMut() -> Instant,
+) -> Duration {
+    let settled = (0..5).any(|_| !delay_of_pass(ctx, app, next()).is_zero());
+    assert!(settled, "something pending asks for immediate passes");
+    delay_of_pass(ctx, app, next())
+}
+
+/// [`pace_after_by`] with plain passes on the rig's clock.
+fn pace_after(ctx: &egui::Context, app: &mut App) -> Duration {
+    pace_after_by(ctx, app, rig_pass)
+}
+
+/// A source whose every start fails with `error`, and whose `readers`
+/// answers `readers`: no loop ever exists.
+struct Failing {
+    error: StageError,
+    readers: Option<ReaderCount>,
+}
+
+impl LoopSource for Failing {
+    fn start(&mut self, _: pipeline::Settings) -> Result<Started, StageError> {
+        Err(self.error)
+    }
+
+    fn readers(&self) -> Option<ReaderCount> {
+        self.readers
+    }
+}
+
+/// A shown app with no tray on a [`Failing`] source, once its first start
+/// has failed and the keeper has taken one more turn: Idle, no loop, and
+/// none started again (a failed start is re-armed only when the window's
+/// demand ends, and without a tray a reader starts nothing).
+fn failed_app(error: StageError, readers: Option<ReaderCount>) -> (egui::Context, App) {
+    let keeper = spawn(Box::new(Failing { error, readers }), settings());
+    let mut app = on_guard(App::new(
+        keeper,
+        Strings::for_system(Locale::En, System::Macos),
+        english_start(),
+        recording(System::Macos).0,
+        None,
+        unsaved(),
+        false,
+    ));
+    app.download_seam.spawn = download_no_thread;
+    app.pass_lease = RIG_LEASE;
+    let ctx = themed();
+    pass_of(&ctx, &mut app);
+    let failed = |view: &crate::keeper::LoopView| {
+        view.phase == crate::keeper::Phase::Idle && view.start_error.is_some()
+    };
+    assert!(
+        app.keeper.wait_for_view(failed, 100).is_some(),
+        "no failure"
+    );
+    assert!(app.keeper.wait_for_turn(GUARD));
+    (ctx, app)
+}
+
+/// A start that found no camera.
+fn no_camera_app() -> (egui::Context, App) {
+    failed_app(StageError::capture(CaptureErrorKind::NoCamera), None)
+}
+
+/// A [`Scripted`] app whose loop under `settings` ran with no reader, sent
+/// a frame `published` accepts, and was stopped when the window went to
+/// Settings; the window is back on the main screen, where the next start
+/// failed with a camera error of kind `Other` (the stopped row). Idle, no
+/// reader, no loop.
+fn stopped_after(
+    settings: pipeline::Settings,
+    published: impl Fn(Option<PolicyOutput>) -> bool,
+) -> Reading {
+    let (mut run, steps, _starts) = scripted(System::Macos, settings);
+    steps.send(Step::Start).expect("sent");
+    show(&mut run);
+    await_running(&run);
+    run.readers(ReaderCount::Known(0));
+    deliver_until(&run, 300, published);
+    steps
+        .send(Step::Fail(CaptureErrorKind::Other))
+        .expect("sent");
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    pass_run(&mut run);
+    await_view(&run, |view| {
+        view.phase == crate::keeper::Phase::Idle && view.generation == 1
+    });
+    run.app.set_screen(&run.ctx, Screen::Main);
+    pass_run(&mut run);
+    await_failure(&run);
+    run
+}
+
+/// A covered (not bare) frame.
+fn not_bare(published: Option<PolicyOutput>) -> bool {
+    published.is_some_and(|policy| {
+        !matches!(policy, PolicyOutput::Neutral | PolicyOutput::NotCovering) && policy != AS_IS
+    })
+}
+
+#[test]
+fn a_still_row_asks_for_exactly_the_tray_pace() {
+    let (ctx, mut app) = no_camera_app();
+    assert_eq!(pace_after(&ctx, &mut app), TRAY_POLL, "no camera");
+    let detector = StageError {
+        stage: Stage::Detect,
+        recovery: Recovery::Fatal,
+    };
+    let (ctx, mut app) = failed_app(detector, None);
+    let row = crate::view_model::window_row(&app.preview.unseen_facts(&app.keeper, rig_now()));
+    assert_eq!(row, Row::CoverNotStarted);
+    assert_eq!(pace_after(&ctx, &mut app), TRAY_POLL, "cover not started");
+    let mut run = stopped_after(settings(), not_bare);
+    let facts = run.app.preview.unseen_facts(&run.app.keeper, rig_now());
+    assert_eq!(crate::view_model::window_row(&facts), Row::Stopped);
+    assert!(not_bare(facts.published), "{:?}", facts.published);
+    assert_eq!(pace_after(&run.ctx, &mut run.app), TRAY_POLL, "stopped");
+}
+
+#[test]
+fn a_running_loop_asks_for_the_camera_pace() {
+    let mut run = reading_counted(settings(), ReaderCount::Known(0));
+    await_running(&run);
+    assert_eq!(pace_after(&run.ctx, &mut run.app), REPAINT);
+}
+
+#[test]
+fn a_starting_loop_asks_for_the_camera_pace() {
+    let (mut run, steps, starts) = scripted(System::Macos, settings());
+    show(&mut run);
+    await_start(&run, &starts, 1);
+    assert_eq!(pace_after(&run.ctx, &mut run.app), REPAINT);
+    assert_eq!(
+        run.app.keeper.view().phase,
+        crate::keeper::Phase::Starting,
+        "the start was held throughout"
+    );
+    steps
+        .send(Step::Fail(CaptureErrorKind::Other))
+        .expect("sent");
+}
+
+/// A [`ReadingSource`] whose loops' cameras, when closed, wait for the
+/// test's word (or [`GUARD`], so a test that fails does not hang): a stop
+/// is held in `Stopping` until the test sends on the gate.
+struct HeldStop(ReadingSource, Arc<Mutex<std::sync::mpsc::Receiver<()>>>);
+
+/// Waits for the gate before it is dropped with the camera it holds.
+struct StopGate(Arc<Mutex<std::sync::mpsc::Receiver<()>>>);
+
+impl Drop for StopGate {
+    fn drop(&mut self) {
+        if let Ok(gate) = self.0.lock() {
+            let _ = gate.recv_timeout(GUARD);
+        }
+    }
+}
+
+impl LoopSource for HeldStop {
+    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        let mut started = self.0.start_loop(settings, false, None)?;
+        // The gate drops first, so the camera closes only once it opened.
+        started.camera = Box::new((StopGate(Arc::clone(&self.1)), started.camera));
+        Ok(started)
+    }
+}
+
+/// A shown app with no tray whose loop runs with no reader and was asked
+/// to stop when the window went to Settings; the stop is held in
+/// `Stopping` until the returned gate is sent on.
+fn stopping() -> (egui::Context, App, std::sync::mpsc::Sender<()>) {
+    let (gate, held) = std::sync::mpsc::channel();
+    let source = HeldStop(
+        ReadingSource {
+            found: Found::NoFaces,
+            count: Arc::new(Mutex::new(ReaderCount::Known(0))),
+            camera: CameraSlot::default(),
+            driver: DriverSlot::default(),
+            clock: Arc::new(AtomicU64::new(0)),
+            keep_unknown: false,
+            reopens: None,
+            built: Arc::default(),
+        },
+        Arc::new(Mutex::new(held)),
+    );
+    let mut app = on_guard(App::new(
+        spawn(Box::new(source), settings()),
+        Strings::for_system(Locale::En, System::Macos),
+        english_start(),
+        recording(System::Macos).0,
+        None,
+        unsaved(),
+        false,
+    ));
+    app.download_seam.spawn = download_no_thread;
+    app.pass_lease = RIG_LEASE;
+    let ctx = themed();
+    pass_of(&ctx, &mut app);
+    let running = |view: &crate::keeper::LoopView| view.phase == crate::keeper::Phase::Running;
+    assert!(app.keeper.wait_for_view(running, 100).is_some(), "no loop");
+    app.set_screen(&ctx, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    let stopping = |view: &crate::keeper::LoopView| view.phase == crate::keeper::Phase::Stopping;
+    assert!(app.keeper.wait_for_view(stopping, 100).is_some(), "no stop");
+    (ctx, app, gate)
+}
+
+#[test]
+fn a_stopping_loop_asks_for_the_camera_pace() {
+    let (ctx, mut app, gate) = stopping();
+    app.set_screen(&ctx, Screen::Main);
+    assert_eq!(pace_after(&ctx, &mut app), REPAINT);
+    assert_eq!(
+        app.keeper.view().phase,
+        crate::keeper::Phase::Stopping,
+        "the stop was held throughout"
+    );
+    gate.send(()).expect("sent");
+}
+
+#[test]
+fn a_stalled_running_loop_asks_for_the_camera_pace() {
+    let mut run = reading_counted(settings(), ReaderCount::Known(0));
+    await_running(&run);
+    deliver_until(&run, 300, not_bare);
+    pass_run(&mut run);
+    // Passes two seconds on: the last composed frame has stood too long.
+    let stale = Duration::from_secs(2);
+    let at = rig_now() + stale;
+    let facts = run.app.preview.unseen_facts(&run.app.keeper, at);
+    assert_eq!(facts.liveness, Liveness::Stopped);
+    let pace = pace_after_by(&run.ctx, &mut run.app, || rig_pass() + stale);
+    assert_eq!(pace, REPAINT);
+}
+
+#[test]
+fn a_loop_standing_on_a_capture_error_asks_for_the_camera_pace() {
+    let mut rig = standing_on_a_busy_camera();
+    rig.run.readers(ReaderCount::Known(0));
+    let facts = rig
+        .run
+        .app
+        .preview
+        .unseen_facts(&rig.run.app.keeper, rig_now());
+    assert_eq!(crate::view_model::window_row(&facts), Row::CameraCannotOpen);
+    assert_eq!(pace_after(&rig.run.ctx, &mut rig.run.app), REPAINT);
+}
+
+#[test]
+fn a_reading_app_with_no_loop_asks_for_the_camera_pace() {
+    let error = StageError::capture(CaptureErrorKind::NoCamera);
+    let (ctx, mut app) = failed_app(error, Some(ReaderCount::Known(1)));
+    let facts = app.preview.unseen_facts(&app.keeper, rig_now());
+    assert_eq!(facts.readers, Readers::Reading);
+    assert!(!facts.loop_exists_or_starting);
+    assert_eq!(pace_after(&ctx, &mut app), REPAINT);
+}
+
+#[test]
+fn show_as_is_keeps_the_camera_pace_on_a_still_row() {
+    let (ctx, mut app) = no_camera_app();
+    assert_eq!(pace_after(&ctx, &mut app), TRAY_POLL, "the premise");
+    app.saved.user.face_lost = FaceLost::AsIs;
+    assert_eq!(pace_after(&ctx, &mut app), REPAINT);
+}
+
+#[test]
+fn covering_off_keeps_the_camera_pace_on_a_still_row() {
+    let (ctx, mut app) = no_camera_app();
+    assert_eq!(pace_after(&ctx, &mut app), TRAY_POLL, "the premise");
+    app.covering = Covering::Off;
+    assert_eq!(pace_after(&ctx, &mut app), REPAINT);
+}
+
+/// A loop sent a frame as it is and stopped; the stored setting is strong
+/// blur (the loop was given "show as is" by its keeper), and no reader is
+/// known: the warning that a reader may hold a bare frame keeps the pace.
+#[test]
+fn a_bare_last_frame_keeps_the_camera_pace_after_the_setting_changed() {
+    let as_is = pipeline::Settings {
+        face_lost: FaceLostSetting::ShowAsIs,
+        ..settings()
+    };
+    let mut run = stopped_after(as_is, |published| published == Some(AS_IS));
+    assert_eq!(
+        run.app.saved.user.face_lost,
+        UserSettings::default().face_lost
+    );
+    let facts = run.app.preview.unseen_facts(&run.app.keeper, rig_now());
+    assert_ne!(facts.readers, Readers::Reading);
+    assert_eq!(crate::view_model::window_row(&facts), Row::BareFaceLastSent);
+    assert_eq!(pace_after(&run.ctx, &mut run.app), REPAINT);
+}
+
+/// As above, for a frame sent with covering off and covering on again.
+#[test]
+fn a_last_frame_sent_with_covering_off_keeps_the_camera_pace_after_covering_is_on() {
+    let off = pipeline::Settings {
+        covering: Covering::Off,
+        ..settings()
+    };
+    let not_covering = Some(PolicyOutput::NotCovering);
+    let mut run = stopped_after(off, |published| published == not_covering);
+    assert_eq!(run.app.covering, Covering::On);
+    let facts = run.app.preview.unseen_facts(&run.app.keeper, rig_now());
+    assert_ne!(facts.readers, Readers::Reading);
+    assert_eq!(
+        crate::view_model::window_row(&facts),
+        Row::NotCoveringLastSent
+    );
+    assert_eq!(pace_after(&run.ctx, &mut run.app), REPAINT);
+}
