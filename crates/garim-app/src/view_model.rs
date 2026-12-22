@@ -259,8 +259,8 @@ pub(crate) struct RestartFacts {
     pub(crate) shown: bool,
     /// What is in front, read once per pass.
     pub(crate) frontmost: Frontmost,
-    /// The tray's Quit would go ahead (`tray::quit_allowed`).
-    pub(crate) quit_allowed: bool,
+    /// A quit would cut an app's video (`tray::quit_cuts_a_reader`).
+    pub(crate) quit_cuts_a_reader: bool,
     /// The keeper's phase is anything but idle ([`loop_alive`]).
     pub(crate) loop_alive: bool,
     /// In the restart state with no attempt made, the keeper has not been
@@ -349,7 +349,7 @@ pub(crate) fn camera_pace(facts: &Facts, bare_may_be_sent: bool, notice_drawn: b
 /// a successor never restarts (`StillMissing`); a failed attempt stays
 /// failed; a launch under way holds. With no attempt: unless pressed, a
 /// window not shown (but for an unseen update start) or anything but a
-/// clear front asks; a refused quit
+/// clear front asks; a quit that would cut a reader
 /// asks; a living loop holds, or gives up once held long; something
 /// unsaved asks unless pressed; else fire. Pure; every pass applies the
 /// guards again.
@@ -367,7 +367,7 @@ pub(crate) fn restart(driver: DriverFacts, facts: RestartFacts, pressed: bool) -
     }
     let hidden_matters = !facts.unseen_update;
     let guarded = (hidden_matters && !facts.shown) || facts.frontmost != Frontmost::Clear;
-    if guarded && !pressed || !facts.quit_allowed {
+    if guarded && !pressed || facts.quit_cuts_a_reader {
         return Restart::Ask;
     }
     if facts.loop_alive {
@@ -688,7 +688,7 @@ pub struct Facts {
     /// `Running`; `Stopping` and `Idle` give false. Read from the same
     /// keeper view as `readers`, so the tray's Quit never pairs a count of
     /// one turn with a phase of another. No row reads it; the tray's Quit
-    /// does (`tray::quit_allowed`), and so does the window's pace
+    /// does (`tray::quit_cuts_a_reader`), and so does the window's pace
     /// ([`camera_pace`]).
     pub loop_exists_or_starting: bool,
     /// How many lists of cameras the keeper has made
@@ -8405,15 +8405,15 @@ mod tests {
         driver(DriverSetup::ApprovedNotVisible, Some(false))
     }
 
-    /// Facts under which the rule fires: shown, nothing in front, quit
-    /// allowed, no loop, nothing unsaved.
+    /// Facts under which the rule fires: shown, nothing in front, no
+    /// reader a quit would cut, no loop, nothing unsaved.
     fn restart_facts() -> RestartFacts {
         RestartFacts {
             successor: false,
             attempt: Attempt::None,
             shown: true,
             frontmost: Frontmost::Clear,
-            quit_allowed: true,
+            quit_cuts_a_reader: false,
             loop_alive: false,
             held_long: false,
             saved: true,
@@ -8462,20 +8462,20 @@ mod tests {
     }
 
     /// A reader the keeper holds back starts no loop: with none alive the
-    /// rule fires (a refused quit is the tray's, below).
+    /// rule fires (a quit that would cut a reader is the tray's, below).
     #[test]
     fn an_unseen_update_start_fires_with_a_held_reader_and_no_loop() {
         let facts = RestartFacts {
             loop_alive: false,
-            quit_allowed: true,
+            quit_cuts_a_reader: false,
             ..unseen_facts()
         };
         assert_eq!(restart(restart_driver(), facts, false), Restart::Fire);
     }
 
     /// Once the hold has ended a reader's loop may run: the rule holds for
-    /// it, gives up when held long, and asks when the reader refuses the
-    /// tray's quit, as for every start.
+    /// it, gives up when held long, and asks when a quit would cut the
+    /// reader, as for every start.
     #[test]
     fn an_unseen_update_start_does_not_fire_with_a_reader_and_a_loop() {
         let alive = RestartFacts {
@@ -8488,11 +8488,11 @@ mod tests {
             ..alive
         };
         assert_eq!(restart(restart_driver(), long, false), Restart::GiveUp);
-        let refused = RestartFacts {
-            quit_allowed: false,
+        let cuts = RestartFacts {
+            quit_cuts_a_reader: true,
             ..alive
         };
-        assert_eq!(restart(restart_driver(), refused, false), Restart::Ask);
+        assert_eq!(restart(restart_driver(), cuts, false), Restart::Ask);
     }
 
     /// The guide's owed "done" counts as unsaved: a fresh update start
@@ -8583,7 +8583,7 @@ mod tests {
                         attempt,
                         shown,
                         frontmost,
-                        quit_allowed: bits & 1 != 0,
+                        quit_cuts_a_reader: bits & 1 != 0,
                         loop_alive: bits & 2 != 0,
                         held_long: bits & 4 != 0,
                         saved: bits & 8 != 0,
@@ -8824,7 +8824,7 @@ mod tests {
     #[test]
     fn restart_not_requested_when_quit_refused() {
         let refused = RestartFacts {
-            quit_allowed: false,
+            quit_cuts_a_reader: true,
             ..restart_facts()
         };
         for pressed in [false, true] {

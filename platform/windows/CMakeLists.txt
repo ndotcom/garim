@@ -139,6 +139,12 @@ foreach(holder garim-test-holder garim-test-holder-blank garim-test-holder-bare)
   garim_flags(${holder})
 endforeach()
 
+# Garim's host in the installer's tests of the update mode: staged as the
+# host, it makes the event Setup sets and records how Setup started it
+# again. It imports from kernel32 and advapi32 alone.
+add_executable(garim-update-stand-in tests/update_stand_in.cpp)
+garim_flags(garim-update-stand-in)
+
 # The seed corpus of garim-vcam's header check (ADR-0014), replayed by
 # section_check_test so both sides give each seed the same verdict.
 set(GARIM_SEEDS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../fuzz/seeds" CACHE PATH

@@ -865,6 +865,16 @@ test it in the release workflow's job `windows-setup` (that README,
 "Release builds"). Three scripts
 prepare and check it; none builds anything.
 
+A running Garim updates itself by starting Setup with `/GARIMUPDATE=` and
+`/GARIMHOST=` in a silent run: Setup then refuses what it would refuse,
+asks that Garim to close through the event it names, installs, and starts
+Garim again with the outcome through Inno Setup's non-elevated first
+process. When that mode exists, its order, tokens and limits, and the
+Inno Setup versions the script accepts (6.7.1 to 6.7.4), are in
+`installer/README.md`, "An update started by Garim". The test program
+`tests/update_stand_in.cpp` (`garim-update-stand-in.exe`, built in every
+tree beside the holders) stands in for Garim in its tests.
+
 - `scripts/package.ps1` stages the installation from built files: the host
   (`-HostExe`), `onnxruntime.dll` with its `LICENSE` and
   `ThirdPartyNotices.txt` (`-OnnxRuntime`, the directory

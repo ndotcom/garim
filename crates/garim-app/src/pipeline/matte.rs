@@ -36,8 +36,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use garim_core::{FrameStamp, Matte, Recovery, StageError};
-use garim_vision::{SEGMENT_MAX_INPUT_LEN, SEGMENT_MAX_LEN, SEGMENT_WIDTH, SegmenterKind};
+use garim_vision::{SEGMENT_MAX_INPUT_LEN, SEGMENT_MAX_LEN, SegmenterKind};
 
+use super::matte_plane::{blur_probabilities, close_then_erode, matte_alpha};
 use super::switch::PreparedSlot;
 use super::{Clock, Halt, Segment};
 use crate::platform::{self, LoopThread};
@@ -659,89 +660,19 @@ impl fmt::Debug for MatteStore {
     }
 }
 
-/// The smoothstep's bounds (ADR-0028, item 7; Jitsi's): at or below the
-/// lower a model pixel is background, at or above the upper the person.
-const SMOOTHSTEP_LOW: f32 = 0.10;
-const SMOOTHSTEP_HIGH: f32 = 0.50;
+/// The smoothstep's bounds (ADR-0028, item 7): at or below the lower a
+/// texel of the shaped and blurred probability is background, at or above
+/// the upper the person. The pair was chosen with the erosion from panels
+/// shown to the maintainer, and then measured over twenty replays on both
+/// model kinds (ADR-0028, the amendment on the matte's chain).
+const SMOOTHSTEP_LOW: f32 = 0.30;
+const SMOOTHSTEP_HIGH: f32 = 0.55;
 
-/// The smoothstep's bounds for `kind`'s weights. The multiclass kind's are
-/// to be fixed by measurement over the clips before a slice that runs it
-/// merges (the design's §6); until then they are the landscape kind's.
+/// The smoothstep's bounds for `kind`'s weights: one pair for both kinds,
+/// by that measurement.
 pub(super) fn smoothstep_bounds(kind: SegmenterKind) -> (f32, f32) {
     match kind {
         SegmenterKind::Landscape | SegmenterKind::Multiclass => (SMOOTHSTEP_LOW, SMOOTHSTEP_HIGH),
-    }
-}
-
-/// `smoothstep(low, high)` of each probability, times 255 and rounded, into
-/// `alpha`: exactly 0 at or below `low`, 255 at or above `high`; NaN gives
-/// 0. `(low, high)` is [`smoothstep_bounds`] of the kind. The caller hands
-/// slices of one kind's length: a debug build asserts it; a release build
-/// walks unequal slices to the shorter, never a panic.
-pub(super) fn matte_alpha(probabilities: &[f32], alpha: &mut [u8], (low, high): (f32, f32)) {
-    debug_assert_eq!(probabilities.len(), alpha.len());
-    for (a, &s) in alpha.iter_mut().zip(probabilities) {
-        *a = if s.is_nan() || s <= low {
-            0
-        } else if s >= high {
-            255
-        } else {
-            let t = (s - low) / (high - low);
-            (t * t * (3.0 - 2.0 * t) * 255.0).round() as u8
-        };
-    }
-}
-
-/// Blurs `probabilities`, a plane `width` wide and `height` high row by
-/// row, in place with the 3 x 3 binomial kernel (1 2 1 across, then down;
-/// past the plane's edges its edge values repeat), so the smoothstep that
-/// follows draws a ramp rather than a step (ADR-0028, amendment of
-/// 2026-12-18). First every value is cleaned: NaN becomes 0 and the rest
-/// are clamped to [0, 1] (so -inf 0, +inf 1), which is what
-/// [`matte_alpha`] makes of them anyway; the passes then neither overflow
-/// nor make a value that is not finite. Two rows of `SEGMENT_WIDTH` on the
-/// stack hold the row above's and the current row's probabilities, only
-/// for the call; nothing is allocated or kept. A plane that is empty, wider
-/// than `SEGMENT_WIDTH`, or whose slice is not `width * height` long is
-/// the caller's error: a debug build asserts it; a release build leaves
-/// the slice as it is (the smoothstep then reads it unblurred), never a
-/// panic.
-fn blur_probabilities(probabilities: &mut [f32], width: usize, height: usize) {
-    const {
-        assert!(SegmenterKind::Landscape.width() <= SEGMENT_WIDTH);
-        assert!(SegmenterKind::Multiclass.width() <= SEGMENT_WIDTH);
-    }
-    debug_assert!(width > 0 && height > 0 && width <= SEGMENT_WIDTH);
-    debug_assert_eq!(probabilities.len(), width * height);
-    if width == 0 || height == 0 || width > SEGMENT_WIDTH || probabilities.len() != width * height {
-        return;
-    }
-    for p in probabilities.iter_mut() {
-        *p = if p.is_nan() { 0.0 } else { p.clamp(0.0, 1.0) };
-    }
-    for row in probabilities.chunks_exact_mut(width) {
-        let mut left = row[0];
-        for x in 0..width {
-            let centre = row[x];
-            let right = row[(x + 1).min(width - 1)];
-            row[x] = (left + 2.0 * centre + right) * 0.25;
-            left = centre;
-        }
-    }
-    let (mut above, mut centre) = ([0.0_f32; SEGMENT_WIDTH], [0.0_f32; SEGMENT_WIDTH]);
-    above[..width].copy_from_slice(&probabilities[..width]);
-    for y in 0..height {
-        centre[..width].copy_from_slice(&probabilities[y * width..(y + 1) * width]);
-        let below_y = (y + 1).min(height - 1);
-        for x in 0..width {
-            let below = if below_y == y {
-                centre[x]
-            } else {
-                probabilities[below_y * width + x]
-            };
-            probabilities[y * width + x] = (above[x] + 2.0 * centre[x] + below) * 0.25;
-        }
-        above[..width].copy_from_slice(&centre[..width]);
     }
 }
 
@@ -828,8 +759,8 @@ pub(super) struct MatteBuffers {
     /// `SEGMENT_MAX_INPUT_LEN` values; all zero whenever the thread waits.
     own: Box<[f32]>,
     /// `SEGMENT_MAX_LEN` values; the last run's probabilities in its
-    /// kind's leading part, blurred in place after the run
-    /// ([`blur_probabilities`]).
+    /// kind's leading part, shaped and blurred in place after the run
+    /// ([`close_then_erode`], then [`blur_probabilities`]).
     probabilities: Box<[f32]>,
     /// The mattes written from the probabilities, one of each kind's size,
     /// then stored.
@@ -1066,11 +997,13 @@ impl<S: Segment> Taken<'_, S> {
 }
 
 /// Makes the matte of `stamp`'s frame from this run's probabilities and
-/// stores it: the probabilities are blurred in place
+/// stores it: the probabilities are closed and eroded in place
+/// ([`close_then_erode`]: the outline one texel inside the person, so the
+/// camera's mixed pixels along it are not kept), then blurred in place
 /// ([`blur_probabilities`]), then the smoothstep of each is the matte
 /// ([`matte_alpha`]). Each matte is made from the run on the one frame it
 /// was run on; no other frame's run or matte weighs in it (ADR-0028, item
-/// 7; the blur reaches only within this run's plane). A `put` the store
+/// 7; every pass reaches only within this run's plane). A `put` the store
 /// refuses is still a run that answered.
 fn matte_and_store(
     buffers: &mut MatteBuffers,
@@ -1081,6 +1014,11 @@ fn matte_and_store(
 ) {
     after_run_seam();
     let length = kind.len();
+    close_then_erode(
+        &mut buffers.probabilities[..length],
+        kind.width(),
+        kind.height(),
+    );
     blur_probabilities(
         &mut buffers.probabilities[..length],
         kind.width(),
@@ -1124,6 +1062,7 @@ mod tests {
     use garim_core::test_support::fixed_generation;
     use garim_core::{CaptureTime, FrameBuffer, FrameSize, FrameStamp, Matte, PixelFormat};
     use garim_vision::{SEGMENT_HEIGHT, SEGMENT_WIDTH};
+    use proptest::prelude::*;
 
     use super::super::SegmenterChoice;
     use super::super::switch::{Flags, PreparedSlot, Preparing};
@@ -1643,12 +1582,11 @@ mod tests {
         }
     }
 
-    /// Both kinds use Jitsi's bounds until the multiclass kind's are
-    /// measured (the design's §6).
+    /// Both kinds use the one pair measured for them (ADR-0028).
     #[test]
-    fn the_smoothstep_bounds_are_the_landscape_ones_for_both_kinds() {
+    fn both_kinds_use_the_measured_smoothstep_bounds() {
         for kind in [SegmenterKind::Landscape, SegmenterKind::Multiclass] {
-            assert_eq!(smoothstep_bounds(kind), (0.10, 0.50), "{kind:?}");
+            assert_eq!(smoothstep_bounds(kind), (0.30, 0.55), "{kind:?}");
         }
     }
 
@@ -1694,14 +1632,14 @@ mod tests {
             f32::NEG_INFINITY,
             -1.0,
             0.0,
-            0.10,
-            0.50,
+            0.30,
+            0.55,
             0.75,
             1.0,
             f32::INFINITY,
             f32::NAN,
-            0.20,
             0.40,
+            0.45,
         ];
         let mut alpha = [9_u8; 11];
         matte_alpha(
@@ -1710,13 +1648,15 @@ mod tests {
             smoothstep_bounds(SegmenterKind::Landscape),
         );
         assert_eq!(alpha[..9], [0, 0, 0, 0, 255, 255, 255, 255, 0]);
-        // Off the rounding edge (39.84 and 215.16), by the formula itself.
+        // Off the rounding edge, by the formula itself and by hand:
+        // 0.40: t = 0.4, 0.16 * 2.2 = 0.352, * 255 = 89.76, so 90;
+        // 0.45: t = 0.6, 0.36 * 1.8 = 0.648, * 255 = 165.24, so 165.
         let exact = |x: f32| {
-            let t = (x - 0.10) / 0.40;
+            let t = (x - 0.30) / 0.25;
             (t * t * (3.0 - 2.0 * t) * 255.0).round() as u8
         };
-        assert_eq!(alpha[9..], [exact(0.20), exact(0.40)]);
-        assert_eq!(alpha[9..], [40, 215]);
+        assert_eq!(alpha[9..], [exact(0.40), exact(0.45)]);
+        assert_eq!(alpha[9..], [90, 165]);
     }
 
     // --- The blur of the probabilities ---
@@ -1802,57 +1742,84 @@ mod tests {
     #[test]
     fn a_constant_plane_is_unchanged_bit_for_bit() {
         for kind in [SegmenterKind::Landscape, SegmenterKind::Multiclass] {
-            let mut p = vec![0.3_f32; kind.len()];
-            blur_probabilities(&mut p, kind.width(), kind.height());
-            assert!(
-                p.iter().all(|v| v.to_bits() == 0.3_f32.to_bits()),
-                "{kind:?}"
-            );
+            for value in [0.3_f32, 0.45] {
+                let mut p = vec![value; kind.len()];
+                blur_probabilities(&mut p, kind.width(), kind.height());
+                assert!(
+                    p.iter().all(|v| v.to_bits() == value.to_bits()),
+                    "{kind:?}, {value}"
+                );
+            }
         }
     }
 
-    /// A step 0, 0, 1, 1 across gives the bytes 0, 81, 255, 255 across
-    /// every row; the same step down gives them down every column.
+    /// A step 0.25, 0.25, 0.625, 0.625 across gives the bytes 0, 21, 251,
+    /// 255 across every row; the same step down gives them down every
+    /// column. The inputs are not 0 and 1 because under (0.30, 0.55) the
+    /// blur of a 0/1 step ((3 * 0 + 1) / 4 = 0.25 -> 0, 0.75 -> 255) gives
+    /// the bytes of no blur at all; with these inputs a matte made without
+    /// the blur gives 0, 0, 255, 255 and fails.
+    /// Beside the edge: (3 * 0.25 + 0.625) / 4 = 0.34375, t = 0.175,
+    /// 0.030625 * 2.65 = 0.081156, * 255 = 20.69, so 21; and
+    /// (0.25 + 3 * 0.625) / 4 = 0.53125, t = 0.925, 0.855625 * 1.15 =
+    /// 0.983969, * 255 = 250.91, so 251. Away from it 0.25 (at or below
+    /// 0.30) is 0 and 0.625 (at or above 0.55) is 255.
     #[test]
     fn a_vertical_and_a_horizontal_step_edge_give_these_bytes() {
-        let across = blurred_matte(&mut plane(W, H, |x, _| f32::from(u8::from(x >= 128))));
+        let step = |high: bool| if high { 0.625 } else { 0.25 };
+        let across = blurred_matte(&mut plane(W, H, |x, _| step(x >= 128)));
         for (i, &a) in across.iter().enumerate() {
             let want = match i % W {
                 ..127 => 0,
-                127 => 81,
+                127 => 21,
+                128 => 251,
                 _ => 255,
             };
             assert_eq!(a, want, "a column edge, texel {i}");
         }
-        let down = blurred_matte(&mut plane(W, H, |_, y| f32::from(u8::from(y >= 72))));
+        let down = blurred_matte(&mut plane(W, H, |_, y| step(y >= 72)));
         for (i, &a) in down.iter().enumerate() {
             let want = match i / W {
                 ..71 => 0,
-                71 => 81,
+                71 => 21,
+                72 => 251,
                 _ => 255,
             };
             assert_eq!(a, want, "a row edge, texel {i}");
         }
     }
 
-    /// Ones on both sides of a gap one texel wide close it (255); a gap two
-    /// texels wide is tinted (81, 81): the blur's stated cost.
+    /// The blur draws through small gaps, its stated cost. A column of 0.0
+    /// in a plane of 1.0 blurs to (1 + 2 * 0 + 1) / 4 = 0.5, t = 0.8,
+    /// 0.64 * 1.4 = 0.896, * 255 = 228.48, so 228 (its neighbours 0.75,
+    /// 255). Two columns of 0.25 in 1.0 each blur to (1 + 2 * 0.25 + 0.25)
+    /// / 4 = 0.4375, t = 0.55, 0.3025 * 1.9 = 0.57475, * 255 = 146.56, so
+    /// 147 (their neighbours (1 + 2 + 0.25) / 4 = 0.8125, 255). Without
+    /// the blur both gaps would be 0.
     #[test]
-    fn a_one_texel_gap_closes_and_a_two_texel_gap_is_tinted() {
+    fn a_gap_of_one_or_two_texels_is_drawn_through_by_the_blur() {
         let one = blurred_matte(&mut plane(W, H, |x, _| f32::from(u8::from(x != 100))));
-        assert!(one.iter().all(|&a| a == 255), "the one-texel gap closes");
+        for (i, &a) in one.iter().enumerate() {
+            let want = if i % W == 100 { 228 } else { 255 };
+            assert_eq!(a, want, "a one-texel gap, texel {i}");
+        }
         let two = blurred_matte(&mut plane(W, H, |x, _| {
-            f32::from(u8::from(x != 100 && x != 101))
+            if matches!(x, 100 | 101) { 0.25 } else { 1.0 }
         }));
         for (i, &a) in two.iter().enumerate() {
-            let want = if matches!(i % W, 100 | 101) { 81 } else { 255 };
-            assert_eq!(a, want, "texel {i}");
+            let want = if matches!(i % W, 100 | 101) { 147 } else { 255 };
+            assert_eq!(a, want, "a two-texel gap, texel {i}");
         }
     }
 
     /// NaN and -inf at the centre of a plane of 1.0 are read as 0.0 there
-    /// (the whole matte 255); +inf and 2.0 at the centre of a plane of 0.0
-    /// as 1.0 there (81 at the centre, 3 beside it, 0 elsewhere).
+    /// (the whole matte 255: the centre blurs to (4 * 0 + 12 * 1) / 16 =
+    /// 0.75); +inf and 2.0 at the centre of a plane of 0.25 as 1.0 there:
+    /// 147 at the centre ((4 * 1 + 12 * 0.25) / 16 = 0.4375, t = 0.55,
+    /// 0.57475 * 255 = 146.56), 21 beside it ((2 * 1 + 14 * 0.25) / 16 =
+    /// 0.34375, 20.69), 0 at the diagonals ((1 + 15 * 0.25) / 16 =
+    /// 0.296875, below 0.30) and elsewhere (0.25). Left as 2.0 the centre
+    /// would blur to 0.6875 (255) and its sides to 0.46875 (192).
     #[test]
     fn the_blur_cleans_non_finite_and_out_of_range_values() {
         let (cx, cy) = (100, 50);
@@ -1866,19 +1833,312 @@ mod tests {
         for centre in [f32::NAN, f32::NEG_INFINITY] {
             assert_eq!(with(1.0, centre), reference, "{centre} in ones");
         }
-        let reference = with(0.0, 1.0);
+        let reference = with(0.25, 1.0);
         for (i, &a) in reference.iter().enumerate() {
             let (x, y) = (i % W, i / W);
             let want = match (x.abs_diff(cx), y.abs_diff(cy)) {
-                (0, 0) => 81,
-                (0, 1) | (1, 0) => 3,
+                (0, 0) => 147,
+                (0, 1) | (1, 0) => 21,
                 _ => 0,
             };
             assert_eq!(a, want, "({x}, {y})");
         }
         for centre in [f32::INFINITY, 2.0] {
-            assert_eq!(with(0.0, centre), reference, "{centre} in zeros");
+            assert_eq!(with(0.25, centre), reference, "{centre} in 0.25");
         }
+    }
+
+    /// A plane of -0.0 comes out of the blur as +0.0, bit for bit: the
+    /// cleaning makes every value at or below zero +0.0, so that the
+    /// maximum and minimum of the shaping never choose between the two
+    /// zeros and equal planes are equal bit for bit. (Through the blur
+    /// alone -0.0 would stay: (-0 + 2 * -0 + -0) * 0.25 is -0.0.)
+    #[test]
+    fn the_cleaning_makes_negative_zero_positive() {
+        let mut p = vec![-0.0_f32; 9];
+        blur_probabilities(&mut p, 3, 3);
+        assert!(p.iter().all(|v| v.to_bits() == 0), "{p:?}");
+    }
+
+    // --- The closing and the erosion ---
+
+    /// `close_then_erode` written the plain way: the canonical cleaning,
+    /// then a 3 x 3 maximum, a 3 x 3 minimum and a 3 x 3 minimum, each
+    /// into a fresh plane, each texel `pick` over the up to nine texels
+    /// that exist around it.
+    fn plain_close_then_erode(input: &[f32], width: usize, height: usize) -> Vec<f32> {
+        let mut plane: Vec<f32> = input
+            .iter()
+            .map(|&v| if v > 0.0 { v.min(1.0) } else { 0.0 })
+            .collect();
+        let picks: [fn(f32, f32) -> f32; 3] = [f32::max, f32::min, f32::min];
+        for pick in picks {
+            let mut next = vec![0.0_f32; width * height];
+            for y in 0..height {
+                for x in 0..width {
+                    let mut v = plane[y * width + x];
+                    for ny in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+                        for nx in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                            v = pick(v, plane[ny * width + nx]);
+                        }
+                    }
+                    next[y * width + x] = v;
+                }
+            }
+            plane = next;
+        }
+        plane
+    }
+
+    /// The bits of `plane`, so that planes compare bit for bit.
+    fn bits(plane: &[f32]) -> Vec<u32> {
+        plane.iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// A plane and its size: mostly up to 8 x 8 (1 x 1, 1 x n and n x 1
+    /// among them), about one case in thirty at a kind's size; texels from
+    /// a small set so that shapes and blocks occur, with -0.0, NaN, the
+    /// infinities and values outside [0, 1].
+    fn any_plane() -> impl Strategy<Value = (usize, usize, Vec<f32>)> {
+        let values = prop::sample::select(vec![
+            0.0_f32,
+            -0.0,
+            1.0,
+            0.5,
+            0.25,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            2.0,
+            -1.0,
+        ]);
+        let size = prop_oneof![
+            30 => (1_usize..=8, 1_usize..=8),
+            1 => prop::sample::select(vec![(256_usize, 144_usize), (256, 256)]),
+        ];
+        size.prop_flat_map(move |(w, h)| {
+            (
+                Just(w),
+                Just(h),
+                prop::collection::vec(values.clone(), w * h),
+            )
+        })
+    }
+
+    proptest! {
+        /// In place, `close_then_erode` is the plain definition, bit for bit.
+        #[test]
+        fn the_closing_and_erosion_match_the_plain_definition((w, h, input) in any_plane()) {
+            let mut p = input.clone();
+            close_then_erode(&mut p, w, h);
+            prop_assert_eq!(bits(&p), bits(&plain_close_then_erode(&input, w, h)));
+        }
+    }
+
+    /// A single one in zeros, at (1, 1) and in each corner, is the plain
+    /// definition's too: neither pass may count the outside as a texel.
+    #[test]
+    fn a_single_one_matches_the_plain_definition() {
+        let (w, h) = (5, 4);
+        for at in [(1, 1), (0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+            let input = plane(w, h, |x, y| f32::from(u8::from((x, y) == at)));
+            let mut p = input.clone();
+            close_then_erode(&mut p, w, h);
+            assert_eq!(
+                bits(&p),
+                bits(&plain_close_then_erode(&input, w, h)),
+                "{at:?}"
+            );
+        }
+    }
+
+    /// A 0/1 plane of `width` x `height` that is 1 where `one(x, y)`.
+    fn ones_where(width: usize, height: usize, one: impl Fn(usize, usize) -> bool) -> Vec<f32> {
+        plane(width, height, |x, y| f32::from(u8::from(one(x, y))))
+    }
+
+    /// `close_then_erode` of `input`, a `width` x `height` plane.
+    fn shaped(mut input: Vec<f32>, width: usize, height: usize) -> Vec<f32> {
+        close_then_erode(&mut input, width, height);
+        input
+    }
+
+    /// On a 12 x 10 plane: the rectangle x 3..=8, y 2..=7 is closed to
+    /// itself (its 3 x 3 maximum, x 2..=9, y 1..=8, shrinks back) and
+    /// eroded to x 4..=7, y 3..=6. Ones where x >= 6 and y >= 5 reach the
+    /// right column and the bottom row: closed to themselves, eroded to
+    /// x >= 7 and y >= 6, so they keep that column and row (the border
+    /// repeats; only the inner sides move). A plane of ones stays ones,
+    /// of zeros zeros, and a single one in a corner is gone.
+    #[test]
+    fn the_erosion_takes_one_texel_all_round_and_keeps_the_frames_edge() {
+        let (w, h) = (12, 10);
+        let rectangle =
+            |x0, x1, y0, y1| move |x, y| (x0..=x1).contains(&x) && (y0..=y1).contains(&y);
+        assert_eq!(
+            shaped(ones_where(w, h, rectangle(3, 8, 2, 7)), w, h),
+            ones_where(w, h, rectangle(4, 7, 3, 6))
+        );
+        assert_eq!(
+            shaped(ones_where(w, h, |x, y| x >= 6 && y >= 5), w, h),
+            ones_where(w, h, |x, y| x >= 7 && y >= 6)
+        );
+        assert_eq!(shaped(vec![1.0; w * h], w, h), vec![1.0; w * h]);
+        assert_eq!(shaped(vec![0.0; w * h], w, h), vec![0.0; w * h]);
+        assert_eq!(
+            shaped(ones_where(w, h, |x, y| (x, y) == (0, 0)), w, h),
+            vec![0.0; w * h]
+        );
+    }
+
+    /// On zeros at the landscape size: a one-texel line (row 50, x
+    /// 100..=120) and a two-texel bar (rows 50..=51) are gone (the closing
+    /// gives them back, the erosion's window always reaches a zero row);
+    /// a three-texel bar (rows 50..=52, x 100..=110) leaves row 51, x
+    /// 101..=109. Through the blur and the bounds (0.30, 0.55): along the
+    /// line's interior (1 + 2 + 1) / 4 = 1 across, (0 + 2 * 1 + 0) / 4 =
+    /// 0.5 down, t = 0.8, 0.64 * 1.4 = 0.896, * 255 = 228.48, so 228; at
+    /// its two end texels (0 + 2 + 1) / 4 = 0.75 across, 2 * 0.75 / 4 =
+    /// 0.375 down, t = 0.3, 0.09 * 2.4 = 0.216, * 255 = 55.08, so 55; rows
+    /// 50 and 52 beside it 0.25 at most, and x 100 and 110 on row 51
+    /// 0.25 * 2 / 4 = 0.125: both at or below 0.30, so 0.
+    #[test]
+    fn bars_up_to_two_texels_go_and_three_leave_one() {
+        let bar = |y0, y1| move |x, y| (100..=120).contains(&x) && (y0..=y1).contains(&y);
+        assert_eq!(
+            shaped(ones_where(W, H, bar(50, 50)), W, H),
+            vec![0.0; W * H]
+        );
+        assert_eq!(
+            shaped(ones_where(W, H, bar(50, 51)), W, H),
+            vec![0.0; W * H]
+        );
+        let three = |x: usize, y| (100..=110).contains(&x) && (50..=52).contains(&y);
+        let mut p = shaped(ones_where(W, H, three), W, H);
+        assert_eq!(
+            p,
+            ones_where(W, H, |x, y| y == 51 && (101..=109).contains(&x))
+        );
+        let matte = blurred_matte(&mut p);
+        for (i, &a) in matte.iter().enumerate() {
+            let want = match (i % W, i / W) {
+                (102..=108, 51) => 228,
+                (101 | 109, 51) => 55,
+                _ => 0,
+            };
+            assert_eq!(a, want, "texel {i}");
+        }
+    }
+
+    /// In ones on a 16 x 12 plane: a dip of 0.2 at (5, 5) and a 2 x 2 of
+    /// zeros at x, y 5..=6 are filled by the maximum (every window there
+    /// reaches a one) and stay ones, 255 through the blur and the bounds.
+    /// A column of zeros one or two texels wide (x 5, or x 5..=6) is filled
+    /// the same way. One three wide (x 5..=7) keeps x 6 through the
+    /// maximum, x 5..=7 through the minimum and comes out of the erosion
+    /// five wide, x 4..=8: the stated cost of the closing's other side.
+    #[test]
+    fn the_closing_fills_small_dips_and_gaps_before_the_erosion() {
+        let (w, h) = (16, 12);
+        let dip = plane(w, h, |x, y| if (x, y) == (5, 5) { 0.2 } else { 1.0 });
+        let square = ones_where(w, h, |x, y| !((5..=6).contains(&x) && (5..=6).contains(&y)));
+        for input in [dip, square] {
+            let mut p = shaped(input, w, h);
+            assert_eq!(p, vec![1.0; w * h]);
+            blur_probabilities(&mut p, w, h);
+            let mut alpha = vec![0_u8; w * h];
+            matte_alpha(&p, &mut alpha, smoothstep_bounds(SegmenterKind::Landscape));
+            assert!(alpha.iter().all(|&a| a == 255));
+        }
+        for gap in [5..=5, 5..=6] {
+            let input = ones_where(w, h, |x, _| !gap.contains(&x));
+            assert_eq!(shaped(input, w, h), vec![1.0; w * h], "{gap:?}");
+        }
+        let three = ones_where(w, h, |x, _| !(5..=7).contains(&x));
+        assert_eq!(
+            shaped(three, w, h),
+            ones_where(w, h, |x, _| !(4..=8).contains(&x))
+        );
+    }
+
+    /// A 24 x 24 plane with a band at 45 degrees: the texels with
+    /// 1 <= x - y <= `k`, `k` of them in each row (about k / 1.41 across).
+    /// Row 12 is three passes away from every border, so only the band
+    /// counts there.
+    fn diagonal_band(k: usize, band: f32, rest: f32) -> Vec<f32> {
+        let in_band = move |x: usize, y: usize| (1..=k).contains(&x.wrapping_sub(y));
+        plane(24, 24, move |x, y| if in_band(x, y) { band } else { rest })
+    }
+
+    /// How many texels of row 12 of a shaped 24 x 24 plane hold `value`.
+    fn in_row_twelve(input: Vec<f32>, value: f32) -> usize {
+        shaped(input, 24, 24)[12 * 24..13 * 24]
+            .iter()
+            .filter(|&&v| v == value)
+            .count()
+    }
+
+    /// The 3 x 3 window around a texel at d = x - y reaches the texels at
+    /// d - 2 to d + 2 (its corners (x + 1, y - 1) and (x - 1, y + 1)), so
+    /// along a 45-degree band a pass reaches two texels each way in a row.
+    /// A band of zeros at 1 <= d <= 4 in ones: the maximum keeps a zero
+    /// only where d - 2..=d + 2 lies in 1..=4, which is nowhere (it needs
+    /// five), so the closing fills it and the erosion of ones is ones:
+    /// none in row 12. At 1 <= d <= 5: the maximum keeps d = 3 alone, the
+    /// minimum spreads it back to 1..=5, and the erosion to -1..=7: nine
+    /// zeros in row 12 (x 11..=19). Along a row or column the same closing
+    /// fills two texels and leaves a third.
+    #[test]
+    fn a_diagonal_gap_fills_up_to_four_texels_a_row() {
+        assert_eq!(in_row_twelve(diagonal_band(4, 0.0, 1.0), 0.0), 0);
+        assert_eq!(in_row_twelve(diagonal_band(5, 0.0, 1.0), 0.0), 9);
+    }
+
+    /// A band of ones at 1 <= d <= `k` (d = x - y) on zeros: the maximum
+    /// grows it to -1..=k + 2 (every window there reaches a one two texels
+    /// along), the minimum takes it back to 1..=k, and the erosion keeps a
+    /// one only where d - 2..=d + 2 lies in 1..=k: 3..=k - 2, so k - 4
+    /// texels a row. Four: none in row 12; five: one (d = 3); six: two
+    /// (d = 3, 4).
+    #[test]
+    fn a_diagonal_bar_goes_up_to_four_texels_a_row() {
+        assert_eq!(in_row_twelve(diagonal_band(4, 1.0, 0.0), 1.0), 0);
+        assert_eq!(in_row_twelve(diagonal_band(5, 1.0, 0.0), 1.0), 1);
+        assert_eq!(in_row_twelve(diagonal_band(6, 1.0, 0.0), 1.0), 2);
+    }
+
+    /// The cleaning comes before the maximum and minimum, asserted on
+    /// `close_then_erode`'s own output (the blur would clean again), on a
+    /// 12 x 12 plane with a 3 x 3 block at x, y 5..=7:
+    /// (i) NaN in ones: cleaned first it is a 3 x 3 of zeros, which the
+    /// maximum keeps at its centre (6, 6), the minimum spreads back to
+    /// 3 x 3 and the erosion widens to 5 x 5 (x, y 4..=8); cleaned after,
+    /// the maximum and minimum would pass the NaN by and the block come
+    /// out ones. (ii) 2.0 and +inf in zeros: a 3 x 3 of 1.0, closed to
+    /// itself, eroded to exactly 1.0 at (6, 6). (iii) -1.0 and -inf in
+    /// ones: as (i). (iv) A plane of NaN: zeros.
+    #[test]
+    fn the_shaping_cleans_before_its_extremes() {
+        let n = 12;
+        let block = |x: usize, y| (5..=7).contains(&x) && (5..=7).contains(&y);
+        let five = ones_where(n, n, |x: usize, y| {
+            !((4..=8).contains(&x) && (4..=8).contains(&y))
+        });
+        for inside in [f32::NAN, -1.0, f32::NEG_INFINITY] {
+            let input = plane(n, n, |x, y| if block(x, y) { inside } else { 1.0 });
+            assert_eq!(bits(&shaped(input, n, n)), bits(&five), "{inside} in ones");
+        }
+        let centre = ones_where(n, n, |x, y| (x, y) == (6, 6));
+        for inside in [2.0, f32::INFINITY] {
+            let input = plane(n, n, |x, y| if block(x, y) { inside } else { 0.0 });
+            assert_eq!(
+                bits(&shaped(input, n, n)),
+                bits(&centre),
+                "{inside} in zeros"
+            );
+        }
+        let nan = shaped(vec![f32::NAN; n * n], n, n);
+        assert_eq!(bits(&nan), vec![0_u32; n * n]);
     }
 
     // --- The matte thread ---
@@ -2150,31 +2410,25 @@ mod tests {
         assert!(all(&buffers.own, 0.0));
     }
 
-    /// A run of 1.0 everywhere, then one period later a run of 0.3: the
-    /// second matte is exactly the smoothstep of 0.3, so nothing of the
-    /// earlier run weighs in it.
+    /// A run of 1.0 everywhere, then one period later a run of 0.45: the
+    /// second matte is exactly the smoothstep of 0.45 (a constant plane
+    /// blurs to itself; t = 0.6, 0.36 * 1.8 = 0.648, * 255 = 165.24, so
+    /// 165 everywhere), so nothing of the earlier run weighs in it.
     #[test]
     fn a_matte_is_made_from_its_own_frames_probabilities_whatever_came_before() {
         let link = link();
         let script = Shared::default();
         super::super::lock(&script)
             .runs
-            .extend([Ok(Some(1.0)), Ok(Some(0.3))]);
+            .extend([Ok(Some(1.0)), Ok(Some(0.45))]);
         let thread = start(&link, &script, false);
         assert!(step(&link, stamp(1, 1)).0.built.is_some(), "premise: built");
         assert_eq!(step(&link, stamp(1, 2)).0.successes, [1, 0]);
         assert_eq!(step(&link, stamp(1, 3)).0.successes, [1, 0]);
-        let kind = SegmenterKind::Landscape;
-        let mut expected = Matte::new(kind.width(), kind.height()).unwrap();
-        matte_alpha(
-            &vec![0.3; kind.len()],
-            expected.alpha_mut(),
-            smoothstep_bounds(kind),
-        );
         let mut out = empty_pair();
         assert_eq!(link.store.copy_for(stamp(1, 3), &mut out), Some(0));
         assert_eq!(out[0].stamp(), Some(stamp(1, 3)));
-        assert_eq!(out[0].alpha(), expected.alpha());
+        assert_eq!(out[0].alpha(), vec![165_u8; SegmenterKind::Landscape.len()]);
         stop(&link, thread);
     }
 
@@ -2402,15 +2656,25 @@ mod tests {
         stop(&link, thread);
     }
 
-    /// A column edge, the person from column 128 on, in the landscape
-    /// kind's part; zero past it.
+    /// A column edge in the landscape kind's part, 0.25 below column 128
+    /// and 0.625 from it on; 0.25 past the part. Not 0 and 1: their blur
+    /// under (0.30, 0.55) gives the bytes of no blur (see
+    /// `a_vertical_and_a_horizontal_step_edge_give_these_bytes`).
     fn landscape_edge(i: usize) -> f32 {
-        f32::from(u8::from(
-            i < SegmenterKind::Landscape.len() && i % SEGMENT_WIDTH >= 128,
-        ))
+        if i < SegmenterKind::Landscape.len() && i % SEGMENT_WIDTH >= 128 {
+            0.625
+        } else {
+            0.25
+        }
     }
 
-    /// [`landscape_edge`] with 1.0 past the landscape kind's part.
+    /// [`landscape_edge`] with 1.0 past the landscape kind's part. A blur
+    /// that read one row past the shaped plane (the step at column 129)
+    /// would give row 143, columns 126 to 131, 147, 147, 236, 255, 255,
+    /// 255 in place of 0, 0, 21, 251, 255, 255:
+    /// (0.25 + 2 * 0.25 + 1) / 4 = 0.4375, 146.56; and
+    /// (0.34375 + 2 * 0.34375 + 1) / 4 = 0.5078125, t = 0.83125,
+    /// 0.690977 * 1.3375 = 0.924182, times 255 = 235.67.
     fn landscape_edge_ones_past(i: usize) -> f32 {
         if i < SegmenterKind::Landscape.len() {
             landscape_edge(i)
@@ -2419,47 +2683,72 @@ mod tests {
         }
     }
 
-    /// The matte of [`landscape_edge`] blurred, by hand: 0, 81, 255, 255
-    /// across columns 126 to 129 of every row.
+    /// The matte of [`landscape_edge`] shaped and blurred, by hand. The
+    /// closing gives the step back where it was (the maximum moves it to
+    /// column 127, the minimum back to 128); the erosion moves it to 129:
+    /// 0.25 up to column 128, 0.625 from 129 on, in every row. The blur
+    /// across: column 128 (0.25 + 2 * 0.25 + 0.625) / 4 = 0.34375, t =
+    /// 0.175, 0.030625 * 2.65 = 0.081156, * 255 = 20.69, so 21; column 129
+    /// (0.25 + 2 * 0.625 + 0.625) / 4 = 0.53125, t = 0.925, 0.855625 *
+    /// 1.15 = 0.983969, * 255 = 250.91, so 251; 0.25 (0) before and 0.625
+    /// (255) after; the pass down changes nothing (every column is
+    /// constant).
     fn landscape_edge_bytes() -> Vec<u8> {
         (0..SegmenterKind::Landscape.len())
             .map(|i| match i % SEGMENT_WIDTH {
-                ..127 => 0,
-                127 => 81,
+                ..128 => 0,
+                128 => 21,
+                129 => 251,
                 _ => 255,
             })
             .collect()
     }
 
-    /// The multiclass kind's pattern (256 x 256): in columns 64 on, a
-    /// column edge over every row (the person from column 192 on); in
-    /// columns below 64, a row edge near the bottom (the person from row
-    /// 254 on).
+    /// The multiclass kind's pattern (256 x 256), 0.25 for the background
+    /// and 0.625 for the person: in columns 64 on, a column edge over
+    /// every row (the person from column 192 on); in columns below 64, a
+    /// row edge near the bottom (the person from row 254 on). The row edge
+    /// lies past the landscape kind's 144 rows, so a blur over those only
+    /// leaves it unblurred.
     fn multiclass_edges(i: usize) -> f32 {
         let (x, y) = (i % 256, i / 256);
-        f32::from(u8::from(if x < 64 { y >= 254 } else { x >= 192 }))
+        let person = if x < 64 { y >= 254 } else { x >= 192 };
+        if person { 0.625 } else { 0.25 }
     }
 
-    /// The matte of [`multiclass_edges`] blurred, by hand: each edge's
-    /// bytes 0, 81, 255. Where the row edge's band ends (columns 63 and
-    /// 64), rows 254 and 255 hold a short column edge 1 | 0; the pass
-    /// across makes them 0.75 at column 63 and 0.25 at column 64, and the
-    /// pass down gives three bytes off the one-dimensional rule:
-    /// (63, 253) = (0 + 2 * 0 + 0.75) / 4 = 0.1875; (64, 254) =
-    /// (0 + 2 * 0.25 + 0.25) / 4 = 0.1875; (64, 255) = (0.25 + 2 * 0.25 +
-    /// 0.25) / 4 = 0.25 (the bottom row repeats itself). The smoothstep
-    /// (0.10, 0.50) of 0.1875 is 0.1226 * 255 = 31.27, so 31; of 0.25 is
-    /// 0.3164 * 255 = 80.68, so 81.
+    /// The matte of [`multiclass_edges`] shaped and blurred, by hand.
+    /// The shaping: the maximum makes the person x >= 191 or (x <= 64 and
+    /// y >= 253); the minimum gives back the pattern (x >= 192, or x <= 63
+    /// and y >= 254; the bottom row repeating itself keeps row 255); the
+    /// erosion leaves x >= 193, and of the band row 255 alone, columns 0
+    /// to 62 (row 254 and column 63 each have a background neighbour).
+    /// Each blurred value is (a * 0.25 + (16 - a) * 0.625) / 16 for the
+    /// count a, in sixteenths of the kernel, of background texels under
+    /// it: a = 16: 0.25 -> 0; a = 15: 0.2734375 -> 0 (below 0.30); a = 13:
+    /// 0.3203125, t = 0.08125, 0.0066016 * 2.8375 = 0.018732, * 255 =
+    /// 4.78, so 5; a = 12: 0.34375 -> 21 (20.69); a = 7: 0.4609375,
+    /// t = 0.64375, 0.414414 * 1.7125 = 0.709684, * 255 = 180.97, so 181;
+    /// a = 4: 0.53125 -> 251 (250.91); a = 0: 0.625 -> 255.
+    /// The column edge, in every row: column 192 a = 1 + 2 = 3 quarters
+    /// across, 12, 21; column 193 a = 1 quarter, 4, 251; 255 from 194.
+    /// The band: across, row 255 holds 4 quarters of person up to column
+    /// 61, 3 at 62 (its right neighbour 63 is background), 1 at 63, 0 from
+    /// 64; rows above it none. Down, row 255 weighs row 254 once and
+    /// itself three times (it repeats below), row 254 weighs row 255 once:
+    /// (..=61, 255) person 12, a = 4, 251; (62, 255) person 9, a = 7, 181;
+    /// (63, 255) person 3, a = 13, 5; (..=61, 254) person 4, a = 12, 21;
+    /// (62, 254) person 3, a = 13, 5; (63, 254) person 1, a = 15, 0; and
+    /// row 253 and column 64 no person, 0.
     fn multiclass_edges_bytes() -> Vec<u8> {
         (0..SegmenterKind::Multiclass.len())
             .map(|i| match (i % 256, i / 256) {
-                (63, 253) | (64, 254) => 31,
-                (64, 255) => 81,
-                (..64, 253) => 81,
-                (..64, 254..) => 255,
-                (..64, _) => 0,
-                (191, _) => 81,
-                (192.., _) => 255,
+                (..=61, 255) => 251,
+                (62, 255) => 181,
+                (63, 255) | (62, 254) => 5,
+                (..=61, 254) => 21,
+                (192, _) => 21,
+                (193, _) => 251,
+                (194.., _) => 255,
                 _ => 0,
             })
             .collect()
@@ -2501,7 +2790,7 @@ mod tests {
     }
 
     /// Through the step, the stored matte is the smoothstep of the run's
-    /// own probabilities blurred, for both kinds.
+    /// own probabilities closed, eroded and blurred, for both kinds.
     #[test]
     fn a_matte_is_the_smoothstep_of_its_own_runs_blurred_probabilities() {
         assert_eq!(
@@ -2514,11 +2803,24 @@ mod tests {
         );
     }
 
-    /// A landscape run whose buffer holds 1.0 past the kind's part gives
-    /// the same matte as one with zeros there: the blur reads within the
-    /// kind's plane only.
+    /// Through the step, no pass reads past the kind's part: two landscape
+    /// runs, one whose buffer holds 1.0 past the part
+    /// ([`landscape_edge_ones_past`]) and one 0.25 ([`landscape_edge`]),
+    /// both give the hand-worked matte. The part's own texels are 0.25 and
+    /// 0.625 down to its last row, so a value read from past it changes
+    /// that row. A blur that read a row past would draw 147 and 236 into
+    /// the bottom row under 1.0. A closing and erosion that ran over the
+    /// rows past would not show under 1.0 (its maximum lifts those rows)
+    /// but under 0.25: the minimum would make row 144 0.25 throughout, the
+    /// erosion row 143, and the bottom row would read 5 at column 129
+    /// ((0.53125 + 3 * 0.25) / 4 = 0.3203125, 4.78) and 21 from 130 on
+    /// ((0.625 + 3 * 0.25) / 4 = 0.34375), where the part alone gives 251
+    /// and 255.
+    /// The part holds 0.25 and 0.625, not 0 and 1, so that such mixed
+    /// values fall between the bounds (0.30, 0.55) and make bytes of their
+    /// own rather than 0 or 255.
     #[test]
-    fn the_blur_reads_nothing_past_the_kinds_part() {
+    fn no_pass_reads_past_the_kinds_part() {
         let matte = stepped_matte(SegmenterKind::Landscape, landscape_edge_ones_past);
         assert_eq!(matte, landscape_edge_bytes());
         assert_eq!(
@@ -2529,8 +2831,8 @@ mod tests {
 
     /// The switch frame's matte is the multiclass run's own: the stored
     /// matte equals the hand-written matte of the run's probabilities
-    /// blurred, and the take's `forget()` clears the landscape working
-    /// matte held before it.
+    /// closed, eroded and blurred, and the take's `forget()` clears the
+    /// landscape working matte held before it.
     #[test]
     fn the_switch_frame_matte_is_the_multiclass_runs_own() {
         let store = MatteStore::new().unwrap();

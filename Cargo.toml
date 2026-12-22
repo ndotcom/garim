@@ -48,7 +48,8 @@ dispatch2 = { version = "0.3", default-features = false, features = ["std", "obj
 # already in the lock through the update check's TLS verifier.
 security-framework = { version = "3.7", default-features = false }
 core-foundation = "0.10"
-# Names winit's macOS event-loop option for garim-app; already in the lock through eframe.
+# Names winit for garim-app: a macOS event-loop option, and on Windows the call that clears
+# the undecorated-shadow flag (ADR-0020, amendment of 2026-12-22); already in the lock through eframe.
 winit = { version = "0.30", default-features = false }
 # Pixel conversion (ADR-0016). Its default features are listed so a new
 # default (such as `rayon`) cannot slip in.

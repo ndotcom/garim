@@ -200,6 +200,51 @@ The worker that wrote a change never signs it off. The three red teams of
    when the checks and the reviews have passed, with the commands and
    results quoted.
 
+## When CI's macOS job gets no runner (maintainer, 2026-12-03 and 2026-12-22)
+
+GitHub's hosted macOS runners are at times not assigned: the job ends
+cancelled with no step run and the annotation "The job was not acquired
+by Runner of type hosted even after multiple attempts". That is a runner
+error, not a failing test.
+
+- Such a job is re-requested once (`gh run rerun <run> --failed`), and the
+  pull request says so in a comment. A job that ran and failed is never
+  re-run into green.
+- If the re-requested job again ends with no step run, or has waited an
+  hour unassigned, a run on the development Mac may stand in for it and
+  the pull request may be merged over the red check (maintainer,
+  2026-12-03: "배정이 너무 안되면 2번까지는 고려 허용"; 2026-12-22, asked
+  whether a merge with `--admin` is then allowed: "어드민이라도 해서 하는게
+  나을 것 같아 이렇게 안되는 상황이면"). The conditions (the coordinator's,
+  entered on 2026-12-22; wording to be reviewed by the maintainer), all of
+  them:
+  - only the coordinator does it, per pull request; a lane session asks
+    the coordinator;
+  - the macOS job has no step run in every attempt (never a job that ran
+    and failed, never a job that ran and was cancelled mid-way);
+  - every other check of that head has passed;
+  - the macOS job's steps were run on the development Mac on that exact
+    head and passed: `cargo fmt --all --check`, `cargo lint`, and the whole
+    workspace's tests, with no FAIL, LEAK or TIMEOUT line; what could not
+    be run locally is named;
+  - a comment on the pull request carries the job's annotation, the
+    commands and their results, and the head;
+  - then `gh pr merge <n> --squash --admin`, and nothing else is merged
+    that way.
+  As tried on 2026-12-22 (#920, #923): the repository's ruleset refuses
+  it ("Repository rule violations found: Required status check "ci-ok" is
+  failing"): its bypass list does not include the administrator, and no
+  agent changes a ruleset. Until the maintainer has added that bypass, a
+  pull request in this state waits: a fresh run comes when main moves
+  (`gh pr update-branch`), never a third request of the same job.
+- This Mac is not registered as a runner (the repository is public;
+  maintainer, 2026-12-03).
+- It does not reach the release workflows: their macOS jobs sign and
+  notarise with secrets that exist only there, so a run without a runner
+  is re-requested and waited for.
+- Outside this case `--admin` is not used, and no protection setting of
+  the repository is changed by an agent.
+
 ## The rules are binding
 
 - Every rule in this repository applies to the orchestrator and to every
