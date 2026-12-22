@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! MEASUREMENT ONLY (branch `measure/matte-temporal`, never merged): the
-//! matte edge's step 1 (`matte-edge-product-plan.md`, draft 2): the
-//! candidates A (main's chain), C (the 1-2-1 blur of the probabilities
-//! before the smoothstep) and J (Jitsi's reach) measured on every step of
-//! one model, as `edge-step1/NOTE.md` defines the measures.
+//! MEASUREMENT ONLY (a measuring branch, never merged): the matte edge's
+//! step 1 (`matte-edge-product-plan.md`, draft 2): the candidates A (the
+//! smoothstep (0.10, 0.50) of raw p, no blur), C (the product's 1-2-1 blur
+//! of the probabilities, then that smoothstep: main's chain) and J (Jitsi's
+//! reach) measured on every step of one model, as `edge-step1/NOTE.md`
+//! defines the measures. The bounds' grid of `bounds.rs` follows the `s`
+//! lines and reuses their per-candidate group for its named pairs.
 //!
 //! With `GARIM_MEASURE_STEP1_KIND` set (`landscape` or `multiclass`), the
 //! measuring thread keeps every step of that model (its sequence, capture
@@ -375,8 +377,64 @@ fn median_and_p90(values: &mut [f32]) -> (f32, f32) {
     (at(0.5), at(0.9))
 }
 
-/// One `s` line per kept step, after a header naming the columns.
-pub(crate) fn lines(kept: &[Kept], kind: SegmenterKind) -> String {
+/// A step's class against the step before (raw p, both of one length):
+/// `moving` when p crossed 0.5 at 0.1 % of the texels or more, else
+/// `still`; `-` for the first step.
+pub(crate) fn class_of(p: &[f32], previous: Option<&[f32]>) -> &'static str {
+    let Some(prev_p) = previous else {
+        return "-";
+    };
+    let n = p.len();
+    let crossed = (0..n)
+        .filter(|&i| (p[i] >= 0.5) != (prev_p[i] >= 0.5))
+        .count();
+    if crossed as f64 >= 0.001 * n as f64 {
+        "moving"
+    } else {
+        "still"
+    }
+}
+
+/// One candidate's 17 `s` columns, each led by a tab: the ramp, bending,
+/// halo, ring, cut and hair band on its frame `plane`, the gaps of its
+/// `matte` against raw `p`, and its crossings at rest against `previous`
+/// (the step before's raw p and this candidate's matte there; `-` without).
+pub(crate) fn group_columns(
+    plane: &[u8],
+    matte: &[u8],
+    p: &[f32],
+    size: (usize, usize),
+    previous: Option<(&[f32], &[u8])>,
+) -> String {
+    let mut widths = ramp_widths(plane);
+    let (median, p90) = median_and_p90(&mut widths);
+    let bends: Vec<String> = [64u8, 128, 191]
+        .iter()
+        .map(|&t| bending(plane, t).map_or("-".to_owned(), |b| format!("{b:.4}")))
+        .collect();
+    let (halo, ring, cut, hair) = frame_counts(plane, p, size);
+    let g = gaps(p, matte, size);
+    let rest = previous.map_or("-".to_owned(), |(prev_p, prev)| {
+        crossings_at_rest(p, prev_p, matte, prev).to_string()
+    });
+    format!(
+        "\t{median:.3}\t{p90:.3}\t{}\t{}\t{}\t{}\t{halo}\t{ring}\t{cut}\t{hair:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{rest}",
+        widths.len(),
+        bends[0],
+        bends[1],
+        bends[2],
+        g[0][0],
+        g[0][1],
+        g[0][2],
+        g[1][0],
+        g[1][1],
+        g[1][2],
+    )
+}
+
+/// One `s` line per kept step, after a header naming the columns; and C's
+/// group of each step with its sequence, for the named pairs' self-check.
+pub(crate) fn s_lines(kept: &[Kept], kind: SegmenterKind) -> (String, Vec<(u64, String)>) {
     let size = (kind.width(), kind.height());
     let n = size.0 * size.1;
     let mut text = String::from(
@@ -384,6 +442,7 @@ pub(crate) fn lines(kept: &[Kept], kind: SegmenterKind) -> String {
          ramp_median ramp_p90 ramp_n bend25 bend50 bend75 halo ring cut hair_band \
          gap1_closed gap1_tinted gap1_all gap2_closed gap2_tinted gap2_all crossings_at_rest\n",
     );
+    let mut c_groups = Vec::with_capacity(kept.len());
     let mut previous: Option<(&[f32], [Vec<u8>; 3])> = None;
     for step in kept {
         let Some(cands) = candidates(&step.p, kind) else {
@@ -394,19 +453,7 @@ pub(crate) fn lines(kept: &[Kept], kind: SegmenterKind) -> String {
             continue;
         };
         let p = &step.p[..n];
-        let class = match &previous {
-            None => "-",
-            Some((prev_p, _)) => {
-                let crossed = (0..n)
-                    .filter(|&i| (p[i] >= 0.5) != (prev_p[i] >= 0.5))
-                    .count();
-                if crossed as f64 >= 0.001 * n as f64 {
-                    "moving"
-                } else {
-                    "still"
-                }
-            }
-        };
+        let class = class_of(p, previous.as_ref().map(|(prev_p, _)| *prev_p));
         text.push_str(&format!("s\t{}\t{}\t{class}", step.sequence, step.time_us));
         for (k, matte) in cands.mattes.iter().enumerate() {
             let plane = if k == 2 {
@@ -414,35 +461,19 @@ pub(crate) fn lines(kept: &[Kept], kind: SegmenterKind) -> String {
             } else {
                 edge::scaled(matte, size).unwrap_or_else(|| vec![0; WIDTH * HEIGHT])
             };
-            let mut widths = ramp_widths(&plane);
-            let (median, p90) = median_and_p90(&mut widths);
-            let bends: Vec<String> = [64u8, 128, 191]
-                .iter()
-                .map(|&t| bending(&plane, t).map_or("-".to_owned(), |b| format!("{b:.4}")))
-                .collect();
-            let (halo, ring, cut, hair) = frame_counts(&plane, p, size);
-            let g = gaps(p, matte, size);
-            let rest = previous.as_ref().map_or("-".to_owned(), |(prev_p, prev)| {
-                crossings_at_rest(p, prev_p, matte, &prev[k]).to_string()
-            });
-            text.push_str(&format!(
-                "\t{median:.3}\t{p90:.3}\t{}\t{}\t{}\t{}\t{halo}\t{ring}\t{cut}\t{hair:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{rest}",
-                widths.len(),
-                bends[0],
-                bends[1],
-                bends[2],
-                g[0][0],
-                g[0][1],
-                g[0][2],
-                g[1][0],
-                g[1][1],
-                g[1][2],
-            ));
+            let before = previous
+                .as_ref()
+                .map(|(prev_p, prev)| (*prev_p, prev[k].as_slice()));
+            let group = group_columns(&plane, matte, p, size, before);
+            if k == 1 {
+                c_groups.push((step.sequence, group.clone()));
+            }
+            text.push_str(&group);
         }
         text.push('\n');
         previous = Some((p, cands.mattes));
     }
-    text
+    (text, c_groups)
 }
 
 /// A frame of 1280x720 BGRA halved to 640x360 by 2x2 means.
@@ -775,7 +806,7 @@ mod tests {
                 p: edge_at(130),
             },
         ];
-        let text = lines(&kept, SegmenterKind::Landscape);
+        let text = s_lines(&kept, SegmenterKind::Landscape).0;
         let mut rows = text.lines();
         assert_eq!(rows.next(), Some(OLD_HEADER));
         for (row, sequence) in rows.zip(["1", "2"]) {
@@ -784,5 +815,34 @@ mod tests {
             assert_eq!(fields.len() - 1, 54, "{row}");
         }
         assert_eq!(text.lines().count(), 3);
+    }
+
+    /// C is the product's blur on a copy of raw p, then the product's
+    /// smoothstep at (0.10, 0.50), for both kinds, on a ramp with values the
+    /// blur cleans scattered over it: a change of C's bounds, or a C made
+    /// without the blur, differs here. The bounds are written out, not taken
+    /// from `C_BOUNDS`, so a changed constant fails too.
+    #[test]
+    fn c_is_the_products_blur_on_a_copy_then_its_smoothstep_at_ten_and_fifty() {
+        for kind in [SegmenterKind::Landscape, SegmenterKind::Multiclass] {
+            let (w, h) = (kind.width(), kind.height());
+            let p: Vec<f32> = (0..w * h)
+                .map(|i| match i % 101 {
+                    0 => f32::NAN,
+                    1 => f32::INFINITY,
+                    2 => f32::NEG_INFINITY,
+                    3 => 2.0,
+                    4 => -1.0,
+                    _ => (i % w) as f32 / w as f32,
+                })
+                .collect();
+            let cands = candidates(&p, kind).unwrap();
+            let mut blurred = p.clone();
+            blur_for_measure(&mut blurred, w, h);
+            let mut alpha = vec![0; w * h];
+            alpha_for_measure(&blurred, &mut alpha, (0.10, 0.50));
+            assert!(cands.mattes[1] == alpha, "{kind:?}");
+            assert!(cands.mattes[0] != alpha, "premise: the blur changes it");
+        }
     }
 }

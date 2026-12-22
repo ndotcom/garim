@@ -286,6 +286,8 @@
 //! lockstep run that stalled or lost a frame).
 
 mod args;
+// MEASURING BRANCH, never merged: the matte's smoothstep bounds.
+mod bounds;
 mod delay;
 mod edge;
 mod export;

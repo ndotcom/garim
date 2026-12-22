@@ -1092,9 +1092,11 @@ pub mod measure {
     /// The temporal rule (`GARIM_MEASURE_MATTE_TEMPORAL`).
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub enum Rule {
-        /// `ema:k`: `s = (1 - w) p + w s_prev`, `w = k^(dt / T)`; today's
-        /// is `ema:0.75`. Held as the exponent that turns today's
-        /// `0.75^(dt / T)` into `k^(dt / T)`.
+        /// `ema:k`: `s = (1 - w) p + w s_prev`, `w = k^(dt / T)`; the first
+        /// measurement's default is `ema:0.75`. Read and printed only: the
+        /// chain on this branch has no temporal rule and applies none.
+        /// Held as the exponent that turns `0.75^(dt / T)` into
+        /// `k^(dt / T)`.
         Ema { kept: f32, exponent: f32 },
         /// `none`: `s = p`.
         None,
@@ -1271,8 +1273,8 @@ pub mod measure {
         super::matte_alpha(p, alpha, (low, high));
     }
 
-    /// The product's `matte_alpha` with the product's bounds, for the
-    /// measuring branch's bench and harness.
+    /// The product's `matte_alpha` with the product's bounds, unblurred:
+    /// candidate A of the measuring harness.
     pub fn matte_alpha_of(probabilities: &[f32], alpha: &mut [u8], kind: SegmenterKind) {
         super::matte_alpha(probabilities, alpha, super::smoothstep_bounds(kind));
     }
@@ -3199,11 +3201,19 @@ mod tests {
     // nextest's process per test (the project's runner); under `cargo test`
     // in one process the second may see the first's hook.
 
-    /// What the step hook saw last: the probabilities and the alpha.
+    /// What the step hook saw last of the hook test's own step: the
+    /// probabilities and the alpha.
     static SEEN: std::sync::Mutex<Option<(Vec<f32>, Vec<u8>)>> = std::sync::Mutex::new(None);
 
+    /// The hook test's step: a sequence no other test of this module uses,
+    /// so a matte run of another test in the same process (under `cargo
+    /// test`) cannot overwrite what the hook test reads.
+    const HOOK_SEQUENCE: u64 = 4_242;
+
     fn record_step(step: &measure::Step<'_>) {
-        *SEEN.lock().unwrap() = Some((step.probabilities.to_vec(), step.alpha.to_vec()));
+        if step.stamp.sequence() == HOOK_SEQUENCE && step.kind == SegmenterKind::Landscape {
+            *SEEN.lock().unwrap() = Some((step.probabilities.to_vec(), step.alpha.to_vec()));
+        }
     }
 
     /// A landscape plane of raw probabilities: a vertical step edge with
@@ -3238,7 +3248,13 @@ mod tests {
         let store = MatteStore::new().unwrap();
         let mut buffers = MatteBuffers::new().unwrap();
         buffers.probabilities[..n].copy_from_slice(&raw);
-        matte_and_store(&mut buffers, &store, stamp(1, 1), kind, store.count());
+        matte_and_store(
+            &mut buffers,
+            &store,
+            stamp(1, HOOK_SEQUENCE),
+            kind,
+            store.count(),
+        );
         let (seen_p, seen_alpha) = SEEN.lock().unwrap().take().expect("the hook ran");
         assert_ne!(
             bits(&buffers.probabilities[..n]),

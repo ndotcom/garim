@@ -1,31 +1,34 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! MEASUREMENT ONLY (branch `measure/matte-temporal`, never merged): the
-//! matte's temporal step measured in process, with `--background`.
+//! MEASUREMENT ONLY (a measuring branch, never merged): the matte's
+//! temporal step measured in process, with `--background`.
 //!
 //! The product's matte thread hands each step's raw probabilities and alpha
 //! to [`on_step`] (`garim_app::pipeline::matte_measure`), which copies them
 //! into a buffer from a pool made before the run and sends it to a worker
 //! thread; the worker computes the measures against the previous step and a
-//! shadow of today's chain (`ema:0.75`, `smoothstep(0.10, 0.50)`) run on the
-//! same probabilities. Nothing is written to disk; numbers only are printed,
-//! after the report: one `m` line per step, one `a` line per composed frame,
-//! and `# temporal` summary lines.
+//! shadow: `smoothstep(0.10, 0.50)` of the same raw probabilities, unblurred
+//! (`Step::today` is always `None` on main's chain, so no temporal blend is
+//! applied to it). The shadow is NOT main's chain, which blurs first: it is
+//! step 1's candidate A. Nothing is written to disk; numbers only are
+//! printed, after the report: one `m` line per step, one `a` line per
+//! composed frame, and `# temporal` summary lines.
 //!
-//! Measures (alpha 0.5 is 128 of 255):
+//! Measures (alpha 0.5 is 128 of 255; "alpha" is `Step::alpha`, main's
+//! matte: the blur, then the smoothstep):
 //! - trail: alpha >= 0.5 where raw p < 0.10;
 //! - late: alpha < 0.5 where raw p > 0.90;
-//! - motion: pixels whose raw p crossed 0.5 since the previous step;
-//! - at rest: pixels whose raw p changed by less than 0.05: their count,
-//!   the sum of |alpha change| (in 0..1), and how many crossed alpha 0.5;
-//! - holes, as draft #728 counted them: inside today's chain's person
-//!   (its alpha >= 0.5) deeper than 15 px of 1280x720 (distance to the
-//!   nearest pixel outside it, `> 15`), where this run's alpha < 0.75
-//!   (`<= 191` of 255); counted at the matte's resolution and scaled by the
-//!   1280x720 pixels one matte pixel covers (#728 counted after the
-//!   upsampling: an approximation);
-//! - took: the product's smoothing and smoothstep, microseconds;
-//! - shadow: pixels where this run's alpha differs from today's chain's
-//!   (0 under `ema:0.75` with today's bounds: a check of the shadow).
+//! - motion, at rest (pixels whose raw p changed by less than 0.05: their
+//!   count, the sum of |alpha change| and how many crossed alpha 0.5): only
+//!   when `Step::today` is set, which main's chain never does: `-` and 0;
+//! - holes, as draft #728 counted them: inside the shadow's person (its
+//!   alpha >= 0.5) deeper than 15 px of 1280x720 (distance to the nearest
+//!   pixel outside it, `> 15`), where this run's alpha < 0.75 (`<= 191` of
+//!   255); counted at the matte's resolution and scaled by the 1280x720
+//!   pixels one matte pixel covers (#728 counted after the upsampling: an
+//!   approximation);
+//! - took: the product's blur and smoothstep, microseconds;
+//! - shadow: pixels where main's alpha differs from the shadow's: the blur's
+//!   doing, so not zero.
 
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -35,7 +38,7 @@ use garim_app::pipeline::matte_measure::{self, Step};
 use garim_core::FrameStamp;
 use garim_vision::{SEGMENT_MAX_LEN, SegmenterKind};
 
-use crate::{edge, step1};
+use crate::{bounds, edge, step1};
 
 /// Buffers in flight between the matte thread and the worker.
 const POOL: usize = 64;
@@ -82,9 +85,15 @@ type KeptStep = (u64, Vec<f32>, Vec<u8>);
 /// thread and measured after the run.
 static STEP1: Mutex<Vec<step1::Kept>> = Mutex::new(Vec::new());
 
-/// Step 1's lines, after [`finish`]: one `s` line per kept step, and the
-/// pair's and the gap stills' lines when their directories were given.
-/// Empty without the asking variable.
+/// Step 1's lines, after [`finish`]: one `s` line per kept step, then the
+/// bounds' lines (`bounds.rs`), and the pair's and the gap stills' lines
+/// when their directories were given. Empty without the asking variable.
+///
+/// # Panics
+///
+/// When the named pair (0.10, 0.50) differs from C on a step: the two are
+/// one candidate made by one function, so a difference means the tool is
+/// wrong and none of its numbers may be read; the message names the step.
 pub(crate) fn step1_lines(paths: &[String]) -> String {
     let Some(asked) = step1::asked() else {
         return String::new();
@@ -95,7 +104,20 @@ pub(crate) fn step1_lines(paths: &[String]) -> String {
         asked.kind,
         kept.len()
     );
-    text.push_str(&step1::lines(&kept, asked.kind));
+    let (s_text, c_groups) = step1::s_lines(&kept, asked.kind);
+    text.push_str(&s_text);
+    let frames = FRAMES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let index_of = |sequence: u64| frames.iter().rev().find(|f| f.0 == sequence).map(|f| f.1);
+    let bounds = bounds::bounds_lines(&kept, asked.kind, index_of);
+    text.push_str(&bounds.text);
+    if let Some(sequence) = bounds::first_mismatch(&c_groups, &bounds.today) {
+        panic!(
+            "step1 self-check: the named pair (0.10, 0.50) differs from C at sequence {sequence}"
+        );
+    }
     let wanted = asked.pair_dir.is_some() || asked.gaps_dir.is_some();
     let background = match (&asked.background, wanted) {
         (Some(path), true) => match edge::background(path) {
@@ -111,10 +133,6 @@ pub(crate) fn step1_lines(paths: &[String]) -> String {
         }
         _ => None,
     };
-    let frames = FRAMES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
     let frame_of = |sequence: u64| {
         let index = frames.iter().rev().find(|f| f.0 == sequence)?.1;
         edge::capture_frame(paths.get(index as usize)?).ok()
@@ -304,14 +322,19 @@ fn micros(stamp: FrameStamp) -> u64 {
     u64::try_from(since.as_micros()).unwrap_or(u64::MAX)
 }
 
-/// On `measure/matte-bounds` the hook's alpha is main's matte, made after
-/// the blur; on `measure/matte-temporal` it was unblurred. The step-1 `s`
-/// lines do not read it (A, C and J are recomputed from raw p), but the `m`
-/// lines' trail, late, at-rest, holes and shadow columns and the edge
-/// stills' "main" plane do, so their meaning changed with the branch.
+/// What the `m` lines and the edge stills mean on this branch, printed with
+/// them: the hook's alpha is main's matte, made after the blur (it was
+/// unblurred where the 12-18 tables were made); the step-1 `s` lines do not
+/// read it (A, C and J are recomputed from raw p). The hook's clock runs
+/// over the blur and the smoothstep. `Step::today` is never set, so the
+/// columns made only when it is carry nothing.
 const STEP_ALPHA_NOTE: &str = "# note: Step.alpha is main's alpha after the blur \
     (blur_probabilities, then smoothstep); on measure/matte-temporal it was unblurred: \
-    the m lines and the edge stills' main plane read it, the step1 s lines do not\n";
+    the m lines and the edge stills' main plane read it, the step1 s lines do not; \
+    the m lines' took_us includes the blur; Step.today is always None here, so the m \
+    lines' reset is always 1, motion is -, rest_n, rest_dalpha_sum and rest_cross are 0, \
+    and no o line is printed; the shadow is the unblurred smoothstep (0.10, 0.50), not \
+    main's chain, so shadow_diff is not 0\n";
 
 /// The lines measured so far, after the pipeline stopped: `m` lines, `a`
 /// lines and the summary. Empty when [`start`] was not called.
@@ -343,7 +366,8 @@ pub(crate) fn finish() -> String {
     let config = matte_measure::config();
     text.push_str(STEP_ALPHA_NOTE);
     text.push_str(&format!(
-        "# temporal ages: age0 {} age1 {} older {} none {}\n# temporal config: {:?} bounds {:?}\n\
+        "# temporal ages: age0 {} age1 {} older {} none {}\n# temporal config (read, not \
+         applied: main's chain has no temporal rule): {:?} bounds {:?}\n\
          # temporal dropped steps: {}\n",
         counts[0],
         counts[1],
@@ -431,7 +455,8 @@ fn measure_step(state: &mut State, c: &Copied) {
     let (width, height) = (c.kind.width(), c.kind.height());
     let n = width * height;
     let (p, alpha) = (&c.p[..n], &c.alpha[..n]);
-    // Today's chain on the same probabilities.
+    // The shadow on the same probabilities: with `today` never set on
+    // main's chain, the copy of raw p, then the smoothstep, no blur.
     let shadow = &mut state.shadow[..n];
     match c.today {
         Some(kept)
@@ -581,8 +606,8 @@ pub(crate) fn smoothstep_u8(state: &[f32], alpha: &mut [u8], (low, high): (f32, 
     }
 }
 
-/// #728's holes for `alpha` against today's chain's person (the shadow),
-/// scaled to 1280x720 pixels.
+/// #728's holes for `alpha` against the shadow's person (the unblurred
+/// smoothstep of raw p, not main's chain), scaled to 1280x720 pixels.
 fn holes(state: &mut State, (width, height): (usize, usize), alpha: &[u8]) -> f64 {
     let n = width * height;
     let reference = &state.shadow_alpha[..n];

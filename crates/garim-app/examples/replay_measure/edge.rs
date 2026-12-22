@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! MEASUREMENT ONLY (branch `measure/matte-temporal`, never merged): the
+//! MEASUREMENT ONLY (a measuring branch, never merged): the
 //! matte edge's step 0, seven stills of one step of one model
 //! (`matte-edge-measurement-plan.md`, drafts 2 to 5).
 //!
@@ -34,7 +34,10 @@ const JITSI_CAMERA_PX: usize = 32;
 
 /// The seven stills, in order: file number, name and what it is.
 pub(crate) const STILLS: [(&str, &str); 7] = [
-    ("main", "Step.alpha, the matte after today's temporal blend"),
+    (
+        "main",
+        "Step.alpha, main's matte: the 3x3 binomial blur of p, then smoothstep(0.10, 0.50)",
+    ),
     (
         "A",
         "smoothstep of raw p at matte size, scaled (#824's chain)",
@@ -55,7 +58,8 @@ pub(crate) const STILLS: [(&str, &str); 7] = [
 /// The step the stills are made of.
 pub(crate) struct Kept<'a> {
     pub(crate) probabilities: &'a [f32],
-    /// The product's matte of that step (after its temporal rule).
+    /// The product's matte of that step (main's chain: the blur, then the
+    /// smoothstep).
     pub(crate) alpha: &'a [u8],
 }
 
