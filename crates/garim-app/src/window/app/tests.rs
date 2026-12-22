@@ -1551,7 +1551,7 @@ fn a_close_of_a_minimised_window_in_an_unfocused_pass_keeps_the_question() {
         .run_logic(&input, |ctx| app.on_logic(ctx, rig_pass()));
     let question = run.app.quit_question.as_ref().expect("no question");
     assert_eq!(question.asked, QuitAsked::Close);
-    assert!(question.shown_at.is_none());
+    assert_eq!(question.arming, Arming::NotShown);
     assert!(!run.app.quitting);
 }
 
@@ -2533,14 +2533,15 @@ fn click_at(ctx: &egui::Context, app: &mut App, at: Instant, point: Pos2) -> Vec
     pass_focused_at(ctx, app, at, vec![primary(point, false)])
 }
 
-/// Presses the open quit question's "Quit anyway" once it is armed: two
-/// passes at `start` (egui measures the dialog, then shows it and the
-/// delay begins), one at `start` plus the delay, then a click there; the
-/// commands of the click's last pass.
+/// Presses the open quit question's "Quit anyway" once it is armed: three
+/// passes at `start` (egui measures the dialog, then draws it, and the
+/// delay begins with the next frame), one at `start` plus the delay, then
+/// a click there; the commands of the click's last pass.
 fn quit_anyway(ctx: &egui::Context, app: &mut App, start: Instant) -> Vec<ViewportCommand> {
     assert!(app.quit_question.is_some(), "no question");
-    pass_focused_at(ctx, app, start, Vec::new());
-    pass_focused_at(ctx, app, start, Vec::new());
+    for _ in 0..3 {
+        pass_focused_at(ctx, app, start, Vec::new());
+    }
     let armed = start + CONFIRM_ARMS_AFTER;
     let (disabled, point) = quit_anyway_at(ctx, app, armed);
     assert!(!disabled, "not armed");
@@ -2559,7 +2560,7 @@ fn question(text: String, focus_pending: bool) -> QuitQuestion {
         text,
         asked: QuitAsked::Tray,
         focus_pending,
-        shown_at: None,
+        arming: Arming::NotShown,
     }
 }
 
@@ -2715,7 +2716,7 @@ fn the_confirmation_dialog_is_named_by_its_title_and_described_by_its_sentence()
     let (ctx, mut app, _) = on_settings(UserSettings::default());
     app.confirm = Some(Confirm {
         focus_pending: true,
-        shown_at: None,
+        arming: Arming::NotShown,
     });
     let tree = shown_twice(&ctx, |ui| app.both(ui));
     let dialog = tree.of_role(Role::Dialog).expect("no dialog node");
@@ -2749,7 +2750,7 @@ fn the_confirmations_keep_button_is_painted_legibly_in_both_themes() {
         ctx.set_theme(theme);
         app.confirm = Some(Confirm {
             focus_pending: true,
-            shown_at: None,
+            arming: Arming::NotShown,
         });
         let tree = shown_twice(&ctx, |ui| app.both(ui));
         let keep = app.strings.label("confirm-as-is-keep");
@@ -2991,7 +2992,7 @@ fn quit_anyway_is_not_armed_on_an_unfocused_window() {
 }
 
 #[test]
-fn quit_anyway_arms_500_ms_after_the_focus() {
+fn quit_anyway_arms_500_ms_after_the_frame_after_its_first_focused_frame() {
     let mut run = reading();
     run.quit(Some(true));
     let start = rig_now();
@@ -3001,10 +3002,12 @@ fn quit_anyway_arms_500_ms_after_the_focus() {
         let at = start + Duration::from_millis(ms);
         quit_anyway_disabled(&run.ctx, &mut run.app, at, true)
     };
-    // The first shown pass: the delay begins.
+    // The first drawn frame; the delay begins with the next, 100 ms later,
+    // so a count from the first drawn frame would arm at 500 ms.
     assert!(disabled(0));
-    assert!(disabled(499), "armed before 500 ms");
-    assert!(!disabled(500), "not armed at 500 ms");
+    assert!(disabled(100));
+    assert!(disabled(599), "armed before 500 ms after the second frame");
+    assert!(!disabled(600), "not armed 500 ms after the second frame");
 }
 
 /// A second click of a double click is refused: the first lands on the
@@ -3015,8 +3018,9 @@ fn a_double_click_on_quit_anyway_is_refused() {
     let mut run = reading();
     run.quit(Some(true));
     let start = rig_now();
-    pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
-    pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
+    for _ in 0..3 {
+        pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
+    }
     let before = start + Duration::from_millis(499);
     let (disabled, point) = quit_anyway_at(&run.ctx, &mut run.app, before);
     assert!(disabled, "the premise: armed early");
@@ -3045,6 +3049,8 @@ fn quit_anyway_takes_no_focus_until_armed() {
     };
     pass(0, Vec::new());
     assert_eq!(focused_name(&pass(0, Vec::new())), Some(keep.clone()));
+    // The frame from which the delay counts.
+    pass(0, Vec::new());
     pass(100, key(Key::Tab));
     assert_eq!(focused_name(&pass(100, Vec::new())), Some(keep));
     pass(500, Vec::new());
@@ -3055,14 +3061,16 @@ fn quit_anyway_takes_no_focus_until_armed() {
 /// The window losing focus disarms the question and leaves it open: a
 /// logic pass that reports the focus lost, then a click on "Quit anyway"
 /// in the pass that brings the window back, quits nothing, and the button
-/// arms again only 500 ms after the focus came back.
+/// arms again only 500 ms after the frame that follows the one in which
+/// the focus came back.
 #[test]
 fn focus_loss_disarms_the_question_without_closing_it() {
     let mut run = reading();
     run.quit(Some(true));
     let start = rig_now();
-    pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
-    pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
+    for _ in 0..3 {
+        pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
+    }
     let armed = start + CONFIRM_ARMS_AFTER;
     let (disabled, point) = quit_anyway_at(&run.ctx, &mut run.app, armed);
     assert!(!disabled, "the premise: armed");
@@ -3083,6 +3091,9 @@ fn focus_loss_disarms_the_question_without_closing_it() {
     assert!(!run.app.quitting, "the click that brought it back quit");
     assert!(run.app.quit_question.is_some());
     let at = |ms| start + Duration::from_millis(ms);
+    // The pass that brought the window back drew the question; the delay
+    // counts from the next frame.
+    assert!(quit_anyway_disabled(&run.ctx, &mut run.app, at(600), true));
     assert!(quit_anyway_disabled(&run.ctx, &mut run.app, at(1099), true));
     assert!(!quit_anyway_disabled(
         &run.ctx,
@@ -3099,8 +3110,9 @@ fn a_click_inside_the_unfocused_question_answers_nothing() {
     let mut run = reading();
     run.quit(Some(true));
     let start = rig_now();
-    pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
-    pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
+    for _ in 0..3 {
+        pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
+    }
     let armed = start + CONFIRM_ARMS_AFTER;
     let (disabled, point) = quit_anyway_at(&run.ctx, &mut run.app, armed);
     assert!(!disabled, "the premise: armed");
@@ -3117,14 +3129,17 @@ fn a_click_inside_the_unfocused_question_answers_nothing() {
 }
 
 /// The tray's Quit again while the question stands asks again, and the
-/// delay starts again from the new question's first shown pass.
+/// delay starts again from the frame after the new question's first drawn
+/// one. The new question keeps the dialog's id, so egui does not measure
+/// it again: its first frame is drawn.
 #[test]
 fn a_second_ask_starts_the_arming_again() {
     let mut run = reading();
     run.quit(Some(true));
     let start = rig_now();
-    pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
-    pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
+    for _ in 0..3 {
+        pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
+    }
     let at = |ms| start + Duration::from_millis(ms);
     assert!(!quit_anyway_disabled(&run.ctx, &mut run.app, at(500), true));
     let app = &mut run.app;
@@ -3133,6 +3148,7 @@ fn a_second_ask_starts_the_arming_again() {
     let _ = run.ctx.run_logic(&given, |ctx| app.on_logic(ctx, at(600)));
     assert!(run.app.quit_question.is_some());
     assert!(quit_anyway_disabled(&run.ctx, &mut run.app, at(600), true));
+    assert!(quit_anyway_disabled(&run.ctx, &mut run.app, at(600), true));
     assert!(quit_anyway_disabled(&run.ctx, &mut run.app, at(1099), true));
     assert!(!quit_anyway_disabled(
         &run.ctx,
@@ -3140,6 +3156,247 @@ fn a_second_ask_starts_the_arming_again() {
         at(1100),
         true
     ));
+}
+
+// The risky button of either dialog arms half a second after the dialog
+// was first painted: the count begins at the first frame after the one
+// that first drew it.
+
+/// The message ids of the two dialogs' risky buttons: the quit question's
+/// "Quit anyway" and the confirmation's 그대로 보여주기.
+const RISKY_BUTTONS: [&str; 2] = ["tray-quit-ask-quit", "confirm-as-is-show"];
+
+/// An app on Settings with the dialog whose risky button is `risky` open
+/// and not yet drawn: the next frame is egui's measuring pass of it.
+fn with_dialog(risky: &str) -> (egui::Context, App) {
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    if risky == "tray-quit-ask-quit" {
+        let text = app.strings.label("tray-quit-ask-title");
+        app.quit_question = Some(question(text, true));
+    } else {
+        choose_item(&ctx, &mut app, AS_IS_ID);
+        assert!(app.confirm.is_some(), "no confirmation");
+    }
+    (ctx, app)
+}
+
+/// One focused frame of `app` at `at`: whether the risky button named by
+/// the message `risky` is disabled in it.
+fn risky_disabled(ctx: &egui::Context, app: &mut App, risky: &str, at: Instant) -> bool {
+    let name = app.strings.label(risky);
+    let tree = frame(ctx, Vec::new(), |ui| app.both_at(ui, at));
+    let (_, node) = node_of(&tree, Role::Button, &name).unwrap_or_else(|| panic!("no {risky}"));
+    node.is_disabled()
+}
+
+/// One focused frame of `ui`, its first pass asking egui to discard it
+/// when `discard` (as egui's own widgets do in a sizing pass): then egui
+/// runs a second pass of the same frame. How many passes ran.
+fn frame_of_passes(ctx: &egui::Context, discard: bool, mut ui: impl FnMut(&mut Ui)) -> usize {
+    let input = RawInput {
+        screen_rect: Some(screen()),
+        focused: true,
+        ..RawInput::default()
+    };
+    let mut first = discard;
+    let mut output = ctx.run_ui(input, |each| {
+        if std::mem::take(&mut first) {
+            each.ctx()
+                .request_discard("a second pass of the same frame");
+        }
+        ui(each);
+    });
+    output.textures_delta.clear();
+    output.platform_output.num_completed_passes
+}
+
+#[test]
+fn the_risky_button_is_dead_in_the_frame_that_first_draws_it_and_the_next_whatever_the_clock() {
+    for risky in RISKY_BUTTONS {
+        let (ctx, mut app) = with_dialog(risky);
+        let start = rig_now();
+        frame(&ctx, Vec::new(), |ui| app.both_at(ui, start));
+        assert!(
+            risky_disabled(&ctx, &mut app, risky, start),
+            "{risky}: armed in the frame that first drew it"
+        );
+        let later = start + Duration::from_secs(10);
+        assert!(
+            risky_disabled(&ctx, &mut app, risky, later),
+            "{risky}: armed in the next frame"
+        );
+    }
+}
+
+#[test]
+fn the_half_second_runs_from_the_second_drawn_frame() {
+    for risky in RISKY_BUTTONS {
+        let (ctx, mut app) = with_dialog(risky);
+        let start = rig_now();
+        frame(&ctx, Vec::new(), |ui| app.both_at(ui, start));
+        let at = |ms| start + Duration::from_millis(ms);
+        for (ms, disabled) in [
+            (0, true),
+            (400, true),
+            (500, true),
+            (899, true),
+            (900, false),
+        ] {
+            let seen = risky_disabled(&ctx, &mut app, risky, at(ms));
+            assert_eq!(seen, disabled, "{risky} at {ms} ms");
+        }
+    }
+}
+
+/// The frame that first draws the dialog may still be painting when the
+/// next one begins only if the next one comes at once: it asks for it with
+/// no delay and without discarding itself; the next asks for the frame in
+/// which the button arms. The dialog is drawn alone, as the rest of the
+/// window asks for frames of its own.
+#[test]
+fn the_first_drawn_frame_asks_for_the_next_frame_at_once() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let start = rig_now();
+    let seen = repaints(&ctx);
+    let clear = |seen: &Mutex<Vec<Duration>>| seen.lock().expect("the list").clear();
+    let list = |seen: &Mutex<Vec<Duration>>| seen.lock().expect("the list").clone();
+    let dialog = |app: &mut App, discard| {
+        frame_of_passes(&ctx, discard, |ui| {
+            app.quit_question_dialog(ui.ctx(), start)
+        })
+    };
+    // A new context's first frame asks for another of its own.
+    dialog(&mut app, false);
+    clear(&seen);
+    assert_eq!(dialog(&mut app, false), 1);
+    assert!(
+        !asked(&seen, Duration::ZERO),
+        "the premise: a frame with no dialog asks for none at once: {:?}",
+        list(&seen)
+    );
+    let text = app.strings.label("tray-quit-ask-title");
+    app.quit_question = Some(question(text, true));
+    dialog(&mut app, false);
+    clear(&seen);
+    let passes = dialog(&mut app, false);
+    assert_eq!(passes, 1, "the first drawn frame discarded itself");
+    assert!(asked(&seen, Duration::ZERO), "{:?}", list(&seen));
+    clear(&seen);
+    assert_eq!(dialog(&mut app, false), 1);
+    assert!(asked(&seen, CONFIRM_ARMS_AFTER), "{:?}", list(&seen));
+    assert!(!asked(&seen, Duration::ZERO), "{:?}", list(&seen));
+}
+
+/// The same for the show-as-is confirmation, drawn alone for the same
+/// reason as the quit question above.
+#[test]
+fn the_confirmations_first_drawn_frame_asks_for_the_next_frame_at_once() {
+    let (ctx, mut app) = with_dialog("confirm-as-is-show");
+    let start = rig_now();
+    let seen = repaints(&ctx);
+    let clear = |seen: &Mutex<Vec<Duration>>| seen.lock().expect("the list").clear();
+    let list = |seen: &Mutex<Vec<Duration>>| seen.lock().expect("the list").clone();
+    let dialog =
+        |app: &mut App| frame_of_passes(&ctx, false, |ui| app.confirm_dialog(ui.ctx(), start));
+    let confirm = app.confirm.take();
+    dialog(&mut app);
+    clear(&seen);
+    assert_eq!(dialog(&mut app), 1);
+    assert!(
+        !asked(&seen, Duration::ZERO),
+        "the premise: a frame with no dialog asks for none at once: {:?}",
+        list(&seen)
+    );
+    app.confirm = confirm;
+    // egui's measuring pass of the new dialog.
+    dialog(&mut app);
+    clear(&seen);
+    let passes = dialog(&mut app);
+    assert_eq!(passes, 1, "the first drawn frame discarded itself");
+    assert!(asked(&seen, Duration::ZERO), "{:?}", list(&seen));
+    clear(&seen);
+    assert_eq!(dialog(&mut app), 1);
+    assert!(asked(&seen, CONFIRM_ARMS_AFTER), "{:?}", list(&seen));
+    assert!(!asked(&seen, Duration::ZERO), "{:?}", list(&seen));
+}
+
+/// egui may run a frame twice (a pass it discards, then one it paints):
+/// the second pass of the frame that first drew the dialog is not a later
+/// frame, and the half second starts only at the next frame.
+#[test]
+fn a_second_pass_of_the_same_frame_starts_nothing() {
+    let risky = "confirm-as-is-show";
+    let (ctx, mut app) = with_dialog(risky);
+    let start = rig_now();
+    frame(&ctx, Vec::new(), |ui| app.both_at(ui, start));
+    let passes = frame_of_passes(&ctx, true, |ui| app.both_at(ui, start));
+    assert_eq!(passes, 2, "the premise: two passes in one frame");
+    let at = |ms| start + Duration::from_millis(ms);
+    assert!(
+        risky_disabled(&ctx, &mut app, risky, at(600)),
+        "the count began in the frame's second pass"
+    );
+    assert!(risky_disabled(&ctx, &mut app, risky, at(1099)));
+    assert!(!risky_disabled(&ctx, &mut app, risky, at(1100)));
+}
+
+/// An accessibility client's Click is judged in the pass it arrives in: in
+/// the pass before the button arms it does nothing, in the pass in which
+/// it arms it confirms.
+#[test]
+fn an_accessibility_click_counts_only_from_the_pass_that_arms() {
+    let risky = "confirm-as-is-show";
+    let (ctx, mut app) = with_dialog(risky);
+    let name = app.strings.label(risky);
+    let start = rig_now();
+    frame(&ctx, Vec::new(), |ui| app.both_at(ui, start));
+    let tree = frame(&ctx, Vec::new(), |ui| app.both_at(ui, start));
+    let (target, _) = node_of(&tree, Role::Button, &name).expect("no button");
+    let click = || {
+        vec![Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: target,
+                data: None,
+            },
+        )]
+    };
+    let at = |ms| start + Duration::from_millis(ms);
+    frame(&ctx, Vec::new(), |ui| app.both_at(ui, at(10)));
+    frame(&ctx, click(), |ui| app.both_at(ui, at(509)));
+    assert!(app.confirm.is_some(), "a Click before the button armed");
+    assert_eq!(app.saved.user, UserSettings::default());
+    frame(&ctx, click(), |ui| app.both_at(ui, at(510)));
+    assert!(app.confirm.is_none(), "a Click in the pass that arms");
+    assert_eq!(app.saved.user, face_lost(FaceLost::AsIs));
+}
+
+/// The first frame in which the dialog is seen shows it whole: its scrim
+/// at the modal's full backdrop colour (egui's `Modal`: black at alpha
+/// 100) and, after it, the dialog's own fill at full alpha, not part way
+/// through a fade.
+#[test]
+fn the_dialogs_first_visible_frame_is_whole() {
+    let scrim = Color32::from_black_alpha(100);
+    for risky in RISKY_BUTTONS {
+        let (ctx, mut app) = with_dialog(risky);
+        let fill = ctx.style_of(egui::Theme::Light).visuals.window_fill();
+        let start = rig_now();
+        frame(&ctx, Vec::new(), |ui| app.both_at(ui, start));
+        let tree = frame(&ctx, Vec::new(), |ui| app.both_at(ui, start));
+        let mut fills = Vec::new();
+        each_shape(&tree, &mut |shape| {
+            if let egui::Shape::Rect(rect) = shape {
+                fills.push(rect.fill);
+            }
+        });
+        let at = fills.iter().position(|each| *each == scrim);
+        let at = at.unwrap_or_else(|| panic!("{risky}: no scrim at full alpha: {fills:?}"));
+        let after = fills.get(at + 1..).unwrap_or_default();
+        assert!(after.contains(&fill), "{risky}: {fill:?} not in {after:?}");
+    }
 }
 
 #[test]
@@ -6205,7 +6462,7 @@ fn nothing_opens_or_is_chosen_in_the_language_select_under_a_dialog() {
     assert!(language_open(&ctx), "the list did not open");
     app.confirm = Some(Confirm {
         focus_pending: true,
-        shown_at: None,
+        arming: Arming::NotShown,
     });
     shown_twice(&ctx, |ui| app.both(ui));
     assert!(!language_open(&ctx), "open under the confirmation");
@@ -6979,13 +7236,14 @@ fn click_high(ctx: &egui::Context, app: &mut App, height: f32, time: Instant, at
 
 /// An app on Settings at window `height` whose confirmation was opened by
 /// a click on the 그대로 보여주기 row at `at`, all at app time `start`,
-/// and shown once after its measuring pass; the button's centre, and what
-/// the source remembers.
+/// and drawn twice after its measuring pass, so that its button's delay
+/// runs from `start`; the button's centre, and what the source remembers.
 fn confirmation_at(height: f32, start: Instant, at: Pos2) -> (egui::Context, App, Starts, Pos2) {
     let (ctx, mut app, seen) = on_settings(UserSettings::default());
     pass_high(&ctx, &mut app, height, start, Vec::new());
     click_high(&ctx, &mut app, height, start, at);
     assert!(app.confirm.is_some(), "the row did not ask");
+    pass_high(&ctx, &mut app, height, start, Vec::new());
     pass_high(&ctx, &mut app, height, start, Vec::new());
     let tree = pass_high(&ctx, &mut app, height, start, Vec::new());
     let show = app.strings.label("confirm-as-is-show");
@@ -7208,7 +7466,9 @@ fn a_click_that_refocuses_the_window_does_not_confirm() {
     assert!(!late.stored(), "the activating click stored");
     assert!(late.app.confirm.is_some(), "the dialog closed");
     assert_eq!(next_start(&late.app, &late.seen), settings());
-    // 500 ms after the window came back, a click stores.
+    // That pass drew the button again; the delay counts from the next
+    // frame, and 500 ms after it a click stores.
+    late.pass(2200, Vec::new());
     late.wait(2220, 2700);
     late.pass(2700, vec![Event::PointerMoved(at)]);
     late.pass(2700, vec![primary(at, true)]);
@@ -7230,6 +7490,9 @@ fn losing_focus_disables_the_button_and_it_arms_again_after_the_delay() {
     assert!(late.disabled(&tree), "enabled in a window without focus");
     let tree = late.pass(1200, Vec::new());
     assert!(late.disabled(&tree), "enabled at once on refocus");
+    // The frame from which the delay counts.
+    let tree = late.pass(1200, Vec::new());
+    assert!(late.disabled(&tree), "enabled in the next frame");
     let seen = repaints(&late.ctx);
     let tree = late.pass(1500, Vec::new());
     assert!(late.disabled(&tree));
@@ -9875,6 +10138,8 @@ fn the_creators_first_step_marks_the_window_opened() {
 /// `run`'s text, without comments and whitespace: the creator marks the
 /// window opened before anything else it does, so an error from any later
 /// step reports an opened window, and the error mapping reads the flag.
+/// It also clears winit's undecorated-shadow flag right after the theme,
+/// before any step that can fail.
 #[test]
 fn run_marks_the_window_opened_first_and_reports_the_flag() {
     let compact: String = include_str!("../app.rs")
@@ -9889,6 +10154,10 @@ fn run_marks_the_window_opened_first_and_reports_the_flag() {
     let run = &compact[start..end];
     assert!(
         run.contains("Box::new(move|cc|{mark_opened(seen);install_theme("),
+        "run is: {run}"
+    );
+    assert!(
+        run.contains("install_theme(&cc.egui_ctx,&parts);platform::clear_undecorated_shadow(cc);"),
         "run is: {run}"
     );
     assert!(run.contains("opened:opened.get()"), "run is: {run}");
@@ -10748,7 +11017,7 @@ fn a_camera_picked_under_either_dialog_is_not_applied() {
     let confirm = |app: &mut App| {
         app.confirm = Some(Confirm {
             focus_pending: false,
-            shown_at: None,
+            arming: Arming::NotShown,
         });
     };
     let dialogs: [fn(&mut App); 2] = [asked, confirm];
@@ -10989,7 +11258,7 @@ fn a_camera_picked_under_the_confirm_dialog_is_not_applied() {
     click_as_a_dialog_opens(&ctx, &mut app, at, |app| {
         app.confirm = Some(Confirm {
             focus_pending: false,
-            shown_at: None,
+            arming: Arming::NotShown,
         });
     });
     assert_eq!(app.saved.camera, CameraChoice::Automatic);
@@ -33811,7 +34080,7 @@ fn a_dialog_open_during_the_notice_ends_it() {
         } else {
             rig.app.confirm = Some(Confirm {
                 focus_pending: true,
-                shown_at: None,
+                arming: Arming::NotShown,
             });
         }
         rig.drawn(base, 600);

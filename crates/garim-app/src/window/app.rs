@@ -948,6 +948,9 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             // this is the first moment the window is known to be open.
             mark_opened(seen);
             install_theme(&cc.egui_ctx, &parts);
+            // Among the creator's first steps, before any that can fail (see
+            // the function for why the flag must go).
+            platform::clear_undecorated_shadow(cc);
             let timing = Timing {
                 stall_bound: platform::stall_bound(platform::SYSTEM),
                 reader_gone_after: platform::reader_gone_after(platform::SYSTEM),
@@ -1435,10 +1438,9 @@ struct QuitQuestion {
     /// once, so an Enter pressed by habit keeps Garim running, and the
     /// user may then Tab away.
     focus_pending: bool,
-    /// The first pass that showed the question in a focused window,
-    /// cleared when the window loses focus: "Quit anyway" is enabled from
-    /// [`CONFIRM_ARMS_AFTER`] later ([`armed`]).
-    shown_at: Option<Instant>,
+    /// How far "Quit anyway" is from being enabled ([`armed`]), set back
+    /// when the window loses focus.
+    arming: Arming,
 }
 
 /// The question asked before 그대로 보여주기 is stored, while it is open.
@@ -1448,11 +1450,23 @@ struct Confirm {
     /// an Enter pressed by habit keeps the cover, and the user may then Tab
     /// away.
     focus_pending: bool,
-    /// The time of the first pass in which the dialog was shown in a
-    /// focused window (not of the one that asked, nor of its measuring
-    /// pass), cleared by a pass without focus: 그대로 보여주기 is enabled
-    /// from [`CONFIRM_ARMS_AFTER`] later.
-    shown_at: Option<Instant>,
+    /// How far 그대로 보여주기 is from being enabled ([`armed`]), set back
+    /// by a pass without focus.
+    arming: Arming,
+}
+
+/// How far a dialog's risky button is from being enabled ([`armed`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Arming {
+    /// Not yet drawn in a focused window (not counting egui's measuring
+    /// pass), or the window lost focus since.
+    NotShown,
+    /// First drawn in a focused window in frame `frame` (egui's frame
+    /// number); that frame's paint may still be to come.
+    Drawn { frame: u64 },
+    /// A later frame began at this instant, so the first one has been
+    /// painted: the button is enabled [`CONFIRM_ARMS_AFTER`] after it.
+    Since(Instant),
 }
 
 /// What the window shows under its top bar.
@@ -3758,7 +3772,7 @@ impl App {
             self.confirm = None;
             self.refocus_face_lost = false;
             if let Some(question) = self.quit_question.as_mut() {
-                question.shown_at = None;
+                question.arming = Arming::NotShown;
             }
         }
         self.drain_tray(ctx, now);
@@ -5237,7 +5251,7 @@ impl App {
         if list.ask_as_is {
             self.confirm = Some(Confirm {
                 focus_pending: true,
-                shown_at: None,
+                arming: Arming::NotShown,
             });
             ctx.request_repaint();
         }
@@ -5527,7 +5541,7 @@ impl App {
             text: self.strings.quit_ask(app),
             asked,
             focus_pending: true,
-            shown_at: None,
+            arming: Arming::NotShown,
         });
     }
 
@@ -5634,8 +5648,10 @@ impl App {
     /// confirmation's body ([`confirm_body`]): its title, its sentence,
     /// "Keep using Garim", which takes keyboard focus once when the dialog
     /// appears, and "Quit anyway", disabled until [`CONFIRM_ARMS_AFTER`]
-    /// after the question was first shown in a focused window, as the
-    /// confirmation holds its risky button. "Keep using Garim", Escape and
+    /// after the question was first painted in a focused window
+    /// ([`armed`]), as the confirmation holds its risky button. It appears
+    /// whole, without egui's fade, so that the frame from which the delay
+    /// counts shows all of it. "Keep using Garim", Escape and
     /// a click on the backdrop (`ModalResponse::should_close`) close it and
     /// change nothing else; "Quit anyway" quits ([`App::quit_anyway`]). It
     /// stays when the reader leaves: the user answers it. The state strip
@@ -5655,9 +5671,11 @@ impl App {
             keep: strings.label("tray-quit-ask-keep"),
             risky: strings.label("tray-quit-ask-quit"),
         };
-        let area = Modal::default_area(id).accessible_name(texts.title.as_str());
+        let area = Modal::default_area(id)
+            .fade_in(false)
+            .accessible_name(texts.title.as_str());
         let response = Modal::new(id).area(area).show(ctx, |ui| {
-            let state = (&mut question.focus_pending, &mut question.shown_at);
+            let state = (&mut question.focus_pending, &mut question.arming);
             confirm_body(ui, id, &texts, state, now)
         });
         cancel_arrow_focus(ctx);
@@ -5673,8 +5691,11 @@ impl App {
     /// the quit question: its title, its sentence, 가린 채로 두기 and
     /// 그대로 보여주기. Only the second button stores it (at `now`, as any
     /// choice); the first, Escape and a click on the backdrop keep the cover.
+    /// The dialog appears whole, without egui's fade, as Chromium's autofill
+    /// popup appears with no animation (`popup_base_view.cc`) before its own
+    /// delay runs: the frame from which the delay counts shows all of it.
     /// 그대로 보여주기 is disabled for [`CONFIRM_ARMS_AFTER`] after the dialog
-    /// is first shown in a focused window, as Firefox holds the accept
+    /// is first painted in a focused window ([`armed`]), as Firefox holds the accept
     /// button of its security-sensitive prompts for a delay, while Cancel
     /// stays enabled: egui attributes a press from the previous pass's
     /// widgets, so a click can only come from a press made after the
@@ -5725,9 +5746,11 @@ impl App {
             keep: strings.label(settings_view::CONFIRM_KEEP_ID),
             risky: strings.label(settings_view::CONFIRM_SHOW_ID),
         };
-        let area = Modal::default_area(id).accessible_name(texts.title.as_str());
+        let area = Modal::default_area(id)
+            .fade_in(false)
+            .accessible_name(texts.title.as_str());
         let response = Modal::new(id).area(area).show(ctx, |ui| {
-            let state = (&mut confirm.focus_pending, &mut confirm.shown_at);
+            let state = (&mut confirm.focus_pending, &mut confirm.arming);
             confirm_body(ui, id, &texts, state, now)
         });
         cancel_arrow_focus(ctx);
@@ -5768,28 +5791,59 @@ struct DialogTexts {
 }
 
 /// Whether a dialog's risky button is enabled in this pass at `now`: once
-/// [`CONFIRM_ARMS_AFTER`] has passed since the first pass that showed the
-/// dialog in a focused window (`shown_at`). This is the second line, for a
-/// system that does not report focus in the viewport's information (where
-/// it does, [`App::on_logic`] closes or disarms the dialog first): a drawn
-/// pass without focus starts the wait again, so the click that brings the
-/// window back to the front (which macOS and Windows deliver to the
-/// window) is judged against a pass that drew the button disabled. While
-/// it waits, a pass is asked for at the moment it arms; without focus none
-/// is needed, as regaining it brings a pass.
-fn armed(shown_at: &mut Option<Instant>, ui: &Ui, now: Instant) -> bool {
+/// [`CONFIRM_ARMS_AFTER`] has passed since the start of the first frame
+/// after the one that first drew the dialog in a focused window. A pass's
+/// time is read before its frame is painted, so the frame that first draws
+/// the dialog only records its number (`arming`) and asks for the next
+/// frame at once; eframe hands a frame to the system to present before it
+/// runs the next, so the delay starts once the frame that drew the dialog
+/// has been handed over (the compositor may show it a refresh or more
+/// later). A focused window that is fully covered runs no frame, so the
+/// count can start with the first frame after it is uncovered. On macOS the
+/// system's appearing animation of a re-shown window falls inside the
+/// delay. A second pass of the same
+/// frame (one egui discards) starts nothing. Chromium's input protector
+/// for dialogs likewise starts its delay when the dialog becomes visible
+/// (`widget_stationarity_monitor.cc`), not when it is asked for.
+///
+/// This is also the second line, for a system that does not report focus
+/// in the viewport's information (where it does, [`App::on_logic`] closes
+/// or disarms the dialog first): a drawn pass without focus starts the
+/// wait again, so the click that brings the window back to the front
+/// (which macOS and Windows deliver to the window) is judged against a pass
+/// that drew the button disabled. While it waits, a frame is asked for at
+/// the moment it arms; without focus none is needed, as regaining it brings
+/// a pass.
+fn armed(arming: &mut Arming, ui: &Ui, now: Instant) -> bool {
     if !ui.input(|input| input.focused) {
-        *shown_at = None;
+        *arming = Arming::NotShown;
         return false;
     }
     // Not from egui's invisible measuring pass of a newly shown area.
     if ui.is_sizing_pass() {
         return false;
     }
-    let shown = *shown_at.get_or_insert(now);
-    let since = now.saturating_duration_since(shown);
+    let ctx = ui.ctx();
+    let frame = ctx.cumulative_frame_nr();
+    let start = match *arming {
+        Arming::NotShown => {
+            *arming = Arming::Drawn { frame };
+            ctx.request_repaint();
+            return false;
+        }
+        Arming::Drawn { frame: drawn } if frame > drawn => {
+            *arming = Arming::Since(now);
+            now
+        }
+        Arming::Drawn { .. } => {
+            ctx.request_repaint();
+            return false;
+        }
+        Arming::Since(start) => start,
+    };
+    let since = now.saturating_duration_since(start);
     if since < CONFIRM_ARMS_AFTER {
-        ui.ctx().request_repaint_after(CONFIRM_ARMS_AFTER - since);
+        ctx.request_repaint_after(CONFIRM_ARMS_AFTER - since);
         return false;
     }
     true
@@ -5799,8 +5853,8 @@ fn armed(shown_at: &mut Option<Instant>, ui: &Ui, now: Instant) -> bool {
 /// and the quit question's): the title (`t5-bold`), the sentence, then the
 /// safe button and the risky one, the first taking the focus once while
 /// `focus_pending`, the second disabled until [`CONFIRM_ARMS_AFTER`] after
-/// the dialog was first shown in a focused window (`shown_at`), with a
-/// pass asked for at the moment it arms. Whether each button was
+/// the dialog was first painted in a focused window (`arming`, [`armed`]),
+/// with a frame asked for at the moment it arms. Whether each button was
 /// activated; the second not on the second or third click of a
 /// multi-click. The sentence also describes the dialog's node `id` for a
 /// screen reader.
@@ -5808,7 +5862,7 @@ fn confirm_body(
     ui: &mut Ui,
     id: Id,
     texts: &DialogTexts,
-    (focus_pending, shown_at): (&mut bool, &mut Option<Instant>),
+    (focus_pending, arming): (&mut bool, &mut Arming),
     now: Instant,
 ) -> (bool, bool) {
     ui.set_max_width(DIALOG_WIDTH);
@@ -5829,7 +5883,7 @@ fn confirm_body(
             *focus_pending = false;
         }
         let risky = egui::Button::new(texts.risky.as_str());
-        let show = ui.add_enabled(armed(shown_at, ui, now), risky);
+        let show = ui.add_enabled(armed(arming, ui, now), risky);
         // egui counts clicks for the whole input by time and place, not by
         // widget (`InputState::click_count`): a button that appeared under
         // a pointer still clicking the row that asked sees that click as
