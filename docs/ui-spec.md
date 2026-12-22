@@ -101,8 +101,8 @@ behaviour are in section 10 and need ADRs.
    closed.").
 
 There is no wizard, no popover, no separate dialog window, no apps list
-and no status dashboard. The one dialog there is, for a refused Quit
-(section 5), is drawn inside the main window.
+and no status dashboard. The one dialog there is, for a quit that would
+cut an application's video (section 5), is drawn inside the main window.
 
 ## 3. States
 
@@ -965,7 +965,7 @@ and dragging it moves the window. The window has the same rounded corners
 | Platform | Top bar, left to right | Closing the window |
 | --- | --- | --- |
 | macOS | the three system window buttons, app name, Settings, Help | Hides the window; Garim stays in the menu bar |
-| Windows, Linux | app name, Settings, Help, Close (×) | Hides the window to the tray (Windows: not built; closing quits Garim today). On Linux without a tray host: minimises instead, so the window is never unreachable |
+| Windows, Linux | app name, Settings, Help, Close (×) | Hides the window to the tray (Windows: not built; closing quits Garim today). On Linux no tray is built, and closing quits Garim (found on 2026-12-22: this row said "minimises instead", which the code never did; Linux is paused and its behaviour is not changed here). Where a close quits and an application is known to be reading Garim Camera, the close asks first, as Quit does (section 5); a minimised or hidden window is shown for the question |
 
 On Windows, until Garim can know that its icon is in the notification area
 (the tray's second step), closing the window quits although a tray exists;
@@ -973,9 +973,12 @@ macOS is unaffected. A temporary departure from the row above (the
 maintainer's entry of 2026-12-02), self-approved by the coordinator under
 their delegation and listed for them: the tray library answers that an
 icon was built even when Windows refused it, so hiding the window could
-leave Garim running with nothing on screen. Until then the window's close
-quits also while an application reads Garim Camera, while Quit in the
-tray is refused then: two ways out that differ, with the maintainer.
+leave Garim running with nothing on screen. Until 2026-12-22 the window's
+close quit also while an application read Garim Camera, while Quit in the
+tray was refused then: two ways out that differed, left with the
+maintainer. Both now ask the same question (section 5; decided by the
+coordinator on 2026-12-22 under the maintainer's standing word of
+2026-12-21, and told to them that day; pull request #912).
 
 Until the tray exists (track A4's tray task), closing the window quits
 Garim on every system, so the camera is certainly off and a new launch
@@ -990,7 +993,8 @@ main screen and brings a visible or minimised one forward.
   title bar, full-size content); Garim does not draw its own.
   Command-W (⌘ and no other modifier) closes the window as the red button
   does, on every screen: it hides to the tray, and quits where no tray
-  exists. While a dialog is open it does nothing.
+  exists, asking first as the close does. While a dialog is open it does
+  nothing.
 - Windows and Linux: the window is undecorated and Garim draws only the
   close button. There is no minimise or maximise button; the window is not
   resizable in width.
@@ -1244,15 +1248,42 @@ State sentence (disabled item) · 가리는 방식 ▸ · 가림 열기 · 설�
 delegation; wording to be reviewed by them.)
 
 On Linux without a tray host, a one-time note says the app list opens
-Garim. Quit is refused while an application is known to be reading Garim
-Camera and Garim's loop is running or starting; when the count is not
-known, Quit goes ahead. Refused, the
-window comes to the front and says it in a dialog inside the window,
-with one button; the dialog closes by itself when the application
-stops reading ("Zoom에서 Garim Camera를 쓰고 있어요. 그 앱에서 비디오를 끈
-뒤에 가림을 종료해 주세요.", the app's name filled in); the state strip and
-any bare-face warning stay as they are. OBS and qBittorrent likewise show
-their window and then ask in a dialog (maintainer, 2026-12-02).
+Garim. A quit that would cut a reading application asks first (2026-12-22,
+pull request #912; until then Quit in the tray was refused with one
+button, and the dialog closed by itself). While an application is known to
+be reading Garim Camera and Garim's loop is running or starting, Quit in
+the tray, a window close that quits (Command-W included), and the set-up
+screen's buttons that quit ("Restart Garim", "Move to Applications") bring
+the window to the front (a hidden or minimised one is shown; the close is
+cancelled) and ask in a dialog inside the window: "가림을 종료할까요?" /
+"Quit Garim?", with the sentence "Zoom에서 Garim Camera를 쓰고 있어요. 가림을
+종료하면 그 앱에 내 비디오가 더는 나가지 않아요." / "Zoom is using Garim
+Camera. If you quit Garim, that app no longer gets your video." (the app's
+name filled in; "어떤 앱에서" / "An app" when it is not known). Two buttons:
+"가림 계속 쓰기" / "Keep using Garim", which has the focus (Enter, Escape
+and a click beside the dialog do this) and changes nothing, a pending
+install press included; and "그래도 종료" / "Quit anyway", which can be
+pressed half a second after the dialog is first drawn in a focused window
+(a double click is refused; if the window loses the focus the half second
+starts again when it returns, as Firefox's prompts do; Chromium's dialogs
+ignore early clicks: read at source 2026-12-22) and quits through the same
+stop as any quit: the camera is closed and the reading application gets
+Garim Camera's own "not running" picture, never a bare frame. The dialog
+stays until it is answered or the window is hidden; it does not close when
+the application stops reading. The five strings are drafts for the
+maintainer's wording review. Not asked: when the count is not known (the
+quit goes ahead, as before); a close that only hides; after an install's
+hand-over; Command-Q and the Dock's Quit on macOS (the system's own quit).
+The automatic restart never asks and never quits while a reader is known;
+a pressed "Restart Garim" with a reader asks the quit question, and after
+"Quit anyway" the user opens Garim again. The state strip and any
+bare-face warning stay as they are. Precedent (read at source on
+2026-12-22; the UI lane's note `close-while-reading-precedents`): OBS,
+Mumble, SimpleScreenRecorder and HandBrake confirm a quit that would cut
+active work and let it through; none refuses outright; Microsoft's,
+Apple's and GNOME's guidance ask for a safe default and specific button
+titles (they disagree on whether the safe choice is the default: Garim
+follows Microsoft and GNOME).
 
 ## 6. Notice of the normal camera
 

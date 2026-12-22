@@ -342,7 +342,8 @@ idle condition; Rectangle, MonitorControl and Maccy install nothing by
 themselves, and none of the four has an idle threshold before installing
 or relaunching (searched, with the terms in note D6: none found).
 
-`quit_allowed` alone is not enough: it lets an unknown reader count
+The quit rule (`quit_allowed` then; `quit_cuts_a_reader`, inverted, since
+pull request #912 of 2026-12-22) alone is not enough: it lets an unknown reader count
 through; with the camera extension switched off the count stays unknown
 and Garim never installs (About says a newer version exists). If
 `/Applications` is not writable Garim asks for no password and About
