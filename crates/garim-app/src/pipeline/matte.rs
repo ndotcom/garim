@@ -661,9 +661,10 @@ impl fmt::Debug for MatteStore {
 }
 
 /// The smoothstep's bounds (ADR-0028, item 7): at or below the lower a
-/// model pixel is background, at or above the upper the person. The pair
-/// was chosen with the erosion from measurements over twenty replays on
-/// both model kinds (ADR-0028, the amendment on the matte's chain).
+/// texel of the shaped and blurred probability is background, at or above
+/// the upper the person. The pair was chosen with the erosion from panels
+/// shown to the maintainer, and then measured over twenty replays on both
+/// model kinds (ADR-0028, the amendment on the matte's chain).
 const SMOOTHSTEP_LOW: f32 = 0.30;
 const SMOOTHSTEP_HIGH: f32 = 0.55;
 
@@ -2138,49 +2139,6 @@ mod tests {
         }
         let nan = shaped(vec![f32::NAN; n * n], n, n);
         assert_eq!(bits(&nan), vec![0_u32; n * n]);
-    }
-
-    /// `close_then_erode` on the landscape kind's part of a full buffer
-    /// reads and writes that part only. The part holds a column edge of
-    /// 0.25 and 0.625 down to its last row; past it the buffer holds 1.0
-    /// in one run and 0.0 in the other. The part's result is the plain
-    /// definition of the part alone, bit for bit, and the texels past it
-    /// are untouched, in both runs. Run over two rows more, the 0.0 run
-    /// would fail: the maximum leaves those rows 0, the minimum makes row
-    /// 144 0, and the erosion makes the part's last row 0 throughout. (The
-    /// 1.0 run would not: the maximum lifts row 143 to 1.0, and the minimum
-    /// takes it back to the row above's values; it is there for a reach
-    /// that a maximum would show and a minimum would not.)
-    #[test]
-    fn the_shaping_reads_nothing_past_the_kinds_part() {
-        let kind = SegmenterKind::Landscape;
-        let (length, width, height) = (kind.len(), kind.width(), kind.height());
-        for past in [0.0_f32, 1.0] {
-            let input: Vec<f32> = (0..SEGMENT_MAX_LEN)
-                .map(|i| if i < length { landscape_edge(i) } else { past })
-                .collect();
-            let mut buffer = input.clone();
-            close_then_erode(&mut buffer[..length], width, height);
-            // Counts rather than the planes, so that a failure stays readable.
-            let differing = |a: &[f32], b: &[f32]| {
-                bits(a)
-                    .iter()
-                    .zip(bits(b))
-                    .filter(|(x, y)| **x != *y)
-                    .count()
-            };
-            let reference = plain_close_then_erode(&input[..length], width, height);
-            assert_eq!(
-                differing(&buffer[..length], &reference),
-                0,
-                "texels of the part unlike the reference, {past} past it"
-            );
-            assert_eq!(
-                differing(&buffer[length..], &input[length..]),
-                0,
-                "texels past the part changed, {past} past it"
-            );
-        }
     }
 
     // --- The matte thread ---

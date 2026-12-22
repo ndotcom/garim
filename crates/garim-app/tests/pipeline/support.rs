@@ -2639,12 +2639,11 @@ pub enum SegmentStep {
 /// The probability [`SegmentStep::Pattern`] writes at index `i` for a
 /// segmenter of `kind`: a checkerboard of 1.0 and 0.0 by the plane's
 /// column (`i % width`) and row (`i / width`), squares of 16 texels for
-/// landscape and 24 for multiclass, ones in the top-left square. By row as
-/// well as column, so that a matte whose rows are mixed up (a wrong row
-/// index or height when it is scaled) changes the picture. Coarse because
-/// the matte's shaping fills dips and gaps of a few texels and takes one
-/// texel off every edge: a finer pattern comes out uniform and the two
-/// kinds' mattes alike. The closing gives the board back unchanged (where
+/// landscape and 24 for multiclass, ones in the top-left square. Coarse
+/// because the matte's shaping fills dips and gaps up to two texels wide
+/// and takes one texel off every edge, so that a finer pattern would not
+/// survive it; the square sizes differ so that the two kinds' mattes
+/// differ. The closing gives the board back unchanged (where
 /// two squares of ones meet at a corner the maximum fills the two zeros
 /// there, and the minimum empties them again from the zeros beside them);
 /// the erosion takes one texel off every inner side of each square of
