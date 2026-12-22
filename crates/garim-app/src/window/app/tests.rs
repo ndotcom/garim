@@ -10293,6 +10293,8 @@ fn the_creators_first_step_marks_the_window_opened() {
 /// `run`'s text, without comments and whitespace: the creator marks the
 /// window opened before anything else it does, so an error from any later
 /// step reports an opened window, and the error mapping reads the flag.
+/// It also clears winit's undecorated-shadow flag right after the theme,
+/// before any step that can fail.
 #[test]
 fn run_marks_the_window_opened_first_and_reports_the_flag() {
     let compact: String = include_str!("../app.rs")
@@ -10307,6 +10309,10 @@ fn run_marks_the_window_opened_first_and_reports_the_flag() {
     let run = &compact[start..end];
     assert!(
         run.contains("Box::new(move|cc|{mark_opened(seen);install_theme("),
+        "run is: {run}"
+    );
+    assert!(
+        run.contains("install_theme(&cc.egui_ctx,&parts);platform::clear_undecorated_shadow(cc);"),
         "run is: {run}"
     );
     assert!(run.contains("opened:opened.get()"), "run is: {run}");
