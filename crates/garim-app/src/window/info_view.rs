@@ -963,12 +963,10 @@ struct Status {
 /// 확인 was pressed during the visit, so a scheduled check after such a
 /// press is announced too; before any press it is live-off.
 fn status(strings: &Strings, shown: &ResultShown) -> Option<Status> {
-    let checking = shown.look == UpdateLook::Checking;
-    let standing = shown.install != InstallShown::Nothing;
-    if busy(shown.install) || (standing && !checking) {
-        return install_status(strings, shown);
+    if let Some(line) = install_line(shown) {
+        return Some(install_status(strings, shown, line));
     }
-    if standing {
+    if shown.install != InstallShown::Nothing {
         let key = ("checking-under-install", shown.presses, shown.finished);
         return Some(Status {
             text: strings.label(UPDATE_CHECKING_ID),
@@ -979,17 +977,46 @@ fn status(strings: &Strings, shown: &ResultShown) -> Option<Status> {
     look_status(strings, shown)
 }
 
-/// The line of the install's state, named and announced as [`status`]
-/// says.
-fn install_status(strings: &Strings, shown: &ResultShown) -> Option<Status> {
-    let (id, version) = status_line_id(shown)?;
+/// The install's line that [`status`] draws for `shown`, and the version
+/// it names: a download's or an install's line whatever a check does, any
+/// other state's while no check runs; `None` while the check's line is
+/// drawn instead, or with no state.
+pub(super) fn install_line(shown: &ResultShown) -> Option<(&'static str, Version)> {
+    let checking = shown.look == UpdateLook::Checking;
+    let standing = shown.install != InstallShown::Nothing;
+    (busy(shown.install) || (standing && !checking))
+        .then(|| status_line_id(shown))
+        .flatten()
+}
+
+/// Whether drawing `shown` tells the user that the announced install of
+/// `untold` did not happen: its line is Setup's refusal or "not installed"
+/// for that version, or, after Setup found its file changed, the line that
+/// offers that version by hand. The check's line, a reader's hold and any
+/// other version's line tell nothing.
+pub(super) fn tells(shown: &ResultShown, untold: Version) -> bool {
+    const TELLING: [&str; 3] = [
+        "about-setup-refused",
+        "about-setup-not-installed",
+        "about-install-fetch-failed-by-hand",
+    ];
+    install_line(shown).is_some_and(|(id, version)| version == untold && TELLING.contains(&id))
+}
+
+/// The line `(id, version)` of the install's state, named and announced as
+/// [`status`] says.
+fn install_status(
+    strings: &Strings,
+    shown: &ResultShown,
+    (id, version): (&str, Version),
+) -> Status {
     let key = (
         shown.install,
         shown.install_changes,
         shown.install_presses,
         shown.presses,
     );
-    Some(Status {
+    Status {
         text: strings.install_line(id, &version),
         id: Id::unique(("garim-install-result", key)),
         live: Some(if shown.install_live {
@@ -997,7 +1024,7 @@ fn install_status(strings: &Strings, shown: &ResultShown) -> Option<Status> {
         } else {
             Live::Off
         }),
-    })
+    }
 }
 
 /// The check's result line: a node of its own per look, per count of
@@ -1383,7 +1410,7 @@ mod tests {
     #[test]
     fn each_windows_state_shows_its_own_sentence() {
         use crate::platform::SweepState;
-        use crate::updater::setup::{Exit, Facts, Phase, shown};
+        use crate::updater::setup::{Exit, Facts, Origin, Outcome, Phase, shown};
         use crate::updater::{Fetched, Found, InstallNotHere, RunFacts, UpdateFile};
         use garim_vcam::ReaderCount;
         let v = |text: &str| Version::parse(text).expect("a version");
@@ -1410,9 +1437,19 @@ mod tests {
         let running = run(Fetched::Running(&v1), false);
         let passing = run(Fetched::FailedPassing(&v1), false);
         let refused = run(Fetched::None, true);
-        let (idle, waiting) = (Phase::Idle, Phase::Waiting { file: file.clone() });
+        let origin = Origin::Pressed;
+        let (idle, waiting) = (
+            Phase::Idle,
+            Phase::Waiting {
+                file: file.clone(),
+                origin,
+            },
+        );
         let (stayed, closing) = (
-            Phase::Stayed { file: file.clone() },
+            Phase::Stayed {
+                file: file.clone(),
+                origin,
+            },
             Phase::Closing { file: file.clone() },
         );
         let facts = |found, run, phase, last, readers| Facts {
@@ -1426,6 +1463,7 @@ mod tests {
         };
         let none = ReaderCount::Known(0);
         let one = ReaderCount::Known(1);
+        let ended = |exit| Some(Outcome { exit, version: v1 });
         use crate::updater::InstallRetry::{Again, ByHand};
         use InstallShown as I;
         type Drawn = (InstallShown, &'static str, Option<bool>, bool);
@@ -1486,7 +1524,7 @@ mod tests {
             ),
             (
                 "refused, with the releases row",
-                facts(Some(&found_v1), &ready, &idle, Some(Exit::Refused), one),
+                facts(Some(&found_v1), &ready, &idle, ended(Exit::Refused), one),
                 (
                     I::Failed(Again, v1),
                     "about-setup-refused",
@@ -1500,7 +1538,7 @@ mod tests {
                     Some(&found_v1),
                     &ready,
                     &idle,
-                    Some(Exit::NotInstalled),
+                    ended(Exit::NotInstalled),
                     one,
                 ),
                 (I::ReadyHeld(v1), "about-setup-reader", Some(true), false),
@@ -1511,7 +1549,7 @@ mod tests {
                     Some(&found_v1),
                     &ready,
                     &idle,
-                    Some(Exit::NotInstalled),
+                    ended(Exit::NotInstalled),
                     none,
                 ),
                 (
@@ -1574,6 +1612,186 @@ mod tests {
         ];
         for (name, facts, expected) in rows {
             assert_eq!(windows_row(shown(&facts)), expected, "{name}");
+        }
+    }
+
+    // Which line of 버전 tells the user an announced update was not
+    // installed.
+
+    /// `install` with the Windows `line`, under `look`.
+    fn windows_result(
+        install: InstallShown,
+        line: Option<SetupLine>,
+        look: UpdateLook,
+    ) -> ResultShown {
+        ResultShown {
+            look,
+            setup_line: line,
+            ..with_install(install, UpdateNote::Automatic)
+        }
+    }
+
+    fn v(text: &str) -> Version {
+        Version::parse(text).expect("a version")
+    }
+
+    /// Over every install state, each Windows sentence and the looks a
+    /// check can have, `install_line` is the line `status` draws: the same
+    /// text, or no install line where `status` draws the check's.
+    #[test]
+    fn the_install_line_is_what_status_draws() {
+        use InstallRetry::{Again, ByHand};
+        let strings = Strings::for_system(Locale::En, System::Windows);
+        let version = v("0.2.0");
+        let installs = [
+            InstallShown::Nothing,
+            InstallShown::NotHere(crate::updater::InstallNotHere::NotThisCopy, version),
+            InstallShown::Offered(version),
+            InstallShown::Downloading(version),
+            InstallShown::Ready(version),
+            InstallShown::ReadyHeld(version),
+            InstallShown::Installing(version),
+            InstallShown::Failed(Again, version),
+            InstallShown::Failed(ByHand, version),
+            InstallShown::FetchFailed(Again, version),
+            InstallShown::FetchFailed(ByHand, version),
+        ];
+        let lines = [
+            None,
+            Some(SetupLine::ReaderHolds),
+            Some(SetupLine::Refused),
+            Some(SetupLine::NotInstalled),
+        ];
+        let looks = [UpdateLook::Idle, UpdateLook::Checking, UpdateLook::UpToDate];
+        let mut drawn = 0;
+        for install in installs {
+            for line in lines {
+                for look in looks.clone() {
+                    let result = windows_result(install, line, look);
+                    let case = format!("{install:?} {line:?} {:?}", result.look);
+                    let text = status(&strings, &result).map(|status| status.text);
+                    match install_line(&result) {
+                        Some((id, version)) => {
+                            drawn += 1;
+                            assert_eq!(text, Some(strings.install_line(id, &version)), "{case}");
+                        }
+                        None => {
+                            let check = look_status(&strings, &result).map(|status| status.text);
+                            let under = strings.label(UPDATE_CHECKING_ID);
+                            let checking = text.as_deref() == Some(under.as_str());
+                            assert!(text == check || checking, "{case}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(drawn > 0);
+    }
+
+    /// While a check runs, 버전 draws the check's line, not the install's:
+    /// nothing is told.
+    #[test]
+    fn a_checking_pass_tells_nothing() {
+        let version = v("0.2.0");
+        let failed = InstallShown::Failed(InstallRetry::Again, version);
+        let line = Some(SetupLine::NotInstalled);
+        let checking = windows_result(failed, line, UpdateLook::Checking);
+        assert!(!tells(&checking, version));
+        let idle = windows_result(failed, line, UpdateLook::Idle);
+        assert!(tells(&idle, version));
+        let refused = windows_result(failed, Some(SetupLine::Refused), UpdateLook::Idle);
+        assert!(tells(&refused, version));
+    }
+
+    #[test]
+    fn the_reader_holds_line_tells_nothing() {
+        let version = v("0.2.0");
+        let held = InstallShown::ReadyHeld(version);
+        let result = windows_result(held, Some(SetupLine::ReaderHolds), UpdateLook::Idle);
+        assert!(!tells(&result, version));
+        let ready = windows_result(InstallShown::Ready(version), None, UpdateLook::Idle);
+        assert!(!tells(&ready, version));
+    }
+
+    #[test]
+    fn the_not_installed_line_of_another_version_tells_nothing() {
+        let failed = InstallShown::Failed(InstallRetry::Again, v("0.2.0"));
+        for line in [SetupLine::NotInstalled, SetupLine::Refused] {
+            let result = windows_result(failed, Some(line), UpdateLook::Idle);
+            assert!(!tells(&result, v("0.3.0")), "{line:?}");
+        }
+    }
+
+    /// After Setup found its file changed, 버전 offers the version by hand:
+    /// that line tells it, for its own version only.
+    #[test]
+    fn the_fetch_failed_by_hand_line_tells_a_changed_file() {
+        let version = v("0.2.0");
+        let by_hand = InstallShown::FetchFailed(InstallRetry::ByHand, version);
+        let result = windows_result(by_hand, None, UpdateLook::Idle);
+        assert!(tells(&result, version));
+        assert!(!tells(&result, v("0.3.0")));
+        let again = InstallShown::FetchFailed(InstallRetry::Again, version);
+        assert!(!tells(
+            &windows_result(again, None, UpdateLook::Idle),
+            version
+        ));
+    }
+
+    /// A start's outcome is shown beside a ready file of its own version
+    /// only: a ready file of another version is plainly ready, with no
+    /// Windows sentence and no releases row.
+    #[test]
+    fn the_outcome_is_shown_only_beside_its_own_version() {
+        use crate::platform::SweepState;
+        use crate::updater::setup::{Exit, Facts, Outcome, Phase, shown};
+        use crate::updater::{Fetched, Found, InstallRetry, RunFacts};
+        use garim_vcam::ReaderCount;
+        let v = |text: &str| Version::parse(text).expect("a version");
+        let (v1, v2) = (v("0.2.0"), v("0.3.0"));
+        let found = Found::scripted(v2, true);
+        for (exit, id) in [
+            (Exit::NotInstalled, "about-setup-not-installed"),
+            (Exit::Refused, "about-setup-refused"),
+        ] {
+            for (ready, expected) in [
+                (
+                    v2,
+                    (
+                        InstallShown::Ready(v2),
+                        "about-install-ready",
+                        Some(true),
+                        false,
+                    ),
+                ),
+                (
+                    v1,
+                    (
+                        InstallShown::Failed(InstallRetry::Again, v1),
+                        id,
+                        Some(true),
+                        true,
+                    ),
+                ),
+            ] {
+                let run = RunFacts {
+                    extension: crate::updater::Extension::Unknown,
+                    sweep: SweepState::NotClean,
+                    fetched: Fetched::Ready(&ready),
+                    stopped: false,
+                    found_refused: false,
+                };
+                let facts = Facts {
+                    found: Some(&found),
+                    in_place: true,
+                    release: true,
+                    run: &run,
+                    phase: &Phase::Idle,
+                    last: Some(Outcome { exit, version: v1 }),
+                    readers_now: ReaderCount::Known(0),
+                };
+                assert_eq!(windows_row(shown(&facts)), expected, "{exit:?} {ready:?}");
+            }
         }
     }
 

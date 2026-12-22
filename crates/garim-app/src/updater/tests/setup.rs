@@ -9,8 +9,8 @@ use garim_vcam::ReaderCount;
 
 use crate::settings::Tried;
 use crate::updater::setup::{
-    Ended, Events, Exit, Held, NOTICE, Phase, Rows, Setup, SetupParts, TriedThis, exit_of,
-    may_start, may_start_unattended, stays_on_signal, tried_this,
+    Ended, Events, Exit, Held, NOTICE, Origin, Outcome, Phase, Rows, Setup, SetupParts, TriedThis,
+    exit_of, may_start, may_start_unattended, stays_on_signal, tried_this,
 };
 use crate::updater::{UpdateFile, Version};
 
@@ -144,11 +144,35 @@ fn ended(how: Ended) -> Events {
     }
 }
 
+/// Waiting for `file()`'s signal after a start by `origin`.
+fn waiting_by(origin: Origin) -> Phase {
+    Phase::Waiting {
+        file: file(),
+        origin,
+    }
+}
+
+/// Stayed open for `file()` after a start by `origin`.
+fn stayed_by(origin: Origin) -> Phase {
+    Phase::Stayed {
+        file: file(),
+        origin,
+    }
+}
+
+/// How the last start of `version()` ended.
+fn outcome(exit: Exit) -> Option<Outcome> {
+    Some(Outcome {
+        exit,
+        version: version(),
+    })
+}
+
 /// A machine that pressed Install and is waiting for Setup's signal.
 fn waiting(fake: &mut Fake) -> Setup {
     let mut setup = Setup::default();
     setup.step(&open(), Some(&file()), press(), fake);
-    assert_eq!(setup.phase(), &Phase::Waiting { file: file() });
+    assert_eq!(setup.phase(), &waiting_by(Origin::Pressed));
     fake.calls.clear();
     setup
 }
@@ -158,7 +182,7 @@ fn stayed(fake: &mut Fake) -> Setup {
     let mut setup = waiting(fake);
     let rows = reading(ReaderCount::Known(1));
     setup.step(&rows, Some(&file()), signal(), fake);
-    assert_eq!(setup.phase(), &Phase::Stayed { file: file() });
+    assert_eq!(setup.phase(), &stayed_by(Origin::Pressed));
     setup
 }
 
@@ -193,7 +217,7 @@ fn an_unknown_count_does_not_hold_a_press() {
     let mut fake = Fake::default();
     let mut setup = Setup::default();
     setup.step(&rows, Some(&file()), press(), &mut fake);
-    assert_eq!(setup.phase(), &Phase::Waiting { file: file() });
+    assert_eq!(setup.phase(), &waiting_by(Origin::Pressed));
 }
 
 #[test]
@@ -210,7 +234,7 @@ fn a_pressed_start_stores_the_version_and_a_failed_store_does_not_hold_it() {
             [Call::Stored(version()), Call::Started(version())],
             "store fails: {store_fails}"
         );
-        assert_eq!(setup.phase(), &Phase::Waiting { file: file() });
+        assert_eq!(setup.phase(), &waiting_by(Origin::Pressed));
         assert!(setup.busy());
         assert_eq!(setup.last(), None);
     }
@@ -225,7 +249,7 @@ fn an_event_that_cannot_be_made_starts_no_setup() {
     let mut setup = Setup::default();
     setup.step(&open(), Some(&file()), press(), &mut fake);
     assert_eq!(setup.phase(), &Phase::Idle);
-    assert_eq!(setup.last(), Some(Exit::NotInstalled));
+    assert_eq!(setup.last(), outcome(Exit::NotInstalled));
     assert_eq!(
         fake.calls,
         [Call::Stored(version()), Call::Started(version())]
@@ -256,7 +280,7 @@ fn a_start_failure_ends_waiting_as_not_installed() {
     let mut setup = waiting(&mut fake);
     setup.step(&open(), Some(&file()), ended(Ended::StartFailed), &mut fake);
     assert_eq!(setup.phase(), &Phase::Idle);
-    assert_eq!(setup.last(), Some(Exit::NotInstalled));
+    assert_eq!(setup.last(), outcome(Exit::NotInstalled));
     assert!(fake.calls.is_empty());
 }
 
@@ -301,7 +325,7 @@ fn a_host_that_stayed_does_not_close_later() {
         setup.step(&rows, Some(&file()), signal(), &mut fake);
         setup.step(&rows, Some(&file()), Events::default(), &mut fake);
     }
-    assert_eq!(setup.phase(), &Phase::Stayed { file: file() });
+    assert_eq!(setup.phase(), &stayed_by(Origin::Pressed));
     assert!(fake.calls.is_empty());
 }
 
@@ -324,10 +348,10 @@ fn the_press_reads_the_aged_count_and_the_signal_the_last_one() {
     let mut fake = Fake::default();
     let mut setup = Setup::default();
     setup.step(&last_only, Some(&file()), press(), &mut fake);
-    assert_eq!(setup.phase(), &Phase::Waiting { file: file() });
+    assert_eq!(setup.phase(), &waiting_by(Origin::Pressed));
     fake.calls.clear();
     setup.step(&last_only, Some(&file()), signal(), &mut fake);
-    assert_eq!(setup.phase(), &Phase::Stayed { file: file() });
+    assert_eq!(setup.phase(), &stayed_by(Origin::Pressed));
     assert!(fake.calls.is_empty());
     let mut setup = waiting(&mut fake);
     let closes = Rows {
@@ -351,7 +375,7 @@ fn signal_and_exit_in_one_pass_do_not_close_the_host() {
     };
     setup.step(&open(), Some(&file()), both, &mut fake);
     assert_eq!(setup.phase(), &Phase::Idle);
-    assert_eq!(setup.last(), Some(Exit::Refused));
+    assert_eq!(setup.last(), outcome(Exit::Refused));
     assert!(fake.calls.is_empty());
 }
 
@@ -399,7 +423,7 @@ fn exit_seven_says_refused_and_every_other_code_says_not_installed() {
             &mut fake,
         );
         assert_eq!(setup.phase(), &Phase::Idle);
-        assert_eq!(setup.last(), Some(Exit::NotInstalled), "{code:?}");
+        assert_eq!(setup.last(), outcome(Exit::NotInstalled), "{code:?}");
     }
 }
 
@@ -409,12 +433,12 @@ fn a_press_while_waiting_or_stayed_is_refused() {
     let mut setup = waiting(&mut fake);
     setup.step(&open(), Some(&file()), press(), &mut fake);
     assert_eq!(fake.calls, [Call::Refused(Held::Waiting)]);
-    assert_eq!(setup.phase(), &Phase::Waiting { file: file() });
+    assert_eq!(setup.phase(), &waiting_by(Origin::Pressed));
     let mut fake = Fake::default();
     let mut setup = stayed(&mut fake);
     setup.step(&open(), Some(&file()), press(), &mut fake);
     assert_eq!(fake.calls, [Call::Refused(Held::Waiting)]);
-    assert_eq!(setup.phase(), &Phase::Stayed { file: file() });
+    assert_eq!(setup.phase(), &stayed_by(Origin::Pressed));
 }
 
 #[test]
@@ -430,7 +454,7 @@ fn an_end_while_stayed_says_refused_whatever_the_code() {
         let mut setup = stayed(&mut fake);
         setup.step(&open(), Some(&file()), ended(how), &mut fake);
         assert_eq!(setup.phase(), &Phase::Idle, "{how:?}");
-        assert_eq!(setup.last(), Some(Exit::Refused), "{how:?}");
+        assert_eq!(setup.last(), outcome(Exit::Refused), "{how:?}");
         assert!(fake.calls.is_empty(), "{how:?}");
     }
 }
@@ -482,9 +506,9 @@ fn a_press_after_an_end_starts_again_and_forgets_the_last_end() {
         ended(Ended::Exited(None)),
         &mut fake,
     );
-    assert_eq!(setup.last(), Some(Exit::Refused));
+    assert_eq!(setup.last(), outcome(Exit::Refused));
     setup.step(&open(), Some(&file()), press(), &mut fake);
-    assert_eq!(setup.phase(), &Phase::Waiting { file: file() });
+    assert_eq!(setup.phase(), &waiting_by(Origin::Pressed));
     assert_eq!(setup.last(), None);
 }
 
@@ -780,7 +804,7 @@ fn the_notice_time_is_the_sum_of_the_gaps_given() {
     assert!(fake.calls.is_empty());
     assert_eq!(NOTICE, Duration::from_secs(8));
     setup.step(&open(), Some(&file()), drawn_for(1), &mut fake);
-    assert_eq!(setup.phase(), &Phase::Waiting { file: file() });
+    assert_eq!(setup.phase(), &waiting_by(Origin::Unattended));
     assert_eq!(
         fake.calls,
         [
@@ -889,7 +913,7 @@ fn a_press_during_the_notice_starts_one_setup() {
         ..drawn_for(500)
     };
     setup.step(&open(), Some(&file()), pressed, &mut fake);
-    assert_eq!(setup.phase(), &Phase::Waiting { file: file() });
+    assert_eq!(setup.phase(), &waiting_by(Origin::Pressed));
     for _ in 0..20 {
         setup.step(&open(), Some(&file()), drawn_for(1000), &mut fake);
     }
@@ -934,7 +958,7 @@ fn after_the_notice_setup_is_started_as_a_press_starts_it() {
     let mut fake = Fake::default();
     let mut setup = noticing(&mut fake);
     setup.step(&open(), Some(&file()), drawn_for(8000), &mut fake);
-    assert_eq!(setup.phase(), &Phase::Waiting { file: file() });
+    assert_eq!(setup.phase(), &waiting_by(Origin::Unattended));
     assert!(setup.busy());
     assert_eq!(setup.last(), None);
     fake.calls.clear();
@@ -952,7 +976,7 @@ fn a_start_that_fails_after_the_notice_keeps_the_version_stored() {
     let mut setup = noticing(&mut fake);
     setup.step(&open(), Some(&file()), drawn_for(8000), &mut fake);
     assert_eq!(setup.phase(), &Phase::Idle);
-    assert_eq!(setup.last(), Some(Exit::NotInstalled));
+    assert_eq!(setup.last(), outcome(Exit::NotInstalled));
     assert_eq!(
         fake.calls,
         [
@@ -987,4 +1011,239 @@ fn nothing_of_a_notice_happens_while_waiting_stayed_or_closing() {
         assert_eq!(setup.phase(), &before);
     }
     assert!(fake.calls.is_empty());
+}
+
+// What an announced install that did not happen leaves untold.
+
+/// A machine whose notice ran its time and started Setup by itself.
+fn unattended(fake: &mut Fake) -> Setup {
+    let mut setup = noticing(fake);
+    setup.step(&open(), Some(&file()), drawn_for(8000), fake);
+    assert_eq!(setup.phase(), &waiting_by(Origin::Unattended));
+    fake.calls.clear();
+    setup
+}
+
+/// A machine whose own start after the notice could not start Setup.
+fn unattended_unstarted(fake: &mut Fake) -> Setup {
+    fake.start_fails = true;
+    let mut setup = noticing(fake);
+    setup.step(&open(), Some(&file()), drawn_for(8000), fake);
+    assert_eq!(setup.untold(), Some(version()));
+    fake.start_fails = false;
+    fake.calls.clear();
+    setup
+}
+
+#[test]
+fn an_unattended_setup_that_exits_leaves_the_version_untold() {
+    for code in [Some(1), Some(2), Some(0), None, Some(7)] {
+        let mut fake = Fake::default();
+        let mut setup = unattended(&mut fake);
+        assert_eq!(setup.untold(), None, "{code:?}");
+        setup.step(
+            &open(),
+            Some(&file()),
+            ended(Ended::Exited(code)),
+            &mut fake,
+        );
+        assert_eq!(setup.untold(), Some(version()), "{code:?}");
+        assert_eq!(setup.last(), outcome(exit_of(code)), "{code:?}");
+    }
+}
+
+#[test]
+fn a_pressed_setup_that_exits_leaves_nothing_untold() {
+    for how in [
+        Ended::Exited(Some(1)),
+        Ended::Exited(Some(7)),
+        Ended::StartFailed,
+        Ended::Changed,
+    ] {
+        let mut fake = Fake::default();
+        let mut setup = waiting(&mut fake);
+        setup.step(&open(), Some(&file()), ended(how), &mut fake);
+        assert_eq!(setup.untold(), None, "{how:?}");
+    }
+    let mut fake = Fake::default();
+    let mut setup = stayed(&mut fake);
+    setup.step(
+        &open(),
+        Some(&file()),
+        ended(Ended::Exited(None)),
+        &mut fake,
+    );
+    assert_eq!(setup.untold(), None);
+    let mut fake = Fake {
+        start_fails: true,
+        ..Fake::default()
+    };
+    let mut setup = Setup::default();
+    setup.step(&open(), Some(&file()), press(), &mut fake);
+    assert_eq!(setup.last(), outcome(Exit::NotInstalled));
+    assert_eq!(setup.untold(), None);
+}
+
+#[test]
+fn an_unattended_start_that_cannot_start_is_untold() {
+    let mut fake = Fake::default();
+    let setup = unattended_unstarted(&mut fake);
+    assert_eq!(setup.phase(), &Phase::Idle);
+    assert_eq!(setup.last(), outcome(Exit::NotInstalled));
+    let mut fake = Fake::default();
+    let mut setup = unattended(&mut fake);
+    setup.step(&open(), Some(&file()), ended(Ended::StartFailed), &mut fake);
+    assert_eq!(setup.untold(), Some(version()));
+    assert_eq!(setup.last(), outcome(Exit::NotInstalled));
+}
+
+/// A version that could not be stored, or read back as stored, starts
+/// nothing: the announced install did not happen, and 버전 says so.
+#[test]
+fn an_unattended_start_whose_store_fails_is_untold_and_reads_not_installed() {
+    let failing = [
+        Fake {
+            store_fails: true,
+            ..Fake::default()
+        },
+        Fake {
+            read_answer: Some(Tried::Unreadable),
+            ..Fake::default()
+        },
+    ];
+    for mut fake in failing {
+        let mut setup = noticing(&mut fake);
+        setup.step(&open(), Some(&file()), drawn_for(8000), &mut fake);
+        assert_eq!(setup.phase(), &Phase::Idle);
+        assert!(!fake.calls.contains(&Call::Started(version())));
+        assert_eq!(fake.calls.last(), Some(&Call::RefusedUnattended(version())));
+        assert_eq!(setup.untold(), Some(version()));
+        assert_eq!(setup.last(), outcome(Exit::NotInstalled));
+    }
+}
+
+/// The store-failure outcome belongs to Garim's own start only: a skip
+/// announced nothing that did not happen.
+#[test]
+fn a_skip_whose_store_fails_leaves_no_outcome_and_nothing_untold() {
+    let skip = Events {
+        skip_pressed: true,
+        ..drawn_for(500)
+    };
+    let mut fake = Fake {
+        store_fails: true,
+        ..Fake::default()
+    };
+    let mut setup = noticing(&mut fake);
+    setup.step(&open(), Some(&file()), skip, &mut fake);
+    assert_eq!(fake.calls.last(), Some(&Call::RefusedUnattended(version())));
+    assert_eq!(setup.last(), None);
+    assert_eq!(setup.untold(), None);
+}
+
+#[test]
+fn an_unattended_setup_that_stayed_for_a_reader_is_untold_when_it_ends() {
+    let mut fake = Fake::default();
+    let mut setup = unattended(&mut fake);
+    let rows = reading(ReaderCount::Known(1));
+    setup.step(&rows, Some(&file()), signal(), &mut fake);
+    assert_eq!(setup.phase(), &stayed_by(Origin::Unattended));
+    assert_eq!(setup.untold(), None);
+    setup.step(
+        &rows,
+        Some(&file()),
+        ended(Ended::Exited(Some(0))),
+        &mut fake,
+    );
+    assert_eq!(setup.untold(), Some(version()));
+    assert_eq!(setup.last(), outcome(Exit::Refused));
+}
+
+#[test]
+fn a_changed_file_after_an_unattended_start_is_untold_with_no_outcome() {
+    let mut fake = Fake::default();
+    let mut setup = unattended(&mut fake);
+    setup.step(&open(), Some(&file()), ended(Ended::Changed), &mut fake);
+    assert_eq!(fake.calls, [Call::Changed(version())]);
+    assert_eq!(setup.untold(), Some(version()));
+    assert_eq!(setup.last(), None);
+}
+
+#[test]
+fn a_press_that_starts_clears_what_was_untold() {
+    let mut fake = Fake::default();
+    let mut setup = unattended_unstarted(&mut fake);
+    setup.step(&open(), Some(&file()), press(), &mut fake);
+    assert_eq!(setup.phase(), &waiting_by(Origin::Pressed));
+    assert_eq!(setup.untold(), None);
+}
+
+/// A press refused by a reader, or with no ready file, started nothing:
+/// what was untold stays.
+#[test]
+fn a_refused_press_keeps_what_was_untold() {
+    let mut fake = Fake::default();
+    let mut setup = unattended_unstarted(&mut fake);
+    let reader = reading(ReaderCount::Known(1));
+    setup.step(&reader, Some(&file()), press(), &mut fake);
+    let no_file = Rows {
+        file_ready: false,
+        ..open()
+    };
+    setup.step(&no_file, None, press(), &mut fake);
+    assert_eq!(
+        fake.calls,
+        [Call::Refused(Held::Reader), Call::Refused(Held::NoFile)]
+    );
+    assert_eq!(setup.untold(), Some(version()));
+}
+
+/// A notice raised for another version replaces the old news; a showing
+/// that raises none keeps it.
+#[test]
+fn a_raised_notice_clears_what_was_untold() {
+    let hidden = Events {
+        showing_ended: true,
+        ..Events::default()
+    };
+    let mut fake = Fake::default();
+    let mut setup = unattended_unstarted(&mut fake);
+    let off = Rows {
+        setting_on: false,
+        ..open()
+    };
+    setup.step(&off, Some(&other_file()), hidden, &mut fake);
+    setup.step(&off, Some(&other_file()), begins(), &mut fake);
+    assert_eq!(setup.phase(), &Phase::Idle);
+    assert_eq!(setup.untold(), Some(version()));
+    setup.step(&open(), Some(&other_file()), hidden, &mut fake);
+    setup.step(&open(), Some(&other_file()), begins(), &mut fake);
+    assert!(matches!(setup.phase(), Phase::Notice { .. }));
+    assert_eq!(setup.untold(), None);
+}
+
+/// Being told clears the version (and leaves 버전's outcome); a later
+/// announced install that does not happen is untold again.
+#[test]
+fn told_clears_it_and_a_later_unattended_failure_raises_it_again() {
+    let mut fake = Fake::default();
+    let mut setup = unattended_unstarted(&mut fake);
+    setup.told();
+    assert_eq!(setup.untold(), None);
+    assert_eq!(setup.last(), outcome(Exit::NotInstalled));
+    let hidden = Events {
+        showing_ended: true,
+        ..Events::default()
+    };
+    setup.step(&open(), Some(&file()), hidden, &mut fake);
+    setup.step(&open(), Some(&file()), begins(), &mut fake);
+    setup.step(&open(), Some(&file()), drawn_for(8000), &mut fake);
+    assert_eq!(setup.phase(), &waiting_by(Origin::Unattended));
+    setup.step(
+        &open(),
+        Some(&file()),
+        ended(Ended::Exited(Some(1))),
+        &mut fake,
+    );
+    assert_eq!(setup.untold(), Some(version()));
 }

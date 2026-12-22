@@ -63,7 +63,8 @@ pub fn gap(previous: (Instant, SystemTime), now: (Instant, SystemTime)) -> Durat
 /// per-loop note clock ([`Preview::set_background_sent`]).
 /// [`Facts::guide`] is `false`: a drawn pass sets it
 /// ([`Preview::set_guide`]); unseen facts never carry it. So with
-/// [`Facts::cannot_update`] ([`Preview::set_cannot_update`]).
+/// [`Facts::cannot_update`] ([`Preview::set_cannot_update`]) and
+/// [`Facts::update_not_installed`] ([`Preview::set_update_not_installed`]).
 /// Nothing reports the normal camera or application names before a later
 /// phase, so `normal_camera_in_use` is `false` and no name is set.
 /// `refused_long` is [`Facts::refused_long`] from the loop's refusal clock
@@ -136,6 +137,7 @@ pub fn facts(
         background_note: None,
         guide: false,
         cannot_update: false,
+        update_not_installed: false,
         own_note: None,
         update_notice: None,
     }
@@ -291,6 +293,9 @@ pub struct Preview {
     /// [`Facts::cannot_update`] of the drawn passes
     /// ([`Preview::set_cannot_update`]).
     cannot_update: bool,
+    /// [`Facts::update_not_installed`] of the drawn passes
+    /// ([`Preview::set_update_not_installed`]).
+    update_not_installed: bool,
     /// [`Facts::own_note`] of the drawn passes ([`Preview::set_own_note`]).
     own_note: Option<OwnNote>,
     /// The drawn passes hold the "Garim Camera missing" row back
@@ -443,6 +448,13 @@ impl Preview {
         self.cannot_update = shown;
     }
 
+    /// Whether the sentence that an announced update was not installed may
+    /// be shown on the passes from now on ([`Facts::update_not_installed`]);
+    /// `false` until set. Unseen facts never carry it.
+    pub fn set_update_not_installed(&mut self, shown: bool) {
+        self.update_not_installed = shown;
+    }
+
     /// The own picture's note the passes from now on carry
     /// ([`Facts::own_note`]); `None` until set. Unseen facts never carry it.
     pub fn set_own_note(&mut self, note: Option<OwnNote>) {
@@ -483,6 +495,15 @@ impl Preview {
         self.last_view
             .as_ref()
             .is_some_and(StateView::cannot_update_strip)
+    }
+
+    /// Whether the strip of the view last returned says that an announced
+    /// update was not installed ([`StateView::update_not_installed_strip`]),
+    /// so a close of it is that sentence's.
+    pub fn last_strip_is_update_not_installed(&self) -> bool {
+        self.last_view
+            .as_ref()
+            .is_some_and(StateView::update_not_installed_strip)
     }
 
     /// The policy of the picture held, if any. For tests.
@@ -584,7 +605,7 @@ impl Preview {
         // here too, before the row is chosen, so a held row keeps its
         // picture rather than having it cleared below.
         let (guide, hold, own_note) = (self.guide, self.hold, self.own_note);
-        let cannot_update = self.cannot_update;
+        let (cannot_update, update_not_installed) = (self.cannot_update, self.update_not_installed);
         // Fed once per pass, before the view is chosen: like the guide it
         // changes only the strip of three rows. A picture on screen stands
         // by its own flag; with none, by the last published frame's.
@@ -600,6 +621,7 @@ impl Preview {
             let joined = Facts {
                 guide,
                 cannot_update,
+                update_not_installed,
                 background_note,
                 own_note,
                 ..facts(view, liveness, picture, refused_long)
@@ -1138,6 +1160,47 @@ mod tests {
                 .or(Some(view_model::GUIDE_STRIP_ID));
             assert_eq!(strip, expected, "{shown}");
             assert_eq!(preview.last_strip_is_cannot_update(), shown);
+            assert_eq!(preview.last_strip_is_guide(), !shown);
+        }
+    }
+
+    #[test]
+    fn unseen_facts_never_carry_the_not_installed_strip() {
+        let settings = crate::settings::UserSettings::default().pipeline(false);
+        let keeper = Keeper::spawn(Box::new(NoStart), settings).expect("the keeper starts");
+        let mut preview = Preview::new();
+        preview.set_update_not_installed(true);
+        let facts = preview.unseen_facts(&keeper, Instant::now());
+        assert!(!facts.update_not_installed);
+    }
+
+    /// The sentence is given to the drawn view only when set, and a close
+    /// of it is that sentence's.
+    #[test]
+    fn the_pass_gives_the_not_installed_strip_to_the_view_only_when_set() {
+        let ctx = egui::Context::default();
+        let mut preview = Preview::new();
+        let rows = [[0_u8; 8]; 2];
+        let covered = PictureFacts::live(PolicyOutput::Covered);
+        preview
+            .texture
+            .upload(&ctx, [2, 2], rows.iter().map(|row| row.as_slice()), covered);
+        preview.set_guide(true);
+        let sentence = Some(view_model::UPDATE_NOT_INSTALLED_STRIP_ID);
+        let guide = Some(view_model::GUIDE_STRIP_ID);
+        for shown in [false, true, false] {
+            preview.set_update_not_installed(shown);
+            let output = preview.output(
+                &nobody_reads(),
+                Liveness::Live,
+                false,
+                false,
+                Instant::now(),
+            );
+            assert_eq!(output.facts.update_not_installed, shown);
+            let strip = output.view.strip().map(view_model::Message::id);
+            assert_eq!(strip, sentence.filter(|_| shown).or(guide), "{shown}");
+            assert_eq!(preview.last_strip_is_update_not_installed(), shown);
             assert_eq!(preview.last_strip_is_guide(), !shown);
         }
     }
