@@ -2,7 +2,7 @@
 #
 # Builds Garim's installer and runs it on this machine: installs, refuses,
 # upgrades and uninstalls, checking the machine with scripts\check_install.ps1
-# after each step. Needs an elevated shell, Inno Setup 6.7.1 or later, and
+# after each step. Needs an elevated shell, Inno Setup 6.7.1 to 6.7.4, and
 # PowerShell 7 for package.ps1's runtime check. Windows PowerShell 5.1 and
 # PowerShell 7, from platform\windows or anywhere:
 #
@@ -51,7 +51,10 @@
 # tests' HKLM\SOFTWARE\GarimTest, so run it only on a test machine. The
 # in-use tests start the test holders the filter build makes
 # (garim-test-holder*.exe, tests/holder.cpp) and release them, and only
-# them, before the next test. The runtime tests apply Setup's rule for
+# them, before the next test. The update tests start the update stand-in
+# (garim-update-stand-in.exe, tests/update_stand_in.cpp) installed as
+# garim-app.exe, end those they started, and only them, before the next
+# test, and remove the folders under %PUBLIC% they made for its records. The runtime tests apply Setup's rule for
 # Microsoft's package to files already on the machine and download
 # nothing; on a runner GitHub hosts only ($env:GITHUB_ACTIONS is true and
 # $env:RUNNER_ENVIRONMENT is github-hosted) one of them adds a test root to
@@ -252,8 +255,11 @@ function Wait-Process2([string]$File, [string[]]$Arguments, [int]$Limit, [string
     return $process.ExitCode
 }
 
-function Get-SilentArguments([string]$Log) {
+# The quiet switches, $Quiet in place of the usual three when given, then
+# /LOG when $Log is given.
+function Get-SilentArguments([string]$Log, [string[]]$Quiet = @()) {
     $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+    if ($Quiet.Count -gt 0) { $arguments = @($Quiet) }
     if ($Log) { $arguments += "/LOG=`"$Log`"" }
     return , $arguments
 }
@@ -266,10 +272,11 @@ function New-LogPath([string]$What) {
     return Join-Path $logs ('{0:D3}-{1}.log' -f $script:LogNumber, $What)
 }
 
-# Runs a setup program silently; returns (ExitCode, Log).
-function Invoke-Setup([string]$Setup, [string[]]$Extra = @(), [switch]$NoLog) {
+# Runs a setup program silently; returns (ExitCode, Log). -Quiet replaces
+# the quiet switches (Get-SilentArguments).
+function Invoke-Setup([string]$Setup, [string[]]$Extra = @(), [switch]$NoLog, [string[]]$Quiet = @()) {
     $log = if ($NoLog) { '' } else { New-LogPath 'setup' }
-    $arguments = @(Get-SilentArguments $log) + $Extra
+    $arguments = @(Get-SilentArguments $log $Quiet) + $Extra
     $exit = Wait-Process2 $Setup $arguments $SetupLimit "Setup $(Split-Path -Leaf $Setup)"
     Say "Setup $(Split-Path -Leaf $Setup) $($Extra -join ' '): exit $exit$(if ($log) { ", log $log" })"
     return [pscustomobject]@{ ExitCode = $exit; Log = $log }
@@ -425,6 +432,115 @@ function Stop-Holders {
     $script:Holders.Clear()
 }
 
+# --- The update stand-in (platform/windows/tests/update_stand_in.cpp) ---
+
+# The stand-ins this script started: only these are ever ended.
+$script:StandIns = New-Object Collections.Generic.List[object]
+# The folders the update records are written to, each made by this script.
+$script:RecordDirs = New-Object Collections.Generic.List[string]
+
+# A new name of the form Setup's update mode takes: the prefix, then 32
+# lowercase hexadecimal digits.
+function New-UpdateEventName { return 'Local\me.netwalk.garim.update-' + [guid]::NewGuid().ToString('N') }
+
+# Starts the stand-in $Exe waiting for a new event; returns (Process, Event)
+# once it has printed "ready", that is once the event exists.
+function Start-StandIn([string]$Exe, [switch]$Stay) {
+    $eventName = New-UpdateEventName
+    $arguments = "--event $eventName"
+    if ($Stay) { $arguments += ' --stay' }
+    $info = New-Object Diagnostics.ProcessStartInfo($Exe, $arguments)
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardInput = $true
+    $process = [Diagnostics.Process]::Start($info)
+    $null = $process.Handle # keeps the exit code readable after the exit
+    $script:StandIns.Add($process)
+    $line = $process.StandardOutput.ReadLineAsync()
+    if (-not $line.Wait($HolderLimit)) { throw "stand-in ${Exe}: not ready within $($HolderLimit / 1000) s" }
+    if ($line.Result -ne 'ready') { throw "stand-in ${Exe}: '$($line.Result)' instead of ready" }
+    Say "  stand-in $(Split-Path -Leaf $Exe): process $($process.Id), session $($process.SessionId)"
+    return [pscustomobject]@{ Process = $process; Event = $eventName }
+}
+
+# Throws unless the stand-in printed "signalled" (Setup set its event).
+function Assert-Signalled($StandIn) {
+    $line = $StandIn.Process.StandardOutput.ReadLineAsync()
+    if (-not $line.Wait($HolderLimit)) { throw 'the stand-in printed nothing after ready: not signalled' }
+    if ($line.Result -ne 'signalled') { throw "the stand-in printed '$($line.Result)' instead of signalled" }
+}
+
+# Throws unless the stand-in's event exists and is not set, and the
+# stand-in still runs: Setup asked nothing of it.
+function Assert-NotSignalled($StandIn) {
+    $event = [Threading.EventWaitHandle]::OpenExisting($StandIn.Event)
+    try { if ($event.WaitOne(0)) { throw 'the stand-in''s event is set' } } finally { $event.Dispose() }
+    if ($StandIn.Process.HasExited) { throw "the stand-in ended (exit $($StandIn.Process.ExitCode))" }
+}
+
+# Throws unless the stand-in has ended (within the limit) with exit 0.
+function Assert-Ended($StandIn) {
+    if (-not $StandIn.Process.WaitForExit($HolderLimit)) { throw 'the stand-in still runs' }
+    if ($StandIn.Process.ExitCode -ne 0) { throw "the stand-in ended with exit $($StandIn.Process.ExitCode)" }
+}
+
+# Closes every stand-in's input (a --stay stand-in then ends) and ends one
+# still running (by its own process object, never by a looked-up id).
+function Stop-StandIns {
+    foreach ($process in $script:StandIns) {
+        if (-not $process.HasExited) {
+            try { $process.StandardInput.Close() } catch { Say "  (closing a stand-in's input: $($_.Exception.Message))" }
+            if (-not $process.WaitForExit(2000)) {
+                $process.Kill()
+                $process.WaitForExit($HolderLimit) | Out-Null
+            }
+        }
+        $process.Dispose()
+    }
+    $script:StandIns.Clear()
+}
+
+# A folder of this script's own under %PUBLIC%, in which Users may write (a
+# stand-in started at the level of a non-elevated caller writes there), and
+# the test value UpdateRecord naming a file in it, which the stand-in
+# started with --update-outcome writes. Returns the file's path.
+function New-UpdateRecord {
+    $dir = Join-Path $env:PUBLIC ('garim-update-record-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    $script:RecordDirs.Add($dir)
+    & icacls.exe $dir /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls /grant on $dir failed ($LASTEXITCODE)" }
+    $file = Join-Path $dir 'record.txt'
+    Set-Value '64' 'SOFTWARE\GarimTest' 'UpdateRecord' $file 'String'
+    return $file
+}
+
+# The record the stand-in wrote, waited for at most 10 s, then the end of
+# the process that wrote it; returns (Argument, User, Integrity).
+function Wait-UpdateRecord([string]$File) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    $text = ''
+    while (-not $text.EndsWith("`r`n")) {
+        if ([DateTime]::UtcNow -gt $deadline) { throw "no record in $File within 10 s" }
+        Start-Sleep -Milliseconds 100
+        if (Test-Path -LiteralPath $File) { $text = Read-SharedText $File }
+    }
+    Say "  record: $($text.Trim())"
+    if ($text.Trim() -notmatch '^argument=(\S+) user=(.+) integrity=(\S+) pid=(\d+)$') { throw "the record cannot be read: $text" }
+    $record = [pscustomobject]@{ Argument = $Matches[1]; User = $Matches[2]; Integrity = $Matches[3] }
+    $writer = Get-Process -Id ([int]$Matches[4]) -ErrorAction SilentlyContinue
+    if ($writer) {
+        try { if (-not $writer.WaitForExit(10000)) { throw 'the recorded process still runs after 10 s' } } finally { $writer.Dispose() }
+    }
+    return $record
+}
+
+# Removes the record folders this script made, each by its own path.
+function Remove-UpdateRecords {
+    foreach ($dir in $script:RecordDirs) { if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force } }
+    $script:RecordDirs.Clear()
+}
+
 # One RM_PROCESS_INFO record's values for Set-HolderRecords. Process id 0
 # by default: Setup then never opens a process to read its path, so a
 # record stands for another program whatever runs on the machine.
@@ -531,12 +647,15 @@ function Clear-TreeForRemoval([string]$Path) {
 }
 
 # Forces the machine to the state with no Garim, whatever an earlier test
-# left: releases the holders this script started (first, so nothing it
-# removes is held), ends leftover copies of the uninstallers this script
-# started, makes the directory's tree safe to remove, runs an installed
-# uninstaller, then removes what remains directly.
+# left: releases the holders and ends the stand-ins this script started
+# (first, so nothing it removes is held), removes its record folders, ends
+# leftover copies of the uninstallers this script started, makes the
+# directory's tree safe to remove, runs an installed uninstaller, then
+# removes what remains directly.
 function Reset-Machine {
     Stop-Holders
+    Stop-StandIns
+    Remove-UpdateRecords
     foreach ($parent in $script:UninstallerIds) {
         Get-CimInstance Win32_Process -Filter "Name = '_unins.tmp' AND ParentProcessId = $parent" | ForEach-Object {
             Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
@@ -1214,6 +1333,8 @@ function Invoke-FullRun {
     $nativeHolder = Join-Path $FiltersBuild "$nativeTree\Release\garim-test-holder.exe"
     $blankHolder = Join-Path $FiltersBuild "$nativeTree\Release\garim-test-holder-blank.exe"
     $bareHolder = Join-Path $FiltersBuild "$nativeTree\Release\garim-test-holder-bare.exe"
+    # The update stand-in (CMakeLists.txt), staged as the host.
+    $updateStandIn = Join-Path $FiltersBuild "$nativeTree\Release\garim-update-stand-in.exe"
     $x86Holder = Join-Path $FiltersBuild 'x86\Release\garim-test-holder.exe'
     $nativeFilter = Join-Path $InstallDir "filters\$(Get-NativeFilterName $Arch)"
     $x86Filter = Join-Path $InstallDir 'filters\garim-camera-x86.dll'
@@ -1236,6 +1357,10 @@ function Invoke-FullRun {
     $silent = New-Variant 'test-registers-nothing' $Arch $version -TestHooks -ReplaceNative $stub
     $otherNative = Join-Path $FiltersBuild "$(Get-NativeTree $other)\Release\$(Get-NativeFilterName $other)"
     $cross = if (Test-Path -LiteralPath $otherNative) { New-Variant 'cross' $other $version } else { $null }
+    $standInLow = New-Variant 'test-stand-in-low' $Arch '0.9.0' -TestHooks -WithHost $updateStandIn
+    $standInHigh = New-Variant 'test-stand-in-high' $Arch '0.10.0' -TestHooks -WithHost $updateStandIn
+    $standInUnregistrable = New-Variant 'test-stand-in-high-unregistrable' $Arch '0.10.0' -TestHooks -WithHost $updateStandIn `
+        -ReplaceNative $textFile
     Say '::endgroup::'
 
     Invoke-Test 'a_silent_install_is_installed' {
@@ -1847,8 +1972,11 @@ function Invoke-FullRun {
     Invoke-Test 'a_higher_version_over_a_lower_is_an_upgrade' {
         Set-RuntimePrefix $RealRuntimePrefix
         Assert-ExitCode 0 (Invoke-Setup $lower.Setup)
-        Assert-ExitCode 0 (Invoke-Setup $higher.Setup)
+        $run = Invoke-Setup $higher.Setup
+        Assert-ExitCode 0 $run
         Assert-State Installed $higher.Version $higher.FileList
+        # A Setup started without the update mode starts no program.
+        Assert-LogLacks $run.Log 'garim-test-start:'
     }
 
     Invoke-Test 'a_lower_version_over_a_higher_is_refused' {
@@ -2343,6 +2471,237 @@ function Invoke-FullRun {
         $newUninstallLogs = Get-NewTempLogNames 'Uninstall Log*.txt' $uninstallLogs
         if ($newUninstallLogs.Count -gt 0) { throw "an uninstall without /LOG wrote $($newUninstallLogs -join ', ')" }
         Assert-State Absent
+    }
+
+    # --- An update started by Garim ---
+    #
+    # Garim starts Setup with /GARIMUPDATE=<event> /GARIMHOST=<its process
+    # id> in a silent run with message boxes suppressed (installer\garim.iss,
+    # UpdateMode). The stand-in, installed as garim-app.exe, makes the event
+    # and waits for it. The test build's value FirstProcessIs stands in for
+    # Inno Setup's non-elevated first process, which a Setup started from
+    # this elevated shell does not have; Setup then starts Garim in its own
+    # process, so the record says High (the row on a logged-on desktop,
+    # installer\README.md, is where the level is Medium).
+
+    # Installs the lower stand-in Setup and starts the installed stand-in.
+    function Start-InstalledStandIn([switch]$Stay) {
+        Assert-ExitCode 0 (Invoke-Setup $standInLow.Setup)
+        return Start-StandIn $installedHost -Stay:$Stay
+    }
+
+    # Runs $Setup in the update mode with the two switches; FirstProcessIs
+    # is set first unless -NoFirstProcess; -Quiet as for Invoke-Setup.
+    function Invoke-Update([string]$Setup, [string]$EventName, [string]$HostId, [switch]$NoFirstProcess, [string[]]$Quiet = @()) {
+        if (-not $NoFirstProcess) { Set-Value '64' 'SOFTWARE\GarimTest' 'FirstProcessIs' 1 }
+        return Invoke-Setup $Setup @("/GARIMUPDATE=$EventName", "/GARIMHOST=$HostId") -Quiet $Quiet
+    }
+
+    # The quiet switches Garim itself passes (ADR-0029): a progress window.
+    $GarimQuiet = @('/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+
+    Invoke-Test 'update_arguments_are_refused_unless_whole' {
+        $running = Start-InstalledStandIn
+        $id = [string]$running.Process.Id
+        # An upper-case hexadecimal digit at the end of the name.
+        $upper = $running.Event.Substring(0, $running.Event.Length - 1) + 'A'
+        Set-Value '64' 'SOFTWARE\GarimTest' 'FirstProcessIs' 1
+        # 31 and 33 digits after the prefix.
+        $short = $running.Event.Substring(0, $running.Event.Length - 1)
+        $long = $running.Event + '0'
+        $cases = @(@("/GARIMUPDATE=$($running.Event)"), @("/GARIMHOST=$id"), @("/GARIMUPDATE=$upper", "/GARIMHOST=$id"),
+            @("/GARIMUPDATE=$short", "/GARIMHOST=$id"), @("/GARIMUPDATE=$long", "/GARIMHOST=$id"),
+            @("/GARIMUPDATE=$($running.Event)", '/GARIMHOST=0'), @("/GARIMUPDATE=$($running.Event)", '/GARIMHOST=12a'),
+            @("/GARIMUPDATE=$($running.Event)", '/GARIMHOST=4294967296'))
+        foreach ($extra in $cases) {
+            $run = Invoke-Setup $standInHigh.Setup $extra
+            Assert-Refused 'update-arguments' $run
+            Assert-NotSignalled $running
+            Assert-LogLacks $run.Log 'garim-test-start:'
+        }
+    }
+
+    Invoke-Test 'a_setup_started_elevated_has_no_mode' {
+        $running = Start-InstalledStandIn
+        $run = Invoke-Update $standInHigh.Setup $running.Event $running.Process.Id -NoFirstProcess
+        Assert-Refused 'in-use' $run
+        Get-HoldersValue $run | Out-Null
+        Assert-NotSignalled $running
+        Assert-LogLacks $run.Log 'garim-test-start:'
+    }
+
+    Invoke-Test 'a_held_filter_refuses_before_the_host_is_asked' {
+        $running = Start-InstalledStandIn
+        Start-Holder $nativeHolder 'load' $nativeFilter | Out-Null
+        $run = Invoke-Update $standInHigh.Setup $running.Event $running.Process.Id
+        Assert-Refused 'in-use' $run
+        $named = @((Get-LogMessages $run.Log) | Where-Object { $_.StartsWith('garim-holders:') })
+        if ($named.Count -ne 0) { throw "the early refusal named holders: $($named -join ' | ')" }
+        Assert-LogHas $run.Log 'PrepareToInstall failed: garim-update: in-use$'
+        Assert-NotSignalled $running
+        Assert-LogLacks $run.Log 'garim-test-start:'
+    }
+
+    Invoke-Test 'a_process_that_is_not_the_installed_host_is_not_asked' {
+        $running = Start-InstalledStandIn
+        # The stand-in again, under the host's file name, from elsewhere.
+        $elsewhere = Join-Path $OutDir 'update elsewhere'
+        New-Item -ItemType Directory -Force -Path $elsewhere | Out-Null
+        $copy = Join-Path $elsewhere 'garim-app.exe'
+        Copy-Item -LiteralPath $updateStandIn -Destination $copy -Force
+        try {
+            $other = Start-StandIn $copy
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $run = Invoke-Update $standInHigh.Setup $running.Event $other.Process.Id
+            $clock.Stop()
+            Assert-Refused 'host-not-asked' $run
+            Assert-LogHas $run.Log 'garim-test-update: not-host$'
+            Assert-NotSignalled $running
+            Assert-NotSignalled $other
+            if ($clock.Elapsed.TotalSeconds -ge 10) { throw "the refusal took $([int]$clock.Elapsed.TotalSeconds) s: something was waited for" }
+            Assert-LogLacks $run.Log 'garim-test-start:'
+        } finally {
+            Stop-StandIns
+            Remove-Item -LiteralPath $copy
+        }
+    }
+
+    Invoke-Test 'a_missing_event_with_the_host_alive_is_refused' {
+        $running = Start-InstalledStandIn
+        $run = Invoke-Update $standInHigh.Setup (New-UpdateEventName) $running.Process.Id
+        Assert-Refused 'host-not-asked' $run
+        Assert-LogHas $run.Log 'garim-test-update: no-event$'
+        Assert-NotSignalled $running
+        Assert-LogLacks $run.Log 'garim-test-start:'
+    }
+
+    Invoke-Test 'a_downgrade_in_the_mode_does_not_ask_the_host' {
+        Assert-ExitCode 0 (Invoke-Setup $standInHigh.Setup)
+        $running = Start-StandIn $installedHost
+        $run = Invoke-Update $standInLow.Setup $running.Event $running.Process.Id
+        Assert-Refused 'downgrade' $run
+        Assert-NotSignalled $running
+        Assert-LogLacks $run.Log 'garim-test-start:'
+    }
+
+    Invoke-Test 'a_host_that_stays_is_asked_and_gets_a_failed_start' {
+        $running = Start-InstalledStandIn -Stay
+        $record = New-UpdateRecord
+        Set-Value '64' 'SOFTWARE\GarimTest' 'HostExitBoundMs' 3000
+        $run = Invoke-Update $standInHigh.Setup $running.Event $running.Process.Id
+        Assert-Refused 'host-stayed' $run
+        Assert-Signalled $running
+        if ($running.Process.HasExited) { throw 'the stand-in that stays has ended' }
+        Assert-LogHas $run.Log 'garim-test-start: failed$'
+        $written = Wait-UpdateRecord $record
+        if ($written.Argument -cne '--update-outcome=failed') { throw "Garim was started with $($written.Argument)" }
+    }
+
+    Invoke-Test 'a_host_that_has_gone_is_installed_over_and_nothing_is_started' {
+        Assert-ExitCode 0 (Invoke-Setup $standInLow.Setup)
+        # Ids no process has, the largest and one of ten digits with
+        # leading zeros among them: Windows cannot give their session, so
+        # Setup takes Garim for gone (garim.iss, AskHostToClose); whole
+        # arguments, so no update-arguments refusal.
+        foreach ($id in '4294967292', '4294967295', '0099999996') {
+            $run = Invoke-Update $standInHigh.Setup (New-UpdateEventName) $id
+            Assert-ExitCode 0 $run
+            Assert-LogLacks $run.Log 'garim-refusal:'
+            Assert-LogLacks $run.Log 'garim-test-start:'
+        }
+        Assert-State Installed $standInHigh.Version $standInHigh.FileList
+    }
+
+    # The stand-in has ended, but this script keeps its process object and
+    # its event (reset, so the name exists and is not set): Setup can open
+    # the ended process and must not set the event.
+    Invoke-Test 'a_host_that_has_ended_but_is_still_open_is_installed_over' {
+        $running = Start-InstalledStandIn
+        $event = [Threading.EventWaitHandle]::OpenExisting($running.Event)
+        try {
+            $event.Set() | Out-Null
+            Assert-Signalled $running
+            Assert-Ended $running
+            $event.Reset() | Out-Null
+            $run = Invoke-Update $standInHigh.Setup $running.Event $running.Process.Id
+            Assert-ExitCode 0 $run
+            Assert-State Installed $standInHigh.Version $standInHigh.FileList
+            if ($event.WaitOne(0)) { throw 'Setup set the event of a Garim that had ended' }
+            Assert-LogHas $run.Log 'garim-test-update: ended-before$'
+            Assert-LogLacks $run.Log 'garim-test-start:'
+        } finally { $event.Dispose() }
+    }
+
+    Invoke-Test 'a_host_of_another_session_is_not_opened' {
+        $running = Start-InstalledStandIn
+        # Setup's own session taken to be one no process is in.
+        Set-Value '64' 'SOFTWARE\GarimTest' 'OwnSessionIs' 65000
+        $run = Invoke-Update $standInHigh.Setup $running.Event $running.Process.Id
+        Assert-Refused 'host-not-asked' $run
+        Assert-LogHas $run.Log 'garim-test-update: other-session$'
+        Assert-LogLacks $run.Log 'garim-test-update: not-host'
+        Assert-LogLacks $run.Log 'garim-test-update: no-event'
+        Assert-NotSignalled $running
+        Assert-LogLacks $run.Log 'garim-test-start:'
+    }
+
+    Invoke-Test 'an_update_asks_the_host_installs_and_starts_garim_again' {
+        $running = Start-InstalledStandIn
+        $record = New-UpdateRecord
+        $run = Invoke-Update $standInHigh.Setup $running.Event $running.Process.Id
+        Assert-ExitCode 0 $run
+        Assert-Signalled $running
+        Assert-Ended $running
+        Assert-State Installed $standInHigh.Version $standInHigh.FileList
+        Assert-LogHas $run.Log 'garim-test-start: installed$'
+        $written = Wait-UpdateRecord $record
+        if ($written.Argument -cne '--update-outcome=installed') { throw "Garim was started with $($written.Argument)" }
+        "  Garim was started again as $($written.User) at integrity $($written.Integrity)"
+    }
+
+    Invoke-Test 'an_update_with_garims_own_arguments_installs' {
+        $running = Start-InstalledStandIn
+        $record = New-UpdateRecord
+        $run = Invoke-Update $standInHigh.Setup $running.Event $running.Process.Id -Quiet $GarimQuiet
+        Assert-ExitCode 0 $run
+        Assert-Signalled $running
+        Assert-Ended $running
+        Assert-State Installed $standInHigh.Version $standInHigh.FileList
+        $written = Wait-UpdateRecord $record
+        if ($written.Argument -cne '--update-outcome=installed') { throw "Garim was started with $($written.Argument)" }
+    }
+
+    # The reader holds the host's file with read sharing only; the stand-in
+    # starts from it all the same, and Setup's last probe finds it held.
+    Invoke-Test 'a_reader_of_the_host_file_after_the_signal_ends_in_use' {
+        Assert-ExitCode 0 (Invoke-Setup $standInLow.Setup)
+        Start-Holder $nativeHolder 'read' $installedHost | Out-Null
+        $running = Start-StandIn $installedHost
+        $record = New-UpdateRecord
+        $run = Invoke-Update $standInHigh.Setup $running.Event $running.Process.Id
+        Assert-Refused 'in-use' $run
+        Get-HoldersValue $run | Out-Null
+        Assert-Signalled $running
+        Assert-Ended $running
+        Assert-LogHas $run.Log 'garim-test-start: in-use$'
+        $written = Wait-UpdateRecord $record
+        if ($written.Argument -cne '--update-outcome=in-use') { throw "Garim was started with $($written.Argument)" }
+        Stop-Holders
+        Assert-State Installed $standInLow.Version $standInLow.FileList
+    }
+
+    # A start that read CopyStarted, which is set when the copy begins,
+    # would say installed here.
+    Invoke-Test 'a_failed_install_after_the_signal_starts_garim_with_failed' {
+        $running = Start-InstalledStandIn
+        $record = New-UpdateRecord
+        $run = Invoke-Update $standInUnregistrable.Setup $running.Event $running.Process.Id
+        Assert-Signalled $running
+        Assert-Ended $running
+        Assert-FailedDuringInstall $run
+        Assert-LogHas $run.Log 'garim-test-start: failed$'
+        $written = Wait-UpdateRecord $record
+        if ($written.Argument -cne '--update-outcome=failed') { throw "Garim was started with $($written.Argument)" }
     }
 
     # --- Microsoft's runtime package: what runs without the button ---
