@@ -5657,7 +5657,8 @@ impl App {
     /// after the question was first painted in a focused window
     /// ([`armed`]), as the confirmation holds its risky button. It appears
     /// whole, without egui's fade, so that the frame from which the delay
-    /// counts shows all of it. "Keep using Garim", Escape and
+    /// counts shows all of it; its scrim ([`chrome::scrim`]) is painted at
+    /// full strength at once, as the dialog is. "Keep using Garim", Escape and
     /// a click on the backdrop (`ModalResponse::should_close`) close it and
     /// change nothing else; "Quit anyway" quits ([`App::quit_anyway`]). It
     /// stays when the reader leaves: the user answers it. The state strip
@@ -5680,10 +5681,16 @@ impl App {
         let area = Modal::default_area(id)
             .fade_in(false)
             .accessible_name(texts.title.as_str());
-        let response = Modal::new(id).area(area).show(ctx, |ui| {
-            let state = (&mut question.focus_pending, &mut question.arming);
-            confirm_body(ui, id, &texts, state, now)
-        });
+        let slot = chrome::reserve_scrim(ctx, area.layer());
+        let system = self.system;
+        let response = Modal::new(id)
+            .area(area)
+            .backdrop_color(egui::Color32::TRANSPARENT)
+            .show(ctx, |ui| {
+                chrome::scrim(ui, slot, system);
+                let state = (&mut question.focus_pending, &mut question.arming);
+                confirm_body(ui, id, &texts, state, now)
+            });
         cancel_arrow_focus(ctx);
         let (keep, quit) = response.inner;
         if quit {
@@ -5699,11 +5706,13 @@ impl App {
     /// choice); the first, Escape and a click on the backdrop keep the cover.
     /// The dialog appears whole, without egui's fade, as Chromium's autofill
     /// popup appears with no animation (`popup_base_view.cc`) before its own
-    /// delay runs: the frame from which the delay counts shows all of it.
-    /// 그대로 보여주기 is disabled for [`CONFIRM_ARMS_AFTER`] after the dialog
-    /// is first painted in a focused window ([`armed`]), as Firefox holds the accept
-    /// button of its security-sensitive prompts for a delay, while Cancel
-    /// stays enabled: egui attributes a press from the previous pass's
+    /// delay runs: the frame from which the delay counts shows all of it,
+    /// and its scrim ([`chrome::scrim`]) is painted at full strength at
+    /// once, as the dialog is. 그대로 보여주기 is disabled for
+    /// [`CONFIRM_ARMS_AFTER`] after the dialog is first painted in a
+    /// focused window ([`armed`]), as Firefox holds the accept button of
+    /// its security-sensitive prompts for a delay, while Cancel stays
+    /// enabled: egui attributes a press from the previous pass's
     /// widgets, so a click can only come from a press made after the
     /// button was enabled. When the window loses focus the confirmation
     /// closes, keeping the cover, so the click that brings the window back
@@ -5755,10 +5764,16 @@ impl App {
         let area = Modal::default_area(id)
             .fade_in(false)
             .accessible_name(texts.title.as_str());
-        let response = Modal::new(id).area(area).show(ctx, |ui| {
-            let state = (&mut confirm.focus_pending, &mut confirm.arming);
-            confirm_body(ui, id, &texts, state, now)
-        });
+        let slot = chrome::reserve_scrim(ctx, area.layer());
+        let system = self.system;
+        let response = Modal::new(id)
+            .area(area)
+            .backdrop_color(egui::Color32::TRANSPARENT)
+            .show(ctx, |ui| {
+                chrome::scrim(ui, slot, system);
+                let state = (&mut confirm.focus_pending, &mut confirm.arming);
+                confirm_body(ui, id, &texts, state, now)
+            });
         cancel_arrow_focus(ctx);
         let (keep, show) = response.inner;
         if show {

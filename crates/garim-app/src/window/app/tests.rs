@@ -1261,11 +1261,10 @@ fn the_edge_is_painted_over_the_screens_content() {
 }
 
 /// A dialog's backdrop lies above the edge and dims it with the rest: the
-/// edge is painted before the modal's scrim (egui's `Modal`: black at
-/// alpha 100, as in `the_dialogs_first_visible_frame_is_whole`).
+/// edge is painted before the dialog's scrim (`chrome::SCRIM`).
 #[test]
 fn the_edge_lies_under_a_dialogs_backdrop() {
-    let scrim = Color32::from_black_alpha(100);
+    let scrim = chrome::SCRIM;
     let theme = egui::Theme::Light;
     let ctx = themed();
     ctx.set_theme(theme);
@@ -1279,6 +1278,155 @@ fn the_edge_lies_under_a_dialogs_backdrop() {
         .position(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == scrim));
     let backdrop = backdrop.unwrap_or_else(|| panic!("no backdrop"));
     assert!(edge < backdrop, "{edge} >= {backdrop}");
+}
+
+// A dialog's scrim (`chrome::scrim`).
+
+/// An app on `system` in `theme` with the dialog whose risky button is
+/// `risky` open and not yet drawn: the quit question over the main screen,
+/// the confirmation over Settings, opened by a click on its row.
+fn dialog_on(system: System, theme: egui::Theme, risky: &str) -> (egui::Context, App) {
+    let ctx = themed();
+    ctx.set_theme(theme);
+    let mut app = app(system);
+    if risky == "tray-quit-ask-quit" {
+        app.quit_question = Some(question(String::new(), true));
+    } else {
+        app.set_screen(&ctx, Screen::Settings);
+        pass_of(&ctx, &mut app);
+        choose_item(&ctx, &mut app, AS_IS_ID);
+        assert!(app.confirm.is_some(), "no confirmation");
+    }
+    (ctx, app)
+}
+
+/// How many shapes of `tree`, at any depth, are rects filled with the
+/// scrim's colour.
+fn scrim_count(tree: &Tree) -> usize {
+    every_shape(tree)
+        .into_iter()
+        .filter(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == chrome::SCRIM))
+        .count()
+}
+
+/// The rects `tree` paints filled with the scrim's colour as shapes of
+/// their own, each with the clip it was painted under.
+fn scrims(tree: &Tree) -> Vec<(&egui::epaint::RectShape, Rect)> {
+    tree.shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(rect) if rect.fill == chrome::SCRIM => {
+                Some((rect, clipped.clip_rect))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// In a dialog's first visible frame the one scrim covers the window's
+/// rect (the base's) with the window's corners, 12 points where Garim
+/// rounds the window and none on macOS, under a clip that holds the whole
+/// window: the window's transparent corners are not dimmed.
+#[test]
+fn a_dialogs_scrim_has_the_windows_shape() {
+    let systems = [
+        (System::Windows, 12),
+        (System::Linux, 12),
+        (System::Macos, 0),
+    ];
+    for (system, radius) in systems {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            for risky in RISKY_BUTTONS {
+                let view = format!("{system:?} {theme:?} {risky}");
+                let (ctx, mut app) = dialog_on(system, theme, risky);
+                let tree = shown_twice(&ctx, |ui| app.both(ui));
+                assert!(
+                    app.quit_question.is_some() || app.confirm.is_some(),
+                    "{view}: closed"
+                );
+                let base = base_rect(&tree).unwrap_or_else(|| panic!("{view}: no base"));
+                assert_eq!(scrim_count(&tree), 1, "{view}");
+                let [(scrim, clip)] = scrims(&tree)[..] else {
+                    panic!("{view}: the scrim is not a shape of its own");
+                };
+                assert_eq!(scrim.rect, base, "{view}");
+                let corners = egui::CornerRadius::same(radius);
+                assert_eq!(scrim.corner_radius, corners, "{view}");
+                assert!(clip.contains_rect(base), "{view}: {clip:?} {base:?}");
+            }
+        }
+    }
+}
+
+/// Where the scrim lies among `tree`'s shapes ([`every_shape`]'s order).
+fn scrim_at(tree: &Tree) -> Option<usize> {
+    every_shape(tree)
+        .into_iter()
+        .position(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == chrome::SCRIM))
+}
+
+/// Whether `tree` paints a rect filled with `fill` after its `at`th shape.
+fn filled_after(tree: &Tree, at: usize, fill: Color32) -> bool {
+    every_shape(tree)
+        .into_iter()
+        .skip(at + 1)
+        .any(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == fill))
+}
+
+/// The scrim dims the window's edge and lies under the dialog's own fill
+/// (egui's `window_fill`), as egui's backdrop did.
+#[test]
+fn the_scrim_lies_under_the_dialog_and_over_the_edge() {
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        for risky in RISKY_BUTTONS {
+            let view = format!("{theme:?} {risky}");
+            let (ctx, mut app) = dialog_on(System::Windows, theme, risky);
+            let fill = ctx.style_of(theme).visuals.window_fill();
+            let tree = shown_twice(&ctx, |ui| app.both(ui));
+            let edge = the_edge(&tree, theme, &view);
+            let scrim = scrim_at(&tree).unwrap_or_else(|| panic!("{view}: no scrim"));
+            assert!(edge < scrim, "{view}: {edge} >= {scrim}");
+            assert!(
+                filled_after(&tree, scrim, fill),
+                "{view}: no dialog over it"
+            );
+        }
+    }
+}
+
+/// egui lays a new dialog out invisibly in its first frame: the scrim is
+/// not painted without the dialog, and in the next frame it comes with
+/// the dialog's fill over it.
+#[test]
+fn a_new_dialogs_measuring_pass_paints_no_scrim() {
+    let theme = egui::Theme::Light;
+    for system in SYSTEMS {
+        for risky in RISKY_BUTTONS {
+            let view = format!("{system:?} {risky}");
+            let (ctx, mut app) = dialog_on(system, theme, risky);
+            let fill = ctx.style_of(theme).visuals.window_fill();
+            let measuring = frame(&ctx, Vec::new(), |ui| app.both(ui));
+            assert_eq!(scrim_count(&measuring), 0, "{view}: a scrim");
+            assert!(!filled_after(&measuring, 0, fill), "{view}: a dialog");
+            let shown = frame(&ctx, Vec::new(), |ui| app.both(ui));
+            let scrim = scrim_at(&shown).unwrap_or_else(|| panic!("{view}: no scrim"));
+            assert!(
+                filled_after(&shown, scrim, fill),
+                "{view}: no dialog over it"
+            );
+        }
+    }
+}
+
+#[test]
+fn no_scrim_without_a_dialog() {
+    for system in SYSTEMS {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            for (view, tree) in edge_views(system, theme) {
+                assert_eq!(scrim_count(&tree), 0, "{system:?} {theme:?} {view}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -3545,12 +3693,11 @@ fn an_accessibility_click_counts_only_from_the_pass_that_arms() {
 }
 
 /// The first frame in which the dialog is seen shows it whole: its scrim
-/// at the modal's full backdrop colour (egui's `Modal`: black at alpha
-/// 100) and, after it, the dialog's own fill at full alpha, not part way
-/// through a fade.
+/// at full strength (`chrome::SCRIM`) and, after it, the dialog's own fill
+/// at full alpha, not part way through a fade.
 #[test]
 fn the_dialogs_first_visible_frame_is_whole() {
-    let scrim = Color32::from_black_alpha(100);
+    let scrim = chrome::SCRIM;
     for risky in RISKY_BUTTONS {
         let (ctx, mut app) = with_dialog(risky);
         let fill = ctx.style_of(egui::Theme::Light).visuals.window_fill();
@@ -7687,6 +7834,26 @@ fn losing_focus_closes_the_confirmation_as_keep() {
     assert!(!app.refocus_face_lost, "the group is refocused later");
     assert_eq!(app.saved.user, UserSettings::default());
     assert_eq!(next_start(&app, &seen), settings());
+}
+
+/// A confirmation closed by a focus loss leaves nothing behind that keeps
+/// it from opening again: with the focus back, the row's next click opens
+/// it, and it is drawn, scrim and title, once egui has laid it out.
+#[test]
+fn the_confirmation_opens_again_after_a_focus_loss_closed_it() {
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    open_confirmation(&ctx, &mut app);
+    let unfocused = input_focused(Some(true), false, Some(false), Vec::new());
+    let _ = ctx.run_logic(&unfocused, |ctx| app.on_logic(ctx, rig_pass()));
+    assert!(app.confirm.is_none(), "the focus loss left it open");
+    let back = vec![Event::WindowFocused(true)];
+    let focused = input_focused(Some(true), false, Some(true), back);
+    let _ = ctx.run_ui(focused, |ui| app.both(ui));
+    pass_of(&ctx, &mut app);
+    let tree = open_confirmation(&ctx, &mut app);
+    let title = app.strings.label(settings_view::CONFIRM_TITLE_ID);
+    assert!(tree.texts().contains(&title), "the dialog is not drawn");
+    assert!(scrim_at(&tree).is_some(), "no scrim");
 }
 
 /// The window loses focus while it is not drawn: only a logic pass runs.
