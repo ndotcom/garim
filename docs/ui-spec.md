@@ -1253,9 +1253,9 @@ pull request #912; until then Quit in the tray was refused with one
 button, and the dialog closed by itself). While an application is known to
 be reading Garim Camera and Garim's loop is running or starting, Quit in
 the tray, a window close that quits (Command-W included), and the set-up
-screen's buttons that quit ("Restart Garim", "Move to Applications") bring
-the window to the front (a hidden or minimised one is shown; the close is
-cancelled) and ask in a dialog inside the window: "가림을 종료할까요?" /
+screens' buttons that quit (on the restart, still-missing,
+move-to-Applications and restart-failed screens) show the window (a hidden
+or minimised one is shown and restored; the close is cancelled) and ask in a dialog inside the window: "가림을 종료할까요?" /
 "Quit Garim?", with the sentence "Zoom에서 Garim Camera를 쓰고 있어요. 가림을
 종료하면 그 앱에 내 비디오가 더는 나가지 않아요." / "Zoom is using Garim
 Camera. If you quit Garim, that app no longer gets your video." (the app's
