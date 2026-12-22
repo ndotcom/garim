@@ -768,9 +768,10 @@ mod tests {
         assert_only(&lines, &allowed, "`take_instance_lock` before the lock");
     }
 
-    /// eframe's winit and the direct line `garim-app` names for its macOS
-    /// event-loop option must stay one crate: two would give the option to
-    /// an event loop eframe never builds.
+    /// eframe's winit and the direct lines `garim-app` names for its macOS
+    /// event-loop option and its Windows call on the window must stay one
+    /// crate: two would give the option to an event loop eframe never
+    /// builds, and the call to a window type eframe never makes.
     #[test]
     fn the_lock_holds_one_winit() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
@@ -783,8 +784,38 @@ mod tests {
             .count();
         assert_eq!(
             entries, 1,
-            "Cargo.lock must hold exactly one winit: eframe's and garim-app's direct line must stay one crate"
+            "Cargo.lock must hold exactly one winit: eframe's and garim-app's direct lines (the macOS event-loop option, the Windows call on the window) must stay one crate"
         );
+    }
+
+    /// `platform::clear_undecorated_shadow` rests on what these two versions
+    /// do (where egui-winit sets the undecorated shadow, how winit's handler
+    /// moves the client area); a new version is read again before it is
+    /// taken.
+    #[test]
+    fn the_lock_holds_the_versions_the_window_was_read_against() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let pinned = [
+            (
+                "name = \"egui-winit\"",
+                "version = \"0.37.0\"",
+                "egui-winit changed: read again where it sets winit's undecorated shadow (create_winit_window_attributes and the Decorations command), then update this version; see platform::clear_undecorated_shadow",
+            ),
+            (
+                "name = \"winit\"",
+                "version = \"0.30.13\"",
+                "winit changed: read its Windows WM_NCCALCSIZE handler again (the undecorated shadow's one-pixel move), then update this version; see platform::clear_undecorated_shadow",
+            ),
+        ];
+        for (name, version, message) in pinned {
+            let at: Vec<usize> = (0..lines.len()).filter(|&i| lines[i] == name).collect();
+            assert_eq!(at.len(), 1, "{message}");
+            assert_eq!(lines.get(at[0] + 1), Some(&version), "{message}");
+        }
     }
 
     /// `text` without `//` comments and whitespace, cut at `#[cfg(test)]`
@@ -1874,6 +1905,27 @@ mod tests {
         let in_examples = occurrences_in("examples", entry);
         let lockstep_start = [(String::from("replay_measure/main.rs"), 1)];
         assert_eq!(in_examples, lockstep_start.into(), "{in_examples:?}");
+    }
+
+    /// egui-winit sets winit's undecorated-shadow flag again on a decorations
+    /// command and for every new viewport's window, while
+    /// `platform::clear_undecorated_shadow` clears it once, at creation. So
+    /// the crate sends no decorations command, opens no second viewport, and
+    /// sets decorations once, in `window/chrome.rs`'s builder. The names are
+    /// assembled with `concat!` so this test's own text does not count.
+    #[test]
+    fn garim_never_sets_its_windows_decorations_again() {
+        for needle in [
+            concat!("show_viewport", "_deferred"),
+            concat!("show_viewport", "_immediate"),
+            concat!("Decorations", "("),
+        ] {
+            let found = occurrences_in_src(needle);
+            assert!(found.is_empty(), "{needle}: {found:?}");
+        }
+        let builder = occurrences_in_src(concat!("with_decorations", "("));
+        let once_in_chrome = [(String::from("window/chrome.rs"), 1)];
+        assert_eq!(builder, once_in_chrome.into(), "{builder:?}");
     }
 
     #[test]

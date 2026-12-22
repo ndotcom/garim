@@ -948,6 +948,9 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             // this is the first moment the window is known to be open.
             mark_opened(seen);
             install_theme(&cc.egui_ctx, &parts);
+            // Before any step that can fail, so the window is drawn whatever
+            // fails later (see the function for why the flag must go).
+            platform::clear_undecorated_shadow(cc);
             let timing = Timing {
                 stall_bound: platform::stall_bound(platform::SYSTEM),
                 reader_gone_after: platform::reader_gone_after(platform::SYSTEM),
