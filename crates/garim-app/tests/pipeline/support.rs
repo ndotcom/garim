@@ -2637,22 +2637,27 @@ pub enum SegmentStep {
 }
 
 /// The probability [`SegmentStep::Pattern`] writes at index `i` for a
-/// segmenter of `kind`: vertical stripes of 1.0 and 0.0 by the plane's
-/// column, 16 texels wide for landscape and 24 for multiclass, ones first.
-/// Coarse because the matte's shaping fills dips and gaps up to two texels
-/// wide and takes one texel off every edge: a finer pattern comes out
-/// uniform and the two kinds' mattes alike. These stripes come out of it
-/// one texel narrower on each inner side (landscape ones at 0..=14,
-/// 33..=46, ..., 225..=238; multiclass at 0..=22, 49..=70, ..., 241..=255)
-/// and, being 0 and 1, the blur and the bounds keep them sharp (0.75 at a
-/// stripe's edge texel is 255, 0.25 beside it 0): column 20, for one, is
+/// segmenter of `kind`: a checkerboard of 1.0 and 0.0 by the plane's
+/// column (`i % width`) and row (`i / width`), squares of 16 texels for
+/// landscape and 24 for multiclass, ones in the top-left square. By row as
+/// well as column, so that a matte whose rows are mixed up (a wrong row
+/// index or height when it is scaled) changes the picture. Coarse because
+/// the matte's shaping fills dips and gaps of a few texels and takes one
+/// texel off every edge: a finer pattern comes out uniform and the two
+/// kinds' mattes alike. The closing gives the board back unchanged (where
+/// two squares of ones meet at a corner the maximum fills the two zeros
+/// there, and the minimum empties them again from the zeros beside them);
+/// the erosion takes one texel off every inner side of each square of
+/// ones and keeps the plane's border rows and columns. Being 0 and 1, the
+/// blur and the bounds keep the squares sharp: texel (20, 0), for one, is
 /// 0 in the landscape matte and 255 in the multiclass one.
 pub fn pattern_for(kind: SegmenterKind, i: usize) -> f32 {
-    let stripe = match kind {
+    let square = match kind {
         SegmenterKind::Landscape => 16,
         SegmenterKind::Multiclass => 24,
     };
-    if (i % kind.width() / stripe).is_multiple_of(2) {
+    let (column, row) = (i % kind.width(), i / kind.width());
+    if (column / square + row / square).is_multiple_of(2) {
         1.0
     } else {
         0.0

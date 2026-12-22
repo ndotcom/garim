@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The per-plane steps of the background matte (ADR-0028): the blur of a
-//! run's probability plane and the smoothstep that makes the matte's bytes.
+//! The per-plane steps of the background matte (ADR-0028): the closing and
+//! erosion of a run's probability plane, its blur, and the smoothstep that
+//! makes the matte's bytes.
 //! Each works in place on one plane and allocates nothing.
 //!
 //! The file names no `super::` or `crate::` path, so that a benchmark can
@@ -31,16 +32,16 @@ pub(super) fn matte_alpha(probabilities: &[f32], alpha: &mut [u8], (low, high): 
 /// row, in place with the 3 x 3 binomial kernel (1 2 1 across, then down;
 /// past the plane's edges its edge values repeat), so the smoothstep that
 /// follows draws a ramp rather than a step (ADR-0028, amendment of
-/// 2026-12-18). First every value is cleaned: NaN and every value at or
-/// below 0 become +0.0, and the rest are clamped to 1 (so +inf 1), which is what
-/// [`matte_alpha`] makes of them anyway; the passes then neither overflow
-/// nor make a value that is not finite. Two rows of `SEGMENT_WIDTH` on the
-/// stack hold the row above's and the current row's probabilities, only
-/// for the call; nothing is allocated or kept. A plane that is empty, wider
-/// than `SEGMENT_WIDTH`, or whose slice is not `width * height` long is
-/// the caller's error: a debug build asserts it; a release build leaves
-/// the slice as it is (the smoothstep then reads it unblurred), never a
-/// panic.
+/// 2026-12-18). First every value is cleaned (see `clean`): NaN and every
+/// value at or below 0 become +0.0, and every value above 1, +inf among
+/// them, becomes 1.0. [`matte_alpha`] would read them the same way, and the
+/// passes then neither overflow nor make a value that is not finite. Two
+/// rows of `SEGMENT_WIDTH` on the stack hold the row above's and the
+/// current row's probabilities, only for the call; nothing is allocated or
+/// kept. A plane that is empty, wider than `SEGMENT_WIDTH`, or whose slice
+/// is not `width * height` long is the caller's error: a debug build
+/// asserts it; a release build leaves the slice as it is (the smoothstep
+/// then reads it unblurred), never a panic.
 pub(super) fn blur_probabilities(probabilities: &mut [f32], width: usize, height: usize) {
     const {
         assert!(SegmenterKind::Landscape.width() <= SEGMENT_WIDTH);
@@ -82,17 +83,19 @@ pub(super) fn blur_probabilities(probabilities: &mut [f32], width: usize, height
 /// 3 x 3 minimum, and a second 3 x 3 minimum, each over the texels that
 /// exist (the plane's border repeated, so a person who reaches the frame's
 /// edge is neither cut nor grown there). The first two fill dips and gaps
-/// up to two texels wide and put every other edge back where it was; the
-/// third moves the person's outline one texel in, so that the camera's own
-/// mixed pixels along it are not kept. What it costs, both ways: a part of
-/// the person up to two texels wide that the closing does not join to
-/// something is not drawn, and a background gap up to two texels wide
-/// between parts of the person is. Cleans first (see `clean`): a maximum
-/// or minimum would pass a NaN by. One row of `SEGMENT_WIDTH` on the stack,
-/// only for the call; nothing is allocated or kept. A plane that is empty,
-/// wider than `SEGMENT_WIDTH`, or whose slice is not `width * height` long
-/// is the caller's error: a debug build asserts it; a release build leaves
-/// the slice as it is, never a panic.
+/// and put every other edge back where it was; the third moves the
+/// person's outline one texel in, so that the camera's own mixed pixels
+/// along it are not kept. What it costs, both ways: a part of the person
+/// that the closing does not join to something is not drawn, and a
+/// background gap between parts of the person is, each when it is up to
+/// two texels wide along a row or a column, or, at 45 degrees, up to four
+/// texels along a row (about 2.8 texels across), because the window is a
+/// square. Cleans first (see `clean`): a maximum or minimum would pass a
+/// NaN by. One row of `SEGMENT_WIDTH` on the stack, only for the call;
+/// nothing is allocated or kept. A plane that is empty, wider than
+/// `SEGMENT_WIDTH`, or whose slice is not `width * height` long is the
+/// caller's error: a debug build asserts it; a release build leaves the
+/// slice as it is, never a panic.
 pub(super) fn close_then_erode(probabilities: &mut [f32], width: usize, height: usize) {
     debug_assert!(width > 0 && height > 0 && width <= SEGMENT_WIDTH);
     debug_assert_eq!(probabilities.len(), width * height);

@@ -662,8 +662,8 @@ impl fmt::Debug for MatteStore {
 
 /// The smoothstep's bounds (ADR-0028, item 7): at or below the lower a
 /// model pixel is background, at or above the upper the person. The pair
-/// was measured for both model kinds at the knee between a firm halo
-/// around the person and the loss of the person's narrow parts (ADR-0028).
+/// was chosen with the erosion from measurements over twenty replays on
+/// both model kinds (ADR-0028, the amendment on the matte's chain).
 const SMOOTHSTEP_LOW: f32 = 0.30;
 const SMOOTHSTEP_HIGH: f32 = 0.55;
 
@@ -758,8 +758,8 @@ pub(super) struct MatteBuffers {
     /// `SEGMENT_MAX_INPUT_LEN` values; all zero whenever the thread waits.
     own: Box<[f32]>,
     /// `SEGMENT_MAX_LEN` values; the last run's probabilities in its
-    /// kind's leading part, blurred in place after the run
-    /// ([`blur_probabilities`]).
+    /// kind's leading part, shaped and blurred in place after the run
+    /// ([`close_then_erode`], then [`blur_probabilities`]).
     probabilities: Box<[f32]>,
     /// The mattes written from the probabilities, one of each kind's size,
     /// then stored.
@@ -2060,6 +2060,52 @@ mod tests {
         );
     }
 
+    /// A 24 x 24 plane with a band at 45 degrees: the texels with
+    /// 1 <= x - y <= `k`, `k` of them in each row (about k / 1.41 across).
+    /// Row 12 is three passes away from every border, so only the band
+    /// counts there.
+    fn diagonal_band(k: usize, band: f32, rest: f32) -> Vec<f32> {
+        let in_band = move |x: usize, y: usize| (1..=k).contains(&x.wrapping_sub(y));
+        plane(24, 24, move |x, y| if in_band(x, y) { band } else { rest })
+    }
+
+    /// How many texels of row 12 of a shaped 24 x 24 plane hold `value`.
+    fn in_row_twelve(input: Vec<f32>, value: f32) -> usize {
+        shaped(input, 24, 24)[12 * 24..13 * 24]
+            .iter()
+            .filter(|&&v| v == value)
+            .count()
+    }
+
+    /// The 3 x 3 window around a texel at d = x - y reaches the texels at
+    /// d - 2 to d + 2 (its corners (x + 1, y - 1) and (x - 1, y + 1)), so
+    /// along a 45-degree band a pass reaches two texels each way in a row.
+    /// A band of zeros at 1 <= d <= 4 in ones: the maximum keeps a zero
+    /// only where d - 2..=d + 2 lies in 1..=4, which is nowhere (it needs
+    /// five), so the closing fills it and the erosion of ones is ones:
+    /// none in row 12. At 1 <= d <= 5: the maximum keeps d = 3 alone, the
+    /// minimum spreads it back to 1..=5, and the erosion to -1..=7: nine
+    /// zeros in row 12 (x 11..=19). Along a row or column the same closing
+    /// fills two texels and leaves a third.
+    #[test]
+    fn a_diagonal_gap_fills_up_to_four_texels_a_row() {
+        assert_eq!(in_row_twelve(diagonal_band(4, 0.0, 1.0), 0.0), 0);
+        assert_eq!(in_row_twelve(diagonal_band(5, 0.0, 1.0), 0.0), 9);
+    }
+
+    /// A band of ones at 1 <= d <= `k` (d = x - y) on zeros: the maximum
+    /// grows it to -1..=k + 2 (every window there reaches a one two texels
+    /// along), the minimum takes it back to 1..=k, and the erosion keeps a
+    /// one only where d - 2..=d + 2 lies in 1..=k: 3..=k - 2, so k - 4
+    /// texels a row. Four: none in row 12; five: one (d = 3); six: two
+    /// (d = 3, 4).
+    #[test]
+    fn a_diagonal_bar_goes_up_to_four_texels_a_row() {
+        assert_eq!(in_row_twelve(diagonal_band(4, 1.0, 0.0), 1.0), 0);
+        assert_eq!(in_row_twelve(diagonal_band(5, 1.0, 0.0), 1.0), 1);
+        assert_eq!(in_row_twelve(diagonal_band(6, 1.0, 0.0), 1.0), 2);
+    }
+
     /// The cleaning comes before the maximum and minimum, asserted on
     /// `close_then_erode`'s own output (the blur would clean again), on a
     /// 12 x 12 plane with a 3 x 3 block at x, y 5..=7:
@@ -2092,6 +2138,49 @@ mod tests {
         }
         let nan = shaped(vec![f32::NAN; n * n], n, n);
         assert_eq!(bits(&nan), vec![0_u32; n * n]);
+    }
+
+    /// `close_then_erode` on the landscape kind's part of a full buffer
+    /// reads and writes that part only. The part holds a column edge of
+    /// 0.25 and 0.625 down to its last row; past it the buffer holds 1.0
+    /// in one run and 0.0 in the other. The part's result is the plain
+    /// definition of the part alone, bit for bit, and the texels past it
+    /// are untouched, in both runs. Run over two rows more, the 0.0 run
+    /// would fail: the maximum leaves those rows 0, the minimum makes row
+    /// 144 0, and the erosion makes the part's last row 0 throughout. (The
+    /// 1.0 run would not: the maximum lifts row 143 to 1.0, and the minimum
+    /// takes it back to the row above's values; it is there for a reach
+    /// that a maximum would show and a minimum would not.)
+    #[test]
+    fn the_shaping_reads_nothing_past_the_kinds_part() {
+        let kind = SegmenterKind::Landscape;
+        let (length, width, height) = (kind.len(), kind.width(), kind.height());
+        for past in [0.0_f32, 1.0] {
+            let input: Vec<f32> = (0..SEGMENT_MAX_LEN)
+                .map(|i| if i < length { landscape_edge(i) } else { past })
+                .collect();
+            let mut buffer = input.clone();
+            close_then_erode(&mut buffer[..length], width, height);
+            // Counts rather than the planes, so that a failure stays readable.
+            let differing = |a: &[f32], b: &[f32]| {
+                bits(a)
+                    .iter()
+                    .zip(bits(b))
+                    .filter(|(x, y)| **x != *y)
+                    .count()
+            };
+            let reference = plain_close_then_erode(&input[..length], width, height);
+            assert_eq!(
+                differing(&buffer[..length], &reference),
+                0,
+                "texels of the part unlike the reference, {past} past it"
+            );
+            assert_eq!(
+                differing(&buffer[length..], &input[length..]),
+                0,
+                "texels past the part changed, {past} past it"
+            );
+        }
     }
 
     // --- The matte thread ---
@@ -2756,18 +2845,24 @@ mod tests {
         );
     }
 
-    /// A landscape run whose buffer holds 1.0 past the kind's part gives
-    /// the same matte as one with 0.25 there: every pass, the closing and
-    /// erosion's and the blur's, reads within the kind's plane only. A blur
-    /// that read a row past would draw 147 and 236 into the bottom row
-    /// under 1.0 ([`landscape_edge_ones_past`]). A closing and erosion run
-    /// over the rows past would not show under 1.0 (its maximum lifts those
-    /// rows), but under 0.25: the minimum would make row 144 0.25, the
-    /// erosion row 143 0.25 throughout, and the bottom row would read 5 at
-    /// column 129 ((0.53125 + 3 * 0.25) / 4 = 0.3203125, 4.78) and 21 from
-    /// 130 on ((0.625 + 3 * 0.25) / 4 = 0.34375), so the two runs differ.
+    /// Through the step, no pass reads past the kind's part: two landscape
+    /// runs, one whose buffer holds 1.0 past the part
+    /// ([`landscape_edge_ones_past`]) and one 0.25 ([`landscape_edge`]),
+    /// both give the hand-worked matte. The part's own texels are 0.25 and
+    /// 0.625 down to its last row, so a value read from past it changes
+    /// that row. A blur that read a row past would draw 147 and 236 into
+    /// the bottom row under 1.0. A closing and erosion that ran over the
+    /// rows past would not show under 1.0 (its maximum lifts those rows)
+    /// but under 0.25: the minimum would make row 144 0.25 throughout, the
+    /// erosion row 143, and the bottom row would read 5 at column 129
+    /// ((0.53125 + 3 * 0.25) / 4 = 0.3203125, 4.78) and 21 from 130 on
+    /// ((0.625 + 3 * 0.25) / 4 = 0.34375), where the part alone gives 251
+    /// and 255.
+    /// The part holds 0.25 and 0.625, not 0 and 1, so that such mixed
+    /// values fall between the bounds (0.30, 0.55) and make bytes of their
+    /// own rather than 0 or 255.
     #[test]
-    fn the_blur_reads_nothing_past_the_kinds_part() {
+    fn no_pass_reads_past_the_kinds_part() {
         let matte = stepped_matte(SegmenterKind::Landscape, landscape_edge_ones_past);
         assert_eq!(matte, landscape_edge_bytes());
         assert_eq!(
@@ -2778,8 +2873,8 @@ mod tests {
 
     /// The switch frame's matte is the multiclass run's own: the stored
     /// matte equals the hand-written matte of the run's probabilities
-    /// closed, eroded and blurred, and the take's `forget()` clears the landscape working
-    /// matte held before it.
+    /// closed, eroded and blurred, and the take's `forget()` clears the
+    /// landscape working matte held before it.
     #[test]
     fn the_switch_frame_matte_is_the_multiclass_runs_own() {
         let store = MatteStore::new().unwrap();
