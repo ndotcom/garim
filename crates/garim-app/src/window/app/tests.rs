@@ -1407,6 +1407,7 @@ fn a_new_dialogs_measuring_pass_paints_no_scrim() {
             let fill = ctx.style_of(theme).visuals.window_fill();
             let measuring = frame(&ctx, Vec::new(), |ui| app.both(ui));
             assert_eq!(scrim_count(&measuring), 0, "{view}: a scrim");
+            // From 0: shape 0 is the window's base; a dialog's fill would come after it.
             assert!(!filled_after(&measuring, 0, fill), "{view}: a dialog");
             let shown = frame(&ctx, Vec::new(), |ui| app.both(ui));
             let scrim = scrim_at(&shown).unwrap_or_else(|| panic!("{view}: no scrim"));
@@ -7842,18 +7843,73 @@ fn losing_focus_closes_the_confirmation_as_keep() {
 #[test]
 fn the_confirmation_opens_again_after_a_focus_loss_closed_it() {
     let (ctx, mut app, _) = on_settings(UserSettings::default());
-    open_confirmation(&ctx, &mut app);
+    opens_again_after_a_focus_loss(&ctx, &mut app);
+}
+
+/// [`the_confirmation_opens_again_after_a_focus_loss_closed_it`] on
+/// Windows, where Garim's window draws its own shape and edge.
+#[test]
+fn the_confirmation_opens_again_after_a_focus_loss_closed_it_on_windows() {
+    let (ctx, mut app) = on_settings_settled(System::Windows);
+    opens_again_after_a_focus_loss(&ctx, &mut app);
+}
+
+/// The walk of the two tests above for `app`, on Settings: open by the
+/// row, close by a focus loss, regain the focus, open by the row again.
+fn opens_again_after_a_focus_loss(ctx: &egui::Context, app: &mut App) {
+    open_confirmation(ctx, app);
     let unfocused = input_focused(Some(true), false, Some(false), Vec::new());
     let _ = ctx.run_logic(&unfocused, |ctx| app.on_logic(ctx, rig_pass()));
     assert!(app.confirm.is_none(), "the focus loss left it open");
     let back = vec![Event::WindowFocused(true)];
     let focused = input_focused(Some(true), false, Some(true), back);
     let _ = ctx.run_ui(focused, |ui| app.both(ui));
-    pass_of(&ctx, &mut app);
-    let tree = open_confirmation(&ctx, &mut app);
+    pass_of(ctx, app);
+    let tree = open_confirmation(ctx, app);
     let title = app.strings.label(settings_view::CONFIRM_TITLE_ID);
     assert!(tree.texts().contains(&title), "the dialog is not drawn");
     assert!(scrim_at(&tree).is_some(), "no scrim");
+}
+
+/// A dialog opened a second time is not measured again (egui kept its
+/// area's size), so it is drawn in the pass after the click that asks
+/// for it. In every pass of the second ask the scrim and the dialog's
+/// fill come together, the fill over the scrim: the click's own pass
+/// shows neither, the next one both.
+#[test]
+fn a_reopened_dialog_shows_its_scrim_in_its_first_pass() {
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    let fill = ctx.style_of(egui::Theme::Light).visuals.window_fill();
+    let has_fill = |tree: &Tree| {
+        every_shape(tree)
+            .into_iter()
+            .any(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == fill))
+    };
+    open_confirmation(&ctx, &mut app);
+    press_button(&ctx, &mut app, "confirm-as-is-keep");
+    assert!(app.confirm.is_none(), "the keep button left it open");
+    let as_is = app.strings.label(AS_IS_ID);
+    let at = item_at(&ctx, &mut app, &as_is);
+    let ask = click(&ctx, at, |ui| app.both(ui));
+    assert!(app.confirm.is_some(), "the row did not ask again");
+    let next = frame(&ctx, Vec::new(), |ui| app.both(ui));
+    for (pass, tree) in [("the click's pass", &ask), ("the next pass", &next)] {
+        let scrims = scrim_count(tree);
+        let filled = has_fill(tree);
+        assert_eq!(
+            scrims == 1,
+            filled,
+            "{pass}: {scrims} scrims, fill {filled}"
+        );
+        if let Some(scrim) = scrim_at(tree) {
+            assert!(
+                filled_after(tree, scrim, fill),
+                "{pass}: the fill under the scrim"
+            );
+        }
+    }
+    assert!(!has_fill(&ask), "the dialog is drawn in the click's pass");
+    assert!(has_fill(&next), "the dialog is not drawn in the next pass");
 }
 
 /// The window loses focus while it is not drawn: only a logic pass runs.
