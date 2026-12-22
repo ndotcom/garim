@@ -1437,14 +1437,18 @@ fn camera_closed(run: &Reading) -> bool {
     run.camera.lock().expect("the camera slot").is_none()
 }
 
+/// A close that quits with no app reading begins the stop and hides the
+/// window, unasked.
 #[test]
-fn a_close_that_quits_begins_the_stop_and_hides_the_window() {
+fn a_close_with_no_reader_quits_unasked() {
     let (mut run, _steps) = scripted_running(None);
+    run.readers(ReaderCount::Known(0));
     run.app.tray = None;
     let sent = logic(&run.ctx, &mut run.app, Some(true), true);
     assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
     assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
     assert!(run.app.quitting && !run.app.hidden);
+    assert!(run.app.quit_question.is_none(), "it asked");
     // Without `on_exit`: the shown window and the reader would keep the
     // loop, so only the quit the close began stops it.
     await_view(&run, |view| view.phase == crate::keeper::Phase::Idle);
@@ -1461,6 +1465,158 @@ fn a_close_that_hides_begins_no_stop() {
     assert!(run.app.keeper.wait_for_turn(GUARD), "the keeper ended");
     assert_eq!(run.app.keeper.view().phase, crate::keeper::Phase::Running);
     assert!(!camera_closed(&run), "the camera was closed");
+}
+
+/// A close that would quit while an app reads asks first, with no tray and
+/// with a tray that cannot tell whether its icon shows (Windows): the close
+/// is cancelled, nothing stops and the question says the close raised it.
+#[test]
+fn a_close_that_quits_with_a_known_reader_asks() {
+    for case in ["no tray", "presence unknown"] {
+        let mut run = reading();
+        if case == "no tray" {
+            run.app.tray = None;
+        } else {
+            run.record.borrow_mut().unknown = true;
+        }
+        let sent = logic(&run.ctx, &mut run.app, Some(true), true);
+        assert!(
+            sent.contains(&ViewportCommand::CancelClose),
+            "{case}: {sent:?}"
+        );
+        assert!(!sent.contains(&ViewportCommand::Visible(false)), "{case}");
+        assert!(!run.app.quitting && !run.app.hidden, "{case}");
+        let asked = run.app.quit_question.as_ref().map(|q| q.asked);
+        assert_eq!(asked, Some(QuitAsked::Close), "{case}");
+        let phase = run.app.keeper.view().phase;
+        assert_eq!(phase, crate::keeper::Phase::Running, "{case}");
+    }
+}
+
+/// "Quit anyway" after a close quits as an unasked close does: the close
+/// goes through, the stop begins and the window is hidden.
+#[test]
+fn quit_anyway_after_a_close_quits_through_the_one_stop() {
+    let mut run = reading();
+    run.app.tray = None;
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    let sent = quit_anyway(&run.ctx, &mut run.app, rig_now());
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(run.app.quitting && run.app.quit_question.is_none());
+    let sent = logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    await_view(&run, |view| view.phase == crate::keeper::Phase::Idle);
+}
+
+/// A close with the reader count unknown quits unasked: only a known
+/// reader is asked for.
+#[test]
+fn a_close_with_the_count_unknown_quits_unasked() {
+    let mut run = reading_source(settings(), ReaderCount::Unknown, true);
+    run.app.tray = None;
+    let sent = logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+    assert!(run.app.quitting && run.app.quit_question.is_none());
+}
+
+/// A close of a minimised window that would cut a reader brings the window
+/// forward for the question.
+#[test]
+fn a_close_of_a_minimised_window_brings_it_forward_for_the_question() {
+    let mut run = reading();
+    run.app.tray = None;
+    let sent = logic(&run.ctx, &mut run.app, Some(false), true);
+    for command in [
+        ViewportCommand::CancelClose,
+        ViewportCommand::Minimized(false),
+        ViewportCommand::Visible(true),
+        ViewportCommand::Focus,
+    ] {
+        assert!(sent.contains(&command), "{command:?}: {sent:?}");
+    }
+    assert!(run.app.quit_question.is_some());
+}
+
+/// The close's question raised in a pass whose window is not focused
+/// stays, unarmed.
+#[test]
+fn a_close_of_a_minimised_window_in_an_unfocused_pass_keeps_the_question() {
+    let mut run = reading();
+    run.app.tray = None;
+    let input = input_focused(Some(false), true, Some(false), Vec::new());
+    let app = &mut run.app;
+    let _ = run
+        .ctx
+        .run_logic(&input, |ctx| app.on_logic(ctx, rig_pass()));
+    let question = run.app.quit_question.as_ref().expect("no question");
+    assert_eq!(question.asked, QuitAsked::Close);
+    assert!(question.shown_at.is_none());
+    assert!(!run.app.quitting);
+}
+
+/// The close of the install's last window is the machine's to see: no
+/// question, even while an app reads.
+#[test]
+fn a_close_of_the_installs_last_window_asks_nothing() {
+    let mut run = reading();
+    run.app.tray = None;
+    run.app.installing.last_window = Some(AtPath::Nothing);
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(run.app.installing.last_window_closed);
+    assert!(run.app.quit_question.is_none(), "it asked");
+    assert!(!run.app.quitting);
+}
+
+/// A close that hides to the tray asks nothing, also while an app reads.
+#[test]
+fn a_close_that_hides_asks_nothing() {
+    let mut run = reading();
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(run.app.hidden && run.app.quit_question.is_none());
+}
+
+/// A second way out asked while the question stands replaces it: after
+/// the tray's Quit, a close that would quit asks again, and "Quit anyway"
+/// goes on the close's way. A pending install press is put in place only
+/// to tell the two ways apart here: the tray's way drops it, and nothing
+/// on the close's way touches it. It is set in the pass that answers,
+/// after `on_logic`, so no pass moves it first. The close's way told from
+/// the set-up's: [`quit_anyway_after_a_close_while_sealed_gives_the_quit_to_the_machine`].
+#[test]
+fn the_last_ask_is_the_one_remembered() {
+    let mut run = reading();
+    run.quit(Some(true));
+    let asked = run.app.quit_question.as_ref().map(|q| q.asked);
+    assert_eq!(asked, Some(QuitAsked::Tray), "the premise");
+    run.record.borrow_mut().unknown = true;
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    let asked = run.app.quit_question.as_ref().map(|q| q.asked);
+    assert_eq!(asked, Some(QuitAsked::Close));
+    let at = rig_pass();
+    let app = &mut run.app;
+    let input = input_focused(Some(true), false, Some(true), Vec::new());
+    let output = run.ctx.run_logic(&input, |ctx| {
+        app.on_logic(ctx, at);
+        app.installing.pending = Some(Pending {
+            hand_on: false,
+            phase: Phase::SetupWait { since: at },
+            waited_for_setup: true,
+            waited_for_loop: false,
+        });
+        app.quit_anyway(ctx, at);
+    });
+    let sent = output.viewport_commands.get(&ViewportId::ROOT);
+    assert!(
+        sent.is_some_and(|sent| sent.contains(&ViewportCommand::Close)),
+        "{sent:?}"
+    );
+    assert!(run.app.quitting && run.app.quit_question.is_none());
+    // Only the tray's way drops the press; its survival shows the close's.
+    assert!(
+        run.app.installing.pending.is_some(),
+        "the tray's way dropped the press"
+    );
 }
 
 #[test]
@@ -1979,17 +2135,17 @@ fn a_reopen_while_quitting_does_nothing() {
 }
 
 #[test]
-fn a_reopen_with_the_refused_quit_dialog_open_keeps_the_dialog() {
+fn a_reopen_with_the_quit_question_open_keeps_the_dialog() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
     run.quit(Some(true));
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
     let opened = opened_again_on(&mut run.app);
     opened.send(()).expect("the receiver");
     let sent = full(&run.ctx, &mut run.app, Some(true), false);
     assert!(brought_forward(&sent), "{sent:?}");
     assert_eq!(run.app.screen, Screen::Settings);
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
 }
 
 /// The close of the same pass wins: the window ends hidden, and a window
@@ -2028,13 +2184,13 @@ fn a_reopen_in_the_same_pass_as_a_close_request_without_a_tray_shows_nothing() {
     assert!(app.quitting && !app.hidden);
 }
 
-/// The tray's Quit, refused (an application reads Garim Camera), and a
+/// The tray's Quit, asking (an application reads Garim Camera), and a
 /// reopen in one pass, the window hidden on Settings. This pins what the
-/// code does: the refused Quit shows the window first (`quit_from_tray`
-/// calls `show_window`), so the reopen finds it not hidden and only
+/// code does: the asking Quit shows the window first (`ask_quit` calls
+/// `show_window`), so the reopen finds it not hidden and only
 /// brings it forward; the screen stays and the dialog stays open.
 #[test]
-fn a_reopen_in_the_same_pass_as_a_refused_tray_quit_keeps_the_dialog_where_it_is() {
+fn a_reopen_in_the_same_pass_as_a_tray_quit_that_asks_keeps_the_dialog_where_it_is() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
     logic(&run.ctx, &mut run.app, Some(true), true);
@@ -2047,7 +2203,7 @@ fn a_reopen_in_the_same_pass_as_a_refused_tray_quit_keeps_the_dialog_where_it_is
         assert!(sent.contains(&command), "{sent:?}");
     }
     assert!(!run.app.hidden);
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
     assert_eq!(run.app.screen, Screen::Settings);
 }
 
@@ -2250,7 +2406,7 @@ fn quit_with_an_unknown_reader_count_goes_ahead() {
     record.borrow_mut().queued.push(TrayEvent::Quit);
     let sent = logic(&ctx, &mut app, Some(false), false);
     assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
-    assert!(app.quitting && app.refusal.is_none());
+    assert!(app.quitting && app.quit_question.is_none());
 }
 
 #[test]
@@ -2280,34 +2436,43 @@ fn open_then_quit_in_one_drain_quits() {
     assert!(app.quitting);
 }
 
+/// The tray's Quit with a known reader and a running loop asks: the window
+/// comes forward with the question's title, its sentence and its two
+/// buttons; nothing is closed and the loop goes on.
 #[test]
-fn quit_is_refused_with_a_known_reader_and_the_window_comes_back_with_the_reason() {
+fn a_tray_quit_with_a_known_reader_asks_and_the_loop_goes_on() {
     let mut run = reading();
     let sent = run.quit(Some(true));
     assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
     assert!(brought_forward(&sent), "{sent:?}");
     assert!(!run.app.quitting);
     let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
-    let reason = run.app.strings.quit_refused(None);
-    let ok = run.app.strings.label("tray-quit-refused-ok");
-    assert!(tree.texts().contains(&reason), "no reason drawn");
-    let button = tree.named(&ok).expect("no button");
-    assert_eq!(button.role(), Role::Button);
+    let texts = tree.texts();
+    let title = run.app.strings.label("tray-quit-ask-title");
+    assert!(texts.contains(&title), "no title drawn");
+    let sentence = run.app.strings.quit_ask(None);
+    assert!(texts.contains(&sentence), "no sentence drawn");
+    for id in ["tray-quit-ask-keep", "tray-quit-ask-quit"] {
+        let label = run.app.strings.label(id);
+        let button = tree.named(&label).unwrap_or_else(|| panic!("no {id}"));
+        assert_eq!(button.role(), Role::Button, "{id}");
+    }
+    assert_eq!(run.app.keeper.view().phase, crate::keeper::Phase::Running);
 }
 
 #[test]
-fn quit_refused_while_hidden_shows_the_window() {
+fn a_tray_quit_with_a_known_reader_shows_a_hidden_window() {
     let mut run = reading();
     logic(&run.ctx, &mut run.app, Some(true), true);
     assert!(run.app.hidden);
     let sent = run.quit(Some(false));
     assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
     assert!(brought_forward(&sent), "{sent:?}");
-    assert!(!run.app.hidden && run.app.refusal.is_some());
+    assert!(!run.app.hidden && run.app.quit_question.is_some());
 }
 
 #[test]
-fn quit_refused_while_minimised_restores_it() {
+fn a_tray_quit_with_a_known_reader_restores_a_minimised_one() {
     let mut run = reading();
     let sent = run.quit(Some(false));
     assert!(brought_forward(&sent), "{sent:?}");
@@ -2315,11 +2480,13 @@ fn quit_refused_while_minimised_restores_it() {
         sent.contains(&ViewportCommand::Minimized(false)),
         "{sent:?}"
     );
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
 }
 
+/// A tray Quit once the reader has left quits without asking, whether or
+/// not the question raised before it still stands.
 #[test]
-fn quit_refused_then_allowed_after_the_reader_leaves() {
+fn a_tray_quit_asks_then_quits_unasked_once_the_reader_left() {
     let mut run = reading();
     let sent = run.quit(Some(true));
     assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
@@ -2329,55 +2496,171 @@ fn quit_refused_then_allowed_after_the_reader_leaves() {
     assert!(run.app.quitting);
 }
 
-// The refused Quit's dialog.
+// The quit question.
 
+/// A drawn pass of `app` at `at` with `events`, the window shown and
+/// focused; the commands it sent.
+fn pass_focused_at(
+    ctx: &egui::Context,
+    app: &mut App,
+    at: Instant,
+    events: Vec<Event>,
+) -> Vec<ViewportCommand> {
+    let input = input_focused(Some(true), false, Some(true), events);
+    let mut output = ctx.run_ui(input, |ui| app.both_at(ui, at));
+    output.textures_delta.clear();
+    output
+        .viewport_output
+        .remove(&ViewportId::ROOT)
+        .map(|viewport| viewport.commands)
+        .unwrap_or_default()
+}
+
+/// The quit question's "Quit anyway" in a pass of `app` at `at`: whether
+/// it is disabled, and its centre.
+fn quit_anyway_at(ctx: &egui::Context, app: &mut App, at: Instant) -> (bool, Pos2) {
+    let name = app.strings.label("tray-quit-ask-quit");
+    let tree = frame(ctx, Vec::new(), |ui| app.both_at(ui, at));
+    let (_, node) = node_of(&tree, Role::Button, &name).expect("no Quit anyway");
+    (node.is_disabled(), bounds(node).center())
+}
+
+/// A click at `point` over three drawn passes at `at`, as [`click`] does;
+/// the commands of the last, the one that takes it.
+fn click_at(ctx: &egui::Context, app: &mut App, at: Instant, point: Pos2) -> Vec<ViewportCommand> {
+    pass_focused_at(ctx, app, at, vec![Event::PointerMoved(point)]);
+    pass_focused_at(ctx, app, at, vec![primary(point, true)]);
+    pass_focused_at(ctx, app, at, vec![primary(point, false)])
+}
+
+/// Presses the open quit question's "Quit anyway" once it is armed: two
+/// passes at `start` (egui measures the dialog, then shows it and the
+/// delay begins), one at `start` plus the delay, then a click there; the
+/// commands of the click's last pass.
+fn quit_anyway(ctx: &egui::Context, app: &mut App, start: Instant) -> Vec<ViewportCommand> {
+    assert!(app.quit_question.is_some(), "no question");
+    pass_focused_at(ctx, app, start, Vec::new());
+    pass_focused_at(ctx, app, start, Vec::new());
+    let armed = start + CONFIRM_ARMS_AFTER;
+    let (disabled, point) = quit_anyway_at(ctx, app, armed);
+    assert!(!disabled, "not armed");
+    let sent = click_at(ctx, app, armed, point);
+    // The rig's later plain passes come after these.
+    while rig_now() < armed {
+        rig_pass();
+    }
+    sent
+}
+
+/// The question as the tray's Quit raises it, saying `text`, its focus
+/// still to be taken when `focus_pending`.
+fn question(text: String, focus_pending: bool) -> QuitQuestion {
+    QuitQuestion {
+        text,
+        asked: QuitAsked::Tray,
+        focus_pending,
+        shown_at: None,
+    }
+}
+
+/// The reader leaving does not take the question away: the user answers
+/// it, and "Quit anyway" then quits.
 #[test]
-fn the_refusal_dialog_goes_when_the_reader_goes() {
+fn the_question_stays_when_the_reader_leaves_and_quit_anyway_then_quits() {
     let mut run = reading();
     run.quit(Some(true));
     full(&run.ctx, &mut run.app, Some(true), false);
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
     run.readers(ReaderCount::Known(0));
     full(&run.ctx, &mut run.app, Some(true), false);
-    assert!(run.app.refusal.is_none());
+    assert!(run.app.quit_question.is_some(), "it went with the reader");
+    let sent = quit_anyway(&run.ctx, &mut run.app, rig_now());
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(run.app.quitting);
+    assert!(run.app.quit_question.is_none());
+}
+
+/// "Quit anyway" after the tray's Quit quits as an unasked quit does: the
+/// close goes through, the stop begins and the window is hidden.
+#[test]
+fn quit_anyway_from_the_tray_quits_through_the_one_stop() {
+    let mut run = reading();
+    run.quit(Some(true));
+    let sent = quit_anyway(&run.ctx, &mut run.app, rig_now());
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(run.app.quitting && run.app.quit_question.is_none());
+    let sent = logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    await_view(&run, |view| view.phase == crate::keeper::Phase::Idle);
+}
+
+/// "Keep using Garim" by its button, by Enter on the focus it starts with,
+/// by Escape and by a click beside the dialog: the question closes and
+/// nothing else changes.
+#[test]
+fn keep_using_garim_closes_the_question_and_changes_nothing() {
+    for way in ["button", "enter", "escape", "beside"] {
+        let mut run = reading();
+        run.quit(Some(true));
+        let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
+        match way {
+            "button" => {
+                let keep = run.app.strings.label("tray-quit-ask-keep");
+                let at = bounds(tree.named(&keep).expect("no button")).center();
+                click(&run.ctx, at, |ui| run.app.both(ui));
+            }
+            "enter" => {
+                frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
+            }
+            "escape" => {
+                frame(&run.ctx, key(Key::Escape), |ui| run.app.both(ui));
+            }
+            _ => {
+                let beside = Pos2::new(8.0, tokens::WINDOW_HEIGHT - 8.0);
+                click(&run.ctx, beside, |ui| run.app.both(ui));
+            }
+        }
+        assert!(run.app.quit_question.is_none(), "{way}: still open");
+        assert!(!run.app.quitting, "{way}");
+        let sent = full(&run.ctx, &mut run.app, Some(true), false);
+        assert!(!sent.contains(&ViewportCommand::Close), "{way}: {sent:?}");
+        let phase = run.app.keeper.view().phase;
+        assert_eq!(phase, crate::keeper::Phase::Running, "{way}");
+    }
 }
 
 #[test]
-fn the_refusal_dialog_goes_when_confirmed() {
+fn the_question_goes_when_the_window_is_hidden() {
     let mut run = reading();
     run.quit(Some(true));
-    let ok = run.app.strings.label("tray-quit-refused-ok");
-    let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
-    let at = bounds(tree.named(&ok).expect("no button")).center();
-    click(&run.ctx, at, |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_none(), "the button did not close it");
-    run.quit(Some(true));
-    frame(&run.ctx, Vec::new(), |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some());
-    frame(&run.ctx, key(Key::Escape), |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_none(), "Escape did not close it");
-}
-
-#[test]
-fn the_refusal_dialog_goes_when_the_window_is_hidden_again() {
-    let mut run = reading();
-    run.quit(Some(true));
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
     logic(&run.ctx, &mut run.app, Some(true), true);
-    assert!(run.app.hidden && run.app.refusal.is_none());
+    assert!(run.app.hidden && run.app.quit_question.is_none());
+}
+
+/// The install's hand-over hides the window: the question goes with it,
+/// whether the window was shown or already hidden (the walk through the
+/// install's own order is `the_installs_hide_window_clears_the_question`).
+#[test]
+fn hide_window_clears_the_question_shown_or_hidden() {
+    for hidden in [false, true] {
+        let (ctx, mut app) = parts_app();
+        app.hidden = hidden;
+        app.quit_question = Some(question(String::new(), true));
+        with_parts(&ctx, &mut app, |parts| parts.hide_window());
+        assert!(app.quit_question.is_none(), "hidden {hidden}");
+    }
 }
 
 /// The dialog is drawn over the main view and moves nothing: a bare-face
 /// strip that cannot be closed stays in the tree beside it.
 #[test]
-fn the_refusal_dialog_leaves_a_bare_face_strip_in_place() {
+fn the_question_leaves_a_bare_face_strip_in_place() {
     let mut app = app(System::Macos);
     let zoom = AppName("Zoom".to_owned());
-    let reason = app.strings.quit_refused(Some(&zoom));
-    app.refusal = Some(Refusal {
-        text: reason.clone(),
-        focus_pending: true,
-    });
+    let reason = app.strings.quit_ask(Some(&zoom));
+    app.quit_question = Some(question(reason.clone(), true));
     let as_is = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
     let bare = output_of(
         Facts {
@@ -2395,7 +2678,7 @@ fn the_refusal_dialog_leaves_a_bare_face_strip_in_place() {
         );
         let flags = (app.has_segmenter, false, true);
         paint(ui, System::Macos, &app.strings, &bare, choices, flags);
-        app.refusal_dialog(ui.ctx());
+        app.quit_question_dialog(ui.ctx(), rig_pass());
     });
     let texts = tree.texts();
     assert!(texts.contains(&warning), "the warning went");
@@ -2405,22 +2688,21 @@ fn the_refusal_dialog_leaves_a_bare_face_strip_in_place() {
     assert!(tree.named(&close).is_none(), "the warning can be closed");
 }
 
-/// The refusal shows a sentence and no title, so its Dialog node is named
-/// by a short string not shown on screen and described by the sentence, in
-/// both its forms (with and without the reading app's name).
+/// The question's Dialog node is named by its visible title and described
+/// by its sentence, in both the sentence's forms (with and without the
+/// reading app's name).
 #[test]
-fn the_refusal_dialog_is_named_and_described_by_its_sentence() {
+fn the_question_is_named_by_its_title_and_described_by_its_sentence() {
     let zoom = AppName("Zoom".to_owned());
     for reader in [Some(&zoom), None] {
         let mut app = app(System::Macos);
-        let reason = app.strings.quit_refused(reader);
-        app.refusal = Some(Refusal {
-            text: reason.clone(),
-            focus_pending: true,
+        let reason = app.strings.quit_ask(reader);
+        app.quit_question = Some(question(reason.clone(), true));
+        let tree = shown_twice(&themed(), |ui| {
+            app.quit_question_dialog(ui.ctx(), rig_pass());
         });
-        let tree = shown_twice(&themed(), |ui| app.refusal_dialog(ui.ctx()));
         let dialog = tree.of_role(Role::Dialog).expect("no dialog node");
-        let name = app.strings.label("tray-quit-refused-name");
+        let name = app.strings.label("tray-quit-ask-title");
         assert_eq!(dialog.label(), Some(name.as_str()), "{reader:?}");
         assert_eq!(dialog.description(), Some(reason.as_str()), "{reader:?}");
     }
@@ -2663,37 +2945,201 @@ fn the_info_screens_headings_are_headings() {
     }
 }
 
+/// "Keep using Garim" takes the keyboard focus once when the question
+/// appears, so an Enter pressed by habit keeps Garim running.
 #[test]
-fn the_refusal_dialogs_button_takes_focus() {
+fn the_focus_starts_on_keep_using_garim() {
     let mut run = reading();
     run.quit(Some(true));
-    let ok = run.app.strings.label("tray-quit-refused-ok");
+    let keep = run.app.strings.label("tray-quit-ask-keep");
     let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
     let focus = tree.focus.expect("nothing has focus");
-    assert_eq!(focus.label(), Some(ok.as_str()));
+    assert_eq!(focus.label(), Some(keep.as_str()));
     assert_eq!(focus.role(), Role::Button);
     // Taken once, so the user may Tab away.
     let pending = run
         .app
-        .refusal
+        .quit_question
         .as_ref()
-        .map(|refusal| refusal.focus_pending);
+        .map(|question| question.focus_pending);
     assert_eq!(pending, Some(false));
-    frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_none(), "Enter did not confirm");
+}
+
+/// The question's two buttons in a pass of `app` at `at` with the window
+/// focused or not: whether "Quit anyway" is disabled.
+fn quit_anyway_disabled(ctx: &egui::Context, app: &mut App, at: Instant, focused: bool) -> bool {
+    let name = app.strings.label("tray-quit-ask-quit");
+    let height = (tokens::WINDOW_HEIGHT, focused);
+    let tree = frame_high(ctx, height, Vec::new(), |ui| app.both_at(ui, at));
+    let (_, node) = node_of(&tree, Role::Button, &name).expect("no Quit anyway");
+    node.is_disabled()
 }
 
 #[test]
-fn the_refusal_dialog_goes_on_a_click_beside_it() {
+fn quit_anyway_is_not_armed_on_an_unfocused_window() {
     let mut run = reading();
     run.quit(Some(true));
-    shown_twice(&run.ctx, |ui| run.app.both(ui));
-    let beside = Pos2::new(8.0, tokens::WINDOW_HEIGHT - 8.0);
-    click(&run.ctx, beside, |ui| run.app.both(ui));
-    assert!(
-        run.app.refusal.is_none(),
-        "a click beside it did not close it"
-    );
+    let start = rig_now();
+    // egui's measuring pass of the new dialog draws no node.
+    frame(&run.ctx, Vec::new(), |ui| run.app.both_at(ui, start));
+    for ms in [0, 500, 2000] {
+        let at = start + Duration::from_millis(ms);
+        let disabled = quit_anyway_disabled(&run.ctx, &mut run.app, at, false);
+        assert!(disabled, "armed at {ms} ms");
+    }
+    assert!(run.app.quit_question.is_some());
+}
+
+#[test]
+fn quit_anyway_arms_500_ms_after_the_focus() {
+    let mut run = reading();
+    run.quit(Some(true));
+    let start = rig_now();
+    // egui's measuring pass of the new dialog draws no node.
+    frame(&run.ctx, Vec::new(), |ui| run.app.both_at(ui, start));
+    let mut disabled = |ms| {
+        let at = start + Duration::from_millis(ms);
+        quit_anyway_disabled(&run.ctx, &mut run.app, at, true)
+    };
+    // The first shown pass: the delay begins.
+    assert!(disabled(0));
+    assert!(disabled(499), "armed before 500 ms");
+    assert!(!disabled(500), "not armed at 500 ms");
+}
+
+/// A second click of a double click is refused: the first lands on the
+/// button while it is still disabled, the second, as egui counts it, a
+/// moment after it armed.
+#[test]
+fn a_double_click_on_quit_anyway_is_refused() {
+    let mut run = reading();
+    run.quit(Some(true));
+    let start = rig_now();
+    pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
+    pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
+    let before = start + Duration::from_millis(499);
+    let (disabled, point) = quit_anyway_at(&run.ctx, &mut run.app, before);
+    assert!(disabled, "the premise: armed early");
+    click_at(&run.ctx, &mut run.app, before, point);
+    let armed = start + CONFIRM_ARMS_AFTER;
+    let (disabled, _) = quit_anyway_at(&run.ctx, &mut run.app, armed);
+    assert!(!disabled, "the premise: armed");
+    let sent = click_at(&run.ctx, &mut run.app, armed, point);
+    assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(!run.app.quitting, "the double click quit");
+    assert!(run.app.quit_question.is_some(), "the question closed");
+}
+
+/// While "Quit anyway" is disabled, Tab skips it and the focus stays on
+/// "Keep using Garim"; once it is armed, Tab reaches it.
+#[test]
+fn quit_anyway_takes_no_focus_until_armed() {
+    let mut run = reading();
+    run.quit(Some(true));
+    let start = rig_now();
+    let keep = run.app.strings.label("tray-quit-ask-keep");
+    let quit = run.app.strings.label("tray-quit-ask-quit");
+    let mut pass = |ms, events| {
+        let at = start + Duration::from_millis(ms);
+        frame(&run.ctx, events, |ui| run.app.both_at(ui, at))
+    };
+    pass(0, Vec::new());
+    assert_eq!(focused_name(&pass(0, Vec::new())), Some(keep.clone()));
+    pass(100, key(Key::Tab));
+    assert_eq!(focused_name(&pass(100, Vec::new())), Some(keep));
+    pass(500, Vec::new());
+    pass(500, key(Key::Tab));
+    assert_eq!(focused_name(&pass(500, Vec::new())), Some(quit));
+}
+
+/// The window losing focus disarms the question and leaves it open: a
+/// logic pass that reports the focus lost, then a click on "Quit anyway"
+/// in the pass that brings the window back, quits nothing, and the button
+/// arms again only 500 ms after the focus came back.
+#[test]
+fn focus_loss_disarms_the_question_without_closing_it() {
+    let mut run = reading();
+    run.quit(Some(true));
+    let start = rig_now();
+    pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
+    pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
+    let armed = start + CONFIRM_ARMS_AFTER;
+    let (disabled, point) = quit_anyway_at(&run.ctx, &mut run.app, armed);
+    assert!(!disabled, "the premise: armed");
+    let unfocused = input_focused(Some(true), false, Some(false), Vec::new());
+    let then = start + Duration::from_millis(550);
+    let app = &mut run.app;
+    let _ = run.ctx.run_logic(&unfocused, |ctx| app.on_logic(ctx, then));
+    assert!(run.app.quit_question.is_some(), "the question closed");
+    let back = start + Duration::from_millis(600);
+    let click = vec![
+        Event::WindowFocused(true),
+        Event::PointerMoved(point),
+        primary(point, true),
+        primary(point, false),
+    ];
+    let sent = pass_focused_at(&run.ctx, &mut run.app, back, click);
+    assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(!run.app.quitting, "the click that brought it back quit");
+    assert!(run.app.quit_question.is_some());
+    let at = |ms| start + Duration::from_millis(ms);
+    assert!(quit_anyway_disabled(&run.ctx, &mut run.app, at(1099), true));
+    assert!(!quit_anyway_disabled(
+        &run.ctx,
+        &mut run.app,
+        at(1100),
+        true
+    ));
+}
+
+/// A click on an armed "Quit anyway" in a pass of a window without focus
+/// answers nothing: the button is drawn disabled there.
+#[test]
+fn a_click_inside_the_unfocused_question_answers_nothing() {
+    let mut run = reading();
+    run.quit(Some(true));
+    let start = rig_now();
+    pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
+    pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
+    let armed = start + CONFIRM_ARMS_AFTER;
+    let (disabled, point) = quit_anyway_at(&run.ctx, &mut run.app, armed);
+    assert!(!disabled, "the premise: armed");
+    let height = (tokens::WINDOW_HEIGHT, false);
+    for events in [
+        vec![Event::PointerMoved(point)],
+        vec![primary(point, true)],
+        vec![primary(point, false)],
+    ] {
+        frame_high(&run.ctx, height, events, |ui| run.app.both_at(ui, armed));
+    }
+    assert!(!run.app.quitting, "the unfocused click quit");
+    assert!(run.app.quit_question.is_some(), "the question closed");
+}
+
+/// The tray's Quit again while the question stands asks again, and the
+/// delay starts again from the new question's first shown pass.
+#[test]
+fn a_second_ask_starts_the_arming_again() {
+    let mut run = reading();
+    run.quit(Some(true));
+    let start = rig_now();
+    pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
+    pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
+    let at = |ms| start + Duration::from_millis(ms);
+    assert!(!quit_anyway_disabled(&run.ctx, &mut run.app, at(500), true));
+    let app = &mut run.app;
+    run.record.borrow_mut().queued.push(TrayEvent::Quit);
+    let given = input_focused(Some(true), false, Some(true), Vec::new());
+    let _ = run.ctx.run_logic(&given, |ctx| app.on_logic(ctx, at(600)));
+    assert!(run.app.quit_question.is_some());
+    assert!(quit_anyway_disabled(&run.ctx, &mut run.app, at(600), true));
+    assert!(quit_anyway_disabled(&run.ctx, &mut run.app, at(1099), true));
+    assert!(!quit_anyway_disabled(
+        &run.ctx,
+        &mut run.app,
+        at(1100),
+        true
+    ));
 }
 
 #[test]
@@ -3025,14 +3471,14 @@ fn focus_the_style_group(run: &mut Reading) {
 }
 
 #[test]
-fn a_choice_is_not_made_while_the_refusal_dialog_is_open() {
+fn a_choice_is_not_made_while_the_quit_question_is_open() {
     let mut run = reading();
     let pink = item_at(&run.ctx, &mut run.app, "Pink");
     focus_the_style_group(&mut run);
-    // The refused Quit opens the dialog in the very pass of the arrow.
+    // The tray's Quit opens the question in the very pass of the arrow.
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     frame(&run.ctx, key(Key::ArrowRight), |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     frame(&run.ctx, key(Key::ArrowRight), |ui| run.app.both(ui));
     click(&run.ctx, pink, |ui| run.app.both(ui));
     assert_eq!(run.app.saved.user, UserSettings::default());
@@ -3213,10 +3659,10 @@ fn the_fourth_segment_pressed_while_not_free_changes_nothing_and_sends_nothing()
     let mut run = reading();
     let off = item_at(&run.ctx, &mut run.app, "Off");
     let told = told_settings(&mut run.app);
-    // The refused Quit opens the dialog in the very pass of the press.
+    // The tray's Quit opens the question in the very pass of the press.
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     click(&run.ctx, off, |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     click(&run.ctx, off, |ui| run.app.both(ui));
     assert_eq!(run.app.covering, Covering::On);
     assert!(told.borrow().is_empty(), "{:?}", told.borrow());
@@ -3902,14 +4348,14 @@ fn escape_on_main_does_nothing() {
 }
 
 #[test]
-fn escape_that_closes_the_refusal_dialog_does_not_leave_settings() {
+fn escape_that_closes_the_quit_question_does_not_leave_settings() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
     run.quit(Some(true));
     shown_twice(&run.ctx, |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
     escape(&run.ctx, &mut run.app);
-    assert!(run.app.refusal.is_none(), "Escape did not close it");
+    assert!(run.app.quit_question.is_none(), "Escape did not close it");
     assert_eq!(run.app.screen, Screen::Settings);
     // The dialog opened by the tray in the very pass of the Escape, with
     // nothing focused yet: the Escape is the dialog's.
@@ -4023,16 +4469,16 @@ fn unseen_facts_reach_the_tray_while_settings_is_shown() {
 }
 
 #[test]
-fn the_refused_quit_dialog_shows_on_settings() {
+fn the_quit_question_shows_on_settings() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
     pass_of(&run.ctx, &mut run.app);
     let sent = run.quit(Some(true));
     assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
     let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
-    let reason = run.app.strings.quit_refused(None);
+    let reason = run.app.strings.quit_ask(None);
     assert!(tree.texts().contains(&reason), "no reason drawn");
-    let ok = run.app.strings.label("tray-quit-refused-ok");
+    let ok = run.app.strings.label("tray-quit-ask-keep");
     assert_eq!(tree.named(&ok).map(|node| node.role()), Some(Role::Button));
     assert_eq!(run.app.screen, Screen::Settings);
 }
@@ -4361,9 +4807,9 @@ fn back_to_main_shows_no_picture_taken_before_settings() {
     assert!(run.app.preview.picture_policy().is_some(), "no new picture");
 }
 
-/// Clicks the button named by the message `id` while the tray's Quit is
-/// refused in the pass of the release.
-fn click_as_quit_is_refused(run: &mut Reading, id: &str) {
+/// Clicks the button named by the message `id` while the tray's Quit
+/// asks the quit question in the pass of the release.
+fn click_as_quit_asks(run: &mut Reading, id: &str) {
     let at = centre_of(&run.ctx, &mut run.app, id);
     let button = |pressed| Event::PointerButton {
         pos: at,
@@ -4377,17 +4823,17 @@ fn click_as_quit_is_refused(run: &mut Reading, id: &str) {
     frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
 }
 
 #[test]
-fn nothing_navigates_under_the_refusal_dialog() {
+fn nothing_navigates_under_the_quit_question() {
     let mut run = reading();
-    click_as_quit_is_refused(&mut run, "window-settings");
+    click_as_quit_asks(&mut run, "window-settings");
     assert_eq!(run.app.screen, Screen::Main);
-    run.app.refusal = None;
+    run.app.quit_question = None;
     run.app.set_screen(&run.ctx, Screen::Settings);
-    click_as_quit_is_refused(&mut run, "window-back");
+    click_as_quit_asks(&mut run, "window-back");
     assert_eq!(run.app.screen, Screen::Settings);
 }
 
@@ -4427,14 +4873,14 @@ fn held_escape_goes_back_one_screen() {
 }
 
 #[test]
-fn held_escape_that_closed_the_refusal_dialog_does_not_leave_settings() {
+fn held_escape_that_closed_the_quit_question_does_not_leave_settings() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
     run.quit(Some(true));
     shown_twice(&run.ctx, |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
     hold_escape(&run.ctx, &mut run.app, |app| {
-        assert!(app.refusal.is_none(), "Escape did not close it");
+        assert!(app.quit_question.is_none(), "Escape did not close it");
         assert_eq!(app.screen, Screen::Settings);
     });
     assert_eq!(run.app.screen, Screen::Settings);
@@ -4618,15 +5064,15 @@ fn the_trays_settings_item_on_a_shown_main_screen_goes_to_settings_and_ends_the_
 }
 
 #[test]
-fn the_tray_items_keep_the_refusal_dialogs_button_focused() {
+fn the_tray_items_keep_the_quit_questions_button_focused() {
     for event in [TrayEvent::Open, TrayEvent::Settings] {
         let mut run = reading();
         run.quit(Some(true));
         shown_twice(&run.ctx, |ui| run.app.both(ui));
         run.record.borrow_mut().queued.push(event);
         let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
-        assert!(run.app.refusal.is_some(), "{event:?}");
-        let ok = run.app.strings.label("tray-quit-refused-ok");
+        assert!(run.app.quit_question.is_some(), "{event:?}");
+        let ok = run.app.strings.label("tray-quit-ask-keep");
         let focused = tree.focus.as_ref().and_then(|node| node.label());
         assert_eq!(focused, Some(ok.as_str()), "{event:?}");
     }
@@ -4744,10 +5190,10 @@ fn command_comma_does_nothing_under_a_dialog_or_on_a_sub_screen() {
     let mut run = reading();
     run.quit(Some(true));
     shown_twice(&run.ctx, |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
     frame(&run.ctx, comma(CMD, false), |ui| run.app.both(ui));
     assert_eq!(run.app.screen, Screen::Main);
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
     // Released, so the next press is a first press again.
     let up = vec![Event::Key {
         key: Key::Comma,
@@ -4758,10 +5204,10 @@ fn command_comma_does_nothing_under_a_dialog_or_on_a_sub_screen() {
     }];
     frame(&run.ctx, up, |ui| run.app.both(ui));
     // The dialog opened by the tray in the very pass of the press.
-    run.app.refusal = None;
+    run.app.quit_question = None;
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     frame(&run.ctx, comma(CMD, false), |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     assert_eq!(run.app.screen, Screen::Main);
 }
 
@@ -4906,10 +5352,13 @@ fn command_w_does_nothing_under_a_dialog() {
     let mut run = reading();
     run.quit(Some(true));
     shown_twice(&run.ctx, |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the premise: the refused Quit");
+    assert!(
+        run.app.quit_question.is_some(),
+        "the premise: the asking Quit"
+    );
     let (sent, left) = keyed_pass(&run.ctx, &mut run.app, command_w());
-    assert_eq!(closes(&sent), 0, "the refused Quit: {sent:?}");
-    assert!(run.app.refusal.is_some());
+    assert_eq!(closes(&sent), 0, "the asking Quit: {sent:?}");
+    assert!(run.app.quit_question.is_some());
     assert_eq!(command_w_presses(&left), 1);
     let (ctx, mut app, _) = on_settings(UserSettings::default());
     open_confirmation(&ctx, &mut app);
@@ -4920,12 +5369,12 @@ fn command_w_does_nothing_under_a_dialog() {
 }
 
 #[test]
-fn command_w_in_the_pass_the_tray_quit_is_refused_does_nothing() {
+fn command_w_in_the_pass_the_tray_quit_asks_does_nothing() {
     let mut run = reading();
     pass_of(&run.ctx, &mut run.app);
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     let (sent, _) = keyed_pass(&run.ctx, &mut run.app, command_w());
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     assert_eq!(closes(&sent), 0, "{sent:?}");
 }
 
@@ -4937,8 +5386,11 @@ fn command_w_with_the_escape_that_closes_a_dialog_does_nothing() {
     run.quit(Some(true));
     shown_twice(&run.ctx, |ui| run.app.both(ui));
     let (sent, _) = keyed_pass(&run.ctx, &mut run.app, events.clone());
-    assert!(run.app.refusal.is_none(), "the premise: Escape closed it");
-    assert_eq!(closes(&sent), 0, "the refused Quit: {sent:?}");
+    assert!(
+        run.app.quit_question.is_none(),
+        "the premise: Escape closed it"
+    );
+    assert_eq!(closes(&sent), 0, "the asking Quit: {sent:?}");
     let (ctx, mut app, _) = on_settings(UserSettings::default());
     open_confirmation(&ctx, &mut app);
     let (sent, _) = keyed_pass(&ctx, &mut app, events);
@@ -5038,17 +5490,23 @@ fn with_no_tray_command_w_quits_as_the_red_button_does() {
     assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
     assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
     assert!(app.quitting && !app.hidden);
-    // With a reader known, as `a_close_that_quits_begins_the_stop_and_hides_the_window`.
+}
+
+/// Where a close quits, ⌘W while an app reads asks as the red button does
+/// (`a_close_that_quits_with_a_known_reader_asks`). A headless pass cannot
+/// turn the command into the close request, so the test sets it.
+#[test]
+fn command_w_where_it_quits_asks_as_the_close_does() {
     let (mut run, _steps) = scripted_running(None);
     run.app.tray = None;
     let (sent, _) = keyed_pass(&run.ctx, &mut run.app, command_w());
     assert_eq!(closes(&sent), 1, "{sent:?}");
     let sent = logic(&run.ctx, &mut run.app, Some(true), true);
-    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
-    assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
-    assert!(run.app.quitting && !run.app.hidden);
-    await_view(&run, |view| view.phase == crate::keeper::Phase::Idle);
-    assert!(camera_closed(&run), "the camera is open");
+    assert!(sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+    assert!(!run.app.quitting && !run.app.hidden);
+    let asked = run.app.quit_question.as_ref().map(|q| q.asked);
+    assert_eq!(asked, Some(QuitAsked::Close));
+    assert!(!camera_closed(&run), "the camera was closed");
 }
 
 #[test]
@@ -5236,7 +5694,7 @@ fn a_setting_chosen_with_no_loop_running_reaches_the_next_loop() {
 }
 
 #[test]
-fn nothing_is_chosen_in_settings_under_the_refusal_dialog() {
+fn nothing_is_chosen_in_settings_under_the_quit_question() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
     pass_of(&run.ctx, &mut run.app);
@@ -5247,11 +5705,11 @@ fn nothing_is_chosen_in_settings_under_the_refusal_dialog() {
         (info_view::AUTHOR_ID, Role::Link),
         (info_view::VERSION_ID, Role::Link),
     ] {
-        run.app.refusal = None;
+        run.app.quit_question = None;
         // The list is longer than the window: the click must land on the row.
         let name = run.app.strings.label(id);
         wheel_until_node_inside(&run.ctx, &mut run.app, role, &name);
-        click_as_quit_is_refused(&mut run, id);
+        click_as_quit_asks(&mut run, id);
         assert_eq!(run.app.saved.user, UserSettings::default(), "{id}");
         assert!(run.app.confirm.is_none(), "{id}: asked under the dialog");
         assert_eq!(run.app.screen, Screen::Settings, "{id}");
@@ -5721,7 +6179,7 @@ fn the_note_is_absent_when_the_choice_resolves_to_the_running_locale() {
     }
 }
 
-/// Under the refused Quit's dialog and under the confirmation, an open
+/// Under the quit question and under the confirmation, an open
 /// language list closes without a choice, a click on the field opens
 /// nothing, and the select does not keep the keyboard focus, so no key
 /// reaches it.
@@ -5734,11 +6192,11 @@ fn nothing_opens_or_is_chosen_in_the_language_select_under_a_dialog() {
     assert!(language_open(&run.ctx), "the list did not open");
     run.quit(Some(true));
     shown_twice(&run.ctx, |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
-    assert!(!language_open(&run.ctx), "open under the refusal");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
+    assert!(!language_open(&run.ctx), "open under the question");
     click(&run.ctx, field.center(), |ui| run.app.both(ui));
     pass_of(&run.ctx, &mut run.app);
-    assert!(!language_open(&run.ctx), "opened under the refusal");
+    assert!(!language_open(&run.ctx), "opened under the question");
     assert_eq!(run.app.saved.user, UserSettings::default());
     // Under the confirmation, opened as a click on 그대로 보여주기 opens it,
     // with the language select in view and focused, its list open.
@@ -6366,17 +6824,17 @@ fn closing_to_the_tray_with_the_confirmation_open_keeps_the_cover() {
 }
 
 #[test]
-fn the_confirmation_and_the_refusal_dialog_never_show_together() {
+fn the_confirmation_and_the_quit_question_never_show_together() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
     pass_of(&run.ctx, &mut run.app);
     open_confirmation(&run.ctx, &mut run.app);
     run.quit(Some(true));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     assert!(run.app.confirm.is_none(), "both dialogs are open");
     let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
     let texts = tree.texts();
-    assert!(texts.contains(&run.app.strings.quit_refused(None)));
+    assert!(texts.contains(&run.app.strings.quit_ask(None)));
     let title = run.app.strings.label("confirm-as-is-title");
     assert!(!texts.contains(&title), "the confirmation is drawn");
     assert_eq!(run.app.saved.user, UserSettings::default());
@@ -7107,14 +7565,14 @@ fn the_list_is_ignored_in_the_pass_that_first_shows_the_confirmation() {
 }
 
 #[test]
-fn asking_while_the_refusal_dialog_is_open_opens_no_confirmation() {
+fn asking_while_the_quit_question_is_open_opens_no_confirmation() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
     pass_of(&run.ctx, &mut run.app);
-    // The refusal opens in the pass of the click's release.
-    click_as_quit_is_refused(&mut run, AS_IS_ID);
-    assert!(run.app.confirm.is_none(), "asked under the refusal");
-    // And with the refusal already shown, an accessibility click.
+    // The question opens in the pass of the click's release.
+    click_as_quit_asks(&mut run, AS_IS_ID);
+    assert!(run.app.confirm.is_none(), "asked under the question");
+    // And with the question already shown, an accessibility click.
     let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
     let name = run.app.strings.label(AS_IS_ID);
     let (target, _) = node_of(&tree, Role::RadioButton, &name).expect("no item");
@@ -7126,10 +7584,10 @@ fn asking_while_the_refusal_dialog_is_open_opens_no_confirmation() {
     });
     frame(&run.ctx, vec![ask], |ui| run.app.both(ui));
     let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
-    assert!(run.app.confirm.is_none(), "asked under the refusal");
+    assert!(run.app.confirm.is_none(), "asked under the question");
     let title = run.app.strings.label("confirm-as-is-title");
     assert!(!tree.texts().contains(&title));
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
     assert_eq!(run.app.saved.user, UserSettings::default());
 }
 
@@ -8100,7 +8558,7 @@ fn nothing_is_opened_under_a_dialog() {
 }
 
 /// A click on, and Enter on, the address row named by the message `id`,
-/// in the pass the refused Quit's dialog opens and while it is open, ask
+/// in the pass the quit question opens and while it is open, ask
 /// nothing.
 fn nothing_is_opened_under_a_dialog_from(id: &str) {
     let mut run = reading();
@@ -8123,7 +8581,7 @@ fn nothing_is_opened_under_a_dialog_from(id: &str) {
     frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     assert_eq!(*asked.borrow(), Vec::<Address>::new(), "the dialog's pass");
     // A click on the row while the dialog is open.
     shown_twice(&run.ctx, |ui| run.app.both(ui));
@@ -8131,11 +8589,11 @@ fn nothing_is_opened_under_a_dialog_from(id: &str) {
     assert_eq!(*asked.borrow(), Vec::<Address>::new(), "a click");
     // Enter on the focused row in the pass the dialog opens, then while it
     // is open.
-    run.app.refusal = None;
+    run.app.quit_question = None;
     tab_to(&run.ctx, &mut run.app, &name);
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     assert_eq!(
         *asked.borrow(),
         Vec::<Address>::new(),
@@ -8781,11 +9239,11 @@ fn an_arrival_while_the_no_camera_row_is_up_starts_again_and_the_button_is_gone(
     assert_eq!(starts.load(Ordering::SeqCst), 2, "the click started one");
 }
 
-/// The refused Quit's dialog opened in the pass that releases the click
+/// The quit question opened in the pass that releases the click
 /// (by the tray's Quit in that pass's `logic`): egui blocks the layer under
 /// a modal only from the next pass, so the app's own state must refuse it.
 #[test]
-fn try_again_under_the_refusal_dialog_does_nothing() {
+fn try_again_under_the_quit_question_does_nothing() {
     let (mut run, steps, starts) = scripted(System::Macos, settings());
     steps
         .send(Step::Fail(CaptureErrorKind::Busy))
@@ -8804,10 +9262,7 @@ fn try_again_under_the_refusal_dialog_does_nothing() {
         run.app.both(ui)
     });
     frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
-    run.app.refusal = Some(Refusal {
-        text: String::new(),
-        focus_pending: true,
-    });
+    run.app.quit_question = Some(question(String::new(), true));
     frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
     assert!(run.app.keeper.wait_for_turn(GUARD));
     assert!(run.app.keeper.wait_for_turn(GUARD));
@@ -9212,7 +9667,7 @@ fn after_the_press_the_row_reads_starting_until_the_stream_answers() {
 /// As on a failed start's row: the dialog opens in the pass that releases
 /// the click, so the app's own state must refuse it.
 #[test]
-fn try_again_on_the_running_camera_row_under_the_refusal_dialog_makes_no_reopen() {
+fn try_again_on_the_running_camera_row_under_the_quit_question_makes_no_reopen() {
     let mut rig = standing_on_a_busy_camera();
     let tree = pass_run(&mut rig.run);
     let at = try_again_at(&tree, &rig.run.app.strings).expect("no button");
@@ -9227,10 +9682,7 @@ fn try_again_on_the_running_camera_row_under_the_refusal_dialog_makes_no_reopen(
         run.app.both(ui)
     });
     frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
-    run.app.refusal = Some(Refusal {
-        text: String::new(),
-        focus_pending: true,
-    });
+    run.app.quit_question = Some(question(String::new(), true));
     frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
     assert!(run.app.keeper.wait_for_turn(GUARD));
     assert!(run.app.keeper.wait_for_turn(GUARD));
@@ -9487,10 +9939,10 @@ fn pressing_the_settings_button_opens_the_camera_pane_once() {
     }
 }
 
-/// The refused Quit's dialog opened in the pass that releases the click,
+/// The quit question opened in the pass that releases the click,
 /// as for 다시 시도: the app's own state must refuse it.
 #[test]
-fn under_the_refusal_dialog_the_settings_button_opens_nothing() {
+fn under_the_quit_question_the_settings_button_opens_nothing() {
     let (mut run, asked) = refused_on_macos();
     let tree = pass_run(&mut run);
     let at = settings_button_at(&tree, &run.app).expect("no button");
@@ -9504,10 +9956,7 @@ fn under_the_refusal_dialog_the_settings_button_opens_nothing() {
         run.app.both(ui)
     });
     frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
-    run.app.refusal = Some(Refusal {
-        text: String::new(),
-        focus_pending: true,
-    });
+    run.app.quit_question = Some(question(String::new(), true));
     frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
     assert!(asked.borrow().is_empty(), "opened under the dialog");
 }
@@ -10271,7 +10720,7 @@ fn click_as_a_dialog_opens(
 }
 
 #[test]
-fn choose_camera_on_the_strip_under_the_refusal_dialog_opens_nothing() {
+fn choose_camera_on_the_strip_under_the_quit_question_opens_nothing() {
     let (mut app, _) = cams_app(TWO.to_vec(), chosen_camera("z", "Gone"), None);
     let ctx = themed();
     full(&ctx, &mut app, Some(true), false);
@@ -10283,12 +10732,9 @@ fn choose_camera_on_the_strip_under_the_refusal_dialog_opens_nothing() {
     let label = app.strings.label("state-action-choose-camera");
     let (_, button) = node_of(&tree, Role::Button, &label).expect("no 카메라 선택");
     // Opened just before the release: with no reader known, a pass's facts
-    // close the refused Quit's dialog after its drawing.
+    // close the quit question after its drawing.
     click_as_a_dialog_opens(&ctx, &mut app, bounds(button).center(), |app| {
-        app.refusal = Some(Refusal {
-            text: String::new(),
-            focus_pending: false,
-        });
+        app.quit_question = Some(question(String::new(), false));
     });
     assert_eq!(app.screen, Screen::Main);
     assert!(!app.focus_camera_group, "a focus is pending");
@@ -10296,11 +10742,8 @@ fn choose_camera_on_the_strip_under_the_refusal_dialog_opens_nothing() {
 
 #[test]
 fn a_camera_picked_under_either_dialog_is_not_applied() {
-    let refusal = |app: &mut App| {
-        app.refusal = Some(Refusal {
-            text: String::new(),
-            focus_pending: false,
-        });
+    let asked = |app: &mut App| {
+        app.quit_question = Some(question(String::new(), false));
     };
     let confirm = |app: &mut App| {
         app.confirm = Some(Confirm {
@@ -10308,7 +10751,7 @@ fn a_camera_picked_under_either_dialog_is_not_applied() {
             shown_at: None,
         });
     };
-    let dialogs: [fn(&mut App); 2] = [refusal, confirm];
+    let dialogs: [fn(&mut App); 2] = [asked, confirm];
     for (at_dialog, open) in dialogs.into_iter().enumerate() {
         let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
         let ctx = themed();
@@ -11054,7 +11497,7 @@ fn closing_the_guide_puts_it_away_for_the_run_and_writes_nothing() {
 /// it. The dialog is set by hand for the pass that releases the click,
 /// which runs `draw` alone so that nothing else closes it.
 #[test]
-fn the_guide_close_is_ignored_under_the_refused_quit_dialog() {
+fn the_guide_close_is_ignored_under_the_quit_question() {
     let mut run = guided_covered(None);
     let tree = drawn_delivering(&mut run, guide_on_a_covered_picture);
     let at = close_button(&run.app, &tree);
@@ -11064,22 +11507,19 @@ fn the_guide_close_is_ignored_under_the_refused_quit_dialog() {
         pressed,
         modifiers: egui::Modifiers::NONE,
     };
-    let release = |run: &mut Reading, refused: bool| {
+    let release = |run: &mut Reading, questioned: bool| {
         frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
             run.app.both(ui)
         });
         frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
-        if refused {
-            run.app.refusal = Some(Refusal {
-                text: String::new(),
-                focus_pending: false,
-            });
+        if questioned {
+            run.app.quit_question = Some(question(String::new(), false));
         }
         frame(&run.ctx, vec![button(false)], |ui| {
             run.app.draw(ui, now(), true);
         });
-        assert_eq!(run.app.refusal.is_some(), refused, "the premise");
-        run.app.refusal = None;
+        assert_eq!(run.app.quit_question.is_some(), questioned, "the premise");
+        run.app.quit_question = None;
     };
     release(&mut run, true);
     let tree = pass_of(&run.ctx, &mut run.app);
@@ -11662,22 +12102,19 @@ fn the_cannot_update_close_is_ignored_under_a_dialog() {
         pressed,
         modifiers: egui::Modifiers::NONE,
     };
-    let release = |run: &mut Reading, refused: bool| {
+    let release = |run: &mut Reading, questioned: bool| {
         frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
             run.app.both(ui)
         });
         frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
-        if refused {
-            run.app.refusal = Some(Refusal {
-                text: String::new(),
-                focus_pending: false,
-            });
+        if questioned {
+            run.app.quit_question = Some(question(String::new(), false));
         }
         frame(&run.ctx, vec![button(false)], |ui| {
             run.app.draw(ui, now(), true);
         });
-        assert_eq!(run.app.refusal.is_some(), refused, "the premise");
-        run.app.refusal = None;
+        assert_eq!(run.app.quit_question.is_some(), questioned, "the premise");
+        run.app.quit_question = None;
     };
     release(&mut run, true);
     let tree = pass_of(&run.ctx, &mut run.app);
@@ -12146,7 +12583,7 @@ fn a_decided_status_is_not_read_again() {
 }
 
 #[test]
-fn the_button_is_ignored_under_the_refused_quit_dialog() {
+fn the_button_is_ignored_under_the_quit_question() {
     let ctx = themed();
     let script = ScriptedAccess::new(Access::Pending);
     let (mut app, _) = stepped(&ctx, &script);
@@ -12160,10 +12597,7 @@ fn the_button_is_ignored_under_the_refused_quit_dialog() {
     frame(&ctx, vec![Event::PointerMoved(at)], |ui| app.both(ui));
     frame(&ctx, vec![button(true)], |ui| app.both(ui));
     // The tray's Quit opened it in this pass's `logic`.
-    app.refusal = Some(Refusal {
-        text: String::new(),
-        focus_pending: true,
-    });
+    app.quit_question = Some(question(String::new(), true));
     frame(&ctx, vec![button(false)], |ui| app.both(ui));
     assert_eq!(script.requests.get(), 0, "asked under the dialog");
 }
@@ -12865,7 +13299,7 @@ fn the_quit_button_in_the_garim_camera_step_quits_with_no_reader_known() {
         assert!(!app.quitting, "{state:?}");
         press_step(&ctx, &mut app, QUIT_GARIM);
         assert!(app.quitting, "{state:?}");
-        assert!(app.refusal.is_none(), "{state:?}");
+        assert!(app.quit_question.is_none(), "{state:?}");
         assert_eq!(control.requests(), 0, "{state:?}");
     }
 }
@@ -13002,7 +13436,7 @@ fn entering_the_garim_camera_step_from_a_running_main_view_ends_the_demand_in_th
 }
 
 #[test]
-fn the_buttons_are_ignored_under_the_refused_quit_dialog() {
+fn the_buttons_are_ignored_under_the_quit_question() {
     let screens = [
         (DriverSetup::NotRequested, OPEN_SETTINGS),
         (DriverSetup::AwaitingApproval, OPEN_SETTINGS),
@@ -13022,10 +13456,7 @@ fn the_buttons_are_ignored_under_the_refused_quit_dialog() {
         };
         frame(&ctx, vec![Event::PointerMoved(at)], |ui| app.both(ui));
         frame(&ctx, vec![button(true)], |ui| app.both(ui));
-        app.refusal = Some(Refusal {
-            text: String::new(),
-            focus_pending: true,
-        });
+        app.quit_question = Some(question(String::new(), true));
         frame(&ctx, vec![button(false)], |ui| app.both(ui));
         assert_eq!(control.requests(), 0, "{state:?}");
         assert!(asked.borrow().is_empty(), "{state:?}");
@@ -14637,7 +15068,7 @@ fn nothing_is_asked_under_a_dialog() {
     frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     assert_eq!(script.asks(), 0, "the dialog's pass");
     // A click on the button while the dialog is open.
     shown_twice(&run.ctx, |ui| run.app.both(ui));
@@ -14645,11 +15076,11 @@ fn nothing_is_asked_under_a_dialog() {
     assert_eq!(script.asks(), 0, "a click");
     // Enter on the focused button in the pass the dialog opens, then while
     // it is open.
-    run.app.refusal = None;
+    run.app.quit_question = None;
     tab_to(&run.ctx, &mut run.app, &name);
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     assert_eq!(script.asks(), 0, "Enter, the dialog's pass");
     frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
     assert_eq!(script.asks(), 0, "Enter");
@@ -14973,7 +15404,7 @@ fn an_answer_that_arrived_while_away_is_shown_on_return() {
     }
 }
 
-/// Under the refused Quit's dialog 버전 stays drawn: the result stays, and
+/// Under the quit question 버전 stays drawn: the result stays, and
 /// no pass changes its node or its live setting.
 #[test]
 fn a_result_stays_under_a_dialog() {
@@ -14988,7 +15419,7 @@ fn a_result_stays_under_a_dialog() {
     assert_eq!(before.1, Some(Live::Polite));
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     assert_eq!(
         the_line(&tree, &run.app, &latest),
         before,
@@ -15000,7 +15431,7 @@ fn a_result_stays_under_a_dialog() {
         before,
         "under the dialog"
     );
-    run.app.refusal = None;
+    run.app.quit_question = None;
     let tree = pass_of(&run.ctx, &mut run.app);
     assert_eq!(
         the_line(&tree, &run.app, &latest),
@@ -16619,9 +17050,9 @@ fn help_from_a_setup_step_and_back_returns_to_the_step() {
 }
 
 #[test]
-fn help_is_not_opened_under_the_refusal_dialog() {
+fn help_is_not_opened_under_the_quit_question() {
     let mut run = reading();
-    click_as_quit_is_refused(&mut run, "window-help");
+    click_as_quit_asks(&mut run, "window-help");
     assert_eq!(run.app.screen, Screen::Main);
 }
 
@@ -16687,15 +17118,15 @@ fn tray_help_from_version_then_back_goes_to_main() {
 }
 
 #[test]
-fn tray_help_under_the_refusal_keeps_the_dialog_focused() {
+fn tray_help_under_the_quit_question_keeps_the_dialog_focused() {
     let mut run = reading();
     run.quit(Some(true));
     shown_twice(&run.ctx, |ui| run.app.both(ui));
     run.record.borrow_mut().queued.push(TrayEvent::Help);
     let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
     assert_eq!(run.app.screen, Screen::Help);
-    assert!(run.app.refusal.is_some());
-    let ok = run.app.strings.label("tray-quit-refused-ok");
+    assert!(run.app.quit_question.is_some());
+    let ok = run.app.strings.label("tray-quit-ask-keep");
     assert_eq!(focused_name(&tree), Some(ok));
 }
 
@@ -17430,9 +17861,9 @@ fn the_help_region_contains_its_rows_and_open_paragraphs() {
 }
 
 /// Help in the pseudo-locale on a reading app with every row open but the
-/// third, and the first row focused by Tab; then the refused Quit's dialog,
+/// third, and the first row focused by Tab; then the quit question,
 /// which takes the focus. The first row's id.
-fn help_under_the_refusal(run: &mut Reading) -> egui::Id {
+fn help_under_the_quit_question(run: &mut Reading) -> egui::Id {
     run.app.strings = Strings::for_system(Locale::Pseudo, run.app.system);
     run.app.set_screen(&run.ctx, Screen::Help);
     open_every_row(&run.ctx, &mut run.app);
@@ -17442,7 +17873,7 @@ fn help_under_the_refusal(run: &mut Reading) -> egui::Id {
     let row = run.ctx.memory(|memory| memory.focused()).expect("no focus");
     run.quit(Some(true));
     shown_twice(&run.ctx, |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     row
 }
 
@@ -17460,18 +17891,18 @@ fn key_on_a_row_under_the_dialog(run: &mut Reading, row: egui::Id, pressed: Key)
     run.ctx.memory_mut(|memory| memory.request_focus(row));
     assert_eq!(run.ctx.memory(|memory| memory.focused()), Some(row));
     assert!(
-        run.app.refusal.is_some(),
+        run.app.quit_question.is_some(),
         "the dialog went before {pressed:?}"
     );
     key_then_settle(&run.ctx, &mut run.app, key(pressed))
 }
 
-/// With a row focused under the refused Quit's dialog, Page Down scrolls
+/// With a row focused under the quit question, Page Down scrolls
 /// nothing behind it.
 #[test]
-fn keys_under_the_refusal_do_not_scroll_help() {
+fn keys_under_the_quit_question_do_not_scroll_help() {
     let mut run = reading();
-    let row = help_under_the_refusal(&mut run);
+    let row = help_under_the_quit_question(&mut run);
     let top = row_rect(&pass_of(&run.ctx, &mut run.app), &run.app, 0).top();
     for _ in 0..2 {
         let tree = key_on_a_row_under_the_dialog(&mut run, row, Key::PageDown);
@@ -17479,7 +17910,7 @@ fn keys_under_the_refusal_do_not_scroll_help() {
     }
 }
 
-/// Under the refused Quit's dialog nothing changes a row. The key half pins
+/// Under the quit question nothing changes a row. The key half pins
 /// a behaviour (egui drops the focus of a row below the dialog before its
 /// press is read, see [`key_on_a_row_under_the_dialog`]), not `asked`'s
 /// guard. The assistive
@@ -17488,10 +17919,10 @@ fn keys_under_the_refusal_do_not_scroll_help() {
 /// measured from the state it found and asserted on its own, so that
 /// every one of them fails without the guard.
 #[test]
-fn under_the_refusal_dialog_no_key_and_no_accessibility_action_toggles_a_row() {
+fn under_the_quit_question_no_key_and_no_accessibility_action_toggles_a_row() {
     use egui::accesskit::Action;
     let mut run = reading();
-    let row = help_under_the_refusal(&mut run);
+    let row = help_under_the_quit_question(&mut run);
     let tree = pass_of(&run.ctx, &mut run.app);
     let states = open_states(&tree, &run.app);
     assert!(!states[2] && states[0] && states[1] && states[3]);
@@ -19433,7 +19864,7 @@ fn the_window_is_marked_shown_by_each_way_it_appears() {
     reopen.send(()).expect("the notice");
     rig.logic(0, Some(false));
     assert!(rig.app.ever_shown, "the reopen");
-    // `show_window` itself (a refused Quit, a reopen in place).
+    // `show_window` itself (the quit question, a reopen in place).
     let mut rig = unseen_on(DriverSetup::Unknown);
     rig.app.show_window(&rig.ctx);
     assert!(rig.app.ever_shown, "show_window");
@@ -19945,8 +20376,8 @@ impl Restarting {
 }
 
 /// Step 1's button opens the camera extensions' page, once, and nothing
-/// else in the press's pass: no quit, no refusal (a reader is known, which
-/// would refuse a quit), no request of the driver, nothing armed.
+/// else in the press's pass: no quit, no quit question (a reader is known,
+/// so a quit would ask), no request of the driver, nothing armed.
 #[test]
 fn a_press_on_step_one_opens_the_camera_extensions_page_and_nothing_else() {
     let mut rig = restarting_read(true);
@@ -19958,7 +20389,7 @@ fn a_press_on_step_one_opens_the_camera_extensions_page_and_nothing_else() {
     rig.press(OPEN_SETTINGS, 100);
     assert_eq!(*asked.borrow(), [Address::CameraExtensionSettings]);
     assert!(!rig.app.quitting);
-    assert!(rig.app.refusal.is_none());
+    assert!(rig.app.quit_question.is_none());
     assert_eq!(rig.driver.requests(), requests, "a request");
     assert_eq!(rig.driver.refreshes(), refreshes, "a refresh");
     assert_eq!(rig.app.open_after_request, None, "an open armed");
@@ -20191,7 +20622,7 @@ fn a_press_on_step_two_quits_as_the_trays_quit_does() {
     rig.reach_step_two(0);
     rig.press(QUIT_GARIM, 400);
     assert!(rig.app.quitting);
-    assert!(rig.app.refusal.is_none());
+    assert!(rig.app.quit_question.is_none());
     assert!(asked.borrow().is_empty());
 }
 
@@ -20257,23 +20688,64 @@ impl Restarting {
 }
 
 /// The restart rig over a shown app whose loop runs for one known reader
-/// (a tray; the tray's Quit is refused), in `state`; a successor's seam
-/// when `successor`.
+/// (a tray; a quit would cut that reader, so the tray's Quit asks), in
+/// `state`; a successor's seam when `successor`.
 fn restarting_read(successor: bool) -> Restarting {
     let run = reading();
     restarting_on(run.ctx, run.app, DriverSetup::ApprovedNotVisible, successor)
 }
 
 #[test]
-fn a_press_while_quit_is_refused_shows_the_refusal_dialog() {
+fn the_restart_press_with_a_reader_asks_the_quit_question() {
     let mut rig = restarting_read(false);
     rig.drawn(0);
-    assert_eq!(rig.step(), SCREEN_3, "the premise: a reader, quit refused");
+    assert_eq!(
+        rig.step(),
+        SCREEN_3,
+        "the premise: a reader a quit would cut"
+    );
     rig.press(RESTART_BUTTON, 100);
-    assert!(rig.app.refusal.is_some(), "the refusal dialog");
+    assert!(rig.app.quit_question.is_some(), "no question");
     assert_eq!(rig.app.attempt, Attempt::None);
     assert_eq!(rig.script.releases(), 0);
     assert_eq!(rig.script.launches(), 0);
+}
+
+/// "Quit anyway" after the restart press quits Garim and launches no new
+/// one: a pressed restart cannot be carried out while an app reads.
+#[test]
+fn quit_anyway_after_it_quits_and_asks_no_launch() {
+    let mut rig = restarting_read(false);
+    rig.drawn(0);
+    rig.press(RESTART_BUTTON, 100);
+    let start = rig.at(200);
+    let sent = quit_anyway(&rig.ctx, &mut rig.app, start);
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(rig.app.quitting);
+    assert_eq!(rig.app.attempt, Attempt::None);
+    assert_eq!(rig.script.releases(), 0);
+    assert_eq!(rig.script.launches(), 0);
+}
+
+/// With a reader known and a loop running, the automatic restart asks on
+/// every pass and never gives up: past the hold limit no attempt failed,
+/// nothing was launched and no quit question was raised. A caller that
+/// read the rule the wrong way round would hold for the living loop and
+/// end in `Attempt::Failed` past the limit.
+#[test]
+fn the_automatic_restart_with_a_reader_asks_and_never_gives_up() {
+    let mut rig = restarting_read(false);
+    rig.drawn(0);
+    assert!(rig.app.screen.main_like(), "the premise: the main screen");
+    assert_eq!(rig.app.frontmost_now, Frontmost::Clear, "the premise");
+    assert!(!rig.app.hidden, "the premise: the window is shown");
+    for ms in (100..=5_200).step_by(100) {
+        rig.drawn(ms);
+        assert_eq!(rig.app.restart, Restart::Ask, "at {ms} ms");
+    }
+    assert_eq!(rig.app.attempt, Attempt::None);
+    assert_eq!(rig.script.launches(), 0);
+    assert!(rig.app.quit_question.is_none(), "no question");
 }
 
 /// A demand the window made on the pass before (its lease stands until
@@ -20443,10 +20915,9 @@ fn a_failure_after_a_close_request_shows_a_window_that_draws() {
 }
 
 /// "가림 종료" on screens 4 (at its second step) and 5 is the tray's Quit:
-/// refused while an application reads Garim Camera, with the refusal
-/// dialog.
+/// it asks first while an application reads Garim Camera.
 #[test]
-fn quit_on_the_restart_failure_screens_is_refused_while_a_reader_is_known() {
+fn quit_on_the_restart_failure_screens_is_asked_while_a_reader_is_known() {
     for successor in [true, false] {
         let mut rig = restarting_read(successor);
         rig.app.layout = SettingsLayout::SequoiaOrLater;
@@ -20464,14 +20935,14 @@ fn quit_on_the_restart_failure_screens_is_refused_while_a_reader_is_known() {
         assert_eq!(rig.step(), Some(SetupStep::Driver(expected)));
         rig.press(QUIT_GARIM, 500);
         assert!(!rig.app.quitting, "{expected:?}");
-        assert!(rig.app.refusal.is_some(), "{expected:?}");
+        assert!(rig.app.quit_question.is_some(), "{expected:?}");
     }
 }
 
-/// Nothing is pressed under the refused Quit's dialog on screens 4 (at its
-/// second step) and 5.
+/// Nothing is pressed under the quit question on screens 4 (at its second
+/// step) and 5.
 #[test]
-fn quit_on_the_restart_failure_screens_is_ignored_under_the_refusal_dialog() {
+fn quit_on_the_restart_failure_screens_is_ignored_under_the_quit_question() {
     for successor in [true, false] {
         let mut rig = if successor {
             let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
@@ -20492,10 +20963,7 @@ fn quit_on_the_restart_failure_screens_is_ignored_under_the_refusal_dialog() {
         let app = &mut rig.app;
         frame(&rig.ctx, vec![Event::PointerMoved(at)], |ui| app.both(ui));
         frame(&rig.ctx, vec![button(true)], |ui| app.both(ui));
-        app.refusal = Some(Refusal {
-            text: String::new(),
-            focus_pending: true,
-        });
+        app.quit_question = Some(question(String::new(), true));
         frame(&rig.ctx, vec![button(false)], |ui| app.both(ui));
         assert!(!rig.app.quitting, "successor {successor}");
     }
@@ -22142,10 +22610,10 @@ fn without_pictures_there_is_no_link() {
 }
 
 #[test]
-fn the_link_does_nothing_under_the_refusal() {
+fn the_link_does_nothing_under_the_quit_question() {
     let mut run = reading();
     give_pictures(&mut run.app);
-    click_as_quit_is_refused(&mut run, LINK_ID);
+    click_as_quit_asks(&mut run, LINK_ID);
     assert_eq!(run.app.screen, Screen::Main);
 }
 
@@ -22607,13 +23075,13 @@ fn any_setup_step_sends_the_picker_to_the_main_screen() {
 }
 
 #[test]
-fn a_refusal_on_the_picker_shows_its_dialog() {
+fn a_quit_question_on_the_picker_shows_its_dialog() {
     let mut run = reading();
     give_pictures(&mut run.app);
     run.app.set_screen(&run.ctx, Screen::Picker);
     run.quit(Some(true));
     let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
     assert!(tree.of_role(Role::Dialog).is_some(), "no dialog drawn");
     assert_eq!(run.app.screen, Screen::Picker);
 }
@@ -23442,8 +23910,8 @@ fn a_setup_step_met_on_the_return_drops_the_wish_for_good() {
     }
 }
 
-/// Under the refused Quit's dialog neither Escape nor Back leaves the
-/// picker, and no wish arises. The refusal needs a running loop with a
+/// Under the quit question neither Escape nor Back leaves the
+/// picker, and no wish arises. The question needs a running loop with a
 /// reader, which the test rig builds for macOS only; the dialog's gate
 /// (`App::dialog_open`) is the same on every system.
 #[test]
@@ -23454,7 +23922,7 @@ fn no_return_and_no_wish_under_a_dialog() {
         run.app.set_screen(&run.ctx, Screen::Picker);
         run.quit(Some(true));
         shown_twice(&run.ctx, |ui| run.app.both(ui));
-        assert!(run.app.refusal.is_some(), "{how:?}: no refusal");
+        assert!(run.app.quit_question.is_some(), "{how:?}: no question");
         return_by(&run.ctx, &mut run.app, how);
         assert_eq!(run.app.screen, Screen::Picker, "{how:?}");
         assert!(run.app.return_wish.is_none(), "{how:?}");
@@ -25031,7 +25499,7 @@ fn a_click_on_the_storys_text_neither_takes_nor_drops_the_regions_focus() {
 }
 
 /// Back by Enter on the bar's Back from a screen opened by keyboard, and
-/// the refused Quit's dialog opening before Settings' first pass: the
+/// the quit question opening before Settings' first pass: the
 /// return is dropped, so nothing is focused once the dialog is gone.
 #[test]
 fn the_info_rows_return_is_dropped_under_a_dialog() {
@@ -25048,7 +25516,7 @@ fn the_info_rows_return_is_dropped_under_a_dialog() {
     assert!(run.app.return_wish.is_some(), "premise: no return asked");
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     pass_of(&run.ctx, &mut run.app);
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     assert!(
         run.app.return_wish.is_none(),
         "the return outlived the dialog"
@@ -25060,7 +25528,7 @@ fn the_info_rows_return_is_dropped_under_a_dialog() {
         Some(row),
         "the row took the focus under the dialog"
     );
-    run.app.refusal = None;
+    run.app.quit_question = None;
     let tree = pass_of(&run.ctx, &mut run.app);
     assert_eq!(focus_of(&tree), None);
 }
@@ -26882,20 +27350,16 @@ fn a_failed_remove_is_warned_and_said() {
 }
 
 #[test]
-fn nothing_is_asked_of_the_panel_under_the_quit_refusal() {
+fn nothing_is_asked_of_the_panel_under_the_quit_question() {
     let mut rig = own_rig();
     let add = rig.app.strings.label("controls-own-add");
     tab_to(&rig.ctx, &mut rig.app, &add);
-    let text = rig.app.strings.quit_refused(None);
-    rig.app.refusal = Some(Refusal {
-        text,
-        focus_pending: true,
-    });
+    let text = rig.app.strings.quit_ask(None);
+    rig.app.quit_question = Some(question(text, true));
     // Enter on the focused link in the pass that opens the dialog, a drawn
-    // pass alone (with no reader, `logic` would close the dialog first):
-    // egui blocks the underlay only from the next pass, and the dialog
-    // takes the focus only once it has been measured, so here the app's
-    // own state must refuse.
+    // pass alone: egui blocks the underlay only from the next pass, and the
+    // dialog takes the focus only once it has been measured, so here the
+    // app's own state must refuse.
     frame(&rig.ctx, key(Key::Enter), |ui| rig.app.on_ui(ui, now()));
     rig.app.ask_panel(None);
     assert!(rig.panels.borrow().is_empty());
@@ -29406,9 +29870,170 @@ fn the_trays_quit_during_an_install_is_an_input_and_closes_no_viewport() {
 fn a_close_that_quits_while_sealed_is_a_quit_to_the_machine() {
     let mut rig = sealed_on_version("close-quits");
     assert!(rig.app.tray.is_none());
-    rig.acting(300, |app, ctx, _| app.on_close_request(ctx));
+    rig.acting(300, |app, ctx, now| app.on_close_request(ctx, now));
     assert!(!rig.app.installing.sealed);
     assert!(rig.app.quitting);
+}
+
+/// "Quit anyway" on a close's question while sealed before the hand-over
+/// is a close that quits: the machine is given the quit (it unseals),
+/// which the set-up's way does not do. No reader stands beside a seal, so
+/// the close's question is set by hand.
+#[test]
+fn quit_anyway_after_a_close_while_sealed_gives_the_quit_to_the_machine() {
+    let mut rig = sealed_on_version("close-question-sealed");
+    let installing = &rig.app.installing;
+    assert!(installing.sealed && !installing.handed_over, "the premise");
+    rig.app.quit_question = Some(QuitQuestion {
+        asked: QuitAsked::Close,
+        ..question(String::new(), false)
+    });
+    rig.acting(300, |app, ctx, now| app.quit_anyway(ctx, now));
+    assert!(
+        !rig.app.installing.sealed,
+        "the machine did not hear the quit"
+    );
+    assert!(rig.app.quitting && rig.app.quit_question.is_none());
+}
+
+/// The install rig on 버전 with a tray, and the keeper of a [`reading`] app
+/// in place of its own: that loop runs for one known reader, so a quit
+/// would cut it and the tray's Quit asks, while the install reads its own
+/// count from the rig's seam (a known zero). The [`Reading`] is kept for
+/// its count.
+fn install_rig_reading(name: &str) -> (DownloadRig, Reading) {
+    let mut run = reading();
+    let mut rig = install_rig(name);
+    std::mem::swap(&mut rig.app.keeper, &mut run.app.keeper);
+    tray_on(&mut rig.app);
+    rig.app.set_screen(&rig.ctx, Screen::Version);
+    (rig, run)
+}
+
+/// The reader of `run`'s loop, now in `app`'s keeper, leaves: the keeper
+/// reports none, and the install's seam has a known zero copied at `at`.
+fn reader_leaves(app: &App, run: &Reading, at: Instant) {
+    *run.count.lock().expect("the count") = ReaderCount::Known(0);
+    let none = ReaderCount::Known(0);
+    let seen = app.keeper.wait_for_view(|view| view.readers == none, 100);
+    assert!(seen.is_some(), "the keeper never reported the reader gone");
+    readers_at(none, Some(at));
+}
+
+/// "Keep using Garim" by Escape in two drawn passes of the rig at `ms`:
+/// one that lays the dialog out, one with the key.
+fn keep_by_escape(rig: &mut DownloadRig, ms: u64) {
+    let at = rig.instant(ms);
+    let app = &mut rig.app;
+    frame(&rig.ctx, Vec::new(), |ui| app.both_at(ui, at));
+    frame(&rig.ctx, key(Key::Escape), |ui| app.both_at(ui, at));
+}
+
+/// The press on 버전 while an app reads stays pending under the question
+/// the tray's Quit raises, and after "Keep using Garim"; a Quit answered
+/// with "Quit anyway" drops it, as any tray Quit does, and quits.
+#[test]
+fn a_tray_quit_with_a_pending_install_press_and_a_reader_asks_and_keep_keeps_the_press() {
+    let (mut rig, _run) = install_rig_reading("pending-asks");
+    rig.app.ask_install();
+    assert!(rig.app.installing.pending.is_some(), "the premise: pending");
+    let sent = rig.acting(100, |app, ctx, now| app.tray_quit(ctx, now));
+    assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(rig.app.quit_question.is_some(), "no question");
+    assert!(
+        rig.app.installing.pending.is_some(),
+        "the question dropped the press"
+    );
+    keep_by_escape(&mut rig, 110);
+    assert!(rig.app.quit_question.is_none(), "Keep left it open");
+    assert!(
+        rig.app.installing.pending.is_some(),
+        "Keep dropped the press"
+    );
+    rig.acting(200, |app, ctx, now| app.tray_quit(ctx, now));
+    assert!(rig.app.quit_question.is_some(), "no second question");
+    let sent = rig.acting(210, |app, ctx, now| app.quit_anyway(ctx, now));
+    assert!(
+        rig.app.installing.pending.is_none(),
+        "the quit kept the press"
+    );
+    assert!(rig.app.quitting);
+    assert_eq!(closes(&sent), 1, "{sent:?}");
+}
+
+/// The one order in which the question meets the hand-over: a press on
+/// 버전 pending while an app reads; the tray's Quit asks; the reader
+/// leaves and the question stays; the press seals at `ms` 200, with the
+/// question still open. The prepare job answers `Ready`.
+fn sealed_under_the_question(name: &str) -> DownloadRig {
+    let (mut rig, run) = install_rig_reading(name);
+    let ready = Outcome::Prepared(crate::updater::Prepared::Ready);
+    queued_jobs(&mut rig.app, install_inline, vec![ready]);
+    rig.app.ask_install();
+    rig.acting(100, |app, ctx, now| app.tray_quit(ctx, now));
+    assert!(rig.app.quit_question.is_some(), "no question");
+    reader_leaves(&rig.app, &run, rig.instant(150));
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.sealed, "the press did not seal");
+    assert!(rig.app.quit_question.is_some(), "the question went");
+    rig
+}
+
+/// The hand-over hides the window and the question with it, in the install's
+/// own order.
+#[test]
+fn the_installs_hide_window_clears_the_question() {
+    let mut rig = sealed_under_the_question("question-hand-over");
+    to_prepare(&mut rig);
+    rig.at(5400);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5450)));
+    rig.app.install_seam.spawn = install_no_thread;
+    rig.app.restart_seam.release = Box::new(|| true);
+    rig.at(5450);
+    assert!(rig.app.installing.handed_over, "the swap is handed over");
+    assert!(rig.app.quit_question.is_none(), "the question outlived it");
+}
+
+/// "Quit anyway" between the seal and the hand-over is the tray's Quit
+/// during a sealed install: the machine is given the quit (it unseals)
+/// and the ordinary quit follows.
+#[test]
+fn quit_anyway_after_the_reader_left_and_the_install_sealed_gives_the_quit_to_the_machine() {
+    let mut rig = sealed_under_the_question("question-sealed");
+    let sent = rig.acting(300, |app, ctx, now| app.quit_anyway(ctx, now));
+    assert!(
+        !rig.app.installing.sealed,
+        "the machine did not hear the quit"
+    );
+    assert!(rig.app.quitting);
+    assert_eq!(closes(&sent), 1, "{sent:?}");
+    assert!(rig.app.quit_question.is_none());
+}
+
+/// After the hand-over the tray's Quit is only given to the machine, also
+/// while an app reads: no question, no close.
+#[test]
+fn a_tray_quit_after_the_hand_over_with_a_reader_asks_nothing() {
+    let (mut rig, _run) = install_rig_reading("hand-over-reader");
+    queued_jobs(&mut rig.app, install_inline, vec![]);
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.sealed, "the premise: sealed");
+    rig.app.installing.handed_over = true;
+    let sent = rig.acting(300, |app, ctx, now| {
+        let f = app.unseen(now);
+        assert!(
+            quit_cuts_a_reader(f.readers, f.loop_exists_or_starting),
+            "the premise: a quit here would cut a reader"
+        );
+        app.tray_quit(ctx, now);
+    });
+    assert!(rig.app.installing.quit);
+    assert!(rig.app.quit_question.is_none(), "a question was asked");
+    assert!(!rig.app.quitting);
+    assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
 }
 
 /// Starts the install's job on a thread of its own.
@@ -30119,14 +30744,14 @@ fn closing_the_last_window_is_seen_by_the_machine_before_anything_quits() {
     let (ctx, mut app, _) = last_window_app(AtPath::Unknown);
     assert!(app.tray.is_none());
     let _ = ctx.run_logic(&input(Some(true), false, Vec::new()), |ctx| {
-        app.on_close_request(ctx);
+        app.on_close_request(ctx, rig_pass());
     });
     assert!(app.installing.last_window_closed);
     assert!(!app.quitting);
     app.quitting = true;
     let sent = ctx
         .run_logic(&input(Some(true), false, Vec::new()), |ctx| {
-            app.on_close_request(ctx);
+            app.on_close_request(ctx, rig_pass());
         })
         .viewport_commands
         .get(&ViewportId::ROOT)
@@ -31185,7 +31810,7 @@ fn a_window_closed_with_its_close_button_counts_as_hidden() {
     rig.app.show_window(&ctx);
     rig.app.gaps_now = gaps_of(500);
     rig.logic_at(500, Some(true), Some(true));
-    rig.app.on_close_request(&ctx);
+    rig.app.on_close_request(&ctx, rig.instant(500));
     assert!(rig.app.hidden, "hidden to the tray by the close");
     let before = rig.driver.refreshes();
     let first = 1000;
@@ -32431,7 +33056,7 @@ fn closing_on_the_signal_does_not_ask_the_trays_quit_question() {
     let sent = rig.pass();
     assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
     assert!(rig.app.quitting);
-    assert!(rig.app.refusal.is_none());
+    assert!(rig.app.quit_question.is_none());
     assert!(matches!(
         rig.app.windows_install.phase(),
         SetupPhase::Closing { .. }
@@ -33176,16 +33801,13 @@ fn opening_settings_or_the_picker_during_the_notice_ends_it() {
 
 #[test]
 fn a_dialog_open_during_the_notice_ends_it() {
-    // The refused Quit's dialog, then the confirmation of 그대로 보여주기.
-    for dialog in ["refusal", "confirm"] {
+    // The quit question, then the confirmation of 그대로 보여주기.
+    for dialog in ["question", "confirm"] {
         let (mut rig, base) = notice_rig("notice-dialog");
         raise_notice(&mut rig, base);
-        if dialog == "refusal" {
-            let text = rig.app.strings.quit_refused(None);
-            rig.app.refusal = Some(Refusal {
-                text,
-                focus_pending: true,
-            });
+        if dialog == "question" {
+            let text = rig.app.strings.quit_ask(None);
+            rig.app.quit_question = Some(question(text, true));
         } else {
             rig.app.confirm = Some(Confirm {
                 focus_pending: true,

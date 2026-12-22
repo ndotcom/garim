@@ -31,7 +31,7 @@
 //!   arrow is cancelled in the same pass, so the focus stays on the row (no
 //!   key moves between rows, as in WAI-ARIA's accordion pattern). Without
 //!   that focus the keys do nothing here.
-//! - Under a modal layer (the refused Quit's dialog) no key and no
+//! - Under a modal layer (the quit question) no key and no
 //!   assistive action changes a row or scrolls the page.
 
 use std::sync::Arc;
@@ -270,8 +270,8 @@ fn question_row(ui: &mut Ui, index: usize, name: &str, system: System) -> bool {
 /// The state a row that was `open` has after this pass: toggled by a
 /// press ([`pressed`]: never a held key's repeats, so not egui's own
 /// click), opened by an assistive Expand, closed by Collapse. Unchanged
-/// while the row's layer does not allow interaction (the refused Quit's
-/// dialog stands over Help): egui filters neither an assistive Click nor
+/// while the row's layer does not allow interaction (the quit question
+/// stands over Help): egui filters neither an assistive Click nor
 /// Expand or Collapse by layer, and this view writes the state itself.
 fn asked(ui: &Ui, response: &Response, open: bool) -> bool {
     let layer = ui.layer_id();
