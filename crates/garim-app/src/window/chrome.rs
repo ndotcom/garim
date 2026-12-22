@@ -216,10 +216,10 @@ pub(crate) fn frame(ui: &mut Ui, system: System) -> Rect {
 }
 
 /// Whether Garim draws the window's edge itself on `system`: Windows,
-/// where the window has no system frame and no system shadow, so that on
-/// a backdrop of its own colour the window would have no visible edge.
-/// macOS has the system's frame. Linux has the same bare window and no
-/// edge: Linux work is paused.
+/// where the window has no system frame and no system shadow
+/// (`platform::clear_undecorated_shadow`), so that on a backdrop of its
+/// own colour the window would have no visible edge. macOS has the
+/// system's frame. Linux has the same bare window and no edge.
 pub(crate) fn draws_edge(system: System) -> bool {
     system == System::Windows
 }

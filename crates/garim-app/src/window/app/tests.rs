@@ -1247,22 +1247,38 @@ fn the_window_has_its_edge_on_every_screen_on_windows() {
     }
 }
 
+/// With nothing open on a higher layer, the edge is the frame's last
+/// shape: nothing the screen paints can cover it.
 #[test]
 fn the_edge_is_painted_over_the_screens_content() {
     for theme in [egui::Theme::Light, egui::Theme::Dark] {
-        let block = tokens::palette(theme).bg_layer_default.color32();
         for (view, tree) in edge_views(System::Windows, theme) {
             let edge = the_edge(&tree, theme, &format!("{theme:?} {view}"));
-            let last_block = every_shape(&tree)
-                .into_iter()
-                .rposition(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == block));
-            let last_block = last_block.unwrap_or_else(|| panic!("{theme:?} {view}: no block"));
-            assert!(
-                edge > last_block,
-                "{theme:?} {view}: {edge} <= {last_block}"
-            );
+            let last = every_shape(&tree).len() - 1;
+            assert_eq!(edge, last, "{theme:?} {view}");
         }
     }
+}
+
+/// A dialog's backdrop lies above the edge and dims it with the rest: the
+/// edge is painted before the modal's scrim (egui's `Modal`: black at
+/// alpha 100, as in `the_dialogs_first_visible_frame_is_whole`).
+#[test]
+fn the_edge_lies_under_a_dialogs_backdrop() {
+    let scrim = Color32::from_black_alpha(100);
+    let theme = egui::Theme::Light;
+    let ctx = themed();
+    ctx.set_theme(theme);
+    let mut app = app(System::Windows);
+    app.quit_question = Some(question(String::new(), true));
+    let tree = shown_twice(&ctx, |ui| app.both(ui));
+    assert!(app.quit_question.is_some(), "the question closed");
+    let edge = the_edge(&tree, theme, "quit question");
+    let backdrop = every_shape(&tree)
+        .into_iter()
+        .position(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == scrim));
+    let backdrop = backdrop.unwrap_or_else(|| panic!("no backdrop"));
+    assert!(edge < backdrop, "{edge} >= {backdrop}");
 }
 
 #[test]
