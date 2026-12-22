@@ -1497,6 +1497,102 @@ movement.
 The constant `MATTE_AGE_BOUND` no longer exists; wherever this ADR names
 it, or a matte's age bound, it is read as this rule.
 
+## Amendment, 2026-12-22: the matte is closed and eroded by one texel before the blur, and the bounds are 0.30 to 0.55
+
+(Entered by the coordinator; wording to be reviewed by the maintainer.)
+
+**What the maintainer saw and said.** On the background picker's preview
+(2026-12-22): a band round the person; the proposal to weaken the matte's
+dark part so that the edge moves inward and to firm it. Shown panels of
+the bounds (0.30, 0.55): "띠를 더 안쪽으로 옮길 수 있어? 아직 보이는 것
+같아서". Shown seven columns (six pairs of bounds further in, and
+(0.30, 0.55) on probabilities eroded by one matte texel before the blur),
+with the cost of the last named to them (anything up to two texels wide
+is no longer drawn: a headset's boom microphone was mostly cut away in the
+panel): "맨 마지막으로 하자", and again "7번째".
+
+**The chain, item 7 restated.** On the matte thread, at the model's
+resolution, for both model kinds: the probabilities are cleaned (NaN,
+negatives and −0.0 become +0.0; values above 1 become 1); CLOSED (a 3×3
+maximum, then a 3×3 minimum); ERODED (a 3×3 minimum); blurred (the 3×3
+binomial of the amendment of 2026-12-18); then `smoothstep(0.30, 0.55)`.
+Every pass repeats the plane's border: outside the plane is neither
+person nor background. The output thread is unchanged. The bounds 0.10 to
+0.50 of item 7 and of the amendments above are replaced.
+
+**Why the closing.** The maintainer chose the plain erosion's look. The
+plan's first reading found a cost they had not seen: a 3×3 minimum grows a
+one-texel dip of the probability inside the body into a hole that the blur
+no longer heals. Measured: with the plain erosion, 482 interior texels
+drawn below half in 137 of 7,439 steps (landscape), in three clips of ten,
+several steps a second in two of them; with the closing first: none. The
+outline is where the chosen column had it (seen in panels of the same
+moments by the coordinator). The maintainer was shown two of those panels
+with the reason.
+
+**The measurement** (the tool of the 2026-12-18 amendment carried onto
+main, branch `measure/matte-bounds`; it reproduces the 12-18 runs step for
+step: 9,717 of 9,732 steps equal as text; ten clips of 30 s, twenty
+replays, both model kinds; per step at the frame's size, 1280×720; today |
+this chain):
+
+| | landscape | multiclass |
+|---|---|---|
+| firm halo (alpha ≥ 0.5 where the model < 0.10), px | 724.7 → 11.0 | 166.8 → 0 |
+| ring (alpha ≥ 0.1 where the model < 0.10), px | 4,364.8 → 21.7 | 2,210.5 → 0 |
+| person not drawn (alpha < 0.5 where the model > 0.90), px | 0.1 → 4,303.1 | 0 → 2,222.2 |
+| ramp, median px | 6.90 → 5.65 | 6.16 → 4.32 |
+| crossings of alpha 0.5, at rest and moving in sum | 61.2 → 58.6 | 111.3 → 104.4 |
+| interior holes | none → none | none → none |
+
+The "at rest" column of the 12-18 flicker measure is not read for this
+chain: it classes a crossing by the texel's own probability change, and
+after a minimum or maximum a texel's alpha follows its neighbours'.
+
+**The cost, stated.** The outline lies one matte texel inside the model's
+(about 5 px at 720p on the landscape plane; 5 px across and 2.8 px down on
+the multiclass one): the "person not drawn" row is that ring, a larger
+share of a small or distant person. Narrow attached parts kept: up to two
+texels wide 22.5 % (landscape) and 22.9 % (multiclass); up to four 34.9 %
+and 31.7 %; up to six 44.5 % and 39.0 %. A 3×3 closing fills gaps up to
+two texels wide (10 px at 720p; 5.6 px down on the multiclass plane):
+between an arm and the body or between fingers the camera's picture then
+shows where the backdrop should; not seen as a visible fault in the ten
+clips (they hold no spread fingers and no narrow gap at the arm). The edge
+is stepped when enlarged (the matte's texel).
+
+**What was found on the way.** The drawn edge depends only on the bounds'
+midpoint (the smoothstep is 0.5 there). The halo was the 12-18 blur times
+the low midpoint 0.30: the drawn edge sat outside the model's own line.
+With bounds alone the knee is at a midpoint of 0.40 to 0.425 (98 to 99.5 %
+of the firm halo gone for 5 to 10 % of the two-texel-wide parts);
+(0.30, 0.55) alone left 96.6 px of halo a step (landscape). What remained
+visible to the maintainer there was the ring and, inside the edge, the
+camera's own mixed pixels (the lens and the encoder spread the edge over 5
+to 6 px), which no bounds reach until the line sits up to a texel inside.
+
+**Precedent.** Shrinking a matte ("choke", "erode") is an established
+operation (After Effects' Simple Choker, Nuke's Erode, Blender's
+Dilate/Erode, FFmpeg's `erosion`, OpenCV). Filling before shrinking:
+obs-backgroundremoval 1.1.13's contour step; Blender's and Primatte's core
+matte. No tool read closes and erodes GREY values and then softens:
+Garim's order on grey values is its own. Both webcam tools read that use
+morphology grow the person or default to off (obs-backgroundremoval's
+feather may itself pull the edge inward at its default: inferred from its
+code, not confirmed); Keylight's page advises against eroding. On the
+bounds: Jitsi's lowest tier is where (0.10, 0.50) came from, inside a
+pipeline with an edge snap and a temporal average; its higher tiers use
+(0.28, 0.65); tools without an edge-aware filter cut at 0.5 to 0.75. The
+readings are in the UI lane's notes `matte-erosion-precedents-2026-12-22`
+and `matte-bounds-measurement-plan-2`.
+
+**Not changed, and stated.** The Blur backdrop's own halo (the backdrop is
+the strong blur of the whole frame, the person included): a separate
+piece. Pull request #728 (a guided filter) stays a draft. Limits of the
+measurement: ten clips of 30 s; "narrow" is a width in model texels, not
+hair as such; the panels were looked at by the UI lane, the coordinator
+and, for the choice, the maintainer; none is kept in the repository.
+
 ## B. `docs/adr/0019-where-the-host-finds-its-runtime-and-model.md`: a new section after "Amendment, 2026-12-11: the background model (ADR-0028)"
 
 ## Amendment, 2026-12-14: the second background model (ADR-0028)
