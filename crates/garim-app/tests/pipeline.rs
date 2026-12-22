@@ -2693,6 +2693,9 @@ fn hold_frame_one(harness: &mut Harness) -> Sent {
     let sent = harness.next_matching(|sent| frame_number(&sent.bytes) == Some(1));
     assert!(covered(&sent, 1, face_a()), "{sent:?}");
     harness.detector.wait_held(2);
+    // The fake camera has frame 1 before the status counts it, and callers
+    // take a snapshot of the status next.
+    harness.wait_status(|status| status.published == Some(PolicyOutput::Covered));
     sent
 }
 
@@ -7394,9 +7397,11 @@ fn blurred_until_the_next_first_mask(harness: &mut Harness, from: u32) -> usize 
     let track = READY_FACE.generate().1;
     let mut blurred = 0;
     for n in from..from + 20 {
-        let before = harness.status_now().sent;
         let sent = harness.send(n, time_of(n));
-        let status = harness.wait_status(|status| status.sent > before);
+        // The status counts a frame only after the fake camera has it; `>=`
+        // because a resend may count one more meanwhile.
+        let seen = harness.observer.sent();
+        let status = harness.wait_status(|status| status.sent >= seen);
         assert!(!status.published_unmasked, "frame {n}: reported unmasked");
         if is_neutral(&sent) {
             continue;
@@ -8219,6 +8224,9 @@ fn as_is_sent(cover: Script<CoverStep>, limits: Limits, preview: Preview) -> Har
     harness.deliver(2, 600);
     let shown = harness.next_matching(|sent| frame_number(&sent.bytes) == Some(2));
     assert_eq!(shown.policy, AS_IS, "premise: {shown:?}");
+    // The fake camera has frame 2 before the status counts it, and callers
+    // take a snapshot of the status next.
+    harness.wait_status(|status| status.published == Some(AS_IS));
     harness
 }
 

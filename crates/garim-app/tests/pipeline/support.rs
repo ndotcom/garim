@@ -2940,6 +2940,8 @@ impl Harness {
         self.pipeline.as_ref().unwrap()
     }
 
+    /// The status as it is now: not settled after a frame wait (see
+    /// [`Harness::next`]).
     pub fn status_now(&self) -> Status {
         self.pipeline().status()
     }
@@ -2992,6 +2994,10 @@ impl Harness {
     }
 
     /// The next sent frame, waiting for it.
+    ///
+    /// Returns when the fake camera has the frame. The pipeline's status
+    /// counts a frame only after its send returned: before reading the
+    /// status, `wait_status` on a field written in that same update.
     pub fn next(&mut self) -> Sent {
         self.observer.wait_for(self.cursor + 1, GUARD).unwrap();
         let sent = self.observer.record(self.cursor).unwrap();
