@@ -22,7 +22,7 @@
 //! the reference's largest 8-connected component (the first met in row
 //! order on a tie), else detached.
 //!
-//! Lines, after the `s` lines: `f seq index` per kept step (the clip frame
+//! Lines, after the `s` lines: `fi seq index` per kept step (the clip frame
 //! its corner tag gave, `-` when none was read: the capture sequence skips
 //! frames the hand-off dropped, so it is not the clip frame); `n seq index
 //! low high` and the `s` lines' 17 columns, per step and named pair with the
@@ -246,6 +246,12 @@ fn narrow_texels(mask: &[bool], size: (usize, usize)) -> [Vec<(usize, bool)>; 3]
     })
 }
 
+/// p as the product cleans it before its blur (NaN 0, clamped to [0, 1]):
+/// what every measure of this module reads as p.
+fn cleaned(p: &[f32]) -> Vec<f32> {
+    p.iter().map(|&v| clamped(v)).collect()
+}
+
 /// The three references of a step, which no candidate changes: (b) what
 /// today's chain draws (the blur, then (0.10, 0.50), alpha >= 128), (c)
 /// p >= 0.5, (b') p >= 0.10; `clean` is p cleaned, `blurred` the product's
@@ -359,9 +365,9 @@ pub(crate) fn bounds_lines(
         let index = index_of(step.sequence).filter(|&i| i != u32::MAX);
         let index = index.map_or_else(|| "-".to_owned(), |i| i.to_string());
         without_index += u64::from(index == "-");
-        text.push_str(&format!("f\t{}\t{index}\n", step.sequence));
+        text.push_str(&format!("fi\t{}\t{index}\n", step.sequence));
         let class = step1::class_of(p, previous.as_ref().map(|(prev_p, _)| *prev_p));
-        let clean: Vec<f32> = p.iter().map(|&v| clamped(v)).collect();
+        let clean = cleaned(p);
         let mut blurred = p.to_vec();
         blur_for_measure(&mut blurred, size.0, size.1);
         let narrows = references(&clean, &blurred, size);
@@ -420,7 +426,11 @@ fn header(cands: &[Candidate]) -> String {
          their halo, ring, cut and band are not comparable in size with these\n\
          # step1 grid: pairs on the grid with the blur {on_grid}, with the blur in all \
          {with_blur}, named without the blur {}, candidates {}\n\
-         # step1 f columns: seq index (the clip frame; - when its tag was not read)\n\
+         # step1 references: b = main's chain today (the product's blur, then smoothstep \
+         (0.10, 0.50)), alpha >= 128; c = cleaned p >= 0.5; bp = cleaned p >= 0.10\n\
+         # step1 gap columns: the g lines' are of cleaned p, the s and n lines' of raw p: \
+         they can differ at NaN texels\n\
+         # step1 fi columns: seq index (the clip frame; - when its tag was not read)\n\
          # step1 n columns: seq index low high, then the s lines' 17 for that pair with the \
          blur: ramp_median ramp_p90 ramp_n bend25 bend50 bend75 halo ring cut hair_band \
          gap1_closed gap1_tinted gap1_all gap2_closed gap2_tinted gap2_all crossings_at_rest\n\
@@ -598,6 +608,16 @@ mod tests {
         );
     }
 
+    /// The texel (30, 30) touches the square (rows and columns 10..30) only
+    /// at the corner (29, 29): no 3x3 holding it fits, so it is narrow; by
+    /// 8-connectivity it is in the square's component, so it is attached
+    /// (by 4-connectivity it would be an island of its own, detached).
+    #[test]
+    fn a_texel_touching_at_a_corner_is_attached() {
+        let m = mask(S, |x, y| square(x, y) || (x, y) == (30, 30));
+        assert_eq!(narrow_texels(&m, S)[0], vec![(30 * 40 + 30, true)]);
+    }
+
     #[test]
     fn an_empty_reference_has_no_narrow_texel() {
         assert_eq!(
@@ -664,6 +684,69 @@ mod tests {
         assert_eq!(at(&b, (0.25, 0.75)), (half, 0, 0, 0, half, 0));
         assert_eq!(at(&b, (0.70, 0.90)), (127 * column, 0, column, 0, half, 0));
         assert_eq!(at(&p, (0.10, 0.50)), (half, 0, 0, 0, half, 0));
+    }
+
+    /// The references in their order b, c, bp, told apart on the raw-1 half
+    /// plane (columns 128 on: it touches three borders and opens back
+    /// whole, and it is every reference's largest component) with, far from
+    /// it and from each other, one texel of p = 0.6 at (50, 50) and a bar of
+    /// p = 0.3 at row 100, columns 50..=52. Blurred, the texel is
+    /// 0.6 x 4 / 16 = 0.15 and the bar's middle (0.3 + 0.6 + 0.3) / 4 x
+    /// 2 / 4 = 0.15: both below 0.30, so neither is drawn by today's chain
+    /// (alpha 11 at 0.15): b has no narrow texel. c (p >= 0.5) holds the
+    /// texel: 1 detached. bp (p >= 0.10) holds the texel and the bar's 3: 4
+    /// detached. None attached. Detached at k = 3: [0, 1, 4].
+    #[test]
+    fn the_references_are_today_then_half_then_a_tenth() {
+        let p: Vec<f32> = (0..LW * LH)
+            .map(|i| match (i % LW, i / LW) {
+                (50, 50) => 0.6,
+                (50..=52, 100) => 0.3,
+                (x, _) => f32::from(u8::from(x >= 128)),
+            })
+            .collect();
+        let narrows = references(&cleaned(&p), &blurred(&p), (LW, LH));
+        let at_three = |r: usize| {
+            let attached = narrows[r][0].iter().filter(|t| t.1).count();
+            (attached, narrows[r][0].len() - attached)
+        };
+        assert_eq!(
+            [at_three(0), at_three(1), at_three(2)],
+            [(0, 0), (0, 1), (0, 4)]
+        );
+    }
+
+    /// `model_half` counts cleaned raw p >= 0.5, not the plane the
+    /// smoothstep reads: with the line of p = 1 on row 72 (41 texels,
+    /// columns 20..=60), raw p gives the half plane's 128 x 144 = 18432 and
+    /// the line's 41: 18473. The blurred plane would give 18432 (column 127
+    /// is 0.25, column 128 0.75) and the line's 39 inner texels at exactly
+    /// 0.5 (its ends are 0.375, the rows beside it 0.25): 18471.
+    #[test]
+    fn the_model_half_reads_raw_p_not_the_blurred() {
+        let p = plane_with(Some(1.0));
+        let c = counts_at(&p, &blurred(&p), (0.10, 0.50), &Narrows::default());
+        assert_eq!(c.model_half, 18_473);
+    }
+
+    /// A NaN at (128, 72), the first column of the raw-1 half plane. Cleaned
+    /// it is 0, so it is p < 0.10. The product's blur reads it as 0 as well:
+    /// across, row 72 at column 128 is (0 + 0 + 1) / 4 = 0.25 and rows 71
+    /// and 73 are (0 + 2 + 1) / 4 = 0.75; down, (0.75 + 0.5 + 0.75) / 4 =
+    /// 0.5 exactly, so (0.10, 0.50) draws it (255): one texel of halo, and
+    /// none other (column 127 is 0.25 or less, not drawn; the drawn columns
+    /// have raw p 1). Uncleaned, the NaN is in no class: no halo.
+    /// (Column 127, next to the half plane, is 0 already: a NaN there blurs
+    /// to 0.25 like the rest of its column, is not drawn, and would show
+    /// nothing.)
+    #[test]
+    fn the_measures_read_p_cleaned_so_a_nan_is_background() {
+        let mut p = plane_with(None);
+        p[72 * LW + 128] = f32::NAN;
+        let b = blurred(&p);
+        let none = Narrows::default();
+        assert_eq!(counts_at(&cleaned(&p), &b, (0.10, 0.50), &none).halo128, 1);
+        assert_eq!(counts_at(&p, &b, (0.10, 0.50), &none).halo128, 0, "premise");
     }
 
     /// A line of p = 0.9 blurs to 0.45 along row 72 (0.225 above and below,
@@ -747,18 +830,23 @@ mod tests {
         );
         assert!(text.contains("# step1 grid: pairs on the grid with the blur 80,"));
         assert!(text.contains("candidates 88\n"));
+        assert!(text.contains("# step1 references: b = "));
+        assert!(text.contains("# step1 gap columns: "));
     }
 
     /// Sequence 1 is clip frame 7; sequence 2's tag was not read
-    /// (`u32::MAX`): the `f` and `n` lines carry 7 and `-`, and the one
-    /// without is counted.
+    /// (`u32::MAX`): the `fi` and `n` lines carry 7 and `-`, and the one
+    /// without is counted. No line starts `f\t`: that kind is the report's
+    /// own per-frame line (`frames.rs`).
     #[test]
     fn a_step_carries_its_clip_frame_index_not_its_sequence() {
         let kept = [step(1, plane_with(None)), step(2, plane_with(None))];
         let index = |s: u64| Some(if s == 1 { 7 } else { u32::MAX });
         let text = bounds_lines(&kept, SegmenterKind::Landscape, index).text;
-        assert!(text.contains("\nf\t1\t7\n"), "{text}");
-        assert!(text.contains("\nf\t2\t-\n"), "{text}");
+        assert!(text.contains("\nfi\t1\t7\n"), "{text}");
+        assert!(text.contains("\nfi\t2\t-\n"), "{text}");
+        assert!(text.contains("# step1 fi columns: seq index"), "{text}");
+        assert!(!text.lines().any(|line| line.starts_with("f\t")), "{text}");
         assert_eq!(
             line_starting(&text, "n\t1\t")[..5],
             ["n", "1", "7", "0.10", "0.50"]

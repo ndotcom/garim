@@ -113,6 +113,10 @@ pub(crate) fn step1_lines(paths: &[String]) -> String {
     let index_of = |sequence: u64| frames.iter().rev().find(|f| f.0 == sequence).map(|f| f.1);
     let bounds = bounds::bounds_lines(&kept, asked.kind, index_of);
     text.push_str(&bounds.text);
+    text.push_str(&format!(
+        "# step1 sequences with two clip indices: {}\n",
+        sequences_with_two_indices(&frames)
+    ));
     if let Some(sequence) = bounds::first_mismatch(&c_groups, &bounds.today) {
         panic!(
             "step1 self-check: the named pair (0.10, 0.50) differs from C at sequence {sequence}"
@@ -152,6 +156,19 @@ pub(crate) fn step1_lines(paths: &[String]) -> String {
         }
     }
     text
+}
+
+/// How many capture sequences `frames` notes with more than one clip
+/// index. The bounds' lines take a sequence's last index; with none such,
+/// that choice cannot matter. Expected 0: the detector sees each frame once.
+pub(crate) fn sequences_with_two_indices(frames: &[(u64, u32)]) -> usize {
+    let mut pairs = frames.to_vec();
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
+        .chunk_by(|a, b| a.0 == b.0)
+        .filter(|same| same.len() > 1)
+        .count()
 }
 
 /// Records frame `sequence` as clip frame `index` (`u32::MAX`: no tag read).
@@ -700,6 +717,24 @@ fn distance_1d(f: &[f32], s: f32, out: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sequence 1 noted twice as one frame counts not; 2 as frames 6 and 7
+    /// counts once; 3 as 8, 9 and 10 counts once; 4 noted once not: 2.
+    #[test]
+    fn sequences_noted_with_two_clip_indices_are_counted_once_each() {
+        let frames = [
+            (3, 10),
+            (1, 5),
+            (2, 6),
+            (1, 5),
+            (3, 8),
+            (2, 7),
+            (4, 1),
+            (3, 9),
+        ];
+        assert_eq!(sequences_with_two_indices(&frames), 2);
+        assert_eq!(sequences_with_two_indices(&[]), 0);
+    }
 
     #[test]
     fn the_distance_is_to_the_nearest_zero() {
