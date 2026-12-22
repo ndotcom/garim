@@ -57,12 +57,12 @@ What to know on Windows:
   does not run; Garim Camera then shows only its plain grey picture.
   Updating the graphics driver, or turning on the virtual machine's 3D
   acceleration, may fix it.
-- **Closing Garim's window quits Garim**, also while an app is using Garim
-  Camera; that app then gets the plain grey picture. Keep the window open or
-  minimised while you are in a call. An app that starts using Garim Camera
-  while Garim's main screen is not shown (the window minimised, or open on
-  Settings) gets the plain grey picture until the main screen is shown.
-  <!-- pending: a close while an app is reading may come to be refused, as the tray's Quit is -->
+- **Closing Garim's window quits Garim.** If an app is known to be using
+  Garim Camera, Garim asks first ("Quit Garim?"); after a quit that app gets
+  the plain grey picture. Keep the window open or minimised while you are in
+  a call. An app that starts using Garim Camera while Garim's main screen is
+  not shown (the window minimised, or open on Settings) gets the plain grey
+  picture until the main screen is shown.
 - While the window is not shown, **Show as is** acts as **Blur the whole
   picture**, and **Off** as the cover style you chose before.
 - A left click on the tray icon opens the window; a right click opens the
@@ -144,7 +144,8 @@ a moment under every style.
 
 **Menu bar and tray**: Garim's icon shows its state. Its menu opens the
 window, Settings and Help, and quits Garim. While an app is known to be
-using Garim Camera, Quit asks you to stop the video in that app first. On
+using Garim Camera, Quit asks first: **Keep using Garim** or **Quit
+anyway**; after a quit that app no longer gets your video. On
 macOS a click on the icon opens the menu, and Garim opens your camera only
 while an app is reading Garim Camera or Garim's window shows its main
 screen.
@@ -169,8 +170,14 @@ and your network's name service can see which site is asked. Garim sends no iden
   the new version's number) for eight seconds, with **Skip this version**;
   then Setup starts and Windows asks for administrator rights. Setup closes
   Garim and starts it again afterwards. Each version is tried by itself
-  once. If an upgrade fails half-way, Setup does not put the old version
-  back: install Garim again from the releases page.
+  once; if it was not installed, the Version screen says so and offers
+  **Install now** (nothing on the main screen says it). This was measured
+  for a user who is an administrator of the PC, also with Windows 11's
+  Administrator protection on; it has not been tried for a standard user
+  who approves with an administrator's password.
+  <!-- pending: the standard-user case, after the maintainer's probe -->
+  If an upgrade fails half-way, Setup does not put the old version back:
+  install Garim again from the releases page.
 - To turn it off: Settings > Automatic updates > Off. "Check now" under
   Version still works.
 
