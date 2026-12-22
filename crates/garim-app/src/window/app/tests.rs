@@ -3002,11 +3002,12 @@ fn quit_anyway_arms_500_ms_after_the_frame_after_its_first_focused_frame() {
         let at = start + Duration::from_millis(ms);
         quit_anyway_disabled(&run.ctx, &mut run.app, at, true)
     };
-    // The first drawn frame; the delay begins with the next.
+    // The first drawn frame; the delay begins with the next, 100 ms later,
+    // so a count from the first drawn frame would arm at 500 ms.
     assert!(disabled(0));
-    assert!(disabled(0));
-    assert!(disabled(499), "armed before 500 ms");
-    assert!(!disabled(500), "not armed at 500 ms");
+    assert!(disabled(100));
+    assert!(disabled(599), "armed before 500 ms after the second frame");
+    assert!(!disabled(600), "not armed 500 ms after the second frame");
 }
 
 /// A second click of a double click is refused: the first lands on the
@@ -3283,6 +3284,39 @@ fn the_first_drawn_frame_asks_for_the_next_frame_at_once() {
     assert!(asked(&seen, Duration::ZERO), "{:?}", list(&seen));
     clear(&seen);
     assert_eq!(dialog(&mut app, false), 1);
+    assert!(asked(&seen, CONFIRM_ARMS_AFTER), "{:?}", list(&seen));
+    assert!(!asked(&seen, Duration::ZERO), "{:?}", list(&seen));
+}
+
+/// The same for the show-as-is confirmation, drawn alone for the same
+/// reason as the quit question above.
+#[test]
+fn the_confirmations_first_drawn_frame_asks_for_the_next_frame_at_once() {
+    let (ctx, mut app) = with_dialog("confirm-as-is-show");
+    let start = rig_now();
+    let seen = repaints(&ctx);
+    let clear = |seen: &Mutex<Vec<Duration>>| seen.lock().expect("the list").clear();
+    let list = |seen: &Mutex<Vec<Duration>>| seen.lock().expect("the list").clone();
+    let dialog =
+        |app: &mut App| frame_of_passes(&ctx, false, |ui| app.confirm_dialog(ui.ctx(), start));
+    let confirm = app.confirm.take();
+    dialog(&mut app);
+    clear(&seen);
+    assert_eq!(dialog(&mut app), 1);
+    assert!(
+        !asked(&seen, Duration::ZERO),
+        "the premise: a frame with no dialog asks for none at once: {:?}",
+        list(&seen)
+    );
+    app.confirm = confirm;
+    // egui's measuring pass of the new dialog.
+    dialog(&mut app);
+    clear(&seen);
+    let passes = dialog(&mut app);
+    assert_eq!(passes, 1, "the first drawn frame discarded itself");
+    assert!(asked(&seen, Duration::ZERO), "{:?}", list(&seen));
+    clear(&seen);
+    assert_eq!(dialog(&mut app), 1);
     assert!(asked(&seen, CONFIRM_ARMS_AFTER), "{:?}", list(&seen));
     assert!(!asked(&seen, Duration::ZERO), "{:?}", list(&seen));
 }

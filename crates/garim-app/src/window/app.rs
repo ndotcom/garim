@@ -5792,8 +5792,13 @@ struct DialogTexts {
 /// after the one that first drew the dialog in a focused window. A pass's
 /// time is read before its frame is painted, so the frame that first draws
 /// the dialog only records its number (`arming`) and asks for the next
-/// frame at once; eframe paints a frame before it runs the next, so the
-/// delay starts with the dialog on the screen. A second pass of the same
+/// frame at once; eframe hands a frame to the system to present before it
+/// runs the next, so the delay starts once the frame that drew the dialog
+/// has been handed over (the compositor may show it a refresh or more
+/// later). A focused window that is fully covered runs no frame, so the
+/// count can start with the first frame after it is uncovered. On macOS the
+/// system's appearing animation of a re-shown window falls inside the
+/// delay. A second pass of the same
 /// frame (one egui discards) starts nothing. Chromium's input protector
 /// for dialogs likewise starts its delay when the dialog becomes visible
 /// (`widget_stationarity_monitor.cc`), not when it is asked for.
