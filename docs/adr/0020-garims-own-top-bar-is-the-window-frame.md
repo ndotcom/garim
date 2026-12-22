@@ -127,18 +127,24 @@ is the operating system's".
 (Entered by the coordinator; wording to be reviewed by the maintainer.)
 
 **What was found.** On Windows Garim's window, as this ADR makes it
-(undecorated, transparent), was not shown by a hardware OpenGL driver: in
-the Windows 11 guest, on VMware's accelerated OpenGL (SVGA3D, Mesa 24.1's
-WGL), the host started, stayed and made its window, and the window showed
-nothing: its outline with the desktop through it, or black when made
-opaque. Until that day the window had been seen drawn on Windows only by
-Mesa's softpipe and, in a trial, by wgpu on WARP.
+(undecorated, transparent), was not shown by VMware's accelerated OpenGL
+(SVGA3D, Mesa 24.1's WGL) in the test guest (Windows 11 on ARM, the x64
+host under emulation; no vendor's driver was tried): the host started,
+stayed and made its window, and the window showed nothing: its outline
+with the desktop through it, or black when made opaque. Until that day
+the window had been seen drawn on Windows only with Mesa's softpipe beside
+the host and, in a trial, by wgpu on WARP (the Windows lane's rows and the
+roadmap's entries of 2026-12-21 and 2026-12-22).
 
-**The cause.** egui-winit 0.37.0 sets winit's "undecorated shadow" for
-every undecorated window that is not fullscreen
-(`egui-winit/src/lib.rs:2451-2453`; since egui 0.35, pull request #8169);
+**The cause.** On Windows egui-winit 0.37.0 sets winit's "undecorated
+shadow" when the viewport asks for no decorations and no fullscreen
+(`egui-winit-0.37.0/src/lib.rs:2451-2453`), and again on a
+`ViewportCommand::Decorations` (`:2083`); by a reader's report, not read
+again for this text, that is so since egui 0.35 (pull request #8169).
 winit 0.30.13 then answers `WM_NCCALCSIZE` by moving the client rectangle
-down one pixel (`event_loop.rs:1162-1199`), so the client area's last row
+down one pixel
+(`winit-0.30.13/src/platform_impl/windows/event_loop.rs:1162-1199`), so
+the client area's last row
 lies one pixel below the window. Two proofs: a plain C WGL program with
 none of Garim's libraries: a client rectangle one pixel below the window,
 alone, gives the black window, and all of winit's other pieces without it
@@ -164,13 +170,17 @@ and a test holds that; the lock's egui-winit version is pinned by a test
 so that an upgrade is looked at.
 
 **What is lost.** The system's drop shadow round the window on Windows,
-and with it the one-pixel line at the top (egui #8399). The window then
-has no edge of its own: over a white background its outline cannot be
-seen. A stroke of Garim's own inside the rounded shape is a change of its
-own, made right after this one. The corners: egui #8750, cited above for
-the system's frame showing through the transparent corners, is this same
-switch; with the flag cleared the guest showed Garim's own rounded corners
-with the background through them and no system frame.
+and with it the one-pixel line at the top (egui #8399; seen gone in the
+Windows lane's row 9 of 2026-12-22). The window then has no edge of its
+own: over a white background its outline cannot be seen (the same row). A
+stroke of Garim's own inside the rounded shape is planned as the next
+change; it is not built at this writing, and no release is tagged between
+the two. The corners: egui #8750, cited above, asks for
+`with_has_shadow(false)` to be honoured on Windows, which clearing this
+flag does; with it cleared the guest showed Garim's own four rounded
+corners with the background through them and no system border or edge
+line (row 9, `p2-1-corners-sheet.png`). Maximising is unchanged: Win+Up
+and a drag to the top of the screen did not maximise the window (row 9).
 
 **Considered and not taken.** An opaque window on Windows (built as a
 measuring mode first: black on that driver, so it would have fixed
@@ -180,15 +190,20 @@ this ADR's top bar on Windows; not needed once the flag can be cleared);
 an upstream change in egui-winit (honouring `with_has_shadow(false)` on
 Windows) and waiting for a release; undoing the shift through the raw
 window handle (a window procedure of Garim's own: new `unsafe`, fragile).
-Detection was read and found impossible: the swap reports success, and no
-cheap, reliable signal tells the host that its window is not presented.
+No cheap, reliable signal was found by which the host could know that its
+window is not presented: the swap reports success and the back buffer
+reads as painted.
 
-**Precedent.** GLFW treats transparency as a hint and drops it in a known
-bad case (glfw#1237); the upstream reports for real drivers describe black
-or opaque transparent GL windows (glfw#2924, #1391, #2731; egui#3551,
-#4451), none an unseen one; no report matches "painted, not shown,
-undecorated only, hardware only" (the searches are in the UI lane's note
-`windows-window-draws-nothing-2026-12-22.md`).
+**Precedent.** winit's own default is the flag off ("The shadow is
+hidden by default", `winit-0.30.13/src/platform/windows.rs:505-509`): Garim
+returns to the windowing library's default, which egui-winit overrides.
+Read by the UI lane on 2026-12-22 (its note
+`windows-window-draws-nothing-2026-12-22.md`, with the searches): egui
+#8169, #8750 and #8399 on this switch; no upstream report matching
+"painted, not shown, undecorated only, hardware only" was found. Reported
+by that lane's first reader and not read again for this text: that
+upstream reports for real drivers describe black or opaque transparent GL
+windows and none an unseen one.
 
 **Not verified.** A real x64 PC with a vendor's driver, before or after
 the change; the guest ran the x64 host under emulation on Windows on ARM.
