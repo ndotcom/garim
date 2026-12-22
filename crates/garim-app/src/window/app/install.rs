@@ -495,6 +495,9 @@ impl InstallParts for AppParts<'_> {
 
     fn hide_window(&mut self) {
         let app = &mut *self.app;
+        // Before the early return of a window already hidden: no question
+        // outlives the hand-over.
+        app.quit_question = None;
         app.installing.handed_over = true;
         app.installing.hid_for_hand_over = (!app.hidden).then_some(app.focused_now == Some(true));
         if app.hidden {
@@ -912,13 +915,28 @@ impl App {
         }
     }
 
-    /// The tray's Quit at `now`: an unattended read and a pending press are
-    /// dropped and the ordinary quit runs; before the hand-over the install
-    /// is first ended by the quit (unsealed), then the ordinary quit runs
-    /// with its own rules; after the hand-over the quit is only given to
-    /// the machine, which finishes the swap first (no viewport is closed,
-    /// no dialog).
+    /// The tray's Quit at `now`. After the hand-over it is only given to
+    /// the machine ([`App::tray_quit_answered`]), which finishes the swap
+    /// first: no question. Before it, a quit that would cut an app's video
+    /// asks first, and drops nothing: "Keep using Garim" keeps a pending
+    /// press and an unattended read as they were. Otherwise the quit is
+    /// answered at once.
     pub(super) fn tray_quit(&mut self, ctx: &egui::Context, now: Instant) {
+        if !self.installing.handed_over {
+            let facts = self.unseen(now);
+            if super::quit_cuts_a_reader(facts.readers, facts.loop_exists_or_starting) {
+                self.ask_quit(ctx, facts.garim_camera_app.as_ref(), super::QuitAsked::Tray);
+                return;
+            }
+        }
+        self.tray_quit_answered(ctx, now);
+    }
+
+    /// The tray's Quit, asked or answered: an unattended read and a pending
+    /// press are dropped; before the hand-over the install is first ended by
+    /// the quit (unsealed), then the quit goes ahead; after the hand-over
+    /// the quit is only given to the machine (no viewport is closed).
+    pub(super) fn tray_quit_answered(&mut self, ctx: &egui::Context, now: Instant) {
         if self.installing.unattended_read.take().is_some() {
             drop_unattended_read("quit");
         }
@@ -933,7 +951,7 @@ impl App {
             self.installing.quit = true;
             self.step_install(Some(ctx), now, false);
         }
-        self.quit_from_tray(ctx, now);
+        self.quit_now(ctx);
     }
 
     /// A close that quits while sealed before the hand-over is first given

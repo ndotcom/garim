@@ -3884,12 +3884,13 @@ fn a_source_that_first_answers_after_a_death_keeps_what_was_armed() {
 }
 
 /// While a reader's start waits on the system's permission prompt the
-/// keeper takes no turn, so its count is not refreshed: the menu bar's
-/// Quit stays refused for as long as the prompt stands, even after the
-/// count went to zero. Pins today's behaviour (stated for the maintainer).
+/// keeper takes no turn, so its count is not refreshed: a quit still
+/// counts as cutting that reader for as long as the prompt stands, even
+/// after the count went to zero. Pins today's behaviour (stated for the
+/// maintainer).
 #[test]
-fn quit_during_a_readers_start_blocked_on_the_prompt_is_refused() {
-    use garim_app::view_model::tray::quit_allowed;
+fn quit_during_a_readers_start_blocked_on_the_prompt_still_cuts_the_reader() {
+    use garim_app::view_model::tray::quit_cuts_a_reader;
     use garim_app::window::pass::{facts, shown_liveness};
     let rig = reader_rig_attempting(
         Arc::new(|k| {
@@ -3906,11 +3907,11 @@ fn quit_during_a_readers_start_blocked_on_the_prompt_is_refused() {
         let view = rig.answers(Keeper::view);
         assert_eq!(view.phase, Phase::Starting);
         let facts = facts(&view, shown_liveness(&view, Duration::ZERO), None, false);
-        quit_allowed(facts.readers, facts.loop_exists_or_starting)
+        quit_cuts_a_reader(facts.readers, facts.loop_exists_or_starting)
     };
-    assert!(!quit(), "a Quit cut a reader's start");
+    assert!(quit(), "a quit was not counted as cutting a reader's start");
     *rig.faults.demand.as_ref().unwrap().lock().unwrap() = ReaderCount::Known(0);
-    assert!(!quit(), "the count was refreshed during the start");
+    assert!(quit(), "the count was refreshed during the start");
     rig.gate.open();
 }
 

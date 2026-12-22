@@ -59,7 +59,7 @@ language-name-en = English
 language-name-ko = 한국어
 # draft (A4-6): not yet confirmed by the maintainer
 settings-language-note = Changes the next time Garim opens.
-# 자동 업데이트 (ADR-0029), shown on macOS only.
+# 자동 업데이트 (ADR-0029), shown on macOS and Windows (not on Linux).
 # draft (ADR-0029): not yet confirmed by the maintainer
 settings-auto-update = Automatic updates
 # draft (ADR-0029): not yet confirmed by the maintainer
