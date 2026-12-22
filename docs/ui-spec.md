@@ -1263,10 +1263,20 @@ name filled in; "어떤 앱에서" / "An app" when it is not known). Two buttons
 "가림 계속 쓰기" / "Keep using Garim", which has the focus (Enter, Escape
 and a click beside the dialog do this) and changes nothing, a pending
 install press included; and "그래도 종료" / "Quit anyway", which can be
-pressed half a second after the dialog is first drawn in a focused window
-(a double click is refused; if the window loses the focus the half second
-starts again when it returns, as Firefox's prompts do; Chromium's dialogs
-ignore early clicks: read at source 2026-12-22) and quits through the same
+pressed only 500 ms after the start of the frame that FOLLOWS the first
+frame in which the dialog was drawn in a focused window; until then it is
+disabled and takes no keyboard focus; the dialog appears at once, without a
+fade (pull request #916, 2026-12-22: before it the half second ran from
+the clock of the first pass that drew the dialog, ahead of its paint, so on
+a slow renderer the button could be live the moment it was first seen:
+found in the Windows row of #912). A double click is refused; if the window
+loses the focus the question stays and the count starts over when it
+returns (Firefox's prompts count from load and focus; Chromium's autofill
+popup appears without an animation and counts 500 ms from its first paint:
+read at source 2026-12-22). Limits: a frame handed to the system is not
+proof that it is on the screen; a focused window that is fully covered runs
+no frame; on macOS the system's own appearing animation of a re-shown
+window falls inside the delay. "Quit anyway" quits through the same
 stop as any quit: the camera is closed and the reading application gets
 Garim Camera's own "not running" picture, never a bare frame. The dialog
 stays until it is answered or the window is hidden; it does not close when
@@ -1566,8 +1576,12 @@ once.
   the other way; Garim draws one window design on every system.)
 - The dialog is built so that 그대로 보여주기 is not pressed by accident:
   arrow keys do nothing in it (Tab moves between the two buttons); a
-  double or triple click does not confirm; the button is disabled for
-  half a second after the dialog appears (Chromium ignores input on a
+  double or triple click does not confirm; the button is disabled, and
+  takes no keyboard focus, until 500 ms after the start of the frame that
+  follows the first frame in which the dialog was drawn in a focused
+  window, and the dialog appears at once, without a fade (the same rule
+  as the quit question's "Quit anyway", section 5; pull request #916)
+  (Chromium ignores input on a
   new dialog's buttons for one double-click interval; Firefox disables
   the accept button of its security prompts for a delay); and the
   dialog closes, keeping the cover, when Garim's window loses focus,
