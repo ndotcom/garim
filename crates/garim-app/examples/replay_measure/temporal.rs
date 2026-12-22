@@ -122,9 +122,11 @@ pub(crate) fn step1_lines(paths: &[String]) -> String {
             "step1 self-check: the named pair (0.10, 0.50) differs from C at sequence {sequence}"
         );
     }
-    let wanted = asked.pair_dir.is_some() || asked.gaps_dir.is_some();
+    let stills = (asked.stills_dir.as_deref(), asked.stills.as_deref());
+    let stills_wanted = stills.0.is_some() && stills.1.is_some();
+    let wanted = asked.pair_dir.is_some() || asked.gaps_dir.is_some() || stills_wanted;
     let background = match (&asked.background, wanted) {
-        (Some(path), true) => match edge::background(path) {
+        (Some(value), true) => match step1::Backdrop::read(value, edge::background) {
             Ok(background) => Some(background),
             Err(why) => {
                 text.push_str(&format!("# step1: {why}\n"));
@@ -141,19 +143,27 @@ pub(crate) fn step1_lines(paths: &[String]) -> String {
         let index = frames.iter().rev().find(|f| f.0 == sequence)?.1;
         edge::capture_frame(paths.get(index as usize)?).ok()
     };
-    if let Some(background) = background {
+    let frame_at = |index: u32| edge::capture_frame(paths.get(index as usize)?).ok();
+    if let Some(backdrop) = background {
         if let Some(dir) = &asked.pair_dir {
-            text.push_str(&step1::pair(&kept, asked.kind, dir, frame_of, &background));
+            match backdrop.picture("pair") {
+                Ok(picture) => {
+                    text.push_str(&step1::pair(&kept, asked.kind, dir, frame_of, picture));
+                }
+                Err(line) => text.push_str(&line),
+            }
         }
         if let Some(dir) = &asked.gaps_dir {
-            text.push_str(&step1::gap_stills(
-                &kept,
-                asked.kind,
-                dir,
-                frame_of,
-                &background,
-            ));
+            match backdrop.picture("gaps") {
+                Ok(picture) => text.push_str(&step1::gap_stills(
+                    &kept, asked.kind, dir, frame_of, picture,
+                )),
+                Err(line) => text.push_str(&line),
+            }
         }
+        text.push_str(&bounds::stills(
+            &kept, asked.kind, stills, &backdrop, index_of, frame_at,
+        ));
     }
     text
 }

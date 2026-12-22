@@ -6,7 +6,7 @@
 //! After the replay, from the raw probabilities `step1` kept, every kept step
 //! is measured under 88 candidates: the 80 pairs of the grid (low 0.10 to
 //! 0.50, high 0.50 to 0.90, by 0.05, low < high) and (0.28, 0.65), each with
-//! the product's blur, and the seven named pairs without it. Each
+//! the product's blur, and seven pairs without it ([`UNBLURRED`]). Each
 //! candidate's alpha is the product's own: `blur_for_measure` on a copy of
 //! p (once per step: the blur does not depend on the bounds), then
 //! `alpha_for_measure` at the pair. The measures are at the matte's size, in
@@ -26,23 +26,34 @@
 //! its corner tag gave, `-` when none was read: the capture sequence skips
 //! frames the hand-off dropped, so it is not the clip frame); `n seq index
 //! low high` and the `s` lines' 17 columns, per step and named pair with the
-//! blur; `g` lines, the sums per candidate and class over the run (they
+//! blur, each followed by its `nm seq index low high crossings_moving` (the
+//! crossed texels the `n` line's `crossings_at_rest` leaves out); `g` lines, the sums per candidate and class over the run (they
 //! carry no sequence: they sum steps); the midpoint check's lines. Numbers
 //! and fixed words only.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+
 use garim_app::pipeline::matte_measure::{alpha_for_measure, blur_for_measure, clamped};
+use garim_core::{CaptureGeneration, CaptureTime, Frame, FrameMut, FrameSize, PixelFormat};
 use garim_vision::SegmenterKind;
 
 use crate::edge;
-use crate::step1::{self, Kept};
+use crate::step1::{self, Backdrop, Kept};
 
 /// The frame plane's length the named pairs' groups are measured at.
 const FRAME_LEN: usize = 1280 * 720;
 /// The element sizes of the top-hat.
 const KS: [usize; 3] = [3, 5, 7];
-/// The named pairs, in hundredths: measured without the blur too, and with
-/// it at frame resolution (`n` lines).
-const NAMED: [(u16, u16); 7] = [
+/// The named pairs, in hundredths, each with the blur: measured at frame
+/// resolution (`n` and `nm` lines) and drawn by the stills, in this order:
+/// today's, the reference (0.28, 0.65), then the candidates at midpoint
+/// 0.40 (the firm and the softer) and 0.425.
+const NAMED: [(u16, u16); 5] = [(10, 50), (28, 65), (30, 50), (25, 55), (30, 55)];
+/// The grid's candidates without the blur, in hundredths: a list of their
+/// own, so the `g` lines and the count of candidates do not follow `NAMED`.
+const UNBLURRED: [(u16, u16); 7] = [
     (10, 50),
     (25, 75),
     (35, 65),
@@ -78,8 +89,8 @@ impl Candidate {
     }
 }
 
-/// The 88 candidates: the grid with the blur, (0.28, 0.65) with it, then the
-/// named pairs without it.
+/// The 88 candidates: the grid with the blur, (0.28, 0.65) with it, then
+/// [`UNBLURRED`] without it.
 fn grid() -> Vec<Candidate> {
     let mut all = Vec::new();
     for low in (10..=50).step_by(5) {
@@ -98,7 +109,7 @@ fn grid() -> Vec<Candidate> {
         high: 65,
         blur: true,
     });
-    all.extend(NAMED.iter().map(|&(low, high)| Candidate {
+    all.extend(UNBLURRED.iter().map(|&(low, high)| Candidate {
         low,
         high,
         blur: false,
@@ -394,10 +405,13 @@ pub(crate) fn bounds_lines(
                 .as_ref()
                 .and_then(|(prev_p, prev)| Some((*prev_p, prev.get(k)?.as_slice())));
             let group = step1::group_columns(&plane, matte, p, size, before);
+            let moving = before.map_or("-".to_owned(), |(prev_p, prev)| {
+                step1::crossings_moving(p, prev_p, matte, prev).to_string()
+            });
             let (low, high) = cand.bounds();
             text.push_str(&format!(
-                "n\t{}\t{index}\t{low:.2}\t{high:.2}{group}\n",
-                step.sequence
+                "n\t{}\t{index}\t{low:.2}\t{high:.2}{group}\nnm\t{}\t{index}\t{low:.2}\t{high:.2}\t{moving}\n",
+                step.sequence, step.sequence
             ));
             if (cand.low, cand.high) == TODAY {
                 today.push((step.sequence, group));
@@ -434,6 +448,10 @@ fn header(cands: &[Candidate]) -> String {
          # step1 n columns: seq index low high, then the s lines' 17 for that pair with the \
          blur: ramp_median ramp_p90 ramp_n bend25 bend50 bend75 halo ring cut hair_band \
          gap1_closed gap1_tinted gap1_all gap2_closed gap2_tinted gap2_all crossings_at_rest\n\
+         # step1 nm columns: seq index low high crossings_moving\n\
+         # step1 nm: the texels whose alpha crossed 128 since the step before and whose raw p \
+         moved by 0.05 or more there (or is NaN): with the n line's crossings_at_rest, every \
+         crossed texel once; - for the first step\n\
          # step1 g columns: low high blur class(all|still|moving) steps halo128 ring26 cut128 \
          band_sum band_n drawn model_half, then for references b c bp and k 3 5 7 each: att det \
          att_kept det_kept, then gap1_closed gap1_tinted gap1_all gap2_closed gap2_tinted \
@@ -506,9 +524,215 @@ fn midpoint_lines(cands: &[Candidate], totals: &[[Total; 3]]) -> String {
     )
 }
 
+/// More chosen steps than this write nothing: the stills are moments to
+/// look at, five frames of 3.7 MB each.
+const MOST_STILLS_STEPS: usize = 60;
+
+const STILLS_NOTE: &str = "# note: the stills compose over the clip's own frame, where the \
+    product composes over the frame it has drawn (the face covered): colours under the ramp \
+    at a face can differ slightly from the product's\n";
+
+/// Which clip frames the stills take.
+#[derive(Debug, PartialEq)]
+enum Spec {
+    /// Every kept step whose clip frame is a multiple of n.
+    Every(u32),
+    List(BTreeSet<u32>),
+}
+
+/// `every:<n>` (n >= 1) or a comma-separated list of clip frame indices
+/// (empty: none); otherwise the words naming the first bad part.
+fn spec(text: &str) -> Result<Spec, String> {
+    let bad = |part: &str| format!("not a clip frame index nor every:<n> with n >= 1: {part}");
+    if let Some(n) = text.strip_prefix("every:") {
+        return match n.parse::<u32>() {
+            Ok(n) if n >= 1 => Ok(Spec::Every(n)),
+            _ => Err(bad(text)),
+        };
+    }
+    if text.is_empty() {
+        return Ok(Spec::List(BTreeSet::new()));
+    }
+    text.split(',')
+        .map(|part| part.parse::<u32>().map_err(|_| bad(part)))
+        .collect::<Result<_, _>>()
+        .map(Spec::List)
+}
+
+/// The chosen steps as (clip frame, place in `indices`), in clip-frame
+/// order, and the listed clip frames no step has. A step without a clip
+/// index (`None` or `u32::MAX`) is never chosen. Of two steps with one clip
+/// index the first in kept order is taken: this picks the STEP (its p);
+/// the frame drawn is that clip frame's own file, re-read by its index.
+fn chosen(spec: &Spec, indices: &[Option<u32>]) -> (Vec<(u32, usize)>, Vec<u32>) {
+    let mut first = BTreeMap::new();
+    for (place, index) in indices.iter().enumerate() {
+        if let Some(index) = index.filter(|&i| i != u32::MAX) {
+            first.entry(index).or_insert(place);
+        }
+    }
+    match spec {
+        Spec::Every(n) => (
+            first.into_iter().filter(|(i, _)| i % n == 0).collect(),
+            Vec::new(),
+        ),
+        Spec::List(listed) => {
+            let (found, missing): (Vec<u32>, Vec<u32>) =
+                listed.iter().partition(|i| first.contains_key(i));
+            (found.into_iter().map(|i| (i, first[&i])).collect(), missing)
+        }
+    }
+}
+
+/// The render crate's strong blur of a 1280x720 BGRA frame, the backdrop
+/// the product draws for its blur.
+fn strong_blurred(frame: &[u8]) -> Option<Vec<u8>> {
+    let size = FrameSize::new(1280, 720).ok()?;
+    let input = Frame::new(
+        PixelFormat::Bgra8,
+        size,
+        CaptureGeneration::next(),
+        0,
+        CaptureTime::from_duration(std::time::Duration::ZERO),
+        (frame, 1280 * 4),
+    )
+    .ok()?;
+    let mut out = vec![0; frame.len()];
+    let mut view = FrameMut::new(PixelFormat::Bgra8, size, (&mut out, 1280 * 4)).ok()?;
+    garim_render::strong_blur(&input, &mut view)?;
+    Some(out)
+}
+
+/// One step's composites, one per pair of [`NAMED`] in its order, each made
+/// only when it is taken: main's chain for the pair (the product's blur of
+/// raw `p`, once for the step; the pair's smoothstep; the product's scale to
+/// 1280x720) and the product's blend of `frame` over the backdrop, which
+/// with `blur` is made once for the step. `None` when `p` is short or the
+/// blur fails; an item is `None` when its scale or blend fails.
+fn composites<'a>(
+    p: &[f32],
+    kind: SegmenterKind,
+    frame: Vec<u8>,
+    backdrop: &'a Backdrop,
+) -> Option<impl Iterator<Item = Option<Vec<u8>>> + use<'a>> {
+    let size = (kind.width(), kind.height());
+    let mut blurred = p.get(..size.0 * size.1)?.to_vec();
+    blur_for_measure(&mut blurred, size.0, size.1);
+    let back: Cow<'a, [u8]> = match backdrop {
+        Backdrop::Picture(picture) => Cow::Borrowed(picture),
+        Backdrop::Blur => Cow::Owned(strong_blurred(&frame)?),
+    };
+    Some(NAMED.iter().map(move |&(low, high)| {
+        let mut alpha = vec![0; blurred.len()];
+        let bounds = Candidate {
+            low,
+            high,
+            blur: true,
+        }
+        .bounds();
+        alpha_for_measure(&blurred, &mut alpha, bounds);
+        let plane = edge::scaled(&alpha, size)?;
+        let mut out = vec![0; frame.len()];
+        garim_render::blend_by_alpha(&frame, &back, &plane, &mut out)?;
+        Some(out)
+    }))
+}
+
+/// The stills, asked by `(dir, spec)` (`GARIM_MEASURE_BOUNDS_STILLS_DIR`
+/// and `GARIM_MEASURE_BOUNDS_STILLS`; empty text unless both are given):
+/// for each chosen step j, in clip-frame order, and each pair k of
+/// [`NAMED`], the step's frame (`frame_at` its clip index) composed by that
+/// pair's matte over `backdrop`, written only through the guarded writer
+/// (`step1::write_all`) as send 5 j + k, `<n:06>.bgra`, one at a time. The
+/// lines name each still offered once the writer has returned.
+pub(crate) fn stills(
+    kept: &[Kept],
+    kind: SegmenterKind,
+    (dir, spec_text): (Option<&str>, Option<&str>),
+    backdrop: &Backdrop,
+    index_of: impl Fn(u64) -> Option<u32>,
+    frame_at: impl Fn(u32) -> Option<Vec<u8>>,
+) -> String {
+    let (Some(dir), Some(spec_text)) = (dir, spec_text) else {
+        return String::new();
+    };
+    let word = match backdrop {
+        Backdrop::Blur => "blur",
+        Backdrop::Picture(_) => "picture",
+    };
+    let mut text = format!("# step1 stills backdrop: {word}\n{STILLS_NOTE}");
+    let spec = match spec(spec_text) {
+        Ok(spec) => spec,
+        Err(why) => return text + &format!("# step1 stills: {why}\n"),
+    };
+    let indices: Vec<Option<u32>> = kept.iter().map(|s| index_of(s.sequence)).collect();
+    let (chosen, missing) = chosen(&spec, &indices);
+    for index in missing {
+        text.push_str(&format!(
+            "# step1 stills: no kept step for clip frame {index}\n"
+        ));
+    }
+    if chosen.len() > MOST_STILLS_STEPS {
+        return text
+            + &format!(
+                "# step1 stills: {} steps chosen, more than {MOST_STILLS_STEPS}: none written\n",
+                chosen.len()
+            );
+    }
+    if chosen.is_empty() {
+        return text + "# step1 stills: 0 steps chosen\n";
+    }
+    let pairs = NAMED.len() as u64;
+    let (offered, unmade) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+    let frames = (0u64..).zip(&chosen).flat_map(|(j, &(index, place))| {
+        let made =
+            frame_at(index).and_then(|frame| composites(&kept[place].p, kind, frame, backdrop));
+        let (offered, unmade) = (&offered, &unmade);
+        if made.is_none() {
+            unmade.borrow_mut().push(index);
+        }
+        made.into_iter()
+            .flatten()
+            .zip(0u64..)
+            .filter_map(move |(still, k)| {
+                let n = pairs * j + k;
+                let Some(still) = still else {
+                    unmade.borrow_mut().push(index);
+                    return None;
+                };
+                offered.borrow_mut().push((index, k, n));
+                Some((n, still))
+            })
+    });
+    let max = pairs * chosen.len() as u64;
+    let result = step1::write_all(dir, max, frames);
+    for index in unmade.into_inner() {
+        text.push_str(&format!(
+            "# step1 stills: no frame or no still for clip frame {index}\n"
+        ));
+    }
+    match result {
+        Ok(written) => {
+            for (index, k, n) in offered.into_inner() {
+                let (low, high) = NAMED[k as usize];
+                let (low, high) = (f32::from(low) / 100.0, f32::from(high) / 100.0);
+                text.push_str(&format!(
+                    "# step1 still: clip frame {index} pair {low:.2} {high:.2} file {n:06}.bgra\n"
+                ));
+            }
+            text.push_str(&format!("# step1 stills: written {written} of {max}\n"));
+        }
+        Err(why) => text.push_str(&format!(
+            "# step1 stills: {why}\n# step1 stills: the write failed; the files are not to be used\n"
+        )),
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::export::tests::Scratch;
 
     const S: (usize, usize) = (40, 40);
 
@@ -882,8 +1106,287 @@ mod tests {
         assert_eq!(first_mismatch(&c_groups, &bounds.today[..1]), Some(2));
     }
 
+    /// Sets `p` to `v` over columns `xs` and rows `ys` of the landscape plane.
+    fn fill(p: &mut [f32], xs: std::ops::Range<usize>, ys: std::ops::Range<usize>, v: f32) {
+        for y in ys {
+            for x in xs.clone() {
+                p[y * LW + x] = v;
+            }
+        }
+    }
+
+    /// Two steps on a zero plane, at today's pair (0.10, 0.50), whose alpha
+    /// is 128 or more where the blurred p is above about 0.30. Each figure's
+    /// texels are counted with all those its blur reaches:
+    /// - A, a 5x5 block (columns 10..15, rows 10..15) from 0.28 to 0.32: its
+    ///   3x3 inner texels keep their value through the blur (alpha 108, then
+    ///   147): 9 crossed, raw p moved 0.04: AT REST. Its edge texels blur to
+    ///   0.75 of it (0.21, 0.24) and outside to 0.25 or less: not crossed.
+    /// - B, a 5x5 block (columns 30..35, rows 10..15) from 0 to 1: inside it
+    ///   blurs to 1, 0.75 or 0.5625, all 255; outside to 0.25 or less (81):
+    ///   25 crossed, raw p moved 1: MOVING.
+    /// - C, a 7x7 block of 0.35 (columns 50..57, rows 10..17) whose centre
+    ///   (53, 13) becomes NaN, which the blur reads as 0: the centre blurs
+    ///   from 0.35 (174) to 0.35 x 12/16 = 0.2625 (92): crossed, and
+    ///   `NaN - 0.35` is not below 0.05: MOVING. Its four side neighbours
+    ///   blur to 0.35 x 14/16 = 0.30625 (133), the four corners to
+    ///   0.35 x 15/16: drawn in both steps, not crossed.
+    /// - D, a 7x7 block of 0.31 (columns 70..77, rows 10..17) whose centre
+    ///   (73, 13) goes from 0.22 to 0.30: the centre blurs from
+    ///   (4 x 0.22 + 12 x 0.31) / 16 = 0.2875 (116) to 0.3075 (135):
+    ///   crossed; raw p moved 0.08: MOVING, though its blurred p moved 0.02
+    ///   (a count on the blurred p would call it at rest). Its four side
+    ///   neighbours blur from (2 x 0.22 + 14 x 0.31) / 16 = 0.29875 (126)
+    ///   to 0.30875 (136): crossed, raw p unchanged: AT REST. The corners
+    ///   blur from 0.304375 (132) to 0.309375: not crossed.
+    /// - E, the texel (90, 12) from 0 to 0.2: it blurs to 0.05 (alpha 0):
+    ///   moved, not crossed.
+    ///
+    /// At rest 9 + 4 = 13, moving 25 + 1 + 1 = 27, and every crossed texel
+    /// is one or the other: 40.
+    #[test]
+    fn the_moving_crossings_are_the_crossed_texels_not_at_rest() {
+        let mut before = vec![0.0f32; LW * LH];
+        fill(&mut before, 10..15, 10..15, 0.28);
+        fill(&mut before, 50..57, 10..17, 0.35);
+        fill(&mut before, 70..77, 10..17, 0.31);
+        before[13 * LW + 73] = 0.22;
+        let mut after = vec![0.0f32; LW * LH];
+        fill(&mut after, 10..15, 10..15, 0.32);
+        fill(&mut after, 30..35, 10..15, 1.0);
+        fill(&mut after, 50..57, 10..17, 0.35);
+        after[13 * LW + 53] = f32::NAN;
+        fill(&mut after, 70..77, 10..17, 0.31);
+        after[13 * LW + 73] = 0.30;
+        after[12 * LW + 90] = 0.2;
+        let drawn = |p: &[f32]| -> Vec<bool> {
+            let mut alpha = vec![0; LW * LH];
+            alpha_for_measure(&blurred(p), &mut alpha, (0.10, 0.50));
+            alpha.iter().map(|&a| a >= 128).collect()
+        };
+        let (was, is) = (drawn(&before), drawn(&after));
+        let crossed = was.iter().zip(&is).filter(|(a, b)| a != b).count();
+        assert_eq!(crossed, 40, "premise");
+        let kept = [step(1, before), step(2, after)];
+        let text = bounds_lines(&kept, SegmenterKind::Landscape, |_| None).text;
+        assert!(text.contains("# step1 nm columns: seq index low high crossings_moving\n"));
+        let at_rest = line_starting(&text, "n\t2\t-\t0.10\t0.50\t");
+        assert_eq!(at_rest.last(), Some(&"13"));
+        let moving = line_starting(&text, "nm\t2\t");
+        assert_eq!(moving, ["nm", "2", "-", "0.10", "0.50", "27"]);
+        assert_eq!(
+            line_starting(&text, "nm\t1\t"),
+            ["nm", "1", "-", "0.10", "0.50", "-"]
+        );
+        let pairs: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("nm\t2\t"))
+            .map(|line| line.split('\t').nth(3).unwrap())
+            .collect();
+        assert_eq!(pairs, ["0.10", "0.28", "0.30", "0.25", "0.30"]);
+    }
+
+    /// `every:60` takes the multiples of 60 (0 among them), one step per clip
+    /// frame (the first in kept order: frame 60's second step is not taken);
+    /// a step without a clip index is never taken, though u32::MAX is a
+    /// multiple of 3 (4294967295 = 3 x 1431655765); a list is read as a set
+    /// and names the frames it finds no step for; a bad part is named; an
+    /// empty spec takes nothing.
+    #[test]
+    fn the_stills_spec_reads_every_n_and_a_list() {
+        let indices = [
+            Some(0),
+            Some(59),
+            Some(60),
+            Some(u32::MAX),
+            None,
+            Some(120),
+            Some(60),
+        ];
+        let every = spec("every:60").unwrap();
+        assert_eq!(
+            chosen(&every, &indices),
+            (vec![(0, 0), (60, 2), (120, 5)], vec![])
+        );
+        let three = spec("every:3").unwrap();
+        assert_eq!(
+            chosen(&three, &[Some(u32::MAX), Some(3)]),
+            (vec![(3, 1)], vec![])
+        );
+        let list = spec("12,7,7,3").unwrap();
+        assert_eq!(
+            chosen(&list, &[Some(7), Some(3), Some(5)]),
+            (vec![(3, 1), (7, 0)], vec![12])
+        );
+        assert_eq!(
+            spec("3,7,7,x").err().as_deref(),
+            Some("not a clip frame index nor every:<n> with n >= 1: x")
+        );
+        assert_eq!(
+            spec("every:0").err().as_deref(),
+            Some("not a clip frame index nor every:<n> with n >= 1: every:0")
+        );
+        assert_eq!(chosen(&spec("").unwrap(), &indices), (vec![], vec![]));
+    }
+
+    const FRAME_BYTES: usize = 1280 * 720 * 4;
+
+    /// A frame of one opaque BGR colour.
+    fn coloured(bgr: [u8; 3]) -> Vec<u8> {
+        [bgr[0], bgr[1], bgr[2], 0xFF].repeat(FRAME_BYTES / 4)
+    }
+
+    fn entries(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir).unwrap().count()
+    }
+
+    #[test]
+    fn nothing_is_exported_without_both_variables() {
+        let scratch = Scratch::new();
+        let dir = scratch.text(&[]);
+        let kept = [step(1, plane_with(None))];
+        let backdrop = Backdrop::Picture(coloured([0, 0, 255]));
+        for (d, s) in [(Some(dir.as_str()), None), (None, Some("every:1"))] {
+            let text = stills(
+                &kept,
+                SegmenterKind::Landscape,
+                (d, s),
+                &backdrop,
+                |_| Some(1),
+                |_| Some(coloured([1, 2, 3])),
+            );
+            assert_eq!(text, "");
+        }
+        assert_eq!(entries(scratch.path()), 0);
+    }
+
+    /// 61 steps of clip frames 0 to 60, all chosen by `every:1`: refused
+    /// before a frame is read or a file written.
+    #[test]
+    fn more_than_sixty_chosen_steps_write_nothing() {
+        let scratch = Scratch::new();
+        let dir = scratch.text(&[]);
+        let kept: Vec<Kept> = (0..61).map(|s| step(s, Vec::new())).collect();
+        let text = stills(
+            &kept,
+            SegmenterKind::Landscape,
+            (Some(&dir), Some("every:1")),
+            &Backdrop::Blur,
+            |s| u32::try_from(s).ok(),
+            |_| -> Option<Vec<u8>> { panic!("no frame is read") },
+        );
+        assert!(
+            text.contains("# step1 stills: 61 steps chosen, more than 60: none written\n"),
+            "{text}"
+        );
+        assert_eq!(entries(scratch.path()), 0);
+    }
+
+    /// p 0 everywhere: every pair's alpha is 0, so each of the five
+    /// composites is the backdrop, which with `blur` is the render crate's
+    /// strong blur of the step's own frame, made here apart.
+    #[test]
+    fn a_blur_stills_backdrop_is_the_strong_blur_of_the_frame() {
+        use garim_core::{CaptureGeneration, CaptureTime, Frame, FrameMut, FrameSize, PixelFormat};
+        let mut frame = coloured([10, 20, 30]);
+        frame[FRAME_BYTES / 2..].copy_from_slice(&coloured([200, 150, 100])[FRAME_BYTES / 2..]);
+        let size = FrameSize::new(1280, 720).unwrap();
+        let input = Frame::new(
+            PixelFormat::Bgra8,
+            size,
+            CaptureGeneration::next(),
+            0,
+            CaptureTime::from_duration(std::time::Duration::ZERO),
+            (&frame, 1280 * 4),
+        )
+        .unwrap();
+        let mut expected = vec![0; FRAME_BYTES];
+        let mut out = FrameMut::new(PixelFormat::Bgra8, size, (&mut expected, 1280 * 4)).unwrap();
+        garim_render::strong_blur(&input, &mut out).unwrap();
+        assert!(expected != frame, "premise: the blur changes the frame");
+        let p = vec![0.0; LW * LH];
+        let made: Vec<Option<Vec<u8>>> =
+            composites(&p, SegmenterKind::Landscape, frame.clone(), &Backdrop::Blur)
+                .unwrap()
+                .collect();
+        assert_eq!(made.len(), 5);
+        for still in made {
+            assert!(still.unwrap() == expected);
+        }
+    }
+
+    /// Two steps, kept in the reverse of their clip-frame order (sequence 1
+    /// is clip frame 20, sequence 2 clip frame 10), each frame one colour,
+    /// over one picture colour; raw p a vertical step from 0 to 0.6 at
+    /// column 128, so the blurred p is 0.15 at column 127 and 0.45 at 128.
+    /// The pairs' alphas, round(255 t^2 (3 - 2t)), t = (p - low) / (high -
+    /// low), in `NAMED` order: at 0.45, 244, 112, 215, 189, 165; at 0.15,
+    /// 11, 0, 0, 0, 0. The pixel read is (5 mx, 5 my): the scale reads frame
+    /// position x at matte position x 256 / 1280 = x / 5, so 5 mx takes the
+    /// texel's value with no share of its neighbour (the texel's centre,
+    /// 5 mx + 2, takes 102/256 of the next column). Files 5 j + k: j = 0 is
+    /// clip frame 10, so `000005.bgra` is frame 20's first pair.
+    #[test]
+    fn each_stills_file_holds_its_own_pairs_composite() {
+        let scratch = Scratch::new();
+        let dir = scratch.text(&[]);
+        let p: Vec<f32> = (0..LW * LH)
+            .map(|i| if i % LW >= 128 { 0.6 } else { 0.0 })
+            .collect();
+        let kept = [step(1, p.clone()), step(2, p)];
+        let back = [0, 0, 255];
+        let colour = |index: u32| {
+            if index == 10 {
+                [200, 100, 50]
+            } else {
+                [30, 60, 90]
+            }
+        };
+        let text = stills(
+            &kept,
+            SegmenterKind::Landscape,
+            (Some(&dir), Some("20,10,99")),
+            &Backdrop::Picture(coloured(back)),
+            |s| Some(if s == 1 { 20 } else { 10 }),
+            |index| Some(coloured(colour(index))),
+        );
+        for line in [
+            "# step1 stills backdrop: picture\n",
+            "# step1 stills: no kept step for clip frame 99\n",
+            "# step1 still: clip frame 10 pair 0.10 0.50 file 000000.bgra\n",
+            "# step1 still: clip frame 10 pair 0.30 0.55 file 000004.bgra\n",
+            "# step1 still: clip frame 20 pair 0.10 0.50 file 000005.bgra\n",
+            "# step1 stills: written 10 of 10\n",
+        ] {
+            assert!(text.contains(line), "{line:?} in\n{text}");
+        }
+        let blended = |f: [u8; 3], a: u8| {
+            let mut out = [0; 4];
+            let (f, b) = ([f[0], f[1], f[2], 0xFF], [back[0], back[1], back[2], 0xFF]);
+            garim_render::blend_by_alpha(&f, &b, &[a], &mut out).unwrap();
+            out
+        };
+        let pixel = |bytes: &[u8], x: usize| -> [u8; 4] {
+            let at = (360 * 1280 + x) * 4;
+            bytes[at..at + 4].try_into().unwrap()
+        };
+        let at_045 = [244, 112, 215, 189, 165];
+        let at_015 = [11, 0, 0, 0, 0];
+        for (j, index) in [10u32, 20].into_iter().enumerate() {
+            for k in 0..5 {
+                let name = format!("{:06}.bgra", 5 * j + k);
+                let bytes = std::fs::read(scratch.path().join(&name)).unwrap();
+                assert_eq!(bytes.len(), FRAME_BYTES, "{name}");
+                let f = colour(index);
+                assert_eq!(pixel(&bytes, 640), blended(f, at_045[k]), "{name} at 0.45");
+                assert_eq!(pixel(&bytes, 635), blended(f, at_015[k]), "{name} at 0.15");
+            }
+        }
+        assert_eq!(entries(scratch.path()), 10);
+    }
+
     /// 9 lows by 9 highs less the one equal pair, the extra (0.28, 0.65),
-    /// and the seven named pairs without the blur; bounds from integers.
+    /// and the seven pairs without the blur; bounds from integers.
     #[test]
     fn the_grid_has_eighty_pairs_and_eighty_eight_candidates() {
         let all = grid();
@@ -894,5 +1397,41 @@ mod tests {
         assert!(extra.blur && !extra.on_grid());
         assert_eq!(extra.bounds(), (0.28, 0.65));
         assert_eq!(all[0].bounds(), (0.10, 0.50));
+    }
+
+    /// The named pairs, in their order (today's, the reference (0.28, 0.65),
+    /// then the three candidates), are each a candidate with the blur; the
+    /// grid's seven without the blur are a list of their own, so the `g`
+    /// lines and the count 88 stand.
+    #[test]
+    fn the_named_pairs_are_the_five_of_piece_c_and_the_grid_keeps_its_seven_without_the_blur() {
+        assert_eq!(
+            NAMED.as_slice(),
+            &[(10, 50), (28, 65), (30, 50), (25, 55), (30, 55)]
+        );
+        let all = grid();
+        let unblurred: Vec<(u16, u16)> = all
+            .iter()
+            .filter(|c| !c.blur)
+            .map(|c| (c.low, c.high))
+            .collect();
+        assert_eq!(
+            unblurred,
+            [
+                (10, 50),
+                (25, 75),
+                (35, 65),
+                (40, 60),
+                (50, 90),
+                (28, 65),
+                (50, 75)
+            ]
+        );
+        assert_eq!(all.len(), 88);
+        let found = NAMED
+            .iter()
+            .filter(|&&pair| all.iter().any(|c| c.blur && (c.low, c.high) == pair))
+            .count();
+        assert_eq!(found, NAMED.len());
     }
 }

@@ -16,8 +16,11 @@
 //! size (640x360) and written through the guarded export writer (sends 2i
 //! and 2i + 1); with `GARIM_MEASURE_STEP1_GAPS_DIR`, the three steps with
 //! the most one-texel gaps closed by C (at least 30 steps apart) are
-//! composited by A and by C at full size. Numbers and fixed words only are
-//! printed; nothing else is written.
+//! composited by A and by C at full size. `GARIM_MEASURE_STEP1_BACKGROUND`
+//! may also be the word `blur` ([`Backdrop`]), which only the bounds' stills
+//! (`bounds::stills`, `GARIM_MEASURE_BOUNDS_STILLS_DIR` and
+//! `GARIM_MEASURE_BOUNDS_STILLS`) draw; the pair and gaps exports refuse it.
+//! Numbers and fixed words only are printed; nothing else is written.
 
 use garim_app::pipeline::matte_measure::{alpha_for_measure, blur_for_measure, matte_alpha_of};
 use garim_vision::SegmenterKind;
@@ -33,6 +36,46 @@ pub(crate) struct Asked {
     pub(crate) background: Option<String>,
     pub(crate) pair_dir: Option<String>,
     pub(crate) gaps_dir: Option<String>,
+    /// The bounds' stills (`bounds::stills`): the directory and the spec,
+    /// both needed.
+    pub(crate) stills_dir: Option<String>,
+    pub(crate) stills: Option<String>,
+}
+
+/// What the exports draw behind the person. No `Debug`: it would print the
+/// picture's bytes.
+pub(crate) enum Backdrop {
+    /// The render crate's strong blur of each step's own frame, as the
+    /// product draws its blur backdrop: for the bounds' stills only.
+    Blur,
+    /// A 1280x720 picture, BGRA.
+    Picture(Vec<u8>),
+}
+
+impl Backdrop {
+    /// `blur` is the word, tested before anything is tried as a path, so a
+    /// file of that name is never read; any other value is a picture's path
+    /// given to `load`.
+    pub(crate) fn read(
+        value: &str,
+        load: impl FnOnce(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<Backdrop, String> {
+        if value == "blur" {
+            return Ok(Backdrop::Blur);
+        }
+        load(value).map(Backdrop::Picture)
+    }
+
+    /// The picture for the pair and gaps exports, which compose over a
+    /// picture only; with `blur`, the line that says so.
+    pub(crate) fn picture(&self, export: &str) -> Result<&[u8], String> {
+        match self {
+            Backdrop::Picture(picture) => Ok(picture),
+            Backdrop::Blur => Err(format!(
+                "# step1 {export}: the blur backdrop is for the stills only\n"
+            )),
+        }
+    }
 }
 
 pub(crate) fn asked() -> Option<Asked> {
@@ -47,6 +90,8 @@ pub(crate) fn asked() -> Option<Asked> {
         background: read("GARIM_MEASURE_STEP1_BACKGROUND"),
         pair_dir: read("GARIM_MEASURE_STEP1_PAIR_DIR"),
         gaps_dir: read("GARIM_MEASURE_STEP1_GAPS_DIR"),
+        stills_dir: read("GARIM_MEASURE_BOUNDS_STILLS_DIR"),
+        stills: read("GARIM_MEASURE_BOUNDS_STILLS"),
     })
 }
 
@@ -368,6 +413,21 @@ fn crossings_at_rest(p: &[f32], prev_p: &[f32], alpha: &[u8], prev_alpha: &[u8])
         .count() as u64
 }
 
+/// Matte texels NOT at rest by [`crossings_at_rest`]'s test on raw p (its
+/// exact negation, so a NaN in p is moving) whose alpha crossed 128 between
+/// two steps: with it, every crossed texel is counted once.
+#[expect(
+    clippy::neg_cmp_op_on_partial_ord,
+    reason = "the negation of the at-rest test is the definition: a NaN difference is moving"
+)]
+pub(crate) fn crossings_moving(p: &[f32], prev_p: &[f32], alpha: &[u8], prev_alpha: &[u8]) -> u64 {
+    (0..p.len())
+        .filter(|&i| {
+            !((p[i] - prev_p[i]).abs() < 0.05) && ((alpha[i] >= 128) != (prev_alpha[i] >= 128))
+        })
+        .count() as u64
+}
+
 fn median_and_p90(values: &mut [f32]) -> (f32, f32) {
     if values.is_empty() {
         return (f32::NAN, f32::NAN);
@@ -494,8 +554,9 @@ fn halved(frame: &[u8]) -> Vec<u8> {
 }
 
 /// Writes `frames` (send number, bytes) through the guarded export writer
-/// into `dir`, which must be new and empty; returns how many were written.
-fn write_all(
+/// into `dir`, which must already exist, be empty and lie outside every git
+/// work tree (`export::checked_dir`); returns how many were written.
+pub(crate) fn write_all(
     dir: &str,
     max: u64,
     frames: impl Iterator<Item = (u64, Vec<u8>)>,
@@ -780,6 +841,25 @@ mod tests {
         blur_for_measure(&mut with_nan, W, H);
         blur_for_measure(&mut with_zero, W, H);
         assert_eq!(with_nan, with_zero);
+    }
+
+    /// `blur` is the word, never read as a path (the loader would panic);
+    /// the pair and gaps exports refuse it; any other value is a picture.
+    #[test]
+    fn the_word_blur_is_not_tried_as_a_path_and_the_old_exports_refuse_it() {
+        let blur = Backdrop::read("blur", |_| panic!("tried as a path")).unwrap();
+        assert!(matches!(blur, Backdrop::Blur));
+        for export in ["pair", "gaps"] {
+            assert_eq!(
+                blur.picture(export).err(),
+                Some(format!(
+                    "# step1 {export}: the blur backdrop is for the stills only\n"
+                ))
+            );
+        }
+        let picture = Backdrop::read("/nowhere/blur.png", |_| Ok(vec![7; 4])).unwrap();
+        assert_eq!(picture.picture("pair").ok(), Some(&[7u8; 4][..]));
+        assert!(Backdrop::read("/nowhere/x.png", |_| Err("no".to_owned())).is_err());
     }
 
     /// The 12-18 tables' header, as `edge-step1/out/ord-*.txt` carry it.
