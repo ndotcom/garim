@@ -27,9 +27,10 @@
 //! frames the hand-off dropped, so it is not the clip frame); `n seq index
 //! low high` and the `s` lines' 17 columns, per step and named pair with the
 //! blur, each followed by its `nm seq index low high crossings_moving` (the
-//! crossed texels the `n` line's `crossings_at_rest` leaves out); `g` lines, the sums per candidate and class over the run (they
-//! carry no sequence: they sum steps); the midpoint check's lines. Numbers
-//! and fixed words only.
+//! crossed texels the `n` line's `crossings_at_rest` leaves out); `g` lines,
+//! the sums per candidate and class over the run (they carry no sequence:
+//! they sum steps); the midpoint check's lines. Numbers and fixed words
+//! only.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -48,9 +49,22 @@ const FRAME_LEN: usize = 1280 * 720;
 const KS: [usize; 3] = [3, 5, 7];
 /// The named pairs, in hundredths, each with the blur: measured at frame
 /// resolution (`n` and `nm` lines) and drawn by the stills, in this order:
-/// today's, the reference (0.28, 0.65), then the candidates at midpoint
-/// 0.40 (the firm and the softer) and 0.425.
-const NAMED: [(u16, u16); 5] = [(10, 50), (28, 65), (30, 50), (25, 55), (30, 55)];
+/// today's first, then the pairs the pictures compare.
+const NAMED: [(u16, u16); 7] = [
+    (10, 50),
+    (30, 55),
+    (28, 65),
+    (35, 60),
+    (40, 60),
+    (40, 70),
+    (50, 70),
+];
+/// The pair of each step's last still, drawn on probabilities eroded by
+/// one matte texel ([`eroded_by_one`]) before the blur: for the pictures
+/// only, so no `n`, `nm` or `g` line has it.
+const ERODED: (u16, u16) = (30, 55);
+/// The stills of one step: one per pair of [`NAMED`], then the eroded one.
+const STILLS_PER_STEP: usize = NAMED.len() + 1;
 /// The grid's candidates without the blur, in hundredths: a list of their
 /// own, so the `g` lines and the count of candidates do not follow `NAMED`.
 const UNBLURRED: [(u16, u16); 7] = [
@@ -261,6 +275,25 @@ fn narrow_texels(mask: &[bool], size: (usize, usize)) -> [Vec<(usize, bool)>; 3]
 /// what every measure of this module reads as p.
 fn cleaned(p: &[f32]) -> Vec<f32> {
     p.iter().map(|&v| clamped(v)).collect()
+}
+
+/// Each texel of `p` the minimum of itself and its eight neighbours: a
+/// grey erosion by a 3x3 square. Beyond the plane nothing counts (the
+/// minimum of the texels that exist), so a border is not eaten by the
+/// outside; `p` is cleaned, so no NaN is met.
+fn eroded_by_one(p: &[f32], (w, h): (usize, usize)) -> Vec<f32> {
+    (0..w * h)
+        .map(|t| {
+            let (x, y) = (t % w, t / w);
+            let mut least = p[t];
+            for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    least = least.min(p[ny * w + nx]);
+                }
+            }
+            least
+        })
+        .collect()
 }
 
 /// The three references of a step, which no candidate changes: (b) what
@@ -525,12 +558,14 @@ fn midpoint_lines(cands: &[Candidate], totals: &[[Total; 3]]) -> String {
 }
 
 /// More chosen steps than this write nothing: the stills are moments to
-/// look at, five frames of 3.7 MB each.
+/// look at, [`STILLS_PER_STEP`] frames of 3.7 MB each.
 const MOST_STILLS_STEPS: usize = 60;
 
 const STILLS_NOTE: &str = "# note: the stills compose over the clip's own frame, where the \
     product composes over the frame it has drawn (the face covered): colours under the ramp \
-    at a face can differ slightly from the product's\n";
+    at a face can differ slightly from the product's\n\
+    # step1 stills: the last still of each step is (0.30, 0.55) on probabilities eroded by a \
+    3x3 minimum before the blur\n";
 
 /// Which clip frames the stills take.
 #[derive(Debug, PartialEq)]
@@ -543,7 +578,7 @@ enum Spec {
 /// `every:<n>` (n >= 1) or a comma-separated list of clip frame indices
 /// (empty: none); otherwise the words naming the first bad part.
 fn spec(text: &str) -> Result<Spec, String> {
-    let bad = |part: &str| format!("not a clip frame index nor every:<n> with n >= 1: {part}");
+    let bad = |part: &str| format!("not a clip frame index nor every:<n> with n >= 1: {part:?}");
     if let Some(n) = text.strip_prefix("every:") {
         return match n.parse::<u32>() {
             Ok(n) if n >= 1 => Ok(Spec::Every(n)),
@@ -603,12 +638,19 @@ fn strong_blurred(frame: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// One step's composites, one per pair of [`NAMED`] in its order, each made
-/// only when it is taken: main's chain for the pair (the product's blur of
-/// raw `p`, once for the step; the pair's smoothstep; the product's scale to
-/// 1280x720) and the product's blend of `frame` over the backdrop, which
-/// with `blur` is made once for the step. `None` when `p` is short or the
-/// blur fails; an item is `None` when its scale or blend fails.
+/// The pair of a step's still `k` and whether it reads the eroded
+/// probabilities: [`NAMED`] in its order, then [`ERODED`].
+fn still_pair(k: usize) -> ((u16, u16), bool) {
+    NAMED.get(k).map_or((ERODED, true), |&pair| (pair, false))
+}
+
+/// One step's [`STILLS_PER_STEP`] composites in [`still_pair`]'s order,
+/// each made only when it is taken: main's chain for the pair (the
+/// product's blur of raw `p`, or of `p` cleaned and [`eroded_by_one`] for
+/// the last, each once for the step; the pair's smoothstep; the product's
+/// scale to 1280x720) and the product's blend of `frame` over the backdrop,
+/// which with `blur` is made once for the step. `None` when `p` is short or
+/// the blur fails; an item is `None` when its scale or blend fails.
 fn composites<'a>(
     p: &[f32],
     kind: SegmenterKind,
@@ -616,21 +658,27 @@ fn composites<'a>(
     backdrop: &'a Backdrop,
 ) -> Option<impl Iterator<Item = Option<Vec<u8>>> + use<'a>> {
     let size = (kind.width(), kind.height());
-    let mut blurred = p.get(..size.0 * size.1)?.to_vec();
+    let p = p.get(..size.0 * size.1)?;
+    let mut blurred = p.to_vec();
     blur_for_measure(&mut blurred, size.0, size.1);
+    let mut eroded = eroded_by_one(&cleaned(p), size);
+    blur_for_measure(&mut eroded, size.0, size.1);
     let back: Cow<'a, [u8]> = match backdrop {
         Backdrop::Picture(picture) => Cow::Borrowed(picture),
         Backdrop::Blur => Cow::Owned(strong_blurred(&frame)?),
     };
-    Some(NAMED.iter().map(move |&(low, high)| {
-        let mut alpha = vec![0; blurred.len()];
+    let reads = [blurred, eroded];
+    Some((0..STILLS_PER_STEP).map(move |k| {
+        let ((low, high), on_eroded) = still_pair(k);
+        let read = &reads[usize::from(on_eroded)];
+        let mut alpha = vec![0; read.len()];
         let bounds = Candidate {
             low,
             high,
             blur: true,
         }
         .bounds();
-        alpha_for_measure(&blurred, &mut alpha, bounds);
+        alpha_for_measure(read, &mut alpha, bounds);
         let plane = edge::scaled(&alpha, size)?;
         let mut out = vec![0; frame.len()];
         garim_render::blend_by_alpha(&frame, &back, &plane, &mut out)?;
@@ -640,11 +688,12 @@ fn composites<'a>(
 
 /// The stills, asked by `(dir, spec)` (`GARIM_MEASURE_BOUNDS_STILLS_DIR`
 /// and `GARIM_MEASURE_BOUNDS_STILLS`; empty text unless both are given):
-/// for each chosen step j, in clip-frame order, and each pair k of
-/// [`NAMED`], the step's frame (`frame_at` its clip index) composed by that
-/// pair's matte over `backdrop`, written only through the guarded writer
-/// (`step1::write_all`) as send 5 j + k, `<n:06>.bgra`, one at a time. The
-/// lines name each still offered once the writer has returned.
+/// for each chosen step j, in clip-frame order, and each still k of
+/// [`still_pair`], the step's frame (`frame_at` its clip index) composed by
+/// that still's matte over `backdrop`, written only through the guarded
+/// writer (`step1::write_all`) as send [`STILLS_PER_STEP`] j + k,
+/// `<n:06>.bgra`, one at a time. The lines follow once the writer has
+/// returned ([`after_write`]).
 pub(crate) fn stills(
     kept: &[Kept],
     kind: SegmenterKind,
@@ -682,51 +731,69 @@ pub(crate) fn stills(
     if chosen.is_empty() {
         return text + "# step1 stills: 0 steps chosen\n";
     }
-    let pairs = NAMED.len() as u64;
-    let (offered, unmade) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+    let per_step = STILLS_PER_STEP as u64;
+    // A set: a frame whose stills all fail is named once, in clip-frame order.
+    let (offered, unmade) = (RefCell::new(Vec::new()), RefCell::new(BTreeSet::new()));
     let frames = (0u64..).zip(&chosen).flat_map(|(j, &(index, place))| {
         let made =
             frame_at(index).and_then(|frame| composites(&kept[place].p, kind, frame, backdrop));
         let (offered, unmade) = (&offered, &unmade);
         if made.is_none() {
-            unmade.borrow_mut().push(index);
+            unmade.borrow_mut().insert(index);
         }
         made.into_iter()
             .flatten()
-            .zip(0u64..)
-            .filter_map(move |(still, k)| {
-                let n = pairs * j + k;
+            .enumerate()
+            .filter_map(move |(k, still)| {
+                let n = per_step * j + k as u64;
                 let Some(still) = still else {
-                    unmade.borrow_mut().push(index);
+                    unmade.borrow_mut().insert(index);
                     return None;
                 };
                 offered.borrow_mut().push((index, k, n));
                 Some((n, still))
             })
     });
-    let max = pairs * chosen.len() as u64;
+    let max = per_step * chosen.len() as u64;
     let result = step1::write_all(dir, max, frames);
     for index in unmade.into_inner() {
         text.push_str(&format!(
             "# step1 stills: no frame or no still for clip frame {index}\n"
         ));
     }
+    text + &after_write(result, &offered.into_inner(), max)
+}
+
+/// The lines once the writer has returned, from what it returned and the
+/// stills offered as (clip frame, k, send number): a line per still and
+/// the count only when every offered still was written; otherwise some
+/// files are cut or missing, so no still is named and the run's stills are
+/// marked unusable.
+fn after_write(result: Result<u64, String>, offered: &[(u32, usize, u64)], max: u64) -> String {
+    const FAILED: &str = "# step1 stills: the write failed; the files are not to be used\n";
     match result {
-        Ok(written) => {
-            for (index, k, n) in offered.into_inner() {
-                let (low, high) = NAMED[k as usize];
-                let (low, high) = (f32::from(low) / 100.0, f32::from(high) / 100.0);
-                text.push_str(&format!(
-                    "# step1 still: clip frame {index} pair {low:.2} {high:.2} file {n:06}.bgra\n"
-                ));
-            }
+        Ok(written) if written == offered.len() as u64 => {
+            let mut text: String = offered
+                .iter()
+                .map(|&(index, k, n)| still_line(index, k, n))
+                .collect();
             text.push_str(&format!("# step1 stills: written {written} of {max}\n"));
+            text
         }
-        Err(why) => text.push_str(&format!(
-            "# step1 stills: {why}\n# step1 stills: the write failed; the files are not to be used\n"
-        )),
+        Ok(written) => format!(
+            "# step1 stills: written {written} of {}\n{FAILED}",
+            offered.len()
+        ),
+        Err(why) => format!("# step1 stills: {why}\n{FAILED}"),
     }
-    text
+}
+
+/// `# step1 still: clip frame <index> pair <low> <high>[ eroded] file <name>`.
+fn still_line(index: u32, k: usize, n: u64) -> String {
+    let ((low, high), on_eroded) = still_pair(k);
+    let (low, high) = (f32::from(low) / 100.0, f32::from(high) / 100.0);
+    let eroded = if on_eroded { " eroded" } else { "" };
+    format!("# step1 still: clip frame {index} pair {low:.2} {high:.2}{eroded} file {n:06}.bgra\n")
 }
 
 #[cfg(test)]
@@ -1183,7 +1250,25 @@ mod tests {
             .filter(|line| line.starts_with("nm\t2\t"))
             .map(|line| line.split('\t').nth(3).unwrap())
             .collect();
-        assert_eq!(pairs, ["0.10", "0.28", "0.30", "0.25", "0.30"]);
+        assert_eq!(
+            pairs,
+            ["0.10", "0.30", "0.28", "0.35", "0.40", "0.40", "0.50"]
+        );
+        // At (0.30, 0.55) alpha is 128 or more where the blurred p is above
+        // about 0.425: of the figures only B (0.5625 to 1 after, 0 before)
+        // is drawn in either step, so its 25 texels are the only crossed
+        // ones, all moving: at rest 0, moving 25. A version that compared
+        // with today's pair's previous alpha would also count what (0.10,
+        // 0.50) drew before: C's inner 5x5 (0.35, alpha 174; one of them the
+        // NaN, moving) and D's inner 5x5 less its centre and four sides
+        // (20 texels of 0.304375 or 0.31, raw p unchanged): moving 25 + 1 =
+        // 26, at rest 24 + 20 = 44.
+        let at_rest = line_starting(&text, "n\t2\t-\t0.30\t0.55\t");
+        assert_eq!(at_rest.last(), Some(&"0"));
+        assert_eq!(
+            line_starting(&text, "nm\t2\t-\t0.30\t0.55\t"),
+            ["nm", "2", "-", "0.30", "0.55", "25"]
+        );
     }
 
     /// `every:60` takes the multiples of 60 (0 among them), one step per clip
@@ -1220,11 +1305,16 @@ mod tests {
         );
         assert_eq!(
             spec("3,7,7,x").err().as_deref(),
-            Some("not a clip frame index nor every:<n> with n >= 1: x")
+            Some("not a clip frame index nor every:<n> with n >= 1: \"x\"")
         );
         assert_eq!(
             spec("every:0").err().as_deref(),
-            Some("not a clip frame index nor every:<n> with n >= 1: every:0")
+            Some("not a clip frame index nor every:<n> with n >= 1: \"every:0\"")
+        );
+        // An empty part is visible only because it is quoted.
+        assert_eq!(
+            spec("3,,7").err().as_deref(),
+            Some("not a clip frame index nor every:<n> with n >= 1: \"\"")
         );
         assert_eq!(chosen(&spec("").unwrap(), &indices), (vec![], vec![]));
     }
@@ -1282,8 +1372,8 @@ mod tests {
         assert_eq!(entries(scratch.path()), 0);
     }
 
-    /// p 0 everywhere: every pair's alpha is 0, so each of the five
-    /// composites is the backdrop, which with `blur` is the render crate's
+    /// p 0 everywhere: every pair's alpha is 0, eroded or not, so each of
+    /// the step's composites is the backdrop, which with `blur` is the render crate's
     /// strong blur of the step's own frame, made here apart.
     #[test]
     fn a_blur_stills_backdrop_is_the_strong_blur_of_the_frame() {
@@ -1309,7 +1399,7 @@ mod tests {
             composites(&p, SegmenterKind::Landscape, frame.clone(), &Backdrop::Blur)
                 .unwrap()
                 .collect();
-        assert_eq!(made.len(), 5);
+        assert_eq!(made.len(), STILLS_PER_STEP);
         for still in made {
             assert!(still.unwrap() == expected);
         }
@@ -1320,12 +1410,17 @@ mod tests {
     /// over one picture colour; raw p a vertical step from 0 to 0.6 at
     /// column 128, so the blurred p is 0.15 at column 127 and 0.45 at 128.
     /// The pairs' alphas, round(255 t^2 (3 - 2t)), t = (p - low) / (high -
-    /// low), in `NAMED` order: at 0.45, 244, 112, 215, 189, 165; at 0.15,
-    /// 11, 0, 0, 0, 0. The pixel read is (5 mx, 5 my): the scale reads frame
+    /// low), in `NAMED` order: at 0.45, 244, 165, 112, 90, 40, 19, 0
+    /// (t = 0.875, 0.6, 0.4595, 0.4, 0.25, 0.1667, below low); at 0.15,
+    /// 11, then 0 (every other low is above 0.15). The eroded still
+    /// (0.30, 0.55): the 3x3 minimum moves the step one texel right (column
+    /// 128 sees column 127's 0), so its blurred p is 0 at 127, 0.15 at 128
+    /// (alpha 0 at both) and 0.45 at 129 (alpha 165, as the uneroded at
+    /// 128). The pixel read is (5 mx, 5 my): the scale reads frame
     /// position x at matte position x 256 / 1280 = x / 5, so 5 mx takes the
     /// texel's value with no share of its neighbour (the texel's centre,
-    /// 5 mx + 2, takes 102/256 of the next column). Files 5 j + k: j = 0 is
-    /// clip frame 10, so `000005.bgra` is frame 20's first pair.
+    /// 5 mx + 2, takes 102/256 of the next column). Files 8 j + k: j = 0 is
+    /// clip frame 10, so `000008.bgra` is frame 20's first pair.
     #[test]
     fn each_stills_file_holds_its_own_pairs_composite() {
         let scratch = Scratch::new();
@@ -1354,9 +1449,14 @@ mod tests {
             "# step1 stills backdrop: picture\n",
             "# step1 stills: no kept step for clip frame 99\n",
             "# step1 still: clip frame 10 pair 0.10 0.50 file 000000.bgra\n",
-            "# step1 still: clip frame 10 pair 0.30 0.55 file 000004.bgra\n",
-            "# step1 still: clip frame 20 pair 0.10 0.50 file 000005.bgra\n",
-            "# step1 stills: written 10 of 10\n",
+            "# step1 still: clip frame 10 pair 0.30 0.55 file 000001.bgra\n",
+            "# step1 still: clip frame 10 pair 0.50 0.70 file 000006.bgra\n",
+            "# step1 still: clip frame 10 pair 0.30 0.55 eroded file 000007.bgra\n",
+            "# step1 still: clip frame 20 pair 0.10 0.50 file 000008.bgra\n",
+            "# step1 still: clip frame 20 pair 0.30 0.55 eroded file 000015.bgra\n",
+            "# step1 stills: written 16 of 16\n",
+            "# step1 stills: the last still of each step is (0.30, 0.55) on probabilities \
+             eroded by a 3x3 minimum before the blur\n",
         ] {
             assert!(text.contains(line), "{line:?} in\n{text}");
         }
@@ -1370,19 +1470,117 @@ mod tests {
             let at = (360 * 1280 + x) * 4;
             bytes[at..at + 4].try_into().unwrap()
         };
-        let at_045 = [244, 112, 215, 189, 165];
-        let at_015 = [11, 0, 0, 0, 0];
+        // Columns 128 and 127 (frame x 640 and 635); the last entry is the
+        // eroded still's.
+        let at_045 = [244, 165, 112, 90, 40, 19, 0, 0];
+        let at_015 = [11, 0, 0, 0, 0, 0, 0, 0];
         for (j, index) in [10u32, 20].into_iter().enumerate() {
-            for k in 0..5 {
-                let name = format!("{:06}.bgra", 5 * j + k);
+            for k in 0..STILLS_PER_STEP {
+                let name = format!("{:06}.bgra", STILLS_PER_STEP * j + k);
                 let bytes = std::fs::read(scratch.path().join(&name)).unwrap();
                 assert_eq!(bytes.len(), FRAME_BYTES, "{name}");
                 let f = colour(index);
-                assert_eq!(pixel(&bytes, 640), blended(f, at_045[k]), "{name} at 0.45");
-                assert_eq!(pixel(&bytes, 635), blended(f, at_015[k]), "{name} at 0.15");
+                assert_eq!(pixel(&bytes, 640), blended(f, at_045[k]), "{name} at 128");
+                assert_eq!(pixel(&bytes, 635), blended(f, at_015[k]), "{name} at 127");
             }
+            let eroded = format!("{:06}.bgra", STILLS_PER_STEP * j + STILLS_PER_STEP - 1);
+            let bytes = std::fs::read(scratch.path().join(&eroded)).unwrap();
+            assert_eq!(
+                pixel(&bytes, 645),
+                blended(colour(index), 165),
+                "{eroded} at 129"
+            );
         }
-        assert_eq!(entries(scratch.path()), 10);
+        assert_eq!(entries(scratch.path()), 2 * STILLS_PER_STEP);
+    }
+
+    /// A frame of the wrong length: each of its step's stills fails its
+    /// blend (the backdrop is 1280x720), and the frame is named once, not
+    /// once per still; nothing is offered, so 0 of 8 are written.
+    #[test]
+    fn a_frame_whose_stills_all_fail_is_named_once() {
+        let scratch = Scratch::new();
+        let dir = scratch.text(&[]);
+        let kept = [step(1, plane_with(None))];
+        let text = stills(
+            &kept,
+            SegmenterKind::Landscape,
+            (Some(&dir), Some("7")),
+            &Backdrop::Picture(coloured([0, 0, 255])),
+            |_| Some(7),
+            |_| Some(vec![0; 4]),
+        );
+        let named = "# step1 stills: no frame or no still for clip frame 7\n";
+        assert_eq!(text.matches(named).count(), 1, "{text}");
+        assert!(!text.contains("# step1 still: "), "{text}");
+        assert!(text.contains("# step1 stills: written 0 of 8\n"), "{text}");
+    }
+
+    /// Every offered still written: its line, then the count of `max`. Fewer
+    /// written than offered: no still line (their files are cut or missing),
+    /// the count of those offered and the warning. An error: its words and
+    /// the warning.
+    #[test]
+    fn the_lines_after_the_write_name_stills_only_when_all_were_written() {
+        let offered: Vec<(u32, usize, u64)> = (0..5).map(|k| (10, k + 3, k as u64 + 3)).collect();
+        let failed = "# step1 stills: the write failed; the files are not to be used\n";
+        assert_eq!(
+            after_write(Ok(4), &offered, 16),
+            format!("# step1 stills: written 4 of 5\n{failed}")
+        );
+        assert_eq!(
+            after_write(Err("writer: full".to_owned()), &offered, 16),
+            format!("# step1 stills: writer: full\n{failed}")
+        );
+        assert_eq!(
+            after_write(Ok(5), &offered, 16),
+            "# step1 still: clip frame 10 pair 0.35 0.60 file 000003.bgra\n\
+             # step1 still: clip frame 10 pair 0.40 0.60 file 000004.bgra\n\
+             # step1 still: clip frame 10 pair 0.40 0.70 file 000005.bgra\n\
+             # step1 still: clip frame 10 pair 0.50 0.70 file 000006.bgra\n\
+             # step1 still: clip frame 10 pair 0.30 0.55 eroded file 000007.bgra\n\
+             # step1 stills: written 5 of 16\n"
+        );
+    }
+
+    /// A plane and its size from rows of digits, each digit tenths of p.
+    fn tenths(rows: &[&str]) -> (Vec<f32>, (usize, usize)) {
+        let p = rows
+            .iter()
+            .flat_map(|row| row.bytes().map(|b| f32::from(b - b'0') / 10.0))
+            .collect();
+        (p, (rows[0].len(), rows.len()))
+    }
+
+    /// A filled 4x4 square of 0.9 in a 6x6 plane of 0 loses one texel all
+    /// round: its inner 2x2 stays.
+    #[test]
+    fn the_erosion_takes_one_texel_off_a_square() {
+        let (p, size) = tenths(&["000000", "099990", "099990", "099990", "099990", "000000"]);
+        let (want, _) = tenths(&["000000", "000000", "009900", "009900", "000000", "000000"]);
+        assert_eq!(eroded_by_one(&p, size), want);
+    }
+
+    /// A line one texel high vanishes; a constant plane is unchanged.
+    #[test]
+    fn the_erosion_removes_a_one_texel_line_and_keeps_a_constant_plane() {
+        let (line, size) = tenths(&["00000", "00000", "99999", "00000", "00000"]);
+        assert_eq!(eroded_by_one(&line, size), vec![0.0; 25]);
+        let (flat, size) = tenths(&["7777", "7777", "7777"]);
+        assert_eq!(eroded_by_one(&flat, size), flat);
+    }
+
+    /// Beyond the plane nothing counts: a plane of ones stays ones (an
+    /// outside of 0 would eat its border); a zero at the corner (0, 0)
+    /// zeroes the 2x2 its neighbourhood holds inside the plane.
+    #[test]
+    fn the_erosion_ignores_what_lies_beyond_the_plane() {
+        let ones = vec![1.0; 12];
+        assert_eq!(eroded_by_one(&ones, (4, 3)), ones);
+        let mut corner = ones.clone();
+        corner[0] = 0.0;
+        let want = [0u8, 0, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1].map(f32::from);
+        assert_eq!(eroded_by_one(&corner, (4, 3)), want);
     }
 
     /// 9 lows by 9 highs less the one equal pair, the extra (0.28, 0.65),
@@ -1399,16 +1597,28 @@ mod tests {
         assert_eq!(all[0].bounds(), (0.10, 0.50));
     }
 
-    /// The named pairs, in their order (today's, the reference (0.28, 0.65),
-    /// then the three candidates), are each a candidate with the blur; the
-    /// grid's seven without the blur are a list of their own, so the `g`
-    /// lines and the count 88 stand.
+    /// The named pairs, in their order (today's first), are each a
+    /// candidate with the blur; the grid's seven without the blur are a list
+    /// of their own, so the `g` lines and the count 88 stand. A step has one
+    /// still per named pair and the eroded one, last.
     #[test]
-    fn the_named_pairs_are_the_five_of_piece_c_and_the_grid_keeps_its_seven_without_the_blur() {
+    fn the_named_pairs_are_seven_and_the_grid_keeps_its_seven_without_the_blur() {
         assert_eq!(
             NAMED.as_slice(),
-            &[(10, 50), (28, 65), (30, 50), (25, 55), (30, 55)]
+            &[
+                (10, 50),
+                (30, 55),
+                (28, 65),
+                (35, 60),
+                (40, 60),
+                (40, 70),
+                (50, 70)
+            ]
         );
+        assert_eq!(NAMED[0], TODAY);
+        assert_eq!(STILLS_PER_STEP, 8);
+        assert_eq!(still_pair(0), ((10, 50), false));
+        assert_eq!(still_pair(7), ((30, 55), true));
         let all = grid();
         let unblurred: Vec<(u16, u16)> = all
             .iter()
