@@ -4,9 +4,11 @@
 //! (`matte-bounds-design.md`, piece (b)).
 //!
 //! After the replay, from the raw probabilities `step1` kept, every kept step
-//! is measured under 88 candidates: the 80 pairs of the grid (low 0.10 to
+//! is measured under 90 candidates: the 80 pairs of the grid (low 0.10 to
 //! 0.50, high 0.50 to 0.90, by 0.05, low < high) and (0.28, 0.65), each with
-//! the product's blur, and seven pairs without it ([`UNBLURRED`]). Each
+//! the product's blur, seven pairs without it ([`UNBLURRED`]), and
+//! [`ERODED`] on p eroded by one texel before the blur and on p closed then
+//! eroded. Each
 //! candidate's alpha is the product's own: `blur_for_measure` on a copy of
 //! p (once per step: the blur does not depend on the bounds), then
 //! `alpha_for_measure` at the pair. The measures are at the matte's size, in
@@ -27,9 +29,12 @@
 //! frames the hand-off dropped, so it is not the clip frame); `n seq index
 //! low high` and the `s` lines' 17 columns, per step and named pair with the
 //! blur, each followed by its `nm seq index low high crossings_moving` (the
-//! crossed texels the `n` line's `crossings_at_rest` leaves out); `g` lines,
-//! the sums per candidate and class over the run (they carry no sequence:
-//! they sum steps); the midpoint check's lines. Numbers and fixed words
+//! crossed texels the `n` line's `crossings_at_rest` leaves out); the same
+//! two for [`ERODED`]'s eroded alpha as `ne` and `nme`, and for its closed
+//! then eroded alpha as `nc` and `ncm`, after them; `g` lines, the sums per
+//! candidate and class over the run (they carry no sequence: they sum
+//! steps); `h` lines, the holes inside the person ([`interior_of`]) per
+//! candidate and class; the midpoint check's lines. Numbers and fixed words
 //! only.
 
 use std::borrow::Cow;
@@ -59,12 +64,15 @@ const NAMED: [(u16, u16); 7] = [
     (40, 70),
     (50, 70),
 ];
-/// The pair of each step's last still, drawn on probabilities eroded by
-/// one matte texel ([`eroded_by_one`]) before the blur: for the pictures
-/// only, so no `n`, `nm` or `g` line has it.
+/// The pair read on probabilities eroded by one matte texel
+/// ([`eroded_by_one`]) before the blur, and on probabilities closed then
+/// eroded ([`closed_then_eroded_then_blurred`]): the grid's last two
+/// candidates (`g` blur 2 and 3), the `ne`/`nme` and `nc`/`ncm` lines, and
+/// each step's last two stills.
 const ERODED: (u16, u16) = (30, 55);
-/// The stills of one step: one per pair of [`NAMED`], then the eroded one.
-const STILLS_PER_STEP: usize = NAMED.len() + 1;
+/// The stills of one step: one per pair of [`NAMED`], then the eroded one,
+/// then the closed-then-eroded one.
+const STILLS_PER_STEP: usize = NAMED.len() + 2;
 /// The grid's candidates without the blur, in hundredths: a list of their
 /// own, so the `g` lines and the count of candidates do not follow `NAMED`.
 const UNBLURRED: [(u16, u16); 7] = [
@@ -84,12 +92,33 @@ const TODAY: (u16, u16) = (10, 50);
 const AT_MID: f32 = 1e-6;
 const CLASSES: [&str; 3] = ["all", "still", "moving"];
 
+/// The plane a candidate's smoothstep reads; its number is the `g` lines'
+/// `blur` column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Chain {
+    /// Cleaned p.
+    Unblurred = 0,
+    /// The product's blur of p.
+    Blurred = 1,
+    /// Cleaned p [`eroded_by_one`], then the product's blur.
+    Eroded = 2,
+    /// [`closed_then_eroded_then_blurred`].
+    ClosedEroded = 3,
+}
+
+/// The chains beyond the blur that get per-step lines of their own, with
+/// those lines' kinds, in the grid's order.
+const OTHER_LINES: [(Chain, (&str, &str)); 2] = [
+    (Chain::Eroded, ("ne", "nme")),
+    (Chain::ClosedEroded, ("nc", "ncm")),
+];
+
 /// One candidate: bounds in hundredths, so they are made from integers.
 #[derive(Clone, Copy, Debug)]
 struct Candidate {
     low: u16,
     high: u16,
-    blur: bool,
+    chain: Chain,
 }
 
 impl Candidate {
@@ -99,12 +128,13 @@ impl Candidate {
 
     /// On the 0.05 grid with the blur.
     fn on_grid(self) -> bool {
-        self.blur && self.low.is_multiple_of(5) && self.high.is_multiple_of(5)
+        self.chain == Chain::Blurred && self.low.is_multiple_of(5) && self.high.is_multiple_of(5)
     }
 }
 
-/// The 88 candidates: the grid with the blur, (0.28, 0.65) with it, then
-/// [`UNBLURRED`] without it.
+/// The 90 candidates: the grid with the blur, (0.28, 0.65) with it,
+/// [`UNBLURRED`] without it, then [`ERODED`] eroded and closed then
+/// eroded, last, so the others keep their places in the `g` lines.
 fn grid() -> Vec<Candidate> {
     let mut all = Vec::new();
     for low in (10..=50).step_by(5) {
@@ -113,7 +143,7 @@ fn grid() -> Vec<Candidate> {
                 all.push(Candidate {
                     low,
                     high,
-                    blur: true,
+                    chain: Chain::Blurred,
                 });
             }
         }
@@ -121,12 +151,17 @@ fn grid() -> Vec<Candidate> {
     all.push(Candidate {
         low: 28,
         high: 65,
-        blur: true,
+        chain: Chain::Blurred,
     });
     all.extend(UNBLURRED.iter().map(|&(low, high)| Candidate {
         low,
         high,
-        blur: false,
+        chain: Chain::Unblurred,
+    }));
+    all.extend(OTHER_LINES.iter().map(|&(chain, _)| Candidate {
+        low: ERODED.0,
+        high: ERODED.1,
+        chain,
     }));
     all
 }
@@ -149,6 +184,12 @@ struct Counts {
     kept: [[[u64; 4]; 3]; 3],
     gaps: [[u64; 3]; 2],
     at_mid: u64,
+    /// The `h` line's: [`interior_of`] texels, those drawn below 128 and
+    /// below 26, and the steps with any below 128.
+    interior: u64,
+    hole128: u64,
+    hole26: u64,
+    hole_steps: u64,
 }
 
 impl Counts {
@@ -179,6 +220,10 @@ impl Counts {
             *m += t;
         }
         self.at_mid += other.at_mid;
+        self.interior += other.interior;
+        self.hole128 += other.hole128;
+        self.hole26 += other.hole26;
+        self.hole_steps += other.hole_steps;
     }
 
     /// The counts at alpha >= 128, which depend on the midpoint alone up to
@@ -277,23 +322,93 @@ fn cleaned(p: &[f32]) -> Vec<f32> {
     p.iter().map(|&v| clamped(v)).collect()
 }
 
-/// Each texel of `p` the minimum of itself and its eight neighbours: a
-/// grey erosion by a 3x3 square. Beyond the plane nothing counts (the
-/// minimum of the texels that exist), so a border is not eaten by the
-/// outside; `p` is cleaned, so no NaN is met.
-fn eroded_by_one(p: &[f32], (w, h): (usize, usize)) -> Vec<f32> {
+/// Each texel of `p` the `pick` (min or max) of itself and its eight
+/// neighbours. Beyond the plane nothing counts (only the texels that
+/// exist), so a border is neither eaten nor grown by the outside; `p` is
+/// cleaned, so no NaN is met.
+fn by_one(p: &[f32], (w, h): (usize, usize), pick: fn(f32, f32) -> f32) -> Vec<f32> {
     (0..w * h)
         .map(|t| {
             let (x, y) = (t % w, t / w);
-            let mut least = p[t];
+            let mut kept = p[t];
             for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
                 for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
-                    least = least.min(p[ny * w + nx]);
+                    kept = pick(kept, p[ny * w + nx]);
                 }
             }
-            least
+            kept
         })
         .collect()
+}
+
+/// A grey erosion by a 3x3 square ([`by_one`] with the minimum).
+fn eroded_by_one(p: &[f32], size: (usize, usize)) -> Vec<f32> {
+    by_one(p, size, f32::min)
+}
+
+/// A grey dilation by a 3x3 square ([`by_one`] with the maximum).
+fn dilated_by_one(p: &[f32], size: (usize, usize)) -> Vec<f32> {
+    by_one(p, size, f32::max)
+}
+
+/// The eroded chain's plane: cleaned p [`eroded_by_one`], then the
+/// product's blur; what [`ERODED`]'s candidate, its `ne` lines and its
+/// still read.
+fn eroded_then_blurred(clean: &[f32], size: (usize, usize)) -> Vec<f32> {
+    let mut eroded = eroded_by_one(clean, size);
+    blur_for_measure(&mut eroded, size.0, size.1);
+    eroded
+}
+
+/// The closed-then-eroded chain's plane: cleaned p closed (a 3x3 maximum,
+/// then a 3x3 minimum: gaps and dips up to two texels wide are filled, the
+/// outline stays where it was), then [`eroded_by_one`], then the product's
+/// blur.
+fn closed_then_eroded_then_blurred(clean: &[f32], size: (usize, usize)) -> Vec<f32> {
+    let closed = eroded_by_one(&dilated_by_one(clean, size), size);
+    let mut eroded = eroded_by_one(&closed, size);
+    blur_for_measure(&mut eroded, size.0, size.1);
+    eroded
+}
+
+/// The texels firmly inside the model's own mask, where a candidate that
+/// draws below 128 opens a hole: in the texel's 5x5 window (the texels
+/// that exist) at most 4 have cleaned p < 0.5 (the texel itself may be one)
+/// and every other one has p > 0.90. Four, so that a dip of 1x1, 1x2 or
+/// 2x2 inside counts; a texel two in from a straight outline has 5 low
+/// texels in its window and does not, nor does a soft area.
+fn interior_of(clean: &[f32], (w, h): (usize, usize)) -> Vec<bool> {
+    (0..w * h)
+        .map(|t| {
+            let (x, y) = (t % w, t / w);
+            let (mut low, mut firm) = (0u32, true);
+            for ny in y.saturating_sub(2)..=(y + 2).min(h - 1) {
+                for nx in x.saturating_sub(2)..=(x + 2).min(w - 1) {
+                    let v = clean[ny * w + nx];
+                    if v < 0.5 {
+                        low += 1;
+                    } else {
+                        firm &= v > 0.90;
+                    }
+                }
+            }
+            low <= 4 && firm
+        })
+        .collect()
+}
+
+/// A candidate's holes on one step into `c`: the interior texels, those its
+/// `alpha` draws below 128 and below 26, and 1 step with a hole when it
+/// has any below 128.
+fn add_holes(c: &mut Counts, interior: &[bool], alpha: &[u8]) {
+    for (&inside, &a) in interior.iter().zip(alpha) {
+        if inside {
+            c.interior += 1;
+            c.hole128 += u64::from(a < 128);
+            c.hole26 += u64::from(a < 26);
+        }
+    }
+    c.hole_steps = u64::from(c.hole128 > 0);
 }
 
 /// The three references of a step, which no candidate changes: (b) what
@@ -390,7 +505,20 @@ pub(crate) fn bounds_lines(
     let cands = grid();
     let named: Vec<usize> = NAMED
         .iter()
-        .filter_map(|&pair| cands.iter().position(|c| c.blur && (c.low, c.high) == pair))
+        .filter_map(|&pair| {
+            cands
+                .iter()
+                .position(|c| c.chain == Chain::Blurred && (c.low, c.high) == pair)
+        })
+        .collect();
+    // The candidates with per-step lines, with their kinds: the named pairs
+    // with the blur, then [`OTHER_LINES`]; `alphas` follows this order.
+    let lined: Vec<(usize, (&str, &str))> = named
+        .iter()
+        .map(|&ci| (ci, ("n", "nm")))
+        .chain(OTHER_LINES.iter().filter_map(|&(chain, kinds)| {
+            Some((cands.iter().position(|c| c.chain == chain)?, kinds))
+        }))
         .collect();
     let mut text = header(&cands);
     let mut today = Vec::with_capacity(kept.len());
@@ -415,11 +543,22 @@ pub(crate) fn bounds_lines(
         let mut blurred = p.to_vec();
         blur_for_measure(&mut blurred, size.0, size.1);
         let narrows = references(&clean, &blurred, size);
-        // The named pairs' alphas with the blur, in `NAMED`'s order.
-        let mut alphas = vec![Vec::new(); named.len()];
+        // Once per step, for the two chains' candidates and their lines.
+        let eroded = eroded_then_blurred(&clean, size);
+        let closed_eroded = closed_then_eroded_then_blurred(&clean, size);
+        // Once per step: it does not depend on the candidate.
+        let interior = interior_of(&clean, size);
+        let mut alphas = vec![Vec::new(); lined.len()];
         for (ci, cand) in cands.iter().enumerate() {
-            let read = if cand.blur { &blurred } else { &clean };
-            let counts = candidate_counts(&clean, read, cand.bounds(), size, &narrows, &mut alpha);
+            let read = match cand.chain {
+                Chain::Unblurred => &clean,
+                Chain::Blurred => &blurred,
+                Chain::Eroded => &eroded,
+                Chain::ClosedEroded => &closed_eroded,
+            };
+            let mut counts =
+                candidate_counts(&clean, read, cand.bounds(), size, &narrows, &mut alpha);
+            add_holes(&mut counts, &interior, &alpha);
             // `all`, and the step's class unless it is the first (`-`).
             let slots = [Some(0), CLASSES.iter().position(|&c| c == class)];
             for slot in slots.into_iter().flatten() {
@@ -427,11 +566,14 @@ pub(crate) fn bounds_lines(
                 total.steps += 1;
                 total.counts.add(&counts);
             }
-            if let Some(k) = named.iter().position(|&x| x == ci) {
+            if let Some(k) = lined.iter().position(|&(x, _)| x == ci) {
                 alphas[k].clone_from(&alpha);
             }
         }
-        for (k, (&ci, matte)) in named.iter().zip(&alphas).enumerate() {
+        // `n` and `nm` per named pair, then `ne`/`nme` and `nc`/`ncm`: the
+        // same columns from the same functions, each against its own alpha
+        // at the step before.
+        for (k, (matte, &(ci, kinds))) in alphas.iter().zip(&lined).enumerate() {
             let cand = cands[ci];
             let plane = edge::scaled(matte, size).unwrap_or_else(|| vec![0; FRAME_LEN]);
             let before = previous
@@ -443,10 +585,10 @@ pub(crate) fn bounds_lines(
             });
             let (low, high) = cand.bounds();
             text.push_str(&format!(
-                "n\t{}\t{index}\t{low:.2}\t{high:.2}{group}\nnm\t{}\t{index}\t{low:.2}\t{high:.2}\t{moving}\n",
-                step.sequence, step.sequence
+                "{}\t{}\t{index}\t{low:.2}\t{high:.2}{group}\n{}\t{}\t{index}\t{low:.2}\t{high:.2}\t{moving}\n",
+                kinds.0, step.sequence, kinds.1, step.sequence
             ));
-            if (cand.low, cand.high) == TODAY {
+            if cand.chain == Chain::Blurred && (cand.low, cand.high) == TODAY {
                 today.push((step.sequence, group));
             }
         }
@@ -460,19 +602,25 @@ pub(crate) fn bounds_lines(
             text.push_str(&g_line(*cand, class, total));
         }
     }
+    for (cand, per_class) in cands.iter().zip(&totals) {
+        for (class, total) in CLASSES.iter().zip(per_class) {
+            text.push_str(&h_line(*cand, class, total));
+        }
+    }
     text.push_str(&midpoint_lines(&cands, &totals));
     Bounds { text, today }
 }
 
 fn header(cands: &[Candidate]) -> String {
     let on_grid = cands.iter().filter(|c| c.on_grid()).count();
-    let with_blur = cands.iter().filter(|c| c.blur).count();
+    let of = |chain| cands.iter().filter(|c| c.chain == chain).count();
     format!(
         "# step1 bounds: matte texels, p cleaned as the product cleans it (NaN 0, clamped to \
          [0, 1]); the s lines count frame pixels against uncleaned p (a NaN in no class): \
          their halo, ring, cut and band are not comparable in size with these\n\
-         # step1 grid: pairs on the grid with the blur {on_grid}, with the blur in all \
-         {with_blur}, named without the blur {}, candidates {}\n\
+         # step1 grid: pairs on the grid with the blur {on_grid}, with the blur in all {}, \
+         named without the blur {}, eroded then blurred {}, closed then eroded then blurred {}, \
+         candidates {}\n\
          # step1 references: b = main's chain today (the product's blur, then smoothstep \
          (0.10, 0.50)), alpha >= 128; c = cleaned p >= 0.5; bp = cleaned p >= 0.10\n\
          # step1 gap columns: the g lines' are of cleaned p, the s and n lines' of raw p: \
@@ -485,12 +633,42 @@ fn header(cands: &[Candidate]) -> String {
          # step1 nm: the texels whose alpha crossed 128 since the step before and whose raw p \
          moved by 0.05 or more there (or is NaN): with the n line's crossings_at_rest, every \
          crossed texel once; - for the first step\n\
-         # step1 g columns: low high blur class(all|still|moving) steps halo128 ring26 cut128 \
-         band_sum band_n drawn model_half, then for references b c bp and k 3 5 7 each: att det \
-         att_kept det_kept, then gap1_closed gap1_tinted gap1_all gap2_closed gap2_tinted \
-         gap2_all at_mid\n",
-        cands.len() - with_blur,
+         # step1 ne columns: seq index low high, then the n lines' 17, for the pair read on \
+         cleaned p eroded by a 3x3 minimum before the blur (the g lines' blur 2)\n\
+         # step1 nme columns: seq index low high crossings_moving (the nm column, for the ne \
+         line's alpha)\n\
+         # step1 nc columns: seq index low high, then the n lines' 17, for the pair read on \
+         cleaned p closed (a 3x3 maximum, then a 3x3 minimum), then eroded by a 3x3 minimum, \
+         before the blur (the g lines' blur 3)\n\
+         # step1 ncm columns: seq index low high crossings_moving (the nm column, for the nc \
+         line's alpha)\n\
+         # step1 g columns: low high blur(0 none, 1 the product's blur, 2 cleaned p eroded by \
+         a 3x3 minimum, then the blur, 3 cleaned p closed by a 3x3 maximum then minimum, then \
+         eroded by a 3x3 minimum, then the blur) class(all|still|moving) steps halo128 ring26 \
+         cut128 band_sum band_n drawn model_half, then for references b c bp and k 3 5 7 each: \
+         att det att_kept det_kept, then gap1_closed gap1_tinted gap1_all gap2_closed \
+         gap2_tinted gap2_all at_mid; with blur 2 and 3 the classes and references are still \
+         those of the uneroded p and today's chain\n\
+         # step1 h columns: low high blur class steps interior hole128 hole26 hole_steps \
+         (interior: a texel whose 5x5 window, of the texels that exist, has at most 4 texels of \
+         cleaned p < 0.5, the texel itself among them or not, and every other texel of cleaned \
+         p > 0.90; hole128 / hole26: such a texel the candidate draws below alpha 128 / 26; \
+         hole_steps: the steps with at least one hole128 texel)\n",
+        of(Chain::Blurred),
+        of(Chain::Unblurred),
+        of(Chain::Eroded),
+        of(Chain::ClosedEroded),
         cands.len()
+    )
+}
+
+/// `h low high blur class steps interior hole128 hole26 hole_steps`.
+fn h_line(cand: Candidate, class: &str, total: &Total) -> String {
+    let (low, high) = cand.bounds();
+    let c = &total.counts;
+    format!(
+        "h\t{low:.2}\t{high:.2}\t{}\t{class}\t{}\t{}\t{}\t{}\t{}\n",
+        cand.chain as u8, total.steps, c.interior, c.hole128, c.hole26, c.hole_steps
     )
 }
 
@@ -499,7 +677,7 @@ fn g_line(cand: Candidate, class: &str, total: &Total) -> String {
     let c = &total.counts;
     let mut line = format!(
         "g\t{low:.2}\t{high:.2}\t{}\t{class}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{}\t{}",
-        u8::from(cand.blur),
+        cand.chain as u8,
         total.steps,
         c.halo128,
         c.ring26,
@@ -530,7 +708,11 @@ fn midpoint_lines(cands: &[Candidate], totals: &[[Total; 3]]) -> String {
     let (mut compared, mut beyond) = (0u64, String::new());
     for (i, a) in cands.iter().enumerate() {
         for (j, b) in cands.iter().enumerate().skip(i + 1) {
-            if !(a.blur && b.blur) || a.low + a.high != b.low + b.high {
+            // The eroded candidate reads another plane than the blurred
+            // pairs, so one midpoint does not make it draw what they draw:
+            // it is no pair of the same chain and is left out.
+            let both_blurred = a.chain == Chain::Blurred && b.chain == Chain::Blurred;
+            if !both_blurred || a.low + a.high != b.low + b.high {
                 continue;
             }
             for (class, (ta, tb)) in CLASSES.iter().zip(totals[i].iter().zip(&totals[j])) {
@@ -564,8 +746,9 @@ const MOST_STILLS_STEPS: usize = 60;
 const STILLS_NOTE: &str = "# note: the stills compose over the clip's own frame, where the \
     product composes over the frame it has drawn (the face covered): colours under the ramp \
     at a face can differ slightly from the product's\n\
-    # step1 stills: the last still of each step is (0.30, 0.55) on probabilities eroded by a \
-    3x3 minimum before the blur\n";
+    # step1 stills: the last two stills of each step are (0.30, 0.55) on probabilities eroded \
+    by a 3x3 minimum before the blur, and (0.30, 0.55) on probabilities closed (a 3x3 maximum, \
+    then a 3x3 minimum) then eroded by a 3x3 minimum before the blur\n";
 
 /// Which clip frames the stills take.
 #[derive(Debug, PartialEq)]
@@ -638,16 +821,20 @@ fn strong_blurred(frame: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The pair of a step's still `k` and whether it reads the eroded
-/// probabilities: [`NAMED`] in its order, then [`ERODED`].
-fn still_pair(k: usize) -> ((u16, u16), bool) {
-    NAMED.get(k).map_or((ERODED, true), |&pair| (pair, false))
+/// The pair of a step's still `k` and the chain it reads: [`NAMED`] in its
+/// order with the blur, then [`ERODED`] eroded, then closed then eroded.
+fn still_pair(k: usize) -> ((u16, u16), Chain) {
+    match NAMED.get(k) {
+        Some(&pair) => (pair, Chain::Blurred),
+        None if k == NAMED.len() => (ERODED, Chain::Eroded),
+        None => (ERODED, Chain::ClosedEroded),
+    }
 }
 
 /// One step's [`STILLS_PER_STEP`] composites in [`still_pair`]'s order,
 /// each made only when it is taken: main's chain for the pair (the
-/// product's blur of raw `p`, or of `p` cleaned and [`eroded_by_one`] for
-/// the last, each once for the step; the pair's smoothstep; the product's
+/// product's blur of raw `p`, or of `p` cleaned and eroded, or closed then
+/// eroded, for the last two, each once for the step; the pair's smoothstep; the product's
 /// scale to 1280x720) and the product's blend of `frame` over the backdrop,
 /// which with `blur` is made once for the step. `None` when `p` is short or
 /// the blur fails; an item is `None` when its scale or blend fails.
@@ -661,21 +848,25 @@ fn composites<'a>(
     let p = p.get(..size.0 * size.1)?;
     let mut blurred = p.to_vec();
     blur_for_measure(&mut blurred, size.0, size.1);
-    let mut eroded = eroded_by_one(&cleaned(p), size);
-    blur_for_measure(&mut eroded, size.0, size.1);
+    let clean = cleaned(p);
+    let eroded = eroded_then_blurred(&clean, size);
+    let closed_eroded = closed_then_eroded_then_blurred(&clean, size);
     let back: Cow<'a, [u8]> = match backdrop {
         Backdrop::Picture(picture) => Cow::Borrowed(picture),
         Backdrop::Blur => Cow::Owned(strong_blurred(&frame)?),
     };
-    let reads = [blurred, eroded];
     Some((0..STILLS_PER_STEP).map(move |k| {
-        let ((low, high), on_eroded) = still_pair(k);
-        let read = &reads[usize::from(on_eroded)];
+        let ((low, high), chain) = still_pair(k);
+        let read = match chain {
+            Chain::Eroded => &eroded,
+            Chain::ClosedEroded => &closed_eroded,
+            Chain::Blurred | Chain::Unblurred => &blurred,
+        };
         let mut alpha = vec![0; read.len()];
         let bounds = Candidate {
             low,
             high,
-            blur: true,
+            chain: Chain::Blurred,
         }
         .bounds();
         alpha_for_measure(read, &mut alpha, bounds);
@@ -788,12 +979,17 @@ fn after_write(result: Result<u64, String>, offered: &[(u32, usize, u64)], max: 
     }
 }
 
-/// `# step1 still: clip frame <index> pair <low> <high>[ eroded] file <name>`.
+/// `# step1 still: clip frame <index> pair <low> <high>[ eroded| closed-eroded]
+/// file <name>`.
 fn still_line(index: u32, k: usize, n: u64) -> String {
-    let ((low, high), on_eroded) = still_pair(k);
+    let ((low, high), chain) = still_pair(k);
     let (low, high) = (f32::from(low) / 100.0, f32::from(high) / 100.0);
-    let eroded = if on_eroded { " eroded" } else { "" };
-    format!("# step1 still: clip frame {index} pair {low:.2} {high:.2}{eroded} file {n:06}.bgra\n")
+    let word = match chain {
+        Chain::Eroded => " eroded",
+        Chain::ClosedEroded => " closed-eroded",
+        Chain::Blurred | Chain::Unblurred => "",
+    };
+    format!("# step1 still: clip frame {index} pair {low:.2} {high:.2}{word} file {n:06}.bgra\n")
 }
 
 #[cfg(test)]
@@ -1119,8 +1315,7 @@ mod tests {
             g("moving")[5..13],
             ["0", "0", "0", "0", "0.000", "0", "0", "0"]
         );
-        assert!(text.contains("# step1 grid: pairs on the grid with the blur 80,"));
-        assert!(text.contains("candidates 88\n"));
+        assert!(text.contains(GRID_LINE));
         assert!(text.contains("# step1 references: b = "));
         assert!(text.contains("# step1 gap columns: "));
     }
@@ -1152,11 +1347,6 @@ mod tests {
     /// read the step before); a changed group is found by its sequence.
     #[test]
     fn the_named_ten_fifty_pair_is_c() {
-        let edge_at = |c: usize| -> Vec<f32> {
-            (0..LW * LH)
-                .map(|i| f32::from(u8::from(i % LW >= c)))
-                .collect()
-        };
         let kept = [step(1, edge_at(128)), step(2, edge_at(130))];
         let kind = SegmenterKind::Landscape;
         let (s_text, c_groups) = step1::s_lines(&kept, kind);
@@ -1416,11 +1606,14 @@ mod tests {
     /// (0.30, 0.55): the 3x3 minimum moves the step one texel right (column
     /// 128 sees column 127's 0), so its blurred p is 0 at 127, 0.15 at 128
     /// (alpha 0 at both) and 0.45 at 129 (alpha 165, as the uneroded at
-    /// 128). The pixel read is (5 mx, 5 my): the scale reads frame
+    /// 128). The closed-then-eroded still: the 3x3 maximum moves the step
+    /// one texel left (column 127 sees 128's 0.6), the 3x3 minimum moves it
+    /// back (127 sees 126's 0), so it is the eroded still's plane and
+    /// values. The pixel read is (5 mx, 5 my): the scale reads frame
     /// position x at matte position x 256 / 1280 = x / 5, so 5 mx takes the
     /// texel's value with no share of its neighbour (the texel's centre,
-    /// 5 mx + 2, takes 102/256 of the next column). Files 8 j + k: j = 0 is
-    /// clip frame 10, so `000008.bgra` is frame 20's first pair.
+    /// 5 mx + 2, takes 102/256 of the next column). Files 9 j + k: j = 0 is
+    /// clip frame 10, so `000009.bgra` is frame 20's first pair.
     #[test]
     fn each_stills_file_holds_its_own_pairs_composite() {
         let scratch = Scratch::new();
@@ -1452,11 +1645,15 @@ mod tests {
             "# step1 still: clip frame 10 pair 0.30 0.55 file 000001.bgra\n",
             "# step1 still: clip frame 10 pair 0.50 0.70 file 000006.bgra\n",
             "# step1 still: clip frame 10 pair 0.30 0.55 eroded file 000007.bgra\n",
-            "# step1 still: clip frame 20 pair 0.10 0.50 file 000008.bgra\n",
-            "# step1 still: clip frame 20 pair 0.30 0.55 eroded file 000015.bgra\n",
-            "# step1 stills: written 16 of 16\n",
-            "# step1 stills: the last still of each step is (0.30, 0.55) on probabilities \
-             eroded by a 3x3 minimum before the blur\n",
+            "# step1 still: clip frame 10 pair 0.30 0.55 closed-eroded file 000008.bgra\n",
+            "# step1 still: clip frame 20 pair 0.10 0.50 file 000009.bgra\n",
+            "# step1 still: clip frame 20 pair 0.30 0.55 eroded file 000016.bgra\n",
+            "# step1 still: clip frame 20 pair 0.30 0.55 closed-eroded file 000017.bgra\n",
+            "# step1 stills: written 18 of 18\n",
+            "# step1 stills: the last two stills of each step are (0.30, 0.55) on \
+             probabilities eroded by a 3x3 minimum before the blur, and (0.30, 0.55) on \
+             probabilities closed (a 3x3 maximum, then a 3x3 minimum) then eroded by a 3x3 \
+             minimum before the blur\n",
         ] {
             assert!(text.contains(line), "{line:?} in\n{text}");
         }
@@ -1470,10 +1667,10 @@ mod tests {
             let at = (360 * 1280 + x) * 4;
             bytes[at..at + 4].try_into().unwrap()
         };
-        // Columns 128 and 127 (frame x 640 and 635); the last entry is the
-        // eroded still's.
-        let at_045 = [244, 165, 112, 90, 40, 19, 0, 0];
-        let at_015 = [11, 0, 0, 0, 0, 0, 0, 0];
+        // Columns 128 and 127 (frame x 640 and 635); the last two entries
+        // are the eroded and the closed-then-eroded stills'.
+        let at_045 = [244, 165, 112, 90, 40, 19, 0, 0, 0];
+        let at_015 = [11, 0, 0, 0, 0, 0, 0, 0, 0];
         for (j, index) in [10u32, 20].into_iter().enumerate() {
             for k in 0..STILLS_PER_STEP {
                 let name = format!("{:06}.bgra", STILLS_PER_STEP * j + k);
@@ -1483,20 +1680,22 @@ mod tests {
                 assert_eq!(pixel(&bytes, 640), blended(f, at_045[k]), "{name} at 128");
                 assert_eq!(pixel(&bytes, 635), blended(f, at_015[k]), "{name} at 127");
             }
-            let eroded = format!("{:06}.bgra", STILLS_PER_STEP * j + STILLS_PER_STEP - 1);
-            let bytes = std::fs::read(scratch.path().join(&eroded)).unwrap();
-            assert_eq!(
-                pixel(&bytes, 645),
-                blended(colour(index), 165),
-                "{eroded} at 129"
-            );
+            for last in [2, 1] {
+                let name = format!("{:06}.bgra", STILLS_PER_STEP * (j + 1) - last);
+                let bytes = std::fs::read(scratch.path().join(&name)).unwrap();
+                assert_eq!(
+                    pixel(&bytes, 645),
+                    blended(colour(index), 165),
+                    "{name} at 129"
+                );
+            }
         }
         assert_eq!(entries(scratch.path()), 2 * STILLS_PER_STEP);
     }
 
     /// A frame of the wrong length: each of its step's stills fails its
     /// blend (the backdrop is 1280x720), and the frame is named once, not
-    /// once per still; nothing is offered, so 0 of 8 are written.
+    /// once per still; nothing is offered, so 0 of 9 are written.
     #[test]
     fn a_frame_whose_stills_all_fail_is_named_once() {
         let scratch = Scratch::new();
@@ -1513,7 +1712,7 @@ mod tests {
         let named = "# step1 stills: no frame or no still for clip frame 7\n";
         assert_eq!(text.matches(named).count(), 1, "{text}");
         assert!(!text.contains("# step1 still: "), "{text}");
-        assert!(text.contains("# step1 stills: written 0 of 8\n"), "{text}");
+        assert!(text.contains("# step1 stills: written 0 of 9\n"), "{text}");
     }
 
     /// Every offered still written: its line, then the count of `max`. Fewer
@@ -1522,24 +1721,25 @@ mod tests {
     /// the warning.
     #[test]
     fn the_lines_after_the_write_name_stills_only_when_all_were_written() {
-        let offered: Vec<(u32, usize, u64)> = (0..5).map(|k| (10, k + 3, k as u64 + 3)).collect();
+        let offered: Vec<(u32, usize, u64)> = (0..6).map(|k| (10, k + 3, k as u64 + 3)).collect();
         let failed = "# step1 stills: the write failed; the files are not to be used\n";
         assert_eq!(
-            after_write(Ok(4), &offered, 16),
-            format!("# step1 stills: written 4 of 5\n{failed}")
+            after_write(Ok(5), &offered, 18),
+            format!("# step1 stills: written 5 of 6\n{failed}")
         );
         assert_eq!(
-            after_write(Err("writer: full".to_owned()), &offered, 16),
+            after_write(Err("writer: full".to_owned()), &offered, 18),
             format!("# step1 stills: writer: full\n{failed}")
         );
         assert_eq!(
-            after_write(Ok(5), &offered, 16),
+            after_write(Ok(6), &offered, 18),
             "# step1 still: clip frame 10 pair 0.35 0.60 file 000003.bgra\n\
              # step1 still: clip frame 10 pair 0.40 0.60 file 000004.bgra\n\
              # step1 still: clip frame 10 pair 0.40 0.70 file 000005.bgra\n\
              # step1 still: clip frame 10 pair 0.50 0.70 file 000006.bgra\n\
              # step1 still: clip frame 10 pair 0.30 0.55 eroded file 000007.bgra\n\
-             # step1 stills: written 5 of 16\n"
+             # step1 still: clip frame 10 pair 0.30 0.55 closed-eroded file 000008.bgra\n\
+             # step1 stills: written 6 of 18\n"
         );
     }
 
@@ -1583,24 +1783,565 @@ mod tests {
         assert_eq!(eroded_by_one(&corner, (4, 3)), want);
     }
 
+    /// The grid's count line, as the header prints it.
+    const GRID_LINE: &str = "# step1 grid: pairs on the grid with the blur 80, with the blur in \
+        all 81, named without the blur 7, eroded then blurred 1, closed then eroded then blurred \
+        1, candidates 90\n";
+
     /// 9 lows by 9 highs less the one equal pair, the extra (0.28, 0.65),
-    /// and the seven pairs without the blur; bounds from integers.
+    /// the seven pairs without the blur, then (0.30, 0.55) eroded (89th,
+    /// place 88) and closed then eroded (90th, place 89); bounds from
+    /// integers. Low 10 takes places 0..=8 (highs 50 to 90), each low after
+    /// it nine more, low 50 the eight 72..=79 (highs 55 to 90): the two
+    /// chains last, so the first 88 keep their places.
     #[test]
-    fn the_grid_has_eighty_pairs_and_eighty_eight_candidates() {
+    fn the_grid_has_eighty_pairs_and_ninety_candidates() {
         let all = grid();
         assert_eq!(all.iter().filter(|c| c.on_grid()).count(), 80);
-        assert_eq!(all.len(), 88);
-        assert_eq!(all.iter().filter(|c| !c.blur).count(), 7);
+        assert_eq!(all.len(), 90);
+        let at = |i: usize| (all[i].low, all[i].high, all[i].chain);
+        assert_eq!(at(0), (10, 50, Chain::Blurred));
+        assert_eq!(at(8), (10, 90, Chain::Blurred));
+        assert_eq!(at(9), (15, 50, Chain::Blurred));
+        assert_eq!(at(72), (50, 55, Chain::Blurred));
+        assert_eq!(at(79), (50, 90, Chain::Blurred));
+        assert_eq!(at(80), (28, 65, Chain::Blurred));
+        for (i, &(low, high)) in UNBLURRED.iter().enumerate() {
+            assert_eq!(at(81 + i), (low, high, Chain::Unblurred));
+        }
+        assert_eq!(at(88), (30, 55, Chain::Eroded));
+        assert_eq!(at(89), (30, 55, Chain::ClosedEroded));
+        assert!(
+            all[..88]
+                .iter()
+                .all(|c| matches!(c.chain, Chain::Blurred | Chain::Unblurred))
+        );
+        assert!(!all[88].on_grid() && !all[89].on_grid());
         let extra = all.iter().find(|c| (c.low, c.high) == (28, 65)).unwrap();
-        assert!(extra.blur && !extra.on_grid());
+        assert!(extra.chain == Chain::Blurred && !extra.on_grid());
         assert_eq!(extra.bounds(), (0.28, 0.65));
         assert_eq!(all[0].bounds(), (0.10, 0.50));
+        assert!(header(&all).contains(GRID_LINE));
+    }
+
+    /// The eroded and the closed-then-eroded (0.30, 0.55) share their
+    /// midpoint with the blurred (0.10, 0.75) to (0.35, 0.50) but read other
+    /// planes: the check leaves them out, so a count of them far from
+    /// theirs changes nothing and the check reads as it does over the
+    /// first 88.
+    #[test]
+    fn the_midpoint_check_leaves_the_eroded_candidates_out() {
+        let cands = grid();
+        let mut totals = vec![<[Total; 3]>::default(); cands.len()];
+        totals[88][0].counts.drawn = 1000;
+        totals[89][0].counts.drawn = 2000;
+        let text = midpoint_lines(&cands, &totals);
+        assert_eq!(text, midpoint_lines(&cands[..88], &totals[..88]));
+        assert!(text.contains("counts beyond at_mid 0\n"), "{text}");
+    }
+
+    /// The landscape plane with p = 1 at columns `c` and on, else 0.
+    fn edge_at(c: usize) -> Vec<f32> {
+        (0..LW * LH)
+            .map(|i| f32::from(u8::from(i % LW >= c)))
+            .collect()
+    }
+
+    /// The step edge at column 128, eroded: column 128 sees column 127's 0,
+    /// so p is 1 from 129 on. Blurred across: 0 at 127, (0 + 0 + 1) / 4 =
+    /// 0.25 at 128, (0 + 2 + 1) / 4 = 0.75 at 129, 1 from 130 (the rows are
+    /// equal, so the pass down keeps them). At (0.30, 0.55): 0.25 is below
+    /// low (alpha 0), 0.75 and 1 above high (255): the bytes across 127 to
+    /// 130 are 0, 0, 255, 255. Drawn: columns 129..=255, 127 x 144 = 18288
+    /// a step; cut128 (uneroded p 1, alpha < 128): column 128, the column
+    /// the erosion took, 144; halo128 and ring26 0 (columns 127 and less
+    /// have alpha 0); model_half the uneroded 128 x 144 = 18432; no band,
+    /// no narrow texel (every reference is the half plane, which opens back
+    /// whole), no gap, no texel at m = 0.425. Two equal steps: `all` sums
+    /// two, `still` one. The uneroded (0.30, 0.55) draws 128 columns, no cut.
+    #[test]
+    fn the_eroded_candidate_on_a_step_edge_loses_the_column_the_erosion_took() {
+        let kept = [step(1, edge_at(128)), step(2, edge_at(128))];
+        let text = bounds_lines(&kept, SegmenterKind::Landscape, |_| None).text;
+        let g = |blur: &str, class: &str| {
+            line_starting(&text, &format!("g\t0.30\t0.55\t{blur}\t{class}\t"))
+        };
+        let all = g("2", "all");
+        assert_eq!(all.len(), 56);
+        assert_eq!(
+            all[5..13],
+            ["2", "0", "0", "288", "0.000", "0", "36576", "36864"]
+        );
+        assert!(all[13..].iter().all(|v| *v == "0"), "{all:?}");
+        assert_eq!(
+            g("2", "still")[5..13],
+            ["1", "0", "0", "144", "0.000", "0", "18288", "18432"]
+        );
+        let uneroded = g("1", "all");
+        assert_eq!((uneroded[8], uneroded[11]), ("0", "36864"));
+        let mut alpha = vec![0; LW * LH];
+        let clean = cleaned(&edge_at(128));
+        alpha_for_measure(
+            &eroded_then_blurred(&clean, (LW, LH)),
+            &mut alpha,
+            (0.30, 0.55),
+        );
+        assert_eq!(alpha[72 * LW + 127..72 * LW + 131], [0, 0, 255, 255]);
+    }
+
+    /// Bars of p = 1 on zeros, columns 40..60: a line on row 20 (20
+    /// texels), a bar on rows 50 and 51 (40), a bar on rows 90..=92 (60).
+    /// The erosion empties the line and the two-row bar and leaves row 91,
+    /// columns 41..=58 (columns 40 and 59 see 0 beside them). Blurred
+    /// across: 1 at 42..=57, 0.75 at 41 and 58, 0.25 at 40 and 59; down,
+    /// row 91 takes half of that: 0.5, 0.375, 0.125; rows 90 and 92 a
+    /// quarter: 0.25, 0.1875, 0.0625. At (0.30, 0.55): 0.5 gives t = 0.8,
+    /// 255 x 0.64 x 1.4 = 228.48, 228; 0.375 gives t = 0.3, 255 x 0.09 x
+    /// 2.4 = 55.08, 55; the rest is below low, 0. Drawn: row 91, columns
+    /// 42..=57: 16, all in the three-row bar. Ring26 and halo128 0 (alpha
+    /// 26 or more only on row 91, where p is 1); cut128 120 - 16 = 104;
+    /// model_half 120. Reference c (p >= 0.5) is the three figures; the
+    /// three-row bar is its largest component (attached), the others
+    /// detached. At k = 3 the bar holds a 3x3 and opens back whole: narrow
+    /// are the line and the two-row bar, 60 detached, none drawn. At 5 and
+    /// 7 nothing holds the element: 60 attached (16 drawn), 60 detached
+    /// (none drawn).
+    #[test]
+    fn the_eroded_candidate_draws_only_the_middle_of_a_three_texel_bar() {
+        let mut p = vec![0.0f32; LW * LH];
+        fill(&mut p, 40..60, 20..21, 1.0);
+        fill(&mut p, 40..60, 50..52, 1.0);
+        fill(&mut p, 40..60, 90..93, 1.0);
+        let clean = cleaned(&p);
+        let narrows = references(&clean, &blurred(&p), (LW, LH));
+        let read = eroded_then_blurred(&clean, (LW, LH));
+        let c = counts_at(&clean, &read, (0.30, 0.55), &narrows);
+        assert_eq!(
+            (c.drawn, c.halo128, c.ring26, c.cut128, c.model_half),
+            (16, 0, 0, 104, 120)
+        );
+        assert_eq!(c.kept[1], [[0, 60, 0, 0], [60, 60, 16, 0], [60, 60, 16, 0]]);
+    }
+
+    /// All zero: the erosion and the blur keep 0, alpha 0, nothing drawn.
+    /// All one: the erosion keeps the border (nothing beyond the plane
+    /// counts) and the blur repeats the edge: 1 everywhere, alpha 255, all
+    /// 36864 drawn, no cut.
+    #[test]
+    fn the_eroded_candidate_draws_nothing_of_zeros_and_all_of_ones() {
+        for (v, drawn) in [(0.0, 0), (1.0, 36_864)] {
+            let p = vec![v; LW * LH];
+            let c = counts_at(
+                &p,
+                &eroded_then_blurred(&p, (LW, LH)),
+                (0.30, 0.55),
+                &Narrows::default(),
+            );
+            assert_eq!((c.drawn, c.halo128, c.cut128), (drawn, 0, 0), "{v}");
+        }
+    }
+
+    /// A constant plane is one neither the erosion nor the closing changes,
+    /// so the `ne`/`nme` and `nc`/`ncm` lines are the `n` and `nm` lines of
+    /// (0.30, 0.55) under other kinds. p 0.5 then 0.2: alpha 228 (t = 0.8)
+    /// then 0 (below low) at every texel, and raw p moved 0.3: all 256 x
+    /// 144 = 36864 texels crossed and moving, none at rest.
+    #[test]
+    fn the_eroded_lines_are_the_named_lines_where_the_erosion_changes_nothing() {
+        let kept = [step(1, vec![0.5; LW * LH]), step(2, vec![0.2; LW * LH])];
+        let text = bounds_lines(&kept, SegmenterKind::Landscape, |_| None).text;
+        assert!(text.contains("# step1 ne columns: seq index low high, then the n lines' 17"));
+        assert!(text.contains("# step1 nme columns: seq index low high crossings_moving"));
+        assert!(text.contains("# step1 nc columns: seq index low high, then the n lines' 17"));
+        assert!(text.contains("# step1 ncm columns: seq index low high crossings_moving"));
+        for seq in ["1", "2"] {
+            let n = line_starting(&text, &format!("n\t{seq}\t-\t0.30\t0.55\t"));
+            let nm = line_starting(&text, &format!("nm\t{seq}\t-\t0.30\t0.55\t"));
+            for (group, moving) in [("ne", "nme"), ("nc", "ncm")] {
+                let lines = line_starting(&text, &format!("{group}\t{seq}\t"));
+                assert_eq!(lines[..5], [group, seq, "-", "0.30", "0.55"]);
+                assert_eq!(lines.len(), 22);
+                assert_eq!(lines[1..], n[1..], "{group} {seq}");
+                let other = line_starting(&text, &format!("{moving}\t{seq}\t"));
+                assert_eq!(other[1..], nm[1..], "{moving} {seq}");
+            }
+        }
+        assert_eq!(
+            line_starting(&text, "ncm\t2\t"),
+            ["ncm", "2", "-", "0.30", "0.55", "36864"]
+        );
+        assert_eq!(
+            line_starting(&text, "nme\t1\t"),
+            ["nme", "1", "-", "0.30", "0.55", "-"]
+        );
+        assert_eq!(
+            line_starting(&text, "nme\t2\t"),
+            ["nme", "2", "-", "0.30", "0.55", "36864"]
+        );
+        assert_eq!(line_starting(&text, "ne\t2\t").last(), Some(&"0"));
+    }
+
+    /// The edge moves from column 128 to 130. Eroded, the drawn columns go
+    /// from 129 on to 131 on (each edge's first raw-1 column is taken and
+    /// its next blurs to 0.75): columns 129 and 130 cross. Raw p at 129
+    /// went 1 to 0 (moving), at 130 stayed 1 (at rest): `nme` 144 and the
+    /// `ne` line's crossings_at_rest 144, 288 together. Uneroded, the drawn
+    /// columns go from 128 on to 130 on: 128 and 129 cross, both with raw p
+    /// 1 to 0: `nm` 288, at rest 0. On the first step the two groups differ
+    /// (the eroded one draws a column fewer).
+    #[test]
+    fn the_eroded_lines_follow_the_eroded_alpha_on_a_moving_edge() {
+        let kept = [step(1, edge_at(128)), step(2, edge_at(130))];
+        let text = bounds_lines(&kept, SegmenterKind::Landscape, |_| None).text;
+        let ne = line_starting(&text, "ne\t2\t");
+        assert_eq!(ne.last(), Some(&"144"));
+        assert_eq!(
+            line_starting(&text, "nme\t2\t"),
+            ["nme", "2", "-", "0.30", "0.55", "144"]
+        );
+        let n = line_starting(&text, "n\t2\t-\t0.30\t0.55\t");
+        assert_eq!(n.last(), Some(&"0"));
+        assert_eq!(
+            line_starting(&text, "nm\t2\t-\t0.30\t0.55\t").last(),
+            Some(&"288")
+        );
+        let first_n = line_starting(&text, "n\t1\t-\t0.30\t0.55\t");
+        let first_ne = line_starting(&text, "ne\t1\t");
+        assert_ne!(first_ne[5..], first_n[5..]);
+    }
+
+    /// A single texel grows to its 3x3; a one-texel dip is filled; a
+    /// constant plane is unchanged.
+    #[test]
+    fn the_dilation_grows_a_texel_to_its_three_by_three_and_fills_a_dip() {
+        let (dot, size) = tenths(&["00000", "00000", "00900", "00000", "00000"]);
+        let (want, _) = tenths(&["00000", "09990", "09990", "09990", "00000"]);
+        assert_eq!(dilated_by_one(&dot, size), want);
+        let (dip, size) = tenths(&["999", "929", "999"]);
+        assert_eq!(dilated_by_one(&dip, size), vec![0.9; 9]);
+        let (flat, size) = tenths(&["7777", "7777", "7777"]);
+        assert_eq!(dilated_by_one(&flat, size), flat);
+    }
+
+    /// Beyond the plane nothing counts: a plane of zeros stays zeros (an
+    /// outside of ones would grow into its border); a one at the corner
+    /// (0, 0) grows to the 2x2 its neighbourhood holds inside the plane.
+    #[test]
+    fn the_dilation_ignores_what_lies_beyond_the_plane() {
+        let zeros = vec![0.0; 12];
+        assert_eq!(dilated_by_one(&zeros, (4, 3)), zeros);
+        let mut corner = zeros.clone();
+        corner[0] = 1.0;
+        let want = [1u8, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0].map(f32::from);
+        assert_eq!(dilated_by_one(&corner, (4, 3)), want);
+    }
+
+    /// p = 1 with one texel at `v` at (100, 50).
+    fn ones_with_dip(v: f32) -> Vec<f32> {
+        let mut p = vec![1.0; LW * LH];
+        p[50 * LW + 100] = v;
+        p
+    }
+
+    /// The test that tells the two chains apart. A 0.2 dip in ones: the
+    /// closing's maximum fills it (ones everywhere), its minimum and the
+    /// erosion keep ones, the blur keeps ones: the closed-then-eroded
+    /// candidate draws all 36864 at 255, no cut. The plain erosion makes the
+    /// dip's 3x3 0.2; blurred, the centre is 0.2 (alpha 0), the four beside
+    /// it 0.4 (alpha 90: t = 0.4, 255 x 0.16 x 2.2 = 89.76), the four
+    /// diagonal 0.55 (alpha 255, or 254 if f32 puts it a hair under high:
+    /// drawn either way), farther 0.8 and more: drawn 36864 - 5 = 36859;
+    /// cut128 (raw p 1, alpha < 128) the four beside, 4 (the centre's raw p
+    /// is 0.2).
+    #[test]
+    fn the_closing_fills_a_one_texel_dip_the_erosion_opens() {
+        let p = ones_with_dip(0.2);
+        let none = Narrows::default();
+        let closed = counts_at(
+            &p,
+            &closed_then_eroded_then_blurred(&p, (LW, LH)),
+            (0.30, 0.55),
+            &none,
+        );
+        assert_eq!((closed.drawn, closed.cut128), (36_864, 0));
+        let eroded = counts_at(&p, &eroded_then_blurred(&p, (LW, LH)), (0.30, 0.55), &none);
+        assert_eq!((eroded.drawn, eroded.cut128), (36_859, 4));
+    }
+
+    /// On the step edge the maximum moves the edge one column left (127
+    /// sees 128's 1) and the minimum moves it back (127 sees 126's 0): the
+    /// closing returns the edge, and the plane is the plain eroded one,
+    /// whose bytes across 127 to 130 are 0, 0, 255, 255. On the three bars
+    /// of p = 1 on zeros (one, two and three texels high) the closing
+    /// returns each bar (a bar on zeros is no dip): the planes are the
+    /// plain eroded ones too.
+    #[test]
+    fn the_closing_leaves_an_edge_and_bars_where_they_are() {
+        let mut bars = vec![0.0f32; LW * LH];
+        fill(&mut bars, 40..60, 20..21, 1.0);
+        fill(&mut bars, 40..60, 50..52, 1.0);
+        fill(&mut bars, 40..60, 90..93, 1.0);
+        for p in [edge_at(128), bars] {
+            assert!(
+                closed_then_eroded_then_blurred(&p, (LW, LH)) == eroded_then_blurred(&p, (LW, LH))
+            );
+        }
+        let mut alpha = vec![0; LW * LH];
+        let closed = closed_then_eroded_then_blurred(&edge_at(128), (LW, LH));
+        alpha_for_measure(&closed, &mut alpha, (0.30, 0.55));
+        assert_eq!(alpha[72 * LW + 127..72 * LW + 131], [0, 0, 255, 255]);
+    }
+
+    /// p = 1 with columns `xs` at 0: a gap between two regions.
+    fn ones_with_gap(xs: std::ops::Range<usize>) -> Vec<f32> {
+        let mut p = vec![1.0; LW * LH];
+        fill(&mut p, xs, 0..LH, 0.0);
+        p
+    }
+
+    /// Row 72's alpha at (0.30, 0.55) over columns `xs` of `read`.
+    fn row_bytes(read: &[f32], xs: std::ops::Range<usize>) -> Vec<u8> {
+        let mut alpha = vec![0; LW * LH];
+        alpha_for_measure(read, &mut alpha, (0.30, 0.55));
+        alpha[72 * LW + xs.start..72 * LW + xs.end].to_vec()
+    }
+
+    /// The closing fills a gap of zeros up to TWO texels wide: one wide
+    /// (column 100), the maximum gives 100 its neighbour's 1; two wide
+    /// (100, 101), 100 takes 99's 1 and 101 takes 102's; then the plane is
+    /// ones, the minimum and the erosion keep it, and the gap is drawn
+    /// through at 255 (the stated cost: a space of up to two texels between
+    /// an arm and the body is filled). Three wide (100..=102): 101 sees
+    /// only zeros, the minimum takes 100 and 102 back from 101's 0: the
+    /// closing returns the gap, and the plane is the plain eroded one. The
+    /// plain erosion widens a gap by one column each side; blurred across,
+    /// the last one column outside the zeros is (1 + 2 + 0) / 4 = 0.75
+    /// (255) and the first zero (1 + 0 + 0) / 4 = 0.25 (0): one wide,
+    /// columns 98..=102: 255, 0, 0, 0, 255; two wide, 98..=103: 255, 0, 0,
+    /// 0, 0, 255; three wide, 97..=105: 255, 255, 0, 0, 0, 0, 0, 255, 255.
+    #[test]
+    fn the_closing_fills_gaps_up_to_two_texels_and_not_three() {
+        let size = (LW, LH);
+        let one = ones_with_gap(100..101);
+        assert!(
+            row_bytes(&closed_then_eroded_then_blurred(&one, size), 0..LW)
+                .iter()
+                .all(|&a| a == 255)
+        );
+        assert_eq!(
+            row_bytes(&eroded_then_blurred(&one, size), 98..103),
+            [255, 0, 0, 0, 255]
+        );
+        let two = ones_with_gap(100..102);
+        assert!(
+            row_bytes(&closed_then_eroded_then_blurred(&two, size), 0..LW)
+                .iter()
+                .all(|&a| a == 255)
+        );
+        assert_eq!(
+            row_bytes(&eroded_then_blurred(&two, size), 98..104),
+            [255, 0, 0, 0, 0, 255]
+        );
+        let three = ones_with_gap(100..103);
+        let closed = closed_then_eroded_then_blurred(&three, size);
+        assert!(closed == eroded_then_blurred(&three, size));
+        assert_eq!(
+            row_bytes(&closed, 97..106),
+            [255, 255, 0, 0, 0, 0, 0, 255, 255]
+        );
+    }
+
+    /// One step's interior and holes of `read` at `bounds`, `p` raw.
+    fn holes_at(p: &[f32], read: &[f32], bounds: (f32, f32)) -> (u64, u64, u64) {
+        let mut alpha = vec![0; LW * LH];
+        alpha_for_measure(read, &mut alpha, bounds);
+        let mut c = Counts::default();
+        add_holes(&mut c, &interior_of(&cleaned(p), (LW, LH)), &alpha);
+        (c.interior, c.hole128, c.hole26)
+    }
+
+    /// Interior, holes below 128 and below 26 of four candidates on `p`:
+    /// the blurred (0.10, 0.50) and (0.30, 0.55), the eroded and the
+    /// closed-then-eroded (0.30, 0.55).
+    fn four_holes(p: &[f32]) -> [(u64, u64, u64); 4] {
+        let size = (LW, LH);
+        let clean = cleaned(p);
+        [
+            holes_at(p, &blurred(p), (0.10, 0.50)),
+            holes_at(p, &blurred(p), (0.30, 0.55)),
+            holes_at(p, &eroded_then_blurred(&clean, size), (0.30, 0.55)),
+            holes_at(
+                p,
+                &closed_then_eroded_then_blurred(&clean, size),
+                (0.30, 0.55),
+            ),
+        ]
+    }
+
+    /// One dip in ones at (100, 50). Its 5x5 window and every window
+    /// holding it have one low texel (<= 4) and ones else: all 36864 texels
+    /// are interior, the dip itself too, when the dip is below 0.5.
+    /// - 0.2: the blur closes it (0.8 at the dip, 0.9 beside, 0.95
+    ///   diagonal: 255 under both pairs): no hole. The erosion opens 0
+    ///   at the centre and 90 at the four beside (the diagonal 0.55 is
+    ///   drawn): 5 below 128, 1 below 26. The closing fills it: none.
+    /// - 0.6: not low, and not above 0.90: the 25 windows holding it fail
+    ///   the firmness clause: interior 36864 - 25 = 36839. Eroded, the
+    ///   3x3 of 0.6 blurs to 0.6 at least (255): no hole for any.
+    /// - 0.4: low, so interior 36864. Blurred, the dip is 0.85 (255).
+    ///   Eroded, the centre is 0.4 (alpha 90), the four beside it
+    ///   (0.4 + 0.8 + 1) / 4 = 0.55 (drawn): 1 below 128, none below 26.
+    ///   Closed, the dip is filled: none.
+    #[test]
+    fn a_one_texel_dip_is_a_hole_only_where_the_erosion_opens_it() {
+        let interior = |n: u64| -> [(u64, u64, u64); 4] { [(n, 0, 0); 4] };
+        let mut want = interior(36_864);
+        want[2] = (36_864, 5, 1);
+        assert_eq!(four_holes(&ones_with_dip(0.2)), want);
+        assert_eq!(four_holes(&ones_with_dip(0.6)), interior(36_839));
+        let mut want = interior(36_864);
+        want[2] = (36_864, 1, 0);
+        assert_eq!(four_holes(&ones_with_dip(0.4)), want);
+    }
+
+    /// A 2x2 of zeros (columns 100 and 101, rows 50 and 51) in ones: at
+    /// most 4 low texels in any window, so all 36864 are interior. Today's
+    /// blur leaves it a dip, not a hole: across, rows 50 and 51 are 0.25 at
+    /// its two columns; down, (1 + 3 x 0.25) / 4 = 0.4375 at each of its
+    /// texels: alpha 147 at (0.30, 0.55) (t = 0.55, 255 x 0.3025 x 1.9 =
+    /// 146.56) and 238 at (0.10, 0.50) (t = 0.84375, 255 x 0.7119 x 1.3125
+    /// = 238.27), drawn; the texels round it blur to 0.8125 and more. The
+    /// erosion makes it a 4x4 of zeros (columns 99..=102, rows 49..=52):
+    /// blurred, its inner 2x2 is 0, its eight edge texels 0.25 (alpha 0),
+    /// its four corners (1 + 3 x 0.25) / 4 = 0.4375 (147), around it 0.75
+    /// and more: 12 holes below 128, all 12 below 26. The closing fills
+    /// the 2x2 (each of its texels has a neighbour of 1): none.
+    #[test]
+    fn a_two_by_two_dip_is_opened_by_the_erosion_alone() {
+        let mut p = vec![1.0; LW * LH];
+        fill(&mut p, 100..102, 50..52, 0.0);
+        let mut alpha = vec![0; LW * LH];
+        let b = blurred(&p);
+        alpha_for_measure(&b, &mut alpha, (0.30, 0.55));
+        assert_eq!(alpha[50 * LW + 100], 147);
+        alpha_for_measure(&b, &mut alpha, (0.10, 0.50));
+        assert_eq!(alpha[50 * LW + 100], 238);
+        let mut want = [(36_864, 0, 0); 4];
+        want[2] = (36_864, 12, 12);
+        assert_eq!(four_holes(&p), want);
+    }
+
+    /// The `h` lines of `text`, split.
+    fn h_lines(text: &str) -> Vec<Vec<&str>> {
+        text.lines()
+            .filter(|line| line.starts_with("h\t"))
+            .map(|line| line.split('\t').collect())
+            .collect()
+    }
+
+    /// One step's `h` lines of class `all`: every candidate's interior is
+    /// `interior` and none has a hole.
+    fn no_hole_for_any(p: Vec<f32>, interior: &str) {
+        let text = bounds_lines(&[step(1, p)], SegmenterKind::Landscape, |_| None).text;
+        let all: Vec<Vec<&str>> = h_lines(&text)
+            .into_iter()
+            .filter(|h| h[4] == "all")
+            .collect();
+        assert_eq!(all.len(), 90);
+        for h in all {
+            assert_eq!(h[5..], ["1", interior, "0", "0", "0"], "{h:?}");
+        }
+    }
+
+    /// The measure's stated limit: a 3x3 of zeros (columns 99..=101, rows
+    /// 49..=51) has 9 low texels in its centre's window, so it is not
+    /// inside. A texel's window holds ox x oy of its texels, ox and oy the
+    /// window's overlap with the dip's columns and rows (3 within one of
+    /// the dip, 2 at two, 1 at three); above 4 are (3, 3), (3, 2) and (2, 3):
+    /// 9 + 6 + 6 = 21 texels, interior 36864 - 21 = 36843. The interior
+    /// texels nearest the dip are the (2, 2) corners such as (98, 48):
+    /// today's blur gives them 0.9375, above every high; the erosion (a 5x5
+    /// of zeros) gives them (1 + 2 x 0.25 + 0.25) / 4 = 0.4375 (147 at
+    /// (0.30, 0.55)), and the closing returns the 3x3 (its centre sees only
+    /// zeros) so the closed chain is the eroded one: no hole for any of the
+    /// 90.
+    #[test]
+    fn a_three_by_three_dip_is_not_inside_and_shows_no_hole() {
+        let mut p = vec![1.0; LW * LH];
+        fill(&mut p, 99..102, 49..52, 0.0);
+        no_hole_for_any(p, "36843");
+    }
+
+    /// The step edge at 128: a texel is interior from column 130 on (its
+    /// window has no low texel: 126 x 144 = 18144) and at column 129 only
+    /// in rows 0, 1, 142 and 143, where the window, cut by the plane's top
+    /// or bottom, holds 3 or 4 texels of column 127 (elsewhere 5): 18148.
+    /// Each candidate draws them all (column 129 is 1 blurred, 0.75 eroded):
+    /// no hole.
+    #[test]
+    fn a_clean_step_edge_has_no_hole_for_any_candidate() {
+        no_hole_for_any(edge_at(128), "18148");
+    }
+
+    /// A soft field of p = 0.6: no texel is above 0.90, so the firmness
+    /// clause leaves no interior, and a pair that draws 0.6 faintly
+    /// ((0.50, 0.90): alpha 40) shows no holes there.
+    #[test]
+    fn a_soft_field_has_no_interior() {
+        no_hole_for_any(vec![0.6; LW * LH], "0");
+    }
+
+    /// Two steps: the 0.2 dip, then ones (`still`: one texel crossed 0.5).
+    /// The eroded candidate has its 5 and 1 holes in the first step only:
+    /// `all` sums interior 2 x 36864 = 73728, holes 5 and 1 over 1 step
+    /// with a hole; `still` the ones step alone. The closed-then-eroded and
+    /// today's have none. The `h` lines follow the `g` lines' order, 90 x 3.
+    #[test]
+    fn the_h_lines_count_the_steps_with_a_hole() {
+        let kept = [step(1, ones_with_dip(0.2)), step(2, vec![1.0; LW * LH])];
+        let text = bounds_lines(&kept, SegmenterKind::Landscape, |_| None).text;
+        assert!(text.contains(
+            "# step1 h columns: low high blur class steps interior hole128 hole26 hole_steps"
+        ));
+        let h = |start: &str| line_starting(&text, start);
+        assert_eq!(
+            h("h\t0.30\t0.55\t2\tall\t")[5..],
+            ["2", "73728", "5", "1", "1"]
+        );
+        assert_eq!(
+            h("h\t0.30\t0.55\t2\tstill\t")[5..],
+            ["1", "36864", "0", "0", "0"]
+        );
+        assert_eq!(
+            h("h\t0.30\t0.55\t3\tall\t")[5..],
+            ["2", "73728", "0", "0", "0"]
+        );
+        assert_eq!(
+            h("h\t0.10\t0.50\t1\tall\t")[5..],
+            ["2", "73728", "0", "0", "0"]
+        );
+        let keys = |kind: &str| -> Vec<String> {
+            text.lines()
+                .filter(|line| line.starts_with(kind))
+                .map(|line| {
+                    line.split('\t')
+                        .skip(1)
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect()
+        };
+        let g = keys("g\t");
+        assert_eq!(g.len(), 270);
+        assert_eq!(keys("h\t"), g);
+        assert!(h_lines(&text).iter().all(|h| h.len() == 10));
     }
 
     /// The named pairs, in their order (today's first), are each a
     /// candidate with the blur; the grid's seven without the blur are a list
-    /// of their own, so the `g` lines and the count 88 stand. A step has one
-    /// still per named pair and the eroded one, last.
+    /// of their own, so the first 88 `g` lines stand. A step has one still
+    /// per named pair, then the eroded one and the closed-then-eroded one.
     #[test]
     fn the_named_pairs_are_seven_and_the_grid_keeps_its_seven_without_the_blur() {
         assert_eq!(
@@ -1616,13 +2357,14 @@ mod tests {
             ]
         );
         assert_eq!(NAMED[0], TODAY);
-        assert_eq!(STILLS_PER_STEP, 8);
-        assert_eq!(still_pair(0), ((10, 50), false));
-        assert_eq!(still_pair(7), ((30, 55), true));
+        assert_eq!(STILLS_PER_STEP, 9);
+        assert_eq!(still_pair(0), ((10, 50), Chain::Blurred));
+        assert_eq!(still_pair(7), ((30, 55), Chain::Eroded));
+        assert_eq!(still_pair(8), ((30, 55), Chain::ClosedEroded));
         let all = grid();
         let unblurred: Vec<(u16, u16)> = all
             .iter()
-            .filter(|c| !c.blur)
+            .filter(|c| c.chain == Chain::Unblurred)
             .map(|c| (c.low, c.high))
             .collect();
         assert_eq!(
@@ -1637,10 +2379,13 @@ mod tests {
                 (50, 75)
             ]
         );
-        assert_eq!(all.len(), 88);
+        assert_eq!(all.len(), 90);
         let found = NAMED
             .iter()
-            .filter(|&&pair| all.iter().any(|c| c.blur && (c.low, c.high) == pair))
+            .filter(|&&pair| {
+                all.iter()
+                    .any(|c| c.chain == Chain::Blurred && (c.low, c.high) == pair)
+            })
             .count();
         assert_eq!(found, NAMED.len());
     }
