@@ -59,6 +59,7 @@ mod handoff;
 mod inference;
 mod landmarks;
 mod matte;
+mod matte_plane;
 mod output;
 mod preview;
 mod segment;
