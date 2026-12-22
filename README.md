@@ -175,7 +175,6 @@ and your network's name service can see which site is asked. Garim sends no iden
   for a user who is an administrator of the PC, also with Windows 11's
   Administrator protection on; it has not been tried for a standard user
   who approves with an administrator's password.
-  <!-- pending: the standard-user case, after the maintainer's probe -->
   If an upgrade fails half-way, Setup does not put the old version back:
   install Garim again from the releases page.
 - To turn it off: Settings > Automatic updates > Off. "Check now" under
