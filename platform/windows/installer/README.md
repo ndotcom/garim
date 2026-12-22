@@ -592,6 +592,15 @@ mode) nothing is started. A start that fails or raises starts nothing and
 logs `garim-update: start-failed`. No log line of the mode names a
 process id or a path.
 
+With Windows 11's Administrator protection on, the mode works, because an
+administrator's event grants the log-on session full access and the token
+of the account the system makes for the elevation carries that log-on
+session. Measured on Windows 11 ARM64 (2026-12-22): Windows asks for
+consent (Allow changes or Don't allow; that policy has no setting without
+a prompt), the elevated Setup runs as the system-made account, Garim ends
+on its event, the newer version is installed, and Garim is started again
+with `installed` at medium integrity as the user who started Setup.
+
 The mode rests on Inno Setup's own `/SPAWNWND=` parameter, which Inno
 Setup does not document for scripts: its parse, its spawn client and
 `ExecAsOriginalUser` were read at tag `is-6_7_1` and compared in 6.7.2,
@@ -647,11 +656,18 @@ What the mode cannot do, or does not know:
   short.
 - A Setup started already elevated has no mode (above): Garim tells the
   user to run the installer.
-- A standard user who approves the prompt with another account's
-  password: the elevated Setup is that other account, which by Windows'
-  default access cannot set Garim's event (inferred, not measured):
-  `host-not-asked`, nothing closed, nothing installed. This is every
-  standard user (inferred, not measured).
+- A standard user who approves the prompt with an administrator's
+  password: the elevated Setup runs as that administrator. Garim's event,
+  made by a standard user's process, lets only SYSTEM and the user set
+  it; the user's log-on session may only wait on it (measured on Windows
+  11 ARM64 (2026-12-22), the access list read from a process a scheduled
+  task started; that an interactive log-on gets the same list is assumed,
+  not measured). From that access list, not from a run (the run needs a
+  typed password): the event cannot be opened for setting, and Setup
+  refuses `host-not-asked`: nothing closed, nothing installed, no word.
+  This is every standard user: Garim's update installs only for a user
+  who is an administrator of the computer; a standard user installs a new
+  version by running Setup.
 - The id of a live program that is not the installed host (a reused id,
   or a caller's mistake): `host-not-asked` at once, nothing waited for. A
   Garim started through a short (8.3) path or a link to its folder may be
