@@ -947,6 +947,12 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             // eframe calls the creator once its drawing surface exists, so
             // this is the first moment the window is known to be open.
             mark_opened(seen);
+            // MEASURING BRANCH, never merged: before the first frame.
+            if chrome::window_mode(platform::SYSTEM).clears_shadow() {
+                let window = platform::clear_undecorated_shadow(cc.winit_window());
+                let window = if window { "some" } else { "none" };
+                tracing::info!("measure: undecorated shadow cleared at=creation window={window}");
+            }
             install_theme(&cc.egui_ctx, &parts);
             let timing = Timing {
                 stall_bound: platform::stall_bound(platform::SYSTEM),
@@ -1918,6 +1924,10 @@ struct App {
     /// (`chrome::window_mode`); under a minimal one a drawn pass paints the
     /// measuring page ([`measuring_page`]) instead of Garim's screens.
     window_mode: chrome::WindowMode,
+    /// MEASURING BRANCH, never merged: the drawn passes on which the
+    /// undecorated-shadow flag was cleared again, at most
+    /// [`SHADOW_PASSES`].
+    shadow_passes: u32,
     /// The quit question, while it is open.
     quit_question: Option<QuitQuestion>,
     /// The confirmation before 그대로 보여주기, on Settings only; never open
@@ -2410,6 +2420,7 @@ impl App {
             back_buffer: crate::start::measuring_back_buffer()
                 .then(back_buffer::BackBuffer::default),
             window_mode: chrome::window_mode(system),
+            shadow_passes: 0,
             quit_question: None,
             confirm: None,
             refocus_face_lost: false,
@@ -5912,6 +5923,10 @@ fn paint(
     (bar, main, output)
 }
 
+/// MEASURING BRANCH, never merged: the drawn passes, from the first, on
+/// which a no-shadow mode clears the undecorated-shadow flag again.
+const SHADOW_PASSES: u32 = 5;
+
 /// MEASURING BRANCH, never merged: the measuring page's fixed fill.
 const MEASURING_FILL: egui::Color32 = egui::Color32::from_rgb(40, 110, 200);
 
@@ -6243,6 +6258,18 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        // MEASURING BRANCH, never merged: the measuring build clears the
+        // flag again on the first drawn passes, in case anything sets it
+        // once more after the creator ran.
+        if self.window_mode.clears_shadow() && self.shadow_passes < SHADOW_PASSES {
+            self.shadow_passes = self.shadow_passes.saturating_add(1);
+            let pass = self.shadow_passes;
+            let window = platform::clear_undecorated_shadow(frame.winit_window());
+            let window = if window { "some" } else { "none" };
+            tracing::info!(
+                "measure: undecorated shadow cleared at=pass pass={pass} window={window}"
+            );
+        }
         let (bar, left) = chrome::traffic_lights();
         frame.set_traffic_lights_position(ui.ctx(), bar, left);
         self.on_ui(ui, (Instant::now(), SystemTime::now()));

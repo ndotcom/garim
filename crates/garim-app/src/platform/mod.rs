@@ -695,6 +695,31 @@ pub(crate) fn window_opaque(opaque: bool) -> usize {
     }
 }
 
+/// MEASURING BRANCH, never merged: clears winit's undecorated-shadow flag
+/// on Garim's window, given as eframe hands it out. egui-winit sets that
+/// flag on every undecorated window, and with it winit's `WM_NCCALCSIZE`
+/// handler moves the client area down one pixel; the measurement asks
+/// whether that is why the window shows nothing on one OpenGL driver. On
+/// Windows it calls winit's `set_undecorated_shadow(false)`; elsewhere it
+/// does nothing. Says whether a window was given. Never fails; winit
+/// offers no way to read the flag back.
+#[cfg(windows)]
+pub(crate) fn clear_undecorated_shadow(window: Option<&Arc<winit::window::Window>>) -> bool {
+    use winit::platform::windows::WindowExtWindows as _;
+    let Some(window) = window else {
+        return false;
+    };
+    window.set_undecorated_shadow(false);
+    true
+}
+
+/// MEASURING BRANCH, never merged: see the Windows variant; generic here
+/// because winit is not a dependency on every other system.
+#[cfg(not(windows))]
+pub(crate) fn clear_undecorated_shadow<W>(window: Option<&Arc<W>>) -> bool {
+    window.is_some()
+}
+
 /// Whether, on `system`, Garim can ask the system's open panel for a
 /// picture ([`pick_picture`]): macOS and Windows. The window shows its
 /// add link only where this is true.

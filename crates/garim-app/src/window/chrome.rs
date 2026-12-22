@@ -124,12 +124,31 @@ pub(crate) enum WindowMode {
     Minimal,
     /// `minimal-undecorated`: [`WindowMode::Minimal`] without decorations.
     MinimalUndecorated,
+    /// `no-shadow`: [`WindowMode::Default`]'s window with winit's
+    /// undecorated-shadow flag cleared, which egui-winit sets on every
+    /// undecorated window and which makes winit move the client area down
+    /// one pixel (`platform::clear_undecorated_shadow`).
+    NoShadow,
+    /// `no-shadow-opaque`: [`WindowMode::Opaque`]'s window with that flag
+    /// cleared.
+    NoShadowOpaque,
 }
 
 impl WindowMode {
     /// MEASURING BRANCH, never merged: the app draws the measuring page.
     pub(crate) fn is_minimal(self) -> bool {
         matches!(self, Self::Minimal | Self::MinimalUndecorated)
+    }
+
+    /// MEASURING BRANCH, never merged: the window is `Opaque`'s.
+    fn is_opaque(self) -> bool {
+        matches!(self, Self::Opaque | Self::NoShadowOpaque)
+    }
+
+    /// MEASURING BRANCH, never merged: the app clears winit's
+    /// undecorated-shadow flag.
+    pub(crate) fn clears_shadow(self) -> bool {
+        matches!(self, Self::NoShadow | Self::NoShadowOpaque)
     }
 }
 
@@ -144,6 +163,8 @@ pub(crate) fn window_mode_of(value: Option<&str>) -> WindowMode {
         Some("clear-one") => WindowMode::ClearOne,
         Some("minimal") => WindowMode::Minimal,
         Some("minimal-undecorated") => WindowMode::MinimalUndecorated,
+        Some("no-shadow") => WindowMode::NoShadow,
+        Some("no-shadow-opaque") => WindowMode::NoShadowOpaque,
         _ => WindowMode::Default,
     }
 }
@@ -182,7 +203,7 @@ fn viewport_in(system: System, mode: WindowMode, strings: &Strings) -> ViewportB
             .with_titlebar_shown(false)
             .with_title_shown(false),
         // MEASURING BRANCH, never merged.
-        System::Windows if mode == WindowMode::Opaque => {
+        System::Windows if mode.is_opaque() => {
             builder.with_decorations(false).with_transparent(false)
         }
         // MEASURING BRANCH, never merged.
@@ -230,7 +251,7 @@ pub(crate) fn corner_radius(system: System) -> f32 {
 fn corner_radius_in(system: System, mode: WindowMode) -> f32 {
     match system {
         System::Macos => 0.0,
-        System::Windows if mode == WindowMode::Opaque || mode.is_minimal() => 0.0,
+        System::Windows if mode.is_opaque() || mode.is_minimal() => 0.0,
         System::Windows | System::Linux => radius::R3,
     }
 }
@@ -246,6 +267,7 @@ pub(crate) fn clear_colour(system: System, mode: WindowMode, visuals: &egui::Vis
         (
             System::Windows,
             WindowMode::Opaque
+            | WindowMode::NoShadowOpaque
             | WindowMode::ClearOne
             | WindowMode::Minimal
             | WindowMode::MinimalUndecorated,
@@ -1253,6 +1275,50 @@ mod tests {
                 assert_eq!(viewport.decorations, plain.decorations, "{system:?}");
                 assert_eq!(corner_radius_in(system, mode), radius, "{system:?}");
                 assert_eq!(clear_colour(system, mode, &visuals), clear, "{system:?}");
+            }
+        }
+    }
+
+    // MEASURING BRANCH, never merged: each mode that clears winit's
+    // undecorated-shadow flag, with the mode whose window it otherwise is.
+    const NO_SHADOW: [(WindowMode, WindowMode); 2] = [
+        (WindowMode::NoShadow, WindowMode::Default),
+        (WindowMode::NoShadowOpaque, WindowMode::Opaque),
+    ];
+
+    // MEASURING BRANCH, never merged.
+    #[test]
+    fn the_no_shadow_modes_are_read_from_their_values() {
+        assert_eq!(window_mode_of(Some("no-shadow")), WindowMode::NoShadow);
+        assert_eq!(
+            window_mode_of(Some("no-shadow-opaque")),
+            WindowMode::NoShadowOpaque
+        );
+        assert_eq!(window_mode_of(Some("No-Shadow")), WindowMode::Default);
+        assert!(NO_SHADOW.iter().all(|(mode, _)| mode.clears_shadow()));
+        let mut others = MODES.iter().chain(MINIMAL.iter());
+        assert!(!others.any(|mode| mode.clears_shadow()));
+        assert!(!NO_SHADOW.iter().any(|(mode, _)| mode.is_minimal()));
+    }
+
+    // MEASURING BRANCH, never merged.
+    #[test]
+    fn the_no_shadow_modes_make_the_window_of_their_twin() {
+        let visuals = egui::Visuals::dark();
+        for system in [System::Windows, System::Macos, System::Linux] {
+            let strings = english(system);
+            for (mode, twin) in NO_SHADOW {
+                let (viewport, expected) = (
+                    viewport_in(system, mode, &strings),
+                    viewport_in(system, twin, &strings),
+                );
+                let at = format!("{system:?} {mode:?}");
+                assert_eq!(viewport.decorations, expected.decorations, "{at}");
+                assert_eq!(viewport.transparent, expected.transparent, "{at}");
+                let radius = corner_radius_in(system, twin);
+                assert_eq!(corner_radius_in(system, mode), radius, "{at}");
+                let clear = clear_colour(system, twin, &visuals);
+                assert_eq!(clear_colour(system, mode, &visuals), clear, "{at}");
             }
         }
     }
