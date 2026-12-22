@@ -34849,3 +34849,75 @@ fn measuring_reads_the_back_buffer_on_passes_3_30_and_120() {
     let rest: Vec<u32> = rest.into_iter().map(|pass| pass + 3).collect();
     assert_eq!(rest, vec![30, 120]);
 }
+
+/// MEASURING BRANCH, never merged: under a minimal mode a drawn pass
+/// paints the measuring page alone, a panel of its fixed fill with one
+/// label, and none of Garim's screens; the default mode paints the main
+/// screen as always.
+#[test]
+fn a_minimal_mode_paints_the_measuring_page_and_no_screen_of_garims() {
+    let settings = app(System::Windows).strings.label("window-settings");
+    let close = app(System::Windows).strings.label("window-close");
+    for mode in [
+        chrome::WindowMode::Minimal,
+        chrome::WindowMode::MinimalUndecorated,
+    ] {
+        let ctx = themed();
+        let mut app = app(System::Windows);
+        app.window_mode = mode;
+        let tree = pass_of(&ctx, &mut app);
+        assert!(
+            tree.texts().iter().any(|text| text == MEASURING_PAGE_TEXT),
+            "{mode:?}: {:?}",
+            tree.texts()
+        );
+        assert!(tree.named(&settings).is_none(), "{mode:?}");
+        assert!(tree.named(&close).is_none(), "{mode:?}");
+        assert_eq!(first_filled_rect(&tree), Some(MEASURING_FILL), "{mode:?}");
+        let mut textures = 0;
+        each_shape(&tree, &mut |shape| {
+            if let egui::Shape::Mesh(mesh) = shape
+                && mesh.texture_id != egui::TextureId::default()
+            {
+                textures += 1;
+            }
+        });
+        assert_eq!(textures, 0, "{mode:?}: a texture other than the font atlas");
+    }
+    let ctx = themed();
+    let mut plain = app(System::Windows);
+    assert_eq!(plain.window_mode, chrome::WindowMode::Default);
+    let tree = pass_of(&ctx, &mut plain);
+    assert!(tree.named(&settings).is_some());
+    assert!(!tree.texts().iter().any(|text| text == MEASURING_PAGE_TEXT));
+}
+
+/// MEASURING BRANCH, never merged: under a minimal mode the back buffer
+/// is read on the same passes, with one point, the panel's centre, in the
+/// panel's fixed fill.
+#[test]
+fn a_minimal_mode_reads_the_back_buffer_at_the_panels_centre() {
+    let ctx = themed();
+    let mut app = app(System::Windows);
+    app.window_mode = chrome::WindowMode::Minimal;
+    app.back_buffer = Some(back_buffer::BackBuffer::default());
+    let mut asked = Vec::new();
+    for pass in 1..=3 {
+        let sent = full(&ctx, &mut app, Some(true), false);
+        if sent
+            .iter()
+            .any(|command| matches!(command, ViewportCommand::Screenshot(_)))
+        {
+            asked.push(pass);
+        }
+    }
+    assert_eq!(asked, vec![3]);
+    let panel = ctx
+        .data(|data| data.get_temp::<back_buffer::Panel>(back_buffer::panel_id()))
+        .expect("the panel's point");
+    assert_eq!(panel.0, (screen().center(), MEASURING_FILL));
+    assert_eq!(
+        ctx.data(|data| data.get_temp::<back_buffer::Points>(back_buffer::points_id())),
+        None
+    );
+}

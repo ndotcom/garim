@@ -48,32 +48,61 @@ pub(super) fn points_id() -> Id {
     Id::unique("garim-measure-back-buffer-points")
 }
 
+/// MEASURING BRANCH, never merged: under a minimal window mode, the one
+/// point read: the measuring page's panel, in points, with its fill.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Panel(pub(super) (Pos2, Color32));
+
+pub(super) fn panel_id() -> Id {
+    Id::unique("garim-measure-back-buffer-panel")
+}
+
 impl BackBuffer {
-    /// Before a drawn pass's paint: the main screen's paint is to note its
-    /// points ([`note`]), and an earlier pass's points are dropped.
+    /// Before a drawn pass's paint: the paint is to note its points
+    /// ([`note`], [`note_panel`]), and an earlier pass's points are dropped.
     pub(super) fn arm(&self, ctx: &egui::Context) {
         ctx.data_mut(|data| {
             data.insert_temp(armed(), true);
             data.remove::<Points>(points_id());
+            data.remove::<Panel>(panel_id());
         });
     }
 
-    /// After a drawn pass: counts it and, on a pass of [`ASK_AT`], asks for
-    /// the back buffer with this pass's points.
+    /// After a drawn pass: counts it; on the first, logs the font atlas'
+    /// line ([`atlas_line`]); on a pass of [`ASK_AT`], asks for the back
+    /// buffer with this pass's points.
     pub(super) fn drawn(&mut self, ctx: &egui::Context) {
         self.drawn = self.drawn.saturating_add(1);
+        if self.drawn == 1 {
+            let side = ctx.input(|input| input.max_texture_side);
+            let atlas = ctx.fonts(|fonts| fonts.font_image_size());
+            tracing::info!("{}", atlas_line(side, atlas));
+        }
         let Some(index) = ASK_AT.iter().position(|pass| *pass == self.drawn) else {
             return;
         };
         let (read, pass) = (index + 1, self.drawn);
         let points = ctx.data(|data| data.get_temp::<Points>(points_id()));
+        let panel = ctx.data(|data| data.get_temp::<Panel>(panel_id()));
         let pixels_per_point = ctx.pixels_per_point();
         let callback = egui::ScreenshotCallback::new(move |image| {
-            let line = reading(&image, pixels_per_point, points);
+            let line = match (points, panel) {
+                (None, Some(panel)) => reading_panel(&image, pixels_per_point, panel),
+                _ => reading(&image, pixels_per_point, points),
+            };
             drop(image);
             tracing::info!("back buffer read={read} pass={pass} {line}");
         });
         ctx.send_viewport_cmd(ViewportCommand::Screenshot(callback));
+    }
+}
+
+/// MEASURING BRANCH, never merged: called by the measuring page with its
+/// panel's rect and fill; notes the panel's centre when armed. The page's
+/// label sits at the panel's top left, so the centre holds the fill alone.
+pub(super) fn note_panel(ctx: &egui::Context, panel: Rect, fill: Color32) {
+    if ctx.data(|data| data.get_temp::<bool>(armed()).unwrap_or(false)) {
+        ctx.data_mut(|data| data.insert_temp(panel_id(), Panel((panel.center(), fill))));
     }
 }
 
@@ -118,6 +147,8 @@ pub(super) struct Reading {
     pixels_per_point: f32,
     /// `None` when the pass painted no main screen.
     points: Option<[Point; 2]>,
+    /// Under a minimal window mode, the panel's one point instead.
+    panel: Option<Point>,
     /// Pixels exactly (0, 0, 0, 0).
     clear: usize,
     /// Pixels exactly (0, 0, 0, 255).
@@ -146,10 +177,28 @@ pub(super) fn reading(
         size: image.size,
         pixels_per_point,
         points: points.map(|points| [point(points.bar), point(points.base)]),
+        panel: None,
         clear,
         black,
         other: image.pixels.len() - clear - black,
     }
+}
+
+/// MEASURING BRANCH, never merged: the reading of `image` under a minimal
+/// window mode, for its one point `panel`.
+pub(super) fn reading_panel(image: &ColorImage, pixels_per_point: f32, panel: Panel) -> Reading {
+    let (pos, colour) = panel.0;
+    Reading {
+        panel: Some(look(image, pos * pixels_per_point, colour)),
+        ..reading(image, pixels_per_point, None)
+    }
+}
+
+/// MEASURING BRANCH, never merged: the font atlas' line: whether egui's
+/// font texture fits the largest texture side the renderer reports.
+pub(super) fn atlas_line(max_texture_side: usize, [width, height]: [usize; 2]) -> String {
+    let fits = width <= max_texture_side && height <= max_texture_side;
+    format!("max_texture_side={max_texture_side} font_atlas={width}x{height} fits={fits}")
 }
 
 /// The point of `image` at `pixel` (in pixels) against `colour`.
@@ -185,12 +234,13 @@ impl std::fmt::Display for Reading {
             "size={width}x{height} pixels_per_point={}",
             self.pixels_per_point
         )?;
-        match self.points {
-            Some([bar, base]) => {
+        match (self.points, self.panel) {
+            (Some([bar, base]), _) => {
                 write_point(f, "bar", bar)?;
                 write_point(f, "base", base)?;
             }
-            None => write!(f, " points=none")?,
+            (None, Some(panel)) => write_point(f, "panel", panel)?,
+            (None, None) => write!(f, " points=none")?,
         }
         write!(
             f,
@@ -287,6 +337,41 @@ mod tests {
                 "{x} {y}: {line}"
             );
         }
+    }
+
+    /// The minimal modes' one point, named `panel`, with the three counts.
+    #[test]
+    fn the_panels_point_is_read_alone() {
+        let mut image = filled(PAINTED);
+        image.pixels[0] = Color32::TRANSPARENT;
+        let panel = Panel((Pos2::new(2.0, 2.0), PAINTED));
+        let line = reading_panel(&image, 1.0, panel).to_string();
+        assert_eq!(
+            line,
+            "size=4x4 pixels_per_point=1 panel_at=2,2 panel_as_painted=true panel_alpha=255 \
+             clear=1 black=0 other=15"
+        );
+        let elsewhere = Panel((Pos2::new(9.0, 2.0), PAINTED));
+        let line = reading_panel(&image, 1.0, elsewhere).to_string();
+        assert!(
+            line.contains("panel_at=- panel_as_painted=false panel_alpha=-"),
+            "{line}"
+        );
+        let other = Panel((Pos2::new(2.0, 2.0), Color32::from_rgb(40, 110, 200)));
+        let line = reading_panel(&image, 1.0, other).to_string();
+        assert!(line.contains("panel_as_painted=false"), "{line}");
+    }
+
+    /// The font atlas fits when neither side exceeds the largest texture.
+    #[test]
+    fn the_atlas_line_says_whether_the_atlas_fits() {
+        assert_eq!(
+            atlas_line(8192, [2048, 64]),
+            "max_texture_side=8192 font_atlas=2048x64 fits=true"
+        );
+        assert!(atlas_line(2048, [2048, 2048]).ends_with("fits=true"));
+        assert!(atlas_line(2048, [2049, 64]).ends_with("fits=false"));
+        assert!(atlas_line(2048, [64, 4096]).ends_with("fits=false"));
     }
 
     /// No colour value of a pixel reaches the line: only the names, the

@@ -1914,6 +1914,10 @@ struct App {
     /// MEASURING BRANCH, never merged: the back buffer's reads, only with
     /// `GARIM_MEASURE_BACK_BUFFER=1` (`start::measuring_back_buffer`).
     back_buffer: Option<back_buffer::BackBuffer>,
+    /// MEASURING BRANCH, never merged: the window's mode
+    /// (`chrome::window_mode`); under a minimal one a drawn pass paints the
+    /// measuring page ([`measuring_page`]) instead of Garim's screens.
+    window_mode: chrome::WindowMode,
     /// The quit question, while it is open.
     quit_question: Option<QuitQuestion>,
     /// The confirmation before 그대로 보여주기, on Settings only; never open
@@ -2405,6 +2409,7 @@ impl App {
             ui_ran: false,
             back_buffer: crate::start::measuring_back_buffer()
                 .then(back_buffer::BackBuffer::default),
+            window_mode: chrome::window_mode(system),
             quit_question: None,
             confirm: None,
             refocus_face_lost: false,
@@ -4433,6 +4438,20 @@ impl App {
         if self.hidden || self.launching() {
             self.preview.idle(&self.keeper, Some(false));
             self.tell_tray_unseen(now.0, reported);
+        } else if self.window_mode.is_minimal() {
+            // MEASURING BRANCH, never merged: no preview's pass and no
+            // screen; the keeper and the tray are told what a hidden
+            // window's pass tells them (no picture is drawn), and only the
+            // measuring page is painted.
+            self.preview.idle(&self.keeper, Some(false));
+            self.tell_tray_unseen(now.0, reported);
+            if let Some(reads) = &self.back_buffer {
+                reads.arm(ui.ctx());
+            }
+            measuring_page(ui);
+            if let Some(reads) = &mut self.back_buffer {
+                reads.drawn(ui.ctx());
+            }
         } else {
             // First: before ⌘W is taken out of the input, and before this
             // pass can withhold a ring, so a click's own pass never undoes it.
@@ -5891,6 +5910,24 @@ fn paint(
     // MEASURING BRANCH, never merged: does nothing unless armed.
     back_buffer::note(ui, bar_rect, ui.min_rect());
     (bar, main, output)
+}
+
+/// MEASURING BRANCH, never merged: the measuring page's fixed fill.
+const MEASURING_FILL: egui::Color32 = egui::Color32::from_rgb(40, 110, 200);
+
+/// MEASURING BRANCH, never merged: the measuring page's one label; a
+/// literal of the measuring branch, not a user-visible product string.
+const MEASURING_PAGE_TEXT: &str = "Garim measuring page";
+
+/// MEASURING BRANCH, never merged: one central panel of
+/// [`MEASURING_FILL`] holding one label, and nothing else of Garim's.
+fn measuring_page(ui: &mut Ui) {
+    let panel = egui::CentralPanel::default()
+        .frame(egui::Frame::NONE.fill(MEASURING_FILL))
+        .show(ui, |ui| {
+            ui.label(MEASURING_PAGE_TEXT);
+        });
+    back_buffer::note_panel(ui.ctx(), panel.response.rect, MEASURING_FILL);
 }
 
 /// The window's block under the bar (`bg-layer-default`, `space-x4` above

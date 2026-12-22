@@ -118,6 +118,19 @@ pub(crate) enum WindowMode {
     /// `clear-one`: transparent and rounded, cleared to the panel fill
     /// with alpha 1.
     ClearOne,
+    /// `minimal`: opaque, square, cleared to the panel fill, with the
+    /// system's decorations; the app draws the measuring page instead of
+    /// its screens.
+    Minimal,
+    /// `minimal-undecorated`: [`WindowMode::Minimal`] without decorations.
+    MinimalUndecorated,
+}
+
+impl WindowMode {
+    /// MEASURING BRANCH, never merged: the app draws the measuring page.
+    pub(crate) fn is_minimal(self) -> bool {
+        matches!(self, Self::Minimal | Self::MinimalUndecorated)
+    }
 }
 
 /// MEASURING BRANCH, never merged: the variable that chooses the mode.
@@ -129,6 +142,8 @@ pub(crate) fn window_mode_of(value: Option<&str>) -> WindowMode {
     match value {
         Some("opaque") => WindowMode::Opaque,
         Some("clear-one") => WindowMode::ClearOne,
+        Some("minimal") => WindowMode::Minimal,
+        Some("minimal-undecorated") => WindowMode::MinimalUndecorated,
         _ => WindowMode::Default,
     }
 }
@@ -170,6 +185,10 @@ fn viewport_in(system: System, mode: WindowMode, strings: &Strings) -> ViewportB
         System::Windows if mode == WindowMode::Opaque => {
             builder.with_decorations(false).with_transparent(false)
         }
+        // MEASURING BRANCH, never merged.
+        System::Windows if mode.is_minimal() => builder
+            .with_decorations(mode == WindowMode::Minimal)
+            .with_transparent(false),
         System::Windows | System::Linux => builder.with_decorations(false).with_transparent(true),
     }
 }
@@ -211,7 +230,7 @@ pub(crate) fn corner_radius(system: System) -> f32 {
 fn corner_radius_in(system: System, mode: WindowMode) -> f32 {
     match system {
         System::Macos => 0.0,
-        System::Windows if mode == WindowMode::Opaque => 0.0,
+        System::Windows if mode == WindowMode::Opaque || mode.is_minimal() => 0.0,
         System::Windows | System::Linux => radius::R3,
     }
 }
@@ -224,7 +243,13 @@ pub(crate) fn clear_colour(system: System, mode: WindowMode, visuals: &egui::Vis
     let mut fill = visuals.panel_fill.to_normalized_gamma_f32();
     match (system, mode) {
         (System::Macos, _) => fill,
-        (System::Windows, WindowMode::Opaque | WindowMode::ClearOne) => {
+        (
+            System::Windows,
+            WindowMode::Opaque
+            | WindowMode::ClearOne
+            | WindowMode::Minimal
+            | WindowMode::MinimalUndecorated,
+        ) => {
             fill[3] = 1.0;
             fill
         }
@@ -1174,6 +1199,61 @@ mod tests {
                 assert_eq!(corner_radius_in(system, mode), radius, "{system:?}");
             }
             assert_eq!(window_mode(system), WindowMode::Default, "{system:?}");
+        }
+    }
+
+    // MEASURING BRANCH, never merged: the two modes that draw a minimal page.
+    const MINIMAL: [WindowMode; 2] = [WindowMode::Minimal, WindowMode::MinimalUndecorated];
+
+    // MEASURING BRANCH, never merged.
+    #[test]
+    fn the_minimal_modes_are_read_from_their_values() {
+        assert_eq!(window_mode_of(Some("minimal")), WindowMode::Minimal);
+        assert_eq!(
+            window_mode_of(Some("minimal-undecorated")),
+            WindowMode::MinimalUndecorated
+        );
+        assert_eq!(window_mode_of(Some("Minimal")), WindowMode::Default);
+        assert!(MINIMAL.iter().all(|mode| mode.is_minimal()));
+        assert!(!MODES.iter().any(|mode| mode.is_minimal()));
+    }
+
+    // MEASURING BRANCH, never merged.
+    #[test]
+    fn the_minimal_modes_make_the_windows_window_opaque_and_square() {
+        let strings = english(System::Windows);
+        for (mode, decorated) in [
+            (WindowMode::Minimal, true),
+            (WindowMode::MinimalUndecorated, false),
+        ] {
+            let viewport = viewport_in(System::Windows, mode, &strings);
+            assert_eq!(viewport.decorations, Some(decorated), "{mode:?}");
+            assert_eq!(viewport.transparent, Some(false), "{mode:?}");
+            assert_eq!(corner_radius_in(System::Windows, mode), 0.0, "{mode:?}");
+            for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
+                let mut fill = visuals.panel_fill.to_normalized_gamma_f32();
+                fill[3] = 1.0;
+                assert_eq!(clear_colour(System::Windows, mode, &visuals), fill);
+            }
+        }
+    }
+
+    // MEASURING BRANCH, never merged.
+    #[test]
+    fn macos_and_linux_ignore_the_minimal_modes() {
+        let visuals = egui::Visuals::dark();
+        for system in [System::Macos, System::Linux] {
+            let strings = english(system);
+            let plain = viewport_in(system, WindowMode::Default, &strings);
+            let radius = corner_radius_in(system, WindowMode::Default);
+            let clear = clear_colour(system, WindowMode::Default, &visuals);
+            for mode in MINIMAL {
+                let viewport = viewport_in(system, mode, &strings);
+                assert_eq!(viewport.transparent, plain.transparent, "{system:?}");
+                assert_eq!(viewport.decorations, plain.decorations, "{system:?}");
+                assert_eq!(corner_radius_in(system, mode), radius, "{system:?}");
+                assert_eq!(clear_colour(system, mode, &visuals), clear, "{system:?}");
+            }
         }
     }
 
