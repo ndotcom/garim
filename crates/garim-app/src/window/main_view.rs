@@ -1221,12 +1221,15 @@ mod tests {
         }
     }
 
-    /// The notice row's room is read by the conditions of Garim's own start
-    /// (`Rows::notice_room`): a sentence on the strip that grew into that
-    /// room would keep a newer version's notice from rising. At the
-    /// window's width, in English and Korean, the not-installed sentence
-    /// with its close control leaves the room, as the same facts without
-    /// it do.
+    /// A pin (it passes without the change it guards): it fails if the
+    /// sentence, or the strip's layout, grew until the strip reached the
+    /// notice row's place at the window's width (a frame narrowed to 332 pt
+    /// makes it fail). The notice row's room is read by the conditions of
+    /// Garim's own start (`Rows::notice_room`): a sentence on the strip
+    /// that grew into that room would keep a newer version's notice from
+    /// rising. At the window's width, in English and Korean, the
+    /// not-installed sentence with its close control leaves the room, as
+    /// the same facts without it do.
     #[test]
     fn the_not_installed_strip_leaves_the_notice_its_room_at_the_windows_width() {
         let ctx = themed();

@@ -995,12 +995,13 @@ pub(super) fn install_line(shown: &ResultShown) -> Option<(&'static str, Version
 /// offers that version by hand. The check's line, a reader's hold and any
 /// other version's line tell nothing.
 pub(super) fn tells(shown: &ResultShown, untold: Version) -> bool {
-    const TELLING: [&str; 3] = [
-        "about-setup-refused",
-        "about-setup-not-installed",
-        "about-install-fetch-failed-by-hand",
-    ];
-    install_line(shown).is_some_and(|(id, version)| version == untold && TELLING.contains(&id))
+    use SetupLine::{NotInstalled, Refused};
+    let telling = match (shown.install, shown.setup_line) {
+        (InstallShown::Failed(_, version), Some(Refused | NotInstalled))
+        | (InstallShown::FetchFailed(InstallRetry::ByHand, version), None) => version == untold,
+        _ => false,
+    };
+    telling && install_line(shown).is_some()
 }
 
 /// The line `(id, version)` of the install's state, named and announced as
@@ -1635,6 +1636,8 @@ mod tests {
         Version::parse(text).expect("a version")
     }
 
+    /// A pin (it passes without the change it guards): it fails if
+    /// `install_line` and `status` ever disagree on which line is drawn.
     /// Over every install state, each Windows sentence and the looks a
     /// check can have, `install_line` is the line `status` draws: the same
     /// text, or no install line where `status` draws the check's.

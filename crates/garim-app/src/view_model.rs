@@ -1753,18 +1753,7 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
     let plain = |id| Some(Message::plain(id));
     let no_reader = facts.readers != Readers::Reading;
     let guide = || (facts.guide && no_reader).then(|| Message::plain(GUIDE_STRIP_ID));
-    // What happened (an announced update was not installed) before what
-    // holds (this copy cannot update): in practice never both.
-    let update = || {
-        let not_installed = facts
-            .update_not_installed
-            .then_some(UPDATE_NOT_INSTALLED_STRIP_ID);
-        let cannot = facts.cannot_update.then_some(CANNOT_UPDATE_STRIP_ID);
-        not_installed
-            .or(cannot)
-            .filter(|_| no_reader)
-            .map(Message::plain)
-    };
+    let update = || update_sentence(facts, no_reader);
     let own = |row| {
         facts
             .own_note
@@ -1823,6 +1812,21 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
         | Row::Stopped
         | Row::Starting => None,
     }
+}
+
+/// The strip's sentence about updating this copy, while no program reads
+/// Garim Camera (`no_reader`): what happened (an announced update was not
+/// installed) before what holds (this copy cannot update itself); in
+/// practice never both.
+fn update_sentence(facts: &Facts, no_reader: bool) -> Option<Message> {
+    let not_installed = facts
+        .update_not_installed
+        .then_some(UPDATE_NOT_INSTALLED_STRIP_ID);
+    let cannot = facts.cannot_update.then_some(CANNOT_UPDATE_STRIP_ID);
+    not_installed
+        .or(cannot)
+        .filter(|_| no_reader)
+        .map(Message::plain)
 }
 
 /// The action `row` offers under `facts`. [`Action::TryAgain`] after a

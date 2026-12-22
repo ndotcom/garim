@@ -35638,6 +35638,56 @@ fn a_minimised_version_pass_does_not_end_it() {
     assert_eq!(rig.app.windows_install.untold(), announced());
 }
 
+/// The notice's own rows: a Version pass without the input focus counts
+/// as seen by nobody; a focused one tells.
+#[test]
+fn a_version_pass_without_focus_does_not_end_it() {
+    let (mut rig, base, ms) = untold_rig("untold-unfocused", SetupEnded::Exited(Some(1)));
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    for step in 0..3 {
+        let at = base + Duration::from_millis(ms + 500 * step);
+        rig.drawn_seen(at, Some(true), Some(false));
+    }
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled), "the premise");
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    rig.drawn(base, ms + 1_500);
+    assert_eq!(rig.app.windows_install.untold(), None);
+}
+
+/// Nor while the session is locked; unlocked, the same pass tells.
+#[test]
+fn a_version_pass_of_a_locked_session_does_not_end_it() {
+    let (mut rig, base, ms) = untold_rig("untold-locked", SetupEnded::Exited(Some(1)));
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    rig.app.keeper.set_locked(true);
+    for step in 0..3 {
+        rig.drawn(base, ms + 500 * step);
+    }
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled), "the premise");
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    rig.app.keeper.set_locked(false);
+    rig.drawn(base, ms + 1_500);
+    assert_eq!(rig.app.windows_install.untold(), None);
+}
+
+/// After Setup found its file changed, 버전 offers that version by hand:
+/// drawn in a focused, visible pass, that line tells it.
+#[test]
+fn a_changed_file_then_version_ends_it() {
+    let (mut rig, base, ms) = untold_rig("untold-changed-version", SetupEnded::Changed);
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    rig.drawn(base, ms);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::FetchFailed(InstallRetry::ByHand, version_of("0.2.0"))
+    );
+    assert_eq!(rig.app.windows_install.untold(), None);
+}
+
 #[test]
 fn hiding_to_the_tray_keeps_it() {
     let (mut rig, base, ms) = untold_rig("untold-hidden", SetupEnded::Exited(Some(1)));
@@ -35677,8 +35727,11 @@ fn a_newer_ready_file_hides_it_and_its_notice_rises_at_the_next_showing() {
     assert_eq!(rig.app.windows_install.untold(), None);
 }
 
-/// A pin: a Garim that Setup closed and started again holds no outcome of
-/// its own; what happened is the Version screen's (`--update-outcome`).
+/// A pin (it passes without the change it guards): it fails if the
+/// sentence's fact were ever kept across a restart, or set from the
+/// installer's outcome. A Garim that Setup closed and started again holds
+/// no outcome of its own; what happened is the Version screen's
+/// (`--update-outcome`).
 #[test]
 fn a_start_with_an_update_outcome_says_nothing_on_the_strip() {
     let mut rig = windows_rig("untold-restart");
