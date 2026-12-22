@@ -34764,3 +34764,88 @@ fn a_notice_that_is_not_drawn_leaves_a_still_row_at_the_tray_pace() {
     assert_eq!(delay, TRAY_POLL);
     assert!(failed(&rig.app.keeper.view()));
 }
+
+/// MEASURING BRANCH, never merged: the drawn passes, counted from 1, on
+/// which `app` asked for the back buffer over `passes` full passes, each
+/// of them drawn.
+fn back_buffer_asks(ctx: &egui::Context, app: &mut App, passes: u32) -> Vec<u32> {
+    let mut asked = Vec::new();
+    for pass in 1..=passes {
+        let sent = full(ctx, app, Some(true), false);
+        assert!(app.ui_ran, "pass {pass} was not drawn");
+        let screenshots = sent
+            .iter()
+            .filter(|command| matches!(command, ViewportCommand::Screenshot(_)))
+            .count();
+        asked.extend(std::iter::repeat_n(pass, screenshots));
+    }
+    asked
+}
+
+/// MEASURING BRANCH, never merged: without `GARIM_MEASURE_BACK_BUFFER` (the
+/// tests never set it) nothing is asked.
+#[test]
+fn without_the_variable_the_back_buffer_is_never_read() {
+    let ctx = themed();
+    let mut app = app(System::Windows);
+    assert!(app.back_buffer.is_none());
+    assert_eq!(back_buffer_asks(&ctx, &mut app, 130), Vec::<u32>::new());
+    assert_eq!(
+        ctx.data(|data| data.get_temp::<back_buffer::Points>(back_buffer::points_id())),
+        None
+    );
+}
+
+/// MEASURING BRANCH, never merged: measuring, the back buffer is asked
+/// for on the 3rd, the 30th and the 120th drawn pass and never again; the
+/// asking pass noted the bar's centre and the block's bottom margin, in
+/// the colour both are filled with.
+#[test]
+fn measuring_reads_the_back_buffer_on_passes_3_30_and_120() {
+    let ctx = themed();
+    let mut app = app(System::Windows);
+    app.back_buffer = Some(back_buffer::BackBuffer::default());
+    assert_eq!(back_buffer::ASK_AT, [3, 30, 120]);
+    assert_eq!(back_buffer_asks(&ctx, &mut app, 3), vec![3]);
+    let points = ctx
+        .data(|data| data.get_temp::<back_buffer::Points>(back_buffer::points_id()))
+        .expect("the main screen's points");
+    let fill = tokens::palette(ctx.theme()).bg_layer_default.color32();
+    assert_eq!(points.bar.1, fill);
+    assert_eq!(points.base.1, fill);
+    assert_eq!(points.bar.0.y, tokens::size::TOPBAR / 2.0);
+    assert_eq!(points.bar.0.x, screen().center().x);
+    assert_eq!(points.base.0.x, screen().center().x);
+    assert_eq!(
+        points.base.0.y,
+        screen().bottom() - tokens::space::X4 / 2.0,
+        "the block reaches the window's bottom"
+    );
+    let mut rest = back_buffer_asks(&ctx, &mut app, 26);
+    // The 30th: its callback, given a synthetic image, logs one line.
+    let sent = full(&ctx, &mut app, Some(true), false);
+    let Some(ViewportCommand::Screenshot(callback)) = sent
+        .into_iter()
+        .find(|command| matches!(command, ViewportCommand::Screenshot(_)))
+    else {
+        panic!("no read on the 30th pass");
+    };
+    rest.push(27);
+    let image = Arc::new(egui::ColorImage::new([4, 4], vec![Color32::BLACK; 16]));
+    let text = crate::test_log::captured(|| callback.complete(image));
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(text.contains(" INFO "), "{text}");
+    assert!(
+        text.contains("back buffer read=2 pass=30 size=4x4"),
+        "{text}"
+    );
+    assert!(text.contains("bar_as_painted=false"), "{text}");
+    assert!(text.contains("clear=0 black=16 other=0"), "{text}");
+    rest.extend(
+        back_buffer_asks(&ctx, &mut app, 170)
+            .into_iter()
+            .map(|pass| pass + 27),
+    );
+    let rest: Vec<u32> = rest.into_iter().map(|pass| pass + 3).collect();
+    assert_eq!(rest, vec![30, 120]);
+}

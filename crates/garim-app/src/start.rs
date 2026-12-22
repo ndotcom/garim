@@ -125,7 +125,27 @@ pub struct UsageError {
 pub fn logging() {
     use tracing_subscriber::util::SubscriberInitExt as _;
     // An error means a logger is already installed; that one stays.
-    let _ = subscriber(std::io::stderr).try_init();
+    let _ = if measuring_back_buffer() {
+        subscriber_with(std::io::stderr, true).try_init()
+    } else {
+        subscriber(std::io::stderr).try_init()
+    };
+}
+
+/// MEASURING BRANCH, never merged: the variable that turns on the GL
+/// stack's DEBUG log and the window's back-buffer reads.
+const MEASURE_VARIABLE: &str = "GARIM_MEASURE_BACK_BUFFER";
+
+/// MEASURING BRANCH, never merged: whether [`MEASURE_VARIABLE`] is `1`,
+/// read once per process.
+pub(crate) fn measuring_back_buffer() -> bool {
+    static MEASURING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MEASURING.get_or_init(|| measuring_from(std::env::var_os(MEASURE_VARIABLE).as_deref()))
+}
+
+/// MEASURING BRANCH, never merged: only the value `1` measures.
+fn measuring_from(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
 }
 
 /// The subscriber of [`logging`], writing to `writer`, without colour, at
@@ -134,6 +154,16 @@ fn subscriber<W>(writer: W) -> impl tracing::Subscriber + Send + Sync
 where
     W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
 {
+    subscriber_with(writer, false)
+}
+
+/// [`subscriber`], and with `measuring` (MEASURING BRANCH, never merged)
+/// also the GL stack's records at DEBUG ([`shown_measuring`]).
+fn subscriber_with<W>(writer: W, measuring: bool) -> impl tracing::Subscriber + Send + Sync
+where
+    W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
+{
+    use tracing::level_filters::LevelFilter;
     use tracing_subscriber::layer::SubscriberExt as _;
     // The filter is global and is asked when the logger is asked whether a
     // record is enabled: a record bridged from the `log` crate is asked
@@ -141,8 +171,19 @@ where
     // an event (whose target would be the generic "log"). The level hint
     // keeps dependencies' DEBUG and TRACE records from being asked about at
     // all.
-    let filter = tracing_subscriber::filter::filter_fn(|meta| shown(meta.level(), meta.target()))
-        .with_max_level_hint(tracing::level_filters::LevelFilter::INFO);
+    let hint = if measuring {
+        LevelFilter::DEBUG
+    } else {
+        LevelFilter::INFO
+    };
+    let filter = tracing_subscriber::filter::filter_fn(move |meta| {
+        if measuring {
+            shown_measuring(meta.level(), meta.target())
+        } else {
+            shown(meta.level(), meta.target())
+        }
+    })
+    .with_max_level_hint(hint);
     tracing_subscriber::registry().with(filter).with(
         tracing_subscriber::fmt::layer()
             .with_writer(writer)
@@ -157,11 +198,33 @@ fn shown(level: &tracing::Level, target: &str) -> bool {
 
 /// Whether `target` is one of `updater::QUIET_LOG_TARGETS` or a module under one.
 fn quiet(target: &str) -> bool {
-    crate::updater::QUIET_LOG_TARGETS.iter().any(|name| {
+    under_any(crate::updater::QUIET_LOG_TARGETS, target)
+}
+
+/// Whether `target` is one of `names` or a module under one.
+fn under_any(names: &[&str], target: &str) -> bool {
+    names.iter().any(|name| {
         target
             .strip_prefix(name)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
     })
+}
+
+/// MEASURING BRANCH, never merged: the crates that set up and drive the
+/// window's OpenGL, whose DEBUG records the measuring log shows.
+const GL_STACK: &[&str] = &[
+    "eframe",
+    "egui_glow",
+    "egui_winit",
+    "glutin",
+    "glutin_winit",
+    "winit",
+];
+
+/// MEASURING BRANCH, never merged: what [`shown`] shows, and the GL
+/// stack's records at DEBUG and above.
+fn shown_measuring(level: &tracing::Level, target: &str) -> bool {
+    shown(level, target) || (*level <= tracing::Level::DEBUG && under_any(GL_STACK, target))
 }
 
 /// Logs each step of `hardened`: `info` for one done or skipped, `warn`
@@ -2029,6 +2092,81 @@ mod tests {
         for target in &quiet {
             assert!(!text.contains(target.as_str()), "{target}: {text}");
         }
+    }
+
+    /// MEASURING BRANCH, never merged: only the variable's value "1" turns
+    /// the measuring on.
+    #[test]
+    fn only_the_value_1_turns_the_measuring_on() {
+        assert!(measuring_from(Some(std::ffi::OsStr::new("1"))));
+        for value in ["0", "", "true", "1 ", "yes"] {
+            assert!(
+                !measuring_from(Some(std::ffi::OsStr::new(value))),
+                "{value:?}"
+            );
+        }
+        assert!(!measuring_from(None));
+    }
+
+    /// MEASURING BRANCH, never merged: the GL stack's crates at DEBUG and
+    /// above, and nothing else beyond what `shown` shows.
+    #[test]
+    fn the_measuring_log_shows_the_gl_stack_at_debug() {
+        assert!(shown_measuring(&Level::DEBUG, "egui_glow::painter"));
+        assert!(!shown_measuring(&Level::TRACE, "egui_glow"));
+        assert!(!shown_measuring(&Level::DEBUG, "garim_app::x"));
+        for name in crate::updater::QUIET_LOG_TARGETS {
+            assert!(!shown_measuring(&Level::ERROR, name), "{name}");
+            assert!(!shown_measuring(&Level::DEBUG, name), "{name}");
+        }
+        assert!(shown_measuring(&Level::INFO, "garim_app::keeper"));
+        assert!(!shown_measuring(&Level::DEBUG, "eframex"));
+        for name in [
+            "eframe",
+            "eframe::native::glow_integration",
+            "egui_winit",
+            "glutin",
+            "glutin_winit",
+            "winit::platform_impl",
+        ] {
+            assert!(shown_measuring(&Level::DEBUG, name), "{name}");
+        }
+    }
+
+    /// MEASURING BRANCH, never merged: with the measuring on, a bridged
+    /// DEBUG record of the GL stack is enabled and the hint is DEBUG.
+    #[test]
+    fn the_measuring_subscriber_enables_the_gl_stacks_debug_records() {
+        let dispatch = tracing::Dispatch::new(subscriber_with(std::io::sink, true));
+        let asked = |target: &str, level| {
+            dispatch.enabled(&tracing::Metadata::new(
+                "log record",
+                target,
+                level,
+                None,
+                None,
+                None,
+                tracing::field::FieldSet::new(&["message"], tracing::callsite::Identifier(&BRIDGE)),
+                tracing::metadata::Kind::EVENT,
+            ))
+        };
+        assert!(asked("egui_glow::painter", Level::DEBUG));
+        assert!(!asked("garim_app::keeper", Level::DEBUG));
+        assert_eq!(
+            tracing::Subscriber::max_level_hint(&subscriber_with(std::io::sink, true)),
+            Some(LevelFilter::DEBUG)
+        );
+        let plain = tracing::Dispatch::new(subscriber(std::io::sink));
+        assert!(!plain.enabled(&tracing::Metadata::new(
+            "log record",
+            "egui_glow::painter",
+            Level::DEBUG,
+            None,
+            None,
+            None,
+            tracing::field::FieldSet::new(&["message"], tracing::callsite::Identifier(&BRIDGE)),
+            tracing::metadata::Kind::EVENT,
+        )));
     }
 
     #[test]

@@ -1911,6 +1911,9 @@ struct App {
     /// Whether a drawn `ui` ran since the last `logic`; when not, `logic`
     /// tells the tray, so a pass without `ui` never leaves it behind.
     ui_ran: bool,
+    /// MEASURING BRANCH, never merged: the back buffer's reads, only with
+    /// `GARIM_MEASURE_BACK_BUFFER=1` (`start::measuring_back_buffer`).
+    back_buffer: Option<back_buffer::BackBuffer>,
     /// The quit question, while it is open.
     quit_question: Option<QuitQuestion>,
     /// The confirmation before 그대로 보여주기, on Settings only; never open
@@ -2400,6 +2403,8 @@ impl App {
             quitting: false,
             exit_wait: EXIT_WAIT,
             ui_ran: false,
+            back_buffer: crate::start::measuring_back_buffer()
+                .then(back_buffer::BackBuffer::default),
             quit_question: None,
             confirm: None,
             refocus_face_lost: false,
@@ -4468,6 +4473,10 @@ impl App {
             }
             // Set again only by a drawing of the main screen in this pass.
             self.main_seen = None;
+            // MEASURING BRANCH, never merged.
+            if let Some(reads) = &self.back_buffer {
+                reads.arm(ui.ctx());
+            }
             match (self.screen, self.setup()) {
                 // A setup step shows on the main screen; the picker leaves
                 // for it, so it never holds the preview then.
@@ -4501,6 +4510,10 @@ impl App {
             }
             self.ui_ran = true;
             self.focused_at_end = ui.ctx().memory(|memory| memory.focused());
+            // MEASURING BRANCH, never merged.
+            if let Some(reads) = &mut self.back_buffer {
+                reads.drawn(ui.ctx());
+            }
         }
     }
 
@@ -5858,6 +5871,9 @@ fn paint(
 ) -> (BarOutput, MainOutput, ControlsOutput) {
     chrome::frame(ui, system);
     let bar = chrome::top_bar(ui, system, strings, Bar::Main);
+    // MEASURING BRANCH, never merged: the bar's rect, the only thing laid
+    // out in `ui` so far.
+    let bar_rect = ui.min_rect();
     chrome::resize_zones(ui, system);
     let (main, output) = block(ui, system, |ui| {
         let main = main_view(ui, shown, system, strings);
@@ -5872,6 +5888,8 @@ fn paint(
         );
         (main, output)
     });
+    // MEASURING BRANCH, never merged: does nothing unless armed.
+    back_buffer::note(ui, bar_rect, ui.min_rect());
     (bar, main, output)
 }
 
@@ -6247,6 +6265,7 @@ impl eframe::App for App {
     }
 }
 
+mod back_buffer;
 mod install;
 mod own;
 
