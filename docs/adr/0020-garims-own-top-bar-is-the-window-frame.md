@@ -121,3 +121,74 @@ is the operating system's".
 - Lenny, a borderless egui window of the same size
   ([`desktop/src/main.rs`](https://github.com/spizganed/Lenny/blob/763f169b/desktop/src/main.rs),
   L36-38).
+
+## Amendment of 2026-12-22: on Windows the window is made without winit's "undecorated shadow"
+
+(Entered by the coordinator; wording to be reviewed by the maintainer.)
+
+**What was found.** On Windows Garim's window, as this ADR makes it
+(undecorated, transparent), was not shown by a hardware OpenGL driver: in
+the Windows 11 guest, on VMware's accelerated OpenGL (SVGA3D, Mesa 24.1's
+WGL), the host started, stayed and made its window, and the window showed
+nothing: its outline with the desktop through it, or black when made
+opaque. Until that day the window had been seen drawn on Windows only by
+Mesa's softpipe and, in a trial, by wgpu on WARP.
+
+**The cause.** egui-winit 0.37.0 sets winit's "undecorated shadow" for
+every undecorated window that is not fullscreen
+(`egui-winit/src/lib.rs:2451-2453`; since egui 0.35, pull request #8169);
+winit 0.30.13 then answers `WM_NCCALCSIZE` by moving the client rectangle
+down one pixel (`event_loop.rs:1162-1199`), so the client area's last row
+lies one pixel below the window. Two proofs: a plain C WGL program with
+none of Garim's libraries: a client rectangle one pixel below the window,
+alone, gives the black window, and all of winit's other pieces without it
+are shown; and Garim's own undecorated, transparent window with the flag
+cleared is drawn on that driver with nothing added (measuring build
+1b2a7ec5; the host's back buffer, read after the paint and before the
+swap, held what was painted in every run, with and without the flag). Why
+one pixel hides the whole picture is inferred, not shown: Mesa's WGL
+frontend hands the hardware winsys the window-relative client rectangle
+for the compositor's shared surface; softpipe presents through GDI and was
+never affected. How many real machines' drivers behave so is not known:
+it was seen on one driver, and the mechanism is not specific to it.
+
+**The decision.** On Windows, Garim clears the flag: winit's public, safe
+`WindowExtWindows::set_undecorated_shadow(false)` on the window eframe
+hands the creator (`CreationContext::winit_window()`), once, before the
+first frame. No `unsafe`, no call of Garim's own into the system. The
+manifest gains `winit.workspace = true` under `garim-app`'s Windows target
+table: a second use of a crate already named and locked (it serves a
+macOS option); the lock does not change. Nothing in Garim sets the flag
+again: Garim sends no `Decorations` command and opens no second viewport,
+and a test holds that; the lock's egui-winit version is pinned by a test
+so that an upgrade is looked at.
+
+**What is lost.** The system's drop shadow round the window on Windows,
+and with it the one-pixel line at the top (egui #8399). The window then
+has no edge of its own: over a white background its outline cannot be
+seen. A stroke of Garim's own inside the rounded shape is a change of its
+own, made right after this one. The corners: egui #8750, cited above for
+the system's frame showing through the transparent corners, is this same
+switch; with the flag cleared the guest showed Garim's own rounded corners
+with the background through them and no system frame.
+
+**Considered and not taken.** An opaque window on Windows (built as a
+measuring mode first: black on that driver, so it would have fixed
+nothing); a decorated window with the system's title bar (the one
+configuration seen presenting before the cause was known; it would give up
+this ADR's top bar on Windows; not needed once the flag can be cleared);
+an upstream change in egui-winit (honouring `with_has_shadow(false)` on
+Windows) and waiting for a release; undoing the shift through the raw
+window handle (a window procedure of Garim's own: new `unsafe`, fragile).
+Detection was read and found impossible: the swap reports success, and no
+cheap, reliable signal tells the host that its window is not presented.
+
+**Precedent.** GLFW treats transparency as a hint and drops it in a known
+bad case (glfw#1237); the upstream reports for real drivers describe black
+or opaque transparent GL windows (glfw#2924, #1391, #2731; egui#3551,
+#4451), none an unseen one; no report matches "painted, not shown,
+undecorated only, hardware only" (the searches are in the UI lane's note
+`windows-window-draws-nothing-2026-12-22.md`).
+
+**Not verified.** A real x64 PC with a vendor's driver, before or after
+the change; the guest ran the x64 host under emulation on Windows on ARM.
