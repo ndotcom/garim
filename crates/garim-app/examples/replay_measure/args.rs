@@ -523,6 +523,26 @@ fn once(slot: &mut Option<String>, value: &str, flag: &str) -> Result<(), String
     Ok(())
 }
 
+/// MEASURING BRANCH, never merged: `--halo-stills <directory>` taken out
+/// of the words, so the rest parse as before: the directory the halo
+/// module writes its stills into (checked by `export::checked_dir` before
+/// the run). Refused when given twice or without a non-empty value.
+pub(crate) fn halo_stills(args: &[String]) -> Result<(Vec<String>, Option<String>), String> {
+    let (mut rest, mut dir) = (Vec::with_capacity(args.len()), None);
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        if word != "--halo-stills" {
+            rest.push(word.clone());
+            continue;
+        }
+        match words.next() {
+            Some(value) if !value.is_empty() => once(&mut dir, value, word)?,
+            _ => return Err("--halo-stills needs a directory".to_owned()),
+        }
+    }
+    Ok((rest, dir))
+}
+
 /// The arguments after the program name, checked; no file is read.
 pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     let [
@@ -793,6 +813,31 @@ fn frame_file(path: &str) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn owned(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| (*w).to_owned()).collect()
+    }
+
+    /// MEASURING BRANCH: `--halo-stills` and its value leave the words;
+    /// the rest keep their order.
+    #[test]
+    fn the_halo_stills_argument_is_taken_out_of_the_words() {
+        let words = owned(&["--fps", "30", "--halo-stills", "/x/y", "a.bgra"]);
+        let (rest, dir) = halo_stills(&words).unwrap();
+        assert_eq!(
+            (rest, dir),
+            (owned(&["--fps", "30", "a.bgra"]), Some("/x/y".to_owned()))
+        );
+        let none = owned(&["--fps", "30"]);
+        assert_eq!(halo_stills(&none).unwrap(), (none.clone(), None));
+        for bad in [
+            &["--halo-stills"][..],
+            &["--halo-stills", ""],
+            &["--halo-stills", "/a", "--halo-stills", "/b"],
+        ] {
+            assert!(halo_stills(&owned(bad)).is_err(), "{bad:?}");
+        }
+    }
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_owned).collect()

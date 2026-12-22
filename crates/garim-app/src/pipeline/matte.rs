@@ -996,6 +996,81 @@ impl<S: Segment> Taken<'_, S> {
     }
 }
 
+/// MEASURING BRANCH (`measure/blur-halo`), never merged: two hooks through
+/// which `replay_measure`'s halo module reads each matte step's raw
+/// probabilities and alpha, and the matte each sent composite was blended
+/// with. Plain function pointers, set once before the loop starts. With no
+/// hook set, each call site does one `OnceLock` read and nothing else.
+#[doc(hidden)]
+pub mod measure {
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
+    use garim_core::FrameStamp;
+    use garim_vision::{SEGMENT_MAX_LEN, SegmenterKind};
+
+    /// One matte step, as the step hook sees it.
+    pub struct Step<'a> {
+        /// The stamp of the frame the step was run on.
+        pub stamp: FrameStamp,
+        /// The model that ran.
+        pub kind: SegmenterKind,
+        /// The model's probabilities as it gave them, before the chain
+        /// (uncleaned, uneroded), the kind's length.
+        pub probabilities: &'a [f32],
+        /// The matte the chain made of them (close and erode, blur,
+        /// smoothstep), the kind's length.
+        pub alpha: &'a [u8],
+    }
+
+    /// Called on the matte thread for every step that answered.
+    pub type StepHook = fn(&Step<'_>);
+    /// Called on the output thread for every composed frame that was sent
+    /// with a matte and did not stand on a kept frame: the frame's stamp,
+    /// then the stamp of the matte it was blended with.
+    pub type AgeHook = fn(FrameStamp, FrameStamp);
+
+    static STEP: OnceLock<StepHook> = OnceLock::new();
+    static AGE: OnceLock<AgeHook> = OnceLock::new();
+
+    /// Sets both hooks, once, before any loop starts; a second call is
+    /// ignored.
+    pub fn set_hooks(step: StepHook, age: AgeHook) {
+        let _ = STEP.set(step);
+        let _ = AGE.set(age);
+    }
+
+    pub(in crate::pipeline) fn step_hook() -> Option<StepHook> {
+        STEP.get().copied()
+    }
+
+    pub(in crate::pipeline) fn age_hook() -> Option<AgeHook> {
+        AGE.get().copied()
+    }
+
+    /// The step hook's copy of the raw probabilities: the measuring
+    /// module's own buffer, so the product's `MatteBuffers` is unchanged.
+    static RAW: Mutex<Vec<f32>> = Mutex::new(Vec::new());
+
+    /// Copies `probabilities` (cut to `SEGMENT_MAX_LEN`) into the kept
+    /// buffer and returns it locked; sized once, on the first call. A
+    /// poisoned lock (a hook that panicked) is entered through its value.
+    pub(super) fn keep_raw(probabilities: &[f32]) -> MutexGuard<'static, Vec<f32>> {
+        let mut raw = RAW.lock().unwrap_or_else(PoisonError::into_inner);
+        if raw.len() < SEGMENT_MAX_LEN {
+            raw.resize(SEGMENT_MAX_LEN, 0.0);
+        }
+        let length = probabilities.len().min(SEGMENT_MAX_LEN);
+        raw[..length].copy_from_slice(&probabilities[..length]);
+        raw
+    }
+
+    /// The kept buffer's length: zero until a step hook first copied.
+    #[cfg(test)]
+    pub(super) fn kept_len() -> usize {
+        RAW.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+}
+
 /// Makes the matte of `stamp`'s frame from this run's probabilities and
 /// stores it: the probabilities are closed and eroded in place
 /// ([`close_then_erode`]: the outline one texel inside the person, so the
@@ -1014,6 +1089,10 @@ fn matte_and_store(
 ) {
     after_run_seam();
     let length = kind.len();
+    // MEASURING BRANCH: the raw plane is copied before the chain, which
+    // works in place, only while a step hook is set.
+    let measuring = measure::step_hook()
+        .map(|hook| (hook, measure::keep_raw(&buffers.probabilities[..length])));
     close_then_erode(
         &mut buffers.probabilities[..length],
         kind.width(),
@@ -1030,6 +1109,14 @@ fn matte_and_store(
         work.alpha_mut(),
         smoothstep_bounds(kind),
     );
+    if let Some((hook, raw)) = measuring {
+        hook(&measure::Step {
+            stamp,
+            kind,
+            probabilities: &raw[..length],
+            alpha: &work.alpha()[..length],
+        });
+    }
     work.commit(stamp);
     store.put(work, store_count);
 }
@@ -3263,5 +3350,85 @@ mod tests {
         let runs = link.runs.snapshot();
         let noted = runs.map(|kind| kind.iter().sum::<u64>());
         assert_eq!(noted, [u64::from(successes[0]) + 1, 0], "{runs:?}");
+    }
+
+    // --- MEASURING BRANCH, never merged: the step hook ---
+    //
+    // The hooks are process-wide and set once: these tests rely on
+    // nextest's process per test (the project's runner); under `cargo test`
+    // in one process one test may see another's hook.
+
+    /// What the step hook saw of the hook test's own step.
+    static SEEN: Mutex<Option<(Vec<f32>, Vec<u8>)>> = Mutex::new(None);
+
+    /// The hook test's step: a sequence no other test of this module uses.
+    const HOOK_SEQUENCE: u64 = 4_242;
+
+    fn record_step(step: &measure::Step<'_>) {
+        if step.stamp.sequence() == HOOK_SEQUENCE && step.kind == SegmenterKind::Landscape {
+            *SEEN.lock().unwrap() = Some((step.probabilities.to_vec(), step.alpha.to_vec()));
+        }
+    }
+
+    /// The texel of the raw step: p is 0 left of it and 1 from it on.
+    const STEP_AT: usize = 100;
+
+    /// A landscape plane with a raw vertical step at [`STEP_AT`].
+    fn raw_step() -> Vec<f32> {
+        let kind = SegmenterKind::Landscape;
+        (0..kind.len())
+            .map(|i| f32::from(u8::from(i % kind.width() >= STEP_AT)))
+            .collect()
+    }
+
+    /// With a step hook set, the hook gets the run's probabilities as the
+    /// model gave them (the plane the chain erodes in place is not the one
+    /// handed) and the alpha the whole chain made. On a middle row of a raw
+    /// step at i0: the close keeps the step, the two erosions move it to
+    /// i0 + 1; the 1-2-1 blur gives p(i0) = (0 + 0 + 1) / 4 = 0.25 and
+    /// p(i0 + 1) = (0 + 2 + 1) / 4 = 0.75; the smoothstep (0.30, 0.55)
+    /// makes alpha 0 at i0 - 1 and i0 and 255 at i0 + 1 and i0 + 2: the
+    /// bytes the halo module's tests hand in for such a step.
+    #[test]
+    fn the_step_hook_is_handed_the_raw_plane_and_the_chains_alpha() {
+        let kind = SegmenterKind::Landscape;
+        let n = kind.len();
+        let raw = raw_step();
+        measure::set_hooks(record_step, |_, _| {});
+        let store = MatteStore::new().unwrap();
+        let mut buffers = MatteBuffers::new().unwrap();
+        buffers.probabilities[..n].copy_from_slice(&raw);
+        let count = store.count();
+        matte_and_store(&mut buffers, &store, stamp(1, HOOK_SEQUENCE), kind, count);
+        let (seen_p, seen_alpha) = SEEN.lock().unwrap().take().expect("the hook ran");
+        assert_ne!(buffers.probabilities[..n], raw[..], "premise: eroded");
+        assert_eq!(seen_p, raw, "the raw plane, uneroded");
+        let mut chained = raw.clone();
+        close_then_erode(&mut chained, kind.width(), kind.height());
+        blur_probabilities(&mut chained, kind.width(), kind.height());
+        let mut alpha = vec![0u8; n];
+        matte_alpha(&chained, &mut alpha, smoothstep_bounds(kind));
+        assert_eq!(seen_alpha, alpha, "the chain's alpha");
+        let row = kind.height() / 2 * kind.width();
+        let at = |x: usize| seen_alpha[row + x];
+        let around = [
+            at(STEP_AT - 1),
+            at(STEP_AT),
+            at(STEP_AT + 1),
+            at(STEP_AT + 2),
+        ];
+        assert_eq!(around, [0, 0, 255, 255]);
+    }
+
+    /// With no step hook set, the measuring buffer is never touched.
+    #[test]
+    fn without_a_step_hook_nothing_is_copied() {
+        assert!(measure::step_hook().is_none(), "premise: a fresh process");
+        let kind = SegmenterKind::Landscape;
+        let store = MatteStore::new().unwrap();
+        let mut buffers = MatteBuffers::new().unwrap();
+        buffers.probabilities[..kind.len()].copy_from_slice(&raw_step());
+        matte_and_store(&mut buffers, &store, stamp(1, 1), kind, store.count());
+        assert_eq!(measure::kept_len(), 0);
     }
 }

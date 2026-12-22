@@ -86,6 +86,9 @@ use garim_vision::{Detection, LandmarkCrop, SEGMENT_MAX_INPUT_LEN, SegmenterKind
 use crate::platform::{self, LoopThread};
 use handoff::Slot;
 pub use landmarks::{LandmarkSource, landmark_factory, landmark_factory_or_none};
+/// MEASURING BRANCH (`measure/blur-halo`), never merged.
+#[doc(hidden)]
+pub use matte::measure as matte_measure;
 use preview::PreviewTap;
 pub use preview::{MaskHint, Preview, PreviewImage, PreviewReader, PreviewStop};
 pub use segment::{

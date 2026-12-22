@@ -953,6 +953,7 @@ where
                 }
                 self.note_mask(seen.is_some_and(|seen| seen.masked));
                 self.note_matte(effect_on, pair, seen.is_some_and(|seen| seen.matte));
+                self.note_blend(pair, had, &result, seen);
                 // A pair refused by check 2 is counted as composed and not
                 // sent, and leaves the published state as it was.
                 self.note_sent(context, pair, taken, result, seen);
@@ -973,6 +974,31 @@ where
                 self.mask_shown = false;
                 self.note_matte(effect_on, pair, false);
             }
+        }
+    }
+
+    /// MEASURING BRANCH, never merged: for a composite that was sent,
+    /// offered a matte and did not stand on a kept frame, hands the age
+    /// hook, when one is set, the frame's stamp and the stamp of the matte
+    /// copy `had` names (`send_pair` clears the copy only at its next call).
+    /// With no hook set it reads one `OnceLock` and returns.
+    fn note_blend(
+        &self,
+        pair: &Pair,
+        had: Option<usize>,
+        result: &Result<SendOutcome, StageError>,
+        seen: Option<Seen>,
+    ) {
+        let Some(hook) = super::matte::measure::age_hook() else {
+            return;
+        };
+        if *result != Ok(SendOutcome::Sent) || !seen.is_some_and(|s| s.matte && !s.stood) {
+            return;
+        }
+        let frame = pair.frame.as_ref().ok().map(PooledFrame::stamp);
+        let matte = had.and_then(|i| self.matte.get(i)).and_then(Matte::stamp);
+        if let (Some(frame), Some(matte)) = (frame, matte) {
+            hook(frame, matte);
         }
     }
 
@@ -3756,6 +3782,50 @@ mod tests {
         let lost = [(200, Offer::Skip), (300, Offer::Without)];
         assert_eq!(gaps_after(&mut rig, &mut output, &lost), 1);
         assert_eq!(rig.status().timing.matte_ages, before.timing.matte_ages);
+    }
+
+    // --- MEASURING BRANCH, never merged: the age hook ---
+    //
+    // The hooks are process-wide and set once: this test relies on
+    // nextest's process per test (the project's runner).
+
+    /// The (frame, matte) sequences the age hook was handed.
+    static AGES: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+    fn record_age(frame: garim_core::FrameStamp, matte: garim_core::FrameStamp) {
+        lock(&AGES).push((frame.sequence(), matte.sequence()));
+    }
+
+    /// Called once for a composed frame sent with a matte, with the frame's
+    /// stamp and the stamp of the matte it was blended with (a frame
+    /// offered an older matte names that matte); not for a neutral plan
+    /// with a matte stored, a frame without a matte, or a frame the driver
+    /// did not take.
+    #[test]
+    fn the_age_hook_is_handed_the_blended_mattes_stamp_only_for_a_sent_frame() {
+        super::super::matte::measure::set_hooks(|_| {}, record_age);
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let mut output = records_output(&context, Arc::clone(&rig.offered));
+        let own = rig.pair(0, PolicyOutput::Covered);
+        rig.put(stamp_of(&own), 200);
+        output.send_pair(&context, &own);
+        let older = rig.pair(33, PolicyOutput::Covered);
+        output.send_pair(&context, &older);
+        let (own, older) = (stamp_of(&own).sequence(), stamp_of(&older).sequence());
+        drop(rig.pair(66, PolicyOutput::Covered));
+        let fresh_generation = Frames::new(rig.context.size);
+        rig.frames = fresh_generation;
+        output.send_pair(&context, &rig.pair(100, PolicyOutput::Covered));
+        let neutral = rig.pair(133, PolicyOutput::Neutral);
+        rig.put(stamp_of(&neutral), 200);
+        output.send_pair(&context, &neutral);
+        output.camera.set_room(false);
+        let refused = rig.pair(166, PolicyOutput::Covered);
+        rig.put(stamp_of(&refused), 200);
+        output.send_pair(&context, &refused);
+        assert_eq!(rig.status().not_sent, 1, "premise: not taken");
+        assert_eq!(*lock(&AGES), [(own, own), (older, own)]);
     }
 
     /// "Offered" is the matte's presence, not a composite drawn: a whole

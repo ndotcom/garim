@@ -1,0 +1,431 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The frame-size planes one measured frame needs, made from the product's
+//! matte and the step's raw probabilities: the alpha the product blends
+//! with and the candidates' weight planes (with the matte dilated by one
+//! and two texels), and the eight candidates themselves.
+
+use super::blur::{self, Form, Grid, Placement, Small};
+
+/// A matte or a probability field: its values, width and height.
+pub(super) type Field<'a, T> = (&'a [T], usize, usize);
+
+/// One candidate form of the backdrop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Candidate {
+    pub(super) name: &'static str,
+    pub(super) form: Form,
+    pub(super) placement: Placement,
+    /// Texels the matte is dilated by before its weights are made.
+    pub(super) dilation: usize,
+}
+
+const fn candidate(
+    name: &'static str,
+    form: Form,
+    placement: Placement,
+    dilation: usize,
+) -> Candidate {
+    Candidate {
+        name,
+        form,
+        placement,
+        dilation,
+    }
+}
+
+/// The eight candidates, in the order every output line uses.
+pub(super) const CANDIDATES: [Candidate; 8] = [
+    candidate("today", Form::Today, Placement::Tile, 0),
+    candidate("cf-tile", Form::CentreFill, Placement::Tile, 0),
+    candidate("cf-pixel", Form::CentreFill, Placement::Pixel, 0),
+    candidate("cf-pixel+1", Form::CentreFill, Placement::Pixel, 1),
+    candidate("nc-tile", Form::Normalised, Placement::Tile, 0),
+    candidate("nc-pixel", Form::Normalised, Placement::Pixel, 0),
+    candidate("nc-pixel+1", Form::Normalised, Placement::Pixel, 1),
+    candidate("nc-pixel+2", Form::Normalised, Placement::Pixel, 2),
+];
+
+/// The product's alpha at frame size and the candidates' weights.
+pub(super) struct Weights {
+    /// `A`: the matte scaled by the product's own scaling, bytes.
+    pub(super) alpha: Vec<u8>,
+    /// `1 - A_d / 255` for the matte dilated `d` = 0, 1, 2 texels; the
+    /// first is also the seen factor `v`.
+    pub(super) by_dilation: [Vec<f64>; 3],
+}
+
+impl Weights {
+    /// `None` when the matte's length does not fit its sizes.
+    pub(super) fn new(grid: &Grid, matte: Field<'_, u8>) -> Option<Weights> {
+        let (alpha, width, height) = matte;
+        let once = dilated(alpha, width, height);
+        let twice = dilated(&once, width, height);
+        let scaled = |m: &[u8]| scaled_alpha(grid, (m, width, height));
+        let weight = |a: &[u8]| a.iter().map(|&v| 1.0 - f64::from(v) / 255.0).collect();
+        let a0 = scaled(alpha)?;
+        let by_dilation = [
+            weight(&a0),
+            weight(&scaled(&once)?),
+            weight(&scaled(&twice)?),
+        ];
+        Some(Weights {
+            alpha: a0,
+            by_dilation,
+        })
+    }
+
+    /// The seen factor `v = 1 - A / 255` at pixel `p`.
+    pub(super) fn seen(&self, p: usize) -> f64 {
+        self.by_dilation[0][p]
+    }
+}
+
+/// `alpha` under a 3 x 3 maximum at matte resolution, edges clamped.
+pub(super) fn dilated(alpha: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let near = |i: usize, len: usize| i.saturating_sub(1)..=(i + 1).min(len - 1);
+    (0..width * height)
+        .map(|n| {
+            let (x, y) = (n % width, n / width);
+            near(y, height)
+                .flat_map(|j| near(x, width).map(move |i| alpha[j * width + i]))
+                .max()
+                .unwrap_or(0)
+        })
+        .collect()
+}
+
+/// A matte scaled to the frame by the product's own scaling
+/// (`garim_render::scale_matte_to_plane`, the compositor's taps and
+/// rounding).
+pub(super) fn scaled_alpha(grid: &Grid, matte: Field<'_, u8>) -> Option<Vec<u8>> {
+    let mut plane = vec![0; grid.pixels()];
+    garim_render::scale_matte_to_plane(matte, (grid.width, grid.height), &mut plane)?;
+    Some(plane)
+}
+
+impl Candidate {
+    /// This candidate's DOWN and PASSES over `plane`.
+    pub(super) fn run(&self, grid: &Grid, weights: &Weights, plane: &[f64]) -> Small {
+        let w = &weights.by_dilation[self.dilation];
+        blur::run(grid, plane, w, self.form, self.placement)
+    }
+}
+
+/// The candidate called `name`.
+#[cfg(test)]
+pub(super) fn named(name: &str) -> Candidate {
+    CANDIDATES
+        .into_iter()
+        .find(|c| c.name == name)
+        .unwrap_or_else(|| panic!("no candidate {name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::blur::Up;
+    use super::*;
+
+    fn plane_of(grid: &Grid, f: impl Fn(usize, usize) -> f64) -> Vec<f64> {
+        (0..grid.pixels())
+            .map(|p| f(p % grid.width, p / grid.width))
+            .collect()
+    }
+
+    /// A one-row-of-tiles frame (160 x 16 at factor 16: ten tiles) over a
+    /// 32 x 4 matte: frame x reads matte texel x / 5, the landscape
+    /// model's pitch; every row is the same.
+    fn step_grid() -> Grid {
+        Grid::new(160, 16, 16)
+    }
+
+    /// The 32 x 4 matte that is 0 up to texel `last_zero` and 255 after.
+    fn matte_step(last_zero: usize) -> Vec<u8> {
+        (0..32 * 4)
+            .map(|i| if i % 32 <= last_zero { 0 } else { 255 })
+            .collect()
+    }
+
+    /// `name`'s share of the person (indicator `person`) at `(x, y)`.
+    fn share(grid: &Grid, weights: &Weights, name: &str, person: &[f64], x: usize) -> f64 {
+        let small = named(name).run(grid, weights, person);
+        Up::new(grid).at(&small.values, x, grid.height / 2)
+    }
+
+    #[test]
+    fn with_no_person_every_candidate_is_today() {
+        let grid = Grid::new(40, 24, 4);
+        let weights = Weights::new(&grid, (&[0; 48], 8, 6)).unwrap();
+        let plane = plane_of(&grid, |x, y| ((x * 37 + y * 11) % 23) as f64);
+        let today = named("today").run(&grid, &weights, &plane).values;
+        for candidate in CANDIDATES {
+            let values = candidate.run(&grid, &weights, &plane).values;
+            let worst = values
+                .iter()
+                .zip(&today)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f64::max);
+            assert!(worst <= 1e-9, "{}: {worst}", candidate.name);
+        }
+    }
+
+    #[test]
+    fn a_frame_of_one_colour_stays_that_colour() {
+        let grid = Grid::new(40, 24, 4);
+        let matte: Vec<u8> = (0..48u32).map(|i| (i * 53 % 256) as u8).collect();
+        let weights = Weights::new(&grid, (&matte, 8, 6)).unwrap();
+        let plane = vec![7.0; grid.pixels()];
+        let up = Up::new(&grid);
+        for candidate in CANDIDATES {
+            let small = candidate.run(&grid, &weights, &plane);
+            let worst = (0..grid.pixels())
+                .map(|p| (up.at(&small.values, p % 40, p / 40) - 7.0).abs())
+                .fold(0.0, f64::max);
+            assert!(worst <= 1e-9, "{}: {worst}", candidate.name);
+        }
+    }
+
+    /// A 7 x 7 matte: one 255 texel (a strand) at (3, 3) grows to the 3 x 3
+    /// block around it; a diagonal edge (255 where x >= y) moves to
+    /// x >= y - 2 (a texel is 255 when some neighbour within one step on
+    /// each axis has x' >= y', the most generous being x + 1 >= y - 1),
+    /// with the edges clamped.
+    #[test]
+    fn the_dilation_is_three_by_three() {
+        let mut strand = vec![0u8; 49];
+        strand[3 * 7 + 3] = 255;
+        let grown = dilated(&strand, 7, 7);
+        for y in 0..7 {
+            for x in 0..7 {
+                let inside = (2..=4).contains(&x) && (2..=4).contains(&y);
+                assert_eq!(grown[y * 7 + x], if inside { 255 } else { 0 }, "{x} {y}");
+            }
+        }
+        let diagonal: Vec<u8> = (0..49)
+            .map(|i| if i % 7 >= i / 7 { 255 } else { 0 })
+            .collect();
+        let grown = dilated(&diagonal, 7, 7);
+        for y in 0..7 {
+            for x in 0..7 {
+                let expected = if x + 2 >= y { 255 } else { 0 };
+                assert_eq!(grown[y * 7 + x], expected, "{x} {y}");
+            }
+        }
+    }
+
+    /// A raw step at texel i0 = 10 (p = 1 from texel 10): the person (T1)
+    /// is x >= 5 i0 - 2 = 48, where the scaled p first reaches 0.6. The
+    /// chain's matte is 0 up to i0 and 255 from i0 + 1 (pinned against the
+    /// product's chain by `pipeline::matte`'s hook test). Through the
+    /// product's scaling (x reads texel x / 5 with weight (x mod 5) x 51.2
+    /// rounded down, blended `(a (256 - w) + b w + 128) >> 8`) the ramp is
+    /// 51, 102, 152, 203 at x = 51 to 54, so the person's weights at
+    /// x = 48 .. 54 are 1, 1, 1, 204/255, 153/255, 103/255, 52/255, then 0.
+    /// Dilated once (255 from texel 10): x = 48, 49 have 103/255, 52/255,
+    /// then 0. Dilated twice (255 from texel 9): 0 from x = 45 on.
+    ///
+    /// The person is tiles 3 to 9; tiles 0 to 2 are background (weight 1,
+    /// colour 0). Per tile the weight is the mean over 16 columns; tile 3's
+    /// undilated weight is a = (3 + 512/255) / 16 = 1277/4080, once
+    /// dilated (155/255) / 16 = 155/4080, and tile 2's once dilated weight
+    /// (14 + 357/255) / 16 = 3927/4080. Every person tile's colour is 1.
+    ///
+    /// TODAY's passes (one row: vertical passes are the identity), worked
+    /// by hand in units of 1/625 after four rounds on ten texels:
+    /// the impulse at texel 3 gives r = [73, 79, 84, 86, 80, ...]
+    /// (rounds [0,1,1,1,1,1,0..], [2,3,4,5,4,3,2,1,0,0],
+    /// [13,16,18,19,18,15,10,6,3,1]); at texel 2, h2 = [121, 115, 105, 90,
+    /// ...] (rounds [1,1,1,1,1,0..], [5,5,5,4,3,2,1,0..],
+    /// [25,24,22,19,15,10,6,3,1,0]); the step [1,1,1,0,..] gives
+    /// q = [460, 413, 348, 268, ...] (rounds [5,4,3,2,1,0..],
+    /// [22,19,15,10,6,3,1,0..], [100,88,72,53,35,20,10,4,1,0]).
+    ///
+    /// Pixel x = 47 (one pixel outside T1) reads texels 2 and 3 at 17/32
+    /// and 15/32 (offset 2 x 47 + 1 - 16 = 79 = 2 x 32 + 15).
+    ///
+    /// nc-pixel: N = a r, D = q + a r: s_i = 1277 r_i / (4080 q_i + 1277 r_i).
+    /// nc-pixel+1: N = (155/4080) r, D = q - (153/4080) h2 + (155/4080) r:
+    /// s_i = 155 r_i / (4080 q_i - 153 h2_i + 155 r_i).
+    /// nc-pixel+2: no person pixel has weight: N = 0, D > 0: 0.
+    /// cf-pixel with weights [1, 1, 1, a, 0, ..] and colours [0, 0, 0, 1, ..]:
+    /// out1 = (2 c0 + (2 - a) c1 + c2 + a c3) / 5, out2 = (c0 + c1 +
+    /// (3 - a) c2 + a c3) / 5, out3 = (c1 + c2 + 3 c3) / 5, out0 =
+    /// (3 c0 + c1 + c2) / 5, out4 = (c2 + a c3 + (4 - a) c4) / 5; in units
+    /// of 1/5^k:
+    /// round 1 [0, a, a, 3, 4, 5, ..]; round 2 [2a, 6a - a^2, 7a - a^2,
+    /// 9 + 2a, 16, ..]; round 3 [19a - 2a^2, 32a - 7a^2 + a^3,
+    /// 38a - 9a^2 + a^3, 27 + 19a - 2a^2, ..]; round 4 at texel 2:
+    /// 192a - 55a^2 + 11a^3 - a^4, at texel 3: 81 + 127a - 22a^2 + 2a^3
+    /// (over 625). With a = 1277/4080 these are .0880541 and .1898494, and
+    /// the share at x = 47 is (17 x .0880541 + 15 x .1898494) / 32 =
+    /// .1357707.
+    #[test]
+    fn a_raw_steps_matte_as_the_chain_makes_it() {
+        let grid = step_grid();
+        let weights = Weights::new(&grid, (&matte_step(10), 32, 4)).unwrap();
+        let row = 8 * 160;
+        let w = |d: usize, x: usize| weights.by_dilation[d][row + x];
+        let undilated = [1.0, 1.0, 1.0, 204.0, 153.0, 103.0, 52.0, 0.0];
+        for (k, want) in undilated.into_iter().enumerate() {
+            let want = if k < 3 { want } else { want / 255.0 };
+            assert!((w(0, 48 + k) - want).abs() < 1e-12, "x {}", 48 + k);
+        }
+        assert!((w(1, 48) - 103.0 / 255.0).abs() < 1e-12);
+        assert!((w(1, 49) - 52.0 / 255.0).abs() < 1e-12);
+        assert!((50..160).all(|x| w(1, x) == 0.0) && (45..160).all(|x| w(2, x) == 0.0));
+
+        let person = plane_of(&grid, |x, _| if x >= 48 { 1.0 } else { 0.0 });
+        let at47 = |s2: f64, s3: f64| (17.0 * s2 + 15.0 * s3) / 32.0;
+        let (r, h2, q) = ([84.0, 86.0], [105.0, 90.0], [348.0, 268.0]);
+        let nc0 = |i: usize| 1277.0 * r[i] / (4080.0 * q[i] + 1277.0 * r[i]);
+        let nc1 = |i: usize| 155.0 * r[i] / (4080.0 * q[i] - 153.0 * h2[i] + 155.0 * r[i]);
+        let a: f64 = 1277.0 / 4080.0;
+        let c2 = (192.0 * a - 55.0 * a.powi(2) + 11.0 * a.powi(3) - a.powi(4)) / 625.0;
+        let c3 = (81.0 + 127.0 * a - 22.0 * a.powi(2) + 2.0 * a.powi(3)) / 625.0;
+        let expected = [
+            ("nc-pixel", at47(nc0(0), nc0(1))),
+            ("nc-pixel+1", at47(nc1(0), nc1(1))),
+            ("cf-pixel", at47(c2, c3)),
+        ];
+        assert!((expected[2].1 - 0.1357707).abs() < 1e-6, "the hand value");
+        for (name, want) in expected {
+            let got = share(&grid, &weights, name, &person, 47);
+            assert!(
+                want > 0.0 && (got - want).abs() < 1e-12,
+                "{name}: {got} {want}"
+            );
+        }
+        for x in 0..48 {
+            assert_eq!(share(&grid, &weights, "nc-pixel+2", &person, x), 0.0, "{x}");
+        }
+    }
+
+    /// A 48 x 16 frame at factor 16 (three tiles) over a 48 x 1 matte
+    /// (each frame column reads its own matte column, exactly): the person
+    /// is x >= 32 (tile 2), its matte soft: 128 on x = 32 .. 39, 255 on
+    /// 40 .. 47. Tile 2's weight is a = 8 (127/255) / 16 = 127/510, colour 1;
+    /// tiles 0, 1 weight 1, colour 0.
+    ///
+    /// TODAY's passes on three texels (taps of texel 0: 0,0,0,1,2; of 1:
+    /// 0,0,1,2,2; of 2: 0,1,2,2,2): the impulse at texel 2 gives, in units
+    /// of 1/5^k, [1, 2, 3], [8, 10, 12], [46, 50, 54], h = [242, 250, 258]
+    /// over 625; the constant stays 1.
+    /// nc-pixel: N = a h, D = 1 - (1 - a) h: s_i = 127 h_i /
+    /// (318750 - 383 h_i) (times 510 above and below): s1 = 31750 / 223000,
+    /// s2 = 32766 / 219936.
+    /// cf-pixel, weights [1, 1, a], colours [0, 0, 1]: out0 = ((4 - a) c0 +
+    /// c1 + a c2) / 5, out1 = (2 c0 + (3 - 2a) c1 + 2a c2) / 5, out2 = (c0 +
+    /// c1 + 3 c2) / 5; four rounds give, over 625, texel 1:
+    /// 406a - 228a^2 + 88a^3 - 16a^4 and texel 2: 81 + 233a - 65a^2 + 9a^3
+    /// (at a = 1 these are TODAY's 250 and 258).
+    /// x = 31 reads texels 1 and 2 at 17/32 and 15/32; its seen factor is 1.
+    #[test]
+    fn a_soft_ramp_matte_lets_the_person_in() {
+        let grid = Grid::new(48, 16, 16);
+        let matte: Vec<u8> = (0..48)
+            .map(|x| match x {
+                0..32 => 0,
+                32..40 => 128,
+                _ => 255,
+            })
+            .collect();
+        let weights = Weights::new(&grid, (&matte, 48, 1)).unwrap();
+        let person = plane_of(&grid, |x, _| if x >= 32 { 1.0 } else { 0.0 });
+        let at31 = |s1: f64, s2: f64| (17.0 * s1 + 15.0 * s2) / 32.0;
+        let a: f64 = 127.0 / 510.0;
+        let c1 = (406.0 * a - 228.0 * a.powi(2) + 88.0 * a.powi(3) - 16.0 * a.powi(4)) / 625.0;
+        let c2 = (81.0 + 233.0 * a - 65.0 * a.powi(2) + 9.0 * a.powi(3)) / 625.0;
+        let expected = [
+            ("nc-pixel", at31(31750.0 / 223000.0, 32766.0 / 219936.0)),
+            ("cf-pixel", at31(c1, c2)),
+        ];
+        for (name, want) in expected {
+            let got = share(&grid, &weights, name, &person, 31);
+            assert!(
+                want > 0.0 && (got - want).abs() < 1e-12,
+                "{name}: {got} {want}"
+            );
+        }
+    }
+
+    /// The raw step's person (x >= 48) under a matte two texels inside it:
+    /// 0 up to texel 12, 255 from 13 (the ramp at x = 61 .. 64). Tile 3's
+    /// weight is (13 + 460/255) / 16 = 3775/4080, tile 4's (52/255) / 16 =
+    /// 52/4080, both colour 1. TODAY's passes (units of 1/625, worked as in
+    /// the raw step's test): the impulse at texel 4 gives [50, 60, 71, 81,
+    /// ...] (rounds [0,0,1,1,1,1,1,0..], [1,2,3,4,5,4,3,2,1,0],
+    /// [8,11,15,18,19,18,15,10,6,3]).
+    /// nc-pixel: s_i = (3775 r_i + 52 h4_i) / (4080 q_i + 3775 r_i +
+    /// 52 h4_i) with r = [84, 86], h4 = [71, 81], q = [348, 268] at texels
+    /// 2, 3.
+    /// cf-pixel+1: the matte dilated once is 255 from texel 12 (ramp at
+    /// x = 56 .. 59), tile 3's weight (8 + 512/255) / 16 = 2552/4080, tile
+    /// 4's 0: the raw step's structure, so its polynomials at a =
+    /// 2552/4080.
+    /// Every candidate lets some of the person in at x = 47.
+    #[test]
+    fn a_matte_two_texels_inside_the_person() {
+        let grid = step_grid();
+        let weights = Weights::new(&grid, (&matte_step(12), 32, 4)).unwrap();
+        let person = plane_of(&grid, |x, _| if x >= 48 { 1.0 } else { 0.0 });
+        let at47 = |s2: f64, s3: f64| (17.0 * s2 + 15.0 * s3) / 32.0;
+        let (r, h4, q) = ([84.0, 86.0], [71.0, 81.0], [348.0, 268.0]);
+        let nc = |i: usize| {
+            let n = 3775.0 * r[i] + 52.0 * h4[i];
+            n / (4080.0 * q[i] + n)
+        };
+        let a: f64 = 2552.0 / 4080.0;
+        let c2 = (192.0 * a - 55.0 * a.powi(2) + 11.0 * a.powi(3) - a.powi(4)) / 625.0;
+        let c3 = (81.0 + 127.0 * a - 22.0 * a.powi(2) + 2.0 * a.powi(3)) / 625.0;
+        let expected = [
+            ("nc-pixel", at47(nc(0), nc(1))),
+            ("cf-pixel+1", at47(c2, c3)),
+        ];
+        for (name, want) in expected {
+            let got = share(&grid, &weights, name, &person, 47);
+            assert!((got - want).abs() < 1e-12, "{name}: {got} {want}");
+        }
+        for candidate in CANDIDATES {
+            let got = share(&grid, &weights, candidate.name, &person, 47);
+            assert!(got > 0.0, "{}", candidate.name);
+        }
+    }
+
+    /// The raw step's person under a matte two texels outside it: 0 up to
+    /// texel i0 - 2, 255 from i0 - 1; the seen pixels end at x = 5 i0 - 6.
+    /// The normalised candidates have no person pixel with weight: 0.
+    /// Centre-fill (pixel) keeps a texel's own colour: the first tile
+    /// wholly under the matte starts at b, the first multiple of 16 at or
+    /// after 5 i0 - 5; it is all person (colour 1, weight 0).
+    /// i0 = 10: b = 48 <= 5 i0 + 2. Tile 2's weight is (9 + 512/255) / 16 =
+    /// b2 = 2807/4080 and colour 0; texels 0 to 2 only ever mix background
+    /// colour 0 (out2 = (c0 + c1 + 3 c2) / 5), while texel 3 keeps
+    /// (4 - b2)/5 of itself a pass (its taps 1 .. 5 hold weights 1, b2, 0,
+    /// 0, 0): (4 - b2)^4 / 625. The seen pixels x = 40 .. 44 read texel 3
+    /// at 1/32 .. 9/32: at x = 44 (offset 73 = 2 x 32 + 9) the share is
+    /// 9 (4 - b2)^4 / (32 x 625), its seen factor 52/255.
+    /// i0 = 9: b = 48 > 5 i0 + 2 = 47; the seen pixels (x <= 39) read
+    /// texels 1 and 2 only, which never take in texel 3's colour: zero.
+    #[test]
+    fn a_matte_two_texels_outside_the_person_keeps_the_person_out() {
+        let grid = step_grid();
+        for i0 in [10usize, 9] {
+            let weights = Weights::new(&grid, (&matte_step(i0 - 2), 32, 4)).unwrap();
+            let t1 = 5 * i0 - 2;
+            let person = plane_of(&grid, |x, _| if x >= t1 { 1.0 } else { 0.0 });
+            let seen = |name: &str, x: usize| {
+                share(&grid, &weights, name, &person, x) * weights.seen(8 * 160 + x)
+            };
+            for name in ["nc-pixel", "nc-pixel+1", "nc-pixel+2"] {
+                assert!((0..t1).all(|x| seen(name, x) == 0.0), "{name} {i0}");
+            }
+            if i0 == 10 {
+                let b2: f64 = 2807.0 / 4080.0;
+                let want = 9.0 * (4.0 - b2).powi(4) / (32.0 * 625.0) * 52.0 / 255.0;
+                let got = seen("cf-pixel", 44);
+                assert!(want > 0.0 && (got - want).abs() < 1e-12, "{got} {want}");
+            } else {
+                assert!((0..t1).all(|x| seen("cf-pixel", x) == 0.0));
+            }
+        }
+    }
+}

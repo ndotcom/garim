@@ -290,6 +290,8 @@ mod delay;
 mod export;
 mod fault;
 mod frames;
+// MEASURING BRANCH, never merged: the Blur backdrop's halo.
+mod halo;
 mod lockstep;
 mod matte;
 mod plan;
@@ -791,6 +793,9 @@ impl<D: Detect> Detect for SeeingDetector<D> {
         };
         let read = plan::index_of(frame);
         let index = read.map_or(u32::MAX, u32::from);
+        // MEASURING BRANCH, never merged: each frame's clip index, for the
+        // halo module's pairs (nothing unless it was started).
+        halo::note_frame(frame.sequence(), read);
         self.seen.current.store(index, Ordering::Relaxed);
         self.seen.runs.store(0, Ordering::Relaxed);
         // A crop is kept for the current frame only: the last frame's runs
@@ -2345,7 +2350,10 @@ fn state_word(state: BackgroundState) -> &'static str {
 }
 
 fn run(args: &[String], out: &mut impl Write) -> Result<(), Failure> {
-    let options = args::parse_args(args).map_err(Failure::Usage)?;
+    // MEASURING BRANCH, never merged: `--halo-stills` leaves the words first.
+    let (args, halo_stills) = args::halo_stills(args).map_err(Failure::Usage)?;
+    let options = args::parse_args(&args).map_err(Failure::Usage)?;
+    let halo = halo_start(&options, halo_stills.as_deref())?;
     let export_dir = options
         .export
         .as_ref()
@@ -2372,8 +2380,13 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), Failure> {
         .map(|time| time.saturating_sub(start))
         .collect();
     let frames = paths.len();
+    let halo_paths = halo.as_ref().map(|_| paths.clone());
     let measured = measure(&options, (paths, offsets), export_dir, segmenter)?;
-    out.write_all(report(&options, frames, &measured).as_bytes())?;
+    let text = report(&options, frames, &measured);
+    out.write_all(text.as_bytes())?;
+    if let (Some(halo), Some(paths)) = (halo, halo_paths) {
+        out.write_all(halo.finish(&text, &paths).as_bytes())?;
+    }
     // A stage that stopped the run is its cause, before a stall it led to.
     match (measured.readings.stopped_by, measured.feed.lockstep_end) {
         (Some(error), _) => Err(Failure::Stopped(error)),
@@ -2431,6 +2444,33 @@ fn export_dir(given: &str) -> Result<PathBuf, Failure> {
     let git_dir_set = std::env::var_os("GIT_DIR").is_some();
     let git_work_tree_set = std::env::var_os("GIT_WORK_TREE").is_some();
     export::checked_dir(given, git_dir_set, git_work_tree_set).map_err(export_refusal)
+}
+
+/// MEASURING BRANCH, never merged: the halo module started before the
+/// replay when `GARIM_MEASURE_HALO=1` asks for it, its stills directory
+/// checked as `--export-dir`'s is (empty, outside any work tree; a refusal
+/// prints fixed words, never the path). `--halo-stills` without the
+/// variable is refused.
+fn halo_start(options: &Options, stills: Option<&str>) -> Result<Option<halo::Halo>, Failure> {
+    if !halo::asked() {
+        return match stills {
+            Some(_) => Err(Failure::Usage(
+                "--halo-stills needs GARIM_MEASURE_HALO=1".to_owned(),
+            )),
+            None => Ok(None),
+        };
+    }
+    let git_dir_set = std::env::var_os("GIT_DIR").is_some();
+    let git_work_tree_set = std::env::var_os("GIT_WORK_TREE").is_some();
+    let dir = stills
+        .map(|given| export::checked_dir(given, git_dir_set, git_work_tree_set))
+        .transpose()
+        .map_err(|refusal| Failure::Usage(format!("--halo-stills: {}", refusal.words())))?;
+    let blur = options
+        .background
+        .as_ref()
+        .is_some_and(|ask| ask.effect == garim_render::BackgroundEffect::Blur);
+    Ok(Some(halo::start(blur, dir)))
 }
 
 /// A refused export directory as a usage failure: fixed words only.
