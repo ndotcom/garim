@@ -2637,12 +2637,29 @@ pub enum SegmentStep {
 }
 
 /// The probability [`SegmentStep::Pattern`] writes at index `i` for a
-/// segmenter of `kind`: a ramp of period 5 for landscape, of period 9 for
-/// multiclass.
+/// segmenter of `kind`: a checkerboard of 1.0 and 0.0 by the plane's
+/// column (`i % width`) and row (`i / width`), squares of 16 texels for
+/// landscape and 24 for multiclass, ones in the top-left square. Coarse
+/// because the matte's shaping fills dips and gaps up to two texels wide
+/// and takes one texel off every edge, so that a finer pattern would not
+/// survive it; the square sizes differ so that the two kinds' mattes
+/// differ. The closing gives the board back unchanged (where
+/// two squares of ones meet at a corner the maximum fills the two zeros
+/// there, and the minimum empties them again from the zeros beside them);
+/// the erosion takes one texel off every inner side of each square of
+/// ones and keeps the plane's border rows and columns. Being 0 and 1, the
+/// blur and the bounds keep the squares sharp: texel (20, 0), for one, is
+/// 0 in the landscape matte and 255 in the multiclass one.
 pub fn pattern_for(kind: SegmenterKind, i: usize) -> f32 {
-    match kind {
-        SegmenterKind::Landscape => (i % 5) as f32 / 4.0,
-        SegmenterKind::Multiclass => (i % 9) as f32 / 8.0,
+    let square = match kind {
+        SegmenterKind::Landscape => 16,
+        SegmenterKind::Multiclass => 24,
+    };
+    let (column, row) = (i % kind.width(), i / kind.width());
+    if (column / square + row / square).is_multiple_of(2) {
+        1.0
+    } else {
+        0.0
     }
 }
 
