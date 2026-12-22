@@ -32,10 +32,12 @@
 //!   `window.ftl` through [`Strings`].
 
 use egui::accesskit::Live;
+use egui::epaint::RectShape;
+use egui::layers::ShapeIdx;
 use egui::{
-    Color32, CornerRadius, CursorIcon, FontSelection, PointerButton, Pos2, Rangef, Rect,
-    ResizeDirection, Role, Sense, Stroke, StrokeKind, TextWrapMode, Ui, ViewportBuilder,
-    ViewportCommand, WidgetInfo, WidgetText, pos2, vec2,
+    Color32, Context, CornerRadius, CursorIcon, FontSelection, LayerId, PointerButton, Pos2,
+    Rangef, Rect, ResizeDirection, Role, Sense, Shape, Stroke, StrokeKind, TextWrapMode, Ui,
+    ViewportBuilder, ViewportCommand, WidgetInfo, WidgetText, pos2, vec2,
 };
 
 use super::icons::{self, Icon};
@@ -155,6 +157,36 @@ pub(crate) fn corner_radius(system: System) -> f32 {
     }
 }
 
+/// The dim a dialog lays over the window: egui's own modal backdrop
+/// colour, painted by Garim ([`scrim`]) so that it keeps to the window's
+/// shape: egui paints its backdrop as the whole rectangle with square
+/// corners, which on a bare rounded window dims the transparent corners
+/// too.
+pub(crate) const SCRIM: Color32 = Color32::from_black_alpha(100);
+
+/// Reserves the scrim's place on a modal's `layer`, under everything the
+/// modal paints after this call, as egui's own `Frame` reserves its
+/// background (`PaintList::set`'s doc). Call it before `Modal::show`;
+/// hand the slot to [`scrim`] inside the modal's content.
+pub(crate) fn reserve_scrim(ctx: &Context, layer: LayerId) -> ShapeIdx {
+    ctx.layer_painter(layer).add(Shape::Noop)
+}
+
+/// Paints the scrim into `slot` in the window's shape (the rect and the
+/// corners [`frame`] fills). `ui` is the modal's content: in the pass in
+/// which egui only measures a new dialog its painter is invisible, so the
+/// slot stays empty, as the rest of the dialog is not drawn either.
+pub(crate) fn scrim(ui: &Ui, slot: ShapeIdx, system: System) {
+    let window = ui.ctx().content_rect();
+    let shape = RectShape::filled(window, window_corners(system), SCRIM);
+    ui.painter().set(slot, shape);
+}
+
+/// The window's corners as Garim paints them ([`corner_radius`]).
+fn window_corners(system: System) -> CornerRadius {
+    CornerRadius::same(corner_radius(system) as u8)
+}
+
 /// The corners of a block under the bar that reaches the window's bottom:
 /// its two bottom corners rounded as the window's, its top corners square.
 /// Such a block must not paint the corners the window's rounded base
@@ -209,9 +241,11 @@ pub(crate) fn frame(ui: &mut Ui, system: System) -> Rect {
     let rect = ui.max_rect();
     ui.set_clip_rect(rect);
     let palette = tokens::palette(ui.ctx().theme());
-    let corners = CornerRadius::same(corner_radius(system) as u8);
-    ui.painter()
-        .rect_filled(rect, corners, palette.bg_layer_basement.color32());
+    ui.painter().rect_filled(
+        rect,
+        window_corners(system),
+        palette.bg_layer_basement.color32(),
+    );
     rect
 }
 
@@ -238,7 +272,7 @@ pub(crate) fn edge(ui: &Ui, window: Rect, system: System) {
     let palette = tokens::palette(ui.ctx().theme());
     ui.painter().rect_stroke(
         window,
-        CornerRadius::same(corner_radius(system) as u8),
+        window_corners(system),
         Stroke::new(1.0, palette.stroke_neutral_weak.color32()),
         StrokeKind::Inside,
     );
