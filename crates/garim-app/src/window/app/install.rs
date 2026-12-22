@@ -495,6 +495,9 @@ impl InstallParts for AppParts<'_> {
 
     fn hide_window(&mut self) {
         let app = &mut *self.app;
+        // Before the early return of a window already hidden: no question
+        // outlives the hand-over.
+        app.quit_question = None;
         app.installing.handed_over = true;
         app.installing.hid_for_hand_over = (!app.hidden).then_some(app.focused_now == Some(true));
         if app.hidden {
@@ -933,7 +936,7 @@ impl App {
             self.installing.quit = true;
             self.step_install(Some(ctx), now, false);
         }
-        self.quit_from_tray(ctx, now);
+        self.quit_from_tray(ctx, now, super::QuitAsked::Tray);
     }
 
     /// A close that quits while sealed before the hand-over is first given

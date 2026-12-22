@@ -217,9 +217,9 @@ mod tests {
     /// Settings, of its information screens (the lines that take a version
     /// formatted with one), of the setup view and of Help, the two Settings messages
     /// that take a camera's name (`Strings::with_camera_name`, with an
-    /// ASCII name and a Korean one), and every tray string (the refused Quit's as
-    /// `Strings::quit_refused` formats it, with the name `Zoom` and without
-    /// a name).
+    /// ASCII name and a Korean one), and every tray string (the quit
+    /// question's sentence as `Strings::quit_ask` formats it, with the name
+    /// `Zoom` and without a name).
     fn every_text(strings: &Strings) -> Vec<(&'static str, String)> {
         let mut texts = vec![(STRIP_CLOSE_ID, strings.label(STRIP_CLOSE_ID))];
         let plain = [
@@ -265,8 +265,8 @@ mod tests {
         let zoom = AppName("Zoom".to_owned());
         for id in TRAY_IDS {
             let text = match *id {
-                "tray-quit-refused" => strings.quit_refused(Some(&zoom)),
-                "tray-quit-refused-no-app" => strings.quit_refused(None),
+                "tray-quit-ask" => strings.quit_ask(Some(&zoom)),
+                "tray-quit-ask-no-app" => strings.quit_ask(None),
                 _ => strings.label(id),
             };
             texts.push((*id, text));

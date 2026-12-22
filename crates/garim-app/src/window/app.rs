@@ -1411,14 +1411,31 @@ fn tray_from(built: Result<Box<dyn TrayHandle>, NoTray>) -> Option<TrayState> {
     built.ok().map(TrayState::new)
 }
 
-/// The reason of a refused Quit while its dialog is open. No `Debug`: it
-/// can carry an application's name.
-struct Refusal {
+/// Which way out raised the quit question (not the updater's `Asked`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum QuitAsked {
+    /// The tray's Quit.
+    Tray,
+    /// A button of a set-up screen that quits ("Restart Garim" or "Quit
+    /// Garim" while an app reads).
+    Setup,
+}
+
+/// The question asked before a quit that would cut an app's video, while
+/// it is open. No `Debug`: it can carry an application's name.
+struct QuitQuestion {
+    /// The sentence: which app reads, and what quitting does to it.
     text: String,
-    /// The button has yet to take keyboard focus: it takes it once, so
-    /// Enter confirms and a screen reader lands on it, and the user may
-    /// then Tab away.
+    /// Which way out raised it; "Quit anyway" goes on that way.
+    asked: QuitAsked,
+    /// "Keep using Garim" has yet to take keyboard focus: it takes it
+    /// once, so an Enter pressed by habit keeps Garim running, and the
+    /// user may then Tab away.
     focus_pending: bool,
+    /// The first pass that showed the question in a focused window,
+    /// cleared when the window loses focus: "Quit anyway" is enabled from
+    /// [`CONFIRM_ARMS_AFTER`] later ([`armed`]).
+    shown_at: Option<Instant>,
 }
 
 /// The question asked before 그대로 보여주기 is stored, while it is open.
@@ -1891,9 +1908,10 @@ struct App {
     /// Whether a drawn `ui` ran since the last `logic`; when not, `logic`
     /// tells the tray, so a pass without `ui` never leaves it behind.
     ui_ran: bool,
-    refusal: Option<Refusal>,
+    /// The quit question, while it is open.
+    quit_question: Option<QuitQuestion>,
     /// The confirmation before 그대로 보여주기, on Settings only; never open
-    /// together with `refusal`.
+    /// together with `quit_question`.
     confirm: Option<Confirm>,
     /// The confirmation closed by its own buttons, Escape or the backdrop:
     /// the next Settings pass gives its group the focus back.
@@ -2379,7 +2397,7 @@ impl App {
             quitting: false,
             exit_wait: EXIT_WAIT,
             ui_ran: false,
-            refusal: None,
+            quit_question: None,
             confirm: None,
             refocus_face_lost: false,
             screen: Screen::Main,
@@ -3236,12 +3254,12 @@ impl App {
     /// strip's buttons are returned to [`App::draw`].
     fn draw_controls(&mut self, ui: &mut Ui, shown: &PassOutput, now: Instant) -> MainOutput {
         let can_pick = self.backgrounds.is_some();
-        // Nothing is chosen, and nothing navigates, under the refused
-        // Quit's dialog. egui blocks a modal's underlay only from the pass
+        // Nothing is chosen, and nothing navigates, under the quit
+        // question. egui blocks a modal's underlay only from the pass
         // after the one that opened it (the top modal layer is set at the
         // end of a pass), and the tray's Quit opens it in this pass's
         // `logic`, so the app's own state decides.
-        let free = self.refusal.is_none();
+        let free = self.quit_question.is_none();
         // Before the paint, so the link gains the focus in this very pass.
         self.grant_main_return(ui.ctx(), can_pick, free);
         let ring = self.ring_withheld != Some(controls::background_link());
@@ -3289,7 +3307,7 @@ impl App {
         if bar.close_clicked {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
-        if let Some(picture) = picked.filter(|_| self.refusal.is_none()) {
+        if let Some(picture) = picked.filter(|_| self.quit_question.is_none()) {
             let next = UserSettings {
                 background_picture: picture,
                 ..self.saved.user
@@ -3730,10 +3748,15 @@ impl App {
         // so the click that brings the window back finds no button to press,
         // even when no drawn pass ran while it was unfocused (minimised,
         // covered, on another Space). `None` (the system cannot tell)
-        // closes nothing; `armed` then disables the button instead.
+        // closes nothing; `armed` then disables the button instead. The
+        // quit question stays (the user still has to answer it), but its
+        // "Quit anyway" is disarmed, for the same click.
         if focused == Some(false) {
             self.confirm = None;
             self.refocus_face_lost = false;
+            if let Some(question) = self.quit_question.as_mut() {
+                question.shown_at = None;
+            }
         }
         self.drain_tray(ctx, now);
         self.drain_opened_again(ctx, close_requested);
@@ -4616,7 +4639,7 @@ impl App {
         let count_shown = !(gated && self.visible(reported) == Some(false));
         let shown = self.draw(ui, now, count_shown);
         self.after_facts(&shown.facts, wanted, now.0, self.setup());
-        self.refusal_dialog(ui.ctx());
+        self.quit_question_dialog(ui.ctx(), now.0);
         // `notice_drawn_at` was set by this pass's drawing (`note_main`).
         let notice = self.notice_drawn_at.is_some();
         if view_model::camera_pace(&shown.facts, self.bare_may_be_sent(), notice) {
@@ -4671,10 +4694,10 @@ impl App {
         if bar.close_clicked {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
-        if bar.settings_clicked && self.refusal.is_none() {
+        if bar.settings_clicked && self.quit_question.is_none() {
             self.set_screen(ui.ctx(), Screen::Settings);
         }
-        if bar.help_clicked && self.refusal.is_none() {
+        if bar.help_clicked && self.quit_question.is_none() {
             self.set_screen(ui.ctx(), Screen::Help);
         }
         if !self.dialog_open() {
@@ -4684,7 +4707,7 @@ impl App {
             self.open_when_approval_is_awaited(step, now);
         }
         self.after_facts(&facts, false, now, self.setup());
-        self.refusal_dialog(ui.ctx());
+        self.quit_question_dialog(ui.ctx(), now);
     }
 
     /// Asks the driver for a new read of the extension's state when this
@@ -4732,22 +4755,23 @@ impl App {
             SetupStep::Driver(DriverStep::Unreadable) => {
                 (self.driver.refresh)();
             }
-            // A restart quits this Garim: where the tray's Quit would be
-            // refused, the press shows that refusal instead.
+            // A restart quits this Garim: where a quit would cut an app's
+            // video, the press asks the quit question instead, and "Quit
+            // anyway" then quits without a restart.
             SetupStep::Driver(DriverStep::RestartGarim) => {
                 let facts = self.unseen(now);
                 if quit_cuts_a_reader(facts.readers, facts.loop_exists_or_starting) {
-                    self.quit_from_tray(ctx, now);
+                    self.quit_from_tray(ctx, now, QuitAsked::Setup);
                 } else {
                     self.press_restart(ctx, now);
                 }
             }
             SetupStep::Driver(DriverStep::StillMissing) => match self.still_missing() {
                 StillMissingStep::FixFirst => (self.open)(Address::CameraExtensionSettings),
-                StillMissingStep::Reopen => self.quit_from_tray(ctx, now),
+                StillMissingStep::Reopen => self.quit_from_tray(ctx, now, QuitAsked::Setup),
             },
             SetupStep::Driver(DriverStep::MoveToApplications | DriverStep::RestartFailed) => {
-                self.quit_from_tray(ctx, now);
+                self.quit_from_tray(ctx, now, QuitAsked::Setup);
             }
             SetupStep::Checking
             | SetupStep::Driver(
@@ -4856,7 +4880,7 @@ impl App {
             self.go_back(ui.ctx(), bar.back_by_pointer);
         }
         self.after_facts(&facts, false, now, self.setup());
-        self.refusal_dialog(ui.ctx());
+        self.quit_question_dialog(ui.ctx(), now);
         self.confirm_dialog(ui.ctx(), now);
         if !blocked {
             self.take_settings(ui.ctx(), list, items.as_ref(), now);
@@ -5178,9 +5202,9 @@ impl App {
         }
     }
 
-    /// Whether the refused Quit's dialog or the confirmation is open.
+    /// Whether the quit question or the confirmation is open.
     fn dialog_open(&self) -> bool {
-        self.refusal.is_some() || self.confirm.is_some()
+        self.quit_question.is_some() || self.confirm.is_some()
     }
 
     /// Applies what the user did in the Settings list at `now`: a choice as
@@ -5311,7 +5335,7 @@ impl App {
     /// again before the session ends.
     fn hide(&mut self, ctx: &egui::Context) {
         self.set_hidden(true);
-        self.refusal = None;
+        self.quit_question = None;
         self.confirm = None;
         self.refocus_face_lost = false;
         self.focus_camera_group = false;
@@ -5443,7 +5467,7 @@ impl App {
 
     /// Shows the window on `screen`. The focus is left alone when the
     /// screen does not change; when it does, the change drops it, so the
-    /// refused Quit's button, if its dialog is open, takes it again.
+    /// quit question's "Keep using Garim", if it is open, takes it again.
     fn show_on(&mut self, ctx: &egui::Context, screen: Screen) {
         // An opening of the window is a demand even on the same screen.
         self.demand_now(ctx);
@@ -5452,31 +5476,57 @@ impl App {
             return;
         }
         self.set_screen(ctx, screen);
-        if let Some(refusal) = self.refusal.as_mut() {
-            refusal.focus_pending = true;
+        if let Some(question) = self.quit_question.as_mut() {
+            question.focus_pending = true;
         }
     }
 
-    /// The tray's Quit: goes ahead unless an application is known to read
-    /// Garim Camera; refused, the window comes back and says why (OBS's
-    /// `promptToClose` and qBittorrent's `mainwindow.cpp` also show the
-    /// window, then a dialog). The repaint makes a hidden window apply the
-    /// close now rather than at the next poll.
-    fn quit_from_tray(&mut self, ctx: &egui::Context, now: Instant) {
+    /// A quit raised by `asked`: goes ahead unless an application is known
+    /// to read Garim Camera; when one is, the quit question is asked first
+    /// ([`App::ask_quit`]).
+    fn quit_from_tray(&mut self, ctx: &egui::Context, now: Instant, asked: QuitAsked) {
         let facts = self.unseen(now);
         if quit_cuts_a_reader(facts.readers, facts.loop_exists_or_starting) {
-            self.show_window(ctx);
-            // One dialog at a time: the question closes as "keep the cover".
-            self.confirm = None;
-            let text = self.strings.quit_refused(facts.garim_camera_app.as_ref());
-            self.refusal = Some(Refusal {
-                text,
-                focus_pending: true,
-            });
+            self.ask_quit(ctx, now, asked);
         } else {
-            self.quitting = true;
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-            ctx.request_repaint();
+            self.quit_now(ctx);
+        }
+    }
+
+    /// Asks the quit question: the window comes back and says which app
+    /// would lose its video (OBS's `promptToClose` and qBittorrent's
+    /// `mainwindow.cpp` also show the window, then a dialog). A second ask
+    /// replaces the first, so its arming starts again.
+    fn ask_quit(&mut self, ctx: &egui::Context, now: Instant, asked: QuitAsked) {
+        self.show_window(ctx);
+        // One dialog at a time: the confirmation closes as "keep the cover".
+        self.confirm = None;
+        let app = self.unseen(now).garim_camera_app;
+        self.quit_question = Some(QuitQuestion {
+            text: self.strings.quit_ask(app.as_ref()),
+            asked,
+            focus_pending: true,
+            shown_at: None,
+        });
+    }
+
+    /// The quit goes ahead: the close is asked of the viewport, and the
+    /// repaint makes a hidden window apply it now rather than at the next
+    /// poll.
+    fn quit_now(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+        ctx.request_repaint();
+    }
+
+    /// "Quit anyway": the question is taken and the quit goes on the way
+    /// that raised it.
+    fn quit_anyway(&mut self, ctx: &egui::Context) {
+        let Some(question) = self.quit_question.take() else {
+            return;
+        };
+        match question.asked {
+            QuitAsked::Tray | QuitAsked::Setup => self.quit_now(ctx),
         }
     }
 
@@ -5488,8 +5538,7 @@ impl App {
         self.after_facts(&facts, self.wanted(reported), now, self.setup());
     }
 
-    /// What follows from a pass's facts at `now`: the refusal's dialog goes
-    /// once no application is known to read, the tray is told its view
+    /// What follows from a pass's facts at `now`: the tray is told its view
     /// (with `setup`, the step the window shows or would show) and then
     /// refreshed, and the keeper is told whether a reader may start a
     /// loop: only while a tray is present, the surface that then says what
@@ -5499,9 +5548,6 @@ impl App {
     fn after_facts(&mut self, facts: &Facts, wanted: bool, now: Instant, setup: Option<SetupStep>) {
         self.log_frame(setup);
         self.guide.seen(facts.readers, self.saved.path.as_deref());
-        if facts.readers != Readers::Reading {
-            self.refusal = None;
-        }
         // A start that has just failed may be a chosen camera's, or a
         // format the camera group could help with: a list is asked once,
         // and only while none was made since the camera system could open
@@ -5556,50 +5602,47 @@ impl App {
         }
     }
 
-    /// The refused Quit's reason, in egui's modal over the main view, with
-    /// one button, which takes keyboard focus once when the dialog appears
-    /// (as OBS's and qBittorrent's message boxes focus their default
-    /// button), so Enter confirms and a screen reader lands on it. It closes
-    /// on the button and as egui's modal closes (`ModalResponse::
-    /// should_close`: Escape, or a click on the backdrop). The state strip
+    /// The quit question at `now`, in egui's modal over the window, with the
+    /// confirmation's body ([`confirm_body`]): its title, its sentence,
+    /// "Keep using Garim", which takes keyboard focus once when the dialog
+    /// appears, and "Quit anyway", disabled until [`CONFIRM_ARMS_AFTER`]
+    /// after the question was first shown in a focused window, as the
+    /// confirmation holds its risky button. "Keep using Garim", Escape and
+    /// a click on the backdrop (`ModalResponse::should_close`) close it and
+    /// change nothing else; "Quit anyway" quits ([`App::quit_anyway`]). It
+    /// stays when the reader leaves: the user answers it. The state strip
     /// stays where it is, under the backdrop, so a bare-face warning is
     /// neither moved nor replaced.
-    fn refusal_dialog(&mut self, ctx: &egui::Context) {
-        let Some(refusal) = self.refusal.as_mut() else {
+    fn quit_question_dialog(&mut self, ctx: &egui::Context, now: Instant) {
+        let strings = &self.strings;
+        let Some(question) = self.quit_question.as_mut() else {
             return;
         };
-        let ok = self.strings.label("tray-quit-refused-ok");
-        // The dialog shows a sentence and no title, so a screen reader is
-        // given a short name that is not drawn and the sentence as the
-        // description, as WAI-ARIA's alert dialog pattern names a dialog
-        // without a visible label (`aria-label`) and describes it by its
-        // message.
-        let id = Id::unique("garim-quit-refused");
-        let name = self.strings.label("tray-quit-refused-name");
-        let area = Modal::default_area(id).accessible_name(name);
+        // Named by its visible title and described by its sentence, as
+        // WAI-ARIA's modal dialog pattern labels a dialog by its title.
+        let id = Id::unique("garim-quit-question");
+        let texts = DialogTexts {
+            title: strings.label("tray-quit-ask-title"),
+            sentence: question.text.clone(),
+            keep: strings.label("tray-quit-ask-keep"),
+            risky: strings.label("tray-quit-ask-quit"),
+        };
+        let area = Modal::default_area(id).accessible_name(texts.title.as_str());
         let response = Modal::new(id).area(area).show(ctx, |ui| {
-            ui.set_max_width(DIALOG_WIDTH);
-            let sentence = refusal.text.as_str();
-            ui.ctx()
-                .accesskit_node_builder(id, |node| node.set_description(sentence));
-            ui.label(sentence);
-            ui.add_space(space::X3);
-            let button = ui.button(ok);
-            // egui only measures a newly shown area on its first pass, so
-            // the focus is taken on the pass that shows the button.
-            if refusal.focus_pending && !ui.is_sizing_pass() {
-                button.request_focus();
-                refusal.focus_pending = false;
-            }
-            button.clicked()
+            let state = (&mut question.focus_pending, &mut question.shown_at);
+            confirm_body(ui, id, &texts, state, now)
         });
-        if response.inner || response.should_close() {
-            self.refusal = None;
+        cancel_arrow_focus(ctx);
+        let (keep, quit) = response.inner;
+        if quit {
+            self.quit_anyway(ctx);
+        } else if keep || response.should_close() {
+            self.quit_question = None;
         }
     }
 
     /// The question before 그대로 보여주기 is stored, in egui's modal like
-    /// the refused Quit's dialog: its title, its sentence, 가린 채로 두기 and
+    /// the quit question: its title, its sentence, 가린 채로 두기 and
     /// 그대로 보여주기. Only the second button stores it (at `now`, as any
     /// choice); the first, Escape and a click on the backdrop keep the cover.
     /// 그대로 보여주기 is disabled for [`CONFIRM_ARMS_AFTER`] after the dialog
@@ -5648,19 +5691,18 @@ impl App {
         // Named by its visible title and described by its sentence, as
         // WAI-ARIA's modal dialog pattern labels a dialog by its title.
         let id = Id::unique("garim-confirm-as-is");
-        let title = strings.label(settings_view::CONFIRM_TITLE_ID);
-        let area = Modal::default_area(id).accessible_name(title.as_str());
+        let texts = DialogTexts {
+            title: strings.label(settings_view::CONFIRM_TITLE_ID),
+            sentence: strings.label(settings_view::CONFIRM_BODY_ID),
+            keep: strings.label(settings_view::CONFIRM_KEEP_ID),
+            risky: strings.label(settings_view::CONFIRM_SHOW_ID),
+        };
+        let area = Modal::default_area(id).accessible_name(texts.title.as_str());
         let response = Modal::new(id).area(area).show(ctx, |ui| {
-            confirm_body(ui, (id, title), strings, confirm, now)
+            let state = (&mut confirm.focus_pending, &mut confirm.shown_at);
+            confirm_body(ui, id, &texts, state, now)
         });
-        // Arrows move nothing in the dialog: egui would move the focus to
-        // the button beside, and an arrow held from the list would carry it
-        // from 가린 채로 두기 to 그대로 보여주기. Cancelled after the buttons
-        // ran, because egui moves the focus for an arrow at the end of the
-        // pass (`Focus::end_pass`) but for Tab and Shift+Tab while each
-        // button registers (`Focus::interested_in_focus`), which a cancel
-        // before them would stop too.
-        ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+        cancel_arrow_focus(ctx);
         let (keep, show) = response.inner;
         if show {
             let as_is = UserSettings {
@@ -5677,26 +5719,46 @@ impl App {
     }
 }
 
-/// Whether 그대로 보여주기 is enabled in this pass at `now`: once
+/// Cancels an arrow key's focus move in a dialog: egui would move the
+/// focus to the button beside, and an arrow held from the list would carry
+/// it from the safe button to the risky one. Called after the buttons ran,
+/// because egui moves the focus for an arrow at the end of the pass
+/// (`Focus::end_pass`) but for Tab and Shift+Tab while each button
+/// registers (`Focus::interested_in_focus`), which a cancel before them
+/// would stop too.
+fn cancel_arrow_focus(ctx: &egui::Context) {
+    ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+}
+
+/// What a two-button dialog shows: its title, its sentence, the safe
+/// button's label and the risky button's.
+struct DialogTexts {
+    title: String,
+    sentence: String,
+    keep: String,
+    risky: String,
+}
+
+/// Whether a dialog's risky button is enabled in this pass at `now`: once
 /// [`CONFIRM_ARMS_AFTER`] has passed since the first pass that showed the
-/// dialog in a focused window. This is the second line, for a system that
-/// does not report focus in the viewport's information (where it does,
-/// [`App::on_logic`] closes the confirmation first): a drawn pass without
-/// focus starts the wait again, so the click that brings the window back
-/// to the front (which macOS and Windows deliver to the window) is judged
-/// against a pass that drew the button disabled. While it waits, a pass is
-/// asked for at the moment it arms; without focus none is needed, as
-/// regaining it brings a pass.
-fn armed(ui: &Ui, confirm: &mut Confirm, now: Instant) -> bool {
+/// dialog in a focused window (`shown_at`). This is the second line, for a
+/// system that does not report focus in the viewport's information (where
+/// it does, [`App::on_logic`] closes or disarms the dialog first): a drawn
+/// pass without focus starts the wait again, so the click that brings the
+/// window back to the front (which macOS and Windows deliver to the
+/// window) is judged against a pass that drew the button disabled. While
+/// it waits, a pass is asked for at the moment it arms; without focus none
+/// is needed, as regaining it brings a pass.
+fn armed(shown_at: &mut Option<Instant>, ui: &Ui, now: Instant) -> bool {
     if !ui.input(|input| input.focused) {
-        confirm.shown_at = None;
+        *shown_at = None;
         return false;
     }
     // Not from egui's invisible measuring pass of a newly shown area.
     if ui.is_sizing_pass() {
         return false;
     }
-    let shown = *confirm.shown_at.get_or_insert(now);
+    let shown = *shown_at.get_or_insert(now);
     let since = now.saturating_duration_since(shown);
     if since < CONFIRM_ARMS_AFTER {
         ui.ctx().request_repaint_after(CONFIRM_ARMS_AFTER - since);
@@ -5705,39 +5767,41 @@ fn armed(ui: &Ui, confirm: &mut Confirm, now: Instant) -> bool {
     true
 }
 
-/// The confirmation's content at `now`: the title (`t5-bold`), the
-/// sentence, then 가린 채로 두기 and 그대로 보여주기, the first taking the
-/// focus once when `confirm` asks for it, the second disabled until
-/// [`CONFIRM_ARMS_AFTER`] after the dialog was first shown, with a pass
-/// asked for at the moment it arms. Whether each button was activated; the
-/// second not on the second or third click of a multi-click. The sentence
-/// also describes the dialog's node `id` for a screen reader.
+/// A two-button dialog's content at `now` (the show-as-is confirmation's
+/// and the quit question's): the title (`t5-bold`), the sentence, then the
+/// safe button and the risky one, the first taking the focus once while
+/// `focus_pending`, the second disabled until [`CONFIRM_ARMS_AFTER`] after
+/// the dialog was first shown in a focused window (`shown_at`), with a
+/// pass asked for at the moment it arms. Whether each button was
+/// activated; the second not on the second or third click of a
+/// multi-click. The sentence also describes the dialog's node `id` for a
+/// screen reader.
 fn confirm_body(
     ui: &mut Ui,
-    (id, title): (Id, String),
-    strings: &Strings,
-    confirm: &mut Confirm,
+    id: Id,
+    texts: &DialogTexts,
+    (focus_pending, shown_at): (&mut bool, &mut Option<Instant>),
     now: Instant,
 ) -> (bool, bool) {
     ui.set_max_width(DIALOG_WIDTH);
-    let title = theme::fonts::rich(title, &tokens::T5_BOLD);
+    let title = theme::fonts::rich(texts.title.as_str(), &tokens::T5_BOLD);
     ui.add(egui::Label::new(title).wrap());
     ui.add_space(space::X2);
-    let body = strings.label(settings_view::CONFIRM_BODY_ID);
+    let body = texts.sentence.as_str();
     ui.ctx()
-        .accesskit_node_builder(id, |node| node.set_description(body.as_str()));
+        .accesskit_node_builder(id, |node| node.set_description(body));
     ui.label(body);
     ui.add_space(space::X3);
     ui.horizontal_wrapped(|ui| {
-        let keep = ui.button(strings.label(settings_view::CONFIRM_KEEP_ID));
+        let keep = ui.button(texts.keep.as_str());
         // egui measures a newly shown area invisibly on its first pass: the
         // focus is taken from the next.
-        if confirm.focus_pending && !ui.is_sizing_pass() {
+        if *focus_pending && !ui.is_sizing_pass() {
             keep.request_focus();
-            confirm.focus_pending = false;
+            *focus_pending = false;
         }
-        let label = strings.label(settings_view::CONFIRM_SHOW_ID);
-        let show = ui.add_enabled(armed(ui, confirm, now), egui::Button::new(label));
+        let risky = egui::Button::new(texts.risky.as_str());
+        let show = ui.add_enabled(armed(shown_at, ui, now), risky);
         // egui counts clicks for the whole input by time and place, not by
         // widget (`InputState::click_count`): a button that appeared under
         // a pointer still clicking the row that asked sees that click as

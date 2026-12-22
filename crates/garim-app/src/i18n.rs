@@ -79,19 +79,18 @@ const KO_FILES: [&str; 9] = [
 ];
 
 /// The identifiers of `tray.ftl`, for the tests that hold the files to the
-/// same list. `tray-quit-refused` takes `$app`; the others take no
-/// argument. `tray-quit-refused-name` is the refusal dialog's name for a
-/// screen reader and is not drawn.
+/// same list. `tray-quit-ask` takes `$app`; the others take no argument.
 #[cfg(test)]
 pub(crate) const TRAY_IDS: &[&str] = &[
     "tray-open",
     "tray-settings",
     "tray-help",
     "tray-quit",
-    "tray-quit-refused",
-    "tray-quit-refused-no-app",
-    "tray-quit-refused-ok",
-    "tray-quit-refused-name",
+    "tray-quit-ask-title",
+    "tray-quit-ask",
+    "tray-quit-ask-no-app",
+    "tray-quit-ask-keep",
+    "tray-quit-ask-quit",
 ];
 
 /// The locales Garim ships. [`Locale::En`] is the source and the fallback.
@@ -225,13 +224,14 @@ impl Strings {
         self.format(id, None)
     }
 
-    /// Why the tray's Quit was refused (ui-spec section 5): with the name of
-    /// the application reading Garim Camera when it is known, else the
-    /// sentence without a name. Falls back as [`Strings::text`] does.
-    pub fn quit_refused(&self, app: Option<&AppName>) -> String {
+    /// The quit question's sentence, asked when a quit would cut an app's
+    /// video: with the name of the application reading Garim Camera when
+    /// it is known, else the sentence without a name. Falls back as
+    /// [`Strings::text`] does.
+    pub fn quit_ask(&self, app: Option<&AppName>) -> String {
         match app {
-            Some(app) => self.format("tray-quit-refused", Some(&app.0)),
-            None => self.label("tray-quit-refused-no-app"),
+            Some(app) => self.format("tray-quit-ask", Some(&app.0)),
+            None => self.label("tray-quit-ask-no-app"),
         }
     }
 
@@ -473,8 +473,7 @@ mod tests {
     const SYSTEMS: [System; 3] = [System::Macos, System::Windows, System::Linux];
 
     fn takes_app(id: &str) -> bool {
-        id.ends_with("-with-app")
-            || ["state-strip-normal-camera", "tray-quit-refused"].contains(&id)
+        id.ends_with("-with-app") || ["state-strip-normal-camera", "tray-quit-ask"].contains(&id)
     }
 
     /// The camera's name the tests format into the messages that take one.
@@ -1113,36 +1112,61 @@ mod tests {
         AppName("Zoom".to_owned())
     }
 
-    /// The Korean with a name is the maintainer's accepted text
-    /// (2026-12-02); the English is a draft.
     #[test]
-    fn quit_refused_names_the_app_when_known() {
-        let korean = Strings::new(Locale::Ko);
+    fn quit_ask_names_the_app_when_known() {
         assert_eq!(
-            korean.quit_refused(Some(&zoom())),
-            "Zoom에서 Garim Camera를 쓰고 있어요. 그 앱에서 비디오를 끈 뒤에 가림을 종료해 주세요."
+            Strings::new(Locale::Ko).quit_ask(Some(&zoom())),
+            "Zoom에서 Garim Camera를 쓰고 있어요. 가림을 종료하면 그 앱에 내 비디오가 더는 나가지 않아요."
         );
-        let english = Strings::new(Locale::En);
         assert_eq!(
-            english.quit_refused(Some(&zoom())),
-            "Zoom is using Garim Camera. Stop the video there first, then quit Garim."
+            Strings::new(Locale::En).quit_ask(Some(&zoom())),
+            "Zoom is using Garim Camera. If you quit Garim, that app no longer gets your video."
         );
     }
 
+    /// The sentence without a name, and the question's title and buttons,
+    /// character for character.
     #[test]
-    fn quit_refused_without_a_name_uses_the_sentence_without_one() {
-        for locale in [Locale::En, Locale::Ko] {
-            let strings = Strings::new(locale);
-            let text = strings.quit_refused(None);
-            let expected = strings.label("tray-quit-refused-no-app");
-            assert_eq!(text, expected, "{locale:?}");
-            assert_ne!(text, "tray-quit-refused-no-app", "{locale:?}");
-        }
+    fn quit_ask_without_a_name_uses_the_sentence_without_one() {
+        let korean = Strings::new(Locale::Ko);
         assert_eq!(
-            Strings::new(Locale::Ko).label("tray-quit-refused-ok"),
-            "확인"
+            korean.quit_ask(None),
+            "어떤 앱에서 Garim Camera를 쓰고 있어요. 가림을 종료하면 그 앱에 내 비디오가 더는 나가지 않아요."
         );
-        assert_eq!(Strings::new(Locale::En).label("tray-quit-refused-ok"), "OK");
+        assert_eq!(korean.label("tray-quit-ask-title"), "가림을 종료할까요?");
+        assert_eq!(korean.label("tray-quit-ask-keep"), "가림 계속 쓰기");
+        assert_eq!(korean.label("tray-quit-ask-quit"), "그래도 종료");
+        let english = Strings::new(Locale::En);
+        assert_eq!(
+            english.quit_ask(None),
+            "An app is using Garim Camera. If you quit Garim, that app no longer gets your video."
+        );
+        assert_eq!(english.label("tray-quit-ask-title"), "Quit Garim?");
+        assert_eq!(english.label("tray-quit-ask-keep"), "Keep using Garim");
+        assert_eq!(english.label("tray-quit-ask-quit"), "Quit anyway");
+    }
+
+    /// The quit question's five strings are drafts in both languages, each
+    /// under the same mark.
+    #[test]
+    fn the_quit_question_strings_are_drafts_in_both_languages() {
+        const MARK: &str = "# draft (quit question): not yet confirmed by the maintainer";
+        let ids = [
+            "tray-quit-ask-title",
+            "tray-quit-ask",
+            "tray-quit-ask-no-app",
+            "tray-quit-ask-keep",
+            "tray-quit-ask-quit",
+        ];
+        for (tag, source) in [("en", EN_TRAY), ("ko", KO_TRAY)] {
+            let text = source.replace("\r\n", "\n");
+            let lines: Vec<&str> = text.lines().collect();
+            for id in ids {
+                let at = lines.iter().position(|line| scanned_id(line) == Some(id));
+                let above = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+                assert_eq!(above, Some(MARK), "{tag} {id}");
+            }
+        }
     }
 
     /// Whether the line before `id`'s entry in `source` is a draft mark.
@@ -1717,14 +1741,10 @@ mod tests {
         }
     }
 
-    /// The accepted Korean sentence carries no draft mark; the other tray
-    /// strings that are drafts keep theirs.
+    /// Every English tray string is a draft (the quit question's Korean
+    /// drafts are pinned with it above).
     #[test]
-    fn only_the_accepted_korean_refusal_lost_its_draft_mark() {
-        assert!(!marked_draft(KO_TRAY, "tray-quit-refused"));
-        assert!(marked_draft(KO_TRAY, "tray-quit-refused-no-app"));
-        assert!(marked_draft(KO_TRAY, "tray-quit-refused-ok"));
-        assert!(marked_draft(KO_TRAY, "tray-quit-refused-name"));
+    fn every_english_tray_string_is_marked_draft() {
         for id in TRAY_IDS {
             assert!(marked_draft(EN_TRAY, id), "{id}");
         }
