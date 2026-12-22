@@ -102,12 +102,6 @@ criterion.workspace = true
 name = "preview"
 harness = false
 
-# MEASUREMENT ONLY (branch `measure/matte-temporal`, never merged): the
-# matte edge's blur alone.
-[[bench]]
-name = "matte_edge"
-harness = false
-
 # Replays raw frames through the real pipeline (fake capture, real models
 # and cover, fake virtual camera) and prints what was sent; `test = true`
 # runs its unit tests with the crate's.

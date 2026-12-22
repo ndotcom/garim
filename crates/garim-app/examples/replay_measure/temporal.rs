@@ -304,6 +304,15 @@ fn micros(stamp: FrameStamp) -> u64 {
     u64::try_from(since.as_micros()).unwrap_or(u64::MAX)
 }
 
+/// On `measure/matte-bounds` the hook's alpha is main's matte, made after
+/// the blur; on `measure/matte-temporal` it was unblurred. The step-1 `s`
+/// lines do not read it (A, C and J are recomputed from raw p), but the `m`
+/// lines' trail, late, at-rest, holes and shadow columns and the edge
+/// stills' "main" plane do, so their meaning changed with the branch.
+const STEP_ALPHA_NOTE: &str = "# note: Step.alpha is main's alpha after the blur \
+    (blur_probabilities, then smoothstep); on measure/matte-temporal it was unblurred: \
+    the m lines and the edge stills' main plane read it, the step1 s lines do not\n";
+
 /// The lines measured so far, after the pipeline stopped: `m` lines, `a`
 /// lines and the summary. Empty when [`start`] was not called.
 pub(crate) fn finish() -> String {
@@ -332,6 +341,7 @@ pub(crate) fn finish() -> String {
         counts[slot] += 1;
     }
     let config = matte_measure::config();
+    text.push_str(STEP_ALPHA_NOTE);
     text.push_str(&format!(
         "# temporal ages: age0 {} age1 {} older {} none {}\n# temporal config: {:?} bounds {:?}\n\
          # temporal dropped steps: {}\n",

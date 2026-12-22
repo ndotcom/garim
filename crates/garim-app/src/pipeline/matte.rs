@@ -1243,7 +1243,7 @@ pub mod measure {
 
     /// The step hook's copy of the raw probabilities: the measuring
     /// module's own buffer, so the product's `MatteBuffers` is unchanged.
-    static RAW: Mutex<Vec<f32>> = Mutex::new(Vec::new());
+    pub(super) static RAW: Mutex<Vec<f32>> = Mutex::new(Vec::new());
 
     /// Copies `probabilities` into [`RAW`] and returns it locked. Sized to
     /// `SEGMENT_MAX_LEN` on the first call (the one allocation); a slice
@@ -1269,53 +1269,6 @@ pub mod measure {
     /// measuring tool.
     pub fn alpha_for_measure(p: &[f32], alpha: &mut [u8], (low, high): (f32, f32)) {
         super::matte_alpha(p, alpha, (low, high));
-    }
-
-    /// Candidate C's blur (`matte-edge-product-plan.md`, draft 2): a
-    /// separable 1-2-1 kernel on the `width` by `height` field `p`, IN
-    /// PLACE, across then down, the borders clamped, every value
-    /// cleaned first as the product's `blur_probabilities` cleans it (NaN
-    /// 0, the rest clamped to [0, 1]) and under the same guard (a slice
-    /// that is not `width * height` long is left as it is). Each pass is
-    /// `(left + 2 * centre + right) * 0.25` (sums, then one
-    /// multiplication), the product's arithmetic in the product's order.
-    /// The scratch is two rows on the stack; nothing is allocated. To be
-    /// removed with `step1::product_copy` once the bit-for-bit test has run
-    /// against main's [`blur_for_measure`].
-    pub fn blur_121_in_place(p: &mut [f32], width: usize, height: usize) {
-        const ROW: usize = garim_vision::SEGMENT_WIDTH;
-        debug_assert!(width > 0 && height > 0 && width <= ROW);
-        debug_assert_eq!(p.len(), width * height);
-        if width == 0 || height == 0 || width > ROW || p.len() != width * height {
-            return;
-        }
-        for v in p.iter_mut() {
-            *v = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
-        }
-        for row in p.chunks_exact_mut(width) {
-            let mut left = row[0];
-            for x in 0..width {
-                let centre = row[x];
-                let right = row[(x + 1).min(width - 1)];
-                row[x] = (left + 2.0 * centre + right) * 0.25;
-                left = centre;
-            }
-        }
-        let (mut above, mut centre) = ([0.0f32; ROW], [0.0f32; ROW]);
-        above[..width].copy_from_slice(&p[..width]);
-        for y in 0..height {
-            centre[..width].copy_from_slice(&p[y * width..(y + 1) * width]);
-            let below_y = (y + 1).min(height - 1);
-            for x in 0..width {
-                let below = if below_y == y {
-                    centre[x]
-                } else {
-                    p[below_y * width + x]
-                };
-                p[y * width + x] = (above[x] + 2.0 * centre[x] + below) * 0.25;
-            }
-            above[..width].copy_from_slice(&centre[..width]);
-        }
     }
 
     /// The product's `matte_alpha` with the product's bounds, for the
@@ -3238,5 +3191,78 @@ mod tests {
         let runs = link.runs.snapshot();
         let noted = runs.map(|kind| kind.iter().sum::<u64>());
         assert_eq!(noted, [u64::from(successes[0]) + 1, 0], "{runs:?}");
+    }
+
+    // --- MEASURING BRANCH, never merged: the step hook ---
+    //
+    // The hooks are process-wide and set once: these two tests rely on
+    // nextest's process per test (the project's runner); under `cargo test`
+    // in one process the second may see the first's hook.
+
+    /// What the step hook saw last: the probabilities and the alpha.
+    static SEEN: std::sync::Mutex<Option<(Vec<f32>, Vec<u8>)>> = std::sync::Mutex::new(None);
+
+    fn record_step(step: &measure::Step<'_>) {
+        *SEEN.lock().unwrap() = Some((step.probabilities.to_vec(), step.alpha.to_vec()));
+    }
+
+    /// A landscape plane of raw probabilities: a vertical step edge with
+    /// values the blur cleans (NaN, 2.0, -1.0) scattered over it, so a copy
+    /// taken after the blur would differ from it.
+    fn raw_landscape() -> Vec<f32> {
+        let kind = SegmenterKind::Landscape;
+        let width = kind.width();
+        (0..kind.len())
+            .map(|i| match i % 97 {
+                0 => f32::NAN,
+                1 => 2.0,
+                2 => -1.0,
+                _ => f32::from(u8::from(i % width >= width / 2)),
+            })
+            .collect()
+    }
+
+    fn bits(values: &[f32]) -> Vec<u32> {
+        values.iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// With a step hook set, the hook gets the run's probabilities as the
+    /// model gave them (before the product's blur, uncleaned) and the alpha
+    /// main's chain made of them (the blur, then the smoothstep).
+    #[test]
+    fn the_step_hook_sees_the_raw_probabilities_and_mains_alpha() {
+        let kind = SegmenterKind::Landscape;
+        let n = kind.len();
+        let raw = raw_landscape();
+        measure::set_hooks(record_step, |_, _| {});
+        let store = MatteStore::new().unwrap();
+        let mut buffers = MatteBuffers::new().unwrap();
+        buffers.probabilities[..n].copy_from_slice(&raw);
+        matte_and_store(&mut buffers, &store, stamp(1, 1), kind, store.count());
+        let (seen_p, seen_alpha) = SEEN.lock().unwrap().take().expect("the hook ran");
+        assert_ne!(
+            bits(&buffers.probabilities[..n]),
+            bits(&raw),
+            "premise: the product blurred its own buffer"
+        );
+        assert!(bits(&seen_p) == bits(&raw), "the raw p, before the blur");
+        let mut blurred = raw.clone();
+        blur_probabilities(&mut blurred, kind.width(), kind.height());
+        let mut alpha = vec![0u8; n];
+        matte_alpha(&blurred, &mut alpha, smoothstep_bounds(kind));
+        assert!(seen_alpha == alpha, "main's alpha, after the blur");
+    }
+
+    /// With no step hook set, the measuring buffer is never touched: no
+    /// copy, no allocation.
+    #[test]
+    fn without_a_step_hook_nothing_is_copied() {
+        assert!(measure::step_hook().is_none(), "premise: a fresh process");
+        let kind = SegmenterKind::Landscape;
+        let store = MatteStore::new().unwrap();
+        let mut buffers = MatteBuffers::new().unwrap();
+        buffers.probabilities[..kind.len()].copy_from_slice(&raw_landscape());
+        matte_and_store(&mut buffers, &store, stamp(1, 1), kind, store.count());
+        assert_eq!(measure::RAW.lock().unwrap().len(), 0);
     }
 }
