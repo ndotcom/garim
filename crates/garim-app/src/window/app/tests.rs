@@ -1157,6 +1157,161 @@ fn a_hidden_or_launching_window_paints_nothing() {
     }
 }
 
+// The window's edge (`chrome::edge`).
+
+/// The rect of the first filled rectangle `tree` paints: the window's
+/// base, which `chrome::frame` paints before anything else.
+fn base_rect(tree: &Tree) -> Option<Rect> {
+    every_shape(tree).into_iter().find_map(|shape| match shape {
+        egui::Shape::Rect(rect) if rect.fill != Color32::TRANSPARENT => Some(rect.rect),
+        _ => None,
+    })
+}
+
+/// A drawn pass on `system` in `theme` of the main screen, the picker,
+/// Settings and the access step, by name; each checked to be the screen it
+/// is named for. Each on a context of its own.
+fn edge_views(system: System, theme: egui::Theme) -> Vec<(&'static str, Tree)> {
+    let in_theme = || {
+        let ctx = themed();
+        ctx.set_theme(theme);
+        ctx
+    };
+    let ctx = in_theme();
+    let mut main = app(system);
+    let tree = pass_of(&ctx, &mut main);
+    assert!(shows_main(&main, &tree), "main: not the main screen");
+    let mut views = vec![("main", tree)];
+    for (name, screen) in [("picker", Screen::Picker), ("settings", Screen::Settings)] {
+        let ctx = in_theme();
+        let mut on = app(system);
+        on.set_screen(&ctx, screen);
+        let tree = pass_of(&ctx, &mut on);
+        assert_eq!(on.screen, screen, "{name}: the screen was left");
+        views.push((name, tree));
+    }
+    let ctx = in_theme();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut step, _) = stepped_with(system, &ctx, CaptureErrorKind::Other, &script);
+    let tree = pass_of(&ctx, &mut step);
+    let is_step = shows_step(&step, &tree) && !shows_main(&step, &tree);
+    assert!(is_step, "setup: not the access step");
+    views.push(("setup", tree));
+    views
+}
+
+/// The rectangles `tree` paints with the edge's stroke (1 point of
+/// `stroke-neutral-weak` in `theme`, inside), with their painting index
+/// among [`every_shape`]'s.
+fn edge_strokes(tree: &Tree, theme: egui::Theme) -> Vec<(usize, &egui::epaint::RectShape)> {
+    let colour = tokens::palette(theme).stroke_neutral_weak.color32();
+    every_shape(tree)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(at, shape)| match shape {
+            egui::Shape::Rect(rect)
+                if rect.stroke.width == 1.0
+                    && rect.stroke.color == colour
+                    && rect.stroke_kind == egui::StrokeKind::Inside =>
+            {
+                Some((at, rect))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The edge of `tree`: the one stroke of [`edge_strokes`] on the base's
+/// rect with the window's corners (12 points) and no fill; its index.
+fn the_edge(tree: &Tree, theme: egui::Theme, view: &str) -> usize {
+    let base = base_rect(tree).unwrap_or_else(|| panic!("{view}: no base"));
+    let edges: Vec<usize> = edge_strokes(tree, theme)
+        .into_iter()
+        .filter(|(_, rect)| {
+            rect.rect == base
+                && rect.corner_radius == egui::CornerRadius::same(12)
+                && rect.fill == Color32::TRANSPARENT
+        })
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(edges.len(), 1, "{view}: {edges:?}");
+    edges[0]
+}
+
+#[test]
+fn the_window_has_its_edge_on_every_screen_on_windows() {
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        for (view, tree) in edge_views(System::Windows, theme) {
+            the_edge(&tree, theme, &format!("{theme:?} {view}"));
+        }
+    }
+}
+
+#[test]
+fn the_edge_is_painted_over_the_screens_content() {
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        let block = tokens::palette(theme).bg_layer_default.color32();
+        for (view, tree) in edge_views(System::Windows, theme) {
+            let edge = the_edge(&tree, theme, &format!("{theme:?} {view}"));
+            let last_block = every_shape(&tree)
+                .into_iter()
+                .rposition(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == block));
+            let last_block = last_block.unwrap_or_else(|| panic!("{theme:?} {view}: no block"));
+            assert!(
+                edge > last_block,
+                "{theme:?} {view}: {edge} <= {last_block}"
+            );
+        }
+    }
+}
+
+#[test]
+fn no_edge_on_macos_or_linux() {
+    for system in [System::Macos, System::Linux] {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            for (view, tree) in edge_views(system, theme) {
+                let base = base_rect(&tree).unwrap_or_else(|| panic!("{view}: no base"));
+                let on_base: Vec<_> = edge_strokes(&tree, theme)
+                    .into_iter()
+                    .filter(|(_, rect)| rect.rect == base)
+                    .collect();
+                assert!(
+                    on_base.is_empty(),
+                    "{system:?} {theme:?} {view}: {on_base:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The root ui's rect grows with content taller than the window; the edge
+/// stays on the rect the base filled. A screen rect far shorter than the
+/// main screen's and the access step's content (neither scrolls) makes
+/// them overflow, which the test checks.
+#[test]
+fn the_edge_keeps_the_windows_rect_when_the_content_is_taller() {
+    const SHORT: f32 = 200.0;
+    let theme = egui::Theme::Light;
+    let ctx = themed();
+    let mut main = app(System::Windows);
+    let main_tree = frame_high(&ctx, (SHORT, true), Vec::new(), |ui| main.both(ui));
+    assert!(shows_main(&main, &main_tree), "main: not the main screen");
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut step, _) = stepped_with(System::Windows, &ctx, CaptureErrorKind::Other, &script);
+    let step_tree = frame_high(&ctx, (SHORT, true), Vec::new(), |ui| step.both(ui));
+    assert!(shows_step(&step, &step_tree), "setup: not the access step");
+    for (view, tree) in [("main", main_tree), ("setup", step_tree)] {
+        let base = base_rect(&tree).unwrap_or_else(|| panic!("{view}: no base"));
+        assert_eq!(base.bottom(), SHORT, "{view}: the base is the window's");
+        let overflows = every_shape(&tree)
+            .into_iter()
+            .any(|shape| shape.visual_bounding_rect().bottom() > SHORT + 1.0);
+        assert!(overflows, "{view}: the content fits; the premise fails");
+        the_edge(&tree, theme, view);
+    }
+}
+
 /// The pass that hides the window, by a close to the tray or by the
 /// restart rule, paints nothing: on macOS it shows the window's fill, not
 /// black. This pins what the clear colour relies on.

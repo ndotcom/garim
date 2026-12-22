@@ -673,6 +673,9 @@ const OWN_TEST: &[(&str, &str)] = &[
 /// block): 1.4.11 asks 3:1 of user interface components and of graphics
 /// needed to understand the content, and a line between groups is
 /// neither: the shape buttons and the swatches identify themselves. So is
+/// the window's edge on Windows (`chrome::edge`, `stroke-neutral-weak`
+/// over the block): it marks where the window ends against whatever lies
+/// behind it and is not needed to identify a control or its state. So is
 /// the closed select's field (`select::paint_field`, `bg-neutral-weak` on
 /// the block, with no edge): it is identified by its icon, the chevron, and
 /// its text in `fg-neutral`, which meet the text's 4.5 on its fill; its
