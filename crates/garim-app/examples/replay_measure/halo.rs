@@ -163,7 +163,9 @@ impl Halo {
         text.push_str(&format!("# halo composed with two mattes {twice}\n"));
         text.push_str(
             "# halo note: the frames are the clip's files, without the sent frames' tag rows \
-             or face covers\n",
+             or face covers\n\
+             # halo note: pixels outside T1 where the matte is 255 (seen factor 0) are counted \
+             in the leak's pixel counts and histograms, at 0\n",
         );
         if let Some(dir) = self.stills {
             text.push_str(&stills_text(dir, &outcome, &steps, paths));

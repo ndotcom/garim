@@ -5,6 +5,8 @@
 //! under every candidate; the control ties the f64 TODAY to the product's
 //! blur on every measured frame.
 
+use garim_vision::SegmenterKind;
+
 use super::blur::{Grid, Small, Up, channel, product_blur, today_bytes};
 use super::lines::{Head, flicker_line, frame_line, histogram_lines};
 use super::numbers::{Histograms, Measuring, flicker, numbers, resting};
@@ -50,7 +52,8 @@ pub(super) fn measure(
             flickers: Vec::new(),
         },
         skipped: [0; Skip::ALL.len()],
-        histograms: [[[[0; 65]; 7]; 3]; CANDIDATES.len()],
+        histograms: vec![[[[[0; 65]; 7]; 3]; CANDIDATES.len()]; KINDS.len() * CLASSES.len()],
+        blocks_measured: [false; KINDS.len() * CLASSES.len()],
         control: [0; 3],
         table_disagrees: 0,
     };
@@ -66,6 +69,30 @@ pub(super) fn measure(
     run.outcome
 }
 
+/// The models' names, in the blocks' order.
+const KINDS: [&str; 2] = ["landscape", "multiclass"];
+/// The classes' names, in the blocks' order.
+const CLASSES: [&str; 3] = ["still", "moving", "-"];
+
+/// A model's name.
+fn kind_name(kind: SegmenterKind) -> &'static str {
+    match kind {
+        SegmenterKind::Landscape => KINDS[0],
+        SegmenterKind::Multiclass => KINDS[1],
+    }
+}
+
+/// The histograms' block of a model and a class (one of [`CLASSES`]).
+fn block_of(kind: SegmenterKind, class: &str) -> usize {
+    let class = CLASSES.iter().position(|&c| c == class).unwrap_or(2);
+    KINDS
+        .iter()
+        .position(|&k| k == kind_name(kind))
+        .unwrap_or(0)
+        * CLASSES.len()
+        + class
+}
+
 /// The pass's state.
 struct Run<'a> {
     steps: &'a [Kept],
@@ -78,8 +105,11 @@ struct Run<'a> {
     outcome: Outcome,
     /// Per [`Skip::ALL`].
     skipped: [u64; Skip::ALL.len()],
-    /// Per candidate, pooled over the run.
-    histograms: [Histograms; CANDIDATES.len()],
+    /// Per block (model, then class: [`block_of`]) and candidate, pooled
+    /// over the run's frames of that block.
+    histograms: Vec<[Histograms; CANDIDATES.len()]>,
+    /// The blocks that hold a measured frame: only they print `hh` lines.
+    blocks_measured: [bool; KINDS.len() * CLASSES.len()],
     /// Frames controlled; of them, those whose integer TODAY differs from
     /// the product's blur; those whose f64 TODAY is over 1.5 levels off.
     control: [u64; 3],
@@ -152,12 +182,16 @@ impl Run<'_> {
             .collect();
         self.control(bgra, &done.colour[0]);
         let paired = done.paired;
+        let kind = self.steps[paired.step].kind;
+        let block = block_of(kind, done.class);
+        self.blocks_measured[block] = true;
         let head = Head {
             sequence: self.steps[paired.step].sequence,
             clip: paired.clip,
             matte_clip: paired.matte_clip,
             age: paired.age,
             class: done.class,
+            kind: kind_name(kind),
         };
         let shot = Shot {
             clip: paired.clip,
@@ -177,7 +211,8 @@ impl Run<'_> {
             person: &done.person,
         };
         for (c, candidate) in CANDIDATES.iter().enumerate() {
-            let numbers = numbers(&m, candidate, &done.colour[c], &mut self.histograms[c]);
+            let histograms = &mut self.histograms[block][c];
+            let numbers = numbers(&m, candidate, &done.colour[c], histograms);
             self.table_disagrees += u64::from(!numbers.table_agrees);
             self.outcome
                 .text
@@ -243,9 +278,8 @@ impl Run<'_> {
         for (c, candidate) in CANDIDATES.iter().enumerate() {
             let pair = (&first.colour[c], &second.colour[c]);
             let (sum, count) = flicker(&self.grid, &self.up, &mask, pair);
-            self.outcome
-                .text
-                .push_str(&flicker_line(ends, candidate.name, (sum, count)));
+            let line = flicker_line(ends, kind_name(a.kind), candidate.name, (sum, count));
+            self.outcome.text.push_str(&line);
             mean[c] = (count > 0).then(|| sum / count as f64);
         }
         let shot = |d: &Done| Shot {
@@ -262,8 +296,16 @@ impl Run<'_> {
     /// The pooled histograms and the counts of the run.
     fn end(&mut self) {
         let text = &mut self.outcome.text;
-        for (candidate, histograms) in CANDIDATES.iter().zip(&self.histograms) {
-            text.push_str(&histogram_lines(candidate.name, histograms));
+        let blocks = KINDS
+            .iter()
+            .flat_map(|&kind| CLASSES.iter().map(move |&class| (kind, class)));
+        for (block, (lead, candidates)) in blocks.zip(&self.histograms).enumerate() {
+            if !self.blocks_measured[block] {
+                continue;
+            }
+            for (candidate, histograms) in CANDIDATES.iter().zip(candidates) {
+                text.push_str(&histogram_lines(lead, candidate.name, histograms));
+            }
         }
         for (skip, count) in Skip::ALL.iter().zip(self.skipped) {
             text.push_str(&format!("# halo skipped {} {count}\n", skip.name()));
@@ -294,18 +336,41 @@ mod tests {
     /// A landscape step whose raw p steps at texel 128 and whose matte is
     /// 0 up to texel 128 and 255 after (the chain's for that step).
     fn step(sequence: u64) -> Kept {
-        let kind = SegmenterKind::Landscape;
+        step_of(sequence, SegmenterKind::Landscape, 128)
+    }
+
+    /// A step of `kind` whose raw p steps at column `edge`, with the
+    /// chain's matte for it (0 up to `edge`, 255 after).
+    fn step_of(sequence: u64, kind: SegmenterKind, edge: usize) -> Kept {
         let column = |n: usize| n % kind.width();
         Kept {
             sequence,
             kind,
             p: (0..kind.len())
-                .map(|n| f32::from(u8::from(column(n) >= 128)))
+                .map(|n| f32::from(u8::from(column(n) >= edge)))
                 .collect(),
             alpha: (0..kind.len())
-                .map(|n| if column(n) <= 128 { 0 } else { 255 })
+                .map(|n| if column(n) <= edge { 0 } else { 255 })
                 .collect(),
         }
+    }
+
+    /// Clip frame `10 + s` for sequence `s`, and a row planned for each.
+    fn frames_and_report(sequences: std::ops::RangeInclusive<u64>) -> (Vec<(u64, u32)>, String) {
+        let frames = sequences.clone().map(|s| (s, 10 + s as u32)).collect();
+        let report = sequences
+            .map(|s| 10 + s)
+            .map(|clip| format!("{clip}\t1.0\tlive\tcovered\t-\t{clip}\t2.0\t{clip}\t4\n"))
+            .collect();
+        (frames, report)
+    }
+
+    /// Field `n` (from 0) of every line beginning `prefix`, as a number.
+    fn fields(text: &str, prefix: &str, n: usize) -> Vec<u64> {
+        text.lines()
+            .filter(|l| l.starts_with(prefix))
+            .map(|l| l.split('\t').nth(n).unwrap().parse().unwrap())
+            .collect()
     }
 
     /// A 160 x 90 BGRA frame with content in every channel.
@@ -334,8 +399,10 @@ mod tests {
     }
 
     /// Four steps, each frame blended with its own matte or the one before:
-    /// steps 0, 1 (a still pair) and 3 are measured: 24 `h` lines, 8 `hf`,
-    /// 8 x 21 `hh`; nothing skipped; the control holds on all three.
+    /// steps 0, 1 (a still pair) and 3 are measured: 24 `h` lines, 8 `hf`;
+    /// the `hh` lines come per model and class measured: landscape `-`
+    /// (step 0) and landscape `still` (steps 1 and 3), 2 x 8 x 21; nothing
+    /// skipped; the control holds on all three.
     #[test]
     fn a_run_over_synthetic_steps_prints_every_line() {
         let steps: Vec<Kept> = (1..=4).map(step).collect();
@@ -350,7 +417,11 @@ mod tests {
         let outcome = measure(&input, Grid::product(160, 90), 700, &|_| Some(frame()));
         let text = &outcome.text;
         assert_eq!(count(text, "h\t"), 24, "{text}");
-        assert_eq!((count(text, "hf\t"), count(text, "hh\t")), (8, 168));
+        assert_eq!(count(text, "h\t1\t11\t11\t0\t-\tlandscape\ttoday\t"), 1);
+        assert_eq!(count(text, "hf\t1\t2\t1\t11\t12\tlandscape\ttoday\t"), 1);
+        assert_eq!((count(text, "hf\t"), count(text, "hh\t")), (8, 336));
+        assert_eq!(count(text, "hh\tlandscape\t-\t"), 168);
+        assert_eq!(count(text, "hh\tlandscape\tstill\t"), 168);
         for skip in Skip::ALL {
             assert!(
                 text.contains(&format!("# halo skipped {} 0\n", skip.name())),
@@ -361,6 +432,71 @@ mod tests {
         assert!(text.contains(control) && text.contains("# halo table disagrees on 0\n"));
         assert!(text.contains("# halo measured 3 frames\n"), "{text}");
         assert_eq!((outcome.facts.len(), outcome.flickers.len()), (3, 1));
+    }
+
+    /// Landscape steps 1 to 3 (the model that serves while the multiclass
+    /// one is prepared), then multiclass steps 4 and 5, step 5's p moved by
+    /// 16 columns (16 x 256 of 65536 texels cross 0.5: moving). Measured:
+    /// step 1 (`-`), 2 (`still`), 4 (`-`: the step before is of another
+    /// model) and 5 (`moving`). Four blocks of `hh` lines, and for every
+    /// candidate, indicator and band their counts add up to the pixels the
+    /// `h` lines counted: shown for TODAY, T1, every pixel (field 21 of an
+    /// `h` line, field 6 of an `hh` line). Only the still pair flickers.
+    #[test]
+    fn the_histograms_split_by_model_and_class_add_up_to_the_whole() {
+        use SegmenterKind::{Landscape, Multiclass};
+        let steps = vec![
+            step_of(1, Landscape, 128),
+            step_of(2, Landscape, 128),
+            step_of(3, Landscape, 128),
+            step_of(4, Multiclass, 128),
+            step_of(5, Multiclass, 144),
+        ];
+        let (frames, report) = frames_and_report(1..=5);
+        let input = Input {
+            steps: &steps,
+            blends: &[(1, 1), (2, 1), (3, 3), (4, 4), (5, 4)],
+            frames: &frames,
+            report: &report,
+        };
+        let outcome = measure(&input, Grid::product(160, 90), 700, &|_| Some(frame()));
+        let text = &outcome.text;
+        let blocks = [
+            "landscape\t-",
+            "landscape\tstill",
+            "multiclass\t-",
+            "multiclass\tmoving",
+        ];
+        for block in blocks {
+            assert_eq!(count(text, &format!("hh\t{block}\t")), 168, "{block}");
+        }
+        assert_eq!(count(text, "hh\t"), 4 * 168);
+        let split: u64 = blocks
+            .iter()
+            .flat_map(|block| fields(text, &format!("hh\t{block}\ttoday\tt1\tall\t"), 6))
+            .sum();
+        let whole: u64 = fields(text, "h\t", 21).iter().step_by(8).sum();
+        assert_eq!(count(text, "h\t"), 32);
+        assert!(whole > 0 && split == whole, "{split} {whole}");
+        assert_eq!(count(text, "hf\t"), 8);
+    }
+
+    /// A pair whose second step crossed 0.5 at 8 of 256 columns (3 % of
+    /// the texels) against the first is `moving`: no `hf` line.
+    #[test]
+    fn a_moving_successor_gives_no_hf_line() {
+        let steps = vec![step(1), step_of(2, SegmenterKind::Landscape, 120)];
+        let (frames, report) = frames_and_report(1..=2);
+        let input = Input {
+            steps: &steps,
+            blends: &[(1, 1), (2, 2)],
+            frames: &frames,
+            report: &report,
+        };
+        let outcome = measure(&input, Grid::product(160, 90), 700, &|_| Some(frame()));
+        assert_eq!(count(&outcome.text, "h\t2\t12\t12\t0\tmoving\t"), 8);
+        assert_eq!(count(&outcome.text, "hf\t"), 0);
+        assert!(outcome.flickers.is_empty());
     }
 
     /// With a bound of one frame, one is measured and the bound is said.

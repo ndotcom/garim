@@ -398,6 +398,26 @@ mod tests {
         assert_eq!((table[0][1], table[1]), (0.0, [0.0; 3]));
     }
 
+    /// The raw step at 10 (T1 from x = 48) under a matte 0 up to texel 8
+    /// and 255 from 9: the ramp 51, 102, 152, 203 at x = 41 .. 44, so the
+    /// seen factor at x = 40 .. 47 is 1, 204/255, 153/255, 103/255, 52/255,
+    /// 0, 0, 0. Band [0, 8) of T1 holds x = 41 .. 47 (x = 40 is 8 away):
+    /// 7 a row, 112 in all. TODAY's small plane of T1 is s2 = 277/625,
+    /// s3 = 357/625 at texels 2, 3 (the step's passes, as above); x reads
+    /// them with the high weight w = 2x + 1 - 16 - 64: 3, 5, 7, 9 at
+    /// x = 41 .. 44, so the shares are (29 x 277 + 3 x 357) / 20000 =
+    /// .4552, (27 x 277 + 5 x 357) / 20000 = .4632, .4712, .4792. Seen:
+    /// (204 x .4552 + 153 x .4632 + 103 x .4712 + 52 x .4792) / 255 =
+    /// 237.1824 / 255 a row, times 16: 3794.9184 / 255 = 14.882033.
+    #[test]
+    fn the_leak_in_the_first_band_is_share_times_v() {
+        let numbers = Case::new(10, 8).numbers("today");
+        assert_eq!(numbers.leak_count[0][0], 112);
+        let want = 3794.9184 / 255.0;
+        let got = numbers.leak_sum[0][0];
+        assert!((got - want).abs() < 1e-9, "{got} {want}");
+    }
+
     /// Leak pixels are outside T1 and the indicator: for the raw step at
     /// 10, T1 from x = 48 (48 pixels a row outside), T2 from 43 (43), T3
     /// from 53 inside T1 (48); 16 rows.
@@ -527,5 +547,42 @@ mod tests {
             assert_eq!(case.numbers(name).fallback, Some((144, 0.0)), "{name}");
         }
         assert_eq!(case.numbers("cf-pixel").fallback, None);
+    }
+
+    /// The same matte with a person: p = 1 on texels 26, 27, so T1 is
+    /// x = 128 .. 137 (x = 128, 129 read 3/5 and 4/5 of texel 26; 135 ..
+    /// 137 read 1, 4/5, 3/5 of texel 27), 10 of tile 8's 16 columns: its
+    /// mean 0.625, the only non-zero tile. Dilated, no weight reaches texel
+    /// 9 (D = 0) and none is on the person's tiles (N = 0): nc-pixel+2's
+    /// texel 8 is 0, its texel 9 TODAY's value. TODAY's passes of the
+    /// impulse at texel 8 give at texel 9, by the mirror of the impulse at
+    /// 1 read at 0: rounds [1,1,1,1,0..], [5,5,4,3,2,1,0..],
+    /// [24,22,19,15,10,6,3,1,0,0], then 3 x 24 + 22 + 19 = 113 over 625:
+    /// 0.625 x 113 / 625 = 0.113.
+    /// The seen pixels x = 146 .. 154 (outside T1): x = 146 .. 151 read
+    /// texel 9 at 21/32, 23/32 .. 31/32 (w = 2x + 1 - 16 - 256), with v =
+    /// 51, 102, 152, 203, 255, 204 over 255; x = 152 .. 154 read texel 9
+    /// alone, v = 153, 103, 52 over 255. A row: 0.113 x ((21 x 51 + 23 x
+    /// 102 + 25 x 152 + 27 x 203 + 29 x 255 + 31 x 204) / (32 x 255) +
+    /// (153 + 103 + 52) / 255) = 0.113 x (26417 + 9856) / 8160 = 0.113 x
+    /// 36273 / 8160; times 16 rows: 8.036959.
+    #[test]
+    fn the_fallback_sums_the_persons_seen_share_where_today_stands_in() {
+        let matte: Vec<u8> = (0..128)
+            .map(|n| if n % 32 <= 2 || n % 32 == 30 { 0 } else { 255 })
+            .collect();
+        let p: Vec<f32> = (0..128)
+            .map(|n| f32::from(u8::from((26..=27).contains(&(n % 32)))))
+            .collect();
+        let case = Case::of(&p, &matte);
+        let t1 = |x: usize| case.person.t1[8 * 160 + x];
+        assert!(
+            (127..=138).all(|x| t1(x) == (128..=137).contains(&x)),
+            "premise"
+        );
+        let (count, sum) = case.numbers("nc-pixel+2").fallback.unwrap();
+        let want = 16.0 * 0.113 * 36273.0 / 8160.0;
+        assert_eq!(count, 144);
+        assert!((sum - want).abs() < 1e-9, "{sum} {want}");
     }
 }
