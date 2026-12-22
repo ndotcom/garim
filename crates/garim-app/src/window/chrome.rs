@@ -102,6 +102,55 @@ const MAX_HEIGHT: f32 = 4096.0;
 /// Windows and Linux no decorations and a transparent window, so Garim's
 /// rounded fill is the window's shape. Never fails.
 pub(crate) fn viewport(system: System, strings: &Strings) -> ViewportBuilder {
+    // MEASURING BRANCH, never merged: the mode is read here, at start.
+    viewport_in(system, window_mode(system), strings)
+}
+
+/// MEASURING BRANCH, never merged: how the Windows window is made, chosen
+/// once at start by `GARIM_MEASURE_WINDOW`, to find why the window draws
+/// nothing on one OpenGL driver. Off Windows it is always `Default`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum WindowMode {
+    /// As on main: transparent, cleared to alpha 0, rounded.
+    Default,
+    /// `opaque`: not transparent, cleared to the panel fill, square.
+    Opaque,
+    /// `clear-one`: transparent and rounded, cleared to the panel fill
+    /// with alpha 1.
+    ClearOne,
+}
+
+/// MEASURING BRANCH, never merged: the variable that chooses the mode.
+const WINDOW_MODE_VARIABLE: &str = "GARIM_MEASURE_WINDOW";
+
+/// MEASURING BRANCH, never merged: the mode `value` names; anything else,
+/// or no value, is `Default`.
+pub(crate) fn window_mode_of(value: Option<&str>) -> WindowMode {
+    match value {
+        Some("opaque") => WindowMode::Opaque,
+        Some("clear-one") => WindowMode::ClearOne,
+        _ => WindowMode::Default,
+    }
+}
+
+/// MEASURING BRANCH, never merged: the mode on `system`, read from the
+/// environment once (the first call, which is the viewport's at start)
+/// and logged then; `Default` off Windows without reading anything.
+pub(crate) fn window_mode(system: System) -> WindowMode {
+    static MODE: std::sync::OnceLock<WindowMode> = std::sync::OnceLock::new();
+    if system != System::Windows {
+        return WindowMode::Default;
+    }
+    *MODE.get_or_init(|| {
+        let value = std::env::var(WINDOW_MODE_VARIABLE).ok();
+        let mode = window_mode_of(value.as_deref());
+        tracing::info!(?mode, "MEASURING BRANCH: the window mode");
+        mode
+    })
+}
+
+/// MEASURING BRANCH, never merged: [`viewport`] under `mode`.
+fn viewport_in(system: System, mode: WindowMode, strings: &Strings) -> ViewportBuilder {
     let first = vec2(size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT);
     let builder = ViewportBuilder::default()
         .with_title(strings.label(APP_NAME_ID))
@@ -117,6 +166,10 @@ pub(crate) fn viewport(system: System, strings: &Strings) -> ViewportBuilder {
             .with_fullsize_content_view(true)
             .with_titlebar_shown(false)
             .with_title_shown(false),
+        // MEASURING BRANCH, never merged.
+        System::Windows if mode == WindowMode::Opaque => {
+            builder.with_decorations(false).with_transparent(false)
+        }
         System::Windows | System::Linux => builder.with_decorations(false).with_transparent(true),
     }
 }
@@ -149,9 +202,33 @@ pub(crate) fn traffic_lights() -> (Rangef, f32) {
 /// The radius of the window's corners that Garim draws: none on macOS,
 /// whose corners are the system's.
 pub(crate) fn corner_radius(system: System) -> f32 {
+    // MEASURING BRANCH, never merged.
+    corner_radius_in(system, window_mode(system))
+}
+
+/// MEASURING BRANCH, never merged: [`corner_radius`] under `mode`; square
+/// on Windows under `Opaque`.
+fn corner_radius_in(system: System, mode: WindowMode) -> f32 {
     match system {
         System::Macos => 0.0,
+        System::Windows if mode == WindowMode::Opaque => 0.0,
         System::Windows | System::Linux => radius::R3,
+    }
+}
+
+/// MEASURING BRANCH, never merged: the window's clear colour (the app's
+/// `clear_color`) on `system` under `mode`: the panel fill on macOS, and
+/// on Windows under `Opaque` and `ClearOne` with alpha 1; transparent
+/// otherwise.
+pub(crate) fn clear_colour(system: System, mode: WindowMode, visuals: &egui::Visuals) -> [f32; 4] {
+    let mut fill = visuals.panel_fill.to_normalized_gamma_f32();
+    match (system, mode) {
+        (System::Macos, _) => fill,
+        (System::Windows, WindowMode::Opaque | WindowMode::ClearOne) => {
+            fill[3] = 1.0;
+            fill
+        }
+        (System::Windows | System::Linux, _) => [0.0; 4],
     }
 }
 
@@ -1024,6 +1101,79 @@ mod tests {
             assert_eq!(viewport.decorations, Some(false), "{system:?}");
             assert_eq!(viewport.transparent, Some(true), "{system:?}");
             assert_ne!(viewport.fullsize_content_view, Some(true), "{system:?}");
+        }
+    }
+
+    // MEASURING BRANCH, never merged: the window mode of
+    // `GARIM_MEASURE_WINDOW`.
+    const MODES: [WindowMode; 3] = [
+        WindowMode::Default,
+        WindowMode::Opaque,
+        WindowMode::ClearOne,
+    ];
+
+    // MEASURING BRANCH, never merged.
+    #[test]
+    fn the_window_mode_is_read_from_its_value() {
+        for value in [None, Some(""), Some("x"), Some("OPAQUE")] {
+            assert_eq!(window_mode_of(value), WindowMode::Default, "{value:?}");
+        }
+        assert_eq!(window_mode_of(Some("opaque")), WindowMode::Opaque);
+        assert_eq!(window_mode_of(Some("clear-one")), WindowMode::ClearOne);
+    }
+
+    // MEASURING BRANCH, never merged.
+    #[test]
+    fn only_the_opaque_mode_makes_the_windows_window_opaque_and_square() {
+        let strings = english(System::Windows);
+        for mode in MODES {
+            let viewport = viewport_in(System::Windows, mode, &strings);
+            let opaque = mode == WindowMode::Opaque;
+            assert_eq!(viewport.decorations, Some(false), "{mode:?}");
+            assert_eq!(viewport.transparent, Some(!opaque), "{mode:?}");
+            let radius = if opaque { 0.0 } else { radius::R3 };
+            assert_eq!(corner_radius_in(System::Windows, mode), radius, "{mode:?}");
+        }
+    }
+
+    // MEASURING BRANCH, never merged.
+    #[test]
+    fn the_windows_clear_colour_follows_the_mode() {
+        for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
+            let mut fill = visuals.panel_fill.to_normalized_gamma_f32();
+            fill[3] = 1.0;
+            let clear = |mode| clear_colour(System::Windows, mode, &visuals);
+            assert_eq!(clear(WindowMode::Default), [0.0; 4]);
+            assert_eq!(clear(WindowMode::Opaque), fill);
+            assert_eq!(clear(WindowMode::ClearOne), fill);
+        }
+    }
+
+    // MEASURING BRANCH, never merged.
+    #[test]
+    fn macos_and_linux_ignore_the_window_mode() {
+        let visuals = egui::Visuals::dark();
+        let panel = visuals.panel_fill.to_normalized_gamma_f32();
+        for system in [System::Macos, System::Linux] {
+            let strings = english(system);
+            let clear = if system == System::Macos {
+                panel
+            } else {
+                [0.0; 4]
+            };
+            let radius = if system == System::Macos {
+                0.0
+            } else {
+                radius::R3
+            };
+            let transparent = viewport_of(system).transparent;
+            for mode in MODES {
+                let viewport = viewport_in(system, mode, &strings);
+                assert_eq!(viewport.transparent, transparent, "{system:?} {mode:?}");
+                assert_eq!(clear_colour(system, mode, &visuals), clear, "{system:?}");
+                assert_eq!(corner_radius_in(system, mode), radius, "{system:?}");
+            }
+            assert_eq!(window_mode(system), WindowMode::Default, "{system:?}");
         }
     }
 

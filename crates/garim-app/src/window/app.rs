@@ -6205,11 +6205,9 @@ impl eframe::App for App {
     /// `custom_window_frame` example does the same) and a hidden window's
     /// pass shows nothing.
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        if self.system == System::Macos {
-            visuals.panel_fill.to_normalized_gamma_f32()
-        } else {
-            [0.0; 4]
-        }
+        // MEASURING BRANCH, never merged: per the window mode on Windows.
+        let mode = chrome::window_mode(self.system);
+        chrome::clear_colour(self.system, mode, visuals)
     }
 
     /// Every orderly end comes here: the close that quits, the tray's
