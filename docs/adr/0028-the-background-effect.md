@@ -1521,18 +1521,26 @@ person nor background. The output thread is unchanged. The bounds 0.10 to
 0.50 of item 7 and of the amendments above are replaced.
 
 **Why the closing.** The maintainer chose the plain erosion's look. The
-plan's first reading found a cost they had not seen: a 3×3 minimum grows a
-one-texel dip of the probability inside the body into a hole that the blur
-no longer heals. Measured: with the plain erosion, 482 interior texels
-drawn below half in 137 of 7,439 steps (landscape), in three clips of ten,
-several steps a second in two of them; with the closing first: none. The
-outline is where the chosen column had it (seen in panels of the same
-moments by the coordinator). The maintainer was shown two of those panels
-with the reason.
+plan's first reading found a cost not named to them, though the headset
+panel they chose from shows it (a patch of backdrop inside the ear cup): a
+3×3 minimum grows a one-texel dip of the probability inside the body into
+a hole that the blur no longer heals. Measured: with the plain erosion,
+482 interior texels drawn below half in 137 of 7,439 steps (landscape), in
+three clips of ten (65 of 896 and 61 of 380 steps in the two worst: about
+two a second over those clips); with the closing first: none. The measure
+counts dips up to 2×2 texels inside an area the model calls person
+firmly; larger ones are not counted. The outline is nearly where the
+chosen column had it ("person not drawn" 4,303.1 px a step against the
+plain erosion's 4,578.6; the coordinator looked at panels of the same
+moments on 2026-12-22 and sent the maintainer two of them with the
+reason, in the session's conversation). A third form, eroding the outline
+only and keeping the interior (the "core matte" idea), was weighed and not
+measured.
 
-**The measurement** (the tool of the 2026-12-18 amendment carried onto
-main, branch `measure/matte-bounds`; it reproduces the 12-18 runs step for
-step: 9,717 of 9,732 steps equal as text; ten clips of 30 s, twenty
+**The measurement** (the tool of the 2026-12-18 amendment on branch
+`measure/matte-bounds`, d137d01e, never merged; its control reproduces the
+12-18 runs step for step: 9,717 of 9,732 steps equal as text, the UI
+lane's note `matte-bounds-control-2026-12-22`; ten clips of 30 s, twenty
 replays, both model kinds; per step at the frame's size, 1280×720; today |
 this chain):
 
@@ -1543,7 +1551,7 @@ this chain):
 | person not drawn (alpha < 0.5 where the model > 0.90), px | 0.1 → 4,303.1 | 0 → 2,222.2 |
 | ramp, median px | 6.90 → 5.65 | 6.16 → 4.32 |
 | crossings of alpha 0.5, at rest and moving in sum | 61.2 → 58.6 | 111.3 → 104.4 |
-| interior holes | none → none | none → none |
+| interior holes (dips up to 2×2 texels) | none → none | none → none |
 
 The "at rest" column of the 12-18 flicker measure is not read for this
 chain: it classes a crossing by the texel's own probability change, and
@@ -1552,46 +1560,69 @@ after a minimum or maximum a texel's alpha follows its neighbours'.
 **The cost, stated.** The outline lies one matte texel inside the model's
 (about 5 px at 720p on the landscape plane; 5 px across and 2.8 px down on
 the multiclass one): the "person not drawn" row is that ring, a larger
-share of a small or distant person. Narrow attached parts kept: up to two
-texels wide 22.5 % (landscape) and 22.9 % (multiclass); up to four 34.9 %
-and 31.7 %; up to six 44.5 % and 39.0 %. A 3×3 closing fills gaps up to
-two texels wide (10 px at 720p; 5.6 px down on the multiclass plane):
-between an arm and the body or between fingers the camera's picture then
-shows where the backdrop should; not seen as a visible fault in the ten
-clips (they hold no spread fingers and no narrow gap at the arm). The edge
-is stepped when enlarged (the matte's texel).
+share of a small or distant person. Narrow attached parts kept, as shares
+of what today's chain draws: up to two texels wide 22.5 % (landscape) and
+22.9 % (multiclass); up to four 34.9 % and 31.7 %; up to six 44.5 % and
+39.0 %. By the window's shape (a square): parts of the person up to two
+texels wide along a row or column, and up to about 2.8 texels across a
+diagonal, are not drawn unless the closing joins them to something; and
+the closing fills gaps up to two texels wide along a row or column (10 px
+at 720p; 5.6 px down on the multiclass plane) and up to about 2.8 texels
+across a diagonal gap (about 14 px at 720p on the landscape plane). In a
+filled gap the camera's picture is drawn as person: under 흐림 the room
+behind shows sharp where it should be blurred; under 이미지 the user's real
+room shows where the chosen picture should be, which is what the effect is
+there to hide; such a gap can be anywhere the outline has one (between an
+arm and the body, between fingers). Not looked at: the ten clips hold no
+spread fingers and no narrow gap at the arm. Where the clips do have such
+gaps the closing draws them: the firm-halo and ring rows of this chain
+(11.0 and 21.7 px a step, landscape) are those fills (the plain erosion
+has 0.0 for both). The edge is stepped when enlarged three times (the
+matte's texel; seen by the coordinator on the eroded columns and recorded
+by the UI lane for (0.30, 0.50)).
 
-**What was found on the way.** The drawn edge depends only on the bounds'
-midpoint (the smoothstep is 0.5 there). The halo was the 12-18 blur times
-the low midpoint 0.30: the drawn edge sat outside the model's own line.
-With bounds alone the knee is at a midpoint of 0.40 to 0.425 (98 to 99.5 %
-of the firm halo gone for 5 to 10 % of the two-texel-wide parts);
-(0.30, 0.55) alone left 96.6 px of halo a step (landscape). What remained
-visible to the maintainer there was the ring and, inside the edge, the
-camera's own mixed pixels (the lens and the encoder spread the edge over 5
-to 6 px), which no bounds reach until the line sits up to a texel inside.
+**What was found on the way.** The half-alpha line depends only on the
+bounds' midpoint (the smoothstep is 0.5 there); the ring depends on the
+ramp's width too. The halo came with the 12-18 blur at the low midpoint
+0.30: the drawn edge sat outside the model's own line. With bounds alone
+the knee, on the landscape model, is at a midpoint of 0.40 to 0.425 (98 to
+99.5 % of the firm halo gone for 5 to 10 % of the two-texel-wide parts);
+(0.30, 0.55) alone left 96.6 px of halo a step. A rim analysis of one
+frame (one clip, three rows) finds two things at (0.30, 0.55): the ring
+(alpha 0.1 to 0.6 over wall), and inside the edge the camera's own mixed
+pixels (the edge spread over 5 to 6 px by lens and encoder), which no
+bounds reach until the line sits up to a texel inside.
 
 **Precedent.** Shrinking a matte ("choke", "erode") is an established
-operation (After Effects' Simple Choker, Nuke's Erode, Blender's
-Dilate/Erode, FFmpeg's `erosion`, OpenCV). Filling before shrinking:
-obs-backgroundremoval 1.1.13's contour step; Blender's and Primatte's core
-matte. No tool read closes and erodes GREY values and then softens:
-Garim's order on grey values is its own. Both webcam tools read that use
-morphology grow the person or default to off (obs-backgroundremoval's
-feather may itself pull the edge inward at its default: inferred from its
-code, not confirmed); Keylight's page advises against eroding. On the
-bounds: Jitsi's lowest tier is where (0.10, 0.50) came from, inside a
-pipeline with an edge snap and a temporal average; its higher tiers use
-(0.28, 0.65); tools without an edge-aware filter cut at 0.5 to 0.75. The
-readings are in the UI lane's notes `matte-erosion-precedents-2026-12-22`
-and `matte-bounds-measurement-plan-2`.
+operation: Nuke 17.1v3's documentation of its matte tools and of Keylight
+(learn.foundry.com; Keylight's page advises against eroding), Blender
+4.2.0 (`COM_KeyingNode.cc:281-297`: its core matte, which by inference is
+eroded with the rest), FFmpeg n7.1 (`doc/filters.texi`, `erosion`), OpenCV
+4.10.0 (`imgproc.hpp:2291-2302`), After Effects' Simple Choker (the
+vendor's help page, Wayback snapshot of 2025-11-26); After Effects' Matte
+Choker was not read. Before shrinking: obs-backgroundremoval at 3f8bc140
+has a contour step (`src/background-filter.cpp:628-652`; the code was
+read, its effect inferred) and a feather (`:674-684`, which may itself
+pull the edge inward at its default: inferred, not confirmed); Primatte
+erodes a separate core matte before combining it with the edge matte. No
+tool read closes and erodes GREY values and then softens: Garim's order on
+grey values is its own. Both webcam tools read that use morphology grow
+the person or default to off. On the bounds: Jitsi's (0.10, 0.50) is from
+jitsi-meet c98d569 (item 7); the UI lane's two notes of 2026-12-22 read
+different files of Jitsi (one finds an edge snap and a temporal average
+round the bounds and (0.28, 0.65) in higher tiers; the other, at b9e274ce
+`JitsiStreamBackgroundEffect.ts:423`, a canvas blur only) and are not
+reconciled here; tools without an edge-aware filter cut at 0.5 to 0.75 by
+the first of them. The readings, with the searches, are in the UI lane's
+notes `matte-erosion-precedents-2026-12-22` and
+`matte-bounds-measurement-plan-2` (outside the repository).
 
-**Not changed, and stated.** The Blur backdrop's own halo (the backdrop is
-the strong blur of the whole frame, the person included): a separate
-piece. Pull request #728 (a guided filter) stays a draft. Limits of the
-measurement: ten clips of 30 s; "narrow" is a width in model texels, not
-hair as such; the panels were looked at by the UI lane, the coordinator
-and, for the choice, the maintainer; none is kept in the repository.
+**Not decided here.** The Blur backdrop's own halo (the backdrop is the
+strong blur of the whole frame, the person included). Pull request #728 (a
+guided filter), a draft. Limits of the measurement: ten clips of 30 s;
+"narrow" is a width in model texels, not hair as such; the panels were
+looked at by the UI lane, the coordinator and, for the choice, the
+maintainer; none is kept in the repository.
 
 ## B. `docs/adr/0019-where-the-host-finds-its-runtime-and-model.md`: a new section after "Amendment, 2026-12-11: the background model (ADR-0028)"
 
