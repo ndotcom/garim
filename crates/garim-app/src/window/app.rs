@@ -1416,6 +1416,8 @@ fn tray_from(built: Result<Box<dyn TrayHandle>, NoTray>) -> Option<TrayState> {
 enum QuitAsked {
     /// The tray's Quit.
     Tray,
+    /// The window's close (the red button, ⌘W) where it quits.
+    Close,
     /// A button of a set-up screen that quits ("Restart Garim" or "Quit
     /// Garim" while an app reads).
     Setup,
@@ -3742,7 +3744,7 @@ impl App {
         }
         self.ui_ran = false;
         if close_requested {
-            self.on_close_request(ctx);
+            self.on_close_request(ctx, now);
         }
         // The window lost focus: the confirmation closes as "keep the cover",
         // so the click that brings the window back finds no button to press,
@@ -4761,17 +4763,17 @@ impl App {
             SetupStep::Driver(DriverStep::RestartGarim) => {
                 let facts = self.unseen(now);
                 if quit_cuts_a_reader(facts.readers, facts.loop_exists_or_starting) {
-                    self.quit_from_tray(ctx, now, QuitAsked::Setup);
+                    self.quit_from_tray(ctx, now);
                 } else {
                     self.press_restart(ctx, now);
                 }
             }
             SetupStep::Driver(DriverStep::StillMissing) => match self.still_missing() {
                 StillMissingStep::FixFirst => (self.open)(Address::CameraExtensionSettings),
-                StillMissingStep::Reopen => self.quit_from_tray(ctx, now, QuitAsked::Setup),
+                StillMissingStep::Reopen => self.quit_from_tray(ctx, now),
             },
             SetupStep::Driver(DriverStep::MoveToApplications | DriverStep::RestartFailed) => {
-                self.quit_from_tray(ctx, now, QuitAsked::Setup);
+                self.quit_from_tray(ctx, now);
             }
             SetupStep::Checking
             | SetupStep::Driver(
@@ -5287,11 +5289,16 @@ impl App {
     /// later in this pass cannot show the window again, and hides the
     /// window: eframe applies the pass's commands before it calls
     /// `on_exit`, which then waits for the stop with nothing on screen.
-    fn on_close_request(&mut self, ctx: &egui::Context) {
+    ///
+    /// A close that would quit while an app is known to read Garim Camera
+    /// is cancelled and the quit question is asked at `now` instead
+    /// ([`App::ask_quit`]); "Quit anyway" then sends the close again.
+    fn on_close_request(&mut self, ctx: &egui::Context, now: Instant) {
         // In this order: a quit under way passes (the install's own exit
         // sends a Close); the last window's close is the machine's to see,
-        // before the rule below would quit for want of a tray; then the
-        // install hears a close that quits.
+        // before the rule below would quit for want of a tray; then a close
+        // that would cut a reader asks; then the install hears a close that
+        // quits.
         if !self.quitting && self.installing.last_window.is_some() {
             self.installing.last_window_closed = true;
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -5299,6 +5306,12 @@ impl App {
         }
         let quits = close_action(self.presence()) == CloseAction::Quit;
         if !self.quitting && quits {
+            let facts = self.unseen(now);
+            if quit_cuts_a_reader(facts.readers, facts.loop_exists_or_starting) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.ask_quit(ctx, now, QuitAsked::Close);
+                return;
+            }
             self.close_quits_install(ctx);
         }
         if self.quitting || quits {
@@ -5481,13 +5494,14 @@ impl App {
         }
     }
 
-    /// A quit raised by `asked`: goes ahead unless an application is known
-    /// to read Garim Camera; when one is, the quit question is asked first
-    /// ([`App::ask_quit`]).
-    fn quit_from_tray(&mut self, ctx: &egui::Context, now: Instant, asked: QuitAsked) {
+    /// A quit raised by a set-up screen's button: goes ahead unless an
+    /// application is known to read Garim Camera; when one is, the quit
+    /// question is asked first ([`App::ask_quit`]). The tray's Quit has its
+    /// own entry, which also answers the install ([`App::tray_quit`]).
+    fn quit_from_tray(&mut self, ctx: &egui::Context, now: Instant) {
         let facts = self.unseen(now);
         if quit_cuts_a_reader(facts.readers, facts.loop_exists_or_starting) {
-            self.ask_quit(ctx, now, asked);
+            self.ask_quit(ctx, now, QuitAsked::Setup);
         } else {
             self.quit_now(ctx);
         }
@@ -5519,14 +5533,21 @@ impl App {
         ctx.request_repaint();
     }
 
-    /// "Quit anyway": the question is taken and the quit goes on the way
-    /// that raised it.
-    fn quit_anyway(&mut self, ctx: &egui::Context) {
+    /// "Quit anyway" at `now`: the question is taken and the quit goes on
+    /// the way that raised it. The tray's goes through the install's answer
+    /// (an install that sealed while the question stood is given the quit
+    /// first, as any tray Quit during a sealed install is).
+    fn quit_anyway(&mut self, ctx: &egui::Context, now: Instant) {
         let Some(question) = self.quit_question.take() else {
             return;
         };
         match question.asked {
-            QuitAsked::Tray | QuitAsked::Setup => self.quit_now(ctx),
+            QuitAsked::Tray => self.tray_quit_answered(ctx, now),
+            QuitAsked::Close => {
+                self.close_quits_install(ctx);
+                self.quit_now(ctx);
+            }
+            QuitAsked::Setup => self.quit_now(ctx),
         }
     }
 
@@ -5635,7 +5656,7 @@ impl App {
         cancel_arrow_focus(ctx);
         let (keep, quit) = response.inner;
         if quit {
-            self.quit_anyway(ctx);
+            self.quit_anyway(ctx, now);
         } else if keep || response.should_close() {
             self.quit_question = None;
         }

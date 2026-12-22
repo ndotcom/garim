@@ -1437,14 +1437,18 @@ fn camera_closed(run: &Reading) -> bool {
     run.camera.lock().expect("the camera slot").is_none()
 }
 
+/// A close that quits with no app reading begins the stop and hides the
+/// window, unasked.
 #[test]
-fn a_close_that_quits_begins_the_stop_and_hides_the_window() {
+fn a_close_with_no_reader_quits_unasked() {
     let (mut run, _steps) = scripted_running(None);
+    run.readers(ReaderCount::Known(0));
     run.app.tray = None;
     let sent = logic(&run.ctx, &mut run.app, Some(true), true);
     assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
     assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
     assert!(run.app.quitting && !run.app.hidden);
+    assert!(run.app.quit_question.is_none(), "it asked");
     // Without `on_exit`: the shown window and the reader would keep the
     // loop, so only the quit the close began stops it.
     await_view(&run, |view| view.phase == crate::keeper::Phase::Idle);
@@ -1461,6 +1465,133 @@ fn a_close_that_hides_begins_no_stop() {
     assert!(run.app.keeper.wait_for_turn(GUARD), "the keeper ended");
     assert_eq!(run.app.keeper.view().phase, crate::keeper::Phase::Running);
     assert!(!camera_closed(&run), "the camera was closed");
+}
+
+/// A close that would quit while an app reads asks first, with no tray and
+/// with a tray that cannot tell whether its icon shows (Windows): the close
+/// is cancelled, nothing stops and the question says the close raised it.
+#[test]
+fn a_close_that_quits_with_a_known_reader_asks() {
+    for case in ["no tray", "presence unknown"] {
+        let mut run = reading();
+        if case == "no tray" {
+            run.app.tray = None;
+        } else {
+            run.record.borrow_mut().unknown = true;
+        }
+        let sent = logic(&run.ctx, &mut run.app, Some(true), true);
+        assert!(
+            sent.contains(&ViewportCommand::CancelClose),
+            "{case}: {sent:?}"
+        );
+        assert!(!sent.contains(&ViewportCommand::Visible(false)), "{case}");
+        assert!(!run.app.quitting && !run.app.hidden, "{case}");
+        let asked = run.app.quit_question.as_ref().map(|q| q.asked);
+        assert_eq!(asked, Some(QuitAsked::Close), "{case}");
+        let phase = run.app.keeper.view().phase;
+        assert_eq!(phase, crate::keeper::Phase::Running, "{case}");
+    }
+}
+
+/// "Quit anyway" after a close quits as an unasked close does: the close
+/// goes through, the stop begins and the window is hidden.
+#[test]
+fn quit_anyway_after_a_close_quits_through_the_one_stop() {
+    let mut run = reading();
+    run.app.tray = None;
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    let sent = quit_anyway(&run.ctx, &mut run.app, rig_now());
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(run.app.quitting && run.app.quit_question.is_none());
+    let sent = logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    await_view(&run, |view| view.phase == crate::keeper::Phase::Idle);
+}
+
+/// A close with the reader count unknown quits unasked: only a known
+/// reader is asked for.
+#[test]
+fn a_close_with_the_count_unknown_quits_unasked() {
+    let mut run = reading_source(settings(), ReaderCount::Unknown, true);
+    run.app.tray = None;
+    let sent = logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+    assert!(run.app.quitting && run.app.quit_question.is_none());
+}
+
+/// A close of a minimised window that would cut a reader brings the window
+/// forward for the question.
+#[test]
+fn a_close_of_a_minimised_window_brings_it_forward_for_the_question() {
+    let mut run = reading();
+    run.app.tray = None;
+    let sent = logic(&run.ctx, &mut run.app, Some(false), true);
+    for command in [
+        ViewportCommand::CancelClose,
+        ViewportCommand::Minimized(false),
+        ViewportCommand::Visible(true),
+        ViewportCommand::Focus,
+    ] {
+        assert!(sent.contains(&command), "{command:?}: {sent:?}");
+    }
+    assert!(run.app.quit_question.is_some());
+}
+
+/// The close's question raised in a pass whose window is not focused
+/// stays, unarmed.
+#[test]
+fn a_close_of_a_minimised_window_in_an_unfocused_pass_keeps_the_question() {
+    let mut run = reading();
+    run.app.tray = None;
+    let input = input_focused(Some(false), true, Some(false), Vec::new());
+    let app = &mut run.app;
+    let _ = run
+        .ctx
+        .run_logic(&input, |ctx| app.on_logic(ctx, rig_pass()));
+    let question = run.app.quit_question.as_ref().expect("no question");
+    assert_eq!(question.asked, QuitAsked::Close);
+    assert!(question.shown_at.is_none());
+    assert!(!run.app.quitting);
+}
+
+/// The close of the install's last window is the machine's to see: no
+/// question, even while an app reads.
+#[test]
+fn a_close_of_the_installs_last_window_asks_nothing() {
+    let mut run = reading();
+    run.app.tray = None;
+    run.app.installing.last_window = Some(AtPath::Nothing);
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(run.app.installing.last_window_closed);
+    assert!(run.app.quit_question.is_none(), "it asked");
+    assert!(!run.app.quitting);
+}
+
+/// A close that hides to the tray asks nothing, also while an app reads.
+#[test]
+fn a_close_that_hides_asks_nothing() {
+    let mut run = reading();
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(run.app.hidden && run.app.quit_question.is_none());
+}
+
+/// A second way out asked while the question stands replaces it: after
+/// the tray's Quit, a close that would quit asks again, and "Quit anyway"
+/// goes on the close's way.
+#[test]
+fn the_last_ask_is_the_one_remembered() {
+    let mut run = reading();
+    run.quit(Some(true));
+    let asked = run.app.quit_question.as_ref().map(|q| q.asked);
+    assert_eq!(asked, Some(QuitAsked::Tray), "the premise");
+    run.record.borrow_mut().unknown = true;
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    let asked = run.app.quit_question.as_ref().map(|q| q.asked);
+    assert_eq!(asked, Some(QuitAsked::Close));
+    let sent = quit_anyway(&run.ctx, &mut run.app, rig_now());
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(run.app.quitting);
 }
 
 #[test]
@@ -2484,9 +2615,10 @@ fn the_question_goes_when_the_window_is_hidden() {
 }
 
 /// The install's hand-over hides the window: the question goes with it,
-/// whether the window was shown or already hidden.
+/// whether the window was shown or already hidden (the walk through the
+/// install's own order is `the_installs_hide_window_clears_the_question`).
 #[test]
-fn the_installs_hide_window_clears_the_question() {
+fn hide_window_clears_the_question_shown_or_hidden() {
     for hidden in [false, true] {
         let (ctx, mut app) = parts_app();
         app.hidden = hidden;
@@ -5333,17 +5465,23 @@ fn with_no_tray_command_w_quits_as_the_red_button_does() {
     assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
     assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
     assert!(app.quitting && !app.hidden);
-    // With a reader known, as `a_close_that_quits_begins_the_stop_and_hides_the_window`.
+}
+
+/// Where a close quits, ⌘W while an app reads asks as the red button does
+/// (`a_close_that_quits_with_a_known_reader_asks`). A headless pass cannot
+/// turn the command into the close request, so the test sets it.
+#[test]
+fn command_w_where_it_quits_asks_as_the_close_does() {
     let (mut run, _steps) = scripted_running(None);
     run.app.tray = None;
     let (sent, _) = keyed_pass(&run.ctx, &mut run.app, command_w());
     assert_eq!(closes(&sent), 1, "{sent:?}");
     let sent = logic(&run.ctx, &mut run.app, Some(true), true);
-    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
-    assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
-    assert!(run.app.quitting && !run.app.hidden);
-    await_view(&run, |view| view.phase == crate::keeper::Phase::Idle);
-    assert!(camera_closed(&run), "the camera is open");
+    assert!(sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+    assert!(!run.app.quitting && !run.app.hidden);
+    let asked = run.app.quit_question.as_ref().map(|q| q.asked);
+    assert_eq!(asked, Some(QuitAsked::Close));
+    assert!(!camera_closed(&run), "the camera was closed");
 }
 
 #[test]
@@ -29707,9 +29845,142 @@ fn the_trays_quit_during_an_install_is_an_input_and_closes_no_viewport() {
 fn a_close_that_quits_while_sealed_is_a_quit_to_the_machine() {
     let mut rig = sealed_on_version("close-quits");
     assert!(rig.app.tray.is_none());
-    rig.acting(300, |app, ctx, _| app.on_close_request(ctx));
+    rig.acting(300, |app, ctx, now| app.on_close_request(ctx, now));
     assert!(!rig.app.installing.sealed);
     assert!(rig.app.quitting);
+}
+
+/// The install rig on 버전 with a tray, and the keeper of a [`reading`] app
+/// in place of its own: that loop runs for one known reader, so a quit
+/// would cut it and the tray's Quit asks, while the install reads its own
+/// count from the rig's seam (a known zero). The [`Reading`] is kept for
+/// its count.
+fn install_rig_reading(name: &str) -> (DownloadRig, Reading) {
+    let mut run = reading();
+    let mut rig = install_rig(name);
+    std::mem::swap(&mut rig.app.keeper, &mut run.app.keeper);
+    tray_on(&mut rig.app);
+    rig.app.set_screen(&rig.ctx, Screen::Version);
+    (rig, run)
+}
+
+/// The reader of `run`'s loop, now in `app`'s keeper, leaves: the keeper
+/// reports none, and the install's seam has a known zero copied at `at`.
+fn reader_leaves(app: &App, run: &Reading, at: Instant) {
+    *run.count.lock().expect("the count") = ReaderCount::Known(0);
+    let none = ReaderCount::Known(0);
+    let seen = app.keeper.wait_for_view(|view| view.readers == none, 100);
+    assert!(seen.is_some(), "the keeper never reported the reader gone");
+    readers_at(none, Some(at));
+}
+
+/// "Keep using Garim" by Escape in two drawn passes of the rig at `ms`:
+/// one that lays the dialog out, one with the key.
+fn keep_by_escape(rig: &mut DownloadRig, ms: u64) {
+    let at = rig.instant(ms);
+    let app = &mut rig.app;
+    frame(&rig.ctx, Vec::new(), |ui| app.both_at(ui, at));
+    frame(&rig.ctx, key(Key::Escape), |ui| app.both_at(ui, at));
+}
+
+/// The press on 버전 while an app reads stays pending under the question
+/// the tray's Quit raises, and after "Keep using Garim"; a Quit answered
+/// with "Quit anyway" drops it, as any tray Quit does, and quits.
+#[test]
+fn a_tray_quit_with_a_pending_install_press_and_a_reader_asks_and_keep_keeps_the_press() {
+    let (mut rig, _run) = install_rig_reading("pending-asks");
+    rig.app.ask_install();
+    assert!(rig.app.installing.pending.is_some(), "the premise: pending");
+    let sent = rig.acting(100, |app, ctx, now| app.tray_quit(ctx, now));
+    assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(rig.app.quit_question.is_some(), "no question");
+    assert!(
+        rig.app.installing.pending.is_some(),
+        "the question dropped the press"
+    );
+    keep_by_escape(&mut rig, 110);
+    assert!(rig.app.quit_question.is_none(), "Keep left it open");
+    assert!(
+        rig.app.installing.pending.is_some(),
+        "Keep dropped the press"
+    );
+    rig.acting(200, |app, ctx, now| app.tray_quit(ctx, now));
+    assert!(rig.app.quit_question.is_some(), "no second question");
+    let sent = rig.acting(210, |app, ctx, now| app.quit_anyway(ctx, now));
+    assert!(
+        rig.app.installing.pending.is_none(),
+        "the quit kept the press"
+    );
+    assert!(rig.app.quitting);
+    assert_eq!(closes(&sent), 1, "{sent:?}");
+}
+
+/// The one order in which the question meets the hand-over: a press on
+/// 버전 pending while an app reads; the tray's Quit asks; the reader
+/// leaves and the question stays; the press seals at `ms` 200, with the
+/// question still open. The prepare job answers `Ready`.
+fn sealed_under_the_question(name: &str) -> DownloadRig {
+    let (mut rig, run) = install_rig_reading(name);
+    let ready = Outcome::Prepared(crate::updater::Prepared::Ready);
+    queued_jobs(&mut rig.app, install_inline, vec![ready]);
+    rig.app.ask_install();
+    rig.acting(100, |app, ctx, now| app.tray_quit(ctx, now));
+    assert!(rig.app.quit_question.is_some(), "no question");
+    reader_leaves(&rig.app, &run, rig.instant(150));
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.sealed, "the press did not seal");
+    assert!(rig.app.quit_question.is_some(), "the question went");
+    rig
+}
+
+/// The hand-over hides the window and the question with it, in the install's
+/// own order.
+#[test]
+fn the_installs_hide_window_clears_the_question() {
+    let mut rig = sealed_under_the_question("question-hand-over");
+    to_prepare(&mut rig);
+    rig.at(5400);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5450)));
+    rig.app.install_seam.spawn = install_no_thread;
+    rig.app.restart_seam.release = Box::new(|| true);
+    rig.at(5450);
+    assert!(rig.app.installing.handed_over, "the swap is handed over");
+    assert!(rig.app.quit_question.is_none(), "the question outlived it");
+}
+
+/// "Quit anyway" between the seal and the hand-over is the tray's Quit
+/// during a sealed install: the machine is given the quit (it unseals)
+/// and the ordinary quit follows.
+#[test]
+fn quit_anyway_after_the_reader_left_and_the_install_sealed_gives_the_quit_to_the_machine() {
+    let mut rig = sealed_under_the_question("question-sealed");
+    let sent = rig.acting(300, |app, ctx, now| app.quit_anyway(ctx, now));
+    assert!(
+        !rig.app.installing.sealed,
+        "the machine did not hear the quit"
+    );
+    assert!(rig.app.quitting);
+    assert_eq!(closes(&sent), 1, "{sent:?}");
+    assert!(rig.app.quit_question.is_none());
+}
+
+/// After the hand-over the tray's Quit is only given to the machine, also
+/// while an app reads: no question, no close.
+#[test]
+fn a_tray_quit_after_the_hand_over_with_a_reader_asks_nothing() {
+    let (mut rig, _run) = install_rig_reading("hand-over-reader");
+    queued_jobs(&mut rig.app, install_inline, vec![]);
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.sealed, "the premise: sealed");
+    rig.app.installing.handed_over = true;
+    let sent = rig.acting(300, |app, ctx, now| app.tray_quit(ctx, now));
+    assert!(rig.app.installing.quit);
+    assert!(rig.app.quit_question.is_none(), "a question was asked");
+    assert!(!rig.app.quitting);
+    assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
 }
 
 /// Starts the install's job on a thread of its own.
@@ -30420,14 +30691,14 @@ fn closing_the_last_window_is_seen_by_the_machine_before_anything_quits() {
     let (ctx, mut app, _) = last_window_app(AtPath::Unknown);
     assert!(app.tray.is_none());
     let _ = ctx.run_logic(&input(Some(true), false, Vec::new()), |ctx| {
-        app.on_close_request(ctx);
+        app.on_close_request(ctx, rig_pass());
     });
     assert!(app.installing.last_window_closed);
     assert!(!app.quitting);
     app.quitting = true;
     let sent = ctx
         .run_logic(&input(Some(true), false, Vec::new()), |ctx| {
-            app.on_close_request(ctx);
+            app.on_close_request(ctx, rig_pass());
         })
         .viewport_commands
         .get(&ViewportId::ROOT)
@@ -31486,7 +31757,7 @@ fn a_window_closed_with_its_close_button_counts_as_hidden() {
     rig.app.show_window(&ctx);
     rig.app.gaps_now = gaps_of(500);
     rig.logic_at(500, Some(true), Some(true));
-    rig.app.on_close_request(&ctx);
+    rig.app.on_close_request(&ctx, rig.instant(500));
     assert!(rig.app.hidden, "hidden to the tray by the close");
     let before = rig.driver.refreshes();
     let first = 1000;
