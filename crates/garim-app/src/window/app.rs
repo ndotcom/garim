@@ -5292,8 +5292,9 @@ impl App {
     /// `on_exit`, which then waits for the stop with nothing on screen.
     ///
     /// A close that would quit while an app is known to read Garim Camera
-    /// is cancelled and the quit question is asked at `now` instead
-    /// ([`App::ask_quit`]); "Quit anyway" then sends the close again.
+    /// (read from the facts at `now`) is cancelled and the quit question
+    /// is asked instead ([`App::ask_quit`]); "Quit anyway" then sends the
+    /// close again.
     fn on_close_request(&mut self, ctx: &egui::Context, now: Instant) {
         // In this order: a quit under way passes (the install's own exit
         // sends a Close); the last window's close is the machine's to see,

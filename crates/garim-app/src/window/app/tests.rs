@@ -1578,10 +1578,11 @@ fn a_close_that_hides_asks_nothing() {
 
 /// A second way out asked while the question stands replaces it: after
 /// the tray's Quit, a close that would quit asks again, and "Quit anyway"
-/// goes on the close's way. The two ways differ in a pending install
-/// press: the tray's drops it, the close's leaves it. The press is put in
-/// place in the pass that answers, after `on_logic`, so no pass moves it
-/// first.
+/// goes on the close's way. A pending install press is put in place only
+/// to tell the two ways apart here: the tray's way drops it, and nothing
+/// on the close's way touches it. It is set in the pass that answers,
+/// after `on_logic`, so no pass moves it first. The close's way told from
+/// the set-up's: [`quit_anyway_after_a_close_while_sealed_gives_the_quit_to_the_machine`].
 #[test]
 fn the_last_ask_is_the_one_remembered() {
     let mut run = reading();
@@ -1611,6 +1612,7 @@ fn the_last_ask_is_the_one_remembered() {
         "{sent:?}"
     );
     assert!(run.app.quitting && run.app.quit_question.is_none());
+    // Only the tray's way drops the press; its survival shows the close's.
     assert!(
         run.app.installing.pending.is_some(),
         "the tray's way dropped the press"
@@ -29873,6 +29875,27 @@ fn a_close_that_quits_while_sealed_is_a_quit_to_the_machine() {
     assert!(rig.app.quitting);
 }
 
+/// "Quit anyway" on a close's question while sealed before the hand-over
+/// is a close that quits: the machine is given the quit (it unseals),
+/// which the set-up's way does not do. No reader stands beside a seal, so
+/// the close's question is set by hand.
+#[test]
+fn quit_anyway_after_a_close_while_sealed_gives_the_quit_to_the_machine() {
+    let mut rig = sealed_on_version("close-question-sealed");
+    let installing = &rig.app.installing;
+    assert!(installing.sealed && !installing.handed_over, "the premise");
+    rig.app.quit_question = Some(QuitQuestion {
+        asked: QuitAsked::Close,
+        ..question(String::new(), false)
+    });
+    rig.acting(300, |app, ctx, now| app.quit_anyway(ctx, now));
+    assert!(
+        !rig.app.installing.sealed,
+        "the machine did not hear the quit"
+    );
+    assert!(rig.app.quitting && rig.app.quit_question.is_none());
+}
+
 /// The install rig on 버전 with a tray, and the keeper of a [`reading`] app
 /// in place of its own: that loop runs for one known reader, so a quit
 /// would cut it and the tray's Quit asks, while the install reads its own
@@ -29999,12 +30022,14 @@ fn a_tray_quit_after_the_hand_over_with_a_reader_asks_nothing() {
     rig.at(200);
     assert!(rig.app.installing.sealed, "the premise: sealed");
     rig.app.installing.handed_over = true;
-    let f = rig.app.unseen(rig.instant(300));
-    assert!(
-        quit_cuts_a_reader(f.readers, f.loop_exists_or_starting),
-        "the premise: a quit here would cut a reader"
-    );
-    let sent = rig.acting(300, |app, ctx, now| app.tray_quit(ctx, now));
+    let sent = rig.acting(300, |app, ctx, now| {
+        let f = app.unseen(now);
+        assert!(
+            quit_cuts_a_reader(f.readers, f.loop_exists_or_starting),
+            "the premise: a quit here would cut a reader"
+        );
+        app.tray_quit(ctx, now);
+    });
     assert!(rig.app.installing.quit);
     assert!(rig.app.quit_question.is_none(), "a question was asked");
     assert!(!rig.app.quitting);
