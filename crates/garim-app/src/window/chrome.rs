@@ -215,6 +215,35 @@ pub(crate) fn frame(ui: &mut Ui, system: System) -> Rect {
     rect
 }
 
+/// Whether Garim draws the window's edge itself on `system`: Windows,
+/// where the window has no system frame and no system shadow
+/// (`platform::clear_undecorated_shadow`), so that on a backdrop of its
+/// own colour the window would have no visible edge. macOS has the
+/// system's frame. Linux has the same bare window and no edge.
+pub(crate) fn draws_edge(system: System) -> bool {
+    system == System::Windows
+}
+
+/// The window's edge where Garim draws it ([`draws_edge`]): a 1-point
+/// stroke just inside `window`, with the window's corners. `window` is the
+/// rect [`frame`] filled, read before the screen allocates anything,
+/// because the root ui's own rect grows with its content. Painted after
+/// the screen's content, which covers the base to the window's sides;
+/// dialogs' backdrops lie above it and dim it with the rest. Decoration:
+/// `theme::contrast` says why it is no row.
+pub(crate) fn edge(ui: &Ui, window: Rect, system: System) {
+    if !draws_edge(system) {
+        return;
+    }
+    let palette = tokens::palette(ui.ctx().theme());
+    ui.painter().rect_stroke(
+        window,
+        CornerRadius::same(corner_radius(system) as u8),
+        Stroke::new(1.0, palette.stroke_neutral_weak.color32()),
+        StrokeKind::Inside,
+    );
+}
+
 /// Draws the 52 px top bar of kind `kind` at the top of `ui` for `system`
 /// and moves the window when its background is dragged with the primary
 /// button. The buttons are registered in reading order (leading button,
@@ -979,6 +1008,13 @@ mod tests {
         sent.iter()
             .filter(|command| **command == ViewportCommand::StartDrag)
             .count()
+    }
+
+    #[test]
+    fn the_edge_is_drawn_on_windows_only() {
+        assert!(draws_edge(System::Windows));
+        assert!(!draws_edge(System::Macos));
+        assert!(!draws_edge(System::Linux));
     }
 
     #[test]

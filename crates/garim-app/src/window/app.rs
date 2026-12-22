@@ -4443,6 +4443,9 @@ impl App {
             self.preview.idle(&self.keeper, Some(false));
             self.tell_tray_unseen(now.0, reported);
         } else {
+            // The rect `chrome::frame` fills, read before anything is
+            // allocated: the root ui's rect grows with its content.
+            let window = ui.max_rect();
             // First: before ⌘W is taken out of the input, and before this
             // pass can withhold a ring, so a click's own pass never undoes it.
             self.restore_ring(ui);
@@ -4513,6 +4516,9 @@ impl App {
                     self.draw_sub(ui, now.0);
                 }
             }
+            // Over everything the screen painted: the bar and the blocks
+            // cover the base to the window's sides.
+            chrome::edge(ui, window, self.system);
             self.ui_ran = true;
             self.focused_at_end = ui.ctx().memory(|memory| memory.focused());
         }
