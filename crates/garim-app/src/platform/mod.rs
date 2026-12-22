@@ -695,6 +695,29 @@ pub(crate) fn window_opaque(opaque: bool) -> usize {
     }
 }
 
+/// Clears winit's "undecorated shadow" on Garim's window (Windows only;
+/// elsewhere nothing). egui-winit sets that flag for every undecorated
+/// window, and winit then moves the client area one pixel down, below the
+/// window's own rectangle; an accelerated OpenGL driver (a virtual
+/// machine's) has been seen to show nothing of such a window. With the flag clear the client area is the
+/// window. The system's drop shadow round the window goes with it.
+/// Called once, from the window's creator: nothing in Garim sets the flag
+/// again (no decorations command, no second viewport). Never fails:
+/// without a window nothing is done.
+pub(crate) fn clear_undecorated_shadow(cc: &eframe::CreationContext<'_>) {
+    #[cfg(windows)]
+    {
+        use winit::platform::windows::WindowExtWindows as _;
+        if let Some(window) = cc.winit_window() {
+            window.set_undecorated_shadow(false);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cc;
+    }
+}
+
 /// Whether, on `system`, Garim can ask the system's open panel for a
 /// picture ([`pick_picture`]): macOS and Windows. The window shows its
 /// add link only where this is true.
@@ -3785,6 +3808,40 @@ mod tests {
             );
             assert!(body.contains(arms), "{ending:?}: {body}");
             assert_eq!(body.matches("macos::window_opaque(").count(), 1, "{body}");
+        }
+    }
+
+    /// The wiring no other test can see on a system other than Windows: the
+    /// creator's call reaches winit's setter, with `false`, on Windows only,
+    /// and elsewhere does nothing. Read from the source, so it runs on every
+    /// system; by lines, with either line ending.
+    #[test]
+    fn clear_undecorated_shadow_calls_winit_on_windows_and_nothing_elsewhere() {
+        for ending in ["\n", "\r\n"] {
+            let text = include_str!("mod.rs")
+                .replace("\r\n", "\n")
+                .replace('\n', ending);
+            let lines: Vec<&str> = text.lines().collect();
+            let signature =
+                "pub(crate) fn clear_undecorated_shadow(cc: &eframe::CreationContext<'_>) {";
+            let Some(start) = lines.iter().position(|l| *l == signature) else {
+                panic!("mod.rs has no line `{signature}`");
+            };
+            let Some(length) = lines[start..].iter().position(|l| *l == "}") else {
+                panic!("`clear_undecorated_shadow` has no line that is exactly `}}`");
+            };
+            let body: String = lines[start..start + length]
+                .concat()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let arms = concat!(
+                "#[cfg(windows)]{usewinit::platform::windows::WindowExtWindowsas_;",
+                "ifletSome(window)=cc.winit_window(){window.set_undecorated_shadow(false);}}",
+                "#[cfg(not(windows))]{let_=cc;}"
+            );
+            assert!(body.contains(arms), "{ending:?}: {body}");
+            assert_eq!(body.matches("set_undecorated_shadow(").count(), 1, "{body}");
         }
     }
 
