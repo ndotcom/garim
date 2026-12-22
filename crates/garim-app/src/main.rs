@@ -789,9 +789,10 @@ mod tests {
     }
 
     /// `platform::clear_undecorated_shadow` rests on what these two versions
-    /// do (where egui-winit sets the undecorated shadow, how winit's handler
-    /// moves the client area); a new version is read again before it is
-    /// taken.
+    /// do (where egui-winit sets the undecorated shadow, whether eframe
+    /// makes the root window anew without calling the creator, how winit's
+    /// handler moves the client area); a new version is read again before
+    /// it is taken.
     #[test]
     fn the_lock_holds_the_versions_the_window_was_read_against() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
@@ -803,7 +804,7 @@ mod tests {
             (
                 "name = \"egui-winit\"",
                 "version = \"0.37.0\"",
-                "egui-winit changed: read again where it sets winit's undecorated shadow (create_winit_window_attributes and the Decorations command), then update this version; see platform::clear_undecorated_shadow",
+                "egui-winit changed: read again where it sets winit's undecorated shadow (create_winit_window_attributes and the Decorations command) and whether eframe makes the root window anew without calling the creator, then update this version; see platform::clear_undecorated_shadow",
             ),
             (
                 "name = \"winit\"",

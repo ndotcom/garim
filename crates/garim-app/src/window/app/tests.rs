@@ -10138,8 +10138,8 @@ fn the_creators_first_step_marks_the_window_opened() {
 /// `run`'s text, without comments and whitespace: the creator marks the
 /// window opened before anything else it does, so an error from any later
 /// step reports an opened window, and the error mapping reads the flag.
-/// It also clears winit's undecorated-shadow flag before any step that can
-/// fail, so the window is drawn whatever fails later.
+/// It also clears winit's undecorated-shadow flag right after the theme,
+/// before any step that can fail.
 #[test]
 fn run_marks_the_window_opened_first_and_reports_the_flag() {
     let compact: String = include_str!("../app.rs")

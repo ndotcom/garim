@@ -698,8 +698,8 @@ pub(crate) fn window_opaque(opaque: bool) -> usize {
 /// Clears winit's "undecorated shadow" on Garim's window (Windows only;
 /// elsewhere nothing). egui-winit sets that flag for every undecorated
 /// window, and winit then moves the client area one pixel down, below the
-/// window's own rectangle; a hardware OpenGL driver has been seen to show
-/// nothing of such a window. With the flag clear the client area is the
+/// window's own rectangle; an accelerated OpenGL driver (a virtual
+/// machine's) has been seen to show nothing of such a window. With the flag clear the client area is the
 /// window. The system's drop shadow round the window goes with it.
 /// Called once, from the window's creator: nothing in Garim sets the flag
 /// again (no decorations command, no second viewport). Never fails:
