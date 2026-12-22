@@ -231,6 +231,12 @@ error, not a failing test.
     commands and their results, and the head;
   - then `gh pr merge <n> --squash --admin`, and nothing else is merged
     that way.
+  As tried on 2026-12-22 (#920, #923): the repository's ruleset refuses
+  it ("Repository rule violations found: Required status check "ci-ok" is
+  failing"): its bypass list does not include the administrator, and no
+  agent changes a ruleset. Until the maintainer has added that bypass, a
+  pull request in this state waits: a fresh run comes when main moves
+  (`gh pr update-branch`), never a third request of the same job.
 - This Mac is not registered as a runner (the repository is public;
   maintainer, 2026-12-03).
 - It does not reach the release workflows: their macOS jobs sign and
