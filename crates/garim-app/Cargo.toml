@@ -105,6 +105,12 @@ criterion.workspace = true
 name = "preview"
 harness = false
 
+# The matte thread's per-plane steps (the closing and erosion, the blur,
+# the smoothstep) at both model kinds' sizes.
+[[bench]]
+name = "matte_plane"
+harness = false
+
 # Replays raw frames through the real pipeline (fake capture, real models
 # and cover, fake virtual camera) and prints what was sent; `test = true`
 # runs its unit tests with the crate's.
