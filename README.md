@@ -57,6 +57,15 @@ What to know on Windows:
   does not run; Garim Camera then shows only its plain grey picture.
   Updating the graphics driver, or turning on the virtual machine's 3D
   acceleration, may fix it.
+- **If the window opens but stays empty or black**, the graphics driver is
+  not showing what Garim draws. Install the current driver from the maker
+  of your graphics hardware or of your PC, restart Windows and start Garim
+  again. Garim still runs meanwhile: quit it from its icon in the
+  notification area (if an app is using Garim Camera, stop the video in
+  that app first: Garim's question about quitting would appear in the
+  window you cannot see). If the window stays empty with a current driver,
+  please tell us the graphics hardware and the driver's version in an
+  issue.
 - **Closing Garim's window quits Garim.** If an app is known to be using
   Garim Camera, Garim asks first ("Quit Garim?"); after a quit that app gets
   the plain grey picture. Keep the window open or minimised while you are in
@@ -71,9 +80,12 @@ What to know on Windows:
 - **What was and was not tried before this release.** Setup was installed,
   upgraded and removed only on automated test machines running Windows
   Server 2022 and 2025. Garim's window and picture were looked at in a
-  Windows 11 virtual machine on ARM64, with Edge and Chrome and one camera.
+  Windows 11 virtual machine on ARM64 (the x64 program under emulation, on
+  the virtual machine's own graphics), with Edge and Chrome and one camera.
   No Windows 10 PC and no x64 Windows 11 PC ran this release before it was
-  published; neither did a user who is not an administrator, Teams or Zoom.
+  published, so no graphics driver of Intel, AMD or NVIDIA has been seen to
+  draw Garim's window; neither was it tried by a user who is not an
+  administrator, or with Teams or Zoom.
   <!-- pending: restated when an x64 PC has run the released files -->
 - To remove Garim, use **Installed apps** (Windows 11) or **Apps &
   features** (Windows 10) in Windows Settings. The uninstaller refuses while
@@ -94,7 +106,12 @@ What to know on Windows:
   when you choose another style or start Garim again.
 
 **Background**: as is, blurred, or replaced by a picture (24 come with
-Garim).
+Garim). The person's outline is drawn a little inside the person, so that
+no band of the room shows round it: thin things at the outline (a
+headset's microphone boom, a strand of hair, a finger held apart) may not
+be drawn, and a narrow gap (between an arm and the body, between fingers)
+may show the room. With the blurred background a soft glow of the person's
+own colours stays round the outline.
 
 Settings has what happens when no face is found, the cover size (roomy,
 snug, very roomy), the camera, the language and automatic updates.
