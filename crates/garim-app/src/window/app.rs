@@ -5125,12 +5125,13 @@ impl App {
     }
 
     /// 버전 drawn with the line for an announced install that did not
-    /// happen ([`info_view::tells`]) has told the user only in a pass the
-    /// notice itself would count as seen: the viewport does not report the
-    /// window invisible ([`App::notice_version`]), the window has the input
-    /// focus and the session is not locked (`Rows::focused` and
-    /// `Rows::not_locked` read the same). Then the strip's sentence for it
-    /// ends.
+    /// happen ([`info_view::tells`]) has told the user only in a pass in
+    /// which the viewport does not report the window invisible, the window
+    /// has the input focus and the session is not locked; the last two are
+    /// read from the same sources as `Rows::focused` and `Rows::not_locked`
+    /// in `setup_rows` (`window/app/install.rs`). A dialog open over the
+    /// screen does not prevent it: the line is drawn under the dialog's
+    /// dim. Then the strip's sentence for it ends.
     fn tell_untold(&mut self, shown: &ResultShown) {
         let seen = self.reported_now != Some(false)
             && self.focused_now == Some(true)
