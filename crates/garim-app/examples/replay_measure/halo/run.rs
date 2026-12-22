@@ -10,7 +10,7 @@ use garim_vision::SegmenterKind;
 use super::blur::{Grid, Small, Up, channel, product_blur, today_bytes};
 use super::lines::{Head, flicker_line, frame_line, histogram_lines};
 use super::numbers::{Histograms, Measuring, flicker, numbers, resting};
-use super::pairing::{Kept, Paired, Records, Skip, class_of};
+use super::pairing::{Kept, Motion, Paired, Records, Skip, class_of};
 use super::person::Person;
 use super::planes::{CANDIDATES, Weights};
 use super::stills::{Facts, FlickerFacts, Shot};
@@ -52,8 +52,8 @@ pub(super) fn measure(
             flickers: Vec::new(),
         },
         skipped: [0; Skip::ALL.len()],
-        histograms: vec![[[[[0; 65]; 7]; 3]; CANDIDATES.len()]; KINDS.len() * CLASSES.len()],
-        blocks_measured: [false; KINDS.len() * CLASSES.len()],
+        histograms: vec![[[[[0; 65]; 7]; 3]; CANDIDATES.len()]; BLOCKS],
+        blocks_measured: [false; BLOCKS],
         control: [0; 3],
         table_disagrees: 0,
     };
@@ -69,28 +69,31 @@ pub(super) fn measure(
     run.outcome
 }
 
-/// The models' names, in the blocks' order.
-const KINDS: [&str; 2] = ["landscape", "multiclass"];
-/// The classes' names, in the blocks' order.
-const CLASSES: [&str; 3] = ["still", "moving", "-"];
+/// The models.
+const KINDS: [SegmenterKind; 2] = [SegmenterKind::Landscape, SegmenterKind::Multiclass];
+/// The histograms' blocks: one per model and class.
+const BLOCKS: usize = KINDS.len() * Motion::ALL.len();
 
 /// A model's name.
 fn kind_name(kind: SegmenterKind) -> &'static str {
     match kind {
-        SegmenterKind::Landscape => KINDS[0],
-        SegmenterKind::Multiclass => KINDS[1],
+        SegmenterKind::Landscape => "landscape",
+        SegmenterKind::Multiclass => "multiclass",
     }
 }
 
-/// The histograms' block of a model and a class (one of [`CLASSES`]).
-fn block_of(kind: SegmenterKind, class: &str) -> usize {
-    let class = CLASSES.iter().position(|&c| c == class).unwrap_or(2);
-    KINDS
-        .iter()
-        .position(|&k| k == kind_name(kind))
-        .unwrap_or(0)
-        * CLASSES.len()
-        + class
+/// The histograms' block of a model and a class.
+fn block_of(kind: SegmenterKind, class: Motion) -> usize {
+    let kind = match kind {
+        SegmenterKind::Landscape => 0,
+        SegmenterKind::Multiclass => 1,
+    };
+    let class = match class {
+        Motion::Still => 0,
+        Motion::Moving => 1,
+        Motion::First => 2,
+    };
+    kind * Motion::ALL.len() + class
 }
 
 /// The pass's state.
@@ -109,7 +112,7 @@ struct Run<'a> {
     /// over the run's frames of that block.
     histograms: Vec<[Histograms; CANDIDATES.len()]>,
     /// The blocks that hold a measured frame: only they print `hh` lines.
-    blocks_measured: [bool; KINDS.len() * CLASSES.len()],
+    blocks_measured: [bool; BLOCKS],
     /// Frames controlled; of them, those whose integer TODAY differs from
     /// the product's blur; those whose f64 TODAY is over 1.5 levels off.
     control: [u64; 3],
@@ -122,7 +125,7 @@ struct Done {
     paired: Paired,
     weights: Weights,
     person: Person,
-    class: &'static str,
+    class: Motion,
     /// Per candidate, the small planes of B, G and R.
     colour: Vec<[Small; 3]>,
 }
@@ -190,7 +193,7 @@ impl Run<'_> {
             clip: paired.clip,
             matte_clip: paired.matte_clip,
             age: paired.age,
-            class: done.class,
+            class: done.class.name(),
             kind: kind_name(kind),
         };
         let shot = Shot {
@@ -260,7 +263,7 @@ impl Run<'_> {
             &self.steps[first.paired.step],
             &self.steps[second.paired.step],
         );
-        if second.class != "still" || a.kind != b.kind {
+        if second.class != Motion::Still || a.kind != b.kind {
             return;
         }
         let m = Measuring {
@@ -296,14 +299,18 @@ impl Run<'_> {
     /// The pooled histograms and the counts of the run.
     fn end(&mut self) {
         let text = &mut self.outcome.text;
+        // Each block is found by `block_of`, the one map the measuring used,
+        // so a label cannot name another block's histograms.
         let blocks = KINDS
             .iter()
-            .flat_map(|&kind| CLASSES.iter().map(move |&class| (kind, class)));
-        for (block, (lead, candidates)) in blocks.zip(&self.histograms).enumerate() {
+            .flat_map(|&kind| Motion::ALL.iter().map(move |&class| (kind, class)));
+        for (kind, class) in blocks {
+            let block = block_of(kind, class);
             if !self.blocks_measured[block] {
                 continue;
             }
-            for (candidate, histograms) in CANDIDATES.iter().zip(candidates) {
+            let lead = (kind_name(kind), class.name());
+            for (candidate, histograms) in CANDIDATES.iter().zip(&self.histograms[block]) {
                 text.push_str(&histogram_lines(lead, candidate.name, histograms));
             }
         }
@@ -331,6 +338,8 @@ impl Run<'_> {
 mod tests {
     use garim_vision::SegmenterKind;
 
+    use super::super::numbers::INDICATORS;
+    use super::super::person::BAND_NAMES;
     use super::*;
 
     /// A landscape step whose raw p steps at texel 128 and whose matte is
@@ -363,14 +372,6 @@ mod tests {
             .map(|clip| format!("{clip}\t1.0\tlive\tcovered\t-\t{clip}\t2.0\t{clip}\t4\n"))
             .collect();
         (frames, report)
-    }
-
-    /// Field `n` (from 0) of every line beginning `prefix`, as a number.
-    fn fields(text: &str, prefix: &str, n: usize) -> Vec<u64> {
-        text.lines()
-            .filter(|l| l.starts_with(prefix))
-            .map(|l| l.split('\t').nth(n).unwrap().parse().unwrap())
-            .collect()
     }
 
     /// A 160 x 90 BGRA frame with content in every channel.
@@ -435,19 +436,27 @@ mod tests {
     }
 
     /// Landscape steps 1 to 3 (the model that serves while the multiclass
-    /// one is prepared), then multiclass steps 4 and 5, step 5's p moved by
-    /// 16 columns (16 x 256 of 65536 texels cross 0.5: moving). Measured:
-    /// step 1 (`-`), 2 (`still`), 4 (`-`: the step before is of another
-    /// model) and 5 (`moving`). Four blocks of `hh` lines, and for every
-    /// candidate, indicator and band their counts add up to the pixels the
-    /// `h` lines counted: shown for TODAY, T1, every pixel (field 21 of an
-    /// `h` line, field 6 of an `hh` line). Only the still pair flickers.
+    /// one is prepared), then multiclass steps 4 and 5. Step 2 is step 1
+    /// with 36 texels of column 128 put below 0.5 (36 of 36864, under the
+    /// 0.1 % that makes a step moving): still, but with another T1, so its
+    /// pixel counts differ from step 1's. Step 5's p is moved by 16 columns
+    /// (16 x 256 of 65536 texels cross 0.5: moving). Measured: step 1 (`-`),
+    /// 2 (`still`), 4 (`-`: the step before is of another model) and 5
+    /// (`moving`): four blocks of `hh` lines. Each `hh` line's count is
+    /// the sum of its indicator's and band's pixel count over the `h` lines
+    /// of the same model, class and candidate, for every candidate,
+    /// indicator and band; so the labels cannot be swapped between blocks.
+    /// Only the still pair flickers.
     #[test]
     fn the_histograms_split_by_model_and_class_add_up_to_the_whole() {
         use SegmenterKind::{Landscape, Multiclass};
+        let mut second = step_of(2, Landscape, 128);
+        for row in 0..36 {
+            second.p[row * 256 + 128] = 0.0;
+        }
         let steps = vec![
             step_of(1, Landscape, 128),
-            step_of(2, Landscape, 128),
+            second,
             step_of(3, Landscape, 128),
             step_of(4, Multiclass, 128),
             step_of(5, Multiclass, 144),
@@ -461,6 +470,34 @@ mod tests {
         };
         let outcome = measure(&input, Grid::product(160, 90), 700, &|_| Some(frame()));
         let text = &outcome.text;
+        assert_eq!(count(text, "h\t"), 32);
+        let split = |prefix: &str| -> Vec<Vec<&str>> {
+            text.lines()
+                .filter(|l| l.starts_with(prefix))
+                .map(|l| l.split('\t').collect())
+                .collect()
+        };
+        let (h, hh) = (split("h\t"), split("hh\t"));
+        // An `h` line: kind 6, class 5, candidate 7; the pixel count of
+        // indicator i and band b is field 9 + 2 (7 i + b).
+        let pixels = |kind: &str, class: &str, candidate: &str, field: usize| -> u64 {
+            h.iter()
+                .filter(|f| (f[6], f[5], f[7]) == (kind, class, candidate))
+                .map(|f| f[field].parse::<u64>().unwrap())
+                .sum()
+        };
+        let first = pixels("landscape", "-", "today", 21);
+        let still = pixels("landscape", "still", "today", 21);
+        assert!(
+            first > 0 && still > 0 && first != still,
+            "premise: {first} {still}"
+        );
+        for line in &hh {
+            let i = INDICATORS.iter().position(|&n| n == line[4]).unwrap();
+            let b = BAND_NAMES.iter().position(|&n| n == line[5]).unwrap();
+            let want = pixels(line[1], line[2], line[3], 9 + 2 * (7 * i + b));
+            assert_eq!(line[6].parse::<u64>().unwrap(), want, "{:?}", &line[..6]);
+        }
         let blocks = [
             "landscape\t-",
             "landscape\tstill",
@@ -471,13 +508,6 @@ mod tests {
             assert_eq!(count(text, &format!("hh\t{block}\t")), 168, "{block}");
         }
         assert_eq!(count(text, "hh\t"), 4 * 168);
-        let split: u64 = blocks
-            .iter()
-            .flat_map(|block| fields(text, &format!("hh\t{block}\ttoday\tt1\tall\t"), 6))
-            .sum();
-        let whole: u64 = fields(text, "h\t", 21).iter().step_by(8).sum();
-        assert_eq!(count(text, "h\t"), 32);
-        assert!(whole > 0 && split == whole, "{split} {whole}");
         assert_eq!(count(text, "hf\t"), 8);
     }
 

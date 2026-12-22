@@ -3,7 +3,9 @@
 //! candidate, one `hf` line per flicker pair and candidate, one `hh` line
 //! per pooled histogram, each tab-separated, with their column headers.
 //! Sums print in full (Rust's shortest round-trip form) so that pooling
-//! is exact.
+//! is exact. The class is `still` or `moving` against the step before;
+//! `-` holds a run's first step and the first step after the model
+//! changed, neither at rest nor moving.
 
 use super::numbers::{Histograms, INDICATORS, Numbers, p90};
 use super::person::BAND_NAMES;

@@ -181,13 +181,39 @@ pub(super) fn composed_with_two_mattes(blends: &[(u64, u64)]) -> u64 {
     mattes.values().filter(|seen| seen.len() > 1).count() as u64
 }
 
+/// A step's class against the step before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Motion {
+    /// Raw p crossed 0.5 at under 0.1 % of the texels.
+    Still,
+    /// Raw p crossed 0.5 at 0.1 % of the texels or more.
+    Moving,
+    /// No step before of the same model: a run's first step, or the first
+    /// after the model changed; neither at rest nor moving.
+    First,
+}
+
+impl Motion {
+    /// Every class, in the order of the enum.
+    pub(super) const ALL: [Motion; 3] = [Motion::Still, Motion::Moving, Motion::First];
+
+    /// The word the lines print.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Motion::Still => "still",
+            Motion::Moving => "moving",
+            Motion::First => "-",
+        }
+    }
+}
+
 /// A step's class against the step before (`step1::class_of` on the
-/// branch `measure/matte-bounds`): `moving` when raw p crossed 0.5 at
-/// 0.1 % of the texels or more, else `still`; `-` with no step before or
-/// one of another length.
-pub(super) fn class_of(p: &[f32], previous: Option<&[f32]>) -> &'static str {
+/// branch `measure/matte-bounds`): moving when raw p crossed 0.5 at 0.1 %
+/// of the texels or more, else still; [`Motion::First`] with no step
+/// before or one of another length (another model).
+pub(super) fn class_of(p: &[f32], previous: Option<&[f32]>) -> Motion {
     let Some(before) = previous.filter(|b| b.len() == p.len()) else {
-        return "-";
+        return Motion::First;
     };
     let crossed = p
         .iter()
@@ -195,9 +221,9 @@ pub(super) fn class_of(p: &[f32], previous: Option<&[f32]>) -> &'static str {
         .filter(|&(&now, &was)| (now >= 0.5) != (was >= 0.5))
         .count();
     if crossed as f64 >= 0.001 * p.len() as f64 {
-        "moving"
+        Motion::Moving
     } else {
-        "still"
+        Motion::Still
     }
 }
 
@@ -331,10 +357,12 @@ mod tests {
         one[7] = 0.5;
         let mut two = one.clone();
         two[1999] = 0.9;
-        assert_eq!(class_of(&before, Some(&before)), "still");
-        assert_eq!(class_of(&one, Some(&before)), "still");
-        assert_eq!(class_of(&two, Some(&before)), "moving");
-        assert_eq!(class_of(&two, None), "-");
-        assert_eq!(class_of(&two, Some(&before[..1000])), "-");
+        assert_eq!(class_of(&before, Some(&before)), Motion::Still);
+        assert_eq!(class_of(&one, Some(&before)), Motion::Still);
+        assert_eq!(class_of(&two, Some(&before)), Motion::Moving);
+        assert_eq!(class_of(&two, None), Motion::First);
+        assert_eq!(class_of(&two, Some(&before[..1000])), Motion::First);
+        let names = Motion::ALL.map(Motion::name);
+        assert_eq!(names, ["still", "moving", "-"]);
     }
 }

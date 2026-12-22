@@ -165,7 +165,9 @@ impl Halo {
             "# halo note: the frames are the clip's files, without the sent frames' tag rows \
              or face covers\n\
              # halo note: pixels outside T1 where the matte is 255 (seen factor 0) are counted \
-             in the leak's pixel counts and histograms, at 0\n",
+             in the leak's pixel counts and histograms, at 0\n\
+             # halo note: the class - holds a run's first step and the first step after the \
+             model changed; neither at rest nor moving\n",
         );
         if let Some(dir) = self.stills {
             text.push_str(&stills_text(dir, &outcome, &steps, paths));
