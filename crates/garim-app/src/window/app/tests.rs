@@ -1578,7 +1578,10 @@ fn a_close_that_hides_asks_nothing() {
 
 /// A second way out asked while the question stands replaces it: after
 /// the tray's Quit, a close that would quit asks again, and "Quit anyway"
-/// goes on the close's way.
+/// goes on the close's way. The two ways differ in a pending install
+/// press: the tray's drops it, the close's leaves it. The press is put in
+/// place in the pass that answers, after `on_logic`, so no pass moves it
+/// first.
 #[test]
 fn the_last_ask_is_the_one_remembered() {
     let mut run = reading();
@@ -1589,9 +1592,29 @@ fn the_last_ask_is_the_one_remembered() {
     logic(&run.ctx, &mut run.app, Some(true), true);
     let asked = run.app.quit_question.as_ref().map(|q| q.asked);
     assert_eq!(asked, Some(QuitAsked::Close));
-    let sent = quit_anyway(&run.ctx, &mut run.app, rig_now());
-    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
-    assert!(run.app.quitting);
+    let at = rig_pass();
+    let app = &mut run.app;
+    let input = input_focused(Some(true), false, Some(true), Vec::new());
+    let output = run.ctx.run_logic(&input, |ctx| {
+        app.on_logic(ctx, at);
+        app.installing.pending = Some(Pending {
+            hand_on: false,
+            phase: Phase::SetupWait { since: at },
+            waited_for_setup: true,
+            waited_for_loop: false,
+        });
+        app.quit_anyway(ctx, at);
+    });
+    let sent = output.viewport_commands.get(&ViewportId::ROOT);
+    assert!(
+        sent.is_some_and(|sent| sent.contains(&ViewportCommand::Close)),
+        "{sent:?}"
+    );
+    assert!(run.app.quitting && run.app.quit_question.is_none());
+    assert!(
+        run.app.installing.pending.is_some(),
+        "the tray's way dropped the press"
+    );
 }
 
 #[test]
@@ -4782,8 +4805,8 @@ fn back_to_main_shows_no_picture_taken_before_settings() {
     assert!(run.app.preview.picture_policy().is_some(), "no new picture");
 }
 
-/// Clicks the button named by the message `id` while the tray's Quit is
-/// refused in the pass of the release.
+/// Clicks the button named by the message `id` while the tray's Quit
+/// asks the quit question in the pass of the release.
 fn click_as_quit_asks(run: &mut Reading, id: &str) {
     let at = centre_of(&run.ctx, &mut run.app, id);
     let button = |pressed| Event::PointerButton {
@@ -11482,18 +11505,18 @@ fn the_guide_close_is_ignored_under_the_quit_question() {
         pressed,
         modifiers: egui::Modifiers::NONE,
     };
-    let release = |run: &mut Reading, refused: bool| {
+    let release = |run: &mut Reading, questioned: bool| {
         frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
             run.app.both(ui)
         });
         frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
-        if refused {
+        if questioned {
             run.app.quit_question = Some(question(String::new(), false));
         }
         frame(&run.ctx, vec![button(false)], |ui| {
             run.app.draw(ui, now(), true);
         });
-        assert_eq!(run.app.quit_question.is_some(), refused, "the premise");
+        assert_eq!(run.app.quit_question.is_some(), questioned, "the premise");
         run.app.quit_question = None;
     };
     release(&mut run, true);
@@ -12077,18 +12100,18 @@ fn the_cannot_update_close_is_ignored_under_a_dialog() {
         pressed,
         modifiers: egui::Modifiers::NONE,
     };
-    let release = |run: &mut Reading, refused: bool| {
+    let release = |run: &mut Reading, questioned: bool| {
         frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
             run.app.both(ui)
         });
         frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
-        if refused {
+        if questioned {
             run.app.quit_question = Some(question(String::new(), false));
         }
         frame(&run.ctx, vec![button(false)], |ui| {
             run.app.draw(ui, now(), true);
         });
-        assert_eq!(run.app.quit_question.is_some(), refused, "the premise");
+        assert_eq!(run.app.quit_question.is_some(), questioned, "the premise");
         run.app.quit_question = None;
     };
     release(&mut run, true);
@@ -19839,7 +19862,7 @@ fn the_window_is_marked_shown_by_each_way_it_appears() {
     reopen.send(()).expect("the notice");
     rig.logic(0, Some(false));
     assert!(rig.app.ever_shown, "the reopen");
-    // `show_window` itself (a refused Quit, a reopen in place).
+    // `show_window` itself (the quit question, a reopen in place).
     let mut rig = unseen_on(DriverSetup::Unknown);
     rig.app.show_window(&rig.ctx);
     assert!(rig.app.ever_shown, "show_window");
@@ -29976,6 +29999,11 @@ fn a_tray_quit_after_the_hand_over_with_a_reader_asks_nothing() {
     rig.at(200);
     assert!(rig.app.installing.sealed, "the premise: sealed");
     rig.app.installing.handed_over = true;
+    let f = rig.app.unseen(rig.instant(300));
+    assert!(
+        quit_cuts_a_reader(f.readers, f.loop_exists_or_starting),
+        "the premise: a quit here would cut a reader"
+    );
     let sent = rig.acting(300, |app, ctx, now| app.tray_quit(ctx, now));
     assert!(rig.app.installing.quit);
     assert!(rig.app.quit_question.is_none(), "a question was asked");

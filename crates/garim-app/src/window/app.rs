@@ -54,14 +54,14 @@
 //!   of them is shown, the window asks the keeper for no loop, as a
 //!   hidden window does: its first drawn pass ends the demand
 //!   ([`Preview::idle`]), and no pass of theirs runs [`Preview::pass`]. A
-//!   reader still keeps its loop; the tray, the refused Quit's dialog and
+//!   reader still keeps its loop; the tray, the quit question and
 //!   a bare-face warning follow the keeper's facts as on the main screen.
 //! - Escape goes back one screen only when nothing else takes it: no
 //!   dialog is open, the language select's list is not open, and no
 //!   widget had the focus at the end of the last drawn pass (egui drops
 //!   the focus on Escape before any app code runs, so the focus has to be
 //!   read one pass earlier). Nothing navigates
-//!   and nothing is chosen under a dialog (the refused Quit's or the
+//!   and nothing is chosen under a dialog (the quit question or the
 //!   confirmation below), by the app's own state.
 //! - An address is handed to the system only through [`Desktop::open`],
 //!   from three places (the rows of 만든이 and 버전 in [`App::draw_sub`], the permission
@@ -71,7 +71,7 @@
 //!   stored only by its confirmation's 그대로 보여주기 button. Every other
 //!   way the confirmation closes (its other button, Escape, the backdrop,
 //!   hiding the window, the window losing focus, leaving Settings, the
-//!   refused Quit's dialog taking its place) keeps the cover. The two dialogs are never open together.
+//!   quit question taking its place) keeps the cover. The two dialogs are never open together.
 //! - The camera driver's facts choose the checking frame or a screen of
 //!   the Garim Camera step (step 1) in place of the preview and the
 //!   controls ([`view_model::setup_step`]), whatever the camera access:
@@ -195,7 +195,8 @@ const RING_AFTER: Duration = Duration::from_secs(1);
 /// (`instance::ATTEMPTS`, a test there).
 pub(crate) const EXIT_WAIT: Duration = Duration::from_secs(3);
 
-/// The widest the refused Quit's dialog grows; its sentence wraps inside.
+/// The widest a dialog (the quit question, the show-as-is confirmation)
+/// grows; its sentence wraps inside.
 const DIALOG_WIDTH: f32 = size::WINDOW_WIDTH - 4.0 * space::X4;
 
 /// How long, from the first pass in which the confirmation is shown in a
@@ -1894,8 +1895,8 @@ struct App {
     /// nobody told about the model refuses the background effects.
     has_segmenter: bool,
     /// The user closed the window to the tray, or a start with no window
-    /// hid it ([`App::start_unseen`]). Only the tray's Open, a refused
-    /// Quit, on macOS and Windows opening Garim again while it runs
+    /// hid it ([`App::start_unseen`]). Only the tray's Open, the quit
+    /// question, on macOS and Windows opening Garim again while it runs
     /// ([`App::drain_opened_again`]), or for a start with no window the
     /// restart rule ([`App::show_unasked`]) shows it again. winit 0.30 reports no
     /// Dock reopen on macOS (ui-spec 4.3), so Garim takes the system's
@@ -3299,7 +3300,7 @@ impl App {
 
     /// The picker's paint of `shown` at `now`: the bar, the preview block
     /// and the grid. A picture activated is chosen as the controls' choices
-    /// are (not under the refused Quit's dialog); Back and the close button
+    /// are (not under the quit question); Back and the close button
     /// act as on the other sub-screens. Another pass is asked for while a
     /// thumbnail is still to be made.
     fn draw_picker(&mut self, ui: &mut Ui, shown: &PassOutput, now: Instant) -> MainOutput {
@@ -4410,7 +4411,7 @@ impl App {
 
     /// What `ui` does: a hidden window draws nothing and never runs the
     /// preview's pass (no lease renewal); a shown one draws, tells the tray
-    /// the facts it drew, and shows the refused Quit's dialog.
+    /// the facts it drew, and shows the quit question.
     ///
     /// Only a drawn pass sets `ui_ran`: a hidden one tells the tray from the
     /// same unseen facts `logic` uses, so the next `logic` may tell it again
@@ -4623,7 +4624,7 @@ impl App {
     }
 
     /// A drawn pass of the main screen: the preview's pass, the tray told
-    /// what it drew, the refused Quit's dialog, and a pass asked for at the
+    /// what it drew, the quit question, and a pass asked for at the
     /// camera's pace.
     fn draw_main(&mut self, ui: &mut Ui, now: (Instant, SystemTime), reported: Option<bool>) {
         // Taken before `draw`, whose Settings button may change the screen:
@@ -4737,8 +4738,8 @@ impl App {
     /// System Settings once approval is awaited; still off opens the
     /// switch's pane; the unreadable screen's try again asks the driver
     /// only for a new read of the extension's state; restart Garim and
-    /// move to Applications quit as the tray's Quit does (refused only
-    /// while an application is known to read Garim Camera); the
+    /// move to Applications quit, and ask the quit question first while
+    /// an application is known to read Garim Camera; the
     /// still-missing screen opens the switch's pane at its first step and
     /// quits at its second ([`App::still_missing`]).
     fn take_step_button(&mut self, ctx: &egui::Context, step: SetupStep, now: Instant) {
@@ -5309,7 +5310,7 @@ impl App {
             let facts = self.unseen(now);
             if quit_cuts_a_reader(facts.readers, facts.loop_exists_or_starting) {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.ask_quit(ctx, now, QuitAsked::Close);
+                self.ask_quit(ctx, facts.garim_camera_app.as_ref(), QuitAsked::Close);
                 return;
             }
             self.close_quits_install(ctx);
@@ -5408,7 +5409,7 @@ impl App {
     /// Handles the tray's events in order. A quit that goes ahead ends the
     /// drain: an Open after it cannot undo it. Open and Settings each name
     /// the screen they show, so neither depends on the screen the window
-    /// was hidden on; the refused Quit's dialog, if open, stays on top of
+    /// was hidden on; the quit question, if open, stays on top of
     /// it. Settings is set here, in `logic`, so the same frame's `ui` draws
     /// it: no main-screen pass, and so no loop, comes in between.
     fn drain_tray(&mut self, ctx: &egui::Context, now: Instant) {
@@ -5501,7 +5502,7 @@ impl App {
     fn quit_from_tray(&mut self, ctx: &egui::Context, now: Instant) {
         let facts = self.unseen(now);
         if quit_cuts_a_reader(facts.readers, facts.loop_exists_or_starting) {
-            self.ask_quit(ctx, now, QuitAsked::Setup);
+            self.ask_quit(ctx, facts.garim_camera_app.as_ref(), QuitAsked::Setup);
         } else {
             self.quit_now(ctx);
         }
@@ -5510,14 +5511,19 @@ impl App {
     /// Asks the quit question: the window comes back and says which app
     /// would lose its video (OBS's `promptToClose` and qBittorrent's
     /// `mainwindow.cpp` also show the window, then a dialog). A second ask
-    /// replaces the first, so its arming starts again.
-    fn ask_quit(&mut self, ctx: &egui::Context, now: Instant, asked: QuitAsked) {
+    /// replaces the first, so its arming starts again. `app` is the reading
+    /// app's name from the same facts the caller decided on.
+    fn ask_quit(
+        &mut self,
+        ctx: &egui::Context,
+        app: Option<&crate::view_model::AppName>,
+        asked: QuitAsked,
+    ) {
         self.show_window(ctx);
         // One dialog at a time: the confirmation closes as "keep the cover".
         self.confirm = None;
-        let app = self.unseen(now).garim_camera_app;
         self.quit_question = Some(QuitQuestion {
-            text: self.strings.quit_ask(app.as_ref()),
+            text: self.strings.quit_ask(app),
             asked,
             focus_pending: true,
             shown_at: None,
@@ -5912,8 +5918,8 @@ fn paint_picker(
 
 /// Whether this pass's input holds a first press of Escape. The system's
 /// repeats of a held key do not count (`Event::Key::repeat`), so a held
-/// Escape goes back one screen, and an Escape that closed the refused
-/// Quit's dialog does not go on to leave the screen under it. egui's
+/// Escape goes back one screen, and an Escape that closed the quit
+/// question does not go on to leave the screen under it. egui's
 /// `key_pressed` counts repeats, so the events are read instead.
 fn first_escape(ui: &Ui) -> bool {
     ui.input(|input| {

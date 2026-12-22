@@ -925,7 +925,7 @@ impl App {
         if !self.installing.handed_over {
             let facts = self.unseen(now);
             if super::quit_cuts_a_reader(facts.readers, facts.loop_exists_or_starting) {
-                self.ask_quit(ctx, now, super::QuitAsked::Tray);
+                self.ask_quit(ctx, facts.garim_camera_app.as_ref(), super::QuitAsked::Tray);
                 return;
             }
         }
