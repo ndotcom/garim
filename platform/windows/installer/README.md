@@ -592,8 +592,8 @@ mode) nothing is started. A start that fails or raises starts nothing and
 logs `garim-update: start-failed`. No log line of the mode names a
 process id or a path.
 
-With Windows 11's Administrator protection on, the mode works, because an
-administrator's event grants the log-on session full access and the token
+With Windows 11's Administrator protection on, the mode works, because
+Garim's event grants the user's log-on session full access and the token
 of the account the system makes for the elevation carries that log-on
 session. Measured on Windows 11 ARM64 (2026-12-22): Windows asks for
 consent (Allow changes or Don't allow; that policy has no setting without
@@ -657,17 +657,20 @@ What the mode cannot do, or does not know:
 - A Setup started already elevated has no mode (above): Garim tells the
   user to run the installer.
 - A standard user who approves the prompt with an administrator's
-  password: the elevated Setup runs as that administrator. Garim's event,
-  made by a standard user's process, lets only SYSTEM and the user set
-  it; the user's log-on session may only wait on it (measured on Windows
-  11 ARM64 (2026-12-22), the access list read from a process a scheduled
-  task started; that an interactive log-on gets the same list is assumed,
-  not measured). From that access list, not from a run (the run needs a
-  typed password): the event cannot be opened for setting, and Setup
-  refuses `host-not-asked`: nothing closed, nothing installed, no word.
-  This is every standard user: Garim's update installs only for a user
-  who is an administrator of the computer; a standard user installs a new
-  version by running Setup.
+  password is not measured (the run needs a typed password). The
+  elevated Setup then runs as that administrator. Garim's event grants
+  full access to SYSTEM, to the user and to the user's log-on session
+  (measured on Windows 11 ARM64 (2026-12-22), a standard user logged on
+  at the desktop). A process started under a batch log-on (a scheduled
+  task with a stored password, in session 0) was read too and gets
+  another list, in which the log-on session may only read and wait; that
+  is another kind of log-on than a desktop user's Garim. So Setup can set
+  the event if Windows gives the elevated Setup's token the user's log-on
+  session, as it does under Administrator protection (above), and the
+  mode then works as for an administrator; if it does not, the event
+  cannot be opened and Setup refuses `host-not-asked`: nothing closed,
+  nothing installed, no word. Which of the two happens is not known. A
+  standard user can always install a new version by running Setup.
 - The id of a live program that is not the installed host (a reused id,
   or a caller's mistake): `host-not-asked` at once, nothing waited for. A
   Garim started through a short (8.3) path or a link to its folder may be
