@@ -25,6 +25,7 @@
 //! - The picture is shown as sent, not mirrored (maintainer, 2026-12-02).
 
 pub(crate) mod app;
+pub mod bare;
 pub(crate) mod chrome;
 pub(crate) mod controls;
 pub(crate) mod group;

@@ -50,6 +50,9 @@ fn main() -> ExitCode {
     }
     garim_app::start::logging();
     garim_app::start::report(&hardened);
+    if garim_app::window::bare::asked() {
+        return garim_app::window::bare::run();
+    }
     // ADR-0010: on Linux the first process image ends inside this call and
     // the program starts again from the top with a corrected environment,
     // so nothing that must happen once per start may come before it.
@@ -401,6 +404,22 @@ mod tests {
         assert!(body.contains(&sequence), "main is: {body:.1000}");
     }
 
+    /// The measuring build's bare window shares `main`'s beginning up to and
+    /// including the report and parts there, before the environment is
+    /// settled: nothing of Garim's start after the report runs for it.
+    #[test]
+    fn the_bare_window_is_cut_after_the_report_and_before_the_environment() {
+        let cut = concat!(
+            "garim_app::start::report(&hardened);",
+            "ifgarim_app::window::bare::asked(){returngarim_app::window::bare::run();}",
+            "letenvironment=garim_app::platform::settle_start_environment();"
+        );
+        for ending in ["\n", "\r\n"] {
+            let file = compact_outside_tests(&with_ending(include_str!("main.rs"), ending));
+            assert_eq!(file.matches(cut).count(), 1, "{ending:?}: {file:.2000}");
+        }
+    }
+
     /// The window's locale comes from the stored 언어, with the system's
     /// languages read once and handed to the window for its note.
     #[test]
@@ -742,6 +761,8 @@ mod tests {
             "garim_app::platform::attach_parent_console();",
             "garim_app::start::logging();",
             "garim_app::start::report(&hardened);",
+            "if garim_app::window::bare::asked() {",
+            "return garim_app::window::bare::run();",
             "let environment = garim_app::platform::settle_start_environment();",
         ];
         assert_only(&lines, &allowed, "`main` before the lock step");
