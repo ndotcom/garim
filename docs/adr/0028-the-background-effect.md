@@ -1624,6 +1624,169 @@ guided filter), a draft. Limits of the measurement: ten clips of 30 s;
 looked at by the UI lane, the coordinator and, for the choice, the
 maintainer; none is kept in the repository.
 
+## Amendment, 2026-12-23 (proposed): the blur backdrop is made without the person (centre-fill)
+
+Status of this amendment: proposed. Two places below are marked "measured,
+to be entered"; the amendment is accepted, and product code merges, only
+after they are entered and read again.
+
+### What was wrong
+
+Under 배경 흐림 the backdrop is the whole camera frame strongly blurred, the
+person included, and the composite shows it outside the matte. The person's
+colour is therefore smeared into the background: measured on ten clips and
+both models (2026-12-23, the UI lane's tool on `measure/blur-halo`,
+9fedf93e), a seen backdrop pixel within 48 px of the person is 0.29 the
+person's colour (0.44 in the first 8 px, landscape model, at rest), a glow 30 to 100 px wide, plain
+in every unlabelled panel that was read. The amendment of 2026-12-22 moved
+the matte's outline inward and closed the composite's own band; it named
+this glow as left.
+
+### Decision
+
+Where a frame is composited with 배경 흐림 under a matte and the person is
+the camera picture (the states `Covered` and `Holding`, and `NoPerson`,
+"show as is" and `NotCovering` when a matte exists), the backdrop is the
+strong blur made by CENTRE-FILL:
+
+- The blur's small plane (the frame reduced so that its long side is at
+  most 80 texels: sixteenfold at 1280 x 720) gets one weight per texel: 255 minus the mean, over the tile's
+  frame pixels, of the matte scaled as the composite scales it (within 1.5
+  levels of the mean of the alpha the composite uses, which rounds twice).
+- In each of the eight one-axis passes of the four box blurs a tap counts by its own texel's weight,
+  and the weight the five taps lack is given to the centre texel's value.
+  With every weight full the result is today's strong blur, byte for byte.
+- Before the passes the weights may be reduced by a 3 x 3 minimum applied
+  `GROW` times (the person grown by that many small texels).
+  `GROW`: measured, to be entered (one of 0, 1, 2).
+
+Section 6's cells "person over the blurred camera" and "the person bare
+over the blurred camera" (the rows of "show as is" and `NoPerson`), and the
+amendment of 2026-12-13's sentence for `NotCovering`, read, where a matte
+exists: over the camera picture blurred WITHOUT the person, as above.
+
+Unchanged in how they are made: 흐림 with no matte (the whole frame's strong blur, with the
+covers over it); the face-lost strong blur and the blurred person over a
+picture (the whole frame's strong blur: there the person is what is
+blurred); a face's blur region (it samples the composite, whose pixels beside the
+person change); the picture and solid backdrops; every
+neutral, freeze and standing-picture rule. No setting and no string is
+added.
+
+### What a viewer sees that differs
+
+- Outside the person the backdrop carries much less of the person's colour
+  (how much: measured, to be entered; the tool's tile form left 0.08 of
+  0.29 and a faint residue in two of eight panels).
+- Beside the person the background is less blurred than before, in a band
+  of up to about eight small texels: a background texel next to the person
+  fills the weight its taps lack with its own value in every pass. The
+  panels are read for this band.
+- Just inside the outline, where the composite's alpha is below full, the
+  backdrop mixed in is the tile's own mean, not the smeared person.
+- Background seen through a hole of the matte that is one or two tiles wide
+  (between an arm and the body) is blurred by its tile mean and the
+  up-scaling only (a 16 px tile at 720p): less blurred than before. At
+  every capture size Garim opens it is a reduced picture, never the camera
+  picture as it is.
+- An area the model half takes (alpha near half) gets a backdrop between
+  the old one and its own tile means. A face that counts is covered over
+  the composite as before.
+- With `GROW` above 0, the tiles within that many texels of the person keep
+  their own means too.
+
+### How `GROW` is chosen, and the numbers
+
+The three forms are written in the product's own integer code and measured
+by the UI lane's tool calling that code (leak within 48 px, rim fill,
+flicker at rest, both models) and read in unlabelled panels; the benches
+`composite/720p_blur_soft_edge`, `_square`,
+`cover/720p_dental_mask_1_face_bg_blur` and `_close_face_bg_blur` are read
+base, change, base in one sitting. A form passes when no row's reading
+exceeds its budget in a valid sitting; among passing forms the lowest leak
+is taken if its panels show no halo plain to the eye, no hole, ring, block
+edge or cut person, and no backdrop inside a matte hole that looks sharper
+than blurred; two forms not told apart in panels: the smaller `GROW`. If no
+form passes, the blur stays as it was, this amendment's status becomes
+rejected with the figures (its text stays), and the maintainer is told
+with the numbers.
+
+Measured, to be entered: the three forms' figures, the benches, the panels'
+reading, the multiclass model's flicker looked at in motion.
+
+### Considered
+
+- The normalised form (divide the blurred colour by the blurred weight;
+  Knutsson and Westin 1993; Unity PostProcessing `DepthOfField.hlsl`
+  @32c31552; Natron ZDefocusCImg @0cb96be1): measured about a quarter lower
+  than centre-fill at the same variant and not told apart from it in
+  panels. Not taken: centre-fill is the form the comparable projects
+  shipped, and a patent the search met (US9311901B2) describes a segmented
+  background blurred and divided by the blurred mask; nobody here has
+  examined it for either form, and the maintainer was told on 2026-12-23.
+- Weights per frame pixel in the downscale, with the matte dilated at matte
+  resolution (the tool's "cf-pixel+1", 0.009): a second pass over the
+  frame's weights. Not part of this change; a new plan if the tile forms do
+  not pass.
+- The guided filter of #728 (a draft): it refines the matte's edge to the
+  picture. It does not keep the person out of the backdrop and is not an
+  alternative to this.
+- Leaving the halo (below).
+
+### Precedents, and where they disagree
+
+Read at the sources on 2026-12-22 and 2026-12-23
+(two readers' notes of those days hold the files and lines; the pins are
+given here):
+
+- Two of seven projects read weight the background blur's taps by "is
+  background" and give the missing weight to the centre:
+  Volcomix/virtual-background @99dfe4a9 (`backgroundBlurStage.ts`, a
+  9-tap separable pass at half resolution, three iterations, the soft mask
+  as it is, before the smoothstep its composite applies; no dilation or
+  erosion in its pipelines) and obs-backgroundremoval @40e34f2e
+  (`kawase_blur.effect`, four taps, with the comment that this prevents the
+  halo; the mask is the composite's own, binary at default settings).
+- The other five blur the whole frame and accept the halo: Jitsi Meet
+  (@d11c9548), TensorFlow.js `drawBokehEffect` (@c731b9eb),
+  Linux-Fake-Background-Webcam (@73eb71d9), backscrub (@c003ad71), and
+  obs-backgroundremoval's current head (@82f95010), a rewrite whose own
+  specification says "The halo around the person is kept."
+- Growing the person before the weighted blur: only obs-backgroundremoval
+  @40e34f2e offered it, as a user slider ("Mask Expansion", -30 to 30,
+  default 0) of 3 x 3 steps at full resolution on the one mask that the
+  blur and the composite share; Volcomix has none. NO project read grows a
+  mask that only the blur reads, and none grows on a reduced plane. So
+  `GROW` above 0 has no direct precedent; it is a candidate here because
+  Garim's tiles are sixteen pixels wide and a border tile's plain mean
+  still holds the person, which neither precedent's near-full-resolution
+  taps have. `GROW` = 0 is Volcomix's choice (soft weights, no growing) and
+  is preferred when the panels do not tell the forms apart.
+- A third description of weighting, without code or a pin: Google's Meet
+  blog on its background blur weights the blur by a circle of confusion so
+  that "foreground pixels will not bleed".
+- Garim takes its weights from the matte as the composite scales it
+  (obs-backgroundremoval's way: one mask for both), where Volcomix's blur
+  reads the mask before its composite's smoothstep.
+- Garim differs from both in blurring on a plane reduced sixteenfold with
+  eight box passes, so the centre's share compounds over passes; that
+  difference is what the measurement covers.
+- Not read: Chromium's video effects service (not reachable), GStreamer.
+
+### Costs accepted
+
+With a matte up to 200 ms older than the frame (the rule of 2026-12-20), a
+fast move lets the person's colour into the backdrop again where the matte
+lags, as the composite's edge lags today. Otherwise stated under "What a viewer sees that differs"; the flicker at rest of the
+multiclass model read higher in the tool's forms (under half a level of
+255) and is looked at in motion before the change merges. Measured, to be
+entered: the time each bench row gains.
+
+(Entered by the coordinator. The costs above, the background in a matte
+hole and beside the person less blurred among them, are shown to the
+maintainer with the panels and the figures when the measurement is in.
+Wording to be reviewed by the maintainer.)
+
 ## B. `docs/adr/0019-where-the-host-finds-its-runtime-and-model.md`: a new section after "Amendment, 2026-12-11: the background model (ADR-0028)"
 
 ## Amendment, 2026-12-14: the second background model (ADR-0028)
