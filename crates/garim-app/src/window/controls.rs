@@ -118,6 +118,7 @@ pub(crate) const CONTROLS_IDS: &[&str] = &[
     SEGMENT_IDS[2],
     SEGMENT_IDS[3],
     OFF_NOTE_ID,
+    OFF_NOT_IN_EFFECT_ID,
     MASK_SHAPE_ID,
     MASK_SHAPE_IDS[0],
     MASK_SHAPE_IDS[1],
@@ -222,6 +223,11 @@ const OFF_SEGMENT: usize = 3;
 
 /// The sentence the middle slot holds under 비활성.
 const OFF_NOTE_ID: &str = "controls-off-note";
+
+/// The sentence the middle slot holds under 비활성 while the loop covers in
+/// place of the user's Off (`keeper::Replaced::covering`): the choice stays
+/// selected and the sentence says it is not in effect.
+const OFF_NOT_IN_EFFECT_ID: &str = "controls-off-note-not-in-effect";
 
 /// The shape group's name, which is also the title painted over the shape
 /// buttons.
@@ -422,7 +428,9 @@ pub(crate) struct ControlsOutput {
 
 /// Draws the controls for one pass under what `ui` has placed, at the
 /// window's side margins, showing `user` with covering as `covering` (under
-/// `Off` the 비활성 segment is chosen and the slot holds its sentence), and
+/// `Off` the 비활성 segment is chosen and the slot holds its sentence, which
+/// says the choice is not in effect while `replaced`: the running loop was
+/// handed covering on in its place, `keeper::Replaced::covering`), and
 /// says what the user did; never touches the settings it does not show.
 /// `has_segmenter` says whether the background
 /// model is usable: without it 흐림 and 이미지 cannot be chosen.
@@ -435,7 +443,7 @@ pub(crate) struct ControlsOutput {
 pub(crate) fn controls(
     ui: &mut Ui,
     strings: &Strings,
-    (user, covering): (&UserSettings, Covering),
+    (user, covering, replaced): (&UserSettings, Covering, bool),
     emoji_row: (&mut EmojiPictures, &OwnRow),
     has_segmenter: bool,
     can_pick: bool,
@@ -467,7 +475,13 @@ pub(crate) fn controls(
     }
     // From the style and covering chosen in this very pass, so the slot
     // never shows the old mode's control for a frame.
-    let own_ask = middle_control(ui, strings, slot, (&mut next, now_covering), emoji_row);
+    let own_ask = middle_control(
+        ui,
+        strings,
+        slot,
+        (&mut next, now_covering, replaced),
+        emoji_row,
+    );
     let background_row = Rect::from_min_size(
         pos2(inner.left(), slot.bottom() + space::X4),
         vec2(inner.width(), GROUP_HEIGHT),
@@ -674,17 +688,24 @@ fn style_control(
 
 /// The middle control of `next`'s mode, in `slot`; writes its choice into
 /// `next`. While covering is off the slot holds only [`off_note`]: no
-/// swatch, size or emoji, since none of them is used then. Returns what an
-/// own picture's link asked for, which only the 이모지 row has.
+/// swatch, size or emoji, since none of them is used then; with `replaced`
+/// (the loop covers in place of the user's Off) its sentence says the
+/// choice is not in effect. Returns what an own picture's link asked for,
+/// which only the 이모지 row has.
 fn middle_control(
     ui: &mut Ui,
     strings: &Strings,
     slot: Rect,
-    (next, covering): (&mut UserSettings, Covering),
+    (next, covering, replaced): (&mut UserSettings, Covering, bool),
     emoji_row: (&mut EmojiPictures, &OwnRow),
 ) -> Option<OwnAsk> {
     if covering != Covering::On {
-        off_note(ui, slot, &strings.label(OFF_NOTE_ID));
+        let id = if replaced {
+            OFF_NOT_IN_EFFECT_ID
+        } else {
+            OFF_NOTE_ID
+        };
+        off_note(ui, slot, &strings.label(id));
         return None;
     }
     if next.style == CoverStyle::Emoji {

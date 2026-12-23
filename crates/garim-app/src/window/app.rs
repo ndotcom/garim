@@ -1858,6 +1858,9 @@ struct App {
     /// What [`Keeper::allow_reader_starts`] was last told; `None` before
     /// the first pass.
     reader_starts_sent: Option<bool>,
+    /// What [`Keeper::set_tray_present`] was last told; `None` before the
+    /// first pass.
+    tray_present_sent: Option<bool>,
     /// [`Parts::backgrounds`]; `None` until [`run`] gives the parts'.
     backgrounds: Option<Backgrounds>,
     /// The id of the picture the covers can draw: the stored one at start
@@ -2394,6 +2397,7 @@ impl App {
             thumbs: BackgroundThumbs::new(),
             tray,
             reader_starts_sent: None,
+            tray_present_sent: None,
             backgrounds: None,
             ready,
             picks: None,
@@ -3224,6 +3228,8 @@ impl App {
             .set_update_not_installed(self.update_not_installed());
         self.preview.set_own_note(self.own_note());
         self.preview.set_hold(self.hold());
+        self.preview
+            .set_tray_confirmed(self.presence() == TrayPresence::Present);
     }
 
     /// Whether the strip may say that an announced update was not installed:
@@ -4333,8 +4339,9 @@ impl App {
     /// stands, nor while an install is sealed; after a failure (the lock held again) and outside the
     /// state, the ordinary rule. On a change the keeper is
     /// told at once ([`App::sync_reader_starts`]), before anything else the
-    /// pass does; otherwise only `after_facts` tells it, after the tray's
-    /// refresh, so a tray that leaves in a pass never gives a "yes" first.
+    /// pass does; otherwise `after_facts` tells it, and a drawn pass before
+    /// it draws, each after the tray's refresh, so a tray that leaves in a
+    /// pass never gives a "yes" first.
     fn block_reader_starts(&mut self) {
         let restart_block = match self.attempt {
             Attempt::None => view_model::restart_state(self.driver_now),
@@ -4352,10 +4359,18 @@ impl App {
 
     /// Tells the keeper the one rule for reader starts: only while a tray
     /// is present, the surface that then says what the loop sends, and
-    /// nothing blocks them for a restart.
+    /// nothing blocks them for a restart. First it tells the keeper whether
+    /// the tray is present ([`Keeper::set_tray_present`]), on a change
+    /// only, so no pass takes the keeper's lock for it otherwise; that word
+    /// does not depend on whether reader starts are blocked, since it also
+    /// decides the settings a loop the window keeps is handed.
     fn sync_reader_starts(&mut self) {
-        let allowed = self.presence() == TrayPresence::Present && !self.blocks_reader_starts;
-        self.allow_reader_starts(allowed);
+        let present = self.presence() == TrayPresence::Present;
+        if self.tray_present_sent != Some(present) {
+            self.keeper.set_tray_present(present);
+            self.tray_present_sent = Some(present);
+        }
+        self.allow_reader_starts(present && !self.blocks_reader_starts);
     }
 
     /// Reads the driver's facts at `now`, once per pass, at the start of
@@ -4684,6 +4699,15 @@ impl App {
         let needs = platform::needs_shown(self.system);
         let gated = needs.as_is || needs.covering_off;
         let count_shown = !(gated && self.visible(reported) == Some(false));
+        // The drawing tells the keeper the window is shown, which hands a
+        // loop its settings: the tray's word of this pass goes first,
+        // because it may be that no logic-only pass has told it since the
+        // window's demand ended. `after_facts` refreshes and tells again:
+        // the refresh is throttled and the keeper is told only of a change.
+        if let Some(tray) = self.tray.as_mut() {
+            tray.refresh(now.0);
+        }
+        self.sync_reader_starts();
         let shown = self.draw(ui, now, count_shown);
         self.after_facts(&shown.facts, wanted, now.0, self.setup());
         self.quit_question_dialog(ui.ctx(), now.0);
@@ -5980,10 +6004,13 @@ fn paint(
     chrome::resize_zones(ui, system);
     let (main, output) = block(ui, system, |ui| {
         let main = main_view(ui, shown, system, strings);
+        // What the loop holds, from this pass's facts: the slot under 비활성
+        // says the choice is not in effect while covering is replaced.
+        let (user, covering) = choices;
         let output = controls(
             ui,
             strings,
-            choices,
+            (user, covering, shown.facts.replaced.covering),
             emoji_row,
             has_segmenter,
             can_pick,

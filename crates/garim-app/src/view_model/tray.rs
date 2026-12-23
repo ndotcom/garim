@@ -344,6 +344,8 @@ mod tests {
             update_not_installed: false,
             own_note: None,
             update_notice: None,
+            replaced: crate::keeper::Replaced::default(),
+            tray_unconfirmed: false,
         }
     }
 
@@ -883,6 +885,8 @@ mod tests {
                 update_not_installed: false,
                 own_note: None,
                 update_notice: None,
+                replaced: crate::keeper::Replaced::default(),
+                tray_unconfirmed: false,
             };
             (facts, pick(&[false, true], &mut i))
         })
