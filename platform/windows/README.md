@@ -951,9 +951,11 @@ tree beside the holders) stands in for Garim in its tests.
   `{ $names }` in each of `installer-in-use-named` and
   `installer-in-use-named-more`, written as Inno Setup's `%1`) and exactly
   the keys of its table, the same in both languages; anything else is an error
-  naming the file and line. The registration sentence is also written as a
-  preprocessor string, which `garim.iss` appends to Inno Setup's own
-  registration error (`[Messages]` takes no `{cm:...}`).
+  naming the file and line. Three sentences are also written as
+  preprocessor strings, since `[Messages]` takes no `{cm:...}`: `garim.iss`
+  appends the registration sentence to Inno Setup's own registration error,
+  and each Setup replaces Inno Setup's message for a machine it refuses
+  (`WindowsVersionNotSupported`) with the sentence for its architecture.
 - `scripts/check_install.ps1 -Mode Installed|Absent|Unchanged` checks the
   machine after Setup or the uninstaller: the installed files against the
   list `package.ps1` wrote, the registration of both registry views, the
