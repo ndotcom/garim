@@ -1337,8 +1337,9 @@ mod tests {
     ///
     /// Not covered: other plain fields (left to review), `println!` and
     /// `eprintln!`, `#[instrument(err)]` and `#[instrument]`'s fields,
-    /// `Span::record`, and a macro of the crate's own that wraps a log call
-    /// (none exists).
+    /// `Span::record`, a macro of either crate's own that wraps a log call
+    /// (none exists), and the log calls of the other workspace crates
+    /// (`garim-vcam`, `garim-capture`, the Linux helper), left to review.
     #[test]
     fn no_log_line_in_the_app_formats_an_errors_text_or_a_path() {
         let mut found = Vec::new();

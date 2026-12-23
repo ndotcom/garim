@@ -120,8 +120,9 @@ pub struct UsageError {
 /// writer thread. Reads no environment variable of its own; the `fmt` layer
 /// of `tracing-subscriber` reads `NO_COLOR`, after `main` has set the ONNX
 /// Runtime switches. A second call changes nothing. Drops every event of
-/// the HTTP client and TLS (`updater::QUIET_LOG_TARGETS`) and of their
-/// modules: they log error texts, which this log never carries.
+/// the HTTP client and TLS (`updater::QUIET_LOG_TARGETS`), of the inference
+/// runtime's crate (`RUNTIME_LOG_TARGETS`) and of their modules: they log
+/// error texts and paths, which this log never carries.
 pub fn logging() {
     use tracing_subscriber::util::SubscriberInitExt as _;
     // An error means a logger is already installed; that one stays.
@@ -129,7 +130,8 @@ pub fn logging() {
 }
 
 /// The subscriber of [`logging`], writing to `writer`, without colour, at
-/// INFO and above, with the quiet targets dropped.
+/// INFO and above, with the quiet targets (the HTTP client's, TLS's and the
+/// inference runtime's) dropped.
 fn subscriber<W>(writer: W) -> impl tracing::Subscriber + Send + Sync
 where
     W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
@@ -150,18 +152,32 @@ where
     )
 }
 
+/// Targets of the inference runtime's crate. Its messages, ONNX Runtime's
+/// own included, are free text at every level: at INFO they name the
+/// library's full path, the model cache under the user's cache directory
+/// and the machine's devices; a warning or an error carries whatever text
+/// the runtime chose. This log carries no path and no text that is not
+/// Garim's, so every event of these targets is dropped; what a failure was
+/// is said by Garim's own lines, as a kind.
+const RUNTIME_LOG_TARGETS: &[&str] = &["ort"];
+
 /// Whether the log shows an event: at INFO or above, and not of a quiet target.
 fn shown(level: &tracing::Level, target: &str) -> bool {
     *level <= tracing::Level::INFO && !quiet(target)
 }
 
-/// Whether `target` is one of `updater::QUIET_LOG_TARGETS` or a module under one.
+/// Whether `target` is a quiet target or a module under one: the HTTP
+/// client's and TLS's (`updater::QUIET_LOG_TARGETS`) or the inference
+/// runtime's (`RUNTIME_LOG_TARGETS`).
 fn quiet(target: &str) -> bool {
-    crate::updater::QUIET_LOG_TARGETS.iter().any(|name| {
-        target
-            .strip_prefix(name)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
-    })
+    crate::updater::QUIET_LOG_TARGETS
+        .iter()
+        .chain(RUNTIME_LOG_TARGETS)
+        .any(|name| {
+            target
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+        })
 }
 
 /// Logs each step of `hardened`: `info` for one done or skipped, `warn`
@@ -1897,6 +1913,36 @@ mod tests {
     }
 
     #[test]
+    fn the_runtimes_targets_and_their_modules_are_dropped() {
+        let targets = [
+            "ort",
+            "ort::logging",
+            "ort::load_dynamic",
+            "ort::ep",
+            "ort::lifetime",
+            "ort::session::builder::impl_commit",
+        ];
+        for target in targets {
+            assert!(quiet(target), "{target}");
+            for level in [Level::INFO, Level::WARN, Level::ERROR] {
+                assert!(!shown(&level, target), "{target} at {level}");
+            }
+        }
+    }
+
+    /// `ort_sys` is the runtime's bindings crate, which logs nothing; the
+    /// prefix rule leaves it, and any other name that only begins like
+    /// `ort`, shown.
+    #[test]
+    fn a_name_that_only_begins_like_the_runtimes_target_is_shown() {
+        for target in ["ortho", "ort_sys", "ortx"] {
+            assert!(!quiet(target), "{target}");
+            assert!(shown(&Level::ERROR, target), "{target}");
+            assert!(shown(&Level::INFO, target), "{target}");
+        }
+    }
+
+    #[test]
     fn garims_own_events_are_shown_at_info_and_not_below() {
         assert!(shown(&Level::INFO, "garim_app::keeper"));
         assert!(shown(&Level::WARN, "garim_app"));
@@ -1941,6 +1987,23 @@ mod tests {
         assert!(!text.contains('\u{1b}'), "{text:?}");
     }
 
+    #[test]
+    fn an_event_of_the_runtimes_target_does_not_reach_the_writer() {
+        let kept = Kept::default();
+        let writer = kept.clone();
+        tracing::subscriber::with_default(subscriber(move || writer.clone()), || {
+            tracing::error!(target: "ort::logging", "quiet-x");
+            tracing::warn!(target: "ort::ep", "quiet-w");
+            tracing::info!(target: "ort::load_dynamic", "quiet-i");
+            tracing::info!(target: "garim_app", "shown-y");
+        });
+        let text = kept.text();
+        assert!(text.contains("shown-y"), "{text}");
+        for message in ["quiet-x", "quiet-w", "quiet-i"] {
+            assert!(!text.contains(message), "{message}: {text}");
+        }
+    }
+
     /// The generic callsite a bridged record becomes an event on, as
     /// tracing-log's `loglevel_to_cs`: target "log", one field "message".
     struct Bridge;
@@ -1966,10 +2029,12 @@ mod tests {
         }
     }
 
-    /// A module under each quiet target, as a bridged record names it.
+    /// A module under each quiet target, the runtime's included, as a
+    /// bridged record names it.
     fn quiet_modules() -> Vec<String> {
         crate::updater::QUIET_LOG_TARGETS
             .iter()
+            .chain(RUNTIME_LOG_TARGETS)
             .map(|name| format!("{name}::client"))
             .collect()
     }
