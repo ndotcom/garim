@@ -12,7 +12,7 @@
 
 use garim_core::{FacePose, FrameMut, FrameSize, Matte, StageError};
 
-use crate::composite::{GROW, TileWeights, size_index};
+use crate::composite::{TileWeights, size_index};
 use crate::mask_draw::{
     CORD_POINTS, MaskAsset, MaskMaps, MaskSlot, MaskStrip, VertexData, draw_prepared, mask_colour,
     prepare_mask,
@@ -335,10 +335,10 @@ impl TileWeightsBench {
         TileWeights::new(width, height).map(TileWeightsBench)
     }
 
-    /// Fills the weights from `matte` as a draw does, grown by the
-    /// product's `GROW`; `None` when `matte` is not of `MATTE_SIZES`.
+    /// Fills the weights from `matte` as a draw does; `None` when `matte`
+    /// is not of `MATTE_SIZES`.
     pub fn fill(&mut self, matte: &Matte) -> Option<()> {
-        self.0.fill(matte, size_index(matte)?, GROW);
+        self.0.fill(matte, size_index(matte)?);
         Some(())
     }
 }

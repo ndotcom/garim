@@ -792,10 +792,10 @@ fn blur_composite(camera: &FrameBuffer, matte: Matte) -> FrameBuffer {
 /// read weights at or below 120 (0) and from 76 at or above 121 (255),
 /// and with factor 2 small texel 38 begins at column 76. Where the
 /// composite's alpha is 0 the backdrop shows: columns 0..=74 hold no red
-/// at all, whatever the person is grown by (a background texel takes
-/// nothing from a person texel in any pass, and a flat blue rounds
-/// nowhere). Column 75 is up-scaled a quarter from texel 38 (red, its own
-/// tile mean): some red, at most a quarter of it rounded. The strong blur
+/// at all (a background texel takes nothing from a person texel in any
+/// pass, and a flat blue rounds nowhere). Column 75 is up-scaled a
+/// quarter from texel 38 (red, its own tile mean): some red, at most a
+/// quarter of it rounded (64). The strong blur
 /// spreads red about eight texels into the blue.
 #[test]
 fn the_backdrop_beside_a_red_person_holds_no_red() {
