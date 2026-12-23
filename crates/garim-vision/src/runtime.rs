@@ -199,7 +199,9 @@ fn onnx_runtime_with(
         .with_telemetry(false)
         .build()
         .map_err(RuntimeError::Environment)?;
-    Ok(RUNTIME.get_or_init(|| OnnxRuntime { environment }))
+    let runtime = RUNTIME.get_or_init(|| OnnxRuntime { environment });
+    tracing::info!("ONNX Runtime initialised");
+    Ok(runtime)
 }
 
 /// A session of `runtime` over the model bytes `model` that runs on the
@@ -262,12 +264,14 @@ pub(crate) fn load_session_on(
         .with_model_cache_dir(cache)
         .build()
         .error_on_failure();
-    ort::session::Session::builder(runtime.environment())?
+    let session = ort::session::Session::builder(runtime.environment())?
         .with_intra_threads(1)?
         .with_intra_op_spinning(false)?
         .with_execution_providers([core_ml])
         .map_err(ort::Error::<()>::from)?
-        .commit_from_memory(model)
+        .commit_from_memory(model)?;
+    tracing::info!("an inference session was made with the CoreML provider");
+    Ok(session)
 }
 
 #[cfg(test)]

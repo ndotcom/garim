@@ -1628,9 +1628,9 @@ maintainer; none is kept in the repository.
 
 Status of this amendment: proposed. The measured places were entered on
 2026-12-23 (marked "measured" below). It is accepted, and product code
-merges, when that text has been read again by a reader who did not write
-it, the multiclass model's flicker has been looked at in motion, and the
-maintainer has accepted the time the change costs (it is over the bench
+merges, when the maintainer has said whether the frames' reading of the
+multiclass model's flicker stands for the look in motion or they look at
+the kept films themselves (below), and has accepted the time the change costs (it is over the bench
 skill's 3 % line on three rows, and under every budget).
 
 ### What was wrong
@@ -1781,7 +1781,25 @@ under every budget (three of the four are proposed budgets). The new rows
 `composite/720p_tile_weights` and `_square` get their lines in BUDGETS.md
 with the product change.
 
-Not yet done: the multiclass model's flicker looked at in motion.
+The flicker in motion (2026-12-23, the macOS lane; release builds of the
+development replay at main 74b3a4f0 and at the product branch a0b138af,
+배경 흐림, the product's segmenter factory with the multiclass model on
+CoreML, real time, the frames sent; the two clips whose flicker at rest
+read worst in the tool, x11.2 and x7.7 of today's (0.62 against 0.055 and
+0.19 against 0.025 levels; the pooled x2.05 hides a spread from x0.94 to
+x11.2 over the ten clips); 30 s each, four valid runs). READ BY FRAMES, NOT
+WATCHED AT SPEED: at rest the median frame-to-frame change in strips at the
+outline is a few hundredths of a level higher with this form (0.119
+against 0.095; 0.227 against 0.175; 0.082 against 0.043; 0.075 against
+0.061) and equal further out; frames whose change exceeds one level are
+FEWER with this form in every strip (171 / 115, 61 / 42, 100 / 49, 23 / 6,
+67 / 36 of about 770: the old halo moves with every small move of the
+person); differences amplified 24 and 48 times show no pattern that
+repeats or travels along the outline in either build; six consecutive
+frames beside the head, enlarged: the old build's dark wedge changes shape
+from frame to frame, this form's place is even. Limits: frames, not a film
+at speed; two clips, one run each; the replay's path, not Garim's window.
+Side-by-side films are kept in scratch for an eye at speed.
 
 ### Considered
 

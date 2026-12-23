@@ -88,7 +88,19 @@ void fill_standard_handles(StartReport &r) {
   }
 }
 
-void fill(StartReport &r) {
+// The test's inheritable event, by the value the test wrote: settable here
+// only if it was inherited. Handle values are per process, so the value can
+// name one of this process's own handles; it is called before this process
+// opens the report event, so such a value cannot ring that event and wake
+// the test before the record is written. It can still meet an event made in
+// this process before wmain and then read true falsely, which is why the
+// test rests its verdict on its own event's state, not on this result.
+bool inheritable_was_inherited(const StartReport &r) {
+  const auto value = static_cast<uintptr_t>(r.inherited_handle);
+  return SetEvent(reinterpret_cast<HANDLE>(value)) != 0;
+}
+
+void fill(StartReport &r, bool set_inherited, HANDLE report) {
   r.pid = GetCurrentProcessId();
   r.parent_pid = parent_pid();
   fill_standard_handles(r);
@@ -99,13 +111,9 @@ void fill(StartReport &r) {
   r.in_job = in_job ? 1 : 0;
   r.has_test_variable = has_variable(L"GARIM_START_TEST") ? 1 : 0;
   r.has_system_root = has_variable(L"SystemRoot") ? 1 : 0;
-  // A handle value the test made inheritable: usable here only if it was
-  // inherited (it can collide with one of this process's own handles and
-  // then fail the test falsely, never pass it falsely).
-  r.set_inherited = SetEvent(reinterpret_cast<HANDLE>(
-                        static_cast<uintptr_t>(r.inherited_handle)))
-                        ? 1
-                        : 0;
+  r.set_inherited = set_inherited ? 1 : 0;
+  // A handle value fits in 32 bits, in 64-bit processes too.
+  r.report_handle = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(report));
   wcsncpy_s(r.command_line, GetCommandLineW(), _TRUNCATE);
   GetCurrentDirectoryW(static_cast<DWORD>(_countof(r.directory)), r.directory);
   r.reported_number = r.start_number;
@@ -132,9 +140,7 @@ int wmain() {
   garim::test::report_names(pid, test_created, section_name, report_name,
                             done_name);
   HANDLE section = OpenFileMappingW(FILE_MAP_WRITE, FALSE, section_name);
-  HANDLE report = OpenEventW(EVENT_MODIFY_STATE, FALSE, report_name);
-  HANDLE done = OpenEventW(SYNCHRONIZE, FALSE, done_name);
-  if (section == nullptr || report == nullptr || done == nullptr) {
+  if (section == nullptr) {
     return 2;
   }
   auto *r = static_cast<StartReport *>(
@@ -142,7 +148,14 @@ int wmain() {
   if (r == nullptr) {
     return 3;
   }
-  fill(*r);
+  // Before the events are opened: see inheritable_was_inherited.
+  const bool inherited = inheritable_was_inherited(*r);
+  HANDLE report = OpenEventW(EVENT_MODIFY_STATE, FALSE, report_name);
+  HANDLE done = OpenEventW(SYNCHRONIZE, FALSE, done_name);
+  if (report == nullptr || done == nullptr) {
+    return 2;
+  }
+  fill(*r, inherited, report);
   MemoryBarrier();
   SetEvent(report);
   const HANDLE waits[] = {done, test};

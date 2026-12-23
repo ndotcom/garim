@@ -208,6 +208,18 @@ Name: "ko"; MessagesFile: "compiler:Languages\Korean.isl"
 ; {cm:...} constant, so the sentence arrives as a preprocessor string.
 en.ErrorRegSvr32Failed=RegSvr32 failed with exit code %1. {#RegistrationFailed_en}
 ko.ErrorRegSvr32Failed=종료 코드 %1로 인해 RegSvr32가 실패했습니다. {#RegistrationFailed_ko}
+; Inno Setup shows one message, WindowsVersionNotSupported, both for a
+; processor ArchitecturesAllowed does not allow and for a Windows below
+; MinVersion, before any [Code] runs (Setup.MainFunc.pas L3662-3673 at tag
+; is-6_7_1). Its own text speaks of the version only, so each Setup
+; replaces it with Garim's sentence naming both what it needs.
+#if Arch == "x64"
+en.WindowsVersionNotSupported={#NeedsX64_en}
+ko.WindowsVersionNotSupported={#NeedsX64_ko}
+#elif Arch == "arm64"
+en.WindowsVersionNotSupported={#NeedsArm64_en}
+ko.WindowsVersionNotSupported={#NeedsArm64_ko}
+#endif
 
 [Files]
 ; The filters first: the copy walks this list in order, so a filter loaded

@@ -154,6 +154,83 @@ fn a_required_coreml_that_does_not_build_fails() {
     assert_eq!(unbuilt("no provider", false), Ok(()));
 }
 
+/// One event `garim_vision` sent: its level, its message, and each other
+/// field's name and `Debug` value.
+type Recorded = (tracing::Level, String, Vec<(String, String)>);
+
+/// Records the events whose target begins with `garim_vision`; `ort`'s own
+/// events (its `tracing` feature is on) are left out. `enabled` takes
+/// everything, so the product's callsites behave as without it.
+struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<Recorded>>>);
+
+struct Fields<'a>(&'a mut String, &'a mut Vec<(String, String)>);
+
+impl tracing::field::Visit for Fields<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            *self.0 = format!("{value:?}");
+        } else {
+            self.1.push((field.name().to_owned(), format!("{value:?}")));
+        }
+    }
+}
+
+impl tracing::Subscriber for Recorder {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if !event.metadata().target().starts_with("garim_vision") {
+            return;
+        }
+        let (mut message, mut fields) = (String::new(), Vec::new());
+        event.record(&mut Fields(&mut message, &mut fields));
+        let level = *event.metadata().level();
+        self.0.lock().unwrap().push((level, message, fields));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// What `garim_vision` logs while `make` runs. The runtime is initialised
+/// before, so its own line is not counted.
+fn logged_while(make: impl FnOnce()) -> Vec<Recorded> {
+    runtime();
+    let events = std::sync::Arc::default();
+    let recorder = Recorder(std::sync::Arc::clone(&events));
+    tracing::subscriber::with_default(recorder, make);
+    std::mem::take(&mut *events.lock().unwrap())
+}
+
+/// Only a session made with the CoreML provider says so: the log then shows
+/// where the background model runs.
+#[test]
+fn a_session_says_which_provider_only_for_coreml() {
+    let model = bundled_model();
+    let on_cpu = logged_while(|| {
+        MulticlassSegmenter::new(runtime(), &model, Provider::Cpu).unwrap();
+    });
+    assert_eq!(on_cpu, []);
+    let cache = Cache::new("provider-line");
+    let mut built = None;
+    let on_core_ml = logged_while(|| built = on_coreml(&model, &cache, "provider line"));
+    if built.is_none() {
+        // A CoreML session that did not build says nothing.
+        assert_eq!(on_core_ml, []);
+        return;
+    }
+    let line = "an inference session was made with the CoreML provider";
+    assert_eq!(
+        on_core_ml,
+        [(tracing::Level::INFO, line.to_owned(), Vec::new())]
+    );
+}
+
 /// Distinct values in [-1, 1), as `segmenter_input_for` writes them.
 fn ramp() -> Vec<f32> {
     (0..INPUT_LEN)
