@@ -1577,6 +1577,8 @@ fn covered_facts() -> Facts {
         update_not_installed: false,
         own_note: None,
         update_notice: None,
+        replaced: crate::keeper::Replaced::default(),
+        tray_unconfirmed: false,
     }
 }
 
@@ -2399,6 +2401,196 @@ fn the_window_tells_the_keeper_of_the_tray_in_one_place() {
         let body = &body[..body.find("}}}").expect("its end")];
         assert!(!body.contains(call), "{body}");
     }
+}
+
+/// The preview learns whether the tray's icon is there in one place, where
+/// the window hands it its other facts before each pass, from the tray's
+/// own word. Read by lines, so it holds for a checkout with either line
+/// ending; both are checked.
+#[test]
+fn the_window_tells_the_preview_of_the_tray_in_one_place() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let call = concat!(".set_tray", "_confirmed(");
+        assert_eq!(calls_outside_tests(call, &with), 1, "{call} outside tests");
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("fnfeed_preview(").expect("feed_preview");
+        let body = &file[start..];
+        let body = &body[..body.find("}fn").expect("its end")];
+        let wanted = concat!(
+            "self.preview.set_tray",
+            "_confirmed(self.presence()==TrayPresence::Present);"
+        );
+        assert!(body.contains(wanted), "{body}");
+    }
+}
+
+/// A shown [`Reading`] app on `system` whose keeper runs under `needs`
+/// with the rigs' lease, one known reader and one face found, covering by
+/// mosaic (a style that asks for no landmarks) with 비활성 chosen before
+/// its loop starts, and a recording tray that is there until the test says
+/// otherwise; once its loop runs and reports the reader.
+fn reading_off_on(system: System, needs: crate::keeper::NeedsShown) -> Reading {
+    let user = styled(CoverStyle::Mosaic);
+    let count = Arc::new(Mutex::new(ReaderCount::Known(1)));
+    let camera = CameraSlot::default();
+    let driver = DriverSlot::default();
+    let clock = Arc::new(AtomicU64::new(0));
+    let source = Box::new(ReadingSource {
+        found: Found::OneFace {
+            landmarker_asked: Arc::default(),
+        },
+        count: Arc::clone(&count),
+        camera: Arc::clone(&camera),
+        driver: Arc::clone(&driver),
+        clock: Arc::clone(&clock),
+        keep_unknown: false,
+        reopens: None,
+        built: Arc::default(),
+    });
+    let timing = Timing {
+        pass_lease: RIG_LEASE,
+        needs_shown: needs,
+        ..Timing::default()
+    };
+    let choice = CameraChoice::Automatic;
+    let keeper = Keeper::spawn_with(source, user.pipeline(false), choice.clone(), timing)
+        .expect("the keeper starts");
+    let mut app = on_guard(App::new(
+        keeper,
+        Strings::for_system(Locale::En, system),
+        english_start(),
+        recording(system).0,
+        None,
+        Saved::new(user, choice, None),
+        false,
+    ));
+    app.download_seam.spawn = download_no_thread;
+    app.pass_lease = RIG_LEASE;
+    app.covering = Covering::Off;
+    app.send_settings();
+    let record = tray_on(&mut app);
+    let ctx = themed();
+    full(&ctx, &mut app, Some(true), false);
+    let read = app
+        .keeper
+        .wait_for_view(|view| view.readers == ReaderCount::Known(1), 100);
+    assert!(read.is_some(), "the loop never reported its reader");
+    Reading {
+        app,
+        count,
+        camera,
+        driver,
+        clock,
+        record,
+        ctx,
+    }
+}
+
+/// The texts the window test reads: the slot's two sentences, the
+/// not-covering row's strip and the face-covered row's new strip.
+struct OffTexts {
+    note: String,
+    not_in_effect: String,
+    not_covering: String,
+    strip: String,
+}
+
+impl OffTexts {
+    fn of(strings: &Strings) -> OffTexts {
+        OffTexts {
+            note: strings.label("controls-off-note"),
+            not_in_effect: strings.label("controls-off-note-not-in-effect"),
+            not_covering: strings.label("state-strip-not-covering-sent"),
+            strip: strings.label(crate::view_model::OFF_NOT_IN_EFFECT_STRIP_ID),
+        }
+    }
+}
+
+/// Passes stepped `step` apart from `at` until more than a second has
+/// passed, each after a frame delivered from `millis` 300 ms apart and
+/// composed, so the picture stays live; the tree of the last pass, the
+/// instant of the last pass and the next capture time.
+fn a_second_of_passes(run: &mut Reading, mut at: Instant, mut millis: u64) -> (Tree, Instant, u64) {
+    let step = Duration::from_millis(250);
+    let end = at + Duration::from_millis(1_100);
+    let mut tree = tree_at(run, at);
+    while at < end {
+        at += step;
+        composed_at(run, millis);
+        millis += 300;
+        tree = tree_at(run, at);
+    }
+    (tree, at, millis)
+}
+
+/// 비활성 is in force with the tray there; then the tray can no longer be
+/// confirmed: the slot says the choice is not in effect from the second
+/// pass after (the first hands the keeper the tray's word), while the row
+/// still says the last frame sent went out uncovered (a stated limit: both
+/// are true until a covered frame is published); with a covered frame the
+/// face-covered row, and after a second without confirmation the strip
+/// says why. The tray confirmed again takes the strip away in the pass
+/// after; once the user's settings are handed back and a frame is
+/// published uncovered, the old note and the not-covering row return.
+/// Covered frames in flight between the hand-over and that frame are the
+/// lag every system has after 비활성 and are not asserted on.
+#[test]
+fn on_windows_the_window_says_off_is_not_in_effect_while_the_tray_is_not_confirmed() {
+    let mut run = reading_off_on(System::Windows, BOTH_SWITCHES);
+    startup_settled(&run);
+    let texts = OffTexts::of(&run.app.strings);
+    let has = |tree: &Tree, text: &String| tree.texts().contains(text);
+    let shown = [texts.not_covering.clone(), texts.note.clone()];
+    let next = deliver_and_pass_until(&mut run, 0, &shown);
+    run.record.borrow_mut().unknown = true;
+    pass_run(&mut run);
+    let tree = pass_run(&mut run);
+    assert!(has(&tree, &texts.not_in_effect), "the slot");
+    assert!(!has(&tree, &texts.note), "the old note");
+    assert!(has(&tree, &texts.not_covering), "the stated limit");
+    let next = deliver_until(&run, next, |p| p == Some(PolicyOutput::Covered));
+    let tree = pass_run(&mut run);
+    assert!(
+        has(&tree, &texts.not_in_effect),
+        "the slot on the covered row"
+    );
+    assert!(!has(&tree, &texts.not_covering), "the covered row");
+    assert!(!has(&tree, &texts.strip), "under a second");
+    let (tree, at, next) = a_second_of_passes(&mut run, rig_now(), next);
+    assert!(has(&tree, &texts.strip), "after a second");
+    assert!(has(&tree, &texts.not_in_effect));
+    run.record.borrow_mut().unknown = false;
+    tree_at(&mut run, at + Duration::from_millis(1));
+    let tree = tree_at(&mut run, at + Duration::from_millis(2));
+    assert!(!has(&tree, &texts.strip), "the tray confirmed again");
+    let not_covering = Some(PolicyOutput::NotCovering);
+    deliver_until(&run, next, |p| p == not_covering);
+    let tree = tree_at(&mut run, at + Duration::from_millis(3));
+    assert!(has(&tree, &texts.note), "the old note");
+    assert!(!has(&tree, &texts.not_in_effect));
+    assert!(has(&tree, &texts.not_covering), "the not-covering row");
+}
+
+/// With no switch (macOS), a tray that cannot be confirmed changes nothing
+/// the window says: the loop holds the user's settings.
+#[test]
+fn on_macos_nothing_is_said_whatever_the_tray_answers() {
+    let mut run = reading_off_on(System::Macos, crate::keeper::NeedsShown::default());
+    startup_settled(&run);
+    let texts = OffTexts::of(&run.app.strings);
+    let has = |tree: &Tree, text: &String| tree.texts().contains(text);
+    let shown = [texts.not_covering.clone(), texts.note.clone()];
+    let next = deliver_and_pass_until(&mut run, 0, &shown);
+    run.record.borrow_mut().unknown = true;
+    pass_run(&mut run);
+    let (tree, ..) = a_second_of_passes(&mut run, rig_now(), next);
+    assert!(has(&tree, &texts.note), "the note");
+    assert!(has(&tree, &texts.not_covering), "the not-covering row");
+    assert!(!has(&tree, &texts.not_in_effect));
+    assert!(!has(&tree, &texts.strip));
+    let replaced = run.app.keeper.view().replaced;
+    assert_eq!(replaced, crate::keeper::Replaced::default());
 }
 
 /// The lock watch is started in [`run`]'s creator, once outside tests,

@@ -13,6 +13,8 @@ controls-style-emoji = 이모지
 controls-style-off = 비활성
 # draft (covering off): not yet confirmed by the maintainer
 controls-off-note = 얼굴을 가리지 않아요
+# draft (tray not confirmed): not yet confirmed by the maintainer
+controls-off-note-not-in-effect = 지금은 적용되지 않아요
 controls-mask-shape = 마스크 종류
 # draft (mask shape): not yet confirmed by the maintainer
 controls-mask-shape-first = 첫 번째

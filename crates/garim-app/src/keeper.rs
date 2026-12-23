@@ -893,6 +893,22 @@ pub struct LoopView {
     /// the safe side (with the driver absent no frame reaches a reader; a
     /// loop that feeds nothing keeps the warning for the longer bound).
     pub reader_lately: bool,
+    /// Which of the user's settings the loop holds in replaced form.
+    pub replaced: Replaced,
+}
+
+/// Which of the user's settings the loop was last handed in replaced form
+/// ([`effective`]): the loop that runs, is being started or is being
+/// stopped, compared field by field with the user's settings. Both false
+/// with no such loop and on a system with no switch ([`NeedsShown`]). It
+/// says what the loop holds, not what a reader was last sent: frames made
+/// under the earlier settings can still be in flight.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Replaced {
+    /// The loop covers though the user's covering is off.
+    pub covering: bool,
+    /// The loop was handed another face-lost setting than the user's.
+    pub face_lost: bool,
 }
 
 /// Why no loop runs after the last try: a start that failed, or a loop
@@ -1965,6 +1981,17 @@ impl Keeper {
             .as_ref()
             .is_some_and(|started_on| *started_on != state.camera);
         let cameras_listed = state.cameras_listed;
+        // `handed` is written by `start` in the critical section that sets
+        // `Starting`, and outlives the loop it describes: only a loop being
+        // started, running or being stopped makes it true.
+        let holds = state.phase == Phase::Starting || state.loop_settings.is_some();
+        let replaced = match state.handed.filter(|_| holds) {
+            Some(handed) => Replaced {
+                covering: handed.covering != state.settings.covering,
+                face_lost: handed.face_lost != state.settings.face_lost,
+            },
+            None => Replaced::default(),
+        };
         drop(state);
         let reopening = reopening.is_some_and(|reopening| self.shared.ask_reopening(&reopening));
         let status = handle.as_ref().map(StatusHandle::status);
@@ -2005,6 +2032,7 @@ impl Keeper {
                     self.shared.reader_waits,
                 )
             }),
+            replaced,
         }
     }
 
@@ -4800,6 +4828,230 @@ mod tests {
         assert!(keeper.wait_for_turn(Duration::from_secs(5)));
         assert_eq!(keeper.shared.lock().handed, Some(user));
         assert_eq!(crate::pipeline::tests::settings_of(&handle), user);
+    }
+
+    // What the view says the loop holds in replaced form.
+
+    /// The user's settings of the tests that must not pass on "would be
+    /// replaced": both gated settings chosen, so a view that compared the
+    /// user's settings with `effective` of them, and not with what the loop
+    /// holds, would say both.
+    fn both_bare() -> pipeline::Settings {
+        let mut user = crate::settings::UserSettings::default().pipeline(false);
+        user.face_lost = garim_core::FaceLostSetting::ShowAsIs;
+        user.covering = garim_core::Covering::Off;
+        user
+    }
+
+    const NOTHING: Replaced = Replaced {
+        covering: false,
+        face_lost: false,
+    };
+    const ALL: Replaced = Replaced {
+        covering: true,
+        face_lost: true,
+    };
+
+    #[test]
+    fn a_shown_running_loop_reports_nothing_replaced() {
+        let keeper = running_idle(false, both_bare(), BOTH);
+        assert_eq!(keeper.view().replaced, NOTHING);
+    }
+
+    #[test]
+    fn a_loop_handed_the_default_reports_which_setting_was_replaced() {
+        use garim_core::Covering::{Off, On};
+        use garim_core::FaceLostSetting::{ShowAsIs, StrongBlur};
+        let cases = [
+            (ShowAsIs, On, BOTH, (false, true)),
+            (StrongBlur, Off, BOTH, (true, false)),
+            (ShowAsIs, Off, BOTH, (true, true)),
+            (ShowAsIs, Off, AS_IS_ONLY, (false, true)),
+            (ShowAsIs, Off, COVERING_ONLY, (true, false)),
+        ];
+        for (face_lost, covering, needs, (want_covering, want_face_lost)) in cases {
+            let user = pipeline::Settings {
+                face_lost,
+                covering,
+                ..both_bare()
+            };
+            let keeper = running_idle(false, user, needs);
+            assert_eq!(keeper.view().replaced, NOTHING, "premise: {user:?}");
+            keeper.set_tray_present(false);
+            let want = Replaced {
+                covering: want_covering,
+                face_lost: want_face_lost,
+            };
+            assert_eq!(
+                keeper.view().replaced,
+                want,
+                "{face_lost:?} {covering:?} {needs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_loop_that_gets_the_users_settings_back_reports_nothing_in_the_next_view() {
+        let keeper = running_idle(false, both_bare(), BOTH);
+        keeper.set_tray_present(false);
+        assert_eq!(keeper.view().replaced, ALL, "premise");
+        keeper.set_tray_present(true);
+        assert_eq!(keeper.view().replaced, NOTHING);
+    }
+
+    /// Starts an idle loop on each start the test allows (one message on
+    /// `starts` per start); each loop's camera, when the keeper closes it,
+    /// waits for one message on `closes`. A sender that is dropped lets
+    /// every wait through, so a test that ends leaves no thread blocked.
+    struct GatedLoops {
+        starts: std::sync::mpsc::Receiver<()>,
+        closes: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    /// A camera whose close waits for the test ([`GatedLoops`]).
+    struct GatedClose(Arc<Mutex<std::sync::mpsc::Receiver<()>>>);
+
+    impl Drop for GatedClose {
+        fn drop(&mut self) {
+            let closes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = closes.recv();
+        }
+    }
+
+    impl LoopSource for GatedLoops {
+        fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+            let _ = self.starts.recv();
+            let (pipeline, camera) = crate::pipeline::tests::idle_loop(settings);
+            Ok(Started {
+                camera: Box::new((camera, GatedClose(Arc::clone(&self.closes)))),
+                pipeline,
+                signals: Arc::new(Keeps(false)),
+                reopen: None,
+                reopening: None,
+            })
+        }
+    }
+
+    /// A keeper on [`GatedLoops`] under `needs` with `settings`, whose
+    /// window is shown and whose tray is never said to be there; the
+    /// senders that let a start, and a camera's close, go on.
+    fn gated(
+        settings: pipeline::Settings,
+        needs: NeedsShown,
+    ) -> (
+        Keeper,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (start, starts) = std::sync::mpsc::channel();
+        let (close, closes) = std::sync::mpsc::channel();
+        let source = Box::new(GatedLoops {
+            starts,
+            closes: Arc::new(Mutex::new(closes)),
+        });
+        let timing = Timing {
+            needs_shown: needs,
+            ..Timing::default()
+        };
+        let keeper = Keeper::spawn_with(source, settings, CameraChoice::Automatic, timing)
+            .expect("the keeper starts");
+        keeper.shown(Instant::now() + Duration::from_secs(3600));
+        (keeper, start, close)
+    }
+
+    /// The phase is written in the same critical section as what the start
+    /// is given, so a view of a start in progress says it.
+    #[test]
+    fn a_start_in_progress_reports_what_it_was_given() {
+        let (keeper, start, _close) = gated(both_bare(), BOTH);
+        let starting = keeper
+            .wait_for_view(|view| view.phase == Phase::Starting, VIEWS)
+            .expect("a start begins");
+        assert_eq!(starting.replaced, ALL);
+        start.send(()).expect("the source waits");
+        let running = keeper
+            .wait_for_view(|view| view.phase == Phase::Running, VIEWS)
+            .expect("the loop runs");
+        assert_eq!(running.replaced, ALL);
+    }
+
+    /// The slot reads the bits on every pass: a restart must not flip it to
+    /// the user's note while the loop is stopped and started again.
+    #[test]
+    fn a_restart_never_reports_nothing_replaced_in_between() {
+        let (keeper, start, close) = gated(both_bare(), BOTH);
+        start.send(()).expect("the source waits");
+        let running = keeper
+            .wait_for_view(|view| view.phase == Phase::Running, VIEWS)
+            .expect("loop 1 runs");
+        assert_eq!(running.replaced, ALL, "Running");
+        keeper.not_shown();
+        let stopping = keeper
+            .wait_for_view(|view| view.phase == Phase::Stopping, VIEWS)
+            .expect("loop 1 stops");
+        assert_eq!(stopping.replaced, ALL, "Stopping");
+        keeper.shown(Instant::now() + Duration::from_secs(3600));
+        close.send(()).expect("the camera waits");
+        let starting = keeper
+            .wait_for_view(
+                |view| view.phase == Phase::Starting && view.generation == 1,
+                VIEWS,
+            )
+            .expect("loop 2 starts");
+        assert_eq!(starting.replaced, ALL, "Starting");
+        start.send(()).expect("the source waits");
+        let again = keeper
+            .wait_for_view(
+                |view| view.phase == Phase::Running && view.generation == 2,
+                VIEWS,
+            )
+            .expect("loop 2 runs");
+        assert_eq!(again.replaced, ALL, "Running again");
+    }
+
+    /// A loop being stopped still sends under what it was handed until it
+    /// is joined.
+    #[test]
+    fn a_stopping_loop_reports_what_it_still_holds() {
+        let (keeper, start, _close) = gated(both_bare(), BOTH);
+        start.send(()).expect("the source waits");
+        keeper
+            .wait_for_view(|view| view.phase == Phase::Running, VIEWS)
+            .expect("the loop runs");
+        keeper.not_shown();
+        let stopping = keeper
+            .wait_for_view(|view| view.phase == Phase::Stopping, VIEWS)
+            .expect("the loop stops");
+        assert_eq!(stopping.replaced, ALL);
+    }
+
+    /// `handed` is left over after a stop; with no loop it says nothing.
+    #[test]
+    fn an_idle_keeper_reports_nothing_replaced_after_a_stop() {
+        let keeper = running_idle(false, both_bare(), BOTH);
+        keeper.set_tray_present(false);
+        assert_eq!(keeper.view().replaced, ALL, "premise");
+        keeper.not_shown();
+        let idle = keeper
+            .wait_for_view(|view| view.phase == Phase::Idle, VIEWS)
+            .expect("the loop stopped");
+        assert!(keeper.shared.lock().handed.is_some(), "premise: left over");
+        assert_eq!(idle.replaced, NOTHING);
+    }
+
+    /// macOS and Linux: no switch, so whatever the window and the tray say,
+    /// the loop holds the user's settings.
+    #[test]
+    fn without_a_switch_nothing_is_ever_reported_replaced() {
+        let keeper = running_idle(false, both_bare(), NONE);
+        assert_eq!(keeper.view().replaced, NOTHING, "shown");
+        keeper.set_tray_present(false);
+        assert_eq!(keeper.view().replaced, NOTHING, "tray not there");
+        keeper.not_shown();
+        let idle = keeper
+            .wait_for_view(|view| view.phase == Phase::Idle, VIEWS)
+            .expect("the loop stopped");
+        assert_eq!(idle.replaced, NOTHING, "idle");
     }
 
     /// Every field but the two gated ones comes out as it went in, under
