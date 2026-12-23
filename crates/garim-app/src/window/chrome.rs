@@ -102,8 +102,12 @@ const MAX_HEIGHT: f32 = 4096.0;
 /// (the task bar, the window list); on macOS the system's buttons in a
 /// full-size content view with a transparent, untitled title bar; on
 /// Windows and Linux no decorations and a transparent window, so Garim's
-/// rounded fill is the window's shape. Never fails.
-pub(crate) fn viewport(system: System, strings: &Strings) -> ViewportBuilder {
+/// rounded fill is the window's shape. `opaque` (a measuring build's
+/// switch, off in the product) gives Windows and Linux the system's
+/// decorations and an opaque window instead, to tell whether a layered
+/// window is what holds the interface thread; macOS ignores it. Never
+/// fails.
+pub(crate) fn viewport(system: System, strings: &Strings, opaque: bool) -> ViewportBuilder {
     let first = vec2(size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT);
     let builder = ViewportBuilder::default()
         .with_title(strings.label(APP_NAME_ID))
@@ -119,7 +123,9 @@ pub(crate) fn viewport(system: System, strings: &Strings) -> ViewportBuilder {
             .with_fullsize_content_view(true)
             .with_titlebar_shown(false)
             .with_title_shown(false),
-        System::Windows | System::Linux => builder.with_decorations(false).with_transparent(true),
+        System::Windows | System::Linux => {
+            builder.with_decorations(opaque).with_transparent(!opaque)
+        }
     }
 }
 
@@ -540,7 +546,7 @@ mod tests {
     }
 
     fn viewport_of(system: System) -> ViewportBuilder {
-        viewport(system, &english(system))
+        viewport(system, &english(system), false)
     }
 
     /// One pass of the bar alone; the tree and what the bar reported.
@@ -1098,6 +1104,24 @@ mod tests {
     }
 
     #[test]
+    fn the_opaque_switch_decorates_and_drops_transparency_on_windows_and_linux_only() {
+        for system in [System::Windows, System::Linux] {
+            let opaque = viewport(system, &english(system), true);
+            assert_eq!(opaque.decorations, Some(true), "{system:?}");
+            assert_eq!(opaque.transparent, Some(false), "{system:?}");
+            let usual = viewport(system, &english(system), false);
+            assert_eq!(usual, viewport_of(system), "{system:?}");
+            assert_eq!(usual.decorations, Some(false), "{system:?}");
+            assert_eq!(usual.transparent, Some(true), "{system:?}");
+        }
+        let strings = english(System::Macos);
+        assert_eq!(
+            viewport(System::Macos, &strings, true),
+            viewport(System::Macos, &strings, false)
+        );
+    }
+
+    #[test]
     fn no_maximize_button_on_any_system() {
         for system in SYSTEMS {
             assert_eq!(
@@ -1189,7 +1213,7 @@ mod tests {
         for (locale, title) in [(Locale::En, "Garim"), (Locale::Ko, "가림")] {
             for system in SYSTEMS {
                 let strings = Strings::for_system(locale, system);
-                let viewport = viewport(system, &strings);
+                let viewport = viewport(system, &strings, false);
                 assert_eq!(viewport.title.as_deref(), Some(title), "{system:?}");
                 assert_eq!(viewport.app_id.as_deref(), Some(APP_ID), "{system:?}");
             }

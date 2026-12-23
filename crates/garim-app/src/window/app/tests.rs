@@ -1502,7 +1502,11 @@ fn the_pass_that_hides_paints_nothing_over_the_clear_colour() {
 #[test]
 fn the_window_asks_for_no_system_font_fallback() {
     for system in SYSTEMS {
-        let options = native_options(system, &Strings::for_system(Locale::En, system));
+        let options = native_options(
+            system,
+            &Strings::for_system(Locale::En, system),
+            Measure::default(),
+        );
         assert!(!options.system_font_fallback, "{system:?}");
         assert!(!options.persist_window, "{system:?}");
     }
@@ -1688,6 +1692,127 @@ fn close_with_a_tray_hides_and_ends_the_demand_in_the_same_pass() {
     assert!(app.keeper.wait_for_turn(GUARD));
     app.draw_once(&ctx);
     assert_eq!(settle(&app, &starts, 2), 2);
+}
+
+#[test]
+fn measure_reads_each_switch_from_its_own_variable_and_only_from_1() {
+    let names = [
+        "GARIM_MEASURE_NO_VSYNC",
+        "GARIM_MEASURE_NO_ACCESSKIT",
+        "GARIM_MEASURE_OPAQUE",
+        "GARIM_MEASURE_NO_TRAY",
+    ];
+    let with = |set: &[(&str, &str)]| {
+        let set: std::collections::HashMap<String, String> = set
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        Measure::from(|name| set.get(name).cloned())
+    };
+    assert_eq!(with(&[]), Measure::default());
+    let alone = [
+        Measure {
+            no_vsync: true,
+            ..Measure::default()
+        },
+        Measure {
+            no_accesskit: true,
+            ..Measure::default()
+        },
+        Measure {
+            opaque: true,
+            ..Measure::default()
+        },
+        Measure {
+            no_tray: true,
+            ..Measure::default()
+        },
+    ];
+    for (name, expected) in names.iter().zip(alone) {
+        assert_eq!(with(&[(name, "1")]), expected, "{name}");
+        for other in ["0", "", "true", " 1", "1 "] {
+            assert_eq!(
+                with(&[(name, other)]),
+                Measure::default(),
+                "{name}={other:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn with_the_no_tray_switch_no_tray_is_built() {
+    let on = Measure {
+        no_tray: true,
+        ..Measure::default()
+    };
+    let built = tray_for(on, || panic!("the platform's tray was built"));
+    assert!(matches!(built, Err(NoTray::Failed)));
+    let calls = Cell::new(0);
+    let record = Rc::new(RefCell::new(Record::default()));
+    let built = tray_for(Measure::default(), || {
+        calls.set(calls.get() + 1);
+        Ok(Box::new(Recording(Rc::clone(&record))))
+    });
+    assert!(built.is_ok());
+    assert_eq!(calls.get(), 1);
+    let built = tray_for(Measure::default(), || Err(NoTray::NotOnThisSystem));
+    assert!(matches!(built, Err(NoTray::NotOnThisSystem)));
+}
+
+#[test]
+fn native_options_waits_for_vsync_unless_the_switch_says_not() {
+    let off = Measure {
+        no_vsync: true,
+        ..Measure::default()
+    };
+    for system in SYSTEMS {
+        let strings = Strings::for_system(Locale::En, system);
+        let options = native_options(system, &strings, Measure::default());
+        assert!(options.glow_options.vsync, "{system:?}");
+        let options = native_options(system, &strings, off);
+        assert!(!options.glow_options.vsync, "{system:?}");
+    }
+}
+
+/// Whether the pass `ctx` runs has accesskit's root node, read inside it.
+fn has_accesskit_root(ctx: &egui::Context) -> bool {
+    let mut seen = None;
+    let mut output = ctx.run_ui(RawInput::default(), |ui| {
+        seen = Some(ui.ctx().has_accesskit_node(egui::accesskit_root_id()));
+    });
+    output.textures_delta.clear();
+    seen.expect("a pass ran")
+}
+
+#[test]
+fn the_no_accesskit_switch_leaves_the_pass_without_a_tree() {
+    for (no_accesskit, expected) in [(true, false), (false, true)] {
+        let ctx = themed();
+        let mut app = app(System::Windows);
+        app.measure.no_accesskit = no_accesskit;
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut RawInput::default());
+        assert_eq!(has_accesskit_root(&ctx), expected, "{no_accesskit}");
+    }
+}
+
+#[test]
+fn the_first_accesskit_tree_is_logged_once() {
+    const PHRASE: &str = "accesskit: a client asked for the tree";
+    let ctx = themed();
+    let mut app = app(System::Windows);
+    let text = crate::test_log::captured(|| {
+        frame(&ctx, Vec::new(), |ui| app.both(ui));
+        frame(&ctx, Vec::new(), |ui| app.both(ui));
+    });
+    assert_eq!(text.matches(PHRASE).count(), 1, "{text}");
+    let ctx = themed();
+    ctx.disable_accesskit();
+    let mut app = self::app(System::Windows);
+    let text = crate::test_log::captured(|| {
+        frame(&ctx, Vec::new(), |ui| app.both(ui));
+    });
+    assert_eq!(text.matches(PHRASE).count(), 0, "{text}");
 }
 
 #[test]
@@ -2679,7 +2804,7 @@ fn the_app_installs_the_reopen_hook_where_it_builds_the_tray() {
         let body = &file[start..];
         let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
         let steps = [
-            "lettray=tray_from(platform::build_tray(",
+            "lettray=tray_from(tray_for(measure,||{platform::build_tray(",
             "let(opened,opened_again)=mpsc::channel();",
             concat!("letreopen_hook=platform::on", "_reopen(Box::new(move||{"),
             "let_=opened.send(());",

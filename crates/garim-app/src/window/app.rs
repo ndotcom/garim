@@ -935,7 +935,8 @@ pub(crate) type PickPicture = Box<dyn Fn(Option<&eframe::Frame>, &str, SpawnFn<'
 pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
     // Taking it is the proof of order; what it holds is not used yet.
     let _ = settled;
-    let mut options = native_options(platform::SYSTEM, &parts.strings);
+    let measure = Measure::read();
+    let mut options = native_options(platform::SYSTEM, &parts.strings, measure);
     // eframe runs it while it builds the event loop, before the creator.
     options.event_loop_builder = parts.event_loop_hook.take();
     let opened = Cell::new(false);
@@ -970,7 +971,9 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             // Here, on the main thread with the event loop running, as the
             // macOS status item needs.
             let labels = tray_labels(&parts.strings);
-            let tray = tray_from(platform::build_tray(labels, waker(&cc.egui_ctx)));
+            let tray = tray_from(tray_for(measure, || {
+                platform::build_tray(labels, waker(&cc.egui_ctx))
+            }));
             // Also here: the macOS hook wants the main thread once launching
             // has finished (`platform::on_reopen`).
             let (opened, opened_again) = mpsc::channel();
@@ -1000,6 +1003,7 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
                 parts.whole_frame_picture,
             );
             app.lock_watch = lock_watch;
+            app.measure = measure;
             app.pass_lease = pass_lease;
             app.guide = GuideState::from(parts.guide);
             app.has_segmenter = parts.has_segmenter;
@@ -1134,16 +1138,80 @@ fn install_theme(ctx: &egui::Context, parts: &Parts) {
     theme::apply(ctx, parts.fallback_theme, parts.forced_theme);
 }
 
-/// eframe's options for the window on `system`.
-fn native_options(system: System, strings: &Strings) -> eframe::NativeOptions {
+/// Switches of a measuring build, read once at start: each turns off one
+/// part of the window's machinery, so a run with it on tells whether that
+/// part is what holds the interface thread. All off is the product.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Measure {
+    /// The swap waits for no vertical blank.
+    no_vsync: bool,
+    /// egui builds no accessibility tree ([`App::raw_input_hook`]).
+    no_accesskit: bool,
+    /// The system's decorations and an opaque window ([`chrome::viewport`]).
+    opaque: bool,
+    /// No tray is built ([`tray_for`]).
+    no_tray: bool,
+}
+
+impl Measure {
+    /// The switches from `value(name)`, a variable's text: a switch is on
+    /// only for exactly "1", so a stray value measures nothing.
+    fn from(value: impl Fn(&str) -> Option<String>) -> Self {
+        let on = |name| value(name).as_deref() == Some("1");
+        Measure {
+            no_vsync: on("GARIM_MEASURE_NO_VSYNC"),
+            no_accesskit: on("GARIM_MEASURE_NO_ACCESSKIT"),
+            opaque: on("GARIM_MEASURE_OPAQUE"),
+            no_tray: on("GARIM_MEASURE_NO_TRAY"),
+        }
+    }
+
+    /// The switches from the environment, logged once in fixed words so
+    /// every run's log says which state it measured. A value that is not
+    /// Unicode is off.
+    fn read() -> Self {
+        let measure =
+            Measure::from(|name| std::env::var_os(name).and_then(|value| value.into_string().ok()));
+        let Measure {
+            no_vsync,
+            no_accesskit,
+            opaque,
+            no_tray,
+        } = measure;
+        tracing::info!(no_vsync, no_accesskit, opaque, no_tray, "measure: switches");
+        measure
+    }
+}
+
+/// eframe's options for the window on `system`, under `measure`'s
+/// switches.
+fn native_options(system: System, strings: &Strings, measure: Measure) -> eframe::NativeOptions {
     eframe::NativeOptions {
-        viewport: chrome::viewport(system, strings),
+        viewport: chrome::viewport(system, strings, measure.opaque),
         persist_window: false,
         // eframe's fallback logs the first character no bundled font has,
         // and an application's name shown in the window could be one.
         system_font_fallback: false,
+        glow_options: eframe::egui_glow::GlowConfiguration {
+            vsync: !measure.no_vsync,
+            ..eframe::egui_glow::GlowConfiguration::default()
+        },
         ..eframe::NativeOptions::default()
     }
+}
+
+/// The tray `build` makes, or, under the no-tray switch, none without
+/// calling it: the app then runs as on a system that has no tray. The
+/// reason given is `Failed`, the variant every system's build can make;
+/// [`tray_from`] reads no reason.
+fn tray_for(
+    measure: Measure,
+    build: impl FnOnce() -> Result<Box<dyn TrayHandle>, NoTray>,
+) -> Result<Box<dyn TrayHandle>, NoTray> {
+    if measure.no_tray {
+        return Err(NoTray::Failed);
+    }
+    build()
 }
 
 fn tray_labels(strings: &Strings) -> TrayLabels {
@@ -1999,6 +2067,11 @@ struct App {
     /// watch's last "not locked" can arrive; reversed, that unlock could
     /// reach a live keeper.
     lock_watch: Option<LockWatch>,
+    /// The measuring build's switches ([`Measure::read`] in [`run`]; all
+    /// off in [`App::new`]).
+    measure: Measure,
+    /// accesskit's tree was seen in a pass and logged; once per run.
+    accesskit_seen: bool,
     /// One notice each time the user opened Garim again while it runs,
     /// sent by the hook's callback. Without a hook (other systems, tests
     /// that give none) its sender is already gone and it yields nothing.
@@ -2431,6 +2504,8 @@ impl App {
             list_wish: None,
             start_failed_seen: false,
             lock_watch: None,
+            measure: Measure::default(),
+            accesskit_seen: false,
             opened_again: mpsc::channel().1,
             reopen_hook: None,
             access: CameraAccess::granted(),
@@ -3742,7 +3817,12 @@ impl App {
     /// visible ends its demand, and the next pass is asked for.
     fn on_logic(&mut self, ctx: &egui::Context, now: Instant) {
         // First, so "alive, then not shown" is the order within a pass.
+        // The measuring brackets read the system's clock, not `now`, which
+        // a test sets: they time the call itself.
+        let t = Instant::now();
         self.keeper.alive(now);
+        held::note("keeper-alive", t, Instant::now());
+        self.note_accesskit(ctx);
         self.now_of_pass = Some(now);
         self.read_updates();
         let (reported, close_requested, focused) = ctx.input(|input| {
@@ -3756,12 +3836,18 @@ impl App {
         self.focused_now = focused;
         self.reported_now = reported;
         self.focus_lost |= focused != Some(true);
+        let t = Instant::now();
         self.read_setup(now);
+        held::note("setup-read", t, Instant::now());
         // After the driver's read, so the install state uses this pass's
         // extension; the download's end first, so it is shown in the pass
         // it is read.
+        let t = Instant::now();
         let settled = self.pass_download();
+        held::note("download-pass", t, Instant::now());
+        let t = Instant::now();
         self.pass_installing(ctx, now, settled);
+        held::note("install-pass", t, Instant::now());
         // After the install's part, so a pending hand-on is seen; before the
         // screen is built, so it never shows an offer this pass fetches.
         if self.install_follows {
@@ -3779,7 +3865,9 @@ impl App {
         self.track_waiting(now);
         self.reread_under_a_held_gate(now);
         if !self.ui_ran {
+            let t = Instant::now();
             self.tell_tray_unseen(now, reported);
+            held::note("tray-show", t, Instant::now());
         }
         self.ui_ran = false;
         if close_requested {
@@ -3799,18 +3887,36 @@ impl App {
                 question.arming = Arming::NotShown;
             }
         }
+        let t = Instant::now();
         self.drain_tray(ctx, now);
+        held::note("tray-drain", t, Instant::now());
         self.drain_opened_again(ctx, close_requested);
         self.drain_picks(now);
         self.drain_own(now);
+        let t = Instant::now();
         self.saved.write_if_due(now);
+        held::note("settings-write", t, Instant::now());
         // `None` (the toolkit cannot tell) and `Some(true)` leave it to the
         // full pass that follows, or to the lease. A launch under way asks
         // for no loop: the lock is released.
         if self.launching() || self.visible(reported) == Some(false) {
+            let t = Instant::now();
             self.preview.idle(&self.keeper, Some(false));
+            held::note("preview-idle", t, Instant::now());
         }
         ctx.request_repaint_after(TRAY_POLL);
+    }
+
+    /// Logs once per run, in fixed words, the first pass in which egui
+    /// builds accesskit's tree: egui builds it only after a client (a
+    /// screen reader, or a tool that reads the window's tree) has asked,
+    /// and a measuring run needs to know whether and when one did. Only a
+    /// drawn pass can see it: a logic-only pass has no tree.
+    fn note_accesskit(&mut self, ctx: &egui::Context) {
+        if !self.accesskit_seen && ctx.has_accesskit_node(egui::accesskit_root_id()) {
+            self.accesskit_seen = true;
+            tracing::info!("accesskit: a client asked for the tree");
+        }
     }
 
     /// What a pass reads at its start at `now` for the setup view: whether
@@ -6297,6 +6403,16 @@ pub(super) fn paint_setup(
 }
 
 impl eframe::App for App {
+    /// Under the no-accesskit switch, egui builds no accessibility tree.
+    /// eframe calls this before every pass and an accesskit client's
+    /// request turns the tree on again between passes, so the switch is
+    /// applied every time.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, _raw_input: &mut egui::RawInput) {
+        if self.measure.no_accesskit {
+            ctx.disable_accesskit();
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = (Instant::now(), SystemTime::now());
         let gaps = self.measure_gaps(now);
@@ -6304,15 +6420,18 @@ impl eframe::App for App {
         self.gaps_now = gaps;
         self.on_logic(ctx, now.0);
         self.pass_schedule(gaps);
+        held::note("logic", now.0, Instant::now());
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let now = (Instant::now(), SystemTime::now());
         let (bar, left) = chrome::traffic_lights();
         frame.set_traffic_lights_position(ui.ctx(), bar, left);
-        self.on_ui(ui, (Instant::now(), SystemTime::now()));
+        self.on_ui(ui, now);
         // Here, at the pass's end, where the window is at hand as the
         // panel's parent (ADR-0030).
         self.ask_panel(Some(frame));
+        held::note("ui", now.0, Instant::now());
     }
 
     /// What a pass leaves wherever it paints nothing. On macOS the window
@@ -6366,6 +6485,7 @@ impl eframe::App for App {
     }
 }
 
+mod held;
 mod install;
 mod own;
 
