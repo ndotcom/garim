@@ -174,7 +174,68 @@ fn a_failed_run_logs_its_code_and_no_text() {
     assert_eq!(fields.len(), 1, "{fields:?}");
     let (name, value) = &fields[0];
     assert_eq!(name, "code");
-    assert!(!value.contains([' ', '/']), "{value}");
+    assert!(value.chars().all(|c| c.is_ascii_alphanumeric()), "{value}");
+}
+
+/// The app's allow-list admits the failed run's `?code` because every
+/// `ort::ErrorCode` prints a bare variant name; it promises that this is
+/// looked at again when `ort` is raised. This test holds the pinned list:
+/// a variant renamed, removed or given data no longer compiles here. A
+/// variant added by a raise is NOT caught: the enum is `#[non_exhaustive]`
+/// and its values cannot be listed from outside `ort`, so the wildcard
+/// arm the compiler requires is reached by no value this test can make.
+#[test]
+fn every_error_code_of_the_pinned_ort_is_a_bare_name() {
+    use ort::ErrorCode::{
+        CompilationRequired, DeviceReset, EngineError, ExecutionProviderFailure, GenericFailure,
+        InvalidArgument, InvalidGraph, InvalidProtobuf, ModelLoadCanceled, ModelLoaded, NoModel,
+        NoSuchFile, NotFound, NotImplemented, Ok, RuntimeException,
+    };
+    let listed = [
+        Ok,
+        GenericFailure,
+        InvalidArgument,
+        NoSuchFile,
+        NoModel,
+        EngineError,
+        RuntimeException,
+        InvalidProtobuf,
+        ModelLoaded,
+        NotImplemented,
+        InvalidGraph,
+        ExecutionProviderFailure,
+        ModelLoadCanceled,
+        CompilationRequired,
+        NotFound,
+        DeviceReset,
+    ];
+    for code in listed {
+        match code {
+            Ok
+            | GenericFailure
+            | InvalidArgument
+            | NoSuchFile
+            | NoModel
+            | EngineError
+            | RuntimeException
+            | InvalidProtobuf
+            | ModelLoaded
+            | NotImplemented
+            | InvalidGraph
+            | ExecutionProviderFailure
+            | ModelLoadCanceled
+            | CompilationRequired
+            | NotFound
+            | DeviceReset => {
+                let name = format!("{code:?}");
+                assert!(name.chars().all(|c| c.is_ascii_alphanumeric()), "{name}");
+            }
+            _ => panic!(
+                "ort::ErrorCode has a variant this test does not list ({code:?}): look again at \
+                 the `?code` entry of DEBUG_ALLOWED in crates/garim-app/src/main.rs"
+            ),
+        }
+    }
 }
 
 #[test]

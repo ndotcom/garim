@@ -9,9 +9,10 @@
 #[expect(dead_code, reason = "this binary uses only the library path")]
 mod common;
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use garim_vision::runtime::onnx_runtime;
+use garim_vision::runtime::{RuntimeError, onnx_runtime};
 
 /// One event `garim_vision` sent: its level, its message, and each other
 /// field's name and `Debug` value.
@@ -61,17 +62,22 @@ fn the_runtime_says_it_is_initialised() {
     let events = Arc::default();
     let recorder = Recorder(Arc::clone(&events));
     let library = common::library_path();
+    let line = (
+        tracing::Level::INFO,
+        "ONNX Runtime initialised".to_owned(),
+        Vec::new(),
+    );
     tracing::subscriber::with_default(recorder, || {
+        // Refused before anything is loaded or stored: no line.
+        let refused = onnx_runtime(Path::new("relative"));
+        assert!(
+            matches!(refused, Err(RuntimeError::RelativePath(_))),
+            "{refused:?}"
+        );
+        assert_eq!(*events.lock().unwrap(), []);
         onnx_runtime(&library).unwrap();
+        assert_eq!(*events.lock().unwrap(), std::slice::from_ref(&line));
         onnx_runtime(&library).unwrap();
     });
-    let events = events.lock().unwrap();
-    assert_eq!(
-        *events,
-        [(
-            tracing::Level::INFO,
-            "ONNX Runtime initialised".to_owned(),
-            Vec::new()
-        )]
-    );
+    assert_eq!(*events.lock().unwrap(), [line]);
 }

@@ -220,6 +220,8 @@ fn a_session_says_which_provider_only_for_coreml() {
     let mut built = None;
     let on_core_ml = logged_while(|| built = on_coreml(&model, &cache, "provider line"));
     if built.is_none() {
+        // A CoreML session that did not build says nothing.
+        assert_eq!(on_core_ml, []);
         return;
     }
     let line = "an inference session was made with the CoreML provider";
