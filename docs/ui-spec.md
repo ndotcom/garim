@@ -1200,6 +1200,19 @@ edge, which is where the badge is.)
 - **Cost.** For those 8 seconds the user cannot check their own face in
   the preview under the row; the badge above and the strip below still
   tell; nothing of what is sent changes.
+- **When the announced install did not happen (#927).** When an install
+  Garim announced by its notice did not happen and Garim still runs, the
+  strip under the picture says that the update was not installed, until
+  the user closes it or the Version screen has shown its line for that
+  version to a focused, unlocked window; nothing of it is stored. The
+  strip's sentence has the strip's close and the shape of `state-strip-
+  cannot-update`; it is not shown while a ready file of another version
+  stands, and a lasting note of the picture keeps it off the strip for the
+  run. On the Version screen the refused and the not-installed line stand
+  only beside the version they are of; a version that could not be
+  recorded before Garim's own start reads as not installed, with 지금 설치.
+  (Worded by the UI lane; entered by the coordinator on 2026-12-23;
+  strings are drafts; wording to be reviewed by the maintainer.)
 
 ### 4.6 A copy that cannot update itself (macOS)
 
