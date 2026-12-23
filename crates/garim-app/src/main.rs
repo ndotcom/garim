@@ -788,11 +788,13 @@ mod tests {
         );
     }
 
-    /// `platform::clear_undecorated_shadow` rests on what these two versions
-    /// do (where egui-winit sets the undecorated shadow, whether eframe
-    /// makes the root window anew without calling the creator, how winit's
-    /// handler moves the client area); a new version is read again before
-    /// it is taken.
+    /// `platform::clear_undecorated_shadow` and `platform::set_window_icons`
+    /// rest on what these two versions do (where egui-winit sets the
+    /// undecorated shadow, whether eframe makes the root window anew without
+    /// calling the creator, how winit's handler moves the client area; that
+    /// eframe, released with egui-winit, sets the viewport's icon once and
+    /// not at all for an empty one, and how winit loads and sets an icon
+    /// from a resource); a new version is read again before it is taken.
     #[test]
     fn the_lock_holds_the_versions_the_window_was_read_against() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
@@ -804,12 +806,12 @@ mod tests {
             (
                 "name = \"egui-winit\"",
                 "version = \"0.37.0\"",
-                "egui-winit changed: read again where it sets winit's undecorated shadow (create_winit_window_attributes and the Decorations command) and whether eframe makes the root window anew without calling the creator, then update this version; see platform::clear_undecorated_shadow",
+                "egui-winit changed: read again where it sets winit's undecorated shadow (create_winit_window_attributes and the Decorations command) and whether eframe makes the root window anew without calling the creator, and eframe's native/app_icon.rs (the one-time icon set and the empty-icon rule) and egui-winit's to_winit_icon, then update this version; see platform::clear_undecorated_shadow and platform::set_window_icons",
             ),
             (
                 "name = \"winit\"",
                 "version = \"0.30.13\"",
-                "winit changed: read its Windows WM_NCCALCSIZE handler again (the undecorated shadow's one-pixel move), then update this version; see platform::clear_undecorated_shadow",
+                "winit changed: read its Windows WM_NCCALCSIZE handler again (the undecorated shadow's one-pixel move), and Icon::from_resource, set_window_icon and set_taskbar_icon, then update this version; see platform::clear_undecorated_shadow and platform::set_window_icons",
             ),
         ];
         for (name, version, message) in pinned {
@@ -817,6 +819,24 @@ mod tests {
             assert_eq!(at.len(), 1, "{message}");
             assert_eq!(lines.get(at[0] + 1), Some(&version), "{message}");
         }
+    }
+
+    /// This binary's tests are linked as the executable is (the build
+    /// script's `rustc-link-arg-bin` names the bin target, whatever the
+    /// compile mode), so its icon group is found here, at a given size and
+    /// at the system's default: the one proof a test run gives that the
+    /// window's icons can come from the executable
+    /// (`platform::set_window_icons`). The library's tests hold the
+    /// opposite. MSVC only, where the build script links the resource.
+    #[cfg(all(windows, target_env = "msvc"))]
+    #[test]
+    fn the_executable_carries_its_icon_group() {
+        use garim_app::platform::ICON_GROUP;
+        use winit::dpi::PhysicalSize;
+        use winit::platform::windows::IconExtWindows as _;
+        use winit::window::Icon;
+        assert!(Icon::from_resource(ICON_GROUP, Some(PhysicalSize::new(16, 16))).is_ok());
+        assert!(Icon::from_resource(ICON_GROUP, None).is_ok());
     }
 
     /// `text` without `//` comments and whitespace, cut at `#[cfg(test)]`

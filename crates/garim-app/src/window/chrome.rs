@@ -123,21 +123,30 @@ pub(crate) fn viewport(system: System, strings: &Strings) -> ViewportBuilder {
     }
 }
 
-/// The window's icon on `system`: the app icon (`assets/icon/`, see its
-/// `SOURCES.md`) at 256 px on Windows and Linux, which eframe scales for
-/// the title bar and the task bar (on Wayland the desktop entry's icon is
-/// shown instead). On macOS an empty icon: with it eframe sets none, and
-/// the Dock shows the bundle's icon rather than egui's logo, which eframe
-/// would set for a viewport without an icon (`eframe` 0.37.0,
-/// `native/epi_integration.rs`). A picture that fails to decode gives the
-/// empty icon too, never no icon and never a panic.
+/// The app icon (`assets/icon/`, see its `SOURCES.md`), 256 px.
+const APP_ICON: &[u8] = include_bytes!("../../../../assets/icon/garim-256.png");
+
+/// The app icon's pixels, which the Windows window falls back on when the
+/// executable's icon group cannot be read (`platform::set_window_icons`);
+/// `None` when the picture does not decode.
+pub(crate) fn app_icon_pixels() -> Option<egui::IconData> {
+    eframe::icon_data::from_png_bytes(APP_ICON).ok()
+}
+
+/// The window's icon on `system`: on Linux the app icon at 256 px, which
+/// eframe scales for the title bar and the task bar (on Wayland the desktop
+/// entry's icon is shown instead). On macOS and Windows an empty icon: with
+/// it eframe sets none (`eframe` 0.37.0, `native/app_icon.rs`), whereas a
+/// viewport without an icon would get egui's logo
+/// (`native/epi_integration.rs`). On macOS the Dock then shows the bundle's
+/// icon; on Windows the creator sets the executable's own icon group
+/// (`platform::set_window_icons`), which eframe's one-time set would
+/// otherwise replace a frame later. A picture that fails to decode gives
+/// the empty icon too, never no icon and never a panic.
 fn icon_for(system: System) -> egui::IconData {
-    const APP_ICON: &[u8] = include_bytes!("../../../../assets/icon/garim-256.png");
     match system {
-        System::Macos => egui::IconData::default(),
-        System::Windows | System::Linux => {
-            eframe::icon_data::from_png_bytes(APP_ICON).unwrap_or_default()
-        }
+        System::Macos | System::Windows => egui::IconData::default(),
+        System::Linux => app_icon_pixels().unwrap_or_default(),
     }
 }
 
@@ -1072,13 +1081,23 @@ mod tests {
     fn the_viewport_has_an_icon_on_every_system() {
         for system in SYSTEMS {
             let icon = viewport_of(system).icon.expect("an icon");
-            if system == System::Macos {
-                assert_eq!(*icon, egui::IconData::default());
-            } else {
+            if system == System::Linux {
                 assert_eq!((icon.width, icon.height), (256, 256), "{system:?}");
+                // 256 x 256 pixels, 4 bytes (RGBA) each.
                 assert_eq!(icon.rgba.len(), 256 * 256 * 4, "{system:?}");
+            } else {
+                assert_eq!(*icon, egui::IconData::default(), "{system:?}");
             }
         }
+    }
+
+    /// The pixels the Windows window falls back on are the app icon's.
+    #[test]
+    fn the_app_icons_pixels_decode() {
+        let icon = app_icon_pixels().expect("the app icon decodes");
+        assert_eq!((icon.width, icon.height), (256, 256));
+        // 256 x 256 pixels, 4 bytes (RGBA) each.
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
     }
 
     #[test]

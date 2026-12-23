@@ -478,14 +478,8 @@ pub(crate) enum TrayEvent {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum NoTray {
     /// This build makes no tray on this system yet (Linux: T4, the
-    /// tray-host check).
-    #[cfg_attr(
-        all(any(target_os = "macos", windows), not(test)),
-        expect(
-            dead_code,
-            reason = "macOS and Windows build their tray; the other systems' arm and the tests make this"
-        )
-    )]
+    /// tray-host check). The measuring switch `GARIM_MEASURE_NO_TRAY` makes
+    /// it on every system.
     NotOnThisSystem,
     /// The system's tray could not be built; logged once where it failed.
     #[cfg_attr(
@@ -715,6 +709,125 @@ pub(crate) fn clear_undecorated_shadow(cc: &eframe::CreationContext<'_>) {
     #[cfg(not(windows))]
     {
         let _ = cc;
+    }
+}
+
+/// The executable's icon group, as `build_icon_res.rs` numbers it (Windows;
+/// the bin's own tests read it here to prove the group is linked).
+#[cfg(any(windows, test))]
+pub const ICON_GROUP: u16 = 1;
+
+/// Where the window's icons came from.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IconSource {
+    /// The executable's own icon group.
+    Resource,
+    /// The bundled picture's pixels (a build that links no icon group).
+    Pixels,
+    /// None could be made.
+    Missing,
+}
+
+/// The window's small icon (title bar, Alt+Tab) and big icon (taskbar).
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WindowIcons<T> {
+    pub(crate) small: Option<T>,
+    pub(crate) big: Option<T>,
+}
+
+/// Both of the resource when both loaded; else the pixels' icon for both
+/// when it can be made (one picture, never a mix); else none. `pixels` is
+/// called only when the resource falls short.
+#[cfg(any(windows, test))]
+fn choose_icons<T: Clone>(
+    found: WindowIcons<T>,
+    pixels: impl FnOnce() -> Option<T>,
+) -> (IconSource, WindowIcons<T>) {
+    if found.small.is_some() && found.big.is_some() {
+        return (IconSource::Resource, found);
+    }
+    match pixels() {
+        Some(icon) => (
+            IconSource::Pixels,
+            WindowIcons {
+                small: Some(icon.clone()),
+                big: Some(icon),
+            },
+        ),
+        None => (
+            IconSource::Missing,
+            WindowIcons {
+                small: None,
+                big: None,
+            },
+        ),
+    }
+}
+
+/// Sets the window's small and big icons from the executable's icon group
+/// (Windows only; elsewhere nothing), among the creator's first steps. On
+/// Windows the viewport carries no icon (`chrome::viewport`), so eframe
+/// sets none after: icons set by `WM_SETICON` from pixels have been seen
+/// to leave the taskbar button generic after the shell restarts, and the
+/// group is the artwork drawn for each size. The small one is loaded at 16
+/// pixels times the window's scale at creation, the big one at the
+/// system's default size; nothing is set again on a scale change. When the
+/// group cannot be read, `pixels` stands for both. Never fails: without a
+/// window nothing is set.
+pub(crate) fn set_window_icons(
+    cc: &eframe::CreationContext<'_>,
+    pixels: impl FnOnce() -> Option<egui::IconData>,
+) {
+    #[cfg(windows)]
+    {
+        use winit::dpi::PhysicalSize;
+        use winit::platform::windows::{IconExtWindows as _, WindowExtWindows as _};
+        use winit::window::Icon;
+        let Some(window) = cc.winit_window() else {
+            log_icon_source(IconSource::Missing);
+            return;
+        };
+        let side = (16.0 * window.scale_factor()).round().clamp(16.0, 256.0) as u32;
+        let size = PhysicalSize::new(side, side);
+        let found = WindowIcons {
+            small: Icon::from_resource(ICON_GROUP, Some(size)).ok(),
+            big: Icon::from_resource(ICON_GROUP, None).ok(),
+        };
+        let (source, icons) = choose_icons(found, || {
+            pixels().and_then(|data| Icon::from_rgba(data.rgba, data.width, data.height).ok())
+        });
+        log_icon_source(source);
+        window.set_window_icon(icons.small);
+        window.set_taskbar_icon(icons.big);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (cc, pixels);
+    }
+}
+
+/// One line of fixed words when the window's icons are not the
+/// executable's own.
+#[cfg(windows)]
+fn log_icon_source(source: IconSource) {
+    // A measuring build's line, never merged: the guest's rows read which
+    // source ran on every start.
+    let from = match source {
+        IconSource::Resource => "resource",
+        IconSource::Pixels => "pixels",
+        IconSource::Missing => "missing",
+    };
+    tracing::info!(from, "the window's icons");
+    match source {
+        IconSource::Resource => {}
+        IconSource::Pixels => {
+            tracing::debug!("the window's icons are the bundled picture: no icon group was read");
+        }
+        IconSource::Missing => {
+            tracing::warn!("the window has no icons of its own: no icon group and no picture");
+        }
     }
 }
 
@@ -3843,6 +3956,142 @@ mod tests {
             assert!(body.contains(arms), "{ending:?}: {body}");
             assert_eq!(body.matches("set_undecorated_shadow(").count(), 1, "{body}");
         }
+    }
+
+    /// Both icons of the executable's group, when both load; the pixels
+    /// are then not asked for.
+    #[test]
+    fn the_resource_icons_are_taken_when_both_load() {
+        let asked = std::cell::Cell::new(0);
+        let found = WindowIcons {
+            small: Some("small"),
+            big: Some("big"),
+        };
+        let chosen = choose_icons(found, || {
+            asked.set(asked.get() + 1);
+            Some("pixels")
+        });
+        let resource = WindowIcons {
+            small: Some("small"),
+            big: Some("big"),
+        };
+        assert_eq!(chosen, (IconSource::Resource, resource));
+        assert_eq!(asked.get(), 0);
+    }
+
+    /// One icon of the group missing (or both): the pixels' icon stands for
+    /// both, so the window never shows one picture small and another big.
+    #[test]
+    fn the_pixels_stand_in_when_either_resource_icon_is_missing() {
+        let pixels = WindowIcons {
+            small: Some("pixels"),
+            big: Some("pixels"),
+        };
+        for (small, big) in [(None, Some("big")), (Some("small"), None), (None, None)] {
+            let chosen = choose_icons(WindowIcons { small, big }, || Some("pixels"));
+            assert_eq!(
+                chosen,
+                (IconSource::Pixels, pixels.clone()),
+                "{small:?} {big:?}"
+            );
+        }
+    }
+
+    /// Neither the group nor the pixels: no icon at all, said so.
+    #[test]
+    fn no_icon_at_all_reports_none() {
+        let found = WindowIcons {
+            small: None,
+            big: Some("big"),
+        };
+        let none = WindowIcons::<&str> {
+            small: None,
+            big: None,
+        };
+        assert_eq!(choose_icons(found, || None), (IconSource::Missing, none));
+    }
+
+    /// The group the window loads is the one the build script writes into
+    /// the executable. Read from the source, by lines, with either line
+    /// ending.
+    #[test]
+    fn the_icon_group_is_the_one_the_build_script_writes() {
+        for ending in ["\n", "\r\n"] {
+            let text = include_str!("../../build_icon_res.rs")
+                .replace("\r\n", "\n")
+                .replace('\n', ending);
+            let group: Vec<&str> = text
+                .lines()
+                .filter(|l| l.contains("push_entry(&mut res, RT_GROUP_ICON,"))
+                .collect();
+            let wanted = format!("push_entry(&mut res, RT_GROUP_ICON, {ICON_GROUP}, GROUP_FLAGS,");
+            assert_eq!(group.len(), 1, "{ending:?}: {group:?}");
+            assert!(group[0].contains(&wanted), "{ending:?}: {group:?}");
+        }
+    }
+
+    /// The wiring no other test can see on a system other than Windows: on
+    /// Windows the small icon is the group's at the small side and the big
+    /// one the group's at the system's default size, each handed to its own
+    /// setter; elsewhere nothing is done. Read from the source, so it runs
+    /// on every system; by lines, with either line ending.
+    #[test]
+    fn set_window_icons_calls_winit_on_windows_and_nothing_elsewhere() {
+        for ending in ["\n", "\r\n"] {
+            let text = include_str!("mod.rs")
+                .replace("\r\n", "\n")
+                .replace('\n', ending);
+            let lines: Vec<&str> = text.lines().collect();
+            let signature = "pub(crate) fn set_window_icons(";
+            let Some(start) = lines.iter().position(|l| *l == signature) else {
+                panic!("mod.rs has no line `{signature}`");
+            };
+            let Some(length) = lines[start..].iter().position(|l| *l == "}") else {
+                panic!("`set_window_icons` has no line that is exactly `}}`");
+            };
+            let body: String = lines[start..start + length]
+                .concat()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let (Some(windows), Some(elsewhere)) = (
+                body.find("#[cfg(windows)]{"),
+                body.find("#[cfg(not(windows))]{let_=(cc,pixels);}"),
+            ) else {
+                panic!("{ending:?}: the two arms are not in {body}");
+            };
+            let arm = &body[windows..elsewhere];
+            for needle in [
+                "letsize=PhysicalSize::new(side,side);",
+                "small:Icon::from_resource(ICON_GROUP,Some(size)).ok()",
+                "big:Icon::from_resource(ICON_GROUP,None).ok()",
+                "window.set_window_icon(icons.small)",
+                "window.set_taskbar_icon(icons.big)",
+            ] {
+                assert_eq!(body.matches(needle).count(), 1, "{needle} in {body}");
+                assert!(arm.contains(needle), "{needle} in {arm}");
+            }
+            let side = "letside=(16.0*window.scale_factor()).round().clamp(16.0,256.0)";
+            assert!(arm.contains(side), "{side} in {arm}");
+        }
+    }
+
+    /// The library's own test binary links no icon group (only the
+    /// executable does), so a green run here is no proof of the resource
+    /// path: `main.rs`'s tests hold that one.
+    #[cfg(windows)]
+    #[test]
+    fn the_test_binary_carries_no_icon_group() {
+        use winit::platform::windows::IconExtWindows as _;
+        assert!(winit::window::Icon::from_resource(ICON_GROUP, None).is_err());
+    }
+
+    /// The fallback's pixels make an icon winit takes.
+    #[cfg(windows)]
+    #[test]
+    fn the_pixels_make_a_windows_icon() {
+        let data = crate::window::chrome::app_icon_pixels().expect("the app icon decodes");
+        assert!(winit::window::Icon::from_rgba(data.rgba, data.width, data.height).is_ok());
     }
 
     /// The real start on Windows (the look reaches the session service;

@@ -935,7 +935,12 @@ pub(crate) type PickPicture = Box<dyn Fn(Option<&eframe::Frame>, &str, SpawnFn<'
 pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
     // Taking it is the proof of order; what it holds is not used yet.
     let _ = settled;
+    let measure = Measure::from_env();
     let mut options = native_options(platform::SYSTEM, &parts.strings);
+    if measure.old_icons && platform::SYSTEM == System::Windows {
+        let icon = chrome::app_icon_pixels().unwrap_or_default();
+        options.viewport = options.viewport.with_icon(icon);
+    }
     // eframe runs it while it builds the event loop, before the creator.
     options.event_loop_builder = parts.event_loop_hook.take();
     let opened = Cell::new(false);
@@ -951,6 +956,11 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             // Among the creator's first steps, before any that can fail (see
             // the function for why the flag must go).
             platform::clear_undecorated_shadow(cc);
+            // Before the window is first shown, so its taskbar button is
+            // made with them.
+            if !measure.old_icons {
+                platform::set_window_icons(cc, chrome::app_icon_pixels);
+            }
             let timing = Timing {
                 stall_bound: platform::stall_bound(platform::SYSTEM),
                 reader_gone_after: platform::reader_gone_after(platform::SYSTEM),
@@ -970,7 +980,12 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             // Here, on the main thread with the event loop running, as the
             // macOS status item needs.
             let labels = tray_labels(&parts.strings);
-            let tray = tray_from(platform::build_tray(labels, waker(&cc.egui_ctx)));
+            let built = if measure.no_tray {
+                Err(NoTray::NotOnThisSystem)
+            } else {
+                platform::build_tray(labels, waker(&cc.egui_ctx))
+            };
+            let tray = tray_from(built);
             // Also here: the macOS hook wants the main thread once launching
             // has finished (`platform::on_reopen`).
             let (opened, opened_again) = mpsc::channel();
@@ -1050,6 +1065,36 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
         error,
         opened: opened.get(),
     })
+}
+
+/// The switches of a measuring build of the Windows taskbar's icon, read
+/// once from the environment by [`run`]. They exist for that measurement
+/// only and are never merged: `GARIM_MEASURE_NO_TRAY=1` makes no tray (as
+/// on a system without one: closing the window quits);
+/// `GARIM_MEASURE_OLD_ICONS=1` sets no icons from the executable and gives
+/// the Windows viewport the 256 px picture instead.
+#[derive(Clone, Copy)]
+struct Measure {
+    no_tray: bool,
+    old_icons: bool,
+}
+
+impl Measure {
+    fn from_env() -> Self {
+        let set = |name| std::env::var_os(name).is_some_and(|value| value == "1");
+        let measure = Self {
+            no_tray: set("GARIM_MEASURE_NO_TRAY"),
+            old_icons: set("GARIM_MEASURE_OLD_ICONS"),
+        };
+        if measure.no_tray || measure.old_icons {
+            tracing::info!(
+                no_tray = measure.no_tray,
+                old_icons = measure.old_icons,
+                "measuring switches set"
+            );
+        }
+        measure
+    }
 }
 
 /// Why [`run`] returned without the window having closed normally.

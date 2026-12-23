@@ -2678,7 +2678,7 @@ fn the_app_installs_the_reopen_hook_where_it_builds_the_tray() {
         let body = &file[start..];
         let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
         let steps = [
-            "lettray=tray_from(platform::build_tray(",
+            "platform::build_tray(labels,waker(&cc.egui_ctx))};lettray=tray_from(built);",
             "let(opened,opened_again)=mpsc::channel();",
             concat!("letreopen_hook=platform::on", "_reopen(Box::new(move||{"),
             "let_=opened.send(());",
@@ -10533,7 +10533,8 @@ fn the_creators_first_step_marks_the_window_opened() {
 /// window opened before anything else it does, so an error from any later
 /// step reports an opened window, and the error mapping reads the flag.
 /// It also clears winit's undecorated-shadow flag right after the theme,
-/// before any step that can fail.
+/// and sets the window's icons right after that, before any step that can
+/// fail.
 #[test]
 fn run_marks_the_window_opened_first_and_reports_the_flag() {
     let compact: String = include_str!("../app.rs")
@@ -10552,6 +10553,14 @@ fn run_marks_the_window_opened_first_and_reports_the_flag() {
     );
     assert!(
         run.contains("install_theme(&cc.egui_ctx,&parts);platform::clear_undecorated_shadow(cc);"),
+        "run is: {run}"
+    );
+    assert!(
+        run.contains(concat!(
+            "platform::clear_undecorated_shadow(cc);",
+            "if!measure.old_icons{platform::set_window_icons(cc,chrome::app_icon_pixels);}",
+            "lettiming=Timing{"
+        )),
         "run is: {run}"
     );
     assert!(run.contains("opened:opened.get()"), "run is: {run}");
