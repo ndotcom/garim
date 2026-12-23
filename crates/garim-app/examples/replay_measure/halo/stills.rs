@@ -32,15 +32,15 @@ pub(super) struct Facts {
     /// TODAY's seen leak of T1 in the bands under 48 px.
     pub(super) leak48: f64,
     /// The count of texels with `D` under 1/16 (normalised forms only).
-    pub(super) thin: [Option<u64>; 8],
+    pub(super) thin: [Option<u64>; CANDIDATES.len()],
     /// The lost blur's mean (sum over count; `None` with no texel).
-    pub(super) lost: [Option<f64>; 8],
+    pub(super) lost: [Option<f64>; CANDIDATES.len()],
 }
 
 /// A flicker pair and its mean per candidate (`None` with no pixel).
 pub(super) struct FlickerFacts {
     pub(super) shots: [Shot; 2],
-    pub(super) mean: [Option<f64>; 8],
+    pub(super) mean: [Option<f64>; CANDIDATES.len()],
 }
 
 /// One still to write: a frame and a candidate's index.
@@ -183,6 +183,7 @@ pub(super) fn write_all(
 
 #[cfg(test)]
 mod tests {
+    use super::super::blur::Form;
     use super::*;
 
     fn shot(clip: u32) -> Shot {
@@ -197,8 +198,8 @@ mod tests {
         Facts {
             shot: shot(clip),
             leak48,
-            thin: [None, None, None, None, Some(0), Some(0), Some(0), Some(0)],
-            lost: [None; 8],
+            thin: CANDIDATES.map(|c| (c.form == Form::Normalised).then_some(0)),
+            lost: [None; CANDIDATES.len()],
         }
     }
 
@@ -209,8 +210,8 @@ mod tests {
         }
     }
 
-    /// Four frames of TODAY leak 1, 5, 3, 4: frames 1 and 3 with all
-    /// eight. cf-pixel (2) is worst by lost blur at frame 0; nc-pixel (5)
+    /// Four frames of TODAY leak 1, 5, 3, 4: frames 1 and 3 with every
+    /// candidate. cf-pixel (2) is worst by lost blur at frame 0; nc-pixel (5)
     /// by thin support at frame 2; nc-pixel+1 (6) by flicker on the pair
     /// (0, 2), whose TODAY stills are already taken.
     #[test]
@@ -222,14 +223,15 @@ mod tests {
             .collect();
         frames[0].lost[2] = Some(9.0);
         frames[2].thin[5] = Some(7);
-        let mut mean = [None; 8];
+        let mut mean = [None; CANDIDATES.len()];
         mean[6] = Some(2.0);
         let flickers = [FlickerFacts {
             shots: [shot(0), shot(2)],
             mean,
         }];
-        let mut expected: Vec<Pick> = (0..8).map(|c| pick(1, c)).collect();
-        expected.extend((0..8).map(|c| pick(3, c)));
+        let all = 0..CANDIDATES.len();
+        let mut expected: Vec<Pick> = all.clone().map(|c| pick(1, c)).collect();
+        expected.extend(all.map(|c| pick(3, c)));
         expected.extend([
             pick(0, 0),
             pick(0, 2),
@@ -257,7 +259,7 @@ mod tests {
         let grid = Grid::new(40, 24, 4);
         let one: Vec<u8> = [10, 20, 30, 0xFF].repeat(grid.pixels());
         let half = Weights::new(&grid, (&[128; 48], 8, 6)).unwrap();
-        for candidate in 0..8 {
+        for candidate in 0..CANDIDATES.len() {
             assert_eq!(composite(&grid, &one, &half, candidate).unwrap(), one);
         }
         let frame: Vec<u8> = (0..grid.pixels() * 4)

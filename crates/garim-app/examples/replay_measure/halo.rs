@@ -3,7 +3,7 @@
 //! backdrop's own halo. The product's strong blur runs over the whole camera
 //! frame, so the person's colours spread into the backdrop round the
 //! outline; this module measures, offline after a replay, how much of the
-//! person eight candidate forms of that backdrop leave in what is seen.
+//! person the candidate forms of that backdrop leave in what is seen.
 //!
 //! Switched on by `GARIM_MEASURE_HALO=1`, and only for a run whose effect
 //! is `--background blur` (any other prints a refusal and measures

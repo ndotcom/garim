@@ -204,8 +204,8 @@ impl Run<'_> {
         let mut facts = Facts {
             shot,
             leak48: 0.0,
-            thin: [None; 8],
-            lost: [None; 8],
+            thin: [None; CANDIDATES.len()],
+            lost: [None; CANDIDATES.len()],
         };
         let m = Measuring {
             grid: &self.grid,
@@ -277,7 +277,7 @@ impl Run<'_> {
             (a.sequence, first.paired.clip),
             (b.sequence, second.paired.clip),
         );
-        let mut mean = [None; 8];
+        let mut mean = [None; CANDIDATES.len()];
         for (c, candidate) in CANDIDATES.iter().enumerate() {
             let pair = (&first.colour[c], &second.colour[c]);
             let (sum, count) = flicker(&self.grid, &self.up, &mask, pair);
@@ -400,9 +400,10 @@ mod tests {
     }
 
     /// Four steps, each frame blended with its own matte or the one before:
-    /// steps 0, 1 (a still pair) and 3 are measured: 24 `h` lines, 8 `hf`;
-    /// the `hh` lines come per model and class measured: landscape `-`
-    /// (step 0) and landscape `still` (steps 1 and 3), 2 x 8 x 21; nothing
+    /// steps 0, 1 (a still pair) and 3 are measured: 3 x 11 `h` lines, 11
+    /// `hf` (one per candidate); the `hh` lines come per model and class
+    /// measured: landscape `-` (step 0) and landscape `still` (steps 1 and
+    /// 3), 2 x 11 x 21; nothing
     /// skipped; the control holds on all three.
     #[test]
     fn a_run_over_synthetic_steps_prints_every_line() {
@@ -417,12 +418,17 @@ mod tests {
         };
         let outcome = measure(&input, Grid::product(160, 90), 700, &|_| Some(frame()));
         let text = &outcome.text;
-        assert_eq!(count(text, "h\t"), 24, "{text}");
+        assert_eq!(count(text, "h\t"), 33, "{text}");
         assert_eq!(count(text, "h\t1\t11\t11\t0\t-\tlandscape\ttoday\t"), 1);
         assert_eq!(count(text, "hf\t1\t2\t1\t11\t12\tlandscape\ttoday\t"), 1);
-        assert_eq!((count(text, "hf\t"), count(text, "hh\t")), (8, 336));
-        assert_eq!(count(text, "hh\tlandscape\t-\t"), 168);
-        assert_eq!(count(text, "hh\tlandscape\tstill\t"), 168);
+        assert_eq!(
+            count(text, "hf\t1\t2\t1\t11\t12\tlandscape\tnc-tile+1\t"),
+            1
+        );
+        assert_eq!((count(text, "hf\t"), count(text, "hh\t")), (11, 462));
+        assert_eq!(count(text, "hh\tlandscape\t-\t"), 231);
+        assert_eq!(count(text, "hh\tlandscape\tstill\t"), 231);
+        assert_eq!(count(text, "hh\tlandscape\tstill\tcf-tile+2\t"), 21);
         for skip in Skip::ALL {
             assert!(
                 text.contains(&format!("# halo skipped {} 0\n", skip.name())),
@@ -470,7 +476,7 @@ mod tests {
         };
         let outcome = measure(&input, Grid::product(160, 90), 700, &|_| Some(frame()));
         let text = &outcome.text;
-        assert_eq!(count(text, "h\t"), 32);
+        assert_eq!(count(text, "h\t"), 44);
         let split = |prefix: &str| -> Vec<Vec<&str>> {
             text.lines()
                 .filter(|l| l.starts_with(prefix))
@@ -505,10 +511,10 @@ mod tests {
             "multiclass\tmoving",
         ];
         for block in blocks {
-            assert_eq!(count(text, &format!("hh\t{block}\t")), 168, "{block}");
+            assert_eq!(count(text, &format!("hh\t{block}\t")), 231, "{block}");
         }
-        assert_eq!(count(text, "hh\t"), 4 * 168);
-        assert_eq!(count(text, "hf\t"), 8);
+        assert_eq!(count(text, "hh\t"), 4 * 231);
+        assert_eq!(count(text, "hf\t"), 11);
     }
 
     /// A pair whose second step crossed 0.5 at 8 of 256 columns (3 % of
@@ -524,7 +530,7 @@ mod tests {
             report: &report,
         };
         let outcome = measure(&input, Grid::product(160, 90), 700, &|_| Some(frame()));
-        assert_eq!(count(&outcome.text, "h\t2\t12\t12\t0\tmoving\t"), 8);
+        assert_eq!(count(&outcome.text, "h\t2\t12\t12\t0\tmoving\t"), 11);
         assert_eq!(count(&outcome.text, "hf\t"), 0);
         assert!(outcome.flickers.is_empty());
     }
@@ -542,7 +548,7 @@ mod tests {
             report: &report,
         };
         let outcome = measure(&input, Grid::product(160, 90), 1, &|_| Some(frame()));
-        assert_eq!(count(&outcome.text, "h\t"), 8);
+        assert_eq!(count(&outcome.text, "h\t"), 11);
         assert!(
             outcome
                 .text

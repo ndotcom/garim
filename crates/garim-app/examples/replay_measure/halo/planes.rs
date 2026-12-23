@@ -2,7 +2,7 @@
 //! The frame-size planes one measured frame needs, made from the product's
 //! matte and the step's raw probabilities: the alpha the product blends
 //! with and the candidates' weight planes (with the matte dilated by one
-//! and two texels), and the eight candidates themselves.
+//! and two texels), and the candidates themselves.
 
 use super::blur::{self, Form, Grid, Placement, Small};
 
@@ -33,8 +33,9 @@ const fn candidate(
     }
 }
 
-/// The eight candidates, in the order every output line uses.
-pub(super) const CANDIDATES: [Candidate; 8] = [
+/// The candidates, in the order every output line uses. The dilated tile
+/// ones come last so the indices of the others stay as they were.
+pub(super) const CANDIDATES: [Candidate; 11] = [
     candidate("today", Form::Today, Placement::Tile, 0),
     candidate("cf-tile", Form::CentreFill, Placement::Tile, 0),
     candidate("cf-pixel", Form::CentreFill, Placement::Pixel, 0),
@@ -43,6 +44,9 @@ pub(super) const CANDIDATES: [Candidate; 8] = [
     candidate("nc-pixel", Form::Normalised, Placement::Pixel, 0),
     candidate("nc-pixel+1", Form::Normalised, Placement::Pixel, 1),
     candidate("nc-pixel+2", Form::Normalised, Placement::Pixel, 2),
+    candidate("cf-tile+1", Form::CentreFill, Placement::Tile, 1),
+    candidate("cf-tile+2", Form::CentreFill, Placement::Tile, 2),
+    candidate("nc-tile+1", Form::Normalised, Placement::Tile, 1),
 ];
 
 /// The product's alpha at frame size and the candidates' weights.
@@ -387,6 +391,98 @@ mod tests {
         for candidate in CANDIDATES {
             let got = share(&grid, &weights, candidate.name, &person, 47);
             assert!(got > 0.0, "{}", candidate.name);
+        }
+    }
+
+    /// The dilated tile candidates sit at the table's end, so the indices
+    /// of the first eight do not move.
+    #[test]
+    fn the_table_holds_the_dilated_tile_candidates() {
+        let tail = [
+            candidate("cf-tile+1", Form::CentreFill, Placement::Tile, 1),
+            candidate("cf-tile+2", Form::CentreFill, Placement::Tile, 2),
+            candidate("nc-tile+1", Form::Normalised, Placement::Tile, 1),
+        ];
+        assert_eq!(CANDIDATES[8..], tail);
+    }
+
+    /// The raw step at i0 = 10 (person x >= 48, `matte_step(10)`) under the
+    /// tile placement. A tile's colour is its plain mean: tiles 0 to 2 are
+    /// 0, tiles 3 to 9 are 1. Its weight is its mean weight (the planes are
+    /// pinned by `a_raw_steps_matte_as_the_chain_makes_it`):
+    /// undilated [1, 1, 1, 1277/4080, 0, ..]; dilated once the outline
+    /// moves one texel (five pixels) out, crossing tiles 2 and 3: tile 2
+    /// (14 + (204 + 153)/255) / 16 = 3927/4080, tile 3 (103 + 52)/255 / 16
+    /// = 155/4080; tiles 0, 1 wholly outside keep 1, tiles 4 to 9 wholly
+    /// inside 0.
+    ///
+    /// With weights [1, 1, p, q, 0, ..] a centre-fill pass gives, times 5:
+    /// out0 = (4 - p) c0 + c1 + p c2, out1 = 2 c0 + (3 - p - q) c1 + p c2 +
+    /// q c3, out2 = c0 + c1 + (3 - q) c2 + q c3, out3 = c1 + p c2 +
+    /// (4 - p) c3 (each row sums to 5). No row of texels 0 to 3 reads
+    /// texel 4 or beyond (their weights are 0 and the lost weight goes to
+    /// the centre), so the four are closed; one row of tiles makes every
+    /// vertical pass the identity. Four rounds from c = [0, 0, 0, 1]:
+    /// cf-tile (p = 1, q = 1277/4080) is the raw step's cf-pixel
+    /// (texel 3 is all person under either placement): c2 = .0880541,
+    /// c3 = .1898494. cf-tile+1 (p = 3927/4080, q = 155/4080): round 1
+    /// [0, q, q, 4 - p] / 5 = [0, .0075980, .0075980, .6075]; round 2
+    /// [.0029822, .0091169, .0106365, .3720385]; round 3 [.0056826,
+    /// .0097131, .0115477, .2298843]; round 4 c2 = .0116667, c3 =
+    /// .1438202. x = 47 reads texels 2 and 3 at 17/32 and 15/32 and has
+    /// seen factor 1 (undilated weight 1): the seen share is .1357707 for
+    /// cf-tile and .0736137 for cf-tile+1.
+    #[test]
+    fn a_raw_step_under_the_dilated_tile_weights() {
+        let grid = step_grid();
+        let weights = Weights::new(&grid, (&matte_step(10), 32, 4)).unwrap();
+        let person = plane_of(&grid, |x, _| if x >= 48 { 1.0 } else { 0.0 });
+        let tiles = |d: usize| blur::down(&grid, &person, &weights.by_dilation[d], Placement::Tile);
+        let (colour, undilated) = tiles(0);
+        let (_, once) = tiles(1);
+        let ones = |from: usize| (from..10).map(|_| 1.0);
+        assert!(
+            colour
+                .iter()
+                .copied()
+                .eq((0..3).map(|_| 0.0).chain(ones(3)))
+        );
+        let close = |got: &[f64], want: [f64; 4]| {
+            got[..4]
+                .iter()
+                .zip(want)
+                .all(|(g, w)| (g - w).abs() < 1e-12)
+                && got[4..].iter().all(|&g| g == 0.0)
+        };
+        assert!(close(&undilated, [1.0, 1.0, 1.0, 1277.0 / 4080.0]));
+        assert!(close(&once, [1.0, 1.0, 3927.0 / 4080.0, 155.0 / 4080.0]));
+
+        let four_rounds = |p: f64, q: f64| {
+            let rows = [
+                [4.0 - p, 1.0, p, 0.0],
+                [2.0, 3.0 - p - q, p, q],
+                [1.0, 1.0, 3.0 - q, q],
+                [0.0, 1.0, p, 4.0 - p],
+            ];
+            let mut c = [0.0, 0.0, 0.0, 1.0];
+            for _ in 0..4 {
+                c = rows.map(|row| row.iter().zip(c).map(|(m, v)| m * v).sum::<f64>() / 5.0);
+            }
+            (17.0 * c[2] + 15.0 * c[3]) / 32.0
+        };
+        let expected = [
+            ("cf-tile", four_rounds(1.0, 1277.0 / 4080.0), 0.1357707),
+            (
+                "cf-tile+1",
+                four_rounds(3927.0 / 4080.0, 155.0 / 4080.0),
+                0.0736137,
+            ),
+        ];
+        assert_eq!(weights.seen(8 * 160 + 47), 1.0);
+        for (name, want, by_hand) in expected {
+            assert!((want - by_hand).abs() < 1e-6, "{name}: the hand value");
+            let got = share(&grid, &weights, name, &person, 47) * weights.seen(8 * 160 + 47);
+            assert!((got - want).abs() < 1e-12, "{name}: {got} {want}");
         }
     }
 
