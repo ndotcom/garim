@@ -854,11 +854,20 @@ fn run<S: Segment>(
         {
             Next::Stop => return buffers,
             Next::DropAll => {
-                dropped(segmenter.take());
-                buffers.forget();
+                // The slot is emptied before the held segmenter is dropped,
+                // so that "no segmenter is alive" implies this step has
+                // emptied the slot: a preparation put after that is one for
+                // the next opening and is kept. What stays: a step taken
+                // late (the off and the next on both land before it) can
+                // still empty a segmenter put for the next opening; the
+                // stage may then ask the multiclass model, get "not ready",
+                // count one failure for that on period and ask again, as
+                // the inference stage's test of a not-ready answer accepts.
                 if let Some(slot) = slot {
                     slot.empty();
                 }
+                dropped(segmenter.take());
+                buffers.forget();
             }
             // A new capture generation: the segmenter is the same model.
             Next::Forget => {
@@ -2183,6 +2192,10 @@ mod tests {
         landscape_pattern: Option<fn(usize) -> f32>,
         /// A multiclass segmenter's next run panics.
         multiclass_run_panics: bool,
+        /// When set, each drop records these flags' `waits()` in
+        /// `waits_at_drop`.
+        flags: Option<Arc<Flags>>,
+        waits_at_drop: Vec<bool>,
     }
 
     type Shared = Arc<Mutex<Script>>;
@@ -2191,7 +2204,11 @@ mod tests {
 
     impl Drop for Fake {
         fn drop(&mut self) {
-            super::super::lock(&self.0).alive -= 1;
+            let mut script = super::super::lock(&self.0);
+            script.alive -= 1;
+            if let Some(waits) = script.flags.as_ref().map(|flags| flags.waits()) {
+                script.waits_at_drop.push(waits);
+            }
         }
     }
 
@@ -2905,6 +2922,37 @@ mod tests {
             "the drop was handled"
         );
         assert!(!slot.flags.waits() && slot.take().is_none());
+        stop(&link, thread);
+    }
+
+    /// "Drop everything" empties the slot before it drops the segmenter it
+    /// holds, so that no segmenter alive means the slot was emptied.
+    #[test]
+    fn drop_everything_empties_the_slot_before_the_held_segmenter_drops() {
+        let link = link();
+        let script = Shared::default();
+        let slot = ready_slot(&script);
+        let thread = start_with_slot(&link, &script, false, Some(Arc::clone(&slot)));
+        assert!(
+            step(&link, stamp(1, 1)).0.built.is_some(),
+            "premise: a segmenter held"
+        );
+        {
+            let mut shared = super::super::lock(&script);
+            assert_eq!(shared.alive, 2, "premise: the held one and the slot's");
+            shared.flags = Some(Arc::clone(&slot.flags));
+        }
+        link.mailbox.section(|desk| desk.drop_all());
+        wait_until(&link, |mail| !mail.drop_all);
+        assert!(
+            step(&link, stamp(1, 2)).0.built.is_some(),
+            "the drop was handled"
+        );
+        assert_eq!(
+            super::super::lock(&script).waits_at_drop,
+            [false, false],
+            "the slot emptied before either drop"
+        );
         stop(&link, thread);
     }
 
