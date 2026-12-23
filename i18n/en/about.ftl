@@ -82,6 +82,8 @@ about-install-ready-automatic = The new version is downloaded: { $version }. Whe
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-ready = The new version is downloaded: { $version }. Press Install now to install it.
 # draft (ADR-0029): not yet confirmed by the maintainer
+about-install-ready-at-opening = The new version is downloaded: { $version }. Press Install now to install it. Otherwise, when Garim's window is next opened and no program is using Garim Camera, Garim says so and then tries to install it.
+# draft (ADR-0029): not yet confirmed by the maintainer
 about-install-ready-held = The new version is downloaded: { $version }. It cannot be installed while an app is using the camera.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-installing = Installing: { $version }

@@ -26466,6 +26466,57 @@ fn at_the_minimum_window_size_the_block_of_a_copy_that_cannot_update_is_in_view(
     }
 }
 
+/// At the window's minimum size, under the warning strip, after Tab to 지금
+/// 확인, in English and Korean: on Windows the line of a ready file Garim
+/// would announce and start by itself, the longest of the install's lines,
+/// is painted wholly inside the scroll area's visible rect with the rest of
+/// the block (the automatic note's sentence, the longest, and 지금 설치).
+#[test]
+fn at_the_minimum_window_size_the_ready_at_opening_line_is_in_view() {
+    for locale in [Locale::En, Locale::Ko] {
+        let strings = Strings::for_system(locale, System::Windows);
+        let shown = ResultShown {
+            look: UpdateLook::Newer {
+                version: newer_version(),
+                released: "2026-12-31".to_owned(),
+            },
+            presses: 1,
+            finished: 1,
+            live: false,
+            note: UpdateNote::Automatic,
+            install: InstallShown::Ready(newer_version()),
+            install_presses: 0,
+            install_changes: 1,
+            install_live: false,
+            leaving_note: false,
+            setup_line: Some(crate::updater::setup::SetupLine::ReadyAtOpening),
+            outcome: None,
+            cannot_update: false,
+        };
+        let (tree, strip) = shown_at_the_minimum(System::Windows, &strings, &shown);
+        let lines = [
+            strings.label(info_view::VERSION_ID),
+            strings.label("about-update-check"),
+            env!("CARGO_PKG_VERSION").to_owned(),
+            strings.label("about-update-sentence-automatic"),
+            strings.install_line("about-install-ready-at-opening", &newer_version()),
+            strings.label("about-install-now"),
+        ];
+        for text in &lines {
+            let (rect, clip) =
+                painted_at(&tree, text).unwrap_or_else(|| panic!("{locale:?}: {text} not painted"));
+            let case = format!(
+                "{locale:?} {text}: line {rect:?} (height {}) in clip {clip:?} (height {}), strip {strip}",
+                rect.height(),
+                clip.height()
+            );
+            assert!(clip.top() >= strip - 0.5, "{case}");
+            assert!(rect.top() >= clip.top() - 0.5, "{case}");
+            assert!(rect.bottom() <= clip.bottom() + 0.5, "{case}");
+        }
+    }
+}
+
 // What 버전 shows of a newer version's install (ADR-0029): one status line,
 // 지금 설치, and the releases row. Nothing here makes a state: the tests set
 // it as the product's later slice will.
@@ -34142,6 +34193,38 @@ fn an_automatic_download_does_not_replace_a_pressed_sweep() {
     rig.pass_seen(Some(true), Some(false));
     assert_eq!((take_sweeps(), take_download_spawns()), (1, 1));
     assert!(rig.app.installing.pressed_download);
+}
+
+/// On 버전, a file Garim downloaded by itself and would start by itself
+/// says it will be announced at an opening; once its version is stored as
+/// tried, that only a press installs it.
+#[test]
+fn a_ready_file_says_at_the_opening_until_its_version_is_tried() {
+    let mut rig = automatic_rig("ready-line");
+    rig.found("0.2.0");
+    rig.pass();
+    rig.pass();
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+    let version = version_of("0.2.0");
+    let base = rig_now();
+    let at_opening = rig
+        .app
+        .strings
+        .install_line("about-install-ready-at-opening", &version);
+    let tree = rig.drawn(base, 0);
+    assert_eq!(rig.app.setup_line, Some(Line::ReadyAtOpening));
+    assert!(tree.texts().contains(&at_opening), "{:?}", tree.texts());
+    let path = rig.app.saved.path.clone().expect("a settings path");
+    crate::settings::save_update_tried(&path, &version).expect("stored");
+    rig.app.reload_tried();
+    let tree = rig.drawn(base, 100);
+    assert_eq!(rig.app.setup_line, Some(Line::ReadyPress));
+    let press = rig
+        .app
+        .strings
+        .install_line("about-install-ready", &version);
+    assert!(tree.texts().contains(&press), "{:?}", tree.texts());
+    assert!(!tree.texts().contains(&at_opening));
 }
 
 #[test]

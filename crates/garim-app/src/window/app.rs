@@ -2652,6 +2652,9 @@ impl App {
             phase: self.windows_install.phase(),
             last: self.windows_install.last(),
             readers_now: self.setup_readers_now(),
+            stored: &self.tried,
+            refused: self.unattended_refused.as_ref(),
+            auto_on: self.auto_on(),
         })
     }
 
