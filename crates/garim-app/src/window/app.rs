@@ -4696,6 +4696,15 @@ impl App {
         let needs = platform::needs_shown(self.system);
         let gated = needs.as_is || needs.covering_off;
         let count_shown = !(gated && self.visible(reported) == Some(false));
+        // The drawing tells the keeper the window is shown, which hands a
+        // loop its settings: the tray's word of this pass goes first, since
+        // no logic-only pass may have told it since the window's demand
+        // ended. `after_facts` refreshes and tells again: the refresh is
+        // throttled and the keeper is told only of a change.
+        if let Some(tray) = self.tray.as_mut() {
+            tray.refresh(now.0);
+        }
+        self.sync_reader_starts();
         let shown = self.draw(ui, now, count_shown);
         self.after_facts(&shown.facts, wanted, now.0, self.setup());
         self.quit_question_dialog(ui.ctx(), now.0);

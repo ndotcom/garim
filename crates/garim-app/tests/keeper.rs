@@ -7916,6 +7916,29 @@ fn the_windows_loop_goes_on_while_the_tray_is_lost() {
     assert_eq!(rig.next_frame_policy(), BLURRED);
 }
 
+/// "Show as is" chosen while the tray's icon is not there reaches the loop
+/// as the default, in the call: the keeper's thread is held. The rig is
+/// [`as_is_gate`]'s with the strong blur as the user's first setting.
+#[test]
+fn a_choice_made_while_the_tray_is_lost_is_held_at_the_default() {
+    let mut rig = gate_rig(
+        settings(FaceLostSetting::StrongBlur),
+        Faults {
+            needs_shown: AS_IS_SWITCH,
+            listing_hold: Some(Gate::default()),
+            ..Faults::default()
+        },
+    );
+    rig.begin_gated();
+    rig.keeper().set_tray_present(false);
+    rig.wait_turn();
+    assert_eq!(rig.next_frame_policy(), BLURRED, "premise");
+    rig.hold_keeper();
+    rig.keeper()
+        .set_settings(settings(FaceLostSetting::ShowAsIs));
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
 /// macOS and Linux: no switch, so a lost tray leaves "show as is".
 #[test]
 fn without_the_switch_a_lost_tray_changes_nothing() {

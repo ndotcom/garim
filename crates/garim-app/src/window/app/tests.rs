@@ -2229,8 +2229,10 @@ fn gated_windows() -> (App, Remembered) {
     (app, seen)
 }
 
-/// Also pins the first pass's order: the tray's word reaches the keeper
-/// before the drawn pass that starts the loop.
+/// With the tray's icon there, the start the drawn window asks for is
+/// given the user's settings, "show as is" and covering off alike. The
+/// order inside a pass is pinned by
+/// `a_drawn_pass_tells_the_keeper_of_the_tray_before_it_draws`.
 #[test]
 fn on_windows_a_drawn_window_with_a_present_tray_starts_the_loop_as_the_user_set_it() {
     let ctx = themed();
@@ -2349,6 +2351,33 @@ fn an_unchanged_tray_tells_the_keeper_once() {
         let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
         let file = compact_outside_tests(&with(include_str!("../app.rs")));
         assert_eq!(file.matches(whole).count(), 1, "sync_reader_starts");
+    }
+}
+
+/// The drawing tells the keeper that the window is shown (`keeper.shown`
+/// in the preview's pass), which hands a loop its settings; the tray's
+/// word of the same pass must be with the keeper before that, or a pass
+/// that comes after the window's demand ended, with no logic-only pass
+/// between to tell the tray, would hand over the user's settings on the
+/// pass before's tray. So in `draw_main` the tray is refreshed and the
+/// keeper told before the one call that draws. Source text, read by
+/// lines with its line ends normalised and tried with both.
+#[test]
+fn a_drawn_pass_tells_the_keeper_of_the_tray_before_it_draws() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("fndraw_main(").expect("draw_main");
+        let body = &file[start..];
+        let body = &body[..body.find("fnbare_may_be_sent(").expect("its end")];
+        let draw = "self.draw(";
+        assert_eq!(body.matches(draw).count(), 1, "{body}");
+        let before = &body[..body.find(draw).expect("the drawing")];
+        let refresh = "ifletSome(tray)=self.tray.as_mut(){tray.refresh(now.0);}";
+        let sync = "self.sync_reader_starts();";
+        assert_eq!(before.matches(refresh).count(), 1, "{before}");
+        assert_eq!(before.matches(sync).count(), 1, "{before}");
+        assert!(before.find(refresh) < before.find(sync), "{before}");
     }
 }
 
