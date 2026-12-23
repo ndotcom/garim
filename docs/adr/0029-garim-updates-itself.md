@@ -2059,6 +2059,15 @@ is installed. The stated limits, from the plan and the Setup notes:
   version runs and nothing is said); if it comes during the copy, Inno
   retries for about four seconds and stops with exit 5, and Setup starts
   Garim with `failed`.
+- **An announced install that did not happen is said on the main screen
+  (2026-12-23; #927).** When an install Garim announced by its notice did
+  not happen and Garim still runs, the strip under the picture says that
+  the update was not installed, until the user closes it or the Version
+  screen has shown its line for that version to a focused, unlocked
+  window; nothing of it is stored. Windows only; the fact that a start was
+  Garim's own lives in the run's state and is never stored. (Worded by the
+  UI lane; entered by the coordinator; wording to be reviewed by the
+  maintainer.)
 - **A copy that stops part-way is not undone on Windows.** Inno's
   roll-back undoes what that run created and does not restore files
   already replaced (the Windows lane's reading, not confirmed at
