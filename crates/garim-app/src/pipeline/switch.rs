@@ -127,12 +127,20 @@ impl Flags {
 
     /// The fill rule's conditions that this loop's state holds: a worker,
     /// no result waiting, the slot open, no ask out, no failure, and no
-    /// preparation of this source in flight.
+    /// preparation of this source in flight. `asked` is read before
+    /// `waits`, so that a worker's turn ending between the reads cannot
+    /// pass for "nothing waits, nothing asked".
     pub(super) fn may_ask(&self) -> bool {
+        // The worker's turn stores `waits` (a put), releases the source's
+        // mark and clears `asked`, in that order, so a cleared `asked`
+        // read here means the put is already visible. Read the other way
+        // round, a turn that ends between the two reads looks like
+        // "nothing waits, nothing asked" and a second preparation is
+        // asked for a slot that is full.
         self.worker.get().is_some()
+            && !self.asked()
             && !self.waits()
             && !self.closed.load(Ordering::Acquire)
-            && !self.asked()
             && !self.failed()
             && !self.preparing.in_flight()
     }
