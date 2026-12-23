@@ -810,6 +810,112 @@ fn the_backdrop_beside_a_red_person_holds_no_red() {
     }
 }
 
+/// `FaceNotFound(StrongBlur)` under 흐림 with a matte: the person is what
+/// is blurred, so the whole frame is the strong blur, byte for byte, never
+/// the backdrop made without the person; with either soft-edged matte and
+/// a flat half matte.
+#[test]
+fn face_lost_blur_under_blur_with_a_matte_is_the_whole_strong_blur() {
+    let camera = camera();
+    let blurred = pixels(&strong_blur_of(&camera));
+    let blur = with_effect(settings(CoverStyle::Mosaic), BackgroundEffect::Blur);
+    let mattes = [
+        soft_edge_matte(),
+        garim_render::hooks::soft_edge_matte_square(),
+        flat_matte(128),
+    ];
+    for (i, matte) in mattes.into_iter().enumerate() {
+        let out = draw_m(&mut bg_cover(blur), &camera, BLUR, &[], Some(matte));
+        assert!(pixels(&out) == blurred, "matte {i}");
+    }
+}
+
+/// A frame with a partial last tile column and row draws the weighted
+/// backdrop with both matte sizes. 161 x 91 (factor 3; 54 x 31 tiles, the
+/// last column 2 wide and the last row 1 high) under `Covered` with one
+/// region: `Ok`. An exact step cannot be had at 161 wide: column x reads
+/// matte index 256 x / 161, whole only at x = 0 and 161, as 161 and 256
+/// share no factor. So the step is checked at 200 x 113 (factor 3; 67 x
+/// 38 tiles, the last column 2 wide and the last row 2 high): column x
+/// reads index 1.28 x, whole at multiples of 25, and column 50 reads index
+/// 64 exactly while tile 17 begins at column 51 (index 65.28). With
+/// indices up to 64 background and from 65 person, tiles 0..=16 are all
+/// background and 17.. all person. Blue up to column 50, red from 51:
+/// columns 0..=49 up-scale from texels 16 and below only (column 49 sits
+/// on texel 16's centre), so they hold no red at all. Column 50 is 2/6 of
+/// texel 17, a person texel, which takes some blue from the background
+/// texels beside it (the fill keeps the person out of the background, not
+/// the reverse): some red, at most 2/6 of it, (255 * 6 * 2 + 18) / 36 = 85.
+#[test]
+fn a_partial_tile_frame_draws_the_weighted_backdrop_with_both_mattes() {
+    let sizes = [(256, 144), (256, 256)];
+    let blur = with_effect(settings(CoverStyle::Mosaic), BackgroundEffect::Blur);
+    let odd = pattern(size(161, 91));
+    for (width, height) in sizes {
+        let mut matte = Matte::new(width, height).unwrap();
+        matte.alpha_mut().fill(200);
+        let mut cover = cover_with(odd.size(), blur, artwork());
+        let face = [region(rect(40, 20, 50, 60))];
+        let drawn = try_draw_m(&mut cover, &odd, PolicyOutput::Covered, &face, Some(matte));
+        assert!(drawn.is_ok(), "{width} x {height}");
+    }
+    let camera = filled(size(200, 113), |x, _| if x <= 50 { BLUE } else { RED });
+    for (width, height) in sizes {
+        let mut matte = Matte::new(width, height).unwrap();
+        for (i, weight) in matte.alpha_mut().iter_mut().enumerate() {
+            *weight = if i % width <= 64 { 0 } else { 255 };
+        }
+        let mut cover = cover_with(camera.size(), blur, artwork());
+        let out = draw_m(&mut cover, &camera, SHOW, &[], Some(matte));
+        for y in 0..113 {
+            for x in 0..=49 {
+                assert_eq!(pixel(&out, x, y)[2], 0, "{width} x {height}: ({x}, {y})");
+            }
+            let red = pixel(&out, 50, y)[2];
+            assert!(0 < red && red <= 85, "{width} x {height}: (50, {y}): {red}");
+        }
+    }
+}
+
+/// The weighted draw cannot be made to fail through `FrameCover`: the
+/// cover refuses a frame of another size than it was built for before the
+/// composite runs, and with a frame of its own size every row the blur and
+/// the blend read exists. So this pins the public path: under 흐림 with a
+/// matte and a `Covered` plan (the weighted path), a frame of another size
+/// sends the neutral frame. The weighted draw's own failure is reachable
+/// only at the `Composite` level, where
+/// `the_weights_are_zero_after_a_draw_and_after_a_failed_draw` provokes it
+/// (a frame 160 x 40 against a 160 x 90 blur: the downscale reads a
+/// missing row).
+#[test]
+fn a_failed_weighted_draw_is_the_neutral_frame() {
+    let short = pattern(size(160, 40));
+    let input = frame(&short);
+    let mut matte = soft_edge_matte();
+    matte.commit(input.stamp());
+    let plan = fake_plan(input.stamp(), PolicyOutput::Covered, &faces());
+    let blur = with_effect(settings(CoverStyle::Mosaic), BackgroundEffect::Blur);
+    let mut cover = bg_cover(blur);
+    let mut slot = uniform(short.size(), [0; 4]);
+    let output = compose_with_matte(
+        input,
+        &plan,
+        Some(&matte),
+        &PolicyConfig::default(),
+        &mut cover,
+        OutputLoan::new(slot.frame_mut()),
+    );
+    assert!(output.is_neutral());
+    let (bytes, stride) = output.plane();
+    for y in 0..40 {
+        let row = &bytes[y * stride..][..4 * 160];
+        assert!(
+            row.chunks(4).all(|px| px == [0x80, 0x80, 0x80, 0xFF]),
+            "row {y}"
+        );
+    }
+}
+
 /// 240 x 135 (factor 3; frame position p reads matte index 16 p / 15 on
 /// both axes): the matte's background is a hole at columns 128..=143 and
 /// rows 64..=79, read only by small texels 40..=44 across and 20..=24 down

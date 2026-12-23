@@ -320,7 +320,13 @@ const FULL: u64 = 255 * (2 * RADIUS as u64 + 1);
 /// the centre. Divided by 255 rounded to nearest, so the pass keeps the
 /// box's scale of 5.
 #[inline]
-fn weighted_texel(from: &[u32], weights: &[u8], taps: [usize; 5], centre: usize, to: &mut [u32]) {
+fn weighted_texel(
+    from: &[u32],
+    weights: &[u8],
+    taps: [usize; 2 * RADIUS + 1],
+    centre: usize,
+    to: &mut [u32],
+) {
     let weight = |t: usize| u64::from(weights.get(t).copied().unwrap_or(0));
     let given: u64 = taps.iter().map(|&t| weight(t)).sum();
     for (c, out) in to.iter_mut().enumerate() {

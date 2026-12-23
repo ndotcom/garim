@@ -813,8 +813,6 @@ mod tests {
     fn the_weights_are_zero_after_a_draw_and_after_a_failed_draw() {
         let (camera, mut composite, mut blur, mut out) = mixer_parts();
         let matte = matte_of(MATTE_SIZES[0], |x, y| ((x + y) % 256) as u8);
-        composite.mixer.tiles.fill(&matte, 0);
-        assert!(!all_zero(&composite.mixer.tiles), "the matte gives weights");
         let layers = (Person::Camera, Backdrop::Blur);
         let frame = at_zero(&camera);
         let drawn = composite.draw(

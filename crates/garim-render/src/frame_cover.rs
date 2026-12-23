@@ -184,15 +184,15 @@ impl Span {
 /// and the regions are drawn over that composite, their blurs and mosaics
 /// sampling it. That strong blur is made without the person (each tap
 /// weighted by how much of its tile the matte calls background), so the
-/// person's colour does not glow into the background around them. With no matte 흐림 draws the regions over the whole strong
-/// blur, and 이미지 draws the picture alone, with no camera pixel and no
-/// cover. Under `FaceNotFound(StrongBlur)` 이미지 composites the blurred
-/// camera picture; under `NoPerson` and "show as is" the composite is sent
-/// with no cover. A live `Covered` or `Holding` frame drawn with no matte
-/// is never kept, and no stand after it reaches back to a frame kept
-/// before it. A change of the effect forgets the kept frame. The
-/// whole-frame covers, the freeze and a stood frame are drawn as without
-/// the effect.
+/// person's colour does not glow into the background around them. With no
+/// matte 흐림 draws the regions over the whole strong blur, and 이미지 draws
+/// the picture alone, with no camera pixel and no cover. Under
+/// `FaceNotFound(StrongBlur)` 이미지 composites the blurred camera picture;
+/// under `NoPerson` and "show as is" the composite is sent with no cover.
+/// A live `Covered` or `Holding` frame drawn with no matte is never kept,
+/// and no stand after it reaches back to a frame kept before it. A change
+/// of the effect forgets the kept frame. The whole-frame covers, the
+/// freeze and a stood frame are drawn as without the effect.
 ///
 /// A mosaic or a blur reduces detail; it is not described as hiding a face
 /// beyond that. Their strengths are provisional
