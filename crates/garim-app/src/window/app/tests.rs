@@ -2372,12 +2372,13 @@ fn a_drawn_pass_tells_the_keeper_of_the_tray_before_it_draws() {
         let body = &body[..body.find("fnbare_may_be_sent(").expect("its end")];
         let draw = "self.draw(";
         assert_eq!(body.matches(draw).count(), 1, "{body}");
-        let before = &body[..body.find(draw).expect("the drawing")];
-        let refresh = "ifletSome(tray)=self.tray.as_mut(){tray.refresh(now.0);}";
-        let sync = "self.sync_reader_starts();";
-        assert_eq!(before.matches(refresh).count(), 1, "{before}");
-        assert_eq!(before.matches(sync).count(), 1, "{before}");
-        assert!(before.find(refresh) < before.find(sync), "{before}");
+        // One run of text: neither line can sit inside a branch.
+        let order = concat!(
+            "ifletSome(tray)=self.tray.as_mut(){tray.refresh(now.0);}",
+            "self.sync_reader_starts();",
+            "letshown=self.draw(",
+        );
+        assert_eq!(body.matches(order).count(), 1, "{body}");
     }
 }
 

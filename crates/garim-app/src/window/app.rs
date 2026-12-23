@@ -4337,8 +4337,9 @@ impl App {
     /// stands, nor while an install is sealed; after a failure (the lock held again) and outside the
     /// state, the ordinary rule. On a change the keeper is
     /// told at once ([`App::sync_reader_starts`]), before anything else the
-    /// pass does; otherwise only `after_facts` tells it, after the tray's
-    /// refresh, so a tray that leaves in a pass never gives a "yes" first.
+    /// pass does; otherwise `after_facts` tells it, and a drawn pass before
+    /// it draws, each after the tray's refresh, so a tray that leaves in a
+    /// pass never gives a "yes" first.
     fn block_reader_starts(&mut self) {
         let restart_block = match self.attempt {
             Attempt::None => view_model::restart_state(self.driver_now),
@@ -4697,10 +4698,10 @@ impl App {
         let gated = needs.as_is || needs.covering_off;
         let count_shown = !(gated && self.visible(reported) == Some(false));
         // The drawing tells the keeper the window is shown, which hands a
-        // loop its settings: the tray's word of this pass goes first, since
-        // no logic-only pass may have told it since the window's demand
-        // ended. `after_facts` refreshes and tells again: the refresh is
-        // throttled and the keeper is told only of a change.
+        // loop its settings: the tray's word of this pass goes first,
+        // because it may be that no logic-only pass has told it since the
+        // window's demand ended. `after_facts` refreshes and tells again:
+        // the refresh is throttled and the keeper is told only of a change.
         if let Some(tray) = self.tray.as_mut() {
             tray.refresh(now.0);
         }
