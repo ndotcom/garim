@@ -1887,11 +1887,91 @@ void the_child_does_not_get_the_consumers_environment() {
   CHECK(r.has_test_variable == 0 && r.has_system_root == 1);
 }
 
+// The verdict is the inheritable event's state: a handle really inherited is
+// this very object in the child, and the child's SetEvent on its value sets
+// it. The child's field can read 1 falsely when the value names another
+// event of the child's own, so it is printed, not checked. One sentinel
+// handle stands for "none" while the product passes no handle list.
 void no_handle_is_inherited() {
   test::StartReport r{};
   CHECK(start_child(r));
-  CHECK(r.set_inherited == 0);
+  if (r.set_inherited != 0) {
+    std::printf("  the child's SetEvent on 0x%llx succeeded (set_inherited "
+                "1): another event of the child's, unless the event below is "
+                "set\n",
+                static_cast<unsigned long long>(r.inherited_handle));
+  }
   CHECK(WaitForSingleObject(g_children.inheritable, 0) == WAIT_TIMEOUT);
+}
+
+// The check above means something only if the child's probe can see an
+// inherited handle: here the test starts the child itself with
+// CreateProcessW, as start_through_helper starts its helper, but with handle
+// inheritance on. It runs after no_handle_is_inherited because it sets that
+// test's event; the reset puts it back (a child that reports only after the
+// wait has timed out could still set it after the reset).
+void a_child_that_inherits_signals_the_inheritable_event() {
+  if (g_children.view == nullptr || g_children.inheritable == nullptr) {
+    std::printf("  the children's objects could not be set up\n");
+    CHECK(false);
+    return;
+  }
+  const uint32_t number = next_start();
+  const std::wstring image = child_image();
+  std::wstring line = L"\"" + image + L"\" " GARIM_STARTED_BY_CAMERA_ARGUMENT;
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  PROCESS_INFORMATION info{};
+  if (!CreateProcessW(image.c_str(), line.data(), nullptr, nullptr, TRUE, 0,
+                      nullptr, nullptr, &startup, &info)) {
+    std::printf("  cannot start the child: error %lu\n", GetLastError());
+    CHECK(false);
+    return;
+  }
+  Owned process(info.hProcess);
+  Owned thread(info.hThread);
+  test::StartReport r{};
+  CHECK(await_report(number, r));
+  // Inherited, the value is the test's event in the child: SetEvent succeeds.
+  CHECK(r.set_inherited == 1);
+  CHECK(WaitForSingleObject(g_children.inheritable, 0) == WAIT_OBJECT_0);
+  ResetEvent(g_children.inheritable);
+}
+
+// Handle values are per process: a value the test writes can name the
+// child's own report event. A child that probed after opening that event
+// would set it, read set_inherited 1 and wake the test before its record
+// was written. This test gives the second child the first child's report
+// handle value. When it is the second child's own report handle too, the
+// child's probe must not have set that event (the field is 0) and the record
+// must have arrived whole. When the values do not meet, the run shows
+// nothing: the probe may have met another event of that process.
+void a_value_equal_to_the_childs_report_handle_does_not_wake_the_test() {
+  if (g_children.view == nullptr || g_children.inheritable == nullptr) {
+    std::printf("  the children's objects could not be set up\n");
+    CHECK(false);
+    return;
+  }
+  test::StartReport first{};
+  if (!start_child(first)) {
+    CHECK(false);
+    return;
+  }
+  const uint64_t saved = g_children.view->inherited_handle;
+  g_children.view->inherited_handle = first.report_handle;
+  test::StartReport r{};
+  const bool started = start_child(r);
+  g_children.view->inherited_handle = saved;
+  CHECK(started);
+  CHECK(r.report_handle != first.report_handle || r.set_inherited == 0);
+  if (r.report_handle == first.report_handle) {
+    std::printf("  report handles: first and second 0x%x, the values met\n",
+                r.report_handle);
+  } else {
+    std::printf("  NOT TESTED here: the second child's report handle 0x%x is "
+                "not the first's 0x%x\n",
+                r.report_handle, first.report_handle);
+  }
 }
 
 void the_child_has_the_default_error_mode_and_normal_priority() {
@@ -2260,6 +2340,8 @@ int main(int argc, char **argv) {
   RUN(the_child_does_not_get_the_consumers_environment);
   RUN(the_child_gets_no_standard_handle_of_the_consumer);
   RUN(no_handle_is_inherited);
+  RUN(a_child_that_inherits_signals_the_inheritable_event);
+  RUN(a_value_equal_to_the_childs_report_handle_does_not_wake_the_test);
   RUN(the_child_has_the_default_error_mode_and_normal_priority);
   RUN(the_child_runs_in_the_paths_directory);
   RUN(a_failed_start_clears_the_word);
