@@ -265,6 +265,34 @@ pub fn fake_plan_standing(
     plan
 }
 
+/// As [`fake_plan`], marked as made by the mask hold with the landmark
+/// model's answers ([`crate::CoverInput::masks_from_model`] for a frame of
+/// `stamp`), whatever its policy: a plan the policy never makes when the
+/// policy is not `Covered` or `Holding`. The unmarked [`fake_plan`] is the
+/// plan of the model-unavailable path. Allocates.
+pub fn fake_plan_from_model(
+    stamp: FrameStamp,
+    policy: PolicyOutput,
+    regions: &[CoverRegion],
+) -> CoverPlan {
+    let mut plan = fake_plan(stamp, policy, regions);
+    plan.set_masks_from_model();
+    plan
+}
+
+/// As [`fake_plan_standing`], marked as [`fake_plan_from_model`] marks.
+/// Allocates.
+pub fn fake_plan_from_model_standing(
+    stamp: FrameStamp,
+    policy: PolicyOutput,
+    regions: &[CoverRegion],
+    not_before: crate::frame::CaptureTime,
+) -> CoverPlan {
+    let mut plan = fake_plan_standing(stamp, policy, regions, not_before);
+    plan.set_masks_from_model();
+    plan
+}
+
 /// Stores `pose` as `slot`'s mask pose in `plan`, whatever its regions:
 /// a plan the policy never makes when `plan` has no `Mask` region of that
 /// slot. Outside `garim-core` only this function stores a pose.
@@ -279,9 +307,9 @@ pub fn set_mask_light(plan: &mut CoverPlan, x: f32) {
     plan.set_mask_light(x);
 }
 
-/// Marks `plan` as one the policy withheld a candidate's region from (or
-/// holds a released record in), so [`crate::CoverInput::may_freeze`] is
-/// `false` for it, whatever its regions.
+/// Marks `plan` as one made while the policy held a record that does not
+/// count, so [`crate::CoverInput::may_freeze`] is `false` for it, whatever
+/// its regions.
 pub fn set_not_for_freeze(plan: &mut CoverPlan) {
     plan.set_not_for_freeze();
 }

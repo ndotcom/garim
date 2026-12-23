@@ -1628,6 +1628,72 @@ fn save_guide_done_leaves_an_unparseable_file_byte_identical() {
     }
 }
 
+// The version a press of Install tried (key `update-tried`).
+
+fn tried_version() -> crate::updater::Version {
+    crate::updater::Version::parse("1.0.2").unwrap()
+}
+
+#[test]
+fn update_tried_round_trips() {
+    let scratch = Scratch::new("tried-round-trip");
+    assert_eq!(load_update_tried(&scratch.file()), Tried::No);
+    fs::write(scratch.file(), "style = \"mosaic\"\n").unwrap();
+    assert_eq!(load_update_tried(&scratch.file()), Tried::No);
+    save_update_tried(&scratch.file(), &tried_version()).unwrap();
+    assert_eq!(
+        load_update_tried(&scratch.file()),
+        Tried::Version(tried_version())
+    );
+    let table = table_of(&scratch.file());
+    assert_eq!(table["update-tried"].as_str(), Some("1.0.2"));
+    assert_eq!(table["style"].as_str(), Some("mosaic"));
+    assert_eq!(table.len(), 2, "{table:?}");
+}
+
+#[test]
+fn an_unparsable_file_is_left_alone_by_the_tried_store() {
+    let bytes = b"style = \"emoji\"\nthis is not toml [[".to_vec();
+    let scratch = Scratch::new("tried-unparsable");
+    fs::write(scratch.file(), &bytes).unwrap();
+    let result = save_update_tried(&scratch.file(), &tried_version());
+    let kind = result.as_ref().map_err(io::Error::kind).err();
+    assert_eq!(kind, Some(io::ErrorKind::InvalidData));
+    assert_eq!(fs::read(scratch.file()).unwrap(), bytes);
+    assert_eq!(scratch.names(), ["settings.toml"]);
+    assert_eq!(load_update_tried(&scratch.file()), Tried::Unreadable);
+}
+
+#[test]
+fn a_tried_value_that_is_not_a_version_reads_unreadable() {
+    for text in [
+        "update-tried = \"one\"\n",
+        "update-tried = 3\n",
+        "update-tried = \"1.0\"\n",
+    ] {
+        let scratch = Scratch::new("tried-not-a-version");
+        fs::write(scratch.file(), text).unwrap();
+        assert_eq!(
+            load_update_tried(&scratch.file()),
+            Tried::Unreadable,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_save_built_from_settings_loaded_before_the_store_keeps_the_newer_tried_version() {
+    let scratch = Scratch::new("tried-kept");
+    super::save(&scratch.file(), &all_changed(), &CameraChoice::Automatic).unwrap();
+    let loaded = load(&scratch.file());
+    save_update_tried(&scratch.file(), &tried_version()).unwrap();
+    super::save(&scratch.file(), &loaded, &CameraChoice::Automatic).unwrap();
+    assert_eq!(
+        load_update_tried(&scratch.file()),
+        Tried::Version(tried_version())
+    );
+}
+
 // The chosen camera (key `camera`).
 
 fn chosen(id: &str, name: &str) -> CameraChoice {

@@ -81,6 +81,9 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Securit
 # The system's open dialog for the user's own picture
 # (`platform::pick_picture`, ADR-0030).
 rfd.workspace = true
+# winit's Windows call that clears the undecorated window's shadow flag;
+# the crate eframe builds on, already in the lock.
+winit.workspace = true
 
 [dev-dependencies]
 # `fake_plan` and `run_cover`, with which `tests/cover_artwork.rs` draws one
@@ -100,6 +103,12 @@ criterion.workspace = true
 
 [[bench]]
 name = "preview"
+harness = false
+
+# The matte thread's per-plane steps (the closing and erosion, the blur,
+# the smoothstep) at both model kinds' sizes.
+[[bench]]
+name = "matte_plane"
 harness = false
 
 # Replays raw frames through the real pipeline (fake capture, real models

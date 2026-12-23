@@ -74,7 +74,10 @@ Places, resolved from `std::env::current_exe()` (canonicalised):
   and refuses a file whose hash differs from the one compiled in from
   `models/MANIFEST.toml` (`Fatal`, neutral output, reported). The
   library is covered by the platform's signature (the macOS bundle seal,
-  Authenticode with the installer) and is not hashed by the host.
+  Authenticode with the installer) and is not hashed by the host. [Not
+  for the first Windows release: unsigned, maintainer 2026-12-21;
+  ADR-0027. Entered by the coordinator on 2026-12-21; wording to be
+  reviewed by the maintainer.]
   Precedent is thin: obs-backgroundremoval and Cap check hashes at build
   or download time only and rely on the package at run time; Garim adds
   the model check because the file is small and the hash already exists.
@@ -239,12 +242,31 @@ key not to be virtualized (`REG_KEY_DONT_VIRTUALIZE`), and installs into a
 directory that carries no low integrity label (a program whose file is
 labelled low starts at low integrity whoever starts it). Garim Camera's
 filter starts the host from that value and from nowhere else (ADR-0021,
-amendment "the filter starts the host"). [Changed
+amendment "the filter starts the host").
+[Changed 2026-12-21: superseded by ADR-0021's change of that day: the
+installer writes no value and sets no key; the filter starts the host at
+`<Program Files>\Garim\garim-app.exe`, and only when its own module sits
+in `<Program Files>\Garim\filters`. The directory without a low
+integrity label stays as written. (Entered by the coordinator; wording
+to be reviewed by the maintainer.)] [Changed
 2026-12-09 (#619): the shipped filter does not call the start step: a
 reader's run only records that it wants the host. The call returns with
 the change that completes the conditions of this note; from then on both
 that call and the value are needed for a start. (Entered by the
-coordinator; wording to be reviewed by the maintainer.)] Order of work: the installer
+coordinator; wording to be reviewed by the maintainer.)]
+[2026-12-21: with no value, that call is the switch. (Entered by the
+coordinator; wording to be reviewed by the maintainer.)]
+[Changed 2026-12-21: read "the call of the start step is added to the
+filter only once ALL of these hold": with the host found beside the
+module every installation would start it from the moment the call
+exists, so the list that held back the value now holds back the call
+("an installer" in the reason given in 2026-12-02's parenthesis reads
+"the filter"). One more condition joins the list: a test starts the host
+through the filter's product step from the installed place (no test runs
+that since the value went). The test that keeps the call out of the
+filter and the check of the built filters' imports name this list.
+(Entered by the coordinator; wording to be reviewed by the maintainer.)]
+Order of work: the installer
 writes the value only once ALL of these hold (amended on 2026-12-02: the
 first alone would let an installer start a host that never quits and that
 nothing on screen accounts for): the app accepts the argument the filter
@@ -260,9 +282,14 @@ tray accounts for a running host"). The app accepts the argument since
 until a host without a window is built, ends at once with one log line
 and nothing shown.
 The value names a file on a fixed local disk by drive letter; the filter
-refuses anything else. The names are provisional until
+refuses anything else.
+[2026-12-21: read "the host's path" for "the value"; ADR-0021. (Entered
+by the coordinator; wording to be reviewed by the maintainer.)] The names are provisional until
 the installer's design, which may instead have the filter find the host
 beside its own module.
+[2026-12-21: decided so, in the form ADR-0021 gives: the host under
+Program Files, the filter's module in `Garim\filters` there. (Entered by
+the coordinator; wording to be reviewed by the maintainer.)]
 
 ## Amendment, 2026-12-16: the camera extension carries a version of its own
 
@@ -286,6 +313,10 @@ extension's version as its short string, so every development build is
 replaced by the next. The extension's version is raised when anything
 built into the extension changes and may be raised at any time; it is
 never lowered or reused.
+[On 2026-12-21 the version was raised once, 1.0.0 to 1.0.1, with
+nothing built into the extension changed, on the maintainer's word, so
+that the update rehearsal before 0.1.0 replaces an installed extension
+(#884).]
 
 **Why.** When the version strings of the bundle's extension differ from
 the installed copy's, the system asks Garim and Garim answers "replace"

@@ -2,7 +2,7 @@
 #
 # Builds Garim's installer and runs it on this machine: installs, refuses,
 # upgrades and uninstalls, checking the machine with scripts\check_install.ps1
-# after each step. Needs an elevated shell, Inno Setup 6.7.1 or later, and
+# after each step. Needs an elevated shell, Inno Setup 6.7.1 to 6.7.4, and
 # PowerShell 7 for package.ps1's runtime check. Windows PowerShell 5.1 and
 # PowerShell 7, from platform\windows or anywhere:
 #
@@ -26,7 +26,11 @@
 #   installs nothing and fetches nothing.
 # -Only Compile compiles installer\garim.iss against a stage of stand-in
 #   files, then requires the compile to fail for each missing or spoiled
-#   define.
+#   define. It also compiles the other architecture's Setup and runs it
+#   twice, silently, in English and in Korean: each run must be refused
+#   with Garim's sentence and install nothing. That needs an elevated shell
+#   and a machine with no Garim (it refuses otherwise and never removes one).
+#   On a machine of the other architecture this one check is skipped.
 # -Only RuntimeAddress prints one line, "garim-runtime-address: <address>":
 #   the address installer\garim.iss fetches Microsoft's C++ runtime package
 #   from on -Arch. It changes nothing on the machine but its work directory
@@ -45,19 +49,24 @@
 # Without -Only it builds every variant with package.ps1, each into its own
 # directory under -OutDir, and runs the tests. Before each test the machine
 # is forced to the state where no Garim is installed; this removes C:\Program
-# Files\Garim, Garim Camera's registration in both registry views,
+# Files\Garim, Garim Camera's registration in both registry views (and the
+# keys the tests plant for the stand-in class id {1234}),
 # HKLM\SOFTWARE\Garim, Garim's uninstall entry, its Start-menu entry and the
 # tests' HKLM\SOFTWARE\GarimTest, so run it only on a test machine. The
 # in-use tests start the test holders the filter build makes
 # (garim-test-holder*.exe, tests/holder.cpp) and release them, and only
-# them, before the next test. The runtime tests apply Setup's rule for
+# them, before the next test. The update tests start the update stand-in
+# (garim-update-stand-in.exe, tests/update_stand_in.cpp) installed as
+# garim-app.exe, end those they started, and only them, before the next
+# test, and remove the folders under %PUBLIC% they made for its records. The runtime tests apply Setup's rule for
 # Microsoft's package to files already on the machine and download
 # nothing; on a runner GitHub hosts only ($env:GITHUB_ACTIONS is true and
 # $env:RUNNER_ENVIRONMENT is github-hosted) one of them adds a test root to
 # the machine's trusted roots and removes it again.
 #
 # Every Setup and uninstaller is started with one command line,
-# /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="<file>", and waited for
+# /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="<file>" (and /LANG= where
+# a test reads the sentence of a refused Setup), and waited for
 # with a limit; after an uninstaller the script also waits for the copy of
 # it that does the work (_unins.tmp) to end. Each test prints ::group::
 # lines for CI, ok or FAIL; a summary follows, and the exit code is 1 if any
@@ -89,6 +98,9 @@ $Iss = Join-Path $WindowsDir 'installer\garim.iss'
 # package.ps1's functions, in a module of their own so that its parameters
 # do not replace this script's.
 Import-Module (New-Module -Name GarimPackage -ScriptBlock { param($Path) . $Path; Export-ModuleMember -Function * } -ArgumentList $Package) -Force
+# installer_messages.ps1's reader of the fluent files, the same way.
+Import-Module (New-Module -Name GarimInstallerMessages -ScriptBlock { param($Path) . $Path; Export-ModuleMember -Function * } `
+        -ArgumentList (Join-Path $Scripts 'installer_messages.ps1')) -Force
 if (-not $Arch) {
     throw ('usage: installer.tests.ps1 -Arch x64|arm64 (-Only RuntimeOnRunner|Compile|RuntimeAddress | ' +
         '-Only RuntimeRule -RuntimePackage <file> | -SourceUrl <https://...>)')
@@ -117,9 +129,59 @@ function Open-View([string]$View) {
     return [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $registryView)
 }
 
+# Whether $Path may be deleted with its subkeys: not empty, no trailing
+# backslash, no empty segment, and its last segment is neither CLSID
+# nor Instance (compared ignoring case, as the registry does): the two
+# keys whose subkeys are every class and every video input device.
+function Test-DeletableKeyPath([string]$Path) {
+    # An empty path and a trailing backslash are empty segments too.
+    $segments = $Path.Split('\')
+    if ($segments -contains '') { return $false }
+    return $segments[-1] -notin 'CLSID', 'Instance'
+}
+
 function Remove-Key([string]$View, [string]$Path) {
+    if (-not (Test-DeletableKeyPath $Path)) { throw "Remove-Key refuses $Path" }
     $base = Open-View $View
     try { $base.DeleteSubKeyTree($Path, $false) } finally { $base.Dispose() }
+}
+
+# Throws unless Test-DeletableKeyPath answers each case as expected and
+# Remove-Key refuses a path the rule refuses. It calls the predicate, and
+# Remove-Key once with such a path, chosen so that even a Remove-Key
+# without the rule would delete nothing: the key does not exist and its
+# parent is the tests' own.
+function Assert-DeletableKeyPathRule {
+    $category = 'SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}'
+    $refused = @('', 'SOFTWARE\Classes\CLSID', 'SOFTWARE\Classes\CLSID\', 'software\classes\clsid', "$category\Instance",
+        "$category\INSTANCE", "$category\Instance\", 'SOFTWARE\\Garim')
+    $allowed = @('SOFTWARE\Garim', 'SOFTWARE\GarimTest', 'SOFTWARE\GarimTest\Runtimes', 'SOFTWARE\Classes\CLSID\{1234}',
+        "$category\Instance\{1234}")
+    foreach ($path in $refused) {
+        if (Test-DeletableKeyPath $path) { throw "Test-DeletableKeyPath allows '$path'" }
+    }
+    foreach ($path in $allowed) {
+        if (-not (Test-DeletableKeyPath $path)) { throw "Test-DeletableKeyPath refuses '$path'" }
+    }
+    $message = $null
+    try { Remove-Key '64' 'SOFTWARE\GarimTest\Instance' } catch { $message = $_.Exception.Message }
+    if (-not $message -or -not $message.StartsWith('Remove-Key refuses')) {
+        throw "Remove-Key did not refuse a path the rule refuses (got: '$message')"
+    }
+}
+
+function Add-Key([string]$View, [string]$Path) {
+    $base = Open-View $View
+    try { $base.CreateSubKey($Path).Dispose() } finally { $base.Dispose() }
+}
+
+function Test-Key([string]$View, [string]$Path) {
+    $base = Open-View $View
+    try {
+        $key = $base.OpenSubKey($Path)
+        if ($key) { $key.Dispose(); return $true }
+        return $false
+    } finally { $base.Dispose() }
 }
 
 # Sets one value; $Kind is DWord or String.
@@ -201,8 +263,11 @@ function Wait-Process2([string]$File, [string[]]$Arguments, [int]$Limit, [string
     return $process.ExitCode
 }
 
-function Get-SilentArguments([string]$Log) {
+# The quiet switches, $Quiet in place of the usual three when given, then
+# /LOG when $Log is given.
+function Get-SilentArguments([string]$Log, [string[]]$Quiet = @()) {
     $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+    if ($Quiet.Count -gt 0) { $arguments = @($Quiet) }
     if ($Log) { $arguments += "/LOG=`"$Log`"" }
     return , $arguments
 }
@@ -215,10 +280,11 @@ function New-LogPath([string]$What) {
     return Join-Path $logs ('{0:D3}-{1}.log' -f $script:LogNumber, $What)
 }
 
-# Runs a setup program silently; returns (ExitCode, Log).
-function Invoke-Setup([string]$Setup, [string[]]$Extra = @(), [switch]$NoLog) {
+# Runs a setup program silently; returns (ExitCode, Log). -Quiet replaces
+# the quiet switches (Get-SilentArguments).
+function Invoke-Setup([string]$Setup, [string[]]$Extra = @(), [switch]$NoLog, [string[]]$Quiet = @()) {
     $log = if ($NoLog) { '' } else { New-LogPath 'setup' }
-    $arguments = @(Get-SilentArguments $log) + $Extra
+    $arguments = @(Get-SilentArguments $log $Quiet) + $Extra
     $exit = Wait-Process2 $Setup $arguments $SetupLimit "Setup $(Split-Path -Leaf $Setup)"
     Say "Setup $(Split-Path -Leaf $Setup) $($Extra -join ' '): exit $exit$(if ($log) { ", log $log" })"
     return [pscustomobject]@{ ExitCode = $exit; Log = $log }
@@ -374,6 +440,115 @@ function Stop-Holders {
     $script:Holders.Clear()
 }
 
+# --- The update stand-in (platform/windows/tests/update_stand_in.cpp) ---
+
+# The stand-ins this script started: only these are ever ended.
+$script:StandIns = New-Object Collections.Generic.List[object]
+# The folders the update records are written to, each made by this script.
+$script:RecordDirs = New-Object Collections.Generic.List[string]
+
+# A new name of the form Setup's update mode takes: the prefix, then 32
+# lowercase hexadecimal digits.
+function New-UpdateEventName { return 'Local\me.netwalk.garim.update-' + [guid]::NewGuid().ToString('N') }
+
+# Starts the stand-in $Exe waiting for a new event; returns (Process, Event)
+# once it has printed "ready", that is once the event exists.
+function Start-StandIn([string]$Exe, [switch]$Stay) {
+    $eventName = New-UpdateEventName
+    $arguments = "--event $eventName"
+    if ($Stay) { $arguments += ' --stay' }
+    $info = New-Object Diagnostics.ProcessStartInfo($Exe, $arguments)
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardInput = $true
+    $process = [Diagnostics.Process]::Start($info)
+    $null = $process.Handle # keeps the exit code readable after the exit
+    $script:StandIns.Add($process)
+    $line = $process.StandardOutput.ReadLineAsync()
+    if (-not $line.Wait($HolderLimit)) { throw "stand-in ${Exe}: not ready within $($HolderLimit / 1000) s" }
+    if ($line.Result -ne 'ready') { throw "stand-in ${Exe}: '$($line.Result)' instead of ready" }
+    Say "  stand-in $(Split-Path -Leaf $Exe): process $($process.Id), session $($process.SessionId)"
+    return [pscustomobject]@{ Process = $process; Event = $eventName }
+}
+
+# Throws unless the stand-in printed "signalled" (Setup set its event).
+function Assert-Signalled($StandIn) {
+    $line = $StandIn.Process.StandardOutput.ReadLineAsync()
+    if (-not $line.Wait($HolderLimit)) { throw 'the stand-in printed nothing after ready: not signalled' }
+    if ($line.Result -ne 'signalled') { throw "the stand-in printed '$($line.Result)' instead of signalled" }
+}
+
+# Throws unless the stand-in's event exists and is not set, and the
+# stand-in still runs: Setup asked nothing of it.
+function Assert-NotSignalled($StandIn) {
+    $event = [Threading.EventWaitHandle]::OpenExisting($StandIn.Event)
+    try { if ($event.WaitOne(0)) { throw 'the stand-in''s event is set' } } finally { $event.Dispose() }
+    if ($StandIn.Process.HasExited) { throw "the stand-in ended (exit $($StandIn.Process.ExitCode))" }
+}
+
+# Throws unless the stand-in has ended (within the limit) with exit 0.
+function Assert-Ended($StandIn) {
+    if (-not $StandIn.Process.WaitForExit($HolderLimit)) { throw 'the stand-in still runs' }
+    if ($StandIn.Process.ExitCode -ne 0) { throw "the stand-in ended with exit $($StandIn.Process.ExitCode)" }
+}
+
+# Closes every stand-in's input (a --stay stand-in then ends) and ends one
+# still running (by its own process object, never by a looked-up id).
+function Stop-StandIns {
+    foreach ($process in $script:StandIns) {
+        if (-not $process.HasExited) {
+            try { $process.StandardInput.Close() } catch { Say "  (closing a stand-in's input: $($_.Exception.Message))" }
+            if (-not $process.WaitForExit(2000)) {
+                $process.Kill()
+                $process.WaitForExit($HolderLimit) | Out-Null
+            }
+        }
+        $process.Dispose()
+    }
+    $script:StandIns.Clear()
+}
+
+# A folder of this script's own under %PUBLIC%, in which Users may write (a
+# stand-in started at the level of a non-elevated caller writes there), and
+# the test value UpdateRecord naming a file in it, which the stand-in
+# started with --update-outcome writes. Returns the file's path.
+function New-UpdateRecord {
+    $dir = Join-Path $env:PUBLIC ('garim-update-record-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    $script:RecordDirs.Add($dir)
+    & icacls.exe $dir /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls /grant on $dir failed ($LASTEXITCODE)" }
+    $file = Join-Path $dir 'record.txt'
+    Set-Value '64' 'SOFTWARE\GarimTest' 'UpdateRecord' $file 'String'
+    return $file
+}
+
+# The record the stand-in wrote, waited for at most 10 s, then the end of
+# the process that wrote it; returns (Argument, User, Integrity).
+function Wait-UpdateRecord([string]$File) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    $text = ''
+    while (-not $text.EndsWith("`r`n")) {
+        if ([DateTime]::UtcNow -gt $deadline) { throw "no record in $File within 10 s" }
+        Start-Sleep -Milliseconds 100
+        if (Test-Path -LiteralPath $File) { $text = Read-SharedText $File }
+    }
+    Say "  record: $($text.Trim())"
+    if ($text.Trim() -notmatch '^argument=(\S+) user=(.+) integrity=(\S+) pid=(\d+)$') { throw "the record cannot be read: $text" }
+    $record = [pscustomobject]@{ Argument = $Matches[1]; User = $Matches[2]; Integrity = $Matches[3] }
+    $writer = Get-Process -Id ([int]$Matches[4]) -ErrorAction SilentlyContinue
+    if ($writer) {
+        try { if (-not $writer.WaitForExit(10000)) { throw 'the recorded process still runs after 10 s' } } finally { $writer.Dispose() }
+    }
+    return $record
+}
+
+# Removes the record folders this script made, each by its own path.
+function Remove-UpdateRecords {
+    foreach ($dir in $script:RecordDirs) { if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force } }
+    $script:RecordDirs.Clear()
+}
+
 # One RM_PROCESS_INFO record's values for Set-HolderRecords. Process id 0
 # by default: Setup then never opens a process to read its path, so a
 # record stands for another program whatever runs on the machine.
@@ -435,6 +610,10 @@ function Get-HolderRecords($Run) {
 
 $Clsid = Get-TransportClsid (Read-TextLines (Join-Path $WindowsDir 'src\garim_transport.h'))
 $CategoryEntry = "SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\$Clsid"
+# The keys of the stand-in class id {1234} (Set-StandInClassId), which the
+# tests plant and a test build must leave: {1234} is no class id.
+$StandInClassKey = 'SOFTWARE\Classes\CLSID\{1234}'
+$StandInCategoryEntry = 'SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\{1234}'
 $AppGuid = & { . $CheckInstall; $AppGuid }
 $UninstallKey = "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{$AppGuid}_is1"
 $StartMenuEntry = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Garim.lnk'
@@ -476,12 +655,15 @@ function Clear-TreeForRemoval([string]$Path) {
 }
 
 # Forces the machine to the state with no Garim, whatever an earlier test
-# left: releases the holders this script started (first, so nothing it
-# removes is held), ends leftover copies of the uninstallers this script
-# started, makes the directory's tree safe to remove, runs an installed
-# uninstaller, then removes what remains directly.
+# left: releases the holders and ends the stand-ins this script started
+# (first, so nothing it removes is held), removes its record folders, ends
+# leftover copies of the uninstallers this script started, makes the
+# directory's tree safe to remove, runs an installed uninstaller, then
+# removes what remains directly.
 function Reset-Machine {
     Stop-Holders
+    Stop-StandIns
+    Remove-UpdateRecords
     foreach ($parent in $script:UninstallerIds) {
         Get-CimInstance Win32_Process -Filter "Name = '_unins.tmp' AND ParentProcessId = $parent" | ForEach-Object {
             Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
@@ -495,6 +677,8 @@ function Reset-Machine {
     foreach ($view in '32', '64') {
         Remove-Key $view "SOFTWARE\Classes\CLSID\$Clsid"
         Remove-Key $view $CategoryEntry
+        Remove-Key $view $StandInClassKey
+        Remove-Key $view $StandInCategoryEntry
         Remove-Key $view 'SOFTWARE\Garim'
         Remove-Key $view $UninstallKey
         Remove-Key $view 'SOFTWARE\GarimTest'
@@ -560,6 +744,19 @@ function Test-CategoryEntry([string]$View) {
         if ($key) { $key.Dispose(); return $true }
         return $false
     } finally { $base.Dispose() }
+}
+
+# Every path of $Planted is still there in both views, and Garim Camera's own
+# keys are in neither.
+function Assert-StandInKeysKept([string[]]$Planted) {
+    foreach ($view in '32', '64') {
+        foreach ($path in $Planted) {
+            if (-not (Test-Key $view $path)) { throw "the $view-bit view lost $path" }
+        }
+        if ((Test-Key $view "SOFTWARE\Classes\CLSID\$Clsid") -or (Test-CategoryEntry $view)) {
+            throw "the $view-bit view still has Garim Camera's keys"
+        }
+    }
 }
 
 # The entries of an SDDL text's DACL part, each with its parentheses, found
@@ -788,7 +985,8 @@ function Get-IconProblem([string]$File, [string]$Ico, [switch]$MainIconSizesOnly
 
 $script:Results = New-Object Collections.Generic.List[object]
 # Runs one test; the machine is reset first unless -NoReset (the compile
-# tests touch nothing on the machine).
+# tests change nothing on the machine; the one that runs refused Setups
+# checks that it holds no Garim before and after, and never resets it).
 function Invoke-Test([string]$Name, [scriptblock]$Body, [switch]$NoReset) {
     Say "::group::$Name"
     $outcome = 'ok'
@@ -822,8 +1020,8 @@ function Write-Summary {
 
 # --- Compile ---
 
-# Compiles garim.iss with $Defines into $Out; returns ISCC's exit code and
-# prints its last lines.
+# Compiles garim.iss with $Defines into $Out; returns (ExitCode, Output):
+# ISCC's exit code and every line it wrote. Prints the last lines.
 function Invoke-Compile([string[]]$Defines, [string]$Out, [string]$Name) {
     $iscc = Find-Iscc
     # ISCC writes its errors to standard error, which must not stop the script.
@@ -832,17 +1030,18 @@ function Invoke-Compile([string[]]$Defines, [string]$Out, [string]$Name) {
     $exit = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     $output | Select-Object -Last 4 | ForEach-Object { Say "  iscc: $_" }
-    return $exit
+    return [pscustomobject]@{ ExitCode = $exit; Output = $output }
 }
 
 # A stage ISCC can compile garim.iss against without a build: under $Root
 # (removed first), stage\Garim with an empty file wherever package.ps1 would
-# copy a real one, and messages.iss.inc generated from the fluent files.
+# copy a real one for $ForArch (by default -Arch), and messages.iss.inc
+# generated from the fluent files.
 # Returns one object, (Stage, Messages); nothing else reaches the pipeline.
-function New-StandInStage([string]$Root) {
+function New-StandInStage([string]$Root, [string]$ForArch = $Arch) {
     if (Test-Path -LiteralPath $Root) { Remove-Item -LiteralPath $Root -Recurse -Force }
     $stage = Join-Path $Root 'stage\Garim'
-    $native = Get-NativeFilterName $Arch
+    $native = Get-NativeFilterName $ForArch
     foreach ($name in 'garim-app.exe', 'onnxruntime.dll', 'filters\garim-camera-x86.dll', "filters\$native",
         'licenses\LICENSE', 'licenses\SOURCE.txt') {
         $path = Join-Path $stage $name
@@ -854,14 +1053,115 @@ function New-StandInStage([string]$Root) {
     return [pscustomobject]@{ Stage = $stage; Messages = $messages }
 }
 
+# The text of the one message box a silent run with /SUPPRESSMSGBOXES
+# answered, read from its log: Inno Setup logs a line ending "Defaulting to
+# OK for suppressed message box (OK):" and the box's text on the next line,
+# indented (Setup.MainFunc.pas L2653-2654, Setup.LoggingFunc.pas L146-162
+# at tag is-6_7_1). The log is UTF-8 with a byte order mark
+# (Setup.LoggingFunc.pas L136), read here with that encoding named rather
+# than left to Get-Content's guess; ReadAllLines drops the mark.
+function Get-SuppressedBoxText([string]$Log) {
+    if (-not (Test-Path -LiteralPath $Log)) { throw "Setup wrote no log at $Log" }
+    $lines = [IO.File]::ReadAllLines($Log, [Text.UTF8Encoding]::new($false))
+    $at = @(for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match 'Defaulting to OK for suppressed message box') { $i } })
+    if ($at.Count -ne 1) { throw "$($at.Count) suppressed message boxes in $Log, not one" }
+    if ($at[0] + 1 -ge $lines.Count) { throw "no line after the suppressed message box in $Log" }
+    return $lines[$at[0] + 1].Trim()
+}
+
+# Throws unless the box that $Run, which wrote $Log, answered is the
+# sentence of $Language's fluent file for a Setup of $ForArch, as the
+# generator reads it. Every message starts with the run's exit code, so a
+# run that was not refused says how it ended.
+function Assert-RefusalSentence($Run, [string]$Log, [string]$ForArch, [string]$Language) {
+    $fluent = Join-Path $Repository "i18n\$Language\installer.ftl"
+    $expected = (Read-InstallerMessages (Read-SourceLines $fluent) $fluent)["installer-needs-$ForArch"]
+    try { $shown = Get-SuppressedBoxText $Log } catch { throw "exit $($Run.ExitCode): $($_.Exception.Message)" }
+    if ($shown -cne $expected) {
+        throw "exit $($Run.ExitCode): the $Language box of the $ForArch Setup: expected '$expected', got '$shown'"
+    }
+}
+
+# This machine's architecture, x64 or arm64. No script here has a helper
+# for it. PROCESSOR_ARCHITECTURE names the shell's own process instead.
+# Windows PowerShell 5.1 has OSArchitecture from .NET Framework 4.7.1. The
+# CI legs run a shell of the machine's own architecture; what it reports
+# under an emulated shell has not been checked.
+function Get-MachineArch {
+    $os = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+    if ($os -eq [Runtime.InteropServices.Architecture]::Arm64) { return 'arm64' }
+    if ($os -eq [Runtime.InteropServices.Architecture]::X64) { return 'x64' }
+    throw "this machine's architecture is $os, neither x64 nor arm64"
+}
+
+# Compiles the release Setup of $ForArch, the architecture this machine is
+# not, from stand-in files (a refused Setup unpacks nothing), and runs it
+# silently in English and in Korean. Inno Setup refuses it before any
+# [Code] runs, with exit code 1 and the message garim.iss puts in place of
+# WindowsVersionNotSupported (Setup.MainFunc.pas L3662-3673 at tag
+# is-6_7_1); that text must be the fluent file's sentence, as the generator
+# reads it. Setup asks for administrator rights before it checks the
+# machine (L3486-3498), so a shell without them is refused here rather than
+# left at a prompt. -Arch names the build, not the machine, so a machine
+# of $ForArch is refused here as well as by the caller, which skips the
+# test there: that Setup would install, not refuse. It
+# never resets the machine: one with Garim installed is refused before
+# anything runs, and the machine is checked again after the runs, whatever
+# they did.
+function Test-OtherArchitectureRefused([string]$ForArch) {
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'this needs an elevated shell: Setup asks for administrator rights before it refuses the machine'
+    }
+    $machine = Get-MachineArch
+    if ($machine -eq $ForArch) { throw "this machine is ${machine}: its Setup would install, not refuse" }
+    try { Assert-State Absent } catch {
+        throw "the machine is not in the state this check needs (no Garim installed; it never resets a machine): $($_.Exception.Message)"
+    }
+    $root = Join-Path $OutDir "refused-$ForArch"
+    $standIn = New-StandInStage $root -ForArch $ForArch
+    $defines = Get-IsccDefines '0.0.0' $ForArch $standIn.Stage 14 44 $standIn.Messages $false
+    $out = Join-Path $root 'out'
+    $exit = (Invoke-Compile $defines $out 'refused').ExitCode
+    if ($exit -ne 0) { throw "ISCC exit $exit compiling the $ForArch Setup" }
+    $setup = Join-Path $out 'refused.exe'
+    # A throw inside finally would replace the runs' own error, so it is
+    # kept and joined to a failed check of the machine.
+    $failure = $null
+    try {
+        foreach ($language in 'en', 'ko') {
+            $log = New-LogPath "refused-$ForArch-$language"
+            # This script's own log path, left by an earlier run into the same
+            # -OutDir: the sentence must come from this run.
+            if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log }
+            $run = Invoke-Setup $setup -NoLog -Extra @("/LOG=`"$log`"", "/LANG=$language")
+            # The box first: its failure carries the exit code and what the
+            # log holds in the box's place.
+            Assert-RefusalSentence $run $log $ForArch $language
+            Assert-ExitCode 1 $run
+        }
+    } catch { $failure = $_.Exception.Message }
+    try { Assert-State Absent } catch {
+        if ($null -ne $failure) { throw "$failure; and after the runs: $($_.Exception.Message)" }
+        throw
+    }
+    if ($null -ne $failure) { throw $failure }
+}
+
 function Invoke-CompileTests {
     $root = Join-Path $OutDir 'compile'
     $standIn = New-StandInStage $root
-    $release = Get-IsccDefines '0.0.0' $Arch $standIn.Stage $Clsid 14 44 $standIn.Messages $false
+    $release = Get-IsccDefines '0.0.0' $Arch $standIn.Stage 14 44 $standIn.Messages $false
     $out = Join-Path $root 'out'
 
     Invoke-Test 'the_installer_script_compiles' -NoReset {
-        $exit = Invoke-Compile $release $out 'compiled'
+        $exit = (Invoke-Compile $release $out 'compiled').ExitCode
+        if ($exit -ne 0) { throw "ISCC exit $exit" }
+    }
+    # The code inside #ifdef TestHooks, which a release build leaves out.
+    Invoke-Test 'the_test_build_compiles' -NoReset {
+        $test = Get-IsccDefines '0.0.0-test' $Arch $standIn.Stage 14 44 $standIn.Messages $true
+        $exit = (Invoke-Compile $test $out 'compiled-test').ExitCode
         if ($exit -ne 0) { throw "ISCC exit $exit" }
     }
     $spoiled = [ordered]@{
@@ -876,8 +1176,37 @@ function Invoke-CompileTests {
     foreach ($name in $spoiled.Keys) {
         $defines = $spoiled[$name]
         Invoke-Test $name -NoReset {
-            $exit = Invoke-Compile $defines $out 'spoiled'
+            $exit = (Invoke-Compile $defines $out 'spoiled').ExitCode
             if ($exit -ne 2) { throw "expected ISCC exit 2 (a compile error), got $exit" }
+        }
+    }
+    # garim.iss holds Garim Camera's class id and deletes registry keys named
+    # by it: a build given one, in any form, is refused by the script's own
+    # #error.
+    $given = [ordered]@{
+        'a_build_given_an_empty_class_id_is_refused'    = '/DClsid='
+        'a_build_given_a_valueless_class_id_is_refused' = '/DClsid'
+        'a_build_given_a_short_class_id_is_refused'     = '/DClsid={1234}'
+        'a_build_given_the_real_class_id_is_refused'    = "/DClsid=$Clsid"
+    }
+    foreach ($name in $given.Keys) {
+        $defines = @($release + $given[$name])
+        Invoke-Test $name -NoReset {
+            $compile = Invoke-Compile $defines $out 'given-class-id'
+            if ($compile.ExitCode -ne 2) { throw "expected ISCC exit 2 (a compile error), got $($compile.ExitCode)" }
+            if (@($compile.Output | Where-Object { $_.Contains('Clsid is not a parameter') }).Count -eq 0) {
+                throw "ISCC's output has no line with 'Clsid is not a parameter'"
+            }
+        }
+    }
+    $other = if ($Arch -eq 'x64') { 'arm64' } else { 'x64' }
+    $machine = Get-MachineArch
+    if ($machine -eq $other) {
+        Skip-Test 'the_other_architectures_setup_is_refused_with_garims_sentence' `
+            "this machine is ${machine}: the $other Setup would install here, not refuse"
+    } else {
+        Invoke-Test 'the_other_architectures_setup_is_refused_with_garims_sentence' -NoReset {
+            Test-OtherArchitectureRefused $other
         }
     }
 }
@@ -919,9 +1248,10 @@ function Invoke-VerifyOnly([string]$File, [hashtable]$Values = @{},
     }
     $before = Get-RunDirNames
     $run = Invoke-Setup $Setup
-    if (-not (Test-Path -LiteralPath $run.Log)) {
-        throw "Setup wrote no log, exit $($run.ExitCode): did it refuse this machine's architecture (ArchitecturesAllowed)?"
-    }
+    # A Setup that refuses this machine (its architecture or its Windows)
+    # still writes its log: exit 1 and the refusal's sentence after
+    # "Defaulting to OK for suppressed message box".
+    if (-not (Test-Path -LiteralPath $run.Log)) { throw "Setup wrote no log, exit $($run.ExitCode)" }
     $after = Get-RunDirNames
     $left = @($after | Where-Object { $before -notcontains $_ })
     if ($left.Count -gt 0) { throw "a run directory was left: $($left -join ', ')" }
@@ -974,9 +1304,9 @@ function Test-RuntimePackage([string]$Package, [string]$WorkDir, $RuntimeMin) {
         # A value left by an interrupted run would be read as a hook.
         Remove-Key '64' 'SOFTWARE\GarimTest'
         $standIn = New-StandInStage $WorkDir
-        $defines = Get-IsccDefines '0.0.0-test' $Arch $standIn.Stage $Clsid $RuntimeMin.Major $RuntimeMin.Minor $standIn.Messages $true
+        $defines = Get-IsccDefines '0.0.0-test' $Arch $standIn.Stage $RuntimeMin.Major $RuntimeMin.Minor $standIn.Messages $true
         $out = Join-Path $WorkDir 'out'
-        $exit = Invoke-Compile $defines $out 'runtime-rule-setup'
+        $exit = (Invoke-Compile $defines $out 'runtime-rule-setup').ExitCode
         if ($exit -ne 0) { throw "ISCC exit $exit compiling the test Setup" }
         $setup = Join-Path $out 'runtime-rule-setup.exe'
         Say "test Setup $setup, runtime minimum $($RuntimeMin.Major).$($RuntimeMin.Minor)"
@@ -1069,6 +1399,12 @@ function New-Variant([string]$Name, [string]$ForArch, [string]$Version, [switch]
 
 function Set-RuntimePrefix([string]$Prefix) { Set-Value '64' 'SOFTWARE\GarimTest' 'RuntimeKeyPrefix' $Prefix 'String' }
 
+# Makes a test build name Garim Camera's keys by the text {1234} instead of
+# the class id (installer\garim.iss, CameraClassId). The build takes only a
+# text that is no class id and removes nothing by it; the tests set no
+# other.
+function Set-StandInClassId { Set-Value '64' 'SOFTWARE\GarimTest' 'ClassIdIs' '{1234}' 'String' }
+
 $TestRuntimePrefix = 'SOFTWARE\GarimTest\Runtimes'
 function Set-TestRuntime([string]$View, [string]$Name, $Major, $Minor, [string]$Kind = 'DWord') {
     if ($null -ne $Major) { Set-Value $View "$TestRuntimePrefix\$Name" 'Major' $Major $Kind }
@@ -1113,6 +1449,8 @@ function Invoke-FullRun {
     $nativeHolder = Join-Path $FiltersBuild "$nativeTree\Release\garim-test-holder.exe"
     $blankHolder = Join-Path $FiltersBuild "$nativeTree\Release\garim-test-holder-blank.exe"
     $bareHolder = Join-Path $FiltersBuild "$nativeTree\Release\garim-test-holder-bare.exe"
+    # The update stand-in (CMakeLists.txt), staged as the host.
+    $updateStandIn = Join-Path $FiltersBuild "$nativeTree\Release\garim-update-stand-in.exe"
     $x86Holder = Join-Path $FiltersBuild 'x86\Release\garim-test-holder.exe'
     $nativeFilter = Join-Path $InstallDir "filters\$(Get-NativeFilterName $Arch)"
     $x86Filter = Join-Path $InstallDir 'filters\garim-camera-x86.dll'
@@ -1121,6 +1459,12 @@ function Invoke-FullRun {
 
     Say '::group::build the variants'
     $release = New-Variant 'release' $Arch $version
+    # The release Setup's SHA-256 as built, before any test runs or touches
+    # it: the release workflow's hash step (release.yml, setup_hash) compares
+    # the Setup it uploads with this, so its bytes cannot change between the
+    # build and the upload unseen. 64 lower-case hex bytes, no line end, no
+    # BOM, beside release\ and not in it (that directory is uploaded).
+    [IO.File]::WriteAllText((Join-Path $OutDir 'release-built.sha256'), (Get-FileHash -LiteralPath $release.Setup -Algorithm SHA256).Hash.ToLowerInvariant(), (New-Object Text.UTF8Encoding $false))
     $test = New-Variant 'test' $Arch $version -TestHooks
     $holderHost = New-Variant 'test-holder-host' $Arch $version -TestHooks -WithHost $bareHolder
     $lower = New-Variant 'test-lower' $Arch '0.9.0' -TestHooks
@@ -1129,6 +1473,10 @@ function Invoke-FullRun {
     $silent = New-Variant 'test-registers-nothing' $Arch $version -TestHooks -ReplaceNative $stub
     $otherNative = Join-Path $FiltersBuild "$(Get-NativeTree $other)\Release\$(Get-NativeFilterName $other)"
     $cross = if (Test-Path -LiteralPath $otherNative) { New-Variant 'cross' $other $version } else { $null }
+    $standInLow = New-Variant 'test-stand-in-low' $Arch '0.9.0' -TestHooks -WithHost $updateStandIn
+    $standInHigh = New-Variant 'test-stand-in-high' $Arch '0.10.0' -TestHooks -WithHost $updateStandIn
+    $standInUnregistrable = New-Variant 'test-stand-in-high-unregistrable' $Arch '0.10.0' -TestHooks -WithHost $updateStandIn `
+        -ReplaceNative $textFile
     Say '::endgroup::'
 
     Invoke-Test 'a_silent_install_is_installed' {
@@ -1654,6 +2002,83 @@ function Invoke-FullRun {
         Assert-State Absent
     }
 
+    # Before a Setup whose native registration writes nothing: that
+    # variant's native DLL unregisters nothing, so in the 64-bit view only
+    # the script's removal can take the planted keys away. In the 32-bit
+    # view the x86 filter's own rollback would, and would hide a script
+    # that removes nothing.
+    Invoke-Test 'a_failed_first_install_removes_keys_it_left' {
+        $planted = @("SOFTWARE\Classes\CLSID\$Clsid\Garbage", $CategoryEntry)
+        foreach ($path in $planted) { Add-Key '64' $path }
+        Assert-FailedDuringInstall (Invoke-Setup $silent.Setup)
+        Assert-State Absent
+        foreach ($path in $planted) {
+            if (Test-Key '64' $path) { throw "the 64-bit view still has $path" }
+        }
+    }
+
+    Invoke-Test 'the_class_id_rule_refuses_everything_but_a_class_id' {
+        # Each case's text and what IsClassId must answer.
+        $cases = @(
+            @('', 'no'),
+            @($Clsid.Substring(1, 36), 'no'),
+            @('{1234}', 'no'),
+            @(('{G' + $Clsid.Substring(2)), 'no'),
+            @("$Clsid\", 'no'),
+            @("$Clsid$Clsid", 'no'),
+            @(('{' + $Clsid.Substring(1, 36) + '0}'), 'no'),
+            # A hyphen moved one place, and the last digit a backslash: both
+            # 38 characters.
+            @(($Clsid.Substring(0, 9) + $Clsid[10] + '-' + $Clsid.Substring(11)), 'no'),
+            @(($Clsid.Substring(0, 36) + '\}'), 'no'),
+            # 38 characters with a wrong first or last character, and a
+            # lower-case letter that is no hexadecimal digit.
+            @(('0' + $Clsid.Substring(1)), 'no'),
+            @(($Clsid.Substring(0, 37) + '0'), 'no'),
+            @(('{g' + $Clsid.Substring(2)), 'no'),
+            @($Clsid, 'yes'),
+            @($Clsid.ToLowerInvariant(), 'yes'))
+        for ($i = 0; $i -lt $cases.Count; $i++) {
+            Set-Value '64' 'SOFTWARE\GarimTest' "ClassIdCase$i" $cases[$i][0] 'String'
+        }
+        $run = Invoke-Setup $test.Setup
+        Assert-ExitCode 1 $run
+        $expected = @(for ($i = 0; $i -lt $cases.Count; $i++) { "garim-test-classid: $i $($cases[$i][1])" })
+        $messages = Get-LogMessages $run.Log
+        $found = @($messages | Where-Object { $_.StartsWith('garim-test-classid: ') })
+        if (($found -join '|') -cne ($expected -join '|')) { throw "the rule answered '$($found -join ' | ')'" }
+        Assert-State Absent
+    }
+
+    # In both: the real filters register the real id and Inno Setup takes
+    # that away itself (rollback, or regsvr32 /u on uninstall); the keys
+    # under {1234} are the script's to remove, and it must refuse.
+    Invoke-Test 'a_class_id_that_is_not_one_is_not_removed_after_a_failed_first_install' {
+        Set-StandInClassId
+        # Not InprocServer32, so the read-back finds no server and the
+        # removal after the failed install is reached.
+        $planted = @("$StandInClassKey\Kept", $StandInCategoryEntry)
+        foreach ($view in '32', '64') { foreach ($path in $planted) { Add-Key $view $path } }
+        $run = Invoke-Setup $test.Setup
+        Assert-FailedDuringInstall $run
+        Assert-LogHas $run.Log 'garim: the class id is not one; no registry key is removed'
+        Assert-StandInKeysKept $planted
+    }
+
+    Invoke-Test 'a_class_id_that_is_not_one_is_not_removed_by_the_uninstaller' {
+        Set-StandInClassId
+        # Naming each view's wanted filter, so the read-back matches and the
+        # install succeeds.
+        Set-Value '32' "$StandInClassKey\InprocServer32" '' $x86Filter 'String'
+        Set-Value '64' "$StandInClassKey\InprocServer32" '' $nativeFilter 'String'
+        $planted = @("$StandInClassKey\InprocServer32", $StandInCategoryEntry)
+        foreach ($view in '32', '64') { Add-Key $view $StandInCategoryEntry }
+        Assert-ExitCode 0 (Invoke-Setup $test.Setup)
+        $run = Invoke-Uninstall
+        Assert-LogHas $run.Log 'garim: the class id is not one; no registry key is removed'
+        Assert-StandInKeysKept $planted
+    }
+
     Invoke-Test 'an_upgrade_over_the_same_version_is_installed' {
         Assert-ExitCode 0 (Invoke-Setup $release.Setup)
         Assert-ExitCode 0 (Invoke-Setup $release.Setup)
@@ -1663,8 +2088,11 @@ function Invoke-FullRun {
     Invoke-Test 'a_higher_version_over_a_lower_is_an_upgrade' {
         Set-RuntimePrefix $RealRuntimePrefix
         Assert-ExitCode 0 (Invoke-Setup $lower.Setup)
-        Assert-ExitCode 0 (Invoke-Setup $higher.Setup)
+        $run = Invoke-Setup $higher.Setup
+        Assert-ExitCode 0 $run
         Assert-State Installed $higher.Version $higher.FileList
+        # A Setup started without the update mode starts no program.
+        Assert-LogLacks $run.Log 'garim-test-start:'
     }
 
     Invoke-Test 'a_lower_version_over_a_higher_is_refused' {
@@ -1679,7 +2107,12 @@ function Invoke-FullRun {
 
     if ($cross) {
         Invoke-Test 'the_other_architectures_installer_is_refused' {
-            Assert-ExitCode 1 (Invoke-Setup $cross.Setup)
+            # Exit 1 alone is also a second Setup refused by the mutex: the
+            # sentence tells the machine's refusal apart. /LANG: Setup shows
+            # no language dialog and would otherwise follow the runner's.
+            $run = Invoke-Setup $cross.Setup -Extra @('/LANG=en')
+            Assert-RefusalSentence $run $run.Log $other 'en'
+            Assert-ExitCode 1 $run
             Assert-State Absent
         }
     } else {
@@ -2161,6 +2594,237 @@ function Invoke-FullRun {
         Assert-State Absent
     }
 
+    # --- An update started by Garim ---
+    #
+    # Garim starts Setup with /GARIMUPDATE=<event> /GARIMHOST=<its process
+    # id> in a silent run with message boxes suppressed (installer\garim.iss,
+    # UpdateMode). The stand-in, installed as garim-app.exe, makes the event
+    # and waits for it. The test build's value FirstProcessIs stands in for
+    # Inno Setup's non-elevated first process, which a Setup started from
+    # this elevated shell does not have; Setup then starts Garim in its own
+    # process, so the record says High (the row on a logged-on desktop,
+    # installer\README.md, is where the level is Medium).
+
+    # Installs the lower stand-in Setup and starts the installed stand-in.
+    function Start-InstalledStandIn([switch]$Stay) {
+        Assert-ExitCode 0 (Invoke-Setup $standInLow.Setup)
+        return Start-StandIn $installedHost -Stay:$Stay
+    }
+
+    # Runs $Setup in the update mode with the two switches; FirstProcessIs
+    # is set first unless -NoFirstProcess; -Quiet as for Invoke-Setup.
+    function Invoke-Update([string]$Setup, [string]$EventName, [string]$HostId, [switch]$NoFirstProcess, [string[]]$Quiet = @()) {
+        if (-not $NoFirstProcess) { Set-Value '64' 'SOFTWARE\GarimTest' 'FirstProcessIs' 1 }
+        return Invoke-Setup $Setup @("/GARIMUPDATE=$EventName", "/GARIMHOST=$HostId") -Quiet $Quiet
+    }
+
+    # The quiet switches Garim itself passes (ADR-0029): a progress window.
+    $GarimQuiet = @('/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+
+    Invoke-Test 'update_arguments_are_refused_unless_whole' {
+        $running = Start-InstalledStandIn
+        $id = [string]$running.Process.Id
+        # An upper-case hexadecimal digit at the end of the name.
+        $upper = $running.Event.Substring(0, $running.Event.Length - 1) + 'A'
+        Set-Value '64' 'SOFTWARE\GarimTest' 'FirstProcessIs' 1
+        # 31 and 33 digits after the prefix.
+        $short = $running.Event.Substring(0, $running.Event.Length - 1)
+        $long = $running.Event + '0'
+        $cases = @(@("/GARIMUPDATE=$($running.Event)"), @("/GARIMHOST=$id"), @("/GARIMUPDATE=$upper", "/GARIMHOST=$id"),
+            @("/GARIMUPDATE=$short", "/GARIMHOST=$id"), @("/GARIMUPDATE=$long", "/GARIMHOST=$id"),
+            @("/GARIMUPDATE=$($running.Event)", '/GARIMHOST=0'), @("/GARIMUPDATE=$($running.Event)", '/GARIMHOST=12a'),
+            @("/GARIMUPDATE=$($running.Event)", '/GARIMHOST=4294967296'))
+        foreach ($extra in $cases) {
+            $run = Invoke-Setup $standInHigh.Setup $extra
+            Assert-Refused 'update-arguments' $run
+            Assert-NotSignalled $running
+            Assert-LogLacks $run.Log 'garim-test-start:'
+        }
+    }
+
+    Invoke-Test 'a_setup_started_elevated_has_no_mode' {
+        $running = Start-InstalledStandIn
+        $run = Invoke-Update $standInHigh.Setup $running.Event $running.Process.Id -NoFirstProcess
+        Assert-Refused 'in-use' $run
+        Get-HoldersValue $run | Out-Null
+        Assert-NotSignalled $running
+        Assert-LogLacks $run.Log 'garim-test-start:'
+    }
+
+    Invoke-Test 'a_held_filter_refuses_before_the_host_is_asked' {
+        $running = Start-InstalledStandIn
+        Start-Holder $nativeHolder 'load' $nativeFilter | Out-Null
+        $run = Invoke-Update $standInHigh.Setup $running.Event $running.Process.Id
+        Assert-Refused 'in-use' $run
+        $named = @((Get-LogMessages $run.Log) | Where-Object { $_.StartsWith('garim-holders:') })
+        if ($named.Count -ne 0) { throw "the early refusal named holders: $($named -join ' | ')" }
+        Assert-LogHas $run.Log 'PrepareToInstall failed: garim-update: in-use$'
+        Assert-NotSignalled $running
+        Assert-LogLacks $run.Log 'garim-test-start:'
+    }
+
+    Invoke-Test 'a_process_that_is_not_the_installed_host_is_not_asked' {
+        $running = Start-InstalledStandIn
+        # The stand-in again, under the host's file name, from elsewhere.
+        $elsewhere = Join-Path $OutDir 'update elsewhere'
+        New-Item -ItemType Directory -Force -Path $elsewhere | Out-Null
+        $copy = Join-Path $elsewhere 'garim-app.exe'
+        Copy-Item -LiteralPath $updateStandIn -Destination $copy -Force
+        try {
+            $other = Start-StandIn $copy
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $run = Invoke-Update $standInHigh.Setup $running.Event $other.Process.Id
+            $clock.Stop()
+            Assert-Refused 'host-not-asked' $run
+            Assert-LogHas $run.Log 'garim-test-update: not-host$'
+            Assert-NotSignalled $running
+            Assert-NotSignalled $other
+            if ($clock.Elapsed.TotalSeconds -ge 10) { throw "the refusal took $([int]$clock.Elapsed.TotalSeconds) s: something was waited for" }
+            Assert-LogLacks $run.Log 'garim-test-start:'
+        } finally {
+            Stop-StandIns
+            Remove-Item -LiteralPath $copy
+        }
+    }
+
+    Invoke-Test 'a_missing_event_with_the_host_alive_is_refused' {
+        $running = Start-InstalledStandIn
+        $run = Invoke-Update $standInHigh.Setup (New-UpdateEventName) $running.Process.Id
+        Assert-Refused 'host-not-asked' $run
+        Assert-LogHas $run.Log 'garim-test-update: no-event$'
+        Assert-NotSignalled $running
+        Assert-LogLacks $run.Log 'garim-test-start:'
+    }
+
+    Invoke-Test 'a_downgrade_in_the_mode_does_not_ask_the_host' {
+        Assert-ExitCode 0 (Invoke-Setup $standInHigh.Setup)
+        $running = Start-StandIn $installedHost
+        $run = Invoke-Update $standInLow.Setup $running.Event $running.Process.Id
+        Assert-Refused 'downgrade' $run
+        Assert-NotSignalled $running
+        Assert-LogLacks $run.Log 'garim-test-start:'
+    }
+
+    Invoke-Test 'a_host_that_stays_is_asked_and_gets_a_failed_start' {
+        $running = Start-InstalledStandIn -Stay
+        $record = New-UpdateRecord
+        Set-Value '64' 'SOFTWARE\GarimTest' 'HostExitBoundMs' 3000
+        $run = Invoke-Update $standInHigh.Setup $running.Event $running.Process.Id
+        Assert-Refused 'host-stayed' $run
+        Assert-Signalled $running
+        if ($running.Process.HasExited) { throw 'the stand-in that stays has ended' }
+        Assert-LogHas $run.Log 'garim-test-start: failed$'
+        $written = Wait-UpdateRecord $record
+        if ($written.Argument -cne '--update-outcome=failed') { throw "Garim was started with $($written.Argument)" }
+    }
+
+    Invoke-Test 'a_host_that_has_gone_is_installed_over_and_nothing_is_started' {
+        Assert-ExitCode 0 (Invoke-Setup $standInLow.Setup)
+        # Ids no process has, the largest and one of ten digits with
+        # leading zeros among them: Windows cannot give their session, so
+        # Setup takes Garim for gone (garim.iss, AskHostToClose); whole
+        # arguments, so no update-arguments refusal.
+        foreach ($id in '4294967292', '4294967295', '0099999996') {
+            $run = Invoke-Update $standInHigh.Setup (New-UpdateEventName) $id
+            Assert-ExitCode 0 $run
+            Assert-LogLacks $run.Log 'garim-refusal:'
+            Assert-LogLacks $run.Log 'garim-test-start:'
+        }
+        Assert-State Installed $standInHigh.Version $standInHigh.FileList
+    }
+
+    # The stand-in has ended, but this script keeps its process object and
+    # its event (reset, so the name exists and is not set): Setup can open
+    # the ended process and must not set the event.
+    Invoke-Test 'a_host_that_has_ended_but_is_still_open_is_installed_over' {
+        $running = Start-InstalledStandIn
+        $event = [Threading.EventWaitHandle]::OpenExisting($running.Event)
+        try {
+            $event.Set() | Out-Null
+            Assert-Signalled $running
+            Assert-Ended $running
+            $event.Reset() | Out-Null
+            $run = Invoke-Update $standInHigh.Setup $running.Event $running.Process.Id
+            Assert-ExitCode 0 $run
+            Assert-State Installed $standInHigh.Version $standInHigh.FileList
+            if ($event.WaitOne(0)) { throw 'Setup set the event of a Garim that had ended' }
+            Assert-LogHas $run.Log 'garim-test-update: ended-before$'
+            Assert-LogLacks $run.Log 'garim-test-start:'
+        } finally { $event.Dispose() }
+    }
+
+    Invoke-Test 'a_host_of_another_session_is_not_opened' {
+        $running = Start-InstalledStandIn
+        # Setup's own session taken to be one no process is in.
+        Set-Value '64' 'SOFTWARE\GarimTest' 'OwnSessionIs' 65000
+        $run = Invoke-Update $standInHigh.Setup $running.Event $running.Process.Id
+        Assert-Refused 'host-not-asked' $run
+        Assert-LogHas $run.Log 'garim-test-update: other-session$'
+        Assert-LogLacks $run.Log 'garim-test-update: not-host'
+        Assert-LogLacks $run.Log 'garim-test-update: no-event'
+        Assert-NotSignalled $running
+        Assert-LogLacks $run.Log 'garim-test-start:'
+    }
+
+    Invoke-Test 'an_update_asks_the_host_installs_and_starts_garim_again' {
+        $running = Start-InstalledStandIn
+        $record = New-UpdateRecord
+        $run = Invoke-Update $standInHigh.Setup $running.Event $running.Process.Id
+        Assert-ExitCode 0 $run
+        Assert-Signalled $running
+        Assert-Ended $running
+        Assert-State Installed $standInHigh.Version $standInHigh.FileList
+        Assert-LogHas $run.Log 'garim-test-start: installed$'
+        $written = Wait-UpdateRecord $record
+        if ($written.Argument -cne '--update-outcome=installed') { throw "Garim was started with $($written.Argument)" }
+        "  Garim was started again as $($written.User) at integrity $($written.Integrity)"
+    }
+
+    Invoke-Test 'an_update_with_garims_own_arguments_installs' {
+        $running = Start-InstalledStandIn
+        $record = New-UpdateRecord
+        $run = Invoke-Update $standInHigh.Setup $running.Event $running.Process.Id -Quiet $GarimQuiet
+        Assert-ExitCode 0 $run
+        Assert-Signalled $running
+        Assert-Ended $running
+        Assert-State Installed $standInHigh.Version $standInHigh.FileList
+        $written = Wait-UpdateRecord $record
+        if ($written.Argument -cne '--update-outcome=installed') { throw "Garim was started with $($written.Argument)" }
+    }
+
+    # The reader holds the host's file with read sharing only; the stand-in
+    # starts from it all the same, and Setup's last probe finds it held.
+    Invoke-Test 'a_reader_of_the_host_file_after_the_signal_ends_in_use' {
+        Assert-ExitCode 0 (Invoke-Setup $standInLow.Setup)
+        Start-Holder $nativeHolder 'read' $installedHost | Out-Null
+        $running = Start-StandIn $installedHost
+        $record = New-UpdateRecord
+        $run = Invoke-Update $standInHigh.Setup $running.Event $running.Process.Id
+        Assert-Refused 'in-use' $run
+        Get-HoldersValue $run | Out-Null
+        Assert-Signalled $running
+        Assert-Ended $running
+        Assert-LogHas $run.Log 'garim-test-start: in-use$'
+        $written = Wait-UpdateRecord $record
+        if ($written.Argument -cne '--update-outcome=in-use') { throw "Garim was started with $($written.Argument)" }
+        Stop-Holders
+        Assert-State Installed $standInLow.Version $standInLow.FileList
+    }
+
+    # A start that read CopyStarted, which is set when the copy begins,
+    # would say installed here.
+    Invoke-Test 'a_failed_install_after_the_signal_starts_garim_with_failed' {
+        $running = Start-InstalledStandIn
+        $record = New-UpdateRecord
+        $run = Invoke-Update $standInUnregistrable.Setup $running.Event $running.Process.Id
+        Assert-Signalled $running
+        Assert-Ended $running
+        Assert-FailedDuringInstall $run
+        Assert-LogHas $run.Log 'garim-test-start: failed$'
+        $written = Wait-UpdateRecord $record
+        if ($written.Argument -cne '--update-outcome=failed') { throw "Garim was started with $($written.Argument)" }
+    }
+
     # --- Microsoft's runtime package: what runs without the button ---
     #
     # Nothing here presses the runtime page's button: a silent run never
@@ -2574,6 +3238,10 @@ function Invoke-FullRun {
         }
     }
 }
+
+# Before any mode, so a wrong rule ends the script before anything is
+# deleted.
+Assert-DeletableKeyPathRule
 
 $failed = 0
 try {

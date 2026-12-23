@@ -1042,6 +1042,32 @@ fn a_test_cfg_of_another_spelling_on_a_kept_thing_is_noted() {
     );
 }
 
+#[test]
+fn a_feature_named_like_test_is_not_a_test_cfg() {
+    let sources = planted_sources(&[
+        (
+            "garim-app/src/a.rs",
+            "struct S {\n    #[cfg(feature = \"test-hooks\")]\n    x: u8,\n}\n",
+        ),
+        (
+            "garim-app/src/b.rs",
+            "struct S {\n    #[cfg(not(feature = \"test-hooks\"))]\n    x: u8,\n}\n",
+        ),
+        (
+            "garim-app/src/c.rs",
+            "struct S {\n    #[cfg(any(test, feature = \"test-hooks\"))]\n    x: u8,\n}\n",
+        ),
+        (
+            "garim-app/src/d.rs",
+            "struct S {\n    #[cfg(all(test, x))]\n    y: u8,\n}\n",
+        ),
+    ]);
+    assert_eq!(
+        app_kept_marks(&sources),
+        ["garim-app/src/c.rs: x: u8,", "garim-app/src/d.rs: y: u8,"]
+    );
+}
+
 /// The exact-list rules read only `garim-app`: there a test-only line that
 /// the scan keeps could equal an expected line and stand in for a product
 /// line that was removed. So the app marks only items the scan measures,
@@ -1885,8 +1911,19 @@ fn step_with<'a>(step: &[&'a str]) -> Vec<&'a str> {
 }
 
 /// Whether a key can skip a step or a job, or let it fail unseen.
+/// The key is read bare, as YAML reads it: `"if":`, `'continue-on-error':`
+/// and `if :` are those keys too (as `environment_problems` and
+/// `top_level_defaults_problems` read a quoted key).
 fn skips(key: &str) -> bool {
-    key.starts_with("if:") || key.starts_with("continue-on-error:")
+    let Some((name, _)) = key.split_once(':') else {
+        return false;
+    };
+    let name = name.trim_end();
+    let name = name
+        .strip_prefix(['"', '\''])
+        .and_then(|n| n.strip_suffix(['"', '\'']))
+        .unwrap_or(name);
+    matches!(name, "if" | "continue-on-error")
 }
 
 fn uses(step: &[&str], action: &str) -> bool {
@@ -3498,6 +3535,7 @@ const SIGN_STEPS: [StepSpec; 5] = [
             "FILE_NAME: ${{ needs.check.outputs.name }}",
             "FILE_SIZE: ${{ needs.check.outputs.size }}",
             "FILE_SHA256: ${{ needs.check.outputs.sha256 }}",
+            WINDOWS_GROUPS_ENV,
         ],
     ),
     (
@@ -3526,7 +3564,10 @@ const MINISIGN_SCRIPT: [&str; 6] = [
     r#"tar -xzf "$RUNNER_TEMP/minisign.tar.gz" -C "$RUNNER_TEMP/minisign""#,
 ];
 
-const SIGN_SCRIPT: [&str; 17] = [
+/// The signing script: the manifest with a table per released target
+/// (the Windows groups `check` read from the draft), as many tables as the
+/// list names, signed, then joined, bounded, split and verified.
+const SIGN_SCRIPT: [&str; 19] = [
     "set -euo pipefail",
     MINISIGN_LINE,
     UPDATE_KEY_READS[0],
@@ -3534,7 +3575,9 @@ const SIGN_SCRIPT: [&str; 17] = [
     r#"key="$RUNNER_TEMP/garim-update.key""#,
     r#"trap 'rm -f "$key"' EXIT"#,
     "version=$(platform/macos/scripts/workspace-version.sh Cargo.toml)",
-    r#"scripts/update-manifest.sh "$version" "$(date -u +%F)" 0.0.1 "$FILE_NAME" "$FILE_SIZE" "$FILE_SHA256" > garim-update.toml"#,
+    r#"read -ra groups <<< "$WINDOWS_GROUPS""#,
+    r#"scripts/update-manifest.sh "$version" "$(date -u +%F)" 0.0.1 "$FILE_NAME" "$FILE_SIZE" "$FILE_SHA256" "${groups[@]}" > garim-update.toml"#,
+    r#"test "$(grep -c '^\[platforms\.' garim-update.toml)" -eq "$(wc -l < scripts/release-targets)""#,
     UPDATE_KEY_READS[1],
     r#""$MINISIGN" -S -s "$key" -m garim-update.toml -t "garim-update $version""#,
     r#"rm -f "$key""#,
@@ -3549,7 +3592,7 @@ const SIGN_SCRIPT: [&str; 17] = [
 /// The signing script from the join to its end: the manifest is joined,
 /// bounded, split the way the app splits it, and verified, and nothing
 /// follows the verify.
-const SIGN_TAIL: &[&str] = SIGN_SCRIPT.split_at(11).1;
+const SIGN_TAIL: &[&str] = SIGN_SCRIPT.split_at(13).1;
 
 /// Where the signing step finds minisign: the archive's x86_64 binary.
 const MINISIGN_LINE: &str = r#"MINISIGN="$RUNNER_TEMP/minisign/minisign-linux/x86_64/minisign""#;
@@ -3729,7 +3772,7 @@ fn release_fixture() -> String {
     steps:
       - run: true
   publish:
-    needs: macos-dmg
+    needs: [macos-dmg, windows-setup, release-files]
     {PUBLISH_IF}
     permissions:
       contents: write
@@ -3750,17 +3793,29 @@ fn release_fixture() -> String {
 fn sign_update_fixture() -> String {
     let sha = "0123456789abcdef0123456789abcdef01234567";
     let script = |s: &[&str]| s.join("\n          ");
-    let [ref_check, guard, draft, key_check, minisign, sign, upload] = [
+    let [
+        ref_check,
+        guard,
+        fetch,
+        draft,
+        key_check,
+        minisign,
+        sign,
+        upload,
+        read_back,
+    ] = [
         &DISPATCH_REF_CODE[2..],
         &DISPATCH_GUARD_CODE[3..],
+        FETCH_DRAFT_SCRIPT,
         CHECK_DRAFT_SCRIPT,
         &KEY_CHECK_SCRIPT,
         &MINISIGN_SCRIPT,
         &SIGN_SCRIPT,
         UPLOAD_SCRIPT,
+        &UPLOAD_CHECK_SCRIPT,
     ]
     .map(script);
-    let [dispatch, inputs, input, description, required, kind] = SIGN_TRIGGER_LINES;
+    let on = SIGN_TRIGGER_LINES;
     let [
         run_name,
         group,
@@ -3768,25 +3823,33 @@ fn sign_update_fixture() -> String {
         out_size,
         out_sha,
         out_id,
+        out_groups,
         token,
         version,
         _input,
+        _setup_input,
         _key,
         file_name,
         file_size,
         file_sha,
         release_id,
+        groups,
     ] = SIGN_EXPRESSION_LINES.map(|(line, _)| line);
-    let files = format!("{file_name}\n          {file_size}\n          {file_sha}");
+    let files =
+        format!("{file_name}\n          {file_size}\n          {file_sha}\n          {groups}");
     format!(
         "{run_name}
 on:
-  {dispatch}
-    {inputs}
-      {input}
-        {description}
-        {required}
-        {kind}
+  {}
+    {}
+      {}
+        {}
+        {}
+        {}
+      {}
+        {}
+        {}
+        {}
 concurrency:
   {group}
   cancel-in-progress: false
@@ -3794,7 +3857,7 @@ permissions:
   contents: read
 jobs:
   check:
-    name: the draft and the update file
+    name: the draft and the update files
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -3804,6 +3867,7 @@ jobs:
       {out_size}
       {out_sha}
       {out_id}
+      {out_groups}
     steps:
       - name: dispatched on a tag
         run: |
@@ -3815,12 +3879,17 @@ jobs:
         id: version
         run: |
           {guard}
-      - name: the draft and its update file
-        id: draft
+      - name: Fetch the draft
         env:
           {token}
+        run: |
+          {fetch}
+      - name: Check the draft
+        id: draft
+        env:
           {version}
           {INPUT_ENV}
+          {SETUP_INPUT_ENV}
         run: |
           {draft}
   sign:
@@ -3858,6 +3927,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@{sha} # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@{sha} # v8.0.2
         with:
           name: update-manifest
@@ -3869,7 +3941,11 @@ jobs:
           {files}
         run: |
           {upload}
-"
+      - name: Check the draft read back
+        run: |
+          {read_back}
+",
+        on[0], on[1], on[2], on[3], on[4], on[5], on[6], on[7], on[8], on[9]
     )
 }
 
@@ -3925,8 +4001,8 @@ fn only_the_sign_job_names_an_environment() -> Result<(), Box<dyn std::error::Er
         &failing,
     );
     let release = release_fixture().replace(
-        "    needs: macos-dmg\n",
-        "    environment: release\n    needs: macos-dmg\n",
+        "    needs: [macos-dmg, windows-setup, release-files]\n",
+        "    environment: release\n    needs: [macos-dmg, windows-setup, release-files]\n",
     );
     let problems = environment_problems(&[sign_file(&good), ("release.yml".to_owned(), release)]);
     assert!(
@@ -3958,8 +4034,8 @@ fn only_the_sign_job_names_an_environment() -> Result<(), Box<dyn std::error::Er
             ),
             (
                 signing.replace(
-                    "    needs: macos-dmg\n    if:",
-                    "    environment: developer-id\n    needs: macos-dmg\n    if:",
+                    "    needs: [macos-dmg, windows-setup, release-files]\n    if:",
+                    "    environment: developer-id\n    needs: [macos-dmg, windows-setup, release-files]\n    if:",
                 ),
                 "publish: environment: developer-id",
             ),
@@ -4760,13 +4836,14 @@ fn the_sign_job_skips_no_step() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// What `publish` waits for, as a set: the one build of the platform
-/// being released (the unsigned disk image). The Linux and Windows jobs
-/// run on every run as checks and do not hold a macOS release back; the
-/// manifest is signed later by sign-update.yml.
-const PUBLISH_NEEDS: [&str; 1] = ["macos-dmg"];
+/// What `publish` waits for, as a set: the builds of the released targets
+/// (the unsigned disk image, the x64 Setup) and the check of the Setup's
+/// files, so a refusal of any leaves no draft. The Linux jobs run on every
+/// run as checks and do not hold a release back; the manifest is signed
+/// later by sign-update.yml.
+const PUBLISH_NEEDS: [&str; 3] = ["macos-dmg", "windows-setup", "release-files"];
 
-/// What could let a draft be made without the image's build, or by a
+/// What could let a draft be made without a released build, or by a
 /// second job: `publish`'s `needs` not exactly
 /// [`PUBLISH_NEEDS`] (or in a form [`job_needs`] does not read), or the
 /// jobs that make a release not exactly `publish` (the release action
@@ -4802,18 +4879,25 @@ fn publish_needs_problems(workflow: &str) -> Vec<String> {
     problems
 }
 
-/// A tag's draft waits for the macOS image's build, and nothing else; and
-/// `publish` is the one job that makes it.
+/// A tag's draft waits for every released build and the check of the
+/// Windows files, and nothing else; and `publish` is the one job that
+/// makes it.
 #[test]
-fn publish_needs_exactly_the_mac_image() -> Result<(), Box<dyn std::error::Error>> {
+fn publish_needs_exactly_the_released_builds() -> Result<(), Box<dyn std::error::Error>> {
     let release = repo_lines(".github/workflows/release.yml")?.join("\n");
     let problems = publish_needs_problems(&release);
     assert!(problems.is_empty(), "release.yml: {problems:?}");
 
     let good = release_fixture();
-    let needs = "    needs: macos-dmg\n";
-    let block =
-        |extra: &str| good.replace(needs, &format!("    needs:\n      - macos-dmg\n{extra}"));
+    let needs = "    needs: [macos-dmg, windows-setup, release-files]\n";
+    let block = |extra: &str| {
+        good.replace(
+            needs,
+            &format!(
+                "    needs:\n      - macos-dmg\n      - windows-setup\n      - release-files\n{extra}"
+            ),
+        )
+    };
     let sha = "0123456789abcdef0123456789abcdef01234567";
     // The job `publish` was before this file's macOS-only release.
     let again = format!(
@@ -4821,16 +4905,27 @@ fn publish_needs_exactly_the_mac_image() -> Result<(), Box<dyn std::error::Error
     );
     let failing = [
         (
-            good.replace(needs, "    needs: [sign, macos-dmg]\n"),
-            "`publish` needs {\"macos-dmg\", \"sign\"}",
+            good.replace(needs, "    needs: [macos-dmg, windows-setup]\n"),
+            "`publish` needs {\"macos-dmg\", \"windows-setup\"}",
         ),
         (
-            good.replace(needs, "    needs: [macos-dmg, build]\n"),
-            "`publish` needs {\"build\", \"macos-dmg\"}",
+            good.replace(needs, "    needs: [macos-dmg, release-files]\n"),
+            "`publish` needs {\"macos-dmg\", \"release-files\"}",
+        ),
+        (
+            good.replace(needs, "    needs: macos-dmg\n"),
+            "`publish` needs {\"macos-dmg\"}",
+        ),
+        (
+            good.replace(
+                needs,
+                "    needs: [sign, macos-dmg, windows-setup, release-files]\n",
+            ),
+            "`publish` needs {\"macos-dmg\", \"release-files\", \"sign\", \"windows-setup\"}",
         ),
         (
             block("      - build\n"),
-            "`publish` needs {\"build\", \"macos-dmg\"}",
+            "`publish` needs {\"build\", \"macos-dmg\", \"release-files\", \"windows-setup\"}",
         ),
         (good.replace(needs, ""), "`publish` needs {}"),
         (
@@ -5142,8 +5237,10 @@ fn publish_job_keys_are_exactly_these() -> Result<(), Box<dyn std::error::Error>
         // run `publish` after `macos-dmg` failed.
         (
             good.replace(
-                &format!("    needs: macos-dmg\n    {PUBLISH_IF}\n"),
-                &format!("    needs: macos-dmg\n    {PUBLISH_IF}\n      || always()\n"),
+                &format!("    needs: [macos-dmg, windows-setup, release-files]\n    {PUBLISH_IF}\n"),
+                &format!(
+                    "    needs: [macos-dmg, windows-setup, release-files]\n    {PUBLISH_IF}\n      || always()\n"
+                ),
             ),
             "goes on: `|| always()`",
         ),
@@ -5157,13 +5254,21 @@ fn publish_job_keys_are_exactly_these() -> Result<(), Box<dyn std::error::Error>
 }
 
 /// The signing workflow's `on:` block, its code lines in order: started by
-/// hand only, with the one input (ADR-0029, section 4).
-const SIGN_TRIGGER_LINES: [&str; 6] = [
+/// hand only, with the zip's hash and one Setup's hash per released Windows
+/// target (ADR-0029, section 4; `sign_update_inputs_follow_the_release_targets`).
+/// The Setup's input is not `required` (which file's schema GitHub checks a
+/// tag's dispatch against is undocumented); `check-draft.sh asset` refuses
+/// it empty for a listed target, the draft step non-empty for another.
+const SIGN_TRIGGER_LINES: [&str; 10] = [
     "workflow_dispatch:",
     "inputs:",
     "zip_sha256:",
     "description: \"The hex of the sha256 line under the zip's name that release.sh printed\"",
     "required: true",
+    "type: string",
+    "setup_x64_sha256:",
+    "description: \"The hex of the setup-sha256 line that release.yml's windows-setup printed for the x64 Setup\"",
+    "required: false",
     "type: string",
 ];
 
@@ -5196,11 +5301,12 @@ const DISPATCH_GUARD_CODE: [&str; 9] = [
     r#"echo "version=$version" >> "$GITHUB_OUTPUT""#,
 ];
 
-/// The one line that hands the input to a shell: as an environment
-/// variable of `check`'s draft step, never as text in a script.
+/// The lines that hand the inputs to a shell: as environment variables of
+/// `check`'s draft step, never as text in a script.
 const INPUT_ENV: &str = "ZIP_SHA256: ${{ inputs.zip_sha256 }}";
+const SETUP_INPUT_ENV: &str = "SETUP_X64_SHA256: ${{ inputs.setup_x64_sha256 }}";
 
-/// What the draft step does with the input before any other use.
+/// What the draft step does with the zip's input before any other use.
 const INPUT_CHECK: [&str; 4] = [
     "if [[ ! $ZIP_SHA256 =~ ^[0-9a-f]{64}$ ]]; then",
     r#"echo "::error::the input zip_sha256 is not 64 lower-case hex digits""#,
@@ -5208,10 +5314,27 @@ const INPUT_CHECK: [&str; 4] = [
     "fi",
 ];
 
+/// What the draft step does with the Setup's input before any other use:
+/// refuse it when the list does not name its target. Its form is checked
+/// where it is next used, by `check-draft.sh asset`, which refuses it empty
+/// or not 64 lower-case hex digits.
+const SETUP_INPUT_CHECK: [&str; 4] = [
+    "if [[ -n $SETUP_X64_SHA256 ]] && ! grep -qx windows-x64 scripts/release-targets; then",
+    r#"echo "::error::the input setup_x64_sha256 is given, and scripts/release-targets does not name windows-x64""#,
+    "exit 1",
+    "fi",
+];
+
+/// `check`'s output of the Windows groups, and the `env:` line of the jobs
+/// that read it: `<target> <file> <size> <sha256>` per released Setup,
+/// space-separated, as `update-manifest.sh` takes them.
+const WINDOWS_GROUPS_OUTPUT: &str = "windows_groups: ${{ steps.draft.outputs.windows_groups }}";
+const WINDOWS_GROUPS_ENV: &str = "WINDOWS_GROUPS: ${{ needs.check.outputs.windows_groups }}";
+
 /// Every line of the signing workflow that holds an expression, trimmed,
 /// with how many times it occurs. Any other expression (`toJSON(inputs)`,
 /// `inputs['zip_sha256']`, one in a `with:`) is refused.
-const SIGN_EXPRESSION_LINES: [(&str, usize); 14] = [
+const SIGN_EXPRESSION_LINES: [(&str, usize); 17] = [
     (
         "run-name: sign the update manifest of ${{ github.ref_name }}",
         1,
@@ -5221,18 +5344,22 @@ const SIGN_EXPRESSION_LINES: [(&str, usize); 14] = [
     ("size: ${{ steps.draft.outputs.size }}", 1),
     ("sha256: ${{ steps.draft.outputs.sha256 }}", 1),
     ("release_id: ${{ steps.draft.outputs.release_id }}", 1),
+    (WINDOWS_GROUPS_OUTPUT, 1),
     ("GH_TOKEN: ${{ github.token }}", 2),
     ("VERSION: ${{ steps.version.outputs.version }}", 1),
     (INPUT_ENV, 1),
+    (SETUP_INPUT_ENV, 1),
     (UPDATE_KEY_ENV, 1),
     ("FILE_NAME: ${{ needs.check.outputs.name }}", 2),
     ("FILE_SIZE: ${{ needs.check.outputs.size }}", 2),
     ("FILE_SHA256: ${{ needs.check.outputs.sha256 }}", 2),
     ("RELEASE_ID: ${{ needs.check.outputs.release_id }}", 1),
+    (WINDOWS_GROUPS_ENV, 2),
 ];
 
-/// `check`'s steps, as [`SIGN_STEPS`] gives `sign`'s.
-const CHECK_STEPS: [StepSpec; 4] = [
+/// `check`'s steps, as [`SIGN_STEPS`] gives `sign`'s: the token fetches,
+/// the next step checks without it.
+const CHECK_STEPS: [StepSpec; 5] = [
     (
         "- name: dispatched on a tag",
         DISPATCH_REF_CODE.split_at(2).1,
@@ -5249,85 +5376,98 @@ const CHECK_STEPS: [StepSpec; 4] = [
         &["id: version"],
     ),
     (
-        "- name: the draft and its update file",
+        "- name: Fetch the draft",
+        FETCH_DRAFT_SCRIPT,
+        &["env:", "GH_TOKEN: ${{ github.token }}"],
+    ),
+    (
+        "- name: Check the draft",
         CHECK_DRAFT_SCRIPT,
         &[
             "id: draft",
             "env:",
-            "GH_TOKEN: ${{ github.token }}",
             "VERSION: ${{ steps.version.outputs.version }}",
             INPUT_ENV,
+            SETUP_INPUT_ENV,
         ],
     ),
 ];
 
-/// The draft step's script: the input checked, exactly one release with
-/// the tag, a draft without the manifest and with the uploaded zip, the
-/// zip downloaded and hashed, and the input, the hash, GitHub's digest and
-/// GitHub's size compared.
+/// The fetch step's script, with the token: the tag's releases to
+/// `$RUNNER_TEMP/tagged.json` and, from the one release with the tag, each
+/// update file (the zip, each Setup) and its `.sha256`, by asset id, to
+/// `$RUNNER_TEMP/assets`. It decides nothing; the next step checks.
+const FETCH_DRAFT_SCRIPT: &[&str] = &[
+    "set -euo pipefail",
+    r#"releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100")"#,
+    r#"tagged=$(jq -c --arg tag "$GITHUB_REF_NAME" '[.[] | select(.tag_name == $tag)]' <<< "$releases")"#,
+    r#"printf '%s\n' "$tagged" > "$RUNNER_TEMP/tagged.json""#,
+    r#"mkdir "$RUNNER_TEMP/assets""#,
+    r#"if [[ $(jq length <<< "$tagged") == 1 ]]; then"#,
+    r#"jq -r '.[0].assets[] | select(.name | test("^[A-Za-z0-9][A-Za-z0-9._-]*[.](zip|exe)([.]sha256)?$")) | "\(.id) \(.name)"' <<< "$tagged" | while read -r id name; do"#,
+    r#"[[ $id =~ ^[0-9]+$ ]] || { echo "::error::the asset id $id is not a number"; exit 1; }"#,
+    r#"gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$RUNNER_TEMP/assets/$name""#,
+    "done",
+    "fi",
+];
+
+/// The draft step's script, without a token: the inputs checked, the draft
+/// `complete` (exactly one release with the tag, a draft, every file of
+/// the list uploaded, no manifest), then per update file the input, its
+/// computed hash, GitHub's digest and size and its `.sha256` compared by
+/// `check-draft.sh asset`.
 const CHECK_DRAFT_SCRIPT: &[&str] = &[
     "set -euo pipefail",
     INPUT_CHECK[0],
     INPUT_CHECK[1],
     INPUT_CHECK[2],
     INPUT_CHECK[3],
+    SETUP_INPUT_CHECK[0],
+    SETUP_INPUT_CHECK[1],
+    SETUP_INPUT_CHECK[2],
+    SETUP_INPUT_CHECK[3],
+    r#"tagged="$RUNNER_TEMP/tagged.json""#,
+    r#"[[ $(scripts/check-draft.sh draft "$VERSION" scripts/release-targets "$tagged") == complete ]] || { echo "::error::the draft of $GITHUB_REF_NAME is not complete or already has garim-update.txt (check-draft.sh says why)"; exit 1; }"#,
+    r#"listed() { jq -r --arg name "$1" --arg key "$2" '.[0].assets[] | select(.name == $name) | .[$key] // ""' "$tagged"; }"#,
+    r#"release_id=$(jq -r '.[0].id' "$tagged")"#,
+    "if [[ ! $release_id =~ ^[0-9]+$ ]]; then",
+    r#"echo "::error::the release's id is not a number""#,
+    "exit 1",
+    "fi",
     r#"name="Garim-$VERSION-macos-arm64.zip""#,
-    r#"releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100")"#,
-    r#"tagged=$(jq -c --arg tag "$GITHUB_REF_NAME" '[.[] | select(.tag_name == $tag)]' <<< "$releases")"#,
-    r#"count=$(jq length <<< "$tagged")"#,
-    "if [[ $count != 1 ]]; then",
-    r#"echo "::error::$count releases carry the tag $GITHUB_REF_NAME, not one (docs/release.md: two drafts for one tag)""#,
-    "exit 1",
-    "fi",
-    r#"release=$(jq -c '.[0]' <<< "$tagged")"#,
-    r#"if [[ $(jq -r .draft <<< "$release") != true ]]; then"#,
-    r#"echo "::error::the release of $GITHUB_REF_NAME is not a draft""#,
-    "exit 1",
-    "fi",
-    r#"if [[ $(jq '[.assets[] | select(.name == "garim-update.txt")] | length' <<< "$release") != 0 ]]; then"#,
-    r#"echo "::error::the draft of $GITHUB_REF_NAME already has garim-update.txt""#,
-    "exit 1",
-    "fi",
-    r#"asset=$(jq -c --arg name "$name" '[.assets[] | select(.name == $name and .state == "uploaded")]' <<< "$release")"#,
-    r#"if [[ $(jq length <<< "$asset") != 1 ]]; then"#,
-    r#"echo "::error::the draft of $GITHUB_REF_NAME has no uploaded $name""#,
-    "exit 1",
-    "fi",
-    r#"release_id=$(jq -r .id <<< "$release")"#,
-    r#"asset_id=$(jq -r '.[0].id' <<< "$asset")"#,
-    r#"listed_size=$(jq -r '.[0].size' <<< "$asset")"#,
-    r#"listed_digest=$(jq -r '.[0].digest // ""' <<< "$asset")"#,
-    r#"if [[ ! $release_id =~ ^[0-9]+$ || ! $asset_id =~ ^[0-9]+$ ]]; then"#,
-    r#"echo "::error::the release's or the asset's id is not a number""#,
-    "exit 1",
-    "fi",
-    r#"zip="$RUNNER_TEMP/$name""#,
-    r#"gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" > "$zip""#,
-    r#"sha256=$(sha256sum "$zip" | cut -d ' ' -f 1)"#,
-    r#"size=$(stat -c %s "$zip")"#,
-    r#"echo "$name: size $size bytes, sha256 $sha256; GitHub lists size $listed_size, digest $listed_digest""#,
-    r#"if [[ $sha256 != "$ZIP_SHA256" ]]; then"#,
-    r#"echo "::error::the zip on the draft has the SHA-256 $sha256, not the input's $ZIP_SHA256""#,
-    "exit 1",
-    "fi",
-    r#"if [[ $listed_digest != "sha256:$sha256" ]]; then"#,
-    r#"echo "::error::GitHub's digest of $name is '$listed_digest', not sha256:$sha256""#,
-    "exit 1",
-    "fi",
-    r#"if [[ $size != "$listed_size" ]]; then"#,
-    r#"echo "::error::$name has $size bytes; GitHub lists $listed_size""#,
-    "exit 1",
-    "fi",
+    r#"zip=$(scripts/check-draft.sh asset "$name" "$ZIP_SHA256" "$RUNNER_TEMP/assets/$name" "$(listed "$name" size)" "$(listed "$name" digest)" "$RUNNER_TEMP/assets/$name.sha256")"#,
+    r#"echo "$zip""#,
+    r#"read -r _ _ size _ sha256 <<< "$zip""#,
+    "groups=''",
+    "for target in $(grep '^windows-' scripts/release-targets || true); do",
+    "case $target in",
+    "windows-x64) input=$SETUP_X64_SHA256 ;;",
+    r#"*) echo "::error::sign-update.yml has no input for $target"; exit 1 ;;"#,
+    "esac",
+    r#"setup="garim-$VERSION-$target-setup.exe""#,
+    r#"line=$(scripts/check-draft.sh asset "$setup" "$input" "$RUNNER_TEMP/assets/$setup" "$(listed "$setup" size)" "$(listed "$setup" digest)" "$RUNNER_TEMP/assets/$setup.sha256")"#,
+    r#"echo "$line""#,
+    r#"read -r _ _ setup_size _ setup_sha256 <<< "$line""#,
+    r#"groups+="${groups:+ }$target $setup $setup_size $setup_sha256""#,
+    "done",
     "{",
     r#"echo "name=$name""#,
     r#"echo "size=$size""#,
     r#"echo "sha256=$sha256""#,
     r#"echo "release_id=$release_id""#,
+    r#"echo "windows_groups=$groups""#,
     r#"} >> "$GITHUB_OUTPUT""#,
 ];
 
-/// `upload`'s steps, as [`SIGN_STEPS`] gives `sign`'s.
-const UPLOAD_STEPS: [StepSpec; 2] = [
+/// `upload`'s steps, as [`SIGN_STEPS`] gives `sign`'s: the checkout at the
+/// tag (for the script and the list), the download, the attach with the
+/// token, the check of what it read back without it.
+const UPLOAD_STEPS: [StepSpec; 4] = [
+    (
+        "- uses: actions/checkout@",
+        &[],
+        &["with:", "persist-credentials: false"],
+    ),
     (
         "- uses: actions/download-artifact@",
         &[],
@@ -5343,13 +5483,23 @@ const UPLOAD_STEPS: [StepSpec; 2] = [
             "FILE_NAME: ${{ needs.check.outputs.name }}",
             "FILE_SIZE: ${{ needs.check.outputs.size }}",
             "FILE_SHA256: ${{ needs.check.outputs.sha256 }}",
+            WINDOWS_GROUPS_ENV,
         ],
+    ),
+    (
+        "- name: Check the draft read back",
+        &UPLOAD_CHECK_SCRIPT,
+        &[],
     ),
 ];
 
+/// The check after the upload that the manifest is on that draft.
+const UPLOAD_AFTER_CHECK: &str = r#"if [[ $(jq '.draft == true and ([.assets[] | select(.name == "garim-update.txt" and .state == "uploaded")] | length) == 1' <<< "$after") != true ]]; then"#;
+
 /// The attach step's script: still exactly one release with the tag, the
-/// same draft, no manifest on it and the signed zip unchanged; the upload;
-/// then the manifest on that draft.
+/// same draft, no manifest on it and every update file it names unchanged
+/// (size and digest); the upload; the manifest on that draft; then the
+/// tag's releases for the next step.
 const UPLOAD_SCRIPT: &[&str] = &[
     "set -euo pipefail",
     r#"releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100")"#,
@@ -5372,13 +5522,31 @@ const UPLOAD_SCRIPT: &[&str] = &[
     r#"echo "::error::$FILE_NAME on the draft is no longer the file the manifest names""#,
     "exit 1",
     "fi",
+    r#"read -ra groups <<< "$WINDOWS_GROUPS""#,
+    "for ((i = 0; i < ${#groups[@]}; i += 4)); do",
+    r#"if [[ $(jq -r --arg name "${groups[i+1]}" '[.assets[] | select(.name == $name) | "\(.size) \(.digest)"] | join(",")' <<< "$release") != "${groups[i+2]} sha256:${groups[i+3]}" ]]; then"#,
+    r#"echo "::error::${groups[i+1]} on the draft is no longer the file the manifest names""#,
+    "exit 1",
+    "fi",
+    "done",
     r#"gh release upload --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" artifacts/garim-update.txt"#,
     r#"after=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID")"#,
-    r#"if [[ $(jq '.draft == true and ([.assets[] | select(.name == "garim-update.txt" and .state == "uploaded")] | length) == 1' <<< "$after") != true ]]; then"#,
+    UPLOAD_AFTER_CHECK,
     r#"echo "::error::after the upload the release $RELEASE_ID is not a draft holding one garim-update.txt (another release carries the tag $GITHUB_REF_NAME, or it was published meanwhile); look at the tag's releases before anything is published""#,
     "exit 1",
     "fi",
     r#"echo "garim-update.txt attached to the draft of $GITHUB_REF_NAME: sha256 $(sha256sum artifacts/garim-update.txt | cut -d ' ' -f 1)""#,
+    r#"releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100")"#,
+    r#"jq -c --arg tag "$GITHUB_REF_NAME" '[.[] | select(.tag_name == $tag)]' <<< "$releases" > "$RUNNER_TEMP/tagged.json""#,
+];
+
+/// `upload`'s last step, without a token: the draft holds every file of
+/// the release and the manifest.
+const UPLOAD_CHECK_SCRIPT: [&str; 4] = [
+    "set -euo pipefail",
+    VERSION_LINE,
+    r#"[[ $(scripts/check-draft.sh draft "$version" scripts/release-targets "$RUNNER_TEMP/tagged.json") == complete-with-manifest ]] || { echo "::error::after the upload the draft of $GITHUB_REF_NAME does not hold every file of the release and garim-update.txt; look at the tag's releases before anything is published"; exit 1; }"#,
+    r#"echo "the draft of $GITHUB_REF_NAME holds every file of the release and garim-update.txt""#,
 ];
 
 /// The Xcode every macOS job of `release.yml` selects: the one script line
@@ -5682,8 +5850,9 @@ const MACOS_SIGN_JOB_LINES: [&str; 12] = [
 ];
 
 /// `attach`'s draft check: exactly one release with the tag, and a draft
-/// (it never attaches to a published release).
-const FIND_DRAFT_SCRIPT: [&str; 13] = [
+/// (it never attaches to a published release); the tag's releases are left
+/// in `$RUNNER_TEMP/tagged.json` for the next step, which holds no token.
+const FIND_DRAFT_SCRIPT: [&str; 14] = [
     "set -euo pipefail",
     r#"releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100")"#,
     r#"tagged=$(jq -c --arg tag "$GITHUB_REF_NAME" '[.[] | select(.tag_name == $tag)]' <<< "$releases")"#,
@@ -5696,56 +5865,103 @@ const FIND_DRAFT_SCRIPT: [&str; 13] = [
     r#"echo "::error::the release of $GITHUB_REF_NAME is not a draft""#,
     "exit 1",
     "fi",
+    r#"printf '%s\n' "$tagged" > "$RUNNER_TEMP/tagged.json""#,
     r#"echo "the draft of $GITHUB_REF_NAME is the one release with the tag""#,
 ];
 
-/// `attach`'s upload: the four signed files, without `--clobber` (a second
-/// attach fails where it is seen).
-const ATTACH_SCRIPT: [&str; 8] = [
+/// The line every release job reads the workspace's version with.
+const VERSION_LINE: &str = "version=$(platform/macos/scripts/workspace-version.sh Cargo.toml)";
+
+/// `windows-setup`'s output as a step's `env:` entry: the SHA-256 of the
+/// Setup its installer tests built, which only that job's own step writes.
+const SETUP_SHA256_ENV: &str = "SETUP_SHA256: ${{ needs.windows-setup.outputs.setup_sha256 }}";
+
+/// `attach`'s check, without a token: the draft holds no file yet, and the
+/// downloaded files are exactly the release's, each with its `.sha256`, the
+/// Setup the one `windows-setup` hashed.
+const CHECK_FILES_SCRIPT: [&str; 4] = [
+    "set -euo pipefail",
+    VERSION_LINE,
+    r#"[[ $(scripts/check-draft.sh draft "$version" scripts/release-targets "$RUNNER_TEMP/tagged.json") == empty ]] || { echo "::error::the draft of $GITHUB_REF_NAME is not empty; nothing is attached"; exit 1; }"#,
+    r#"scripts/check-draft.sh files upload "$version" scripts/release-targets --built "windows-x64=$SETUP_SHA256""#,
+];
+
+/// `attach`'s upload: the checked files in one call, without `--clobber`
+/// (a second attach fails where it is seen).
+const ATTACH_SCRIPT: [&str; 4] = [
     "set -euo pipefail",
     "shopt -s nullglob",
-    "files=(signed/*)",
-    "if [[ ${#files[@]} != 4 ]]; then",
-    r#"echo "::error::${#files[@]} signed files were downloaded, not four""#,
-    "exit 1",
-    "fi",
+    "files=(upload/*)",
     r#"gh release upload --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "${files[@]}""#,
 ];
 
-/// `attach`'s read-back: still one release with the tag, a draft, holding
-/// exactly the four files, each uploaded.
-const READ_BACK_SCRIPT: [&str; 9] = [
+/// `attach`'s read-back: the tag's releases again, for the next step; it
+/// checks nothing itself.
+const READ_BACK_SCRIPT: [&str; 3] = [
     "set -euo pipefail",
     r#"releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100")"#,
-    r#"tagged=$(jq -c --arg tag "$GITHUB_REF_NAME" '[.[] | select(.tag_name == $tag)]' <<< "$releases")"#,
-    r#"names=$(printf '%s\n' signed/* | sed 's|^signed/||' | jq -R . | jq -sc sort)"#,
-    r#"if [[ $(jq --argjson names "$names" 'length == 1 and .[0].draft == true and ([.[0].assets[] | select(.state == "uploaded") | .name] | sort) == $names' <<< "$tagged") != true ]]; then"#,
-    r#"echo "::error::after the upload the draft of $GITHUB_REF_NAME does not hold exactly the four signed files, uploaded; look at the tag's releases before anything is published""#,
-    "exit 1",
-    "fi",
-    r#"echo "the four signed files are attached to the draft of $GITHUB_REF_NAME""#,
+    r#"jq -c --arg tag "$GITHUB_REF_NAME" '[.[] | select(.tag_name == $tag)]' <<< "$releases" > "$RUNNER_TEMP/tagged.json""#,
+];
+
+/// `attach`'s last check, without a token: the draft holds every file of
+/// the release, each uploaded.
+const CHECK_READ_BACK_SCRIPT: [&str; 4] = [
+    "set -euo pipefail",
+    VERSION_LINE,
+    r#"[[ $(scripts/check-draft.sh draft "$version" scripts/release-targets "$RUNNER_TEMP/tagged.json") == complete ]] || { echo "::error::after the upload the draft of $GITHUB_REF_NAME does not hold every file of the release, uploaded; look at the tag's releases before anything is published (docs/release.md: a partial draft)"; exit 1; }"#,
+    r#"echo "every file of the release is attached to the draft of $GITHUB_REF_NAME""#,
 ];
 
 /// The token's line in each step of `attach` that calls GitHub.
 const GH_TOKEN_ENV: &str = "GH_TOKEN: ${{ github.token }}";
 
-/// `attach`'s steps: the download, the draft check, the upload, the
-/// read-back. No `gh release edit`, no publishing call, no other action.
-const ATTACH_STEPS: [StepSpec; 4] = [
+/// The checkout of the release jobs that read the repository's scripts.
+const CHECKOUT_STEP: StepSpec = (
+    "- name: Check out",
+    &[],
+    &[
+        "uses: actions/checkout@",
+        "with:",
+        "persist-credentials: false",
+    ],
+);
+
+/// `attach`'s steps: the checkout (for the script and the list), the two
+/// downloads by name into one directory, the draft fetched with the token,
+/// the files checked without it, the upload, the read-back with the token
+/// and its check without it. No step that holds the token runs the check
+/// script; no `gh release edit`, no publishing call, no other action.
+const ATTACH_STEPS: [StepSpec; 8] = [
+    CHECKOUT_STEP,
     (
-        "- name: Download the signed image",
+        "- name: Download the signed macOS files",
         &[],
         &[
             "uses: actions/download-artifact@",
             "with:",
             "name: garim-macos-arm64-signed",
-            "path: signed",
+            "path: upload",
+        ],
+    ),
+    (
+        "- name: Download the Windows Setup",
+        &[],
+        &[
+            "uses: actions/download-artifact@",
+            "with:",
+            "name: archive-windows-x64",
+            "path: upload",
         ],
     ),
     (
         "- name: Find the draft",
         &FIND_DRAFT_SCRIPT,
         &["env:", GH_TOKEN_ENV],
+    ),
+    (
+        "- name: Check the files",
+        &CHECK_FILES_SCRIPT,
+        &["env:", SETUP_SHA256_ENV],
     ),
     (
         "- name: Attach the files",
@@ -5757,21 +5973,70 @@ const ATTACH_STEPS: [StepSpec; 4] = [
         &READ_BACK_SCRIPT,
         &["env:", GH_TOKEN_ENV],
     ),
+    (
+        "- name: Check the release read back",
+        &CHECK_READ_BACK_SCRIPT,
+        &[],
+    ),
 ];
 
 /// `attach`'s job-level code lines, in order, to its `steps:`: after the
-/// draft and the signed files, only on a tag's push, the one job of
-/// `release.yml` besides `publish` that may write, and only contents.
+/// draft, the signed macOS files, the Setup's job (whose output it compares
+/// with) and the check of the Setup's files, only on a tag's push, the one
+/// job of `release.yml` besides `publish` that may write, and only contents.
 const ATTACH_JOB_LINES: [&str; 9] = [
     "attach:",
-    "name: attach the signed files",
-    "needs: [publish, sign]",
+    "name: attach the release files",
+    "needs: [publish, sign, windows-setup, release-files]",
     PUBLISH_IF,
     "runs-on: ubuntu-24.04",
     "timeout-minutes: 10",
     "permissions:",
     "contents: write",
     "steps:",
+];
+
+/// `release-files`' job-level code lines, in order, to its `steps:`: after
+/// the Setup's job, on every run, reading only.
+const RELEASE_FILES_JOB_LINES: [&str; 8] = [
+    "release-files:",
+    "name: the release's Windows files",
+    "needs: windows-setup",
+    "runs-on: ubuntu-24.04",
+    "timeout-minutes: 10",
+    "permissions:",
+    "contents: read",
+    "steps:",
+];
+
+/// `release-files`' check: the Windows files of the artifact are exactly
+/// the release's, each `.sha256` right, the Setup the one `windows-setup`
+/// hashed. It runs on a manual run too, so the check is proved before a tag.
+const RELEASE_FILES_SCRIPT: [&str; 3] = [
+    "set -euo pipefail",
+    VERSION_LINE,
+    r#"scripts/check-draft.sh files upload "$version" scripts/release-targets --windows --built "windows-x64=$SETUP_SHA256""#,
+];
+
+/// `release-files`' steps: the checkout, the download by name, the check.
+/// No token, no upload.
+const RELEASE_FILES_STEPS: [StepSpec; 3] = [
+    CHECKOUT_STEP,
+    (
+        "- name: Download the Windows Setup",
+        &[],
+        &[
+            "uses: actions/download-artifact@",
+            "with:",
+            "name: archive-windows-x64",
+            "path: upload",
+        ],
+    ),
+    (
+        "- name: Check the Windows files",
+        &RELEASE_FILES_SCRIPT,
+        &["env:", SETUP_SHA256_ENV],
+    ),
 ];
 
 /// What is wrong with the job `key` of `workflow`: its job-level code lines
@@ -6055,20 +6320,19 @@ fn release_call_problems(workflow: &str) -> Vec<String> {
         .filter(|l| is_code(l) && code_of(l).contains("gh release"))
         .map(code_of)
         .collect();
-    if calls == [ATTACH_SCRIPT[7]] {
+    if calls == [ATTACH_SCRIPT[3]] {
         Vec::new()
     } else {
         vec![format!(
             "the lines that call `gh release` are {calls:?}, not only [`{}`]",
-            ATTACH_SCRIPT[7]
+            ATTACH_SCRIPT[3]
         )]
     }
 }
 
-/// `attach` is exactly its four steps (download, the draft check, the
-/// upload, the read-back) and the only job of `release.yml` that calls
-/// `gh release`: the draft gets exactly the signed files, by this job
-/// alone, and stays a draft.
+/// `attach` is exactly its eight steps and the only job of `release.yml`
+/// that calls `gh release`: the draft gets exactly the checked files, by
+/// this job alone, and stays a draft.
 #[test]
 fn the_attach_job_runs_exactly_these_steps() -> Result<(), Box<dyn std::error::Error>> {
     let good = release_text()?.replace("\r\n", "\n");
@@ -6080,7 +6344,10 @@ fn the_attach_job_runs_exactly_these_steps() -> Result<(), Box<dyn std::error::E
     assert_eq!(check(&good), Vec::<String>::new(), "release.yml");
 
     let edit = |from: &str, to: &str| replace_in_job(&good, "attach", from, to);
-    let upload = ATTACH_SCRIPT[7];
+    let upload = ATTACH_SCRIPT[3];
+    let files = "the step `- name: Check the files` is not";
+    let built = r#" --built "windows-x64=$SETUP_SHA256""#;
+    let hex = "0123456789abcdef".repeat(4);
     let failing = [
         (
             edit(upload, &format!("{upload} --clobber")),
@@ -6107,14 +6374,17 @@ fn the_attach_job_runs_exactly_these_steps() -> Result<(), Box<dyn std::error::E
             "the job `attach`'s job-level lines are",
         ),
         (
-            edit("    needs: [publish, sign]\n", "    needs: [publish]\n"),
+            edit(
+                "    needs: [publish, sign, windows-setup, release-files]\n",
+                "    needs: [publish, sign]\n",
+            ),
             "the job `attach`'s job-level lines are",
         ),
         (
             // `attach` is the file's last job; the text has no final line
             // break.
             format!("{good}\n      - run: true\n"),
-            "`attach` has 5 steps, not 4",
+            "`attach` has 9 steps, not 8",
         ),
         (
             replace_in_job(
@@ -6125,8 +6395,279 @@ fn the_attach_job_runs_exactly_these_steps() -> Result<(), Box<dyn std::error::E
             ),
             "the lines that call `gh release` are",
         ),
+        // The hash compared must be `windows-setup`'s own output, never
+        // another job's or a literal.
+        (
+            edit(
+                SETUP_SHA256_ENV,
+                &SETUP_SHA256_ENV.replace("needs.windows-setup.", "needs.release-files."),
+            ),
+            files,
+        ),
+        (
+            edit(
+                SETUP_SHA256_ENV,
+                &SETUP_SHA256_ENV.replace("needs.windows-setup.", "needs.macos-dmg."),
+            ),
+            files,
+        ),
+        (
+            edit(SETUP_SHA256_ENV, &format!("SETUP_SHA256: {hex}")),
+            files,
+        ),
+        (edit(built, ""), files),
+        // The read-back and its check merged: the token would reach the
+        // check script.
+        (
+            edit(
+                "      - name: Check the release read back\n        run: |\n          set -euo pipefail\n",
+                "",
+            ),
+            "`attach` has 7 steps, not 8",
+        ),
+        (
+            edit(
+                "      - name: Attach the files\n",
+                "      - run: true\n      - name: Attach the files\n",
+            ),
+            "`attach` has 9 steps, not 8",
+        ),
     ];
     assert_cases(check, std::slice::from_ref(&good), &failing);
+    Ok(())
+}
+
+/// `release-files` runs on every run (a manual one too) and only reads and
+/// checks: no token, no write, no upload, and the hash it compares with is
+/// `windows-setup`'s own output.
+#[test]
+fn the_release_files_job_only_reads_and_checks() -> Result<(), Box<dyn std::error::Error>> {
+    let good = release_text()?.replace("\r\n", "\n");
+    let check = |w: &str| {
+        pinned_job_problems(
+            w,
+            "release-files",
+            &RELEASE_FILES_JOB_LINES,
+            &RELEASE_FILES_STEPS,
+        )
+    };
+    assert_eq!(check(&good), Vec::<String>::new(), "release.yml");
+
+    let edit = |from: &str, to: &str| replace_in_job(&good, "release-files", from, to);
+    let step = "the step `- name: Check the Windows files` is not";
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let failing = [
+        (
+            edit("      contents: read\n", "      contents: write\n"),
+            "the job `release-files`'s job-level lines are",
+        ),
+        (edit(r#" --built "windows-x64=$SETUP_SHA256""#, ""), step),
+        (
+            edit(
+                SETUP_SHA256_ENV,
+                "SETUP_SHA256: ${{ needs.macos-dmg.outputs.bundle_sha256 }}",
+            ),
+            step,
+        ),
+        (
+            edit(
+                &format!("          {SETUP_SHA256_ENV}\n"),
+                &format!("          {SETUP_SHA256_ENV}\n          {GH_TOKEN_ENV}\n"),
+            ),
+            step,
+        ),
+        (
+            edit(
+                "      - name: Check the Windows files\n",
+                &format!(
+                    "      - uses: actions/upload-artifact@{sha} # v7.0.2\n        with:\n          name: x\n          path: upload\n      - name: Check the Windows files\n"
+                ),
+            ),
+            "`release-files` has 4 steps, not 3",
+        ),
+        (
+            edit("    needs: windows-setup\n", "    needs: tag\n"),
+            "the job `release-files`'s job-level lines are",
+        ),
+    ];
+    assert_cases(check, std::slice::from_ref(&good), &failing);
+    Ok(())
+}
+
+/// What `attach` waits for, as a set: the draft, the signed macOS files,
+/// the Setup's job (whose output it compares the downloaded Setup with) and
+/// the check of the Setup's files.
+const ATTACH_NEEDS: [&str; 4] = ["publish", "sign", "windows-setup", "release-files"];
+
+/// What could let `publish` or `attach` run after a job they need failed,
+/// timed out or was cancelled, or without one of them: a job-level `if:`
+/// not exactly [`PUBLISH_IF`] (a status function such as `always()` or
+/// `!cancelled()` would run them anyway), continued on a deeper line;
+/// `needs` not exactly [`PUBLISH_NEEDS`] and [`ATTACH_NEEDS`]; or a job
+/// `publish` needs with a job-level `if:` or `continue-on-error:` (a
+/// [`skips`] key), which would hide that build's failure from `publish`,
+/// or whose `steps:` is not at the jobs' key indentation (keys indented
+/// deeper would escape that reading).
+fn status_function_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut problems = Vec::new();
+    for (key, want) in [
+        ("publish", &PUBLISH_NEEDS[..]),
+        ("attach", &ATTACH_NEEDS[..]),
+    ] {
+        let Some((at, job)) = job_by_key(&lines, key) else {
+            problems.push(format!("no job has the key `{key}`"));
+            continue;
+        };
+        let ifs: Vec<&str> = blocks_at(&job[1..], at + 2)
+            .into_iter()
+            .filter(|b| code_of(b[0]).starts_with("if:"))
+            .flat_map(|b| b.iter().filter(|l| is_code(l)).map(|l| code_of(l)))
+            .collect();
+        if ifs != [PUBLISH_IF] {
+            problems.push(format!(
+                "the job `{key}`'s job-level `if:` is {ifs:?}, not [`{PUBLISH_IF}`]"
+            ));
+        }
+        let needs: Option<std::collections::BTreeSet<&str>> =
+            job_needs(job, at).map(|n| n.into_iter().collect());
+        let want: std::collections::BTreeSet<&str> = want.iter().copied().collect();
+        if needs.as_ref() != Some(&want) {
+            problems.push(format!("the job `{key}` needs {needs:?}, not {want:?}"));
+        }
+    }
+    // None of the jobs `publish` needs has a job-level `if:` or
+    // `continue-on-error:` today; either would let a build that did not
+    // pass leave `publish` to run.
+    for key in PUBLISH_NEEDS {
+        let Some((at, job)) = job_by_key(&lines, key) else {
+            problems.push(format!("no job has the key `{key}`"));
+            continue;
+        };
+        let keys = keys_at(job, at + 2);
+        if !keys.contains(&"steps:") {
+            problems.push(format!(
+                "the job `{key}` has no `steps:` at the jobs' indentation"
+            ));
+        }
+        let found: Vec<&str> = keys.into_iter().filter(|k| skips(k)).collect();
+        if !found.is_empty() {
+            problems.push(format!(
+                "the job `{key}`, which `publish` needs, has {found:?}"
+            ));
+        }
+    }
+    problems
+}
+
+/// With the implicit `success()`, a failed, timed-out or cancelled
+/// `windows-setup`, `release-files` or `macos-dmg` skips `publish`, so a
+/// refusal leaves no draft (measured in run 50732927175); `attach` likewise.
+#[test]
+fn publish_and_attach_carry_no_status_function() -> Result<(), Box<dyn std::error::Error>> {
+    let good = release_text()?.replace("\r\n", "\n");
+    assert_eq!(status_function_problems(&good), Vec::<String>::new());
+
+    let guard = format!("    {PUBLISH_IF}\n");
+    let failing = [
+        (
+            replace_in_job(&good, "attach", &guard, "    if: always()\n"),
+            "the job `attach`'s job-level `if:` is [\"if: always()\"]",
+        ),
+        (
+            replace_in_job(&good, "publish", &guard, "    if: '!cancelled()'\n"),
+            "the job `publish`'s job-level `if:` is [\"if: '!cancelled()'\"]",
+        ),
+        (
+            replace_in_job(
+                &good,
+                "attach",
+                &guard,
+                &format!("{guard}      || always()\n"),
+            ),
+            "the job `attach`'s job-level `if:` is",
+        ),
+        (
+            replace_in_job(
+                &good,
+                "attach",
+                "    needs: [publish, sign, windows-setup, release-files]\n",
+                "    needs: [publish, sign, release-files]\n",
+            ),
+            "the job `attach` needs Some({\"publish\", \"release-files\", \"sign\"})",
+        ),
+        (
+            replace_in_job(
+                &good,
+                "publish",
+                "    needs: [macos-dmg, windows-setup, release-files]\n",
+                "    needs: [macos-dmg, windows-setup]\n",
+            ),
+            "the job `publish` needs Some({\"macos-dmg\", \"windows-setup\"})",
+        ),
+        // A needed job that hides its failure would let the draft be made
+        // without that build.
+        (
+            replace_in_job(
+                &good,
+                "macos-dmg",
+                "    timeout-minutes: 15\n",
+                "    timeout-minutes: 15\n    continue-on-error: true\n",
+            ),
+            "the job `macos-dmg`, which `publish` needs, has [\"continue-on-error: true\"]",
+        ),
+        (
+            replace_in_job(
+                &good,
+                "release-files",
+                "    timeout-minutes: 10\n",
+                "    timeout-minutes: 10\n    if: false\n",
+            ),
+            "the job `release-files`, which `publish` needs, has [\"if: false\"]",
+        ),
+        (
+            replace_in_job(
+                &good,
+                "windows-setup",
+                "    timeout-minutes: 60\n",
+                "    timeout-minutes: 60\n    continue-on-error: true\n",
+            ),
+            "the job `windows-setup`, which `publish` needs, has [\"continue-on-error: true\"]",
+        ),
+        // A job whose keys sit deeper than the jobs' indentation would
+        // hide them from the check above.
+        (
+            replace_in_job(&good, "macos-dmg", "\n    ", "\n      "),
+            "the job `macos-dmg` has no `steps:` at the jobs' indentation",
+        ),
+    ]
+    .into_iter()
+    .chain(
+        // YAML reads a quoted key, or one with a space before its colon,
+        // as the same key.
+        [("macos-dmg", "15"), ("windows-setup", "60")]
+            .into_iter()
+            .flat_map(|(key, minutes)| {
+                let timeout = format!("    timeout-minutes: {minutes}\n");
+                ["\"continue-on-error\": true", "'if': always()", "if : x"].map(|form| {
+                    (
+                        replace_in_job(&good, key, &timeout, &format!("{timeout}    {form}\n")),
+                        if key == "macos-dmg" {
+                            "the job `macos-dmg`, which `publish` needs, has"
+                        } else {
+                            "the job `windows-setup`, which `publish` needs, has"
+                        },
+                    )
+                })
+            }),
+    )
+    .collect::<Vec<_>>();
+    assert_cases(
+        status_function_problems,
+        std::slice::from_ref(&good),
+        &failing,
+    );
     Ok(())
 }
 
@@ -6532,7 +7073,7 @@ fn the_signing_workflow_checks_the_tag_before_the_key() -> Result<(), Box<dyn st
                 "        id: draft\n",
                 "        id: draft\n        continue-on-error: true\n",
             ),
-            "the step `- name: the draft and its update file` of `check` has `continue-on-error: true`",
+            "the step `- name: Check the draft` of `check` has `continue-on-error: true`",
         ),
         (
             good.replacen(
@@ -6696,11 +7237,11 @@ fn run_range(step: &[&str]) -> std::ops::Range<usize> {
 /// What in the signing workflow could let an expression reach a shell:
 /// a line with `${{` that is not one of [`SIGN_EXPRESSION_LINES`] or one
 /// that occurs another number of times; the word `inputs` outside the
-/// `on:` block other than once, or `github.event` anywhere; `${{` in a
-/// `run:` value. And for the input itself: [`INPUT_ENV`] not in exactly
-/// one step `env:` of `check`, that step's first use of `ZIP_SHA256` not
-/// [`INPUT_CHECK`], the step with a `shell:`, or `ZIP_SHA256` named
-/// outside that step.
+/// `on:` block other than once per input, or `github.event` anywhere;
+/// `${{` in a `run:` value. And for each input ([`INPUTS`]): its `env:`
+/// line not in exactly one step `env:` of `check`, that step's first use
+/// of its variable not its check, the step with a `shell:`, or the
+/// variable named outside that step.
 fn sign_input_problems(workflow: &str) -> Vec<String> {
     let lines = workflow_lines(workflow);
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
@@ -6717,9 +7258,10 @@ fn sign_input_problems(workflow: &str) -> Vec<String> {
         .filter(|i| !on.as_ref().is_some_and(|on| on.contains(i)))
         .map(|i| whole_words(&lines[i].to_lowercase(), "inputs"))
         .sum();
-    if words != 1 {
+    if words != INPUTS.len() {
         problems.push(format!(
-            "the word `inputs` occurs {words} times outside `on:`, not once"
+            "the word `inputs` occurs {words} times outside `on:`, not once per input ({})",
+            INPUTS.len()
         ));
     }
     let events: usize = lines
@@ -6764,43 +7306,59 @@ fn expression_problems(lines: &[&str]) -> Vec<String> {
     problems
 }
 
-/// The checks of [`sign_input_problems`] on the step that gets the input.
+/// The inputs, each as its `env:` line, its variable and the code lines of
+/// its first use in its step.
+const INPUTS: [(&str, &str, &[&str]); 2] = [
+    (INPUT_ENV, "ZIP_SHA256", &INPUT_CHECK),
+    (SETUP_INPUT_ENV, "SETUP_X64_SHA256", &SETUP_INPUT_CHECK),
+];
+
+/// The checks of [`sign_input_problems`] on the step that gets the inputs:
+/// each input's `env:` line in exactly one step `env:` of `check`, its first
+/// use there its check, the step without `shell:`, and its variable named
+/// nowhere else.
 fn input_step_problems(lines: &[&str]) -> Vec<String> {
-    let holders: Vec<&[&str]> = job_by_key(lines, "check").map_or_else(Vec::new, |(at, job)| {
-        job_steps(job, at)
-            .into_iter()
-            .filter(|s| {
-                child(s, indent(s[0]) + 2, "env:")
-                    .is_some_and(|env| env[1..].iter().any(|l| code_of(l) == INPUT_ENV))
-            })
-            .collect()
-    });
-    let [step] = holders[..] else {
-        return vec![format!(
-            "`{INPUT_ENV}` is in {} step `env:` blocks of `check`, not one",
-            holders.len()
-        )];
-    };
     let mut problems = Vec::new();
-    let body = run_body(step).unwrap_or_default();
-    let code: Vec<&str> = body
-        .iter()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .collect();
-    let first = code.iter().position(|l| l.contains("ZIP_SHA256"));
-    if first.and_then(|f| code.get(f..f + INPUT_CHECK.len())) != Some(&INPUT_CHECK[..]) {
-        problems.push(format!(
-            "the first use of `ZIP_SHA256` in its step is not {INPUT_CHECK:?}"
-        ));
-    }
-    if step_keys(step).iter().any(|k| k.starts_with("shell:")) {
-        problems.push("the input's step has `shell:`".to_owned());
-    }
-    let in_step = step.iter().filter(|l| l.contains("ZIP_SHA256")).count();
-    let in_file = lines.iter().filter(|l| l.contains("ZIP_SHA256")).count();
-    if in_step != in_file {
-        problems.push("`ZIP_SHA256` is named outside the step that checks it".to_owned());
+    for (env, variable, check) in INPUTS {
+        let holders: Vec<&[&str]> =
+            job_by_key(lines, "check").map_or_else(Vec::new, |(at, job)| {
+                job_steps(job, at)
+                    .into_iter()
+                    .filter(|s| {
+                        child(s, indent(s[0]) + 2, "env:")
+                            .is_some_and(|e| e[1..].iter().any(|l| code_of(l) == env))
+                    })
+                    .collect()
+            });
+        let [step] = holders[..] else {
+            problems.push(format!(
+                "`{env}` is in {} step `env:` blocks of `check`, not one",
+                holders.len()
+            ));
+            continue;
+        };
+        let body = run_body(step).unwrap_or_default();
+        let code: Vec<&str> = body
+            .iter()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        let first = code.iter().position(|l| l.contains(variable));
+        if first.and_then(|f| code.get(f..f + check.len())) != Some(check) {
+            problems.push(format!(
+                "the first use of `{variable}` in its step is not {check:?}"
+            ));
+        }
+        if step_keys(step).iter().any(|k| k.starts_with("shell:")) {
+            problems.push("the input's step has `shell:`".to_owned());
+        }
+        let in_step = step.iter().filter(|l| l.contains(variable)).count();
+        let in_file = lines.iter().filter(|l| l.contains(variable)).count();
+        if in_step != in_file {
+            problems.push(format!(
+                "`{variable}` is named outside the step that checks it"
+            ));
+        }
     }
     problems
 }
@@ -6812,7 +7370,7 @@ fn input_step_problems(lines: &[&str]) -> Vec<String> {
 fn the_input_reaches_a_shell_only_checked() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(
         SIGN_EXPRESSION_LINES.iter().map(|(_, n)| n).sum::<usize>(),
-        18
+        22
     );
     let workflow = repo_lines(SIGN_WORKFLOW)?.join("\n");
     let problems = sign_input_problems(&workflow);
@@ -6823,7 +7381,7 @@ fn the_input_reaches_a_shell_only_checked() -> Result<(), Box<dyn std::error::Er
     let not_listed = "holds an expression not in SIGN_EXPRESSION_LINES";
     let in_run = "has an expression in its `run:`";
     let first_use = "the first use of `ZIP_SHA256`";
-    let two_words = "the word `inputs` occurs 2 times";
+    let two_words = "the word `inputs` occurs 3 times";
     let checkout = "        with:\n          persist-credentials: false\n";
     let failing = [
         (
@@ -6871,6 +7429,23 @@ fn the_input_reaches_a_shell_only_checked() -> Result<(), Box<dyn std::error::Er
                 &format!("    timeout-minutes: 15\n    env:\n      {INPUT_ENV}\n"),
             ),
             "is in 0 step `env:` blocks of `check`",
+        ),
+        (
+            good.replace(
+                &format!("          {}\n", SETUP_INPUT_CHECK[0]),
+                &format!(
+                    "          echo \"$SETUP_X64_SHA256\"\n          {}\n",
+                    SETUP_INPUT_CHECK[0]
+                ),
+            ),
+            "the first use of `SETUP_X64_SHA256`",
+        ),
+        (
+            good.replace(
+                "      - name: the update key is in the repository\n",
+                "      - name: the update key is in the repository\n        env:\n          SETUP_X64_SHA256: x\n",
+            ),
+            "`SETUP_X64_SHA256` is named outside the step that checks it",
         ),
         (
             good.replace(
@@ -6949,7 +7524,7 @@ fn asset_name_problems(release_sh: &str, workflow: &str) -> Vec<String> {
     let lines = workflow_lines(workflow);
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
     let names: Vec<String> = job_by_key(&lines, "check")
-        .and_then(|(at, job)| named_step(&job_steps(job, at), "the draft and its update file"))
+        .and_then(|(at, job)| named_step(&job_steps(job, at), "Check the draft"))
         .map_or_else(Vec::new, |step| {
             step_code(step)
                 .into_iter()
@@ -7025,7 +7600,7 @@ fn check_job_problems(workflow: &str) -> Vec<String> {
     steps_problems("check", &job_steps(job, at), &CHECK_STEPS)
 }
 
-/// `check` is exactly its four steps, so no comparison can be dropped and
+/// `check` is exactly its five steps, so no comparison can be dropped and
 /// no other action can be added.
 #[test]
 fn the_check_job_is_exactly_these_steps() -> Result<(), Box<dyn std::error::Error>> {
@@ -7036,40 +7611,28 @@ fn the_check_job_is_exactly_these_steps() -> Result<(), Box<dyn std::error::Erro
     let good = sign_update_fixture();
     let sha = "0123456789abcdef0123456789abcdef01234567";
     let line = |l: &str| format!("          {l}\n");
-    let draft = "the step `- name: the draft and its update file` is not";
+    let draft = "the step `- name: Check the draft` is not";
     let failing = [
-        (
-            good.replace(&line(r#"if [[ $sha256 != "$ZIP_SHA256" ]]; then"#), ""),
-            draft,
-        ),
+        (good.replace(&line(CHECK_DRAFT_SCRIPT[10]), ""), draft),
+        (good.replace(&line(SETUP_INPUT_CHECK[0]), ""), draft),
         (
             good.replace(
-                &line(r#"if [[ $listed_digest != "sha256:$sha256" ]]; then"#),
-                "",
+                r#"asset "$name" "$ZIP_SHA256""#,
+                r#"asset "$name" "$(sha256sum "$RUNNER_TEMP/assets/$name" | cut -c1-64)""#,
             ),
             draft,
         ),
+        (good.replace(") == complete ]]", ") != empty ]]"), draft),
         (
-            good.replace(&line(r#"if [[ $size != "$listed_size" ]]; then"#), ""),
-            draft,
-        ),
-        (
-            good.replacen(&line("if [[ $count != 1 ]]; then"), "", 1),
-            draft,
-        ),
-        (
-            good.replace(
-                &line(r#"if [[ $(jq -r .draft <<< "$release") != true ]]; then"#),
-                "",
-            ),
-            draft,
+            good.replace(&line(FETCH_DRAFT_SCRIPT[5]), ""),
+            "the step `- name: Fetch the draft` is not",
         ),
         (
             good.replace(
                 "  sign:\n",
                 &format!("      - uses: some/action@{sha} # v1\n  sign:\n"),
             ),
-            "`check` has 5 steps, not 4",
+            "`check` has 6 steps, not 5",
         ),
     ];
     assert_cases(check_job_problems, std::slice::from_ref(&good), &failing);
@@ -7086,19 +7649,19 @@ fn upload_job_problems(workflow: &str) -> Vec<String> {
     };
     let steps = job_steps(job, at);
     let mut problems = steps_problems("upload", &steps, &UPLOAD_STEPS);
-    let with = steps.first().map_or_else(Vec::new, |s| step_with(s));
+    let with = steps.get(1).map_or_else(Vec::new, |s| step_with(s));
     if with != ["name: update-manifest", "path: artifacts"] {
         problems.push(format!("`upload`'s download has `with:` {with:?}"));
     }
     problems
 }
 
-/// `upload` is exactly its two steps: it attaches only after it has
-/// checked the draft again, and checks after the upload that the manifest
-/// is on that draft.
+/// `upload` is exactly its four steps: it attaches only after it has
+/// checked the draft and every update file again, and checks after the
+/// upload that the manifest is on that draft and the draft is complete.
 #[test]
 fn the_upload_job_is_exactly_these_steps() -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(UPLOAD_SCRIPT[1..8], CHECK_DRAFT_SCRIPT[6..13]);
+    assert_eq!(UPLOAD_SCRIPT[1..3], FETCH_DRAFT_SCRIPT[1..3]);
     let workflow = repo_lines(SIGN_WORKFLOW)?.join("\n");
     let problems = upload_job_problems(&workflow);
     assert!(problems.is_empty(), "{SIGN_WORKFLOW}: {problems:?}");
@@ -7108,7 +7671,7 @@ fn the_upload_job_is_exactly_these_steps() -> Result<(), Box<dyn std::error::Err
     let line = |l: &str| format!("          {l}\n");
     let upload = r#"gh release upload --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" artifacts/garim-update.txt"#;
     let attach = "the step `- name: attach garim-update.txt to the draft` is not";
-    let after_check = UPLOAD_SCRIPT[23];
+    let after_check = UPLOAD_AFTER_CHECK;
     // `upload`'s copy of the count, the file's last.
     let count = line(UPLOAD_SCRIPT[4]);
     let without_count = good.rfind(&count).map_or_else(String::new, |at| {
@@ -7126,7 +7689,7 @@ fn the_upload_job_is_exactly_these_steps() -> Result<(), Box<dyn std::error::Err
         ),
         (
             format!("{good}      - uses: some/action@{sha} # v1\n"),
-            "`upload` has 3 steps, not 2",
+            "`upload` has 5 steps, not 4",
         ),
         (good.replace(&line(UPLOAD_SCRIPT[9]), ""), attach),
         (good.replace(&line(after_check), ""), attach),
@@ -7138,8 +7701,87 @@ fn the_upload_job_is_exactly_these_steps() -> Result<(), Box<dyn std::error::Err
             good.replace("          path: artifacts\n", "          path: .\n"),
             "`upload`'s download has `with:`",
         ),
+        (good.replace(&line(UPLOAD_SCRIPT[23]), ""), attach),
+        (
+            good.replace(") == complete-with-manifest ]]", ") == complete ]]"),
+            "the step `- name: Check the draft read back` is not",
+        ),
     ];
     assert_cases(upload_job_problems, std::slice::from_ref(&good), &failing);
+    Ok(())
+}
+
+/// What is wrong with the signing workflow's inputs against the list: the
+/// `<name>_sha256:` keys of its `on:` block not exactly `zip_sha256` and
+/// one `setup_<arch>_sha256` per listed `windows-<arch>`, in list order.
+fn sign_input_list_problems(workflow: &str, list: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some(on) = top_block(&lines, "on:") else {
+        return vec!["the workflow has no `on:` block".to_owned()];
+    };
+    let found: Vec<String> = code_lines(on)
+        .into_iter()
+        .filter(|c| c.ends_with("_sha256:"))
+        .map(str::to_owned)
+        .collect();
+    let list = list.replace("\r\n", "\n");
+    let expected: Vec<String> = std::iter::once("zip_sha256:".to_owned())
+        .chain(
+            list.lines()
+                .filter_map(|l| l.strip_prefix("windows-"))
+                .map(|a| format!("setup_{a}_sha256:")),
+        )
+        .collect();
+    if found == expected {
+        Vec::new()
+    } else {
+        vec![format!(
+            "the signing workflow's inputs are {found:?}, not {expected:?}"
+        )]
+    }
+}
+
+/// The signing workflow takes one hash per released update file: the zip's
+/// and one per listed Windows Setup, and none for a target the list does
+/// not name.
+#[test]
+fn sign_update_inputs_follow_the_release_targets() -> Result<(), Box<dyn std::error::Error>> {
+    let workflow = repo_lines(SIGN_WORKFLOW)?.join("\n");
+    let list = repo_text("scripts/release-targets")?;
+    assert_eq!(
+        sign_input_list_problems(&workflow, &list),
+        Vec::<String>::new()
+    );
+
+    let good = sign_update_fixture();
+    let listed = "macos-arm64\nwindows-x64\n";
+    let inputs = "the signing workflow's inputs are";
+    for (workflow, list, expected) in [
+        (good.clone(), listed, None),
+        (
+            good.clone(),
+            "macos-arm64\nwindows-x64\nwindows-arm64\n",
+            Some(inputs),
+        ),
+        (good.clone(), "macos-arm64\n", Some(inputs)),
+        (
+            good.replace("setup_x64_sha256:", "setup_arm64_sha256:"),
+            listed,
+            Some(inputs),
+        ),
+    ] {
+        for w in [workflow.clone(), workflow.replace('\n', "\r\n")] {
+            let problems = sign_input_list_problems(&w, list);
+            match expected {
+                None => assert!(problems.is_empty(), "{list:?}: {problems:?}"),
+                Some(e) => assert!(
+                    problems.iter().any(|p| p.contains(e)),
+                    "{list:?}: {problems:?}"
+                ),
+            }
+        }
+    }
     Ok(())
 }
 
@@ -7205,7 +7847,30 @@ fn the_windows_setup_job_skips_no_step() -> Result<(), Box<dyn std::error::Error
             ),
             "the job `windows-setup` has `if: false`",
         ),
-    ];
+    ]
+    .into_iter()
+    .chain(
+        // YAML reads a quoted key, or one with a space before its colon,
+        // as the same key: at step level and at job level.
+        ["\"continue-on-error\": true", "'if': always()", "if : x"]
+            .into_iter()
+            .flat_map(|form| {
+                [
+                    (
+                        real.replace(fetch, &format!("{fetch}        {form}\n")),
+                        "the step `- name: fetch ONNX Runtime` has",
+                    ),
+                    (
+                        real.replace(
+                            "    timeout-minutes: 60\n",
+                            &format!("    timeout-minutes: 60\n    {form}\n"),
+                        ),
+                        "the job `windows-setup` has",
+                    ),
+                ]
+            }),
+    )
+    .collect::<Vec<_>>();
     assert_cases(windows_setup_skip_problems, &[real], &failing);
     Ok(())
 }
@@ -7276,11 +7941,13 @@ fn the_windows_setup_job_fails_without_arm64x() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
-/// The two rows of `windows-setup`'s matrix, compared without whitespace.
-const WINDOWS_SETUP_ROWS: [&str; 2] = [
-    "- { os: windows-latest, arch: x64, rid: win-x64, triple: x86_64-pc-windows-msvc }",
-    "- { os: windows-11-arm, arch: arm64, rid: win-arm64, triple: aarch64-pc-windows-msvc }",
-];
+/// The rows of `windows-setup`'s matrix, compared without whitespace: one
+/// per released Windows target ([`release_target_problems`] ties them to
+/// `scripts/release-targets`). The ARM64 Setup is built and tested by
+/// `ci.yml`'s installer job, not here
+/// (`the_ci_installer_job_builds_the_arm64_setup`).
+const WINDOWS_SETUP_ROWS: [&str; 1] =
+    ["- { os: windows-latest, arch: x64, rid: win-x64, triple: x86_64-pc-windows-msvc }"];
 
 /// The host build's first line: it prints the host `rustc -vV` reports and
 /// stops unless it is the row's `triple`.
@@ -7328,16 +7995,18 @@ fn windows_setup_matrix_problems(workflow: &str) -> Vec<String> {
 }
 
 #[test]
-fn the_windows_setup_matrix_is_the_two_rows() -> Result<(), Box<dyn std::error::Error>> {
+fn the_windows_setup_matrix_is_the_released_rows() -> Result<(), Box<dyn std::error::Error>> {
     let real = release_text()?;
+    let x64 = "          - { os: windows-latest, arch: x64,   rid: win-x64,   triple: x86_64-pc-windows-msvc }\n";
     let arm = "          - { os: windows-11-arm, arch: arm64, rid: win-arm64, triple: aarch64-pc-windows-msvc }\n";
     let build = "          cargo build --release --locked -p garim-app\n";
     let check = format!("          {HOST_CHECK_LINE}\n");
     let rows = "the matrix rows are";
     let host = "the host build's first line";
     let failing = [
-        (real.replace(arm, ""), rows),
-        (real.replace("rid: win-arm64", "rid: win-x64"), rows),
+        (real.replace(x64, &format!("{x64}{arm}")), rows),
+        (real.replace(x64, ""), rows),
+        (real.replace("rid: win-x64", "rid: win-arm64"), rows),
         (real.replace(&check, ""), host),
         (
             real.replace(&check, "")
@@ -7370,19 +8039,34 @@ fn the_windows_setup_matrix_is_the_two_rows() -> Result<(), Box<dyn std::error::
 /// The installer tests' line: it writes the setup program the upload takes.
 const WINDOWS_SETUP_TESTS: &str = r#"run: scripts/tests/installer.tests.ps1 -Arch ${{ matrix.arch }} -SourceUrl "${{ github.server_url }}/${{ github.repository }}""#;
 
-/// The upload's name. The setup programs are a workflow artifact of every
-/// run, built and tested as a check; `publish` does not attach them.
+/// The upload's name: `archive-windows-<arch>`, which `release-files` and
+/// `attach` download by name.
 const WINDOWS_SETUP_ARTIFACT: &str = "name: archive-windows-${{ matrix.arch }}";
 
 /// Where the installer tests leave the setup program they ran.
 const WINDOWS_SETUP_UPLOAD: &str =
-    "path: ${{ runner.temp }}/garim-installer/release/garim-*-windows-*-setup.exe";
+    "${{ runner.temp }}/garim-installer/release/garim-*-windows-*-setup.exe";
+
+/// The upload's lines after its `- uses:` line: the Setup and the
+/// `.sha256` the hash step wrote beside it, failing on no file.
+const WINDOWS_SETUP_UPLOAD_LINES: [&str; 6] = [
+    "with:",
+    WINDOWS_SETUP_ARTIFACT,
+    "path: |",
+    WINDOWS_SETUP_UPLOAD,
+    "${{ runner.temp }}/garim-installer/release/garim-*-windows-*-setup.exe.sha256",
+    "if-no-files-found: error",
+];
+
+/// The step between the installer tests and the upload.
+const SETUP_HASH_STEP: &str = "- name: the release Setup's SHA-256 (the sign-update input)";
 
 /// What could publish a setup program the installer tests did not run: not
-/// exactly one upload, as the job's last step, directly after a step whose
-/// `run:` is [`WINDOWS_SETUP_TESTS`] with no `env:`; an upload not of
-/// [`WINDOWS_SETUP_UPLOAD`] as [`WINDOWS_SETUP_ARTIFACT`] failing on no file; or
-/// a code line that calls the packaging script itself.
+/// exactly one upload, as the job's last step, directly after the hash step
+/// ([`SETUP_HASH_STEP`]) that comes directly after a step whose `run:` is
+/// [`WINDOWS_SETUP_TESTS`] with no `env:`; an upload whose lines are not
+/// [`WINDOWS_SETUP_UPLOAD_LINES`]; or a code line that calls the packaging
+/// script itself.
 fn windows_setup_upload_problems(workflow: &str) -> Vec<String> {
     let lines = workflow_lines(workflow);
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
@@ -7395,24 +8079,29 @@ fn windows_setup_upload_problems(workflow: &str) -> Vec<String> {
         .collect();
     let mut problems = Vec::new();
     match uploads[..] {
-        [u] if u > 0 && u + 1 == steps.len() => {
-            let tests = step_keys(steps[u - 1]);
+        [u] if u > 1 && u + 1 == steps.len() => {
+            let hash = step_code(steps[u - 1])[0];
+            if hash != SETUP_HASH_STEP {
+                problems.push(format!(
+                    "the step before the upload is `{hash}`, not `{SETUP_HASH_STEP}`"
+                ));
+            }
+            let tests = step_keys(steps[u - 2]);
             if !tests.contains(&WINDOWS_SETUP_TESTS) || tests.iter().any(|k| k.starts_with("env:"))
             {
                 problems.push(format!(
-                    "the step before the upload has {tests:?}, not `{WINDOWS_SETUP_TESTS}` without `env:`"
+                    "the step two before the upload has {tests:?}, not `{WINDOWS_SETUP_TESTS}` without `env:`"
                 ));
             }
-            let with = step_with(steps[u]);
-            if !(with.contains(&WINDOWS_SETUP_UPLOAD)
-                && with.contains(&WINDOWS_SETUP_ARTIFACT)
-                && with.contains(&"if-no-files-found: error"))
-            {
-                problems.push(format!("the upload's `with:` is {with:?}"));
+            let mut wanted = WINDOWS_SETUP_UPLOAD_LINES.to_vec();
+            wanted.sort_unstable();
+            let found = step_other_lines(steps[u]);
+            if found != wanted {
+                problems.push(format!("the upload's lines are {found:?}, not {wanted:?}"));
             }
         }
         _ => problems.push(format!(
-            "the job uploads at steps {uploads:?} of {}, not once as its last step after the tests",
+            "the job uploads at steps {uploads:?} of {}, not once as its last step after the tests and the hash",
             steps.len()
         )),
     }
@@ -7436,15 +8125,20 @@ fn the_windows_setup_job_uploads_what_its_tests_ran() -> Result<(), Box<dyn std:
     let start = real
         .find(&tests_step)
         .ok_or("no tests step in release.yml")?;
-    let upload_at = start + tests_step.len();
+    let upload_at = real[start..]
+        .find("      - uses: actions/upload-artifact@")
+        .ok_or("no upload after the tests step")?
+        + start;
     let upload_len = real[upload_at..]
         .find("\n\n")
         .ok_or("no blank line after the upload")?
         + 1;
     let upload = &real[upload_at..upload_at + upload_len];
-    let path_line = format!("          {WINDOWS_SETUP_UPLOAD}\n");
-    let before = "the step before the upload has";
-    let with = "the upload's `with:` is";
+    let path_line = format!("            {WINDOWS_SETUP_UPLOAD}\n");
+    let sums_line = format!("            {}\n", WINDOWS_SETUP_UPLOAD_LINES[4]);
+    let hash = "the step before the upload is";
+    let tests = "the step two before the upload has";
+    let with = "the upload's lines are";
     let not_once = "not once as its last step";
     let failing = [
         (
@@ -7463,7 +8157,7 @@ fn the_windows_setup_job_uploads_what_its_tests_ran() -> Result<(), Box<dyn std:
         ),
         (
             real.replace(upload, &format!("      - run: echo\n{upload}")),
-            before,
+            hash,
         ),
         (
             real.replace(upload, "").replace(
@@ -7477,17 +8171,18 @@ fn the_windows_setup_job_uploads_what_its_tests_ran() -> Result<(), Box<dyn std:
                 WINDOWS_SETUP_TESTS,
                 &format!("{WINDOWS_SETUP_TESTS} -OutDir x"),
             ),
-            before,
+            tests,
         ),
         (
             real.replace(
                 &tests_step,
                 &tests_step.replace("        run:", "        env:\n          X: '1'\n        run:"),
             ),
-            before,
+            tests,
         ),
         (real.replace(&path_line, &path_line.replace("release/", "**/")), with),
         (real.replace(&path_line, &path_line.replace("release/", "stage/")), with),
+        (real.replace(&sums_line, ""), with),
         (
             real.replace(
                 WINDOWS_SETUP_ARTIFACT,
@@ -7505,6 +8200,163 @@ fn the_windows_setup_job_uploads_what_its_tests_ran() -> Result<(), Box<dyn std:
         std::slice::from_ref(&real),
         &failing,
     );
+    Ok(())
+}
+
+/// `windows-setup`'s one output: the SHA-256 of the Setup its installer
+/// tests built, which `release-files` and `attach` compare the downloaded
+/// Setup with (another job cannot write this job's output), and which is
+/// the input `setup_x64_sha256` of sign-update.yml.
+const SETUP_OUTPUT: &str = "setup_sha256: ${{ steps.setup_hash.outputs.sha256 }}";
+
+/// The hash step's lines besides its first and its script. The row's
+/// architecture reaches the script only through `env:`.
+const SETUP_HASH_OTHER: [&str; 3] = ["id: setup_hash", "env:", "ARCH: ${{ matrix.arch }}"];
+
+/// The hash step's script (pwsh): exactly one Setup of the row in
+/// `release\`; its SHA-256 in lower case; `release-built.sha256`, which the
+/// installer tests wrote right after building the release variant, present
+/// (a missing file stops the step with its own `::error::` line, not a .NET
+/// exception) and exactly 64 lower-case hex bytes equal to it (so the bytes
+/// did not change between the build and the upload); the `.sha256` beside
+/// the Setup as `<hex>  <name>` + LF without a BOM; the line
+/// `setup-sha256 <name> <hex>`; and the step's output.
+const SETUP_HASH_SCRIPT: [&str; 12] = [
+    r#"$dir = Join-Path $env:RUNNER_TEMP 'garim-installer'"#,
+    r#"$setups = @(Get-ChildItem -LiteralPath (Join-Path $dir 'release') -File | Where-Object { $_.Name -clike "garim-*-windows-$env:ARCH-setup.exe" })"#,
+    r#"if ($setups.Count -ne 1) { Write-Output "::error::$($setups.Count) Setups of $env:ARCH in $dir/release, not one"; exit 1 }"#,
+    r#"$setup = $setups[0]"#,
+    r#"$hex = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()"#,
+    r#"if (-not (Test-Path -LiteralPath (Join-Path $dir 'release-built.sha256') -PathType Leaf)) { Write-Output '::error::release-built.sha256 is missing: the installer tests did not write it'; exit 1 }"#,
+    r#"$built = [IO.File]::ReadAllBytes((Join-Path $dir 'release-built.sha256'))"#,
+    r#"$text = [Text.Encoding]::ASCII.GetString($built)"#,
+    r#"if ($built.Length -ne 64 -or $text -cnotmatch '^[0-9a-f]{64}$' -or $text -cne $hex) { Write-Output "::error::release-built.sha256 is not the 64 lower-case hex digits $hex of $($setup.Name): the Setup changed after the installer tests built it, or the tests did not record it"; exit 1 }"#,
+    r#"[IO.File]::WriteAllText("$($setup.FullName).sha256", "$hex  $($setup.Name)`n", (New-Object Text.UTF8Encoding $false))"#,
+    r#"Write-Output "setup-sha256 $($setup.Name) $hex""#,
+    r#"Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "sha256=$hex""#,
+];
+
+/// What is wrong with how `windows-setup` hands its Setup's hash over: its
+/// `outputs:` not exactly [`SETUP_OUTPUT`]; not exactly one step with
+/// `id: setup_hash`, directly after `installer tests` and directly before
+/// the upload, that is [`SETUP_HASH_STEP`] with [`SETUP_HASH_SCRIPT`] and
+/// [`SETUP_HASH_OTHER`]; or another job declaring the output or the id.
+fn setup_hash_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((at, job)) = job_by_key(&lines, WINDOWS_SETUP) else {
+        return no_windows_setup();
+    };
+    let mut problems = Vec::new();
+    let outputs = child(job, at + 2, "outputs:").map_or_else(Vec::new, step_code);
+    if outputs != ["outputs:", SETUP_OUTPUT] {
+        problems.push(format!(
+            "the Setup job's outputs are {outputs:?}, not [`{SETUP_OUTPUT}`]"
+        ));
+    }
+    let steps = job_steps(job, at);
+    let hashing: Vec<usize> = (0..steps.len())
+        .filter(|&i| step_code(steps[i]).contains(&"id: setup_hash"))
+        .collect();
+    let tests = steps
+        .iter()
+        .position(|s| step_keys(s).contains(&"name: installer tests"));
+    let upload = steps
+        .iter()
+        .position(|s| uses(s, "actions/upload-artifact"));
+    match hashing[..] {
+        [h] if tests.map(|t| t + 1) == Some(h) && upload == Some(h + 1) => {
+            let mut wanted = SETUP_HASH_OTHER.to_vec();
+            wanted.sort_unstable();
+            let step = steps[h];
+            if step_code(step)[0] != SETUP_HASH_STEP
+                || run_script(step) != SETUP_HASH_SCRIPT
+                || step_other_lines(step) != wanted
+            {
+                problems.push(format!(
+                    "the step `id: setup_hash` is not `{SETUP_HASH_STEP}` with the script {SETUP_HASH_SCRIPT:?} and the other lines {wanted:?}"
+                ));
+            }
+        }
+        _ => problems.push(format!(
+            "the steps with `id: setup_hash` are {hashing:?}, not one between `installer tests` ({tests:?}) and the upload ({upload:?})"
+        )),
+    }
+    for (other_at, other) in workflow_jobs(&lines) {
+        if job_key(other) == WINDOWS_SETUP {
+            continue;
+        }
+        let declares = child(other, other_at + 2, "outputs:")
+            .is_some_and(|o| step_code(o).iter().any(|c| c.starts_with("setup_sha256:")))
+            || step_code(other).contains(&"id: setup_hash");
+        if declares {
+            problems.push(format!(
+                "the job `{}` declares `setup_sha256` or `id: setup_hash`",
+                job_key(other)
+            ));
+        }
+    }
+    problems
+}
+
+/// `windows-setup` hashes the Setup its tests built, in a step of its own
+/// between the tests and the upload, and hands the hash on as its one
+/// output, as `macos-dmg` does with the bundle
+/// (`the_image_job_hands_over_the_bundle`).
+#[test]
+fn the_setup_job_hands_over_its_hash() -> Result<(), Box<dyn std::error::Error>> {
+    let good = release_text()?.replace("\r\n", "\n");
+    assert_eq!(
+        setup_hash_problems(&good),
+        Vec::<String>::new(),
+        "release.yml"
+    );
+
+    let start = good
+        .find(&format!("      {SETUP_HASH_STEP}\n"))
+        .ok_or("no hash step in release.yml")?;
+    let end = good[start..]
+        .find("      - uses: actions/upload-artifact@")
+        .ok_or("no upload after the hash step")?
+        + start;
+    let hash_step = &good[start..end];
+    let upload_end = good[end..]
+        .find("\n\n")
+        .ok_or("no blank line after the upload")?
+        + end
+        + 1;
+    let upload = &good[end..upload_end];
+    let moved = good
+        .replace(hash_step, "")
+        .replacen(upload, &format!("{upload}{hash_step}"), 1);
+    let failing = [
+        (
+            good.replace(
+                SETUP_OUTPUT,
+                "setup_sha256: ${{ steps.other.outputs.sha256 }}",
+            ),
+            "the Setup job's outputs are",
+        ),
+        (moved, "the steps with `id: setup_hash` are"),
+        (
+            good.replace(
+                &format!("      {BUNDLE_OUTPUT}\n"),
+                &format!(
+                    "      {BUNDLE_OUTPUT}\n      setup_sha256: ${{{{ steps.bundle.outputs.sha256 }}}}\n"
+                ),
+            ),
+            "the job `macos-dmg` declares `setup_sha256`",
+        ),
+        (
+            good.replace(".Hash.ToLowerInvariant()", ".Hash"),
+            "the step `id: setup_hash` is not",
+        ),
+        (
+            good.replace(" -or $text -cne $hex", ""),
+            "the step `id: setup_hash` is not",
+        ),
+    ];
+    assert_cases(setup_hash_problems, std::slice::from_ref(&good), &failing);
     Ok(())
 }
 
@@ -7614,6 +8466,711 @@ fn build_has_no_windows_row() -> Result<(), Box<dyn std::error::Error>> {
         build_windows_row_problems,
         std::slice::from_ref(&real),
         &[(back, "`build` has `- { os: windows-latest")],
+    );
+    Ok(())
+}
+
+/// The targets a release may name in `scripts/release-targets`, in the
+/// only order allowed (the order of `update-manifest.sh`'s tables).
+const RELEASE_TARGETS: [&str; 3] = ["macos-arm64", "windows-x64", "windows-arm64"];
+
+/// A file of the repository as text, CRLF read as LF (a Windows runner
+/// checks out CRLF), its final line feed kept.
+fn repo_text(path: &str) -> std::io::Result<String> {
+    Ok(std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(path),
+    )?
+    .replace("\r\n", "\n"))
+}
+
+/// What is wrong with the list of released targets (`check-draft.sh`
+/// refuses the same, and a carriage return, at run time): no final line
+/// feed; a line that is not one of [`RELEASE_TARGETS`] (a blank one
+/// included); a target repeated or out of order; no `macos-arm64`.
+fn release_targets_problems(text: &str) -> Vec<String> {
+    let text = text.replace("\r\n", "\n");
+    let mut problems = Vec::new();
+    if !text.ends_with('\n') {
+        problems.push("the list does not end with a line feed".to_owned());
+    }
+    let mut last = None;
+    for line in text.lines() {
+        match RELEASE_TARGETS.iter().position(|t| *t == line) {
+            None => problems.push(format!(
+                "the list names `{line}`, not one of {RELEASE_TARGETS:?}"
+            )),
+            Some(i) if last.is_some_and(|l| i <= l) => {
+                problems.push(format!("the list has `{line}` again or out of order"))
+            }
+            Some(i) => last = Some(i),
+        }
+    }
+    if !text.lines().any(|l| l == RELEASE_TARGETS[0]) {
+        problems.push("the list does not name macos-arm64".to_owned());
+    }
+    problems
+}
+
+#[test]
+fn the_release_targets_file_is_well_formed() -> Result<(), Box<dyn std::error::Error>> {
+    let real = repo_text("scripts/release-targets")?;
+    assert_eq!(release_targets_problems(&real), Vec::<String>::new());
+    let passing = [
+        "macos-arm64\n".to_owned(),
+        "macos-arm64\nwindows-x64\n".to_owned(),
+        "macos-arm64\nwindows-x64\nwindows-arm64\n".to_owned(),
+        "macos-arm64\nwindows-arm64\n".to_owned(),
+    ];
+    let failing = [
+        (
+            "macos-arm64\nwindows-x64".to_owned(),
+            "does not end with a line feed",
+        ),
+        (
+            "macos-arm64\n\nwindows-x64\n".to_owned(),
+            "the list names ``",
+        ),
+        (
+            "macos-arm64\nwindows-x64\nwindows-x64\n".to_owned(),
+            "`windows-x64` again or out of order",
+        ),
+        (
+            "macos-arm64\nwindows-arm64\nwindows-x64\n".to_owned(),
+            "`windows-x64` again or out of order",
+        ),
+        (
+            "macos-arm64\nlinux-x64\n".to_owned(),
+            "the list names `linux-x64`",
+        ),
+        ("windows-x64\n".to_owned(), "does not name macos-arm64"),
+        (String::new(), "does not name macos-arm64"),
+    ];
+    assert_cases(release_targets_problems, &passing, &failing);
+    Ok(())
+}
+
+/// The `--built` arguments of a code line, each the text between
+/// `--built "` and the next `"`.
+fn built_arguments(line: &str) -> Vec<&str> {
+    line.split("--built \"")
+        .skip(1)
+        .map(|rest| rest.split('"').next().unwrap_or_default())
+        .collect()
+}
+
+/// What could let a listed Windows target be released without its Setup,
+/// or a Setup be released that the list does not name, or be compared with
+/// another hash than `windows-setup`'s: the `arch:` values of
+/// `windows-setup`'s rows not the set of the list's `windows-<arch>` lines;
+/// in `release-files` and `attach`, a download by `pattern:`, an
+/// `archive-windows-<arch>` downloaded for an unlisted arch or not for a
+/// listed one, the check step's `--built` arguments not exactly
+/// `windows-<arch>=$SETUP_SHA256` per listed arch, or its `SETUP_SHA256`
+/// not [`SETUP_SHA256_ENV`]; or `publish` or `attach` not needing
+/// `windows-setup`.
+fn release_target_problems(workflow: &str, list: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut problems = Vec::new();
+    let list = list.replace("\r\n", "\n");
+    let listed: std::collections::BTreeSet<&str> = list
+        .lines()
+        .filter_map(|l| l.strip_prefix("windows-"))
+        .collect();
+    let rows: std::collections::BTreeSet<&str> = job_by_key(&lines, WINDOWS_SETUP)
+        .and_then(|(at, job)| {
+            let matrix = child(job, at + 2, "strategy:")?;
+            let matrix = child(matrix, at + 4, "matrix:")?;
+            child(matrix, at + 6, "include:")
+        })
+        .map_or_else(Default::default, |rows| {
+            code_lines(rows)
+                .into_iter()
+                .filter_map(|r| r.split("arch:").nth(1))
+                .map(|a| a.split([',', '}']).next().unwrap_or_default().trim())
+                .collect()
+        });
+    if rows != listed {
+        problems.push(format!(
+            "`{WINDOWS_SETUP}`'s rows build {rows:?}; the list releases {listed:?}"
+        ));
+    }
+    let wanted: std::collections::BTreeSet<String> = listed
+        .iter()
+        .map(|a| format!("windows-{a}=$SETUP_SHA256"))
+        .collect();
+    for key in ["release-files", "attach"] {
+        let Some((at, job)) = job_by_key(&lines, key) else {
+            problems.push(format!("no job has the key `{key}`"));
+            continue;
+        };
+        let steps = job_steps(job, at);
+        let downloads: Vec<&str> = steps
+            .iter()
+            .filter(|s| uses(s, "actions/download-artifact"))
+            .flat_map(|s| step_with(s))
+            .collect();
+        if downloads.iter().any(|w| w.starts_with("pattern:")) {
+            problems.push(format!("`{key}` downloads by `pattern:`"));
+        }
+        for name in downloads
+            .iter()
+            .filter_map(|w| w.strip_prefix("name: archive-windows-"))
+        {
+            if !listed.contains(name) {
+                problems.push(format!("`{key}` downloads archive-windows-{name}"));
+            }
+        }
+        for arch in &listed {
+            if !downloads.contains(&format!("name: archive-windows-{arch}").as_str()) {
+                problems.push(format!("`{key}` does not download archive-windows-{arch}"));
+            }
+        }
+        for step in steps.iter().filter(|s| {
+            run_script(s)
+                .iter()
+                .any(|c| c.contains("scripts/check-draft.sh files"))
+        }) {
+            let built: std::collections::BTreeSet<String> = run_script(step)
+                .into_iter()
+                .filter(|c| c.contains("scripts/check-draft.sh files"))
+                .flat_map(built_arguments)
+                .map(str::to_owned)
+                .collect();
+            if built != wanted {
+                problems.push(format!(
+                    "the check in `{key}` gives --built {built:?}, not {wanted:?}"
+                ));
+            }
+            let env: Vec<&str> = step_other_lines(step)
+                .into_iter()
+                .filter(|l| l.starts_with("SETUP_SHA256:"))
+                .collect();
+            if env != [SETUP_SHA256_ENV] {
+                problems.push(format!(
+                    "the check in `{key}` maps SETUP_SHA256 as {env:?}, not [`{SETUP_SHA256_ENV}`]"
+                ));
+            }
+        }
+    }
+    for key in ["publish", "attach"] {
+        let needs = job_by_key(&lines, key).and_then(|(at, job)| job_needs(job, at));
+        if !needs.is_some_and(|n| n.contains(&WINDOWS_SETUP)) {
+            problems.push(format!("`{key}` does not need `{WINDOWS_SETUP}`"));
+        }
+    }
+    problems
+}
+
+/// The Windows targets the list releases are exactly the rows
+/// `windows-setup` builds, and each one's Setup is downloaded by name and
+/// compared with `windows-setup`'s own output (Hammunition ties a static CI
+/// matrix to its targets file by sets the same way, test_targets_matrix.py).
+#[test]
+fn released_windows_targets_are_exactly_the_setup_rows() -> Result<(), Box<dyn std::error::Error>> {
+    let good = release_text()?.replace("\r\n", "\n");
+    let list = repo_text("scripts/release-targets")?;
+    assert_eq!(
+        release_target_problems(&good, &list),
+        Vec::<String>::new(),
+        "release.yml"
+    );
+
+    let check = |w: &str| release_target_problems(w, &list);
+    let built = r#"--built "windows-x64=$SETUP_SHA256""#;
+    let hex = "0123456789abcdef".repeat(4);
+    let failing = [
+        (
+            replace_in_job(
+                &good,
+                "attach",
+                "name: archive-windows-x64",
+                "name: archive-windows-arm64",
+            ),
+            "`attach` downloads archive-windows-arm64",
+        ),
+        (
+            replace_in_job(
+                &good,
+                "attach",
+                "          name: archive-windows-x64\n",
+                "          pattern: archive-windows-*\n",
+            ),
+            "`attach` downloads by `pattern:`",
+        ),
+        (
+            replace_in_job(&good, "release-files", &format!(" {built}"), ""),
+            "the check in `release-files` gives --built {}",
+        ),
+        (
+            replace_in_job(
+                &good,
+                "attach",
+                built,
+                &format!("--built \"windows-x64={hex}\""),
+            ),
+            "the check in `attach` gives --built",
+        ),
+        (
+            replace_in_job(&good, "attach", built, r#"--built "windows-x64=$OTHER""#),
+            "the check in `attach` gives --built",
+        ),
+        (
+            replace_in_job(
+                &good,
+                "attach",
+                SETUP_SHA256_ENV,
+                "SETUP_SHA256: ${{ needs.release-files.outputs.setup_sha256 }}",
+            ),
+            "the check in `attach` maps SETUP_SHA256",
+        ),
+        (
+            replace_in_job(
+                &good,
+                "publish",
+                "    needs: [macos-dmg, windows-setup, release-files]\n",
+                "    needs: [macos-dmg, release-files]\n",
+            ),
+            "`publish` does not need `windows-setup`",
+        ),
+    ];
+    assert_cases(check, std::slice::from_ref(&good), &failing);
+
+    // The list against the workflow: a listed target with no row, a row
+    // with no listed target.
+    for (list, expected) in [
+        (
+            "macos-arm64\nwindows-x64\nwindows-arm64\n",
+            "the list releases {\"arm64\", \"x64\"}",
+        ),
+        (
+            "macos-arm64\n",
+            "rows build {\"x64\"}; the list releases {}",
+        ),
+    ] {
+        let problems = release_target_problems(&good, list);
+        assert!(
+            problems.iter().any(|p| p.contains(expected)),
+            "{list:?}: {problems:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The name `ci.yml`'s installer job runs under; the read of CI before a
+/// tag selects `installer (windows-11-arm)` by it (docs/release.md).
+const CI_INSTALLER_NAME: &str = "name: installer (${{ matrix.os }})";
+
+/// The installer job's matrix rows, compared without whitespace: the
+/// windows-11-arm row is the ARM64 Setup's only build and test.
+const CI_INSTALLER_ROWS: [&str; 3] = [
+    "- { os: windows-latest, arch: x64, rid: win-x64 }",
+    "- { os: windows-2022, arch: x64, rid: win-x64 }",
+    "- { os: windows-11-arm, arch: arm64, rid: win-arm64 }",
+];
+
+/// The job's one job-level condition.
+const CI_INSTALLER_IF: &str = "if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}";
+
+/// The condition of the build and test steps: skipped only on an ARM
+/// runner without Arm64X, where the step below fails on `main`.
+const CI_BUILT_IF: &str =
+    "if: matrix.os != 'windows-11-arm' || steps.toolchain.outputs.arm64x == 'true'";
+
+/// The hands-on upload's condition.
+const CI_HANDS_ON_IF: &str = "if: success() && github.event.pull_request.head.repo.fork != true && (matrix.os != 'windows-11-arm' || steps.toolchain.outputs.arm64x == 'true') && matrix.os != 'windows-2022'";
+
+/// The step that fails on `main` when the ARM runner skipped the build.
+const CI_NOT_BUILT_STEP: &str = "- name: installer not built on this runner";
+const CI_NOT_BUILT_IF: &str =
+    "if: matrix.os == 'windows-11-arm' && steps.toolchain.outputs.arm64x != 'true'";
+const CI_NOT_BUILT_LINE: &str =
+    r#"if ('${{ github.ref }}' -eq 'refs/heads/main') { Write-Output "::error::$msg"; exit 1 }"#;
+
+/// The step conditions the installer job may hold: by step, the
+/// [`skips`] keys allowed; any other step none or [`CI_BUILT_IF`].
+fn ci_installer_step_skips(label: &str) -> Vec<Vec<&'static str>> {
+    match label {
+        CI_NOT_BUILT_STEP => vec![vec![CI_NOT_BUILT_IF]],
+        "- name: the installer, for the hands-on rows" => vec![vec![CI_HANDS_ON_IF]],
+        "- name: installer tests" => vec![vec![CI_BUILT_IF]],
+        _ => vec![vec![], vec![CI_BUILT_IF]],
+    }
+}
+
+/// What could let `ci.yml`'s installer job pass, or vanish from the read of
+/// CI, without building and testing the ARM64 Setup: no job `installer`
+/// named [`CI_INSTALLER_NAME`]; its job-level [`skips`] keys not exactly
+/// [`CI_INSTALLER_IF`]; a matrix other than `include:` (an `exclude:`) or
+/// rows other than [`CI_INSTALLER_ROWS`]; a step condition or a
+/// `continue-on-error:` beyond [`ci_installer_step_skips`]; not exactly one
+/// `installer tests` step with [`WINDOWS_SETUP_TESTS`]; or the step that
+/// fails on `main` without [`CI_NOT_BUILT_LINE`].
+fn ci_installer_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some((at, job)) = job_by_key(&lines, "installer") else {
+        return vec!["no job has the key `installer`".to_owned()];
+    };
+    let mut problems = Vec::new();
+    let keys = keys_at(job, at + 2);
+    if !keys.contains(&CI_INSTALLER_NAME) {
+        problems.push(format!("the job's name is not `{CI_INSTALLER_NAME}`"));
+    }
+    let found: Vec<&str> = keys.iter().copied().filter(|k| skips(k)).collect();
+    if found != [CI_INSTALLER_IF] {
+        problems.push(format!(
+            "the job `installer` has {found:?}, not [`{CI_INSTALLER_IF}`]"
+        ));
+    }
+    let matrix = child(job, at + 2, "strategy:").and_then(|s| child(s, at + 4, "matrix:"));
+    let matrix_keys = matrix.map_or_else(Vec::new, |m| keys_at(m, at + 6));
+    if matrix_keys != ["include:"] {
+        problems.push(format!(
+            "the matrix has {matrix_keys:?}, not [\"include:\"]"
+        ));
+    }
+    let squeeze = |s: &str| s.split_whitespace().collect::<String>();
+    let rows: Vec<String> = matrix
+        .and_then(|m| child(m, at + 6, "include:"))
+        .map_or_else(Vec::new, |i| {
+            code_lines(i).into_iter().map(squeeze).collect()
+        });
+    if rows != CI_INSTALLER_ROWS.map(squeeze) {
+        problems.push(format!(
+            "the matrix rows are {rows:?}, not {CI_INSTALLER_ROWS:?}"
+        ));
+    }
+    let steps = job_steps(job, at);
+    for step in &steps {
+        let label = code_of(step[0]);
+        let found: Vec<&str> = step_keys(step).into_iter().filter(|k| skips(k)).collect();
+        if !ci_installer_step_skips(label).contains(&found) {
+            problems.push(format!("the step `{label}` has {found:?}"));
+        }
+    }
+    let tests: Vec<&&[&str]> = steps
+        .iter()
+        .filter(|s| code_of(s[0]) == "- name: installer tests")
+        .collect();
+    if !matches!(tests[..], [t] if step_keys(t).contains(&WINDOWS_SETUP_TESTS)) {
+        problems.push(format!(
+            "the job has not one step `installer tests` that runs `{WINDOWS_SETUP_TESTS}`"
+        ));
+    }
+    let fails = steps
+        .iter()
+        .find(|s| code_of(s[0]) == CI_NOT_BUILT_STEP)
+        .is_some_and(|s| step_code(s).contains(&CI_NOT_BUILT_LINE));
+    if !fails {
+        problems.push(format!(
+            "the step `{CI_NOT_BUILT_STEP}` does not hold `{CI_NOT_BUILT_LINE}`"
+        ));
+    }
+    problems
+}
+
+/// The ARM64 Setup is not built by `release.yml`; `ci.yml`'s installer job
+/// is its build and test on every push to `main`, and the releaser reads
+/// that job's result for the commit to be tagged (docs/release.md, "Before
+/// a tag"). This pins what that read relies on.
+#[test]
+fn the_ci_installer_job_builds_the_arm64_setup() -> Result<(), Box<dyn std::error::Error>> {
+    let good = repo_lines(".github/workflows/ci.yml")?.join("\n");
+    assert_eq!(ci_installer_problems(&good), Vec::<String>::new(), "ci.yml");
+
+    let edit = |from: &str, to: &str| replace_in_job(&good, "installer", from, to);
+    let arm = "          - { os: windows-11-arm, arch: arm64, rid: win-arm64 }\n";
+    let tests = format!("      - name: installer tests\n        {CI_BUILT_IF}\n");
+    let rows = "the matrix rows are";
+    let not_built = "does not hold";
+    let failing = [
+        (edit(arm, ""), rows),
+        (
+            edit("arch: arm64, rid: win-arm64", "arch: x64, rid: win-arm64"),
+            rows,
+        ),
+        (
+            edit(
+                "installer (${{ matrix.os }})",
+                "installer (${{ matrix.arch }})",
+            ),
+            "the job's name is not",
+        ),
+        (edit("; exit 1 }", " }"), not_built),
+        (edit("'refs/heads/main'", "'refs/heads/release'"), not_built),
+        (
+            edit(
+                "    timeout-minutes: 90\n",
+                "    timeout-minutes: 90\n    continue-on-error: true\n",
+            ),
+            "the job `installer` has",
+        ),
+        (
+            edit(&tests, &format!("{tests}        continue-on-error: true\n")),
+            "the step `- name: installer tests` has",
+        ),
+        (
+            edit(
+                "      - name: build the host and the test host\n",
+                "      - name: build the host and the test host\n        continue-on-error: true\n",
+            ),
+            "the step `- name: build the host and the test host` has",
+        ),
+        (
+            edit(
+                &format!("        {WINDOWS_SETUP_TESTS}\n"),
+                "        run: scripts/tests/installer.tests.ps1 -Arch ${{ matrix.arch }} -Only Compile\n",
+            ),
+            "not one step `installer tests`",
+        ),
+        (
+            edit(
+                "        include:\n",
+                "        exclude:\n          - os: windows-11-arm\n        include:\n",
+            ),
+            "the matrix has",
+        ),
+        (
+            edit(&tests, "      - name: installer tests\n        if: false\n"),
+            "the step `- name: installer tests` has",
+        ),
+    ]
+    .into_iter()
+    .chain(
+        // YAML reads a quoted key, or one with a space before its colon,
+        // as the same key.
+        ["\"continue-on-error\": true", "'if': always()", "if : x"].map(|form| {
+            (
+                edit(&tests, &format!("{tests}        {form}\n")),
+                "the step `- name: installer tests` has",
+            )
+        }),
+    )
+    .collect::<Vec<_>>();
+    assert_cases(ci_installer_problems, std::slice::from_ref(&good), &failing);
+    Ok(())
+}
+
+/// Whether a code line sets a token in an `env:` block.
+fn token_entry(code: &str) -> bool {
+    code.starts_with("GH_TOKEN:") || code.starts_with("GITHUB_TOKEN:")
+}
+
+/// What could hand a token to a step that runs `check-draft.sh` (the script
+/// reads files another job's artifact or a draft supplied): a token in the
+/// workflow-level `env:`, in the job-level `env:` of a job with such a step,
+/// or in the step's own `env:`; or `github.token` or `secrets.` in its
+/// `run:`.
+fn check_script_token_problems(workflow: &str) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut problems = Vec::new();
+    if top_block(&lines, "env:").is_some_and(|e| code_lines(e).into_iter().any(token_entry)) {
+        problems.push("the workflow-level `env:` holds a token".to_owned());
+    }
+    for (at, job) in workflow_jobs(&lines) {
+        let key = job_key(job);
+        let runs: Vec<&[&str]> = job_steps(job, at)
+            .into_iter()
+            .filter(|s| {
+                run_value(s)
+                    .iter()
+                    .any(|l| code_of(l).contains("check-draft.sh"))
+            })
+            .collect();
+        if runs.is_empty() {
+            continue;
+        }
+        if child(job, at + 2, "env:").is_some_and(|e| code_lines(e).into_iter().any(token_entry)) {
+            problems.push(format!(
+                "the job `{key}` runs check-draft.sh and its `env:` holds a token"
+            ));
+        }
+        for step in runs {
+            let label = code_of(step[0]);
+            if child(step, indent(step[0]) + 2, "env:")
+                .is_some_and(|e| code_lines(e).into_iter().any(token_entry))
+            {
+                problems.push(format!(
+                    "the step `{label}` of `{key}` runs check-draft.sh and holds a token in its `env:`"
+                ));
+            }
+            let named = run_value(step).iter().any(|l| {
+                let l = l.to_lowercase();
+                l.contains("github.token") || l.contains("secrets.")
+            });
+            if named {
+                problems.push(format!(
+                    "the step `{label}` of `{key}` runs check-draft.sh and names a token in its `run:`"
+                ));
+            }
+        }
+    }
+    problems
+}
+
+/// No step both holds a token and runs `check-draft.sh`: one step fetches
+/// JSON or files with the token, the next checks them without it, in both
+/// release workflows.
+#[test]
+fn no_step_that_runs_the_check_script_holds_a_token() -> Result<(), Box<dyn std::error::Error>> {
+    let release = release_text()?.replace("\r\n", "\n");
+    assert_eq!(
+        check_script_token_problems(&release),
+        Vec::<String>::new(),
+        "release.yml"
+    );
+    let sign = repo_lines(SIGN_WORKFLOW)?.join("\n");
+    assert_eq!(
+        check_script_token_problems(&sign),
+        Vec::<String>::new(),
+        "{SIGN_WORKFLOW}"
+    );
+
+    let edit = |key: &str, from: &str, to: &str| replace_in_job(&release, key, from, to);
+    let check_line = "          scripts/check-draft.sh files upload";
+    let fixture = sign_update_fixture();
+    let failing = [
+        // `attach`'s read-back and its check in one step.
+        (
+            edit(
+                "attach",
+                "      - name: Check the release read back\n        run: |\n          set -euo pipefail\n",
+                "",
+            ),
+            "the step `- name: Read the release back` of `attach` runs check-draft.sh and holds a token",
+        ),
+        // sign-update's download and `asset` in one step.
+        (
+            fixture.replace(
+                "          mkdir \"$RUNNER_TEMP/assets\"\n",
+                "          mkdir \"$RUNNER_TEMP/assets\"\n          scripts/check-draft.sh asset a b c 1 d e\n",
+            ),
+            "the step `- name: Fetch the draft` of `check` runs check-draft.sh and holds a token",
+        ),
+        (
+            edit(
+                "release-files",
+                "    timeout-minutes: 10\n",
+                "    timeout-minutes: 10\n    env:\n      GH_TOKEN: ${{ github.token }}\n",
+            ),
+            "the job `release-files` runs check-draft.sh and its `env:` holds a token",
+        ),
+        (
+            edit(
+                "release-files",
+                &format!("          {SETUP_SHA256_ENV}\n"),
+                &format!("          {SETUP_SHA256_ENV}\n          GITHUB_TOKEN: ${{{{ github.token }}}}\n"),
+            ),
+            "the step `- name: Check the Windows files` of `release-files` runs check-draft.sh and holds a token",
+        ),
+        (
+            edit(
+                "release-files",
+                check_line,
+                &format!("          export GH_TOKEN=${{{{ github.token }}}}\n{check_line}"),
+            ),
+            "names a token in its `run:`",
+        ),
+        (
+            edit(
+                "release-files",
+                check_line,
+                &format!("          export GH_TOKEN=${{{{ secrets.GITHUB_TOKEN }}}}\n{check_line}"),
+            ),
+            "names a token in its `run:`",
+        ),
+        (
+            release.replace(
+                "env:\n  CARGO_TERM_COLOR: always\n",
+                "env:\n  CARGO_TERM_COLOR: always\n  GH_TOKEN: ${{ github.token }}\n",
+            ),
+            "the workflow-level `env:` holds a token",
+        ),
+    ];
+    assert_cases(
+        check_script_token_problems,
+        &[release.clone(), fixture.clone()],
+        &failing,
+    );
+    Ok(())
+}
+
+/// The draft words each release workflow compares `check-draft.sh draft`
+/// with, in order (`draft` exits 0 in all four states, so an uncompared call
+/// checks nothing).
+const DRAFT_WORDS: [(&str, &[&str]); 2] = [
+    ("release.yml", &["empty", "complete"]),
+    ("sign-update.yml", &["complete", "complete-with-manifest"]),
+];
+
+/// The word a code line compares `check-draft.sh draft`'s output with, when
+/// the line is `[[ $(scripts/check-draft.sh draft …) == <word> ]]…`.
+fn compared_draft_word(code: &str) -> Option<&str> {
+    let rest = code.strip_prefix("[[ $(scripts/check-draft.sh draft ")?;
+    let (_, compared) = rest.split_once(") == ")?;
+    let (word, _) = compared.split_once(" ]]")?;
+    Some(word)
+}
+
+/// What is wrong with the calls of `check-draft.sh draft` in a workflow:
+/// not each inside `[[ $(…) == <word> ]]`, with `words` in order.
+fn draft_word_problems(workflow: &str, words: &[&str]) -> Vec<String> {
+    let lines = workflow_lines(workflow);
+    let calls: Vec<&str> = lines
+        .iter()
+        .filter(|l| is_code(l) && code_of(l).contains("check-draft.sh draft"))
+        .map(|l| code_of(l))
+        .collect();
+    let found: Vec<Option<&str>> = calls.iter().map(|c| compared_draft_word(c)).collect();
+    let wanted: Vec<Option<&str>> = words.iter().map(|w| Some(*w)).collect();
+    if found == wanted {
+        Vec::new()
+    } else {
+        vec![format!(
+            "the calls of `check-draft.sh draft` compare with {found:?}, not {wanted:?}: {calls:?}"
+        )]
+    }
+}
+
+#[test]
+fn every_draft_word_is_compared() -> Result<(), Box<dyn std::error::Error>> {
+    let release = release_text()?.replace("\r\n", "\n");
+    let sign = repo_lines(SIGN_WORKFLOW)?.join("\n");
+    let [(_, release_words), (_, sign_words)] = DRAFT_WORDS;
+    assert_eq!(
+        draft_word_problems(&release, release_words),
+        Vec::<String>::new()
+    );
+    assert_eq!(draft_word_problems(&sign, sign_words), Vec::<String>::new());
+
+    let compare = "the calls of `check-draft.sh draft` compare with";
+    let failing = [
+        (release.replace(") == empty ]]", ") != partial ]]"), compare),
+        (release.replace(") == complete ]]", ") == partial ]]"), compare),
+        (
+            release.replace(
+                "[[ $(scripts/check-draft.sh draft \"$version\" scripts/release-targets \"$RUNNER_TEMP/tagged.json\") == empty ]] || { echo",
+                "scripts/check-draft.sh draft \"$version\" scripts/release-targets \"$RUNNER_TEMP/tagged.json\" || { echo",
+            ),
+            compare,
+        ),
+    ];
+    assert_cases(
+        |w| draft_word_problems(w, release_words),
+        std::slice::from_ref(&release),
+        &failing,
+    );
+    assert_cases(
+        |w| draft_word_problems(w, sign_words),
+        std::slice::from_ref(&sign),
+        &[(
+            sign.replace(") == complete-with-manifest ]]", ") == complete ]]"),
+            compare,
+        )],
     );
     Ok(())
 }
@@ -8748,15 +10305,28 @@ const COVERING_OFF_GIVEN: (&str, &str) = (
     "now_covering = Covering::Off;",
 );
 
-/// The one product assignment to a `covering` field: in `garim-app/src`,
-/// the only line with `.covering =` (not `==`) is this one, once, in
-/// `window/app.rs`, its right side the bare `covering` bound from the
-/// controls' report (`if let Some(covering) = output.covering`). The other
-/// writes text can see are refused everywhere in `garim-app/src`
-/// ([`writes_covering_otherwise`]): `&mut self.covering`, and a line naming
-/// `covering` with `mem::replace`, `mem::swap` or `mem::take`.
-const COVERING_ASSIGNED: (&str, &str) =
-    ("garim-app/src/window/app.rs", "self.covering = covering;");
+/// The one product line that names `Covering::Off` to read it outside the
+/// window's control: `keeper.rs`'s `effective`, which, while Garim's window
+/// is not shown, reads `Off` only to replace it with `On`
+/// ([`COVERING_ASSIGNED`]'s line in that file).
+const COVERING_OFF_READ: (&str, &str) = (
+    "garim-app/src/keeper.rs",
+    "if needs.covering_off && given.covering == Covering::Off {",
+);
+
+/// The product assignments to a `covering` field: in `garim-app/src`, the
+/// only lines with `.covering =` (not `==`) are these, once each. In
+/// `keeper.rs`, `effective` may only turn covering on, the constant `On`
+/// on its right side. In `window/app.rs`, `App`'s switch takes the bare
+/// `covering` bound from the controls' report (`if let Some(covering) =
+/// output.covering`). The other writes text can see are refused everywhere
+/// in `garim-app/src` ([`writes_covering_otherwise`]): `&mut
+/// self.covering`, and a line naming `covering` with `mem::replace`,
+/// `mem::swap` or `mem::take`.
+const COVERING_ASSIGNED: [(&str, &str); 2] = [
+    ("garim-app/src/keeper.rs", "given.covering = Covering::On;"),
+    ("garim-app/src/window/app.rs", "self.covering = covering;"),
+];
 
 /// The product lines that give a `covering:` field a value: `On` where
 /// `UserSettings` builds `pipeline::Settings` (`pipeline_with`) and where
@@ -8786,24 +10356,19 @@ const COVERING_VALUES: [(&str, &str); 5] = [
 /// ([`aliases_covering`]), and, in a file that defines or implements
 /// `Covering`, `Self::Off` given as a value; in `garim-app/src`, also every
 /// line of [`app_line_could_switch`]. A line of
-/// [`COVERING_OFF_GIVEN`], [`COVERING_ASSIGNED`] or [`COVERING_VALUES`] is
-/// allowed once in its own file; a second copy, or the same line in another
-/// file, is found, so a new way to the switch fails here and is looked at.
-/// Test module files and `#[cfg(test)]` items are not read; neither are
-/// tests, benches or examples. By text, one line at a time: a net for
-/// slips, not a proof.
+/// [`COVERING_OFF_GIVEN`], [`COVERING_OFF_READ`], [`COVERING_ASSIGNED`] or
+/// [`COVERING_VALUES`] is allowed once in its own file; a second copy, or
+/// the same line in another file, is found, so a new way to the switch
+/// fails here and is looked at. Test module files and `#[cfg(test)]` items
+/// are not read; neither are tests, benches or examples. By text, one line
+/// at a time: a net for slips, not a proof.
 fn covering_off_violations(path: &str, text: &str) -> Vec<String> {
     let product = path.split('/').nth(1) == Some("src") && !is_test_module_file(path);
     if !product {
         return Vec::new();
     }
     let app = path.starts_with("garim-app/src/");
-    let mut allowed: Vec<&str> = [COVERING_OFF_GIVEN, COVERING_ASSIGNED]
-        .iter()
-        .chain(COVERING_VALUES.iter())
-        .filter(|(file, _)| *file == path)
-        .map(|(_, line)| *line)
-        .collect();
+    let mut allowed = covering_lines_allowed_in(path);
     let lines = product_lines(text);
     // Inside `Covering`'s own definition or impls, `Self::Off` is the value.
     let own_impl = path == "garim-core/src/signal.rs"
@@ -8833,6 +10398,18 @@ fn covering_off_violations(path: &str, text: &str) -> Vec<String> {
         }
     }
     found
+}
+
+/// The listed covering lines ([`covering_off_violations`]) of the file at
+/// `path`.
+fn covering_lines_allowed_in(path: &str) -> Vec<&'static str> {
+    [COVERING_OFF_GIVEN, COVERING_OFF_READ]
+        .iter()
+        .chain(COVERING_ASSIGNED.iter())
+        .chain(COVERING_VALUES.iter())
+        .filter(|(file, _)| *file == path)
+        .map(|(_, line)| *line)
+        .collect()
 }
 
 /// Whether `line` names `Covering::Off` other than by reading it (a
@@ -8978,9 +10555,12 @@ fn product_src_lines(sources: &[(String, String)], test: fn(&str) -> bool) -> Ve
 
 /// Only the window's control switches covering off (ADR-0004, amendment of
 /// 2026-12-13): `Covering::Off` is given as a value on one product line, in
-/// `window/controls.rs`; `App`'s switch is assigned only from the controls'
-/// report and starts `On`; and `covering:` is given a value only on the
-/// lines of [`COVERING_VALUES`].
+/// `window/controls.rs`; outside it, `garim-app/src` names `Off` only on
+/// [`COVERING_OFF_READ`]'s line, where `keeper.rs`'s `effective` reads it to
+/// turn covering on while Garim's window is not shown; a `covering` field
+/// is assigned only on [`COVERING_ASSIGNED`]'s lines (`App`'s switch from
+/// the controls' report, which starts `On`, and `effective`'s `On`); and
+/// `covering:` is given a value only on the lines of [`COVERING_VALUES`].
 #[test]
 fn only_the_windows_control_switches_covering_off() -> Result<(), Box<dyn std::error::Error>> {
     // Each pattern caught on a planted line, with LF and with CRLF, in a
@@ -9060,6 +10640,19 @@ fn only_the_windows_control_switches_covering_off() -> Result<(), Box<dyn std::e
         (
             "garim-app/src/pipeline/mod.rs",
             "pub(crate) use garim_core::{Covering, PolicyOutput};",
+        ),
+        // `effective` in `keeper.rs` may only turn covering on: giving it
+        // `Off` there, a second copy of its lines, or its read of `Off` in
+        // another file is found.
+        ("garim-app/src/keeper.rs", "given.covering = Covering::Off;"),
+        ("garim-app/src/keeper.rs", "given.covering = Covering::On;"),
+        (
+            "garim-app/src/keeper.rs",
+            "if needs.covering_off && given.covering == Covering::Off {",
+        ),
+        (
+            "garim-app/src/window/app.rs",
+            "if needs.covering_off && given.covering == Covering::Off {",
         ),
         // (2) `App`'s switch: another value, a second copy, another file.
         (
@@ -9166,17 +10759,9 @@ fn only_the_windows_control_switches_covering_off() -> Result<(), Box<dyn std::e
             "let c = core::mem::take(&mut s.covering);",
         ),
     ];
-    let allowed_in = |path: &str| -> Vec<&str> {
-        [COVERING_OFF_GIVEN, COVERING_ASSIGNED]
-            .iter()
-            .chain(COVERING_VALUES.iter())
-            .filter(|(file, _)| *file == path)
-            .map(|(_, line)| *line)
-            .collect()
-    };
     for (path, line) in planted {
         for ending in ["\n", "\r\n"] {
-            let mut lines = allowed_in(path);
+            let mut lines = covering_lines_allowed_in(path);
             lines.push(line);
             let text = format!("fn a() {{{ending}{}{ending}}}{ending}", lines.join(ending));
             let found = covering_off_violations(path, &text);
@@ -9186,27 +10771,20 @@ fn only_the_windows_control_switches_covering_off() -> Result<(), Box<dyn std::e
     // Allowed: the listed lines in their files, declarations, comparisons,
     // the parameters, tuples and patterns named `covering` that the window
     // has, comments, test items and test files.
-    let mut allowed: Vec<(&str, &str)> = [COVERING_OFF_GIVEN, COVERING_ASSIGNED]
+    let mut allowed: Vec<(&str, &str)> = [COVERING_OFF_GIVEN, COVERING_OFF_READ]
         .into_iter()
+        .chain(COVERING_ASSIGNED)
         .chain(COVERING_VALUES)
         .collect();
     allowed.extend([
         ("garim-app/src/pipeline/mod.rs", "pub covering: Covering,"),
         (
             "garim-app/src/pipeline/output.rs",
-            "fn planned_bare_after_switch_back(pair: &Pair, covering: Covering) -> bool {",
-        ),
-        (
-            "garim-app/src/pipeline/output.rs",
             "covering == Covering::On && pair.plan.policy() == PolicyOutput::NotCovering",
         ),
         (
             "garim-app/src/pipeline/output.rs",
-            "if planned_bare_after_switch_back(pair, current.covering) {",
-        ),
-        (
-            "garim-app/src/pipeline/output.rs",
-            "let covering = context.shared.settings().covering;",
+            "if current.covering == Covering::On && policy == PolicyOutput::NotCovering {",
         ),
         (
             "garim-app/src/pipeline/status.rs",
@@ -9379,8 +10957,14 @@ fn only_the_windows_control_switches_covering_off() -> Result<(), Box<dyn std::e
     let off = product_src_lines(&everywhere, gives_off);
     assert_eq!(off, [entry(COVERING_OFF_GIVEN)], "{off:?}");
     let app = crate_sources("garim-app")?;
-    let assigned = product_src_lines(&app, assigns_covering);
-    assert_eq!(assigned, [entry(COVERING_ASSIGNED)], "{assigned:?}");
+    let mut named_off = product_src_lines(&app, |line| line.contains("Covering::Off"));
+    named_off.sort();
+    let expected_off = [entry(COVERING_OFF_READ), entry(COVERING_OFF_GIVEN)];
+    assert_eq!(named_off, expected_off, "{named_off:?}");
+    let mut assigned = product_src_lines(&app, assigns_covering);
+    assigned.sort();
+    let expected_assigned = COVERING_ASSIGNED.map(entry);
+    assert_eq!(assigned, expected_assigned, "{assigned:?}");
     let mut values = product_src_lines(&app, gives_covering_value);
     values.sort();
     let expected = COVERING_VALUES.map(entry);
@@ -9396,6 +10980,7 @@ fn only_the_windows_control_switches_covering_off() -> Result<(), Box<dyn std::e
     let mut imports = product_src_lines(&everywhere, imports_covering);
     imports.sort();
     let expected_imports = [
+        "garim-app/src/keeper.rs: use garim_core::{Covering, FaceLostSetting};",
         "garim-app/src/settings.rs: use garim_core::{CoverMargin, CoverStyle, Covering, FaceLostSetting};",
         "garim-app/src/window/app.rs: use garim_core::{Covering, FrameSize};",
         "garim-app/src/window/controls.rs: use garim_core::{CoverStyle, Covering};",

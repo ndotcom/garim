@@ -41,7 +41,8 @@ use crate::frame::{CaptureTime, FrameStamp};
 use crate::policy::light::LightSample;
 use crate::pose::FacePose;
 use crate::signal::{
-    BLUR_DWELL, Covering, MINIMUM_STAND, PolicyConfig, PolicyOutput, STAND_ALONE, STAND_WITH_OTHERS,
+    Covering, MASK_OFF_DWELL, MINIMUM_STAND, PolicyConfig, PolicyOutput, STAND_ALONE,
+    STAND_WITH_OTHERS,
 };
 use crate::track::{FaceTrack, Observation, TrackId};
 
@@ -98,13 +99,13 @@ pub(super) enum Shown {
     No,
     /// Masked in every live plan since this capture time.
     Since(CaptureTime),
-    /// Shown masked, then drawn blurred in a live plan: no slot and no
-    /// landmark run before this time.
+    /// Shown masked, then planned without its mask in a live plan: no slot
+    /// and no landmark run before this time.
     DwellUntil(CaptureTime),
 }
 
 impl Shown {
-    /// Whether the record is in its blur dwell at `now`; a dwell that has
+    /// Whether the record is in its mask-off dwell at `now`; a dwell that has
     /// ended reads as `No`.
     fn dwelling(self, now: CaptureTime) -> bool {
         matches!(self, Shown::DwellUntil(end) if now < end)
@@ -135,12 +136,20 @@ pub(super) struct Hold {
     pub(super) last_live: Option<CaptureTime>,
     /// The stand running, if the last plan asked to stand.
     pub(super) stand: Option<StandRun>,
+    /// A live plan of this hold has had a trusted face: the hold's first
+    /// mask was placed. From the next plan on, a plan made with the
+    /// landmark model's answers is marked so (ADR-0004's amendment of
+    /// 2026-12-21: no blur box after the hold's first mask). Goes with the
+    /// hold, so every Neutral cause, `update`, `reset`, `capture_silence`,
+    /// covering off and a new generation clear it.
+    pub(super) first_mask_shown: bool,
 }
 
 impl Hold {
     const FRESH: Hold = Hold {
         last_live: None,
         stand: None,
+        first_mask_shown: false,
     };
 }
 
@@ -354,10 +363,10 @@ impl CoverPolicy {
     /// `update`'s rows before it decides: the guards, the record step and
     /// the neutral window. Returns `false` when the frame is `Neutral`.
     fn take_in(&mut self, input: &PolicyInput<'_>, grace: Duration) -> bool {
-        let Some((tracks, first_frame)) = self.guard(input, grace) else {
+        let Some(tracks) = self.guard(input, grace) else {
             return false;
         };
-        if !self.record(tracks, input, grace, first_frame) {
+        if !self.record(tracks, input, grace) {
             self.open_neutral_window(input.stamp.time(), grace);
             return false;
         }
@@ -480,10 +489,30 @@ impl Observed<'_, '_> {
     }
 
     /// Phase two with no pose: [`Observed::plan_with_poses`] with
-    /// `[None; 2]`, so every `Mask` region is planned without a pose and a
-    /// cover of the style blurs it.
+    /// `[None; 2]`, so every `Mask` region is planned without a pose. The
+    /// plan is made with the landmark model's answers, `Ok` with no entry
+    /// included, and a `Covered` or `Holding` one is marked so
+    /// ([`crate::CoverInput::masks_from_model`]) once the hold has placed
+    /// its first mask in an earlier live plan (never the plan that places
+    /// it): a cover of the style may then leave its `Blur` regions and its
+    /// masks without a pose as the frame is; before that it blurs them.
+    /// While the landmark model is not available the caller plans with
+    /// [`Observed::plan_without_model`] instead.
     pub fn plan(self, landmarks: Result<MaskReadiness, StageError>) -> PolicyOutput {
-        self.plan_with_poses(landmarks, [None; 2])
+        self.finish(landmarks, [None; 2], true)
+    }
+
+    /// Phase two while the landmark model is not available (its build
+    /// failed, its back-off runs, or its stage was closed): the plan
+    /// [`Observed::plan`] makes from an answer with no entry, the same
+    /// policy, regions, stand request and hold state, but never marked as
+    /// made with the model's answers, so a cover of the style blurs every
+    /// face region as its region's blur. Consumes the token. Never panics;
+    /// allocates nothing with a plan of [`CoverPolicy::MAX_REGIONS`]
+    /// capacity.
+    pub fn plan_without_model(self) -> PolicyOutput {
+        let no_answer = MaskReadiness { targets: [None; 2] };
+        self.finish(Ok(no_answer), [None; 2], false)
     }
 
     /// Phase two: plans this frame from the landmark results and returns
@@ -499,12 +528,25 @@ impl Observed<'_, '_> {
     /// Otherwise the plan is the one `update` would decide (`NotCovering`
     /// with no region wherever `update` gives it), every region of a `Covered` or
     /// `Holding` plan drawn `Mask` or `Blur`, with a stand request when the
-    /// rules call for one. Consumes the token. Never panics; allocates
+    /// rules call for one, marked as made with the landmark model's answers
+    /// after the hold's first mask, as [`Observed::plan`] says. Consumes the
+    /// token. Never panics; allocates
     /// nothing with a plan of [`CoverPolicy::MAX_REGIONS`] capacity.
     pub fn plan_with_poses(
+        self,
+        landmarks: Result<MaskReadiness, StageError>,
+        poses: [Option<FacePose>; 2],
+    ) -> PolicyOutput {
+        self.finish(landmarks, poses, true)
+    }
+
+    /// The finishers' one body; `from_model` marks a `Covered` or `Holding`
+    /// plan as made with the landmark model's answers.
+    fn finish(
         mut self,
         landmarks: Result<MaskReadiness, StageError>,
         poses: [Option<FacePose>; 2],
+        from_model: bool,
     ) -> PolicyOutput {
         let (stamp, targets) = (self.input.stamp, self.targets);
         let output = match (landmarks, self.neutral, self.input.inference) {
@@ -516,6 +558,7 @@ impl Observed<'_, '_> {
                     entries: matched(targets, readiness),
                     targets,
                     poses,
+                    from_model,
                 };
                 self.policy.plan_masked(&frame, self.plan)
             }
@@ -549,6 +592,8 @@ struct Frame<'f> {
     targets: [Option<TrackId>; 2],
     /// The pose fitted to each slot's landmarks, per slot.
     poses: [Option<FacePose>; 2],
+    /// The answers came from the landmark model.
+    from_model: bool,
 }
 
 impl Frame<'_> {
@@ -583,6 +628,15 @@ impl CoverPolicy {
         }
         let stand = self.stand_condition(&trusted, frame.now());
         let output = self.fill_masked(frame, base, &trusted, plan);
+        // Only here, after `checked_live` kept the plan covering: a plan of
+        // the rows above, and a `Neutral` one, is never marked. The hold's
+        // first mask is read before this frame's commit: the frame that
+        // places it is not marked, the next is.
+        let covering = matches!(output, PolicyOutput::Covered | PolicyOutput::Holding);
+        let first_mask_shown = self.hold.is_some_and(|hold| hold.first_mask_shown);
+        if covering && frame.from_model && first_mask_shown {
+            plan.set_masks_from_model();
+        }
         match (output, stand) {
             (PolicyOutput::Neutral, _) => self.neutral_masked(frame.input.stamp, plan),
             (_, Some(not_before)) => {
@@ -704,11 +758,11 @@ impl CoverPolicy {
     /// `Blur` (each detected face not trusted, each held or remembered
     /// record), then every `Mask` (each trusted face, with its slot's pose
     /// when one was given and the region was kept), so a mask is drawn
-    /// over any blurred region it overlaps; except a region the candidate
-    /// rule withholds or releases (a trusted face is confirmed, so never
-    /// one), which marks the plan as never kept for the freeze. A plan left
-    /// with no region, or with a region that has no draw choice, is
-    /// `Neutral`.
+    /// over any blurred region it overlaps; no region for a record that does
+    /// not count (a trusted face is confirmed, so never one), and the plan
+    /// is marked as never kept for the freeze while such a record is alive.
+    /// A plan left with no region, or with a region that has no draw
+    /// choice, is `Neutral`.
     fn fill_masked(
         &self,
         frame: &Frame<'_>,
@@ -718,27 +772,22 @@ impl CoverPolicy {
     ) -> PolicyOutput {
         let (now, margin) = (frame.now(), frame.input.margin);
         plan.begin(frame.input.stamp, base);
-        let (may_withhold, mut withheld_any) = (self.may_withhold(), false);
         for (track, landmarks) in detected(frame.tracks) {
-            if self.trusted_slot(track, trusted).is_some() {
-                continue;
-            }
-            if may_withhold && self.withheld(track) {
-                withheld_any = true;
+            if self.trusted_slot(track, trusted).is_some() || self.detected_does_not_count(track) {
                 continue;
             }
             let rect = cover_region_for(track.rect(), margin);
             let region = CoverRegion::new(rect, Some(track.id()), Some(landmarks));
             push(plan, region.map(|r| r.with_draw(RegionDraw::Blur)));
         }
-        for face in self.faces.iter().flatten().filter(|f| !f.released) {
+        for face in self.faces.iter().flatten().filter(|f| f.counts()) {
             let class = face.class(now, frame.grace);
             if class != Class::Detected {
                 let region = CoverRegion::new(face.region(margin), face.region_track(class), None);
                 push(plan, region.map(|r| r.with_draw(RegionDraw::Blur)));
             }
         }
-        if self.not_for_freeze(withheld_any) {
+        if self.not_for_freeze() {
             plan.set_not_for_freeze();
         }
         for (track, landmarks) in detected(frame.tracks) {
@@ -826,19 +875,22 @@ impl CoverPolicy {
     fn commit_live(&mut self, frame: &Frame<'_>, trusted: &Trusted) {
         self.commit_refusals(frame, trusted);
         let now = frame.now();
+        let first_mask_shown = self.hold.is_some_and(|hold| hold.first_mask_shown)
+            || trusted.iter().any(Option::is_some);
         for ((_, mask), trusted) in self.records_mut_with(trusted) {
             if trusted.is_some() {
                 mask.shown = Shown::Since(mask.shown.since().unwrap_or(now));
                 continue;
             }
             if mask.shown.since().is_some() {
-                mask.shown = Shown::DwellUntil(later(now, BLUR_DWELL));
+                mask.shown = Shown::DwellUntil(later(now, MASK_OFF_DWELL));
             }
             mask.slot = None;
         }
         self.hold = Some(Hold {
             last_live: Some(now),
             stand: None,
+            first_mask_shown,
         });
     }
 

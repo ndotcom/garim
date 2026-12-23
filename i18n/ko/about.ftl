@@ -32,6 +32,8 @@ about-update-sentence = 누르면 GitHub에 새 버전이 있는지 한 번 물�
 about-update-sentence-automatic = 가림은 하루에 한 번쯤 GitHub에 새 버전이 있는지 물어봐요. 이때 GitHub와 인증서를 확인해 주는 곳은 이 컴퓨터의 IP 주소를, 네트워크의 이름 서버는 어느 사이트를 묻는지를 알 수 있어요. 설정에서 끌 수 있어요.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-update-not-automatic = 이 가림은 스스로 확인하지 않아요.
+# draft (not in Applications): not yet confirmed by the maintainer
+about-update-cannot-here = 이 가림은 스스로 업데이트할 수 없어요. 가림을 종료하고, 내려받은 Garim 디스크 이미지를 열어 거기 있는 가림을 응용 프로그램 폴더로 끌어 옮긴 뒤(이미 있으면 바꾸기) 거기서 다시 여세요.
 # draft (ADR-0026): not yet confirmed by the maintainer
 about-update-checking = 새 버전을 확인하고 있어요…
 # draft (ADR-0026): not yet confirmed by the maintainer
@@ -50,8 +52,6 @@ about-install-now = 지금 설치
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-not-this-mac = 새 버전이 나왔어요: { $version }. 이 Mac에서는 가림이 설치할 수 없어요.
 # draft (ADR-0029): not yet confirmed by the maintainer
-about-install-not-applications = 새 버전이 나왔어요: { $version }. 응용 프로그램 폴더에 있을 때만 설치할 수 있어요.
-# draft (ADR-0029): not yet confirmed by the maintainer
 about-install-camera-off = 새 버전이 나왔어요: { $version }. Garim Camera를 켜면 설치할 수 있어요.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-cannot-change = 새 버전이 나왔어요: { $version }. 이 위치의 가림은 바꿀 수 없어요.
@@ -65,6 +65,8 @@ about-install-downloading = 새 버전을 받고 있어요: { $version }
 about-install-ready-automatic = 새 버전을 받았어요: { $version }. 가림 창을 닫아 두고 카메라를 쓰는 앱이 없으면 가림이 설치를 시도해요.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-ready = 새 버전을 받았어요: { $version }. 지금 설치를 누르면 설치해요.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-ready-at-opening = 새 버전을 받았어요: { $version }. 지금 설치를 누르면 설치해요. 누르지 않아도 다음에 가림 창을 열 때 가림 카메라를 쓰는 프로그램이 없으면 가림이 알린 뒤 설치를 시도해요.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-ready-held = 새 버전을 받았어요: { $version }. 카메라를 쓰는 앱이 있어서 지금은 설치할 수 없어요.
 # draft (ADR-0029): not yet confirmed by the maintainer
@@ -83,6 +85,34 @@ about-install-fetch-failed-press = 새 버전을 받지 못했어요: { $version
 about-install-fetch-failed-by-hand = 새 버전을 받지 못했어요: { $version }. 릴리스 페이지에서 받아 주세요.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-leaving = 이 화면을 벗어나면 설치를 멈춰요.
+# The pressed install on Windows: the line in place of the install state's
+# own while the installer runs or after it ended.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-setup-waiting = 가림이 설치 프로그램을 시작하고 있어요. Windows가 승인을 물어봐요.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-setup-stayed = 가림 카메라를 쓰는 프로그램이 있어서 가림은 열린 채로 있고, 설치 프로그램은 설치하지 않고 끝나요.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-setup-reader = 가림 카메라를 쓰는 프로그램이 있어요. 그 프로그램을 닫은 뒤 설치하세요.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-setup-refused = 업데이트를 설치하지 못했어요. 가림을 종료하고 릴리스 페이지의 설치 프로그램을 실행하세요. 가림 카메라를 쓰는 프로그램이 있으면 먼저 닫으세요.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-setup-not-installed = 업데이트가 설치되지 않았어요.
+# What the installer said became of the update, once, when it started Garim
+# again; $version is the running version.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-outcome-installed = 가림이 { $version } 버전으로 업데이트됐어요.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-outcome-in-use = 가림 카메라를 쓰는 프로그램이 있어서 업데이트를 설치하지 못했어요.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-outcome-failed = 업데이트가 끝나지 않았어요. 릴리스 페이지의 설치 프로그램을 실행하세요.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-outcome-unknown = 업데이트가 끝나지 않았어요.
+# The row over the preview before Garim installs an update by itself on
+# Windows, and its button.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-notice = { $version } 버전을 곧 설치해요.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-notice-skip = 이 버전 건너뛰기
 # The last window, shown when an update left no Garim at its path.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-last-title = 가림을 다시 설치해 주세요

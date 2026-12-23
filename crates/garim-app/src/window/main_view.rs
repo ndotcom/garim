@@ -27,7 +27,12 @@
 //! - Of the rows' actions two are drawn: [`Action::TryAgain`], as a button
 //!   at the strip's trailing end, and [`Action::OpenCameraSettings`], on
 //!   macOS only, as the same button under the permission panel's body, the
-//!   three centred as one group; neither takes the focus by itself. What
+//!   three centred as one group; neither takes the focus by itself.
+//! - The notice row of Garim's own update (Windows) is drawn only while
+//!   the facts carry it, over no panel, and only where it has room between
+//!   the badge and the strip; its sentence is a polite label among the
+//!   frame's labels, its button a node of its own made before the strip's
+//!   control, and nothing of it takes the focus. What
 //!   the other action opens belongs to a later step. Only a strip with
 //!   다시 시도 changes its layout: its row is at least the button's height,
 //!   and the text wraps beside it.
@@ -64,7 +69,24 @@ pub struct MainOutput {
     pub open_camera_settings: bool,
     /// The strip's 카메라 선택 was pressed, as 다시 시도 is.
     pub choose_camera: bool,
+    /// The notice row of Garim's own update (Windows) was drawn in this
+    /// pass.
+    pub notice_drawn: bool,
+    /// The notice row's "Skip this version" was pressed, as 다시 시도 is.
+    pub skip_pressed: bool,
+    /// The notice row would have room between the badge and the strip (or
+    /// the preview's bottom): answered on every pass, with or without a
+    /// notice.
+    pub notice_room: bool,
+    /// The preview shows no panel of its own (the permission panel), so the
+    /// picture's place is free for the notice row.
+    pub picture_place_free: bool,
 }
+
+/// The notice row's sentence; takes `$version`.
+pub(crate) const NOTICE_ID: &str = "about-update-notice";
+/// The notice row's button.
+pub(crate) const NOTICE_SKIP_ID: &str = "about-update-notice-skip";
 
 /// Draws the preview block for one pass on `system`: the frame with the
 /// pass's picture or its placeholder, the badge, the strip (when the pass
@@ -91,32 +113,109 @@ fn preview_frame(ui: &mut Ui, shown: &PassOutput, system: System, strings: &Stri
         .as_ref()
         .filter(|_| matches!(view.picture, Picture::Preview { .. }));
     fill(ui, rect, texture, &view.picture, palette);
-    let mut labels = Vec::with_capacity(3);
-    let mut opened = false;
-    if let Picture::Panel { title, body } = view.picture {
-        let (title, body) = (strings.label(title), strings.label(body));
-        let button = panel_button(ui, view, system, strings, palette);
-        let (ids, pressed) = panel(ui, rect, (&title, &body), button, palette);
-        labels.extend(ids);
-        opened = pressed;
-    }
-    labels.insert(
-        0,
-        badge(ui, rect, &strings.text(&view.badge), view.tone, palette),
-    );
-    let mut output = MainOutput::default();
-    if let Some(message) = view.strip().filter(|_| shown.strip_shown) {
+    let mut labels = Vec::with_capacity(4);
+    let panel_shown = matches!(view.picture, Picture::Panel { .. });
+    let opened = panel_part(ui, (rect, view, system), strings, palette, &mut labels);
+    let (badge_id, badge_rect) = badge(ui, rect, &strings.text(&view.badge), view.tone, palette);
+    labels.insert(0, badge_id);
+    let strip = view.strip().filter(|_| shown.strip_shown).map(|message| {
         let trailing = trailing_for(ui, view, strings, palette);
-        let text = strings.text(message);
-        let (label, strip_output) = strip(ui, rect, &text, trailing, strings, palette);
-        labels.push(label);
-        output = strip_output;
-    }
+        strip_layout(ui, rect, strings.text(message), trailing, palette)
+    });
+    // Created before the strip's control, so Tab reaches the row's button
+    // first; the strip's measure is taken first, so the row knows its room.
+    let floor = strip
+        .as_ref()
+        .map_or(rect.bottom(), |strip| strip.rect.top());
+    let place = (rect, badge_rect, floor, !panel_shown);
+    let notice = shown.facts.update_notice;
+    let output = notice_part(ui, place, notice, strings, palette, &mut labels);
+    let mut output = strip_part(ui, strip, output, strings, palette, &mut labels);
     output.open_camera_settings = opened;
     frame.widget_info(|| WidgetInfo::new(Role::Image));
     labels
         .into_iter()
         .fold(frame, |frame, label| frame.labelled_by(label));
+    output
+}
+
+/// The permission panel's part of the preview `frame`, when `view` shows
+/// it: its title and body, added to `labels`, and on `system` its button.
+/// Whether the button was pressed.
+fn panel_part(
+    ui: &Ui,
+    (frame, view, system): (Rect, &StateView, System),
+    strings: &Strings,
+    palette: &Palette,
+    labels: &mut Vec<Id>,
+) -> bool {
+    let Picture::Panel { title, body } = view.picture else {
+        return false;
+    };
+    let (title, body) = (strings.label(title), strings.label(body));
+    let button = panel_button(ui, view, system, strings, palette);
+    let (ids, pressed) = panel(ui, frame, (&title, &body), button, palette);
+    labels.extend(ids);
+    pressed
+}
+
+/// The strip's part of the preview, drawn from its measure when it is
+/// shown, after the notice row (so the row's button comes first in Tab
+/// order): its sentence added to `labels`, and what was activated on it
+/// set in `output`, which is returned.
+fn strip_part(
+    ui: &Ui,
+    strip: Option<StripLayout>,
+    output: MainOutput,
+    strings: &Strings,
+    palette: &Palette,
+    labels: &mut Vec<Id>,
+) -> MainOutput {
+    let Some(strip) = strip else {
+        return output;
+    };
+    let (label, strip_output) = strip_paint(ui, strip, strings, palette);
+    labels.push(label);
+    MainOutput {
+        strip_closed: strip_output.strip_closed,
+        try_again: strip_output.try_again,
+        choose_camera: strip_output.choose_camera,
+        ..output
+    }
+}
+
+/// The notice row's part of the preview `frame`, under `badge`, above
+/// `floor` (the strip's top or the frame's bottom), where the picture's
+/// place is `free` (no panel): whether the row has room, answered on every
+/// pass, and the row itself for `notice`'s version when it has room and the
+/// place is free, its sentence added to `labels`. Returns the output's
+/// notice fields; the others are left at their defaults. The strip's
+/// sentences are assumed not to reach the row's place at the window's
+/// width; for the sentence that an announced update was not installed,
+/// `the_not_installed_strip_leaves_the_notice_its_room_at_the_windows_width`
+/// pins it.
+fn notice_part(
+    ui: &Ui,
+    (frame, badge, floor, free): (Rect, Rect, f32, bool),
+    notice: Option<crate::updater::Version>,
+    strings: &Strings,
+    palette: &Palette,
+    labels: &mut Vec<Id>,
+) -> MainOutput {
+    let row = NoticeRow::layout(ui, frame, badge, strings, palette);
+    let room = row.fits_above(floor);
+    let mut output = MainOutput {
+        notice_room: room,
+        picture_place_free: free,
+        ..MainOutput::default()
+    };
+    if let Some(version) = notice.filter(|_| room && free) {
+        let text = strings.install_line(NOTICE_ID, &version);
+        let (label, pressed) = row.paint(ui, &text, palette);
+        labels.push(label);
+        output.notice_drawn = true;
+        output.skip_pressed = pressed;
+    }
     output
 }
 
@@ -190,8 +289,8 @@ fn text_node(
 }
 
 /// `.badge.solid` at the frame's top left, 8 px in, one row; a polite
-/// status node. Returns the node's id.
-fn badge(ui: &Ui, frame: Rect, text: &str, tone: Tone, palette: &Palette) -> Id {
+/// status node. Returns the node's id and the badge's rectangle.
+fn badge(ui: &Ui, frame: Rect, text: &str, tone: Tone, palette: &Palette) -> (Id, Rect) {
     let (fill, colour) = match tone {
         Tone::Positive => (palette.bg_positive_solid, palette.fg_on_positive_solid),
         Tone::Warning => (palette.bg_warning_solid, palette.fg_on_warning_solid),
@@ -220,7 +319,7 @@ fn badge(ui: &Ui, frame: Rect, text: &str, tone: Tone, palette: &Palette) -> Id 
     let id = text_node(ui, ui.painter(), (key, pos), galley, Role::Status, text);
     ui.ctx()
         .accesskit_node_builder(id, |node| node.set_live(Live::Polite));
-    id
+    (id, rect)
 }
 
 /// What the strip ends with. The close control never shares a strip with a
@@ -254,12 +353,16 @@ impl Trailing {
 }
 
 /// What the strip of `view` ends with: the close control when it may be
-/// closed (a notice's, or the guide's sentence), 다시 시도 or 카메라 선택
-/// when the row offers it. The view model's other actions are not drawn on
-/// the strip (the panel draws its own).
+/// closed (a notice's, the guide's sentence, the sentence that this copy
+/// cannot update itself, or the one that an announced update was not
+/// installed), 다시 시도 or 카메라 선택 when the row offers it. The view
+/// model's other actions are not drawn on the strip (the panel draws its
+/// own).
 fn trailing_for(ui: &Ui, view: &StateView, strings: &Strings, palette: &Palette) -> Trailing {
+    let own_close =
+        view.guide_strip() || view.cannot_update_strip() || view.update_not_installed_strip();
     match view.action {
-        _ if strip_can_close(view.row) || view.guide_strip() => Trailing::Close,
+        _ if strip_can_close(view.row) || own_close => Trailing::Close,
         Some(action @ (Action::TryAgain | Action::ChooseCamera)) => {
             let name = strings.label(action.label_id());
             let colours = ButtonColours::on_picture_band(palette);
@@ -312,19 +415,29 @@ fn button_label(ui: &Ui, name: &str, colour: Color32) -> Arc<Galley> {
     layout(ui, name, &style)
 }
 
+/// The strip, measured and not yet drawn ([`strip_layout`]).
+struct StripLayout {
+    /// The band, along the frame's bottom edge.
+    rect: Rect,
+    text: String,
+    galley: Arc<Galley>,
+    /// The inner row's height: the text's, or the button's when taller.
+    inner: f32,
+    trailing: Trailing,
+}
+
 /// The strip along the frame's bottom edge, inside it, growing upward as
-/// far as its text needs, with `trailing` at its end. With 다시 시도 the
-/// inner row is at least the button's height and a shorter text is centred
-/// on it; every other strip is as tall as its text. Returns the text node's
-/// id and what was activated.
-fn strip(
+/// far as its text needs, with `trailing` at its end, measured only (no
+/// widget): with 다시 시도 the inner row is at least the button's height
+/// and a shorter text is centred on it; every other strip is as tall as
+/// its text.
+fn strip_layout(
     ui: &Ui,
     frame: Rect,
-    text: &str,
+    text: String,
     trailing: Trailing,
-    strings: &Strings,
     palette: &Palette,
-) -> (Id, MainOutput) {
+) -> StripLayout {
     let style = Style {
         token: &tokens::T4_REGULAR,
         colour: palette.palette_static_white.color32(),
@@ -332,11 +445,35 @@ fn strip(
         one_row: false,
         halign: Align::Min,
     };
-    let galley = layout(ui, text, &style);
-    let text_height = galley.size().y;
-    let inner = text_height.max(trailing.min_height());
+    let galley = layout(ui, &text, &style);
+    let inner = galley.size().y.max(trailing.min_height());
     let height = inner + 2.0 * space::X3;
     let rect = Rect::from_min_max(pos2(frame.left(), frame.bottom() - height), frame.max);
+    StripLayout {
+        rect,
+        text,
+        galley,
+        inner,
+        trailing,
+    }
+}
+
+/// Draws the strip [`strip_layout`] measured. Returns the text node's id
+/// and what was activated.
+fn strip_paint(
+    ui: &Ui,
+    strip: StripLayout,
+    strings: &Strings,
+    palette: &Palette,
+) -> (Id, MainOutput) {
+    let StripLayout {
+        rect,
+        text,
+        galley,
+        inner,
+        trailing,
+    } = strip;
+    let text_height = galley.size().y;
     let r3 = radius::R3 as u8;
     let corners = CornerRadius {
         nw: 0,
@@ -348,7 +485,7 @@ fn strip(
         .rect_filled(rect, corners, palette.bg_picture_band.color32());
     let pos = rect.min + vec2(space::X4, space::X3 + (inner - text_height) / 2.0);
     let key = ui.scope_id().with("garim-strip");
-    let id = text_node(ui, ui.painter(), (key, pos), galley, Role::Label, text);
+    let id = text_node(ui, ui.painter(), (key, pos), galley, Role::Label, &text);
     // Polite, as the badge: a strip that appears or changes (a bare face
     // sent, a camera lost) is announced without taking the focus. It stays
     // a label; the badge is the one status node.
@@ -367,6 +504,74 @@ fn strip(
         }
     }
     (id, output)
+}
+
+/// The notice row of Garim's own update on Windows, measured: the
+/// preview's width, `space::X2` under the badge, in the strip's look (the
+/// picture band, white text, the strip's margins) with its button at the
+/// trailing end, all four corners rounded.
+struct NoticeRow {
+    rect: Rect,
+    /// The button's accessible name and laid-out label.
+    skip: String,
+    label: Arc<Galley>,
+}
+
+impl NoticeRow {
+    /// The row under `badge` in `frame`. Its height is the button's plus
+    /// the strip's margins above and below: the sentence is one row of
+    /// `T4_REGULAR`, lower than the button, so the height needs no text and
+    /// the room is known on every pass, with or without a notice.
+    fn layout(ui: &Ui, frame: Rect, badge: Rect, strings: &Strings, palette: &Palette) -> Self {
+        let skip = strings.label(NOTICE_SKIP_ID);
+        let label = button_label(ui, &skip, ButtonColours::on_picture_band(palette).text);
+        let height = button_size(&label).y + 2.0 * space::X3;
+        let top = badge.bottom() + space::X2;
+        let rect = Rect::from_min_size(pos2(frame.left(), top), vec2(frame.width(), height));
+        Self { rect, skip, label }
+    }
+
+    /// Whether the row, `space::X2` clear of it, ends above `floor` (the
+    /// strip's top, or the frame's bottom).
+    fn fits_above(&self, floor: f32) -> bool {
+        self.rect.bottom() + space::X2 <= floor
+    }
+
+    /// Draws the row with `text`, one row, beside its button: a polite
+    /// label (announced, never focused) and a button that never takes the
+    /// focus by itself. The label's id and whether the button was pressed.
+    fn paint(self, ui: &Ui, text: &str, palette: &Palette) -> (Id, bool) {
+        let Self { rect, skip, label } = self;
+        let corners = CornerRadius::same(radius::R3 as u8);
+        ui.painter()
+            .rect_filled(rect, corners, palette.bg_picture_band.color32());
+        let button = button_size(&label);
+        let style = Style {
+            token: &tokens::T4_REGULAR,
+            colour: palette.palette_static_white.color32(),
+            width: rect.width() - 2.0 * space::X4 - button.x - space::X2,
+            one_row: true,
+            halign: Align::Min,
+        };
+        let galley = layout(ui, text, &style);
+        let pos = pos2(
+            rect.left() + space::X4,
+            rect.center().y - galley.size().y / 2.0,
+        );
+        let key = ui.scope_id().with("garim-notice");
+        let id = text_node(ui, ui.painter(), (key, pos), galley, Role::Label, text);
+        ui.ctx()
+            .accesskit_node_builder(id, |node| node.set_live(Live::Polite));
+        let min = pos2(
+            rect.right() - space::X4 - button.x,
+            rect.center().y - button.y / 2.0,
+        );
+        let key = ui.scope_id().with("garim-notice-skip");
+        let at = Rect::from_min_size(min, button);
+        let colours = ButtonColours::on_picture_band(palette);
+        let pressed = solid_button(ui, (key, at), (&skip, label), colours, palette);
+        (id, pressed)
+    }
 }
 
 /// `.btn.s`'s box round `label`: padding 8 by 14, at least 36 high.
@@ -588,7 +793,10 @@ mod tests {
             mask_note: None,
             background_note: None,
             guide: false,
+            cannot_update: false,
+            update_not_installed: false,
             own_note: None,
+            update_notice: None,
         }
     }
 
@@ -878,19 +1086,23 @@ mod tests {
     }
 
     #[test]
-    fn only_the_notice_and_guide_strips_have_a_close_button() {
+    fn only_the_notice_guide_and_cannot_update_strips_have_a_close_button() {
         let strings = english();
         let close = strings.label(STRIP_CLOSE_ID);
         let mut closable = Vec::new();
-        let mut guides = 0;
+        let (mut guides, mut cannot_update) = (0, 0);
         for view in one_view_per_row() {
             let tree = shown(&view, &strings);
             let button = tree.named(&close);
-            if (strip_can_close(view.row) || view.guide_strip()) && view.strip().is_some() {
+            let own_close = view.guide_strip()
+                || view.cannot_update_strip()
+                || view.update_not_installed_strip();
+            if (strip_can_close(view.row) || own_close) && view.strip().is_some() {
                 let role = button.map(Node::role);
                 assert_eq!(role, Some(Role::Button), "{:?}", view.row);
                 closable.push(view.row);
                 guides += usize::from(view.guide_strip());
+                cannot_update += usize::from(view.cannot_update_strip());
             } else {
                 assert!(button.is_none(), "{:?}", view.row);
             }
@@ -898,6 +1110,148 @@ mod tests {
         assert!(closable.contains(&Row::OtherFeeder), "{closable:?}");
         assert!(closable.contains(&Row::NormalCameraInUse), "{closable:?}");
         assert!(guides > 0, "the guide's view was not visited");
+        assert!(cannot_update > 0, "the cannot-update view was not visited");
+    }
+
+    /// A covered picture or nobody, read by no program, in a copy that
+    /// cannot update itself.
+    fn cannot_update_views() -> [StateView; 2] {
+        let covered = Facts {
+            readers: Readers::NoReader,
+            cannot_update: true,
+            ..facts()
+        };
+        let nobody = Facts {
+            picture: Some(PolicyOutput::NoPerson),
+            composed: Some(PolicyOutput::NoPerson),
+            ..covered.clone()
+        };
+        [window_view(&covered), window_view(&nobody)]
+    }
+
+    #[test]
+    fn the_cannot_update_strip_has_a_close_button() {
+        let strings = english();
+        let ctx = themed();
+        let close = strings.label(STRIP_CLOSE_ID);
+        for view in cannot_update_views() {
+            assert!(view.cannot_update_strip(), "{:?}", view.row);
+            let shown = pass(&view, None, true);
+            let (tree, output) = draw(&ctx, Vec::new(), &shown, &strings);
+            assert!(!output.strip_closed);
+            let button = tree.named(&close).expect("no close");
+            assert_eq!(button.role(), Role::Button, "{:?}", view.row);
+            let mut closed = false;
+            click(&ctx, bounds(button).center(), |ui| {
+                closed |= main_view(ui, &shown, strings.system(), &strings).strip_closed;
+            });
+            assert!(closed, "{:?}", view.row);
+        }
+    }
+
+    /// In every locale (the pseudo one too) and worded for every system, on
+    /// both rows that carry it.
+    #[test]
+    fn the_cannot_update_strip_is_never_cut() {
+        let ctx = themed();
+        let mut measured = 0;
+        for locale in LOCALES {
+            for system in SYSTEMS {
+                let strings = Strings::for_system(locale, system);
+                for view in cannot_update_views() {
+                    let case = format!("{locale:?} {system:?} {:?}", view.row);
+                    assert!(view.cannot_update_strip(), "{case}");
+                    let tree = draw(&ctx, Vec::new(), &pass(&view, None, true), &strings).0;
+                    strip_fits(&tree, &view, &strings, &case);
+                    measured += 1;
+                }
+            }
+        }
+        assert_eq!(measured, LOCALES.len() * SYSTEMS.len() * 2);
+    }
+
+    /// A covered picture or nobody, read by no program, after an announced
+    /// update was not installed.
+    fn not_installed_views() -> [StateView; 2] {
+        let covered = Facts {
+            readers: Readers::NoReader,
+            update_not_installed: true,
+            ..facts()
+        };
+        let nobody = Facts {
+            picture: Some(PolicyOutput::NoPerson),
+            composed: Some(PolicyOutput::NoPerson),
+            ..covered.clone()
+        };
+        [window_view(&covered), window_view(&nobody)]
+    }
+
+    #[test]
+    fn the_not_installed_strip_ends_with_the_close_control() {
+        let strings = english();
+        let ctx = themed();
+        let close = strings.label(STRIP_CLOSE_ID);
+        for view in not_installed_views() {
+            assert!(view.update_not_installed_strip(), "{:?}", view.row);
+            let shown = pass(&view, None, true);
+            let (tree, output) = draw(&ctx, Vec::new(), &shown, &strings);
+            assert!(!output.strip_closed);
+            let button = tree.named(&close).expect("no close");
+            assert_eq!(button.role(), Role::Button, "{:?}", view.row);
+            let mut closed = false;
+            click(&ctx, bounds(button).center(), |ui| {
+                closed |= main_view(ui, &shown, strings.system(), &strings).strip_closed;
+            });
+            assert!(closed, "{:?}", view.row);
+        }
+    }
+
+    /// Never cut, beside its close control, in English and Korean on both
+    /// rows that carry it.
+    #[test]
+    fn the_sentence_fits_the_strip_in_en_and_ko() {
+        let ctx = themed();
+        for locale in [Locale::En, Locale::Ko] {
+            let strings = Strings::for_system(locale, System::Windows);
+            for view in not_installed_views() {
+                let case = format!("{locale:?} {:?}", view.row);
+                let tree = draw(&ctx, Vec::new(), &pass(&view, None, true), &strings).0;
+                strip_fits(&tree, &view, &strings, &case);
+            }
+        }
+    }
+
+    /// A pin (it passes without the change it guards): it fails if the
+    /// sentence, or the strip's layout, grew until the strip reached the
+    /// notice row's place at the window's width (a frame narrowed to 332 pt
+    /// makes it fail). The notice row's room is read by the conditions of
+    /// Garim's own start (`Rows::notice_room`): a sentence on the strip
+    /// that grew into that room would keep a newer version's notice from
+    /// rising. At the window's width, in English and Korean, the
+    /// not-installed sentence with its close control leaves the room, as
+    /// the same facts without it do.
+    #[test]
+    fn the_not_installed_strip_leaves_the_notice_its_room_at_the_windows_width() {
+        let ctx = themed();
+        let without = window_view(&Facts {
+            readers: Readers::NoReader,
+            ..facts()
+        });
+        for locale in [Locale::En, Locale::Ko] {
+            let strings = Strings::for_system(locale, System::Windows);
+            for with in not_installed_views() {
+                let case = format!("{locale:?} {:?}", with.row);
+                let room = |view: &StateView| {
+                    let (tree, output) = draw(&ctx, Vec::new(), &pass(view, None, true), &strings);
+                    let frame = bounds(image(&tree)).width();
+                    assert_eq!(frame, size::WINDOW_WIDTH - 2.0 * space::X4, "{case}");
+                    output.notice_room
+                };
+                let (sentence, plain) = (room(&with), room(&without));
+                assert!(sentence, "{case}");
+                assert_eq!(sentence, plain, "{case}");
+            }
+        }
     }
 
     #[test]
@@ -1958,5 +2312,223 @@ mod tests {
         let (with, without) = (block(true), block(false));
         assert!(with.height() > 0.0);
         assert_eq!(with, without);
+    }
+
+    // The notice row of Garim's own update on Windows.
+
+    /// The longest version the row is measured with.
+    const LONGEST: &str = "10.12.123";
+
+    fn version(text: &str) -> crate::updater::Version {
+        crate::updater::Version::parse(text).expect("a version")
+    }
+
+    /// `view` with its strip shown and the notice of `text`'s version up.
+    fn noticed(view: &StateView, text: &str) -> PassOutput {
+        PassOutput {
+            facts: Facts {
+                update_notice: Some(version(text)),
+                ..facts()
+            },
+            ..pass(view, None, view.strip().is_some())
+        }
+    }
+
+    /// The row's sentence for `text`'s version.
+    fn notice_sentence(strings: &Strings, text: &str) -> String {
+        strings.install_line(NOTICE_ID, &version(text))
+    }
+
+    /// The row's band: the one rectangle in the picture band's colour
+    /// rounded at all four corners. `None` without the row.
+    fn notice_band(tree: &Tree, theme: egui::Theme) -> Option<Rect> {
+        let band = tokens::palette(theme).bg_picture_band.color32();
+        let corners = CornerRadius::same(radius::R3 as u8);
+        let mut found = Vec::new();
+        each_shape(tree, &mut |shape| {
+            if let Shape::Rect(rect) = shape
+                && rect.corner_radius == corners
+                && rect.fill == band
+            {
+                found.push(rect.rect);
+            }
+        });
+        assert!(found.len() <= 1, "{} notice bands", found.len());
+        found.into_iter().next()
+    }
+
+    /// One pass of `shown` in a preview `width` wide.
+    fn draw_narrow(
+        ctx: &egui::Context,
+        shown: &PassOutput,
+        strings: &Strings,
+    ) -> (Tree, MainOutput) {
+        let mut output = MainOutput::default();
+        let tree = frame(ctx, Vec::new(), |ui| {
+            ui.set_max_width(160.0);
+            output = main_view(ui, shown, strings.system(), strings);
+        });
+        (tree, output)
+    }
+
+    /// In every state row with a picture place of its own, in English and
+    /// Korean, the row is drawn with the longest version between the badge
+    /// and the strip (or the preview's bottom), `space::X2` clear of both,
+    /// inside the frame; over a panel it is not drawn. In a preview too
+    /// small for it beside its strip it is not drawn, and the room is said
+    /// to be missing.
+    #[test]
+    fn the_notice_row_is_drawn_under_the_badge_and_above_the_strip() {
+        let ctx = themed();
+        let theme = ctx.theme();
+        for locale in [Locale::En, Locale::Ko] {
+            let strings = Strings::for_system(locale, System::Windows);
+            for view in one_view_per_row() {
+                let case = format!("{locale:?} {:?}", view.row);
+                let (tree, output) = draw(&ctx, Vec::new(), &noticed(&view, LONGEST), &strings);
+                let panel = matches!(view.picture, Picture::Panel { .. });
+                assert_eq!(output.picture_place_free, !panel, "{case}");
+                if panel {
+                    assert!(!output.notice_drawn, "{case}");
+                    assert!(notice_band(&tree, theme).is_none(), "{case}");
+                    continue;
+                }
+                assert!(output.notice_room, "{case}");
+                assert!(output.notice_drawn, "{case}");
+                let band = notice_band(&tree, theme).unwrap_or_else(|| panic!("{case}: no row"));
+                let frame = bounds(image(&tree));
+                assert!(
+                    frame.contains_rect(band),
+                    "{case}: {band:?} outside {frame:?}"
+                );
+                let badge = bounds(tree.of_role(Role::Status).expect("no badge"));
+                let below = band.top() - badge.bottom();
+                assert!(below >= space::X2 - 0.5, "{case}: {below} under the badge");
+                let floor = strip_fill(&tree).map_or(frame.bottom(), |strip| strip.top());
+                let above = floor - band.bottom();
+                assert!(above >= space::X2 - 0.5, "{case}: {above} above the strip");
+            }
+        }
+        let strings = Strings::for_system(Locale::En, System::Windows);
+        let (tree, output) = draw_narrow(&ctx, &noticed(&blurred(), LONGEST), &strings);
+        assert!(!output.notice_room);
+        assert!(!output.notice_drawn);
+        assert!(notice_band(&tree, theme).is_none());
+        assert!(!tree.texts().contains(&notice_sentence(&strings, LONGEST)));
+    }
+
+    #[test]
+    fn no_notice_over_a_panel() {
+        let strings = Strings::for_system(Locale::En, System::Windows);
+        let ctx = themed();
+        let (tree, output) = draw(&ctx, Vec::new(), &noticed(&permission(), "0.2.0"), &strings);
+        assert!(!output.picture_place_free);
+        assert!(!output.notice_drawn);
+        assert!(!tree.texts().contains(&notice_sentence(&strings, "0.2.0")));
+        assert!(tree.named(&strings.label(NOTICE_SKIP_ID)).is_none());
+    }
+
+    /// Whether the row would have room, and whether the picture's place is
+    /// free, are answered on every pass, with no notice up as well.
+    #[test]
+    fn the_rooms_answer_exists_before_a_notice() {
+        let strings = Strings::for_system(Locale::En, System::Windows);
+        let ctx = themed();
+        let (tree, output) = draw(&ctx, Vec::new(), &pass(&blurred(), None, true), &strings);
+        assert!(output.notice_room);
+        assert!(output.picture_place_free);
+        assert!(!output.notice_drawn);
+        assert!(notice_band(&tree, ctx.theme()).is_none());
+        let (_, narrow) = draw_narrow(&ctx, &pass(&blurred(), None, true), &strings);
+        assert!(!narrow.notice_room);
+        let (_, panel) = draw(&ctx, Vec::new(), &pass(&permission(), None, true), &strings);
+        assert!(!panel.picture_place_free);
+    }
+
+    /// The sentence is a polite label among the preview image's labels (the
+    /// badge stays the one status node), the button a node named by its
+    /// text and not among them; nothing takes the focus.
+    #[test]
+    fn the_notice_row_is_a_polite_label_and_a_named_button_and_takes_no_focus() {
+        let strings = Strings::for_system(Locale::En, System::Windows);
+        let ctx = themed();
+        let sentence = notice_sentence(&strings, "0.2.0");
+        let (tree, _) = draw(&ctx, Vec::new(), &noticed(&blurred(), "0.2.0"), &strings);
+        let found = labels(&tree);
+        let texts: Vec<_> = found.iter().filter_map(|node| text_of(node)).collect();
+        let badge = strings.text(&blurred().badge);
+        let strip = strings.text(blurred().strip().expect("a strip"));
+        assert_eq!(texts, [badge.as_str(), &sentence, &strip]);
+        let row = found
+            .iter()
+            .find(|node| text_of(node) == Some(sentence.as_str()))
+            .expect("the row's label");
+        assert_eq!(row.role(), Role::Label);
+        assert_eq!(row.live(), Some(Live::Polite));
+        let statuses = tree.nodes.iter().filter(|n| n.role() == Role::Status);
+        assert_eq!(statuses.count(), 1);
+        let skip = strings.label(NOTICE_SKIP_ID);
+        let button = tree.named(&skip).expect("the skip button");
+        assert_eq!(button.role(), Role::Button);
+        assert!(!found.iter().any(|node| node.label() == Some(skip.as_str())));
+        // With nothing focused, the tree's focus is its root window.
+        let focus = tree.focus.as_ref().map(Node::role);
+        assert!(matches!(focus, None | Some(Role::Window)), "{focus:?}");
+    }
+
+    /// Tab order: the row's button comes before the strip's control.
+    #[test]
+    fn the_row_is_created_before_the_strips_control() {
+        let strings = Strings::for_system(Locale::En, System::Windows);
+        let skip = strings.label(NOTICE_SKIP_ID);
+        let views = [try_again_views()[0].clone(), other_feeder()];
+        let after = [try_again_label(&strings), strings.label(STRIP_CLOSE_ID)];
+        for (view, after) in views.iter().zip(after) {
+            let ctx = themed();
+            let shown = noticed(view, "0.2.0");
+            draw(&ctx, Vec::new(), &shown, &strings);
+            let (tree, _) = draw(&ctx, key(Key::Tab), &shown, &strings);
+            let first = tree.focus.as_ref().and_then(|node| node.label());
+            assert_eq!(first, Some(skip.as_str()), "{:?}", view.row);
+            let (tree, _) = draw(&ctx, key(Key::Tab), &shown, &strings);
+            let second = tree.focus.as_ref().and_then(|node| node.label());
+            assert_eq!(second, Some(after.as_str()), "{:?}", view.row);
+        }
+    }
+
+    /// The sentence with the longest version stays one whole row beside
+    /// its button, `space::X2` apart, at the preview's width, in English
+    /// and Korean.
+    #[test]
+    fn the_notice_row_fits_one_row_in_en_and_ko_with_the_longest_version() {
+        let ctx = themed();
+        for locale in [Locale::En, Locale::Ko] {
+            let strings = Strings::for_system(locale, System::Windows);
+            let sentence = notice_sentence(&strings, LONGEST);
+            let (tree, _) = draw(&ctx, Vec::new(), &noticed(&blurred(), LONGEST), &strings);
+            let galley = one_galley(&tree, &sentence, &format!("{locale:?}"));
+            assert!(!galley.elided, "{locale:?}: cut");
+            assert_eq!(galley.rows.len(), 1, "{locale:?}");
+            let text = label_bounds(&tree, &sentence, "row");
+            let button = bounds(tree.named(&strings.label(NOTICE_SKIP_ID)).expect("button"));
+            let gap = button.left() - text.right();
+            assert!(gap >= space::X2 - 0.5, "{locale:?}: {text:?} {button:?}");
+        }
+    }
+
+    /// A press of the row's button is reported.
+    #[test]
+    fn a_press_of_skip_is_reported() {
+        let strings = Strings::for_system(Locale::En, System::Windows);
+        let shown = noticed(&blurred(), "0.2.0");
+        let ctx = themed();
+        let (tree, output) = draw(&ctx, Vec::new(), &shown, &strings);
+        assert!(!output.skip_pressed);
+        let skip = tree.named(&strings.label(NOTICE_SKIP_ID)).expect("button");
+        let mut pressed = false;
+        click(&ctx, bounds(skip).center(), |ui| {
+            pressed |= main_view(ui, &shown, strings.system(), &strings).skip_pressed;
+        });
+        assert!(pressed);
     }
 }

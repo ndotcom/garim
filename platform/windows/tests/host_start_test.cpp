@@ -2,15 +2,20 @@
 //
 // Starting the host (ADR-0012 item 2, ADR-0021 "Starting the host"). The
 // pure part runs over fakes: the rows, the pacing word, the command line and
-// the per-run step. The system part reads real tokens the test builds, real
-// registry keys under test names, and starts a real child (start_child.exe,
-// copied under the host's file name) that reports what it was given.
+// the per-run step and the text rule of the installed layout. The system
+// part reads real tokens the test builds, real registry keys under test
+// names, runs the product's whole read from a DLL (garim-start-probe.dll,
+// copied into a folder laid out as an installation), and starts a real
+// child (start_child.exe, copied under the host's file name) that reports
+// what it was given. A start through the product's own step is not run:
+// that step starts only a host under Program Files, where no test writes,
+// and it comes with the call that the filter does not make (host_start.h).
 //
 // Where each row is read: the hosted CI runners are a logged-on desktop
 // (session 2, a shell window) with account control off, at high integrity
 // with the elevation type Default, so no row refuses there and the product
-// step runs end to end (HKLM written, a child started through the thread
-// pool); the Full type and a filtered medium token are not present there.
+// step reaches its read of the path; the Full type and a filtered medium
+// token are not present there.
 // The test guest runs this over SSH in session 0 (no shell window: the
 // shell-less row) and, through an interactive scheduled task, on a logged-on
 // desktop as an administrator with account control on (run level Limited:
@@ -390,6 +395,141 @@ void the_products_lookup_finds_the_system_drive_fixed() {
   }
 }
 
+// --- The installed layout ---------------------------------------------------
+
+const ProductTarget kNames{HKEY_LOCAL_MACHINE,
+                           L"",
+                           L"",
+                           GARIM_INSTALL_DIRECTORY_NAME,
+                           GARIM_FILTERS_DIRECTORY_NAME,
+                           GARIM_HOST_FILE_NAME};
+const std::wstring kPf = L"C:\\Program Files";
+const std::wstring kLayout = L"\\Garim\\filters\\";
+
+// host_path_from over a buffer of `chars` holding `program_files`; on true
+// the host path it wrote is in `out`.
+bool host_from(const std::wstring &module, const std::wstring &program_files,
+               std::wstring *out = nullptr, size_t chars = kLineChars) {
+  std::vector<wchar_t> path(chars, L'\0');
+  wcsncpy_s(path.data(), chars, program_files.c_str(), _TRUNCATE);
+  const bool accepted =
+      host_path_from(module.c_str(), kNames, path.data(), chars);
+  if (accepted && out != nullptr) {
+    *out = path.data();
+  }
+  return accepted;
+}
+
+void the_installed_layout_gives_the_host_beside_it() {
+  std::wstring host;
+  CHECK(host_from(kPf + kLayout + L"garim-camera-x64.dll", kPf, &host));
+  CHECK(host == L"C:\\Program Files\\Garim\\garim-app.exe");
+}
+
+// The host's path is built from the Program Files text, so it keeps that
+// text's case whatever the module's path spells.
+void case_may_differ_in_every_part() {
+  std::wstring host;
+  CHECK(host_from(L"c:\\pROGRAM fILES\\gARIM\\FILTERS\\GARIM-CAMERA-X64.DLL",
+                  kPf, &host));
+  CHECK(host == L"C:\\Program Files\\Garim\\garim-app.exe");
+}
+
+void a_module_outside_program_files_is_refused() {
+  CHECK(!host_from(L"C:\\Users\\u\\Garim\\filters\\f.dll", kPf));
+  CHECK(!host_from(L"D:\\Program Files\\Garim\\filters\\f.dll", kPf));
+  CHECK(!host_from(L"C:\\Garim\\filters\\f.dll", kPf));
+  CHECK(!host_from(L"C:\\Program Files (x86)\\Garim\\filters\\f.dll", kPf));
+}
+
+void a_directory_that_only_begins_like_garim_or_filters_is_refused() {
+  CHECK(!host_from(kPf + L"\\GarimX\\filters\\f.dll", kPf));
+  CHECK(!host_from(kPf + L"\\Gari\\filters\\f.dll", kPf));
+  CHECK(!host_from(kPf + L"\\Garim\\filtersX\\f.dll", kPf));
+  CHECK(!host_from(kPf + L"\\Garim\\filter\\f.dll", kPf));
+}
+
+void a_module_path_without_a_file_or_deeper_is_refused() {
+  CHECK(!host_from(kPf + L"\\Garim\\filters", kPf));
+  CHECK(!host_from(kPf + kLayout, kPf));
+  CHECK(!host_from(kPf + kLayout + L"sub\\f.dll", kPf));
+  CHECK(!host_from(kPf + L"\\Garim\\f.dll", kPf));
+  CHECK(!host_from(kPf, kPf));
+  CHECK(!host_from(L"", kPf));
+}
+
+void a_program_files_that_only_begins_alike_is_refused() {
+  CHECK(!host_from(L"C:\\Program FilesX\\Garim\\filters\\f.dll", kPf));
+  CHECK(!host_from(kPf + kLayout + L"f.dll", L"C:\\Program File"));
+}
+
+void other_spellings_of_the_module_path_are_refused() {
+  CHECK(!host_from(L"\\\\?\\" + kPf + kLayout + L"f.dll", kPf));
+  CHECK(!host_from(L"\\\\.\\" + kPf + kLayout + L"f.dll", kPf));
+  CHECK(!host_from(L"C:\\PROGRA~1\\Garim\\filters\\f.dll", kPf));
+  CHECK(!host_from(L"C:/Program Files/Garim/filters/f.dll", kPf));
+  CHECK(!host_from(kPf + L"\\\\Garim\\filters\\f.dll", kPf));
+}
+
+void a_file_part_with_a_separator_colon_or_dots_is_refused() {
+  CHECK(!host_from(kPf + kLayout + L"..\\..\\x.dll", kPf));
+  CHECK(!host_from(kPf + kLayout + L"a/b.dll", kPf));
+  CHECK(!host_from(kPf + kLayout + L"x.dll:s", kPf));
+  CHECK(!host_from(kPf + kLayout + L".", kPf));
+  CHECK(!host_from(kPf + kLayout + L"..", kPf));
+  CHECK(host_from(kPf + kLayout + L"...dll", kPf)); // dots in a name are fine
+}
+
+void one_trailing_backslash_in_program_files_is_the_same_text() {
+  std::wstring host;
+  CHECK(host_from(kPf + kLayout + L"f.dll", kPf + L"\\", &host));
+  CHECK(host == L"C:\\Program Files\\Garim\\garim-app.exe");
+}
+
+// Each text is refused although the module's path would match it (its
+// one trailing backslash taken off).
+void a_program_files_that_is_no_plain_fixed_path_is_refused() {
+  const wchar_t *const texts[] = {
+      L"",
+      L"C",
+      L"C:\\",
+      L"Program Files",
+      L"C:a",
+      L"C:\\a\\\\b",
+      L"C:\\a\\\\",
+      L"C:\\\\",
+      L"C:/a",
+      L"C:\\a/b",
+      L"\\\\server\\share",
+      L"C:\\a\\..\\b",
+      L"C:\\a\\.",
+      L"C:\\.\\a",
+      L"\u00C4:\\a",
+  };
+  for (const wchar_t *text : texts) {
+    std::wstring folder = text;
+    if (!folder.empty() && folder.back() == L'\\') {
+      folder.pop_back();
+    }
+    if (host_from(folder + kLayout + L"f.dll", text)) {
+      std::printf("  accepted: %ls\n", text);
+      CHECK(false);
+    }
+  }
+  // The module path a rule that took off every trailing backslash would
+  // accept for two of them.
+  CHECK(!host_from(L"C:\\a\\Garim\\filters\\f.dll", L"C:\\a\\\\"));
+}
+
+// "C:\Program Files" + "\Garim\garim-app.exe" and its NUL: 37 characters.
+void a_host_path_that_does_not_fit_is_refused() {
+  const std::wstring module = kPf + kLayout + L"f.dll";
+  CHECK(host_from(module, kPf, nullptr, 37));
+  CHECK(!host_from(module, kPf, nullptr, 36));
+  CHECK(host_from(module, kPf + L"\\", nullptr, 37));
+  CHECK(!host_from(module, kPf + L"\\", nullptr, 36));
+}
+
 // --- The per-run step -------------------------------------------------------
 
 // A step's dependencies with counters; the path reader and the submitter
@@ -469,6 +609,9 @@ void a_failed_submit_clears_the_word() {
 
 // --- The registry -----------------------------------------------------------
 
+// The value every test key holds.
+const wchar_t *const kValueName = L"Text";
+
 // A key of this process's own under HKCU\Software, deleted on destruction.
 struct TestKey {
   std::wstring path;
@@ -482,8 +625,8 @@ struct TestKey {
                tag);
     path = name;
   }
-  // Writes `bytes` raw as `type` under the value HostPath; false if the key
-  // cannot be made.
+  // Writes `bytes` raw as `type` under the value kValueName; false if the
+  // key cannot be made.
   LSTATUS write(DWORD type, const void *bytes, DWORD size) const {
     HKEY key = nullptr;
     LSTATUS status =
@@ -492,7 +635,7 @@ struct TestKey {
     if (status != ERROR_SUCCESS) {
       return status;
     }
-    status = RegSetValueExW(key, L"HostPath", 0, type,
+    status = RegSetValueExW(key, kValueName, 0, type,
                             static_cast<const BYTE *>(bytes), size);
     RegCloseKey(key);
     return status;
@@ -503,7 +646,7 @@ struct TestKey {
   }
   ~TestKey() { RegDeleteKeyExW(root, path.c_str(), view, 0); }
   bool read(StartRequest &request) const {
-    return read_host_path(root, path.c_str(), L"HostPath", request);
+    return read_machine_text(root, path.c_str(), kValueName, request);
   }
 };
 
@@ -613,13 +756,54 @@ void the_64_bit_view_is_read_from_an_x86_build() {
   std::printf("  (an x86 build: the key is not in WOW6432Node)\n");
 #endif
   auto request = std::make_unique<StartRequest>();
-  CHECK(read_host_path(HKEY_LOCAL_MACHINE, key.path.c_str(), L"HostPath",
-                       *request));
+  CHECK(read_machine_text(HKEY_LOCAL_MACHINE, key.path.c_str(), kValueName,
+                          *request));
   CHECK(std::wstring(request->path) == L"C:\\Garim\\garim-app.exe");
 }
 
+// Windows' own Program Files, as the product reads it: the 64-bit view's
+// value, which the environment of a process of any architecture names
+// ProgramW6432 (else ProgramFiles, where that variable is absent); in a
+// WOW64 process it differs from the 32-bit view's value.
+void the_product_reads_windows_program_files() {
+  const ProductTarget target = product_target();
+  auto request = std::make_unique<StartRequest>();
+  CHECK(read_machine_text(target.root, target.key, target.value, *request));
+  wchar_t expected[MAX_PATH] = {};
+  if (GetEnvironmentVariableW(L"ProgramW6432", expected, MAX_PATH) == 0) {
+    GetEnvironmentVariableW(L"ProgramFiles", expected, MAX_PATH);
+  }
+  std::printf("  read %ls, the environment %ls\n", request->path, expected);
+  CHECK(std::wstring(request->path) == expected);
+  BOOL wow64 = FALSE;
+  IsWow64Process(GetCurrentProcess(), &wow64);
+  if (!wow64) {
+    std::printf("  (not a WOW64 process: the 32-bit view is not compared)\n");
+    return;
+  }
+  wchar_t view32[MAX_PATH] = {};
+  DWORD size = sizeof(view32);
+  CHECK(RegGetValueW(target.root, target.key, target.value,
+                     RRF_RT_REG_SZ | RRF_NOEXPAND | RRF_SUBKEY_WOW6432KEY,
+                     nullptr, view32, &size) == ERROR_SUCCESS);
+  std::printf("  the 32-bit view: %ls\n", view32);
+  CHECK(std::wstring(request->path) != view32);
+}
+
+// Windows fills the buffer and truncates without failing; the read refuses
+// that. In a test executable the module is the executable itself.
+void a_module_path_that_fills_the_buffer_is_refused() {
+  wchar_t whole[MAX_PATH] = {};
+  CHECK(own_module_path(whole, MAX_PATH));
+  wchar_t expected[MAX_PATH] = {};
+  GetModuleFileNameW(nullptr, expected, MAX_PATH);
+  CHECK(std::wstring(whole) == expected);
+  wchar_t four[4] = {};
+  CHECK(!own_module_path(four, 4));
+}
+
 void with_no_path_value_nothing_is_submitted() {
-  TestKey key(L"switch"); // never written: the switch is off
+  TestKey key(L"switch"); // never written: the read finds nothing
   Step step;
   struct Context {
     Step *step;
@@ -642,13 +826,18 @@ void with_no_path_value_nothing_is_submitted() {
         step.under_way.load() == 0);
 }
 
-void the_product_reads_hklm_and_the_generated_names() {
+// With the one-line product read and its source-text test
+// (installer_scripts.tests.ps1), this is what stands against a literal or
+// another source in the product.
+void the_product_names_windows_value_and_the_generated_names() {
   const ProductTarget target = product_target();
   CHECK(target.root == HKEY_LOCAL_MACHINE);
-  CHECK(std::wstring(target.key) == GARIM_HOST_PATH_KEY);
-  CHECK(std::wstring(target.value) == GARIM_HOST_PATH_VALUE);
+  CHECK(std::wstring(target.key) ==
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion");
+  CHECK(std::wstring(target.value) == L"ProgramFilesDir");
+  CHECK(std::wstring(target.directory_name) == GARIM_INSTALL_DIRECTORY_NAME);
+  CHECK(std::wstring(target.filters_name) == GARIM_FILTERS_DIRECTORY_NAME);
   CHECK(std::wstring(target.file_name) == GARIM_HOST_FILE_NAME);
-  CHECK(std::wstring(GARIM_HOST_PATH_KEY) == L"SOFTWARE\\Garim");
 }
 
 // --- The system part: real tokens -------------------------------------------
@@ -1079,20 +1268,53 @@ std::wstring beside_this_test(const wchar_t *file_name) {
 
 bool g_image_ready = false;
 
-// Removes this test's directories left by runs that have ended (an image
-// can stay locked for a moment after its process ended, as an antivirus
-// scan holds it, and the run's own removal then fails).
-void remove_ended_runs_directories() {
+void remove_child_directory(const std::wstring &directory) {
+  DeleteFileW((directory + L"\\" + GARIM_HOST_FILE_NAME).c_str());
+  RemoveDirectoryW(directory.c_str());
+}
+
+// Each part of the probe's tree by its exact name, the file first; a part
+// that is there and cannot be removed is printed.
+void remove_probe_tree(const std::wstring &top) {
+  const std::wstring pf = top + L"\\pf";
+  const std::wstring garim = pf + L"\\" GARIM_INSTALL_DIRECTORY_NAME;
+  const std::wstring filters = garim + L"\\" GARIM_FILTERS_DIRECTORY_NAME;
+  const std::wstring file = filters + L"\\" GARIM_START_PROBE;
+  const bool removed = DeleteFileW(file.c_str()) != FALSE;
+  const DWORD error = removed ? ERROR_SUCCESS : GetLastError();
+  if (!removed && error != ERROR_FILE_NOT_FOUND &&
+      error != ERROR_PATH_NOT_FOUND) {
+    std::printf("  could not delete %ls: error %lu\n", file.c_str(), error);
+  }
+  for (const std::wstring &directory :
+       {filters, garim, pf, top + L"\\pg", top}) {
+    if (!RemoveDirectoryW(directory.c_str()) &&
+        GetLastError() != ERROR_FILE_NOT_FOUND &&
+        GetLastError() != ERROR_PATH_NOT_FOUND) {
+      std::printf("  could not remove %ls: error %lu\n", directory.c_str(),
+                  GetLastError());
+    }
+  }
+}
+
+// Removes this test's directories named `prefix`<pid> left by runs that
+// have ended (an image can stay locked for a moment after its process
+// ended, as an antivirus scan holds it, and the run's own removal then
+// fails), and, unless this process has made its own already, a leftover of
+// this process's name.
+void remove_ended_runs(const wchar_t *prefix,
+                       void (*remove)(const std::wstring &), bool made) {
   wchar_t temp[MAX_PATH];
   const DWORD length = GetTempPathW(MAX_PATH, temp);
   const std::wstring root(temp, length);
   WIN32_FIND_DATAW found{};
-  HANDLE search = FindFirstFileW((root + L"garim-start-*").c_str(), &found);
+  HANDLE search = FindFirstFileW((root + prefix + L"*").c_str(), &found);
   if (search == INVALID_HANDLE_VALUE) {
     return;
   }
   do {
-    const DWORD pid = std::wcstoul(found.cFileName + 12, nullptr, 10);
+    const DWORD pid =
+        std::wcstoul(found.cFileName + wcslen(prefix), nullptr, 10);
     // A process that has ended may still be referenced (and so openable).
     Owned process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
     DWORD code = STILL_ACTIVE;
@@ -1100,13 +1322,18 @@ void remove_ended_runs_directories() {
         process.handle == nullptr
             ? GetLastError() == ERROR_INVALID_PARAMETER
             : GetExitCodeProcess(process.handle, &code) && code != STILL_ACTIVE;
-    if (pid == GetCurrentProcessId() || ended) {
-      const std::wstring directory = root + found.cFileName;
-      DeleteFileW((directory + L"\\" + GARIM_HOST_FILE_NAME).c_str());
-      RemoveDirectoryW(directory.c_str());
+    if (pid == GetCurrentProcessId() ? !made : ended) {
+      remove(root + found.cFileName);
     }
   } while (FindNextFileW(search, &found));
   FindClose(search);
+}
+
+bool probe_tree_made();
+
+void remove_ended_runs_directories() {
+  remove_ended_runs(L"garim-start-", remove_child_directory, g_image_ready);
+  remove_ended_runs(L"garim-probe-", remove_probe_tree, probe_tree_made());
 }
 
 bool prepare_child_image() {
@@ -1117,11 +1344,267 @@ bool prepare_child_image() {
   if (!CreateDirectoryW(child_directory().c_str(), nullptr) ||
       !CopyFileW(beside_this_test(L"" GARIM_START_CHILD).c_str(),
                  child_image().c_str(), FALSE)) {
-    std::printf("  cannot copy the child: error %lu\n", GetLastError());
+    const DWORD error = GetLastError();
+    std::printf("  cannot copy the child: error %lu\n", error);
+    SetLastError(error); // the caller reads it after the print
     return false;
   }
   g_image_ready = true;
   return true;
+}
+
+// --- The system part: the whole read, from a DLL ----------------------------
+
+// The probe's tree: <temp>\garim-probe-<pid>\pf\Garim\filters\<the probe>,
+// and the empty sibling pg. `temp` is GetTempPathW's text without its last
+// backslash, converted nowhere.
+struct ProbeTree {
+  std::wstring top;
+  std::wstring pf;
+  std::wstring pg;
+  std::wstring file;
+  bool ready = false;
+};
+ProbeTree g_probe;
+
+bool probe_tree_made() { return g_probe.ready; }
+
+bool prepare_probe_tree() {
+  if (g_probe.ready) {
+    return true;
+  }
+  remove_ended_runs_directories(); // a leftover of this pid's name included
+  wchar_t temp[MAX_PATH];
+  const DWORD length = GetTempPathW(MAX_PATH, temp);
+  wchar_t top[MAX_PATH];
+  swprintf_s(top, L"%.*ls\\garim-probe-%lu",
+             static_cast<int>(length > 0 ? length - 1 : 0), temp,
+             GetCurrentProcessId());
+  g_probe.top = top;
+  g_probe.pf = g_probe.top + L"\\pf";
+  g_probe.pg = g_probe.top + L"\\pg";
+  const std::wstring garim = g_probe.pf + L"\\" GARIM_INSTALL_DIRECTORY_NAME;
+  const std::wstring filters = garim + L"\\" GARIM_FILTERS_DIRECTORY_NAME;
+  g_probe.file = filters + L"\\" GARIM_START_PROBE;
+  for (const std::wstring &directory :
+       {g_probe.top, g_probe.pf, garim, filters, g_probe.pg}) {
+    if (!CreateDirectoryW(directory.c_str(), nullptr)) {
+      std::printf("  cannot make %ls: error %lu\n", directory.c_str(),
+                  GetLastError());
+      return false;
+    }
+  }
+  if (!CopyFileW(beside_this_test(L"" GARIM_START_PROBE).c_str(),
+                 g_probe.file.c_str(), TRUE)) {
+    std::printf("  cannot copy the probe: error %lu\n", GetLastError());
+    return false;
+  }
+  g_probe.ready = true;
+  return true;
+}
+
+// ASCII letters only, so that no other character changes.
+std::wstring ascii_case(std::wstring text, bool upper) {
+  for (wchar_t &c : text) {
+    if (upper && c >= L'a' && c <= L'z') {
+      c = static_cast<wchar_t>(c - L'a' + L'A');
+    } else if (!upper && c >= L'A' && c <= L'Z') {
+      c = static_cast<wchar_t>(c - L'A' + L'a');
+    }
+  }
+  return text;
+}
+
+bool says_fixed(const wchar_t *) { return true; }
+bool says_not_fixed(const wchar_t *) { return false; }
+
+using ProbeRead = int(__cdecl *)(const ProductTarget *,
+                                 bool (*)(const wchar_t *), StartRequest *,
+                                 wchar_t *, DWORD);
+
+// One whole read: the value written under a test key in HKLM's 64-bit view,
+// the probe loaded by `load_path` (not loaded before), called, freed.
+struct ProbeRun {
+  bool ran = false;
+  bool accepted = false;
+  wchar_t module[MAX_PATH] = {};
+  std::unique_ptr<StartRequest> request{new StartRequest};
+};
+
+void call_probe(const std::wstring &load_path, const ProductTarget &target,
+                bool (*is_fixed)(const wchar_t *), ProbeRun &run) {
+  CHECK(GetModuleHandleW(load_path.c_str()) == nullptr);
+  HMODULE probe = LoadLibraryExW(load_path.c_str(), nullptr, 0);
+  if (probe == nullptr) {
+    std::printf("  cannot load %ls: error %lu\n", load_path.c_str(),
+                GetLastError());
+    return;
+  }
+  auto read = reinterpret_cast<ProbeRead>(
+      reinterpret_cast<void *>(GetProcAddress(probe, "garim_probe_read")));
+  if (read != nullptr) {
+    run.accepted =
+        read(&target, is_fixed, run.request.get(), run.module, MAX_PATH) != 0;
+    run.ran = true;
+  }
+  FreeLibrary(probe);
+  CHECK(run.ran);
+}
+
+// False, printed, when HKLM cannot be written here (a failure under CI).
+bool run_probe(const std::wstring &value, const std::wstring &load_path,
+               bool (*is_fixed)(const wchar_t *), ProbeRun &run) {
+  if (!prepare_probe_tree()) {
+    CHECK(false);
+    return false;
+  }
+  TestKey key(L"probe", HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY);
+  const LSTATUS written = key.write_string(REG_SZ, value);
+  if (written != ERROR_SUCCESS) {
+    std::printf("  NOT TESTED here: cannot write HKLM (error %ld)%s\n",
+                static_cast<long>(written),
+                in_ci() ? "; CI must run elevated" : "");
+    CHECK(!in_ci());
+    return false;
+  }
+  const ProductTarget target{HKEY_LOCAL_MACHINE,
+                             key.path.c_str(),
+                             kValueName,
+                             GARIM_INSTALL_DIRECTORY_NAME,
+                             GARIM_FILTERS_DIRECTORY_NAME,
+                             GARIM_HOST_FILE_NAME};
+  std::fill(std::begin(run.request->directory),
+            std::end(run.request->directory), L'#');
+  call_probe(load_path, target, is_fixed, run);
+  return run.ran;
+}
+
+std::wstring line_for(const std::wstring &program_files) {
+  return L"\"" + program_files +
+         L"\\" GARIM_INSTALL_DIRECTORY_NAME L"\\" GARIM_HOST_FILE_NAME L"\""
+         L" " GARIM_STARTED_BY_CAMERA_ARGUMENT;
+}
+
+// The value is the pf folder in lower case, the probe is loaded by its path
+// in upper case, and the folders were made in the case they have: the
+// module path the probe reports differs from the value (checked here), so a
+// host path built from the module's path cannot give the expected line.
+void the_installed_layout_is_accepted_through_the_whole_read() {
+  if (!prepare_probe_tree()) {
+    CHECK(false);
+    return;
+  }
+  ProbeRun run;
+  const std::wstring value = ascii_case(g_probe.pf, false);
+  if (!run_probe(value, ascii_case(g_probe.file, true), says_fixed, run)) {
+    return;
+  }
+  std::printf("  the loader reported %ls\n", run.module);
+  CHECK(run.module[0] != L'\0');
+  CHECK(std::wstring(run.module).compare(0, value.size(), value) != 0);
+  CHECK(run.accepted);
+  CHECK(std::wstring(run.request->line) == line_for(value));
+}
+
+void a_trailing_backslash_in_the_value_is_accepted_through_the_whole_read() {
+  if (!prepare_probe_tree()) {
+    CHECK(false);
+    return;
+  }
+  ProbeRun run;
+  if (!run_probe(g_probe.pf + L"\\", g_probe.file, says_fixed, run)) {
+    return;
+  }
+  CHECK(run.accepted);
+  CHECK(std::wstring(run.request->line) == line_for(g_probe.pf));
+}
+
+// The read stopped at the rule: build_command_line, which writes the line
+// and the directory, did not run.
+void a_garim_filters_folder_the_value_does_not_name_is_refused() {
+  if (!prepare_probe_tree()) {
+    CHECK(false);
+    return;
+  }
+  ProbeRun run;
+  if (!run_probe(g_probe.pg, g_probe.file, says_fixed, run)) {
+    return;
+  }
+  CHECK(!run.accepted);
+  CHECK(std::wstring(run.request->line) == run.module);
+  CHECK(std::all_of(std::begin(run.request->directory),
+                    std::end(run.request->directory),
+                    [](wchar_t c) { return c == L'#'; }));
+}
+
+// Sets the three variables for as long as it lives and restores each as it
+// was (or removes it) on every way out.
+struct ProgramFilesVariables {
+  const wchar_t *names[3] = {L"ProgramFiles", L"ProgramW6432",
+                             L"ProgramFiles(x86)"};
+  wchar_t saved[3][MAX_PATH] = {};
+  bool had[3] = {};
+  explicit ProgramFilesVariables(const std::wstring &value) {
+    for (int i = 0; i < 3; ++i) {
+      had[i] = GetEnvironmentVariableW(names[i], saved[i], MAX_PATH) != 0;
+      SetEnvironmentVariableW(names[i], value.c_str());
+    }
+  }
+  ~ProgramFilesVariables() {
+    for (int i = 0; i < 3; ++i) {
+      SetEnvironmentVariableW(names[i], had[i] ? saved[i] : nullptr);
+    }
+  }
+};
+
+// The variables are set before the probe is loaded (when a DLL's C runtime
+// copies the environment is not stated), and name the folder the module is
+// in while the value names the sibling.
+void the_environment_is_not_read() {
+  if (!prepare_probe_tree()) {
+    CHECK(false);
+    return;
+  }
+  ProbeRun run;
+  const ProgramFilesVariables variables(g_probe.pf);
+  if (!run_probe(g_probe.pg, g_probe.file, says_fixed, run)) {
+    return;
+  }
+  CHECK(!run.accepted);
+}
+
+void a_drive_that_is_not_fixed_is_refused_through_the_whole_read() {
+  if (!prepare_probe_tree()) {
+    CHECK(false);
+    return;
+  }
+  ProbeRun run;
+  if (!run_probe(g_probe.pf, g_probe.file, says_not_fixed, run)) {
+    return;
+  }
+  CHECK(!run.accepted);
+}
+
+void the_probe_exports_one_function_and_registers_nothing() {
+  if (!prepare_probe_tree()) {
+    CHECK(false);
+    return;
+  }
+  CHECK(GetModuleHandleW(g_probe.file.c_str()) == nullptr);
+  HMODULE probe = LoadLibraryExW(g_probe.file.c_str(), nullptr, 0);
+  CHECK(probe != nullptr);
+  if (probe == nullptr) {
+    return;
+  }
+  CHECK(GetProcAddress(probe, "garim_probe_read") != nullptr);
+  for (const char *entry : {"DllRegisterServer", "DllUnregisterServer",
+                            "DllGetClassObject", "DllCanUnloadNow"}) {
+    if (GetProcAddress(probe, entry) != nullptr) {
+      std::printf("  the probe exports %s\n", entry);
+      CHECK(false);
+    }
+  }
+  FreeLibrary(probe);
 }
 
 // The report section, its events, the inheritable event, and every child
@@ -1134,29 +1617,75 @@ struct Children {
   test::StartReport *view = nullptr;
   std::vector<HANDLE> processes;
   uint32_t number = 0;
+  DWORD error = ERROR_SUCCESS; // the failing call's, when the set-up fails
 };
 Children g_children;
 
-bool set_up_children() {
-  wchar_t section_name[64];
-  wchar_t report_name[64];
-  wchar_t done_name[64];
-  test::report_names(GetCurrentProcessId(), section_name, report_name,
+// `handle`, from a create call for `name` whose GetLastError() is `error`:
+// false, printed, when the call failed or opened an object that existed
+// already (another process's, which this test must not share); such a
+// handle is closed and set to null.
+bool made_new(Children &c, HANDLE &handle, DWORD error, const wchar_t *name) {
+  if (handle != nullptr && error != ERROR_ALREADY_EXISTS) {
+    return true;
+  }
+  if (handle != nullptr) {
+    CloseHandle(handle);
+    handle = nullptr;
+  }
+  c.error = error;
+  std::printf("  cannot create %ls: error %lu\n", name, error);
+  return false;
+}
+
+// The named objects, made by this process alone; the unnamed inheritable
+// event; the child's image.
+bool create_children_objects(Children &c) {
+  unsigned long long created = 0;
+  if (!test::creation_time(GetCurrentProcess(), created)) {
+    c.error = GetLastError();
+    std::printf("  cannot read this process's creation time\n");
+    return false;
+  }
+  wchar_t section_name[test::kNameLength];
+  wchar_t report_name[test::kNameLength];
+  wchar_t done_name[test::kNameLength];
+  test::report_names(GetCurrentProcessId(), created, section_name, report_name,
                      done_name);
-  Children &c = g_children;
+  SetLastError(0);
   c.section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
                                  0, sizeof(test::StartReport), section_name);
+  if (!made_new(c, c.section, GetLastError(), section_name)) {
+    return false;
+  }
+  SetLastError(0);
   c.report = CreateEventW(nullptr, FALSE, FALSE, report_name);
+  if (!made_new(c, c.report, GetLastError(), report_name)) {
+    return false;
+  }
+  SetLastError(0);
   c.done = CreateEventW(nullptr, TRUE, FALSE, done_name);
+  if (!made_new(c, c.done, GetLastError(), done_name)) {
+    return false;
+  }
   SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
   c.inheritable = CreateEventW(&inherit, TRUE, FALSE, nullptr);
-  if (c.section == nullptr || c.report == nullptr || c.done == nullptr ||
-      c.inheritable == nullptr || !prepare_child_image()) {
+  if (c.inheritable == nullptr || !prepare_child_image()) {
+    c.error = GetLastError();
+    return false;
+  }
+  return true;
+}
+
+bool set_up_children() {
+  Children &c = g_children;
+  if (!create_children_objects(c)) {
     return false;
   }
   c.view = static_cast<test::StartReport *>(MapViewOfFile(
       c.section, FILE_MAP_WRITE, 0, 0, sizeof(test::StartReport)));
   if (c.view == nullptr) {
+    c.error = GetLastError();
     return false;
   }
   c.view->inherited_handle =
@@ -1172,6 +1701,10 @@ bool set_up_children() {
 // never reported.
 void print_unreported_children() {
   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) {
+    std::printf("  cannot list the processes: error %lu\n", GetLastError());
+    return;
+  }
   PROCESSENTRY32W entry{};
   entry.dwSize = sizeof(entry);
   for (BOOL more = Process32FirstW(snapshot, &entry); more;
@@ -1194,10 +1727,41 @@ void print_unreported_children() {
   CloseHandle(snapshot);
 }
 
+bool is_recorded_child(uint32_t pid) {
+  for (HANDLE child : g_children.processes) {
+    if (GetProcessId(child) == pid) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// A report that is not start `number`'s, with everything the record holds.
+void print_other_report(uint32_t number, const test::StartReport &r,
+                        ULONGLONG began) {
+  std::printf("  report for start %u holds another: start_number %u, "
+              "reported_number %u, pid %u (%s), parent %u (this test %lu), "
+              "directory %.1024ls, command line %.1024ls, after %llu ms\n",
+              number, r.start_number, r.reported_number, r.pid,
+              is_recorded_child(r.pid) ? "a child of this run"
+                                       : "no child of this run",
+              r.parent_pid, GetCurrentProcessId(), r.directory, r.command_line,
+              static_cast<unsigned long long>(GetTickCount64() - began));
+}
+
 // Waits (bounded: an event, not a sleep) for the report of start `number`
-// and keeps the child's handle; false, printed, when none came.
+// and keeps the child's handle; false, printed, when none came or the
+// report holds another number.
 bool await_report(uint32_t number, test::StartReport &out) {
-  if (WaitForSingleObject(g_children.report, 30000) != WAIT_OBJECT_0) {
+  const ULONGLONG began = GetTickCount64();
+  const DWORD waited = WaitForSingleObject(g_children.report, 30000);
+  if (waited == WAIT_FAILED) {
+    std::printf("  the wait for start %u's report failed: result 0x%lx, "
+                "error %lu\n",
+                number, waited, GetLastError());
+    return false;
+  }
+  if (waited != WAIT_OBJECT_0) {
     print_unreported_children();
     std::printf("  no report within 30 s: the child could not start on "
                 "winsta0\\Default or failed its DLL initialisation\n");
@@ -1205,17 +1769,27 @@ bool await_report(uint32_t number, test::StartReport &out) {
   }
   MemoryBarrier();
   out = *g_children.view;
+  // The record's pid is kept only when the report is this start's: another
+  // pid may be no child of this run, which the teardown cannot end.
+  if (out.reported_number != number) {
+    print_other_report(number, out, began);
+    return false;
+  }
   HANDLE child = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
                              FALSE, out.pid);
   if (child != nullptr) {
     g_children.processes.push_back(child);
   }
-  return out.reported_number == number;
+  return true;
 }
 
+// Clears what a child writes, so a record with `reported_number` 0 was
+// signalled with nothing written (the child writes it last).
 uint32_t next_start() {
   const uint32_t number = ++g_children.number;
   g_children.view->start_number = number;
+  g_children.view->reported_number = 0;
+  g_children.view->pid = 0;
   ResetEvent(g_children.report);
   return number;
 }
@@ -1237,6 +1811,28 @@ bool start_child(test::StartReport &out) {
     return false;
   }
   return await_report(number, out);
+}
+
+// A report that holds another number fails the wait at once, printed, and
+// its pid (here this test's own, which can be opened) is not kept. The line
+// it prints here is announced first, so a search of a log tells it from a
+// real one.
+void a_report_with_another_number_fails_the_wait() {
+  if (g_children.view == nullptr) {
+    std::printf("  the children's objects could not be set up\n");
+    CHECK(false);
+    return;
+  }
+  const uint32_t number = next_start();
+  g_children.view->reported_number = number + 100;
+  g_children.view->pid = GetCurrentProcessId();
+  const std::size_t kept = g_children.processes.size();
+  std::printf("self-check: the next \"report\" line is expected\n");
+  SetEvent(g_children.report);
+  test::StartReport r{};
+  CHECK(!await_report(number, r));
+  CHECK(r.reported_number == number + 100);
+  CHECK(g_children.processes.size() == kept);
 }
 
 void the_child_gets_only_the_argument() {
@@ -1291,11 +1887,91 @@ void the_child_does_not_get_the_consumers_environment() {
   CHECK(r.has_test_variable == 0 && r.has_system_root == 1);
 }
 
+// The verdict is the inheritable event's state: a handle really inherited is
+// this very object in the child, and the child's SetEvent on its value sets
+// it. The child's field can read 1 falsely when the value names another
+// event of the child's own, so it is printed, not checked. One sentinel
+// handle stands for "none" while the product passes no handle list.
 void no_handle_is_inherited() {
   test::StartReport r{};
   CHECK(start_child(r));
-  CHECK(r.set_inherited == 0);
+  if (r.set_inherited != 0) {
+    std::printf("  the child's SetEvent on 0x%llx succeeded (set_inherited "
+                "1): another event of the child's, unless the event below is "
+                "set\n",
+                static_cast<unsigned long long>(r.inherited_handle));
+  }
   CHECK(WaitForSingleObject(g_children.inheritable, 0) == WAIT_TIMEOUT);
+}
+
+// The check above means something only if the child's probe can see an
+// inherited handle: here the test starts the child itself with
+// CreateProcessW, as start_through_helper starts its helper, but with handle
+// inheritance on. It runs after no_handle_is_inherited because it sets that
+// test's event; the reset puts it back (a child that reports only after the
+// wait has timed out could still set it after the reset).
+void a_child_that_inherits_signals_the_inheritable_event() {
+  if (g_children.view == nullptr || g_children.inheritable == nullptr) {
+    std::printf("  the children's objects could not be set up\n");
+    CHECK(false);
+    return;
+  }
+  const uint32_t number = next_start();
+  const std::wstring image = child_image();
+  std::wstring line = L"\"" + image + L"\" " GARIM_STARTED_BY_CAMERA_ARGUMENT;
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  PROCESS_INFORMATION info{};
+  if (!CreateProcessW(image.c_str(), line.data(), nullptr, nullptr, TRUE, 0,
+                      nullptr, nullptr, &startup, &info)) {
+    std::printf("  cannot start the child: error %lu\n", GetLastError());
+    CHECK(false);
+    return;
+  }
+  Owned process(info.hProcess);
+  Owned thread(info.hThread);
+  test::StartReport r{};
+  CHECK(await_report(number, r));
+  // Inherited, the value is the test's event in the child: SetEvent succeeds.
+  CHECK(r.set_inherited == 1);
+  CHECK(WaitForSingleObject(g_children.inheritable, 0) == WAIT_OBJECT_0);
+  ResetEvent(g_children.inheritable);
+}
+
+// Handle values are per process: a value the test writes can name the
+// child's own report event. A child that probed after opening that event
+// would set it, read set_inherited 1 and wake the test before its record
+// was written. This test gives the second child the first child's report
+// handle value. When it is the second child's own report handle too, the
+// child's probe must not have set that event (the field is 0) and the record
+// must have arrived whole. When the values do not meet, the run shows
+// nothing: the probe may have met another event of that process.
+void a_value_equal_to_the_childs_report_handle_does_not_wake_the_test() {
+  if (g_children.view == nullptr || g_children.inheritable == nullptr) {
+    std::printf("  the children's objects could not be set up\n");
+    CHECK(false);
+    return;
+  }
+  test::StartReport first{};
+  if (!start_child(first)) {
+    CHECK(false);
+    return;
+  }
+  const uint64_t saved = g_children.view->inherited_handle;
+  g_children.view->inherited_handle = first.report_handle;
+  test::StartReport r{};
+  const bool started = start_child(r);
+  g_children.view->inherited_handle = saved;
+  CHECK(started);
+  CHECK(r.report_handle != first.report_handle || r.set_inherited == 0);
+  if (r.report_handle == first.report_handle) {
+    std::printf("  report handles: first and second 0x%x, the values met\n",
+                r.report_handle);
+  } else {
+    std::printf("  NOT TESTED here: the second child's report handle 0x%x is "
+                "not the first's 0x%x\n",
+                r.report_handle, first.report_handle);
+  }
 }
 
 void the_child_has_the_default_error_mode_and_normal_priority() {
@@ -1370,84 +2046,11 @@ void a_submitted_start_that_fails_clears_the_word_from_the_pool() {
   CHECK(g_pool_word.load() == 0);
 }
 
-bool env_is(const char *name, const char *expected) {
-  char value[32] = {};
-  size_t length = 0;
-  return getenv_s(&length, value, name) == 0 &&
-         std::strcmp(value, expected) == 0;
-}
-
-// It writes HKEY_LOCAL_MACHINE\SOFTWARE\Garim and starts a process, so it
-// runs only on a GitHub-hosted runner, a machine thrown away after the job:
-// `CI` set, `GITHUB_ACTIONS` "true" and `RUNNER_ENVIRONMENT`
-// "github-hosted" (a self-hosted or local Actions runner sets the first two
-// and is a real machine). The guard deletes the key on every exit path it
-// sees, but a test killed from outside (a crash, CTest's timeout) cannot run
-// it and leaves the key; the next run then fails at "exists already" without
-// writing. Returns the first condition that does not hold, or nullptr.
-const char *not_on_a_hosted_runner() {
-  if (!in_ci()) {
-    return "CI is not set";
-  }
-  if (!env_is("GITHUB_ACTIONS", "true")) {
-    return "GITHUB_ACTIONS is not true";
-  }
-  if (!env_is("RUNNER_ENVIRONMENT", "github-hosted")) {
-    return "RUNNER_ENVIRONMENT is not github-hosted";
-  }
-  return nullptr;
-}
-
-// The product's key, created by this test or not touched at all: a key that
-// exists already (and so any value in it) is never opened for writing. What
-// it created, it deletes on every exit path.
-struct ProductKey {
-  HKEY key = nullptr;
-  LSTATUS status = ERROR_SUCCESS;
-  bool created = false;
-  ProductKey() {
-    DWORD disposition = 0;
-    status = RegCreateKeyExW(HKEY_LOCAL_MACHINE, GARIM_HOST_PATH_KEY, 0,
-                             nullptr, 0, KEY_SET_VALUE | KEY_WOW64_64KEY,
-                             nullptr, &key, &disposition);
-    created = status == ERROR_SUCCESS && disposition == REG_CREATED_NEW_KEY;
-    if (status == ERROR_SUCCESS && !created) {
-      RegCloseKey(key); // it existed: opened, nothing written
-      key = nullptr;
-    }
-  }
-  ProductKey(const ProductKey &) = delete;
-  ProductKey &operator=(const ProductKey &) = delete;
-  LSTATUS set(const std::wstring &path) const {
-    return RegSetValueExW(
-        key, GARIM_HOST_PATH_VALUE, 0, REG_SZ,
-        reinterpret_cast<const BYTE *>(path.c_str()),
-        static_cast<DWORD>((path.size() + 1) * sizeof(wchar_t)));
-  }
-  ~ProductKey() {
-    if (!created) {
-      return;
-    }
-    RegDeleteValueW(key, GARIM_HOST_PATH_VALUE);
-    RegCloseKey(key);
-    const LSTATUS removed = RegDeleteKeyExW(
-        HKEY_LOCAL_MACHINE, GARIM_HOST_PATH_KEY, KEY_WOW64_64KEY, 0);
-    if (removed != ERROR_SUCCESS) {
-      std::printf("  could not delete HKLM\\%ls: error %ld\n",
-                  GARIM_HOST_PATH_KEY, static_cast<long>(removed));
-      ++test::failures;
-    }
-  }
-};
-
-// The call inside the gap must be NotYet and open nothing it keeps. The
-// first, Submitted call is not measured: its work item opens and closes the
-// token, the environment and the child's handles on a pool thread, and
-// nothing public says when that item has ended. The child's report can
-// arrive before the work item closes the child's handles, so one
-// measurement here can still see that close; a step that kept a handle
-// would raise the count on every attempt, so one unchanged attempt out of
-// a bounded number decides it.
+// The call inside the gap must be NotYet and open nothing it keeps. Earlier
+// tests' work items and children can still close handles on other threads
+// during one measurement, and nothing public says when they have ended; a
+// step that kept a handle would raise the count on every attempt, so one
+// unchanged attempt out of a bounded number decides it.
 bool a_step_in_the_gap_keeps_no_handle(uint64_t now, uint64_t gap) {
   for (int attempt = 0; attempt < 100; ++attempt) {
     DWORD before = 0;
@@ -1470,81 +2073,44 @@ bool a_step_in_the_gap_keeps_no_handle(uint64_t now, uint64_t gap) {
   return false;
 }
 
-// The product's whole path: product_start_step reads the HKLM value, decides
-// on this process's token, stamps g_start_under_way and submits to the
-// thread pool, whose work item starts the child. g_start_pacing is the
-// module's process-wide word and this is the only test that uses it (every
-// other test passes a word of its own), so nothing before it has used the
-// gap; the second call, inside the gap, must be NotYet and leave this
-// process's handle count as it was.
-void product_step_with_the_key_written() {
+// The product's own step, refusing: this test's image is not under Program
+// Files, so its read finds no installed layout. Its outcome is NoPath where
+// this process's token passes the rows (the hosted runners), else the
+// refusal the token's rows give (session 0 over SSH, an elevated console
+// with account control on). Either way nothing is submitted and nothing is
+// under way, and a step inside the gap that the refusal used opens
+// nothing. g_start_pacing is the module's process-wide word and this is the
+// only test that uses it (every other test passes a word of its own), so
+// nothing before it has used the gap.
+void the_product_step_refuses_outside_the_installation() {
   Owned token(own_token(TOKEN_QUERY));
   const ReadFacts facts(token.handle);
-  if (facts.refusal != Refusal::None || g_children.view == nullptr) {
-    facts.print("this process refuses or has no children's objects");
-    CHECK(false);
-    return;
-  }
-  ProductKey key;
-  if (!key.created) {
-    std::printf(
-        "  HKLM\\%ls %ls (error %ld): nothing written\n", GARIM_HOST_PATH_KEY,
-        key.status == ERROR_SUCCESS ? L"exists already" : L"cannot be created",
-        static_cast<long>(key.status));
-    CHECK(false);
-    return;
-  }
-  if (key.set(child_image()) != ERROR_SUCCESS) {
-    CHECK(false);
-    return;
-  }
+  facts.print("this process");
   LARGE_INTEGER frequency{};
   LARGE_INTEGER now{};
   QueryPerformanceFrequency(&frequency);
   QueryPerformanceCounter(&now);
   const uint64_t gap =
       static_cast<uint64_t>(frequency.QuadPart) * kStartGapMs / 1000;
-  const uint32_t number = next_start();
   uint64_t stamp = 0;
   Refusal reason = Refusal::None;
   const StepOutcome outcome = product_start_step(
       static_cast<uint64_t>(now.QuadPart), gap, stamp, reason);
   std::printf("  outcome %d, refusal %d\n", static_cast<int>(outcome),
               static_cast<int>(reason));
-  CHECK(outcome == StepOutcome::Submitted);
-  test::StartReport r{};
-  if (outcome != StepOutcome::Submitted || !await_report(number, r)) {
-    CHECK(false);
-    return;
-  }
-  const std::wstring expected =
-      L"\"" + child_image() + L"\" " GARIM_STARTED_BY_CAMERA_ARGUMENT;
-  CHECK(expected == r.command_line);
-  CHECK(r.parent_pid == GetCurrentProcessId());
-  CHECK(stamp != 0 && g_start_under_way.load() == stamp);
+  const Refusal expected =
+      facts.refusal == Refusal::None ? Refusal::NoPath : facts.refusal;
+  CHECK(outcome == StepOutcome::Refused && reason == expected);
+  CHECK(stamp == 0 && g_start_under_way.load() == 0);
   CHECK(a_step_in_the_gap_keeps_no_handle(
       static_cast<uint64_t>(now.QuadPart) + 1, gap));
-}
-
-void the_product_step_starts_the_child_named_by_hklm() {
-  if (const char *missing = not_on_a_hosted_runner()) {
-    std::printf("  NOT TESTED here: it writes HKEY_LOCAL_MACHINE\\SOFTWARE\\"
-                "Garim, only done on a GitHub-hosted runner (%s)\n",
-                missing);
-    return;
-  }
-  const int before = test::failures;
-  product_step_with_the_key_written(); // the key is deleted when it returns
-  if (test::failures == before) {
-    std::printf("  RAN here: the product's step started the child named by "
-                "HKLM\n");
-  }
 }
 
 // Starts start_job_helper, suspended, inside `job`, lets it call start()
 // for the copied child, and waits for it and for the child's report.
 bool start_through_helper(HANDLE job, test::StartReport &out) {
   if (g_children.view == nullptr) {
+    std::printf("  the children's objects could not be set up\n");
     return false;
   }
   const uint32_t number = next_start();
@@ -1643,6 +2209,9 @@ void tear_down_children() {
       CloseHandle(h);
     }
   }
+  if (g_probe.ready) {
+    remove_probe_tree(g_probe.top);
+  }
   if (g_image_ready) {
     if (!DeleteFileW(child_image().c_str())) {
       std::printf("  could not delete %ls: error %lu\n", child_image().c_str(),
@@ -1725,13 +2294,24 @@ int main(int argc, char **argv) {
   RUN(a_removable_drive_is_refused);
   RUN(a_fixed_drive_is_accepted);
   RUN(the_products_lookup_finds_the_system_drive_fixed);
+  RUN(the_installed_layout_gives_the_host_beside_it);
+  RUN(case_may_differ_in_every_part);
+  RUN(a_module_outside_program_files_is_refused);
+  RUN(a_directory_that_only_begins_like_garim_or_filters_is_refused);
+  RUN(a_module_path_without_a_file_or_deeper_is_refused);
+  RUN(a_program_files_that_only_begins_alike_is_refused);
+  RUN(other_spellings_of_the_module_path_are_refused);
+  RUN(a_file_part_with_a_separator_colon_or_dots_is_refused);
+  RUN(one_trailing_backslash_in_program_files_is_the_same_text);
+  RUN(a_program_files_that_is_no_plain_fixed_path_is_refused);
+  RUN(a_host_path_that_does_not_fit_is_refused);
   RUN(pacing_is_asked_before_anything_is_read);
   RUN(a_refusal_reads_no_path_and_submits_nothing);
   RUN(no_path_is_a_refusal);
   RUN(a_start_stamps_the_word_and_submits);
   RUN(a_failed_submit_clears_the_word);
   RUN(with_no_path_value_nothing_is_submitted);
-  RUN(the_product_reads_hklm_and_the_generated_names);
+  RUN(the_product_names_windows_value_and_the_generated_names);
   RUN(a_string_value_is_read);
   RUN(a_missing_value_is_no_path);
   RUN(a_dword_value_is_no_path);
@@ -1740,23 +2320,34 @@ int main(int argc, char **argv) {
   RUN(a_value_of_the_largest_size_is_read_and_one_more_refused);
   RUN(a_value_with_an_embedded_nul_is_cut_at_it);
   RUN(the_64_bit_view_is_read_from_an_x86_build);
+  RUN(the_product_reads_windows_program_files);
+  RUN(a_module_path_that_fills_the_buffer_is_refused);
   RUN(an_app_container_childs_token_reads_as_app_container);
+  RUN(the_probe_exports_one_function_and_registers_nothing);
+  RUN(the_installed_layout_is_accepted_through_the_whole_read);
+  RUN(a_trailing_backslash_in_the_value_is_accepted_through_the_whole_read);
+  RUN(a_garim_filters_folder_the_value_does_not_name_is_refused);
+  RUN(the_environment_is_not_read);
+  RUN(a_drive_that_is_not_fixed_is_refused_through_the_whole_read);
   const bool children = set_up_children();
   if (!children) {
     std::printf("cannot set up the children's objects: error %lu\n",
-                GetLastError());
+                g_children.error);
     CHECK(children);
   }
+  RUN(a_report_with_another_number_fails_the_wait);
   RUN(the_child_gets_only_the_argument);
   RUN(the_child_does_not_get_the_consumers_environment);
   RUN(the_child_gets_no_standard_handle_of_the_consumer);
   RUN(no_handle_is_inherited);
+  RUN(a_child_that_inherits_signals_the_inheritable_event);
+  RUN(a_value_equal_to_the_childs_report_handle_does_not_wake_the_test);
   RUN(the_child_has_the_default_error_mode_and_normal_priority);
   RUN(the_child_runs_in_the_paths_directory);
   RUN(a_failed_start_clears_the_word);
   RUN(a_failed_start_leaves_another_stamp_alone);
   RUN(a_submitted_start_that_fails_clears_the_word_from_the_pool);
-  RUN(the_product_step_starts_the_child_named_by_hklm);
+  RUN(the_product_step_refuses_outside_the_installation);
   RUN(a_start_refused_for_breakaway_is_tried_once_without);
   RUN(the_child_outlives_a_kill_on_close_job);
   tear_down_children();

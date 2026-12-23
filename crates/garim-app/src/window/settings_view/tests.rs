@@ -155,7 +155,7 @@ fn english_start() -> StartLanguage {
 fn settings_in(locale: Locale, user: &UserSettings, start: &StartLanguage) -> Tree {
     let strings = Strings::for_system(locale, System::Macos);
     frame_high(&themed(), (2000.0, true), Vec::new(), |ui| {
-        let parts = (user, None, true, Covering::On);
+        let parts = (user, None, true, None, Covering::On);
         settings_view(ui, &strings, parts, start, None, true);
     })
 }
@@ -192,7 +192,7 @@ fn with_camera(locale: Locale, items: &CameraItems, note: bool) -> Tree {
     frame_high(&themed(), (2000.0, true), Vec::new(), |ui| {
         let section = CameraSection { items, note };
         let user = UserSettings::default();
-        let parts = (&user, Some(section), true, Covering::On);
+        let parts = (&user, Some(section), true, None, Covering::On);
         settings_view(ui, &strings, parts, &english_start(), None, true);
     })
 }
@@ -1177,7 +1177,7 @@ impl Screen {
             .camera
             .as_ref()
             .map(|items| CameraSection { items, note: false });
-        let parts = (&self.user, section, self.auto_update, self.covering);
+        let parts = (&self.user, section, self.auto_update, None, self.covering);
         let language = english_start();
         self.out = settings_view(ui, &self.strings, parts, &language, None, self.enabled);
         if let Some(next) = self.out.chosen {
@@ -1569,7 +1569,13 @@ fn whole_settings(
             items: &items,
             note,
         });
-        let parts = (&user, section, optional.auto_update, optional.covering);
+        let parts = (
+            &user,
+            section,
+            optional.auto_update,
+            None,
+            optional.covering,
+        );
         settings_view(ui, &strings, parts, &english_start(), None, true);
     });
     (tree, strings)

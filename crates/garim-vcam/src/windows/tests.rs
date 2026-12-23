@@ -1695,6 +1695,34 @@ fn a_missing_server_key_reads_absent() {
     assert_eq!(test.read(), (ViewAnswer::Absent, ViewAnswer::Absent));
 }
 
+/// The predicate only: nothing here deletes.
+#[test]
+fn a_class_tree_is_deleted_only_by_a_class_id() {
+    for name in [
+        "",
+        "\\",
+        "{1234}",
+        "D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24",
+        "{G75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}",
+        "0D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}",
+        "{D75DA6C3-A8AB-4E26-A7D9-52FCAD776E240",
+        "{g75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}",
+    ] {
+        assert!(!registry::deletable_name(name), "{name:?}");
+    }
+    assert!(registry::deletable_name(
+        "{172FD441-446C-47E1-A382-F5F87481B158}"
+    ));
+}
+
+/// The guard's wiring: the name is no class id, and `CLSID\{name}` does not
+/// exist, so even an unguarded delete would remove nothing.
+#[test]
+#[should_panic(expected = "only class ids")]
+fn a_class_tree_that_is_not_a_class_id_is_not_deleted() {
+    let _ = registry::delete_class_tree(View::Native64, "{garim-not-a-class-id}");
+}
+
 /// The instance in one view and the server in the other: no consumer can
 /// use that, since the listing and COM each resolve within one view.
 #[test]
@@ -2129,14 +2157,23 @@ fn the_count_is_unknown_before_the_first_scan() {
     assert!(open_section(names.readers(), FILE_MAP_WRITE).is_ok());
 }
 
+/// The bound the crate publishes is the one the watch judges by: a scan
+/// exactly that old still gives the count, a microsecond later (the watch
+/// keeps its times in microseconds) `Unknown`. It fails if
+/// `reader_count_stale_after` answers a duration that differs by a
+/// microsecond or more or if the comparison were `>=`. The rig's clock
+/// stands still through a scan, so this does not show how a look is dated.
+/// The watch's bound is two scan intervals of a second.
 #[test]
-fn the_count_is_unknown_when_the_last_scan_is_older_than_the_bound() {
+fn the_published_bound_is_the_one_the_watch_judges_by() {
+    let bound = crate::reader_count_stale_after().unwrap();
+    assert_eq!(bound, Duration::from_secs(2));
     let watched = watched();
     watched.gate.next();
     let watch = &watched.watch;
-    watch.set_now(at(2000));
+    watch.set_now(at(0) + bound);
     assert_eq!(watch.readers(), ReaderCount::Known(0));
-    watch.set_now(at(2001));
+    watch.set_now(at(0) + bound + Duration::from_micros(1));
     assert_eq!(watch.readers(), ReaderCount::Unknown);
 }
 

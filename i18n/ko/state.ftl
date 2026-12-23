@@ -43,6 +43,8 @@ state-strip-mask-standing = 지금은 마스크를 씌울 수 없어서 마지�
 state-strip-mask-blurred = 아직 마스크를 씌우지 못해서 얼굴을 흐리게 가렸어요
 # draft (mask hold): not yet confirmed by the maintainer
 state-strip-mask-unavailable = 마스크 방식을 쓸 수 없어서 얼굴을 흐리게 가렸어요
+# draft (mask hold): not yet confirmed by the maintainer
+state-strip-mask-unmasked = 지금 마스크를 씌우지 못한 얼굴이 그대로 보이고 있어요
 # draft (background): not yet confirmed by the maintainer
 state-strip-background-waiting-blur = 배경을 준비하고 있어서 영상 전체를 흐리게 했어요
 # draft (background): not yet confirmed by the maintainer
@@ -94,6 +96,10 @@ state-strip-camera-access-asking = 카메라 사용을 허용하면 바로 시�
 state-strip-chosen-camera-absent = 고른 카메라를 찾을 수 없어요. 연결하거나 다른 카메라를 골라 주세요
 # draft (FR-1): not yet confirmed by the maintainer
 state-strip-guide = 회의 앱의 카메라 설정에서 Garim Camera를 골라 주세요
+# draft (not in Applications): not yet confirmed by the maintainer
+state-strip-cannot-update = 이 가림은 스스로 업데이트할 수 없어요. 설정의 버전 화면에서 방법을 볼 수 있어요
+# draft (update on Windows): not yet confirmed by the maintainer
+state-strip-update-not-installed = 업데이트가 설치되지 않았어요. 설정의 버전 화면에서 방법을 볼 수 있어요
 # draft (a11y): not yet confirmed by the maintainer
 state-strip-close = 안내 닫기
 

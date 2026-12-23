@@ -349,7 +349,10 @@ Under 그대로 everything is as before.
   matte under 흐림 or 이미지 is never kept for the freeze or the standing
   picture, and a stand asked after it does not stand on a frame kept
   before it (the rule's own words then hold: "the picture is live again
-  with that face blurred"). Changing 배경 rebuilds the cover, which drops
+  with that face blurred"). [2026-12-21: or, after the mask hold's first
+  mask, with that face as the frame shows it (ADR-0004's amendment of
+  2026-12-21). (Entered by the coordinator; wording to be reviewed by
+  the maintainer.)] Changing 배경 rebuilds the cover, which drops
   every kept frame; a freeze then sends the solid cover and the status
   says so. Without this, a frame showing the raw room could stand for up
   to 11 seconds, or be frozen for 60, after the user chose to hide it.
@@ -539,7 +542,10 @@ compositor's slice.**
 **`CoverInput::mask_pose`'s contract, with the compositor's slice.** "a
 cover that gets `None` for a `Mask` region must blur that region" gains
 "except in a frame drawn with no camera pixel (이미지 with no matte),
-where nothing is drawn over the picture".
+where nothing is drawn over the picture". [2026-12-21: and except under
+a plan made with the landmark model's answers after the hold's first
+mask, where the region is left as the frame is and reported. (Entered
+by the coordinator; wording to be reviewed by the maintainer.)]
 
 **ADR-0019, an amendment with the model's slice.** "The Selfie Segmenter
 (landscape) that ADR-0028 adds is found and checked as the detector's and
@@ -687,7 +693,10 @@ laptop, Windows or Linux.
   of live frames in the load step; after every start).
 - While no matte applies no frame is kept, so the health-mask style's
   standing picture does not stand then: a face whose mask cannot be
-  trusted is blurred live instead.
+  trusted is blurred live instead. [2026-12-21: after the hold's first
+  mask it is drawn live with nothing over it: under 흐림 inside the
+  whole-frame blur, under 이미지 not at all (the picture alone). (Entered
+  by the coordinator; wording to be reviewed by the maintainer.)]
 - A thread left inside a hung run keeps its ONNX Runtime session until
   the process ends: one per loop restart.
 - Hair is not matted strand by strand.
@@ -932,7 +941,9 @@ designed. The sentences they correct are left above as accepted.
     every kept frame: under "the last covered frame held still" the
     output falls from the frozen frame to the solid cover until a face is
     found again, and under the health-mask style a face whose picture
-    stood is blurred instead. Choosing a picture while none is in use
+    stood is blurred instead. [2026-12-21: or, after the hold's first
+    mask, shown as the frame is. (Entered by the coordinator; wording to
+    be reviewed by the maintainer.)] Choosing a picture while none is in use
     changes nothing that is sent. It falls only toward the stricter
     output; keeping the frame would show the old picture behind a frozen
     person after the user chose a new one.
@@ -1485,6 +1496,388 @@ movement.
 
 The constant `MATTE_AGE_BOUND` no longer exists; wherever this ADR names
 it, or a matte's age bound, it is read as this rule.
+
+## Amendment, 2026-12-22: the matte is closed and eroded by one texel before the blur, and the bounds are 0.30 to 0.55
+
+(Entered by the coordinator; wording to be reviewed by the maintainer.)
+
+**What the maintainer saw and said.** On the background picker's preview
+(2026-12-22): a band round the person; the proposal to weaken the matte's
+dark part so that the edge moves inward and to firm it. Shown panels of
+the bounds (0.30, 0.55): "띠를 더 안쪽으로 옮길 수 있어? 아직 보이는 것
+같아서". Shown seven columns (six pairs of bounds further in, and
+(0.30, 0.55) on probabilities eroded by one matte texel before the blur),
+with the cost of the last named to them (anything up to two texels wide
+is no longer drawn: a headset's boom microphone was mostly cut away in the
+panel): "맨 마지막으로 하자", and again "7번째".
+
+**The chain, item 7 restated.** On the matte thread, at the model's
+resolution, for both model kinds: the probabilities are cleaned (NaN,
+negatives and −0.0 become +0.0; values above 1 become 1); CLOSED (a 3×3
+maximum, then a 3×3 minimum); ERODED (a 3×3 minimum); blurred (the 3×3
+binomial of the amendment of 2026-12-18); then `smoothstep(0.30, 0.55)`.
+Every pass repeats the plane's border: outside the plane is neither
+person nor background. The output thread is unchanged. The bounds 0.10 to
+0.50 of item 7 and of the amendments above are replaced.
+
+**Why the closing.** The maintainer chose the plain erosion's look. The
+plan's first reading found a cost not named to them, though the headset
+panel they chose from shows it (a patch of backdrop inside the ear cup): a
+3×3 minimum grows a one-texel dip of the probability inside the body into
+a hole that the blur no longer heals. Measured: with the plain erosion,
+482 interior texels drawn below half in 137 of 7,439 steps (landscape), in
+three clips of ten (65 of 896 and 61 of 380 steps in the two worst: about
+two a second over those clips); with the closing first: none. The measure
+counts dips up to 2×2 texels inside an area the model calls person
+firmly; larger ones are not counted. The outline is nearly where the
+chosen column had it ("person not drawn" 4,303.1 px a step against the
+plain erosion's 4,578.6; the coordinator looked at panels of the same
+moments on 2026-12-22 and sent the maintainer two of them with the
+reason, in the session's conversation). A third form, eroding the outline
+only and keeping the interior (the "core matte" idea), was weighed and not
+measured.
+
+**The measurement** (the tool of the 2026-12-18 amendment on branch
+`measure/matte-bounds`, d137d01e, never merged; its control reproduces the
+12-18 runs step for step: 9,717 of 9,732 steps equal as text, the UI
+lane's note `matte-bounds-control-2026-12-22`; ten clips of 30 s, twenty
+replays, both model kinds; per step at the frame's size, 1280×720; today |
+this chain):
+
+| | landscape | multiclass |
+|---|---|---|
+| firm halo (alpha ≥ 0.5 where the model < 0.10), px | 724.7 → 11.0 | 166.8 → 0 |
+| ring (alpha ≥ 0.1 where the model < 0.10), px | 4,364.8 → 21.7 | 2,210.5 → 0 |
+| person not drawn (alpha < 0.5 where the model > 0.90), px | 0.1 → 4,303.1 | 0 → 2,222.2 |
+| ramp, median px | 6.90 → 5.65 | 6.16 → 4.32 |
+| crossings of alpha 0.5, at rest and moving in sum | 61.2 → 58.6 | 111.3 → 104.4 |
+| interior holes (dips up to 2×2 texels) | none → none | none → none |
+
+The "at rest" column of the 12-18 flicker measure is not read for this
+chain: it classes a crossing by the texel's own probability change, and
+after a minimum or maximum a texel's alpha follows its neighbours'.
+
+**The cost, stated.** The outline lies one matte texel inside the model's
+(about 5 px at 720p on the landscape plane; 5 px across and 2.8 px down on
+the multiclass one): the "person not drawn" row is that ring, a larger
+share of a small or distant person. Narrow attached parts kept, as shares
+of what today's chain draws: up to two texels wide 22.5 % (landscape) and
+22.9 % (multiclass); up to four 34.9 % and 31.7 %; up to six 44.5 % and
+39.0 %. By the window's shape (a square): parts of the person up to two
+texels wide along a row or column, and up to about 2.8 texels across a
+diagonal, are not drawn unless the closing joins them to something; and
+the closing fills gaps up to two texels wide along a row or column (10 px
+at 720p; 5.6 px down on the multiclass plane) and up to about 2.8 texels
+across a diagonal gap (about 14 px at 720p on the landscape plane). In a
+filled gap the camera's picture is drawn as person: under 흐림 the room
+behind shows sharp where it should be blurred; under 이미지 the user's real
+room shows where the chosen picture should be, which is what the effect is
+there to hide; such a gap can be anywhere the outline has one (between an
+arm and the body, between fingers). Not looked at: the ten clips hold no
+spread fingers and no narrow gap at the arm. Where the clips do have such
+gaps the closing draws them: the firm-halo and ring rows of this chain
+(11.0 and 21.7 px a step, landscape) are those fills (the plain erosion
+has 0.0 for both). The edge is stepped when enlarged three times (the
+matte's texel; seen by the coordinator on the eroded columns and recorded
+by the UI lane for (0.30, 0.50)).
+
+**What was found on the way.** The half-alpha line depends only on the
+bounds' midpoint (the smoothstep is 0.5 there); the ring depends on the
+ramp's width too. The halo came with the 12-18 blur at the low midpoint
+0.30: the drawn edge sat outside the model's own line. With bounds alone
+the knee, on the landscape model, is at a midpoint of 0.40 to 0.425 (98 to
+99.5 % of the firm halo gone for 5 to 10 % of the two-texel-wide parts);
+(0.30, 0.55) alone left 96.6 px of halo a step. A rim analysis of one
+frame (one clip, three rows) finds two things at (0.30, 0.55): the ring
+(alpha 0.1 to 0.6 over wall), and inside the edge the camera's own mixed
+pixels (the edge spread over 5 to 6 px by lens and encoder), which no
+bounds reach until the line sits up to a texel inside.
+
+**Precedent.** Shrinking a matte ("choke", "erode") is an established
+operation: Nuke 17.1v3's documentation of its matte tools and of Keylight
+(learn.foundry.com; Keylight's page advises against eroding), Blender
+4.2.0 (`COM_KeyingNode.cc:281-297`: its core matte, which by inference is
+eroded with the rest), FFmpeg n7.1 (`doc/filters.texi`, `erosion`), OpenCV
+4.10.0 (`imgproc.hpp:2291-2302`), After Effects' Simple Choker (the
+vendor's help page, Wayback snapshot of 2025-11-26); After Effects' Matte
+Choker was not read. Before shrinking: obs-backgroundremoval at 3f8bc140
+has a contour step (`src/background-filter.cpp:628-652`; the code was
+read, its effect inferred) and a feather (`:674-684`, which may itself
+pull the edge inward at its default: inferred, not confirmed); Primatte
+erodes a separate core matte before combining it with the edge matte. No
+tool read closes and erodes GREY values and then softens: Garim's order on
+grey values is its own. Both webcam tools read that use morphology grow
+the person or default to off. On the bounds: Jitsi's (0.10, 0.50) is from
+jitsi-meet c98d569 (item 7); the UI lane's two notes of 2026-12-22 read
+different files of Jitsi (one finds an edge snap and a temporal average
+round the bounds and (0.28, 0.65) in higher tiers; the other, at b9e274ce
+`JitsiStreamBackgroundEffect.ts:423`, a canvas blur only) and are not
+reconciled here; tools without an edge-aware filter cut at 0.5 to 0.75 by
+the first of them. The readings, with the searches, are in the UI lane's
+notes `matte-erosion-precedents-2026-12-22` and
+`matte-bounds-measurement-plan-2` (outside the repository).
+
+**Not decided here.** The Blur backdrop's own halo (the backdrop is the
+strong blur of the whole frame, the person included). Pull request #728 (a
+guided filter), a draft. Limits of the measurement: ten clips of 30 s;
+"narrow" is a width in model texels, not hair as such; the panels were
+looked at by the UI lane, the coordinator and, for the choice, the
+maintainer; none is kept in the repository.
+
+## Amendment, 2026-12-23: the blur backdrop is made without the person (centre-fill)
+
+Status of this amendment: accepted on 2026-12-24. The measured places were
+entered on 2026-12-23 and read again by readers who did not write them.
+The maintainer, 2026-12-24, asked whether the time the change costs is
+accepted (0.3 to 0.5 ms a frame under 배경 흐림, over the bench skill's 3 %
+line on three rows, under every budget): "응"; and of the side-by-side
+films of the multiclass model's two worst clips (the old build left, this
+form right), which they watched: "확인했어 꽤 괜찮네". So the look in
+motion was made by a person's eye at speed as well as read by frames.
+
+### What was wrong
+
+Under 배경 흐림 the backdrop is the whole camera frame strongly blurred, the
+person included, and the composite shows it outside the matte. The person's
+colour is therefore smeared into the background: measured on ten clips and
+both models (2026-12-23, the UI lane's tool on `measure/blur-halo`,
+9fedf93e), a seen backdrop pixel within 48 px of the person is 0.29 the
+person's colour (0.44 in the first 8 px, landscape model, at rest), a glow 30 to 100 px wide, plain
+in every unlabelled panel that was read. The amendment of 2026-12-22 moved
+the matte's outline inward and closed the composite's own band; it named
+this glow as left.
+
+### Decision
+
+Where a frame is composited with 배경 흐림 under a matte and the person is
+the camera picture (the states `Covered` and `Holding`, and `NoPerson`,
+"show as is" and `NotCovering` when a matte exists), the backdrop is the
+strong blur made by CENTRE-FILL:
+
+- The blur's small plane (the frame reduced so that its long side is at
+  most 80 texels: sixteenfold at 1280 x 720) gets one weight per texel: 255 minus the mean, over the tile's
+  frame pixels, of the matte scaled as the composite scales it (within 1.5
+  levels of the mean of the alpha the composite uses, which rounds twice).
+- In each of the eight one-axis passes of the four box blurs a tap counts by its own texel's weight,
+  and the weight the five taps lack is given to the centre texel's value.
+  With every weight full the result is today's strong blur, byte for byte.
+- The weights are used as they are: the person is NOT grown before the
+  passes. Measured (below): a 3 x 3 minimum of the weights applied once or
+  twice (`GROW` 1, 2) was written and measured beside this (`GROW` 0) and
+  is not built into the product.
+
+Section 6's cells "person over the blurred camera" and "the person bare
+over the blurred camera" (the rows of "show as is" and `NoPerson`), and the
+amendment of 2026-12-13's sentence for `NotCovering`, read, where a matte
+exists: over the camera picture blurred WITHOUT the person, as above.
+
+Unchanged in how they are made: 흐림 with no matte (the whole frame's strong blur, with the
+covers over it); the face-lost strong blur and the blurred person over a
+picture (the whole frame's strong blur: there the person is what is
+blurred); a face's blur region (it samples the composite, whose pixels beside the
+person change); the picture and solid backdrops; every
+neutral, freeze and standing-picture rule. No setting and no string is
+added.
+
+### What a viewer sees that differs
+
+- Outside the person the backdrop carries much less of the person's colour
+  (measured: 0.08 of a seen backdrop pixel within 48 px of the person,
+  where it was 0.29; in unlabelled panels a faint tint at most, where
+  every panel showed the wide halo before).
+- Beside the person a background texel fills the weight its taps lack with
+  its own value in every pass, so in principle the background there is
+  less blurred, in a band of up to about eight small texels. What was
+  measured: 16 to 48 px outside the person the backdrop's mean second
+  difference fell to x0.45 and x0.42 of today's (a figure that mixes the
+  halo's going with any loss of blur; the first 16 px and beyond 48 px were
+  not compared), and the panels' reading names no band for this form.
+- Background seen through a hole of the matte that is one or two tiles wide
+  (between an arm and the body) is blurred by its tile mean and the
+  up-scaling only (a 16 px tile at 720p): less blurred than before. In
+  the ten clips the holes were small (at most 2,925 px in one frame on the
+  multiclass model, 1,995 on the landscape model), and nearly all of them lay in one clip (frames with a hole of 300 px or
+  more: 385 and 84 in that clip on the two models, 1 to 5 in three other
+  clips, none in six). Judged on that clip alone, at one place, on four
+  frames and both models, in crops at four times the size, unlabelled and
+  shuffled: inside the hole this form shows the hole tile's own colour, a
+  smooth patch that passes for the thing that is there, where the old
+  blur showed its wide mix through the hole as a hard-edged square of a
+  colour neither the room's nor the object's; in neither is the background
+  sharper than blurred. (The reader took the square for this form before
+  the key and was wrong.) Holes in other clips were not looked at: they
+  have no still, and reaching them needs a change of the tool and a
+  replay for three to five frames a clip, which was not done. At
+  every capture size Garim opens it is a reduced picture, never the camera
+  picture as it is.
+- An area the model half takes (alpha near half) gets a backdrop between
+  the old one and its own tile means. A face that counts is covered over
+  the composite as before.
+
+### How `GROW` is chosen, and the numbers
+
+The three forms are written in the product's own integer code and measured
+by the UI lane's tool calling that code (leak within 48 px, rim fill,
+flicker at rest, both models) and read in unlabelled panels; the benches
+`composite/720p_blur_soft_edge`, `_square`,
+`cover/720p_dental_mask_1_face_bg_blur` and `_close_face_bg_blur` are read
+base, change, base in one sitting. A form passes when no row's reading
+exceeds its budget in a valid sitting; among passing forms the lowest leak
+is taken if its panels show no halo plain to the eye, no hole, ring, block
+edge or cut person, and no backdrop inside a matte hole that looks sharper
+than blurred; two forms not told apart in panels: the smaller `GROW`. If no
+form passes, the blur stays as it was, this amendment's status becomes
+rejected with the figures (its text stays), and the maintainer is told
+with the numbers.
+
+Measured, 2026-12-23 (the UI lane's tool on `measure/blur-halo`, 8dfea36a,
+calling the product code of `measure/blur-centre-fill`, 4ff065d0; ten
+clips, two models, 20 runs, 11,489 frames; in every run the tool's own
+integer copy of the old blur equals the product's bytes, and the tool's
+f64 forms lie within 1.63 levels of the product's `weighted_backdrop` on
+every measured frame for each `GROW`). Landscape / multiclass model:
+
+| | today | `GROW` 0 | `GROW` 1 | `GROW` 2 |
+| --- | --- | --- | --- | --- |
+| seen leak within 48 px | 0.286 / 0.291 | 0.082 / 0.075 | 0.017 / 0.020 | 0.053 / 0.056 |
+| leak in the first 8 px (at rest) | 0.436 / 0.448 | 0.117 / 0.108 | 0.087 / 0.100 | 0.263 / 0.278 |
+| rim fill (just inside the outline) | 0.323 / 0.295 | 0.093 / 0.079 | 0.156 / 0.148 | 0.365 / 0.327 |
+| band beside the person (x today) | 1 | 0.45 / 0.42 | 0.99 / 1.11 | 3.28 / 3.64 |
+| lost blur, mean Laplacian (x today) | 1 | 0.52 / 0.50 | 1.17 / 1.28 | 4.11 / 4.46 |
+| flicker at rest (x today's 0.085 / 0.102 levels) | 1 | 1.26 / 2.05 | 1.12 / 1.31 | 1.78 / 2.09 |
+
+Panels (32, unlabelled and shuffled; eight read before the key, every cell
+of those eight named right): today, the wide halo in every panel; `GROW`
+0, crisp with at most a faint tint; in no form is the person cut; `GROW`
+1, a narrow soft smear of the person's colour along the outline (5 to 10
+px) and once a faint band where a tile row changes; `GROW` 2, a smear of 15
+to 25 px with tile-sized patches, in places drawing the eye more than the
+old halo. Why growing hurts: a tile whose weight is made zero gives nothing
+to its neighbours but keeps its own mean, and a tile the outline crosses
+holds the person in its mean; 81 % and 92 % of `GROW` 1's and 2's leak
+come from those rim tiles themselves.
+
+By the rule: `GROW` 0. `GROW` 1 has the lowest leak in every band, but
+its panels show a smear along the outline (a halo of the rule's kind,
+narrower) and a band where a tile row changes (a block edge), and it fills
+the rim worse than `GROW` 0; `GROW` 2 shows both more strongly. Neither was
+benched in a valid sitting (the valid one read `GROW` 0 alone). `GROW` 0 is
+also Volcomix's choice. The product change is written without the growing
+code. The rule's hole condition was judged on one clip only (above), and
+there this form is the better of the two.
+
+Benches (2026-12-23, one sitting read base, change, base, change, base on
+the development Mac, 1-minute load 2.5 to 4.7; no base over a budget; a
+first sitting was void, its base having read over a budget under load),
+criterion's `time:` estimates in ms, base's three readings then the
+change's two:
+`composite/720p_blur_soft_edge` 4.94, 4.90, 5.03 against 5.44, 5.27 (budget
+6); `_square` 4.91, 4.92, 4.98 against 5.27, 5.41 (budget 6);
+`cover/720p_dental_mask_1_face_bg_blur` 9.44, 9.52, 9.45 against 9.83, 9.85
+(budget 12.5); `cover/720p_dental_mask_close_face_bg_blur` 29.86, 28.56,
+29.68 against 28.98, 29.35 (budget 33; the bases spread 1.3 ms, more than
+the change). The tile weights alone: 0.060 and 0.084 ms. So the change
+costs 0.30 to 0.52 ms on the composite rows (6 to 11 % of the mean of the
+two bases beside each reading) and 0.36 ms on the one-face row (3.8 %),
+under every budget (three of the four are proposed budgets). The new rows
+`composite/720p_tile_weights` and `_square` get their lines in BUDGETS.md
+with the product change.
+
+The flicker in motion (2026-12-23, the macOS lane; release builds of the
+development replay at main 74b3a4f0 and at the product branch a0b138af,
+배경 흐림, the product's segmenter factory with the multiclass model on
+CoreML, real time, the frames sent; the two clips whose flicker at rest
+read worst in the tool, x11.2 and x7.7 of today's (0.62 against 0.055 and
+0.19 against 0.025 levels; the pooled x2.05 hides a spread from x0.94 to
+x11.2 over the ten clips); 30 s each, four valid runs). READ BY FRAMES, NOT
+WATCHED AT SPEED: at rest the median frame-to-frame change in strips at the
+outline is a few hundredths of a level higher with this form (0.119
+against 0.095; 0.227 against 0.175; 0.082 against 0.043; 0.075 against
+0.061) and equal further out; frames whose change exceeds one level are
+FEWER with this form in every strip (171 / 115, 61 / 42, 100 / 49, 23 / 6,
+67 / 36 of about 770: the old halo moves with every small move of the
+person); differences amplified 24 and 48 times show no pattern that
+repeats or travels along the outline in either build; six consecutive
+frames beside the head, enlarged: the old build's dark wedge changes shape
+from frame to frame, this form's place is even. Limits: frames, not a film
+at speed; two clips, one run each; the replay's path, not Garim's window.
+Side-by-side films were kept in scratch for an eye at speed; the
+maintainer watched them on 2026-12-24 (status, above).
+
+### Considered
+
+- The normalised form (divide the blurred colour by the blurred weight;
+  Knutsson and Westin 1993; Unity PostProcessing `DepthOfField.hlsl`
+  @32c31552; Natron ZDefocusCImg @0cb96be1): measured about a quarter lower
+  than centre-fill at the same variant and not told apart from it in
+  panels. Not taken: centre-fill is the form the comparable projects
+  shipped, and a patent the search met (US9311901B2) describes a segmented
+  background blurred and divided by the blurred mask; nobody here has
+  examined it for either form, and the maintainer was told on 2026-12-23.
+- Weights per frame pixel in the downscale, with the matte dilated at matte
+  resolution (the tool's "cf-pixel+1", 0.009): a second pass over the
+  frame's weights. Not part of this change; a new plan if the tile forms do
+  not pass.
+- The guided filter of #728 (a draft): it refines the matte's edge to the
+  picture. It does not keep the person out of the backdrop and is not an
+  alternative to this.
+- Leaving the halo (below).
+
+### Precedents, and where they disagree
+
+Read at the sources on 2026-12-22 and 2026-12-23
+(two readers' notes of those days hold the files and lines; the pins are
+given here):
+
+- Two of seven projects read weight the background blur's taps by "is
+  background" and give the missing weight to the centre:
+  Volcomix/virtual-background @99dfe4a9 (`backgroundBlurStage.ts`, a
+  9-tap separable pass at half resolution, three iterations, the soft mask
+  as it is, before the smoothstep its composite applies; no dilation or
+  erosion in its pipelines) and obs-backgroundremoval @40e34f2e
+  (`kawase_blur.effect`, four taps, with the comment that this prevents the
+  halo; the mask is the composite's own, binary at default settings).
+- The other five blur the whole frame and accept the halo: Jitsi Meet
+  (@d11c9548), TensorFlow.js `drawBokehEffect` (@c731b9eb),
+  Linux-Fake-Background-Webcam (@73eb71d9), backscrub (@c003ad71), and
+  obs-backgroundremoval's current head (@82f95010), a rewrite whose own
+  specification says "The halo around the person is kept."
+- Growing the person before the weighted blur: only obs-backgroundremoval
+  @40e34f2e offered it, as a user slider ("Mask Expansion", -30 to 30,
+  default 0) of 3 x 3 steps at full resolution on the one mask that the
+  blur and the composite share; Volcomix has none. NO project read grows a
+  mask that only the blur reads, and none grows on a reduced plane. So
+  growing had no direct precedent; it was measured as a candidate because
+  Garim's tiles are sixteen pixels wide and a border tile's plain mean
+  still holds the person, which neither precedent's near-full-resolution
+  taps have; the panels told the forms apart and no growing was taken,
+  which is Volcomix's choice (soft weights, no growing).
+- Garim takes its weights from the matte as the composite scales it
+  (obs-backgroundremoval's way: one mask for both), where Volcomix's blur
+  reads the mask before its composite's smoothstep.
+- Garim differs from both in blurring on a plane reduced sixteenfold with
+  eight box passes, so the centre's share compounds over passes; that
+  difference is what the measurement covers.
+- Not read: Chromium's video effects service (not reachable), GStreamer.
+
+### Costs accepted
+
+With a matte up to 200 ms older than the frame (the rule of 2026-12-20), a
+fast move lets the person's colour into the backdrop again where the matte
+lags, as the composite's edge lags today. Otherwise stated under "What a viewer sees that differs"; the flicker at rest of the
+multiclass model read higher in the tool's forms (under half a level of
+255; with the product's code x2.05 of today's 0.102 levels) and is looked
+at in motion before the change merges. The time each bench row gains is
+under "How `GROW` is chosen, and the numbers". What remains of the leak
+(0.08) could be lowered only by another fill for a zero-weight tile (the
+mean of its weighted neighbours, as the normalised form does: the tool's
+`nc-tile+1` read 0.026 with rim fill 0.029 on the landscape model); that is the normalised form
+and is not pursued here.
+
+(Entered by the coordinator. The figures and the panels' reading were
+reported to the maintainer on 2026-12-23, with where the panels are kept
+(scratch: they show real people and enter no repository).
+Wording to be reviewed by the maintainer.)
 
 ## B. `docs/adr/0019-where-the-host-finds-its-runtime-and-model.md`: a new section after "Amendment, 2026-12-11: the background model (ADR-0028)"
 

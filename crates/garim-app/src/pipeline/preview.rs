@@ -62,6 +62,10 @@ pub enum MaskHint {
     /// face can be masked until the style is switched off and on or the
     /// camera starts again (ADR-0004's amendment of 2026-12-05).
     Unavailable,
+    /// The cover left a face region as the frame is, or the frame stood on
+    /// a kept frame that had one (ADR-0004's amendment of 2026-12-21): a
+    /// face may show without its mask. Read from the cover's report only.
+    Unmasked,
 }
 
 /// A copy of one output frame: BGRA, opaque, rows without stride padding,

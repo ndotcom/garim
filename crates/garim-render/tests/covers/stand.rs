@@ -517,8 +517,8 @@ fn freeze_setting_uses_only_an_all_detected_kept_frame_else_solid() {
     );
 }
 
-/// The candidate rule's freeze guard (ADR-0004's amendment of 2026-12-20):
-/// an all-detected `Covered` frame whose plan the policy marked is not
+/// The freeze guard (ADR-0004's second amendment of 2026-12-20): an
+/// all-detected `Covered` frame whose plan the policy marked is not
 /// frozen (the freeze sends the solid cover), and a later stand request
 /// may still stand on it.
 #[test]

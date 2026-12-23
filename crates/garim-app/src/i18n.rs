@@ -79,19 +79,18 @@ const KO_FILES: [&str; 9] = [
 ];
 
 /// The identifiers of `tray.ftl`, for the tests that hold the files to the
-/// same list. `tray-quit-refused` takes `$app`; the others take no
-/// argument. `tray-quit-refused-name` is the refusal dialog's name for a
-/// screen reader and is not drawn.
+/// same list. `tray-quit-ask` takes `$app`; the others take no argument.
 #[cfg(test)]
 pub(crate) const TRAY_IDS: &[&str] = &[
     "tray-open",
     "tray-settings",
     "tray-help",
     "tray-quit",
-    "tray-quit-refused",
-    "tray-quit-refused-no-app",
-    "tray-quit-refused-ok",
-    "tray-quit-refused-name",
+    "tray-quit-ask-title",
+    "tray-quit-ask",
+    "tray-quit-ask-no-app",
+    "tray-quit-ask-keep",
+    "tray-quit-ask-quit",
 ];
 
 /// The locales Garim ships. [`Locale::En`] is the source and the fallback.
@@ -225,13 +224,14 @@ impl Strings {
         self.format(id, None)
     }
 
-    /// Why the tray's Quit was refused (ui-spec section 5): with the name of
-    /// the application reading Garim Camera when it is known, else the
-    /// sentence without a name. Falls back as [`Strings::text`] does.
-    pub fn quit_refused(&self, app: Option<&AppName>) -> String {
+    /// The quit question's sentence, asked when a quit would cut an app's
+    /// video: with the name of the application reading Garim Camera when
+    /// it is known, else the sentence without a name. Falls back as
+    /// [`Strings::text`] does.
+    pub fn quit_ask(&self, app: Option<&AppName>) -> String {
         match app {
-            Some(app) => self.format("tray-quit-refused", Some(&app.0)),
-            None => self.label("tray-quit-refused-no-app"),
+            Some(app) => self.format("tray-quit-ask", Some(&app.0)),
+            None => self.label("tray-quit-ask-no-app"),
         }
     }
 
@@ -260,6 +260,14 @@ impl Strings {
     pub(crate) fn install_line(&self, id: &str, version: &Version) -> String {
         let version = version.to_string();
         self.format_with(id, &[("version", &version)])
+    }
+
+    /// One of 버전's lines about a Windows update, `id`, with `version`
+    /// (the running build's, as shown) as `$version` where the message
+    /// takes it; it enters only as that argument and is shown as given.
+    /// Falls back as [`Strings::text`] does.
+    pub(crate) fn update_outcome(&self, id: &str, version: &str) -> String {
+        self.format_with(id, &[("version", version)])
     }
 
     /// The licence screen's sentence that Garim's own licence text comes
@@ -465,8 +473,7 @@ mod tests {
     const SYSTEMS: [System; 3] = [System::Macos, System::Windows, System::Linux];
 
     fn takes_app(id: &str) -> bool {
-        id.ends_with("-with-app")
-            || ["state-strip-normal-camera", "tray-quit-refused"].contains(&id)
+        id.ends_with("-with-app") || ["state-strip-normal-camera", "tray-quit-ask"].contains(&id)
     }
 
     /// The camera's name the tests format into the messages that take one.
@@ -488,6 +495,7 @@ mod tests {
     /// 버전's install lines: `$version` alone.
     fn takes_version_alone(id: &str) -> bool {
         INSTALL_LINE_IDS.contains(&id)
+            || ["about-update-outcome-installed", "about-update-notice"].contains(&id)
     }
 
     /// The address the tests format into the licence notice's second
@@ -1104,36 +1112,61 @@ mod tests {
         AppName("Zoom".to_owned())
     }
 
-    /// The Korean with a name is the maintainer's accepted text
-    /// (2026-12-02); the English is a draft.
     #[test]
-    fn quit_refused_names_the_app_when_known() {
-        let korean = Strings::new(Locale::Ko);
+    fn quit_ask_names_the_app_when_known() {
         assert_eq!(
-            korean.quit_refused(Some(&zoom())),
-            "Zoom에서 Garim Camera를 쓰고 있어요. 그 앱에서 비디오를 끈 뒤에 가림을 종료해 주세요."
+            Strings::new(Locale::Ko).quit_ask(Some(&zoom())),
+            "Zoom에서 Garim Camera를 쓰고 있어요. 가림을 종료하면 그 앱에 내 비디오가 더는 나가지 않아요."
         );
-        let english = Strings::new(Locale::En);
         assert_eq!(
-            english.quit_refused(Some(&zoom())),
-            "Zoom is using Garim Camera. Stop the video there first, then quit Garim."
+            Strings::new(Locale::En).quit_ask(Some(&zoom())),
+            "Zoom is using Garim Camera. If you quit Garim, that app no longer gets your video."
         );
     }
 
+    /// The sentence without a name, and the question's title and buttons,
+    /// character for character.
     #[test]
-    fn quit_refused_without_a_name_uses_the_sentence_without_one() {
-        for locale in [Locale::En, Locale::Ko] {
-            let strings = Strings::new(locale);
-            let text = strings.quit_refused(None);
-            let expected = strings.label("tray-quit-refused-no-app");
-            assert_eq!(text, expected, "{locale:?}");
-            assert_ne!(text, "tray-quit-refused-no-app", "{locale:?}");
-        }
+    fn quit_ask_without_a_name_uses_the_sentence_without_one() {
+        let korean = Strings::new(Locale::Ko);
         assert_eq!(
-            Strings::new(Locale::Ko).label("tray-quit-refused-ok"),
-            "확인"
+            korean.quit_ask(None),
+            "어떤 앱에서 Garim Camera를 쓰고 있어요. 가림을 종료하면 그 앱에 내 비디오가 더는 나가지 않아요."
         );
-        assert_eq!(Strings::new(Locale::En).label("tray-quit-refused-ok"), "OK");
+        assert_eq!(korean.label("tray-quit-ask-title"), "가림을 종료할까요?");
+        assert_eq!(korean.label("tray-quit-ask-keep"), "가림 계속 쓰기");
+        assert_eq!(korean.label("tray-quit-ask-quit"), "그래도 종료");
+        let english = Strings::new(Locale::En);
+        assert_eq!(
+            english.quit_ask(None),
+            "An app is using Garim Camera. If you quit Garim, that app no longer gets your video."
+        );
+        assert_eq!(english.label("tray-quit-ask-title"), "Quit Garim?");
+        assert_eq!(english.label("tray-quit-ask-keep"), "Keep using Garim");
+        assert_eq!(english.label("tray-quit-ask-quit"), "Quit anyway");
+    }
+
+    /// The quit question's five strings are drafts in both languages, each
+    /// under the same mark.
+    #[test]
+    fn the_quit_question_strings_are_drafts_in_both_languages() {
+        const MARK: &str = "# draft (quit question): not yet confirmed by the maintainer";
+        let ids = [
+            "tray-quit-ask-title",
+            "tray-quit-ask",
+            "tray-quit-ask-no-app",
+            "tray-quit-ask-keep",
+            "tray-quit-ask-quit",
+        ];
+        for (tag, source) in [("en", EN_TRAY), ("ko", KO_TRAY)] {
+            let text = source.replace("\r\n", "\n");
+            let lines: Vec<&str> = text.lines().collect();
+            for id in ids {
+                let at = lines.iter().position(|line| scanned_id(line) == Some(id));
+                let above = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+                assert_eq!(above, Some(MARK), "{tag} {id}");
+            }
+        }
     }
 
     /// Whether the line before `id`'s entry in `source` is a draft mark.
@@ -1231,7 +1264,7 @@ mod tests {
     /// so they are in no bundle the app loads and are held here alone.
     const EN_INSTALLER: &str = include_str!("../../../i18n/en/installer.ftl");
     const KO_INSTALLER: &str = include_str!("../../../i18n/ko/installer.ftl");
-    const INSTALLER_IDS: [&str; 24] = [
+    const INSTALLER_IDS: [&str; 26] = [
         "installer-no-close-applications",
         "installer-in-use-garim",
         "installer-in-use-named",
@@ -1241,6 +1274,8 @@ mod tests {
         "installer-downgrade",
         "installer-wrong-directory",
         "installer-directory-not-safe",
+        "installer-needs-x64",
+        "installer-needs-arm64",
         "installer-registration-failed",
         "installer-settings-left",
         "installer-finished-open-from-start",
@@ -1306,7 +1341,8 @@ mod tests {
     /// one of `help-blurred-1`: "look straight at the screen"), in the
     /// maintainer's own story (`about-readme-2`, the README's text), and
     /// where it means a screen of Garim's window (`about-install-leaving`:
-    /// "leaving this screen", 버전, stops the installation). A new
+    /// "leaving this screen", 버전, stops the installation;
+    /// `state-strip-cannot-update`: "the 버전 screen of 설정"). A new
     /// 화면 fails here so that its author decides which it means. Every
     /// line that is not a comment counts for the message whose `id =` line
     /// came last, so continuation and variant lines count too; the total
@@ -1320,6 +1356,8 @@ mod tests {
             ("about-readme-2".to_owned(), 1),
             ("help-blurred-1".to_owned(), 1),
             ("start-no-local-display".to_owned(), 2),
+            ("state-strip-cannot-update".to_owned(), 1),
+            ("state-strip-update-not-installed".to_owned(), 1),
         ]);
         for ending in ["\n", "\r\n"] {
             let mut per_message: BTreeMap<String, usize> = BTreeMap::new();
@@ -1340,7 +1378,7 @@ mod tests {
                 }
             }
             assert_eq!(per_message, expected, "{ending:?}");
-            assert_eq!(total, 5, "{ending:?}");
+            assert_eq!(total, 7, "{ending:?}");
         }
     }
 
@@ -1387,6 +1425,132 @@ mod tests {
         );
         let ko = Strings::new(Locale::Ko).label(GUIDE_STRIP_ID);
         assert_eq!(ko, "회의 앱의 카메라 설정에서 Garim Camera를 골라 주세요");
+    }
+
+    /// The two sentences of a copy that cannot update itself, as written,
+    /// each a draft in both languages with its mark on the line directly
+    /// above it: the strip's in `state.ftl`, the Version screen's in
+    /// `about.ftl`. Read by lines from text with either line ending.
+    const CANNOT_UPDATE_STRINGS: [(&str, &str, &str); 2] = [
+        (
+            crate::view_model::CANNOT_UPDATE_STRIP_ID,
+            "이 가림은 스스로 업데이트할 수 없어요. 설정의 버전 화면에서 방법을 볼 수 있어요",
+            "This copy of Garim can't update itself. Settings, then Version, says what to do",
+        ),
+        (
+            "about-update-cannot-here",
+            "이 가림은 스스로 업데이트할 수 없어요. 가림을 종료하고, 내려받은 Garim 디스크 이미지를 열어 거기 있는 가림을 응용 프로그램 폴더로 끌어 옮긴 뒤(이미 있으면 바꾸기) 거기서 다시 여세요.",
+            "This copy of Garim cannot update itself. Quit Garim, open the Garim disk image you downloaded, drag Garim from it into the Applications folder (replace the one there), then open it from there.",
+        ),
+    ];
+
+    #[test]
+    fn the_cannot_update_strings_are_the_drafts_given() {
+        const MARK: &str = "# draft (not in Applications): not yet confirmed by the maintainer";
+        let (korean, english) = (Strings::new(Locale::Ko), Strings::new(Locale::En));
+        for (id, ko, en) in CANNOT_UPDATE_STRINGS {
+            assert_eq!(korean.label(id), ko, "{id}");
+            assert_eq!(english.label(id), en, "{id}");
+            let (en_source, ko_source) = if STATE_IDS.contains(&id) {
+                (EN_STATE, KO_STATE)
+            } else {
+                assert!(ABOUT_IDS.contains(&id), "{id} is listed nowhere");
+                (EN_ABOUT, KO_ABOUT)
+            };
+            for ending in ["\n", "\r\n"] {
+                for (tag, source) in [("en", en_source), ("ko", ko_source)] {
+                    let text = source.replace("\r\n", "\n").replace('\n', ending);
+                    let lines: Vec<&str> = text.lines().collect();
+                    let at = lines.iter().position(|line| scanned_id(line) == Some(id));
+                    let mark = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+                    assert_eq!(mark, Some(MARK), "{id} {tag} {ending:?}");
+                }
+            }
+        }
+    }
+
+    /// The sentence that an announced update was not installed, as written,
+    /// a draft in both languages with its mark on the line directly above
+    /// it. Read by lines from text with either line ending.
+    #[test]
+    fn the_not_installed_strip_is_the_draft_given() {
+        use crate::view_model::UPDATE_NOT_INSTALLED_STRIP_ID as ID;
+        const MARK: &str = "# draft (update on Windows): not yet confirmed by the maintainer";
+        assert!(STATE_IDS.contains(&ID));
+        assert_eq!(
+            Strings::new(Locale::En).label(ID),
+            "The update was not installed. Settings, then Version, says what to do"
+        );
+        assert_eq!(
+            Strings::new(Locale::Ko).label(ID),
+            "업데이트가 설치되지 않았어요. 설정의 버전 화면에서 방법을 볼 수 있어요"
+        );
+        for ending in ["\n", "\r\n"] {
+            for (tag, source) in [("en", EN_STATE), ("ko", KO_STATE)] {
+                let text = source.replace("\r\n", "\n").replace('\n', ending);
+                let lines: Vec<&str> = text.lines().collect();
+                let at = lines.iter().position(|line| scanned_id(line) == Some(ID));
+                let mark = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+                assert_eq!(mark, Some(MARK), "{tag} {ending:?}");
+            }
+        }
+    }
+
+    /// As the sibling's: the sentence names the way by the labels the
+    /// window shows, in both languages.
+    #[test]
+    fn the_not_installed_strip_names_the_settings_and_version_labels() {
+        use crate::view_model::UPDATE_NOT_INSTALLED_STRIP_ID;
+        for locale in [Locale::En, Locale::Ko] {
+            let strings = Strings::new(locale);
+            let strip = strings.label(UPDATE_NOT_INSTALLED_STRIP_ID);
+            for label in ["settings-title", "about-version"] {
+                let name = strings.label(label);
+                assert!(
+                    strip.contains(&name),
+                    "{locale:?} {label} {name:?}: {strip}"
+                );
+            }
+        }
+    }
+
+    /// The strip names the way to the screen that says what to do by the
+    /// labels the window shows: the Settings button's and the Version
+    /// row's, in both languages.
+    #[test]
+    fn the_cannot_update_strip_names_the_settings_and_version_labels() {
+        use crate::view_model::CANNOT_UPDATE_STRIP_ID;
+        for locale in [Locale::En, Locale::Ko] {
+            let strings = Strings::new(locale);
+            let strip = strings.label(CANNOT_UPDATE_STRIP_ID);
+            for label in ["settings-title", "about-version"] {
+                let name = strings.label(label);
+                assert!(
+                    strip.contains(&name),
+                    "{locale:?} {label} {name:?}: {strip}"
+                );
+            }
+        }
+    }
+
+    /// No install line names the Applications folder: a copy that does not
+    /// run from `/Applications/Garim.app` reads that it cannot install new
+    /// versions, and the line above the status says what to do.
+    #[test]
+    fn no_install_line_names_the_applications_folder() {
+        const GONE: &str = "about-install-not-applications";
+        for (tag, source) in [("en", EN_ABOUT), ("ko", KO_ABOUT)] {
+            let source = source.replace("\r\n", "\n");
+            assert!(
+                !source.lines().any(|line| scanned_id(line) == Some(GONE)),
+                "{tag}"
+            );
+            assert!(!source.contains(GONE), "{tag}");
+        }
+        assert!(!INSTALL_LINE_IDS.contains(&GONE));
+        assert!(!ABOUT_IDS.contains(&GONE));
+        assert!(!KO_ABOUT_DRAFTS.contains(&GONE));
+        assert!(!STATE_IDS.contains(&GONE));
     }
 
     /// The strings of covering switched off (비활성), with their files and
@@ -1625,14 +1789,10 @@ mod tests {
         }
     }
 
-    /// The accepted Korean sentence carries no draft mark; the other tray
-    /// strings that are drafts keep theirs.
+    /// Every English tray string is a draft (the quit question's Korean
+    /// drafts are pinned with it above).
     #[test]
-    fn only_the_accepted_korean_refusal_lost_its_draft_mark() {
-        assert!(!marked_draft(KO_TRAY, "tray-quit-refused"));
-        assert!(marked_draft(KO_TRAY, "tray-quit-refused-no-app"));
-        assert!(marked_draft(KO_TRAY, "tray-quit-refused-ok"));
-        assert!(marked_draft(KO_TRAY, "tray-quit-refused-name"));
+    fn every_english_tray_string_is_marked_draft() {
         for id in TRAY_IDS {
             assert!(marked_draft(EN_TRAY, id), "{id}");
         }
@@ -1743,12 +1903,14 @@ mod tests {
 
     /// The Korean `about.ftl` messages that are not the maintainer's own text:
     /// the update check's and the install's (ADR-0026's and ADR-0029's draft
-    /// wording) and the licences row's name and sentence.
-    const KO_ABOUT_DRAFTS: [&str; 34] = [
+    /// wording, and the line of a copy that cannot update itself) and the
+    /// licences row's name and sentence.
+    const KO_ABOUT_DRAFTS: [&str; 46] = [
         "about-update-check",
         "about-update-sentence",
         "about-update-sentence-automatic",
         "about-update-not-automatic",
+        "about-update-cannot-here",
         "about-update-checking",
         "about-update-latest",
         UPDATE_NEWER_ID,
@@ -1756,7 +1918,6 @@ mod tests {
         "about-update-releases",
         "about-install-now",
         "about-install-not-this-mac",
-        "about-install-not-applications",
         "about-install-camera-off",
         "about-install-cannot-change",
         "about-install-not-this-copy",
@@ -1764,6 +1925,7 @@ mod tests {
         "about-install-downloading",
         "about-install-ready-automatic",
         "about-install-ready",
+        "about-install-ready-at-opening",
         "about-install-ready-held",
         "about-install-installing",
         "about-install-failed-again-automatic",
@@ -1773,6 +1935,17 @@ mod tests {
         "about-install-fetch-failed-press",
         "about-install-fetch-failed-by-hand",
         "about-install-leaving",
+        "about-setup-waiting",
+        "about-setup-stayed",
+        "about-setup-reader",
+        "about-setup-refused",
+        "about-setup-not-installed",
+        "about-update-outcome-installed",
+        "about-update-outcome-in-use",
+        "about-update-outcome-failed",
+        "about-update-outcome-unknown",
+        "about-update-notice",
+        "about-update-notice-skip",
         "about-last-title",
         "about-last-body",
         "about-last-unknown-title",
@@ -1791,10 +1964,6 @@ mod tests {
             (
                 "about-install-not-this-mac",
                 "새 버전이 나왔어요: 0.2.0. 이 Mac에서는 가림이 설치할 수 없어요.",
-            ),
-            (
-                "about-install-not-applications",
-                "새 버전이 나왔어요: 0.2.0. 응용 프로그램 폴더에 있을 때만 설치할 수 있어요.",
             ),
             (
                 "about-install-camera-off",
@@ -1820,6 +1989,10 @@ mod tests {
             (
                 "about-install-ready",
                 "새 버전을 받았어요: 0.2.0. 지금 설치를 누르면 설치해요.",
+            ),
+            (
+                "about-install-ready-at-opening",
+                "새 버전을 받았어요: 0.2.0. 지금 설치를 누르면 설치해요. 누르지 않아도 다음에 가림 창을 열 때 가림 카메라를 쓰는 프로그램이 없으면 가림이 알린 뒤 설치를 시도해요.",
             ),
             (
                 "about-install-ready-held",
@@ -1905,6 +2078,75 @@ mod tests {
                 assert!(marked_install_draft(&crlf, id), "{id} CRLF");
             }
             assert!(!INSTALL_LINE_IDS.contains(&id), "{id} takes no version");
+        }
+    }
+
+    /// The Windows install's sentences and the installer's outcome lines are
+    /// the brief's texts in both languages, each a draft with its own mark
+    /// directly above it, read with LF and CRLF.
+    #[test]
+    fn the_windows_update_strings_are_the_drafts_given() {
+        let texts = [
+            (
+                "about-setup-waiting",
+                "가림이 설치 프로그램을 시작하고 있어요. Windows가 승인을 물어봐요.",
+                "Garim is starting the installer. Windows will ask for your approval.",
+            ),
+            (
+                "about-setup-stayed",
+                "가림 카메라를 쓰는 프로그램이 있어서 가림은 열린 채로 있고, 설치 프로그램은 설치하지 않고 끝나요.",
+                "A program is using Garim Camera, so Garim stays open and the installer will stop without installing.",
+            ),
+            (
+                "about-setup-reader",
+                "가림 카메라를 쓰는 프로그램이 있어요. 그 프로그램을 닫은 뒤 설치하세요.",
+                "A program is using Garim Camera. Close it, then install.",
+            ),
+            (
+                "about-setup-refused",
+                "업데이트를 설치하지 못했어요. 가림을 종료하고 릴리스 페이지의 설치 프로그램을 실행하세요. 가림 카메라를 쓰는 프로그램이 있으면 먼저 닫으세요.",
+                "The update could not be installed. Quit Garim and run the installer from the releases page; if a program is using Garim Camera, close it first.",
+            ),
+            (
+                "about-setup-not-installed",
+                "업데이트가 설치되지 않았어요.",
+                "The update was not installed.",
+            ),
+            (
+                "about-update-outcome-installed",
+                "가림이 0.2.0 버전으로 업데이트됐어요.",
+                "Garim was updated to 0.2.0.",
+            ),
+            (
+                "about-update-outcome-in-use",
+                "가림 카메라를 쓰는 프로그램이 있어서 업데이트를 설치하지 못했어요.",
+                "The update could not be installed because a program was using Garim Camera.",
+            ),
+            (
+                "about-update-outcome-failed",
+                "업데이트가 끝나지 않았어요. 릴리스 페이지의 설치 프로그램을 실행하세요.",
+                "The update did not finish. Run the installer from the releases page.",
+            ),
+            (
+                "about-update-outcome-unknown",
+                "업데이트가 끝나지 않았어요.",
+                "The update did not finish.",
+            ),
+        ];
+        let mark = "# draft (update on Windows): not yet confirmed by the maintainer";
+        let (korean, english) = (Strings::new(Locale::Ko), Strings::new(Locale::En));
+        for (id, ko, en) in texts {
+            assert_eq!(korean.update_outcome(id, "0.2.0"), ko, "{id}");
+            assert_eq!(english.update_outcome(id, "0.2.0"), en, "{id}");
+            for source in [EN_ABOUT, KO_ABOUT] {
+                // Read by lines from normalised text: a Windows checkout
+                // holds the files with CRLF.
+                let text = source.replace("\r\n", "\n");
+                let lines: Vec<&str> = text.lines().collect();
+                let at = lines.iter().position(|line| scanned_id(line) == Some(id));
+                let at = at.unwrap_or_else(|| panic!("{id} missing"));
+                assert!(at > 0 && lines[at - 1] == mark, "{id}");
+            }
         }
     }
 
@@ -2131,7 +2373,7 @@ mod tests {
         assert_eq!(listed, HELP_IDS.iter().copied().collect());
     }
 
-    const HELP_TEXT: [(&str, &str, &str); 28] = [
+    const HELP_TEXT: [(&str, &str, &str); 29] = [
         ("help-title", "도움말", "Help"),
         (
             "help-choose-title",
@@ -2200,18 +2442,18 @@ mod tests {
         ),
         (
             "help-mask-blur-title",
-            "얼굴 하나만 흐려지거나 영상이 잠깐 멈춰요",
-            "One face is blurred, or the picture stops for a moment",
+            "얼굴이 흐려지거나 마스크 없이 보이거나, 영상이 잠깐 멈춰요",
+            "A face is blurred or shows without a mask, or the picture stops for a moment",
         ),
         (
             "help-mask-blur-1",
-            "마스크 방식에서는 마스크를 제대로 씌울 수 있을 때까지 그 얼굴을 흐리게 가려요(이미 가려진 얼굴 옆에 새로 나타난 얼굴은 잠깐 먼저 보일 수 있어요). 씌운 마스크를 믿을 수 없게 되면 몇 초 동안 조금 전 영상을 그대로 보내기도 해요.",
-            "With the Mask style, Garim blurs a face until it can place the mask (a face that appears beside one already covered may show for a moment first). If a mask can no longer be trusted, it may send an earlier picture for a few seconds.",
+            "마스크 방식에서는 카메라가 켜진 뒤 첫 마스크를 씌울 수 있을 때까지 얼굴을 흐리게 가려요. 그 뒤로는 흐리게 가리지 않아요. 마스크를 씌우지 못한 얼굴(방금 들어온 사람, 세 번째 사람, 많이 돌린 얼굴)은 마스크 없이 보여요. 씌운 마스크를 믿을 수 없게 되면 먼저 몇 초 동안 조금 전 영상을 그대로 보내기도 해요.",
+            "With the Mask style, when the camera starts Garim blurs faces until it can place the first mask. After that it draws no blur: a face it can't mask (someone who has just come into the picture, a third person, a face turned too far) shows without one. If a mask can no longer be trusted, Garim may first send an earlier picture for a few seconds.",
         ),
         (
             "help-mask-blur-2",
-            "마스크를 아예 쓸 수 없으면 얼굴은 계속 흐리게 가려져요(이미 가려진 얼굴 옆에 새로 나타난 얼굴은 잠깐 먼저 보일 수 있어요). 다른 방식을 골랐다가 '마스크'를 다시 고르면 다시 시도해요. 가림 창을 닫아 둔 동안에는 영상 위의 안내가 보이지 않아요.",
-            "If masks can't be used at all, faces stay blurred (a face that appears beside one already covered may show for a moment first). Choose another style and then \"Mask\" again, and Garim tries again. While Garim's window is closed, nothing on screen tells you this.",
+            "마스크를 아예 쓸 수 없으면 얼굴은 계속 흐리게 가려져요. 다른 방식을 골랐다가 '마스크'를 다시 고르면 다시 시도해요. 가림 창을 닫아 둔 동안에는 영상 위의 안내가 보이지 않아요.",
+            "If masks can't be used at all, faces stay blurred. Choose another style and then \"Mask\" again, and Garim tries again. While Garim's window is closed, nothing on screen tells you this.",
         ),
         (
             "help-bare-title",
@@ -2232,6 +2474,11 @@ mod tests {
             "help-bare-off",
             "가리는 방식에서 '비활성'을 골랐다면, 얼굴을 가리지 않고 영상이 그대로 나가요.",
             "If \"Off\" is chosen as the cover style, the picture goes out with no face covered.",
+        ),
+        (
+            "help-bare-later",
+            "이미 가려진 얼굴이 있을 때 새로 나타난 얼굴(들어온 사람, 빠르게 움직인 내 얼굴)은 가림이 꾸준히 찾을 때까지 잠깐 가려지지 않을 수 있어요. 가림이 가끔씩만 찾는 얼굴은 계속 가려지지 않을 수 있어요. 그동안에도 가림은 얼굴을 가리고 있다고 표시해요.",
+            "When a face is already covered, a face that newly appears (someone who comes into the picture, or your own face after a quick move) may not be covered for a moment, until Garim has found it steadily. A face Garim finds only now and then may stay uncovered. Meanwhile Garim goes on saying that faces are covered.",
         ),
         (
             "help-show-title",

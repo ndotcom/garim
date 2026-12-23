@@ -1274,12 +1274,31 @@ pub(super) mod testing {
             Ok(open(HKEY_CLASSES_ROOT, &full, view, KEY_QUERY_VALUE)?.is_some())
         }
 
+        /// Whether `name` is a class id in its registry form (braces
+        /// around 8-4-4-4-12 hexadecimal digits): the only names
+        /// `delete_class_tree` may be given, since an empty one would
+        /// delete every class of the user's.
+        pub(in crate::windows) fn deletable_name(name: &str) -> bool {
+            name.len() == 38
+                && name.bytes().enumerate().all(|(at, byte)| match at {
+                    0 => byte == b'{',
+                    37 => byte == b'}',
+                    9 | 14 | 19 | 24 => byte == b'-',
+                    _ => byte.is_ascii_hexdigit(),
+                })
+        }
+
         /// Removes `CLSID\{name}` and everything under it from the user's
-        /// classes in `view`; nothing there is not an error.
+        /// classes in `view`; nothing there is not an error. Panics unless
+        /// `name` is a class id (`deletable_name`).
         pub(in crate::windows) fn delete_class_tree(
             view: View,
             name: &str,
         ) -> Result<(), SysError> {
+            assert!(
+                deletable_name(name),
+                "delete_class_tree is given only class ids, not {name:?}"
+            );
             let parent = wide("Software\\Classes\\CLSID");
             let mut key = HKEY::default();
             // SAFETY: a NUL-terminated path and a writable local, owned by

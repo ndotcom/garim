@@ -46,7 +46,13 @@ after its red teams. Still open, to be amended here when decided:
 signing. What the installer does:
 
 - **One setup program per architecture** (x64; ARM64), each with the x86
-  filter and its native one. The wrong machine is refused.
+  filter and its native one. The wrong machine is refused. [0.1.0
+  releases the x64 Setup only; the ARM64 Setup is built and tested by
+  CI's installer job on pushes to main (a newer push cancels a running
+  one; `docs/release.md` says how a cancelled run is read) and not
+  released. Entered by
+  the coordinator on 2026-12-21; wording to be reviewed by the
+  maintainer.]
 - **Per machine, elevated, one fixed directory**, `Program Files\Garim`,
   resolved from the registry's 64-bit view and compared before anything is
   written; a `/DIR=` or a `/LOADINF=` directory that differs is refused,
@@ -86,7 +92,41 @@ signing. What the installer does:
   sentence). The host itself links the C runtime statically (#499), so
   only that one library needs the installed runtime.
 - **Setup starts no program of Garim's**: an elevated Setup cannot
-  reliably start one as the signed-in user. A Start-menu entry; the last
+  reliably start one as the signed-in user. [Changed 2026-12-21: one
+  exception, the update a running Garim starts (ADR-0029). Garim starts
+  Setup with `/GARIMUPDATE=<event>` and `/GARIMHOST=<its process id>` in
+  a silent run with message boxes suppressed. Setup takes that mode only
+  when it has a non-elevated first process (Inno Setup started itself
+  again elevated and told the elevated instance so by its own parameter;
+  a Setup that was started already elevated has no such process and
+  ignores the two switches). In the mode Setup first makes every refusal
+  that needs nothing free and probes the two filter files, and checks
+  that the process id names the installed host; only then it sets the
+  named event, at which Garim closes itself, waits up to 30 seconds for
+  that process to end, probes all three files and installs. Setup closes
+  no program: it sets one event of the Garim that asked. When it has set
+  the event, Setup starts `{app}\garim-app.exe
+  --update-outcome=<installed|in-use|failed>` at its end through that
+  first process, so at the level of whoever started Setup and never in
+  the elevated Setup itself: the reason above (an elevated Setup cannot
+  reliably start one as the signed-in user) is met by Inno's own
+  non-elevated side, measured on 2026-12-21 with a scratch Inno script:
+  medium integrity, the same user. A Garim that was started elevated, a
+  machine with account control off and the built-in Administrator
+  account get no mode and are told to run the installer. A standard user
+  who approves the prompt with another account's password cannot update
+  this way either (Setup, running as that other account, cannot set
+  Garim's event): inferred, not measured. Precedents: Visual Studio Code
+  starts Code again from a `postinstall` entry of its Inno script, which
+  runs as the original user (`build/win32/code.iss` 126 at 281d13b);
+  OBS's and Mozilla's updaters start the program again from their
+  non-elevated process (`updater.cpp` 1877-1908 at 8057a2e; `updater.cpp`
+  2826-2850 at cc21161); the wait on a handle of a process whose id was
+  passed is Squirrel's (`Program.cs` 529 at 51f5e2cb); 30 seconds is the
+  Mozilla updater's wait for its parent (`PARENT_WAIT`, `updater.cpp`
+  88-91 at 916acd6c) and Restart Manager's allowance (`RmShutdown`).
+  (Entered by the coordinator; wording to be reviewed by the
+  maintainer.)] A Start-menu entry; the last
   page says to open Garim from there. Setup runs `regsvr32`, and, only
   after the user's press on the page for it, Microsoft's runtime installer
   (ADR-0010's amendment). For that it creates `C:\Program Files\Garim
@@ -151,6 +191,12 @@ signing. What the installer does:
   2026-12-09 with the change that gave the executables a version
   resource; entered by the coordinator from the Windows lane's design;
   wording to be reviewed by the maintainer.)
+  [2026-12-21:
+  in the update mode Setup first asks Windows for the session of the
+  process whose id Garim passed (which opens that process for query
+  only), and opens it to wait for its end and to read its program's path
+  only when that session is Setup's own. (Entered by the coordinator;
+  wording to be reviewed by the maintainer.)]
   Setup refuses a command line with `/CLOSEAPPLICATIONS` or
   `/FORCECLOSEAPPLICATIONS`, and a `/LOADINF=` file that sets
   `CloseApplications` or `ForceCloseApplications` (read as the engine
@@ -182,6 +228,15 @@ signing. What the installer does:
   (`platform/windows/installer/README.md`).
 - **Refusals change nothing**: Setup exits 7 with a token (`dir`, `acl`,
   `runtime-missing`, `downgrade`, `in-use`, `close-applications`) in a log the caller asked for;
+  [Changed 2026-12-21: the update mode adds three tokens,
+  `update-arguments`, `host-not-asked` and `host-stayed`, and one way a
+  refusal does change something: a refusal made AFTER Setup has set
+  Garim's event (`in-use` from the last probe, `host-stayed`) comes after
+  Garim has closed itself or been asked to; Setup then starts Garim again
+  with the outcome. The mode's early `in-use` (a filter held, found
+  before Garim is asked) names no program: the Garim that stays tells
+  the user. (Entered by the coordinator; wording to be reviewed by the
+  maintainer.)]
   1 on the wrong machine; 2 when the user cancels before the installation
   starts (the engine's code, also on the runtime page); 4 or 5 for a
   failure while installing. No log
@@ -192,6 +247,8 @@ signing. What the installer does:
 - **Unsigned for the first release unless the guest rows change that**
   (maintainer: see what Smart App Control blocks, then decide). ADR-0003
   and ADR-0019's Authenticode sentence are amended when that is decided.
+  [Decided 2026-12-21: unsigned. Entered by the coordinator; wording to
+  be reviewed by the maintainer.]
 - A failed first install is rolled back and the script removes the
   filter's keys of both views. The uninstaller removes both views' keys
   itself and leaves the user's settings; a downgrade is refused. Windows
@@ -204,7 +261,7 @@ signing. What the installer does:
 - Bad, because a machine without the runtime must fetch Microsoft's package by hand before Setup proceeds.
 - Bad, because a failed UPGRADE is not rolled back by the engine: host and filter may differ in version until Setup runs again (the filter then shows "Garim is not running", never a raw frame).
 - Bad, because an unsigned Setup meets SmartScreen, and Smart App Control blocks unsigned code its cloud service cannot vouch for, with no per-app bypass.
-- Bad, because `HostPath` is not written yet (ADR-0019's gates are not all on main): an app that reads Garim Camera sees "Garim is not running" until the user starts Garim.
+- Bad, because `HostPath` is not written yet (ADR-0019's gates are not all on main): an app that reads Garim Camera sees "Garim is not running" until the user starts Garim. [2026-12-21: no path is written any more (ADR-0021); the cause of "Garim is not running" there is that the filter does not call the start step until ADR-0019's conditions hold. (Entered by the coordinator; wording to be reviewed by the maintainer.)]
 - While unsigned, the ONNX Runtime library is not covered by a signature as ADR-0019 says; its protection is the administrator-only directory (ADR-0021). ADR-0019 is amended with this ADR's acceptance.
 - Bad, because Edge and Chrome hold the filter until their last window closes (closing a tab is not enough: measured), so an update needs them closed; Setup names them.
 - License consequence: Inno Setup's licence is permissive ("All redistributions in binary form must retain all occurrences of the above copyright notice and web site addresses"; since 6.5.0 its author asks, "not strictly required", that users with annual revenue above USD 5000, donations counted, buy a licence; Garim has neither). The FSF: "The installer and the files it installs are separate works." Its Setup stub and uninstaller are shipped unmodified, so `THIRD_PARTY.md`'s "Bundled at packaging time" gains a row with the installer.
@@ -218,6 +275,13 @@ code and tokens, uninstall); the in-use refusal lands in a change of its
 own after the first installer, and the hands-on rows in a fresh guest (the pages in
 both languages; the elevation prompt; SmartScreen; Smart App Control; a
 machine that never had Visual Studio; a second account).
+
+Added 2026-12-23 (#941): Setup's refusal of a computer it does not support
+is said in Garim's own sentence, one per Setup, naming the Windows and the
+processor it needs. (Inno Setup shows one message for a processor it does
+not allow and for a Windows under its minimum, worded about "the version
+of Windows"; each Setup overrides it. Worded by the UI and Windows lanes;
+entered by the coordinator; wording to be reviewed by the maintainer.)
 
 ## Pros and Cons of the Options
 
@@ -300,7 +364,13 @@ https://learn.microsoft.com/en-us/windows/msix/package/unsigned-package,
 and the Smart App Control FAQ. Inno Setup: https://jrsoftware.org/files/is/license.txt,
 its source at tag `is-6_7_1`; the `windows-latest` and `windows-11-arm`
 runner images carry 6.7.1 (6.7.4 exists; the installer is built with what
-the image carries, 6.7.0 or later). OBS registers its camera from its installer
+the image carries, 6.7.0 or later). [2026-12-21: read "6.7.1 to 6.7.4" for "6.7.0 or later": the
+script has always refused a version older than 6.7.1, and now also
+refuses one newer than 6.7.4 until the code the update mode rests on
+has been read again; 6.7.2 to 6.7.4 were compared with 6.7.1 at source.
+An image that moves past 6.7.4 fails the installer jobs until then:
+intended. (Entered by the coordinator; wording to be reviewed by the
+maintainer.)] OBS registers its camera from its installer
 and names holding programs with Retry/Cancel (`obsproject/bouf@0c74f10c`,
 `extra/nsis/mp-installer.nsi` L234, L363-365) and ships ARM64 without an
 installer (`obsproject/obs-studio`, `.github/actions/windows-signing/config_arm64.toml`):

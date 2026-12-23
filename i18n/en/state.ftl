@@ -63,6 +63,8 @@ state-strip-mask-standing = The mask can't be placed right now, so the last pict
 state-strip-mask-blurred = The face isn't masked yet, so it is blurred
 # draft (mask hold): not yet confirmed by the maintainer
 state-strip-mask-unavailable = The Mask style can't be used, so faces are blurred
+# draft (mask hold): not yet confirmed by the maintainer
+state-strip-mask-unmasked = A face isn't masked right now, so it is showing
 # draft (background): not yet confirmed by the maintainer
 state-strip-background-waiting-blur = The background is getting ready, so the whole picture is blurred
 # draft (background): not yet confirmed by the maintainer
@@ -125,6 +127,10 @@ state-strip-camera-access-asking = Garim starts as soon as you allow camera acce
 state-strip-chosen-camera-absent = The camera you chose can't be found. Connect it or choose another
 # draft (FR-1): not yet confirmed by the maintainer
 state-strip-guide = Choose Garim Camera in your meeting app's camera settings
+# draft (not in Applications): not yet confirmed by the maintainer
+state-strip-cannot-update = This copy of Garim can't update itself. Settings, then Version, says what to do
+# draft (update on Windows): not yet confirmed by the maintainer
+state-strip-update-not-installed = The update was not installed. Settings, then Version, says what to do
 # draft (a11y): not yet confirmed by the maintainer
 state-strip-close = Close message
 

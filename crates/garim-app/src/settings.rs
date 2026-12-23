@@ -498,6 +498,71 @@ pub fn save_guide_done(path: &Path) -> io::Result<()> {
     replace_table(path, dir, name, &table)
 }
 
+/// The key that holds the version Garim last tried to install on Windows,
+/// by a press of Install or by itself. Written and read only by
+/// [`save_update_tried`] and
+/// [`load_update_tried`]; [`save`] keeps it as a key it does not write.
+const UPDATE_TRIED_KEY: &str = "update-tried";
+
+/// The version last tried, or skipped, on Windows (key `update-tried`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tried {
+    /// No file, or no such key.
+    No,
+    /// The version stored.
+    Version(crate::updater::Version),
+    /// The key holds something that is not a version, or the file cannot
+    /// be read as a settings file.
+    Unreadable,
+}
+
+/// The key `update-tried` of the file at `path`. Never fails and logs
+/// nothing; see [`Tried`] for what each answer means. On Windows Garim's
+/// own download and start read it at start and after every store: the very
+/// version stored, or an answer that cannot be read, is left to a press.
+pub fn load_update_tried(path: &Path) -> Tried {
+    let table = match read_table(path) {
+        Ok(Some(table)) => table,
+        Ok(None) => return Tried::No,
+        Err(()) => return Tried::Unreadable,
+    };
+    match table.get(UPDATE_TRIED_KEY) {
+        None => Tried::No,
+        Some(Value::String(text)) => {
+            crate::updater::Version::parse(text).map_or(Tried::Unreadable, Tried::Version)
+        }
+        Some(_) => Tried::Unreadable,
+    }
+}
+
+/// Writes `update-tried = "<version>"` into the file at `path` and nothing
+/// else, in [`save_guide_done`]'s way: re-reads the table, sets that one
+/// key, replaces the file atomically. Written on Windows by a press of
+/// Install, by Garim's own start of Setup (before it starts, then read back
+/// with [`load_update_tried`]) and by a press of "Skip this version".
+///
+/// # Errors
+///
+/// As [`save_guide_done`]: [`io::ErrorKind::InvalidData`], with nothing
+/// written, when the file exists but cannot be read as a settings file;
+/// otherwise the error of creating the directory or replacing the file,
+/// with the old file left as it was.
+pub fn save_update_tried(path: &Path, version: &crate::updater::Version) -> io::Result<()> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    };
+    let Ok(table) = read_table(path) else {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    };
+    let mut table = table.unwrap_or_default();
+    table.insert(
+        UPDATE_TRIED_KEY.to_owned(),
+        Value::String(version.to_string()),
+    );
+    fs::create_dir_all(dir)?;
+    replace_table(path, dir, name, &table)
+}
+
 /// `Ok(None)` for a missing file, `Err` for one that cannot be read, is
 /// longer than [`MAX_FILE_BYTES`], or is not UTF-8 TOML.
 fn read_table(path: &Path) -> Result<Option<Table>, ()> {

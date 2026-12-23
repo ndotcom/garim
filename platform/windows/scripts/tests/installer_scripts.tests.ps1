@@ -432,13 +432,14 @@ Test-Case 'a_relative_out_lands_under_the_current_location' {
     Assert-True (Test-Path -LiteralPath (Join-Path $here 'relative out.iss.inc')) 'the include file under the current location'
 }
 
-Test-Case 'the_real_fluent_files_produce_twenty_four_messages_each' {
+Test-Case 'the_real_fluent_files_produce_twenty_six_messages_each' {
     $include = Get-InstallerMessagesInclude (Join-Path $repository 'i18n')
     $lines = @($include -split '\r?\n')
     Assert-True ($lines -contains '[CustomMessages]') 'a [CustomMessages] section'
     foreach ($language in 'en', 'ko') {
-        $own = @($lines | Where-Object { $_ -match "^$language\.[A-Za-z]+=\S" })
-        Assert-Equal 24 $own.Count "$language messages"
+        # Names may hold digits (NeedsX64).
+        $own = @($lines | Where-Object { $_ -match "^$language\.[A-Za-z0-9]+=\S" })
+        Assert-Equal 26 $own.Count "$language messages"
         foreach ($name in 'InUseNamed', 'InUseNamedMore') {
             Assert-True (@($own | Where-Object { $_ -match "^$language\.$name=[^%]*%1[^%]*$" }).Count -eq 1) "$language.$name holds one %1"
         }
@@ -446,13 +447,17 @@ Test-Case 'the_real_fluent_files_produce_twenty_four_messages_each' {
         foreach ($name in $InstallerMessageNames.Values) {
             Assert-True (@($own | Where-Object { $_.StartsWith("$language.$name=") }).Count -eq 1) "$language.$name once"
         }
-        $define = @($lines | Where-Object { $_ -match "^#define RegistrationFailed_$language `"[^`"]+`"$" })
-        Assert-Equal 1 $define.Count "$language preprocessor string of the registration sentence"
+        foreach ($name in 'RegistrationFailed', 'NeedsX64', 'NeedsArm64') {
+            $define = @($lines | Where-Object { $_ -match "^#define ${name}_$language `"[^`"]+`"$" })
+            Assert-Equal 1 $define.Count "$language preprocessor string $name"
+        }
     }
 }
 
 Test-Case 'a_double_quote_is_refused_where_the_sentence_becomes_a_preprocessor_string' {
     Assert-Throws { Read-InstallerMessages @('installer-registration-failed = See "README".') 'en.ftl' } '^en\.ftl:1: a double quote'
+    Assert-Throws { Read-InstallerMessages @('installer-needs-x64 = Needs "x64".') 'en.ftl' } '^en\.ftl:1: a double quote'
+    Assert-Throws { Read-InstallerMessages @('installer-needs-arm64 = Needs "ARM64".') 'ko.ftl' } '^ko\.ftl:1: a double quote'
     $messages = Read-InstallerMessages @('installer-settings-left = Kept "as is".') 'en.ftl'
     Assert-Equal 'Kept "as is".' $messages['installer-settings-left'] 'a quote elsewhere'
 }
@@ -686,7 +691,8 @@ Test-Case 'the_import_rule_sees_every_function_through_the_callers_form' {
 # va_start(, restart( and a member's .start( or ->start( are not one.
 function Get-StartStepMentions([string]$Leaf, [string[]]$Lines) {
     if ($Leaf -eq 'host_start.cpp' -or $Leaf -eq 'host_start.h') { return }
-    $needles = @('start_step', 'submit_start', 'run_start', 'run_queued', 'garim::start(', 'product_target(', 'read_host_path(')
+    $needles = @('start_step', 'submit_start', 'run_start', 'run_queued', 'garim::start(', 'product_target(', 'read_machine_text(',
+        'read_installed_host(')
     if ($Leaf -ne 'frame_source.cpp' -and $Leaf -ne 'frame_source.h') { $needles += 'take_start_wish(' }
     $hits = @()
     for ($i = 0; $i -lt $Lines.Count; $i++) {
@@ -701,7 +707,11 @@ function Get-StartStepMentions([string]$Leaf, [string[]]$Lines) {
 Test-Case 'nothing_in_the_filter_calls_the_start_step' {
     # The shipped filter does not start the host (host_start.h says why).
     # The guard is the check of the built filters' imports (check_binaries.ps1,
-    # Assert-Imports); this is the early notice, in the sources.
+    # Assert-Imports); this is the early notice, in the sources. The call is
+    # added only once every condition in ADR-0019's list holds ("Note,
+    # 2026-12-02"): with no value of Garim's to write, the call is the
+    # switch, and every installation starts the host from the moment it
+    # exists. Whoever changes this test to let the call in reads that list.
     $src = Join-Path $repository 'platform\windows\src'
     $files = @(Get-ChildItem -LiteralPath $src -File)
     Assert-True ($files.Count -gt 0) "no files under $src"
@@ -710,7 +720,8 @@ Test-Case 'nothing_in_the_filter_calls_the_start_step' {
     Assert-Equal '' ($hits -join ' | ') 'mentions of the start step'
     foreach ($planted in 'product_start_step(now, gap, stamp, reason);', 'submit_start(request);', 'run_start(context);',
         'run_queued(instance, context);', 'garim::start(request);', 'source_.take_start_wish(run, epoch);',
-        'const ProductTarget target = product_target();', 'read_host_path(target.root, target.key, target.value, request);',
+        'const ProductTarget target = product_target();', 'read_machine_text(target.root, target.key, target.value, request);',
+        'read_installed_host(target, drive_is_fixed, *request);',
         '  start(*request);', 'if (!start(request)) {') {
         Assert-Equal 1 @(Get-StartStepMentions 'filter.cpp' @('// a line', $planted)).Count "planted: $planted"
     }
@@ -720,6 +731,105 @@ Test-Case 'nothing_in_the_filter_calls_the_start_step' {
     }
     Assert-Equal 0 @(Get-StartStepMentions 'frame_source.cpp' @('bool FrameSource::take_start_wish(uint64_t run) {')).Count 'the wish in its own file'
     Assert-Equal 0 @(Get-StartStepMentions 'host_start.cpp' @('StepOutcome start_step(')).Count 'the step in its own file'
+}
+
+# The body of the one C++ function in $Lines whose definition begins with
+# $Signature (the return type and name as written, e.g. 'bool f('): the
+# signature runs from that line through the first line that ends in "{",
+# and the body is every line after it up to the first line that is exactly
+# "}". Returned as one line: every run of white space one space, no space
+# beside ( ) { } , or ;, trimmed, so that only the layout clang-format
+# chooses is left out of a comparison; comments in the body stay in it.
+# No such line, or more than one: an error.
+function Get-CppFunctionBody([string[]]$Lines, [string]$Signature) {
+    $starts = @(for ($i = 0; $i -lt $Lines.Count; $i++) {
+            if ($Lines[$i].StartsWith($Signature, [StringComparison]::Ordinal)) { $i }
+        })
+    if ($starts.Count -ne 1) { throw "$($starts.Count) lines begin with '$Signature'" }
+    $i = $starts[0]
+    while ($i -lt $Lines.Count -and -not $Lines[$i].EndsWith('{')) { $i++ }
+    $body = New-Object Collections.Generic.List[string]
+    for ($i++; $i -lt $Lines.Count -and $Lines[$i] -cne '}'; $i++) { $body.Add($Lines[$i]) }
+    if ($i -ge $Lines.Count) { throw "the body of '$Signature' has no closing line" }
+    return ((($body -join ' ') -replace '\s+', ' ') -replace ' ?([(){},;]) ?', '$1').Trim()
+}
+
+Test-Case 'a_cpp_function_body_is_read_across_a_two_line_signature' {
+    $lines = @('int before() {', '}', 'StepOutcome product_start_step(uint64_t now,',
+        '                               Refusal &reason) noexcept {', '  int a = 1;  // one',
+        '  if (a) {', '    a = 2 ;', '  }', '}', 'int after() {', '  return 0;', '}')
+    Assert-Equal 'int a = 1;// one if(a){a = 2;}' (Get-CppFunctionBody $lines 'StepOutcome product_start_step(') 'the body'
+    Assert-Throws { Get-CppFunctionBody $lines 'bool missing(' } '0 lines begin with'
+    Assert-Throws { Get-CppFunctionBody ($lines + $lines) 'int after(' } '2 lines begin with'
+    Assert-Throws { Get-CppFunctionBody @('int open() {', '  return 0;') 'int open(' } 'no closing line'
+}
+
+# The body of $Signature in host_start.cpp is $Expected, and every planted
+# body (the lines of a whole function) differs from it.
+function Assert-ProductBody([string]$Test, [string]$Signature, [string]$Expected, [object[]]$Planted) {
+    $hint = "$Test`: a legitimate change of the function changes the expected body in this test in the same commit"
+    foreach ($lines in $Planted) {
+        $body = Get-CppFunctionBody ([string[]]$lines) $Signature
+        Assert-True ($body -cne $Expected) "$Test`: a planted body passed: $body"
+    }
+    $real = Get-CppFunctionBody (Read-SourceLines (Join-Path $repository 'platform\windows\src\host_start.cpp')) $Signature
+    Assert-Equal $Expected $real $hint
+}
+
+# These three bodies are what no test runs of the product's step: which
+# read, which submit and which words it hands to start_step. The texts are
+# an early notice in the sources, as the .iss tests are, not a run.
+Test-Case 'the_product_read_is_one_call_of_the_whole_read' {
+    $signature = 'bool product_read_path('
+    $head = 'bool product_read_path(void *, StartRequest &request) noexcept {'
+    $call = '  return garim::read_installed_host(garim::product_target(),'
+    $tail = '                                    garim::drive_is_fixed, request);'
+    Assert-ProductBody 'the_product_read_is_one_call_of_the_whole_read' $signature `
+        'return garim::read_installed_host(garim::product_target(),garim::drive_is_fixed,request);' @(
+        , @($head, '  return garim::read_installed_host(garim::other_target(),', $tail, '}')
+        , @($head, '  _wgetenv(L"ProgramFiles");', $call, $tail, '}')
+        , @($head, '  return true;', '}')
+        , @($head, $call, $tail, '  log_read(request);', '}')
+        , @($head, '  return read_installed_host(product_target(), drive_is_fixed, request);', '}')
+        , @($head, '  return garim::read_other_host(garim::product_target(),', $tail, '}'))
+}
+
+Test-Case 'the_product_submit_is_one_call_of_submit_start' {
+    $signature = 'bool product_submit('
+    $head = 'bool product_submit(void *, StartRequest *request) noexcept {'
+    Assert-ProductBody 'the_product_submit_is_one_call_of_submit_start' $signature 'return submit_start(request);' @(
+        , @($head, '  return run_start_now(request);', '}')
+        , @($head, '  log_start(request);', '  return submit_start(request);', '}')
+        , @($head, '  return true;', '}'))
+}
+
+Test-Case 'the_product_step_is_the_body_it_is_today' {
+    $signature = 'StepOutcome product_start_step('
+    $expected = 'TokenFacts token{nullptr,0};const TokenCloser closer{token};FactSource facts = token_fact_source(token);' +
+        'facts.session = open_and_read_session;const StartDeps deps{facts,nullptr,product_read_path,product_submit};' +
+        'const StepOutcome outcome = start_step(now,gap_ticks,g_start_pacing,g_start_under_way,deps,stamp,reason);' +
+        '#ifndef NDEBUG if(outcome != StepOutcome::NotYet){debug_log(L"host start: outcome %d,refusal %d",' +
+        'static_cast<int>(outcome),static_cast<int>(reason));}#endif return outcome;'
+    $head = @('StepOutcome product_start_step(uint64_t now, uint64_t gap_ticks,',
+        '                               uint64_t &stamp, Refusal &reason) noexcept {',
+        '  TokenFacts token{nullptr, 0};', '  const TokenCloser closer{token};',
+        '  FactSource facts = token_fact_source(token);', '  facts.session = open_and_read_session;')
+    $call = @('  const StepOutcome outcome = start_step(',
+        '      now, gap_ticks, g_start_pacing, g_start_under_way, deps, stamp, reason);')
+    $debug = @('#ifndef NDEBUG', '  if (outcome != StepOutcome::NotYet) {',
+        '    debug_log(L"host start: outcome %d, refusal %d", static_cast<int>(outcome),',
+        '              static_cast<int>(reason));', '  }', '#endif', '  return outcome;', '}')
+    $deps = '  const StartDeps deps{facts, nullptr, product_read_path, product_submit};'
+    $other = @('  const StartDeps again{facts, nullptr, other_read, product_submit};',
+        '  start_step(now, gap_ticks, g_start_pacing, g_start_under_way, again, stamp, reason);')
+    Assert-ProductBody 'the_product_step_is_the_body_it_is_today' $signature $expected @(
+        , ($head[0..1] + @('  return StepOutcome::NotYet;', '}'))
+        , ($head + @('  const StartDeps deps{facts, nullptr, other_read, product_submit};') + $call + $debug)
+        , ($head + @('  const StartDeps deps{facts, nullptr, product_read_path, other_submit};') + $call + $debug)
+        , ($head + @($deps) + @('  const StepOutcome outcome = start_step(',
+                '      now, gap_ticks, g_start_pacing, g_other_word, deps, stamp, reason);') + $debug)
+        , ($head + @('  const auto product_read_path = other_read;', $deps) + $call + $debug)
+        , ($head + @($deps) + $call + $debug[0..1] + $other + $debug[2..7]))
 }
 
 # What the lines before the first #include of a source file say about the
@@ -991,12 +1101,20 @@ Test-Case 'a_runtime_below_the_floor_or_of_another_major_stops_packaging' {
 }
 
 Test-Case 'the_compiler_defines_name_every_input' {
-    $defines = Get-IsccDefines '0.1.0' 'arm64' 'C:\stage dir\Garim' '{D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}' 14 44 'C:\m.inc' $false
-    Assert-Equal ('/DAppVersion=0.1.0|/DArch=arm64|/DStageDir=C:\stage dir\Garim|/DClsid={D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}|' +
+    $defines = Get-IsccDefines '0.1.0' 'arm64' 'C:\stage dir\Garim' 14 44 'C:\m.inc' $false
+    Assert-Equal ('/DAppVersion=0.1.0|/DArch=arm64|/DStageDir=C:\stage dir\Garim|' +
         '/DRuntimeMinMajor=14|/DRuntimeMinMinor=44|/DMessagesFile=C:\m.inc') ($defines -join '|') 'release defines'
-    $test = Get-IsccDefines '0.1.0-test' 'x64' 'C:\s' '{X}' 14 44 'C:\m.inc' $true
+    $test = Get-IsccDefines '0.1.0-test' 'x64' 'C:\s' 14 44 'C:\m.inc' $true
     Assert-Equal '/DTestHooks=1' $test[-1] 'test hooks last'
-    Assert-Equal 0 @($defines | Where-Object { $_ -like '/DWriteHostPath*' -or $_ -like '/DRuntimeMin=*' }).Count 'no host path, no one-string runtime'
+    Assert-Equal 0 @($defines | Where-Object { $_ -like '/DRuntimeMin=*' }).Count 'no one-string runtime'
+}
+
+Test-Case 'iscc_is_not_given_a_class_id' {
+    # garim.iss holds the class id itself and refuses a build given one.
+    foreach ($testHooks in $false, $true) {
+        $defines = Get-IsccDefines '0.1.0' 'x64' 'C:\s' 14 44 'C:\m.inc' $testHooks
+        Assert-Equal 0 @($defines | Where-Object { $_ -like '/DClsid*' }).Count "defines naming Clsid, test hooks $testHooks"
+    }
 }
 
 Test-Case 'replace_native_is_refused_without_test_hooks' {
@@ -1172,7 +1290,16 @@ Test-Case 'close_applications_is_the_first_refusal' {
     for ($i = $start + 1; $i -lt $lines.Count -and $lines[$i] -ne 'end;'; $i++) {
         if ($lines[$i] -match "Token := '([a-z-]+)';") { $tokens.Add($Matches[1]) }
     }
-    Assert-Equal 'close-applications|dir|acl|runtime-missing|downgrade|in-use' ($tokens -join '|') 'the refusals in order'
+    Assert-Equal 'close-applications|update-arguments|dir|acl|runtime-missing|downgrade|in-use|in-use' ($tokens -join '|') 'the refusals in order'
+    Assert-Equal 1 @($lines | Where-Object { $_.Trim() -ceq 'Token := Asked;' }).Count 'the token of asking Garim to close'
+    # What asking Garim to close can answer: nothing in the way, or one of
+    # two tokens, each a literal where it is decided.
+    $askAt = [Array]::IndexOf($lines, 'function AskHostToClose(const EventName: String; HostId: Cardinal): String;')
+    Assert-True ($askAt -gt 0) 'the function AskHostToClose'
+    $ask = @(for ($i = $askAt + 1; $i -lt $lines.Count -and $lines[$i] -ne 'end;'; $i++) { $lines[$i] })
+    $results = @($ask | ForEach-Object { [regex]::Matches($_, "Result := '([a-z-]*)';") } | ForEach-Object { $_.Groups[1].Value } |
+            Sort-Object -Unique)
+    Assert-Equal '|host-not-asked|host-stayed' ($results -join '|') "AskHostToClose's results"
     foreach ($switch in '/CLOSEAPPLICATIONS', '/FORCECLOSEAPPLICATIONS') {
         Assert-True (@($lines | Where-Object { $_.Contains("'$switch'") }).Count -eq 1) "the switch $switch is matched"
     }
@@ -1197,9 +1324,12 @@ Test-Case 'the_test_hook_values_are_read_only_in_test_builds' {
         foreach ($value in [regex]::Matches($hook.Text, "'SOFTWARE\\GarimTest', '([A-Za-z]+)'")) { $named.Add($value.Groups[1].Value) }
     }
     foreach ($value in 'RuntimeKeyPrefix', 'ProgramFilesPath', 'HolderRecords', 'HoldersFail', 'SessionReadFails', 'OwnSessionIs',
-        'RuntimeUrl', 'RuntimeInstallerExitCode', 'VerifyOnly', 'ExpectedSigner') {
+        'RuntimeUrl', 'RuntimeInstallerExitCode', 'VerifyOnly', 'ExpectedSigner', 'FirstProcessIs', 'HostExitBoundMs', 'ClassIdIs') {
         Assert-True ($named -contains $value) "the hook value $value is read (found: $($named -join ', '))"
     }
+    # ClassIdCase0, ClassIdCase1, ... are read by a name built at run time.
+    $cases = @($hookLines | Where-Object { $_.Text.Contains("'SOFTWARE\GarimTest', 'ClassIdCase' + IntToStr(") })
+    Assert-True ($cases.Count -eq 1 -and $cases[0].InHooks) "the ClassIdCase values are read once, in a test build ($($cases.Count) lines)"
     Assert-True ($testLines -ge 7) "the probe, record, own-session, tmp, run-directory and outcome lines are found ($testLines lines)"
 }
 
@@ -1891,18 +2021,126 @@ Test-Case 'the_runtime_page_is_offered_only_in_a_window' {
 
 Test-Case 'the_command_line_is_read_only_where_it_must_be' {
     # A switch or a {param:} constant could steer the download or the run;
-    # the command line is read only for the close-applications refusal, and
-    # by test hooks.
+    # the command line is read only for the close-applications refusal, for
+    # the update mode's condition and its two arguments, and by test hooks.
+    $readers = @('AsksToClosePrograms', 'BoxesSuppressed', 'HasFirstProcess', 'UpdateArguments', 'UpdateMode')
     $all = Read-SourceLines $issPath
     $inHooks = Get-HookRegions $all
     $current = ''
+    $found = New-Object Collections.Generic.List[string]
     for ($i = 0; $i -lt $all.Count; $i++) {
         if ($all[$i] -match '^(function|procedure) ([A-Za-z]+)') { $current = $Matches[2] }
         if ($all[$i] -match '^\s*(;|//)') { continue }
         if ($all[$i] -match '(?i)\{param:|ParamStr|ParamCount|GetCmdTail') {
-            Assert-True ($inHooks[$i] -or $current -eq 'AsksToClosePrograms') "garim.iss:$($i + 1) reads the command line: $($all[$i])"
+            Assert-True ($inHooks[$i] -or $readers -contains $current) "garim.iss:$($i + 1) reads the command line: $($all[$i])"
+            if (-not $found.Contains($current)) { $found.Add($current) }
         }
     }
+    Assert-Equal ($readers -join ',') (@($found | Sort-Object) -join ',') 'the functions that read the command line'
+    $lines = Get-IssLines
+    Assert-Equal 0 @($lines | Where-Object { $_ -match '(?i)GetCmdTail' }).Count 'GetCmdTail'
+}
+
+Test-Case 'the_update_mode_needs_a_silent_run_suppressed_boxes_and_a_first_process' {
+    # Outside the mode the two switches mean nothing; Garim's start at the
+    # end goes through Inno Setup's non-elevated first process only when
+    # one exists, which its own /SPAWNWND= parameter tells.
+    $lines = Get-IssLines
+    $mode = (Get-IssFunction $lines 'function UpdateMode: Boolean;') -join ' '
+    foreach ($needed in "(ExpandConstant('{param:' + UpdateEventSwitch + '}') <> '')",
+        "(ExpandConstant('{param:' + UpdateHostSwitch + '}') <> '')", ') and WizardSilent and BoxesSuppressed and HasFirstProcess;') {
+        Assert-True ($mode.Contains($needed)) "UpdateMode lacks: $needed ($mode)"
+    }
+    $spawn = @($lines | Where-Object { $_.IndexOf('{param:SPAWNWND}', [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+    Assert-Equal 1 $spawn.Count "lines that read {param:SPAWNWND}: $($spawn -join ' | ')"
+    Assert-Equal 'HasFirstProcess' ((Get-FunctionsWith $lines '(?i)\{param:SPAWNWND\}') -join ',') 'the function that reads {param:SPAWNWND}'
+    $first = Get-IssFunction $lines 'function HasFirstProcess: Boolean;'
+    $release = @($first | Where-Object { $_ -match ':=' })
+    Assert-True ($release[0] -ceq "Result := ExpandConstant('{param:SPAWNWND}') <> '';") "HasFirstProcess starts from the parameter: $($release[0])"
+    $boxes = Get-IssFunction $lines 'function BoxesSuppressed: Boolean;'
+    Assert-Equal 1 @($boxes | Where-Object { $_ -ceq "if CompareText(ParamStr(I), '/SUPPRESSMSGBOXES') = 0 then" }).Count 'BoxesSuppressed compares each parameter'
+}
+
+Test-Case 'the_update_switches_and_the_event_prefix_are_constants' {
+    $lines = Get-IssLines
+    $constants = [ordered]@{
+        UpdateEventSwitch = "'GARIMUPDATE'"; UpdateHostSwitch = "'GARIMHOST'"; UpdateEventPrefix = "'Local\me.netwalk.garim.update-'"
+        UpdateEventDigits = '32'; UpdateOutcomeArgument = "'--update-outcome='"; HostExitBoundMs = '30000'
+        ProcessSynchronize = '$00100000'; EventModifyState = '$0002'; WaitObject0 = '0'; ErrorInvalidParameter = '87'
+    }
+    foreach ($name in $constants.Keys) {
+        $line = "$name = $($constants[$name]);"
+        Assert-Equal 1 @($lines | Where-Object { $_.Trim() -ceq $line }).Count "the constant line $line"
+    }
+    # The texts themselves are spelled in those lines and nowhere else.
+    foreach ($text in 'GARIMUPDATE', 'GARIMHOST', 'garim.update-', '--update-outcome') {
+        $hits = @($lines | Where-Object { $_.IndexOf($text, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+        Assert-Equal 1 $hits.Count "lines that spell ${text}: $($hits -join ' | ')"
+    }
+    # The arguments' rule: the prefix, then exactly that many lowercase
+    # hexadecimal digits; an id of 1 to 10 digits, not all zeros, at most
+    # 4294967295.
+    $name = Get-IssFunction $lines 'function IsEventName(const Name: String): Boolean;'
+    foreach ($needed in 'Result := (Length(Name) = Length(UpdateEventPrefix) + UpdateEventDigits) and',
+        '(Copy(Name, 1, Length(UpdateEventPrefix)) = UpdateEventPrefix);',
+        "if not (((Name[I] >= '0') and (Name[I] <= '9')) or ((Name[I] >= 'a') and (Name[I] <= 'f'))) then") {
+        Assert-True ($name -ccontains $needed) "IsEventName lacks: $needed"
+    }
+    $id = Get-IssFunction $lines 'function IsHostId(const Id: String): Boolean;'
+    foreach ($needed in 'Result := (Length(Id) >= 1) and (Length(Id) <= 10);', "if (Id[I] < '0') or (Id[I] > '9') then",
+        "if (Length(Id) = 10) and (Id > '4294967295') then") {
+        Assert-True ($id -ccontains $needed) "IsHostId lacks: $needed"
+    }
+}
+
+# The index in $Body of the one line that is exactly $Line; throws unless
+# there is exactly one.
+function Get-OnlyIndex([string[]]$Body, [string]$Line) {
+    $found = @(for ($i = 0; $i -lt $Body.Count; $i++) { if ($Body[$i] -ceq $Line) { $i } })
+    if ($found.Count -ne 1) { throw "expected one line '$Line', found $($found.Count)" }
+    return $found[0]
+}
+
+Test-Case 'the_host_is_asked_only_after_every_refusal_that_needs_nothing_free' {
+    # The mode's arguments are checked with the first refusals; the filters
+    # are probed, and Garim asked to close, only after the downgrade check,
+    # which comes after the quiet call's end (the wizard's quiet call never
+    # asks); the probe of all three files stays last.
+    $lines = Get-IssLines
+    $refusal = Get-IssFunction $lines 'function Refusal(var Token: String; Quiet: Boolean): String;'
+    $order = @(
+        (Get-OnlyIndex $refusal "Token := 'close-applications';"),
+        (Get-OnlyIndex $refusal 'if UpdateMode and not UpdateArguments(EventName, HostId) then begin'),
+        (Get-OnlyIndex $refusal 'if Quiet then'),
+        (Get-OnlyIndex $refusal 'if IsDowngrade(Installed) then begin'),
+        (Get-OnlyIndex $refusal 'if AnyHeld(1) then begin'),
+        (Get-OnlyIndex $refusal 'Asked := AskHostToClose(EventName, HostId);'),
+        (Get-OnlyIndex $refusal 'if AnyHeld(0) then begin'))
+    for ($i = 1; $i -lt $order.Count; $i++) {
+        Assert-True ($order[$i - 1] -lt $order[$i]) "Refusal's steps out of order: $($order -join ', ')"
+    }
+    Assert-Equal 'Exit;' $refusal[$order[2] + 1] 'the quiet call ends before the downgrade check'
+    # Every probe names where it starts: the filters alone (1), or all three
+    # files (0) for the last check and the uninstaller.
+    $calls = @($lines | Where-Object { $_ -match '\bAnyHeld\b' -and $_ -notmatch '^\s*function ' } | ForEach-Object { $_.Trim() })
+    Assert-Equal 'if AnyHeld(1) then begin|if AnyHeld(0) then begin|Result := not AnyHeld(0);' ($calls -join '|') 'the probes'
+    $probe = Get-IssFunction $lines 'function AnyHeld(First: Integer): Boolean;'
+    Assert-Equal 1 @($probe | Where-Object { $_ -ceq 'for I := First to 2 do' }).Count 'AnyHeld probes from First'
+}
+
+Test-Case 'setup_refuses_an_inno_setup_it_has_not_been_read_for' {
+    # The update mode trusts Inno Setup's own /SPAWNWND= parameter, read in
+    # 6.7.1 to 6.7.4 only. No test can make the bound fire without a newer
+    # Inno Setup; this holds it in place.
+    $lines = Read-SourceLines $issPath
+    $at = [Array]::IndexOf($lines, '#if VER >= EncodeVer(6,7,5)')
+    Assert-True ($at -gt 0) 'the upper bound #if VER >= EncodeVer(6,7,5)'
+    Assert-True ($lines[$at + 1].Trim().StartsWith('#error Inno Setup above 6.7.4 has not been read for the update mode: ')) "the bound's #error: $($lines[$at + 1])"
+    foreach ($needed in 'UpdateMode', 'Setup.MainFunc.pas', 'Setup.SpawnClient.pas', 'is-6_7_4', 'raise this bound') {
+        Assert-True ($lines[$at + 1].Contains($needed)) "the bound's #error does not name $needed"
+    }
+    Assert-Equal '#endif' $lines[$at + 2] 'the bound ends after its #error'
+    Assert-Equal 1 @($lines | Where-Object { $_ -ceq '#if VER < EncodeVer(6,7,1)' }).Count 'the lower bound'
 }
 
 Test-Case 'each_architecture_has_its_own_machine_and_windows_rules' {
@@ -1918,6 +2156,85 @@ Test-Case 'each_architecture_has_its_own_machine_and_windows_rules' {
     }
 }
 
+Test-Case 'each_arch_overrides_the_refusal_with_its_own_sentence_in_both_languages' {
+    # Walked here rather than through Get-IssSection, which drops the #if
+    # lines and so cannot tell the two branches apart. Any directive other
+    # than the one block is an error: an #else or a nested #if would change
+    # which Setup gets which sentence without this walk seeing it.
+    $lines = Get-IssLines
+    $start = [Array]::IndexOf($lines, '[Messages]')
+    Assert-True ($start -ge 0) "garim.iss has no line '[Messages]'"
+    $branch = ''
+    $found = @{ 'x64' = @(); 'arm64' = @() }
+    for ($i = $start + 1; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i].Trim()
+        if ($line -match '^\[[A-Za-z]+\]$') { break }
+        if ($branch -eq '' -and $line -ceq '#if Arch == "x64"') { $branch = 'x64'; continue }
+        if ($branch -eq 'x64' -and $line -ceq '#elif Arch == "arm64"') { $branch = 'arm64'; continue }
+        if ($branch -eq 'arm64' -and $line -ceq '#endif') { $branch = 'done'; continue }
+        Assert-True (-not $line.StartsWith('#')) "a directive in [Messages] other than the one Arch block: $line"
+        if ($line.Contains('WindowsVersionNotSupported')) {
+            Assert-True ($branch -eq 'x64' -or $branch -eq 'arm64') "WindowsVersionNotSupported outside an Arch branch: $line"
+            $found[$branch] += $line
+        }
+    }
+    Assert-Equal 'done' $branch 'the Arch block in [Messages] ends with #endif'
+    $names = @{ 'x64' = 'NeedsX64'; 'arm64' = 'NeedsArm64' }
+    foreach ($arch in 'x64', 'arm64') {
+        $other = if ($arch -eq 'x64') { 'arm64' } else { 'x64' }
+        $name = $names[$arch]
+        Assert-Equal "en.WindowsVersionNotSupported={#${name}_en}|ko.WindowsVersionNotSupported={#${name}_ko}" `
+            ($found[$arch] -join '|') "the $arch branch"
+        Assert-True (-not ($found[$other] -join '|').Contains($name)) "$name in the $other branch"
+    }
+}
+
+Test-Case 'each_refusal_sentence_states_its_branchs_minimum' {
+    # The one message replaced per Setup serves a Windows below MinVersion
+    # as well as the wrong processor, so its sentence names the minimum. A
+    # MinVersion not in this table fails until the table and the sentence
+    # follow it.
+    $minimumText = @{ '19044' = '21H2'; '22000' = 'Windows 11' }
+    $lines = Read-SourceLines $issPath
+    $start = [Array]::IndexOf($lines, 'ArchitecturesAllowed=x64os')
+    Assert-True ($start -gt 0 -and $lines[$start - 1] -eq '#if Arch == "x64"') 'the x64 rules follow #if Arch == "x64"'
+    Assert-Equal '#elif Arch == "arm64"' $lines[$start + 3] 'the arm64 rules follow the x64 ones'
+    $minimum = @{ 'x64' = $lines[$start + 2]; 'arm64' = $lines[$start + 6] }
+    $keys = @{ 'x64' = 'installer-needs-x64'; 'arm64' = 'installer-needs-arm64' }
+    $sentences = @{}
+    foreach ($language in 'en', 'ko') {
+        $path = Join-Path $repository "i18n\$language\installer.ftl"
+        $sentences[$language] = Read-InstallerMessages (Read-SourceLines $path) $path
+    }
+    foreach ($arch in 'x64', 'arm64') {
+        Assert-True ($minimum[$arch] -match '^MinVersion=10\.0\.(\d+)$') "the $arch MinVersion line: $($minimum[$arch])"
+        $build = $Matches[1]
+        Assert-True ($minimumText.ContainsKey($build)) "MinVersion 10.0.$build of $arch is not in this test's table"
+        foreach ($language in 'en', 'ko') {
+            $sentence = $sentences[$language][$keys[$arch]]
+            Assert-True ($sentence.Contains($minimumText[$build])) "$language $($keys[$arch]) does not name '$($minimumText[$build])': $sentence"
+        }
+    }
+    # The processor and the width of Windows, in each language's own words;
+    # 'Windows 10' so that "Windows 11 21H2" cannot pass for the x64 one.
+    $named = @(
+        @('en', 'x64', '64-bit'), @('en', 'x64', '(x64)'), @('en', 'x64', 'Windows 10'),
+        @('ko', 'x64', ('64' + [char]0xBE44 + [char]0xD2B8)), @('ko', 'x64', '(x64)'), @('ko', 'x64', 'Windows 10'),
+        @('en', 'arm64', '(ARM64)'), @('ko', 'arm64', '(ARM64)'))
+    foreach ($row in $named) {
+        $sentence = $sentences[$row[0]][$keys[$row[1]]]
+        Assert-True ($sentence.Contains($row[2])) "$($row[0]) $($keys[$row[1]]) does not name '$($row[2])': $sentence"
+    }
+    # And neither sentence names what the other Setup needs.
+    $foreign = @(
+        @('en', 'arm64', '(x64)'), @('en', 'arm64', '21H2'), @('en', 'x64', '(ARM64)'),
+        @('ko', 'arm64', '(x64)'), @('ko', 'arm64', '21H2'), @('ko', 'x64', '(ARM64)'))
+    foreach ($row in $foreign) {
+        $sentence = $sentences[$row[0]][$keys[$row[1]]]
+        Assert-True (-not $sentence.Contains($row[2])) "$($row[0]) $($keys[$row[1]]) names '$($row[2])': $sentence"
+    }
+}
+
 Test-Case 'no_code_line_begins_with_a_bracket' {
     # Inno Setup reads any line whose first non-blank character is [ as a
     # section tag, in [Code] too.
@@ -1927,6 +2244,140 @@ Test-Case 'no_code_line_begins_with_a_bracket' {
     for ($i = $code + 1; $i -lt $lines.Count; $i++) {
         Assert-True ($lines[$i] -notmatch '^\s*\[') "garim.iss:$($i + 1) begins with [: $($lines[$i])"
     }
+}
+
+# --- Garim Camera's class id and the registry keys named by it ---
+
+Test-Case 'the_class_id_is_a_literal_equal_to_the_header_s' {
+    # The script deletes registry keys named by this id, so it holds its own
+    # copy (ADR-0021) and a build cannot hand it another.
+    $all = Read-SourceLines $issPath
+    $at = @(for ($i = 0; $i -lt $all.Count; $i++) { if ($all[$i] -match '^\s*#\s*define\s+Clsid\b') { $i } })
+    Assert-Equal 1 $at.Count 'lines that define Clsid'
+    $define = [regex]::Match($all[$at[0]], '^#define Clsid "(.*)"$')
+    Assert-True $define.Success "the define is not '#define Clsid ""<text>""': $($all[$at[0]])"
+    $literal = $define.Groups[1].Value
+    $header = Read-SourceLines (Join-Path $repository 'platform\windows\src\garim_transport.h')
+    Assert-Equal (Get-TransportClsid $header) $literal "garim.iss's class id against GARIM_CAMERA_CLSID_TEXT"
+    Assert-True ($literal -cmatch '^\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}$') "the literal's form: $literal"
+    # A build given Clsid is refused first; the define follows unconditionally.
+    Assert-True ($at[0] -ge 3) 'the lines before the define'
+    Assert-Equal '#ifdef Clsid' $all[$at[0] - 3] 'three lines before the define'
+    Assert-True ($all[$at[0] - 2].Trim().StartsWith('#error Clsid is not a parameter')) "two lines before the define: $($all[$at[0] - 2])"
+    Assert-Equal '#endif' $all[$at[0] - 1].Trim() 'the line before the define'
+    Assert-Equal 0 @($all | Where-Object { $_ -match '^\s*#\s*ifndef\s+Clsid\b' }).Count '#ifndef Clsid lines'
+    $uses = @($all | Where-Object { $_.Contains('{#Clsid}') })
+    Assert-Equal 1 $uses.Count "lines that expand Clsid: $($uses -join ' | ')"
+    Assert-Equal "ClassId = '{#Clsid}';" $uses[0].Trim() 'the one expansion'
+}
+
+Test-Case 'registry_keys_are_deleted_in_one_place_after_the_form_check' {
+    $lines = Get-IssLines
+    Assert-Equal 'DeleteCameraKeys' ((Get-FunctionsWith $lines '\bRegDeleteKeyIncludingSubkeys\(') -join ',') 'functions that delete a registry key'
+    $delete = Get-IssFunction $lines 'procedure DeleteCameraKeys(RootKey: Integer);'
+    $begin = [Array]::IndexOf($delete, 'begin')
+    Assert-True ($begin -gt 0) 'the body of DeleteCameraKeys'
+    Assert-Equal ("Id := CameraClassId;|if not IsClassId(Id) then begin|Log('garim: the class id is not one; no registry key is removed');|" +
+        'Exit;|end;|RegDeleteKeyIncludingSubkeys(RootKey, ClassKeyPrefix + Id);|RegDeleteKeyIncludingSubkeys(RootKey, CategoryEntryPrefix + Id);|end;') `
+        ($delete[($begin + 1)..($delete.Count - 1)] -join '|') 'the body of DeleteCameraKeys'
+    # No other registry delete, and the one directory tree removed is the
+    # run directory.
+    $deletes = @($lines | Where-Object { $_ -match '(?i)\bReg\w*Delete|\bDelTree\b' } | ForEach-Object { $_.Trim() })
+    Assert-Equal ('RegDeleteKeyIncludingSubkeys(RootKey, ClassKeyPrefix + Id);|RegDeleteKeyIncludingSubkeys(RootKey, CategoryEntryPrefix + Id);|' +
+        'if DelTree(RunDir, True, True, True) then begin') ($deletes -join '|') 'the lines that delete a key or a tree'
+    Assert-Equal 'RemoveCameraKeys,RemoveOwnCameraKeys' ((Get-FunctionsWith $lines '\bDeleteCameraKeys\(') -join ',') 'callers of DeleteCameraKeys'
+    Assert-Equal 'procedure RemoveCameraKeys;|begin|DeleteCameraKeys(HKLM32);|DeleteCameraKeys(HKLM64);|end;' `
+        ((Get-IssFunction $lines 'procedure RemoveCameraKeys;') -join '|') 'RemoveCameraKeys'
+    $own = Get-IssFunction $lines 'procedure RemoveOwnCameraKeys(RootKey: Integer; const View: String);'
+    $exit = [Array]::IndexOf($own, 'Exit;')
+    Assert-True ($exit -gt 0 -and $own[$exit - 1] -ceq "if State = 'other' then") 'RemoveOwnCameraKeys keeps a foreign registration'
+    $calls = @(for ($i = 0; $i -lt $own.Count; $i++) { if ($own[$i] -ceq 'DeleteCameraKeys(RootKey);') { $i } })
+    Assert-True ($calls.Count -eq 1 -and $calls[0] -gt $exit -and $calls[0] -eq $own.Count - 2) 'RemoveOwnCameraKeys ends with one DeleteCameraKeys(RootKey) after its Exit'
+}
+
+Test-Case 'the_class_id_rule_is_the_registry_form' {
+    # The lines are pinned here; what the rule answers is the device tests'.
+    $rule = Get-IssFunction (Get-IssLines) 'function IsClassId(const S: String): Boolean;'
+    foreach ($needed in @('Result := Length(S) = 38;', "1: Result := Result and (C = '{');", "38: Result := Result and (C = '}');",
+            "10, 15, 20, 25: Result := Result and (C = '-');",
+            "Result := Result and (((C >= '0') and (C <= '9')) or ((C >= 'a') and (C <= 'f')) or ((C >= 'A') and (C <= 'F')));")) {
+        Assert-True ($rule -ccontains $needed) "IsClassId lacks: $needed"
+    }
+}
+
+Test-Case 'the_keys_are_named_from_the_checked_id' {
+    $lines = Get-IssLines
+    foreach ($constant in "ClassKeyPrefix = 'SOFTWARE\Classes\CLSID\';",
+        "CategoryEntryPrefix = 'SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\';") {
+        Assert-Equal 1 @($lines | Where-Object { $_.Trim() -ceq $constant }).Count "the constant $constant"
+    }
+    foreach ($pair in @(@('function ClassKey: String;', 'Result := ClassKeyPrefix + CameraClassId;'),
+            @('function CategoryEntry: String;', 'Result := CategoryEntryPrefix + CameraClassId;'))) {
+        $body = Get-IssFunction $lines $pair[0]
+        $assignments = @($body | Where-Object { $_ -match ':=' })
+        Assert-Equal $pair[1] ($assignments -join '|') "the assignments of $($pair[0])"
+    }
+    $body = Get-IssFunction $lines 'function CameraClassId: String;'
+    $id = @($body | Where-Object { $_ -match ':=' })
+    Assert-True ($id.Count -ge 1 -and $id[0] -ceq 'Result := ClassId;') "CameraClassId starts from ClassId: $($id -join ' | ')"
+    # A test build's stand-in is taken only when it is no class id, so no
+    # value can choose a real key to delete.
+    $standIn = "if RegQueryStringValue(HKLM64, 'SOFTWARE\GarimTest', 'ClassIdIs', StandIn) and not IsClassId(StandIn) then"
+    Assert-True ($body -ccontains $standIn) "CameraClassId lacks: $standIn"
+    Assert-Equal 'Result := ClassId;|Result := StandIn;' ($id -join '|') 'the assignments of CameraClassId'
+}
+
+Test-Case 'the_stand_in_class_id_is_only_ever_1234' {
+    # Under a test build the value ClassIdIs names the keys the build reads;
+    # it removes nothing by them. The device tests set it only to a text that
+    # is no class id.
+    $lines = Read-SourceLines (Join-Path $PSScriptRoot 'installer.tests.ps1')
+    $sets = @($lines | Where-Object { $_.Contains('ClassIdIs') })
+    Assert-Equal 1 $sets.Count "lines of installer.tests.ps1 that name ClassIdIs: $($sets -join ' | ')"
+    Assert-Equal "function Set-StandInClassId { Set-Value '64' 'SOFTWARE\GarimTest' 'ClassIdIs' '{1234}' 'String' }" $sets[0] 'the one line'
+}
+
+# The line of installer.tests.ps1 that records the release Setup's SHA-256.
+$ReleaseHashLine = "[IO.File]::WriteAllText((Join-Path `$OutDir 'release-built.sha256'), (Get-FileHash -LiteralPath `$release.Setup -Algorithm SHA256).Hash.ToLowerInvariant(), (New-Object Text.UTF8Encoding `$false))"
+
+# What is wrong in $Lines (installer.tests.ps1's) with that record, or ''
+# when nothing is: the first code line after the one line that builds the
+# release variant (blank and comment lines skipped) is exactly
+# $ReleaseHashLine.
+function Get-ReleaseHashFault([string[]]$Lines) {
+    $built = @(for ($i = 0; $i -lt $Lines.Count; $i++) { if ($Lines[$i] -cmatch "^\s*\`$release = New-Variant 'release' ") { $i } })
+    if ($built.Count -ne 1) { return "$($built.Count) lines build the release variant, not one" }
+    for ($i = $built[0] + 1; $i -lt $Lines.Count; $i++) {
+        $code = $Lines[$i].Trim()
+        if ($code -eq '' -or $code.StartsWith('#')) { continue }
+        if ($code -ceq $ReleaseHashLine) { return '' }
+        return "line $($i + 1), the first code line after the release variant is built, is not the hash record: $code"
+    }
+    return 'no code line follows the release variant'
+}
+
+Test-Case 'the_release_setup_is_hashed_right_after_it_is_built' {
+    # The release workflow's hash step (release.yml, setup_hash) requires
+    # <OutDir>\release-built.sha256 to hold exactly the 64 lower-case hex
+    # digits of the Setup it uploads, with no line end and no BOM. Each
+    # planted text breaks that and must be found: the line after an
+    # Invoke-Setup (the bytes hashed are no longer those built); another
+    # variant's Setup; Set-Content (it adds a line end); no
+    # ToLowerInvariant (Get-FileHash gives upper case); a path under
+    # release\ (the directory the workflow uploads).
+    $built = "    `$release = New-Variant 'release' `$Arch `$version"
+    $line = "    $ReleaseHashLine"
+    $setContent = "    Set-Content -LiteralPath (Join-Path `$OutDir 'release-built.sha256') -Value (Get-FileHash -LiteralPath `$release.Setup -Algorithm SHA256).Hash.ToLowerInvariant()"
+    foreach ($planted in @(
+            , @($built, '    Assert-ExitCode 0 (Invoke-Setup $release.Setup)', $line)
+            , @($built, $line.Replace('$release.Setup', '$test.Setup'))
+            , @($built, $setContent)
+            , @($built, $line.Replace('.ToLowerInvariant()', ''))
+            , @($built, $line.Replace("'release-built.sha256'", "'release\release-built.sha256'")))) {
+        Assert-True ((Get-ReleaseHashFault $planted) -ne '') "a planted text passed: $($planted -join ' | ')"
+    }
+    Assert-Equal '' (Get-ReleaseHashFault @($built, '', '    # a comment', $line)) 'a blank and a comment line between'
+    Assert-Equal '' (Get-ReleaseHashFault (Read-SourceLines (Join-Path $PSScriptRoot 'installer.tests.ps1'))) 'installer.tests.ps1'
 }
 
 # The addresses on a line that are not on $Allowed and not the loopback
@@ -2020,6 +2471,47 @@ Test-Case 'the_filters_are_listed_first_x86_before_native' {
     Assert-True (@($lines | Where-Object { $_ -like 'Source: "{#StageDir}\*";*Excludes: "\filters\*";*' }).Count -eq 1) 'the stage entry leaves out the filters'
 }
 
+# A name the generated header garim_transport.h defines as a wide string.
+function Get-HeaderWideName([string]$Name) {
+    $header = Read-SourceLines (Join-Path $repository 'platform\windows\src\garim_transport.h')
+    $pattern = '^#define GARIM_' + $Name + ' L"([^"\\]+)"$'
+    $found = @($header | ForEach-Object { [regex]::Match($_, $pattern) } | Where-Object { $_.Success })
+    if ($found.Count -ne 1) { throw "garim_transport.h defines GARIM_$Name $($found.Count) times" }
+    return $found[0].Groups[1].Value
+}
+
+# The filter starts the host only from <Program Files>\<directory>\<filters>
+# and only <Program Files>\<directory>\<host file> (host_start.h), with the
+# generated header's names; Setup must install exactly there.
+Test-Case 'setup_installs_where_the_filter_looks' {
+    $why = 'a filter installed elsewhere than the filter''s names say does not start the host'
+    $directory = Get-HeaderWideName 'INSTALL_DIRECTORY_NAME'
+    $filters = Get-HeaderWideName 'FILTERS_DIRECTORY_NAME'
+    $hostFile = Get-HeaderWideName 'HOST_FILE_NAME'
+    $all = @((Read-SourceLines $issPath) | ForEach-Object { $_.Trim() })
+    foreach ($line in @("DefaultDirName={commonpf64}\$directory", 'UsePreviousAppDir=no', 'DisableDirPage=yes')) {
+        Assert-Equal 1 @($all | Where-Object { $_ -ceq $line }).Count "$line ($why)"
+    }
+    $named = @($all | ForEach-Object { [regex]::Match($_, "^HostFile = '([^']+)';") } | Where-Object { $_.Success })
+    Assert-Equal 1 $named.Count "one HostFile constant ($why)"
+    Assert-Equal $hostFile $named[0].Groups[1].Value "HostFile ($why)"
+    Assert-Equal 1 @($all | Where-Object { $_ -clike 'Source: "{#StageDir}\`*"; DestDir: "{app}"; *' }).Count "the host's destination {app} ($why)"
+    $expected = @(
+        'Source: "{#StageDir}\<f>\garim-camera-x86.dll"; DestDir: "{app}\<f>"; Flags: ignoreversion regserver 32bit',
+        'Source: "{#StageDir}\<f>\{#NativeFilter}"; DestDir: "{app}\<f>"; Flags: ignoreversion regserver 64bit',
+        'Source: "{#StageDir}\*"; DestDir: "{app}"; Excludes: "\<f>\*"; Flags: ignoreversion recursesubdirs createallsubdirs',
+        'Type: files; Name: "{app}\<f>\*.tmp"',
+        "1: Result := GuardedDir + '\<f>\garim-camera-x86.dll';",
+        "2: Result := GuardedDir + '\<f>\' + NativeFilter;",
+        "Result := ExpandConstant('{app}\<f>\garim-camera-x86.dll')",
+        "Result := ExpandConstant('{app}\<f>\') + NativeFilter;") | ForEach-Object { $_.Replace('<f>', $filters) }
+    $spelled = @($all | Where-Object { $_.IndexOf('\' + $filters, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+    Assert-Equal ($expected -join ' | ') ($spelled -join ' | ') "every line that spells the filters' directory ($why)"
+    $fixed = Get-IssFunction (Read-SourceLines $issPath) 'function FixedDir: String;'
+    Assert-Equal 1 @($fixed | Where-Object { $_ -ceq "Result := ExpandConstant('{commonpf64}\$directory');" }).Count `
+        "FixedDir, which the refusal of another directory compares with ($why)"
+}
+
 Test-Case 'garim_is_recognised_by_the_hosts_staged_file_name' {
     $staged = @((Read-SourceLines (Join-Path $scripts 'package.ps1')) | ForEach-Object { [regex]::Match($_, "New-StageEntry \`$HostExe '([^']+)'") } |
             Where-Object { $_.Success } | ForEach-Object { $_.Groups[1].Value })
@@ -2035,25 +2527,150 @@ Test-Case 'garim_is_recognised_by_its_process_path' {
     $issLines = Get-IssLines
     $byName = @($issLines | Where-Object { $_ -match '(?<!Holder)IsGarim\(' })
     Assert-Equal 0 $byName.Count "lines that call IsGarim: $($byName -join ' | ')"
-    $opens = @($issLines | Where-Object { $_ -match '\bOpenProcess\(' -and $_ -notmatch '^\s*function ' })
-    Assert-Equal 1 $opens.Count 'OpenProcess calls'
-    Assert-True ($opens[0].Contains('ProcessQueryLimitedInformation')) "the OpenProcess call asks for another right: $($opens[0])"
+    # Two opens: a holder's, to read its path; Garim's in the update mode,
+    # to wait for its end and read its path.
+    $opens = @($issLines | Where-Object { $_ -match '\bOpenProcess\(' -and $_ -notmatch '^\s*function ' } | ForEach-Object { $_.Trim() })
+    Assert-Equal ('Process := OpenProcess(ProcessQueryLimitedInformation, 0, Holder.ProcessId);|' +
+        'Process := OpenProcess(ProcessSynchronize or ProcessQueryLimitedInformation, 0, HostId);') ($opens -join '|') 'the OpenProcess calls'
+    Assert-Equal 'HolderIsGarim,AskHostToClose' ((Get-FunctionsWith $issLines '\bOpenProcess\(') -join ',') 'the functions that open a process'
+    # One comparison of the path, which both use.
+    Assert-Equal 'IsInstalledHost' ((Get-FunctionsWith $issLines '\bQueryFullProcessImageNameW\(') -join ',') 'the path is read in one place'
+    Assert-Equal 'HolderIsGarim,AskHostToClose' ((Get-FunctionsWith $issLines '\bIsInstalledHost\(') -join ',') 'the callers of IsInstalledHost'
+    $installed = Get-IssFunction $issLines 'function IsInstalledHost(Process: Cardinal): Boolean;'
+    Assert-Equal 1 @($installed | Where-Object { $_ -ceq "Result := CompareText(Copy(Buffer, 1, Size), GuardedDir + '\' + HostFile) = 0;" }).Count 'the comparison with the installed host'
     $body = Get-IssFunction $issLines 'function HolderIsGarim(const Holder: THolder): Boolean;'
     $try = [Array]::IndexOf($body, 'try')
     $finally = [Array]::IndexOf($body, 'finally')
     Assert-True ($try -gt 0 -and $finally -gt $try) 'HolderIsGarim has a try..finally'
+    Assert-Equal 'Result := IsInstalledHost(Process);' (@($body[($try + 1)..($finally - 1)]) -join '|') 'HolderIsGarim asks IsInstalledHost'
     $closes = @($body[($finally + 1)..($body.Count - 1)] | Where-Object { $_ -match '^CloseHandle\(' })
     Assert-Equal 1 $closes.Count 'CloseHandle calls after finally'
-    $exits = @($body[$try..$finally] | Where-Object { $_ -match '\bExit\b' })
-    Assert-Equal 0 $exits.Count 'Exit between try and finally'
-    foreach ($word in '.Name', 'Log(') {
-        $found = @($body | Where-Object { $_.Contains($word) })
-        Assert-Equal 0 $found.Count "HolderIsGarim lines with $word"
+    foreach ($function in $body, $installed) {
+        foreach ($word in '.Name', 'Log(') {
+            $found = @($function | Where-Object { $_.Contains($word) })
+            Assert-Equal 0 $found.Count "$($function[0]) lines with $word"
+        }
     }
+}
+
+# The lines of AskHostToClose, the one function that asks Garim to close.
+function Get-AskHostToClose {
+    return , (Get-IssFunction (Get-IssLines) 'function AskHostToClose(const EventName: String; HostId: Cardinal): String;')
+}
+
+Test-Case 'the_event_is_only_opened_to_be_set' {
+    $lines = Get-IssLines
+    Assert-Equal 'AskHostToClose' ((Get-FunctionsWith $lines '\bOpenEventW\(') -join ',') 'the functions that open an event'
+    Assert-Equal 'AskHostToClose' ((Get-FunctionsWith $lines '\bSetEvent\(') -join ',') 'the functions that set an event'
+    $ask = Get-AskHostToClose
+    $opens = @($ask | Where-Object { $_ -match '\bOpenEventW\(' })
+    Assert-Equal 'Event := OpenEventW(EventModifyState, 0, EventName);' ($opens -join '|') 'the one open of the event'
+    Assert-Equal 'UpdateAsked := SetEvent(Event);' (@($ask | Where-Object { $_ -match '\bSetEvent\(' }) -join '|') 'the one set of the event'
+    foreach ($word in 'ResetEvent', 'PulseEvent', 'CreateEvent', 'WaitForMultipleObjects') {
+        Assert-Equal 0 @($lines | Where-Object { $_.Contains($word) }).Count "garim.iss names $word"
+    }
+}
+
+Test-Case 'asking_the_host_leaks_no_handle' {
+    # No Exit anywhere in the function: each handle's try..finally runs to
+    # its end, and the process is closed before the last probe.
+    $ask = Get-AskHostToClose
+    Assert-Equal 0 @($ask | Where-Object { $_ -match '\bExit\b' }).Count 'Exit in AskHostToClose'
+    Assert-Equal 2 @($ask | Where-Object { $_ -ceq 'try' }).Count 'try in AskHostToClose'
+    Assert-Equal 2 @($ask | Where-Object { $_ -ceq 'finally' }).Count 'finally in AskHostToClose'
+    Assert-Equal 1 @($ask | Where-Object { $_ -ceq 'CloseHandle(Process);' }).Count 'CloseHandle(Process)'
+    Assert-Equal 1 @($ask | Where-Object { $_ -ceq 'CloseHandle(Event);' }).Count 'CloseHandle(Event)'
+    Assert-Equal 2 @($ask | Where-Object { $_ -match '\bCloseHandle\(' }).Count 'CloseHandle'
+    # Each close is the first line of its finally.
+    foreach ($at in @(for ($i = 0; $i -lt $ask.Count; $i++) { if ($ask[$i] -ceq 'finally') { $i } })) {
+        Assert-True ($ask[$at + 1] -match '^CloseHandle\((Process|Event)\);$') "after a finally: $($ask[$at + 1])"
+    }
+}
+
+Test-Case 'the_host_s_session_is_compared_before_it_is_opened' {
+    # A program of another session is never opened (ADR-0027): the session
+    # is asked before the open and again once the open handle holds the id.
+    $ask = Get-AskHostToClose
+    $queries = @(for ($i = 0; $i -lt $ask.Count; $i++) { if ($ask[$i] -match '\bProcessIdToSessionId\(HostId, HostSession\)') { $i } })
+    $open = Get-OnlyIndex $ask 'Process := OpenProcess(ProcessSynchronize or ProcessQueryLimitedInformation, 0, HostId);'
+    $path = @(for ($i = 0; $i -lt $ask.Count; $i++) { if ($ask[$i] -match '\bIsInstalledHost\(') { $i } })
+    Assert-Equal 2 $queries.Count "the host's session is asked twice"
+    Assert-True ($queries[0] -lt $open -and $open -lt $queries[1] -and $queries[1] -lt $path[0]) "session, open, session, path: $($queries -join ',') $open $($path -join ',')"
+    $compares = @($ask | Where-Object { $_.Contains('(HostSession <> Mine)') })
+    Assert-Equal 2 $compares.Count 'both answers are compared with Setup''s own session'
+    Assert-Equal 1 @($ask | Where-Object { $_.Contains('SetupSession(Mine)') }).Count 'Setup''s own session'
+    Assert-Equal 0 @($ask | Where-Object { $_.Contains('OwnSession(') }).Count 'OwnSession, which turns session 0 into unknown'
+    $own = Get-IssFunction (Get-IssLines) 'function SetupSession(var Session: Cardinal): Boolean;'
+    Assert-True (@($own | Where-Object { $_ -match ':=' })[0] -ceq 'Result := ProcessIdToSessionId(GetCurrentProcessId, Session);') 'SetupSession reads this process''s session'
+}
+
+Test-Case 'the_mode_s_own_refusals_say_garim_update' {
+    $refusal = Get-IssFunction (Get-IssLines) 'function Refusal(var Token: String; Quiet: Boolean): String;'
+    $texts = @($refusal | Where-Object { $_ -match "^Result := 'garim-update: " })
+    Assert-Equal "Result := 'garim-update: update-arguments';|Result := 'garim-update: in-use';|Result := 'garim-update: ' + Asked;" `
+        ($texts -join '|') 'the texts of the mode''s own refusals'
+}
+
+Test-Case 'garim_is_started_in_one_place_after_the_host_was_asked' {
+    # Setup starts a program of Garim's only in the update mode, once it
+    # has set Garim's event, through Inno Setup's non-elevated first
+    # process (ExecAsOriginalUser); never by Exec (the one Exec is the
+    # runtime installer's, the_runtime_installer_is_started_with_exec_from_the_run_directory)
+    # nor from a [Run] section (setup_contacts_one_address_only).
+    $lines = Get-IssLines
+    Assert-Equal 'StartGarimAfterUpdate' ((Get-FunctionsWith $lines '\bExecAsOriginalUser\(') -join ',') 'the function that starts Garim'
+    $start = Get-IssFunction $lines 'procedure StartGarimAfterUpdate;'
+    $exec = @(for ($i = 0; $i -lt $start.Count; $i++) { if ($start[$i] -match '\bExecAsOriginalUser\(') { $i } })
+    Assert-Equal 1 $exec.Count 'one ExecAsOriginalUser'
+    Assert-Equal 'try' $start[$exec[0] - 1] 'the start is inside try'
+    Assert-True ($start[$exec[0]] -ceq 'Started := ExecAsOriginalUser(GuardedDir + ''\'' + HostFile, UpdateOutcomeArgument + Token, GuardedDir, SW_SHOWNORMAL,') `
+        "the program, its argument and its directory: $($start[$exec[0]])"
+    Assert-Equal 'ewNoWait, Code);|except|Started := False;|end;|if not Started then|Log(''garim-update: start-failed'');' `
+        ($start[($exec[0] + 1)..($exec[0] + 6)] -join '|') 'a start that raises or fails starts nothing and says so'
+    $calls = @($lines | Where-Object { $_ -match '\bStartGarimAfterUpdate\b' -and $_ -notmatch '^procedure ' } | ForEach-Object { $_.Trim() })
+    Assert-Equal 'StartGarimAfterUpdate;' ($calls -join '|') 'one call'
+    $deinitialize = Get-IssFunction $lines 'procedure DeinitializeSetup;'
+    $at = Get-OnlyIndex $deinitialize 'StartGarimAfterUpdate;'
+    Assert-Equal 'if UpdateMode and UpdateAsked then' $deinitialize[$at - 1] 'the start only after the event was set'
+    Assert-Equal 'end;' $deinitialize[$at + 1] 'the start is the last step of DeinitializeSetup'
+    Assert-Equal 'UpdateAsked := SetEvent(Event);' (@($lines | Where-Object { $_ -match '\bUpdateAsked :=' } | ForEach-Object { $_.Trim() }) -join '|') 'UpdateAsked is set where the event is set'
+}
+
+Test-Case 'installed_means_the_install_step_completed' {
+    $lines = Get-IssLines
+    $done = @($lines | Where-Object { $_ -match '\bInstallDone :=' } | ForEach-Object { $_.Trim() })
+    Assert-Equal 'InstallDone := True;' ($done -join '|') 'InstallDone is set once'
+    $step = Get-IssFunction $lines 'procedure CurStepChanged(CurStep: TSetupStep);'
+    $at = Get-OnlyIndex $step 'InstallDone := True;'
+    Assert-Equal 'if CurStep = ssPostInstall then' $step[$at - 1] 'InstallDone after the install step'
+    $start = Get-IssFunction $lines 'procedure StartGarimAfterUpdate;'
+    Assert-Equal 'if InstallDone then|Token := ''installed''|else if UpdateLastProbeHeld then|Token := ''in-use''|else|Token := ''failed'';' `
+        (@($start | Where-Object { $_ -match "^(if InstallDone|else|Token := )" }) -join '|') 'the token'
+    Assert-Equal 0 @($start | Where-Object { $_.Contains('CopyStarted') }).Count 'the token does not read CopyStarted'
+    # The last probe's refusal is remembered for the end, in the mode only.
+    $refusal = Get-IssFunction $lines 'function Refusal(var Token: String; Quiet: Boolean): String;'
+    $last = Get-OnlyIndex $refusal 'if AnyHeld(0) then begin'
+    $held = Get-OnlyIndex $refusal 'UpdateLastProbeHeld := True;'
+    Assert-True ($held -gt $last) 'UpdateLastProbeHeld is set in the last probe''s refusal'
+    Assert-Equal 'if UpdateMode then' $refusal[$held - 1] 'UpdateLastProbeHeld in the mode only'
+}
+
+Test-Case 'the_host_exit_bound_is_thirty_seconds_in_a_release_build' {
+    $lines = Get-IssLines
+    $bound = Get-IssFunction $lines 'function HostExitBound: Cardinal;'
+    Assert-True (@($bound | Where-Object { $_ -match ':=' })[0] -ceq 'Result := HostExitBoundMs;') 'HostExitBound starts from the constant'
+    $ask = Get-AskHostToClose
+    $waits = @($ask | Where-Object { $_ -match '\bWaitForSingleObject\(' })
+    Assert-Equal 'if WaitForSingleObject(Process, HostExitBound) <> WaitObject0 then' ($waits -join '|') 'the one wait for Garim''s end'
+    $ended = Get-IssFunction $lines 'function HasEnded(Process: Cardinal): Boolean;'
+    Assert-Equal 1 @($ended | Where-Object { $_ -ceq 'Result := WaitForSingleObject(Process, 0) = WaitObject0;' }).Count 'HasEnded waits not at all'
+    Assert-Equal 'HasEnded,AskHostToClose' ((Get-FunctionsWith $lines '\bWaitForSingleObject\(') -join ',') 'the functions that wait'
 }
 
 Test-Case 'every_custom_message_the_script_reads_is_generated' {
     # CustomMessage with an unknown name fails only when Setup runs.
+    # NeedsX64 and NeedsArm64 hold digits and are not matched here: nothing
+    # reads them through CustomMessage ([Messages] takes their #define).
     $issLines = Get-IssLines
     $used = @($issLines | ForEach-Object { [regex]::Matches($_, "CustomMessage\('([A-Za-z]+)'\)") } | ForEach-Object { $_.Groups[1].Value } |
             Sort-Object -Unique)

@@ -82,6 +82,20 @@
 //! on calling [`Keeper::not_shown`] re-arms it as it does today. Only a lock counts, not a session
 //! switched out or disconnected (ADR-0012's amendment on the lock).
 //!
+//! The settings a loop holds: where the system says that a setting which
+//! sends a bare face applies only while the window counts as shown
+//! ([`Timing::needs_shown`], [`NeedsShown`]; Windows), a running loop holds
+//! the default in its place while the window does not count as shown, by
+//! the same rule as everything above (the lease, the stall rule, the lock).
+//! One function writes a running loop's settings, under the keeper's lock:
+//! from the calls that change the answer ([`Keeper::shown`],
+//! [`Keeper::not_shown`], [`Keeper::set_locked`], [`Keeper::set_settings`]),
+//! at once and whatever the keeper's thread is doing, and from every turn,
+//! which sees what no call announces (a lapse of the lease or of the stall
+//! bound). A start is given what the window's state says when it begins,
+//! and what changed during the start right after it returns. With no switch
+//! on, every loop holds the user's settings.
+//!
 //! Why a lease: the toolkit cannot always say that the window was
 //! minimised. egui-winit 0.37 refreshes its `minimized` field on every
 //! system but macOS (`src/lib.rs`, the `viewport_info.minimized` refresh
@@ -95,7 +109,9 @@
 //! `PASS_LEASE + TICK` (under one, see the next paragraph); no release
 //! debounce is added on top (ADR-0012 rule 3). The lease works only if the
 //! window runs a full pass at least once per `PASS_LEASE` while it is
-//! shown; the window asks for a repaint about every 33 ms while shown. A
+//! shown; the window asks for a repaint at least every 500 ms while shown
+//! (the tray's poll, which every pass asks for; about every 33 ms while
+//! the camera's pace is needed), half the lease. A
 //! visible window that went idle without passes would stop the camera, and
 //! each pass after that would re-arm a failed start.
 //!
@@ -221,10 +237,13 @@
 //!   start, a stop or a join: the state's one lock is held only to copy or
 //!   move small values, never across [`LoopSource::start`],
 //!   [`LoopSource::set_camera`], [`LoopSource::cameras`],
-//!   [`LoopSource::attach`], [`LoopSource::access`], [`Pipeline::stop`], [`Pipeline::set_settings`],
+//!   [`LoopSource::attach`], [`LoopSource::access`], [`Pipeline::stop`],
 //!   a status read, a [`LoopSignals`] call, the call of [`Started::reopen`],
 //!   the call of [`Started::reopening`], [`PreviewStop::stop`], or the drop
-//!   of a reader or of the signals;
+//!   of a reader or of the signals; a store into the running loop's
+//!   settings ([`pipeline::SettingsHandle::set`], a copy under the loop's
+//!   own short lock, which no thread holds while it takes this one) is
+//!   made with it held, so stores from any thread keep their order;
 //! - a start that failed is not tried again until the window's demand ended
 //!   and returned, a reader's count went from a known zero to a known count
 //!   above zero, or a retry that fits it was made (`may_start`); the keeper
@@ -330,10 +349,10 @@ const NOT_FED: StageError = StageError {
 /// Accepted for now on 2026-12-03; the maintainer confirms.
 pub(crate) const OUTDATED_REPLACE_AFTER: Duration = Duration::from_secs(5);
 
-/// The keeper's durations and its clock. [`Keeper::spawn`] uses the
-/// default; the app sets [`Timing::stall_bound`],
-/// [`Timing::reader_gone_after`] and [`Timing::reader_unknown_after`] from
-/// `platform`, and tests set the rest.
+/// The keeper's durations, its clock and its gate of settings. [`Keeper::spawn`]
+/// uses the default; the app sets [`Timing::stall_bound`],
+/// [`Timing::reader_gone_after`], [`Timing::reader_unknown_after`] and
+/// [`Timing::needs_shown`] from `platform`, and tests set the rest.
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct Timing {
@@ -370,6 +389,11 @@ pub struct Timing {
     /// signals' where the source answers none, a panic included). Zero by
     /// default. The app sets it from `platform::reader_unknown_after`.
     pub reader_unknown_after: Duration,
+    /// Which settings that send a bare face a running loop holds only while
+    /// the window counts as shown ([`NeedsShown`]); both off
+    /// by default, so every loop holds the user's settings. The app sets it
+    /// from `platform::needs_shown`.
+    pub needs_shown: NeedsShown,
     /// The one place the keeper takes its time from; `Instant::now` outside
     /// tests. The pure rules (`feed`, `reader_start_due`, `may_start`,
     /// `new_reader_demand`) take time or durations as arguments and read no
@@ -396,6 +420,7 @@ impl Default for Timing {
             outdated_replace_after: OUTDATED_REPLACE_AFTER,
             reader_gone_after: Duration::ZERO,
             reader_unknown_after: Duration::ZERO,
+            needs_shown: NeedsShown::default(),
             now: Arc::new(Instant::now),
         }
     }
@@ -411,6 +436,7 @@ impl std::fmt::Debug for Timing {
             .field("outdated_replace_after", &self.outdated_replace_after)
             .field("reader_gone_after", &self.reader_gone_after)
             .field("reader_unknown_after", &self.reader_unknown_after)
+            .field("needs_shown", &self.needs_shown)
             .finish_non_exhaustive()
     }
 }
@@ -921,8 +947,11 @@ struct Shared {
     /// [`Timing::stall_bound`], at least `pass_lease`; fixed for the
     /// keeper's life.
     stall_bound: Option<Duration>,
+    /// [`Timing::needs_shown`]; fixed for the keeper's life.
+    needs_shown: NeedsShown,
     /// [`Timing::now`], for [`Keeper::view`]'s reading of the reader's
-    /// wait: the view reads the keeper's clock, never the system's.
+    /// wait, and for the calls that hand a loop its settings: they read
+    /// the keeper's clock, never the system's.
     now: Arc<dyn Fn() -> Instant + Send + Sync>,
     /// [`Timing::reader_gone_after`] and [`Timing::reader_unknown_after`];
     /// fixed for the keeper's life.
@@ -939,7 +968,13 @@ struct Shared {
     /// Whether a panic of the source's `readers` was logged: once for the
     /// keeper's life, since the source outlives every loop.
     readers_panic_logged: AtomicBool,
+    /// Called after every write of the phase, with no lock of the keeper
+    /// held ([`Keeper::set_wake`]); `None` until set.
+    wake: Mutex<Option<Wake>>,
 }
+
+/// The window's wake: it only asks for a repaint.
+type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// A loop's [`Started::reopening`].
 type Reopening = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -975,8 +1010,18 @@ struct State {
     locked: bool,
     failed: Option<Failed>,
     retries: Retries,
+    /// The user's settings, as the window last set them.
     settings: pipeline::Settings,
-    settings_dirty: bool,
+    /// What the running loop holds: the settings ([`effective`]) last
+    /// stored into it through `loop_settings`, or given to the start that
+    /// made it. Written only by `hand`, together with a store, and by
+    /// `start`, with the value it gives the source; meaningless while
+    /// `loop_settings` is `None`.
+    handed: Option<pipeline::Settings>,
+    /// The running loop's settings ([`Pipeline::settings_handle`]): set
+    /// right after a start returned a loop, cleared in `stop`'s last
+    /// critical section; `None` with no loop and while a start runs.
+    loop_settings: Option<pipeline::SettingsHandle>,
     last_published: Option<PolicyOutput>,
     start_error: Option<StartError>,
     /// The count the source's `readers` last answered, as the view shows
@@ -1142,6 +1187,80 @@ fn shown_now(state: &State, shared: &Shared, now: Instant) -> bool {
     match shared.stall_bound {
         None => window_shown(state.passes.last_drawn, now, shared.pass_lease),
         Some(bound) => window_shown_through_stalls(state.passes, now, bound),
+    }
+}
+
+/// Which settings that send a bare face apply only while the window counts
+/// as shown, on this system: while it does not, a running loop is given the
+/// default in their place (`effective`). The app takes it from
+/// `platform::needs_shown` by system; both off by default, which leaves
+/// every setting as the user chose it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NeedsShown {
+    /// "Show as is" (`FaceLostSetting::ShowAsIs`) becomes the strong blur.
+    pub as_is: bool,
+    /// Covering off (`Covering::Off`) becomes covering on.
+    pub covering_off: bool,
+}
+
+/// The settings a loop is given: `settings` as the user chose them while
+/// the window is `shown` or no switch of `needs` is on; else a copy with
+/// "show as is" replaced by the strong blur under `needs.as_is` and
+/// covering off by covering on under `needs.covering_off`. No other field
+/// is read or written. Pure. [`bare_may_be_sent`] is defined by this
+/// function, so widening what it replaces widens that answer, and with it
+/// the window's pace, too.
+pub(crate) fn effective(
+    settings: pipeline::Settings,
+    shown: bool,
+    needs: NeedsShown,
+) -> pipeline::Settings {
+    use garim_core::{Covering, FaceLostSetting};
+    if shown {
+        return settings;
+    }
+    let mut given = settings;
+    if needs.as_is && given.face_lost == FaceLostSetting::ShowAsIs {
+        given.face_lost = FaceLostSetting::StrongBlur;
+    }
+    if needs.covering_off && given.covering == Covering::Off {
+        given.covering = Covering::On;
+    }
+    given
+}
+
+/// Whether a bare face may be sent under these settings: "show as is" as
+/// the face-lost setting, or covering off. On every system, with or without
+/// a loop. Defined through [`effective`] (true when it would replace a
+/// setting for a window not shown, with both switches on), so that the
+/// two cannot name different settings.
+pub(crate) fn bare_may_be_sent(settings: &pipeline::Settings) -> bool {
+    let both = NeedsShown {
+        as_is: true,
+        covering_off: true,
+    };
+    effective(*settings, false, both) != *settings
+}
+
+/// The one place that writes a running loop's settings: the user's, or the
+/// default in place of a setting the window must be shown for, by whether
+/// the window counts as shown at `now` ([`effective`]), stored into the
+/// loop when they differ from what it holds (`State::handed`). With no
+/// loop's handle (no loop, or a start still inside the source) it does
+/// nothing. Called with the keeper's lock held, so stores made from any
+/// thread are ordered by that lock; the loop's settings lock is a leaf
+/// (no thread takes it and then the keeper's lock).
+fn hand(state: &mut State, shared: &Shared, now: Instant) {
+    let want = effective(
+        state.settings,
+        shown_now(state, shared, now),
+        shared.needs_shown,
+    );
+    if let Some(handle) = &state.loop_settings
+        && state.handed != Some(want)
+    {
+        handle.set(want);
+        state.handed = Some(want);
     }
 }
 
@@ -1492,6 +1611,7 @@ impl Keeper {
         let shared = Arc::new(Shared {
             pass_lease: timing.pass_lease,
             stall_bound: timing.stall_bound.map(|bound| bound.max(timing.pass_lease)),
+            needs_shown: timing.needs_shown,
             now: Arc::clone(&timing.now),
             reader_waits: ReaderWaits::of(&timing),
             ..Shared::new(settings)
@@ -1555,15 +1675,33 @@ impl Keeper {
     /// window is being painted, and counts as shown for the keeper's lease
     /// ([`PASS_LEASE`] unless [`Timing::pass_lease`] says otherwise), or,
     /// under a stall bound, until the stall rule of the module doc releases
-    /// it. Ends a release by that rule.
+    /// it. Ends a release by that rule. A running loop is handed the
+    /// user's settings in this call when the window now counts as shown
+    /// ([`Timing::needs_shown`]); behind a lock it does not.
     pub fn shown(&self, now: Instant) {
         let mut state = self.shared.lock();
         let was_shown = shown_now(&state, &self.shared, now);
         state.passes = state.passes.drawn(now);
+        hand(&mut state, &self.shared, now);
         // Passes drawn behind a lock show nothing: they wake nobody.
         if !was_shown && !state.locked {
             self.shared.poke(state);
         }
+    }
+
+    /// Replaces the hook called after every write of the loop's phase
+    /// (a start begins, runs or fails; a stop begins or ends), from the
+    /// keeper's thread, with no lock of the keeper held, whether or not the
+    /// phase differs from the one before: a failed start's Idle carries the
+    /// error the window shows. It must only ask for a repaint, so that a
+    /// window drawn at the tray's poll shows the new phase at once. Until
+    /// set, a phase change wakes nobody.
+    pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .shared
+            .wake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(wake);
     }
 
     /// A pass of the window's user interface thread began at `now`, drawn
@@ -1604,13 +1742,16 @@ impl Keeper {
     /// loop that died there. Once this returns, a start the keeper decided
     /// but has not begun does not begin on the window's demand: the start
     /// asks again, under the lock this call takes, whether the window is
-    /// shown (a reader the turn counted may still carry it).
+    /// shown (a reader the turn counted may still carry it). A running
+    /// loop is handed its settings for a window not shown in this call
+    /// ([`Timing::needs_shown`]), whatever the keeper's thread is doing.
     pub fn not_shown(&self) {
         let mut state = self.shared.lock();
         if (state.passes.last_drawn.is_some() && !state.locked) || !state.source_answers {
             state.demand_epoch = state.demand_epoch.wrapping_add(1);
         }
         state.passes = state.passes.not_shown();
+        hand(&mut state, &self.shared, (self.shared.now)());
         self.shared.poke(state);
     }
 
@@ -1638,7 +1779,9 @@ impl Keeper {
     /// the keeper is never locked. Never waits behind a start, a stop or a
     /// join (a short lock, as [`Keeper::not_shown`]). Once a call with
     /// `true` returns, a start the keeper decided but has not begun does
-    /// not begin: the start asks again, under the lock this call takes.
+    /// not begin: the start asks again, under the lock this call takes. A
+    /// call that changes the state hands a running loop its settings in the
+    /// call ([`Timing::needs_shown`]); one that repeats it stores nothing.
     pub fn set_locked(&self, locked: bool) {
         self.shared.set_locked(locked);
     }
@@ -1683,11 +1826,15 @@ impl Keeper {
         }
     }
 
-    /// New settings for the running loop and for loops started later.
+    /// New settings for the running loop and for loops started later. A
+    /// running loop gets them in this call, with the default in place of
+    /// a setting the window must be shown for while it is not
+    /// ([`Timing::needs_shown`]); a loop still being started gets them when
+    /// its start returns.
     pub fn set_settings(&self, settings: pipeline::Settings) {
         let mut state = self.shared.lock();
         state.settings = settings;
-        state.settings_dirty = true;
+        hand(&mut state, &self.shared, (self.shared.now)());
         self.shared.poke(state);
     }
 
@@ -1734,16 +1881,27 @@ impl Keeper {
     /// there is no copy: before the first turn, and on a source that has
     /// never answered a count. Never asks the loop's signals. A short lock.
     ///
-    /// The clock does not advance while the machine sleeps, so in the first
-    /// turn after a wake the pair can be a count from before the sleep with
-    /// a small age; a caller that must not act on that counts its own time
-    /// from the wake.
+    /// The clock is `Instant`. On macOS it does not advance while the Mac
+    /// sleeps, so in the first turn after a wake the pair can be a count
+    /// from before the sleep with a small age; a caller that must not act
+    /// on that counts its own time from the wake. On Windows it counts time
+    /// asleep, so such a count reads old after a wake, and the watch itself
+    /// answers `Unknown` until its first scan after the wake
+    /// (`garim_vcam::ReaderWatch::readers`).
     pub fn readers_taken(&self) -> (ReaderCount, Option<Instant>) {
         let state = self.shared.lock();
         match (state.readers_copy, state.readers_copy_at) {
             (Some(count), at) => (count, at),
             (None, _) => (ReaderCount::Unknown, None),
         }
+    }
+
+    /// The lock state [`Keeper::set_locked`] last stored; `false` when no
+    /// call came (macOS and Linux, which do not watch the lock). A short
+    /// lock, as [`Keeper::readers_taken`]; never waits behind a start, a
+    /// stop or a join.
+    pub fn locked(&self) -> bool {
+        self.shared.lock().locked
     }
 
     /// What the window needs for one pass. Never waits behind a start, a
@@ -1901,7 +2059,8 @@ impl State {
             failed: None,
             retries: Retries::default(),
             settings,
-            settings_dirty: false,
+            handed: None,
+            loop_settings: None,
             last_published: None,
             start_error: None,
             readers_copy: None,
@@ -1930,6 +2089,7 @@ impl Shared {
             state: Mutex::new(State::new(settings)),
             pass_lease: PASS_LEASE,
             stall_bound: None,
+            needs_shown: NeedsShown::default(),
             now: Arc::new(Instant::now),
             reader_waits: ReaderWaits::default(),
             changed: Condvar::new(),
@@ -1937,6 +2097,7 @@ impl Shared {
             reopen_panic_logged: AtomicBool::new(false),
             reopening_panic_logged: AtomicBool::new(false),
             readers_panic_logged: AtomicBool::new(false),
+            wake: Mutex::new(None),
         }
     }
 
@@ -1978,6 +2139,7 @@ impl Shared {
             state.passes = state.passes.not_shown();
             tracing::debug!("unlocked");
         }
+        hand(&mut state, self, (self.now)());
         self.poke(state);
     }
 
@@ -2013,6 +2175,21 @@ impl Shared {
         state.changes = state.changes.wrapping_add(1);
         drop(state);
         self.changed.notify_all();
+    }
+
+    /// [`Shared::announce`] for a write of the phase, then the window's
+    /// wake, if set, with no lock of the keeper held (the wake is copied out
+    /// under its own lock, which is released before the call).
+    fn announce_phase(&self, state: MutexGuard<'_, State>) {
+        self.announce(state);
+        let wake = self
+            .wake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(wake) = wake {
+            wake();
+        }
     }
 }
 
@@ -2214,9 +2391,7 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look:
         }
         Step::Nothing => {}
     }
-    if let Some(running) = turn.current.as_ref() {
-        apply_pending_settings(shared, running);
-    }
+    apply_pending_settings(shared, (turn.timing.now)());
     // A turn that started a loop already took as long as a start may.
     if next != Step::Start {
         list_if_due(shared, source, look.retries.device);
@@ -2684,21 +2859,15 @@ fn forward_retry(shared: &Shared, running: &mut Current, kind: CaptureErrorKind,
     }
 }
 
-/// Hands `running` the newest settings if they changed since a loop last
-/// got them: taken and marked clean in one critical section, applied after
-/// it. Only the keeper thread applies settings, and always the newest, so
-/// an older value can never follow a newer one; a change made during
-/// `LoopSource::start` reaches the loop at the end of that same turn.
-fn apply_pending_settings(shared: &Shared, running: &Current) {
-    let pending = {
-        let mut state = shared.lock();
-        let pending = state.settings_dirty.then_some(state.settings);
-        state.settings_dirty = false;
-        pending
-    };
-    if let Some(settings) = pending {
-        running.pipeline.set_settings(settings);
-    }
+/// Every turn hands the running loop its settings by the turn's fresh
+/// reading `now` (`hand`): this catches what no call announces, the
+/// lapse of the lease and of the stall bound. The calls that change the
+/// answer (`Keeper::shown`, `Keeper::not_shown`, `Keeper::set_locked`,
+/// `Keeper::set_settings`) hand it themselves; all of them do it under the
+/// keeper's lock, so an older value never follows a newer one.
+fn apply_pending_settings(shared: &Shared, now: Instant) {
+    let mut state = shared.lock();
+    hand(&mut state, shared, now);
 }
 
 /// Whose demand a start still answers when it begins.
@@ -2762,16 +2931,30 @@ fn start(
     let epoch = look.demand_epoch;
     let (settings, retries, camera, carrier) = {
         let mut state = shared.lock();
-        let Some(carrier) = still_wanted(&state, shared, now(), look.shown, by_a_reader) else {
+        let at = now();
+        let Some(carrier) = still_wanted(&state, shared, at, look.shown, by_a_reader) else {
             tracing::debug!("a start whose demand ended before it began was dropped");
             return None;
         };
         state.phase = Phase::Starting;
         state.start_error = None;
         state.started_on = None;
-        state.settings_dirty = false;
-        let copied = (state.settings, state.retries, state.camera.clone(), carrier);
-        shared.announce(state);
+        // The same reading as the check above: a start the window carries
+        // is given the user's settings, one a reader carries while the
+        // window is not shown the default where a switch is on.
+        let given = effective(
+            state.settings,
+            shown_now(&state, shared, at),
+            shared.needs_shown,
+        );
+        debug_assert!(
+            state.loop_settings.is_none(),
+            "a start begins only with no loop running"
+        );
+        state.handed = Some(given);
+        state.loop_settings = None;
+        let copied = (given, state.retries, state.camera.clone(), carrier);
+        shared.announce_phase(state);
         copied
     };
     let for_a_reader = carrier == Carrier::Reader;
@@ -2785,6 +2968,16 @@ fn start(
     // After the start: a start that waited on a prompt does not spend the
     // loop's allowance.
     let returned = now();
+    // The loop already sends under what it was given: before anything else
+    // (the access read runs without the lock and may take long), it gets
+    // what changed during the start, the window gone, the lock, the user's
+    // settings, in a short critical section of its own. `handed` still
+    // holds what the start was given: nothing could store without a handle.
+    if let Ok(Ok(started)) = &outcome {
+        let mut state = shared.lock();
+        state.loop_settings = Some(started.pipeline.settings_handle());
+        hand(&mut state, shared, returned);
+    }
     // Read once the start has returned, never before: a source stores
     // "pending" while it asks, so an earlier read would say the system is
     // asking on every start.
@@ -2890,7 +3083,7 @@ fn publish(
     state.started_on = Some(started_on.clone());
     state.reader_last_known = reader_known_at;
     state.phase = Phase::Running;
-    shared.announce(state);
+    shared.announce_phase(state);
     Current {
         camera,
         reopen,
@@ -2939,17 +3132,19 @@ fn stop(shared: &Shared, running: Current) {
     let join_ms = timed_ms(shared, || pipeline.stop());
     tracing::info!(join_ms, "loop stop: pipeline joined");
     let last = handle.status();
-    let kept_handle = {
+    // The settings' handle too, and only here, after the join: a window
+    // that goes during a slow stop still reaches the loop's last pairs.
+    let (kept_handle, kept_settings) = {
         let mut state = shared.lock();
         if last.published.is_some() {
             state.last_published = last.published;
         }
         state.phase = Phase::Idle;
-        let taken = state.status.take();
-        shared.announce(state);
+        let taken = (state.status.take(), state.loop_settings.take());
+        shared.announce_phase(state);
         taken
     };
-    drop((kept_handle, handle));
+    drop((kept_handle, kept_settings, handle));
 }
 
 /// What a stop takes out of the state for the window's side: the preview's
@@ -2975,7 +3170,7 @@ fn begin_stopping(shared: &Shared) -> TakenAtStop {
         state.signals.take(),
         state.reopening.take(),
     );
-    shared.announce(state);
+    shared.announce_phase(state);
     taken
 }
 
@@ -3027,7 +3222,7 @@ fn failed(
     if let Some(access) = access {
         state.access = access;
     }
-    shared.announce(state);
+    shared.announce_phase(state);
     failed
 }
 
@@ -4216,5 +4411,301 @@ mod tests {
     fn the_keeper_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<Keeper>();
+    }
+
+    const BOTH: NeedsShown = NeedsShown {
+        as_is: true,
+        covering_off: true,
+    };
+    const AS_IS_ONLY: NeedsShown = NeedsShown {
+        as_is: true,
+        covering_off: false,
+    };
+    const COVERING_ONLY: NeedsShown = NeedsShown {
+        as_is: false,
+        covering_off: true,
+    };
+    const NONE: NeedsShown = NeedsShown {
+        as_is: false,
+        covering_off: false,
+    };
+    const SWITCHES: [NeedsShown; 4] = [NONE, AS_IS_ONLY, COVERING_ONLY, BOTH];
+
+    const FACE_LOST: [garim_core::FaceLostSetting; 4] = [
+        garim_core::FaceLostSetting::StrongBlur,
+        garim_core::FaceLostSetting::WholeFrameCover,
+        garim_core::FaceLostSetting::ShowAsIs,
+        garim_core::FaceLostSetting::Freeze,
+    ];
+
+    const COVERINGS: [garim_core::Covering; 2] =
+        [garim_core::Covering::On, garim_core::Covering::Off];
+
+    /// A new variant fails to compile here until the lists and tables are updated.
+    fn index_in_lists(
+        face_lost: garim_core::FaceLostSetting,
+        covering: garim_core::Covering,
+    ) -> (usize, usize) {
+        use garim_core::Covering::{Off, On};
+        use garim_core::FaceLostSetting::{Freeze, ShowAsIs, StrongBlur, WholeFrameCover};
+        let face_lost = match face_lost {
+            StrongBlur => 0,
+            WholeFrameCover => 1,
+            ShowAsIs => 2,
+            Freeze => 3,
+        };
+        let covering = match covering {
+            On => 0,
+            Off => 1,
+        };
+        (face_lost, covering)
+    }
+
+    /// Every face-lost setting with every covering value, on the default
+    /// settings otherwise.
+    fn every_setting() -> impl Iterator<Item = pipeline::Settings> {
+        let base = crate::settings::UserSettings::default().pipeline(false);
+        FACE_LOST.into_iter().flat_map(move |face_lost| {
+            COVERINGS.map(move |covering| pipeline::Settings {
+                face_lost,
+                covering,
+                ..base
+            })
+        })
+    }
+
+    #[test]
+    fn effective_is_the_identity_while_shown_or_with_both_switches_off() {
+        for settings in every_setting() {
+            for needs in SWITCHES {
+                assert_eq!(effective(settings, true, needs), settings, "{needs:?}");
+            }
+            assert_eq!(effective(settings, false, NONE), settings);
+        }
+    }
+
+    #[test]
+    fn effective_replaces_show_as_is_only_under_its_switch_while_not_shown() {
+        use garim_core::FaceLostSetting::{ShowAsIs, StrongBlur};
+        for settings in every_setting() {
+            for needs in SWITCHES {
+                let expected = if needs.as_is && settings.face_lost == ShowAsIs {
+                    StrongBlur
+                } else {
+                    settings.face_lost
+                };
+                let got = effective(settings, false, needs).face_lost;
+                assert_eq!(got, expected, "{settings:?}, {needs:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn effective_turns_covering_on_only_under_its_switch_while_not_shown() {
+        use garim_core::Covering::{Off, On};
+        for settings in every_setting() {
+            for needs in SWITCHES {
+                let expected = if needs.covering_off && settings.covering == Off {
+                    On
+                } else {
+                    settings.covering
+                };
+                let got = effective(settings, false, needs).covering;
+                assert_eq!(got, expected, "{settings:?}, {needs:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn bare_may_be_sent_is_show_as_is_or_covering_off() {
+        use garim_core::Covering::{Off, On};
+        use garim_core::FaceLostSetting::{Freeze, ShowAsIs, StrongBlur, WholeFrameCover};
+        let base = crate::settings::UserSettings::default().pipeline(false);
+        let table = [
+            (StrongBlur, On, false),
+            (StrongBlur, Off, true),
+            (WholeFrameCover, On, false),
+            (WholeFrameCover, Off, true),
+            (ShowAsIs, On, true),
+            (ShowAsIs, Off, true),
+            (Freeze, On, false),
+            (Freeze, Off, true),
+        ];
+        assert_eq!(table.len(), FACE_LOST.len() * COVERINGS.len(), "every row");
+        for (face_lost, covering, expected) in table {
+            let settings = pipeline::Settings {
+                face_lost,
+                covering,
+                ..base
+            };
+            assert_eq!(bare_may_be_sent(&settings), expected, "{settings:?}");
+        }
+        for (i, face_lost) in FACE_LOST.into_iter().enumerate() {
+            for (j, covering) in COVERINGS.into_iter().enumerate() {
+                assert_eq!(index_in_lists(face_lost, covering), (i, j));
+            }
+        }
+        // The answer reads only the two gated fields: other fields away
+        // from their defaults change nothing.
+        let mut other = base;
+        other.margin = garim_core::CoverMargin::VeryGenerous;
+        other.render.background = garim_render::BackgroundEffect::Blur;
+        assert_ne!(other, base);
+        for (face_lost, covering, expected) in [
+            (ShowAsIs, On, true),
+            (StrongBlur, On, false),
+            (StrongBlur, Off, true),
+        ] {
+            let settings = pipeline::Settings {
+                face_lost,
+                covering,
+                ..other
+            };
+            assert_eq!(bare_may_be_sent(&settings), expected, "{settings:?}");
+        }
+    }
+
+    /// Signals that keep the loop or not, as built.
+    struct Keeps(bool);
+
+    impl LoopSignals for Keeps {
+        fn readers(&self) -> ReaderCount {
+            ReaderCount::Known(u32::from(self.0))
+        }
+        fn session(&self) -> SessionState {
+            SessionState::Owner
+        }
+        fn keeps_loop(&self) -> bool {
+            self.0
+        }
+    }
+
+    /// Starts an idle loop (`pipeline::tests::idle_loop`) on every start,
+    /// with signals that keep it while the window is not shown, or not.
+    struct IdleLoops {
+        kept: bool,
+    }
+
+    impl LoopSource for IdleLoops {
+        fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+            let (pipeline, camera) = crate::pipeline::tests::idle_loop(settings);
+            Ok(Started {
+                camera: Box::new(camera),
+                pipeline,
+                signals: Arc::new(Keeps(self.kept)),
+                reopen: None,
+                reopening: None,
+            })
+        }
+    }
+
+    /// How many views a test waits for: each at most a [`TICK`].
+    const VIEWS: u64 = 100;
+
+    /// A keeper on [`IdleLoops`] under `needs`, spawned with `settings`,
+    /// whose window is shown until it says otherwise; loop 1 runs.
+    fn running_idle(kept: bool, settings: pipeline::Settings, needs: NeedsShown) -> Keeper {
+        let timing = Timing {
+            needs_shown: needs,
+            ..Timing::default()
+        };
+        let source = Box::new(IdleLoops { kept });
+        let keeper = Keeper::spawn_with(source, settings, CameraChoice::Automatic, timing)
+            .expect("the keeper starts");
+        keeper.shown(Instant::now() + Duration::from_secs(3600));
+        keeper
+            .wait_for_view(|view| view.phase == Phase::Running, VIEWS)
+            .expect("loop 1 runs");
+        keeper
+    }
+
+    /// Every end of a loop goes through `stop`, which clears the handle in
+    /// its last critical section: no handle outlives its loop.
+    #[test]
+    fn a_stopped_loop_leaves_no_settings_handle() {
+        let settings = crate::settings::UserSettings::default().pipeline(false);
+        let keeper = running_idle(false, settings, NeedsShown::default());
+        assert!(
+            keeper.shared.lock().loop_settings.is_some(),
+            "premise: the running loop's handle"
+        );
+        keeper.not_shown();
+        keeper
+            .wait_for_view(|view| view.phase == Phase::Idle, VIEWS)
+            .expect("the loop stopped");
+        assert!(keeper.shared.lock().loop_settings.is_none());
+    }
+
+    /// A minimised window reports "not shown" about ten times a second:
+    /// after the first, what the loop was handed stays, and no store is
+    /// made. A store would overwrite the marker the test writes into the
+    /// loop after the first call.
+    #[test]
+    fn a_repeated_not_shown_hands_nothing_more() {
+        let mut user = crate::settings::UserSettings::default().pipeline(false);
+        user.face_lost = garim_core::FaceLostSetting::ShowAsIs;
+        let keeper = running_idle(true, user, BOTH);
+        keeper.not_shown();
+        let (handed, handle) = {
+            let state = keeper.shared.lock();
+            (state.handed, state.loop_settings.clone())
+        };
+        let handle = handle.expect("premise: a reader keeps the loop");
+        let handed = handed.expect("premise: the loop was handed its settings");
+        assert_eq!(handed.face_lost, garim_core::FaceLostSetting::StrongBlur);
+        let marker = pipeline::Settings {
+            margin: garim_core::CoverMargin::VeryGenerous,
+            ..handed
+        };
+        assert_ne!(marker, handed, "premise");
+        handle.set(marker);
+        for _ in 0..10 {
+            keeper.not_shown();
+        }
+        assert!(keeper.wait_for_turn(Duration::from_secs(5)));
+        assert_eq!(keeper.shared.lock().handed, Some(handed));
+        assert_eq!(crate::pipeline::tests::settings_of(&handle), marker);
+    }
+
+    /// When `not_shown` returns, the running loop's settings say the strong
+    /// blur: the call itself stores it. This test does not hold the
+    /// keeper's thread; the integration tests that hold it
+    /// (`tests/keeper.rs`, the gate's "in the call" tests) prove that no
+    /// turn is needed.
+    #[test]
+    fn not_shown_stores_the_default_into_the_loop_before_it_returns() {
+        let mut user = crate::settings::UserSettings::default().pipeline(false);
+        user.face_lost = garim_core::FaceLostSetting::ShowAsIs;
+        let keeper = running_idle(true, user, BOTH);
+        let handle = keeper.shared.lock().loop_settings.clone();
+        let handle = handle.expect("premise: the running loop's handle");
+        let before = crate::pipeline::tests::settings_of(&handle).face_lost;
+        assert_eq!(before, garim_core::FaceLostSetting::ShowAsIs, "premise");
+        keeper.not_shown();
+        let after = crate::pipeline::tests::settings_of(&handle).face_lost;
+        assert_eq!(after, garim_core::FaceLostSetting::StrongBlur);
+    }
+
+    /// Every field but the two gated ones comes out as it went in, under
+    /// every switch, shown or not: with those two put back to the user's
+    /// values, the result is the user's settings.
+    #[test]
+    fn effective_touches_no_other_field() {
+        let mut user = crate::settings::UserSettings::default().pipeline(false);
+        user.margin = garim_core::CoverMargin::VeryGenerous;
+        user.render.background = garim_render::BackgroundEffect::Blur;
+        user.face_lost = garim_core::FaceLostSetting::ShowAsIs;
+        user.covering = garim_core::Covering::Off;
+        for needs in SWITCHES {
+            for shown in [false, true] {
+                let got = effective(user, shown, needs);
+                let restored = pipeline::Settings {
+                    face_lost: user.face_lost,
+                    covering: user.covering,
+                    ..got
+                };
+                assert_eq!(restored, user, "{needs:?}, {shown}");
+            }
+        }
     }
 }

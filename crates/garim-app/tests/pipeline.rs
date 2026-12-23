@@ -42,6 +42,17 @@ fn covered(sent: &Sent, n: u32, face: garim_core::PixelRect) -> bool {
         && bare_pixels(sent, n, face) == 0
 }
 
+/// Frame `n` sent live under `Covered` with every pixel of `face` the
+/// camera's: a face left without its mask after the hold's first mask
+/// (ADR-0004's amendment of 2026-12-21).
+fn left_as_the_frame(sent: &Sent, n: u32, face: garim_core::PixelRect) -> bool {
+    let whole = (face.width * face.height) as usize;
+    sent.policy == PolicyOutput::Covered
+        && sent.fallback.is_none()
+        && frame_number(&sent.bytes) == Some(n)
+        && bare_pixels(sent, n, face) == whole
+}
+
 fn whole_frame() -> garim_core::PixelRect {
     garim_core::PixelRect {
         x: 0,
@@ -456,6 +467,7 @@ fn a_capture_timeout_keeps_the_neutral_window_of_a_refused_frame() {
         ..Setup::default()
     }
     .start_with_detector(make);
+    let _opens = Opens::of(gates.clone());
     // Refused: the policy's neutral window runs to 100 ms + the grace period.
     harness.deliver(2, 100);
     refused.recv_timeout(GUARD).unwrap();
@@ -1788,25 +1800,41 @@ fn sequence() -> Vec<(u64, [Option<garim_core::PixelRect>; 2])> {
     frames
 }
 
-/// The number, from 1, of the first frame of `sequence()` in which B is
-/// detected beside A.
-fn first_frame_of_b_beside_a() -> u32 {
-    let frames = sequence();
-    let both = frames
-        .iter()
-        .position(|(_, [a, b])| a.is_some() && b.is_some());
-    u32::try_from(both.expect("A and B together")).unwrap() + 1
+/// The frames of `sequence()`, numbered from 1, on which B is detected and
+/// does not count yet: B is first seen after A's track was confirmed (A's
+/// first four frames). See [`frames_of_b_not_counting_in`].
+fn frames_of_b_not_counting() -> std::ops::Range<u32> {
+    frames_of_b_not_counting_in(&sequence())
 }
 
-/// "Required" excludes one case: B's first detection, beside A confirmed
-/// and detected, is the first detection of an unconfirmed track beside a
-/// confirmed face, which the candidate rule leaves uncovered in that frame
-/// (ADR-0004's amendment of 2026-12-20).
+/// The frames of `frames` (each frame's time and faces A and B), numbered
+/// from 1, from B's first detection up to the frame on which the tracker
+/// confirms B's own track, once its detections span 0.3 s (three or more,
+/// with no two frames missed in a row; the scripts' B frames are
+/// consecutive). For a script in which B is first seen after A's track was
+/// confirmed, B does not count on these frames.
+fn frames_of_b_not_counting_in(
+    frames: &[(u64, [Option<garim_core::PixelRect>; 2])],
+) -> std::ops::Range<u32> {
+    let with_b =
+        |(_, (_, [_, b])): &(usize, &(u64, [Option<garim_core::PixelRect>; 2]))| b.is_some();
+    let mut b_frames = frames.iter().enumerate().filter(with_b);
+    let (first, (first_time, _)) = b_frames.next().expect("B in the script");
+    let confirming = b_frames.find(|(_, (time, _))| time - first_time >= 300);
+    let (confirmed, _) = confirming.expect("B confirmed in the script");
+    let number = |index: usize| u32::try_from(index).unwrap() + 1;
+    number(first)..number(confirmed)
+}
+
+/// "Required" excludes one case: B before its track is confirmed, a face
+/// that does not count (ADR-0004's second amendment of 2026-12-20), which is
+/// left uncovered beside A on those frames.
 #[test]
 fn scripted_sequences_keep_every_required_face_covered_under_each_face_lost_setting() {
     use FaceLostSetting::*;
     let grace = PolicyConfig::default().grace_period().as_millis() as u64;
-    let withheld = first_frame_of_b_beside_a();
+    let not_counting = frames_of_b_not_counting();
+    assert!(!not_counting.is_empty(), "the script shows B not counting");
     for face_lost in [StrongBlur, WholeFrameCover, ShowAsIs] {
         let frames = sequence();
         let script_frames = frames.clone();
@@ -1839,13 +1867,13 @@ fn scripted_sequences_keep_every_required_face_covered_under_each_face_lost_sett
                 PolicyOutput::FaceNotFound(face_lost)
             };
             assert_eq!(sent.policy, expected, "{face_lost:?}, frame {n}");
-            if n == withheld {
+            if not_counting.contains(&n) {
                 let bare_b = bare_pixels(&sent, n, face_b());
                 assert_eq!(bare_b, pixel_count(face_b()), "{face_lost:?}, frame {n}");
             }
             for (seen, face) in last_seen.iter().zip([face_a(), face_b()]) {
                 let Some(seen) = seen else { continue };
-                if n == withheld && face == face_b() {
+                if not_counting.contains(&n) && face == face_b() {
                     continue;
                 }
                 let bare = bare_pixels(&sent, n, face);
@@ -2552,6 +2580,7 @@ fn asking_a_loop_to_stop_before_its_output_starts_sends_at_most_the_start_neutra
     }
     .start_loop()
     .unwrap();
+    let _opens = Opens::of([gate.clone()]);
     gate.wait_entered();
     pipeline.request_stop();
     gate.open();
@@ -2664,6 +2693,9 @@ fn hold_frame_one(harness: &mut Harness) -> Sent {
     let sent = harness.next_matching(|sent| frame_number(&sent.bytes) == Some(1));
     assert!(covered(&sent, 1, face_a()), "{sent:?}");
     harness.detector.wait_held(2);
+    // The fake camera has frame 1 before the status counts it, and callers
+    // take a snapshot of the status next.
+    harness.wait_status(|status| status.published == Some(PolicyOutput::Covered));
     sent
 }
 
@@ -3114,6 +3146,7 @@ fn a_detector_restart_is_neutral_at_once_and_ends_the_hold() {
         ..Setup::default()
     }
     .start_with_detector(make);
+    let _opens = Opens::of(gates.iter().cloned());
     harness.deliver(1, 0);
     gates[1].wait_entered();
     harness.deliver(2, 10);
@@ -3191,11 +3224,11 @@ fn the_hold_ends_exactly_at_the_bound() {
     harness.wait_status(|status| status.inference == InferenceState::Unavailable);
 }
 
-/// Face A alone on frames 1 to 11, 33 ms apart, so the tracker confirms it;
-/// face B's first detection beside it on frame 12, which the candidate rule
-/// withholds (ADR-0004's amendment of 2026-12-20); frame 13 and later wait
-/// in the detector.
-fn withheld_on_frame_12(n: u32) -> Step {
+/// Face A alone on frames 1 to 11, 33 ms apart, so the tracker confirms it
+/// on frame 11; face B first seen beside it on frame 12, after A closed the
+/// exemption, so B does not count (ADR-0004's second amendment of
+/// 2026-12-20); frame 13 and later wait in the detector.
+fn b_first_seen_on_frame_12(n: u32) -> Step {
     let both = [Some(face_a()), Some(face_b())];
     match n {
         ..=11 => one(face_a()),
@@ -3204,13 +3237,13 @@ fn withheld_on_frame_12(n: u32) -> Step {
     }
 }
 
-/// A frame whose plan withheld a candidate's region is an ordinary
+/// A frame with a face that does not count, uncovered, is an ordinary
 /// `Covered` frame for the hold: a late loop sends it again until it is
 /// older than the hold bound by its capture, and not after.
 #[test]
-fn a_withheld_frame_may_be_sent_again_only_within_the_hold_bound() {
+fn a_frame_with_a_face_that_does_not_count_may_be_sent_again_only_within_the_hold_bound() {
     let mut harness = Setup {
-        detect: script(withheld_on_frame_12),
+        detect: script(b_first_seen_on_frame_12),
         limits: WATCHDOG,
         frame_wait: FrameWait::Quiet,
         ..Setup::default()
@@ -3234,7 +3267,11 @@ fn a_withheld_frame_may_be_sent_again_only_within_the_hold_bound() {
         assert_eq!(frame_number(&sent.bytes), Some(12));
         assert_eq!(sent.policy, PolicyOutput::Covered);
         assert_eq!(bare_pixels(&sent, 12, face_a()), 0);
-        assert_eq!(bare_pixels(&sent, 12, face_b()), whole_b, "B not withheld");
+        assert_eq!(
+            bare_pixels(&sent, 12, face_b()),
+            whole_b,
+            "B is not wholly bare"
+        );
     }
     harness.set_clock(captured + bound + 1);
     harness.skip_sent();
@@ -3841,6 +3878,7 @@ fn a_pair_made_before_an_inference_panic_is_sent_but_not_held() {
         ..Setup::default()
     }
     .start_with_detector(make);
+    let _opens = Opens::of(gates.iter().cloned());
     harness.deliver(1, 0);
     harness.cover.wait_held(1);
     harness.deliver(2, 10);
@@ -3872,6 +3910,7 @@ fn an_inference_panic_ends_the_hold() {
         ..Setup::default()
     }
     .start_with_detector(make);
+    let _opens = Opens::of(gates.iter().cloned());
     harness.deliver(1, 0);
     gates[1].wait_entered();
     harness.deliver(2, 10);
@@ -4148,13 +4187,41 @@ fn time_of(n: u32) -> u64 {
 /// confirmed tracks as landmark targets.
 const FIRST_RUN: u32 = 4;
 
-/// Sends the start-up frame and frames 1 to `last` with face A, each
-/// covered, under a paced harness; face A has runs from [`FIRST_RUN`].
+/// Sends the start-up frame and frames 1 to `last` with face A under a
+/// paced harness; face A has runs from [`FIRST_RUN`]. Up to and including
+/// the hold's first mask (the first frame whose plan draws face A `Mask`)
+/// face A is covered, blurred when not ready, with no camera pixel, and no
+/// frame is reported unmasked. After it (ADR-0004's amendment of
+/// 2026-12-21) the plans are marked; the scripted gate's masks carry no
+/// pose, so the cover cannot draw them: face A's region is sent as the
+/// frame is, live, and the frame is reported unmasked.
 fn followed_through(harness: &mut Harness, last: u32) {
     harness.next();
+    let whole = (face_a().width * face_a().height) as usize;
+    let mut first_mask = None;
     for n in 1..=last {
         let sent = harness.send(n, time_of(n));
-        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+        let unmasked = status_of_frame(harness, n).published_unmasked;
+        if first_mask.is_none() {
+            assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+            assert!(!unmasked, "frame {n}: reported unmasked before a mask");
+            let draws = harness.cover.draws(n);
+            if draws.contains(&RegionDraw::Mask(Slot::First)) {
+                first_mask = Some(n);
+            } else {
+                assert_eq!(draws, [RegionDraw::Blur], "frame {n}: not a blur");
+            }
+            continue;
+        }
+        assert_eq!(sent.policy, PolicyOutput::Covered, "frame {n}: {sent:?}");
+        assert_eq!(sent.fallback, None, "frame {n}");
+        assert_eq!(frame_number(&sent.bytes), Some(n), "frame {n}: stood");
+        assert_eq!(
+            bare_pixels(&sent, n, face_a()),
+            whole,
+            "frame {n}: drawn over"
+        );
+        assert!(unmasked, "frame {n}: not reported unmasked");
     }
     assert_eq!(
         harness.landmarker.crops_of(last).len(),
@@ -4455,12 +4522,15 @@ fn the_frame_on_which_the_landmarker_build_fails_is_neutral() {
 }
 
 /// The detector's faces in the frames of the unavailable-landmarker test:
-/// face A, both faces, nobody, then face A on every other frame.
+/// face A alone to frame 5 (with the hold frame 1 never reaches the
+/// detector, so the tracker confirms A on frame 5, 0.3 s after frame 2),
+/// both faces on frames 6 to 9, nobody on 10 and 11, then face A on every
+/// other frame.
 fn unavailable_faces(n: u32) -> Step {
     match n {
-        ..=4 => one(face_a()),
-        5..=6 => Step::Faces([Some(face_a()), Some(face_b())]),
-        7..=8 => NOTHING,
+        ..=5 => one(face_a()),
+        6..=9 => Step::Faces([Some(face_a()), Some(face_b())]),
+        10..=11 => NOTHING,
         _ if n.is_multiple_of(2) => one(face_a()),
         _ => NOTHING,
     }
@@ -4478,20 +4548,39 @@ fn policies_without_the_hold(faces: fn(u32) -> Step, last: u32) -> Vec<PolicyOut
     sent.map(|sent| sent.policy).collect()
 }
 
-/// The first frame of `unavailable_faces` in which B is detected: beside A,
-/// confirmed and detected, the first detection of an unconfirmed track,
-/// which the candidate rule leaves uncovered in that frame (ADR-0004's
-/// amendment of 2026-12-20).
-fn first_frame_of_b_in_unavailable_faces() -> u32 {
-    let with_b = |n: &u32| matches!(unavailable_faces(*n), Step::Faces([_, Some(_)]));
-    (1..).find(with_b).expect("B in the script")
+/// The faces of `faces`' frame `n`: none for a frame with no face.
+fn faces_of(faces: fn(u32) -> Step, n: u32) -> [Option<garim_core::PixelRect>; 2] {
+    match faces(n) {
+        Step::Faces(faces) => faces,
+        step => panic!("frame {n}: {step:?}"),
+    }
 }
 
+/// `unavailable_faces` as the detector sees them with the hold: frame 1
+/// fails before the detector, so it brings no face.
+fn unavailable_faces_after_the_failing_frame(n: u32) -> Step {
+    if n == 1 {
+        NOTHING
+    } else {
+        unavailable_faces(n)
+    }
+}
+
+/// B is first seen on frame 6, after the frame on which the tracker
+/// confirms A, so it does not count (ADR-0004's second amendment of
+/// 2026-12-20) until the tracker confirms B's own track: wholly bare until
+/// then, blurred from then on, and held after it leaves. A is covered
+/// throughout. The run without the hold is given the same faces, frame 1
+/// empty, so that its tracker confirms A on the same frame.
 #[test]
 fn an_unavailable_landmarker_blurs_every_covered_face_and_is_neutral_only_on_the_failing_frame() {
-    const LAST: u32 = 14;
-    let withheld = first_frame_of_b_in_unavailable_faces();
-    let without = policies_without_the_hold(unavailable_faces, LAST);
+    const LAST: u32 = 17;
+    let frames: Vec<_> = (1..=LAST)
+        .map(|n| (time_of(n), faces_of(unavailable_faces, n)))
+        .collect();
+    let not_counting = frames_of_b_not_counting_in(&frames);
+    assert_eq!(not_counting, 6..9, "B bare on 6 to 8, blurred from 9");
+    let without = policies_without_the_hold(unavailable_faces_after_the_failing_frame, LAST);
     let mut harness = mask_hold(Setup {
         detect: script(unavailable_faces),
         landmarker_builds: script(|_| Some(POSE_FATAL)),
@@ -4510,26 +4599,76 @@ fn an_unavailable_landmarker_blurs_every_covered_face_and_is_neutral_only_on_the
         }
         // Never neutral, also when the face drops out every other frame.
         assert!(!is_neutral(&sent), "frame {n}: {sent:?}");
-        let faces = match unavailable_faces(n) {
-            Step::Faces(faces) => faces,
-            step => panic!("frame {n}: {step:?}"),
-        };
         // As without the hold: faces covered, a lost face held.
         assert_eq!(sent.policy, without[n as usize - 1], "frame {n}");
         assert_eq!(frame_number(&sent.bytes), Some(n));
-        if faces == [None, None] {
-            assert_eq!(bare_pixels(&sent, n, face_a()), 0, "frame {n}");
-        }
-        for face in faces.into_iter().flatten() {
-            let expected = if n == withheld && face == face_b() {
-                pixel_count(face)
-            } else {
-                0
-            };
-            assert_eq!(bare_pixels(&sent, n, face), expected, "frame {n}");
+        assert_eq!(bare_pixels(&sent, n, face_a()), 0, "frame {n}");
+        let b = bare_pixels(&sent, n, face_b());
+        if not_counting.contains(&n) {
+            assert_eq!(b, pixel_count(face_b()), "B wholly bare on frame {n}");
+        } else if n >= not_counting.end && n <= 11 {
+            assert_eq!(b, 0, "B blurred or held on frame {n}");
         }
     }
     assert_eq!(harness.landmarker.builds(), 1);
+    assert_eq!(harness.landmarker.calls(), 0);
+}
+
+/// The script of the unavailable-landmarker test as it was before B was
+/// moved: A alone to frame 4, both faces on frames 5 and 6, nobody on 7
+/// and 8, then A on every other frame.
+fn b_on_the_confirming_frame(n: u32) -> Step {
+    match n {
+        ..=4 => one(face_a()),
+        5..=6 => Step::Faces([Some(face_a()), Some(face_b())]),
+        7..=8 => NOTHING,
+        _ if n.is_multiple_of(2) => one(face_a()),
+        _ => NOTHING,
+    }
+}
+
+/// `b_on_the_confirming_frame` as the detector sees it with the hold.
+fn b_on_the_confirming_frame_after_the_failing_frame(n: u32) -> Step {
+    if n == 1 {
+        NOTHING
+    } else {
+        b_on_the_confirming_frame(n)
+    }
+}
+
+/// Frame 1 fails before the detector, so the tracker confirms A only on
+/// frame 5, the frame B arrives: B is made in the frame that closes the
+/// exemption and counts (ADR-0004's second amendment of 2026-12-20), so
+/// every face is covered and B is held after it leaves. The run without
+/// the hold is given the same faces, frame 1 empty.
+#[test]
+fn an_unavailable_landmarker_blurs_a_face_made_on_the_confirming_frame() {
+    const LAST: u32 = 14;
+    let without =
+        policies_without_the_hold(b_on_the_confirming_frame_after_the_failing_frame, LAST);
+    let mut harness = mask_hold(Setup {
+        detect: script(b_on_the_confirming_frame),
+        landmarker_builds: script(|_| Some(POSE_FATAL)),
+        ..Setup::default()
+    });
+    harness.next();
+    for n in 1..=LAST {
+        let sent = harness.send(n, time_of(n));
+        harness.wait_status(|status| {
+            status.sent == u64::from(n) + 1 && status.inference == InferenceState::Running
+        });
+        if n == 1 {
+            assert!(is_neutral(&sent), "the failing frame: {sent:?}");
+            continue;
+        }
+        assert_eq!(sent.policy, without[n as usize - 1], "frame {n}");
+        for face in faces_of(b_on_the_confirming_frame, n).into_iter().flatten() {
+            assert_eq!(bare_pixels(&sent, n, face), 0, "frame {n}");
+        }
+        if (7..=8).contains(&n) {
+            assert_eq!(bare_pixels(&sent, n, face_b()), 0, "B held on frame {n}");
+        }
+    }
     assert_eq!(harness.landmarker.calls(), 0);
 }
 
@@ -5762,8 +5901,9 @@ fn a_frame_long_after_the_last_followed_one_starts_from_its_detection() {
 // the face is planned masked, and so whether the picture stands. The product
 // answers every face not ready; these tests script the verdicts
 // (`Setup.verdicts`) and read the plans the cover was handed from its probe.
-// The renderer draws a `Mask` region as a blur, so the pixels of a masked
-// face and a blurred one are alike.
+// The scripted gate gives no pose, so the renderer draws a `Mask` region as
+// a blur up to the hold's first mask, and leaves it as the frame after it
+// (ADR-0004's amendment of 2026-12-21).
 
 /// Face A answered ready on its first run, not ready on every other frame:
 /// masked on frame [`FIRST_RUN`], then the policy asks to stand.
@@ -5962,8 +6102,11 @@ fn a_stand_pair_drawn_live_may_be_held() {
     harness.pipeline().set_settings(other);
     let live = harness.send(live_at, time_of(live_at));
     assert!(harness.cover.stand_requested(live_at));
-    assert!(covered(&live, live_at, face_a()), "{live:?}");
-    harness.wait_status(|status| !status.published_stood);
+    // After the hold's first mask (frame 4) face A, not ready, is left as
+    // the frame (ADR-0004's amendment of 2026-12-21).
+    assert!(left_as_the_frame(&live, live_at, face_a()), "{live:?}");
+    let status = harness.wait_status(|status| !status.published_stood);
+    assert!(status.published_unmasked, "not reported unmasked");
     harness.deliver(live_at + 1, time_of(live_at + 1));
     harness.detector.wait_held(1);
     let (again, resent) = harness.next_resent();
@@ -5991,10 +6134,14 @@ fn picture_named(id: std::num::NonZeroU8) -> Settings {
 
 /// A picture picked in the window while one is in use changes the render
 /// settings, so the loop builds a new cover, which has no kept frame: the
-/// frame after the pick is live, with the face that stood covered by the
-/// blur the renderer draws for it, never the kept picture.
+/// frame after the pick is live, never the kept picture. Face A, masked
+/// on the hold's first mask and not ready since, is left as the frame
+/// there and reported unmasked: the closed design's cost 3 ("the picture
+/// cannot stand, and such a face is bare at once, when no kept frame fits:
+/// after a change of the look's settings", ADR-0004's amendment of
+/// 2026-12-21).
 #[test]
-fn a_pick_during_a_stand_blurs_that_face() {
+fn a_pick_during_a_stand_shows_that_face_as_the_frame() {
     use garim_app::artwork::BackgroundPicture;
     let first = BackgroundPicture::default().id();
     let mut harness = Setup {
@@ -6011,8 +6158,9 @@ fn a_pick_during_a_stand_blurs_that_face() {
     let live_at = STOOD + 1;
     let live = harness.send(live_at, time_of(live_at));
     assert!(harness.cover.stand_requested(live_at), "premise");
-    assert!(covered(&live, live_at, face_a()), "{live:?}");
-    harness.wait_status(|status| !status.published_stood);
+    assert!(left_as_the_frame(&live, live_at, face_a()), "{live:?}");
+    let status = harness.wait_status(|status| !status.published_stood);
+    assert!(status.published_unmasked, "not reported unmasked");
 }
 
 #[test]
@@ -6708,29 +6856,43 @@ fn the_hint_says_blurred_when_the_cover_blurred_a_mask() {
 }
 
 /// A gate (a fake one; the product's needs the pose) that says ready on
-/// points no pose fits: the `Mask` region is planned without a pose, and
-/// the cover blurs the whole face and reports it. First, so that a cover
-/// with no shape cannot pass it, the harness's cover is shown to mask a
-/// face that has a pose.
+/// points no pose fits: the `Mask` region is planned without a pose. On
+/// the hold's first mask (frame [`FIRST_RUN`]) the cover blurs the whole
+/// face and reports the blur; after it (ADR-0004's amendment of
+/// 2026-12-21) the cover leaves the face as the frame is and reports it
+/// unmasked, and the window's picture says so. First, so that a cover with
+/// no shape cannot pass it, the harness's cover is shown to mask a face
+/// that has a pose.
 #[test]
-fn a_mask_region_without_a_pose_is_blurred_and_reported() {
+fn a_mask_region_without_a_pose_is_blurred_before_the_first_mask_and_shown_after_it() {
     drop(masked_through_the_first_run(ready_face_setup()));
     let mut harness = mask_hold(Setup {
         verdicts: script(|_| [GateStep::Ready; 2]),
-        ..Setup::default()
+        ..previewed()
     });
-    harness.next();
+    hinted_start(&mut harness);
+    let whole = (face_a().width * face_a().height) as usize;
     for n in 1..=REAL_LAST {
-        let sent = harness.send(n, time_of(n));
-        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
-        if n >= FIRST_RUN {
-            assert_eq!(harness.gate.verdict(n), Verdict::ReadyToStart, "premise");
-            let draws = harness.cover.draws(n);
-            assert_eq!(draws, [RegionDraw::Mask(Slot::First)], "frame {n}: premise");
-            assert!(
-                status_of_frame(&harness, n).published_mask_blurred,
-                "frame {n}"
-            );
+        let (sent, hint) = send_hinted(&mut harness, n, time_of(n));
+        let status = status_of_frame(&harness, n);
+        if n < FIRST_RUN {
+            assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+            continue;
+        }
+        assert_eq!(harness.gate.verdict(n), Verdict::ReadyToStart, "premise");
+        let draws = harness.cover.draws(n);
+        assert_eq!(draws, [RegionDraw::Mask(Slot::First)], "frame {n}: premise");
+        if n == FIRST_RUN {
+            assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+            assert!(status.published_mask_blurred, "frame {n}: not reported");
+            assert!(!status.published_unmasked, "frame {n}");
+            assert_eq!(hint, MaskHint::Blurred, "frame {n}");
+        } else {
+            assert_eq!((sent.policy, sent.fallback), (PolicyOutput::Covered, None));
+            assert_eq!(bare_pixels(&sent, n, face_a()), whole, "frame {n}");
+            assert!(status.published_unmasked, "frame {n}: not reported");
+            assert!(!status.published_mask_blurred, "frame {n}");
+            assert_eq!(hint, MaskHint::Unmasked, "frame {n}");
         }
     }
 }
@@ -7173,6 +7335,130 @@ fn landmarks_absent_while_masked_follow_the_cover_policy() {
     }
 }
 
+/// After the hold's first mask (ADR-0004's amendment of 2026-12-21), a face
+/// the landmark model no longer finds (turned away): the picture stands on
+/// a masked frame for the stand's bound, then the face is sent as the frame
+/// is, not blurred, and the window's picture says it is unmasked.
+#[test]
+fn after_the_first_mask_a_face_turned_away_is_unmasked_not_blurred() {
+    let mut harness = masked_through_the_first_run(Setup {
+        landmarks: script(|n| {
+            if n <= FIRST_RUN {
+                LandmarkStep::Generated(0)
+            } else {
+                LandmarkStep::Absent
+            }
+        }),
+        preview: Preview::On,
+        ..ready_face_setup()
+    });
+    let area = READY_FACE.rect;
+    let whole = (area.width * area.height) as usize;
+    let mut live = Vec::new();
+    for n in FIRST_RUN + 1..=FIRST_RUN + 200 {
+        let (sent, hint) = send_hinted(&mut harness, n, time_of(n));
+        assert!(!is_neutral(&sent), "frame {n}: {sent:?}");
+        if status_of_frame(&harness, n).published_stood {
+            assert!(live.is_empty(), "stood at {n} after a live frame");
+            continue;
+        }
+        assert_eq!(sent.policy, PolicyOutput::Covered, "frame {n}");
+        assert_eq!(bare_pixels(&sent, n, area), whole, "frame {n}: drawn over");
+        assert_eq!(hint, MaskHint::Unmasked, "frame {n}");
+        live.push(n);
+        if live.len() == 3 {
+            break;
+        }
+    }
+    assert_eq!(live.len(), 3, "the stand never ended: {live:?}");
+}
+
+// Every Neutral cause drops the hold and with it its first mask (ADR-0004's
+// amendment of 2026-12-21): after it the ready face is blurred again, never
+// shown as the frame, until a mask is placed anew.
+
+/// The ready face's gate: the product's, except not ready on frames
+/// `FIRST_RUN + 1` to `FIRST_RUN + 4`, so a cause there is followed by
+/// frames with no mask.
+fn not_ready_after_the_first_run(n: u32) -> [GateStep; 2] {
+    if (FIRST_RUN + 1..=FIRST_RUN + 4).contains(&n) {
+        [GateStep::NotReady; 2]
+    } else {
+        [GateStep::Real; 2]
+    }
+}
+
+/// From frame `from`, sends the ready face until its plan draws it `Mask`
+/// again (the hold's next first mask), at most 20 frames. Each frame
+/// before it is neutral or covered (blurred, no camera pixel), and none is
+/// reported unmasked; that frame shows the face masked and is not reported
+/// unmasked either. Returns the number of blurred frames before it.
+fn blurred_until_the_next_first_mask(harness: &mut Harness, from: u32) -> usize {
+    let track = READY_FACE.generate().1;
+    let mut blurred = 0;
+    for n in from..from + 20 {
+        let sent = harness.send(n, time_of(n));
+        // The status counts a frame only after the fake camera has it; `>=`
+        // because a resend may count one more meanwhile.
+        let seen = harness.observer.sent();
+        let status = harness.wait_status(|status| status.sent >= seen);
+        assert!(!status.published_unmasked, "frame {n}: reported unmasked");
+        if is_neutral(&sent) {
+            continue;
+        }
+        if harness
+            .cover
+            .draws(n)
+            .contains(&RegionDraw::Mask(Slot::First))
+        {
+            assert!(masked(&sent, n, &track), "frame {n}: the mask not drawn");
+            return blurred;
+        }
+        assert!(covered(&sent, n, READY_FACE.rect), "frame {n}: {sent:?}");
+        blurred += 1;
+    }
+    panic!("no mask within 20 frames of frame {from}");
+}
+
+#[test]
+fn after_a_landmark_error_the_face_is_blurred_until_the_next_first_mask() {
+    let mut harness = masked_through_the_first_run(Setup {
+        landmarks: script(|n| {
+            if n == FIRST_RUN + 1 {
+                LandmarkStep::Fail(POSE_RETRY)
+            } else {
+                LandmarkStep::Generated(0)
+            }
+        }),
+        verdicts: script(not_ready_after_the_first_run),
+        ..ready_face_setup()
+    });
+    let error = harness.send(FIRST_RUN + 1, time_of(FIRST_RUN + 1));
+    assert!(is_neutral(&error), "{error:?}");
+    let blurred = blurred_until_the_next_first_mask(&mut harness, FIRST_RUN + 2);
+    assert!(blurred > 0, "premise: no frame without a mask");
+}
+
+/// The outcome only. The harness's timeout is the one a backend's reopen
+/// posts (`Harness::fail` → `Publisher::fail`, which ends the capture
+/// generation), so the hold is dropped twice: by `capture_silence`
+/// (`inference.rs`, the timeout arm of `plan_next`) and, on the next frame,
+/// by the new generation's clear in `CoverPolicy::guard`; no single fault
+/// leaves the bit set here. Each mechanism is pinned in `garim-core`:
+/// `capture_silence_drops_the_first_mask_bit` and
+/// `a_new_generation_drops_the_first_mask_bit`.
+#[test]
+fn after_a_capture_timeout_the_face_is_blurred_until_the_next_first_mask() {
+    let mut harness = masked_through_the_first_run(Setup {
+        verdicts: script(not_ready_after_the_first_run),
+        ..ready_face_setup()
+    });
+    harness.fail(TIMEOUT);
+    assert!(is_neutral(&harness.next()));
+    let blurred = blurred_until_the_next_first_mask(&mut harness, FIRST_RUN + 1);
+    assert!(blurred > 0, "premise: no frame without a mask");
+}
+
 // One mask kind per frame (ADR-0025, amendment of 2026-12-13): the gate
 // tests the kind of the settings a frame is planned under, and the output
 // draws that pair with a cover of the same kind, whatever kind is current
@@ -7327,20 +7613,25 @@ fn live_after_a_stand_and(change: fn(&mut Settings)) -> (Sent, MaskHint) {
     let live_at = STOOD + 1;
     let (live, hint) = send_hinted(&mut harness, live_at, time_of(live_at));
     assert!(harness.cover.stand_requested(live_at), "premise");
-    assert!(covered(&live, live_at, face_a()), "{live:?}");
-    harness.wait_status(|status| !status.published_stood);
+    assert!(left_as_the_frame(&live, live_at, face_a()), "{live:?}");
+    let status = harness.wait_status(|status| !status.published_stood);
+    assert!(status.published_unmasked, "not reported unmasked");
     (live, hint)
 }
 
 /// The rebuild drops the kept frame, as a colour change does: the frame
-/// that asks to stand is drawn live with the face blurred, and the hint
-/// says so.
+/// that asks to stand is drawn live, face A left as the frame (the hold's
+/// first mask was placed on frame 4; ADR-0004's amendment of 2026-12-21),
+/// and the hint says so. This also pins that a change of the mask's shape
+/// starts no new hold: the landmarker is not rebuilt for a kind (the kind
+/// travels with each frame to the gate, `inference.rs`
+/// `TrackedFrame::kind`), no neutral frame comes, and so no blur returns.
 #[test]
 fn a_change_of_kind_ends_a_standing_picture_as_a_colour_change_does() {
     let (by_kind, kind_hint) = live_after_a_stand_and(|settings| {
         settings.render.mask_kind = MaskKind::ThreePanel;
     });
-    assert_eq!(kind_hint, MaskHint::Blurred);
+    assert_eq!(kind_hint, MaskHint::Unmasked);
     let (by_colour, colour_hint) = live_after_a_stand_and(|settings| {
         settings.render.colour = OTHER_COLOUR;
     });
@@ -7899,4 +8190,251 @@ fn a_failed_landmark_build_under_covering_off_is_the_neutral_frame() {
     let sent = harness.send(1, time_of(1));
     assert!(is_neutral(&sent), "{sent:?}");
     assert_eq!(harness.landmarker.builds(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// "Show as is" withdrawn while pairs planned under it wait (the keeper's gate
+// of the settings that need the window shown; ADR-0004, the extension of the
+// amendment of 2026-12-13). A pair planned "show as is" is not sent while the
+// loop's face-lost setting is another: checked when the pair is taken
+// and again before it is offered to the preview and published. Nothing is
+// detected, so every frame past the start-up wait is `FaceNotFound` under
+// the setting it was planned with.
+
+const AS_IS: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
+const BLURRED: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+
+/// A harness under "show as is" that detects nothing, with `cover` and
+/// `limits`, and no capture timeout unless a test publishes one: frame 1
+/// (the start-up wait) handed over, then frame 2, 600 ms later, sent bare.
+fn as_is_sent(cover: Script<CoverStep>, limits: Limits, preview: Preview) -> Harness {
+    let mut harness = Setup {
+        detect: script(|_| NOTHING),
+        cover,
+        settings: settings(FaceLostSetting::ShowAsIs),
+        limits,
+        preview,
+        frame_wait: FrameWait::Quiet,
+        ..Setup::default()
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    harness.deliver(1, 0);
+    harness.detector.wait_frame(1);
+    harness.deliver(2, 600);
+    let shown = harness.next_matching(|sent| frame_number(&sent.bytes) == Some(2));
+    assert_eq!(shown.policy, AS_IS, "premise: {shown:?}");
+    // The fake camera has frame 2 before the status counts it, and callers
+    // take a snapshot of the status next.
+    harness.wait_status(|status| status.published == Some(AS_IS));
+    harness
+}
+
+/// [`as_is_sent`] under `limits`; then frame 3 held in its cover's draw
+/// and frame 4 planned under "show as is", the setting changed to the
+/// strong blur, and the cover released: frame 3 is skipped by the check
+/// after its draw and frame 4 by the check before it. The count of two is
+/// also the premise that frame 4 was planned under "show as is".
+fn as_is_skipped_twice(limits: Limits) -> Harness {
+    let hold = script(|n| {
+        if n == 3 {
+            CoverStep::Hold
+        } else {
+            CoverStep::Draw
+        }
+    });
+    let mut harness = as_is_sent(hold, limits, Preview::Off);
+    harness.deliver(3, 700);
+    harness.cover.wait_held(1);
+    harness.deliver(4, 800);
+    harness.detector.wait_frame(4);
+    harness
+        .pipeline()
+        .set_settings(settings(FaceLostSetting::StrongBlur));
+    harness.cover.release();
+    harness.wait_status(|status| status.timing.skipped_as_is == 2);
+    harness
+}
+
+/// Both pairs inside the output limit; neither is sent, both are counted
+/// as "show as is" skips and none as a covering one, and every frame after
+/// the change is the strong blur.
+#[test]
+fn a_pair_planned_as_is_is_not_sent_after_the_setting_changed() {
+    let mut harness = as_is_skipped_twice(PACED);
+    let status = harness.status_now();
+    assert!(status.timing.skipped_as_is >= 1);
+    assert_eq!(status.timing.skipped_not_covering, 0);
+    for n in 5..8 {
+        let sent = harness.send(n, 900 + 100 * u64::from(n - 5));
+        assert_eq!(sent.policy, BLURRED, "frame {n}: {sent:?}");
+        assert_eq!(bare_pixels(&sent, n, whole_frame()), 0, "frame {n}");
+    }
+}
+
+/// THE SECOND CHECK: the cover is held while it draws frame 3 itself, so
+/// the check before the draw read "show as is" and let the pair through;
+/// the setting changes before the draw ends. Frame 3 is composed, and
+/// neither offered to the preview nor sent.
+#[test]
+fn a_pair_taken_before_the_change_is_neither_previewed_nor_published() {
+    let hold = script(|n| {
+        if n == 3 {
+            CoverStep::Hold
+        } else {
+            CoverStep::Draw
+        }
+    });
+    let mut harness = as_is_sent(hold, PACED, Preview::On);
+    assert!(harness.take_preview().is_some(), "premise: a picture");
+    let before = harness.status_now();
+    harness.deliver(3, 700);
+    harness.cover.wait_held(1);
+    harness
+        .pipeline()
+        .set_settings(settings(FaceLostSetting::StrongBlur));
+    harness.cover.release();
+    let after = harness.wait_status(|status| status.timing.skipped_as_is == 1);
+    assert_eq!(after.sent, before.sent, "frame 3 was sent");
+    assert_eq!(after.composed_frames, before.composed_frames + 1);
+    assert!(harness.take_preview().is_none(), "frame 3 was previewed");
+    let sent = harness.send(4, 800);
+    assert_eq!(sent.policy, BLURRED, "{sent:?}");
+}
+
+#[test]
+fn a_pair_planned_as_is_is_sent_while_the_setting_stands() {
+    let mut harness = as_is_sent(script(|_| CoverStep::Draw), PACED, Preview::Off);
+    for n in 3..7 {
+        let sent = harness.send(n, 600 + 100 * u64::from(n - 2));
+        assert_eq!(sent.policy, AS_IS, "frame {n}: {sent:?}");
+        assert_eq!(frame_number(&sent.bytes), Some(n));
+    }
+    assert_eq!(harness.status_now().timing.skipped_as_is, 0);
+}
+
+/// Through the real inference thread: a capture error's pair is planned
+/// neutral whatever the settings, so neither check of the output can match
+/// it, after "show as is" or after covering off; it is sent neutral at once
+/// and counted as no skip.
+#[test]
+fn a_capture_error_pair_is_planned_neutral_after_show_as_is_and_after_covering_off() {
+    let runs = [
+        (
+            settings(FaceLostSetting::ShowAsIs),
+            settings(FaceLostSetting::StrongBlur),
+            AS_IS,
+        ),
+        (
+            covering(Covering::Off),
+            covering(Covering::On),
+            PolicyOutput::NotCovering,
+        ),
+    ];
+    for (bare, then, policy) in runs {
+        let mut harness = Setup {
+            detect: script(|_| NOTHING),
+            settings: bare,
+            frame_wait: FrameWait::Quiet,
+            ..Setup::default()
+        }
+        .start();
+        assert!(is_neutral(&harness.next()));
+        harness.send(1, 0);
+        assert_eq!(harness.send(2, 600).policy, policy, "premise");
+        harness.pipeline().set_settings(then);
+        harness.fail(NOT_FOUND);
+        let sent = harness.next();
+        assert!(is_neutral(&sent), "{policy:?}: {sent:?}");
+        let timing = harness.status_now().timing;
+        assert_eq!(
+            (timing.skipped_as_is, timing.skipped_not_covering),
+            (0, 0),
+            "{policy:?}"
+        );
+    }
+}
+
+/// The covering rule's two skips are counted as covering skips, and none
+/// as a "show as is" one.
+#[test]
+fn a_covering_skip_is_counted_as_a_covering_skip() {
+    let harness = switched_on_while_frame_k_waits();
+    let status = harness.wait_status(|status| status.timing.skipped_not_covering == 2);
+    assert_eq!(status.timing.skipped_as_is, 0);
+}
+
+/// After the skips the next pair, inside the output limit, is sent at once:
+/// the very next frame sent is frame 5's strong blur (whose blur leaves no
+/// frame tag to read), not the neutral frame.
+#[test]
+fn after_an_as_is_skip_the_next_pair_is_sent_without_a_neutral_frame_when_it_comes_within_the_output_limit()
+ {
+    let mut harness = as_is_skipped_twice(PACED);
+    let sent = harness.send(5, 900);
+    assert!(!is_neutral(&sent), "{sent:?}");
+    assert_eq!(sent.policy, BLURRED);
+}
+
+/// With no new pair, the output holds nothing after the skips and sends
+/// the neutral frame itself at the output limit, not the bare frame again.
+#[test]
+fn after_an_as_is_skip_the_neutral_frame_is_sent_when_it_does_not() {
+    let mut harness = as_is_skipped_twice(WATCHDOG);
+    harness.skip_sent();
+    let before = harness.status_now().sent;
+    let (sent, resent) = harness.next_resent();
+    assert!(is_neutral(&sent) && !resent, "{sent:?}");
+    let status = harness.wait_status(|status| status.sent > before);
+    assert_eq!(status.neutral_cause, Some(NeutralCause::NoPairInTime));
+    assert_eq!(status.timing.skipped_as_is, 2);
+}
+
+/// The mandatory "model returns nothing" case under the settings the gate
+/// hands a loop (the strong blur in place of "show as is"): restates the
+/// cover policy's existing behaviour under the handed settings. The whole
+/// frame is blurred, never the camera picture.
+#[test]
+fn handed_settings_follow_cover_policy_when_model_returns_nothing() {
+    let mut harness = as_is_sent(script(|_| CoverStep::Draw), PACED, Preview::Off);
+    harness
+        .pipeline()
+        .set_settings(settings(FaceLostSetting::StrongBlur));
+    let sent = harness.send(3, 700);
+    assert_eq!(sent.policy, BLURRED, "{sent:?}");
+    assert_eq!(bare_pixels(&sent, 3, whole_frame()), 0);
+}
+
+/// The mandatory "model errors or reports a timeout" case under the handed
+/// settings: the neutral frame at once, restating existing behaviour.
+#[test]
+fn handed_settings_send_neutral_frame_when_model_errors_or_times_out() {
+    let detect_error = StageError {
+        stage: Stage::Detect,
+        recovery: Recovery::Retry,
+    };
+    let mut harness = Setup {
+        detect: script(move |n| {
+            if n == 3 {
+                Step::Fail(detect_error)
+            } else {
+                NOTHING
+            }
+        }),
+        settings: settings(FaceLostSetting::ShowAsIs),
+        frame_wait: FrameWait::Quiet,
+        ..Setup::default()
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    harness.send(1, 0);
+    assert_eq!(harness.send(2, 600).policy, AS_IS, "premise");
+    harness
+        .pipeline()
+        .set_settings(settings(FaceLostSetting::StrongBlur));
+    let sent = harness.send(3, 700);
+    assert!(is_neutral(&sent), "{sent:?}");
+    harness.fail(StageError::capture(CaptureErrorKind::Timeout));
+    let sent = harness.next();
+    assert!(is_neutral(&sent), "a capture timeout: {sent:?}");
 }
