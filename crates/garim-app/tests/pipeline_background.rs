@@ -1881,7 +1881,9 @@ fn a_face_stays_covered_through_the_switch() {
 
 /// The effect switched off and on while a preparation is held, the
 /// preparation returning before the on or after it: either way the stream
-/// ends on the multiclass model, with at most two preparations.
+/// ends on the multiclass model, with at most two preparations once the
+/// off's drop has been taken (no test lets the first preparation return
+/// while that drop still waits: that order is the drop's stated limit).
 #[test]
 fn a_quick_off_and_on_during_a_preparation_ends_on_multiclass() {
     for release_before_on in [false, true] {
@@ -1897,8 +1899,15 @@ fn a_quick_off_and_on_during_a_preparation_ends_on_multiclass() {
         step(&mut harness, 1);
         harness.preparation.wait_held(1);
         step(&mut harness, 2);
+        // A segmenter built before the off, so that "nothing alive" below
+        // can only mean the off's drop was taken.
+        harness.segmenter.wait_built(1);
         effect(&harness, false);
         step(&mut harness, 3);
+        // The off's drop must be taken before the next switch-on: taken
+        // later, it empties what was prepared for that switch-on (the
+        // drop's stated limit) and a third preparation follows.
+        harness.segmenter.wait_alive(0);
         if release_before_on {
             harness.preparation.release();
         }
@@ -1928,6 +1937,9 @@ fn off_then_the_preparation_ends_then_on_prepares_again() {
     step(&mut harness, 1);
     harness.preparation.wait_held(1);
     step(&mut harness, 2);
+    // A segmenter built before the off, so that the first "nothing alive"
+    // below can only mean the off's drop was taken.
+    harness.segmenter.wait_built(1);
     effect(&harness, false);
     step(&mut harness, 3);
     // The off edge's drop of the landscape segmenter; then the prepared
