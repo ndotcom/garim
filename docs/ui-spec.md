@@ -1213,6 +1213,13 @@ edge, which is where the badge is.)
   recorded before Garim's own start reads as not installed, with 지금 설치.
   (Worded by the UI lane; entered by the coordinator on 2026-12-23;
   strings are drafts; wording to be reviewed by the maintainer.)
+- **The Version screen's line for a downloaded update (#936).** On Windows
+  the Version screen's line for a downloaded update names the press first
+  and, only where Garim would start that version by itself, the attempt at
+  the next opening of its window; for a version already tried or skipped,
+  and after a failed fetch of one, it names the press alone. (Worded by
+  the UI lane; entered by the coordinator on 2026-12-23; strings are
+  drafts; wording to be reviewed by the maintainer.)
 
 ### 4.6 A copy that cannot update itself (macOS)
 
