@@ -1624,14 +1624,16 @@ guided filter), a draft. Limits of the measurement: ten clips of 30 s;
 looked at by the UI lane, the coordinator and, for the choice, the
 maintainer; none is kept in the repository.
 
-## Amendment, 2026-12-23 (proposed): the blur backdrop is made without the person (centre-fill)
+## Amendment, 2026-12-23: the blur backdrop is made without the person (centre-fill)
 
-Status of this amendment: proposed. The measured places were entered on
-2026-12-23 (marked "measured" below). It is accepted, and product code
-merges, when the maintainer has said whether the frames' reading of the
-multiclass model's flicker stands for the look in motion or they look at
-the kept films themselves (below), and has accepted the time the change costs (it is over the bench
-skill's 3 % line on three rows, and under every budget).
+Status of this amendment: accepted on 2026-12-24. The measured places were
+entered on 2026-12-23 and read again by readers who did not write them.
+The maintainer, 2026-12-24, asked whether the time the change costs is
+accepted (0.3 to 0.5 ms a frame under 배경 흐림, over the bench skill's 3 %
+line on three rows, under every budget): "응"; and of the side-by-side
+films of the multiclass model's two worst clips (the old build left, this
+form right), which they watched: "확인했어 꽤 괜찮네". So the look in
+motion was made by a person's eye at speed as well as read by frames.
 
 ### What was wrong
 
@@ -1799,7 +1801,8 @@ repeats or travels along the outline in either build; six consecutive
 frames beside the head, enlarged: the old build's dark wedge changes shape
 from frame to frame, this form's place is even. Limits: frames, not a film
 at speed; two clips, one run each; the replay's path, not Garim's window.
-Side-by-side films are kept in scratch for an eye at speed.
+Side-by-side films were kept in scratch for an eye at speed; the
+maintainer watched them on 2026-12-24 (status, above).
 
 ### Considered
 
