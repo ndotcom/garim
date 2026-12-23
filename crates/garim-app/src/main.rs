@@ -996,20 +996,35 @@ mod tests {
         texts
     }
 
-    /// Every `.rs` file under `src` that is not a whole test file
-    /// (`tests.rs`, anything under a `tests` directory, `test_log.rs`), as
-    /// its path from `src` with `/` separators and its text. A walk of the
-    /// directory, so a new file is seen without being listed.
+    /// Every `.rs` file under the app's `src` and then under
+    /// `garim-vision`'s, that is not a whole test file (`tests.rs`,
+    /// anything under a `tests` directory, `test_log.rs`), as its path from
+    /// its `src` with `/` separators (`garim-vision/` before the vision
+    /// crate's) and its text. A walk of the directories, so a new file is
+    /// seen without being listed.
     fn product_sources() -> Vec<(String, String)> {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut pending = vec![src.clone()];
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = sources_under(&manifest.join("src"), "");
+        let vision = manifest.join("../garim-vision/src");
+        // A missing crate would make the scan pass on nothing.
+        assert!(
+            vision.is_dir(),
+            "garim-vision's sources are not at {vision:?}"
+        );
+        files.extend(sources_under(&vision, "garim-vision/"));
+        files
+    }
+
+    /// `product_sources` for one `src` directory, each name after `prefix`.
+    fn sources_under(src: &std::path::Path, prefix: &str) -> Vec<(String, String)> {
+        let mut pending = vec![src.to_path_buf()];
         let mut files = Vec::new();
         while let Some(path) = pending.pop() {
             if path.is_dir() {
                 pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
                 continue;
             }
-            let relative = path.strip_prefix(&src).unwrap();
+            let relative = path.strip_prefix(src).unwrap();
             let parts: Vec<String> = relative
                 .components()
                 .map(|part| part.as_os_str().to_string_lossy().into_owned())
@@ -1017,7 +1032,8 @@ mod tests {
             let name = parts.last().unwrap().as_str();
             let test_file = name == "tests.rs" || name == "test_log.rs";
             if name.ends_with(".rs") && !test_file && !parts.iter().any(|p| p == "tests") {
-                files.push((parts.join("/"), std::fs::read_to_string(&path).unwrap()));
+                let shown = format!("{prefix}{}", parts.join("/"));
+                files.push((shown, std::fs::read_to_string(&path).unwrap()));
             }
         }
         files
@@ -1160,9 +1176,10 @@ mod tests {
     /// in the walker's whitespace-free form, by file, with the number of
     /// arguments that match exactly (a new use, or an entry no longer used,
     /// fails). Each type was opened and holds only Garim's own fieldless or
-    /// numeric types, or an I/O error's `ErrorKind` (fieldless, no path). A
-    /// new entry is argued for in the same way: its type opened, its
-    /// contents named here.
+    /// numeric types, or an I/O error's `ErrorKind` (fieldless, no path), or
+    /// `ort::ErrorCode` (fieldless at the pinned `ort` version; looked at
+    /// again when `ort` is raised). A new entry is argued for in the same
+    /// way: its type opened, its contents named here.
     const DEBUG_ALLOWED: &[(&str, &str, usize)] = &[
         // `io::ErrorKind`: fieldless.
         ("install.rs", "kind=?error.kind()", 1),
@@ -1262,6 +1279,12 @@ mod tests {
             "matte_runs_1=?after.timing.matte_runs[1]",
             1,
         ),
+        // `InferenceError` (`garim-vision`'s `decode.rs`): fieldless.
+        ("garim-vision/yunet.rs", "?reason", 1),
+        ("garim-vision/landmarks.rs", "?reason", 1),
+        // `ort::ErrorCode`: fieldless; a variant's name, never the
+        // runtime's text.
+        ("garim-vision/yunet.rs", "?code", 1),
     ];
 
     /// What is wrong with `call` (on its original spacing) in `file`, if
@@ -1309,6 +1332,9 @@ mod tests {
     /// it says; a plain field named like an error is refused (a `&dyn
     /// Error` passed plainly prints its whole source chain).
     ///
+    /// It reads `garim-vision`'s sources too: their lines are shown in the
+    /// app's log as its own are.
+    ///
     /// Not covered: other plain fields (left to review), `println!` and
     /// `eprintln!`, `#[instrument(err)]` and `#[instrument]`'s fields,
     /// `Span::record`, and a macro of the crate's own that wraps a log call
@@ -1332,8 +1358,16 @@ mod tests {
                 }
             }
         }
-        // These files mark a `#[cfg(test)]` item before real log calls.
-        for file in ["window/controls.rs", "platform/mod.rs", "i18n.rs"] {
+        // These files mark a `#[cfg(test)]` item before real log calls, or
+        // are the vision crate's files that log: a walk that missed them
+        // would pass on nothing.
+        for file in [
+            "window/controls.rs",
+            "platform/mod.rs",
+            "i18n.rs",
+            "garim-vision/yunet.rs",
+            "garim-vision/landmarks.rs",
+        ] {
             assert!(seen.get(file).is_some_and(|&n| n >= 1), "{file}: {seen:?}");
         }
         for &(file, argument, count) in DEBUG_ALLOWED {
