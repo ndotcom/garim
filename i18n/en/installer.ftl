@@ -5,6 +5,10 @@
 # { $names } (the programs found holding Garim's files) in
 # installer-in-use-named and installer-in-use-named-more, once each.
 # installer-registration-failed is appended to the installer's own error.
+# installer-needs-x64 and installer-needs-arm64, one per Setup, replace
+# Inno Setup's own sentence for a computer that Setup refuses before it
+# starts (the wrong processor, a 32-bit Windows, or a Windows older than
+# the least it supports).
 
 # draft (Windows installer): not yet confirmed by the maintainer
 installer-no-close-applications = Garim's Setup does not close other programs. Run it again without the option (/CLOSEAPPLICATIONS) or settings file that tells it to close them.
@@ -24,6 +28,10 @@ installer-downgrade = A newer version of Garim is already installed. Remove it f
 installer-wrong-directory = Garim installs only into its own folder under Program Files.
 # draft (Windows installer): not yet confirmed by the maintainer
 installer-directory-not-safe = The Garim folder has unusual permissions. Remove the folder and run Setup again.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-needs-x64 = Garim's Setup needs 64-bit Windows 10 version 21H2 or later on an Intel or AMD processor (x64). This computer does not meet that.
+# draft (Windows installer): not yet confirmed by the maintainer
+installer-needs-arm64 = Garim's Setup for Arm needs Windows 11 on an Arm processor (ARM64). This computer does not meet that.
 # draft (Windows installer): not yet confirmed by the maintainer
 installer-registration-failed = See the README if this version of Garim is not signed.
 # draft (Windows installer): not yet confirmed by the maintainer
