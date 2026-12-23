@@ -182,6 +182,19 @@ the lanes, the paths each owns and the session that holds each.
   request. A guest still belongs to its lane, and nothing of this
   reaches the Mac host beyond what is said above: no password of the
   maintainer's or of the Mac is ever handled.
+- Inside a test guest a session may fetch Garim's own published
+  release files through the guest's browser and start them there,
+  without asking the maintainer again (maintainer, 2026-12-23, asked
+  to allow it in the Windows lane's session: "세션에 허락 안하고 내가
+  그냥 허락할게 문서 바꿔"). This is their standing word for that
+  download and nothing wider: only a file attached to a release of
+  `github.com/ndotcom/garim`, fetched from that release's public
+  address; its SHA-256 is compared with the one the release run
+  printed before it is started; a consent prompt is answered by a
+  click, a password prompt is cancelled at once; what was fetched and
+  what was left installed is recorded where the run is reported. Any
+  other download through a browser stays under the session's own
+  rules.
 
 ## Review
 
