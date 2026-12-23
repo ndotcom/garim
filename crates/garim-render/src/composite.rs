@@ -15,6 +15,15 @@
 //! weight is 0 takes the background's value and no camera value, one whose
 //! weight is 255 the person's. Alpha is written 0xFF.
 //!
+//! Under 흐림 with a matte the backdrop is the strong blur made without the
+//! person (centre-fill): in each box pass a small texel's tap counts by how
+//! much of its tile is background, by the mean of the very alpha this blend
+//! uses over the tile, and the weight the taps lack goes to the centre
+//! texel, so the person's colour is not smeared outward. Background
+//! enclosed by the person is blurred only by its tile mean and the
+//! up-scaling. A blurred person (`FaceNotFound(StrongBlur)`) takes the
+//! whole strong blur.
+//!
 //! Without a matte only the background is drawn (ADR-0028, item 4):
 //! the whole frame strongly blurred, or the picture alone.
 //!
@@ -23,7 +32,7 @@
 
 use garim_core::{Frame, FrameBuffer, FrameMut, FrameSize, Matte, PixelFormat, StageError};
 
-use crate::blur::StrongBlur;
+use crate::blur::{StrongBlur, tile_grid};
 use crate::frame_cover::RETRY;
 
 /// The width, in weights, of the landscape segmentation model's matte
@@ -40,6 +49,13 @@ pub const MATTE_HEIGHT: usize = 144;
 /// size is refused (`Err`, the neutral frame; see `checked`).
 pub const MATTE_SIZES: [(usize, usize); 2] = [(MATTE_WIDTH, MATTE_HEIGHT), (256, 256)];
 
+/// How many small texels the person is grown by (a 3 x 3 minimum of the
+/// tile weights, this many times) before the blur backdrop is drawn: 0, 1
+/// or 2, the value the measurement of ADR-0028's proposed centre-fill
+/// amendment chooses. Each step keeps one more tile round the person out
+/// of the backdrop's blur (16 px at 720p).
+pub(crate) const GROW: usize = 0;
+
 /// The one width of [`MATTE_SIZES`].
 const SIZES_WIDTH: usize = MATTE_SIZES[0].0;
 const _: () = assert!(
@@ -55,11 +71,205 @@ struct Tap {
     weight: u8,
 }
 
+/// For each tile of the blur's small plane along one axis: which matte
+/// indices its frame positions read and how much, by the blend's own taps.
+/// Geometry of the frame and a matte size only; no matte content.
+struct Spans {
+    tiles: Box<[Span]>,
+    /// Every tile's sums, one after another (unit 1/256).
+    sums: Box<[u32]>,
+}
+
+/// One tile of [`Spans`]: the first matte index it reads, where its sums
+/// begin in [`Spans::sums`], how many there are, and how many frame
+/// positions the tile has. Its sums add up to `256 * positions`.
+#[derive(Clone, Copy, Debug)]
+struct Span {
+    first: u16,
+    at: u32,
+    len: u16,
+    positions: u16,
+}
+
+impl Spans {
+    /// The spans of `frame_len` positions in tiles of `factor`, read from
+    /// a matte `matte_len` long through [`taps`]: each position gives
+    /// `256 - weight` to its low index and `weight` to the next, folded
+    /// onto the last index as [`weights_of_row`] folds it. `None` when a
+    /// count does not fit its field.
+    fn new(frame_len: usize, matte_len: usize, factor: usize) -> Option<Spans> {
+        let taps = taps(frame_len, matte_len);
+        let mut tiles = Vec::new();
+        let mut sums = Vec::new();
+        for tile in taps.chunks(factor.max(1)) {
+            let low = |tap: &Tap| usize::from(tap.low);
+            let high = |tap: &Tap| (low(tap) + 1).min(matte_len.saturating_sub(1));
+            let first = tile.iter().map(low).min()?;
+            let last = tile.iter().map(high).max()?;
+            let at = sums.len();
+            sums.resize(at + last + 1 - first, 0u32);
+            for tap in tile {
+                let weight = u32::from(tap.weight);
+                sums[at + low(tap) - first] += 256 - weight;
+                sums[at + high(tap) - first] += weight;
+            }
+            debug_assert_eq!(sums[at..].iter().sum::<u32>() as usize, 256 * tile.len());
+            tiles.push(Span {
+                first: u16::try_from(first).ok()?,
+                at: u32::try_from(at).ok()?,
+                len: u16::try_from(last + 1 - first).ok()?,
+                positions: u16::try_from(tile.len()).ok()?,
+            });
+        }
+        Some(Spans {
+            tiles: tiles.into_boxed_slice(),
+            sums: sums.into_boxed_slice(),
+        })
+    }
+
+    /// The sums of `span`, empty if it is not one of these spans'.
+    fn sums_of(&self, span: &Span) -> &[u32] {
+        let at = span.at as usize;
+        self.sums
+            .get(at..at + usize::from(span.len))
+            .unwrap_or_default()
+    }
+}
+
+/// The weight of every tile of the blur's small plane: how much of the
+/// tile is background by the frame's matte, 0..=255. Filled for one draw
+/// and zeroed after it (`Mixer::draw`), so no outline of a matte outlives
+/// the draw that read it.
+pub(crate) struct TileWeights {
+    /// `small_width * small_height` weights, row-major.
+    weights: Box<[u8]>,
+    /// The second buffer of the 3 x 3 minimum; same length.
+    other: Box<[u8]>,
+    small_width: usize,
+    /// Per tile column: the matte columns it reads and their tap sums.
+    columns: Spans,
+    /// Per tile row, one table per size of [`MATTE_SIZES`], in its order.
+    rows: [Spans; 2],
+}
+
+impl TileWeights {
+    /// The weights and spans for frames of `width` x `height`, on the
+    /// blur's own grid ([`tile_grid`]). `None` when a size overflows.
+    pub(crate) fn new(width: usize, height: usize) -> Option<TileWeights> {
+        let (factor, small_width, small_height) = tile_grid(width, height)?;
+        let [(_, landscape), (_, square)] = MATTE_SIZES;
+        let len = small_width.checked_mul(small_height)?;
+        Some(TileWeights {
+            weights: vec![0; len].into_boxed_slice(),
+            other: vec![0; len].into_boxed_slice(),
+            small_width,
+            columns: Spans::new(width, SIZES_WIDTH, factor)?,
+            rows: [
+                Spans::new(height, landscape, factor)?,
+                Spans::new(height, square, factor)?,
+            ],
+        })
+    }
+
+    /// Fills the weights from `matte`, whose size is `MATTE_SIZES[size_index]`
+    /// (the caller has `checked` it): each tile's weight is 255 minus the
+    /// exact mean, over the tile's frame pixels, of the matte scaled as the
+    /// blend scales it, rounded half up. A byte the matte lacks counts as
+    /// background (the whole blur's behaviour for that tile), never a panic.
+    pub(crate) fn fill(&mut self, matte: &Matte, size_index: usize, grow: usize) {
+        self.fill_means(matte, size_index);
+        for _ in 0..grow {
+            self.grow_person();
+        }
+    }
+
+    /// The person grown by one small texel: each weight the least of its
+    /// 3 x 3 neighbourhood (edges clamped), through the other buffer, never
+    /// in place.
+    fn grow_person(&mut self) {
+        let (width, height) = (self.small_width, self.weights().2);
+        for (t, out) in self.other.iter_mut().enumerate() {
+            let (x, y) = (t % width, t / width);
+            let near = |c: usize, len: usize| c.saturating_sub(1)..=(c + 1).min(len - 1);
+            *out = near(y, height)
+                .flat_map(|r| near(x, width).map(move |c| r * width + c))
+                .map(|i| self.weights[i])
+                .min()
+                .unwrap_or(255);
+        }
+        std::mem::swap(&mut self.weights, &mut self.other);
+    }
+
+    /// The weights before growing; see [`TileWeights::fill`].
+    fn fill_means(&mut self, matte: &Matte, size_index: usize) {
+        let Some(rows) = self.rows.get(size_index) else {
+            self.weights.fill(255);
+            return;
+        };
+        let alpha = matte.alpha();
+        let width = matte.width();
+        let at = |r: usize, c: usize| u64::from(alpha.get(r * width + c).copied().unwrap_or(0));
+        let lines = self.weights.chunks_exact_mut(self.small_width.max(1));
+        for (row, line) in rows.tiles.iter().zip(lines) {
+            for (column, weight) in self.columns.tiles.iter().zip(line.iter_mut()) {
+                let mut num = 0u64;
+                for (j, &r) in rows.sums_of(row).iter().enumerate() {
+                    let matte_row = usize::from(row.first) + j;
+                    let across: u64 = (self.columns.sums_of(column).iter().enumerate())
+                        .map(|(i, &c)| u64::from(c) * at(matte_row, usize::from(column.first) + i))
+                        .sum();
+                    num += u64::from(r) * across;
+                }
+                let den = 256 * u64::from(row.positions) * 256 * u64::from(column.positions);
+                let mean = (num + den / 2) / den.max(1);
+                *weight = 255 - mean.min(255) as u8;
+            }
+        }
+    }
+
+    /// The weights, with the plane's width and height.
+    fn weights(&self) -> (&[u8], usize, usize) {
+        let height = self.weights.len() / self.small_width.max(1);
+        (&self.weights, self.small_width, height)
+    }
+
+    /// Both buffers zeroed.
+    fn clear(&mut self) {
+        self.weights.fill(0);
+        self.other.fill(0);
+    }
+}
+
+/// For a measuring tool only, on a measuring branch that is never merged:
+/// the blur backdrop of `frame` drawn as `Mixer::draw` draws it under 흐림
+/// with `matte` and the camera person, with the person grown by `grow`
+/// small texels in place of [`GROW`], into every pixel of `out`. Builds its
+/// buffers on every call (it allocates). `Err` (stage `Render`, `Retry`)
+/// when `matte` is not of [`MATTE_SIZES`], a size overflows, or a row of
+/// `frame` or `out` is missing.
+#[doc(hidden)]
+pub fn weighted_backdrop(
+    frame: &Frame<'_>,
+    matte: &Matte,
+    grow: usize,
+    out: &mut FrameMut<'_>,
+) -> Result<(), StageError> {
+    let index = size_index(matte).ok_or(RETRY)?;
+    let width = usize::try_from(frame.size().width()).map_err(|_| RETRY)?;
+    let height = usize::try_from(frame.size().height()).map_err(|_| RETRY)?;
+    let mut tiles = TileWeights::new(width, height).ok_or(RETRY)?;
+    let mut blur = StrongBlur::new(width, height).ok_or(RETRY)?;
+    tiles.fill(matte, index, grow);
+    blur.draw_weighted(frame, tiles.weights(), out)
+}
+
 /// What is drawn behind the person. No `Debug`: it would print the
 /// picture's bytes.
 #[derive(Clone, Copy)]
 pub(crate) enum Backdrop<'a> {
-    /// The camera picture strongly blurred.
+    /// The camera picture strongly blurred: without the person where a
+    /// matte says person and the person is the camera (centre-fill), the
+    /// whole strong blur otherwise.
     Blur,
     /// A picture of the frame's size, tightly packed BGRA, alpha 0xFF.
     Picture(&'a [u8]),
@@ -98,6 +308,8 @@ struct Mixer {
     alpha_row: Box<[u8]>,
     /// One frame row of the solid backdrop.
     solid_row: Box<[u8]>,
+    /// The blur backdrop's tile weights, zero between draws.
+    tiles: TileWeights,
 }
 
 /// `matte` as given, after checking its size against the column and row
@@ -112,7 +324,7 @@ pub(crate) fn checked(matte: Option<&Matte>) -> Result<Option<&Matte>, StageErro
 }
 
 /// Which of [`MATTE_SIZES`] `matte` has, if any.
-fn size_index(matte: &Matte) -> Option<usize> {
+pub(crate) fn size_index(matte: &Matte) -> Option<usize> {
     let size = (matte.width(), matte.height());
     MATTE_SIZES.iter().position(|&s| s == size)
 }
@@ -130,6 +342,7 @@ impl Composite {
             matte_row: vec![0; SIZES_WIDTH].into_boxed_slice(),
             alpha_row: vec![0; width].into_boxed_slice(),
             solid_row: vec![0; width.checked_mul(4)?].into_boxed_slice(),
+            tiles: TileWeights::new(width, height)?,
         };
         Some(Composite {
             scratch: FrameBuffer::new(PixelFormat::Bgra8, size).ok()?,
@@ -185,7 +398,20 @@ impl Mixer {
         let Some(matte) = checked(matte)? else {
             return self.draw_backdrop(backdrop, frame, blur, out);
         };
-        if person == Person::Blurred || matches!(backdrop, Backdrop::Blur) {
+        // The camera person over the blur: the backdrop is blurred without
+        // the person (each tap weighted by its tile's background), so no
+        // glow of the person's colour reaches the background. A blurred
+        // person shares the one `blurred` buffer with the backdrop, so it
+        // takes the whole strong blur, never tile means.
+        if person != Person::Blurred && matches!(backdrop, Backdrop::Blur) {
+            let index = size_index(matte).ok_or(RETRY)?;
+            self.tiles.fill(matte, index, GROW);
+            let drawn =
+                blur.draw_weighted(frame, self.tiles.weights(), &mut self.blurred.frame_mut());
+            // Unconditional, so no error path inside the blur keeps the outline.
+            self.tiles.clear();
+            drawn?;
+        } else if person == Person::Blurred || matches!(backdrop, Backdrop::Blur) {
             blur.draw(frame, &mut self.blurred.frame_mut())?;
         }
         if let Backdrop::Solid(pixel) = backdrop {
@@ -540,6 +766,378 @@ mod tests {
                     .to_vec()
             })
             .collect()
+    }
+
+    /// The frame sizes the tile tests run on: 16:9, 4:3, a factor of 13
+    /// whose last tile is 10 wide and 1 high, an odd factor with a partial
+    /// last column, and one pixel.
+    const TILE_FRAMES: [(usize, usize); 5] =
+        [(1280, 720), (640, 480), (1024, 768), (161, 90), (1, 1)];
+
+    /// Every tile's tap sums, along either axis and for either matte size,
+    /// add up to 256 per frame position it has: the blend's own taps, the
+    /// fold at the last index included, each weigh 256ths.
+    #[test]
+    fn a_tiles_tap_sums_add_up_to_256_per_position() {
+        for (width, height) in TILE_FRAMES {
+            let (factor, small_width, small_height) = tile_grid(width, height).unwrap();
+            let mut axes = vec![(width, SIZES_WIDTH, small_width)];
+            axes.extend(MATTE_SIZES.map(|(_, rows)| (height, rows, small_height)));
+            for (frame_len, matte_len, tiles) in axes {
+                let spans = Spans::new(frame_len, matte_len, factor).unwrap();
+                assert_eq!(spans.tiles.len(), tiles, "{width} x {height}");
+                let mut positions = 0;
+                for (t, span) in spans.tiles.iter().enumerate() {
+                    let expected = (frame_len - t * factor).min(factor);
+                    assert_eq!(usize::from(span.positions), expected, "tile {t}");
+                    let sum: u32 = spans.sums_of(span).iter().sum();
+                    assert_eq!(sum, 256 * u32::from(span.positions), "tile {t}");
+                    assert!(usize::from(span.first) + usize::from(span.len) <= matte_len);
+                    positions += expected;
+                }
+                assert_eq!(positions, frame_len, "{width} x {height}");
+            }
+        }
+    }
+
+    /// A tile's sums put each position's two taps where `taps` puts them:
+    /// frame column 7 of 1280 reads matte column 1 with 102/256 of column
+    /// 2, so with factor 16 tile 0 gives index 1 at least 256 - 102 and
+    /// index 2 at least 102.
+    #[test]
+    fn a_tiles_sums_are_the_taps_of_its_positions() {
+        let (factor, _, _) = tile_grid(1280, 720).unwrap();
+        let spans = Spans::new(1280, SIZES_WIDTH, factor).unwrap();
+        let tile = spans.tiles[0];
+        assert_eq!(tile.first, 0);
+        let mut expected = vec![0u32; usize::from(tile.len)];
+        for tap in &taps(1280, SIZES_WIDTH)[..factor] {
+            let low = usize::from(tap.low);
+            expected[low] += 256 - u32::from(tap.weight);
+            expected[(low + 1).min(SIZES_WIDTH - 1)] += u32::from(tap.weight);
+        }
+        assert_eq!(spans.sums_of(&tile), &expected[..]);
+    }
+
+    /// The tile weights of a frame of `width` x `height` for `matte`,
+    /// grown `grow` times, as a plane `small_width` wide.
+    fn tile_weights_of(
+        (width, height): (usize, usize),
+        matte: &Matte,
+        grow: usize,
+    ) -> (Vec<u8>, usize) {
+        let mut tiles = TileWeights::new(width, height).unwrap();
+        tiles.fill(matte, size_index(matte).unwrap(), grow);
+        let (weights, small_width, small_height) = tiles.weights();
+        assert_eq!(weights.len(), small_width * small_height);
+        (weights.to_vec(), small_width)
+    }
+
+    /// A matte of `size` whose weights are `alpha(column, row)`.
+    fn matte_of(size: (usize, usize), alpha: impl Fn(usize, usize) -> u8) -> Matte {
+        let mut matte = Matte::new(size.0, size.1).unwrap();
+        for (i, weight) in matte.alpha_mut().iter_mut().enumerate() {
+            *weight = alpha(i % size.0, i / size.0);
+        }
+        matte
+    }
+
+    /// The step of the fixtures: matte indices up to 120 background, from
+    /// 121 person. A frame 160 long reads index `1.6 p`, so its position
+    /// 75 reads index 120 exactly and position 76 reads 121.6; with factor
+    /// 2 tile 38 begins at position 76.
+    fn step(index: usize) -> u8 {
+        if index <= 120 { 0 } else { 255 }
+    }
+
+    #[test]
+    fn an_all_255_matte_gives_weight_0_and_an_all_zero_matte_255() {
+        for frame in TILE_FRAMES {
+            for size in MATTE_SIZES {
+                for (alpha, weight) in [(255, 0), (0, 255)] {
+                    let (weights, _) = tile_weights_of(frame, &matte_of(size, |_, _| alpha), 0);
+                    assert!(weights.iter().all(|&w| w == weight), "{frame:?} {size:?}");
+                }
+            }
+        }
+    }
+
+    /// Frame 160 x 2, rows alike, columns stepping at index 121: tiles
+    /// 0..=37 read only background (255), tiles 38..=79 only person (0).
+    #[test]
+    fn the_step_fixture_gives_whole_tiles() {
+        for size in MATTE_SIZES {
+            let (weights, small_width) =
+                tile_weights_of((160, 2), &matte_of(size, |x, _| step(x)), 0);
+            assert_eq!(small_width, 80);
+            assert_eq!(weights[..38], [255; 38], "{size:?}");
+            assert_eq!(weights[38..], [0; 42], "{size:?}");
+        }
+    }
+
+    /// The same down a frame 2 x 160 with the 256 x 256 matte, columns
+    /// alike: tile rows 0..=37 are 255, 38..=79 are 0.
+    #[test]
+    fn the_transposed_step_fixture_gives_whole_tiles() {
+        let (weights, small_width) =
+            tile_weights_of((2, 160), &matte_of((256, 256), |_, y| step(y)), 0);
+        assert_eq!(small_width, 1);
+        assert_eq!(weights[..38], [255; 38]);
+        assert_eq!(weights[38..], [0; 42]);
+    }
+
+    /// Frame 161 x 90 (factor 3, 54 tiles across, the last 2 wide):
+    /// matte columns 254 and 255 person, read only by frame column 160, so
+    /// the last tile is half person: A = 127.5, rounded up, W = 127.
+    /// Dividing by three columns would give 255 - 85 = 170.
+    #[test]
+    fn a_partial_tile_divides_by_the_pixels_it_has() {
+        for size in MATTE_SIZES {
+            let matte = matte_of(size, |x, _| if x >= 254 { 255 } else { 0 });
+            let (weights, small_width) = tile_weights_of((161, 90), &matte, 0);
+            assert_eq!(small_width, 54);
+            for row in weights.chunks_exact(small_width) {
+                assert_eq!(row[53], 127, "{size:?}");
+                assert!(row[..53].iter().all(|&w| w == 255), "{size:?}");
+            }
+        }
+    }
+
+    /// Growing `k` times takes the 3 x 3 minimum `k` times: one person tile
+    /// (weight 0) in background becomes a `2k + 1` square of 0, clamped at
+    /// the plane's edges. Read through `weights()` at k = 1 and 2, so a
+    /// result left in the other buffer fails at one of them.
+    #[test]
+    fn growing_takes_the_3x3_minimum_k_times() {
+        // Frame 160 x 90 on the 256 x 144 matte, factor 2: frame position
+        // p reads matte index 1.6 p (both axes), so tile 5 reads indices
+        // 16..=18 alone and tile 0 reads 0..=2 alone; tiles 4 and 6 read
+        // none of them. Person there and nowhere else: tiles (5, 5) and
+        // (0, 0) are 0, every other 255.
+        let person = |x: usize, y: usize| {
+            (16..=18).contains(&x) && (16..=18).contains(&y) || x <= 2 && y <= 2
+        };
+        let matte = matte_of(MATTE_SIZES[0], |x, y| if person(x, y) { 255 } else { 0 });
+        let (seed, small_width) = tile_weights_of((160, 90), &matte, 0);
+        let zeros = |w: &[u8]| (0..w.len()).filter(|&t| w[t] == 0).collect::<Vec<_>>();
+        assert_eq!(
+            zeros(&seed),
+            [0, 5 * small_width + 5],
+            "the fixture's tiles"
+        );
+        for k in [1usize, 2] {
+            let (grown, _) = tile_weights_of((160, 90), &matte, k);
+            let expected: Vec<usize> = (0..grown.len())
+                .filter(|&t| {
+                    let (x, y) = (t % small_width, t / small_width);
+                    x <= k && y <= k || x.abs_diff(5) <= k && y.abs_diff(5) <= k
+                })
+                .collect();
+            assert_eq!(zeros(&grown), expected, "k = {k}");
+            assert!(grown.iter().all(|&w| w == 0 || w == 255), "k = {k}");
+        }
+    }
+
+    /// A 160 x 90 camera of distinct values, a composite and a blur of its
+    /// size, and an output picture.
+    fn mixer_parts() -> (FrameBuffer, Composite, StrongBlur, FrameBuffer) {
+        let size = FrameSize::new(160, 90).unwrap();
+        let mut camera = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+        for y in 0..90 {
+            let mut view = camera.frame_mut();
+            for (x, px) in view
+                .row_mut(y)
+                .unwrap()
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                *px = [(3 * x) as u8, (5 * y) as u8, (x ^ y as usize) as u8, 0xFF];
+            }
+        }
+        let out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+        let blur = StrongBlur::new(160, 90).unwrap();
+        (camera, Composite::new(size).unwrap(), blur, out)
+    }
+
+    fn at_zero(camera: &FrameBuffer) -> Frame<'_> {
+        use garim_core::test_support::fixed_generation;
+        let time = garim_core::CaptureTime::from_duration(std::time::Duration::ZERO);
+        camera.frame(fixed_generation(1), 0, time)
+    }
+
+    fn all_zero(tiles: &TileWeights) -> bool {
+        tiles.weights.iter().chain(&*tiles.other).all(|&w| w == 0)
+    }
+
+    /// The tile weights hold a matte's outline only for the draw that read
+    /// it: both buffers are zero after a draw, and after a draw that failed
+    /// (a frame with fewer rows than the cover's, which the blur cannot
+    /// read).
+    #[test]
+    fn the_weights_are_zero_after_a_draw_and_after_a_failed_draw() {
+        let (camera, mut composite, mut blur, mut out) = mixer_parts();
+        let matte = matte_of(MATTE_SIZES[0], |x, y| ((x + y) % 256) as u8);
+        composite.mixer.tiles.fill(&matte, 0, 1);
+        assert!(!all_zero(&composite.mixer.tiles), "the matte gives weights");
+        let layers = (Person::Camera, Backdrop::Blur);
+        let frame = at_zero(&camera);
+        let drawn = composite.draw(
+            layers,
+            &frame,
+            Some(&matte),
+            &mut blur,
+            &mut out.frame_mut(),
+        );
+        assert_eq!(drawn, Ok(()));
+        assert!(all_zero(&composite.mixer.tiles), "after a draw");
+        let short = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(160, 40).unwrap()).unwrap();
+        let frame = at_zero(&short);
+        let drawn = composite.draw(
+            layers,
+            &frame,
+            Some(&matte),
+            &mut blur,
+            &mut out.frame_mut(),
+        );
+        assert_eq!(drawn, Err(RETRY));
+        assert!(all_zero(&composite.mixer.tiles), "after a failed draw");
+    }
+
+    /// (`Person::Blurred`, `Backdrop::Blur`), which no caller makes today:
+    /// with a half matte both layers are the whole strong blur, so the
+    /// composite is `draw`'s bytes; a blurred person never gets tile means.
+    #[test]
+    fn a_blurred_person_over_a_blur_backdrop_is_the_whole_strong_blur() {
+        let (camera, mut composite, mut blur, mut out) = mixer_parts();
+        let (_, _, _, mut expected) = mixer_parts();
+        let frame = at_zero(&camera);
+        blur.draw(&frame, &mut expected.frame_mut()).unwrap();
+        let matte = matte_of(MATTE_SIZES[0], |x, _| if x < 128 { 0 } else { 128 });
+        let layers = (Person::Blurred, Backdrop::Blur);
+        composite
+            .draw(
+                layers,
+                &frame,
+                Some(&matte),
+                &mut blur,
+                &mut out.frame_mut(),
+            )
+            .unwrap();
+        for y in 0..90 {
+            let row = out.frame_mut().row_mut(y).unwrap().to_vec();
+            assert_eq!(row, expected.frame_mut().row_mut(y).unwrap(), "row {y}");
+        }
+    }
+
+    /// The measuring tool's export: an all-zero matte gives the strong
+    /// blur byte for byte; on the step fixture (frame 160 x 2) growing by
+    /// `k` moves the step `k` tiles into the background, so the backdrop is
+    /// `draw_weighted` with tiles `0..=37 - k` at 255 and the rest at 0.
+    #[test]
+    fn the_hidden_weighted_backdrop_is_the_product_path_with_grow() {
+        let (camera, _, mut blur, mut expected) = mixer_parts();
+        let (_, _, _, mut out) = mixer_parts();
+        let frame = at_zero(&camera);
+        blur.draw(&frame, &mut expected.frame_mut()).unwrap();
+        let empty = matte_of(MATTE_SIZES[0], |_, _| 0);
+        weighted_backdrop(&frame, &empty, 0, &mut out.frame_mut()).unwrap();
+        for y in 0..90 {
+            let row = out.frame_mut().row_mut(y).unwrap().to_vec();
+            assert_eq!(row, expected.frame_mut().row_mut(y).unwrap(), "row {y}");
+        }
+        let size = FrameSize::new(160, 2).unwrap();
+        let mut step_camera = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+        for y in 0..2 {
+            let mut view = step_camera.frame_mut();
+            for (x, px) in view
+                .row_mut(y)
+                .unwrap()
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                *px = [(7 * x) as u8, (200 - x) as u8, (x * x) as u8, 0xFF];
+            }
+        }
+        let frame = at_zero(&step_camera);
+        let matte = matte_of(MATTE_SIZES[0], |x, _| step(x));
+        let mut small = StrongBlur::new(160, 2).unwrap();
+        for k in 0..=2 {
+            let weights: Vec<u8> = (0..80).map(|t| if t + k <= 37 { 255 } else { 0 }).collect();
+            let mut by_hand = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+            small
+                .draw_weighted(&frame, (&weights, 80, 1), &mut by_hand.frame_mut())
+                .unwrap();
+            let mut drawn = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+            weighted_backdrop(&frame, &matte, k, &mut drawn.frame_mut()).unwrap();
+            for y in 0..2 {
+                let row = drawn.frame_mut().row_mut(y).unwrap().to_vec();
+                assert_eq!(
+                    row,
+                    by_hand.frame_mut().row_mut(y).unwrap(),
+                    "k = {k}, row {y}"
+                );
+            }
+        }
+    }
+
+    /// A blocky matte: blocks of `block` weights, each a value from `seed`.
+    fn blocky_matte(size: (usize, usize), seed: u64, block: (usize, usize)) -> Matte {
+        matte_of(size, |x, y| {
+            let cell = ((x / block.0) as u64) << 32 | (y / block.1) as u64;
+            let mixed = (cell ^ seed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            (mixed >> 56) as u8
+        })
+    }
+
+    /// For every tile: `255 - weight` against the exact mean, over the
+    /// tile's frame pixels, of the alpha `weights_of_row` gives them, within
+    /// one level of its two roundings and half a level of rounding the mean.
+    fn assert_tiles_are_alpha_means((width, height): (usize, usize), matte: &Matte) {
+        let (factor, small_width, small_height) = tile_grid(width, height).unwrap();
+        let (weights, _) = tile_weights_of((width, height), matte, 0);
+        let rows = taps(height, matte.height());
+        let columns = taps(width, SIZES_WIDTH);
+        let mut sums = vec![0u64; small_width * small_height];
+        let (mut matte_row, mut alpha) = (vec![0; SIZES_WIDTH], vec![0; width]);
+        for (y, row) in rows.iter().enumerate() {
+            let size = (matte.alpha(), matte.width(), matte.height());
+            weights_of_row(size, *row, &columns, &mut matte_row, &mut alpha).unwrap();
+            for (x, a) in alpha.iter().enumerate() {
+                sums[(y / factor) * small_width + x / factor] += u64::from(*a);
+            }
+        }
+        for (t, (&weight, &sum)) in weights.iter().zip(&sums).enumerate() {
+            let (tx, ty) = (t % small_width, t / small_width);
+            let count =
+                ((width - tx * factor).min(factor) * (height - ty * factor).min(factor)) as u64;
+            let mean_times_count = u64::from(255 - weight) * count;
+            let off = mean_times_count.abs_diff(sum);
+            assert!(
+                2 * off <= 3 * count,
+                "{width} x {height}: tile {t}: {weight}, {sum}/{count}"
+            );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(6))]
+        /// The tile weight is `255 -` the tile's mean of the composite's
+        /// own per-pixel alpha, for both matte sizes and a partial tile row
+        /// and column (1024 x 768).
+        #[test]
+        fn a_tile_weight_is_the_mean_of_the_composites_own_alpha(
+            seed in any::<u64>(),
+            block in (1usize..40, 1usize..40),
+            size in 0..MATTE_SIZES.len(),
+        ) {
+            for frame in [(1280, 720), (640, 480), (1024, 768)] {
+                assert_tiles_are_alpha_means(frame, &blocky_matte(MATTE_SIZES[size], seed, block));
+            }
+        }
     }
 
     proptest! {
