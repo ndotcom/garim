@@ -34227,6 +34227,61 @@ fn a_ready_file_says_at_the_opening_until_its_version_is_tried() {
     assert!(!tree.texts().contains(&at_opening));
 }
 
+/// On 버전, Garim's own download that failed says Garim tries again only
+/// while it would fetch that version by itself; once the version is stored
+/// as tried, that a press fetches it again.
+#[test]
+fn a_failed_fetch_on_windows_says_again_only_while_garim_would_fetch() {
+    let mut rig = automatic_rig("failed-fetch-line");
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    rig.app.download_seam.get = Arc::new(move || -> Box<dyn crate::updater::GetBody> {
+        Box::new(Served {
+            answer: Answer::Fail(FailureKind::Timeout),
+            asked: Arc::clone(&asked),
+        })
+    });
+    rig.found("0.2.0");
+    rig.pass();
+    rig.pass();
+    let version = version_of("0.2.0");
+    assert!(matches!(rig.app.download, Download::FailedPassing { .. }));
+    let line = |rig: &WindowsRig, id| rig.app.strings.install_line(id, &version);
+    let again = line(&rig, "about-install-fetch-failed-again");
+    let press = line(&rig, "about-install-fetch-failed-press");
+    let base = rig_now();
+    let tree = rig.drawn(base, 0);
+    assert!(tree.texts().contains(&again), "{:?}", tree.texts());
+    let path = rig.app.saved.path.clone().expect("a settings path");
+    crate::settings::save_update_tried(&path, &version).expect("stored");
+    rig.app.reload_tried();
+    let tree = rig.drawn(base, 100);
+    assert!(tree.texts().contains(&press), "{:?}", tree.texts());
+    assert!(!tree.texts().contains(&again));
+}
+
+/// On 버전, a ready file whose at-opening sentence is drawn says only a
+/// press installs it from the first drawn pass after 자동 업데이트 is
+/// switched off.
+#[test]
+fn turning_the_setting_off_with_a_ready_file_says_press() {
+    let mut rig = automatic_rig("setting-off-line");
+    rig.found("0.2.0");
+    rig.pass();
+    rig.pass();
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+    let version = version_of("0.2.0");
+    let line = |rig: &WindowsRig, id| rig.app.strings.install_line(id, &version);
+    let at_opening = line(&rig, "about-install-ready-at-opening");
+    let press = line(&rig, "about-install-ready");
+    let base = rig_now();
+    let tree = rig.drawn(base, 0);
+    assert!(tree.texts().contains(&at_opening), "{:?}", tree.texts());
+    rig.app.saved.user.auto_update = AutoUpdate::Off;
+    let tree = rig.drawn(base, 100);
+    assert!(tree.texts().contains(&press), "{:?}", tree.texts());
+    assert!(!tree.texts().contains(&at_opening));
+}
+
 #[test]
 fn a_tried_version_is_not_downloaded_by_itself_again() {
     let mut rig = automatic_rig("auto-tried");

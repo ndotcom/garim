@@ -609,7 +609,10 @@ pub(crate) enum SetupLine {
     /// be declined. A showing without the input focus keeps its chance, so
     /// the attempt can also come later in the same showing. An unknown
     /// count gives this line too (it holds no press), though that showing
-    /// makes no attempt.
+    /// makes no attempt. A ready file does not outlive the run: the next
+    /// start's sweep removes it and that run's download state starts empty,
+    /// so after a quit the attempt comes only at a showing after a check of
+    /// the next run has fetched the file again.
     ReadyAtOpening,
     /// A download rests ready and only a press installs it.
     ReadyPress,
@@ -653,7 +656,10 @@ pub(crate) struct Facts<'a> {
 }
 
 /// Whether Garim would download and start `version` by itself: the line
-/// says what the machine does, from the same values it reads.
+/// says what the machine does, from the same values it reads. Garim's own
+/// download also needs a copy in its installed place and a release build;
+/// that is not read here because [`shown`] returns the not-this-copy line
+/// for any other copy before it asks this.
 fn by_itself(version: &Version, facts: &Facts<'_>) -> bool {
     facts.auto_on && tried_this(facts.stored, version, facts.refused) == TriedThis::No
 }
