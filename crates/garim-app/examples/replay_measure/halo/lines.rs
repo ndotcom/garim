@@ -22,7 +22,7 @@ pub(super) struct Head {
     pub(super) kind: &'static str,
 }
 
-/// The three header lines.
+/// The units line and the three header lines.
 pub(super) fn header() -> String {
     let mut columns = String::from("h seq clip matte_clip age class kind candidate");
     for indicator in INDICATORS {
@@ -39,8 +39,11 @@ pub(super) fn header() -> String {
     }
     columns.push_str(" rim_sum rim_n lost_sum lost_n");
     columns.push_str(" thin_0-1/16 thin_1/16-1/4 thin_1/4-1/2 thin_1/2-1 fallback_n fallback_sum");
+    columns.push_str(" band_0-16_sum band_0-16_n band_16-48_sum band_16-48_n hole_px");
     format!(
-        "# halo columns: {columns}\n\
+        "# halo units: +N = N matte texels (5 px at 256 x 144 on 1280 x 720); \
+         p-tile-N = N tiles (16 px)\n\
+         # halo columns: {columns}\n\
          # halo flicker columns: hf seq next gap clip next_clip kind candidate sum n\n\
          # halo histogram columns: hh kind class candidate indicator band count p90 {}overflow\n",
         (0..64).map(|bin| format!("bin{bin} ")).collect::<String>()
@@ -68,8 +71,15 @@ pub(super) fn frame_line(head: &Head, candidate: &str, numbers: &Numbers) -> Str
         None => line.push_str("\t-\t-\t-\t-"),
     }
     match numbers.fallback {
-        Some((n, sum)) => line.push_str(&format!("\t{n}\t{sum}\n")),
-        None => line.push_str("\t-\t-\n"),
+        Some((n, sum)) => line.push_str(&format!("\t{n}\t{sum}")),
+        None => line.push_str("\t-\t-"),
+    }
+    for (sum, count) in numbers.band {
+        line.push_str(&format!("\t{sum}\t{count}"));
+    }
+    match numbers.hole {
+        Some(n) => line.push_str(&format!("\t{n}\n")),
+        None => line.push_str("\t-\n"),
     }
     line
 }
@@ -141,14 +151,32 @@ mod tests {
             class: "still",
             kind: "multiclass",
         };
-        let plain = Numbers::default();
+        let plain = Numbers {
+            band: [(1.5, 6), (2.5, 7)],
+            ..Numbers::default()
+        };
         let normalised = Numbers {
             thin: Some([1, 2, 3, 4]),
             fallback: Some((5, 0.25)),
             ..Numbers::default()
         };
+        let today = Numbers {
+            hole: Some(42),
+            ..Numbers::default()
+        };
         let wanted = columns_of(&header, "# halo columns: ");
         assert!(header.contains("# halo columns: h seq clip matte_clip age class kind candidate "));
+        assert!(header.contains(
+            " fallback_n fallback_sum band_0-16_sum band_0-16_n band_16-48_sum band_16-48_n \
+             hole_px\n"
+        ));
+        assert!(header.contains(
+            "# halo units: +N = N matte texels (5 px at 256 x 144 on 1280 x 720); \
+             p-tile-N = N tiles (16 px)\n"
+        ));
+        let line = frame_line(&head, "today", &today);
+        assert!(line.ends_with("\t0\t0\t0\t0\t42\n"), "{line}");
+        assert_eq!(line.trim_end().split('\t').count(), wanted, "{line}");
         for numbers in [&plain, &normalised] {
             let line = frame_line(&head, "nc-pixel", numbers);
             assert!(
@@ -157,10 +185,16 @@ mod tests {
             );
             assert_eq!(line.trim_end().split('\t').count(), wanted, "{line}");
         }
-        let plain = frame_line(&head, "today", &plain);
-        assert!(plain.trim_end().ends_with("\t-\t-\t-\t-\t-\t-"), "{plain}");
+        let plain = frame_line(&head, "cf-tile", &plain);
+        assert!(
+            plain.ends_with("\t-\t-\t-\t-\t-\t-\t1.5\t6\t2.5\t7\t-\n"),
+            "{plain}"
+        );
         let thin = frame_line(&head, "nc-pixel", &normalised);
-        assert!(thin.trim_end().ends_with("\t1\t2\t3\t4\t5\t0.25"), "{thin}");
+        assert!(
+            thin.ends_with("\t1\t2\t3\t4\t5\t0.25\t0\t0\t0\t0\t-\n"),
+            "{thin}"
+        );
         let flicker = flicker_line(((7, 70), (9, 72)), "landscape", "today", (1.5, 3));
         assert_eq!(flicker, "hf\t7\t9\t2\t70\t72\tlandscape\ttoday\t1.5\t3\n");
         assert_eq!(columns_of(&header, "# halo flicker columns: "), 10);

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The stills, only with `--halo-stills`: the run's frames most worth a
-//! look, composited by the product's own blend over each chosen
-//! candidate's backdrop (rounded to bytes) with the product's alpha, and
+//! look, for a fixed list of candidates (TODAY and the product forms),
+//! composited by the product's own blend over the product's own backdrop
+//! bytes with the product's alpha, and
 //! written as raw BGRA by the example's guarded writer into the directory
 //! the user named, which `export::checked_dir` checked at the start (empty,
 //! outside any git work tree; files created, never overwritten). The clip
@@ -9,8 +10,8 @@
 
 use std::path::PathBuf;
 
-use super::blur::{Grid, Up};
-use super::planes::{CANDIDATES, Weights};
+use super::blur::{Grid, product_backdrop, product_blur};
+use super::planes::CANDIDATES;
 use crate::export;
 
 /// The most files one run writes.
@@ -50,20 +51,33 @@ pub(super) struct Pick {
     pub(super) candidate: usize,
 }
 
-/// The stills: the two frames of largest TODAY leak with every candidate;
-/// then for each other candidate its worst frame by thin support, by lost
-/// blur and by flicker (both frames of the pair), each with TODAY's and
-/// that candidate's backdrop. A worst of zero shows nothing and is not
-/// taken. Deduplicated by (clip index, candidate), at most
-/// [`MOST_STILLS`].
-pub(super) fn choose(frames: &[Facts], flickers: &[FlickerFacts]) -> Vec<Pick> {
+/// The candidates the stills show, a fixed list: every square of a panel is
+/// then the product's own bytes.
+const STILL_NAMES: [&str; 4] = ["today", "p-tile", "p-tile-1", "p-tile-2"];
+
+/// The fixed list's indices in [`CANDIDATES`] (TODAY first).
+pub(super) fn still_candidates() -> Vec<usize> {
+    STILL_NAMES
+        .iter()
+        .filter_map(|name| CANDIDATES.iter().position(|c| c.name == *name))
+        .collect()
+}
+
+/// The stills, of the fixed list's candidates only: the two frames of
+/// largest TODAY leak with each of them; then for each but TODAY its worst
+/// frame by thin support, by lost blur and by flicker (both frames of the
+/// pair), each with TODAY's and that candidate's backdrop. A worst of zero
+/// shows nothing and is not taken. Deduplicated by (clip index,
+/// candidate), at most [`MOST_STILLS`]; with how many were cut by that.
+pub(super) fn choose(frames: &[Facts], flickers: &[FlickerFacts]) -> (Vec<Pick>, usize) {
+    let fixed = still_candidates();
     let mut by_leak: Vec<&Facts> = frames.iter().collect();
     by_leak.sort_by(|a, b| b.leak48.total_cmp(&a.leak48));
     let mut picks: Vec<Pick> = by_leak
         .iter()
         .take(2)
         .flat_map(|f| {
-            (0..CANDIDATES.len()).map(|candidate| Pick {
+            fixed.iter().map(|&candidate| Pick {
                 shot: f.shot,
                 candidate,
             })
@@ -71,7 +85,7 @@ pub(super) fn choose(frames: &[Facts], flickers: &[FlickerFacts]) -> Vec<Pick> {
         .collect();
     let with_today =
         |shot: Shot, candidate: usize| [Pick { shot, candidate: 0 }, Pick { shot, candidate }];
-    for candidate in 1..CANDIDATES.len() {
+    for candidate in fixed.into_iter().filter(|&c| c != 0) {
         let thin = worst(frames, |f| f.thin[candidate].map(|n| n as f64));
         let lost = worst(frames, |f| f.lost[candidate]);
         for facts in [thin, lost].into_iter().flatten() {
@@ -101,48 +115,46 @@ fn worst<T>(items: &[T], value: impl Fn(&T) -> Option<f64>) -> Option<&T> {
 }
 
 /// `picks` without a repeated (clip index, candidate), in order, cut at
-/// [`MOST_STILLS`].
-fn deduplicated(picks: Vec<Pick>) -> Vec<Pick> {
+/// [`MOST_STILLS`]; with how many distinct picks the cut left out.
+fn deduplicated(picks: Vec<Pick>) -> (Vec<Pick>, usize) {
     let mut kept: Vec<Pick> = Vec::new();
+    let mut cut = 0;
     for pick in picks {
         let seen = kept
             .iter()
             .any(|k| (k.shot.clip, k.candidate) == (pick.shot.clip, pick.candidate));
-        if !seen && kept.len() < MOST_STILLS {
-            kept.push(pick);
+        match (seen, kept.len() < MOST_STILLS) {
+            (true, _) => {}
+            (false, true) => kept.push(pick),
+            (false, false) => cut += 1,
         }
     }
-    kept
+    (kept, cut)
 }
 
-/// `frame` over the candidate's backdrop (rounded to bytes) by the
-/// product's alpha, with the product's blend; `None` when the lengths do
-/// not fit.
+/// `frame` over the product's own backdrop bytes for the candidate
+/// (TODAY: `strong_blur`; p-tile-N: `weighted_backdrop` with grow N under
+/// `matte`) by the product's frame-size `alpha`, with the product's blend;
+/// `None` for a candidate off the fixed list, when the product refuses, or
+/// when the lengths do not fit.
 pub(super) fn composite(
     grid: &Grid,
     frame: &[u8],
-    weights: &Weights,
+    matte: (&[u8], usize, usize),
+    alpha: &[u8],
     candidate: usize,
 ) -> Option<Vec<u8>> {
     let candidate = CANDIDATES.get(candidate)?;
-    let up = Up::new(grid);
-    let smalls: Vec<Vec<f64>> = (0..3)
-        .map(|c| {
-            candidate
-                .run(grid, weights, &super::blur::channel(frame, c))
-                .values
-        })
-        .collect();
-    let mut backdrop = Vec::with_capacity(grid.pixels() * 4);
-    for p in 0..grid.pixels() {
-        let (x, y) = (p % grid.width, p / grid.width);
-        for small in &smalls {
-            backdrop.push(up.at(small, x, y).round().clamp(0.0, 255.0) as u8);
-        }
-        backdrop.push(0xFF);
+    if !STILL_NAMES.contains(&candidate.name) {
+        return None;
     }
+    let backdrop = match candidate.grow {
+        None if candidate.name == "today" => product_blur(grid, frame)?,
+        None => return None,
+        Some(grow) => product_backdrop(grid, frame, matte, grow)?,
+    };
     let mut out = vec![0; frame.len()];
-    garim_render::blend_by_alpha(frame, &backdrop, &weights.alpha, &mut out)?;
+    garim_render::blend_by_alpha(frame, &backdrop, alpha, &mut out)?;
     Some(out)
 }
 
@@ -210,57 +222,78 @@ mod tests {
         }
     }
 
-    /// Four frames of TODAY leak 1, 5, 3, 4: frames 1 and 3 with every
-    /// candidate. cf-pixel (2) is worst by lost blur at frame 0; nc-pixel (5)
-    /// by thin support at frame 2; nc-pixel+1 (6) by flicker on the pair
-    /// (0, 2), whose TODAY stills are already taken.
+    /// The fixed list's indices: today 0, p-tile 11, p-tile-1 12,
+    /// p-tile-2 13.
     #[test]
-    fn the_stills_take_the_two_worst_today_frames_whole_and_one_worst_per_candidate() {
+    fn the_stills_candidates_are_the_fixed_list() {
+        assert_eq!(still_candidates(), [0, 11, 12, 13]);
+    }
+
+    /// Four frames of TODAY leak 1, 5, 3, 4: frames 1 and 3 with the four
+    /// candidates of the fixed list only. p-tile (11) is worst by lost blur
+    /// at frame 0; p-tile-2 (13) by flicker on the pair (0, 2), whose
+    /// TODAY stills are then taken once. cf-pixel (2) is worst by lost blur
+    /// at frame 2 and nc-pixel (5) by thin support there: neither is on
+    /// the list, so frame 2 enters only through the flicker pair.
+    #[test]
+    fn the_stills_take_only_the_fixed_list() {
         let mut frames: Vec<Facts> = [1.0, 5.0, 3.0, 4.0]
             .into_iter()
             .enumerate()
             .map(|(clip, leak)| facts(clip as u32, leak))
             .collect();
-        frames[0].lost[2] = Some(9.0);
+        frames[0].lost[11] = Some(9.0);
+        frames[2].lost[2] = Some(9.0);
         frames[2].thin[5] = Some(7);
         let mut mean = [None; CANDIDATES.len()];
-        mean[6] = Some(2.0);
+        mean[13] = Some(2.0);
+        mean[6] = Some(5.0);
         let flickers = [FlickerFacts {
             shots: [shot(0), shot(2)],
             mean,
         }];
-        let all = 0..CANDIDATES.len();
-        let mut expected: Vec<Pick> = all.clone().map(|c| pick(1, c)).collect();
-        expected.extend(all.map(|c| pick(3, c)));
+        let fixed = [0, 11, 12, 13];
+        let mut expected: Vec<Pick> = fixed.map(|c| pick(1, c)).to_vec();
+        expected.extend(fixed.map(|c| pick(3, c)));
         expected.extend([
             pick(0, 0),
-            pick(0, 2),
+            pick(0, 11),
+            pick(0, 13),
             pick(2, 0),
-            pick(2, 5),
-            pick(0, 6),
-            pick(2, 6),
+            pick(2, 13),
         ]);
-        assert_eq!(choose(&frames, &flickers), expected);
+        assert_eq!(choose(&frames, &flickers), (expected, 0));
     }
 
+    /// 101 picks of which one repeats: 100 distinct, 80 kept, 20 cut (the
+    /// repeat is not counted as cut).
     #[test]
-    fn the_stills_are_deduplicated_and_bounded_at_eighty() {
-        let mut picks: Vec<Pick> = (0..100).map(|clip| pick(clip, 3)).collect();
-        picks.insert(1, pick(0, 3));
-        let kept = deduplicated(picks);
-        assert_eq!(kept.len(), MOST_STILLS);
-        assert_eq!(kept[..2], [pick(0, 3), pick(1, 3)]);
+    fn the_stills_are_deduplicated_and_bounded_at_eighty_and_say_the_cut() {
+        let mut picks: Vec<Pick> = (0..100).map(|clip| pick(clip, 11)).collect();
+        picks.insert(1, pick(0, 11));
+        let (kept, cut) = deduplicated(picks);
+        assert_eq!((kept.len(), cut), (MOST_STILLS, 20));
+        assert_eq!(kept[..2], [pick(0, 11), pick(1, 11)]);
     }
 
-    /// A frame of one colour is that colour over any matte; under a matte
-    /// of all 255 the still is the frame itself.
+    /// The product's 160 x 90 grid (80 x 45 tiles of 2 px) with a 256 x 144
+    /// matte. A frame of one colour comes back that colour from the
+    /// product's blur and backdrop (every rounding keeps a constant: a tile
+    /// mean of c is c, a weighted pass gives (1275 c + 127) / 255 = 5 c,
+    /// the finish 5^8 c / 5^8, the upscale c) and the blend of c over c is
+    /// c; under a matte of all 255 the still is the frame itself. Each
+    /// square is the frame over the product's own bytes by the product's
+    /// alpha: TODAY over `strong_blur`, p-tile-N over `weighted_backdrop`
+    /// with grow N. A candidate off the list gives no still.
     #[test]
-    fn a_still_is_the_frame_over_the_backdrop_by_the_products_alpha() {
-        let grid = Grid::new(40, 24, 4);
+    fn a_still_is_the_frame_over_the_products_bytes() {
+        let grid = Grid::product(160, 90);
         let one: Vec<u8> = [10, 20, 30, 0xFF].repeat(grid.pixels());
-        let half = Weights::new(&grid, (&[128; 48], 8, 6)).unwrap();
-        for candidate in 0..CANDIDATES.len() {
-            assert_eq!(composite(&grid, &one, &half, candidate).unwrap(), one);
+        let half = vec![128u8; 256 * 144];
+        let alpha_of = |m: &[u8]| super::super::planes::scaled_alpha(&grid, (m, 256, 144)).unwrap();
+        for candidate in still_candidates() {
+            let still = composite(&grid, &one, (&half, 256, 144), &alpha_of(&half), candidate);
+            assert_eq!(still.unwrap(), one, "{candidate}");
         }
         let frame: Vec<u8> = (0..grid.pixels() * 4)
             .map(|i| {
@@ -271,8 +304,29 @@ mod tests {
                 }
             })
             .collect();
-        let all = Weights::new(&grid, (&[255; 48], 8, 6)).unwrap();
-        assert_eq!(composite(&grid, &frame, &all, 5).unwrap(), frame);
+        let all = vec![255u8; 256 * 144];
+        let still = composite(&grid, &frame, (&all, 256, 144), &alpha_of(&all), 13);
+        assert_eq!(still.unwrap(), frame);
+
+        let matte = super::super::planes::block_matte(96..=127, 32..=63, true);
+        let alpha = alpha_of(&matte);
+        let field = (&matte[..], 256, 144);
+        let over = |backdrop: Vec<u8>| {
+            let mut out = vec![0; frame.len()];
+            garim_render::blend_by_alpha(&frame, &backdrop, &alpha, &mut out).unwrap();
+            out
+        };
+        let today = super::super::blur::product_blur(&grid, &frame).unwrap();
+        assert_eq!(
+            composite(&grid, &frame, field, &alpha, 0),
+            Some(over(today))
+        );
+        for (grow, candidate) in [11, 12, 13].into_iter().enumerate() {
+            let bytes = super::super::blur::product_backdrop(&grid, &frame, field, grow).unwrap();
+            let still = composite(&grid, &frame, field, &alpha, candidate);
+            assert_eq!(still, Some(over(bytes)), "{candidate}");
+        }
+        assert_eq!(composite(&grid, &frame, field, &alpha, 1), None);
     }
 
     /// Two stills into an empty directory: two files, numbered, as given;

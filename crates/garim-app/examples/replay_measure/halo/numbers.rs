@@ -2,7 +2,8 @@
 //! The numbers of one measured frame and candidate: the leak of the person
 //! into what is seen (per indicator and band of distance from T1), its
 //! exact split into the table, the rim fill, the lost blur, the thin
-//! support, the zero-weight fallback, and the flicker between two steps.
+//! support, the zero-weight fallback, the blur's strength beside the
+//! person (`band`), the matte's holes, and the flicker between two steps.
 //! Every sum is over frame pixels unless said, printed with its count so
 //! that pooling is sums over sums.
 
@@ -51,31 +52,47 @@ pub(super) struct Numbers {
     /// where TODAY's value stands in (`D = 0`), and their summed T1 seen
     /// share.
     pub(super) fallback: Option<(u64, f64)>,
+    /// The blur's strength beside the person, from 0 to 16 px and from 16
+    /// to 48 px outside T1: the summed absolute second difference at a
+    /// 16 px step (see [`band`]) of the backdrop's luma, and the count.
+    pub(super) band: [(f64, u64); 2],
+    /// TODAY's line only: the frame's matte holes ([`holes`]).
+    pub(super) hole: Option<u64>,
 }
 
 /// The numbers of `candidate` on `m`; `colour` is the candidate's small
 /// planes of B, G and R. Each seen share is also counted into
-/// `histograms`.
+/// `histograms`. `None` when the candidate cannot run on `m`'s weights (a
+/// product form without the product's), before any histogram is touched.
 pub(super) fn numbers(
     m: &Measuring<'_>,
     candidate: &Candidate,
     colour: &[Small; 3],
     histograms: &mut Histograms,
-) -> Numbers {
+) -> Option<Numbers> {
     let run = |bits: &[bool]| {
         let plane: Vec<f64> = bits.iter().map(|&b| f64::from(u8::from(b))).collect();
         candidate.run(m.grid, m.weights, &plane)
     };
     let person = m.person;
-    let shares = [run(&person.t1), run(&person.t2), run(&person.t3)];
-    let (leak_sum, leak_count) = leak(m, &shares, histograms);
+    let shares = [run(&person.t1)?, run(&person.t2)?, run(&person.t3)?];
     let (inside, crossed) = split_t1(m);
-    let table = table(m, (&run(&inside), &run(&crossed)));
+    let (inside, crossed) = (run(&inside)?, run(&crossed)?);
+    let (leak_sum, leak_count) = leak(m, &shares, histograms);
+    let table = table(m, (&inside, &crossed));
     let cells: f64 = table.iter().flatten().sum();
     let whole = leak_sum[0][6];
     let near = near_outline(m.grid, &person.classes);
     let support = colour[0].support.as_deref();
-    Numbers {
+    let luma: Vec<f64> = (0..m.grid.pixels())
+        .map(|p| {
+            let (x, y) = (p % m.grid.width, p / m.grid.width);
+            colour.iter().map(|c| m.up.at(&c.values, x, y)).sum::<f64>() / 3.0
+        })
+        .collect();
+    Some(Numbers {
+        band: band(m.grid, &luma, (&person.t1, &person.outside)),
+        hole: None,
         leak_sum,
         leak_count,
         table,
@@ -84,7 +101,7 @@ pub(super) fn numbers(
         lost: lost_blur(m.grid, &near, colour),
         thin: support.map(|d| thin(&near, d)),
         fallback: support.map(|d| fallback(m, &shares[0], d)),
-    }
+    })
 }
 
 /// Per indicator and band, the seen share's sum and count over the pixels
@@ -271,6 +288,76 @@ fn lost_blur(grid: &Grid, near: &[bool], colour: &[Small; 3]) -> (f64, u64) {
     found
 }
 
+/// The second difference's step in pixels: one tile at 720p, so a blur
+/// that kept tile-sized structure beside the person reads high.
+const BAND_STEP: usize = 16;
+
+/// Per range of distance outside T1 (`[0, 16)` and `[16, 48)` px): the sum
+/// of `|L(x-16) - 2 L(x) + L(x+16)| + |L(y-16) - 2 L(y) + L(y+16)|` over
+/// its pixels, and the count. A pixel counts only when all four samples are
+/// inside the frame and outside T1 (`t1`; `outside` is the distance from
+/// it). The first range's samples can reach across the outline into what
+/// the product forms keep of the person tiles, so only the second reads
+/// as "weaker blur".
+pub(super) fn band(grid: &Grid, luma: &[f64], (t1, outside): (&[bool], &[f64])) -> [(f64, u64); 2] {
+    let (w, h, s) = (grid.width, grid.height, BAND_STEP);
+    let mut found = [(0.0, 0); 2];
+    for y in s..h.saturating_sub(s) {
+        for x in s..w.saturating_sub(s) {
+            let p = y * w + x;
+            let range = match outside[p] {
+                _ if t1[p] => continue,
+                d if d < 16.0 => 0,
+                d if d < 48.0 => 1,
+                _ => continue,
+            };
+            let (left, right, up, down) = (p - s, p + s, p - s * w, p + s * w);
+            if [left, right, up, down].iter().any(|&q| t1[q]) {
+                continue;
+            }
+            let second = |a: usize, b: usize| (luma[a] - 2.0 * luma[p] + luma[b]).abs();
+            found[range].0 += second(left, right) + second(up, down);
+            found[range].1 += 1;
+        }
+    }
+    found
+}
+
+/// The pixels of a frame-size alpha below 128 that are not 4-connected to
+/// the frame's border through pixels below 128 (scipy's
+/// `binary_fill_holes` convention, connectivity one): a gap closed only by
+/// the border, such as between an arm and the body at the bottom edge,
+/// touches the border and is not a hole.
+pub(super) fn holes(alpha: &[u8], width: usize, height: usize) -> u64 {
+    let open = |p: usize| alpha.get(p).is_some_and(|&a| a < 128);
+    let pixels = width * height;
+    let border = |p: usize| {
+        let (x, y) = (p % width, p / width);
+        x == 0 || y == 0 || x + 1 == width || y + 1 == height
+    };
+    let mut reached = vec![false; pixels];
+    let mut stack: Vec<usize> = (0..pixels).filter(|&p| border(p) && open(p)).collect();
+    for &p in &stack {
+        reached[p] = true;
+    }
+    while let Some(p) = stack.pop() {
+        let (x, y) = (p % width, p / width);
+        let near = [
+            (x > 0).then(|| p - 1),
+            (x + 1 < width).then(|| p + 1),
+            (y > 0).then(|| p - width),
+            (y + 1 < height).then(|| p + width),
+        ];
+        for q in near.into_iter().flatten() {
+            if open(q) && !reached[q] {
+                reached[q] = true;
+                stack.push(q);
+            }
+        }
+    }
+    (0..pixels).filter(|&p| open(p) && !reached[p]).count() as u64
+}
+
 /// Over the `near` texels, the counts of `support` in the four bins.
 fn thin(near: &[bool], support: &[f64]) -> [u64; 4] {
     let mut bins = [0; 4];
@@ -333,10 +420,11 @@ mod tests {
         fn numbers(&self, name: &str) -> Numbers {
             let candidate = named(name);
             let colour = std::array::from_fn(|_| {
-                candidate.run(&self.grid, &self.weights, &vec![0.0; self.grid.pixels()])
+                let zeros = vec![0.0; self.grid.pixels()];
+                candidate.run(&self.grid, &self.weights, &zeros).unwrap()
             });
             let mut histograms = [[[0; 65]; 7]; 3];
-            numbers(&self.m(), &candidate, &colour, &mut histograms)
+            numbers(&self.m(), &candidate, &colour, &mut histograms).unwrap()
         }
     }
 
@@ -358,7 +446,8 @@ mod tests {
     fn the_table_sums_to_the_seen_share() {
         let case = Case::new(11, 11);
         assert_eq!(case.person.classes[3], Class::Crossed, "premise");
-        for candidate in CANDIDATES {
+        // The product forms need a 256 x 144 matte at the product's grid.
+        for candidate in CANDIDATES.into_iter().filter(|c| c.grow.is_none()) {
             let numbers = case.numbers(candidate.name);
             let cells: f64 = numbers.table.iter().flatten().sum();
             let whole = numbers.leak_sum[0][6];
@@ -500,6 +589,146 @@ mod tests {
         (over[0], over[64]) = (1, 9);
         assert_eq!(p90(&over), Some(f64::INFINITY));
         assert_eq!(p90(&[0; 65]), None);
+    }
+
+    /// `band` on a 64 x 40 plane, every pixel 5 px from T1 (band 0-16)
+    /// unless said. A pixel counts when x - 16, x + 16, y - 16 and y + 16
+    /// are inside the frame: x = 16 ..= 47, y = 16 ..= 23, 32 x 8 = 256.
+    /// A ramp L = 3x: L(x - 16) - 2 L(x) + L(x + 16) = 0, vertically 0: sum 0.
+    /// A step L = 0 for x < 32, 10 from 32: for x = 16 .. 31, 0 - 0 + 10;
+    /// for x = 32 .. 47, 0 - 20 + 10: |10| each, vertically 0: 2560 over
+    /// 256. T1 at (40, 20): that pixel is not outside T1, and (24, 20) has
+    /// it as its right sample: both leave, 254 pixels, 2540. The same with
+    /// every distance 20 (band 16-48) moves it all to the second range; a
+    /// distance of 48 is in neither.
+    #[test]
+    fn the_band_column_is_the_second_difference() {
+        let (w, h) = (64, 40);
+        let grid = Grid::new(w, h, 16);
+        let plane = |f: &dyn Fn(usize) -> f64| (0..w * h).map(|p| f(p % w)).collect::<Vec<_>>();
+        let ramp = plane(&|x| 3.0 * x as f64);
+        let step = plane(&|x| if x < 32 { 0.0 } else { 10.0 });
+        let none = vec![false; w * h];
+        let at = |d: f64| vec![d; w * h];
+        assert_eq!(
+            band(&grid, &ramp, (&none, &at(5.0))),
+            [(0.0, 256), (0.0, 0)]
+        );
+        assert_eq!(
+            band(&grid, &step, (&none, &at(5.0))),
+            [(2560.0, 256), (0.0, 0)]
+        );
+        let mut t1 = none.clone();
+        t1[20 * w + 40] = true;
+        let mut outside = at(5.0);
+        outside[20 * w + 40] = 0.0;
+        assert_eq!(
+            band(&grid, &step, (&t1, &outside)),
+            [(2540.0, 254), (0.0, 0)]
+        );
+        assert_eq!(
+            band(&grid, &step, (&none, &at(20.0))),
+            [(0.0, 0), (2560.0, 256)]
+        );
+        assert_eq!(band(&grid, &step, (&none, &at(48.0))), [(0.0, 0), (0.0, 0)]);
+    }
+
+    /// A 12 x 10 alpha: a ring of 255 round x = 3 ..= 5, y = 3 ..= 5 (nine
+    /// pixels of 0) is a hole of 9; 128 is not below 128, so a ring of 128
+    /// closes it as well. The same ring opened at (2, 4) lets the inside
+    /// reach the border through pixels below 128: 0. An arch (columns
+    /// x = 2 and 6 from y = 4 to the bottom row, the bar y = 4 between)
+    /// closed only by the bottom border touches it: 0. A pixel of 0 at
+    /// (8, 1) whose four neighbours are 255 and whose diagonal (9, 0) is a
+    /// border pixel of 0 is a hole of one (4-connectivity).
+    #[test]
+    fn a_hole_is_counted_and_an_open_bay_is_not() {
+        let (w, h) = (12, 10);
+        let ring = |value: u8| {
+            let mut alpha = vec![0u8; w * h];
+            for y in 2..=6 {
+                for x in 2..=6 {
+                    if x == 2 || x == 6 || y == 2 || y == 6 {
+                        alpha[y * w + x] = value;
+                    }
+                }
+            }
+            alpha
+        };
+        assert_eq!(holes(&ring(255), w, h), 9);
+        assert_eq!(holes(&ring(128), w, h), 9);
+        let mut open = ring(255);
+        open[4 * w + 2] = 0;
+        assert_eq!(holes(&open, w, h), 0);
+        let mut arch = vec![0u8; w * h];
+        for y in 4..h {
+            arch[y * w + 2] = 255;
+            arch[y * w + 6] = 255;
+        }
+        for x in 2..=6 {
+            arch[4 * w + x] = 255;
+        }
+        assert_eq!(holes(&arch, w, h), 0);
+        let mut corner = vec![0u8; w * h];
+        for (x, y) in [(7, 1), (9, 1), (8, 0), (8, 2)] {
+            corner[y * w + x] = 255;
+        }
+        assert_eq!(holes(&corner, w, h), 1);
+    }
+
+    /// A product form's leak counts each pixel's share by the UNDILATED
+    /// seen factor `1 - A / 255`, the product's own alpha, never by the
+    /// weights it was blurred with. The person (raw p = 1 on texels 94 ..=
+    /// 129 x 30 ..= 65) is one texel wider than the matte (255 on 95 ..= 128
+    /// x 31 ..= 64), so T1 starts in tile column 29 and p-tile-2 (zero
+    /// weights from tile 28 on) still shows tile 29's own mean at the seen
+    /// pixels of x = 464 .. 470, where the undilated alpha is 0 and the
+    /// matte dilated twice (texels 93 ..= 130) is not: the two sums differ.
+    /// The whole leak is recomputed here from the share plane and the
+    /// alpha, independently of `leak`'s loop.
+    #[test]
+    fn a_product_forms_leak_uses_the_undilated_seen_factor() {
+        use super::super::planes::{block_matte, with_product};
+        let grid = Grid::product(1280, 720);
+        let alpha = block_matte(95..=128, 31..=64, false);
+        let p: Vec<f32> = block_matte(94..=129, 30..=65, false)
+            .iter()
+            .map(|&b| f32::from(b) / 255.0)
+            .collect();
+        let weights = with_product(&alpha);
+        let person = Person::new(&grid, (&p, 256, 144), &weights.alpha);
+        let up = Up::new(&grid);
+        let m = Measuring {
+            grid: &grid,
+            up: &up,
+            weights: &weights,
+            person: &person,
+        };
+        let candidate = named("p-tile-2");
+        let zeros = vec![0.0; grid.pixels()];
+        let colour = std::array::from_fn(|_| candidate.run(&grid, &weights, &zeros).unwrap());
+        let mut histograms = [[[0; 65]; 7]; 3];
+        let got = numbers(&m, &candidate, &colour, &mut histograms)
+            .unwrap()
+            .leak_sum[0][6];
+        let t1: Vec<f64> = person.t1.iter().map(|&b| f64::from(u8::from(b))).collect();
+        let share = candidate.run(&grid, &weights, &t1).unwrap();
+        let sum_with = |seen: &dyn Fn(usize) -> f64| -> f64 {
+            (0..grid.pixels())
+                .filter(|&p| !person.t1[p])
+                .map(|p| up.at(&share.values, p % 1280, p / 1280) * seen(p))
+                .sum()
+        };
+        let undilated = sum_with(&|p| 1.0 - f64::from(weights.alpha[p]) / 255.0);
+        let dilated = sum_with(&|p| weights.by_dilation[2][p]);
+        assert!(
+            undilated > 0.0 && (undilated - dilated).abs() > 1e-6,
+            "premise"
+        );
+        assert!(
+            (got - undilated).abs() <= 1e-9 * undilated,
+            "{got} {undilated}"
+        );
     }
 
     /// The raw step at 10: pixels outside T1 under 48 px from it are

@@ -7,9 +7,11 @@
 //! use a full-resolution weight plane (1 where the backdrop is seen, 0 under
 //! the person). [`today_bytes`] is the same pipeline with the product's
 //! three integer roundings, which must equal the product's blur byte for
-//! byte: that is what ties these f64 forms to the product.
+//! byte: that is what ties these f64 forms to the product. The product
+//! forms' backdrop and tile weights come through the render crate's
+//! measuring exports ([`product_backdrop`], [`product_tiles`]).
 
-use garim_core::{CaptureGeneration, CaptureTime, Frame, FrameMut, FrameSize, PixelFormat};
+use garim_core::{CaptureGeneration, CaptureTime, Frame, FrameMut, FrameSize, Matte, PixelFormat};
 
 /// The small plane's long side, about (`blur.rs`'s `SMALL_LONG_SIDE`).
 const SMALL_LONG_SIDE: usize = 80;
@@ -404,6 +406,86 @@ fn up_rounded(grid: &Grid, small: &[u64]) -> Vec<u8> {
 /// render crate's measuring export (`bounds::strong_blurred` on the branch
 /// `measure/matte-bounds`, made size-generic).
 pub(super) fn product_blur(grid: &Grid, bgra: &[u8]) -> Option<Vec<u8>> {
+    through_product(grid, bgra, |input, view| {
+        garim_render::strong_blur(input, view)
+    })
+}
+
+/// How far, in levels, the tool's f64 product form may be from the
+/// product's `weighted_backdrop` bytes for the same weights. The product
+/// rounds four times where the f64 form does not: the downscale's tile mean
+/// (half a level); each of the eight weighted passes (`(n + 127) / 255`,
+/// at most 128/255 of a unit at that pass's scale of 5^k, which the later
+/// passes carry with non-negative coefficients summing to 5 and the one
+/// division by 5^8 shrinks to (128/255) / 5^k: summed over k = 1 .. 8,
+/// (128/255) (1 - 5^-8) / 4 = 0.1255); the finish's division (half a
+/// level); and the upscale (half a level). Every stage is a convex
+/// combination, so earlier errors do not grow: 0.5 + 0.1255 + 0.5 + 0.5 =
+/// 1.6255, rounded up.
+pub(super) const PRODUCT_BOUND: f64 = 1.63;
+
+/// The largest difference, over every colour channel of every pixel,
+/// between the up-scaled small planes `ours` and the BGRA bytes `product`.
+pub(super) fn worst_against(grid: &Grid, up: &Up, ours: &[Small; 3], product: &[u8]) -> f64 {
+    let mut worst = 0.0f64;
+    for p in 0..grid.pixels() {
+        let (x, y) = (p % grid.width, p / grid.width);
+        for (c, small) in ours.iter().enumerate() {
+            let byte = product
+                .get(4 * p + c)
+                .copied()
+                .map_or(f64::INFINITY, f64::from);
+            worst = worst.max((up.at(&small.values, x, y) - byte).abs());
+        }
+    }
+    worst
+}
+
+/// The product's blur backdrop of a BGRA frame of `grid`'s size under the
+/// matte `matte` with the person grown by `grow` tiles, through the render
+/// crate's measuring export `weighted_backdrop`; `None` when it refuses.
+pub(super) fn product_backdrop(
+    grid: &Grid,
+    bgra: &[u8],
+    matte: (&[u8], usize, usize),
+    grow: usize,
+) -> Option<Vec<u8>> {
+    let matte = matte_of(matte)?;
+    through_product(grid, bgra, |input, view| {
+        garim_render::weighted_backdrop(input, &matte, grow, view).ok()
+    })
+}
+
+/// The product's tile weights of `matte` for a frame of `width` x `height`,
+/// with the person grown by `grow` tiles (`garim_render::tile_weights`).
+pub(super) fn product_tiles(
+    matte: (&[u8], usize, usize),
+    width: usize,
+    height: usize,
+    grow: usize,
+) -> Option<(Vec<u8>, usize, usize)> {
+    garim_render::tile_weights(&matte_of(matte)?, width, height, grow)
+}
+
+/// A product `Matte` holding these weights, unstamped: the exports read
+/// only its size and weights. `None` when the length does not fit.
+fn matte_of((alpha, width, height): (&[u8], usize, usize)) -> Option<Matte> {
+    let mut matte = Matte::new(width, height)?;
+    let into = matte.alpha_mut();
+    if into.len() != alpha.len() {
+        return None;
+    }
+    into.copy_from_slice(alpha);
+    Some(matte)
+}
+
+/// `draw` run on `bgra` as a product `Frame` of `grid`'s size into a new
+/// BGRA buffer of the same size.
+fn through_product(
+    grid: &Grid,
+    bgra: &[u8],
+    draw: impl FnOnce(&Frame<'_>, &mut FrameMut<'_>) -> Option<()>,
+) -> Option<Vec<u8>> {
     let width = u32::try_from(grid.width).ok()?;
     let height = u32::try_from(grid.height).ok()?;
     let size = FrameSize::new(width, height).ok()?;
@@ -418,7 +500,7 @@ pub(super) fn product_blur(grid: &Grid, bgra: &[u8]) -> Option<Vec<u8>> {
     .ok()?;
     let mut out = vec![0; bgra.len()];
     let mut view = FrameMut::new(PixelFormat::Bgra8, size, (&mut out, grid.width * 4)).ok()?;
-    garim_render::strong_blur(&input, &mut view)?;
+    draw(&input, &mut view)?;
     Some(out)
 }
 
@@ -498,6 +580,77 @@ mod tests {
             }
         }
         assert!(worst <= 1.5, "{worst}");
+    }
+
+    /// The f64 backdrop of candidate `name` over `frame`'s three channels.
+    fn backdrop_of(
+        grid: &Grid,
+        weights: &super::super::planes::Weights,
+        name: &str,
+        frame: &[u8],
+    ) -> [Small; 3] {
+        let candidate = super::super::planes::named(name);
+        std::array::from_fn(|c| candidate.run(grid, weights, &channel(frame, c)).unwrap())
+    }
+
+    /// The soft-edged block matte of the control: 255 on texels 96 ..= 127
+    /// x 32 ..= 63 (x = 480 .. 639, y = 160 .. 319), 170 and 85 on the two
+    /// rings round it.
+    fn soft_block() -> Vec<u8> {
+        super::super::planes::block_matte(96..=127, 32..=63, true)
+    }
+
+    /// THE CONTROL: the tool's f64 p-tile-N backdrop of a structured frame
+    /// against the product's `weighted_backdrop` bytes for the same grow,
+    /// on the product's grid, within 1.63 levels in every channel of every
+    /// pixel (the bound's arithmetic is at [`PRODUCT_BOUND`]).
+    #[test]
+    fn the_product_control_passes_on_a_structured_frame() {
+        let grid = Grid::product(1280, 720);
+        let frame = structured(1280, 720);
+        let alpha = soft_block();
+        let weights = super::super::planes::with_product(&alpha);
+        let up = Up::new(&grid);
+        for (grow, name) in ["p-tile", "p-tile-1", "p-tile-2"].into_iter().enumerate() {
+            let ours = backdrop_of(&grid, &weights, name, &frame);
+            let product = product_backdrop(&grid, &frame, (&alpha, 256, 144), grow).unwrap();
+            let worst = worst_against(&grid, &up, &ours, &product);
+            println!("control grow {grow}: worst {worst}");
+            assert!(worst <= PRODUCT_BOUND, "grow {grow}: {worst}");
+        }
+    }
+
+    /// THE CONTROL'S POWER: it fails when the tool's weights are not the
+    /// product's. The tool at grow 1 against the product at grow 0: the
+    /// ring of tiles the grow sets from partial weight to 0 keeps its own
+    /// tile mean instead of a blend with its neighbours, which in the
+    /// structured frame's G gradient (16 levels a tile across, 32 down)
+    /// moves those tiles by several levels. The tool's weights flipped top
+    /// to bottom put the zero block at tile rows 25 ..= 34 instead of
+    /// 10 ..= 19: both regions change from blended to kept.
+    #[test]
+    fn the_product_control_fails_on_other_weights() {
+        let grid = Grid::product(1280, 720);
+        let frame = structured(1280, 720);
+        let alpha = soft_block();
+        let up = Up::new(&grid);
+        let product = product_backdrop(&grid, &frame, (&alpha, 256, 144), 0).unwrap();
+        let weights = super::super::planes::with_product(&alpha);
+        let grown = backdrop_of(&grid, &weights, "p-tile-1", &frame);
+        let worst = worst_against(&grid, &up, &grown, &product);
+        println!("power grow 1 against 0: worst {worst}");
+        assert!(worst > PRODUCT_BOUND, "grow 1 against 0: {worst}");
+
+        let flipped = super::super::planes::Weights::with_product(&grid, (&alpha, 256, 144), |g| {
+            let (bytes, w, h) = super::super::planes::product_tiles(&alpha, g)?;
+            let rows: Vec<u8> = bytes.chunks(w).rev().flatten().copied().collect();
+            Some((rows, w, h))
+        })
+        .unwrap();
+        let ours = backdrop_of(&grid, &flipped, "p-tile", &frame);
+        let worst = worst_against(&grid, &up, &ours, &product);
+        println!("power flipped: worst {worst}");
+        assert!(worst > PRODUCT_BOUND, "flipped: {worst}");
     }
 
     /// An 8 x 2 plane at factor 2: tiles 0 to 2 are 0, tile 3 (x = 6, 7)

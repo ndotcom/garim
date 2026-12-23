@@ -16,9 +16,9 @@
 //! measures (`run.rs`) and returns the lines to print. At most
 //! `GARIM_MEASURE_HALO_MOST` frames are measured (700 unless set).
 //!
-//! With `--halo-stills <directory>` the stills of `stills.rs` are written
-//! there, raw BGRA, and their numbers, clip indices and candidates are
-//! printed. Nothing else is written; the lines carry numbers and fixed
+//! With `--halo-stills <directory>` the stills of `stills.rs` (TODAY and the
+//! product forms, from the product's own bytes) are written there, raw
+//! BGRA, and their numbers, clip indices and candidates are printed. Nothing else is written; the lines carry numbers and fixed
 //! words only.
 
 mod blur;
@@ -41,7 +41,7 @@ use crate::args::{HEIGHT, WIDTH};
 use crate::locked;
 use blur::Grid;
 use pairing::Kept;
-use planes::{CANDIDATES, Weights};
+use planes::CANDIDATES;
 
 /// Kept steps at most (about 0.5 GB of multiclass planes); past it nothing
 /// more is kept and the run is not read.
@@ -191,24 +191,26 @@ fn read_frame(paths: &[String], clip: u32) -> Option<Vec<u8>> {
 }
 
 /// Chooses, composites and writes the stills; one line per still (its
-/// file number, clip index and candidate) and one for the writer.
+/// file number, clip index and candidate), one for a cut by the cap, and
+/// one for the writer.
 fn stills_text(dir: PathBuf, outcome: &run::Outcome, steps: &[Kept], paths: &[String]) -> String {
-    let picks = stills::choose(&outcome.facts, &outcome.flickers);
+    let (picks, cut) = stills::choose(&outcome.facts, &outcome.flickers);
     let grid = grid();
     let mut text = String::new();
     for (n, pick) in picks.iter().enumerate() {
         let name = CANDIDATES[pick.candidate].name;
         text.push_str(&format!("# halo still {n:06} {} {name}\n", pick.shot.clip));
     }
+    if cut > 0 {
+        text.push_str(&format!("# halo stills cut {cut}\n"));
+    }
     let made = picks.iter().zip(0u64..).filter_map(|(pick, n)| {
         let frame = read_frame(paths, pick.shot.clip)?;
         let matte = &steps[pick.shot.matte];
-        let size = (matte.kind.width(), matte.kind.height());
-        let weights = Weights::new(&grid, (&matte.alpha, size.0, size.1))?;
-        Some((
-            n,
-            stills::composite(&grid, &frame, &weights, pick.candidate)?,
-        ))
+        let field = (&matte.alpha[..], matte.kind.width(), matte.kind.height());
+        let alpha = planes::scaled_alpha(&grid, field)?;
+        let still = stills::composite(&grid, &frame, field, &alpha, pick.candidate)?;
+        Some((n, still))
     });
     match stills::write_all(dir, made) {
         Ok(written) => text.push_str(&format!(

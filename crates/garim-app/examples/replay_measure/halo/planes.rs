@@ -5,6 +5,7 @@
 //! and two texels), and the candidates themselves.
 
 use super::blur::{self, Form, Grid, Placement, Small};
+use super::pairing::Skip;
 
 /// A matte or a probability field: its values, width and height.
 pub(super) type Field<'a, T> = (&'a [T], usize, usize);
@@ -17,6 +18,10 @@ pub(super) struct Candidate {
     pub(super) placement: Placement,
     /// Texels the matte is dilated by before its weights are made.
     pub(super) dilation: usize,
+    /// For a product form: the product's own tile weights
+    /// (`garim_render::tile_weights`) with the person grown by this many
+    /// small texels, in place of the matte's weight plane.
+    pub(super) grow: Option<usize>,
 }
 
 const fn candidate(
@@ -30,12 +35,26 @@ const fn candidate(
         form,
         placement,
         dilation,
+        grow: None,
     }
 }
 
-/// The candidates, in the order every output line uses. The dilated tile
-/// ones come last so the indices of the others stay as they were.
-pub(super) const CANDIDATES: [Candidate; 11] = [
+/// A product form: the centre-fill tile operator over the product's tile
+/// weights grown by `grow` (the product's `grow N` is N tiles, 16 px at
+/// 720p; the tool's `+N` is N matte texels, 5 px).
+const fn product(name: &'static str, grow: usize) -> Candidate {
+    Candidate {
+        name,
+        form: Form::CentreFill,
+        placement: Placement::Tile,
+        dilation: 0,
+        grow: Some(grow),
+    }
+}
+
+/// The candidates, in the order every output line uses. Later additions
+/// come last so the indices of the others stay as they were.
+pub(super) const CANDIDATES: [Candidate; 14] = [
     candidate("today", Form::Today, Placement::Tile, 0),
     candidate("cf-tile", Form::CentreFill, Placement::Tile, 0),
     candidate("cf-pixel", Form::CentreFill, Placement::Pixel, 0),
@@ -47,15 +66,26 @@ pub(super) const CANDIDATES: [Candidate; 11] = [
     candidate("cf-tile+1", Form::CentreFill, Placement::Tile, 1),
     candidate("cf-tile+2", Form::CentreFill, Placement::Tile, 2),
     candidate("nc-tile+1", Form::Normalised, Placement::Tile, 1),
+    product("p-tile", 0),
+    product("p-tile-1", 1),
+    product("p-tile-2", 2),
 ];
+
+/// The product's tile weights as (bytes, small width, small height).
+pub(super) type TileBytes = (Vec<u8>, usize, usize);
 
 /// The product's alpha at frame size and the candidates' weights.
 pub(super) struct Weights {
     /// `A`: the matte scaled by the product's own scaling, bytes.
     pub(super) alpha: Vec<u8>,
     /// `1 - A_d / 255` for the matte dilated `d` = 0, 1, 2 texels; the
-    /// first is also the seen factor `v`.
+    /// first is also the seen factor `v`, for every candidate.
     pub(super) by_dilation: [Vec<f64>; 3],
+    /// The product's tile weights for grow 0, 1, 2, spread over the frame
+    /// (every pixel of a tile carries its byte / 255, so DOWN's mean gives
+    /// the tile's weight back); `None` unless made by
+    /// [`Weights::with_product`], so the product forms cannot run on it.
+    pub(super) product: Option<[Vec<f64>; 3]>,
 }
 
 impl Weights {
@@ -75,7 +105,32 @@ impl Weights {
         Some(Weights {
             alpha: a0,
             by_dilation,
+            product: None,
         })
+    }
+
+    /// As [`Weights::new`], with the product's tile weights `tiles(grow)`
+    /// for grow 0, 1, 2. `matte-size-mismatch` when the matte does not fit
+    /// its sizes, `export-refused` when `tiles` gives none, `grid-mismatch`
+    /// when they are not of `grid`'s small plane.
+    pub(super) fn with_product(
+        grid: &Grid,
+        matte: Field<'_, u8>,
+        tiles: impl Fn(usize) -> Option<TileBytes>,
+    ) -> Result<Weights, Skip> {
+        let mut weights = Weights::new(grid, matte).ok_or(Skip::MatteSizeMismatch)?;
+        let spread = |grow: usize| {
+            let (bytes, width, height) = tiles(grow).ok_or(Skip::ExportRefused)?;
+            let ours = (grid.small_width, grid.small_height);
+            if (width, height) != ours || bytes.len() != grid.texels() {
+                return Err(Skip::GridMismatch);
+            }
+            Ok((0..grid.pixels())
+                .map(|p| f64::from(bytes[grid.texel_of(p % grid.width, p / grid.width)]) / 255.0)
+                .collect())
+        };
+        weights.product = Some([spread(0)?, spread(1)?, spread(2)?]);
+        Ok(weights)
     }
 
     /// The seen factor `v = 1 - A / 255` at pixel `p`.
@@ -108,10 +163,14 @@ pub(super) fn scaled_alpha(grid: &Grid, matte: Field<'_, u8>) -> Option<Vec<u8>>
 }
 
 impl Candidate {
-    /// This candidate's DOWN and PASSES over `plane`.
-    pub(super) fn run(&self, grid: &Grid, weights: &Weights, plane: &[f64]) -> Small {
-        let w = &weights.by_dilation[self.dilation];
-        blur::run(grid, plane, w, self.form, self.placement)
+    /// This candidate's DOWN and PASSES over `plane`; `None` for a product
+    /// form on weights made without the product's.
+    pub(super) fn run(&self, grid: &Grid, weights: &Weights, plane: &[f64]) -> Option<Small> {
+        let w = match self.grow {
+            None => weights.by_dilation.get(self.dilation)?,
+            Some(grow) => weights.product.as_ref()?.get(grow)?,
+        };
+        Some(blur::run(grid, plane, w, self.form, self.placement))
     }
 }
 
@@ -122,6 +181,44 @@ pub(super) fn named(name: &str) -> Candidate {
         .into_iter()
         .find(|c| c.name == name)
         .unwrap_or_else(|| panic!("no candidate {name}"))
+}
+
+/// A 256 x 144 matte, 255 on the texels `xs` x `ys`; with `soft`, the
+/// ring one texel round it is 170 and the next 85 (Chebyshev rings).
+#[cfg(test)]
+pub(super) fn block_matte(
+    xs: std::ops::RangeInclusive<usize>,
+    ys: std::ops::RangeInclusive<usize>,
+    soft: bool,
+) -> Vec<u8> {
+    let ring = |i: usize, r: &std::ops::RangeInclusive<usize>| {
+        (*r.start())
+            .saturating_sub(i)
+            .max(i.saturating_sub(*r.end()))
+    };
+    (0..256 * 144)
+        .map(|n| match ring(n % 256, &xs).max(ring(n / 256, &ys)) {
+            0 => 255,
+            1 if soft => 170,
+            2 if soft => 85,
+            _ => 0,
+        })
+        .collect()
+}
+
+/// The product's tile weights, grown by `grow`, of a 256 x 144 matte at
+/// 1280 x 720.
+#[cfg(test)]
+pub(super) fn product_tiles(alpha: &[u8], grow: usize) -> Option<TileBytes> {
+    blur::product_tiles((alpha, 256, 144), 1280, 720, grow)
+}
+
+/// The tool's weights of a 256 x 144 matte at 1280 x 720, with the
+/// product's tile weights for every grow.
+#[cfg(test)]
+pub(super) fn with_product(alpha: &[u8]) -> Weights {
+    let grid = Grid::product(1280, 720);
+    Weights::with_product(&grid, (alpha, 256, 144), |g| product_tiles(alpha, g)).unwrap()
 }
 
 #[cfg(test)]
@@ -151,8 +248,14 @@ mod tests {
 
     /// `name`'s share of the person (indicator `person`) at `(x, y)`.
     fn share(grid: &Grid, weights: &Weights, name: &str, person: &[f64], x: usize) -> f64 {
-        let small = named(name).run(grid, weights, person);
+        let small = named(name).run(grid, weights, person).unwrap();
         Up::new(grid).at(&small.values, x, grid.height / 2)
+    }
+
+    /// The f64 candidates: the product forms need the product's weights,
+    /// which a matte of these small sizes does not have.
+    fn matte_candidates() -> impl Iterator<Item = Candidate> {
+        CANDIDATES.into_iter().filter(|c| c.grow.is_none())
     }
 
     #[test]
@@ -160,9 +263,9 @@ mod tests {
         let grid = Grid::new(40, 24, 4);
         let weights = Weights::new(&grid, (&[0; 48], 8, 6)).unwrap();
         let plane = plane_of(&grid, |x, y| ((x * 37 + y * 11) % 23) as f64);
-        let today = named("today").run(&grid, &weights, &plane).values;
-        for candidate in CANDIDATES {
-            let values = candidate.run(&grid, &weights, &plane).values;
+        let today = named("today").run(&grid, &weights, &plane).unwrap().values;
+        for candidate in matte_candidates() {
+            let values = candidate.run(&grid, &weights, &plane).unwrap().values;
             let worst = values
                 .iter()
                 .zip(&today)
@@ -179,8 +282,8 @@ mod tests {
         let weights = Weights::new(&grid, (&matte, 8, 6)).unwrap();
         let plane = vec![7.0; grid.pixels()];
         let up = Up::new(&grid);
-        for candidate in CANDIDATES {
-            let small = candidate.run(&grid, &weights, &plane);
+        for candidate in matte_candidates() {
+            let small = candidate.run(&grid, &weights, &plane).unwrap();
             let worst = (0..grid.pixels())
                 .map(|p| (up.at(&small.values, p % 40, p / 40) - 7.0).abs())
                 .fold(0.0, f64::max);
@@ -388,7 +491,7 @@ mod tests {
             let got = share(&grid, &weights, name, &person, 47);
             assert!((got - want).abs() < 1e-12, "{name}: {got} {want}");
         }
-        for candidate in CANDIDATES {
+        for candidate in matte_candidates() {
             let got = share(&grid, &weights, candidate.name, &person, 47);
             assert!(got > 0.0, "{}", candidate.name);
         }
@@ -403,7 +506,7 @@ mod tests {
             candidate("cf-tile+2", Form::CentreFill, Placement::Tile, 2),
             candidate("nc-tile+1", Form::Normalised, Placement::Tile, 1),
         ];
-        assert_eq!(CANDIDATES[8..], tail);
+        assert_eq!(CANDIDATES[8..11], tail);
     }
 
     /// The raw step at i0 = 10 (person x >= 48, `matte_step(10)`) under the
@@ -484,6 +587,179 @@ mod tests {
             let got = share(&grid, &weights, name, &person, 47) * weights.seen(8 * 160 + 47);
             assert!((got - want).abs() < 1e-12, "{name}: {got} {want}");
         }
+    }
+
+    /// The product forms are appended after the eleven f64 ones: the
+    /// centre-fill tile operator fed the product's tile weights grown by 0,
+    /// 1 and 2 small texels, with no matte dilation of their own.
+    #[test]
+    fn the_product_candidates_are_in_the_table() {
+        assert_eq!(CANDIDATES.len(), 14);
+        let tail: Vec<_> = CANDIDATES[11..]
+            .iter()
+            .map(|c| (c.name, c.form, c.placement, c.dilation, c.grow))
+            .collect();
+        assert_eq!(
+            tail,
+            [
+                ("p-tile", Form::CentreFill, Placement::Tile, 0, Some(0)),
+                ("p-tile-1", Form::CentreFill, Placement::Tile, 0, Some(1)),
+                ("p-tile-2", Form::CentreFill, Placement::Tile, 0, Some(2)),
+            ]
+        );
+        assert!(CANDIDATES[..11].iter().all(|c| c.grow.is_none()));
+    }
+
+    /// The product's own grid at 1280 x 720: factor 16, 80 x 45 tiles.
+    fn product_grid() -> Grid {
+        Grid::product(1280, 720)
+    }
+
+    /// Each tile's pixels carry its byte / 255, so DOWN's mean weight of a
+    /// tile is the byte / 255 again: 256 equal terms summed and divided by
+    /// 256 (partial tiles: none at 1280 x 720) lose at most a few ulps.
+    #[test]
+    fn the_spread_plane_carries_each_tiles_byte() {
+        let grid = product_grid();
+        let alpha = block_matte(96..=127, 32..=63, true);
+        let weights = with_product(&alpha);
+        let product = weights.product.as_ref().unwrap();
+        for (grow, spread) in product.iter().enumerate() {
+            let (bytes, width, height) = product_tiles(&alpha, grow).unwrap();
+            assert_eq!((width, height), (80, 45));
+            let distinct: std::collections::BTreeSet<u8> = bytes.iter().copied().collect();
+            assert!(distinct.len() > 2, "premise: {distinct:?}");
+            let zeros = vec![0.0; grid.pixels()];
+            let (_, means) = blur::down(&grid, &zeros, spread, Placement::Tile);
+            for (t, (&byte, mean)) in bytes.iter().zip(&means).enumerate() {
+                let want = f64::from(byte) / 255.0;
+                assert!((mean - want).abs() <= 1e-12, "grow {grow} tile {t}");
+            }
+        }
+    }
+
+    /// A refused export (no weights) skips the frame as `export-refused`;
+    /// weights of another grid (40 x 23 against the tool's 80 x 45) as
+    /// `grid-mismatch`, also when only the plane's length is wrong.
+    #[test]
+    fn the_product_weights_skip_a_refused_export_and_another_grid() {
+        use super::super::pairing::Skip;
+        let grid = product_grid();
+        let alpha = block_matte(96..=127, 32..=63, true);
+        let matte = (&alpha[..], 256, 144);
+        let refused = Weights::with_product(&grid, matte, |_| None);
+        assert_eq!(refused.err(), Some(Skip::ExportRefused));
+        let other = Weights::with_product(&grid, matte, |_| Some((vec![0; 40 * 23], 40, 23)));
+        assert_eq!(other.err(), Some(Skip::GridMismatch));
+        let short = Weights::with_product(&grid, matte, |_| Some((vec![0; 10], 80, 45)));
+        assert_eq!(short.err(), Some(Skip::GridMismatch));
+        let refused_late = Weights::with_product(&grid, matte, |g| {
+            (g < 2).then(|| product_tiles(&alpha, g)).flatten()
+        });
+        assert_eq!(refused_late.err(), Some(Skip::ExportRefused));
+    }
+
+    /// The hard block matte of the product tests: 255 on texels 95 ..= 128
+    /// across and 31 ..= 64 down, 0 elsewhere. At 1280 x 720 frame x reads
+    /// texel x / 5 and the next with weight (x mod 5) x 256 / 5 rounded down
+    /// (0, 51, 102, 153, 204 in 256ths); rows the same.
+    ///
+    /// Tile columns (16 px): column 30 (x = 480 .. 495) to 39 (624 .. 639)
+    /// read only texels 96 ..= 128 (x = 639 reads 127 and 128): all 255.
+    /// Column 29 (x = 464 .. 479): x <= 470 reads texels <= 94 at weight 0
+    /// (alpha 0), x = 471 .. 474 read 94 and 95 at 51 .. 204 (alpha 255 w /
+    /// 256), x = 475 .. 479 read 95 .. 96 (255). On an interior row its
+    /// exact mean is 255 (51 + 102 + 153 + 204 + 5 x 256) / (256 x 16) =
+    /// 255 x 1790 / 4096 = 111.44, rounded half up 111: weight 255 - 111 =
+    /// 144. Column 28 (x = 448 .. 463) reads texels <= 92 .. 93: 0, weight
+    /// 255. Column 40 (x = 640 .. 655) reads 128 and 129 at x = 640 .. 644:
+    /// partial. Rows alike: tile rows 10 ..= 19 all 255, rows 9 and 20
+    /// partial, rows 8 and 21 and beyond 0.
+    fn hard_block() -> Vec<u8> {
+        block_matte(95..=128, 31..=64, false)
+    }
+
+    /// The indicator of the tiles `columns` x `rows` (16 px each).
+    fn tiles_indicator(
+        grid: &Grid,
+        columns: std::ops::RangeInclusive<usize>,
+        rows: std::ops::RangeInclusive<usize>,
+    ) -> Vec<f64> {
+        plane_of(grid, |x, y| {
+            f64::from(u8::from(
+                columns.contains(&(x / 16)) && rows.contains(&(y / 16)),
+            ))
+        })
+    }
+
+    /// The share of `name` of `person` at pixel `(x, y)` of the product grid.
+    fn share_at(weights: &Weights, name: &str, person: &[f64], (x, y): (usize, usize)) -> f64 {
+        let grid = product_grid();
+        let small = named(name).run(&grid, weights, person).unwrap();
+        Up::new(&grid).at(&small.values, x, y)
+    }
+
+    /// The person is tiles 30 ..= 39 x 10 ..= 19 (x = 480 .. 639, y = 160 ..
+    /// 319), the hard block matte one texel (5 px) past it on every side,
+    /// so every person tile has weight 0 under grow 0 (`hard_block`). A
+    /// centre-fill pass gives a tile `sum of w_t v_t + (5 - sum w_t) v_c`
+    /// over 5: a person tap brings w = 0, a non-person tap v = 0, and a
+    /// non-person centre v_c = 0; so every tile outside the person stays
+    /// exactly 0 through every pass. Pixel (471, 239) reads texels 28 and 29
+    /// across (2 x 471 + 1 - 16 = 927 = 28 x 32 + 31) and 14 and 15 down
+    /// (2 x 239 + 1 - 16 = 463 = 14 x 32 + 15): no person texel, share 0.
+    /// TODAY carries the person there through its passes: above 0.
+    #[test]
+    fn a_person_wholly_inside_the_matte_leaks_nothing_through_the_product_weights() {
+        let grid = product_grid();
+        let weights = with_product(&hard_block());
+        let (bytes, _, _) = product_tiles(&hard_block(), 0).unwrap();
+        let person_tiles = (10..=19).flat_map(|row| (30..=39).map(move |column| row * 80 + column));
+        assert!(person_tiles.into_iter().all(|t| bytes[t] == 0), "premise");
+        let person = tiles_indicator(&grid, 30..=39, 10..=19);
+        assert_eq!(share_at(&weights, "p-tile", &person, (471, 239)), 0.0);
+        assert!(share_at(&weights, "today", &person, (471, 239)) > 0.0);
+    }
+
+    /// The product's grow moves the zero weights out by whole tiles. On tile
+    /// row 14 (interior: see `hard_block`), columns from the block's inner
+    /// edge (30) outward: grow 0 gives 0, 144, 255 at columns 30, 29, 28;
+    /// each grow is a 3 x 3 minimum, so grow 1 gives 0, 0, 144, 255 at 30,
+    /// 29, 28, 27 and grow 2 gives 0, 144, 255 at 28, 27, 26.
+    ///
+    /// Shares, where a zero-weight tile's own mean is not what is read: a
+    /// tile outside the person stays 0 unless some person tile with weight
+    /// above 0 is within reach (the rule of the test above).
+    /// Person A = tiles 29 ..= 40 x 9 ..= 20 (one tile past grow 0's zero
+    /// block). Pixel P1 = (455, 239) reads texels 27 and 28 across
+    /// (2 x 455 + 1 - 16 = 895 = 27 x 32 + 31), outside A. Grow 0: tile 29 (weight
+    /// 144, person) is a tap of tile 28's first horizontal pass: above 0.
+    /// Grow 1 and 2: every tile of A has weight 0: exactly 0.
+    /// Person B = tiles 28 ..= 41 x 8 ..= 21. Pixel P2 = (439, 239) reads
+    /// texels 26 and 27 (863 = 26 x 32 + 31), outside B. Grow 1: tile 28
+    /// (weight 144, person) is a tap of tiles 26 and 27: above 0. Grow 2:
+    /// every tile of B has weight 0: exactly 0.
+    #[test]
+    fn grow_moves_the_zero_weights_out_by_whole_tiles() {
+        let grid = product_grid();
+        let alpha = hard_block();
+        let row = |grow: usize, columns: &[usize]| -> Vec<u8> {
+            let (bytes, _, _) = product_tiles(&alpha, grow).unwrap();
+            columns.iter().map(|c| bytes[14 * 80 + c]).collect()
+        };
+        assert_eq!(row(0, &[30, 29, 28]), [0, 144, 255]);
+        assert_eq!(row(1, &[30, 29, 28, 27]), [0, 0, 144, 255]);
+        assert_eq!(row(2, &[28, 27, 26]), [0, 144, 255]);
+
+        let weights = with_product(&alpha);
+        let a = tiles_indicator(&grid, 29..=40, 9..=20);
+        let b = tiles_indicator(&grid, 28..=41, 8..=21);
+        let (p1, p2) = ((455, 239), (439, 239));
+        assert!(share_at(&weights, "p-tile", &a, p1) > 0.0);
+        assert_eq!(share_at(&weights, "p-tile-1", &a, p1), 0.0);
+        assert_eq!(share_at(&weights, "p-tile-2", &a, p1), 0.0);
+        assert!(share_at(&weights, "p-tile-1", &b, p2) > 0.0);
+        assert_eq!(share_at(&weights, "p-tile-2", &b, p2), 0.0);
     }
 
     /// The raw step's person under a matte two texels outside it: 0 up to

@@ -42,11 +42,16 @@ pub(super) enum Skip {
     /// A kept plane is not its model's size (the hook hands the kind's
     /// length, so this stays 0).
     MatteSizeMismatch,
+    /// The product's export refused the frame (`tile_weights` gave no
+    /// weights or `weighted_backdrop` an error): no candidate is measured.
+    ExportRefused,
+    /// The product's tile weights are not of the tool's grid.
+    GridMismatch,
 }
 
 impl Skip {
     /// Every skip, in the order of the enum (its index into a count).
-    pub(super) const ALL: [Skip; 9] = [
+    pub(super) const ALL: [Skip; 11] = [
         Skip::NoClipIndex,
         Skip::NoBlendRecorded,
         Skip::MatteStepNotKept,
@@ -56,6 +61,8 @@ impl Skip {
         Skip::KindsDiffer,
         Skip::FrameUnreadable,
         Skip::MatteSizeMismatch,
+        Skip::ExportRefused,
+        Skip::GridMismatch,
     ];
 
     pub(super) fn name(self) -> &'static str {
@@ -69,6 +76,8 @@ impl Skip {
             Skip::KindsDiffer => "kinds-differ",
             Skip::FrameUnreadable => "frame-unreadable",
             Skip::MatteSizeMismatch => "matte-size-mismatch",
+            Skip::ExportRefused => "export-refused",
+            Skip::GridMismatch => "grid-mismatch",
         }
     }
 }
