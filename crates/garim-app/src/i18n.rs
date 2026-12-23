@@ -1264,7 +1264,7 @@ mod tests {
     /// so they are in no bundle the app loads and are held here alone.
     const EN_INSTALLER: &str = include_str!("../../../i18n/en/installer.ftl");
     const KO_INSTALLER: &str = include_str!("../../../i18n/ko/installer.ftl");
-    const INSTALLER_IDS: [&str; 24] = [
+    const INSTALLER_IDS: [&str; 26] = [
         "installer-no-close-applications",
         "installer-in-use-garim",
         "installer-in-use-named",
@@ -1274,6 +1274,8 @@ mod tests {
         "installer-downgrade",
         "installer-wrong-directory",
         "installer-directory-not-safe",
+        "installer-needs-x64",
+        "installer-needs-arm64",
         "installer-registration-failed",
         "installer-settings-left",
         "installer-finished-open-from-start",
