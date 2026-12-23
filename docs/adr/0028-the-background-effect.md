@@ -1629,9 +1629,7 @@ maintainer; none is kept in the repository.
 Status of this amendment: proposed. The measured places were entered on
 2026-12-23 (marked "measured" below). It is accepted, and product code
 merges, when that text has been read again by a reader who did not write
-it, the multiclass model's flicker has been looked at in motion, the
-background seen through a hole of the matte has been looked at at full
-size (the rule's hole condition is not judged yet, below), and the
+it, the multiclass model's flicker has been looked at in motion, and the
 maintainer has accepted the time the change costs (it is over the bench
 skill's 3 % line on three rows, and under every budget).
 
@@ -1696,8 +1694,18 @@ added.
   (between an arm and the body) is blurred by its tile mean and the
   up-scaling only (a 16 px tile at 720p): less blurred than before. In
   the ten clips the holes were small (at most 2,925 px in one frame on the
-  multiclass model, 1,995 on the landscape model), and the panels of whole
-  frames at half size were too small to judge one: NOT JUDGED yet. At
+  multiclass model, 1,995 on the landscape model), and nearly all of them lay in one clip (frames with a hole of 300 px or
+  more: 385 and 84 in that clip on the two models, 1 to 5 in three other
+  clips, none in six). Judged on that clip alone, at one place, on four
+  frames and both models, in crops at four times the size, unlabelled and
+  shuffled: inside the hole this form shows the hole tile's own colour, a
+  smooth patch that passes for the thing that is there, where the old
+  blur showed its wide mix through the hole as a hard-edged square of a
+  colour neither the room's nor the object's; in neither is the background
+  sharper than blurred. (The reader took the square for this form before
+  the key and was wrong.) Holes in other clips were not looked at: they
+  have no still, and reaching them needs a change of the tool and a
+  replay for three to five frames a clip, which was not done. At
   every capture size Garim opens it is a reduced picture, never the camera
   picture as it is.
 - An area the model half takes (alpha near half) gets a backdrop between
@@ -1753,8 +1761,8 @@ narrower) and a band where a tile row changes (a block edge), and it fills
 the rim worse than `GROW` 0; `GROW` 2 shows both more strongly. Neither was
 benched in a valid sitting (the valid one read `GROW` 0 alone). `GROW` 0 is
 also Volcomix's choice. The product change is written without the growing
-code. Of the rule's conditions one is not judged for `GROW` 0: the backdrop
-inside a matte hole (above).
+code. The rule's hole condition was judged on one clip only (above), and
+there this form is the better of the two.
 
 Benches (2026-12-23, one sitting read base, change, base, change, base on
 the development Mac, 1-minute load 2.5 to 4.7; no base over a budget; a
@@ -1773,8 +1781,7 @@ under every budget (three of the four are proposed budgets). The new rows
 `composite/720p_tile_weights` and `_square` get their lines in BUDGETS.md
 with the product change.
 
-Not yet done: the multiclass model's flicker looked at in motion, and the
-backdrop inside a matte hole looked at at full size.
+Not yet done: the multiclass model's flicker looked at in motion.
 
 ### Considered
 
