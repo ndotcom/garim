@@ -1858,6 +1858,9 @@ struct App {
     /// What [`Keeper::allow_reader_starts`] was last told; `None` before
     /// the first pass.
     reader_starts_sent: Option<bool>,
+    /// What [`Keeper::set_tray_present`] was last told; `None` before the
+    /// first pass.
+    tray_present_sent: Option<bool>,
     /// [`Parts::backgrounds`]; `None` until [`run`] gives the parts'.
     backgrounds: Option<Backgrounds>,
     /// The id of the picture the covers can draw: the stored one at start
@@ -2394,6 +2397,7 @@ impl App {
             thumbs: BackgroundThumbs::new(),
             tray,
             reader_starts_sent: None,
+            tray_present_sent: None,
             backgrounds: None,
             ready,
             picks: None,
@@ -4352,10 +4356,18 @@ impl App {
 
     /// Tells the keeper the one rule for reader starts: only while a tray
     /// is present, the surface that then says what the loop sends, and
-    /// nothing blocks them for a restart.
+    /// nothing blocks them for a restart. First it tells the keeper whether
+    /// the tray is present ([`Keeper::set_tray_present`]), on a change
+    /// only, so no pass takes the keeper's lock for it otherwise; that word
+    /// does not depend on whether reader starts are blocked, since it also
+    /// decides the settings a loop the window keeps is handed.
     fn sync_reader_starts(&mut self) {
-        let allowed = self.presence() == TrayPresence::Present && !self.blocks_reader_starts;
-        self.allow_reader_starts(allowed);
+        let present = self.presence() == TrayPresence::Present;
+        if self.tray_present_sent != Some(present) {
+            self.keeper.set_tray_present(present);
+            self.tray_present_sent = Some(present);
+        }
+        self.allow_reader_starts(present && !self.blocks_reader_starts);
     }
 
     /// Reads the driver's facts at `now`, once per pass, at the start of

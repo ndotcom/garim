@@ -182,6 +182,9 @@ struct Faults {
     source_drop_panics: bool,
     /// The keeper's [`Timing::needs_shown`]; both switches off unless set.
     needs_shown: NeedsShown,
+    /// The rig never says that the tray's icon is there: the keeper as it
+    /// is before the window's first word ([`Keeper::set_tray_present`]).
+    tray_lost: bool,
 }
 
 type Asks = Arc<dyn Fn(u64) -> Option<Access> + Send + Sync>;
@@ -516,8 +519,10 @@ fn rig_with(attempts: Attempts, setups: Setups, initial: Settings) -> Rig {
     rig_faulty(attempts, setups, initial, Faults::default())
 }
 
-/// A rig on `faults`. Unless `faults.reader_starts_off`, it allows reader
-/// starts right after the keeper is spawned, as the app does while its
+/// A rig on `faults`. Unless `faults.tray_lost`, it says the tray's icon is
+/// there right after the keeper is spawned; unless
+/// `faults.reader_starts_off`, it then allows reader
+/// starts, as the app does while its
 /// tray is present; a turn or two may run before that call with the
 /// switch off, which can only delay a reader's start, never make a wrong
 /// one.
@@ -567,6 +572,10 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
     };
     let camera = faults.camera.clone().unwrap_or(CameraChoice::Automatic);
     let keeper = Keeper::spawn_with(Box::new(source), initial, camera, timing).unwrap();
+    // The window's order: the tray's word, then reader starts.
+    if !faults.tray_lost {
+        keeper.set_tray_present(true);
+    }
     if !faults.reader_starts_off {
         keeper.allow_reader_starts(true);
     }
@@ -7796,6 +7805,126 @@ fn with_only_the_as_is_switch_covering_off_is_left_alone() {
     rig.hold_keeper();
     rig.keeper().not_shown();
     assert_eq!(rig.next_frame_policy(), NOT_COVERING);
+}
+
+// The tray's word (`Keeper::set_tray_present`): while the tray's icon is not
+// there, a loop holds the default under the switches, also while the window
+// is shown.
+
+/// The call itself hands the default over: the keeper's thread is held.
+#[test]
+fn a_shown_loop_gets_the_default_when_the_tray_is_lost() {
+    let mut rig = as_is_gate(Faults::default());
+    rig.begin_gated();
+    assert_eq!(rig.next_frame_policy(), AS_IS, "premise");
+    rig.hold_keeper();
+    rig.keeper().set_tray_present(false);
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+#[test]
+fn covering_off_becomes_on_when_the_tray_is_lost() {
+    let mut rig = gate_rig(
+        covering_off(),
+        Faults {
+            needs_shown: COVERING_SWITCH,
+            listing_hold: Some(Gate::default()),
+            ..Faults::default()
+        },
+    );
+    rig.begin_gated();
+    assert_eq!(rig.next_frame_policy(), NOT_COVERING, "premise");
+    rig.hold_keeper();
+    rig.keeper().set_tray_present(false);
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+#[test]
+fn the_users_settings_return_when_the_tray_is_back_and_the_window_is_shown() {
+    let mut rig = as_is_gate(Faults::default());
+    rig.begin_gated();
+    rig.keeper().set_tray_present(false);
+    rig.wait_turn();
+    assert_eq!(rig.next_frame_policy(), BLURRED, "premise");
+    rig.hold_keeper();
+    rig.keeper().set_tray_present(true);
+    assert_eq!(rig.next_frame_policy(), AS_IS);
+}
+
+/// The tray's return does not open the gate for a window that is not
+/// shown; the next drawn pass does.
+#[test]
+fn a_tray_back_while_the_window_is_not_shown_keeps_the_gate_closed() {
+    let mut rig = as_is_gate(Faults::default());
+    rig.begin_gated();
+    rig.keeper().set_tray_present(false);
+    rig.keeper().not_shown();
+    rig.wait_turn();
+    assert_eq!(rig.next_frame_policy(), BLURRED, "premise");
+    rig.hold_keeper();
+    rig.keeper().set_tray_present(true);
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+    rig.full_pass();
+    assert_eq!(rig.next_frame_policy(), AS_IS);
+}
+
+/// The keeper starts with no word of the tray: a start made before the
+/// window's first word is given the default.
+#[test]
+fn a_loop_started_before_the_first_hand_over_gets_the_default() {
+    let mut rig = as_is_gate(Faults {
+        tray_lost: true,
+        ..Faults::default()
+    });
+    rig.begin_gated();
+    let given = rig.starts.lock().unwrap()[0];
+    assert_eq!(given.face_lost, FaceLostSetting::StrongBlur);
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+#[test]
+fn a_tray_lost_during_a_slow_start_gates_the_first_frame() {
+    let mut rig = slow_start_rig(AS_IS_SWITCH, Faults::default());
+    rig.full_pass();
+    rig.gate.wait_entered();
+    rig.keeper().set_tray_present(false);
+    rig.gate.open();
+    rig.gated_loop_runs(1);
+    assert_eq!(
+        rig.starts.lock().unwrap()[0].face_lost,
+        FaceLostSetting::ShowAsIs,
+        "premise: the start was given the user's value"
+    );
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+/// The tray decides what the loop is handed, not whether the window wants
+/// it: with no reader keeping the loop (the signals count none), the
+/// window's shown passes keep it running after the tray is lost.
+#[test]
+fn the_windows_loop_goes_on_while_the_tray_is_lost() {
+    let mut rig = as_is_gate(Faults {
+        readers: count(0),
+        ..Faults::default()
+    });
+    rig.begin_gated();
+    rig.keeper().set_tray_present(false);
+    rig.turns(2);
+    let view = rig.view();
+    assert_eq!((view.phase, view.generation), (Phase::Running, 1));
+    assert_eq!(rig.starts(), 1);
+    assert_eq!(rig.next_frame_policy(), BLURRED);
+}
+
+/// macOS and Linux: no switch, so a lost tray leaves "show as is".
+#[test]
+fn without_the_switch_a_lost_tray_changes_nothing() {
+    let mut rig = gate_rig(settings(FaceLostSetting::ShowAsIs), Faults::default());
+    rig.begin_gated();
+    assert_eq!(rig.next_frame_policy(), AS_IS, "premise");
+    rig.keeper().set_tray_present(false);
+    rig.wait_turn();
+    assert_eq!(rig.next_frame_policy(), AS_IS);
 }
 
 // The window's wake: every write of the phase calls it once, with no lock
