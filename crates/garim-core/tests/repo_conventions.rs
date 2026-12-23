@@ -1042,6 +1042,32 @@ fn a_test_cfg_of_another_spelling_on_a_kept_thing_is_noted() {
     );
 }
 
+#[test]
+fn a_feature_named_like_test_is_not_a_test_cfg() {
+    let sources = planted_sources(&[
+        (
+            "garim-app/src/a.rs",
+            "struct S {\n    #[cfg(feature = \"test-hooks\")]\n    x: u8,\n}\n",
+        ),
+        (
+            "garim-app/src/b.rs",
+            "struct S {\n    #[cfg(not(feature = \"test-hooks\"))]\n    x: u8,\n}\n",
+        ),
+        (
+            "garim-app/src/c.rs",
+            "struct S {\n    #[cfg(any(test, feature = \"test-hooks\"))]\n    x: u8,\n}\n",
+        ),
+        (
+            "garim-app/src/d.rs",
+            "struct S {\n    #[cfg(all(test, x))]\n    y: u8,\n}\n",
+        ),
+    ]);
+    assert_eq!(
+        app_kept_marks(&sources),
+        ["garim-app/src/c.rs: x: u8,", "garim-app/src/d.rs: y: u8,"]
+    );
+}
+
 /// The exact-list rules read only `garim-app`: there a test-only line that
 /// the scan keeps could equal an expected line and stand in for a product
 /// line that was removed. So the app marks only items the scan measures,
