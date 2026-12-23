@@ -66,6 +66,8 @@ about-install-ready-automatic = 새 버전을 받았어요: { $version }. 가림
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-ready = 새 버전을 받았어요: { $version }. 지금 설치를 누르면 설치해요.
 # draft (ADR-0029): not yet confirmed by the maintainer
+about-install-ready-at-opening = 새 버전을 받았어요: { $version }. 지금 설치를 누르면 설치해요. 누르지 않아도 다음에 가림 창을 열 때 가림 카메라를 쓰는 프로그램이 없으면 가림이 알린 뒤 설치를 시도해요.
+# draft (ADR-0029): not yet confirmed by the maintainer
 about-install-ready-held = 새 버전을 받았어요: { $version }. 카메라를 쓰는 앱이 있어서 지금은 설치할 수 없어요.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-installing = 설치하고 있어요: { $version }

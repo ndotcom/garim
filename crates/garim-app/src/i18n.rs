@@ -1903,7 +1903,7 @@ mod tests {
     /// the update check's and the install's (ADR-0026's and ADR-0029's draft
     /// wording, and the line of a copy that cannot update itself) and the
     /// licences row's name and sentence.
-    const KO_ABOUT_DRAFTS: [&str; 45] = [
+    const KO_ABOUT_DRAFTS: [&str; 46] = [
         "about-update-check",
         "about-update-sentence",
         "about-update-sentence-automatic",
@@ -1923,6 +1923,7 @@ mod tests {
         "about-install-downloading",
         "about-install-ready-automatic",
         "about-install-ready",
+        "about-install-ready-at-opening",
         "about-install-ready-held",
         "about-install-installing",
         "about-install-failed-again-automatic",
@@ -1986,6 +1987,10 @@ mod tests {
             (
                 "about-install-ready",
                 "새 버전을 받았어요: 0.2.0. 지금 설치를 누르면 설치해요.",
+            ),
+            (
+                "about-install-ready-at-opening",
+                "새 버전을 받았어요: 0.2.0. 지금 설치를 누르면 설치해요. 누르지 않아도 다음에 가림 창을 열 때 가림 카메라를 쓰는 프로그램이 없으면 가림이 알린 뒤 설치를 시도해요.",
             ),
             (
                 "about-install-ready-held",
