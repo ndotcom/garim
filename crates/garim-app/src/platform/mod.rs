@@ -718,6 +718,77 @@ pub(crate) fn clear_undecorated_shadow(cc: &eframe::CreationContext<'_>) {
     }
 }
 
+/// Sets the bare window's icon as `mode` asks, through winit's own
+/// setters, from the window's creator (before its first frame is shown):
+/// on Windows only, the small icon (title bar, Alt+Tab) and the big one
+/// (taskbar) from [`icons_for`]; elsewhere nothing. `Eframe` and `NoIcon`
+/// set nothing and look up nothing. When the window or an icon cannot be
+/// had, a warning in fixed words and no icon. Never fails.
+pub(crate) fn set_bare_icon(cc: &eframe::CreationContext<'_>, mode: crate::window::bare::BareIcon) {
+    #[cfg(windows)]
+    {
+        use crate::window::bare::BareIcon;
+        use winit::platform::windows::{IconExtWindows as _, WindowExtWindows as _};
+        use winit::window::Icon;
+        if matches!(mode, BareIcon::Eframe | BareIcon::NoIcon) {
+            return;
+        }
+        let Some(window) = cc.winit_window() else {
+            tracing::warn!("measure: bare icon missing");
+            return;
+        };
+        let made = icons_for(mode, || match mode {
+            BareIcon::Pixels => {
+                let data = eframe::icon_data::from_png_bytes(BARE_ICON_PNG).ok()?;
+                Icon::from_rgba(data.rgba, data.width, data.height).ok()
+            }
+            _ => Icon::from_resource(ICON_GROUP, None).ok(),
+        });
+        let Some((small, big)) = made else {
+            tracing::warn!("measure: bare icon missing");
+            return;
+        };
+        window.set_window_icon(Some(small));
+        window.set_taskbar_icon(Some(big));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (cc, mode);
+    }
+}
+
+/// The executable's icon group, as `build_icon_res.rs` numbers it; the
+/// bare window's `Resource` and `Two` modes load it.
+#[cfg(any(windows, test))]
+const ICON_GROUP: u16 = 1;
+
+/// The 32 px app icon the bare window's `Pixels` mode is made from: the
+/// size of a big icon at 100 % scale, so the shell need not scale it.
+#[cfg(any(windows, test))]
+const BARE_ICON_PNG: &[u8] = include_bytes!("../../../../assets/icon/garim-32.png");
+
+/// The bare window's (small, big) icon pair for `mode`, from `make`:
+/// `Resource` and `Pixels` make one icon and give it to both, `Two` makes
+/// two (small first), `Eframe` and `NoIcon` make none. Any `None` from
+/// `make` gives `None`, so a window never gets one icon of a pair. Split
+/// from `set_bare_icon` so the count, which is what the measurement turns
+/// on, is tested on every system.
+#[cfg(any(windows, test))]
+fn icons_for<T: Clone>(
+    mode: crate::window::bare::BareIcon,
+    mut make: impl FnMut() -> Option<T>,
+) -> Option<(T, T)> {
+    use crate::window::bare::BareIcon;
+    match mode {
+        BareIcon::Eframe | BareIcon::NoIcon => None,
+        BareIcon::Resource | BareIcon::Pixels => make().map(|icon| (icon.clone(), icon)),
+        BareIcon::Two => {
+            let small = make()?;
+            Some((small, make()?))
+        }
+    }
+}
+
 /// Whether, on `system`, Garim can ask the system's open panel for a
 /// picture ([`pick_picture`]): macOS and Windows. The window shows its
 /// add link only where this is true.
@@ -3843,6 +3914,101 @@ mod tests {
             assert!(body.contains(arms), "{ending:?}: {body}");
             assert_eq!(body.matches("set_undecorated_shadow(").count(), 1, "{body}");
         }
+    }
+
+    /// The group the bare window loads is the one the build script writes
+    /// into the executable. Read from the source, by lines, with either
+    /// line ending.
+    #[test]
+    fn the_icon_group_is_the_one_the_build_script_writes() {
+        for ending in ["\n", "\r\n"] {
+            let text = include_str!("../../build_icon_res.rs")
+                .replace("\r\n", "\n")
+                .replace('\n', ending);
+            let group: Vec<&str> = text
+                .lines()
+                .filter(|l| l.contains("push_entry(&mut res, RT_GROUP_ICON,"))
+                .collect();
+            let wanted = format!("push_entry(&mut res, RT_GROUP_ICON, {ICON_GROUP}, GROUP_FLAGS,");
+            assert_eq!(group.len(), 1, "{ending:?}: {group:?}");
+            assert!(group[0].contains(&wanted), "{ending:?}: {group:?}");
+        }
+    }
+
+    /// The wiring no other test can see off Windows: each setter gets its
+    /// own half of the pair once, the resource is loaded in one place and
+    /// the pixels in one; elsewhere nothing is done. Read from the source,
+    /// by lines, with either line ending.
+    #[test]
+    fn set_bare_icon_sets_the_pair_on_windows_and_nothing_elsewhere() {
+        for ending in ["\n", "\r\n"] {
+            let text = include_str!("mod.rs")
+                .replace("\r\n", "\n")
+                .replace('\n', ending);
+            let lines: Vec<&str> = text.lines().collect();
+            let signature = "pub(crate) fn set_bare_icon(cc: &eframe::CreationContext<'_>, mode: crate::window::bare::BareIcon) {";
+            let Some(start) = lines.iter().position(|l| *l == signature) else {
+                panic!("mod.rs has no line `{signature}`");
+            };
+            let Some(length) = lines[start..].iter().position(|l| *l == "}") else {
+                panic!("`set_bare_icon` has no line that is exactly `}}`");
+            };
+            let body: String = lines[start..start + length]
+                .concat()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            for needle in [
+                "window.set_window_icon(Some(small))",
+                "window.set_taskbar_icon(Some(big))",
+                "Icon::from_resource(ICON_GROUP,None)",
+                "Icon::from_rgba(",
+                "#[cfg(not(windows))]{let_=(cc,mode);}",
+            ] {
+                assert_eq!(
+                    body.matches(needle).count(),
+                    1,
+                    "{ending:?}: {needle} in {body}"
+                );
+            }
+        }
+    }
+
+    /// The very bytes the `Pixels` mode embeds decode to a 32 px icon.
+    #[test]
+    fn the_32_px_icon_decodes_to_32_by_32() {
+        let data = eframe::icon_data::from_png_bytes(BARE_ICON_PNG).expect("the icon decodes");
+        assert_eq!((data.width, data.height), (32, 32));
+        assert_eq!(data.rgba.len(), 32 * 32 * 4);
+    }
+
+    /// How many icons each bare mode makes, and which goes where: one
+    /// cloned to both setters, or two in the order small, big.
+    #[test]
+    fn icons_for_makes_one_icon_or_two_and_never_a_mixed_pair() {
+        use crate::window::bare::BareIcon;
+        let counted = |mode| {
+            let mut calls = 0_u32;
+            let pair = icons_for(mode, || {
+                calls += 1;
+                Some(calls)
+            });
+            (pair, calls)
+        };
+        assert_eq!(counted(BareIcon::Resource), (Some((1, 1)), 1));
+        assert_eq!(counted(BareIcon::Pixels), (Some((1, 1)), 1));
+        assert_eq!(counted(BareIcon::Two), (Some((1, 2)), 2));
+        assert_eq!(counted(BareIcon::Eframe), (None, 0));
+        assert_eq!(counted(BareIcon::NoIcon), (None, 0));
+        for mode in [BareIcon::Resource, BareIcon::Two, BareIcon::Pixels] {
+            assert_eq!(icons_for::<u32>(mode, || None), None, "{mode:?}");
+        }
+        let mut calls = 0_u32;
+        let second_fails = icons_for(BareIcon::Two, || {
+            calls += 1;
+            (calls == 1).then_some(calls)
+        });
+        assert_eq!(second_fails, None);
     }
 
     /// The real start on Windows (the look reaches the session service;

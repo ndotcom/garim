@@ -38,18 +38,69 @@ fn asked_from(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
+/// How the bare window gets its icon: a measuring switch, to tell which
+/// way of setting it a Windows shell keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BareIcon {
+    /// The window as built: eframe sets the viewport's icon.
+    Eframe,
+    /// One icon from the executable's icon group, for both sizes.
+    Resource,
+    /// Two icons from the executable's icon group, one per size.
+    Two,
+    /// One icon from the 32 px picture's pixels, for both sizes.
+    Pixels,
+    /// No icon set at all.
+    NoIcon,
+}
+
+/// The icon mode `GARIM_MEASURE_BARE_ICON` asks for; a value that is not
+/// Unicode, like any word not known, is `Eframe`. Never fails.
+fn icon_asked() -> BareIcon {
+    let value =
+        std::env::var_os("GARIM_MEASURE_BARE_ICON").and_then(|value| value.into_string().ok());
+    icon_from(value.as_deref())
+}
+
+/// The mode from the variable's text: one of four exact words, else
+/// `Eframe`, so a stray value measures the window as built.
+fn icon_from(value: Option<&str>) -> BareIcon {
+    match value {
+        Some("resource") => BareIcon::Resource,
+        Some("two") => BareIcon::Two,
+        Some("pixels") => BareIcon::Pixels,
+        Some("none") => BareIcon::NoIcon,
+        _ => BareIcon::Eframe,
+    }
+}
+
+/// The mode's fixed word, for the log.
+fn word(mode: BareIcon) -> &'static str {
+    match mode {
+        BareIcon::Eframe => "eframe",
+        BareIcon::Resource => "resource",
+        BareIcon::Two => "two",
+        BareIcon::Pixels => "pixels",
+        BareIcon::NoIcon => "none",
+    }
+}
+
 /// Opens the bare window and returns when it closes: `SUCCESS` then, and
 /// `FAILURE` when eframe could not open or run it (logged in fixed words,
 /// without eframe's text, which may name a system library).
 pub fn run() -> ExitCode {
     tracing::info!("measure: bare window");
+    let mode = icon_asked();
+    tracing::info!(icon = word(mode), "measure: bare icon");
     let opened = eframe::run_native(
         chrome::APP_ID,
-        options(platform::SYSTEM),
-        Box::new(|cc| {
-            // Garim's creator order: the theme, then the shadow call.
+        options(platform::SYSTEM, mode),
+        Box::new(move |cc| {
+            // Garim's creator order: the theme, then the shadow call; the
+            // icon last, before the window's first frame.
             theme::apply(&cc.egui_ctx, egui::Theme::Light, None);
             platform::clear_undecorated_shadow(cc);
+            platform::set_bare_icon(cc, mode);
             Ok(Box::new(Bare))
         }),
     );
@@ -64,10 +115,18 @@ pub fn run() -> ExitCode {
 
 /// Garim's viewport for `system` in its opaque form with the title alone
 /// changed, and Garim's window options but for the measuring switches.
-fn options(system: System) -> eframe::NativeOptions {
+/// For every icon mode but `Eframe` the viewport's icon is an empty one:
+/// eframe then sets none, so only `platform::set_bare_icon` sets it (with
+/// no icon at all eframe would put in its own).
+fn options(system: System, mode: BareIcon) -> eframe::NativeOptions {
+    let viewport =
+        chrome::viewport(system, &Strings::new(Locale::En), true).with_title("Garim bare");
+    let viewport = match mode {
+        BareIcon::Eframe => viewport,
+        _ => viewport.with_icon(egui::IconData::default()),
+    };
     eframe::NativeOptions {
-        viewport: chrome::viewport(system, &Strings::new(Locale::En), true)
-            .with_title("Garim bare"),
+        viewport,
         persist_window: false,
         system_font_fallback: false,
         ..eframe::NativeOptions::default()
@@ -104,15 +163,52 @@ mod tests {
     }
 
     #[test]
+    fn the_icon_mode_is_one_of_four_words_or_eframe() {
+        for (word, mode) in [
+            ("resource", BareIcon::Resource),
+            ("two", BareIcon::Two),
+            ("pixels", BareIcon::Pixels),
+            ("none", BareIcon::NoIcon),
+        ] {
+            assert_eq!(icon_from(Some(word)), mode, "{word}");
+        }
+        for other in [
+            Some(""),
+            Some("Resource"),
+            Some("resource "),
+            Some("eframe"),
+            None,
+        ] {
+            assert_eq!(icon_from(other), BareIcon::Eframe, "{other:?}");
+        }
+    }
+
+    /// An empty icon, never none: with none eframe would put in its own.
+    #[test]
+    fn every_mode_but_eframe_gives_the_viewport_an_empty_icon() {
+        let built = options(System::Windows, BareIcon::Eframe).viewport.icon;
+        assert!(!built.expect("an icon").rgba.is_empty());
+        for mode in [
+            BareIcon::Resource,
+            BareIcon::Two,
+            BareIcon::Pixels,
+            BareIcon::NoIcon,
+        ] {
+            let icon = options(System::Windows, mode).viewport.icon;
+            assert!(icon.expect("an icon").rgba.is_empty(), "{mode:?}");
+        }
+    }
+
+    #[test]
     fn the_bare_viewport_is_garims_opaque_form() {
         for system in [System::Windows, System::Linux] {
-            let viewport = options(system).viewport;
+            let viewport = options(system, BareIcon::Eframe).viewport;
             assert_eq!(viewport.decorations, Some(true), "{system:?}");
             assert_eq!(viewport.transparent, Some(false), "{system:?}");
             assert_eq!(viewport.title.as_deref(), Some("Garim bare"), "{system:?}");
         }
         // macOS's viewport ignores the opaque switch: only the title is ours.
-        let viewport = options(System::Macos).viewport;
+        let viewport = options(System::Macos, BareIcon::Eframe).viewport;
         assert_eq!(viewport.title.as_deref(), Some("Garim bare"));
     }
 
