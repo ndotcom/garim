@@ -1355,6 +1355,7 @@ mod tests {
             ("help-blurred-1".to_owned(), 1),
             ("start-no-local-display".to_owned(), 2),
             ("state-strip-cannot-update".to_owned(), 1),
+            ("state-strip-update-not-installed".to_owned(), 1),
         ]);
         for ending in ["\n", "\r\n"] {
             let mut per_message: BTreeMap<String, usize> = BTreeMap::new();
@@ -1375,7 +1376,7 @@ mod tests {
                 }
             }
             assert_eq!(per_message, expected, "{ending:?}");
-            assert_eq!(total, 6, "{ending:?}");
+            assert_eq!(total, 7, "{ending:?}");
         }
     }
 
@@ -1462,6 +1463,51 @@ mod tests {
                     let mark = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
                     assert_eq!(mark, Some(MARK), "{id} {tag} {ending:?}");
                 }
+            }
+        }
+    }
+
+    /// The sentence that an announced update was not installed, as written,
+    /// a draft in both languages with its mark on the line directly above
+    /// it. Read by lines from text with either line ending.
+    #[test]
+    fn the_not_installed_strip_is_the_draft_given() {
+        use crate::view_model::UPDATE_NOT_INSTALLED_STRIP_ID as ID;
+        const MARK: &str = "# draft (update on Windows): not yet confirmed by the maintainer";
+        assert!(STATE_IDS.contains(&ID));
+        assert_eq!(
+            Strings::new(Locale::En).label(ID),
+            "The update was not installed. Settings, then Version, says what to do"
+        );
+        assert_eq!(
+            Strings::new(Locale::Ko).label(ID),
+            "업데이트가 설치되지 않았어요. 설정의 버전 화면에서 방법을 볼 수 있어요"
+        );
+        for ending in ["\n", "\r\n"] {
+            for (tag, source) in [("en", EN_STATE), ("ko", KO_STATE)] {
+                let text = source.replace("\r\n", "\n").replace('\n', ending);
+                let lines: Vec<&str> = text.lines().collect();
+                let at = lines.iter().position(|line| scanned_id(line) == Some(ID));
+                let mark = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+                assert_eq!(mark, Some(MARK), "{tag} {ending:?}");
+            }
+        }
+    }
+
+    /// As the sibling's: the sentence names the way by the labels the
+    /// window shows, in both languages.
+    #[test]
+    fn the_not_installed_strip_names_the_settings_and_version_labels() {
+        use crate::view_model::UPDATE_NOT_INSTALLED_STRIP_ID;
+        for locale in [Locale::En, Locale::Ko] {
+            let strings = Strings::new(locale);
+            let strip = strings.label(UPDATE_NOT_INSTALLED_STRIP_ID);
+            for label in ["settings-title", "about-version"] {
+                let name = strings.label(label);
+                assert!(
+                    strip.contains(&name),
+                    "{locale:?} {label} {name:?}: {strip}"
+                );
             }
         }
     }

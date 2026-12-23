@@ -98,6 +98,8 @@ state-strip-chosen-camera-absent = 고른 카메라를 찾을 수 없어요. 연
 state-strip-guide = 회의 앱의 카메라 설정에서 Garim Camera를 골라 주세요
 # draft (not in Applications): not yet confirmed by the maintainer
 state-strip-cannot-update = 이 가림은 스스로 업데이트할 수 없어요. 설정의 버전 화면에서 방법을 볼 수 있어요
+# draft (update on Windows): not yet confirmed by the maintainer
+state-strip-update-not-installed = 업데이트가 설치되지 않았어요. 설정의 버전 화면에서 방법을 볼 수 있어요
 # draft (a11y): not yet confirmed by the maintainer
 state-strip-close = 안내 닫기
 

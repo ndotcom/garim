@@ -3217,8 +3217,24 @@ impl App {
         self.preview.set_guide(self.guide.shown());
         self.preview
             .set_cannot_update(self.cannot_update_here() && !self.cannot_update_closed);
+        self.preview
+            .set_update_not_installed(self.update_not_installed());
         self.preview.set_own_note(self.own_note());
         self.preview.set_hold(self.hold());
+    }
+
+    /// Whether the strip may say that an announced update was not installed:
+    /// the Setup machine holds an untold version, and no ready file of
+    /// another version stands (that version's notice is the next word, and
+    /// the sentence must not take its room).
+    fn update_not_installed(&self) -> bool {
+        let ready = match &self.download {
+            Download::Ready { file, .. } => Some(file.version),
+            _ => None,
+        };
+        self.windows_install
+            .untold()
+            .is_some_and(|untold| ready.is_none_or(|ready| ready == untold))
     }
 
     /// The version the notice row names in this drawn pass: the Setup
@@ -3343,14 +3359,19 @@ impl App {
     /// The strip's close button was pressed in this pass. The strip closed
     /// is the one drawn: the guide's, and the sentence that this copy cannot
     /// update itself, are put away for this run (not under a dialog, as the
-    /// strip's actions in [`App::draw`]), a notice's is dismissed for its
-    /// occurrence.
+    /// strip's actions in [`App::draw`]); the sentence that an announced
+    /// update was not installed has told the user (so a later failure is
+    /// said again); a notice's is dismissed for its occurrence.
     fn take_strip_close(&mut self) {
         if self.preview.last_strip_is_guide() {
             self.guide.close(self.dialog_open());
         } else if self.preview.last_strip_is_cannot_update() {
             if !self.dialog_open() {
                 self.cannot_update_closed = true;
+            }
+        } else if self.preview.last_strip_is_update_not_installed() {
+            if !self.dialog_open() {
+                self.windows_install.told();
             }
         } else {
             self.preview.close_strip();
@@ -5083,7 +5104,7 @@ impl App {
             InstallShown::Nothing => key != entry,
             _ => checks_moved,
         };
-        Some(ResultShown {
+        let shown = ResultShown {
             look,
             presses: self.update_presses,
             finished,
@@ -5098,7 +5119,27 @@ impl App {
             outcome: self.take_outcome_seen(),
             // The rule, not the strip's close: the line stands always.
             cannot_update: self.cannot_update_here(),
-        })
+        };
+        self.tell_untold(&shown);
+        Some(shown)
+    }
+
+    /// 버전 drawn with the line for an announced install that did not
+    /// happen ([`info_view::tells`]) has told the user only in a pass in
+    /// which the viewport does not report the window invisible, the window
+    /// has the input focus and the session is not locked; the last two are
+    /// read from the same sources as `Rows::focused` and `Rows::not_locked`
+    /// in `setup_rows` (`window/app/install.rs`). A dialog open over the
+    /// screen does not prevent it: the line is drawn under the dialog's
+    /// dim. Then the strip's sentence for it ends.
+    fn tell_untold(&mut self, shown: &ResultShown) {
+        let seen = self.reported_now != Some(false)
+            && self.focused_now == Some(true)
+            && !self.keeper.locked();
+        let untold = self.windows_install.untold();
+        if seen && untold.is_some_and(|version| info_view::tells(shown, version)) {
+            self.windows_install.told();
+        }
     }
 
     /// The installer's outcome for this drawing of 버전, marked as seen: from

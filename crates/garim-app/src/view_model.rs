@@ -466,6 +466,7 @@ pub(crate) fn held(facts: Facts, hold: bool) -> Facts {
         session: SessionState::Unknown,
         guide: false,
         cannot_update: false,
+        update_not_installed: false,
         refused_long: false,
         ..facts
     }
@@ -556,6 +557,7 @@ pub const STATE_IDS: &[&str] = &[
     "state-strip-chosen-camera-absent",
     GUIDE_STRIP_ID,
     CANNOT_UPDATE_STRIP_ID,
+    UPDATE_NOT_INSTALLED_STRIP_ID,
     STRIP_CLOSE_ID,
     "state-panel-permission-title",
     "state-panel-permission-body",
@@ -577,6 +579,11 @@ pub const GUIDE_STRIP_ID: &str = "state-strip-guide";
 /// update itself, which names the screen that says what to do. Takes no
 /// argument.
 pub const CANNOT_UPDATE_STRIP_ID: &str = "state-strip-cannot-update";
+
+/// The Fluent identifier of the sentence that an update Garim announced
+/// was not installed, which names the screen that says what to do. Takes
+/// no argument.
+pub(crate) const UPDATE_NOT_INSTALLED_STRIP_ID: &str = "state-strip-update-not-installed";
 
 const SHOW_AS_IS: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
 
@@ -730,6 +737,12 @@ pub struct Facts {
     /// of the face-covered and nobody rows, after the picture's notes and
     /// before the guide ([`CANNOT_UPDATE_STRIP_ID`]).
     pub cannot_update: bool,
+    /// An update Garim announced by its notice and started by itself was not
+    /// installed, and the user has not been told yet (the window's
+    /// [`crate::updater::setup::Setup::untold`]). Set by the window's drawn
+    /// pass, as `cannot_update` is; read only by the same strip, in the same
+    /// place, just before `cannot_update` ([`UPDATE_NOT_INSTALLED_STRIP_ID`]).
+    pub update_not_installed: bool,
     /// What the strip says about the user's own picture as the face cover
     /// (ADR-0030). Set by the window's pass from the stored settings, the
     /// slot and the last act's answer ([`own_note`]), so `None` under every
@@ -1198,6 +1211,15 @@ impl StateView {
     pub fn cannot_update_strip(&self) -> bool {
         self.strip()
             .is_some_and(|strip| strip.id == CANNOT_UPDATE_STRIP_ID)
+    }
+
+    /// Whether the strip is the sentence that an announced update was not
+    /// installed ([`UPDATE_NOT_INSTALLED_STRIP_ID`]). Its close ends the
+    /// fact itself (the window tells [`crate::updater::setup::Setup`]), not
+    /// a dismissal in [`Dismissed`].
+    pub fn update_not_installed_strip(&self) -> bool {
+        self.strip()
+            .is_some_and(|strip| strip.id == UPDATE_NOT_INSTALLED_STRIP_ID)
     }
 }
 
@@ -1723,13 +1745,15 @@ fn picture_for(row: Row, facts: &Facts) -> Picture {
 /// update itself ([`Facts::cannot_update`]) comes after the own note and
 /// before the guide, on the guide's two rows and under the guide's reader
 /// rule: a sentence about the picture matters more than one about the
-/// copy, and during a call the picture's own notes matter more still.
+/// copy, and during a call the picture's own notes matter more still. The
+/// sentence that an announced update was not installed
+/// ([`Facts::update_not_installed`]) stands in the same place, just before
+/// it.
 fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
     let plain = |id| Some(Message::plain(id));
     let no_reader = facts.readers != Readers::Reading;
     let guide = || (facts.guide && no_reader).then(|| Message::plain(GUIDE_STRIP_ID));
-    let cannot_update =
-        || (facts.cannot_update && no_reader).then(|| Message::plain(CANNOT_UPDATE_STRIP_ID));
+    let update = || update_sentence(facts, no_reader);
     let own = |row| {
         facts
             .own_note
@@ -1775,9 +1799,9 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
             .mask_note
             .map(|note| Message::plain(note.strip_id()))
             .or_else(|| own(row))
-            .or_else(cannot_update)
+            .or_else(update)
             .or_else(guide),
-        Row::NoPerson => own(row).or_else(cannot_update).or_else(guide),
+        Row::NoPerson => own(row).or_else(update).or_else(guide),
         // `Resting` is the tray's word; the window never shows it.
         Row::GarimCameraMissing | Row::Preparing | Row::Resting => None,
         // Drawn without a live picture by `picture_for`.
@@ -1788,6 +1812,21 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
         | Row::Stopped
         | Row::Starting => None,
     }
+}
+
+/// The strip's sentence about updating this copy, while no program reads
+/// Garim Camera (`no_reader`): what happened (an announced update was not
+/// installed) before what holds (this copy cannot update itself); in
+/// practice never both.
+fn update_sentence(facts: &Facts, no_reader: bool) -> Option<Message> {
+    let not_installed = facts
+        .update_not_installed
+        .then_some(UPDATE_NOT_INSTALLED_STRIP_ID);
+    let cannot = facts.cannot_update.then_some(CANNOT_UPDATE_STRIP_ID);
+    not_installed
+        .or(cannot)
+        .filter(|_| no_reader)
+        .map(Message::plain)
 }
 
 /// The action `row` offers under `facts`. [`Action::TryAgain`] after a
@@ -2299,6 +2338,7 @@ mod tests {
             background_note: None,
             guide: false,
             cannot_update: false,
+            update_not_installed: false,
             own_note: None,
             update_notice: None,
         }
@@ -2371,7 +2411,12 @@ mod tests {
         // rows, for the same checks.
         let nobody = showing(PolicyOutput::NoPerson);
         for input in [facts(), nobody] {
-            views.push(window_view(&cannot_update(reader_less(input)), false));
+            views.push(window_view(
+                &cannot_update(reader_less(input.clone())),
+                false,
+            ));
+            // And the one that an announced update was not installed.
+            views.push(window_view(&not_installed(reader_less(input)), false));
         }
         views.push(StateView {
             row: Row::Resting,
@@ -4350,7 +4395,9 @@ mod tests {
     fn only_notice_strips_the_guide_and_the_cannot_update_strip_can_be_closed() {
         let (mut guides, mut cannot_update) = (0, 0);
         for shown in one_view_per_row() {
-            let own_close = shown.guide_strip() || shown.cannot_update_strip();
+            let own_close = shown.guide_strip()
+                || shown.cannot_update_strip()
+                || shown.update_not_installed_strip();
             let closable = strip_can_close(shown.row) || own_close;
             let notice = matches!(shown.row, Row::NormalCameraInUse | Row::OtherFeeder);
             assert_eq!(closable, notice || own_close, "{:?}", shown.row);
@@ -4589,6 +4636,134 @@ mod tests {
         assert!(checked > 0);
     }
 
+    // The sentence that an update Garim announced was not installed.
+
+    const NOT_INSTALLED: Option<&str> = Some(UPDATE_NOT_INSTALLED_STRIP_ID);
+
+    fn not_installed(facts: Facts) -> Facts {
+        Facts {
+            update_not_installed: true,
+            ..facts
+        }
+    }
+
+    /// The sibling's place: the guide's two rows, no reader, after the
+    /// picture's notes and before the guide; no other row carries it.
+    #[test]
+    fn the_not_installed_sentence_stands_where_the_cannot_update_one_does() {
+        let base = guided(not_installed(reader_less(facts())));
+        for row in ROWS {
+            let given = strip_id(row, &base) == NOT_INSTALLED;
+            assert_eq!(given, GUIDED_ROWS.contains(&row), "{row:?}");
+        }
+        let shown = view(&base);
+        assert_eq!(shown.row, Row::FaceCovered);
+        assert!(shown.update_not_installed_strip() && !shown.guide_strip());
+        let read = not_installed(guided(facts()));
+        assert_eq!(read.readers, Readers::Reading);
+        for row in ROWS {
+            assert_ne!(strip_id(row, &read), NOT_INSTALLED, "{row:?}");
+        }
+        let without = Facts {
+            update_not_installed: false,
+            ..base.clone()
+        };
+        assert_eq!(strip_id(Row::FaceCovered, &without), GUIDE);
+        let mut carried = 0_u64;
+        for (input, camera_group) in one_facts_per_row() {
+            for readers in READERS {
+                let with = not_installed(Facts {
+                    readers,
+                    ..input.clone()
+                });
+                let shown = window_view(&with, camera_group);
+                let carries = shown.strip().map(Message::id) == NOT_INSTALLED;
+                assert_eq!(carries, shown.update_not_installed_strip(), "{with:?}");
+                if carries {
+                    carried += 1;
+                    assert!(GUIDED_ROWS.contains(&shown.row), "{with:?}");
+                    assert_ne!(readers, Readers::Reading, "{with:?}");
+                }
+            }
+        }
+        assert!(carried > 0);
+    }
+
+    /// Both facts cannot hold in practice; if they did, the sentence about
+    /// what happened comes first.
+    #[test]
+    fn it_comes_before_the_cannot_update_sentence() {
+        let both = not_installed(cannot_update(reader_less(facts())));
+        for row in GUIDED_ROWS {
+            assert_eq!(strip_id(row, &both), NOT_INSTALLED, "{row:?}");
+        }
+        assert!(!view(&both).cannot_update_strip());
+    }
+
+    /// A stated limit: a note of the picture that lasts keeps the sentence
+    /// off the strip for as long as it stands.
+    #[test]
+    fn a_lasting_note_keeps_it_off_the_strip() {
+        let base = not_installed(reader_less(facts()));
+        for (note, id) in BACKGROUND_NOTES {
+            let with = Facts {
+                background_note: Some(note),
+                ..base.clone()
+            };
+            assert_eq!(strip_id(Row::FaceCovered, &with), Some(id), "{note:?}");
+        }
+        for note in MASK_NOTES {
+            let with = Facts {
+                mask_note: Some(note),
+                ..base.clone()
+            };
+            let expected = Some(note.strip_id());
+            assert_eq!(strip_id(Row::FaceCovered, &with), expected, "{note:?}");
+        }
+        for (note, id) in every_own_note() {
+            let with = owned(note, base.clone());
+            assert_eq!(strip_id(Row::FaceCovered, &with), Some(id), "{note:?}");
+        }
+    }
+
+    #[test]
+    fn the_driver_hold_clears_it() {
+        let input = not_installed(Facts {
+            readers: Readers::Unknown,
+            ..driver_absent()
+        });
+        let shown = view(&held(input.clone(), true));
+        assert!(!shown.update_not_installed_strip(), "{shown:?}");
+        assert!(!held(input.clone(), true).update_not_installed);
+        // Premise: the same picture without the absent driver carries it.
+        let present = Facts {
+            session: SessionState::Owner,
+            ..input
+        };
+        assert!(view(&present).update_not_installed_strip());
+    }
+
+    /// This sentence is the window's alone, as the sibling's.
+    #[test]
+    fn the_tray_never_shows_the_not_installed_strip() {
+        let mut checked = 0_u64;
+        for (input, _) in one_facts_per_row() {
+            for readers in READERS {
+                let with = not_installed(Facts {
+                    readers,
+                    ..input.clone()
+                });
+                for wanted in [false, true] {
+                    let tray = tray::tray_view(&with, wanted, None);
+                    let id = tray.sentence.id();
+                    assert_ne!(id, UPDATE_NOT_INSTALLED_STRIP_ID, "{with:?}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
+
     // Every input.
 
     /// Picks the next option of a mixed-radix index.
@@ -4736,6 +4911,8 @@ mod tests {
                 guide: false,
                 // Changes two rows' strips only; swept on its own.
                 cannot_update: false,
+                // Changes two rows' strips only; swept on its own.
+                update_not_installed: false,
                 // Changes two rows' strips only; swept on its own.
                 own_note: None,
                 update_notice: None,
@@ -5051,7 +5228,9 @@ mod tests {
         };
         returned.add_view(&window_view(&guided, false));
         // So is the sentence that this copy cannot update itself.
-        returned.add_view(&window_view(&cannot_update(guided), false));
+        returned.add_view(&window_view(&cannot_update(guided.clone()), false));
+        // And the sentence that an announced update was not installed.
+        returned.add_view(&window_view(&not_installed(guided), false));
         // The own picture's notes are set by the window's pass too.
         for (note, _) in every_own_note() {
             returned.add_view(&window_view(&owned(note, facts()), false));
@@ -6058,6 +6237,7 @@ mod tests {
                 background_note: None,
                 guide: false,
                 cannot_update: false,
+                update_not_installed: false,
                 own_note: None,
                 update_notice: None,
             }

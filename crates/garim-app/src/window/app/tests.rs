@@ -1574,6 +1574,7 @@ fn covered_facts() -> Facts {
         background_note: None,
         guide: false,
         cannot_update: false,
+        update_not_installed: false,
         own_note: None,
         update_notice: None,
     }
@@ -33658,7 +33659,8 @@ fn a_pressed_install_starts_setup_and_shows_waiting() {
     assert_eq!(
         rig.app.windows_install.phase(),
         &SetupPhase::Waiting {
-            file: crate::updater::update_file(&signed_find("0.2.0")).expect("a file")
+            file: crate::updater::update_file(&signed_find("0.2.0")).expect("a file"),
+            origin: crate::updater::setup::Origin::Pressed,
         }
     );
     assert_eq!(
@@ -35426,4 +35428,383 @@ fn a_notice_that_is_not_drawn_leaves_a_still_row_at_the_tray_pace() {
     assert!(rig.app.notice_drawn_at.is_none(), "drawn on this pass");
     assert_eq!(delay, TRAY_POLL);
     assert!(failed(&rig.app.keeper.view()));
+}
+
+// The strip's sentence for an announced update that was not installed
+// (Windows).
+
+use crate::view_model::UPDATE_NOT_INSTALLED_STRIP_ID;
+
+/// A [`notice_rig`] whose notice ran its eight drawn seconds and whose
+/// Setup, started by Garim itself, ended `end` with Garim still running
+/// (read by the last pass); the rig's clock base and the ms of the next
+/// drawn pass after it.
+fn untold_rig(name: &str, end: SetupEnded) -> (WindowsRig, Instant, u64) {
+    let (mut rig, base) = notice_rig(name);
+    *rig.end.lock().expect("the end") = Some(end);
+    rig.app.setup_seam.spawn = setup_inline;
+    raise_notice(&mut rig, base);
+    let mut ms = 100;
+    while take_setup_spawns() == 0 {
+        assert!(ms < 9_500, "no Setup by {ms} ms");
+        ms += 500;
+        rig.drawn(base, ms);
+    }
+    // The pass after the start reads Setup's end.
+    ms += 500;
+    rig.drawn(base, ms);
+    assert_eq!(rig.app.windows_install.phase(), &SetupPhase::Idle);
+    (rig, base, ms + 500)
+}
+
+/// The version every walk here announces.
+fn announced() -> Option<Version> {
+    Some(version_of("0.2.0"))
+}
+
+/// The facts of one drawn pass of the shown, focused window at `at`
+/// (`logic`, then the pass's own drawing of the preview).
+fn drawn_facts(rig: &mut WindowsRig, at: Instant) -> crate::view_model::Facts {
+    let app = &mut rig.app;
+    let input = input_focused(Some(true), false, Some(true), Vec::new());
+    let _ = rig.ctx.run_logic(&input, |ctx| app.on_logic(ctx, at));
+    let mut facts = None;
+    frame(&rig.ctx, Vec::new(), |ui| {
+        facts = Some(app.draw(ui, (at, wall_of(at)), true).facts);
+    });
+    facts.expect("the pass")
+}
+
+/// Whether `tree` holds the sentence.
+fn has_not_installed(app: &App, tree: &Tree) -> bool {
+    tree.texts()
+        .contains(&app.strings.label(UPDATE_NOT_INSTALLED_STRIP_ID))
+}
+
+/// Whether `tree` draws the sentence over a covered picture.
+fn not_installed_on_a_covered_picture(app: &App, tree: &Tree) -> bool {
+    covered_and_drawn(app, tree) && has_not_installed(app, tree)
+}
+
+/// A covered window nobody reads holding the Setup machine of an
+/// [`untold_rig`] whose Setup exited 1. The machine is the window's whole
+/// account of it (no ready file is held here, so nothing hides the
+/// sentence); the rig is returned to keep its scratch.
+fn covered_untold(name: &str) -> (Reading, WindowsRig) {
+    let (mut rig, _, _) = untold_rig(name, SetupEnded::Exited(Some(1)));
+    let mut run = one_face_unread().0;
+    run.app.windows_install = std::mem::take(&mut rig.app.windows_install);
+    assert_eq!(run.app.windows_install.untold(), announced());
+    (run, rig)
+}
+
+#[test]
+fn an_unattended_setup_that_was_not_installed_is_said_on_the_strip() {
+    let (mut rig, base, ms) = untold_rig("untold-said", SetupEnded::Exited(Some(1)));
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let at = base + Duration::from_millis(ms);
+    assert!(drawn_facts(&mut rig, at).update_not_installed);
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Picker);
+    let at = at + Duration::from_millis(500);
+    assert!(drawn_facts(&mut rig, at).update_not_installed, "the picker");
+    // Over a covered picture the strip says it, on the main screen and on
+    // the picker, with its close control.
+    let (mut run, _rig) = covered_untold("untold-said-covered");
+    let tree = drawn_delivering(&mut run, not_installed_on_a_covered_picture);
+    let close = run.app.strings.label(STRIP_CLOSE_ID);
+    assert_eq!(tree.named(&close).map(Node::role), Some(Role::Button));
+    run.app.set_screen(&run.ctx, Screen::Picker);
+    drawn_delivering(&mut run, not_installed_on_a_covered_picture);
+}
+
+/// The strip's close tells it (and is ignored under a dialog, as the
+/// sibling's); Version keeps its line.
+#[test]
+fn closing_the_strip_ends_it_for_that_failure() {
+    let (mut run, _rig) = covered_untold("untold-close");
+    let tree = drawn_delivering(&mut run, not_installed_on_a_covered_picture);
+    let at = close_button(&run.app, &tree);
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    // Released under the quit question: ignored.
+    frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
+        run.app.both(ui)
+    });
+    frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
+    run.app.quit_question = Some(question(String::new(), false));
+    frame(&run.ctx, vec![button(false)], |ui| {
+        run.app.draw(ui, now(), true);
+    });
+    run.app.quit_question = None;
+    assert_eq!(
+        run.app.windows_install.untold(),
+        announced(),
+        "under a dialog"
+    );
+    let tree = drawn_delivering(&mut run, not_installed_on_a_covered_picture);
+    let at = close_button(&run.app, &tree);
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert_eq!(run.app.windows_install.untold(), None);
+    let tree = drawn_covered(&mut run);
+    assert!(!has_not_installed(&run.app, &tree));
+    let outcome = run.app.windows_install.last().map(|outcome| outcome.exit);
+    assert_eq!(outcome, Some(crate::updater::setup::Exit::NotInstalled));
+}
+
+#[test]
+fn the_version_screens_line_ends_it() {
+    let (mut rig, base, ms) = untold_rig("untold-version", SetupEnded::Exited(Some(1)));
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    rig.drawn(base, ms);
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled));
+    assert_eq!(rig.app.windows_install.untold(), None);
+    rig.app.set_screen(&ctx, Screen::Main);
+    let at = base + Duration::from_millis(ms + 500);
+    assert!(!drawn_facts(&mut rig, at).update_not_installed);
+}
+
+#[test]
+fn a_version_pass_while_checking_does_not_end_it() {
+    let (mut rig, base, ms) = untold_rig("untold-checking", SetupEnded::Exited(Some(1)));
+    rig.script.set(UpdateState::Checking);
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    for step in 0..3 {
+        rig.drawn(base, ms + 500 * step);
+    }
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled), "the premise");
+    assert_eq!(rig.app.windows_install.untold(), announced());
+}
+
+/// After a Setup that exited 1, a known reader's line stands in place of
+/// "not installed": nothing is told.
+#[test]
+fn version_with_a_reader_holding_does_not_end_it() {
+    let (mut rig, base, ms) = untold_rig("untold-reader", SetupEnded::Exited(Some(1)));
+    readers_at(ReaderCount::Known(1), Some(rig_now()));
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    rig.drawn(base, ms);
+    rig.drawn(base, ms + 500);
+    assert_eq!(rig.app.setup_line, Some(Line::ReaderHolds));
+    assert_eq!(rig.app.windows_install.untold(), announced());
+}
+
+/// A Setup that a reader kept Garim open for ends "refused", and that line
+/// stands before the reader's: Version tells it.
+#[test]
+fn stayed_then_version_with_a_reader_ends_it() {
+    let (mut rig, base) = notice_rig("untold-stayed");
+    raise_notice(&mut rig, base);
+    let mut ms = 100;
+    while take_setup_spawns() == 0 {
+        assert!(ms < 9_500, "no Setup by {ms} ms");
+        ms += 500;
+        rig.drawn(base, ms);
+    }
+    readers_at(ReaderCount::Known(1), Some(rig_now()));
+    rig.signal();
+    rig.drawn(base, ms + 500);
+    assert!(matches!(
+        rig.app.windows_install.phase(),
+        SetupPhase::Stayed { .. }
+    ));
+    run_held_setup();
+    rig.drawn(base, ms + 1_000);
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    rig.drawn(base, ms + 1_500);
+    assert_eq!(rig.app.setup_line, Some(Line::Refused));
+    assert_eq!(rig.app.windows_install.untold(), None);
+}
+
+#[test]
+fn a_minimised_version_pass_does_not_end_it() {
+    let (mut rig, base, ms) = untold_rig("untold-minimised", SetupEnded::Exited(Some(1)));
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    for step in 0..3 {
+        let at = base + Duration::from_millis(ms + 500 * step);
+        rig.drawn_seen(at, Some(false), Some(true));
+    }
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled), "the premise");
+    assert_eq!(rig.app.windows_install.untold(), announced());
+}
+
+/// The notice's own rows: a Version pass without the input focus counts
+/// as seen by nobody; a focused one tells.
+#[test]
+fn a_version_pass_without_focus_does_not_end_it() {
+    let (mut rig, base, ms) = untold_rig("untold-unfocused", SetupEnded::Exited(Some(1)));
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    for step in 0..3 {
+        let at = base + Duration::from_millis(ms + 500 * step);
+        rig.drawn_seen(at, Some(true), Some(false));
+    }
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled), "the premise");
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    rig.drawn(base, ms + 1_500);
+    assert_eq!(rig.app.windows_install.untold(), None);
+}
+
+/// Nor while the session is locked; unlocked, the same pass tells.
+#[test]
+fn a_version_pass_of_a_locked_session_does_not_end_it() {
+    let (mut rig, base, ms) = untold_rig("untold-locked", SetupEnded::Exited(Some(1)));
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    rig.app.keeper.set_locked(true);
+    for step in 0..3 {
+        rig.drawn(base, ms + 500 * step);
+    }
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled), "the premise");
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    rig.app.keeper.set_locked(false);
+    rig.drawn(base, ms + 1_500);
+    assert_eq!(rig.app.windows_install.untold(), None);
+}
+
+/// After Setup found its file changed, 버전 offers that version by hand:
+/// drawn in a focused, visible pass, that line tells it.
+#[test]
+fn a_changed_file_then_version_ends_it() {
+    let (mut rig, base, ms) = untold_rig("untold-changed-version", SetupEnded::Changed);
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    rig.drawn(base, ms);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::FetchFailed(InstallRetry::ByHand, version_of("0.2.0"))
+    );
+    assert_eq!(rig.app.windows_install.untold(), None);
+}
+
+#[test]
+fn hiding_to_the_tray_keeps_it() {
+    let (mut rig, base, ms) = untold_rig("untold-hidden", SetupEnded::Exited(Some(1)));
+    let ctx = rig.ctx.clone();
+    rig.app.hide(&ctx);
+    rig.pass_seen(Some(false), Some(false));
+    rig.app.show_window(&ctx);
+    let at = base + Duration::from_millis(ms);
+    assert!(drawn_facts(&mut rig, at).update_not_installed);
+    assert_eq!(rig.app.windows_install.untold(), announced());
+}
+
+/// After Setup found its file changed, a newer version found and
+/// downloaded while the window is hidden hides the sentence (its notice is
+/// the next word), and that notice rises at the next showing's first drawn
+/// pass, which replaces the old news.
+#[test]
+fn a_newer_ready_file_hides_it_and_its_notice_rises_at_the_next_showing() {
+    let (mut rig, base, ms) = untold_rig("untold-newer", SetupEnded::Changed);
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let at = base + Duration::from_millis(ms);
+    assert!(drawn_facts(&mut rig, at).update_not_installed);
+    let ctx = rig.ctx.clone();
+    rig.app.hide(&ctx);
+    rig.found("0.3.0");
+    rig.pass();
+    rig.pass();
+    assert!(
+        matches!(&rig.app.download, Download::Ready { file, .. } if file.version == version_of("0.3.0"))
+    );
+    assert!(!rig.app.update_not_installed());
+    rig.app.show_window(&ctx);
+    rig.drawn(base, ms + 500);
+    rig.drawn(base, ms + 600);
+    assert!(rig.noticing(), "{:?}", rig.app.windows_install.phase());
+    assert_eq!(rig.app.notice_version(), Some(version_of("0.3.0")));
+    assert_eq!(rig.app.windows_install.untold(), None);
+}
+
+/// A pin (it passes without the change it guards): it fails if the
+/// sentence's fact were ever kept across a restart, or set from the
+/// installer's outcome. A Garim that Setup closed and started again holds
+/// no outcome of its own; what happened is the Version screen's
+/// (`--update-outcome`).
+#[test]
+fn a_start_with_an_update_outcome_says_nothing_on_the_strip() {
+    let mut rig = windows_rig("untold-restart");
+    rig.app.outcome = Some(crate::start::Token::Failed);
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Main);
+    assert_eq!(rig.app.windows_install.untold(), None);
+    assert!(!drawn_facts(&mut rig, rig_now()).update_not_installed);
+}
+
+/// The version could not be stored, so nothing was started: Version says
+/// it was not installed and offers 지금 설치, and the strip says it.
+#[test]
+fn after_a_store_failure_version_says_not_installed_and_install_is_enabled() {
+    let (mut rig, base) = notice_rig("untold-store");
+    rig.app.setup_seam.save_tried = failing_store;
+    raise_notice(&mut rig, base);
+    for step in 1..=20 {
+        rig.drawn(base, 100 + 500 * step);
+    }
+    assert_eq!(take_setup_spawns(), 0);
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let at = base + Duration::from_millis(10_600);
+    assert!(drawn_facts(&mut rig, at).update_not_installed);
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    rig.drawn(base, 11_100);
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled));
+    let shown = rig.app.update_look().expect("the rows");
+    assert_eq!(info_view::install_enabled(&shown), Some(true));
+}
+
+/// The version whose store failed is refused for the run: the sentence
+/// stands and no notice for that version rises in a later showing.
+#[test]
+fn after_a_store_failure_the_same_versions_notice_is_held_as_tried() {
+    let (mut rig, base) = notice_rig("untold-store-held");
+    rig.app.setup_seam.save_tried = failing_store;
+    raise_notice(&mut rig, base);
+    for step in 1..=20 {
+        rig.drawn(base, 100 + 500 * step);
+    }
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let ctx = rig.ctx.clone();
+    rig.app.hide(&ctx);
+    rig.app.show_window(&ctx);
+    for step in 0..10 {
+        rig.drawn(base, 20_000 + 500 * step);
+        assert!(!rig.noticing(), "{step}");
+    }
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let at = base + Duration::from_millis(25_000);
+    assert!(drawn_facts(&mut rig, at).update_not_installed);
+}
+
+/// A pin: the sentence changes no pace (the strip's text is not a
+/// picture the reader is sent).
+#[test]
+fn the_cameras_pace_does_not_change_for_the_sentence() {
+    let (mut rig, base, ms) = untold_rig("untold-pace", SetupEnded::Exited(Some(1)));
+    let facts = drawn_facts(&mut rig, base + Duration::from_millis(ms));
+    assert!(facts.update_not_installed, "the premise");
+    let without = crate::view_model::Facts {
+        update_not_installed: false,
+        ..facts.clone()
+    };
+    for bare in [false, true] {
+        for notice in [false, true] {
+            assert_eq!(
+                crate::view_model::camera_pace(&facts, bare, notice),
+                crate::view_model::camera_pace(&without, bare, notice),
+                "{bare} {notice}"
+            );
+        }
+    }
 }

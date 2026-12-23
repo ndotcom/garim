@@ -341,6 +341,7 @@ mod tests {
             background_note: None,
             guide: false,
             cannot_update: false,
+            update_not_installed: false,
             own_note: None,
             update_notice: None,
         }
@@ -875,9 +876,11 @@ mod tests {
                 background_note: pick(&notes, &mut i),
                 guide: pick(&[false, true], &mut i),
                 // The window's strip only, which the tray never reads
-                // (`the_tray_never_shows_the_cannot_update_strip`): fixed,
+                // (`the_tray_never_shows_the_cannot_update_strip`,
+                // `the_tray_never_shows_the_not_installed_strip`): fixed,
                 // so the sweep does not double.
                 cannot_update: false,
+                update_not_installed: false,
                 own_note: None,
                 update_notice: None,
             };
