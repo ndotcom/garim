@@ -28,7 +28,6 @@ installer-downgrade = A newer version of Garim is already installed. Remove it f
 installer-wrong-directory = Garim installs only into its own folder under Program Files.
 # draft (Windows installer): not yet confirmed by the maintainer
 installer-directory-not-safe = The Garim folder has unusual permissions. Remove the folder and run Setup again.
-# When a Setup for Arm is published, this sentence may name it.
 # draft (Windows installer): not yet confirmed by the maintainer
 installer-needs-x64 = Garim's Setup needs 64-bit Windows 10 version 21H2 or later on an Intel or AMD processor (x64). This computer does not meet that.
 # draft (Windows installer): not yet confirmed by the maintainer

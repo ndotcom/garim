@@ -27,7 +27,6 @@ installer-downgrade = 더 새로운 버전의 가림이 이미 설치되어 있�
 installer-wrong-directory = 가림은 Program Files 안의 Garim 폴더에만 설치할 수 있어요.
 # draft (Windows installer): not yet confirmed by the maintainer
 installer-directory-not-safe = Garim 폴더의 권한이 평소와 달라요. 폴더를 지운 뒤에 설치 프로그램을 다시 실행해 주세요.
-# When a Setup for Arm is published, this sentence may name it.
 # draft (Windows installer): not yet confirmed by the maintainer
 installer-needs-x64 = 가림 설치 프로그램은 인텔 또는 AMD 프로세서(x64)에서 실행되는 64비트 Windows 10 21H2 이상이 필요해요. 이 컴퓨터는 이 조건에 맞지 않아요.
 # draft (Windows installer): not yet confirmed by the maintainer
