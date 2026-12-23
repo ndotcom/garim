@@ -108,6 +108,75 @@ fn detector_stays_broken_with_restart_after_failed_reset() {
     }
 }
 
+/// One event `garim_vision` sent: its level, its message, and each other
+/// field's name and `Debug` value.
+type Recorded = (tracing::Level, String, Vec<(String, String)>);
+
+/// Records the events whose target begins with `garim_vision`; `ort`'s own
+/// events (its `tracing` feature is on) are left out. `enabled` takes
+/// everything, so the product's callsites behave as without it.
+struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<Recorded>>>);
+
+struct Fields<'a>(&'a mut String, &'a mut Vec<(String, String)>);
+
+impl tracing::field::Visit for Fields<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            *self.0 = format!("{value:?}");
+        } else {
+            self.1.push((field.name().to_owned(), format!("{value:?}")));
+        }
+    }
+}
+
+impl tracing::Subscriber for Recorder {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if !event.metadata().target().starts_with("garim_vision") {
+            return;
+        }
+        let (mut message, mut fields) = (String::new(), Vec::new());
+        event.record(&mut Fields(&mut message, &mut fields));
+        let level = *event.metadata().level();
+        self.0.lock().unwrap().push((level, message, fields));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A failed run's warning carries ONNX Runtime's error code, never its
+/// text, which can hold a path.
+#[test]
+fn a_failed_run_logs_its_code_and_no_text() {
+    let mut detector = detector_with(DetectionRule::default());
+    let (face, _) = scene(Style::Head3d, Background::Plain, HD, 300.0);
+    let events = std::sync::Arc::default();
+    let recorder = Recorder(std::sync::Arc::clone(&events));
+    tracing::subscriber::with_default(recorder, || {
+        detector.terminate_next_run().unwrap();
+        assert_eq!(
+            detector.detect(&frame_at(&face, 0)),
+            Err(detect_error(Recovery::Retry))
+        );
+    });
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let (level, message, fields) = &events[0];
+    assert_eq!(*level, tracing::Level::WARN);
+    assert_eq!(message, "the face detector's run failed");
+    assert_eq!(fields.len(), 1, "{fields:?}");
+    let (name, value) = &fields[0];
+    assert_eq!(name, "code");
+    assert!(!value.contains([' ', '/']), "{value}");
+}
+
 #[test]
 fn refused_size_is_a_fatal_detect_error_and_leaves_no_state() {
     let mut detector = detector_with(DetectionRule::default());

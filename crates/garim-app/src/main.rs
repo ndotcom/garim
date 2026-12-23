@@ -1176,9 +1176,10 @@ mod tests {
     /// in the walker's whitespace-free form, by file, with the number of
     /// arguments that match exactly (a new use, or an entry no longer used,
     /// fails). Each type was opened and holds only Garim's own fieldless or
-    /// numeric types, or an I/O error's `ErrorKind` (fieldless, no path). A
-    /// new entry is argued for in the same way: its type opened, its
-    /// contents named here.
+    /// numeric types, or an I/O error's `ErrorKind` (fieldless, no path), or
+    /// `ort::ErrorCode` (fieldless at the pinned `ort` version; looked at
+    /// again when `ort` is raised). A new entry is argued for in the same
+    /// way: its type opened, its contents named here.
     const DEBUG_ALLOWED: &[(&str, &str, usize)] = &[
         // `io::ErrorKind`: fieldless.
         ("install.rs", "kind=?error.kind()", 1),
@@ -1281,6 +1282,9 @@ mod tests {
         // `InferenceError` (`garim-vision`'s `decode.rs`): fieldless.
         ("garim-vision/yunet.rs", "?reason", 1),
         ("garim-vision/landmarks.rs", "?reason", 1),
+        // `ort::ErrorCode`: fieldless; a variant's name, never the
+        // runtime's text.
+        ("garim-vision/yunet.rs", "?code", 1),
     ];
 
     /// What is wrong with `call` (on its original spacing) in `file`, if
