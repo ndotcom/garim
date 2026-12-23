@@ -1633,7 +1633,7 @@ it, the multiclass model's flicker has been looked at in motion, the
 background seen through a hole of the matte has been looked at at full
 size (the rule's hole condition is not judged yet, below), and the
 maintainer has accepted the time the change costs (it is over the bench
-skill's 3 % line on three rows, and under every proposed budget).
+skill's 3 % line on three rows, and under every budget).
 
 ### What was wrong
 
@@ -1703,6 +1703,7 @@ added.
 - An area the model half takes (alpha near half) gets a backdrop between
   the old one and its own tile means. A face that counts is covered over
   the composite as before.
+
 ### How `GROW` is chosen, and the numbers
 
 The three forms are written in the product's own integer code and measured
@@ -1737,8 +1738,7 @@ every measured frame for each `GROW`). Landscape / multiclass model:
 
 Panels (32, unlabelled and shuffled; eight read before the key, every cell
 of those eight named right): today, the wide halo in every panel; `GROW`
-0, crisp with at most a faint tint; in no form is the person cut or
-thinner; `GROW`
+0, crisp with at most a faint tint; in no form is the person cut; `GROW`
 1, a narrow soft smear of the person's colour along the outline (5 to 10
 px) and once a faint band where a tile row changes; `GROW` 2, a smear of 15
 to 25 px with tile-sized patches, in places drawing the eye more than the
@@ -1773,7 +1773,8 @@ under every budget (three of the four are proposed budgets). The new rows
 `composite/720p_tile_weights` and `_square` get their lines in BUDGETS.md
 with the product change.
 
-Not yet done: the multiclass model's flicker looked at in motion.
+Not yet done: the multiclass model's flicker looked at in motion, and the
+backdrop inside a matte hole looked at at full size.
 
 ### Considered
 
