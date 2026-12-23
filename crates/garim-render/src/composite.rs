@@ -254,13 +254,32 @@ pub fn weighted_backdrop(
     grow: usize,
     out: &mut FrameMut<'_>,
 ) -> Result<(), StageError> {
-    let index = size_index(matte).ok_or(RETRY)?;
     let width = usize::try_from(frame.size().width()).map_err(|_| RETRY)?;
     let height = usize::try_from(frame.size().height()).map_err(|_| RETRY)?;
-    let mut tiles = TileWeights::new(width, height).ok_or(RETRY)?;
+    let (weights, small_width, small_height) =
+        tile_weights(matte, width, height, grow).ok_or(RETRY)?;
     let mut blur = StrongBlur::new(width, height).ok_or(RETRY)?;
+    blur.draw_weighted(frame, (&weights, small_width, small_height), out)
+}
+
+/// For a measuring tool only, on a measuring branch that is never merged:
+/// the tile weights `Mixer::draw` fills from `matte` for a frame of
+/// `width` x `height`, with the person grown by `grow` small texels in
+/// place of [`GROW`], as (the weights, the small plane's width, its
+/// height). It allocates. `None` when `matte` is not of [`MATTE_SIZES`]
+/// or a size overflows.
+#[doc(hidden)]
+pub fn tile_weights(
+    matte: &Matte,
+    width: usize,
+    height: usize,
+    grow: usize,
+) -> Option<(Vec<u8>, usize, usize)> {
+    let index = size_index(matte)?;
+    let mut tiles = TileWeights::new(width, height)?;
     tiles.fill(matte, index, grow);
-    blur.draw_weighted(frame, tiles.weights(), out)
+    let (weights, small_width, small_height) = tiles.weights();
+    Some((weights.to_vec(), small_width, small_height))
 }
 
 /// What is drawn behind the person. No `Debug`: it would print the
@@ -1082,6 +1101,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The measuring tool's second export gives the very bytes, width and
+    /// height `TileWeights::fill` then `weights()` make, for the step
+    /// fixture at 160 x 90 (both matte sizes) and a non-flat matte at
+    /// 1280 x 720 and 1024 x 768, at grow 0, 1, 2; `None` for a matte of
+    /// another size.
+    #[test]
+    fn the_hidden_tile_weights_are_the_fills_bytes() {
+        let mut cases: Vec<((usize, usize), Matte)> = MATTE_SIZES
+            .iter()
+            .map(|&size| ((160, 90), matte_of(size, |x, _| step(x))))
+            .collect();
+        for frame in [(1280, 720), (1024, 768)] {
+            for size in MATTE_SIZES {
+                cases.push((frame, blocky_matte(size, 0x5EED, (7, 11))));
+            }
+        }
+        for ((width, height), matte) in &cases {
+            for grow in 0..=2 {
+                let mut tiles = TileWeights::new(*width, *height).unwrap();
+                tiles.fill(matte, size_index(matte).unwrap(), grow);
+                let (weights, small_width, small_height) = tiles.weights();
+                let expected = (weights.to_vec(), small_width, small_height);
+                let given = tile_weights(matte, *width, *height, grow);
+                assert_eq!(given, Some(expected), "{width} x {height}, grow {grow}");
+            }
+        }
+        let other = Matte::new(128, 72).unwrap();
+        assert_eq!(tile_weights(&other, 160, 90, 0), None);
     }
 
     /// A blocky matte: blocks of `block` weights, each a value from `seed`.
