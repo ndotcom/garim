@@ -1626,9 +1626,14 @@ maintainer; none is kept in the repository.
 
 ## Amendment, 2026-12-23 (proposed): the blur backdrop is made without the person (centre-fill)
 
-Status of this amendment: proposed. Two places below are marked "measured,
-to be entered"; the amendment is accepted, and product code merges, only
-after they are entered and read again.
+Status of this amendment: proposed. The measured places were entered on
+2026-12-23 (marked "measured" below). It is accepted, and product code
+merges, when that text has been read again by a reader who did not write
+it, the multiclass model's flicker has been looked at in motion, the
+background seen through a hole of the matte has been looked at at full
+size (the rule's hole condition is not judged yet, below), and the
+maintainer has accepted the time the change costs (it is over the bench
+skill's 3 % line on three rows, and under every proposed budget).
 
 ### What was wrong
 
@@ -1656,9 +1661,10 @@ strong blur made by CENTRE-FILL:
 - In each of the eight one-axis passes of the four box blurs a tap counts by its own texel's weight,
   and the weight the five taps lack is given to the centre texel's value.
   With every weight full the result is today's strong blur, byte for byte.
-- Before the passes the weights may be reduced by a 3 x 3 minimum applied
-  `GROW` times (the person grown by that many small texels).
-  `GROW`: measured, to be entered (one of 0, 1, 2).
+- The weights are used as they are: the person is NOT grown before the
+  passes. Measured (below): a 3 x 3 minimum of the weights applied once or
+  twice (`GROW` 1, 2) was written and measured beside this (`GROW` 0) and
+  is not built into the product.
 
 Section 6's cells "person over the blurred camera" and "the person bare
 over the blurred camera" (the rows of "show as is" and `NoPerson`), and the
@@ -1676,25 +1682,27 @@ added.
 ### What a viewer sees that differs
 
 - Outside the person the backdrop carries much less of the person's colour
-  (how much: measured, to be entered; the tool's tile form left 0.08 of
-  0.29 and a faint residue in two of eight panels).
-- Beside the person the background is less blurred than before, in a band
-  of up to about eight small texels: a background texel next to the person
-  fills the weight its taps lack with its own value in every pass. The
-  panels are read for this band.
-- Just inside the outline, where the composite's alpha is below full, the
-  backdrop mixed in is the tile's own mean, not the smeared person.
+  (measured: 0.08 of a seen backdrop pixel within 48 px of the person,
+  where it was 0.29; in unlabelled panels a faint tint at most, where
+  every panel showed the wide halo before).
+- Beside the person a background texel fills the weight its taps lack with
+  its own value in every pass, so in principle the background there is
+  less blurred, in a band of up to about eight small texels. What was
+  measured: 16 to 48 px outside the person the backdrop's mean second
+  difference fell to x0.45 and x0.42 of today's (a figure that mixes the
+  halo's going with any loss of blur; the first 16 px and beyond 48 px were
+  not compared), and the panels' reading names no band for this form.
 - Background seen through a hole of the matte that is one or two tiles wide
   (between an arm and the body) is blurred by its tile mean and the
-  up-scaling only (a 16 px tile at 720p): less blurred than before. At
+  up-scaling only (a 16 px tile at 720p): less blurred than before. In
+  the ten clips the holes were small (at most 2,925 px in one frame on the
+  multiclass model, 1,995 on the landscape model), and the panels of whole
+  frames at half size were too small to judge one: NOT JUDGED yet. At
   every capture size Garim opens it is a reduced picture, never the camera
   picture as it is.
 - An area the model half takes (alpha near half) gets a backdrop between
   the old one and its own tile means. A face that counts is covered over
   the composite as before.
-- With `GROW` above 0, the tiles within that many texels of the person keep
-  their own means too.
-
 ### How `GROW` is chosen, and the numbers
 
 The three forms are written in the product's own integer code and measured
@@ -1711,8 +1719,61 @@ form passes, the blur stays as it was, this amendment's status becomes
 rejected with the figures (its text stays), and the maintainer is told
 with the numbers.
 
-Measured, to be entered: the three forms' figures, the benches, the panels'
-reading, the multiclass model's flicker looked at in motion.
+Measured, 2026-12-23 (the UI lane's tool on `measure/blur-halo`, 8dfea36a,
+calling the product code of `measure/blur-centre-fill`, 4ff065d0; ten
+clips, two models, 20 runs, 11,489 frames; in every run the tool's own
+integer copy of the old blur equals the product's bytes, and the tool's
+f64 forms lie within 1.63 levels of the product's `weighted_backdrop` on
+every measured frame for each `GROW`). Landscape / multiclass model:
+
+| | today | `GROW` 0 | `GROW` 1 | `GROW` 2 |
+| --- | --- | --- | --- | --- |
+| seen leak within 48 px | 0.286 / 0.291 | 0.082 / 0.075 | 0.017 / 0.020 | 0.053 / 0.056 |
+| leak in the first 8 px (at rest) | 0.436 / 0.448 | 0.117 / 0.108 | 0.087 / 0.100 | 0.263 / 0.278 |
+| rim fill (just inside the outline) | 0.323 / 0.295 | 0.093 / 0.079 | 0.156 / 0.148 | 0.365 / 0.327 |
+| band beside the person (x today) | 1 | 0.45 / 0.42 | 0.99 / 1.11 | 3.28 / 3.64 |
+| lost blur, mean Laplacian (x today) | 1 | 0.52 / 0.50 | 1.17 / 1.28 | 4.11 / 4.46 |
+| flicker at rest (x today's 0.085 / 0.102 levels) | 1 | 1.26 / 2.05 | 1.12 / 1.31 | 1.78 / 2.09 |
+
+Panels (32, unlabelled and shuffled; eight read before the key, every cell
+of those eight named right): today, the wide halo in every panel; `GROW`
+0, crisp with at most a faint tint; in no form is the person cut or
+thinner; `GROW`
+1, a narrow soft smear of the person's colour along the outline (5 to 10
+px) and once a faint band where a tile row changes; `GROW` 2, a smear of 15
+to 25 px with tile-sized patches, in places drawing the eye more than the
+old halo. Why growing hurts: a tile whose weight is made zero gives nothing
+to its neighbours but keeps its own mean, and a tile the outline crosses
+holds the person in its mean; 81 % and 92 % of `GROW` 1's and 2's leak
+come from those rim tiles themselves.
+
+By the rule: `GROW` 0. `GROW` 1 has the lowest leak in every band, but
+its panels show a smear along the outline (a halo of the rule's kind,
+narrower) and a band where a tile row changes (a block edge), and it fills
+the rim worse than `GROW` 0; `GROW` 2 shows both more strongly. Neither was
+benched in a valid sitting (the valid one read `GROW` 0 alone). `GROW` 0 is
+also Volcomix's choice. The product change is written without the growing
+code. Of the rule's conditions one is not judged for `GROW` 0: the backdrop
+inside a matte hole (above).
+
+Benches (2026-12-23, one sitting read base, change, base, change, base on
+the development Mac, 1-minute load 2.5 to 4.7; no base over a budget; a
+first sitting was void, its base having read over a budget under load),
+criterion's `time:` estimates in ms, base's three readings then the
+change's two:
+`composite/720p_blur_soft_edge` 4.94, 4.90, 5.03 against 5.44, 5.27 (budget
+6); `_square` 4.91, 4.92, 4.98 against 5.27, 5.41 (budget 6);
+`cover/720p_dental_mask_1_face_bg_blur` 9.44, 9.52, 9.45 against 9.83, 9.85
+(budget 12.5); `cover/720p_dental_mask_close_face_bg_blur` 29.86, 28.56,
+29.68 against 28.98, 29.35 (budget 33; the bases spread 1.3 ms, more than
+the change). The tile weights alone: 0.060 and 0.084 ms. So the change
+costs 0.30 to 0.52 ms on the composite rows (6 to 11 % of the mean of the
+two bases beside each reading) and 0.36 ms on the one-face row (3.8 %),
+under every budget (three of the four are proposed budgets). The new rows
+`composite/720p_tile_weights` and `_square` get their lines in BUDGETS.md
+with the product change.
+
+Not yet done: the multiclass model's flicker looked at in motion.
 
 ### Considered
 
@@ -1757,14 +1818,11 @@ given here):
   default 0) of 3 x 3 steps at full resolution on the one mask that the
   blur and the composite share; Volcomix has none. NO project read grows a
   mask that only the blur reads, and none grows on a reduced plane. So
-  `GROW` above 0 has no direct precedent; it is a candidate here because
+  growing had no direct precedent; it was measured as a candidate because
   Garim's tiles are sixteen pixels wide and a border tile's plain mean
   still holds the person, which neither precedent's near-full-resolution
-  taps have. `GROW` = 0 is Volcomix's choice (soft weights, no growing) and
-  is preferred when the panels do not tell the forms apart.
-- A third description of weighting, without code or a pin: Google's Meet
-  blog on its background blur weights the blur by a circle of confusion so
-  that "foreground pixels will not bleed".
+  taps have; the panels told the forms apart and no growing was taken,
+  which is Volcomix's choice (soft weights, no growing).
 - Garim takes its weights from the matte as the composite scales it
   (obs-backgroundremoval's way: one mask for both), where Volcomix's blur
   reads the mask before its composite's smoothstep.
@@ -1779,12 +1837,17 @@ With a matte up to 200 ms older than the frame (the rule of 2026-12-20), a
 fast move lets the person's colour into the backdrop again where the matte
 lags, as the composite's edge lags today. Otherwise stated under "What a viewer sees that differs"; the flicker at rest of the
 multiclass model read higher in the tool's forms (under half a level of
-255) and is looked at in motion before the change merges. Measured, to be
-entered: the time each bench row gains.
+255; with the product's code x2.05 of today's 0.102 levels) and is looked
+at in motion before the change merges. The time each bench row gains is
+under "How `GROW` is chosen, and the numbers". What remains of the leak
+(0.08) could be lowered only by another fill for a zero-weight tile (the
+mean of its weighted neighbours, as the normalised form does: the tool's
+`nc-tile+1` read 0.026 with rim fill 0.029 on the landscape model); that is the normalised form
+and is not pursued here.
 
-(Entered by the coordinator. The costs above, the background in a matte
-hole and beside the person less blurred among them, are shown to the
-maintainer with the panels and the figures when the measurement is in.
+(Entered by the coordinator. The figures and the panels' reading were
+reported to the maintainer on 2026-12-23, with where the panels are kept
+(scratch: they show real people and enter no repository).
 Wording to be reviewed by the maintainer.)
 
 ## B. `docs/adr/0019-where-the-host-finds-its-runtime-and-model.md`: a new section after "Amendment, 2026-12-11: the background model (ADR-0028)"
