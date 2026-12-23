@@ -2916,7 +2916,6 @@ mod tests {
         let slot = ready_slot(&script);
         let thread = start_with_slot(&link, &script, false, Some(Arc::clone(&slot)));
         link.mailbox.section(|desk| desk.drop_all());
-        wait_until(&link, |mail| !mail.drop_all);
         assert!(
             step(&link, stamp(1, 1)).0.built.is_some(),
             "the drop was handled"
@@ -2937,15 +2936,16 @@ mod tests {
             step(&link, stamp(1, 1)).0.built.is_some(),
             "premise: a segmenter held"
         );
+        // A run, so that the drop has probabilities and a matte to zero.
+        assert_eq!(step(&link, stamp(1, 2)).0.successes, [1, 0]);
         {
             let mut shared = super::super::lock(&script);
             assert_eq!(shared.alive, 2, "premise: the held one and the slot's");
             shared.flags = Some(Arc::clone(&slot.flags));
         }
         link.mailbox.section(|desk| desk.drop_all());
-        wait_until(&link, |mail| !mail.drop_all);
         assert!(
-            step(&link, stamp(1, 2)).0.built.is_some(),
+            step(&link, stamp(1, 3)).0.built.is_some(),
             "the drop was handled"
         );
         assert_eq!(
@@ -2953,7 +2953,12 @@ mod tests {
             [false, false],
             "the slot emptied before either drop"
         );
-        stop(&link, thread);
+        let buffers = stop(&link, thread);
+        assert!(all(&buffers.probabilities, 0.0), "probabilities");
+        for matte in &buffers.work {
+            assert_eq!(matte.stamp(), None, "working matte");
+            assert!(matte.alpha().iter().all(|&a| a == 0));
+        }
     }
 
     /// A preparation that handed over a segmenter of another kind than the
