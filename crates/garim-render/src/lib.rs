@@ -34,6 +34,8 @@ mod three_panel_mask;
 mod whole_frame;
 
 pub use artwork::{Artwork, CoverArtwork};
+#[doc(hidden)]
+pub use composite::weighted_backdrop;
 pub use composite::{MATTE_HEIGHT, MATTE_SIZES, MATTE_WIDTH};
 pub use frame_cover::FrameCover;
 pub use mask_geometry::{MaskShape, MaskTestPoints};

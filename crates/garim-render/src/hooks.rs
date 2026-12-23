@@ -12,6 +12,7 @@
 
 use garim_core::{FacePose, FrameMut, FrameSize, Matte, StageError};
 
+use crate::composite::{GROW, TileWeights, size_index};
 use crate::mask_draw::{
     CORD_POINTS, MaskAsset, MaskMaps, MaskSlot, MaskStrip, VertexData, draw_prepared, mask_colour,
     prepare_mask,
@@ -319,6 +320,26 @@ impl MaskBench {
             opaque += draw_prepared(mask, colour, &mut self.strip, out)?;
         }
         Ok(opaque)
+    }
+}
+
+/// The blur backdrop's tile weights for one frame size, for the benchmark
+/// of their fill alone (`composite/720p_tile_weights*`).
+pub struct TileWeightsBench(TileWeights);
+
+impl TileWeightsBench {
+    /// The weights for frames of `size`; `None` when a size overflows.
+    pub fn new(size: FrameSize) -> Option<TileWeightsBench> {
+        let width = usize::try_from(size.width()).ok()?;
+        let height = usize::try_from(size.height()).ok()?;
+        TileWeights::new(width, height).map(TileWeightsBench)
+    }
+
+    /// Fills the weights from `matte` as a draw does, grown by the
+    /// product's `GROW`; `None` when `matte` is not of `MATTE_SIZES`.
+    pub fn fill(&mut self, matte: &Matte) -> Option<()> {
+        self.0.fill(matte, size_index(matte)?, GROW);
+        Some(())
     }
 }
 
