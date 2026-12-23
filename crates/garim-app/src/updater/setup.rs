@@ -597,6 +597,27 @@ pub(crate) enum SetupLine {
     Refused,
     /// Setup ended and nothing was installed.
     NotInstalled,
+    /// A download rests ready and Garim would announce and start it at a
+    /// showing of its window ([`by_itself`]). The sentence says Garim
+    /// TRIES, because a showing can pass with no attempt and nothing said:
+    /// one that opens on another screen than the main one spends that
+    /// showing's chance, and so does a first pass with a dialog, the
+    /// picker's panel, no room for the notice's row, a locked session, no
+    /// focus, or a count of readers that is not fresh (just after a wake,
+    /// or while the keeper was held longer than the watch's bound); the
+    /// user can skip the version under the notice, and Windows' prompt can
+    /// be declined. A showing without the input focus keeps its chance, so
+    /// the attempt can also come later in the same showing. An unknown
+    /// count gives this line too (it holds no press), though that showing
+    /// makes no attempt. A ready file does not outlive the run: the next
+    /// start's sweep removes it and that run's download state starts empty,
+    /// so after a quit the attempt comes only at a showing after a check of
+    /// the next run has fetched the file again.
+    ReadyAtOpening,
+    /// A download rests ready and only a press installs it.
+    ReadyPress,
+    /// A fetch failed and Garim does not fetch that version by itself.
+    FetchPress,
 }
 
 /// What 버전 shows of the Windows install: the state, and the sentence that
@@ -625,6 +646,22 @@ pub(crate) struct Facts<'a> {
     /// The press's count ([`Rows::readers_now`]): the reader row shows
     /// what a press would meet.
     pub readers_now: ReaderCount,
+    /// The stored tried version and the version whose store failed in this
+    /// run: what [`tried_this`] reads, as Garim's own download and start
+    /// read it.
+    pub stored: &'a Tried,
+    pub refused: Option<&'a Version>,
+    /// The setting 자동 업데이트 is on ([`Rows::setting_on`]).
+    pub auto_on: bool,
+}
+
+/// Whether Garim would download and start `version` by itself: the line
+/// says what the machine does, from the same values it reads. Garim's own
+/// download also needs a copy in its installed place and a release build;
+/// that is not read here because [`shown`] returns the not-this-copy line
+/// for any other copy before it asks this.
+fn by_itself(version: &Version, facts: &Facts<'_>) -> bool {
+    facts.auto_on && tried_this(facts.stored, version, facts.refused) == TriedThis::No
 }
 
 /// What 버전 shows, by the first rule that holds: not this copy; a start
@@ -678,7 +715,7 @@ pub(crate) fn shown(facts: &Facts<'_>) -> Shown {
     match facts.run.fetched {
         Fetched::FailedPassing(&failed) if failed == version => with(
             InstallShown::FetchFailed(InstallRetry::Again, version),
-            None,
+            (!by_itself(&version, facts)).then_some(SetupLine::FetchPress),
         ),
         _ if facts.run.found_refused => with(
             InstallShown::FetchFailed(InstallRetry::ByHand, version),
@@ -712,7 +749,12 @@ fn ready_shown(version: Version, facts: &Facts<'_>) -> Shown {
             Some(SetupLine::NotInstalled),
         )
     } else {
-        (InstallShown::Ready(version), None)
+        let line = if by_itself(&version, facts) {
+            SetupLine::ReadyAtOpening
+        } else {
+            SetupLine::ReadyPress
+        };
+        (InstallShown::Ready(version), Some(line))
     };
     Shown { install, line }
 }
