@@ -223,15 +223,31 @@ that weakens one needs an ADR and explicit user approval.
   a surface which says so is visible (a new tray icon sits in the
   notification area's overflow by default on Windows 11) (the
   maintainer, 2026-12-09: "네 생각대로 해", to the coordinator's
-  proposal; not built at this writing [2026-12-21: built by #874 except
-  the clause on the tray's presence; the paragraph below]: a condition of merging the
+  proposal; not built at this writing [built by #874, and the clause on the
+  tray's presence by #952; the paragraph below]: a condition of merging the
   Windows tray's presence and reader demand on Windows; wording to be
   reviewed by them). (Entered by the coordinator on 2026-12-09 on the
   maintainer's word of 2026-12-09; wording to be reviewed by them.)
   On Windows a loop sends no bare face by a setting while Garim's
   window is not shown: "show as is" is replaced by the strong blur and
-  covering off (비활성) by on for that time, and the user's settings
-  return with the first drawn pass that counts (#874). "Not shown" is
+  covering off (비활성) by on for that time. The same while the tray's
+  icon is not known to be in the notification area: Garim has no tray
+  icon, the system refused to show it, or the newest check of it was
+  refused; and from Garim's start until the window has first said the
+  icon is there. An icon in the notification area's overflow counts as
+  there; a window covered by other windows with such an icon is not
+  gated (#952). The user's settings return with the first drawn pass
+  that counts while the tray's icon is there; for a window that is
+  shown, at the pass in which the icon is found there again (#874,
+  #952). Whether the tray's icon is there is what the window tells the
+  keeper, once per pass, from a check made at most every 250 ms. While
+  the system's shell does not answer, that check blocks the interface
+  thread: nothing is handed until it returns (by the shell's own
+  timeout, about 7 seconds by an analysis of the call, not measured),
+  and at most until the stall bound and the keeper's next turn, as for
+  a window that stopped drawing (a limit the maintainer accepted on
+  2026-12-24, asked in plain words: "응 받아들임"; entered by the
+  coordinator; wording to be reviewed by them). "Not shown" is
   what the keeper decides (ADR-0012): the window is minimised, the
   session is locked, it draws no preview (a screen other than the main
   one or the picker, a set-up step, or while Garim is being launched),

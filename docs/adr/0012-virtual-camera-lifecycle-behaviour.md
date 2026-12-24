@@ -490,6 +490,25 @@ minimised, covered, or on Settings or About).
   shown or the tray's presence is lost; it sends what the default
   setting would. macOS is unchanged. See the amendment "on Windows a
   readers record is a hint" below.]
+  [2026-12-24: the clause on the tray's presence is built (#952). The
+  keeper decides by one more input: whether the tray's icon is known
+  to be in the notification area, which the window tells it once per
+  pass from a check made at most every 250 ms. Not known (no icon, a
+  show the system refused, a newest check refused, and from Garim's
+  start until the window has first said the icon is there) replaces
+  "show as is" and covering off as a window that is not shown does. An
+  icon in the overflow counts as there. While the system's shell does
+  not answer, the check blocks the interface thread, and the loss is
+  seen when it returns or at the stall bound (a limit the maintainer
+  accepted on 2026-12-24: "응 받아들임"; `privacy-invariants.md`).
+  Measured in the guest on 2026-12-24 for #618 (x64 under emulation):
+  no refused check with Explorer alive over 30.8 idle minutes, a file
+  copy of about 7 minutes, four scale changes and 5 minutes after
+  log-on; after Explorer was killed the icon read unknown 0.13 s later
+  and present again 6.3 s later; from a first start to present 10.7 s
+  cold, 0.4 s warm, 1.3 s after a reboot, the default holding until
+  then. Until #618 is in, presence on Windows is never known, so the
+  two settings are never in force there.]
 - Confirmation: `a_spurious_trigger_does_not_open_the_camera` and
   `the_camera_is_closed_when_the_last_reader_leaves`
   (`crates/garim-app/tests/keeper.rs`), with the keeper's other tests of
