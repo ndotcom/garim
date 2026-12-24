@@ -1773,9 +1773,12 @@ fn picture_for(row: Row, facts: &Facts) -> Picture {
 /// it. While Garim cannot confirm its tray icon ([`Facts::tray_unconfirmed`])
 /// and the loop holds covering on in place of the user's Off
 /// ([`Facts::replaced`]), the face-covered row says so after the mask note
-/// and before the own note; while it holds the blur in place of "show as
-/// is", the blurred face-lost row says so in place of its own sentence.
-/// The background note stays first on both.
+/// and the own notes [`OwnNote::CoversLittle`] and [`OwnNote::Missing`], and
+/// before every other own note: those two say what the cover on screen
+/// leaves bare, which matters more than a setting not in effect. While it
+/// holds the blur in place of "show as is", the blurred face-lost row says
+/// so in place of its own sentence. The background note stays first on
+/// both.
 fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
     let plain = |id| Some(Message::plain(id));
     let no_reader = facts.readers != Readers::Reading;
@@ -1831,6 +1834,14 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
         Row::FaceCovered => facts
             .mask_note
             .map(|note| Message::plain(note.strip_id()))
+            .or_else(|| {
+                own(row).filter(|_| {
+                    matches!(
+                        facts.own_note,
+                        Some(OwnNote::CoversLittle | OwnNote::Missing)
+                    )
+                })
+            })
             .or_else(|| {
                 (facts.tray_unconfirmed && facts.replaced.covering)
                     .then(|| Message::plain(OFF_NOT_IN_EFFECT_STRIP_ID))
@@ -4331,7 +4342,7 @@ mod tests {
                 assert_eq!(strip, Some(note.strip_id()), "{note:?} {readers:?}");
             }
             let below = Facts {
-                own_note: Some(OwnNote::Missing),
+                own_note: Some(OwnNote::NotRemoved),
                 cannot_update: true,
                 update_not_installed: true,
                 guide: true,
@@ -4345,6 +4356,32 @@ mod tests {
             assert_eq!(strip_id(Row::FaceCovered, &base), NOT_IN_EFFECT);
             assert_eq!(view(&base).picture, preview(NOT_IN_EFFECT), "{readers:?}");
         }
+    }
+
+    /// Whether an own note stands ahead of the not-in-effect strip: those
+    /// that say what the cover on screen leaves bare. An exhaustive match,
+    /// so a new note must be placed here.
+    fn own_note_about_the_cover(note: OwnNote) -> bool {
+        match note {
+            OwnNote::CoversLittle | OwnNote::Missing => true,
+            OwnNote::Refused(_) | OwnNote::NotRemoved => false,
+        }
+    }
+
+    #[test]
+    fn the_own_picture_notes_about_the_cover_win_over_the_not_in_effect_strip() {
+        let mut ahead = 0;
+        for (note, id) in every_own_note() {
+            let input = owned(note, replaced(facts(), true, false, true));
+            let want = if own_note_about_the_cover(note) {
+                ahead += 1;
+                Some(id)
+            } else {
+                NOT_IN_EFFECT
+            };
+            assert_eq!(strip_id(Row::FaceCovered, &input), want, "{note:?}");
+        }
+        assert_eq!(ahead, 2, "CoversLittle and Missing were both reached");
     }
 
     #[test]

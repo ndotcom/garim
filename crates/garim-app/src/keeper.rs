@@ -897,10 +897,11 @@ pub struct LoopView {
     pub replaced: Replaced,
 }
 
-/// Which of the user's settings the loop was last handed in replaced form
-/// ([`effective`]): the loop that runs, is being started or is being
-/// stopped, compared field by field with the user's settings. Both false
-/// with no such loop and on a system with no switch ([`NeedsShown`]). It
+/// Which of the user's settings the loop holds in replaced form
+/// ([`effective`]), compared field by field with the user's settings: for
+/// a loop that runs or is being stopped, what it was handed; for a loop
+/// being started, what it will be handed when the start returns. Both
+/// false with no loop and on a system with no switch ([`NeedsShown`]). It
 /// says what the loop holds, not what a reader was last sent: frames made
 /// under the earlier settings can still be in flight.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1298,6 +1299,27 @@ fn hand(state: &mut State, shared: &Shared, now: Instant) {
         handle.set(want);
         state.handed = Some(want);
     }
+}
+
+/// [`LoopView::replaced`] at `now`, read under the keeper's lock; changes
+/// nothing.
+fn replaced_in(state: &State, shared: &Shared, now: Instant) -> Replaced {
+    let held = if state.loop_settings.is_some() {
+        // `handed` outlives its loop, so only a loop with a handle reads it.
+        state.handed
+    } else if state.phase == Phase::Starting {
+        // The start's own copy is not what the loop will hold once it
+        // returns: a change of the user's choice during the start is stored
+        // into it then (`hand`), under the window and the tray as they are.
+        let in_force = settings_in_force(state, shared, now);
+        Some(effective(state.settings, in_force, shared.needs_shown))
+    } else {
+        None
+    };
+    held.map_or_else(Replaced::default, |held| Replaced {
+        covering: held.covering != state.settings.covering,
+        face_lost: held.face_lost != state.settings.face_lost,
+    })
 }
 
 /// Whether a loop should run: the window is shown, or a reader keeps it.
@@ -1981,17 +2003,7 @@ impl Keeper {
             .as_ref()
             .is_some_and(|started_on| *started_on != state.camera);
         let cameras_listed = state.cameras_listed;
-        // `handed` is written by `start` in the critical section that sets
-        // `Starting`, and outlives the loop it describes: only a loop being
-        // started, running or being stopped makes it true.
-        let holds = state.phase == Phase::Starting || state.loop_settings.is_some();
-        let replaced = match state.handed.filter(|_| holds) {
-            Some(handed) => Replaced {
-                covering: handed.covering != state.settings.covering,
-                face_lost: handed.face_lost != state.settings.face_lost,
-            },
-            None => Replaced::default(),
-        };
+        let replaced = replaced_in(&state, &self.shared, now);
         drop(state);
         let reopening = reopening.is_some_and(|reopening| self.shared.ask_reopening(&reopening));
         let status = handle.as_ref().map(StatusHandle::status);
@@ -4933,11 +4945,12 @@ mod tests {
     }
 
     /// A keeper on [`GatedLoops`] under `needs` with `settings`, whose
-    /// window is shown and whose tray is never said to be there; the
-    /// senders that let a start, and a camera's close, go on.
+    /// tray is said to be there or not (`tray`) and then whose window is
+    /// shown; the senders that let a start, and a camera's close, go on.
     fn gated(
         settings: pipeline::Settings,
         needs: NeedsShown,
+        tray: bool,
     ) -> (
         Keeper,
         std::sync::mpsc::Sender<()>,
@@ -4955,15 +4968,17 @@ mod tests {
         };
         let keeper = Keeper::spawn_with(source, settings, CameraChoice::Automatic, timing)
             .expect("the keeper starts");
+        keeper.set_tray_present(tray);
         keeper.shown(Instant::now() + Duration::from_secs(3600));
         (keeper, start, close)
     }
 
-    /// The phase is written in the same critical section as what the start
-    /// is given, so a view of a start in progress says it.
+    /// A view of a start in progress says what the start will be handed
+    /// when it returns; with the user's settings unchanged during the start,
+    /// that is what it was given.
     #[test]
-    fn a_start_in_progress_reports_what_it_was_given() {
-        let (keeper, start, _close) = gated(both_bare(), BOTH);
+    fn a_start_in_progress_reports_what_it_will_be_handed() {
+        let (keeper, start, _close) = gated(both_bare(), BOTH, false);
         let starting = keeper
             .wait_for_view(|view| view.phase == Phase::Starting, VIEWS)
             .expect("a start begins");
@@ -4975,11 +4990,17 @@ mod tests {
         assert_eq!(running.replaced, ALL);
     }
 
-    /// The slot reads the bits on every pass: a restart must not flip it to
-    /// the user's note while the loop is stopped and started again.
+    /// The slot reads the bits on every pass: in each phase of a restart in
+    /// which a loop exists (running, being stopped, being started, running
+    /// again) they say what that loop holds or will hold. A limit this test
+    /// does not check: between a stop and the next start the keeper is
+    /// `Idle` with no loop, both bits are false there, and a view taken in
+    /// that instant says so (a camera change and a retry stop and start in
+    /// one turn; a start on the following turn leaves it for up to a
+    /// [`TICK`]).
     #[test]
-    fn a_restart_never_reports_nothing_replaced_in_between() {
-        let (keeper, start, close) = gated(both_bare(), BOTH);
+    fn each_phase_of_a_restart_that_has_a_loop_reports_what_it_holds() {
+        let (keeper, start, close) = gated(both_bare(), BOTH, false);
         start.send(()).expect("the source waits");
         let running = keeper
             .wait_for_view(|view| view.phase == Phase::Running, VIEWS)
@@ -5013,7 +5034,7 @@ mod tests {
     /// is joined.
     #[test]
     fn a_stopping_loop_reports_what_it_still_holds() {
-        let (keeper, start, _close) = gated(both_bare(), BOTH);
+        let (keeper, start, _close) = gated(both_bare(), BOTH, false);
         start.send(()).expect("the source waits");
         keeper
             .wait_for_view(|view| view.phase == Phase::Running, VIEWS)
@@ -5052,6 +5073,34 @@ mod tests {
             .wait_for_view(|view| view.phase == Phase::Idle, VIEWS)
             .expect("the loop stopped");
         assert_eq!(idle.replaced, NOTHING, "idle");
+        assert_eq!(changed_during_a_start(NONE, false), NOTHING, "a start");
+    }
+
+    /// The view of a start held in progress after the user's settings were
+    /// changed from the default to both gated settings, under `needs` with
+    /// the tray there or not (`tray`).
+    fn changed_during_a_start(needs: NeedsShown, tray: bool) -> Replaced {
+        let user = crate::settings::UserSettings::default().pipeline(false);
+        assert_ne!(user.covering, both_bare().covering, "premise");
+        assert_ne!(user.face_lost, both_bare().face_lost, "premise");
+        let (keeper, _start, _close) = gated(user, needs, tray);
+        keeper
+            .wait_for_view(|view| view.phase == Phase::Starting, VIEWS)
+            .expect("a start begins");
+        keeper.set_settings(both_bare());
+        let view = keeper.view();
+        assert_eq!(view.phase, Phase::Starting, "premise: still starting");
+        view.replaced
+    }
+
+    /// `start` keeps its own copy of what it gave while no handle exists,
+    /// and a change of the user's choice then reaches the loop only when
+    /// the start returns: the view says what it will be handed then.
+    #[test]
+    fn a_choice_changed_during_a_start_reports_what_the_start_will_be_handed() {
+        assert_eq!(changed_during_a_start(NONE, false), NOTHING, "no switch");
+        assert_eq!(changed_during_a_start(BOTH, true), NOTHING, "tray there");
+        assert_eq!(changed_during_a_start(BOTH, false), ALL, "tray not there");
     }
 
     /// Every field but the two gated ones comes out as it went in, under

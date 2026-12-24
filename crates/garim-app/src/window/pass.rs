@@ -2278,6 +2278,51 @@ mod tests {
         assert_eq!((row, strip), (Row::FaceCovered, NOT_IN_EFFECT));
     }
 
+    /// The reason alone never raises the strip through the pass: with
+    /// nothing replaced, a covered picture says nothing new however long the
+    /// tray has gone unconfirmed.
+    #[test]
+    fn a_covered_picture_without_the_bit_says_nothing_new_though_the_tray_is_unconfirmed() {
+        let mut passes = TrayPasses::new();
+        for ms in (0..=1400).step_by(100) {
+            passes.at(ms, &running(), PolicyOutput::Covered);
+        }
+        let (row, strip) = passes.at(1500, &running(), PolicyOutput::Covered);
+        assert_eq!(row, Row::FaceCovered, "premise");
+        assert_ne!(strip, NOT_IN_EFFECT);
+        let shown = passes.preview.output(
+            &running(),
+            Liveness::Live,
+            false,
+            false,
+            passes.start + Duration::from_millis(1600),
+        );
+        assert!(shown.facts.tray_unconfirmed, "premise: the reason");
+        assert!(!shown.facts.replaced.covering);
+    }
+
+    /// The blurred face-lost row says why through the pass once the tray
+    /// has gone unconfirmed for a second while "show as is" is replaced.
+    #[test]
+    fn the_blurred_row_says_why_through_the_pass() {
+        let view = LoopView {
+            replaced: Replaced {
+                covering: false,
+                face_lost: true,
+            },
+            ..running()
+        };
+        let mut passes = TrayPasses::new();
+        for ms in (0..=1000).step_by(100) {
+            passes.at(ms, &view, BLUR);
+        }
+        let kept = Some(view_model::BLURRED_KEPT_STRIP_ID);
+        assert_eq!(
+            passes.at(1100, &view, BLUR),
+            (Row::FaceNotFoundBlurred, kept)
+        );
+    }
+
     /// Facts of a pass that is not drawn carry what the loop holds and never
     /// the reason, however long the tray has gone unconfirmed.
     #[test]
