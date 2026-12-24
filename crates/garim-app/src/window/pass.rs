@@ -1987,6 +1987,53 @@ mod tests {
         assert_eq!(strip, Some(MaskNote::Unmasked.strip_id()));
     }
 
+    /// A preview whose unmasked note is shown at 1100 ms: shown passes with
+    /// an `UNMASKED` picture over a matte status every 0.6 s at most (a gap
+    /// of `MASK_NOTE_HIDE_DELAY` or more would start a new episode).
+    fn unmasked_note_raised(start: Instant) -> Preview {
+        let mut preview = blurring();
+        let matte = cannot_run_with_matte(1);
+        for millis in [0, 600] {
+            let now = start + Duration::from_millis(millis);
+            shown_with(&mut preview, &matte, UNMASKED, now);
+        }
+        let shown = shown_with(
+            &mut preview,
+            &matte,
+            UNMASKED,
+            start + Duration::from_millis(1100),
+        );
+        assert_eq!(strip_of(&shown), Some(MaskNote::Unmasked.strip_id()));
+        preview
+    }
+
+    fn strip_of(shown: &PassOutput) -> Option<&'static str> {
+        shown.view.strip().map(view_model::Message::id)
+    }
+
+    #[test]
+    fn a_whole_blurred_frame_after_an_unmasked_one_has_its_background_note_at_once() {
+        let start = Instant::now();
+        let mut preview = unmasked_note_raised(start);
+        // The picture's own blurred hint replaces the unmasked note, and the
+        // background note leads over it.
+        let at = start + Duration::from_millis(1200);
+        let shown = shown_with(&mut preview, &cannot_run(1, false), BLURRED, at);
+        assert_eq!(strip_of(&shown), UNAVAILABLE_BLUR_ID);
+    }
+
+    #[test]
+    fn a_live_frame_after_an_unmasked_one_keeps_the_unmasked_note_for_its_hide_delay() {
+        let start = Instant::now();
+        let mut preview = unmasked_note_raised(start);
+        let at = start + Duration::from_millis(1200);
+        let shown = shown_with(&mut preview, &cannot_run(1, false), LIVE, at);
+        assert_eq!(strip_of(&shown), Some(MaskNote::Unmasked.strip_id()));
+        let past = start + Duration::from_millis(2150);
+        let shown = shown_with(&mut preview, &cannot_run(1, false), LIVE, past);
+        assert_eq!(strip_of(&shown), UNAVAILABLE_BLUR_ID);
+    }
+
     #[test]
     fn a_drawn_pass_that_takes_no_picture_does_not_stand_on_a_frozen_stood_picture() {
         let start = Instant::now();

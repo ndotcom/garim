@@ -1794,7 +1794,10 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
     // A face shown without its mask is said before why the background is
     // blurred, whatever source decided the background note: on a pass that
     // took no picture that note is the last sent frame's, while the picture
-    // on screen shows the bare face.
+    // on screen shows the bare face. It also holds for up to
+    // `MASK_NOTE_HIDE_DELAY` after such a frame, over a frame that follows
+    // it and raises no mask note of its own: the mask note keeps its sentence
+    // for that long.
     let unmasked_first = row == Row::FaceCovered && facts.mask_note == Some(MaskNote::Unmasked);
     let background = facts
         .background_note
@@ -7764,8 +7767,13 @@ mod tests {
             let shown = view(&with);
             assert_eq!(shown.row, Row::FaceCovered);
             assert_eq!(shown.picture, preview(Some(unmasked_id)), "{note:?}");
-            // The note itself is kept: the tray reads it.
-            assert_eq!(with.background_note, Some(note));
+            // The tray still says the background note.
+            let tray = tray::tray_view(&with, true, None);
+            assert_eq!(tray.sentence, Message::plain(note.strip_id()), "{note:?}");
+            // On the other two rows the background note still leads.
+            for row in [Row::NoPerson, Row::FaceNotFoundBlurred] {
+                assert_eq!(strip_id(row, &with), Some(id), "{note:?} {row:?}");
+            }
             // Also before the strip of a setting not in effect.
             let not_in_effect = Facts {
                 background_note: Some(note),
