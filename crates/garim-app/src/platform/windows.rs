@@ -27,9 +27,24 @@
 //! button off, an overflow icon is held and cannot be reached; starting
 //! Garim again shows the window there too. A camera loop that an
 //! application reading Garim Camera keeps goes on while the window is
-//! hidden, and also while the icon is lost; in that time nothing of
-//! Garim's on screen says what is sent until the icon returns. Only new
-//! starts for a reader wait for the icon.
+//! hidden, and also while the icon is lost; only new starts for a reader
+//! wait for the icon. While this answers anything but `Present` the keeper
+//! hands a loop the replaced settings ("show as is" becomes the strong
+//! blur, covering off becomes on), also for a window that is shown, and
+//! the window says so.
+//!
+//! What that leaves:
+//!
+//! - An accepted probe gives `Present` again only when the last show took;
+//!   `TrayState::show` retries a refused view every half `TRAY_POLL`.
+//! - tray-icon adds the icon when it is made and again only when the
+//!   taskbar is re-created, and tells Garim of neither result. So when the
+//!   first add is refused while Explorer runs, or that later add fails, the
+//!   presence stays `Unknown` until Garim is started again: the two
+//!   settings send the default and a close quits.
+//! - One refused probe makes it `Unknown` for at least one probe period,
+//!   in which a close quits instead of hiding.
+//! - An icon in the overflow counts as present.
 //!
 //! The address opener: one `ShellExecuteW` with the "open" verb,
 //! between `CoInitializeEx` and `CoUninitialize`, on a short-lived thread
@@ -185,10 +200,15 @@ impl Icons {
 ///
 /// A refused change of the icon is read as a lost icon, as System Informer
 /// reads a failed modify ("Explorer probably died and we lost our icon",
-/// `SystemInformer/notifico.c` L1318-1323 at 35c940a8). Setting the
-/// unchanged tooltip again on a timer, down to every 250 ms, is what
-/// LibreHardwareMonitor does (the timer's interval at `MainForm.cs`
-/// L424-436, the modify at `NotifyIconAdv.cs` L539-610, at 9e2d677c).
+/// `SystemInformer/notifico.c` L1318-1323 at 35c940a8). System Informer
+/// then adds the icon again at once; Garim leaves that to tray-icon's
+/// handler for the taskbar's re-creation. That a modify's answer says
+/// whether the shell holds the icon is what LibreHardwareMonitor relies
+/// on: it reads a successful modify as "the icon exists" before it tries
+/// to add (`LibreHardwareMonitor.Windows.Forms/UI/NotifyIconAdv.cs`
+/// L567-584 at 9e2d677c). It reads no answer of a modify of an icon it
+/// believes created (L587-590), so reading a refusal as "lost" rests on
+/// System Informer alone.
 /// The icon's rectangle is not used: Qt's source notes that
 /// `Shell_NotifyIconGetRect` answers S_FALSE for an icon in the overflow
 /// on Windows 10 (`qwindowssystemtrayicon.cpp` L316-337 at 91a3d8b3), so
@@ -1100,6 +1120,18 @@ mod tests {
         assert_eq!(signals.presence(), TrayPresence::Present);
     }
 
+    #[test]
+    fn a_probe_accepted_after_a_refused_show_is_still_unknown() {
+        let mut signals = Signals::default();
+        signals.observe_show(true);
+        signals.observe_probe(true);
+        assert_eq!(signals.presence(), TrayPresence::Present, "premise");
+        signals.observe_show(false);
+        assert_eq!(signals.presence(), TrayPresence::Unknown);
+        signals.observe_probe(true);
+        assert_eq!(signals.presence(), TrayPresence::Unknown);
+    }
+
     /// One line per change, carrying the two booleans; no line while
     /// nothing changes.
     #[test]
@@ -1166,6 +1198,11 @@ mod tests {
             assert!(!refresh.contains(concat!("rect", "(")), "{refresh}");
             let show = body(concat!("    fn ", "show("));
             assert!(show.contains(concat!("observe_show", "(took)")), "{show}");
+            // A show takes only when both the icon and the tooltip did.
+            assert!(
+                show.contains(concat!("let took = icon.is_ok()", " && tip.is_ok();")),
+                "{show}"
+            );
             assert!(show.contains(concat!("self.tooltip", " = Some(")), "{show}");
             let presence = body(concat!("    fn ", "presence("));
             assert!(

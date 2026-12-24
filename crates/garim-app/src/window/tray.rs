@@ -158,6 +158,9 @@ pub(crate) mod recording {
         pub(crate) refuse: bool,
         /// When true, the presence is `Unknown`; else `Present`.
         pub(crate) unknown: bool,
+        /// When true, the presence is also `Unknown` until a show has been
+        /// recorded, as Windows' tray answers before its first show.
+        pub(crate) unknown_until_shown: bool,
         /// How many times it was refreshed.
         pub(crate) refreshed: usize,
     }
@@ -177,7 +180,8 @@ pub(crate) mod recording {
         }
 
         fn presence(&self) -> TrayPresence {
-            if self.0.borrow().unknown {
+            let record = self.0.borrow();
+            if record.unknown || (record.unknown_until_shown && record.shown.is_empty()) {
                 TrayPresence::Unknown
             } else {
                 TrayPresence::Present
