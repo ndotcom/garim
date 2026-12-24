@@ -6010,7 +6010,7 @@ fn paint(
         let output = controls(
             ui,
             strings,
-            (user, covering, shown.facts.replaced.covering),
+            (user, shown.facts.replaced.covering_off, covering),
             emoji_row,
             has_segmenter,
             can_pick,
