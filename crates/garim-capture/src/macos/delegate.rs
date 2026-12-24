@@ -586,7 +586,7 @@ fn note_code(shared: &Shared, code: u32) -> Option<(Layout, ColourRange)> {
     if found.is_none() {
         shared.unknown_code.fetch_add(1, Relaxed);
         if previous != code {
-            tracing::warn!(code = %String::from_utf8_lossy(&code.to_be_bytes()), "camera buffer in a pixel format the backend cannot read");
+            tracing::warn!(code = ?code.to_be_bytes(), "camera buffer in a pixel format the backend cannot read");
         }
     }
     found
