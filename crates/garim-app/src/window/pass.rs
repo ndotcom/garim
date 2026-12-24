@@ -374,7 +374,7 @@ impl Preview {
             self.take_picture(ctx, view.generation);
         }
         let group = camera_group(&view);
-        self.output(&view, liveness, refused_long, group, now.0)
+        self.output(&view, liveness, refused_long, group, count_shown, now.0)
     }
 
     /// The liveness of `view` at `now`, after applying the gap rule: the
@@ -615,12 +615,15 @@ impl Preview {
     /// facts after the row is known; it changes the strip only, never the
     /// row. `refused_long` was read once for this pass: the facts are built
     /// twice when the picture is cleared, and the clock is fed once.
+    /// `count_shown` is [`Preview::pass_with`]'s: when false no picture was
+    /// taken, so the one held can be frozen while other frames are sent.
     fn output(
         &mut self,
         view: &LoopView,
         liveness: Liveness,
         refused_long: bool,
         camera_group: bool,
+        count_shown: bool,
         now: Instant,
     ) -> PassOutput {
         // The guide joins the facts before the view is chosen: it changes
@@ -630,10 +633,14 @@ impl Preview {
         let (guide, hold, own_note) = (self.guide, self.hold, self.own_note);
         let (cannot_update, update_not_installed) = (self.cannot_update, self.update_not_installed);
         // Fed once per pass, before the view is chosen: like the guide it
-        // changes only the strip of three rows. A picture on screen stands
-        // by its own flag; with none, by the last published frame's. A
-        // face without its mask is taken from either.
-        let frame = not_described(self.texture.facts(), view.status.as_ref());
+        // changes only the strip of three rows. A picture on screen decides
+        // a stand and a face without its mask; with none, or when this pass
+        // took no picture (the held one may be frozen while the frames sent
+        // differ), the last published frame's flags do, as when the window
+        // is hidden. The mask note, the row and the strip still read the
+        // picture held.
+        let picture = self.texture.facts().filter(|_| count_shown);
+        let frame = not_described(picture, view.status.as_ref());
         let background_note = self.background_note(view, frame, now);
         // Fed once per drawn pass, as the background note is: the facts
         // are built twice when the picture is cleared.
@@ -754,18 +761,19 @@ enum NotDescribed {
     Unmasked,
 }
 
-/// From the picture held, else from the last published frame's flags. A
-/// stand is the picture's when one is held; a face without its mask is
-/// taken from either source, since the note speaks of what is sent and the
-/// picture on screen can be older than the status. A stand wins: a stood
-/// frame with an undrawn region carries the unmasked hint too.
+/// From the picture held, else from the last published frame's flags. The
+/// note stands under the picture, so a picture held decides both a stand
+/// and a face without its mask. The status's flags are of the last frame
+/// SENT and stay as it left them while frames are not sent, so they are
+/// read only when no picture is held. A stand wins: a stood frame with an
+/// undrawn region carries the unmasked hint too.
 fn not_described(picture: Option<PictureFacts>, status: Option<&Status>) -> NotDescribed {
-    let stood = match picture {
-        Some(picture) => picture.stood,
-        None => status.is_some_and(|status| status.published_stood),
+    let (stood, unmasked) = match picture {
+        Some(picture) => (picture.stood, picture.mask_hint == MaskHint::Unmasked),
+        None => status.map_or((false, false), |status| {
+            (status.published_stood, status.published_unmasked)
+        }),
     };
-    let unmasked = picture.is_some_and(|picture| picture.mask_hint == MaskHint::Unmasked)
-        || status.is_some_and(|status| status.published_unmasked);
     if stood {
         NotDescribed::Stood
     } else if unmasked {
@@ -1053,7 +1061,7 @@ mod tests {
         let rows = rows.iter().map(|row| row.as_slice());
         let covered = PictureFacts::live(PolicyOutput::Covered);
         preview.texture.upload(&ctx, [2, 2], rows, covered);
-        let shown = preview.output(&view, Liveness::Live, false, false, Instant::now());
+        let shown = preview.output(&view, Liveness::Live, false, false, true, Instant::now());
         assert_eq!(shown.view.row, view_model::Row::NotFeeding);
         let strip = shown.view.strip().map(view_model::Message::id);
         assert_eq!(strip, Some("state-strip-not-feeding"));
@@ -1091,6 +1099,7 @@ mod tests {
                 Liveness::Live,
                 false,
                 false,
+                true,
                 Instant::now(),
             );
             assert_eq!(output.view.row, Row::FaceCovered, "{shown}");
@@ -1103,7 +1112,14 @@ mod tests {
         }
         // A pass whose facts read a reader carries no sentence.
         preview.set_guide(true);
-        let output = preview.output(&running(), Liveness::Live, false, false, Instant::now());
+        let output = preview.output(
+            &running(),
+            Liveness::Live,
+            false,
+            false,
+            true,
+            Instant::now(),
+        );
         assert!(output.facts.guide);
         assert_eq!(output.view.row, Row::FaceCovered);
         assert_eq!(output.view.strip(), None);
@@ -1141,7 +1157,7 @@ mod tests {
                 preview.texture.upload(&ctx, [2, 2], pixels, covered);
                 preview.picture_loop = Some(view.generation);
             }
-            let shown = preview.output(&view, liveness, false, false, now);
+            let shown = preview.output(&view, liveness, false, false, true, now);
             rows.push((shown.view.row, shown.texture.is_some()));
         }
         rows
@@ -1216,6 +1232,7 @@ mod tests {
                 Liveness::Live,
                 false,
                 false,
+                true,
                 Instant::now(),
             );
             assert_eq!(output.facts.cannot_update, shown);
@@ -1260,6 +1277,7 @@ mod tests {
                 Liveness::Live,
                 false,
                 false,
+                true,
                 Instant::now(),
             );
             assert_eq!(output.facts.update_not_installed, shown);
@@ -1338,7 +1356,9 @@ mod tests {
                     .upload(&self.ctx, [2, 2], rows, picture);
                 self.preview.picture_loop = Some(generation);
             }
-            let shown = self.preview.output(&view, liveness, false, false, now);
+            let shown = self
+                .preview
+                .output(&view, liveness, false, false, true, now);
             let mut painted = self.ctx.run_ui(egui::RawInput::default(), |_| {});
             painted.textures_delta.clear();
             assert_eq!(shown.view.row, Row::FaceCovered);
@@ -1562,7 +1582,7 @@ mod tests {
         preview.texture.clear();
         preview.texture.upload(&ctx, [2, 2], rows, picture);
         preview.picture_loop = Some(view.generation);
-        let shown = preview.output(view, Liveness::Live, false, false, now);
+        let shown = preview.output(view, Liveness::Live, false, false, true, now);
         let mut painted = ctx.run_ui(egui::RawInput::default(), |_| {});
         painted.textures_delta.clear();
         shown
@@ -1890,14 +1910,10 @@ mod tests {
             (Some(UNMASKED), Some(neither), NotDescribed::Unmasked),
             (Some(LIVE), Some(neither), NotDescribed::No),
             (Some(stood_unmasked), Some(neither), NotDescribed::Stood),
-            // A picture held decides a stand; the status does not.
+            // A picture held decides a stand and a face without its mask;
+            // the status's flags, of the last frame sent, do not.
             (Some(LIVE), Some(published(true, false)), NotDescribed::No),
-            // Either source says a face without its mask.
-            (
-                Some(LIVE),
-                Some(published(false, true)),
-                NotDescribed::Unmasked,
-            ),
+            (Some(LIVE), Some(published(false, true)), NotDescribed::No),
             (None, Some(published(true, false)), NotDescribed::Stood),
             (None, Some(published(false, true)), NotDescribed::Unmasked),
             (None, Some(published(true, true)), NotDescribed::Stood),
@@ -1908,6 +1924,106 @@ mod tests {
             let got = not_described(picture, status.as_ref());
             assert_eq!(got, expected, "{picture:?} {status:?}");
         }
+    }
+
+    /// A loop of generation 1 whose effect cannot run, with the matte
+    /// flags `(matte_available, background_waiting)` and the last sent
+    /// frame's two flags `(published_stood, published_unmasked)`.
+    fn sent_flags(matte: (bool, bool), (stood, unmasked): (bool, bool)) -> LoopView {
+        let view = background_loop(1, BackgroundState::CannotRun, matte, stood);
+        LoopView {
+            status: view.status.map(|status| Status {
+                published_unmasked: unmasked,
+                ..status
+            }),
+            ..view
+        }
+    }
+
+    #[test]
+    fn a_whole_blurred_picture_keeps_its_note_while_the_last_sent_frame_was_unmasked() {
+        // Frames are not sent, so the status still holds the last sent
+        // frame's flag; the picture on screen is whole-blurred.
+        let view = sent_flags((true, true), (false, true));
+        let mut preview = blurring();
+        let shown = shown_with(&mut preview, &view, BLURRED, Instant::now());
+        assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR);
+    }
+
+    /// One drawn pass of `preview` over `view` at `now` that is not counted
+    /// shown: no picture is taken, so the one held stays on screen.
+    fn drawn_unshown(preview: &mut Preview, view: &LoopView, now: Instant) -> PassOutput {
+        preview.output(view, Liveness::Live, false, false, false, now)
+    }
+
+    #[test]
+    fn a_drawn_pass_that_takes_no_picture_reads_the_published_frame_for_the_background_note() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut preview = blurring();
+        let shown = shown_with(&mut preview, &cannot_run_with_matte(1), UNMASKED, at(0));
+        assert_eq!(shown.facts.background_note, None);
+        // The held picture is frozen; the frames sent have no matte.
+        let shown = drawn_unshown(&mut preview, &cannot_run(1, false), at(10));
+        assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR);
+    }
+
+    #[test]
+    fn a_drawn_pass_that_takes_no_picture_does_not_stand_on_a_frozen_stood_picture() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut preview = blurring();
+        let shown = shown_with(&mut preview, &cannot_run_with_matte(1), STOOD, at(0));
+        assert_eq!(shown.facts.background_note, None);
+        let shown = drawn_unshown(&mut preview, &cannot_run(1, false), at(10));
+        assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR);
+    }
+
+    #[test]
+    fn a_drawn_pass_that_takes_no_picture_hides_the_note_while_the_published_frame_is_unmasked() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut preview = blurring();
+        let shown = shown_with(&mut preview, &cannot_run(1, false), LIVE, at(0));
+        assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR);
+        // Inside the hide delay, the held picture live and fully masked.
+        let view = sent_flags((true, false), (false, true));
+        let shown = drawn_unshown(&mut preview, &view, at(10));
+        assert_eq!(shown.facts.background_note, None);
+    }
+
+    #[test]
+    fn an_unseen_pass_with_both_published_flags_clears_the_clock() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut preview = blurring();
+        let facts = preview.unseen_facts_of(&cannot_run(1, false), at(0));
+        assert_eq!(facts.background_note, CANNOT_RUN_BLUR);
+        let both = sent_flags((true, false), (true, true));
+        assert_eq!(preview.unseen_facts_of(&both, at(10)).background_note, None);
+        // Within what would have been the hide delay: the stand cleared it.
+        let facts = preview.unseen_facts_of(&cannot_run_with_matte(1), at(20));
+        assert_eq!(facts.background_note, None);
+    }
+
+    #[test]
+    fn an_unseen_unmasked_pass_still_feeds_the_background_clock() {
+        let start = Instant::now();
+        let mut preview = blurring();
+        let facts = preview.unseen_facts_of(&cannot_run(1, false), start);
+        assert_eq!(facts.background_note, CANNOT_RUN_BLUR);
+        // The condition holds (the wait is past its bound) and the last
+        // sent frame held a face without its mask.
+        let fed = start + Duration::from_millis(900);
+        let unmasked = sent_flags((true, true), (false, true));
+        assert_eq!(
+            preview.unseen_facts_of(&unmasked, fed).background_note,
+            None
+        );
+        let answers = background_loop(1, BackgroundState::Running, (true, false), false);
+        let later = start + Duration::from_millis(1500);
+        let facts = preview.unseen_facts_of(&answers, later);
+        assert_eq!(facts.background_note, CANNOT_RUN_BLUR);
     }
 
     #[test]
@@ -2429,7 +2545,9 @@ mod tests {
                 .texture
                 .upload(&self.ctx, [2, 2], rows, picture);
             let now = self.start + Duration::from_millis(ms);
-            let shown = self.preview.output(view, Liveness::Live, false, false, now);
+            let shown = self
+                .preview
+                .output(view, Liveness::Live, false, false, true, now);
             let mut painted = self.ctx.run_ui(egui::RawInput::default(), |_| {});
             painted.textures_delta.clear();
             (
@@ -2472,6 +2590,7 @@ mod tests {
             Liveness::Live,
             false,
             false,
+            true,
             passes.start + SECOND * 2,
         );
         assert!(shown.facts.tray_unconfirmed);
@@ -2520,6 +2639,7 @@ mod tests {
             Liveness::Live,
             false,
             false,
+            true,
             passes.start + Duration::from_millis(1600),
         );
         assert!(shown.facts.tray_unconfirmed, "premise: the reason");
