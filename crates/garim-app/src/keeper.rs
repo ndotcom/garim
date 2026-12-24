@@ -906,10 +906,11 @@ pub struct LoopView {
 /// under the earlier settings can still be in flight.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Replaced {
-    /// The loop covers though the user's covering is off.
-    pub covering: bool,
-    /// The loop was handed another face-lost setting than the user's.
-    pub face_lost: bool,
+    /// The user's covering off is replaced: the loop covers.
+    pub covering_off: bool,
+    /// The user's show-as-is is replaced: the loop was handed another
+    /// face-lost setting than the user's (the strong blur).
+    pub show_as_is: bool,
 }
 
 /// Why no loop runs after the last try: a start that failed, or a loop
@@ -1317,8 +1318,8 @@ fn replaced_in(state: &State, shared: &Shared, now: Instant) -> Replaced {
         None
     };
     held.map_or_else(Replaced::default, |held| Replaced {
-        covering: held.covering != state.settings.covering,
-        face_lost: held.face_lost != state.settings.face_lost,
+        covering_off: held.covering != state.settings.covering,
+        show_as_is: held.face_lost != state.settings.face_lost,
     })
 }
 
@@ -4856,12 +4857,12 @@ mod tests {
     }
 
     const NOTHING: Replaced = Replaced {
-        covering: false,
-        face_lost: false,
+        covering_off: false,
+        show_as_is: false,
     };
     const ALL: Replaced = Replaced {
-        covering: true,
-        face_lost: true,
+        covering_off: true,
+        show_as_is: true,
     };
 
     #[test]
@@ -4881,7 +4882,7 @@ mod tests {
             (ShowAsIs, Off, AS_IS_ONLY, (false, true)),
             (ShowAsIs, Off, COVERING_ONLY, (true, false)),
         ];
-        for (face_lost, covering, needs, (want_covering, want_face_lost)) in cases {
+        for (face_lost, covering, needs, (want_covering_off, want_show_as_is)) in cases {
             let user = pipeline::Settings {
                 face_lost,
                 covering,
@@ -4891,8 +4892,8 @@ mod tests {
             assert_eq!(keeper.view().replaced, NOTHING, "premise: {user:?}");
             keeper.set_tray_present(false);
             let want = Replaced {
-                covering: want_covering,
-                face_lost: want_face_lost,
+                covering_off: want_covering_off,
+                show_as_is: want_show_as_is,
             };
             assert_eq!(
                 keeper.view().replaced,

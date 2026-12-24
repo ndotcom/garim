@@ -82,7 +82,7 @@ fn draw_own(
     let mut output = ControlsOutput::default();
     let mut rect = Rect::NOTHING;
     let tree = frame(ctx, events, |ui| {
-        let choices = (user, covering, false);
+        let choices = (user, false, covering);
         let row = (&mut *pictures, own);
         let scope = ui.scope(|ui| controls(ui, strings, choices, row, has_segmenter, false, true));
         output = scope.inner;
@@ -109,7 +109,7 @@ fn click_covering(
         let pass = controls(
             ui,
             strings,
-            (user, covering, false),
+            (user, false, covering),
             (&mut pictures, &OwnRow::default()),
             true,
             false,
@@ -134,7 +134,7 @@ fn click_item(strings: &Strings, user: &UserSettings, name: &str) -> Option<User
     let at = bounds(item(&tree, name)).center();
     let mut chosen = None;
     click(&ctx, at, |ui| {
-        let choices = (user, Covering::On, false);
+        let choices = (user, false, Covering::On);
         let row = (&mut pictures, &OwnRow::default());
         chosen = chosen.or(controls(ui, strings, choices, row, true, false, true).chosen);
     });
@@ -429,7 +429,7 @@ fn shown_off(strings: &Strings, user: &UserSettings, replaced: bool) -> (Tree, R
     let mut pictures = EmojiPictures::new();
     let mut rect = Rect::NOTHING;
     let tree = frame(&themed(), Vec::new(), |ui| {
-        let choices = (user, Covering::Off, replaced);
+        let choices = (user, replaced, Covering::Off);
         let row = (&mut pictures, &OwnRow::default());
         let scope = ui.scope(|ui| controls(ui, strings, choices, row, true, false, true));
         rect = scope.response.rect;
@@ -526,7 +526,7 @@ fn clicked_tree(strings: &Strings, user: &UserSettings, name: &str) -> Tree {
         controls(
             ui,
             strings,
-            (user, Covering::On, false),
+            (user, false, Covering::On),
             (&mut pictures, &OwnRow::default()),
             true,
             false,
@@ -1008,7 +1008,7 @@ fn without_the_model_only_none_can_be_chosen() {
         let at = bounds(item(&tree, name)).center();
         let mut chosen = None;
         click(&ctx, at, |ui| {
-            let choices = (&user, Covering::On, false);
+            let choices = (&user, false, Covering::On);
             let row = (&mut pictures, &OwnRow::default());
             chosen = chosen.or(controls(ui, &strings, choices, row, false, false, true).chosen);
         });
@@ -1323,7 +1323,7 @@ fn draw_picking(
             controls(
                 ui,
                 strings,
-                (user, Covering::On, false),
+                (user, false, Covering::On),
                 (&mut *pictures, &OwnRow::default()),
                 has_segmenter,
                 can_pick,
@@ -1428,7 +1428,7 @@ fn the_link_is_a_link_with_a_chevron_and_opens_by_click_and_by_keys() {
     draw_link(&ctx, (&strings, &user, true), &mut pictures, vec![]);
     let mut opened = false;
     click(&ctx, rect.center(), |ui| {
-        let choices = (&user, Covering::On, false);
+        let choices = (&user, false, Covering::On);
         let row = (&mut pictures, &OwnRow::default());
         opened |= controls(ui, &strings, choices, row, true, true, true).change_picture;
     });
@@ -1579,7 +1579,7 @@ fn choosing_the_picture_effect_paints_the_link_in_the_same_pass() {
     let at = bounds(item(&tree, "Image")).center();
     let mut chosen = None;
     let tree = click(&ctx, at, |ui| {
-        let choices = (&user, Covering::On, false);
+        let choices = (&user, false, Covering::On);
         let row = (&mut pictures, &OwnRow::default());
         let output = controls(ui, &strings, choices, row, true, true, true);
         chosen = chosen.or(output.chosen);
@@ -1646,7 +1646,7 @@ fn a_focused_link_draws_its_ring_only_when_told() {
             controls(
                 ui,
                 &strings,
-                (&user, Covering::On, false),
+                (&user, false, Covering::On),
                 (&mut pictures, &OwnRow::default()),
                 true,
                 true,
@@ -2506,7 +2506,7 @@ fn choosing_away_stops_painting_the_link_in_the_same_pass() {
     let at = bounds(item(&tree, "Blur")).center();
     let mut chosen = None;
     let tree = click(&ctx, at, |ui| {
-        let choices = (&user, Covering::On, false);
+        let choices = (&user, false, Covering::On);
         let row = (&mut pictures, &OwnRow::default());
         let output = controls(ui, &strings, choices, row, true, true, true);
         chosen = chosen.or(output.chosen);
@@ -2698,7 +2698,7 @@ fn the_empty_tile_stands_for_a_stored_own_choice_with_nothing_held() {
         chosen = chosen.or(controls(
             ui,
             &strings,
-            (&start, Covering::On, false),
+            (&start, false, Covering::On),
             row,
             true,
             false,
@@ -2774,7 +2774,7 @@ fn a_click_on_the_own_tile_chooses_it_and_asks_for_nothing() {
         let pass = controls(
             ui,
             &strings,
-            (&user, Covering::On, false),
+            (&user, false, Covering::On),
             (&mut pictures, &held),
             true,
             false,
@@ -2888,7 +2888,7 @@ fn the_own_links_ask_by_click_and_by_a_first_key_press_only() {
             asked = asked.or(controls(
                 ui,
                 &strings,
-                (&user, Covering::On, false),
+                (&user, false, Covering::On),
                 row,
                 true,
                 false,
@@ -2938,7 +2938,7 @@ fn the_add_link_alone_asks_for_a_pick() {
         asked = asked.or(controls(
             ui,
             &strings,
-            (&user, Covering::On, false),
+            (&user, false, Covering::On),
             row,
             true,
             false,
@@ -3019,7 +3019,7 @@ fn the_background_link_keeps_its_chevron_beside_the_own_links() {
         controls(
             ui,
             &strings,
-            (&user, Covering::On, false),
+            (&user, false, Covering::On),
             row,
             true,
             true,

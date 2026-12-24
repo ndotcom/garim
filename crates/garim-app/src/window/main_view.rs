@@ -1230,8 +1230,8 @@ mod tests {
     fn tray_not_confirmed_views() -> [StateView; 2] {
         let covered = Facts {
             replaced: crate::keeper::Replaced {
-                covering: true,
-                face_lost: false,
+                covering_off: true,
+                show_as_is: false,
             },
             tray_unconfirmed: true,
             ..facts()
@@ -1241,8 +1241,8 @@ mod tests {
             picture: Some(blurred_policy),
             composed: Some(blurred_policy),
             replaced: crate::keeper::Replaced {
-                covering: false,
-                face_lost: true,
+                covering_off: false,
+                show_as_is: true,
             },
             ..covered.clone()
         };
