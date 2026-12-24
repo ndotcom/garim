@@ -1195,11 +1195,10 @@ mod tests {
     /// arguments that match exactly (a new use, or an entry no longer used,
     /// fails). Each type was opened and holds only Garim's own fieldless or
     /// numeric types, or an I/O error's `ErrorKind` (fieldless, no path), or
-    /// `ort::ErrorCode` (fieldless at the pinned `ort` version; looked at
-    /// again when `ort` is raised), or, for another crate's lines, a numeric
-    /// code type of a dependency (`ort::ErrorCode`; `windows_result::HRESULT`,
-    /// whose `Debug` prints `HRESULT(0x…)`): looked at again when that
-    /// dependency is raised; or a byte array. A new entry is argued for in
+    /// for another crate's lines, a numeric code type of a dependency, looked
+    /// at again when that dependency is raised (`ort::ErrorCode`, fieldless
+    /// at the pinned `ort` version; `windows_result::HRESULT`, whose `Debug`
+    /// prints `HRESULT(0x…)`), or a byte array. A new entry is argued for in
     /// the same way: its type opened, its contents named here.
     const DEBUG_ALLOWED: &[Allowed] = &[
         // `io::ErrorKind`: fieldless.
@@ -1446,11 +1445,11 @@ mod tests {
     ///
     /// Read on the lexed text with its whitespace, by whole words, a path's `::` allowed
     /// spaces round it: the words `DisplayValue` and `DebugValue`; `field :: display` and
-    /// `field :: debug` (the full paths through `tracing::` and `tracing_core::` too, not
-    /// `my_field::display`); and a `use` item naming `tracing :: field` or `tracing_core ::
-    /// field` (also inside `tracing::{…}`) in which `display` or `debug` occurs, `*`
-    /// follows `field ::`, or `as` follows `field`. A method call `.display()`, a type
-    /// named `Display` and the module's other items pass. Not caught: a renamed crate
+    /// `field :: debug` anywhere, in a `use` item too (the full paths through `tracing::`
+    /// and `tracing_core::` as well, not `my_field::display`); and a `use` item that
+    /// reaches `tracing`'s or `tracing_core`'s `field` module in one of the forms
+    /// [`use_wraps_values`] names. A method call `.display()`, a type named `Display`, the
+    /// `debug!` macro and the module's other items pass. Not caught: a renamed crate
     /// (`use tracing as t;`), and anything formatted into a local before the call (left to
     /// review, as plain fields are).
     fn wrapped_value_uses(code: &[(char, bool)]) -> Vec<String> {
@@ -1476,27 +1475,49 @@ mod tests {
         found
     }
 
-    /// Whether the tokens of one `use` item name `tracing`'s or `tracing_core`'s `field`
-    /// module and import its `display`/`debug` helpers, everything in it (`*`), or the
-    /// module under another name (`as`).
+    /// Whether the tokens of one `use` item, which names the crate `tracing` or
+    /// `tracing_core`, reach a path segment `field` (after `::`, `{` or `,`) that is
+    /// renamed (`field as f`), glob-imported (`field::*`), or opened as a group
+    /// (`field::{…}`, read by depth to its closing brace) that holds `display`, `debug`,
+    /// `*` or `self as`. The direct path `field::display` is left to the caller's own
+    /// rule, so it is reported once; the same words elsewhere in the item (a `debug!`
+    /// macro imported beside `field::Visit`) do not count, as they are not the helpers.
     fn use_wraps_values(item: &[String]) -> bool {
         let at = |k: usize| item.get(k).map_or("", String::as_str);
-        let names_field = (0..item.len()).any(|i| {
-            let root = matches!(at(i), "tracing" | "tracing_core") && at(i + 1) == "::";
-            let in_group = at(i + 2) == "{" && {
-                let group = &item[i + 2..];
-                let close = group.iter().position(|t| t == "}").unwrap_or(group.len());
-                (1..close)
-                    .any(|k| group[k] == "field" && matches!(group[k - 1].as_str(), "{" | ","))
-            };
-            root && (at(i + 2) == "field" || in_group)
+        let names_crate = (0..item.len())
+            .any(|i| matches!(at(i), "tracing" | "tracing_core") && at(i + 1) == "::");
+        let reaches_helpers = (1..item.len()).any(|i| {
+            item[i] == "field"
+                && matches!(at(i - 1), "::" | "{" | ",")
+                && (at(i + 1) == "as"
+                    || (at(i + 1) == "::" && at(i + 2) == "*")
+                    || (at(i + 1) == "::"
+                        && at(i + 2) == "{"
+                        && group_wraps_values(&item[i + 2..])))
         });
-        let imports = (0..item.len()).any(|i| match at(i) {
-            "display" | "debug" => true,
-            "field" => (at(i + 1) == "::" && at(i + 2) == "*") || at(i + 1) == "as",
-            _ => false,
-        });
-        names_field && imports
+        names_crate && reaches_helpers
+    }
+
+    /// Whether the brace group that opens at `group[0]` (up to its matching `}` by depth,
+    /// or the item's end if it does not close) holds `display`, `debug` or `*`, or `self
+    /// as` (the `field` module itself under another name), at any depth.
+    fn group_wraps_values(group: &[String]) -> bool {
+        let mut depth = 0usize;
+        for (k, token) in group.iter().enumerate() {
+            match token.as_str() {
+                "{" => depth += 1,
+                "}" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                "display" | "debug" | "*" => return true,
+                "self" if group.get(k + 1).is_some_and(|t| t == "as") => return true,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// `code`'s tokens outside whitespace: whole words (by `word_at`), `::` as one token,
@@ -1795,20 +1816,34 @@ mod tests {
 
     #[test]
     fn a_wrapped_value_is_found_in_each_spelling() {
-        for source in [
-            "use tracing::field::DisplayValue;",
-            "fn f() -> DebugValue<u8> {}",
-            "let v = tracing::field::display(x);",
-            "let v = tracing_core::field::debug(x);",
-            "use tracing::field; fn f() { let v = field::display(x); }",
-            "use tracing::field::{display, Field};",
-            "use tracing::field::*;",
-            "use tracing::field as f;",
-            "use tracing::{field as f, info};",
-            "fn f() { return field::display(x); }",
-            "let v = tracing :: field :: display(x);",
+        for (source, hits) in [
+            ("use tracing::field::DisplayValue;", 1),
+            ("fn f() -> DebugValue<u8> {}", 1),
+            ("let v = tracing::field::display(x);", 1),
+            ("let v = tracing_core::field::debug(x);", 1),
+            (
+                "use tracing::field; fn f() { let v = field::display(x); }",
+                1,
+            ),
+            ("use tracing::field::{display, Field};", 1),
+            ("use tracing::field::*;", 1),
+            ("use tracing::field as f;", 1),
+            ("use tracing::{field as f, info};", 1),
+            ("fn f() { return field::display(x); }", 1),
+            ("let v = tracing :: field :: display(x);", 1),
+            (
+                "use tracing::{dispatcher::{self, Dispatch}, field::{Field, display}};",
+                1,
+            ),
+            (
+                "use tracing::{dispatcher::{self, Dispatch}, field as f};",
+                1,
+            ),
+            ("use tracing::field::{self as f};", 1),
+            ("use tracing::field::{self, *};", 1),
         ] {
-            assert!(!wrapped_in(source).is_empty(), "{source}");
+            let found = wrapped_in(source);
+            assert_eq!(found.len(), hits, "{source}: {found:?}");
         }
     }
 
@@ -1821,6 +1856,9 @@ mod tests {
             "use tracing::field::{Field, Visit};",
             "tracing::field::FieldSet::new(a, b)",
             "let s = \"tracing::field::display(\";",
+            "use tracing::{debug, field::Visit};",
+            "use tracing::{field::Field, info as i};",
+            "use tracing::field::{self, Field};",
         ] {
             assert_eq!(wrapped_in(source), Vec::<String>::new(), "{source}");
         }
@@ -1943,7 +1981,7 @@ mod tests {
 
     #[test]
     fn a_statement_under_not_test_is_judged() {
-        let source = "fn a() { #[cfg(not(test))]\nlet _ = 0; tracing::info!(%x); }";
+        let source = "fn a() { #[cfg(not(test))]\ntracing::info!(%x); }";
         assert_eq!(calls_and_refused(source), (vec!["(%x)".to_owned()], 1));
     }
 
