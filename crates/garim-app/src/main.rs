@@ -1306,6 +1306,12 @@ mod tests {
         // `ort::ErrorCode`: fieldless; a variant's name, never the
         // runtime's text.
         ("garim-vision/yunet.rs", "?code", 1),
+        // The four-character code as `[u8; 4]`, as "camera started" logs it.
+        (
+            "garim-capture/macos/delegate.rs",
+            "code=?code.to_be_bytes()",
+            1,
+        ),
         // `Option<isize>`: the underlying `NSError`'s code, a number; never its domain or
         // description.
         ("garim-capture/macos/mod.rs", "?underlying", 1),
