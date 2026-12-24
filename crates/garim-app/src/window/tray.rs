@@ -63,7 +63,9 @@ pub(crate) trait TrayHandle {
     fn show(&mut self, shown: &Shown) -> bool;
     /// The events queued since the last call, oldest first.
     fn events(&mut self) -> Vec<TrayEvent>;
-    /// Whether the icon is known to be on screen.
+    /// Whether the system is known to hold the icon. That is not proof that
+    /// anyone can see it: what `Present` rests on is each system's (its
+    /// tray's doc says).
     fn presence(&self) -> TrayPresence;
     /// Lets the system's tray follow what changes outside Garim (the
     /// taskbar's theme). Called at most once per half [`TRAY_POLL`].
@@ -115,7 +117,7 @@ impl TrayState {
         }
     }
 
-    /// Whether the tray's icon is known to be on screen.
+    /// The handle's answer: whether the system is known to hold the icon.
     pub(crate) fn presence(&self) -> TrayPresence {
         self.handle.presence()
     }

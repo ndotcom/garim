@@ -15,23 +15,24 @@
 //!   it: the presence is `Present` while the newest show took and the
 //!   newest answer since (each refresh sets the tooltip again and reads the
 //!   answer) was not a refusal, and `Unknown` otherwise, so closing the
-//!   window hides it only behind an icon the shell just confirmed. An icon
-//!   in the overflow is held, and counts, though the user sees it only
-//!   after opening the overflow. The two facts are logged as two booleans
-//!   when they change.
+//!   window hides it only behind an icon the shell confirmed at most one
+//!   probe period ago. The two facts are logged as two booleans when they
+//!   change.
 //!
 //! Limits of that: Garim does not show its window by itself when the icon
 //! is lost while the window is hidden. The icon comes back when Explorer
 //! returns and tray-icon adds it again; if that fails, only starting Garim
-//! again shows the window. Where the user has switched the overflow's
-//! button off, an overflow icon is held and cannot be reached; starting
-//! Garim again shows the window there too. A camera loop that an
-//! application reading Garim Camera keeps goes on while the window is
-//! hidden, and also while the icon is lost; only new starts for a reader
-//! wait for the icon. While this answers anything but `Present` the keeper
-//! hands a loop the replaced settings ("show as is" becomes the strong
-//! blur, covering off becomes on), also for a window that is shown, and
-//! the window says so.
+//! again shows the window. An icon in the overflow counts as present (see
+//! `presence`), also where the user has switched the overflow's button off
+//! and it cannot be reached; starting Garim again shows the window there
+//! too. A camera loop that an application reading Garim Camera keeps
+//! goes on while the window is hidden and while the icon is lost. A
+//! reader starts no new loop on Windows (reader demand is off,
+//! `crate::platform::reader_demand`); where it does, new starts wait for
+//! the icon. While this answers anything but `Present` the keeper hands a
+//! loop the replaced settings ("show as is" becomes the strong blur,
+//! covering off becomes on), also for a window that is shown, and the
+//! window says so.
 //!
 //! What that leaves:
 //!
@@ -44,7 +45,11 @@
 //!   settings send the default and a close quits.
 //! - One refused probe makes it `Unknown` for at least one probe period,
 //!   in which a close quits instead of hiding.
-//! - An icon in the overflow counts as present.
+//! - An icon lost since the last probe still reads `Present` until the
+//!   next probe (the refresh runs at most once per half `TRAY_POLL`, and a
+//!   close reads the value of an earlier pass): for that long a shown
+//!   window keeps the user's settings, and a close hides the window with
+//!   no icon; starting Garim again shows it.
 //!
 //! The address opener: one `ShellExecuteW` with the "open" verb,
 //! between `CoInitializeEx` and `CoUninitialize`, on a short-lived thread
@@ -368,11 +373,14 @@ impl TrayHandle for WinTray {
         self.events.try_iter().collect()
     }
 
-    /// `Present` while the newest show took and the newest probe since, if
-    /// any, was not refused; `Unknown` otherwise. One refusal reads
-    /// `Unknown` until the next success. The value is as old as the last
-    /// refresh, and a close, handled before a pass's tray work, reads the
-    /// value of an earlier pass.
+    /// `Present` while the newest show took and the newest probe since (a
+    /// change of the tooltip), if any, was accepted; `Unknown` otherwise.
+    /// That is all `Present` rests on here: the shell holds the icon, not
+    /// that anyone sees it. An icon in the overflow counts, also one behind
+    /// an overflow button the user has switched off, which nobody can
+    /// reach. One refusal reads `Unknown` until the next success. The value
+    /// is as old as the last refresh, and a close, handled before a pass's
+    /// tray work, reads the value of an earlier pass.
     fn presence(&self) -> TrayPresence {
         self.signals.presence()
     }
