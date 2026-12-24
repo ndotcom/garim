@@ -1759,7 +1759,8 @@ fn picture_for(row: Row, facts: &Facts) -> Picture {
 /// one that ends the guide. The background note ([`Facts::background_note`])
 /// comes first on the three rows whose picture it describes,
 /// [`Row::FaceCovered`], [`Row::NoPerson`] and [`Row::FaceNotFoundBlurred`],
-/// and on no other: a bare-face or not-covering row keeps its warning.
+/// and on no other: a bare-face or not-covering row keeps its warning. On
+/// the face-covered row [`MaskNote::Unmasked`] comes before it.
 /// The own picture's note ([`Facts::own_note`]) comes after it and before
 /// the guide, on the face-covered row (every note) and the nobody row (all
 /// but [`OwnNote::CoversLittle`], which is said only while it covers); the
@@ -1790,8 +1791,14 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
             .filter(|note| row == Row::FaceCovered || *note != OwnNote::CoversLittle)
             .map(|note| Message::plain(note.strip_id()))
     };
+    // A face shown without its mask is said before why the background is
+    // blurred, whatever source decided the background note: on a pass that
+    // took no picture that note is the last sent frame's, while the picture
+    // on screen shows the bare face.
+    let unmasked_first = row == Row::FaceCovered && facts.mask_note == Some(MaskNote::Unmasked);
     let background = facts
         .background_note
+        .filter(|_| !unmasked_first)
         .map(|note| Message::plain(note.strip_id()));
     match row {
         Row::FaceCovered | Row::NoPerson | Row::FaceNotFoundBlurred if background.is_some() => {
@@ -4399,11 +4406,6 @@ mod tests {
             for row in [Row::FaceCovered, Row::FaceNotFoundBlurred] {
                 assert_eq!(strip_id(row, &input), Some(id), "{note:?} {row:?}");
             }
-            let unmasked = Facts {
-                mask_note: Some(MaskNote::Unmasked),
-                ..input.clone()
-            };
-            assert_eq!(strip_id(Row::FaceCovered, &unmasked), Some(id), "{note:?}");
         }
     }
 
@@ -7728,25 +7730,16 @@ mod tests {
                 assert_eq!(shown.picture, preview(Some(id)), "{row:?} {note:?}");
             }
         }
-        // On the face-covered row the note wins over every mask note and
-        // the guide. They meet only while the mask note is in its hide tail
-        // over a frame that no longer holds such a face (a whole-blurred
-        // one): there the background's sentence is the true one; the passes
-        // show no background note while the picture or the published frame
-        // does hold one.
+        // On the face-covered row the note wins over the guide and every
+        // mask note but the unmasked one, which is said first
+        // (`a_face_without_its_mask_is_said_before_the_background_note`).
         let guided = Facts {
             readers: Readers::NoReader,
             guide: true,
             ..facts()
         };
         for (note, id) in BACKGROUND_NOTES {
-            for mask_note in [
-                None,
-                STANDING,
-                BLURRED,
-                Some(MaskNote::Unavailable),
-                Some(MaskNote::Unmasked),
-            ] {
+            for mask_note in [None, STANDING, BLURRED, Some(MaskNote::Unavailable)] {
                 let with = Facts {
                     background_note: Some(note),
                     mask_note,
@@ -7755,6 +7748,42 @@ mod tests {
                 let shown = view(&with);
                 assert_eq!(shown.row, Row::FaceCovered);
                 assert_eq!(shown.picture, preview(Some(id)), "{mask_note:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_face_without_its_mask_is_said_before_the_background_note() {
+        let unmasked_id = MaskNote::Unmasked.strip_id();
+        for (note, id) in BACKGROUND_NOTES {
+            let with = Facts {
+                background_note: Some(note),
+                mask_note: Some(MaskNote::Unmasked),
+                ..facts()
+            };
+            let shown = view(&with);
+            assert_eq!(shown.row, Row::FaceCovered);
+            assert_eq!(shown.picture, preview(Some(unmasked_id)), "{note:?}");
+            // The note itself is kept: the tray reads it.
+            assert_eq!(with.background_note, Some(note));
+            // Also before the strip of a setting not in effect.
+            let not_in_effect = Facts {
+                background_note: Some(note),
+                mask_note: Some(MaskNote::Unmasked),
+                ..replaced(facts(), true, true, true)
+            };
+            assert_eq!(
+                strip_id(Row::FaceCovered, &not_in_effect),
+                Some(unmasked_id),
+                "{note:?}"
+            );
+            // A pin: under any other mask note the background note leads.
+            for mask_note in [STANDING, BLURRED, Some(MaskNote::Unavailable)] {
+                let other = Facts {
+                    mask_note,
+                    ..with.clone()
+                };
+                assert_eq!(view(&other).picture, preview(Some(id)), "{mask_note:?}");
             }
         }
     }

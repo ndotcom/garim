@@ -638,7 +638,10 @@ impl Preview {
         // took no picture (the held one may be frozen while the frames sent
         // differ), the last published frame's flags do, as when the window
         // is hidden. The mask note, the row and the strip still read the
-        // picture held.
+        // picture held. A stated limit: where the window is drawn but
+        // reported not shown, the background note is the last sent frame's
+        // while the picture held can be an older one; the strip then says a
+        // face without its mask first (`view_model::preview_strip`).
         let picture = self.texture.facts().filter(|_| count_shown);
         let frame = not_described(picture, view.status.as_ref());
         let background_note = self.background_note(view, frame, now);
@@ -1966,6 +1969,22 @@ mod tests {
         // The held picture is frozen; the frames sent have no matte.
         let shown = drawn_unshown(&mut preview, &cannot_run(1, false), at(10));
         assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR);
+    }
+
+    #[test]
+    fn a_frozen_unmasked_picture_says_so_over_the_tray_s_background_note() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut preview = blurring();
+        shown_with(&mut preview, &cannot_run_with_matte(1), UNMASKED, at(0));
+        drawn_unshown(&mut preview, &cannot_run(1, false), at(500));
+        // The mask note is due: the picture held has shown the bare face
+        // for over a second.
+        let shown = drawn_unshown(&mut preview, &cannot_run(1, false), at(1100));
+        assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR);
+        assert_eq!(shown.facts.mask_note, Some(MaskNote::Unmasked));
+        let strip = shown.view.strip().map(view_model::Message::id);
+        assert_eq!(strip, Some(MaskNote::Unmasked.strip_id()));
     }
 
     #[test]
