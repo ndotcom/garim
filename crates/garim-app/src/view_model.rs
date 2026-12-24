@@ -737,6 +737,13 @@ pub struct Facts {
     /// only on [`Row::FaceCovered`], [`Row::NoPerson`] and
     /// [`Row::FaceNotFoundBlurred`].
     pub background_note: Option<BackgroundNote>,
+    /// The background note has the strip over the note for a face shown
+    /// without its mask: its reason held, for the last frame SENT, after
+    /// the picture last showed such a face. As old as that last sent frame
+    /// while frames are dropped or not fed. Set by the window's drawn pass;
+    /// false on every other facts. Read only by the strip of
+    /// [`Row::FaceCovered`].
+    pub background_note_leads: bool,
     /// The guide's sentence may be shown: no application has been seen
     /// reading Garim Camera yet, and the user did not close the sentence in
     /// this run. Set by the window's pass, as `mask_note` is; no row reads
@@ -1760,7 +1767,9 @@ fn picture_for(row: Row, facts: &Facts) -> Picture {
 /// comes first on the three rows whose picture it describes,
 /// [`Row::FaceCovered`], [`Row::NoPerson`] and [`Row::FaceNotFoundBlurred`],
 /// and on no other: a bare-face or not-covering row keeps its warning. On
-/// the face-covered row [`MaskNote::Unmasked`] comes before it.
+/// the face-covered row [`MaskNote::Unmasked`] comes before it, unless the
+/// background note leads ([`Facts::background_note_leads`]): its reason was
+/// seen after the picture last showed a face without its mask.
 /// The own picture's note ([`Facts::own_note`]) comes after it and before
 /// the guide, on the face-covered row (every note) and the nobody row (all
 /// but [`OwnNote::CoversLittle`], which is said only while it covers); the
@@ -1791,14 +1800,23 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
             .filter(|note| row == Row::FaceCovered || *note != OwnNote::CoversLittle)
             .map(|note| Message::plain(note.strip_id()))
     };
-    // A face shown without its mask is said before why the background is
-    // blurred, whatever source decided the background note: on a pass that
-    // took no picture that note is the last sent frame's, while the picture
-    // on screen shows the bare face. It also holds for up to
-    // `MASK_NOTE_HIDE_DELAY` after such a frame, over a frame that follows
-    // it and raises no mask note of its own: the mask note keeps its sentence
-    // for that long.
-    let unmasked_first = row == Row::FaceCovered && facts.mask_note == Some(MaskNote::Unmasked);
+    // Of the note for a face shown without its mask and the background note,
+    // the sentence true of the picture now has the line, and of two that
+    // only linger, the one last true (`Facts::background_note_leads`): a
+    // picture that shows such a face, frozen or not, always gives the line
+    // to the unmasked sentence; a frame without a matte after it gives the
+    // line to the background note for as long as that note lingers. What is
+    // shown is decided from the live state, as Jitsi Meet's connection
+    // indicator does. A newer notice takes the place of a lingering one, as
+    // in Material's `SnackbarManager`, Chromium's exclusive-access bubble and
+    // VS Code's status-bar messages; a notice on the line is not displaced by
+    // a waiting one, as in Jitsi Meet's notification queue and GNOME Shell's
+    // message tray. Severity orders only what waits there (Jitsi, GNOME), and
+    // here nothing waits: the unmasked sentence has the line whenever the
+    // picture shows such a face.
+    let unmasked_first = row == Row::FaceCovered
+        && facts.mask_note == Some(MaskNote::Unmasked)
+        && !facts.background_note_leads;
     let background = facts
         .background_note
         .filter(|_| !unmasked_first)
@@ -2213,6 +2231,30 @@ pub const MASK_NOTE_SHOW_DELAY: Duration = Duration::from_secs(1);
 /// that instant or later starts a new episode with its own show delay.
 pub const MASK_NOTE_HIDE_DELAY: Duration = Duration::from_secs(1);
 
+/// How long the time a face was shown without its mask is remembered
+/// between two showings: a showing that begins within it adds to the time
+/// already counted, and one that begins after it starts from nothing. So a
+/// face that shows in runs shorter than [`MASK_NOTE_SHOW_DELAY`], a second
+/// or more apart, is said once the runs add up to that delay.
+///
+/// The sum is an integrator, as in Kenneth Kuhn's `debounce.c`
+/// (kennethkuhn.com/electronics/debounce.c), which counts true samples up
+/// and false ones down, and as in Google Analytics 4's engagement time,
+/// which adds separate stretches in focus and starts over after a silence
+/// (support.google.com/analytics/answer/11109416, answer/9191807). Garim
+/// starts over after a silence, as GA4 does, and does not count down: with
+/// a decay, runs that fill a tenth of the time never reach the limit, and
+/// a decay rate would be a number with no source. Pauses shorter than
+/// [`MASK_NOTE_HIDE_DELAY`] are counted, as the episode's merge rule
+/// counts them.
+///
+/// Ten seconds: RFC 2558 declares a failure after 2.5 s of a defect and
+/// clears it only after 10 s without it, the one numeric source found for
+/// a clear time of this kind. A measurement over sixty paced replays of
+/// ten ordinary clips found no bare run shorter than a second, so it gave
+/// nothing to move the figure by.
+pub(crate) const MASK_NOTE_MEMORY: Duration = Duration::from_secs(10);
+
 /// When the strip of [`Row::FaceCovered`] shows, from the picture's facts
 /// on each pass. Fed the time; reads no clock. One clock per loop and per
 /// picture: the window replaces it when the loop changes and when its
@@ -2220,6 +2262,41 @@ pub const MASK_NOTE_HIDE_DELAY: Duration = Duration::from_secs(1);
 #[derive(Clone, Debug, Default)]
 pub struct MaskNoteClock {
     episode: Option<MaskEpisode>,
+    bare: Bare,
+}
+
+/// The time a face was shown without its mask, summed over showings less
+/// than [`MASK_NOTE_MEMORY`] apart. The sum stops at
+/// [`MASK_NOTE_SHOW_DELAY`], which is all it is compared with.
+#[derive(Clone, Copy, Debug, Default)]
+struct Bare {
+    total: Duration,
+    last: Option<Instant>,
+}
+
+impl Bare {
+    /// A pass whose picture holds such a face, at `now`. A `now` earlier
+    /// than the last showing counts as that showing.
+    fn seen(&mut self, now: Instant) {
+        let now = self.last.map_or(now, |last| now.max(last));
+        match self.last.map(|last| now.saturating_duration_since(last)) {
+            Some(pause) if pause < MASK_NOTE_HIDE_DELAY => {
+                self.total = (self.total + pause).min(MASK_NOTE_SHOW_DELAY);
+            }
+            Some(pause) if pause < MASK_NOTE_MEMORY => {}
+            _ => self.total = Duration::ZERO,
+        }
+        self.last = Some(now);
+    }
+
+    /// Whether the sentence is due at `now` by the memory alone: a second
+    /// in all, and such a face seen less than the hide delay ago.
+    fn due(&self, now: Instant) -> bool {
+        self.total >= MASK_NOTE_SHOW_DELAY
+            && self
+                .last
+                .is_some_and(|last| now.saturating_duration_since(last) < MASK_NOTE_HIDE_DELAY)
+    }
 }
 
 /// One episode of the condition: when it began, when it last held, and
@@ -2241,6 +2318,18 @@ impl MaskNoteClock {
     /// more after it last held starts a new episode. Any row but [`Row::FaceCovered`] clears the clock and
     /// shows none. A `now` earlier than an instant already seen counts as
     /// that instant.
+    ///
+    /// Beside the episode, the clock sums the time a face was shown without
+    /// its mask (`MASK_NOTE_MEMORY`): once that is a second, each further
+    /// showing says [`MaskNote::Unmasked`] at once and keeps it for
+    /// [`MASK_NOTE_HIDE_DELAY`], over whatever follows, where the episode
+    /// gives no note. A note the episode gives is never replaced. Stated
+    /// limits: a showing of a single pass has no length and adds nothing,
+    /// so single bare frames a second or more apart never make up the sum;
+    /// with the sum reached, such showings each say the sentence for the
+    /// hide delay, so the strip can come and go with them; and a row other
+    /// than the face-covered one between two showings (a face lost past its
+    /// grace) forgets the sum.
     pub fn seen(
         &mut self,
         row: Row,
@@ -2249,6 +2338,7 @@ impl MaskNoteClock {
     ) -> Option<MaskNote> {
         if row != Row::FaceCovered {
             self.episode = None;
+            self.bare = Bare::default();
             return None;
         }
         if let Some(note) = condition {
@@ -2268,14 +2358,19 @@ impl MaskNoteClock {
                 }
             }
         }
-        let episode = self.episode?;
+        if condition == Some(MaskNote::Unmasked) {
+            self.bare.seen(now);
+        }
         // Counted to the last time the condition held, not to `now`: an
         // episode that ended before the delay ran out raises no strip in
         // the gap after it.
-        let lasted =
-            episode.last_true.saturating_duration_since(episode.start) >= MASK_NOTE_SHOW_DELAY;
-        let fresh = now.saturating_duration_since(episode.last_true) < MASK_NOTE_HIDE_DELAY;
-        (lasted && fresh).then_some(episode.note)
+        let note = self.episode.and_then(|episode| {
+            let lasted =
+                episode.last_true.saturating_duration_since(episode.start) >= MASK_NOTE_SHOW_DELAY;
+            let fresh = now.saturating_duration_since(episode.last_true) < MASK_NOTE_HIDE_DELAY;
+            (lasted && fresh).then_some(episode.note)
+        });
+        note.or_else(|| self.bare.due(now).then_some(MaskNote::Unmasked))
     }
 }
 
@@ -2428,6 +2523,7 @@ mod tests {
             camera_outdated: false,
             mask_note: None,
             background_note: None,
+            background_note_leads: false,
             guide: false,
             cannot_update: false,
             update_not_installed: false,
@@ -5192,6 +5288,8 @@ mod tests {
                 mask_note: None,
                 // Changes three rows' strips only; swept on its own.
                 background_note: None,
+                // Changes the face-covered strip only; swept on its own.
+                background_note_leads: false,
                 // Changes two rows' strips only; swept on its own.
                 guide: false,
                 // Changes two rows' strips only; swept on its own.
@@ -6526,6 +6624,7 @@ mod tests {
                 camera_outdated: false,
                 mask_note: None,
                 background_note: None,
+                background_note_leads: false,
                 guide: false,
                 cannot_update: false,
                 update_not_installed: false,
@@ -7383,6 +7482,312 @@ mod tests {
         }
     }
 
+    // The time a face was shown without its mask, summed across showings.
+
+    const UNMASKED: Option<MaskNote> = Some(MaskNote::Unmasked);
+
+    /// Feeds `condition` at each of `millis` and asserts that each pass
+    /// shows `expected`.
+    fn feed_each(
+        clock: &mut MaskNoteClock,
+        start: Instant,
+        condition: Option<MaskNote>,
+        millis: impl IntoIterator<Item = u64>,
+        expected: Option<MaskNote>,
+    ) {
+        for ms in millis {
+            assert_eq!(feed(clock, start, condition, [ms]), expected, "{ms}");
+        }
+    }
+
+    #[test]
+    fn runs_of_unmasked_passes_a_second_or_more_apart_are_said_once_they_add_up_to_a_second() {
+        let (mut clock, start) = note_clock();
+        // 0.2 s on, 1.8 s off: four runs make 0.8 s in all.
+        for run in 0..4_u64 {
+            let from = run * 2000;
+            feed_each(
+                &mut clock,
+                start,
+                UNMASKED,
+                (from..=from + 200).step_by(100),
+                None,
+            );
+            let off = (from + 300..=from + 1900).step_by(100);
+            feed_each(&mut clock, start, None, off, None);
+        }
+        // The fifth run reaches a second at its last pass.
+        feed_each(&mut clock, start, UNMASKED, [8000, 8100], None);
+        assert_eq!(feed(&mut clock, start, UNMASKED, [8200]), UNMASKED);
+        // The tail is counted from the run's last pass.
+        feed_each(
+            &mut clock,
+            start,
+            None,
+            (8300..=9100).step_by(100),
+            UNMASKED,
+        );
+        assert_eq!(feed(&mut clock, start, None, [9199]), UNMASKED);
+        assert_eq!(feed(&mut clock, start, None, [9200]), None);
+        feed_each(&mut clock, start, None, (9300..=9900).step_by(100), None);
+        // From then on every run is said at its first pass.
+        for run in 5..8_u64 {
+            let from = run * 2000;
+            assert_eq!(
+                feed(&mut clock, start, UNMASKED, [from]),
+                UNMASKED,
+                "{from}"
+            );
+            feed_each(
+                &mut clock,
+                start,
+                UNMASKED,
+                [from + 100, from + 200],
+                UNMASKED,
+            );
+            assert_eq!(feed(&mut clock, start, None, [from + 1199]), UNMASKED);
+            assert_eq!(feed(&mut clock, start, None, [from + 1200]), None);
+        }
+    }
+
+    #[test]
+    fn three_runs_of_three_tenths_are_not_yet_a_second_and_the_fourth_is() {
+        let (mut clock, start) = note_clock();
+        for from in [0, 5000, 10_000] {
+            feed_each(
+                &mut clock,
+                start,
+                UNMASKED,
+                (from..=from + 300).step_by(100),
+                None,
+            );
+        }
+        // 0.9 s in all: the pauses between the runs are not counted.
+        assert_eq!(feed(&mut clock, start, UNMASKED, [15_000]), None);
+        assert_eq!(feed(&mut clock, start, UNMASKED, [15_100]), UNMASKED);
+    }
+
+    /// A pin: a single short showing is not said.
+    #[test]
+    fn a_single_showing_under_a_second_not_repeated_within_the_memory_says_nothing() {
+        let (mut clock, start) = note_clock();
+        feed_each(&mut clock, start, UNMASKED, (0..=500).step_by(100), None);
+        feed_each(&mut clock, start, None, (600..=10_500).step_by(100), None);
+        // 10.1 s after the first showing: it is forgotten.
+        let again = (10_600..=11_100).step_by(100);
+        feed_each(&mut clock, start, UNMASKED, again, None);
+    }
+
+    #[test]
+    fn a_pause_of_exactly_the_memory_forgets_and_a_millisecond_less_keeps() {
+        let (mut clock, start) = note_clock();
+        assert_eq!(
+            feed(&mut clock, start, UNMASKED, (0..=1500).step_by(100)),
+            UNMASKED
+        );
+        let mut forgets = clock.clone();
+        let at_memory = start + Duration::from_millis(1500) + MASK_NOTE_MEMORY;
+        assert_eq!(forgets.seen(Row::FaceCovered, UNMASKED, at_memory), None);
+        let just_before = at_memory - Duration::from_millis(1);
+        assert_eq!(
+            clock.seen(Row::FaceCovered, UNMASKED, just_before),
+            UNMASKED
+        );
+    }
+
+    #[test]
+    fn a_bare_pass_within_the_memory_after_a_second_in_all_is_said_at_once_and_keeps_its_tail() {
+        let (mut clock, start) = note_clock();
+        feed(&mut clock, start, UNMASKED, (0..=2000).step_by(100));
+        // Nine seconds of masked pictures.
+        assert_eq!(
+            feed(&mut clock, start, None, (2100..=10_900).step_by(100)),
+            None
+        );
+        assert_eq!(feed(&mut clock, start, UNMASKED, [11_000]), UNMASKED);
+        feed_each(
+            &mut clock,
+            start,
+            None,
+            (11_100..=11_900).step_by(100),
+            UNMASKED,
+        );
+        assert_eq!(feed(&mut clock, start, None, [11_999]), UNMASKED);
+        assert_eq!(feed(&mut clock, start, None, [12_000]), None);
+    }
+
+    #[test]
+    fn bare_time_does_not_hasten_a_standing_or_blurred_note() {
+        // A bare pass after a second in all: said at once, and the stood
+        // pictures after it say nothing of their own before their second.
+        let (mut clock, start) = note_clock();
+        feed(&mut clock, start, UNMASKED, (0..=1500).step_by(100));
+        feed(&mut clock, start, None, (1600..=3400).step_by(100));
+        assert_eq!(feed(&mut clock, start, UNMASKED, [3500]), UNMASKED);
+        feed_each(&mut clock, start, STANDING, [3600, 3700], UNMASKED);
+        // A pin: blurred pictures with no bare pass after the same start
+        // are not said, by the memory or by their own episode.
+        let (mut clock, start) = note_clock();
+        feed(&mut clock, start, UNMASKED, (0..=1500).step_by(100));
+        feed(&mut clock, start, None, (1600..=3400).step_by(100));
+        feed_each(&mut clock, start, BLURRED, (3500..=3900).step_by(100), None);
+    }
+
+    #[test]
+    fn the_bare_sentence_keeps_its_tail_when_another_condition_follows() {
+        let (mut clock, start) = note_clock();
+        feed(&mut clock, start, UNMASKED, (0..=1500).step_by(100));
+        feed(&mut clock, start, None, (1600..=3400).step_by(100));
+        assert_eq!(feed(&mut clock, start, UNMASKED, [3500]), UNMASKED);
+        // The episode that began at 3.5 s has lasted a second at 4.5 s.
+        feed_each(
+            &mut clock,
+            start,
+            STANDING,
+            (3600..=4400).step_by(100),
+            UNMASKED,
+        );
+        assert_eq!(feed(&mut clock, start, STANDING, [4500]), STANDING);
+    }
+
+    /// A pin: a note the episode gives is never replaced by the memory's.
+    #[test]
+    fn another_note_that_is_due_is_never_replaced() {
+        let (mut clock, start) = note_clock();
+        feed(&mut clock, start, UNMASKED, (0..=1500).step_by(100));
+        feed(&mut clock, start, None, (1600..=2900).step_by(100));
+        feed(&mut clock, start, BLURRED, (3000..=4500).step_by(100));
+        feed(&mut clock, start, UNMASKED, [4600]);
+        // Half a second after a bare pass, with a second in all.
+        feed_each(
+            &mut clock,
+            start,
+            BLURRED,
+            (4700..=5100).step_by(100),
+            BLURRED,
+        );
+    }
+
+    #[test]
+    fn bare_time_is_kept_through_a_stood_or_blurred_pass_at_either_end() {
+        // 0.5 s bare, then one stood pass, every 2.1 s.
+        let (mut clock, start) = note_clock();
+        feed_each(&mut clock, start, UNMASKED, (0..=500).step_by(100), None);
+        assert_eq!(feed(&mut clock, start, STANDING, [600]), None);
+        feed_each(
+            &mut clock,
+            start,
+            UNMASKED,
+            (2100..=2500).step_by(100),
+            None,
+        );
+        assert_eq!(feed(&mut clock, start, UNMASKED, [2600]), UNMASKED);
+        assert_eq!(feed(&mut clock, start, STANDING, [2700]), UNMASKED);
+        assert_eq!(feed(&mut clock, start, UNMASKED, [4200]), UNMASKED);
+        // 2 s bare, a gap of 3 s, one blurred pass, then a bare one.
+        let (mut clock, start) = note_clock();
+        feed(&mut clock, start, UNMASKED, (0..=2000).step_by(100));
+        assert_eq!(feed(&mut clock, start, BLURRED, [5000]), None);
+        assert_eq!(feed(&mut clock, start, UNMASKED, [5100]), UNMASKED);
+    }
+
+    /// A pin: blurred pictures before a face first shows bare add nothing.
+    #[test]
+    fn time_under_another_note_before_the_first_bare_pass_is_not_bare_time() {
+        let (mut clock, start) = note_clock();
+        feed(&mut clock, start, BLURRED, (0..=1900).step_by(100));
+        assert_eq!(feed(&mut clock, start, UNMASKED, [2000]), UNMASKED);
+        assert_eq!(feed(&mut clock, start, UNMASKED, [11_000]), None);
+    }
+
+    /// A pin: a pause under a second is counted, whatever fills it.
+    #[test]
+    fn a_pause_under_a_second_under_another_note_counts_as_the_episode_s_merge_does() {
+        let (mut clock, start) = note_clock();
+        feed_each(&mut clock, start, UNMASKED, [0, 100], None);
+        feed_each(&mut clock, start, BLURRED, (200..=900).step_by(100), None);
+        assert_eq!(feed(&mut clock, start, UNMASKED, [1000]), UNMASKED);
+    }
+
+    /// A pin.
+    #[test]
+    fn a_matte_every_other_pass_is_still_said_after_one_second() {
+        let (mut clock, start) = note_clock();
+        for ms in (0..=900).step_by(100) {
+            let condition = if ms % 200 == 0 { UNMASKED } else { None };
+            assert_eq!(feed(&mut clock, start, condition, [ms]), None, "{ms}");
+        }
+        assert_eq!(feed(&mut clock, start, UNMASKED, [1000]), UNMASKED);
+    }
+
+    /// A pin of the stated limit: a showing of a single pass has no length.
+    #[test]
+    fn a_showing_of_one_pass_adds_nothing() {
+        let (mut clock, start) = note_clock();
+        feed_each(
+            &mut clock,
+            start,
+            UNMASKED,
+            (0..=30_000).step_by(3000),
+            None,
+        );
+    }
+
+    #[test]
+    fn an_earlier_now_counts_as_the_instant_already_seen_for_the_bare_time() {
+        let (mut clock, start) = note_clock();
+        feed(&mut clock, start, UNMASKED, (0..=1500).step_by(100));
+        assert_eq!(feed(&mut clock, start, UNMASKED, [5000]), UNMASKED);
+        // An instant earlier than the last showing is that showing.
+        assert_eq!(feed(&mut clock, start, UNMASKED, [4200]), UNMASKED);
+        assert_eq!(feed(&mut clock, start, None, [5500, 5999]), UNMASKED);
+        assert_eq!(feed(&mut clock, start, None, [6000]), None);
+    }
+
+    #[test]
+    fn a_pause_of_exactly_the_hide_delay_stands_and_does_not_add() {
+        let (mut clock, start) = note_clock();
+        feed_each(&mut clock, start, UNMASKED, (0..=500).step_by(100), None);
+        // A pause of exactly one second adds nothing: 0.9 s at 1.9 s.
+        feed_each(
+            &mut clock,
+            start,
+            UNMASKED,
+            (1500..=1900).step_by(100),
+            None,
+        );
+        assert_eq!(feed(&mut clock, start, UNMASKED, [2000]), UNMASKED);
+    }
+
+    #[test]
+    fn a_row_other_than_face_covered_forgets_the_bare_time() {
+        let (mut clock, start) = note_clock();
+        feed(&mut clock, start, UNMASKED, (0..=1200).step_by(100));
+        let away = start + Duration::from_millis(1300);
+        assert_eq!(clock.seen(Row::FaceNotFoundBlurred, None, away), None);
+        assert_eq!(feed(&mut clock, start, UNMASKED, [2300]), None);
+    }
+
+    #[test]
+    fn a_pass_under_another_note_does_not_clear_the_bare_time() {
+        let (mut clock, start) = note_clock();
+        feed(&mut clock, start, UNMASKED, (0..=500).step_by(100));
+        feed(&mut clock, start, None, (600..=2900).step_by(100));
+        assert_eq!(
+            feed(&mut clock, start, UNMASKED, (3000..=3500).step_by(100)),
+            UNMASKED
+        );
+        feed(&mut clock, start, None, (3600..=4900).step_by(100));
+        assert_eq!(feed(&mut clock, start, UNMASKED, [5000]), UNMASKED);
+        let mut left = clock.clone();
+        assert_eq!(feed(&mut clock, start, BLURRED, [5100]), UNMASKED);
+        assert_eq!(feed(&mut clock, start, UNMASKED, [5200]), UNMASKED);
+        // A row other than face-covered in its place forgets.
+        let away = start + Duration::from_millis(5100);
+        assert_eq!(left.seen(Row::FaceNotFoundBlurred, None, away), None);
+        assert_eq!(feed(&mut left, start, UNMASKED, [5200]), None);
+    }
+
     /// Every mask note, for the sweeps below. A new variant must be given
     /// its place in the exhaustive `match` of [`mask_note_index`], which the
     /// compiler enforces; the test beside them checks that the list and the
@@ -7792,6 +8197,37 @@ mod tests {
                     ..with.clone()
                 };
                 assert_eq!(view(&other).picture, preview(Some(id)), "{mask_note:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_background_note_keeps_the_line_while_it_leads() {
+        let unmasked_id = MaskNote::Unmasked.strip_id();
+        for (note, id) in BACKGROUND_NOTES {
+            let cases = [
+                (Some(MaskNote::Unmasked), true, id),
+                (Some(MaskNote::Unmasked), false, unmasked_id),
+                (None, false, id),
+                (None, true, id),
+            ];
+            for (mask_note, leads, expected) in cases {
+                let with = Facts {
+                    background_note: Some(note),
+                    mask_note,
+                    background_note_leads: leads,
+                    ..facts()
+                };
+                let shown = view(&with);
+                assert_eq!(shown.row, Row::FaceCovered);
+                let case = format!("{note:?} {mask_note:?} {leads}");
+                assert_eq!(shown.picture, preview(Some(expected)), "{case}");
+                // The other two rows and the tray say the background note.
+                for row in [Row::NoPerson, Row::FaceNotFoundBlurred] {
+                    assert_eq!(strip_id(row, &with), Some(id), "{case} {row:?}");
+                }
+                let tray = tray::tray_view(&with, true, None);
+                assert_eq!(tray.sentence, Message::plain(id), "{case}");
             }
         }
     }

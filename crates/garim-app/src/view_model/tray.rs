@@ -339,6 +339,7 @@ mod tests {
             camera_outdated: false,
             mask_note: None,
             background_note: None,
+            background_note_leads: false,
             guide: false,
             cannot_update: false,
             update_not_installed: false,
@@ -876,6 +877,9 @@ mod tests {
                 camera_outdated: false,
                 mask_note: None,
                 background_note: pick(&notes, &mut i),
+                // The window's strip only, which the tray never reads:
+                // fixed, so the sweep does not double.
+                background_note_leads: false,
                 guide: pick(&[false, true], &mut i),
                 // The window's strip only, which the tray never reads
                 // (`the_tray_never_shows_the_cannot_update_strip`,

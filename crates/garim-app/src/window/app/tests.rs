@@ -1756,6 +1756,7 @@ fn covered_facts() -> Facts {
         camera_outdated: false,
         mask_note: None,
         background_note: None,
+        background_note_leads: false,
         guide: false,
         cannot_update: false,
         update_not_installed: false,
