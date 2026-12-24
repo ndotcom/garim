@@ -2682,7 +2682,17 @@ fn on_macos_nothing_is_said_whatever_the_tray_answers() {
     let next = deliver_and_pass_until(&mut run, 0, &shown);
     run.record.borrow_mut().unknown = true;
     pass_run(&mut run);
-    let (tree, ..) = a_second_of_passes(&mut run, rig_now(), next);
+    let (tree, at, _) = a_second_of_passes(&mut run, rig_now(), next);
+    // The premises: the tray is not confirmed, and the pass carries the
+    // reason, so it is the bit that keeps the strip away.
+    assert_ne!(run.app.presence(), TrayPresence::Present, "premise");
+    let then = at + Duration::from_millis(1);
+    let mut drawn = None;
+    frame(&run.ctx, Vec::new(), |ui| {
+        drawn = Some(run.app.draw(ui, (then, wall_of(then)), true));
+    });
+    let drawn = drawn.expect("a drawn pass");
+    assert!(drawn.facts.tray_unconfirmed, "premise: the reason");
     assert!(has(&tree, &texts.note), "the note");
     assert!(has(&tree, &texts.not_covering), "the not-covering row");
     assert!(!has(&tree, &texts.not_in_effect));
