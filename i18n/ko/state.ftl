@@ -34,6 +34,8 @@ state-badge-not-covering-with-app = 얼굴 안 가리는 중 · { $app }
 
 state-strip-normal-camera = { $app }에는 얼굴이 그대로 보이고 있어요
 state-strip-face-lost-blurred = 얼굴을 못 찾아서 영상을 흐리게 했어요
+# draft (tray not confirmed): not yet confirmed by the maintainer
+state-strip-face-lost-blurred-no-tray = 얼굴을 못 찾았어요. 가림 아이콘이 시스템 트레이에 있는지 확인되지 않는 동안에는 영상을 흐리게 해요
 state-strip-face-lost-solid = 얼굴을 못 찾아서 검은 영상을 보내고 있어요
 state-strip-face-lost-frozen = 얼굴을 못 찾아서 마지막 영상을 멈춰 보내고 있어요
 state-strip-face-lost-as-is = 얼굴을 못 찾아서 영상이 그대로 나가고 있어요
@@ -45,6 +47,8 @@ state-strip-mask-blurred = 아직 마스크를 씌우지 못해서 얼굴을 흐
 state-strip-mask-unavailable = 마스크 방식을 쓸 수 없어서 얼굴을 흐리게 가렸어요
 # draft (mask hold): not yet confirmed by the maintainer
 state-strip-mask-unmasked = 지금 마스크를 씌우지 못한 얼굴이 그대로 보이고 있어요
+# draft (tray not confirmed): not yet confirmed by the maintainer
+state-strip-off-not-in-effect-no-tray = 가리는 방식이 비활성이지만, 가림 아이콘이 시스템 트레이에 있는지 확인되지 않는 동안에는 적용되지 않아요
 # draft (background): not yet confirmed by the maintainer
 state-strip-background-waiting-blur = 배경을 준비하고 있어서 영상 전체를 흐리게 했어요
 # draft (background): not yet confirmed by the maintainer

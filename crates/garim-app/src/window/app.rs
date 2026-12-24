@@ -3228,6 +3228,8 @@ impl App {
             .set_update_not_installed(self.update_not_installed());
         self.preview.set_own_note(self.own_note());
         self.preview.set_hold(self.hold());
+        self.preview
+            .set_tray_confirmed(self.presence() == TrayPresence::Present);
     }
 
     /// Whether the strip may say that an announced update was not installed:
@@ -6002,10 +6004,13 @@ fn paint(
     chrome::resize_zones(ui, system);
     let (main, output) = block(ui, system, |ui| {
         let main = main_view(ui, shown, system, strings);
+        // What the loop holds, from this pass's facts: the slot under 비활성
+        // says the choice is not in effect while covering is replaced.
+        let (user, covering) = choices;
         let output = controls(
             ui,
             strings,
-            choices,
+            (user, shown.facts.replaced.covering_off, covering),
             emoji_row,
             has_segmenter,
             can_pick,

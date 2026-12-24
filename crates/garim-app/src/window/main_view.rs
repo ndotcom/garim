@@ -797,6 +797,8 @@ mod tests {
             update_not_installed: false,
             own_note: None,
             update_notice: None,
+            replaced: crate::keeper::Replaced::default(),
+            tray_unconfirmed: false,
         }
     }
 
@@ -1219,6 +1221,57 @@ mod tests {
                 strip_fits(&tree, &view, &strings, &case);
             }
         }
+    }
+
+    /// The two sentences said while a chosen setting is replaced and Garim
+    /// cannot confirm its tray icon: on the face-covered row with covering
+    /// replaced, and on the blurred face-lost row with "show as is"
+    /// replaced.
+    fn tray_not_confirmed_views() -> [StateView; 2] {
+        let covered = Facts {
+            replaced: crate::keeper::Replaced {
+                covering_off: true,
+                show_as_is: false,
+            },
+            tray_unconfirmed: true,
+            ..facts()
+        };
+        let blurred_policy = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+        let blurred = Facts {
+            picture: Some(blurred_policy),
+            composed: Some(blurred_policy),
+            replaced: crate::keeper::Replaced {
+                covering_off: false,
+                show_as_is: true,
+            },
+            ..covered.clone()
+        };
+        [window_view(&covered), window_view(&blurred)]
+    }
+
+    /// In every locale (the pseudo one too) and worded for every system.
+    #[test]
+    fn the_tray_not_confirmed_strips_are_never_cut() {
+        let ctx = themed();
+        let wanted = [
+            crate::view_model::OFF_NOT_IN_EFFECT_STRIP_ID,
+            crate::view_model::BLURRED_KEPT_STRIP_ID,
+        ];
+        let mut measured = 0;
+        for locale in LOCALES {
+            for system in SYSTEMS {
+                let strings = Strings::for_system(locale, system);
+                for (view, id) in tray_not_confirmed_views().into_iter().zip(wanted) {
+                    let case = format!("{locale:?} {system:?} {:?}", view.row);
+                    let strip = view.strip().map(crate::view_model::Message::id);
+                    assert_eq!(strip, Some(id), "{case}");
+                    let tree = draw(&ctx, Vec::new(), &pass(&view, None, true), &strings).0;
+                    strip_fits(&tree, &view, &strings, &case);
+                    measured += 1;
+                }
+            }
+        }
+        assert_eq!(measured, LOCALES.len() * SYSTEMS.len() * 2);
     }
 
     /// A pin (it passes without the change it guards): it fails if the

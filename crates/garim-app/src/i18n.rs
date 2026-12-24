@@ -1714,6 +1714,54 @@ mod tests {
         }
     }
 
+    /// What the window says while a chosen setting is replaced because
+    /// Garim cannot confirm its tray icon, in Korean and English, every one
+    /// a draft marked on the line directly above it in both files. Read by
+    /// lines from text with either line ending, so a CRLF checkout reads the
+    /// same.
+    const TRAY_NOT_CONFIRMED_STRINGS: [(&str, &str, &str); 3] = [
+        (
+            "controls-off-note-not-in-effect",
+            "지금은 적용되지 않아요",
+            "Not in effect right now",
+        ),
+        (
+            "state-strip-off-not-in-effect-no-tray",
+            "가리는 방식이 비활성이지만, 가림 아이콘이 시스템 트레이에 있는지 확인되지 않는 동안에는 적용되지 않아요",
+            "Cover style is Off, but that isn't in effect while Garim can't confirm its icon is in the system tray",
+        ),
+        (
+            "state-strip-face-lost-blurred-no-tray",
+            "얼굴을 못 찾았어요. 가림 아이콘이 시스템 트레이에 있는지 확인되지 않는 동안에는 영상을 흐리게 해요",
+            "No face found. The picture stays blurred while Garim can't confirm its icon is in the system tray",
+        ),
+    ];
+
+    #[test]
+    fn the_tray_not_confirmed_strings_are_exact_and_their_drafts_marked() {
+        const MARK: &str = "# draft (tray not confirmed): not yet confirmed by the maintainer";
+        let (korean, english) = (Strings::new(Locale::Ko), Strings::new(Locale::En));
+        for (id, ko, en) in TRAY_NOT_CONFIRMED_STRINGS {
+            let (listed, files) = if STATE_IDS.contains(&id) {
+                (true, (EN_STATE, KO_STATE))
+            } else {
+                (CONTROLS_IDS.contains(&id), (EN_CONTROLS, KO_CONTROLS))
+            };
+            assert!(listed, "{id}");
+            assert_eq!(korean.label(id), ko, "{id}");
+            assert_eq!(english.label(id), en, "{id}");
+            for ending in ["\n", "\r\n"] {
+                for (tag, source) in [("en", files.0), ("ko", files.1)] {
+                    let text = source.replace("\r\n", "\n").replace('\n', ending);
+                    let lines: Vec<&str> = text.lines().collect();
+                    let at = lines.iter().position(|line| scanned_id(line) == Some(id));
+                    let above = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+                    assert_eq!(above, Some(MARK), "{tag} {id} {ending:?}");
+                }
+            }
+        }
+    }
+
     /// The own picture's tile and links in Korean and English, every one a
     /// draft marked on the line directly above it in both files. Read by
     /// lines from text with either line ending, so a CRLF checkout reads the
@@ -1842,6 +1890,7 @@ mod tests {
                     "controls-background-change",
                     "controls-style-off",
                     "controls-off-note",
+                    "controls-off-note-not-in-effect",
                 ]
                 .contains(id);
             assert_eq!(marked_draft(KO_CONTROLS, id), draft_in_korean, "ko {id}");

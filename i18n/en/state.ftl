@@ -51,6 +51,8 @@ state-badge-not-covering-with-app = Not covering · { $app }
 state-strip-normal-camera = Your face shows uncovered in { $app }
 # draft (M6): not yet confirmed by the maintainer
 state-strip-face-lost-blurred = No face found, so the picture is blurred
+# draft (tray not confirmed): not yet confirmed by the maintainer
+state-strip-face-lost-blurred-no-tray = No face found. The picture stays blurred while Garim can't confirm its icon is in the system tray
 # draft (M6): not yet confirmed by the maintainer
 state-strip-face-lost-solid = No face found, so a black frame is being sent
 # draft (F3): not yet confirmed by the maintainer
@@ -65,6 +67,8 @@ state-strip-mask-blurred = The face isn't masked yet, so it is blurred
 state-strip-mask-unavailable = The Mask style can't be used, so faces are blurred
 # draft (mask hold): not yet confirmed by the maintainer
 state-strip-mask-unmasked = A face isn't masked right now, so it is showing
+# draft (tray not confirmed): not yet confirmed by the maintainer
+state-strip-off-not-in-effect-no-tray = Cover style is Off, but that isn't in effect while Garim can't confirm its icon is in the system tray
 # draft (background): not yet confirmed by the maintainer
 state-strip-background-waiting-blur = The background is getting ready, so the whole picture is blurred
 # draft (background): not yet confirmed by the maintainer
