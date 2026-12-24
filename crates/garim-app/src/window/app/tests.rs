@@ -572,7 +572,9 @@ fn real_source_with_demand_of(
 /// while the window is minimised and the tray's icon is there (so the
 /// window allows reader starts): the source is given reader demand there
 /// (`platform::reader_demand`). The same rig given Linux's answer, no
-/// demand, starts none, which shows the rig can see "no start".
+/// demand, starts none, which shows the rig can see "no start". The start
+/// fails (the rig gives no detector) and is not tried again on the same
+/// count: nothing here grows the demand's epoch or a retry cause.
 #[test]
 fn a_reader_starts_a_loop_on_windows_while_the_tray_is_present() {
     let ctx = themed();
@@ -595,8 +597,8 @@ fn a_reader_starts_a_loop_on_windows_while_the_tray_is_present() {
             logic(&ctx, &mut app, Some(false), false);
             assert!(app.keeper.wait_for_turn(GUARD));
         }
-        let any = starts.load(Ordering::SeqCst) > 0;
-        assert_eq!(any, started, "{demand_of:?}");
+        let expected = u64::from(started);
+        assert_eq!(starts.load(Ordering::SeqCst), expected, "{demand_of:?}");
     }
 }
 
@@ -658,8 +660,8 @@ fn update_counts_at(
 /// with no loop running: the keeper's copy reaches both the press's count
 /// (`setup_readers_now`) and Setup's signal (`setup_readers_last`), so a
 /// known reader keeps Garim open on the signal. The same rig given Linux's
-/// answer, no demand, reads unknown both times, as today where no demand
-/// is. The rig's pass clock and the keeper's stamp do not share a base, so
+/// answer, no demand, reads unknown both times, as where no demand is.
+/// The rig's pass clock and the keeper's stamp do not share a base, so
 /// the copy's age is not what this measures (the freshness bound is the
 /// install's own tests'); the bound is the seam's, since off macOS and
 /// Windows the system publishes none.
@@ -667,9 +669,14 @@ fn update_counts_at(
 fn on_windows_the_update_reads_the_sources_reader_count() {
     let ctx = themed();
     for (demand_of, demanded) in [(System::Windows, true), (System::Linux, false)] {
-        let (mut app, readers, _starts) = real_source_with_demand_of(demand_of);
+        let (mut app, readers, starts) = real_source_with_demand_of(demand_of);
         app.install_seam.stale_after = || Some(Duration::from_secs(3));
         let (now, _) = update_counts_at(&ctx, &mut app, &readers, ReaderCount::Known(0));
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            0,
+            "{demand_of:?}: started on zero"
+        );
         let expected = if demanded {
             ReaderCount::Known(0)
         } else {

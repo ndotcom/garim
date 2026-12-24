@@ -174,8 +174,9 @@ pub const fn manifest_target(system: System, arch: Arch) -> Option<crate::update
 /// has said the tray's icon is present and the screen is not locked,
 /// only when its last start for a reader with the window not shown is
 /// at least the keeper's spacing ago (a start an event re-armed does not
-/// wait for it), and never again for a reader after a loop that ended
-/// by itself.
+/// wait for it), and not again for a reader after a loop that ended by
+/// itself until the user retries or the window has been shown and then
+/// not shown again.
 ///
 /// A loop started for a reader begins with the neutral frame.
 ///
@@ -189,8 +190,9 @@ pub const fn manifest_target(system: System, arch: Arch) -> Option<crate::update
 ///
 /// Stated limits on Windows. Whether another process of the same user
 /// wrote the record is not checked, so a record that keeps beating keeps
-/// the loop, makes the tray's Quit ask first, and holds back an update by
-/// Garim, pressed or automatic, for as long as it beats. The count also
+/// a loop it started running; while that loop runs the tray's Quit asks
+/// first; and while the count is known above zero an update by Garim,
+/// pressed or automatic, is held back. The count also
 /// reaches the update's conditions and the window's rows while no loop
 /// runs. The per-user switch that lets desktop programs use the camera is
 /// not read: with it off, Windows refuses the camera, the start fails,
