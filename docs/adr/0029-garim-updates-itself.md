@@ -1904,7 +1904,7 @@ asked.**
   told a newer version exists and offered the releases page. One press
   stores the version as tried (below). NOTHING happens by itself in
   piece A.
-- **Piece B (designed; not built): by itself.** The guard: the setting
+- **Piece B (designed; not built [2026-12-24: built by #893; live on Windows only from #622, see the bracket at the end of this list]): by itself.** The guard: the setting
   자동 업데이트, on by default (item 3), and an update handle that is
   built with what allows an unasked check: on macOS the check of its
   own signature, as before; on Windows a release build that runs from
@@ -2054,11 +2054,32 @@ is installed. The stated limits, from the plan and the Setup notes:
 - A reader that takes a filter after Setup's last check: if it comes
   after the probe and before Garim has closed, the install is refused
   `in-use` after Garim has closed (the meeting saw "Garim is not
-  running" meanwhile; a Garim the filter started for that reader usually
+  running" meanwhile; a Garim the filter started for that reader [2026-12-24: stale: the
+  filter does not start the host (#619); from #622 it is a Garim already
+  running that starts a loop for the reader] usually
   holds the instance lock, so Setup's token start exits quietly, the old
   version runs and nothing is said); if it comes during the copy, Inno
   retries for about four seconds and stops with exit 5, and Setup starts
   Garim with `failed`.
+- [2026-12-24, found by the red team of #622's plan and read in the code,
+  not run: until #622 the three conditions that rest on the count of
+  Garim Camera's readers were never live on Windows. Without reader
+  demand the loop's source gives no count there, the keeper's copy is
+  never written, and "known, fresh and zero" never holds: Garim never
+  started Setup by itself; a press of 지금 설치 was never held back for
+  a reader; and Setup's signal always closed Garim, also while an
+  application read Garim Camera (that application then got the filter's
+  "Garim is not running" frame). True of v0.0.8, whose notes were
+  corrected that day. With #622 the count exists with no loop and the
+  three are live. They are not yet seen: the old version is the one
+  that starts Setup, so they can first be seen at a release newer than
+  a build that has #622. One more consequence the list above does not
+  say: a program that has the filter loaded without reading counts as
+  zero; Garim then starts Setup, Setup refuses in use (exit 7, before
+  its close signal), Garim keeps running, and that version is stored as
+  tried: it is not started by itself again, and a press still installs
+  it. Entered by the coordinator; wording to be reviewed by the
+  maintainer.]
 - **An announced install that did not happen is said on the main screen
   (2026-12-23; #927).** When an install Garim announced by its notice did
   not happen and Garim still runs, the strip under the picture says that

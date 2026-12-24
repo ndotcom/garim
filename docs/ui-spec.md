@@ -1012,7 +1012,10 @@ late. An icon lost WHILE the window is hidden leaves no icon to reopen
 it until Explorer returns (6.3 s in the guest); a second start of Garim
 shows the window. A hidden window's settings are replaced whatever the
 tray says (`privacy-invariants.md`). A reader's use starts no loop on
-Windows yet (#622). Where the tray library was refused an add it does
+Windows yet (#622) [later that day: it does, with #622: while the
+window is hidden, the tray's icon known to be there and the session not
+locked, an application that opens Garim Camera starts the loop, under
+the replaced settings]. Where the tray library was refused an add it does
 not tell Garim: presence then stays unknown until Garim is started
 again. Seen in the Windows 11 ARM64 guest on the x64 build; not tried: a
 hung Explorer, Windows 10, a real PC.]
