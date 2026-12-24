@@ -234,8 +234,10 @@ that weakens one needs an ADR and explicit user approval.
   icon is not known to be in the notification area: Garim has no tray
   icon, the system refused to show it, or the newest check of it was
   refused; and from Garim's start until the window has first said the
-  icon is there. An icon in the notification area's overflow counts as
-  there; a window covered by other windows with such an icon is not
+  icon is there. (On Windows the tray reports its presence since
+  #618: until then it was never known and the two settings were never
+  in force there.) An icon in the notification area's overflow counts as
+  there, seen or not; a window covered by other windows with such an icon is not
   gated (#952). The user's settings return with the first drawn pass
   that counts while the tray's icon is there; for a window that is
   shown, at the pass in which the icon is found there again (#874,

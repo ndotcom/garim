@@ -998,8 +998,24 @@ and dragging it moves the window. The window has the same rounded corners
 | Platform | Top bar, left to right | Closing the window |
 | --- | --- | --- |
 | macOS | the three system window buttons, app name, Settings, Help | Hides the window; Garim stays in the menu bar |
-| Windows, Linux | app name, Settings, Help, Close (×) | Hides the window to the tray (Windows: not built; closing quits Garim today). On Linux no tray is built, and closing quits Garim (found on 2026-12-22: this row said "minimises instead", which the code never did; Linux is paused and its behaviour is not changed here). Where a close quits and an application is known to be reading Garim Camera, the close asks first, as Quit does (section 5); a minimised or hidden window is shown for the question |
+| Windows, Linux | app name, Settings, Help, Close (×) | Hides the window to the tray (Windows: built by #618 on 2026-12-24; while the tray's icon is not known to be there a close quits, as below). On Linux no tray is built, and closing quits Garim (found on 2026-12-22: this row said "minimises instead", which the code never did; Linux is paused and its behaviour is not changed here). Where a close quits and an application is known to be reading Garim Camera, the close asks first, as Quit does (section 5); a minimised or hidden window is shown for the question |
 
+[2026-12-24: the departure below ended with #618. On Windows a close
+hides the window to the tray while the tray's icon is known to be in the
+notification area, and quits while it is not (Explorer gone, a refused
+show or check, and before the window has first said the icon is there):
+a hidden Garim always had an icon when it hid. "Known to be there" means
+the system's shell holds the icon: one in the overflow counts, and Garim
+cannot tell whether the user can see or reach it. A close reads the
+value of an earlier pass, so a loss can be up to about half a second
+late. An icon lost WHILE the window is hidden leaves no icon to reopen
+it until Explorer returns (6.3 s in the guest); a second start of Garim
+shows the window. A hidden window's settings are replaced whatever the
+tray says (`privacy-invariants.md`). A reader's use starts no loop on
+Windows yet (#622). Where the tray library was refused an add it does
+not tell Garim: presence then stays unknown until Garim is started
+again. Seen in the Windows 11 ARM64 guest on the x64 build; not tried: a
+hung Explorer, Windows 10, a real PC.]
 On Windows, until Garim can know that its icon is in the notification area
 (the tray's second step), closing the window quits although a tray exists;
 macOS is unaffected. A temporary departure from the row above (the

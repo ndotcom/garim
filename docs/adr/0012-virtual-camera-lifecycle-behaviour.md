@@ -509,6 +509,17 @@ minimised, covered, or on Settings or About).
   cold, 0.4 s warm, 1.3 s after a reboot, the default holding until
   then. Until #618 is in, presence on Windows is never known, so the
   two settings are never in force there.]
+  [2026-12-24, later: #618 is in. The Windows tray reports presence:
+  present while the newest show took (icon and tooltip) and the newest
+  probe (the stored tooltip set again, one `NIM_MODIFY` per refresh)
+  was accepted; unknown otherwise; never absent. "Present" means the
+  shell holds the icon, not that it is seen: an overflow icon and one
+  the user cannot reach count. A loss is known up to about half a
+  second late. With it the gate opens while the icon is there and a
+  close hides the window; a reader still starts no loop on Windows
+  (reader demand is off there: #622), so "no loop starts for a reader
+  there" above stays true for another reason. The tray library does not
+  report a failed add: presence is then unknown until the next start.]
 - Confirmation: `a_spurious_trigger_does_not_open_the_camera` and
   `the_camera_is_closed_when_the_last_reader_leaves`
   (`crates/garim-app/tests/keeper.rs`), with the keeper's other tests of
