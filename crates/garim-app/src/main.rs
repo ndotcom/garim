@@ -281,16 +281,12 @@ fn fallback_theme_for(scheme: garim_app::platform::Scheme) -> egui::Theme {
 // test-only items removed. A plain comment: the file has its own inner docs.
 #[cfg(test)]
 #[path = "../../garim-core/tests/scan/mod.rs"]
-#[expect(
-    dead_code,
-    reason = "`without_test_items` is used by `garim-core`'s convention tests; the log rule needs the noted places"
-)]
 mod scan;
 
 #[cfg(test)]
 mod tests {
     use super::scan::{
-        Code, is_identifier, lex, past_group, skip_whitespace, without_test_items_noting, word_at,
+        Code, is_identifier, lex, past_group, skip_whitespace, without_test_items, word_at,
     };
 
     /// `main`'s body, without comments and whitespace, from its opening
@@ -997,22 +993,49 @@ mod tests {
     }
 
     /// Every `.rs` file under the app's `src` and then under
-    /// `garim-vision`'s, that is not a whole test file (`tests.rs`,
-    /// anything under a `tests` directory, `test_log.rs`), as its path from
-    /// its `src` with `/` separators (`garim-vision/` before the vision
-    /// crate's) and its text. A walk of the directories, so a new file is
-    /// seen without being listed.
+    /// `garim-vision`'s, `garim-capture`'s and `garim-vcam`'s, that is not a
+    /// whole test file (`tests.rs`, anything under a `tests` directory,
+    /// `test_log.rs`) nor one of the Linux lane's ([`linux_lane`]), as its
+    /// path from its `src` with `/` separators (the crate's name and `/`
+    /// before another crate's) and its text. A walk of the directories, so
+    /// a new file is seen without being listed.
     fn product_sources() -> Vec<(String, String)> {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = sources_under(&manifest.join("src"), "");
-        let vision = manifest.join("../garim-vision/src");
-        // A missing crate would make the scan pass on nothing.
-        assert!(
-            vision.is_dir(),
-            "garim-vision's sources are not at {vision:?}"
-        );
-        files.extend(sources_under(&vision, "garim-vision/"));
+        for name in ["garim-vision", "garim-capture", "garim-vcam"] {
+            let src = manifest.join(format!("../{name}/src"));
+            // A missing crate would make the scan pass on nothing.
+            assert!(src.is_dir(), "{name}'s sources are not at {src:?}");
+            files.extend(sources_under(&src, &format!("{name}/")));
+        }
+        files.retain(|(shown, _)| !linux_lane(shown));
         files
+    }
+
+    /// Whether the shown name is one of the Linux lane's, which the scan does not read.
+    fn linux_lane(shown: &str) -> bool {
+        shown.starts_with("garim-capture/linux/")
+            || shown.starts_with("garim-vcam/linux/")
+            || shown == "garim-vcam/helper.rs"
+    }
+
+    #[test]
+    fn the_linux_lanes_files_are_left_out_by_whole_path() {
+        for shown in [
+            "garim-vcam/helper.rs",
+            "garim-vcam/linux/mod.rs",
+            "garim-capture/linux/a/b.rs",
+        ] {
+            assert!(linux_lane(shown), "{shown}");
+        }
+        for shown in [
+            "garim-vcam/macos/helper.rs",
+            "garim-vcam/linux.rs",
+            "linux/x.rs",
+            "garim-capture/macos/mod.rs",
+        ] {
+            assert!(!linux_lane(shown), "{shown}");
+        }
     }
 
     /// `product_sources` for one `src` directory, each name after `prefix`.
@@ -1068,14 +1091,9 @@ mod tests {
     /// qualified or bare, with `(`, `[` or `{`, from its opening delimiter
     /// to its balanced close, on the original spacing. The name must be a
     /// whole word (`my_warn!` is not taken; `return error!(` is). Panics,
-    /// naming `path`, when the scan kept a test-only thing it could not
-    /// measure or a call does not end: what was not measured stops the test.
+    /// naming `path`, when a call does not end.
     fn log_calls(path: &str, source: &str) -> Vec<Code> {
-        let (code, noted) = without_test_items_noting(&lex(source));
-        assert!(
-            noted.is_empty(),
-            "an item marked #[cfg(test)] that this scan cannot measure: {path}: {noted:?}"
-        );
+        let code = without_test_items(&lex(source));
         let mut calls = Vec::new();
         let mut i = 0;
         while i < code.len() {
@@ -1178,9 +1196,12 @@ mod tests {
     /// fails). Each type was opened and holds only Garim's own fieldless or
     /// numeric types, or an I/O error's `ErrorKind` (fieldless, no path), or
     /// `ort::ErrorCode` (fieldless at the pinned `ort` version; looked at
-    /// again when `ort` is raised). A new entry is argued for in the same
-    /// way: its type opened, its contents named here.
-    const DEBUG_ALLOWED: &[(&str, &str, usize)] = &[
+    /// again when `ort` is raised), or, for another crate's lines, a numeric
+    /// code type of a dependency (`ort::ErrorCode`; `windows_result::HRESULT`,
+    /// whose `Debug` prints `HRESULT(0x…)`): looked at again when that
+    /// dependency is raised; or a byte array. A new entry is argued for in
+    /// the same way: its type opened, its contents named here.
+    const DEBUG_ALLOWED: &[Allowed] = &[
         // `io::ErrorKind`: fieldless.
         ("install.rs", "kind=?error.kind()", 1),
         ("pipeline/yunet.rs", "kind=?error.kind()", 1),
@@ -1285,14 +1306,99 @@ mod tests {
         // `ort::ErrorCode`: fieldless; a variant's name, never the
         // runtime's text.
         ("garim-vision/yunet.rs", "?code", 1),
+        // `Option<isize>`: the underlying `NSError`'s code, a number; never its domain or
+        // description.
+        ("garim-capture/macos/mod.rs", "?underlying", 1),
+        // `FrameSize` (two `u32`s) and the four-character code as `[u8; 4]`.
+        ("garim-capture/macos/mod.rs", "chosen_size=?chosen.size", 1),
+        ("garim-capture/macos/mod.rs", "chosen_code=?chosen.code", 1),
+        // `Option<FrameSize>`, `Option<[u8; 4]>` and two `Option<f64>`, read back from the
+        // running device.
+        (
+            "garim-capture/macos/mod.rs",
+            "active_size=?active.map(|active|active.size)",
+            1,
+        ),
+        (
+            "garim-capture/macos/mod.rs",
+            "active_code=?active.map(|active|active.code)",
+            1,
+        ),
+        (
+            "garim-capture/macos/mod.rs",
+            "active_min_fps=?active.map(|active|active.min_fps)",
+            1,
+        ),
+        (
+            "garim-capture/macos/mod.rs",
+            "active_max_fps=?active.map(|active|active.max_fps)",
+            1,
+        ),
+        // `ReopenCause`: fieldless.
+        ("garim-capture/macos/reopen.rs", "?cause", 4),
+        // `garim_core::Stage`: fieldless, or `Capture` with a fieldless `CaptureErrorKind`.
+        ("garim-capture/macos/reopen.rs", "error=?error.stage", 1),
+        // `Option<isize>` twice: the error's code and its underlying error's; numbers only.
+        ("garim-capture/macos/session.rs", "?code", 1),
+        ("garim-capture/macos/session.rs", "?underlying", 1),
+        // `ReopenCause`: fieldless.
+        ("garim-capture/windows/owner.rs", "?cause", 3),
+        // `garim_core::Stage`: fieldless, or `Capture` with a fieldless `CaptureErrorKind`.
+        ("garim-capture/windows/owner.rs", "error=?error.stage", 1),
+        // `ReadFailure`: `Failed` (an `isize` code and a `bool`), `NotSubmitted` or `NoAnswer`.
+        ("garim-vcam/macos/setup.rs", "?why", 1),
+    ];
+
+    /// One allowed form of a call: the shown file, the text, how often.
+    type Allowed = (&'static str, &'static str, usize);
+
+    /// Calls whose message is one `&'static str` passed whole (`"{}"`, `"{name}"`): the
+    /// rule's `{` ban cannot see that the text is fixed, so each such call is listed with
+    /// where its type is declared, and must occur exactly as often as it says. A listed
+    /// call skips that one ban and no other check.
+    const FIXED_TEXT_ALLOWED: &[Allowed] = &[
+        // `Failed::what: &'static str` (`garim-vcam/src/macos/device.rs:63`), set from four
+        // literals there.
+        (
+            "garim-vcam/macos/mod.rs",
+            "(status=failed.status,\"{}\",failed.what)",
+            1,
+        ),
+        (
+            "garim-vcam/macos/reader_watch.rs",
+            "(status=failed.status,\"{}\",failed.what)",
+            1,
+        ),
+        // `text: &'static str` twice in `garim-vcam/src/macos/setup.rs`: the binding from
+        // `activation_end_text` (`Option<&'static str>`, `:1771`) and `arm_check`'s
+        // parameter (`:1678`).
+        ("garim-vcam/macos/setup.rs", "(\"{text}\")", 2),
+        // `late_end_text` returns `&'static str` (`garim-vcam/src/macos/setup.rs:1796`).
+        (
+            "garim-vcam/macos/setup.rs",
+            "(\"{}\",late_end_text(event))",
+            1,
+        ),
     ];
 
     /// What is wrong with `call` (on its original spacing) in `file`, if
-    /// anything. Whether a `?` argument's count matches is the scan's.
-    fn violations(file: &str, call: &[(char, bool)]) -> Vec<String> {
+    /// anything, under the lists `debug` (`?` arguments) and `fixed` (whole
+    /// calls that skip the `{` ban). Whether a count matches is the scan's.
+    fn violations(
+        file: &str,
+        call: &[(char, bool)],
+        debug: &[Allowed],
+        fixed: &[Allowed],
+    ) -> Vec<String> {
         let whole = text(&compact(call));
+        let fixed_text = fixed
+            .iter()
+            .any(|&(f, allowed, _)| f == file && allowed == whole);
         let mut found = Vec::new();
         for banned in ["%", "{", "display(", "debug(", "to_string", "format!"] {
+            if banned == "{" && fixed_text {
+                continue;
+            }
             if whole.contains(banned) {
                 found.push(format!("{file}: `{banned}` in {whole}"));
             }
@@ -1314,7 +1420,7 @@ mod tests {
             }
         }
         for argument in debug_arguments(call) {
-            let listed = DEBUG_ALLOWED
+            let listed = debug
                 .iter()
                 .any(|&(f, allowed, _)| f == file && allowed == argument);
             if !listed {
@@ -1326,53 +1432,101 @@ mod tests {
         found
     }
 
-    /// No log line of the app formats an error's text (`%`, an inline
-    /// format argument, `display`, `dyn Error`) or a path: a line logs a
-    /// kind Garim chose. Every `?` field is in `DEBUG_ALLOWED`, as often as
-    /// it says; a plain field named like an error is refused (a `&dyn
-    /// Error` passed plainly prints its whole source chain).
+    /// The places in a product source that reach tracing's `display`/`debug` helpers or
+    /// name their types: a value wrapped outside a log call would pass the call's own bans.
     ///
-    /// It reads `garim-vision`'s sources too: their lines are shown in the
-    /// app's log as its own are.
-    ///
-    /// Not covered: other plain fields (left to review), `println!` and
-    /// `eprintln!`, `#[instrument(err)]` and `#[instrument]`'s fields,
-    /// `Span::record`, a macro of either crate's own that wraps a log call
-    /// (none exists), and the log calls of the other workspace crates
-    /// (`garim-vcam`, `garim-capture`, the Linux helper), left to review.
-    #[test]
-    fn no_log_line_in_the_app_formats_an_errors_text_or_a_path() {
+    /// Read on the lexed text with its whitespace, by whole words, a path's `::` allowed
+    /// spaces round it: the words `DisplayValue` and `DebugValue`; `field :: display` and
+    /// `field :: debug` (the full paths through `tracing::` and `tracing_core::` too, not
+    /// `my_field::display`); and a `use` item naming `tracing :: field` or `tracing_core ::
+    /// field` (also inside `tracing::{…}`) in which `display` or `debug` occurs, `*`
+    /// follows `field ::`, or `as` follows `field`. A method call `.display()`, a type
+    /// named `Display` and the module's other items pass. Not caught: a renamed crate
+    /// (`use tracing as t;`), and anything formatted into a local before the call (left to
+    /// review, as plain fields are).
+    fn wrapped_value_uses(code: &[(char, bool)]) -> Vec<String> {
+        let tokens = path_tokens(code);
         let mut found = Vec::new();
-        let mut seen = std::collections::BTreeMap::new();
-        let mut debug_uses = std::collections::BTreeMap::new();
-        for (file, source) in product_sources() {
-            let calls = log_calls(&file, &source);
-            // A lexer thrown off anywhere in the file finds fewer calls
-            // than a plain reading of its lines.
-            let plain = plain_log_lines(&source);
-            assert!(calls.len() >= plain, "{file}: {} < {plain}", calls.len());
-            seen.insert(file.clone(), calls.len());
-            for call in calls {
-                found.extend(violations(&file, &call));
-                for argument in debug_arguments(&call) {
-                    *debug_uses.entry((file.clone(), argument)).or_insert(0) += 1;
+        for (i, token) in tokens.iter().enumerate() {
+            let at = |k: usize| tokens.get(i + k).map_or("", String::as_str);
+            let helper = matches!(at(2), "display" | "debug");
+            if token == "DisplayValue" || token == "DebugValue" {
+                found.push(token.clone());
+            } else if token == "field" && at(1) == "::" && helper {
+                found.push(format!("field::{}", at(2)));
+            } else if token == "use" {
+                let end = tokens[i..]
+                    .iter()
+                    .position(|t| t == ";")
+                    .map_or(tokens.len(), |n| i + n);
+                if use_wraps_values(&tokens[i..end]) {
+                    found.push(tokens[i..end].concat());
                 }
             }
         }
-        // These files mark a `#[cfg(test)]` item before real log calls, or
-        // are the vision crate's files that log: a walk that missed them
-        // would pass on nothing.
-        for file in [
-            "window/controls.rs",
-            "platform/mod.rs",
-            "i18n.rs",
-            "garim-vision/yunet.rs",
-            "garim-vision/landmarks.rs",
-        ] {
-            assert!(seen.get(file).is_some_and(|&n| n >= 1), "{file}: {seen:?}");
+        found
+    }
+
+    /// Whether the tokens of one `use` item name `tracing`'s or `tracing_core`'s `field`
+    /// module and import its `display`/`debug` helpers, everything in it (`*`), or the
+    /// module under another name (`as`).
+    fn use_wraps_values(item: &[String]) -> bool {
+        let at = |k: usize| item.get(k).map_or("", String::as_str);
+        let names_field = (0..item.len()).any(|i| {
+            let root = matches!(at(i), "tracing" | "tracing_core") && at(i + 1) == "::";
+            let in_group = at(i + 2) == "{" && {
+                let group = &item[i + 2..];
+                let close = group.iter().position(|t| t == "}").unwrap_or(group.len());
+                (1..close)
+                    .any(|k| group[k] == "field" && matches!(group[k - 1].as_str(), "{" | ","))
+            };
+            root && (at(i + 2) == "field" || in_group)
+        });
+        let imports = (0..item.len()).any(|i| match at(i) {
+            "display" | "debug" => true,
+            "field" => (at(i + 1) == "::" && at(i + 2) == "*") || at(i + 1) == "as",
+            _ => false,
+        });
+        names_field && imports
+    }
+
+    /// `code`'s tokens outside whitespace: whole words (by `word_at`), `::` as one token,
+    /// each other character alone, and one `"` for each run of literal characters, so no
+    /// path is read across a literal.
+    fn path_tokens(code: &[(char, bool)]) -> Vec<String> {
+        let mut tokens = Vec::new();
+        let mut i = 0;
+        while i < code.len() {
+            let (c, literal) = code[i];
+            if literal {
+                tokens.push(String::from("\""));
+                i += code[i..].iter().take_while(|&&(_, l)| l).count();
+            } else if c.is_whitespace() {
+                i += 1;
+            } else if is_identifier(c) {
+                let (word, end) = word_at(code, i);
+                tokens.push(word);
+                i = end;
+            } else if c == ':' && code.get(i + 1) == Some(&(':', false)) {
+                tokens.push(String::from("::"));
+                i += 2;
+            } else {
+                tokens.push(c.to_string());
+                i += 1;
+            }
         }
-        for &(file, argument, count) in DEBUG_ALLOWED {
-            let used = debug_uses
+        tokens
+    }
+
+    /// What is wrong with how often each allowed form was used: every entry must be used
+    /// exactly its count; an empty result is a pass.
+    fn count_faults(
+        used: &std::collections::BTreeMap<(String, String), usize>,
+        allowed: &[Allowed],
+    ) -> Vec<String> {
+        let mut found = Vec::new();
+        for &(file, argument, count) in allowed {
+            let used = used
                 .get(&(file.to_owned(), argument.to_owned()))
                 .copied()
                 .unwrap_or(0);
@@ -1382,6 +1536,91 @@ mod tests {
                 ));
             }
         }
+        found
+    }
+
+    /// No log line of the app formats an error's text (`%`, an inline
+    /// format argument, `display`, `dyn Error`) or a path: a line logs a
+    /// kind Garim chose. Every `?` field is in `DEBUG_ALLOWED`, as often as
+    /// it says; a plain field named like an error is refused (a `&dyn
+    /// Error` passed plainly prints its whole source chain); no product
+    /// source wraps a value in tracing's `display`/`debug` helpers outside a
+    /// call ([`wrapped_value_uses`]).
+    ///
+    /// It reads the app's sources, `garim-vision`'s, and `garim-capture`'s
+    /// and `garim-vcam`'s without the Linux lane's paths (both `linux/`
+    /// directories and `garim-vcam/src/helper.rs`): their lines are shown in
+    /// the app's log as its own are. The Linux lane's are left out for who
+    /// owns them while that lane is paused; the first thing to settle there
+    /// when it resumes is v4l2loopback's module version, logged through a
+    /// value wrapped outside the call.
+    ///
+    /// Two lists: `DEBUG_ALLOWED` for `?` fields, and `FIXED_TEXT_ALLOWED`
+    /// for calls whose message is one `&'static str` passed whole, which
+    /// skip the `{` ban alone. Each entry must be used exactly its count.
+    ///
+    /// Not covered: other plain fields (left to review), `println!` and
+    /// `eprintln!`, `#[instrument(err)]` and `#[instrument]`'s fields,
+    /// `Span::record`, a macro of a crate's own that wraps a log call (none
+    /// exists), and a renamed `tracing`. And the scan's own limit, in every
+    /// crate it reads: only a measured item under the exact `#[cfg(test)]`
+    /// is removed; anything else test-only is read as product code, so a
+    /// test-only log line is judged like any other and can stand in, under
+    /// an exact count, for a product line of the same text (the harm: an
+    /// entry that outlives its line; any further use breaks the count).
+    /// Inside a macro's braces a marked item-like token run up to a `;` is
+    /// removed without a note (`scan/mod.rs`): `garim-core`'s convention
+    /// test refuses a marked field, arm or statement in `garim-app/src` but
+    /// not that macro shape (`m! { #[cfg(test)] const A, b; c }` is taken as
+    /// a measured `const` item); no read source holds a log call in a macro
+    /// body.
+    #[test]
+    fn no_log_line_in_the_app_formats_an_errors_text_or_a_path() {
+        let mut found = Vec::new();
+        let mut seen = std::collections::BTreeMap::new();
+        let mut debug_uses = std::collections::BTreeMap::new();
+        let mut fixed_uses = std::collections::BTreeMap::new();
+        for (file, source) in product_sources() {
+            let code = without_test_items(&lex(&source));
+            for wrapped in wrapped_value_uses(&code) {
+                found.push(format!("{file}: a value wrapped outside a call: {wrapped}"));
+            }
+            let calls = log_calls(&file, &source);
+            // A lexer thrown off anywhere in the file finds fewer calls
+            // than a plain reading of its lines.
+            let plain = plain_log_lines(&source);
+            assert!(calls.len() >= plain, "{file}: {} < {plain}", calls.len());
+            seen.insert(file.clone(), calls.len());
+            for call in calls {
+                found.extend(violations(&file, &call, DEBUG_ALLOWED, FIXED_TEXT_ALLOWED));
+                for argument in debug_arguments(&call) {
+                    *debug_uses.entry((file.clone(), argument)).or_insert(0) += 1;
+                }
+                *fixed_uses
+                    .entry((file.clone(), text(&compact(&call))))
+                    .or_insert(0) += 1;
+            }
+        }
+        // These files mark a `#[cfg(test)]` item before real log calls, or
+        // are the vision crate's files that log; the first three of the
+        // other crates' hold calls after a marked statement, and the last
+        // holds listed fixed-text calls: a walk that missed them
+        // would pass on nothing.
+        for file in [
+            "window/controls.rs",
+            "platform/mod.rs",
+            "i18n.rs",
+            "garim-vision/yunet.rs",
+            "garim-vision/landmarks.rs",
+            "garim-capture/macos/reopen.rs",
+            "garim-capture/windows/owner.rs",
+            "garim-vcam/windows/watch.rs",
+            "garim-vcam/macos/setup.rs",
+        ] {
+            assert!(seen.get(file).is_some_and(|&n| n >= 1), "{file}: {seen:?}");
+        }
+        found.extend(count_faults(&debug_uses, DEBUG_ALLOWED));
+        found.extend(count_faults(&fixed_uses, FIXED_TEXT_ALLOWED));
         assert!(found.is_empty(), "{}", found.join("\n"));
     }
 
@@ -1458,13 +1697,132 @@ mod tests {
         ] {
             let calls = log_calls("made_up.rs", call);
             assert_eq!(calls.len(), 1, "{call}");
-            assert!(!violations("x.rs", &calls[0]).is_empty(), "{call}");
+            let found = violations("x.rs", &calls[0], DEBUG_ALLOWED, FIXED_TEXT_ALLOWED);
+            assert!(!found.is_empty(), "{call}");
         }
         let fine = log_calls(
             "made_up.rs",
             "tracing::error!(kind = \"load\", dynamic = 1, \"a dyn\");",
         );
-        assert_eq!(violations("x.rs", &fine[0]), Vec::<String>::new());
+        assert_eq!(
+            violations("x.rs", &fine[0], DEBUG_ALLOWED, FIXED_TEXT_ALLOWED),
+            Vec::<String>::new()
+        );
+    }
+
+    /// What the rule says of the one call in `source`, read as `file`, under
+    /// the lists `debug` and `fixed`.
+    fn judged(file: &str, source: &str, debug: &[Allowed], fixed: &[Allowed]) -> Vec<String> {
+        let calls = log_calls("made_up.rs", source);
+        assert_eq!(calls.len(), 1, "{source}");
+        violations(file, &calls[0], debug, fixed)
+    }
+
+    #[test]
+    fn a_listed_fixed_text_call_skips_only_the_brace_ban() {
+        let fixed = [("x.rs", "(\"{}\",x.to_string())", 1)];
+        assert_eq!(
+            judged(
+                "x.rs",
+                "tracing::info!(\"{}\", x.to_string());",
+                &[],
+                &fixed
+            ),
+            ["x.rs: `to_string` in (\"{}\",x.to_string())"]
+        );
+        let fixed = [("x.rs", "(\"{}\",t)", 1)];
+        let listed = "tracing::info!(\"{}\", t);";
+        assert_eq!(judged("x.rs", listed, &[], &fixed), Vec::<String>::new());
+        assert!(!judged("y.rs", listed, &[], &fixed).is_empty());
+        for refused in [
+            "tracing::info!(%e, \"{}\", t);",
+            "tracing::info!(\"{}\", u);",
+            "tracing::info!(\"m {error}\");",
+        ] {
+            assert!(
+                !judged("x.rs", refused, &[], &fixed).is_empty(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_debug_entry_matches_exactly() {
+        let debug = [("x.rs", "hr=?error.code()", 1)];
+        let listed = "tracing::warn!(hr = ?error.code(), \"m\");";
+        assert_eq!(judged("x.rs", listed, &debug, &[]), Vec::<String>::new());
+        let wider = "tracing::warn!(hr = ?error, \"m\");";
+        assert!(!judged("x.rs", wider, &debug, &[]).is_empty());
+        assert!(!judged("y.rs", listed, &debug, &[]).is_empty());
+    }
+
+    #[test]
+    fn an_entry_must_be_used_exactly_its_count() {
+        let used = |uses: &[(&str, &str, usize)]| {
+            uses.iter()
+                .map(|&(file, text, n)| ((file.to_owned(), text.to_owned()), n))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let once = [("x.rs", "a", 1)];
+        assert_eq!(
+            count_faults(&used(&[("x.rs", "a", 1)]), &once),
+            Vec::<String>::new()
+        );
+        assert!(!count_faults(&used(&[]), &once).is_empty());
+        assert!(!count_faults(&used(&[("x.rs", "a", 2)]), &once).is_empty());
+        let twice = [("x.rs", "b", 2)];
+        assert!(!count_faults(&used(&[("x.rs", "b", 1)]), &twice).is_empty());
+        // Uses in two files do not pool under one file's entry.
+        let in_two = used(&[("x.rs", "a", 1), ("y.rs", "a", 1)]);
+        assert!(!count_faults(&in_two, &[("x.rs", "a", 2)]).is_empty());
+        let both = [("x.rs", "a", 1), ("y.rs", "a", 1)];
+        assert_eq!(count_faults(&in_two, &both), Vec::<String>::new());
+    }
+
+    /// `wrapped_value_uses` on `source` as the real test reads it.
+    fn wrapped_in(source: &str) -> Vec<String> {
+        wrapped_value_uses(&without_test_items(&lex(source)))
+    }
+
+    #[test]
+    fn a_wrapped_value_is_found_in_each_spelling() {
+        for source in [
+            "use tracing::field::DisplayValue;",
+            "fn f() -> DebugValue<u8> {}",
+            "let v = tracing::field::display(x);",
+            "let v = tracing_core::field::debug(x);",
+            "use tracing::field; fn f() { let v = field::display(x); }",
+            "use tracing::field::{display, Field};",
+            "use tracing::field::*;",
+            "use tracing::field as f;",
+            "use tracing::{field as f, info};",
+            "fn f() { return field::display(x); }",
+            "let v = tracing :: field :: display(x);",
+        ] {
+            assert!(!wrapped_in(source).is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn other_uses_of_those_words_pass() {
+        for source in [
+            "let v = my_field::display(x);",
+            "let s = path.display();",
+            "enum Display { A }",
+            "use tracing::field::{Field, Visit};",
+            "tracing::field::FieldSet::new(a, b)",
+            "let s = \"tracing::field::display(\";",
+        ] {
+            assert_eq!(wrapped_in(source), Vec::<String>::new(), "{source}");
+        }
+    }
+
+    #[test]
+    fn a_crlf_source_is_read_as_its_lf_form_by_the_wrapped_value_check() {
+        let lf = "use tracing::field\n    ::*;\nfn f() {\n    let v = field::debug(x);\n}\n";
+        let crlf = lf.replace('\n', "\r\n");
+        assert_eq!(wrapped_in(lf).len(), 2, "{:?}", wrapped_in(lf));
+        assert_eq!(wrapped_in(&crlf), wrapped_in(lf));
     }
 
     #[test]
@@ -1497,13 +1855,21 @@ mod tests {
         assert_eq!(call_texts(source), ["(kept)"]);
     }
 
+    /// The log calls of `source` and how many of them the rule refuses.
+    fn calls_and_refused(source: &str) -> (Vec<String>, usize) {
+        let refused = log_calls("made_up.rs", source)
+            .iter()
+            .filter(|call| {
+                !violations("made_up.rs", call, DEBUG_ALLOWED, FIXED_TEXT_ALLOWED).is_empty()
+            })
+            .count();
+        (call_texts(source), refused)
+    }
+
     #[test]
-    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
-    fn an_unknown_marked_item_fails_the_scan() {
-        log_calls(
-            "made_up.rs",
-            "#[cfg(test)]\nunion S;\nfn a() { tracing::info!(n); }",
-        );
+    fn a_marked_union_hides_no_call_after_it() {
+        let source = "#[cfg(test)]\nunion S;\nfn a() { tracing::info!(%x); }";
+        assert_eq!(calls_and_refused(source), (vec!["(%x)".to_owned()], 1));
     }
 
     /// The product function after every planted marked thing below.
@@ -1522,65 +1888,66 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
-    fn a_marked_fn_without_an_end_stops_the_scan() {
-        call_texts(&format!("#[cfg(test)]\nfn f() {{{KEPT}"));
+    fn a_marked_fn_without_an_end_hides_no_call_in_it() {
+        let source = "#[cfg(test)]\nfn f() { tracing::info!(%x);";
+        assert_eq!(calls_and_refused(source), (vec!["(%x)".to_owned()], 1));
     }
 
     #[test]
-    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
-    fn a_marked_use_without_its_end_in_a_block_stops_the_scan() {
-        call_texts(&format!("fn m() {{ #[cfg(test)]\nuse x::y }}{KEPT}"));
+    fn a_marked_use_without_its_end_hides_no_call_after_it() {
+        let source = "fn m() { #[cfg(test)]\nuse x::y }\nfn a() { tracing::info!(%x); }";
+        assert_eq!(calls_and_refused(source), (vec!["(%x)".to_owned()], 1));
     }
 
     #[test]
-    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
-    fn a_marked_const_generic_parameter_stops_the_scan() {
-        call_texts(&format!("fn g<#[cfg(test)] const N: usize>() {{}}{KEPT}"));
+    fn a_marked_const_generic_parameter_hides_no_call_in_the_body() {
+        let source = "fn g<#[cfg(test)] const N: usize>() { tracing::info!(%x); }";
+        assert_eq!(calls_and_refused(source), (vec!["(%x)".to_owned()], 1));
     }
 
     #[test]
-    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
-    fn a_marked_const_generic_parameter_behind_another_attribute_stops_the_scan() {
-        call_texts(&format!(
-            "fn g<#[allow(unused)] #[cfg(test)] const N: usize>() {{}}{KEPT}"
-        ));
+    fn a_marked_const_generic_parameter_behind_another_attribute_hides_no_call_in_the_body() {
+        let source = "fn g<#[allow(unused)] #[cfg(test)] const N: usize>() { tracing::info!(%x); }";
+        assert_eq!(calls_and_refused(source), (vec!["(%x)".to_owned()], 1));
     }
 
     #[test]
-    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
-    fn a_macro_body_with_a_metavariable_stops_the_scan() {
-        call_texts(&format!(
-            "macro_rules! m {{ ($x:expr) => {{ #[cfg(test)]\nconst A: u8 = $x; }}; }}{KEPT}"
-        ));
+    fn a_macro_body_with_a_metavariable_hides_no_call_after_it() {
+        let source = concat!(
+            "macro_rules! m { ($x:expr) => { #[cfg(test)]\nconst A: u8 = $x; }; }",
+            "\nfn a() { tracing::info!(%x); }"
+        );
+        assert_eq!(calls_and_refused(source), (vec!["(%x)".to_owned()], 1));
     }
 
     #[test]
-    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
-    fn a_marked_field_named_union_stops_the_scan() {
-        call_texts(&format!("struct S {{ #[cfg(test)]\nunion: u8 }}{KEPT}"));
+    fn a_marked_field_named_union_hides_no_call_after_the_struct() {
+        let source = "struct S { #[cfg(test)]\nunion: u8 }\nfn a() { tracing::info!(%x); }";
+        assert_eq!(calls_and_refused(source), (vec!["(%x)".to_owned()], 1));
     }
 
     #[test]
-    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
-    fn a_marked_arm_binding_union_stops_the_scan() {
-        call_texts(&format!(
-            "fn f(x: u8) {{ match x {{ #[cfg(test)]\nunion => {{}} }} }}{KEPT}"
-        ));
+    fn a_marked_arm_hides_no_call_in_its_body() {
+        let source = "fn f(x: u8) { match x { #[cfg(test)]\nunion => { tracing::info!(%x); } } }";
+        assert_eq!(calls_and_refused(source), (vec!["(%x)".to_owned()], 1));
     }
 
     #[test]
-    #[should_panic(expected = "a log call that does not end")]
+    fn a_statement_under_not_test_is_judged() {
+        let source = "fn a() { #[cfg(not(test))]\nlet _ = 0; tracing::info!(%x); }";
+        assert_eq!(calls_and_refused(source), (vec!["(%x)".to_owned()], 1));
+    }
+
+    #[test]
+    fn a_statement_under_any_test_is_judged() {
+        let source = "fn a() { #[cfg(any(test, feature = \"fake\"))]\n{ tracing::info!(%x); } }";
+        assert_eq!(calls_and_refused(source), (vec!["(%x)".to_owned()], 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "a log call that does not end: made_up.rs")]
     fn a_log_call_that_does_not_end_stops_the_scan() {
         call_texts("fn a() { tracing::info!(x");
-    }
-
-    /// The scanner notes the line where the marked thing starts, after
-    /// the marker: one substring holds the file and that line.
-    #[test]
-    #[should_panic(expected = "made_up.rs: [\"fn f() {\"]")]
-    fn the_stop_names_the_file_and_the_place() {
-        call_texts("#[cfg(test)]\nfn f() {");
     }
 
     /// A prefixed raw string read as a plain one would end at its inner
