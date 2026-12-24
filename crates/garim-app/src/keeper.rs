@@ -86,10 +86,14 @@
 //! sends a bare face applies only while the window counts as shown
 //! ([`Timing::needs_shown`], [`NeedsShown`]; Windows), a running loop holds
 //! the default in its place while the window does not count as shown, by
-//! the same rule as everything above (the lease, the stall rule, the lock).
+//! the same rule as everything above (the lease, the stall rule, the lock),
+//! and while the tray's icon is not there ([`Keeper::set_tray_present`];
+//! until the window first says it is, too), whether the window is shown or
+//! not. The tray does not decide whether the window wants a loop.
 //! One function writes a running loop's settings, under the keeper's lock:
 //! from the calls that change the answer ([`Keeper::shown`],
-//! [`Keeper::not_shown`], [`Keeper::set_locked`], [`Keeper::set_settings`]),
+//! [`Keeper::not_shown`], [`Keeper::set_locked`],
+//! [`Keeper::set_tray_present`], [`Keeper::set_settings`]),
 //! at once and whatever the keeper's thread is doing, and from every turn,
 //! which sees what no call announces (a lapse of the lease or of the stall
 //! bound). A start is given what the window's state says when it begins,
@@ -390,7 +394,8 @@ pub struct Timing {
     /// default. The app sets it from `platform::reader_unknown_after`.
     pub reader_unknown_after: Duration,
     /// Which settings that send a bare face a running loop holds only while
-    /// the window counts as shown ([`NeedsShown`]); both off
+    /// the window counts as shown and the tray's icon is there
+    /// ([`NeedsShown`], [`Keeper::set_tray_present`]); both off
     /// by default, so every loop holds the user's settings. The app sets it
     /// from `platform::needs_shown`.
     pub needs_shown: NeedsShown,
@@ -1008,6 +1013,10 @@ struct State {
     reader_starts_allowed: bool,
     /// [`Keeper::set_locked`]; false until a watcher says otherwise.
     locked: bool,
+    /// [`Keeper::set_tray_present`]; false until the window says the
+    /// tray's icon is there, so a loop started before that is given the
+    /// replaced settings under the system's switches.
+    tray_present: bool,
     failed: Option<Failed>,
     retries: Retries,
     /// The user's settings, as the window last set them.
@@ -1190,8 +1199,17 @@ fn shown_now(state: &State, shared: &Shared, now: Instant) -> bool {
     }
 }
 
+/// Whether the user's settings may be in force: the window shown and the
+/// tray's icon there. Only what a loop is handed reads the tray; whether
+/// the window wants a loop is [`shown_now`]'s alone, so the window's own
+/// loop runs on while the tray is lost.
+fn settings_in_force(state: &State, shared: &Shared, now: Instant) -> bool {
+    state.tray_present && shown_now(state, shared, now)
+}
+
 /// Which settings that send a bare face apply only while the window counts
-/// as shown, on this system: while it does not, a running loop is given the
+/// as shown and the tray's icon is there ([`Keeper::set_tray_present`]),
+/// on this system: otherwise a running loop is given the
 /// default in their place (`effective`). The app takes it from
 /// `platform::needs_shown` by system; both off by default, which leaves
 /// every setting as the user chose it.
@@ -1207,9 +1225,10 @@ pub struct NeedsShown {
 /// the window is `shown` or no switch of `needs` is on; else a copy with
 /// "show as is" replaced by the strong blur under `needs.as_is` and
 /// covering off by covering on under `needs.covering_off`. No other field
-/// is read or written. Pure. [`bare_may_be_sent`] is defined by this
-/// function, so widening what it replaces widens that answer, and with it
-/// the window's pace, too.
+/// is read or written. `shown` is false also while the tray's icon is not
+/// there ([`Keeper::set_tray_present`]). Pure. [`bare_may_be_sent`] is
+/// defined by this function, so widening what it replaces widens that
+/// answer, and with it the window's pace, too.
 pub(crate) fn effective(
     settings: pipeline::Settings,
     shown: bool,
@@ -1244,7 +1263,8 @@ pub(crate) fn bare_may_be_sent(settings: &pipeline::Settings) -> bool {
 
 /// The one place that writes a running loop's settings: the user's, or the
 /// default in place of a setting the window must be shown for, by whether
-/// the window counts as shown at `now` ([`effective`]), stored into the
+/// the window counts as shown at `now` with the tray's icon there
+/// ([`settings_in_force`], [`effective`]), stored into the
 /// loop when they differ from what it holds (`State::handed`). With no
 /// loop's handle (no loop, or a start still inside the source) it does
 /// nothing. Called with the keeper's lock held, so stores made from any
@@ -1253,7 +1273,7 @@ pub(crate) fn bare_may_be_sent(settings: &pipeline::Settings) -> bool {
 fn hand(state: &mut State, shared: &Shared, now: Instant) {
     let want = effective(
         state.settings,
-        shown_now(state, shared, now),
+        settings_in_force(state, shared, now),
         shared.needs_shown,
     );
     if let Some(handle) = &state.loop_settings
@@ -1677,7 +1697,8 @@ impl Keeper {
     /// under a stall bound, until the stall rule of the module doc releases
     /// it. Ends a release by that rule. A running loop is handed the
     /// user's settings in this call when the window now counts as shown
-    /// ([`Timing::needs_shown`]); behind a lock it does not.
+    /// and the tray's icon is there ([`Timing::needs_shown`],
+    /// [`Keeper::set_tray_present`]); behind a lock it does not.
     pub fn shown(&self, now: Instant) {
         let mut state = self.shared.lock();
         let was_shown = shown_now(&state, &self.shared, now);
@@ -1786,6 +1807,23 @@ impl Keeper {
         self.shared.set_locked(locked);
     }
 
+    /// Tells the keeper whether the tray's icon is there. While it is not,
+    /// a loop is handed the replaced settings under the system's switches
+    /// ([`Timing::needs_shown`]), also for a window that is shown. A running
+    /// loop is handed them in this call; one still being started, when its
+    /// start returns. Not there until the window calls this. Never waits
+    /// behind a start, a stop or a join (a short lock, as
+    /// [`Keeper::not_shown`]); a call that repeats the state stores nothing.
+    pub fn set_tray_present(&self, present: bool) {
+        let mut state = self.shared.lock();
+        if state.tray_present == present {
+            return;
+        }
+        state.tray_present = present;
+        hand(&mut state, &self.shared, (self.shared.now)());
+        self.shared.poke(state);
+    }
+
     /// A handle that sets the lock state ([`Keeper::set_locked`]) without
     /// keeping the keeper; for the platform's lock watch.
     pub fn lock_handle(&self) -> LockHandle {
@@ -1828,9 +1866,10 @@ impl Keeper {
 
     /// New settings for the running loop and for loops started later. A
     /// running loop gets them in this call, with the default in place of
-    /// a setting the window must be shown for while it is not
-    /// ([`Timing::needs_shown`]); a loop still being started gets them when
-    /// its start returns.
+    /// a setting the window must be shown for while it is not, or while
+    /// the tray's icon is not there ([`Timing::needs_shown`],
+    /// [`Keeper::set_tray_present`]); a loop still being started gets them
+    /// when its start returns.
     pub fn set_settings(&self, settings: pipeline::Settings) {
         let mut state = self.shared.lock();
         state.settings = settings;
@@ -2056,6 +2095,7 @@ impl State {
             source_answers: false,
             reader_starts_allowed: false,
             locked: false,
+            tray_present: false,
             failed: None,
             retries: Retries::default(),
             settings,
@@ -2863,8 +2903,9 @@ fn forward_retry(shared: &Shared, running: &mut Current, kind: CaptureErrorKind,
 /// reading `now` (`hand`): this catches what no call announces, the
 /// lapse of the lease and of the stall bound. The calls that change the
 /// answer (`Keeper::shown`, `Keeper::not_shown`, `Keeper::set_locked`,
-/// `Keeper::set_settings`) hand it themselves; all of them do it under the
-/// keeper's lock, so an older value never follows a newer one.
+/// `Keeper::set_tray_present`, `Keeper::set_settings`) hand it themselves;
+/// all of them do it under the keeper's lock, so an older value never
+/// follows a newer one.
 fn apply_pending_settings(shared: &Shared, now: Instant) {
     let mut state = shared.lock();
     hand(&mut state, shared, now);
@@ -2940,11 +2981,12 @@ fn start(
         state.start_error = None;
         state.started_on = None;
         // The same reading as the check above: a start the window carries
-        // is given the user's settings, one a reader carries while the
-        // window is not shown the default where a switch is on.
+        // is given the user's settings while the tray's icon is there, one
+        // a reader carries while the window is not shown the default where
+        // a switch is on.
         let given = effective(
             state.settings,
-            shown_now(&state, shared, at),
+            settings_in_force(&state, shared, at),
             shared.needs_shown,
         );
         debug_assert!(
@@ -4612,6 +4654,8 @@ mod tests {
         let source = Box::new(IdleLoops { kept });
         let keeper = Keeper::spawn_with(source, settings, CameraChoice::Automatic, timing)
             .expect("the keeper starts");
+        // As the window does: the tray's word first, then the passes.
+        keeper.set_tray_present(true);
         keeper.shown(Instant::now() + Duration::from_secs(3600));
         keeper
             .wait_for_view(|view| view.phase == Phase::Running, VIEWS)
@@ -4684,6 +4728,78 @@ mod tests {
         keeper.not_shown();
         let after = crate::pipeline::tests::settings_of(&handle).face_lost;
         assert_eq!(after, garim_core::FaceLostSetting::StrongBlur);
+    }
+
+    /// Until the window says the tray's icon is there, the gate is closed.
+    #[test]
+    fn the_tray_starts_not_present() {
+        let settings = crate::settings::UserSettings::default().pipeline(false);
+        assert!(!State::new(settings).tray_present);
+    }
+
+    /// A shown window whose tray is lost: when the call returns, the
+    /// running loop's settings say the strong blur and covering on.
+    #[test]
+    fn a_tray_not_present_hands_the_default_to_a_shown_loop_before_the_call_returns() {
+        let mut user = crate::settings::UserSettings::default().pipeline(false);
+        user.face_lost = garim_core::FaceLostSetting::ShowAsIs;
+        user.covering = garim_core::Covering::Off;
+        let keeper = running_idle(false, user, BOTH);
+        let handle = keeper.shared.lock().loop_settings.clone();
+        let handle = handle.expect("premise: the running loop's handle");
+        assert_eq!(
+            crate::pipeline::tests::settings_of(&handle),
+            user,
+            "premise: shown with the tray there"
+        );
+        keeper.set_tray_present(false);
+        let after = crate::pipeline::tests::settings_of(&handle);
+        assert_eq!(after.face_lost, garim_core::FaceLostSetting::StrongBlur);
+        assert_eq!(after.covering, garim_core::Covering::On);
+    }
+
+    /// The marker pattern of `a_repeated_not_shown_hands_nothing_more`: a
+    /// repeated "not present" stores nothing.
+    #[test]
+    fn a_repeated_tray_not_present_hands_nothing_more() {
+        let mut user = crate::settings::UserSettings::default().pipeline(false);
+        user.face_lost = garim_core::FaceLostSetting::ShowAsIs;
+        let keeper = running_idle(false, user, BOTH);
+        keeper.set_tray_present(false);
+        let (handed, handle) = {
+            let state = keeper.shared.lock();
+            (state.handed, state.loop_settings.clone())
+        };
+        let handle = handle.expect("premise: the running loop's handle");
+        let handed = handed.expect("premise: the loop was handed its settings");
+        assert_eq!(handed.face_lost, garim_core::FaceLostSetting::StrongBlur);
+        let marker = pipeline::Settings {
+            margin: garim_core::CoverMargin::VeryGenerous,
+            ..handed
+        };
+        assert_ne!(marker, handed, "premise");
+        handle.set(marker);
+        for _ in 0..10 {
+            keeper.set_tray_present(false);
+        }
+        assert!(keeper.wait_for_turn(Duration::from_secs(5)));
+        assert_eq!(keeper.shared.lock().handed, Some(handed));
+        assert_eq!(crate::pipeline::tests::settings_of(&handle), marker);
+    }
+
+    /// macOS and Linux: no switch, so a lost tray leaves the user's settings.
+    #[test]
+    fn without_a_switch_the_tray_changes_nothing() {
+        let mut user = crate::settings::UserSettings::default().pipeline(false);
+        user.face_lost = garim_core::FaceLostSetting::ShowAsIs;
+        user.covering = garim_core::Covering::Off;
+        let keeper = running_idle(false, user, NONE);
+        let handle = keeper.shared.lock().loop_settings.clone();
+        let handle = handle.expect("premise: the running loop's handle");
+        keeper.set_tray_present(false);
+        assert!(keeper.wait_for_turn(Duration::from_secs(5)));
+        assert_eq!(keeper.shared.lock().handed, Some(user));
+        assert_eq!(crate::pipeline::tests::settings_of(&handle), user);
     }
 
     /// Every field but the two gated ones comes out as it went in, under

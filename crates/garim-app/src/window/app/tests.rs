@@ -2173,6 +2173,234 @@ fn without_a_switch_a_drawn_pass_reported_not_visible_counts_as_shown() {
     assert_eq!(settle(&app, &starts, 1), 1);
 }
 
+// The tray's word to the keeper (`Keeper::set_tray_present`): on a system
+// with the switches on, a loop the window starts is given the user's
+// settings only while the tray's icon is there. Every assertion is on what
+// a start was given; a running loop's hand-over is the keeper's tests'.
+
+/// What a [`Remembers`] source keeps.
+type Remembered = Arc<Mutex<Vec<pipeline::Settings>>>;
+
+/// An app on `system` whose keeper runs under `needs` on a [`Remembers`]
+/// source, with the rigs' lease and `user` as the user's settings (stored
+/// and given to the keeper); no tray until a test gives one. What the
+/// source remembers.
+fn tray_gated(
+    system: System,
+    needs: crate::keeper::NeedsShown,
+    user: UserSettings,
+) -> (App, Remembered) {
+    let seen = Remembered::default();
+    let timing = Timing {
+        needs_shown: needs,
+        pass_lease: RIG_LEASE,
+        ..Timing::default()
+    };
+    let source = Box::new(Remembers(Arc::clone(&seen)));
+    let camera = crate::keeper::CameraChoice::Automatic;
+    let keeper = Keeper::spawn_with(source, user.pipeline(false), camera.clone(), timing)
+        .expect("the keeper starts");
+    let mut app = on_guard(App::new(
+        keeper,
+        Strings::for_system(Locale::En, system),
+        english_start(),
+        recording(system).0,
+        None,
+        Saved::new(user, camera, None),
+        false,
+    ));
+    app.download_seam.spawn = download_no_thread;
+    app.pass_lease = RIG_LEASE;
+    (app, seen)
+}
+
+/// Windows' switches.
+const BOTH_SWITCHES: crate::keeper::NeedsShown = crate::keeper::NeedsShown {
+    as_is: true,
+    covering_off: true,
+};
+
+/// [`tray_gated`] on Windows under "show as is" with covering off (sent as the
+/// window sends a choice of 비활성).
+fn gated_windows() -> (App, Remembered) {
+    let (mut app, seen) = tray_gated(System::Windows, BOTH_SWITCHES, face_lost(FaceLost::AsIs));
+    app.covering = garim_core::Covering::Off;
+    app.send_settings();
+    (app, seen)
+}
+
+/// With the tray's icon there, the start the drawn window asks for is
+/// given the user's settings, "show as is" and covering off alike. The
+/// order inside a pass is pinned by
+/// `a_drawn_pass_tells_the_keeper_of_the_tray_before_it_draws`.
+#[test]
+fn on_windows_a_drawn_window_with_a_present_tray_starts_the_loop_as_the_user_set_it() {
+    let ctx = themed();
+    let (mut app, seen) = gated_windows();
+    tray_on(&mut app);
+    full(&ctx, &mut app, Some(true), false);
+    let given = start_number(&app, &seen, 1);
+    assert_eq!(given.face_lost, FaceLostSetting::ShowAsIs);
+    assert_eq!(given.covering, garim_core::Covering::Off);
+}
+
+#[test]
+fn on_windows_a_drawn_window_with_no_tray_starts_the_loop_with_the_default() {
+    let ctx = themed();
+    let (mut app, seen) = gated_windows();
+    assert!(app.tray.is_none(), "premise");
+    full(&ctx, &mut app, Some(true), false);
+    let given = start_number(&app, &seen, 1);
+    assert_eq!(given.face_lost, FaceLostSetting::StrongBlur);
+    assert_eq!(given.covering, garim_core::Covering::On);
+}
+
+#[test]
+fn on_windows_a_drawn_window_with_an_unknown_tray_starts_the_loop_with_the_default() {
+    let ctx = themed();
+    let (mut app, seen) = gated_windows();
+    tray_on(&mut app).borrow_mut().unknown = true;
+    full(&ctx, &mut app, Some(true), false);
+    let given = start_number(&app, &seen, 1);
+    assert_eq!(given.face_lost, FaceLostSetting::StrongBlur);
+    assert_eq!(given.covering, garim_core::Covering::On);
+}
+
+/// The window's demand ends (a close hides it while the tray is there),
+/// the tray turns unknown, and the window is shown again: the next start
+/// is given the default.
+#[test]
+fn a_tray_that_turns_unknown_gives_the_next_start_the_default() {
+    let ctx = themed();
+    let (mut app, seen) = tray_gated(System::Windows, BOTH_SWITCHES, face_lost(FaceLost::AsIs));
+    let record = tray_on(&mut app);
+    full(&ctx, &mut app, Some(true), false);
+    let first = start_number(&app, &seen, 1);
+    assert_eq!(first.face_lost, FaceLostSetting::ShowAsIs, "premise");
+    logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden, "premise: the close hid the window");
+    assert!(app.keeper.wait_for_turn(GUARD));
+    record.borrow_mut().unknown = true;
+    app.show_window(&ctx);
+    full(&ctx, &mut app, Some(true), false);
+    let second = start_number(&app, &seen, 2);
+    assert_eq!(second.face_lost, FaceLostSetting::StrongBlur);
+}
+
+/// The hold of readers after an update blocks reader starts but not the
+/// window's own start (`App::wanted` does not read it), so while it holds
+/// the tray's change leaves the reader switch at "no" and must still reach
+/// the keeper.
+#[test]
+fn a_tray_that_turns_unknown_while_reader_starts_are_blocked_still_gives_the_default() {
+    let (app, seen) = tray_gated(System::Windows, BOTH_SWITCHES, face_lost(FaceLost::AsIs));
+    let mut rig = restarting_on(themed(), app, DriverSetup::Approved, false);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    let record = tray_on(&mut rig.app);
+    rig.app.update_start = Some(UpdateStart::Unattended);
+    rig.app.reader_hold_bound = Some(TEST_HOLD);
+    rig.drawn(0);
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Holding { .. }));
+    assert!(rig.app.blocks_reader_starts, "premise: starts blocked");
+    assert_eq!(rig.app.reader_starts_sent, Some(false), "premise");
+    let first = start_number(&rig.app, &seen, 1);
+    assert_eq!(first.face_lost, FaceLostSetting::ShowAsIs, "premise");
+    logic(&rig.ctx, &mut rig.app, Some(true), true);
+    assert!(rig.app.hidden, "premise: the close hid the window");
+    assert!(rig.app.keeper.wait_for_turn(GUARD));
+    record.borrow_mut().unknown = true;
+    rig.app.show_window(&rig.ctx);
+    rig.drawn(1_000);
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Holding { .. }));
+    assert_eq!(rig.app.reader_starts_sent, Some(false), "premise");
+    let second = start_number(&rig.app, &seen, 2);
+    assert_eq!(second.face_lost, FaceLostSetting::StrongBlur);
+}
+
+/// macOS has no switch: with no tray the loop still starts as the user set
+/// it.
+#[test]
+fn on_macos_a_tray_that_is_not_present_changes_nothing() {
+    let ctx = themed();
+    let needs = platform::needs_shown(System::Macos);
+    assert_eq!(needs, crate::keeper::NeedsShown::default(), "premise");
+    let (mut app, seen) = tray_gated(System::Macos, needs, face_lost(FaceLost::AsIs));
+    full(&ctx, &mut app, Some(true), false);
+    let given = start_number(&app, &seen, 1);
+    assert_eq!(given.face_lost, FaceLostSetting::ShowAsIs);
+}
+
+/// The window tells the keeper of the tray only on a change, before it
+/// tells it of reader starts, and whatever it tells of those: the whole
+/// of `sync_reader_starts`, compacted. Source text, read by lines with its
+/// line ends normalised and tried with both.
+#[test]
+fn an_unchanged_tray_tells_the_keeper_once() {
+    let whole = concat!(
+        "fnsync_reader_starts(&mutself){",
+        "letpresent=self.presence()==TrayPresence::Present;",
+        "ifself.tray_present_sent!=Some(present){",
+        "self.keeper.set_tray",
+        "_present(present);",
+        "self.tray_present_sent=Some(present);",
+        "}",
+        "self.allow_reader_starts(present&&!self.blocks_reader_starts);",
+        "}",
+    );
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        assert_eq!(file.matches(whole).count(), 1, "sync_reader_starts");
+    }
+}
+
+/// The drawing tells the keeper that the window is shown (`keeper.shown`
+/// in the preview's pass), which hands a loop its settings; the tray's
+/// word of the same pass must be with the keeper before that, or a pass
+/// that comes after the window's demand ended, with no logic-only pass
+/// between to tell the tray, would hand over the user's settings on the
+/// pass before's tray. So in `draw_main` the tray is refreshed and the
+/// keeper told before the one call that draws. Source text, read by
+/// lines with its line ends normalised and tried with both.
+#[test]
+fn a_drawn_pass_tells_the_keeper_of_the_tray_before_it_draws() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("fndraw_main(").expect("draw_main");
+        let body = &file[start..];
+        let body = &body[..body.find("fnbare_may_be_sent(").expect("its end")];
+        let draw = "self.draw(";
+        assert_eq!(body.matches(draw).count(), 1, "{body}");
+        // One run of text: neither line can sit inside a branch.
+        let order = concat!(
+            "ifletSome(tray)=self.tray.as_mut(){tray.refresh(now.0);}",
+            "self.sync_reader_starts();",
+            "letshown=self.draw(",
+        );
+        assert_eq!(body.matches(order).count(), 1, "{body}");
+    }
+}
+
+/// The one call outside tests is `sync_reader_starts`'s; none is inside
+/// `allow_reader_starts`, whose "sent" check would hide a tray's change
+/// while reader starts stay blocked.
+#[test]
+fn the_window_tells_the_keeper_of_the_tray_in_one_place() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let call = concat!("keeper.set_tray", "_present(");
+        assert_eq!(calls_outside_tests(call, &with), 1, "{call} outside tests");
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file
+            .find("fnallow_reader_starts(")
+            .expect("allow_reader_starts");
+        let body = &file[start..];
+        let body = &body[..body.find("}}}").expect("its end")];
+        assert!(!body.contains(call), "{body}");
+    }
+}
+
 /// The lock watch is started in [`run`]'s creator, once outside tests,
 /// after the keeper is spawned (it is given the keeper's lock handle), and
 /// the app keeps it for its life. This source-text test is the ONLY guard
