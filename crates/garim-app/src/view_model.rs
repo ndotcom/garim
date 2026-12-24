@@ -7724,14 +7724,24 @@ mod tests {
             }
         }
         // On the face-covered row the note wins over every mask note and
-        // the guide.
+        // the guide. They meet only while the mask note is in its hide tail
+        // over a frame that no longer holds such a face (a whole-blurred
+        // one): there the background's sentence is the true one; the passes
+        // show no background note while the picture or the published frame
+        // does hold one.
         let guided = Facts {
             readers: Readers::NoReader,
             guide: true,
             ..facts()
         };
         for (note, id) in BACKGROUND_NOTES {
-            for mask_note in [None, STANDING, BLURRED, Some(MaskNote::Unavailable)] {
+            for mask_note in [
+                None,
+                STANDING,
+                BLURRED,
+                Some(MaskNote::Unavailable),
+                Some(MaskNote::Unmasked),
+            ] {
                 let with = Facts {
                     background_note: Some(note),
                     mask_note,

@@ -24,7 +24,7 @@ use garim_core::{CaptureErrorKind, PolicyOutput, Stage, StageError};
 use garim_vcam::ReaderCount;
 
 use crate::keeper::{Keeper, LoopView, Phase, StartError};
-use crate::pipeline::{InferenceState, MaskHint, PreviewReader};
+use crate::pipeline::{InferenceState, MaskHint, PreviewReader, Status};
 use crate::view_model::{
     self, BackgroundNote, BackgroundNoteClock, Dismissed, Facts, HeldClock, Liveness, MaskNote,
     MaskNoteClock, NoMatteOutput, OwnNote, Picture, Readers, RefusedClock, Row, STALE_AFTER,
@@ -431,17 +431,14 @@ impl Preview {
 
     /// What [`Preview::unseen_facts`] computes from one view of the keeper:
     /// the facts with no picture, on the loop's clocks, with the background
-    /// note of the loop's status (no picture is drawn, so whether the last
-    /// published frame stood decides a stand).
+    /// note of the loop's status (no picture is drawn, so the last published
+    /// frame's flags decide a stand and a face without its mask).
     fn unseen_facts_of(&mut self, view: &LoopView, now: Instant) -> Facts {
         let liveness = shown_liveness(view, self.still_for(view, now));
         let refused_long = self.refused_long(view, now);
-        let stood = view
-            .status
-            .as_ref()
-            .is_some_and(|status| status.published_stood);
+        let frame = not_described(None, view.status.as_ref());
         Facts {
-            background_note: self.background_note(view, stood, now),
+            background_note: self.background_note(view, frame, now),
             ..facts(view, liveness, None, refused_long)
         }
     }
@@ -634,15 +631,10 @@ impl Preview {
         let (cannot_update, update_not_installed) = (self.cannot_update, self.update_not_installed);
         // Fed once per pass, before the view is chosen: like the guide it
         // changes only the strip of three rows. A picture on screen stands
-        // by its own flag; with none, by the last published frame's.
-        let stood = match self.texture.facts() {
-            Some(picture) => picture.stood,
-            None => view
-                .status
-                .as_ref()
-                .is_some_and(|status| status.published_stood),
-        };
-        let background_note = self.background_note(view, stood, now);
+        // by its own flag; with none, by the last published frame's. A
+        // face without its mask is taken from either.
+        let frame = not_described(self.texture.facts(), view.status.as_ref());
+        let background_note = self.background_note(view, frame, now);
         // Fed once per drawn pass, as the background note is: the facts
         // are built twice when the picture is cleared.
         let tray_unconfirmed = self.tray_clock.seen(!self.tray_confirmed, now);
@@ -687,11 +679,15 @@ impl Preview {
     /// The background note of `view`'s loop at `now`, on that loop's own
     /// clock (a new loop starts a new one, so no note is carried over from
     /// another loop). A stand clears the clock: what goes out is then a kept
-    /// frame, which the note does not describe. No status, no note.
+    /// frame, which the note does not describe. A frame said to hold a face
+    /// without its mask shows no note in that pass: it was composed with a
+    /// matte, which the note's sentences deny; the clock is fed all the
+    /// same, so the note is back on the next frame it describes. No status,
+    /// no note.
     fn background_note(
         &mut self,
         view: &LoopView,
-        stood: bool,
+        frame: NotDescribed,
         now: Instant,
     ) -> Option<BackgroundNote> {
         let status = view.status.as_ref()?;
@@ -703,12 +699,16 @@ impl Preview {
             self.background = Some((view.generation, BackgroundNoteClock::default()));
         }
         let (_, clock) = self.background.as_mut()?;
-        if stood {
+        if frame == NotDescribed::Stood {
             clock.clear();
             return None;
         }
         let condition = view_model::background_condition(status, self.background_sent);
-        clock.seen(condition, now)
+        let note = clock.seen(condition, now);
+        if frame == NotDescribed::Unmasked {
+            return None;
+        }
+        note
     }
 
     /// The note for the picture held, under `row`, from the strip clock of
@@ -742,6 +742,39 @@ impl Preview {
     }
 }
 
+/// Why the frame on screen, or with none the last published one, is not
+/// a frame the background note describes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NotDescribed {
+    /// It is one the note may describe.
+    No,
+    /// A kept frame stands: the note is dropped and its clock cleared.
+    Stood,
+    /// It holds a face without its mask: no note in this pass.
+    Unmasked,
+}
+
+/// From the picture held, else from the last published frame's flags. A
+/// stand is the picture's when one is held; a face without its mask is
+/// taken from either source, since the note speaks of what is sent and the
+/// picture on screen can be older than the status. A stand wins: a stood
+/// frame with an undrawn region carries the unmasked hint too.
+fn not_described(picture: Option<PictureFacts>, status: Option<&Status>) -> NotDescribed {
+    let stood = match picture {
+        Some(picture) => picture.stood,
+        None => status.is_some_and(|status| status.published_stood),
+    };
+    let unmasked = picture.is_some_and(|picture| picture.mask_hint == MaskHint::Unmasked)
+        || status.is_some_and(|status| status.published_unmasked);
+    if stood {
+        NotDescribed::Stood
+    } else if unmasked {
+        NotDescribed::Unmasked
+    } else {
+        NotDescribed::No
+    }
+}
+
 /// Prints the reader's generation and the texture's size and policy only.
 impl std::fmt::Debug for Preview {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -756,7 +789,7 @@ impl std::fmt::Debug for Preview {
 mod tests {
     use super::*;
     use crate::keeper::Replaced;
-    use crate::pipeline::{NeutralCounts, Status, Timing};
+    use crate::pipeline::{NeutralCounts, Timing};
     use garim_capture::Access;
     use garim_core::{FaceLostSetting, Recovery};
     use garim_vcam::SessionState;
@@ -1683,6 +1716,198 @@ mod tests {
         let later = start + Duration::from_millis(10);
         let shown = shown_with(&mut preview, &answers, LIVE, later);
         assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR);
+    }
+
+    const UNMASKED: PictureFacts = hinted(MaskHint::Unmasked);
+
+    /// A loop of `generation` whose effect cannot run and whose last frame
+    /// had a matte: the background note's condition does not hold.
+    fn cannot_run_with_matte(generation: u64) -> LoopView {
+        background_loop(generation, BackgroundState::CannotRun, (true, false), false)
+    }
+
+    #[test]
+    fn an_unmasked_picture_hides_the_background_note_for_that_pass_only() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut preview = blurring();
+        let shown = shown_with(&mut preview, &cannot_run(1, false), BLURRED, at(0));
+        assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR);
+        let shown = shown_with(&mut preview, &cannot_run_with_matte(1), UNMASKED, at(10));
+        assert_eq!(shown.facts.background_note, None);
+        // Inside the hide delay: the clock was not cleared.
+        let shown = shown_with(&mut preview, &cannot_run_with_matte(1), LIVE, at(20));
+        assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR);
+        let shown = shown_with(&mut preview, &cannot_run(1, false), BLURRED, at(30));
+        assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR);
+    }
+
+    #[test]
+    fn an_unmasked_pass_still_feeds_the_background_clock() {
+        let start = Instant::now();
+        let mut preview = blurring();
+        let shown = shown_with(&mut preview, &cannot_run(1, false), LIVE, start);
+        assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR);
+        let fed = start + Duration::from_millis(900);
+        let shown = shown_with(&mut preview, &cannot_run(1, false), UNMASKED, fed);
+        assert_eq!(shown.facts.background_note, None);
+        // Within the hide delay of the pass at 0.9 s, past that of the
+        // first: the note comes from the unmasked pass's feeding.
+        let answers = background_loop(1, BackgroundState::Running, (true, false), false);
+        let later = start + Duration::from_millis(1500);
+        let shown = shown_with(&mut preview, &answers, LIVE, later);
+        assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR);
+    }
+
+    #[test]
+    fn an_unmasked_picture_beside_an_old_no_matte_status_shows_no_background_note() {
+        // The status lags the picture: it still says no matte, and its
+        // published frame is not said to hold a face without its mask.
+        let mut preview = blurring();
+        let shown = shown_with(
+            &mut preview,
+            &cannot_run(1, false),
+            UNMASKED,
+            Instant::now(),
+        );
+        assert_eq!(shown.facts.background_note, None);
+    }
+
+    #[test]
+    fn a_burst_of_unmasked_frames_blanks_the_note_only_while_it_lasts() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let running = |flags| background_loop(1, BackgroundState::Running, flags, false);
+        let mut preview = blurring();
+        let shown = shown_with(&mut preview, &running((false, true)), LIVE, at(0));
+        assert_eq!(shown.facts.background_note, WAITING_BLUR);
+        let shown = shown_with(&mut preview, &running((true, false)), UNMASKED, at(10));
+        assert_eq!(shown.facts.background_note, None);
+        let shown = shown_with(&mut preview, &running((false, false)), BLURRED, at(20));
+        assert_eq!(shown.facts.background_note, WAITING_BLUR);
+        let shown = shown_with(&mut preview, &running((false, true)), BLURRED, at(30));
+        assert_eq!(shown.facts.background_note, WAITING_BLUR);
+    }
+
+    #[test]
+    fn a_hidden_pass_shows_no_background_note_while_the_published_frame_is_unmasked() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        // One status update writes the matte flag with the unmasked one, so
+        // a published frame with a face without its mask had a matte.
+        let published = |published_unmasked| LoopView {
+            generation: 1,
+            status: Some(Status {
+                background: BackgroundState::CannotRun,
+                matte_available: true,
+                background_waiting: false,
+                published_unmasked,
+                ..status()
+            }),
+            ..running()
+        };
+        let mut preview = blurring();
+        let facts = preview.unseen_facts_of(&cannot_run(1, false), at(0));
+        assert_eq!(facts.background_note, CANNOT_RUN_BLUR);
+        let facts = preview.unseen_facts_of(&published(true), at(10));
+        assert_eq!(facts.background_note, None);
+        let facts = preview.unseen_facts_of(&published(false), at(20));
+        assert_eq!(facts.background_note, CANNOT_RUN_BLUR);
+    }
+
+    /// A pin: a stand wins over the unmasked hint it carries.
+    #[test]
+    fn a_stood_picture_with_an_undrawn_region_still_clears_the_clock() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let stood_unmasked = PictureFacts {
+            stood: true,
+            ..UNMASKED
+        };
+        let mut preview = blurring();
+        let shown = shown_with(&mut preview, &cannot_run(1, false), LIVE, at(0));
+        assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR);
+        let shown = shown_with(&mut preview, &cannot_run(1, false), stood_unmasked, at(10));
+        assert_eq!(shown.facts.background_note, None);
+        // Within what would have been the hide delay: the clock is empty.
+        let shown = shown_with(&mut preview, &cannot_run_with_matte(1), LIVE, at(20));
+        assert_eq!(shown.facts.background_note, None);
+    }
+
+    /// A pin: with no picture and neither published flag the note follows
+    /// the status's condition and its hide delay.
+    #[test]
+    fn with_no_picture_and_no_flag_the_status_alone_decides() {
+        let start = Instant::now();
+        let mut preview = blurring();
+        let facts = preview.unseen_facts_of(&cannot_run(1, false), start);
+        assert_eq!(facts.background_note, CANNOT_RUN_BLUR);
+        let inside = start + Duration::from_millis(10);
+        let facts = preview.unseen_facts_of(&cannot_run_with_matte(1), inside);
+        assert_eq!(facts.background_note, CANNOT_RUN_BLUR);
+        let past = start + view_model::MASK_NOTE_HIDE_DELAY;
+        let facts = preview.unseen_facts_of(&cannot_run_with_matte(1), past);
+        assert_eq!(facts.background_note, None);
+    }
+
+    /// A pin: a frame with a matte and no face without its mask keeps the
+    /// note for its hide delay.
+    #[test]
+    fn a_matte_frame_without_an_unmasked_face_keeps_the_notes_tail() {
+        let start = Instant::now();
+        let mut preview = blurring();
+        let shown = shown_with(&mut preview, &cannot_run(1, false), LIVE, start);
+        assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR);
+        let inside = start + Duration::from_millis(10);
+        for picture in [LIVE, BLURRED, UNAVAILABLE] {
+            let shown = shown_with(&mut preview, &cannot_run_with_matte(1), picture, inside);
+            assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR, "{picture:?}");
+        }
+        let past = start + view_model::MASK_NOTE_HIDE_DELAY;
+        let shown = shown_with(&mut preview, &cannot_run_with_matte(1), LIVE, past);
+        assert_eq!(shown.facts.background_note, None);
+    }
+
+    /// A status whose last published frame stood and held a face without
+    /// its mask as given.
+    fn published(stood: bool, unmasked: bool) -> Status {
+        Status {
+            published_stood: stood,
+            published_unmasked: unmasked,
+            ..status()
+        }
+    }
+
+    #[test]
+    fn not_described_reads_the_picture_then_the_published_flags() {
+        let stood_unmasked = PictureFacts {
+            stood: true,
+            ..UNMASKED
+        };
+        let neither = published(false, false);
+        let rows: [(Option<PictureFacts>, Option<Status>, NotDescribed); 11] = [
+            (Some(STOOD), Some(neither), NotDescribed::Stood),
+            (Some(UNMASKED), Some(neither), NotDescribed::Unmasked),
+            (Some(LIVE), Some(neither), NotDescribed::No),
+            (Some(stood_unmasked), Some(neither), NotDescribed::Stood),
+            // A picture held decides a stand; the status does not.
+            (Some(LIVE), Some(published(true, false)), NotDescribed::No),
+            // Either source says a face without its mask.
+            (
+                Some(LIVE),
+                Some(published(false, true)),
+                NotDescribed::Unmasked,
+            ),
+            (None, Some(published(true, false)), NotDescribed::Stood),
+            (None, Some(published(false, true)), NotDescribed::Unmasked),
+            (None, Some(published(true, true)), NotDescribed::Stood),
+            (None, Some(neither), NotDescribed::No),
+            (None, None, NotDescribed::No),
+        ];
+        for (picture, status, expected) in rows {
+            let got = not_described(picture, status.as_ref());
+            assert_eq!(got, expected, "{picture:?} {status:?}");
+        }
     }
 
     #[test]
