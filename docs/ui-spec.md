@@ -279,7 +279,7 @@ so changing the mode never moves the other controls or resizes the window.
 | 마스크 | 마스크 종류: two shape buttons; a divider; 마스크 색상: six swatches; no colour name shown |
 | 모자이크 | 모자이크 크기: 잘게 / 보통 (default) / 크게 |
 | 이모지 | 이모지: six bundled choices, and a seventh tile, 내 그림, for a picture the user chose (shown only while one is held or while 내 그림 is the stored choice; "내 그림으로 가리기", below); no name shown (maintainer, 2026-12-14: "설명텍스트 여기도 제거") |
-| 비활성 | no control: one sentence, "얼굴을 가리지 않아요" |
+| 비활성 | no control: one sentence, "얼굴을 가리지 않아요"; on Windows, while the loop is handed covering on in the choice's place (the window not shown, the session locked, or the tray's icon not confirmed), "지금은 적용되지 않아요" / "Not in effect right now" (#954) |
 
 비활성 switches face covering off (ADR-0004's amendment of 2026-12-13;
 maintainer, 2026-12-13: "가리기 안쓰는 선택지도 필요할 것 같아. 배경만
@@ -507,6 +507,39 @@ names an application only when one may be reading. "쉬는 중 / Resting" is
 the tray's word, not a row of the window. (Entered by the coordinator on
 2026-12-08 under the maintainer's delegation; wording to be reviewed by
 them.)
+
+A chosen setting that is not in effect (Windows; #952, #954; entered by
+the coordinator on 2026-12-24 from the UI lane's design; drafts, wording
+to be reviewed by the maintainer). While Garim cannot confirm its icon is
+in the system tray, the loop is handed the default in place of 비활성 and
+of "show as is" (`privacy-invariants.md`). After one unbroken second of an
+unconfirmed icon the strip says why, on two rows only:
+
+- "Face covered", with 비활성 chosen: "가리는 방식이 비활성이지만, 가림
+  아이콘이 시스템 트레이에 있는지 확인되지 않는 동안에는 적용되지 않아요"
+  / "Cover style is Off, but that isn't in effect while Garim can't
+  confirm its icon is in the system tray". Its place in the strip: after
+  the background note, the mask note and the own picture's two notes
+  about the cover (covers little; missing), ahead of the other own-picture
+  notes, the update sentence and the guide.
+- "Face not found (blur setting)", with "show as is" chosen: "얼굴을 못
+  찾았어요. 가림 아이콘이 시스템 트레이에 있는지 확인되지 않는 동안에는
+  영상을 흐리게 해요" / "No face found. The picture stays blurred while
+  Garim can't confirm its icon is in the system tray", after a background
+  note.
+
+The sentences say "not in effect", never that faces are covered: beside a
+face left without its mask after the hold's first mask, or a face that
+does not count, "covered" could be false. "System tray" / "시스템
+트레이" is Windows 11's own name in Settings and Microsoft's style guide
+(Windows 10's Settings says 알림 영역: a stated cost). Stated limits: on
+the other face-lost rows the slot's short sentence stands alone; right
+after the icon is lost the slot can say "not in effect" while the row
+still says faces are sent uncovered, until the first covered frame; the
+strip can outlast the icon's return by one pass; the sentences were seen
+in tests only (the guest has no camera, so no loop starts there); 125 %
+scale and a Korean Windows were not run. On macOS and Linux nothing is
+replaced and none of this shows.
 
 The background effect's notes (ADR-0028; entered by the coordinator on
 2026-12-11 from the UI lane's design of the window's status slice;
@@ -965,8 +998,24 @@ and dragging it moves the window. The window has the same rounded corners
 | Platform | Top bar, left to right | Closing the window |
 | --- | --- | --- |
 | macOS | the three system window buttons, app name, Settings, Help | Hides the window; Garim stays in the menu bar |
-| Windows, Linux | app name, Settings, Help, Close (×) | Hides the window to the tray (Windows: not built; closing quits Garim today). On Linux no tray is built, and closing quits Garim (found on 2026-12-22: this row said "minimises instead", which the code never did; Linux is paused and its behaviour is not changed here). Where a close quits and an application is known to be reading Garim Camera, the close asks first, as Quit does (section 5); a minimised or hidden window is shown for the question |
+| Windows, Linux | app name, Settings, Help, Close (×) | Hides the window to the tray (Windows: built by #618 on 2026-12-24; while the tray's icon is not known to be there a close quits, as below). On Linux no tray is built, and closing quits Garim (found on 2026-12-22: this row said "minimises instead", which the code never did; Linux is paused and its behaviour is not changed here). Where a close quits and an application is known to be reading Garim Camera, the close asks first, as Quit does (section 5); a minimised or hidden window is shown for the question |
 
+[2026-12-24: the departure below ended with #618. On Windows a close
+hides the window to the tray while the tray's icon is known to be in the
+notification area, and quits while it is not (Explorer gone, a refused
+show or check, and before the window has first said the icon is there):
+a hidden Garim always had an icon when it hid. "Known to be there" means
+the system's shell holds the icon: one in the overflow counts, and Garim
+cannot tell whether the user can see or reach it. A close reads the
+value of an earlier pass, so a loss can be up to about half a second
+late. An icon lost WHILE the window is hidden leaves no icon to reopen
+it until Explorer returns (6.3 s in the guest); a second start of Garim
+shows the window. A hidden window's settings are replaced whatever the
+tray says (`privacy-invariants.md`). A reader's use starts no loop on
+Windows yet (#622). Where the tray library was refused an add it does
+not tell Garim: presence then stays unknown until Garim is started
+again. Seen in the Windows 11 ARM64 guest on the x64 build; not tried: a
+hung Explorer, Windows 10, a real PC.]
 On Windows, until Garim can know that its icon is in the notification area
 (the tray's second step), closing the window quits although a tray exists;
 macOS is unaffected. A temporary departure from the row above (the
