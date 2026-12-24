@@ -173,20 +173,14 @@ pub(crate) fn start(_: Ready, trace: &Trace) -> Result<Started, StageError> {
     // with one `CoUninitialize` on this thread.
     let entered = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if entered.is_err() {
-        tracing::warn!(
-            hr = format_args!("{:#010x}", entered.0),
-            "CoInitializeEx failed"
-        );
+        tracing::warn!(hr = ?entered, "CoInitializeEx failed");
         return Err(other());
     }
     trace.note(Step::EnterApartment);
     // SAFETY: `Ready` proves the libraries are loaded; a success is paired
     // with one `MFShutdown` on this thread.
     if let Err(error) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) } {
-        tracing::warn!(
-            hr = format_args!("{:#010x}", error.code().0),
-            "MFStartup failed"
-        );
+        tracing::warn!(hr = ?error.code(), "MFStartup failed");
         // SAFETY: pairs the successful `CoInitializeEx` above.
         unsafe { CoUninitialize() };
         trace.note(Step::LeaveApartment);
@@ -499,10 +493,7 @@ fn native_types(_: Ready, reader: &IMFSourceReader) -> Vec<IMFMediaType> {
 
 /// `ActivateObject`'s error as a capture error.
 fn activation_error(error: &::windows::core::Error) -> StageError {
-    tracing::warn!(
-        hr = format_args!("{:#010x}", error.code().0),
-        "camera activation failed"
-    );
+    tracing::warn!(hr = ?error.code(), "camera activation failed");
     if error.code() == E_ACCESSDENIED {
         capture(CaptureErrorKind::Permission)
     } else {

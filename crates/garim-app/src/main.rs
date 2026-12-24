@@ -1351,6 +1351,9 @@ mod tests {
         ("garim-capture/windows/owner.rs", "?cause", 3),
         // `garim_core::Stage`: fieldless, or `Capture` with a fieldless `CaptureErrorKind`.
         ("garim-capture/windows/owner.rs", "error=?error.stage", 1),
+        // `windows_result::HRESULT`: a number; its `Debug` prints `HRESULT(0x8007000E)`. Never `?error`: that type carries the system's message.
+        ("garim-capture/windows/owner.rs", "hr=?entered", 1),
+        ("garim-capture/windows/owner.rs", "hr=?error.code()", 2),
         // `ReadFailure`: `Failed` (an `isize` code and a `bool`), `NotSubmitted` or `NoAnswer`.
         ("garim-vcam/macos/setup.rs", "?why", 1),
     ];
