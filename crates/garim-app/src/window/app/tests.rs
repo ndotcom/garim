@@ -1831,7 +1831,7 @@ fn a_close_hides_on_windows_while_the_tray_is_present() {
     let told = run
         .app
         .keeper
-        .wait_for_view(|view| view.replaced.covering, 100);
+        .wait_for_view(|view| view.replaced.covering_off, 100);
     assert!(
         told.is_some(),
         "the keeper was not told the window is hidden"
