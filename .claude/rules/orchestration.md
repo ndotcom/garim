@@ -253,19 +253,25 @@ error, not a failing test.
     commands and their results, and the head;
   - then `gh pr merge <n> --squash --admin`, and nothing else is merged
     that way.
-  As tried on 2026-12-22 (#920, #923): the repository's ruleset refuses
-  it ("Repository rule violations found: Required status check "ci-ok" is
-  failing"): its bypass list does not include the administrator, and no
-  agent changes a ruleset. Until the maintainer has added that bypass, a
-  pull request in this state waits: a fresh run comes when main moves
-  (`gh pr update-branch`), never a third request of the same job.
+  On 2026-12-22 (#920, #923) the repository's ruleset refused it
+  ("Repository rule violations found: Required status check "ci-ok" is
+  failing"): its bypass list did not include the administrator. On
+  2026-12-24 the maintainer had that bypass added, for pull requests
+  only (asked how it is set and whether an agent can set it by CLI, and
+  told that it can but that they should: "네가 해"): the ruleset
+  `main: pull request, CI, no force-push, no deletion` lists
+  "Repository admin" with the mode "for pull requests only"; its rules
+  and the two tag rulesets were not changed. First used for #939 that
+  day. That one change was made by the coordinator on that word; it is
+  not a leave to change a ruleset again.
 - This Mac is not registered as a runner (the repository is public;
   maintainer, 2026-12-03).
 - It does not reach the release workflows: their macOS jobs sign and
   notarise with secrets that exist only there, so a run without a runner
   is re-requested and waited for.
 - Outside this case `--admin` is not used, and no protection setting of
-  the repository is changed by an agent.
+  the repository is changed by an agent without the maintainer's word
+  for that change.
 
 ## The rules are binding
 
