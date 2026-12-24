@@ -559,12 +559,22 @@ such a face blanks the note for the burst's length, in the strip and,
 window shown, the tray's sentence; and for under a second after a bare
 showing the strip can keep the sentence for a face shown without its mask
 over a whole-blurred picture in which every face is masked (it
-over-warns; a later change binds the order to the picture on screen).
+over-warns). Since #963 the order is bound to what is true (the picture
+shows such a face; else the background note's reason held in this pass;
+else the one true last keeps the line), and that over-warning remains
+only while the background model runs, where a lone frame without a
+matte raises no background note. The note for a face shown without its
+mask is said once such a face has shown for a second in all (showings
+less than ten seconds apart are summed) and for up to a second after it
+last showed (`privacy-invariants.md`, the sentence of 2026-12-25).
 
 - It changes three rows only: "Face covered", "Nobody in the picture" and
   "Face not found (blur setting)". There the note's sentence replaces the
-  row's strip, above every mask note but the one for a face shown without
-  its mask, and the guide (the strip is the one surface that says such a
+  row's strip, above every mask note, except the note for a face shown
+  without its mask: that note comes first while the picture on screen
+  shows such a face, and after it for as long as the reason for the
+  background note has not been seen again since (#963, 2026-12-25); and
+  above the guide (the strip is the one surface that says such a
   face shows, `privacy-invariants.md`; the tray still reads the background
   note); the row, its badge,
   the picture and the action do not change.
