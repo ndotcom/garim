@@ -153,3 +153,31 @@ a window that cannot open; the narrow step, if it goes wrong, fails one
 library load, which ends in the neutral frame. It is recorded as later
 hardening (OBS's set first), for when a machine with a real graphics
 driver can run the window.
+
+[2026-12-24: closed as not taken, for a stronger reason than the one
+above (the Windows lane's plan, read against the release build's own
+import listing): `OPENGL32.dll` and nine other libraries that are not
+"known DLLs" (msimg32, uiautomationcore, wtsapi32, crypt32, comctl32,
+dwmapi, imm32, uxtheme, bcryptprimitives) are in the host's IMPORT TABLE.
+Windows binds them before `main` runs, the application's directory first;
+neither `SetDefaultDllDirectories` nor a preload from System32 (what Qt
+and ANGLE do for a load by name) can change where they come from. Only
+delay-loading each and loading it from System32 before first use would
+(as the host does for three Media Foundation libraries), and whoever can
+write the directory can replace the executable itself. The protection is
+the installation directory's access list, which Setup checks. Microsoft's
+own triage ("Triaging a DLL planting vulnerability", MSRC, 4 April 2018,
+https://www.microsoft.com/en-us/msrc/blog/2018/04/triaging-a-dll-planting-vulnerability
+, read by a worker of the Windows lane on 2026-12-24) treats a planted
+library in a trusted application directory as a defence-in-depth issue
+"that will be considered for updates in future versions only", and one in
+an untrusted directory as "vNext consideration". Projects read at the
+source disagree: Chromium restricts its sandboxed children process-wide;
+Qt and ANGLE pin opengl32 to System32 for the load by name; SDL, GLFW,
+Firefox's WGL and glutin load by name and accept the application's
+directory; OBS's `SetDefaultDllDirectories` broke third-party DirectShow
+filters registered by a bare name. Stated limit, for the release notes: a
+copy of Garim run from a folder that others can write is as trustworthy
+as that folder. The delay-load route, if wanted, is its own amendment
+after 0.1.0. Entered by the coordinator; wording to be reviewed by the
+maintainer.]
