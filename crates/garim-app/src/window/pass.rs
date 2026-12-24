@@ -2390,8 +2390,8 @@ mod tests {
         LoopView {
             generation,
             replaced: Replaced {
-                covering: true,
-                face_lost: false,
+                covering_off: true,
+                show_as_is: false,
             },
             ..running()
         }
@@ -2475,7 +2475,7 @@ mod tests {
             passes.start + SECOND * 2,
         );
         assert!(shown.facts.tray_unconfirmed);
-        assert!(shown.facts.replaced.covering);
+        assert!(shown.facts.replaced.covering_off);
     }
 
     #[test]
@@ -2523,7 +2523,7 @@ mod tests {
             passes.start + Duration::from_millis(1600),
         );
         assert!(shown.facts.tray_unconfirmed, "premise: the reason");
-        assert!(!shown.facts.replaced.covering);
+        assert!(!shown.facts.replaced.covering_off);
     }
 
     /// The blurred face-lost row says why through the pass once the tray
@@ -2532,8 +2532,8 @@ mod tests {
     fn the_blurred_row_says_why_through_the_pass() {
         let view = LoopView {
             replaced: Replaced {
-                covering: false,
-                face_lost: true,
+                covering_off: false,
+                show_as_is: true,
             },
             ..running()
         };
@@ -2559,8 +2559,8 @@ mod tests {
         assert_eq!(passes.covered(1600), NOT_IN_EFFECT, "premise");
         let view = LoopView {
             replaced: Replaced {
-                covering: true,
-                face_lost: true,
+                covering_off: true,
+                show_as_is: true,
             },
             ..covering_replaced(1)
         };

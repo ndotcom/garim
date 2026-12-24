@@ -1806,7 +1806,7 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
         // Speaks of the picture, so only on the row whose picture is the
         // blurred one; the face-lost setting is replaced only from "show as
         // is" (`keeper::effective`).
-        Row::FaceNotFoundBlurred if facts.tray_unconfirmed && facts.replaced.face_lost => {
+        Row::FaceNotFoundBlurred if facts.tray_unconfirmed && facts.replaced.show_as_is => {
             plain(BLURRED_KEPT_STRIP_ID)
         }
         Row::FaceNotFoundBlurred => plain("state-strip-face-lost-blurred"),
@@ -1843,7 +1843,7 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
                 })
             })
             .or_else(|| {
-                (facts.tray_unconfirmed && facts.replaced.covering)
+                (facts.tray_unconfirmed && facts.replaced.covering_off)
                     .then(|| Message::plain(OFF_NOT_IN_EFFECT_STRIP_ID))
             })
             .or_else(|| own(row))
@@ -4318,11 +4318,16 @@ mod tests {
     const BLURRED_KEPT: Option<&str> = Some(BLURRED_KEPT_STRIP_ID);
 
     /// `facts` with the given bits and the tray unconfirmed or not.
-    fn replaced(facts: Facts, covering: bool, face_lost: bool, tray_unconfirmed: bool) -> Facts {
+    fn replaced(
+        facts: Facts,
+        covering_off: bool,
+        show_as_is: bool,
+        tray_unconfirmed: bool,
+    ) -> Facts {
         Facts {
             replaced: crate::keeper::Replaced {
-                covering,
-                face_lost,
+                covering_off,
+                show_as_is,
             },
             tray_unconfirmed,
             ..facts

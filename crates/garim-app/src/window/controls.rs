@@ -225,7 +225,7 @@ const OFF_SEGMENT: usize = 3;
 const OFF_NOTE_ID: &str = "controls-off-note";
 
 /// The sentence the middle slot holds under 비활성 while the loop covers in
-/// place of the user's Off (`keeper::Replaced::covering`): the choice stays
+/// place of the user's Off (`keeper::Replaced::covering_off`): the choice stays
 /// selected and the sentence says it is not in effect.
 const OFF_NOT_IN_EFFECT_ID: &str = "controls-off-note-not-in-effect";
 
@@ -430,7 +430,7 @@ pub(crate) struct ControlsOutput {
 /// window's side margins, showing `user` with covering as `covering` (under
 /// `Off` the 비활성 segment is chosen and the slot holds its sentence, which
 /// says the choice is not in effect while `replaced`: the running loop was
-/// handed covering on in its place, `keeper::Replaced::covering`), and
+/// handed covering on in its place, `keeper::Replaced::covering_off`), and
 /// says what the user did; never touches the settings it does not show.
 /// `has_segmenter` says whether the background
 /// model is usable: without it 흐림 and 이미지 cannot be chosen.
@@ -443,7 +443,7 @@ pub(crate) struct ControlsOutput {
 pub(crate) fn controls(
     ui: &mut Ui,
     strings: &Strings,
-    (user, covering, replaced): (&UserSettings, Covering, bool),
+    (user, replaced, covering): (&UserSettings, bool, Covering),
     emoji_row: (&mut EmojiPictures, &OwnRow),
     has_segmenter: bool,
     can_pick: bool,
@@ -479,7 +479,7 @@ pub(crate) fn controls(
         ui,
         strings,
         slot,
-        (&mut next, now_covering, replaced),
+        (&mut next, replaced, now_covering),
         emoji_row,
     );
     let background_row = Rect::from_min_size(
@@ -696,7 +696,7 @@ fn middle_control(
     ui: &mut Ui,
     strings: &Strings,
     slot: Rect,
-    (next, covering, replaced): (&mut UserSettings, Covering, bool),
+    (next, replaced, covering): (&mut UserSettings, bool, Covering),
     emoji_row: (&mut EmojiPictures, &OwnRow),
 ) -> Option<OwnAsk> {
     if covering != Covering::On {
