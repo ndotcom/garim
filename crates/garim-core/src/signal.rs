@@ -22,9 +22,9 @@ pub enum PersonSignal {
 /// covered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Covering {
-    /// Every found face is covered (but for the candidate rule's exception,
-    /// ADR-0004's amendment of 2026-12-20); the default, and what every
-    /// start begins with.
+    /// Every found face that counts is covered (a face that does not count
+    /// yet is not, ADR-0004's second amendment of 2026-12-20); the default,
+    /// and what every start begins with.
     #[default]
     On,
     /// The user chose to cover no face: every output but `Neutral` becomes
@@ -77,20 +77,26 @@ pub(crate) const STAND_WITH_OTHERS: Duration = Duration::from_secs(1);
 /// that flickers does not flicker the picture (Garim's own value; the plan's
 /// precedent paragraph: OBS's noise gate hold, WebRTC's VAD hangover).
 pub(crate) const MINIMUM_STAND: Duration = Duration::from_millis(300);
-/// A face drawn blurred after it was shown masked stays untrusted at least
-/// this long (Garim's own value, the same precedents).
-pub(crate) const BLUR_DWELL: Duration = Duration::from_millis(300);
+/// After a face shown masked lost its mask in a live plan, it gets no mask
+/// slot and no landmark run for this long, so that its mask does not come
+/// and go (Garim's own value, the same precedents: OBS's noise gate hold,
+/// WebRTC's VAD hangover).
+pub(crate) const MASK_OFF_DWELL: Duration = Duration::from_millis(300);
 
 /// The cover policy's decision for one frame (ADR-0004).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PolicyOutput {
-    /// Every detected face is covered, except the first detection of a
-    /// track that is not confirmed (the first the cover policy has taken in
-    /// since it was last made anew) beside a detected confirmed face (the
-    /// candidate rule, ADR-0004's amendment of 2026-12-20).
+    /// Every detected face that counts is covered: its record is confirmed
+    /// (the tracker confirmed its track, or it took confirmation by place
+    /// from a remembered or held confirmed face), or it was made while the
+    /// run's exemption was open: from the start, or from a capture silence,
+    /// up to and including the frame in which a confirmed record is next
+    /// detected; a silence does not give it to a record made before it
+    /// (ADR-0004's second amendment of 2026-12-20). A detected face that
+    /// does not count yet has no region.
     Covered,
-    /// A face was lost briefly; the cover is held at the predicted position,
-    /// enlarged (except a record the candidate rule releases).
+    /// A face that counts was lost briefly; the cover is held at the
+    /// predicted position, enlarged.
     Holding,
     /// A person is present but the face stayed lost; output follows the
     /// setting.

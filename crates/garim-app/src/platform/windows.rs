@@ -11,11 +11,45 @@
 //!   is shown and at each refresh.
 //! - A left click opens the window; a right click opens the menu, whose
 //!   ids and order are shared with macOS (`tray_menu`).
-//! - Windows does not tell whether the icon is on screen in a way Garim
-//!   can trust, so the presence is `Unknown` and closing the window
-//!   quits. What can be seen (whether the last show took, whether the
-//!   shell reports the icon's place) is logged as two booleans when it
-//!   changes.
+//! - Windows tells whether it holds the icon only by answering a change of
+//!   it: the presence is `Present` while the newest show took and the
+//!   newest answer since (each refresh sets the tooltip again and reads the
+//!   answer) was not a refusal, and `Unknown` otherwise, so closing the
+//!   window hides it only behind an icon the shell confirmed at most one
+//!   probe period ago. The two facts are logged as two booleans when they
+//!   change.
+//!
+//! Limits of that: Garim does not show its window by itself when the icon
+//! is lost while the window is hidden. The icon comes back when Explorer
+//! returns and tray-icon adds it again; if that fails, only starting Garim
+//! again shows the window. An icon in the overflow counts as present (see
+//! `presence`), also where the user has switched the overflow's button off
+//! and it cannot be reached; starting Garim again shows the window there
+//! too. A camera loop that an application reading Garim Camera keeps
+//! goes on while the window is hidden and while the icon is lost. A
+//! reader starts no new loop on Windows (reader demand is off,
+//! `crate::platform::reader_demand`); where it does, new starts wait for
+//! the icon. While this answers anything but `Present` the keeper hands a
+//! loop the replaced settings ("show as is" becomes the strong blur,
+//! covering off becomes on), also for a window that is shown, and the
+//! window says so.
+//!
+//! What that leaves:
+//!
+//! - An accepted probe gives `Present` again only when the last show took;
+//!   `TrayState::show` retries a refused view every half `TRAY_POLL`.
+//! - tray-icon adds the icon when it is made and again only when the
+//!   taskbar is re-created, and tells Garim of neither result. So when the
+//!   first add is refused while Explorer runs, or that later add fails, the
+//!   presence stays `Unknown` until Garim is started again: the two
+//!   settings send the default and a close quits.
+//! - One refused probe makes it `Unknown` for at least one probe period,
+//!   in which a close quits instead of hiding.
+//! - An icon lost since the last probe still reads `Present` until the
+//!   next probe (the refresh runs at most once per half `TRAY_POLL`, and a
+//!   close reads the value of an earlier pass): for that long a shown
+//!   window keeps the user's settings, and a close hides the window with
+//!   no icon; starting Garim again shows it.
 //!
 //! The address opener: one `ShellExecuteW` with the "open" verb,
 //! between `CoInitializeEx` and `CoUninitialize`, on a short-lived thread
@@ -53,6 +87,14 @@
 //! second. Any other failure to make the event ends the watch, and there
 //! is then no activation until Garim is started again. Nothing waits for
 //! the thread: dropping the watch sets its stop event and returns.
+//!
+//! The update event ([`update_event`]): made from the same pieces under a
+//! fresh name for each pressed install; a taken name is refused at once
+//! rather than waited for, the thread calls back once and ends, and
+//! dropping it waits for the thread so the name is free afterwards.
+//! Setup's command line ([`setup_command`]) needs no `unsafe`. The
+//! Program Files folder ([`program_files_dir`]) is one `RegGetValueW` for
+//! a string, into a bounded buffer.
 
 use std::iter;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -76,7 +118,10 @@ use windows_sys::Win32::System::Com::{
 use windows_sys::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE,
 };
-use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::Win32::System::Registry::{
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
+    RegGetValueW,
+};
 use windows_sys::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSFreeMemory, WTSINFOEXW,
     WTSQuerySessionInformationW, WTSSessionInfoEx,
@@ -85,8 +130,8 @@ use windows_sys::Win32::System::StationsAndDesktops::{
     GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForMultipleObjects,
-    WaitForSingleObject,
+    CREATE_DEFAULT_ERROR_MODE, CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -154,24 +199,63 @@ impl Icons {
     }
 }
 
-/// What was last observed of the icon, logged when it changes: whether
-/// the last show took, and whether the shell reported the icon's place.
-/// Two optional booleans ("not yet seen" is logged as none) under a fixed
-/// message, and nothing else, never the sentence.
+/// What the last show and the last probe of the icon came to, logged when
+/// it changes: two optional booleans ("not yet seen" is logged as none)
+/// under a fixed message, and nothing else, never the sentence.
+///
+/// A refused change of the icon is read as a lost icon, as System Informer
+/// reads a failed modify ("Explorer probably died and we lost our icon",
+/// `SystemInformer/notifico.c` L1318-1323 at 35c940a8). System Informer
+/// then adds the icon again at once; Garim leaves that to tray-icon's
+/// handler for the taskbar's re-creation. That a modify's answer says
+/// whether the shell holds the icon is what LibreHardwareMonitor relies
+/// on: it reads a successful modify as "the icon exists" before it tries
+/// to add (`LibreHardwareMonitor.Windows.Forms/UI/NotifyIconAdv.cs`
+/// L567-584 at 9e2d677c). It reads no answer of a modify of an icon it
+/// believes created (L587-590), so reading a refusal as "lost" rests on
+/// System Informer alone.
+/// The icon's rectangle is not used: Qt's source notes that
+/// `Shell_NotifyIconGetRect` answers S_FALSE for an icon in the overflow
+/// on Windows 10 (`qwindowssystemtrayicon.cpp` L316-337 at 91a3d8b3), so
+/// such an icon would read lost; Microsoft calls it "active, but not
+/// visible in the notification area" ("Notification area"), and it counts.
 #[derive(Default)]
 struct Signals {
+    /// Whether the newest show took (the icon and the tooltip).
     took: Option<bool>,
-    rect: Option<bool>,
+    /// The newest verdict on "the shell holds the icon": after a show,
+    /// whether it took; after a probe, the probe's answer.
+    held: Option<bool>,
 }
 
 impl Signals {
-    fn observe(&mut self, took: Option<bool>, rect: Option<bool>) {
-        let next = Signals {
-            took: took.or(self.took),
-            rect: rect.or(self.rect),
-        };
-        if (next.took, next.rect) != (self.took, self.rect) {
-            tracing::info!(took = ?next.took, rect = ?next.rect, "tray icon observed");
+    fn observe_show(&mut self, took: bool) {
+        self.observe(Signals {
+            took: Some(took),
+            held: Some(took),
+        });
+    }
+
+    fn observe_probe(&mut self, ok: bool) {
+        self.observe(Signals {
+            took: self.took,
+            held: Some(ok),
+        });
+    }
+
+    /// `Present` only while both are true; never `Absent`, since a refusal
+    /// does not say that the system has no tray host.
+    fn presence(&self) -> TrayPresence {
+        if self.took == Some(true) && self.held == Some(true) {
+            TrayPresence::Present
+        } else {
+            TrayPresence::Unknown
+        }
+    }
+
+    fn observe(&mut self, next: Signals) {
+        if (next.took, next.held) != (self.took, self.held) {
+            tracing::info!(took = ?next.took, held = ?next.held, "tray icon observed");
             *self = next;
         }
     }
@@ -188,6 +272,10 @@ struct WinTray {
     glyph: Glyph,
     events: mpsc::Receiver<TrayEvent>,
     signals: Signals,
+    /// The tooltip text of the newest `show` call, as it was passed to the
+    /// tray (cut by `tray_texts`); what `refresh` sets again. `None`
+    /// before the first show.
+    tooltip: Option<String>,
 }
 
 /// Builds the icon. A failure is logged once, as its kind only.
@@ -232,6 +320,7 @@ fn build(
         glyph,
         events,
         signals: Signals::default(),
+        tooltip: None,
     }))
 }
 
@@ -272,9 +361,11 @@ impl TrayHandle for WinTray {
         }
         let (tooltip, line) = tray_texts(&shown.sentence);
         let tip = self.tray.set_tooltip(Some(tooltip));
+        // Kept whether or not it took: it is the text `refresh` probes with.
+        self.tooltip = Some(tooltip.to_owned());
         self.state.set_text(line);
         let took = icon.is_ok() && tip.is_ok();
-        self.signals.observe(Some(took), None);
+        self.signals.observe_show(took);
         took
     }
 
@@ -282,20 +373,37 @@ impl TrayHandle for WinTray {
         self.events.try_iter().collect()
     }
 
+    /// `Present` while the newest show took and the newest probe since (a
+    /// change of the tooltip), if any, was accepted; `Unknown` otherwise.
+    /// That is all `Present` rests on here: the shell holds the icon, not
+    /// that anyone sees it. An icon in the overflow counts, also one behind
+    /// an overflow button the user has switched off, which nobody can
+    /// reach. One refusal reads `Unknown` until the next success. The value
+    /// is as old as the last refresh, and a close, handled before a pass's
+    /// tray work, reads the value of an earlier pass.
     fn presence(&self) -> TrayPresence {
-        TrayPresence::Unknown
+        self.signals.presence()
     }
 
     /// Follows the taskbar's theme: a changed reading sets the glyph's
     /// other icon, and is recorded only once that took, so a refused one
     /// is set again at the next refresh.
+    ///
+    /// Then probes: it sets the newest show's tooltip again and records
+    /// whether the shell took it (nothing before the first show). This
+    /// also writes the newest tooltip again after Explorer returns, since
+    /// tray-icon re-adds its icon only with a tooltip whose set succeeded.
+    /// A hung Explorer blocks the probe as it blocks a show.
     fn refresh(&mut self) {
         let read = theme_of(read_taskbar_value());
         if read != self.theme {
             let set = self.tray.set_icon(Some(self.icons.of(self.glyph, read)));
             self.theme = next_theme(self.theme, read, set.is_ok());
         }
-        self.signals.observe(None, Some(self.tray.rect().is_some()));
+        if let Some(text) = &self.tooltip {
+            let held = self.tray.set_tooltip(Some(text)).is_ok();
+            self.signals.observe_probe(held);
+        }
     }
 }
 
@@ -722,6 +830,143 @@ fn wait_for_signals(event: OwnedHandle, stop: &OwnedHandle, opened_again: &dyn F
     }
 }
 
+/// The update event's side here (`super::UpdateEvent` holds the contract):
+/// the event and the thread that waits on it. Dropping it sets the stop
+/// and waits for the thread, which closes the event as it ends, so the
+/// name is free once the drop returns.
+pub(super) struct UpdateWatch {
+    stop: OwnedHandle,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for UpdateWatch {
+    fn drop(&mut self) {
+        // SAFETY: `self.stop` is the live stop event, owned here until the
+        // end of this call; setting it only signals it.
+        let set = unsafe { SetEvent(self.stop.as_raw_handle()) };
+        if set == 0 {
+            // The thread would never wake: it is left to end with the
+            // process rather than waited for.
+            tracing::warn!("the update event's thread could not be told to stop");
+            return;
+        }
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::error!("the update event's thread panicked");
+        }
+    }
+}
+
+/// Makes the event `name` new (a name any object already holds is
+/// refused: Setup must set Garim's own event, never one another program
+/// made first) and starts "garim-update-event", which calls `on_signal`
+/// once when the event is set and then ends, or ends on the stop.
+pub(super) fn update_event(
+    name: &str,
+    on_signal: Box<dyn Fn() + Send>,
+) -> std::io::Result<UpdateWatch> {
+    let event = match make_event(name) {
+        Made::Ours(event) => event,
+        Made::Taken => return Err(std::io::ErrorKind::AlreadyExists.into()),
+        Made::Failed => return Err(std::io::Error::other("the update event could not be made")),
+    };
+    let stop = stop_event().ok_or_else(|| std::io::Error::other("no stop event"))?;
+    let thread_stop = stop.try_clone()?;
+    let thread = std::thread::Builder::new()
+        .name("garim-update-event".to_owned())
+        .spawn(move || wait_for_one_signal(&event, &thread_stop, &*on_signal))?;
+    Ok(UpdateWatch {
+        stop,
+        thread: Some(thread),
+    })
+}
+
+/// Waits on the stop and on `event`; calls `on_signal` once if `event`
+/// was set first. The stop is index 0, so with both set nothing is called.
+fn wait_for_one_signal(event: &OwnedHandle, stop: &OwnedHandle, on_signal: &dyn Fn()) {
+    let handles = [stop.as_raw_handle(), event.as_raw_handle()];
+    // SAFETY: both handles are live for the whole call (borrowed from the
+    // thread's own values), the count is the array's length, and the call
+    // only waits on them.
+    let woke = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+    if woke == WAIT_OBJECT_0 + 1 {
+        if catch_unwind(AssertUnwindSafe(on_signal)).is_err() {
+            tracing::error!("the update event's callback panicked");
+        }
+    } else if woke != WAIT_OBJECT_0 {
+        tracing::warn!("the update event's wait failed; it ends");
+    }
+}
+
+/// Setup's command line (`super::start_setup` holds the contract), built
+/// apart from the start so a test can add its own marker to it.
+pub(super) fn setup_command(
+    path: &std::path::Path,
+    event: &str,
+    host_pid: u32,
+) -> std::process::Command {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::Stdio;
+    let mut command = std::process::Command::new(path);
+    command
+        .args(super::SETUP_QUIET)
+        .arg(format!("/GARIMUPDATE={event}"))
+        .arg(format!("/GARIMHOST={host_pid}"))
+        // Not this process's error mode, which `harden` set to keep error
+        // reports from holding its memory: Setup is another program.
+        .creation_flags(CREATE_DEFAULT_ERROR_MODE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // The update directory is not left as Setup's working directory, so
+    // nothing holds it open and nothing resolves against it.
+    if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("windir")) {
+        command.current_dir(std::path::PathBuf::from(root).join("System32"));
+    }
+    command
+}
+
+/// The longest Program Files path read, in UTF-16 units with its NUL; a
+/// longer value is not read.
+const PROGRAM_FILES_UNITS: usize = 1024;
+
+/// The 64-bit Program Files folder, from the value `ProgramFilesDir` under
+/// `HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion` (the
+/// 64-bit view, so an x64 build under emulation on ARM64 reads the same
+/// folder as a native one); `None` when it cannot be read as a string that
+/// fits, or is not an absolute path.
+pub(super) fn program_files_dir() -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt as _;
+    let subkey = wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion");
+    let name = wide("ProgramFilesDir");
+    let mut buffer = [0u16; PROGRAM_FILES_UNITS];
+    let mut size = u32::try_from(size_of_val(&buffer)).ok()?;
+    // SAFETY: both names are locals, NUL-terminated, and outlive the call,
+    // which only reads them; `buffer` is a local of exactly `size` bytes,
+    // and the call writes at most that many (it answers `ERROR_MORE_DATA`
+    // rather than write more); `RRF_RT_REG_SZ` refuses any value that is
+    // not a string; the type pointer is null, which the call allows.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+            null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &raw mut size,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let written = buffer.get(..size as usize / 2)?;
+    let units = written.split(|unit| *unit == 0).next()?;
+    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(units));
+    path.is_absolute().then_some(path)
+}
+
 /// One look at the current session for the lock watch: locked, unlocked,
 /// or no answer (the call failed, or its reply was short, of another
 /// level, or neither locked nor unlocked).
@@ -853,24 +1098,126 @@ mod tests {
         assert!(!station_is_visible(Some(!VISIBLE)));
     }
 
+    #[test]
+    fn presence_is_unknown_until_a_show_took() {
+        let mut signals = Signals::default();
+        assert_eq!(signals.presence(), TrayPresence::Unknown);
+        signals.observe_show(true);
+        assert_eq!(signals.presence(), TrayPresence::Present);
+    }
+
+    #[test]
+    fn a_show_that_did_not_take_reads_unknown_even_after_a_good_probe() {
+        let mut signals = Signals::default();
+        signals.observe_show(false);
+        assert_eq!(signals.presence(), TrayPresence::Unknown);
+        signals.observe_probe(true);
+        assert_eq!(signals.presence(), TrayPresence::Unknown);
+    }
+
+    #[test]
+    fn a_refused_probe_reads_unknown_until_the_next_success() {
+        let mut signals = Signals::default();
+        signals.observe_show(true);
+        signals.observe_probe(false);
+        assert_eq!(signals.presence(), TrayPresence::Unknown);
+        signals.observe_probe(true);
+        assert_eq!(signals.presence(), TrayPresence::Present);
+        signals.observe_probe(false);
+        signals.observe_show(true);
+        assert_eq!(signals.presence(), TrayPresence::Present);
+    }
+
+    #[test]
+    fn a_probe_accepted_after_a_refused_show_is_still_unknown() {
+        let mut signals = Signals::default();
+        signals.observe_show(true);
+        signals.observe_probe(true);
+        assert_eq!(signals.presence(), TrayPresence::Present, "premise");
+        signals.observe_show(false);
+        assert_eq!(signals.presence(), TrayPresence::Unknown);
+        signals.observe_probe(true);
+        assert_eq!(signals.presence(), TrayPresence::Unknown);
+    }
+
     /// One line per change, carrying the two booleans; no line while
     /// nothing changes.
     #[test]
     fn the_signals_are_logged_once_per_change() {
         let mut signals = Signals::default();
-        let first = crate::test_log::captured(|| signals.observe(Some(true), None));
+        let first = crate::test_log::captured(|| signals.observe_show(true));
         assert!(first.contains("tray icon observed"), "{first}");
         assert!(first.contains("took=Some(true)"), "{first}");
-        assert!(first.contains("rect=None"), "{first}");
+        assert!(first.contains("held=Some(true)"), "{first}");
         let same = crate::test_log::captured(|| {
-            signals.observe(Some(true), None);
-            signals.observe(None, None);
+            signals.observe_show(true);
+            signals.observe_probe(true);
         });
         assert!(same.is_empty(), "{same}");
-        let rect = crate::test_log::captured(|| signals.observe(None, Some(false)));
-        assert!(rect.contains("took=Some(true)"), "{rect}");
-        assert!(rect.contains("rect=Some(false)"), "{rect}");
-        assert_eq!(rect.lines().count(), 1, "{rect}");
+        let refused = crate::test_log::captured(|| signals.observe_probe(false));
+        assert!(refused.contains("took=Some(true)"), "{refused}");
+        assert!(refused.contains("held=Some(false)"), "{refused}");
+        assert_eq!(refused.lines().count(), 1, "{refused}");
+        let mut fresh = Signals::default();
+        let failed = crate::test_log::captured(|| fresh.observe_show(false));
+        assert!(failed.contains("took=Some(false)"), "{failed}");
+        assert!(failed.contains("held=Some(false)"), "{failed}");
+    }
+
+    /// `show` and `refresh` feed the signals, and `refresh` probes with the
+    /// tooltip rather than the icon's rectangle; `show` keeps that tooltip,
+    /// without which `refresh` would never probe and the presence would
+    /// stay as the last show left it. Read from the source before the test
+    /// module, by lines, with either line ending; the needles are assembled
+    /// with `concat!` so this test's own text does not count.
+    #[test]
+    fn show_and_refresh_feed_the_signals() {
+        for ending in ["\n", "\r\n"] {
+            let text = include_str!("windows.rs")
+                .replace("\r\n", "\n")
+                .replace('\n', ending);
+            let lines: Vec<&str> = text.lines().collect();
+            let end = lines
+                .iter()
+                .position(|l| *l == concat!("#[cfg(", "test)]"))
+                .unwrap_or(lines.len());
+            let lines = &lines[..end];
+            let body = |head: &str| -> String {
+                let impl_line = concat!("impl TrayHandle for ", "WinTray {");
+                let Some(from) = lines.iter().position(|l| *l == impl_line) else {
+                    panic!("windows.rs has no line `{impl_line}`");
+                };
+                let Some(start) = lines[from..].iter().position(|l| l.starts_with(head)) else {
+                    panic!("the impl has no line starting with `{head}`");
+                };
+                let start = from + start;
+                let Some(length) = lines[start..].iter().position(|l| *l == "    }") else {
+                    panic!("`{head}` has no line that is exactly four spaces and `}}`");
+                };
+                lines[start..start + length].join("\n")
+            };
+            let refresh = body(concat!("    fn ", "refresh("));
+            assert!(refresh.contains(concat!("set_tooltip", "(")), "{refresh}");
+            assert!(
+                refresh.contains(concat!("set_tooltip", "(Some(text)).is_ok()")),
+                "{refresh}"
+            );
+            assert!(refresh.contains(concat!("observe_probe", "(")), "{refresh}");
+            assert!(!refresh.contains(concat!("rect", "(")), "{refresh}");
+            let show = body(concat!("    fn ", "show("));
+            assert!(show.contains(concat!("observe_show", "(took)")), "{show}");
+            // A show takes only when both the icon and the tooltip did.
+            assert!(
+                show.contains(concat!("let took = icon.is_ok()", " && tip.is_ok();")),
+                "{show}"
+            );
+            assert!(show.contains(concat!("self.tooltip", " = Some(")), "{show}");
+            let presence = body(concat!("    fn ", "presence("));
+            assert!(
+                presence.contains(concat!("signals", ".presence()")),
+                "{presence}"
+            );
+        }
     }
 
     /// The real call, twice (the first reply was freed and a second one is
@@ -1145,5 +1492,130 @@ mod tests {
         for tries in [21, 22, 1000, u32::MAX] {
             assert_eq!(pause_after(tries), Duration::from_secs(1), "{tries}");
         }
+    }
+
+    use std::io;
+
+    /// An update event on `name` with one message per callback.
+    fn update_watched(name: &str) -> io::Result<(UpdateWatch, mpsc::Receiver<()>)> {
+        let (call, calls) = mpsc::channel();
+        let on_signal = Box::new(move || {
+            let _ = call.send(());
+        });
+        update_event(name, on_signal).map(|watch| (watch, calls))
+    }
+
+    #[test]
+    fn the_update_event_is_made_new_and_a_taken_name_is_refused() {
+        let name = unique();
+        let held = an_event(&name);
+        let refused = update_watched(&name).err().map(|error| error.kind());
+        assert_eq!(refused, Some(io::ErrorKind::AlreadyExists));
+        drop(held);
+        let (first, _calls) = update_watched(&name).expect("a free name is made");
+        let again = update_watched(&name).err().map(|error| error.kind());
+        assert_eq!(again, Some(io::ErrorKind::AlreadyExists));
+        drop(first);
+        let _mutex = a_mutex(&name);
+        assert!(update_watched(&name).is_err());
+    }
+
+    #[test]
+    fn a_set_update_event_runs_the_callback_once() {
+        let name = unique();
+        let (watch, calls) = update_watched(&name).expect("an update event");
+        ask(&name);
+        assert_eq!(calls.recv_timeout(BOUND), Ok(()));
+        ask(&name);
+        drop(watch);
+        assert_eq!(calls.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn dropping_the_update_event_frees_the_name() {
+        let name = unique();
+        let (watch, _calls) = update_watched(&name).expect("an update event");
+        drop(watch);
+        assert!(matches!(make_event(&name), Made::Ours(_)));
+    }
+
+    #[test]
+    fn two_update_events_have_different_names() {
+        let first = super::super::make_update_event(Box::new(|| {})).expect("an update event");
+        let second = super::super::make_update_event(Box::new(|| {})).expect("an update event");
+        assert_ne!(first.name(), second.name());
+        // Each name is held while its event lives.
+        assert!(matches!(make_event(first.name()), Made::Taken));
+        assert!(matches!(make_event(second.name()), Made::Taken));
+    }
+
+    /// A Setup file held open as the Setup thread holds it (reading shared,
+    /// nothing else) can still be started, and waited for.
+    #[test]
+    fn a_held_setup_file_can_still_be_started() {
+        let scratch = crate::instance::tests::Scratch::new("held-start");
+        std::fs::create_dir_all(scratch.dir()).expect("the scratch");
+        let copy = scratch.dir().join("Garim-setup-copy.exe");
+        let exe = std::env::current_exe().expect("the test binary");
+        std::fs::copy(&exe, &copy).expect("a copy");
+        let held = super::super::open_held(&copy).expect("held");
+        // The hold is in force: a write-open is a sharing violation.
+        let write = std::fs::OpenOptions::new().write(true).open(&copy);
+        assert_eq!(write.err().and_then(|error| error.raw_os_error()), Some(32));
+        let output = setup_command(&copy, r"Local\me.netwalk.garim.update-held", 1)
+            .arg("--exact")
+            .arg("platform::windows::tests::setup_gets_its_five_arguments_in_order_each_as_one")
+            .env(ARGUMENTS_MARKER, "1")
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .expect("the held file starts");
+        assert!(output.status.success(), "{:?}", output.status);
+        drop(held);
+    }
+
+    /// Set in the environment of the copy of this test binary that
+    /// [`setup_gets_its_five_arguments_in_order_each_as_one`] starts.
+    const ARGUMENTS_MARKER: &str = "GARIM_TEST_PRINT_SETUP_ARGUMENTS";
+
+    /// Starts this test binary again with Setup's command line and this
+    /// test's name: the copy, seeing the marker, writes its arguments (each
+    /// ended by a NUL) to standard error, which libtest leaves alone, and
+    /// returns; libtest reads the five as filters that match no test.
+    #[test]
+    fn setup_gets_its_five_arguments_in_order_each_as_one() {
+        use std::io::Write as _;
+        if std::env::var_os(ARGUMENTS_MARKER).is_some() {
+            let mut out = std::io::stderr();
+            for argument in std::env::args().skip(1) {
+                let _ = out.write_all(argument.as_bytes());
+                let _ = out.write_all(b"\0");
+            }
+            let _ = out.flush();
+            return;
+        }
+        let event = r"Local\me.netwalk.garim.update-with space";
+        let exe = std::env::current_exe().expect("the test binary");
+        let output = setup_command(&exe, event, 4321)
+            .arg("--exact")
+            .arg("platform::windows::tests::setup_gets_its_five_arguments_in_order_each_as_one")
+            .env(ARGUMENTS_MARKER, "1")
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .expect("the copy runs");
+        let text = String::from_utf8(output.stderr).expect("UTF-8");
+        let arguments: Vec<&str> = text.split('\0').collect();
+        assert_eq!(
+            arguments.get(..5),
+            Some(
+                &[
+                    "/SILENT",
+                    "/SUPPRESSMSGBOXES",
+                    "/NORESTART",
+                    r"/GARIMUPDATE=Local\me.netwalk.garim.update-with space",
+                    "/GARIMHOST=4321",
+                ][..]
+            ),
+            "{text:?}"
+        );
     }
 }

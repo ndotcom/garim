@@ -23,8 +23,12 @@ use crate::view_model::tray::{Glyph, TrayPresence};
 /// passes only when one was asked for (`eframe-0.37.0/src/native/run.rs`).
 /// LinuxBroadcast asks from its `logic` every 150 ms while minimised
 /// (`crates/app/src/ui/mod.rs`); 500 ms keeps the tray within a second of
-/// the state at two wake-ups a second. A shown window's own repaint
-/// request (`window::app`'s `REPAINT`) is the earlier one and wins.
+/// the state at two wake-ups a second. A shown window asks for its own
+/// earlier repaint (`window::app`'s `REPAINT`) only while a loop exists,
+/// an app reads Garim Camera, a bare face may be or was sent, or the
+/// update notice is drawn (`view_model::camera_pace`); a still screen is
+/// drawn at this poll, and the keeper wakes it when the loop's phase
+/// changes (`Keeper::set_wake`).
 ///
 /// The ceiling: while the window is not drawn (hidden, minimised or
 /// covered), a change of state, a bare face being sent included, reaches
@@ -59,7 +63,9 @@ pub(crate) trait TrayHandle {
     fn show(&mut self, shown: &Shown) -> bool;
     /// The events queued since the last call, oldest first.
     fn events(&mut self) -> Vec<TrayEvent>;
-    /// Whether the icon is known to be on screen.
+    /// Whether the system is known to hold the icon. That is not proof that
+    /// anyone can see it: what `Present` rests on is each system's (its
+    /// tray's doc says).
     fn presence(&self) -> TrayPresence;
     /// Lets the system's tray follow what changes outside Garim (the
     /// taskbar's theme). Called at most once per half [`TRAY_POLL`].
@@ -111,7 +117,7 @@ impl TrayState {
         }
     }
 
-    /// Whether the tray's icon is known to be on screen.
+    /// The handle's answer: whether the system is known to hold the icon.
     pub(crate) fn presence(&self) -> TrayPresence {
         self.handle.presence()
     }
@@ -154,6 +160,9 @@ pub(crate) mod recording {
         pub(crate) refuse: bool,
         /// When true, the presence is `Unknown`; else `Present`.
         pub(crate) unknown: bool,
+        /// When true, the presence is also `Unknown` until a show has been
+        /// recorded, as Windows' tray answers before its first show.
+        pub(crate) unknown_until_shown: bool,
         /// How many times it was refreshed.
         pub(crate) refreshed: usize,
     }
@@ -173,7 +182,8 @@ pub(crate) mod recording {
         }
 
         fn presence(&self) -> TrayPresence {
-            if self.0.borrow().unknown {
+            let record = self.0.borrow();
+            if record.unknown || (record.unknown_until_shown && record.shown.is_empty()) {
                 TrayPresence::Unknown
             } else {
                 TrayPresence::Present

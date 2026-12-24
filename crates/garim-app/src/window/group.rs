@@ -232,8 +232,8 @@ fn members(
 
 /// The plain arrows of this pass, consumed, and egui's own spatial move
 /// cancelled; the enabled index they lead to ([`walk`]), when any plain
-/// arrow was pressed. Nothing while a modal layer (the refused Quit's
-/// dialog) is above the group.
+/// arrow was pressed. Nothing while a modal layer (the quit question) is
+/// above the group.
 fn step(ui: &Ui, chosen: usize, count: usize, enabled: &dyn Fn(usize) -> bool) -> Option<usize> {
     let layer = ui.layer_id();
     if !ui.ctx().memory(|memory| memory.allows_interaction(layer)) {

@@ -59,6 +59,7 @@ mod handoff;
 mod inference;
 mod landmarks;
 mod matte;
+mod matte_plane;
 mod output;
 mod preview;
 mod segment;
@@ -644,6 +645,14 @@ impl Pipeline {
         *lock(&self.shared.settings) = settings;
     }
 
+    /// A handle that replaces this loop's settings from any thread, as
+    /// [`Pipeline::set_settings`] does.
+    pub fn settings_handle(&self) -> SettingsHandle {
+        SettingsHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     /// A copy of the current status.
     pub fn status(&self) -> Status {
         lock(&self.shared.status).0
@@ -802,6 +811,34 @@ impl StatusHandle {
     /// After the loop ended it is the final status, with `running == false`.
     pub fn status(&self) -> Status {
         lock(&self.shared.status).0
+    }
+}
+
+/// Replaces one loop's settings and does nothing else; made by
+/// [`Pipeline::settings_handle`].
+///
+/// As [`StatusHandle`], it keeps the loop's shared part in memory while it
+/// lives (the frame slot and the matte store, in memory only), so an owner
+/// drops it once the loop is stopped. A store into a loop that has stopped
+/// has no effect: nothing reads it.
+#[derive(Clone)]
+pub struct SettingsHandle {
+    shared: Arc<Shared>,
+}
+
+impl SettingsHandle {
+    /// The same store as [`Pipeline::set_settings`], under the same short
+    /// lock: each thread reads the settings on its next frame. Never waits
+    /// behind a frame, a stop or a join.
+    pub fn set(&self, settings: Settings) {
+        *lock(&self.shared.settings) = settings;
+    }
+}
+
+/// Prints no field.
+impl std::fmt::Debug for SettingsHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SettingsHandle").finish_non_exhaustive()
     }
 }
 
@@ -1035,7 +1072,7 @@ fn catch<T>(body: impl FnOnce() -> T) -> Option<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! The gate's tests run on the shipped dental shape, the mesh whose
     //! bytes `garim-render`'s `the_committed_asset_has_the_pinned_hashes`
     //! pins (as a detector's tests load the model that ships). Each asserts
@@ -1483,6 +1520,68 @@ mod tests {
         pipeline.stop();
     }
 
+    /// A loop whose every factory fails, and the fake camera that feeds it
+    /// (dropping it wakes the loop's wait).
+    fn failing_loop() -> (super::Pipeline, garim_capture::fake::FakeCamera) {
+        let size = FrameSize::new(64, 48).unwrap();
+        let capture = garim_capture::fake::FakeCapture::new();
+        let (camera, mut receivers) =
+            garim_capture::fake::open_fake(&capture, size, std::num::NonZeroU8::MIN).unwrap();
+        let failed = super::START_FAILED;
+        let pipeline = super::Pipeline::start(
+            receivers.remove(0),
+            size,
+            move || Err::<garim_vcam::fake::FakeCamera, _>(failed),
+            move || Err::<garim_vision::YunetDetector, _>(failed),
+            move || Err::<garim_vision::Landmarker, _>(failed),
+            move || Err::<garim_vision::Segmenter, _>(failed),
+            Arc::new(SegmenterChoice::new(SegmenterKind::Landscape)),
+            MaskReady::new(),
+            move |_| Err::<garim_render::FrameCover, _>(failed),
+            crate::settings::UserSettings::default().pipeline(false),
+            limits(Duration::from_millis(200)),
+            garim_core::PolicyConfig::default(),
+            std::sync::Arc::new(|| garim_core::CaptureTime::from_duration(Duration::ZERO)),
+            super::Preview::Off,
+        )
+        .unwrap();
+        (pipeline, camera)
+    }
+
+    /// Settings other than the defaults the loops above start with.
+    fn other_settings() -> super::Settings {
+        let mut settings = crate::settings::UserSettings::default().pipeline(false);
+        settings.face_lost = garim_core::FaceLostSetting::ShowAsIs;
+        settings.margin = garim_core::CoverMargin::VeryGenerous;
+        settings
+    }
+
+    /// A store through the handle is what the loop's threads read next, as
+    /// `Pipeline::set_settings` is.
+    #[test]
+    fn a_settings_handle_reaches_the_running_loop() {
+        let (pipeline, camera) = failing_loop();
+        let handle = pipeline.settings_handle();
+        assert_ne!(pipeline.shared.settings(), other_settings(), "premise");
+        handle.set(other_settings());
+        assert_eq!(pipeline.shared.settings(), other_settings());
+        drop(camera);
+        pipeline.stop();
+    }
+
+    /// A handle that outlives its loop stores into memory nobody reads:
+    /// no panic, no wait, and the store is still a plain copy.
+    #[test]
+    fn a_settings_handle_of_a_stopped_loop_stores_harmlessly() {
+        let (pipeline, camera) = failing_loop();
+        let handle = pipeline.settings_handle();
+        drop(camera);
+        pipeline.stop();
+        handle.set(other_settings());
+        assert_eq!(handle.shared.settings(), other_settings());
+        assert_eq!(format!("{handle:?}"), "SettingsHandle { .. }");
+    }
+
     /// Finds no face.
     struct NoFaces;
 
@@ -1493,6 +1592,45 @@ mod tests {
         ) -> Result<&[garim_vision::Detection], garim_core::StageError> {
             Ok(&[])
         }
+    }
+
+    /// A loop that runs under `settings` until its feed closes: a working
+    /// virtual camera, a detector that finds nothing, every other factory
+    /// failing (so every frame it sends is neutral). Returns the capture's
+    /// camera, whose drop closes the feed: for the keeper's unit tests,
+    /// which hand it over as `Started::camera`.
+    pub(crate) fn idle_loop(
+        settings: super::Settings,
+    ) -> (super::Pipeline, garim_capture::fake::FakeCamera) {
+        let size = FrameSize::new(64, 48).unwrap();
+        let capture = garim_capture::fake::FakeCapture::new();
+        let (camera, mut receivers) =
+            garim_capture::fake::open_fake(&capture, size, std::num::NonZeroU8::MIN).unwrap();
+        let failed = super::START_FAILED;
+        let pipeline = super::Pipeline::start(
+            receivers.remove(0),
+            size,
+            move || garim_vcam::fake::FakeCamera::new(size).map_err(|_| failed),
+            || Ok(NoFaces),
+            move || Err::<garim_vision::Landmarker, _>(failed),
+            move || Err::<garim_vision::Segmenter, _>(failed),
+            Arc::new(SegmenterChoice::new(SegmenterKind::Landscape)),
+            MaskReady::new(),
+            move |_| Err::<garim_render::FrameCover, _>(failed),
+            settings,
+            limits(Duration::from_secs(60)),
+            garim_core::PolicyConfig::default(),
+            std::sync::Arc::new(|| garim_core::CaptureTime::from_duration(Duration::ZERO)),
+            super::Preview::Off,
+        )
+        .unwrap();
+        (pipeline, camera)
+    }
+
+    /// The settings `handle`'s loop holds now, as its threads would read
+    /// them next.
+    pub(crate) fn settings_of(handle: &super::SettingsHandle) -> super::Settings {
+        handle.shared.settings()
     }
 
     /// A matte thread left inside a hung segmenter build keeps nothing of

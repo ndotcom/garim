@@ -31,6 +31,10 @@ png = "0.18"
 zune-jpeg = "=0.5.15"
 tracing = "0.1"
 
+# Files compiled by path name `cfg(fuzzing)`; this workspace does not inherit the root's.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
 [[bin]]
 name = "windows_frames_header"
 path = "fuzz_targets/windows_frames_header.rs"

@@ -105,6 +105,7 @@ pub(crate) const SETTINGS_IDS: &[&str] = &[
     AUTO_UPDATE_ID,
     AUTO_UPDATES[0].label_id,
     AUTO_UPDATES[1].label_id,
+    AUTO_UPDATE_NOTE_ID,
     STORY_ID,
 ];
 
@@ -403,9 +404,20 @@ pub(crate) fn info_row(row: InfoRow) -> Id {
 
 /// The parts of the settings the list shows: the stored settings, the
 /// 카메라 group when it is shown, whether the 자동 업데이트 group is shown
-/// (`platform::auto_update`), and covering as the App holds it (the
-/// face-lost rows carry a note while it is off).
-type Shown<'a> = (&'a UserSettings, Option<CameraSection<'a>>, bool, Covering);
+/// (`platform::auto_update`) and the id of the note drawn under it
+/// (`platform::auto_update_note`: [`AUTO_UPDATE_NOTE_ID`] on Windows,
+/// `None` elsewhere), and covering as the App holds it (the face-lost rows
+/// carry a note while it is off).
+type Shown<'a> = (
+    &'a UserSettings,
+    Option<CameraSection<'a>>,
+    bool,
+    Option<&'static str>,
+    Covering,
+);
+
+/// The note under 자동 업데이트 on Windows: how Garim updates by itself.
+pub(crate) const AUTO_UPDATE_NOTE_ID: &str = "settings-auto-update-windows";
 
 /// Draws the Settings body into `ui`: `warning`, when given, as a strip at
 /// the top, then the list showing `user`, with the language group's note
@@ -450,7 +462,7 @@ pub(crate) fn settings_view(
 fn list(
     ui: &mut Ui,
     strings: &Strings,
-    (user, camera, auto_update, covering): Shown<'_>,
+    (user, camera, auto_update, auto_update_note, covering): Shown<'_>,
     language: &StartLanguage,
     enabled: bool,
 ) -> SettingsOutput {
@@ -507,6 +519,9 @@ fn list(
         if let Some(choice) = choice_rows(ui, strings, group, AUTO_UPDATE_ID, AUTO_UPDATES, current)
         {
             next.auto_update = choice.value;
+        }
+        if let Some(id) = auto_update_note {
+            note(ui, &strings.label(id));
         }
     }
     out.chosen = (next != *user).then_some(next);

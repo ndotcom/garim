@@ -135,6 +135,15 @@ jobs:
           - { os: ubuntu-24.04-arm, rid: linux-arm64 }
           - { os: macos-26, rid: osx-arm64 }
           - { os: windows-latest, rid: win-x64 }
+          # windows-2022 is Windows Server 2022 (build 20348), the oldest Windows GitHub hosts as a
+          # runner: between the x64 Setup's minimum (19044) and Windows 11 (22000). It is a server
+          # edition, not Windows 10, and stands for nothing else. If this leg is red for a reason of
+          # the image, not of Garim (named from the log by the Windows lane), a pull request removes
+          # this entry and the two like it (windows-dshow, installer) and says why; it is put back
+          # when the cause is gone. A failing test of Garim's is not such a reason.
+          # Its Visual Studio is 2022, not windows-latest's; a compile failure there is Garim's,
+          # not the image's.
+          - { os: windows-2022, rid: win-x64 }
           - { os: windows-11-arm, rid: win-arm64 }
     runs-on: ${{ matrix.os }}
     # One limit for the whole job, so a hung step fails in 30 minutes
@@ -166,7 +175,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      # The default key holds the job id, the OS type and the architecture and
+      # no matrix value, so the two x64 Windows legs would share one cache; an
+      # empty key leaves the default as it is.
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os == 'windows-2022' && 'windows-2022' || '' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -189,7 +203,7 @@ jobs:
           echo "GARIM_ONNXRUNTIME_TEST_LIBRARY=$lib" >> "$GITHUB_ENV"
           GARIM_ORT_NUPKG="$RUNNER_TEMP/onnxruntime/microsoft.ml.onnxruntime.1.31.0.nupkg" python scripts/test_fetch_onnxruntime.py
       # The capture backend's tests call Media Foundation (ADR-0016).
-      # windows-latest is Windows Server, where it is an optional feature
+      # windows-latest and windows-2022 are Windows Server, where it is an optional feature
       # its image does not install; OpenNOW's
       # ensure-windows-media-foundation.ps1 and google/flutter-mediapipe's
       # windows-camera.yaml install it the same way. windows-11-arm is a
@@ -200,7 +214,7 @@ jobs:
       # compatibility layer. Either way, the step's behaviour on the runner
       # is proven only by CI's first run.
       - name: install Media Foundation
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-latest' || matrix.os == 'windows-2022'
         shell: powershell
         run: |
           $start = Get-Date
@@ -965,6 +979,7 @@ jobs:
       - run: bash .claude/skills/license-check/scripts/test-check-model-licenses.sh
       - run: bash scripts/test_package_asset_licences.sh
       - run: bash scripts/test_update_manifest.sh
+      - run: bash scripts/test_check_draft.sh
       - run: bash .claude/skills/license-check/scripts/check-model-licenses.sh models
       # Here rather than in `changes`, so the heavy jobs do not wait for it.
       - run: bash scripts/test_ci_changes.sh
@@ -998,7 +1013,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, windows-11-arm]
+        # windows-2022: see the comment on that entry in the test job's matrix.
+        os: [windows-latest, windows-2022, windows-11-arm]
     runs-on: ${{ matrix.os }}
     # A bound on the whole job, above what its steps take together in a run
     # (each step also has its own limit); not the sum of those limits.
@@ -1074,13 +1090,18 @@ jobs:
       # ADR-0009: that Arm64X does not load on Intel and AMD is expected, not
       # documented; this records what happens and does not fail the job.
       - name: load_dll Arm64X on x64 (recorded only)
-        if: matrix.os == 'windows-latest' && steps.toolchain.outputs.arm64x == 'true'
+        if: matrix.os != 'windows-11-arm' && steps.toolchain.outputs.arm64x == 'true'
         continue-on-error: true
         run: build/x64/Release/load_dll.exe build/arm64ec/Release/garim-camera-arm64x.dll
       - name: dumpbin checks
         run: scripts/check_binaries.ps1
       - uses: dtolnay/rust-toolchain@stable
+      # The default key holds the job id, the OS type and the architecture and
+      # no matrix value, so the two x64 Windows legs would share one cache; an
+      # empty key leaves the default as it is.
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os == 'windows-2022' && 'windows-2022' || '' }}
       - name: build the test host
         working-directory: ${{ github.workspace }}
         timeout-minutes: 20
@@ -1212,6 +1233,8 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, arch: x64, rid: win-x64 }
+          # windows-2022: see the comment on that entry in the test job's matrix.
+          - { os: windows-2022, arch: x64, rid: win-x64 }
           - { os: windows-11-arm, arch: arm64, rid: win-arm64 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -1243,7 +1266,12 @@ jobs:
           if ('${{ steps.toolchain.outputs.arm64x }}' -eq 'true') { $arch += 'arm64x' }
           scripts/build.ps1 -Arch ($arch -join ',')
       - uses: dtolnay/rust-toolchain@stable
+      # The default key holds the job id, the OS type and the architecture and
+      # no matrix value, so the two x64 Windows legs would share one cache; an
+      # empty key leaves the default as it is.
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os == 'windows-2022' && 'windows-2022' || '' }}
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
@@ -1280,8 +1308,11 @@ jobs:
         if: matrix.os != 'windows-11-arm' || steps.toolchain.outputs.arm64x == 'true'
         timeout-minutes: 30
         run: scripts/tests/installer.tests.ps1 -Arch ${{ matrix.arch }} -SourceUrl "${{ github.server_url }}/${{ github.repository }}"
+      # One uploader per artifact name: the x64 Setup for the hands-on rows is
+      # the one built on windows-latest; the windows-2022 leg tests a Setup
+      # built there, not the released one.
       - name: the installer, for the hands-on rows
-        if: success() && github.event.pull_request.head.repo.fork != true && (matrix.os != 'windows-11-arm' || steps.toolchain.outputs.arm64x == 'true')
+        if: success() && github.event.pull_request.head.repo.fork != true && (matrix.os != 'windows-11-arm' || steps.toolchain.outputs.arm64x == 'true') && matrix.os != 'windows-2022'
         uses: actions/upload-artifact@v7
         with:
           name: garim-setup-${{ matrix.arch }}-unsigned-ci

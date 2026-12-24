@@ -109,7 +109,7 @@ fn only_the_check_at_start_sets_the_verdict() {
 
 #[test]
 fn the_update_handle_hands_out_one_holder() {
-    let handle = UpdateHandle::new(true);
+    let handle = UpdateHandle::new(true, None, crate::updater::Unasked::BySelfCheck);
     let (first, second) = (handle.self_check(), handle.clone().self_check());
     assert_eq!(second.verdict(), SelfVerdict::Pending);
     first.set(SelfVerdict::Off(SelfOff::Spawn));

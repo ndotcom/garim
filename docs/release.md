@@ -23,7 +23,9 @@ points at the section below that holds its detail.
    commit is green whole ("Before a tag"). It builds the unsigned image
    with form B of `release.sh`, so it proves form B's checks, the
    five-year check of the extension profile's day among them; it never
-   signs and never publishes.
+   signs and never publishes. The result of CI's ARM64 Setup job at that
+   commit is read and recorded ("Before a tag", the read of CI's ARM64
+   job).
 4. The tag `v<x.y.z>` is created on that merge commit and pushed. The tag
    rulesets let only a repository admin create a `v*` tag, so it is
    created by the maintainer, or with their `gh` log-in on their word
@@ -34,19 +36,23 @@ points at the section below that holds its detail.
    `git ls-remote --tags origin 'v<x.y.z>'` must return nothing (as done
    for `v0.0.5` on 2026-12-17).
    A tag is public and is never moved.
-5. The tag's run: `tag check`, `macos-dmg`, `hand-over`, `sign`,
-   `publish` and `attach` ("A tag's run"). When it is green the tag's one
-   draft holds the four macOS files, and the zip's SHA-256 is read from
-   the `sign` job ("Where the zip's SHA-256 is read", under "A tag's
-   run").
+5. The tag's run: `tag check`, `windows-setup`, `release-files`,
+   `macos-dmg`, `hand-over`, `sign`, `publish` and `attach` ("A tag's
+   run"). When it is green the tag's one draft holds six files: the four
+   macOS files and the x64 Setup with its `.sha256`. The zip's SHA-256 is
+   read from the `sign` job ("Where the zip's SHA-256 is read", under "A
+   tag's run"), the Setup's from `windows-setup`'s line `setup-sha256`
+   ("Where the Setup's SHA-256 is read").
 6. The look at the signed files, on a Mac, after `attach` ("The look at
    the signed files").
 7. The start before the signature, on the maintainer's word for that
    release, with the zip downloaded from the draft ("The start before
    the signature").
-8. `sign-update.yml`, started on the tag with the zip's SHA-256, on the
-   maintainer's word for that release ("The signing workflow"). The draft
-   then holds five files.
+8. `sign-update.yml`, started on the tag with `zip_sha256` and
+   `setup_x64_sha256` (the hex of `windows-setup`'s `setup-sha256` line,
+   never a hash computed from the draft), on the maintainer's word for
+   that release ("The signing workflow"). The draft then holds seven
+   files.
 9. The check of the draft ("Check the draft before publishing").
 10. The maintainer's word to publish, after what goes out has been shown
     to them.
@@ -56,8 +62,10 @@ A signing rehearsal `v0.0.<n>` differs in these points ("The order before
 the first release", item 4): the version is set on a branch that starts
 from `main` and is never merged, and the tag goes on that branch's commit
 (step 2 has no pull request, and step 3, where it is run, runs on that
-branch); steps 10 and 11 are not done, since its draft is not published;
-and its draft is removed only on the maintainer's word (item 5 there).
+branch); steps 10 and 11 are done only for a rehearsal the maintainer has
+given their word to publish (item 5 there: `v0.0.6` and `v0.0.7` were
+published on 2026-12-21 as normal releases); and the draft of any other
+is not published and is removed only on the maintainer's word.
 
 ## The order before the first release
 
@@ -81,11 +89,15 @@ and its draft is removed only on the maintainer's word (item 5 there).
    workflow refuse the tag. The signing rehearsal is not run before step
    3: without a key the signing workflow's `sign` fails and nothing is
    signed. What only this rehearsal can prove, each failing safe if it
-   does not hold (beside each, as of 2026-12-17, what rehearsal 0.0.5
-   showed):
+   does not hold (beside each, as of 2026-12-23, what rehearsals 0.0.5,
+   0.0.6 and 0.0.7 showed):
    - the environment hands the key to a dispatch on a tag;
-     open: `sign-update.yml` has not been started on a tag (its one run,
-     48756232754 of 2026-12-11, is the first start on `main`);
+     seen at rehearsals 0.0.6 and 0.0.7 (runs 50740795002 and
+     50747383136 of 2026-12-21, each started with `gh workflow run
+     sign-update.yml --ref v0.0.<n>`): the job that signs, in the
+     environment, passed and the manifest it signed was attached (the
+     run before them, 48756232754 of 2026-12-11, was a start on `main`
+     and failed);
    - the job token, with `contents: write`, lists a draft, downloads a
      draft's file by its id (if `gh api` does not follow the download's
      redirect, the hash comparison refuses; the line for the fix is
@@ -94,8 +106,11 @@ and its draft is removed only on the maintainer's word (item 5 there).
      draft by its tag;
      listing the draft and `gh release upload` by the tag: seen at
      rehearsal 0.0.5 (run 49923507798), where `release.yml`'s `attach`,
-     with the same permission, does both and passed; the download by id
-     is `sign-update.yml`'s alone: open;
+     with the same permission, does both and passed; the download by id:
+     seen at rehearsals 0.0.6 and 0.0.7 (runs 50740795002 and
+     50747383136): the signing workflow's first job downloads the zip by
+     its id with `gh api`, compares its hash with the input and refuses
+     when they differ, and it passed in both;
    - an asset's `state` is `uploaded` as soon as `gh release upload`
      returns, and `gh release upload` without `--clobber` refuses a name
      that exists (not relied on: the re-check refuses first);
@@ -110,17 +125,22 @@ and its draft is removed only on the maintainer's word (item 5 there).
      upload, and it passed; the re-run: open;
    - a re-run of one job reuses the earlier attempt's `needs` outputs and
      can read its artifact, and a half-uploaded asset's state;
-     open: run 49923507798 had one attempt and no job of it was re-run;
+     open: runs 49923507798, 50737224040 and 50743914218 each had one
+     attempt and no job of them was re-run;
    - `actionlint` runs shellcheck on the `run:` blocks: open (not
      looked at in a run's log).
 5. The update rehearsal of ADR-0029 ("How the rehearsal is done", R-1)
    publishes two 0.0.x releases, each only on the maintainer's word for
    that release, after what goes out has been shown to them (the check
    before publishing, below). A signing rehearsal's draft that is not one
-   of those releases is removed after its report. As of 2026-12-17 the
-   drafts of 0.0.4 and 0.0.5 still exist; 0.0.5's stays until the
-   maintainer has tried it on their other Mac, and a draft is removed
-   only on the maintainer's word.
+   of those releases is removed after its report, and only on the
+   maintainer's word. The drafts of 0.0.4 and 0.0.5 were removed on
+   2026-12-21 on the maintainer's word of that day (`gh release delete
+   <tag> --yes`, without `--cleanup-tag`: both tags stay); 0.0.5's
+   signed files existed only on that draft, so the try of 0.0.5 on the
+   maintainer's other Mac was not made and cannot be made with 0.0.5.
+   The two releases were published on 2026-12-21: `v0.0.6` and
+   `v0.0.7`.
    What a person looks at on the real screen in the update rehearsal,
    for the pressed update (slices G9b2 and G9d; none of it can be seen
    by a test):
@@ -193,9 +213,44 @@ values are right and the notary key's role is enough.
 ## A tag's run
 
 `tag check` stops everything when the tag is not `v<workspace version>`.
-`publish` needs `macos-dmg`: if the disk image was not built, no draft is
-made. The draft has generated notes; the run's last job attaches the four
-macOS files to it.
+The targets released are those of `scripts/release-targets`
+(`macos-arm64` and `windows-x64` for 0.1.0); a test ties the list to
+`windows-setup`'s rows. `publish` needs `macos-dmg`, `windows-setup` and
+`release-files`, with no status function: if the disk image or the Setup
+was not built, or the Setup's files were refused, no draft is made. The
+draft has generated notes; the run's last job attaches the four macOS
+files and the Setup with its `.sha256` to it. The ARM64 Setup is not
+built in this run: `ci.yml`'s installer job builds and tests it on every
+push to `main` ("Before a tag", the read of CI's ARM64 job).
+
+- The Windows x64 Setup (ADR-0027) is built by `windows-setup`, whose
+  installer tests install, upgrade and remove the very file then
+  uploaded. The tests write `release-built.sha256` right after they build
+  the release variant; the step "the release Setup's SHA-256 (the
+  sign-update input)" requires exactly one Setup, hashes it, requires
+  that hash to equal the 64 hex digits the installer tests wrote into
+  `release-built.sha256` right after they built the release Setup (so the
+  bytes did not change between the build and the upload; it proves
+  nothing about the build itself; a missing file stops the step), writes
+  `<name>.sha256` beside it as `<hex>  <name>` and prints
+  `setup-sha256 <name> <hex>`. The hash is the job's one output
+  `setup_sha256`, which only that step writes. The artifact
+  `archive-windows-x64` holds the Setup and its `.sha256`. Not
+  Authenticode-signed.
+- `release-files` runs on every run, a manual one too: it downloads
+  `archive-windows-x64` by name and checks with `scripts/check-draft.sh
+  files … --windows --built windows-x64=<setup_sha256>` that it holds
+  exactly the Setup and its `.sha256`, that the `.sha256` is right and
+  that the Setup is the one `windows-setup` hashed. It holds no token and
+  uploads nothing.
+- Where the Setup's SHA-256 is read in a tag's run: the line
+  `setup-sha256 <name> <hex>` of `windows-setup`'s step "the release
+  Setup's SHA-256 (the sign-update input)", in the latest attempt;
+  `attach` prints the same line after it has compared it. A re-run of
+  `attach` alone keeps `windows-setup`'s output of the earlier attempt
+  (GitHub: jobs that are not re-run keep their outputs); a re-run of
+  `windows-setup` re-runs the jobs that need it and gives a new hash,
+  which is then the one read.
 
 - The signed, notarised and stapled disk image and the update file are
   made by the run itself, in three jobs after `macos-dmg` (ADR-0029,
@@ -219,8 +274,24 @@ macOS files to it.
     failure. The job has 80 minutes; each wait on the notary service
     ends after 30.
   - `attach` holds the only write token besides `publish`'s and no
-    environment: it uploads the four files to the tag's one draft and
-    reads the release back (still a draft, exactly those four names).
+    environment. It downloads the signed macOS files and
+    `archive-windows-x64` by name into one directory; finds the tag's one
+    draft with the token; then, in a step without the token, requires the
+    draft `empty` and checks the six files with `check-draft.sh files …
+    --built windows-x64=<setup_sha256>` (a `--built` refusal means the
+    downloaded Setup is not the one `windows-setup` hashed: nothing is
+    uploaded, and the version is spent); uploads the six in one
+    `gh release upload`, without `--clobber`; reads the release back with
+    the token; and, without it, requires the draft `complete`. That
+    read-back checks the draft's names and that each is uploaded, not the
+    uploaded bytes' digests; those are compared in `sign-update.yml`
+    before anything is signed. No step that holds the token runs a script
+    from the checkout; an earlier step of the same job could still write
+    `GITHUB_ENV` or `GITHUB_PATH`, and the scripts are this repository's
+    own.
+  - `attach`'s new steps run for the first time at the first tag that
+    carries them (a manual run skips `attach`): a fault there spends that
+    version, which is what a rehearsal number is for.
 - STATED PLAINLY: the two archives travel between jobs as workflow
   artifacts, kept for one day. The repository is public, so for that
   day anyone signed in to GitHub can download the signed, notarised
@@ -235,9 +306,23 @@ macOS files to it.
   the hash check follows it); a notarisation that Apple accepts but
   whose ticket is not yet served fails at stapling and passes on a
   re-run; a failed `attach` after a partial upload refuses on every
-  re-run until the partly uploaded files are deleted from the draft by
-  hand; a re-run of `publish` can leave two drafts, and `attach`
-  refuses then: delete the extra draft. If an archive downloaded inside
+  re-run until every asset on the draft is deleted by its id, after the
+  run has ended; then `attach` alone is re-run (the remedy below); a
+  re-run of `publish` can leave two drafts, and `attach` refuses then:
+  delete the extra draft.
+- A partial draft (an upload broke mid-way: any subset of the six files
+  may be there, as `gh` uploads in parallel and retries), on the
+  maintainer's word, by the coordinator's worker with `gh`: (1) wait
+  until the run has completed, or `gh run cancel <run>` while a job is
+  still queued or running (re-running one job of a run in progress is
+  neither documented nor measured, so this comes first); (2) delete EVERY
+  asset on the draft by its id (the draft's id from the listing under
+  "The signing workflow", then
+  `gh api repos/ndotcom/garim/releases/<draft id> --jq '.assets[]|[.id,.name,.state]|@tsv'`;
+  each deleted with `gh api -X DELETE repos/ndotcom/garim/releases/assets/<id>`);
+  (3) `gh run rerun --job <attach's job id>`. Within one day, while the
+  signed macOS artifact is kept; after that "Re-runs after a day" below
+  holds. Never `--clobber`. If an archive downloaded inside
   a job carries a quarantine attribute, `release.sh` refuses it with
   that sentence. Measured at rehearsal 0.0.5 (run 49923507798,
   2026-12-17): the archive downloaded inside the job carried no
@@ -256,7 +341,7 @@ macOS files to it.
   that already exists, what follows is not settled here: the re-run of
   `publish` may leave a second draft, and `attach` then refuses (above);
   and `attach` uploads without `--clobber` and requires the draft to hold
-  exactly the four names afterwards.
+  every file of the release afterwards.
   Until that is settled by a run that meets it, the releaser does not
   re-run all jobs over a draft that holds files: they stop, tell the
   maintainer what the draft holds, and the draft is removed on the
@@ -317,22 +402,23 @@ macOS files to it.
     team;
   - the update file's app or the image's app does not satisfy the update
     requirement.
-- The Linux archives (`build`, x86_64 and aarch64) and the Windows setup
-  programs (`windows-setup`, x64 and ARM64; built with the installer's
-  device tests run on the very file uploaded; not Authenticode-signed) are
-  built on every run as checks and uploaded as workflow artifacts. They
-  are not attached to the draft, and `publish` does not wait for them.
-- 0.1.0 is macOS only (the maintainer, 2026-12-09; `docs/roadmap.md`,
-  section 9). It publishes the disk image, and its manifest names the
-  update file in the table `[platforms.macos-arm64]` (`file`, `size`,
-  `sha256`), the table last. An installed Garim that does not read that
-  table ignores it and only tells of the version.
+- The Linux archives (`build`, x86_64 and aarch64) are built on every run
+  as checks and uploaded as workflow artifacts. They are not attached to
+  the draft, and `publish` does not wait for them.
+- 0.1.0 releases macOS and Windows x64 (the maintainer, 2026-12-21). Its
+  manifest has one table per released target, in the list's order:
+  `[platforms.macos-arm64]` (the update file, the zip) and
+  `[platforms.windows-x64]` (the Setup), each with `file`, `size` and
+  `sha256`, the tables last. It has no `windows-arm64` table. An
+  installed Garim ignores the tables it does not read.
   Whoever changes the manifest later: it takes new keys only, written
   in TOML 1.0; a key's type and meaning never change, and a change of
   shape goes through `format` and `min_reader`. An installed Garim
   ignores keys and tables it does not know (ADR-0029, amendment of
-  2026-12-12). The file's name is `[A-Za-z0-9._-]*` followed by `.zip`,
-  at most 128 bytes; `scripts/update-manifest.sh` refuses any other.
+  2026-12-12). The zip's name is `[A-Za-z0-9._-]*` followed by `.zip`,
+  a Setup's the same followed by `.exe` whose part before the first dot
+  is no Windows device name, each at most 128 bytes;
+  `scripts/update-manifest.sh` refuses any other.
 - When `macos-dmg` was cancelled for want of a runner, `publish` is
   skipped and no draft is made. "Re-run failed jobs" runs both again
   without touching the tag. If a re-run of `publish` finds a draft
@@ -396,8 +482,9 @@ their command lines were not recorded either.
    and the same on the embedded extension's `Info.plist` (under
    `Contents/Library/SystemExtensions/`). Must print: the host's two
    strings equal `<v>`; the extension's two equal the `version` of
-   `platform/macos/CameraExtension/VERSION` at the tag. (At 0.0.5: host
-   0.0.5 / 0.0.5, extension 1.0.0 / 1.0.0.)
+   `platform/macos/CameraExtension/VERSION` at the tag. (At 0.0.5 and 0.0.6:
+   host `<v>` / `<v>`, extension 1.0.0 / 1.0.0; from 0.0.7: extension
+   1.0.1 / 1.0.1.)
 7. The tag's own bundle check, from a checkout at the tag:
    `platform/macos/scripts/check-bundle.sh <s>/mnt/Garim.app --manifest models/MANIFEST.toml --workspace-manifest Cargo.toml --extension-version platform/macos/CameraExtension/VERSION --i18n i18n --release --developer-team required`
    Must: exit 0. (At 0.0.5 its whole output was two notes about
@@ -435,35 +522,57 @@ signature"), and anything about the update path.
 
 ## The signing workflow
 
-Once the four files are on the draft, and only on the maintainer's word
-for that release, the signing workflow is started on the tag:
+Once every file of the release is on the draft, and only on the
+maintainer's word for that release, the signing workflow is started on
+the tag:
 
 ```
-gh workflow run sign-update.yml --ref v<x.y.z> -f zip_sha256=<hex>
+gh workflow run sign-update.yml --ref v<x.y.z> -f zip_sha256=<hex> -f setup_x64_sha256=<hex>
 ```
 
-`<hex>` is the hex of the `sha256` line under the zip's name in
+`zip_sha256` is the hex of the `sha256` line under the zip's name in
 `release.sh`'s nine lines: in a tag's run, read from the `sign` job as
 "Where the zip's SHA-256 is read" (under "A tag's run") says; with the
-fallback, from the Mac's nine lines.
+fallback, from the Mac's nine lines. `setup_x64_sha256` is the hex of
+`windows-setup`'s `setup-sha256` line in the tag's run, latest attempt
+("Where the Setup's SHA-256 is read"); `attach`'s `setup-sha256` line
+shows the same hex. The coordinator also downloads the Setup from the
+draft and hashes it on the Mac (`gh release download v<x.y.z> -p
+'garim-*-setup.exe'`, `shasum -a 256`): that is a cross-check and never
+the input, since it hashes the draft, and a draft whose `.exe` and
+`.sha256` were changed together would pass if its hash were typed in.
 
-- Its job `check` holds no key. It fails, and nothing is signed, when any
-  of these holds:
+- Its job `check` holds no key, and no step of it both holds the token
+  and runs `check-draft.sh`: "Fetch the draft" writes the tag's releases
+  and downloads, by asset id, each update file (the zip, each Setup) and
+  its `.sha256`; "Check the draft" checks them without the token. The
+  targets are the tag's `scripts/release-targets`. It fails, and nothing
+  is signed, when any of these holds:
   - the run is not on a tag;
   - the tag is not `v<workspace version>`;
-  - the input is not 64 lower-case hex digits;
-  - not exactly one release carries the tag;
-  - that release is not a draft;
-  - the draft already has `garim-update.txt`;
-  - the draft has no `Garim-<x.y.z>-macos-arm64.zip`;
-  - the zip, downloaded and hashed in the job, does not have the input's
-    SHA-256, GitHub's digest and GitHub's size.
+  - `zip_sha256` is not 64 lower-case hex digits;
+  - `setup_x64_sha256` is given and the list does not name `windows-x64`,
+    or the list names it and the input is empty or not 64 lower-case hex
+    digits;
+  - not exactly one release carries the tag, it is not a draft, it lacks
+    a file of the list, it holds a file outside the list, or it already
+    has `garim-update.txt` (`check-draft.sh draft` is not `complete`);
+  - for an update file (the zip, each Setup), the input, its SHA-256
+    computed in the job, GitHub's digest, its `.sha256` on the draft and
+    GitHub's size do not all agree (`check-draft.sh asset`).
 - `sign` writes and signs `garim-update.txt` with key 1 as ADR-0026
-  describes, with the zip's name, size and SHA-256.
+  describes, with a table per listed target (each file's name, size and
+  SHA-256 as `check` read them), and requires as many `[platforms.`
+  tables as the list has lines, the manifest at most 4096 bytes, and its
+  own verify with the app's key.
 - `upload` checks again that exactly one release carries the tag, that it
-  is the same draft, has no `garim-update.txt` and still holds the zip
-  that was signed; attaches the manifest; then checks that this draft
-  holds it. The draft then holds five files.
+  is the same draft, has no `garim-update.txt` and still holds every
+  update file that was signed (size and digest); attaches the manifest;
+  checks that this draft holds it; then, in a step without the token,
+  requires `check-draft.sh draft` to say `complete-with-manifest`. The
+  draft then holds seven files.
+- The workflow's new `check` runs for the first time at the first tag
+  that carries it: a fault there spends that version.
 - `released` in the manifest is the UTC day `sign` ran: not the tag's day,
   not the day of publishing. A later re-run signs the later day.
 - The listing reads the newest 100 releases: with more than 100, a tag's
@@ -474,7 +583,7 @@ fallback, from the Mac's nine lines.
   gh api 'repos/ndotcom/garim/releases?per_page=100' --jq '.[]|select(.tag_name=="v<x.y.z>")|[.id,.draft,.created_at,(.assets|length)]|@tsv'
   ```
 
-  Then delete the draft that does not hold the four files, by its id:
+  Then delete the draft that does not hold the release's files, by its id:
   `gh api -X DELETE repos/ndotcom/garim/releases/<id>`. This deletes that
   draft and its files and cannot be undone; it is done by the person who
   publishes, after looking at the listing, never by a script. Then start
@@ -505,8 +614,8 @@ fallback, from the Mac's nine lines.
 
 | Fails at | What it leaves | What the person does |
 | --- | --- | --- |
-| A refusal in `check`, a failed download included | Nothing signed or attached; `sign` and `upload` skipped | Fix the cause (attach the zip, delete the extra draft, correct the hex), start again |
-| A hash or size mismatch | The same | Compare with the `sign` job's lines ("Where the zip's SHA-256 is read"), or with the Mac's nine lines for the fallback; if the draft's zip is wrong, delete it, attach the right file, start again. A mismatch is never overridden |
+| A refusal in `check`, a failed download included | Nothing signed or attached; `sign` and `upload` skipped | Fix the cause (delete the extra draft, correct the hex), start again |
+| A hash or size mismatch | The same | Compare with the `sign` job's lines ("Where the zip's SHA-256 is read") or `windows-setup`'s `setup-sha256` line, or with the Mac's nine lines for the fallback. A wrong file on the draft is never replaced under the same version: it is a fault, and the next patch version is tagged. A mismatch is never overridden |
 | `sign` (no key, verify failed) | No artifact; nothing attached | Find the cause; a fix to the workflow needs a new tag |
 | `upload`, before its upload | The signed manifest only as the run's artifact (it names the zip `check` hashed); the draft unchanged | "Re-run failed jobs", or start again (signs anew). A half-uploaded `garim-update.txt` is deleted first: the re-check refuses while it exists |
 | `upload`'s check after the upload | A manifest may be attached, to this draft or to another release of the tag | List the tag's releases (the command above); the person who publishes deletes the misplaced `garim-update.txt` by the asset's id from the listing (`gh api -X DELETE repos/ndotcom/garim/releases/assets/<id>`; `gh release delete-asset` is not used on a guess) or the extra draft; start again |
@@ -523,10 +632,10 @@ a refused upload leaves in the run's artifacts.
 (ADR-0029, amendment of 2026-12-12: with no roll-back after an update,
 one real start of the released bundle stands before every unattended
 install. Worded by the macOS lane; entered by the coordinator; wording
-to be reviewed by the maintainer. As of 2026-12-17 it has not been run
-in its written form at any rehearsal and stays unproven, with its open
-point below (whether `lsregister -u` undoes the registration); it is on
-the update rehearsal's list.)
+to be reviewed by the maintainer. It was run in its written form at
+rehearsals 0.0.6 and 0.0.7 (2026-12-21, on each draft's zip, on the
+development Mac) and passed both times; what shows it is the macOS
+lane's record of those two runs, not a workflow's log.)
 
 - Who and when: the macOS lane's session, on the maintainer's word for
   that release and the coordinator's word that the Mac is free (the
@@ -567,9 +676,10 @@ the update rehearsal's list.)
   the installed Garim nor its extension is replaced); it writes nothing
   to the settings file, only the lock file every start touches.
   Afterwards the copy is unregistered from Launch Services
-  (`lsregister -u <scratch>/Garim.app`; that this undoes the
-  registration is to be seen at the step's first run), removed by its
-  literal path, and `open -a Garim` is seen to start the installed one.
+  (`lsregister -u <scratch>/Garim.app`; at rehearsals 0.0.6 and 0.0.7
+  the scratch path was in `lsregister -dump` before and not after),
+  removed by its literal path, and `open -a Garim` is seen to start the
+  installed one (at 0.0.6 it did).
 
 ## Before a tag
 
@@ -595,21 +705,22 @@ the update rehearsal's list.)
   installed camera extension's profile ends on <date>: raise the
   extension's version with a new profile"), and the signing forms
   refuse an extension profile that ends before the recorded day. For
-  1.0.0 the day is 2044-11-24 (rehearsal 0.0.5's signing log). Stated
+  1.0.0 and 1.0.1 the day is 2044-11-24 (the signing logs of rehearsals
+  0.0.5 and 0.0.6; the profile is the same). Stated
   limits: the day is held to its shape, not to the calendar; nothing
   checks that the recorded day equals the profile's end (an earlier day
   is accepted); the form that only signs a bundle built elsewhere makes
   no five-year check (the job that built the bundle did).
-  Not yet run with the real profile: the signing forms' check of the
-  extension profile's end against the recorded day (`sign.sh --host
-  --extension-profile-not-before`, added by #817) has run only against
-  fixtures, since rehearsal 0.0.5's tag is on a commit before #817. The
-  five-year check of the building form runs in every manual run of
-  `release.yml` (`macos-dmg` runs form B), so that half is proven before
-  a tag; the other half first runs with the real profile in the next
-  tag's `sign` job. A signing rehearsal `v0.0.<n>` from a `main` that
-  holds #817, before 0.1.0, would prove it; the coordinator proposes one
-  to the maintainer.
+  Run with the real profile: the signing forms' check of the extension
+  profile's end against the recorded day (`sign.sh --host
+  --extension-profile-not-before`, added by #817) ran in the `sign` job
+  of rehearsals 0.0.6 and 0.0.7 (runs 50737224040 and 50743914218,
+  2026-12-21), whose tags are on commits that hold #817: the log reads
+  the extension profile "valid until 2044-11-24T12:33:47Z" against the
+  recorded day 2044-11-24, and the job passed. A refusal has been seen
+  only against fixtures. The five-year check of the building form runs
+  in every manual run of `release.yml` (`macos-dmg` runs form B), so
+  that half is proven before a tag.
 - No release is published between the merge of the automatic update
   check (the setting 자동 업데이트, on by default) and the merge of the
   install (ADR-0029's install slices; the hold ends with the last of
@@ -715,21 +826,80 @@ the update rehearsal's list.)
   Nothing proves `sign-update.yml` before a tag: its `sign` gets the key
   only in a run on a `v*` tag, so the first rehearsal tag after it was
   added is its first real run.
-- A red `build` or `windows-setup` row on a tag's run does not stop a
-  macOS release, and is a fault to find before the next tag; the manual
-  run before the tag must still be green whole.
+- A failed `windows-setup`, `release-files` or `macos-dmg` stops the
+  release; a red Linux `build` row does not and is a fault to find. The
+  manual run before the tag must still be green whole.
+- The read of CI's ARM64 job. The ARM64 Setup is not released in 0.1.0
+  and not built by `release.yml`; `ci.yml`'s job
+  `installer (windows-11-arm)` builds and tests it on every push to
+  `main` (a test pins its row, its name and its failing step). For the
+  commit to be tagged the releaser (the coordinator) runs
+  `gh run list --workflow ci.yml --commit <sha> --event push --json databaseId,status,conclusion`,
+  then `gh run view <id> --json jobs --jq '.jobs[] | select(.name == "installer (windows-11-arm)") | [.name, .status, .conclusion] | @tsv'`.
+  The read waits until that job's `status` is `completed`; an empty
+  conclusion is "not finished", never a result.
+  - `success`: recorded with the run's id.
+  - `failure`, `skipped`, or no line printed (the row or the name
+    changed, or the job never started): told to the maintainer with the
+    run's id. It stops nothing by machine (the maintainer, 2026-12-21:
+    the ARM64 leg "stays built and tested and does not stop a release");
+    it is a fault to find before the next tag.
+  - `cancelled` (a newer push to `main` cancelled the run, since `ci.yml`
+    cancels a ref's run in progress, or the job ran out of its 90
+    minutes): the run is re-run ONCE (`gh run rerun <id>`; a re-run keeps
+    the run's commit), and only when
+    `gh run list --workflow ci.yml --branch main --status in_progress`
+    and `--status queued` both print nothing; then read again. A second
+    `cancelled` is told to the maintainer and not re-run again. That a
+    re-run of an older run may cancel a newer run of `main` in the same
+    concurrency group is not measured; it is why the re-run waits for a
+    quiet `main`.
+  - No push run at this commit: there is nothing to re-run (`ci.yml` has
+    no `workflow_dispatch` and no schedule); reported to the maintainer
+    as "no CI run at this commit". For a rehearsal's branch commit whose
+    only change from its `main` parent is the version files, the parent's
+    run is read and recorded instead, with the limit said: that run did
+    not build the version change.
+  What CI's leg does not do that a release job would: it has no check
+  that its Rust builds for ARM64, it uses shared caches and actions named
+  by moving tags, it builds with `-D warnings`, and it fails without
+  Arm64X only on `main`.
+- No Windows Setup is published or handed to anyone before the
+  installer's class-id guard is on `main` (#885, merged in 0e05403a) and
+  every delete the installer and the uninstaller make has been listed and
+  reviewed.
 - A row that fails on a tag is started again only when it never ran (no
   runner took it) or the runner is known to be the cause; a row that ran
   and failed is a fault to find.
-- No Windows Setup is published before its SmartScreen and Smart App
-  Control rows have been done by hand on a real Windows and the maintainer
-  has decided on what they show (ADR-0027: "Unsigned for the first release
-  unless the guest rows change that").
+- No Windows Setup is published before the maintainer has seen the
+  release run's install-and-start lines for its bytes, the look
+  workflow's capture (design L; not yet on main) (or the record that a
+  hosted runner cannot show a window), and Microsoft's documented
+  behaviour for an unsigned, downloaded Setup under SmartScreen and Smart
+  App Control, cited. Anything seen in a guest before publication is
+  shown as an experiment, with its conditions. The browser's warning,
+  SmartScreen and Smart App Control are seen on the published file from
+  the public address before the release is announced. On an ARM64 guest
+  they are seen up to Setup's refusal of the machine. The full run on an
+  x64 PC is the maintainer's, later. (The first Windows release is
+  unsigned: the maintainer, 2026-12-21. Wording to be reviewed by the
+  maintainer.)
 - For a release that carries a Windows Setup: the last run of
   `runtime-rule.yml` on `main`, scheduled or by hand, is green and younger
   than 8 days. A schedule GitHub
   disabled after 60 days without activity in the repository is enabled
   again (Actions, the workflow, "Enable workflow") and run by hand.
+- If the release changes anything the host and the camera extension
+  exchange (the ring's header or layout, the status and settings
+  messages, a pixel format), it does not rely on an older installed
+  extension working with the new host: a Garim that does not run from
+  `/Applications/Garim.app` keeps the installed extension for as long
+  as its user leaves it there (ADR-0012's amendment of 2026-12-21), and
+  a user who approves the new extension late runs the same pairing
+  meanwhile. Such a release either keeps the old format readable by the
+  new host or makes the new host refuse an extension of the older
+  format and say so; that is decided in the release's ADR before the
+  tag.
 
 ## The weekly runtime-rule check
 
@@ -796,14 +966,20 @@ gh api 'repos/ndotcom/garim/releases?per_page=100' --jq '.[]|select(.tag_name=="
 gh release download v<x.y.z> -p garim-update.txt -O - | tail -n +5
 gh release download v<x.y.z> -p '*.dmg.sha256' -O -
 gh release download v<x.y.z> -p '*.zip.sha256' -O -
+gh release download v<x.y.z> -p '*.exe.sha256' -O -
 ```
 
 - The first command prints 1: exactly one release carries the tag.
-- The second lists five files, each with its size and GitHub's SHA-256.
+- The second lists seven files, each with its size and GitHub's SHA-256.
   Their names are exactly `garim-update.txt`,
   `Garim-<x.y.z>-macos-arm64.dmg`, `Garim-<x.y.z>-macos-arm64.dmg.sha256`,
-  `Garim-<x.y.z>-macos-arm64.zip` and
-  `Garim-<x.y.z>-macos-arm64.zip.sha256`.
+  `Garim-<x.y.z>-macos-arm64.zip`,
+  `Garim-<x.y.z>-macos-arm64.zip.sha256`,
+  `garim-<x.y.z>-windows-x64-setup.exe` and
+  `garim-<x.y.z>-windows-x64-setup.exe.sha256` (`check-draft.sh names
+  <x.y.z> scripts/release-targets` prints the six besides the manifest;
+  the signing workflow's last step required `check-draft.sh draft` to
+  say `complete-with-manifest`).
 - The image: its hex in the second command equals the `sha256` line under
   the image's name that `release.sh` printed (in a tag's run, in the
   `sign` job's log; with the fallback, on the Mac), and the hex the
@@ -813,14 +989,32 @@ gh release download v<x.y.z> -p '*.zip.sha256' -O -
      printed (in a tag's run, read as "Where the zip's SHA-256 is read"
      under "A tag's run" says). It is also the hex the fifth command
      prints.
-  2. `sha256` in the signed manifest. The third command prints the
-     manifest, which ends with `[platforms.macos-arm64]`.
+  2. `sha256` under `[platforms.macos-arm64]` in the signed manifest.
+     The third command prints the manifest, which holds one table for
+     each target of `scripts/release-targets`:
+     `[platforms.macos-arm64]` and `[platforms.windows-x64]`.
   3. The zip's hex in the second command.
 
-  In the manifest, `file` is the zip's name, `size` equals the zip's size
+  In that table, `file` is the zip's name, `size` equals the zip's size
   in the second command and in `release.sh`'s `size <n> bytes` line
   under the zip's name (in a tag's run, in the `sign` job's log), and
   `version` is `<x.y.z>`.
+- The Setup: five values are equal.
+  1. The hex of `windows-setup`'s `setup-sha256` line in the tag's run
+     ("Where the Setup's SHA-256 is read").
+  2. The hex of `attach`'s `setup-sha256` line.
+  3. `sha256` under `[platforms.windows-x64]` in the signed manifest
+     (third command), whose `file` is the Setup's name and `size` its
+     size in the second command.
+  4. The Setup's hex in the second command (GitHub's digest).
+  5. The hex the sixth command prints.
+
+  The Setup downloaded from the draft and hashed on the Mac is a
+  cross-check of these, never their source.
+- The read of CI's ARM64 job ("Before a tag") is repeated for the tagged
+  commit and its result is shown with the rest.
+- The look workflow's capture or record (design L; not yet on main) is
+  shown with the rest.
 - `--paginate` is not used: `length` would then be counted per page.
 
 Why: the app reads `releases/latest/download/garim-update.txt` (ADR-0026),
@@ -828,6 +1022,26 @@ and the manifest names the file Garim installs (ADR-0029). A release
 published without its files, or with a manifest naming other bytes, tells
 every app of a version it cannot install. The draft is published only on
 the maintainer's word, after what is published has been shown to them.
+
+## After publication, if what is seen differs
+
+If what is seen on the published release differs from what was shown
+before it was published (the browser's warning, SmartScreen or Smart App
+Control on the published Setup, or anything else), each of these is the
+maintainer's decision at that moment:
+
+1. Correct the release page's text.
+2. Set the release back to a draft. Both systems' files then leave public
+   view, and `releases/latest` serves "the most recent non-prerelease,
+   non-draft release, sorted by `created_at`" (GitHub's REST
+   documentation), so the macOS update is not offered either: Garim reads
+   `releases/latest/download/garim-update.txt`, a path GitHub's page does
+   not define separately.
+3. Delete the Windows Setup asset by its id: an installed Windows Garim
+   then meets a failed download (`DownloadError::Fetch` with an HTTP
+   status), macOS is untouched, and the retries follow ADR-0029.
+4. Publish the next patch version: the only way to replace bytes, since
+   a tag is never moved.
 
 ## Pinned actions
 

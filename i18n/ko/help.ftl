@@ -33,11 +33,11 @@ help-blurred-1 = 영상 전체가 흐리다면 가림이 얼굴을 못 찾은 �
 # draft (help): not yet confirmed by the maintainer
 help-blurred-2 = 얼굴을 못 찾을 때 무엇을 보여 줄지는 설정의 '영상에서 얼굴을 못 찾을 때'에서 바꿀 수 있어요.
 # draft (help): not yet confirmed by the maintainer
-help-mask-blur-title = 얼굴 하나만 흐려지거나 영상이 잠깐 멈춰요
+help-mask-blur-title = 얼굴이 흐려지거나 마스크 없이 보이거나, 영상이 잠깐 멈춰요
 # draft (help): not yet confirmed by the maintainer
-help-mask-blur-1 = 마스크 방식에서는 마스크를 제대로 씌울 수 있을 때까지 그 얼굴을 흐리게 가려요(이미 가려진 얼굴 옆에 새로 나타난 얼굴은 잠깐 먼저 보일 수 있어요). 씌운 마스크를 믿을 수 없게 되면 몇 초 동안 조금 전 영상을 그대로 보내기도 해요.
+help-mask-blur-1 = 마스크 방식에서는 카메라가 켜진 뒤 첫 마스크를 씌울 수 있을 때까지 얼굴을 흐리게 가려요. 그 뒤로는 흐리게 가리지 않아요. 마스크를 씌우지 못한 얼굴(방금 들어온 사람, 세 번째 사람, 많이 돌린 얼굴)은 마스크 없이 보여요. 씌운 마스크를 믿을 수 없게 되면 먼저 몇 초 동안 조금 전 영상을 그대로 보내기도 해요.
 # draft (help): not yet confirmed by the maintainer
-help-mask-blur-2 = 마스크를 아예 쓸 수 없으면 얼굴은 계속 흐리게 가려져요(이미 가려진 얼굴 옆에 새로 나타난 얼굴은 잠깐 먼저 보일 수 있어요). 다른 방식을 골랐다가 '마스크'를 다시 고르면 다시 시도해요. 가림 창을 닫아 둔 동안에는 영상 위의 안내가 보이지 않아요.
+help-mask-blur-2 = 마스크를 아예 쓸 수 없으면 얼굴은 계속 흐리게 가려져요. 다른 방식을 골랐다가 '마스크'를 다시 고르면 다시 시도해요. 가림 창을 닫아 둔 동안에는 영상 위의 안내가 보이지 않아요.
 # draft (help): not yet confirmed by the maintainer
 help-bare-title = 얼굴이 그대로 보여요
 # draft (help): not yet confirmed by the maintainer
@@ -46,6 +46,8 @@ help-bare-1 = 회의 앱이 Garim Camera가 아닌 다른 카메라를 쓰고 �
 help-bare-2 = 설정에서 '그대로 보여주기'를 골랐다면, 얼굴을 못 찾는 동안 영상이 가려지지 않고 그대로 나가요.
 # draft (help): not yet confirmed by the maintainer
 help-bare-off = 가리는 방식에서 '비활성'을 골랐다면, 얼굴을 가리지 않고 영상이 그대로 나가요.
+# draft (help): not yet confirmed by the maintainer
+help-bare-later = 이미 가려진 얼굴이 있을 때 새로 나타난 얼굴(들어온 사람, 빠르게 움직인 내 얼굴)은 가림이 꾸준히 찾을 때까지 잠깐 가려지지 않을 수 있어요. 가림이 가끔씩만 찾는 얼굴은 계속 가려지지 않을 수 있어요. 그동안에도 가림은 얼굴을 가리고 있다고 표시해요.
 # draft (help): not yet confirmed by the maintainer
 help-show-title = 일부러 얼굴을 보여 주려면
 # draft (help): not yet confirmed by the maintainer

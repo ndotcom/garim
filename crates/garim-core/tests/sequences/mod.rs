@@ -254,6 +254,9 @@ pub struct Outcome {
     /// Each bare face under `Covered` or `Holding` that no rule required
     /// covered, as (identity, capture time) (see the ledger).
     pub residuals: Vec<(u32, u64)>,
+    /// Each bare face under `Covered` or `Holding` that may not count, as
+    /// (identity, capture time) (see the ledger).
+    pub uncounted: Vec<(u32, u64)>,
 }
 
 /// What a run produced, with each frame's plan as the policy left it, in
@@ -264,12 +267,6 @@ pub struct MaskOutcome {
     pub outcome: Outcome,
     /// Each frame's plan.
     pub plans: Vec<PlanSeen>,
-    /// Each bare face the candidate rule withheld at its first detection,
-    /// as (identity, capture time) (see the ledger).
-    pub withheld: Vec<(u32, u64)>,
-    /// Each bare held face the candidate rule released, as (identity,
-    /// capture time) (see the ledger).
-    pub released: Vec<(u32, u64)>,
 }
 
 impl Outcome {
@@ -459,11 +456,7 @@ pub fn run_masked(
         rejection,
         excuses_used: ledger.excuses_used().clone(),
         residuals: ledger.residuals().to_vec(),
+        uncounted: ledger.uncounted().to_vec(),
     };
-    MaskOutcome {
-        outcome,
-        plans,
-        withheld: ledger.withheld().to_vec(),
-        released: ledger.released().to_vec(),
-    }
+    MaskOutcome { outcome, plans }
 }

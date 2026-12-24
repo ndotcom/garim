@@ -14,4 +14,5 @@ mod recorder;
 mod redirect;
 mod schedule;
 mod self_check;
+mod setup;
 mod wire;

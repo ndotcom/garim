@@ -23,4 +23,5 @@ mod own;
 mod region_blur;
 mod stand;
 mod strong_blur;
+mod undrawn;
 mod whole_frame;

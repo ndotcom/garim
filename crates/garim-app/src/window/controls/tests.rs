@@ -82,7 +82,7 @@ fn draw_own(
     let mut output = ControlsOutput::default();
     let mut rect = Rect::NOTHING;
     let tree = frame(ctx, events, |ui| {
-        let choices = (user, covering);
+        let choices = (user, false, covering);
         let row = (&mut *pictures, own);
         let scope = ui.scope(|ui| controls(ui, strings, choices, row, has_segmenter, false, true));
         output = scope.inner;
@@ -109,7 +109,7 @@ fn click_covering(
         let pass = controls(
             ui,
             strings,
-            (user, covering),
+            (user, false, covering),
             (&mut pictures, &OwnRow::default()),
             true,
             false,
@@ -134,7 +134,7 @@ fn click_item(strings: &Strings, user: &UserSettings, name: &str) -> Option<User
     let at = bounds(item(&tree, name)).center();
     let mut chosen = None;
     click(&ctx, at, |ui| {
-        let choices = (user, Covering::On);
+        let choices = (user, false, Covering::On);
         let row = (&mut pictures, &OwnRow::default());
         chosen = chosen.or(controls(ui, strings, choices, row, true, false, true).chosen);
     });
@@ -423,6 +423,63 @@ fn the_middle_slot_says_faces_are_not_covered_and_keeps_its_height() {
     }
 }
 
+/// The controls drawn under 비활성 with covering replaced or not, as the
+/// window draws them; the tree and the rect.
+fn shown_off(strings: &Strings, user: &UserSettings, replaced: bool) -> (Tree, Rect) {
+    let mut pictures = EmojiPictures::new();
+    let mut rect = Rect::NOTHING;
+    let tree = frame(&themed(), Vec::new(), |ui| {
+        let choices = (user, replaced, Covering::Off);
+        let row = (&mut pictures, &OwnRow::default());
+        let scope = ui.scope(|ui| controls(ui, strings, choices, row, true, false, true));
+        rect = scope.response.rect;
+    });
+    (tree, rect)
+}
+
+/// While the loop covers in place of the user's Off, the slot says the
+/// setting is not in effect, in the same place and look as its sentence;
+/// nothing outside the slot moves.
+#[test]
+fn the_middle_slot_says_not_in_effect_while_covering_is_replaced_and_keeps_its_height() {
+    for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+        let strings = Strings::new(locale);
+        let note = strings.label(OFF_NOT_IN_EFFECT_ID);
+        assert_ne!(note, strings.label(OFF_NOTE_ID), "{locale:?}");
+        let start = user(CoverStyle::Emoji);
+        let (tree, whole) = shown_off(&strings, &start, true);
+        let groups = groups(&tree);
+        assert_eq!(groups.len(), 2, "{locale:?}: a middle control is shown");
+        let labels: Vec<&Node> = tree
+            .nodes
+            .iter()
+            .filter(|node| node.role() == Role::Label && node.value() == Some(note.as_str()))
+            .collect();
+        let [label] = labels[..] else {
+            panic!("{locale:?}: {} notes", labels.len());
+        };
+        let at = bounds(label);
+        assert!(at.top() >= bounds(groups[0]).bottom(), "{locale:?} {at:?}");
+        assert!(at.bottom() <= bounds(groups[1]).top(), "{locale:?} {at:?}");
+        let painted = painted_texts(&tree, &note);
+        let [text] = painted[..] else {
+            panic!("{locale:?}: painted {} times", painted.len());
+        };
+        assert!(!text.galley.elided, "{locale:?}: cut");
+        let (not_replaced, not_whole) = shown_off(&strings, &start, false);
+        assert!(painted_texts(&not_replaced, &note).is_empty(), "{locale:?}");
+        assert_eq!(
+            rects_outside_the_slot(&tree, whole),
+            rects_outside_the_slot(&not_replaced, not_whole),
+            "{locale:?}"
+        );
+        assert!(
+            !note.contains(OFF_NOT_IN_EFFECT_ID),
+            "{locale:?}: no string"
+        );
+    }
+}
+
 #[test]
 fn the_fourth_segment_is_reached_and_chosen_by_the_keyboard() {
     use crate::window::test_support::key;
@@ -469,7 +526,7 @@ fn clicked_tree(strings: &Strings, user: &UserSettings, name: &str) -> Tree {
         controls(
             ui,
             strings,
-            (user, Covering::On),
+            (user, false, Covering::On),
             (&mut pictures, &OwnRow::default()),
             true,
             false,
@@ -951,7 +1008,7 @@ fn without_the_model_only_none_can_be_chosen() {
         let at = bounds(item(&tree, name)).center();
         let mut chosen = None;
         click(&ctx, at, |ui| {
-            let choices = (&user, Covering::On);
+            let choices = (&user, false, Covering::On);
             let row = (&mut pictures, &OwnRow::default());
             chosen = chosen.or(controls(ui, &strings, choices, row, false, false, true).chosen);
         });
@@ -1266,7 +1323,7 @@ fn draw_picking(
             controls(
                 ui,
                 strings,
-                (user, Covering::On),
+                (user, false, Covering::On),
                 (&mut *pictures, &OwnRow::default()),
                 has_segmenter,
                 can_pick,
@@ -1371,7 +1428,7 @@ fn the_link_is_a_link_with_a_chevron_and_opens_by_click_and_by_keys() {
     draw_link(&ctx, (&strings, &user, true), &mut pictures, vec![]);
     let mut opened = false;
     click(&ctx, rect.center(), |ui| {
-        let choices = (&user, Covering::On);
+        let choices = (&user, false, Covering::On);
         let row = (&mut pictures, &OwnRow::default());
         opened |= controls(ui, &strings, choices, row, true, true, true).change_picture;
     });
@@ -1522,7 +1579,7 @@ fn choosing_the_picture_effect_paints_the_link_in_the_same_pass() {
     let at = bounds(item(&tree, "Image")).center();
     let mut chosen = None;
     let tree = click(&ctx, at, |ui| {
-        let choices = (&user, Covering::On);
+        let choices = (&user, false, Covering::On);
         let row = (&mut pictures, &OwnRow::default());
         let output = controls(ui, &strings, choices, row, true, true, true);
         chosen = chosen.or(output.chosen);
@@ -1589,7 +1646,7 @@ fn a_focused_link_draws_its_ring_only_when_told() {
             controls(
                 ui,
                 &strings,
-                (&user, Covering::On),
+                (&user, false, Covering::On),
                 (&mut pictures, &OwnRow::default()),
                 true,
                 true,
@@ -2449,7 +2506,7 @@ fn choosing_away_stops_painting_the_link_in_the_same_pass() {
     let at = bounds(item(&tree, "Blur")).center();
     let mut chosen = None;
     let tree = click(&ctx, at, |ui| {
-        let choices = (&user, Covering::On);
+        let choices = (&user, false, Covering::On);
         let row = (&mut pictures, &OwnRow::default());
         let output = controls(ui, &strings, choices, row, true, true, true);
         chosen = chosen.or(output.chosen);
@@ -2638,8 +2695,16 @@ fn the_empty_tile_stands_for_a_stored_own_choice_with_nothing_held() {
     let mut chosen = None;
     click(&ctx, at, |ui| {
         let row = (&mut pictures, &own);
-        chosen = chosen
-            .or(controls(ui, &strings, (&start, Covering::On), row, true, false, true).chosen);
+        chosen = chosen.or(controls(
+            ui,
+            &strings,
+            (&start, false, Covering::On),
+            row,
+            true,
+            false,
+            true,
+        )
+        .chosen);
     });
     let chosen = chosen.expect("a choice");
     assert_eq!(chosen.emoji, EmojiChoice::Cat);
@@ -2709,7 +2774,7 @@ fn a_click_on_the_own_tile_chooses_it_and_asks_for_nothing() {
         let pass = controls(
             ui,
             &strings,
-            (&user, Covering::On),
+            (&user, false, Covering::On),
             (&mut pictures, &held),
             true,
             false,
@@ -2820,8 +2885,16 @@ fn the_own_links_ask_by_click_and_by_a_first_key_press_only() {
         let mut asked = None;
         click(&ctx, at, |ui| {
             let row = (&mut pictures, &held);
-            asked =
-                asked.or(controls(ui, &strings, (&user, Covering::On), row, true, false, true).own);
+            asked = asked.or(controls(
+                ui,
+                &strings,
+                (&user, false, Covering::On),
+                row,
+                true,
+                false,
+                true,
+            )
+            .own);
         });
         assert_eq!(asked, Some(ask), "{name}");
     }
@@ -2862,7 +2935,16 @@ fn the_add_link_alone_asks_for_a_pick() {
     let mut asked = None;
     click(&ctx, at, |ui| {
         let row = (&mut pictures, &own);
-        asked = asked.or(controls(ui, &strings, (&user, Covering::On), row, true, false, true).own);
+        asked = asked.or(controls(
+            ui,
+            &strings,
+            (&user, false, Covering::On),
+            row,
+            true,
+            false,
+            true,
+        )
+        .own);
     });
     assert_eq!(asked, Some(OwnAsk::Pick));
 }
@@ -2934,7 +3016,15 @@ fn the_background_link_keeps_its_chevron_beside_the_own_links() {
     let own = own_row(Some(own_tile(2, 4)), true);
     let tree = frame(&ctx, vec![], |ui| {
         let row = (&mut pictures, &own);
-        controls(ui, &strings, (&user, Covering::On), row, true, true, true);
+        controls(
+            ui,
+            &strings,
+            (&user, false, Covering::On),
+            row,
+            true,
+            true,
+            true,
+        );
     });
     let background = tree.named("Change image").expect("the 배경 link");
     assert_eq!(chevrons_in(&tree, bounds(background)), 1);

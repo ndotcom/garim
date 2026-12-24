@@ -222,6 +222,60 @@ bool write_line(StartRequest &request) noexcept {
                     argument) > 0;
 }
 
+// --- The installed layout ---------------------------------------------------
+
+// The Program Files text's length without its one trailing backslash, or 0
+// when it is no plain path: `X:\` and at least one character, no `/`, no
+// doubled backslash (nor a second trailing one), no component `.` or `..`.
+size_t plain_program_files(const wchar_t *text, size_t chars) noexcept {
+  size_t length = wcsnlen(text, chars);
+  if (length == chars) {
+    return 0;
+  }
+  if (length > 0 && text[length - 1] == L'\\') {
+    --length;
+  }
+  if (length < 4 || !has_drive_root(text, length)) {
+    return 0;
+  }
+  size_t start = 3;
+  for (size_t i = 3; i <= length; ++i) {
+    if (i < length && text[i] == L'/') {
+      return 0;
+    }
+    if (i == length || text[i] == L'\\') {
+      const size_t part = i - start;
+      const bool dots = text[start] == L'.' &&
+                        (part == 1 || (part == 2 && text[start + 1] == L'.'));
+      if (part == 0 || dots) {
+        return 0;
+      }
+      start = i + 1;
+    }
+  }
+  return length;
+}
+
+// True when `at` begins with the `length` characters of `part`, ignoring
+// case, followed by a backslash; `at` then moves past that backslash. The
+// caller has made sure `at` holds that many characters.
+bool is_part_then_backslash(const wchar_t *&at, const wchar_t *part,
+                            size_t length) noexcept {
+  if (CompareStringOrdinal(at, static_cast<int>(length), part,
+                           static_cast<int>(length), TRUE) != CSTR_EQUAL ||
+      at[length] != L'\\') {
+    return false;
+  }
+  at += length + 1;
+  return true;
+}
+
+// A file name of its own: not empty, not `.` or `..`, no `\ / :`.
+bool is_plain_file_part(const wchar_t *file) noexcept {
+  return file[0] != L'\0' && wcscmp(file, L".") != 0 &&
+         wcscmp(file, L"..") != 0 && wcspbrk(file, L"\\/:") == nullptr;
+}
+
 // --- The work item ----------------------------------------------------------
 
 struct Queued {
@@ -245,9 +299,8 @@ void CALLBACK run_queued(PTP_CALLBACK_INSTANCE instance,
 // --- The product ------------------------------------------------------------
 
 bool product_read_path(void *, StartRequest &request) noexcept {
-  const ProductTarget target = product_target();
-  return read_host_path(target.root, target.key, target.value, request) &&
-         build_command_line(request, target.file_name, drive_is_fixed);
+  return garim::read_installed_host(garim::product_target(),
+                                    garim::drive_is_fixed, request);
 }
 
 bool product_submit(void *, StartRequest *request) noexcept {
@@ -330,8 +383,8 @@ bool may_start(uint64_t now, uint64_t gap_ticks,
   return last.compare_exchange_strong(seen, now > 1 ? now : 1);
 }
 
-bool read_host_path(HKEY root, const wchar_t *key, const wchar_t *value,
-                    StartRequest &request) noexcept {
+bool read_machine_text(HKEY root, const wchar_t *key, const wchar_t *value,
+                       StartRequest &request) noexcept {
   DWORD size = sizeof(request.path);
   const LSTATUS status = RegGetValueW(
       root, key, value, RRF_RT_REG_SZ | RRF_NOEXPAND | RRF_SUBKEY_WOW6464KEY,
@@ -341,6 +394,49 @@ bool read_host_path(HKEY root, const wchar_t *key, const wchar_t *value,
     return false;
   }
   return true;
+}
+
+bool host_path_from(const wchar_t *module_path, const ProductTarget &names,
+                    wchar_t *path, size_t chars) noexcept {
+  const size_t length = plain_program_files(path, chars);
+  const size_t directory = wcslen(names.directory_name);
+  const size_t filters = wcslen(names.filters_name);
+  const size_t file = wcslen(names.file_name);
+  if (length == 0 || length + 1 + directory + 1 + file + 1 > chars) {
+    return false;
+  }
+  // <Program Files>\<directory>\<filters>\, then the module's own file.
+  const size_t prefix = length + 1 + directory + 1 + filters + 1;
+  const wchar_t *at = module_path;
+  if (wcsnlen(module_path, prefix + 1) <= prefix ||
+      !is_part_then_backslash(at, path, length) ||
+      !is_part_then_backslash(at, names.directory_name, directory) ||
+      !is_part_then_backslash(at, names.filters_name, filters) ||
+      !is_plain_file_part(at)) {
+    return false;
+  }
+  path[length] = L'\\';
+  wmemcpy(path + length + 1, names.directory_name, directory);
+  path[length + 1 + directory] = L'\\';
+  wmemcpy(path + length + 2 + directory, names.file_name, file + 1);
+  return true;
+}
+
+bool own_module_path(wchar_t *buffer, DWORD chars) noexcept {
+  const DWORD length = GetModuleFileNameW(module_instance(), buffer, chars);
+  return length != 0 && length < chars;
+}
+
+// request.line holds the module's path only until build_command_line
+// writes the line over it; request.path holds Windows' text, then the
+// host's path.
+bool read_installed_host(const ProductTarget &target,
+                         bool (*is_fixed)(const wchar_t *root),
+                         StartRequest &request) noexcept {
+  return read_machine_text(target.root, target.key, target.value, request) &&
+         own_module_path(request.line, static_cast<DWORD>(kLineChars)) &&
+         host_path_from(request.line, target, request.path, kLineChars) &&
+         build_command_line(request, target.file_name, is_fixed);
 }
 
 bool drive_is_fixed(const wchar_t *root) noexcept {
@@ -498,8 +594,12 @@ StepOutcome start_step(uint64_t now, uint64_t gap_ticks,
 }
 
 ProductTarget product_target() noexcept {
-  return ProductTarget{HKEY_LOCAL_MACHINE, GARIM_HOST_PATH_KEY,
-                       GARIM_HOST_PATH_VALUE, GARIM_HOST_FILE_NAME};
+  return ProductTarget{HKEY_LOCAL_MACHINE,
+                       L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion",
+                       L"ProgramFilesDir",
+                       GARIM_INSTALL_DIRECTORY_NAME,
+                       GARIM_FILTERS_DIRECTORY_NAME,
+                       GARIM_HOST_FILE_NAME};
 }
 
 StepOutcome product_start_step(uint64_t now, uint64_t gap_ticks,

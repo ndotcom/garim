@@ -93,7 +93,11 @@ mod tests {
     use crate::window::chrome::WINDOW_IDS;
     use crate::window::controls::CONTROLS_IDS;
     use crate::window::help_view::HELP_IDS;
+
+    /// The installer's outcome line that takes the running version.
+    const OUTCOME_INSTALLED_ID: &str = "about-update-outcome-installed";
     use crate::window::info_view::{ABOUT_IDS, INSTALL_LINE_IDS};
+    use crate::window::main_view::NOTICE_ID;
     use crate::window::settings_view::{SETTINGS_IDS, SETTINGS_NAME_IDS};
     use crate::window::setup_view::SETUP_IDS;
     use std::collections::BTreeSet;
@@ -213,9 +217,9 @@ mod tests {
     /// Settings, of its information screens (the lines that take a version
     /// formatted with one), of the setup view and of Help, the two Settings messages
     /// that take a camera's name (`Strings::with_camera_name`, with an
-    /// ASCII name and a Korean one), and every tray string (the refused Quit's as
-    /// `Strings::quit_refused` formats it, with the name `Zoom` and without
-    /// a name).
+    /// ASCII name and a Korean one), and every tray string (the quit
+    /// question's sentence as `Strings::quit_ask` formats it, with the name
+    /// `Zoom` and without a name).
     fn every_text(strings: &Strings) -> Vec<(&'static str, String)> {
         let mut texts = vec![(STRIP_CLOSE_ID, strings.label(STRIP_CLOSE_ID))];
         let plain = [
@@ -228,9 +232,12 @@ mod tests {
             HELP_IDS,
         ];
         for ids in plain {
-            let plain_ids = ids
-                .iter()
-                .filter(|id| **id != UPDATE_NEWER_ID && !INSTALL_LINE_IDS.contains(id));
+            let plain_ids = ids.iter().filter(|id| {
+                **id != UPDATE_NEWER_ID
+                    && **id != OUTCOME_INSTALLED_ID
+                    && **id != NOTICE_ID
+                    && !INSTALL_LINE_IDS.contains(id)
+            });
             texts.extend(plain_ids.map(|id| (*id, strings.label(id))));
         }
         // 버전's newer-version sentence and its install lines take a
@@ -242,6 +249,14 @@ mod tests {
         for id in INSTALL_LINE_IDS {
             texts.push((id, strings.install_line(id, &version)));
         }
+        // The notice row's sentence names the version Garim is about to
+        // install.
+        texts.push((NOTICE_ID, strings.install_line(NOTICE_ID, &version)));
+        // The installer's outcome line names the running version.
+        texts.push((
+            OUTCOME_INSTALLED_ID,
+            strings.update_outcome(OUTCOME_INSTALLED_ID, "0.2.0"),
+        ));
         for id in SETTINGS_NAME_IDS {
             for name in ["Desk Cam", "내장 카메라"] {
                 texts.push((*id, strings.with_camera_name(id, name)));
@@ -250,8 +265,8 @@ mod tests {
         let zoom = AppName("Zoom".to_owned());
         for id in TRAY_IDS {
             let text = match *id {
-                "tray-quit-refused" => strings.quit_refused(Some(&zoom)),
-                "tray-quit-refused-no-app" => strings.quit_refused(None),
+                "tray-quit-ask" => strings.quit_ask(Some(&zoom)),
+                "tray-quit-ask-no-app" => strings.quit_ask(None),
                 _ => strings.label(id),
             };
             texts.push((*id, text));

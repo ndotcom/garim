@@ -628,7 +628,18 @@ user.
   32-bit and a 64-bit application must find the same one (ADR-0009). It
   is defined once, in `garim-vcam`'s layout module, and reaches the
   filter and its registration script through the generated header, which
-  a test compares. The identifier the filter carried during development
+  a test compares. [2026-12-21: the installer's script
+  (`platform/windows/installer/garim.iss`) is to hold a COPY of the
+  identifier as a literal, as the filter's `identity.h` already does
+  (`kCameraClsid`), and no longer takes it as an input of its build: a
+  Setup built with an empty identifier deleted under the class root in
+  the test guest that day (nothing was published). A text test in
+  `platform/windows/scripts/tests/installer_scripts.tests.ps1` holds the
+  script's literal equal to the generated header's text exactly (case,
+  braces and digits). The identifier is still defined once, in the
+  layout module; the copies are held to it by tests. (Entered by the
+  coordinator ahead of the Windows lane's change; wording to be reviewed
+  by the maintainer.)] The identifier the filter carried during development
   is retired; `platform/windows/README.md` says how to remove a
   registration made with it.
 - **The check.** Before each real try at starting (at most once a second,
@@ -791,7 +802,62 @@ here. A reader's graph starting a real host has not been run.
   quotation mark and ends in the host's file name. The check reads the
   path's text and the drive's type; a link inside the path is not
   followed. Only an administrator writes the value and the directory it
-  names. The names are provisional until the installer's
+  names.
+  [Changed 2026-12-21: the filter no longer reads a value of Garim's. It
+  takes the full path of its own module and tries a start only when that
+  path is `<Program Files>\Garim\filters\<file>`, where Program Files is
+  Windows' value `ProgramFilesDir` under
+  `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion`, read as `REG_SZ` in
+  the 64-bit view with no expansion; the comparison ignores case and
+  accepts no other spelling of the path. The program it starts is
+  `<Program Files>\Garim\garim-app.exe`, built from that value and not
+  from the module's path, and the checks above (a fixed local disk by
+  drive letter, no quotation mark, the host's file name, no link
+  followed) apply to it as they did to the value. A copy of the filter
+  anywhere else (a development build, a per-user registration of a copy)
+  starts nothing. Setup installs into the directory the same value names
+  and writes nothing for this; "only an administrator writes the value"
+  now reads "only an administrator writes under Program Files". The
+  generated names are `GARIM_INSTALL_DIRECTORY_NAME`,
+  `GARIM_FILTERS_DIRECTORY_NAME` and `GARIM_HOST_FILE_NAME`, no longer
+  provisional: the installer's design (ADR-0027) installs to them and a
+  test pins the script to them; `GARIM_HOST_PATH_KEY` and
+  `GARIM_HOST_PATH_VALUE` are gone, and with them two of the layout's
+  name tests change (no byte of the layout does; "the layout's tests
+  are unchanged" below holds for all but those two). "Until an installer
+  writes the value the filter starts nothing: the value is the switch"
+  no longer holds: no value is written, and the switch is the call
+  (ADR-0019's note). In the #619 bracket, "both that call and the value
+  are needed for a start" now reads "that call is the switch", and "a
+  read of the value" is a read of Windows' value and of the module's
+  path. Why: the value needed Setup to write and protect a key of
+  Garim's own, and let an administrator point the start at any file
+  named `garim-app.exe`; this is the second of the two ways the last
+  sentence of this item left to the installer's design. Precedents
+  beside those already named here: TortoiseGit (6f26b379), TortoiseSVN
+  (`ShellExt.cpp` L201-216, r29823), PowerToys (5ffe2b9b) and nppShell
+  (9a8aeb62) start their program from the module's folder, with no check
+  of the place seen in the cited lines; "under Program Files" is checked
+  before a start by Mozilla's maintenance service
+  (`toolkit/mozapps/update/common/updatecommon.cpp` L383-496 at
+  cc211618: the registry value in the 64-bit view, ignoring case, a
+  separator required) and by Chromium's updater
+  (`chrome/updater/win/app_command_runner.cc` L123-135 at d38f5bf2:
+  shell folders and, for a 32-bit process, the environment variable
+  `ProgramW6432`; case-sensitive except the drive letter). Garim follows
+  Mozilla on the source (the filter runs inside other programs and does
+  not trust their environment) and on case. Limits. What keeps the
+  started file Garim's is that only an administrator writes under
+  Program Files. Windows keeps drive letters per logon session; a
+  program already running as the user may be able to change what `C:\`
+  means for that user's own programs (the documented call refuses an
+  existing name; a direct way was described by Project Zero in 2015 and
+  was not verified on current Windows); such a program can start any
+  program itself. File virtualization applies to legacy 32-bit programs;
+  the start step's refusal of a virtualized token stands for that reason
+  as well as for the registry's. (Entered by the coordinator; wording to
+  be reviewed by the maintainer.)]
+  The names are provisional until the installer's
   design (ADR-0019) and are defined once, in the generated header
   (`GARIM_HOST_PATH_KEY`, `GARIM_HOST_PATH_VALUE`, `GARIM_HOST_FILE_NAME`,
   and the argument `GARIM_STARTED_BY_CAMERA_ARGUMENT`); no byte of the

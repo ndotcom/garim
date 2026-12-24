@@ -108,11 +108,13 @@ fn take_instance_lock(
 /// build's `--onnxruntime` and `--model`) or the installation's; returns 1
 /// when the window could not
 /// be opened, after telling the user where `platform::tell_window_failed`
-/// can.
+/// can. With the Windows installer's `outcome` it opens on 버전, which says
+/// it once.
 fn open_window(
     settled: &garim_app::platform::Settled,
     paths: Option<garim_app::install::Paths>,
     lock: garim_app::instance::SharedLock,
+    outcome: Option<garim_app::start::Token>,
 ) -> ExitCode {
     use garim_app::i18n;
     use garim_app::keeper::CameraChoice;
@@ -173,10 +175,23 @@ fn open_window(
     );
     // Decodes the compiled-in keys and nothing else: no client, no
     // connection; 버전 draws the row when the keys decode (ADR-0026). The
-    // system's answer on the automatic check is passed in as a value.
-    let updates = garim_app::updater::UpdateHandle::new(garim_app::platform::auto_update(
-        garim_app::platform::SYSTEM,
-    ));
+    // system's answers on the automatic check and on which table of the
+    // manifest this build reads are passed in as values. Whether this copy
+    // runs from its installed place is read once, here: the handle's guard
+    // and the window's Windows install read the same answer.
+    let in_place = garim_app::platform::installed_place(garim_app::platform::SYSTEM) == Some(true);
+    let updates = garim_app::updater::UpdateHandle::new(
+        garim_app::platform::auto_update(garim_app::platform::SYSTEM),
+        garim_app::platform::manifest_target(
+            garim_app::platform::SYSTEM,
+            garim_app::platform::ARCH,
+        ),
+        garim_app::platform::unasked_by(
+            garim_app::platform::SYSTEM,
+            in_place,
+            !cfg!(debug_assertions),
+        ),
+    );
     // Only a start that opens the window's loop reaches this, so a start by
     // the camera that hands over never begins the check (ADR-0029).
     garim_app::platform::start_self_check(updates.self_check());
@@ -196,6 +211,7 @@ fn open_window(
         access: garim_app::window::CameraAccess::of(source.access_handle()),
         driver: garim_app::window::DriverSetupSeam::of(source.driver_setup()),
         updates: garim_app::window::UpdateSeam::of(updates),
+        in_place,
         // The window releases and retakes the lock through it when Garim
         // restarts itself.
         restart: garim_app::window::RestartSeam::of(lock, marker),
@@ -209,10 +225,16 @@ fn open_window(
         // wait for the portal up to its bound, and a read that ran out of
         // time leaves its thread behind (ADR-0010's amendment).
         fallback_theme: fallback_theme_for(garim_app::platform::system_theme(settled)),
-        // The system's theme, the main screen and no refusal said: the
-        // development example alone sets these otherwise.
+        // The system's theme and no refusal said: the development example
+        // alone sets these otherwise. The main screen, or 버전 when the
+        // installer's outcome is carried, so that it is said there.
         forced_theme: None,
-        start: garim_app::window::StartScreen::Main,
+        start: if outcome.is_some() {
+            garim_app::window::StartScreen::Version
+        } else {
+            garim_app::window::StartScreen::Main
+        },
+        outcome,
         own_refused: None,
         install_shown: None,
         // The marker's facts as they are: whether the start shows its
@@ -424,9 +446,10 @@ mod tests {
             let whole = run.contains("keeper_and_saved(") && run.contains("Box::new(app)");
             assert!(whole, "{ending:?}: not run's whole body: {run}");
             // A slice that missed run's closing line runs on to the end of
-            // the file: `run` is about 50 lines long.
+            // the file. `run` is about a hundred lines long; the bound only
+            // shows that the slice did not run on into the rest of the file.
             let count = run.lines().count();
-            assert!(count < 100, "{ending:?}: {count} lines, not run's alone");
+            assert!(count < 150, "{ending:?}: {count} lines, not run's alone");
             assert!(!run.contains("load_camera"), "run reads the file: {run}");
         }
     }
@@ -745,9 +768,10 @@ mod tests {
         assert_only(&lines, &allowed, "`take_instance_lock` before the lock");
     }
 
-    /// eframe's winit and the direct line `garim-app` names for its macOS
-    /// event-loop option must stay one crate: two would give the option to
-    /// an event loop eframe never builds.
+    /// eframe's winit and the direct lines `garim-app` names for its macOS
+    /// event-loop option and its Windows call on the window must stay one
+    /// crate: two would give the option to an event loop eframe never
+    /// builds, and the call to a window type eframe never makes.
     #[test]
     fn the_lock_holds_one_winit() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
@@ -760,8 +784,39 @@ mod tests {
             .count();
         assert_eq!(
             entries, 1,
-            "Cargo.lock must hold exactly one winit: eframe's and garim-app's direct line must stay one crate"
+            "Cargo.lock must hold exactly one winit: eframe's and garim-app's direct lines (the macOS event-loop option, the Windows call on the window) must stay one crate"
         );
+    }
+
+    /// `platform::clear_undecorated_shadow` rests on what these two versions
+    /// do (where egui-winit sets the undecorated shadow, whether eframe
+    /// makes the root window anew without calling the creator, how winit's
+    /// handler moves the client area); a new version is read again before
+    /// it is taken.
+    #[test]
+    fn the_lock_holds_the_versions_the_window_was_read_against() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let pinned = [
+            (
+                "name = \"egui-winit\"",
+                "version = \"0.37.0\"",
+                "egui-winit changed: read again where it sets winit's undecorated shadow (create_winit_window_attributes and the Decorations command) and whether eframe makes the root window anew without calling the creator, then update this version; see platform::clear_undecorated_shadow",
+            ),
+            (
+                "name = \"winit\"",
+                "version = \"0.30.13\"",
+                "winit changed: read its Windows WM_NCCALCSIZE handler again (the undecorated shadow's one-pixel move), then update this version; see platform::clear_undecorated_shadow",
+            ),
+        ];
+        for (name, version, message) in pinned {
+            let at: Vec<usize> = (0..lines.len()).filter(|&i| lines[i] == name).collect();
+            assert_eq!(at.len(), 1, "{message}");
+            assert_eq!(lines.get(at[0] + 1), Some(&version), "{message}");
+        }
     }
 
     /// `text` without `//` comments and whitespace, cut at `#[cfg(test)]`
@@ -820,9 +875,17 @@ mod tests {
             let start = file.find("fnopen_window(").unwrap();
             let end = start + file[start..].find("fnfallback_theme_for(").unwrap();
             let body = &file[start..end];
+            let place = body.find(concat!(
+                "letin_place=garim_app::platform::installed_place(",
+                "garim_app::platform::SYSTEM)==Some(true);"
+            ));
             let bound = body.find(concat!(
                 "letupdates=garim_app::updater::Update",
-                "Handle::new(garim_app::platform::auto_update(garim_app::platform::SYSTEM,));"
+                "Handle::new(garim_app::platform::auto_update(garim_app::platform::SYSTEM),",
+                "garim_app::platform::manifest_target(garim_app::platform::SYSTEM,",
+                "garim_app::platform::ARCH,),",
+                "garim_app::platform::unasked_by(garim_app::platform::SYSTEM,",
+                "in_place,!cfg!(debug_assertions),),);"
             ));
             let started = body.find("garim_app::platform::start_self_check(updates.self_check());");
             let parts = body.find("letparts=garim_app::window::Parts{");
@@ -830,9 +893,17 @@ mod tests {
                 "updates:garim_app::window::UpdateSeam",
                 "::of(updates),"
             ));
-            let ordered = bound.is_some() && bound < started && started < parts && parts < seam;
+            // The window is handed the same value (`Parts::in_place`).
+            let handed = parts.and_then(|at| body[at..].find("in_place,"));
+            let ordered = place.is_some()
+                && place < bound
+                && bound < started
+                && started < parts
+                && parts < seam
+                && handed.is_some();
             assert!(ordered, "{ending:?}: {body}");
             assert_eq!(file.matches("start_self_check(").count(), 1, "{file}");
+            assert_eq!(file.matches("installed_place(").count(), 1, "{file}");
         }
     }
 
@@ -925,20 +996,35 @@ mod tests {
         texts
     }
 
-    /// Every `.rs` file under `src` that is not a whole test file
-    /// (`tests.rs`, anything under a `tests` directory, `test_log.rs`), as
-    /// its path from `src` with `/` separators and its text. A walk of the
-    /// directory, so a new file is seen without being listed.
+    /// Every `.rs` file under the app's `src` and then under
+    /// `garim-vision`'s, that is not a whole test file (`tests.rs`,
+    /// anything under a `tests` directory, `test_log.rs`), as its path from
+    /// its `src` with `/` separators (`garim-vision/` before the vision
+    /// crate's) and its text. A walk of the directories, so a new file is
+    /// seen without being listed.
     fn product_sources() -> Vec<(String, String)> {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut pending = vec![src.clone()];
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = sources_under(&manifest.join("src"), "");
+        let vision = manifest.join("../garim-vision/src");
+        // A missing crate would make the scan pass on nothing.
+        assert!(
+            vision.is_dir(),
+            "garim-vision's sources are not at {vision:?}"
+        );
+        files.extend(sources_under(&vision, "garim-vision/"));
+        files
+    }
+
+    /// `product_sources` for one `src` directory, each name after `prefix`.
+    fn sources_under(src: &std::path::Path, prefix: &str) -> Vec<(String, String)> {
+        let mut pending = vec![src.to_path_buf()];
         let mut files = Vec::new();
         while let Some(path) = pending.pop() {
             if path.is_dir() {
                 pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
                 continue;
             }
-            let relative = path.strip_prefix(&src).unwrap();
+            let relative = path.strip_prefix(src).unwrap();
             let parts: Vec<String> = relative
                 .components()
                 .map(|part| part.as_os_str().to_string_lossy().into_owned())
@@ -946,7 +1032,8 @@ mod tests {
             let name = parts.last().unwrap().as_str();
             let test_file = name == "tests.rs" || name == "test_log.rs";
             if name.ends_with(".rs") && !test_file && !parts.iter().any(|p| p == "tests") {
-                files.push((parts.join("/"), std::fs::read_to_string(&path).unwrap()));
+                let shown = format!("{prefix}{}", parts.join("/"));
+                files.push((shown, std::fs::read_to_string(&path).unwrap()));
             }
         }
         files
@@ -1089,9 +1176,10 @@ mod tests {
     /// in the walker's whitespace-free form, by file, with the number of
     /// arguments that match exactly (a new use, or an entry no longer used,
     /// fails). Each type was opened and holds only Garim's own fieldless or
-    /// numeric types, or an I/O error's `ErrorKind` (fieldless, no path). A
-    /// new entry is argued for in the same way: its type opened, its
-    /// contents named here.
+    /// numeric types, or an I/O error's `ErrorKind` (fieldless, no path), or
+    /// `ort::ErrorCode` (fieldless at the pinned `ort` version; looked at
+    /// again when `ort` is raised). A new entry is argued for in the same
+    /// way: its type opened, its contents named here.
     const DEBUG_ALLOWED: &[(&str, &str, usize)] = &[
         // `io::ErrorKind`: fieldless.
         ("install.rs", "kind=?error.kind()", 1),
@@ -1136,7 +1224,7 @@ mod tests {
         ("platform/linux.rs", "?answer", 1),
         // `Option<bool>` twice.
         ("platform/windows.rs", "took=?next.took", 1),
-        ("platform/windows.rs", "rect=?next.rect", 1),
+        ("platform/windows.rs", "held=?next.held", 1),
         // `Raised` in both calls (output and inference threads): two
         // `RaiseStep`s (fieldless, or an `i32` code).
         ("pipeline/mod.rs", "?raised", 2),
@@ -1191,6 +1279,12 @@ mod tests {
             "matte_runs_1=?after.timing.matte_runs[1]",
             1,
         ),
+        // `InferenceError` (`garim-vision`'s `decode.rs`): fieldless.
+        ("garim-vision/yunet.rs", "?reason", 1),
+        ("garim-vision/landmarks.rs", "?reason", 1),
+        // `ort::ErrorCode`: fieldless; a variant's name, never the
+        // runtime's text.
+        ("garim-vision/yunet.rs", "?code", 1),
     ];
 
     /// What is wrong with `call` (on its original spacing) in `file`, if
@@ -1238,10 +1332,14 @@ mod tests {
     /// it says; a plain field named like an error is refused (a `&dyn
     /// Error` passed plainly prints its whole source chain).
     ///
+    /// It reads `garim-vision`'s sources too: their lines are shown in the
+    /// app's log as its own are.
+    ///
     /// Not covered: other plain fields (left to review), `println!` and
     /// `eprintln!`, `#[instrument(err)]` and `#[instrument]`'s fields,
-    /// `Span::record`, and a macro of the crate's own that wraps a log call
-    /// (none exists).
+    /// `Span::record`, a macro of either crate's own that wraps a log call
+    /// (none exists), and the log calls of the other workspace crates
+    /// (`garim-vcam`, `garim-capture`, the Linux helper), left to review.
     #[test]
     fn no_log_line_in_the_app_formats_an_errors_text_or_a_path() {
         let mut found = Vec::new();
@@ -1261,8 +1359,16 @@ mod tests {
                 }
             }
         }
-        // These files mark a `#[cfg(test)]` item before real log calls.
-        for file in ["window/controls.rs", "platform/mod.rs", "i18n.rs"] {
+        // These files mark a `#[cfg(test)]` item before real log calls, or
+        // are the vision crate's files that log: a walk that missed them
+        // would pass on nothing.
+        for file in [
+            "window/controls.rs",
+            "platform/mod.rs",
+            "i18n.rs",
+            "garim-vision/yunet.rs",
+            "garim-vision/landmarks.rs",
+        ] {
             assert!(seen.get(file).is_some_and(|&n| n >= 1), "{file}: {seen:?}");
         }
         for &(file, argument, count) in DEBUG_ALLOWED {
@@ -1619,11 +1725,17 @@ mod tests {
             );
             let handed = "whole_frame_picture:source.has_whole_frame_picture(),has_segmenter,";
             assert_eq!(body.matches(handed).count(), 1, "{ending:?}: {body}");
-            // The product opens on the main screen in the system's theme,
-            // and its install state follows the checks: only the
-            // development example sets these otherwise.
+            // The product opens in the system's theme, and its install
+            // state follows the checks: only the development example sets
+            // these otherwise. `main` decides the first screen from one
+            // fact alone, whether the installer's outcome is carried: 버전
+            // with it, the main screen without it, and hands the outcome on.
             for pinned in [
-                "start:garim_app::window::StartScreen::Main,",
+                concat!(
+                    "start:ifoutcome.is_some(){garim_app::window::StartScreen::Version",
+                    "}else{garim_app::window::StartScreen::Main},"
+                ),
+                "outcome,",
                 "forced_theme:None,",
                 "own_refused:None,",
                 "install_shown:None,",
@@ -1631,6 +1743,16 @@ mod tests {
                 let count = body.matches(pinned).count();
                 assert_eq!(count, 1, "{ending:?}: {pinned}: {body}");
             }
+            // The outcome is named three times: the parameter, the one
+            // choice above and the hand-on; nothing else in `open_window`
+            // reads it.
+            assert_eq!(body.matches("outcome").count(), 3, "{ending:?}: {body}");
+            // No other screen is chosen.
+            assert_eq!(
+                body.matches("StartScreen::").count(),
+                2,
+                "{ending:?}: {body}"
+            );
         }
     }
 
@@ -1819,6 +1941,27 @@ mod tests {
         let in_examples = occurrences_in("examples", entry);
         let lockstep_start = [(String::from("replay_measure/main.rs"), 1)];
         assert_eq!(in_examples, lockstep_start.into(), "{in_examples:?}");
+    }
+
+    /// egui-winit sets winit's undecorated-shadow flag again on a decorations
+    /// command and for every new viewport's window, while
+    /// `platform::clear_undecorated_shadow` clears it once, at creation. So
+    /// the crate sends no decorations command, opens no second viewport, and
+    /// sets decorations once, in `window/chrome.rs`'s builder. The names are
+    /// assembled with `concat!` so this test's own text does not count.
+    #[test]
+    fn garim_never_sets_its_windows_decorations_again() {
+        for needle in [
+            concat!("show_viewport", "_deferred"),
+            concat!("show_viewport", "_immediate"),
+            concat!("Decorations", "("),
+        ] {
+            let found = occurrences_in_src(needle);
+            assert!(found.is_empty(), "{needle}: {found:?}");
+        }
+        let builder = occurrences_in_src(concat!("with_decorations", "("));
+        let once_in_chrome = [(String::from("window/chrome.rs"), 1)];
+        assert_eq!(builder, once_in_chrome.into(), "{builder:?}");
     }
 
     #[test]

@@ -43,6 +43,10 @@ about-update-sentence-automatic = Garim asks GitHub about once a day whether a n
 # Information under the sentence when this copy does not check by itself.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-update-not-automatic = This copy of Garim does not check by itself.
+# Information under the sentence while this copy, by where it runs, cannot
+# update itself (macOS), with what to do; keep it whole.
+# draft (not in Applications): not yet confirmed by the maintainer
+about-update-cannot-here = This copy of Garim cannot update itself. Quit Garim, open the Garim disk image you downloaded, drag Garim from it into the Applications folder (replace the one there), then open it from there.
 # draft (ADR-0026): not yet confirmed by the maintainer
 about-update-checking = Checking for updates…
 # draft (ADR-0026): not yet confirmed by the maintainer
@@ -64,8 +68,6 @@ about-install-now = Install now
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-not-this-mac = A new version is available: { $version }. Garim cannot install it on this Mac.
 # draft (ADR-0029): not yet confirmed by the maintainer
-about-install-not-applications = A new version is available: { $version }. It can be installed only while Garim is in the Applications folder.
-# draft (ADR-0029): not yet confirmed by the maintainer
 about-install-camera-off = A new version is available: { $version }. It can be installed once Garim Camera is turned on.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-cannot-change = A new version is available: { $version }. Garim cannot be changed where it is.
@@ -79,6 +81,8 @@ about-install-downloading = Downloading the new version: { $version }
 about-install-ready-automatic = The new version is downloaded: { $version }. When Garim's window is closed and no app is using the camera, Garim tries to install it.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-ready = The new version is downloaded: { $version }. Press Install now to install it.
+# draft (ADR-0029): not yet confirmed by the maintainer
+about-install-ready-at-opening = The new version is downloaded: { $version }. Press Install now to install it. Otherwise, when Garim's window is next opened and no program is using Garim Camera, Garim says so and then tries to install it.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-ready-held = The new version is downloaded: { $version }. It cannot be installed while an app is using the camera.
 # draft (ADR-0029): not yet confirmed by the maintainer
@@ -97,6 +101,34 @@ about-install-fetch-failed-press = Could not download the new version: { $versio
 about-install-fetch-failed-by-hand = Could not download the new version: { $version }. Please download it from the releases page.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-install-leaving = Leaving this screen stops the installation.
+# The pressed install on Windows: the line in place of the install state's
+# own while the installer runs or after it ended.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-setup-waiting = Garim is starting the installer. Windows will ask for your approval.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-setup-stayed = A program is using Garim Camera, so Garim stays open and the installer will stop without installing.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-setup-reader = A program is using Garim Camera. Close it, then install.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-setup-refused = The update could not be installed. Quit Garim and run the installer from the releases page; if a program is using Garim Camera, close it first.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-setup-not-installed = The update was not installed.
+# What the installer said became of the update, once, when it started Garim
+# again; $version is the running version.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-outcome-installed = Garim was updated to { $version }.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-outcome-in-use = The update could not be installed because a program was using Garim Camera.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-outcome-failed = The update did not finish. Run the installer from the releases page.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-outcome-unknown = The update did not finish.
+# The row over the preview before Garim installs an update by itself on
+# Windows, and its button.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-notice = Installing { $version } in a moment.
+# draft (update on Windows): not yet confirmed by the maintainer
+about-update-notice-skip = Skip this version
 # The last window, shown when an update left no Garim at its path.
 # draft (ADR-0029): not yet confirmed by the maintainer
 about-last-title = Please install Garim again

@@ -62,14 +62,19 @@ behaviour are in section 10 and need ADRs.
    (Entered by the coordinator on 2026-12-08 under the maintainer's
    delegation; wording to be reviewed by them.)
    One row (question and answer) is about the Mask style, after the
-   row on a blurred picture; all four of its lines are drafts. Title: "얼굴 하나만
-   흐려지거나 영상이 잠깐 멈춰요" / "One face is blurred, or the picture
-   stops for a moment". First paragraph: "마스크 방식에서는 마스크를
-   제대로 씌울 수 있을 때까지 그 얼굴을 흐리게 가려요. 씌운 마스크를
-   믿을 수 없게 되면 몇 초 동안 조금 전 영상을 그대로 보내기도 해요." /
-   "With the Mask style, Garim blurs a face until it can place the mask.
-   If a mask can no longer be trusted, it may send an earlier picture
-   for a few seconds." Second paragraph: "마스크를 아예 쓸 수 없으면 얼굴은 계속
+   row on a blurred picture; all four of its lines are drafts. Title: "얼굴이
+   흐려지거나 마스크 없이 보이거나, 영상이 잠깐 멈춰요" / "A face is
+   blurred or shows without a mask, or the picture stops for a moment".
+   First paragraph: "마스크 방식에서는 카메라가 켜진 뒤 첫 마스크를 씌울
+   수 있을 때까지 얼굴을 흐리게 가려요. 그 뒤로는 흐리게 가리지 않아요.
+   마스크를 씌우지 못한 얼굴(방금 들어온 사람, 세 번째 사람, 많이 돌린
+   얼굴)은 마스크 없이 보여요. 씌운 마스크를 믿을 수 없게 되면 먼저 몇
+   초 동안 조금 전 영상을 그대로 보내기도 해요." / "With the Mask style,
+   when the camera starts Garim blurs faces until it can place the first
+   mask. After that it draws no blur: a face it can't mask (someone who
+   has just come into the picture, a third person, a face turned too far)
+   shows without one. If a mask can no longer be trusted, Garim may first
+   send an earlier picture for a few seconds." Second paragraph: "마스크를 아예 쓸 수 없으면 얼굴은 계속
    흐리게 가려져요. 다른 방식을 골랐다가 '마스크'를 다시 고르면 다시
    시도해요. 가림 창을 닫아 둔 동안에는 영상 위의 안내가 보이지 않아요."
    / "If masks can't be used at all, faces stay blurred. Choose another
@@ -96,8 +101,8 @@ behaviour are in section 10 and need ADRs.
    closed.").
 
 There is no wizard, no popover, no separate dialog window, no apps list
-and no status dashboard. The one dialog there is, for a refused Quit
-(section 5), is drawn inside the main window.
+and no status dashboard. The one dialog there is, for a quit that would
+cut an application's video (section 5), is drawn inside the main window.
 
 ## 3. States
 
@@ -132,7 +137,9 @@ what is being sent, not "resting" (ADR-0012's amendment of 2026-12-04).
 
 While a bare face is being sent (the setting "show as is" with the face
 lost and an application reading, or the last frame sent that way) (bare
-faces sent by a setting; the candidate rule's are not marked), the
+faces sent by a setting; a face that does not count, bare beside a
+covered face, is not marked: the window and the tray go on saying that
+faces are covered, 7.0), the
 tray shows the Camera glyph, never a mask: it already means "your face is
 going out". The tooltip and the menu's first line carry the bare-face
 warning first (maintainer, 2026-12-02).
@@ -159,7 +166,9 @@ said there too; no notification is added. With no reader the tray rests
 as rows 4 and 4a say. Wording to be reviewed by the maintainer.)
 
 Under "show as is", once such a frame was sent, a hidden Garim keeps row 1
-until it quits or a new loop sends. Where the reader count is unknown
+until a later frame replaces it or Garim quits: on macOS and Linux that is
+a new loop's frame; on Windows the running loop's own next frame, which is
+blurred while the window is not shown (ADR-0012). Where the reader count is unknown
 (Windows and Linux today), a shown window with a covered picture gives the
 solid mask though no reader is known: the over-claim is "an app reads",
 never "covered". A transient that lasts (a permission prompt, a repeating
@@ -270,7 +279,7 @@ so changing the mode never moves the other controls or resizes the window.
 | 마스크 | 마스크 종류: two shape buttons; a divider; 마스크 색상: six swatches; no colour name shown |
 | 모자이크 | 모자이크 크기: 잘게 / 보통 (default) / 크게 |
 | 이모지 | 이모지: six bundled choices, and a seventh tile, 내 그림, for a picture the user chose (shown only while one is held or while 내 그림 is the stored choice; "내 그림으로 가리기", below); no name shown (maintainer, 2026-12-14: "설명텍스트 여기도 제거") |
-| 비활성 | no control: one sentence, "얼굴을 가리지 않아요" |
+| 비활성 | no control: one sentence, "얼굴을 가리지 않아요"; on Windows, while the loop is handed covering on in the choice's place (the window not shown, the session locked, or the tray's icon not confirmed), "지금은 적용되지 않아요" / "Not in effect right now" (#954) |
 
 비활성 switches face covering off (ADR-0004's amendment of 2026-12-13;
 maintainer, 2026-12-13: "가리기 안쓰는 선택지도 필요할 것 같아. 배경만
@@ -278,7 +287,8 @@ maintainer, 2026-12-13: "가리기 안쓰는 선택지도 필요할 것 같아. 
 covering styles are stored as before and the last one stays stored while
 비활성 is chosen; 비활성 itself is never written to the settings file and
 lasts until Garim quits (a restart of the loop keeps it; Garim never
-starts in it). While it is chosen no face is covered and the camera
+starts in it). While it is chosen (on Windows only while Garim's window
+is shown; `privacy-invariants.md`, 2026-12-21) no face is covered and the camera
 picture goes out with the background effect, if one is chosen; the
 window's badge and strip and the tray say so for as long as it lasts (the
 rows in the table of states below), and Settings notes under 얼굴을 못
@@ -464,7 +474,7 @@ The window in each state (the controls stay usable in all of them):
 | State | Badge on the preview | Preview area |
 | --- | --- | --- |
 | Face covered | green, "얼굴 가리는 중 · Zoom" | live processed picture |
-| Face covered, the mask style holding (ADR-0004's amendment on the health mask; the hold is on under the Mask style and no other) | green, "얼굴 가리는 중 · Zoom" | the picture that is sent, with a neutral strip that cannot be closed. While the last picture stands still: "지금은 마스크를 씌울 수 없어서 마지막 영상을 보내고 있어요" / "The mask can't be placed right now, so the last picture is being sent as a still". While a face is blurred instead of masked: "아직 마스크를 씌우지 못해서 얼굴을 흐리게 가렸어요" / "The face isn't masked yet, so it is blurred" (it gives no cause). While a face is blurred and masks cannot be used at all (the landmark model could not be loaded, or its stage was closed after repeated failures): "마스크 방식을 쓸 수 없어서 얼굴을 흐리게 가렸어요" / "The Mask style can't be used, so faces are blurred" (no cause and no word that promises an end; it replaces the sentence before it in that state, also for a face that is still held, and never shows over a picture that stands). All three strings are drafts for the maintainer's wording pass, and all three are texts of the one strip on the one clock. The strip is shown once its condition has itself lasted one second, breaks shorter than one second counted as part of it, and is hidden one second after the condition was last true; a break of one second or more ends it, and the next one must last its own second. A still of a third of a second is ordinary and raises no strip. A strip appears only after its condition has lasted one second, so a short still or a retry's pause shows none. The "can't be used" sentence appears only when the landmark stage is closed: the landmarker cannot be built, a run error that closes the stage at once, or the third counted failure of its run; a run error before that sends the neutral frame, which carries no strip. A user whose window is hidden is not told that masks cannot be used (the face is blurred; the reason is only in the window): a known limit of 0.1.0, accepted by the maintainer on 2026-12-09 |
+| Face covered, the mask style holding (ADR-0004's amendment on the health mask; the hold is on under the Mask style and no other) | green, "얼굴 가리는 중 · Zoom" | the picture that is sent, with a neutral strip that cannot be closed. While the last picture stands still: "지금은 마스크를 씌울 수 없어서 마지막 영상을 보내고 있어요" / "The mask can't be placed right now, so the last picture is being sent as a still". While a face is blurred instead of masked (before the hold's first mask only): "아직 마스크를 씌우지 못해서 얼굴을 흐리게 가렸어요" / "The face isn't masked yet, so it is blurred" (it gives no cause). While a face is shown without its mask (after the hold's first mask; ADR-0004's amendment of 2026-12-21), also over a picture that stands, where it replaces the still's sentence: "지금 마스크를 씌우지 못한 얼굴이 그대로 보이고 있어요" / "A face isn't masked right now, so it is showing". The row and the tray do not change for it (the maintainer, 2026-12-21: "ㄷ"). While a face is blurred and masks cannot be used at all (the landmark model could not be loaded, or its stage was closed after repeated failures): "마스크 방식을 쓸 수 없어서 얼굴을 흐리게 가렸어요" / "The Mask style can't be used, so faces are blurred" (no cause and no word that promises an end; it replaces the sentence before it in that state, also for a face that is still held, and never shows over a picture that stands). All four strings are drafts for the maintainer's wording pass, and all four are texts of the one strip on the one clock. The strip is shown once its condition has itself lasted one second, breaks shorter than one second counted as part of it, and is hidden one second after the condition was last true; a break of one second or more ends it, and the next one must last its own second. A still of a third of a second is ordinary and raises no strip. A strip appears only after its condition has lasted one second, so a short still or a retry's pause shows none. The "can't be used" sentence appears only when the landmark stage is closed: the landmarker cannot be built, a run error that closes the stage at once, or the third counted failure of its run; a run error before that sends the neutral frame, which carries no strip. A user whose window is hidden is not told that masks cannot be used (the face is blurred; the reason is only in the window): a known limit of 0.1.0, accepted by the maintainer on 2026-12-09 |
 | Setup needed (camera permission) | yellow, "설정 필요" | panel, worded per system. macOS: "카메라 권한이 꺼져 있어요" · "시스템 설정에서 가림의 카메라 사용을 켜 주세요. 켠 뒤에는 가림을 종료했다가 다시 열어 주세요" · 카메라 설정 열기 (the second sentence is a draft for the maintainer's wording pass; its English: "Turn on camera access for Garim in System Settings. Then quit Garim and open it again"; macOS itself asks to quit and reopen the application after the switch is turned on, seen by the maintainer on 2026-12-03, and a reopen always works; the button is drawn on macOS and opens the Camera pane of System Settings; on Windows it is drawn with K2b2a-2). Windows: "카메라 권한이 꺼져 있어요" · "설정에서 데스크톱 앱의 카메라 사용을 켜 주세요" · 카메라 설정 열기 (Windows has no switch for one desktop application). Linux: "카메라를 열 권한이 없어요" · "이 계정이 카메라를 쓸 수 있는지 확인해 주세요" (there is no permission switch for an application that is not sandboxed) |
 | The system is asking for camera access (its prompt is up and not yet answered; macOS) | dark grey, "준비 중" | no picture; one sentence, which cannot be closed: "카메라 사용을 허용하면 바로 시작해요." (accepted by the maintainer on 2026-12-02; its English, "Garim starts as soon as you allow camera access", is a draft). No action. The "카메라 권한이 꺼져 있어요" panel of the row above is shown only after a refusal (macOS: the system says refused or restricted; Windows and Linux: opening the camera was refused) |
 | A start found no camera listed, no loop live | "카메라 없음" / "No camera" | no picture; "연결된 카메라가 없어요. 카메라를 연결한 뒤 다시 시도를 눌러 주세요." / "No camera is connected. Connect one, then press Try again." Both strings are drafts: an interim, self-approved by the coordinator under the maintainer's delegation on 2026-12-02, in place of the sentence accepted earlier ("…카메라를 연결하면 바로 시작해요", no button), which promises a start that no arrival notice backs on Windows, that is unproven for an iPhone on macOS and only partly true on Linux; where an arrival is reported the start still happens by itself, and the accepted sentence can return on macOS once the hands-on rows show an iPhone's arrival. Not measured: whether Windows' listing is empty when its camera switch is off (the row would then say none is connected). A machine without a capture subsystem keeps the general stopped row. Action: 다시 시도. The tray: the dot glyph with the badge while a loop is wanted; resting otherwise |
@@ -497,6 +507,39 @@ names an application only when one may be reading. "쉬는 중 / Resting" is
 the tray's word, not a row of the window. (Entered by the coordinator on
 2026-12-08 under the maintainer's delegation; wording to be reviewed by
 them.)
+
+A chosen setting that is not in effect (Windows; #952, #954; entered by
+the coordinator on 2026-12-24 from the UI lane's design; drafts, wording
+to be reviewed by the maintainer). While Garim cannot confirm its icon is
+in the system tray, the loop is handed the default in place of 비활성 and
+of "show as is" (`privacy-invariants.md`). After one unbroken second of an
+unconfirmed icon the strip says why, on two rows only:
+
+- "Face covered", with 비활성 chosen: "가리는 방식이 비활성이지만, 가림
+  아이콘이 시스템 트레이에 있는지 확인되지 않는 동안에는 적용되지 않아요"
+  / "Cover style is Off, but that isn't in effect while Garim can't
+  confirm its icon is in the system tray". Its place in the strip: after
+  the background note, the mask note and the own picture's two notes
+  about the cover (covers little; missing), ahead of the other own-picture
+  notes, the update sentence and the guide.
+- "Face not found (blur setting)", with "show as is" chosen: "얼굴을 못
+  찾았어요. 가림 아이콘이 시스템 트레이에 있는지 확인되지 않는 동안에는
+  영상을 흐리게 해요" / "No face found. The picture stays blurred while
+  Garim can't confirm its icon is in the system tray", after a background
+  note.
+
+The sentences say "not in effect", never that faces are covered: beside a
+face left without its mask after the hold's first mask, or a face that
+does not count, "covered" could be false. "System tray" / "시스템
+트레이" is Windows 11's own name in Settings and Microsoft's style guide
+(Windows 10's Settings says 알림 영역: a stated cost). Stated limits: on
+the other face-lost rows the slot's short sentence stands alone; right
+after the icon is lost the slot can say "not in effect" while the row
+still says faces are sent uncovered, until the first covered frame; the
+strip can outlast the icon's return by one pass; the sentences were seen
+in tests only (the guest has no camera, so no loop starts there); 125 %
+scale and a Korean Windows were not run. On macOS and Linux nothing is
+replaced and none of this shows.
 
 The background effect's notes (ADR-0028; entered by the coordinator on
 2026-12-11 from the UI lane's design of the window's status slice;
@@ -955,7 +998,7 @@ and dragging it moves the window. The window has the same rounded corners
 | Platform | Top bar, left to right | Closing the window |
 | --- | --- | --- |
 | macOS | the three system window buttons, app name, Settings, Help | Hides the window; Garim stays in the menu bar |
-| Windows, Linux | app name, Settings, Help, Close (×) | Hides the window to the tray (Windows: not built; closing quits Garim today). On Linux without a tray host: minimises instead, so the window is never unreachable |
+| Windows, Linux | app name, Settings, Help, Close (×) | Hides the window to the tray (Windows: not built; closing quits Garim today). On Linux no tray is built, and closing quits Garim (found on 2026-12-22: this row said "minimises instead", which the code never did; Linux is paused and its behaviour is not changed here). Where a close quits and an application is known to be reading Garim Camera, the close asks first, as Quit does (section 5); a minimised or hidden window is shown for the question |
 
 On Windows, until Garim can know that its icon is in the notification area
 (the tray's second step), closing the window quits although a tray exists;
@@ -963,9 +1006,12 @@ macOS is unaffected. A temporary departure from the row above (the
 maintainer's entry of 2026-12-02), self-approved by the coordinator under
 their delegation and listed for them: the tray library answers that an
 icon was built even when Windows refused it, so hiding the window could
-leave Garim running with nothing on screen. Until then the window's close
-quits also while an application reads Garim Camera, while Quit in the
-tray is refused then: two ways out that differ, with the maintainer.
+leave Garim running with nothing on screen. Until 2026-12-22 the window's
+close quit also while an application read Garim Camera, while Quit in the
+tray was refused then: two ways out that differed, left with the
+maintainer. Both now ask the same question (section 5; decided by the
+coordinator on 2026-12-22 under the maintainer's standing word of
+2026-12-21, and told to them that day; pull request #912).
 
 Until the tray exists (track A4's tray task), closing the window quits
 Garim on every system, so the camera is certainly off and a new launch
@@ -980,7 +1026,8 @@ main screen and brings a visible or minimised one forward.
   title bar, full-size content); Garim does not draw its own.
   Command-W (⌘ and no other modifier) closes the window as the red button
   does, on every screen: it hides to the tray, and quits where no tray
-  exists. While a dialog is open it does nothing.
+  exists, asking first as the close does. While a dialog is open it does
+  nothing.
 - Windows and Linux: the window is undecorated and Garim draws only the
   close button. There is no minimise or maximise button; the window is not
   resizable in width.
@@ -1114,7 +1161,8 @@ this is what the product does until the later slices:
   any change of settings and so drops every kept frame: under "the last
   covered frame held still" the output falls to the solid cover until a
   face is found again, and under the health-mask style a face whose
-  picture stood is blurred instead.
+  picture stood is blurred instead, or, after the hold's first mask,
+  shown as the frame is.
 
 Stated limits: with the model unusable the 배경 row offers no link (Settings
 no longer has a way to the picker since 2026-12-14, so the picture cannot
@@ -1135,6 +1183,114 @@ the grid's height happens to cut; no rule keeps a cut row in view, and
 a keyboard user learns of more rows by moving into them (the cursor's
 tile is brought into view).
 
+### 4.5 The update notice (Windows)
+
+Before Garim starts Setup without a press (ADR-0029's amendment of
+2026-12-21), it says so on the main screen. (Entered by the coordinator
+on 2026-12-21 from the UI lane's closed design; the sentences are drafts
+for the maintainer's wording review. Open with the maintainer: the
+row's place under the badge; their yes was to a row at the preview's top
+edge, which is where the badge is.)
+
+- **Where.** The main screen, Windows only. One row drawn over the
+  preview, 8 pt under the status badge, as wide as the preview, on the
+  bottom strips' own band (white text, the on-band button), four corners
+  rounded. 60 pt high at today's sizes: 27.5 % of the preview, from 18 %
+  to 46 % of its height. It never covers the badge, a strip at the
+  preview's bottom edge or a panel of the preview, and is drawn only
+  when it has room above the strip (the tallest strip leaves 37 pt of
+  picture between). The window's height and layout do not change: the
+  main screen has 30.75 pt of free height, less than a row beside the
+  preview needs.
+- **What it says.** "{version} 버전을 곧 설치해요." / "Installing
+  {version} in a moment." and one button, "이 버전 건너뛰기" / "Skip
+  this version". One row only: with "10.12.123" the English sentence and
+  button leave 11.8 pt to spare at the preview's width (the Korean
+  61.7), so a longer English text does not fit.
+- **When.** At most once per showing of the window (hidden to shown),
+  decided at that showing's first drawn pass with the input focus, and
+  only if that pass shows the main screen and: 자동 업데이트 is on; a
+  release build in its installed place; a Setup file ready; no Setup of
+  this Garim running; the version is not the stored one and the stored
+  value can be read; the count of readers is known, fresh and zero; the
+  window is not minimised; the session is not locked; none of Garim's
+  own dialogs is open; the preview shows no panel. A start of Garim
+  whose window is first drawn with the focus raises none (nothing is
+  ready then: the first check comes 30 seconds in); a window shown at a
+  start without the focus keeps its chance until it is first drawn with
+  the focus. Not again in the same showing once it was broken.
+- **How long.** 8 seconds of time in which the row was actually drawn;
+  every condition is asked at every step, and when one fails the row
+  goes and nothing is stored.
+- **What follows.** At 8 seconds the version is stored and Setup is
+  started as a press starts it (Windows' own prompt follows). "Skip this
+  version" stores the version and starts nothing. A press of Install on
+  the Version screen during the notice starts Setup at once.
+- **Assistive technology and keyboard.** The sentence is a label
+  announced politely, as a strip's text is; focus is not moved to the
+  row; the button is named by its text and sits in the tab order after
+  the bar's controls and before the strip's control.
+- **Cost.** For those 8 seconds the user cannot check their own face in
+  the preview under the row; the badge above and the strip below still
+  tell; nothing of what is sent changes.
+- **When the announced install did not happen (#927).** When an install
+  Garim announced by its notice did not happen and Garim still runs, the
+  strip under the picture says that the update was not installed, until
+  the user closes it or the Version screen has shown its line for that
+  version to a focused, unlocked window; nothing of it is stored. The
+  strip's sentence has the strip's close and the shape of `state-strip-
+  cannot-update`; it is not shown while a ready file of another version
+  stands, and a lasting note of the picture keeps it off the strip for the
+  run. On the Version screen the refused and the not-installed line stand
+  only beside the version they are of; a version that could not be
+  recorded before Garim's own start reads as not installed, with 지금 설치.
+  (Worded by the UI lane; entered by the coordinator on 2026-12-23;
+  strings are drafts; wording to be reviewed by the maintainer.)
+- **The Version screen's line for a downloaded update (#936).** On Windows
+  the Version screen's line for a downloaded update names the press first
+  and, only where Garim would start that version by itself, the attempt at
+  the next opening of its window; for a version already tried or skipped,
+  and after a failed fetch of one, it names the press alone. (Worded by
+  the UI lane; entered by the coordinator on 2026-12-23; strings are
+  drafts; wording to be reviewed by the maintainer.)
+
+### 4.6 A copy that cannot update itself (macOS)
+
+A release Garim that does not run from `/Applications/Garim.app` goes
+on covering with the installed Garim Camera and says that it cannot
+update itself (ADR-0012's amendment of 2026-12-21; the alternatives and
+the precedent against are there). It is such a copy when macOS runs it
+from the disk image, or from a random read-only place because it was
+copied by anything but a drag in Finder, or under another name or in
+another folder. (Entered by the coordinator on 2026-12-21 from the UI
+lane's closed design; the sentences are drafts for the maintainer's
+wording review.)
+
+- **The strip** (`state-strip-cannot-update`), in the preview's strip:
+  "이 가림은 스스로 업데이트할 수 없어요. 설정의 버전 화면에서 방법을 볼 수
+  있어요" / "This copy of Garim can't update itself. Settings, then
+  Version, says what to do" (no final full stop, as every two-sentence
+  strip). Shown while the install place was read and is not
+  `/Applications/Garim.app`, on the rows "face covered" and "nobody",
+  after the background's, the mask's and the own-cover's notes and
+  before the guide (one strip at a time; a note about the picture comes
+  first); not while a program reads Garim Camera; cleared, as the guide
+  is, while the picture is held. Its close puts it away for the run.
+  It has a close and no button.
+- **Where it is not shown.** The place is read only on a Mac that is
+  offered the update and whose check of its own signature passed, so a
+  bare executable, a development bundle and an Intel Mac show nothing.
+  The tray says nothing.
+- **The Version screen's line** stands always while the rule holds
+  (7.1).
+- **Windows** already tells: a copy outside its installed place says on
+  its Version screen that it does not check by itself (7.1); nothing
+  changes there.
+- **Limits.** A user who closes the strip, or for whom another strip
+  lasts, sees only the Version line. A Garim at
+  `/Applications/Garim.app` that its user cannot write also never
+  updates and says so only when a newer version is found.
+
 ## 5. Tray menu (native, all platforms)
 
 State sentence (disabled item) · 가리는 방식 ▸ · 가림 열기 · 설정 · 도움말 ·
@@ -1145,15 +1301,52 @@ State sentence (disabled item) · 가리는 방식 ▸ · 가림 열기 · 설�
 delegation; wording to be reviewed by them.)
 
 On Linux without a tray host, a one-time note says the app list opens
-Garim. Quit is refused while an application is known to be reading Garim
-Camera and Garim's loop is running or starting; when the count is not
-known, Quit goes ahead. Refused, the
-window comes to the front and says it in a dialog inside the window,
-with one button; the dialog closes by itself when the application
-stops reading ("Zoom에서 Garim Camera를 쓰고 있어요. 그 앱에서 비디오를 끈
-뒤에 가림을 종료해 주세요.", the app's name filled in); the state strip and
-any bare-face warning stay as they are. OBS and qBittorrent likewise show
-their window and then ask in a dialog (maintainer, 2026-12-02).
+Garim. A quit that would cut a reading application asks first (2026-12-22,
+pull request #912; until then Quit in the tray was refused with one
+button, and the dialog closed by itself). While an application is known to
+be reading Garim Camera and Garim's loop is running or starting, Quit in
+the tray, a window close that quits (Command-W included), and the set-up
+screens' buttons that quit (on the restart, still-missing,
+move-to-Applications and restart-failed screens) show the window (a hidden
+or minimised one is shown and restored; the close is cancelled) and ask in a dialog inside the window: "가림을 종료할까요?" /
+"Quit Garim?", with the sentence "Zoom에서 Garim Camera를 쓰고 있어요. 가림을
+종료하면 그 앱에 내 비디오가 더는 나가지 않아요." / "Zoom is using Garim
+Camera. If you quit Garim, that app no longer gets your video." (the app's
+name filled in; "어떤 앱에서" / "An app" when it is not known). Two buttons:
+"가림 계속 쓰기" / "Keep using Garim", which has the focus (Enter, Escape
+and a click beside the dialog do this) and changes nothing, a pending
+install press included; and "그래도 종료" / "Quit anyway", which can be
+pressed only 500 ms after the start of the frame that FOLLOWS the first
+frame in which the dialog was drawn in a focused window; until then it is
+disabled and takes no keyboard focus; the dialog appears at once, without a
+fade (pull request #916, 2026-12-22: before it the half second ran from
+the clock of the first pass that drew the dialog, ahead of its paint, so on
+a slow renderer the button could be live the moment it was first seen:
+found in the Windows row of #912). A double click is refused; if the window
+loses the focus the question stays and the count starts over when it
+returns (Firefox's prompts count from load and focus; Chromium's autofill
+popup appears without an animation and counts 500 ms from its first paint:
+read at source 2026-12-22). Limits: a frame handed to the system is not
+proof that it is on the screen; a focused window that is fully covered runs
+no frame; on macOS the system's own appearing animation of a re-shown
+window falls inside the delay. "Quit anyway" quits through the same
+stop as any quit: the camera is closed and the reading application gets
+Garim Camera's own "not running" picture, never a bare frame. The dialog
+stays until it is answered or the window is hidden; it does not close when
+the application stops reading. The five strings are drafts for the
+maintainer's wording review. Not asked: when the count is not known (the
+quit goes ahead, as before); a close that only hides; after an install's
+hand-over; Command-Q and the Dock's Quit on macOS (the system's own quit).
+The automatic restart never asks and never quits while a reader is known;
+a pressed "Restart Garim" with a reader asks the quit question, and after
+"Quit anyway" the user opens Garim again. The state strip and any
+bare-face warning stay as they are. Precedent (read at source on
+2026-12-22; the UI lane's note `close-while-reading-precedents`): OBS,
+Mumble, SimpleScreenRecorder and HandBrake confirm a quit that would cut
+active work and let it through; none refuses outright; Microsoft's,
+Apple's and GNOME's guidance ask for a safe default and specific button
+titles (they disagree on whether the safe choice is the default: Garim
+follows Microsoft and GNOME).
 
 ## 6. Notice of the normal camera
 
@@ -1187,7 +1380,8 @@ operating-system notification needs a permission and can be switched off.
   coordinator on 2026-12-08 under the maintainer's delegation; wording
   to be reviewed by them); a strip that says a bare face is shown or sent
   cannot, and neither can the mask style's strip of section 4 (the
-  last picture stands, or a face is blurred instead of masked). A per-app "do not notify" list is added to Settings only if
+  last picture stands, a face is blurred instead of masked, or a face is
+  shown without its mask). A per-app "do not notify" list is added to Settings only if
   users ask.
 - The monitor observes device state only; it never opens another device.
 - The monitor runs only while Garim runs (ADR-0012). By default Garim
@@ -1217,7 +1411,7 @@ theme the band is black on the layer's #16171b.
 | Language (the group's title is the English word in every window language, with a globe mark before it: the maintainer's choice of 2026-12-14; a select, see "The select" under this table) | 시스템 언어 따르기 (default, first) / each shipped language by its own name, the same in every window language: "English", "한국어". The pseudo locale is never listed. A change applies the next time Garim opens: no string of the running window changes, and while the stored choice gives another language than the running one the note "다음에 가림을 열 때 바뀌어요." is shown under the group |
 | 가림을 트레이에 계속 두기 | off (default): Garim starts when an app reads Garim Camera and quits 30 s after the last one leaves, unless the user started it or opened its window. On: Garim starts at login and stays; registered only once Garim Camera is installed (ADR-0012) |
 | Garim Camera | status ("정상 작동 중") · 고치기 · 제거 (disabled while an app is connected) |
-| 자동 업데이트 (macOS only; after 언어) | 켜기 (default) / 끄기; "Automatic updates": "On" / "Off". While on, Garim asks about once a day whether a newer version exists (7.1; ADR-0029). The key `auto-update` is read and written on every system and has an effect on macOS only. Until the install is built it checks and tells only. (Entered by the coordinator on 2026-12-13; wording to be reviewed by the maintainer.) |
+| 자동 업데이트 (macOS and Windows; after 언어) | 켜기 (default) / 끄기; "Automatic updates": "On" / "Off". While on, Garim asks about once a day whether a newer version exists (7.1; ADR-0029). The key `auto-update` is read and written on every system and has an effect on macOS and, in a release build that runs from its installed place, on Windows; on Linux it has none. On Windows, in a release build that runs from its installed place, the row carries one sentence, drawn as the settings list's note: "가림이 새 버전을 스스로 받아요. 창을 열면 알려 드린 뒤 Windows에 설치를 요청해요." / "Garim downloads new versions by itself. When you open its window it says so, then asks Windows to install." (id `settings-auto-update-windows`; a draft), and what follows is in 4.5. (Entered by the coordinator on 2026-12-13; the Windows part on 2026-12-21; wording to be reviewed by the maintainer.) |
 | 가림을 만든 이유 | opens its screen (7.1); a chevron at its right |
 | 만든이 | opens its screen (7.1); a chevron |
 | 버전 | opens its screen (7.1); the version at its right, then the chevron |
@@ -1343,14 +1537,13 @@ camera reads as not connected and is chosen again. The group's strings
 are drafts (English: "Camera", "Default camera", "Default camera
 (<name>)", "· not connected", "The camera in use changes after the
 video app disconnects").
-A brief face loss keeps the face covered under every style (not an
-unconfirmed track of which the cover policy has taken in one detection
-only since it was last made anew, once a confirmed face is detected or
-held since no earlier): under 마스크
-the briefly lost face's region is blurred, a little larger, or the
-picture stands on an earlier frame drawn with every face masked or
-blurred (a candidate withheld or released by the exception above may be
-in that frame; at most 11 seconds when that face is the only masked one,
+A brief face loss keeps a face that counts covered under every style (a
+face that does not count, 7.0, is not held): under 마스크
+the briefly lost face's region is blurred, a little larger, until the
+hold's first mask and left as it is after it, or the picture stands on
+an earlier frame drawn with every face that counted masked, blurred or,
+after the first mask, left without its mask (a face that did not count may be bare in that frame;
+at most 11 seconds when that face is the only masked one,
 1 second when others are masked); under the other styles the cover is
 held at the predicted place and enlarged. The grace period is not a
 setting.
@@ -1400,17 +1593,26 @@ next save.
 ### 7.0 Choosing 그대로 보여주기
 
 "그대로 보여주기" is the only setting under which a bare face is sent on
-purpose, so it is never chosen by moving through the list; apart from
-it, the candidate rule (a face at the first detection of an unconfirmed
-track (the first the cover policy has taken in since it was last made
-anew) beside a confirmed one, and an unconfirmed track of which the
-cover policy has taken in one detection only since it was last made
-anew, while missed); otherwise a found face is always covered; under
+purpose, so it is never chosen by moving through the list. Apart from
+it, a face that does not count is not covered (a face whose record was
+made after a confirmed face had been detected since the start or a
+capture silence (a new person, or the user's own face under a new
+track id outside its held or remembered region), until it is confirmed (at least
+0.3 seconds and three detections, or confirmation inherited from a
+remembered place or from the region of a held confirmed face); a
+capture silence does not change this for a record made before it
+(`privacy-invariants.md`, `Covered`); ADR-0004's second
+amendment of 2026-12-20): no status row marks it; beside a covered face it is bare
+for as long as it does not count, and the window and the tray go on
+saying that faces are covered; alone, the row is the face-not-found
+one. Otherwise a found face is always covered, except under 마스크
+after the hold's first mask; under
 마스크 by its mask (nose and mouth, and the chin down to the mask's
 lower edge, which may leave the chin's lower end uncovered; the eyes
-stay visible by design), or by a blur over its region, or the picture
-stands on a frame in which it was masked or blurred (a candidate
-withheld or released by that rule may be in that frame). Choosing it by an arrow
+stay visible by design), or, until that first mask, by a blur over its
+region, or the picture stands on a frame in which it was masked or
+blurred (a face that did not count may be bare in that frame); after
+the first mask a face whose mask is not drawn shows as it is. Choosing it by an arrow
 key, a click or an assistive action opens a confirmation; the choice
 is stored and sent only by the dialog's own button. Only this
 direction asks: leaving 그대로 보여주기 for another option applies at
@@ -1427,8 +1629,12 @@ once.
   the other way; Garim draws one window design on every system.)
 - The dialog is built so that 그대로 보여주기 is not pressed by accident:
   arrow keys do nothing in it (Tab moves between the two buttons); a
-  double or triple click does not confirm; the button is disabled for
-  half a second after the dialog appears (Chromium ignores input on a
+  double or triple click does not confirm; the button is disabled, and
+  takes no keyboard focus, until 500 ms after the start of the frame that
+  follows the first frame in which the dialog was drawn in a focused
+  window, and the dialog appears at once, without a fade (the same rule
+  as the quit question's "Quit anyway", section 5; pull request #916)
+  (Chromium ignores input on a
   new dialog's buttons for one double-click interval; Firefox disables
   the accept button of its security prompts for a delay); and the
   dialog closes, keeping the cover, when Garim's window loses focus,
@@ -1588,9 +1794,10 @@ view for the system's double-click interval after it is shown; the same
 fixed value as the camera select's guard in 7.)
 
 - The update check (ADR-0026, ADR-0029; Garim downloads and installs
-  nothing; on macOS it also checks by itself about once a day while the
-  setting 자동 업데이트 is on, see below; on Windows and Linux only a press
-  checks). At the end of the 버전 row stands one button,
+  nothing; on macOS, and on Windows in a release build that runs from
+  its installed place, it also checks by itself about once a day while
+  the setting 자동 업데이트 is on, see below and 4.5; on Linux, and on
+  any other Windows copy, only a press checks). At the end of the 버전 row stands one button,
   지금 확인 ("Check now"); one press makes one check. Under the row, the
   sentence that is also the button's accessible description: "누르면
   GitHub에 새 버전이 있는지 한 번 물어봐요. 이때 GitHub와 인증서를 확인해
@@ -1691,11 +1898,27 @@ fixed value as the camera select's guard in 7.)
   ending in the version after a colon where the sentence would need a
   particle on it:
   - Not possible here, no button: "새 버전이 나왔어요: <x.y.z>. 이
-    Mac에서는 가림이 설치할 수 없어요."; "… 응용 프로그램 폴더에 있을
-    때만 설치할 수 있어요."; "… Garim Camera를 켜면 설치할 수 있어요."
-    (no install button without a switched-on camera extension, also for
-    a press); "… 이 위치의 가림은 바꿀 수 없어요."; "… 이 가림은 새
-    버전을 설치할 수 없어요.".
+    Mac에서는 가림이 설치할 수 없어요."; "… Garim Camera를 켜면 설치할
+    수 있어요." (no install button without a switched-on camera
+    extension, also for a press); "… 이 위치의 가림은 바꿀 수 없어요.";
+    "… 이 가림은 새 버전을 설치할 수 없어요." (`about-install-not-this-copy`;
+    it is also the line of a Garim that does not run from
+    `/Applications/Garim.app`, whose own line (the next item) says what
+    to do; on the screen that line stands above the status line).
+  - A copy that cannot update itself (macOS; ADR-0012's amendment of
+    2026-12-21): while the install place was read and is not
+    `/Applications/Garim.app`, one line stands under the sentence about
+    checking, whatever the strip's close (4.6) and whether or not a
+    newer version was found: "이 가림은 스스로 업데이트할 수 없어요.
+    가림을 종료하고, 내려받은 Garim 디스크 이미지를 열어 거기 있는 가림을
+    응용 프로그램 폴더로 끌어 옮긴 뒤(이미 있으면 바꾸기) 거기서 다시
+    여세요." / "This copy of Garim cannot update itself. Quit Garim,
+    open the Garim disk image you downloaded, drag Garim from it into
+    the Applications folder (replace the one there), then open it from
+    there." It fits at the window's minimum height (32 pt to spare
+    under the bare-face strip, measured in the pseudo locale). (Entered
+    by the coordinator on 2026-12-21; drafts for the maintainer's
+    wording review.)
   - Offered, with the button (automatic update off, the extension
     switched on): "새 버전이 나왔어요: <x.y.z>. 지금 설치를 누르면
     받아서 설치해요.".
@@ -1823,8 +2046,8 @@ fixed value as the camera select's guard in 7.)
 | Situation | Picture |
 | --- | --- |
 | Start-up (also while Garim is being started by an app reading the camera), device change, error | Neutral frame, no text |
-| Face found | Scene with the cover on every face, except a face at the first detection of a track that is not confirmed (the first the cover policy has taken in since it was last made anew), beside a detected confirmed face, in that frame (the candidate rule) |
-| Brief loss | Cover held and enlarged (not for an unconfirmed track of which the cover policy has taken in one detection only since it was last made anew, while a confirmed face is detected or held since no earlier) |
+| Face found | Scene with the cover on every face that counts; a face whose record was made after a confirmed face had been detected since the start or a capture silence is bare until it is confirmed (at least 0.3 seconds and three detections, or confirmation inherited from a remembered place or from the region of a held confirmed face), a capture silence not changing this for a record made before it; alone it is a face not found (7.0) |
+| Brief loss | Cover held and enlarged (for a face that counts) |
 | Person present, face not found | Whole picture strongly blurred (default); a solid frame or a background image, with nothing from the camera; or as is |
 | Nobody in the picture | The scene with the background effect |
 | Garim not running and not being started, or not started within the start-up allowance | Icon and "가림이 실행 중이 아니에요", in the system's language |

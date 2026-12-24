@@ -47,6 +47,12 @@ impl Place {
         same_volume: None,
         writable: false,
     };
+
+    /// Whether this copy runs from the one place an update can be installed
+    /// into: the window asks this and reads no part of the place.
+    pub(crate) fn runs_from_applications(&self) -> bool {
+        self.in_applications
+    }
 }
 
 /// What one pass knows. Every field is a value somebody else read.
@@ -184,12 +190,16 @@ pub(crate) enum Extension {
 /// "offered" cannot be swapped or disagree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Host {
-    /// Not macOS: no install state is shown.
+    /// Neither macOS nor a Windows build with a table in the manifest: no
+    /// install state is shown.
     Other,
     /// macOS where updates are not offered (an Intel Mac, or under Rosetta).
     MacNotOffered,
     /// macOS on Apple silicon.
     MacOffered,
+    /// Windows, a build whose target has a table in the manifest: its
+    /// install state is `setup::shown`'s, not this table's.
+    WindowsOffered,
 }
 
 /// The download of this run, by the version of its file.
@@ -269,7 +279,8 @@ fn lasting_shown(
     place: Option<&Place>,
 ) -> Option<InstallShown> {
     let not_here = |why| Some(InstallShown::NotHere(why, found.version));
-    if host == Host::Other || !matches!(found.file, Ok(Payload::File { .. })) {
+    let mac = matches!(host, Host::MacOffered | Host::MacNotOffered);
+    if !mac || !matches!(found.file, Ok(Payload::File { .. })) {
         return Some(InstallShown::Nothing);
     }
     // Known at once, so it is named while the check at start is pending.

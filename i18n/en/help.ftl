@@ -34,11 +34,11 @@ help-blurred-1 = If the whole picture is blurred, Garim did not find your face. 
 # draft (help): not yet confirmed by the maintainer
 help-blurred-2 = What is shown when no face is found can be changed in Settings, under "When no face is found".
 # draft (help): not yet confirmed by the maintainer
-help-mask-blur-title = One face is blurred, or the picture stops for a moment
+help-mask-blur-title = A face is blurred or shows without a mask, or the picture stops for a moment
 # draft (help): not yet confirmed by the maintainer
-help-mask-blur-1 = With the Mask style, Garim blurs a face until it can place the mask (a face that appears beside one already covered may show for a moment first). If a mask can no longer be trusted, it may send an earlier picture for a few seconds.
+help-mask-blur-1 = With the Mask style, when the camera starts Garim blurs faces until it can place the first mask. After that it draws no blur: a face it can't mask (someone who has just come into the picture, a third person, a face turned too far) shows without one. If a mask can no longer be trusted, Garim may first send an earlier picture for a few seconds.
 # draft (help): not yet confirmed by the maintainer
-help-mask-blur-2 = If masks can't be used at all, faces stay blurred (a face that appears beside one already covered may show for a moment first). Choose another style and then "Mask" again, and Garim tries again. While Garim's window is closed, nothing on screen tells you this.
+help-mask-blur-2 = If masks can't be used at all, faces stay blurred. Choose another style and then "Mask" again, and Garim tries again. While Garim's window is closed, nothing on screen tells you this.
 # draft (help): not yet confirmed by the maintainer
 help-bare-title = My face shows as it is
 # draft (help): not yet confirmed by the maintainer
@@ -47,6 +47,8 @@ help-bare-1 = The meeting app may be using a camera other than Garim Camera. Che
 help-bare-2 = If "Show as is" is chosen in Settings, the picture goes out uncovered while no face is found.
 # draft (help): not yet confirmed by the maintainer
 help-bare-off = If "Off" is chosen as the cover style, the picture goes out with no face covered.
+# draft (help): not yet confirmed by the maintainer
+help-bare-later = When a face is already covered, a face that newly appears (someone who comes into the picture, or your own face after a quick move) may not be covered for a moment, until Garim has found it steadily. A face Garim finds only now and then may stay uncovered. Meanwhile Garim goes on saying that faces are covered.
 # draft (help): not yet confirmed by the maintainer
 help-show-title = Showing my face on purpose
 # draft (help): not yet confirmed by the maintainer

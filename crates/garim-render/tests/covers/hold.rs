@@ -103,9 +103,9 @@ pub fn shot(
     shot_of(cover, camera, at, (policy, regions, not_before), false)
 }
 
-/// As `shot`, with the plan marked as one the policy withheld a
-/// candidate's region from (the candidate rule's freeze guard), so it may
-/// never be frozen.
+/// As `shot`, with the plan marked as one made while the policy held a
+/// record that does not count (the freeze guard of ADR-0004's second
+/// amendment of 2026-12-20), so it may never be frozen.
 pub fn guarded_shot(
     cover: &mut FrameCover,
     camera: &FrameBuffer,

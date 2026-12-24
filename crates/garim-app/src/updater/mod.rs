@@ -11,8 +11,9 @@
 //! Invariant: nothing here connects unless [`UpdateHandle::check`] is
 //! called with a trigger [`may_check`] allows, and only after the key list
 //! holds keys. A press always may; the schedule only where the system
-//! offers the automatic check, while the user's setting is on and the
-//! check at start has passed. Nothing about a check is written anywhere;
+//! offers the automatic check, while the user's setting is on and this
+//! copy may check unasked ([`Unasked`]: on macOS the check at start has
+//! passed). Nothing about a check is written anywhere;
 //! the last verified answer (its version, its date and the signed macOS
 //! file's name, size and hash) is kept in memory for the run only. A
 //! check sends one GET of a fixed address (no version, no id), the same
@@ -41,6 +42,9 @@ pub(crate) use conditions::{Asked as InstallAsked, Blocked, Snapshot, standing};
 /// it; the window reads the conditions through these names only.
 pub(crate) use conditions::{Extension, Fetched, RunFacts, extension_decides};
 pub(crate) use conditions::{Host, Place, shown as state_shown};
+/// The Windows Setup thread's work on the downloaded file: the window
+/// reaches it through this name only.
+pub(crate) use download::setup_job;
 /// The pressed download of the found version's file (ADR-0029); the window
 /// reaches the download through these names only.
 pub(crate) use download::{DownloadError, Stop, UpdateFile, download_update, update_file};
@@ -49,9 +53,10 @@ pub(crate) use install::Prepared;
 pub(crate) use install::{AfterEnd, OverFacts, ended_shown, install_over};
 pub(crate) use install::{Ended, Inputs, Install, Job, NotBegun, Outcome, Zip};
 pub(crate) use install::{Parts as InstallParts, remove_update_zip, run_job};
-/// The signed file name's rule, for the sweep of the update directory
+pub use manifest::Target;
+/// A target's signed file-name rule, for the sweep of the update directory
 /// (`platform`), which takes it as a parameter.
-pub(crate) use manifest::is_file_name as is_update_file_name;
+pub(crate) use manifest::name_rule as update_file_rule;
 use manifest::{ReadError, Verdict};
 pub use self_check::{SelfCheck, SelfOff, SelfVerdict, Team};
 pub use version::Version;
@@ -64,6 +69,7 @@ mod manifest;
 mod redirect;
 pub(crate) mod schedule;
 mod self_check;
+pub(crate) mod setup;
 mod version;
 
 #[cfg(test)]
@@ -242,8 +248,22 @@ pub struct Automatic {
     pub offered: bool,
     /// Whether the user's setting 자동 업데이트 is on, as it stands at the ask.
     pub setting_on: bool,
-    /// Whether the check at start has passed ([`SelfVerdict::Passed`]).
+    /// Whether this copy may check unasked
+    /// ([`UpdateHandle::unasked_allowed`]: on macOS, whether the check at
+    /// start has passed).
     pub passed: bool,
+}
+
+/// What decides whether this copy may check, and download, without a
+/// press (ADR-0029): fixed for the run when the handle is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unasked {
+    /// The check at start decides: only a [`SelfVerdict::Passed`] verdict
+    /// allows it (macOS, the one system whose signature that check reads).
+    BySelfCheck,
+    /// Decided by the copy itself, for the whole run (Windows: a release
+    /// build that runs from its installed place; Linux: never).
+    Fixed(bool),
 }
 
 /// Whether `trigger` may start a check. Every attempt passes this one
@@ -349,7 +369,7 @@ pub enum InstallRetry {
 }
 
 /// What the last verified check found: a version above the running one and
-/// what the manifest's macOS table offers, kept on every system. In memory
+/// what the manifest's table for this build's target offers. In memory
 /// only, never written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Found {
@@ -357,8 +377,11 @@ pub(crate) struct Found {
     pub(crate) version: Version,
     /// Its release date, as written.
     pub(crate) released: String,
-    /// The macOS table as read, or why it was not.
+    /// The target's table as read, or why it was not; `Payload::None` for
+    /// a build with no target.
     pub(crate) file: Result<manifest::Payload, manifest::PayloadError>,
+    /// The target whose table `file` is.
+    pub(crate) target: Option<Target>,
 }
 
 impl Found {
@@ -391,6 +414,7 @@ impl Found {
             version,
             released: "2026-12-31".to_owned(),
             file: Ok(payload),
+            target: Some(Target::MacosArm64),
         }
     }
 
@@ -442,6 +466,10 @@ struct Shared {
     self_check: SelfCheck,
     /// Whether this system offers the automatic check; fixed for the run.
     offered: bool,
+    /// Which table of a newer manifest this build keeps; fixed for the run.
+    target: Option<Target>,
+    /// What decides a check nobody pressed for; fixed for the run.
+    unasked: Unasked,
 }
 
 impl Shared {
@@ -454,7 +482,7 @@ impl Shared {
                 Ok(Verdict::Newer {
                     version,
                     released,
-                    file,
+                    files,
                 }) => {
                     let state = UpdateState::Newer {
                         version,
@@ -463,7 +491,8 @@ impl Shared {
                     run.found = Some(Found {
                         version,
                         released,
-                        file,
+                        file: files.of(self.target),
+                        target: self.target,
                     });
                     state
                 }
@@ -502,15 +531,20 @@ pub struct UpdateHandle {
 impl UpdateHandle {
     /// The product's handle: its compiled-in keys, this build's version and
     /// the real client; `offered` says whether this system offers the
-    /// automatic check (`platform::auto_update`). Decodes the keys and
+    /// automatic check (`platform::auto_update`), and `target` which table
+    /// of a newer manifest this build keeps (`platform::manifest_target`;
+    /// `None` keeps none), and `unasked` what decides a check nobody pressed
+    /// for (`platform::unasked_by`). Decodes the keys and
     /// nothing else: no client, provider or verifier is built until a check
     /// runs. A key that does not decode makes the handle
     /// [`UpdateState::Unavailable`]. In the crate's own test build its
     /// client and its thread start panic, so no unit test can reach the
     /// network through it.
-    pub fn new(offered: bool) -> UpdateHandle {
+    pub fn new(offered: bool, target: Option<Target>, unasked: Unasked) -> UpdateHandle {
         UpdateHandle::build(
             offered,
+            target,
+            unasked,
             product_keys(),
             env!("CARGO_PKG_VERSION"),
             product_make_get(),
@@ -522,16 +556,20 @@ impl UpdateHandle {
     #[cfg(test)]
     pub(crate) fn with(
         offered: bool,
+        target: Option<Target>,
+        unasked: Unasked,
         keys: Vec<PublicKey>,
         running: &str,
         make_get: MakeGet,
         spawn: Spawn,
     ) -> UpdateHandle {
-        UpdateHandle::build(offered, keys, running, make_get, spawn)
+        UpdateHandle::build(offered, target, unasked, keys, running, make_get, spawn)
     }
 
     fn build(
         offered: bool,
+        target: Option<Target>,
+        unasked: Unasked,
         keys: Vec<PublicKey>,
         running: &str,
         make_get: MakeGet,
@@ -555,6 +593,8 @@ impl UpdateHandle {
             spawn,
             self_check: SelfCheck::default(),
             offered,
+            target,
+            unasked,
         };
         UpdateHandle {
             shared: Arc::new(shared),
@@ -596,7 +636,7 @@ impl UpdateHandle {
         let automatic = Automatic {
             offered: self.shared.offered,
             setting_on,
-            passed: matches!(self.shared.self_check.verdict(), SelfVerdict::Passed { .. }),
+            passed: self.unasked_allowed(),
         };
         if !may_check(trigger, automatic) {
             return Asked::Refused;
@@ -630,6 +670,24 @@ impl UpdateHandle {
     /// check without end; it must not.
     pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
         *lock(&self.shared.wake) = Some(wake);
+    }
+
+    /// Whether this copy may check without a press, as the gate reads it
+    /// now: by [`Unasked::BySelfCheck`], whether the check at start's
+    /// verdict is [`SelfVerdict::Passed`] (pending or off: no); by
+    /// [`Unasked::Fixed`], its value. Never fails.
+    pub fn unasked_allowed(&self) -> bool {
+        match self.shared.unasked {
+            Unasked::BySelfCheck => {
+                matches!(self.shared.self_check.verdict(), SelfVerdict::Passed { .. })
+            }
+            Unasked::Fixed(allowed) => allowed,
+        }
+    }
+
+    /// What decides this handle's unasked check, as it was made.
+    pub(crate) fn unasked(&self) -> Unasked {
+        self.shared.unasked
     }
 
     /// The holder of the check at start's verdict: every handle cloned from

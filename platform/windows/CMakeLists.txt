@@ -139,6 +139,12 @@ foreach(holder garim-test-holder garim-test-holder-blank garim-test-holder-bare)
   garim_flags(${holder})
 endforeach()
 
+# Garim's host in the installer's tests of the update mode: staged as the
+# host, it makes the event Setup sets and records how Setup started it
+# again. It imports from kernel32 and advapi32 alone.
+add_executable(garim-update-stand-in tests/update_stand_in.cpp)
+garim_flags(garim-update-stand-in)
+
 # The seed corpus of garim-vcam's header check (ADR-0014), replayed by
 # section_check_test so both sides give each seed the same verdict.
 set(GARIM_SEEDS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../fuzz/seeds" CACHE PATH
@@ -161,18 +167,25 @@ set_tests_properties(connect PROPERTIES TIMEOUT 60)
 
 # Starting the host: start_child is the host host_start_test starts (it
 # imports kernel32 alone, so it can start on winsta0\Default from session 0),
-# start_job_helper calls start() from inside a job the test makes. Their
-# file names reach the test by compile definitions; it finds them beside
-# its own image.
+# start_job_helper calls start() from inside a job the test makes, and
+# garim-start-probe is a DLL with the filter's code that runs the product's
+# whole read with a DLL's module path (one export, no .def, no
+# registration; its name does not begin garim-camera-, so the filters'
+# checks do not take it for a filter). Their file names reach the test by
+# compile definitions; it finds them beside its own image.
 add_executable(start_child tests/start_child.cpp)
 garim_flags(start_child)
 add_executable(start_job_helper tests/start_job_helper.cpp)
 target_link_libraries(start_job_helper PRIVATE garim_camera_core ${GARIM_SYSTEM_LIBS})
 garim_flags(start_job_helper)
-add_dependencies(host_start_test start_child start_job_helper)
+add_library(garim-start-probe SHARED tests/start_probe.cpp)
+target_link_libraries(garim-start-probe PRIVATE garim_camera_core ${GARIM_SYSTEM_LIBS})
+garim_flags(garim-start-probe)
+add_dependencies(host_start_test start_child start_job_helper garim-start-probe)
 target_link_libraries(host_start_test PRIVATE userenv)
 target_compile_definitions(host_start_test PRIVATE
   "GARIM_START_CHILD=\"$<TARGET_FILE_NAME:start_child>\""
-  "GARIM_START_JOB_HELPER=\"$<TARGET_FILE_NAME:start_job_helper>\"")
+  "GARIM_START_JOB_HELPER=\"$<TARGET_FILE_NAME:start_job_helper>\""
+  "GARIM_START_PROBE=\"$<TARGET_FILE_NAME:garim-start-probe>\"")
 # A child that never reports must not hold the job.
 set_tests_properties(host_start PROPERTIES TIMEOUT 120)

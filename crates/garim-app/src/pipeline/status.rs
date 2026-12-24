@@ -77,6 +77,12 @@ pub struct Status {
     /// new frame is counted (`sent` is that frame's number plus one) the
     /// flag is that frame's.
     pub published_mask_blurred: bool,
+    /// Whether the cover left a region of that frame as the frame is, or the
+    /// frame stood on a kept frame that had one, so a face may show without
+    /// its mask (`Published::left_undrawn`, `Published::stood_with_undrawn`;
+    /// ADR-0004's amendment of 2026-12-21). Written as
+    /// `published_mask_blurred` is; `false` for a neutral frame.
+    pub published_unmasked: bool,
     /// Whether the background effect can run; written by the inference
     /// thread with each hand-over.
     pub background: BackgroundState,
@@ -302,9 +308,10 @@ impl NeutralCounts {
 }
 
 /// Counts for the log of how late the loop runs, and of the pairs it did
-/// not send because covering was switched on again; kept by the output
-/// thread. It also carries the background effect's two frame counts for
-/// the "loop stopped" line.
+/// not send because covering was switched on again or the face-lost
+/// setting was other than the "show as is" they were planned under; kept
+/// by the output thread. It also carries the background effect's two frame
+/// counts for the "loop stopped" line.
 /// Buckets are by length: [up to 0.5 s, up to 1 s, longer or not computable].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timing {
@@ -333,6 +340,12 @@ pub struct Timing {
     /// and before the frame left (`output.rs`, `send_pair`). Not logged:
     /// up to three per switch, read by tests.
     pub skipped_not_covering: u64,
+    /// Pairs planned "show as is" that were not sent because the output
+    /// thread read another face-lost setting: before the draw, or after it
+    /// and before the frame left (`output.rs`, `send_pair`). On the "loop
+    /// stopped" line: on Windows it counts what the window's going away
+    /// withheld.
+    pub skipped_as_is: u64,
     /// Composed frames the driver took while the background effect was on,
     /// the neutral frame not counted: a frame the plan sends neutral while
     /// the effect is on (a plan too old, the neutral frame owed after a send
@@ -382,6 +395,7 @@ impl Timing {
         resent: 0,
         sent_late: 0,
         skipped_not_covering: 0,
+        skipped_as_is: 0,
         effect_frames: 0,
         matte_frames: [0; 2],
         matte_gaps: 0,
@@ -407,6 +421,7 @@ impl Status {
         fallback: None,
         published_stood: false,
         published_mask_blurred: false,
+        published_unmasked: false,
         background: BackgroundState::Off,
         matte_available: false,
         background_waiting: false,
@@ -437,6 +452,12 @@ impl Status {
     /// covering was read on again (`Timing::skipped_not_covering`).
     pub(super) fn count_not_covering_skip(&mut self) {
         self.timing.skipped_not_covering += 1;
+    }
+
+    /// Counts one pair planned "show as is" that was not sent because
+    /// another face-lost setting was read (`Timing::skipped_as_is`).
+    pub(super) fn count_as_is_skip(&mut self) {
+        self.timing.skipped_as_is += 1;
     }
 
     /// Counts one send's outcome in `refused_runs` and `refused_in_run`:
@@ -490,6 +511,7 @@ pub(super) fn log_change(before: &Status, after: &Status) {
             status.fallback,
             status.published_stood,
             status.published_mask_blurred,
+            status.published_unmasked,
         )
     };
     if output(before) != output(after) {
@@ -536,6 +558,7 @@ fn log_output_change(after: &Status) {
         neutral_cause = ?after.neutral_cause,
         stood = after.published_stood,
         mask_blurred = after.published_mask_blurred,
+        unmasked = after.published_unmasked,
         matte_available = after.matte_available,
         capture = ?after.capture,
         output = ?after.output,
@@ -570,6 +593,7 @@ fn log_stop(after: &Status) {
         late_sends = after.timing.late_sends,
         resent = after.timing.resent,
         sent_late = after.timing.sent_late,
+        skipped_as_is = after.timing.skipped_as_is,
         effect_frames = after.timing.effect_frames,
         // By the matte's size, in `garim_render::MATTE_SIZES`' order.
         matte_frames_0 = after.timing.matte_frames[0],
@@ -629,6 +653,7 @@ mod tests {
                 resent: 1,
                 sent_late: 1,
                 skipped_not_covering: 1,
+                skipped_as_is: 1,
                 effect_frames: 1,
                 matte_frames: [1, 0],
                 matte_gaps: 1,
@@ -647,6 +672,7 @@ mod tests {
         resent: 9,
         sent_late: 10,
         skipped_not_covering: 11,
+        skipped_as_is: 36,
         effect_frames: 12,
         matte_frames: [13, 14],
         matte_gaps: 15,
@@ -687,7 +713,8 @@ mod tests {
             logged(&before, &after),
             [
                 "output changed published=Some(Neutral) fallback=Some(PlanTooOld) \
-                 neutral_cause=None stood=true mask_blurred=true matte_available=false \
+                 neutral_cause=None stood=true mask_blurred=true unmasked=false \
+                 matte_available=false \
                  capture=Some(StageError { stage: Capture(Timeout), recovery: Retry }) \
                  output=Some(StageError { stage: Output, recovery: Retry }) \
                  late=5 dropped_pairs=6 capture_timeouts=7 \
@@ -707,7 +734,7 @@ mod tests {
         let line = |stood: bool, blurred: bool, capture_timeouts: u64| {
             format!(
                 "output changed published=Some(Covered) fallback=None neutral_cause=None \
-                 stood={stood} mask_blurred={blurred} matte_available=false \
+                 stood={stood} mask_blurred={blurred} unmasked=false matte_available=false \
                  capture=Some(StageError {{ stage: Capture(NotFound), recovery: WaitForDevice }}) \
                  output=Some(StageError {{ stage: Render, recovery: Restart }}) \
                  late=1 dropped_pairs=2 capture_timeouts={capture_timeouts} \
@@ -729,6 +756,26 @@ mod tests {
         };
         assert_eq!(logged(&before, &stood), [line(true, false, 7)]);
         assert!(logged(&stood, &stood).is_empty());
+    }
+
+    /// The twin for a face shown without its mask: the flag alone writes
+    /// the output line, once per change, with `unmasked` in it.
+    #[test]
+    fn log_change_writes_one_line_when_the_unmasked_flag_changes() {
+        let before = running();
+        let unmasked = Status {
+            published_unmasked: true,
+            ..before
+        };
+        let lines = logged(&before, &unmasked);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains(" mask_blurred=false unmasked=true "),
+            "{lines:?}"
+        );
+        let lines = logged(&unmasked, &before);
+        assert!(lines[0].contains(" unmasked=false "), "{lines:?}");
+        assert!(logged(&unmasked, &unmasked).is_empty());
     }
 
     #[test]
@@ -1011,6 +1058,7 @@ mod tests {
             ["loop stopped sent=11 neutral_sent=5 \
                  neutral_causes=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0] not_sent=6 late=7 dropped_pairs=8 capture_timeouts=9 \
                  gaps=[2, 3, 4] late_ages=[5, 6, 7] late_sends=8 resent=9 sent_late=10 \
+                 skipped_as_is=36 \
                  effect_frames=12 matte_frames_0=13 matte_frames_1=14 matte_gaps=15 \
                  matte_ages=[16, 17, 18, 19, 20, 21, 22, 23] \
                  matte_runs_0=[24, 25, 26, 27, 28, 29] matte_runs_1=[30, 31, 32, 33, 34, 35]"]

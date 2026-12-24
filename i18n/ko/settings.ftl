@@ -40,10 +40,13 @@ language-name-en = English
 language-name-ko = 한국어
 # draft (A4-6): not yet confirmed by the maintainer
 settings-language-note = 다음에 가림을 열 때 바뀌어요.
-# 자동 업데이트 (ADR-0029), shown on macOS only.
+# 자동 업데이트 (ADR-0029), shown on macOS and Windows (not on Linux).
 settings-auto-update = 자동 업데이트
 settings-auto-update-on = 켜기
 settings-auto-update-off = 끄기
+# Under the group, on Windows only: how Garim updates by itself there.
+# draft (update on Windows): not yet confirmed by the maintainer
+settings-auto-update-windows = 가림이 새 버전을 스스로 받아요. 창을 열면 알려 드린 뒤 Windows에 설치를 요청해요.
 # The first of the list's last four rows, and the title of the screen it
 # opens; the other three are named in about.ftl.
 settings-story = 가림을 만든 이유

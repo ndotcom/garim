@@ -26,9 +26,9 @@ use garim_vcam::ReaderCount;
 use crate::keeper::{Keeper, LoopView, Phase, StartError};
 use crate::pipeline::{InferenceState, MaskHint, PreviewReader};
 use crate::view_model::{
-    self, BackgroundNote, BackgroundNoteClock, Dismissed, Facts, Liveness, MaskNote, MaskNoteClock,
-    NoMatteOutput, OwnNote, Picture, Readers, RefusedClock, Row, STALE_AFTER, StartFailure,
-    StateView, StatusClock,
+    self, BackgroundNote, BackgroundNoteClock, Dismissed, Facts, HeldClock, Liveness, MaskNote,
+    MaskNoteClock, NoMatteOutput, OwnNote, Picture, Readers, RefusedClock, Row, STALE_AFTER,
+    StartFailure, StateView, StatusClock,
 };
 use crate::window::picture::{PictureFacts, PreviewTexture};
 
@@ -62,9 +62,13 @@ pub fn gap(previous: (Instant, SystemTime), now: (Instant, SystemTime)) -> Durat
 /// [`Facts::background_note`] is `None`: the passes set it from their
 /// per-loop note clock ([`Preview::set_background_sent`]).
 /// [`Facts::guide`] is `false`: a drawn pass sets it
-/// ([`Preview::set_guide`]); unseen facts never carry it.
-/// Nothing reports the normal camera or application names before a later
-/// phase, so `normal_camera_in_use` is `false` and no name is set.
+/// ([`Preview::set_guide`]); unseen facts never carry it. So with
+/// [`Facts::cannot_update`] ([`Preview::set_cannot_update`]) and
+/// [`Facts::update_not_installed`] ([`Preview::set_update_not_installed`]),
+/// and [`Facts::tray_unconfirmed`] ([`Preview::set_tray_confirmed`]);
+/// [`Facts::replaced`] is the view's. Nothing reports the normal camera or
+/// application names before a later phase, so `normal_camera_in_use` is
+/// `false` and no name is set.
 /// `refused_long` is [`Facts::refused_long`] from the loop's refusal clock
 /// ([`RefusedClock`]), which the caller feeds once per pass.
 pub fn facts(
@@ -134,7 +138,12 @@ pub fn facts(
         mask_note: None,
         background_note: None,
         guide: false,
+        cannot_update: false,
+        update_not_installed: false,
         own_note: None,
+        update_notice: None,
+        replaced: view.replaced,
+        tray_unconfirmed: false,
     }
 }
 
@@ -260,6 +269,14 @@ impl std::fmt::Debug for PassOutput {
     }
 }
 
+// The window's passes on a still screen come at the tray's poll, and a gap
+// longer than the delay restarts the tray clock (`HeldClock::seen`): a poll
+// at or above the delay would restart it at every pass and the tray's
+// sentence would never show.
+const _: () = assert!(
+    crate::window::tray::TRAY_POLL.as_nanos() < view_model::MASK_NOTE_SHOW_DELAY.as_nanos()
+);
+
 /// Per-window state across passes: the reader of the current loop, its
 /// generation, the texture, the status clock, the time of the previous
 /// pass, and the strip's dismissal. Lives on the user interface thread.
@@ -285,6 +302,12 @@ pub struct Preview {
     last_view: Option<StateView>,
     /// [`Facts::guide`] of the drawn passes ([`Preview::set_guide`]).
     guide: bool,
+    /// [`Facts::cannot_update`] of the drawn passes
+    /// ([`Preview::set_cannot_update`]).
+    cannot_update: bool,
+    /// [`Facts::update_not_installed`] of the drawn passes
+    /// ([`Preview::set_update_not_installed`]).
+    update_not_installed: bool,
     /// [`Facts::own_note`] of the drawn passes ([`Preview::set_own_note`]).
     own_note: Option<OwnNote>,
     /// The drawn passes hold the "Garim Camera missing" row back
@@ -296,6 +319,12 @@ pub struct Preview {
     /// One background note clock per loop, with that loop's generation, fed
     /// on drawn and unseen passes alike.
     background: Option<(u64, BackgroundNoteClock)>,
+    /// The tray's icon was confirmed to be there before the latest pass
+    /// ([`Preview::set_tray_confirmed`]); `false` until set.
+    tray_confirmed: bool,
+    /// How long the tray has gone unconfirmed, fed once per drawn pass.
+    /// Not per loop: the tray outlives every loop and every row.
+    tray_clock: HeldClock,
 }
 
 impl Preview {
@@ -315,29 +344,34 @@ impl Preview {
         keeper: &Keeper,
         now: (Instant, SystemTime),
     ) -> PassOutput {
-        self.pass_with(ctx, keeper, now, |_| false)
+        self.pass_with(ctx, keeper, now, true, |_| false)
     }
 
     /// [`Preview::pass`], where `camera_group` is asked once, with this
     /// pass's view of the keeper, whether Settings would show its camera
     /// group ([`view_model::camera_group`]), on which the view's action
-    /// depends.
+    /// depends. With `count_shown` false the keeper is not told the window
+    /// is shown and no picture is taken, so the preview's copies are not
+    /// asked for; everything else of the pass is as with it true.
     pub fn pass_with(
         &mut self,
         ctx: &egui::Context,
         keeper: &Keeper,
         now: (Instant, SystemTime),
+        count_shown: bool,
         camera_group: impl FnOnce(&LoopView) -> bool,
     ) -> PassOutput {
-        keeper.shown(now.0);
+        if count_shown {
+            keeper.shown(now.0);
+        }
         let view = keeper.view();
         self.adopt_reader(keeper, &view);
         let liveness = self.settle(&view, now);
         let refused_long = self.refused_long(&view, now.0);
-        if may_show_preview(&view, liveness, refused_long) {
-            self.take_picture(ctx, view.generation);
-        } else {
+        if !may_show_preview(&view, liveness, refused_long) {
             self.clear_picture();
+        } else if count_shown {
+            self.take_picture(ctx, view.generation);
         }
         let group = camera_group(&view);
         self.output(&view, liveness, refused_long, group, now.0)
@@ -425,6 +459,28 @@ impl Preview {
         self.guide = shown;
     }
 
+    /// Whether the tray's icon is confirmed to be there for the passes from
+    /// now on; `false` until set. A drawn pass that comes while it has been
+    /// false for [`view_model::MASK_NOTE_SHOW_DELAY`] carries
+    /// [`Facts::tray_unconfirmed`]; unseen facts never do.
+    pub fn set_tray_confirmed(&mut self, confirmed: bool) {
+        self.tray_confirmed = confirmed;
+    }
+
+    /// Whether the sentence that this copy cannot update itself may be
+    /// shown on the passes from now on ([`Facts::cannot_update`]); `false`
+    /// until set. Unseen facts never carry it.
+    pub fn set_cannot_update(&mut self, shown: bool) {
+        self.cannot_update = shown;
+    }
+
+    /// Whether the sentence that an announced update was not installed may
+    /// be shown on the passes from now on ([`Facts::update_not_installed`]);
+    /// `false` until set. Unseen facts never carry it.
+    pub fn set_update_not_installed(&mut self, shown: bool) {
+        self.update_not_installed = shown;
+    }
+
     /// The own picture's note the passes from now on carry
     /// ([`Facts::own_note`]); `None` until set. Unseen facts never carry it.
     pub fn set_own_note(&mut self, note: Option<OwnNote>) {
@@ -456,6 +512,24 @@ impl Preview {
     /// ([`StateView::guide_strip`]), so a close of it is the guide's.
     pub fn last_strip_is_guide(&self) -> bool {
         self.last_view.as_ref().is_some_and(StateView::guide_strip)
+    }
+
+    /// Whether the strip of the view last returned says that this copy
+    /// cannot update itself ([`StateView::cannot_update_strip`]), so a close
+    /// of it is that sentence's.
+    pub fn last_strip_is_cannot_update(&self) -> bool {
+        self.last_view
+            .as_ref()
+            .is_some_and(StateView::cannot_update_strip)
+    }
+
+    /// Whether the strip of the view last returned says that an announced
+    /// update was not installed ([`StateView::update_not_installed_strip`]),
+    /// so a close of it is that sentence's.
+    pub fn last_strip_is_update_not_installed(&self) -> bool {
+        self.last_view
+            .as_ref()
+            .is_some_and(StateView::update_not_installed_strip)
     }
 
     /// The policy of the picture held, if any. For tests.
@@ -557,6 +631,7 @@ impl Preview {
         // here too, before the row is chosen, so a held row keeps its
         // picture rather than having it cleared below.
         let (guide, hold, own_note) = (self.guide, self.hold, self.own_note);
+        let (cannot_update, update_not_installed) = (self.cannot_update, self.update_not_installed);
         // Fed once per pass, before the view is chosen: like the guide it
         // changes only the strip of three rows. A picture on screen stands
         // by its own flag; with none, by the last published frame's.
@@ -568,11 +643,17 @@ impl Preview {
                 .is_some_and(|status| status.published_stood),
         };
         let background_note = self.background_note(view, stood, now);
+        // Fed once per drawn pass, as the background note is: the facts
+        // are built twice when the picture is cleared.
+        let tray_unconfirmed = self.tray_clock.seen(!self.tray_confirmed, now);
         let guided = |picture| {
             let joined = Facts {
                 guide,
+                cannot_update,
+                update_not_installed,
                 background_note,
                 own_note,
+                tray_unconfirmed,
                 ..facts(view, liveness, picture, refused_long)
             };
             view_model::held(joined, hold)
@@ -645,9 +726,12 @@ impl Preview {
         {
             self.strip_clock = Some((generation, MaskNoteClock::default()));
         }
-        // A stood picture says so whatever its hint: the pipeline gives a
+        // A face shown without its mask is said first, a stood picture
+        // included (it stood on a kept frame with such a face). Otherwise a
+        // stood picture says so whatever its hint: the pipeline gives a
         // stood frame the no-blur hint, and standing is what is on screen.
         let condition = match (picture.stood, picture.mask_hint) {
+            (_, MaskHint::Unmasked) => Some(MaskNote::Unmasked),
             (true, _) => Some(MaskNote::Standing),
             (false, MaskHint::Unavailable) => Some(MaskNote::Unavailable),
             (false, MaskHint::Blurred) => Some(MaskNote::Blurred),
@@ -671,6 +755,7 @@ impl std::fmt::Debug for Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keeper::Replaced;
     use crate::pipeline::{NeutralCounts, Status, Timing};
     use garim_capture::Access;
     use garim_core::{FaceLostSetting, Recovery};
@@ -685,6 +770,7 @@ mod tests {
             fallback: None,
             published_stood: false,
             published_mask_blurred: false,
+            published_unmasked: false,
             background: crate::pipeline::BackgroundState::Off,
             matte_available: false,
             background_waiting: false,
@@ -728,6 +814,7 @@ mod tests {
             camera_outdated: false,
             cameras_listed: 0,
             reader_lately: false,
+            replaced: Replaced::default(),
         }
     }
 
@@ -1068,6 +1155,88 @@ mod tests {
         assert!(!facts.guide);
     }
 
+    #[test]
+    fn unseen_facts_never_carry_the_cannot_update_strip() {
+        let settings = crate::settings::UserSettings::default().pipeline(false);
+        let keeper = Keeper::spawn(Box::new(NoStart), settings).expect("the keeper starts");
+        let mut preview = Preview::new();
+        preview.set_cannot_update(true);
+        let facts = preview.unseen_facts(&keeper, Instant::now());
+        assert!(!facts.cannot_update);
+    }
+
+    #[test]
+    fn the_pass_gives_the_cannot_update_strip_to_the_view_only_when_set() {
+        let ctx = egui::Context::default();
+        let mut preview = Preview::new();
+        let rows = [[0_u8; 8]; 2];
+        let covered = PictureFacts::live(PolicyOutput::Covered);
+        preview
+            .texture
+            .upload(&ctx, [2, 2], rows.iter().map(|row| row.as_slice()), covered);
+        preview.set_guide(true);
+        let cannot = Some(view_model::CANNOT_UPDATE_STRIP_ID);
+        for shown in [false, true, false] {
+            preview.set_cannot_update(shown);
+            let output = preview.output(
+                &nobody_reads(),
+                Liveness::Live,
+                false,
+                false,
+                Instant::now(),
+            );
+            assert_eq!(output.facts.cannot_update, shown);
+            let strip = output.view.strip().map(view_model::Message::id);
+            let expected = cannot
+                .filter(|_| shown)
+                .or(Some(view_model::GUIDE_STRIP_ID));
+            assert_eq!(strip, expected, "{shown}");
+            assert_eq!(preview.last_strip_is_cannot_update(), shown);
+            assert_eq!(preview.last_strip_is_guide(), !shown);
+        }
+    }
+
+    #[test]
+    fn unseen_facts_never_carry_the_not_installed_strip() {
+        let settings = crate::settings::UserSettings::default().pipeline(false);
+        let keeper = Keeper::spawn(Box::new(NoStart), settings).expect("the keeper starts");
+        let mut preview = Preview::new();
+        preview.set_update_not_installed(true);
+        let facts = preview.unseen_facts(&keeper, Instant::now());
+        assert!(!facts.update_not_installed);
+    }
+
+    /// The sentence is given to the drawn view only when set, and a close
+    /// of it is that sentence's.
+    #[test]
+    fn the_pass_gives_the_not_installed_strip_to_the_view_only_when_set() {
+        let ctx = egui::Context::default();
+        let mut preview = Preview::new();
+        let rows = [[0_u8; 8]; 2];
+        let covered = PictureFacts::live(PolicyOutput::Covered);
+        preview
+            .texture
+            .upload(&ctx, [2, 2], rows.iter().map(|row| row.as_slice()), covered);
+        preview.set_guide(true);
+        let sentence = Some(view_model::UPDATE_NOT_INSTALLED_STRIP_ID);
+        let guide = Some(view_model::GUIDE_STRIP_ID);
+        for shown in [false, true, false] {
+            preview.set_update_not_installed(shown);
+            let output = preview.output(
+                &nobody_reads(),
+                Liveness::Live,
+                false,
+                false,
+                Instant::now(),
+            );
+            assert_eq!(output.facts.update_not_installed, shown);
+            let strip = output.view.strip().map(view_model::Message::id);
+            assert_eq!(strip, sentence.filter(|_| shown).or(guide), "{shown}");
+            assert_eq!(preview.last_strip_is_update_not_installed(), shown);
+            assert_eq!(preview.last_strip_is_guide(), !shown);
+        }
+    }
+
     // The face-covered row's strip, through the pass's own clock.
 
     const STANDING_ID: Option<&str> = Some("state-strip-mask-standing");
@@ -1227,6 +1396,24 @@ mod tests {
                 STANDING_ID,
                 "{mask_hint:?}"
             );
+        }
+    }
+
+    const UNMASKED_ID: Option<&str> = Some("state-strip-mask-unmasked");
+
+    /// A frame that stood on a kept frame with a face left without its mask
+    /// is hinted `Unmasked` by the pipeline: that wins over standing, and a
+    /// live picture with the hint says it too.
+    #[test]
+    fn a_stood_picture_with_an_unmasked_face_says_unmasked_not_standing() {
+        let stood = PictureFacts {
+            stood: true,
+            ..hinted(MaskHint::Unmasked)
+        };
+        for picture in [stood, hinted(MaskHint::Unmasked)] {
+            let mut passes = Passes::new();
+            assert_eq!(passes.run(0, 900, Some(picture)), None, "{picture:?}");
+            assert_eq!(passes.at(1000, 1, Some(picture)), UNMASKED_ID);
         }
     }
 
@@ -1966,5 +2153,196 @@ mod tests {
             assert_eq!(start_failure_of(ended(error)), None, "{stage:?}");
         }
         assert_eq!(start_failure_of(None), None);
+    }
+
+    // The sentence said while covering is replaced and the tray is not
+    // confirmed.
+
+    const NOT_IN_EFFECT: Option<&str> = Some(view_model::OFF_NOT_IN_EFFECT_STRIP_ID);
+
+    /// A running loop that holds covering on in place of the user's Off.
+    fn covering_replaced(generation: u64) -> LoopView {
+        LoopView {
+            generation,
+            replaced: Replaced {
+                covering_off: true,
+                show_as_is: false,
+            },
+            ..running()
+        }
+    }
+
+    /// Drawn passes over loops whose picture the test sets, at times after
+    /// `start`.
+    struct TrayPasses {
+        preview: Preview,
+        ctx: egui::Context,
+        start: Instant,
+    }
+
+    impl TrayPasses {
+        fn new() -> TrayPasses {
+            TrayPasses {
+                preview: Preview::new(),
+                ctx: egui::Context::default(),
+                start: Instant::now(),
+            }
+        }
+
+        /// One drawn pass `ms` after the start over `view` with a picture
+        /// of `policy` on screen; its row and the id of its strip.
+        fn at(
+            &mut self,
+            ms: u64,
+            view: &LoopView,
+            policy: PolicyOutput,
+        ) -> (Row, Option<&'static str>) {
+            let rows = [[0_u8; 8]; 2];
+            let rows = rows.iter().map(|row| row.as_slice());
+            let picture = PictureFacts::live(policy);
+            self.preview
+                .texture
+                .upload(&self.ctx, [2, 2], rows, picture);
+            let now = self.start + Duration::from_millis(ms);
+            let shown = self.preview.output(view, Liveness::Live, false, false, now);
+            let mut painted = self.ctx.run_ui(egui::RawInput::default(), |_| {});
+            painted.textures_delta.clear();
+            (
+                shown.view.row,
+                shown.view.strip().map(view_model::Message::id),
+            )
+        }
+
+        /// The strip of a covered pass over loop 1 at `ms`.
+        fn covered(&mut self, ms: u64) -> Option<&'static str> {
+            let (row, strip) = self.at(ms, &covering_replaced(1), PolicyOutput::Covered);
+            assert_eq!(row, Row::FaceCovered, "{ms}");
+            strip
+        }
+    }
+
+    #[test]
+    fn a_tray_unconfirmed_for_under_a_second_changes_no_strip() {
+        let mut passes = TrayPasses::new();
+        for ms in (0..=900).step_by(100) {
+            assert_eq!(passes.covered(ms), None, "{ms}");
+        }
+        // A confirmation in between starts the second anew.
+        passes.preview.set_tray_confirmed(true);
+        assert_eq!(passes.covered(950), None);
+        passes.preview.set_tray_confirmed(false);
+        assert_eq!(passes.covered(1000), None);
+        assert_eq!(passes.covered(1900), None);
+    }
+
+    #[test]
+    fn a_tray_unconfirmed_for_a_second_raises_the_strip() {
+        let mut passes = TrayPasses::new();
+        for ms in (0..=900).step_by(100) {
+            assert_eq!(passes.covered(ms), None, "{ms}");
+        }
+        assert_eq!(passes.covered(1000), NOT_IN_EFFECT);
+        let shown = passes.preview.output(
+            &covering_replaced(1),
+            Liveness::Live,
+            false,
+            false,
+            passes.start + SECOND * 2,
+        );
+        assert!(shown.facts.tray_unconfirmed);
+        assert!(shown.facts.replaced.covering_off);
+    }
+
+    #[test]
+    fn a_confirmed_tray_drops_it_in_the_next_pass() {
+        let mut passes = TrayPasses::new();
+        for ms in (0..=1000).step_by(100) {
+            passes.covered(ms);
+        }
+        assert_eq!(passes.covered(1100), NOT_IN_EFFECT, "premise");
+        passes.preview.set_tray_confirmed(true);
+        assert_eq!(passes.covered(1200), None);
+    }
+
+    #[test]
+    fn the_tray_clock_outlives_a_new_loop_and_a_change_of_row() {
+        let mut passes = TrayPasses::new();
+        for ms in (0..=400).step_by(100) {
+            assert_eq!(passes.covered(ms), None, "{ms}");
+        }
+        let (row, _) = passes.at(500, &covering_replaced(1), PolicyOutput::NoPerson);
+        assert_eq!(row, Row::NoPerson, "premise: another row");
+        let (row, strip) = passes.at(600, &covering_replaced(2), PolicyOutput::Covered);
+        assert_eq!((row, strip), (Row::FaceCovered, None), "a new loop");
+        let (row, strip) = passes.at(1000, &covering_replaced(2), PolicyOutput::Covered);
+        assert_eq!((row, strip), (Row::FaceCovered, NOT_IN_EFFECT));
+    }
+
+    /// The reason alone never raises the strip through the pass: with
+    /// nothing replaced, a covered picture says nothing new however long the
+    /// tray has gone unconfirmed.
+    #[test]
+    fn a_covered_picture_without_the_bit_says_nothing_new_though_the_tray_is_unconfirmed() {
+        let mut passes = TrayPasses::new();
+        for ms in (0..=1400).step_by(100) {
+            passes.at(ms, &running(), PolicyOutput::Covered);
+        }
+        let (row, strip) = passes.at(1500, &running(), PolicyOutput::Covered);
+        assert_eq!(row, Row::FaceCovered, "premise");
+        assert_ne!(strip, NOT_IN_EFFECT);
+        let shown = passes.preview.output(
+            &running(),
+            Liveness::Live,
+            false,
+            false,
+            passes.start + Duration::from_millis(1600),
+        );
+        assert!(shown.facts.tray_unconfirmed, "premise: the reason");
+        assert!(!shown.facts.replaced.covering_off);
+    }
+
+    /// The blurred face-lost row says why through the pass once the tray
+    /// has gone unconfirmed for a second while "show as is" is replaced.
+    #[test]
+    fn the_blurred_row_says_why_through_the_pass() {
+        let view = LoopView {
+            replaced: Replaced {
+                covering_off: false,
+                show_as_is: true,
+            },
+            ..running()
+        };
+        let mut passes = TrayPasses::new();
+        for ms in (0..=1000).step_by(100) {
+            passes.at(ms, &view, BLUR);
+        }
+        let kept = Some(view_model::BLURRED_KEPT_STRIP_ID);
+        assert_eq!(
+            passes.at(1100, &view, BLUR),
+            (Row::FaceNotFoundBlurred, kept)
+        );
+    }
+
+    /// Facts of a pass that is not drawn carry what the loop holds and never
+    /// the reason, however long the tray has gone unconfirmed.
+    #[test]
+    fn an_undrawn_pass_carries_the_bits_and_no_tray_sentence() {
+        let mut passes = TrayPasses::new();
+        for ms in (0..=1500).step_by(100) {
+            passes.covered(ms);
+        }
+        assert_eq!(passes.covered(1600), NOT_IN_EFFECT, "premise");
+        let view = LoopView {
+            replaced: Replaced {
+                covering_off: true,
+                show_as_is: true,
+            },
+            ..covering_replaced(1)
+        };
+        let unseen = passes
+            .preview
+            .unseen_facts_of(&view, passes.start + Duration::from_millis(1700));
+        assert_eq!(unseen.replaced, view.replaced);
+        assert!(!unseen.tray_unconfirmed);
     }
 }

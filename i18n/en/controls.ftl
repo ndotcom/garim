@@ -16,6 +16,8 @@ controls-style-emoji = Emoji
 controls-style-off = Off
 # draft (covering off): not yet confirmed by the maintainer
 controls-off-note = Faces are not covered
+# draft (tray not confirmed): not yet confirmed by the maintainer
+controls-off-note-not-in-effect = Not in effect right now
 # draft (mask shape): not yet confirmed by the maintainer
 controls-mask-shape = Mask type
 # draft (mask shape): not yet confirmed by the maintainer

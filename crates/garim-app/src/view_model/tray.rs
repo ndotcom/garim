@@ -11,10 +11,10 @@
 //! - A bare face, or a frame planned with covering off, that is sent, may
 //!   be held by a reader, or is shown never gets a mask glyph, and its
 //!   sentence is the window's bare-face warning. One exception, by the
-//!   candidate rule's decision (ADR-0004's amendment of 2026-12-20): while
-//!   a candidate's region is withheld or released by that rule, the tray
-//!   shows the mask glyph with a detection uncovered in the picture; the
-//!   glyph does not change for it.
+//!   decision that only a face that counts is covered (ADR-0004's second
+//!   amendment of 2026-12-20): a detected face that does not count yet,
+//!   beside a covered face, is uncovered for as long as it does not count,
+//!   and the tray shows the mask glyph; the glyph does not change for it.
 
 use garim_core::CaptureErrorKind;
 
@@ -221,23 +221,24 @@ fn glyph_for(row: Row) -> Glyph {
     }
 }
 
-/// Whether the tray's Quit goes ahead: refused only while an app is known
-/// to read the Garim Camera ([`Readers::Reading`]; ui-spec section 5) and
-/// a loop exists or is starting (`loop_exists_or_starting`, from the same
-/// view of the keeper as `readers`): with no loop a quit drops nothing an
-/// app reads, and a reader's count is known with no loop where the source
-/// reads it for the keeper. A Quit while a loop is starting for a reader
-/// is refused, since it would cut a call just being served.
+/// Whether a quit would cut an app's video: true only while an app is
+/// known to read the Garim Camera ([`Readers::Reading`]; ui-spec section 5)
+/// and a loop exists or is starting (`loop_exists_or_starting`, from the
+/// same view of the keeper as `readers`): with no loop a quit drops nothing
+/// an app reads, and a reader's count is known with no loop where the
+/// source reads it for the keeper. A quit while a loop is starting for a
+/// reader would cut a call just being served. Where this is true Garim
+/// asks before it quits.
 ///
-/// An unknown count lets Quit go ahead, a deliberate exception to
-/// [`Readers::Unknown`]'s "never treated as no reader": a refusal would make
-/// the tray's Quit dead on systems that give no count, and a quit is safe,
-/// since the driver then shows its "not running" frame (ADR-0012 rule 1).
-/// That reason holds where ADR-0012 rule 1 holds: settled for macOS and
-/// Windows, while Linux's frame is still to be settled in that ADR. On a
-/// system without that frame this rule is revisited with it.
-pub fn quit_allowed(readers: Readers, loop_exists_or_starting: bool) -> bool {
-    !(readers == Readers::Reading && loop_exists_or_starting)
+/// An unknown count is not a cut, a deliberate exception to
+/// [`Readers::Unknown`]'s "never treated as no reader": a question on every
+/// quit would follow the user on systems that give no count, and a quit is
+/// safe, since the driver then shows its "not running" frame (ADR-0012
+/// rule 1). That reason holds where ADR-0012 rule 1 holds: settled for
+/// macOS and Windows, while Linux's frame is still to be settled in that
+/// ADR. On a system without that frame this rule is revisited with it.
+pub fn quit_cuts_a_reader(readers: Readers, loop_exists_or_starting: bool) -> bool {
+    readers == Readers::Reading && loop_exists_or_starting
 }
 
 /// Whether a tray is known to be there.
@@ -339,7 +340,12 @@ mod tests {
             mask_note: None,
             background_note: None,
             guide: false,
+            cannot_update: false,
+            update_not_installed: false,
             own_note: None,
+            update_notice: None,
+            replaced: crate::keeper::Replaced::default(),
+            tray_unconfirmed: false,
         }
     }
 
@@ -871,7 +877,16 @@ mod tests {
                 mask_note: None,
                 background_note: pick(&notes, &mut i),
                 guide: pick(&[false, true], &mut i),
+                // The window's strip only, which the tray never reads
+                // (`the_tray_never_shows_the_cannot_update_strip`,
+                // `the_tray_never_shows_the_not_installed_strip`): fixed,
+                // so the sweep does not double.
+                cannot_update: false,
+                update_not_installed: false,
                 own_note: None,
+                update_notice: None,
+                replaced: crate::keeper::Replaced::default(),
+                tray_unconfirmed: false,
             };
             (facts, pick(&[false, true], &mut i))
         })
@@ -1503,34 +1518,27 @@ mod tests {
         );
     }
 
+    /// The whole table: only a known reader with a loop (existing or
+    /// starting) is cut; an unknown count and no reader are not, and with
+    /// no loop a known reader loses nothing.
     #[test]
-    fn quit_is_refused_with_a_known_reader() {
-        assert!(!quit_allowed(Readers::Reading, true));
-    }
-
-    #[test]
-    fn quit_with_unknown_readers_is_allowed() {
-        for loop_exists_or_starting in [false, true] {
-            assert!(quit_allowed(Readers::Unknown, loop_exists_or_starting));
+    fn quit_cuts_a_reader_only_with_a_known_reader_and_a_loop() {
+        for readers in [Readers::Reading, Readers::NoReader, Readers::Unknown] {
+            for loop_exists_or_starting in [false, true] {
+                let expected = readers == Readers::Reading && loop_exists_or_starting;
+                assert_eq!(
+                    quit_cuts_a_reader(readers, loop_exists_or_starting),
+                    expected,
+                    "{readers:?}, loop {loop_exists_or_starting}"
+                );
+            }
         }
-    }
-
-    #[test]
-    fn quit_with_no_reader_is_allowed() {
-        for loop_exists_or_starting in [false, true] {
-            assert!(quit_allowed(Readers::NoReader, loop_exists_or_starting));
-        }
-    }
-
-    #[test]
-    fn quit_is_allowed_with_no_loop_while_a_reader_is_present() {
-        assert!(quit_allowed(Readers::Reading, false));
     }
 
     /// The bool is true from the keeper's `Starting` on, so a Quit in the
-    /// second before a reader's loop sends its first frame is refused.
+    /// second before a reader's loop sends its first frame would cut it.
     #[test]
-    fn quit_is_refused_while_a_loop_starts_for_a_reader() {
+    fn a_quit_while_a_loop_starts_for_a_reader_cuts_it() {
         let starting = Facts {
             liveness: Liveness::NotStarted,
             loop_exists_or_starting: true,
@@ -1540,7 +1548,7 @@ mod tests {
             readers: Readers::Reading,
             ..starting
         };
-        assert!(!quit_allowed(
+        assert!(quit_cuts_a_reader(
             reading.readers,
             reading.loop_exists_or_starting
         ));

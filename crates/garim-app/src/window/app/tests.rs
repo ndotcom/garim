@@ -73,9 +73,10 @@ fn settings() -> pipeline::Settings {
 }
 
 /// The pass lease of the rigs' keepers. The rigs date their passes by the
-/// real clock, and on a loaded machine two passes can come more than
-/// [`PASS_LEASE`] apart: the keeper would then end the window's demand and
-/// renew it at the next pass, which re-arms a failed start, so a test that
+/// rig's clock ([`rig_pass`]), which does not follow the real clock the
+/// keeper reads, so the last pass can lie more than [`PASS_LEASE`] from the
+/// keeper's now: the keeper would then end the window's demand and renew
+/// it at the next pass, which re-arms a failed start, so a test that
 /// is not about the lapse would see a start it did not ask for. The lapse
 /// itself is pinned by `a_window_whose_passes_stop_ends_its_demand_after_the_lease`,
 /// on a clock only the test moves.
@@ -146,6 +147,9 @@ fn counted_with(system: System, kind: CaptureErrorKind) -> (App, Arc<AtomicU64>)
         false,
     ));
     app.download_seam.spawn = download_no_thread;
+    // The lease the rig's keeper holds, as `run` gives the window its
+    // keeper's.
+    app.pass_lease = RIG_LEASE;
     (app, starts)
 }
 
@@ -459,7 +463,7 @@ fn demanding_app() -> (App, Arc<Mutex<ReaderCount>>) {
         reopens: None,
         built: Arc::default(),
     }));
-    let keeper = Keeper::spawn(source, settings()).expect("the keeper starts");
+    let keeper = spawn(source, settings());
     let app = on_guard(App::new(
         keeper,
         Strings::for_system(Locale::En, System::Macos),
@@ -500,8 +504,9 @@ fn a_host_with_no_tray_starts_no_loop_for_a_reader() {
     assert!(!a_reader_started_a_loop(&ctx, &mut app, &count));
 }
 
-/// Windows' tray cannot tell whether its icon is on screen: a reader
-/// starts nothing there either.
+/// A tray that answers "unknown" (Windows' does until its show has taken
+/// and whenever its newest check of the icon was refused): a reader starts
+/// nothing there either.
 #[test]
 fn a_tray_whose_presence_is_unknown_lets_no_reader_start_a_loop() {
     let ctx = themed();
@@ -523,6 +528,72 @@ fn a_tray_that_turns_unknown_disallows_reader_starts() {
     record.borrow_mut().unknown = true;
     // The helper's first pass is the one that sees the change.
     assert!(!a_reader_started_a_loop(&ctx, &mut app, &count));
+}
+
+/// A Windows app with a recording tray that is there, on the real source
+/// over the fake camera system (access granted) with a fake reader watch
+/// at `Known(0)`, given reader demand as `main` gives it:
+/// `platform::reader_demand(demand_of)`. The watch's handle and the count
+/// of starts. Every start fails at the detector (none is given), but is
+/// counted first.
+fn real_source_with_demand_of(
+    demand_of: System,
+) -> (App, garim_vcam::fake::FakeReaders, Arc<AtomicU64>) {
+    let capture = garim_capture::fake::FakeCapture::new();
+    capture.access().set(Access::Granted);
+    let make: fn(FrameSize) -> Result<garim_vcam::fake::FakeCamera, StageError> =
+        |size| garim_vcam::fake::FakeCamera::new(size).map_err(|_| FATAL);
+    let (watch, readers) = garim_vcam::fake::reader_watch();
+    readers.set(ReaderCount::Known(0));
+    let watch: &'static garim_vcam::ReaderWatch = Box::leak(Box::new(watch));
+    let source = crate::source::Source::from_parts(capture, Err(FATAL), Err(FATAL), make)
+        .with_reader_watch(watch)
+        .with_reader_demand(platform::reader_demand(demand_of));
+    let starts = Arc::new(AtomicU64::new(0));
+    let counted = CountedStarts {
+        inner: source,
+        starts: Arc::clone(&starts),
+    };
+    let keeper = spawn(Box::new(counted), settings());
+    let mut app = on_guard(App::new(
+        keeper,
+        Strings::for_system(Locale::En, System::Windows),
+        english_start(),
+        recording(System::Windows).0,
+        None,
+        unsaved(),
+        false,
+    ));
+    tray_on(&mut app);
+    (app, readers, starts)
+}
+
+/// On Windows an app that reads Garim Camera starts no loop while the
+/// window is minimised, even with the tray's icon there (so the window
+/// allows reader starts): the source is given no reader demand there
+/// (`platform::reader_demand`). The same rig given macOS's demand starts
+/// one, which shows the rig would see a start.
+#[test]
+fn a_reader_starts_no_loop_on_windows_while_the_tray_is_present() {
+    let ctx = themed();
+    for (demand_of, started) in [(System::Windows, false), (System::Macos, true)] {
+        let (mut app, readers, starts) = real_source_with_demand_of(demand_of);
+        logic(&ctx, &mut app, Some(false), false);
+        assert!(app.keeper.wait_for_turn(GUARD));
+        let allowed = app.reader_starts_sent;
+        assert_eq!(
+            allowed,
+            Some(true),
+            "{demand_of:?}: premise, the tray is there"
+        );
+        readers.set(ReaderCount::Known(1));
+        for _ in 0..3 {
+            logic(&ctx, &mut app, Some(false), false);
+            assert!(app.keeper.wait_for_turn(GUARD));
+        }
+        let any = starts.load(Ordering::SeqCst) > 0;
+        assert_eq!(any, started, "{demand_of:?}");
+    }
 }
 
 fn loop_size() -> FrameSize {
@@ -729,8 +800,111 @@ impl Reading {
     }
 }
 
+/// One plain pass's date on the rig's clock, with its wall time.
 fn now() -> (Instant, SystemTime) {
-    (Instant::now(), SystemTime::now())
+    let at = rig_pass();
+    (at, wall_of(at))
+}
+
+/// The rig's clock of this test thread: what dates every instant a test
+/// hands to the window. The window clears a live picture when more than
+/// a second lies between the instants of its passes, and in the rig the
+/// composed-frame count moves only when a test delivers a frame; on the
+/// real clock a test that makes several passes after a delivery would
+/// lose its picture under load. A plain pass moves this clock by one
+/// millisecond, whatever the machine's speed: a thousand plain passes are
+/// a second of the rig's time, so a test that needs a live picture across
+/// more than that delivers a frame or steps explicitly. A test that needs
+/// time to pass says how much, by arithmetic on [`rig_now`]. The clock
+/// begins at the real now and wall time when first read, the only real
+/// reads it makes: an `Instant` cannot be made otherwise, and nothing
+/// asserts on their values.
+struct RigClock {
+    /// The real instant the clock began at.
+    base: Instant,
+    /// The real wall time read with `base`.
+    wall: SystemTime,
+    /// The clock's present instant.
+    at: Instant,
+}
+
+thread_local! {
+    /// This test thread's [`RigClock`], begun when first read.
+    static RIG_CLOCK: RefCell<Option<RigClock>> = const { RefCell::new(None) };
+}
+
+/// Runs `with` on this thread's clock, begun first if need be.
+fn on_rig_clock<T>(with: impl FnOnce(&mut RigClock) -> T) -> T {
+    RIG_CLOCK.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let clock = slot.get_or_insert_with(|| {
+            let base = Instant::now();
+            RigClock {
+                base,
+                wall: SystemTime::now(),
+                at: base,
+            }
+        });
+        with(clock)
+    })
+}
+
+/// The rig's present instant, without moving it.
+fn rig_now() -> Instant {
+    on_rig_clock(|clock| clock.at)
+}
+
+/// The instant of one more plain pass: the last one plus a millisecond.
+fn rig_pass() -> Instant {
+    on_rig_clock(|clock| {
+        clock.at += Duration::from_millis(1);
+        clock.at
+    })
+}
+
+/// The wall time that belongs to `at`: the base wall time plus `at`'s
+/// distance from the base instant (the base wall for an earlier `at`), so
+/// that the monotonic and the wall gap the window compares are equal.
+fn wall_of(at: Instant) -> SystemTime {
+    on_rig_clock(|clock| clock.wall + at.saturating_duration_since(clock.base))
+}
+
+#[test]
+fn a_plain_pass_moves_the_rigs_clock_by_one_millisecond() {
+    let before = rig_now();
+    let mut last = rig_pass();
+    assert_eq!(last, before + Duration::from_millis(1), "the first pass");
+    for _ in 0..5 {
+        let next = rig_pass();
+        assert_eq!(next, last + Duration::from_millis(1));
+        last = next;
+    }
+}
+
+#[test]
+fn rig_now_does_not_move_the_clock() {
+    let pass = rig_pass();
+    for _ in 0..1000 {
+        assert_eq!(rig_now(), pass);
+    }
+}
+
+#[test]
+fn the_wall_of_an_instant_keeps_its_distance_from_the_base() {
+    rig_now();
+    let (base, wall) = RIG_CLOCK.with(|cell| {
+        let clock = cell.borrow();
+        let clock = clock.as_ref().expect("the clock has begun");
+        (clock.base, clock.wall)
+    });
+    let ahead = Duration::from_millis(1234);
+    assert_eq!(wall_of(base), wall);
+    assert_eq!(wall_of(base + ahead), wall + ahead);
+    let pass = rig_pass();
+    assert_eq!(wall_of(pass + ahead), wall_of(pass) + ahead);
+    if let Some(before) = base.checked_sub(ahead) {
+        assert_eq!(wall_of(before), wall, "an instant before the base");
+    }
 }
 
 fn screen() -> Rect {
@@ -786,7 +960,7 @@ fn logic(
     close: bool,
 ) -> Vec<ViewportCommand> {
     let output = ctx.run_logic(&input(visible, close, Vec::new()), |ctx| {
-        app.on_logic(ctx, Instant::now());
+        app.on_logic(ctx, rig_pass());
     });
     output
         .viewport_commands
@@ -814,20 +988,20 @@ fn full(
 impl App {
     fn draw_once(&mut self, ctx: &egui::Context) {
         frame(ctx, Vec::new(), |ui| {
-            self.draw(ui, now());
+            self.draw(ui, now(), true);
         });
     }
 
     /// `logic` then `ui`, as one full pass of eframe.
     fn both(&mut self, ui: &mut Ui) {
-        self.both_at(ui, Instant::now());
+        self.both_at(ui, rig_pass());
     }
 
     /// [`App::both`] with the pass's time `at`, for the tests that need a
-    /// time they control.
+    /// time they control; the rig's clock is not moved.
     fn both_at(&mut self, ui: &mut Ui, at: Instant) {
         self.on_logic(ui.ctx(), at);
-        self.on_ui(ui, (at, SystemTime::now()));
+        self.on_ui(ui, (at, wall_of(at)));
     }
 }
 
@@ -897,7 +1071,7 @@ fn badge_of(tree: &Tree) -> Option<String> {
 /// The viewport commands one pass of [`App::draw`] sends with `events`.
 fn commands(ctx: &egui::Context, app: &mut App, events: Vec<Event>) -> Vec<ViewportCommand> {
     let mut output = ctx.run_ui(input(None, false, events), |ui| {
-        app.draw(ui, now());
+        app.draw(ui, now(), true);
     });
     output.textures_delta.clear();
     output
@@ -942,11 +1116,13 @@ fn the_window_installs_the_theme_its_parts_carry() {
             access: CameraAccess::granted(),
             driver: DriverSetupSeam::not_applicable(),
             updates: UpdateSeam::unavailable(),
+            in_place: false,
             install_shown: None,
             restart: RestartSeam::never(),
             event_loop_hook: None,
             silent_successor: false,
             update_start: None,
+            outcome: None,
             sweep: SweepHandle::ended(SweepState::Clean),
         };
         let ctx = egui::Context::default();
@@ -1019,7 +1195,7 @@ fn on_windows_and_linux_the_window_clears_to_transparent() {
 /// when `close`; the shapes it painted.
 fn full_shapes(ctx: &egui::Context, app: &mut App, close: bool) -> Vec<egui::epaint::ClippedShape> {
     let input = input_focused(Some(true), close, Some(true), Vec::new());
-    let mut output = ctx.run_ui(input, |ui| app.both_at(ui, Instant::now()));
+    let mut output = ctx.run_ui(input, |ui| app.both_at(ui, rig_pass()));
     output.textures_delta.clear();
     output.shapes
 }
@@ -1045,6 +1221,326 @@ fn a_hidden_or_launching_window_paints_nothing() {
         rig.app.launch_deadline = Some(rig.at(60_000));
         let tree = rig.drawn_tree(0);
         assert_eq!(tree.shapes.len(), 0, "launching {system:?}");
+    }
+}
+
+// The window's edge (`chrome::edge`).
+
+/// The rect of the first filled rectangle `tree` paints: the window's
+/// base, which `chrome::frame` paints before anything else.
+fn base_rect(tree: &Tree) -> Option<Rect> {
+    every_shape(tree).into_iter().find_map(|shape| match shape {
+        egui::Shape::Rect(rect) if rect.fill != Color32::TRANSPARENT => Some(rect.rect),
+        _ => None,
+    })
+}
+
+/// A drawn pass on `system` in `theme` of the main screen, the picker,
+/// Settings and the access step, by name; each checked to be the screen it
+/// is named for. Each on a context of its own.
+fn edge_views(system: System, theme: egui::Theme) -> Vec<(&'static str, Tree)> {
+    let in_theme = || {
+        let ctx = themed();
+        ctx.set_theme(theme);
+        ctx
+    };
+    let ctx = in_theme();
+    let mut main = app(system);
+    let tree = pass_of(&ctx, &mut main);
+    assert!(shows_main(&main, &tree), "main: not the main screen");
+    let mut views = vec![("main", tree)];
+    for (name, screen) in [("picker", Screen::Picker), ("settings", Screen::Settings)] {
+        let ctx = in_theme();
+        let mut on = app(system);
+        on.set_screen(&ctx, screen);
+        let tree = pass_of(&ctx, &mut on);
+        assert_eq!(on.screen, screen, "{name}: the screen was left");
+        views.push((name, tree));
+    }
+    let ctx = in_theme();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut step, _) = stepped_with(system, &ctx, CaptureErrorKind::Other, &script);
+    let tree = pass_of(&ctx, &mut step);
+    let is_step = shows_step(&step, &tree) && !shows_main(&step, &tree);
+    assert!(is_step, "setup: not the access step");
+    views.push(("setup", tree));
+    views
+}
+
+/// The rectangles `tree` paints with the edge's stroke (1 point of
+/// `stroke-neutral-weak` in `theme`, inside), with their painting index
+/// among [`every_shape`]'s.
+fn edge_strokes(tree: &Tree, theme: egui::Theme) -> Vec<(usize, &egui::epaint::RectShape)> {
+    let colour = tokens::palette(theme).stroke_neutral_weak.color32();
+    every_shape(tree)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(at, shape)| match shape {
+            egui::Shape::Rect(rect)
+                if rect.stroke.width == 1.0
+                    && rect.stroke.color == colour
+                    && rect.stroke_kind == egui::StrokeKind::Inside =>
+            {
+                Some((at, rect))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The edge of `tree`: the one stroke of [`edge_strokes`] on the base's
+/// rect with the window's corners (12 points) and no fill; its index.
+fn the_edge(tree: &Tree, theme: egui::Theme, view: &str) -> usize {
+    let base = base_rect(tree).unwrap_or_else(|| panic!("{view}: no base"));
+    let edges: Vec<usize> = edge_strokes(tree, theme)
+        .into_iter()
+        .filter(|(_, rect)| {
+            rect.rect == base
+                && rect.corner_radius == egui::CornerRadius::same(12)
+                && rect.fill == Color32::TRANSPARENT
+        })
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(edges.len(), 1, "{view}: {edges:?}");
+    edges[0]
+}
+
+#[test]
+fn the_window_has_its_edge_on_every_screen_on_windows() {
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        for (view, tree) in edge_views(System::Windows, theme) {
+            the_edge(&tree, theme, &format!("{theme:?} {view}"));
+        }
+    }
+}
+
+/// With nothing open on a higher layer, the edge is the frame's last
+/// shape: nothing the screen paints can cover it.
+#[test]
+fn the_edge_is_painted_over_the_screens_content() {
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        for (view, tree) in edge_views(System::Windows, theme) {
+            let edge = the_edge(&tree, theme, &format!("{theme:?} {view}"));
+            let last = every_shape(&tree).len() - 1;
+            assert_eq!(edge, last, "{theme:?} {view}");
+        }
+    }
+}
+
+/// A dialog's backdrop lies above the edge and dims it with the rest: the
+/// edge is painted before the dialog's scrim (`chrome::SCRIM`).
+#[test]
+fn the_edge_lies_under_a_dialogs_backdrop() {
+    let scrim = chrome::SCRIM;
+    let theme = egui::Theme::Light;
+    let ctx = themed();
+    ctx.set_theme(theme);
+    let mut app = app(System::Windows);
+    app.quit_question = Some(question(String::new(), true));
+    let tree = shown_twice(&ctx, |ui| app.both(ui));
+    assert!(app.quit_question.is_some(), "the question closed");
+    let edge = the_edge(&tree, theme, "quit question");
+    let backdrop = every_shape(&tree)
+        .into_iter()
+        .position(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == scrim));
+    let backdrop = backdrop.unwrap_or_else(|| panic!("no backdrop"));
+    assert!(edge < backdrop, "{edge} >= {backdrop}");
+}
+
+// A dialog's scrim (`chrome::scrim`).
+
+/// An app on `system` in `theme` with the dialog whose risky button is
+/// `risky` open and not yet drawn: the quit question over the main screen,
+/// the confirmation over Settings, opened by a click on its row.
+fn dialog_on(system: System, theme: egui::Theme, risky: &str) -> (egui::Context, App) {
+    let ctx = themed();
+    ctx.set_theme(theme);
+    let mut app = app(system);
+    if risky == "tray-quit-ask-quit" {
+        app.quit_question = Some(question(String::new(), true));
+    } else {
+        app.set_screen(&ctx, Screen::Settings);
+        pass_of(&ctx, &mut app);
+        choose_item(&ctx, &mut app, AS_IS_ID);
+        assert!(app.confirm.is_some(), "no confirmation");
+    }
+    (ctx, app)
+}
+
+/// How many shapes of `tree`, at any depth, are rects filled with the
+/// scrim's colour.
+fn scrim_count(tree: &Tree) -> usize {
+    every_shape(tree)
+        .into_iter()
+        .filter(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == chrome::SCRIM))
+        .count()
+}
+
+/// The rects `tree` paints filled with the scrim's colour as shapes of
+/// their own, each with the clip it was painted under.
+fn scrims(tree: &Tree) -> Vec<(&egui::epaint::RectShape, Rect)> {
+    tree.shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(rect) if rect.fill == chrome::SCRIM => {
+                Some((rect, clipped.clip_rect))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// In a dialog's first visible frame the one scrim covers the window's
+/// rect (the base's) with the window's corners, 12 points where Garim
+/// rounds the window and none on macOS, under a clip that holds the whole
+/// window: the window's transparent corners are not dimmed.
+#[test]
+fn a_dialogs_scrim_has_the_windows_shape() {
+    let systems = [
+        (System::Windows, 12),
+        (System::Linux, 12),
+        (System::Macos, 0),
+    ];
+    for (system, radius) in systems {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            for risky in RISKY_BUTTONS {
+                let view = format!("{system:?} {theme:?} {risky}");
+                let (ctx, mut app) = dialog_on(system, theme, risky);
+                let tree = shown_twice(&ctx, |ui| app.both(ui));
+                assert!(
+                    app.quit_question.is_some() || app.confirm.is_some(),
+                    "{view}: closed"
+                );
+                let base = base_rect(&tree).unwrap_or_else(|| panic!("{view}: no base"));
+                assert_eq!(scrim_count(&tree), 1, "{view}");
+                let [(scrim, clip)] = scrims(&tree)[..] else {
+                    panic!("{view}: the scrim is not a shape of its own");
+                };
+                assert_eq!(scrim.rect, base, "{view}");
+                let corners = egui::CornerRadius::same(radius);
+                assert_eq!(scrim.corner_radius, corners, "{view}");
+                assert!(clip.contains_rect(base), "{view}: {clip:?} {base:?}");
+            }
+        }
+    }
+}
+
+/// Where the scrim lies among `tree`'s shapes ([`every_shape`]'s order).
+fn scrim_at(tree: &Tree) -> Option<usize> {
+    every_shape(tree)
+        .into_iter()
+        .position(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == chrome::SCRIM))
+}
+
+/// Whether `tree` paints a rect filled with `fill` after its `at`th shape.
+fn filled_after(tree: &Tree, at: usize, fill: Color32) -> bool {
+    every_shape(tree)
+        .into_iter()
+        .skip(at + 1)
+        .any(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == fill))
+}
+
+/// The scrim dims the window's edge and lies under the dialog's own fill
+/// (egui's `window_fill`), as egui's backdrop did.
+#[test]
+fn the_scrim_lies_under_the_dialog_and_over_the_edge() {
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        for risky in RISKY_BUTTONS {
+            let view = format!("{theme:?} {risky}");
+            let (ctx, mut app) = dialog_on(System::Windows, theme, risky);
+            let fill = ctx.style_of(theme).visuals.window_fill();
+            let tree = shown_twice(&ctx, |ui| app.both(ui));
+            let edge = the_edge(&tree, theme, &view);
+            let scrim = scrim_at(&tree).unwrap_or_else(|| panic!("{view}: no scrim"));
+            assert!(edge < scrim, "{view}: {edge} >= {scrim}");
+            assert!(
+                filled_after(&tree, scrim, fill),
+                "{view}: no dialog over it"
+            );
+        }
+    }
+}
+
+/// egui lays a new dialog out invisibly in its first frame: the scrim is
+/// not painted without the dialog, and in the next frame it comes with
+/// the dialog's fill over it.
+#[test]
+fn a_new_dialogs_measuring_pass_paints_no_scrim() {
+    let theme = egui::Theme::Light;
+    for system in SYSTEMS {
+        for risky in RISKY_BUTTONS {
+            let view = format!("{system:?} {risky}");
+            let (ctx, mut app) = dialog_on(system, theme, risky);
+            let fill = ctx.style_of(theme).visuals.window_fill();
+            let measuring = frame(&ctx, Vec::new(), |ui| app.both(ui));
+            assert_eq!(scrim_count(&measuring), 0, "{view}: a scrim");
+            // From 0: shape 0 is the window's base; a dialog's fill would come after it.
+            assert!(!filled_after(&measuring, 0, fill), "{view}: a dialog");
+            let shown = frame(&ctx, Vec::new(), |ui| app.both(ui));
+            let scrim = scrim_at(&shown).unwrap_or_else(|| panic!("{view}: no scrim"));
+            assert!(
+                filled_after(&shown, scrim, fill),
+                "{view}: no dialog over it"
+            );
+        }
+    }
+}
+
+#[test]
+fn no_scrim_without_a_dialog() {
+    for system in SYSTEMS {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            for (view, tree) in edge_views(system, theme) {
+                assert_eq!(scrim_count(&tree), 0, "{system:?} {theme:?} {view}");
+            }
+        }
+    }
+}
+
+#[test]
+fn no_edge_on_macos_or_linux() {
+    for system in [System::Macos, System::Linux] {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            for (view, tree) in edge_views(system, theme) {
+                let base = base_rect(&tree).unwrap_or_else(|| panic!("{view}: no base"));
+                let on_base: Vec<_> = edge_strokes(&tree, theme)
+                    .into_iter()
+                    .filter(|(_, rect)| rect.rect == base)
+                    .collect();
+                assert!(
+                    on_base.is_empty(),
+                    "{system:?} {theme:?} {view}: {on_base:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The root ui's rect grows with content taller than the window; the edge
+/// stays on the rect the base filled. A screen rect far shorter than the
+/// main screen's and the access step's content (neither scrolls) makes
+/// them overflow, which the test checks.
+#[test]
+fn the_edge_keeps_the_windows_rect_when_the_content_is_taller() {
+    const SHORT: f32 = 200.0;
+    let theme = egui::Theme::Light;
+    let ctx = themed();
+    let mut main = app(System::Windows);
+    let main_tree = frame_high(&ctx, (SHORT, true), Vec::new(), |ui| main.both(ui));
+    assert!(shows_main(&main, &main_tree), "main: not the main screen");
+    let ctx = themed();
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut step, _) = stepped_with(System::Windows, &ctx, CaptureErrorKind::Other, &script);
+    let step_tree = frame_high(&ctx, (SHORT, true), Vec::new(), |ui| step.both(ui));
+    assert!(shows_step(&step, &step_tree), "setup: not the access step");
+    for (view, tree) in [("main", main_tree), ("setup", step_tree)] {
+        let base = base_rect(&tree).unwrap_or_else(|| panic!("{view}: no base"));
+        assert_eq!(base.bottom(), SHORT, "{view}: the base is the window's");
+        let overflows = every_shape(&tree)
+            .into_iter()
+            .any(|shape| shape.visual_bounding_rect().bottom() > SHORT + 1.0);
+        assert!(overflows, "{view}: the content fits; the premise fails");
+        the_edge(&tree, theme, view);
     }
 }
 
@@ -1084,7 +1580,9 @@ fn the_app_draws_the_bar_and_the_main_view_from_one_pass() {
     let mut app = app(System::Windows);
     let ctx = themed();
     let mut shown = None;
-    let tree = frame(&ctx, Vec::new(), |ui| shown = Some(app.draw(ui, now())));
+    let tree = frame(&ctx, Vec::new(), |ui| {
+        shown = Some(app.draw(ui, now(), true))
+    });
     let shown = shown.expect("a pass ran");
     let strings = &app.strings;
     // A label carries its text as its value.
@@ -1142,7 +1640,12 @@ fn covered_facts() -> Facts {
         mask_note: None,
         background_note: None,
         guide: false,
+        cannot_update: false,
+        update_not_installed: false,
         own_note: None,
+        update_notice: None,
+        replaced: crate::keeper::Replaced::default(),
+        tray_unconfirmed: false,
     }
 }
 
@@ -1216,7 +1719,7 @@ fn a_close_click_sends_the_close_command() {
     let mut app = app(System::Linux);
     let ctx = themed();
     let tree = frame(&ctx, Vec::new(), |ui| {
-        app.draw(ui, now());
+        app.draw(ui, now(), true);
     });
     let label = app.strings.label("window-close");
     let at = bounds(tree.named(&label).expect("no close button")).center();
@@ -1279,8 +1782,9 @@ fn close_without_a_tray_quits() {
     }
 }
 
-/// A tray that cannot tell whether its icon is on screen (Windows) could
-/// leave a hidden window unreachable, so closing quits as with none.
+/// A tray that answers "unknown" (Windows' does until its show has taken
+/// and whenever its newest check of the icon was refused) could leave a
+/// hidden window unreachable, so closing quits as with none.
 #[test]
 fn closing_quits_when_the_tray_presence_is_unknown() {
     let ctx = themed();
@@ -1305,6 +1809,35 @@ fn a_close_request_in_a_logic_only_pass_hides() {
     assert!(app.hidden);
 }
 
+/// A regression pin: on Windows, with the tray's icon there, a close hides
+/// the window instead of quitting, tells the keeper the window is not
+/// shown (the running loop is then handed covering on in place of the
+/// user's 비활성), and asks nothing though an app reads Garim Camera.
+#[test]
+fn a_close_hides_on_windows_while_the_tray_is_present() {
+    let mut run = reading_off_on(System::Windows, BOTH_SWITCHES);
+    let facts = run.app.unseen(rig_now());
+    assert!(
+        quit_cuts_a_reader(facts.readers, facts.loop_exists_or_starting),
+        "premise: a quit here would cut a reader"
+    );
+    let replaced = run.app.keeper.view().replaced;
+    assert_eq!(replaced, crate::keeper::Replaced::default(), "premise");
+    let sent = logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    assert!(run.app.hidden && !run.app.quitting);
+    assert!(run.app.quit_question.is_none(), "it asked");
+    let told = run
+        .app
+        .keeper
+        .wait_for_view(|view| view.replaced.covering_off, 100);
+    assert!(
+        told.is_some(),
+        "the keeper was not told the window is hidden"
+    );
+}
+
 /// A [`Scripted`] app with a tray whose first loop runs (its output held
 /// at `held` when given), with one known reader, shown; the step sender,
 /// kept so that no later start fails for want of a step.
@@ -1324,14 +1857,18 @@ fn camera_closed(run: &Reading) -> bool {
     run.camera.lock().expect("the camera slot").is_none()
 }
 
+/// A close that quits with no app reading begins the stop and hides the
+/// window, unasked.
 #[test]
-fn a_close_that_quits_begins_the_stop_and_hides_the_window() {
+fn a_close_with_no_reader_quits_unasked() {
     let (mut run, _steps) = scripted_running(None);
+    run.readers(ReaderCount::Known(0));
     run.app.tray = None;
     let sent = logic(&run.ctx, &mut run.app, Some(true), true);
     assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
     assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
     assert!(run.app.quitting && !run.app.hidden);
+    assert!(run.app.quit_question.is_none(), "it asked");
     // Without `on_exit`: the shown window and the reader would keep the
     // loop, so only the quit the close began stops it.
     await_view(&run, |view| view.phase == crate::keeper::Phase::Idle);
@@ -1348,6 +1885,159 @@ fn a_close_that_hides_begins_no_stop() {
     assert!(run.app.keeper.wait_for_turn(GUARD), "the keeper ended");
     assert_eq!(run.app.keeper.view().phase, crate::keeper::Phase::Running);
     assert!(!camera_closed(&run), "the camera was closed");
+}
+
+/// A close that would quit while an app reads asks first, with no tray and
+/// with a tray that answers "unknown" (Windows' does until its show has
+/// taken and whenever its newest check of the icon was refused): the close
+/// is cancelled, nothing stops and the question says the close raised it.
+#[test]
+fn a_close_that_quits_with_a_known_reader_asks() {
+    for case in ["no tray", "presence unknown"] {
+        let mut run = reading();
+        if case == "no tray" {
+            run.app.tray = None;
+        } else {
+            run.record.borrow_mut().unknown = true;
+        }
+        let sent = logic(&run.ctx, &mut run.app, Some(true), true);
+        assert!(
+            sent.contains(&ViewportCommand::CancelClose),
+            "{case}: {sent:?}"
+        );
+        assert!(!sent.contains(&ViewportCommand::Visible(false)), "{case}");
+        assert!(!run.app.quitting && !run.app.hidden, "{case}");
+        let asked = run.app.quit_question.as_ref().map(|q| q.asked);
+        assert_eq!(asked, Some(QuitAsked::Close), "{case}");
+        let phase = run.app.keeper.view().phase;
+        assert_eq!(phase, crate::keeper::Phase::Running, "{case}");
+    }
+}
+
+/// "Quit anyway" after a close quits as an unasked close does: the close
+/// goes through, the stop begins and the window is hidden.
+#[test]
+fn quit_anyway_after_a_close_quits_through_the_one_stop() {
+    let mut run = reading();
+    run.app.tray = None;
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    let sent = quit_anyway(&run.ctx, &mut run.app, rig_now());
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(run.app.quitting && run.app.quit_question.is_none());
+    let sent = logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    await_view(&run, |view| view.phase == crate::keeper::Phase::Idle);
+}
+
+/// A close with the reader count unknown quits unasked: only a known
+/// reader is asked for.
+#[test]
+fn a_close_with_the_count_unknown_quits_unasked() {
+    let mut run = reading_source(settings(), ReaderCount::Unknown, true);
+    run.app.tray = None;
+    let sent = logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+    assert!(run.app.quitting && run.app.quit_question.is_none());
+}
+
+/// A close of a minimised window that would cut a reader brings the window
+/// forward for the question.
+#[test]
+fn a_close_of_a_minimised_window_brings_it_forward_for_the_question() {
+    let mut run = reading();
+    run.app.tray = None;
+    let sent = logic(&run.ctx, &mut run.app, Some(false), true);
+    for command in [
+        ViewportCommand::CancelClose,
+        ViewportCommand::Minimized(false),
+        ViewportCommand::Visible(true),
+        ViewportCommand::Focus,
+    ] {
+        assert!(sent.contains(&command), "{command:?}: {sent:?}");
+    }
+    assert!(run.app.quit_question.is_some());
+}
+
+/// The close's question raised in a pass whose window is not focused
+/// stays, unarmed.
+#[test]
+fn a_close_of_a_minimised_window_in_an_unfocused_pass_keeps_the_question() {
+    let mut run = reading();
+    run.app.tray = None;
+    let input = input_focused(Some(false), true, Some(false), Vec::new());
+    let app = &mut run.app;
+    let _ = run
+        .ctx
+        .run_logic(&input, |ctx| app.on_logic(ctx, rig_pass()));
+    let question = run.app.quit_question.as_ref().expect("no question");
+    assert_eq!(question.asked, QuitAsked::Close);
+    assert_eq!(question.arming, Arming::NotShown);
+    assert!(!run.app.quitting);
+}
+
+/// The close of the install's last window is the machine's to see: no
+/// question, even while an app reads.
+#[test]
+fn a_close_of_the_installs_last_window_asks_nothing() {
+    let mut run = reading();
+    run.app.tray = None;
+    run.app.installing.last_window = Some(AtPath::Nothing);
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(run.app.installing.last_window_closed);
+    assert!(run.app.quit_question.is_none(), "it asked");
+    assert!(!run.app.quitting);
+}
+
+/// A close that hides to the tray asks nothing, also while an app reads.
+#[test]
+fn a_close_that_hides_asks_nothing() {
+    let mut run = reading();
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(run.app.hidden && run.app.quit_question.is_none());
+}
+
+/// A second way out asked while the question stands replaces it: after
+/// the tray's Quit, a close that would quit asks again, and "Quit anyway"
+/// goes on the close's way. A pending install press is put in place only
+/// to tell the two ways apart here: the tray's way drops it, and nothing
+/// on the close's way touches it. It is set in the pass that answers,
+/// after `on_logic`, so no pass moves it first. The close's way told from
+/// the set-up's: [`quit_anyway_after_a_close_while_sealed_gives_the_quit_to_the_machine`].
+#[test]
+fn the_last_ask_is_the_one_remembered() {
+    let mut run = reading();
+    run.quit(Some(true));
+    let asked = run.app.quit_question.as_ref().map(|q| q.asked);
+    assert_eq!(asked, Some(QuitAsked::Tray), "the premise");
+    run.record.borrow_mut().unknown = true;
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    let asked = run.app.quit_question.as_ref().map(|q| q.asked);
+    assert_eq!(asked, Some(QuitAsked::Close));
+    let at = rig_pass();
+    let app = &mut run.app;
+    let input = input_focused(Some(true), false, Some(true), Vec::new());
+    let output = run.ctx.run_logic(&input, |ctx| {
+        app.on_logic(ctx, at);
+        app.installing.pending = Some(Pending {
+            hand_on: false,
+            phase: Phase::SetupWait { since: at },
+            waited_for_setup: true,
+            waited_for_loop: false,
+        });
+        app.quit_anyway(ctx, at);
+    });
+    let sent = output.viewport_commands.get(&ViewportId::ROOT);
+    assert!(
+        sent.is_some_and(|sent| sent.contains(&ViewportCommand::Close)),
+        "{sent:?}"
+    );
+    assert!(run.app.quitting && run.app.quit_question.is_none());
+    // Only the tray's way drops the press; its survival shows the close's.
+    assert!(
+        run.app.installing.pending.is_some(),
+        "the tray's way dropped the press"
+    );
 }
 
 #[test]
@@ -1412,7 +2102,7 @@ fn a_pass_while_hidden_does_not_renew_the_lease() {
 /// the start allowance is consulted.
 #[test]
 fn a_window_whose_passes_stop_ends_its_demand_after_the_lease() {
-    let base = Instant::now();
+    let base = rig_now();
     let offset = Arc::new(Mutex::new(Duration::ZERO));
     let clock = Arc::clone(&offset);
     let at = move || base + *clock.lock().expect("the offset");
@@ -1448,7 +2138,7 @@ fn a_window_whose_passes_stop_ends_its_demand_after_the_lease() {
 /// `a_window_whose_passes_stop_ends_its_demand_after_the_lease`.
 #[test]
 fn a_longer_lease_keeps_the_demand_past_the_default() {
-    let base = Instant::now();
+    let base = rig_now();
     let offset = Arc::new(Mutex::new(Duration::ZERO));
     let clock = Arc::clone(&offset);
     let at = move || base + *clock.lock().expect("the offset");
@@ -1481,7 +2171,7 @@ fn a_longer_lease_keeps_the_demand_past_the_default() {
 /// `a_window_whose_passes_stop_ends_its_demand_after_the_lease`.
 #[test]
 fn every_pass_reports_alive_and_only_a_drawn_one_renews() {
-    let base = Instant::now();
+    let base = rig_now();
     let offset = Arc::new(Mutex::new(Duration::ZERO));
     let clock = Arc::clone(&offset);
     let at = move || base + *clock.lock().expect("the offset");
@@ -1531,6 +2221,498 @@ fn the_app_gives_the_keeper_the_systems_stall_bound() {
         }
         the_timing_reaches_the_spawn(&compact_outside_tests(&with(include_str!("../app.rs"))));
     }
+}
+
+/// The keeper is given this system's switches of the settings that need
+/// the window shown (`platform::needs_shown`) in the `Timing` [`run`]
+/// spawns it with; the one other call outside tests is `draw_main`'s, for
+/// the app's own system. Source text, read by lines with its line ends
+/// normalised and tried with both.
+#[test]
+fn the_app_gives_the_keeper_the_systems_needs_shown() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let call = concat!("platform::needs", "_shown(");
+        assert_eq!(calls_outside_tests(call, &with), 2, "{call} outside tests");
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let own = concat!("letneeds=platform::needs", "_shown(self.system);");
+        assert_eq!(file.matches(own).count(), 1, "draw_main's call");
+        the_timing_reaches_the_spawn(&file);
+    }
+}
+
+/// On a system with a switch of `platform::needs_shown` on (Windows), a
+/// pass that draws while the toolkit reports the window not visible does
+/// not tell the keeper the window is shown: no loop starts for it. The
+/// same app's next pass, reported visible, does start one, so the first
+/// pass reached the main screen's drawing.
+#[test]
+fn a_drawn_pass_reported_not_visible_does_not_open_the_gate_under_a_switch() {
+    let ctx = themed();
+    let (mut app, starts) = counted(System::Windows);
+    full(&ctx, &mut app, Some(false), false);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    full(&ctx, &mut app, Some(true), false);
+    assert_eq!(
+        settle(&app, &starts, 1),
+        1,
+        "premise: a visible pass starts"
+    );
+}
+
+/// With no switch on (macOS), such a pass counts as shown: a toolkit that
+/// wrongly reports a window in view as not visible does not take its
+/// camera away there.
+#[test]
+fn without_a_switch_a_drawn_pass_reported_not_visible_counts_as_shown() {
+    let ctx = themed();
+    let (mut app, starts) = counted(System::Macos);
+    full(&ctx, &mut app, Some(false), false);
+    assert_eq!(settle(&app, &starts, 1), 1);
+}
+
+// The tray's word to the keeper (`Keeper::set_tray_present`): on a system
+// with the switches on, a loop the window starts is given the user's
+// settings only while the tray's icon is there. Every assertion is on what
+// a start was given; a running loop's hand-over is the keeper's tests'.
+
+/// What a [`Remembers`] source keeps.
+type Remembered = Arc<Mutex<Vec<pipeline::Settings>>>;
+
+/// An app on `system` whose keeper runs under `needs` on a [`Remembers`]
+/// source, with the rigs' lease and `user` as the user's settings (stored
+/// and given to the keeper); no tray until a test gives one. What the
+/// source remembers.
+fn tray_gated(
+    system: System,
+    needs: crate::keeper::NeedsShown,
+    user: UserSettings,
+) -> (App, Remembered) {
+    let seen = Remembered::default();
+    let timing = Timing {
+        needs_shown: needs,
+        pass_lease: RIG_LEASE,
+        ..Timing::default()
+    };
+    let source = Box::new(Remembers(Arc::clone(&seen)));
+    let camera = crate::keeper::CameraChoice::Automatic;
+    let keeper = Keeper::spawn_with(source, user.pipeline(false), camera.clone(), timing)
+        .expect("the keeper starts");
+    let mut app = on_guard(App::new(
+        keeper,
+        Strings::for_system(Locale::En, system),
+        english_start(),
+        recording(system).0,
+        None,
+        Saved::new(user, camera, None),
+        false,
+    ));
+    app.download_seam.spawn = download_no_thread;
+    app.pass_lease = RIG_LEASE;
+    (app, seen)
+}
+
+/// Windows' switches.
+const BOTH_SWITCHES: crate::keeper::NeedsShown = crate::keeper::NeedsShown {
+    as_is: true,
+    covering_off: true,
+};
+
+/// [`tray_gated`] on Windows under "show as is" with covering off (sent as the
+/// window sends a choice of 비활성).
+fn gated_windows() -> (App, Remembered) {
+    let (mut app, seen) = tray_gated(System::Windows, BOTH_SWITCHES, face_lost(FaceLost::AsIs));
+    app.covering = garim_core::Covering::Off;
+    app.send_settings();
+    (app, seen)
+}
+
+/// With the tray's icon there, the start the drawn window asks for is
+/// given the user's settings, "show as is" and covering off alike. The
+/// order inside a pass is pinned by
+/// `a_drawn_pass_tells_the_keeper_of_the_tray_before_it_draws`.
+#[test]
+fn on_windows_a_drawn_window_with_a_present_tray_starts_the_loop_as_the_user_set_it() {
+    let ctx = themed();
+    let (mut app, seen) = gated_windows();
+    tray_on(&mut app);
+    full(&ctx, &mut app, Some(true), false);
+    let given = start_number(&app, &seen, 1);
+    assert_eq!(given.face_lost, FaceLostSetting::ShowAsIs);
+    assert_eq!(given.covering, garim_core::Covering::Off);
+}
+
+#[test]
+fn on_windows_a_drawn_window_with_no_tray_starts_the_loop_with_the_default() {
+    let ctx = themed();
+    let (mut app, seen) = gated_windows();
+    assert!(app.tray.is_none(), "premise");
+    full(&ctx, &mut app, Some(true), false);
+    let given = start_number(&app, &seen, 1);
+    assert_eq!(given.face_lost, FaceLostSetting::StrongBlur);
+    assert_eq!(given.covering, garim_core::Covering::On);
+}
+
+#[test]
+fn on_windows_a_drawn_window_with_an_unknown_tray_starts_the_loop_with_the_default() {
+    let ctx = themed();
+    let (mut app, seen) = gated_windows();
+    tray_on(&mut app).borrow_mut().unknown = true;
+    full(&ctx, &mut app, Some(true), false);
+    let given = start_number(&app, &seen, 1);
+    assert_eq!(given.face_lost, FaceLostSetting::StrongBlur);
+    assert_eq!(given.covering, garim_core::Covering::On);
+}
+
+/// The window's demand ends (a close hides it while the tray is there),
+/// the tray turns unknown, and the window is shown again: the next start
+/// is given the default.
+#[test]
+fn a_tray_that_turns_unknown_gives_the_next_start_the_default() {
+    let ctx = themed();
+    let (mut app, seen) = tray_gated(System::Windows, BOTH_SWITCHES, face_lost(FaceLost::AsIs));
+    let record = tray_on(&mut app);
+    full(&ctx, &mut app, Some(true), false);
+    let first = start_number(&app, &seen, 1);
+    assert_eq!(first.face_lost, FaceLostSetting::ShowAsIs, "premise");
+    logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden, "premise: the close hid the window");
+    assert!(app.keeper.wait_for_turn(GUARD));
+    record.borrow_mut().unknown = true;
+    app.show_window(&ctx);
+    full(&ctx, &mut app, Some(true), false);
+    let second = start_number(&app, &seen, 2);
+    assert_eq!(second.face_lost, FaceLostSetting::StrongBlur);
+}
+
+/// The hold of readers after an update blocks reader starts but not the
+/// window's own start (`App::wanted` does not read it), so while it holds
+/// the tray's change leaves the reader switch at "no" and must still reach
+/// the keeper.
+#[test]
+fn a_tray_that_turns_unknown_while_reader_starts_are_blocked_still_gives_the_default() {
+    let (app, seen) = tray_gated(System::Windows, BOTH_SWITCHES, face_lost(FaceLost::AsIs));
+    let mut rig = restarting_on(themed(), app, DriverSetup::Approved, false);
+    rig.driver.set(DriverSetup::Approved, LISTED);
+    let record = tray_on(&mut rig.app);
+    rig.app.update_start = Some(UpdateStart::Unattended);
+    rig.app.reader_hold_bound = Some(TEST_HOLD);
+    rig.drawn(0);
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Holding { .. }));
+    assert!(rig.app.blocks_reader_starts, "premise: starts blocked");
+    assert_eq!(rig.app.reader_starts_sent, Some(false), "premise");
+    let first = start_number(&rig.app, &seen, 1);
+    assert_eq!(first.face_lost, FaceLostSetting::ShowAsIs, "premise");
+    logic(&rig.ctx, &mut rig.app, Some(true), true);
+    assert!(rig.app.hidden, "premise: the close hid the window");
+    assert!(rig.app.keeper.wait_for_turn(GUARD));
+    record.borrow_mut().unknown = true;
+    rig.app.show_window(&rig.ctx);
+    rig.drawn(1_000);
+    assert!(matches!(rig.app.reader_hold, ReaderHold::Holding { .. }));
+    assert_eq!(rig.app.reader_starts_sent, Some(false), "premise");
+    let second = start_number(&rig.app, &seen, 2);
+    assert_eq!(second.face_lost, FaceLostSetting::StrongBlur);
+}
+
+/// macOS has no switch: with no tray the loop still starts as the user set
+/// it.
+#[test]
+fn on_macos_a_tray_that_is_not_present_changes_nothing() {
+    let ctx = themed();
+    let needs = platform::needs_shown(System::Macos);
+    assert_eq!(needs, crate::keeper::NeedsShown::default(), "premise");
+    let (mut app, seen) = tray_gated(System::Macos, needs, face_lost(FaceLost::AsIs));
+    full(&ctx, &mut app, Some(true), false);
+    let given = start_number(&app, &seen, 1);
+    assert_eq!(given.face_lost, FaceLostSetting::ShowAsIs);
+}
+
+/// The window tells the keeper of the tray only on a change, before it
+/// tells it of reader starts, and whatever it tells of those: the whole
+/// of `sync_reader_starts`, compacted. Source text, read by lines with its
+/// line ends normalised and tried with both.
+#[test]
+fn an_unchanged_tray_tells_the_keeper_once() {
+    let whole = concat!(
+        "fnsync_reader_starts(&mutself){",
+        "letpresent=self.presence()==TrayPresence::Present;",
+        "ifself.tray_present_sent!=Some(present){",
+        "self.keeper.set_tray",
+        "_present(present);",
+        "self.tray_present_sent=Some(present);",
+        "}",
+        "self.allow_reader_starts(present&&!self.blocks_reader_starts);",
+        "}",
+    );
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        assert_eq!(file.matches(whole).count(), 1, "sync_reader_starts");
+    }
+}
+
+/// The drawing tells the keeper that the window is shown (`keeper.shown`
+/// in the preview's pass), which hands a loop its settings; the tray's
+/// word of the same pass must be with the keeper before that, or a pass
+/// that comes after the window's demand ended, with no logic-only pass
+/// between to tell the tray, would hand over the user's settings on the
+/// pass before's tray. So in `draw_main` the tray is refreshed and the
+/// keeper told before the one call that draws. Source text, read by
+/// lines with its line ends normalised and tried with both.
+#[test]
+fn a_drawn_pass_tells_the_keeper_of_the_tray_before_it_draws() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("fndraw_main(").expect("draw_main");
+        let body = &file[start..];
+        let body = &body[..body.find("fnbare_may_be_sent(").expect("its end")];
+        let draw = "self.draw(";
+        assert_eq!(body.matches(draw).count(), 1, "{body}");
+        // One run of text: neither line can sit inside a branch.
+        let order = concat!(
+            "ifletSome(tray)=self.tray.as_mut(){tray.refresh(now.0);}",
+            "self.sync_reader_starts();",
+            "letshown=self.draw(",
+        );
+        assert_eq!(body.matches(order).count(), 1, "{body}");
+    }
+}
+
+/// The one call outside tests is `sync_reader_starts`'s; none is inside
+/// `allow_reader_starts`, whose "sent" check would hide a tray's change
+/// while reader starts stay blocked.
+#[test]
+fn the_window_tells_the_keeper_of_the_tray_in_one_place() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let call = concat!("keeper.set_tray", "_present(");
+        assert_eq!(calls_outside_tests(call, &with), 1, "{call} outside tests");
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file
+            .find("fnallow_reader_starts(")
+            .expect("allow_reader_starts");
+        let body = &file[start..];
+        let body = &body[..body.find("}}}").expect("its end")];
+        assert!(!body.contains(call), "{body}");
+    }
+}
+
+/// The preview learns whether the tray's icon is there in one place, where
+/// the window hands it its other facts before each pass, from the tray's
+/// own word. Read by lines, so it holds for a checkout with either line
+/// ending; both are checked.
+#[test]
+fn the_window_tells_the_preview_of_the_tray_in_one_place() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let call = concat!(".set_tray", "_confirmed(");
+        assert_eq!(calls_outside_tests(call, &with), 1, "{call} outside tests");
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("fnfeed_preview(").expect("feed_preview");
+        let body = &file[start..];
+        let body = &body[..body.find("}fn").expect("its end")];
+        let wanted = concat!(
+            "self.preview.set_tray",
+            "_confirmed(self.presence()==TrayPresence::Present);"
+        );
+        assert!(body.contains(wanted), "{body}");
+    }
+}
+
+/// A shown [`Reading`] app on `system` whose keeper runs under `needs`
+/// with the rigs' lease, one known reader and one face found, covering by
+/// mosaic (a style that asks for no landmarks) with 비활성 chosen before
+/// its loop starts, and a recording tray that is there until the test says
+/// otherwise; once its loop runs and reports the reader.
+fn reading_off_on(system: System, needs: crate::keeper::NeedsShown) -> Reading {
+    let user = styled(CoverStyle::Mosaic);
+    let count = Arc::new(Mutex::new(ReaderCount::Known(1)));
+    let camera = CameraSlot::default();
+    let driver = DriverSlot::default();
+    let clock = Arc::new(AtomicU64::new(0));
+    let source = Box::new(ReadingSource {
+        found: Found::OneFace {
+            landmarker_asked: Arc::default(),
+        },
+        count: Arc::clone(&count),
+        camera: Arc::clone(&camera),
+        driver: Arc::clone(&driver),
+        clock: Arc::clone(&clock),
+        keep_unknown: false,
+        reopens: None,
+        built: Arc::default(),
+    });
+    let timing = Timing {
+        pass_lease: RIG_LEASE,
+        needs_shown: needs,
+        ..Timing::default()
+    };
+    let choice = CameraChoice::Automatic;
+    let keeper = Keeper::spawn_with(source, user.pipeline(false), choice.clone(), timing)
+        .expect("the keeper starts");
+    let mut app = on_guard(App::new(
+        keeper,
+        Strings::for_system(Locale::En, system),
+        english_start(),
+        recording(system).0,
+        None,
+        Saved::new(user, choice, None),
+        false,
+    ));
+    app.download_seam.spawn = download_no_thread;
+    app.pass_lease = RIG_LEASE;
+    app.covering = Covering::Off;
+    app.send_settings();
+    let record = tray_on(&mut app);
+    let ctx = themed();
+    full(&ctx, &mut app, Some(true), false);
+    let read = app
+        .keeper
+        .wait_for_view(|view| view.readers == ReaderCount::Known(1), 100);
+    assert!(read.is_some(), "the loop never reported its reader");
+    Reading {
+        app,
+        count,
+        camera,
+        driver,
+        clock,
+        record,
+        ctx,
+    }
+}
+
+/// The texts the window test reads: the slot's two sentences, the
+/// not-covering row's strip and the face-covered row's new strip.
+struct OffTexts {
+    note: String,
+    not_in_effect: String,
+    not_covering: String,
+    strip: String,
+}
+
+impl OffTexts {
+    fn of(strings: &Strings) -> OffTexts {
+        OffTexts {
+            note: strings.label("controls-off-note"),
+            not_in_effect: strings.label("controls-off-note-not-in-effect"),
+            not_covering: strings.label("state-strip-not-covering-sent"),
+            strip: strings.label(crate::view_model::OFF_NOT_IN_EFFECT_STRIP_ID),
+        }
+    }
+}
+
+/// Passes stepped `step` apart from `at` until more than a second has
+/// passed, each after a frame delivered from `millis` 300 ms apart and
+/// composed, so the picture stays live; the tree of the last pass, the
+/// instant of the last pass and the next capture time.
+fn a_second_of_passes(run: &mut Reading, mut at: Instant, mut millis: u64) -> (Tree, Instant, u64) {
+    let step = Duration::from_millis(250);
+    let end = at + Duration::from_millis(1_100);
+    let mut tree = tree_at(run, at);
+    while at < end {
+        at += step;
+        composed_at(run, millis);
+        millis += 300;
+        tree = tree_at(run, at);
+    }
+    (tree, at, millis)
+}
+
+/// 비활성 is in force with the tray there; then the tray can no longer be
+/// confirmed: the slot says the choice is not in effect from the second
+/// pass after (the first hands the keeper the tray's word), while the row
+/// still says the last frame sent went out uncovered (a stated limit: both
+/// are true until a covered frame is published); with a covered frame the
+/// face-covered row, and after a second without confirmation the strip
+/// says why. The tray confirmed again takes the strip away in the pass
+/// after; once the user's settings are handed back and a frame is
+/// published uncovered, the old note and the not-covering row return.
+/// Covered frames in flight between the hand-over and that frame are the
+/// lag every system has after 비활성 and are not asserted on.
+#[test]
+fn on_windows_the_window_says_off_is_not_in_effect_while_the_tray_is_not_confirmed() {
+    let mut run = reading_off_on(System::Windows, BOTH_SWITCHES);
+    startup_settled(&run);
+    let texts = OffTexts::of(&run.app.strings);
+    let has = |tree: &Tree, text: &String| tree.texts().contains(text);
+    let shown = [texts.not_covering.clone(), texts.note.clone()];
+    let next = deliver_and_pass_until(&mut run, 0, &shown);
+    run.record.borrow_mut().unknown = true;
+    pass_run(&mut run);
+    let tree = pass_run(&mut run);
+    assert!(has(&tree, &texts.not_in_effect), "the slot");
+    assert!(!has(&tree, &texts.note), "the old note");
+    assert!(has(&tree, &texts.not_covering), "the stated limit");
+    let next = deliver_until(&run, next, |p| p == Some(PolicyOutput::Covered));
+    let tree = pass_run(&mut run);
+    assert!(
+        has(&tree, &texts.not_in_effect),
+        "the slot on the covered row"
+    );
+    assert!(!has(&tree, &texts.not_covering), "the covered row");
+    assert!(!has(&tree, &texts.strip), "under a second");
+    let (tree, at, next) = a_second_of_passes(&mut run, rig_now(), next);
+    assert!(has(&tree, &texts.strip), "after a second");
+    assert!(has(&tree, &texts.not_in_effect));
+    run.record.borrow_mut().unknown = false;
+    tree_at(&mut run, at + Duration::from_millis(1));
+    let tree = tree_at(&mut run, at + Duration::from_millis(2));
+    assert!(!has(&tree, &texts.strip), "the tray confirmed again");
+    let not_covering = Some(PolicyOutput::NotCovering);
+    deliver_until(&run, next, |p| p == not_covering);
+    let tree = tree_at(&mut run, at + Duration::from_millis(3));
+    assert!(has(&tree, &texts.note), "the old note");
+    assert!(!has(&tree, &texts.not_in_effect));
+    assert!(has(&tree, &texts.not_covering), "the not-covering row");
+}
+
+/// With no switch (macOS), a tray that cannot be confirmed changes nothing
+/// the window says: the loop holds the user's settings.
+#[test]
+fn on_macos_nothing_is_said_whatever_the_tray_answers() {
+    let mut run = reading_off_on(System::Macos, crate::keeper::NeedsShown::default());
+    startup_settled(&run);
+    let texts = OffTexts::of(&run.app.strings);
+    let has = |tree: &Tree, text: &String| tree.texts().contains(text);
+    let shown = [texts.not_covering.clone(), texts.note.clone()];
+    let next = deliver_and_pass_until(&mut run, 0, &shown);
+    run.record.borrow_mut().unknown = true;
+    pass_run(&mut run);
+    let (tree, at, _) = a_second_of_passes(&mut run, rig_now(), next);
+    // The premises: the tray is not confirmed, and the pass carries the
+    // reason, so it is the bit that keeps the strip away.
+    assert_ne!(run.app.presence(), TrayPresence::Present, "premise");
+    let then = at + Duration::from_millis(1);
+    let mut drawn = None;
+    frame(&run.ctx, Vec::new(), |ui| {
+        drawn = Some(run.app.draw(ui, (then, wall_of(then)), true));
+    });
+    let drawn = drawn.expect("a drawn pass");
+    assert!(drawn.facts.tray_unconfirmed, "premise: the reason");
+    assert!(has(&tree, &texts.note), "the note");
+    assert!(has(&tree, &texts.not_covering), "the not-covering row");
+    assert!(!has(&tree, &texts.not_in_effect));
+    assert!(!has(&tree, &texts.strip));
+    let replaced = run.app.keeper.view().replaced;
+    assert_eq!(replaced, crate::keeper::Replaced::default());
+}
+
+/// Windows' tray answers "unknown" until its first show has taken; a
+/// pass shows the tray before it tells the keeper of it, so the first
+/// start is still given the user's settings.
+#[test]
+fn on_windows_a_tray_unknown_until_its_first_show_still_starts_the_loop_as_the_user_set_it() {
+    let ctx = themed();
+    let (mut app, seen) = gated_windows();
+    tray_on(&mut app).borrow_mut().unknown_until_shown = true;
+    full(&ctx, &mut app, Some(true), false);
+    let given = start_number(&app, &seen, 1);
+    assert_eq!(given.face_lost, FaceLostSetting::ShowAsIs);
+    assert_eq!(given.covering, garim_core::Covering::Off);
 }
 
 /// The lock watch is started in [`run`]'s creator, once outside tests,
@@ -1612,7 +2794,7 @@ fn calls_outside_tests(call: &str, with: &dyn Fn(&str) -> String) -> usize {
 }
 
 /// In `file` (compacted): [`run`] builds the keeper's `Timing` from the
-/// three platform values and hands it to `keeper_and_saved`, which spawns
+/// four platform values and hands it to `keeper_and_saved`, which spawns
 /// the keeper with it.
 fn the_timing_reaches_the_spawn(file: &str) {
     let start = file.find("pubfnrun(").expect("run");
@@ -1623,7 +2805,8 @@ fn the_timing_reaches_the_spawn(file: &str) {
         "lettiming=Timing{stall_bound:platform::stall",
         "_bound(platform::SYSTEM),reader_gone_after:platform::reader_gone",
         "_after(platform::SYSTEM),reader_unknown_after:platform::reader_unknown",
-        "_after(platform::SYSTEM),..Timing::default()};"
+        "_after(platform::SYSTEM),needs_shown:platform::needs",
+        "_shown(platform::SYSTEM),..Timing::default()};"
     );
     let timing_at = body.find(timing).expect(&body);
     let spawn_at = body.find("keeper_and_saved(stored,").expect(&body);
@@ -1815,17 +2998,17 @@ fn a_reopen_while_quitting_does_nothing() {
 }
 
 #[test]
-fn a_reopen_with_the_refused_quit_dialog_open_keeps_the_dialog() {
+fn a_reopen_with_the_quit_question_open_keeps_the_dialog() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
     run.quit(Some(true));
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
     let opened = opened_again_on(&mut run.app);
     opened.send(()).expect("the receiver");
     let sent = full(&run.ctx, &mut run.app, Some(true), false);
     assert!(brought_forward(&sent), "{sent:?}");
     assert_eq!(run.app.screen, Screen::Settings);
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
 }
 
 /// The close of the same pass wins: the window ends hidden, and a window
@@ -1864,13 +3047,13 @@ fn a_reopen_in_the_same_pass_as_a_close_request_without_a_tray_shows_nothing() {
     assert!(app.quitting && !app.hidden);
 }
 
-/// The tray's Quit, refused (an application reads Garim Camera), and a
+/// The tray's Quit, asking (an application reads Garim Camera), and a
 /// reopen in one pass, the window hidden on Settings. This pins what the
-/// code does: the refused Quit shows the window first (`quit_from_tray`
-/// calls `show_window`), so the reopen finds it not hidden and only
+/// code does: the asking Quit shows the window first (`ask_quit` calls
+/// `show_window`), so the reopen finds it not hidden and only
 /// brings it forward; the screen stays and the dialog stays open.
 #[test]
-fn a_reopen_in_the_same_pass_as_a_refused_tray_quit_keeps_the_dialog_where_it_is() {
+fn a_reopen_in_the_same_pass_as_a_tray_quit_that_asks_keeps_the_dialog_where_it_is() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
     logic(&run.ctx, &mut run.app, Some(true), true);
@@ -1883,7 +3066,7 @@ fn a_reopen_in_the_same_pass_as_a_refused_tray_quit_keeps_the_dialog_where_it_is
         assert!(sent.contains(&command), "{sent:?}");
     }
     assert!(!run.app.hidden);
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
     assert_eq!(run.app.screen, Screen::Settings);
 }
 
@@ -2086,7 +3269,7 @@ fn quit_with_an_unknown_reader_count_goes_ahead() {
     record.borrow_mut().queued.push(TrayEvent::Quit);
     let sent = logic(&ctx, &mut app, Some(false), false);
     assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
-    assert!(app.quitting && app.refusal.is_none());
+    assert!(app.quitting && app.quit_question.is_none());
 }
 
 #[test]
@@ -2116,34 +3299,43 @@ fn open_then_quit_in_one_drain_quits() {
     assert!(app.quitting);
 }
 
+/// The tray's Quit with a known reader and a running loop asks: the window
+/// comes forward with the question's title, its sentence and its two
+/// buttons; nothing is closed and the loop goes on.
 #[test]
-fn quit_is_refused_with_a_known_reader_and_the_window_comes_back_with_the_reason() {
+fn a_tray_quit_with_a_known_reader_asks_and_the_loop_goes_on() {
     let mut run = reading();
     let sent = run.quit(Some(true));
     assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
     assert!(brought_forward(&sent), "{sent:?}");
     assert!(!run.app.quitting);
     let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
-    let reason = run.app.strings.quit_refused(None);
-    let ok = run.app.strings.label("tray-quit-refused-ok");
-    assert!(tree.texts().contains(&reason), "no reason drawn");
-    let button = tree.named(&ok).expect("no button");
-    assert_eq!(button.role(), Role::Button);
+    let texts = tree.texts();
+    let title = run.app.strings.label("tray-quit-ask-title");
+    assert!(texts.contains(&title), "no title drawn");
+    let sentence = run.app.strings.quit_ask(None);
+    assert!(texts.contains(&sentence), "no sentence drawn");
+    for id in ["tray-quit-ask-keep", "tray-quit-ask-quit"] {
+        let label = run.app.strings.label(id);
+        let button = tree.named(&label).unwrap_or_else(|| panic!("no {id}"));
+        assert_eq!(button.role(), Role::Button, "{id}");
+    }
+    assert_eq!(run.app.keeper.view().phase, crate::keeper::Phase::Running);
 }
 
 #[test]
-fn quit_refused_while_hidden_shows_the_window() {
+fn a_tray_quit_with_a_known_reader_shows_a_hidden_window() {
     let mut run = reading();
     logic(&run.ctx, &mut run.app, Some(true), true);
     assert!(run.app.hidden);
     let sent = run.quit(Some(false));
     assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
     assert!(brought_forward(&sent), "{sent:?}");
-    assert!(!run.app.hidden && run.app.refusal.is_some());
+    assert!(!run.app.hidden && run.app.quit_question.is_some());
 }
 
 #[test]
-fn quit_refused_while_minimised_restores_it() {
+fn a_tray_quit_with_a_known_reader_restores_a_minimised_one() {
     let mut run = reading();
     let sent = run.quit(Some(false));
     assert!(brought_forward(&sent), "{sent:?}");
@@ -2151,11 +3343,13 @@ fn quit_refused_while_minimised_restores_it() {
         sent.contains(&ViewportCommand::Minimized(false)),
         "{sent:?}"
     );
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
 }
 
+/// A tray Quit once the reader has left quits without asking, whether or
+/// not the question raised before it still stands.
 #[test]
-fn quit_refused_then_allowed_after_the_reader_leaves() {
+fn a_tray_quit_asks_then_quits_unasked_once_the_reader_left() {
     let mut run = reading();
     let sent = run.quit(Some(true));
     assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
@@ -2165,55 +3359,172 @@ fn quit_refused_then_allowed_after_the_reader_leaves() {
     assert!(run.app.quitting);
 }
 
-// The refused Quit's dialog.
+// The quit question.
 
+/// A drawn pass of `app` at `at` with `events`, the window shown and
+/// focused; the commands it sent.
+fn pass_focused_at(
+    ctx: &egui::Context,
+    app: &mut App,
+    at: Instant,
+    events: Vec<Event>,
+) -> Vec<ViewportCommand> {
+    let input = input_focused(Some(true), false, Some(true), events);
+    let mut output = ctx.run_ui(input, |ui| app.both_at(ui, at));
+    output.textures_delta.clear();
+    output
+        .viewport_output
+        .remove(&ViewportId::ROOT)
+        .map(|viewport| viewport.commands)
+        .unwrap_or_default()
+}
+
+/// The quit question's "Quit anyway" in a pass of `app` at `at`: whether
+/// it is disabled, and its centre.
+fn quit_anyway_at(ctx: &egui::Context, app: &mut App, at: Instant) -> (bool, Pos2) {
+    let name = app.strings.label("tray-quit-ask-quit");
+    let tree = frame(ctx, Vec::new(), |ui| app.both_at(ui, at));
+    let (_, node) = node_of(&tree, Role::Button, &name).expect("no Quit anyway");
+    (node.is_disabled(), bounds(node).center())
+}
+
+/// A click at `point` over three drawn passes at `at`, as [`click`] does;
+/// the commands of the last, the one that takes it.
+fn click_at(ctx: &egui::Context, app: &mut App, at: Instant, point: Pos2) -> Vec<ViewportCommand> {
+    pass_focused_at(ctx, app, at, vec![Event::PointerMoved(point)]);
+    pass_focused_at(ctx, app, at, vec![primary(point, true)]);
+    pass_focused_at(ctx, app, at, vec![primary(point, false)])
+}
+
+/// Presses the open quit question's "Quit anyway" once it is armed: three
+/// passes at `start` (egui measures the dialog, then draws it, and the
+/// delay begins with the next frame), one at `start` plus the delay, then
+/// a click there; the commands of the click's last pass.
+fn quit_anyway(ctx: &egui::Context, app: &mut App, start: Instant) -> Vec<ViewportCommand> {
+    assert!(app.quit_question.is_some(), "no question");
+    for _ in 0..3 {
+        pass_focused_at(ctx, app, start, Vec::new());
+    }
+    let armed = start + CONFIRM_ARMS_AFTER;
+    let (disabled, point) = quit_anyway_at(ctx, app, armed);
+    assert!(!disabled, "not armed");
+    let sent = click_at(ctx, app, armed, point);
+    // The rig's later plain passes come after these.
+    while rig_now() < armed {
+        rig_pass();
+    }
+    sent
+}
+
+/// The question as the tray's Quit raises it, saying `text`, its focus
+/// still to be taken when `focus_pending`.
+fn question(text: String, focus_pending: bool) -> QuitQuestion {
+    QuitQuestion {
+        text,
+        asked: QuitAsked::Tray,
+        focus_pending,
+        arming: Arming::NotShown,
+    }
+}
+
+/// The reader leaving does not take the question away: the user answers
+/// it, and "Quit anyway" then quits.
 #[test]
-fn the_refusal_dialog_goes_when_the_reader_goes() {
+fn the_question_stays_when_the_reader_leaves_and_quit_anyway_then_quits() {
     let mut run = reading();
     run.quit(Some(true));
     full(&run.ctx, &mut run.app, Some(true), false);
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
     run.readers(ReaderCount::Known(0));
     full(&run.ctx, &mut run.app, Some(true), false);
-    assert!(run.app.refusal.is_none());
+    assert!(run.app.quit_question.is_some(), "it went with the reader");
+    let sent = quit_anyway(&run.ctx, &mut run.app, rig_now());
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(run.app.quitting);
+    assert!(run.app.quit_question.is_none());
+}
+
+/// "Quit anyway" after the tray's Quit quits as an unasked quit does: the
+/// close goes through, the stop begins and the window is hidden.
+#[test]
+fn quit_anyway_from_the_tray_quits_through_the_one_stop() {
+    let mut run = reading();
+    run.quit(Some(true));
+    let sent = quit_anyway(&run.ctx, &mut run.app, rig_now());
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(run.app.quitting && run.app.quit_question.is_none());
+    let sent = logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    await_view(&run, |view| view.phase == crate::keeper::Phase::Idle);
+}
+
+/// "Keep using Garim" by its button, by Enter on the focus it starts with,
+/// by Escape and by a click beside the dialog: the question closes and
+/// nothing else changes.
+#[test]
+fn keep_using_garim_closes_the_question_and_changes_nothing() {
+    for way in ["button", "enter", "escape", "beside"] {
+        let mut run = reading();
+        run.quit(Some(true));
+        let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
+        match way {
+            "button" => {
+                let keep = run.app.strings.label("tray-quit-ask-keep");
+                let at = bounds(tree.named(&keep).expect("no button")).center();
+                click(&run.ctx, at, |ui| run.app.both(ui));
+            }
+            "enter" => {
+                frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
+            }
+            "escape" => {
+                frame(&run.ctx, key(Key::Escape), |ui| run.app.both(ui));
+            }
+            _ => {
+                let beside = Pos2::new(8.0, tokens::WINDOW_HEIGHT - 8.0);
+                click(&run.ctx, beside, |ui| run.app.both(ui));
+            }
+        }
+        assert!(run.app.quit_question.is_none(), "{way}: still open");
+        assert!(!run.app.quitting, "{way}");
+        let sent = full(&run.ctx, &mut run.app, Some(true), false);
+        assert!(!sent.contains(&ViewportCommand::Close), "{way}: {sent:?}");
+        let phase = run.app.keeper.view().phase;
+        assert_eq!(phase, crate::keeper::Phase::Running, "{way}");
+    }
 }
 
 #[test]
-fn the_refusal_dialog_goes_when_confirmed() {
+fn the_question_goes_when_the_window_is_hidden() {
     let mut run = reading();
     run.quit(Some(true));
-    let ok = run.app.strings.label("tray-quit-refused-ok");
-    let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
-    let at = bounds(tree.named(&ok).expect("no button")).center();
-    click(&run.ctx, at, |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_none(), "the button did not close it");
-    run.quit(Some(true));
-    frame(&run.ctx, Vec::new(), |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some());
-    frame(&run.ctx, key(Key::Escape), |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_none(), "Escape did not close it");
-}
-
-#[test]
-fn the_refusal_dialog_goes_when_the_window_is_hidden_again() {
-    let mut run = reading();
-    run.quit(Some(true));
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
     logic(&run.ctx, &mut run.app, Some(true), true);
-    assert!(run.app.hidden && run.app.refusal.is_none());
+    assert!(run.app.hidden && run.app.quit_question.is_none());
+}
+
+/// The install's hand-over hides the window: the question goes with it,
+/// whether the window was shown or already hidden (the walk through the
+/// install's own order is `the_installs_hide_window_clears_the_question`).
+#[test]
+fn hide_window_clears_the_question_shown_or_hidden() {
+    for hidden in [false, true] {
+        let (ctx, mut app) = parts_app();
+        app.hidden = hidden;
+        app.quit_question = Some(question(String::new(), true));
+        with_parts(&ctx, &mut app, |parts| parts.hide_window());
+        assert!(app.quit_question.is_none(), "hidden {hidden}");
+    }
 }
 
 /// The dialog is drawn over the main view and moves nothing: a bare-face
 /// strip that cannot be closed stays in the tree beside it.
 #[test]
-fn the_refusal_dialog_leaves_a_bare_face_strip_in_place() {
+fn the_question_leaves_a_bare_face_strip_in_place() {
     let mut app = app(System::Macos);
     let zoom = AppName("Zoom".to_owned());
-    let reason = app.strings.quit_refused(Some(&zoom));
-    app.refusal = Some(Refusal {
-        text: reason.clone(),
-        focus_pending: true,
-    });
+    let reason = app.strings.quit_ask(Some(&zoom));
+    app.quit_question = Some(question(reason.clone(), true));
     let as_is = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
     let bare = output_of(
         Facts {
@@ -2231,7 +3542,7 @@ fn the_refusal_dialog_leaves_a_bare_face_strip_in_place() {
         );
         let flags = (app.has_segmenter, false, true);
         paint(ui, System::Macos, &app.strings, &bare, choices, flags);
-        app.refusal_dialog(ui.ctx());
+        app.quit_question_dialog(ui.ctx(), rig_pass());
     });
     let texts = tree.texts();
     assert!(texts.contains(&warning), "the warning went");
@@ -2241,22 +3552,21 @@ fn the_refusal_dialog_leaves_a_bare_face_strip_in_place() {
     assert!(tree.named(&close).is_none(), "the warning can be closed");
 }
 
-/// The refusal shows a sentence and no title, so its Dialog node is named
-/// by a short string not shown on screen and described by the sentence, in
-/// both its forms (with and without the reading app's name).
+/// The question's Dialog node is named by its visible title and described
+/// by its sentence, in both the sentence's forms (with and without the
+/// reading app's name).
 #[test]
-fn the_refusal_dialog_is_named_and_described_by_its_sentence() {
+fn the_question_is_named_by_its_title_and_described_by_its_sentence() {
     let zoom = AppName("Zoom".to_owned());
     for reader in [Some(&zoom), None] {
         let mut app = app(System::Macos);
-        let reason = app.strings.quit_refused(reader);
-        app.refusal = Some(Refusal {
-            text: reason.clone(),
-            focus_pending: true,
+        let reason = app.strings.quit_ask(reader);
+        app.quit_question = Some(question(reason.clone(), true));
+        let tree = shown_twice(&themed(), |ui| {
+            app.quit_question_dialog(ui.ctx(), rig_pass());
         });
-        let tree = shown_twice(&themed(), |ui| app.refusal_dialog(ui.ctx()));
         let dialog = tree.of_role(Role::Dialog).expect("no dialog node");
-        let name = app.strings.label("tray-quit-refused-name");
+        let name = app.strings.label("tray-quit-ask-title");
         assert_eq!(dialog.label(), Some(name.as_str()), "{reader:?}");
         assert_eq!(dialog.description(), Some(reason.as_str()), "{reader:?}");
     }
@@ -2269,7 +3579,7 @@ fn the_confirmation_dialog_is_named_by_its_title_and_described_by_its_sentence()
     let (ctx, mut app, _) = on_settings(UserSettings::default());
     app.confirm = Some(Confirm {
         focus_pending: true,
-        shown_at: None,
+        arming: Arming::NotShown,
     });
     let tree = shown_twice(&ctx, |ui| app.both(ui));
     let dialog = tree.of_role(Role::Dialog).expect("no dialog node");
@@ -2303,7 +3613,7 @@ fn the_confirmations_keep_button_is_painted_legibly_in_both_themes() {
         ctx.set_theme(theme);
         app.confirm = Some(Confirm {
             focus_pending: true,
-            shown_at: None,
+            arming: Arming::NotShown,
         });
         let tree = shown_twice(&ctx, |ui| app.both(ui));
         let keep = app.strings.label("confirm-as-is-keep");
@@ -2499,37 +3809,456 @@ fn the_info_screens_headings_are_headings() {
     }
 }
 
+/// "Keep using Garim" takes the keyboard focus once when the question
+/// appears, so an Enter pressed by habit keeps Garim running.
 #[test]
-fn the_refusal_dialogs_button_takes_focus() {
+fn the_focus_starts_on_keep_using_garim() {
     let mut run = reading();
     run.quit(Some(true));
-    let ok = run.app.strings.label("tray-quit-refused-ok");
+    let keep = run.app.strings.label("tray-quit-ask-keep");
     let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
     let focus = tree.focus.expect("nothing has focus");
-    assert_eq!(focus.label(), Some(ok.as_str()));
+    assert_eq!(focus.label(), Some(keep.as_str()));
     assert_eq!(focus.role(), Role::Button);
     // Taken once, so the user may Tab away.
     let pending = run
         .app
-        .refusal
+        .quit_question
         .as_ref()
-        .map(|refusal| refusal.focus_pending);
+        .map(|question| question.focus_pending);
     assert_eq!(pending, Some(false));
-    frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_none(), "Enter did not confirm");
+}
+
+/// The question's two buttons in a pass of `app` at `at` with the window
+/// focused or not: whether "Quit anyway" is disabled.
+fn quit_anyway_disabled(ctx: &egui::Context, app: &mut App, at: Instant, focused: bool) -> bool {
+    let name = app.strings.label("tray-quit-ask-quit");
+    let height = (tokens::WINDOW_HEIGHT, focused);
+    let tree = frame_high(ctx, height, Vec::new(), |ui| app.both_at(ui, at));
+    let (_, node) = node_of(&tree, Role::Button, &name).expect("no Quit anyway");
+    node.is_disabled()
 }
 
 #[test]
-fn the_refusal_dialog_goes_on_a_click_beside_it() {
+fn quit_anyway_is_not_armed_on_an_unfocused_window() {
     let mut run = reading();
     run.quit(Some(true));
-    shown_twice(&run.ctx, |ui| run.app.both(ui));
-    let beside = Pos2::new(8.0, tokens::WINDOW_HEIGHT - 8.0);
-    click(&run.ctx, beside, |ui| run.app.both(ui));
+    let start = rig_now();
+    // egui's measuring pass of the new dialog draws no node.
+    frame(&run.ctx, Vec::new(), |ui| run.app.both_at(ui, start));
+    for ms in [0, 500, 2000] {
+        let at = start + Duration::from_millis(ms);
+        let disabled = quit_anyway_disabled(&run.ctx, &mut run.app, at, false);
+        assert!(disabled, "armed at {ms} ms");
+    }
+    assert!(run.app.quit_question.is_some());
+}
+
+#[test]
+fn quit_anyway_arms_500_ms_after_the_frame_after_its_first_focused_frame() {
+    let mut run = reading();
+    run.quit(Some(true));
+    let start = rig_now();
+    // egui's measuring pass of the new dialog draws no node.
+    frame(&run.ctx, Vec::new(), |ui| run.app.both_at(ui, start));
+    let mut disabled = |ms| {
+        let at = start + Duration::from_millis(ms);
+        quit_anyway_disabled(&run.ctx, &mut run.app, at, true)
+    };
+    // The first drawn frame; the delay begins with the next, 100 ms later,
+    // so a count from the first drawn frame would arm at 500 ms.
+    assert!(disabled(0));
+    assert!(disabled(100));
+    assert!(disabled(599), "armed before 500 ms after the second frame");
+    assert!(!disabled(600), "not armed 500 ms after the second frame");
+}
+
+/// A second click of a double click is refused: the first lands on the
+/// button while it is still disabled, the second, as egui counts it, a
+/// moment after it armed.
+#[test]
+fn a_double_click_on_quit_anyway_is_refused() {
+    let mut run = reading();
+    run.quit(Some(true));
+    let start = rig_now();
+    for _ in 0..3 {
+        pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
+    }
+    let before = start + Duration::from_millis(499);
+    let (disabled, point) = quit_anyway_at(&run.ctx, &mut run.app, before);
+    assert!(disabled, "the premise: armed early");
+    click_at(&run.ctx, &mut run.app, before, point);
+    let armed = start + CONFIRM_ARMS_AFTER;
+    let (disabled, _) = quit_anyway_at(&run.ctx, &mut run.app, armed);
+    assert!(!disabled, "the premise: armed");
+    let sent = click_at(&run.ctx, &mut run.app, armed, point);
+    assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(!run.app.quitting, "the double click quit");
+    assert!(run.app.quit_question.is_some(), "the question closed");
+}
+
+/// While "Quit anyway" is disabled, Tab skips it and the focus stays on
+/// "Keep using Garim"; once it is armed, Tab reaches it.
+#[test]
+fn quit_anyway_takes_no_focus_until_armed() {
+    let mut run = reading();
+    run.quit(Some(true));
+    let start = rig_now();
+    let keep = run.app.strings.label("tray-quit-ask-keep");
+    let quit = run.app.strings.label("tray-quit-ask-quit");
+    let mut pass = |ms, events| {
+        let at = start + Duration::from_millis(ms);
+        frame(&run.ctx, events, |ui| run.app.both_at(ui, at))
+    };
+    pass(0, Vec::new());
+    assert_eq!(focused_name(&pass(0, Vec::new())), Some(keep.clone()));
+    // The frame from which the delay counts.
+    pass(0, Vec::new());
+    pass(100, key(Key::Tab));
+    assert_eq!(focused_name(&pass(100, Vec::new())), Some(keep));
+    pass(500, Vec::new());
+    pass(500, key(Key::Tab));
+    assert_eq!(focused_name(&pass(500, Vec::new())), Some(quit));
+}
+
+/// The window losing focus disarms the question and leaves it open: a
+/// logic pass that reports the focus lost, then a click on "Quit anyway"
+/// in the pass that brings the window back, quits nothing, and the button
+/// arms again only 500 ms after the frame that follows the one in which
+/// the focus came back.
+#[test]
+fn focus_loss_disarms_the_question_without_closing_it() {
+    let mut run = reading();
+    run.quit(Some(true));
+    let start = rig_now();
+    for _ in 0..3 {
+        pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
+    }
+    let armed = start + CONFIRM_ARMS_AFTER;
+    let (disabled, point) = quit_anyway_at(&run.ctx, &mut run.app, armed);
+    assert!(!disabled, "the premise: armed");
+    let unfocused = input_focused(Some(true), false, Some(false), Vec::new());
+    let then = start + Duration::from_millis(550);
+    let app = &mut run.app;
+    let _ = run.ctx.run_logic(&unfocused, |ctx| app.on_logic(ctx, then));
+    assert!(run.app.quit_question.is_some(), "the question closed");
+    let back = start + Duration::from_millis(600);
+    let click = vec![
+        Event::WindowFocused(true),
+        Event::PointerMoved(point),
+        primary(point, true),
+        primary(point, false),
+    ];
+    let sent = pass_focused_at(&run.ctx, &mut run.app, back, click);
+    assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(!run.app.quitting, "the click that brought it back quit");
+    assert!(run.app.quit_question.is_some());
+    let at = |ms| start + Duration::from_millis(ms);
+    // The pass that brought the window back drew the question; the delay
+    // counts from the next frame.
+    assert!(quit_anyway_disabled(&run.ctx, &mut run.app, at(600), true));
+    assert!(quit_anyway_disabled(&run.ctx, &mut run.app, at(1099), true));
+    assert!(!quit_anyway_disabled(
+        &run.ctx,
+        &mut run.app,
+        at(1100),
+        true
+    ));
+}
+
+/// A click on an armed "Quit anyway" in a pass of a window without focus
+/// answers nothing: the button is drawn disabled there.
+#[test]
+fn a_click_inside_the_unfocused_question_answers_nothing() {
+    let mut run = reading();
+    run.quit(Some(true));
+    let start = rig_now();
+    for _ in 0..3 {
+        pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
+    }
+    let armed = start + CONFIRM_ARMS_AFTER;
+    let (disabled, point) = quit_anyway_at(&run.ctx, &mut run.app, armed);
+    assert!(!disabled, "the premise: armed");
+    let height = (tokens::WINDOW_HEIGHT, false);
+    for events in [
+        vec![Event::PointerMoved(point)],
+        vec![primary(point, true)],
+        vec![primary(point, false)],
+    ] {
+        frame_high(&run.ctx, height, events, |ui| run.app.both_at(ui, armed));
+    }
+    assert!(!run.app.quitting, "the unfocused click quit");
+    assert!(run.app.quit_question.is_some(), "the question closed");
+}
+
+/// The tray's Quit again while the question stands asks again, and the
+/// delay starts again from the frame after the new question's first drawn
+/// one. The new question keeps the dialog's id, so egui does not measure
+/// it again: its first frame is drawn.
+#[test]
+fn a_second_ask_starts_the_arming_again() {
+    let mut run = reading();
+    run.quit(Some(true));
+    let start = rig_now();
+    for _ in 0..3 {
+        pass_focused_at(&run.ctx, &mut run.app, start, Vec::new());
+    }
+    let at = |ms| start + Duration::from_millis(ms);
+    assert!(!quit_anyway_disabled(&run.ctx, &mut run.app, at(500), true));
+    let app = &mut run.app;
+    run.record.borrow_mut().queued.push(TrayEvent::Quit);
+    let given = input_focused(Some(true), false, Some(true), Vec::new());
+    let _ = run.ctx.run_logic(&given, |ctx| app.on_logic(ctx, at(600)));
+    assert!(run.app.quit_question.is_some());
+    assert!(quit_anyway_disabled(&run.ctx, &mut run.app, at(600), true));
+    assert!(quit_anyway_disabled(&run.ctx, &mut run.app, at(600), true));
+    assert!(quit_anyway_disabled(&run.ctx, &mut run.app, at(1099), true));
+    assert!(!quit_anyway_disabled(
+        &run.ctx,
+        &mut run.app,
+        at(1100),
+        true
+    ));
+}
+
+// The risky button of either dialog arms half a second after the dialog
+// was first painted: the count begins at the first frame after the one
+// that first drew it.
+
+/// The message ids of the two dialogs' risky buttons: the quit question's
+/// "Quit anyway" and the confirmation's 그대로 보여주기.
+const RISKY_BUTTONS: [&str; 2] = ["tray-quit-ask-quit", "confirm-as-is-show"];
+
+/// An app on Settings with the dialog whose risky button is `risky` open
+/// and not yet drawn: the next frame is egui's measuring pass of it.
+fn with_dialog(risky: &str) -> (egui::Context, App) {
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    if risky == "tray-quit-ask-quit" {
+        let text = app.strings.label("tray-quit-ask-title");
+        app.quit_question = Some(question(text, true));
+    } else {
+        choose_item(&ctx, &mut app, AS_IS_ID);
+        assert!(app.confirm.is_some(), "no confirmation");
+    }
+    (ctx, app)
+}
+
+/// One focused frame of `app` at `at`: whether the risky button named by
+/// the message `risky` is disabled in it.
+fn risky_disabled(ctx: &egui::Context, app: &mut App, risky: &str, at: Instant) -> bool {
+    let name = app.strings.label(risky);
+    let tree = frame(ctx, Vec::new(), |ui| app.both_at(ui, at));
+    let (_, node) = node_of(&tree, Role::Button, &name).unwrap_or_else(|| panic!("no {risky}"));
+    node.is_disabled()
+}
+
+/// One focused frame of `ui`, its first pass asking egui to discard it
+/// when `discard` (as egui's own widgets do in a sizing pass): then egui
+/// runs a second pass of the same frame. How many passes ran.
+fn frame_of_passes(ctx: &egui::Context, discard: bool, mut ui: impl FnMut(&mut Ui)) -> usize {
+    let input = RawInput {
+        screen_rect: Some(screen()),
+        focused: true,
+        ..RawInput::default()
+    };
+    let mut first = discard;
+    let mut output = ctx.run_ui(input, |each| {
+        if std::mem::take(&mut first) {
+            each.ctx()
+                .request_discard("a second pass of the same frame");
+        }
+        ui(each);
+    });
+    output.textures_delta.clear();
+    output.platform_output.num_completed_passes
+}
+
+#[test]
+fn the_risky_button_is_dead_in_the_frame_that_first_draws_it_and_the_next_whatever_the_clock() {
+    for risky in RISKY_BUTTONS {
+        let (ctx, mut app) = with_dialog(risky);
+        let start = rig_now();
+        frame(&ctx, Vec::new(), |ui| app.both_at(ui, start));
+        assert!(
+            risky_disabled(&ctx, &mut app, risky, start),
+            "{risky}: armed in the frame that first drew it"
+        );
+        let later = start + Duration::from_secs(10);
+        assert!(
+            risky_disabled(&ctx, &mut app, risky, later),
+            "{risky}: armed in the next frame"
+        );
+    }
+}
+
+#[test]
+fn the_half_second_runs_from_the_second_drawn_frame() {
+    for risky in RISKY_BUTTONS {
+        let (ctx, mut app) = with_dialog(risky);
+        let start = rig_now();
+        frame(&ctx, Vec::new(), |ui| app.both_at(ui, start));
+        let at = |ms| start + Duration::from_millis(ms);
+        for (ms, disabled) in [
+            (0, true),
+            (400, true),
+            (500, true),
+            (899, true),
+            (900, false),
+        ] {
+            let seen = risky_disabled(&ctx, &mut app, risky, at(ms));
+            assert_eq!(seen, disabled, "{risky} at {ms} ms");
+        }
+    }
+}
+
+/// The frame that first draws the dialog may still be painting when the
+/// next one begins only if the next one comes at once: it asks for it with
+/// no delay and without discarding itself; the next asks for the frame in
+/// which the button arms. The dialog is drawn alone, as the rest of the
+/// window asks for frames of its own.
+#[test]
+fn the_first_drawn_frame_asks_for_the_next_frame_at_once() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let start = rig_now();
+    let seen = repaints(&ctx);
+    let clear = |seen: &Mutex<Vec<Duration>>| seen.lock().expect("the list").clear();
+    let list = |seen: &Mutex<Vec<Duration>>| seen.lock().expect("the list").clone();
+    let dialog = |app: &mut App, discard| {
+        frame_of_passes(&ctx, discard, |ui| {
+            app.quit_question_dialog(ui.ctx(), start)
+        })
+    };
+    // A new context's first frame asks for another of its own.
+    dialog(&mut app, false);
+    clear(&seen);
+    assert_eq!(dialog(&mut app, false), 1);
     assert!(
-        run.app.refusal.is_none(),
-        "a click beside it did not close it"
+        !asked(&seen, Duration::ZERO),
+        "the premise: a frame with no dialog asks for none at once: {:?}",
+        list(&seen)
     );
+    let text = app.strings.label("tray-quit-ask-title");
+    app.quit_question = Some(question(text, true));
+    dialog(&mut app, false);
+    clear(&seen);
+    let passes = dialog(&mut app, false);
+    assert_eq!(passes, 1, "the first drawn frame discarded itself");
+    assert!(asked(&seen, Duration::ZERO), "{:?}", list(&seen));
+    clear(&seen);
+    assert_eq!(dialog(&mut app, false), 1);
+    assert!(asked(&seen, CONFIRM_ARMS_AFTER), "{:?}", list(&seen));
+    assert!(!asked(&seen, Duration::ZERO), "{:?}", list(&seen));
+}
+
+/// The same for the show-as-is confirmation, drawn alone for the same
+/// reason as the quit question above.
+#[test]
+fn the_confirmations_first_drawn_frame_asks_for_the_next_frame_at_once() {
+    let (ctx, mut app) = with_dialog("confirm-as-is-show");
+    let start = rig_now();
+    let seen = repaints(&ctx);
+    let clear = |seen: &Mutex<Vec<Duration>>| seen.lock().expect("the list").clear();
+    let list = |seen: &Mutex<Vec<Duration>>| seen.lock().expect("the list").clone();
+    let dialog =
+        |app: &mut App| frame_of_passes(&ctx, false, |ui| app.confirm_dialog(ui.ctx(), start));
+    let confirm = app.confirm.take();
+    dialog(&mut app);
+    clear(&seen);
+    assert_eq!(dialog(&mut app), 1);
+    assert!(
+        !asked(&seen, Duration::ZERO),
+        "the premise: a frame with no dialog asks for none at once: {:?}",
+        list(&seen)
+    );
+    app.confirm = confirm;
+    // egui's measuring pass of the new dialog.
+    dialog(&mut app);
+    clear(&seen);
+    let passes = dialog(&mut app);
+    assert_eq!(passes, 1, "the first drawn frame discarded itself");
+    assert!(asked(&seen, Duration::ZERO), "{:?}", list(&seen));
+    clear(&seen);
+    assert_eq!(dialog(&mut app), 1);
+    assert!(asked(&seen, CONFIRM_ARMS_AFTER), "{:?}", list(&seen));
+    assert!(!asked(&seen, Duration::ZERO), "{:?}", list(&seen));
+}
+
+/// egui may run a frame twice (a pass it discards, then one it paints):
+/// the second pass of the frame that first drew the dialog is not a later
+/// frame, and the half second starts only at the next frame.
+#[test]
+fn a_second_pass_of_the_same_frame_starts_nothing() {
+    let risky = "confirm-as-is-show";
+    let (ctx, mut app) = with_dialog(risky);
+    let start = rig_now();
+    frame(&ctx, Vec::new(), |ui| app.both_at(ui, start));
+    let passes = frame_of_passes(&ctx, true, |ui| app.both_at(ui, start));
+    assert_eq!(passes, 2, "the premise: two passes in one frame");
+    let at = |ms| start + Duration::from_millis(ms);
+    assert!(
+        risky_disabled(&ctx, &mut app, risky, at(600)),
+        "the count began in the frame's second pass"
+    );
+    assert!(risky_disabled(&ctx, &mut app, risky, at(1099)));
+    assert!(!risky_disabled(&ctx, &mut app, risky, at(1100)));
+}
+
+/// An accessibility client's Click is judged in the pass it arrives in: in
+/// the pass before the button arms it does nothing, in the pass in which
+/// it arms it confirms.
+#[test]
+fn an_accessibility_click_counts_only_from_the_pass_that_arms() {
+    let risky = "confirm-as-is-show";
+    let (ctx, mut app) = with_dialog(risky);
+    let name = app.strings.label(risky);
+    let start = rig_now();
+    frame(&ctx, Vec::new(), |ui| app.both_at(ui, start));
+    let tree = frame(&ctx, Vec::new(), |ui| app.both_at(ui, start));
+    let (target, _) = node_of(&tree, Role::Button, &name).expect("no button");
+    let click = || {
+        vec![Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: target,
+                data: None,
+            },
+        )]
+    };
+    let at = |ms| start + Duration::from_millis(ms);
+    frame(&ctx, Vec::new(), |ui| app.both_at(ui, at(10)));
+    frame(&ctx, click(), |ui| app.both_at(ui, at(509)));
+    assert!(app.confirm.is_some(), "a Click before the button armed");
+    assert_eq!(app.saved.user, UserSettings::default());
+    frame(&ctx, click(), |ui| app.both_at(ui, at(510)));
+    assert!(app.confirm.is_none(), "a Click in the pass that arms");
+    assert_eq!(app.saved.user, face_lost(FaceLost::AsIs));
+}
+
+/// The first frame in which the dialog is seen shows it whole: its scrim
+/// at full strength (`chrome::SCRIM`) and, after it, the dialog's own fill
+/// at full alpha, not part way through a fade.
+#[test]
+fn the_dialogs_first_visible_frame_is_whole() {
+    let scrim = chrome::SCRIM;
+    for risky in RISKY_BUTTONS {
+        let (ctx, mut app) = with_dialog(risky);
+        let fill = ctx.style_of(egui::Theme::Light).visuals.window_fill();
+        let start = rig_now();
+        frame(&ctx, Vec::new(), |ui| app.both_at(ui, start));
+        let tree = frame(&ctx, Vec::new(), |ui| app.both_at(ui, start));
+        let mut fills = Vec::new();
+        each_shape(&tree, &mut |shape| {
+            if let egui::Shape::Rect(rect) = shape {
+                fills.push(rect.fill);
+            }
+        });
+        let at = fills.iter().position(|each| *each == scrim);
+        let at = at.unwrap_or_else(|| panic!("{risky}: no scrim at full alpha: {fills:?}"));
+        let after = fills.get(at + 1..).unwrap_or_default();
+        assert!(after.contains(&fill), "{risky}: {fill:?} not in {after:?}");
+    }
 }
 
 #[test]
@@ -2779,10 +4508,10 @@ fn logic_at(ctx: &egui::Context, app: &mut App, visible: Option<bool>, now: Inst
     });
 }
 
-/// Far enough ahead that no pass run with the real clock reaches the
-/// choice's due time.
+/// Far enough ahead that no pass of the rig's clock reaches the choice's
+/// due time.
 fn later() -> Instant {
-    Instant::now() + Duration::from_secs(3600)
+    rig_now() + Duration::from_secs(3600)
 }
 
 /// The warning lines logged on this thread while `run` runs.
@@ -2861,14 +4590,14 @@ fn focus_the_style_group(run: &mut Reading) {
 }
 
 #[test]
-fn a_choice_is_not_made_while_the_refusal_dialog_is_open() {
+fn a_choice_is_not_made_while_the_quit_question_is_open() {
     let mut run = reading();
     let pink = item_at(&run.ctx, &mut run.app, "Pink");
     focus_the_style_group(&mut run);
-    // The refused Quit opens the dialog in the very pass of the arrow.
+    // The tray's Quit opens the question in the very pass of the arrow.
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     frame(&run.ctx, key(Key::ArrowRight), |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     frame(&run.ctx, key(Key::ArrowRight), |ui| run.app.both(ui));
     click(&run.ctx, pink, |ui| run.app.both(ui));
     assert_eq!(run.app.saved.user, UserSettings::default());
@@ -2884,7 +4613,7 @@ fn a_choice_reaches_the_keeper_in_the_same_pass() {
     // No pass of the app after the click: the keeper is asked to start
     // again directly, and starts with what it holds.
     app.keeper.not_shown();
-    app.keeper.shown(Instant::now());
+    app.keeper.shown(rig_now());
     assert_eq!(
         start_number(&app, &seen, 2),
         styled(CoverStyle::Mosaic).pipeline(false)
@@ -3004,7 +4733,7 @@ fn a_colour_or_background_change_while_off_keeps_covering_off() {
         colour: crate::settings::Swatch::Pink,
         ..run.app.saved.user
     };
-    run.app.choose(colour, Instant::now());
+    run.app.choose(colour, rig_now());
     run.pick(BackgroundPicture::CoolLiving);
     run.rig.release(BackgroundPicture::CoolLiving);
     run.logic();
@@ -3049,10 +4778,10 @@ fn the_fourth_segment_pressed_while_not_free_changes_nothing_and_sends_nothing()
     let mut run = reading();
     let off = item_at(&run.ctx, &mut run.app, "Off");
     let told = told_settings(&mut run.app);
-    // The refused Quit opens the dialog in the very pass of the press.
+    // The tray's Quit opens the question in the very pass of the press.
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     click(&run.ctx, off, |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     click(&run.ctx, off, |ui| run.app.both(ui));
     assert_eq!(run.app.covering, Covering::On);
     assert!(told.borrow().is_empty(), "{:?}", told.borrow());
@@ -3210,7 +4939,7 @@ fn choosing_off_writes_nothing_to_the_settings_file() {
     let mut app = saving(UserSettings::default(), Some(path.clone()));
     press_segment(&ctx, &mut app, "Off");
     assert_eq!(app.covering, Covering::Off, "the premise");
-    logic_at(&ctx, &mut app, Some(true), Instant::now() + SAVE_AFTER);
+    logic_at(&ctx, &mut app, Some(true), rig_now() + SAVE_AFTER);
     app.saved.flush();
     assert_eq!(
         fs::read(&path).expect("the file"),
@@ -3296,7 +5025,7 @@ fn the_file_is_written_once_the_choice_has_stood_for_500_ms() {
     let path = scratch.file();
     let ctx = themed();
     let mut app = saving(UserSettings::default(), Some(path.clone()));
-    let start = Instant::now();
+    let start = rig_now();
     let at = |millis| start + Duration::from_millis(millis);
     let changes = [
         (0, CoverStyle::Mosaic),
@@ -3349,7 +5078,7 @@ fn after_a_failed_save_ten_seconds_of_passes_make_no_attempt_and_no_log() {
     let ctx = themed();
     let mut app = saving(UserSettings::default(), Some(path.clone()));
     block(&path);
-    let start = Instant::now();
+    let start = rig_now();
     let warned = warnings_during(|| {
         app.choose(styled(CoverStyle::Mosaic), start);
         logic_at(&ctx, &mut app, Some(true), start + SAVE_AFTER);
@@ -3385,7 +5114,7 @@ fn while_hidden_after_a_failed_flush_ten_seconds_of_passes_make_no_attempt() {
     let mut app = saving(UserSettings::default(), Some(path.clone()));
     tray_on(&mut app);
     block(&path);
-    let start = Instant::now();
+    let start = rig_now();
     app.choose(styled(CoverStyle::Mosaic), start);
     logic(&ctx, &mut app, Some(true), true);
     assert!(app.hidden);
@@ -3408,7 +5137,7 @@ fn a_success_after_failures_then_a_new_failure_warns_again() {
     let scratch = Scratch::new("runs");
     let path = scratch.file();
     let mut app = saving(UserSettings::default(), Some(path.clone()));
-    let start = Instant::now();
+    let start = rig_now();
     let mut step = 0;
     let mut choose_and_flush = |app: &mut App, style| {
         step += 1;
@@ -3448,7 +5177,7 @@ fn no_configuration_directory_changes_the_cover_and_writes_nothing() {
     };
     assert_eq!(app.saved.user, chosen);
     app.keeper.not_shown();
-    app.keeper.shown(Instant::now());
+    app.keeper.shown(rig_now());
     assert_eq!(start_number(&app, &seen, 2), chosen.pipeline(false));
     // Last, since the exit stops the keeper for good.
     let warned_at_exit = warnings_during(|| eframe::App::on_exit(&mut app, None));
@@ -3541,6 +5270,81 @@ fn the_controls_are_present_and_respond_in_every_state_row() {
             .expect("no Mosaic segment");
         let inside = mosaic.bottom() <= tokens::WINDOW_HEIGHT;
         assert!(inside, "{row:?}: {mosaic:?}");
+        click(&ctx, mosaic.center(), &mut draw);
+        assert_eq!(chosen, Some(styled(CoverStyle::Mosaic)), "{row:?}");
+    }
+}
+
+/// [`the_controls_are_present_and_respond_in_every_state_row`] with the
+/// notice of Garim's own update up, on Windows: the same controls are
+/// present, inside the window and respond; the notice's button is drawn
+/// wherever the picture's place is free and responds too.
+#[test]
+fn the_controls_are_present_and_respond_in_every_state_row_with_the_notice_up() {
+    let ctx = themed();
+    let strings = Strings::for_system(Locale::En, System::Windows);
+    let skip = strings.label(crate::window::main_view::NOTICE_SKIP_ID);
+    let user = UserSettings::default();
+    let mut pictures = EmojiPictures::new();
+    for view in crate::view_model::one_view_per_row() {
+        let panel = matches!(view.picture, crate::view_model::Picture::Panel { .. });
+        let shown = PassOutput {
+            strip_shown: view.strip().is_some(),
+            view,
+            texture: None,
+            facts: crate::view_model::Facts {
+                update_notice: Some(version_of("0.2.0")),
+                ..covered_facts()
+            },
+        };
+        let mut chosen = None;
+        let skipped = std::cell::Cell::new(false);
+        let painted_bottom = std::cell::Cell::new(f32::INFINITY);
+        let mut draw = |ui: &mut Ui| {
+            let choices = ((&user, Covering::On), (&mut pictures, &OwnRow::default()));
+            let (_, main, output) = paint(
+                ui,
+                System::Windows,
+                &strings,
+                &shown,
+                choices,
+                (false, false, true),
+            );
+            chosen = chosen.or(output.chosen);
+            skipped.set(skipped.get() || main.skip_pressed);
+            painted_bottom.set(ui.min_rect().bottom());
+        };
+        let tree = frame(&ctx, Vec::new(), &mut draw);
+        let row = shown.view.row;
+        let groups: Vec<Rect> = tree
+            .nodes
+            .iter()
+            .filter(|node| node.role() == Role::RadioGroup)
+            .map(bounds)
+            .collect();
+        assert_eq!(groups.len(), 4, "{row:?}");
+        let limit = tokens::WINDOW_HEIGHT - space::X4;
+        let bottom = painted_bottom.get();
+        assert!(bottom <= tokens::WINDOW_HEIGHT, "{row:?}: {bottom}");
+        for group in &groups {
+            assert!(group.bottom() <= limit, "{row:?}: {group:?}");
+        }
+        let button = tree.named(&skip).map(bounds);
+        assert_eq!(button.is_some(), !panel, "{row:?}");
+        if let Some(button) = button {
+            click(&ctx, button.center(), &mut draw);
+            assert!(skipped.get(), "{row:?}");
+        }
+        let mosaic = tree
+            .nodes
+            .iter()
+            .find(|node| node.role() == Role::RadioButton && node.label() == Some("Mosaic"))
+            .map(bounds)
+            .expect("no Mosaic segment");
+        assert!(
+            mosaic.bottom() <= tokens::WINDOW_HEIGHT,
+            "{row:?}: {mosaic:?}"
+        );
         click(&ctx, mosaic.center(), &mut draw);
         assert_eq!(chosen, Some(styled(CoverStyle::Mosaic)), "{row:?}");
     }
@@ -3663,14 +5467,14 @@ fn escape_on_main_does_nothing() {
 }
 
 #[test]
-fn escape_that_closes_the_refusal_dialog_does_not_leave_settings() {
+fn escape_that_closes_the_quit_question_does_not_leave_settings() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
     run.quit(Some(true));
     shown_twice(&run.ctx, |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
     escape(&run.ctx, &mut run.app);
-    assert!(run.app.refusal.is_none(), "Escape did not close it");
+    assert!(run.app.quit_question.is_none(), "Escape did not close it");
     assert_eq!(run.app.screen, Screen::Settings);
     // The dialog opened by the tray in the very pass of the Escape, with
     // nothing focused yet: the Escape is the dialog's.
@@ -3784,16 +5588,16 @@ fn unseen_facts_reach_the_tray_while_settings_is_shown() {
 }
 
 #[test]
-fn the_refused_quit_dialog_shows_on_settings() {
+fn the_quit_question_shows_on_settings() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
     pass_of(&run.ctx, &mut run.app);
     let sent = run.quit(Some(true));
     assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
     let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
-    let reason = run.app.strings.quit_refused(None);
+    let reason = run.app.strings.quit_ask(None);
     assert!(tree.texts().contains(&reason), "no reason drawn");
-    let ok = run.app.strings.label("tray-quit-refused-ok");
+    let ok = run.app.strings.label("tray-quit-ask-keep");
     assert_eq!(tree.named(&ok).map(|node| node.role()), Some(Role::Button));
     assert_eq!(run.app.screen, Screen::Settings);
 }
@@ -3833,7 +5637,7 @@ fn sub_tree(strings: &Strings, screen: Screen, facts: &Facts) -> Tree {
             (strings, &english_start()),
             screen,
             facts,
-            (&UserSettings::default(), None, true, Covering::On),
+            (&UserSettings::default(), None, true, None, Covering::On),
             None,
         );
     })
@@ -3982,10 +5786,7 @@ fn a_reader_arriving_while_settings_is_up_starts_the_loop_and_the_warning_shows(
         ctx,
     };
     deliver_until(&run, 0, |published| published == Some(AS_IS));
-    let facts = run
-        .app
-        .preview
-        .unseen_facts(&run.app.keeper, Instant::now());
+    let facts = run.app.preview.unseen_facts(&run.app.keeper, rig_now());
     assert_eq!(crate::view_model::window_row(&facts), Row::BareFaceSent);
     let warning = run.app.strings.label("state-strip-face-lost-as-is");
     let tree = pass_of(&run.ctx, &mut run.app);
@@ -4125,9 +5926,9 @@ fn back_to_main_shows_no_picture_taken_before_settings() {
     assert!(run.app.preview.picture_policy().is_some(), "no new picture");
 }
 
-/// Clicks the button named by the message `id` while the tray's Quit is
-/// refused in the pass of the release.
-fn click_as_quit_is_refused(run: &mut Reading, id: &str) {
+/// Clicks the button named by the message `id` while the tray's Quit
+/// asks the quit question in the pass of the release.
+fn click_as_quit_asks(run: &mut Reading, id: &str) {
     let at = centre_of(&run.ctx, &mut run.app, id);
     let button = |pressed| Event::PointerButton {
         pos: at,
@@ -4141,17 +5942,17 @@ fn click_as_quit_is_refused(run: &mut Reading, id: &str) {
     frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
 }
 
 #[test]
-fn nothing_navigates_under_the_refusal_dialog() {
+fn nothing_navigates_under_the_quit_question() {
     let mut run = reading();
-    click_as_quit_is_refused(&mut run, "window-settings");
+    click_as_quit_asks(&mut run, "window-settings");
     assert_eq!(run.app.screen, Screen::Main);
-    run.app.refusal = None;
+    run.app.quit_question = None;
     run.app.set_screen(&run.ctx, Screen::Settings);
-    click_as_quit_is_refused(&mut run, "window-back");
+    click_as_quit_asks(&mut run, "window-back");
     assert_eq!(run.app.screen, Screen::Settings);
 }
 
@@ -4191,14 +5992,14 @@ fn held_escape_goes_back_one_screen() {
 }
 
 #[test]
-fn held_escape_that_closed_the_refusal_dialog_does_not_leave_settings() {
+fn held_escape_that_closed_the_quit_question_does_not_leave_settings() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
     run.quit(Some(true));
     shown_twice(&run.ctx, |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
     hold_escape(&run.ctx, &mut run.app, |app| {
-        assert!(app.refusal.is_none(), "Escape did not close it");
+        assert!(app.quit_question.is_none(), "Escape did not close it");
         assert_eq!(app.screen, Screen::Settings);
     });
     assert_eq!(run.app.screen, Screen::Settings);
@@ -4224,10 +6025,7 @@ fn a_sub_screen_repaints_fast_while_a_loop_is_live() {
     let composed =
         |view: &crate::keeper::LoopView| view.status.is_some_and(|s| s.composed_frames > before);
     assert!(run.app.keeper.wait_for_view(composed, 50).is_some());
-    let facts = run
-        .app
-        .preview
-        .unseen_facts(&run.app.keeper, Instant::now());
+    let facts = run.app.preview.unseen_facts(&run.app.keeper, rig_now());
     assert_eq!(
         (facts.readers, facts.liveness),
         (Readers::Unknown, Liveness::Live)
@@ -4253,7 +6051,7 @@ fn the_first_settings_pass_ends_the_demand_once() {
     app.set_screen(&ctx, Screen::Settings);
     for pass in 0..3 {
         pass_of(&ctx, &mut app);
-        app.keeper.shown(Instant::now());
+        app.keeper.shown(rig_now());
         assert_eq!(settle(&app, &starts, 2), 2, "after Settings pass {pass}");
     }
     assert!(app.keeper.wait_for_turn(GUARD));
@@ -4385,15 +6183,15 @@ fn the_trays_settings_item_on_a_shown_main_screen_goes_to_settings_and_ends_the_
 }
 
 #[test]
-fn the_tray_items_keep_the_refusal_dialogs_button_focused() {
+fn the_tray_items_keep_the_quit_questions_button_focused() {
     for event in [TrayEvent::Open, TrayEvent::Settings] {
         let mut run = reading();
         run.quit(Some(true));
         shown_twice(&run.ctx, |ui| run.app.both(ui));
         run.record.borrow_mut().queued.push(event);
         let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
-        assert!(run.app.refusal.is_some(), "{event:?}");
-        let ok = run.app.strings.label("tray-quit-refused-ok");
+        assert!(run.app.quit_question.is_some(), "{event:?}");
+        let ok = run.app.strings.label("tray-quit-ask-keep");
         let focused = tree.focus.as_ref().and_then(|node| node.label());
         assert_eq!(focused, Some(ok.as_str()), "{event:?}");
     }
@@ -4511,10 +6309,10 @@ fn command_comma_does_nothing_under_a_dialog_or_on_a_sub_screen() {
     let mut run = reading();
     run.quit(Some(true));
     shown_twice(&run.ctx, |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
     frame(&run.ctx, comma(CMD, false), |ui| run.app.both(ui));
     assert_eq!(run.app.screen, Screen::Main);
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
     // Released, so the next press is a first press again.
     let up = vec![Event::Key {
         key: Key::Comma,
@@ -4525,10 +6323,10 @@ fn command_comma_does_nothing_under_a_dialog_or_on_a_sub_screen() {
     }];
     frame(&run.ctx, up, |ui| run.app.both(ui));
     // The dialog opened by the tray in the very pass of the press.
-    run.app.refusal = None;
+    run.app.quit_question = None;
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     frame(&run.ctx, comma(CMD, false), |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     assert_eq!(run.app.screen, Screen::Main);
 }
 
@@ -4673,10 +6471,13 @@ fn command_w_does_nothing_under_a_dialog() {
     let mut run = reading();
     run.quit(Some(true));
     shown_twice(&run.ctx, |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the premise: the refused Quit");
+    assert!(
+        run.app.quit_question.is_some(),
+        "the premise: the asking Quit"
+    );
     let (sent, left) = keyed_pass(&run.ctx, &mut run.app, command_w());
-    assert_eq!(closes(&sent), 0, "the refused Quit: {sent:?}");
-    assert!(run.app.refusal.is_some());
+    assert_eq!(closes(&sent), 0, "the asking Quit: {sent:?}");
+    assert!(run.app.quit_question.is_some());
     assert_eq!(command_w_presses(&left), 1);
     let (ctx, mut app, _) = on_settings(UserSettings::default());
     open_confirmation(&ctx, &mut app);
@@ -4687,12 +6488,12 @@ fn command_w_does_nothing_under_a_dialog() {
 }
 
 #[test]
-fn command_w_in_the_pass_the_tray_quit_is_refused_does_nothing() {
+fn command_w_in_the_pass_the_tray_quit_asks_does_nothing() {
     let mut run = reading();
     pass_of(&run.ctx, &mut run.app);
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     let (sent, _) = keyed_pass(&run.ctx, &mut run.app, command_w());
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     assert_eq!(closes(&sent), 0, "{sent:?}");
 }
 
@@ -4704,8 +6505,11 @@ fn command_w_with_the_escape_that_closes_a_dialog_does_nothing() {
     run.quit(Some(true));
     shown_twice(&run.ctx, |ui| run.app.both(ui));
     let (sent, _) = keyed_pass(&run.ctx, &mut run.app, events.clone());
-    assert!(run.app.refusal.is_none(), "the premise: Escape closed it");
-    assert_eq!(closes(&sent), 0, "the refused Quit: {sent:?}");
+    assert!(
+        run.app.quit_question.is_none(),
+        "the premise: Escape closed it"
+    );
+    assert_eq!(closes(&sent), 0, "the asking Quit: {sent:?}");
     let (ctx, mut app, _) = on_settings(UserSettings::default());
     open_confirmation(&ctx, &mut app);
     let (sent, _) = keyed_pass(&ctx, &mut app, events);
@@ -4805,17 +6609,23 @@ fn with_no_tray_command_w_quits_as_the_red_button_does() {
     assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
     assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
     assert!(app.quitting && !app.hidden);
-    // With a reader known, as `a_close_that_quits_begins_the_stop_and_hides_the_window`.
+}
+
+/// Where a close quits, ⌘W while an app reads asks as the red button does
+/// (`a_close_that_quits_with_a_known_reader_asks`). A headless pass cannot
+/// turn the command into the close request, so the test sets it.
+#[test]
+fn command_w_where_it_quits_asks_as_the_close_does() {
     let (mut run, _steps) = scripted_running(None);
     run.app.tray = None;
     let (sent, _) = keyed_pass(&run.ctx, &mut run.app, command_w());
     assert_eq!(closes(&sent), 1, "{sent:?}");
     let sent = logic(&run.ctx, &mut run.app, Some(true), true);
-    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
-    assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
-    assert!(run.app.quitting && !run.app.hidden);
-    await_view(&run, |view| view.phase == crate::keeper::Phase::Idle);
-    assert!(camera_closed(&run), "the camera is open");
+    assert!(sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+    assert!(!run.app.quitting && !run.app.hidden);
+    let asked = run.app.quit_question.as_ref().map(|q| q.asked);
+    assert_eq!(asked, Some(QuitAsked::Close));
+    assert!(!camera_closed(&run), "the camera was closed");
 }
 
 #[test]
@@ -4827,7 +6637,7 @@ fn a_hidden_or_launching_window_reads_no_command_w() {
         pass_of(&ctx, &mut app);
         if launching {
             app.attempt = Attempt::Launching;
-            app.launch_deadline = Some(Instant::now() + Duration::from_secs(60));
+            app.launch_deadline = Some(rig_now() + Duration::from_secs(60));
         } else {
             app.hidden = true;
         }
@@ -4869,7 +6679,7 @@ fn on_settings(user: UserSettings) -> (egui::Context, App, Starts) {
 fn next_start(app: &App, seen: &Mutex<Vec<pipeline::Settings>>) -> pipeline::Settings {
     let before = seen.lock().expect("the list").len();
     app.keeper.not_shown();
-    app.keeper.shown(Instant::now());
+    app.keeper.shown(rig_now());
     start_number(app, seen, before + 1)
 }
 
@@ -4938,7 +6748,7 @@ fn press_button(ctx: &egui::Context, app: &mut App, id: &str) {
     let name = app.strings.label(id);
     let tree = pass_of(ctx, app);
     let (_, node) = node_of(&tree, Role::Button, &name).unwrap_or_else(|| panic!("no {id}"));
-    let later = Instant::now() + CONFIRM_ARMS_AFTER;
+    let later = rig_now() + CONFIRM_ARMS_AFTER;
     click(ctx, bounds(node).center(), |ui| app.both_at(ui, later));
 }
 
@@ -4982,7 +6792,7 @@ fn choosing_a_margin_reaches_the_keeper_in_the_same_pass_and_the_file() {
         margin(CoverMargin::Snug).pipeline(false)
     );
     assert_eq!(written(&scratch.file()), None, "written before it stood");
-    logic_at(&ctx, &mut app, Some(true), Instant::now() + SAVE_AFTER);
+    logic_at(&ctx, &mut app, Some(true), rig_now() + SAVE_AFTER);
     assert_eq!(written(&scratch.file()), Some(margin(CoverMargin::Snug)));
 }
 
@@ -5003,7 +6813,7 @@ fn a_setting_chosen_with_no_loop_running_reaches_the_next_loop() {
 }
 
 #[test]
-fn nothing_is_chosen_in_settings_under_the_refusal_dialog() {
+fn nothing_is_chosen_in_settings_under_the_quit_question() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
     pass_of(&run.ctx, &mut run.app);
@@ -5014,11 +6824,11 @@ fn nothing_is_chosen_in_settings_under_the_refusal_dialog() {
         (info_view::AUTHOR_ID, Role::Link),
         (info_view::VERSION_ID, Role::Link),
     ] {
-        run.app.refusal = None;
+        run.app.quit_question = None;
         // The list is longer than the window: the click must land on the row.
         let name = run.app.strings.label(id);
         wheel_until_node_inside(&run.ctx, &mut run.app, role, &name);
-        click_as_quit_is_refused(&mut run, id);
+        click_as_quit_asks(&mut run, id);
         assert_eq!(run.app.saved.user, UserSettings::default(), "{id}");
         assert!(run.app.confirm.is_none(), "{id}: asked under the dialog");
         assert_eq!(run.app.screen, Screen::Settings, "{id}");
@@ -5488,7 +7298,7 @@ fn the_note_is_absent_when_the_choice_resolves_to_the_running_locale() {
     }
 }
 
-/// Under the refused Quit's dialog and under the confirmation, an open
+/// Under the quit question and under the confirmation, an open
 /// language list closes without a choice, a click on the field opens
 /// nothing, and the select does not keep the keyboard focus, so no key
 /// reaches it.
@@ -5501,11 +7311,11 @@ fn nothing_opens_or_is_chosen_in_the_language_select_under_a_dialog() {
     assert!(language_open(&run.ctx), "the list did not open");
     run.quit(Some(true));
     shown_twice(&run.ctx, |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
-    assert!(!language_open(&run.ctx), "open under the refusal");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
+    assert!(!language_open(&run.ctx), "open under the question");
     click(&run.ctx, field.center(), |ui| run.app.both(ui));
     pass_of(&run.ctx, &mut run.app);
-    assert!(!language_open(&run.ctx), "opened under the refusal");
+    assert!(!language_open(&run.ctx), "opened under the question");
     assert_eq!(run.app.saved.user, UserSettings::default());
     // Under the confirmation, opened as a click on 그대로 보여주기 opens it,
     // with the language select in view and focused, its list open.
@@ -5514,7 +7324,7 @@ fn nothing_opens_or_is_chosen_in_the_language_select_under_a_dialog() {
     assert!(language_open(&ctx), "the list did not open");
     app.confirm = Some(Confirm {
         focus_pending: true,
-        shown_at: None,
+        arming: Arming::NotShown,
     });
     shown_twice(&ctx, |ui| app.both(ui));
     assert!(!language_open(&ctx), "open under the confirmation");
@@ -5670,14 +7480,20 @@ fn tab_to_each_info_row_scrolls_it_into_view() {
     }
 }
 
-/// Tab from the top bar through the whole list, four face-lost options and
-/// 언어 included, to 오픈소스 라이선스: every stop in the list is wholly in
+/// Tab from the top bar through the whole list, four face-lost options,
+/// 언어 and 자동 업데이트 included, to 오픈소스 라이선스: every stop in the list is wholly in
 /// view in the pass after the Tab that reached it.
 #[test]
 fn every_tab_stop_in_the_settings_list_is_in_view() {
     let (ctx, mut app) = settings_at_the_top();
     let label = |id: &str| app.strings.label(id);
-    let groups = ["settings-face-lost", "settings-margin", "settings-language"].map(label);
+    let groups = [
+        "settings-face-lost",
+        "settings-margin",
+        "settings-language",
+        "settings-auto-update",
+    ]
+    .map(label);
     let rows = INFO_SCREENS.map(|screen| label(info_title(screen)));
     let about = rows[3].clone();
     let tree = pass_of(&ctx, &mut app);
@@ -5738,7 +7554,7 @@ fn tab_to_the_version_row_scrolls_it_below_the_warning_strip() {
             (&strings, &start),
             Screen::Settings,
             &facts,
-            (&user, None, true, Covering::On),
+            (&user, None, true, None, Covering::On),
             None,
         );
     };
@@ -6127,17 +7943,17 @@ fn closing_to_the_tray_with_the_confirmation_open_keeps_the_cover() {
 }
 
 #[test]
-fn the_confirmation_and_the_refusal_dialog_never_show_together() {
+fn the_confirmation_and_the_quit_question_never_show_together() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
     pass_of(&run.ctx, &mut run.app);
     open_confirmation(&run.ctx, &mut run.app);
     run.quit(Some(true));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     assert!(run.app.confirm.is_none(), "both dialogs are open");
     let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
     let texts = tree.texts();
-    assert!(texts.contains(&run.app.strings.quit_refused(None)));
+    assert!(texts.contains(&run.app.strings.quit_ask(None)));
     let title = run.app.strings.label("confirm-as-is-title");
     assert!(!texts.contains(&title), "the confirmation is drawn");
     assert_eq!(run.app.saved.user, UserSettings::default());
@@ -6213,7 +8029,7 @@ fn shift_tab() -> Vec<Event> {
 #[test]
 fn tab_moves_between_the_confirmations_buttons() {
     let height = tokens::WINDOW_HEIGHT;
-    let start = Instant::now();
+    let start = rig_now();
     let (ctx, mut app, _, _) = confirmation_at(height, start, as_is_row());
     let keep = app.strings.label("confirm-as-is-keep");
     let show = app.strings.label("confirm-as-is-show");
@@ -6282,13 +8098,14 @@ fn click_high(ctx: &egui::Context, app: &mut App, height: f32, time: Instant, at
 
 /// An app on Settings at window `height` whose confirmation was opened by
 /// a click on the 그대로 보여주기 row at `at`, all at app time `start`,
-/// and shown once after its measuring pass; the button's centre, and what
-/// the source remembers.
+/// and drawn twice after its measuring pass, so that its button's delay
+/// runs from `start`; the button's centre, and what the source remembers.
 fn confirmation_at(height: f32, start: Instant, at: Pos2) -> (egui::Context, App, Starts, Pos2) {
     let (ctx, mut app, seen) = on_settings(UserSettings::default());
     pass_high(&ctx, &mut app, height, start, Vec::new());
     click_high(&ctx, &mut app, height, start, at);
     assert!(app.confirm.is_some(), "the row did not ask");
+    pass_high(&ctx, &mut app, height, start, Vec::new());
     pass_high(&ctx, &mut app, height, start, Vec::new());
     let tree = pass_high(&ctx, &mut app, height, start, Vec::new());
     let show = app.strings.label("confirm-as-is-show");
@@ -6324,7 +8141,7 @@ fn height_with_the_button_on_the_row() -> (f32, Pos2) {
 #[test]
 fn the_second_click_of_a_double_click_does_not_confirm() {
     let (height, at) = height_with_the_button_on_the_row();
-    let start = Instant::now();
+    let start = rig_now();
     // The first click asks; the second, released 5 passes (83 ms of egui's
     // 1/60 s a pass) later at the same point, is the second click of a
     // double click to egui (300 ms, 6 points). The app's own clock is put
@@ -6356,7 +8173,7 @@ fn the_second_click_of_a_double_click_does_not_confirm() {
 #[test]
 fn a_slow_double_click_on_the_row_does_not_confirm() {
     let (height, at) = height_with_the_button_on_the_row();
-    let start = Instant::now();
+    let start = rig_now();
     let (ctx, mut app, seen, _) = confirmation_at(height, start, at);
     // 24 passes: 400 ms of egui's time, past its double-click window.
     let slow = start + Duration::from_millis(400);
@@ -6389,7 +8206,7 @@ fn primary(at: Pos2, down: bool) -> Event {
 /// click; the app and what the source remembers.
 fn press_then_release(press: u64, release: u64) -> (App, Starts) {
     let (height, at) = height_with_the_button_on_the_row();
-    let start = Instant::now();
+    let start = rig_now();
     let (ctx, mut app, seen, _) = confirmation_at(height, start, at);
     let press_at = start + Duration::from_millis(press);
     for _ in 0..24 {
@@ -6431,7 +8248,7 @@ struct Late {
 impl Late {
     fn new(before: u64) -> Late {
         let (height, at) = height_with_the_button_on_the_row();
-        let start = Instant::now();
+        let start = rig_now();
         let (ctx, mut app, seen, _) = confirmation_at(height, start, at);
         let then = start + Duration::from_millis(before);
         for _ in 0..24 {
@@ -6511,7 +8328,9 @@ fn a_click_that_refocuses_the_window_does_not_confirm() {
     assert!(!late.stored(), "the activating click stored");
     assert!(late.app.confirm.is_some(), "the dialog closed");
     assert_eq!(next_start(&late.app, &late.seen), settings());
-    // 500 ms after the window came back, a click stores.
+    // That pass drew the button again; the delay counts from the next
+    // frame, and 500 ms after it a click stores.
+    late.pass(2200, Vec::new());
     late.wait(2220, 2700);
     late.pass(2700, vec![Event::PointerMoved(at)]);
     late.pass(2700, vec![primary(at, true)]);
@@ -6533,6 +8352,9 @@ fn losing_focus_disables_the_button_and_it_arms_again_after_the_delay() {
     assert!(late.disabled(&tree), "enabled in a window without focus");
     let tree = late.pass(1200, Vec::new());
     assert!(late.disabled(&tree), "enabled at once on refocus");
+    // The frame from which the delay counts.
+    let tree = late.pass(1200, Vec::new());
+    assert!(late.disabled(&tree), "enabled in the next frame");
     let seen = repaints(&late.ctx);
     let tree = late.pass(1500, Vec::new());
     assert!(late.disabled(&tree));
@@ -6551,11 +8373,86 @@ fn losing_focus_closes_the_confirmation_as_keep() {
     let (ctx, mut app, seen) = on_settings(UserSettings::default());
     open_confirmation(&ctx, &mut app);
     let unfocused = input_focused(Some(true), false, Some(false), Vec::new());
-    let _ = ctx.run_logic(&unfocused, |ctx| app.on_logic(ctx, Instant::now()));
+    let _ = ctx.run_logic(&unfocused, |ctx| app.on_logic(ctx, rig_pass()));
     assert!(app.confirm.is_none(), "the dialog stayed open");
     assert!(!app.refocus_face_lost, "the group is refocused later");
     assert_eq!(app.saved.user, UserSettings::default());
     assert_eq!(next_start(&app, &seen), settings());
+}
+
+/// A confirmation closed by a focus loss leaves nothing behind that keeps
+/// it from opening again: with the focus back, the row's next click opens
+/// it, and it is drawn, scrim and title, once egui has laid it out.
+#[test]
+fn the_confirmation_opens_again_after_a_focus_loss_closed_it() {
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    opens_again_after_a_focus_loss(&ctx, &mut app);
+}
+
+/// [`the_confirmation_opens_again_after_a_focus_loss_closed_it`] on
+/// Windows, where Garim's window draws its own shape and edge.
+#[test]
+fn the_confirmation_opens_again_after_a_focus_loss_closed_it_on_windows() {
+    let (ctx, mut app) = on_settings_settled(System::Windows);
+    opens_again_after_a_focus_loss(&ctx, &mut app);
+}
+
+/// The walk of the two tests above for `app`, on Settings: open by the
+/// row, close by a focus loss, regain the focus, open by the row again.
+fn opens_again_after_a_focus_loss(ctx: &egui::Context, app: &mut App) {
+    open_confirmation(ctx, app);
+    let unfocused = input_focused(Some(true), false, Some(false), Vec::new());
+    let _ = ctx.run_logic(&unfocused, |ctx| app.on_logic(ctx, rig_pass()));
+    assert!(app.confirm.is_none(), "the focus loss left it open");
+    let back = vec![Event::WindowFocused(true)];
+    let focused = input_focused(Some(true), false, Some(true), back);
+    let _ = ctx.run_ui(focused, |ui| app.both(ui));
+    pass_of(ctx, app);
+    let tree = open_confirmation(ctx, app);
+    let title = app.strings.label(settings_view::CONFIRM_TITLE_ID);
+    assert!(tree.texts().contains(&title), "the dialog is not drawn");
+    assert!(scrim_at(&tree).is_some(), "no scrim");
+}
+
+/// A dialog opened a second time is not measured again (egui kept its
+/// area's size), so it is drawn in the pass after the click that asks
+/// for it. In every pass of the second ask the scrim and the dialog's
+/// fill come together, the fill over the scrim: the click's own pass
+/// shows neither, the next one both.
+#[test]
+fn a_reopened_dialog_shows_its_scrim_in_its_first_pass() {
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    let fill = ctx.style_of(egui::Theme::Light).visuals.window_fill();
+    let has_fill = |tree: &Tree| {
+        every_shape(tree)
+            .into_iter()
+            .any(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == fill))
+    };
+    open_confirmation(&ctx, &mut app);
+    press_button(&ctx, &mut app, "confirm-as-is-keep");
+    assert!(app.confirm.is_none(), "the keep button left it open");
+    let as_is = app.strings.label(AS_IS_ID);
+    let at = item_at(&ctx, &mut app, &as_is);
+    let ask = click(&ctx, at, |ui| app.both(ui));
+    assert!(app.confirm.is_some(), "the row did not ask again");
+    let next = frame(&ctx, Vec::new(), |ui| app.both(ui));
+    for (pass, tree) in [("the click's pass", &ask), ("the next pass", &next)] {
+        let scrims = scrim_count(tree);
+        let filled = has_fill(tree);
+        assert_eq!(
+            scrims == 1,
+            filled,
+            "{pass}: {scrims} scrims, fill {filled}"
+        );
+        if let Some(scrim) = scrim_at(tree) {
+            assert!(
+                filled_after(tree, scrim, fill),
+                "{pass}: the fill under the scrim"
+            );
+        }
+    }
+    assert!(!has_fill(&ask), "the dialog is drawn in the click's pass");
+    assert!(has_fill(&next), "the dialog is not drawn in the next pass");
 }
 
 /// The window loses focus while it is not drawn: only a logic pass runs.
@@ -6602,7 +8499,7 @@ fn focus_unknown_keeps_the_confirmation_open() {
     open_confirmation(&ctx, &mut app);
     for focused in [None, Some(true)] {
         let given = input_focused(Some(true), false, focused, Vec::new());
-        let _ = ctx.run_logic(&given, |ctx| app.on_logic(ctx, Instant::now()));
+        let _ = ctx.run_logic(&given, |ctx| app.on_logic(ctx, rig_pass()));
         assert!(app.confirm.is_some(), "{focused:?} closed it");
     }
 }
@@ -6724,7 +8621,7 @@ fn a_press_after_the_delay_confirms_on_release() {
 fn a_pointer_click_after_the_delay_confirms() {
     let (height, row) = (tokens::WINDOW_HEIGHT, as_is_row());
     for after in [CONFIRM_ARMS_AFTER, Duration::from_millis(1500)] {
-        let start = Instant::now();
+        let start = rig_now();
         let (ctx, mut app, _, button) = confirmation_at(height, start, row);
         click_high(&ctx, &mut app, height, start + after, button);
         assert_eq!(app.saved.user, face_lost(FaceLost::AsIs), "{after:?}");
@@ -6736,7 +8633,7 @@ fn a_pointer_click_after_the_delay_confirms() {
 fn the_keyboard_confirms_once_the_button_is_armed() {
     let height = tokens::WINDOW_HEIGHT;
     let row = as_is_row();
-    let start = Instant::now();
+    let start = rig_now();
     for (after, stores) in [(100, false), (500, true)] {
         let then = start + Duration::from_millis(after);
         // Tab towards 그대로 보여주기, then Enter: inside the delay Tab skips
@@ -6771,7 +8668,7 @@ fn the_keyboard_confirms_once_the_button_is_armed() {
 #[test]
 fn the_dialog_asks_for_a_pass_by_the_time_the_button_arms() {
     let height = tokens::WINDOW_HEIGHT;
-    let start = Instant::now();
+    let start = rig_now();
     let (ctx, mut app, _, _) = confirmation_at(height, start, as_is_row());
     let seen = repaints(&ctx);
     pass_high(
@@ -6803,7 +8700,7 @@ fn the_dialog_asks_for_a_pass_by_the_time_the_button_arms() {
 fn keep_is_never_delayed() {
     let height = tokens::WINDOW_HEIGHT;
     let row = as_is_row();
-    let start = Instant::now();
+    let start = rig_now();
     let (ctx, mut app, _, _) = confirmation_at(height, start, row);
     let tree = pass_high(&ctx, &mut app, height, start, Vec::new());
     let keep = app.strings.label("confirm-as-is-keep");
@@ -6868,14 +8765,14 @@ fn the_list_is_ignored_in_the_pass_that_first_shows_the_confirmation() {
 }
 
 #[test]
-fn asking_while_the_refusal_dialog_is_open_opens_no_confirmation() {
+fn asking_while_the_quit_question_is_open_opens_no_confirmation() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
     pass_of(&run.ctx, &mut run.app);
-    // The refusal opens in the pass of the click's release.
-    click_as_quit_is_refused(&mut run, AS_IS_ID);
-    assert!(run.app.confirm.is_none(), "asked under the refusal");
-    // And with the refusal already shown, an accessibility click.
+    // The question opens in the pass of the click's release.
+    click_as_quit_asks(&mut run, AS_IS_ID);
+    assert!(run.app.confirm.is_none(), "asked under the question");
+    // And with the question already shown, an accessibility click.
     let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
     let name = run.app.strings.label(AS_IS_ID);
     let (target, _) = node_of(&tree, Role::RadioButton, &name).expect("no item");
@@ -6887,10 +8784,10 @@ fn asking_while_the_refusal_dialog_is_open_opens_no_confirmation() {
     });
     frame(&run.ctx, vec![ask], |ui| run.app.both(ui));
     let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
-    assert!(run.app.confirm.is_none(), "asked under the refusal");
+    assert!(run.app.confirm.is_none(), "asked under the question");
     let title = run.app.strings.label("confirm-as-is-title");
     assert!(!tree.texts().contains(&title));
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
     assert_eq!(run.app.saved.user, UserSettings::default());
 }
 
@@ -7861,7 +9758,7 @@ fn nothing_is_opened_under_a_dialog() {
 }
 
 /// A click on, and Enter on, the address row named by the message `id`,
-/// in the pass the refused Quit's dialog opens and while it is open, ask
+/// in the pass the quit question opens and while it is open, ask
 /// nothing.
 fn nothing_is_opened_under_a_dialog_from(id: &str) {
     let mut run = reading();
@@ -7884,7 +9781,7 @@ fn nothing_is_opened_under_a_dialog_from(id: &str) {
     frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     assert_eq!(*asked.borrow(), Vec::<Address>::new(), "the dialog's pass");
     // A click on the row while the dialog is open.
     shown_twice(&run.ctx, |ui| run.app.both(ui));
@@ -7892,11 +9789,11 @@ fn nothing_is_opened_under_a_dialog_from(id: &str) {
     assert_eq!(*asked.borrow(), Vec::<Address>::new(), "a click");
     // Enter on the focused row in the pass the dialog opens, then while it
     // is open.
-    run.app.refusal = None;
+    run.app.quit_question = None;
     tab_to(&run.ctx, &mut run.app, &name);
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     assert_eq!(
         *asked.borrow(),
         Vec::<Address>::new(),
@@ -8164,7 +10061,7 @@ fn the_warning_strip_stays_above_the_scrolling_text() {
             strings,
             Screen::Story,
             &facts,
-            (&user, None, true, Covering::On),
+            (&user, None, true, None, Covering::On),
             None,
         );
     };
@@ -8542,11 +10439,11 @@ fn an_arrival_while_the_no_camera_row_is_up_starts_again_and_the_button_is_gone(
     assert_eq!(starts.load(Ordering::SeqCst), 2, "the click started one");
 }
 
-/// The refused Quit's dialog opened in the pass that releases the click
+/// The quit question opened in the pass that releases the click
 /// (by the tray's Quit in that pass's `logic`): egui blocks the layer under
 /// a modal only from the next pass, so the app's own state must refuse it.
 #[test]
-fn try_again_under_the_refusal_dialog_does_nothing() {
+fn try_again_under_the_quit_question_does_nothing() {
     let (mut run, steps, starts) = scripted(System::Macos, settings());
     steps
         .send(Step::Fail(CaptureErrorKind::Busy))
@@ -8565,10 +10462,7 @@ fn try_again_under_the_refusal_dialog_does_nothing() {
         run.app.both(ui)
     });
     frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
-    run.app.refusal = Some(Refusal {
-        text: String::new(),
-        focus_pending: true,
-    });
+    run.app.quit_question = Some(question(String::new(), true));
     frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
     assert!(run.app.keeper.wait_for_turn(GUARD));
     assert!(run.app.keeper.wait_for_turn(GUARD));
@@ -8973,7 +10867,7 @@ fn after_the_press_the_row_reads_starting_until_the_stream_answers() {
 /// As on a failed start's row: the dialog opens in the pass that releases
 /// the click, so the app's own state must refuse it.
 #[test]
-fn try_again_on_the_running_camera_row_under_the_refusal_dialog_makes_no_reopen() {
+fn try_again_on_the_running_camera_row_under_the_quit_question_makes_no_reopen() {
     let mut rig = standing_on_a_busy_camera();
     let tree = pass_run(&mut rig.run);
     let at = try_again_at(&tree, &rig.run.app.strings).expect("no button");
@@ -8988,10 +10882,7 @@ fn try_again_on_the_running_camera_row_under_the_refusal_dialog_makes_no_reopen(
         run.app.both(ui)
     });
     frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
-    run.app.refusal = Some(Refusal {
-        text: String::new(),
-        focus_pending: true,
-    });
+    run.app.quit_question = Some(question(String::new(), true));
     frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
     assert!(run.app.keeper.wait_for_turn(GUARD));
     assert!(run.app.keeper.wait_for_turn(GUARD));
@@ -9020,7 +10911,7 @@ fn enter_on_the_running_camera_rows_button_asks_once() {
 #[test]
 fn unseen_facts_carry_the_two_reopen_facts() {
     let mut rig = standing_on_a_busy_camera();
-    let now = Instant::now();
+    let now = rig_now();
     let facts = rig.run.app.preview.unseen_facts(&rig.run.app.keeper, now);
     assert!(facts.can_reopen && !facts.reopening, "{facts:?}");
     assert_eq!(window_view(&facts).row, Row::CameraCannotOpen);
@@ -9039,7 +10930,7 @@ fn unseen_facts_carry_a_silent_camera() {
         .run
         .app
         .preview
-        .unseen_facts(&rig.run.app.keeper, Instant::now());
+        .unseen_facts(&rig.run.app.keeper, rig_now());
     assert!(facts.camera_unavailable && facts.camera_silent, "{facts:?}");
     let shown = crate::view_model::tray::tray_view(&facts, false, None);
     assert_eq!(shown.glyph, crate::view_model::tray::Glyph::MaskWithDot);
@@ -9055,7 +10946,7 @@ fn unseen_facts_carry_a_camera_whose_pictures_have_no_crop() {
         .run
         .app
         .preview
-        .unseen_facts(&rig.run.app.keeper, Instant::now());
+        .unseen_facts(&rig.run.app.keeper, rig_now());
     assert!(facts.camera_unavailable && facts.camera_silent, "{facts:?}");
     let shown = crate::view_model::tray::tray_view(&facts, false, None);
     assert_eq!(shown.glyph, crate::view_model::tray::Glyph::MaskWithDot);
@@ -9095,10 +10986,7 @@ fn a_pending_prompt_shows_the_sentence_and_no_button() {
     assert!(!tree.texts().contains(&title), "the refused panel");
     assert!(try_again_at(&tree, &run.app.strings).is_none());
     // Nor one that a later step draws: the row offers no action at all.
-    let facts = run
-        .app
-        .preview
-        .unseen_facts(&run.app.keeper, Instant::now());
+    let facts = run.app.preview.unseen_facts(&run.app.keeper, rig_now());
     assert_eq!(window_view(&facts).action, None);
     assert_eq!(starts.load(Ordering::SeqCst), 1);
 }
@@ -9141,10 +11029,7 @@ fn when_the_prompt_is_allowed_the_picture_starts() {
 #[test]
 fn unseen_facts_carry_the_access_state() {
     let (mut run, _steps, _starts) = asking_for_access();
-    let facts = run
-        .app
-        .preview
-        .unseen_facts(&run.app.keeper, Instant::now());
+    let facts = run.app.preview.unseen_facts(&run.app.keeper, rig_now());
     assert_eq!(facts.access, Some(Access::Pending));
     assert_eq!(window_view(&facts).row, Row::CameraAccessAsking);
 }
@@ -9190,6 +11075,8 @@ fn the_creators_first_step_marks_the_window_opened() {
 /// `run`'s text, without comments and whitespace: the creator marks the
 /// window opened before anything else it does, so an error from any later
 /// step reports an opened window, and the error mapping reads the flag.
+/// It also clears winit's undecorated-shadow flag right after the theme,
+/// before any step that can fail.
 #[test]
 fn run_marks_the_window_opened_first_and_reports_the_flag() {
     let compact: String = include_str!("../app.rs")
@@ -9204,6 +11091,10 @@ fn run_marks_the_window_opened_first_and_reports_the_flag() {
     let run = &compact[start..end];
     assert!(
         run.contains("Box::new(move|cc|{mark_opened(seen);install_theme("),
+        "run is: {run}"
+    );
+    assert!(
+        run.contains("install_theme(&cc.egui_ctx,&parts);platform::clear_undecorated_shadow(cc);"),
         "run is: {run}"
     );
     assert!(run.contains("opened:opened.get()"), "run is: {run}");
@@ -9254,10 +11145,10 @@ fn pressing_the_settings_button_opens_the_camera_pane_once() {
     }
 }
 
-/// The refused Quit's dialog opened in the pass that releases the click,
+/// The quit question opened in the pass that releases the click,
 /// as for 다시 시도: the app's own state must refuse it.
 #[test]
-fn under_the_refusal_dialog_the_settings_button_opens_nothing() {
+fn under_the_quit_question_the_settings_button_opens_nothing() {
     let (mut run, asked) = refused_on_macos();
     let tree = pass_run(&mut run);
     let at = settings_button_at(&tree, &run.app).expect("no button");
@@ -9271,10 +11162,7 @@ fn under_the_refusal_dialog_the_settings_button_opens_nothing() {
         run.app.both(ui)
     });
     frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
-    run.app.refusal = Some(Refusal {
-        text: String::new(),
-        focus_pending: true,
-    });
+    run.app.quit_question = Some(question(String::new(), true));
     frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
     assert!(asked.borrow().is_empty(), "opened under the dialog");
 }
@@ -9427,7 +11315,7 @@ fn choosing_a_camera_tells_the_keeper_and_saves() {
     let at = camera_option_at(&ctx, &mut app, "Cam (2)");
     click(&ctx, at, |ui| app.both(ui));
     assert_eq!(app.saved.camera, chosen_camera("b", "Cam"));
-    logic_at(&ctx, &mut app, Some(true), Instant::now() + SAVE_AFTER);
+    logic_at(&ctx, &mut app, Some(true), rig_now() + SAVE_AFTER);
     assert_eq!(
         crate::settings::load_camera(&scratch.file()),
         chosen_camera("b", "Cam")
@@ -9457,7 +11345,7 @@ fn choosing_the_default_removes_the_key() {
     let at = camera_option_at(&ctx, &mut app, &default);
     click(&ctx, at, |ui| app.both(ui));
     assert_eq!(app.saved.camera, CameraChoice::Automatic);
-    logic_at(&ctx, &mut app, Some(true), Instant::now() + SAVE_AFTER);
+    logic_at(&ctx, &mut app, Some(true), rig_now() + SAVE_AFTER);
     let text = fs::read_to_string(scratch.file()).expect("the file");
     assert!(!text.contains("camera"), "{text}");
 }
@@ -9504,8 +11392,8 @@ fn a_stored_camera_survives_a_save_of_another_setting() {
         *choices.lock().expect("the choices"),
         std::slice::from_ref(&stored)
     );
-    app.choose(margin(CoverMargin::Snug), Instant::now());
-    logic_at(&ctx, &mut app, Some(true), Instant::now() + SAVE_AFTER);
+    app.choose(margin(CoverMargin::Snug), rig_now());
+    logic_at(&ctx, &mut app, Some(true), rig_now() + SAVE_AFTER);
     assert_eq!(written(&scratch.file()), Some(margin(CoverMargin::Snug)));
     assert_eq!(crate::settings::load_camera(&scratch.file()), stored);
 }
@@ -9552,13 +11440,13 @@ fn a_stored_background_reaches_the_loop_and_survives_a_change_in_the_window() {
             colour,
             ..app.saved.user
         },
-        Instant::now(),
+        rig_now(),
     );
-    logic_at(&ctx, &mut app, Some(true), Instant::now() + SAVE_AFTER);
+    logic_at(&ctx, &mut app, Some(true), rig_now() + SAVE_AFTER);
     let expected = UserSettings { colour, ..stored };
     assert_eq!(written(&scratch.file()), Some(expected));
     app.keeper.not_shown();
-    app.keeper.shown(Instant::now());
+    app.keeper.shown(rig_now());
     let second = start_number(&app, &seen, 2);
     assert_eq!(second.render.background, BackgroundEffect::Blur);
     assert_eq!(second, expected.pipeline(false));
@@ -9602,9 +11490,9 @@ fn a_stored_background_picture_survives_a_save_of_another_setting() {
             colour,
             ..app.saved.user
         },
-        Instant::now(),
+        rig_now(),
     );
-    logic_at(&ctx, &mut app, Some(true), Instant::now() + SAVE_AFTER);
+    logic_at(&ctx, &mut app, Some(true), rig_now() + SAVE_AFTER);
     let expected = UserSettings { colour, ..stored };
     assert_eq!(written(&scratch.file()), Some(expected));
     let text = std::fs::read_to_string(scratch.file()).expect("read");
@@ -9710,7 +11598,7 @@ fn the_app_sets_what_is_sent_without_a_matte_from_the_stored_settings() {
         background: BackgroundEffect::Blur,
         ..run.app.saved.user
     };
-    run.app.choose(blur, Instant::now());
+    run.app.choose(blur, rig_now());
     // Later than every frame delivered above (at most 80 of 300 ms each).
     let drawn = covered_with_the_background_closed(&mut run, 30_000);
     assert_eq!(drawn, ["state-strip-background-unavailable-blur"]);
@@ -10038,7 +11926,7 @@ fn click_as_a_dialog_opens(
 }
 
 #[test]
-fn choose_camera_on_the_strip_under_the_refusal_dialog_opens_nothing() {
+fn choose_camera_on_the_strip_under_the_quit_question_opens_nothing() {
     let (mut app, _) = cams_app(TWO.to_vec(), chosen_camera("z", "Gone"), None);
     let ctx = themed();
     full(&ctx, &mut app, Some(true), false);
@@ -10050,12 +11938,9 @@ fn choose_camera_on_the_strip_under_the_refusal_dialog_opens_nothing() {
     let label = app.strings.label("state-action-choose-camera");
     let (_, button) = node_of(&tree, Role::Button, &label).expect("no 카메라 선택");
     // Opened just before the release: with no reader known, a pass's facts
-    // close the refused Quit's dialog after its drawing.
+    // close the quit question after its drawing.
     click_as_a_dialog_opens(&ctx, &mut app, bounds(button).center(), |app| {
-        app.refusal = Some(Refusal {
-            text: String::new(),
-            focus_pending: false,
-        });
+        app.quit_question = Some(question(String::new(), false));
     });
     assert_eq!(app.screen, Screen::Main);
     assert!(!app.focus_camera_group, "a focus is pending");
@@ -10063,19 +11948,16 @@ fn choose_camera_on_the_strip_under_the_refusal_dialog_opens_nothing() {
 
 #[test]
 fn a_camera_picked_under_either_dialog_is_not_applied() {
-    let refusal = |app: &mut App| {
-        app.refusal = Some(Refusal {
-            text: String::new(),
-            focus_pending: false,
-        });
+    let asked = |app: &mut App| {
+        app.quit_question = Some(question(String::new(), false));
     };
     let confirm = |app: &mut App| {
         app.confirm = Some(Confirm {
             focus_pending: false,
-            shown_at: None,
+            arming: Arming::NotShown,
         });
     };
-    let dialogs: [fn(&mut App); 2] = [refusal, confirm];
+    let dialogs: [fn(&mut App); 2] = [asked, confirm];
     for (at_dialog, open) in dialogs.into_iter().enumerate() {
         let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
         let ctx = themed();
@@ -10313,7 +12195,7 @@ fn a_camera_picked_under_the_confirm_dialog_is_not_applied() {
     click_as_a_dialog_opens(&ctx, &mut app, at, |app| {
         app.confirm = Some(Confirm {
             focus_pending: false,
-            shown_at: None,
+            arming: Arming::NotShown,
         });
     });
     assert_eq!(app.saved.camera, CameraChoice::Automatic);
@@ -10578,7 +12460,7 @@ fn the_window_shows_masks_unavailable_for_a_face_under_the_default_style() {
     let mut run = reading_finding(settings(), ReaderCount::Known(0), false, found);
     drawn_covered(&mut run);
     let unavailable = run.app.strings.label("state-strip-mask-unavailable");
-    let start = Instant::now();
+    let start = rig_now();
     let mut tree = pass_at(&run.ctx, &mut run.app, start);
     for step in 1..=5 {
         let before = run
@@ -10821,7 +12703,7 @@ fn closing_the_guide_puts_it_away_for_the_run_and_writes_nothing() {
 /// it. The dialog is set by hand for the pass that releases the click,
 /// which runs `draw` alone so that nothing else closes it.
 #[test]
-fn the_guide_close_is_ignored_under_the_refused_quit_dialog() {
+fn the_guide_close_is_ignored_under_the_quit_question() {
     let mut run = guided_covered(None);
     let tree = drawn_delivering(&mut run, guide_on_a_covered_picture);
     let at = close_button(&run.app, &tree);
@@ -10831,22 +12713,19 @@ fn the_guide_close_is_ignored_under_the_refused_quit_dialog() {
         pressed,
         modifiers: egui::Modifiers::NONE,
     };
-    let release = |run: &mut Reading, refused: bool| {
+    let release = |run: &mut Reading, questioned: bool| {
         frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
             run.app.both(ui)
         });
         frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
-        if refused {
-            run.app.refusal = Some(Refusal {
-                text: String::new(),
-                focus_pending: false,
-            });
+        if questioned {
+            run.app.quit_question = Some(question(String::new(), false));
         }
         frame(&run.ctx, vec![button(false)], |ui| {
-            run.app.draw(ui, now());
+            run.app.draw(ui, now(), true);
         });
-        assert_eq!(run.app.refusal.is_some(), refused, "the premise");
-        run.app.refusal = None;
+        assert_eq!(run.app.quit_question.is_some(), questioned, "the premise");
+        run.app.quit_question = None;
     };
     release(&mut run, true);
     let tree = pass_of(&run.ctx, &mut run.app);
@@ -10980,7 +12859,7 @@ fn after_a_failed_guide_write_ten_seconds_of_passes_make_no_attempt_and_no_log()
     assert!(run.app.guide.done && run.app.guide.owed);
     // Were anything tried now, it would succeed and leave a file.
     unblock(&path);
-    let start = Instant::now();
+    let start = rig_now();
     let warned = warnings_during(|| {
         for millis in (0..=10_000).step_by(100) {
             let at = start + Duration::from_millis(millis);
@@ -11184,6 +13063,29 @@ impl LoopSource for Fed {
 /// So the close is driven over two passes, the notice's first.
 #[test]
 fn closing_a_notice_strip_does_not_close_the_guide() {
+    let (run, owner, asked) = fed_unknown();
+    let mut run = guided(run, None);
+    let notice = run.app.strings.label("state-strip-other-feeder");
+    let tree = drawn_until(&mut run, |_, tree| tree.texts().contains(&notice));
+    assert!(!has_guide(&run.app, &tree), "the premise");
+    let at = close_button(&run.app, &tree);
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert!(!tree.texts().contains(&notice), "the notice stayed");
+    assert!(!run.app.guide.closed);
+    // Nobody reads, and Garim feeds its camera again: the guide's turn, on
+    // the covered picture.
+    *run.count.lock().expect("the count") = ReaderCount::Known(0);
+    owner.store(true, Ordering::SeqCst);
+    drawn_delivering(&mut run, guide_on_a_covered_picture);
+    assert!(!asked.load(Ordering::SeqCst), "a landmarker was asked for");
+}
+
+/// A shown app whose loop finds one face under a style that asks for no
+/// landmarks, reports an unknown reader count, and whose Garim Camera is fed
+/// by another program until the flag returned is set; and the flag its
+/// landmarker factory sets if it is ever asked.
+fn fed_unknown() -> (Reading, Arc<AtomicBool>, Arc<AtomicBool>) {
     let count = Arc::new(Mutex::new(ReaderCount::Unknown));
     let owner = Arc::new(AtomicBool::new(false));
     let (camera, clock) = (CameraSlot::default(), Arc::new(AtomicU64::new(0)));
@@ -11225,21 +13127,374 @@ fn closing_a_notice_strip_does_not_close_the_guide() {
         record,
         ctx: themed(),
     };
+    (run, owner, asked)
+}
+
+// The sentence that this copy cannot update itself: on macOS, where the
+// install place was read and is not `/Applications/Garim.app`.
+
+use crate::view_model::CANNOT_UPDATE_STRIP_ID;
+
+/// Read, and not `/Applications/Garim.app` (a disk image, Downloads, a
+/// translocated or a renamed copy: the window sees only this).
+fn elsewhere() -> Place {
+    Place {
+        in_applications: false,
+        same_volume: Some(true),
+        writable: true,
+    }
+}
+
+/// `/Applications/Garim.app`, which the user may replace.
+fn in_applications() -> Place {
+    Place {
+        in_applications: true,
+        same_volume: Some(true),
+        writable: true,
+    }
+}
+
+/// Gives `run`'s app the checks of `host`, the check at start `verdict`,
+/// and the place's read `place` on the calling thread; the script.
+fn placed(
+    run: &mut Reading,
+    host: Host,
+    verdict: SelfVerdict,
+    place: Option<Place>,
+) -> ScriptedUpdates {
+    run.app.host = host;
+    run.app.install_follows = true;
+    run.app.place_spawn = place_inline;
+    run.app.read_place = Arc::new(move || place);
+    let script = ScriptedUpdates::new(UpdateState::Idle);
+    script.set_verdict(verdict);
+    run.app.take_updates(script.seam(), Arc::new(|| {}));
+    take_place_spawns();
+    script
+}
+
+/// A covered window nobody reads on an offered Mac whose check at start
+/// passed, its place read as `place`; the script.
+fn covered_placed(place: Option<Place>) -> (Reading, ScriptedUpdates) {
+    let mut run = one_face_unread().0;
+    let script = placed(&mut run, Host::MacOffered, passed_verdict(), place);
+    (run, script)
+}
+
+/// Whether `tree` holds the sentence that this copy cannot update itself.
+fn has_cannot_update(app: &App, tree: &Tree) -> bool {
+    tree.texts()
+        .contains(&app.strings.label(CANNOT_UPDATE_STRIP_ID))
+}
+
+/// Whether `tree` draws that sentence over a covered picture.
+fn cannot_update_on_a_covered_picture(app: &App, tree: &Tree) -> bool {
+    covered_and_drawn(app, tree) && has_cannot_update(app, tree)
+}
+
+/// Whether the first pass that reads 얼굴 가리는 중 over a drawn picture
+/// draws that sentence.
+fn cannot_update_on_covered(run: &mut Reading) -> bool {
+    let tree = drawn_covered(run);
+    has_cannot_update(&run.app, &tree)
+}
+
+#[test]
+fn a_read_place_outside_applications_shows_the_strip_and_the_version_line() {
+    let (mut run, _script) = covered_placed(Some(elsewhere()));
+    let tree = drawn_delivering(&mut run, cannot_update_on_a_covered_picture);
+    assert!(run.app.cannot_update_here());
+    assert_eq!(take_place_spawns(), 1);
+    let close = run.app.strings.label(STRIP_CLOSE_ID);
+    assert_eq!(tree.named(&close).map(Node::role), Some(Role::Button));
+    assert!(version_line_shown(&mut run));
+}
+
+/// Whether 버전, opened through Settings, draws the line that this copy
+/// cannot update itself; the window is left on the main screen again.
+fn version_line_shown(run: &mut Reading) -> bool {
+    run.app.open_from_settings(&run.ctx, InfoRow::Version);
+    let tree = pass_of(&run.ctx, &mut run.app);
+    let shown = tree.texts().contains(&cannot_here(&run.app));
+    run.app.set_screen(&run.ctx, Screen::Main);
+    shown
+}
+
+#[test]
+fn the_place_in_applications_shows_neither() {
+    let (mut run, _script) = covered_placed(Some(in_applications()));
+    // The place is read over two logic passes: waited for, since the first
+    // covered picture can come on the first pass.
+    let tree = drawn_delivering(&mut run, |app, tree| {
+        covered_and_drawn(app, tree) && app.place_read().is_some()
+    });
+    assert!(matches!(run.app.place, PlaceRead::Read(place) if place == in_applications()));
+    assert!(!run.app.cannot_update_here());
+    assert!(!has_cannot_update(&run.app, &tree));
+    assert!(!version_line_shown(&mut run));
+}
+
+/// Not asked (a Mac not offered the update, a check at start that did not
+/// pass), or asked once of a reader that answers nothing: no place is read,
+/// so nothing is said. Each case says how many reads were asked and the
+/// state the place ends in.
+#[test]
+fn an_unread_place_shows_neither() {
+    let cases = [
+        (Host::MacNotOffered, passed_verdict(), Some(elsewhere()), 0),
+        (
+            Host::MacOffered,
+            SelfVerdict::Off(SelfOff::Bundle(-67062)),
+            Some(elsewhere()),
+            0,
+        ),
+        (Host::MacOffered, passed_verdict(), None, 1),
+    ];
+    for (host, verdict, place, asked) in cases {
+        let mut run = one_face_unread().0;
+        let _script = placed(&mut run, host, verdict.clone(), place);
+        // Two covered passes, so a read that was asked has been taken.
+        drawn_covered(&mut run);
+        let tree = drawn_covered(&mut run);
+        let case = format!("{host:?} {verdict:?}");
+        assert_eq!(take_place_spawns(), asked, "{case}");
+        if asked == 0 {
+            assert!(matches!(run.app.place, PlaceRead::NotAsked), "{case}");
+        } else {
+            assert!(matches!(run.app.place, PlaceRead::Unread), "{case}");
+        }
+        assert!(run.app.place_read().is_none(), "{host:?} {verdict:?}");
+        assert!(!run.app.cannot_update_here(), "{host:?} {verdict:?}");
+        assert!(!has_cannot_update(&run.app, &tree), "{host:?} {verdict:?}");
+        assert!(!version_line_shown(&mut run), "{host:?} {verdict:?}");
+    }
+}
+
+#[test]
+fn closing_the_cannot_update_strip_puts_it_away_for_the_run_and_the_version_line_stays() {
+    let (mut run, _script) = covered_placed(Some(elsewhere()));
+    let tree = drawn_delivering(&mut run, cannot_update_on_a_covered_picture);
+    let at = close_button(&run.app, &tree);
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert!(run.app.cannot_update_closed);
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert!(!has_cannot_update(&run.app, &tree));
+    assert!(!cannot_update_on_covered(&mut run));
+    // Hidden and shown again.
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(run.app.hidden);
+    run.app.show_window(&run.ctx);
+    assert!(!cannot_update_on_covered(&mut run));
+    // A round trip through Settings.
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    pass_of(&run.ctx, &mut run.app);
+    run.app.set_screen(&run.ctx, Screen::Main);
+    assert!(!cannot_update_on_covered(&mut run));
+    assert!(run.app.cannot_update_here(), "the rule still holds");
+    assert!(version_line_shown(&mut run), "the line went with the strip");
+}
+
+/// As the guide's: the app's own state keeps the close from acting under a
+/// dialog. The dialog is set by hand for the pass that releases the click,
+/// which runs `draw` alone so that nothing else closes it.
+#[test]
+fn the_cannot_update_close_is_ignored_under_a_dialog() {
+    let (mut run, _script) = covered_placed(Some(elsewhere()));
+    let tree = drawn_delivering(&mut run, cannot_update_on_a_covered_picture);
+    let at = close_button(&run.app, &tree);
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let release = |run: &mut Reading, questioned: bool| {
+        frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
+            run.app.both(ui)
+        });
+        frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
+        if questioned {
+            run.app.quit_question = Some(question(String::new(), false));
+        }
+        frame(&run.ctx, vec![button(false)], |ui| {
+            run.app.draw(ui, now(), true);
+        });
+        assert_eq!(run.app.quit_question.is_some(), questioned, "the premise");
+        run.app.quit_question = None;
+    };
+    release(&mut run, true);
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert!(
+        has_cannot_update(&run.app, &tree),
+        "closed under the dialog"
+    );
+    assert!(!run.app.cannot_update_closed);
+    // The control: the same click with no dialog closes it.
+    release(&mut run, false);
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert!(
+        !has_cannot_update(&run.app, &tree),
+        "the click did not reach it"
+    );
+}
+
+#[test]
+fn closing_it_reveals_the_guide_when_the_guide_is_shown() {
+    let (run, _script) = covered_placed(Some(elsewhere()));
     let mut run = guided(run, None);
+    let tree = drawn_delivering(&mut run, cannot_update_on_a_covered_picture);
+    assert!(!has_guide(&run.app, &tree), "this sentence ranks first");
+    let at = close_button(&run.app, &tree);
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert!(run.app.cannot_update_closed);
+    assert!(!run.app.guide.closed);
+    let tree = drawn_delivering(&mut run, guide_on_a_covered_picture);
+    assert!(!has_cannot_update(&run.app, &tree));
+}
+
+/// A notice's close dismisses the notice; the guide's close (drawn while
+/// the place is not read yet) closes the guide; neither closes this one.
+#[test]
+fn closing_a_notice_strip_or_the_guide_does_not_close_it() {
+    let (mut run, owner, _asked) = fed_unknown();
+    let _script = placed(
+        &mut run,
+        Host::MacOffered,
+        passed_verdict(),
+        Some(elsewhere()),
+    );
     let notice = run.app.strings.label("state-strip-other-feeder");
-    let tree = drawn_until(&mut run, |_, tree| tree.texts().contains(&notice));
-    assert!(!has_guide(&run.app, &tree), "the premise");
+    // The place is read over two logic passes: waited for, since the notice
+    // can be drawn on the first pass.
+    let tree = drawn_until(&mut run, |app, tree| {
+        tree.texts().contains(&notice) && app.place_read().is_some()
+    });
+    assert!(run.app.cannot_update_here(), "the premise");
     let at = close_button(&run.app, &tree);
     click(&run.ctx, at, |ui| run.app.both(ui));
     let tree = pass_of(&run.ctx, &mut run.app);
     assert!(!tree.texts().contains(&notice), "the notice stayed");
-    assert!(!run.app.guide.closed);
-    // Nobody reads, and Garim feeds its camera again: the guide's turn, on
-    // the covered picture.
+    assert!(!run.app.cannot_update_closed);
     *run.count.lock().expect("the count") = ReaderCount::Known(0);
     owner.store(true, Ordering::SeqCst);
-    drawn_delivering(&mut run, guide_on_a_covered_picture);
-    assert!(!asked.load(Ordering::SeqCst), "a landmarker was asked for");
+    drawn_delivering(&mut run, cannot_update_on_a_covered_picture);
+    // The guide's close, with the place read held back until it is done.
+    let mut run = guided(one_face_unread().0, None);
+    let _script = placed(
+        &mut run,
+        Host::MacOffered,
+        passed_verdict(),
+        Some(elsewhere()),
+    );
+    run.app.place_spawn = place_held;
+    let tree = drawn_delivering(&mut run, guide_on_a_covered_picture);
+    let at = close_button(&run.app, &tree);
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert!(run.app.guide.closed);
+    assert!(!run.app.cannot_update_closed);
+    run_held_place();
+    drawn_delivering(&mut run, cannot_update_on_a_covered_picture);
+}
+
+#[test]
+fn a_place_read_after_the_guide_was_closed_shows_the_strip_and_its_close_closes_only_it() {
+    let mut run = guided(one_face_unread().0, None);
+    let _script = placed(
+        &mut run,
+        Host::MacOffered,
+        passed_verdict(),
+        Some(elsewhere()),
+    );
+    run.app.place_spawn = place_held;
+    let tree = drawn_delivering(&mut run, guide_on_a_covered_picture);
+    assert!(
+        !has_cannot_update(&run.app, &tree),
+        "the place is not read yet"
+    );
+    let at = close_button(&run.app, &tree);
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert!(run.app.guide.closed);
+    run_held_place();
+    let tree = drawn_delivering(&mut run, cannot_update_on_a_covered_picture);
+    let at = close_button(&run.app, &tree);
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert!(run.app.cannot_update_closed);
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert!(!has_cannot_update(&run.app, &tree) && !has_guide(&run.app, &tree));
+}
+
+#[test]
+fn closing_the_cannot_update_strip_on_the_picker_works() {
+    let (mut run, _script) = covered_placed(Some(elsewhere()));
+    drawn_delivering(&mut run, cannot_update_on_a_covered_picture);
+    run.app.set_screen(&run.ctx, Screen::Picker);
+    // The picker makes one thumbnail per pass: passes until none is
+    // pending, before the drawing whose close button is clicked.
+    for _ in 0..100 {
+        if !run.app.thumbs.pending() {
+            break;
+        }
+        pass_of(&run.ctx, &mut run.app);
+    }
+    assert!(!run.app.thumbs.pending(), "the thumbnails were not made");
+    let tree = drawn_delivering(&mut run, cannot_update_on_a_covered_picture);
+    assert_eq!(run.app.screen, Screen::Picker, "the premise");
+    // The close button of that drawing, clicked through accessibility in
+    // one pass, as the picker's other strip test clicks.
+    let close = run.app.strings.label(STRIP_CLOSE_ID);
+    let (target, _) = node_of(&tree, Role::Button, &close).expect("no close button");
+    accessibility_click(&run.ctx, &mut run.app, target);
+    assert!(run.app.cannot_update_closed);
+    assert_eq!(run.app.screen, Screen::Picker);
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert!(!has_cannot_update(&run.app, &tree));
+}
+
+/// Through the hosts the product gives Windows and Linux: no place is
+/// read there, so nothing is said, whatever the seam would answer.
+#[test]
+fn on_windows_and_linux_neither_is_shown() {
+    for system in [System::Windows, System::Linux] {
+        let mut app = app(system);
+        assert_ne!(app.host, Host::MacOffered, "{system:?}");
+        app.install_follows = true;
+        app.place_spawn = place_inline;
+        app.read_place = Arc::new(|| Some(elsewhere()));
+        let script = ScriptedUpdates::new(UpdateState::Idle);
+        script.set_verdict(passed_verdict());
+        app.take_updates(script.seam(), Arc::new(|| {}));
+        take_place_spawns();
+        let ctx = themed();
+        logic_shown(&ctx, &mut app, 3);
+        app.set_screen(&ctx, Screen::Version);
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(take_place_spawns(), 0, "{system:?}");
+        assert!(!app.cannot_update_here(), "{system:?}");
+        let line = app.strings.label("about-update-cannot-here");
+        assert!(!tree.texts().contains(&line), "{system:?}");
+    }
+}
+
+/// The gate the strip and the line lean on: a copy that fails the place
+/// rule never downloads, whatever is found and whether or not the
+/// setting is on.
+#[test]
+fn a_copy_that_cannot_update_here_downloads_nothing() {
+    let (ctx, mut app, script) = following(Host::MacOffered, passed_verdict(), Some(elsewhere()));
+    app.download_seam.spawn = download_inline;
+    take_download_spawns();
+    logic_shown(&ctx, &mut app, 2);
+    script.find(found("0.2.0", true));
+    logic_shown(&ctx, &mut app, 3);
+    assert_eq!(
+        app.install_shown,
+        InstallShown::NotHere(InstallNotHere::NotInApplications, newer_version())
+    );
+    app.ask_install();
+    logic_shown(&ctx, &mut app, 2);
+    assert_eq!(take_download_spawns(), 0);
+    assert!(matches!(app.download, Download::None));
+    assert!(app.cannot_update_here());
 }
 
 /// An app nobody told about the background model refuses its effects:
@@ -11534,7 +13789,7 @@ fn a_decided_status_is_not_read_again() {
 }
 
 #[test]
-fn the_button_is_ignored_under_the_refused_quit_dialog() {
+fn the_button_is_ignored_under_the_quit_question() {
     let ctx = themed();
     let script = ScriptedAccess::new(Access::Pending);
     let (mut app, _) = stepped(&ctx, &script);
@@ -11548,10 +13803,7 @@ fn the_button_is_ignored_under_the_refused_quit_dialog() {
     frame(&ctx, vec![Event::PointerMoved(at)], |ui| app.both(ui));
     frame(&ctx, vec![button(true)], |ui| app.both(ui));
     // The tray's Quit opened it in this pass's `logic`.
-    app.refusal = Some(Refusal {
-        text: String::new(),
-        focus_pending: true,
-    });
+    app.quit_question = Some(question(String::new(), true));
     frame(&ctx, vec![button(false)], |ui| app.both(ui));
     assert_eq!(script.requests.get(), 0, "asked under the dialog");
 }
@@ -12063,7 +14315,7 @@ fn focused_pass(ctx: &egui::Context, app: &mut App, focused: Option<bool>) {
 /// as `focused`.
 fn focused_logic(ctx: &egui::Context, app: &mut App, focused: Option<bool>) {
     let input = input_focused(Some(true), false, focused, Vec::new());
-    let _ = ctx.run_logic(&input, |ctx| app.on_logic(ctx, Instant::now()));
+    let _ = ctx.run_logic(&input, |ctx| app.on_logic(ctx, rig_pass()));
 }
 
 #[test]
@@ -12137,7 +14389,7 @@ fn the_install_button_requests_once_and_opens_settings_when_approval_is_awaited(
     let ctx = themed();
     let (mut app, control, _) = driven(&ctx, DriverSetup::NotRequested, UNLISTED);
     let asked = opener_on(&mut app);
-    let pressed = Instant::now();
+    let pressed = rig_now();
     press_step(&ctx, &mut app, OPEN_SETTINGS);
     assert_eq!(control.requests(), 1);
     assert!(
@@ -12161,7 +14413,7 @@ fn a_request_that_fails_at_once_opens_nothing() {
     let ctx = themed();
     let (mut app, control, _) = driven(&ctx, DriverSetup::NotRequested, UNLISTED);
     let asked = opener_on(&mut app);
-    let pressed = Instant::now();
+    let pressed = rig_now();
     press_step(&ctx, &mut app, OPEN_SETTINGS);
     control.set(DriverSetup::Failed(SetupFailure::Other), UNLISTED);
     let tree = passes(&ctx, &mut app, 3);
@@ -12182,7 +14434,7 @@ fn a_failed_request_then_a_later_awaiting_approval_opens_nothing() {
     let ctx = themed();
     let (mut app, control, _) = driven(&ctx, DriverSetup::NotRequested, UNLISTED);
     let asked = opener_on(&mut app);
-    let pressed = Instant::now();
+    let pressed = rig_now();
     press_step(&ctx, &mut app, OPEN_SETTINGS);
     control.set(DriverSetup::Failed(SetupFailure::Other), UNLISTED);
     passes(&ctx, &mut app, 3);
@@ -12253,7 +14505,7 @@ fn the_quit_button_in_the_garim_camera_step_quits_with_no_reader_known() {
         assert!(!app.quitting, "{state:?}");
         press_step(&ctx, &mut app, QUIT_GARIM);
         assert!(app.quitting, "{state:?}");
-        assert!(app.refusal.is_none(), "{state:?}");
+        assert!(app.quit_question.is_none(), "{state:?}");
         assert_eq!(control.requests(), 0, "{state:?}");
     }
 }
@@ -12390,7 +14642,7 @@ fn entering_the_garim_camera_step_from_a_running_main_view_ends_the_demand_in_th
 }
 
 #[test]
-fn the_buttons_are_ignored_under_the_refused_quit_dialog() {
+fn the_buttons_are_ignored_under_the_quit_question() {
     let screens = [
         (DriverSetup::NotRequested, OPEN_SETTINGS),
         (DriverSetup::AwaitingApproval, OPEN_SETTINGS),
@@ -12410,10 +14662,7 @@ fn the_buttons_are_ignored_under_the_refused_quit_dialog() {
         };
         frame(&ctx, vec![Event::PointerMoved(at)], |ui| app.both(ui));
         frame(&ctx, vec![button(true)], |ui| app.both(ui));
-        app.refusal = Some(Refusal {
-            text: String::new(),
-            focus_pending: true,
-        });
+        app.quit_question = Some(question(String::new(), true));
         frame(&ctx, vec![button(false)], |ui| app.both(ui));
         assert_eq!(control.requests(), 0, "{state:?}");
         assert!(asked.borrow().is_empty(), "{state:?}");
@@ -12529,7 +14778,7 @@ fn a_pending_access_whose_wait_runs_out_draws_the_access_step_without_progress()
     let script = ScriptedAccess::new(Access::Pending);
     let (mut app, starts) = stepped(&ctx, &script);
     driver_on(&ctx, &mut app, DriverSetup::Unknown, None);
-    let begun = Instant::now();
+    let begun = rig_now();
     let tree = pass_of(&ctx, &mut app);
     assert!(shows_id(&app, &tree, CHECKING));
     logic_at(
@@ -12594,7 +14843,7 @@ fn a_camera_never_listed_leaves_checking_after_its_bound_and_shows_the_start_err
         "the clock ran under a held gate"
     );
     control.set_may_open(true);
-    let begun = Instant::now();
+    let begun = rig_now();
     pass_of(&ctx, &mut app);
     logic_at(&ctx, &mut app, Some(true), begun + Duration::from_secs(29));
     let tree = pass_of(&ctx, &mut app);
@@ -12624,7 +14873,7 @@ fn a_camera_never_listed_leaves_checking_after_its_bound_and_shows_the_start_err
 fn a_settle_after_the_limit_restarts_the_clock() {
     let ctx = themed();
     let (mut app, control, starts) = driven(&ctx, DriverSetup::Unknown, None);
-    let begun = Instant::now();
+    let begun = rig_now();
     pass_of(&ctx, &mut app);
     let tree = pass_at(&ctx, &mut app, begun + Duration::from_secs(31));
     assert!(shows_main(&app, &tree), "past the limit");
@@ -12690,7 +14939,7 @@ fn absent_and_unsettled() -> (Reading, FakeDriverSetup) {
 #[test]
 fn an_unsettled_state_that_never_settles_shows_the_missing_row_after_the_bound() {
     let (mut run, _control) = absent_and_unsettled();
-    let begun = Instant::now();
+    let begun = rig_now();
     // Held: the live covered picture, with no first-run sentence.
     let tree = drawn_delivering(&mut run, covered_and_drawn);
     assert!(!has_guide(&run.app, &tree), "the guide under the hold");
@@ -12890,7 +15139,7 @@ fn the_unsettled_limit_does_not_run_under_a_held_gate() {
     let ctx = themed();
     let (mut app, control, starts) = driven(&ctx, DriverSetup::NotRequested, None);
     control.set_may_open(false);
-    let begun = Instant::now();
+    let begun = rig_now();
     let tree = pass_at(&ctx, &mut app, begun);
     assert!(shows_id(&app, &tree, INSTALL_TITLE));
     let held = begun + UNSETTLED_LIMIT + Duration::from_secs(1);
@@ -12911,7 +15160,7 @@ fn the_unsettled_limit_does_not_run_under_a_held_gate() {
 fn the_unsettled_limit_runs_once_the_gate_is_open() {
     let ctx = themed();
     let (mut app, _, starts) = driven(&ctx, DriverSetup::Unknown, None);
-    let begun = Instant::now();
+    let begun = rig_now();
     pass_at(&ctx, &mut app, begun);
     let tree = pass_at(
         &ctx,
@@ -12931,7 +15180,7 @@ fn a_long_wait_on_install_does_not_skip_finding() {
     let ctx = themed();
     let (mut app, control, starts) = driven(&ctx, DriverSetup::NotRequested, None);
     control.set_may_open(false);
-    let begun = Instant::now();
+    let begun = rig_now();
     pass_at(&ctx, &mut app, begun);
     let tree = pass_at(&ctx, &mut app, begun + Duration::from_secs(31));
     assert!(shows_id(&app, &tree, INSTALL_TITLE));
@@ -12948,7 +15197,7 @@ fn a_long_wait_on_install_does_not_skip_finding() {
 fn finding_is_kept_through_confirm_and_settle() {
     let ctx = themed();
     let (mut app, _, starts) = driven(&ctx, DriverSetup::Finding, None);
-    let begun = Instant::now();
+    let begun = rig_now();
     let tree = pass_at(&ctx, &mut app, begun);
     assert!(shows_id(&app, &tree, FINDING_TITLE));
     assert!(shows_id(&app, &tree, "setup-progress-1"));
@@ -12970,7 +15219,7 @@ fn finding_gives_way_after_its_limit() {
     for listed in [None, UNLISTED] {
         let ctx = themed();
         let (mut app, _, starts) = driven(&ctx, DriverSetup::Finding, listed);
-        let begun = Instant::now();
+        let begun = rig_now();
         pass_at(&ctx, &mut app, begun);
         let past = begun + FINDING_LIMIT + Duration::from_secs(1);
         let tree = pass_at(&ctx, &mut app, past);
@@ -12996,7 +15245,7 @@ fn finding_gives_way_after_its_limit() {
 fn time_unsettled_before_finding_does_not_count_against_it() {
     let ctx = themed();
     let (mut app, control, _) = driven(&ctx, DriverSetup::Unknown, None);
-    let begun = Instant::now();
+    let begun = rig_now();
     pass_at(&ctx, &mut app, begun);
     let tree = pass_at(&ctx, &mut app, begun + Duration::from_secs(29));
     assert!(shows_id(&app, &tree, CHECKING));
@@ -13031,7 +15280,7 @@ fn time_unsettled_before_finding_does_not_count_against_it() {
 fn leaving_finding_starts_the_clock_again() {
     let ctx = themed();
     let (mut app, control, starts) = driven(&ctx, DriverSetup::Finding, UNLISTED);
-    let begun = Instant::now();
+    let begun = rig_now();
     pass_at(&ctx, &mut app, begun);
     let tree = pass_at(&ctx, &mut app, begun + Duration::from_secs(40));
     assert!(shows_id(&app, &tree, FINDING_TITLE));
@@ -13065,7 +15314,7 @@ fn rereads_over_ten_seconds(
     let ctx = themed();
     let (mut app, control, _) = driven(&ctx, state, listed);
     control.set_may_open(!held);
-    let begun = Instant::now();
+    let begun = rig_now();
     pass_at(&ctx, &mut app, begun);
     prepare(&ctx, &mut app);
     let base = control.refreshes();
@@ -13203,7 +15452,7 @@ fn bar_views(system: System) -> Vec<(&'static str, Tree)> {
             (&strings, &english_start()),
             Screen::Settings,
             &covered_facts(),
-            (&UserSettings::default(), None, true, Covering::On),
+            (&UserSettings::default(), None, true, None, Covering::On),
             None,
         );
     });
@@ -13373,10 +15622,14 @@ struct ScriptedUpdates {
     reads: Rc<Cell<(usize, usize)>>,
     /// What the last verified check found, read with the state.
     found: Rc<RefCell<Option<crate::updater::Found>>>,
+    /// The handle's unasked check as the seam reports it: `None` by the
+    /// verdict (macOS's), `Some` fixed for the run (`platform::unasked_by`).
+    unasked: Rc<Cell<Option<bool>>>,
 }
 
 impl ScriptedUpdates {
-    /// Offered the automatic check, its verdict pending.
+    /// Offered the automatic check, its verdict pending, its unasked check
+    /// decided by the verdict.
     fn new(state: UpdateState) -> ScriptedUpdates {
         ScriptedUpdates {
             run: Rc::new(RefCell::new((state, 0))),
@@ -13386,6 +15639,7 @@ impl ScriptedUpdates {
             verdict: Rc::default(),
             reads: Rc::default(),
             found: Rc::default(),
+            unasked: Rc::default(),
         }
     }
 
@@ -13416,6 +15670,10 @@ impl ScriptedUpdates {
                 verdict.borrow().clone()
             }),
             set_wake: Box::new(move |given| *wake.borrow_mut() = Some(given)),
+            unasked_fixed: {
+                let unasked = Rc::clone(&self.unasked);
+                Box::new(move || unasked.get())
+            },
         }
     }
 
@@ -13429,10 +15687,11 @@ impl ScriptedUpdates {
     fn answer(&self, trigger: Trigger, setting_on: bool) -> crate::updater::Asked {
         use crate::updater::{Asked, Automatic, may_check};
         self.asked.borrow_mut().push((trigger, setting_on));
+        let by_verdict = matches!(*self.verdict.borrow(), SelfVerdict::Passed { .. });
         let automatic = Automatic {
             offered: self.offered.get(),
             setting_on,
-            passed: matches!(*self.verdict.borrow(), SelfVerdict::Passed { .. }),
+            passed: self.unasked.get().unwrap_or(by_verdict),
         };
         if !may_check(trigger, automatic) {
             return Asked::Refused;
@@ -13515,7 +15774,9 @@ impl ScriptedUpdates {
 }
 
 /// An app on 버전 on `system` in `locale` over a scripted check in
-/// `state`, its wake given as `run` gives it, after one drawn pass.
+/// `state` whose unasked check answers as the system's handle would
+/// ([`seam_unasked`]), its wake given as `run` gives it, after one drawn
+/// pass.
 fn version_updating(
     system: System,
     locale: Locale,
@@ -13525,6 +15786,7 @@ fn version_updating(
     let mut app = app(system);
     app.strings = Strings::for_system(locale, system);
     let script = ScriptedUpdates::new(state);
+    script.unasked.set(seam_unasked(system));
     app.updates = script.seam();
     (app.updates.set_wake)(Arc::from(waker(&ctx)));
     app.set_screen(&ctx, Screen::Version);
@@ -13687,7 +15949,11 @@ fn version_over_the_products_keys_shows_the_idle_update_row() {
     for system in SYSTEMS {
         for locale in [Locale::En, Locale::Ko] {
             let (ctx, mut app) = on_screen(Screen::Version, system, locale);
-            app.updates = UpdateSeam::of(UpdateHandle::new(false));
+            app.updates = UpdateSeam::of(UpdateHandle::new(
+                false,
+                None,
+                crate::updater::Unasked::BySelfCheck,
+            ));
             let product = pass_of(&ctx, &mut app);
             check_button(&product, &app);
             for text in every_result_text(&app) {
@@ -13701,6 +15967,70 @@ fn version_over_the_products_keys_shows_the_idle_update_row() {
                 "{system:?} {locale:?}"
             );
         }
+    }
+}
+
+/// An app on 버전 of Windows, over a check at rest, started with the
+/// installer's outcome `token`, and the sentence that outcome shows.
+fn outcome_app(token: crate::start::Token) -> (egui::Context, App, String) {
+    let (ctx, mut app) = on_screen(Screen::Version, System::Windows, Locale::En);
+    app.updates = UpdateSeam::answering(UpdateState::Idle);
+    app.outcome = Some(token);
+    let id = match token {
+        crate::start::Token::Installed => "about-update-outcome-installed",
+        crate::start::Token::InUse => "about-update-outcome-in-use",
+        crate::start::Token::Failed => "about-update-outcome-failed",
+        crate::start::Token::Unknown => "about-update-outcome-unknown",
+    };
+    let sentence = app.strings.update_outcome(id, env!("CARGO_PKG_VERSION"));
+    (ctx, app, sentence)
+}
+
+/// The installer's outcome is said on 버전 from its first drawing until the
+/// screen is left, the window hidden, or either button pressed, and never
+/// again in the run.
+#[test]
+fn a_token_start_shows_its_sentence_once_on_the_version_screen() {
+    use crate::start::Token;
+    for token in [
+        Token::Installed,
+        Token::InUse,
+        Token::Failed,
+        Token::Unknown,
+    ] {
+        let (ctx, mut app, sentence) = outcome_app(token);
+        assert!(
+            pass_of(&ctx, &mut app).texts().contains(&sentence),
+            "{token:?}"
+        );
+        assert!(
+            pass_of(&ctx, &mut app).texts().contains(&sentence),
+            "{token:?}"
+        );
+        app.set_screen(&ctx, Screen::Settings);
+        app.set_screen(&ctx, Screen::Version);
+        assert!(
+            !pass_of(&ctx, &mut app).texts().contains(&sentence),
+            "{token:?}"
+        );
+    }
+    let (ctx, mut app, sentence) = outcome_app(Token::Installed);
+    assert!(sentence.contains(env!("CARGO_PKG_VERSION")), "{sentence}");
+    assert!(pass_of(&ctx, &mut app).texts().contains(&sentence));
+    app.hide(&ctx);
+    app.show_window(&ctx);
+    assert!(!pass_of(&ctx, &mut app).texts().contains(&sentence));
+    for action in [AboutAction::CheckForUpdates, AboutAction::InstallNow] {
+        let (ctx, mut app, sentence) = outcome_app(Token::Failed);
+        assert!(
+            pass_of(&ctx, &mut app).texts().contains(&sentence),
+            "{action:?}"
+        );
+        app.take_about(&ctx, action);
+        assert!(
+            !pass_of(&ctx, &mut app).texts().contains(&sentence),
+            "{action:?}"
+        );
     }
 }
 
@@ -13944,7 +16274,7 @@ fn nothing_is_asked_under_a_dialog() {
     frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     assert_eq!(script.asks(), 0, "the dialog's pass");
     // A click on the button while the dialog is open.
     shown_twice(&run.ctx, |ui| run.app.both(ui));
@@ -13952,11 +16282,11 @@ fn nothing_is_asked_under_a_dialog() {
     assert_eq!(script.asks(), 0, "a click");
     // Enter on the focused button in the pass the dialog opens, then while
     // it is open.
-    run.app.refusal = None;
+    run.app.quit_question = None;
     tab_to(&run.ctx, &mut run.app, &name);
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     assert_eq!(script.asks(), 0, "Enter, the dialog's pass");
     frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
     assert_eq!(script.asks(), 0, "Enter");
@@ -14039,14 +16369,19 @@ fn each_result_shows_its_line() {
 /// the update sentence, or with a newer release below the releases row.
 #[test]
 fn the_version_screen_ends_with_the_update_block() {
-    for system in SYSTEMS {
+    let seams = SYSTEMS
+        .map(|system| (system, seam_unasked(system)))
+        .into_iter()
+        .chain([(System::Windows, Some(false))]);
+    for (system, unasked) in seams {
         for is_newer in [false, true] {
             let (ctx, mut app, script) = version_updating(system, Locale::En, UpdateState::Idle);
+            script.unasked.set(unasked);
             if is_newer {
                 click_check(&ctx, &mut app);
                 script.set(newer());
             }
-            let case = format!("{system:?} newer: {is_newer}");
+            let case = format!("{system:?} {unasked:?} newer: {is_newer}");
             let tree = pass_of(&ctx, &mut app);
             for text in licences_texts(&app) {
                 let all = tree.nodes.iter().filter(|node| shows(node, &text)).count();
@@ -14054,6 +16389,8 @@ fn the_version_screen_ends_with_the_update_block() {
             }
             let last = if is_newer {
                 bounds(showing(&tree, info_view::RELEASES_SHOWN).expect("no releases"))
+            } else if shows_not_automatic(&app) {
+                label_bounds(&tree, &app.strings.label("about-update-not-automatic"))
             } else {
                 label_bounds(&tree, &shown_sentence(&app))
             };
@@ -14065,6 +16402,92 @@ fn the_version_screen_ends_with_the_update_block() {
                 .collect();
             assert!(below.is_empty(), "{case}: below the block: {below:?}");
         }
+    }
+    // A copy that cannot update itself: with nothing newer, its line is the
+    // block's last.
+    let (ctx, mut app, _script) = version_placed(elsewhere());
+    let tree = pass_of(&ctx, &mut app);
+    let last = label_bounds(&tree, &cannot_here(&app));
+    let below: Vec<&Node> = tree
+        .nodes
+        .iter()
+        .filter(|node| bounds(node).top() >= last.bottom() - 0.5)
+        .collect();
+    assert!(
+        below.is_empty(),
+        "cannot update: below the block: {below:?}"
+    );
+}
+
+/// 버전 of a copy on a Mac offered the update whose check at start passed
+/// and whose place was read as `place`, after the visit's first pass.
+fn version_placed(place: Place) -> (egui::Context, App, ScriptedUpdates) {
+    let (ctx, mut app, script) = following(Host::MacOffered, passed_verdict(), Some(place));
+    logic_shown(&ctx, &mut app, 2);
+    app.set_screen(&ctx, Screen::Version);
+    pass_of(&ctx, &mut app);
+    (ctx, app, script)
+}
+
+/// The Version screen's line that this copy cannot update itself, with
+/// what to do.
+fn cannot_here(app: &App) -> String {
+    app.strings.label("about-update-cannot-here")
+}
+
+/// The line stands for as long as the place rule fails, whatever the
+/// check shows, whether the setting is on, and whether the main screen's
+/// strip was closed; never for `/Applications/Garim.app`.
+#[test]
+fn the_version_line_stands_while_checking_after_a_failed_check_and_with_the_setting_off() {
+    let looks = [
+        UpdateState::Idle,
+        UpdateState::Checking,
+        UpdateState::UpToDate,
+        UpdateState::Failed(FailureKind::Timeout),
+        newer(),
+    ];
+    for setting in [AutoUpdate::On, AutoUpdate::Off] {
+        let (ctx, mut app, script) = version_placed(elsewhere());
+        app.saved.user.auto_update = setting;
+        let line = cannot_here(&app);
+        for look in looks.clone() {
+            script.set(look.clone());
+            let tree = pass_of(&ctx, &mut app);
+            let count = lines_showing(&tree, &line).len();
+            assert_eq!(count, 1, "{setting:?} {look:?}");
+        }
+        app.cannot_update_closed = true;
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(lines_showing(&tree, &line).len(), 1, "after the close");
+    }
+    let (ctx, mut app, script) = version_placed(in_applications());
+    let line = cannot_here(&app);
+    for look in looks {
+        script.set(look.clone());
+        let tree = pass_of(&ctx, &mut app);
+        assert!(!tree.texts().contains(&line), "{look:?}");
+    }
+}
+
+/// With a newer version found the slot says that there is one and that
+/// this copy cannot install it; what to do stands in the line above it,
+/// and no button offers an install.
+#[test]
+fn with_a_newer_version_the_slot_says_this_copy_cannot_install_and_the_remedy_stands_above() {
+    for locale in [Locale::En, Locale::Ko] {
+        let (ctx, mut app, script) = version_placed(elsewhere());
+        app.strings = Strings::for_system(locale, System::Macos);
+        script.find(found("0.2.0", true));
+        logic_shown(&ctx, &mut app, 1);
+        let tree = pass_of(&ctx, &mut app);
+        let not_here = InstallShown::NotHere(InstallNotHere::NotInApplications, newer_version());
+        assert_eq!(app.install_shown, not_here, "{locale:?}");
+        let id = "about-install-not-this-copy";
+        let slot = label_bounds(&tree, &app.strings.install_line(id, &newer_version()));
+        let remedy = label_bounds(&tree, &cannot_here(&app));
+        assert!(remedy.bottom() <= slot.top() + 0.5, "{locale:?}");
+        assert!(install_button(&tree, &app).is_none(), "{locale:?}");
     }
 }
 
@@ -14187,7 +16610,7 @@ fn an_answer_that_arrived_while_away_is_shown_on_return() {
     }
 }
 
-/// Under the refused Quit's dialog 버전 stays drawn: the result stays, and
+/// Under the quit question 버전 stays drawn: the result stays, and
 /// no pass changes its node or its live setting.
 #[test]
 fn a_result_stays_under_a_dialog() {
@@ -14202,7 +16625,7 @@ fn a_result_stays_under_a_dialog() {
     assert_eq!(before.1, Some(Live::Polite));
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     assert_eq!(
         the_line(&tree, &run.app, &latest),
         before,
@@ -14214,7 +16637,7 @@ fn a_result_stays_under_a_dialog() {
         before,
         "under the dialog"
     );
-    run.app.refusal = None;
+    run.app.quit_question = None;
     let tree = pass_of(&run.ctx, &mut run.app);
     assert_eq!(
         the_line(&tree, &run.app, &latest),
@@ -14737,10 +17160,41 @@ fn every_update_state_fits_in_every_language() {
     }
 }
 
-/// The sentence under 지금 확인 that `app` shows over a rig whose verdict
-/// is pending: the automatic one on macOS with the setting on.
+/// The unasked check a scripted seam of `system` answers, as the product's
+/// handle there would for an installed release build: macOS by its verdict
+/// (`None`), Windows fixed on (`Some(true)`), Linux fixed off.
+fn seam_unasked(system: System) -> Option<bool> {
+    match system {
+        System::Macos => None,
+        System::Windows => Some(true),
+        System::Linux => Some(false),
+    }
+}
+
+/// Whether `app`'s seam, as it answers now, lets Garim check by itself
+/// with the setting on: its fixed answer, or else a verdict not off.
+fn seam_checks_by_itself(app: &App) -> bool {
+    (app.updates.unasked_fixed)()
+        .unwrap_or_else(|| !matches!((app.updates.verdict)(), SelfVerdict::Off(_)))
+}
+
+/// Whether the automatic check is in effect for `app`: the system offers
+/// the setting (macOS, Windows) and it is on.
+fn setting_in_effect(app: &App) -> bool {
+    app.system != System::Linux && app.saved.user.auto_update == AutoUpdate::On
+}
+
+/// Whether `app` shows the line "does not check by itself" under the
+/// sentence: the setting in effect and the seam not checking by itself.
+fn shows_not_automatic(app: &App) -> bool {
+    setting_in_effect(app) && !seam_checks_by_itself(app)
+}
+
+/// The sentence under 지금 확인 that `app` shows, by the seam's answer:
+/// the automatic one with the setting in effect and the seam checking by
+/// itself.
 fn shown_sentence(app: &App) -> String {
-    let automatic = app.system == System::Macos && app.saved.user.auto_update == AutoUpdate::On;
+    let automatic = setting_in_effect(app) && seam_checks_by_itself(app);
     app.strings.label(if automatic {
         "about-update-sentence-automatic"
     } else {
@@ -14748,11 +17202,14 @@ fn shown_sentence(app: &App) -> String {
     })
 }
 
-/// 버전's sentence and the line under it: the automatic sentence on macOS
-/// with the setting on and a verdict passed or pending; today's sentence
-/// otherwise, with the line "does not check by itself" under it on macOS
-/// with the setting on and a verdict off. The button is described by the
-/// sentence shown.
+/// 버전's sentence and the line under it, as each system's handle answers
+/// (macOS by its verdict; Windows fixed: on for an installed release
+/// build, off for a copy elsewhere or a debug build; Linux off): the
+/// automatic sentence where the system offers the setting (macOS, Windows)
+/// with it on and the copy checks by itself (on macOS a verdict passed or
+/// pending); today's sentence otherwise, with the line "does not check by
+/// itself" under it there with the setting on and the copy not checking by
+/// itself. The button is described by the sentence shown.
 #[test]
 fn the_sentence_follows_the_setting_the_system_and_the_verdict() {
     let verdicts = [
@@ -14761,18 +17218,23 @@ fn the_sentence_follows_the_setting_the_system_and_the_verdict() {
         SelfVerdict::Off(SelfOff::NoTeamEntry),
         SelfVerdict::Off(SelfOff::Bundle(-67062)),
     ];
-    for system in SYSTEMS {
+    let seams = SYSTEMS
+        .map(|system| (system, seam_unasked(system)))
+        .into_iter()
+        .chain([(System::Windows, Some(false))]);
+    for (system, unasked) in seams {
         for locale in [Locale::En, Locale::Ko] {
             for setting in [AutoUpdate::On, AutoUpdate::Off] {
                 for verdict in &verdicts {
-                    let case = format!("{system:?} {locale:?} {setting:?} {verdict:?}");
+                    let case = format!("{system:?} {unasked:?} {locale:?} {setting:?} {verdict:?}");
                     let (ctx, mut app, script) =
                         version_updating(system, locale, UpdateState::Idle);
                     app.saved.user.auto_update = setting;
                     script.set_verdict(verdict.clone());
+                    script.unasked.set(unasked);
                     let tree = pass_of(&ctx, &mut app);
-                    let on = system == System::Macos && setting == AutoUpdate::On;
-                    let off = matches!(verdict, SelfVerdict::Off(_));
+                    let on = system != System::Linux && setting == AutoUpdate::On;
+                    let off = unasked.map_or(matches!(verdict, SelfVerdict::Off(_)), |b| !b);
                     let (sentence, other) = if on && !off {
                         ("about-update-sentence-automatic", "about-update-sentence")
                     } else {
@@ -15000,7 +17462,7 @@ impl Clocks {
     fn new() -> Clocks {
         let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         Clocks {
-            now: (Instant::now(), wall),
+            now: (rig_now(), wall),
         }
     }
 }
@@ -15116,13 +17578,11 @@ fn no_scheduled_ask_reaches_the_seam_while_the_setting_is_off() {
 }
 
 #[test]
-fn no_scheduled_ask_reaches_the_seam_off_macos() {
-    for system in [System::Windows, System::Linux] {
-        let (mut app, script, mut clocks) = scheduled(system, true);
-        assert!(app.schedule.is_none(), "{system:?}: a schedule");
-        logic_passes(&mut app, &mut clocks, 3 * DAY_MINUTES, MINUTE);
-        assert_eq!(script.asks(), 0, "{system:?}");
-    }
+fn no_scheduled_ask_reaches_the_seam_on_linux() {
+    let (mut app, script, mut clocks) = scheduled(System::Linux, true);
+    assert!(app.schedule.is_none(), "a schedule");
+    logic_passes(&mut app, &mut clocks, 3 * DAY_MINUTES, MINUTE);
+    assert_eq!(script.asks(), 0);
 }
 
 #[test]
@@ -15416,24 +17876,22 @@ fn a_press_passes_the_live_setting() {
         script.finish(UpdateState::UpToDate);
         app.saved.user.auto_update = AutoUpdate::Off;
         app.take_about(&ctx, AboutAction::CheckForUpdates);
-        let macos = system == System::Macos;
-        let expected = [(Trigger::Press, macos), (Trigger::Press, false)];
+        let offered = system != System::Linux;
+        let expected = [(Trigger::Press, offered), (Trigger::Press, false)];
         assert_eq!(*script.asked.borrow(), expected, "{system:?}");
     }
 }
 
 #[test]
-fn choosing_on_off_macos_changes_nothing_but_the_stored_setting() {
-    for system in [System::Windows, System::Linux] {
-        let (mut app, script, mut clocks) = scheduled(system, false);
-        for on in [true, false, true] {
-            app.saved.user.auto_update = auto_update(on);
-            logic_passes(&mut app, &mut clocks, DAY_MINUTES, MINUTE);
-            assert!(app.schedule.is_none(), "{system:?}");
-        }
-        assert_eq!(script.asks(), 0, "{system:?}");
-        assert_eq!(app.saved.user.auto_update, AutoUpdate::On, "{system:?}");
+fn choosing_on_linux_changes_nothing_but_the_stored_setting() {
+    let (mut app, script, mut clocks) = scheduled(System::Linux, false);
+    for on in [true, false, true] {
+        app.saved.user.auto_update = auto_update(on);
+        logic_passes(&mut app, &mut clocks, DAY_MINUTES, MINUTE);
+        assert!(app.schedule.is_none());
     }
+    assert_eq!(script.asks(), 0);
+    assert_eq!(app.saved.user.auto_update, AutoUpdate::On);
 }
 
 #[test]
@@ -15445,7 +17903,7 @@ fn take_updates_makes_a_schedule_only_where_offered() {
         app.take_updates(script.seam(), Arc::new(|| {}));
         assert_eq!(
             app.schedule.is_some(),
-            system == System::Macos,
+            system != System::Linux,
             "{system:?}"
         );
     }
@@ -15461,9 +17919,119 @@ fn take_updates_makes_none_over_an_unavailable_seam() {
     assert!(app.schedule.is_none());
 }
 
-/// Settings draws the 자동 업데이트 group on macOS only, whatever is stored.
+/// On Windows the run's schedule is made and asks only for a copy that may
+/// check unasked: the handle's fixed answer (`platform::unasked_by`, from
+/// the copy's place and the build), read through the seam, whatever the
+/// verdict. Built in `run`'s order: the seam taken first, the copy's two
+/// facts set after it.
 #[test]
-fn the_auto_update_group_shows_on_macos_only() {
+fn on_windows_the_schedule_asks_only_where_unasked_is_allowed() {
+    use crate::updater::Unasked;
+    for in_place in [false, true] {
+        for release in [false, true] {
+            let at = (in_place, release);
+            let mut app = app(System::Windows);
+            app.saved.user.auto_update = AutoUpdate::On;
+            let script = ScriptedUpdates::new(UpdateState::Idle);
+            script.set_verdict(passed_verdict());
+            script.unasked.set(
+                match platform::unasked_by(System::Windows, in_place, release) {
+                    Unasked::BySelfCheck => None,
+                    Unasked::Fixed(allowed) => Some(allowed),
+                },
+            );
+            app.take_updates(script.seam(), Arc::new(|| {}));
+            app.release = release;
+            app.in_place = in_place;
+            assert!(app.schedule.is_some(), "{at:?}");
+            app.fraction = Box::new(|| 0.5);
+            let mut clocks = Clocks::new();
+            schedule_at(&mut app, clocks.now);
+            logic_passes(&mut app, &mut clocks, 3 * DAY_MINUTES, MINUTE);
+            let asked = script.scheduled_asks() > 0;
+            assert_eq!(asked, in_place && release, "{at:?}");
+        }
+    }
+}
+
+/// A Windows copy that may not check unasked is told so on 버전, the
+/// setting on; one that may is told Garim checks by itself.
+#[test]
+fn a_windows_copy_elsewhere_is_not_told_garim_checks_by_itself() {
+    let mut app = app(System::Windows);
+    app.saved.user.auto_update = AutoUpdate::On;
+    let script = ScriptedUpdates::new(UpdateState::Idle);
+    script.unasked.set(Some(false));
+    app.take_updates(script.seam(), Arc::new(|| {}));
+    app.read_updates();
+    assert_eq!(app.update_note(), UpdateNote::NotByItself);
+    script.unasked.set(Some(true));
+    app.read_updates();
+    assert_eq!(app.update_note(), UpdateNote::Automatic);
+}
+
+/// On macOS the note follows the verdict: a pending one still says Garim
+/// checks by itself, an off one that it does not.
+#[test]
+fn on_macos_a_pending_verdict_still_says_garim_checks() {
+    let mut app = app(System::Macos);
+    app.saved.user.auto_update = AutoUpdate::On;
+    let script = ScriptedUpdates::new(UpdateState::Idle);
+    app.take_updates(script.seam(), Arc::new(|| {}));
+    app.read_updates();
+    assert_eq!(app.update_note(), UpdateNote::Automatic);
+    script.set_verdict(SelfVerdict::Off(SelfOff::NoTeamEntry));
+    app.read_updates();
+    assert_eq!(app.update_note(), UpdateNote::NotByItself);
+}
+
+/// The sentence of how Garim updates by itself is drawn under the 자동
+/// 업데이트 group, in English and Korean, only where it is true: on
+/// Windows, for a copy whose handle may check unasked (an installed release
+/// build, the seam's `Some(true)`). A Windows copy that may not (`Some(false)`),
+/// macOS and Linux draw it nowhere.
+#[test]
+fn the_windows_note_is_drawn_under_the_auto_update_group_and_nowhere_else() {
+    use crate::window::settings_view::AUTO_UPDATE_NOTE_ID;
+    let cases = [
+        (System::Macos, None),
+        (System::Windows, Some(true)),
+        (System::Windows, Some(false)),
+        (System::Linux, Some(false)),
+    ];
+    for (system, unasked) in cases {
+        for locale in [Locale::En, Locale::Ko] {
+            let case = format!("{system:?} {unasked:?} {locale:?}");
+            let ctx = themed();
+            let mut app = app(system);
+            app.strings = Strings::for_system(locale, system);
+            let script = ScriptedUpdates::new(UpdateState::Idle);
+            script.unasked.set(unasked);
+            app.take_updates(script.seam(), Arc::new(|| {}));
+            app.set_screen(&ctx, Screen::Settings);
+            let note = app.strings.label(AUTO_UPDATE_NOTE_ID);
+            let group = app.strings.label("settings-auto-update");
+            let tree = shown_twice(&ctx, |ui| app.both(ui));
+            let notes = lines_showing(&tree, &note);
+            if (system, unasked) != (System::Windows, Some(true)) {
+                assert!(notes.is_empty(), "{case}");
+                continue;
+            }
+            assert_eq!(notes.len(), 1, "{case}");
+            let (_, group_node) = node_of(&tree, Role::RadioGroup, &group).expect("the group");
+            let below = bounds(notes[0].1).top() - bounds(group_node).bottom();
+            assert!(
+                below >= -0.5,
+                "{case}: the note is above the group by {below}"
+            );
+        }
+    }
+}
+
+/// Settings draws the 자동 업데이트 group on macOS and Windows, whatever is
+/// stored; never on Linux.
+#[test]
+fn the_auto_update_group_shows_on_windows() {
     for system in SYSTEMS {
         for stored in [AutoUpdate::On, AutoUpdate::Off] {
             let ctx = themed();
@@ -15476,7 +18044,7 @@ fn the_auto_update_group_shows_on_macos_only() {
                 .nodes
                 .iter()
                 .any(|node| node.role() == Role::RadioGroup && node.label() == Some(&group));
-            assert_eq!(shown, system == System::Macos, "{system:?} {stored:?}");
+            assert_eq!(shown, system != System::Linux, "{system:?} {stored:?}");
         }
     }
 }
@@ -15688,9 +18256,9 @@ fn help_from_a_setup_step_and_back_returns_to_the_step() {
 }
 
 #[test]
-fn help_is_not_opened_under_the_refusal_dialog() {
+fn help_is_not_opened_under_the_quit_question() {
     let mut run = reading();
-    click_as_quit_is_refused(&mut run, "window-help");
+    click_as_quit_asks(&mut run, "window-help");
     assert_eq!(run.app.screen, Screen::Main);
 }
 
@@ -15756,15 +18324,15 @@ fn tray_help_from_version_then_back_goes_to_main() {
 }
 
 #[test]
-fn tray_help_under_the_refusal_keeps_the_dialog_focused() {
+fn tray_help_under_the_quit_question_keeps_the_dialog_focused() {
     let mut run = reading();
     run.quit(Some(true));
     shown_twice(&run.ctx, |ui| run.app.both(ui));
     run.record.borrow_mut().queued.push(TrayEvent::Help);
     let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
     assert_eq!(run.app.screen, Screen::Help);
-    assert!(run.app.refusal.is_some());
-    let ok = run.app.strings.label("tray-quit-refused-ok");
+    assert!(run.app.quit_question.is_some());
+    let ok = run.app.strings.label("tray-quit-ask-keep");
     assert_eq!(focused_name(&tree), Some(ok));
 }
 
@@ -16150,6 +18718,33 @@ fn row_ring(tree: &Tree, row: Rect) -> bool {
     })
 }
 
+/// Every Help message but the page's title has its place: once in
+/// `SECTIONS`, as a heading or a paragraph, in `HELP_IDS`'s order (which of
+/// them a system draws is `shown_on`'s). The drawing tests walk `SECTIONS`
+/// or filter `HELP_IDS` by it, so an id left out of every section would
+/// pass them unseen.
+#[test]
+fn every_help_id_is_placed_once_in_the_sections() {
+    let placed: Vec<&str> = help_view::SECTIONS
+        .iter()
+        .flat_map(|section| {
+            std::iter::once(section.heading).chain(section.paragraphs.iter().copied())
+        })
+        .collect();
+    let listed: Vec<&str> = help_view::HELP_IDS
+        .iter()
+        .copied()
+        .filter(|id| *id != help_view::TITLE_ID)
+        .collect();
+    let distinct: std::collections::BTreeSet<&str> = listed.iter().copied().collect();
+    assert_eq!(
+        distinct.len(),
+        listed.len(),
+        "an id is listed twice: {listed:?}"
+    );
+    assert_eq!(placed, listed);
+}
+
 #[test]
 fn help_shows_its_sections_in_order_in_each_language() {
     let cases = SYSTEMS
@@ -16472,9 +19067,9 @@ fn the_help_region_contains_its_rows_and_open_paragraphs() {
 }
 
 /// Help in the pseudo-locale on a reading app with every row open but the
-/// third, and the first row focused by Tab; then the refused Quit's dialog,
+/// third, and the first row focused by Tab; then the quit question,
 /// which takes the focus. The first row's id.
-fn help_under_the_refusal(run: &mut Reading) -> egui::Id {
+fn help_under_the_quit_question(run: &mut Reading) -> egui::Id {
     run.app.strings = Strings::for_system(Locale::Pseudo, run.app.system);
     run.app.set_screen(&run.ctx, Screen::Help);
     open_every_row(&run.ctx, &mut run.app);
@@ -16484,7 +19079,7 @@ fn help_under_the_refusal(run: &mut Reading) -> egui::Id {
     let row = run.ctx.memory(|memory| memory.focused()).expect("no focus");
     run.quit(Some(true));
     shown_twice(&run.ctx, |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     row
 }
 
@@ -16502,18 +19097,18 @@ fn key_on_a_row_under_the_dialog(run: &mut Reading, row: egui::Id, pressed: Key)
     run.ctx.memory_mut(|memory| memory.request_focus(row));
     assert_eq!(run.ctx.memory(|memory| memory.focused()), Some(row));
     assert!(
-        run.app.refusal.is_some(),
+        run.app.quit_question.is_some(),
         "the dialog went before {pressed:?}"
     );
     key_then_settle(&run.ctx, &mut run.app, key(pressed))
 }
 
-/// With a row focused under the refused Quit's dialog, Page Down scrolls
+/// With a row focused under the quit question, Page Down scrolls
 /// nothing behind it.
 #[test]
-fn keys_under_the_refusal_do_not_scroll_help() {
+fn keys_under_the_quit_question_do_not_scroll_help() {
     let mut run = reading();
-    let row = help_under_the_refusal(&mut run);
+    let row = help_under_the_quit_question(&mut run);
     let top = row_rect(&pass_of(&run.ctx, &mut run.app), &run.app, 0).top();
     for _ in 0..2 {
         let tree = key_on_a_row_under_the_dialog(&mut run, row, Key::PageDown);
@@ -16521,7 +19116,7 @@ fn keys_under_the_refusal_do_not_scroll_help() {
     }
 }
 
-/// Under the refused Quit's dialog nothing changes a row. The key half pins
+/// Under the quit question nothing changes a row. The key half pins
 /// a behaviour (egui drops the focus of a row below the dialog before its
 /// press is read, see [`key_on_a_row_under_the_dialog`]), not `asked`'s
 /// guard. The assistive
@@ -16530,10 +19125,10 @@ fn keys_under_the_refusal_do_not_scroll_help() {
 /// measured from the state it found and asserted on its own, so that
 /// every one of them fails without the guard.
 #[test]
-fn under_the_refusal_dialog_no_key_and_no_accessibility_action_toggles_a_row() {
+fn under_the_quit_question_no_key_and_no_accessibility_action_toggles_a_row() {
     use egui::accesskit::Action;
     let mut run = reading();
-    let row = help_under_the_refusal(&mut run);
+    let row = help_under_the_quit_question(&mut run);
     let tree = pass_of(&run.ctx, &mut run.app);
     let states = open_states(&tree, &run.app);
     assert!(!states[2] && states[0] && states[1] && states[3]);
@@ -16858,7 +19453,7 @@ struct Stepped {
 impl Stepped {
     fn new() -> Stepped {
         Stepped {
-            start: Instant::now(),
+            start: rig_now(),
             millis: 0,
         }
     }
@@ -17306,7 +19901,7 @@ fn restarting_on(
         app,
         script,
         driver,
-        start: Instant::now(),
+        start: rig_now(),
     }
 }
 
@@ -18475,7 +21070,7 @@ fn the_window_is_marked_shown_by_each_way_it_appears() {
     reopen.send(()).expect("the notice");
     rig.logic(0, Some(false));
     assert!(rig.app.ever_shown, "the reopen");
-    // `show_window` itself (a refused Quit, a reopen in place).
+    // `show_window` itself (the quit question, a reopen in place).
     let mut rig = unseen_on(DriverSetup::Unknown);
     rig.app.show_window(&rig.ctx);
     assert!(rig.app.ever_shown, "show_window");
@@ -18987,8 +21582,8 @@ impl Restarting {
 }
 
 /// Step 1's button opens the camera extensions' page, once, and nothing
-/// else in the press's pass: no quit, no refusal (a reader is known, which
-/// would refuse a quit), no request of the driver, nothing armed.
+/// else in the press's pass: no quit, no quit question (a reader is known,
+/// so a quit would ask), no request of the driver, nothing armed.
 #[test]
 fn a_press_on_step_one_opens_the_camera_extensions_page_and_nothing_else() {
     let mut rig = restarting_read(true);
@@ -19000,7 +21595,7 @@ fn a_press_on_step_one_opens_the_camera_extensions_page_and_nothing_else() {
     rig.press(OPEN_SETTINGS, 100);
     assert_eq!(*asked.borrow(), [Address::CameraExtensionSettings]);
     assert!(!rig.app.quitting);
-    assert!(rig.app.refusal.is_none());
+    assert!(rig.app.quit_question.is_none());
     assert_eq!(rig.driver.requests(), requests, "a request");
     assert_eq!(rig.driver.refreshes(), refreshes, "a refresh");
     assert_eq!(rig.app.open_after_request, None, "an open armed");
@@ -19233,7 +21828,7 @@ fn a_press_on_step_two_quits_as_the_trays_quit_does() {
     rig.reach_step_two(0);
     rig.press(QUIT_GARIM, 400);
     assert!(rig.app.quitting);
-    assert!(rig.app.refusal.is_none());
+    assert!(rig.app.quit_question.is_none());
     assert!(asked.borrow().is_empty());
 }
 
@@ -19299,23 +21894,64 @@ impl Restarting {
 }
 
 /// The restart rig over a shown app whose loop runs for one known reader
-/// (a tray; the tray's Quit is refused), in `state`; a successor's seam
-/// when `successor`.
+/// (a tray; a quit would cut that reader, so the tray's Quit asks), in
+/// `state`; a successor's seam when `successor`.
 fn restarting_read(successor: bool) -> Restarting {
     let run = reading();
     restarting_on(run.ctx, run.app, DriverSetup::ApprovedNotVisible, successor)
 }
 
 #[test]
-fn a_press_while_quit_is_refused_shows_the_refusal_dialog() {
+fn the_restart_press_with_a_reader_asks_the_quit_question() {
     let mut rig = restarting_read(false);
     rig.drawn(0);
-    assert_eq!(rig.step(), SCREEN_3, "the premise: a reader, quit refused");
+    assert_eq!(
+        rig.step(),
+        SCREEN_3,
+        "the premise: a reader a quit would cut"
+    );
     rig.press(RESTART_BUTTON, 100);
-    assert!(rig.app.refusal.is_some(), "the refusal dialog");
+    assert!(rig.app.quit_question.is_some(), "no question");
     assert_eq!(rig.app.attempt, Attempt::None);
     assert_eq!(rig.script.releases(), 0);
     assert_eq!(rig.script.launches(), 0);
+}
+
+/// "Quit anyway" after the restart press quits Garim and launches no new
+/// one: a pressed restart cannot be carried out while an app reads.
+#[test]
+fn quit_anyway_after_it_quits_and_asks_no_launch() {
+    let mut rig = restarting_read(false);
+    rig.drawn(0);
+    rig.press(RESTART_BUTTON, 100);
+    let start = rig.at(200);
+    let sent = quit_anyway(&rig.ctx, &mut rig.app, start);
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(rig.app.quitting);
+    assert_eq!(rig.app.attempt, Attempt::None);
+    assert_eq!(rig.script.releases(), 0);
+    assert_eq!(rig.script.launches(), 0);
+}
+
+/// With a reader known and a loop running, the automatic restart asks on
+/// every pass and never gives up: past the hold limit no attempt failed,
+/// nothing was launched and no quit question was raised. A caller that
+/// read the rule the wrong way round would hold for the living loop and
+/// end in `Attempt::Failed` past the limit.
+#[test]
+fn the_automatic_restart_with_a_reader_asks_and_never_gives_up() {
+    let mut rig = restarting_read(false);
+    rig.drawn(0);
+    assert!(rig.app.screen.main_like(), "the premise: the main screen");
+    assert_eq!(rig.app.frontmost_now, Frontmost::Clear, "the premise");
+    assert!(!rig.app.hidden, "the premise: the window is shown");
+    for ms in (100..=5_200).step_by(100) {
+        rig.drawn(ms);
+        assert_eq!(rig.app.restart, Restart::Ask, "at {ms} ms");
+    }
+    assert_eq!(rig.app.attempt, Attempt::None);
+    assert_eq!(rig.script.launches(), 0);
+    assert!(rig.app.quit_question.is_none(), "no question");
 }
 
 /// A demand the window made on the pass before (its lease stands until
@@ -19485,10 +22121,9 @@ fn a_failure_after_a_close_request_shows_a_window_that_draws() {
 }
 
 /// "가림 종료" on screens 4 (at its second step) and 5 is the tray's Quit:
-/// refused while an application reads Garim Camera, with the refusal
-/// dialog.
+/// it asks first while an application reads Garim Camera.
 #[test]
-fn quit_on_the_restart_failure_screens_is_refused_while_a_reader_is_known() {
+fn quit_on_the_restart_failure_screens_is_asked_while_a_reader_is_known() {
     for successor in [true, false] {
         let mut rig = restarting_read(successor);
         rig.app.layout = SettingsLayout::SequoiaOrLater;
@@ -19506,14 +22141,14 @@ fn quit_on_the_restart_failure_screens_is_refused_while_a_reader_is_known() {
         assert_eq!(rig.step(), Some(SetupStep::Driver(expected)));
         rig.press(QUIT_GARIM, 500);
         assert!(!rig.app.quitting, "{expected:?}");
-        assert!(rig.app.refusal.is_some(), "{expected:?}");
+        assert!(rig.app.quit_question.is_some(), "{expected:?}");
     }
 }
 
-/// Nothing is pressed under the refused Quit's dialog on screens 4 (at its
-/// second step) and 5.
+/// Nothing is pressed under the quit question on screens 4 (at its second
+/// step) and 5.
 #[test]
-fn quit_on_the_restart_failure_screens_is_ignored_under_the_refusal_dialog() {
+fn quit_on_the_restart_failure_screens_is_ignored_under_the_quit_question() {
     for successor in [true, false] {
         let mut rig = if successor {
             let mut rig = still_missing_on(SettingsLayout::SequoiaOrLater);
@@ -19534,10 +22169,7 @@ fn quit_on_the_restart_failure_screens_is_ignored_under_the_refusal_dialog() {
         let app = &mut rig.app;
         frame(&rig.ctx, vec![Event::PointerMoved(at)], |ui| app.both(ui));
         frame(&rig.ctx, vec![button(true)], |ui| app.both(ui));
-        app.refusal = Some(Refusal {
-            text: String::new(),
-            focus_pending: true,
-        });
+        app.quit_question = Some(question(String::new(), true));
         frame(&rig.ctx, vec![button(false)], |ui| app.both(ui));
         assert!(!rig.app.quitting, "successor {successor}");
     }
@@ -19794,7 +22426,7 @@ fn starting_on(system: System, update_start: Option<UpdateStart>) -> Starting {
         app,
         tray,
         opacity,
-        start: Instant::now(),
+        start: rig_now(),
     }
 }
 
@@ -20738,7 +23370,7 @@ impl Picking {
             background_picture: picture,
             ..self.app.saved.user
         };
-        self.app.choose(next, Instant::now());
+        self.app.choose(next, rig_now());
     }
 
     /// One logic pass: the worker's results are taken.
@@ -20750,7 +23382,7 @@ impl Picking {
     /// made to try.
     fn keepers_picture(&mut self) -> Option<NonZeroU8> {
         self.app.keeper.not_shown();
-        self.app.keeper.shown(Instant::now());
+        self.app.keeper.shown(rig_now());
         self.starts += 1;
         start_number(&self.app, &self.seen, self.starts)
             .render
@@ -20795,10 +23427,10 @@ fn another_setting_changed_during_a_decode_sends_the_old_picture() {
         colour: Swatch::Blue,
         ..run.app.saved.user
     };
-    run.app.choose(recoloured, Instant::now());
+    run.app.choose(recoloured, rig_now());
     let start = {
         run.app.keeper.not_shown();
-        run.app.keeper.shown(Instant::now());
+        run.app.keeper.shown(rig_now());
         run.starts += 1;
         start_number(&run.app, &run.seen, run.starts)
     };
@@ -20946,14 +23578,14 @@ fn a_setting_change_during_or_after_a_failed_decode_posts_nothing() {
         colour: Swatch::Blue,
         ..run.app.saved.user
     };
-    run.app.choose(blue, Instant::now());
+    run.app.choose(blue, rig_now());
     run.rig.release(BackgroundPicture::CoolLiving);
     run.logic();
     let pink = UserSettings {
         colour: Swatch::Pink,
         ..run.app.saved.user
     };
-    run.app.choose(pink, Instant::now());
+    run.app.choose(pink, rig_now());
     run.logic();
     assert_eq!(run.rig.decodes(), 1);
     assert!(run.rig.calls.try_recv().is_err(), "a second decode began");
@@ -20992,14 +23624,9 @@ fn a_pick_is_saved_by_the_ordinary_rule() {
         Some(scratch.file()),
     );
     run.pick(BackgroundPicture::UnderwaterWindow);
-    logic_at(&run.ctx, &mut run.app, Some(true), Instant::now());
+    logic_at(&run.ctx, &mut run.app, Some(true), rig_now());
     assert_eq!(written(&scratch.file()), None, "written before it stood");
-    logic_at(
-        &run.ctx,
-        &mut run.app,
-        Some(true),
-        Instant::now() + SAVE_AFTER,
-    );
+    logic_at(&run.ctx, &mut run.app, Some(true), rig_now() + SAVE_AFTER);
     let stored = written(&scratch.file()).expect("the file");
     assert_eq!(
         stored.background_picture,
@@ -21121,10 +23748,9 @@ fn two_quick_picks_end_on_the_second_picture_without_further_input() {
         ..under_the_picture()
     };
     run.app
-        .choose(next(BackgroundPicture::CoolLiving), Instant::now());
+        .choose(next(BackgroundPicture::CoolLiving), rig_now());
     rig.began(BackgroundPicture::CoolLiving);
-    run.app
-        .choose(next(BackgroundPicture::WarmDesk), Instant::now());
+    run.app.choose(next(BackgroundPicture::WarmDesk), rig_now());
     rig.finish();
     logic(&run.ctx, &mut run.app, Some(true), false);
     rig.release(BackgroundPicture::WarmDesk);
@@ -21190,10 +23816,10 @@ fn without_pictures_there_is_no_link() {
 }
 
 #[test]
-fn the_link_does_nothing_under_the_refusal() {
+fn the_link_does_nothing_under_the_quit_question() {
     let mut run = reading();
     give_pictures(&mut run.app);
-    click_as_quit_is_refused(&mut run, LINK_ID);
+    click_as_quit_asks(&mut run, LINK_ID);
     assert_eq!(run.app.screen, Screen::Main);
 }
 
@@ -21655,25 +24281,41 @@ fn any_setup_step_sends_the_picker_to_the_main_screen() {
 }
 
 #[test]
-fn a_refusal_on_the_picker_shows_its_dialog() {
+fn a_quit_question_on_the_picker_shows_its_dialog() {
     let mut run = reading();
     give_pictures(&mut run.app);
     run.app.set_screen(&run.ctx, Screen::Picker);
     run.quit(Some(true));
     let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
-    assert!(run.app.refusal.is_some());
+    assert!(run.app.quit_question.is_some());
     assert!(tree.of_role(Role::Dialog).is_some(), "no dialog drawn");
     assert_eq!(run.app.screen, Screen::Picker);
 }
 
+/// The picker over a running loop with no reader: the loop alone keeps
+/// the camera's pace.
 #[test]
 fn the_picker_repaints_at_the_camera_pace() {
-    let ctx = themed();
-    let mut app = with_pictures(System::Macos);
-    on_the_picker(&ctx, &mut app);
-    let seen = repaints(&ctx);
-    pass_of(&ctx, &mut app);
-    assert!(asked(&seen, REPAINT));
+    let mut run = reading_counted(settings(), ReaderCount::Known(0));
+    await_running(&run);
+    give_pictures(&mut run.app);
+    run.app.set_screen(&run.ctx, Screen::Picker);
+    thumbnails_made(&run.ctx, &mut run.app);
+    assert_eq!(pace_after(&run.ctx, &mut run.app), REPAINT);
+    assert_eq!(run.app.screen, Screen::Picker);
+}
+
+/// The picker with no loop, no reader and nothing bare, once every
+/// thumbnail is made, is a still screen.
+#[test]
+fn a_still_picker_asks_for_exactly_the_tray_pace() {
+    let (ctx, mut app) = no_camera_app();
+    give_pictures(&mut app);
+    app.set_screen(&ctx, Screen::Picker);
+    thumbnails_made(&ctx, &mut app);
+    assert_eq!(pace_after(&ctx, &mut app), TRAY_POLL);
+    assert_eq!(app.screen, Screen::Picker);
+    assert_eq!(app.keeper.view().phase, crate::keeper::Phase::Idle);
 }
 
 /// The grid's names, in [`BackgroundPicture::ALL`]'s order, the chosen
@@ -21924,7 +24566,7 @@ fn close_on_the_picker_closes_the_window_as_on_the_main_screen() {
     let mut app = with_pictures(System::Linux);
     app.set_screen(&ctx, Screen::Picker);
     let tree = frame(&ctx, Vec::new(), |ui| {
-        app.draw(ui, now());
+        app.draw(ui, now(), true);
     });
     let label = app.strings.label("window-close");
     let at = bounds(tree.named(&label).expect("no close button")).center();
@@ -22111,7 +24753,7 @@ fn choosing_a_setting_asks_for_another_pass() {
         let seen = repaints(&ctx);
         // No input in this pass, so egui itself asks for nothing.
         frame(&ctx, Vec::new(), |ui| {
-            app.take_settings(ui.ctx(), list, None, Instant::now());
+            app.take_settings(ui.ctx(), list, None, rig_now());
         });
         assert_eq!(asked(&seen, Duration::ZERO), chosen, "{chosen}");
     }
@@ -22474,8 +25116,8 @@ fn a_setup_step_met_on_the_return_drops_the_wish_for_good() {
     }
 }
 
-/// Under the refused Quit's dialog neither Escape nor Back leaves the
-/// picker, and no wish arises. The refusal needs a running loop with a
+/// Under the quit question neither Escape nor Back leaves the
+/// picker, and no wish arises. The question needs a running loop with a
 /// reader, which the test rig builds for macOS only; the dialog's gate
 /// (`App::dialog_open`) is the same on every system.
 #[test]
@@ -22486,7 +25128,7 @@ fn no_return_and_no_wish_under_a_dialog() {
         run.app.set_screen(&run.ctx, Screen::Picker);
         run.quit(Some(true));
         shown_twice(&run.ctx, |ui| run.app.both(ui));
-        assert!(run.app.refusal.is_some(), "{how:?}: no refusal");
+        assert!(run.app.quit_question.is_some(), "{how:?}: no question");
         return_by(&run.ctx, &mut run.app, how);
         assert_eq!(run.app.screen, Screen::Picker, "{how:?}");
         assert!(run.app.return_wish.is_none(), "{how:?}");
@@ -24063,7 +26705,7 @@ fn a_click_on_the_storys_text_neither_takes_nor_drops_the_regions_focus() {
 }
 
 /// Back by Enter on the bar's Back from a screen opened by keyboard, and
-/// the refused Quit's dialog opening before Settings' first pass: the
+/// the quit question opening before Settings' first pass: the
 /// return is dropped, so nothing is focused once the dialog is gone.
 #[test]
 fn the_info_rows_return_is_dropped_under_a_dialog() {
@@ -24080,7 +26722,7 @@ fn the_info_rows_return_is_dropped_under_a_dialog() {
     assert!(run.app.return_wish.is_some(), "premise: no return asked");
     run.record.borrow_mut().queued.push(TrayEvent::Quit);
     pass_of(&run.ctx, &mut run.app);
-    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.quit_question.is_some(), "the Quit did not ask");
     assert!(
         run.app.return_wish.is_none(),
         "the return outlived the dialog"
@@ -24092,7 +26734,7 @@ fn the_info_rows_return_is_dropped_under_a_dialog() {
         Some(row),
         "the row took the focus under the dialog"
     );
-    run.app.refusal = None;
+    run.app.quit_question = None;
     let tree = pass_of(&run.ctx, &mut run.app);
     assert_eq!(focus_of(&tree), None);
 }
@@ -24198,6 +26840,9 @@ fn version_at_the_minimum(system: System, note: UpdateNote) -> (Tree, f32, Vec<S
         install_changes: 0,
         install_live: false,
         leaving_note: false,
+        setup_line: None,
+        outcome: None,
+        cannot_update: false,
     };
     let (tree, strip) = shown_at_the_minimum(system, &strings, &shown);
     let name = strings.label("about-update-check");
@@ -24240,7 +26885,7 @@ fn shown_at_the_minimum(system: System, strings: &Strings, shown: &ResultShown) 
             (strings, &start),
             Screen::Version,
             &facts,
-            (&user, None, true, Covering::On),
+            (&user, None, true, None, Covering::On),
             Some(shown),
         );
     };
@@ -24300,6 +26945,120 @@ fn the_version_screen_reaches_its_last_line_by_keyboard_alone() {
     }
 }
 
+/// [`version_at_the_minimum`]'s case of a copy that cannot update itself:
+/// the automatic note (its sentence is the longest), a newer release whose
+/// slot says this copy cannot install it, and the line that says what to
+/// do. The texts are [`version_at_the_minimum`]'s list with the slot's line
+/// replaced and that line added after the sentence.
+fn cannot_update_at_the_minimum(system: System) -> (Tree, f32, Vec<String>) {
+    let strings = Strings::for_system(Locale::Pseudo, system);
+    let shown = ResultShown {
+        look: UpdateLook::Newer {
+            version: newer_version(),
+            released: "2026-12-31".to_owned(),
+        },
+        presses: 1,
+        finished: 1,
+        live: false,
+        note: UpdateNote::Automatic,
+        install: InstallShown::NotHere(InstallNotHere::NotInApplications, newer_version()),
+        install_presses: 0,
+        install_changes: 0,
+        install_live: false,
+        leaving_note: false,
+        setup_line: None,
+        outcome: None,
+        cannot_update: true,
+    };
+    let (tree, strip) = shown_at_the_minimum(system, &strings, &shown);
+    let lines = vec![
+        strings.label(info_view::VERSION_ID),
+        strings.label("about-update-check"),
+        env!("CARGO_PKG_VERSION").to_owned(),
+        strings.label("about-update-sentence-automatic"),
+        strings.label("about-update-cannot-here"),
+        strings.install_line("about-install-not-this-copy", &newer_version()),
+        strings.label("about-update-releases"),
+        info_view::RELEASES_SHOWN.to_owned(),
+    ];
+    (tree, strip, lines)
+}
+
+/// At the window's minimum size, in the pseudo locale, under the warning
+/// strip, after Tab to 지금 확인: every line of the block of a copy that
+/// cannot update itself, the line that says what to do included, is
+/// painted wholly inside the scroll area's visible rect.
+#[test]
+fn at_the_minimum_window_size_the_block_of_a_copy_that_cannot_update_is_in_view() {
+    // macOS alone: only there is the place read, so only there can the line exist.
+    for system in [System::Macos] {
+        let (tree, strip, lines) = cannot_update_at_the_minimum(system);
+        for text in &lines {
+            let (rect, clip) =
+                painted_at(&tree, text).unwrap_or_else(|| panic!("{system:?}: {text} not painted"));
+            let case = format!(
+                "{system:?} {text}: line {rect:?} (height {}) in clip {clip:?} (height {}), strip {strip}",
+                rect.height(),
+                clip.height()
+            );
+            assert!(clip.top() >= strip - 0.5, "{case}");
+            assert!(rect.top() >= clip.top() - 0.5, "{case}");
+            assert!(rect.bottom() <= clip.bottom() + 0.5, "{case}");
+        }
+    }
+}
+
+/// At the window's minimum size, under the warning strip, after Tab to 지금
+/// 확인, in English and Korean: on Windows the line of a ready file Garim
+/// would announce and start by itself, the longest of the install's lines,
+/// is painted wholly inside the scroll area's visible rect with the rest of
+/// the block (the automatic note's sentence, the longest, and 지금 설치).
+#[test]
+fn at_the_minimum_window_size_the_ready_at_opening_line_is_in_view() {
+    for locale in [Locale::En, Locale::Ko] {
+        let strings = Strings::for_system(locale, System::Windows);
+        let shown = ResultShown {
+            look: UpdateLook::Newer {
+                version: newer_version(),
+                released: "2026-12-31".to_owned(),
+            },
+            presses: 1,
+            finished: 1,
+            live: false,
+            note: UpdateNote::Automatic,
+            install: InstallShown::Ready(newer_version()),
+            install_presses: 0,
+            install_changes: 1,
+            install_live: false,
+            leaving_note: false,
+            setup_line: Some(crate::updater::setup::SetupLine::ReadyAtOpening),
+            outcome: None,
+            cannot_update: false,
+        };
+        let (tree, strip) = shown_at_the_minimum(System::Windows, &strings, &shown);
+        let lines = [
+            strings.label(info_view::VERSION_ID),
+            strings.label("about-update-check"),
+            env!("CARGO_PKG_VERSION").to_owned(),
+            strings.label("about-update-sentence-automatic"),
+            strings.install_line("about-install-ready-at-opening", &newer_version()),
+            strings.label("about-install-now"),
+        ];
+        for text in &lines {
+            let (rect, clip) =
+                painted_at(&tree, text).unwrap_or_else(|| panic!("{locale:?}: {text} not painted"));
+            let case = format!(
+                "{locale:?} {text}: line {rect:?} (height {}) in clip {clip:?} (height {}), strip {strip}",
+                rect.height(),
+                clip.height()
+            );
+            assert!(clip.top() >= strip - 0.5, "{case}");
+            assert!(rect.top() >= clip.top() - 0.5, "{case}");
+            assert!(rect.bottom() <= clip.bottom() + 0.5, "{case}");
+        }
+    }
+}
+
 // What 버전 shows of a newer version's install (ADR-0029): one status line,
 // 지금 설치, and the releases row. Nothing here makes a state: the tests set
 // it as the product's later slice will.
@@ -24353,18 +27112,18 @@ fn install_table(state: InstallShown, note: UpdateNote) -> (&'static str, Option
         InstallShown::NotHere(InstallNotHere::NotThisMac, _) => {
             ("about-install-not-this-mac", None, true)
         }
-        InstallShown::NotHere(InstallNotHere::NotInApplications, _) => {
-            ("about-install-not-applications", None, true)
-        }
         InstallShown::NotHere(InstallNotHere::CameraOff, _) => {
             ("about-install-camera-off", None, true)
         }
         InstallShown::NotHere(InstallNotHere::CannotChange, _) => {
             ("about-install-cannot-change", None, true)
         }
-        InstallShown::NotHere(InstallNotHere::NotThisCopy, _) => {
-            ("about-install-not-this-copy", None, true)
-        }
+        // Outside `/Applications/Garim.app` the slot says only that this
+        // copy cannot install; the line above it says what to do.
+        InstallShown::NotHere(
+            InstallNotHere::NotInApplications | InstallNotHere::NotThisCopy,
+            _,
+        ) => ("about-install-not-this-copy", None, true),
         InstallShown::Offered(_) => ("about-install-offered", Some(true), true),
         InstallShown::Downloading(_) => ("about-install-downloading", None, false),
         InstallShown::Ready(_) => ("about-install-ready", Some(true), false),
@@ -24747,6 +27506,9 @@ fn every_state_has_its_line_button_and_releases_row_under_each_note() {
                 install_changes: 0,
                 install_live: false,
                 leaving_note: false,
+                setup_line: None,
+                outcome: None,
+                cannot_update: false,
             };
             let case = format!("{note:?} {state:?}");
             let line = info_view::install_line_id(state, note).map(|(id, _)| id);
@@ -24757,7 +27519,7 @@ fn every_state_has_its_line_button_and_releases_row_under_each_note() {
     }
 }
 
-/// Each of the seventeen lines names its version once, directly after ": ",
+/// Each of the sixteen lines names its version once, directly after ": ",
 /// in English and Korean, so no particle follows the number.
 #[test]
 fn every_state_names_its_version_after_a_colon() {
@@ -25078,6 +27840,9 @@ fn at_the_minimum_window_size_every_install_state_is_in_view_with_the_button() {
                     install_changes: 1,
                     install_live: false,
                     leaving_note: false,
+                    setup_line: None,
+                    outcome: None,
+                    cannot_update: false,
                 };
                 let (tree, strip) = shown_at_the_minimum(system, &strings, &shown);
                 for text in install_block_lines(&strings, &shown) {
@@ -25274,7 +28039,7 @@ impl OwnRig {
     fn answer(&mut self, path: Option<std::path::PathBuf>) {
         let done = self.panels.borrow_mut().remove(0);
         done(path);
-        self.app.drain_own(Instant::now());
+        self.app.drain_own(rig_now());
     }
 
     /// The add link pressed and its panel answered with `path`.
@@ -25318,7 +28083,7 @@ fn the_panel_is_given_the_filter_name_of_the_strings_shown_when_it_is_asked() {
     let ask = |rig: &mut OwnRig| {
         rig.app.panel_wanted = true;
         rig.app.ask_panel(None);
-        rig.app.drain_own(Instant::now());
+        rig.app.drain_own(rig_now());
     };
     ask(&mut rig);
     rig.app.strings = Strings::for_system(Locale::Ko, System::Macos);
@@ -25553,7 +28318,7 @@ fn a_newer_pick_supersedes_an_older_one_still_reading() {
     let _ = gates[0].send(());
     let _ = gates[1].send(());
     assert!(!join_readers());
-    rig.app.drain_own(Instant::now());
+    rig.app.drain_own(rig_now());
     assert_eq!(rig.told.borrow().len(), 1, "one landing");
     let held = held_pick(&rig.app);
     assert!(held.is_some());
@@ -25575,7 +28340,7 @@ fn a_newer_pick_that_lands_first_leaves_the_older_nothing() {
     assert!(newer_landed.is_some());
     let _ = gates[0].send(());
     assert!(!join_readers());
-    rig.app.drain_own(Instant::now());
+    rig.app.drain_own(rig_now());
     assert_eq!(
         held_pick(&rig.app),
         newer_landed,
@@ -25605,7 +28370,7 @@ fn a_landed_pick_superseded_by_a_refused_newer_pick_is_still_sent() {
     // while b.png's answer arrives and supersedes it, then is refused.
     rig.pick("b.png");
     assert!(!join_readers());
-    rig.app.drain_own(Instant::now());
+    rig.app.drain_own(rig_now());
     let held = held_pick(&rig.app);
     assert!(held.is_some(), "a.png is held");
     let last = rig.told.borrow().last().map(|sent| sent.render.emoji);
@@ -25626,9 +28391,9 @@ fn wakes_on(app: &mut App) -> std::sync::mpsc::Receiver<()> {
 /// Takes the app's results on each wake until one landed and was taken;
 /// the pick held then. Each wait is bounded by [`GUARD`].
 fn until_landed(rig: &mut OwnRig, woken: &std::sync::mpsc::Receiver<()>) -> Option<OwnPick> {
-    rig.app.drain_own(Instant::now());
+    rig.app.drain_own(rig_now());
     while rig.told.borrow().is_empty() && woken.recv_timeout(GUARD).is_ok() {
-        rig.app.drain_own(Instant::now());
+        rig.app.drain_own(rig_now());
     }
     held_pick(&rig.app)
 }
@@ -25677,12 +28442,12 @@ fn a_panic_in_the_reading_thread_is_unreadable_and_leaves_the_app_usable() {
     });
     rig.pick("first.png");
     assert!(join_readers(), "the thread panicked");
-    rig.app.drain_own(Instant::now());
+    rig.app.drain_own(rig_now());
     let refused = OwnNote::Refused(OwnFailure::Refused(own_cover::Refused::Unreadable));
     assert_eq!(rig.note(), Some(refused));
     rig.pick("second.png");
     assert!(!join_readers());
-    rig.app.drain_own(Instant::now());
+    rig.app.drain_own(rig_now());
     assert!(held_pick(&rig.app).is_some());
     assert_eq!(rig.note(), None);
 }
@@ -25695,7 +28460,7 @@ fn a_panel_waiter_that_cannot_start_clears_the_open_panel() {
     rig.app.pick_picture = Box::new(|_, _, _, done| done(None));
     rig.pass_with(Vec::new());
     rig.click_link("controls-own-add");
-    rig.app.drain_own(Instant::now());
+    rig.app.drain_own(rig_now());
     assert!(!rig.app.panel_open);
     let panels = panels_on(&mut rig.app);
     rig.click_link("controls-own-add");
@@ -25708,10 +28473,10 @@ fn a_remove_before_the_read_lands_wins_and_nothing_is_saved_or_installed() {
     rig.app.spawn = joinable;
     let gates = gated(&mut rig.app, &["picked.png"]);
     rig.pick("picked.png");
-    rig.app.remove_own(&rig.ctx, false, Instant::now());
+    rig.app.remove_own(&rig.ctx, false, rig_now());
     let _ = gates[0].send(());
     assert!(!join_readers());
-    rig.app.drain_own(Instant::now());
+    rig.app.drain_own(rig_now());
     assert_eq!(held_pick(&rig.app), None);
     assert!(!rig.copy().exists());
     assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Grinning);
@@ -25724,8 +28489,8 @@ fn a_remove_after_the_read_landed_leaves_no_file_and_an_empty_slot() {
     rig.pick("picked.png");
     assert!(!join_readers());
     assert!(rig.copy().is_file(), "landed before the remove");
-    rig.app.remove_own(&rig.ctx, false, Instant::now());
-    rig.app.drain_own(Instant::now());
+    rig.app.remove_own(&rig.ctx, false, rig_now());
+    rig.app.drain_own(rig_now());
     assert_eq!(held_pick(&rig.app), None);
     assert!(!rig.copy().exists());
     assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Grinning);
@@ -25741,7 +28506,7 @@ fn choose_tile(app: &mut App, emoji: EmojiChoice) {
         chosen: Some(next),
         ..ControlsOutput::default()
     };
-    app.apply_controls(output, Instant::now());
+    app.apply_controls(output, rig_now());
 }
 
 #[test]
@@ -25753,7 +28518,7 @@ fn a_tile_chosen_before_the_read_lands_supersedes_it() {
     choose_tile(&mut rig.app, EmojiChoice::Joy);
     let _ = gates[0].send(());
     assert!(!join_readers());
-    rig.app.drain_own(Instant::now());
+    rig.app.drain_own(rig_now());
     assert_eq!(held_pick(&rig.app), None);
     assert!(!rig.copy().exists());
     assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Joy);
@@ -25766,7 +28531,7 @@ fn a_tile_chosen_after_it_landed_keeps_the_new_picture_unchosen() {
     rig.pick("picked.png");
     assert!(!join_readers());
     choose_tile(&mut rig.app, EmojiChoice::Joy);
-    rig.app.drain_own(Instant::now());
+    rig.app.drain_own(rig_now());
     assert!(held_pick(&rig.app).is_some());
     assert!(rig.copy().is_file());
     assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Joy);
@@ -25783,10 +28548,10 @@ fn a_style_change_during_a_read_does_not_drop_the_pick() {
         chosen: Some(next),
         ..ControlsOutput::default()
     };
-    rig.app.apply_controls(output, Instant::now());
+    rig.app.apply_controls(output, rig_now());
     let _ = gates[0].send(());
     assert!(!join_readers());
-    rig.app.drain_own(Instant::now());
+    rig.app.drain_own(rig_now());
     assert!(held_pick(&rig.app).is_some());
     assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Own(OwnPick::STORED));
     assert_eq!(rig.app.saved.user.style, CoverStyle::Mosaic);
@@ -25812,7 +28577,7 @@ fn remove_with_a_bundled_choice_keeps_the_choice() {
     rig.pick("picked.png");
     choose_tile(&mut rig.app, EmojiChoice::Joy);
     let told = rig.told.borrow().len();
-    rig.app.remove_own(&rig.ctx, false, Instant::now());
+    rig.app.remove_own(&rig.ctx, false, rig_now());
     assert_eq!(rig.app.saved.user.emoji, EmojiChoice::Joy);
     assert!(!rig.copy().exists());
     assert_eq!(held_pick(&rig.app), None);
@@ -25828,7 +28593,7 @@ fn a_failed_remove_is_warned_and_said() {
     fs::remove_file(rig.copy()).expect("the copy goes");
     fs::create_dir_all(rig.copy().join("inside")).expect("a directory");
     let ((), warnings) = crate::test_log::warnings_during(|| {
-        rig.app.remove_own(&rig.ctx, false, Instant::now());
+        rig.app.remove_own(&rig.ctx, false, rig_now());
     });
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("could not be removed"), "{warnings:?}");
@@ -25842,20 +28607,16 @@ fn a_failed_remove_is_warned_and_said() {
 }
 
 #[test]
-fn nothing_is_asked_of_the_panel_under_the_quit_refusal() {
+fn nothing_is_asked_of_the_panel_under_the_quit_question() {
     let mut rig = own_rig();
     let add = rig.app.strings.label("controls-own-add");
     tab_to(&rig.ctx, &mut rig.app, &add);
-    let text = rig.app.strings.quit_refused(None);
-    rig.app.refusal = Some(Refusal {
-        text,
-        focus_pending: true,
-    });
+    let text = rig.app.strings.quit_ask(None);
+    rig.app.quit_question = Some(question(text, true));
     // Enter on the focused link in the pass that opens the dialog, a drawn
-    // pass alone (with no reader, `logic` would close the dialog first):
-    // egui blocks the underlay only from the next pass, and the dialog
-    // takes the focus only once it has been measured, so here the app's
-    // own state must refuse.
+    // pass alone: egui blocks the underlay only from the next pass, and the
+    // dialog takes the focus only once it has been measured, so here the
+    // app's own state must refuse.
     frame(&rig.ctx, key(Key::Enter), |ui| rig.app.on_ui(ui, now()));
     rig.app.ask_panel(None);
     assert!(rig.panels.borrow().is_empty());
@@ -25919,7 +28680,7 @@ fn a_refusal_note_stands_until_the_next_act_on_the_row() {
     rig.pick("picked.png");
     assert_eq!(rig.note(), None, "a pick");
     refuse(&mut rig);
-    rig.app.remove_own(&rig.ctx, false, Instant::now());
+    rig.app.remove_own(&rig.ctx, false, rig_now());
     assert_eq!(rig.note(), None, "a remove");
     refuse(&mut rig);
     choose_tile(&mut rig.app, EmojiChoice::Cat);
@@ -25932,7 +28693,7 @@ fn a_refusal_note_stands_until_the_next_act_on_the_row() {
         }),
         ..ControlsOutput::default()
     };
-    rig.app.apply_controls(output, Instant::now());
+    rig.app.apply_controls(output, rig_now());
     assert_eq!(rig.app.own_answer, None, "a style");
 }
 
@@ -25950,7 +28711,7 @@ fn a_stored_own_with_no_copy_shows_missing() {
     rig.app.saved.user.emoji = EmojiChoice::Own(OwnPick::STORED);
     let mut shown = None;
     frame(&rig.ctx, Vec::new(), |ui| {
-        shown = Some(rig.app.draw(ui, now()))
+        shown = Some(rig.app.draw(ui, now(), true))
     });
     let facts = shown.map(|shown| shown.facts);
     assert_eq!(
@@ -26048,7 +28809,8 @@ fn counting_wake() -> (Wake, Arc<AtomicU64>) {
 
 #[test]
 fn the_host_for_updates_follows_the_system_and_the_build() {
-    assert_eq!(app(System::Windows).host, Host::Other);
+    // Every build of Windows has a table in the manifest.
+    assert_eq!(app(System::Windows).host, Host::WindowsOffered);
     assert_eq!(app(System::Linux).host, Host::Other);
     let mac = if platform::update_offered(System::Macos) {
         Host::MacOffered
@@ -26056,6 +28818,44 @@ fn the_host_for_updates_follows_the_system_and_the_build() {
         Host::MacNotOffered
     };
     assert_eq!(app(System::Macos).host, mac);
+    // The rule itself, over every system, architecture and macOS answer:
+    // Windows with a target is offered; Linux never is.
+    for arch in [platform::Arch::Aarch64, platform::Arch::X86_64] {
+        for offered in [false, true] {
+            let host = |system| host_for(system, arch, offered);
+            assert_eq!(host(System::Windows), Host::WindowsOffered, "{arch:?}");
+            assert_eq!(host(System::Linux), Host::Other, "{arch:?}");
+            let mac = if offered {
+                Host::MacOffered
+            } else {
+                Host::MacNotOffered
+            };
+            assert_eq!(host(System::Macos), mac, "{arch:?} {offered}");
+        }
+    }
+}
+
+/// `run` gives the app the two facts of the Windows install from the build
+/// and the copy, and nothing else does in product code.
+#[test]
+fn run_sets_release_and_in_place_from_the_build_and_the_copy() {
+    let source = include_str!("../app.rs").replace("\r\n", "\n");
+    let file = compact_outside_tests(&source);
+    let start = file.find("pubfnrun(").expect("run");
+    let body = &file[start..];
+    let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
+    for line in [
+        "app.release=!cfg!(debug_assertions);",
+        "app.in_place=parts.in_place;",
+    ] {
+        assert_eq!(body.matches(line).count(), 1, "{line}: {body}");
+    }
+    for field in ["app.release=", "app.in_place="] {
+        assert_eq!(file.matches(field).count(), 1, "{field}");
+    }
+    // The place is read once, by `main`, which hands the same value to the
+    // update handle's guard.
+    assert!(!file.contains("installed_place("), "{file}");
 }
 
 /// A state a development build plants is shown as given: the checks never
@@ -26482,7 +29282,7 @@ fn download_rig(name: &str) -> DownloadRig {
     let dir = scratch.dir().join("cache").join("update");
     let answer = Arc::new(Mutex::new(Answer::Body(SERVED.to_vec())));
     let asked = Arc::new(Mutex::new(Vec::new()));
-    let start = Instant::now();
+    let start = rig_now();
     let (served, recorded, at) = (Arc::clone(&answer), Arc::clone(&asked), dir.clone());
     app.download_seam = DownloadSeam {
         spawn: download_held,
@@ -27559,7 +30359,7 @@ fn the_parts_show_nothing_without_a_window_context() {
 #[test]
 fn standing_reads_this_passes_facts() {
     let (ctx, mut app) = parts_app();
-    let now = Instant::now();
+    let now = rig_now();
     let ask = |app: &mut App| {
         let mut answer = Ok(());
         with_parts(&ctx, app, |parts| {
@@ -27904,7 +30704,7 @@ fn pending_at(phase: Phase) -> Pending {
 /// Each wait is entered at most once per press, in either order.
 #[test]
 fn the_setup_wait_and_the_loop_wait_are_each_entered_once() {
-    let t0 = Instant::now();
+    let t0 = rig_now();
     let later = t0 + Duration::from_secs(1);
     let loop_first = after_try(
         pending_at(Phase::LoopWait { since: t0 }),
@@ -27949,7 +30749,7 @@ fn the_setup_wait_and_the_loop_wait_are_each_entered_once() {
 /// Each phase has its own bound, counted from its own `since`.
 #[test]
 fn each_phase_has_its_own_bound() {
-    let t0 = Instant::now();
+    let t0 = rig_now();
     let fresh = Duration::from_secs(11);
     let ask_again = Duration::from_secs(8);
     let (ticket, _) = {
@@ -28327,9 +31127,170 @@ fn the_trays_quit_during_an_install_is_an_input_and_closes_no_viewport() {
 fn a_close_that_quits_while_sealed_is_a_quit_to_the_machine() {
     let mut rig = sealed_on_version("close-quits");
     assert!(rig.app.tray.is_none());
-    rig.acting(300, |app, ctx, _| app.on_close_request(ctx));
+    rig.acting(300, |app, ctx, now| app.on_close_request(ctx, now));
     assert!(!rig.app.installing.sealed);
     assert!(rig.app.quitting);
+}
+
+/// "Quit anyway" on a close's question while sealed before the hand-over
+/// is a close that quits: the machine is given the quit (it unseals),
+/// which the set-up's way does not do. No reader stands beside a seal, so
+/// the close's question is set by hand.
+#[test]
+fn quit_anyway_after_a_close_while_sealed_gives_the_quit_to_the_machine() {
+    let mut rig = sealed_on_version("close-question-sealed");
+    let installing = &rig.app.installing;
+    assert!(installing.sealed && !installing.handed_over, "the premise");
+    rig.app.quit_question = Some(QuitQuestion {
+        asked: QuitAsked::Close,
+        ..question(String::new(), false)
+    });
+    rig.acting(300, |app, ctx, now| app.quit_anyway(ctx, now));
+    assert!(
+        !rig.app.installing.sealed,
+        "the machine did not hear the quit"
+    );
+    assert!(rig.app.quitting && rig.app.quit_question.is_none());
+}
+
+/// The install rig on 버전 with a tray, and the keeper of a [`reading`] app
+/// in place of its own: that loop runs for one known reader, so a quit
+/// would cut it and the tray's Quit asks, while the install reads its own
+/// count from the rig's seam (a known zero). The [`Reading`] is kept for
+/// its count.
+fn install_rig_reading(name: &str) -> (DownloadRig, Reading) {
+    let mut run = reading();
+    let mut rig = install_rig(name);
+    std::mem::swap(&mut rig.app.keeper, &mut run.app.keeper);
+    tray_on(&mut rig.app);
+    rig.app.set_screen(&rig.ctx, Screen::Version);
+    (rig, run)
+}
+
+/// The reader of `run`'s loop, now in `app`'s keeper, leaves: the keeper
+/// reports none, and the install's seam has a known zero copied at `at`.
+fn reader_leaves(app: &App, run: &Reading, at: Instant) {
+    *run.count.lock().expect("the count") = ReaderCount::Known(0);
+    let none = ReaderCount::Known(0);
+    let seen = app.keeper.wait_for_view(|view| view.readers == none, 100);
+    assert!(seen.is_some(), "the keeper never reported the reader gone");
+    readers_at(none, Some(at));
+}
+
+/// "Keep using Garim" by Escape in two drawn passes of the rig at `ms`:
+/// one that lays the dialog out, one with the key.
+fn keep_by_escape(rig: &mut DownloadRig, ms: u64) {
+    let at = rig.instant(ms);
+    let app = &mut rig.app;
+    frame(&rig.ctx, Vec::new(), |ui| app.both_at(ui, at));
+    frame(&rig.ctx, key(Key::Escape), |ui| app.both_at(ui, at));
+}
+
+/// The press on 버전 while an app reads stays pending under the question
+/// the tray's Quit raises, and after "Keep using Garim"; a Quit answered
+/// with "Quit anyway" drops it, as any tray Quit does, and quits.
+#[test]
+fn a_tray_quit_with_a_pending_install_press_and_a_reader_asks_and_keep_keeps_the_press() {
+    let (mut rig, _run) = install_rig_reading("pending-asks");
+    rig.app.ask_install();
+    assert!(rig.app.installing.pending.is_some(), "the premise: pending");
+    let sent = rig.acting(100, |app, ctx, now| app.tray_quit(ctx, now));
+    assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(rig.app.quit_question.is_some(), "no question");
+    assert!(
+        rig.app.installing.pending.is_some(),
+        "the question dropped the press"
+    );
+    keep_by_escape(&mut rig, 110);
+    assert!(rig.app.quit_question.is_none(), "Keep left it open");
+    assert!(
+        rig.app.installing.pending.is_some(),
+        "Keep dropped the press"
+    );
+    rig.acting(200, |app, ctx, now| app.tray_quit(ctx, now));
+    assert!(rig.app.quit_question.is_some(), "no second question");
+    let sent = rig.acting(210, |app, ctx, now| app.quit_anyway(ctx, now));
+    assert!(
+        rig.app.installing.pending.is_none(),
+        "the quit kept the press"
+    );
+    assert!(rig.app.quitting);
+    assert_eq!(closes(&sent), 1, "{sent:?}");
+}
+
+/// The one order in which the question meets the hand-over: a press on
+/// 버전 pending while an app reads; the tray's Quit asks; the reader
+/// leaves and the question stays; the press seals at `ms` 200, with the
+/// question still open. The prepare job answers `Ready`.
+fn sealed_under_the_question(name: &str) -> DownloadRig {
+    let (mut rig, run) = install_rig_reading(name);
+    let ready = Outcome::Prepared(crate::updater::Prepared::Ready);
+    queued_jobs(&mut rig.app, install_inline, vec![ready]);
+    rig.app.ask_install();
+    rig.acting(100, |app, ctx, now| app.tray_quit(ctx, now));
+    assert!(rig.app.quit_question.is_some(), "no question");
+    reader_leaves(&rig.app, &run, rig.instant(150));
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.sealed, "the press did not seal");
+    assert!(rig.app.quit_question.is_some(), "the question went");
+    rig
+}
+
+/// The hand-over hides the window and the question with it, in the install's
+/// own order.
+#[test]
+fn the_installs_hide_window_clears_the_question() {
+    let mut rig = sealed_under_the_question("question-hand-over");
+    to_prepare(&mut rig);
+    rig.at(5400);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5450)));
+    rig.app.install_seam.spawn = install_no_thread;
+    rig.app.restart_seam.release = Box::new(|| true);
+    rig.at(5450);
+    assert!(rig.app.installing.handed_over, "the swap is handed over");
+    assert!(rig.app.quit_question.is_none(), "the question outlived it");
+}
+
+/// "Quit anyway" between the seal and the hand-over is the tray's Quit
+/// during a sealed install: the machine is given the quit (it unseals)
+/// and the ordinary quit follows.
+#[test]
+fn quit_anyway_after_the_reader_left_and_the_install_sealed_gives_the_quit_to_the_machine() {
+    let mut rig = sealed_under_the_question("question-sealed");
+    let sent = rig.acting(300, |app, ctx, now| app.quit_anyway(ctx, now));
+    assert!(
+        !rig.app.installing.sealed,
+        "the machine did not hear the quit"
+    );
+    assert!(rig.app.quitting);
+    assert_eq!(closes(&sent), 1, "{sent:?}");
+    assert!(rig.app.quit_question.is_none());
+}
+
+/// After the hand-over the tray's Quit is only given to the machine, also
+/// while an app reads: no question, no close.
+#[test]
+fn a_tray_quit_after_the_hand_over_with_a_reader_asks_nothing() {
+    let (mut rig, _run) = install_rig_reading("hand-over-reader");
+    queued_jobs(&mut rig.app, install_inline, vec![]);
+    rig.app.ask_install();
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.sealed, "the premise: sealed");
+    rig.app.installing.handed_over = true;
+    let sent = rig.acting(300, |app, ctx, now| {
+        let f = app.unseen(now);
+        assert!(
+            quit_cuts_a_reader(f.readers, f.loop_exists_or_starting),
+            "the premise: a quit here would cut a reader"
+        );
+        app.tray_quit(ctx, now);
+    });
+    assert!(rig.app.installing.quit);
+    assert!(rig.app.quit_question.is_none(), "a question was asked");
+    assert!(!rig.app.quitting);
+    assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
 }
 
 /// Starts the install's job on a thread of its own.
@@ -29040,14 +32001,14 @@ fn closing_the_last_window_is_seen_by_the_machine_before_anything_quits() {
     let (ctx, mut app, _) = last_window_app(AtPath::Unknown);
     assert!(app.tray.is_none());
     let _ = ctx.run_logic(&input(Some(true), false, Vec::new()), |ctx| {
-        app.on_close_request(ctx);
+        app.on_close_request(ctx, rig_pass());
     });
     assert!(app.installing.last_window_closed);
     assert!(!app.quitting);
     app.quitting = true;
     let sent = ctx
         .run_logic(&input(Some(true), false, Vec::new()), |ctx| {
-            app.on_close_request(ctx);
+            app.on_close_request(ctx, rig_pass());
         })
         .viewport_commands
         .get(&ViewportId::ROOT)
@@ -30106,7 +33067,7 @@ fn a_window_closed_with_its_close_button_counts_as_hidden() {
     rig.app.show_window(&ctx);
     rig.app.gaps_now = gaps_of(500);
     rig.logic_at(500, Some(true), Some(true));
-    rig.app.on_close_request(&ctx);
+    rig.app.on_close_request(&ctx, rig.instant(500));
     assert!(rig.app.hidden, "hidden to the tray by the close");
     let before = rig.driver.refreshes();
     let first = 1000;
@@ -30185,24 +33146,23 @@ fn a_press_at_fetch_failed_again_under_the_automatic_note_is_marked_pressed_and_
     }
 }
 
-/// Off macOS the setting on starts no download by itself: a find on
-/// Windows and on Linux (the system, and the host the product derives
-/// from it) fetches nothing. The second half keeps the host's facts of a
-/// Mac offered updates with the system off macOS: the product derives the
-/// host from the system, so that pair cannot happen there; it is set only
-/// to tell the two bars apart, and the system alone withholds.
+/// On Linux the setting on starts no download by itself: a find (the
+/// system, and the host the product derives from it) fetches nothing. The
+/// second half keeps the host's facts of a Mac offered updates with the
+/// system Linux: the product derives the host from the system, so that
+/// pair cannot happen there; it is set only to tell the two bars apart,
+/// and the system alone withholds. Windows' own download is the sweep's
+/// (`an_automatic_download_on_windows_waits_for_its_sweep`).
 #[test]
-fn with_the_setting_on_a_find_on_windows_or_linux_starts_no_download() {
+fn with_the_setting_on_a_find_on_linux_starts_no_download() {
     for host in [Host::Other, Host::MacOffered] {
-        for system in [System::Windows, System::Linux] {
-            let mut rig = auto_rig_with(&format!("find-{system:?}-{host:?}"), |rig| {
-                rig.app.system = system;
-                rig.app.host = host;
-            });
-            rig.script.find(signed_find("0.2.0"));
-            let spawns = rig.spawns_over(&[100, 200, 300]);
-            assert_eq!(spawns, 0, "{system:?} {host:?}");
-        }
+        let mut rig = auto_rig_with(&format!("find-linux-{host:?}"), |rig| {
+            rig.app.system = System::Linux;
+            rig.app.host = host;
+        });
+        rig.script.find(signed_find("0.2.0"));
+        let spawns = rig.spawns_over(&[100, 200, 300]);
+        assert_eq!(spawns, 0, "{host:?}");
     }
 }
 
@@ -30959,5 +33919,2622 @@ fn a_restart_does_not_fire_while_the_swap_is_under_way() {
         assert!(rig.app.installing.handed_over, "{ms}");
         assert_eq!(rig.app.restart, Restart::Hold, "{ms}");
         assert_eq!(rig.app.attempt, Attempt::None, "{ms}");
+    }
+}
+
+// The pressed install on Windows (the Setup machine wired to the window).
+
+use crate::updater::setup::{Ended as SetupEnded, Phase as SetupPhase, SetupLine as Line};
+
+thread_local! {
+    static SETUP_SPAWNS: Cell<usize> = const { Cell::new(0) };
+    static HELD_SETUP: RefCell<Option<Box<dyn FnOnce() + Send>>> = RefCell::new(None);
+    static SWEEPS: Cell<usize> = const { Cell::new(0) };
+    static SWEEP_ENDS: Cell<SweepState> = const { Cell::new(SweepState::Clean) };
+    static TRIED: RefCell<Vec<Version>> = const { RefCell::new(Vec::new()) };
+    static WINDOWS_INSTALL_SPAWNS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Keeps the Setup thread's job until [`run_held_setup`], counted.
+fn setup_held(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    SETUP_SPAWNS.with(|spawns| spawns.set(spawns.get() + 1));
+    HELD_SETUP.with(|held| *held.borrow_mut() = Some(job));
+    Ok(())
+}
+
+/// Runs the Setup thread's job on the calling thread, counted.
+fn setup_inline(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    SETUP_SPAWNS.with(|spawns| spawns.set(spawns.get() + 1));
+    job();
+    Ok(())
+}
+
+/// Runs the Setup thread's job on a thread [`join_readers`] waits for.
+fn setup_joinable(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    SETUP_SPAWNS.with(|spawns| spawns.set(spawns.get() + 1));
+    joinable(job)
+}
+
+fn run_held_setup() {
+    let job = HELD_SETUP.with(|held| held.borrow_mut().take());
+    job.expect("a held Setup job")();
+}
+
+fn take_setup_spawns() -> usize {
+    SETUP_SPAWNS.with(|spawns| spawns.replace(0))
+}
+
+/// The sweep before a download: counted, ending as [`SWEEP_ENDS`] says.
+fn counted_sweep() -> SweepHandle {
+    SWEEPS.with(|sweeps| sweeps.set(sweeps.get() + 1));
+    SweepHandle::ended(SWEEP_ENDS.with(Cell::get))
+}
+
+fn take_sweeps() -> usize {
+    SWEEPS.with(|sweeps| sweeps.replace(0))
+}
+
+fn recorded_tried(_path: &Path, version: &Version) -> io::Result<()> {
+    TRIED.with(|tried| tried.borrow_mut().push(*version));
+    Ok(())
+}
+
+/// The macOS install's job thread, counted: it must never start here.
+fn counted_install_spawn(_job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    WINDOWS_INSTALL_SPAWNS.with(|spawns| spawns.set(spawns.get() + 1));
+    Ok(())
+}
+
+/// The update event's callback, kept as the fake event was given it.
+type KeptSignal = Arc<Mutex<Option<Box<dyn Fn() + Send>>>>;
+
+/// An app on Windows that follows the checks, a release copy in place, on
+/// 버전, its start's sweep ended clean, the setting off, its downloads run
+/// inline into a scratch update directory, and its Setup seams scripted:
+/// the event's callback kept, Setup's thread held, the tried version and
+/// the sweeps recorded, no reader known.
+struct WindowsRig {
+    ctx: egui::Context,
+    app: App,
+    script: ScriptedUpdates,
+    /// The event's callback, as Setup would set it.
+    signal: KeptSignal,
+    /// How many events were made.
+    events: Arc<AtomicU64>,
+    /// How Setup's thread ends each start, and how many it ran.
+    end: Arc<Mutex<Option<SetupEnded>>>,
+    runs: Arc<AtomicU64>,
+    _scratch: crate::instance::tests::Scratch,
+}
+
+fn windows_rig(name: &str) -> WindowsRig {
+    let ctx = themed();
+    let mut app = app(System::Windows);
+    assert_eq!(app.host, Host::WindowsOffered);
+    app.install_follows = true;
+    app.release = true;
+    app.in_place = true;
+    app.sweep = SweepHandle::ended(SweepState::Clean);
+    app.saved.user.auto_update = AutoUpdate::Off;
+    let script = ScriptedUpdates::new(UpdateState::Idle);
+    app.take_updates(script.seam(), Arc::new(|| {}));
+    let scratch = crate::instance::tests::Scratch::new(&format!("window-setup-{name}"));
+    fs::create_dir_all(scratch.dir()).expect("the scratch");
+    let dir = scratch.dir().join("cache").join("update");
+    app.saved.path = Some(scratch.dir().join("settings.toml"));
+    let start = rig_now();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    app.download_seam = DownloadSeam {
+        spawn: download_inline,
+        dir: Arc::new(move || Some(dir.clone())),
+        get: Arc::new(move || -> Box<dyn crate::updater::GetBody> {
+            Box::new(Served {
+                answer: Answer::Body(SERVED.to_vec()),
+                asked: Arc::clone(&asked),
+            })
+        }),
+        now: Arc::new(move || start),
+    };
+    app.install_seam.readers = rig_readers;
+    app.install_seam.spawn = counted_install_spawn;
+    readers_at(ReaderCount::Unknown, None);
+    let signal: KeptSignal = Arc::default();
+    let events = Arc::new(AtomicU64::new(0));
+    let (kept, made) = (Arc::clone(&signal), Arc::clone(&events));
+    app.setup_seam.make_event = Box::new(move |on_signal| {
+        made.fetch_add(1, Ordering::SeqCst);
+        *kept.lock().expect("the callback") = Some(on_signal);
+        Ok((
+            r"Local\me.netwalk.garim.update-test".to_owned(),
+            Box::new(()) as super::install::EventGuard,
+        ))
+    });
+    let end = Arc::new(Mutex::new(Some(SetupEnded::Exited(Some(0)))));
+    let runs = Arc::new(AtomicU64::new(0));
+    let (answer, counted) = (Arc::clone(&end), Arc::clone(&runs));
+    app.setup_seam.run = Arc::new(move |_job| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        *answer.lock().expect("the end")
+    });
+    app.setup_seam.spawn = setup_held;
+    app.setup_seam.save_tried = recorded_tried;
+    app.setup_seam.sweep_now = counted_sweep;
+    app.set_screen(&ctx, Screen::Version);
+    take_download_spawns();
+    take_setup_spawns();
+    take_sweeps();
+    WindowsRig {
+        ctx,
+        app,
+        script,
+        signal,
+        events,
+        end,
+        runs,
+        _scratch: scratch,
+    }
+}
+
+impl WindowsRig {
+    /// One logic pass with the window's visibility and focus as given; the
+    /// commands it sent.
+    fn pass_seen(&mut self, visible: Option<bool>, focused: Option<bool>) -> Vec<ViewportCommand> {
+        let app = &mut self.app;
+        let output = self
+            .ctx
+            .run_logic(&input_focused(visible, false, focused, Vec::new()), |ctx| {
+                app.on_logic(ctx, rig_pass())
+            });
+        output
+            .viewport_commands
+            .get(&ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// One pass of a window that is shown and has the focus.
+    fn pass(&mut self) -> Vec<ViewportCommand> {
+        self.pass_seen(Some(true), Some(true))
+    }
+
+    fn found(&mut self, text: &str) {
+        self.script.find(signed_find(text));
+        self.pass();
+    }
+
+    fn press(&mut self) {
+        let ctx = self.ctx.clone();
+        self.app.take_about(&ctx, AboutAction::InstallNow);
+    }
+
+    /// Setup sets its event.
+    fn signal(&self) {
+        let signal = self.signal.lock().expect("the callback");
+        (signal.as_ref().expect("an event"))();
+    }
+
+    /// A ready file of 0.2.0, fetched by a press in a pass that did not go
+    /// on (the window not focused): it rests ready.
+    fn ready(&mut self) {
+        self.found("0.2.0");
+        self.press();
+        self.pass_seen(Some(true), Some(false));
+        self.pass_seen(Some(true), Some(false));
+        assert!(matches!(self.app.download, Download::Ready { .. }));
+        assert_eq!(
+            self.app.install_shown,
+            InstallShown::Ready(version_of("0.2.0"))
+        );
+        assert_eq!(take_setup_spawns(), 0);
+    }
+}
+
+#[test]
+fn one_press_downloads_and_then_starts_setup_on_windows() {
+    let mut rig = windows_rig("one-press");
+    rig.found("0.2.0");
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Offered(version_of("0.2.0"))
+    );
+    rig.press();
+    rig.pass();
+    assert_eq!(take_sweeps(), 1);
+    assert_eq!(take_download_spawns(), 1);
+    rig.pass();
+    assert_eq!(take_setup_spawns(), 1);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Installing(version_of("0.2.0"))
+    );
+    assert_eq!(rig.app.setup_line, Some(Line::Waiting));
+}
+
+#[test]
+fn a_press_on_ready_starts_setup() {
+    let mut rig = windows_rig("ready");
+    rig.ready();
+    rig.press();
+    rig.pass();
+    assert_eq!(take_setup_spawns(), 1);
+    run_held_setup();
+    assert_eq!(rig.runs.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_press_after_a_refusal_starts_setup_again() {
+    let mut rig = windows_rig("refused");
+    *rig.end.lock().expect("the end") = Some(SetupEnded::Exited(Some(7)));
+    rig.ready();
+    rig.press();
+    rig.pass();
+    run_held_setup();
+    rig.pass();
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Failed(InstallRetry::Again, version_of("0.2.0"))
+    );
+    assert_eq!(rig.app.setup_line, Some(Line::Refused));
+    rig.press();
+    rig.pass();
+    assert_eq!(take_setup_spawns(), 2);
+}
+
+/// A download a press started goes on only in a pass where the window is
+/// the one in use on 버전; else it rests ready for a press.
+fn a_pressed_download_waits_when(
+    arrange: impl FnOnce(&mut WindowsRig),
+    visible: Option<bool>,
+    focused: Option<bool>,
+) {
+    let mut rig = windows_rig("waits");
+    rig.found("0.2.0");
+    rig.press();
+    arrange(&mut rig);
+    rig.pass_seen(visible, focused);
+    rig.pass_seen(visible, focused);
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+    assert_eq!(take_setup_spawns(), 0);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_pressed_download_that_ends_unfocused_waits_for_a_press() {
+    a_pressed_download_waits_when(|_| {}, Some(true), Some(false));
+}
+
+#[test]
+fn a_pressed_download_that_ends_off_the_version_screen_waits_for_a_press() {
+    a_pressed_download_waits_when(
+        |rig| {
+            let ctx = rig.ctx.clone();
+            rig.app.set_screen(&ctx, Screen::Settings);
+        },
+        Some(true),
+        Some(true),
+    );
+}
+
+#[test]
+fn a_pressed_download_that_ends_after_a_wake_waits_for_a_press() {
+    let mut rig = windows_rig("wake");
+    rig.found("0.2.0");
+    rig.press();
+    rig.pass();
+    assert_eq!(take_download_spawns(), 1);
+    rig.app.woke_now = true;
+    rig.pass();
+    rig.pass();
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+    assert_eq!(take_setup_spawns(), 0);
+}
+
+#[test]
+fn a_pressed_download_that_ends_with_the_window_hidden_waits_for_a_press() {
+    a_pressed_download_waits_when(
+        |rig| {
+            let ctx = rig.ctx.clone();
+            rig.app.hide(&ctx);
+        },
+        Some(false),
+        Some(false),
+    );
+}
+
+#[test]
+fn a_pressed_install_starts_setup_and_shows_waiting() {
+    let mut rig = windows_rig("waiting");
+    rig.ready();
+    rig.press();
+    rig.pass();
+    assert_eq!(take_setup_spawns(), 1);
+    assert_eq!(
+        rig.app.windows_install.phase(),
+        &SetupPhase::Waiting {
+            file: crate::updater::update_file(&signed_find("0.2.0")).expect("a file"),
+            origin: crate::updater::setup::Origin::Pressed,
+        }
+    );
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Installing(version_of("0.2.0"))
+    );
+    assert_eq!(rig.app.setup_line, Some(Line::Waiting));
+    assert_eq!(
+        TRIED.with(|tried| tried.borrow().clone()),
+        [version_of("0.2.0")]
+    );
+}
+
+/// A copy that does not run from under Program Files, or a development
+/// build, is offered the releases page and never an install: a press
+/// fetches nothing and starts nothing.
+fn offered_nothing_but_the_page(arrange: impl FnOnce(&mut App)) {
+    let mut rig = windows_rig("elsewhere");
+    arrange(&mut rig.app);
+    rig.found("0.2.0");
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::NotHere(
+            crate::updater::InstallNotHere::NotThisCopy,
+            version_of("0.2.0")
+        )
+    );
+    assert_eq!(rig.app.setup_line, Some(Line::NotThisCopy));
+    let shown = rig.app.update_look().expect("the rows");
+    assert!(info_view::releases_shown(&shown));
+    assert_eq!(info_view::install_enabled(&shown), None);
+    rig.press();
+    rig.pass();
+    rig.pass();
+    assert_eq!(take_sweeps(), 0);
+    assert_eq!(take_download_spawns(), 0);
+    assert_eq!(take_setup_spawns(), 0);
+}
+
+#[test]
+fn on_windows_a_copy_elsewhere_is_offered_the_releases_page_and_no_install() {
+    offered_nothing_but_the_page(|app| app.in_place = false);
+}
+
+#[test]
+fn a_debug_build_is_not_offered_the_install() {
+    offered_nothing_but_the_page(|app| app.release = false);
+}
+
+#[test]
+fn closing_on_the_signal_does_not_ask_the_trays_quit_question() {
+    let mut rig = windows_rig("signal");
+    rig.ready();
+    rig.press();
+    rig.pass();
+    readers_at(ReaderCount::Known(0), None);
+    rig.signal();
+    let sent = rig.pass();
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(rig.app.quitting);
+    assert!(rig.app.quit_question.is_none());
+    assert!(matches!(
+        rig.app.windows_install.phase(),
+        SetupPhase::Closing { .. }
+    ));
+}
+
+/// The press reads the aged count: a known reader copied longer ago than
+/// the watch's bound is not known and does not hold a press (Setup makes
+/// its own check); a fresh one holds it.
+#[test]
+fn a_stale_known_reader_does_not_hold_a_press() {
+    let bound = || Some(Duration::from_secs(2));
+    let long_ago = rig_now()
+        .checked_sub(Duration::from_secs(60))
+        .expect("an earlier instant");
+    let mut rig = windows_rig("stale-reader");
+    rig.app.install_seam.stale_after = bound;
+    rig.ready();
+    readers_at(ReaderCount::Known(1), Some(long_ago));
+    // 버전 says nothing of a program using Garim Camera, and offers Install.
+    rig.pass();
+    assert_ne!(rig.app.setup_line, Some(Line::ReaderHolds));
+    let shown = rig.app.update_look().expect("the rows");
+    assert_eq!(info_view::install_enabled(&shown), Some(true));
+    rig.press();
+    rig.pass();
+    assert_eq!(take_setup_spawns(), 1);
+    let mut fresh = windows_rig("fresh-reader");
+    fresh.app.install_seam.stale_after = bound;
+    fresh.ready();
+    readers_at(ReaderCount::Known(1), Some(rig_now()));
+    fresh.press();
+    fresh.pass();
+    assert_eq!(take_setup_spawns(), 0);
+    assert_eq!(fresh.app.setup_line, Some(Line::ReaderHolds));
+}
+
+/// The signal reads the last count the keeper copied, whatever its age:
+/// while the keeper's turn is held up past the bound (a camera switch), a
+/// reader it last counted still keeps Garim open, since closing under a
+/// reader takes its picture away and staying costs only a refused install.
+#[test]
+fn a_known_reader_older_than_the_bound_still_keeps_the_host_on_the_signal() {
+    let long_ago = rig_now()
+        .checked_sub(Duration::from_secs(60))
+        .expect("an earlier instant");
+    let mut rig = windows_rig("old-reader-signal");
+    rig.app.install_seam.stale_after = || Some(Duration::from_secs(2));
+    rig.ready();
+    readers_at(ReaderCount::Known(0), Some(rig_now()));
+    rig.press();
+    rig.pass();
+    assert_eq!(take_setup_spawns(), 1);
+    readers_at(ReaderCount::Known(1), Some(long_ago));
+    rig.signal();
+    let sent = rig.pass();
+    assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert_eq!(rig.app.setup_line, Some(Line::Stayed));
+}
+
+/// Garim's exit sets the stop and does not wait for a Setup that runs:
+/// the stop's lock is not held across Setup's wait.
+#[test]
+fn an_exit_while_setup_runs_does_not_wait_for_setup() {
+    let mut rig = windows_rig("exit-waits-not");
+    rig.ready();
+    let (release, waiting) = mpsc::channel::<()>();
+    let waiting = Arc::new(Mutex::new(waiting));
+    let (started, in_wait) = mpsc::channel::<()>();
+    let started = Arc::new(Mutex::new(started));
+    rig.app.setup_seam.run = Arc::new(move |job| {
+        let (gate, told) = (Arc::clone(&waiting), Arc::clone(&started));
+        let start = move |_: &fs::File, _: &Path| -> io::Result<_> {
+            let (gate, told) = (Arc::clone(&gate), Arc::clone(&told));
+            let wait: Box<dyn FnOnce() -> io::Result<Option<i32>> + Send> = Box::new(move || {
+                let _ = told.lock().expect("the sender").send(());
+                let _ = gate.lock().expect("the gate").recv();
+                Ok(Some(0))
+            });
+            Ok(wait)
+        };
+        crate::updater::setup_job(
+            &job.path,
+            &job.file,
+            &crate::platform::open_held,
+            &start,
+            &job.stop,
+        )
+    });
+    rig.app.setup_seam.spawn = setup_joinable;
+    rig.press();
+    rig.pass();
+    // A Setup thread that was never spawned fails here, not in a hang below.
+    assert_eq!(take_setup_spawns(), 1);
+    in_wait.recv().expect("Setup's wait began");
+    // Setup waits with the stop's lock free, so the exit's stop does not
+    // wait for it (it would hang here otherwise).
+    let run = rig.app.setup_run.as_ref().expect("a started Setup");
+    assert!(!run.stop.held_now());
+    eframe::App::on_exit(&mut rig.app, None);
+    release.send(()).expect("the gate");
+    assert!(!join_readers());
+}
+
+/// A host that stayed on Setup's signal (a program read Garim Camera)
+/// says so, and when Setup then ends, with any code, says it refused, with
+/// the releases row and Install enabled for another press.
+#[test]
+fn a_host_that_stayed_shows_refused_with_the_releases_row_when_setup_ends() {
+    for code in [7, 0] {
+        let mut rig = windows_rig(&format!("stayed-{code}"));
+        rig.app.install_seam.stale_after = || Some(Duration::from_secs(2));
+        *rig.end.lock().expect("the end") = Some(SetupEnded::Exited(Some(code)));
+        rig.ready();
+        readers_at(ReaderCount::Known(0), Some(rig_now()));
+        rig.press();
+        rig.pass();
+        readers_at(ReaderCount::Known(1), Some(rig_now()));
+        rig.signal();
+        let sent = rig.pass();
+        assert!(!sent.contains(&ViewportCommand::Close), "{code}: {sent:?}");
+        assert_eq!(rig.app.setup_line, Some(Line::Stayed), "{code}");
+        run_held_setup();
+        rig.pass();
+        assert_eq!(rig.app.setup_line, Some(Line::Refused), "{code}");
+        let shown = rig.app.update_look().expect("the rows");
+        assert!(info_view::releases_shown(&shown), "{code}");
+        assert_eq!(info_view::install_enabled(&shown), Some(true), "{code}");
+    }
+}
+
+/// A quit while the Setup thread is between its hash and its start: the
+/// exit's stop is set before the event goes, and Setup is never started.
+#[test]
+fn a_quit_during_the_second_hash_starts_no_setup() {
+    let mut rig = windows_rig("quit");
+    rig.ready();
+    let (gate, opened) = mpsc::channel::<()>();
+    let opened = Arc::new(Mutex::new(opened));
+    let started = Arc::new(AtomicU64::new(0));
+    let (gate_in, counted) = (Arc::clone(&opened), Arc::clone(&started));
+    rig.app.setup_seam.run = Arc::new(move |job| {
+        let open = |path: &Path| {
+            // Held here until the test has quit.
+            let _ = gate_in.lock().expect("the gate").recv();
+            crate::platform::open_held(path)
+        };
+        let start = |_held: &fs::File, _path: &Path| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Err(io::Error::other("never"))
+        };
+        crate::updater::setup_job(&job.path, &job.file, &open, &start, &job.stop)
+    });
+    rig.app.setup_seam.spawn = setup_joinable;
+    rig.press();
+    rig.pass();
+    assert_eq!(take_setup_spawns(), 1);
+    eframe::App::on_exit(&mut rig.app, None);
+    gate.send(()).expect("the gate");
+    assert!(!join_readers());
+    assert_eq!(started.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_file_that_is_gone_at_the_second_hash_is_changed() {
+    let mut rig = windows_rig("gone");
+    rig.ready();
+    rig.app.setup_seam.run = Arc::new(|job| {
+        let open = |_: &Path| Err(crate::platform::OpenHeld::Gone);
+        let start = |_: &fs::File, _: &Path| Err(io::Error::other("never"));
+        crate::updater::setup_job(&job.path, &job.file, &open, &start, &job.stop)
+    });
+    rig.app.setup_seam.spawn = setup_inline;
+    rig.press();
+    rig.pass();
+    rig.pass();
+    assert!(matches!(rig.app.download, Download::None));
+    assert_eq!(rig.app.refused.len(), 1);
+    assert_eq!(rig.app.windows_install.phase(), &SetupPhase::Idle);
+}
+
+/// A file another program holds open (a scanner looking at the new file)
+/// is busy: nothing is installed, the file stays ready and is not refused,
+/// and a press may try again.
+#[test]
+fn a_busy_file_is_not_installed_and_is_kept() {
+    let mut rig = windows_rig("busy-file");
+    rig.ready();
+    rig.app.setup_seam.run = Arc::new(|job| {
+        let open = |_: &Path| Err(crate::platform::OpenHeld::Busy);
+        let start = |_: &fs::File, _: &Path| Err(io::Error::other("never"));
+        crate::updater::setup_job(&job.path, &job.file, &open, &start, &job.stop)
+    });
+    rig.app.setup_seam.spawn = setup_inline;
+    rig.press();
+    rig.pass();
+    rig.pass();
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+    assert!(rig.app.refused.is_empty());
+    assert_eq!(rig.app.windows_install.phase(), &SetupPhase::Idle);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::Failed(InstallRetry::Again, version_of("0.2.0"))
+    );
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled));
+    rig.press();
+    rig.pass();
+    assert_eq!(take_setup_spawns(), 2);
+}
+
+#[test]
+fn a_changed_file_shows_the_fetch_failed_line_and_a_press_does_not_hash_again() {
+    let mut rig = windows_rig("changed");
+    *rig.end.lock().expect("the end") = Some(SetupEnded::Changed);
+    rig.app.setup_seam.spawn = setup_inline;
+    rig.ready();
+    rig.press();
+    rig.pass();
+    rig.pass();
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::FetchFailed(InstallRetry::ByHand, version_of("0.2.0"))
+    );
+    assert_eq!(rig.runs.load(Ordering::SeqCst), 1);
+    rig.press();
+    rig.pass();
+    rig.pass();
+    assert_eq!(rig.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(take_download_spawns(), 1);
+}
+
+#[test]
+fn while_waiting_nothing_is_downloaded_or_swept() {
+    let mut rig = windows_rig("busy");
+    rig.ready();
+    take_download_spawns();
+    take_sweeps();
+    rig.press();
+    rig.pass();
+    assert!(rig.app.windows_install.busy());
+    rig.script.find(signed_find("0.3.0"));
+    rig.app.download_owed = true;
+    rig.app.download_sweep = super::install::DownloadSweep::AwaitStart { pressed: true };
+    rig.press();
+    rig.pass();
+    rig.pass();
+    assert!(!rig.app.start_download());
+    assert_eq!(take_sweeps(), 0);
+    assert_eq!(take_download_spawns(), 0);
+}
+
+#[test]
+fn a_download_pressed_during_the_starts_sweep_waits_for_it() {
+    let mut rig = windows_rig("start-sweep");
+    rig.app.sweep = SweepHandle::ended(SweepState::Running);
+    rig.found("0.2.0");
+    rig.press();
+    rig.pass();
+    rig.pass();
+    assert_eq!(take_sweeps(), 0);
+    assert_eq!(take_download_spawns(), 0);
+    rig.app.sweep = SweepHandle::ended(SweepState::Clean);
+    rig.pass();
+    assert_eq!(take_sweeps(), 1);
+    assert_eq!(take_download_spawns(), 1);
+    // An own sweep that does not end clean skips that download only.
+    let mut rig = windows_rig("own-sweep");
+    SWEEP_ENDS.with(|ends| ends.set(SweepState::NotClean));
+    rig.found("0.2.0");
+    rig.press();
+    rig.pass();
+    assert_eq!(take_sweeps(), 1);
+    assert_eq!(take_download_spawns(), 0);
+    SWEEP_ENDS.with(|ends| ends.set(SweepState::Clean));
+    rig.press();
+    rig.pass();
+    assert_eq!(take_download_spawns(), 1);
+}
+
+#[test]
+fn on_windows_the_macos_install_machine_is_never_begun() {
+    let mut rig = windows_rig("no-mac-machine");
+    // A press macOS's machine took would ask the driver for a fresh read.
+    let ctx = rig.ctx.clone();
+    let driver = driver_on(&ctx, &mut rig.app, DriverSetup::Approved, LISTED);
+    let refreshes = driver.refreshes();
+    rig.found("0.2.0");
+    rig.press();
+    rig.pass();
+    rig.pass();
+    rig.press();
+    rig.pass();
+    run_held_setup();
+    rig.pass();
+    rig.press();
+    rig.pass();
+    assert!(rig.app.installing.pending.is_none());
+    assert!(!rig.app.installing.current());
+    assert_eq!(WINDOWS_INSTALL_SPAWNS.with(Cell::get), 0);
+    assert_eq!(driver.refreshes(), refreshes);
+}
+
+#[test]
+fn on_macos_and_linux_the_setup_pass_is_never_entered() {
+    for system in [System::Macos, System::Linux] {
+        let ctx = themed();
+        let mut app = app(system);
+        assert_ne!(app.host, Host::WindowsOffered);
+        app.install_follows = true;
+        app.release = true;
+        app.in_place = true;
+        let events = Arc::new(AtomicU64::new(0));
+        let made = Arc::clone(&events);
+        app.setup_seam.make_event = Box::new(move |_| {
+            made.fetch_add(1, Ordering::SeqCst);
+            Err(io::ErrorKind::Unsupported.into())
+        });
+        app.setup_seam.spawn = setup_inline;
+        app.setup_seam.sweep_now = counted_sweep;
+        let found = signed_find("0.2.0");
+        let file = crate::updater::update_file(&found).expect("a file");
+        app.download = Download::Ready {
+            file,
+            path: PathBuf::from("Garim-0.2.0-macos-arm64.zip"),
+        };
+        app.setup_pressed = true;
+        app.download_sweep = super::install::DownloadSweep::AwaitStart { pressed: true };
+        for _ in 0..3 {
+            logic(&ctx, &mut app, Some(true), false);
+        }
+        assert_eq!(events.load(Ordering::SeqCst), 0, "{system:?}");
+        assert_eq!(take_sweeps(), 0, "{system:?}");
+        assert_eq!(take_setup_spawns(), 0, "{system:?}");
+        assert_eq!(app.windows_install.phase(), &SetupPhase::Idle, "{system:?}");
+    }
+}
+
+// Garim's own download on Windows (the setting on; the update by itself).
+
+/// [`windows_rig`] with 자동 업데이트 on and its stored version read again
+/// (none stored: the scratch has no settings file).
+fn automatic_rig(name: &str) -> WindowsRig {
+    let mut rig = windows_rig(name);
+    // The handle's answer for an installed release build, as the rig's two
+    // facts say it is (`platform::unasked_by`).
+    rig.script.unasked.set(Some(true));
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    rig.app.reload_tried();
+    assert_eq!(rig.app.tried, crate::settings::Tried::No);
+    rig
+}
+
+/// Whether a sweep that is not a press's waits.
+fn awaits_unpressed(app: &App) -> bool {
+    use super::install::DownloadSweep;
+    matches!(
+        app.download_sweep,
+        DownloadSweep::AwaitStart { pressed: false } | DownloadSweep::Own { pressed: false, .. }
+    )
+}
+
+#[test]
+fn an_automatic_download_on_windows_waits_for_its_sweep() {
+    // The start's sweep runs: nothing is swept or fetched.
+    let mut rig = automatic_rig("auto-start-sweep");
+    rig.app.sweep = SweepHandle::ended(SweepState::Running);
+    rig.found("0.2.0");
+    assert!(awaits_unpressed(&rig.app));
+    rig.pass();
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+    // Its own sweep is not clean: nothing is fetched, nothing is pressed,
+    // and nothing is swept again.
+    let mut rig = automatic_rig("auto-own-sweep");
+    SWEEP_ENDS.with(|ends| ends.set(SweepState::NotClean));
+    rig.found("0.2.0");
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (1, 0));
+    assert!(!rig.app.installing.pressed_download);
+    rig.pass();
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+    SWEEP_ENDS.with(|ends| ends.set(SweepState::Clean));
+    // Both clean: one download, not a press's, so nothing goes on to Setup.
+    let mut rig = automatic_rig("auto-clean");
+    rig.found("0.2.0");
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (1, 1));
+    assert!(!rig.app.installing.pressed_download);
+    rig.pass();
+    rig.pass();
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+    assert_eq!(take_setup_spawns(), 0);
+    assert_eq!(take_download_spawns(), 0);
+}
+
+#[test]
+fn an_automatic_download_does_not_replace_a_pressed_sweep() {
+    use super::install::DownloadSweep;
+    let mut rig = windows_rig("auto-pressed-sweep");
+    rig.app.sweep = SweepHandle::ended(SweepState::Running);
+    rig.found("0.2.0");
+    rig.press();
+    rig.pass();
+    assert!(matches!(
+        rig.app.download_sweep,
+        DownloadSweep::AwaitStart { pressed: true }
+    ));
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    rig.app.reload_tried();
+    rig.script.find(signed_find("0.2.0"));
+    rig.pass();
+    assert!(matches!(
+        rig.app.download_sweep,
+        DownloadSweep::AwaitStart { pressed: true }
+    ));
+    rig.app.sweep = SweepHandle::ended(SweepState::Clean);
+    rig.pass_seen(Some(true), Some(false));
+    assert_eq!((take_sweeps(), take_download_spawns()), (1, 1));
+    assert!(rig.app.installing.pressed_download);
+}
+
+/// On 버전, a file Garim downloaded by itself and would start by itself
+/// says it will be announced at an opening; once its version is stored as
+/// tried, that only a press installs it.
+#[test]
+fn a_ready_file_says_at_the_opening_until_its_version_is_tried() {
+    let mut rig = automatic_rig("ready-line");
+    rig.found("0.2.0");
+    rig.pass();
+    rig.pass();
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+    let version = version_of("0.2.0");
+    let base = rig_now();
+    let at_opening = rig
+        .app
+        .strings
+        .install_line("about-install-ready-at-opening", &version);
+    let tree = rig.drawn(base, 0);
+    assert_eq!(rig.app.setup_line, Some(Line::ReadyAtOpening));
+    assert!(tree.texts().contains(&at_opening), "{:?}", tree.texts());
+    let path = rig.app.saved.path.clone().expect("a settings path");
+    crate::settings::save_update_tried(&path, &version).expect("stored");
+    rig.app.reload_tried();
+    let tree = rig.drawn(base, 100);
+    assert_eq!(rig.app.setup_line, Some(Line::ReadyPress));
+    let press = rig
+        .app
+        .strings
+        .install_line("about-install-ready", &version);
+    assert!(tree.texts().contains(&press), "{:?}", tree.texts());
+    assert!(!tree.texts().contains(&at_opening));
+}
+
+/// On 버전, Garim's own download that failed says Garim tries again only
+/// while it would fetch that version by itself; once the version is stored
+/// as tried, that a press fetches it again.
+#[test]
+fn a_failed_fetch_on_windows_says_again_only_while_garim_would_fetch() {
+    let mut rig = automatic_rig("failed-fetch-line");
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    rig.app.download_seam.get = Arc::new(move || -> Box<dyn crate::updater::GetBody> {
+        Box::new(Served {
+            answer: Answer::Fail(FailureKind::Timeout),
+            asked: Arc::clone(&asked),
+        })
+    });
+    rig.found("0.2.0");
+    rig.pass();
+    rig.pass();
+    let version = version_of("0.2.0");
+    assert!(matches!(rig.app.download, Download::FailedPassing { .. }));
+    let line = |rig: &WindowsRig, id| rig.app.strings.install_line(id, &version);
+    let again = line(&rig, "about-install-fetch-failed-again");
+    let press = line(&rig, "about-install-fetch-failed-press");
+    let base = rig_now();
+    let tree = rig.drawn(base, 0);
+    assert!(tree.texts().contains(&again), "{:?}", tree.texts());
+    let path = rig.app.saved.path.clone().expect("a settings path");
+    crate::settings::save_update_tried(&path, &version).expect("stored");
+    rig.app.reload_tried();
+    let tree = rig.drawn(base, 100);
+    assert!(tree.texts().contains(&press), "{:?}", tree.texts());
+    assert!(!tree.texts().contains(&again));
+}
+
+/// On 버전, a ready file whose at-opening sentence is drawn says only a
+/// press installs it from the first drawn pass after 자동 업데이트 is
+/// switched off.
+#[test]
+fn turning_the_setting_off_with_a_ready_file_says_press() {
+    let mut rig = automatic_rig("setting-off-line");
+    rig.found("0.2.0");
+    rig.pass();
+    rig.pass();
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+    let version = version_of("0.2.0");
+    let line = |rig: &WindowsRig, id| rig.app.strings.install_line(id, &version);
+    let at_opening = line(&rig, "about-install-ready-at-opening");
+    let press = line(&rig, "about-install-ready");
+    let base = rig_now();
+    let tree = rig.drawn(base, 0);
+    assert!(tree.texts().contains(&at_opening), "{:?}", tree.texts());
+    rig.app.saved.user.auto_update = AutoUpdate::Off;
+    let tree = rig.drawn(base, 100);
+    assert!(tree.texts().contains(&press), "{:?}", tree.texts());
+    assert!(!tree.texts().contains(&at_opening));
+}
+
+#[test]
+fn a_tried_version_is_not_downloaded_by_itself_again() {
+    let mut rig = automatic_rig("auto-tried");
+    let path = rig.app.saved.path.clone().expect("a settings path");
+    crate::settings::save_update_tried(&path, &version_of("0.2.0")).expect("stored");
+    rig.app.reload_tried();
+    rig.found("0.2.0");
+    rig.pass();
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+    assert!(!rig.app.download_owed);
+    // A version whose store failed in this run holds as well.
+    rig.app.unattended_refused = Some(version_of("0.3.0"));
+    rig.found("0.3.0");
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+    // Any other version, older or newer than the stored one, is fetched.
+    rig.found("0.4.0");
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (1, 1));
+}
+
+#[test]
+fn turning_the_setting_off_during_an_automatic_downloads_sweep_starts_nothing() {
+    // Off while the start's sweep runs: dropped at once.
+    let mut rig = automatic_rig("auto-off-start");
+    rig.app.sweep = SweepHandle::ended(SweepState::Running);
+    rig.found("0.2.0");
+    rig.app.saved.user.auto_update = AutoUpdate::Off;
+    rig.pass();
+    assert!(!awaits_unpressed(&rig.app));
+    rig.app.sweep = SweepHandle::ended(SweepState::Clean);
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+    // Off in the very pass the start's sweep ends: its own sweep may run,
+    // and its clean end fetches nothing.
+    let mut rig = automatic_rig("auto-off-same-pass");
+    rig.app.sweep = SweepHandle::ended(SweepState::Running);
+    rig.found("0.2.0");
+    rig.app.sweep = SweepHandle::ended(SweepState::Clean);
+    rig.app.saved.user.auto_update = AutoUpdate::Off;
+    rig.pass();
+    assert_eq!(take_download_spawns(), 0);
+    take_sweeps();
+    // Off during its own sweep: dropped; on again, nothing until a check
+    // owes the download again.
+    let mut rig = automatic_rig("auto-off-own");
+    SWEEP_ENDS.with(|ends| ends.set(SweepState::Running));
+    rig.found("0.2.0");
+    rig.pass();
+    assert_eq!(take_sweeps(), 1);
+    rig.app.saved.user.auto_update = AutoUpdate::Off;
+    rig.pass();
+    assert!(!awaits_unpressed(&rig.app));
+    SWEEP_ENDS.with(|ends| ends.set(SweepState::Clean));
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    rig.pass();
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+    rig.found("0.2.0");
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (1, 1));
+}
+
+#[test]
+fn a_copy_elsewhere_after_a_pressed_check_downloads_nothing_by_itself() {
+    for (in_place, release) in [(false, true), (true, false)] {
+        let mut rig = automatic_rig("auto-elsewhere");
+        rig.app.in_place = in_place;
+        rig.app.release = release;
+        let ctx = rig.ctx.clone();
+        rig.app.take_about(&ctx, AboutAction::CheckForUpdates);
+        rig.found("0.2.0");
+        rig.pass();
+        rig.pass();
+        let at = (in_place, release);
+        assert_eq!((take_sweeps(), take_download_spawns()), (0, 0), "{at:?}");
+        assert!(!awaits_unpressed(&rig.app), "{at:?}");
+    }
+}
+
+#[test]
+fn with_the_setting_off_nothing_is_checked_downloaded_or_started_by_itself() {
+    let mut rig = windows_rig("auto-off");
+    rig.script.unasked.set(Some(true));
+    rig.app.read_updates();
+    rig.app.fraction = Box::new(|| 0.5);
+    let mut clocks = Clocks::new();
+    logic_passes(&mut rig.app, &mut clocks, 2 * DAY_MINUTES, MINUTE);
+    assert_eq!(rig.script.scheduled_asks(), 0);
+    rig.found("0.2.0");
+    rig.pass();
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+    assert_eq!(take_setup_spawns(), 0);
+}
+
+/// What Garim fetches by itself is what 버전's table offers: an offer, or a
+/// fetch that failed in passing; never over a ready file, nor a file
+/// refused in this run.
+#[test]
+fn the_windows_table_is_the_downloads_guard() {
+    let mut rig = automatic_rig("auto-table");
+    rig.found("0.2.0");
+    rig.pass();
+    rig.pass();
+    assert_eq!(take_download_spawns(), 1);
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+    take_sweeps();
+    // A ready file: the same find again fetches nothing.
+    rig.found("0.2.0");
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+    // A fetch that failed in passing is fetched again.
+    let file = crate::updater::update_file(&signed_find("0.2.0")).expect("a file");
+    rig.app.download = Download::FailedPassing { file: file.clone() };
+    rig.found("0.2.0");
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (1, 1));
+    // A file refused in this run is not.
+    rig.app.download = Download::None;
+    rig.app.refused.push(file);
+    rig.found("0.2.0");
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+}
+
+/// Without a settings path nothing can be stored or read back: Garim
+/// fetches and starts nothing by itself.
+#[test]
+fn without_a_settings_path_nothing_is_downloaded_or_started_by_itself() {
+    let mut rig = automatic_rig("auto-no-path");
+    rig.app.saved.path = None;
+    rig.app.reload_tried();
+    assert_eq!(rig.app.tried, crate::settings::Tried::Unreadable);
+    rig.found("0.2.0");
+    rig.pass();
+    rig.pass();
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+    assert_eq!(take_setup_spawns(), 0);
+}
+
+// The notice over the preview, then Setup by itself (the window's part).
+
+/// Records the version and writes it to the settings file, as the
+/// product's store does.
+fn recorded_and_written(path: &Path, version: &Version) -> io::Result<()> {
+    recorded_tried(path, version)?;
+    crate::settings::save_update_tried(path, version)
+}
+
+/// A store that fails.
+fn failing_store(_path: &Path, _version: &Version) -> io::Result<()> {
+    Err(io::Error::other("store"))
+}
+
+/// An [`automatic_rig`] whose 0.2.0 Garim downloaded by itself and rests
+/// ready, its stored version written to the scratch settings file, no
+/// reader known now, the main screen shown; the rig's clock starts at
+/// `base`.
+fn notice_rig(name: &str) -> (WindowsRig, Instant) {
+    let mut rig = automatic_rig(name);
+    rig.app.setup_seam.save_tried = recorded_and_written;
+    rig.app.install_seam.stale_after = || Some(Duration::from_secs(3600));
+    readers_at(ReaderCount::Known(0), Some(rig_now()));
+    rig.found("0.2.0");
+    rig.pass();
+    rig.pass();
+    assert!(matches!(rig.app.download, Download::Ready { .. }));
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Main);
+    take_download_spawns();
+    take_sweeps();
+    (rig, rig_now())
+}
+
+impl WindowsRig {
+    /// One drawn pass at `at`, `logic` then `ui` as eframe runs them, with
+    /// the window's visibility and focus as given.
+    fn drawn_seen(&mut self, at: Instant, visible: Option<bool>, focused: Option<bool>) -> Tree {
+        let app = &mut self.app;
+        let input = input_focused(visible, false, focused, Vec::new());
+        let _ = self.ctx.run_logic(&input, |ctx| app.on_logic(ctx, at));
+        frame(&self.ctx, Vec::new(), |ui| app.on_ui(ui, (at, wall_of(at))))
+    }
+
+    /// A drawn pass of a shown, focused window `ms` after `base`.
+    fn drawn(&mut self, base: Instant, ms: u64) -> Tree {
+        self.drawn_seen(base + Duration::from_millis(ms), Some(true), Some(true))
+    }
+
+    /// Whether the machine shows the notice.
+    fn noticing(&self) -> bool {
+        matches!(self.app.windows_install.phase(), SetupPhase::Notice { .. })
+    }
+}
+
+/// The row's sentence on `app`'s screen for `text`'s version.
+fn notice_line(app: &App, text: &str) -> String {
+    app.strings
+        .install_line(crate::window::main_view::NOTICE_ID, &version_of(text))
+}
+
+/// Two drawn passes: the showing's first drawn pass, then the pass that
+/// raises the notice (the first `ui` it reads). The next pass is at 200 ms.
+fn raise_notice(rig: &mut WindowsRig, base: Instant) {
+    rig.drawn(base, 0);
+    rig.drawn(base, 100);
+    assert!(rig.noticing(), "{:?}", rig.app.windows_install.phase());
+}
+
+#[test]
+fn the_notice_then_setup_through_the_window() {
+    let (mut rig, base) = notice_rig("notice-setup");
+    raise_notice(&mut rig, base);
+    let tree = rig.drawn(base, 200);
+    assert!(tree.texts().contains(&notice_line(&rig.app, "0.2.0")));
+    let mut ms = 200;
+    while take_setup_spawns() == 0 {
+        assert!(ms < 9_500, "no Setup by {ms} ms");
+        assert!(TRIED.with(|tried| tried.borrow().is_empty()), "{ms}");
+        ms += 500;
+        rig.drawn(base, ms);
+    }
+    // The 8 s are counted from the first drawing at 100 ms; the logic pass
+    // after the drawing that reaches them starts Setup.
+    assert!(ms >= 8_100, "Setup at {ms} ms");
+    assert_eq!(
+        TRIED.with(|tried| tried.borrow().clone()),
+        [version_of("0.2.0")]
+    );
+    assert_eq!(
+        crate::settings::load_update_tried(rig.app.saved.path.as_deref().expect("a path")),
+        crate::settings::Tried::Version(version_of("0.2.0"))
+    );
+    assert!(matches!(
+        rig.app.windows_install.phase(),
+        SetupPhase::Waiting { .. }
+    ));
+}
+
+/// The drawn time is counted on the lease the window shares with its
+/// keeper: the rig's keeper and window both hold the rig's lease, under
+/// which a gap of 2 s (above the product's lease, within the rig's) counts.
+#[test]
+fn the_drawn_gap_is_the_lease_given_to_the_keeper() {
+    let (mut rig, base) = notice_rig("notice-lease");
+    assert_eq!(rig.app.pass_lease, RIG_LEASE);
+    assert!(Duration::from_secs(2) > PASS_LEASE && Duration::from_secs(2) < RIG_LEASE);
+    raise_notice(&mut rig, base);
+    for step in 1..=5 {
+        rig.drawn(base, 100 + 2_000 * step);
+    }
+    assert_eq!(take_setup_spawns(), 1);
+    // With the lease shorter than the gaps, nothing is counted.
+    let (mut rig, base) = notice_rig("notice-short-lease");
+    rig.app.pass_lease = PASS_LEASE;
+    raise_notice(&mut rig, base);
+    for step in 1..=20 {
+        rig.drawn(base, 100 + 2_000 * step);
+    }
+    assert_eq!(take_setup_spawns(), 0);
+    assert!(rig.noticing());
+    // `run` gives the window the lease it gives the keeper.
+    let source = include_str!("../app.rs").replace("\r\n", "\n");
+    let file = compact_outside_tests(&source);
+    let start = file.find("pubfnrun(").expect("run");
+    let body = &file[start..];
+    let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
+    let read = body.find("letpass_lease=timing.pass_lease;").expect(body);
+    let given = body.find("app.pass_lease=pass_lease;").expect(body);
+    assert!(read < given, "{body}");
+}
+
+/// Logic passes with no `ui` between them (the window stalled, or not
+/// painted) bring no drawn time: the notice ends, nothing is stored and
+/// Setup does not start.
+#[test]
+fn passes_without_a_ui_end_the_notice_in_the_window() {
+    let (mut rig, base) = notice_rig("notice-logic-only");
+    raise_notice(&mut rig, base);
+    rig.drawn(base, 200);
+    for _ in 0..30 {
+        rig.pass();
+    }
+    assert!(!rig.noticing());
+    assert_eq!(take_setup_spawns(), 0);
+    assert!(TRIED.with(|tried| tried.borrow().is_empty()));
+}
+
+#[test]
+fn a_minimised_window_counts_no_notice_time() {
+    let (mut rig, base) = notice_rig("notice-minimised");
+    raise_notice(&mut rig, base);
+    for step in 1..=30 {
+        let at = base + Duration::from_millis(100 + 500 * step);
+        rig.drawn_seen(at, Some(false), Some(true));
+    }
+    assert!(!rig.noticing());
+    assert_eq!(take_setup_spawns(), 0);
+    assert!(TRIED.with(|tried| tried.borrow().is_empty()));
+}
+
+#[test]
+fn opening_settings_or_the_picker_during_the_notice_ends_it() {
+    for screen in [Screen::Settings, Screen::Picker] {
+        let (mut rig, base) = notice_rig("notice-screen");
+        raise_notice(&mut rig, base);
+        let ctx = rig.ctx.clone();
+        rig.app.set_screen(&ctx, screen);
+        rig.drawn(base, 600);
+        assert!(!rig.noticing(), "{screen:?}");
+        for step in 1..=20 {
+            rig.drawn(base, 600 + 500 * step);
+        }
+        assert_eq!(take_setup_spawns(), 0, "{screen:?}");
+        assert!(TRIED.with(|tried| tried.borrow().is_empty()), "{screen:?}");
+    }
+}
+
+#[test]
+fn a_dialog_open_during_the_notice_ends_it() {
+    // The quit question, then the confirmation of 그대로 보여주기.
+    for dialog in ["question", "confirm"] {
+        let (mut rig, base) = notice_rig("notice-dialog");
+        raise_notice(&mut rig, base);
+        if dialog == "question" {
+            let text = rig.app.strings.quit_ask(None);
+            rig.app.quit_question = Some(question(text, true));
+        } else {
+            rig.app.confirm = Some(Confirm {
+                focus_pending: true,
+                arming: Arming::NotShown,
+            });
+        }
+        rig.drawn(base, 600);
+        assert!(!rig.noticing(), "{dialog}");
+        assert!(TRIED.with(|tried| tried.borrow().is_empty()), "{dialog}");
+    }
+}
+
+/// The setting turned off by the App's own choice while the notice is up,
+/// the main screen staying: the notice ends and nothing is stored.
+#[test]
+fn turning_the_setting_off_during_the_notice_ends_it_and_stores_nothing() {
+    let (mut rig, base) = notice_rig("notice-setting-off");
+    raise_notice(&mut rig, base);
+    let off = UserSettings {
+        auto_update: AutoUpdate::Off,
+        ..rig.app.saved.user
+    };
+    rig.app.choose(off, base + Duration::from_millis(150));
+    for step in 1..=20 {
+        rig.drawn(base, 100 + 500 * step);
+    }
+    assert_eq!(rig.app.screen, Screen::Main);
+    assert!(!rig.noticing());
+    assert_eq!(take_setup_spawns(), 0);
+    assert!(TRIED.with(|tried| tried.borrow().is_empty()));
+}
+
+/// A notice is a busy machine: a pressed download's sweep pending when it
+/// is up is dropped, as under every busy state of the pressed install.
+#[test]
+fn a_notice_drops_a_pending_pressed_sweep_as_a_busy_machine_does() {
+    use super::install::DownloadSweep;
+    let (mut rig, base) = notice_rig("notice-pressed-sweep");
+    raise_notice(&mut rig, base);
+    rig.app.download_sweep = DownloadSweep::AwaitStart { pressed: true };
+    rig.drawn(base, 200);
+    assert!(rig.noticing());
+    assert!(matches!(rig.app.download_sweep, DownloadSweep::None));
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+}
+
+/// A window the system reports covered (occluded, not minimised, focused)
+/// counts no notice time: the notice ends, nothing is stored.
+#[test]
+fn an_occluded_window_counts_no_notice_time() {
+    let (mut rig, base) = notice_rig("notice-occluded");
+    raise_notice(&mut rig, base);
+    for step in 1..=30 {
+        let at = base + Duration::from_millis(100 + 500 * step);
+        let mut input = input_focused(Some(true), false, Some(true), Vec::new());
+        if let Some(info) = input.viewports.get_mut(&ViewportId::ROOT) {
+            // A value a system that reports occlusion gives; Windows reports only minimised.
+            info.occluded = Some(true);
+        }
+        let app = &mut rig.app;
+        let _ = rig.ctx.run_logic(&input, |ctx| app.on_logic(ctx, at));
+        frame(&rig.ctx, Vec::new(), |ui| app.on_ui(ui, (at, wall_of(at))));
+    }
+    assert!(!rig.noticing());
+    assert_eq!(take_setup_spawns(), 0);
+    assert!(TRIED.with(|tried| tried.borrow().is_empty()));
+}
+
+/// A Windows handle that may not check unasked (a debug build, or a copy
+/// elsewhere, by the handle's own answer) owes no download by itself, even
+/// where the window's own two facts say an installed release build.
+#[test]
+fn a_handle_that_may_not_ask_unasked_owes_no_download_on_windows() {
+    let mut rig = automatic_rig("auto-unasked-false");
+    assert!(rig.app.release && rig.app.in_place);
+    rig.script.unasked.set(Some(false));
+    rig.found("0.2.0");
+    rig.pass();
+    rig.pass();
+    assert!(!rig.app.download_owed);
+    assert!(!awaits_unpressed(&rig.app));
+    assert_eq!((take_sweeps(), take_download_spawns()), (0, 0));
+}
+
+/// A version stored as tried while Garim's own download waits for its
+/// sweep (a press of Install elsewhere, a skip) is not fetched when the
+/// sweep ends clean.
+#[test]
+fn a_version_stored_during_the_unpressed_sweep_is_not_downloaded() {
+    let mut rig = automatic_rig("auto-stored-during-sweep");
+    rig.app.sweep = SweepHandle::ended(SweepState::Running);
+    rig.found("0.2.0");
+    assert!(awaits_unpressed(&rig.app));
+    let path = rig.app.saved.path.clone().expect("a settings path");
+    crate::settings::save_update_tried(&path, &version_of("0.2.0")).expect("stored");
+    rig.app.reload_tried();
+    rig.app.sweep = SweepHandle::ended(SweepState::Clean);
+    rig.pass();
+    rig.pass();
+    assert_eq!(take_download_spawns(), 0);
+}
+
+/// A start with no window (hidden at once) leaves the machine no chance;
+/// the first show gives one.
+#[test]
+fn a_start_hidden_gives_no_chance_until_the_window_is_shown() {
+    let mut rig = windows_rig("hidden-start");
+    let ctx = rig.ctx.clone();
+    rig.app.set_hidden(true);
+    for _ in 0..3 {
+        rig.pass_seen(Some(false), Some(false));
+        assert!(!rig.app.windows_install.chance());
+    }
+    rig.app.show_window(&ctx);
+    rig.pass();
+    assert!(rig.app.windows_install.chance());
+}
+
+#[test]
+fn a_lock_during_the_notice_ends_it_and_stores_nothing() {
+    let (mut rig, base) = notice_rig("notice-lock");
+    raise_notice(&mut rig, base);
+    rig.app.keeper.set_locked(true);
+    for step in 1..=20 {
+        rig.drawn(base, 100 + 500 * step);
+    }
+    assert!(!rig.noticing());
+    assert_eq!(take_setup_spawns(), 0);
+    assert!(TRIED.with(|tried| tried.borrow().is_empty()));
+}
+
+/// The showing's chance is used at its first drawn, focused pass even
+/// while the session is locked: an unlock in the same showing raises
+/// nothing.
+#[test]
+fn no_notice_begins_while_the_session_is_locked() {
+    let (mut rig, base) = notice_rig("notice-locked");
+    rig.app.keeper.set_locked(true);
+    rig.drawn(base, 0);
+    rig.drawn(base, 100);
+    assert!(!rig.noticing());
+    rig.app.keeper.set_locked(false);
+    for step in 1..=5 {
+        rig.drawn(base, 100 + 500 * step);
+    }
+    assert!(!rig.noticing());
+}
+
+/// Showing a window already shown is no new showing: no new chance.
+#[test]
+fn show_window_on_a_shown_window_gives_no_new_chance() {
+    let (mut rig, base) = notice_rig("notice-show-shown");
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Settings);
+    rig.drawn(base, 0);
+    rig.drawn(base, 100);
+    rig.app.set_screen(&ctx, Screen::Main);
+    rig.app.show_window(&ctx);
+    for step in 1..=5 {
+        rig.drawn(base, 100 + 500 * step);
+    }
+    assert!(!rig.noticing());
+}
+
+/// A hide and a show between two passes is a new showing with a chance of
+/// its own.
+#[test]
+fn a_hide_and_a_show_between_two_passes_is_a_new_showing() {
+    let (mut rig, base) = notice_rig("notice-new-showing");
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Settings);
+    rig.drawn(base, 0);
+    rig.drawn(base, 100);
+    rig.app.set_screen(&ctx, Screen::Main);
+    rig.app.hide(&ctx);
+    rig.app.show_window(&ctx);
+    rig.drawn(base, 200);
+    rig.drawn(base, 300);
+    assert!(rig.noticing());
+}
+
+impl WindowsRig {
+    /// The notice raised with a recording tray that is there, then a close
+    /// in a drawn pass at 200 ms, which hides the window, and logic passes
+    /// of the hidden window; the tray's record.
+    fn closed_during_the_notice(&mut self, base: Instant) -> Rc<RefCell<Record>> {
+        let record = tray_on(&mut self.app);
+        raise_notice(self, base);
+        self.logic_at(base + Duration::from_millis(200), Some(true), true);
+        assert!(self.app.hidden && !self.app.quitting, "the close hid");
+        // Past the notice's 8 s, on the clock the drawn passes use.
+        for step in 1..=20 {
+            let at = base + Duration::from_millis(200 + 500 * step);
+            self.logic_at(at, Some(false), false);
+        }
+        record
+    }
+
+    /// One logic pass at `at` (no `ui`), with the window's visibility as
+    /// given and a close asked when `close`; focused only when visible.
+    fn logic_at(&mut self, at: Instant, visible: Option<bool>, close: bool) {
+        let input = input_focused(visible, close, visible, Vec::new());
+        let app = &mut self.app;
+        let _ = self.ctx.run_logic(&input, |ctx| app.on_logic(ctx, at));
+    }
+}
+
+#[test]
+fn a_close_that_hides_during_the_notice_ends_it_and_starts_no_setup() {
+    let (mut rig, base) = notice_rig("notice-close-hides");
+    rig.closed_during_the_notice(base);
+    assert!(!rig.noticing());
+    assert_eq!(take_setup_spawns(), 0);
+    assert!(TRIED.with(|tried| tried.borrow().is_empty()));
+}
+
+/// The tray's Open after such a hide is a new showing: the notice begins
+/// again at its first drawn, focused passes.
+#[test]
+fn a_show_from_the_tray_after_a_hide_begins_the_notice_again() {
+    let (mut rig, base) = notice_rig("notice-close-then-open");
+    let record = rig.closed_during_the_notice(base);
+    assert!(!rig.noticing(), "premise");
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    rig.logic_at(base + Duration::from_millis(10_500), Some(false), false);
+    assert!(!rig.app.hidden, "the Open showed the window");
+    rig.drawn(base, 11_000);
+    rig.drawn(base, 11_100);
+    assert!(rig.noticing());
+}
+
+/// A store that fails at Garim's own start refuses the version for the
+/// run: no second notice in any later showing.
+#[test]
+fn a_failed_store_raises_no_second_notice_in_the_run() {
+    let (mut rig, base) = notice_rig("notice-store-fails");
+    rig.app.setup_seam.save_tried = failing_store;
+    raise_notice(&mut rig, base);
+    for step in 1..=20 {
+        rig.drawn(base, 100 + 500 * step);
+    }
+    assert_eq!(take_setup_spawns(), 0);
+    assert_eq!(rig.app.unattended_refused, Some(version_of("0.2.0")));
+    let ctx = rig.ctx.clone();
+    rig.app.hide(&ctx);
+    rig.app.show_window(&ctx);
+    for step in 0..10 {
+        rig.drawn(base, 20_000 + 500 * step);
+        assert!(!rig.noticing(), "{step}");
+    }
+    assert_eq!(take_setup_spawns(), 0);
+}
+
+/// "Skip this version" on the row stores the version and starts nothing;
+/// the next showing raises no notice for it.
+#[test]
+fn skip_on_the_row_stores_the_version_and_starts_nothing() {
+    let (mut rig, base) = notice_rig("notice-skip");
+    raise_notice(&mut rig, base);
+    let tree = rig.drawn(base, 200);
+    let skip = rig
+        .app
+        .strings
+        .label(crate::window::main_view::NOTICE_SKIP_ID);
+    let at = bounds(tree.named(&skip).expect("the skip button")).center();
+    let app = &mut rig.app;
+    click(&rig.ctx, at, |ui| {
+        let at = base + Duration::from_millis(300);
+        app.on_ui(ui, (at, wall_of(at)))
+    });
+    rig.drawn(base, 400);
+    assert!(!rig.noticing());
+    assert_eq!(
+        TRIED.with(|tried| tried.borrow().clone()),
+        [version_of("0.2.0")]
+    );
+    for step in 1..=20 {
+        rig.drawn(base, 400 + 500 * step);
+    }
+    assert_eq!(take_setup_spawns(), 0);
+}
+
+/// On macOS and Linux nothing of the notice runs: no row, no store, no
+/// Setup, whatever is planted.
+#[test]
+fn on_macos_and_linux_nothing_of_the_notice_runs() {
+    for system in [System::Macos, System::Linux] {
+        let ctx = themed();
+        let mut app = app(system);
+        app.install_follows = true;
+        app.release = true;
+        app.in_place = true;
+        app.saved.user.auto_update = AutoUpdate::On;
+        app.tried = crate::settings::Tried::No;
+        app.setup_seam.save_tried = recorded_tried;
+        app.setup_seam.spawn = setup_inline;
+        let file = crate::updater::update_file(&signed_find("0.2.0")).expect("a file");
+        app.download = Download::Ready {
+            file,
+            path: PathBuf::from("Garim-0.2.0-setup.exe"),
+        };
+        let base = rig_now();
+        for step in 0..30 {
+            let at = base + Duration::from_millis(500 * step);
+            let input = input_focused(Some(true), false, Some(true), Vec::new());
+            let _ = ctx.run_logic(&input, |ctx| app.on_logic(ctx, at));
+            let tree = frame(&ctx, Vec::new(), |ui| app.on_ui(ui, (at, wall_of(at))));
+            let line = notice_line(&app, "0.2.0");
+            assert!(!tree.texts().contains(&line), "{system:?}");
+        }
+        assert_eq!(app.windows_install.phase(), &SetupPhase::Idle, "{system:?}");
+        assert_eq!(take_setup_spawns(), 0, "{system:?}");
+        assert!(TRIED.with(|tried| tried.borrow().is_empty()), "{system:?}");
+        assert!(app.notice_drawn.is_none(), "{system:?}");
+    }
+}
+
+/// The row's sentence and button are the brief's drafts in both languages,
+/// each with the draft mark directly above it, read by lines from
+/// normalised text (a Windows checkout holds the files with CRLF).
+#[test]
+fn the_windows_unattended_strings_are_the_drafts_given() {
+    use crate::window::main_view::{NOTICE_ID, NOTICE_SKIP_ID};
+    let texts = [
+        (
+            NOTICE_ID,
+            "0.2.0 버전을 곧 설치해요.",
+            "Installing 0.2.0 in a moment.",
+        ),
+        (NOTICE_SKIP_ID, "이 버전 건너뛰기", "Skip this version"),
+    ];
+    let mark = "# draft (update on Windows): not yet confirmed by the maintainer";
+    let (korean, english) = (Strings::new(Locale::Ko), Strings::new(Locale::En));
+    let version = version_of("0.2.0");
+    for (id, ko, en) in texts {
+        assert_eq!(korean.install_line(id, &version), ko, "{id}");
+        assert_eq!(english.install_line(id, &version), en, "{id}");
+        for source in [
+            include_str!("../../../../../i18n/en/about.ftl"),
+            include_str!("../../../../../i18n/ko/about.ftl"),
+        ] {
+            let text = source.replace("\r\n", "\n");
+            let lines: Vec<&str> = text.lines().collect();
+            let entry = format!("{id} =");
+            let at = lines.iter().position(|line| line.starts_with(&entry));
+            let at = at.unwrap_or_else(|| panic!("{id} missing"));
+            assert!(at > 0 && lines[at - 1] == mark, "{id}");
+        }
+    }
+    // The sentence under the setting in Settings, on Windows.
+    let id = crate::window::settings_view::AUTO_UPDATE_NOTE_ID;
+    assert_eq!(
+        korean.label(id),
+        "가림이 새 버전을 스스로 받아요. 창을 열면 알려 드린 뒤 Windows에 설치를 요청해요."
+    );
+    assert_eq!(
+        english.label(id),
+        "Garim downloads new versions by itself. When you open its window it says so, then asks Windows to install."
+    );
+    for source in [
+        include_str!("../../../../../i18n/en/settings.ftl"),
+        include_str!("../../../../../i18n/ko/settings.ftl"),
+    ] {
+        let text = source.replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let entry = format!("{id} =");
+        let at = lines.iter().position(|line| line.starts_with(&entry));
+        let at = at.unwrap_or_else(|| panic!("{id} missing"));
+        assert!(at > 0 && lines[at - 1] == mark, "{id}");
+    }
+}
+
+/// Outside test code, an assignment to a field named `hidden` appears in
+/// `app.rs` and `app/install.rs` only inside `set_hidden`. Read by lines,
+/// CRLF normalised.
+#[test]
+fn hidden_is_assigned_only_through_set_hidden() {
+    let app = compact_outside_tests(&include_str!("../app.rs").replace("\r\n", "\n"));
+    let install = compact_outside_tests(&include_str!("install.rs").replace("\r\n", "\n"));
+    let setter = app.find("fnset_hidden(").expect("set_hidden");
+    let end = setter + 3 + app[setter + 3..].find("fn").expect("a next item");
+    // An assignment, not a comparison (`==`).
+    let assignments = |text: &str| -> Vec<usize> {
+        text.match_indices(".hidden=")
+            .map(|(at, _)| at)
+            .filter(|at| !text[at + ".hidden=".len()..].starts_with('='))
+            .collect()
+    };
+    let in_app = assignments(&app);
+    assert!(!in_app.is_empty());
+    for at in in_app {
+        let before = app.get(at.saturating_sub(80)..at).unwrap_or_default();
+        assert!((setter..end).contains(&at), "app.rs: {before}");
+    }
+    assert!(assignments(&install).is_empty(), "install.rs");
+}
+
+/// An Intel Mac reads the macOS table, finds the file and is told this Mac
+/// cannot install it.
+#[test]
+fn an_intel_mac_still_says_not_this_mac() {
+    assert_eq!(
+        platform::manifest_target(System::Macos, platform::Arch::X86_64),
+        Some(crate::updater::Target::MacosArm64)
+    );
+    let (_ctx, mut app, script) = following(Host::MacNotOffered, passed_verdict(), Some(holds()));
+    script.find(signed_find("0.2.0"));
+    logic_shown(&_ctx, &mut app, 2);
+    assert_eq!(
+        app.install_shown,
+        InstallShown::NotHere(InstallNotHere::NotThisMac, version_of("0.2.0"))
+    );
+}
+
+// The pace a drawn screen asks for: the camera's (`REPAINT`) only while a
+// status that says a bare frame is or was sent could be chosen, the tray's
+// poll (`TRAY_POLL`) otherwise.
+
+/// The root viewport's delay after one full pass (`logic` then `ui` in one
+/// `run_ui`, as `full` runs them) dated `at`.
+fn delay_of_pass(ctx: &egui::Context, app: &mut App, at: Instant) -> Duration {
+    delay_of_input(ctx, app, at, input(Some(true), false, Vec::new()))
+}
+
+/// [`delay_of_pass`] with the pass's `input`.
+fn delay_of_input(ctx: &egui::Context, app: &mut App, at: Instant, input: RawInput) -> Duration {
+    let mut output = ctx.run_ui(input, |ui| {
+        app.both_at(ui, at);
+    });
+    output.textures_delta.clear();
+    output
+        .viewport_output
+        .remove(&ViewportId::ROOT)
+        .map(|viewport| viewport.repaint_delay)
+        .expect("the root viewport's output")
+}
+
+/// The pace the screen asks for once settled: drawn passes until one asks
+/// for no immediate pass, then the delay of one more pass. Each pass is
+/// dated by `next`. egui asks for immediate passes after a layout change,
+/// a texture, and while its own animations run (Settings' scroll bar fades
+/// in over 13 passes): with no time in the input, egui moves its own clock
+/// by its predicted frame time (1/60 s) a pass, so they end within a fixed
+/// count of passes, bounded here at 30.
+fn pace_after_by(
+    ctx: &egui::Context,
+    app: &mut App,
+    mut next: impl FnMut() -> Instant,
+) -> Duration {
+    let settled = (0..30).any(|_| !delay_of_pass(ctx, app, next()).is_zero());
+    assert!(settled, "something pending asks for immediate passes");
+    delay_of_pass(ctx, app, next())
+}
+
+/// Full passes of the picker until it has made every thumbnail (one a
+/// pass, so at most one pass per picture and one more).
+fn thumbnails_made(ctx: &egui::Context, app: &mut App) {
+    for _ in 0..=BackgroundPicture::ALL.len() {
+        if !app.thumbs.pending() {
+            return;
+        }
+        delay_of_pass(ctx, app, rig_pass());
+    }
+    assert!(!app.thumbs.pending(), "a thumbnail is still to be made");
+}
+
+/// [`pace_after_by`] with plain passes on the rig's clock.
+fn pace_after(ctx: &egui::Context, app: &mut App) -> Duration {
+    pace_after_by(ctx, app, rig_pass)
+}
+
+/// A source whose every start fails with `error`, and whose `readers`
+/// answers `readers`: no loop ever exists.
+struct Failing {
+    error: StageError,
+    readers: Option<ReaderCount>,
+}
+
+impl LoopSource for Failing {
+    fn start(&mut self, _: pipeline::Settings) -> Result<Started, StageError> {
+        Err(self.error)
+    }
+
+    fn readers(&self) -> Option<ReaderCount> {
+        self.readers
+    }
+}
+
+/// A shown app with no tray on a [`Failing`] source, once its first start
+/// has failed and the keeper has taken one more turn: Idle, no loop, and
+/// none started again (a failed start is re-armed only when the window's
+/// demand ends, and without a tray a reader starts nothing).
+fn failed_app(error: StageError, readers: Option<ReaderCount>) -> (egui::Context, App) {
+    failed_app_on(System::Macos, error, readers)
+}
+
+/// [`failed_app`] on `system`.
+fn failed_app_on(
+    system: System,
+    error: StageError,
+    readers: Option<ReaderCount>,
+) -> (egui::Context, App) {
+    let keeper = spawn(Box::new(Failing { error, readers }), settings());
+    let mut app = on_guard(App::new(
+        keeper,
+        Strings::for_system(Locale::En, system),
+        english_start(),
+        recording(system).0,
+        None,
+        unsaved(),
+        false,
+    ));
+    app.download_seam.spawn = download_no_thread;
+    app.pass_lease = RIG_LEASE;
+    let ctx = themed();
+    pass_of(&ctx, &mut app);
+    let failed = |view: &crate::keeper::LoopView| {
+        view.phase == crate::keeper::Phase::Idle && view.start_error.is_some()
+    };
+    assert!(
+        app.keeper.wait_for_view(failed, 100).is_some(),
+        "no failure"
+    );
+    assert!(app.keeper.wait_for_turn(GUARD));
+    (ctx, app)
+}
+
+/// A start that found no camera.
+fn no_camera_app() -> (egui::Context, App) {
+    no_camera_app_on(System::Macos)
+}
+
+/// [`no_camera_app`] on `system`.
+fn no_camera_app_on(system: System) -> (egui::Context, App) {
+    failed_app_on(
+        system,
+        StageError::capture(CaptureErrorKind::NoCamera),
+        None,
+    )
+}
+
+/// A [`Scripted`] app whose loop under `settings` ran with no reader, sent
+/// a frame `published` accepts, and was stopped when the window went to
+/// Settings; the window is back on the main screen, where the next start
+/// failed with a camera error of kind `Other` (the stopped row). Idle, no
+/// reader, no loop.
+fn stopped_after(
+    settings: pipeline::Settings,
+    published: impl Fn(Option<PolicyOutput>) -> bool,
+) -> Reading {
+    let (mut run, steps, _starts) = scripted(System::Macos, settings);
+    steps.send(Step::Start).expect("sent");
+    show(&mut run);
+    await_running(&run);
+    run.readers(ReaderCount::Known(0));
+    deliver_until(&run, 300, published);
+    steps
+        .send(Step::Fail(CaptureErrorKind::Other))
+        .expect("sent");
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    pass_run(&mut run);
+    await_view(&run, |view| {
+        view.phase == crate::keeper::Phase::Idle && view.generation == 1
+    });
+    run.app.set_screen(&run.ctx, Screen::Main);
+    pass_run(&mut run);
+    await_failure(&run);
+    run
+}
+
+/// A covered (not bare) frame.
+fn not_bare(published: Option<PolicyOutput>) -> bool {
+    published.is_some_and(|policy| {
+        !matches!(policy, PolicyOutput::Neutral | PolicyOutput::NotCovering) && policy != AS_IS
+    })
+}
+
+#[test]
+fn a_still_row_asks_for_exactly_the_tray_pace() {
+    let (ctx, mut app) = no_camera_app();
+    assert_eq!(pace_after(&ctx, &mut app), TRAY_POLL, "no camera");
+    let detector = StageError {
+        stage: Stage::Detect,
+        recovery: Recovery::Fatal,
+    };
+    let (ctx, mut app) = failed_app(detector, None);
+    let row = crate::view_model::window_row(&app.preview.unseen_facts(&app.keeper, rig_now()));
+    assert_eq!(row, Row::CoverNotStarted);
+    assert_eq!(pace_after(&ctx, &mut app), TRAY_POLL, "cover not started");
+    let mut run = stopped_after(settings(), not_bare);
+    let facts = run.app.preview.unseen_facts(&run.app.keeper, rig_now());
+    assert_eq!(crate::view_model::window_row(&facts), Row::Stopped);
+    assert!(not_bare(facts.published), "{:?}", facts.published);
+    assert_eq!(pace_after(&run.ctx, &mut run.app), TRAY_POLL, "stopped");
+}
+
+#[test]
+fn a_running_loop_asks_for_the_camera_pace() {
+    let mut run = reading_counted(settings(), ReaderCount::Known(0));
+    await_running(&run);
+    assert_eq!(pace_after(&run.ctx, &mut run.app), REPAINT);
+}
+
+#[test]
+fn a_starting_loop_asks_for_the_camera_pace() {
+    let (mut run, steps, starts) = scripted(System::Macos, settings());
+    show(&mut run);
+    await_start(&run, &starts, 1);
+    assert_eq!(pace_after(&run.ctx, &mut run.app), REPAINT);
+    assert_eq!(
+        run.app.keeper.view().phase,
+        crate::keeper::Phase::Starting,
+        "the start was held throughout"
+    );
+    steps
+        .send(Step::Fail(CaptureErrorKind::Other))
+        .expect("sent");
+}
+
+/// A [`ReadingSource`] whose loops' cameras, when closed, wait for the
+/// test's word (or [`GUARD`], so a test that fails does not hang): a stop
+/// is held in `Stopping` until the test sends on the gate.
+struct HeldStop(ReadingSource, Arc<Mutex<std::sync::mpsc::Receiver<()>>>);
+
+/// Waits for the gate before it is dropped with the camera it holds.
+struct StopGate(Arc<Mutex<std::sync::mpsc::Receiver<()>>>);
+
+impl Drop for StopGate {
+    fn drop(&mut self) {
+        if let Ok(gate) = self.0.lock() {
+            let _ = gate.recv_timeout(GUARD);
+        }
+    }
+}
+
+impl LoopSource for HeldStop {
+    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        let mut started = self.0.start_loop(settings, false, None)?;
+        // The gate drops first, so the camera closes only once it opened.
+        started.camera = Box::new((StopGate(Arc::clone(&self.1)), started.camera));
+        Ok(started)
+    }
+}
+
+/// A shown app with no tray whose loop runs with no reader and was asked
+/// to stop when the window went to Settings; the stop is held in
+/// `Stopping` until the returned gate is sent on.
+fn stopping() -> (egui::Context, App, std::sync::mpsc::Sender<()>) {
+    let (gate, held) = std::sync::mpsc::channel();
+    let source = HeldStop(
+        ReadingSource {
+            found: Found::NoFaces,
+            count: Arc::new(Mutex::new(ReaderCount::Known(0))),
+            camera: CameraSlot::default(),
+            driver: DriverSlot::default(),
+            clock: Arc::new(AtomicU64::new(0)),
+            keep_unknown: false,
+            reopens: None,
+            built: Arc::default(),
+        },
+        Arc::new(Mutex::new(held)),
+    );
+    let mut app = on_guard(App::new(
+        spawn(Box::new(source), settings()),
+        Strings::for_system(Locale::En, System::Macos),
+        english_start(),
+        recording(System::Macos).0,
+        None,
+        unsaved(),
+        false,
+    ));
+    app.download_seam.spawn = download_no_thread;
+    app.pass_lease = RIG_LEASE;
+    let ctx = themed();
+    pass_of(&ctx, &mut app);
+    let running = |view: &crate::keeper::LoopView| view.phase == crate::keeper::Phase::Running;
+    assert!(app.keeper.wait_for_view(running, 100).is_some(), "no loop");
+    app.set_screen(&ctx, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    let stopping = |view: &crate::keeper::LoopView| view.phase == crate::keeper::Phase::Stopping;
+    assert!(app.keeper.wait_for_view(stopping, 100).is_some(), "no stop");
+    (ctx, app, gate)
+}
+
+#[test]
+fn a_stopping_loop_asks_for_the_camera_pace() {
+    let (ctx, mut app, gate) = stopping();
+    app.set_screen(&ctx, Screen::Main);
+    assert_eq!(pace_after(&ctx, &mut app), REPAINT);
+    assert_eq!(
+        app.keeper.view().phase,
+        crate::keeper::Phase::Stopping,
+        "the stop was held throughout"
+    );
+    gate.send(()).expect("sent");
+}
+
+#[test]
+fn a_still_sub_screen_asks_for_exactly_the_tray_pace() {
+    let (ctx, mut app) = no_camera_app();
+    app.set_screen(&ctx, Screen::Settings);
+    assert_eq!(pace_after(&ctx, &mut app), TRAY_POLL);
+    assert_eq!(app.keeper.view().phase, crate::keeper::Phase::Idle);
+}
+
+/// A stop shows the loop as stopped, not live, and no app reads: the loop
+/// that still exists keeps the camera's pace on Settings too.
+#[test]
+fn a_sub_screen_over_a_stopping_loop_asks_for_the_camera_pace() {
+    let (ctx, mut app, gate) = stopping();
+    assert_eq!(app.screen, Screen::Settings);
+    assert_eq!(pace_after(&ctx, &mut app), REPAINT);
+    assert_eq!(
+        app.keeper.view().phase,
+        crate::keeper::Phase::Stopping,
+        "the stop was held throughout"
+    );
+    gate.send(()).expect("sent");
+}
+
+#[test]
+fn a_stalled_running_loop_asks_for_the_camera_pace() {
+    let mut run = reading_counted(settings(), ReaderCount::Known(0));
+    await_running(&run);
+    deliver_until(&run, 300, not_bare);
+    pass_run(&mut run);
+    // Passes two seconds on: the last composed frame has stood too long.
+    let stale = Duration::from_secs(2);
+    let at = rig_now() + stale;
+    let facts = run.app.preview.unseen_facts(&run.app.keeper, at);
+    assert_eq!(facts.liveness, Liveness::Stopped);
+    let pace = pace_after_by(&run.ctx, &mut run.app, || rig_pass() + stale);
+    assert_eq!(pace, REPAINT);
+}
+
+#[test]
+fn a_loop_standing_on_a_capture_error_asks_for_the_camera_pace() {
+    let mut rig = standing_on_a_busy_camera();
+    rig.run.readers(ReaderCount::Known(0));
+    let facts = rig
+        .run
+        .app
+        .preview
+        .unseen_facts(&rig.run.app.keeper, rig_now());
+    assert_eq!(crate::view_model::window_row(&facts), Row::CameraCannotOpen);
+    assert_eq!(pace_after(&rig.run.ctx, &mut rig.run.app), REPAINT);
+}
+
+#[test]
+fn a_reading_app_with_no_loop_asks_for_the_camera_pace() {
+    let error = StageError::capture(CaptureErrorKind::NoCamera);
+    let (ctx, mut app) = failed_app(error, Some(ReaderCount::Known(1)));
+    let facts = app.preview.unseen_facts(&app.keeper, rig_now());
+    assert_eq!(facts.readers, Readers::Reading);
+    assert!(!facts.loop_exists_or_starting);
+    assert_eq!(pace_after(&ctx, &mut app), REPAINT);
+}
+
+#[test]
+fn show_as_is_keeps_the_camera_pace_on_a_still_row() {
+    for system in SYSTEMS {
+        let (ctx, mut app) = no_camera_app_on(system);
+        assert_eq!(
+            pace_after(&ctx, &mut app),
+            TRAY_POLL,
+            "the premise, {system:?}"
+        );
+        app.saved.user.face_lost = FaceLost::AsIs;
+        assert_eq!(pace_after(&ctx, &mut app), REPAINT, "{system:?}");
+    }
+}
+
+#[test]
+fn covering_off_keeps_the_camera_pace_on_a_still_row() {
+    for system in SYSTEMS {
+        let (ctx, mut app) = no_camera_app_on(system);
+        assert_eq!(
+            pace_after(&ctx, &mut app),
+            TRAY_POLL,
+            "the premise, {system:?}"
+        );
+        app.covering = Covering::Off;
+        assert_eq!(pace_after(&ctx, &mut app), REPAINT, "{system:?}");
+    }
+}
+
+/// A loop sent a frame as it is and stopped; the stored setting is strong
+/// blur (the loop was given "show as is" by its keeper), and no reader is
+/// known: the warning that a reader may hold a bare frame keeps the pace.
+#[test]
+fn a_bare_last_frame_keeps_the_camera_pace_after_the_setting_changed() {
+    let as_is = pipeline::Settings {
+        face_lost: FaceLostSetting::ShowAsIs,
+        ..settings()
+    };
+    let mut run = stopped_after(as_is, |published| published == Some(AS_IS));
+    assert_eq!(
+        run.app.saved.user.face_lost,
+        UserSettings::default().face_lost
+    );
+    let facts = run.app.preview.unseen_facts(&run.app.keeper, rig_now());
+    assert_ne!(facts.readers, Readers::Reading);
+    assert_eq!(crate::view_model::window_row(&facts), Row::BareFaceLastSent);
+    assert_eq!(pace_after(&run.ctx, &mut run.app), REPAINT);
+}
+
+/// As above, for a frame sent with covering off and covering on again.
+#[test]
+fn a_last_frame_sent_with_covering_off_keeps_the_camera_pace_after_covering_is_on() {
+    let off = pipeline::Settings {
+        covering: Covering::Off,
+        ..settings()
+    };
+    let not_covering = Some(PolicyOutput::NotCovering);
+    let mut run = stopped_after(off, |published| published == not_covering);
+    assert_eq!(run.app.covering, Covering::On);
+    let facts = run.app.preview.unseen_facts(&run.app.keeper, rig_now());
+    assert_ne!(facts.readers, Readers::Reading);
+    assert_eq!(
+        crate::view_model::window_row(&facts),
+        Row::NotCoveringLastSent
+    );
+    assert_eq!(pace_after(&run.ctx, &mut run.app), REPAINT);
+}
+
+/// A [`counted_on`] app whose keeper has the product's lease on a clock
+/// only the test moves (as in
+/// `a_window_whose_passes_stop_ends_its_demand_after_the_lease`), its first
+/// start failed and settled, and its screen settled on the still row at the
+/// tray's pace; the clock and the time of the last pass.
+fn still_on_the_lease() -> (egui::Context, App, Arc<AtomicU64>, ClockAt) {
+    let base = rig_now();
+    let clock = ClockAt(Arc::new(Mutex::new(base)));
+    let read = clock.clone();
+    let timing = Timing {
+        now: Arc::new(move || read.now()),
+        ..Timing::default()
+    };
+    let (mut app, starts) = counted_on(timing);
+    app.download_seam.spawn = download_no_thread;
+    assert_eq!(app.pass_lease, PASS_LEASE);
+    let ctx = themed();
+    delay_of_pass(&ctx, &mut app, base);
+    assert_eq!(settle(&app, &starts, 1), 1);
+    // Passes a millisecond apart, within the lease, until the screen asks
+    // for no immediate pass.
+    let mut at = base;
+    let pace = pace_after_by(&ctx, &mut app, || {
+        at += Duration::from_millis(1);
+        at
+    });
+    assert_eq!(pace, TRAY_POLL, "not the still row");
+    clock.set(at);
+    (ctx, app, starts, clock)
+}
+
+/// The keeper's clock in [`still_on_the_lease`]: the time of the last pass.
+#[derive(Clone)]
+struct ClockAt(Arc<Mutex<Instant>>);
+
+impl ClockAt {
+    fn now(&self) -> Instant {
+        *self.0.lock().expect("the clock")
+    }
+
+    fn set(&self, at: Instant) {
+        *self.0.lock().expect("the clock") = at;
+    }
+}
+
+/// The keeper's clock moves `gap` on and the keeper takes a turn that
+/// looks at it; then a drawn pass at that time: its pace.
+fn looked_then_drawn(
+    ctx: &egui::Context,
+    app: &mut App,
+    clock: &ClockAt,
+    gap: Duration,
+) -> Duration {
+    let at = clock.now() + gap;
+    clock.set(at);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    delay_of_pass(ctx, app, at)
+}
+
+/// Drawn at the tray's poll, a still row keeps the window shown for the
+/// keeper: before every pass the keeper looks at the pass's time, which is
+/// within the lease of the last one, so the window's demand never ends and
+/// the failed start is not tried again.
+#[test]
+fn a_still_row_at_the_tray_pace_keeps_the_window_shown() {
+    let (ctx, mut app, starts, clock) = still_on_the_lease();
+    let gaps = [TRAY_POLL; 4]
+        .into_iter()
+        .chain([PASS_LEASE - Duration::from_millis(1); 4]);
+    for gap in gaps {
+        let pace = looked_then_drawn(&ctx, &mut app, &clock, gap);
+        assert_eq!(pace, TRAY_POLL, "{gap:?}");
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "{gap:?}");
+    }
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+}
+
+/// One pass later than the lease and one look of the keeper: the window's
+/// demand ended and the next drawn pass makes a new one, so the failed
+/// start is tried once more, and only once: the passes after it come
+/// within the lease.
+#[test]
+fn a_late_pass_on_a_failed_start_retries_once_and_only_once() {
+    let (ctx, mut app, starts, clock) = still_on_the_lease();
+    let late = PASS_LEASE + TICK + Duration::from_millis(1);
+    looked_then_drawn(&ctx, &mut app, &clock, late);
+    assert_eq!(settle(&app, &starts, 2), 2, "the late pass retried nothing");
+    for _ in 0..4 {
+        looked_then_drawn(&ctx, &mut app, &clock, TRAY_POLL);
+    }
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+}
+
+/// `run` hands the keeper a wake on the window's context, as it does the
+/// other wakes: a still screen drawn at the tray's poll sees a change of
+/// the loop's phase at once.
+#[test]
+fn run_gives_the_keeper_the_windows_wake() {
+    let source = include_str!("../app.rs").replace("\r\n", "\n");
+    let file = compact_outside_tests(&source);
+    let start = file.find("pubfnrun(").expect("run");
+    let body = &file[start..];
+    let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
+    assert!(
+        body.contains("app.keeper.set_wake(Arc::from(waker(&cc.egui_ctx)));"),
+        "{body}"
+    );
+}
+
+/// The notice over the preview keeps the camera's pace on a screen that
+/// is otherwise still: the rig's start failed and rests, no reader.
+#[test]
+fn the_drawn_notice_asks_for_the_camera_pace() {
+    let (mut rig, base) = notice_rig("notice-pace");
+    raise_notice(&mut rig, base);
+    let failed = |view: &crate::keeper::LoopView| {
+        view.phase == crate::keeper::Phase::Idle && view.start_error.is_some()
+    };
+    assert!(rig.app.keeper.wait_for_view(failed, 100).is_some());
+    assert!(rig.app.keeper.wait_for_turn(GUARD));
+    // Drawn passes of the shown, focused window from 200 ms on, until one
+    // asks for no immediate pass (at most five), then the measured one.
+    let mut ms = 100;
+    let mut pass = |rig: &mut WindowsRig| {
+        ms += 100;
+        let at = base + Duration::from_millis(ms);
+        let input = input_focused(Some(true), false, Some(true), Vec::new());
+        (at, delay_of_input(&rig.ctx, &mut rig.app, at, input))
+    };
+    let settled = (0..5).any(|_| !pass(&mut rig).1.is_zero());
+    assert!(settled, "something pending asks for immediate passes");
+    let (at, delay) = pass(&mut rig);
+    assert_eq!(rig.app.notice_drawn_at, Some(at), "not drawn on this pass");
+    assert_eq!(delay, REPAINT);
+    let facts = rig.app.preview.unseen_facts(&rig.app.keeper, at);
+    let bare = rig.app.bare_may_be_sent();
+    assert!(
+        !crate::view_model::camera_pace(&facts, bare, false),
+        "the notice alone holds the pace: {facts:?}"
+    );
+    assert!(failed(&rig.app.keeper.view()));
+}
+
+/// A notice that exists but is not drawn on this pass leaves the still row
+/// at the tray's pace: the pace follows the row drawn now, not the notice
+/// being up. The measured pass is drawn in a window too narrow for the row
+/// (as `main_view`'s narrow case), so the row has no room; its logic still
+/// read the wide pass before it, so the notice stays up while it is drawn.
+#[test]
+fn a_notice_that_is_not_drawn_leaves_a_still_row_at_the_tray_pace() {
+    let (mut rig, base) = notice_rig("notice-not-drawn");
+    raise_notice(&mut rig, base);
+    let failed = |view: &crate::keeper::LoopView| {
+        view.phase == crate::keeper::Phase::Idle && view.start_error.is_some()
+    };
+    assert!(rig.app.keeper.wait_for_view(failed, 100).is_some());
+    assert!(rig.app.keeper.wait_for_turn(GUARD));
+    let mut ms = 100;
+    let mut pass = |rig: &mut WindowsRig, width: f32| {
+        ms += 100;
+        let at = base + Duration::from_millis(ms);
+        let mut input = input_focused(Some(true), false, Some(true), Vec::new());
+        input.screen_rect = Some(Rect::from_min_size(
+            Pos2::ZERO,
+            vec2(width, tokens::WINDOW_HEIGHT),
+        ));
+        delay_of_input(&rig.ctx, &mut rig.app, at, input)
+    };
+    let wide = tokens::size::WINDOW_WIDTH;
+    let settled = (0..5).any(|_| !pass(&mut rig, wide).is_zero());
+    assert!(settled, "something pending asks for immediate passes");
+    assert!(rig.app.notice_drawn_at.is_some(), "the wide pass drew it");
+    let delay = pass(&mut rig, 160.0);
+    assert!(rig.noticing(), "{:?}", rig.app.windows_install.phase());
+    assert!(rig.app.notice_version().is_some(), "no notice to draw");
+    assert!(rig.app.notice_drawn_at.is_none(), "drawn on this pass");
+    assert_eq!(delay, TRAY_POLL);
+    assert!(failed(&rig.app.keeper.view()));
+}
+
+// The strip's sentence for an announced update that was not installed
+// (Windows).
+
+use crate::view_model::UPDATE_NOT_INSTALLED_STRIP_ID;
+
+/// A [`notice_rig`] whose notice ran its eight drawn seconds and whose
+/// Setup, started by Garim itself, ended `end` with Garim still running
+/// (read by the last pass); the rig's clock base and the ms of the next
+/// drawn pass after it.
+fn untold_rig(name: &str, end: SetupEnded) -> (WindowsRig, Instant, u64) {
+    let (mut rig, base) = notice_rig(name);
+    *rig.end.lock().expect("the end") = Some(end);
+    rig.app.setup_seam.spawn = setup_inline;
+    raise_notice(&mut rig, base);
+    let mut ms = 100;
+    while take_setup_spawns() == 0 {
+        assert!(ms < 9_500, "no Setup by {ms} ms");
+        ms += 500;
+        rig.drawn(base, ms);
+    }
+    // The pass after the start reads Setup's end.
+    ms += 500;
+    rig.drawn(base, ms);
+    assert_eq!(rig.app.windows_install.phase(), &SetupPhase::Idle);
+    (rig, base, ms + 500)
+}
+
+/// The version every walk here announces.
+fn announced() -> Option<Version> {
+    Some(version_of("0.2.0"))
+}
+
+/// The facts of one drawn pass of the shown, focused window at `at`
+/// (`logic`, then the pass's own drawing of the preview).
+fn drawn_facts(rig: &mut WindowsRig, at: Instant) -> crate::view_model::Facts {
+    let app = &mut rig.app;
+    let input = input_focused(Some(true), false, Some(true), Vec::new());
+    let _ = rig.ctx.run_logic(&input, |ctx| app.on_logic(ctx, at));
+    let mut facts = None;
+    frame(&rig.ctx, Vec::new(), |ui| {
+        facts = Some(app.draw(ui, (at, wall_of(at)), true).facts);
+    });
+    facts.expect("the pass")
+}
+
+/// Whether `tree` holds the sentence.
+fn has_not_installed(app: &App, tree: &Tree) -> bool {
+    tree.texts()
+        .contains(&app.strings.label(UPDATE_NOT_INSTALLED_STRIP_ID))
+}
+
+/// Whether `tree` draws the sentence over a covered picture.
+fn not_installed_on_a_covered_picture(app: &App, tree: &Tree) -> bool {
+    covered_and_drawn(app, tree) && has_not_installed(app, tree)
+}
+
+/// A covered window nobody reads holding the Setup machine of an
+/// [`untold_rig`] whose Setup exited 1. The machine is the window's whole
+/// account of it (no ready file is held here, so nothing hides the
+/// sentence); the rig is returned to keep its scratch.
+fn covered_untold(name: &str) -> (Reading, WindowsRig) {
+    let (mut rig, _, _) = untold_rig(name, SetupEnded::Exited(Some(1)));
+    let mut run = one_face_unread().0;
+    run.app.windows_install = std::mem::take(&mut rig.app.windows_install);
+    assert_eq!(run.app.windows_install.untold(), announced());
+    (run, rig)
+}
+
+#[test]
+fn an_unattended_setup_that_was_not_installed_is_said_on_the_strip() {
+    let (mut rig, base, ms) = untold_rig("untold-said", SetupEnded::Exited(Some(1)));
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let at = base + Duration::from_millis(ms);
+    assert!(drawn_facts(&mut rig, at).update_not_installed);
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Picker);
+    let at = at + Duration::from_millis(500);
+    assert!(drawn_facts(&mut rig, at).update_not_installed, "the picker");
+    // Over a covered picture the strip says it, on the main screen and on
+    // the picker, with its close control.
+    let (mut run, _rig) = covered_untold("untold-said-covered");
+    let tree = drawn_delivering(&mut run, not_installed_on_a_covered_picture);
+    let close = run.app.strings.label(STRIP_CLOSE_ID);
+    assert_eq!(tree.named(&close).map(Node::role), Some(Role::Button));
+    run.app.set_screen(&run.ctx, Screen::Picker);
+    drawn_delivering(&mut run, not_installed_on_a_covered_picture);
+}
+
+/// The strip's close tells it (and is ignored under a dialog, as the
+/// sibling's); Version keeps its line.
+#[test]
+fn closing_the_strip_ends_it_for_that_failure() {
+    let (mut run, _rig) = covered_untold("untold-close");
+    let tree = drawn_delivering(&mut run, not_installed_on_a_covered_picture);
+    let at = close_button(&run.app, &tree);
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    // Released under the quit question: ignored.
+    frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
+        run.app.both(ui)
+    });
+    frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
+    run.app.quit_question = Some(question(String::new(), false));
+    frame(&run.ctx, vec![button(false)], |ui| {
+        run.app.draw(ui, now(), true);
+    });
+    run.app.quit_question = None;
+    assert_eq!(
+        run.app.windows_install.untold(),
+        announced(),
+        "under a dialog"
+    );
+    let tree = drawn_delivering(&mut run, not_installed_on_a_covered_picture);
+    let at = close_button(&run.app, &tree);
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert_eq!(run.app.windows_install.untold(), None);
+    let tree = drawn_covered(&mut run);
+    assert!(!has_not_installed(&run.app, &tree));
+    let outcome = run.app.windows_install.last().map(|outcome| outcome.exit);
+    assert_eq!(outcome, Some(crate::updater::setup::Exit::NotInstalled));
+}
+
+#[test]
+fn the_version_screens_line_ends_it() {
+    let (mut rig, base, ms) = untold_rig("untold-version", SetupEnded::Exited(Some(1)));
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    rig.drawn(base, ms);
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled));
+    assert_eq!(rig.app.windows_install.untold(), None);
+    rig.app.set_screen(&ctx, Screen::Main);
+    let at = base + Duration::from_millis(ms + 500);
+    assert!(!drawn_facts(&mut rig, at).update_not_installed);
+}
+
+#[test]
+fn a_version_pass_while_checking_does_not_end_it() {
+    let (mut rig, base, ms) = untold_rig("untold-checking", SetupEnded::Exited(Some(1)));
+    rig.script.set(UpdateState::Checking);
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    for step in 0..3 {
+        rig.drawn(base, ms + 500 * step);
+    }
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled), "the premise");
+    assert_eq!(rig.app.windows_install.untold(), announced());
+}
+
+/// After a Setup that exited 1, a known reader's line stands in place of
+/// "not installed": nothing is told.
+#[test]
+fn version_with_a_reader_holding_does_not_end_it() {
+    let (mut rig, base, ms) = untold_rig("untold-reader", SetupEnded::Exited(Some(1)));
+    readers_at(ReaderCount::Known(1), Some(rig_now()));
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    rig.drawn(base, ms);
+    rig.drawn(base, ms + 500);
+    assert_eq!(rig.app.setup_line, Some(Line::ReaderHolds));
+    assert_eq!(rig.app.windows_install.untold(), announced());
+}
+
+/// A Setup that a reader kept Garim open for ends "refused", and that line
+/// stands before the reader's: Version tells it.
+#[test]
+fn stayed_then_version_with_a_reader_ends_it() {
+    let (mut rig, base) = notice_rig("untold-stayed");
+    raise_notice(&mut rig, base);
+    let mut ms = 100;
+    while take_setup_spawns() == 0 {
+        assert!(ms < 9_500, "no Setup by {ms} ms");
+        ms += 500;
+        rig.drawn(base, ms);
+    }
+    readers_at(ReaderCount::Known(1), Some(rig_now()));
+    rig.signal();
+    rig.drawn(base, ms + 500);
+    assert!(matches!(
+        rig.app.windows_install.phase(),
+        SetupPhase::Stayed { .. }
+    ));
+    run_held_setup();
+    rig.drawn(base, ms + 1_000);
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    rig.drawn(base, ms + 1_500);
+    assert_eq!(rig.app.setup_line, Some(Line::Refused));
+    assert_eq!(rig.app.windows_install.untold(), None);
+}
+
+#[test]
+fn a_minimised_version_pass_does_not_end_it() {
+    let (mut rig, base, ms) = untold_rig("untold-minimised", SetupEnded::Exited(Some(1)));
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    for step in 0..3 {
+        let at = base + Duration::from_millis(ms + 500 * step);
+        rig.drawn_seen(at, Some(false), Some(true));
+    }
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled), "the premise");
+    assert_eq!(rig.app.windows_install.untold(), announced());
+}
+
+/// The notice's own rows: a Version pass without the input focus counts
+/// as seen by nobody; a focused one tells.
+#[test]
+fn a_version_pass_without_focus_does_not_end_it() {
+    let (mut rig, base, ms) = untold_rig("untold-unfocused", SetupEnded::Exited(Some(1)));
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    for step in 0..3 {
+        let at = base + Duration::from_millis(ms + 500 * step);
+        rig.drawn_seen(at, Some(true), Some(false));
+    }
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled), "the premise");
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    rig.drawn(base, ms + 1_500);
+    assert_eq!(rig.app.windows_install.untold(), None);
+}
+
+/// Nor while the session is locked; unlocked, the same pass tells.
+#[test]
+fn a_version_pass_of_a_locked_session_does_not_end_it() {
+    let (mut rig, base, ms) = untold_rig("untold-locked", SetupEnded::Exited(Some(1)));
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    rig.app.keeper.set_locked(true);
+    for step in 0..3 {
+        rig.drawn(base, ms + 500 * step);
+    }
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled), "the premise");
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    rig.app.keeper.set_locked(false);
+    rig.drawn(base, ms + 1_500);
+    assert_eq!(rig.app.windows_install.untold(), None);
+}
+
+/// After Setup found its file changed, 버전 offers that version by hand:
+/// drawn in a focused, visible pass, that line tells it.
+#[test]
+fn a_changed_file_then_version_ends_it() {
+    let (mut rig, base, ms) = untold_rig("untold-changed-version", SetupEnded::Changed);
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    rig.drawn(base, ms);
+    assert_eq!(
+        rig.app.install_shown,
+        InstallShown::FetchFailed(InstallRetry::ByHand, version_of("0.2.0"))
+    );
+    assert_eq!(rig.app.windows_install.untold(), None);
+}
+
+#[test]
+fn hiding_to_the_tray_keeps_it() {
+    let (mut rig, base, ms) = untold_rig("untold-hidden", SetupEnded::Exited(Some(1)));
+    let ctx = rig.ctx.clone();
+    rig.app.hide(&ctx);
+    rig.pass_seen(Some(false), Some(false));
+    rig.app.show_window(&ctx);
+    let at = base + Duration::from_millis(ms);
+    assert!(drawn_facts(&mut rig, at).update_not_installed);
+    assert_eq!(rig.app.windows_install.untold(), announced());
+}
+
+/// After Setup found its file changed, a newer version found and
+/// downloaded while the window is hidden hides the sentence (its notice is
+/// the next word), and that notice rises at the next showing's first drawn
+/// pass, which replaces the old news.
+#[test]
+fn a_newer_ready_file_hides_it_and_its_notice_rises_at_the_next_showing() {
+    let (mut rig, base, ms) = untold_rig("untold-newer", SetupEnded::Changed);
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let at = base + Duration::from_millis(ms);
+    assert!(drawn_facts(&mut rig, at).update_not_installed);
+    let ctx = rig.ctx.clone();
+    rig.app.hide(&ctx);
+    rig.found("0.3.0");
+    rig.pass();
+    rig.pass();
+    assert!(
+        matches!(&rig.app.download, Download::Ready { file, .. } if file.version == version_of("0.3.0"))
+    );
+    assert!(!rig.app.update_not_installed());
+    rig.app.show_window(&ctx);
+    rig.drawn(base, ms + 500);
+    rig.drawn(base, ms + 600);
+    assert!(rig.noticing(), "{:?}", rig.app.windows_install.phase());
+    assert_eq!(rig.app.notice_version(), Some(version_of("0.3.0")));
+    assert_eq!(rig.app.windows_install.untold(), None);
+}
+
+/// A pin (it passes without the change it guards): it fails if the
+/// sentence's fact were ever kept across a restart, or set from the
+/// installer's outcome. A Garim that Setup closed and started again holds
+/// no outcome of its own; what happened is the Version screen's
+/// (`--update-outcome`).
+#[test]
+fn a_start_with_an_update_outcome_says_nothing_on_the_strip() {
+    let mut rig = windows_rig("untold-restart");
+    rig.app.outcome = Some(crate::start::Token::Failed);
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Main);
+    assert_eq!(rig.app.windows_install.untold(), None);
+    assert!(!drawn_facts(&mut rig, rig_now()).update_not_installed);
+}
+
+/// The version could not be stored, so nothing was started: Version says
+/// it was not installed and offers 지금 설치, and the strip says it.
+#[test]
+fn after_a_store_failure_version_says_not_installed_and_install_is_enabled() {
+    let (mut rig, base) = notice_rig("untold-store");
+    rig.app.setup_seam.save_tried = failing_store;
+    raise_notice(&mut rig, base);
+    for step in 1..=20 {
+        rig.drawn(base, 100 + 500 * step);
+    }
+    assert_eq!(take_setup_spawns(), 0);
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let at = base + Duration::from_millis(10_600);
+    assert!(drawn_facts(&mut rig, at).update_not_installed);
+    let ctx = rig.ctx.clone();
+    rig.app.set_screen(&ctx, Screen::Version);
+    rig.drawn(base, 11_100);
+    assert_eq!(rig.app.setup_line, Some(Line::NotInstalled));
+    let shown = rig.app.update_look().expect("the rows");
+    assert_eq!(info_view::install_enabled(&shown), Some(true));
+}
+
+/// The version whose store failed is refused for the run: the sentence
+/// stands and no notice for that version rises in a later showing.
+#[test]
+fn after_a_store_failure_the_same_versions_notice_is_held_as_tried() {
+    let (mut rig, base) = notice_rig("untold-store-held");
+    rig.app.setup_seam.save_tried = failing_store;
+    raise_notice(&mut rig, base);
+    for step in 1..=20 {
+        rig.drawn(base, 100 + 500 * step);
+    }
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let ctx = rig.ctx.clone();
+    rig.app.hide(&ctx);
+    rig.app.show_window(&ctx);
+    for step in 0..10 {
+        rig.drawn(base, 20_000 + 500 * step);
+        assert!(!rig.noticing(), "{step}");
+    }
+    assert_eq!(rig.app.windows_install.untold(), announced());
+    let at = base + Duration::from_millis(25_000);
+    assert!(drawn_facts(&mut rig, at).update_not_installed);
+}
+
+/// A pin: the sentence changes no pace (the strip's text is not a
+/// picture the reader is sent).
+#[test]
+fn the_cameras_pace_does_not_change_for_the_sentence() {
+    let (mut rig, base, ms) = untold_rig("untold-pace", SetupEnded::Exited(Some(1)));
+    let facts = drawn_facts(&mut rig, base + Duration::from_millis(ms));
+    assert!(facts.update_not_installed, "the premise");
+    let without = crate::view_model::Facts {
+        update_not_installed: false,
+        ..facts.clone()
+    };
+    for bare in [false, true] {
+        for notice in [false, true] {
+            assert_eq!(
+                crate::view_model::camera_pace(&facts, bare, notice),
+                crate::view_model::camera_pace(&without, bare, notice),
+                "{bare} {notice}"
+            );
+        }
     }
 }
