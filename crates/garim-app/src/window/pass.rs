@@ -326,7 +326,10 @@ pub struct Preview {
     /// the drawn passes only: false while the picture held shows such a face
     /// or there is no background note, true on a pass whose background
     /// condition held, and unchanged otherwise. It needs no reset of its
-    /// own: a cleared or replaced note clock gives no note, which clears it.
+    /// own: the note for a face shown without its mask comes only from a
+    /// drawn pass, within the hide delay, whose picture held shows such a
+    /// face, and that pass sets this false; so a value left true cannot
+    /// meet a new unmasked sentence.
     /// A logic-only pass feeds the background clock and leaves this alone,
     /// which errs toward the unmasked sentence.
     background_leads: bool,
@@ -2279,6 +2282,22 @@ mod tests {
             assert_eq!(shown.facts.background_note, None, "{millis}");
             assert_eq!(strip_of(&shown), UNMASKED_ID, "{millis}");
         }
+    }
+
+    /// A logic-only pass feeds the background clock but leaves the latch:
+    /// the note it raises lingers on the next drawn pass without the line.
+    #[test]
+    fn a_logic_only_pass_leaves_the_line_with_the_unmasked_sentence() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut preview = unmasked_note_raised(start);
+        let shown = shown_with(&mut preview, &cannot_run_with_matte(1), LIVE, at(1133));
+        assert_eq!(strip_of(&shown), UNMASKED_ID);
+        let facts = preview.unseen_facts_of(&cannot_run(1, false), at(1166));
+        assert_eq!(facts.background_note, CANNOT_RUN_BLUR);
+        let shown = shown_with(&mut preview, &cannot_run_with_matte(1), LIVE, at(1199));
+        assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR);
+        assert_eq!(strip_of(&shown), UNMASKED_ID);
     }
 
     /// A pin of the chosen rule: with the background condition held on

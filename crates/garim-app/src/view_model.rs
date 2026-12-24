@@ -2250,9 +2250,9 @@ pub const MASK_NOTE_HIDE_DELAY: Duration = Duration::from_secs(1);
 ///
 /// Ten seconds: RFC 2558 declares a failure after 2.5 s of a defect and
 /// clears it only after 10 s without it, the one numeric source found for
-/// a clear time of this kind. A measurement over sixty paced replays of ten ordinary clips found no
-/// bare run shorter than a second, so it gave nothing to move the figure
-/// by.
+/// a clear time of this kind. A measurement over sixty paced replays of
+/// ten ordinary clips found no bare run shorter than a second, so it gave
+/// nothing to move the figure by.
 pub(crate) const MASK_NOTE_MEMORY: Duration = Duration::from_secs(10);
 
 /// When the strip of [`Row::FaceCovered`] shows, from the picture's facts
@@ -2325,9 +2325,11 @@ impl MaskNoteClock {
     /// [`MASK_NOTE_HIDE_DELAY`], over whatever follows, where the episode
     /// gives no note. A note the episode gives is never replaced. Stated
     /// limits: a showing of a single pass has no length and adds nothing,
-    /// so single bare frames a second or more apart are never said; and a
-    /// row other than the face-covered one between two showings (a face
-    /// lost past its grace) forgets the sum.
+    /// so single bare frames a second or more apart never make up the sum;
+    /// with the sum reached, such showings each say the sentence for the
+    /// hide delay, so the strip can come and go with them; and a row other
+    /// than the face-covered one between two showings (a face lost past its
+    /// grace) forgets the sum.
     pub fn seen(
         &mut self,
         row: Row,
@@ -7700,7 +7702,7 @@ mod tests {
 
     /// A pin: a pause under a second is counted, whatever fills it.
     #[test]
-    fn a_pause_under_a_second_under_another_note_counts_as_todays_merge_does() {
+    fn a_pause_under_a_second_under_another_note_counts_as_the_episode_s_merge_does() {
         let (mut clock, start) = note_clock();
         feed_each(&mut clock, start, UNMASKED, [0, 100], None);
         feed_each(&mut clock, start, BLURRED, (200..=900).step_by(100), None);
