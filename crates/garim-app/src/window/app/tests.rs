@@ -504,8 +504,9 @@ fn a_host_with_no_tray_starts_no_loop_for_a_reader() {
     assert!(!a_reader_started_a_loop(&ctx, &mut app, &count));
 }
 
-/// Windows' tray cannot tell whether its icon is on screen: a reader
-/// starts nothing there either.
+/// A tray that answers "unknown" (Windows' does until its show has taken
+/// and whenever its newest check of the icon was refused): a reader starts
+/// nothing there either.
 #[test]
 fn a_tray_whose_presence_is_unknown_lets_no_reader_start_a_loop() {
     let ctx = themed();
@@ -527,6 +528,72 @@ fn a_tray_that_turns_unknown_disallows_reader_starts() {
     record.borrow_mut().unknown = true;
     // The helper's first pass is the one that sees the change.
     assert!(!a_reader_started_a_loop(&ctx, &mut app, &count));
+}
+
+/// A Windows app with a recording tray that is there, on the real source
+/// over the fake camera system (access granted) with a fake reader watch
+/// at `Known(0)`, given reader demand as `main` gives it:
+/// `platform::reader_demand(demand_of)`. The watch's handle and the count
+/// of starts. Every start fails at the detector (none is given), but is
+/// counted first.
+fn real_source_with_demand_of(
+    demand_of: System,
+) -> (App, garim_vcam::fake::FakeReaders, Arc<AtomicU64>) {
+    let capture = garim_capture::fake::FakeCapture::new();
+    capture.access().set(Access::Granted);
+    let make: fn(FrameSize) -> Result<garim_vcam::fake::FakeCamera, StageError> =
+        |size| garim_vcam::fake::FakeCamera::new(size).map_err(|_| FATAL);
+    let (watch, readers) = garim_vcam::fake::reader_watch();
+    readers.set(ReaderCount::Known(0));
+    let watch: &'static garim_vcam::ReaderWatch = Box::leak(Box::new(watch));
+    let source = crate::source::Source::from_parts(capture, Err(FATAL), Err(FATAL), make)
+        .with_reader_watch(watch)
+        .with_reader_demand(platform::reader_demand(demand_of));
+    let starts = Arc::new(AtomicU64::new(0));
+    let counted = CountedStarts {
+        inner: source,
+        starts: Arc::clone(&starts),
+    };
+    let keeper = spawn(Box::new(counted), settings());
+    let mut app = on_guard(App::new(
+        keeper,
+        Strings::for_system(Locale::En, System::Windows),
+        english_start(),
+        recording(System::Windows).0,
+        None,
+        unsaved(),
+        false,
+    ));
+    tray_on(&mut app);
+    (app, readers, starts)
+}
+
+/// On Windows an app that reads Garim Camera starts no loop while the
+/// window is minimised, even with the tray's icon there (so the window
+/// allows reader starts): the source is given no reader demand there
+/// (`platform::reader_demand`). The same rig given macOS's demand starts
+/// one, which shows the rig would see a start.
+#[test]
+fn a_reader_starts_no_loop_on_windows_while_the_tray_is_present() {
+    let ctx = themed();
+    for (demand_of, started) in [(System::Windows, false), (System::Macos, true)] {
+        let (mut app, readers, starts) = real_source_with_demand_of(demand_of);
+        logic(&ctx, &mut app, Some(false), false);
+        assert!(app.keeper.wait_for_turn(GUARD));
+        let allowed = app.reader_starts_sent;
+        assert_eq!(
+            allowed,
+            Some(true),
+            "{demand_of:?}: premise, the tray is there"
+        );
+        readers.set(ReaderCount::Known(1));
+        for _ in 0..3 {
+            logic(&ctx, &mut app, Some(false), false);
+            assert!(app.keeper.wait_for_turn(GUARD));
+        }
+        let any = starts.load(Ordering::SeqCst) > 0;
+        assert_eq!(any, started, "{demand_of:?}");
+    }
 }
 
 fn loop_size() -> FrameSize {
@@ -1715,8 +1782,9 @@ fn close_without_a_tray_quits() {
     }
 }
 
-/// A tray that cannot tell whether its icon is on screen (Windows) could
-/// leave a hidden window unreachable, so closing quits as with none.
+/// A tray that answers "unknown" (Windows' does until its show has taken
+/// and whenever its newest check of the icon was refused) could leave a
+/// hidden window unreachable, so closing quits as with none.
 #[test]
 fn closing_quits_when_the_tray_presence_is_unknown() {
     let ctx = themed();
@@ -1739,6 +1807,35 @@ fn a_close_request_in_a_logic_only_pass_hides() {
     assert!(sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
     assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
     assert!(app.hidden);
+}
+
+/// A regression pin: on Windows, with the tray's icon there, a close hides
+/// the window instead of quitting, tells the keeper the window is not
+/// shown (the running loop is then handed covering on in place of the
+/// user's 비활성), and asks nothing though an app reads Garim Camera.
+#[test]
+fn a_close_hides_on_windows_while_the_tray_is_present() {
+    let mut run = reading_off_on(System::Windows, BOTH_SWITCHES);
+    let facts = run.app.unseen(rig_now());
+    assert!(
+        quit_cuts_a_reader(facts.readers, facts.loop_exists_or_starting),
+        "premise: a quit here would cut a reader"
+    );
+    let replaced = run.app.keeper.view().replaced;
+    assert_eq!(replaced, crate::keeper::Replaced::default(), "premise");
+    let sent = logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    assert!(run.app.hidden && !run.app.quitting);
+    assert!(run.app.quit_question.is_none(), "it asked");
+    let told = run
+        .app
+        .keeper
+        .wait_for_view(|view| view.replaced.covering_off, 100);
+    assert!(
+        told.is_some(),
+        "the keeper was not told the window is hidden"
+    );
 }
 
 /// A [`Scripted`] app with a tray whose first loop runs (its output held
@@ -1791,7 +1888,8 @@ fn a_close_that_hides_begins_no_stop() {
 }
 
 /// A close that would quit while an app reads asks first, with no tray and
-/// with a tray that cannot tell whether its icon shows (Windows): the close
+/// with a tray that answers "unknown" (Windows' does until its show has
+/// taken and whenever its newest check of the icon was refused): the close
 /// is cancelled, nothing stops and the question says the close raised it.
 #[test]
 fn a_close_that_quits_with_a_known_reader_asks() {
@@ -2601,6 +2699,20 @@ fn on_macos_nothing_is_said_whatever_the_tray_answers() {
     assert!(!has(&tree, &texts.strip));
     let replaced = run.app.keeper.view().replaced;
     assert_eq!(replaced, crate::keeper::Replaced::default());
+}
+
+/// Windows' tray answers "unknown" until its first show has taken; a
+/// pass shows the tray before it tells the keeper of it, so the first
+/// start is still given the user's settings.
+#[test]
+fn on_windows_a_tray_unknown_until_its_first_show_still_starts_the_loop_as_the_user_set_it() {
+    let ctx = themed();
+    let (mut app, seen) = gated_windows();
+    tray_on(&mut app).borrow_mut().unknown_until_shown = true;
+    full(&ctx, &mut app, Some(true), false);
+    let given = start_number(&app, &seen, 1);
+    assert_eq!(given.face_lost, FaceLostSetting::ShowAsIs);
+    assert_eq!(given.covering, garim_core::Covering::Off);
 }
 
 /// The lock watch is started in [`run`]'s creator, once outside tests,
@@ -35219,6 +35331,56 @@ fn a_hide_and_a_show_between_two_passes_is_a_new_showing() {
     rig.app.show_window(&ctx);
     rig.drawn(base, 200);
     rig.drawn(base, 300);
+    assert!(rig.noticing());
+}
+
+impl WindowsRig {
+    /// The notice raised with a recording tray that is there, then a close
+    /// in a drawn pass at 200 ms, which hides the window, and logic passes
+    /// of the hidden window; the tray's record.
+    fn closed_during_the_notice(&mut self, base: Instant) -> Rc<RefCell<Record>> {
+        let record = tray_on(&mut self.app);
+        raise_notice(self, base);
+        self.logic_at(base + Duration::from_millis(200), Some(true), true);
+        assert!(self.app.hidden && !self.app.quitting, "the close hid");
+        // Past the notice's 8 s, on the clock the drawn passes use.
+        for step in 1..=20 {
+            let at = base + Duration::from_millis(200 + 500 * step);
+            self.logic_at(at, Some(false), false);
+        }
+        record
+    }
+
+    /// One logic pass at `at` (no `ui`), with the window's visibility as
+    /// given and a close asked when `close`; focused only when visible.
+    fn logic_at(&mut self, at: Instant, visible: Option<bool>, close: bool) {
+        let input = input_focused(visible, close, visible, Vec::new());
+        let app = &mut self.app;
+        let _ = self.ctx.run_logic(&input, |ctx| app.on_logic(ctx, at));
+    }
+}
+
+#[test]
+fn a_close_that_hides_during_the_notice_ends_it_and_starts_no_setup() {
+    let (mut rig, base) = notice_rig("notice-close-hides");
+    rig.closed_during_the_notice(base);
+    assert!(!rig.noticing());
+    assert_eq!(take_setup_spawns(), 0);
+    assert!(TRIED.with(|tried| tried.borrow().is_empty()));
+}
+
+/// The tray's Open after such a hide is a new showing: the notice begins
+/// again at its first drawn, focused passes.
+#[test]
+fn a_show_from_the_tray_after_a_hide_begins_the_notice_again() {
+    let (mut rig, base) = notice_rig("notice-close-then-open");
+    let record = rig.closed_during_the_notice(base);
+    assert!(!rig.noticing(), "premise");
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    rig.logic_at(base + Duration::from_millis(10_500), Some(false), false);
+    assert!(!rig.app.hidden, "the Open showed the window");
+    rig.drawn(base, 11_000);
+    rig.drawn(base, 11_100);
     assert!(rig.noticing());
 }
 
