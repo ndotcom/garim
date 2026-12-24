@@ -550,11 +550,23 @@ one second of capture time while the background stage is open ("getting
 ready"), or the stage is closed or a run was declared hung and no matte
 applies ("cannot run"). A note ends one second after its condition last
 held, so one frame with a matte does not flash it off; a standing picture
-clears it at once.
+clears it at once. A note is not shown in a pass whose frame holds a face
+left without its mask (#958, 2026-12-24): the picture on screen decides
+when one is held, the last sent frame's flags when none is; the note's
+one-second hold keeps its timing underneath, so a whole-blurred frame
+after it has its sentence at once. Stated costs: a burst of frames with
+such a face blanks the note for the burst's length, in the strip and,
+window shown, the tray's sentence; and for under a second after a bare
+showing the strip can keep the sentence for a face shown without its mask
+over a whole-blurred picture in which every face is masked (it
+over-warns; a later change binds the order to the picture on screen).
 
 - It changes three rows only: "Face covered", "Nobody in the picture" and
   "Face not found (blur setting)". There the note's sentence replaces the
-  row's strip, above every mask note and the guide; the row, its badge,
+  row's strip, above every mask note but the one for a face shown without
+  its mask, and the guide (the strip is the one surface that says such a
+  face shows, `privacy-invariants.md`; the tray still reads the background
+  note); the row, its badge,
   the picture and the action do not change.
 - Every bare-face row is untouched: its strip, its warning and the Camera
   glyph. Under "show as is" with the effect on and no matte, no bare face
