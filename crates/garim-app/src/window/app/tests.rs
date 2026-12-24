@@ -35341,15 +35341,22 @@ impl WindowsRig {
     fn closed_during_the_notice(&mut self, base: Instant) -> Rc<RefCell<Record>> {
         let record = tray_on(&mut self.app);
         raise_notice(self, base);
-        let at = base + Duration::from_millis(200);
-        let input = input_focused(Some(true), true, Some(true), Vec::new());
-        let app = &mut self.app;
-        let _ = self.ctx.run_logic(&input, |ctx| app.on_logic(ctx, at));
+        self.logic_at(base + Duration::from_millis(200), Some(true), true);
         assert!(self.app.hidden && !self.app.quitting, "the close hid");
-        for _ in 0..20 {
-            self.pass_seen(Some(false), Some(false));
+        // Past the notice's 8 s, on the clock the drawn passes use.
+        for step in 1..=20 {
+            let at = base + Duration::from_millis(200 + 500 * step);
+            self.logic_at(at, Some(false), false);
         }
         record
+    }
+
+    /// One logic pass at `at` (no `ui`), with the window's visibility as
+    /// given and a close asked when `close`; focused only when visible.
+    fn logic_at(&mut self, at: Instant, visible: Option<bool>, close: bool) {
+        let input = input_focused(visible, close, visible, Vec::new());
+        let app = &mut self.app;
+        let _ = self.ctx.run_logic(&input, |ctx| app.on_logic(ctx, at));
     }
 }
 
@@ -35370,10 +35377,10 @@ fn a_show_from_the_tray_after_a_hide_begins_the_notice_again() {
     let record = rig.closed_during_the_notice(base);
     assert!(!rig.noticing(), "premise");
     record.borrow_mut().queued.push(TrayEvent::Open);
-    rig.pass_seen(Some(false), Some(false));
+    rig.logic_at(base + Duration::from_millis(10_500), Some(false), false);
     assert!(!rig.app.hidden, "the Open showed the window");
-    rig.drawn(base, 10_000);
-    rig.drawn(base, 10_100);
+    rig.drawn(base, 11_000);
+    rig.drawn(base, 11_100);
     assert!(rig.noticing());
 }
 
