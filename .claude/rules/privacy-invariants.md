@@ -205,8 +205,15 @@ that weakens one needs an ADR and explicit user approval.
   picture, until its mask passes the start check; while no face is
   found the output is the face-lost setting's (under `NoPerson` the
   scene passes through with the background effect). Only the strip under
-  the picture in Garim's window says so, after one second and while
-  the window shows the picture; the row and the tray do not, and on
+  the picture in Garim's window says so, once such a face has shown for
+  one second in all (showings less than ten seconds apart are summed),
+  and for up to one second after it last showed, while the window shows
+  the picture (until 2026-12-25 "after one second": a face shown in runs
+  shorter than a second, a second or more apart, was then never said;
+  the strip now says so earlier and never later; with #963; the
+  maintainer, 2026-12-25, shown both sentences and asked whether the
+  rule's sentence may be changed so: "응"; entered by the coordinator;
+  wording to be reviewed by them); the row and the tray do not, and on
   Windows the rule for a window that is not shown does not replace it
   (ADR-0004's amendment of 2026-12-21; maintainer, 2026-12-21: "ㄷ",
   "라", and, asked "이 규칙과 위의 대가로 병합해도 됩니까?", "1. 응";
