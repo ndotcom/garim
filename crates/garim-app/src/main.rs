@@ -1449,9 +1449,14 @@ mod tests {
     /// and `tracing_core::` as well, not `my_field::display`); and a `use` item that
     /// reaches `tracing`'s or `tracing_core`'s `field` module in one of the forms
     /// [`use_wraps_values`] names. A method call `.display()`, a type named `Display`, the
-    /// `debug!` macro and the module's other items pass. Not caught: a renamed crate
-    /// (`use tracing as t;`), and anything formatted into a local before the call (left to
-    /// review, as plain fields are).
+    /// `debug!` macro and the module's other items pass. The direct rule does not look at
+    /// the crate: another module named `field` with a `display` or `debug` in it is
+    /// refused too, loudly. Not caught: a renamed crate (`use tracing as t;`); an import in
+    /// two steps through a name already imported (`use tracing::field;` and then `use
+    /// field::{display};`, `use field::*;` or `use field as f;`: the `use` rule asks that
+    /// the item itself name the crate); raw identifiers (`r#field`, `r#display`); and
+    /// anything formatted into a local before the call (left to review, as plain fields
+    /// are).
     fn wrapped_value_uses(code: &[(char, bool)]) -> Vec<String> {
         let tokens = path_tokens(code);
         let mut found = Vec::new();
