@@ -27,9 +27,9 @@
 //! and it cannot be reached; starting Garim again shows the window there
 //! too. A camera loop that an application reading Garim Camera keeps
 //! goes on while the window is hidden and while the icon is lost. A
-//! reader starts no new loop on Windows (reader demand is off,
-//! `crate::platform::reader_demand`); where it does, new starts wait for
-//! the icon. While this answers anything but `Present` the keeper hands a
+//! reader may start a new loop while the icon is known present
+//! (`crate::platform::reader_demand`); while it is not, new starts wait
+//! for it. While this answers anything but `Present` the keeper hands a
 //! loop the replaced settings ("show as is" becomes the strong blur,
 //! covering off becomes on), also for a window that is shown, and the
 //! window says so.

@@ -568,15 +568,19 @@ fn real_source_with_demand_of(
     (app, readers, starts)
 }
 
-/// On Windows an app that reads Garim Camera starts no loop while the
-/// window is minimised, even with the tray's icon there (so the window
-/// allows reader starts): the source is given no reader demand there
-/// (`platform::reader_demand`). The same rig given macOS's demand starts
-/// one, which shows the rig would see a start.
+/// On Windows, as on macOS, an app that reads Garim Camera starts a loop
+/// while the window is minimised and the tray's icon is there (so the
+/// window allows reader starts): the source is given reader demand there
+/// (`platform::reader_demand`). The same rig given Linux's answer, no
+/// demand, starts none, which shows the rig can see "no start".
 #[test]
-fn a_reader_starts_no_loop_on_windows_while_the_tray_is_present() {
+fn a_reader_starts_a_loop_on_windows_while_the_tray_is_present() {
     let ctx = themed();
-    for (demand_of, started) in [(System::Windows, false), (System::Macos, true)] {
+    for (demand_of, started) in [
+        (System::Windows, true),
+        (System::Macos, true),
+        (System::Linux, false),
+    ] {
         let (mut app, readers, starts) = real_source_with_demand_of(demand_of);
         logic(&ctx, &mut app, Some(false), false);
         assert!(app.keeper.wait_for_turn(GUARD));
@@ -594,6 +598,112 @@ fn a_reader_starts_no_loop_on_windows_while_the_tray_is_present() {
         let any = starts.load(Ordering::SeqCst) > 0;
         assert_eq!(any, started, "{demand_of:?}");
     }
+}
+
+/// One logic pass of a minimised window and the keeper's next turn.
+fn minimised_pass(ctx: &egui::Context, app: &mut App) {
+    logic(ctx, app, Some(false), false);
+    assert!(app.keeper.wait_for_turn(GUARD));
+}
+
+/// On Windows a reader counted while the tray cannot tell whether its
+/// icon is on screen starts nothing, and the loop follows once the icon is
+/// known present, with no new arrival: the count stays `Known(1)`
+/// throughout. The real Windows tray answers unknown until its first show
+/// has taken (`unknown_until_shown`); the plain `unknown` flag is enough to
+/// show the order here.
+#[test]
+fn a_reader_counted_while_the_tray_is_unknown_starts_a_loop_when_it_turns_present() {
+    let ctx = themed();
+    let (mut app, readers, starts) = real_source_with_demand_of(System::Windows);
+    let record = tray_on(&mut app);
+    record.borrow_mut().unknown = true;
+    for _ in 0..3 {
+        minimised_pass(&ctx, &mut app);
+        if app.reader_starts_sent == Some(false) {
+            break;
+        }
+    }
+    assert_eq!(app.reader_starts_sent, Some(false), "premise: not allowed");
+    readers.set(ReaderCount::Known(1));
+    for _ in 0..3 {
+        minimised_pass(&ctx, &mut app);
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "started while unknown");
+    record.borrow_mut().unknown = false;
+    for _ in 0..3 {
+        minimised_pass(&ctx, &mut app);
+        if starts.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+    }
+    assert!(starts.load(Ordering::SeqCst) > 0, "no start once present");
+}
+
+/// The counts the update reads after the watch answers `count`: a pass,
+/// the keeper's turn that copies the count, and a pass that dates it.
+fn update_counts_at(
+    ctx: &egui::Context,
+    app: &mut App,
+    readers: &garim_vcam::fake::FakeReaders,
+    count: ReaderCount,
+) -> (ReaderCount, ReaderCount) {
+    readers.set(count);
+    minimised_pass(ctx, app);
+    logic(ctx, app, Some(false), false);
+    (app.setup_readers_now(), app.setup_readers_last())
+}
+
+/// On Windows the update's conditions read the source's reader count
+/// with no loop running: the keeper's copy reaches both the press's count
+/// (`setup_readers_now`) and Setup's signal (`setup_readers_last`), so a
+/// known reader keeps Garim open on the signal. The same rig given Linux's
+/// answer, no demand, reads unknown both times, as today where no demand
+/// is. The rig's pass clock and the keeper's stamp do not share a base, so
+/// the copy's age is not what this measures (the freshness bound is the
+/// install's own tests'); the bound is the seam's, since off macOS and
+/// Windows the system publishes none.
+#[test]
+fn on_windows_the_update_reads_the_sources_reader_count() {
+    let ctx = themed();
+    for (demand_of, demanded) in [(System::Windows, true), (System::Linux, false)] {
+        let (mut app, readers, _starts) = real_source_with_demand_of(demand_of);
+        app.install_seam.stale_after = || Some(Duration::from_secs(3));
+        let (now, _) = update_counts_at(&ctx, &mut app, &readers, ReaderCount::Known(0));
+        let expected = if demanded {
+            ReaderCount::Known(0)
+        } else {
+            ReaderCount::Unknown
+        };
+        assert_eq!(now, expected, "{demand_of:?}: no reader");
+        let (now, last) = update_counts_at(&ctx, &mut app, &readers, ReaderCount::Known(1));
+        let expected = if demanded {
+            ReaderCount::Known(1)
+        } else {
+            ReaderCount::Unknown
+        };
+        assert_eq!(now, expected, "{demand_of:?}: one reader");
+        assert_eq!(
+            crate::updater::setup::stays_on_signal(last),
+            demanded,
+            "{demand_of:?}: {last:?}"
+        );
+    }
+}
+
+/// On Windows a watch that cannot count starts no loop for a reader and
+/// reads unknown to the update.
+#[test]
+fn an_unknown_count_on_windows_starts_nothing_and_reads_unknown_to_the_update() {
+    let ctx = themed();
+    let (mut app, readers, starts) = real_source_with_demand_of(System::Windows);
+    app.install_seam.stale_after = || Some(Duration::from_secs(3));
+    readers.set(ReaderCount::Unknown);
+    for _ in 0..3 {
+        minimised_pass(&ctx, &mut app);
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert_eq!(app.setup_readers_now(), ReaderCount::Unknown);
 }
 
 fn loop_size() -> FrameSize {

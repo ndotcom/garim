@@ -189,10 +189,12 @@ pub const fn manifest_target(system: System, arch: Arch) -> Option<crate::update
 ///
 /// Stated limits on Windows. Whether another process of the same user
 /// wrote the record is not checked, so a record that keeps beating keeps
-/// the loop and the tray's Quit refused. The per-user switch that lets
-/// desktop programs use the camera is not read: with it off, Windows
-/// refuses the camera, the start fails, Garim sends nothing and the
-/// reader sees the filter's own frames.
+/// the loop, makes the tray's Quit ask first, and holds back an update by
+/// Garim, pressed or automatic, for as long as it beats. The count also
+/// reaches the update's conditions and the window's rows while no loop
+/// runs. The per-user switch that lets desktop programs use the camera is
+/// not read: with it off, Windows refuses the camera, the start fails,
+/// Garim sends nothing and the reader sees the filter's own frames.
 pub const fn reader_demand(system: System) -> bool {
     matches!(system, System::Macos | System::Windows)
 }

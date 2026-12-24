@@ -1111,7 +1111,7 @@ fn a_reader_leaving_while_hidden_stops_the_camera() {
 }
 
 /// The keeper's behaviour on a source that answers `None` to `readers`
-/// (no reader demand: Windows and Linux) when its signals answer
+/// (no reader demand: Linux) when its signals answer
 /// `keeps_loop == false` on an unknown count (this rig's `FakeSignals`
 /// carries its own copy of that rule): with the window hidden the loop
 /// stops, and nothing starts it again until the window is shown, since a
@@ -3806,7 +3806,7 @@ fn signals_reader() -> Faults {
     }
 }
 
-/// On a source without reader demand (Windows, Linux): a loop that died by
+/// On a source without reader demand (Linux): a loop that died by
 /// itself after the window's demand ended, with no `not_shown` after the
 /// death, waits for the user when the window opens, since nothing grew
 /// the demand's epoch since the death. A window that keeps calling
