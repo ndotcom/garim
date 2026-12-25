@@ -6000,6 +6000,53 @@ fn a_sub_screen_repaints_fast_only_while_an_application_reads() {
     assert!(asked(&seen, TRAY_POLL), "no repaint asked for");
 }
 
+/// `Preview::pass_with` with `count_shown` false takes no picture, though
+/// one is ready: the next pass counted shown takes it. That last step is
+/// what makes the "no picture" mean something (with none ready it would
+/// hold anyway), and a pass not counted shown that cleared the picture
+/// would fail there.
+#[test]
+fn a_pass_not_counted_shown_takes_no_picture_and_the_next_shown_pass_takes_it() {
+    let mut run = reading();
+    // Forgets whatever the rig's own first pass left with the reader; with
+    // `None` the keeper is not told the window is not shown.
+    run.app.preview.idle(&run.app.keeper, None);
+    pass_of(&run.ctx, &mut run.app);
+    assert_eq!(
+        run.app.preview.picture_policy(),
+        None,
+        "premise: no picture before a frame is delivered"
+    );
+    let composed = |view: &crate::keeper::LoopView| view.status.map_or(0, |s| s.composed_frames);
+    let before = composed(&run.app.keeper.view());
+    run.deliver(300);
+    // The preview is offered a frame before the status counts it, so a
+    // picture is ready once the count has grown.
+    let done = run
+        .app
+        .keeper
+        .wait_for_view(|view| composed(view) > before, 50);
+    assert!(done.is_some(), "premise: a frame was composed");
+    // The rig's clock, as `pass_of` dates its passes: the real time the wait
+    // took would count as a gap over `STALE_AFTER`, which clears the picture.
+    run.app
+        .preview
+        .pass_with(&run.ctx, &run.app.keeper, now(), false, |_| false);
+    assert_eq!(
+        run.app.preview.picture_policy(),
+        None,
+        "a pass not counted shown took the picture"
+    );
+    run.app
+        .preview
+        .pass_with(&run.ctx, &run.app.keeper, now(), true, |_| false);
+    assert!(
+        run.app.preview.picture_policy().is_some(),
+        "premise: a picture was ready for the pass not counted shown \
+         (or that pass's settling told the reader to stop)"
+    );
+}
+
 #[test]
 fn back_to_main_shows_no_picture_taken_before_settings() {
     let mut run = reading();
