@@ -5938,15 +5938,6 @@ fn armed(arming: &mut Arming, ui: &Ui, now: Instant) -> bool {
     true
 }
 
-/// A two-button dialog's content at `now` (the show-as-is confirmation's
-/// and the quit question's): the title (`t5-bold`), the sentence, then the
-/// safe button and the risky one, the first taking the focus once while
-/// `focus_pending`, the second disabled until [`CONFIRM_ARMS_AFTER`] after
-/// the dialog was first painted in a focused window (`arming`, [`armed`]),
-/// with a frame asked for at the moment it arms. Whether each button was
-/// activated; the second not on the second or third click of a
-/// multi-click. The sentence also describes the dialog's node `id` for a
-/// screen reader.
 /// The message of the confirmation's one sentence on `system`: where "show
 /// as is" is replaced while the window is not shown, the body and the
 /// cases in which the setting is not used; elsewhere the body alone.
@@ -5958,6 +5949,15 @@ fn confirm_body_id(system: System) -> &'static str {
     }
 }
 
+/// A two-button dialog's content at `now` (the show-as-is confirmation's
+/// and the quit question's): the title (`t5-bold`), the sentence, then the
+/// safe button and the risky one, the first taking the focus once while
+/// `focus_pending`, the second disabled until [`CONFIRM_ARMS_AFTER`] after
+/// the dialog was first painted in a focused window (`arming`, [`armed`]),
+/// with a frame asked for at the moment it arms. Whether each button was
+/// activated; the second not on the second or third click of a
+/// multi-click. The sentence also describes the dialog's node `id` for a
+/// screen reader.
 fn confirm_body(
     ui: &mut Ui,
     id: Id,

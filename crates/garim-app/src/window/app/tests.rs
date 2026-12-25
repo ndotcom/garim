@@ -3750,14 +3750,17 @@ fn the_confirmation_s_sentence_is_the_windows_one_where_show_as_is_needs_the_win
                 .find(|node| node.role() != Role::Dialog && shows(node, &sentence))
                 .expect("the sentence is not drawn");
             // The Dialog node carries no bounds: the dialog's area is its
-            // painted fill.
+            // fill, the first rect of that colour painted over the scrim.
             let fill = ctx.style_of(egui::Theme::Light).visuals.window_fill();
-            let dialog = every_shape(&tree)
-                .into_iter()
-                .find_map(|shape| match shape {
-                    egui::Shape::Rect(rect) if rect.fill == fill => Some(rect.rect),
-                    _ => None,
-                });
+            let scrim = scrim_at(&tree).expect("no scrim");
+            let dialog =
+                every_shape(&tree)
+                    .into_iter()
+                    .skip(scrim + 1)
+                    .find_map(|shape| match shape {
+                        egui::Shape::Rect(rect) if rect.fill == fill => Some(rect.rect),
+                        _ => None,
+                    });
             let dialog = dialog.expect("no dialog fill");
             let drawn = bounds(drawn);
             let at = format!("{system:?} {locale:?}: {drawn:?} in {dialog:?}");
@@ -19040,7 +19043,13 @@ fn the_not_shown_paragraph_is_listed_only_where_both_switches_are_on() {
 /// opened from Settings) are not main-like, so the window asks for no loop
 /// while one is shown; the picker is. What a screen that asks for no loop
 /// does to a running loop's settings is pinned by the app's and the
-/// keeper's tests of a window not shown.
+/// keeper's tests of a window not shown:
+/// `the_first_settings_pass_ends_the_demand_once` (a Settings pass tells
+/// the keeper the window is not shown),
+/// `not_shown_stores_the_default_into_the_loop_before_it_returns` (the
+/// keeper) and
+/// `under_both_switches_covering_off_and_show_as_is_become_covering_on_and_strong_blur_while_not_shown`
+/// (the keeper's integration tests).
 #[test]
 fn the_screens_the_windows_sentences_name_ask_for_no_loop() {
     const ALL: [Screen; 9] = [
