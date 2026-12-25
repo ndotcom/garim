@@ -961,22 +961,25 @@ pub(crate) const fn no_matte_output(
 }
 
 /// The background note the loop's `status` calls for (pure), for an effect
-/// that sends `sent` with no matte (`None`: the effect is off). A closed
-/// effect says so when the last frame had no matte or the wait is past its
-/// bound; an open one only once the wait is past its bound
-/// ([`Status::background_waiting`]). A stand is the caller's to handle
-/// (`Preview::background_note`): while a kept frame is sent, this note does
-/// not describe what goes out.
+/// that sends `sent` with no matte (`None`: the effect is off). `matte`:
+/// whether a matte was usable for the frame the note stands under (the
+/// picture held, else the last frame the driver took); the status's own
+/// matte flag is not read. A closed effect says so when that frame had no
+/// matte or the wait is past its bound; an open one only once the wait is
+/// past its bound ([`Status::background_waiting`]). A stand is the caller's
+/// to handle (`Preview::background_note`): while a kept frame is sent, this
+/// note does not describe what goes out.
 pub(crate) fn background_condition(
     status: &Status,
+    matte: bool,
     sent: Option<NoMatteOutput>,
 ) -> Option<BackgroundNote> {
     let sent = sent?;
     let fault = match status.background {
         BackgroundState::Off => None,
-        BackgroundState::CannotRun | BackgroundState::NotAnswering => (!status.matte_available
-            || status.background_waiting)
-            .then_some(BackgroundFault::CannotRun),
+        BackgroundState::CannotRun | BackgroundState::NotAnswering => {
+            (!matte || status.background_waiting).then_some(BackgroundFault::CannotRun)
+        }
         BackgroundState::Starting | BackgroundState::Running | BackgroundState::WaitingToRetry => {
             status
                 .background_waiting
@@ -7975,10 +7978,13 @@ mod tests {
         ]
     };
 
+    /// A status in `state` whose own matte flag is the OPPOSITE of `matte`,
+    /// so a condition that reads the status in place of its parameter
+    /// fails the table.
     fn background_status(state: BackgroundState, matte: bool, waiting: bool) -> Status {
         Status {
             background: state,
-            matte_available: matte,
+            matte_available: !matte,
             background_waiting: waiting,
             ..running(COVERED)
         }
@@ -7994,7 +8000,7 @@ mod tests {
                     (Some(sent), Some(fault)) => Some(BackgroundNote { fault, sent }),
                     _ => None,
                 };
-                let got = background_condition(&status, sent);
+                let got = background_condition(&status, matte, sent);
                 assert_eq!(got, expected, "{state:?} {matte} {waiting} {sent:?}");
                 checked += 1;
             }
