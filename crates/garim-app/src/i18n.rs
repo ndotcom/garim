@@ -1342,7 +1342,9 @@ mod tests {
     /// maintainer's own story (`about-readme-2`, the README's text), and
     /// where it means a screen of Garim's window (`about-install-leaving`:
     /// "leaving this screen", 버전, stops the installation;
-    /// `state-strip-cannot-update`: "the 버전 screen of 설정"). A new
+    /// `state-strip-cannot-update`: "the 버전 screen of 설정";
+    /// `confirm-as-is-body-windows` and `help-bare-windows`: "a screen
+    /// opened from 설정"). A new
     /// 화면 fails here so that its author decides which it means. Every
     /// line that is not a comment counts for the message whose `id =` line
     /// came last, so continuation and variant lines count too; the total
@@ -1354,6 +1356,8 @@ mod tests {
         let expected = BTreeMap::from([
             ("about-install-leaving".to_owned(), 1),
             ("about-readme-2".to_owned(), 1),
+            ("confirm-as-is-body-windows".to_owned(), 1),
+            ("help-bare-windows".to_owned(), 1),
             ("help-blurred-1".to_owned(), 1),
             ("start-no-local-display".to_owned(), 2),
             ("state-strip-cannot-update".to_owned(), 1),
@@ -1378,7 +1382,7 @@ mod tests {
                 }
             }
             assert_eq!(per_message, expected, "{ending:?}");
-            assert_eq!(total, 7, "{ending:?}");
+            assert_eq!(total, 9, "{ending:?}");
         }
     }
 
@@ -2422,7 +2426,7 @@ mod tests {
         assert_eq!(listed, HELP_IDS.iter().copied().collect());
     }
 
-    const HELP_TEXT: [(&str, &str, &str); 29] = [
+    const HELP_TEXT: [(&str, &str, &str); 30] = [
         ("help-title", "도움말", "Help"),
         (
             "help-choose-title",
@@ -2523,6 +2527,11 @@ mod tests {
             "help-bare-off",
             "가리는 방식에서 '비활성'을 골랐다면, 얼굴을 가리지 않고 영상이 그대로 나가요.",
             "If \"Off\" is chosen as the cover style, the picture goes out with no face covered.",
+        ),
+        (
+            "help-bare-windows",
+            "가림 창을 최소화했거나, 닫아서 트레이에 둔 동안, 그리고 설정이나 도움말, 설정에서 연 화면을 띄워 둔 동안에는 '그대로 보여주기'와 '비활성'이 쓰이지 않아요. 그때는 곧 '비활성' 대신 얼굴을 가리고, '그대로 보여주기' 대신 '영상 전체를 흐리게 하기'가 쓰여요.",
+            "While Garim's window is minimised, is closed to the tray, or shows Settings, Help or a screen opened from Settings, \"Show as is\" and \"Off\" are not used. Soon faces are covered in place of \"Off\", and \"Blur the whole picture\" is used in place of \"Show as is\".",
         ),
         (
             "help-bare-later",
@@ -2632,6 +2641,85 @@ mod tests {
                 for part in KOREAN {
                     assert!(!line.contains(part), "{part}: {line}");
                 }
+            }
+        }
+    }
+
+    /// The sentence the confirmation adds after its body where "show as
+    /// is" is replaced while the window is not shown, in Korean and English.
+    const CONFIRM_NOT_SHOWN: [(Locale, &str); 2] = [
+        (
+            Locale::Ko,
+            "가림 창을 최소화했거나, 닫아서 트레이에 둔 동안, 그리고 설정이나 도움말, 설정에서 연 화면을 띄워 둔 동안에는 이 설정이 쓰이지 않아요. 그때는 곧 '영상 전체를 흐리게 하기'가 대신 쓰여요.",
+        ),
+        (
+            Locale::En,
+            "While Garim's window is minimised, is closed to the tray, or shows Settings, Help or a screen opened from Settings, this setting is not used: soon \"Blur the whole picture\" is used in its place.",
+        ),
+    ];
+
+    /// The confirmation's sentence for a system where "show as is" is
+    /// replaced while the window is not shown is the body as it stands, one
+    /// space, and one sentence more: the body's text is not copied, so it
+    /// cannot drift from the maintainer's, and a reference that did not
+    /// resolve would show here.
+    #[test]
+    fn confirm_as_is_body_windows_is_the_body_and_one_sentence() {
+        for (locale, sentence) in CONFIRM_NOT_SHOWN {
+            let strings = Strings::new(locale);
+            let body = strings.label("confirm-as-is-body");
+            let expected = format!("{body} {sentence}");
+            assert_eq!(
+                strings.label("confirm-as-is-body-windows"),
+                expected,
+                "{locale:?}"
+            );
+        }
+    }
+
+    /// The quoted pieces of `text` split at `quote`, in order.
+    fn quoted_pieces(text: &str, quote: char) -> Vec<&str> {
+        text.split(quote).skip(1).step_by(2).collect()
+    }
+
+    /// The labels the Windows sentences quote are the Settings strings they
+    /// name, in each language and in the sentences' order. The Korean
+    /// quotes with `'`, the English with `"`, as Help does.
+    #[test]
+    fn the_windows_sentences_quote_the_settings_labels() {
+        for (locale, quote) in [(Locale::Ko, '\''), (Locale::En, '"')] {
+            let strings = Strings::new(locale);
+            let text = strings.label("confirm-as-is-body-windows");
+            let expected = [strings.label("settings-face-lost-blur")];
+            assert_eq!(quoted_pieces(&text, quote), expected, "{locale:?}");
+            let (as_is, off, blur) = (
+                strings.label("settings-face-lost-as-is"),
+                strings.label("controls-style-off"),
+                strings.label("settings-face-lost-blur"),
+            );
+            let expected = match locale {
+                Locale::Ko => [&as_is, &off, &off, &as_is, &blur],
+                _ => [&as_is, &off, &off, &blur, &as_is],
+            };
+            let text = strings.label("help-bare-windows");
+            assert_eq!(quoted_pieces(&text, quote), expected, "{locale:?}");
+        }
+    }
+
+    /// The Windows sentences are drafts in both languages: the mark sits on
+    /// the line above each, read from text with either line ending.
+    #[test]
+    fn the_windows_sentences_are_drafts_in_both_languages() {
+        let messages = [
+            (EN_SETTINGS, "en", "confirm-as-is-body-windows"),
+            (KO_SETTINGS, "ko", "confirm-as-is-body-windows"),
+            (EN_HELP, "en", "help-bare-windows"),
+            (KO_HELP, "ko", "help-bare-windows"),
+        ];
+        for ending in ["\n", "\r\n"] {
+            for (source, tag, id) in messages {
+                let text = source.replace("\r\n", "\n").replace('\n', ending);
+                assert!(marked_draft(&text, id), "{tag} {id} {ending:?}");
             }
         }
     }

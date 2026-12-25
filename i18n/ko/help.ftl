@@ -47,6 +47,8 @@ help-bare-2 = 설정에서 '그대로 보여주기'를 골랐다면, 얼굴을 �
 # draft (help): not yet confirmed by the maintainer
 help-bare-off = 가리는 방식에서 '비활성'을 골랐다면, 얼굴을 가리지 않고 영상이 그대로 나가요.
 # draft (help): not yet confirmed by the maintainer
+help-bare-windows = 가림 창을 최소화했거나, 닫아서 트레이에 둔 동안, 그리고 설정이나 도움말, 설정에서 연 화면을 띄워 둔 동안에는 '그대로 보여주기'와 '비활성'이 쓰이지 않아요. 그때는 곧 '비활성' 대신 얼굴을 가리고, '그대로 보여주기' 대신 '영상 전체를 흐리게 하기'가 쓰여요.
+# draft (help): not yet confirmed by the maintainer
 help-bare-later = 이미 가려진 얼굴이 있을 때 새로 나타난 얼굴(들어온 사람, 빠르게 움직인 내 얼굴)은 가림이 꾸준히 찾을 때까지 잠깐 가려지지 않을 수 있어요. 가림이 가끔씩만 찾는 얼굴은 계속 가려지지 않을 수 있어요. 그동안에도 가림은 얼굴을 가리고 있다고 표시해요.
 # draft (help): not yet confirmed by the maintainer
 help-show-title = 일부러 얼굴을 보여 주려면
