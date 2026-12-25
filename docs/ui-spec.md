@@ -1670,6 +1670,30 @@ once.
 - Title: "얼굴을 못 찾으면 영상을 그대로 보여줄까요?"
 - Body: "얼굴을 찾지 못하는 동안에는 얼굴이 가려지지 않은 영상이 회의
   앱에 그대로 나가요."
+- On Windows (where "show as is" needs the window shown;
+  `privacy-invariants.md`) the body is followed, in the same message, by:
+  "가림 창을 최소화했거나, 닫아서 트레이에 둔 동안, 그리고 설정이나
+  도움말, 설정에서 연 화면을 띄워 둔 동안에는 이 설정이 쓰이지 않아요.
+  그때는 곧 '영상 전체를 흐리게 하기'가 대신 쓰여요." / "While Garim's
+  window is minimised, is closed to the tray, or shows Settings, Help or
+  a screen opened from Settings, this setting is not used: soon "Blur
+  the whole picture" is used in its place." (#971, 2026-12-25; a draft,
+  wording to be reviewed by the maintainer.) Help carries the same on
+  Windows, after its paragraph on 비활성: "가림 창을 최소화했거나, 닫아서
+  트레이에 둔 동안, 그리고 설정이나 도움말, 설정에서 연 화면을 띄워 둔
+  동안에는 '그대로 보여주기'와 '비활성'이 쓰이지 않아요. 그때는 곧
+  '비활성' 대신 얼굴을 가리고, '그대로 보여주기' 대신 '영상 전체를
+  흐리게 하기'가 쓰여요." / "While Garim's window is minimised, is closed
+  to the tray, or shows Settings, Help or a screen opened from Settings,
+  "Show as is" and "Off" are not used. Soon faces are covered in place of
+  "Off", and "Blur the whole picture" is used in place of "Show as is"."
+  The sentences list cases in which a setting is not used and promise
+  nothing about the rest (a window on another desktop or a dark display
+  counts as shown; the lock is left out, since a lock that cannot be read
+  is not seen); "soon" is vague on purpose. Not checked at 125 % scale or
+  on a Windows machine. The sentence under the face-lost setting in
+  Settings (`settings-face-lost-off-note`) is left as it is and is untrue
+  there on Windows, on the side of covering.
 - Buttons, in this order on every system: "가린 채로 두기", then "그대로
   보여주기". 가린 채로 두기 holds the focus when the dialog opens;
   Enter, Escape and a click outside the dialog all keep the cover.
