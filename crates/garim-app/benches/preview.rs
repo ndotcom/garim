@@ -86,11 +86,11 @@ fn offer(c: &mut Criterion) {
         let (mut tap, reader) = preview::pair(size()).unwrap();
         reader.want(true);
         group.bench_function("offer_1280x720_wanted", |b| {
-            b.iter(|| tap.offer(black_box(frame), preview::MaskHint::NoBlur));
+            b.iter(|| tap.offer(black_box(frame), preview::MaskHint::NoBlur, false));
         });
         reader.want(false);
         group.bench_function("offer_1280x720_not_wanted", |b| {
-            b.iter(|| tap.offer(black_box(frame), preview::MaskHint::NoBlur));
+            b.iter(|| tap.offer(black_box(frame), preview::MaskHint::NoBlur, false));
         });
     });
     group.finish();

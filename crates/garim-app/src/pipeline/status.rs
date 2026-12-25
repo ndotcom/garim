@@ -92,9 +92,10 @@ pub struct Status {
     /// no composite). Written by every composed frame the driver took, as
     /// `published_mask_blurred` is; `false` for a neutral frame.
     pub matte_available: bool,
-    /// The effect is on and no frame with a matte available has been sent
-    /// for more than [`super::HOLD_BOUND`] of capture time; written with
-    /// every update the output thread makes.
+    /// The effect is on and no pair with a matte available has been
+    /// composed for more than [`super::HOLD_BOUND`] of capture time (a pair
+    /// that is skipped, too old or not composed counts as one without);
+    /// written with every update the output thread makes.
     pub background_waiting: bool,
     /// The last capture error, cleared by the next frame.
     pub capture: Option<StageError>,

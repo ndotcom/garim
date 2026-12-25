@@ -88,7 +88,7 @@ impl Seen {
         effect: bool,
         offered: Option<(usize, usize)>,
     ) -> Seen {
-        let matte = offered.is_some() && proof.policy() != PolicyOutput::Neutral;
+        let matte = matte_counts(offered.is_some(), proof.policy());
         let offered = offered.filter(|_| matte);
         Seen {
             policy: proof.policy(),
@@ -103,6 +103,14 @@ impl Seen {
             matte_age: offered.map(|(_, age)| age),
         }
     }
+}
+
+/// Whether a frame counts as composed with a matte: one usable for it was
+/// offered to the compose (`offered`) and the frame is not neutral. The one
+/// place of the condition, so the status's `Seen::matte` and the preview
+/// picture's flag cannot drift apart.
+fn matte_counts(offered: bool, policy: PolicyOutput) -> bool {
+    offered && policy != PolicyOutput::Neutral
 }
 
 /// The cell of `Timing::matte_ages` for the matte of `matte`'s frame used
@@ -1118,7 +1126,11 @@ where
                     return None;
                 }
                 if let Some(tap) = preview {
-                    tap.offer(&frame, mask_hint(&frame, pair, render, had));
+                    tap.offer(
+                        &frame,
+                        mask_hint(&frame, pair, render, had),
+                        matte_counts(offered.is_some(), frame.policy()),
+                    );
                 }
                 let mask_blurred = frame.blurred_instead_of_mask();
                 let masked = mask_drawn(&frame, pair, render, had);
@@ -1243,7 +1255,7 @@ where
             let id = loan.id();
             let frame = OutputFrame::neutral(loan);
             if let Some(tap) = preview {
-                tap.offer(&frame, MaskHint::NoBlur);
+                tap.offer(&frame, MaskHint::NoBlur, false);
             }
             let proof = frame.publish(id).ok()?;
             seen = Some(Seen::of(&proof, (false, false), false, None));
@@ -3273,6 +3285,91 @@ mod tests {
                 "{draw:?}"
             );
         }
+    }
+
+    /// The matte flag of the newest picture the window is handed.
+    fn matte_of(reader: &mut PreviewReader) -> Option<bool> {
+        reader.take().map(|image| image.matte())
+    }
+
+    /// `records_output` with a preview tap whose reader wants pictures; the
+    /// start's neutral picture is taken already.
+    #[expect(
+        clippy::type_complexity,
+        reason = "the output and its reader, taken apart once by each caller"
+    )]
+    fn previewed(
+        context: &Context,
+        offered: Offered,
+    ) -> (
+        Output<FakeCamera, Records, impl FnMut(RenderSettings) -> Result<Records, StageError>>,
+        PreviewReader,
+    ) {
+        let (tap, mut reader) = wanted(context.size);
+        let output = started(context, move || Records(Arc::clone(&offered)), Some(tap));
+        let _ = reader.take();
+        (output, reader)
+    }
+
+    /// A frame the driver took: its picture says what the status says of
+    /// it, with a usable matte and, in a new generation, without one.
+    #[test]
+    fn a_sent_frame_s_picture_carries_the_status_s_matte_flag() {
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let (mut output, mut reader) = previewed(&context, Arc::clone(&rig.offered));
+        let first = rig.pair(0, PolicyOutput::Covered);
+        rig.put(stamp_of(&first), 200);
+        output.send_pair(&rig.context, &first);
+        let with = matte_of(&mut reader);
+        assert_eq!(with, Some(rig.status().matte_available));
+        rig.frames = Frames::new(rig.context.size);
+        let next = rig.pair(33, PolicyOutput::Covered);
+        output.send_pair(&rig.context, &next);
+        let without = matte_of(&mut reader);
+        assert_eq!(without, Some(rig.status().matte_available));
+        assert_ne!(with, without, "premise: the two frames differ");
+    }
+
+    /// A frame composed and refused for want of room is shown with its own
+    /// matte fact, while the status keeps the fact of the frame the driver
+    /// took last.
+    #[test]
+    fn a_dropped_frame_s_picture_carries_its_own_matte_flag_and_the_status_keeps_the_sent_frame_s()
+    {
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let (mut output, mut reader) = previewed(&context, Arc::clone(&rig.offered));
+        let first = rig.pair(0, PolicyOutput::Covered);
+        output.send_pair(&rig.context, &first);
+        assert_eq!(matte_of(&mut reader), Some(false));
+        assert!(!rig.status().matte_available, "premise: sent without");
+        let not_sent = rig.status().not_sent;
+        output.camera.set_room(false);
+        let second = rig.pair(33, PolicyOutput::Covered);
+        rig.put(stamp_of(&second), 200);
+        output.send_pair(&rig.context, &second);
+        assert_eq!(matte_of(&mut reader), Some(true));
+        assert!(!rig.status().matte_available);
+        assert_eq!(rig.status().not_sent, not_sent + 1);
+    }
+
+    /// A neutral plan goes out at once, yet its matte is copied and offered
+    /// to the compose: the frame is neutral, so its picture has no matte.
+    /// The neutral frame the output sends on its own account has none
+    /// either.
+    #[test]
+    fn a_frame_composed_neutral_with_a_matte_offered_gives_a_picture_without_one() {
+        let mut rig = MatteRig::new(BackgroundEffect::Blur);
+        let context = rig.context.clone();
+        let (mut output, mut reader) = previewed(&context, Arc::clone(&rig.offered));
+        let pair = rig.pair(0, PolicyOutput::Neutral);
+        rig.put(stamp_of(&pair), 200);
+        output.send_pair(&rig.context, &pair);
+        assert!(output.matte[0].stamp().is_some(), "premise: a copy");
+        assert_eq!(matte_of(&mut reader), Some(false));
+        output.send_neutral(&rig.context, NeutralCause::NoPairInTime);
+        assert_eq!(matte_of(&mut reader), Some(false), "the owed neutral frame");
     }
 
     /// The one-second fact: false at exactly a second without a matte,

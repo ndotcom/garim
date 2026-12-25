@@ -107,7 +107,7 @@ fn with_policy(
 }
 
 fn offer(tap: &mut PreviewTap, value: u8) {
-    with_frame(value, |frame| tap.offer(frame, MaskHint::NoBlur));
+    with_frame(value, |frame| tap.offer(frame, MaskHint::NoBlur, false));
 }
 
 /// The first byte of the picture `take` returns, which says its frame.
@@ -130,7 +130,7 @@ fn a_preview_is_the_output_frame_byte_for_byte() {
         for row in plane.chunks(stride).take(4) {
             expected.extend_from_slice(&row[..6 * 4]);
         }
-        tap.offer(frame, MaskHint::NoBlur);
+        tap.offer(frame, MaskHint::NoBlur, false);
     });
     assert!(!expected.contains(&PADDING));
     let image = reader.take().unwrap();
@@ -144,7 +144,7 @@ fn a_frame_of_another_size_is_skipped() {
     let (mut tap, mut reader) = wanted_pair();
     let other = FrameSize::new(4, 4).unwrap();
     with_cover(other, &mut Fill(1), |frame| {
-        tap.offer(frame, MaskHint::NoBlur)
+        tap.offer(frame, MaskHint::NoBlur, false)
     });
     assert_eq!(taken(&mut reader), None);
 }
@@ -227,9 +227,20 @@ fn a_picture_carries_the_policy_of_its_frame() {
         PolicyOutput::Covered,
     ] {
         with_policy(size(), policy, &mut Fill(1), |frame| {
-            tap.offer(frame, MaskHint::NoBlur)
+            tap.offer(frame, MaskHint::NoBlur, false)
         });
         assert_eq!(reader.take().map(PreviewImage::policy), Some(policy));
+    }
+}
+
+/// Seven offers, so each of the three rotating buffers carries the flag
+/// more than twice: a buffer that kept an older copy's flag would show.
+#[test]
+fn a_picture_carries_the_matte_flag_it_was_offered_with_through_every_buffer() {
+    let (mut tap, mut reader) = wanted_pair();
+    for matte in [true, false, true, false, true, false, true] {
+        with_frame(1, |frame| tap.offer(frame, MaskHint::NoBlur, matte));
+        assert_eq!(reader.take().map(PreviewImage::matte), Some(matte));
     }
 }
 
@@ -263,6 +274,7 @@ fn picture_facts_copy_stood_and_the_mask_hint_from_the_image() {
             policy: PolicyOutput::Covered,
             stood,
             mask_hint,
+            matte: false,
         };
         assert_eq!(facts, expected);
         let mut texture = PreviewTexture::new();

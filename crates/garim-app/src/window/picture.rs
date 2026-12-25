@@ -55,7 +55,7 @@ pub fn bgra_rows_to_rgba<'a>(rows: impl Iterator<Item = &'a [u8]>, out: &mut [Co
 
 /// What the pipeline said about one preview picture, copied with its
 /// pixels ([`PreviewImage::policy`], [`PreviewImage::stood`],
-/// [`PreviewImage::mask_hint`]).
+/// [`PreviewImage::mask_hint`], [`PreviewImage::matte`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PictureFacts {
     /// The policy of the frame the picture was copied from.
@@ -65,6 +65,10 @@ pub struct PictureFacts {
     /// Whether a face region of the picture was drawn as a blur under the
     /// mask style, and whether masks were unavailable for that frame.
     pub mask_hint: MaskHint,
+    /// A matte usable for the picture's frame was offered to its compose
+    /// and the frame is not neutral ([`PreviewImage::matte`]). Not read for
+    /// a picture that stood: a stand clears the background note's clock.
+    pub matte: bool,
 }
 
 impl PictureFacts {
@@ -74,16 +78,19 @@ impl PictureFacts {
             policy: from.policy(),
             stood: from.stood(),
             mask_hint: from.mask_hint(),
+            matte: from.matte(),
         }
     }
 
-    /// A picture under `policy` that neither stood nor was blurred.
+    /// A picture under `policy` that neither stood nor was blurred, and
+    /// whose frame had no matte.
     #[cfg(test)]
     pub(crate) const fn live(policy: PolicyOutput) -> PictureFacts {
         PictureFacts {
             policy,
             stood: false,
             mask_hint: MaskHint::NoBlur,
+            matte: false,
         }
     }
 }
