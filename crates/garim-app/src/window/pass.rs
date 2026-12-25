@@ -1931,6 +1931,10 @@ mod tests {
     /// matte fact, so even a picture without a matte shows no note then.
     #[test]
     fn an_unmasked_picture_without_a_matte_shows_no_background_note_in_its_pass() {
+        let mut premise = blurring();
+        let masked = hinted(MaskHint::NoBlur, false);
+        let shown = shown_with(&mut premise, &cannot_run(1, false), masked, Instant::now());
+        assert_eq!(shown.facts.background_note, CANNOT_RUN_BLUR, "premise");
         let mut preview = blurring();
         let picture = hinted(MaskHint::Unmasked, false);
         let shown = shown_with(&mut preview, &cannot_run(1, false), picture, Instant::now());
