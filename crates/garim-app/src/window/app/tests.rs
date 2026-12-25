@@ -2343,16 +2343,20 @@ fn the_app_gives_the_keeper_the_systems_stall_bound() {
 
 /// The keeper is given this system's switches of the settings that need
 /// the window shown (`platform::needs_shown`) in the `Timing` [`run`]
-/// spawns it with; the one other call outside tests is `draw_main`'s, for
-/// the app's own system. Source text, read by lines with its line ends
-/// normalised and tried with both.
+/// spawns it with; the other calls outside tests are `draw_main`'s, for
+/// the app's own system, and the two that choose text by the switches:
+/// `confirm_body_id` in the app and `shown_on` in the help view. Source
+/// text, read by lines with its line ends normalised and tried with both.
 #[test]
 fn the_app_gives_the_keeper_the_systems_needs_shown() {
     for ending in ["\n", "\r\n"] {
         let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
         let call = concat!("platform::needs", "_shown(");
-        assert_eq!(calls_outside_tests(call, &with), 2, "{call} outside tests");
+        assert_eq!(calls_outside_tests(call, &with), 4, "{call} outside tests");
+        let help = compact_outside_tests(&with(include_str!("../help_view.rs")));
+        assert_eq!(help.matches(call).count(), 1, "shown_on's call");
         let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        assert_eq!(file.matches(call).count(), 3, "{call} in the app");
         let own = concat!("letneeds=platform::needs", "_shown(self.system);");
         assert_eq!(file.matches(own).count(), 1, "draw_main's call");
         the_timing_reaches_the_spawn(&file);
@@ -3705,6 +3709,62 @@ fn the_confirmation_dialog_is_named_by_its_title_and_described_by_its_sentence()
     let body = app.strings.label(settings_view::CONFIRM_BODY_ID);
     assert_eq!(dialog.label(), Some(title.as_str()));
     assert_eq!(dialog.description(), Some(body.as_str()));
+}
+
+/// Where "show as is" is replaced while the window is not shown (Windows),
+/// the confirmation's one sentence, drawn and describing the dialog, is the
+/// message that says so; elsewhere it is the body alone. On Windows, in
+/// both languages, the longer sentence lies inside the dialog, and the
+/// dialog inside the window.
+#[test]
+fn the_confirmation_s_sentence_is_the_windows_one_where_show_as_is_needs_the_window_shown() {
+    assert_eq!(
+        confirm_body_id(System::Windows),
+        settings_view::CONFIRM_BODY_NOT_SHOWN_ID
+    );
+    for system in [System::Macos, System::Linux] {
+        assert_eq!(confirm_body_id(system), settings_view::CONFIRM_BODY_ID);
+    }
+    let window = egui::Rect::from_min_size(
+        Pos2::ZERO,
+        vec2(tokens::size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT),
+    );
+    for (system, id) in [
+        (System::Windows, settings_view::CONFIRM_BODY_NOT_SHOWN_ID),
+        (System::Macos, settings_view::CONFIRM_BODY_ID),
+    ] {
+        for locale in [Locale::En, Locale::Ko] {
+            let (ctx, mut app) = on_settings_settled(system);
+            app.strings = Strings::for_system(locale, system);
+            let tree = open_confirmation(&ctx, &mut app);
+            let sentence = app.strings.label(id);
+            let dialog = tree.of_role(Role::Dialog).expect("no dialog node");
+            assert_eq!(
+                dialog.description(),
+                Some(sentence.as_str()),
+                "{system:?} {locale:?}"
+            );
+            let drawn = tree
+                .nodes
+                .iter()
+                .find(|node| node.role() != Role::Dialog && shows(node, &sentence))
+                .expect("the sentence is not drawn");
+            // The Dialog node carries no bounds: the dialog's area is its
+            // painted fill.
+            let fill = ctx.style_of(egui::Theme::Light).visuals.window_fill();
+            let dialog = every_shape(&tree)
+                .into_iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Rect(rect) if rect.fill == fill => Some(rect.rect),
+                    _ => None,
+                });
+            let dialog = dialog.expect("no dialog fill");
+            let drawn = bounds(drawn);
+            let at = format!("{system:?} {locale:?}: {drawn:?} in {dialog:?}");
+            assert!(dialog.contains_rect(drawn), "{at}");
+            assert!(window.contains_rect(dialog), "{at}");
+        }
+    }
 }
 
 /// The colour each section of a painted text is drawn in, as epaint
@@ -18940,6 +19000,83 @@ fn the_missing_section_shows_its_mac_paragraphs_only_on_macos() {
     }
 }
 
+/// The paragraph that says when "show as is" and 비활성 are not used is
+/// drawn, between the one on 비활성 and the next, only where both switches of
+/// `platform::needs_shown` are on (Windows); `needs_shown_table` pins
+/// which system that is.
+#[test]
+fn the_not_shown_paragraph_is_listed_only_where_both_switches_are_on() {
+    let bare = help_view::SECTIONS
+        .iter()
+        .position(|section| section.heading == "help-bare-title")
+        .expect("no bare section");
+    for system in SYSTEMS {
+        let (ctx, mut app) = on_help(system, Locale::En);
+        let tree = open_row(&ctx, &mut app, bare);
+        assert!(is_open(&tree, &app, bare), "{system:?}");
+        // The paragraph's one node (a text run is not one), by its bounds.
+        let at = |id: &str| {
+            let text = app.strings.label(id);
+            let mut nodes = tree.nodes.iter().filter(|node| shows(node, &text));
+            let node = nodes.next().map(bounds);
+            assert!(nodes.next().is_none(), "{system:?}: {id} twice");
+            node
+        };
+        let off = at("help-bare-off").expect("no paragraph on Off");
+        let later = at("help-bare-later").expect("no next paragraph");
+        let needs = platform::needs_shown(system);
+        if needs.as_is && needs.covering_off {
+            let windows = at("help-bare-windows").expect("not drawn");
+            let order = format!("{off:?} {windows:?} {later:?}");
+            assert!(off.bottom() <= windows.top(), "{order}");
+            assert!(windows.bottom() <= later.top(), "{order}");
+        } else {
+            assert_eq!(at("help-bare-windows"), None, "{system:?}");
+        }
+    }
+}
+
+/// The screens the Windows sentences name (Settings, Help and every screen
+/// opened from Settings) are not main-like, so the window asks for no loop
+/// while one is shown; the picker is. What a screen that asks for no loop
+/// does to a running loop's settings is pinned by the app's and the
+/// keeper's tests of a window not shown.
+#[test]
+fn the_screens_the_windows_sentences_name_ask_for_no_loop() {
+    const ALL: [Screen; 9] = [
+        Screen::Main,
+        Screen::Settings,
+        Screen::Story,
+        Screen::Maker,
+        Screen::Version,
+        Screen::Licences,
+        Screen::LicenceText,
+        Screen::Help,
+        Screen::Picker,
+    ];
+    let from_settings = |screen: Screen| {
+        let mut back = screen.back();
+        while let Some(next) = back {
+            if next == Screen::Settings {
+                return true;
+            }
+            back = next.back();
+        }
+        false
+    };
+    let named: Vec<Screen> = ALL
+        .into_iter()
+        .filter(|screen| {
+            matches!(screen, Screen::Settings | Screen::Help) || from_settings(*screen)
+        })
+        .collect();
+    assert_eq!(named.len(), 7, "{named:?}");
+    for screen in named {
+        assert!(!screen.main_like(), "{screen:?}");
+    }
+    assert!(Screen::Picker.main_like());
+}
+
 /// Help opens no address and offers nothing to press below the bar: no
 /// link, no button, no `OpenUrl`, nothing asked of the opener, whatever is
 /// clicked or pressed on it.
@@ -19163,7 +19300,8 @@ fn no_arrow_moves_the_focus_between_rows() {
 }
 
 /// Each row's node and each open paragraph's node lie inside the region's
-/// node, so a screen reader reads the page as the region's content.
+/// node, so a screen reader reads the page as the region's content; the
+/// paragraphs read are those shown on the app's system.
 #[test]
 fn the_help_region_contains_its_rows_and_open_paragraphs() {
     let (ctx, mut app) = on_help(System::Macos, Locale::En);
@@ -19177,7 +19315,8 @@ fn the_help_region_contains_its_rows_and_open_paragraphs() {
             "row {index} is not inside the region"
         );
     }
-    for id in help_view::SECTIONS.iter().flat_map(|s| s.paragraphs) {
+    let paragraphs = help_view::SECTIONS.iter().flat_map(|s| s.paragraphs);
+    for id in paragraphs.filter(|id| help_view::shown_on(id, System::Macos)) {
         let text = app.strings.label(id);
         let at = id_showing(&tree, &text).unwrap_or_else(|| panic!("no {id}"));
         assert!(inside.contains(&at), "{id} is not inside the region");

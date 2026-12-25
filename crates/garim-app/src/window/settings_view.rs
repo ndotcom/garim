@@ -91,6 +91,7 @@ pub(crate) const SETTINGS_IDS: &[&str] = &[
     AS_IS_DETAIL_ID,
     CONFIRM_TITLE_ID,
     CONFIRM_BODY_ID,
+    CONFIRM_BODY_NOT_SHOWN_ID,
     CONFIRM_KEEP_ID,
     CONFIRM_SHOW_ID,
     MARGIN_ID,
@@ -135,6 +136,10 @@ pub(crate) const STORY_ID: &str = "settings-story";
 /// sentence, the button that keeps the cover and the one that stores it.
 pub(crate) const CONFIRM_TITLE_ID: &str = "confirm-as-is-title";
 pub(crate) const CONFIRM_BODY_ID: &str = "confirm-as-is-body";
+/// The confirmation's sentence where "show as is" is replaced while the
+/// window is not shown (`platform::needs_shown(system).as_is`): the body,
+/// then the cases in which the setting is not used.
+pub(crate) const CONFIRM_BODY_NOT_SHOWN_ID: &str = "confirm-as-is-body-windows";
 pub(crate) const CONFIRM_KEEP_ID: &str = "confirm-as-is-keep";
 pub(crate) const CONFIRM_SHOW_ID: &str = "confirm-as-is-show";
 

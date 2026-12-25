@@ -26,6 +26,8 @@ settings-freeze-detail = 너무 옆을 보는 등 얼굴 가리기가 안 되는
 settings-as-is-detail = 얼굴을 찾을 수 없어도 지금 영상 그대로 나가요.
 confirm-as-is-title = 얼굴을 못 찾으면 영상을 그대로 보여줄까요?
 confirm-as-is-body = 얼굴을 찾지 못하는 동안에는 얼굴이 가려지지 않은 영상이 회의 앱에 그대로 나가요.
+# draft (windows, not shown): not yet confirmed by the maintainer
+confirm-as-is-body-windows = { confirm-as-is-body } 가림 창을 최소화했거나, 닫아서 트레이에 둔 동안, 그리고 설정이나 도움말, 설정에서 연 화면을 띄워 둔 동안에는 이 설정이 쓰이지 않아요. 그때는 곧 '영상 전체를 흐리게 하기'가 대신 쓰여요.
 confirm-as-is-keep = 가린 채로 두기
 confirm-as-is-show = 그대로 보여주기
 settings-margin = 가리는 범위

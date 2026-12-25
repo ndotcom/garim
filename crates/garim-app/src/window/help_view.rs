@@ -43,7 +43,7 @@ use egui::{
 };
 
 use crate::i18n::Strings;
-use crate::platform::System;
+use crate::platform::{self, System};
 use crate::theme::tokens::{self, radius, size, space};
 use crate::window::group::{bring_into_view, focus_ring, pressed};
 use crate::window::icons::{self, Icon};
@@ -99,6 +99,7 @@ pub(crate) const SECTIONS: [Section; 9] = [
             "help-bare-1",
             "help-bare-2",
             "help-bare-off",
+            "help-bare-windows",
             "help-bare-later",
         ],
     },
@@ -121,9 +122,17 @@ pub(crate) const SECTIONS: [Section; 9] = [
 /// extension are macOS's.
 const MACOS_ONLY: [&str; 2] = ["help-missing-2", "help-missing-3"];
 
+/// The paragraphs shown only where both "show as is" and 비활성 are
+/// replaced while the window is not shown (`platform::needs_shown`): they
+/// say when the two settings are not used, which is true only there.
+const NOT_SHOWN_ONLY: [&str; 1] = ["help-bare-windows"];
+
 /// Whether the paragraph `id` of [`SECTIONS`] is shown on `system`.
 pub(crate) fn shown_on(id: &str, system: System) -> bool {
-    system == System::Macos || !MACOS_ONLY.contains(&id)
+    let needs = platform::needs_shown(system);
+    let not_shown = needs.as_is && needs.covering_off;
+    (system == System::Macos || !MACOS_ONLY.contains(&id))
+        && (not_shown || !NOT_SHOWN_ONLY.contains(&id))
 }
 
 /// The identifiers of `help.ftl`, for the tests that hold the files and
@@ -151,6 +160,7 @@ pub(crate) const HELP_IDS: &[&str] = &[
     "help-bare-1",
     "help-bare-2",
     "help-bare-off",
+    "help-bare-windows",
     "help-bare-later",
     "help-show-title",
     "help-show-1",

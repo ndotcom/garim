@@ -5825,7 +5825,7 @@ impl App {
         let id = Id::unique("garim-confirm-as-is");
         let texts = DialogTexts {
             title: strings.label(settings_view::CONFIRM_TITLE_ID),
-            sentence: strings.label(settings_view::CONFIRM_BODY_ID),
+            sentence: strings.label(confirm_body_id(self.system)),
             keep: strings.label(settings_view::CONFIRM_KEEP_ID),
             risky: strings.label(settings_view::CONFIRM_SHOW_ID),
         };
@@ -5947,6 +5947,17 @@ fn armed(arming: &mut Arming, ui: &Ui, now: Instant) -> bool {
 /// activated; the second not on the second or third click of a
 /// multi-click. The sentence also describes the dialog's node `id` for a
 /// screen reader.
+/// The message of the confirmation's one sentence on `system`: where "show
+/// as is" is replaced while the window is not shown, the body and the
+/// cases in which the setting is not used; elsewhere the body alone.
+fn confirm_body_id(system: System) -> &'static str {
+    if platform::needs_shown(system).as_is {
+        settings_view::CONFIRM_BODY_NOT_SHOWN_ID
+    } else {
+        settings_view::CONFIRM_BODY_ID
+    }
+}
+
 fn confirm_body(
     ui: &mut Ui,
     id: Id,
