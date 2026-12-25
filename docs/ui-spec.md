@@ -545,10 +545,18 @@ The background effect's notes (ADR-0028; entered by the coordinator on
 2026-12-11 from the UI lane's design of the window's status slice;
 wording to be reviewed by the maintainer). A note applies when the stored
 effect is 흐림 or 이미지, the frame is a live one (not a standing
-picture), and either no frame with a matte has been sent for more than
-one second of capture time while the background stage is open ("getting
-ready"), or the stage is closed or a run was declared hung and no matte
-applies ("cannot run"). A note ends one second after its condition last
+picture), and either no pair has been composed with a matte available
+for more than one second of capture time while the background stage is
+open ("getting ready"), or the stage is closed or a run was declared hung
+and no matte applies ("cannot run"). The one-second wait counts every
+pair composed with a matte available, whether or not the transport took
+its frame; a pair that is skipped or too old, one for which no frame was
+composed, and a neutral frame count as one without. Whether a matte was
+available is read from the picture the pass took; a pass that took none
+(the window hidden, or on Windows drawn but reported not shown) reads the
+last frame the driver took (#968, 2026-12-25; until then the status's
+flag, written only for a sent frame, was read, and with nothing reading
+Garim Camera the note could lag the picture). A note ends one second after its condition last
 held, so one frame with a matte does not flash it off; a standing picture
 clears it at once. A note is not shown in a pass whose frame holds a face
 left without its mask (#958, 2026-12-24): the picture on screen decides
