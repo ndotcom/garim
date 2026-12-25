@@ -94,7 +94,8 @@ pub struct Status {
     pub matte_available: bool,
     /// The effect is on and no pair with a matte available has been
     /// composed for more than [`super::HOLD_BOUND`] of capture time (a pair
-    /// that is skipped, too old or not composed counts as one without);
+    /// that is skipped, too old, not composed or not published counts as
+    /// one without);
     /// written with every update the output thread makes.
     pub background_waiting: bool,
     /// The last capture error, cleared by the next frame.

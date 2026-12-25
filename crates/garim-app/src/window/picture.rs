@@ -17,8 +17,8 @@
 //! `src/image.rs`). Once it is painted, `Arc::get_mut` succeeds and the same
 //! pixels are written again; while egui still holds them, the new picture
 //! is skipped and the previous one stays with its own facts (policy,
-//! stood, mask hint), so no second image is allocated and the facts always
-//! describe the pixels on screen.
+//! stood, mask hint, matte), so no second image is allocated and the facts
+//! always describe the pixels on screen.
 //!
 //! Invariants:
 //! - The pixels come only from a [`PreviewImage`] (or, for

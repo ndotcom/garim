@@ -1927,6 +1927,16 @@ mod tests {
         assert_eq!(shown.facts.background_note, None);
     }
 
+    /// A pin: a face shown without its mask decides the pass before the
+    /// matte fact, so even a picture without a matte shows no note then.
+    #[test]
+    fn an_unmasked_picture_without_a_matte_shows_no_background_note_in_its_pass() {
+        let mut preview = blurring();
+        let picture = hinted(MaskHint::Unmasked, false);
+        let shown = shown_with(&mut preview, &cannot_run(1, false), picture, Instant::now());
+        assert_eq!(shown.facts.background_note, None);
+    }
+
     /// The mirror: a picture without a matte raises the note in its first
     /// pass, whatever the status's older flag says.
     #[test]
@@ -2414,7 +2424,7 @@ mod tests {
     /// condition holds), even passes one with a face left without its mask
     /// and a matte. Each pass says the sentence true of its own picture.
     #[test]
-    fn a_burst_under_a_steady_background_condition_says_each_pass_s_own_sentence() {
+    fn alternating_frames_with_and_without_a_matte_say_each_pass_s_own_sentence() {
         let start = Instant::now();
         let mut preview = unmasked_note_raised(start);
         for n in 1..=27 {

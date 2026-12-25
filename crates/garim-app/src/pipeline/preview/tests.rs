@@ -252,29 +252,31 @@ fn a_blank_picture_says_neutral() {
     );
 }
 
-/// The window's facts of a picture copy `stood` and the mask hint, each
-/// into its own field, through `PictureFacts::of` and through
-/// `PreviewTexture::show` (an egui context with no painter is enough for an
-/// upload).
+/// The window's facts of a picture copy `stood`, the mask hint and the
+/// matte fact, each into its own field, through `PictureFacts::of` and
+/// through `PreviewTexture::show` (an egui context with no painter is
+/// enough for an upload).
 #[test]
-fn picture_facts_copy_stood_and_the_mask_hint_from_the_image() {
+fn picture_facts_copy_stood_the_mask_hint_and_the_matte_from_the_image() {
     use crate::window::picture::{PictureFacts, PreviewTexture};
     let ctx = egui::Context::default();
-    for (stood, mask_hint) in [
-        (true, MaskHint::NoBlur),
-        (false, MaskHint::Blurred),
-        (false, MaskHint::Unavailable),
+    for (stood, mask_hint, matte) in [
+        (true, MaskHint::NoBlur, false),
+        (false, MaskHint::Blurred, true),
+        (false, MaskHint::Unavailable, false),
+        (false, MaskHint::NoBlur, true),
     ] {
         let mut image = PreviewImage::blank(size()).unwrap();
         image.policy = PolicyOutput::Covered;
         image.stood = stood;
         image.mask_hint = mask_hint;
+        image.matte = matte;
         let facts = PictureFacts::of(&image);
         let expected = PictureFacts {
             policy: PolicyOutput::Covered,
             stood,
             mask_hint,
-            matte: false,
+            matte,
         };
         assert_eq!(facts, expected);
         let mut texture = PreviewTexture::new();

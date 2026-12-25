@@ -3312,7 +3312,9 @@ mod tests {
     }
 
     /// A frame the driver took: its picture says what the status says of
-    /// it, with a usable matte and, in a new generation, without one.
+    /// it, with a usable matte and without one. The second frame comes from
+    /// a new camera, so a new capture generation: in the first one's, the
+    /// first frame's matte would still be usable for the frame after it.
     #[test]
     fn a_sent_frame_s_picture_carries_the_status_s_matte_flag() {
         let mut rig = MatteRig::new(BackgroundEffect::Blur);
