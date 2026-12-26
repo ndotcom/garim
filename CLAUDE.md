@@ -43,7 +43,11 @@ open (the preview), and sleeps afterwards.
    start, or from a capture silence, up to and including the frame in
    which a confirmed face is next detected; a record keeps this from its
    making for as long as it lives, and a capture silence does not give
-   it to a record made before it. A detected
+   it to a record made before it. A face has a record only from its
+   first detection scoring 0.45 or more; a detection under 0.45 that
+   continues no face with a record has none and does not count, inside
+   the exemption too, for as long as its detections stay under 0.45
+   (ADR-0004's amendment of 2026-12-27). A detected
    face that does not count is treated as not in the picture: beside a
    covered face it is sent bare until it counts, and no status says so;
    alone, the face-lost setting below decides the frame. A late output
@@ -51,7 +55,9 @@ open (the preview), and sleeps afterwards.
    capture, and under the health-mask style it may stand as the standing
    picture for its bound (11 seconds); it is never kept for "the last
    covered frame held still" (ADR-0004's second amendment of
-   2026-12-20).
+   2026-12-20), nor is a frame drawn within 0.5 seconds of capture time
+   after a frame in which a detection under 0.45 continued no face with
+   a record.
    A brief loss (head turn, hand, partial exit) of a face that counts
    holds and enlarges the cover for a grace period (under the
    health-mask style after the hold's first mask, the picture stands

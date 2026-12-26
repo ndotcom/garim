@@ -19,12 +19,23 @@ that weakens one needs an ADR and explicit user approval.
   which a confirmed face is next detected (a confirmed face that is only
   held or remembered does not end it); a record keeps this from its
   making for as long as it lives, and a capture silence does not give
-  it to a record made before it. A detected face that
+  it to a record made before it. A face has a record only from its
+  first detection scoring 0.45 or more: a detection under 0.45 that
+  continues no face with a record has none and does not count, inside
+  the exemption too, for as long as its detections stay under 0.45;
+  once a detection of it reaches 0.45 its earlier detections count
+  towards its confirmation; wherever these rules speak of a face that
+  does not count being bare in a frame (beside a covered face, in the
+  standing picture, in a frame a late loop sends again), such a
+  detection is one (ADR-0004's amendment of 2026-12-27;
+  maintainer, 2026-12-27; wording to be reviewed). A detected face that
   does not count is treated as not in the picture: it gets no cover
   region, no held region when it is missed, and it is not a found or
   held face for the policy's decision, except that inside the start-up
   wait it ends the wait's neutral frame: the frame goes to the
-  face-lost setting; it is still tracked, and is
+  face-lost setting (a detection under 0.45 that continues no face
+  with a record does the same, though it has no record; maintainer,
+  2026-12-27; wording to be reviewed); it is still tracked, and is
   covered from the frame in which it comes to count. (ADR-0004's second
   amendment of 2026-12-20; maintainer, that day; wording to be reviewed
   by the maintainer.) Under the health-mask
@@ -137,7 +148,11 @@ that weakens one needs an ADR and explicit user approval.
   (ADR-0004, amendment of 2026-12-05).
   A frame drawn while a face that does not count is alive (detected in
   that frame, or missed and within its grace period) is never the frame
-  held still (ADR-0004's amendments of 2026-12-20).
+  held still (ADR-0004's amendments of 2026-12-20), nor is one drawn
+  within one grace period of capture time (inclusive) after a frame in
+  which a detection under 0.45 continued no face with a record
+  (ADR-0004's amendment of 2026-12-27; maintainer, 2026-12-27; wording
+  to be reviewed).
   The standing picture (the health-mask style only; ADR-0004's
   amendment of 2026-12-05): while a face that was shown masked a moment
   ago has a mask that cannot be trusted, the output may stand on an
@@ -399,6 +414,11 @@ that weakens one needs an ADR and explicit user approval.
   held or remembered region) is not covered
   until it counts, at least 0.3 seconds and three detections later; one
   detected only now and then may not count for as long as that lasts; a
+  real face whose detections all score under 0.45 does not count for
+  as long as that lasts, after a start too (where it was covered at
+  once until 2026-12-27): alone, the frame is the face-lost setting's;
+  beside a covered face, it is bare (maintainer, 2026-12-27; wording to
+  be reviewed); a
   frame that shows such a face may be sent again by a late output loop
   for up to a second and, under 마스크, may be the standing picture for
   up to 11 seconds, also after that face has come to count (ADR-0004's
@@ -450,6 +470,14 @@ that weakens one needs an ADR and explicit user approval.
   replays clips prints it; shown to the maintainer in plain words and
   approved on 2026-12-20: "응"; entered by the coordinator on
   2026-12-19; wording to be reviewed by them).
+- The tracker keeps, for detections under 0.45 that continue no
+  reported track, at most 32 tentative tracks (a box, a score, times, a
+  run count, and the detector's five points of the last detection until
+  the next frame), with no id; dropped on its error, on a new capture
+  generation, after one second unseen, or as the one seen longest ago;
+  never logged, written or compared with anything beyond the box
+  matching every track has (ADR-0004's amendment of 2026-12-27;
+  maintainer, 2026-12-27; wording to be reviewed).
 - The freeze of ADR-0004's amendment keeps one covered output frame in
   memory for re-sending, dropped in another capture generation and
   never logged or written.
@@ -467,8 +495,12 @@ that weakens one needs an ADR and explicit user approval.
   (maintainer, 2026-12-21; wording to be reviewed).
 - Which faces count keeps, per face record, one bit (whether it was
   made while the exemption was open) and, per run of the policy, one
-  flag (whether the exemption is open); bits only, no geometry; the
-  bit goes with the record, and both are cleared with the run
+  flag (whether the exemption is open) and one capture time (the
+  latest frame in which a detection under 0.45 continued no face with
+  a record; kept through a capture silence, covering switched off and
+  a change of style; maintainer, 2026-12-27; wording to be reviewed);
+  bits and a time only, no geometry; the
+  bit goes with the record, and all are cleared with the run
   (ADR-0004's second amendment of 2026-12-20; maintainer, that day;
   wording to be reviewed by the maintainer); and, in the policy, the
   ids of at most 32 tracks that took confirmation by place (from a
@@ -708,7 +740,9 @@ that weakens one needs an ADR and explicit user approval.
    kept for the freeze (it must not), and is the blur back after every
    cause that drops the hold? (maintainer, 2026-12-21; wording to be
    reviewed) Can a frame drawn while a face that
-   did not count was alive (detected, or missed within its grace) be
+   did not count was alive (detected, or missed within its grace), or
+   one within one grace period after a frame with a detection under
+   0.45 that continued no face with a record, be
    kept for the freeze (it must not)?
 2. Does any new dependency open an IP socket, use local IPC outside the
    forms ADR-0010 names, or open files outside the config dir? (The

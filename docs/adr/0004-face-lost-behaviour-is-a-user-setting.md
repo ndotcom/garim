@@ -858,7 +858,11 @@ bounds and on `Holding`'s blur stands as written.
 
 So from a start, and again from a capture silence, everything first
 detected is covered as before until a confirmed face is detected; what first
-appears after that is covered only once it is confirmed.
+appears after that is covered only once it is confirmed. [2026-12-27: only
+what is first detected at a score of 0.45 or more; a detection under 0.45
+that continues no reported track has no record and is not covered, at a
+start too, until a detection of it reaches 0.45: the amendment of
+2026-12-27 below.]
 
 State kept: per record one bit (exempt); per run one flag (the
 exemption); bits only, no geometry, cleared with the run. The
@@ -871,7 +875,9 @@ face: the face-lost setting while the person signal does not say that
 nobody is there, the scene as it is when it does (not reached in the
 product today: the signal is `Unknown`), `NotCovering` with covering
 off. The wait at a start keeps its condition: a frame is neutral for
-that wait only while no face at all is detected or held, counting every
+that wait only while no face at all is detected or held [2026-12-27: and
+no detection under 0.45 was left without a reported track in that frame:
+the amendment of 2026-12-27], counting every
 record whether or not it counts, where the first amendment of this day
 left released records out; a frame in the wait whose only faces do not
 count goes to the face-lost rows, never to the neutral frame, so that a
@@ -1497,3 +1503,107 @@ completeness.
 - Cost 7, a trusted mask that cannot be drawn shows the face at once
   with no standing picture (recommended to accept): "② 응".
 (Entered by the coordinator; wording to be reviewed by the maintainer.)
+
+## Amendment, 2026-12-27: a detection under 0.45 is tracked without being reported (#38)
+
+Status: decided by the maintainer on 2026-12-27 ("1. 2": the second of
+three measured shapes, shown with its figures); wording to be reviewed
+by them.
+
+**What was wrong.** The detector admits a detection from a score of 0.3.
+From a start, and from a capture silence, until a confirmed face is
+detected, a record made then counts at once (the second amendment of
+2026-12-20). So an object scoring 0.30 to 0.44 with nobody in view was
+covered for a frame, held for the grace period and dropped, again and
+again (20 times in 90 seconds on the installed 0.0.9; on another view
+about 430 flips in 65 seconds), or was confirmed and covered for good.
+
+**The rule.** In the tracker (`garim-vision`), with a start bar of 0.45:
+
+- Every admitted detection (0.3 or more) is matched against every track
+  the tracker holds, as before.
+- A detection that matches no track and scores 0.45 or more makes a
+  reported track at once, as before.
+- A detection that matches no track and scores under 0.45 makes a
+  tentative track: matched, held for the lost-track buffer and counted
+  towards confirmation exactly as any track, but not reported: the
+  policy does not see it, it has no record, no region and no id.
+- When a detection scoring 0.45 or more matches a tentative track, the
+  track is reported from that frame on, with its run and its
+  confirmation as they stand: a face seen low for 0.3 seconds and three
+  detections is confirmed in the frame in which it first reaches the
+  bar. A reported track goes on being continued by any admitted
+  detection.
+- At most 32 tentative tracks; one more drops the one seen longest ago;
+  they never cause an error and take no capacity from reported tracks.
+
+So a face has a record only from its first detection scoring 0.45 or
+more; a detection under 0.45 that continues no reported track is not a
+detected face for the policy, inside the exemption too, for as long as
+its detections stay under 0.45.
+
+The tracker tells the policy one bit per frame: a detection under the
+bar was not matched to a reported track. The policy keeps one capture
+time per run (the latest such frame) and:
+
+- *The freeze guard*: a frame drawn in such a frame, or within one grace
+  period (0.5 seconds of capture time, inclusive) after it, is never kept
+  for "the last covered frame held still". The time is kept through a
+  capture silence, covering switched off and a change of style, and
+  cleared with the run (a new capture generation, a reset).
+- *The wait at a start*: such a frame ends the wait's neutral frame as a
+  detected face that does not count does: it goes to the face-lost
+  setting.
+
+The standing picture is unchanged: such a detection may be bare in the
+frame that stands, as a face that did not count may be.
+
+**What a viewer gets.**
+1. An object scoring under 0.45 is no longer covered. Over the sample
+   clips non-face records covered fell from 76 to 45; the four reported
+   scenes to none; the reported scene gives the neutral frame and then
+   the face-lost setting, and never `Covered`.
+2. A real face whose detections all score under 0.45 is not covered for
+   as long as that lasts, at a start too, where before it was covered at
+   once: alone, the frame is the face-lost setting's (the strong blur by
+   default; bare under "show as is", as that setting says); beside a
+   covered face it is bare. The ten ordinary clips lost no covered
+   detection; the 41 hard clips lost 416 of 60,758 (0.68 %): 303 beside
+   another covered face in 18 clips (245 of them partly inside some
+   region; longest run 0.634 seconds), 74 alone (longest 0.467 seconds),
+   39 in neutral frames.
+3. A face that returns scoring under 0.45 where no reported track
+   continues it takes no confirmation from a held or remembered place
+   until a detection of it reaches 0.45.
+4. An object that lingers under the bar and then reaches it once is
+   reported, and if its low run confirmed it, covered at once and for as
+   long as its track lives.
+5. "The last covered frame held still" sends the solid cover in more
+   frames: none is kept within half a second of a low detection.
+
+**Considered.** The same bar with no tentative track (a run starts at
+the first detection of 0.45 or more): 39 non-face records covered, but
+482 lost detections beside a covered face, the longest run 0.934
+seconds: every face that hovered low had to confirm anew. The tentative
+shape with an exception for a held or remembered place: 65 non-face
+records covered. Matching reported tracks before tentative ones, as
+DeepSORT (@f08cf1d `tracker.py:105-125`), ByteTrack (@d1bf019
+`byte_tracker.py:198-254`) and norfair (@e517b42 `tracker.py:215, 228`)
+order theirs: 348 lost beside a covered face against 303 and no fewer
+id changes on real faces (103 against 96; 102 before); Garim matches
+all tracks in one pool, as SORT does and lets its `min_hits` gate only
+the output (@2236dff `sort.py:232, 245`). A higher bar to start a track
+than to continue one is ByteTrack's (`det_thresh`); continuing an
+unreported track from low detections has no precedent among the four.
+Score bars read: OpenCV's YuNet 0.9, MediaPipe 0.5, obs-detect 0.5,
+libfacedetection and deface 0.2.
+
+**State kept.** In the tracker, at most 32 tentative tracks: a box, a
+score, times, a run count and the detector's five points of the last
+detection until the next frame, with no id; dropped on its error, on a
+new capture generation, after one second unseen, or as the one seen
+longest ago. In the policy, one capture time per run. Never logged,
+written or compared.
+
+**Checked.** The landed tracker replayed over the 52 inputs gives
+exactly the measured figures; the whole workspace's tests pass.
