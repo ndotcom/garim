@@ -3922,13 +3922,26 @@ mod tests {
         }
     }
 
+    /// A busy camera as a running loop reports it: the last error says busy
+    /// and the standing error makes the camera row's fact. Over the neutral
+    /// frame that reads the camera row. Over a covered picture still drawn
+    /// (a standing error can outlive the frames composed before it) it
+    /// reads the picture's row, because the camera row never sits over a
+    /// covered picture. Neither reads the permission row: only a permission
+    /// error asks for access.
     #[test]
     fn a_busy_camera_is_not_a_permission_problem() {
         let input = Facts {
             capture_error: Some(CaptureErrorKind::Busy),
+            ..camera_unavailable()
+        };
+        assert_eq!(window_row(&input), Row::CameraCannotOpen);
+        let covered_still_drawn = Facts {
+            capture_error: Some(CaptureErrorKind::Busy),
+            camera_unavailable: true,
             ..facts()
         };
-        assert_eq!(window_row(&input), Row::FaceCovered);
+        assert_eq!(window_row(&covered_still_drawn), Row::FaceCovered);
     }
 
     #[test]
