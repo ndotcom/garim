@@ -54,10 +54,11 @@ const CONFIRM_DETECTIONS: u8 = 3;
 /// Processed frames in a row without a detection that end a run: one
 /// isolated miss is bridged (as Norfair's leaky counter does), two are not.
 const MISSES_ENDING_A_RUN: u8 = 2;
-/// MEASURING PATCH V4 (issue #38, never merged): an unmatched detection
+/// MEASURING PATCH V6 (issue #38, never merged): an unmatched detection
 /// under this score makes a tentative track, kept with today's whole state
-/// and run logic but not reported, until a detection at or above it
-/// matches the track (promotion).
+/// and run logic but not reported and without an id, until a detection at
+/// or above it matches the track (promotion). Reported tracks are matched
+/// first; tentatives get only the detections left over.
 const START_SCORE: f32 = 0.45;
 /// At most this many tentative tracks; past it the oldest is dropped.
 const TENTATIVES: usize = MAX_FACES;
@@ -80,7 +81,8 @@ struct Track {
     /// Set once a run met [`CONFIRM_SPAN`] and [`CONFIRM_DETECTIONS`];
     /// never cleared.
     confirmed: bool,
-    /// False while the track is tentative; set once, at promotion.
+    /// False while the track is tentative (its `id` is then a placeholder,
+    /// 0); set once, at promotion, when the track takes its id.
     reported: bool,
 }
 
@@ -246,13 +248,29 @@ impl FaceTracker {
     fn associate(&self, detections: &[Detection]) -> ([Option<usize>; TRACKS], [bool; MAX_FACES]) {
         let mut matches = [None; TRACKS];
         let mut taken = [false; MAX_FACES];
+        // Reported tracks first; tentatives get the detections left over.
+        for reported in [true, false] {
+            self.link(detections, reported, &mut matches, &mut taken);
+        }
+        (matches, taken)
+    }
+
+    /// One pass of [`FaceTracker::associate`] over the tracks whose
+    /// `reported` flag is `reported`.
+    fn link(
+        &self,
+        detections: &[Detection],
+        reported: bool,
+        matches: &mut [Option<usize>; TRACKS],
+        taken: &mut [bool; MAX_FACES],
+    ) {
         loop {
             let mut best: Option<(usize, usize, f64)> = None;
-            for (t, (track, linked)) in self.tracks.iter().zip(&matches).enumerate() {
-                if linked.is_some() {
+            for (t, (track, linked)) in self.tracks.iter().zip(matches.iter()).enumerate() {
+                if linked.is_some() || track.reported != reported {
                     continue;
                 }
-                for (d, (detection, used)) in detections.iter().zip(&taken).enumerate() {
+                for (d, (detection, used)) in detections.iter().zip(taken.iter()).enumerate() {
                     let overlap = iou(track.rect, detection.rect());
                     let better = best.is_none_or(|(_, _, b)| overlap > b);
                     if !used && overlap >= MATCH_IOU && better {
@@ -261,7 +279,7 @@ impl FaceTracker {
                 }
             }
             let Some((t, d, _)) = best else {
-                return (matches, taken);
+                return;
             };
             if let (Some(link), Some(used)) = (matches.get_mut(t), taken.get_mut(d)) {
                 *link = Some(d);
@@ -300,8 +318,14 @@ impl FaceTracker {
         let new_reported = (0..detections.len())
             .filter(|d| !taken.get(*d).copied().unwrap_or(true) && promoted(*d))
             .count();
-        let new = detections.len() - taken.iter().filter(|t| **t).count();
-        let ids_left = u32::try_from(new)
+        // Ids are taken only by reported tracks: new ones and promotions.
+        let promotions = self
+            .tracks
+            .iter()
+            .zip(matches)
+            .filter(|(track, link)| !track.reported && link.is_some_and(promoted))
+            .count();
+        let ids_left = u32::try_from(new_reported + promotions)
             .ok()
             .and_then(|n| self.next_id.checked_add(n));
         if kept + new_reported > MAX_FACES || ids_left.is_none() {
@@ -314,7 +338,12 @@ impl FaceTracker {
             .retain_mut(|track| match links.next().flatten() {
                 Some((d, detection)) => {
                     track.take(detection, now);
-                    track.reported |= promoted(d);
+                    if !track.reported && promoted(d) {
+                        track.reported = true;
+                        track.id = TrackId(self.next_id);
+                        // Cannot overflow: checked against the ids above.
+                        self.next_id += 1;
+                    }
                     true
                 }
                 None => track.held_at(now).is_some_and(|lost_for| {
@@ -329,17 +358,23 @@ impl FaceTracker {
             .enumerate()
             .filter(|(_, (_, used))| !**used)
         {
-            let id = TrackId(self.next_id);
+            let reported = promoted(d);
+            let id = if reported {
+                // Cannot overflow: checked against the ids above.
+                self.next_id += 1;
+                TrackId(self.next_id - 1)
+            } else {
+                // At the bound the tentative made earliest goes first, so
+                // the vector stays within its TRACKS capacity.
+                if self.tracks.iter().filter(|t| !t.reported).count() >= TENTATIVES
+                    && let Some(oldest) = self.tracks.iter().position(|t| !t.reported)
+                {
+                    self.tracks.remove(oldest);
+                }
+                TrackId(0)
+            };
             self.tracks
-                .push(Track::detected(id, detection, now, promoted(d)));
-            // Cannot overflow: checked against `new` above.
-            self.next_id += 1;
-        }
-        // The oldest tentatives go first, so tracks never exceed TRACKS.
-        while self.tracks.iter().filter(|t| !t.reported).count() > TENTATIVES {
-            if let Some(oldest) = self.tracks.iter().position(|t| !t.reported) {
-                self.tracks.remove(oldest);
-            }
+                .push(Track::detected(id, detection, now, reported));
         }
         Ok(())
     }
