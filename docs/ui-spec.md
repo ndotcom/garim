@@ -508,6 +508,26 @@ the tray's word, not a row of the window. (Entered by the coordinator on
 2026-12-08 under the maintainer's delegation; wording to be reviewed by
 them.)
 
+Capture errors while a loop runs (#974, 2026-12-26; issue #142; entered by
+the coordinator from the UI lane's words; wording to be reviewed by the
+maintainer). A capture error that stands (busy, not found, format not
+offered, other) reads 카메라 확인 on the camera row over the neutral
+frame; a covered row can stay for the one or two pairs planned before
+the error plus the window's next pass, and from then on the composed
+frame is neutral and the camera row shows. A STATED LIMIT OF 0.1.0: a
+running loop whose camera delivers nothing and reports no error reads
+준비 중 for as long as that lasts, in the window and the tray, with the
+neutral frame going out and no button. With no application reading Garim
+Camera, closing the window to the tray and opening it again ends that
+loop and starts a new one (read, not run). While an application reads
+Garim Camera the loop is the reader's and nothing in the window recovers
+it; choosing the same camera again does nothing; choosing another camera
+and then the first again, or the application letting go of Garim Camera,
+is expected to recover and was not checked. A row of its own for it was
+planned and shelved (never seen as a standing state; it needs two bounds
+above the measured start of about 5.8 s, a fact of its own and a tray
+decision).
+
 A chosen setting that is not in effect (Windows; #952, #954; entered by
 the coordinator on 2026-12-24 from the UI lane's design; drafts, wording
 to be reviewed by the maintainer). While Garim cannot confirm its icon is
