@@ -10334,11 +10334,19 @@ struct Scripted {
     starts: Arc<AtomicU64>,
     /// The answer of the last [`Step::Asked`].
     access: Option<Access>,
+    /// Whether the keeper is answered the reader count, as a source with
+    /// reader demand answers it: a new reader then starts a loop.
+    counted: bool,
 }
 
 impl LoopSource for Scripted {
     fn access(&self) -> Option<Access> {
         self.access
+    }
+
+    fn readers(&self) -> Option<ReaderCount> {
+        self.counted
+            .then(|| *self.loops.count.lock().expect("the count"))
     }
 
     fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
@@ -10380,6 +10388,17 @@ fn scripted_with(
     settings: pipeline::Settings,
     reopens: Option<Reopens>,
 ) -> (Reading, std::sync::mpsc::Sender<Step>, Arc<AtomicU64>) {
+    scripted_on(system, settings, reopens, false)
+}
+
+/// As [`scripted_with`]; `counted`: the source answers the keeper its
+/// reader count ([`Scripted::counted`]).
+fn scripted_on(
+    system: System,
+    settings: pipeline::Settings,
+    reopens: Option<Reopens>,
+    counted: bool,
+) -> (Reading, std::sync::mpsc::Sender<Step>, Arc<AtomicU64>) {
     let (steps, script) = std::sync::mpsc::channel();
     let starts = Arc::new(AtomicU64::new(0));
     let count = Arc::new(Mutex::new(ReaderCount::Known(1)));
@@ -10401,6 +10420,7 @@ fn scripted_with(
         loops,
         starts: Arc::clone(&starts),
         access: None,
+        counted,
     });
     let keeper = spawn(source, settings);
     let strings = Strings::for_system(Locale::En, system);
@@ -11393,6 +11413,571 @@ fn under_the_quit_question_the_settings_button_opens_nothing() {
     run.app.quit_question = Some(question(String::new(), true));
     frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
     assert!(asked.borrow().is_empty(), "opened under the dialog");
+}
+
+// 카메라 설정 열기 on the permission panel (Windows), and the return from
+// the settings page.
+
+/// A shown app on Windows whose first start was refused camera access (no
+/// access question there: the start fails with a permission error), so the
+/// permission panel stands; the sender of its steps, its start count (one)
+/// and what a fresh recording opener records. The source answers its reader
+/// count, as Windows' does, so a test can bring a reader's start; the count
+/// is a known zero before the window is shown: the rig's default is a known
+/// reader, for whom a hide would start a loop and put one start more into
+/// every count.
+fn refused_on_windows() -> (
+    Reading,
+    std::sync::mpsc::Sender<Step>,
+    Arc<AtomicU64>,
+    Asked,
+) {
+    refused_on_windows_with(None)
+}
+
+/// As [`refused_on_windows`], with loops whose `reopen` and `reopening` are
+/// wired to `reopens` when given.
+fn refused_on_windows_with(
+    reopens: Option<Reopens>,
+) -> (
+    Reading,
+    std::sync::mpsc::Sender<Step>,
+    Arc<AtomicU64>,
+    Asked,
+) {
+    let (mut run, steps, starts) = scripted_on(System::Windows, settings(), reopens, true);
+    *run.count.lock().expect("the count") = ReaderCount::Known(0);
+    steps
+        .send(Step::Fail(CaptureErrorKind::Permission))
+        .expect("sent");
+    show(&mut run);
+    await_failure(&run);
+    let asked = opener_on(&mut run.app);
+    let tree = pass_run(&mut run);
+    assert!(settings_button_at(&tree, &run.app).is_some(), "no panel");
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    (run, steps, starts, asked)
+}
+
+#[test]
+fn on_windows_pressing_the_settings_button_opens_the_camera_page_once() {
+    let (mut run, _steps, _starts, asked) = refused_on_windows();
+    let tree = pass_run(&mut run);
+    let at = settings_button_at(&tree, &run.app).expect("no button");
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert_eq!(*asked.borrow(), [Address::CameraSettings], "click");
+    for pressed in [Key::Enter, Key::Space] {
+        let (mut run, _steps, _starts, asked) = refused_on_windows();
+        let name = settings_button_name(&run.app);
+        tab_to(&run.ctx, &mut run.app, &name);
+        assert!(asked.borrow().is_empty(), "{pressed:?}: asked by Tab");
+        frame(&run.ctx, key(pressed), |ui| run.app.both(ui));
+        assert_eq!(*asked.borrow(), [Address::CameraSettings], "{pressed:?}");
+    }
+}
+
+#[test]
+fn on_windows_under_the_quit_question_the_settings_button_opens_nothing() {
+    let (mut run, _steps, _starts, asked) = refused_on_windows();
+    let tree = pass_run(&mut run);
+    let at = settings_button_at(&tree, &run.app).expect("no button");
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
+        run.app.both(ui)
+    });
+    frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
+    run.app.quit_question = Some(question(String::new(), true));
+    frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
+    assert!(asked.borrow().is_empty(), "opened under the dialog");
+}
+
+/// Presses 카메라 설정 열기, which must be drawn, with a click.
+fn press_settings(run: &mut Reading) {
+    let tree = pass_run(run);
+    let at = settings_button_at(&tree, &run.app).expect("no button");
+    click(&run.ctx, at, |ui| run.app.both(ui));
+}
+
+/// A drawn pass of `run`'s shown window, which the system reports focused
+/// or not as `focused`.
+fn pass_with_focus(run: &mut Reading, focused: Option<bool>) {
+    pass_with_focus_and(run, focused, Vec::new());
+}
+
+/// [`pass_with_focus`] with `events`.
+fn pass_with_focus_and(run: &mut Reading, focused: Option<bool>, events: Vec<Event>) {
+    let input = input_focused(Some(true), false, focused, events);
+    let mut output = run.ctx.run_ui(input, |ui| run.app.both(ui));
+    output.textures_delta.clear();
+}
+
+/// The `n`th start, which must have begun, is refused camera access: waits
+/// until the keeper has the failure and took a turn.
+fn refuse_start(run: &Reading, steps: &std::sync::mpsc::Sender<Step>, starts: &AtomicU64, n: u64) {
+    await_start(run, starts, n);
+    steps
+        .send(Step::Fail(CaptureErrorKind::Permission))
+        .expect("sent");
+    await_failure(run);
+}
+
+/// The keeper took one more turn and the count is still `n`. The count is
+/// asserted first: a start that began waits for its step, so the turn does
+/// not end and the count is the clearer failure.
+fn no_more_starts(run: &Reading, starts: &AtomicU64, n: u64) {
+    let turned = run.app.keeper.wait_for_turn(GUARD);
+    assert_eq!(starts.load(Ordering::SeqCst), n);
+    assert!(turned);
+}
+
+#[test]
+fn on_windows_the_return_from_the_settings_page_starts_the_camera_once() {
+    let (mut run, steps, starts, asked) = refused_on_windows();
+    press_settings(&mut run);
+    assert_eq!(*asked.borrow(), [Address::CameraSettings]);
+    pass_with_focus(&mut run, Some(false));
+    no_more_starts(&run, &starts, 1);
+    pass_with_focus(&mut run, Some(true));
+    await_start(&run, &starts, 2);
+    steps.send(Step::Start).expect("sent");
+    await_running(&run);
+    let tree = pass_run(&mut run);
+    assert!(
+        settings_button_at(&tree, &run.app).is_none(),
+        "the panel stayed"
+    );
+    for _ in 0..3 {
+        pass_with_focus(&mut run, Some(true));
+    }
+    no_more_starts(&run, &starts, 2);
+}
+
+#[test]
+fn a_loss_of_focus_seen_only_by_logic_passes_still_counts_as_leaving() {
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    focused_logic(&run.ctx, &mut run.app, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 2);
+    no_more_starts(&run, &starts, 2);
+}
+
+#[test]
+fn a_second_press_before_leaving_still_gives_one_retry() {
+    let (mut run, steps, starts, asked) = refused_on_windows();
+    press_settings(&mut run);
+    press_settings(&mut run);
+    assert_eq!(asked.borrow().len(), 2);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 2);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
+}
+
+#[test]
+fn a_key_press_after_the_return_opens_the_page_and_arms() {
+    let (mut run, steps, starts, asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 2);
+    let name = settings_button_name(&run.app);
+    tab_to(&run.ctx, &mut run.app, &name);
+    frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
+    assert_eq!(asked.borrow().len(), 2);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 3);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 3);
+}
+
+/// While the user is away, a reader's start runs and is refused: the pass
+/// drawn while it runs shows no panel, and the trip waits for its end.
+#[test]
+fn a_start_in_flight_while_away_keeps_the_trip() {
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    run.readers(ReaderCount::Known(1));
+    await_start(&run, &starts, 2);
+    let tree = pass_run(&mut run);
+    assert!(settings_button_at(&tree, &run.app).is_none(), "a panel");
+    steps
+        .send(Step::Fail(CaptureErrorKind::Permission))
+        .expect("sent");
+    await_failure(&run);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 3);
+    no_more_starts(&run, &starts, 3);
+}
+
+/// A press, the user away, and the pointer over the button: the opener has
+/// one address, the button's centre is returned.
+fn away_over_the_button(run: &mut Reading) -> Pos2 {
+    let tree = pass_run(run);
+    let at = settings_button_at(&tree, &run.app).expect("no button");
+    press_settings(run);
+    pass_with_focus(run, Some(false));
+    frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
+        run.app.both(ui)
+    });
+    at
+}
+
+/// The click that brings the window back lands on the button and is
+/// released before the start the return asked for has begun: the button
+/// is still drawn, so it opens the page again and arms.
+#[test]
+fn a_returning_click_released_before_the_start_begins_opens_the_page_again() {
+    let (mut run, steps, starts, asked) = refused_on_windows();
+    let at = away_over_the_button(&mut run);
+    // The keeper's every turn asks the count first: held, no start begins.
+    let count = Arc::clone(&run.count);
+    let held = count.lock().expect("the count");
+    pass_with_focus_and(&mut run, Some(true), vec![primary(at, true)]);
+    pass_with_focus_and(&mut run, Some(true), vec![primary(at, false)]);
+    drop(held);
+    assert_eq!(asked.borrow().len(), 2);
+    refuse_start(&run, &steps, &starts, 2);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 3);
+    no_more_starts(&run, &starts, 3);
+}
+
+/// The same click released after the start has begun: no button is drawn,
+/// so it presses nothing.
+#[test]
+fn a_returning_click_released_while_the_start_runs_presses_nothing() {
+    let (mut run, steps, starts, asked) = refused_on_windows();
+    let at = away_over_the_button(&mut run);
+    pass_with_focus_and(&mut run, Some(true), vec![primary(at, true)]);
+    await_start(&run, &starts, 2);
+    let tree = pass_run(&mut run);
+    assert!(settings_button_at(&tree, &run.app).is_none(), "a button");
+    pass_with_focus_and(&mut run, Some(true), vec![primary(at, false)]);
+    assert_eq!(asked.borrow().len(), 1);
+    steps
+        .send(Step::Fail(CaptureErrorKind::Permission))
+        .expect("sent");
+    await_failure(&run);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
+}
+
+#[test]
+fn a_press_without_a_loss_of_focus_starts_nothing() {
+    let (mut run, _steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    for _ in 0..3 {
+        pass_with_focus(&mut run, Some(true));
+    }
+    no_more_starts(&run, &starts, 1);
+    pass_with_focus(&mut run, None);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 1);
+}
+
+#[test]
+fn a_loss_and_return_of_focus_without_a_press_starts_nothing() {
+    let (mut run, _steps, starts, _asked) = refused_on_windows();
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 1);
+}
+
+/// A hide and a show after a press: the show's own demand starts once, and
+/// the return after it sends nothing more.
+#[test]
+fn a_press_then_hide_and_show_starts_once() {
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(run.app.hidden, "the close did not hide");
+    run.record.borrow_mut().queued.push(TrayEvent::Open);
+    logic(&run.ctx, &mut run.app, Some(true), false);
+    assert!(!run.app.hidden);
+    pass_run(&mut run);
+    refuse_start(&run, &steps, &starts, 2);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
+}
+
+#[test]
+fn a_press_then_minimise_and_restore_starts_once() {
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    logic(&run.ctx, &mut run.app, Some(false), false);
+    pass_run(&mut run);
+    refuse_start(&run, &steps, &starts, 2);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
+}
+
+/// The close request and the tray's Open handled in one logic pass: only
+/// the reset inside the hide sees it.
+#[test]
+fn a_close_and_an_open_in_one_pass_drop_the_trip() {
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    run.record.borrow_mut().queued.push(TrayEvent::Open);
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(!run.app.hidden);
+    pass_run(&mut run);
+    refuse_start(&run, &steps, &starts, 2);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
+}
+
+/// Away, another row is drawn (a reader's start found no camera), then the
+/// panel comes back (a new reader's start refused): the return sends
+/// nothing. Away, the Settings screen is drawn and left: the same.
+#[test]
+fn a_return_over_another_row_or_screen_sends_nothing() {
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    run.readers(ReaderCount::Known(1));
+    await_start(&run, &starts, 2);
+    steps
+        .send(Step::Fail(CaptureErrorKind::NoCamera))
+        .expect("sent");
+    await_failure(&run);
+    let tree = pass_run(&mut run);
+    assert!(settings_button_at(&tree, &run.app).is_none(), "the panel");
+    run.readers(ReaderCount::Known(0));
+    run.readers(ReaderCount::Known(1));
+    refuse_start(&run, &steps, &starts, 3);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 3);
+
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    pass_run(&mut run);
+    run.app.set_screen(&run.ctx, Screen::Main);
+    pass_run(&mut run);
+    refuse_start(&run, &steps, &starts, 2);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
+}
+
+#[test]
+fn opening_the_picker_while_away_keeps_the_trip() {
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    run.app.set_screen(&run.ctx, Screen::Picker);
+    pass_run(&mut run);
+    assert_eq!(run.app.screen, Screen::Picker);
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 2);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
+}
+
+/// The picker draws the same preview block, the panel and its button
+/// included: a press there arms the trip as on the main screen, and the
+/// return over the picker's panel sends the one retry.
+#[test]
+fn on_windows_a_press_on_the_picker_retries_on_the_return() {
+    let (mut run, steps, starts, asked) = refused_on_windows();
+    run.app.set_screen(&run.ctx, Screen::Picker);
+    press_settings(&mut run);
+    assert_eq!(run.app.screen, Screen::Picker);
+    assert_eq!(*asked.borrow(), [Address::CameraSettings]);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 2);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
+}
+
+/// Away, a reader's start runs and the Settings screen is drawn during it:
+/// the trip is dropped there, so the return after that start's refusal and
+/// the window's own start sends nothing.
+#[test]
+fn a_start_in_flight_on_another_screen_drops_the_trip() {
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    run.readers(ReaderCount::Known(1));
+    await_start(&run, &starts, 2);
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    pass_run(&mut run);
+    // The reader leaves while the start runs (the keeper's turn is inside
+    // it, so the count is set without waiting for the view): nothing starts
+    // while Settings shows, and the main screen's return starts once.
+    *run.count.lock().expect("the count") = ReaderCount::Known(0);
+    steps
+        .send(Step::Fail(CaptureErrorKind::Permission))
+        .expect("sent");
+    await_failure(&run);
+    run.app.set_screen(&run.ctx, Screen::Main);
+    pass_run(&mut run);
+    refuse_start(&run, &steps, &starts, 3);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 3);
+}
+
+/// Loops whose reopen records its causes; the causes.
+fn recorded_reopens() -> (Reopens, std::sync::mpsc::Receiver<RetryCause>) {
+    let (sender, causes) = std::sync::mpsc::channel();
+    let reopens = Reopens {
+        causes: sender,
+        reopening: Arc::new(AtomicBool::new(false)),
+    };
+    (reopens, causes)
+}
+
+/// How many reopens for a permission answer `causes` holds now, taken.
+fn permission_reopens(causes: &std::sync::mpsc::Receiver<RetryCause>) -> usize {
+    causes
+        .try_iter()
+        .filter(|cause| *cause == RetryCause::Permission)
+        .count()
+}
+
+/// A reader's start, the second, is answered with a loop, which then
+/// sends frames that are not the neutral one.
+fn reader_loop_with_frames(
+    run: &Reading,
+    steps: &std::sync::mpsc::Sender<Step>,
+    starts: &AtomicU64,
+) {
+    run.readers(ReaderCount::Known(1));
+    await_start(run, starts, 2);
+    steps.send(Step::Start).expect("sent");
+    await_running(run);
+    deliver_until(run, 300, |published| {
+        published.is_some_and(|policy| policy != PolicyOutput::Neutral)
+    });
+}
+
+/// The running loop's capture is refused camera access, as a refused reopen
+/// is; waits until that error stands with nothing or the neutral frame
+/// composed, which the permission panel over a running loop needs.
+fn refuse_capture(run: &Reading) {
+    let kind = CaptureErrorKind::Permission;
+    run.fail_capture(kind);
+    await_view(run, |view| {
+        view.status.is_some_and(|status| {
+            status.capture_standing == Some(kind)
+                && matches!(status.composed, None | Some(PolicyOutput::Neutral))
+        })
+    });
+}
+
+/// Away, a reader's start ends with a loop whose picture is drawn: the trip
+/// is dropped, so when that loop later stands on a refused reopen and the
+/// panel is drawn, the return sends nothing.
+#[test]
+fn a_start_in_flight_that_ends_with_a_loop_drops_the_trip() {
+    let (reopens, causes) = recorded_reopens();
+    let (mut run, steps, starts, _asked) = refused_on_windows_with(Some(reopens));
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    reader_loop_with_frames(&run, &steps, &starts);
+    pass_with_focus(&mut run, Some(false));
+    refuse_capture(&run);
+    let tree = pass_run(&mut run);
+    assert!(settings_button_at(&tree, &run.app).is_some(), "no panel");
+    pass_with_focus(&mut run, Some(true));
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    assert_eq!(permission_reopens(&causes), 0);
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+}
+
+/// Nothing is sent while the quit question is open; its answer closes it
+/// and the next focused pass over the panel sends the one retry.
+#[test]
+fn a_return_under_the_quit_question_waits_for_its_answer() {
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    run.app.quit_question = Some(question(String::new(), true));
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 1);
+    run.app.quit_question = None;
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 2);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
+}
+
+#[test]
+fn still_refused_after_the_return_shows_the_panel_and_sends_no_more() {
+    let (mut run, steps, starts, _asked) = refused_on_windows();
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 2);
+    let tree = pass_run(&mut run);
+    assert!(settings_button_at(&tree, &run.app).is_some(), "no panel");
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 3);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 3);
+}
+
+/// Scripted only: on Windows a running loop stands on a permission error
+/// only after a reopen of its camera was refused. The return asks that
+/// loop to reopen once, and starts nothing.
+#[test]
+fn a_running_loop_on_a_permission_error_reopens_once_on_the_return() {
+    let (reopens, causes) = recorded_reopens();
+    let (mut run, steps, starts, _asked) = refused_on_windows_with(Some(reopens));
+    reader_loop_with_frames(&run, &steps, &starts);
+    refuse_capture(&run);
+    press_settings(&mut run);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    assert_eq!(permission_reopens(&causes), 1);
+    for _ in 0..3 {
+        pass_with_focus(&mut run, Some(true));
+    }
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    assert_eq!(permission_reopens(&causes), 0);
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+}
+
+/// On macOS a grant needs a quit, so the press arms nothing and the return
+/// starts nothing.
+#[test]
+fn on_macos_the_return_from_the_settings_pane_starts_nothing() {
+    let (mut run, steps, starts) = scripted(System::Macos, settings());
+    steps.send(Step::Asked(Access::Refused)).expect("sent");
+    show(&mut run);
+    await_view(&run, |view| {
+        view.access == Some(Access::Refused) && view.start_error.is_some()
+    });
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    let asked = opener_on(&mut run.app);
+    press_settings(&mut run);
+    assert_eq!(*asked.borrow(), [Address::CameraSettings]);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 1);
 }
 
 // The camera picker.
@@ -22656,7 +23241,7 @@ fn every_visible_command_goes_through_the_one_helper() {
             "ifrestored>0{self.cleared=false;}",
             "elseifself.cleared{",
             "tracing::warn!(\"awindowwasshownbutnonewasmadeopaque\");",
-            "}}",
+            "}}else{self.settings_trip=SettingsTrip::Idle;}",
             "(self.animate_window)(visible);",
             "ctx.send_viewport_cmd(ViewportCommand::Visible",
             "(visible));}"

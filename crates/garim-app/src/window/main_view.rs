@@ -25,8 +25,10 @@
 //!   no string is built from two messages. The 다시 시도 and 카메라 설정
 //!   열기 buttons are nodes of their own, not among the frame's labels.
 //! - Of the rows' actions two are drawn: [`Action::TryAgain`], as a button
-//!   at the strip's trailing end, and [`Action::OpenCameraSettings`], on
-//!   macOS only, as the same button under the permission panel's body, the
+//!   at the strip's trailing end, and [`Action::OpenCameraSettings`], where
+//!   the system has a camera settings page
+//!   ([`crate::platform::camera_settings_page`]: macOS and Windows), as the
+//!   same button under the permission panel's body, the
 //!   three centred as one group; neither takes the focus by itself.
 //! - The notice row of Garim's own update (Windows) is drawn only while
 //!   the facts carry it, over no panel, and only where it has room between
@@ -92,7 +94,9 @@ pub(crate) const NOTICE_SKIP_ID: &str = "about-update-notice-skip";
 /// pass's picture or its placeholder, the badge, the strip (when the pass
 /// shows it), or the permission panel. The texture is drawn only when the
 /// view's picture is [`Picture::Preview`]; without one the placeholder fill
-/// is drawn. The panel's 카메라 설정 열기 is drawn on macOS only.
+/// is drawn. The panel's 카메라 설정 열기 is drawn where the system has a
+/// camera settings page ([`crate::platform::camera_settings_page`]: macOS and
+/// Windows).
 pub fn main_view(ui: &mut Ui, shown: &PassOutput, system: System, strings: &Strings) -> MainOutput {
     let palette = tokens::palette(ui.ctx().theme());
     let side = space::X4 as i8;
@@ -675,9 +679,8 @@ const TEXT_GAP: f32 = space::X1;
 const ACTION_GAP: f32 = 3.0 * TEXT_GAP;
 
 /// The panel's button, its accessible name and laid-out label: 카메라 설정
-/// 열기 when the row offers it and the window runs on macOS. On Windows a
-/// grant would need a way back to a picture that is not built yet; Linux
-/// has no such pane.
+/// 열기 when the row offers it and the system has a camera settings page
+/// Garim can open ([`crate::platform::camera_settings_page`]).
 fn panel_button(
     ui: &Ui,
     view: &StateView,
@@ -685,7 +688,8 @@ fn panel_button(
     strings: &Strings,
     palette: &Palette,
 ) -> Option<(String, Arc<Galley>)> {
-    let offered = view.action == Some(Action::OpenCameraSettings) && system == System::Macos;
+    let offered = view.action == Some(Action::OpenCameraSettings)
+        && crate::platform::camera_settings_page(system);
     offered.then(|| {
         let name = strings.label(Action::OpenCameraSettings.label_id());
         let label = button_label(ui, &name, ButtonColours::on_surface(palette).text);
@@ -1919,8 +1923,9 @@ mod tests {
         }
     }
 
-    /// A button is drawn for 다시 시도, and for 카메라 설정 열기 on macOS
-    /// only; the normal camera's action opens nothing yet. On every system,
+    /// A button is drawn for 다시 시도, and for 카메라 설정 열기 where the
+    /// system has a camera settings page (macOS and Windows); the normal
+    /// camera's action opens nothing yet. On every system,
     /// every view of every row draws each button exactly when it is
     /// offered.
     #[test]
@@ -1945,7 +1950,8 @@ mod tests {
                 assert_eq!(drawn, view.action == Some(Action::TryAgain), "{case}");
                 let drawn = settings_node(&tree, &strings).is_some();
                 let offered = view.action == Some(Action::OpenCameraSettings);
-                assert_eq!(drawn, offered && system == System::Macos, "{case}");
+                let has_page = matches!(system, System::Macos | System::Windows);
+                assert_eq!(drawn, offered && has_page, "{case}");
             }
         }
     }
@@ -2234,12 +2240,13 @@ mod tests {
     /// One test on every host: the button follows the system passed in,
     /// not the build's.
     #[test]
-    fn the_settings_button_is_drawn_on_macos_only() {
+    fn the_settings_button_is_drawn_where_the_system_has_a_camera_page() {
         for system in SYSTEMS {
             let strings = Strings::for_system(Locale::En, system);
             let tree = shown(&permission(), &strings);
             let drawn = settings_node(&tree, &strings).is_some();
-            assert_eq!(drawn, system == System::Macos, "{system:?}");
+            let has_page = matches!(system, System::Macos | System::Windows);
+            assert_eq!(drawn, has_page, "{system:?}");
         }
     }
 

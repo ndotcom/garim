@@ -749,6 +749,21 @@ pub const fn file_panel(system: System) -> bool {
     matches!(system, System::Macos | System::Windows)
 }
 
+/// Whether, on `system`, the system has a settings page for camera access
+/// that Garim can open (`Address::CameraSettings`): macOS and Windows.
+/// The permission panel draws its button only where this is true.
+pub const fn camera_settings_page(system: System) -> bool {
+    matches!(system, System::Macos | System::Windows)
+}
+
+/// Whether, on `system`, a camera that was refused can be opened again by
+/// a running Garim once the user has allowed it in the system's settings:
+/// Windows. Where true, the window tries the camera once when the user
+/// comes back from the settings page it opened.
+pub const fn camera_grant_reaches_running(system: System) -> bool {
+    matches!(system, System::Windows)
+}
+
 /// The thread-starting function [`pick_picture`] waits on the panel with:
 /// the window's own spawn seam, so every thread it starts goes one way.
 pub type SpawnFn<'a> = &'a dyn Fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
@@ -3978,6 +3993,28 @@ mod tests {
             (System::Linux, false),
         ] {
             assert_eq!(file_panel(system), on, "{system:?}");
+        }
+    }
+
+    #[test]
+    fn the_camera_settings_page_exists_on_macos_and_windows() {
+        for (system, on) in [
+            (System::Macos, true),
+            (System::Windows, true),
+            (System::Linux, false),
+        ] {
+            assert_eq!(camera_settings_page(system), on, "{system:?}");
+        }
+    }
+
+    #[test]
+    fn a_camera_grant_reaches_a_running_garim_on_windows_only() {
+        for (system, on) in [
+            (System::Macos, false),
+            (System::Windows, true),
+            (System::Linux, false),
+        ] {
+            assert_eq!(camera_grant_reaches_running(system), on, "{system:?}");
         }
     }
 
