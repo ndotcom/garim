@@ -140,12 +140,12 @@ impl PolicyConfig {
     /// capture time from the frame the plan was made for to the input frame.
     /// A plan older than this falls back to the neutral frame.
     ///
-    /// Provisional, 500 ms: 15 frames at 30 fps written as a time, so it
-    /// allows fewer frames at a lower frame rate and more at a higher one.
-    /// The value is still to be chosen with precedent
-    /// (<https://github.com/ndotcom/garim/issues/10>). One limit serves every
-    /// policy; a shorter one for plans that pass camera pixels can be added
-    /// later without breaking callers.
+    /// 500 ms (15 frames at 30 fps, written as a time): a guard on
+    /// [`compose`](crate::compose) for a caller that would reuse a plan.
+    /// Garim's own pipeline never does: it composes each frame with the plan
+    /// made for that frame, so the age there is zero. One limit serves every
+    /// policy (decided by the coordinator under the maintainer's delegation,
+    /// 2026-12-26; `docs/roadmap.md`).
     pub const fn max_plan_age(&self) -> Duration {
         self.max_plan_age
     }

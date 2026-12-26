@@ -748,7 +748,7 @@ Waiting for the maintainer:
    ADR-0013, and on Windows and Linux, ADR-0016, both accepted.)
 2. **`about.toml`** still lacks `LGPL-3.0-only`, which `deny.toml` allows;
    no dependency uses it today.
-3. **#10** (how old a plan may be) and **#11** (the neutral shade).
+3. **#10** (how old a plan may be) and **#11** (the neutral shade). [2026-12-26: both decided, the values stay; the entry of that day below.]
 
 Added to later tasks by the work so far:
 
@@ -767,11 +767,11 @@ Added to later tasks by the work so far:
   consuming it.
 - **A6**: the capture side starts a new `CaptureGeneration` on open,
   device switch, format or size change, wake and resume, and numbers every
-  captured frame; whether wake is handled by invalidating or by reopening
+  captured frame [2026-12-26: the sequence numbers the frames handed over; a picture dropped before the hand-over has no number]; whether wake is handled by invalidating or by reopening
   is decided from spike S3; a format request that can kill the process is
   never issued.
 - **Phase 2**: tests `wake_from_sleep_at_the_same_size_sends_the_neutral_frame`,
-  `a_no_person_plan_is_not_reused_after_the_inference_timeout`, and "the
+  `a_no_person_plan_is_not_reused_after_the_inference_timeout` [2026-12-26: written as `a_no_person_plan_is_not_reused_after_the_inference_timeout`, `crates/garim-app/tests/pipeline.rs`, since #54: with the detector hung on the frame after one shown as is, the output reaches the neutral frame after the shown frame is more than one second old by its capture, and the next two frames sent are neutral too. That each frame is composed with its own plan is the pipeline's structure (`Pair`), not this test's assertion.], and "the
   cover step panics" among the inputs that end in the neutral frame; the
   output thread logs when an output frame's fallback or neutral state
   changes; the preview is derived from the output frame.
@@ -783,7 +783,7 @@ Added to later tasks by the work so far:
   full-range sRGB, alpha `0xFF` on output; no colour field); a
   `CaptureTime` on every frame, on the system's sleep-counting clock,
   never read inside core; the plan-age limit as a duration in
-  `PolicyConfig` (500 ms, provisional, issue #10) with the grace period
+  `PolicyConfig` (500 ms, provisional, issue #10 [2026-12-26: decided, the value stays; the entry of that day below.]) with the grace period
   (500 ms, provisional, issue #33), neither settable outside core;
   capture error kinds, each ending in the neutral frame, and the two new
   recoveries (wait for the user, wait for the device); `CoverRegion` with
@@ -1093,7 +1093,7 @@ Added to later tasks by the work so far:
   fractions, the staging buffer in `OutputLoan::new` and `Published`,
   and where a `Cover` may leave camera pixels. Waiting for the
   maintainer: `PolicyConfig::max_plan_age` (500 ms) is still provisional
-  (issue #10); no track has chosen it.
+  (issue #10); no track has chosen it. [2026-12-26: decided, the value stays; the entry of that day below.]
 - **A3.1, the covers that need no artwork** (2026-12-01). `garim-render`
   has `FrameCover`, the first real `Cover`, with `RenderSettings` (style,
   cover colour as BGR from the caller, mosaic size). Under `Covered` and
@@ -1102,7 +1102,7 @@ Added to later tasks by the work so far:
   the whole frame, a solid whole-frame cover, or the camera picture.
   CPU, integer arithmetic, own code, no run-time dependency, no
   allocation per frame. Decided in the design, with precedent, and
-  provisional (issue #49, for the maintainer to confirm):
+  provisional (issue #49, for the maintainer to confirm) [2026-12-26: decided by the coordinator under the maintainer's delegation, the figures stay; the entry of that day below]:
   - Mosaic: blocks across the region's longer side, 잘게 12, 보통 8
     (the inference of `cover_artwork_and_2d_mask.md` Q3), 크게 5 (no
     exact precedent; below the 6x7 blocks per face McPherson et al.
@@ -1155,7 +1155,7 @@ Added to later tasks by the work so far:
     a machine where one detection takes longer than a frame period the
     output falls below 30 fps (17.4 ms on an M1; a 2018-class laptop is
     unmeasured). This settles both bullets of issue #10's "old plan"
-    question for this loop; `max_plan_age` itself stays provisional.
+    question for this loop; `max_plan_age` itself stays provisional. [2026-12-26: decided, the value stays; the entry of that day below.]
   - **Inference that hangs.** ONNX Runtime has no run timeout and no
     project found documents a watchdog that falls back; the output
     thread sends the neutral frame itself when no frame-and-plan
@@ -1240,7 +1240,7 @@ Added to later tasks by the work so far:
   Not decided by this answer because nothing was recommended: A3.2's
   questions (who draws the mask artwork, the six emoji, phase 1's
   minimum set of styles; the PNG decoder goes with A4's design).
-  Standing as provisional: issues #49, #10, #51; the per-stage budgets.
+  Standing as provisional: issues #49, #10, #51; the per-stage budgets. [2026-12-26: #49 and #10 decided, the values stay; #51 stands.]
 - **A6 task 3, step A of four: the shared format choice** (2026-12-01).
   The Windows capture backend (ADR-0016) is built in four steps, each
   its own pull request: A the choice, B the Media Foundation gate with
@@ -2269,3 +2269,8 @@ The Windows build's limits today:
 - **The licence page carries each crate's notice, and every generated page is checked (2026-12-26; #977, 397f72eb; the coordinator; closes #517).** cargo-about showed the bare standard MIT text for 15 crate versions (0.0.8 and 0.0.9 shipped the page so). Now: seven versions are clarified to their own text by hash (`dpi`, `minisign-verify`, the older objc2 family); every crate is listed with its authors as its manifest gives them; for the four releases of madsmtm/objc2 without a notice file the page quotes the notice that repository carried until 2025-01-22, labelled as that; Garim's own crates leave the page. `scripts/check_licence_page.py` checks the page offline after every generate step (`release.yml`'s three jobs, CI's Windows installer job); three convention tests pin the steps, tie cargo-about's pin to the script's hashes and place every accepted licence in one of its two tables. Measured on the real page: before, the check fails (451 lines); after, 123 entries and 428 crate lines pass. Plan: seven readings; the licence auditor passed it (texts compared byte for byte with the packages). Whole run at the head: 8,084 passed. Left, as #976: nothing notices an Apache-2.0 crate that ships a `NOTICE` file (none in the lock today). First shipped with 0.0.10.
 - **The Windows guest has a quiet snapshot (2026-12-26; the Windows lane).** Woken from `clean-desk-2026-12-22` the ARM64 guest ran Windows' own maintenance for 3 h 25 min (Defender's scan; four cores at 100 % for 2 h 15 min); the state after it is kept as `quiet-2026-12-26-defender-scan-done`, from which the guest is usable within ten minutes. An idle guest adds nothing measurable to the Mac's load (3.5 to 4.6 against 3.9 with it off). Row 24's gate was restated by the UI lane from these figures (the Mac's 1-minute load under 6.0 at each block's start; the guest's CPU under 10 % twice).
 - **The published 0.0.9 on the Windows guest: sitting (A) (2026-12-26, 16:29 to 17:57 KST; the Windows lane; the ARM64 guest from `quiet-2026-12-26-defender-scan-done`, with the C922).** *The published Setup*, fetched through Edge: the file is the published one (32,862,682 bytes, SHA-256 `42d53b37…0a04`, compared before it was started); Edge's "isn't commonly downloaded" and "Keep anyway", SmartScreen's "Windows protected your PC" and the consent prompt ("unknown publisher", "File origin: Downloaded from the Internet") came as for an unsigned file, and no password was asked. Setup then refused in 0.0.9's own words ("Garim's Setup needs 64-bit Windows 10 version 21H2 or later on an Intel or AMD processor (x64). This computer does not meet that."); its box opened behind Explorer and only flashed its taskbar button. Nothing was installed. *With "Let desktop apps access your camera" off* (#220's fact): the device list is not empty; the start is refused with `E_ACCESSDENIED` (`camera activation failed hr=HRESULT(0x80070005)`, then `Capture(Permission)`, `WaitForUser`), 0.55 to 0.94 s after the runtime's first line; the window shows "Camera access is off" with the sentence that names the setting and no button; switching the setting on starts nothing by itself, and hiding the window to the tray and showing it again brought the picture without a restart; the device-wide switch gives the same refusal. *0.0.8 to 0.0.9* (0.0.8 unpacked under Program Files, which counts as its installed place): 30 s after its start 0.0.8 found 0.0.9 by itself and fetched the Setup (size and hash the published ones); on the press of 지금 설치 it stored the version as tried, Windows asked for approval, and about 6 s later the window said "The update was not installed." Seen beside it: that row's link label was cut ("Open the releas…"; with the UI lane to check against today's build). **Not tried, because an x64 Setup cannot install on this ARM64 guest:** an install that completes, Garim started again by Setup, Garim closing on Setup's signal. Still owed at 0.0.10, the first release newer than a build with #622: Garim starting Setup by itself with its 8-second notice, a press held for a reader, staying open on Setup's signal with a reader. Not checked: notification-centre notices, frame pace while covered.
+- **Three values the code called provisional are decided: they stay (2026-12-26; the coordinator under the maintainer's delegations of 2026-12-21 and 2026-12-26; issues #49, #11, #10; comments only, no value or behaviour changes).** Each was read against other projects, at pinned sources where the entry gives one, that day.
+  *The strong blur*, sigma about 3.5 % of the frame's long side: Signal's image editor uses `STRONG_BLUR = 25f` on an image reduced to at most 300 px, and RenderScript's sigma is 0.4 × radius + 0.6 = 10.6, which is 3.5 % of 300 (Signal-Android @c05596c `UriGlideRenderer.java:55-58, 261-273`; AOSP frameworks/rs @920ac35 `rsCpuIntrinsicBlur.cpp:71`); the 25/300, about 8 %, in the research note is that radius. Others differ in both directions: Telegram's media spoiler blurs a 20 dp wide copy with a stack blur of radius 10 (Telegram @4a0740d `Utilities.java:100-115`; stronger, by estimate), Jitsi's background blur is a fixed sigma of 25 px (jitsi-meet @73e5027 `actions.ts:249`). The edge limit stands as `blur.rs` states it.
+  *The mosaic*, 12 / 8 / 5 blocks across the region's longer side: no shipped tool was found that sets a block count; deface (@09b670d `deface.py:43`, 20 px) and obs-detect (@a4f4928 `detect-filter.cpp:195-196, 442`, 1 to 30 px), read at their sources, and blurcam and Webcamoid as the research note reports them, fix a block size in pixels, so their mosaic weakens as a face grows; Garim's count scales with the region.
+  *The neutral frame*, opaque mid-grey (BGRA 80 80 80 FF, hex): OBS's Windows virtual camera fills 127 in YUV, mid-grey, when it has no placeholder picture (obs-studio @1aa92f2 `virtualcam-filter.cpp:319-325`); softcam shows black before a sender sends (softcam @3534925 `DShowSoftcam.cpp:414`); AkVirtualCamera shows noise (akvirtualcamera @9cf77ae `pin.cpp:1290-1300`); v4l2loopback's buffers are zeroed or left uncleared. Garim keeps grey because black is its whole-frame cover and the two must not look alike (ADR-0004). The colour-range question of #11 is settled by ADR-0017: the frame is BGRA, and a YUV transport converts it by one BT.601 limited-range rule (BGRA 0x80 gives Y 126, Cb and Cr 128).
+  *`max_plan_age`*, 500 ms by capture time: a guard on `compose` for a caller that would reuse a plan; Garim's pipeline composes each frame with the plan made for it (`Pair`), so the age there is zero and the plan-age fallback is not reached. No project was found with a time bound after which a stale result is replaced by a safe picture: obs-backgroundremoval reuses a mask for N frames with no time bound (v1.1.5 `background-filter.cpp:121-123`), MediaPipe's flow limiter has no timeout by default (mediapipe @e41c6b6 `flow_limiter_calculator.proto:36-39`), WebRTC's 200 ms and 3 s bound a wait for a frame (webrtc @db76b2d `video_receive_stream2.cc:75-76`). One limit serves every policy. Found while answering #10: the sequence numbers the frames handed over, not every captured picture (`garim-capture/src/handoff.rs`): a picture dropped before the hand-over has no number, and a frame handed over and then replaced in a consumer's one-slot mailbox keeps its own; plan age does not use the sequence; the background matte's "frame before" and its cap of six frames count frames handed over (the cap beside its 200 ms clause); the rule's two phrases are on the maintainer's wording list (`for-maintainer-2026-12-21-afternoon.md` in the notes) as read so. Plan: two readings; design: six.

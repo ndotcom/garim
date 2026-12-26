@@ -3,12 +3,17 @@
 //! about 80 px on its long side by area averaging, four box blurs of radius
 //! 2 there, then bilinear back up.
 //!
-//! Strength, provisional (<https://github.com/ndotcom/garim/issues/49>):
-//! four box passes of width 5 make σ = sqrt(4 × (5² − 1) / 12) ≈ 2.83 small
-//! pixels, about 3.5 % of the long side at every frame size (45 px at
-//! 1280), as Signal's face blur is relative to the image (radius 25 on an
-//! image of at most 300 px; `research_notes/가림 캠 필터 공개코드 조사/
-//! cover_artwork_and_2d_mask.md`). At 8 cycles per face that leaves about
+//! Strength: four box passes of width 5 make σ = sqrt(4 × (5² − 1) / 12) ≈
+//! 2.83 small pixels, about 3.5 % of the long side at every frame size
+//! (45 px at 1280). It follows Signal's image editor, whose face blur scales
+//! with the picture: radius 25 on an image reduced to at most 300 px, and
+//! RenderScript's σ = 0.4 × radius + 0.6 = 10.6, which is 3.5 % of 300 (the
+//! 25/300, about 8 %, in `research_notes/가림 캠 필터 공개코드 조사/
+//! cover_artwork_and_2d_mask.md` is that radius, not σ). Telegram's media
+//! spoiler, also relative to the picture, is stronger by estimate; Jitsi's
+//! background blur is a fixed σ of 25 px. Decided by the coordinator under
+//! the maintainer's delegation, 2026-12-26 (`docs/roadmap.md`).
+//! At 8 cycles per face that leaves about
 //! e⁻¹⁵ of the detail of a face half the frame tall, and about 0.7 % for a
 //! face that fills the frame: a larger face is blurred less in proportion.
 //! The blur reduces detail; it is not described as hiding a face beyond
@@ -30,7 +35,8 @@
 //! 17 % across an edge it touches; near an edge, and most at a corner, the
 //! picture is pulled towards the edge's own values, a smooth gradient no
 //! steeper than the interior's slope bound. No precedent widens the kernel
-//! near edges (issue #49).
+//! near edges; the limit stands as stated (decided by the coordinator under
+//! the maintainer's delegation, 2026-12-26).
 //!
 //! Upscale: small pixel `i` is sampled at `(i + ½) × factor` in output
 //! coordinates whether or not its tile is whole, positions beyond the first
