@@ -2784,6 +2784,532 @@ fn about_and_deny_resolve_the_same_targets() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+/// The script that checks a generated licence page (#517).
+const LICENCE_CHECK_SCRIPT: &str = "scripts/check_licence_page.py";
+
+/// Each job that makes a licence page, by workflow and job key, with the
+/// interpreter its check step runs: `python3` on the Linux and macOS
+/// runners, `python` on the Windows ones (setup-python's).
+const LICENCE_CHECKERS: [(&str, &str, &str); 4] = [
+    (".github/workflows/release.yml", "build", "python3"),
+    (".github/workflows/release.yml", "windows-setup", "python"),
+    (".github/workflows/release.yml", "macos-dmg", "python3"),
+    (".github/workflows/ci.yml", "installer", "python"),
+];
+
+/// The keys the check step of a licence page may have.
+const CHECK_STEP_KEYS: [&str; 4] = ["name", "if", "working-directory", "run"];
+
+/// The page a step generates: the `-o` value of its `run:` line that
+/// holds `cargo about generate`; `None` for any other step.
+fn generated_page<'a>(step: &[&'a str]) -> Option<&'a str> {
+    step_keys(step)
+        .into_iter()
+        .filter(|k| k.starts_with("run:") && k.contains("cargo about generate"))
+        .find_map(|k| k.split_once(" -o ").map(|(_, page)| page.trim()))
+}
+
+/// What is wrong with the step that follows a generate step: its one
+/// `run:` must be `expected`, and its `working-directory:` and the keys that
+/// can skip it (`if:`, `continue-on-error:`) must equal the generate step's;
+/// it has no key but [`CHECK_STEP_KEYS`] (a `shell:` or an `env:` could
+/// change what the line runs).
+fn check_step_problems(page_step: &[&str], next: &[&str], expected: &str) -> Vec<String> {
+    let mut problems: Vec<String> = step_keys(next)
+        .into_iter()
+        .filter(|k| {
+            let name = k.split_once(':').map_or(*k, |(name, _)| name).trim();
+            let name = name.trim_matches(['"', '\'']);
+            !CHECK_STEP_KEYS.contains(&name)
+        })
+        .map(|k| format!("the check step has `{k}`"))
+        .collect();
+    let keyed = |step: &[&str], name: &str| -> Vec<String> {
+        step_keys(step)
+            .into_iter()
+            .filter(|k| k.starts_with(name))
+            .map(str::to_owned)
+            .collect()
+    };
+    let skipping = |step: &[&str]| -> Vec<String> {
+        step_keys(step)
+            .into_iter()
+            .filter(|k| skips(k))
+            .map(str::to_owned)
+            .collect()
+    };
+    let runs = keyed(next, "run:");
+    if runs != [expected] {
+        problems.push(format!(
+            "the step after the licence page's runs {runs:?}, not `{expected}`"
+        ));
+    }
+    let (page_dir, check_dir) = (
+        keyed(page_step, "working-directory:"),
+        keyed(next, "working-directory:"),
+    );
+    if page_dir != check_dir {
+        problems.push(format!(
+            "the check step's `working-directory:` is {check_dir:?}, the page step's {page_dir:?}"
+        ));
+    }
+    let (page_skips, check_skips) = (skipping(page_step), skipping(next));
+    if page_skips != check_skips {
+        problems.push(format!(
+            "the check step's `if:` and `continue-on-error:` keys are {check_skips:?}, the page step's {page_skips:?}"
+        ));
+    }
+    problems
+}
+
+/// What is wrong with how `workflow` checks the licence pages it makes;
+/// empty when nothing is. `checkers` maps each job key that makes a page
+/// to its interpreter: each such job makes exactly one page, a job not in
+/// `checkers` makes none, and the step right after each generate step runs
+/// `<interpreter> -B scripts/check_licence_page.py <the page>` under the
+/// same `working-directory:`, `if:` and `continue-on-error:` keys (`-B`:
+/// no `__pycache__`, which the disk image job's `release.sh` refuses in its
+/// checkout).
+fn licence_check_step_problems(workflow: &str, checkers: &[(&str, &str)]) -> Vec<String> {
+    let workflow = workflow.replace("\r\n", "\n");
+    let lines: Vec<&str> = workflow.lines().collect();
+    let mut problems = Vec::new();
+    let mut makers = Vec::new();
+    for (job_indent, job) in workflow_jobs(&lines) {
+        let key = job_key(job);
+        let steps = job_steps(job, job_indent);
+        for (i, step) in steps.iter().enumerate() {
+            let Some(page) = generated_page(step) else {
+                continue;
+            };
+            makers.push(key);
+            let Some(&(_, python)) = checkers.iter().find(|(k, _)| *k == key) else {
+                problems.push(format!(
+                    "the job `{key}` makes a licence page and has no interpreter for its check"
+                ));
+                continue;
+            };
+            let Some(next) = steps.get(i + 1) else {
+                problems.push(format!("{key}: no step follows the licence page's"));
+                continue;
+            };
+            let expected = format!("run: {python} -B {LICENCE_CHECK_SCRIPT} {page}");
+            problems.extend(
+                check_step_problems(step, next, &expected)
+                    .into_iter()
+                    .map(|p| format!("{key}: {p}")),
+            );
+        }
+    }
+    for (key, _) in checkers {
+        let made = makers.iter().filter(|k| *k == key).count();
+        if made != 1 {
+            problems.push(format!(
+                "the job `{key}` makes {made} licence pages, not one"
+            ));
+        }
+    }
+    problems
+}
+
+/// Every licence page a workflow makes is checked in the job that made it,
+/// by the step right after the one that generates it, so a page that lost a
+/// crate's notice stops the job that would ship it (#517).
+#[test]
+fn every_licence_page_is_checked_where_it_is_made() -> Result<(), Box<dyn std::error::Error>> {
+    for path in [".github/workflows/release.yml", ".github/workflows/ci.yml"] {
+        let checkers: Vec<(&str, &str)> = LICENCE_CHECKERS
+            .iter()
+            .filter(|(p, _, _)| *p == path)
+            .map(|&(_, job, python)| (job, python))
+            .collect();
+        let real = repo_lines(path)
+            .map_err(|e| format!("cannot read {path}: {e}"))?
+            .join("\n");
+        let problems = licence_check_step_problems(&real, &checkers);
+        assert!(problems.is_empty(), "{path}: {problems:?}");
+        if path.ends_with("release.yml") {
+            // The Windows setup job's check, the only `python -B` one there.
+            let planted = real.replace(
+                "run: python -B scripts/check_licence_page.py THIRD_PARTY_LICENSES.html",
+                "run: python3 -B scripts/check_licence_page.py THIRD_PARTY_LICENSES.html",
+            );
+            assert_cases(
+                |w| licence_check_step_problems(w, &checkers),
+                &[],
+                &[(
+                    planted,
+                    "windows-setup: the step after the licence page's runs",
+                )],
+            );
+        }
+    }
+
+    let checkers = [("build", "python3"), ("win", "python")];
+    let page =
+        "      - name: page\n        run: cargo about generate --fail about.hbs -o out.html\n";
+    let check =
+        "      - name: notices\n        run: python3 -B scripts/check_licence_page.py out.html\n";
+    let win_page = "      - name: page\n        working-directory: ${{ github.workspace }}\n        if: matrix.x\n        run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html\n";
+    let win_check = "      - name: notices\n        if: matrix.x\n        working-directory: ${{ github.workspace }}\n        run: python -B scripts/check_licence_page.py THIRD_PARTY_LICENSES.html\n";
+    let jobs = |build: &str, win: &str| {
+        format!("jobs:\n  build:\n    steps:\n{build}      - run: true\n  win:\n    steps:\n{win}")
+    };
+    let build = format!("{page}{check}");
+    let win = format!("{win_page}{win_check}");
+    let good = jobs(&build, &win);
+    let wrong_build_run = "build: the step after the licence page's runs";
+    let wrong_win_run = "win: the step after the licence page's runs";
+    let build_skips = "build: the check step's `if:` and `continue-on-error:` keys";
+    let failing = [
+        // No check step: the next one is `- run: true`.
+        (jobs(page, &win), wrong_build_run),
+        // The check two steps below.
+        (
+            jobs(&format!("{page}      - run: echo\n{check}"), &win),
+            wrong_build_run,
+        ),
+        (
+            good.replace(
+                "check_licence_page.py out.html",
+                "check_licence_page.py other.html",
+            ),
+            wrong_build_run,
+        ),
+        (good.replace("python3 -B", "python3"), wrong_build_run),
+        (good.replace("python -B", "python3 -B"), wrong_win_run),
+        (
+            jobs(&format!("{build}        if: always()\n"), &win),
+            build_skips,
+        ),
+        (
+            jobs(&format!("{build}        continue-on-error: true\n"), &win),
+            build_skips,
+        ),
+        (
+            jobs(
+                &build,
+                &format!(
+                    "{win_page}{}",
+                    win_check.replace("        working-directory: ${{ github.workspace }}\n", "")
+                ),
+            ),
+            "win: the check step's `working-directory:`",
+        ),
+        (
+            jobs(
+                &build,
+                &format!(
+                    "{win_page}{}",
+                    win_check.replace("        if: matrix.x\n", "")
+                ),
+            ),
+            "win: the check step's `if:` and `continue-on-error:` keys",
+        ),
+        (
+            jobs(&build, win_page),
+            "win: no step follows the licence page's",
+        ),
+        (
+            jobs(&format!("{build}        shell: bash\n"), &win),
+            "build: the check step has `shell: bash`",
+        ),
+        (
+            jobs(&format!("{build}        env:\n          X: y\n"), &win),
+            "build: the check step has `env:`",
+        ),
+        (
+            jobs(&format!("{build}{build}"), &win),
+            "the job `build` makes 2 licence pages, not one",
+        ),
+        (
+            good.replace("  win:", "  other:"),
+            "the job `other` makes a licence page and has no interpreter",
+        ),
+        (
+            good.replace("  win:", "  other:"),
+            "the job `win` makes 0 licence pages, not one",
+        ),
+    ];
+    // A Windows checkout reads the workflow with CRLF.
+    let crlf = good.replace('\n', "\r\n");
+    assert_eq!(
+        licence_check_step_problems(&crlf, &checkers),
+        Vec::<String>::new()
+    );
+    assert_cases(
+        |w| licence_check_step_problems(w, &checkers),
+        &[good],
+        &failing,
+    );
+    Ok(())
+}
+
+/// The cargo-about version every workflow pins and the one the licence
+/// check's hashes were derived for: `cargo-about@` occurs exactly four
+/// times over the given workflows, each as the whole line `tool:
+/// cargo-about@<v>`, and `<v>` is the value of the script's one unindented
+/// `CARGO_ABOUT_VERSION = "<v>"` line.
+fn cargo_about_pin_problems(workflows: &[&str], script: &str) -> Vec<String> {
+    let script = script.replace("\r\n", "\n");
+    let versions: Vec<&str> = script
+        .lines()
+        .filter_map(|l| l.strip_prefix("CARGO_ABOUT_VERSION = "))
+        .collect();
+    let [version] = versions[..] else {
+        return vec![format!(
+            "the script has {} lines starting `CARGO_ABOUT_VERSION = `, not one",
+            versions.len()
+        )];
+    };
+    let version = version.trim_end();
+    let Some(version) = version.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+        return vec![format!(
+            "the script's CARGO_ABOUT_VERSION is `{version}`, not a quoted string"
+        )];
+    };
+    let pin = format!("tool: cargo-about@{version}");
+    let mut problems = Vec::new();
+    let mut count = 0;
+    for workflow in workflows {
+        for line in workflow.replace("\r\n", "\n").lines() {
+            let here = line.matches("cargo-about@").count();
+            count += here;
+            if here > 0 && line.trim() != pin {
+                problems.push(format!("`{}` is not `{pin}`", line.trim()));
+            }
+        }
+    }
+    if count != 4 {
+        problems.push(format!("`cargo-about@` occurs {count} times, not 4"));
+    }
+    problems
+}
+
+/// The licence check's standard-text hashes hold for one cargo-about
+/// version (through the `spdx` crate it is built with), so a bump of the
+/// tool in any workflow fails here until the hashes are derived again.
+#[test]
+fn the_cargo_about_pins_match_the_licence_check() -> Result<(), Box<dyn std::error::Error>> {
+    let release = repo_lines(".github/workflows/release.yml")?.join("\n");
+    let ci = repo_lines(".github/workflows/ci.yml")?.join("\n");
+    let script = repo_lines(LICENCE_CHECK_SCRIPT)?.join("\n");
+    let problems = cargo_about_pin_problems(&[&release, &ci], &script);
+    assert!(problems.is_empty(), "{problems:?}");
+
+    let script = "import sys\nCARGO_ABOUT_VERSION = \"0.9.3\"\n";
+    let pin = "      with:\n        tool: cargo-about@0.9.3\n";
+    let three = format!("{pin}{pin}{pin}");
+    let check = |w: &str| {
+        let (a, b) = w.split_once("---").unwrap_or((w, ""));
+        cargo_about_pin_problems(&[a, b], script)
+    };
+    let good = format!("{three}---\n{pin}");
+    let failing = [
+        (
+            good.replacen("@0.9.3", "@0.9.4", 1),
+            "`tool: cargo-about@0.9.4` is not `tool: cargo-about@0.9.3`",
+        ),
+        (format!("{good}{pin}"), "occurs 5 times, not 4"),
+        (format!("{three}---\n"), "occurs 3 times, not 4"),
+        (
+            good.replacen(
+                "tool: cargo-about@0.9.3",
+                "tool: cargo-about@0.9.3 # cargo-about@0.9.3",
+                1,
+            ),
+            "occurs 5 times",
+        ),
+        (
+            good.replacen(
+                "tool: cargo-about@0.9.3",
+                "run: cargo install cargo-about@0.9.3",
+                1,
+            ),
+            "is not `tool: cargo-about@0.9.3`",
+        ),
+    ];
+    // Workflows and script as a Windows checkout reads them, with CRLF.
+    let (crlf_good, crlf_script) = (good.replace('\n', "\r\n"), script.replace('\n', "\r\n"));
+    let (a, b) = crlf_good
+        .split_once("---")
+        .unwrap_or((crlf_good.as_str(), ""));
+    assert_eq!(
+        cargo_about_pin_problems(&[a, b], &crlf_script),
+        Vec::<String>::new()
+    );
+    assert_cases(check, &[good], &failing);
+
+    let four = format!("{three}{pin}");
+    for (script, expected) in [
+        // Indented: not the constant's line.
+        (
+            "    CARGO_ABOUT_VERSION = \"0.9.3\"\n",
+            "0 lines starting `CARGO_ABOUT_VERSION = `",
+        ),
+        (
+            "CARGO_ABOUT_VERSION = \"0.9.3\"\nCARGO_ABOUT_VERSION = \"0.9.3\"\n",
+            "2 lines starting",
+        ),
+        ("CARGO_ABOUT_VERSION = '0.9.3'\n", "not a quoted string"),
+    ] {
+        assert_cases(
+            |w| cargo_about_pin_problems(&[w], script),
+            &[],
+            &[(four.clone(), expected)],
+        );
+    }
+    Ok(())
+}
+
+/// The ids of the Python constant `name` in `script`: the first quoted
+/// string of each line between the unindented line `<name> = (` or
+/// `<name> = {` and the next line that is `)` or `}`; the script writes one
+/// id per line. `None` when the constant is not there in that form; a line
+/// with more than one quoted string before its first `:` (a tuple line has
+/// none) is an error.
+fn python_id_lines(
+    script: &[&str],
+    name: &str,
+) -> Option<Result<std::collections::BTreeSet<String>, String>> {
+    let start = script.iter().position(|l| {
+        let l = l.trim_end();
+        l == format!("{name} = (") || l == format!("{name} = {{")
+    })?;
+    let rest = &script[start + 1..];
+    let end = rest
+        .iter()
+        .position(|l| matches!(l.trim_end(), ")" | "}"))?;
+    let mut ids = std::collections::BTreeSet::new();
+    for line in rest[..end].iter().map(|l| l.trim()) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let before = line.split_once(':').map_or(line, |(key, _)| key);
+        // The quoted strings sit between the odd and even `"`.
+        let quoted: Vec<&str> = before.split('"').skip(1).step_by(2).collect();
+        if quoted.len() > 1 {
+            return Some(Err(format!(
+                "a line of {name} holds more than one id: `{line}`"
+            )));
+        }
+        ids.insert(quoted.first().copied().unwrap_or(line).to_owned());
+    }
+    Some(Ok(ids))
+}
+
+/// What is wrong with how the licence check places `about.toml`'s
+/// accepted licences; empty when nothing is. The ids of `accepted`, less
+/// those with ` WITH ` (cargo-about files such crates under the bare
+/// licence), equal the union of the script's `CHECKED_IDS` and
+/// `UNCHECKED_IDS`, and the two are disjoint.
+fn licence_table_problems(about: &str, script: &str) -> Vec<String> {
+    let about: Vec<String> = about
+        .replace("\r\n", "\n")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let script = script.replace("\r\n", "\n");
+    let script: Vec<&str> = script.lines().collect();
+    let accepted: std::collections::BTreeSet<String> = string_list(&about, "accepted")
+        .into_iter()
+        .filter(|id| !id.contains(" WITH "))
+        .collect();
+    let (Some(checked), Some(unchecked)) = (
+        python_id_lines(&script, "CHECKED_IDS"),
+        python_id_lines(&script, "UNCHECKED_IDS"),
+    ) else {
+        return vec!["the script lacks CHECKED_IDS or UNCHECKED_IDS, one id per line".to_owned()];
+    };
+    let (checked, unchecked) = match (checked, unchecked) {
+        (Ok(c), Ok(u)) => (c, u),
+        (c, u) => return [c.err(), u.err()].into_iter().flatten().collect(),
+    };
+    let mut problems = Vec::new();
+    let both: Vec<_> = checked.intersection(&unchecked).collect();
+    if !both.is_empty() {
+        problems.push(format!("in both tables: {both:?}"));
+    }
+    let placed: std::collections::BTreeSet<String> = checked.union(&unchecked).cloned().collect();
+    let unplaced: Vec<_> = accepted.difference(&placed).collect();
+    if !unplaced.is_empty() {
+        problems.push(format!("accepted but in neither table: {unplaced:?}"));
+    }
+    let unaccepted: Vec<_> = placed.difference(&accepted).collect();
+    if !unaccepted.is_empty() {
+        problems.push(format!("in a table but not accepted: {unaccepted:?}"));
+    }
+    problems
+}
+
+/// Every licence `about.toml` accepts is placed by the licence check: in
+/// `CHECKED_IDS` (its standard text has no line for the project's own
+/// notice, so a crate under it must bring its own file) or in
+/// `UNCHECKED_IDS` (the standard text is all there is), never both, and no
+/// id the page cannot hold is in either (#517).
+#[test]
+fn the_licence_check_places_every_accepted_licence() -> Result<(), Box<dyn std::error::Error>> {
+    let about = repo_lines("about.toml")?.join("\n");
+    let script = repo_lines(LICENCE_CHECK_SCRIPT)?.join("\n");
+    let problems = licence_table_problems(&about, &script);
+    assert!(problems.is_empty(), "{problems:?}");
+
+    let about = "accepted = [\n  \"MIT\", \"Apache-2.0\",\n  \"Apache-2.0 WITH LLVM-exception\", # a comment \"X\"\n]\nworkarounds = [\"ring\"]\n";
+    let script = "CHECKED_IDS = (\n    \"MIT\",\n)\nUNCHECKED_IDS = {\n    # Apache's text has no notice line.\n    \"Apache-2.0\": \"no per-crate line\",\n}\n";
+    let failing = [
+        (
+            script.replace("    \"MIT\",\n", ""),
+            "accepted but in neither table: [\"MIT\"]",
+        ),
+        (
+            script.replace("    \"MIT\",\n", "    \"MIT\",\n    \"ISC\",\n"),
+            "in a table but not accepted: [\"ISC\"]",
+        ),
+        (
+            script.replace("    # Apache", "    \"MIT\": \"x\",\n    # Apache"),
+            "in both tables: [\"MIT\"]",
+        ),
+        (
+            script.replace(
+                "CHECKED_IDS = (\n    \"MIT\",\n)",
+                "CHECKED_IDS = (\"MIT\",)",
+            ),
+            "lacks CHECKED_IDS or UNCHECKED_IDS",
+        ),
+        (
+            script.replace("UNCHECKED_IDS = {", "UNCHECKED_IDS: dict = {"),
+            "lacks CHECKED_IDS or UNCHECKED_IDS",
+        ),
+        (
+            script.replace("    \"MIT\",\n", "    \"MIT\", \"ISC\",\n"),
+            "holds more than one id: `\"MIT\", \"ISC\",`",
+        ),
+        (
+            script.replace("    \"Apache-2.0\":", "    \"MIT\" \"Apache-2.0\":"),
+            "holds more than one id: `\"MIT\" \"Apache-2.0\": ",
+        ),
+    ];
+    // Both files as a Windows checkout reads them, with CRLF.
+    assert_eq!(
+        licence_table_problems(&about.replace('\n', "\r\n"), &script.replace('\n', "\r\n")),
+        Vec::<String>::new()
+    );
+    assert_cases(
+        |s| licence_table_problems(about, s),
+        &[script.to_owned()],
+        &failing,
+    );
+    assert_cases(
+        |a| licence_table_problems(a, script),
+        &[],
+        &[(
+            about.replace("\"Apache-2.0\",", "\"Apache-2.0\", \"Zlib\","),
+            "accepted but in neither table: [\"Zlib\"]",
+        )],
+    );
+    Ok(())
+}
+
 /// The `.rs` files under `crates/<dir>`, as paths relative to `crates/`
 /// with `/` separators, each with its text.
 fn crate_sources(dir: &str) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {

@@ -1043,6 +1043,43 @@ maintainer's decision at that moment:
 4. Publish the next patch version: the only way to replace bytes, since
    a tag is never moved.
 
+## The licence page's check
+
+Every job that makes `THIRD_PARTY_LICENSES.html` (`release.yml`'s `build`,
+`windows-setup` and `macos-dmg`; CI's Windows installer job) runs
+`scripts/check_licence_page.py` on the page right after it. The page lists
+the same crates and texts in every job: the dependencies of all six targets,
+the crates that only the macOS package contains included. The check reads the page
+offline and fails unless:
+
+- each of the seven crate versions `about.toml` clarifies is listed under a
+  text that holds its copyright line;
+- no crate is listed under the bare standard text of a licence that calls for
+  a copyright line of the project's own (MIT, MIT-0, 0BSD, BSD-2-Clause,
+  BSD-3-Clause, ISC, Zlib, OFL-1.1), except the eight versions the script
+  lists with their reasons; a listed version that no longer needs the
+  exception fails too;
+- the page's two notes are there, and every crate has its authors line.
+
+While it makes the page, cargo-about asks raw.githubusercontent.com for
+`LICENSE.txt` of every version of the five clarified crates of
+madsmtm/objc2: nine requests. Five succeed. Four answer 404 and leave a
+`WARN` line each, for `block2` 0.6.2, `objc2` 0.6.5, `objc2-foundation` 0.3.2
+and `objc2-app-kit` 0.3.2, whose commits have no such file: these four lines
+appear on every run and are expected. A request that should succeed and
+fails (the network) leaves that crate under the standard text; the check then
+fails the job and names the crate. Re-run the job; if it repeats, the
+clarification no longer applies.
+
+When `Cargo.lock` moves a listed crate to another version, the check fails
+and names it: look at the new version's package (does it ship its licence
+text, with its copyright line?), then update `about.toml` and the script's
+tables together. When cargo-about's pin changes, a convention test fails
+until the script's hashes of the standard texts have been derived again for
+the new version (the recipe is in `scripts/fixtures/licence-texts/SOURCE.md`).
+A licence added to `about.toml`'s `accepted` has to be placed in one of the
+script's two tables; a convention test says so.
+
 ## Pinned actions
 
 Every action in `release.yml` and `sign-update.yml` is named by commit with its version in a

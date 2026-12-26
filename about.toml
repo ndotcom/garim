@@ -1,6 +1,8 @@
 # cargo-about: generates THIRD_PARTY_LICENSES.html shipped in every release.
-# The template, about.hbs, is cargo-about 0.9.3's default (`cargo about init`)
-# with one sentence naming Garim; see THIRD_PARTY.md.
+# The template, about.hbs, is Garim's own, made from cargo-about 0.9.3's
+# default (`cargo about init`): it names Garim, adds two notes below the
+# introduction and lists each crate's authors; see THIRD_PARTY.md.
+# scripts/check_licence_page.py checks every page a workflow makes (#517).
 accepted = [
   "0BSD", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause",
   "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "ISC", "MIT", "MIT-0", "MPL-2.0",
@@ -22,3 +24,67 @@ targets = [
   "x86_64-pc-windows-msvc",
   "aarch64-pc-windows-msvc",
 ]
+
+# Garim's own crates (`publish = []`) are not listed: LICENSE is in every
+# package.
+private = { ignore = true }
+
+# The crates below ship no text with their copyright line in their package
+# (#517). Each clarification applies only while its file's SHA-256 matches;
+# for a version whose file differs or is absent cargo-about warns and shows
+# the standard text, which scripts/check_licence_page.py then refuses unless
+# that version is on its NO_NOTICE list.
+#
+# madsmtm/objc2 carried LICENSE.txt ("Copyright (c) Steven Sheldon") at the
+# commits of objc2 0.5.3, block2 0.5.1, objc-sys 0.3.5, objc2-app-kit 0.2.2
+# and objc2-foundation 0.2.2, fetched from each package's own commit.
+[objc2.clarify]
+license = "MIT"
+[[objc2.clarify.git]]
+path = "LICENSE.txt"
+checksum = "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5"
+
+[block2.clarify]
+license = "MIT"
+[[block2.clarify.git]]
+path = "LICENSE.txt"
+checksum = "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5"
+
+[objc-sys.clarify]
+license = "MIT"
+[[objc-sys.clarify.git]]
+path = "LICENSE.txt"
+checksum = "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5"
+
+[objc2-app-kit.clarify]
+license = "MIT"
+[[objc2-app-kit.clarify.git]]
+path = "LICENSE.txt"
+checksum = "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5"
+
+[objc2-foundation.clarify]
+license = "MIT"
+[[objc2-foundation.clarify.git]]
+path = "LICENSE.txt"
+checksum = "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5"
+
+# dpi 0.1.2 packages both texts; each file carries its own licence, or both
+# texts would be listed under both ids.
+[dpi.clarify]
+license = "Apache-2.0 AND MIT"
+[[dpi.clarify.files]]
+path = "LICENSE"
+license = "Apache-2.0"
+checksum = "6dc0e068dcf3a5bc8e054205b85b7720e1d49265bbc64bf515d2cf79197df69a"
+[[dpi.clarify.files]]
+path = "LICENSE-LIBM-MIT"
+license = "MIT"
+checksum = "9eff396a99bafd208e7126602420d6864f6066c08b84485a5b032320a9c01997"
+
+# minisign-verify 0.3.2 packages LICENSE: its MIT text with its notice, and
+# the notices of the rust-crypto code it derives from; shown whole, as MIT.
+[minisign-verify.clarify]
+license = "MIT"
+[[minisign-verify.clarify.files]]
+path = "LICENSE"
+checksum = "132c29abfda6983b0e0754478b00b29b2653d8fc39e5a0092cfc67075f692f44"
