@@ -57,7 +57,7 @@ about-update-newer = A new version is available: { $version } ({ $date })
 # draft (ADR-0026): not yet confirmed by the maintainer
 about-update-failed = Could not check
 # draft (ADR-0026): not yet confirmed by the maintainer
-about-update-releases = Open the releases page
+about-update-releases = Releases page
 
 # The install of a newer version (ADR-0029): one line at a time in the
 # result line's place, and the button under it. Each line names the version
