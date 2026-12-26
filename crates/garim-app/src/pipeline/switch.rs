@@ -245,9 +245,10 @@ impl<S> PreparedSlot<S> {
         self.take_timed().map(|(ready, _)| ready)
     }
 
-    /// As [`PreparedSlot::take`], with the time since the worker began the
-    /// turn that made it (not since the ask: the ask is the inference
-    /// thread's), for the switch's log line. Every put stores its turn's
+    /// The matte thread: the ready segmenter, if any, with the time since
+    /// the worker began the turn that made it (not since the ask: the ask
+    /// is the inference thread's), for the switch's log line; the mark is
+    /// cleared. Every put stores its turn's
     /// start, so the zero fallback is never taken.
     pub(super) fn take_timed(&self) -> Option<(S, Duration)> {
         let mut inner = super::lock(&self.inner);

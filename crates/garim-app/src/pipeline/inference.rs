@@ -4290,10 +4290,11 @@ mod tests {
     }
 
     /// "Not ready" returns the stage to landscape and counts one multiclass
-    /// failure. Also when a preparation landed, the effect went off and on
-    /// before the matte thread emptied the slot: the mirror still says
-    /// "waits", the stage moves, "not ready" comes after the on edge, so the
-    /// off edge's reset does not clear it: one count, accepted.
+    /// failure. What can still give it: a drop taken while the effect was
+    /// off emptied the slot, and this thread's read of `waits` had not yet
+    /// seen that, so the stage moved; or a take of the wrong kind. When the
+    /// "not ready" comes after an on edge, the off edge's reset does not
+    /// clear it: one count, accepted.
     #[test]
     fn not_ready_returns_the_stage_to_landscape_and_counts_one_multiclass_failure() {
         let mut p = Protocol::starting_at(SegmenterKind::Multiclass);
