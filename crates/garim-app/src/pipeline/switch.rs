@@ -238,14 +238,17 @@ impl<S> PreparedSlot<S> {
         slot
     }
 
-    /// The matte thread: the ready segmenter, if any; the mark is cleared.
+    /// The ready segmenter, if any; the mark is cleared. For tests: the
+    /// matte thread takes with [`PreparedSlot::take_timed`].
+    #[cfg(test)]
     pub(super) fn take(&self) -> Option<S> {
         self.take_timed().map(|(ready, _)| ready)
     }
 
-    /// As [`PreparedSlot::take`], with the time since the worker began the
-    /// turn that made it (not since the ask: the ask is the inference
-    /// thread's), for the switch's log line. Every put stores its turn's
+    /// The matte thread: the ready segmenter, if any, with the time since
+    /// the worker began the turn that made it (not since the ask: the ask
+    /// is the inference thread's), for the switch's log line; the mark is
+    /// cleared. Every put stores its turn's
     /// start, so the zero fallback is never taken.
     pub(super) fn take_timed(&self) -> Option<(S, Duration)> {
         let mut inner = super::lock(&self.inner);
@@ -256,10 +259,32 @@ impl<S> PreparedSlot<S> {
         ready.map(|ready| (ready, since.map_or(Duration::ZERO, |since| since.elapsed())))
     }
 
-    /// The matte thread: drops what waits ("drop everything"), after the
-    /// lock.
+    /// Drops what waits, after the lock, whatever is wanted: for tests that
+    /// need a slot found empty with the effect on. The matte thread's drop
+    /// at "drop everything" is [`PreparedSlot::empty_unless_wanted`].
+    #[cfg(test)]
     pub(super) fn empty(&self) {
         let dropped = self.take();
+        dropped_after(dropped);
+    }
+
+    /// The matte thread, at "drop everything": drops what waits, after the
+    /// lock, unless the effect is wanted and the source's choice still
+    /// allows the multiclass model. Then what waits is the one model the
+    /// period that has begun again will take, and it is kept with its
+    /// mark. Both are read under the slot's lock, as the worker's put
+    /// reads `wanted`, so a put and this decision never interleave.
+    pub(super) fn empty_unless_wanted(&self) {
+        let mut inner = super::lock(&self.inner);
+        let keep = self.flags.wanted() && self.flags.choice.kind() == SegmenterKind::Multiclass;
+        let dropped = if keep {
+            None
+        } else {
+            inner.since = None;
+            self.flags.waits.store(false, Ordering::Release);
+            inner.ready.take()
+        };
+        drop(inner);
         dropped_after(dropped);
     }
 
@@ -471,6 +496,57 @@ mod tests {
         assert!(!slot.flags.waits(), "after an emptying");
         assert_eq!(slot.take(), None);
         assert!(!slot.flags.waits(), "after a take of nothing");
+    }
+
+    #[test]
+    fn empty_unless_wanted_keeps_what_waits_while_wanted_and_multiclass_allowed() {
+        let slot = slot();
+        slot.flags.set_wanted(true);
+        slot.put(1);
+        slot.empty_unless_wanted();
+        assert!(slot.flags.waits(), "kept with its mark");
+        assert_eq!(slot.take(), Some(1));
+    }
+
+    #[test]
+    fn empty_unless_wanted_empties_when_the_effect_is_off() {
+        let flags = flags_of(&Arc::new(Preparing::new()), SegmenterKind::Multiclass);
+        let slot = PreparedSlot::new(flags);
+        let session = Arc::new(());
+        slot.flags.set_wanted(true);
+        slot.put(Arc::clone(&session));
+        slot.flags.set_wanted(false);
+        slot.empty_unless_wanted();
+        assert!(!slot.flags.waits());
+        assert_eq!(Arc::strong_count(&session), 1, "the session was dropped");
+        assert!(slot.take().is_none());
+    }
+
+    /// A fall-back's drop: the choice no longer allows the multiclass
+    /// model, so what waits is dropped though the effect is wanted.
+    #[test]
+    fn empty_unless_wanted_empties_when_the_choice_fell_back() {
+        let choice = Arc::new(SegmenterChoice::new(SegmenterKind::Multiclass));
+        let flags = Arc::new(Flags::new(Arc::new(Preparing::new()), Arc::clone(&choice)));
+        let slot = PreparedSlot::new(flags);
+        slot.flags.set_wanted(true);
+        slot.put(1_u32);
+        choice.fall_back();
+        slot.empty_unless_wanted();
+        assert!(!slot.flags.waits());
+        assert_eq!(slot.take(), None);
+    }
+
+    /// `empty` drops what waits whatever is wanted: the inference stage's
+    /// tests use it to stand for a drop in between.
+    #[test]
+    fn empty_keeps_emptying_whatever_is_wanted() {
+        let slot = slot();
+        slot.flags.set_wanted(true);
+        slot.put(1);
+        slot.empty();
+        assert!(!slot.flags.waits());
+        assert_eq!(slot.take(), None);
     }
 
     #[test]
