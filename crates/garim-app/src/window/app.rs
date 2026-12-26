@@ -1469,6 +1469,21 @@ enum Arming {
     Since(Instant),
 }
 
+/// Where the user is on the way through the system's camera settings that
+/// the permission panel's button opened. Only where a grant reaches a
+/// running Garim ([`platform::camera_grant_reaches_running`]) is it ever
+/// more than `Idle`: there the window tries the camera once on the return.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SettingsTrip {
+    /// No press is waiting for a return.
+    Idle,
+    /// The button was pressed and the address handed to the opener; the
+    /// window has not been seen without the focus since.
+    Armed,
+    /// Armed, and a later pass found the window without the focus.
+    Left,
+}
+
 /// What the window shows under its top bar.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum Screen {
@@ -2048,6 +2063,9 @@ struct App {
     /// The window's focus as this pass's `logic` read it (`None`: the
     /// system cannot tell).
     focused_now: Option<bool>,
+    /// Where the user is on the way through the system's camera settings
+    /// that the permission panel's button opened.
+    settings_trip: SettingsTrip,
     /// Some pass since the last drawn pass of checking or the Garim Camera
     /// step read the
     /// window without focus, or could not tell: a drawn pass of those that
@@ -2449,6 +2467,7 @@ impl App {
             reread_since: None,
             driver_shown: false,
             focused_now: None,
+            settings_trip: SettingsTrip::Idle,
             focus_lost: false,
             open_after_request: None,
             layout: platform::settings_layout(),
@@ -3210,13 +3229,61 @@ impl App {
         if main.try_again && !self.dialog_open() {
             self.keeper.retry(RetryCause::User);
         }
-        if main.open_camera_settings && !self.dialog_open() {
-            (self.open)(Address::CameraSettings);
-        }
+        self.follow_settings_trip(&shown, &main);
         if main.choose_camera && !self.dialog_open() {
             self.open_camera_group(ui.ctx());
         }
         shown
+    }
+
+    /// What a pass's `reported` visibility and `focused` focus do to the way
+    /// through the camera settings. A minimised window drops it: showing it
+    /// again is a demand of its own, which starts the camera once. A loss of
+    /// focus while armed is the leaving that a return needs; `None` (the
+    /// system cannot tell) is not, because here a wrong guess starts the
+    /// camera after a press with no visit to Settings.
+    fn leave_settings_trip(&mut self, reported: Option<bool>, focused: Option<bool>) {
+        if reported == Some(false) {
+            self.settings_trip = SettingsTrip::Idle;
+        }
+        if focused == Some(false) && self.settings_trip == SettingsTrip::Armed {
+            self.settings_trip = SettingsTrip::Left;
+        }
+    }
+
+    /// The way through the system's camera settings, after a drawn pass of
+    /// the main-like screens that drew `shown` and gave `main`. The return
+    /// is looked at before the press, so a click that brings the window back
+    /// onto the button sends the retry and arms again. On the picker, or
+    /// over a row that is neither the permission panel nor a start that
+    /// runs, the trip is dropped. It is kept while a start runs because a
+    /// reader's start can be refused while the user is still in Settings,
+    /// and the panel then comes back for the return.
+    fn follow_settings_trip(&mut self, shown: &PassOutput, main: &MainOutput) {
+        let on_main = self.screen == Screen::Main;
+        let panel = on_main && shown.view.action == Some(view_model::Action::OpenCameraSettings);
+        if panel
+            && self.settings_trip == SettingsTrip::Left
+            && self.focused_now == Some(true)
+            && !self.dialog_open()
+        {
+            self.keeper.retry(RetryCause::Permission);
+            self.settings_trip = SettingsTrip::Idle;
+        }
+        if main.open_camera_settings && !self.dialog_open() {
+            (self.open)(Address::CameraSettings);
+            if platform::camera_grant_reaches_running(self.system) {
+                self.settings_trip = SettingsTrip::Armed;
+            }
+        }
+        // The keeper's `Starting` reads as no loop, and a start clears the
+        // failure as it begins.
+        let in_flight = on_main
+            && shown.facts.liveness == view_model::Liveness::NotStarted
+            && !shown.facts.start_failed;
+        if !panel && !in_flight {
+            self.settings_trip = SettingsTrip::Idle;
+        }
     }
 
     /// Hands the preview what the window decides before its pass.
@@ -3762,6 +3829,7 @@ impl App {
         self.focused_now = focused;
         self.reported_now = reported;
         self.focus_lost |= focused != Some(true);
+        self.leave_settings_trip(reported, focused);
         self.read_setup(now);
         // After the driver's read, so the install state uses this pass's
         // extension; the download's end first, so it is shown in the pass
@@ -4535,6 +4603,7 @@ impl App {
                     // the wish, so it never focuses the link when the step
                     // ends later.
                     self.return_wish = None;
+                    self.settings_trip = SettingsTrip::Idle;
                     self.draw_setup(ui, step, now.0);
                 }
                 (Screen::Main | Screen::Picker, None) => {
@@ -4552,6 +4621,7 @@ impl App {
                     | Screen::Help,
                     _,
                 ) => {
+                    self.settings_trip = SettingsTrip::Idle;
                     self.draw_sub(ui, now.0);
                 }
             }
@@ -5451,6 +5521,9 @@ impl App {
         self.open_after_request = None;
         self.update_at_entry = None;
         self.install_at_entry = None;
+        // Here, not from the toolkit's report: a hidden window is not
+        // reported, and a close and the tray's Open can land in one pass.
+        self.settings_trip = SettingsTrip::Idle;
         self.end_outcome(false);
         self.set_window_visible(ctx, false);
         self.preview.idle(&self.keeper, Some(false));
