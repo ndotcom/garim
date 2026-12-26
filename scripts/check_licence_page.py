@@ -76,7 +76,7 @@ CHECKED_IDS = (
 # Every other accepted licence, with why its standard text carries all there
 # is to carry. One id per line (see CHECKED_IDS).
 UNCHECKED_IDS = {
-    "Apache-2.0": "no per-crate line in the licence's body; NOTICE files are separate and none ships in the lock (2026-12-26; #976)",
+    "Apache-2.0": "no per-crate line in the licence's body; NOTICE files are watched by scripts/check_notice_files.py",
     "MPL-2.0": "no holder line belongs to the text",
     "BSL-1.0": "no holder line belongs to the text",
     "CC0-1.0": "no holder line belongs to the text",

@@ -70,6 +70,13 @@ jobs:
       # Compiled by a test with rustc, outside every crate's module tree, so `cargo fmt --all` does not see them.
       - name: rustfmt (fixture sources outside the crates)
         run: rustfmt --edition 2024 --check platform/windows/tests/import_search/*.rs
+      # A crate in the lock that ships a NOTICE file (#976). It runs here, in
+      # a job every run has and nothing skips (a convention test in
+      # garim-core's repo_conventions.rs keeps it so). `cargo metadata`
+      # fetches every package the lock resolves (no cache here; about 500
+      # crate files), so a crates.io outage fails this job too.
+      - name: notice files of the lock's packages
+        run: python3 -B scripts/check_notice_files.py
 
   clippy:
     name: clippy (${{ matrix.os }})
@@ -997,6 +1004,8 @@ jobs:
         run: '"${{ steps.py39.outputs.python-path }}" scripts/test_ort_create_env.py'
       - name: check_licence_page.py tests on Python 3.9
         run: '"${{ steps.py39.outputs.python-path }}" -B scripts/test_check_licence_page.py'
+      - name: check_notice_files.py tests on Python 3.9
+        run: '"${{ steps.py39.outputs.python-path }}" -B scripts/test_check_notice_files.py'
 
   # Lane B2's spike, part 1: the DirectShow filter for x64, x86 and, where
   # the runner's toolchain can, ARM64 and the merged Arm64X image (ADR-0009),
