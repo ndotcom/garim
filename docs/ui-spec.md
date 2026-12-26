@@ -1931,7 +1931,16 @@ fixed value as the camera select's guard in 7.)
   stands after the sentence, since a Korean particle on it would have to
   change with the last digit; the date is the release's, as the signed
   file gives it), or "확인하지 못했어요" ("Could
-  not check"). With a newer version a link row appears in the form of
+  not check"), or, where a release file whose signature verified cannot be
+  read by this Garim (its `format`, or its `min_reader` above this
+  version; #993), "이 가림은 업데이트 정보를 읽기에는 너무 오래됐어요.
+  릴리스 페이지를 확인해 주세요." ("This Garim is too old to read the
+  update details. See the releases page."; a draft for the maintainer's
+  wording pass), with the releases row under it. While an install state
+  stands (a version found earlier in the run is offered, being fetched,
+  ready or failed), that state's own line and controls are shown as
+  after any failed check, and this sentence is not. With a newer version,
+  or under that sentence, a link row appears in the form of
   the 홈페이지 row: "릴리스 페이지" ("Releases page"; until #985 "릴리스 페이지
   열기", "Open the releases page", whose English was cut at the window's
   width; wording to be reviewed by the maintainer), the
@@ -1942,7 +1951,8 @@ fixed value as the camera select's guard in 7.)
   text, as for the other rows). Whenever the 버전 screen is open the row
   shows this run's last check: nothing if none was made; checking, while
   one runs; up to date; a newer version with its date and the releases
-  row; or that it could not check. It is this RUN's: nothing is stored,
+  row; that it could not check; or that this Garim cannot read the
+  release file, with the releases row. It is this RUN's: nothing is stored,
   and after a new start the row shows nothing until a check is made.
   Leaving the 버전 screen, a dialog over it, or hiding the window do not forget
   it (ADR-0029, section 8). For a screen reader, a result that is

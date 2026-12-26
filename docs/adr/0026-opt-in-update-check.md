@@ -79,7 +79,18 @@ learns the address, through the system's proxy; on Linux the verifier reads the 
 store (`rustls-native-certs`). Redirects: up to 5, followed by Garim, only with scheme `https` to a host
 that is exactly `github.com` or ends in `.githubusercontent.com` at a label boundary (GitHub has moved
 its asset host before; the file is signed). Timeout 30 s, own thread. Any failure: "확인하지 못했어요", the error kind in the log,
-never the body, no retry.
+never the body, no retry. [2026-12-27, #993: two failures have a sentence of their own. Where the reader
+refuses a release file WHOSE SIGNATURE VERIFIED because its `format` is not the one this Garim reads, or
+because `min_reader` is above the running version, the Version screen says that this Garim is too old to
+read the update details and shows the releases row ("이 가림은 업데이트 정보를 읽기에는 너무 오래됐어요.
+릴리스 페이지를 확인해 주세요." / "This Garim is too old to read the update details. See the releases
+page."; wording to be reviewed by the maintainer). It names no version and no date and does not say that
+a newer version exists: the file was not read. Every other failure stays "확인하지 못했어요" with no row;
+nothing changes in when a check runs, what is requested, what is logged or what a failed check owes. It
+leans on the practice this ADR and ADR-0029 fix: the release file stays at this address and name, and a
+change of its shape goes through `format` and `min_reader`. Stated limits: a signed file with a missing
+or wrongly typed `format` (a release mistake) reads as "too old" too; so does any build whose version is
+below `min_reader` (a CI build of 0.0.0).]
 
 **The file.** `garim-update.txt`: its first four lines are a minisign signature (Ed25519 `.minisig`
 form; `minisign-verify` 0.3.0 did not read minisign 2's `.minisig2`, and 0.3.2, taken on 2026-12-14, reads it but refuses a signature whose scheme is not the key's, see the note at the end of this section); everything after the fourth line feed
@@ -93,6 +104,8 @@ failure ending as "could not check":
 4. Only then parse; unknown keys ignored; `format` must be 1; a version is three decimal `u32` fields, no
    sign, no leading zero (except `0`), nothing after the third. 5. Running version at least `min_reader`
    (a running development build `x.y.z-dev` counts as `x.y.z` here, so it reads its own release's file).
+   [2026-12-27, #993: the refusals of items 4's `format` and 5 end in the sentence above, not in "could
+   not check".]
 6. "Newer" only when `version` is strictly above the running one, field by field; a running pre-release
    `x.y.z-anything` counts as below `x.y.z`.
 No expiry and no counter of seen versions (the note recommends skipping both): a replay can only hide an
