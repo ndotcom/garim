@@ -146,6 +146,10 @@ pub struct FaceTracker {
     next_id: u32,
     tracks: Vec<Track>,
     out: Vec<FaceTrack>,
+    /// MEASURING (issue #38): boxes in which a detection under
+    /// [`START_SCORE`] still makes or promotes a reported track; set by the
+    /// caller before each `update`.
+    places: Vec<PixelRect>,
 }
 
 impl Default for FaceTracker {
@@ -163,7 +167,17 @@ impl FaceTracker {
             next_id: 1,
             tracks: Vec::with_capacity(TRACKS),
             out: Vec::with_capacity(MAX_FACES),
+            places: Vec::with_capacity(CoverPolicy::MAX_REGIONS),
         }
+    }
+
+    /// MEASURING (issue #38): the boxes for the next `update` in which a
+    /// detection under the start bar still makes or promotes a reported
+    /// track (one that intersects one of them, as the policy's `inherits`
+    /// tests).
+    pub fn set_places(&mut self, places: &[PixelRect]) {
+        self.places.clear();
+        self.places.extend_from_slice(places);
     }
 
     /// MEASURING (issue #38): tentative tracks alive after the last update.
@@ -281,10 +295,16 @@ impl FaceTracker {
         matches: &[Option<usize>; TRACKS],
         taken: &[bool; MAX_FACES],
     ) -> Result<(), StageError> {
-        // Which detections make their track reported: at or above the bar.
+        // Which detections make their track reported: at or above the bar,
+        // or in a place.
         let mut promote = [false; MAX_FACES];
         for (promotes, detection) in promote.iter_mut().zip(detections) {
-            *promotes = detection.score() >= START_SCORE;
+            let in_place = || {
+                self.places
+                    .iter()
+                    .any(|place| place.intersection(detection.rect()).is_some())
+            };
+            *promotes = detection.score() >= START_SCORE || in_place();
         }
         let promoted = |d: usize| promote.get(d).copied().unwrap_or(false);
         // Reported tracks after this frame; tentatives never fail a frame.

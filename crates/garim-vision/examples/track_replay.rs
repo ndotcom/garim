@@ -352,6 +352,16 @@ impl Replay {
             .camera
             .frame(self.generation, sequence, CaptureTime::from_duration(time))
             .stamp();
+        // MEASURING (issue #38): the previous frame's L regions (held or
+        // remembered) are the places where a low detection is reported.
+        let places: Vec<PixelRect> = self
+            .plan
+            .regions()
+            .iter()
+            .filter(|region| region.landmarks().is_none())
+            .map(|region| region.rect())
+            .collect();
+        self.tracker.set_places(&places);
         let inference = match &dump.detections {
             Some(detections) => self.tracker.update(stamp, detections),
             None => Err(DETECT_ERROR),
