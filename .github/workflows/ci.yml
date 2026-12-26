@@ -995,6 +995,8 @@ jobs:
         run: '"${{ steps.py39.outputs.python-path }}" scripts/test_fetch_onnxruntime.py'
       - name: ort_create_env.py tests on Python 3.9
         run: '"${{ steps.py39.outputs.python-path }}" scripts/test_ort_create_env.py'
+      - name: check_licence_page.py tests on Python 3.9
+        run: '"${{ steps.py39.outputs.python-path }}" -B scripts/test_check_licence_page.py'
 
   # Lane B2's spike, part 1: the DirectShow filter for x64, x86 and, where
   # the runner's toolchain can, ARM64 and the merged Arm64X image (ADR-0009),
@@ -1304,6 +1306,11 @@ jobs:
         working-directory: ${{ github.workspace }}
         timeout-minutes: 10
         run: cargo about generate --fail about.hbs -o THIRD_PARTY_LICENSES.html
+      # As release.yml checks the pages it ships (#517).
+      - name: the licence page's notices
+        if: matrix.os != 'windows-11-arm' || steps.toolchain.outputs.arm64x == 'true'
+        working-directory: ${{ github.workspace }}
+        run: python -B scripts/check_licence_page.py THIRD_PARTY_LICENSES.html
       - name: installer tests
         if: matrix.os != 'windows-11-arm' || steps.toolchain.outputs.arm64x == 'true'
         timeout-minutes: 30

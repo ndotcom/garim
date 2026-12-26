@@ -1,4 +1,4 @@
-<!-- From cargo-about 0.9.3 (`cargo about init`), Copyright (c) 2019 Embark Studios, MIT OR Apache-2.0; one sentence changed for Garim. -->
+<!-- From cargo-about 0.9.3 (`cargo about init`), Copyright (c) 2019 Embark Studios, MIT OR Apache-2.0; changed for Garim: one sentence, two notes below the introduction, and each crate's authors. -->
 <html>
 
 <head>
@@ -41,6 +41,8 @@
         <div class="intro">
             <h1>Third Party Licenses</h1>
             <p>This page lists the licenses of the projects used in Garim.</p>
+            <p class="note">Where no text of the licence shown for a crate was found in that crate's package, that licence's standard text is shown; every crate is listed with its authors as its own manifest gives them.</p>
+            <p class="note">The crates objc2, block2, objc2-encode and objc2-foundation come from https://github.com/madsmtm/objc2: until 2025-01-22 that repository carried the MIT licence with the notice "Copyright (c) Steven Sheldon"; it is reproduced here for the code the later releases of these four inherited. Their licence is stated in LICENSE.md of that repository.</p>
         </div>
     
         <h2>Overview of licenses:</h2>
@@ -58,7 +60,7 @@
                 <h4>Used by:</h4>
                 <ul class="license-used-by">
                     {{#each used_by}}
-                    <li><a href="{{#if crate.repository}} {{crate.repository}} {{else}} https://crates.io/crates/{{crate.name}} {{/if}}">{{crate.name}} {{crate.version}}</a></li>
+                    <li><a href="{{#if crate.repository}} {{crate.repository}} {{else}} https://crates.io/crates/{{crate.name}} {{/if}}">{{crate.name}} {{crate.version}}</a> <span class="authors">authors (from the crate's manifest): {{#each crate.authors}}{{#unless @first}}, {{/unless}}{{this}}{{else}}none given{{/each}}</span></li>
                     {{/each}}
                 </ul>
                 <pre class="license-text">{{text}}</pre>
