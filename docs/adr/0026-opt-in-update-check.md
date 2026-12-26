@@ -62,7 +62,8 @@ the real releases page; a replayed old one can hide an update. Linux shows the a
 exists. GitHub and the services that vouch for its certificate can see this computer's IP address, and
 the network's name service can see which site is asked.") Results: "최신 버전이에요" ("You have the latest
 version"), "새 버전이 나왔어요: <x.y.z> (<date>)" ("A new version is available: <x.y.z> (<date>)") with "릴리스 페이지 열기"
-("Open the releases page"), "확인하지 못했어요" ("Could not check"). (All wording to be reviewed by
+("Open the releases page") [2026-12-27: the row's name is "릴리스 페이지" ("Releases page") since #985; the
+English name was cut at the window's width], "확인하지 못했어요" ("Could not check"). (All wording to be reviewed by
 the maintainer.) Every attempt passes one function, `may_check(trigger) -> bool`, true only for a press.
 
 **What a check reveals.** One HTTPS GET (rustls, platform verifier) of
