@@ -137,6 +137,10 @@ pub struct FaceTracker {
     next_id: u32,
     tracks: Vec<Track>,
     out: Vec<FaceTrack>,
+    /// MEASURING (issue #38): boxes in which an unmatched detection under
+    /// [`START_SCORE`] still makes a track; set by the caller before each
+    /// `update`.
+    places: Vec<PixelRect>,
 }
 
 impl Default for FaceTracker {
@@ -154,7 +158,16 @@ impl FaceTracker {
             next_id: 1,
             tracks: Vec::with_capacity(MAX_FACES),
             out: Vec::with_capacity(MAX_FACES),
+            places: Vec::with_capacity(CoverPolicy::MAX_REGIONS),
         }
+    }
+
+    /// MEASURING (issue #38): the boxes for the next `update` in which an
+    /// unmatched detection under the start bar still makes a track (one that
+    /// intersects one of them, as the policy's `inherits` tests).
+    pub fn set_places(&mut self, places: &[PixelRect]) {
+        self.places.clear();
+        self.places.extend_from_slice(places);
     }
 
     /// The tracks of the frame stamped `stamp`, given its `detections`.
@@ -276,10 +289,18 @@ impl FaceTracker {
             .zip(matches)
             .filter(|(track, link)| link.is_some() || track.held_at(now).is_some())
             .count();
-        // Unmatched detections at or above the bar: the tracks this frame makes.
-        let starting =
-            |(detection, used): &(&Detection, &bool)| !**used && detection.score() >= START_SCORE;
-        let new = detections.iter().zip(taken).filter(starting).count();
+        // Unmatched detections at or above the bar, or in a place: the
+        // tracks this frame makes.
+        let mut starts = [false; MAX_FACES];
+        for ((start, detection), used) in starts.iter_mut().zip(detections).zip(taken) {
+            let in_place = || {
+                self.places
+                    .iter()
+                    .any(|place| place.intersection(detection.rect()).is_some())
+            };
+            *start = !used && (detection.score() >= START_SCORE || in_place());
+        }
+        let new = starts.iter().filter(|start| **start).count();
         let ids_left = u32::try_from(new)
             .ok()
             .and_then(|n| self.next_id.checked_add(n));
@@ -301,7 +322,7 @@ impl FaceTracker {
                     true
                 }),
             });
-        for (detection, _) in detections.iter().zip(taken).filter(starting) {
+        for (detection, _) in detections.iter().zip(&starts).filter(|(_, start)| **start) {
             self.tracks
                 .push(Track::detected(TrackId(self.next_id), detection, now));
             // Cannot overflow: checked against `new` above.
