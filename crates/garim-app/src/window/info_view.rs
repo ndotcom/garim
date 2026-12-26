@@ -92,6 +92,7 @@ pub(crate) const ABOUT_IDS: &[&str] = &[
     UPDATE_LATEST_ID,
     crate::i18n::UPDATE_NEWER_ID,
     UPDATE_FAILED_ID,
+    UPDATE_CANNOT_READ_ID,
     UPDATE_RELEASES_ID,
     INSTALL_NOW_ID,
     INSTALL_LINE_IDS[0],
@@ -219,6 +220,7 @@ const UPDATE_CANNOT_HERE_ID: &str = "about-update-cannot-here";
 const UPDATE_CHECKING_ID: &str = "about-update-checking";
 const UPDATE_LATEST_ID: &str = "about-update-latest";
 const UPDATE_FAILED_ID: &str = "about-update-failed";
+const UPDATE_CANNOT_READ_ID: &str = "about-update-cannot-read";
 const UPDATE_RELEASES_ID: &str = "about-update-releases";
 
 /// What the user asked for on 만든이, 버전 or 오픈소스 라이선스 in one
@@ -260,8 +262,14 @@ pub(crate) enum UpdateLook {
         /// Its release date, as written.
         released: String,
     },
-    /// The check gave no answer; its kind is the log's, never shown.
+    /// The check gave no answer this version can show a reason for; its
+    /// kind is the log's, never shown.
     Failed,
+    /// The release file verified, but this version cannot read it (its
+    /// format is not one this version reads, or it asks for a newer
+    /// reader): its own sentence and the releases page's row. Nothing of
+    /// the file was read, so no version is named.
+    CannotRead,
 }
 
 /// The update row as the caller gives it for one pass.
@@ -836,7 +844,8 @@ fn busy(install: InstallShown) -> bool {
 }
 
 /// Whether the releases page's row stands under the line: with no install
-/// state, for a newer version found; under a state, wherever the user
+/// state, for a newer version found or for a release file this version
+/// cannot read; under a state, wherever the user
 /// might fetch the version by hand (not while it is fetched, ready or
 /// installed), and where Windows' Setup refused or ended without installing:
 /// the page holds the installer to run by hand (a Setup of the wrong
@@ -850,7 +859,12 @@ pub(super) fn releases_shown(shown: &ResultShown) -> bool {
         return true;
     }
     match shown.install {
-        InstallShown::Nothing => matches!(shown.look, UpdateLook::Newer { .. }),
+        InstallShown::Nothing => {
+            matches!(
+                shown.look,
+                UpdateLook::Newer { .. } | UpdateLook::CannotRead
+            )
+        }
         InstallShown::NotHere(..)
         | InstallShown::Offered(_)
         | InstallShown::Failed(InstallRetry::ByHand, _)
@@ -1046,6 +1060,7 @@ fn look_status(strings: &Strings, shown: &ResultShown) -> Option<Status> {
             ("newer", strings.update_newer(version, released))
         }
         UpdateLook::Failed => ("failed", strings.label(UPDATE_FAILED_ID)),
+        UpdateLook::CannotRead => ("cannot-read", strings.label(UPDATE_CANNOT_READ_ID)),
     };
     Some(Status {
         text,
@@ -2282,6 +2297,31 @@ mod tests {
         );
         assert!(!releases_shown(&again));
         assert!(releases_shown(&by_hand));
+    }
+
+    /// With no install state the page is the way for a newer version found
+    /// and for a file this version cannot read, and for no other look.
+    #[test]
+    fn with_no_install_state_the_releases_row_follows_the_look() {
+        let newer = UpdateLook::Newer {
+            version: Version::parse("0.2.0").expect("a version"),
+            released: "2026-12-31".to_owned(),
+        };
+        let table = [
+            (UpdateLook::Idle, false),
+            (UpdateLook::Checking, false),
+            (UpdateLook::UpToDate, false),
+            (newer, true),
+            (UpdateLook::Failed, false),
+            (UpdateLook::CannotRead, true),
+        ];
+        for (look, expected) in table {
+            let shown = ResultShown {
+                look: look.clone(),
+                ..with_install(InstallShown::Nothing, UpdateNote::Pressed)
+            };
+            assert_eq!(releases_shown(&shown), expected, "{look:?}");
+        }
     }
 
     /// The sentence that leaving stops the installation stands between the
