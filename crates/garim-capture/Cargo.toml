@@ -14,6 +14,13 @@ workspace = true
 # (`garim_capture::fake`). Only `[dev-dependencies]` may enable it; CI and a
 # convention test in garim-core check.
 fake = []
+# Development only: lets a variable hide camera modes from the macOS
+# backend's choice, to run the system-scaled path on a camera that offers
+# the output's size (`macos::start_device`). It does nothing unless
+# `GARIM_DEV_HIDE_CAMERA_SIZES` is set. No normal or build dependency may
+# enable it (CI and a convention test in garim-core check); it is meant
+# for a command line only.
+dev-hide-modes = []
 
 [dependencies]
 garim-core.workspace = true
