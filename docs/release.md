@@ -1080,6 +1080,33 @@ the new version (the recipe is in `scripts/fixtures/licence-texts/SOURCE.md`).
 A licence added to `about.toml`'s `accepted` has to be placed in one of the
 script's two tables; a convention test says so.
 
+### NOTICE files
+
+The licence page carries licence texts, not `NOTICE` files. Apache-2.0 (section
+4(d)) asks that the attribution notices of a `NOTICE` file a work ships go with
+its distribution. `scripts/check_notice_files.py` watches for one: it asks
+`cargo metadata` for every package the lock resolves (every target, so also
+crates that are in no package) and fails unless the files at a package's top
+level whose name starts with "notice" (in any letter case) are exactly those the
+script lists with a reason. Today that is one file, `cfg_aliases` 0.2.2's
+`NOTICES.md`, an MIT text that is on the licence page already. Files below a
+package's top level, and names that only contain the word, are outside the
+watch.
+
+It runs in CI's `rustfmt` job, on every pull request and every push to main.
+That job has no cache, so the step fetches about 500 crate files each time: a
+red `rustfmt` job can mean a new notice file or that crates.io could not be
+reached. When it names a new file: read it; if it holds attribution notices of
+an Apache-2.0 work that Garim ships, the licence page has to carry them, which
+is decided with the licence auditor when the first such file appears; then add
+the file to the script's list with the reason. A version bump of a listed crate
+fails too, until the list names the new version.
+
+A tag on a branch that has no pull request (a signing rehearsal's version
+commit) runs no CI, so nothing checks that commit's lock. That its third-party
+crates are main's rests on the procedure: the version commit changes only the
+versions of Garim's own crates, and whoever tags reads that diff.
+
 ## Pinned actions
 
 Every action in `release.yml` and `sign-update.yml` is named by commit with its version in a
