@@ -29,44 +29,11 @@ targets = [
 # package.
 private = { ignore = true }
 
-# The crates below ship no text with their copyright line in their package
-# (#517). Each clarification applies only while its file's SHA-256 matches;
-# for a version whose file differs or is absent cargo-about warns and shows
-# the standard text, which scripts/check_licence_page.py then refuses unless
-# that version is on its NO_NOTICE list.
-#
-# madsmtm/objc2 carried LICENSE.txt ("Copyright (c) Steven Sheldon") at the
-# commits of objc2 0.5.3, block2 0.5.1, objc-sys 0.3.5, objc2-app-kit 0.2.2
-# and objc2-foundation 0.2.2, fetched from each package's own commit.
-[objc2.clarify]
-license = "MIT"
-[[objc2.clarify.git]]
-path = "LICENSE.txt"
-checksum = "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5"
-
-[block2.clarify]
-license = "MIT"
-[[block2.clarify.git]]
-path = "LICENSE.txt"
-checksum = "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5"
-
-[objc-sys.clarify]
-license = "MIT"
-[[objc-sys.clarify.git]]
-path = "LICENSE.txt"
-checksum = "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5"
-
-[objc2-app-kit.clarify]
-license = "MIT"
-[[objc2-app-kit.clarify.git]]
-path = "LICENSE.txt"
-checksum = "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5"
-
-[objc2-foundation.clarify]
-license = "MIT"
-[[objc2-foundation.clarify.git]]
-path = "LICENSE.txt"
-checksum = "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5"
+# Two crates are clarified to files in their packages (#517). Each
+# clarification applies only while its file's SHA-256 matches; for a version
+# whose file differs or is absent cargo-about warns and shows the standard
+# text, which scripts/check_licence_page.py then refuses. The madsmtm/objc2
+# crates ship no licence file and are covered by about.hbs's note (#986).
 
 # dpi 0.1.2 packages both texts; each file carries its own licence, or both
 # texts would be listed under both ids.
