@@ -863,6 +863,7 @@ enum LookKind {
     UpToDate,
     Newer,
     Failed,
+    CannotRead,
 }
 
 impl LookKind {
@@ -873,6 +874,7 @@ impl LookKind {
             UpdateLook::UpToDate => LookKind::UpToDate,
             UpdateLook::Newer { .. } => LookKind::Newer,
             UpdateLook::Failed => LookKind::Failed,
+            UpdateLook::CannotRead => LookKind::CannotRead,
         }
     }
 }
@@ -5184,6 +5186,11 @@ impl App {
             UpdateState::Checking => UpdateLook::Checking,
             UpdateState::UpToDate => UpdateLook::UpToDate,
             UpdateState::Newer { version, released } => UpdateLook::Newer { version, released },
+            // A file a compiled-in key verified and this version cannot
+            // read: the two kinds only the reader's verified half returns.
+            UpdateState::Failed(
+                crate::updater::FailureKind::Format | crate::updater::FailureKind::TooOldToRead,
+            ) => UpdateLook::CannotRead,
             UpdateState::Failed(_) => UpdateLook::Failed,
         };
         let key = ResultKey {

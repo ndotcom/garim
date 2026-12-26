@@ -198,6 +198,29 @@ fn format_2_is_refused() {
 }
 
 #[test]
+fn a_file_refused_for_its_min_reader_or_format_needs_the_signature() {
+    // The window gives these two kinds a sentence of their own, so they
+    // must come only from a file a passed key verified.
+    let other = PublicKey::from_base64(OTHER_TEST_KEY).unwrap();
+    assert_eq!(read(GOOD, &[other], "0.0.9"), Err(ReadError::Signature));
+    assert_eq!(
+        read(GOOD, &[test_key()], "0.0.9"),
+        Err(ReadError::TooOldToRead)
+    );
+    let format_2 =
+        b"format = 2\nversion = \"0.1.1\"\nreleased = \"2026-12-08\"\nmin_reader = \"0.1.0\"\n";
+    assert_eq!(
+        read(&good_signature_then(format_2), &[test_key()], "0.1.0"),
+        Err(ReadError::Signature)
+    );
+    let unsigned = [b"a\nb\nc\nd\n".as_slice(), format_2].concat();
+    assert_eq!(
+        read(&unsigned, &[test_key()], "0.1.0"),
+        Err(ReadError::Signature)
+    );
+}
+
+#[test]
 fn a_leading_zero_a_sign_a_fourth_field_and_a_30_digit_field_are_malformed() {
     for bad in [
         "01.0.0",

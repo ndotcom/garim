@@ -9286,7 +9286,7 @@ fn the_maker_screen_shows_the_name_the_nickname_the_line_and_three_addresses() {
 
 /// A frozen list of `about.ftl` messages, each of which must be drawn
 /// somewhere.
-const DRAWN_ABOUT: [&str; 18] = [
+const DRAWN_ABOUT: [&str; 19] = [
     "about-author",
     "about-author-name",
     "about-author-line",
@@ -9301,6 +9301,7 @@ const DRAWN_ABOUT: [&str; 18] = [
     "about-update-latest",
     "about-update-newer",
     "about-update-failed",
+    "about-update-cannot-read",
     "about-update-releases",
     "about-licences",
     "about-licences-note",
@@ -9373,6 +9374,9 @@ fn every_info_tree(system: System, locale: Locale) -> Vec<Tree> {
             trees.push(pass_of(&ctx, &mut app));
         }
     }
+    let unreadable = UpdateState::Failed(FailureKind::TooOldToRead);
+    let (ctx, mut app, _) = version_updating(system, locale, unreadable);
+    trees.push(pass_of(&ctx, &mut app));
     trees
 }
 
@@ -16635,7 +16639,7 @@ const FAILURE_KINDS: [FailureKind; 12] = [
 ];
 
 /// The messages of the row, the newer-version sentence aside.
-const UPDATE_IDS: [&str; 8] = [
+const UPDATE_IDS: [&str; 9] = [
     "about-update-check",
     "about-update-sentence",
     "about-update-sentence-automatic",
@@ -16643,6 +16647,7 @@ const UPDATE_IDS: [&str; 8] = [
     "about-update-checking",
     "about-update-latest",
     "about-update-failed",
+    "about-update-cannot-read",
     "about-update-releases",
 ];
 
@@ -16671,6 +16676,9 @@ fn result_text(app: &App, look: &UpdateState) -> Option<String> {
     let id = match look {
         UpdateState::Checking => "about-update-checking",
         UpdateState::UpToDate => "about-update-latest",
+        UpdateState::Failed(FailureKind::Format | FailureKind::TooOldToRead) => {
+            "about-update-cannot-read"
+        }
         UpdateState::Failed(_) => "about-update-failed",
         UpdateState::Newer { version, released } => {
             return Some(app.strings.update_newer(version, released));
@@ -16687,6 +16695,7 @@ fn every_result_text(app: &App) -> Vec<String> {
         UpdateState::UpToDate,
         newer(),
         UpdateState::Failed(FailureKind::Connect),
+        UpdateState::Failed(FailureKind::TooOldToRead),
     ];
     looks
         .iter()
@@ -16873,6 +16882,11 @@ fn the_update_strings_are_the_specifications() {
             "about-update-failed",
             "확인하지 못했어요",
             "Could not check",
+        ),
+        (
+            "about-update-cannot-read",
+            "이 가림은 업데이트 정보를 읽기에는 너무 오래됐어요. 릴리스 페이지를 확인해 주세요.",
+            "This Garim is too old to read the update details. See the releases page.",
         ),
         ("about-update-releases", "릴리스 페이지", "Releases page"),
     ];
@@ -17169,6 +17183,140 @@ fn each_result_shows_its_line() {
             let newer_text = result_text(&app, &newer()).expect("a line");
             assert!(newer_text.contains("0.2.0") && newer_text.contains("2026-12-31"));
         }
+    }
+}
+
+/// Whether a check that failed for `kind` read a file a key verified and
+/// this version cannot read.
+fn unreadable(kind: FailureKind) -> bool {
+    matches!(kind, FailureKind::Format | FailureKind::TooOldToRead)
+}
+
+/// The two failures only the reader's verified half returns have their own
+/// sentence; every other failure says "could not check".
+#[test]
+fn only_a_verified_unreadable_file_gets_the_cannot_read_look() {
+    for locale in [Locale::En, Locale::Ko] {
+        for system in SYSTEMS {
+            for kind in FAILURE_KINDS {
+                let state = UpdateState::Failed(kind);
+                let (ctx, mut app, _) = version_updating(system, locale, state);
+                let tree = pass_of(&ctx, &mut app);
+                let cannot = app.strings.label("about-update-cannot-read");
+                let failed = app.strings.label("about-update-failed");
+                let (shown, absent) = if unreadable(kind) {
+                    (cannot, failed)
+                } else {
+                    (failed, cannot)
+                };
+                let case = format!("{locale:?} {system:?} {kind:?}");
+                assert_eq!(lines_showing(&tree, &shown).len(), 1, "{case}");
+                assert!(!tree.texts().contains(&absent), "{case}");
+            }
+        }
+    }
+}
+
+/// Whether `tree` paints the releases row as `system` draws it: a link
+/// described by the address on macOS and Windows, the plain address on
+/// Linux.
+fn releases_row_painted(tree: &Tree, app: &App, system: System) -> bool {
+    let name = app.strings.label("about-update-releases");
+    if system == System::Linux {
+        showing(tree, info_view::RELEASES_SHOWN).is_some()
+    } else {
+        node_of(tree, Role::Link, &name)
+            .is_some_and(|(_, link)| link.description() == Some(info_view::RELEASES_SHOWN))
+    }
+}
+
+/// The file cannot be read here, so the page is the way to a newer
+/// version; after any other failure nothing says one exists.
+#[test]
+fn the_releases_row_stands_under_the_cannot_read_line_and_under_no_other_failure() {
+    for system in SYSTEMS {
+        for kind in FAILURE_KINDS {
+            let state = UpdateState::Failed(kind);
+            let (ctx, mut app, _) = version_updating(system, Locale::En, state);
+            let tree = pass_of(&ctx, &mut app);
+            let case = format!("{system:?} {kind:?}");
+            assert_eq!(
+                releases_row_painted(&tree, &app, system),
+                unreadable(kind),
+                "{case}"
+            );
+            assert!(install_button(&tree, &app).is_none(), "{case}");
+        }
+    }
+}
+
+/// A version found earlier in the run stays offered through a check that
+/// could not read the file: the offered line, 지금 설치 and the releases
+/// row as for `Offered`, and not the cannot-read sentence.
+#[test]
+fn an_install_state_keeps_its_own_line_over_the_cannot_read_look() {
+    for locale in [Locale::En, Locale::Ko] {
+        let offered = InstallShown::Offered(newer_version());
+        let unreadable = UpdateState::Failed(FailureKind::TooOldToRead);
+        let (ctx, mut app, _) = version_under(locale, unreadable, offered, UpdateNote::Pressed);
+        let tree = pass_of(&ctx, &mut app);
+        let line = install_text(&app, offered, UpdateNote::Pressed);
+        assert_eq!(lines_showing(&tree, &line).len(), 1, "{locale:?}");
+        assert!(install_button(&tree, &app).is_some(), "{locale:?}");
+        let cannot = app.strings.label("about-update-cannot-read");
+        assert!(!tree.texts().contains(&cannot), "{locale:?}");
+        assert!(
+            releases_row_painted(&tree, &app, System::Macos),
+            "{locale:?}"
+        );
+    }
+}
+
+/// The line is this run's last check's: a later end replaces it, and the
+/// releases row follows the new look.
+#[test]
+fn a_later_check_replaces_the_cannot_read_line() {
+    for system in SYSTEMS {
+        let unreadable = UpdateState::Failed(FailureKind::TooOldToRead);
+        let (ctx, mut app, script) = version_updating(system, Locale::En, unreadable);
+        let cannot = app.strings.label("about-update-cannot-read");
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(lines_showing(&tree, &cannot).len(), 1, "{system:?}");
+        assert!(releases_row_painted(&tree, &app, system), "{system:?}");
+        click_check(&ctx, &mut app);
+        script.set(UpdateState::UpToDate);
+        let tree = pass_of(&ctx, &mut app);
+        let latest = app.strings.label("about-update-latest");
+        assert_eq!(lines_showing(&tree, &latest).len(), 1, "{system:?}");
+        assert!(!tree.texts().contains(&cannot), "{system:?}");
+        assert!(!releases_row_painted(&tree, &app, system), "{system:?}");
+        script.set(newer());
+        let tree = pass_of(&ctx, &mut app);
+        let newer_text = result_text(&app, &newer()).expect("a line");
+        assert_eq!(lines_showing(&tree, &newer_text).len(), 1, "{system:?}");
+        assert!(releases_row_painted(&tree, &app, system), "{system:?}");
+    }
+}
+
+/// The look is a failed end: it owes no download and leaves one owed
+/// before as it was.
+#[test]
+fn the_cannot_read_look_owes_no_download() {
+    let mut rig = download_rig("cannot-read-owes-nothing");
+    rig.app.saved.user.auto_update = AutoUpdate::On;
+    for kind in [FailureKind::Format, FailureKind::TooOldToRead] {
+        rig.script.find(signed_find("0.2.0"));
+        rig.app.read_updates();
+        assert!(rig.app.download_owed, "{kind:?}: the find owes");
+        rig.script.finish(UpdateState::Failed(kind));
+        rig.app.read_updates();
+        assert!(rig.app.download_owed, "{kind:?}: the owed one stays");
+        rig.script.up_to_date();
+        rig.app.read_updates();
+        assert!(!rig.app.download_owed, "{kind:?}: cleared");
+        rig.script.finish(UpdateState::Failed(kind));
+        rig.app.read_updates();
+        assert!(!rig.app.download_owed, "{kind:?}: nothing new is owed");
     }
 }
 
@@ -28018,6 +28166,42 @@ fn the_releases_row_shows_its_name_and_address_whole_in_english_and_korean() {
                 _ => strings.install_line(id, &newer_version()),
             });
             states.push((state, tree, own));
+        }
+        // A file this version cannot read: its sentence, the longest result
+        // line, is the one that could push the row out of the smallest window.
+        for (state, system) in [("S6 macOS", System::Macos), ("S6 Windows", System::Windows)] {
+            let strings = Strings::for_system(locale, system);
+            let shown = ResultShown {
+                look: UpdateLook::CannotRead,
+                ..newer_shown(InstallShown::Nothing, None)
+            };
+            let (tree, strip) = shown_at_the_minimum(system, &strings, &shown);
+            let cannot = strings.label("about-update-cannot-read");
+            let block = [
+                strings.label(info_view::VERSION_ID),
+                strings.label("about-update-check"),
+                env!("CARGO_PKG_VERSION").to_owned(),
+                strings.label("about-update-sentence-automatic"),
+                cannot.clone(),
+                strings.label("about-update-releases"),
+                info_view::RELEASES_SHOWN.to_owned(),
+            ];
+            for text in &block {
+                let case = format!("{locale:?} {state} {text}");
+                match painted_at(&tree, text) {
+                    None => failures.push(format!("{case}: not painted")),
+                    Some((rect, clip)) => {
+                        let inside = clip.top() >= strip - 0.5
+                            && rect.top() >= clip.top() - 0.5
+                            && rect.bottom() <= clip.bottom() + 0.5;
+                        if !inside {
+                            let at = format!("{rect:?} in {clip:?}, strip {strip}");
+                            failures.push(format!("{case}: out of view: {at}"));
+                        }
+                    }
+                }
+            }
+            states.push((state, tree, Some(cannot)));
         }
         let strings = Strings::for_system(locale, System::Macos);
         for (state, unknown) in [("S5 known", false), ("S5 unknown", true)] {

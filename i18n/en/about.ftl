@@ -57,6 +57,8 @@ about-update-newer = A new version is available: { $version } ({ $date })
 # draft (ADR-0026): not yet confirmed by the maintainer
 about-update-failed = Could not check
 # draft (ADR-0026): not yet confirmed by the maintainer
+about-update-cannot-read = This Garim is too old to read the update details. See the releases page.
+# draft (ADR-0026): not yet confirmed by the maintainer
 about-update-releases = Releases page
 
 # The install of a newer version (ADR-0029): one line at a time in the
