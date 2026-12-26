@@ -54,6 +54,15 @@ const CONFIRM_DETECTIONS: u8 = 3;
 /// Processed frames in a row without a detection that end a run: one
 /// isolated miss is bridged (as Norfair's leaky counter does), two are not.
 const MISSES_ENDING_A_RUN: u8 = 2;
+/// MEASURING PATCH V4 (issue #38, never merged): an unmatched detection
+/// under this score makes a tentative track, kept with today's whole state
+/// and run logic but not reported, until a detection at or above it
+/// matches the track (promotion).
+const START_SCORE: f32 = 0.45;
+/// At most this many tentative tracks; past it the oldest is dropped.
+const TENTATIVES: usize = MAX_FACES;
+/// Reported plus tentative tracks.
+const TRACKS: usize = MAX_FACES + TENTATIVES;
 
 struct Track {
     id: TrackId,
@@ -71,11 +80,13 @@ struct Track {
     /// Set once a run met [`CONFIRM_SPAN`] and [`CONFIRM_DETECTIONS`];
     /// never cleared.
     confirmed: bool,
+    /// False while the track is tentative; set once, at promotion.
+    reported: bool,
 }
 
 impl Track {
     /// A track seen at `now` as `detection`, unconfirmed, starting a run.
-    fn detected(id: TrackId, detection: &Detection, now: CaptureTime) -> Track {
+    fn detected(id: TrackId, detection: &Detection, now: CaptureTime, reported: bool) -> Track {
         Track {
             id,
             rect: detection.rect(),
@@ -86,6 +97,7 @@ impl Track {
             run_detections: 1,
             misses: 0,
             confirmed: false,
+            reported,
         }
     }
 
@@ -149,9 +161,14 @@ impl FaceTracker {
             generation: None,
             last_time: None,
             next_id: 1,
-            tracks: Vec::with_capacity(MAX_FACES),
+            tracks: Vec::with_capacity(TRACKS),
             out: Vec::with_capacity(MAX_FACES),
         }
+    }
+
+    /// MEASURING (issue #38): tentative tracks alive after the last update.
+    pub fn tentatives(&self) -> usize {
+        self.tracks.iter().filter(|t| !t.reported).count()
     }
 
     /// The tracks of the frame stamped `stamp`, given its `detections`.
@@ -226,11 +243,8 @@ impl FaceTracker {
     /// update with 32 faces: small next to inference, and it needs no
     /// buffer. A sorted list of pairs would be needed only if the capacity
     /// grew far beyond 32.
-    fn associate(
-        &self,
-        detections: &[Detection],
-    ) -> ([Option<usize>; MAX_FACES], [bool; MAX_FACES]) {
-        let mut matches = [None; MAX_FACES];
+    fn associate(&self, detections: &[Detection]) -> ([Option<usize>; TRACKS], [bool; MAX_FACES]) {
+        let mut matches = [None; TRACKS];
         let mut taken = [false; MAX_FACES];
         loop {
             let mut best: Option<(usize, usize, f64)> = None;
@@ -264,29 +278,43 @@ impl FaceTracker {
         &mut self,
         now: CaptureTime,
         detections: &[Detection],
-        matches: &[Option<usize>; MAX_FACES],
+        matches: &[Option<usize>; TRACKS],
         taken: &[bool; MAX_FACES],
     ) -> Result<(), StageError> {
+        // Which detections make their track reported: at or above the bar.
+        let mut promote = [false; MAX_FACES];
+        for (promotes, detection) in promote.iter_mut().zip(detections) {
+            *promotes = detection.score() >= START_SCORE;
+        }
+        let promoted = |d: usize| promote.get(d).copied().unwrap_or(false);
+        // Reported tracks after this frame; tentatives never fail a frame.
         let kept = self
             .tracks
             .iter()
             .zip(matches)
-            .filter(|(track, link)| link.is_some() || track.held_at(now).is_some())
+            .filter(|(track, link)| match link {
+                Some(d) => track.reported || promoted(*d),
+                None => track.reported && track.held_at(now).is_some(),
+            })
+            .count();
+        let new_reported = (0..detections.len())
+            .filter(|d| !taken.get(*d).copied().unwrap_or(true) && promoted(*d))
             .count();
         let new = detections.len() - taken.iter().filter(|t| **t).count();
         let ids_left = u32::try_from(new)
             .ok()
             .and_then(|n| self.next_id.checked_add(n));
-        if kept + new > MAX_FACES || ids_left.is_none() {
+        if kept + new_reported > MAX_FACES || ids_left.is_none() {
             return Err(self.fail());
         }
         let mut links = matches
             .iter()
-            .map(|link| link.and_then(|d| detections.get(d)));
+            .map(|link| link.and_then(|d| detections.get(d).map(|det| (d, det))));
         self.tracks
             .retain_mut(|track| match links.next().flatten() {
-                Some(detection) => {
+                Some((d, detection)) => {
                     track.take(detection, now);
+                    track.reported |= promoted(d);
                     true
                 }
                 None => track.held_at(now).is_some_and(|lost_for| {
@@ -295,11 +323,23 @@ impl FaceTracker {
                     true
                 }),
             });
-        for (detection, _) in detections.iter().zip(taken).filter(|(_, used)| !**used) {
+        for (d, (detection, _)) in detections
+            .iter()
+            .zip(taken)
+            .enumerate()
+            .filter(|(_, (_, used))| !**used)
+        {
+            let id = TrackId(self.next_id);
             self.tracks
-                .push(Track::detected(TrackId(self.next_id), detection, now));
+                .push(Track::detected(id, detection, now, promoted(d)));
             // Cannot overflow: checked against `new` above.
             self.next_id += 1;
+        }
+        // The oldest tentatives go first, so tracks never exceed TRACKS.
+        while self.tracks.iter().filter(|t| !t.reported).count() > TENTATIVES {
+            if let Some(oldest) = self.tracks.iter().position(|t| !t.reported) {
+                self.tracks.remove(oldest);
+            }
         }
         Ok(())
     }
@@ -307,7 +347,7 @@ impl FaceTracker {
     /// Fills the output from the tracks.
     fn emit(&mut self) -> Result<(), StageError> {
         let (tracks, out) = (&self.tracks, &mut self.out);
-        let complete = tracks.iter().all(|track| {
+        let complete = tracks.iter().filter(|t| t.reported).all(|track| {
             FaceTrack::new(track.id, track.rect, track.score, track.observation)
                 .map(|face| out.push(face.with_confirmed(track.confirmed)))
                 .is_some()

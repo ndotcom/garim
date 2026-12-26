@@ -369,6 +369,13 @@ impl Replay {
         };
         self.policy.update(&input, &self.config, &mut self.plan);
         push_plan(&mut self.line, &self.plan);
+        // MEASURING (issue #38): tentatives alive, per line, on standard error.
+        let _ = writeln!(
+            io::stderr().lock(),
+            "{}\t{}",
+            dump.index,
+            self.tracker.tentatives()
+        );
     }
 }
 
