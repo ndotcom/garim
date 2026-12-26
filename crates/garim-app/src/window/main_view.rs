@@ -25,8 +25,10 @@
 //!   no string is built from two messages. The 다시 시도 and 카메라 설정
 //!   열기 buttons are nodes of their own, not among the frame's labels.
 //! - Of the rows' actions two are drawn: [`Action::TryAgain`], as a button
-//!   at the strip's trailing end, and [`Action::OpenCameraSettings`], on
-//!   macOS only, as the same button under the permission panel's body, the
+//!   at the strip's trailing end, and [`Action::OpenCameraSettings`], where
+//!   the system has a camera settings page
+//!   ([`crate::platform::camera_settings_page`]: macOS and Windows), as the
+//!   same button under the permission panel's body, the
 //!   three centred as one group; neither takes the focus by itself.
 //! - The notice row of Garim's own update (Windows) is drawn only while
 //!   the facts carry it, over no panel, and only where it has room between
@@ -92,7 +94,9 @@ pub(crate) const NOTICE_SKIP_ID: &str = "about-update-notice-skip";
 /// pass's picture or its placeholder, the badge, the strip (when the pass
 /// shows it), or the permission panel. The texture is drawn only when the
 /// view's picture is [`Picture::Preview`]; without one the placeholder fill
-/// is drawn. The panel's 카메라 설정 열기 is drawn on macOS only.
+/// is drawn. The panel's 카메라 설정 열기 is drawn where the system has a
+/// camera settings page ([`crate::platform::camera_settings_page`]: macOS and
+/// Windows).
 pub fn main_view(ui: &mut Ui, shown: &PassOutput, system: System, strings: &Strings) -> MainOutput {
     let palette = tokens::palette(ui.ctx().theme());
     let side = space::X4 as i8;

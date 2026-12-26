@@ -11777,16 +11777,34 @@ fn a_return_over_another_row_or_screen_sends_nothing() {
 }
 
 #[test]
-fn opening_the_picker_while_away_drops_the_trip() {
-    let (mut run, _steps, starts, _asked) = refused_on_windows();
+fn opening_the_picker_while_away_keeps_the_trip() {
+    let (mut run, steps, starts, _asked) = refused_on_windows();
     press_settings(&mut run);
     pass_with_focus(&mut run, Some(false));
     run.app.set_screen(&run.ctx, Screen::Picker);
     pass_run(&mut run);
     assert_eq!(run.app.screen, Screen::Picker);
-    run.app.set_screen(&run.ctx, Screen::Main);
     pass_with_focus(&mut run, Some(true));
-    no_more_starts(&run, &starts, 1);
+    refuse_start(&run, &steps, &starts, 2);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
+}
+
+/// The picker draws the same preview block, the panel and its button
+/// included: a press there arms the trip as on the main screen, and the
+/// return over the picker's panel sends the one retry.
+#[test]
+fn on_windows_a_press_on_the_picker_retries_on_the_return() {
+    let (mut run, steps, starts, asked) = refused_on_windows();
+    run.app.set_screen(&run.ctx, Screen::Picker);
+    press_settings(&mut run);
+    assert_eq!(run.app.screen, Screen::Picker);
+    assert_eq!(*asked.borrow(), [Address::CameraSettings]);
+    pass_with_focus(&mut run, Some(false));
+    pass_with_focus(&mut run, Some(true));
+    refuse_start(&run, &steps, &starts, 2);
+    pass_with_focus(&mut run, Some(true));
+    no_more_starts(&run, &starts, 2);
 }
 
 /// Away, a reader's start runs and the Settings screen is drawn during it:
@@ -23227,7 +23245,7 @@ fn every_visible_command_goes_through_the_one_helper() {
             "ifrestored>0{self.cleared=false;}",
             "elseifself.cleared{",
             "tracing::warn!(\"awindowwasshownbutnonewasmadeopaque\");",
-            "}}",
+            "}}else{self.settings_trip=SettingsTrip::Idle;}",
             "(self.animate_window)(visible);",
             "ctx.send_viewport_cmd(ViewportCommand::Visible",
             "(visible));}"

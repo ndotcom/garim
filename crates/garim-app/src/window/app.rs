@@ -3252,16 +3252,16 @@ impl App {
     }
 
     /// The way through the system's camera settings, after a drawn pass of
-    /// the main-like screens that drew `shown` and gave `main`. The return
-    /// is looked at before the press, so a click that brings the window back
-    /// onto the button sends the retry and arms again. On the picker, or
-    /// over a row that is neither the permission panel nor a start that
-    /// runs, the trip is dropped. It is kept while a start runs because a
-    /// reader's start can be refused while the user is still in Settings,
-    /// and the panel then comes back for the return.
+    /// the main screen or the picker (both draw the same preview block, the
+    /// panel and its button included) that drew `shown` and gave `main`. The
+    /// return is looked at before the press, so a click that brings the
+    /// window back onto the button sends the retry and arms again. Over a
+    /// row that is neither the permission panel nor a start that runs, the
+    /// trip is dropped. It is kept while a start runs because a reader's
+    /// start can be refused while the user is still in Settings, and the
+    /// panel then comes back for the return.
     fn follow_settings_trip(&mut self, shown: &PassOutput, main: &MainOutput) {
-        let on_main = self.screen == Screen::Main;
-        let panel = on_main && shown.view.action == Some(view_model::Action::OpenCameraSettings);
+        let panel = shown.view.action == Some(view_model::Action::OpenCameraSettings);
         if panel
             && self.settings_trip == SettingsTrip::Left
             && self.focused_now == Some(true)
@@ -3278,9 +3278,8 @@ impl App {
         }
         // The keeper's `Starting` reads as no loop, and a start clears the
         // failure as it begins.
-        let in_flight = on_main
-            && shown.facts.liveness == view_model::Liveness::NotStarted
-            && !shown.facts.start_failed;
+        let in_flight =
+            shown.facts.liveness == view_model::Liveness::NotStarted && !shown.facts.start_failed;
         if !panel && !in_flight {
             self.settings_trip = SettingsTrip::Idle;
         }
@@ -5521,9 +5520,6 @@ impl App {
         self.open_after_request = None;
         self.update_at_entry = None;
         self.install_at_entry = None;
-        // Here, not from the toolkit's report: a hidden window is not
-        // reported, and a close and the tray's Open can land in one pass.
-        self.settings_trip = SettingsTrip::Idle;
         self.end_outcome(false);
         self.set_window_visible(ctx, false);
         self.preview.idle(&self.keeper, Some(false));
@@ -5563,6 +5559,12 @@ impl App {
             } else if self.cleared {
                 tracing::warn!("a window was shown but none was made opaque");
             }
+        } else {
+            // Here: every way of hiding passes this way (the hide to the
+            // tray, the restart, the hand-over, the install's), a hidden
+            // window is not reported by the toolkit, and a close and the
+            // tray's Open can land in one pass.
+            self.settings_trip = SettingsTrip::Idle;
         }
         (self.animate_window)(visible);
         ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
