@@ -3045,6 +3045,268 @@ fn every_licence_page_is_checked_where_it_is_made() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+/// The `run:` key of the step that watches the lock's packages for NOTICE
+/// files (#976), and that of the step that runs the watch's unit tests.
+const NOTICE_WATCH_RUN: &str = "run: python3 -B scripts/check_notice_files.py";
+const NOTICE_TESTS_RUN: &str =
+    r#"run: '"${{ steps.py39.outputs.python-path }}" -B scripts/test_check_notice_files.py'"#;
+
+/// What in `ci.yml` would let the notice watch be skipped or fail unseen;
+/// empty when nothing would. Exactly one step runs
+/// `scripts/check_notice_files.py`: it is in the job `fmt`, its keys are
+/// only `name` and `run`, each on one line, and its `run:` is exactly
+/// [`NOTICE_WATCH_RUN`]. The job `fmt` has no job-level `if:`,
+/// `continue-on-error:`, `needs:` (so the `changes` job cannot skip it),
+/// `strategy:` or `defaults:` (whose shell could make the step pass), and
+/// `ci-ok` needs it.
+/// Exactly one step runs `scripts/test_check_notice_files.py`: it is in
+/// `model-licenses`, its `run:` is exactly [`NOTICE_TESTS_RUN`], and it has
+/// no key that [`skips`] it.
+fn notice_watch_problems(ci: &str) -> Vec<String> {
+    let ci = ci.replace("\r\n", "\n");
+    let lines: Vec<&str> = ci.lines().collect();
+    let key_name = |k: &str| {
+        let name = k.split_once(':').map_or(k, |(name, _)| name).trim();
+        name.trim_matches(['"', '\'']).to_owned()
+    };
+    let mut watches = Vec::new();
+    let mut tests = Vec::new();
+    for (job_indent, job) in workflow_jobs(&lines) {
+        for step in job_steps(job, job_indent) {
+            let keys = step_keys(step);
+            let runs = |script: &str| {
+                keys.iter()
+                    .any(|&k| key_name(k) == "run" && k.contains(script))
+            };
+            if runs("scripts/check_notice_files.py") {
+                let code_lines = step.iter().filter(|l| is_code(l)).count();
+                watches.push((job_key(job), keys.clone(), code_lines));
+            }
+            if runs("scripts/test_check_notice_files.py") {
+                tests.push((job_key(job), keys.clone()));
+            }
+        }
+    }
+    let mut problems = Vec::new();
+    match watches.as_slice() {
+        [(job, keys, code_lines)] => {
+            if *job != "fmt" {
+                problems.push(format!("the notice watch is in the job `{job}`, not `fmt`"));
+            }
+            // A deeper line would be joined to the plain value above it.
+            if *code_lines != keys.len() {
+                problems.push(format!(
+                    "the notice watch's step has {code_lines} code lines, not one per key"
+                ));
+            }
+            for &key in keys {
+                let name = key_name(key);
+                if name != "name" && name != "run" {
+                    problems.push(format!("the notice watch's step has `{key}`"));
+                } else if name == "run" && key != NOTICE_WATCH_RUN {
+                    problems.push(format!(
+                        "the notice watch runs `{key}`, not `{NOTICE_WATCH_RUN}`"
+                    ));
+                }
+            }
+        }
+        _ => problems.push(format!(
+            "{} steps run scripts/check_notice_files.py, not one",
+            watches.len()
+        )),
+    }
+    match job_by_key(&lines, "fmt") {
+        Some((at, job)) => {
+            for key in keys_at(job, at + 2) {
+                let name = key_name(key);
+                if skips(key) || ["needs", "strategy", "defaults"].contains(&name.as_str()) {
+                    problems.push(format!("the job `fmt` has `{key}`"));
+                }
+            }
+        }
+        None => problems.push("no job `fmt`".to_owned()),
+    }
+    match job_by_key(&lines, "ci-ok") {
+        Some((at, job)) => match job_needs(job, at) {
+            Some(needs) if needs.contains(&"fmt") => {}
+            needs => problems.push(format!("`ci-ok` needs {needs:?}, without `fmt`")),
+        },
+        None => problems.push("no job `ci-ok`".to_owned()),
+    }
+    match tests.as_slice() {
+        [(job, keys)] => {
+            if *job != "model-licenses" {
+                problems.push(format!(
+                    "the notice tests are in the job `{job}`, not `model-licenses`"
+                ));
+            }
+            for &key in keys {
+                if skips(key) {
+                    problems.push(format!("the notice tests' step has `{key}`"));
+                } else if key_name(key) == "run" && key != NOTICE_TESTS_RUN {
+                    problems.push(format!(
+                        "the notice tests run `{key}`, not `{NOTICE_TESTS_RUN}`"
+                    ));
+                }
+            }
+        }
+        _ => problems.push(format!(
+            "{} steps run scripts/test_check_notice_files.py, not one",
+            tests.len()
+        )),
+    }
+    problems
+}
+
+/// The NOTICE watch over the lock's packages (#976) runs on every pull
+/// request and every push to main, in a job `ci-ok` needs and nothing can
+/// skip, and its unit tests run on the oldest Python it supports.
+#[test]
+fn the_notice_watch_runs_where_no_run_skips_it() -> Result<(), Box<dyn std::error::Error>> {
+    let real = repo_lines(".github/workflows/ci.yml")?.join("\n");
+    let problems = notice_watch_problems(&real);
+    assert!(problems.is_empty(), "ci.yml: {problems:?}");
+
+    let watch = "      - name: notice files of the lock's packages\n        run: python3 -B scripts/check_notice_files.py\n";
+    let tests = r#"      - name: check_notice_files.py tests on Python 3.9
+        run: '"${{ steps.py39.outputs.python-path }}" -B scripts/test_check_notice_files.py'
+"#;
+    let ci = |fmt_extra: &str, fmt_steps: &str, licence_steps: &str, needs: &str| {
+        format!(
+            "jobs:\n  changes:\n    steps:\n      - run: true\n  fmt:\n    name: rustfmt\n{fmt_extra}    steps:\n      - run: cargo fmt --all --check\n{fmt_steps}  model-licenses:\n    steps:\n      - run: true\n{licence_steps}  ci-ok:\n    needs: {needs}\n    steps:\n      - run: true\n"
+        )
+    };
+    let needs = "[changes, fmt, model-licenses]";
+    let good = ci("", watch, tests, needs);
+    let watch_or_true = watch.replace("check_notice_files.py\n", "check_notice_files.py || true\n");
+    let tests_or_true = tests.replace(
+        "test_check_notice_files.py'",
+        "test_check_notice_files.py || true'",
+    );
+    let failing = [
+        (
+            ci("", "", &format!("{tests}{watch}"), needs),
+            "the notice watch is in the job `model-licenses`, not `fmt`",
+        ),
+        (
+            ci("", &format!("{watch}        if: always()\n"), tests, needs),
+            "the notice watch's step has `if: always()`",
+        ),
+        (
+            ci(
+                "",
+                &format!("{watch}        continue-on-error: true\n"),
+                tests,
+                needs,
+            ),
+            "the notice watch's step has `continue-on-error: true`",
+        ),
+        (
+            ci("", &watch_or_true, tests, needs),
+            "the notice watch runs `run: python3 -B scripts/check_notice_files.py || true`",
+        ),
+        (
+            ci("    needs: changes\n", watch, tests, needs),
+            "the job `fmt` has `needs: changes`",
+        ),
+        (
+            ci(
+                "    strategy:\n      matrix:\n        os: [a, b]\n",
+                watch,
+                tests,
+                needs,
+            ),
+            "the job `fmt` has `strategy:`",
+        ),
+        (
+            ci("    continue-on-error: true\n", watch, tests, needs),
+            "the job `fmt` has `continue-on-error: true`",
+        ),
+        (
+            ci("    if: false\n", watch, tests, needs),
+            "the job `fmt` has `if: false`",
+        ),
+        (
+            ci("", watch, tests, "[changes, model-licenses]"),
+            "`ci-ok` needs Some([\"changes\", \"model-licenses\"]), without `fmt`",
+        ),
+        (
+            ci("", &format!("{watch}{watch}"), tests, needs),
+            "2 steps run scripts/check_notice_files.py, not one",
+        ),
+        (
+            ci("", watch, "", needs),
+            "0 steps run scripts/test_check_notice_files.py, not one",
+        ),
+        (
+            ci("", &format!("{watch}{tests}"), "", needs),
+            "the notice tests are in the job `fmt`, not `model-licenses`",
+        ),
+        (
+            ci("", watch, &tests_or_true, needs),
+            "the notice tests run `run: '\"${{ steps.py39.outputs.python-path }}\" -B scripts/test_check_notice_files.py || true'`",
+        ),
+        (
+            ci(
+                "",
+                watch,
+                &format!("{tests}        continue-on-error: true\n"),
+                needs,
+            ),
+            "the notice tests' step has `continue-on-error: true`",
+        ),
+        // YAML joins a deeper line to a plain `run:` value.
+        (
+            ci(
+                "",
+                &watch.replace(
+                    "check_notice_files.py\n",
+                    "check_notice_files.py\n          || true\n",
+                ),
+                tests,
+                needs,
+            ),
+            "the notice watch's step has 3 code lines, not one per key",
+        ),
+        // The same continuation under a step with no `name:`.
+        (
+            ci(
+                "",
+                "      - run: python3 -B scripts/check_notice_files.py\n          || true\n",
+                tests,
+                needs,
+            ),
+            "the notice watch's step has 2 code lines, not one per key",
+        ),
+        // Inside the single quotes a continuation leaves the `run:` line
+        // without its closing quote, so the exact match refuses it.
+        (
+            ci(
+                "",
+                watch,
+                &tests.replace(
+                    "test_check_notice_files.py'\n",
+                    "test_check_notice_files.py\n          || true'\n",
+                ),
+                needs,
+            ),
+            "the notice tests run `run: '\"${{ steps.py39.outputs.python-path }}\" -B scripts/test_check_notice_files.py`",
+        ),
+        (
+            ci(
+                "    defaults:\n      run:\n        shell: bash -c 'true' {0}\n",
+                watch,
+                tests,
+                needs,
+            ),
+            "the job `fmt` has `defaults:`",
+        ),
+    ];
+    // `assert_cases` runs each case as written and with CRLF.
+    assert_cases(notice_watch_problems, &[good], &failing);
+    Ok(())
+}
+
 /// The cargo-about version every workflow pins and the one the licence
 /// check's hashes were derived for: `cargo-about@` occurs exactly four
 /// times over the given workflows, each as the whole line `tool:
