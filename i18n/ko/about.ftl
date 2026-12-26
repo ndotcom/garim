@@ -43,7 +43,7 @@ about-update-newer = 새 버전이 나왔어요: { $version } ({ $date })
 # draft (ADR-0026): not yet confirmed by the maintainer
 about-update-failed = 확인하지 못했어요
 # draft (ADR-0026): not yet confirmed by the maintainer
-about-update-releases = 릴리스 페이지 열기
+about-update-releases = 릴리스 페이지
 
 # The install of a newer version (ADR-0029). The version stands after a
 # colon, never before a particle.

@@ -1932,7 +1932,9 @@ fixed value as the camera select's guard in 7.)
   change with the last digit; the date is the release's, as the signed
   file gives it), or "확인하지 못했어요" ("Could
   not check"). With a newer version a link row appears in the form of
-  the 홈페이지 row: "릴리스 페이지 열기" ("Open the releases page"), the
+  the 홈페이지 row: "릴리스 페이지" ("Releases page"; until #985 "릴리스 페이지
+  열기", "Open the releases page", whose English was cut at the window's
+  width; wording to be reviewed by the maintainer), the
   destination shown at its end (`github.com/ndotcom/garim/releases`), so
   the user sees where they are sent before leaving Garim; it hands the
   constant `https://github.com/ndotcom/garim/releases/latest` to the

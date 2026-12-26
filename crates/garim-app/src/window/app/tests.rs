@@ -16874,11 +16874,7 @@ fn the_update_strings_are_the_specifications() {
             "확인하지 못했어요",
             "Could not check",
         ),
-        (
-            "about-update-releases",
-            "릴리스 페이지 열기",
-            "Open the releases page",
-        ),
+        ("about-update-releases", "릴리스 페이지", "Releases page"),
     ];
     for (id, ko, en) in pairs {
         assert_eq!(korean.label(id), ko, "{id}");
@@ -27955,6 +27951,119 @@ fn at_the_minimum_window_size_the_ready_at_opening_line_is_in_view() {
             assert!(rect.bottom() <= clip.bottom() + 0.5, "{case}");
         }
     }
+}
+
+/// The Version screen's `ResultShown` with a newer version, the install
+/// slot `install` and the Windows set-up line `setup_line`, on the pattern
+/// of [`at_the_minimum_window_size_the_ready_at_opening_line_is_in_view`].
+fn newer_shown(install: InstallShown, setup_line: Option<SetupLine>) -> ResultShown {
+    ResultShown {
+        look: UpdateLook::Newer {
+            version: newer_version(),
+            released: "2026-12-31".to_owned(),
+        },
+        presses: 1,
+        finished: 1,
+        live: false,
+        note: UpdateNote::Automatic,
+        install,
+        install_presses: 0,
+        install_changes: 1,
+        install_live: false,
+        leaving_note: false,
+        setup_line,
+        outcome: None,
+        cannot_update: false,
+    }
+}
+
+/// The releases row's name and address in every state that draws the row
+/// (a newer version on macOS and on Windows, Windows' "not installed"
+/// line, the by-hand failure, the last window with a known and an unknown
+/// path), in English and Korean: each is painted once, on one row, uncut.
+/// The widths and the room the row leaves the name are printed, so that a
+/// later wording can be held against the room.
+#[test]
+fn the_releases_row_shows_its_name_and_address_whole_in_english_and_korean() {
+    let mut failures: Vec<String> = Vec::new();
+    for locale in [Locale::En, Locale::Ko] {
+        let mut states: Vec<(&str, Tree, Option<String>)> = Vec::new();
+        let screens = [
+            ("S1", System::Macos, InstallShown::Nothing, None, None),
+            ("S2", System::Windows, InstallShown::Nothing, None, None),
+            // The set-up line is drawn in an install's slot, so it needs an
+            // install state: a Setup that ended without installing, as
+            // `info_view`'s `a_checking_pass_tells_nothing` draws it.
+            (
+                "S3",
+                System::Windows,
+                InstallShown::Failed(InstallRetry::Again, newer_version()),
+                Some(SetupLine::NotInstalled),
+                Some("about-setup-not-installed"),
+            ),
+            (
+                "S4",
+                System::Macos,
+                InstallShown::Failed(InstallRetry::ByHand, newer_version()),
+                None,
+                Some("about-install-failed-by-hand"),
+            ),
+        ];
+        for (state, system, install, setup_line, own) in screens {
+            let strings = Strings::for_system(locale, system);
+            let shown = newer_shown(install, setup_line);
+            let (tree, _) = shown_at_the_minimum(system, &strings, &shown);
+            let own = own.map(|id| match install {
+                InstallShown::Nothing => strings.label(id),
+                _ => strings.install_line(id, &newer_version()),
+            });
+            states.push((state, tree, own));
+        }
+        let strings = Strings::for_system(locale, System::Macos);
+        for (state, unknown) in [("S5 known", false), ("S5 unknown", true)] {
+            let ctx = themed();
+            let mut paint = |ui: &mut Ui| {
+                info_view::last_window(ui, &strings, System::Macos, unknown);
+            };
+            frame(&ctx, Vec::new(), &mut paint);
+            states.push((state, frame(&ctx, Vec::new(), &mut paint), None));
+        }
+        let name = strings.label("about-update-releases");
+        for (state, tree, own) in &states {
+            let case = format!("{locale:?} {state}");
+            if let Some(own) = own
+                && painted_texts(tree, own).is_empty()
+            {
+                failures.push(format!("{case}: the state's line {own} is not painted"));
+            }
+            let names = painted_texts(tree, &name);
+            let addresses = painted_texts(tree, info_view::RELEASES_SHOWN);
+            if let ([name_shape], [address_shape]) = (names.as_slice(), addresses.as_slice()) {
+                let name_rect = name_shape.visual_bounding_rect();
+                let address_rect = address_shape.visual_bounding_rect();
+                let room = address_rect.left() - settings_view::BODY_END - name_rect.left();
+                println!(
+                    "{case}: name {:.2}, address {:.2}, room {room:.2}",
+                    name_rect.width(),
+                    address_rect.width()
+                );
+            }
+            if names.len() != 1 {
+                failures.push(format!("{case}: {name} painted {} times", names.len()));
+            } else if names[0].galley.rows.len() != 1 || names[0].galley.elided {
+                let rows = names[0].galley.rows.len();
+                let elided = names[0].galley.elided;
+                failures.push(format!("{case}: {name}: {rows} rows, elided {elided}"));
+            }
+            if addresses.len() != 1 {
+                failures.push(format!("{case}: address painted {} times", addresses.len()));
+            } else if addresses[0].galley.elided {
+                failures.push(format!("{case}: address elided"));
+            }
+        }
+    }
+    println!("pixels per point {}", themed().pixels_per_point());
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 // What 버전 shows of a newer version's install (ADR-0029): one status line,
