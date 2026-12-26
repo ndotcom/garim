@@ -519,8 +519,10 @@ impl SegmentStage {
     /// The stage goes to the landscape model for the rest of this run, in
     /// the caller's one mailbox section and in this order: the choice
     /// falls back (first, so a matte thread woken by this section can only
-    /// read the landscape model); the waiting input is discarded (zeroed),
-    /// the report cleared, the matte thread told to drop its segmenter and
+    /// read the landscape model; the matte thread reads the choice when it
+    /// takes the drop, and frees what the slot holds); the waiting input is
+    /// discarded (zeroed), the report cleared, the matte thread told to
+    /// drop its segmenter and
     /// state, and the switch count moved, so a step in flight is not
     /// reported; the store is cleared, so its matte cannot be put. Then the
     /// own box is zeroed, the failure count restarts, the stage is open and
@@ -766,6 +768,9 @@ impl SegmentStage {
         if !self.was_on {
             return;
         }
+        // Before the mailbox section: the matte thread reads `wanted` when
+        // it takes the drop, so the off must be written before the drop can
+        // be taken.
         flags.set_wanted(false);
         (self.on, self.ask_from) = (SegmenterKind::Landscape, None);
         self.own.fill(0.0);
@@ -3831,6 +3836,52 @@ mod tests {
         rig.frames(40, Run::Find);
         assert_eq!(rig.builds.get(), builds);
         assert!(rig.stages.detector.is_none());
+    }
+
+    /// The lines of `SegmentStage::{name}`'s body in this file, read with
+    /// LF and with CRLF endings, trimmed: one list per ending.
+    fn stage_fn_lines(name: &str) -> [Vec<String>; 2] {
+        let lf = include_str!("inference.rs").replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        let head = format!("    fn {name}(");
+        [lf, crlf].map(|text| {
+            text.lines()
+                .skip_while(|line| !line.starts_with(&head))
+                .take_while(|line| *line != "    }")
+                .map(|line| line.trim().to_owned())
+                .collect()
+        })
+    }
+
+    /// Where in `lines` the first line holding `needle` is.
+    fn line_of(lines: &[String], needle: &str) -> usize {
+        lines
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("no line holds {needle:?}"))
+    }
+
+    /// The matte thread reads `wanted` when it takes the drop; `frame_off`
+    /// writes it outside the mailbox's lock, so the write must come before
+    /// the section that asks for the drop.
+    #[test]
+    fn frame_off_writes_the_want_before_it_asks_for_the_drop() {
+        for lines in stage_fn_lines("frame_off") {
+            let wanted = line_of(&lines, "flags.set_wanted(false);");
+            let asked = line_of(&lines, "link.mailbox.section(");
+            assert!(wanted < asked, "{lines:?}");
+        }
+    }
+
+    /// `fall_back`'s doc states this order; the matte thread reads the
+    /// choice when it takes the drop.
+    #[test]
+    fn fall_back_stores_the_choice_before_it_asks_for_the_drop() {
+        for lines in stage_fn_lines("fall_back") {
+            let stored = line_of(&lines, "self.store_fall_back();");
+            let asked = line_of(&lines, "desk.switch_off();");
+            assert!(stored < asked, "{lines:?}");
+        }
     }
 
     // --- The background stage's protocol, driven by hand ---
