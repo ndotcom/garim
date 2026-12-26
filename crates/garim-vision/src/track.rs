@@ -54,6 +54,11 @@ const CONFIRM_DETECTIONS: u8 = 3;
 /// Processed frames in a row without a detection that end a run: one
 /// isolated miss is bridged (as Norfair's leaky counter does), two are not.
 const MISSES_ENDING_A_RUN: u8 = 2;
+/// MEASURING PATCH (issue #38, never merged): an unmatched detection makes
+/// a track, and a confirmation run starts, only at this score or above; a
+/// matched detection continues its track and a going run at any admitted
+/// score.
+const START_SCORE: f32 = 0.45;
 
 struct Track {
     id: TrackId,
@@ -62,8 +67,10 @@ struct Track {
     last_detected: CaptureTime,
     /// How this frame saw the track.
     observation: Observation,
-    /// Capture time of the first detection of the current run.
-    run_start: CaptureTime,
+    /// Capture time of the first detection of the current run; `None`
+    /// while no run is going (ended by misses, not restarted by a detection
+    /// at [`START_SCORE`] or above).
+    run_start: Option<CaptureTime>,
     /// Detections in the current run, saturating.
     run_detections: u8,
     /// Processed frames since the last detection, saturating.
@@ -82,31 +89,36 @@ impl Track {
             score: detection.score(),
             last_detected: now,
             observation: Observation::Detected(detection.landmarks()),
-            run_start: now,
+            run_start: Some(now),
             run_detections: 1,
             misses: 0,
             confirmed: false,
         }
     }
 
-    /// Takes this frame's `detection`: extends the run, or starts a new one
-    /// after [`MISSES_ENDING_A_RUN`] misses, and confirms the track once the
-    /// run qualifies. A stamp equal to the run's start adds a detection but
-    /// no span.
+    /// Takes this frame's `detection`: extends a going run at any score;
+    /// after [`MISSES_ENDING_A_RUN`] misses the run ends, and a new one
+    /// starts only on a detection at [`START_SCORE`] or above. Confirms the
+    /// track once the run qualifies. A stamp equal to the run's start adds a
+    /// detection but no span.
     fn take(&mut self, detection: &Detection, now: CaptureTime) {
         if self.misses >= MISSES_ENDING_A_RUN {
-            self.run_start = now;
-            self.run_detections = 1;
-        } else {
+            self.run_start = None;
+        }
+        if self.run_start.is_some() {
             self.run_detections = self.run_detections.saturating_add(1);
+        } else if detection.score() >= START_SCORE {
+            self.run_start = Some(now);
+            self.run_detections = 1;
         }
         self.misses = 0;
         self.rect = detection.rect();
         self.score = detection.score();
         self.last_detected = now;
         self.observation = Observation::Detected(detection.landmarks());
-        let spanned = now
-            .checked_duration_since(self.run_start)
+        let spanned = self
+            .run_start
+            .and_then(|start| now.checked_duration_since(start))
             .is_some_and(|span| span >= CONFIRM_SPAN);
         if self.run_detections >= CONFIRM_DETECTIONS && spanned {
             self.confirmed = true;
@@ -273,7 +285,10 @@ impl FaceTracker {
             .zip(matches)
             .filter(|(track, link)| link.is_some() || track.held_at(now).is_some())
             .count();
-        let new = detections.len() - taken.iter().filter(|t| **t).count();
+        // Unmatched detections at or above the bar: the tracks this frame makes.
+        let starting =
+            |(detection, used): &(&Detection, &bool)| !**used && detection.score() >= START_SCORE;
+        let new = detections.iter().zip(taken).filter(starting).count();
         let ids_left = u32::try_from(new)
             .ok()
             .and_then(|n| self.next_id.checked_add(n));
@@ -295,7 +310,7 @@ impl FaceTracker {
                     true
                 }),
             });
-        for (detection, _) in detections.iter().zip(taken).filter(|(_, used)| !**used) {
+        for (detection, _) in detections.iter().zip(taken).filter(starting) {
             self.tracks
                 .push(Track::detected(TrackId(self.next_id), detection, now));
             // Cannot overflow: checked against `new` above.
