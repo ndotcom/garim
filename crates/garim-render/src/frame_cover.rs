@@ -195,8 +195,8 @@ impl Span {
 /// freeze and a stood frame are drawn as without the effect.
 ///
 /// A mosaic or a blur reduces detail; it is not described as hiding a face
-/// beyond that. Their strengths are provisional
-/// (<https://github.com/ndotcom/garim/issues/49>).
+/// beyond that. Their strengths are stated where they are defined
+/// (`MosaicSize::blocks_across`, and the `blur` and `region_blur` modules).
 pub struct FrameCover {
     size: FrameSize,
     /// Bytes of one row's pixels.

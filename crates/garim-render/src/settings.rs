@@ -188,13 +188,17 @@ pub enum MosaicSize {
 impl MosaicSize {
     /// Blocks across the longer side of a region.
     ///
-    /// Provisional figures (<https://github.com/ndotcom/garim/issues/49>),
-    /// from `research_notes/가림 캠 필터 공개코드 조사/
-    /// cover_artwork_and_2d_mask.md` Q3: 보통 at most about 8 blocks across
+    /// From `research_notes/가림 캠 필터 공개코드 조사/
+    /// cover_artwork_and_2d_mask.md` Q3 (the figures decided by the
+    /// coordinator under the maintainer's delegation, 2026-12-26;
+    /// `docs/roadmap.md`): 보통 at most about 8 blocks across
     /// the enlarged box, 잘게 never finer than about 12; 크게 below the about
     /// 6x7 blocks per face that McPherson et al. 2016 still identified. No
     /// mosaic hides a face from a network trained on mosaics: the same paper
-    /// identifies faces through all three.
+    /// identifies faces through all three. The count scales with the region;
+    /// deface and obs-detect, and blurcam and Webcamoid as the research note
+    /// reports them, fix a block size in pixels instead, so their mosaic
+    /// weakens as a face grows.
     pub(crate) const fn blocks_across(self) -> usize {
         match self {
             MosaicSize::Fine => 12,

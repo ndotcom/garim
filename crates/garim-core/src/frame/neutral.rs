@@ -12,9 +12,14 @@ use std::ops::Range;
 
 use super::{FrameMut, FrameSize, PixelFormat};
 
-/// Neutral fill for BGRA: B, G, R mid-grey and A opaque. The grey shade is
-/// provisional (<https://github.com/ndotcom/garim/issues/11>); tests pin
-/// these exact bytes so a change to it shows up in review.
+/// Neutral fill for BGRA: B, G, R mid-grey and A opaque. Grey, not black:
+/// black is the whole-frame cover, and the two must not look alike
+/// (ADR-0004). OBS's Windows virtual camera fills mid-grey too when it has
+/// no placeholder picture; softcam shows black before a sender sends. The
+/// window's palette (`design/tokens.json`) does not govern a camera frame.
+/// Decided by the coordinator under the maintainer's delegation,
+/// 2026-12-26 (`docs/roadmap.md`); tests pin these exact bytes so a change
+/// to them shows up in review.
 const NEUTRAL_BGRA: [u8; 4] = [0x80, 0x80, 0x80, 0xFF];
 
 /// A view whose every byte, padding included, held the neutral fill when it
