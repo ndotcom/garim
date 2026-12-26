@@ -229,8 +229,8 @@ pub(super) fn checked_live(
 /// let stamp = buffer.frame(CaptureGeneration::next(), 0, time).stamp();
 /// let person = PersonSignal::Unknown;
 /// let (face_lost, margin) = (Default::default(), Default::default());
-/// let covering = garim_core::Covering::On;
-/// let input = PolicyInput { stamp, inference: Ok(&[]), person, face_lost, margin, covering };
+/// let (covering, unreported_low) = (garim_core::Covering::On, false);
+/// let input = PolicyInput { stamp, inference: Ok(&[]), person, face_lost, margin, covering, unreported_low };
 /// let config = PolicyConfig::default();
 /// let (mut policy, mut plan, mut other) = (CoverPolicy::new(), CoverPlan::new(), CoverPlan::new());
 /// let token = policy.observe(&input, &config, &mut plan);
@@ -246,8 +246,8 @@ pub(super) fn checked_live(
 /// let stamp = buffer.frame(CaptureGeneration::next(), 0, time).stamp();
 /// let person = PersonSignal::Unknown;
 /// let (face_lost, margin) = (Default::default(), Default::default());
-/// let covering = garim_core::Covering::On;
-/// let input = PolicyInput { stamp, inference: Ok(&[]), person, face_lost, margin, covering };
+/// let (covering, unreported_low) = (garim_core::Covering::On, false);
+/// let input = PolicyInput { stamp, inference: Ok(&[]), person, face_lost, margin, covering, unreported_low };
 /// let config = PolicyConfig::default();
 /// let (mut policy, mut plan, mut other) = (CoverPolicy::new(), CoverPlan::new(), CoverPlan::new());
 /// let token = policy.observe(&input, &config, &mut plan);
@@ -263,8 +263,8 @@ pub(super) fn checked_live(
 /// let stamp = buffer.frame(CaptureGeneration::next(), 0, time).stamp();
 /// let person = PersonSignal::Unknown;
 /// let (face_lost, margin) = (Default::default(), Default::default());
-/// let covering = garim_core::Covering::On;
-/// let input = PolicyInput { stamp, inference: Ok(&[]), person, face_lost, margin, covering };
+/// let (covering, unreported_low) = (garim_core::Covering::On, false);
+/// let input = PolicyInput { stamp, inference: Ok(&[]), person, face_lost, margin, covering, unreported_low };
 /// let config = PolicyConfig::default();
 /// let (mut policy, mut plan, mut other) = (CoverPolicy::new(), CoverPlan::new(), CoverPlan::new());
 /// let token = policy.observe(&input, &config, &mut plan);
@@ -281,8 +281,8 @@ pub(super) fn checked_live(
 /// let stamp = buffer.frame(CaptureGeneration::next(), 0, time).stamp();
 /// let person = PersonSignal::Unknown;
 /// let (face_lost, margin) = (Default::default(), Default::default());
-/// let covering = garim_core::Covering::On;
-/// let input = PolicyInput { stamp, inference: Ok(&[]), person, face_lost, margin, covering };
+/// let (covering, unreported_low) = (garim_core::Covering::On, false);
+/// let input = PolicyInput { stamp, inference: Ok(&[]), person, face_lost, margin, covering, unreported_low };
 /// let config = PolicyConfig::default();
 /// let (mut policy, mut plan, mut other) = (CoverPolicy::new(), CoverPlan::new(), CoverPlan::new());
 /// let token = policy.observe(&input, &config, &mut plan);
@@ -760,7 +760,8 @@ impl CoverPolicy {
     /// when one was given and the region was kept), so a mask is drawn
     /// over any blurred region it overlaps; no region for a record that does
     /// not count (a trusted face is confirmed, so never one), and the plan
-    /// is marked as never kept for the freeze while such a record is alive.
+    /// is marked as never kept for the freeze while such a record is alive
+    /// or within a grace period of an unreported low detection (#38).
     /// A plan left with no region, or with a region that has no draw
     /// choice, is `Neutral`.
     fn fill_masked(
@@ -787,7 +788,7 @@ impl CoverPolicy {
                 push(plan, region.map(|r| r.with_draw(RegionDraw::Blur)));
             }
         }
-        if self.not_for_freeze() {
+        if self.not_for_freeze(now, frame.grace) {
             plan.set_not_for_freeze();
         }
         for (track, landmarks) in detected(frame.tracks) {

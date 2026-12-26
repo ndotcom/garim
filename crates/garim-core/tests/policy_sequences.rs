@@ -291,6 +291,7 @@ fn ledger_rejects_a_refused_plan() {
         face_lost: step.face_lost,
         margin: step.margin,
         covering: Covering::On,
+        unreported_low: false,
     };
     let config = PolicyConfig::default();
     assert_eq!(
@@ -517,6 +518,7 @@ fn jittered_boxes_stay_covered_under_snug_for_every_face_from_16_to_200_px() {
                 face_lost: step.face_lost,
                 margin: step.margin,
                 covering: Covering::On,
+                unreported_low: false,
             };
             policy.update(&input, &PolicyConfig::default(), &mut plan);
             let inside = plan

@@ -217,7 +217,9 @@ pub struct CoverPlan {
     mask_light: f32,
     /// `false` for a `Covered` or `Holding` plan made while the policy holds
     /// a record that does not count (ADR-0004's second amendment of
-    /// 2026-12-20), detected or within its grace: such a frame is never kept
+    /// 2026-12-20), detected or within its grace, or while a detection under
+    /// the tracker's start bar had no reported track, in that frame or
+    /// within one grace period before it (#38): such a frame is never kept
     /// for "the last covered frame held still". `true` from `begin` on;
     /// other plans are never kept for the freeze and are not marked.
     may_freeze: bool,
@@ -285,8 +287,10 @@ impl CoverPlan {
     }
 
     /// Marks the plan as one that is never kept for "the last covered frame
-    /// held still": the policy holds a record that does not count. Until the
-    /// next `begin`.
+    /// held still": the policy holds a record that does not count, or a
+    /// detection under the tracker's start bar had no reported track in this
+    /// frame or within one grace period before it (#38). Until the next
+    /// `begin`.
     pub(crate) fn set_not_for_freeze(&mut self) {
         self.may_freeze = false;
     }

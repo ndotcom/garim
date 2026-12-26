@@ -68,6 +68,7 @@ impl Run {
             face_lost: FaceLostSetting::default(),
             margin: CoverMargin::default(),
             covering: Covering::On,
+            unreported_low: false,
         };
         let token = self.policy.observe(&input, &self.config, &mut self.plan);
         let targets = token.targets();

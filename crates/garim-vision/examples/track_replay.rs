@@ -366,6 +366,11 @@ impl Replay {
             face_lost: FaceLostSetting::default(),
             margin: CoverMargin::default(),
             covering: Covering::On,
+            // On purpose, not the tracker's bit: this replay checks the
+            // tracker against figures measured without the policy's use of
+            // it (#38); that use is proved by the policy's and the
+            // pipeline's tests.
+            unreported_low: false,
         };
         self.policy.update(&input, &self.config, &mut self.plan);
         push_plan(&mut self.line, &self.plan);
