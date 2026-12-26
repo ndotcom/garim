@@ -43,24 +43,32 @@ that crate's package. Where no text of the licence shown for a crate was found
 there, cargo-about shows that licence's standard text, which has no copyright
 line of the crate's own. The page therefore lists every crate with its authors
 as its manifest gives them, and says so in a sentence at its top.
-`about.toml` points cargo-about at the notice of seven crate versions it
-would otherwise show with the bare standard text: `dpi` and
-`minisign-verify`, whose packaged licence files it does not match to their
-licence by itself; and five whose text is not in the package (the older
-versions of `objc2`, `block2`, `objc-sys`, `objc2-app-kit` and
-`objc2-foundation`, whose `LICENSE.txt` is in their repository at the
-package's own commit).
+`about.toml` points cargo-about at the notice of two crate versions it would
+otherwise show with the bare standard text: `dpi` and `minisign-verify`, whose
+packaged licence files it does not match to their licence by itself.
+
+The crates of https://github.com/madsmtm/objc2 carry no licence file in their
+packages. For the five older versions in the lock (`objc2` 0.5.3, `block2`
+0.5.1, `objc-sys` 0.3.5, `objc2-app-kit` 0.2.2, `objc2-foundation` 0.2.2) the
+repository held `LICENSE.txt` at each package's own commit: the MIT licence
+with the notice "Copyright (c) Steven Sheldon" (SHA-256
+`e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5`), whose
+text, compared word by word on 2026-12-27, differs from the standard MIT text
+in that line only, line breaks aside. The page shows them under the standard
+MIT text with their authors, and a note at its top gives that notice and names
+these versions as the ones it belongs to. (Until #986 the page was made by
+fetching that file for them at build time; a fetch that failed left them
+without their notice and failed the page's check.)
 
 Five crate versions carry no notice file at all at their released commit:
 `block2` 0.6.2, `objc2` 0.6.5, `objc2-encode` 4.1.0 and `objc2-foundation`
-0.3.2 (https://github.com/madsmtm/objc2) and `dispatch` 0.2.0. For them the
-page shows the standard MIT text and their authors. For the four from
-madsmtm/objc2 it also quotes the notice that repository carried until
-2025-01-22, "Copyright (c) Steven Sheldon", labelled as that, because the
-later releases descend from code published under it. No copyright line is
-made up for a crate that states none. `plotters`, `plotters-backend` and
-`plotters-svg` 0.3.7 are listed with the standard text too; they are a
-development dependency's and are in no package.
+0.3.2 (the same repository) and `dispatch` 0.2.0. For them the page shows the
+standard MIT text and their authors. For the four from madsmtm/objc2 the same
+note reproduces the older notice, labelled as that, because the later releases
+descend from code published under it. No copyright line is made up for a crate
+that states none. `plotters`, `plotters-backend` and `plotters-svg` 0.3.7 are
+listed with the standard text too; they are a development dependency's and
+are in no package.
 
 `scripts/check_licence_page.py` checks every generated page in the job that
 made it (`docs/release.md`, "The licence page's check").

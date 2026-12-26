@@ -8,12 +8,15 @@ loses the crate's copyright line. This script reads a page made from
 Garim's `about.hbs` and fails unless:
 
   (0) every licence id on the page is in CHECKED_IDS or UNCHECKED_IDS;
-  (i) every version in CLARIFIED is on the page, under an entry of its
-      licence whose text holds its copyright holder (dpi also under exactly
-      one Apache-2.0 entry and one MIT entry);
+  (i) every version in CLARIFIED (about.toml clarifies it to a file in its
+      package) is on the page, under an entry of its licence whose text
+      holds its copyright holder (dpi also under exactly one Apache-2.0
+      entry and one MIT entry);
   (ii) under the standard text of a CHECKED_IDS licence no crate version is
-       listed except those in NO_NOTICE, and each of those is listed so;
+       listed except those in NO_NOTICE and SHELDON_NOTICE_IN_REPO, and each of
+       those is listed so;
   (iii) both NOTE_SENTENCES are on the page (whitespace runs read as one);
+        the second names exactly the versions in SHELDON_NOTICE_IN_REPO;
   (iv) every crate line carries its authors.
 
     python3 -B scripts/check_licence_page.py THIRD_PARTY_LICENSES.html
@@ -90,14 +93,9 @@ UNCHECKED_IDS = {
     "GPL-3.0-or-later": "the text is the licence",
 }
 
-# The crate versions about.toml clarifies to a file with their notice:
-# (name, version, licence id, a holder the entry's text must hold).
+# The crate versions about.toml clarifies to a file in their package with
+# their notice: (name, version, licence id, a holder the entry's text must hold).
 CLARIFIED = (
-    ("objc2", "0.5.3", "MIT", "Steven Sheldon"),
-    ("block2", "0.5.1", "MIT", "Steven Sheldon"),
-    ("objc-sys", "0.3.5", "MIT", "Steven Sheldon"),
-    ("objc2-app-kit", "0.2.2", "MIT", "Steven Sheldon"),
-    ("objc2-foundation", "0.2.2", "MIT", "Steven Sheldon"),
     ("minisign-verify", "0.3.2", "MIT", "Frank Denis"),
     ("dpi", "0.1.2", "MIT", "Jorge Aparicio"),
 )
@@ -118,16 +116,43 @@ NO_NOTICE = {
     ("plotters-svg", "0.3.7"): "not shipped: a dev-dependency's chain",
 }
 
+# The madsmtm/objc2 crate versions whose notice, "Copyright (c) Steven
+# Sheldon", is in their repository, not in their package, allowed under the
+# standard MIT text like NO_NOTICE. about.hbs's second note quotes that
+# notice and must name exactly these, in this order (NOTE_SENTENCES is built
+# from this dict). Only crates of that repository belong here: the note
+# gives each the same notice.
+SHELDON_IN_REPO = (
+    "the notice is in the repository (madsmtm/objc2) at the package's commit, not in the "
+    "package; quoted in the page's note"
+)
+SHELDON_NOTICE_IN_REPO = {
+    ("objc2", "0.5.3"): SHELDON_IN_REPO,
+    ("block2", "0.5.1"): SHELDON_IN_REPO,
+    ("objc-sys", "0.3.5"): SHELDON_IN_REPO,
+    ("objc2-app-kit", "0.2.2"): SHELDON_IN_REPO,
+    ("objc2-foundation", "0.2.2"): SHELDON_IN_REPO,
+}
+
+OBJC2_NOTE_HEAD = (
+    "The crates objc2, block2, objc-sys, objc2-app-kit, objc2-encode and objc2-foundation "
+    "come from https://github.com/madsmtm/objc2. Their packages carry no licence file. "
+    "Until 2025-01-22 that repository's LICENSE.txt was the MIT licence with the notice "
+    '"Copyright (c) Steven Sheldon": that is the notice of the older releases listed here ('
+)
+OBJC2_NOTE_TAIL = (
+    "), and it is reproduced here also for the code the later releases inherited. The "
+    "licence of the later releases is stated in LICENSE.md of that repository."
+)
+
 # The two paragraphs about.hbs adds below the page's introduction.
 NOTE_SENTENCES = (
     "Where no text of the licence shown for a crate was found in that crate's package, "
     "that licence's standard text is shown; every crate is listed with its authors as "
     "its own manifest gives them.",
-    "The crates objc2, block2, objc2-encode and objc2-foundation come from "
-    "https://github.com/madsmtm/objc2: until 2025-01-22 that repository carried the MIT "
-    'licence with the notice "Copyright (c) Steven Sheldon"; it is reproduced here for '
-    "the code the later releases of these four inherited. Their licence is stated in "
-    "LICENSE.md of that repository.",
+    OBJC2_NOTE_HEAD
+    + ", ".join(f"{name} {version}" for name, version in SHELDON_NOTICE_IN_REPO)
+    + OBJC2_NOTE_TAIL,
 )
 
 ENTRY_START = '<li class="license">'
@@ -183,9 +208,9 @@ def clarified_problems(entries):
         if not any(i == licence_id and holder in t for i, t in under):
             ids = ", ".join(sorted({i for i, _ in under}))
             problems.append(
-                f"{name} {version} is under {ids} without '{holder}' in its text: did "
-                "cargo-about fail to fetch its clarification (see its WARN lines)? Re-run "
-                "the job; if it repeats, the clarification no longer applies."
+                f"{name} {version} is under {ids} without '{holder}' in its text: the "
+                "clarification in about.toml no longer matches the file in its package (the "
+                "file or its hash changed)"
             )
     for licence_id in ("Apache-2.0", "MIT"):
         count = sum(1 for i, _, crates, _ in entries if i == licence_id and DPI_APACHE in crates)
@@ -197,6 +222,7 @@ def clarified_problems(entries):
 def standard_text_problems(entries):
     problems = []
     standard = set()
+    allowed = {**NO_NOTICE, **SHELDON_NOTICE_IN_REPO}
     for licence_id, text, crates, _ in entries:
         if licence_id not in CHECKED_IDS:
             continue
@@ -204,19 +230,24 @@ def standard_text_problems(entries):
             continue
         for crate in crates:
             standard.add(crate)
-            if crate not in NO_NOTICE:
+            if crate not in allowed:
                 problems.append(
                     f"{crate[0]} {crate[1]} is under the standard {licence_id} text, with no "
-                    "notice of its own: clarify it in about.toml or add it to NO_NOTICE with "
-                    "the reason"
+                    "notice of its own: clarify it in about.toml or add it to NO_NOTICE or "
+                    "SHELDON_NOTICE_IN_REPO with the reason"
                 )
-    for name, version in NO_NOTICE:
-        if (name, version) not in standard:
-            problems.append(
-                f"{name} {version} is listed in NO_NOTICE but is not under a checked "
-                "licence's standard text (it has a notice now, or left the lock): update "
-                "the list"
-            )
+    lists = (
+        ("NO_NOTICE", NO_NOTICE, ""),
+        ("SHELDON_NOTICE_IN_REPO", SHELDON_NOTICE_IN_REPO, ", and the page's note"),
+    )
+    for listed, versions, also in lists:
+        for name, version in versions:
+            if (name, version) not in standard:
+                problems.append(
+                    f"{name} {version} is listed in {listed} but is not under a checked "
+                    "licence's standard text (it has a notice now, or left the lock): update "
+                    f"the list{also}"
+                )
     return problems
 
 

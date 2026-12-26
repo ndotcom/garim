@@ -95,30 +95,26 @@ def page(entries, notes=None, crlf=False):
 
 
 AUTHORS = ["A. Author <a@example.org>"]
-SHELDON = "MIT License\n\nCopyright (c) Steven Sheldon\n\nPermission is hereby granted...\n"
+MADEUP = "MIT License\n\nCopyright (c) 2022 Made Up\n\nPermission is hereby granted...\n"
 DENIS = "Copyright (c) 2019-2026 Frank Denis\n\nPermission is hereby granted...\n"
 APARICIO = "    Copyright (c) 2018 Jorge Aparicio\n\nPermission is hereby granted...\n"
 OWN_MIT = "Copyright (c) 2020 Someone\n\nPermission is hereby granted...\n"
-OBJC_FAMILY = [
-    ("block2", "0.5.1"),
-    ("objc-sys", "0.3.5"),
-    ("objc2", "0.5.3"),
-    ("objc2-app-kit", "0.2.2"),
-    ("objc2-foundation", "0.2.2"),
-]
+HBS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "about.hbs")
 
 
 def good_entries():
-    """Entries of a page that passes: the clarified versions with their
-    holders, the eight without a notice under the standard MIT text, dpi
-    under one Apache-2.0 and one MIT entry, and a standard Apache-2.0 entry."""
-    no_notice = [(n, v, AUTHORS) for n, v in check.NO_NOTICE]
+    """Entries of a page that passes: a crate under an MIT text with its
+    own notice, the clarified versions with their holders, the versions of
+    NO_NOTICE and SHELDON_NOTICE_IN_REPO under the standard MIT text, dpi under one
+    Apache-2.0 and one MIT entry, and a standard Apache-2.0 entry. Tests
+    write into these positions, so their order stays."""
+    standard = [(n, v, AUTHORS) for n, v in {**check.NO_NOTICE, **check.SHELDON_NOTICE_IN_REPO}]
     return [
         ("Apache-2.0", "Apache License\nVersion 2.0\n", [("dpi", "0.1.2", []), ("ab", "1.0.0", AUTHORS)]),
-        ("MIT", SHELDON, [(n, v, AUTHORS) for n, v in OBJC_FAMILY]),
+        ("MIT", MADEUP, [("madeup", "1.0.0", AUTHORS)]),
         ("MIT", DENIS, [("minisign-verify", "0.3.2", ["Frank Denis <x@example.org>"])]),
         ("MIT", APARICIO, [("dpi", "0.1.2", [])]),
-        ("MIT", standard_text("MIT"), no_notice),
+        ("MIT", standard_text("MIT"), standard),
         ("MIT", OWN_MIT, [("own", "2.0.0", AUTHORS)]),
     ]
 
@@ -167,19 +163,83 @@ class CheckLicencePageTest(unittest.TestCase):
         entries[2] = ("MIT", DENIS, [("minisign-verify", "0.3.3", AUTHORS)])
         self.assert_fails(page(entries), "minisign-verify 0.3.2 is not on the page (lock bump? update the table)")
 
-    def test_two_versions_of_one_name_are_told_apart(self):
+    def test_a_clarified_mismatch_says_what_to_do(self):
         entries = good_entries()
+        entries[2] = ("MIT", OWN_MIT, [("minisign-verify", "0.3.2", AUTHORS)])
+        problems = check.check_page(page(entries))
+        self.assert_fails(
+            page(entries),
+            "minisign-verify 0.3.2 is under MIT without 'Frank Denis' in its text: the clarification "
+            "in about.toml no longer matches the file in its package (the file or its hash changed)",
+        )
+        self.assertFalse(any("Re-run" in p or "fetch" in p for p in problems), problems)
+
+    def test_two_versions_of_one_name_are_told_apart(self):
+        # objc2 0.5.3 (SHELDON_NOTICE_IN_REPO) and 0.6.5 (NO_NOTICE) sit in one standard
+        # MIT entry; dropping either from the page fails on that one alone.
+        self.assertIn(("objc2", "0.5.3"), check.SHELDON_NOTICE_IN_REPO)
         self.assertIn(("objc2", "0.6.5"), check.NO_NOTICE)
-        self.assertEqual(check.check_page(page(entries)), [])
-        # objc2 0.5.3 under the standard text, and 0.6.5 with the notice: both wrong.
-        family = [(n, v, AUTHORS) for n, v in OBJC_FAMILY if n != "objc2"]
-        no_notice = [(n, v, AUTHORS) for n, v in check.NO_NOTICE if n != "objc2"]
-        entries[1] = ("MIT", SHELDON, family + [("objc2", "0.6.5", AUTHORS)])
-        entries[4] = ("MIT", standard_text("MIT"), no_notice + [("objc2", "0.5.3", AUTHORS)])
-        text = page(entries)
-        self.assert_fails(text, "objc2 0.5.3 is under MIT without 'Steven Sheldon'")
-        self.assert_fails(text, "objc2 0.5.3 is under the standard MIT text")
-        self.assert_fails(text, "objc2 0.6.5 is listed in NO_NOTICE but is not under")
+        self.assertEqual(check.check_page(page(good_entries())), [])
+        for gone, kept, listed in (("0.5.3", "0.6.5", "SHELDON_NOTICE_IN_REPO"), ("0.6.5", "0.5.3", "NO_NOTICE")):
+            with self.subTest(gone=gone):
+                entries = good_entries()
+                entries[4] = (entries[4][0], entries[4][1], [c for c in entries[4][2] if c[:2] != ("objc2", gone)])
+                problems = check.check_page(page(entries))
+                self.assert_fails(page(entries), f"objc2 {gone} is listed in {listed} but is not under")
+                self.assertTrue(all(f"objc2 {gone}" in p for p in problems), problems)
+                self.assertFalse(any(f"objc2 {kept}" in p for p in problems), problems)
+
+    def test_a_notice_in_repo_version_that_gets_its_own_text_fails(self):
+        entries = good_entries()
+        entries[4] = (entries[4][0], entries[4][1], [c for c in entries[4][2] if c[:2] != ("objc2", "0.5.3")])
+        entries[5] = ("MIT", OWN_MIT, [("own", "2.0.0", AUTHORS), ("objc2", "0.5.3", AUTHORS)])
+        self.assert_fails(
+            page(entries),
+            "objc2 0.5.3 is listed in SHELDON_NOTICE_IN_REPO but is not under a checked licence's standard text",
+        )
+        self.assert_fails(page(entries), ": update the list, and the page's note")
+
+    def test_the_note_names_exactly_the_versions_in_notice_in_repo(self):
+        note = check.NOTE_SENTENCES[1]
+        self.assertEqual(note.count("listed here ("), 1)
+        inside = note.split("listed here (", 1)[1].split("),", 1)[0]
+        self.assertEqual(inside, ", ".join(f"{n} {v}" for n, v in check.SHELDON_NOTICE_IN_REPO))
+        self.assertEqual(
+            inside, "objc2 0.5.3, block2 0.5.1, objc-sys 0.3.5, objc2-app-kit 0.2.2, objc2-foundation 0.2.2"
+        )
+        for name, version in check.SHELDON_NOTICE_IN_REPO:
+            self.assertEqual(note.count(f"{name} {version}"), 1, (name, version))
+
+    def test_a_note_naming_another_version_fails(self):
+        wrong = check.NOTE_SENTENCES[1].replace("objc2 0.5.3", "objc2 0.5.4")
+        self.assertNotEqual(wrong, check.NOTE_SENTENCES[1])
+        notes = [check.NOTE_SENTENCES[0], wrong]
+        self.assert_fails(page(good_entries(), notes), "the note is missing: The crates objc2")
+
+    def test_the_template_carries_every_note(self):
+        with open(HBS, encoding="utf-8") as handle:
+            template = " ".join(handle.read().split())
+        self.assertEqual(template.count('class="note"'), len(check.NOTE_SENTENCES))
+        for sentence in check.NOTE_SENTENCES:
+            with self.subTest(sentence=sentence[:20]):
+                self.assertIn(" ".join(sentence.split()), template)
+
+    def test_every_listed_crate_is_named_in_the_note_and_none_else_is(self):
+        # The note gives Steven Sheldon's notice to the madsmtm/objc2 crates it
+        # names: a crate of another repository must not reach that list, and a
+        # name that has left both lists must not stay in the note.
+        head = check.OBJC2_NOTE_HEAD
+        named = head.split("The crates ", 1)[1].split(" come from", 1)[0]
+        names = [n.strip() for n in named.replace(" and ", ", ").split(",")]
+        self.assertEqual(len(names), len(set(names)), names)
+        sheldon = {n for n, _ in check.SHELDON_NOTICE_IN_REPO}
+        no_notice = {n for n, _ in check.NO_NOTICE}
+        self.assertLessEqual(sheldon, set(names))
+        for name in names:
+            self.assertIn(name, sheldon | no_notice, name)
+
+    def test_no_notice_and_notice_in_repo_share_no_version(self):
+        self.assertEqual(set(check.NO_NOTICE) & set(check.SHELDON_NOTICE_IN_REPO), set())
 
     def test_dpi_under_two_mit_entries_fails(self):
         entries = good_entries()
@@ -203,9 +263,11 @@ class CheckLicencePageTest(unittest.TestCase):
 
     def test_a_no_notice_crate_that_now_has_a_notice_fails(self):
         entries = good_entries()
-        entries[4] = ("MIT", standard_text("MIT"), [(n, v, AUTHORS) for n, v in check.NO_NOTICE if n != "dispatch"])
+        entries[4] = (entries[4][0], entries[4][1], [c for c in entries[4][2] if c[0] != "dispatch"])
         entries[5] = ("MIT", OWN_MIT, [("own", "2.0.0", AUTHORS), ("dispatch", "0.2.0", AUTHORS)])
-        self.assert_fails(page(entries), "dispatch 0.2.0 is listed in NO_NOTICE but is not under")
+        problems = check.check_page(page(entries))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("dispatch 0.2.0 is listed in NO_NOTICE but is not under", problems[0])
 
     def test_every_checked_id_fails_on_its_standard_text(self):
         for licence_id in check.CHECKED_IDS:
