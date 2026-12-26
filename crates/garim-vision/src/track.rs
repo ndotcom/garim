@@ -54,6 +54,9 @@ const CONFIRM_DETECTIONS: u8 = 3;
 /// Processed frames in a row without a detection that end a run: one
 /// isolated miss is bridged (as Norfair's leaky counter does), two are not.
 const MISSES_ENDING_A_RUN: u8 = 2;
+/// MEASURING PATCH V1 (issue #38, never merged): an unmatched detection
+/// makes a track only at this score or above; runs are as on main.
+const START_SCORE: f32 = 0.45;
 
 struct Track {
     id: TrackId,
@@ -273,7 +276,10 @@ impl FaceTracker {
             .zip(matches)
             .filter(|(track, link)| link.is_some() || track.held_at(now).is_some())
             .count();
-        let new = detections.len() - taken.iter().filter(|t| **t).count();
+        // Unmatched detections at or above the bar: the tracks this frame makes.
+        let starting =
+            |(detection, used): &(&Detection, &bool)| !**used && detection.score() >= START_SCORE;
+        let new = detections.iter().zip(taken).filter(starting).count();
         let ids_left = u32::try_from(new)
             .ok()
             .and_then(|n| self.next_id.checked_add(n));
@@ -295,7 +301,7 @@ impl FaceTracker {
                     true
                 }),
             });
-        for (detection, _) in detections.iter().zip(taken).filter(|(_, used)| !**used) {
+        for (detection, _) in detections.iter().zip(taken).filter(starting) {
             self.tracks
                 .push(Track::detected(TrackId(self.next_id), detection, now));
             // Cannot overflow: checked against `new` above.
