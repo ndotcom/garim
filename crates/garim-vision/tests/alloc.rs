@@ -40,8 +40,8 @@ use garim_core::{
 use garim_vision::hooks::{FaceSpec, Stages, eye_distances, plausible_face};
 use garim_vision::runtime::onnx_runtime;
 use garim_vision::{
-    DetectionRule, FaceTracker, Followed, LandmarkCrop, LandmarkFollower, Landmarker, MAX_FOLLOWED,
-    face_pose, five_point_error, mask_ready, skin_slope, yaw_against_ray,
+    Detection, DetectionRule, FaceTracker, Followed, LandmarkCrop, LandmarkFollower, Landmarker,
+    MAX_FOLLOWED, face_pose, five_point_error, mask_ready, skin_slope, yaw_against_ray,
 };
 
 /// Not counting.
@@ -188,6 +188,61 @@ fn detect_and_track_do_not_allocate_after_warm_up() {
         assert_eq!(around, (0, 0), "detect outside the run");
         assert_eq!(inside, ORT_PER_RUN, "the run");
     }
+}
+
+/// `count` 100 px detections scoring `score`, 200 px apart from (`x`, `y`).
+fn detection_row(count: usize, x: i32, y: i32, score: f32) -> Vec<Detection> {
+    let point = LandmarkPoint { x: 0, y: 0 };
+    let landmarks = FaceLandmarks {
+        right_eye: point,
+        left_eye: point,
+        nose_tip: point,
+        mouth_right: point,
+        mouth_left: point,
+    };
+    (0..count)
+        .map(|i| {
+            let rect = PixelRect {
+                x: x + 200 * i as i32,
+                y,
+                width: 100,
+                height: 100,
+            };
+            Detection::new(rect, score, landmarks).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn tracker_with_tentatives_at_the_bound_allocates_nothing() {
+    // 16 reported tracks and 32 tentative ones, all held; then 32 new
+    // detections, half at the start bar and half under it, so every new
+    // tentative track first drops one: the tracker's vector at its bound.
+    let grey = uniform(128, (64, 64));
+    let mut tracker = FaceTracker::new();
+    let mut first = detection_row(16, 0, 0, 0.9);
+    first.extend(detection_row(16, 0, 1000, 0.35));
+    assert_eq!(
+        tracker
+            .update(frame_at(&grey, 0).stamp(), &first)
+            .map(<[_]>::len),
+        Ok(16)
+    );
+    let more = detection_row(16, 0, 2000, 0.35);
+    assert_eq!(
+        tracker
+            .update(frame_at(&grey, 33).stamp(), &more)
+            .map(<[_]>::len),
+        Ok(16)
+    );
+    let mut last = detection_row(16, 0, 3000, 0.9);
+    last.extend(detection_row(16, 0, 4000, 0.35));
+    let [around, _] = allocations_in(|| {
+        let tracks = tracker.update(frame_at(&grey, 66).stamp(), &last);
+        assert_eq!(tracks.map(<[_]>::len), Ok(32));
+        assert!(tracker.unreported_low());
+    });
+    assert_eq!(around, (0, 0), "the tracker at its bound");
 }
 
 /// Measured with `ort` 2.0.0-rc.15 and two pre-allocated outputs (the third

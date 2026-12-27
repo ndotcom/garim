@@ -93,6 +93,8 @@ struct Rig {
     face_lost: FaceLostSetting,
     margin: CoverMargin,
     covering: Covering,
+    /// The tracker's bit for the next frame (`PolicyInput::unreported_low`).
+    unreported_low: bool,
 }
 
 impl Rig {
@@ -112,6 +114,7 @@ impl Rig {
             face_lost: FaceLostSetting::default(),
             margin: CoverMargin::default(),
             covering: Covering::On,
+            unreported_low: false,
         }
     }
 
@@ -136,6 +139,7 @@ impl Rig {
             face_lost: self.face_lost,
             margin: self.margin,
             covering: self.covering,
+            unreported_low: self.unreported_low,
         };
         let output = self
             .policy
@@ -1412,6 +1416,7 @@ fn run_events(size: FrameSize, events: &[Event], mut check: impl FnMut(&Judged<'
             face_lost,
             margin,
             covering: Covering::On,
+            unreported_low: false,
         };
         let output = policy.update(&input, &PolicyConfig::default(), &mut plan);
         assert_eq!(output, plan.policy());
@@ -1722,6 +1727,7 @@ fn a_neutral_window_that_would_overflow_the_time_stays_neutral() {
             face_lost: FaceLostSetting::ShowAsIs,
             margin: CoverMargin::Generous,
             covering: Covering::On,
+            unreported_low: false,
         };
         let config = PolicyConfig::default();
         let output = rig.policy.update(&input, &config, &mut rig.plan);
@@ -2898,6 +2904,169 @@ fn a_not_covering_plan_carries_no_region_and_no_stand() {
         (on, off),
         (PolicyOutput::Neutral, PolicyOutput::NotCovering)
     );
+}
+
+// The tracker's bit for a detection under its start bar that no reported
+// track holds (#38). Such a detection has no track here: it makes no record
+// and no region; it keeps the frame and one grace period after it from the
+// freeze, and ends the start-up wait as a detected face that does not count
+// does.
+
+fn stage_error(stage: Stage) -> StageError {
+    StageError {
+        stage,
+        recovery: Recovery::Retry,
+    }
+}
+
+/// The capture time the policy keeps for the bit, if any.
+fn unreported_low_at(rig: &Rig) -> Option<CaptureTime> {
+    rig.policy.run.and_then(|run| run.unreported_low_at)
+}
+
+#[test]
+fn unreported_low_keeps_the_frame_and_one_grace_from_the_freeze() {
+    let mut rig = Rig::new();
+    let face = [seen(1, face_at(100))];
+    rig.unreported_low = true;
+    assert_eq!(rig.step(0, &face), PolicyOutput::Covered);
+    assert!(!rig.plan.may_freeze(), "the frame with the bit");
+    rig.unreported_low = false;
+    assert_eq!(rig.step(GRACE, &face), PolicyOutput::Covered);
+    assert!(!rig.plan.may_freeze(), "at the end of the grace");
+    assert_eq!(rig.step(GRACE + 1, &face), PolicyOutput::Covered);
+    assert!(rig.plan.may_freeze(), "past the grace");
+}
+
+#[test]
+fn unreported_low_is_not_cleared_by_a_capture_silence_covering_off_or_a_style_change() {
+    let face = [seen(1, face_at(100))];
+    let mut rig = Rig::new();
+    rig.unreported_low = true;
+    rig.step(0, &face);
+    rig.unreported_low = false;
+    rig.policy.capture_silence(&mut rig.plan);
+    assert_eq!(rig.step(GRACE, &face), PolicyOutput::Covered);
+    assert!(!rig.plan.may_freeze(), "after a capture silence");
+
+    let mut rig = Rig::new();
+    rig.unreported_low = true;
+    rig.step(0, &face);
+    rig.unreported_low = false;
+    rig.covering = Covering::Off;
+    assert_eq!(rig.step(100, &face), PolicyOutput::NotCovering);
+    rig.covering = Covering::On;
+    assert_eq!(rig.step(GRACE, &face), PolicyOutput::Covered);
+    assert!(!rig.plan.may_freeze(), "after covering off and on");
+
+    // Taken without the health-mask style, read under it.
+    let mut masked = hold::MaskRig::new();
+    masked.rig.unreported_low = true;
+    masked.rig.step(0, &face);
+    masked.rig.unreported_low = false;
+    let not_ready = |targets: [Option<TrackId>; 2]| {
+        let entry = |track| LandmarkTarget {
+            track,
+            ready: false,
+            ready_to_start: false,
+        };
+        Ok(MaskReadiness {
+            targets: targets.map(|t| t.map(entry)),
+        })
+    };
+    let output = masked.run_at(at(GRACE), Ok(&face), not_ready);
+    assert_eq!(output, PolicyOutput::Covered);
+    assert!(!masked.rig.plan.may_freeze(), "after a style change");
+}
+
+#[test]
+fn unreported_low_is_cleared_by_a_new_generation_and_by_reset() {
+    let face = [seen(1, face_at(100))];
+    let mut rig = Rig::new();
+    rig.unreported_low = true;
+    rig.step(0, &face);
+    rig.unreported_low = false;
+    rig.new_generation();
+    assert_eq!(rig.step(100, &face), PolicyOutput::Covered);
+    assert!(rig.plan.may_freeze(), "after a new generation");
+
+    let mut rig = Rig::new();
+    rig.unreported_low = true;
+    rig.step(0, &face);
+    rig.unreported_low = false;
+    rig.policy.reset(&mut rig.plan);
+    assert_eq!(rig.step(100, &face), PolicyOutput::Covered);
+    assert!(rig.plan.may_freeze(), "after reset");
+}
+
+#[test]
+fn unreported_low_on_an_error_frame_is_ignored() {
+    let face = [seen(1, face_at(100))];
+    let mut rig = Rig::new();
+    rig.step(0, &face);
+    rig.unreported_low = true;
+    let detect = rig.feed(100, Err(stage_error(Stage::Detect)));
+    assert_eq!(detect, PolicyOutput::Neutral);
+    assert_eq!(unreported_low_at(&rig), None, "row E1");
+    let track = rig.feed(200, Err(stage_error(Stage::Track)));
+    assert_eq!(track, PolicyOutput::Neutral);
+    assert_eq!(unreported_low_at(&rig), None, "a tracker error");
+    rig.unreported_low = false;
+    assert_eq!(rig.step(300, &face), PolicyOutput::Neutral);
+    assert_eq!(rig.step(2 * GRACE, &face), PolicyOutput::Covered);
+    assert!(rig.plan.may_freeze());
+}
+
+#[test]
+fn unreported_low_before_the_last_accepted_time_is_ignored() {
+    let face = [seen(1, face_at(100))];
+    let mut rig = Rig::new();
+    rig.step(1000, &face);
+    rig.unreported_low = true;
+    assert_eq!(rig.step(900, &face), PolicyOutput::Neutral);
+    assert_eq!(unreported_low_at(&rig), None, "row T1");
+    rig.unreported_low = false;
+    assert_eq!(rig.step(1000, &face), PolicyOutput::Covered);
+    assert!(rig.plan.may_freeze());
+}
+
+/// Taken before row C1: a frame refused for its tracks (here a repeated
+/// id) still records the bit. Its neutral window lasts exactly the grace
+/// the bit is read for, so no covered frame falls inside that grace and the
+/// time is read from the run.
+#[test]
+fn unreported_low_on_a_frame_refused_for_its_tracks_is_recorded() {
+    let mut rig = Rig::new();
+    rig.step(0, &[seen(1, face_at(100))]);
+    rig.unreported_low = true;
+    let twins = [seen(1, face_at(100)), seen(1, face_at(400))];
+    assert_eq!(rig.step(100, &twins), PolicyOutput::Neutral, "row C1");
+    assert_eq!(unreported_low_at(&rig), Some(at(100)));
+}
+
+#[test]
+fn unreported_low_ends_the_start_up_wait() {
+    let mut rig = Rig::new();
+    rig.unreported_low = true;
+    let lost = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+    assert_eq!(rig.step(0, &[]), lost);
+    let mut rig = Rig::new();
+    assert_eq!(rig.step(0, &[]), PolicyOutput::Neutral);
+}
+
+#[test]
+fn unreported_low_does_not_make_a_record_or_a_region() {
+    let mut rig = Rig::new();
+    rig.unreported_low = true;
+    rig.step(0, &[]);
+    assert!(rig.records().is_empty());
+    assert!(rig.rects().is_empty());
+    assert_eq!(
+        rig.step(100, &[seen(1, face_at(100))]),
+        PolicyOutput::Covered
+    );
+    assert_eq!(rig.records().len(), 1);
+    assert_eq!(rig.rects().len(), 1);
 }
 
 mod counts;

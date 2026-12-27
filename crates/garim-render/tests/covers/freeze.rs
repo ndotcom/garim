@@ -344,6 +344,7 @@ impl PolicyRig {
             face_lost: FaceLostSetting::Freeze,
             margin: CoverMargin::Generous,
             covering: Covering::On,
+            unreported_low: false,
         };
         let config = PolicyConfig::default();
         let output = self.policy.update(&input, &config, &mut self.plan);

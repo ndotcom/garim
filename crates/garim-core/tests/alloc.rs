@@ -347,6 +347,7 @@ fn policy_update_silence_and_reset_allocate_nothing_after_construction() {
                 face_lost: step.face_lost,
                 margin: CoverMargin::Generous,
                 covering: Covering::On,
+                unreported_low: false,
             };
             let output = policy.update(&input, &config, &mut plan);
             *result = (output, plan.regions().len());
@@ -384,6 +385,7 @@ fn compose_with_fake_cover_allocates_nothing() {
         face_lost: FaceLostSetting::StrongBlur,
         margin: CoverMargin::Generous,
         covering: Covering::On,
+        unreported_low: false,
     };
     let mut covered = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
     assert_eq!(
@@ -449,6 +451,7 @@ fn compose_with_a_matte_allocates_nothing() {
         face_lost: FaceLostSetting::StrongBlur,
         margin: CoverMargin::Generous,
         covering: Covering::On,
+        unreported_low: false,
     };
     let mut plan = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
     let covered = CoverPolicy::new().update(&face, &config, &mut plan);
@@ -616,6 +619,7 @@ fn assert_the_mask_script_allocates_nothing(poses: [Option<FacePose>; 2]) {
             face_lost: FaceLostSetting::StrongBlur,
             margin: CoverMargin::Generous,
             covering: Covering::On,
+            unreported_low: false,
         })
         .collect();
     let after = PolicyInput {
@@ -682,6 +686,7 @@ fn counting_inputs<'a>(buffer: &FrameBuffer, script: &'a [CountingStep]) -> Vec<
             face_lost: FaceLostSetting::StrongBlur,
             margin: CoverMargin::Generous,
             covering: Covering::On,
+            unreported_low: false,
         })
         .collect()
 }

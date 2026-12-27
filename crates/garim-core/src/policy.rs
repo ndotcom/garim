@@ -16,7 +16,10 @@
 //!   held, enlarged.
 //! - Kept for this, per record one bit (exempt) and per run one flag; no
 //!   geometry. A plan in which a record that does not count is alive is
-//!   marked as never kept for the freeze ([`crate::CoverInput::may_freeze`]).
+//!   marked as never kept for the freeze ([`crate::CoverInput::may_freeze`]),
+//!   and so is one within a grace period after a frame in which the tracker
+//!   left a detection under its start bar unreported (#38; one capture time
+//!   kept per run).
 //! - A face lost past the grace period is remembered at its last position,
 //!   with no time limit, only if its record is confirmed: the tracker
 //!   confirmed its track (a run of detections spanning at least 0.3 s, with
@@ -109,6 +112,15 @@ pub struct PolicyInput<'a> {
     /// `Neutral` by `NotCovering`; the records (and the health-mask style's
     /// landmark targets aside, its hold) are kept exactly as under `On`.
     pub covering: Covering,
+    /// Whether the tracker left a detection under its start bar without a
+    /// reported track in this frame (`garim-vision`'s
+    /// `FaceTracker::unreported_low`, #38). Read only when `inference` is
+    /// `Ok`. Such a detection has no track here and gets no record or
+    /// region; it only (a) keeps this frame and the frames of one grace
+    /// period after it, by capture time, from being kept for the freeze,
+    /// and (b) ends the start-up wait's neutral frame as a detected face
+    /// that does not count does (ADR-0004).
+    pub unreported_low: bool,
 }
 
 /// The cover-policy state machine. One lives on the inference thread and is
@@ -185,6 +197,11 @@ struct Run {
     /// whose faces no record holds. `CaptureTime` of `Duration::MAX` when the sum overflowed, so
     /// the window lasts until a new generation or a reset.
     neutral_until: Option<CaptureTime>,
+    /// The capture time of the latest accepted frame whose input had
+    /// `unreported_low`; never moved back. A time, no geometry. Kept through
+    /// a capture silence, covering switched off and a change of style, as
+    /// the records are; cleared with the run.
+    unreported_low_at: Option<CaptureTime>,
 }
 
 /// One face the policy keeps covering. Holds a box and times, never a
@@ -380,8 +397,10 @@ impl CoverPolicy {
     /// with `input.stamp`) and returns its policy, which equals
     /// `plan.policy()`. A face that does not count (see the module's
     /// invariants) gets no region, detected or held, and is not a found or
-    /// held face for the rows below; a plan while such a record is alive is
-    /// marked as never kept for the freeze.
+    /// held face for the rows below; a plan while such a record is alive,
+    /// or within one grace period after a frame whose input had
+    /// [`PolicyInput::unreported_low`], is marked as never kept for the
+    /// freeze.
     ///
     /// Gives `Neutral`, changing no record, for an inference error and for a
     /// capture time earlier than the last accepted one in the same
@@ -540,6 +559,7 @@ impl CoverPolicy {
                     last: now,
                     neutral_until: None,
                     exempting: true,
+                    unreported_low_at: None,
                 });
             }
         }
@@ -554,6 +574,12 @@ impl CoverPolicy {
         // tracks, and again at the first after a capture silence; an
         // inference error is no processed frame.
         run.started.get_or_insert(now);
+        // After E1, T1 and G1, so only an accepted frame of this run moves
+        // it, and only forward; before C1, so a frame refused for its tracks
+        // still takes it.
+        if input.unreported_low {
+            run.unreported_low_at = Some(now);
+        }
         // C1: never truncate, so no face is dropped; a repeated id breaks the
         // tracker's contract and could merge two faces into one record.
         let fits = tracks.len() <= CoverPolicy::MAX_FACES && !has_repeated_id(tracks);
@@ -646,12 +672,20 @@ impl CoverPolicy {
         })
     }
 
-    /// Whether the plan of this frame may not be kept for the freeze: a
-    /// record that does not count is alive. Such a record is detected or
+    /// Whether the plan of the frame at `now` may not be kept for the
+    /// freeze: a record that does not count is alive, or the tracker left a
+    /// detection under its start bar without a reported track (#38) at most
+    /// `grace` before `now` (inclusive, as a record's grace is; an age that
+    /// cannot be computed counts as within). Such a record is detected or
     /// within its grace, since an unconfirmed record lost past the grace is
     /// freed before the plan is filled.
-    fn not_for_freeze(&self) -> bool {
+    fn not_for_freeze(&self, now: CaptureTime, grace: Duration) -> bool {
+        let unreported_low = self.run.and_then(|run| run.unreported_low_at);
         self.faces.iter().flatten().any(|f| !f.counts())
+            || unreported_low.is_some_and(|at| {
+                now.checked_duration_since(at)
+                    .is_none_or(|age| age <= grace)
+            })
     }
 
     /// Whether `track` is confirmed for the policy: the tracker's flag, or
@@ -891,9 +925,10 @@ impl CoverPolicy {
     /// `Covered` or `Holding` (R1, R2, R6); the face-lost setting applies
     /// only once none is left (R3, R4, R8, R9), and not inside the start-up
     /// window, which stays `Neutral` even with a face remembered (R7) while
-    /// no track is detected and no record is held, whether it counts or
-    /// not: a face that does not count turns the wait to the face-lost rows,
-    /// never to a grey frame.
+    /// no track is detected, no record is held, whether it counts or not,
+    /// and the input has no [`PolicyInput::unreported_low`]: a face that does
+    /// not count, or a detection the tracker did not report, turns the wait
+    /// to the face-lost rows, never to a grey frame.
     fn decide(
         &self,
         tracks: &[FaceTrack],
@@ -918,7 +953,9 @@ impl CoverPolicy {
         if detected {
             return PolicyOutput::Covered;
         }
-        let none_at_all = !held_any && !tracks.iter().any(is_detected);
+        // A detection the tracker did not report (#38) ends the wait as a
+        // detected face that does not count does.
+        let none_at_all = !held_any && !tracks.iter().any(is_detected) && !input.unreported_low;
         if none_at_all && self.in_start_up(now, grace) {
             return PolicyOutput::Neutral;
         }
@@ -944,8 +981,9 @@ impl CoverPolicy {
 
     /// Begins `plan` under `output` and pushes the region of every face that
     /// counts: detected faces with their landmarks, held and remembered ones
-    /// enlarged and without. While a record that does not count is alive the
-    /// plan is marked as never kept for the freeze. A `Covered` or `Holding`
+    /// enlarged and without. While a record that does not count is alive, or
+    /// within a grace period of an unreported low detection, the plan is
+    /// marked as never kept for the freeze. A `Covered` or `Holding`
     /// plan left with no region (all of them outside the frame) is begun
     /// again as `Neutral` (R10).
     fn fill(
@@ -980,7 +1018,7 @@ impl CoverPolicy {
                 push(plan, region);
             }
         }
-        if self.not_for_freeze() {
+        if self.not_for_freeze(now, grace) {
             plan.set_not_for_freeze();
         }
         if plan.regions().is_empty() {
