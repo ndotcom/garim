@@ -1383,3 +1383,95 @@ what the two exchange must not rely on it (`docs/release.md`, "Before
 a tag"); the strip can be closed and the tray says nothing; a Garim at
 `/Applications/Garim.app` that its user cannot write also never
 updates and says so only when a newer version is found.
+
+## Amendment, 2026-12-27: the start on demand on macOS (item 2), as it is built
+
+Status: in work; (entered by the coordinator on 2026-12-27 on the maintainer's word of that day, "최대한 다 구현하고 공개"; wording to be reviewed by them). Decided where a decision was the coordinator's;
+what is the maintainer's is named at the end.
+
+**What was missing.** Item 2 ("the first reader starts the host without a
+window") was never built on macOS, and the host half (a start by a camera
+that stays, bound to the reader count, and quits 30 s after the last
+reader) on no system: a host started with `--started-by-camera` ended at
+once. With Garim quit, a reader of Garim Camera saw an even grey and
+nothing started (the maintainer, 2026-12-27; five reader programs seen).
+
+**Measured first (three probes on the development Mac, macOS 26; scratch
+branches, never merged).** A camera extension cannot start anything
+itself (no exec, no Launch Services; it runs as a system role account).
+Its `notify_post` at a stream's start reaches the user's session. A
+per-user agent that the host registers with `SMAppService.agent`,
+carrying a launch event on that notification and running the host's own
+binary with `--started-by-camera`, is started by launchd with no Garim
+running; that Garim holds the camera permission and fed Garim Camera 5 s
+after the reader's open, with no prompt. The registration shows one
+banner ("앱 백그라운드 활동") and a row with a switch under Login Items &
+Extensions, and asks for no approval. A start must take its launch event
+first, or launchd starts it again every 10 s. After Garim's own kind of
+install (the bundle renamed in /Applications) the registered agent
+starts the new build with nothing registered again. Switching the item
+off kills a job-started Garim at once and nothing starts afterwards. A
+user's open of Garim while a job-started Garim runs reaches that process
+as a reopen.
+
+**The shape (pieces A to F; E last).**
+- The extension posts one Darwin notification where its reader count
+  leaves zero; it carries nothing but its name. Any local process can
+  post it (a spurious start: a Garim that finds no reader and quits by
+  the rule below) and can observe it (learning when a reader started, as
+  the device's running state already tells): accepted.
+- A start by a camera takes its launch event before the one-instance
+  lock, then the lock, then asks whether its session is on the console
+  (not: one log line, the lock released, exit).
+- It asks nothing of the set-up driver at launch (a reading-only handle:
+  the extension's state is read, no activation is submitted, so an
+  extension a reader holds is never replaced by such a start); it reads
+  camera access and never asks until its window was shown; it shows no
+  window by itself; it neither checks for an update nor sweeps the
+  update directory until the user first opens its window.
+- Reader starts keep the tray's condition: with no tray item no loop
+  starts and the reader sees the driver's own picture. (What a Garim
+  with no tray and no visible window should do stays the maintainer's.)
+- It quits after 30 s not busy: a reader count known zero; a count that
+  cannot be read with no loop (no precedent found: systemd, PulseAudio,
+  geoclue and Apple's pages count known clients only); a reader counted
+  with no tray. With a reader counted, the tray present and no loop (a
+  start that failed) it stays for as long as the reader is counted. Not
+  while a restart, a quit, an install or a download is in hand.
+- "The window is first shown by the user" ends all of this for that
+  process: asking for camera access is allowed, the quit clock is off for
+  good, the update's check and sweep run as at any start, and a restart's
+  successor no longer inherits "started by a camera".
+- The registration (piece E): by a Garim not started by a camera, from
+  the installed bundle, once this run's read has shown a switched-on
+  extension and the user has asked to see the window: status never
+  registered: one register call; enabled: left, also after an update;
+  switched off by the user: left for ever. Never from an unattended
+  update's start (the banner would tell of it). No unregistration.
+
+**Stated limits.** With a start on demand and no tray item, the reader
+sees the driver's picture although a Garim process exists for up to 30 s.
+A camera start with a fault to tell (access refused, camera busy) and no
+tray says nothing. A user who only ever lets readers start Garim is told
+of no update until they open the window. "Enabled: left" after an update
+rests on one measurement on macOS 26, against Apple's header's advice to
+register again: on macOS 14 and 15 it is not seen (if it fails there, a
+reader's open starts nothing after an update; opening Garim by hand
+works). Dragging Garim to the bin leaves the registration (item 6's "and
+removed with it" asks for a removal step that is not built). Two users
+logged in, a managed Mac, an update that changes the agent's property
+list: not seen. Windows: the shipped filter does not start the host
+(ADR-0019's conditions); nothing changes there.
+
+**Precedent.** Apple's own agents have this shape (application
+executables started by `com.apple.notifyd.matching`, no `KeepAlive`, no
+`RunAtLoad`, session type Aqua: IOUIAgent, PowerChime,
+SoftwareUpdateNotificationManager); no open-source project was found
+that pairs `SMAppService.agent` with launch events; OBS's camera
+extension shows a bundled picture and starts nothing; firezone registers
+when not enabled and leaves "requires approval" alone, which Garim
+follows.
+
+**The maintainer's, asked on 2026-12-27:** whether the background item is
+registered by default (the shape above) or behind a switch in Settings;
+piece E does not merge before their word.
