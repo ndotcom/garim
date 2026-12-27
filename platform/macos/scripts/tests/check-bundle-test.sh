@@ -215,6 +215,14 @@ write_plist "$host_plist" me.netwalk.garim Garim 1
 plutil -insert LSApplicationCategoryType -string public.app-category.video "$host_plist"
 plutil -insert NSHumanReadableCopyright -string 'Fixture copyright line.' "$host_plist"
 plutil -insert CFBundleIconFile -string Garim "$host_plist"
+# The launch agent's property list is the repository's own file, so the
+# good bundle pins it to the rule `agent`.
+agent_name=me.netwalk.garim.camera-start.plist
+agent_plist=$scripts/../HostApp/$agent_name
+[[ -f $agent_plist ]] || {
+    echo "FAIL no $agent_plist; no case is run"
+    exit 1
+}
 runtime_dir=$tmp/parts/runtime
 mkdir -p "$runtime_dir"
 cp "$bin/runtime" "$runtime_dir/libonnxruntime.dylib"
@@ -225,8 +233,9 @@ good=$tmp/good/Garim.app
 mkdir -p "$good/Contents/MacOS" "$good/Contents/Frameworks" \
     "$good/Contents/Resources/models/yunet" "$good/Contents/Resources/$landmark_place" \
     "$good/Contents/Resources/$segmenter_place" "$good/Contents/Resources/$multiclass_place" \
-    "$good/Contents/Library/SystemExtensions"
+    "$good/Contents/Library/SystemExtensions" "$good/Contents/Library/LaunchAgents"
 cp "$host_plist" "$good/Contents/Info.plist"
+cp "$agent_plist" "$good/Contents/Library/LaunchAgents/"
 cp "$bin/main" "$good/Contents/MacOS/Garim"
 cp "$bin/runtime" "$good/Contents/Frameworks/libonnxruntime.dylib"
 cp "$bin/$model_name" "$good/Contents/Resources/models/yunet/$model_name"
@@ -269,6 +278,7 @@ fresh() {
     cp -R "$good" "$tmp/cases/$1/"
     app=$tmp/cases/$1/Garim.app
     ext=$app/Contents/Library/SystemExtensions/$extension_name.systemextension
+    agent=$app/Contents/Library/LaunchAgents/$agent_name
 }
 
 # run_check [extra arguments...]: the check on $app with the fixture manifest.
@@ -882,6 +892,126 @@ fresh an_extension_with_another_identifier_fails
 plutil -replace CFBundleIdentifier -string me.netwalk.other "$ext/Contents/Info.plist"
 run_check
 verdict an_extension_with_another_identifier_fails 1 'check-bundle: layout:'
+
+# The launch agent (ADR-0012 item 2): one property list of exactly the
+# agent's keys.
+events='LaunchEvents.com\.apple\.notifyd\.matching'
+
+fresh a_missing_agent_fails
+rm "$agent"
+run_check
+verdict a_missing_agent_fails 1 "check-bundle: agent: Contents/Library/LaunchAgents must hold exactly $agent_name"
+
+fresh a_second_agent_fails
+cp "$agent" "$app/Contents/Library/LaunchAgents/other.plist"
+run_check
+verdict a_second_agent_fails 1 "check-bundle: agent: Contents/Library/LaunchAgents must hold exactly $agent_name"
+
+fresh a_third_directory_in_library_fails
+mkdir "$app/Contents/Library/LoginItems"
+run_check
+verdict a_third_directory_in_library_fails 1 \
+    'check-bundle: agent: Contents/Library must hold exactly SystemExtensions and LaunchAgents'
+
+fresh an_agent_that_does_not_parse_fails
+echo 'not a property list' >"$agent"
+run_check
+verdict an_agent_that_does_not_parse_fails 1 "check-bundle: agent: Contents/Library/LaunchAgents/$agent_name does not pass plutil -lint"
+
+fresh an_agent_with_another_program_fails
+plutil -replace BundleProgram -string Contents/MacOS/Other "$agent"
+run_check
+verdict an_agent_with_another_program_fails 1 'check-bundle: agent: its BundleProgram is not Contents/MacOS/Garim'
+
+fresh an_agent_with_another_argument_fails
+plutil -replace ProgramArguments.1 -string --other "$agent"
+run_check
+verdict an_agent_with_another_argument_fails 1 'check-bundle: agent: its ProgramArguments is not Garim --started-by-camera'
+
+fresh an_agent_with_another_label_fails
+plutil -replace Label -string me.netwalk.other "$agent"
+run_check
+verdict an_agent_with_another_label_fails 1 'check-bundle: agent: its Label is not me.netwalk.garim.camera-start'
+
+fresh an_agent_kept_alive_fails
+plutil -insert KeepAlive -bool YES "$agent"
+run_check
+verdict an_agent_kept_alive_fails 1 'check-bundle: agent: it holds the key KeepAlive, which the agent does not have'
+
+fresh an_agent_with_an_unknown_key_fails
+plutil -insert ThrottleInterval -integer 10 "$agent"
+run_check
+verdict an_agent_with_an_unknown_key_fails 1 'check-bundle: agent: it holds the key ThrottleInterval, which the agent does not have'
+
+fresh an_agent_without_its_session_limit_fails
+plutil -remove LimitLoadToSessionType "$agent"
+run_check
+verdict an_agent_without_its_session_limit_fails 1 'check-bundle: agent: it lacks the key LimitLoadToSessionType'
+
+fresh an_agent_run_at_load_fails
+plutil -replace RunAtLoad -bool YES "$agent"
+run_check
+verdict an_agent_run_at_load_fails 1 'check-bundle: agent: its RunAtLoad is not false'
+
+fresh an_agent_of_another_process_type_fails
+plutil -replace ProcessType -string Background "$agent"
+run_check
+verdict an_agent_of_another_process_type_fails 1 'check-bundle: agent: its ProcessType is not Interactive'
+
+fresh an_agent_waiting_for_another_notification_fails
+plutil -replace "$events.camera-reader-started.Notification" -string me.netwalk.other "$agent"
+run_check
+verdict an_agent_waiting_for_another_notification_fails 1 \
+    'check-bundle: agent: its LaunchEvents is not the one notification me.netwalk.garim.camera-reader-started'
+
+fresh an_agent_with_a_second_launch_event_fails
+plutil -insert "$events.second" -dictionary "$agent"
+plutil -insert "$events.second.Notification" -string me.netwalk.other "$agent"
+run_check
+verdict an_agent_with_a_second_launch_event_fails 1 \
+    'check-bundle: agent: its LaunchEvents is not the one notification me.netwalk.garim.camera-reader-started'
+
+fresh a_linked_agent_fails
+mv "$agent" "$app/Contents/Library/agent-target.plist"
+ln -s ../agent-target.plist "$agent"
+run_check
+verdict a_linked_agent_fails 1 "check-bundle: agent: Contents/Library/LaunchAgents must hold exactly $agent_name, a regular file"
+
+fresh a_hidden_second_agent_fails
+cp "$agent" "$app/Contents/Library/LaunchAgents/.x.plist"
+run_check
+verdict a_hidden_second_agent_fails 1 "check-bundle: agent: Contents/Library/LaunchAgents must hold exactly $agent_name"
+
+fresh an_agent_run_at_load_as_a_string_fails
+plutil -replace RunAtLoad -string false "$agent"
+run_check
+verdict an_agent_run_at_load_as_a_string_fails 1 'check-bundle: agent: its RunAtLoad is not false'
+
+fresh an_agent_event_with_a_second_key_fails
+plutil -insert "$events.camera-reader-started.Other" -string me.netwalk.other "$agent"
+run_check
+verdict an_agent_event_with_a_second_key_fails 1 \
+    'check-bundle: agent: its LaunchEvents is not the one notification me.netwalk.garim.camera-reader-started'
+
+# One directory whose name holds both names and a space: the listing is
+# compared name by name, not as one string.
+fresh a_library_entry_with_both_names_fails
+mv "$app/Contents/Library/SystemExtensions" "$app/Contents/Library/LaunchAgents SystemExtensions"
+run_check
+verdict a_library_entry_with_both_names_fails 1 \
+    'check-bundle: agent: Contents/Library must hold exactly SystemExtensions and LaunchAgents'
+
+# launchd reads a binary property list as well as an XML one.
+fresh a_binary_agent_passes
+plutil -convert binary1 "$agent"
+run_check
+verdict a_binary_agent_passes 0 '!check-bundle: agent:'
+
+fresh the_agents_program_follows_the_executable_key
+mv "$app/Contents/MacOS/Garim" "$app/Contents/MacOS/Other"
+plutil -replace CFBundleExecutable -string Other "$app/Contents/Info.plist"
+run_check
+verdict the_agents_program_follows_the_executable_key 1 'check-bundle: agent: its BundleProgram is not Contents/MacOS/Other'
 
 # Dependencies stay in the system or the bundle.
 fresh a_dependency_that_climbs_out_of_usr_lib_fails
@@ -1685,7 +1815,7 @@ run_bundle() {
 
 cp "$extension_src/Contents/Info.plist" "$tmp/parts/extension-plist-before"
 run_bundle --host "$bin/main" --runtime-dir "$runtime_dir" --extension "$extension_src" \
-    --plist "$host_plist" --out "$tmp/HostBundle"
+    --plist "$host_plist" --agent "$agent_plist" --out "$tmp/HostBundle"
 bundle_log=$out
 if [[ $status -eq 0 ]]; then
     app=$tmp/HostBundle/Garim.app
@@ -1699,7 +1829,7 @@ verdict the_assembled_fixture_passes_the_check 0 '!check-bundle: note: usage:'
 # the model cards come from the repository.
 printf '<html><body><p>%s</p></body></html>\n' "$page_mark" >"$tmp/parts/THIRD_PARTY_LICENSES.html"
 run_bundle --host "$bin/main" --runtime-dir "$runtime_dir" --extension "$extension_src" \
-    --plist "$host_plist" --third-party-licences "$tmp/parts/THIRD_PARTY_LICENSES.html" \
+    --plist "$host_plist" --agent "$agent_plist" --third-party-licences "$tmp/parts/THIRD_PARTY_LICENSES.html" \
     --source "$repository_url v0.0.1" --out "$tmp/with-page/HostBundle"
 with_page=$tmp/with-page/HostBundle/Garim.app/Contents/Resources/licenses
 if [[ $status -eq 0 ]]; then
@@ -1729,18 +1859,34 @@ out=""
 cmp -s "$repository/assets/icon/Garim.icns" "$tmp/with-page/HostBundle/Garim.app/Contents/Resources/Garim.icns" || status=999
 verdict bundle_host_copies_the_icon 0
 
+status=0
+out=""
+cmp -s "$agent_plist" "$tmp/with-page/HostBundle/Garim.app/Contents/Library/LaunchAgents/$agent_name" || status=999
+verdict bundle_host_copies_the_agent 0
+
+run_bundle --host "$bin/main" --runtime-dir "$runtime_dir" --extension "$extension_src" \
+    --plist "$host_plist" --out "$tmp/no-agent/HostBundle"
+[[ ! -e $tmp/no-agent/HostBundle ]] || status=999
+verdict bundle_host_requires_the_agent 64 'bundle-host: --agent is required'
+
+run_bundle --host "$bin/main" --runtime-dir "$runtime_dir" --extension "$extension_src" \
+    --plist "$host_plist" --agent "$tmp/parts/no-such.plist" --out "$tmp/no-agent/HostBundle"
+[[ ! -e $tmp/no-agent/HostBundle ]] || status=999
+verdict bundle_host_refuses_an_agent_that_is_not_a_file 64 \
+    "bundle-host: --agent $tmp/parts/no-such.plist is not a file"
+
 mkdir -p "$tmp/parts/a-directory"
 : >"$tmp/parts/empty.html"
 for page in "$tmp/parts/a-directory" "$tmp/parts/empty.html" "$tmp/parts/no-such.html"; do
     run_bundle --host "$bin/main" --runtime-dir "$runtime_dir" --extension "$extension_src" \
-        --plist "$host_plist" --third-party-licences "$page" --out "$tmp/refused-page/HostBundle"
+        --plist "$host_plist" --agent "$agent_plist" --third-party-licences "$page" --out "$tmp/refused-page/HostBundle"
     [[ ! -e $tmp/refused-page/HostBundle ]] || status=999
     verdict "bundle_host_refuses_a_page_that_is_not_a_file ($(basename "$page"))" 64 \
         "bundle-host: --third-party-licences $page is not a file that holds something"
 done
 
 run_bundle --host "$bin/main" --runtime-dir "$runtime_dir" --extension "$extension_src" \
-    --plist "$host_plist" --source "$repository_url v0.0.1"$'\n'"$repository_url v0.0.2" \
+    --plist "$host_plist" --agent "$agent_plist" --source "$repository_url v0.0.1"$'\n'"$repository_url v0.0.2" \
     --out "$tmp/refused-source/HostBundle"
 [[ ! -e $tmp/refused-source/HostBundle ]] || status=999
 verdict bundle_host_refuses_a_source_of_two_lines 64 'bundle-host: --source must be one line'
@@ -1758,7 +1904,7 @@ done
 echo 'fixture second file' >"$two_onnx_tree/models/selfie_segmenter_landscape/second.onnx"
 status=0
 out=$("$two_onnx_tree/platform/macos/scripts/bundle-host.sh" --host "$bin/main" --runtime-dir "$runtime_dir" \
-    --extension "$extension_src" --plist "$host_plist" --out "$tmp/two-onnx/HostBundle" 2>&1) || status=$?
+    --extension "$extension_src" --plist "$host_plist" --agent "$agent_plist" --out "$tmp/two-onnx/HostBundle" 2>&1) || status=$?
 [[ ! -e $tmp/two-onnx/HostBundle ]] || status=999
 verdict bundle_host_refuses_two_onnx_files_in_a_model_directory 1 \
     'bundle-host: models/selfie_segmenter_landscape must hold exactly one .onnx file' '!models/yunet'
@@ -1825,7 +1971,7 @@ for language in en ko; do cp "$repository/i18n/$language/macos.ftl" "$fake/i18n/
 run_fake_bundle() {
     status=0
     out=$("$fake/platform/macos/scripts/bundle-host.sh" --host "$bin/main" --runtime-dir "$runtime_dir" \
-        --extension "$extension_src" --plist "$host_plist" --out "$tmp/fake-out/HostBundle" 2>&1) || status=$?
+        --extension "$extension_src" --plist "$host_plist" --agent "$agent_plist" --out "$tmp/fake-out/HostBundle" 2>&1) || status=$?
 }
 # A previous bundle at the output place: the refusal comes before the
 # assembly removes it.
@@ -1853,11 +1999,11 @@ expected=$(printf '%s\t%s\t%s\n' ko-KR ko "$(fluent_text ko)" ko ko "$(fluent_te
 verdict the_bundle_gives_korean_for_a_korean_system 0
 
 run_bundle --host "" --runtime-dir "$runtime_dir" --extension "$extension_src" \
-    --plist "$host_plist" --out "$tmp/HostBundle"
+    --plist "$host_plist" --agent "$agent_plist" --out "$tmp/HostBundle"
 verdict an_empty_argument_is_refused 64 '--host'
 
 run_bundle --host "$bin/main" --runtime-dir "$runtime_dir" --extension "$extension_src" \
-    --plist "$host_plist" --out "$tmp/Elsewhere"
+    --plist "$host_plist" --agent "$agent_plist" --out "$tmp/Elsewhere"
 verdict an_out_directory_named_otherwise_is_refused 64 'HostBundle'
 [[ ! -e $tmp/Elsewhere ]] || {
     echo "FAIL an_out_directory_named_otherwise_is_refused (it wrote $tmp/Elsewhere)"
@@ -1870,7 +2016,7 @@ mkdir -p "$tmp/victim/Garim.app" "$tmp/linked-out"
 : >"$tmp/victim/Garim.app/marker"
 ln -s "$tmp/victim" "$tmp/linked-out/HostBundle"
 run_bundle --host "$bin/main" --runtime-dir "$runtime_dir" --extension "$extension_src" \
-    --plist "$host_plist" --out "$tmp/linked-out/HostBundle"
+    --plist "$host_plist" --agent "$agent_plist" --out "$tmp/linked-out/HostBundle"
 [[ -f $tmp/victim/Garim.app/marker ]] || status=999
 verdict a_host_bundle_symlink_is_refused 64
 
@@ -1878,7 +2024,7 @@ mkdir -p "$tmp/victim2/Garim.app" "$tmp/linked-app/HostBundle"
 : >"$tmp/victim2/Garim.app/marker"
 ln -s "$tmp/victim2/Garim.app" "$tmp/linked-app/HostBundle/Garim.app"
 run_bundle --host "$bin/main" --runtime-dir "$runtime_dir" --extension "$extension_src" \
-    --plist "$host_plist" --out "$tmp/linked-app/HostBundle"
+    --plist "$host_plist" --agent "$agent_plist" --out "$tmp/linked-app/HostBundle"
 [[ -f $tmp/victim2/Garim.app/marker && -L $tmp/linked-app/HostBundle/Garim.app ]] || status=999
 verdict a_linked_garim_app_is_refused 64
 
@@ -1940,7 +2086,7 @@ notice_writable() { [[ $notice_tree_ok -eq 1 && ! -L $notice_repo/models && ! -L
 assemble_notice_tree() {
     status=0
     out=$("$notice_repo/platform/macos/scripts/bundle-host.sh" --host "$bin/main" --runtime-dir "$runtime_dir" \
-        --extension "$extension_src" --plist "$host_plist" --out "$1" 2>&1) || status=$?
+        --extension "$extension_src" --plist "$host_plist" --agent "$agent_plist" --out "$1" 2>&1) || status=$?
 }
 # check_notice_tree <Garim.app>: the check with the tree's manifest and i18n.
 check_notice_tree() {
@@ -2508,7 +2654,7 @@ verdict a_mistyped_bundle_with_the_host_option_is_not_the_host_bundle 64 'not th
     echo "FAIL no assembled host bundle at $host_app; the sign.sh --host cases cannot run"
     failures=$((failures + 1))
 }
-rule_ids=(layout runtime-once model-once plist usage arch minimum minimum-unreadable dependencies not-the-tool version licences developer-team attributes)
+rule_ids=(layout agent runtime-once model-once plist usage arch minimum minimum-unreadable dependencies not-the-tool version licences developer-team attributes)
 no_rule_fails=()
 for rule in "${rule_ids[@]}"; do no_rule_fails+=("!check-bundle: $rule:"); done
 

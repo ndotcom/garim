@@ -5,7 +5,8 @@
 # the CameraExtension target) name nothing the spike left behind (the
 # counters property, feeder identities, the delay statistics, the block
 # code, the fed or the test picture, a process identifier), and the source
-# stream fills its placeholder with the neutral picture.
+# stream fills its placeholder with the neutral picture and posts the host's
+# start request only inside its `case .start:` block (check_start_post).
 #
 # Only the target's own list (`add_executable(CameraExtension`) is read,
 # not the TestPicture library the extension links: the library still holds
@@ -157,6 +158,84 @@ check_target() {
         echo "$file: 'fillNeutral(into: ' on $calls lines, wanted 2 (the spare and the pool)"
         failed=1
     fi
+    check_start_post "$root" "$file" "$sources" || failed=1
+    return "$failed"
+}
+
+# check_start_post <root> <stream file> <sources>: the start request
+# (ADR-0012 item 2) is posted on exactly one line of the stream source, with
+# StartSignal.name, inside its `case .start:` block, and in no other listed
+# file: `followReaderList` runs on every tick, and only that branch is taken
+# once, where the reader count leaves zero. The block is the lines after the
+# one line that is `case .start:` alone, up to the first non-blank line
+# indented no deeper than it (the next `case`, `default:` or the switch's
+# `}`). The post must be a statement of its own in that block's body: at the
+# indentation of the body's first line, and beginning the line (`if `,
+# `_ = ` or nothing before it), so not inside a closure or a loop.
+# Indentation is the count of leading spaces (the repository's Swift is
+# indented with spaces); a stream file indented with a tab is refused.
+# Lines are compared with their surrounding blanks removed, and the post's
+# line must be one of the two whole forms below, so it holds no second call.
+# Limit: the check reads line text, not Swift, and assumes indentation
+# follows structure.
+check_start_post() {
+    local post_statement='^(_ = )?notify_post[(]StartSignal[.]name[)]$'
+    local post_condition='^if notify_post[(]StartSignal[.]name[)] != 0 [{]$'
+    local root=$1 file=$2 sources=$3 line text lead n=0 starts=0 start=0 next=0
+    local case_indent=0 body_indent=-1 posts=0 post=0 post_text='' post_indent=0
+    local other hits failed=0
+    while IFS= read -r line; do
+        n=$((n + 1))
+        lead=${line%%[![:space:]]*}
+        text=${line#"$lead"}
+        text=${text%"${text##*[![:space:]]}"}
+        if [[ $lead == *$'\t'* ]]; then
+            echo "$file:$n: indented with a tab; this check measures indentation in spaces"
+            failed=1
+        fi
+        if [[ $text == 'case .start:' ]]; then
+            starts=$((starts + 1))
+            start=$n
+            case_indent=${#lead}
+        elif ((start && !next)) && [[ -n $text ]]; then
+            if ((${#lead} <= case_indent)); then
+                next=$n
+            elif ((body_indent < 0)); then
+                body_indent=${#lead}
+            fi
+        fi
+        if [[ $text == *notify_post* ]]; then
+            posts=$((posts + 1))
+            post=$n
+            post_text=$text
+            post_indent=${#lead}
+        fi
+    done < <(lines_of "$root/$file")
+    ((!start || next)) || next=$((n + 1))
+    if [[ $starts -ne 1 ]]; then
+        echo "$file: 'case .start:' on $starts lines, wanted 1"
+        failed=1
+    fi
+    if [[ $posts -ne 1 ]]; then
+        echo "$file: 'notify_post' on $posts lines, wanted 1 (the start request)"
+        failed=1
+    elif [[ $post_text != *'notify_post(StartSignal.name)'* ]]; then
+        echo "$file:$post: the post's argument is not StartSignal.name"
+        failed=1
+    elif ((starts == 1 && !(start < post && post < next))); then
+        echo "$file:$post: the post is not inside the 'case .start:' block"
+        failed=1
+    elif ((post_indent != body_indent)) ||
+        ! [[ $post_text =~ $post_statement || $post_text =~ $post_condition ]]; then
+        echo "$file:$post: the post is not a statement of its own at the 'case .start:' body's level"
+        failed=1
+    fi
+    while IFS= read -r other; do
+        [[ $other != "$file" ]] || continue
+        hits=$(grep_lines "$root/$other" -nF notify_post) || return 2
+        [[ -z $hits ]] || failed=1
+        print_hits "$other" "$hits"
+    done <<<"$sources"
     return "$failed"
 }
 
@@ -207,6 +286,18 @@ EOF
 let provider = 1
 EOF
     cat >"$target/CameraExtension/StreamSource.swift" <<'EOF'
+func followReaderList() {
+    switch change {
+    case .start:
+        startTimer()
+        if notify_post(StartSignal.name) != 0 {
+            logger.error("the start request could not be posted")
+        }
+    case .stop:
+        timer = nil
+    case nil: break
+    }
+}
 func makeSpare() {
     guard fillNeutral(into: buffer) else { return }
 }
@@ -220,6 +311,21 @@ private static func fillNeutral(into buffer: CVPixelBuffer) -> Bool {
 EOF
     echo 'let counters = Counters()' >"$target/CameraExtension/Library.swift"
 }
+
+# splice <file> <first> <last> [text]: lines <first> to <last> of the file
+# replaced by <text> (none: deleted); <last> = <first> - 1 inserts <text>
+# before line <first>. In the fixture's StreamSource.swift line 3 is
+# `case .start:`, lines 5 to 7 the post and line 8 `case .stop:`.
+splice() {
+    local file=$1 first=$2 last=$3 text=${4:-} n=0 line
+    while IFS= read -r line; do
+        n=$((n + 1))
+        if ((n == first)) && [[ -n $text ]]; then printf '%s\n' "$text"; fi
+        ((n >= first && n <= last)) || printf '%s\n' "$line"
+    done <"$file" >"$file.new"
+    mv "$file.new" "$file"
+}
+one_line_post='    _ = notify_post(StartSignal.name)'
 
 # to_crlf <file>: rewrites the file with CRLF line ends.
 to_crlf() {
@@ -348,13 +454,109 @@ fresh a_target_that_still_draws_the_test_picture_fails
 echo '    _ = TestPicture.draw(into: base)' >>"$target/CameraExtension/StreamSource.swift"
 run_check "$target"
 verdict a_target_that_still_draws_the_test_picture_fails 1 \
-    'CameraExtension/StreamSource.swift:11:     _ = TestPicture.draw(into: base)'
+    'CameraExtension/StreamSource.swift:23:     _ = TestPicture.draw(into: base)'
 
 fresh a_target_without_the_stream_source_fails
 printf 'add_executable(CameraExtension\n  CameraExtension/main.swift)\n' >"$target/CMakeLists.txt"
 run_check "$target"
 verdict a_target_without_the_stream_source_fails 1 \
     'CameraExtension/StreamSource.swift is not in the CameraExtension source list'
+
+# The start request (ADR-0012 item 2) is posted only where the reader count
+# leaves zero: `followReaderList` runs on every tick, so a post outside the
+# `case .start:` block would be sent thirty times a second.
+stream_swift=CameraExtension/StreamSource.swift
+
+fresh a_post_before_the_switch_fails
+splice "$target/$stream_swift" 5 7
+splice "$target/$stream_swift" 2 1 "$one_line_post"
+run_check "$target"
+verdict a_post_before_the_switch_fails 1 "$stream_swift:2: the post is not inside the 'case .start:' block"
+
+fresh a_post_after_the_switch_fails
+splice "$target/$stream_swift" 5 7
+splice "$target/$stream_swift" 9 8 "$one_line_post"
+run_check "$target"
+verdict a_post_after_the_switch_fails 1 "$stream_swift:9: the post is not inside the 'case .start:' block"
+
+fresh a_post_in_the_stop_case_fails
+splice "$target/$stream_swift" 5 7
+splice "$target/$stream_swift" 7 6 "$one_line_post"
+run_check "$target"
+verdict a_post_in_the_stop_case_fails 1 "$stream_swift:7: the post is not inside the 'case .start:' block"
+
+fresh a_second_post_fails
+splice "$target/$stream_swift" 8 7 "$one_line_post"
+run_check "$target"
+verdict a_second_post_fails 1 "$stream_swift: 'notify_post' on 2 lines, wanted 1"
+
+fresh a_missing_post_fails
+splice "$target/$stream_swift" 5 7
+run_check "$target"
+verdict a_missing_post_fails 1 "$stream_swift: 'notify_post' on 0 lines, wanted 1"
+
+fresh a_post_beside_a_one_line_start_case_fails
+splice "$target/$stream_swift" 3 7 '    case .start: startTimer(); _ = notify_post(StartSignal.name)'
+run_check "$target"
+verdict a_post_beside_a_one_line_start_case_fails 1 "$stream_swift: 'case .start:' on 0 lines, wanted 1"
+
+fresh a_post_of_another_name_fails
+splice "$target/$stream_swift" 5 5 '        if notify_post("other") != 0 {'
+run_check "$target"
+verdict a_post_of_another_name_fails 1 "$stream_swift:5: the post's argument is not StartSignal.name"
+
+fresh a_post_in_another_extension_file_fails
+echo '_ = notify_post(StartSignal.name)' >>"$target/CameraExtension/main.swift"
+run_check "$target"
+verdict a_post_in_another_extension_file_fails 1 \
+    "CameraExtension/main.swift:3: _ = notify_post(StartSignal.name)"
+
+# `case .start:` as the switch's last arm, the post after the switch's `}`,
+# and a later `case` line elsewhere in the file: the block ends at the `}`.
+fresh a_post_after_a_last_start_case_fails
+splice "$target/$stream_swift" 8 10
+splice "$target/$stream_swift" 5 7
+splice "$target/$stream_swift" 6 5 "$one_line_post"
+printf 'func other() {\n    switch x {\n    case .a: break\n    }\n}\n' >>"$target/$stream_swift"
+run_check "$target"
+verdict a_post_after_a_last_start_case_fails 1 "$stream_swift:6: the post is not inside the 'case .start:' block"
+
+fresh a_post_in_a_closure_in_the_start_case_fails
+splice "$target/$stream_swift" 5 7 '        timer.setEventHandler { notify_post(StartSignal.name) }'
+run_check "$target"
+verdict a_post_in_a_closure_in_the_start_case_fails 1 \
+    "$stream_swift:5: the post is not a statement of its own at the 'case .start:' body's level"
+
+fresh a_post_in_a_loop_in_the_start_case_fails
+splice "$target/$stream_swift" 5 7 \
+    $'        for _ in 0..<2 {\n            _ = notify_post(StartSignal.name)\n        }'
+run_check "$target"
+verdict a_post_in_a_loop_in_the_start_case_fails 1 \
+    "$stream_swift:6: the post is not a statement of its own at the 'case .start:' body's level"
+
+fresh a_second_post_on_the_post_line_fails
+splice "$target/$stream_swift" 5 7 \
+    '        _ = notify_post(StartSignal.name); for _ in 0..<1000 { _ = notify_post(StartSignal.name) }'
+run_check "$target"
+verdict a_second_post_on_the_post_line_fails 1 \
+    "$stream_swift:5: the post is not a statement of its own at the 'case .start:' body's level"
+
+fresh a_second_post_in_the_post_condition_fails
+splice "$target/$stream_swift" 5 5 \
+    '        if notify_post(StartSignal.name) != 0 || notify_post(StartSignal.name) != 0 {'
+run_check "$target"
+verdict a_second_post_in_the_post_condition_fails 1 \
+    "$stream_swift:5: the post is not a statement of its own at the 'case .start:' body's level"
+
+fresh a_tab_indented_stream_source_fails
+splice "$target/$stream_swift" 4 4 $'\t\tstartTimer()'
+run_check "$target"
+verdict a_tab_indented_stream_source_fails 1 "$stream_swift:4: indented with a tab"
+
+fresh a_crlf_post_inside_the_start_case_passes
+to_crlf "$target/$stream_swift"
+run_check "$target"
+verdict a_crlf_post_inside_the_start_case_passes 0
 
 # ---- the real check -------------------------------------------------------
 

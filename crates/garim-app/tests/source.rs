@@ -2559,33 +2559,49 @@ fn real_source_shares_its_handles_grants_and_follows_its_watch() {
         );
         assert!(open_real.contains("follow_watch(watch)"), "{open_real}");
         // The gate's handle and the one `open_real` shares are clones of
-        // one `access`.
-        let new = body_of(
-            &text,
-            "    pub fn new(paths: Option<Paths>, artwork: Result<BundledArtwork, StageError>) -> RealSource {",
-            "    }",
-        );
-        let lines: Vec<&str> = new.lines().map(str::trim).collect();
+        // the one `access` that `gated` is given.
+        let gated = body_of(&text, "fn gated(", "}");
+        let lines: Vec<&str> = gated.lines().map(str::trim).collect();
         for line in [
-            "let access = access_handle_for(SystemCapture, Arc::default());",
             "let (follow, shared) = (setup.clone(), access.clone());",
             "move || open_real(paths, artwork, &follow, &shared),",
         ] {
-            assert!(lines.contains(&line), "{line} not in {new}");
+            assert!(lines.contains(&line), "{line} not in {gated}");
         }
         let handed = lines
             .windows(2)
             .any(|pair| pair == ["whole_frame_picture,", "access,"]);
-        assert!(handed, "the gate is not given `access`: {new}");
-        // One handle is made, and `shared` is bound once: no other handle
-        // can stand in for either.
-        assert_eq!(new.matches("access_handle_for(").count(), 1, "{new}");
-        assert_eq!(new.matches("let access").count(), 1, "{new}");
+        assert!(handed, "the gate is not given `access`: {gated}");
+        // `gated` makes no handle, and `shared` is bound once: no other
+        // handle can stand in for either.
+        assert_eq!(gated.matches("access_handle_for(").count(), 0, "{gated}");
         let bindings = lines
             .iter()
             .filter(|line| line.starts_with("let") && line.contains("shared"))
             .count();
-        assert_eq!(bindings, 1, "{new}");
+        assert_eq!(bindings, 1, "{gated}");
+        // Each constructor makes one handle over the unit `SystemCapture`
+        // and hands that one to `gated`.
+        for signature in ["    pub fn new(", "    pub fn for_camera_start("] {
+            let body = body_of(&text, signature, "    }");
+            let lines: Vec<&str> = body.lines().map(str::trim).collect();
+            assert_eq!(body.matches("access_handle_for(").count(), 1, "{body}");
+            assert_eq!(body.matches("let access").count(), 1, "{body}");
+            assert!(lines.contains(&"SystemCapture,"), "{body}");
+            let to_gated = lines
+                .iter()
+                .any(|line| line.starts_with("gated(") && line.contains("access,"))
+                || lines.windows(3).any(|w| {
+                    w[0] == "gated(" && w[1].ends_with("_driver_setup(),") && w[2] == "access,"
+                });
+            assert!(to_gated, "`gated` is not given `access`: {body}");
+            // A fresh grants counter, and asking on before any builder
+            // (`for_camera_start` turns it off after, on the shared flag).
+            for line in ["Arc::default(),", "Arc::new(AtomicBool::new(true)),"] {
+                let count = lines.iter().filter(|l| **l == line).count();
+                assert_eq!(count, 1, "{line} in {body}");
+            }
+        }
     }
 }
 

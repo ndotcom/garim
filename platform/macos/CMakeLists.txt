@@ -55,7 +55,8 @@ add_executable(CameraExtension
   CameraExtension/DeviceSource.swift
   CameraExtension/StreamSource.swift
   CameraExtension/SinkStreamSource.swift
-  CameraExtension/FrameStore.swift)
+  CameraExtension/FrameStore.swift
+  CameraExtension/StartSignal.swift)
 target_link_libraries(CameraExtension PRIVATE TestPicture)
 set_target_properties(CameraExtension PROPERTIES
   MACOSX_BUNDLE ON
@@ -81,7 +82,8 @@ set_target_properties(Garim PROPERTIES
   XCODE_EMBED_PLUGINS_PATH ../Library/SystemExtensions)
 
 # The host bundle (ADR-0019): the cargo-built host, the ONNX Runtime library,
-# the bundled models, the licences and this extension, assembled by
+# the bundled models, the licences, this extension and the launch agent's
+# property list (HostApp/me.netwalk.garim.camera-start.plist), assembled by
 # scripts/bundle-host.sh into build/HostBundle/Garim.app and checked by
 # scripts/check-bundle.sh. Unsigned; not part of the default build, so
 # scripts/build.sh and the tool bundle above are unchanged. Configuring with
@@ -114,8 +116,10 @@ add_custom_target(GarimHostBundle
           --runtime-dir "${GARIM_ONNXRUNTIME_DIR}"
           --extension "$<TARGET_BUNDLE_DIR:CameraExtension>"
           --plist "${CMAKE_BINARY_DIR}/HostApp/Info.plist"
+          --agent "${CMAKE_CURRENT_SOURCE_DIR}/HostApp/me.netwalk.garim.camera-start.plist"
           ${_garim_release_inputs}
           --out "${CMAKE_BINARY_DIR}/HostBundle"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/HostApp/me.netwalk.garim.camera-start.plist"
   VERBATIM)
 add_dependencies(GarimHostBundle CameraExtension)
 
