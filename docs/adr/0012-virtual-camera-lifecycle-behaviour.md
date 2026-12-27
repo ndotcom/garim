@@ -1463,6 +1463,36 @@ as a reopen.
   switched off by the user: left for ever. Never from an unattended
   update's start (the banner would tell of it). No unregistration.
 
+**As built (2026-12-28; #1006, #1019; the registration, piece E, not yet).**
+The host started with `--started-by-camera` on macOS opens Garim with its
+window HIDDEN (not without one). The first show the user causes (the
+tray's Open, Settings or Help, opening Garim again, or the quit question,
+which a close request that meets a counted reader raises as in any Garim)
+makes the run an ordinary one. A camera start whose camera access is
+undetermined or refused counts no reader (the source reports the count as
+unknown), opens no camera, raises no prompt and ends after 30 s; opened
+then, it shows the set-up's access step and starts no loop by itself: the
+step's button asks the system, and after the grant the loop starts as in
+any first run. When the driver's state asks for a restart of Garim, an
+unopened camera start shows nothing, starts no loop, never restarts
+itself and ends after 30 s; each first reader starts one again; the
+user's next open meets the restart question. After a camera-started
+Garim has ended under a reader that keeps reading (a quit, a crash, the
+30 s end with no tray), nothing starts it again until that reader's
+stream goes through zero or the user opens Garim: the extension posts
+only where its reader count leaves zero. Seen on the development Mac
+with a signed host (macOS 26, M1, Photo Booth): one start per reader's
+open, no window, fed 1.7 to 2.0 s after the start's first log line (the
+source's first make 1.1 to 1.4 s); ended 30.2 to 30.5 s after the loop's
+stop; no start in a minute under a reader that kept reading after a kill
+or a quit, one start when its stream was toggled; access undetermined or
+refused: ended after 30 s under the open reader; the loop 0.56 s after
+the grant. Not seen: macOS 14 and 15, a start after a log-in, a second
+session, sleep and wake, the registered agent. One more limit, being
+closed by a change of its own: the 30 s are counted also while the
+keeper has not finished its first turn (nothing bounds that turn; 1.1 to
+1.4 s measured).
+
 **Stated limits.** With a start on demand and no tray item, the reader
 sees the driver's picture although a Garim process exists for up to 30 s.
 A camera start with a fault to tell (access refused, camera busy) and no
