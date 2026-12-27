@@ -2029,10 +2029,6 @@ impl Driver {
     /// The product's driver for a start without a window that a camera
     /// reader caused (ADR-0012 items 2 and 6): it reads as `system` does
     /// and never submits an activation at launch; a press still does.
-    #[expect(
-        dead_code,
-        reason = "called by the camera start's set-up handle (ADR-0012 item 2), added by the next commit"
-    )]
     pub(crate) fn reading_only() -> Driver {
         Driver::new_with(Box::new(Apple), Bounds::PRODUCT, here, false)
     }
