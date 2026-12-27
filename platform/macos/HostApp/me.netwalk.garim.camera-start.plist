@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- The launch agent that starts Garim when a reader opens Garim Camera
+     (ADR-0012 item 2): the camera extension posts the Darwin notification
+     named below where its reader count leaves zero, and launchd starts the
+     host's own executable with the argument of a start by a camera.
+     scripts/bundle-host.sh copies this file to
+     Contents/Library/LaunchAgents/; check-bundle.sh's rule `agent` holds it
+     to exactly these keys (nothing runs at login, nothing restarts the job,
+     only in a logged-in graphical session). -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>me.netwalk.garim.camera-start</string>
+	<key>BundleProgram</key>
+	<string>Contents/MacOS/Garim</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>Garim</string>
+		<string>--started-by-camera</string>
+	</array>
+	<key>LaunchEvents</key>
+	<dict>
+		<key>com.apple.notifyd.matching</key>
+		<dict>
+			<key>camera-reader-started</key>
+			<dict>
+				<key>Notification</key>
+				<string>me.netwalk.garim.camera-reader-started</string>
+			</dict>
+		</dict>
+	</dict>
+	<key>RunAtLoad</key>
+	<false/>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+</dict>
+</plist>

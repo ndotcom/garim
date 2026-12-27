@@ -5,7 +5,8 @@
 # the CameraExtension target) name nothing the spike left behind (the
 # counters property, feeder identities, the delay statistics, the block
 # code, the fed or the test picture, a process identifier), and the source
-# stream fills its placeholder with the neutral picture.
+# stream fills its placeholder with the neutral picture and posts the host's
+# start request only inside its `case .start:` block (check_start_post).
 #
 # Only the target's own list (`add_executable(CameraExtension`) is read,
 # not the TestPicture library the extension links: the library still holds
@@ -157,6 +158,56 @@ check_target() {
         echo "$file: 'fillNeutral(into: ' on $calls lines, wanted 2 (the spare and the pool)"
         failed=1
     fi
+    check_start_post "$root" "$file" "$sources" || failed=1
+    return "$failed"
+}
+
+# check_start_post <root> <stream file> <sources>: the start request
+# (ADR-0012 item 2) is posted on exactly one line of the stream source, with
+# StartSignal.name, inside its `case .start:` block (after the one line that
+# is `case .start:` alone, before the next `case` line), and in no other
+# listed file: `followReaderList` runs on every tick, and only that branch
+# is taken once, where the reader count leaves zero. Lines are compared with
+# their surrounding blanks removed.
+check_start_post() {
+    local root=$1 file=$2 sources=$3 line text n=0 starts=0 start=0 next=0
+    local posts=0 post=0 post_text='' other hits failed=0
+    while IFS= read -r line; do
+        n=$((n + 1))
+        text=${line#"${line%%[![:space:]]*}"}
+        text=${text%"${text##*[![:space:]]}"}
+        if [[ $text == 'case .start:' ]]; then
+            starts=$((starts + 1))
+            start=$n
+        elif ((start && !next)) && [[ $text == 'case '* ]]; then
+            next=$n
+        fi
+        if [[ $text == *notify_post* ]]; then
+            posts=$((posts + 1))
+            post=$n
+            post_text=$text
+        fi
+    done < <(lines_of "$root/$file")
+    if [[ $starts -ne 1 ]]; then
+        echo "$file: 'case .start:' on $starts lines, wanted 1"
+        failed=1
+    fi
+    if [[ $posts -ne 1 ]]; then
+        echo "$file: 'notify_post' on $posts lines, wanted 1 (the start request)"
+        failed=1
+    elif [[ $post_text != *'notify_post(StartSignal.name)'* ]]; then
+        echo "$file:$post: the post's argument is not StartSignal.name"
+        failed=1
+    elif ((starts == 1 && !(start < post && post < next))); then
+        echo "$file:$post: the post is not inside the 'case .start:' block"
+        failed=1
+    fi
+    while IFS= read -r other; do
+        [[ $other != "$file" ]] || continue
+        hits=$(grep_lines "$root/$other" -nF notify_post) || return 2
+        [[ -z $hits ]] || failed=1
+        print_hits "$other" "$hits"
+    done <<<"$sources"
     return "$failed"
 }
 
@@ -207,6 +258,18 @@ EOF
 let provider = 1
 EOF
     cat >"$target/CameraExtension/StreamSource.swift" <<'EOF'
+func followReaderList() {
+    switch change {
+    case .start:
+        startTimer()
+        if notify_post(StartSignal.name) != 0 {
+            logger.error("the start request could not be posted")
+        }
+    case .stop:
+        timer = nil
+    case nil: break
+    }
+}
 func makeSpare() {
     guard fillNeutral(into: buffer) else { return }
 }
@@ -220,6 +283,21 @@ private static func fillNeutral(into buffer: CVPixelBuffer) -> Bool {
 EOF
     echo 'let counters = Counters()' >"$target/CameraExtension/Library.swift"
 }
+
+# splice <file> <first> <last> [text]: lines <first> to <last> of the file
+# replaced by <text> (none: deleted); <last> = <first> - 1 inserts <text>
+# before line <first>. In the fixture's StreamSource.swift line 3 is
+# `case .start:`, lines 5 to 7 the post and line 8 `case .stop:`.
+splice() {
+    local file=$1 first=$2 last=$3 text=${4:-} n=0 line
+    while IFS= read -r line; do
+        n=$((n + 1))
+        if ((n == first)) && [[ -n $text ]]; then printf '%s\n' "$text"; fi
+        ((n >= first && n <= last)) || printf '%s\n' "$line"
+    done <"$file" >"$file.new"
+    mv "$file.new" "$file"
+}
+one_line_post='    _ = notify_post(StartSignal.name)'
 
 # to_crlf <file>: rewrites the file with CRLF line ends.
 to_crlf() {
@@ -348,13 +426,67 @@ fresh a_target_that_still_draws_the_test_picture_fails
 echo '    _ = TestPicture.draw(into: base)' >>"$target/CameraExtension/StreamSource.swift"
 run_check "$target"
 verdict a_target_that_still_draws_the_test_picture_fails 1 \
-    'CameraExtension/StreamSource.swift:11:     _ = TestPicture.draw(into: base)'
+    'CameraExtension/StreamSource.swift:23:     _ = TestPicture.draw(into: base)'
 
 fresh a_target_without_the_stream_source_fails
 printf 'add_executable(CameraExtension\n  CameraExtension/main.swift)\n' >"$target/CMakeLists.txt"
 run_check "$target"
 verdict a_target_without_the_stream_source_fails 1 \
     'CameraExtension/StreamSource.swift is not in the CameraExtension source list'
+
+# The start request (ADR-0012 item 2) is posted only where the reader count
+# leaves zero: `followReaderList` runs on every tick, so a post outside the
+# `case .start:` block would be sent thirty times a second.
+stream_swift=CameraExtension/StreamSource.swift
+
+fresh a_post_before_the_switch_fails
+splice "$target/$stream_swift" 5 7
+splice "$target/$stream_swift" 2 1 "$one_line_post"
+run_check "$target"
+verdict a_post_before_the_switch_fails 1 "$stream_swift:2: the post is not inside the 'case .start:' block"
+
+fresh a_post_after_the_switch_fails
+splice "$target/$stream_swift" 5 7
+splice "$target/$stream_swift" 9 8 "$one_line_post"
+run_check "$target"
+verdict a_post_after_the_switch_fails 1 "$stream_swift:9: the post is not inside the 'case .start:' block"
+
+fresh a_post_in_the_stop_case_fails
+splice "$target/$stream_swift" 5 7
+splice "$target/$stream_swift" 7 6 "$one_line_post"
+run_check "$target"
+verdict a_post_in_the_stop_case_fails 1 "$stream_swift:7: the post is not inside the 'case .start:' block"
+
+fresh a_second_post_fails
+splice "$target/$stream_swift" 8 7 "$one_line_post"
+run_check "$target"
+verdict a_second_post_fails 1 "$stream_swift: 'notify_post' on 2 lines, wanted 1"
+
+fresh a_missing_post_fails
+splice "$target/$stream_swift" 5 7
+run_check "$target"
+verdict a_missing_post_fails 1 "$stream_swift: 'notify_post' on 0 lines, wanted 1"
+
+fresh a_post_beside_a_one_line_start_case_fails
+splice "$target/$stream_swift" 3 7 '    case .start: startTimer(); _ = notify_post(StartSignal.name)'
+run_check "$target"
+verdict a_post_beside_a_one_line_start_case_fails 1 "$stream_swift: 'case .start:' on 0 lines, wanted 1"
+
+fresh a_post_of_another_name_fails
+splice "$target/$stream_swift" 5 5 '        if notify_post("other") != 0 {'
+run_check "$target"
+verdict a_post_of_another_name_fails 1 "$stream_swift:5: the post's argument is not StartSignal.name"
+
+fresh a_post_in_another_extension_file_fails
+echo '_ = notify_post(StartSignal.name)' >>"$target/CameraExtension/main.swift"
+run_check "$target"
+verdict a_post_in_another_extension_file_fails 1 \
+    "CameraExtension/main.swift:3: _ = notify_post(StartSignal.name)"
+
+fresh a_crlf_post_inside_the_start_case_passes
+to_crlf "$target/$stream_swift"
+run_check "$target"
+verdict a_crlf_post_inside_the_start_case_passes 0
 
 # ---- the real check -------------------------------------------------------
 
