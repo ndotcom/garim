@@ -372,7 +372,9 @@ rule_agent() {
     local entries=() entry plist=$contents/Library/LaunchAgents/$AGENT_FILE executable key keys
     while IFS= read -r -d '' entry; do entries+=("$(basename "$entry")"); done < <(find "$contents/Library" \
         -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
-    if [[ ${#entries[@]} -ne 2 || " ${entries[*]} " != *" SystemExtensions "* || " ${entries[*]} " != *" LaunchAgents "* ]]; then
+    # Name by name: a name may hold a space, so the list is not joined.
+    if [[ ${#entries[@]} -ne 2 ]] || ! { [[ ${entries[0]} == SystemExtensions && ${entries[1]} == LaunchAgents ]] ||
+        [[ ${entries[0]} == LaunchAgents && ${entries[1]} == SystemExtensions ]]; }; then
         fail agent "Contents/Library must hold exactly SystemExtensions and LaunchAgents; it holds ${#entries[@]} entries"
     fi
     entries=()

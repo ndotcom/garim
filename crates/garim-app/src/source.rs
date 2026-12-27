@@ -481,7 +481,8 @@ impl<C: Capture, M> Source<C, M> {
     }
 
     /// The last word on camera access: `None` before the first start
-    /// asked; `Pending` from the moment a start asks until the system's
+    /// asked, and after a start that only read an undetermined status;
+    /// `Pending` from the moment a start asks until the system's
     /// answer arrives; then `Granted` or `Refused`, as the answer, or as a
     /// start read it, says. Never fails.
     pub fn access_state(&self) -> Option<Access> {
@@ -568,11 +569,7 @@ impl<C: Capture, M> Source<C, M> {
             }
         }));
         match access {
-            Access::Granted => {
-                self.access.store(access_code(access), Ordering::SeqCst);
-                self.grants.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }
+            Access::Granted => self.granted_at_start(),
             Access::Refused => {
                 self.access.store(access_code(access), Ordering::SeqCst);
                 Err(StageError::capture(CaptureErrorKind::Permission))
@@ -584,17 +581,31 @@ impl<C: Capture, M> Source<C, M> {
     /// [`Source::ask_access`] without asking: a start of a Garim with no
     /// window must not raise the system's prompt (ADR-0012 item 2). An
     /// undetermined status is not stored as `Pending`, which says that the
-    /// system is asking the user now: no dialog exists.
+    /// system is asking the user now: no dialog exists; it clears an
+    /// earlier start's answer, which no longer holds.
     fn read_access(&self) -> Result<(), StageError> {
         match self.capture.access_status() {
-            Access::Granted => Ok(()),
+            Access::Granted => self.granted_at_start(),
             Access::Refused => {
                 self.access
                     .store(access_code(Access::Refused), Ordering::SeqCst);
                 Err(StageError::capture(CaptureErrorKind::Permission))
             }
-            Access::Pending => Err(StageError::capture(CaptureErrorKind::Permission)),
+            Access::Pending => {
+                self.access.store(ACCESS_UNKNOWN, Ordering::SeqCst);
+                Err(StageError::capture(CaptureErrorKind::Permission))
+            }
         }
+    }
+
+    /// A start found access granted, asked or read: stored, and counted
+    /// for the reader guard ([`Source::guarded`]). No answered hook: that
+    /// is for answers to a question a start left pending.
+    fn granted_at_start(&self) -> Result<(), StageError> {
+        self.access
+            .store(access_code(Access::Granted), Ordering::SeqCst);
+        self.grants.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     /// This source with `check` run on each start after the file check and
@@ -1726,6 +1737,28 @@ mod tests {
         assert_eq!(start_of(&mut source), Err(PERMISSION));
         assert_eq!(script.requests(), 0, "camera access was asked");
         assert_eq!(source.access_state(), Some(Access::Refused));
+    }
+
+    /// A read grant is a grant: stored, and counted for the reader guard,
+    /// as the asked-and-granted start does.
+    #[test]
+    fn a_camera_start_that_reads_granted_stores_and_counts_the_grant() {
+        let (mut source, handle, script) = camera_start(Access::Granted);
+        let _ = start_of(&mut source);
+        assert_eq!(script.requests(), 0, "camera access was asked");
+        assert_eq!(source.access_state(), Some(Access::Granted));
+        assert_eq!(handle.grants.load(Ordering::SeqCst), 1);
+    }
+
+    /// An undetermined status read leaves no earlier answer standing, and
+    /// is not stored as `Pending` either: no dialog exists.
+    #[test]
+    fn a_camera_start_that_reads_undetermined_clears_an_earlier_answer() {
+        let (mut source, _handle, script) = camera_start(Access::Refused);
+        assert_eq!(start_of(&mut source), Err(PERMISSION));
+        script.set(Access::Pending);
+        assert_eq!(start_of(&mut source), Err(PERMISSION));
+        assert_eq!(source.access_state(), None);
     }
 
     #[test]

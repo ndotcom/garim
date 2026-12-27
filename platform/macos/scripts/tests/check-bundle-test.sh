@@ -971,6 +971,42 @@ run_check
 verdict an_agent_with_a_second_launch_event_fails 1 \
     'check-bundle: agent: its LaunchEvents is not the one notification me.netwalk.garim.camera-reader-started'
 
+fresh a_linked_agent_fails
+mv "$agent" "$app/Contents/Library/agent-target.plist"
+ln -s ../agent-target.plist "$agent"
+run_check
+verdict a_linked_agent_fails 1 "check-bundle: agent: Contents/Library/LaunchAgents must hold exactly $agent_name, a regular file"
+
+fresh a_hidden_second_agent_fails
+cp "$agent" "$app/Contents/Library/LaunchAgents/.x.plist"
+run_check
+verdict a_hidden_second_agent_fails 1 "check-bundle: agent: Contents/Library/LaunchAgents must hold exactly $agent_name"
+
+fresh an_agent_run_at_load_as_a_string_fails
+plutil -replace RunAtLoad -string false "$agent"
+run_check
+verdict an_agent_run_at_load_as_a_string_fails 1 'check-bundle: agent: its RunAtLoad is not false'
+
+fresh an_agent_event_with_a_second_key_fails
+plutil -insert "$events.camera-reader-started.Other" -string me.netwalk.other "$agent"
+run_check
+verdict an_agent_event_with_a_second_key_fails 1 \
+    'check-bundle: agent: its LaunchEvents is not the one notification me.netwalk.garim.camera-reader-started'
+
+# One directory whose name holds both names and a space: the listing is
+# compared name by name, not as one string.
+fresh a_library_entry_with_both_names_fails
+mv "$app/Contents/Library/SystemExtensions" "$app/Contents/Library/LaunchAgents SystemExtensions"
+run_check
+verdict a_library_entry_with_both_names_fails 1 \
+    'check-bundle: agent: Contents/Library must hold exactly SystemExtensions and LaunchAgents'
+
+# launchd reads a binary property list as well as an XML one.
+fresh a_binary_agent_passes
+plutil -convert binary1 "$agent"
+run_check
+verdict a_binary_agent_passes 0 '!check-bundle: agent:'
+
 fresh the_agents_program_follows_the_executable_key
 mv "$app/Contents/MacOS/Garim" "$app/Contents/MacOS/Other"
 plutil -replace CFBundleExecutable -string Other "$app/Contents/Info.plist"

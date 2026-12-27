@@ -2595,6 +2595,12 @@ fn real_source_shares_its_handles_grants_and_follows_its_watch() {
                     w[0] == "gated(" && w[1].ends_with("_driver_setup(),") && w[2] == "access,"
                 });
             assert!(to_gated, "`gated` is not given `access`: {body}");
+            // A fresh grants counter, and asking on before any builder
+            // (`for_camera_start` turns it off after, on the shared flag).
+            for line in ["Arc::default(),", "Arc::new(AtomicBool::new(true)),"] {
+                let count = lines.iter().filter(|l| **l == line).count();
+                assert_eq!(count, 1, "{line} in {body}");
+            }
         }
     }
 }

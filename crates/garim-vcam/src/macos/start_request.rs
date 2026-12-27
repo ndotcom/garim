@@ -39,14 +39,19 @@ pub(crate) fn take_launch_event(bound: Duration) -> LaunchEvent {
 
 /// Runs `install` at most once per `installed` and waits at most `bound`
 /// for the first request on the receiver it gives; every later call
-/// answers `None` at once.
+/// answers `None` at once, also after an `install` that panicked (it is
+/// not run again: the header leaves a second handler undefined).
 pub(super) fn take_once(
     installed: &Once,
     install: impl FnOnce() -> Receiver<()>,
     bound: Duration,
 ) -> LaunchEvent {
     let mut receiver = None;
-    installed.call_once(|| receiver = Some(install()));
+    installed.call_once_force(|state| {
+        if !state.is_poisoned() {
+            receiver = Some(install());
+        }
+    });
     match receiver {
         Some(receiver) if receiver.recv_timeout(bound).is_ok() => LaunchEvent::Taken,
         _ => LaunchEvent::None,

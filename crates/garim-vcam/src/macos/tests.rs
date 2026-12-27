@@ -2868,6 +2868,28 @@ fn a_take_with_no_request_within_the_bound_is_none() {
     drop(sender);
 }
 
+/// An installer that panicked leaves its `Once` poisoned; a later take
+/// answers `None` and never installs again (the header leaves a second
+/// handler for the stream undefined).
+#[test]
+fn a_take_after_a_failed_install_is_none() {
+    let installed = std::sync::Once::new();
+    let first = catch_unwind(AssertUnwindSafe(|| {
+        super::start_request::take_once(&installed, || panic!("install failed"), Duration::ZERO)
+    }));
+    assert!(first.is_err());
+    let second =
+        super::start_request::take_once(&installed, || panic!("installed twice"), Duration::ZERO);
+    assert_eq!(second, crate::start::LaunchEvent::None);
+}
+
+/// `CGSession.h` spells the macro `CFSTR("kCGSSessionOnConsoleKey")`, with
+/// a double S: a misspelt key reads as "unknown" on every Mac.
+#[test]
+fn the_console_key_is_the_headers() {
+    assert_eq!(super::console::ON_CONSOLE_KEY, "kCGSSessionOnConsoleKey");
+}
+
 #[test]
 fn the_console_answer_maps_every_reading() {
     use super::console::console_answer;

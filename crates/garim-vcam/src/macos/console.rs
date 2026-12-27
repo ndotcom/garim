@@ -20,7 +20,7 @@ unsafe extern "C" {
 
 /// `kCGSessionOnConsoleKey` is a `CFSTR` macro in `CGSession.h`, not a
 /// symbol, so its text is spelled here.
-const ON_CONSOLE_KEY: &str = "kCGSSessionOnConsoleKey";
+pub(super) const ON_CONSOLE_KEY: &str = "kCGSSessionOnConsoleKey";
 
 /// See [`crate::start::console_session`].
 pub(crate) fn console_session() -> Console {
