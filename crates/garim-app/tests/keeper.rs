@@ -8351,3 +8351,12 @@ fn the_count_of_turns_stands_while_a_listing_blocks() {
     rig.wait_turn();
     assert!(rig.keeper().turns_finished() > before);
 }
+
+#[test]
+fn the_keeper_says_when_its_thread_has_ended() {
+    let rig = rig();
+    rig.wait_turn();
+    assert!(!rig.keeper().thread_ended());
+    assert_eq!(rig.keeper().quit_and_wait(GUARD), QuitOutcome::Stopped);
+    assert!(rig.keeper().thread_ended());
+}

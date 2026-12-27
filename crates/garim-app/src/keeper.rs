@@ -1990,6 +1990,13 @@ impl Keeper {
         self.shared.lock().turns
     }
 
+    /// True once the keeper thread has returned or unwound; its view is
+    /// final from then on (no turn follows). A short lock, as
+    /// [`Keeper::turns_finished`]; never waits.
+    pub fn thread_ended(&self) -> bool {
+        self.shared.lock().thread_ended
+    }
+
     /// The lock state [`Keeper::set_locked`] last stored; `false` when no
     /// call came (macOS and Linux, which do not watch the lock). A short
     /// lock, as [`Keeper::readers_taken`]; never waits behind a start, a

@@ -2670,7 +2670,9 @@ impl App {
         // Read before the view: a turn that finishes between the two reads
         // then makes this pass look staler than it is, never fresher.
         let turns = self.keeper.turns_finished();
-        let fresh = turns != self.camera_turns;
+        // A keeper whose thread has ended finishes no more turns, but its
+        // view is final: as fresh as it will ever be.
+        let fresh = turns != self.camera_turns || self.keeper.thread_ended();
         self.camera_turns = turns;
         let busy = self.camera_busy(&self.keeper.view());
         if self
