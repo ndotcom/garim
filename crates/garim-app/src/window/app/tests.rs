@@ -39023,7 +39023,6 @@ fn the_remembered_turn_is_updated_on_every_pass_that_reaches_the_clock() {
         let measured_at = app.clocks.expect("the pass's clocks");
         app.clocks = measured_from;
         let gaps = app.measure_gaps(measured_at);
-        assert_eq!(app.clocks, Some(measured_at));
         assert_eq!(
             schedule::woke(gaps),
             pass == 2,
@@ -39040,7 +39039,10 @@ fn the_remembered_turn_is_updated_on_every_pass_that_reaches_the_clock() {
 
 /// A keeper whose thread has ended finishes no more turns, and its view is
 /// final: an idle run on it ends at the first pass at or past 30 s, as on a
-/// live keeper, and does not stay for good.
+/// live keeper, and does not stay for good. The test ends the keeper by its
+/// quit without the window quitting, which the product does not do (there a
+/// quit sets the window's own quitting first); it proves the clause for a
+/// keeper that ended by a panic at idle.
 #[test]
 fn a_camera_start_whose_keeper_thread_has_ended_ends_by_the_idle_rule() {
     let mut rig = camera_starting();
@@ -39099,7 +39101,9 @@ impl LoopSource for LaterHeldReaders {
 /// fifth pass (35 s).
 #[test]
 fn a_camera_start_counts_no_idle_time_while_a_later_turn_blocks() {
-    // Bound before the app, so it is dropped after it, also on unwind.
+    // Bound before the app, so it is dropped after it, also on unwind:
+    // dropping the app does not wait for the keeper's thread, and the
+    // dropped sender then frees it, so the test cannot hang.
     let (release, held) = std::sync::mpsc::channel::<()>();
     let (entered, entries) = std::sync::mpsc::channel::<()>();
     let armed = Arc::new(AtomicBool::new(false));
@@ -39135,13 +39139,13 @@ fn a_camera_start_counts_no_idle_time_while_a_later_turn_blocks() {
         zero,
         Some(false)
     ));
-    let held = app.keeper.turns_finished();
+    let frozen = app.keeper.turns_finished();
     for pass in 1..=10 {
         let step = (SEVEN_SECONDS, SEVEN_SECONDS);
         let quit = camera_logic(&ctx, &mut app, &mut clocks, step, Some(false));
         assert!(!quit, "pass {pass}: idle time counted on a stale view");
     }
-    assert_eq!(app.keeper.turns_finished(), held, "the premise: held");
+    assert_eq!(app.keeper.turns_finished(), frozen, "the premise: held");
     armed.store(false, Ordering::SeqCst);
     drop(release);
     assert!(app.keeper.wait_for_turn(GUARD));

@@ -2670,8 +2670,10 @@ impl App {
         // Read before the view: a turn that finishes between the two reads
         // then makes this pass look staler than it is, never fresher.
         let turns = self.keeper.turns_finished();
-        // A keeper whose thread has ended finishes no more turns, but its
-        // view is final: as fresh as it will ever be.
+        // A keeper whose thread has ended finishes no more turns and what
+        // it wrote is final, so the pass counts as fresh. In the product
+        // that is a keeper that panicked with its phase at idle: one that
+        // ended with a loop phase reads busy and does not end by this rule.
         let fresh = turns != self.camera_turns || self.keeper.thread_ended();
         self.camera_turns = turns;
         let busy = self.camera_busy(&self.keeper.view());
