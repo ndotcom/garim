@@ -308,7 +308,9 @@ pub fn set_mask_light(plan: &mut CoverPlan, x: f32) {
 }
 
 /// Marks `plan` as one made while the policy held a record that does not
-/// count, so [`crate::CoverInput::may_freeze`] is `false` for it, whatever
+/// count, or while a detection under the tracker's start bar had no
+/// reported track in that frame or within one grace period before it
+/// (#38), so [`crate::CoverInput::may_freeze`] is `false` for it, whatever
 /// its regions.
 pub fn set_not_for_freeze(plan: &mut CoverPlan) {
     plan.set_not_for_freeze();

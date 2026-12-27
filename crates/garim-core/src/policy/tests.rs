@@ -3030,6 +3030,20 @@ fn unreported_low_before_the_last_accepted_time_is_ignored() {
     assert!(rig.plan.may_freeze());
 }
 
+/// Taken before row C1: a frame refused for its tracks (here a repeated
+/// id) still records the bit. Its neutral window lasts exactly the grace
+/// the bit is read for, so no covered frame falls inside that grace and the
+/// time is read from the run.
+#[test]
+fn unreported_low_on_a_frame_refused_for_its_tracks_is_recorded() {
+    let mut rig = Rig::new();
+    rig.step(0, &[seen(1, face_at(100))]);
+    rig.unreported_low = true;
+    let twins = [seen(1, face_at(100)), seen(1, face_at(400))];
+    assert_eq!(rig.step(100, &twins), PolicyOutput::Neutral, "row C1");
+    assert_eq!(unreported_low_at(&rig), Some(at(100)));
+}
+
 #[test]
 fn unreported_low_ends_the_start_up_wait() {
     let mut rig = Rig::new();

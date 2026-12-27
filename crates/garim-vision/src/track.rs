@@ -17,7 +17,8 @@
 //!   towards confirmation as any track is but is not reported; a track is
 //!   reported once a detection of it reaches the bar, with its run and its
 //!   confirmation as they stand (#38). Tentative tracks are at most
-//!   [`CoverPolicy::MAX_FACES`] more, and take no id and no capacity.
+//!   [`CoverPolicy::MAX_FACES`] more, and take no id and none of the
+//!   reported tracks' capacity.
 //! - Ids start at 1 on each capture generation, are given when a track is
 //!   first reported, and are never reused within one, even across an error;
 //!   each id appears at most once per frame.
@@ -52,8 +53,10 @@ const MAX_FACES: usize = CoverPolicy::MAX_FACES;
 /// Measured over 51 clips (#38): detections of things that are not faces
 /// mostly scored 0.30 to 0.44, ordinary real faces 0.89 to 0.96, and a hard
 /// face's first frames as low as 0.32, which a tentative track keeps
-/// counting. 0.45 is the maintainer's decision of 2026-12-27 from that
-/// measurement.
+/// counting; a hand scored up to 0.79, and in the first measurement 35 of
+/// 86 covers of things that were not faces remained at 0.45: the bar
+/// removes most low-scoring non-faces, not all. 0.45 is the maintainer's
+/// decision of 2026-12-27 from that measurement.
 const START_SCORE: f32 = 0.45;
 /// Tentative tracks held at most at once; one more drops the one seen
 /// longest ago.
@@ -1112,16 +1115,24 @@ mod tests {
             detections.push(face_scored(200 * i as i32, 3000, 0.35));
             tracker.update(at(10 * i as u64), &detections).unwrap();
         }
-        assert_eq!(tentatives(&tracker).len(), TENTATIVES);
+        // The bound is `MAX_FACES`, written out so that a changed constant
+        // fails here.
+        assert_eq!(tentatives(&tracker).len(), 32);
+        // Tentative 0, the first made, is seen again: tentative 1 is now the
+        // one seen longest ago, so index order and time order differ.
+        let mut detections = reported.clone();
+        detections.push(face_scored(0, 3000, 0.35));
+        tracker.update(at(320), &detections).unwrap();
         let mut detections = reported.clone();
         detections.push(face_scored(0, 6000, 0.35));
         let tracks = tracker.update(at(330), &detections).unwrap();
         assert_eq!(ids(tracks), [1, 2]);
         assert!(tracks.iter().all(|t| lost_for(t).is_none()), "{tracks:?}");
         let left = tentatives(&tracker);
-        assert_eq!(left.len(), TENTATIVES);
-        assert!(!left.contains(&(0, 3000)), "the one seen longest ago");
-        assert!(left.contains(&(200, 3000)) && left.contains(&(0, 6000)));
+        assert_eq!(left.len(), 32);
+        assert!(!left.contains(&(200, 3000)), "the one seen longest ago");
+        assert!(left.contains(&(0, 3000)), "seen again, kept");
+        assert!(left.contains(&(400, 3000)) && left.contains(&(0, 6000)));
     }
 
     #[test]
@@ -1418,15 +1429,29 @@ mod tests {
         }
     }
 
-    /// One frame of scored faces: whether a new generation starts, the time
-    /// step in ms, and each grid cell's score.
-    type ScoredStep = (bool, i64, std::collections::BTreeMap<(i32, i32), f32>);
+    /// One frame of scored detections: whether a new generation starts,
+    /// the time step in ms, and the detections.
+    type ScoredStep = (bool, i64, Vec<Detection>);
 
     /// As [`any_distinct_frames`], each face with a score from 0.3 (the
     /// decoder's bar) to 1, so both sides of the start bar occur. Distinct
     /// cells give distinct boxes, so a track's box names its detection.
     fn any_scored_frames() -> impl Strategy<Value = Vec<ScoredStep>> {
-        let faces = prop::collection::btree_map((0..6_i32, 0..4_i32), 0.3_f32..1.0, 0..20);
+        let faces = prop::collection::btree_map((0..6_i32, 0..4_i32), 0.3_f32..1.0, 0..20)
+            .prop_map(|cells| {
+                let face = |(&(c, r), &score)| face_scored(150 * c + r, 150 * r, score);
+                cells.iter().map(face).collect::<Vec<_>>()
+            });
+        prop::collection::vec((prop::bool::weighted(0.05), -50_i64..700, faces), 1..40)
+    }
+
+    /// Up to 32 scored detections a frame on one row, 20 px steps with up
+    /// to 9 px of jitter, so 100 px boxes overlap: pairs compete in the
+    /// association, and boxes repeat within a frame.
+    fn any_overlapping_frames() -> impl Strategy<Value = Vec<ScoredStep>> {
+        let face = (0..20_i32, 0..10_i32, 0.3_f32..1.0)
+            .prop_map(|(step, jitter, score)| face_scored(20 * step + jitter, 0, score));
+        let faces = prop::collection::vec(face, 0..=MAX_FACES);
         prop::collection::vec((prop::bool::weighted(0.05), -50_i64..700, faces), 1..40)
     }
 
@@ -1448,6 +1473,11 @@ mod tests {
                 matches!(t.observation(), Observation::Detected(_)) && t.rect() == detection.rect()
             })
         }
+
+        /// Whether a detection of this frame scores under the bar.
+        fn has_a_low_detection(&self) -> bool {
+            self.detections.iter().any(|d| d.score() < START_SCORE)
+        }
     }
 
     /// Feeds `frames` to a new tracker and hands `check` each frame.
@@ -1457,13 +1487,9 @@ mod tests {
     ) -> Result<(), TestCaseError> {
         let mut tracker = FaceTracker::new();
         let (mut generation, mut millis) = (1, 1000_i64);
-        for (new_generation, step, cells) in frames {
+        for (new_generation, step, detections) in frames {
             generation += u64::from(new_generation);
             millis = (millis + step).max(0);
-            let detections: Vec<_> = cells
-                .iter()
-                .map(|(&(c, r), &score)| face_scored(150 * c + r, 150 * r, score))
-                .collect();
             let accepted = tracker
                 .update(stamp_in(generation, millis as u64), &detections)
                 .is_ok();
@@ -1478,24 +1504,52 @@ mod tests {
         Ok(())
     }
 
+    /// An id is first reported on a detection at or above the bar: made by
+    /// one, or promoted by one.
+    fn never_reported_while_low(frames: Vec<ScoredStep>) -> Result<(), TestCaseError> {
+        let mut issued = HashSet::new();
+        replay(frames, |shown| {
+            if shown.new_generation {
+                issued.clear();
+            }
+            for track in shown.reported.unwrap_or_default() {
+                if issued.insert(track.id()) {
+                    prop_assert!(matches!(track.observation(), Observation::Detected(_)));
+                    prop_assert!(track.score() >= START_SCORE, "{:?}", track);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// At most [`TRACKS`] tracks held and [`CoverPolicy::MAX_FACES`]
+    /// reported; each reported id once a frame and never issued twice in a
+    /// generation.
+    fn within_bounds_and_ids_never_reused(frames: Vec<ScoredStep>) -> Result<(), TestCaseError> {
+        let (mut issued, mut previous) = (HashSet::new(), HashSet::new());
+        replay(frames, |shown| {
+            if shown.new_generation {
+                issued.clear();
+                previous.clear();
+            }
+            let reported = shown.reported.unwrap_or_default();
+            // Twice `MAX_FACES`, written out so that a changed constant fails
+            // here.
+            prop_assert!(shown.held <= 64 && reported.len() <= MAX_FACES);
+            let current: HashSet<TrackId> = reported.iter().map(FaceTrack::id).collect();
+            prop_assert_eq!(current.len(), reported.len());
+            for id in current.difference(&previous) {
+                prop_assert!(issued.insert(*id), "{:?} reused", id);
+            }
+            previous = current;
+            Ok(())
+        })
+    }
+
     proptest! {
         #[test]
         fn a_tentative_track_is_never_reported_while_low(frames in any_scored_frames()) {
-            // An id is first reported on a detection at or above the bar:
-            // made by one, or promoted by one.
-            let mut issued = HashSet::new();
-            replay(frames, |shown| {
-                if shown.new_generation {
-                    issued.clear();
-                }
-                for track in shown.reported.unwrap_or_default() {
-                    if issued.insert(track.id()) {
-                        prop_assert!(matches!(track.observation(), Observation::Detected(_)));
-                        prop_assert!(track.score() >= START_SCORE, "{:?}", track);
-                    }
-                }
-                Ok(())
-            })?;
+            never_reported_while_low(frames)?;
         }
 
         #[test]
@@ -1525,23 +1579,35 @@ mod tests {
 
         #[test]
         fn the_tracker_stays_within_its_bounds_and_never_reuses_an_id(frames in any_scored_frames()) {
-            let (mut issued, mut previous) = (HashSet::new(), HashSet::new());
+            within_bounds_and_ids_never_reused(frames)?;
+        }
+
+        #[test]
+        fn with_overlapping_boxes_a_tentative_track_is_never_reported_while_low(
+            frames in any_overlapping_frames()
+        ) {
+            never_reported_while_low(frames)?;
+        }
+
+        #[test]
+        fn with_overlapping_boxes_the_tracker_stays_within_its_bounds_and_never_reuses_an_id(
+            frames in any_overlapping_frames()
+        ) {
+            within_bounds_and_ids_never_reused(frames)?;
+        }
+
+        #[test]
+        fn with_overlapping_boxes_unreported_low_needs_a_low_detection(
+            frames in any_overlapping_frames()
+        ) {
             replay(frames, |shown| {
-                if shown.new_generation {
-                    issued.clear();
-                    previous.clear();
+                if shown.unreported_low {
+                    prop_assert!(shown.reported.is_some() && shown.has_a_low_detection());
                 }
-                let reported = shown.reported.unwrap_or_default();
-                prop_assert!(shown.held <= TRACKS && reported.len() <= MAX_FACES);
-                let current: HashSet<TrackId> = reported.iter().map(FaceTrack::id).collect();
-                prop_assert_eq!(current.len(), reported.len());
-                for id in current.difference(&previous) {
-                    prop_assert!(issued.insert(*id), "{:?} reused", id);
-                }
-                previous = current;
                 Ok(())
             })?;
         }
+
         #[test]
         fn tracker_never_emits_two_tracks_with_one_id(frames in any_distinct_frames()) {
             let mut tracker = FaceTracker::new();

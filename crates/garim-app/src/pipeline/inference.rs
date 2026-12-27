@@ -2214,33 +2214,37 @@ mod tests {
         }
     }
 
-    /// A lone detection under the start bar from the first frame on. Before
-    /// the start bar it made a track and a record, which counted inside the
-    /// start's exemption: the first frame was `Covered` at once. Now it has
-    /// no track; the tracker's bit ends the start-up wait as a detected face
-    /// that does not count does, so the first frame is the face-lost
-    /// setting's ("the last covered frame held still", with no covered frame
-    /// ever planned to keep), not the neutral frame, and no frame is
-    /// `Covered`.
+    /// Whether the freeze may keep a frame planned `policy` with `may_freeze`:
+    /// it keeps only `Covered` plans the policy did not mark
+    /// (`frame_cover.rs`, its `all_detected`), so a `FaceNotFound` plan is
+    /// never kept whatever its mark.
+    fn keepable((policy, may_freeze): (PolicyOutput, bool)) -> bool {
+        policy == PolicyOutput::Covered && may_freeze
+    }
+
+    /// A lone detection under the start bar from the first frame on has no
+    /// track, so no record counts inside the start's exemption and no frame
+    /// is `Covered`; the tracker's bit ends the start-up wait as a detected
+    /// face that does not count does: the first frame is the face-lost
+    /// setting's, not the neutral frame. Under "the last covered frame held
+    /// still" no frame is one the freeze may keep.
     #[test]
     fn a_low_detection_alone_is_not_covered_and_is_not_kept_for_the_freeze() {
         let mut bench = Bench::new();
         bench.settings.face_lost = FaceLostSetting::Freeze;
         let lost = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
         for millis in [0, 100, 200, 300, 400] {
-            bench.stages.detector = Some(Faces(vec![low_detection(FACE_1)]));
-            bench.deliver(millis);
-            assert_eq!(bench.plan.policy(), lost, "at {millis}");
+            let planned = bench.frame_kept(millis, vec![low_detection(FACE_1)]);
+            assert_eq!(planned.0, lost, "at {millis}");
             assert!(bench.plan.regions().is_empty(), "at {millis}");
+            assert!(!keepable(planned), "at {millis}");
         }
     }
 
     /// A face confirmed and covered, then a detection under the start bar
-    /// elsewhere. Before the start bar that detection was a record that did
-    /// not count (the confirmed face had closed the exemption), which kept
-    /// its frame from the freeze; now it has no record, and the tracker's
-    /// bit keeps that frame, and one grace period (500 ms) after it, from
-    /// the freeze: a face lost later is held still on a frame from before.
+    /// elsewhere: that detection has no record; the tracker's bit keeps
+    /// that frame, and one grace period (500 ms) after it, from the freeze:
+    /// a face lost later is held still on a frame from before.
     #[test]
     fn a_low_detection_beside_a_face_keeps_that_frame_from_the_freeze() {
         let mut bench = Bench::new();
@@ -2255,6 +2259,46 @@ mod tests {
         assert_eq!(bench.frame_kept(433, beside), (covered, false));
         assert_eq!(bench.frame_kept(933, alone()), (covered, false), "grace");
         assert_eq!(bench.frame_kept(934, alone()), (covered, true), "past it");
+    }
+
+    /// A detection under the start bar is not covered until a detection of
+    /// its track reaches the bar; then its track is reported, confirmed by
+    /// the run it made while low, and covered in that frame.
+    #[test]
+    fn a_low_detection_becomes_covered_when_it_reaches_the_bar() {
+        let mut bench = Bench::new();
+        let lost = PolicyOutput::FaceNotFound(bench.settings.face_lost);
+        for millis in [0, 100, 200] {
+            bench.stages.detector = Some(Faces(vec![low_detection(FACE_1)]));
+            bench.deliver(millis);
+            assert_eq!(bench.plan.policy(), lost, "at {millis}");
+            assert!(bench.plan.regions().is_empty(), "at {millis}");
+        }
+        assert_eq!(bench.frame(300, &[FACE_1]), PolicyOutput::Covered);
+        assert_eq!(bench.plan.regions().len(), 1);
+        assert!(bench.covers(FACE_1));
+    }
+
+    /// A detect error after a frame with a detection under the start bar
+    /// gives the neutral frame at once: the bit is read only with tracks.
+    #[test]
+    fn a_detect_error_after_a_low_detection_is_neutral_at_once() {
+        let mut bench = Bench::new();
+        bench.stages.detector = Some(Faces(vec![low_detection(FACE_1)]));
+        bench.deliver(0);
+        let lost = PolicyOutput::FaceNotFound(bench.settings.face_lost);
+        assert_eq!(bench.plan.policy(), lost, "premise");
+        bench.stages.detector = None;
+        bench.stages.make_detector = || {
+            Err(StageError {
+                stage: Stage::Detect,
+                recovery: Recovery::Restart,
+            })
+        };
+        let state = bench.deliver(33);
+        assert!(matches!(state, Some(super::InferenceState::Failed(_))));
+        assert_eq!(bench.plan.policy(), PolicyOutput::Neutral);
+        assert!(bench.plan.regions().is_empty());
     }
 
     #[test]
