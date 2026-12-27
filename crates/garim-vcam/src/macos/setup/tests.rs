@@ -758,6 +758,10 @@ fn a_reading_only_driver_never_asks_for_the_agent() {
     assert_eq!(asking.asks, 0);
 }
 
+/// In a bundle that is not installed no read is submitted, so no read can be
+/// accepted and no switched-on copy is ever known: the read's condition
+/// already keeps the agent from being asked. The `installed` condition is a
+/// second guard that no test can isolate; this test pins only the outcome.
 #[test]
 fn a_bundle_that_is_not_installed_never_asks_for_the_agent() {
     let (mut asking, read) = Asking::started(true, not_installed());
@@ -794,14 +798,33 @@ fn the_driver_hands_the_agent_to_the_system_once_after_the_user_opened() {
     assert_eq!(agents.load(Ordering::Relaxed), 1, "once per run");
 }
 
+/// A switched-on copy is really read on the reading-only driver (by the
+/// press's route: the launch read shows the copy off, the press's
+/// activation completes and its re-read shows it on) after the user's
+/// opening: only the start without a window keeps the agent from being
+/// asked.
 #[test]
 fn a_reading_only_driver_hands_nothing_to_the_system() {
-    let (system, _) = fake(false);
+    let (system, submits) = fake(false);
     let agents = Arc::clone(&system.agents);
     let driver = Driver::new_with(system, NEVER, installed, false);
     barrier(&driver);
     driver.user_opened_window();
-    send(&driver, found(1, &[ON]));
+    send(&driver, found(1, &[OFF]));
+    driver.request();
+    barrier(&driver);
+    let activation = one(lock(&submits)
+        .iter()
+        .filter(|s| s.0 == Kind::Activation)
+        .map(|s| s.1)
+        .collect());
+    send(&driver, completed(activation));
+    let reread = lock(&submits).last().map_or(0, |&(_, id)| id);
+    assert_ne!(reread, activation, "the completion's re-read");
+    send(&driver, found(reread, &[ON]));
+    assert!(driver.snapshot().in_place, "the copy was read on");
+    driver.user_opened_window();
+    barrier(&driver);
     assert_eq!(agents.load(Ordering::Relaxed), 0);
 }
 
@@ -7314,6 +7337,10 @@ struct RestRecord {
     read: Option<u64>,
     /// How the last read that ended ended; `None` before any has.
     ended: Option<LastRead>,
+    /// `Event::UserOpened` was stepped.
+    opened: bool,
+    /// `Effect::EnsureStartAgent` given so far.
+    agent_asks: usize,
 }
 
 impl RestRecord {
@@ -7352,6 +7379,7 @@ impl RestRecord {
             }
             _ => {}
         }
+        self.opened |= *event == Event::UserOpened;
         for effect in effects {
             match *effect {
                 Effect::LaunchEnded => self.launch_ended = true,
@@ -7360,9 +7388,17 @@ impl RestRecord {
                     self.answered = false;
                 }
                 Effect::SubmitRead(id) => self.read = Some(id),
+                Effect::EnsureStartAgent => self.agent_asks += 1,
                 _ => {}
             }
         }
+        // Builder steps included: at most one ask per run, never before the
+        // user's opening.
+        assert!(self.agent_asks <= 1, "asked {} times", self.agent_asks);
+        assert!(
+            self.agent_asks == 0 || self.opened,
+            "asked before an opening"
+        );
     }
 
     fn at_rest(&self) -> bool {
@@ -7376,6 +7412,12 @@ impl RestRecord {
     /// Takes in one step and checks the machine's facts against the record.
     fn check(&mut self, machine: &Machine, event: &Event, effects: &[Effect], history: &[Event]) {
         self.take(event, effects);
+        if effects.contains(&Effect::EnsureStartAgent) {
+            assert!(
+                machine.window_start && machine.installed && machine.read.switched_on(),
+                "asked without a window start and a switched-on read: {history:?}"
+            );
+        }
         assert_eq!(rests(machine), self.at_rest(), "{history:?}");
         assert_eq!(
             machine.snapshot().last_read,
@@ -7390,7 +7432,9 @@ impl RestRecord {
 /// answers and timers the last steps made are often taken soon), else from
 /// all of it. After every step, "requests at rest" and the last read are
 /// what `RestRecord` says, the record having first taken in the builder's
-/// steps.
+/// steps; and the start agent is asked for at most once in the whole walk,
+/// only after `Event::UserOpened` and only at a step that leaves a window
+/// start from an installed bundle with a switched-on read.
 fn walk(start: usize, picks: &[(bool, proptest::sample::Index)]) {
     type Start = (fn() -> Vec<Event>, fn() -> Built);
     let builders: [Start; 5] = [
@@ -7424,6 +7468,7 @@ fn walk(start: usize, picks: &[(bool, proptest::sample::Index)]) {
         Event::Observed,
         Event::Listed(true),
         Event::Listed(false),
+        Event::UserOpened,
     ];
     pool.extend(id_samples(999));
     for effects in &steps {

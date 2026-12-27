@@ -2922,12 +2922,18 @@ fn the_console_answer_maps_every_reading() {
 const START_AGENT: &str = include_str!("start_agent.rs");
 
 /// The start agent is registered by one call and never unregistered: an
-/// unregistration kills a Garim the agent started, mid-call.
+/// unregistration kills a Garim the agent started, mid-call. The sequence
+/// is run from one place, with no loop of retries around it.
 #[test]
 fn the_start_agent_file_registers_once_and_never_unregisters() {
     let source = by_lines(START_AGENT);
     assert_eq!(source.matches("registerAndReturnError").count(), 1);
     assert!(!source.contains("unregister"));
+    let calls = source
+        .lines()
+        .filter(|l| l.contains("ensure_agent("))
+        .count();
+    assert_eq!(calls, 1);
 }
 
 /// Every `.rs` file under `dir`, recursively.
