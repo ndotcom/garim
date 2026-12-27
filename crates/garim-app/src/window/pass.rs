@@ -2828,6 +2828,19 @@ mod tests {
         assert_eq!(shown.action, Some(view_model::Action::TryAgain));
     }
 
+    /// A press there would do nothing, so the row offers no button.
+    #[test]
+    fn a_long_silent_run_on_a_loop_that_cannot_reopen_draws_no_try_again() {
+        let view = LoopView {
+            can_reopen: false,
+            ..silent_for(SILENT_RUN)
+        };
+        let read = facts(&view, Liveness::Live, None, false);
+        let shown = view_model::window_view(&read, true);
+        assert_eq!(shown.row, Row::CameraCannotOpen);
+        assert_eq!(shown.action, None);
+    }
+
     // The chosen camera.
 
     /// `view` started on a chosen camera that is still the stored choice.

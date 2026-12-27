@@ -8251,6 +8251,32 @@ fn a_camera_pick_on_a_silent_loop_never_reopens_the_old_camera() {
     assert_eq!(rig.reopens(), [], "the old camera was reopened");
 }
 
+/// The run belongs to its loop: the replacement of a silent loop starts
+/// at zero, and the window does not read its camera as unavailable. The
+/// replacement waits for frames longer than the test lasts, so no timeout
+/// of its own comes.
+#[test]
+fn a_replacement_loop_after_a_silent_one_starts_with_no_silent_run() {
+    use garim_app::window::pass::{facts, shown_liveness};
+    let mut rig = rig_of(Arc::new(|k| {
+        if k == 0 {
+            timing_out()
+        } else {
+            Setup::default()
+        }
+    }));
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.silent_at_least(SILENT_RUN);
+    rig.choose(chosen("b"));
+    rig.running(2);
+    let view = rig.wait(|view| view.generation == 2 && view.status.is_some());
+    assert_eq!(view.status.map(|status| status.capture_silent_run), Some(0));
+    let read = facts(&view, shown_liveness(&view, Duration::ZERO), None, false);
+    assert!(!read.camera_unavailable && !read.camera_silent, "{read:?}");
+}
+
 /// The press's reopen remembers every count of that moment, as for a
 /// standing error: a camera that arrived during the silence does not
 /// reopen a "not found" that stands later.

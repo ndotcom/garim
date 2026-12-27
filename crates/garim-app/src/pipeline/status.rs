@@ -8,12 +8,16 @@ use garim_core::{CaptureErrorKind, Fallback, PolicyOutput, StageError};
 
 /// How many capture timeouts in a row make a camera "silent for long":
 /// ten seconds at the product's capture timeout of 167 ms. Ten seconds is
-/// the long end of what comparable projects wait (a capture start's
-/// timeout of 10 s in Chromium and in OpenCV's Media Foundation backend;
-/// libwebrtc reports a frozen camera after 4 s; Blink's frame monitor,
-/// which does not run by default, would mute after 0.8 to 3.3 s), and
-/// above the slowest healthy start recorded here (about 5.8 s without a
-/// frame).
+/// the long end of what comparable projects wait: Chromium waits 10 s for
+/// a first frame and OpenCV's Media Foundation backend 10 s per grab, and
+/// libwebrtc reports a frozen camera after 4 s (sources at `WARM_UP` in
+/// `crates/garim-capture/src/windows/reopen.rs`); Blink's frame monitor,
+/// which does not run by default, would mute after 25 frame intervals, 100
+/// before a first frame, 0.8 to 3.3 s at 30 fps (sources at `WARM_UP` in
+/// `crates/garim-capture/src/macos/reopen.rs`). It is also above the
+/// slowest healthy start recorded, up to about 5.8 s without a frame: a
+/// first frame after at most 0.82 s, and some starts two to five seconds
+/// more (the product's capture limits in `source.rs`).
 pub const SILENT_RUN: u64 = 60;
 
 /// How the inference side is doing.
