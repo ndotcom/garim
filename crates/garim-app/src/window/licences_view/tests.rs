@@ -147,7 +147,10 @@ const COVERS: [(&str, &[&str]); 14] = [
     ("onnxruntime", &["The ONNX Runtime library"]),
     ("pretendard", &["assets/fonts/pretendard/*.otf"]),
     ("noto-emoji", &["assets/covers/emoji/*.svg"]),
-    ("lucide", &["assets/icons/*.svg"]),
+    (
+        "lucide",
+        &["assets/icons/*.svg", "assets/not-running/video-off.svg"],
+    ),
     (
         "mediapipe",
         &[

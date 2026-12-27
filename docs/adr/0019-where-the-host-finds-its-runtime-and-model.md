@@ -280,7 +280,7 @@ and that is built (a tray that could not be made is not covered by "a
 tray accounts for a running host"). The app accepts the argument since
 2026-12-02: a host started by the filter takes the one-instance lock and,
 until a host without a window is built, ends at once with one log line
-and nothing shown.
+and nothing shown. [2026-12-28: on Windows that is still so; on macOS a host with its window hidden is built (#1019; ADR-0012's amendment of 2026-12-27, "As built").]
 The value names a file on a fixed local disk by drive letter; the filter
 refuses anything else.
 [2026-12-21: read "the host's path" for "the value"; ADR-0021. (Entered
