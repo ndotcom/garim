@@ -102,7 +102,8 @@
 #                 assets/not-running/not-running.png); and, while an
 #                 extension holds the picture, Contents/Resources/licenses/
 #                 assets/icons/LICENSE (Lucide's, for the picture's
-#                 camera-off glyph) and THIRD_PARTY.md, not empty
+#                 camera-off glyph, Lucide's icon `video-off`) and
+#                 THIRD_PARTY.md, not empty
 #
 # usage: check-bundle.sh <Garim.app> --manifest <models/MANIFEST.toml>
 #            [--workspace-manifest <Cargo.toml>] [--extension-version <CameraExtension/VERSION>]

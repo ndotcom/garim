@@ -163,7 +163,9 @@ cmake -S . -B build -DGARIM_HOST_EXECUTABLE=<path to garim-app> \
     -DGARIM_ONNXRUNTIME_DIR=<directory with libonnxruntime.dylib, LICENSE, ThirdPartyNotices.txt>
 xcodebuild -project build/GarimCamera.xcodeproj -target GarimHostBundle -configuration Release \
     CODE_SIGNING_ALLOWED=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES GCC_TREAT_WARNINGS_AS_ERRORS=YES build
-scripts/check-bundle.sh build/HostBundle/Garim.app --manifest ../../models/MANIFEST.toml --i18n ../../i18n
+scripts/check-bundle.sh build/HostBundle/Garim.app --manifest ../../models/MANIFEST.toml \
+    --workspace-manifest ../../Cargo.toml --extension-version CameraExtension/VERSION --i18n ../../i18n \
+    --not-running ../../assets/not-running/not-running.png
 scripts/tests/check-bundle-test.sh       # the check's own tests, on synthetic bundles
 ```
 

@@ -33,8 +33,9 @@ public enum Placeholder {
     case notRunning
 }
 
-/// The latest sign, on the staleness clock, that a host may feed soon: a fed
-/// frame shown, a reader's stream start, or a wake from sleep. The neutral
+/// The latest sign, on the staleness clock, that a host may feed soon: a
+/// tick for which a fresh fed frame was chosen (also when its send then
+/// failed), a reader's stream start, or a wake from sleep. The neutral
 /// frame stands while within the start-up allowance of it; past it, or with
 /// no sign at all, the "Garim is not running" picture.
 public struct HostSigns {

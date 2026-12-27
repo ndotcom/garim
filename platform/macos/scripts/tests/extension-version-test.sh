@@ -363,6 +363,9 @@ changes a_changed_deployment_target \
      replace_line "$m/scripts/build.sh" "    -DCMAKE_OSX_DEPLOYMENT_TARGET=12.3 \\" "    -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \\"'
 changes a_changed_not_running_picture 'printf "another picture" >"$root/assets/not-running/not-running.png"'
 changes a_not_running_picture_of_one_more_byte 'printf "picture\n" >"$root/assets/not-running/not-running.png"'
+# The same seven bytes' length as the fresh tree's "picture": the content
+# counts, not the size.
+changes a_not_running_picture_of_the_same_length 'printf "Picture" >"$root/assets/not-running/not-running.png"'
 changes a_changed_message_id_of_the_extension_text \
     'replace_line "$m/scripts/bundle-host.sh" "extension_text=\$(\"\$(dirname \"\$0\")/usage-string.sh\" --message extension-usage-description \\" "extension_text=\$(\"\$(dirname \"\$0\")/usage-string.sh\" --message other-description \\"'
 changes a_changed_fluent_file_of_the_extension_text \

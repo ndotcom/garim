@@ -1881,7 +1881,7 @@ fresh a_given_picture_without_a_value_is_bad_usage
 run_check --not-running
 verdict a_given_picture_without_a_value_is_bad_usage 64
 
-# The picture's camera-off glyph is Lucide's: a bundle that carries it
+# The picture's camera-off glyph is Lucide's `video-off`: a bundle that carries it
 # carries Lucide's licence and THIRD_PARTY.md.
 for picture_licence in assets/icons/LICENSE THIRD_PARTY.md; do
     fresh "the_picture_needs_its_licence_${picture_licence//\//_}"
@@ -2760,7 +2760,7 @@ verdict a_mistyped_bundle_with_the_host_option_is_not_the_host_bundle 64 'not th
     echo "FAIL no assembled host bundle at $host_app; the sign.sh --host cases cannot run"
     failures=$((failures + 1))
 }
-rule_ids=(layout agent runtime-once model-once plist usage arch minimum minimum-unreadable dependencies not-the-tool version licences developer-team attributes)
+rule_ids=(layout agent runtime-once model-once plist usage arch minimum minimum-unreadable dependencies not-the-tool version licences developer-team attributes not-running)
 no_rule_fails=()
 for rule in "${rule_ids[@]}"; do no_rule_fails+=("!check-bundle: $rule:"); done
 
@@ -2802,6 +2802,16 @@ no_identity_was_read
 first_line_is "$host_line"
 verdict sign_host_refuses_a_bundle_whose_extension_kept_the_literal 1 \
     "$extension_unlike" 'nothing was signed'
+
+# sign.sh's check compares the extension's picture with the repository's
+# file, so a bundle carrying another picture (well formed) is refused.
+copy_bundle sign_host_refuses_a_bundle_whose_picture_is_not_the_repositorys "$host_app"
+png_header 1280 720 8 2 >"$app/$picture_place"
+run_sign none --host "$app" "${profiles[@]}"
+no_identity_was_read
+first_line_is "$host_line"
+verdict sign_host_refuses_a_bundle_whose_picture_is_not_the_repositorys 1 \
+    "check-bundle: not-running: $picture_place is not the file --not-running names" 'nothing was signed'
 
 # ---- cases: sign.sh --host, run to its end with the stand-ins -------------
 

@@ -17,8 +17,9 @@ struct PublishedState {
 /// frame the sink accepted if it arrived within `FramePolicy.timeout`, else
 /// a placeholder (swift-cmio.md, host absence): the neutral frame while
 /// within `FramePolicy.startAllowance` of the latest sign that a host may
-/// feed soon (a fed frame shown, a reader's stream start, a wake from sleep
-/// seen by these ticks), and the "Garim is not running" picture otherwise
+/// feed soon (a tick for which a fresh fed frame was chosen, also when its
+/// send then failed; a reader's stream start; a wake from sleep seen by
+/// these ticks), and the "Garim is not running" picture otherwise
 /// (ADR-0012 rule 1; `HostSigns`). The picture is the bundle's
 /// `not-running.png`, decoded once at start; when it is missing or cannot
 /// be loaded or sent, the neutral frame is sent instead. No camera is
@@ -67,7 +68,7 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
     /// The signs that a host may feed soon, which decide the placeholder.
     private var signs = HostSigns()
     /// Sleep seen by these ticks; its baseline is taken once, at start-up.
-    private var sleepWatch = SleepWatch(offset: StreamSource.sleepOffsetNow())
+    private var sleepWatch = SleepWatch(offset: StreamSource.clockReading().sleepOffset)
     /// True from the first tick that could send nothing until one sends
     /// again, so a run of skipped ticks logs two lines, not one per tick.
     private var skipping = false
@@ -244,12 +245,15 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
     /// Nothing older than the timeout is sent: `.fed` is attempted only when
     /// `choose` says so. The sleep is read before the decision, so the first
     /// tick after a wake (whose `now` jumped by the sleep) shows the neutral
-    /// frame, not the picture.
+    /// frame, not the picture. `now` and the sleep offset come from one
+    /// reading of the two clocks (`clockReading`), so a wake is never noted
+    /// at a time before it.
     private func tick() {
         followReaderList()
         guard timer != nil else { return }
-        let now = Self.staleClockNow()
-        let slept = sleepWatch.slept(at: Self.sleepOffsetNow(), frameInterval: Self.frameInterval)
+        let reading = Self.clockReading()
+        let now = reading.now
+        let slept = sleepWatch.slept(at: reading.sleepOffset, frameInterval: Self.frameInterval)
         let choice = FramePolicy.choose(
             now: now, newestArrival: store.frame?.arrival, timeout: FramePolicy.timeout)
         let placeholder = signs.tick(
@@ -320,12 +324,15 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
         return true
     }
 
-    /// The gap between the clock that counts sleep and the one that does
-    /// not (`SleepCheck`).
-    private static func sleepOffsetNow() -> UInt64 {
-        SleepCheck.offset(
-            monotonic: clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW),
-            uptime: clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
+    /// One reading of the two clocks: `now` on the staleness clock, and the
+    /// sleep offset (`SleepCheck`) computed from that same value, so a wake
+    /// is never seen together with a `now` from before it. The uptime clock
+    /// is read first: a sleep between the two reads then lands inside the
+    /// offset and is seen at once, with a `now` after the wake.
+    private static func clockReading() -> (now: UInt64, sleepOffset: UInt64) {
+        let uptime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let now = staleClockNow()
+        return (now, SleepCheck.offset(monotonic: now, uptime: uptime))
     }
 
     /// Fills `buffer` with the neutral picture; false when it cannot be

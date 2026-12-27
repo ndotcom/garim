@@ -8,8 +8,10 @@
 # stream fills its placeholder with the neutral picture, loads the "not
 # running" picture once, decides each tick's placeholder in one call, and
 # posts the host's start request and notes a reader's start only inside its
-# `case .start:` block (check_start_post). No extension file but
-# NotRunningPicture.swift decodes an image (check_image_decoding).
+# `case .start:` block (check_start_post). Each tick takes its `now` and its
+# sleep offset from one reading of the two clocks, the uptime clock first
+# (check_tick_reading). No extension file but NotRunningPicture.swift
+# decodes an image (check_image_decoding).
 #
 # Only the target's own list (`add_executable(CameraExtension`) is read,
 # not the TestPicture library the extension links: the library still holds
@@ -165,6 +167,7 @@ check_target() {
         failed=1
     count_lines "$root/$file" 'signs.tick(' "the tick's one decision" || failed=1
     check_start_post "$root" "$file" "$sources" || failed=1
+    check_tick_reading "$root" "$file" || failed=1
     check_image_decoding "$root" || failed=1
     return "$failed"
 }
@@ -177,6 +180,65 @@ count_lines() {
         echo "${1#"$root/"}: '$2' on $count lines, wanted 1 ($3)"
         return 1
     fi
+}
+
+# body_of <file> <first line>: "<number>:<text>" for each line of the body
+# that begins at the one line whose text (blanks around it removed) is
+# <first line>, up to the first non-blank line indented no deeper than it
+# (its closing brace); nothing when there is no such line. Indentation is
+# counted in spaces, as check_start_post counts it.
+body_of() {
+    local line lead text n=0 inside=0 indent=0
+    while IFS= read -r line; do
+        n=$((n + 1))
+        lead=${line%%[![:space:]]*}
+        text=${line#"$lead"}
+        text=${text%"${text##*[![:space:]]}"}
+        if ((!inside)); then
+            [[ $text != "$2" ]] || { inside=1; indent=${#lead}; }
+            continue
+        fi
+        [[ -z $text || ${#lead} -gt $indent ]] || break
+        printf '%s:%s\n' "$n" "$text"
+    done < <(lines_of "$1")
+}
+
+# check_tick_reading <root> <stream file>: the tick takes `now` and the sleep
+# offset from one reading (`let reading = Self.clockReading()`, on exactly
+# one line of `tick`'s body, and no `staleClockNow(` there), and that
+# reading takes the uptime clock before the monotonic one: then a sleep
+# between the two reads is always seen as sleep, with a `now` after the
+# wake. In `clockReading`'s body, `CLOCK_UPTIME_RAW` and `staleClockNow()`
+# are each on exactly one line, the first before the second. Limit: the
+# check reads line text, not Swift.
+check_tick_reading() {
+    local root=$1 file=$2 body hits count uptime monotonic failed=0
+    local reading_form='^[0-9]+:let reading = Self[.]clockReading[(][)]$'
+    body=$(body_of "$root/$file" 'private func tick() {')
+    if [[ -z $body ]]; then
+        echo "$file: no 'private func tick() {' with a body"
+        return 1
+    fi
+    hits=$(grep -F 'clockReading(' <<<"$body" || true)
+    count=$(grep -c . <<<"$hits" || true)
+    if [[ $count -ne 1 ]] || ! [[ $hits =~ $reading_form ]]; then
+        echo "$file: the tick does not take its clocks from one 'let reading = Self.clockReading()' ($count lines name it)"
+        failed=1
+    fi
+    hits=$(grep -F 'staleClockNow(' <<<"$body" || true)
+    if [[ -n $hits ]]; then
+        echo "$file:${hits%%:*}: the tick reads the clock apart from its one reading: ${hits#*:}"
+        failed=1
+    fi
+    body=$(body_of "$root/$file" 'private static func clockReading() -> (now: UInt64, sleepOffset: UInt64) {')
+    uptime=$(grep -F CLOCK_UPTIME_RAW <<<"$body" || true)
+    monotonic=$(grep -F 'staleClockNow()' <<<"$body" || true)
+    if [[ $(grep -c . <<<"$uptime" || true) -ne 1 || $(grep -c . <<<"$monotonic" || true) -ne 1 ]] ||
+        ((${uptime%%:*} >= ${monotonic%%:*})); then
+        echo "$file: clockReading does not read CLOCK_UPTIME_RAW once and then staleClockNow() once"
+        failed=1
+    fi
+    return "$failed"
 }
 
 # check_image_decoding <root>: ImageIO's decoder (`CGImageSource`) appears
@@ -365,7 +427,16 @@ private static func fillNeutral(into buffer: CVPixelBuffer) -> Bool {
         into: base)
 }
 let notRunning = NotRunningPicture.load(from: url)
-let placeholder = signs.tick(now: now, fed: fed, slept: slept, allowance: allowance)
+private func tick() {
+    followReaderList()
+    let reading = Self.clockReading()
+    let placeholder = signs.tick(now: reading.now, fed: fed, slept: slept, allowance: allowance)
+}
+private static func clockReading() -> (now: UInt64, sleepOffset: UInt64) {
+    let uptime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+    let now = staleClockNow()
+    return (now, SleepCheck.offset(monotonic: now, uptime: uptime))
+}
 EOF
     echo 'let counters = Counters()' >"$target/CameraExtension/Library.swift"
 }
@@ -513,7 +584,7 @@ fresh a_target_that_still_draws_the_test_picture_fails
 echo '    _ = TestPicture.draw(into: base)' >>"$target/CameraExtension/StreamSource.swift"
 run_check "$target"
 verdict a_target_that_still_draws_the_test_picture_fails 1 \
-    'CameraExtension/StreamSource.swift:26:     _ = TestPicture.draw(into: base)'
+    'CameraExtension/StreamSource.swift:35:     _ = TestPicture.draw(into: base)'
 
 fresh a_target_without_the_stream_source_fails
 printf 'add_executable(CameraExtension\n  CameraExtension/main.swift)\n' >"$target/CMakeLists.txt"
@@ -689,7 +760,7 @@ fresh image_decoding_in_the_stream_source_fails
 echo '    let source = CGImageSourceCreateWithURL(url, nil)' >>"$target/$stream_swift"
 run_check "$target"
 verdict image_decoding_in_the_stream_source_fails 1 \
-    "$stream_swift:26:     let source = CGImageSourceCreateWithURL(url, nil)"
+    "$stream_swift:35:     let source = CGImageSourceCreateWithURL(url, nil)"
 
 fresh image_decoding_in_a_library_file_fails
 echo 'let image = CGImageSourceCreateImageAtIndex(source, 0, nil)' >"$target/CameraExtension/Library.swift"
@@ -710,6 +781,45 @@ run_check "$target"
 verdict a_crlf_reader_start_and_crlf_decoding_are_read 1 \
     "CameraExtension/Library.swift:2: let source = CGImageSourceCreateWithURL(url, nil)" \
     "!signs.readerStarted(" "!$(printf '\r')"
+
+# The tick's `now` and sleep offset come from one reading, uptime first: a
+# separate read of `now` reopens the window where a sleep between the two
+# reads gives a wake noted at a time before it. In the fixture, line 27 is
+# the tick's reading and lines 31 and 32 the two clock reads.
+fresh a_tick_that_reads_now_apart_fails
+splice "$target/$stream_swift" 27 27 $'    let now = Self.staleClockNow()\n    let reading = Self.clockReading()'
+run_check "$target"
+verdict a_tick_that_reads_now_apart_fails 1 \
+    "$stream_swift:27: the tick reads the clock apart from its one reading: let now = Self.staleClockNow()"
+
+fresh a_tick_without_the_one_reading_fails
+splice "$target/$stream_swift" 27 27 '    let now = Self.staleClockNow()'
+run_check "$target"
+verdict a_tick_without_the_one_reading_fails 1 \
+    "$stream_swift: the tick does not take its clocks from one 'let reading = Self.clockReading()' (0 lines name it)"
+
+fresh a_tick_with_two_readings_fails
+splice "$target/$stream_swift" 28 27 '    let again = Self.clockReading()'
+run_check "$target"
+verdict a_tick_with_two_readings_fails 1 \
+    "$stream_swift: the tick does not take its clocks from one 'let reading = Self.clockReading()' (2 lines name it)"
+
+fresh a_reading_with_the_monotonic_clock_first_fails
+splice "$target/$stream_swift" 31 32 \
+    $'    let now = staleClockNow()\n    let uptime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)'
+run_check "$target"
+verdict a_reading_with_the_monotonic_clock_first_fails 1 \
+    "$stream_swift: clockReading does not read CLOCK_UPTIME_RAW once and then staleClockNow() once"
+
+fresh a_missing_tick_fails
+splice "$target/$stream_swift" 25 29
+run_check "$target"
+verdict a_missing_tick_fails 1 "$stream_swift: no 'private func tick() {' with a body"
+
+fresh a_crlf_tick_reading_passes
+to_crlf "$target/$stream_swift"
+run_check "$target"
+verdict a_crlf_tick_reading_passes 0
 
 # ---- the real check -------------------------------------------------------
 
