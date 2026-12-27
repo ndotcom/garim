@@ -971,6 +971,10 @@ fn main() -> ExitCode {
         outcome: None,
         // A development window sweeps nothing.
         sweep: garim_app::platform::SweepHandle::none(),
+        // A development window is never started by a camera reader, so
+        // the sweep below is never called; it sweeps nothing either.
+        camera_start: false,
+        clear_leftovers: garim_app::platform::SweepHandle::none,
     };
     match garim_app::window::run(&settled, parts) {
         Ok(()) => ExitCode::SUCCESS,
