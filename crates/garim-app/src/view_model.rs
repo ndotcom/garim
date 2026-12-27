@@ -1980,22 +1980,28 @@ pub struct CameraItems {
 }
 
 /// The camera group's items for `list` (none when no list was made or the
-/// source listed none) and the `stored` choice. First the default camera
-/// ([`CameraChoice::Automatic`]), labelled by `default_label` with the
-/// label of the camera the default resolves to, when the list says;
+/// source listed none) and the `stored` choice. A camera's label is made
+/// here from its NAME: cut to [`LABEL_CHARS`] characters, `unnamed` (the
+/// window's word for a camera with no name) in place of a cut that draws
+/// nothing, then numbered over the whole list by the keeper's rule
+/// (`keeper::numbered_labels`). First the default
+/// camera ([`CameraChoice::Automatic`]), labelled by `default_label` with
+/// the label of the camera the default resolves to, when the list says;
 /// then one item per listed camera, labelled by its label and choosing
 /// its id and its name as LISTED ([`CameraEntry::name`](crate::keeper::CameraEntry::name),
-/// never the label, which is cut and numbered: the source compares the
-/// name exactly); then, when `stored` is a chosen camera that no entry
+/// an empty one included, never a label: the source compares the name
+/// exactly); then, when `stored` is a chosen camera that no entry
 /// matches by both id and name, that choice itself, labelled by
-/// `absent_label` with its stored name cut as labels are. The stored
-/// choice's item is the chosen one. A listed camera whose id or name is
-/// longer than [`MAX_CAMERA_BYTES`] is not offered, nor named in the
-/// default item: the settings file could not keep it. The two closures are where the
-/// window's strings format their one argument; nothing here formats text.
+/// `absent_label` with its stored name cut as labels are (or `unnamed`).
+/// The stored choice's item is the chosen one. A listed camera whose id or
+/// name is longer than [`MAX_CAMERA_BYTES`] is not offered, nor named in
+/// the default item: the settings file could not keep it. The two closures
+/// are where the window's strings format their one argument, and `unnamed`
+/// is only put in a name's place; nothing here formats text.
 pub fn camera_items(
     list: Option<&CameraList>,
     stored: &CameraChoice,
+    unnamed: &str,
     default_label: impl FnOnce(Option<&str>) -> String,
     absent_label: impl FnOnce(&str) -> String,
 ) -> CameraItems {
@@ -2004,26 +2010,28 @@ pub fn camera_items(
     // is not offered: chosen, it would open for this run only and silently
     // fall back to the default at the next start. The default is looked up
     // by the list's own index, before anything is left out.
-    let keepable = |entry: &&CameraEntry| {
+    let keepable = |entry: &CameraEntry| {
         entry.id.0.len() <= MAX_CAMERA_BYTES && entry.name.len() <= MAX_CAMERA_BYTES
     };
+    let shown = listed_labels(entries, unnamed);
     let resolved = list
         .and_then(|list| list.default)
-        .and_then(|index| entries.get(index))
-        .filter(keepable);
-    let mut labels = vec![default_label(resolved.map(|entry| entry.label.as_str()))];
+        .filter(|index| entries.get(*index).is_some_and(keepable));
+    let mut labels = vec![default_label(resolved.map(|index| shown[index].as_str()))];
     let mut choices = vec![CameraChoice::Automatic];
-    for entry in entries.iter().filter(keepable) {
-        labels.push(entry.label.clone());
-        choices.push(CameraChoice::Chosen {
-            id: entry.id.clone(),
-            name: entry.name.clone(),
-        });
+    for (entry, label) in entries.iter().zip(shown) {
+        if keepable(entry) {
+            labels.push(label);
+            choices.push(CameraChoice::Chosen {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+            });
+        }
     }
     if let CameraChoice::Chosen { name, .. } = stored
         && !choices.contains(stored)
     {
-        let cut: String = name.chars().take(LABEL_CHARS).collect();
+        let cut = shown_name(name.chars().take(LABEL_CHARS).collect(), unnamed);
         labels.push(absent_label(&cut));
         choices.push(stored.clone());
     }
@@ -2036,6 +2044,30 @@ pub fn camera_items(
         chosen,
         choices,
     }
+}
+
+/// The label of each of `entries`, in order: its name cut to
+/// [`LABEL_CHARS`] characters, `unnamed` where that draws nothing, then
+/// numbered so that no two are equal.
+fn listed_labels(entries: &[CameraEntry], unnamed: &str) -> Vec<String> {
+    let names = entries
+        .iter()
+        .map(|entry| shown_name(entry.name.chars().take(LABEL_CHARS).collect(), unnamed))
+        .collect();
+    crate::keeper::numbered_labels(names)
+}
+
+/// `cut` (a camera's name cut as labels are), or `unnamed` when it is
+/// [`blank`].
+fn shown_name(cut: String, unnamed: &str) -> String {
+    if blank(&cut) { unnamed.to_owned() } else { cut }
+}
+
+/// Whether a camera's name, cut as labels are, draws nothing: empty, or
+/// only whitespace and control characters (the select draws a control
+/// character as a space).
+fn blank(cut: &str) -> bool {
+    cut.chars().all(|c| c.is_whitespace() || c.is_control())
 }
 
 /// What choosing item `index` of `items` stores; `None` for an index the
@@ -5937,11 +5969,15 @@ mod tests {
         }
     }
 
-    /// The window's two strings as `Strings` would give them, in English.
+    /// The window's word for a camera with no name, as in English.
+    const UNNAMED: &str = "Unnamed camera";
+
+    /// The window's strings as `Strings` would give them, in English.
     fn items(list: Option<&CameraList>, stored: &CameraChoice) -> CameraItems {
         camera_items(
             list,
             stored,
+            UNNAMED,
             |resolved| match resolved {
                 Some(name) => format!("Default camera ({name})"),
                 None => "Default camera".to_owned(),
@@ -6093,10 +6129,11 @@ mod tests {
         assert_eq!(items(Some(&list), &CameraChoice::Automatic).labels.len(), 3);
     }
 
-    /// An entry built by hand, so the item's choice is read from the
-    /// entry's name and not from its label.
+    /// An entry built by hand whose label differs from its name: the item
+    /// is labelled from the name (the entry's label is not read) and
+    /// chooses that name.
     #[test]
-    fn an_items_choice_reads_the_entry_name_not_its_label() {
+    fn an_item_is_labelled_from_the_entrys_name_and_chooses_it() {
         let list = CameraList {
             entries: vec![CameraEntry {
                 id: DeviceId("a".to_owned()),
@@ -6107,8 +6144,108 @@ mod tests {
             default: None,
         };
         let shown = items(Some(&list), &CameraChoice::Automatic);
-        assert_eq!(shown.labels[1], "Shown label");
+        assert_eq!(shown.labels[1], "Listed name");
         assert_eq!(choice_at(1, &shown), Some(chosen("a", "Listed name")));
+    }
+
+    /// The labels of the listed cameras, after the default item.
+    fn listed(devices: &[(&str, &str)]) -> Vec<String> {
+        let list = list_of(devices, None);
+        items(Some(&list), &CameraChoice::Automatic).labels[1..].to_vec()
+    }
+
+    #[test]
+    fn an_unnamed_camera_reads_the_unnamed_label() {
+        assert_eq!(listed(&[("a", "")]), [UNNAMED]);
+    }
+
+    #[test]
+    fn two_unnamed_cameras_get_the_label_and_the_label_with_two() {
+        let second = format!("{UNNAMED} (2)");
+        assert_eq!(listed(&[("a", ""), ("b", "")]), [UNNAMED, &second]);
+    }
+
+    #[test]
+    fn a_camera_named_like_the_unnamed_label_beside_an_unnamed_one_gets_a_distinct_label() {
+        let second = format!("{UNNAMED} (2)");
+        assert_eq!(listed(&[("a", UNNAMED), ("b", "")]), [UNNAMED, &second]);
+        assert_eq!(listed(&[("a", ""), ("b", UNNAMED)]), [UNNAMED, &second]);
+    }
+
+    /// The select draws a control character as a space.
+    #[test]
+    fn a_name_of_only_spaces_or_control_characters_reads_the_unnamed_label() {
+        for name in ["   ", "\u{1}", "\u{a0}", " \t\u{7f}"] {
+            assert_eq!(listed(&[("a", name)]), [UNNAMED], "{name:?}");
+        }
+    }
+
+    /// A stated limit: format characters are not examined.
+    #[test]
+    fn a_name_with_a_zero_width_character_keeps_its_own_label() {
+        assert_eq!(listed(&[("a", "\u{200b}")]), ["\u{200b}"]);
+    }
+
+    #[test]
+    fn a_name_blank_after_the_cut_reads_the_unnamed_label() {
+        let name = format!("{}X", " ".repeat(LABEL_CHARS));
+        assert_eq!(listed(&[("a", &name)]), [UNNAMED]);
+    }
+
+    #[test]
+    fn the_default_item_names_an_unnamed_camera_by_its_label() {
+        let list = list_of(&[("a", ""), ("b", "")], Some("b"));
+        let shown = items(Some(&list), &CameraChoice::Automatic);
+        assert_eq!(shown.labels[0], format!("Default camera ({UNNAMED} (2))"));
+    }
+
+    #[test]
+    fn a_stored_unnamed_camera_that_is_not_listed_reads_the_label_in_the_absent_row() {
+        let two = list_of(&[("a", "Desk"), ("b", "Room")], None);
+        let blank_cut = format!("{}X", " ".repeat(LABEL_CHARS));
+        for name in ["", blank_cut.as_str()] {
+            let stored = chosen("z", name);
+            let shown = items(Some(&two), &stored);
+            assert_eq!(shown.labels[3], format!("{UNNAMED} · not connected"));
+            assert_eq!(shown.choices[3], stored, "the stored name is kept");
+        }
+    }
+
+    #[test]
+    fn an_unnamed_cameras_choice_keeps_its_own_empty_name() {
+        let list = list_of(&[("a", "Desk"), ("b", "")], None);
+        let shown = items(Some(&list), &CameraChoice::Automatic);
+        assert_eq!(choice_at(2, &shown), Some(chosen("b", "")));
+        let again = items(Some(&list), &chosen("b", ""));
+        assert_eq!(again.chosen, 2);
+        assert_eq!(again.labels.len(), 3, "not an absent row");
+    }
+
+    /// With no blank name the window's labels are the list's own.
+    #[test]
+    fn labels_made_in_the_view_equal_the_keepers_when_no_name_is_blank() {
+        let long = "é".repeat(LABEL_CHARS + 6);
+        let fixtures: [&[&str]; 5] = [
+            &["A", "B", "A", "A"],
+            &[&long, &long],
+            &["Cam (2)", "Cam", "Cam"],
+            &["Cam", "Cam", "Cam (2)"],
+            &["A", "a"],
+        ];
+        for names in fixtures {
+            let devices: Vec<(String, &str)> = names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| (index.to_string(), *name))
+                .collect();
+            let devices: Vec<(&str, &str)> = devices
+                .iter()
+                .map(|(id, name)| (id.as_str(), *name))
+                .collect();
+            let list = list_of(&devices, None);
+            let keepers: Vec<String> = list.entries.iter().map(|e| e.label.clone()).collect();
+            assert_eq!(listed(&devices), keepers, "{names:?}");
+        }
     }
 
     /// Every row, in the order of [`Row`]'s declaration.

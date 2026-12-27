@@ -12,6 +12,8 @@ settings-camera-default-named = 기본 카메라 ({ $name })
 # draft (camera picker): not yet confirmed by the maintainer
 settings-camera-absent = { $name } · 연결되지 않음
 # draft (camera picker): not yet confirmed by the maintainer
+settings-camera-unnamed = 이름 없는 카메라
+# draft (camera picker): not yet confirmed by the maintainer
 settings-camera-note-in-use = 지금 쓰는 카메라는 화상 앱이 연결을 끝낸 뒤에 바뀌어요
 settings-face-lost = 영상에서 얼굴을 못 찾을 때
 settings-face-lost-blur = 영상 전체를 흐리게 하기
