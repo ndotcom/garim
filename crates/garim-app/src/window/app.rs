@@ -4343,8 +4343,11 @@ impl App {
     fn start_unseen(&mut self, ctx: &egui::Context) {
         if !self.silent_start() {
             // A start that opens its window shown is the user's own act (a
-            // plain start, or the one a pressed install makes), except a
-            // restart's successor, which Garim started with nobody acting.
+            // plain start, or the one a pressed install makes). A restart's
+            // successor is left out: it may follow the user's press of the
+            // restart button, or the restart that fires by itself when
+            // nothing is in the way, with nobody acting, and one start kind
+            // cannot tell the two apart.
             if !self.restart_seam.successor {
                 (self.driver.user_opened)();
             }
