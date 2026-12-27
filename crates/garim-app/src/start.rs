@@ -5,9 +5,12 @@
 //!
 //! Every build accepts the one argument a camera reader starts the host
 //! with (`garim_vcam::STARTED_BY_CAMERA_ARGUMENT`, ADR-0012 item 2), alone:
-//! such a start, once the start environment is settled or has no display,
-//! takes the one-instance lock, logs one line about itself and ends, with
-//! no window. A release build accepts no other argument. A
+//! such a start takes the system's start request, then the one-instance
+//! lock, and ends when this login session is not at the console; where a
+//! start by a camera has a host (macOS) and a window can be opened, it
+//! opens the application with its window hidden, and elsewhere it logs one
+//! line about itself and ends with no window.
+//! A release build accepts no other argument. A
 //! build with debug assertions also accepts `--self-check`, which loads
 //! the runtime and builds the detector, the landmarker and the background
 //! model, so the order of `main`'s first actions can be observed from
