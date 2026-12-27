@@ -1377,7 +1377,7 @@ be reading Garim Camera and Garim's loop is running or starting, Quit in
 the tray, a window close that quits (Command-W included), and the set-up
 screens' buttons that quit (on the restart, still-missing,
 move-to-Applications and restart-failed screens) show the window (a hidden
-or minimised one is shown and restored; the close is cancelled) and ask in a dialog inside the window: "가림을 종료할까요?" /
+or minimised one is shown and restored; the close is cancelled) and ask in a dialog inside the window [2026-12-28, #1004: while the question stands and an application may still be reading Garim Camera, Garim's window is kept above other applications' windows so that the question is seen; it returns to its ordinary level as soon as the question is answered or dismissed, the window is hidden, or no application reads Garim Camera any more]: "가림을 종료할까요?" /
 "Quit Garim?", with the sentence "Zoom에서 Garim Camera를 쓰고 있어요. 가림을
 종료하면 그 앱에 내 비디오가 더는 나가지 않아요." / "Zoom is using Garim
 Camera. If you quit Garim, that app no longer gets your video." (the app's
