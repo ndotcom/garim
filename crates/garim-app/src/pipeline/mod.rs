@@ -93,7 +93,9 @@ pub use segment::{
     multiclass_preparation, segmenter_factory, segmenter_factory_or_none,
 };
 pub(crate) use segment::{multiclass_shape_check, segmenter_file_ok};
-pub use status::{BackgroundState, InferenceState, NeutralCause, NeutralCounts, Status, Timing};
+pub use status::{
+    BackgroundState, InferenceState, NeutralCause, NeutralCounts, SILENT_RUN, Status, Timing,
+};
 pub use switch::{Preparing, SegmenterSide};
 pub use yunet::{DetectorSource, yunet_factory};
 

@@ -45,7 +45,7 @@ use garim_app::keeper::{
     PASS_LEASE, Phase, QuitOutcome, READER_START_SPACING, RetryCause, RetryHandle, START_ALLOWANCE,
     StartError, Started, TICK, Timing,
 };
-use garim_app::pipeline::{InferenceState, Limits, Settings};
+use garim_app::pipeline::{InferenceState, Limits, SILENT_RUN, Settings};
 use garim_capture::{Access, Device, DeviceId};
 use garim_core::{
     CaptureErrorKind, FaceLostSetting, FrameSize, PolicyOutput, Recovery, Stage, StageError,
@@ -8065,4 +8065,253 @@ fn no_wake_is_called_under_the_keepers_lock() {
     rig.stopped();
     rig.turns(2);
     assert_eq!(views.load(Ordering::SeqCst), 4);
+}
+
+// A camera that answers only timeouts, with no error standing: silent for
+// long at `SILENT_RUN` of them in a row.
+
+const TIMEOUT: StageError = StageError::capture(CaptureErrorKind::Timeout);
+
+/// A setup whose capture times out for real every 50 ms while no frame
+/// comes, so a loop that gets none passes `SILENT_RUN` timeouts within a
+/// few seconds; the long output limit keeps the watchdog's frames away.
+/// For tests that need only "at or past the bound".
+fn timing_out() -> Setup {
+    Setup {
+        limits: Limits {
+            capture_timeout: Duration::from_millis(50),
+            output_limit: Duration::from_secs(60),
+        },
+        ..Setup::default()
+    }
+}
+
+impl Rig {
+    /// Waits until the running loop's camera has answered at least `run`
+    /// timeouts in a row with no error standing.
+    fn silent_at_least(&self, run: u64) {
+        self.wait(|view| {
+            view.status.is_some_and(|status| {
+                status.capture_standing.is_none() && status.capture_silent_run >= run
+            })
+        });
+    }
+
+    /// Publishes timeouts into the last loop one at a time, each awaited in
+    /// its status, until its run is exactly `run`. Its loop must wait for
+    /// frames longer than the test lasts (the default limits), so no timeout
+    /// comes but these.
+    fn silent_exactly(&mut self, run: u64) {
+        let now = self
+            .view()
+            .status
+            .map_or(0, |status| status.capture_silent_run);
+        for next in now + 1..=run {
+            self.last_feed().fail(TIMEOUT);
+            self.wait(|view| {
+                view.status
+                    .is_some_and(|status| status.capture_silent_run == next)
+            });
+        }
+    }
+}
+
+#[test]
+fn a_user_retry_on_a_long_silent_loop_asks_one_reopen() {
+    let mut rig = rig_of(Arc::new(|_| timing_out()));
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.silent_at_least(SILENT_RUN);
+    rig.retry(RetryCause::User);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [RetryCause::User]);
+    rig.turns(3);
+    assert_eq!(
+        rig.reopens(),
+        [RetryCause::User],
+        "one press, a second reopen"
+    );
+    assert_eq!((rig.starts(), rig.view().generation), (1, 1));
+}
+
+/// A reader keeps loop 1 on the default choice; "b" was picked while it
+/// sent frames (the pick's press used up), then its camera fell silent for
+/// long. The run is published, so the pick lands before it.
+fn silent_outdated_under_a_reader() -> Rig {
+    let mut rig = outdated_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(1),
+        SessionState::Owner,
+    );
+    pick_under_the_shown_loop(&mut rig);
+    rig.silent_exactly(SILENT_RUN);
+    rig
+}
+
+#[test]
+fn a_user_retry_on_a_silent_loop_with_an_outdated_choice_and_a_reader_replaces_it_when_shown() {
+    let rig = silent_outdated_under_a_reader();
+    still_loop_one(&rig, "the silence alone replaced the loop");
+    rig.retry(RetryCause::User);
+    replaced(&rig);
+    assert_eq!(rig.reopens(), [], "the old camera was reopened");
+}
+
+#[test]
+fn a_user_retry_on_a_silent_loop_with_an_outdated_choice_and_a_reader_does_nothing_while_not_shown()
+{
+    let rig = silent_outdated_under_a_reader();
+    rig.keeper().not_shown();
+    rig.turns(2);
+    rig.retry(RetryCause::User);
+    still_loop_one(&rig, "a hidden window's press replaced the loop");
+    assert_eq!(rig.reopens(), [], "the old camera was reopened");
+}
+
+/// One timeout short of the bound the loop is still warming up: the press
+/// is used up, so the bound reached later with no new press asks nothing.
+#[test]
+fn a_user_retry_on_a_loop_still_warming_up_is_used_up() {
+    let mut rig = rig();
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.silent_exactly(SILENT_RUN - 1);
+    rig.retry(RetryCause::User);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [], "a warming-up loop was reopened");
+    rig.silent_exactly(SILENT_RUN);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [], "a used-up press reopened at the bound");
+}
+
+#[test]
+fn a_camera_pick_during_a_loops_warm_up_with_a_reader_does_not_replace_it() {
+    let mut rig = outdated_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(1),
+        SessionState::Owner,
+    );
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.silent_exactly(SILENT_RUN - 1);
+    rig.choose(chosen("b"));
+    still_loop_one(&rig, "a pick during the warm-up replaced the loop");
+    assert_eq!(rig.reopens(), []);
+}
+
+/// Only the user's retry fits a silent camera: a camera that arrived or a
+/// permission answer says nothing about it.
+#[test]
+fn a_device_or_permission_retry_on_a_silent_loop_asks_nothing() {
+    let mut rig = rig_of(Arc::new(|_| timing_out()));
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.silent_at_least(SILENT_RUN);
+    rig.retry(RetryCause::Device);
+    rig.retry(RetryCause::Permission);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [], "an event reopened a silent camera");
+}
+
+/// A pick counts a user's retry: on a silent loop it replaces the loop
+/// while the window is shown and does nothing while it is not; in neither
+/// is the old camera reopened.
+#[test]
+fn a_camera_pick_on_a_silent_loop_never_reopens_the_old_camera() {
+    let mut rig = rig_of(Arc::new(|_| timing_out()));
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.silent_at_least(SILENT_RUN);
+    rig.choose(chosen("b"));
+    rig.running(2);
+    assert_eq!(rig.reopens(), [], "the old camera was reopened");
+    let mut rig = reader_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| timing_out()),
+        ReaderCount::Known(1),
+        SessionState::Owner,
+        Faults::default(),
+    );
+    rig.running(1);
+    rig.feed();
+    rig.silent_at_least(SILENT_RUN);
+    rig.choose(chosen("b"));
+    rig.turns(3);
+    let view = rig.view();
+    assert_eq!((rig.starts(), view.generation), (1, 1), "replaced unshown");
+    assert_eq!(rig.reopens(), [], "the old camera was reopened");
+}
+
+/// The run belongs to its loop: the replacement of a silent loop starts
+/// at zero, and the window does not read its camera as unavailable. The
+/// replacement waits for frames longer than the test lasts, so no timeout
+/// of its own comes.
+#[test]
+fn a_replacement_loop_after_a_silent_one_starts_with_no_silent_run() {
+    use garim_app::window::pass::{facts, shown_liveness};
+    let mut rig = rig_of(Arc::new(|k| {
+        if k == 0 {
+            timing_out()
+        } else {
+            Setup::default()
+        }
+    }));
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.silent_at_least(SILENT_RUN);
+    rig.choose(chosen("b"));
+    rig.running(2);
+    let view = rig.wait(|view| view.generation == 2 && view.status.is_some());
+    assert_eq!(view.status.map(|status| status.capture_silent_run), Some(0));
+    let read = facts(&view, shown_liveness(&view, Duration::ZERO), None, false);
+    assert!(!read.camera_unavailable && !read.camera_silent, "{read:?}");
+}
+
+/// The press's reopen remembers every count of that moment, as for a
+/// standing error: a camera that arrived during the silence does not
+/// reopen a "not found" that stands later.
+#[test]
+fn a_press_on_a_silent_loop_takes_the_device_count_with_it() {
+    let mut rig = rig_of(Arc::new(|_| timing_out()));
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.silent_at_least(SILENT_RUN);
+    rig.retry(RetryCause::Device);
+    rig.turns(3);
+    rig.retry(RetryCause::User);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [RetryCause::User]);
+    rig.answer_reopen();
+    break_with(&mut rig, NOT_FOUND);
+    rig.turns(3);
+    assert_eq!(
+        rig.reopens(),
+        [RetryCause::User],
+        "the earlier event reopened"
+    );
+}
+
+/// The shape of the outdated wait's test, with the camera silent for long:
+/// a silence is not a standing error to that wait, which still replaces
+/// the loop at its bound.
+#[test]
+fn with_no_reader_the_outdated_wait_still_replaces_a_silent_loop() {
+    let mut rig = outdated(ReaderCount::Known(0), SessionState::Owner);
+    rig.silent_exactly(SILENT_RUN);
+    rig.advance(WAIT - STEP);
+    still_loop_one(&rig, "replaced before the bound");
+    rig.advance(STEP);
+    replaced(&rig);
+    assert_eq!(rig.reopens(), []);
 }

@@ -956,8 +956,13 @@ fn hand_over(
         masks_unavailable,
     });
     context.shared.update_status(|status| {
-        if capture.is_some_and(|error| error.stage == Stage::Capture(CaptureErrorKind::Timeout)) {
-            status.capture_timeouts += 1;
+        match capture {
+            Some(error) if error.stage == Stage::Capture(CaptureErrorKind::Timeout) => {
+                status.capture_timeouts += 1;
+                status.capture_silent_run += 1;
+            }
+            Some(_) => {}
+            None => status.capture_silent_run = 0,
         }
         status.capture = capture;
         if let Some(standing) = standing {
@@ -1942,6 +1947,90 @@ mod tests {
             BackgroundState::Off,
         );
         assert_eq!(counted(&context), 2);
+    }
+
+    /// Hands `next` over with nothing else to report; the plan back.
+    fn hand(
+        context: &Context,
+        next: Result<garim_capture::PooledFrame, StageError>,
+        plan: CoverPlan,
+    ) -> CoverPlan {
+        hand_over(
+            context,
+            next,
+            plan,
+            None,
+            settings(),
+            false,
+            None,
+            BackgroundState::Off,
+        )
+    }
+
+    /// Hands over one camera frame of `size`; the plan back.
+    fn hand_frame(context: &Context, size: FrameSize, plan: CoverPlan) -> CoverPlan {
+        let capture = FakeCapture::new();
+        let (mut camera, mut receivers) = open_fake(&capture, size, NonZeroU8::MIN).unwrap();
+        let picture = FakePicture::marker(Layout::Bgra, size);
+        camera.deliver(
+            &picture.picture(),
+            CaptureTime::from_duration(Duration::ZERO),
+        );
+        let frame = receivers[0].next_frame(Duration::from_secs(1));
+        assert!(frame.is_ok());
+        hand(context, frame, plan)
+    }
+
+    fn silent_run(context: &Context) -> u64 {
+        lock(&context.shared.status).0.capture_silent_run
+    }
+
+    #[test]
+    fn a_capture_timeout_grows_the_silent_run_and_a_frame_ends_it() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        let timeout = StageError::capture(CaptureErrorKind::Timeout);
+        let mut plan = CoverPlan::new();
+        for _ in 0..3 {
+            plan = hand(&context, Err(timeout), plan);
+        }
+        assert_eq!(silent_run(&context), 3);
+        plan = hand_frame(&context, size, plan);
+        assert_eq!(silent_run(&context), 0);
+        for _ in 0..2 {
+            plan = hand(&context, Err(timeout), plan);
+        }
+        assert_eq!(silent_run(&context), 2);
+        // A frame of another size is a frame too, though it clears no
+        // standing error.
+        let _plan = hand_frame(&context, FrameSize::new(32, 24).unwrap(), plan);
+        assert_eq!(silent_run(&context), 0);
+    }
+
+    #[test]
+    fn a_capture_error_of_another_kind_leaves_the_silent_run() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let timeout = StageError::capture(CaptureErrorKind::Timeout);
+        let mut plan = CoverPlan::new();
+        plan = hand(&context, Err(timeout), plan);
+        plan = hand(&context, Err(timeout), plan);
+        plan = hand(
+            &context,
+            Err(StageError::capture(CaptureErrorKind::Busy)),
+            plan,
+        );
+        let _plan = hand(&context, Err(timeout), plan);
+        let status = lock(&context.shared.status).0;
+        assert_eq!(status.capture_silent_run, 3);
+        assert_eq!(status.capture_standing, Some(CaptureErrorKind::Busy));
+    }
+
+    /// The product's capture timeout cannot be named from here, so the
+    /// bound's ten seconds are tied to its 167 ms by the constant's doc
+    /// alone: a change of that timeout must move this count.
+    #[test]
+    fn the_silent_run_bound_is_ten_seconds_of_capture_timeouts() {
+        assert_eq!(crate::pipeline::SILENT_RUN, 60);
     }
 
     // `Stages::plan` handed a capture error: a timeout keeps what the
