@@ -5731,8 +5731,9 @@ impl App {
     /// Asks for the window's level when what is wanted changed: above other
     /// windows while a quit question needs it, normal otherwise. Called in
     /// every logic pass after the tray's events, so every way a question
-    /// ends, every way Garim hides the window and a reader's leaving bring
-    /// the level back by the next pass.
+    /// ends, Garim's hide of the window to the tray and a reader's leaving
+    /// bring the level back by the next pass. A restart's hide keeps the
+    /// level, since its question still stands.
     fn settle_window_level(&mut self, ctx: &egui::Context) {
         let want = self.question_wants_raise();
         if want == self.raised {
