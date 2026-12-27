@@ -75,6 +75,54 @@ pub(crate) fn plan_format(
     crate::choose::plan_format(formats, output, fps, rank)
 }
 
+/// The sizes a development run asks to hide, from what reading the
+/// variable gave: a comma-separated list of `<width>x<height>` (lower-case
+/// `x`; each side ASCII digits only; spaces round an item are trimmed,
+/// none inside it). A variable that is not present, an empty value and
+/// one of spaces only name nothing. Anything else (a value that is not
+/// Unicode, an empty item, a side with a sign, a space or a letter, a
+/// size `FrameSize` refuses) is `capture(Other)`: a switch that was set
+/// and not understood must not be read as "nothing hidden".
+#[cfg(any(test, feature = "dev-hide-modes"))]
+pub(crate) fn parse_hidden_sizes(
+    value: Result<String, std::env::VarError>,
+) -> Result<Vec<FrameSize>, StageError> {
+    let bad = || StageError::capture(CaptureErrorKind::Other);
+    let value = match value {
+        Err(std::env::VarError::NotPresent) => return Ok(Vec::new()),
+        Err(std::env::VarError::NotUnicode(_)) => return Err(bad()),
+        Ok(value) => value,
+    };
+    if value.trim_matches(' ').is_empty() {
+        return Ok(Vec::new());
+    }
+    let side = |text: &str| -> Option<u32> {
+        let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+        digits.then(|| text.parse().ok()).flatten()
+    };
+    value
+        .split(',')
+        .map(|item| {
+            let (width, height) = item.trim_matches(' ').split_once('x').ok_or_else(bad)?;
+            let width = side(width).ok_or_else(bad)?;
+            let height = side(height).ok_or_else(bad)?;
+            FrameSize::new(width, height).map_err(|_| bad())
+        })
+        .collect()
+}
+
+/// Removes from a list paired with its device formats every entry whose
+/// size is in `sizes`, keeping the order of the rest, and returns how
+/// many it removed. It works on the paired list, before the described
+/// list is taken from it, so the choice's index still names the same
+/// device format in both.
+#[cfg(any(test, feature = "dev-hide-modes"))]
+pub(crate) fn hide_sizes<T>(formats: &mut Vec<(T, DeviceFormat)>, sizes: &[FrameSize]) -> usize {
+    let before = formats.len();
+    formats.retain(|(_, format)| !sizes.contains(&format.size));
+    before - formats.len()
+}
+
 /// What a start asks of the system, and checks afterwards, when the chosen
 /// mode needs scaling.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -718,5 +766,125 @@ mod tests {
             listing.default_device(),
             Ok(Some(DeviceId("0x8020000005ac8514".to_owned())))
         );
+    }
+
+    #[test]
+    fn no_value_names_no_size_to_hide() {
+        assert_eq!(
+            parse_hidden_sizes(Err(std::env::VarError::NotPresent)),
+            Ok(vec![])
+        );
+        for value in ["", "  "] {
+            assert_eq!(
+                parse_hidden_sizes(Ok(value.to_owned())),
+                Ok(vec![]),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_not_unicode_is_an_error() {
+        use std::os::unix::ffi::OsStringExt;
+        let value = std::ffi::OsString::from_vec(vec![0xff]);
+        assert_eq!(
+            parse_hidden_sizes(Err(std::env::VarError::NotUnicode(value))),
+            Err(StageError::capture(CaptureErrorKind::Other))
+        );
+    }
+
+    #[test]
+    fn sizes_to_hide_are_read_from_a_comma_list() {
+        assert_eq!(
+            parse_hidden_sizes(Ok("1280x720".to_owned())),
+            Ok(vec![size(1280, 720)])
+        );
+        assert_eq!(
+            parse_hidden_sizes(Ok(" 1280x720 , 1920x1080 ".to_owned())),
+            Ok(vec![size(1280, 720), size(1920, 1080)])
+        );
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_list_of_sizes_is_an_error() {
+        for value in [
+            "1280",
+            "1280x",
+            "x720",
+            "1280X720",
+            "1280x720,",
+            ",1280x720",
+            "0x720",
+            "1280x720;640x480",
+            "wide",
+            "+1280x720",
+            "1280 x720",
+            "1280x 720",
+            "\t",
+            "1280x720\n",
+            "1280x720\t",
+            "\u{3000}1280x720",
+            "1280x720x2",
+            "1280xx720",
+            "１２８０x720",
+            "1280x720 ,",
+            "4294967296x720",
+            "2147483648x720",
+        ] {
+            assert_eq!(
+                parse_hidden_sizes(Ok(value.to_owned())),
+                Err(StageError::capture(CaptureErrorKind::Other)),
+                "{value:?}"
+            );
+        }
+    }
+
+    /// The measured list, each format paired with its own index as a
+    /// stand-in for the device format it was described from.
+    fn paired_measured() -> Vec<(usize, DeviceFormat)> {
+        measured(|_, _| true).into_iter().enumerate().collect()
+    }
+
+    fn described(paired: &[(usize, DeviceFormat)]) -> Vec<DeviceFormat> {
+        paired.iter().map(|(_, format)| format.clone()).collect()
+    }
+
+    /// The size the plan for 1280x720 at 30 chooses, and its scaling.
+    fn planned_size(paired: &[(usize, DeviceFormat)]) -> (FrameSize, Scaling) {
+        let (choice, scaling) = plan_format(&described(paired), size(1280, 720), fps30()).unwrap();
+        (paired[choice.format].1.size, scaling)
+    }
+
+    #[test]
+    fn hiding_the_output_size_keeps_each_format_with_its_partner() {
+        let mut paired = paired_measured();
+        assert_eq!(hide_sizes(&mut paired, &[size(1280, 720)]), 2);
+        assert_eq!(paired.len(), 31);
+        assert!(paired.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        let (choice, scaling) = plan_format(&described(&paired), size(1280, 720), fps30()).unwrap();
+        assert_eq!(scaling, Scaling::BySystem);
+        let (stand_in, chosen) = &paired[choice.format];
+        assert_eq!(chosen.size, size(1920, 1080));
+        assert_eq!(&chosen.code, b"420v");
+        assert_eq!(*stand_in, 31);
+    }
+
+    #[test]
+    fn with_no_size_named_the_plan_is_the_one_without_the_switch() {
+        let sizes = parse_hidden_sizes(Err(std::env::VarError::NotPresent)).unwrap();
+        let mut paired = paired_measured();
+        assert_eq!(hide_sizes(&mut paired, &sizes), 0);
+        assert_eq!(paired, paired_measured());
+        assert_eq!(planned_size(&paired), (size(1280, 720), Scaling::None));
+    }
+
+    #[test]
+    fn the_measured_camera_s_next_picks_as_sizes_are_hidden() {
+        let mut paired = paired_measured();
+        let hidden = [size(1280, 720), size(1920, 1080), size(1600, 896)];
+        assert_eq!(hide_sizes(&mut paired, &hidden), 6);
+        assert_eq!(planned_size(&paired), (size(1024, 576), Scaling::BySystem));
+        assert_eq!(hide_sizes(&mut paired, &[size(1024, 576)]), 2);
+        assert_eq!(planned_size(&paired), (size(960, 720), Scaling::BySystem));
     }
 }

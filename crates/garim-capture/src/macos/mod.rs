@@ -494,6 +494,36 @@ fn check_permission() -> Result<(), StageError> {
     permission_for_status(video_status().ok_or(capture(CaptureErrorKind::Other))?)
 }
 
+/// The variable that names the sizes to hide (development only; see the
+/// feature's comment in `Cargo.toml`).
+#[cfg(feature = "dev-hide-modes")]
+const HIDE_SIZES_VARIABLE: &str = "GARIM_DEV_HIDE_CAMERA_SIZES";
+
+/// `formats` without the sizes the development variable names. With the
+/// variable absent or empty the list is returned as it came and nothing
+/// is logged. A value that cannot be read fails the start with
+/// `capture(Other)`.
+#[cfg(feature = "dev-hide-modes")]
+fn without_hidden_sizes(
+    mut formats: Vec<(Retained<AVCaptureDeviceFormat>, DeviceFormat)>,
+) -> Result<Vec<(Retained<AVCaptureDeviceFormat>, DeviceFormat)>, StageError> {
+    let sizes =
+        choose::parse_hidden_sizes(std::env::var(HIDE_SIZES_VARIABLE)).inspect_err(|_| {
+            tracing::warn!(
+                "the development switch that hides camera modes has a value that cannot be read"
+            );
+        })?;
+    let hidden = choose::hide_sizes(&mut formats, &sizes);
+    if !sizes.is_empty() {
+        tracing::info!(
+            hidden,
+            left = formats.len(),
+            "development switch: camera modes were hidden from the choice"
+        );
+    }
+    Ok(formats)
+}
+
 /// Chooses the device's format for `request`, configures and starts the
 /// session (the one start path of `open` and a reopen), then checks the
 /// format the device runs. Returns the code asked of the system and the
@@ -504,6 +534,8 @@ fn start_device(
     request: CaptureRequest,
 ) -> Result<([u8; 4], ActiveFormat), StageError> {
     let formats = formats_of(device);
+    #[cfg(feature = "dev-hide-modes")]
+    let formats = without_hidden_sizes(formats)?;
     let described: Vec<DeviceFormat> = formats.iter().map(|(_, format)| format.clone()).collect();
     let (choice, scaling) = plan_format(&described, request.output_size, request.fps)?;
     let (format, chosen) = formats

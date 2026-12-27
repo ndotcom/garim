@@ -494,12 +494,13 @@ fn the_neutral_module_hands_out_no_writable_view() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
-/// Test-only features, by the crate that defines them. CI's tree check in
-/// `.github/workflows/ci.yml` loops over the same list.
-const TEST_ONLY_FEATURES: [(&str, &str); 5] = [
+/// Test- or development-only features, by the crate that defines them. CI's
+/// tree check in `.github/workflows/ci.yml` loops over the same list.
+const TEST_ONLY_FEATURES: [(&str, &str); 6] = [
     ("garim-core", "test-support"),
     ("garim-vcam", "fake"),
     ("garim-capture", "fake"),
+    ("garim-capture", "dev-hide-modes"),
     ("garim-vision", "test-hooks"),
     ("garim-render", "test-hooks"),
 ];
@@ -565,6 +566,18 @@ fn test_only_features_are_not_enabled_by_a_normal_dependency()
             "features = [\"fake\"]",
             "default = [\"fake\"]",
             "testing = [\"garim-vcam/fake\", \"garim-capture?/fake\"]",
+        ]
+    );
+    // The development-only feature counts as a test-only one.
+    let sample = "[dependencies]\ngarim-capture = { path = \"../garim-capture\", features = [\"dev-hide-modes\"] }\n\
+                  [build-dependencies]\ngarim-capture = { path = \"../garim-capture\", features = [\"dev-hide-modes\"] }\n\
+                  [features]\ndev-hide-modes = []\n\
+                  [dev-dependencies]\ngarim-capture = { path = \"../garim-capture\", features = [\"dev-hide-modes\"] }\n";
+    assert_eq!(
+        test_only_feature_enablements(sample),
+        [
+            "garim-capture = { path = \"../garim-capture\", features = [\"dev-hide-modes\"] }",
+            "garim-capture = { path = \"../garim-capture\", features = [\"dev-hide-modes\"] }",
         ]
     );
     // A name that merely contains a listed feature is not one.
