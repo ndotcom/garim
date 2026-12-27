@@ -40,3 +40,8 @@ paths:
   and never change System Integrity Protection.
 - Swift style: `swift-format` defaults, 4-space indent, no force-unwraps in
   extension code. Build with `xcodebuild` only on macOS.
+
+- The extension's one outgoing signal is the Darwin notification
+  `me.netwalk.garim.camera-reader-started`, posted with `notify_post` only
+  where its reader count leaves zero; it carries nothing but its name
+  (ADR-0012 item 2 and its amendment of 2026-12-27; (entered by the coordinator on 2026-12-27 on the maintainer's word of that day, "최대한 다 구현하고 공개"; wording to be reviewed by them)).
