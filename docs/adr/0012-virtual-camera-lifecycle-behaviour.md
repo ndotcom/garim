@@ -44,7 +44,8 @@ and both macOS shapes; the spike only picks between them.
    [2026-12-27, two changes (maintainer, 2026-12-27: "전부 권고대로 진행", to the rule and the picture as they were put to them; entered by the coordinator; wording to be reviewed by them): (a) THE PICTURE HAS NO
    WORDS: the app icon and a camera-off glyph on the neutral frame's grey,
    ONE picture for every language, committed as a file and made by lane
-   A4's generator; no locale is read by a driver (measured: the macOS
+   A4's generator (`assets/not-running/not-running.png`; a driver decodes
+   it and draws nothing itself); no locale is read by a driver (measured: the macOS
    camera extension sees the system-wide language, not the user's; OBS's
    placeholder carries no text either). (b) ON macOS "a start is under
    way" is counted, since the extension has no other sign of a host than
