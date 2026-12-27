@@ -1787,6 +1787,9 @@ fn a_chosen_camera_with_an_empty_name_round_trips() {
     let scratch = Scratch::new("camera-unnamed");
     let camera = chosen("cam-1", "");
     super::save(&scratch.file(), &UserSettings::default(), &camera).unwrap();
+    let written = table_of(&scratch.file());
+    let name = written["camera"].get("name").and_then(toml::Value::as_str);
+    assert_eq!(name, Some(""), "the empty name is written: {written:?}");
     let (read, warnings) = warnings_during(|| load_camera(&scratch.file()));
     assert_eq!(read, camera);
     assert!(warnings.is_empty(), "{warnings:?}");

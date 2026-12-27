@@ -2065,7 +2065,10 @@ fn shown_name(cut: String, unnamed: &str) -> String {
 
 /// Whether a camera's name, cut as labels are, draws nothing: empty, or
 /// only whitespace and control characters (the select draws a control
-/// character as a space).
+/// character as a space). Format characters and other characters that
+/// draw nothing without being whitespace (U+200B, U+FEFF, U+00AD, U+3164,
+/// U+2800, a lone combining mark) are not examined: a name of only those
+/// keeps its own label.
 fn blank(cut: &str) -> bool {
     cut.chars().all(|c| c.is_whitespace() || c.is_control())
 }
@@ -6209,6 +6212,16 @@ mod tests {
             assert_eq!(shown.labels[3], format!("{UNNAMED} · not connected"));
             assert_eq!(shown.choices[3], stored, "the stored name is kept");
         }
+    }
+
+    /// The absent row stands outside the listed cameras' numbering: beside
+    /// a listed unnamed camera it reads the plain label, not "(2)".
+    #[test]
+    fn the_absent_row_is_not_numbered_against_the_listed_labels() {
+        let list = list_of(&[("b", "")], None);
+        let shown = items(Some(&list), &chosen("z", ""));
+        assert_eq!(shown.labels[1], UNNAMED);
+        assert_eq!(shown.labels[2], format!("{UNNAMED} · not connected"));
     }
 
     #[test]
