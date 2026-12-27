@@ -3639,6 +3639,303 @@ fn hide_window_clears_the_question_shown_or_hidden() {
     }
 }
 
+// The quit question's window stands above other windows while a reader may
+// still be cut.
+
+const RAISE: ViewportCommand = ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop);
+const FALL: ViewportCommand = ViewportCommand::WindowLevel(egui::WindowLevel::Normal);
+
+/// The level commands among `sent`, in order.
+fn levels(sent: &[ViewportCommand]) -> Vec<ViewportCommand> {
+    sent.iter()
+        .filter(|command| matches!(command, ViewportCommand::WindowLevel(_)))
+        .cloned()
+        .collect()
+}
+
+/// Closes the open quit question by Escape in drawn passes (one that lays
+/// the dialog out, one with the key), as "Keep using Garim" does.
+fn keep_by_escape_key(run: &mut Reading) {
+    assert!(run.app.quit_question.is_some(), "no question");
+    shown_twice(&run.ctx, |ui| run.app.both(ui));
+    frame(&run.ctx, key(Key::Escape), |ui| run.app.both(ui));
+    assert!(run.app.quit_question.is_none(), "Escape left it open");
+}
+
+#[test]
+fn a_tray_quit_with_a_reader_raises_the_window_before_it_shows_it() {
+    let mut run = reading();
+    let sent = run.quit(Some(true));
+    assert!(run.app.quit_question.is_some(), "no question");
+    let mut expected = vec![RAISE];
+    expected.extend(show_commands());
+    assert_eq!(sent, expected);
+    let next = logic(&run.ctx, &mut run.app, Some(true), false);
+    assert_eq!(levels(&next), [], "a second level");
+}
+
+/// An unknown count may still hide a reader: the window stays raised.
+#[test]
+fn an_unknown_count_keeps_the_raise() {
+    let mut run = reading();
+    assert_eq!(levels(&run.quit(Some(true))), [RAISE]);
+    run.readers(ReaderCount::Unknown);
+    let sent = logic(&run.ctx, &mut run.app, Some(true), false);
+    assert_eq!(levels(&sent), [], "{sent:?}");
+    assert!(run.app.quit_question.is_some());
+}
+
+#[test]
+fn a_question_asked_by_the_windows_close_with_a_reader_raises_too() {
+    let mut run = reading();
+    run.app.tray = None;
+    let sent = logic(&run.ctx, &mut run.app, Some(true), true);
+    let asked = run.app.quit_question.as_ref().map(|q| q.asked);
+    assert_eq!(asked, Some(QuitAsked::Close));
+    assert_eq!(levels(&sent), [RAISE]);
+    let raise = sent.iter().position(|c| *c == RAISE);
+    let show = sent
+        .iter()
+        .position(|c| *c == ViewportCommand::Visible(true));
+    assert!(raise < show, "{sent:?}");
+}
+
+/// A minimised window is raised before it is restored.
+#[test]
+fn a_question_asked_while_minimised_raises_before_it_restores() {
+    let mut run = reading();
+    let sent = run.quit(Some(false));
+    assert!(run.app.quit_question.is_some(), "no question");
+    let raise = sent.iter().position(|c| *c == RAISE);
+    let restore = sent
+        .iter()
+        .position(|c| *c == ViewportCommand::Minimized(false));
+    assert!(raise.is_some() && raise < restore, "{sent:?}");
+}
+
+/// Each question raises once and falls once; a second ask while raised may
+/// raise again, and one fall follows.
+#[test]
+fn two_questions_in_a_row_send_one_raise_and_one_fall_each() {
+    let mut run = reading();
+    for _ in 0..2 {
+        assert_eq!(levels(&run.quit(Some(true))), [RAISE]);
+        keep_by_escape_key(&mut run);
+        let sent = logic(&run.ctx, &mut run.app, Some(true), false);
+        assert_eq!(levels(&sent), [FALL]);
+    }
+    run.quit(Some(true));
+    run.quit(Some(true));
+    keep_by_escape_key(&mut run);
+    let sent = logic(&run.ctx, &mut run.app, Some(true), false);
+    assert_eq!(levels(&sent), [FALL]);
+}
+
+/// A known zero lowers the window by the next logic pass; the question
+/// stays for the user to answer, and is still drawn.
+#[test]
+fn a_known_zero_lowers_it_and_the_question_stays() {
+    let mut run = reading();
+    assert_eq!(levels(&run.quit(Some(true))), [RAISE]);
+    run.readers(ReaderCount::Known(0));
+    let sent = logic(&run.ctx, &mut run.app, Some(true), false);
+    assert_eq!(levels(&sent), [FALL]);
+    assert!(run.app.quit_question.is_some(), "it went with the reader");
+    let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
+    let title = run.app.strings.label("tray-quit-ask-title");
+    assert!(tree.texts().contains(&title), "no question drawn");
+}
+
+/// Ends the open quit question of `run` the way `way` names; the commands
+/// of the passes that could be read (the drawn passes' are not).
+fn end_question(run: &mut Reading, way: &str) -> Vec<ViewportCommand> {
+    let mut sent = Vec::new();
+    match way {
+        "button" | "beside" => {
+            let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
+            let keep = run.app.strings.label("tray-quit-ask-keep");
+            let at = if way == "button" {
+                bounds(tree.named(&keep).expect("no button")).center()
+            } else {
+                Pos2::new(8.0, tokens::WINDOW_HEIGHT - 8.0)
+            };
+            click(&run.ctx, at, |ui| run.app.both(ui));
+        }
+        "escape" => keep_by_escape_key(run),
+        "hide" => {
+            // The hide runs inside the logic pass, before the pass settles
+            // the level: the fall is in that same pass.
+            sent = logic(&run.ctx, &mut run.app, Some(true), true);
+            assert_eq!(levels(&sent), [FALL], "the hiding pass: {sent:?}");
+        }
+        "hand-over" => sent = with_parts(&run.ctx, &mut run.app, |parts| parts.hide_window()),
+        "hand-over, no context" => {
+            let mut parts = AppParts {
+                app: &mut run.app,
+                ctx: None,
+            };
+            parts.hide_window();
+        }
+        _ => unreachable!("{way}"),
+    }
+    assert!(run.app.quit_question.is_none(), "{way}: still open");
+    sent
+}
+
+/// Every way a question ends lowers the window once, by the next logic
+/// pass, and a later show does not raise it. "Quit anyway" asks the close
+/// (the process ends; its level is not read).
+#[test]
+fn the_level_is_normal_again_after_every_way_the_question_ends() {
+    let ways = [
+        "button",
+        "escape",
+        "beside",
+        "hide",
+        "hand-over",
+        "hand-over, no context",
+    ];
+    for way in ways {
+        let mut run = reading();
+        assert_eq!(levels(&run.quit(Some(true))), [RAISE], "{way}");
+        let mut sent = end_question(&mut run, way);
+        sent.extend(logic(&run.ctx, &mut run.app, Some(true), false));
+        assert_eq!(levels(&sent), [FALL], "{way}: {sent:?}");
+        let app = &mut run.app;
+        let output = run
+            .ctx
+            .run_logic(&input(Some(true), false, Vec::new()), |ctx| {
+                app.on_logic(ctx, rig_pass());
+                app.show_window(ctx);
+            });
+        let shown = output.viewport_commands.get(&ViewportId::ROOT);
+        let shown = shown.cloned().unwrap_or_default();
+        assert!(brought_forward(&shown), "{way}: {shown:?}");
+        let mut later = levels(&shown);
+        later.extend(levels(&logic(&run.ctx, &mut run.app, Some(true), false)));
+        assert_eq!(later, [], "{way}");
+    }
+    let mut run = reading();
+    run.quit(Some(true));
+    let sent = quit_anyway(&run.ctx, &mut run.app, rig_now());
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+}
+
+/// Only the quit question raises: the tray's Open and Settings, a reopen,
+/// a show nobody asked for and a tray Quit with no reader (it quits) send
+/// no level.
+#[test]
+fn no_other_show_raises_the_window() {
+    let mut run = reading_counted(settings(), ReaderCount::Known(0));
+    let mut sent = Vec::new();
+    for event in [TrayEvent::Open, TrayEvent::Settings] {
+        logic(&run.ctx, &mut run.app, Some(true), true);
+        assert!(run.app.hidden, "{event:?}: the premise");
+        run.record.borrow_mut().queued.push(event);
+        let shown = logic(&run.ctx, &mut run.app, Some(false), false);
+        assert!(brought_forward(&shown), "{event:?}: {shown:?}");
+        sent.extend(shown);
+    }
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    let opened = opened_again_on(&mut run.app);
+    opened.send(()).expect("the receiver");
+    sent.extend(logic(&run.ctx, &mut run.app, Some(false), false));
+    let app = &mut run.app;
+    let output = run
+        .ctx
+        .run_logic(&input(Some(true), false, Vec::new()), |ctx| {
+            app.on_logic(ctx, rig_pass());
+            app.show_unasked(ctx);
+        });
+    sent.extend(
+        output
+            .viewport_commands
+            .get(&ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default(),
+    );
+    let quit = run.quit(Some(true));
+    assert!(quit.contains(&ViewportCommand::Close), "{quit:?}");
+    sent.extend(quit);
+    sent.extend(logic(&run.ctx, &mut run.app, Some(true), false));
+    assert_eq!(levels(&sent), [], "{sent:?}");
+}
+
+/// With a reader counted, a show with no quit question raises nothing: the
+/// tray's Open and Settings, a reopen and a show nobody asked for, each from
+/// a window hidden to the tray, and the logic pass after each.
+#[test]
+fn shows_with_a_reader_and_no_question_send_no_level() {
+    let mut run = reading();
+    for way in ["open", "settings", "reopen", "unasked"] {
+        logic(&run.ctx, &mut run.app, Some(true), true);
+        assert!(run.app.hidden && run.app.quit_question.is_none(), "{way}");
+        let shown = match way {
+            "open" | "settings" => {
+                let event = if way == "open" {
+                    TrayEvent::Open
+                } else {
+                    TrayEvent::Settings
+                };
+                run.record.borrow_mut().queued.push(event);
+                logic(&run.ctx, &mut run.app, Some(false), false)
+            }
+            "reopen" => {
+                let opened = opened_again_on(&mut run.app);
+                opened.send(()).expect("the receiver");
+                logic(&run.ctx, &mut run.app, Some(false), false)
+            }
+            _ => {
+                let app = &mut run.app;
+                let input = input(Some(false), false, Vec::new());
+                let output = run.ctx.run_logic(&input, |ctx| {
+                    app.on_logic(ctx, rig_pass());
+                    app.show_unasked(ctx);
+                });
+                let sent = output.viewport_commands.get(&ViewportId::ROOT);
+                sent.cloned().unwrap_or_default()
+            }
+        };
+        assert!(
+            shown.contains(&ViewportCommand::Visible(true)),
+            "{way}: {shown:?}"
+        );
+        assert!(!run.app.hidden, "{way}: not shown");
+        assert_eq!(levels(&shown), [], "{way}: {shown:?}");
+        let after = logic(&run.ctx, &mut run.app, Some(true), false);
+        assert_eq!(levels(&after), [], "{way}: after: {after:?}");
+    }
+    assert_eq!(run.app.keeper.view().readers, ReaderCount::Known(1));
+}
+
+/// A reopen while the question stands brings the window forward and keeps
+/// its level: no level is asked in that pass or the next.
+#[test]
+fn a_reopen_with_the_question_up_sends_no_level() {
+    let mut run = reading();
+    assert_eq!(levels(&run.quit(Some(true))), [RAISE]);
+    let opened = opened_again_on(&mut run.app);
+    opened.send(()).expect("the receiver");
+    let sent = logic(&run.ctx, &mut run.app, Some(true), false);
+    assert!(brought_forward(&sent), "{sent:?}");
+    assert_eq!(levels(&sent), [], "{sent:?}");
+    let next = logic(&run.ctx, &mut run.app, Some(true), false);
+    assert_eq!(levels(&next), [], "{next:?}");
+    assert!(run.app.raised && run.app.quit_question.is_some());
+}
+
+/// A minimised window is not hidden by Garim: the question keeps it raised.
+#[test]
+fn minimising_with_the_question_up_keeps_the_level() {
+    let mut run = reading();
+    assert_eq!(levels(&run.quit(Some(true))), [RAISE]);
+    let mut sent = logic(&run.ctx, &mut run.app, Some(false), false);
+    sent.extend(full(&run.ctx, &mut run.app, Some(false), false));
+    sent.extend(logic(&run.ctx, &mut run.app, Some(false), false));
+    assert_eq!(levels(&sent), [], "{sent:?}");
+    assert!(run.app.raised && run.app.quit_question.is_some());
+}
+
 /// The dialog is drawn over the main view and moves nothing: a bare-face
 /// strip that cannot be closed stays in the tree beside it.
 #[test]
@@ -23056,6 +23353,56 @@ fn the_restart_press_with_a_reader_asks_the_quit_question() {
     assert_eq!(rig.script.launches(), 0);
 }
 
+/// The question asked by a set-up button in a drawn pass raises in that
+/// pass; the logic pass after it asks for no level.
+#[test]
+fn a_question_asked_from_a_drawn_pass_with_a_reader_raises_at_once() {
+    let mut rig = restarting_read(false);
+    rig.drawn(0);
+    let sent = rig.press_sent(RESTART_BUTTON, 100);
+    assert!(rig.app.quit_question.is_some(), "no question");
+    assert_eq!(levels(&sent), [RAISE]);
+    let next = rig.logic(200, Some(true));
+    assert_eq!(levels(&next), [], "{next:?}");
+}
+
+/// The restart hides the window without counting it as Garim's hiding and
+/// leaves the question; a launch that fails with the lock retaken shows it
+/// again. The question still stands and a reader may still be cut (the
+/// count is unknown once the loop has stopped), so the window stays raised
+/// throughout: no level is asked across the hide and the show.
+#[test]
+fn a_failed_restart_under_the_question_comes_back_raised() {
+    let run = reading();
+    let count = Arc::clone(&run.count);
+    let mut rig = restarting_on(run.ctx, run.app, DriverSetup::ApprovedNotVisible, false);
+    rig.drawn(0);
+    assert_eq!(levels(&rig.press_sent(RESTART_BUTTON, 100)), [RAISE]);
+    *count.lock().expect("the count") = ReaderCount::Unknown;
+    wait_for_phase(&rig.app, crate::keeper::Phase::Idle);
+    let mut sent = Vec::new();
+    let mut ms = 200;
+    while rig.script.launches() == 0 && ms <= 2_000 {
+        sent.extend(rig.drawn(ms));
+        ms += 100;
+    }
+    assert_eq!(rig.script.launches(), 1, "the premise: fired");
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    assert!(!rig.app.hidden && rig.app.quit_question.is_some());
+    rig.script.lock.set(Retake::Taken);
+    rig.script.answer(Launch::Refused);
+    sent.extend(rig.logic(ms, Some(false)));
+    assert!(sent.contains(&ViewportCommand::Visible(true)), "{sent:?}");
+    sent.extend(rig.drawn(ms + 100));
+    assert_eq!(levels(&sent), [], "{sent:?}");
+    assert!(rig.app.raised && rig.app.quit_question.is_some());
+    let at = rig.at(ms + 200);
+    let app = &mut rig.app;
+    let tree = shown_twice(&rig.ctx, |ui| app.both_at(ui, at));
+    let title = app.strings.label("tray-quit-ask-title");
+    assert!(tree.texts().contains(&title), "no question drawn");
+}
+
 /// "Quit anyway" after the restart press quits Garim and launches no new
 /// one: a pressed restart cannot be carried out while an app reads.
 #[test]
@@ -32554,6 +32901,59 @@ fn quit_anyway_after_the_reader_left_and_the_install_sealed_gives_the_quit_to_th
     assert!(rig.app.quitting);
     assert_eq!(closes(&sent), 1, "{sent:?}");
     assert!(rig.app.quit_question.is_none());
+}
+
+/// As [`sealed_under_the_question`], but only the install's own count turns
+/// to a known zero: the keeper still counts the reader, so the window
+/// stays raised through the seal. The [`Reading`] is kept for its loop.
+fn sealed_raised(name: &str) -> (DownloadRig, Reading) {
+    let (mut rig, run) = install_rig_reading(name);
+    let ready = Outcome::Prepared(crate::updater::Prepared::Ready);
+    queued_jobs(&mut rig.app, install_inline, vec![ready]);
+    rig.app.ask_install();
+    let sent = rig.acting(100, |app, ctx, now| app.tray_quit(ctx, now));
+    assert_eq!(levels(&sent), [RAISE]);
+    readers_at(ReaderCount::Known(0), Some(rig.instant(150)));
+    rig.driver.serve_refreshes(LastRead::Answered);
+    rig.at(200);
+    assert!(rig.app.installing.sealed, "the press did not seal");
+    assert!(rig.app.quit_question.is_some(), "the question went");
+    assert!(rig.app.raised, "the seal lowered the window");
+    (rig, run)
+}
+
+/// "Quit anyway" during a sealed install gives the quit to the machine;
+/// the next logic pass lowers the window, once.
+#[test]
+fn quit_anyway_during_a_sealed_install_lowers_the_level() {
+    let (mut rig, _run) = sealed_raised("question-sealed-level");
+    let mut sent = rig.acting(300, |app, ctx, now| app.quit_anyway(ctx, now));
+    assert!(
+        !rig.app.installing.sealed,
+        "the machine did not hear the quit"
+    );
+    assert!(rig.app.quit_question.is_none());
+    sent.extend(rig.acting(310, |_, _, _| {}));
+    sent.extend(rig.acting(320, |_, _, _| {}));
+    assert_eq!(levels(&sent), [FALL], "{sent:?}");
+}
+
+/// The install's hand-over hides the window inside a logic pass, before
+/// that pass settles the level: the fall goes out in the same pass.
+#[test]
+fn a_hand_over_that_hides_lowers_in_that_pass() {
+    let (mut rig, _run) = sealed_raised("question-hand-over-level");
+    to_prepare(&mut rig);
+    rig.at(5400);
+    assert!(rig.app.raised, "lowered before the hand-over");
+    readers_at(ReaderCount::Known(0), Some(rig.instant(5450)));
+    rig.app.install_seam.spawn = install_no_thread;
+    rig.app.restart_seam.release = Box::new(|| true);
+    let sent = rig.acting(5450, |_, _, _| {});
+    assert!(rig.app.installing.handed_over, "the swap is handed over");
+    assert!(rig.app.quit_question.is_none(), "the question outlived it");
+    assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+    assert_eq!(levels(&sent), [FALL], "{sent:?}");
 }
 
 /// After the hand-over the tray's Quit is only given to the machine, also
