@@ -222,6 +222,10 @@ pub struct Source<C: Capture, M> {
     edge: AtomicU8,
     /// `grants` as it stood just before the status read at the arrival.
     grants_at_edge: AtomicU64,
+    /// Whether a start may ask for camera access, or only read it: true
+    /// from [`Source::from_parts`], the handle's flag once the source
+    /// shares its handle ([`Source::sharing_grants_with`]).
+    asks_on_start: Arc<AtomicBool>,
     /// The camera the next start opens ([`LoopSource::set_camera`]).
     camera: CameraChoice,
     /// The limits of every loop it starts: [`LIMITS`] unless a test
@@ -293,6 +297,9 @@ pub struct AccessHandle {
     /// 2026-12-08, "No device call before the answer"); only the status
     /// read is.
     held: Arc<AtomicU8>,
+    /// Whether a source that shares this handle may ask for camera access
+    /// at a loop start, or only read it ([`AccessHandle::allow_asking_at_start`]).
+    asks_on_start: Arc<AtomicBool>,
 }
 
 impl AccessHandle {
@@ -349,6 +356,25 @@ impl AccessHandle {
         *self.wake.lock().unwrap_or_else(PoisonError::into_inner) = Some(wake);
     }
 
+    /// Lets a loop start of the source that shares this handle (and of
+    /// every clone of it) ask the system for camera access again, as a
+    /// start with a window does. For a start that a reader of Garim Camera
+    /// caused ([`RealSource::for_camera_start`]): it is called once the
+    /// window is first shown, so that the system's prompt, if any, comes
+    /// from a Garim the user sees (ADR-0012 item 2). Starts nothing and
+    /// asks nothing itself; never fails.
+    pub fn allow_asking_at_start(&self) {
+        self.asks_on_start.store(true, Ordering::SeqCst);
+    }
+
+    /// This handle with asking at a loop start off: such a start only
+    /// reads the status until [`AccessHandle::allow_asking_at_start`].
+    /// Stores into the flag every clone shares; never makes a new one.
+    pub(crate) fn without_asking_on_start(self) -> Self {
+        self.asks_on_start.store(false, Ordering::SeqCst);
+        self
+    }
+
     /// From now on a request is remembered until [`AccessHandle::open`].
     fn hold(&self) {
         // Only an open handle is closed: a remembered request is kept.
@@ -365,9 +391,15 @@ impl AccessHandle {
     }
 }
 
-/// A handle that reads and asks through `capture` and counts its grants in
-/// `grants`; requests are made at once until a [`Gate`] holds it.
-fn access_handle_for<C>(capture: C, grants: Arc<AtomicU64>) -> AccessHandle
+/// A handle that reads and asks through `capture` (for the real source a
+/// copy of the unit `SystemCapture`, which opens nothing), counts its grants in
+/// `grants` and lets a sharing source's start ask while `asks_on_start` is
+/// true; requests are made at once until a [`Gate`] holds it.
+fn access_handle_for<C>(
+    capture: C,
+    grants: Arc<AtomicU64>,
+    asks_on_start: Arc<AtomicBool>,
+) -> AccessHandle
 where
     C: Capture + Send + Sync + 'static,
 {
@@ -380,6 +412,7 @@ where
         in_flight: Arc::default(),
         wake: Arc::default(),
         held: Arc::new(AtomicU8::new(HELD_OPEN)),
+        asks_on_start,
     }
 }
 
@@ -430,6 +463,7 @@ impl<C: Capture, M> Source<C, M> {
             grants: Arc::default(),
             edge: AtomicU8::new(EDGE_NONE),
             grants_at_edge: AtomicU64::new(0),
+            asks_on_start: Arc::new(AtomicBool::new(true)),
             camera: CameraChoice::Automatic,
             limits: LIMITS,
         }
@@ -472,17 +506,23 @@ impl<C: Capture, M> Source<C, M> {
     where
         C: Clone + Send + Sync + 'static,
     {
-        access_handle_for(self.capture.clone(), Arc::clone(&self.grants))
+        access_handle_for(
+            self.capture.clone(),
+            Arc::clone(&self.grants),
+            Arc::clone(&self.asks_on_start),
+        )
     }
 
     /// This source counting its grants in `access`'s counter, so that a
     /// grant through that handle, made before this source existed or after,
     /// passes its reader guard ([`LoopSource::readers`]) as a grant of its
-    /// own start does. For a source made after its handle ([`Gate`]).
-    /// Cannot fail.
+    /// own start does. It also takes the handle's word on whether a start
+    /// may ask for access ([`AccessHandle::allow_asking_at_start`]). For a
+    /// source made after its handle ([`Gate`]). Cannot fail.
     pub fn sharing_grants_with(self, access: &AccessHandle) -> Self {
         Source {
             grants: Arc::clone(&access.grants),
+            asks_on_start: Arc::clone(&access.asks_on_start),
             ..self
         }
     }
@@ -490,8 +530,11 @@ impl<C: Capture, M> Source<C, M> {
     /// Asks the camera system for access, on every start, before any device
     /// is listed. `Ok` only when it is granted now; a pending question
     /// fails this start and its answer reaches [`Source::access_state`] and
-    /// the hook.
+    /// the hook. While asking at a start is off it only reads.
     fn ask_access(&self) -> Result<(), StageError> {
+        if !self.asks_on_start.load(Ordering::SeqCst) {
+            return self.read_access();
+        }
         // Stored before the call, so an answer that arrives inside it is
         // the last write.
         self.access
@@ -532,6 +575,22 @@ impl<C: Capture, M> Source<C, M> {
             }
             Access::Refused => {
                 self.access.store(access_code(access), Ordering::SeqCst);
+                Err(StageError::capture(CaptureErrorKind::Permission))
+            }
+            Access::Pending => Err(StageError::capture(CaptureErrorKind::Permission)),
+        }
+    }
+
+    /// [`Source::ask_access`] without asking: a start of a Garim with no
+    /// window must not raise the system's prompt (ADR-0012 item 2). An
+    /// undetermined status is not stored as `Pending`, which says that the
+    /// system is asking the user now: no dialog exists.
+    fn read_access(&self) -> Result<(), StageError> {
+        match self.capture.access_status() {
+            Access::Granted => Ok(()),
+            Access::Refused => {
+                self.access
+                    .store(access_code(Access::Refused), Ordering::SeqCst);
                 Err(StageError::capture(CaptureErrorKind::Permission))
             }
             Access::Pending => Err(StageError::capture(CaptureErrorKind::Permission)),
@@ -893,20 +952,62 @@ impl RealSource {
     /// source made keeps another reader watch. Reader demand is off
     /// ([`Gate::with_reader_demand`] turns it on).
     pub fn new(paths: Option<Paths>, artwork: Result<BundledArtwork, StageError>) -> RealSource {
-        let whole_frame_picture = artwork.as_ref().is_ok_and(BundledArtwork::has_background);
-        let setup = garim_vcam::system_driver_setup();
-        // The camera system's access status is read, and asked, through a
-        // copy of the unit `SystemCapture`, which opens nothing.
-        let access = access_handle_for(SystemCapture, Arc::default());
-        let (follow, shared) = (setup.clone(), access.clone());
-        Gate::from_parts(
-            setup,
-            whole_frame_picture,
+        let access = access_handle_for(
+            SystemCapture,
+            Arc::default(),
+            Arc::new(AtomicBool::new(true)),
+        );
+        gated(garim_vcam::system_driver_setup(), access, paths, artwork)
+    }
+
+    /// [`RealSource::new`] for a start WITHOUT a window that a reader of
+    /// Garim Camera caused (ADR-0012 item 2). Its driver setup
+    /// (`garim_vcam::camera_start_driver_setup`) reads the extension's
+    /// state and never replaces the extension at launch, so a meeting app
+    /// that reads the installed one keeps it. Camera access is read and
+    /// never asked at a loop start (no system prompt from a Garim nobody
+    /// sees): an undetermined or refused status fails the start with the
+    /// permission error, until [`AccessHandle::allow_asking_at_start`] on
+    /// its handle ([`Gate::access_handle`]). The handle's own
+    /// [`AccessHandle::request`] asks as in any Garim. Everything else,
+    /// failures included, as [`RealSource::new`]; call one of the two
+    /// once per process.
+    pub fn for_camera_start(
+        paths: Option<Paths>,
+        artwork: Result<BundledArtwork, StageError>,
+    ) -> RealSource {
+        let access = access_handle_for(
+            SystemCapture,
+            Arc::default(),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .without_asking_on_start();
+        gated(
+            garim_vcam::camera_start_driver_setup(),
             access,
-            move || open_real(paths, artwork, &follow, &shared),
-            |source, on| source.reader_demand = on,
+            paths,
+            artwork,
         )
     }
+}
+
+/// The real source behind its gate, with `setup` and `access`: the body of
+/// [`RealSource::new`] and [`RealSource::for_camera_start`].
+fn gated(
+    setup: DriverSetupHandle,
+    access: AccessHandle,
+    paths: Option<Paths>,
+    artwork: Result<BundledArtwork, StageError>,
+) -> RealSource {
+    let whole_frame_picture = artwork.as_ref().is_ok_and(BundledArtwork::has_background);
+    let (follow, shared) = (setup.clone(), access.clone());
+    Gate::from_parts(
+        setup,
+        whole_frame_picture,
+        access,
+        move || open_real(paths, artwork, &follow, &shared),
+        |source, on| source.reader_demand = on,
+    )
 }
 
 /// The real source: the detector's, landmarks' and background model's
@@ -1440,6 +1541,7 @@ mod tests {
             in_flight: Arc::default(),
             wake: Arc::default(),
             held: Arc::new(AtomicU8::new(HELD_OPEN)),
+            asks_on_start: Arc::new(AtomicBool::new(true)),
         };
         handle.hold();
         let _ = slot.set(handle);
@@ -1516,6 +1618,137 @@ mod tests {
         let _ = gate.readers();
         assert_eq!(made.load(Ordering::SeqCst), 1, "made again");
         assert_eq!(script.requests(), 0, "camera access was asked");
+    }
+
+    /// The body of `fn <name>(` in `source`: from its line to the first
+    /// line that closes a method of an `impl` block. CRLF text is read as LF.
+    fn method_body(source: &str, name: &str) -> String {
+        let source = source.replace("\r\n", "\n");
+        let head = format!("pub fn {name}(");
+        let lines: Vec<&str> = source
+            .lines()
+            .skip_while(|line| !line.contains(&head))
+            .collect();
+        assert!(!lines.is_empty(), "no `{head}`");
+        let end = lines.iter().position(|line| *line == "    }").unwrap();
+        lines[..=end].join("\n")
+    }
+
+    #[test]
+    fn contract_a_method_body_is_read_alike_from_lf_and_crlf_text() {
+        let lf =
+            "impl A {\n    pub fn one(x: u8) {\n        two();\n    }\n    pub fn three() {}\n}\n";
+        for text in [lf.to_owned(), lf.replace('\n', "\r\n")] {
+            let body = method_body(&text, "one");
+            assert!(body.contains("two()") && !body.contains("three"), "{body}");
+        }
+    }
+
+    /// ADR-0012 item 2: a start that a reader of Garim Camera caused never
+    /// replaces the extension at launch and never asks for camera access
+    /// at a loop start; a start with a window keeps the submitting setup.
+    #[test]
+    fn the_camera_start_source_asks_for_the_reading_only_setup() {
+        let source = include_str!("source.rs");
+        let camera = method_body(source, "for_camera_start");
+        assert!(camera.contains("camera_start_driver_setup"), "{camera}");
+        assert!(!camera.contains("system_driver_setup"), "{camera}");
+        assert!(camera.contains("without_asking_on_start"), "{camera}");
+        let window = method_body(source, "new");
+        assert!(window.contains("system_driver_setup"), "{window}");
+        assert!(!window.contains("camera_start_driver_setup"), "{window}");
+        assert!(!window.contains("without_asking_on_start"), "{window}");
+    }
+
+    type NoCamera = fn(garim_core::FrameSize) -> Result<garim_vcam::fake::FakeCamera, StageError>;
+
+    /// A source over `capture` whose start reaches the access question:
+    /// its detector files pass the file check and no detector is built.
+    fn asking_source(
+        capture: garim_capture::fake::FakeCapture,
+    ) -> Source<garim_capture::fake::FakeCapture, NoCamera> {
+        const REFUSED: StageError = StageError {
+            stage: Stage::Output,
+            recovery: Recovery::Fatal,
+        };
+        let files = DetectorSource {
+            runtime_library: not_a_library(),
+            model: not_a_library(),
+            model_sha256: YUNET_SHA256,
+            rule: DetectionRule::default(),
+        };
+        let no_camera: NoCamera = |_| Err(REFUSED);
+        Source::from_parts(capture, Ok(files), Err(REFUSED), no_camera).without_detector_check()
+    }
+
+    fn start_of(
+        source: &mut Source<garim_capture::fake::FakeCapture, NoCamera>,
+    ) -> Result<(), StageError> {
+        use crate::keeper::LoopSource;
+        source
+            .start(crate::settings::UserSettings::default().pipeline(false))
+            .map(drop)
+    }
+
+    const PERMISSION: StageError = StageError::capture(garim_core::CaptureErrorKind::Permission);
+
+    /// A camera start's source: the handle made first, without asking at
+    /// a loop start, and the source made after it and sharing it, as
+    /// `RealSource::for_camera_start` makes them.
+    fn camera_start(
+        access: Access,
+    ) -> (
+        Source<garim_capture::fake::FakeCapture, NoCamera>,
+        AccessHandle,
+        garim_capture::fake::FakeAccess,
+    ) {
+        let capture = garim_capture::fake::FakeCapture::new();
+        let script = capture.access();
+        script.set(access);
+        let handle = asking_source(capture.clone())
+            .access_handle()
+            .without_asking_on_start();
+        let source = asking_source(capture).sharing_grants_with(&handle);
+        (source, handle, script)
+    }
+
+    #[test]
+    fn a_camera_start_reads_access_and_never_asks_at_a_loop_start() {
+        let (mut source, _handle, script) = camera_start(Access::Pending);
+        assert_eq!(start_of(&mut source), Err(PERMISSION));
+        assert_eq!(script.requests(), 0, "camera access was asked");
+        assert_ne!(source.access_state(), Some(Access::Pending));
+    }
+
+    #[test]
+    fn a_refused_status_is_stored_as_refused_without_asking() {
+        let (mut source, _handle, script) = camera_start(Access::Refused);
+        assert_eq!(start_of(&mut source), Err(PERMISSION));
+        assert_eq!(script.requests(), 0, "camera access was asked");
+        assert_eq!(source.access_state(), Some(Access::Refused));
+    }
+
+    #[test]
+    fn a_camera_start_asks_once_asking_is_allowed() {
+        let (mut source, original, script) = camera_start(Access::Pending);
+        // The window's copy, taken after the builder and used once the
+        // source is made: a builder that put a new flag in place of the
+        // shared one would leave this one unseen.
+        original.clone().allow_asking_at_start();
+        assert_eq!(start_of(&mut source), Err(PERMISSION));
+        assert_eq!(script.requests(), 1);
+    }
+
+    #[test]
+    fn a_window_start_asks_at_a_loop_start_as_before() {
+        let capture = garim_capture::fake::FakeCapture::new();
+        let script = capture.access();
+        script.set(Access::Pending);
+        let handle = asking_source(capture.clone()).access_handle();
+        let mut source = asking_source(capture).sharing_grants_with(&handle);
+        assert_eq!(start_of(&mut source), Err(PERMISSION));
+        assert_eq!(script.requests(), 1);
+        assert_eq!(source.access_state(), Some(Access::Pending));
     }
 
     /// The keeper's test of the same name, over this file: no log call here
