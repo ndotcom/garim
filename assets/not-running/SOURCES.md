@@ -7,10 +7,11 @@ choice of 2026-12-27, so one file serves every language. It is 1280 x
 the rectangle x 512, y 143, 256 x 256; the glyph is drawn in the
 rectangle x 592, y 481, 96 x 96; outside these two rectangles every
 pixel is exactly 0x80, 0x80, 0x80, 0xFF, the drivers' neutral grey. No
-optimiser or other tool is run on `not-running.png`: the macOS camera
-extension is to accept only a picture of 8 bits per channel, RGB or
-RGBA, in which every alpha is 0xFF, and an optimiser would turn a flat
-picture into a palette.
+optimiser or other tool is run on `not-running.png`: one may rewrite its
+colour type or bit depth, and the test pins the file as 8-bit RGBA with
+every alpha 0xFF; the macOS camera extension is to accept only a
+picture of 8 bits per channel, RGB or RGBA, in which every alpha is
+0xFF.
 
 ## What it is made of
 
@@ -75,8 +76,8 @@ Garim's, run by the project's coding assistant; no person changed a
 pixel afterwards. The composition is under the project's licence,
 GPL-3.0-or-later, to the extent that the file is subject to copyright.
 The glyph in it remains Lucide's, under ISC (notice:
-`assets/icons/LICENSE`); the icon in it is the generated image
-recorded above.
+`assets/icons/LICENSE`); the icon in it is a render of the generated
+image recorded above.
 
 ## How to make it again
 

@@ -391,6 +391,7 @@ fn blend_rounds_to_nearest_over_grey() {
     assert_eq!(blend(0, 0), 0x80);
     assert_eq!(blend(0x17, 255), 0x17);
     assert_eq!(blend(255, 128), 192);
+    assert_eq!(blend(0, 128), 64);
 }
 
 #[test]
