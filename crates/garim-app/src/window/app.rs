@@ -109,7 +109,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
-use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
+use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand, WindowLevel};
 use garim_capture::Access;
 use garim_core::CoverStyle;
 use garim_core::{Covering, FrameSize};
@@ -1947,6 +1947,10 @@ struct App {
     ui_ran: bool,
     /// The quit question, while it is open.
     quit_question: Option<QuitQuestion>,
+    /// The window's level was last asked to be above other windows: true
+    /// from the raise for a quit question until the fall. The level is
+    /// asked again only when what is wanted differs from this.
+    raised: bool,
     /// The confirmation before 그대로 보여주기, on Settings only; never open
     /// together with `quit_question`.
     confirm: Option<Confirm>,
@@ -2439,6 +2443,7 @@ impl App {
             exit_wait: EXIT_WAIT,
             ui_ran: false,
             quit_question: None,
+            raised: false,
             confirm: None,
             refocus_face_lost: false,
             screen: Screen::Main,
@@ -3878,6 +3883,7 @@ impl App {
         self.drain_opened_again(ctx, close_requested);
         self.drain_picks(now);
         self.drain_own(now);
+        self.settle_window_level(ctx);
         self.saved.write_if_due(now);
         // `None` (the toolkit cannot tell) and `Some(true)` leave it to the
         // full pass that follows, or to the lease. A launch under way asks
@@ -5684,12 +5690,18 @@ impl App {
     /// `mainwindow.cpp` also show the window, then a dialog). A second ask
     /// replaces the first, so its arming starts again. `app` is the reading
     /// app's name from the same facts the caller decided on.
+    ///
+    /// Every caller asks only while a reader is counted, so the window is
+    /// raised above other windows here, before the show orders it front;
+    /// [`App::settle_window_level`] lowers it again.
     fn ask_quit(
         &mut self,
         ctx: &egui::Context,
         app: Option<&crate::view_model::AppName>,
         asked: QuitAsked,
     ) {
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+        self.raised = true;
         self.show_window(ctx);
         // One dialog at a time: the confirmation closes as "keep the cover".
         self.confirm = None;
@@ -5699,6 +5711,40 @@ impl App {
             focus_pending: true,
             arming: Arming::NotShown,
         });
+    }
+
+    /// Whether the window is to stand above other windows: a quit question
+    /// stands, Garim has not hidden the window, and a reader of Garim
+    /// Camera may still be cut by the quit. Another application's window
+    /// can cover the question's window, and the system does not bring a
+    /// window forward for an application that is not active.
+    fn question_wants_raise(&self) -> bool {
+        self.quit_question.is_some() && !self.hidden && self.reader_may_be_cut()
+    }
+
+    /// The keeper's reader count is not a known zero: an unknown count may
+    /// still hide a reader.
+    fn reader_may_be_cut(&self) -> bool {
+        self.keeper.view().readers != garim_vcam::ReaderCount::Known(0)
+    }
+
+    /// Asks for the window's level when what is wanted changed: above other
+    /// windows while a quit question needs it, normal otherwise. Called in
+    /// every logic pass after the tray's events, so every way a question
+    /// ends, every way Garim hides the window and a reader's leaving bring
+    /// the level back by the next pass.
+    fn settle_window_level(&mut self, ctx: &egui::Context) {
+        let want = self.question_wants_raise();
+        if want == self.raised {
+            return;
+        }
+        self.raised = want;
+        let level = if want {
+            WindowLevel::AlwaysOnTop
+        } else {
+            WindowLevel::Normal
+        };
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
     }
 
     /// The quit goes ahead: the close is asked of the viewport, and the
