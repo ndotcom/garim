@@ -510,6 +510,301 @@ fn a_start_without_a_window_never_submits_at_launch() {
     );
 }
 
+// --- the start agent's rule -------------------------------------------------
+
+#[test]
+fn agent_step_registers_only_when_no_registration_is_known() {
+    for status in [3, 0] {
+        assert_eq!(agent_step(status), AgentStep::Register, "status {status}");
+    }
+    for status in [1, 2, -1, 7] {
+        assert_eq!(agent_step(status), AgentStep::Leave, "status {status}");
+    }
+}
+
+/// `ensure_agent` over scripted status reads; the reads made and the
+/// registrations made, with the outcome.
+fn ensured(statuses: &[isize], answer: Result<(), isize>) -> (AgentOutcome, usize, usize) {
+    let mut reads = 0;
+    let mut registrations = 0;
+    let outcome = ensure_agent(
+        || {
+            let status = statuses[reads.min(statuses.len() - 1)];
+            reads += 1;
+            status
+        },
+        || {
+            registrations += 1;
+            answer
+        },
+    );
+    (outcome, reads, registrations)
+}
+
+#[test]
+fn an_enabled_agent_is_never_registered() {
+    assert_eq!(ensured(&[1], Ok(())), (AgentOutcome::Left(1), 1, 0));
+}
+
+#[test]
+fn a_switched_off_agent_is_never_registered() {
+    assert_eq!(ensured(&[2], Ok(())), (AgentOutcome::Left(2), 1, 0));
+}
+
+#[test]
+fn an_unknown_status_is_never_registered() {
+    for status in [-1, 7] {
+        assert_eq!(
+            ensured(&[status], Ok(())),
+            (AgentOutcome::Left(status), 1, 0)
+        );
+    }
+}
+
+#[test]
+fn a_registration_is_one_call_followed_by_one_more_status_read() {
+    assert_eq!(
+        ensured(&[3, 1], Ok(())),
+        (AgentOutcome::Registered { status_after: 1 }, 2, 1)
+    );
+}
+
+#[test]
+fn an_error_is_not_tried_again_and_the_status_is_still_read() {
+    assert_eq!(
+        ensured(&[3, 1], Err(5)),
+        (
+            AgentOutcome::Answered {
+                code: 5,
+                status_after: 1
+            },
+            2,
+            1
+        )
+    );
+}
+
+#[test]
+fn a_registration_that_leaves_the_status_unregistered_reports_it() {
+    assert_eq!(
+        ensured(&[0, 3], Ok(())),
+        (AgentOutcome::Registered { status_after: 3 }, 2, 1)
+    );
+}
+
+// --- when the machine asks for the start agent ------------------------------
+
+/// A machine that counts `Effect::EnsureStartAgent` over every step it is
+/// given, its `Start` included.
+struct Asking {
+    machine: Machine,
+    asks: usize,
+}
+
+impl Asking {
+    /// Started from `here`; the launch read's id, if one was submitted.
+    fn started(window_start: bool, here: Here) -> (Asking, Option<u64>) {
+        let mut asking = Asking {
+            machine: Machine::new(Bounds::PRODUCT, window_start),
+            asks: 0,
+        };
+        let read = reads_in(&asking.step(Event::Start(here))).first().copied();
+        (asking, read)
+    }
+
+    /// The launch read's id of an installed window start.
+    fn installed() -> (Asking, u64) {
+        let (asking, read) = Asking::started(true, installed());
+        (asking, read.unwrap_or_default())
+    }
+
+    fn step(&mut self, event: Event) -> Vec<Effect> {
+        let effects = self.machine.step(event);
+        self.asks += asks_in(&effects);
+        effects
+    }
+
+    /// A refresh's read, answered with `entries`.
+    fn reread(&mut self, entries: &[Entry]) {
+        let read = one(reads_in(&self.step(Event::Refresh)));
+        self.step(found(read, entries));
+    }
+}
+
+fn asks_in(effects: &[Effect]) -> usize {
+    effects
+        .iter()
+        .filter(|e| **e == Effect::EnsureStartAgent)
+        .count()
+}
+
+#[test]
+fn the_agent_is_asked_for_once_when_the_copy_is_on_and_the_user_opened_the_window() {
+    // The read first: the effect comes with the user's opening.
+    let (mut asking, read) = Asking::installed();
+    assert_eq!(asks_in(&asking.step(found(read, &[ON]))), 0);
+    assert_eq!(asks_in(&asking.step(Event::UserOpened)), 1);
+    asking.reread(&[ON]);
+    asking.step(Event::UserOpened);
+    asking.reread(&[ON]);
+    assert_eq!(asking.asks, 1, "the read first");
+    // The opening first: the effect comes with the read.
+    let (mut asking, read) = Asking::installed();
+    assert_eq!(asks_in(&asking.step(Event::UserOpened)), 0);
+    assert_eq!(asks_in(&asking.step(found(read, &[ON]))), 1);
+    asking.step(Event::UserOpened);
+    asking.reread(&[ON]);
+    asking.step(Event::UserOpened);
+    assert_eq!(asking.asks, 1, "the opening first");
+}
+
+/// The start an unattended install makes: its window is never opened by
+/// the user.
+#[test]
+fn a_window_the_user_never_opened_asks_for_nothing() {
+    let (mut asking, read) = Asking::installed();
+    let activation = one(activations_in(&asking.step(found(read, &[ON]))));
+    let reread = one(reads_in(&asking.step(completed(activation))));
+    asking.step(found(reread, &[ON]));
+    asking.reread(&[ON]);
+    asking.step(Event::Listed(true));
+    assert_eq!(asking.asks, 0);
+}
+
+#[test]
+fn the_user_opening_with_the_launch_read_still_pending_asks_for_nothing_until_it_answers() {
+    let (mut asking, read) = Asking::installed();
+    asking.step(Event::UserOpened);
+    asking.step(Event::Listed(true));
+    asking.step(Event::Refresh);
+    assert_eq!(asking.asks, 0, "the launch read has not answered");
+    assert_eq!(asks_in(&asking.step(found(read, &[ON]))), 1);
+    assert_eq!(asking.asks, 1);
+}
+
+#[test]
+fn a_read_with_no_switched_on_copy_asks_for_nothing() {
+    for entries in [vec![], vec![OFF], vec![OLD_AWAITING]] {
+        let (mut asking, read) = Asking::installed();
+        asking.step(Event::UserOpened);
+        asking.step(found(read, &entries));
+        asking.reread(&entries);
+        asking.step(Event::UserOpened);
+        assert_eq!(asking.asks, 0, "{entries:?}");
+    }
+}
+
+#[test]
+fn a_failed_read_asks_for_nothing() {
+    let (mut asking, read) = Asking::installed();
+    asking.step(Event::UserOpened);
+    asking.step(failed(read, 1));
+    asking.step(Event::UserOpened);
+    let (mut asking_bound, read) = Asking::installed();
+    asking_bound.step(Event::UserOpened);
+    asking_bound.step(Event::Timer(Timer::ReadBound(read)));
+    assert_eq!((asking.asks, asking_bound.asks), (0, 0));
+}
+
+#[test]
+fn a_failed_launch_read_then_a_read_with_the_copy_on_asks_once() {
+    let (mut asking, read) = Asking::installed();
+    asking.step(Event::UserOpened);
+    asking.step(failed(read, 1));
+    assert_eq!(asking.asks, 0);
+    asking.reread(&[ON]);
+    asking.reread(&[ON]);
+    asking.step(Event::UserOpened);
+    assert_eq!(asking.asks, 1);
+}
+
+#[test]
+fn an_enabled_copy_being_uninstalled_asks_for_nothing() {
+    for entries in [vec![GOING], vec![OLD_GOING], vec![GOING, OFF]] {
+        let (mut asking, read) = Asking::installed();
+        asking.step(Event::UserOpened);
+        asking.step(found(read, &entries));
+        asking.reread(&entries);
+        assert_eq!(asking.asks, 0, "{entries:?}");
+    }
+}
+
+/// The agent belongs to the host bundle, so the old copy that is still
+/// switched on while its replacement is in flight counts.
+#[test]
+fn a_replacement_in_flight_with_the_old_copy_on_asks_once() {
+    let (mut asking, read) = Asking::installed();
+    asking.step(Event::UserOpened);
+    let effects = asking.step(found(read, &[OLD_ON]));
+    let activation = one(activations_in(&effects));
+    assert_eq!(asks_in(&effects), 1);
+    asking.step(Event::Replacing { id: activation });
+    asking.reread(&[OLD_ON, OLD_AWAITING]);
+    asking.step(Event::UserOpened);
+    assert_eq!(asking.asks, 1);
+}
+
+#[test]
+fn a_reading_only_driver_never_asks_for_the_agent() {
+    let (mut asking, read) = Asking::started(false, installed());
+    let read = read.unwrap_or_default();
+    asking.step(Event::UserOpened);
+    asking.step(found(read, &[OLD_ON]));
+    let activation = one(activations_in(&asking.step(Event::Request)));
+    let reread = one(reads_in(&asking.step(completed(activation))));
+    asking.step(found(reread, &[ON]));
+    asking.step(Event::UserOpened);
+    asking.reread(&[ON]);
+    assert_eq!(asking.asks, 0);
+}
+
+#[test]
+fn a_bundle_that_is_not_installed_never_asks_for_the_agent() {
+    let (mut asking, read) = Asking::started(true, not_installed());
+    assert_eq!(read, None);
+    asking.step(Event::UserOpened);
+    for event in [
+        Event::Refresh,
+        found(1, &[ON]),
+        Event::Request,
+        found(2, &[ON]),
+    ] {
+        asking.step(event);
+    }
+    asking.step(Event::UserOpened);
+    assert_eq!(asking.asks, 0);
+}
+
+/// The shell carries the machine's effect to the system once, from the
+/// user's opening through `Driver::user_opened_window`.
+#[test]
+fn the_driver_hands_the_agent_to_the_system_once_after_the_user_opened() {
+    let (system, _) = fake(false);
+    let agents = Arc::clone(&system.agents);
+    let driver = Driver::new(system, NEVER, installed);
+    barrier(&driver);
+    send(&driver, found(1, &[ON]));
+    assert_eq!(agents.load(Ordering::Relaxed), 0, "not opened yet");
+    driver.user_opened_window();
+    barrier(&driver);
+    assert_eq!(agents.load(Ordering::Relaxed), 1);
+    driver.user_opened_window();
+    driver.refresh();
+    barrier(&driver);
+    assert_eq!(agents.load(Ordering::Relaxed), 1, "once per run");
+}
+
+#[test]
+fn a_reading_only_driver_hands_nothing_to_the_system() {
+    let (system, _) = fake(false);
+    let agents = Arc::clone(&system.agents);
+    let driver = Driver::new_with(system, NEVER, installed, false);
+    barrier(&driver);
+    driver.user_opened_window();
+    send(&driver, found(1, &[ON]));
+    assert_eq!(agents.load(Ordering::Relaxed), 0);
+}
+
 // --- replacement and error mapping -----------------------------------------
 
 #[test]
@@ -2460,6 +2755,8 @@ struct Fake {
     refuses: bool,
     tells: Tells,
     observes: bool,
+    /// Calls of `ensure_start_agent`; nothing is registered.
+    agents: Arc<AtomicUsize>,
 }
 
 type Tells = Arc<Mutex<Vec<Tell>>>;
@@ -2484,6 +2781,10 @@ impl System for Fake {
         lock(&self.tells).push(tell);
         self.observes.then(|| Observation::new(None))
     }
+
+    fn ensure_start_agent(&self) {
+        self.agents.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 type Submits = Arc<Mutex<Vec<(Kind, u64)>>>;
@@ -2501,6 +2802,7 @@ fn fake_observed(refuses: bool, observes: bool) -> (Box<Fake>, Submits, Tells) {
         refuses,
         tells: Arc::clone(&tells),
         observes,
+        agents: Arc::default(),
     });
     (system, submits, tells)
 }
@@ -3419,6 +3721,8 @@ impl System for Panicking {
     fn observe(&self, _: &DispatchQueue, _: Tell) -> Option<Observation> {
         None
     }
+
+    fn ensure_start_agent(&self) {}
 }
 
 #[test]
@@ -3696,6 +4000,8 @@ impl System for HeldActivation {
     fn observe(&self, _: &DispatchQueue, _: Tell) -> Option<Observation> {
         None
     }
+
+    fn ensure_start_agent(&self) {}
 }
 
 #[test]
@@ -3831,6 +4137,8 @@ impl System for Blocking {
     fn observe(&self, _: &DispatchQueue, _: Tell) -> Option<Observation> {
         None
     }
+
+    fn ensure_start_agent(&self) {}
 }
 
 #[test]
@@ -6530,9 +6838,10 @@ enum EventKind {
     ReplacedWindow,
     LostCheck,
     Stayed,
+    UserOpened,
 }
 
-const EVENT_KINDS: [EventKind; 22] = [
+const EVENT_KINDS: [EventKind; 23] = [
     EventKind::Start,
     EventKind::Found,
     EventKind::Failed,
@@ -6555,6 +6864,7 @@ const EVENT_KINDS: [EventKind; 22] = [
     EventKind::ReplacedWindow,
     EventKind::LostCheck,
     EventKind::Stayed,
+    EventKind::UserOpened,
 ];
 
 /// Each kind's position in `EVENT_KINDS`. No wildcard arm, so a new
@@ -6586,6 +6896,7 @@ fn kind_index(kind: EventKind) -> usize {
         EventKind::ReplacedWindow => 19,
         EventKind::LostCheck => 20,
         EventKind::Stayed => 21,
+        EventKind::UserOpened => 22,
     }
 }
 
@@ -6613,6 +6924,7 @@ fn event_kind(event: &Event) -> EventKind {
         Event::Request => EventKind::Request,
         Event::Refresh => EventKind::Refresh,
         Event::Observed => EventKind::Observed,
+        Event::UserOpened => EventKind::UserOpened,
         Event::Timer(timer) => match timer {
             Timer::ReadBound(_) => EventKind::ReadBound,
             Timer::Cap(_) => EventKind::Cap,
@@ -6920,6 +7232,7 @@ fn every_kind_but_request_submits_nothing() {
         Event::Listed(false),
         Event::Refresh,
         Event::Observed,
+        Event::UserOpened,
         Event::Timer(Timer::Burst(1)),
         Event::Timer(Timer::Burst(2)),
     ];
@@ -6973,7 +7286,11 @@ fn feed(pool: &mut Vec<Event>, effects: &[Effect]) {
                 let finishes = [Finish::Completed, Finish::AfterReboot, Finish::Unknown(1)];
                 pool.extend(finishes.map(|result| Event::Finished { id, result }));
             }
-            Effect::Release(_) | Effect::LaunchEnded | Effect::Observe | Effect::NothingToRead => {}
+            Effect::Release(_)
+            | Effect::LaunchEnded
+            | Effect::Observe
+            | Effect::NothingToRead
+            | Effect::EnsureStartAgent => {}
         }
     }
 }
@@ -7304,7 +7621,11 @@ fn feed_stays(pool: &mut Vec<Event>, effects: &[Effect]) {
                 pool.extend([failed(id, 1), Event::NotSubmitted { id }]);
             }
             Effect::SubmitActivation(_) | Effect::After(..) => feed(pool, &[*effect]),
-            Effect::Release(_) | Effect::LaunchEnded | Effect::Observe | Effect::NothingToRead => {}
+            Effect::Release(_)
+            | Effect::LaunchEnded
+            | Effect::Observe
+            | Effect::NothingToRead
+            | Effect::EnsureStartAgent => {}
         }
     }
 }
@@ -7524,7 +7845,11 @@ impl Run {
                 self.armed.push((self.now, timer, self.now + delay));
                 self.at(self.now + delay, Event::Timer(timer));
             }
-            Effect::Release(_) | Effect::LaunchEnded | Effect::Observe | Effect::NothingToRead => {}
+            Effect::Release(_)
+            | Effect::LaunchEnded
+            | Effect::Observe
+            | Effect::NothingToRead
+            | Effect::EnsureStartAgent => {}
         }
     }
 

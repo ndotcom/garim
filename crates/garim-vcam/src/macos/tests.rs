@@ -2918,3 +2918,40 @@ fn the_console_answer_maps_every_reading() {
     assert_eq!(console_answer(Some(Some(true))), Console::Yes);
     assert_eq!(console_answer(Some(Some(false))), Console::No);
 }
+
+const START_AGENT: &str = include_str!("start_agent.rs");
+
+/// The start agent is registered by one call and never unregistered: an
+/// unregistration kills a Garim the agent started, mid-call.
+#[test]
+fn the_start_agent_file_registers_once_and_never_unregisters() {
+    let source = by_lines(START_AGENT);
+    assert_eq!(source.matches("registerAndReturnError").count(), 1);
+    assert!(!source.contains("unregister"));
+}
+
+/// Every `.rs` file under `dir`, recursively.
+fn rust_files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            rust_files(&path, found);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            found.push(path);
+        }
+    }
+}
+
+/// The app reaches the agent only through the set-up driver.
+#[test]
+fn no_file_of_the_app_names_the_service_class() {
+    let app = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../garim-app");
+    let mut files = Vec::new();
+    rust_files(&app.join("src"), &mut files);
+    assert!(files.len() > 10, "{} files", files.len());
+    for file in files {
+        let text = by_lines(&std::fs::read_to_string(&file).unwrap());
+        let naming = text.lines().filter(|l| l.contains("SMAppService")).count();
+        assert_eq!(naming, 0, "{}", file.display());
+    }
+}
