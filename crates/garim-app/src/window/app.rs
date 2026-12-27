@@ -588,6 +588,10 @@ pub struct DriverSetupSeam {
     pub(crate) refresh: Box<dyn Fn() -> Option<RefreshTicket>>,
     /// Gives the hook to call after a change of the facts.
     pub(crate) set_wake: Box<dyn Fn(Wake)>,
+    /// Tells the driver set-up that the user asked to see the window
+    /// (`DriverSetupHandle::user_opened_window`); called at the user's own
+    /// acts only, never when the window shows unasked.
+    pub(crate) user_opened: Box<dyn Fn()>,
 }
 
 impl DriverSetupSeam {
@@ -599,12 +603,18 @@ impl DriverSetupSeam {
             request: Box::new(|| {}),
             refresh: Box::new(|| None),
             set_wake: Box::new(drop),
+            user_opened: Box::new(|| {}),
         }
     }
 
     /// Over the process's driver setup (`Gate::driver_setup`). Never fails.
     pub fn of(handle: DriverSetupHandle) -> DriverSetupSeam {
-        let (asker, refresher, waker) = (handle.clone(), handle.clone(), handle.clone());
+        let (asker, refresher, waker, opener) = (
+            handle.clone(),
+            handle.clone(),
+            handle.clone(),
+            handle.clone(),
+        );
         DriverSetupSeam {
             facts: Box::new(move || {
                 let snapshot = handle.snapshot();
@@ -623,6 +633,7 @@ impl DriverSetupSeam {
             request: Box::new(move || asker.request()),
             refresh: Box::new(move || Some(refresher.refresh())),
             set_wake: Box::new(move |wake| waker.set_wake(wake)),
+            user_opened: Box::new(move || opener.user_opened_window()),
         }
     }
 }
@@ -4324,8 +4335,19 @@ impl App {
     /// (it is set only on macOS, and the user's open of Garim reaches it).
     /// Not through [`App::hide`]: at start there is nothing to clear
     /// or flush, and `hidden` alone ends the window's demand.
+    ///
+    /// A start that is not silent and not a restart's successor tells the
+    /// driver set-up that the user asked to see the window
+    /// ([`DriverSetupSeam`]'s `user_opened`); a silent start never does,
+    /// also when it opens its window for want of a tray.
     fn start_unseen(&mut self, ctx: &egui::Context) {
         if !self.silent_start() {
+            // A start that opens its window shown is the user's own act (a
+            // plain start, or the one a pressed install makes), except a
+            // restart's successor, which Garim started with nobody acting.
+            if !self.restart_seam.successor {
+                (self.driver.user_opened)();
+            }
             return;
         }
         if self.system != System::Macos
@@ -5749,6 +5771,9 @@ impl App {
             self.show_on(ctx, Screen::Main);
             "main-screen"
         } else {
+            // `show_on` tells the driver for the hidden window; here the
+            // reopen is the user's show of a window already shown.
+            (self.driver.user_opened)();
             self.show_window(ctx);
             "in-place"
         };
@@ -5761,6 +5786,7 @@ impl App {
     fn show_on(&mut self, ctx: &egui::Context, screen: Screen) {
         // The user's show: first of all.
         self.open_camera_start(ctx);
+        (self.driver.user_opened)();
         // An opening of the window is a demand even on the same screen.
         self.demand_now(ctx);
         self.show_window(ctx);

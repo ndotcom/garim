@@ -39079,3 +39079,199 @@ fn a_camera_start_opened_with_access_undetermined_shows_the_access_step() {
     assert_eq!(run.app.setup(), Some(SetupStep::CameraAccess));
     assert!(shows_step(&run.app, &tree));
 }
+
+// The driver set-up told that the user asked to see the window.
+
+/// Gives `app` a driver seam that counts the user's shows it is told of,
+/// and is otherwise inert; the count.
+fn telling_on(app: &mut App) -> Rc<std::cell::Cell<u32>> {
+    let told = Rc::new(std::cell::Cell::new(0));
+    let count = Rc::clone(&told);
+    app.driver = DriverSetupSeam {
+        user_opened: Box::new(move || count.set(count.get() + 1)),
+        ..DriverSetupSeam::not_applicable()
+    };
+    told
+}
+
+/// One logic pass with the window visible in which `act` is given the app.
+fn acting_on(ctx: &egui::Context, app: &mut App, mut act: impl FnMut(&mut App, &egui::Context)) {
+    let _ = ctx.run_logic(&input(Some(true), false, Vec::new()), |ctx| {
+        act(app, ctx);
+    });
+}
+
+/// Each of the user's own shows tells the driver once: the tray's Open,
+/// Settings and Help, a reopen of a hidden window (once, through
+/// `show_on`), a reopen of a shown one, and the start of a run that opens
+/// its window shown by the user's act.
+#[test]
+fn the_users_show_tells_the_driver() {
+    let ctx = themed();
+    for event in [TrayEvent::Open, TrayEvent::Settings, TrayEvent::Help] {
+        let mut app = app(System::Macos);
+        let record = tray_on(&mut app);
+        let told = telling_on(&mut app);
+        app.hidden = true;
+        record.borrow_mut().queued.push(event);
+        logic(&ctx, &mut app, Some(false), false);
+        assert!(!app.hidden, "{event:?}: the premise");
+        assert_eq!(told.get(), 1, "{event:?}");
+    }
+    for hidden in [true, false] {
+        let mut app = app(System::Macos);
+        tray_on(&mut app);
+        let told = telling_on(&mut app);
+        app.hidden = hidden;
+        let opened = opened_again_on(&mut app);
+        opened.send(()).expect("the receiver");
+        logic(&ctx, &mut app, Some(!hidden), false);
+        assert!(!app.hidden, "hidden {hidden}: the premise");
+        assert_eq!(told.get(), 1, "a reopen, hidden {hidden}");
+    }
+    for update_start in [None, Some(UpdateStart::Pressed)] {
+        let mut rig = starting_on(System::Macos, update_start);
+        let told = telling_on(&mut rig.app);
+        rig.decide();
+        assert!(!rig.app.hidden, "{update_start:?}: the premise");
+        rig.logic(0, Some(true));
+        assert_eq!(told.get(), 1, "{update_start:?}");
+    }
+}
+
+/// No show the user did not ask for tells the driver: the show nobody
+/// asked for (the restart rule's ask and a set-up step's both go through
+/// `show_unasked`), the window after a failed launch, the install's last
+/// window, the quit question by the tray's Quit and by a close with a
+/// reader, and a reopen in a closing pass.
+#[test]
+fn an_unasked_show_does_not_tell_the_driver() {
+    let ctx = themed();
+    for ever_shown in [false, true] {
+        let mut app = app(System::Macos);
+        let told = telling_on(&mut app);
+        app.hidden = true;
+        app.ever_shown = ever_shown;
+        acting_on(&ctx, &mut app, |app, ctx| app.show_unasked(ctx));
+        acting_on(&ctx, &mut app, |app, ctx| app.show_after_failed_launch(ctx));
+        assert!(!app.hidden, "the premise");
+        assert_eq!(told.get(), 0, "ever shown {ever_shown}");
+    }
+    let (parts_ctx, mut last) = parts_app();
+    let told = telling_on(&mut last);
+    last.hidden = true;
+    with_parts(&parts_ctx, &mut last, |parts| {
+        parts.last_window(AtPath::Nothing)
+    });
+    assert!(!last.hidden, "the last window: the premise");
+    assert_eq!(told.get(), 0, "the last window");
+    for close in [false, true] {
+        let mut run = reading();
+        let told = telling_on(&mut run.app);
+        if close {
+            run.app.tray = None;
+            logic(&run.ctx, &mut run.app, Some(true), true);
+        } else {
+            run.quit(Some(true));
+        }
+        assert!(
+            run.app.quit_question.is_some(),
+            "close {close}: the premise"
+        );
+        assert_eq!(told.get(), 0, "the quit question, close {close}");
+    }
+    let mut app = app(System::Macos);
+    tray_on(&mut app);
+    let told = telling_on(&mut app);
+    let opened = opened_again_on(&mut app);
+    opened.send(()).expect("the receiver");
+    logic(&ctx, &mut app, Some(true), true);
+    assert_eq!(told.get(), 0, "an ignored reopen");
+}
+
+/// A restart's successor, shown or silent, tells nothing at its start or
+/// at its first pass: nobody acted.
+#[test]
+fn a_restarts_successor_does_not_tell_the_driver_at_its_first_pass() {
+    for silent in [false, true] {
+        let mut rig = starting_on(System::Macos, None);
+        rig.app.restart_seam = RestartSeam::never_as_successor();
+        rig.app.silent_successor = silent;
+        let told = telling_on(&mut rig.app);
+        rig.decide();
+        assert_eq!(rig.app.hidden, silent, "silent {silent}: the premise");
+        rig.logic(0, Some(!silent));
+        assert_eq!(told.get(), 0, "silent {silent}");
+    }
+}
+
+/// An unattended update start that opens its window for want of a tray
+/// tells nothing, and nor does a start by a camera reader.
+#[test]
+fn a_silent_start_without_a_tray_does_not_tell_the_driver() {
+    let mut rig = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    rig.app.tray = None;
+    let told = telling_on(&mut rig.app);
+    rig.decide();
+    assert!(!rig.app.hidden, "the premise: it opens its window");
+    rig.logic(0, Some(true));
+    assert_eq!(told.get(), 0, "an unattended start with no tray");
+    let mut rig = camera_starting();
+    let told = telling_on(&mut rig.app);
+    rig.decide();
+    assert!(rig.app.hidden, "the premise: a camera start is hidden");
+    rig.logic(0, Some(false));
+    assert_eq!(told.get(), 0, "a camera start");
+}
+
+/// The driver is told at the user's shows only: three places in the
+/// window's code, in `show_on` after the camera start is opened and
+/// before the demand, in `drain_opened_again` before its in-place show,
+/// and in `start_unseen` behind the successor's exclusion; never in the
+/// install's parts. Read by lines, for either line ending.
+#[test]
+fn the_driver_is_told_of_the_users_show_at_three_places_only() {
+    const CALL: &str = "user_opened)(";
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let text = with(include_str!("../app.rs"));
+        let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+        let product = lines
+            .iter()
+            .position(|l| l.starts_with("#[cfg(test)]"))
+            .unwrap_or(lines.len());
+        let calls = lines[..product].iter().filter(|l| l.contains(CALL));
+        assert_eq!(calls.count(), 3);
+        let body = |signature: &str| -> Vec<String> {
+            let start = lines
+                .iter()
+                .position(|line| line.trim_start().starts_with(signature))
+                .unwrap_or_else(|| panic!("{signature}"));
+            lines[start..]
+                .iter()
+                .take_while(|line| **line != "    }")
+                .map(|line| line.trim().to_owned())
+                .collect()
+        };
+        let at = |lines: &[String], needle: &str| lines.iter().position(|l| l.contains(needle));
+        let count = |lines: &[String]| lines.iter().filter(|l| l.contains(CALL)).count();
+        let show = body("fn show_on(");
+        assert_eq!(count(&show), 1);
+        let told = at(&show, CALL);
+        assert!(at(&show, "open_camera_start(") < told, "{show:?}");
+        assert!(told < at(&show, "demand_now("), "{show:?}");
+        let reopen = body("fn drain_opened_again(");
+        assert_eq!(count(&reopen), 1);
+        let told = at(&reopen, CALL);
+        assert!(at(&reopen, "\"main-screen\"") < told, "{reopen:?}");
+        assert!(told < at(&reopen, "self.show_window(ctx);"), "{reopen:?}");
+        let start = body("fn start_unseen(");
+        assert_eq!(count(&start), 1);
+        let told = at(&start, CALL);
+        let excluded = at(&start, "!self.restart_seam.successor");
+        assert!(excluded.is_some() && excluded < told, "{start:?}");
+        assert!(told < at(&start, "return;"), "{start:?}");
+        let install = with(include_str!("install.rs"));
+        assert!(!install.contains(CALL));
+    }
+}
