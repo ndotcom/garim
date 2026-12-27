@@ -2922,8 +2922,11 @@ fn the_console_answer_maps_every_reading() {
 const START_AGENT: &str = include_str!("start_agent.rs");
 
 /// The start agent is registered by one call and never unregistered: an
-/// unregistration kills a Garim the agent started, mid-call. The sequence
-/// is run from one place, with no loop of retries around it.
+/// unregistration kills a Garim the agent started, mid-call. Checked on
+/// `start_agent.rs` read by lines: the registration's selector is named
+/// once and `unregister` nowhere; `ensure_agent(` stands on one line; and
+/// no line's code (the text before any `//`) holds `for`, `loop` or
+/// `while` as a word, so nothing in the file repeats the sequence.
 #[test]
 fn the_start_agent_file_registers_once_and_never_unregisters() {
     let source = by_lines(START_AGENT);
@@ -2934,6 +2937,13 @@ fn the_start_agent_file_registers_once_and_never_unregisters() {
         .filter(|l| l.contains("ensure_agent("))
         .count();
     assert_eq!(calls, 1);
+    for line in source.lines() {
+        let code = line.split("//").next().unwrap_or_default();
+        let looping = code
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|word| matches!(word, "for" | "loop" | "while"));
+        assert!(!looping, "{line}");
+    }
 }
 
 /// Every `.rs` file under `dir`, recursively.
