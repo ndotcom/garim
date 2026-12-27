@@ -21,6 +21,16 @@ version = 2
 yanked = "deny"
 ignore = [
   # { id = "RUSTSEC-YYYY-NNNN", reason = "why it does not apply; link issue; remove when ..." },
+  # zbus 5.19.0 (Linux only: nothing of it is compiled for macOS or Windows).
+  # The fix exists only in zbus >= 6.9.0; no 5.x release carries it, and
+  # accesskit_unix (newest 0.24.2) and the atspi crates (newest 0.30.0 /
+  # 0.14.0) publish no version on zbus 6, so the tree cannot leave zbus 5.
+  # Impact: a denial of service of the tray's and accessibility's D-Bus
+  # connection; no data exposed. REMOVE this entry when those crates
+  # publish releases on zbus 6 and Garim's `zbus` moves to ^6.9:
+  # https://github.com/ndotcom/garim/issues/1007
+  # Approved by the maintainer on 2026-12-27.
+  { id = "RUSTSEC-2026-0724", reason = "zbus 5 DoS, Linux only; fix only in zbus 6, blocked by accesskit_unix/atspi; remove per #1007" },
 ]
 
 [licenses]
