@@ -30,6 +30,18 @@ pub const STARTED_BY_CAMERA_ARGUMENT: &str = "--started-by-camera";
 /// hold the same string; contract tests hold them equal.
 pub const CAMERA_READER_STARTED_NOTIFICATION: &str = "me.netwalk.garim.camera-reader-started";
 
+/// The file name of the start agent's property list on macOS: the one
+/// entry of the host bundle's `Contents/Library/LaunchAgents`, and the
+/// name by which the host registers that agent with the system
+/// (`SMAppService.agent`; ADR-0012 item 6 and its amendment of
+/// 2026-12-27, piece E). The agent is the one started by
+/// [`CAMERA_READER_STARTED_NOTIFICATION`]. The committed list
+/// (`platform/macos/HostApp`) and the bundle check (`check-bundle.sh`'s
+/// `AGENT_FILE`) hold the same name; a contract test holds them equal. A
+/// bundle that holds the list under another name is refused by the bundle
+/// check.
+pub const CAMERA_START_AGENT_LIST: &str = "me.netwalk.garim.camera-start.plist";
+
 /// What became of the start request a host started for a camera reader
 /// was given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

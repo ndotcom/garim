@@ -2806,6 +2806,25 @@ fn contract_the_agent_plist_names_the_notification_and_the_argument() {
     }
 }
 
+/// The host registers its start agent by the file name of the committed
+/// property list, which the bundle check requires as the only entry of
+/// `Contents/Library/LaunchAgents`. The script spells it `$AGENT_LABEL.plist`.
+#[test]
+fn contract_the_start_agent_list_is_the_committed_file_and_the_bundle_checks() {
+    let committed = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../platform/macos/HostApp")
+        .join(crate::start::CAMERA_START_AGENT_LIST);
+    assert!(committed.is_file(), "{}", committed.display());
+    for script in both_line_ends(CHECK_BUNDLE) {
+        let label = shell_constant(&script, "AGENT_LABEL");
+        assert_eq!(shell_constant(&script, "AGENT_FILE"), "$AGENT_LABEL.plist");
+        assert_eq!(
+            format!("{label}.plist"),
+            crate::start::CAMERA_START_AGENT_LIST
+        );
+    }
+}
+
 /// The launch event is taken before the one-instance lock, where nothing
 /// may reach the window server or the application frameworks; so its file
 /// holds libxpc alone and the console read, which asks the window server,
@@ -2898,4 +2917,57 @@ fn the_console_answer_maps_every_reading() {
     assert_eq!(console_answer(Some(None)), Console::Unknown, "no key");
     assert_eq!(console_answer(Some(Some(true))), Console::Yes);
     assert_eq!(console_answer(Some(Some(false))), Console::No);
+}
+
+const START_AGENT: &str = include_str!("start_agent.rs");
+
+/// The start agent is registered by one call and never unregistered: an
+/// unregistration kills a Garim the agent started, mid-call. Checked on
+/// `start_agent.rs` read by lines: the registration's selector is named
+/// once and `unregister` nowhere; `ensure_agent(` stands on one line; and
+/// no line's code (the text before any `//`) holds `for`, `loop` or
+/// `while` as a word, so nothing in the file repeats the sequence.
+#[test]
+fn the_start_agent_file_registers_once_and_never_unregisters() {
+    let source = by_lines(START_AGENT);
+    assert_eq!(source.matches("registerAndReturnError").count(), 1);
+    assert!(!source.contains("unregister"));
+    let calls = source
+        .lines()
+        .filter(|l| l.contains("ensure_agent("))
+        .count();
+    assert_eq!(calls, 1);
+    for line in source.lines() {
+        let code = line.split("//").next().unwrap_or_default();
+        let looping = code
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|word| matches!(word, "for" | "loop" | "while"));
+        assert!(!looping, "{line}");
+    }
+}
+
+/// Every `.rs` file under `dir`, recursively.
+fn rust_files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            rust_files(&path, found);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            found.push(path);
+        }
+    }
+}
+
+/// The app reaches the agent only through the set-up driver.
+#[test]
+fn no_file_of_the_app_names_the_service_class() {
+    let app = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../garim-app");
+    let mut files = Vec::new();
+    rust_files(&app.join("src"), &mut files);
+    assert!(files.len() > 10, "{} files", files.len());
+    for file in files {
+        let text = by_lines(&std::fs::read_to_string(&file).unwrap());
+        let naming = text.lines().filter(|l| l.contains("SMAppService")).count();
+        assert_eq!(naming, 0, "{}", file.display());
+    }
 }
