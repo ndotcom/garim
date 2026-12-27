@@ -3,6 +3,7 @@
 import CoreMediaIO
 import Foundation
 import TestPicture
+import notify
 import os
 
 /// What the device's custom property shows. The getter reads it under the
@@ -189,7 +190,14 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
             ])
         }
         switch FrameTimerRule.change(readers: count, timerRunning: timer != nil) {
-        case .start: startTimer()
+        case .start:
+            startTimer()
+            // The host's start request (ADR-0012 item 2): a name, nothing else.
+            // Posted where the reader count leaves zero; a failed post is not
+            // retried (the reader then gets the placeholder, as with no host).
+            if notify_post(StartSignal.name) != 0 {
+                logger.error("the start request could not be posted")
+            }
         case .stop:
             timer?.cancel()
             timer = nil

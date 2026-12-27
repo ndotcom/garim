@@ -258,12 +258,39 @@ static SETUP: OnceLock<DriverSetupHandle> = OnceLock::new();
 /// an installed bundle nothing is ever submitted to the system, not even the
 /// read, and the step ends at once. Elsewhere: `NotApplicable`; no thread
 /// and no queue; one allocation, the handle's; its step has already ended.
+///
+/// A process has one driver setup: if [`camera_start_driver_setup`] was
+/// called first, this returns that reading-only handle instead.
 pub fn system_driver_setup() -> DriverSetupHandle {
-    SETUP
-        .get_or_init(|| DriverSetupHandle {
-            inner: Arc::new(system_inner()),
-        })
-        .clone()
+    setup_in(&SETUP, system_inner)
+}
+
+/// This process's driver setup for a start WITHOUT a window that a camera
+/// reader caused (ADR-0012 items 2 and 6). It reads the extension's state
+/// as [`system_driver_setup`] does (from an installed bundle; one read
+/// bounded at 5 s; never prompts) and NEVER submits an activation request
+/// at launch, so it never replaces an installed extension under a reader,
+/// whatever the versions; its launch step ends with that read. A
+/// [`DriverSetupHandle::request`], the user's own press with the window
+/// shown, still submits as in any Garim. Only a start caused by a camera
+/// reader calls it; a start with a window calls `system_driver_setup`.
+///
+/// A process has one driver setup: the first of the two functions called
+/// decides its kind for the process's life, and the other then returns the
+/// same handle. So a camera-started Garim whose window is opened later
+/// keeps this handle: an update that needs a new extension is submitted
+/// by the user's press or by the next start with a window. Off macOS: the
+/// same as `system_driver_setup` (`NotApplicable`).
+pub fn camera_start_driver_setup() -> DriverSetupHandle {
+    setup_in(&SETUP, camera_start_inner)
+}
+
+/// The one handle in `cell`, made by `make` only when the cell is empty.
+fn setup_in(cell: &OnceLock<DriverSetupHandle>, make: impl FnOnce() -> Inner) -> DriverSetupHandle {
+    cell.get_or_init(|| DriverSetupHandle {
+        inner: Arc::new(make()),
+    })
+    .clone()
 }
 
 #[cfg(target_os = "macos")]
@@ -273,6 +300,16 @@ fn system_inner() -> Inner {
 
 #[cfg(not(target_os = "macos"))]
 fn system_inner() -> Inner {
+    Inner::NotApplicable
+}
+
+#[cfg(target_os = "macos")]
+fn camera_start_inner() -> Inner {
+    Inner::System(crate::macos::setup::Driver::reading_only())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn camera_start_inner() -> Inner {
     Inner::NotApplicable
 }
 
@@ -854,6 +891,26 @@ mod tests {
         let first = system_driver_setup();
         let second = system_driver_setup();
         assert!(Arc::ptr_eq(&first.inner, &second.inner));
+    }
+
+    #[test]
+    fn the_first_setup_asked_decides_the_kind() {
+        fn fake_inner() -> Inner {
+            let (handle, control) = fake_driver_setup();
+            drop(control);
+            Arc::try_unwrap(handle.inner)
+                .ok()
+                .expect("the fake's handle is its only owner once the control is dropped")
+        }
+        let cell = OnceLock::new();
+        let second_made = AtomicUsize::new(0);
+        let first = setup_in(&cell, fake_inner);
+        let second = setup_in(&cell, || {
+            second_made.fetch_add(1, Ordering::Relaxed);
+            fake_inner()
+        });
+        assert!(Arc::ptr_eq(&first.inner, &second.inner));
+        assert_eq!(second_made.load(Ordering::Relaxed), 0);
     }
 
     #[test]

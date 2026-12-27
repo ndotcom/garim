@@ -110,6 +110,9 @@ plutil -insert NSSystemExtensionUsageDescription -string 'Fixture extension text
 cp "$bin/main" "$contents/MacOS/Garim"
 cp "$bin/main" "$ext/Contents/MacOS/$extension_name"
 cp "$bin/runtime" "$contents/Frameworks/libonnxruntime.dylib"
+# The launch agent the check's rule `agent` requires: the repository's own file.
+mkdir "$contents/Library/LaunchAgents"
+cp "$scripts/../HostApp/me.netwalk.garim.camera-start.plist" "$contents/Library/LaunchAgents/"
 mkdir "$contents/Resources/en.lproj" "$contents/Resources/ko.lproj"
 echo '"NSCameraUsageDescription" = "Fixture camera text.";' >"$contents/Resources/en.lproj/InfoPlist.strings"
 echo '"NSCameraUsageDescription" = "Fixture camera text, Korean.";' >"$contents/Resources/ko.lproj/InfoPlist.strings"

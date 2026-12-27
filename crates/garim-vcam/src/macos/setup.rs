@@ -359,15 +359,21 @@ pub(super) enum Launch {
 pub(super) enum Skip {
     ReadFailed,
     NoSwitchedOnCopy,
+    /// A start without a window, for a camera reader (ADR-0012 items 2
+    /// and 6): replacing the extension at that launch could cut off the
+    /// very reader that caused it.
+    ReadingOnly,
 }
 
 /// Whether the launch submits an activation. Reached only from an installed
 /// bundle (a `Start` whose `Here` is not installed ends the step before any
-/// read).
-pub(super) fn launch_decision(read: &Read) -> Launch {
+/// read). `window_start` is false for a start without a window, which
+/// never submits at launch.
+pub(super) fn launch_decision(read: &Read, window_start: bool) -> Launch {
     match read {
         Read::Failed | Read::Pending => Launch::Skip(Skip::ReadFailed),
         Read::Entries(_) if !read.switched_on() => Launch::Skip(Skip::NoSwitchedOnCopy),
+        Read::Entries(_) if !window_start => Launch::Skip(Skip::ReadingOnly),
         Read::Entries(_) => Launch::Submit,
     }
 }
@@ -675,6 +681,9 @@ enum Replaced {
 /// failure the value is `Failed(StateUnreadable)` until a read answers.
 pub(super) struct Machine {
     bounds: Bounds,
+    /// A start with a window; false for a camera reader's start, whose
+    /// launch only reads (ADR-0012 item 2). A press still submits.
+    window_start: bool,
     installed: bool,
     /// The bundled extension's versions, from `Event::Start`; `None`: not
     /// installed, or unreadable.
@@ -788,9 +797,10 @@ pub(super) struct Machine {
 }
 
 impl Machine {
-    pub(super) fn new(bounds: Bounds) -> Machine {
+    pub(super) fn new(bounds: Bounds, window_start: bool) -> Machine {
         Machine {
             bounds,
+            window_start,
             installed: false,
             ours: None,
             phase: Phase::NotStarted,
@@ -1274,7 +1284,7 @@ impl Machine {
     }
 
     fn decide(&mut self, out: &mut Vec<Effect>) {
-        match launch_decision(&self.read) {
+        match launch_decision(&self.read, self.window_start) {
             Launch::Submit => {
                 if let Some(id) = self.submit_activation(out) {
                     self.phase = Phase::Requesting(id);
@@ -1286,6 +1296,10 @@ impl Machine {
             }
             Launch::Skip(Skip::NoSwitchedOnCopy) => {
                 tracing::info!("the launch submits no activation: no copy is switched on");
+                self.end_launch(out);
+            }
+            Launch::Skip(Skip::ReadingOnly) => {
+                tracing::info!("a start for a camera reader: nothing is submitted at launch");
                 self.end_launch(out);
             }
         }
@@ -2009,20 +2023,40 @@ impl Driver {
     /// The product's driver: the system's requests, the product's bounds and
     /// the real bundle check. Queues the launch step and returns at once.
     pub(crate) fn system() -> Driver {
-        Driver::new(Box::new(Apple), Bounds::PRODUCT, here)
+        Driver::new_with(Box::new(Apple), Bounds::PRODUCT, here, true)
+    }
+
+    /// The product's driver for a start without a window that a camera
+    /// reader caused (ADR-0012 items 2 and 6): it reads as `system` does
+    /// and never submits an activation at launch; a press still does.
+    pub(crate) fn reading_only() -> Driver {
+        Driver::new_with(Box::new(Apple), Bounds::PRODUCT, here, false)
     }
 
     /// Tests pass a fake `System`, their own bounds and a function that
     /// gives what the shell finds at start. The bundle check and the read
     /// of the bundled versions run on the queue, not the caller's thread.
+    #[cfg(test)]
     pub(super) fn new(system: Box<dyn System>, bounds: Bounds, here: fn() -> Here) -> Driver {
-        Driver::with_schedule(system, bounds, here, dispatch_after)
+        Driver::new_with(system, bounds, here, true)
+    }
+
+    /// `window_start`: false for a start without a window, whose launch
+    /// only reads (`launch_decision`).
+    pub(super) fn new_with(
+        system: Box<dyn System>,
+        bounds: Bounds,
+        here: fn() -> Here,
+        window_start: bool,
+    ) -> Driver {
+        Driver::with_schedule(system, bounds, here, window_start, dispatch_after)
     }
 
     fn with_schedule(
         system: Box<dyn System>,
         bounds: Bounds,
         here: fn() -> Here,
+        window_start: bool,
         schedule: Schedule,
     ) -> Driver {
         let shared = Arc::new(Shared {
@@ -2030,9 +2064,9 @@ impl Driver {
             system,
             bounds,
             schedule,
-            machine: Mutex::new(Machine::new(bounds)),
+            machine: Mutex::new(Machine::new(bounds, window_start)),
             in_flight: Mutex::new(Vec::new()),
-            word: AtomicU32::new(pack(Machine::new(bounds).snapshot())),
+            word: AtomicU32::new(pack(Machine::new(bounds, window_start).snapshot())),
             asked: AtomicU32::new(0),
             refreshes: AtomicU64::new(0),
             served: AtomicU64::new(0),

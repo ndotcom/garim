@@ -2704,3 +2704,198 @@ fn contract_a_resend_is_stamped_now() {
         "{between} {again} {after}"
     );
 }
+
+// --- the start by a camera reader (ADR-0012 items 2 and 6) -----------------
+//
+// One name ties the extension's post, the launch agent's property list and
+// the host together; the argument ties the property list to the host. Each
+// file is read by lines, so LF and CRLF checkouts read alike.
+
+const START_SIGNAL: &str =
+    include_str!("../../../../platform/macos/CameraExtension/StartSignal.swift");
+const AGENT_PLIST: &str =
+    include_str!("../../../../platform/macos/HostApp/me.netwalk.garim.camera-start.plist");
+const CHECK_BUNDLE: &str = include_str!("../../../../platform/macos/scripts/check-bundle.sh");
+const START_REQUEST: &str = include_str!("start_request.rs");
+const CONSOLE: &str = include_str!("console.rs");
+
+/// The text and its CRLF form.
+fn both_line_ends(text: &str) -> [String; 2] {
+    let lf = by_lines(text);
+    let crlf = lf.replace('\n', "\r\n");
+    [lf, crlf]
+}
+
+/// The text between the first pair of `"` on `line`.
+fn quoted(line: &str) -> &str {
+    let (_, rest) = line.split_once('"').unwrap();
+    rest.split_once('"').unwrap().0
+}
+
+/// The value after `name=` on the one line of the script that assigns it.
+fn shell_constant<'s>(script: &'s str, name: &str) -> &'s str {
+    let line = contract_line(script, &format!("{name}="));
+    line.strip_prefix(&format!("{name}=")).unwrap()
+}
+
+/// The `<string>` values of the property list that follow the line
+/// `<key>{key}</key>`: one for a string, each for an array of strings.
+fn plist_strings(plist: &str, key: &str) -> Vec<String> {
+    let wanted = format!("<key>{key}</key>");
+    let mut lines = plist.lines().map(str::trim);
+    let found: Vec<&str> = plist
+        .lines()
+        .map(str::trim)
+        .filter(|line| *line == wanted)
+        .collect();
+    assert_eq!(found.len(), 1, "lines holding {wanted:?}");
+    lines.find(|line| *line == wanted).unwrap();
+    let string = |line: &str| {
+        line.strip_prefix("<string>")
+            .and_then(|rest| rest.strip_suffix("</string>"))
+            .map(str::to_owned)
+    };
+    let next = lines.next().unwrap();
+    if next != "<array>" {
+        return vec![string(next).unwrap()];
+    }
+    lines
+        .take_while(|line| *line != "</array>")
+        .map(|line| string(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn contract_the_start_notification_is_the_extensions() {
+    for swift in both_line_ends(START_SIGNAL) {
+        let line = contract_line(&swift, "static let name =");
+        assert_eq!(
+            quoted(line),
+            crate::start::CAMERA_READER_STARTED_NOTIFICATION
+        );
+    }
+    for script in both_line_ends(CHECK_BUNDLE) {
+        assert_eq!(
+            shell_constant(&script, "START_NOTIFICATION"),
+            crate::start::CAMERA_READER_STARTED_NOTIFICATION
+        );
+    }
+}
+
+#[test]
+fn contract_the_agent_plist_names_the_notification_and_the_argument() {
+    for plist in both_line_ends(AGENT_PLIST) {
+        assert_eq!(
+            plist_strings(&plist, "Notification"),
+            [crate::start::CAMERA_READER_STARTED_NOTIFICATION]
+        );
+        assert_eq!(
+            plist_strings(&plist, "ProgramArguments"),
+            ["Garim", crate::start::STARTED_BY_CAMERA_ARGUMENT]
+        );
+        assert_eq!(
+            plist_strings(&plist, "BundleProgram"),
+            ["Contents/MacOS/Garim"]
+        );
+    }
+    for script in both_line_ends(CHECK_BUNDLE) {
+        assert_eq!(
+            shell_constant(&script, "STARTED_BY_CAMERA"),
+            crate::start::STARTED_BY_CAMERA_ARGUMENT
+        );
+    }
+}
+
+/// The launch event is taken before the one-instance lock, where nothing
+/// may reach the window server or the application frameworks; so its file
+/// holds libxpc alone and the console read, which asks the window server,
+/// lives in a file of its own. The whole file is searched, comments
+/// included, since a word in it is cheaper to move than to judge.
+#[test]
+fn the_launch_event_file_names_no_window_server_or_app_framework_symbol() {
+    let source = by_lines(START_REQUEST);
+    assert!(source.contains("xpc_set_event_stream_handler("));
+    for word in [
+        "CoreGraphics",
+        "CGSession",
+        "kCGS",
+        "AppKit",
+        "app_kit",
+        "NSApplication",
+        "NSWorkspace",
+        "CoreServices",
+        "LaunchServices",
+        "#[link",
+    ] {
+        assert!(!source.contains(word), "start_request.rs names {word:?}");
+    }
+    let links: Vec<&str> = CONSOLE
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("#[link"))
+        .collect();
+    assert_eq!(
+        links,
+        [r#"#[link(name = "CoreGraphics", kind = "framework")]"#]
+    );
+}
+
+#[test]
+fn a_second_take_of_the_launch_event_is_refused() {
+    use crate::start::LaunchEvent;
+    let installed = std::sync::Once::new();
+    let first = super::start_request::take_once(
+        &installed,
+        || {
+            let (sender, receiver) = mpsc::channel();
+            sender.send(()).unwrap();
+            receiver
+        },
+        Duration::ZERO,
+    );
+    assert_eq!(first, LaunchEvent::Taken);
+    let second =
+        super::start_request::take_once(&installed, || panic!("installed twice"), Duration::ZERO);
+    assert_eq!(second, LaunchEvent::None);
+}
+
+#[test]
+fn a_take_with_no_request_within_the_bound_is_none() {
+    let installed = std::sync::Once::new();
+    let (sender, receiver) = mpsc::channel::<()>();
+    let taken = super::start_request::take_once(&installed, move || receiver, Duration::ZERO);
+    assert_eq!(taken, crate::start::LaunchEvent::None);
+    drop(sender);
+}
+
+/// An installer that panicked leaves its `Once` poisoned; a later take
+/// answers `None` and never installs again (the header leaves a second
+/// handler for the stream undefined).
+#[test]
+fn a_take_after_a_failed_install_is_none() {
+    let installed = std::sync::Once::new();
+    let first = catch_unwind(AssertUnwindSafe(|| {
+        super::start_request::take_once(&installed, || panic!("install failed"), Duration::ZERO)
+    }));
+    assert!(first.is_err());
+    let second =
+        super::start_request::take_once(&installed, || panic!("installed twice"), Duration::ZERO);
+    assert_eq!(second, crate::start::LaunchEvent::None);
+}
+
+/// `CGSession.h` spells the macro `CFSTR("kCGSSessionOnConsoleKey")`, with
+/// a double S: a misspelt key reads as "unknown" on every Mac.
+#[test]
+fn the_console_key_is_the_headers() {
+    assert_eq!(super::console::ON_CONSOLE_KEY, "kCGSSessionOnConsoleKey");
+}
+
+#[test]
+fn the_console_answer_maps_every_reading() {
+    use super::console::console_answer;
+    use crate::start::Console;
+    assert_eq!(console_answer(None), Console::Unknown, "no dictionary");
+    assert_eq!(console_answer(Some(None)), Console::Unknown, "no key");
+    assert_eq!(console_answer(Some(Some(true))), Console::Yes);
+    assert_eq!(console_answer(Some(Some(false))), Console::No);
+}
