@@ -39189,6 +39189,61 @@ fn an_unasked_show_does_not_tell_the_driver() {
     assert_eq!(told.get(), 0, "an ignored reopen");
 }
 
+/// An unattended update start whose restart rule answers Ask shows its
+/// window in one pass, unasked, and tells nothing. The rig's own driver
+/// seam keeps the restart state; only its `user_opened` is counted.
+#[test]
+fn an_unattended_start_that_must_ask_does_not_tell_the_driver() {
+    let mut rig = unseen_on(DriverSetup::ApprovedNotVisible);
+    let told = Rc::new(std::cell::Cell::new(0));
+    let count = Rc::clone(&told);
+    rig.app.driver.user_opened = Box::new(move || count.set(count.get() + 1));
+    rig.script.front.set(Frontmost::Busy);
+    let sent = rig.logic(0, Some(false));
+    assert_eq!(rig.app.restart, Restart::Ask, "the premise");
+    assert!(shown_unasked(&sent), "the premise: {sent:?}");
+    assert_eq!(told.get(), 0);
+}
+
+/// A set-up screen's quit with a reader counted raises the quit question
+/// and tells nothing.
+#[test]
+fn a_setup_screens_quit_with_a_reader_does_not_tell_the_driver() {
+    let mut run = reading();
+    let told = telling_on(&mut run.app);
+    let (at, _) = now();
+    acting_on(&run.ctx, &mut run.app, |app, ctx| {
+        app.quit_from_tray(ctx, at)
+    });
+    assert!(run.app.quit_question.is_some(), "the premise");
+    assert_eq!(told.get(), 0);
+}
+
+/// While a restart is launching, and after an install's hand-over, the
+/// tray's Open, Settings and Help show nothing, so they tell nothing.
+#[test]
+fn the_trays_open_while_launching_or_handed_over_does_not_tell_the_driver() {
+    let ctx = themed();
+    for handed_over in [false, true] {
+        for event in [TrayEvent::Open, TrayEvent::Settings, TrayEvent::Help] {
+            let mut app = app(System::Macos);
+            let record = tray_on(&mut app);
+            let told = telling_on(&mut app);
+            app.hidden = true;
+            if handed_over {
+                app.installing.handed_over = true;
+            } else {
+                app.attempt = Attempt::Launching;
+                app.launch_deadline = Some(rig_now() + Duration::from_secs(60));
+            }
+            record.borrow_mut().queued.push(event);
+            logic(&ctx, &mut app, Some(false), false);
+            assert!(app.hidden, "{event:?}, handed over {handed_over}");
+            assert_eq!(told.get(), 0, "{event:?}, handed over {handed_over}");
+        }
+    }
+}
+
 /// A restart's successor, shown or silent, tells nothing at its start or
 /// at its first pass: nobody acted.
 #[test]
@@ -39205,10 +39260,17 @@ fn a_restarts_successor_does_not_tell_the_driver_at_its_first_pass() {
     }
 }
 
-/// An unattended update start that opens its window for want of a tray
-/// tells nothing, and nor does a start by a camera reader.
+/// An unattended update start tells nothing, hidden behind its tray or
+/// opening its window for want of one, and nor does a start by a camera
+/// reader.
 #[test]
-fn a_silent_start_without_a_tray_does_not_tell_the_driver() {
+fn a_silent_start_tells_the_driver_nothing_with_or_without_a_tray() {
+    let mut rig = starting_on(System::Macos, Some(UpdateStart::Unattended));
+    let told = telling_on(&mut rig.app);
+    rig.decide();
+    assert!(rig.app.hidden, "the premise: it stays hidden");
+    rig.logic(0, Some(false));
+    assert_eq!(told.get(), 0, "an unattended start with a tray");
     let mut rig = starting_on(System::Macos, Some(UpdateStart::Unattended));
     rig.app.tray = None;
     let told = telling_on(&mut rig.app);
@@ -39228,10 +39290,14 @@ fn a_silent_start_without_a_tray_does_not_tell_the_driver() {
 /// window's code, in `show_on` after the camera start is opened and
 /// before the demand, in `drain_opened_again` before its in-place show,
 /// and in `start_unseen` behind the successor's exclusion; never in the
-/// install's parts. Read by lines, for either line ending.
+/// install's parts. Any other spelling of a call in `app.rs` changes the
+/// counts below, and the window's other modules that could show the
+/// window do not name the seam at all; a new such module is added to the
+/// list at the end. Read by lines, for either line ending.
 #[test]
 fn the_driver_is_told_of_the_users_show_at_three_places_only() {
     const CALL: &str = "user_opened)(";
+    const CALL_LINE: &str = "(self.driver.user_opened)();";
     for ending in ["\n", "\r\n"] {
         let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
         let text = with(include_str!("../app.rs"));
@@ -39240,7 +39306,25 @@ fn the_driver_is_told_of_the_users_show_at_three_places_only() {
             .iter()
             .position(|l| l.starts_with("#[cfg(test)]"))
             .unwrap_or(lines.len());
-        let calls = lines[..product].iter().filter(|l| l.contains(CALL));
+        let product_lines = &lines[..product];
+        // The seam's own lines, spelt `user_opened:`: the field's
+        // declaration, and its line in `not_applicable` and in `of`.
+        let seam = product_lines.iter().filter(|l| l.contains("user_opened:"));
+        assert_eq!(seam.count(), 3);
+        // `.user_opened`, four times: the three calls, each a line of its
+        // own spelt `CALL_LINE`, and `of`'s `opener.user_opened_window()`.
+        let dotted: Vec<&&str> = product_lines
+            .iter()
+            .filter(|l| l.contains(".user_opened"))
+            .collect();
+        let not_calls: Vec<&&&str> = dotted.iter().filter(|l| l.trim() != CALL_LINE).collect();
+        assert_eq!(not_calls.len(), 1, "{not_calls:?}");
+        assert!(
+            not_calls[0].contains("opener.user_opened_window()"),
+            "{not_calls:?}"
+        );
+        assert_eq!(dotted.len(), 4, "{dotted:?}");
+        let calls = product_lines.iter().filter(|l| l.contains(CALL));
         assert_eq!(calls.count(), 3);
         let body = |signature: &str| -> Vec<String> {
             let start = lines
@@ -39253,7 +39337,14 @@ fn the_driver_is_told_of_the_users_show_at_three_places_only() {
                 .map(|line| line.trim().to_owned())
                 .collect()
         };
-        let at = |lines: &[String], needle: &str| lines.iter().position(|l| l.contains(needle));
+        // Every needle is required: a missing one fails here, rather than
+        // passing an order comparison as `None`.
+        let at = |lines: &[String], needle: &str| -> usize {
+            lines
+                .iter()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} in {lines:?}"))
+        };
         let count = |lines: &[String]| lines.iter().filter(|l| l.contains(CALL)).count();
         let show = body("fn show_on(");
         assert_eq!(count(&show), 1);
@@ -39268,10 +39359,84 @@ fn the_driver_is_told_of_the_users_show_at_three_places_only() {
         let start = body("fn start_unseen(");
         assert_eq!(count(&start), 1);
         let told = at(&start, CALL);
-        let excluded = at(&start, "!self.restart_seam.successor");
-        assert!(excluded.is_some() && excluded < told, "{start:?}");
+        assert!(
+            at(&start, "!self.restart_seam.successor") < told,
+            "{start:?}"
+        );
         assert!(told < at(&start, "return;"), "{start:?}");
-        let install = with(include_str!("install.rs"));
-        assert!(!install.contains(CALL));
+        // The window's other modules that could show the window, product
+        // code only (up to their test module, if any).
+        let others = [
+            ("install.rs", include_str!("install.rs")),
+            ("camera_start.rs", include_str!("camera_start.rs")),
+            ("own.rs", include_str!("own.rs")),
+            ("../mod.rs", include_str!("../mod.rs")),
+            ("../tray.rs", include_str!("../tray.rs")),
+        ];
+        for (name, source) in others {
+            let text = with(source);
+            let named = text
+                .lines()
+                .map(|l| l.trim_end_matches('\r'))
+                .take_while(|l| !l.starts_with("#[cfg(test)]"))
+                .any(|l| l.contains("user_opened"));
+            assert!(!named, "{name}");
+        }
+        // Over the whole crate, with no hand-kept list: the only code lines
+        // that name the seam are its three lines and the three calls in
+        // `window/app.rs`, so `user_opened_window` is named only in `of`.
+        let (found, read) = user_opened_lines(&with);
+        let mut allowed: Vec<String> = [
+            CALL_LINE,
+            CALL_LINE,
+            CALL_LINE,
+            "pub(crate) user_opened: Box<dyn Fn()>,",
+            "user_opened: Box::new(|| {}),",
+            "user_opened: Box::new(move || opener.user_opened_window()),",
+        ]
+        .iter()
+        .map(|line| format!("window/app.rs: {line}"))
+        .collect();
+        allowed.sort();
+        assert_eq!(found, allowed);
+        assert!(read > 50, "{read}");
     }
+}
+
+/// Every code line (comment lines left out) of the crate's product sources
+/// that names `user_opened`, as `path: line` with the path under `src`
+/// and the line trimmed, sorted; and how many files were read. Each file
+/// is read through `with`; `tests.rs` files, `tests` directories and test
+/// modules are left out.
+fn user_opened_lines(with: &dyn Fn(&str) -> String) -> (Vec<String>, usize) {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut pending = vec![src.clone()];
+    let (mut found, mut read) = (Vec::new(), 0);
+    while let Some(path) = pending.pop() {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if path.is_dir() {
+            if name != "tests" {
+                let entries = fs::read_dir(&path).expect("the directory");
+                pending.extend(entries.map(|entry| entry.expect("an entry").path()));
+            }
+        } else if name.ends_with(".rs") && name != "tests.rs" {
+            let relative: Vec<String> = path
+                .strip_prefix(&src)
+                .expect("under src")
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            let shown = relative.join("/");
+            let source = with(&fs::read_to_string(&path).expect("the source"));
+            for line in code_above_the_test_module(&source).lines() {
+                let line = line.trim();
+                if !line.starts_with("//") && line.contains("user_opened") {
+                    found.push(format!("{shown}: {line}"));
+                }
+            }
+            read += 1;
+        }
+    }
+    found.sort();
+    (found, read)
 }
