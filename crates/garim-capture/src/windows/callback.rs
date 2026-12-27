@@ -238,11 +238,9 @@ pub(crate) struct Session {
     flushed: Mutex<bool>,
     changed: Condvar,
     /// A sample of this session was read (`publish`): under scaling, only
-    /// the first sample's refusal ends the session.
+    /// the first sample's refusal ends the session; the event of a scaled
+    /// session's type change says whether one had been read.
     read_one: AtomicBool,
-    /// The warning that the camera changed its mode under a scaled session
-    /// was logged for this session.
-    warned_mode_change: AtomicBool,
 }
 
 impl Session {
@@ -255,7 +253,6 @@ impl Session {
             flushed: Mutex::new(false),
             changed: Condvar::new(),
             read_one: AtomicBool::new(false),
-            warned_mode_change: AtomicBool::new(false),
         }
     }
 
@@ -594,13 +591,15 @@ impl Shared {
     /// The layout samples are read by, for the diagnostics: `None` until a
     /// sample of the current session reached `publish` with the publisher
     /// in place; then the layout that sample was read by and, after a type
-    /// change, the new type from that change on, whether or not a sample
-    /// of it has arrived yet. The layout's lock is taken for a copy and
-    /// released here, so it never nests in another.
+    /// change of an unscaled session, the new type from that change on,
+    /// whether or not a sample of it has arrived yet (a scaled session ends
+    /// at a type change, so its layout never follows one). The layout's
+    /// lock is taken for a copy and released here, so it never nests in
+    /// another.
     ///
-    /// This backend reads every sample by the reader's current type, which
-    /// `follow_type_change` re-reads on the type-changed flags. Microsoft
-    /// documents
+    /// Without scaling this backend reads every sample by the reader's
+    /// current type, which `follow_type_change` re-reads on the
+    /// type-changed flags. Microsoft documents
     /// `MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED` (`MF_SOURCE_READER_FLAG`,
     /// <https://learn.microsoft.com/en-us/windows/win32/api/mfreadwrite/ne-mfreadwrite-mf_source_reader_flag>)
     /// as "The current media has type changed for one or more streams. To
@@ -708,53 +707,61 @@ impl Shared {
         }
     }
 
-    /// Reads the current type again after a type change. False when the
-    /// callback must stop: the slot holds no reader of `session` (taken, or
-    /// replaced by a reopen) or the type cannot be read (lost).
-    /// `native_changed`: the flags said the device's own type changed.
-    fn follow_type_change(&self, session: &Session, native_changed: bool) -> bool {
+    /// After a type change (`flags`, the reader's flag bits): without
+    /// scaling, reads the current type again and samples are read by it.
+    /// False when the callback must stop: the slot holds no reader of
+    /// `session` (taken by a close, or replaced by a reopen: that session
+    /// is already being stopped, so it leaves quietly), the type cannot be
+    /// read (lost as `Other`), or the session is scaled.
+    ///
+    /// A scaled session is lost as `FormatNotOffered` before the new type
+    /// is read. The reader's video processor was asked for one conversion
+    /// and checked once, at open; a changed type means a camera mode or a
+    /// chain that was not checked. A native change would leave the state
+    /// seen at set-up on a Logitech C922 (Windows 11 build 26300, ARM64):
+    /// with the native type set as a current type before the scaled type,
+    /// the reader ran the camera at another mode and delivered the asked
+    /// size with the picture pillarboxed. And a processor the reader
+    /// inserts anew converts the frame rate again by default
+    /// (`MF_XVP_DISABLE_FRC`), so one capture would count as several
+    /// (ADR-0017). No such change was observed mid-stream on that camera;
+    /// the session ends rather than carry on unchecked. Other Source
+    /// Reader users carry on at these flags
+    /// (OpenCV's `modules/videoio/src/cap_msmf.cpp` logs them), and none of
+    /// them scales through the reader.
+    fn follow_type_change(&self, session: &Session, flags: u32) -> bool {
         let slot = lock(&self.reader);
         let Some((_, requester)) = slot.as_ref().filter(|(n, _)| *n == session.number()) else {
             return false;
         };
+        if self.scaled.load(SeqCst) {
+            drop(slot);
+            self.note_scaled_type_change(session, flags);
+            self.lose(session, CaptureErrorKind::FormatNotOffered);
+            return false;
+        }
         let current = requester.current_layout(self.ready);
         drop(slot);
         let Some(layout) = current else {
             self.lose(session, CaptureErrorKind::Other);
             return false;
         };
-        if self.scaled.load(SeqCst) {
-            self.follow_scaled_change(session, layout, native_changed);
-        } else {
-            *lock(&self.layout) = layout;
-        }
+        *lock(&self.layout) = layout;
         true
     }
 
-    /// A type change under scaling: the new layout keeps the range and the
-    /// matrix the session was configured with. The range was asked of the
-    /// video processor and read back with the processor in the chain; the
-    /// matrix is the camera mode's own, as the processor leaves chroma
-    /// untouched (`types::native_matrix`); a changed current type's labels
-    /// were not checked that way. The session goes on, as OpenCV's MSMF
-    /// backend logs a native type change and carries on
-    /// (`modules/videoio/src/cap_msmf.cpp`); a size that no longer crops
-    /// to the output is refused by the hand-off.
-    fn follow_scaled_change(&self, session: &Session, layout: SampleLayout, native_changed: bool) {
-        let mut stored = lock(&self.layout);
-        *stored = SampleLayout {
-            range: stored.range,
-            matrix: stored.matrix,
-            ..layout
-        };
-        drop(stored);
-        if native_changed && !session.warned_mode_change.swap(true, SeqCst) {
-            tracing::warn!(
-                width = layout.size.width(),
-                height = layout.size.height(),
-                "the camera changed its mode under a scaled session; the session goes on"
-            );
-        }
+    /// One event for a scaled session's type change (it ends the session):
+    /// the reader's flag bits, and `none_read`: no sample of this session
+    /// had been read before this callback (also true when the callback
+    /// carries only a stream tick or no sample). No picture data. The
+    /// `lose` that follows stops the session, so this fires at most once
+    /// per session.
+    fn note_scaled_type_change(&self, session: &Session, flags: u32) {
+        tracing::warn!(
+            flags,
+            none_read = !session.read_one.load(SeqCst),
+            "the camera's type changed under a scaled session; the session ends"
+        );
     }
 
     /// Requests `session`'s next sample while holding the slot's lock,
@@ -870,7 +877,8 @@ fn has(flags: u32, flag: MF_SOURCE_READER_FLAG) -> bool {
 }
 
 /// `OnReadSample`'s body: errors end the session, a type change is
-/// followed, a sample is published, and the next one requested.
+/// followed (or, under scaling, ends the session), a sample is published,
+/// and the next one requested.
 fn on_read_sample(
     shared: &Shared,
     session: &Session,
@@ -924,9 +932,9 @@ fn read_sample(
         shared.lose(session, CaptureErrorKind::Other);
         return;
     }
-    let native_changed = has(flags, MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED);
-    let changed = native_changed || has(flags, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED);
-    if changed && !shared.follow_type_change(session, native_changed) {
+    let changed = has(flags, MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED)
+        || has(flags, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED);
+    if changed && !shared.follow_type_change(session, flags) {
         return;
     }
     if let Some(sample) = sample.filter(|_| !has(flags, MF_SOURCE_READERF_STREAMTICK)) {
