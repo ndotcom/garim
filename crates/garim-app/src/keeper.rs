@@ -1979,6 +1979,17 @@ impl Keeper {
         }
     }
 
+    /// How many turns the keeper thread has finished: 0 until the first
+    /// one is done. A turn that blocks (making the source, opening or
+    /// closing a camera, listing cameras) does not count until it returns,
+    /// so a caller that sees the same number twice knows the view it reads
+    /// is no newer than at its last look. A short lock, as
+    /// [`Keeper::readers_taken`]; never waits behind a start, a stop or a
+    /// join.
+    pub fn turns_finished(&self) -> u64 {
+        self.shared.lock().turns
+    }
+
     /// The lock state [`Keeper::set_locked`] last stored; `false` when no
     /// call came (macOS and Linux, which do not watch the lock). A short
     /// lock, as [`Keeper::readers_taken`]; never waits behind a start, a

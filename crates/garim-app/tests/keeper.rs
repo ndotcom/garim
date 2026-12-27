@@ -8315,3 +8315,39 @@ fn with_no_reader_the_outdated_wait_still_replaces_a_silent_loop() {
     replaced(&rig);
     assert_eq!(rig.reopens(), []);
 }
+
+/// The hold is armed before the keeper is spawned, so its first turn waits
+/// in the source's `readers`, the turn's first call: no turn has finished
+/// until that one returns.
+#[test]
+fn the_keeper_has_finished_no_turn_until_its_first_one_returns() {
+    let gate = Gate::default();
+    let rig = rig_with_faults(Faults {
+        readers_hold: Some((gate.clone(), Arc::new(AtomicBool::new(true)))),
+        ..Faults::default()
+    });
+    gate.wait_entered();
+    assert_eq!(rig.keeper().turns_finished(), 0);
+    gate.open();
+    rig.wait_turn();
+    assert!(rig.keeper().turns_finished() >= 2);
+}
+
+/// A call of the window's that wakes the keeper (a listing asked again)
+/// while a listing holds its turn leaves the count of turns as it stood:
+/// it counts finished turns, not changes.
+#[test]
+fn the_count_of_turns_stands_while_a_listing_blocks() {
+    let gate = Gate::default();
+    let rig = rig_with_faults(Faults {
+        listing_hold: Some(gate.clone()),
+        ..Faults::default()
+    });
+    rig.hold_keeper();
+    let before = rig.keeper().turns_finished();
+    rig.keeper().list_cameras();
+    assert_eq!(rig.keeper().turns_finished(), before);
+    gate.open();
+    rig.wait_turn();
+    assert!(rig.keeper().turns_finished() > before);
+}
