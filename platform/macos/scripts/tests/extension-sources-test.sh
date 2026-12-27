@@ -174,8 +174,13 @@ check_target() {
 # `_ = ` or nothing before it), so not inside a closure or a loop.
 # Indentation is the count of leading spaces (the repository's Swift is
 # indented with spaces); a stream file indented with a tab is refused.
-# Lines are compared with their surrounding blanks removed.
+# Lines are compared with their surrounding blanks removed, and the post's
+# line must be one of the two whole forms below, so it holds no second call.
+# Limit: the check reads line text, not Swift, and assumes indentation
+# follows structure.
 check_start_post() {
+    local post_statement='^(_ = )?notify_post[(]StartSignal[.]name[)]$'
+    local post_condition='^if notify_post[(]StartSignal[.]name[)] != 0 [{]$'
     local root=$1 file=$2 sources=$3 line text lead n=0 starts=0 start=0 next=0
     local case_indent=0 body_indent=-1 posts=0 post=0 post_text='' post_indent=0
     local other hits failed=0
@@ -221,7 +226,7 @@ check_start_post() {
         echo "$file:$post: the post is not inside the 'case .start:' block"
         failed=1
     elif ((post_indent != body_indent)) ||
-        [[ ! $post_text =~ ^(if\ |_\ =\ )?notify_post\(StartSignal\.name\) ]]; then
+        ! [[ $post_text =~ $post_statement || $post_text =~ $post_condition ]]; then
         echo "$file:$post: the post is not a statement of its own at the 'case .start:' body's level"
         failed=1
     fi
@@ -528,6 +533,20 @@ splice "$target/$stream_swift" 5 7 \
 run_check "$target"
 verdict a_post_in_a_loop_in_the_start_case_fails 1 \
     "$stream_swift:6: the post is not a statement of its own at the 'case .start:' body's level"
+
+fresh a_second_post_on_the_post_line_fails
+splice "$target/$stream_swift" 5 7 \
+    '        _ = notify_post(StartSignal.name); for _ in 0..<1000 { _ = notify_post(StartSignal.name) }'
+run_check "$target"
+verdict a_second_post_on_the_post_line_fails 1 \
+    "$stream_swift:5: the post is not a statement of its own at the 'case .start:' body's level"
+
+fresh a_second_post_in_the_post_condition_fails
+splice "$target/$stream_swift" 5 5 \
+    '        if notify_post(StartSignal.name) != 0 || notify_post(StartSignal.name) != 0 {'
+run_check "$target"
+verdict a_second_post_in_the_post_condition_fails 1 \
+    "$stream_swift:5: the post is not a statement of its own at the 'case .start:' body's level"
 
 fresh a_tab_indented_stream_source_fails
 splice "$target/$stream_swift" 4 4 $'\t\tstartTimer()'
