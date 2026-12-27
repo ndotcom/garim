@@ -167,6 +167,7 @@ use crate::window::setup_view::{
     Ring, SetupOutput, StillMissingStep, Waiting, setup_view, still_missing_step, waiting_frame,
 };
 use crate::window::tray::{Shown, TRAY_POLL, TrayEvent, TrayHandle, TrayState};
+use camera_start::CameraIdle;
 
 /// How often a shown window asks for a pass while the camera's pace is
 /// needed (`view_model::camera_pace`: a loop exists, an app reads, a bare
@@ -472,6 +473,14 @@ pub struct Parts {
     /// [`SweepHandle::none`]): no download starts before it reads clean
     /// (ADR-0029).
     pub sweep: SweepHandle,
+    /// This run was started for a camera reader: the window starts hidden
+    /// and stays so until the user opens it (ADR-0012 item 2). `false` for
+    /// every other start.
+    pub camera_start: bool,
+    /// The sweep of the update directory, called when the user first opens
+    /// the window of a run started for a camera reader
+    /// ([`platform::clear_update_leftovers`]); never called otherwise.
+    pub clear_leftovers: fn() -> SweepHandle,
 }
 
 /// The screen the window opens on. The product opens on the main screen;
@@ -531,6 +540,9 @@ pub struct CameraAccess {
     pub(crate) request: Box<dyn Fn()>,
     /// Gives the hook to call after the answer ([`AccessHandle::set_wake`]).
     pub(crate) set_wake: Box<dyn Fn(Wake)>,
+    /// Lets a loop start ask the system again
+    /// ([`AccessHandle::allow_asking_at_start`]).
+    pub(crate) allow_asking_at_start: Box<dyn Fn()>,
 }
 
 /// The hook [`CameraAccess::set_wake`] gives: called after the system's
@@ -545,16 +557,18 @@ impl CameraAccess {
             status: Box::new(|| Access::Granted),
             request: Box::new(|| {}),
             set_wake: Box::new(drop),
+            allow_asking_at_start: Box::new(|| {}),
         }
     }
 
     /// Over the source's handle (`Source::access_handle`). Never fails.
     pub fn of(handle: AccessHandle) -> CameraAccess {
-        let (asker, waker) = (handle.clone(), handle.clone());
+        let (asker, waker, allower) = (handle.clone(), handle.clone(), handle.clone());
         CameraAccess {
             status: Box::new(move || handle.status()),
             request: Box::new(move || asker.request()),
             set_wake: Box::new(move |wake| waker.set_wake(wake)),
+            allow_asking_at_start: Box::new(move || allower.allow_asking_at_start()),
         }
     }
 }
@@ -1015,6 +1029,10 @@ pub fn run(settled: &Settled, mut parts: Parts) -> Result<(), Failed> {
             // The driver's facts are read on every pass: its wake only
             // asks for one.
             (app.driver.set_wake)(Arc::from(waker(&cc.egui_ctx)));
+            // Before the check's schedule is made, which reads it, and
+            // before the hide decision.
+            app.unopened_camera_start = parts.camera_start;
+            app.clear_leftovers = parts.clear_leftovers;
             // The check's state is read once in every logic pass: its wake
             // only asks for one.
             app.take_updates(parts.updates, Arc::from(waker(&cc.egui_ctx)));
@@ -2194,6 +2212,18 @@ struct App {
     no_file_logged: Option<crate::updater::Version>,
     /// This start's sweep of the update directory, read on every pass.
     sweep: SweepHandle,
+    /// This run was started for a camera reader and the user has not caused
+    /// its window to be shown. While it holds the window is never shown by
+    /// itself, no update is asked about or fetched, the update directory is
+    /// not swept, no restart is fired, and the run ends itself when it has
+    /// had nothing to do for [`camera_start::CAMERA_IDLE`]. Cleared for good
+    /// by the first show the user causes ([`App::open_camera_start`]).
+    unopened_camera_start: bool,
+    /// The idle clock of [`App::unopened_camera_start`].
+    camera_idle: CameraIdle,
+    /// The sweep of the update directory that the first show of a run
+    /// started for a camera reader takes ([`Parts::clear_leftovers`]).
+    clear_leftovers: fn() -> SweepHandle,
     /// The run's download of the found version's file.
     download: Download,
     /// A download was stopped in this run with no verdict taken: nothing is
@@ -2515,6 +2545,9 @@ impl App {
             place_spawn: spawn_place_thread,
             no_file_logged: None,
             sweep: SweepHandle::none(),
+            unopened_camera_start: false,
+            camera_idle: CameraIdle::default(),
+            clear_leftovers: SweepHandle::none,
             download: Download::None,
             download_stopped: false,
             refused: Vec::new(),
@@ -2579,9 +2612,60 @@ impl App {
         self.verdict_seen = (updates.verdict)();
         self.unasked_seen = (updates.unasked_fixed)();
         self.finished_seen = self.seen.1;
-        let checks = self.seen.0 != UpdateState::Unavailable;
-        self.schedule = (platform::auto_update(self.system) && checks).then(CheckSchedule::new);
+        self.schedule = self.check_schedule_now();
         self.updates = updates;
+    }
+
+    /// The run's one schedule as made now: only where the system offers the
+    /// automatic check and the check's last read state is not
+    /// [`UpdateState::Unavailable`]; none while a run started for a camera
+    /// reader has not been opened, so no check goes out from a Garim
+    /// nobody opened ([`App::open_camera_start`] makes it then).
+    fn check_schedule_now(&self) -> Option<CheckSchedule> {
+        let checks = self.seen.0 != UpdateState::Unavailable;
+        (platform::auto_update(self.system) && checks && !self.unopened_camera_start)
+            .then(CheckSchedule::new)
+    }
+
+    /// The user caused the window to be shown: a run started for a camera
+    /// reader is an ordinary one from here on. Camera access may be asked
+    /// at a loop start again; the update directory is swept now, before
+    /// the update's first act; the first check is due as at a start.
+    fn open_camera_start(&mut self, ctx: &egui::Context) {
+        if !std::mem::take(&mut self.unopened_camera_start) {
+            return;
+        }
+        (self.access.allow_asking_at_start)();
+        self.camera_idle = CameraIdle::default();
+        self.take_sweep((self.clear_leftovers)(), Arc::from(waker(ctx)));
+        self.schedule = self.check_schedule_now();
+        tracing::info!(
+            "a start by a camera reader: its window was opened; an ordinary run from here"
+        );
+    }
+
+    /// Whether a run started for a camera reader has something to do: its
+    /// window is not hidden; a loop exists, starts or stops; a reader is
+    /// counted that the keeper may start a loop for; or a quit is in hand.
+    /// (No restart and no install can be in hand while the state holds.)
+    fn camera_busy(&self, view: &keeper::LoopView) -> bool {
+        !self.hidden
+            || view.phase != keeper::Phase::Idle
+            || (self.reader_starts_sent == Some(true) && keeper::reader_wants(view.readers))
+            || self.quitting
+    }
+
+    /// Ends a run started for a camera reader that has had nothing to do
+    /// for [`camera_start::CAMERA_IDLE`]; `gaps`: this pass's measured gaps.
+    fn quit_if_camera_idle(&mut self, ctx: &egui::Context, gaps: Gaps) {
+        if !self.unopened_camera_start {
+            return;
+        }
+        let busy = self.camera_busy(&self.keeper.view());
+        if self.camera_idle.pass(busy, gaps, schedule::woke(gaps)) {
+            tracing::info!("a start by a camera reader had nothing to do; it ends");
+            self.quit_now(ctx);
+        }
     }
 
     /// Installs this start's sweep and gives it `wake`: its end changes what
@@ -4152,6 +4236,10 @@ impl App {
     /// focus stays where it is (System Settings may be in front exactly
     /// because the rule asks); a show the user asked for focuses.
     fn show_unasked(&mut self, ctx: &egui::Context) {
+        // A start by a camera reader is shown only by the user.
+        if self.unopened_camera_start {
+            return;
+        }
         self.set_hidden(false);
         self.ever_shown = true;
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -4217,9 +4305,12 @@ impl App {
 
     /// A start that shows its window only when it has something to tell:
     /// an unattended update start, or the successor of one that was never
-    /// shown.
+    /// shown; and a start by a camera reader whose window the user has not
+    /// opened, which shows it only when the user does.
     fn silent_start(&self) -> bool {
-        self.update_start == Some(UpdateStart::Unattended) || self.silent_successor
+        self.update_start == Some(UpdateStart::Unattended)
+            || self.silent_successor
+            || self.unopened_camera_start
     }
 
     /// The hide decision, made once by [`run`]'s creator before eframe's
@@ -4229,13 +4320,17 @@ impl App {
     /// first pass, after eframe has shown the window, and the clear keeps
     /// that moment from being seen (ADR-0029). Without such a tray, or on
     /// another system, the window opens as at any start, with one log
-    /// line. Not through [`App::hide`]: at start there is nothing to clear
+    /// line; a start by a camera reader is hidden with or without a tray
+    /// (it is set only on macOS, and the user's open of Garim reaches it).
+    /// Not through [`App::hide`]: at start there is nothing to clear
     /// or flush, and `hidden` alone ends the window's demand.
     fn start_unseen(&mut self, ctx: &egui::Context) {
         if !self.silent_start() {
             return;
         }
-        if self.system != System::Macos || self.presence() != TrayPresence::Present {
+        if self.system != System::Macos
+            || (self.presence() != TrayPresence::Present && !self.unopened_camera_start)
+        {
             tracing::info!("a silent start opens its window: nothing else reaches Garim here");
             return;
         }
@@ -5640,11 +5735,15 @@ impl App {
         if !asked {
             return;
         }
+        let ignored = self.quitting || closing || self.launching() || self.installing.handed_over;
+        // A reopen that is acted on is the user's show: first of all.
+        if !ignored {
+            self.open_camera_start(ctx);
+        }
         // Every notice is a demand before the hand-over, also in a closing
         // pass and whatever is answered below.
         self.demand_now(ctx);
-        let answer = if self.quitting || closing || self.launching() || self.installing.handed_over
-        {
+        let answer = if ignored {
             "ignored"
         } else if self.hidden {
             self.show_on(ctx, Screen::Main);
@@ -5660,6 +5759,8 @@ impl App {
     /// screen does not change; when it does, the change drops it, so the
     /// quit question's "Keep using Garim", if it is open, takes it again.
     fn show_on(&mut self, ctx: &egui::Context, screen: Screen) {
+        // The user's show: first of all.
+        self.open_camera_start(ctx);
         // An opening of the window is a demand even on the same screen.
         self.demand_now(ctx);
         self.show_window(ctx);
@@ -5700,6 +5801,8 @@ impl App {
         app: Option<&crate::view_model::AppName>,
         asked: QuitAsked,
     ) {
+        // The user's show: first of all.
+        self.open_camera_start(ctx);
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
         self.raised = true;
         self.show_window(ctx);
@@ -6471,6 +6574,7 @@ impl eframe::App for App {
         self.gaps_now = gaps;
         self.on_logic(ctx, now.0);
         self.pass_schedule(gaps);
+        self.quit_if_camera_idle(ctx, gaps);
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
@@ -6533,6 +6637,7 @@ impl eframe::App for App {
     }
 }
 
+mod camera_start;
 mod install;
 mod own;
 

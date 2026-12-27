@@ -201,6 +201,13 @@ pub const fn reader_demand(system: System) -> bool {
     matches!(system, System::Macos | System::Windows)
 }
 
+/// Whether, on `system`, a start by a camera reader opens a host with no
+/// window shown (ADR-0012 item 2): macOS only. Elsewhere such a start
+/// takes the lock and ends, holding nothing.
+pub const fn camera_start_has_host(system: System) -> bool {
+    matches!(system, System::Macos)
+}
+
 /// Whether, on `system`, Garim offers to check for a newer version by
 /// itself (ADR-0029): the setting 자동 업데이트 is shown and the schedule
 /// runs. macOS and Windows: yes; whether this copy may then check without
@@ -1376,6 +1383,11 @@ pub struct RestartMarker {
     /// the successors' words and anything else. Read by the window: the
     /// hold of readers; and, with a window never shown, the restart rule.
     pub update_start: Option<UpdateStart>,
+    /// This process was started by a camera reader. Not carried by the
+    /// environment: [`restart_marker`] always leaves it `false`, and only
+    /// the opener of a start by a camera sets it, from the kind of start.
+    /// Read by [`event_loop_hook`]: such a start opens behind.
+    pub camera: bool,
 }
 
 /// Which update start a Garim was launched as (ADR-0029, R5 and section 10).
@@ -1408,6 +1420,7 @@ fn marker_of(value: Option<&std::ffi::OsStr>) -> RestartMarker {
         } else {
             None
         },
+        camera: false,
     }
 }
 
@@ -1618,13 +1631,14 @@ pub(crate) fn launch_installed_bundle(
 }
 
 /// For a successor marked `back` or `back-silent`, and for an unattended
-/// update start (`update-silent`), on macOS, the hook that builds the
+/// update start (`update-silent`), and for a start by a camera reader
+/// ([`RestartMarker::camera`]), on macOS, the hook that builds the
 /// event loop with winit's activation at launch off, so the start opens
 /// behind and, when it starts with no window, takes nothing from the
 /// application in front; `None` otherwise (`front`, `update-pressed`, no
 /// word) and on other systems.
 pub fn event_loop_hook(marker: RestartMarker) -> Option<eframe::EventLoopBuilderHook> {
-    let behind = marker.successor && !marker.activate;
+    let behind = (marker.successor && !marker.activate) || marker.camera;
     if !behind && marker.update_start != Some(UpdateStart::Unattended) {
         return None;
     }
@@ -3394,6 +3408,7 @@ mod tests {
             activate: false,
             silent: false,
             update_start: None,
+            camera: false,
         };
         assert_eq!(
             of(Some("front")),
@@ -3402,6 +3417,7 @@ mod tests {
                 activate: true,
                 silent: false,
                 update_start: None,
+                camera: false,
             }
         );
         assert_eq!(
@@ -3411,6 +3427,7 @@ mod tests {
                 activate: false,
                 silent: false,
                 update_start: None,
+                camera: false,
             }
         );
         for other in [
@@ -3449,6 +3466,7 @@ mod tests {
                     activate: false,
                     silent: false,
                     update_start: Some(start),
+                    camera: false,
                 },
                 "{word}"
             );
@@ -3468,6 +3486,7 @@ mod tests {
                 activate: false,
                 silent: true,
                 update_start: None,
+                camera: false,
             }
         );
         for word in ["front", "back", "update-silent", "update-pressed"] {
@@ -3485,6 +3504,7 @@ mod tests {
             activate: false,
             silent: false,
             update_start: None,
+            camera: false,
         };
         for other in [
             "back_silent",
@@ -3806,6 +3826,57 @@ mod tests {
             assert!(!hooked(Some(word)), "{word:?}");
         }
         assert!(!hooked(None));
+    }
+
+    #[test]
+    fn a_camera_start_has_a_host_on_macos_only() {
+        for (system, host) in [
+            (System::Macos, true),
+            (System::Windows, false),
+            (System::Linux, false),
+        ] {
+            assert_eq!(camera_start_has_host(system), host, "{system:?}");
+        }
+    }
+
+    /// The kind of start is the start's own, never a word of the marker:
+    /// every word, and none, leaves `camera` false.
+    #[test]
+    fn no_marker_word_makes_a_camera_start() {
+        for value in [
+            None,
+            Some("front"),
+            Some("back"),
+            Some("back-silent"),
+            Some("update-silent"),
+            Some("update-pressed"),
+            Some("camera"),
+            Some("back-camera"),
+            Some(""),
+        ] {
+            let marker = marker_of(value.map(std::ffi::OsStr::new));
+            assert!(!marker.camera, "{value:?}");
+        }
+    }
+
+    /// A start by a camera reader with no marker word opens behind (on
+    /// macOS): it must not take the front from the meeting application.
+    #[test]
+    fn a_camera_start_with_no_marker_gets_the_behind_hook() {
+        let marker = RestartMarker {
+            camera: true,
+            ..marker_of(None)
+        };
+        assert_eq!(event_loop_hook(marker).is_some(), cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn an_ordinary_window_start_gets_no_hook() {
+        let marker = RestartMarker {
+            camera: false,
+            ..marker_of(None)
+        };
+        assert!(event_loop_hook(marker).is_none());
     }
 
     /// Off the main thread nothing is set on any system; on systems other
