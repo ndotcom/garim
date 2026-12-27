@@ -55,16 +55,36 @@ fn main() -> ExitCode {
     // so nothing that must happen once per start may come before it.
     let environment = garim_app::platform::settle_start_environment();
     // The lock step is inside `run`; nothing before it may touch AppKit or
-    // Launch Services (see `take_instance_lock`).
+    // Launch Services (see `take_instance_lock`). The system reads of a
+    // start by a camera reader are written inside the call, so nothing new
+    // stands before it.
     garim_app::start::run(
         std::env::args_os().skip(1),
         cfg!(debug_assertions),
         &hardened,
         &environment,
-        open_window,
+        |s, p, l, o| open_window(s, p, l, o, Kind::Window),
+        |s, l| open_window(s, None, l, None, Kind::Camera),
+        garim_app::start::CameraReads {
+            event: || garim_vcam::take_launch_event(LAUNCH_EVENT_BOUND),
+            console: garim_vcam::console_session,
+        },
         take_instance_lock,
         &mut std::io::stderr(),
     )
+}
+
+/// The longest a start by a camera reader waits for the system's start
+/// request. The request came within a second on the macOS lane's probes;
+/// the answer is only logged, so a bound that runs out costs nothing else.
+const LAUNCH_EVENT_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Which start opens the window: one that shows it, or one that a camera
+/// reader caused, which opens it hidden.
+#[derive(Clone, Copy)]
+enum Kind {
+    Window,
+    Camera,
 }
 
 /// First refuses a process that may not feed the camera
@@ -109,12 +129,15 @@ fn take_instance_lock(
 /// when the window could not
 /// be opened, after telling the user where `platform::tell_window_failed`
 /// can. With the Windows installer's `outcome` it opens on 버전, which says
-/// it once.
+/// it once. With [`Kind::Camera`] the window opens hidden, its source asks
+/// nothing at a loop start, and it sweeps nothing until the user first
+/// opens it.
 fn open_window(
     settled: &garim_app::platform::Settled,
     paths: Option<garim_app::install::Paths>,
     lock: garim_app::instance::SharedLock,
     outcome: Option<garim_app::start::Token>,
+    kind: Kind,
 ) -> ExitCode {
     use garim_app::i18n;
     use garim_app::keeper::CameraChoice;
@@ -131,6 +154,11 @@ fn open_window(
     if let Some(start) = marker.update_start {
         tracing::info!(start = ?start, "started by an install");
     }
+    // The kind of start is this process's own, never a word of the marker.
+    let marker = garim_app::platform::RestartMarker {
+        camera: matches!(kind, Kind::Camera),
+        ..marker
+    };
     let save_path = settings::default_path();
     let user = save_path
         .as_deref()
@@ -169,10 +197,16 @@ fn open_window(
         .map(|artwork| artwork.backgrounds.clone());
     let own = artwork.as_ref().ok().map(|artwork| artwork.own.clone());
     // The system's answer is passed in as a value; the source does not ask
-    // the `platform` module.
-    let source = garim_app::source::RealSource::new(paths, artwork).with_reader_demand(
-        garim_app::platform::reader_demand(garim_app::platform::SYSTEM),
-    );
+    // the `platform` module. A start by a camera reader reads the driver
+    // and camera access and asks neither at launch.
+    let source = if marker.camera {
+        garim_app::source::RealSource::for_camera_start(paths, artwork)
+    } else {
+        garim_app::source::RealSource::new(paths, artwork)
+    }
+    .with_reader_demand(garim_app::platform::reader_demand(
+        garim_app::platform::SYSTEM,
+    ));
     // Decodes the compiled-in keys and nothing else: no client, no
     // connection; 버전 draws the row when the keys decode (ADR-0026). The
     // system's answers on the automatic check and on which table of the
@@ -192,14 +226,17 @@ fn open_window(
             !cfg!(debug_assertions),
         ),
     );
-    // Only a start that opens the window's loop reaches this, so a start by
-    // the camera that hands over never begins the check (ADR-0029).
+    // Only a start that opens the window's loop reaches this (ADR-0029).
     garim_app::platform::start_self_check(updates.self_check());
-    // After the lock, and like the check above never in a start by the
-    // camera (ADR-0029, "Amendment, 2026-12-14 (fourth): which start sweeps
-    // the update directory"); on a thread of its own, so the window does
-    // not wait for it.
-    let sweep = garim_app::platform::clear_update_leftovers();
+    // After the lock (ADR-0029, "Amendment, 2026-12-14 (fourth): which
+    // start sweeps the update directory"), on a thread of its own, so the
+    // window does not wait for it. A start by a camera reader sweeps when
+    // the user first opens its window, through `clear_leftovers`.
+    let sweep = if marker.camera {
+        garim_app::platform::SweepHandle::none()
+    } else {
+        garim_app::platform::clear_update_leftovers()
+    };
     let parts = garim_app::window::Parts {
         strings: i18n::Strings::new(locale),
         system_languages,
@@ -244,6 +281,8 @@ fn open_window(
         silent_successor: marker.silent,
         update_start: marker.update_start,
         sweep,
+        camera_start: marker.camera,
+        clear_leftovers: garim_app::platform::clear_update_leftovers,
     };
     // Resolved before `run` takes the strings, in the language the window
     // would have used: the message that says it could not be opened.
@@ -588,6 +627,114 @@ mod tests {
         }
     }
 
+    /// `open_window`'s body, compacted, from its signature to the next
+    /// function.
+    fn open_windows_body(file: &str) -> &str {
+        let start = file.find("fnopen_window(").unwrap();
+        let end = start + file[start..].find("fnfallback_theme_for(").unwrap();
+        &file[start..end]
+    }
+
+    /// A start by a camera reader builds the source that reads the driver
+    /// and camera access without asking; a window start the ordinary one.
+    /// One statement, so the reader demand is still given once.
+    #[test]
+    fn a_camera_start_builds_its_source_for_a_camera_start() {
+        for ending in ["\n", "\r\n"] {
+            let file = compact_outside_tests(&with_ending(include_str!("main.rs"), ending));
+            let body = open_windows_body(&file).replace(",)", ")");
+            let expected = concat!(
+                "letsource=ifmarker.camera{",
+                "garim_app::source::RealSource::for_camera_start(paths,artwork)",
+                "}else{garim_app::source::RealSource::new(paths,artwork)}"
+            );
+            assert_eq!(body.matches(expected).count(), 1, "{ending:?}: {body}");
+            assert_eq!(file.matches("for_camera_start(").count(), 1, "{ending:?}");
+        }
+    }
+
+    /// A start by a camera reader sweeps nothing at start: it hands the
+    /// window an empty sweep and the function that sweeps, which the window
+    /// calls when the user first opens it.
+    #[test]
+    fn a_camera_start_takes_no_sweep_at_start() {
+        for ending in ["\n", "\r\n"] {
+            let file = compact_outside_tests(&with_ending(include_str!("main.rs"), ending));
+            let body = open_windows_body(&file);
+            for expected in [
+                concat!(
+                    "letsweep=ifmarker.camera{garim_app::platform::SweepHandle::none()",
+                    "}else{garim_app::platform::clear_update_leftovers()};"
+                ),
+                "clear_leftovers:garim_app::platform::clear_update_leftovers,",
+                "camera_start:marker.camera,",
+            ] {
+                assert_eq!(body.matches(expected).count(), 1, "{ending:?}: {expected}");
+                assert_eq!(file.matches(expected).count(), 1, "{ending:?}: {expected}");
+            }
+        }
+    }
+
+    /// The kind of start reaches the marker once, after the marker's own
+    /// lines are logged and before anything reads it: the source, the
+    /// sweep, the restart seam and the event loop's hook. No binding named
+    /// `camera` is made beside the stored camera choice.
+    #[test]
+    fn the_camera_kind_reaches_the_marker_before_the_hook() {
+        for ending in ["\n", "\r\n"] {
+            let file = compact_outside_tests(&with_ending(include_str!("main.rs"), ending));
+            let body = open_windows_body(&file);
+            let shadow = concat!(
+                "letmarker=garim_app::platform::RestartMarker{",
+                "camera:matches!(kind,Kind::Camera),..marker};"
+            );
+            assert_eq!(body.matches(shadow).count(), 1, "{ending:?}: {body}");
+            let at = |text: &str| body.find(text).unwrap_or_else(|| panic!("{text}: {body}"));
+            let shadowed = at(shadow);
+            assert!(at("letmarker=garim_app::platform::restart_marker();") < shadowed);
+            assert!(at("\"startedbyaninstall\");}") < shadowed);
+            for after in [
+                "letsource=",
+                "letsweep=",
+                "restart:garim_app::window::RestartSeam::of(lock,marker),",
+                "event_loop_hook:garim_app::platform::event_loop_hook(marker),",
+            ] {
+                assert!(shadowed < at(after), "{ending:?}: {after}");
+            }
+            assert!(!file.contains("letmutmarker"), "{ending:?}");
+            assert_eq!(file.matches("letcamera=").count(), 1, "{ending:?}");
+            let main = mains_body();
+            let main = main.split("#[cfg(test)]").next().unwrap_or("");
+            for opener in [
+                "|s,p,l,o|open_window(s,p,l,o,Kind::Window)",
+                "|s,l|open_window(s,None,l,None,Kind::Camera)",
+            ] {
+                assert_eq!(main.matches(opener).count(), 1, "{opener}: {main}");
+            }
+        }
+    }
+
+    /// `main` gives the start the real system reads, written inside the
+    /// call; `start.rs` names neither outside its comments and tests.
+    #[test]
+    fn main_passes_the_two_real_camera_reads() {
+        let main = mains_body();
+        let main = main.split("#[cfg(test)]").next().unwrap_or("");
+        for read in [
+            "garim_vcam::take_launch_event(LAUNCH_EVENT_BOUND)",
+            "garim_vcam::console_session",
+        ] {
+            assert_eq!(main.matches(read).count(), 1, "{read}: {main}");
+        }
+        let start = compact_outside_tests(include_str!("start.rs"));
+        for read in [
+            "garim_vcam::take_launch_event(",
+            "garim_vcam::console_session",
+        ] {
+            assert_eq!(start.matches(read).count(), 0, "{read} in start.rs");
+        }
+    }
+
     /// `text` with every line ending made `ending`, whatever the checkout
     /// gave it (LF, or CRLF on a Windows checkout).
     fn with_ending(text: &str, ending: &str) -> String {
@@ -905,9 +1052,15 @@ mod tests {
 
     /// Whether `main`, compacted, calls the sweep of the update directory
     /// once, in `open_window`, after the marker is read (so after the lock
-    /// step) and before the window runs.
+    /// step) and before the window runs, and hands the window the function
+    /// once (for a start by a camera reader, which sweeps when its window
+    /// is first opened).
     fn clears_leftovers_in_order(file: &str) -> bool {
-        let call = concat!("garim_app::platform::clear_update_", "leftovers();");
+        let call = concat!("}else{garim_app::platform::clear_update_", "leftovers()};");
+        let handed = concat!(
+            "clear_leftovers:garim_app::platform::clear_update_",
+            "leftovers,"
+        );
         let Some(start) = file.find("fnopen_window(") else {
             return false;
         };
@@ -918,17 +1071,20 @@ mod tests {
         let read = body.find("letmarker=garim_app::platform::restart_marker();");
         let cleared = body.find(call);
         let run = body.find("garim_app::window::run(settled,parts)");
-        let once = file.matches(concat!("clear_update_", "leftovers(")).count() == 1;
+        let once = file.matches(concat!("clear_update_", "leftovers(")).count() == 1
+            && file.matches(call).count() == 1
+            && file.matches(handed).count() == 1;
         once && read.is_some() && read < cleared && cleared < run
     }
 
-    /// The window's start alone sweeps the update directory: after the lock
-    /// step (`open_window` is reached only with the lock taken, never by a
-    /// start by the camera) and before the window. A copy with the call
-    /// moved before the marker is read is refused.
+    /// A window start sweeps the update directory after the lock step
+    /// (`open_window` is reached only with the lock taken) and before the
+    /// window; a start by a camera reader sweeps when its window is first
+    /// opened. A copy with the call moved before the marker is read is
+    /// refused.
     #[test]
     fn the_leftovers_are_cleared_in_the_window_start_after_the_marker_and_before_the_window() {
-        let call = concat!("garim_app::platform::clear_update_", "leftovers();");
+        let call = concat!("}else{garim_app::platform::clear_update_", "leftovers()};");
         let read = "letmarker=garim_app::platform::restart_marker();";
         for ending in ["\n", "\r\n"] {
             let file = compact_outside_tests(&with_ending(include_str!("main.rs"), ending));
@@ -2074,7 +2230,9 @@ mod tests {
         let start = file.find("fnopen_window(").unwrap();
         let end = start + file[start..].find("fnfallback_theme_for(").unwrap();
         let expected = concat!(
-            "letsource=garim_app::source::RealSource::new(paths,artwork)",
+            "letsource=ifmarker.camera{",
+            "garim_app::source::RealSource::for_camera_start(paths,artwork)",
+            "}else{garim_app::source::RealSource::new(paths,artwork)}",
             ".with_reader",
             "_demand(garim_app::platform::reader_demand(garim_app::platform::SYSTEM));"
         );
@@ -2090,7 +2248,7 @@ mod tests {
             let body = &file[start..end];
             let asked = "lethas_segmenter=garim_app::install::has_segmenter(paths.as_ref());";
             let asked = body.find(asked);
-            let built = body.find("letsource=garim_app::source::RealSource::new(paths,artwork)");
+            let built = body.find("letsource=ifmarker.camera{");
             assert!(asked.is_some() && asked < built, "{ending:?}: {body}");
             // The settings are read before the artwork is decoded with the
             // stored picture and the own picture's copy from the settings'
@@ -2402,9 +2560,12 @@ mod tests {
             call.contains(",&mutstd::io::stderr())"),
             "main is: {main_only}"
         );
-        assert!(
-            call.contains(",open_window,take_instance_lock,&mutstd::io::stderr())"),
-            "main is: {main_only}"
+        let reads_lock_messages = concat!(
+            ",garim_app::start::CameraReads{",
+            "event:||garim_vcam::take_launch_event(LAUNCH_EVENT_BOUND),",
+            "console:garim_vcam::console_session,},",
+            "take_instance_lock,&mutstd::io::stderr())"
         );
+        assert!(call.contains(reads_lock_messages), "main is: {main_only}");
     }
 }

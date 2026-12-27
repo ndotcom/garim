@@ -1241,6 +1241,8 @@ fn the_window_installs_the_theme_its_parts_carry() {
             update_start: None,
             outcome: None,
             sweep: SweepHandle::ended(SweepState::Clean),
+            camera_start: false,
+            clear_leftovers: counted_sweep,
         };
         let ctx = egui::Context::default();
         install_theme(&ctx, &parts);
@@ -14770,6 +14772,10 @@ struct ScriptedAccess {
     requests: Rc<Cell<u32>>,
     answer_at_once: Rc<Cell<Option<Access>>>,
     wake: Rc<RefCell<Option<Wake>>>,
+    /// How often asking at a loop start was allowed.
+    allows: Rc<Cell<u32>>,
+    /// Run inside each allow, before it returns.
+    on_allow: Rc<RefCell<Option<Probe>>>,
 }
 
 impl ScriptedAccess {
@@ -14780,6 +14786,8 @@ impl ScriptedAccess {
             requests: Rc::default(),
             answer_at_once: Rc::default(),
             wake: Rc::default(),
+            allows: Rc::default(),
+            on_allow: Rc::default(),
         }
     }
 
@@ -14787,6 +14795,7 @@ impl ScriptedAccess {
     fn access(&self) -> CameraAccess {
         let (status, reads) = (Rc::clone(&self.status), Rc::clone(&self.reads));
         let asked = self.clone();
+        let allowed = self.clone();
         let kept = Rc::clone(&self.wake);
         CameraAccess {
             status: Box::new(move || {
@@ -14800,6 +14809,12 @@ impl ScriptedAccess {
                 }
             }),
             set_wake: Box::new(move |wake| *kept.borrow_mut() = Some(wake)),
+            allow_asking_at_start: Box::new(move || {
+                allowed.allows.set(allowed.allows.get() + 1);
+                if let Some(probe) = allowed.on_allow.borrow().as_ref() {
+                    probe();
+                }
+            }),
         }
     }
 
@@ -23229,6 +23244,7 @@ fn the_cycle_that_ends_with_the_camera_listed_clears_the_mark() {
         status: Box::new(|| Access::Pending),
         request: Box::new(|| {}),
         set_wake: Box::new(drop),
+        allow_asking_at_start: Box::new(|| {}),
     };
     rig.reach_step_two(0);
     rig.driver.set(DriverSetup::Approved, LISTED);
@@ -24544,6 +24560,7 @@ fn other_frames() -> Vec<(Restarting, Option<SetupStep>)> {
         status: Box::new(|| Access::Pending),
         request: Box::new(|| {}),
         set_wake: Box::new(drop),
+        allow_asking_at_start: Box::new(|| {}),
     };
     rigs.push((rig, Some(SetupStep::CameraAccess)));
     rigs
@@ -38225,4 +38242,840 @@ fn the_cameras_pace_does_not_change_for_the_sentence() {
             );
         }
     }
+}
+
+// ---- a start by a camera reader ----
+
+/// A start by a camera reader on macOS as its creator leaves it before the
+/// hide decision, as `run` sets the field from the parts.
+fn camera_starting() -> Starting {
+    let mut rig = starting_on(System::Macos, None);
+    rig.app.unopened_camera_start = true;
+    rig
+}
+
+/// The creator knows that this is a start by a camera reader before it
+/// makes the check's schedule and before the hide decision. Read by lines,
+/// for either line ending.
+#[test]
+fn the_creator_knows_a_camera_start_before_the_schedule_and_the_hide_decision() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("pubfnrun(").expect("run");
+        let run = &file[start..];
+        let run = &run[..run.find("Ok(Box::new(app))").expect("the app")];
+        let set = "app.unopened_camera_start=parts.camera_start;";
+        assert_eq!(run.matches(set).count(), 1, "{run}");
+        let at = run.find(set);
+        for after in ["app.take_updates(", "app.start_unseen("] {
+            let later = run.find(after);
+            assert!(later.is_some() && at < later, "{after}: {run}");
+        }
+        assert_eq!(
+            run.matches("app.clear_leftovers=parts.clear_leftovers;")
+                .count(),
+            1,
+            "{run}"
+        );
+    }
+}
+
+/// With a tray, without one and with one whose presence is unknown, a
+/// start by a camera reader is made clear, hidden and never shown.
+#[test]
+fn a_camera_start_hides_its_window_with_and_without_the_tray() {
+    for case in ["present", "absent", "unknown"] {
+        let mut rig = camera_starting();
+        match case {
+            "absent" => rig.app.tray = None,
+            "unknown" => rig.tray.borrow_mut().unknown = true,
+            _ => {}
+        }
+        let said = lines_containing(OPENS_ITS_WINDOW, || rig.decide());
+        assert_eq!(said, 0, "{case}");
+        assert_eq!(rig.opacity.take(), [false], "{case}");
+        assert!(rig.app.hidden, "{case}");
+        assert!(!rig.app.ever_shown, "{case}");
+        let sent = rig.drawn(0, None);
+        assert!(sent.contains(&ViewportCommand::Visible(false)), "{case}");
+        assert!(!shows_window(&sent), "{case}: {sent:?}");
+        assert!(!rig.app.wanted(None), "{case}: no demand for a loop");
+    }
+}
+
+/// An app in the restart rig in `state`, with a tray, started by a camera
+/// reader: hidden, never shown.
+fn camera_restarting(state: DriverSetup) -> Restarting {
+    let mut rig = restarting_on(themed(), app(System::Macos), state, false);
+    tray_on(&mut rig.app);
+    rig.app.unopened_camera_start = true;
+    rig.app.ever_shown = false;
+    rig.app.hidden = true;
+    rig
+}
+
+/// What makes an unseen update start show its window by itself (the
+/// restart rule asks; a set-up step needs the user) shows nothing for a
+/// start by a camera reader; the twin, an unseen update start, shows.
+#[test]
+fn a_camera_start_shows_nothing_by_itself() {
+    for state in [
+        DriverSetup::ApprovedNotVisible,
+        DriverSetup::AwaitingApproval,
+    ] {
+        let mut rig = camera_restarting(state);
+        rig.script.front.set(Frontmost::Busy);
+        for ms in [0, 500, 1_000] {
+            let sent = rig.logic(ms, Some(false));
+            assert!(!shows_window(&sent), "{state:?} {ms}: {sent:?}");
+        }
+        assert!(rig.app.hidden && !rig.app.ever_shown, "{state:?}");
+        let mut twin = unseen_on(state);
+        twin.script.front.set(Frontmost::Busy);
+        let sent = twin.logic(0, Some(false));
+        assert!(shown_unasked(&sent), "{state:?}: the twin {sent:?}");
+    }
+}
+
+/// [`scheduled`] for a start by a camera reader: the state is known
+/// before the updates are taken, as the creator orders it.
+fn camera_scheduled() -> (App, ScriptedUpdates, Clocks) {
+    let mut app = app(System::Macos);
+    app.saved.user.auto_update = AutoUpdate::On;
+    app.unopened_camera_start = true;
+    app.clear_leftovers = counted_sweep;
+    let script = ScriptedUpdates::new(UpdateState::Idle);
+    script.set_verdict(passed_verdict());
+    app.take_updates(script.seam(), Arc::new(|| {}));
+    app.fraction = Box::new(|| 0.5);
+    let clocks = Clocks::new();
+    schedule_at(&mut app, clocks.now);
+    take_sweeps();
+    (app, script, clocks)
+}
+
+#[test]
+fn a_camera_start_never_begins_the_check() {
+    let (mut app, script, mut clocks) = camera_scheduled();
+    assert!(app.schedule.is_none());
+    logic_passes(&mut app, &mut clocks, 3 * 60, MINUTE);
+    assert_eq!(script.asks(), 0);
+    assert_eq!(script.scheduled_asks(), 0);
+    // The twin: an ordinary start asks at 30 s.
+    let (mut twin, twin_script, mut twin_clocks) = scheduled(System::Macos, true);
+    logic_passes(&mut twin, &mut twin_clocks, 60, HALF_SECOND);
+    assert_eq!(twin_script.asks(), 1);
+}
+
+#[test]
+fn hours_unopened_then_a_show_checks_at_thirty_seconds_and_not_before() {
+    let (mut app, script, mut clocks) = camera_scheduled();
+    logic_passes(&mut app, &mut clocks, 5 * 60, MINUTE);
+    let ctx = themed();
+    let _ = ctx.run_logic(&input(Some(false), false, Vec::new()), |ctx| {
+        app.open_camera_start(ctx);
+    });
+    assert!(!app.unopened_camera_start);
+    logic_passes(&mut app, &mut clocks, 59, HALF_SECOND);
+    assert_eq!(script.asks(), 0, "before 30 s");
+    logic_passes(&mut app, &mut clocks, 1, HALF_SECOND);
+    assert_eq!(script.asks(), 1, "at 30 s");
+}
+
+/// Before the clearing, a found version starts no download and a ready
+/// file begins no unattended install: the sweep reads "none ran", which
+/// no update gate takes as clean.
+///
+/// The gate is the sweep, which a camera start is given as "none ran";
+/// `main.rs`'s test `a_camera_start_takes_no_sweep_at_start` pins that at
+/// its source.
+#[test]
+fn a_camera_start_before_the_clearing_begins_no_download_and_no_unattended_install() {
+    let mut rig = auto_rig_with("camera-unopened", |rig| {
+        rig.app.unopened_camera_start = true;
+        rig.app.sweep = SweepHandle::none();
+        rig.app.schedule = None;
+    });
+    rig.script.find(signed_find("0.2.0"));
+    rig.hidden_until(500, 10_000, 500);
+    assert_eq!(take_download_spawns(), 0, "no download");
+    let file = crate::updater::update_file(&signed_find("0.2.0")).expect("a file");
+    let path = rig.dir.join(&file.name);
+    rig.app.download = Download::Ready { file, path };
+    rig.hidden_until(10_500, 10_500 + 2 * FIVE_MINUTES_MS, 500);
+    assert!(!begun(&rig.app), "no unattended install");
+    assert!(rig.app.unopened_camera_start);
+}
+
+/// A start by a camera reader with a recording access seam and a counted
+/// sweep; the access script.
+fn camera_opened_rig() -> (Starting, ScriptedAccess) {
+    let mut rig = camera_starting();
+    let script = ScriptedAccess::new(Access::Granted);
+    rig.app.access = script.access();
+    rig.app.clear_leftovers = counted_sweep;
+    take_sweeps();
+    rig.decide();
+    (rig, script)
+}
+
+/// The run is an ordinary one: the sweep was taken once, asking at a loop
+/// start was allowed once, and a show nobody asked for shows again.
+fn assert_ordinary(rig: &mut Starting, script: &ScriptedAccess, way: &str) {
+    assert!(!rig.app.unopened_camera_start, "{way}");
+    assert_eq!(take_sweeps(), 1, "{way}");
+    assert_eq!(script.allows.get(), 1, "{way}");
+    let app = &mut rig.app;
+    let _ = rig
+        .ctx
+        .run_logic(&input(Some(false), false, Vec::new()), |ctx| {
+            app.hide(ctx);
+            app.show_unasked(ctx);
+        });
+    assert!(!rig.app.hidden, "{way}: an unasked show shows");
+}
+
+#[test]
+fn the_users_show_makes_it_an_ordinary_run() {
+    for event in [TrayEvent::Open, TrayEvent::Settings, TrayEvent::Help] {
+        let (mut rig, script) = camera_opened_rig();
+        rig.tray.borrow_mut().queued.push(event);
+        rig.logic(0, Some(false));
+        assert!(!rig.app.hidden, "{event:?}");
+        assert_ordinary(&mut rig, &script, &format!("{event:?}"));
+        rig.open(1_000);
+        assert_eq!(take_sweeps(), 0, "{event:?}: one sweep for the run");
+        assert_eq!(script.allows.get(), 1, "{event:?}");
+    }
+    let (mut rig, script) = camera_opened_rig();
+    let opened = opened_again_on(&mut rig.app);
+    opened.send(()).expect("the receiver");
+    rig.logic(0, Some(false));
+    assert_ordinary(&mut rig, &script, "a reopen");
+    let (mut rig, script) = camera_opened_rig();
+    let app = &mut rig.app;
+    let _ = rig
+        .ctx
+        .run_logic(&input(Some(false), false, Vec::new()), |ctx| {
+            app.ask_quit(ctx, None, QuitAsked::Tray);
+        });
+    assert!(rig.app.quit_question.is_some());
+    assert_ordinary(&mut rig, &script, "the quit question");
+}
+
+/// With camera access undetermined, the tray's Open allows asking before
+/// the window asks anything of the keeper, once; the access step is shown.
+#[test]
+fn the_users_show_allows_asking_before_any_demand() {
+    let (mut rig, script) = camera_opened_rig();
+    script.status.set(Access::Pending);
+    let allowed_in_the_shows_pass = Rc::new(Cell::new(None));
+    let seen = Rc::clone(&allowed_in_the_shows_pass);
+    let reads = Rc::clone(&script.reads);
+    *script.on_allow.borrow_mut() = Some(Box::new(move || seen.set(Some(reads.get()))));
+    rig.open(0);
+    assert_eq!(script.allows.get(), 1);
+    assert!(
+        allowed_in_the_shows_pass.get().is_some(),
+        "allowed in the show's pass"
+    );
+    rig.drawn(100, Some(true));
+    assert_eq!(rig.app.setup(), Some(SetupStep::CameraAccess));
+    rig.open(1_000);
+    assert_eq!(script.allows.get(), 1, "once for the run");
+}
+
+/// A reopen with access undetermined allows asking before any loop start.
+#[test]
+fn a_reopen_with_access_undetermined_asks_before_any_start() {
+    let script = ScriptedAccess::new(Access::Pending);
+    let (mut app, starts) = counted(System::Macos);
+    tray_on(&mut app);
+    let opacity = opacity_on(&mut app, 1);
+    let ctx = themed();
+    app.access = script.access();
+    app.unopened_camera_start = true;
+    app.clear_leftovers = counted_sweep;
+    take_sweeps();
+    app.start_unseen(&ctx);
+    assert_eq!(opacity.take(), [false]);
+    let at_allow = Rc::new(Cell::new(None));
+    let (seen, counted_starts) = (Rc::clone(&at_allow), Arc::clone(&starts));
+    *script.on_allow.borrow_mut() = Some(Box::new(move || {
+        seen.set(Some(counted_starts.load(Ordering::SeqCst)));
+    }));
+    let opened = opened_again_on(&mut app);
+    opened.send(()).expect("the receiver");
+    logic(&ctx, &mut app, Some(false), false);
+    assert_eq!(script.allows.get(), 1);
+    assert_eq!(at_allow.get(), Some(0), "no start before the allow");
+    assert!(!app.hidden && !app.unopened_camera_start);
+    assert_eq!(take_sweeps(), 1);
+}
+
+/// A reopen in a pass with a close request is ignored: its demand is made,
+/// the state holds and nothing is swept or allowed.
+#[test]
+fn an_ignored_reopen_clears_nothing() {
+    let (mut rig, script) = camera_opened_rig();
+    let opened = opened_again_on(&mut rig.app);
+    opened.send(()).expect("the receiver");
+    rig.logic_closing(0, Some(false), true);
+    assert!(rig.app.unopened_camera_start);
+    assert!(rig.app.hidden);
+    assert_eq!(take_sweeps(), 0);
+    assert_eq!(script.allows.get(), 0);
+}
+
+/// In each function through which the user causes a show, the state is
+/// cleared first: before the show and before the demand, except that a
+/// reopen clears only when it is not ignored. The last window's show is
+/// not the user's and clears nothing.
+#[test]
+fn every_user_show_clears_the_camera_start_before_its_demand() {
+    let text = include_str!("../app.rs").replace("\r\n", "\n");
+    let body = |signature: &str| -> Vec<String> {
+        let lines: Vec<&str> = text.lines().collect();
+        let start = lines
+            .iter()
+            .position(|line| line.trim_start().starts_with(signature))
+            .unwrap_or_else(|| panic!("{signature}"));
+        lines[start..]
+            .iter()
+            .take_while(|line| **line != "    }")
+            .map(|line| line.trim().to_owned())
+            .collect()
+    };
+    let at = |lines: &[String], needle: &str| lines.iter().position(|l| l.contains(needle));
+    for function in ["fn show_on(", "fn ask_quit("] {
+        let lines = body(function);
+        let cleared = at(&lines, "self.open_camera_start(ctx);");
+        assert!(cleared.is_some(), "{function}");
+        for later in ["show_window(", "demand_now("] {
+            if let Some(found) = at(&lines, later) {
+                assert!(cleared < Some(found), "{function}: {later}");
+            }
+        }
+    }
+    let reopen = body("fn drain_opened_again(");
+    let guard = at(&reopen, "if !ignored {").expect("the guard");
+    assert_eq!(reopen[guard + 1], "self.open_camera_start(ctx);");
+    let demand = at(&reopen, "self.demand_now(ctx);").expect("the demand");
+    assert!(guard < demand && at(&reopen, "show_on(") > Some(demand));
+    let install = include_str!("install.rs").replace("\r\n", "\n");
+    assert!(!install.contains("open_camera_start"));
+}
+
+/// After the user's show a run started for a camera reader restarts as
+/// any run does: shown and focused on screen 3 with a clear front, it fires.
+#[test]
+fn an_opened_camera_start_restarts_as_any_run_does() {
+    let mut rig = camera_restarting(DriverSetup::ApprovedNotVisible);
+    rig.logic(0, Some(false));
+    assert_eq!(
+        rig.script.launches(),
+        0,
+        "the premise: nothing while unopened"
+    );
+    let app = &mut rig.app;
+    let _ = rig
+        .ctx
+        .run_logic(&input(Some(false), false, Vec::new()), |ctx| {
+            app.show_on(ctx, Screen::Main);
+        });
+    assert!(!rig.app.unopened_camera_start);
+    rig.fire(100);
+}
+
+/// A start by a camera reader whose window is not opened, its source
+/// [`Scripted`] with one counted reader, its camera access as `access`
+/// says; the reading run, its steps and its start count.
+fn camera_reading(access: Access) -> (Reading, std::sync::mpsc::Sender<Step>, Arc<AtomicU64>) {
+    let (mut run, steps, starts) = scripted_on(System::Macos, settings(), None, true);
+    run.app.access = ScriptedAccess::new(access).access();
+    run.app.unopened_camera_start = true;
+    let ctx = run.ctx.clone();
+    run.app.start_unseen(&ctx);
+    assert!(run.app.hidden, "the premise: hidden");
+    (run, steps, starts)
+}
+
+/// The reader's start fails with the permission error (access
+/// undetermined, read only); the user's show then brings the access step,
+/// under which no start is made by itself; the step's button asks the
+/// system once, and after the grant the start comes, as in any run.
+///
+/// The rig's source is the scripted one, so the refusal by the read is
+/// scripted (`Access::Pending`). What starts the loop after the grant is
+/// the window's demand once the access step is gone: the set-up no longer
+/// shows a step, so the shown window wants its preview, as in any run.
+/// That a camera start's real source reads and does not ask until asking
+/// is allowed, and then asks once, is proved in `source.rs`'s own tests.
+#[test]
+fn a_camera_start_refused_by_the_read_starts_after_the_access_step_is_answered() {
+    let (mut run, steps, starts) = camera_reading(Access::Pending);
+    let script = ScriptedAccess::new(Access::Pending);
+    run.app.access = script.access();
+    let ctx = run.ctx.clone();
+    // As `run` wires it: the answer makes the next pass read the status.
+    run.app.set_access_wake(waker(&ctx));
+    logic(&ctx, &mut run.app, Some(false), false);
+    await_start(&run, &starts, 1);
+    steps
+        .send(Step::Asked(Access::Pending))
+        .expect("the source");
+    await_failure(&run);
+    run.record.borrow_mut().queued.push(TrayEvent::Open);
+    logic(&ctx, &mut run.app, Some(true), false);
+    for _ in 0..3 {
+        let tree = pass_run(&mut run);
+        assert!(shows_step(&run.app, &tree), "the access step");
+    }
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    assert_eq!(
+        starts.load(Ordering::SeqCst),
+        1,
+        "none while the step shows"
+    );
+    press_get_started(&ctx, &mut run.app);
+    assert_eq!(script.requests.get(), 1);
+    script.answer(Access::Granted);
+    for _ in 0..3 {
+        pass_run(&mut run);
+    }
+    await_start(&run, &starts, 2);
+    steps
+        .send(Step::Asked(Access::Granted))
+        .expect("the source");
+}
+
+/// Whether a run started for a camera reader has something to do, by case:
+/// the window, the keeper's phase, the reader count, whether reader starts
+/// were last allowed (the tray is there and nothing blocks them), and a
+/// quit in hand.
+#[test]
+fn camera_busy_table() {
+    use crate::keeper::Phase;
+    let mut app = app(System::Macos);
+    let base = app.keeper.view();
+    let (zero, one) = (ReaderCount::Known(0), ReaderCount::Known(1));
+    // (case, hidden, phase, readers, reader starts last allowed, quitting, busy)
+    let rows = [
+        (
+            "known zero and idle",
+            true,
+            Phase::Idle,
+            zero,
+            Some(true),
+            false,
+            false,
+        ),
+        (
+            "a reader, the tray, a running loop",
+            true,
+            Phase::Running,
+            one,
+            Some(true),
+            false,
+            true,
+        ),
+        (
+            "a reader, the tray, no loop after a failed start",
+            true,
+            Phase::Idle,
+            one,
+            Some(true),
+            false,
+            true,
+        ),
+        (
+            "a reader with no tray",
+            true,
+            Phase::Idle,
+            one,
+            Some(false),
+            false,
+            false,
+        ),
+        (
+            "a reader before the first sync",
+            true,
+            Phase::Idle,
+            one,
+            None,
+            false,
+            false,
+        ),
+        (
+            "an unknown count with no loop",
+            true,
+            Phase::Idle,
+            ReaderCount::Unknown,
+            Some(true),
+            false,
+            false,
+        ),
+        (
+            "a loop starting",
+            true,
+            Phase::Starting,
+            zero,
+            Some(true),
+            false,
+            true,
+        ),
+        (
+            "a loop stopping",
+            true,
+            Phase::Stopping,
+            zero,
+            Some(true),
+            false,
+            true,
+        ),
+        (
+            "a reader gone and the loop stopped",
+            true,
+            Phase::Idle,
+            zero,
+            Some(true),
+            false,
+            false,
+        ),
+        ("quitting", true, Phase::Idle, zero, Some(true), true, true),
+        (
+            "the window shown",
+            false,
+            Phase::Idle,
+            zero,
+            Some(true),
+            false,
+            true,
+        ),
+    ];
+    for (case, hidden, phase, readers, sent, quitting, busy) in rows {
+        app.hidden = hidden;
+        app.reader_starts_sent = sent;
+        app.quitting = quitting;
+        let view = crate::keeper::LoopView {
+            phase,
+            readers,
+            ..base
+        };
+        assert_eq!(app.camera_busy(&view), busy, "{case}");
+    }
+}
+
+/// One pass of `App::logic` on the rig: its steps in that function's order
+/// (`App::logic` reads the real clock, so no test drives it), with the
+/// rig's clocks moved by `monotonic` and `wall` first; whether the run is
+/// quitting after it.
+fn camera_logic(
+    ctx: &egui::Context,
+    app: &mut App,
+    clocks: &mut Clocks,
+    (monotonic, wall): (Duration, Duration),
+    visible: Option<bool>,
+) -> bool {
+    clocks.now.0 += monotonic;
+    clocks.now.1 += wall;
+    let now = clocks.now;
+    let _ = ctx.run_logic(&input(visible, false, Vec::new()), |ctx| {
+        let gaps = app.measure_gaps(now);
+        app.woke_now = schedule::woke(gaps);
+        app.gaps_now = gaps;
+        app.on_logic(ctx, now.0);
+        app.pass_schedule(gaps);
+        app.quit_if_camera_idle(ctx, gaps);
+    });
+    app.quitting
+}
+
+const SEVEN_SECONDS: Duration = Duration::from_secs(7);
+
+/// Logic passes 7 s apart on both clocks from a first pass, for `passes`
+/// passes after it, with the keeper's turn awaited after each; the pass at
+/// which the run quit, if any.
+fn camera_passes(
+    ctx: &egui::Context,
+    app: &mut App,
+    passes: u32,
+    visible: Option<bool>,
+) -> Option<u32> {
+    let mut clocks = Clocks::new();
+    for pass in 0..=passes {
+        let step = if pass == 0 {
+            Duration::ZERO
+        } else {
+            SEVEN_SECONDS
+        };
+        let quit = camera_logic(ctx, app, &mut clocks, (step, step), visible);
+        assert!(app.keeper.wait_for_turn(GUARD));
+        if quit {
+            return Some(pass);
+        }
+    }
+    None
+}
+
+/// Through the steps of `App::logic`, passes 7 s apart with nothing to do
+/// end the run at the first pass at or past 30 s (35 s), not at 28 s; a
+/// wake in between starts the count again.
+#[test]
+fn a_camera_start_quits_through_the_real_pass_order() {
+    let mut rig = camera_starting();
+    rig.decide();
+    let (ctx, app) = (rig.ctx.clone(), &mut rig.app);
+    assert_eq!(camera_passes(&ctx, app, 10, Some(false)), Some(5));
+    assert!(app.quitting);
+    let mut rig = camera_starting();
+    rig.decide();
+    let (ctx, app) = (rig.ctx.clone(), &mut rig.app);
+    let mut clocks = Clocks::new();
+    let steps = |n| vec![(SEVEN_SECONDS, SEVEN_SECONDS); n];
+    let mut walk = vec![(Duration::ZERO, Duration::ZERO)];
+    walk.extend(steps(4));
+    // 28 s counted; then a pass after a sleep: the wall ran on.
+    walk.push((SEVEN_SECONDS, Duration::from_secs(600)));
+    walk.extend(steps(4));
+    for (pass, step) in walk.into_iter().enumerate() {
+        let quit = camera_logic(&ctx, app, &mut clocks, step, Some(false));
+        assert!(!quit, "pass {pass}: the wake started the count again");
+    }
+    assert!(camera_logic(
+        &ctx,
+        app,
+        &mut clocks,
+        (SEVEN_SECONDS, SEVEN_SECONDS),
+        Some(false)
+    ));
+}
+
+/// The idle quit is called in `App::logic` after the logic pass, on the
+/// line after the schedule's pass, with the same measure. Read by lines
+/// from text with either line ending.
+#[test]
+fn the_idle_quit_is_called_in_logic_after_on_logic_beside_the_schedule() {
+    for ending in ["\n", "\r\n"] {
+        // `lines` and `trim` take either ending off.
+        let text = include_str!("../app.rs")
+            .replace("\r\n", "\n")
+            .replace('\n', ending);
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        let start = lines
+            .iter()
+            .position(|line| {
+                line.starts_with(
+                    "fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame)",
+                )
+            })
+            .expect("fn logic(");
+        let logic: Vec<&str> = lines[start..]
+            .iter()
+            .take_while(|line| **line != "}")
+            .copied()
+            .collect();
+        let at = |needle: &str| logic.iter().position(|line| line.contains(needle));
+        let pass = at("on_logic(").expect("the logic pass");
+        let schedule = at("self.pass_schedule(gaps);").expect("the schedule");
+        let quit = at("self.quit_if_camera_idle(ctx, gaps);").expect("the idle quit");
+        assert!(pass < quit, "{logic:?}");
+        assert_eq!(quit, schedule + 1, "{logic:?}");
+        let calls = logic
+            .iter()
+            .filter(|line| line.contains("quit_if_camera_idle("))
+            .count();
+        assert_eq!(calls, 1);
+    }
+}
+
+/// An app on a [`Demanding`] source with the count at `Known(1)`, started
+/// by a camera reader and hidden; with a tray when `tray`.
+fn camera_demanding(tray: bool) -> (egui::Context, App) {
+    let (mut app, count) = demanding_app();
+    *count.lock().expect("the count") = ReaderCount::Known(1);
+    if tray {
+        tray_on(&mut app);
+    }
+    let ctx = themed();
+    app.unopened_camera_start = true;
+    app.start_unseen(&ctx);
+    assert!(app.hidden, "the premise: hidden");
+    (ctx, app)
+}
+
+#[test]
+fn a_camera_start_with_a_counted_reader_and_its_tray_never_ends_by_the_idle_rule() {
+    let (ctx, mut app) = camera_demanding(true);
+    assert_eq!(camera_passes(&ctx, &mut app, 20, Some(false)), None);
+    assert_ne!(app.keeper.view().phase, crate::keeper::Phase::Idle);
+}
+
+/// With no tray no loop is started for the reader, and the reader alone
+/// does not keep the run: it ends at the first pass at or past 30 s.
+#[test]
+fn a_reader_with_no_tray_does_not_keep_a_camera_start() {
+    let (ctx, mut app) = camera_demanding(false);
+    assert_eq!(camera_passes(&ctx, &mut app, 10, Some(false)), Some(5));
+    assert_eq!(app.keeper.view().generation, 0, "no loop was started");
+}
+
+/// A counted reader that the keeper may start a loop for keeps a run
+/// started for a camera reader, also after a start for it that failed
+/// (here with the permission error; no second start is made by itself):
+/// [`App::camera_busy`]'s table row "a reader, the tray, no loop after a
+/// failed start". The run ends by the idle rule only after the reader has
+/// left: at the first pass at or past 30 s after the count reads zero.
+///
+/// The rig's scripted source reports the count as it is. The real source
+/// passes a count above zero through its guard (`guarded` in `source.rs`,
+/// described on its `readers`): at the count's arrival it reads the
+/// camera access status once, and unless that read said granted or a
+/// grant came after it, the count is `Unknown`. So with camera access not
+/// granted the real source counts no reader, no start is tried, and the
+/// run ends by the unknown-count rule (the table's row "an unknown count
+/// with no loop").
+#[test]
+fn a_camera_start_whose_readers_start_failed_keeps_running_while_the_reader_is_counted() {
+    let (mut run, steps, starts) = camera_reading(Access::Pending);
+    let ctx = run.ctx.clone();
+    logic(&ctx, &mut run.app, Some(false), false);
+    await_start(&run, &starts, 1);
+    steps
+        .send(Step::Asked(Access::Pending))
+        .expect("the source");
+    await_failure(&run);
+    assert_eq!(camera_passes(&ctx, &mut run.app, 10, Some(false)), None);
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "no second start");
+    let view = run.app.keeper.view();
+    assert_eq!(view.phase, crate::keeper::Phase::Idle);
+    assert!(view.start_error.is_some(), "the first start's error");
+    assert_eq!(view.readers, ReaderCount::Known(1));
+    assert_eq!(run.app.reader_starts_sent, Some(true));
+    assert!(run.app.unopened_camera_start && run.app.hidden);
+    // The reader leaves.
+    *run.count.lock().expect("the count") = ReaderCount::Known(0);
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    assert_eq!(run.app.keeper.view().readers, ReaderCount::Known(0));
+    assert_eq!(camera_passes(&ctx, &mut run.app, 10, Some(false)), Some(5));
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "no second start");
+}
+
+/// A window that is shown is always busy: such a run never ends by the
+/// idle rule, even with the state held.
+#[test]
+fn a_shown_window_never_ends_by_the_idle_rule() {
+    let mut rig = camera_starting();
+    rig.decide();
+    rig.app.hidden = false;
+    let (ctx, app) = (rig.ctx.clone(), &mut rig.app);
+    assert_eq!(camera_passes(&ctx, app, 20, Some(true)), None);
+    assert!(app.unopened_camera_start, "the premise: the state held");
+}
+
+/// Opened by the user and then hidden to the tray, the run is an ordinary
+/// one and never ends by the idle rule.
+#[test]
+fn an_opened_then_hidden_camera_start_never_ends_by_the_idle_rule() {
+    let (mut rig, _script) = camera_opened_rig();
+    rig.tray.borrow_mut().queued.push(TrayEvent::Open);
+    rig.logic(0, Some(false));
+    assert!(!rig.app.unopened_camera_start);
+    let (ctx, app) = (rig.ctx.clone(), &mut rig.app);
+    let _ = ctx.run_logic(&input(Some(true), false, Vec::new()), |ctx| app.hide(ctx));
+    assert!(app.hidden);
+    assert_eq!(camera_passes(&ctx, app, 20, Some(false)), None);
+}
+
+/// In the restart state (the driver asks for a restart of Garim) a start
+/// by a camera reader with a counted reader and its tray asks nothing,
+/// launches nothing, stays hidden, starts no loop (reader starts are
+/// blocked there), and ends by the idle rule at the first pass at or past
+/// 30 s.
+#[test]
+fn an_unopened_camera_start_in_the_restart_state_asks_nothing_and_fires_nothing() {
+    let (mut app, count) = demanding_app();
+    *count.lock().expect("the count") = ReaderCount::Known(1);
+    tray_on(&mut app);
+    let mut rig = restarting_on(themed(), app, DriverSetup::ApprovedNotVisible, false);
+    rig.app.unopened_camera_start = true;
+    let ctx = rig.ctx.clone();
+    rig.app.start_unseen(&ctx);
+    assert!(rig.app.hidden, "the premise: hidden");
+    assert_eq!(camera_passes(&ctx, &mut rig.app, 10, Some(false)), Some(5));
+    assert_eq!(rig.script.launches(), 0);
+    assert!(rig.app.hidden && !rig.app.ever_shown);
+    assert_eq!(rig.app.keeper.view().generation, 0, "no loop was started");
+}
+
+/// With its tray a start by a camera reader starts a loop for a reader
+/// while hidden, as a hidden ordinary Garim does; with no tray it starts
+/// none (the driver then shows its own frame).
+#[test]
+fn a_camera_start_with_the_tray_starts_a_loop_for_a_reader_and_none_without_it() {
+    for tray in [true, false] {
+        let (mut app, count) = demanding_app();
+        if tray {
+            tray_on(&mut app);
+        }
+        let ctx = themed();
+        app.unopened_camera_start = true;
+        app.start_unseen(&ctx);
+        assert!(app.hidden, "{tray}: the premise");
+        assert_eq!(
+            a_reader_started_a_loop(&ctx, &mut app, &count),
+            tray,
+            "{tray}"
+        );
+        assert!(app.unopened_camera_start && app.hidden, "{tray}");
+    }
+}
+
+/// The window is built from the system and the strings alone: nothing of a
+/// start by a camera reader reaches eframe's options (its event-loop hook
+/// is `main`'s, chosen from the marker). By source text, since `run`
+/// opens a real window: `native_options` takes only those two, `run`
+/// calls it with them, and nothing before `eframe::run_native(` reads the
+/// camera start. Read by lines, for either line ending.
+#[test]
+fn the_window_builder_is_the_same_for_a_camera_start() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let built = "fnnative_options(system:System,strings:&Strings)->eframe::NativeOptions{";
+        assert_eq!(file.matches(built).count(), 1);
+        let start = file.find("pubfnrun(").expect("run");
+        let run = &file[start..];
+        let run = &run[..run.find("eframe::run_native(").expect("run_native")];
+        assert_eq!(
+            run.matches("letmutoptions=native_options(platform::SYSTEM,&parts.strings);")
+                .count(),
+            1,
+            "{run}"
+        );
+        assert!(!run.contains("camera_start"), "{run}");
+        let options = &file[file.find(built).expect("native_options")..];
+        let options = &options[..options.find("fntray_labels(").expect("the next fn")];
+        assert!(!options.contains("camera"), "{options}");
+    }
+}
+
+/// What the user sees on opening with access undetermined: the camera
+/// access step, not the "permission off" row.
+#[test]
+fn a_camera_start_opened_with_access_undetermined_shows_the_access_step() {
+    let (mut run, steps, starts) = camera_reading(Access::Pending);
+    let ctx = run.ctx.clone();
+    logic(&ctx, &mut run.app, Some(false), false);
+    await_start(&run, &starts, 1);
+    steps
+        .send(Step::Asked(Access::Pending))
+        .expect("the source");
+    await_failure(&run);
+    run.record.borrow_mut().queued.push(TrayEvent::Open);
+    logic(&ctx, &mut run.app, Some(true), false);
+    let tree = pass_run(&mut run);
+    assert_eq!(run.app.setup(), Some(SetupStep::CameraAccess));
+    assert!(shows_step(&run.app, &tree));
 }

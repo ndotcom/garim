@@ -5,9 +5,12 @@
 //!
 //! Every build accepts the one argument a camera reader starts the host
 //! with (`garim_vcam::STARTED_BY_CAMERA_ARGUMENT`, ADR-0012 item 2), alone:
-//! such a start, once the start environment is settled or has no display,
-//! takes the one-instance lock, logs one line about itself and ends, with
-//! no window. A release build accepts no other argument. A
+//! such a start takes the system's start request, then the one-instance
+//! lock, and ends when this login session is not at the console; where a
+//! start by a camera has a host (macOS) and a window can be opened, it
+//! opens the application with its window hidden, and elsewhere it logs one
+//! line about itself and ends with no window.
+//! A release build accepts no other argument. A
 //! build with debug assertions also accepts `--self-check`, which loads
 //! the runtime and builds the detector, the landmarker and the background
 //! model, so the order of `main`'s first actions can be observed from
@@ -31,6 +34,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use garim_core::{Stage, StageError};
+use garim_vcam::{Console, LaunchEvent};
 
 use crate::harden::{Outcome, Report};
 use crate::i18n::{self, LanguageChoice, Locale, Strings};
@@ -337,19 +341,21 @@ pub enum Start {
 /// lock as [`Start::Outcome`] and hands its token to `open_window`; when
 /// the lock is held it exits 0 and writes nothing to `messages`.
 ///
-/// `Mode::ByCamera`, with `Settled` or `NoLocalDisplay` alike (it shows
-/// nothing, so it needs no display), calls `lock(Start::Camera)` and never
-/// `open_window`: whether the lock is taken (and dropped at once) or held by another
-/// Garim it exits 0, and when the lock could not be tried, or the process
-/// may not feed the camera ([`Refusal::BelowMedium`]), it exits 1. In
-/// each case `run` logs one line about this start and writes nothing to
-/// `messages`: a reader's start ends with no window and no notice
-/// (ADR-0021).
+/// `Mode::ByCamera`, with `Settled` or `NoLocalDisplay` alike, never calls
+/// `open_window`: it takes the system's start request (`reads.event`),
+/// calls `lock(Start::Camera)`, asks `reads.console`, and, where this
+/// system has a host for such a start and the environment is `Settled`,
+/// returns what `open_camera` returns while it holds the lock; elsewhere it
+/// exits 0 holding nothing. A lock held by another Garim exits 0; one that
+/// could not be tried, or a process that may not feed the camera
+/// ([`Refusal::BelowMedium`]), exits 1. It logs one line when it ends
+/// without a host and writes nothing to `messages`: a reader's start shows
+/// no notice (ADR-0021).
 ///
 /// The self-check, usage errors and every outcome but `Mode::Idle` with
 /// `Settled`, and `Mode::ByCamera` with `Settled` or `NoLocalDisplay`, call
-/// neither `lock` nor `open_window`, and do not look at `NoLocalDisplay` or
-/// `Settled`.
+/// neither `lock` nor an opener nor `reads`, and do not look at
+/// `NoLocalDisplay` or `Settled`.
 ///
 /// `Failed` and `NoLocalDisplay` in `Mode::Idle` also write one line, in
 /// the system's language, to `messages` (`main` passes standard error).
@@ -372,12 +378,18 @@ pub enum Start {
 /// failed load logs which kind of failure it was, never the runtime
 /// library's path or an error's text; a usage error logs the argument's
 /// position, never its text.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each system step is passed in, so tests reach every start without a system call"
+)]
 pub fn run(
     args: impl IntoIterator<Item = OsString>,
     accept_development: bool,
     hardened: &Report,
     environment: &StartEnvironment,
     open_window: impl FnOnce(&Settled, Option<Paths>, SharedLock, Option<Token>) -> ExitCode,
+    open_camera: impl FnOnce(&Settled, SharedLock) -> ExitCode,
+    reads: CameraReads,
     lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>,
     messages: &mut dyn Write,
 ) -> ExitCode {
@@ -400,7 +412,13 @@ pub fn run(
             _ => no_window(environment, messages),
         },
         Ok(Mode::SelfCheck(paths)) => self_check_exit(build_models(paths), hardened),
-        Ok(Mode::ByCamera) => by_camera(lock),
+        Ok(Mode::ByCamera) => by_camera(
+            environment,
+            crate::platform::camera_start_has_host(crate::platform::SYSTEM),
+            reads,
+            open_camera,
+            lock,
+        ),
         Err(UsageError { position }) => {
             tracing::error!(
                 position,
@@ -428,34 +446,81 @@ fn no_window(environment: &StartEnvironment, messages: &mut dyn Write) -> ExitCo
     ExitCode::FAILURE
 }
 
-/// A start by a camera reader. Takes the one-instance lock; when another
-/// instance holds it, or when this one got it, writes one log line and
-/// ends: a host with no window is not built yet. A process that may not
-/// feed the camera ([`Refusal::BelowMedium`]) also writes one log line and
-/// exits 1. Writes nothing for the user and opens nothing, so the lines
-/// name no path and no argument.
-fn by_camera(lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>) -> ExitCode {
-    match lock(Start::Camera) {
-        Ok(instance) => {
-            drop(instance);
+/// The two things a start by a camera reader asks the system. Passed in,
+/// so that no test of a start installs the system's handler or asks the
+/// window server; `main` gives the real calls.
+pub struct CameraReads {
+    /// Takes the system's start request (`garim_vcam::take_launch_event`).
+    pub event: fn() -> LaunchEvent,
+    /// Whether this login session is at the console
+    /// (`garim_vcam::console_session`).
+    pub console: fn() -> Console,
+}
+
+/// A start by a camera reader. In this order: takes the system's start
+/// request (a start that ends without taking it is started again by the
+/// system); takes the one-instance lock, ending as before when it is held,
+/// cannot be tried, or this process may not feed the camera; ends, the lock
+/// released, when this login session is not the one at the console; then,
+/// where a start by a camera has a host (`has_host`) and the environment
+/// can hold a window, opens the host with no window shown. Elsewhere it
+/// ends holding nothing. Writes nothing for the user, so the lines name no
+/// path and no argument.
+fn by_camera(
+    environment: &StartEnvironment,
+    has_host: bool,
+    reads: CameraReads,
+    open_camera: impl FnOnce(&Settled, SharedLock) -> ExitCode,
+    lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>,
+) -> ExitCode {
+    let taken = matches!((reads.event)(), LaunchEvent::Taken);
+    let instance = match lock(Start::Camera) {
+        Ok(instance) => instance,
+        Err(refusal) => return camera_refused(refusal, taken),
+    };
+    if matches!((reads.console)(), Console::No) {
+        tracing::info!(
+            taken,
+            "started by a camera reader; this session is not at the console; this start ends"
+        );
+        return ExitCode::SUCCESS;
+    }
+    match environment {
+        StartEnvironment::Settled(settled) if has_host => {
+            with_shared(instance, |lock| open_camera(settled, lock))
+        }
+        _ => {
             tracing::info!(
-                "started by a camera reader; a start without a window is not built yet; this start ends"
+                taken,
+                "started by a camera reader; no host for a camera start here; this start ends"
             );
             ExitCode::SUCCESS
         }
-        Err(Refusal::Held) => {
-            tracing::info!("started by a camera reader; Garim is already running; this start ends");
+    }
+}
+
+/// A start by a camera reader whose lock was refused: one log line, with
+/// whether the start request was `taken`, and its exit code.
+fn camera_refused(refusal: Refusal, taken: bool) -> ExitCode {
+    match refusal {
+        Refusal::Held => {
+            tracing::info!(
+                taken,
+                "started by a camera reader; Garim is already running; this start ends"
+            );
             ExitCode::SUCCESS
         }
-        Err(Refusal::Unavailable(kind)) => {
+        Refusal::Unavailable(kind) => {
             tracing::error!(
                 ?kind,
+                taken,
                 "started by a camera reader; the one-instance lock could not be tried"
             );
             ExitCode::FAILURE
         }
-        Err(Refusal::BelowMedium) => {
+        Refusal::BelowMedium => {
             tracing::warn!(
+                taken,
                 "started by a camera reader; this process may not feed Garim Camera; this start ends"
             );
             ExitCode::FAILURE
@@ -463,13 +528,22 @@ fn by_camera(lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>) -> ExitC
     }
 }
 
+/// Runs `f` with a second handle to `instance`, keeping this one until `f`
+/// has returned, so the lock outlives whatever `f` opens on every path, a
+/// failed window's included.
+fn with_shared(instance: InstanceLock, f: impl FnOnce(SharedLock) -> ExitCode) -> ExitCode {
+    let instance = SharedLock::new(std::cell::RefCell::new(instance));
+    let code = f(SharedLock::clone(&instance));
+    drop(instance);
+    code
+}
+
 /// Takes the one-instance lock and opens the window while holding it; the
 /// window does not open without the lock. The window is given a second
 /// handle to the same lock (to release it for a successor and retake it);
-/// this function keeps its own until `open_window` has returned, so the
-/// lock outlives the window on every path, a failed window's included.
-/// With `token` the lock is asked as [`Start::Outcome`], and `open_window`
-/// is given the token.
+/// this function keeps its own until `open_window` has returned
+/// ([`with_shared`]). With `token` the lock is asked as [`Start::Outcome`],
+/// and `open_window` is given the token.
 fn open_locked(
     settled: &Settled,
     paths: Option<Paths>,
@@ -513,10 +587,7 @@ fn open_locked(
             return ExitCode::FAILURE;
         }
     };
-    let instance = SharedLock::new(std::cell::RefCell::new(instance));
-    let code = open_window(settled, paths, SharedLock::clone(&instance), token);
-    drop(instance);
-    code
+    with_shared(instance, |lock| open_window(settled, paths, lock, token))
 }
 
 /// The locale of the start lines. The settings file has no language yet,
@@ -873,6 +944,15 @@ mod tests {
         messages: String,
         /// The token the opener was given, when it was called.
         outcome: Option<Option<Token>>,
+        /// The `Settled` the host of a start by a camera was opened with,
+        /// when that opener was called.
+        camera_opened: Option<Settled>,
+    }
+
+    /// The opener of a camera start's host for a `run` that must never
+    /// call it.
+    fn no_camera_host(_: &Settled, _: SharedLock) -> ExitCode {
+        panic!("the host of a start by a camera was opened");
     }
 
     fn ran(
@@ -905,11 +985,16 @@ mod tests {
     ) -> Ran {
         let mut opened = None;
         let mut outcome = None;
+        let mut camera_opened = None;
         let mut messages = Vec::new();
         let opener = |settled: &Settled, paths: Option<Paths>, _: SharedLock, token| {
             assert!(opened.is_none(), "the opener runs at most once");
             opened = Some((settled.clone(), paths));
             outcome = Some(token);
+            ExitCode::from(OPENED)
+        };
+        let camera_opener = |settled: &Settled, _: SharedLock| {
+            camera_opened = Some(settled.clone());
             ExitCode::from(OPENED)
         };
         let code = run(
@@ -918,6 +1003,8 @@ mod tests {
             hardened,
             environment,
             opener,
+            camera_opener,
+            quiet_reads(),
             lock,
             &mut messages,
         );
@@ -927,6 +1014,7 @@ mod tests {
             opened,
             messages,
             outcome,
+            camera_opened,
         }
     }
 
@@ -966,6 +1054,8 @@ mod tests {
                 &done,
                 &settled,
                 opener,
+                no_camera_host,
+                quiet_reads(),
                 lock,
                 &mut Vec::new(),
             )
@@ -1109,6 +1199,8 @@ mod tests {
                 &done,
                 environment,
                 opener,
+                no_camera_host,
+                quiet_reads(),
                 lock,
                 &mut Broken,
             );
@@ -1635,8 +1727,6 @@ mod tests {
         );
     }
 
-    const READER_FIRST: &str =
-        "started by a camera reader; a start without a window is not built yet; this start ends";
     const READER_SECOND: &str =
         "started by a camera reader; Garim is already running; this start ends";
     const READER_NO_LOCK: &str =
@@ -1647,13 +1737,13 @@ mod tests {
         let (_, settled) = settled();
         for environment in [&settled, &NO_DISPLAY] {
             let scratch = Scratch::new("reader-first");
-            let (result, text, calls) = ran_by_camera(environment, a_lock(&scratch));
+            steps();
+            let result = camera_start(environment, false, quiet_reads(), a_lock(&scratch));
             assert_eq!(result.code, ExitCode::SUCCESS, "{environment:?}");
             assert_eq!(result.opened, None, "{environment:?}");
-            assert_eq!(result.messages, "", "{environment:?}");
-            assert_eq!(calls, 1, "{environment:?}");
-            assert_one_line(&text, " INFO ", READER_FIRST);
-            // The lock was released before `run` returned.
+            assert_eq!(steps(), ["lock"], "{environment:?}");
+            assert_one_line(&result.text, " INFO ", READER_NO_HOST);
+            // The lock was released before `by_camera` returned.
             assert!(instance::acquire(Some(&scratch.dir()), 1, &mut || {}).is_ok());
         }
     }
@@ -1692,25 +1782,240 @@ mod tests {
         }
     }
 
-    /// The window opener is what builds the source (`main.rs`'s
-    /// `open_window`); a reader's start never reaches it, which the tests
-    /// above assert, and `by_camera` names neither.
-    #[test]
-    fn a_reader_start_builds_no_source() {
-        // By lines, which end at "\n" or "\r\n", so a Windows checkout
-        // with CRLF endings reads the same: from the signature to the
-        // first closing brace at column 0.
-        let lines: Vec<&str> = include_str!("start.rs").lines().collect();
-        let Some(start) = lines.iter().position(|l| l.starts_with("fn by_camera(")) else {
-            panic!("start.rs has no line starting with `fn by_camera(`");
-        };
-        let Some(length) = lines[start..].iter().position(|l| l.starts_with('}')) else {
-            panic!("`by_camera` has no closing brace at column 0");
-        };
-        let body = lines[start..start + length].join("\n");
-        for name in ["open_window", "RealSource", "open_locked", "tell("] {
-            assert!(!body.contains(name), "{name} in {body}");
+    thread_local! {
+        /// The steps of one start by a camera reader, in the order the
+        /// recording stubs below were called on this thread.
+        static STEPS: std::cell::RefCell<Vec<&'static str>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn step(name: &'static str) {
+        STEPS.with(|steps| steps.borrow_mut().push(name));
+    }
+
+    /// The steps recorded on this thread since the last call.
+    fn steps() -> Vec<&'static str> {
+        STEPS.with(std::cell::RefCell::take)
+    }
+
+    fn event_taken() -> LaunchEvent {
+        step("event");
+        LaunchEvent::Taken
+    }
+
+    fn console_yes() -> Console {
+        step("console");
+        Console::Yes
+    }
+
+    fn console_no() -> Console {
+        step("console");
+        Console::No
+    }
+
+    fn console_unknown() -> Console {
+        step("console");
+        Console::Unknown
+    }
+
+    /// Recording reads: the event is taken; the console answers `console`.
+    fn reads(console: fn() -> Console) -> CameraReads {
+        CameraReads {
+            event: event_taken,
+            console,
         }
+    }
+
+    /// Reads that record nothing: no event, the console's session.
+    fn quiet_reads() -> CameraReads {
+        CameraReads {
+            event: || LaunchEvent::None,
+            console: || Console::Yes,
+        }
+    }
+
+    /// What one call of `by_camera` did: its exit code, the `Settled` the
+    /// host's opener was given (if it was called), and the lines logged.
+    struct ByCamera {
+        code: ExitCode,
+        opened: Option<Settled>,
+        text: String,
+    }
+
+    /// `by_camera` with `lock` wrapped to record its step, and an opener
+    /// that records its step and returns [`OPENED`].
+    fn camera_start(
+        environment: &StartEnvironment,
+        has_host: bool,
+        reads: CameraReads,
+        lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>,
+    ) -> ByCamera {
+        let mut opened = None;
+        let mut code = None;
+        let text = logged(|| {
+            let open = |settled: &Settled, _: SharedLock| {
+                step("open");
+                opened = Some(settled.clone());
+                ExitCode::from(OPENED)
+            };
+            let recorded = |start| {
+                step("lock");
+                lock(start)
+            };
+            code = Some(by_camera(environment, has_host, reads, open, recorded));
+        });
+        ByCamera {
+            code: code.unwrap(),
+            opened,
+            text,
+        }
+    }
+
+    const READER_NO_HOST: &str =
+        "started by a camera reader; no host for a camera start here; this start ends";
+    const READER_OFF_CONSOLE: &str =
+        "started by a camera reader; this session is not at the console; this start ends";
+
+    #[test]
+    fn a_camera_start_reads_the_event_then_the_lock_then_the_console() {
+        let (_, settled) = settled();
+        let scratch = Scratch::new("camera-order");
+        steps();
+        let result = camera_start(&settled, true, reads(console_yes), a_lock(&scratch));
+        assert_eq!(result.code, ExitCode::from(OPENED));
+        assert_eq!(steps(), ["event", "lock", "console", "open"]);
+    }
+
+    #[test]
+    fn a_camera_start_off_the_console_releases_the_lock_and_opens_nothing() {
+        let (_, settled) = settled();
+        for has_host in [true, false] {
+            let scratch = Scratch::new("camera-off-console");
+            steps();
+            let result = camera_start(&settled, has_host, reads(console_no), a_lock(&scratch));
+            assert_eq!(result.code, ExitCode::SUCCESS, "{has_host}");
+            assert_eq!(result.opened, None, "{has_host}");
+            assert_eq!(steps(), ["event", "lock", "console"], "{has_host}");
+            assert_one_line(&result.text, " INFO ", READER_OFF_CONSOLE);
+            assert!(instance::acquire(Some(&scratch.dir()), 1, &mut || {}).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_camera_start_with_an_unknown_console_goes_on() {
+        let (expected, settled) = settled();
+        let scratch = Scratch::new("camera-unknown-console");
+        steps();
+        let result = camera_start(&settled, true, reads(console_unknown), a_lock(&scratch));
+        assert_eq!(result.code, ExitCode::from(OPENED));
+        assert_eq!(result.opened, Some(expected));
+        assert_eq!(steps(), ["event", "lock", "console", "open"]);
+    }
+
+    #[test]
+    fn a_camera_start_with_a_free_lock_opens_the_host_where_one_exists() {
+        let (expected, settled) = settled();
+        let scratch = Scratch::new("camera-host");
+        let result = camera_start(&settled, true, quiet_reads(), a_lock(&scratch));
+        assert_eq!(result.code, ExitCode::from(OPENED));
+        assert_eq!(result.opened, Some(expected));
+        assert!(instance::acquire(Some(&scratch.dir()), 1, &mut || {}).is_ok());
+    }
+
+    #[test]
+    fn a_camera_start_ends_holding_nothing_where_no_host_exists() {
+        let (_, settled) = settled();
+        for environment in [&settled, &NO_DISPLAY] {
+            let scratch = Scratch::new("camera-no-host");
+            let result = camera_start(environment, false, quiet_reads(), a_lock(&scratch));
+            assert_eq!(result.code, ExitCode::SUCCESS, "{environment:?}");
+            assert_eq!(result.opened, None, "{environment:?}");
+            assert_one_line(&result.text, " INFO ", READER_NO_HOST);
+            assert!(instance::acquire(Some(&scratch.dir()), 1, &mut || {}).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_camera_start_with_no_display_ends_holding_nothing() {
+        let scratch = Scratch::new("camera-no-display");
+        let result = camera_start(&NO_DISPLAY, true, quiet_reads(), a_lock(&scratch));
+        assert_eq!(result.code, ExitCode::SUCCESS);
+        assert_eq!(result.opened, None);
+        assert_one_line(&result.text, " INFO ", READER_NO_HOST);
+        assert!(instance::acquire(Some(&scratch.dir()), 1, &mut || {}).is_ok());
+    }
+
+    /// The host is given a second handle to the lock; `by_camera` keeps
+    /// its own until the host returns, so a host that drops its handle at
+    /// once still finds the lock held.
+    #[test]
+    fn a_camera_start_keeps_the_lock_until_the_host_returns() {
+        let scratch = Scratch::new("camera-kept");
+        let dir = scratch.dir();
+        let mut during = None;
+        let held = instance::acquire(Some(&dir), 1, &mut || {}).unwrap();
+        let code = with_shared(held, |lock| {
+            drop(lock);
+            during = Some(instance::acquire(Some(&dir), 1, &mut || {}).err());
+            ExitCode::from(OPENED)
+        });
+        assert_eq!(code, ExitCode::from(OPENED));
+        assert_eq!(during, Some(Some(Refusal::Held)));
+        assert!(instance::acquire(Some(&dir), 1, &mut || {}).is_ok());
+    }
+
+    #[test]
+    fn a_held_or_refused_lock_never_reads_the_console() {
+        let (_, settled) = settled();
+        type Lock = fn(Start) -> Result<InstanceLock, Refusal>;
+        let cases: [(Lock, ExitCode); 3] = [
+            (|_| Err(Refusal::Held), ExitCode::SUCCESS),
+            (
+                |_| Err(Refusal::Unavailable(std::io::ErrorKind::PermissionDenied)),
+                ExitCode::FAILURE,
+            ),
+            (|_| Err(Refusal::BelowMedium), ExitCode::FAILURE),
+        ];
+        for (lock, code) in cases {
+            steps();
+            let result = camera_start(&settled, true, reads(console_yes), lock);
+            assert_eq!(result.code, code);
+            assert_eq!(result.opened, None);
+            assert_eq!(steps(), ["event", "lock"]);
+            assert_eq!(result.text.lines().count(), 1, "{}", result.text);
+            assert!(result.text.contains("taken=true"), "{}", result.text);
+        }
+    }
+
+    /// Through `run`: a start by a camera reader with a free lock and a
+    /// display opens its host exactly where this system has one, and the
+    /// dispatch asks the platform's answer for this system.
+    #[test]
+    fn run_gives_a_camera_start_this_systems_answer_on_a_host() {
+        let (expected, settled) = settled();
+        let scratch = Scratch::new("camera-run");
+        let result = ran_locked(by_camera_args(), false, &done(), &settled, a_lock(&scratch));
+        let host = crate::platform::camera_start_has_host(crate::platform::SYSTEM);
+        assert_eq!(result.camera_opened, host.then_some(expected));
+        assert_eq!(result.opened, None);
+        assert_eq!(result.messages, "");
+        let text = include_str!("start.rs").replace("\r\n", "\n");
+        let arm = text
+            .lines()
+            .find(|line| line.trim_start().starts_with("Ok(Mode::ByCamera) =>"))
+            .unwrap_or("");
+        let compact: String = text
+            .lines()
+            .skip_while(|line| *line != arm)
+            .take_while(|line| !line.trim_start().starts_with("Err(UsageError"))
+            .collect::<String>()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            compact.contains("crate::platform::camera_start_has_host(crate::platform::SYSTEM)"),
+            "{compact}"
+        );
     }
 
     /// Nothing before the one-instance lock step may touch AppKit or
@@ -1815,6 +2120,8 @@ mod tests {
             &done(),
             &settled,
             opener,
+            no_camera_host,
+            quiet_reads(),
             a_lock(&scratch),
             &mut Vec::new(),
         );
@@ -1847,6 +2154,8 @@ mod tests {
             &done(),
             &settled,
             opener,
+            no_camera_host,
+            quiet_reads(),
             a_lock(&scratch),
             &mut Vec::new(),
         );
@@ -1874,6 +2183,8 @@ mod tests {
                 &done(),
                 &settled,
                 opener,
+                no_camera_host,
+                quiet_reads(),
                 a_lock(&scratch),
                 &mut Vec::new(),
             );

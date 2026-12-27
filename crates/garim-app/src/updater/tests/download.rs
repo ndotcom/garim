@@ -962,15 +962,17 @@ fn product_files() -> Vec<(String, String)> {
 /// hold it whole.
 const CLEAR_ENTRY: &str = concat!("clear_update_", "leftovers");
 
-/// The sweep of the update directory is started from one place: the
-/// window's start in `main.rs` names its entry once, and nothing else in
-/// the product names it but its definition in `platform/mod.rs`. A second
-/// call written in another file is caught, and one in a test file or a
-/// test module is not counted.
+/// The sweep of the update directory is started from one place: only
+/// `main.rs` names its entry, once for a window start's own sweep and once
+/// as the seam the window calls when a camera start's window is first
+/// opened; nothing else in the product names it but its definition in
+/// `platform/mod.rs`. A call written in another file is caught, and one in
+/// a test file or a test module is not counted.
 #[test]
 fn the_leftovers_are_cleared_from_one_place() {
     let expected = [
-        format!("main.rs: let sweep = garim_app::platform::{CLEAR_ENTRY}();"),
+        format!("main.rs: garim_app::platform::{CLEAR_ENTRY}()"),
+        format!("main.rs: clear_leftovers: garim_app::platform::{CLEAR_ENTRY},"),
         format!("platform/mod.rs: pub fn {CLEAR_ENTRY}() -> SweepHandle {{"),
     ];
     let mut files = product_files();
@@ -985,7 +987,7 @@ fn the_leftovers_are_cleared_from_one_place() {
     let found = leftover_clearers(&files);
     let call = format!("crate::platform::{CLEAR_ENTRY}();");
     assert_eq!(
-        found[2..],
+        found[3..],
         [
             format!("start.rs: {call}"),
             format!("window/app.rs: {call}")
