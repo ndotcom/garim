@@ -204,41 +204,79 @@ body_of() {
 }
 
 # check_tick_reading <root> <stream file>: the tick takes `now` and the sleep
-# offset from one reading (`let reading = Self.clockReading()`, on exactly
-# one line of `tick`'s body, and no `staleClockNow(` there), and that
-# reading takes the uptime clock before the monotonic one: then a sleep
-# between the two reads is always seen as sleep, with a `now` after the
-# wake. In `clockReading`'s body, `CLOCK_UPTIME_RAW` and `staleClockNow()`
-# are each on exactly one line, the first before the second. Limit: the
-# check reads line text, not Swift.
+# offset from one reading of the two clocks, and that reading takes the
+# uptime clock before the monotonic one: then a sleep between the two reads
+# is always seen as sleep, with a `now` after the wake. Held by lines:
+#   - in `tick`'s body, exactly one line names `clockReading(`, and it is
+#     `let reading = Self.clockReading()`; exactly one line defines `now`
+#     (`let now` or `var now`), and it is `let now = reading.now`; exactly
+#     one line names `sleepWatch`, and it is `let slept =
+#     sleepWatch.slept(at: reading.sleepOffset, frameInterval:
+#     Self.frameInterval)`; and no line names `staleClockNow(`,
+#     `clock_gettime` or `CLOCK_` (a clock read apart from the reading);
+#   - `clockReading`'s body is exactly its three lines, in this order (the
+#     uptime read, the monotonic read, the return of that monotonic value):
+#     CLOCK_READING_BODY below.
+# Limit: the check reads line text, not Swift.
+CLOCK_READING_BODY=('let uptime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)'
+    'let now = staleClockNow()'
+    'return (now, SleepCheck.offset(monotonic: now, uptime: uptime))')
 check_tick_reading() {
-    local root=$1 file=$2 body hits count uptime monotonic failed=0
-    local reading_form='^[0-9]+:let reading = Self[.]clockReading[(][)]$'
+    local root=$1 file=$2 body hits line i=0 failed=0
     body=$(body_of "$root/$file" 'private func tick() {')
     if [[ -z $body ]]; then
         echo "$file: no 'private func tick() {' with a body"
         return 1
     fi
-    hits=$(grep -F 'clockReading(' <<<"$body" || true)
-    count=$(grep -c . <<<"$hits" || true)
-    if [[ $count -ne 1 ]] || ! [[ $hits =~ $reading_form ]]; then
-        echo "$file: the tick does not take its clocks from one 'let reading = Self.clockReading()' ($count lines name it)"
+    tick_line "$body" 'clockReading(' '^let reading = Self[.]clockReading[(][)]$' ||
+        { echo "$file: the tick does not take its clocks from one 'let reading = Self.clockReading()' ($hits_count lines name it)"; failed=1; }
+    tick_line "$body" '' '^let now = reading[.]now$' '^(let|var) now[ :=]' ||
+        { echo "$file: the tick does not take its now as 'let now = reading.now' alone ($forms_count such lines, $hits_count lines define now)"; failed=1; }
+    tick_line "$body" 'sleepWatch' '^let slept = sleepWatch[.]slept[(]at: reading[.]sleepOffset, frameInterval: Self[.]frameInterval[)]$' ||
+        { echo "$file: the tick does not give its sleep watch the reading's offset in 'let slept = sleepWatch.slept(at: reading.sleepOffset, frameInterval: Self.frameInterval)' ($forms_count such lines, $hits_count lines name sleepWatch)"; failed=1; }
+    hits=$(grep -E 'staleClockNow[(]|clock_gettime|CLOCK_' <<<"$body" || true)
+    while IFS= read -r line; do
+        [[ -n $line ]] || continue
+        echo "$file:${line%%:*}: the tick reads the clock apart from its one reading: ${line#*:}"
         failed=1
-    fi
-    hits=$(grep -F 'staleClockNow(' <<<"$body" || true)
-    if [[ -n $hits ]]; then
-        echo "$file:${hits%%:*}: the tick reads the clock apart from its one reading: ${hits#*:}"
-        failed=1
-    fi
+    done <<<"$hits"
     body=$(body_of "$root/$file" 'private static func clockReading() -> (now: UInt64, sleepOffset: UInt64) {')
-    uptime=$(grep -F CLOCK_UPTIME_RAW <<<"$body" || true)
-    monotonic=$(grep -F 'staleClockNow()' <<<"$body" || true)
-    if [[ $(grep -c . <<<"$uptime" || true) -ne 1 || $(grep -c . <<<"$monotonic" || true) -ne 1 ]] ||
-        ((${uptime%%:*} >= ${monotonic%%:*})); then
-        echo "$file: clockReading does not read CLOCK_UPTIME_RAW once and then staleClockNow() once"
+    if [[ -z $body ]]; then
+        echo "$file: no 'private static func clockReading() -> (now: UInt64, sleepOffset: UInt64) {' with a body"
+        return 1
+    fi
+    while IFS= read -r line; do
+        if [[ ${line#*:} != "${CLOCK_READING_BODY[i]:-}" ]]; then
+            echo "$file:${line%%:*}: clockReading's body is not its three lines: ${line#*:}"
+            return 1
+        fi
+        i=$((i + 1))
+    done <<<"$body"
+    if ((i != ${#CLOCK_READING_BODY[@]})); then
+        echo "$file: clockReading's body has $i lines, wanted its three"
         failed=1
     fi
     return "$failed"
+}
+
+# tick_line <body> <text> <form> [defining pattern]: exactly one line of the
+# body names <text> (or, with a defining pattern, matches it), and that line
+# matches <form>; sets hits_count and forms_count.
+tick_line() {
+    local body=$1 text=$2 form=$3 pattern=${4:-} line
+    hits_count=0 forms_count=0
+    while IFS= read -r line; do
+        [[ -n $line ]] || continue
+        line=${line#*:}
+        if [[ -n $pattern ]]; then
+            [[ $line =~ $pattern ]] || continue
+        else
+            [[ $line == *"$text"* ]] || continue
+        fi
+        hits_count=$((hits_count + 1))
+        [[ ! $line =~ $form ]] || forms_count=$((forms_count + 1))
+    done <<<"$body"
+    ((hits_count == 1 && forms_count == 1))
 }
 
 # check_image_decoding <root>: ImageIO's decoder (`CGImageSource`) appears
@@ -430,7 +468,9 @@ let notRunning = NotRunningPicture.load(from: url)
 private func tick() {
     followReaderList()
     let reading = Self.clockReading()
-    let placeholder = signs.tick(now: reading.now, fed: fed, slept: slept, allowance: allowance)
+    let now = reading.now
+    let slept = sleepWatch.slept(at: reading.sleepOffset, frameInterval: Self.frameInterval)
+    let placeholder = signs.tick(now: now, fed: fed, slept: slept, allowance: allowance)
 }
 private static func clockReading() -> (now: UInt64, sleepOffset: UInt64) {
     let uptime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
@@ -584,7 +624,7 @@ fresh a_target_that_still_draws_the_test_picture_fails
 echo '    _ = TestPicture.draw(into: base)' >>"$target/CameraExtension/StreamSource.swift"
 run_check "$target"
 verdict a_target_that_still_draws_the_test_picture_fails 1 \
-    'CameraExtension/StreamSource.swift:35:     _ = TestPicture.draw(into: base)'
+    'CameraExtension/StreamSource.swift:37:     _ = TestPicture.draw(into: base)'
 
 fresh a_target_without_the_stream_source_fails
 printf 'add_executable(CameraExtension\n  CameraExtension/main.swift)\n' >"$target/CMakeLists.txt"
@@ -760,7 +800,7 @@ fresh image_decoding_in_the_stream_source_fails
 echo '    let source = CGImageSourceCreateWithURL(url, nil)' >>"$target/$stream_swift"
 run_check "$target"
 verdict image_decoding_in_the_stream_source_fails 1 \
-    "$stream_swift:35:     let source = CGImageSourceCreateWithURL(url, nil)"
+    "$stream_swift:37:     let source = CGImageSourceCreateWithURL(url, nil)"
 
 fresh image_decoding_in_a_library_file_fails
 echo 'let image = CGImageSourceCreateImageAtIndex(source, 0, nil)' >"$target/CameraExtension/Library.swift"
@@ -784,8 +824,9 @@ verdict a_crlf_reader_start_and_crlf_decoding_are_read 1 \
 
 # The tick's `now` and sleep offset come from one reading, uptime first: a
 # separate read of `now` reopens the window where a sleep between the two
-# reads gives a wake noted at a time before it. In the fixture, line 27 is
-# the tick's reading and lines 31 and 32 the two clock reads.
+# reads gives a wake noted at a time before it. In the fixture, lines 27 to
+# 29 are the tick's reading, its `now` and its sleep read, and lines 33 to 35
+# `clockReading`'s body: the two clock reads and the return.
 fresh a_tick_that_reads_now_apart_fails
 splice "$target/$stream_swift" 27 27 $'    let now = Self.staleClockNow()\n    let reading = Self.clockReading()'
 run_check "$target"
@@ -805,16 +846,60 @@ verdict a_tick_with_two_readings_fails 1 \
     "$stream_swift: the tick does not take its clocks from one 'let reading = Self.clockReading()' (2 lines name it)"
 
 fresh a_reading_with_the_monotonic_clock_first_fails
-splice "$target/$stream_swift" 31 32 \
+splice "$target/$stream_swift" 33 34 \
     $'    let now = staleClockNow()\n    let uptime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)'
 run_check "$target"
 verdict a_reading_with_the_monotonic_clock_first_fails 1 \
-    "$stream_swift: clockReading does not read CLOCK_UPTIME_RAW once and then staleClockNow() once"
+    "$stream_swift:33: clockReading's body is not its three lines: let now = staleClockNow()"
 
 fresh a_missing_tick_fails
-splice "$target/$stream_swift" 25 29
+splice "$target/$stream_swift" 25 31
 run_check "$target"
 verdict a_missing_tick_fails 1 "$stream_swift: no 'private func tick() {' with a body"
+
+fresh a_tick_that_reads_the_raw_clock_fails
+splice "$target/$stream_swift" 28 28 '    let now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)'
+run_check "$target"
+verdict a_tick_that_reads_the_raw_clock_fails 1 \
+    "$stream_swift:28: the tick reads the clock apart from its one reading: let now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)"
+
+fresh a_tick_whose_now_is_not_the_readings_fails
+splice "$target/$stream_swift" 28 28 '    let now = reading.sleepOffset'
+run_check "$target"
+verdict a_tick_whose_now_is_not_the_readings_fails 1 \
+    "$stream_swift: the tick does not take its now as 'let now = reading.now' alone (0 such lines, 1 lines define now)"
+
+fresh a_tick_that_defines_now_twice_fails
+splice "$target/$stream_swift" 29 28 '    var now = reading.now'
+run_check "$target"
+verdict a_tick_that_defines_now_twice_fails 1 \
+    "$stream_swift: the tick does not take its now as 'let now = reading.now' alone (1 such lines, 2 lines define now)"
+
+fresh a_tick_whose_sleep_read_is_not_the_readings_fails
+splice "$target/$stream_swift" 29 29 \
+    '    let slept = sleepWatch.slept(at: Self.offset(), frameInterval: Self.frameInterval)'
+run_check "$target"
+verdict a_tick_whose_sleep_read_is_not_the_readings_fails 1 \
+    "$stream_swift: the tick does not give its sleep watch the reading's offset in 'let slept = sleepWatch.slept(at: reading.sleepOffset, frameInterval: Self.frameInterval)' (0 such lines, 1 lines name sleepWatch)"
+
+fresh a_reading_that_returns_an_earlier_monotonic_read_fails
+splice "$target/$stream_swift" 33 35 \
+    $'    let first = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)\n    let uptime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)\n    _ = staleClockNow()\n    return (first, SleepCheck.offset(monotonic: first, uptime: uptime))'
+run_check "$target"
+verdict a_reading_that_returns_an_earlier_monotonic_read_fails 1 \
+    "$stream_swift:33: clockReading's body is not its three lines: let first = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)"
+
+fresh a_reading_that_returns_another_value_fails
+splice "$target/$stream_swift" 35 35 '    return (uptime, SleepCheck.offset(monotonic: now, uptime: uptime))'
+run_check "$target"
+verdict a_reading_that_returns_another_value_fails 1 \
+    "$stream_swift:35: clockReading's body is not its three lines: return (uptime, SleepCheck.offset(monotonic: now, uptime: uptime))"
+
+fresh a_reading_with_a_fourth_line_fails
+splice "$target/$stream_swift" 35 34 '    _ = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)'
+run_check "$target"
+verdict a_reading_with_a_fourth_line_fails 1 \
+    "$stream_swift:35: clockReading's body is not its three lines: _ = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)"
 
 fresh a_crlf_tick_reading_passes
 to_crlf "$target/$stream_swift"
